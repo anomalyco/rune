@@ -4774,8 +4774,13 @@ function a11yItemKey(tag, item) {
 
 function ensureA11yNode(h, item, tag, key) {
     let el = h.a11yNodes.get(key);
+    let replaced = null;
+    let wasFocused = false;
     if (el && el.tagName !== tag.toUpperCase()) {
-        el.remove();
+        replaced = el;
+        wasFocused = activeElementIn(h) === replaced;
+        if (replaced._path && h.scrollEls.get(replaced._path) === replaced) h.scrollEls.delete(replaced._path);
+        if (replaced._a11yPath && h.a11yByPath.get(replaced._a11yPath) === replaced) h.a11yByPath.delete(replaced._a11yPath);
         h.a11yNodes.delete(key);
         el = null;
     }
@@ -4808,6 +4813,18 @@ function ensureA11yNode(h, item, tag, key) {
             });
         }
         h.a11yNodes.set(key, el);
+        if (replaced) {
+            const prevSync = h.syncing;
+            h.syncing = true;
+            try {
+                const parent = replaced.parentNode ?? replaced.parentElement ?? null;
+                if (parent && typeof parent.replaceChild === 'function') parent.replaceChild(el, replaced);
+                else if (parent) { parent.insertBefore(el, replaced); replaced.remove(); }
+                else replaced.remove();
+            } finally {
+                h.syncing = prevSync;
+            }
+        }
     }
     if (item.k === 'textbox' && !el._textboxBound) {
         el._textboxBound = true;
@@ -4939,6 +4956,16 @@ function ensureA11yNode(h, item, tag, key) {
     el._a11yPath = item.p;
     el._a11yAction = item.ca || '';
     if (!item.ca) h.a11yByPath.set(item.p, el);
+    if (
+        wasFocused
+        && activeElementIn(h) !== el
+        && (el._textboxBound || el.hasAttribute('tabindex') || /^(INPUT|TEXTAREA|BUTTON|A|SELECT)$/.test(el.tagName))
+    ) {
+        const prevSync = h.syncing;
+        h.syncing = true;
+        try { el.focus?.({ preventScroll: true }); }
+        finally { h.syncing = prevSync; }
+    }
     return el;
 }
 
@@ -5019,6 +5046,9 @@ function applyA11yItem(h, el, item, tag, origin) {
         ['aria-colspan', item.cs !== undefined ? String(item.cs) : undefined],
         ['aria-posinset', item.n ? String(item.n[0]) : undefined],
         ['aria-setsize', item.n ? String(item.n[1] ?? -1) : undefined],
+        ['aria-selected', item.se === undefined ? undefined : String(item.se)],
+        ['aria-checked', item.c || undefined],
+        ['aria-pressed', item.pr || undefined],
     ];
     for (const [name, value] of rangeAttrs) {
         if (value === undefined) {
@@ -5069,13 +5099,9 @@ function applyA11yItem(h, el, item, tag, origin) {
         } else if (el.getAttribute('data-rune-a11y-action') !== null) {
             el.removeAttribute('data-rune-a11y-action');
         }
-        // A control's role and states (a palette's option, a tab, a switch, a toggle button, a range control).
-        const states = [['role', item.o], ['aria-selected', item.se === undefined ? undefined : String(item.se)],
-            ['aria-checked', item.c], ['aria-pressed', item.pr]];
-        for (const [name, value] of states) {
-            if (value === undefined) el.removeAttribute(name);
-            else if (el.getAttribute(name) !== value) el.setAttribute(name, value);
-        }
+        // A control's role (a palette's option, a tab, a switch, a toggle button, a range control).
+        if (item.o === undefined) removeAttrIfPresent(el, 'role');
+        else setAttrIfChanged(el, 'role', item.o);
     }
     const combobox = item.k === 'button' && item.o === 'combobox';
     const textbox = item.k === 'textbox';
@@ -5467,10 +5493,14 @@ function setFocusProxyRect(el, rect) {
     el.style.cssText = `position:absolute;left:${x}px;top:${y}px;width:${w}px;height:${bh}px;margin:0;padding:0;border:0;overflow:hidden;pointer-events:none;color:transparent;`;
 }
 
+function ownsTokens(el) {
+    const raw = el?.getAttribute('aria-owns') ?? '';
+    return raw.trim() ? raw.trim().split(/\s+/) : [];
+}
+
 function setOwnsToken(el, token, present) {
     if (!el || !token) return;
-    const raw = el.getAttribute('aria-owns') ?? '';
-    const tokens = raw.trim() ? raw.trim().split(/\s+/) : [];
+    const tokens = ownsTokens(el);
     const idx = tokens.indexOf(token);
     if (present) {
         if (idx >= 0) return;
@@ -5536,12 +5566,15 @@ function syncFieldA11y(h, field, f, defaultLabel, { label = f?.t || '', ac = f?.
         ['aria-description', f?.d || undefined],
         ['aria-roledescription', f?.rd || undefined],
         ['aria-disabled', f?.dis ? 'true' : undefined],
+        ['aria-busy', f?.b ? 'true' : undefined],
         ['aria-readonly', f?.ro ? 'true' : undefined],
         ['aria-invalid', f?.inv ? 'true' : undefined],
         ['aria-required', f?.rq ? 'true' : undefined],
         ['aria-placeholder', f?.ph || undefined],
+        ['aria-haspopup', f?.hp || undefined],
         ['aria-autocomplete', ac],
         ['aria-current', f?.cu || undefined],
+        ['aria-controls', f?.ct || undefined],
         ['aria-keyshortcuts', f?.ks || undefined],
         ['aria-multiline', field.tagName === 'TEXTAREA' && f ? (f.ml ? 'true' : 'false') : undefined],
         [h.testIdAttr, testId],
@@ -5550,6 +5583,14 @@ function syncFieldA11y(h, field, f, defaultLabel, { label = f?.t || '', ac = f?.
         if (value === undefined) removeAttrIfPresent(field, name);
         else setAttrIfChanged(field, name, value);
     }
+    // Preserve any live `h.focusContainer.id` token owned via `syncFocusOwnership` while replacing
+    // the field's own `f.ow` relation tokens (already resolved by `focus.rs`).
+    const focusCid = h.focusContainer?.id || '';
+    const hadFocusCid = Boolean(focusCid) && ownsTokens(field).includes(focusCid);
+    const nextOwns = f?.ow ? String(f.ow).trim().split(/\s+/).filter(Boolean) : [];
+    if (hadFocusCid && !nextOwns.includes(focusCid)) nextOwns.push(focusCid);
+    if (nextOwns.length > 0) setAttrIfChanged(field, 'aria-owns', nextOwns.join(' '));
+    else removeAttrIfPresent(field, 'aria-owns');
 }
 
 export function focusA11y(h, json) {

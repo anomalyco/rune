@@ -56,6 +56,20 @@ class FakeNode {
     hasAttribute(name) { return this._attrs.has(name); }
 
     get firstElementChild() { return this.children[0] ?? null; }
+    replaceChild(newChild, oldChild) {
+        const i = this.children.indexOf(oldChild);
+        if (i < 0) throw new Error('The node to be replaced is not a child of this node.');
+        if (newChild === oldChild) return oldChild;
+        if (newChild.parentElement) newChild.remove();
+        const idx = this.children.indexOf(oldChild);
+        this.children[idx] = newChild;
+        newChild.parentElement = this;
+        oldChild.parentElement = null;
+        if (globalThis.document?.activeElement && oldChild.contains(globalThis.document.activeElement)) {
+            globalThis.document.activeElement = globalThis.document.body;
+        }
+        return oldChild;
+    }
     get previousElementSibling() {
         if (!this.parentElement) return null;
         const i = this.parentElement.children.indexOf(this);
@@ -15521,6 +15535,195 @@ test('applyA11yItem clears stale textContent/_sig, textbox listeners/tabIndex on
         assert.equal(pane.getAttribute('role'), 'region');
         assert.equal(pane.getAttribute('id'), 'primary');
         assert.equal(pane.getAttribute('tabindex'), null, 'stale tabindex="-1" must clear when leaving role=main');
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('focusA11y syncs and clears aria-busy, aria-haspopup, aria-controls, and aria-owns on focused text fields', () => {
+    const { h } = setup();
+    try {
+        // 1. Plain focused textarea receives b/hp/ct/ow and clears them when omitted.
+        bridge.sync(h, '#0/search', 'ru', 0, 2, 2, false);
+        bridge.focusA11y(h, JSON.stringify({
+            o: 'textbox',
+            t: 'Search',
+            b: true,
+            hp: 'listbox',
+            ct: 'results-list',
+            ow: 'results-list helper-tip',
+        }));
+        assert.equal(h.textarea.getAttribute('aria-busy'), 'true');
+        assert.equal(h.textarea.getAttribute('aria-haspopup'), 'listbox');
+        assert.equal(h.textarea.getAttribute('aria-controls'), 'results-list');
+        assert.equal(h.textarea.getAttribute('aria-owns'), 'results-list helper-tip');
+
+        // 2. Same-owner suggestion highlighting preserves b/hp/ct and merges focusContainer id into aria-owns.
+        const cid = h.focusContainer.id;
+        bridge.focusA11y(h, JSON.stringify({
+            o: 'option',
+            t: 'Rune',
+            f: 'Search',
+            fac: 'list',
+            te: true,
+        }));
+        assert.equal(h.textarea.getAttribute('aria-busy'), 'true');
+        assert.equal(h.textarea.getAttribute('aria-haspopup'), 'listbox');
+        assert.equal(h.textarea.getAttribute('aria-controls'), 'results-list');
+        assert.equal(h.textarea.getAttribute('aria-owns'), `results-list helper-tip ${cid}`);
+
+        // 3. Returning to plain textbox removes focusContainer id while keeping f.ow tokens.
+        bridge.focusA11y(h, JSON.stringify({
+            o: 'textbox',
+            t: 'Search',
+            hp: 'listbox',
+            ct: 'results-list',
+            ow: 'results-list helper-tip',
+        }));
+        assert.equal(h.textarea.getAttribute('aria-busy'), null);
+        assert.equal(h.textarea.getAttribute('aria-owns'), 'results-list helper-tip');
+
+        // 4. Switching to a different field's editable option clears prior f.ow/hp/ct while keeping focusContainer id.
+        bridge.focusA11y(h, JSON.stringify({
+            o: 'option',
+            t: 'Rune',
+            f: 'Search',
+            fac: 'list',
+            te: true,
+        }));
+        bridge.sync(h, '#0/other', '', 0, 0, 0, false);
+        bridge.focusA11y(h, JSON.stringify({
+            o: 'option',
+            t: 'Other',
+            f: 'Other',
+            fac: 'list',
+            te: true,
+        }));
+        assert.equal(h.textarea.getAttribute('aria-haspopup'), null);
+        assert.equal(h.textarea.getAttribute('aria-controls'), null);
+        assert.equal(h.textarea.getAttribute('aria-owns'), cid);
+
+        // 5. Moving to a canvas button removes focusContainer id from textarea too.
+        bridge.sync(h, '', '', 0, 0, 0, false);
+        bridge.focusA11y(h, JSON.stringify({ o: 'button', t: 'Close' }));
+        assert.equal(h.textarea.getAttribute('aria-owns'), null);
+
+        // 6. Single-line input and password field also sync and clear b/hp/ct/ow.
+        bridge.sync(h, '#0/email', '', 0, 0, 0, false, true, 'email');
+        bridge.focusA11y(h, JSON.stringify({ o: 'textbox', t: 'Email', b: true, hp: 'menu', ct: 'm1', ow: 'm1' }));
+        assert.equal(h.input.getAttribute('aria-busy'), 'true');
+        assert.equal(h.input.getAttribute('aria-haspopup'), 'menu');
+        assert.equal(h.input.getAttribute('aria-controls'), 'm1');
+        assert.equal(h.input.getAttribute('aria-owns'), 'm1');
+
+        bridge.sync(h, '#0/pw', '', 0, 0, 0, true);
+        bridge.focusA11y(h, JSON.stringify({ o: 'textbox', t: 'Password', sec: true, b: true, ct: 'pw-rules', ow: 'pw-rules' }));
+        assert.equal(h.input.getAttribute('aria-busy'), null);
+        assert.equal(h.input.getAttribute('aria-owns'), null);
+        assert.equal(h.password.getAttribute('aria-busy'), 'true');
+        assert.equal(h.password.getAttribute('aria-controls'), 'pw-rules');
+        assert.equal(h.password.getAttribute('aria-owns'), 'pw-rules');
+
+        bridge.focusA11y(h, '');
+        assert.equal(h.password.getAttribute('aria-busy'), null);
+        assert.equal(h.password.getAttribute('aria-controls'), null);
+        assert.equal(h.password.getAttribute('aria-owns'), null);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('ensureA11yNode replaces mismatched tag in place without detaching and preserves focus only when active', () => {
+    const { doc, canvas, events, h } = setup();
+    bridge.destroy(h);
+    const ha = bridge.mount(canvas, msg => events.push(JSON.parse(msg)), false, false, false, 'data-testid', true);
+    try {
+        // Automation mode with omitted item.g: key is div:#0/field, domTag flips input <-> textarea via item.ml.
+        bridge.syncA11y(ha, JSON.stringify([
+            { k: 'text', p: '#0/before', r: [0, 0, 80, 20], t: 'Before' },
+            { k: 'textbox', p: '#0/field', r: [0, 24, 160, 24], o: 'textbox', t: 'Bio', v: 'hi' },
+            { k: 'text', p: '#0/after', r: [0, 52, 80, 20], t: 'After' },
+        ]));
+        const beforeEl = ha.a11yNodes.get('p:#0/before');
+        const inputEl = ha.a11yNodes.get('div:#0/field');
+        const afterEl = ha.a11yNodes.get('p:#0/after');
+        assert.equal(inputEl.tagName, 'INPUT');
+        const parent = inputEl.parentElement;
+        const idx0 = parent.children.indexOf(inputEl);
+        assert.equal(parent.children[idx0 - 1], beforeEl);
+        assert.equal(parent.children[idx0 + 1], afterEl);
+
+        // Focus the input, then flip ml: true in a patch WITHOUT patch.o.
+        bridge.sync(ha, '#0/field', 'hi', 0, 2, 2, false);
+        inputEl.focus();
+        assert.equal(doc.activeElement, inputEl);
+        events.length = 0;
+
+        bridge.syncA11y(ha, JSON.stringify({
+            p: 1,
+            u: [{ k: 'textbox', p: '#0/field', r: [0, 24, 160, 60], o: 'textbox', t: 'Bio', v: 'hi', ml: true }],
+        }));
+        const textareaEl = ha.a11yNodes.get('div:#0/field');
+        assert.equal(textareaEl.tagName, 'TEXTAREA');
+        assert.notEqual(textareaEl, inputEl);
+        assert.equal(inputEl.parentElement, null, 'old input must be detached');
+        assert.equal(textareaEl.parentElement, parent, 'replacement textarea must stay mounted without patch.o');
+        assert.equal(parent.children.indexOf(textareaEl), idx0, 'replacement must keep exact sibling index');
+        assert.equal(doc.activeElement, textareaEl, 'focus must transfer from replaced active input');
+        assert.equal(ha.a11yByPath.get('#0/field'), textareaEl);
+        assert.deepEqual(events.filter(m => m.kind === 'field_blur' || m.kind === 'a11y_press'), []);
+
+        // When NOT focused, flipping textarea -> input keeps sibling index and does not steal focus.
+        canvas.focus();
+        assert.equal(doc.activeElement, canvas);
+        bridge.syncA11y(ha, JSON.stringify({
+            p: 1,
+            u: [{ k: 'textbox', p: '#0/field', r: [0, 24, 160, 24], o: 'textbox', t: 'Bio', v: 'hi' }],
+        }));
+        const input2 = ha.a11yNodes.get('div:#0/field');
+        assert.equal(input2.tagName, 'INPUT');
+        assert.equal(parent.children.indexOf(input2), idx0);
+        assert.equal(doc.activeElement, canvas, 'unfocused tag replacement must not steal focus');
+    } finally {
+        bridge.destroy(ha);
+    }
+});
+
+test('applyA11yItem mirrors and clears aria-selected, aria-checked, and aria-pressed on non-button nodes', () => {
+    const { h } = setup();
+    try {
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'group', p: '#0/grid', r: [0, 0, 200, 80], o: 'grid' },
+            { k: 'group', p: '#0/row0', a: 0, r: [0, 0, 200, 24], o: 'row', se: true },
+            { k: 'text', p: '#0/cell0', a: 1, r: [0, 0, 100, 24], o: 'gridcell', t: 'A1', se: false },
+            { k: 'group', p: '#0/ti0', r: [0, 30, 200, 24], o: 'treeitem', se: true, c: 'mixed' },
+            { k: 'group', p: '#0/tb0', r: [0, 60, 80, 24], o: 'button', pr: 'true', t: 'Pin' },
+        ]));
+        const rowEl = h.a11yNodes.get('div:#0/row0');
+        const cellEl = h.a11yNodes.get('p:#0/cell0');
+        const tiEl = h.a11yNodes.get('div:#0/ti0');
+        const tbEl = h.a11yNodes.get('div:#0/tb0');
+        assert.equal(rowEl.getAttribute('aria-selected'), 'true');
+        assert.equal(cellEl.getAttribute('aria-selected'), 'false');
+        assert.equal(tiEl.getAttribute('aria-selected'), 'true');
+        assert.equal(tiEl.getAttribute('aria-checked'), 'mixed');
+        assert.equal(tbEl.getAttribute('aria-pressed'), 'true');
+
+        // Updating and clearing removes stale attributes on non-button nodes.
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [
+                { k: 'group', p: '#0/row0', r: [0, 0, 200, 24], o: 'row', se: false },
+                { k: 'text', p: '#0/cell0', r: [0, 0, 100, 24], o: 'gridcell', t: 'A1' },
+                { k: 'group', p: '#0/ti0', r: [0, 30, 200, 24], o: 'group', t: 'Plain' },
+                { k: 'group', p: '#0/tb0', r: [0, 60, 80, 24], o: 'group', t: 'Plain' },
+            ],
+        }));
+        assert.equal(rowEl.getAttribute('aria-selected'), 'false');
+        assert.equal(cellEl.getAttribute('aria-selected'), null);
+        assert.equal(tiEl.getAttribute('aria-selected'), null);
+        assert.equal(tiEl.getAttribute('aria-checked'), null);
+        assert.equal(tbEl.getAttribute('aria-pressed'), null);
     } finally {
         bridge.destroy(h);
     }

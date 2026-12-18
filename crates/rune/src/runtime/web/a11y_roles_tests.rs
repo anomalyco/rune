@@ -679,3 +679,116 @@ fn scrollbar_mirrors_to_web_a11y_json_patches_focus_proxy_and_static_export() {
         bar_node.attrs
     );
 }
+
+#[test]
+fn container_and_leaf_gridcell_mirror_selected_state_without_polluting_listitem_or_group() {
+    fn view(sel: &bool, _: &mut Cx<bool>) -> El {
+        let sel = *sel;
+        crate::col()
+            .w_full()
+            .child(
+                crate::col()
+                    .key("grid")
+                    .role("grid")
+                    .size(240.0, 60.0)
+                    .child(
+                        crate::row()
+                            .key("row-a")
+                            .role("row")
+                            .focus_selected(sel)
+                            .size(240.0, 24.0)
+                            .child(
+                                crate::row()
+                                    .key("cell-wrap")
+                                    .role("gridcell")
+                                    .focus_selected(!sel)
+                                    .size(120.0, 24.0)
+                                    .child(crate::text("Wrap")),
+                            )
+                            .child(
+                                crate::text("Leaf")
+                                    .key("cell-leaf")
+                                    .role("gridcell")
+                                    .focus_selected(sel)
+                                    .size(120.0, 24.0),
+                            ),
+                    ),
+            )
+            .child(
+                crate::col()
+                    .key("list")
+                    .role("list")
+                    .size(240.0, 30.0)
+                    .child(
+                        crate::row()
+                            .key("li-a")
+                            .role("listitem")
+                            .focus_selected(true)
+                            .size(240.0, 24.0)
+                            .child(crate::text("Item")),
+                    ),
+            )
+            .child(
+                crate::row()
+                    .key("grp")
+                    .role("group")
+                    .label("Box")
+                    .focus_selected(true)
+                    .checked(true)
+                    .size(120.0, 24.0),
+            )
+    }
+
+    let mut rt = Runtime::new(true, view, (320.0, 200.0), Env::default());
+    rt.frame(0.0);
+    let find_key = |items: &[rune_json::Value], key: &str| -> rune_json::Value {
+        let suffix = format!("/{key}");
+        items
+            .iter()
+            .find(|v| v["p"].as_str().is_some_and(|p| p.ends_with(&suffix)))
+            .unwrap_or_else(|| panic!("missing {key} in {items:?}"))
+            .clone()
+    };
+    let items: Vec<rune_json::Value> = rune_json::parse_owned(&rt.a11y_json())
+        .expect("valid a11y_json")
+        .into_array()
+        .expect("a11y_json array");
+
+    let row_a = find_key(&items, "row-a");
+    let cell_wrap = find_key(&items, "cell-wrap");
+    let cell_leaf = find_key(&items, "cell-leaf");
+    let li_a = find_key(&items, "li-a");
+    let grp = find_key(&items, "grp");
+    assert_eq!(row_a.get("se"), Some(&json!(true)));
+    assert_eq!(cell_wrap.get("se"), Some(&json!(false)));
+    assert_eq!(cell_leaf.get("se"), Some(&json!(true)));
+    assert_eq!(
+        li_a.get("se"),
+        None,
+        "listitem <li> must not emit aria-selected"
+    );
+    assert_eq!(
+        grp.get("se"),
+        None,
+        "plain group must not emit aria-selected"
+    );
+    assert_eq!(grp.get("c"), None);
+    assert_eq!(grp.get("pr"), None);
+
+    let mut mirror = A11yMirror::default();
+    let _init = rt
+        .core()
+        .web_a11y_patch(&mut mirror)
+        .expect("initial patch");
+    rt.update(|sel, _| *sel = false);
+    rt.frame(0.0);
+    let patch =
+        rune_json::parse_owned(rt.core().web_a11y_patch(&mut mirror).expect("patch")).unwrap();
+    let upserts = patch["u"].as_array().expect("patch upserts");
+    assert_eq!(find_key(upserts, "row-a").get("se"), Some(&json!(false)));
+    assert_eq!(find_key(upserts, "cell-wrap").get("se"), Some(&json!(true)));
+    assert_eq!(
+        find_key(upserts, "cell-leaf").get("se"),
+        Some(&json!(false))
+    );
+}
