@@ -11,19 +11,13 @@ enum ExtPictState {
     SeenZwj,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum IncbState {
-    None,
-    Consonant,
-    Linker,
-}
-
 #[derive(Clone, Copy, Debug)]
 struct ClusterState {
     prev: Gcb,
     ri_odd: bool,
     ext_pict: ExtPictState,
-    incb: IncbState,
+    /// `true` when the immediately preceding suffix matches `\p{InCB=Linker} \p{InCB=Extend}*` (UAX #29 18.0.0 GB9c).
+    incb_linker: bool,
 }
 
 impl ClusterState {
@@ -35,15 +29,12 @@ impl ClusterState {
         } else {
             ExtPictState::None
         };
-        let incb = match props.indic_conjunct_break() {
-            Incb::Consonant => IncbState::Consonant,
-            Incb::None | Incb::Extend | Incb::Linker => IncbState::None,
-        };
+        let incb_linker = matches!(props.indic_conjunct_break(), Incb::Linker);
         Self {
             prev: gcb,
             ri_odd: matches!(gcb, Gcb::RegionalIndicator),
             ext_pict,
-            incb,
+            incb_linker,
         }
     }
 
@@ -69,7 +60,7 @@ impl ClusterState {
                 || (matches!(prev, Gcb::LVT | Gcb::T) && gcb == Gcb::T)
                 || matches!(gcb, Gcb::Extend | Gcb::ZWJ | Gcb::SpacingMark)
                 || prev == Gcb::Prepend
-                || (self.incb == IncbState::Linker && next_incb == Incb::Consonant)
+                || (self.incb_linker && next_incb == Incb::Consonant)
                 || (self.ext_pict == ExtPictState::SeenZwj && next_ep)
                 || (gcb == Gcb::RegionalIndicator && self.ri_odd))
         };
@@ -85,14 +76,10 @@ impl ClusterState {
                 _ => ExtPictState::None,
             }
         };
-        self.incb = match next_incb {
-            Incb::Consonant => IncbState::Consonant,
-            Incb::Linker => match self.incb {
-                IncbState::Consonant | IncbState::Linker => IncbState::Linker,
-                IncbState::None => IncbState::None,
-            },
-            Incb::Extend => self.incb,
-            Incb::None => IncbState::None,
+        self.incb_linker = match next_incb {
+            Incb::Linker => true,
+            Incb::Extend => self.incb_linker,
+            Incb::None | Incb::Consonant => false,
         };
         is_break
     }
@@ -232,8 +219,17 @@ const fn is_safe_grapheme_break_between(left: char, right: char) -> bool {
             Gcb::Other | Gcb::Extend | Gcb::SpacingMark | Gcb::LV | Gcb::LVT | Gcb::V | Gcb::T
         ),
         Gcb::Other => match gl {
-            Gcb::Other | Gcb::LV | Gcb::LVT | Gcb::V | Gcb::T => true,
-            Gcb::Extend | Gcb::SpacingMark => !matches!(rp.indic_conjunct_break(), Incb::Consonant),
+            Gcb::Other
+            | Gcb::LV
+            | Gcb::LVT
+            | Gcb::V
+            | Gcb::T
+            | Gcb::Extend
+            | Gcb::SpacingMark => {
+                !matches!(rp.indic_conjunct_break(), Incb::Extend)
+                    && !(matches!(rp.indic_conjunct_break(), Incb::Consonant)
+                        && matches!(lp.indic_conjunct_break(), Incb::Linker | Incb::Extend))
+            }
             _ => false,
         },
         _ => false,

@@ -1,4 +1,4 @@
-//! Core Unicode 17.0.0 enumerated properties and packed 8-byte [`CharProps`].
+//! Core Unicode 18.0.0 enumerated properties and packed 8-byte [`CharProps`].
 
 use crate::Script;
 use crate::tables::{NONCHARACTER_RAW, PLANE14_IGNORABLE_RAW, PRIVATE_USE_RAW, UNASSIGNED_RAW};
@@ -257,7 +257,7 @@ impl WordBreak {
     }
 }
 
-/// Unicode 17.0.0 `Line_Break` (UAX #14, including `UnambiguousHyphen` / `HH`).
+/// Unicode 18.0.0 `Line_Break` (UAX #14, including `UnambiguousHyphen` / `HH`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 #[allow(missing_docs)]
@@ -387,7 +387,7 @@ impl LineBreakClass {
 /// All 15 per-scalar Unicode properties packed into one 8-byte aligned word.
 ///
 /// Bit layout:
-/// - `0..8`: `Script` (`0..=212`)
+/// - `0..8`: `Script` (`0..=214`)
 /// - `8..13`: `GeneralCategory` (`0..=29`)
 /// - `13..16`: `EastAsianWidth` (`0..=5`)
 /// - `16..21`: `BidiClass` (`0..=22`)

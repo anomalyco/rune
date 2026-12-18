@@ -43,7 +43,7 @@ procwatch = { workspace = true }
 rune-core = { workspace = true }
 rune-font = { workspace = true }
 rune-text-types = { workspace = true }
-# Unified Unicode 17.0.0 properties and script metadata.
+# Unified Unicode 18.0.0 properties and script metadata.
 rune-unicode = { workspace = true }
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
