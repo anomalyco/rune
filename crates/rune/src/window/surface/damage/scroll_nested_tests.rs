@@ -571,7 +571,9 @@ fn translucent_bordered_enclosing_card_preserves_pixel_exact_scroll_blit() {
             1223,
             false,
         ),
-        ("sharp tight border", 0.0, outer_clip, 0.0, 243, 1257, false),
+        // Vertical scroll with unrounded clip keeps the full x-span of the straight vertical
+        // border (axis-invariant candidate `[239..1261, 24..672]` beats the narrower core on area).
+        ("sharp tight border", 0.0, outer_clip, 0.0, 239, 1261, false),
         (
             "rounded plain clip",
             22.0,
@@ -583,8 +585,9 @@ fn translucent_bordered_enclosing_card_preserves_pixel_exact_scroll_blit() {
         ),
     ];
     for (label, card_r, clip, clip_r, expect_x0, expect_x1, with_sidebar) in cases {
+        let card = bordered_card([card_r; 4], 2.0, CARD_FILL, CARD_BORDER);
         let build = |sy: f32| {
-            let mut out = vec![bordered_card([card_r; 4], 2.0, CARD_FILL, CARD_BORDER)];
+            let mut out = vec![card];
             push_card_rows(&mut out, sy, clip, clip_r);
             if with_sidebar {
                 out.push(sidebar);
@@ -596,6 +599,16 @@ fn translucent_bordered_enclosing_card_preserves_pixel_exact_scroll_blit() {
             panic!("{label}: translucent bordered enclosing card must emit Plan::ScrollBlit");
         };
         assert_eq!(blit.delta(), (0, -24), "{label}");
+        let both = [
+            blit.src_x.min(blit.dst_x),
+            blit.src_y.min(blit.dst_y),
+            (blit.src_x + blit.width).max(blit.dst_x + blit.width),
+            (blit.src_y + blit.height).max(blit.dst_y + blit.height),
+        ];
+        assert!(
+            scroll::stationary_invariant(&card, both, 0, -24),
+            "{label}: trimmed blit+src {both:?} must satisfy stationary_invariant ({blit:?})",
+        );
         assert!(
             blit.dst_x >= expect_x0 && blit.dst_x + blit.width <= expect_x1,
             "{label}: blit {blit:?} must stay inside [{expect_x0}..{expect_x1}]",
@@ -612,8 +625,9 @@ fn translucent_bordered_enclosing_card_preserves_pixel_exact_scroll_blit() {
     }
 
     // 2. Horizontal scroll inside a translucent bordered rounded card also trims cleanly.
+    let h_card = bordered_card([22.0; 4], 2.0, CARD_FILL, CARD_BORDER);
     let build_horiz = |sx: f32| {
-        let mut out = vec![bordered_card([22.0; 4], 2.0, CARD_FILL, CARD_BORDER)];
+        let mut out = vec![h_card];
         for col in 0..50usize {
             let x = 240.0 + col as f32 * 24.0 - sx;
             if x + 24.0 <= 240.0 || x >= 1260.0 {
@@ -642,6 +656,16 @@ fn translucent_bordered_enclosing_card_preserves_pixel_exact_scroll_blit() {
         panic!("horizontal scroll in translucent bordered card must emit Plan::ScrollBlit");
     };
     assert_eq!(h_blit.delta(), (-24, 0));
+    let h_both = [
+        h_blit.src_x.min(h_blit.dst_x),
+        h_blit.src_y.min(h_blit.dst_y),
+        (h_blit.src_x + h_blit.width).max(h_blit.dst_x + h_blit.width),
+        (h_blit.src_y + h_blit.height).max(h_blit.dst_y + h_blit.height),
+    ];
+    assert!(
+        scroll::stationary_invariant(&h_card, h_both, -24, 0),
+        "horizontal trimmed blit+src {h_both:?} must satisfy stationary_invariant ({h_blit:?})",
+    );
     assert_card_blit_pixel_exact(&h0, &h1, h_blit, &h_draw, "horizontal bordered card");
 
     // 3. Non-enclosing translucent overlay painted on top of the scrolled rows (both unbordered

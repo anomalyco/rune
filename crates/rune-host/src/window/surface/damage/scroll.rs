@@ -29,8 +29,13 @@ use flat::{scroll_shared_opaque_interior, scroll_shared_shifted_opaque_interior}
 use geom::{
     Axis, MAX_LAYER_SCOPE_VISITS, clamp_blit_dst, disjoint_hazards_clear, is_opaque_shifted_rect,
     is_stationary_enclosing_scroll_layer, moved_by, safe_clip_rect, shift_rect_clamped,
-    stationary_invariant, validate_stream, visit_layer_scope_bounds, vote_key,
+    validate_stream, visit_layer_scope_bounds, vote_key,
 };
+#[cfg(not(any(test, feature = "test-hooks")))]
+use geom::stationary_invariant;
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub use geom::stationary_invariant;
 use occlude::{collect_stationary_occluders, subtract_later_occluders};
 #[doc(hidden)] pub use hint::{
     HintedScrollOutcome, ScrollPlanContext, detect_fast_scroll_delta, prefer_scroll_over_area,
