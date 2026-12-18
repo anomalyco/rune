@@ -76,12 +76,19 @@ impl Dictionary {
         // Direct case-only fix first (e.g. "paris" -> "Paris", "usa" -> "USA", or KEEPCASE
         // entries such as "Hello" -> "hello") when the input itself is not already accepted.
         if !self.check_for_suggest(&conv) {
-            if kind != CaseKind::InitCap {
-                let title = to_title_case(&conv);
-                if title.as_str() != conv.as_ref() {
-                    self.try_candidate(&title, &mut ctx);
-                }
+            let title = to_title_case(&conv);
+            if kind != CaseKind::InitCap && title.as_str() != conv.as_ref() {
+                self.try_candidate(&title, &mut ctx);
             }
+            self.words.for_each_onlyupcase_stem(&title, |stem| {
+                if ctx.is_done() {
+                    return true;
+                }
+                if stem != conv.as_ref() {
+                    self.try_candidate(stem, &mut ctx);
+                }
+                false
+            });
             if kind != CaseKind::AllCap && !ctx.is_done() {
                 let upper = conv.to_uppercase();
                 if upper.as_str() != conv.as_ref() {
