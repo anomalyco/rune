@@ -8,6 +8,7 @@ use super::chunks::Chunk;
 use super::prepared::{ProvidedHighlights, row_line_in};
 use super::{DiffMode, DiffState, FileUi, Gap, Row};
 use crate::diff::{FileDiff, LineKind, LineRef, Side, SplitRow};
+use crate::syntax::Highlight;
 
 /// Row-key category stored inline in [`CompactDiffKey`].
 #[repr(u8)]
@@ -229,20 +230,16 @@ impl DiffState {
             .or_else(|| self.attached_texts.get(&f)?.line(g.new.checked_add(off)?))
     }
 
-    /// Colour-only highlights of line `n` of `side` of file `f`, relative to the line.
-    pub(crate) fn highlights(
-        &self,
-        f: usize,
-        side: Side,
-        n: u32,
-    ) -> Vec<(std::ops::Range<usize>, crate::syntax::Paint)> {
-        let Some(file) = self.files.get(f) else { return Vec::new() };
+    /// Colour-only highlights of line `n` of `side` of file `f` into `out`, clearing it first.
+    fn highlights_into(&self, f: usize, side: Side, n: u32, out: &mut Vec<Highlight>) {
+        out.clear();
+        let Some(file) = self.files.get(f) else { return };
         if n == 0 {
-            return Vec::new();
+            return;
         }
         let lang = crate::syntax::lang_for_path(file.path());
         if self.highlighter.is_builtin() && !lang.is_some_and(crate::syntax::known) {
-            return Vec::new();
+            return;
         }
         let c = (n - 1) / CHUNK;
         let key = (f as u32, side, c);
@@ -269,7 +266,14 @@ impl DiffState {
             }
             chunk
         });
-        chunk.line_highlights(((n - 1) % CHUNK) as usize)
+        chunk.line_highlights_into(((n - 1) % CHUNK) as usize, out);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn highlights(&self, f: usize, side: Side, n: u32) -> Vec<Highlight> {
+        let mut out = Vec::new();
+        self.highlights_into(f, side, n, &mut out);
+        out
     }
 
     /// Resolved syntax highlights for `text` at `(file, at)` (delegates to the non-blocking
@@ -278,7 +282,9 @@ impl DiffState {
         if let Some(provider) = &self.highlight_provider {
             return if at.line > 0 { provider.line_highlights(file, at, text) } else { ProvidedHighlights::default() };
         }
-        ProvidedHighlights { runs: self.sync_highlights_for(file, at.side, at.line, text), pending: false }
+        let mut runs = Vec::new();
+        self.sync_highlights_for_into(file, at.side, at.line, text, &mut runs);
+        ProvidedHighlights { runs, pending: false }
     }
 
     /// Allocation-free memo fingerprint for row `r`'s provider-supplied highlights (`0` when unused).
@@ -290,35 +296,42 @@ impl DiffState {
         old.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ new.rotate_left(17)
     }
 
-    pub(crate) fn highlights_for(
-        &self,
-        f: usize,
-        side: Side,
-        n: u32,
-        text: &str,
-    ) -> Vec<(std::ops::Range<usize>, crate::syntax::Paint)> {
-        if let Some(provider) = &self.highlight_provider {
-            return if n > 0 { provider.line_highlights(f, LineRef::new(side, n), text).runs } else { Vec::new() };
-        }
-        self.sync_highlights_for(f, side, n, text)
+    pub(crate) fn highlights_for(&self, f: usize, side: Side, n: u32, text: &str) -> Vec<Highlight> {
+        let mut out = Vec::new();
+        self.highlights_for_into(f, side, n, text, &mut out);
+        out
     }
 
-    fn sync_highlights_for(
-        &self,
-        f: usize,
-        side: Side,
-        n: u32,
-        text: &str,
-    ) -> Vec<(std::ops::Range<usize>, crate::syntax::Paint)> {
-        if n > 0 && self.side_line(f, side, n) == Some(text) {
-            return self.highlights(f, side, n);
+    /// Writes resolved syntax highlights for `text` at `(f, side, n)` into `out`, clearing it
+    /// first and reusing its backing capacity when possible.
+    pub(crate) fn highlights_for_into(&self, f: usize, side: Side, n: u32, text: &str, out: &mut Vec<Highlight>) {
+        if let Some(provider) = &self.highlight_provider {
+            out.clear();
+            if n > 0 {
+                let runs = provider.line_highlights(f, LineRef::new(side, n), text).runs;
+                if runs.len() > out.capacity() {
+                    *out = runs;
+                } else {
+                    out.extend(runs);
+                }
+            }
+            return;
         }
-        let Some(file) = self.files.get(f) else { return Vec::new() };
+        self.sync_highlights_for_into(f, side, n, text, out);
+    }
+
+    fn sync_highlights_for_into(&self, f: usize, side: Side, n: u32, text: &str, out: &mut Vec<Highlight>) {
+        if n > 0 && self.side_line(f, side, n) == Some(text) {
+            self.highlights_into(f, side, n, out);
+            return;
+        }
+        out.clear();
+        let Some(file) = self.files.get(f) else { return };
         let lang = crate::syntax::lang_for_path(file.path());
         if self.highlighter.is_builtin() && !lang.is_some_and(crate::syntax::known) {
-            return Vec::new();
+            return;
         }
-        self.highlighter.highlight(lang, text).iter().cloned().collect()
+        out.extend_from_slice(&self.highlighter.highlight(lang, text));
     }
 
     /// Row `r`'s line number on `side`.

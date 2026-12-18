@@ -7,6 +7,7 @@ use std::ops::Range;
 use rune::{Color, Span, TextHighlight};
 
 use super::marks::clamp_char_range;
+use crate::syntax::Highlight;
 use crate::tokens::legible::{legible, opaque_over};
 
 /// Surface and contrast parameters for layering syntax runs over a diff line and optional
@@ -64,6 +65,105 @@ thread_local! {
         rune::register_thread_trim_hook(clear_cuts_scratch);
         RefCell::new(Vec::new())
     };
+
+    static CODE_SPANS_SCRATCH: RefCell<CodeSpansScratch> = {
+        rune::register_thread_rest_hook(clear_code_spans_scratch);
+        rune::register_thread_trim_hook(clear_code_spans_scratch);
+        RefCell::new(CodeSpansScratch::new())
+    };
+}
+
+/// Maximum capacity (in entries) retained by each buffer of [`CodeSpansScratch`] between diff
+/// code cells so a giant minified line cannot pin idle heap slack.
+const CODE_SPANS_SCRATCH_MAX_CAP: usize = 512;
+
+/// Reusable per-cell buffers for [`super::rows::code_spans`], kept separate from
+/// [`CUTS_SCRATCH`] so `layer` can borrow `CUTS_SCRATCH` without conflicting with these slices.
+pub(super) struct CodeSpansScratch {
+    pub(super) highlights: Vec<Highlight>,
+    pub(super) syntax: Vec<(Range<usize>, Color)>,
+    pub(super) words: Vec<Range<usize>>,
+}
+
+#[inline]
+fn reset_scratch_vec<T>(buf: &mut Vec<T>) {
+    buf.clear();
+    if buf.capacity() > CODE_SPANS_SCRATCH_MAX_CAP {
+        buf.shrink_to(CODE_SPANS_SCRATCH_MAX_CAP);
+    }
+}
+
+#[inline]
+fn release_scratch_vec<T>(buf: &mut Vec<T>) {
+    buf.clear();
+    buf.shrink_to_fit();
+}
+
+impl CodeSpansScratch {
+    const fn new() -> Self {
+        Self { highlights: Vec::new(), syntax: Vec::new(), words: Vec::new() }
+    }
+
+    fn finish(&mut self) {
+        reset_scratch_vec(&mut self.highlights);
+        reset_scratch_vec(&mut self.syntax);
+        reset_scratch_vec(&mut self.words);
+    }
+
+    fn release(&mut self) {
+        release_scratch_vec(&mut self.highlights);
+        release_scratch_vec(&mut self.syntax);
+        release_scratch_vec(&mut self.words);
+    }
+}
+
+struct CodeSpansScratchGuard<'a>(&'a mut CodeSpansScratch);
+
+impl CodeSpansScratchGuard<'_> {
+    #[inline]
+    fn get_mut(&mut self) -> &mut CodeSpansScratch {
+        self.0
+    }
+}
+
+impl Drop for CodeSpansScratchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.finish();
+    }
+}
+
+fn clear_code_spans_scratch() {
+    CODE_SPANS_SCRATCH
+        .try_with(|c| {
+            if let Ok(mut buf) = c.try_borrow_mut() {
+                buf.release();
+            }
+        })
+        .ok();
+}
+
+/// Runs `f` with the thread-local [`CodeSpansScratch`], falling back to a fresh local instance
+/// when re-entered (for example from a custom highlight provider or highlighter callback) or
+/// during thread teardown. Always clears and shrinks each buffer back to
+/// [`CODE_SPANS_SCRATCH_MAX_CAP`] on exit.
+pub(super) fn with_code_spans_scratch<R>(f: impl FnOnce(&mut CodeSpansScratch) -> R) -> R {
+    let mut slot = Some(f);
+    let result = CODE_SPANS_SCRATCH.try_with(|cell| {
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return None;
+        };
+        let f = slot.take().expect("closure runs once");
+        let mut scratch = CodeSpansScratchGuard(&mut guard);
+        Some(f(scratch.get_mut()))
+    });
+    match result {
+        Ok(Some(out)) => out,
+        _ => {
+            let mut local = CodeSpansScratch::new();
+            let f = slot.expect("closure runs once");
+            f(&mut local)
+        }
+    }
 }
 
 /// Spans for a line from its syntax colours and the byte ranges given `surface.word_fill` (word

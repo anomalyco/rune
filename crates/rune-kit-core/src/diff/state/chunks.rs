@@ -243,24 +243,26 @@ impl Chunk {
         Chunk { starts, runs, custom_colors }
     }
 
-    /// Slices the chunk's packed runs for line `line_in_chunk` (`0..128`), returning line-relative
-    /// byte ranges.
-    pub(super) fn line_highlights(&self, line_in_chunk: usize) -> Vec<Highlight> {
+    /// Slices the chunk's packed runs for line `line_in_chunk` (`0..128`) into `out`, clearing it
+    /// first and writing line-relative byte ranges while reusing its backing capacity.
+    pub(crate) fn line_highlights_into(&self, line_in_chunk: usize, out: &mut Vec<Highlight>) {
+        out.clear();
         let a = self.starts[line_in_chunk];
         let b = self.starts[line_in_chunk + 1].saturating_sub(1);
         if a >= b || self.runs.is_empty() {
-            return Vec::new();
+            return;
         }
         let first = self.runs.partition_point(|r| r.end <= a);
-        self.runs[first..]
-            .iter()
-            .take_while(|r| r.start < b)
-            .filter_map(|r| {
-                let s = r.start.max(a).saturating_sub(a);
-                let e = r.end.min(b).saturating_sub(a);
-                (s < e).then(|| (s as usize..e as usize, r.paint(&self.custom_colors)))
-            })
-            .collect()
+        for r in &self.runs[first..] {
+            if r.start >= b {
+                break;
+            }
+            let s = r.start.max(a).saturating_sub(a);
+            let e = r.end.min(b).saturating_sub(a);
+            if s < e {
+                out.push((s as usize..e as usize, r.paint(&self.custom_colors)));
+            }
+        }
     }
 
     /// The bytes this chunk holds: its struct size, line offsets, packed highlight runs, and

@@ -3,7 +3,7 @@
 use rune::{Color, Cursor, TextHighlight, icon, rich, text};
 
 use super::marks::{RowHighlights, clamp_char_range};
-use super::spans::{LineSurface, layer, tabbed};
+use super::spans::{LineSurface, layer, tabbed, with_code_spans_scratch};
 use super::*;
 use crate::tokens::legible::opaque_over;
 
@@ -60,11 +60,6 @@ pub(super) fn code_spans<'a>(
     row_fill: Color,
 ) -> (Color, Cow<'a, str>, Vec<rune::Span>, Vec<TextHighlight>, Vec<Range<usize>>) {
     let (display_raw, mut truncated) = truncate_shaped_line(c.text);
-    let syntax: Vec<(Range<usize>, Color)> = st
-        .highlights_for(f, src, n, c.text)
-        .into_iter()
-        .filter_map(|(r, p)| clamp_char_range(display_raw, r).map(|r| (r, l.syntax.paint(p))))
-        .collect();
     let word = l.tints(c.kind).map(|t| t.word);
     let surface = LineSurface {
         line_fill: row_fill,
@@ -72,12 +67,26 @@ pub(super) fn code_spans<'a>(
         word_fill: word,
         contrast_floor: l.text_floor,
     };
-    let words: Vec<Range<usize>> = if word.is_some() {
-        c.changes.iter().filter_map(|r| clamp_char_range(display_raw, r.clone())).collect()
-    } else {
-        Vec::new()
-    };
-    let (line_ink, spans) = layer(display_raw.len(), &syntax, &words, surface);
+    let (line_ink, spans) = with_code_spans_scratch(|scratch| {
+        st.highlights_for_into(f, src, n, c.text, &mut scratch.highlights);
+        scratch.syntax.clear();
+        scratch.syntax.reserve(scratch.highlights.len());
+        for (r, p) in &scratch.highlights {
+            if let Some(r) = clamp_char_range(display_raw, r.clone()) {
+                scratch.syntax.push((r, l.syntax.paint(*p)));
+            }
+        }
+        scratch.words.clear();
+        if word.is_some() {
+            scratch.words.reserve(c.changes.len());
+            for r in c.changes {
+                if let Some(r) = clamp_char_range(display_raw, r.clone()) {
+                    scratch.words.push(r);
+                }
+            }
+        }
+        layer(display_raw.len(), &scratch.syntax, &scratch.words, surface)
+    });
     let (mut shown, mut spans, mut highlights, mut pads) = tabbed(display_raw, spans, highlights, st.wraps());
     if shown.len() > MAX_SHAPED_LINE_BYTES {
         let cut = shown.floor_char_boundary(MAX_SHAPED_LINE_BYTES);

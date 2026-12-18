@@ -1,5 +1,16 @@
 //! Shared document inputs for rendering a complete document or one table at a time.
+use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
+
 use super::*;
+
+#[inline]
+fn default_block_key() -> Rc<str> {
+    thread_local! {
+        static DEFAULT_BLOCK_KEY: Rc<str> = Rc::from("b0");
+    }
+    DEFAULT_BLOCK_KEY.try_with(Rc::clone).unwrap_or_else(|_| Rc::from("b0"))
+}
 
 impl Markdown {
     pub(in crate::markdown) fn prepare_document(
@@ -37,7 +48,8 @@ impl Markdown {
         let keys = if self.block_keys.is_empty() {
             Vec::new()
         } else {
-            let mut by_start = std::collections::HashMap::with_capacity(self.block_keys.len());
+            let mut by_start: HashMap<usize, &str, BuildHasherDefault<rune_motion::Fx>> =
+                HashMap::with_capacity_and_hasher(self.block_keys.len(), BuildHasherDefault::default());
             for (offset, key) in &self.block_keys {
                 by_start.entry(*offset).or_insert(key.as_str());
             }
@@ -72,7 +84,7 @@ impl Markdown {
             tasks,
             task_base: 0,
             next_task: Cell::new(0),
-            current_block_key: RefCell::new("b0".into()),
+            current_block_key: RefCell::new(default_block_key()),
             current_top_block: Cell::new(0),
             doc_id: None,
             fence_doc: None,
@@ -80,5 +92,18 @@ impl Markdown {
             flow: Cell::default(),
             settled_greedy_tail: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_block_key_reuses_thread_local_rc() {
+        let a = default_block_key();
+        let b = default_block_key();
+        assert_eq!(&*a, "b0");
+        assert!(Rc::ptr_eq(&a, &b));
     }
 }

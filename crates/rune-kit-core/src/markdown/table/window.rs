@@ -1,8 +1,6 @@
-//! Windowed GFM table body rendering (`> 32` rows) backed by [`El::virtual_rows_erased`],
-//! decoupled `Rc`-chunked row mirroring (so `Parsed` stays uniquely owned for in-place streaming
-//! appends), and shared zero-shaping row-height estimation.
-
-use std::borrow::Cow;
+//! Windowed GFM table body rendering (`> 32` rows) backed by
+//! [`El::virtual_rows_erased_key_with`], decoupled `Rc`-chunked row mirroring (so `Parsed` stays
+//! uniquely owned for in-place streaming appends), and shared zero-shaping row-height estimation.
 
 use super::measure::SAMPLE_ROW_THRESHOLD;
 use super::super::render::Flow;
@@ -18,6 +16,30 @@ const MIRROR_CHUNK: usize = 64;
 
 /// Per-runtime byte budget for cached [`MirroredTable`] snapshots.
 const MIRROR_CACHE_BYTES: usize = 2 << 20;
+
+/// Stack-formats a windowed table body row key (`"r{i}"` in card mode, `"vr{i}"` otherwise) and
+/// passes it to `emit` without allocating (at most 22 UTF-8 bytes on 64-bit targets).
+#[inline]
+fn with_table_row_key(card: bool, mut index: usize, emit: &mut dyn FnMut(&str)) {
+    const _: () = assert!(usize::BITS <= 64);
+    let mut buf = [0u8; 24];
+    let mut start = buf.len();
+    loop {
+        start -= 1;
+        buf[start] = b'0' + (index % 10) as u8;
+        index /= 10;
+        if index == 0 {
+            break;
+        }
+    }
+    start -= 1;
+    buf[start] = b'r';
+    if !card {
+        start -= 1;
+        buf[start] = b'v';
+    }
+    emit(std::str::from_utf8(&buf[start..]).unwrap_or(""));
+}
 
 /// Zero-shaping outer height estimate (in points) for one GFM table body row.
 ///
@@ -562,10 +584,10 @@ impl Renderer<'_> {
             .transition(rune::Transition::none())
             .growth(rune::GrowthSpec::default())
             .virtual_selection_skip_eager(true)
-            .virtual_rows_erased(
+            .virtual_rows_erased_key_with(
                 row_count,
                 uniform_est,
-                move |_, i| if card { Cow::Owned(format!("r{i}")) } else { Cow::Owned(format!("vr{i}")) },
+                move |_, i, emit| with_table_row_key(card, i, emit),
                 move |_, i| build_snap.build_row(i),
             )
             .virtual_rows_version(prefix_ver)
@@ -588,5 +610,23 @@ impl Renderer<'_> {
         // Plain non-growth wrapper prevents `RemountBlocker::DirectInGrowth` even when `live_cols`
         // or an enclosing growth container wraps the table.
         col().w_full().transition(rune::Transition::none()).child(vrows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::with_table_row_key;
+
+    #[test]
+    fn table_row_keys_match_formatted_strings() {
+        for i in (0..=70).chain([usize::MAX]) {
+            let mut got_card = String::new();
+            with_table_row_key(true, i, &mut |k| got_card.push_str(k));
+            assert_eq!(got_card, format!("r{i}"));
+
+            let mut got_row = String::new();
+            with_table_row_key(false, i, &mut |k| got_row.push_str(k));
+            assert_eq!(got_row, format!("vr{i}"));
+        }
     }
 }

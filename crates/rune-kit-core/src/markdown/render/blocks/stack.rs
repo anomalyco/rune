@@ -610,3 +610,20 @@ impl Renderer<'_> {
         ret.unwrap()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use super::item_key;
+
+    #[test]
+    fn list_item_keys_match_formatted_strings() {
+        for k in 0..=70 {
+            let got = item_key(k);
+            let expected = format!("i{k}");
+            assert_eq!(&*got, expected);
+            assert_eq!(matches!(got, Cow::Borrowed(_)), k < 64);
+        }
+    }
+}

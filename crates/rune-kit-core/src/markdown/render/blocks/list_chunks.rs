@@ -7,6 +7,7 @@
 //! fan-out stays `<= 32` per level, `Commit` reuses whole flattened subtrees, and accessibility
 //! trees still expose `listitem`s directly under `list`.
 
+use std::borrow::Cow;
 use std::hash::Hash;
 use std::ops::Range;
 
@@ -21,6 +22,50 @@ use crate::markdown::{Block, BlockMap, bidi, memo, plain};
 /// Distinct memo tags (`7..=10` are taken by top-level chunks, windowed blocks, and diff lines).
 const LIST_LEAF_MEMO_TAG: u8 = 11;
 const LIST_GROUP_MEMO_TAG: u8 = 12;
+
+/// Static list group keys `"g0"`..`"g63"` to avoid `format!("g{g}")` heap allocations when
+/// building chunked list containers.
+#[rustfmt::skip]
+const GROUP_KEYS: [&str; 64] = [
+    "g0", "g1", "g2", "g3", "g4", "g5", "g6", "g7",
+    "g8", "g9", "g10", "g11", "g12", "g13", "g14", "g15",
+    "g16", "g17", "g18", "g19", "g20", "g21", "g22", "g23",
+    "g24", "g25", "g26", "g27", "g28", "g29", "g30", "g31",
+    "g32", "g33", "g34", "g35", "g36", "g37", "g38", "g39",
+    "g40", "g41", "g42", "g43", "g44", "g45", "g46", "g47",
+    "g48", "g49", "g50", "g51", "g52", "g53", "g54", "g55",
+    "g56", "g57", "g58", "g59", "g60", "g61", "g62", "g63",
+];
+
+/// Static list leaf-chunk keys `"c0"`..`"c63"` to avoid `format!("c{c}")` heap allocations when
+/// building chunked list leaves (`0..GROUP_SIZE`).
+#[rustfmt::skip]
+const CHUNK_KEYS: [&str; 64] = [
+    "c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7",
+    "c8", "c9", "c10", "c11", "c12", "c13", "c14", "c15",
+    "c16", "c17", "c18", "c19", "c20", "c21", "c22", "c23",
+    "c24", "c25", "c26", "c27", "c28", "c29", "c30", "c31",
+    "c32", "c33", "c34", "c35", "c36", "c37", "c38", "c39",
+    "c40", "c41", "c42", "c43", "c44", "c45", "c46", "c47",
+    "c48", "c49", "c50", "c51", "c52", "c53", "c54", "c55",
+    "c56", "c57", "c58", "c59", "c60", "c61", "c62", "c63",
+];
+
+#[inline]
+fn group_key(g: usize) -> Cow<'static, str> {
+    match GROUP_KEYS.get(g) {
+        Some(&s) => Cow::Borrowed(s),
+        None => Cow::Owned(format!("g{g}")),
+    }
+}
+
+#[inline]
+fn chunk_key(c: usize) -> Cow<'static, str> {
+    match CHUNK_KEYS.get(c) {
+        Some(&s) => Cow::Borrowed(s),
+        None => Cow::Owned(format!("c{c}")),
+    }
+}
 
 #[derive(Clone, Copy)]
 struct ListCtx<'a> {
@@ -287,7 +332,7 @@ impl Renderer<'_> {
                         self.next_task.set(task_at);
                         let mut local_space = space_init;
                         let mut sub_qpc = plain::QuotePlainCache::default();
-                        let mut g_col = col().key(format!("g{g}")).w_full();
+                        let mut g_col = col().key(group_key(g)).w_full();
                         for c in 0..GROUP_SIZE {
                             let l_start = g_start + c * LEAF_SIZE;
                             let leaf = self.render_list_item_range(
@@ -298,7 +343,7 @@ impl Renderer<'_> {
                                 dirs,
                                 &mut sub_qpc,
                             );
-                            g_col = g_col.child(leaf.key(format!("c{c}")));
+                            g_col = g_col.child(leaf.key(chunk_key(c)));
                         }
                         debug_assert_eq!(self.next_source.get(), src_at + plan.src_n);
                         debug_assert_eq!(self.next_diff.get(), diff_at + plan.diff_n);
@@ -314,7 +359,7 @@ impl Renderer<'_> {
             }
 
             let leaf_count = (g_end - g_start).div_ceil(LEAF_SIZE);
-            let mut g_col = col().key(format!("g{g}")).w_full();
+            let mut g_col = col().key(group_key(g)).w_full();
             for c in 0..leaf_count {
                 let l_start = g_start + c * LEAF_SIZE;
                 let l_end = (l_start + LEAF_SIZE).min(g_end);
@@ -344,7 +389,7 @@ impl Renderer<'_> {
                             debug_assert_eq!(self.next_source.get(), src_at + plan.src_n);
                             debug_assert_eq!(self.next_diff.get(), diff_at + plan.diff_n);
                             debug_assert_eq!(self.next_task.get(), task_at + plan.task_n);
-                            leaf.key(format!("c{c}"))
+                            leaf.key(chunk_key(c))
                         });
                         self.next_source.set(src_at + plan.src_n);
                         self.next_diff.set(diff_at + plan.diff_n);
@@ -356,10 +401,32 @@ impl Renderer<'_> {
                 let leaf = self.render_list_item_range(
                     ctx, l_start..l_end, true, space, dirs, quote_plain_cache,
                 );
-                g_col = g_col.child(leaf.key(format!("c{c}")));
+                g_col = g_col.child(leaf.key(chunk_key(c)));
             }
             root = root.child(g_col);
         }
         root
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use super::{chunk_key, group_key};
+
+    #[test]
+    fn list_group_and_chunk_keys_match_formatted_strings() {
+        for i in 0..=70 {
+            let g = group_key(i);
+            let expected_g = format!("g{i}");
+            assert_eq!(&*g, expected_g);
+            assert_eq!(matches!(g, Cow::Borrowed(_)), i < 64);
+
+            let c = chunk_key(i);
+            let expected_c = format!("c{i}");
+            assert_eq!(&*c, expected_c);
+            assert_eq!(matches!(c, Cow::Borrowed(_)), i < 64);
+        }
     }
 }

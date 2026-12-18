@@ -590,3 +590,309 @@ fn code_and_edit_code_snap_mid_utf8_word_changes() {
     assert_eq!((tabbed_out[0].start, tabbed_out[0].end), (5, 7));
     assert_eq!(&shown[5..7], "é");
 }
+
+#[test]
+fn highlights_for_into_and_code_spans_match_allocating_across_chunks_providers_and_reentrancy() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use super::super::Cell as DiffCell;
+    use super::super::rows::code_spans;
+    use crate::diff::{
+        DiffHighlightProvider, DiffState, FileDiff, LineKind, LineRef, ProvidedHighlights, Side,
+    };
+    use crate::syntax::{Highlighter, Paint};
+
+    let unpack = |spans: Vec<Span>| -> Vec<(u32, u32, Option<Color>, Option<Color>)> {
+        spans.into_iter().map(|s| (s.start, s.end, s.color, s.bg)).collect()
+    };
+
+    let mut lines: Vec<String> = vec![
+        String::from("let x = 1;"),
+        String::from("/* a"),
+        String::new(),
+        String::from("b */"),
+        String::from("\tfn foo() {}"),
+    ];
+    for n in 6..=135usize {
+        lines.push(format!("let v{n} = {n};"));
+    }
+    let mut new_text = lines.join("\n");
+    new_text.push('\n');
+
+    let accent = hex("#60a5fa").unwrap();
+    let mut diff = DiffState::new(vec![FileDiff::from_texts("a.rs", "old\n", &new_text)]);
+    diff.set_highlighter(Highlighter::new(move |_, src| {
+        let mut out = Vec::new();
+        let mut off = 0usize;
+        for (idx, line) in src.split('\n').enumerate() {
+            if line == "/* a" && src[off..].starts_with("/* a\n\nb */") {
+                out.push((off..off + "/* a\n\nb */".len(), Paint::Kind(Syntax::Comment)));
+            } else if line.starts_with("let ") || line.starts_with("\tfn ") {
+                let paint = if idx % 2 == 0 { Paint::Kind(Syntax::Keyword) } else { Paint::Color(accent) };
+                out.push((off..off + 3, paint));
+            }
+            off += line.len() + 1;
+        }
+        out
+    }));
+
+    let kit = Kit::neutral(true);
+    let look = Look::new(&kit, LookSpec::default());
+    let mut reused = Vec::new();
+    let reference = |st: &DiffState, line: &str, n: u32, changes: &[Range<usize>]| {
+        let syntax: Vec<(Range<usize>, Color)> = st
+            .highlights_for(0, Side::New, n, line)
+            .into_iter()
+            .filter_map(|(r, p)| clamp_char_range(line, r).map(|r| (r, look.syntax.paint(p))))
+            .collect();
+        let word = look.tints(LineKind::Added).map(|t| t.word);
+        let words: Vec<Range<usize>> = if word.is_some() {
+            changes.iter().filter_map(|r| clamp_char_range(line, r.clone())).collect()
+        } else {
+            Vec::new()
+        };
+        let surface = LineSurface {
+            line_fill: look.add.line,
+            base_ink: look.text,
+            word_fill: word,
+            contrast_floor: look.text_floor,
+        };
+        let (ink, spans) = layer(line.len(), &syntax, &words, surface);
+        let (shown, spans, _, pads) = tabbed(line, spans, Vec::new(), st.wraps());
+        (ink, shown.into_owned(), unpack(spans), pads)
+    };
+
+    // Exercise chunk 0 (including multi-line comment across blank line and tabs), chunk 1 (129..),
+    // line 0, and an edited line that bypasses the cached chunk.
+    for (n, text, changes) in [
+        (0u32, "let z = 0;", &[][..]),
+        (1, lines[0].as_str(), &[4..5][..]),
+        (2, lines[1].as_str(), &[][..]),
+        (3, lines[2].as_str(), &[][..]),
+        (4, lines[3].as_str(), &[0..1][..]),
+        (5, lines[4].as_str(), &[2..4][..]),
+        (128, lines[127].as_str(), &[4..7][..]),
+        (129, lines[128].as_str(), &[4..7][..]),
+        (135, lines[134].as_str(), &[][..]),
+        (1, "let edited = 2;", &[4..10][..]),
+    ] {
+        // Seed stale content to confirm highlights_for_into always clears first.
+        reused.push((0..1, Paint::Kind(Syntax::Deleted)));
+        let expected_hl = diff.highlights_for(0, Side::New, n, text);
+        diff.highlights_for_into(0, Side::New, n, text, &mut reused);
+        assert_eq!(reused, expected_hl, "line {n} ({text:?})");
+
+        let cell = DiffCell { kind: LineKind::Added, old: None, new: Some(n), text, changes, no_newline: false };
+        let (ink, shown, spans, _, pads) =
+            code_spans(&look, &diff, 0, &cell, Side::New, n, Vec::new(), look.add.line);
+        let (ref_ink, ref_shown, ref_spans, ref_pads) = reference(&diff, text, n, changes);
+        assert_eq!((ink, shown.into_owned(), unpack(spans), pads), (ref_ink, ref_shown, ref_spans, ref_pads));
+    }
+
+    // Custom provider: covers both growing out.capacity() and reusing existing capacity, plus n == 0.
+    struct StaticProvider(Vec<Highlight>);
+    impl DiffHighlightProvider for StaticProvider {
+        fn line_version(&self, _file: usize, _at: LineRef) -> u64 {
+            1
+        }
+        fn line_highlights(&self, _file: usize, _at: LineRef, _text: &str) -> ProvidedHighlights {
+            ProvidedHighlights { runs: self.0.clone(), pending: false }
+        }
+    }
+    let runs = vec![(0..3, Paint::Kind(Syntax::Keyword)), (4..5, Paint::Color(accent))];
+    diff.set_highlight_provider(Rc::new(StaticProvider(runs.clone())));
+    let mut fresh = Vec::new();
+    diff.highlights_for_into(0, Side::New, 1, "let x = 1;", &mut fresh);
+    assert_eq!(fresh, runs);
+    let cap_after_first = fresh.capacity();
+    fresh.push((9..10, Paint::Kind(Syntax::Number)));
+    diff.highlights_for_into(0, Side::New, 1, "let x = 1;", &mut fresh);
+    assert_eq!(fresh, runs);
+    assert!(fresh.capacity() >= cap_after_first);
+    diff.highlights_for_into(0, Side::New, 0, "let x = 1;", &mut fresh);
+    assert!(fresh.is_empty());
+
+    // Re-entrant custom provider calling code_spans while the outer TLS scratch is borrowed must
+    // fall back to a local scratch without panicking and return bit-identical spans for both calls.
+    let mut inner = DiffState::new(vec![FileDiff::from_texts("b.rs", "y\n", "let beta = 2;\n")]);
+    inner.set_highlight_provider(Rc::new(StaticProvider(vec![(4..8, Paint::Color(Color::WHITE))])));
+    let inner_changes = [0..3];
+    let inner_cell = DiffCell {
+        kind: LineKind::Added,
+        old: None,
+        new: Some(1),
+        text: "let beta = 2;",
+        changes: &inner_changes,
+        no_newline: false,
+    };
+    let expected_inner = unpack(
+        code_spans(&look, &inner, 0, &inner_cell, Side::New, 1, Vec::new(), look.add.line).2,
+    );
+
+    struct ReentrantProvider {
+        reentered: Cell<bool>,
+        inner: DiffState,
+        inner_out: RefCell<Vec<(u32, u32, Option<Color>, Option<Color>)>>,
+        accent: Color,
+    }
+    impl DiffHighlightProvider for ReentrantProvider {
+        fn line_version(&self, _file: usize, _at: LineRef) -> u64 {
+            1
+        }
+        fn line_highlights(&self, _file: usize, _at: LineRef, _text: &str) -> ProvidedHighlights {
+            if !self.reentered.get() {
+                self.reentered.set(true);
+                let inner_kit = Kit::neutral(true);
+                let inner_look = Look::new(&inner_kit, LookSpec::default());
+                let changes = [0..3];
+                let cell = DiffCell {
+                    kind: LineKind::Added,
+                    old: None,
+                    new: Some(1),
+                    text: "let beta = 2;",
+                    changes: &changes,
+                    no_newline: false,
+                };
+                let (_, _, spans, _, _) =
+                    code_spans(&inner_look, &self.inner, 0, &cell, Side::New, 1, Vec::new(), inner_look.add.line);
+                *self.inner_out.borrow_mut() = spans.into_iter().map(|s| (s.start, s.end, s.color, s.bg)).collect();
+            }
+            ProvidedHighlights { runs: vec![(0..3, Paint::Color(self.accent))], pending: false }
+        }
+    }
+
+    let provider = Rc::new(ReentrantProvider {
+        reentered: Cell::new(false),
+        inner,
+        inner_out: RefCell::new(Vec::new()),
+        accent,
+    });
+    let mut outer = DiffState::new(vec![FileDiff::from_texts("a.rs", "x\n", "let alpha = 1;\n")]);
+    outer.set_highlight_provider(Rc::clone(&provider) as Rc<dyn DiffHighlightProvider>);
+    let outer_changes = [4..9];
+    let outer_cell = DiffCell {
+        kind: LineKind::Added,
+        old: None,
+        new: Some(1),
+        text: "let alpha = 1;",
+        changes: &outer_changes,
+        no_newline: false,
+    };
+    let (_, _, outer_spans, _, _) =
+        code_spans(&look, &outer, 0, &outer_cell, Side::New, 1, Vec::new(), look.add.line);
+    assert!(provider.reentered.get());
+    assert_eq!(*provider.inner_out.borrow(), expected_inner);
+
+    let mut plain_outer = DiffState::new(vec![FileDiff::from_texts("a.rs", "x\n", "let alpha = 1;\n")]);
+    plain_outer.set_highlight_provider(Rc::new(StaticProvider(vec![(0..3, Paint::Color(accent))])));
+    let (_, _, expected_outer, _, _) =
+        code_spans(&look, &plain_outer, 0, &outer_cell, Side::New, 1, Vec::new(), look.add.line);
+    assert_eq!(unpack(outer_spans), unpack(expected_outer));
+}
+
+#[test]
+fn code_spans_reuses_bounds_and_releases_scratch_buffers() {
+    use std::rc::Rc;
+
+    use rune::{Cx, Env, Runtime, col};
+
+    use super::super::Cell as DiffCell;
+    use super::super::rows::code_spans;
+    use crate::diff::{
+        DiffHighlightProvider, DiffState, FileDiff, LineKind, LineRef, ProvidedHighlights, Side,
+    };
+    use crate::syntax::Paint;
+
+    struct VecProvider(Vec<Highlight>);
+    impl DiffHighlightProvider for VecProvider {
+        fn line_version(&self, _file: usize, _at: LineRef) -> u64 {
+            1
+        }
+        fn line_highlights(&self, _file: usize, _at: LineRef, _text: &str) -> ProvidedHighlights {
+            ProvidedHighlights { runs: self.0.clone(), pending: false }
+        }
+    }
+
+    let big_line = "a".repeat(2_048);
+    let big_changes: Vec<Range<usize>> = (0..700).map(|i| i * 2..i * 2 + 1).collect();
+    let big_runs: Vec<Highlight> = (0..700).map(|i| (i * 2..i * 2 + 1, Paint::Color(Color::WHITE))).collect();
+    let mut big_diff = DiffState::new(vec![FileDiff::from_texts("big.rs", "x\n", &format!("{big_line}\n"))]);
+    big_diff.set_highlight_provider(Rc::new(VecProvider(big_runs)));
+
+    let kit = Kit::neutral(true);
+    let look = Look::new(&kit, LookSpec::default());
+    let big_cell = DiffCell {
+        kind: LineKind::Added,
+        old: None,
+        new: Some(1),
+        text: &big_line,
+        changes: &big_changes,
+        no_newline: false,
+    };
+    let (_, _, spans, _, _) =
+        code_spans(&look, &big_diff, 0, &big_cell, Side::New, 1, Vec::new(), look.add.line);
+    assert_eq!(spans.len(), 700);
+
+    let (caps, ptrs) = CODE_SPANS_SCRATCH.with_borrow(|s| {
+        assert!(s.highlights.is_empty() && s.syntax.is_empty() && s.words.is_empty());
+        let caps = (s.highlights.capacity(), s.syntax.capacity(), s.words.capacity());
+        assert!(caps.0 > 0 && caps.0 <= CODE_SPANS_SCRATCH_MAX_CAP, "highlights cap={}", caps.0);
+        assert!(caps.1 > 0 && caps.1 <= CODE_SPANS_SCRATCH_MAX_CAP, "syntax cap={}", caps.1);
+        assert!(caps.2 > 0 && caps.2 <= CODE_SPANS_SCRATCH_MAX_CAP, "words cap={}", caps.2);
+        (caps, (s.highlights.as_ptr(), s.syntax.as_ptr(), s.words.as_ptr()))
+    });
+
+    // Subsequent small cell reuses the exact pooled buffers without reallocating.
+    let small_changes = [0..3];
+    let mut small_diff = DiffState::new(vec![FileDiff::from_texts("s.rs", "x\n", "let a = 1;\n")]);
+    small_diff.set_highlight_provider(Rc::new(VecProvider(vec![(0..3, Paint::Color(Color::WHITE))])));
+    let small_cell = DiffCell {
+        kind: LineKind::Added,
+        old: None,
+        new: Some(1),
+        text: "let a = 1;",
+        changes: &small_changes,
+        no_newline: false,
+    };
+    let (_, _, small_spans, _, _) =
+        code_spans(&look, &small_diff, 0, &small_cell, Side::New, 1, Vec::new(), look.add.line);
+    assert_eq!(small_spans.len(), 1);
+    CODE_SPANS_SCRATCH.with_borrow(|s| {
+        assert!(s.highlights.is_empty() && s.syntax.is_empty() && s.words.is_empty());
+        assert_eq!((s.highlights.capacity(), s.syntax.capacity(), s.words.capacity()), caps);
+        assert_eq!((s.highlights.as_ptr(), s.syntax.as_ptr(), s.words.as_ptr()), ptrs);
+    });
+
+    let assert_released = |ctx: &str| {
+        CODE_SPANS_SCRATCH.with_borrow(|s| {
+            assert_eq!(s.highlights.capacity(), 0, "{ctx}: highlights");
+            assert_eq!(s.syntax.capacity(), 0, "{ctx}: syntax");
+            assert_eq!(s.words.capacity(), 0, "{ctx}: words");
+        });
+    };
+
+    clear_code_spans_scratch();
+    assert_released("direct clear");
+
+    // Verify both registered thread hooks: resting one runtime while a sibling stays active runs
+    // thread trim hooks; resting the final runtime runs thread rest hooks.
+    let mut rt_a = Runtime::new((), |_: &(), _: &mut Cx<()>| col(), (100.0, 100.0), Env::new(true, 1.0));
+    let mut rt_b = Runtime::new((), |_: &(), _: &mut Cx<()>| col(), (100.0, 100.0), Env::new(true, 1.0));
+    rt_a.frame(0.0);
+    rt_b.frame(0.0);
+
+    let _ = code_spans(&look, &small_diff, 0, &small_cell, Side::New, 1, Vec::new(), look.add.line);
+    CODE_SPANS_SCRATCH.with_borrow(|s| {
+        assert!(s.highlights.capacity() > 0 && s.syntax.capacity() > 0 && s.words.capacity() > 0);
+    });
+    rt_b.rest();
+    assert_released("thread trim hook");
+
+    let _ = code_spans(&look, &small_diff, 0, &small_cell, Side::New, 1, Vec::new(), look.add.line);
+    CODE_SPANS_SCRATCH.with_borrow(|s| {
+        assert!(s.highlights.capacity() > 0 && s.syntax.capacity() > 0 && s.words.capacity() > 0);
+    });
+    rt_a.rest();
+    assert_released("thread rest hook");
+}
