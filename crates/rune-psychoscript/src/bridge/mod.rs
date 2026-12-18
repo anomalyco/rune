@@ -345,6 +345,7 @@ pub(crate) struct JsonParseRoot(pub(crate) psychoscript::Root);
 struct LimitsKey {
     timeout_ms: Option<u64>,
     max_output_bytes: Option<usize>,
+    max_result_bytes: Option<usize>,
     max_heap_bytes: Option<u64>,
     max_value_depth: Option<usize>,
     max_source_bytes: Option<usize>,
@@ -353,6 +354,10 @@ struct LimitsKey {
     max_objects: Option<usize>,
     max_strings: Option<usize>,
     max_array_length: Option<usize>,
+    name_max_objects: Option<&'static str>,
+    name_max_strings: Option<&'static str>,
+    name_max_heap_bytes: Option<&'static str>,
+    name_max_result_bytes: Option<&'static str>,
     clock_thread_cpu: bool,
 }
 
@@ -361,6 +366,7 @@ impl From<psychoscript::Limits> for LimitsKey {
         let psychoscript::Limits {
             timeout_ms,
             max_output_bytes,
+            max_result_bytes,
             max_heap_bytes,
             max_value_depth,
             max_source_bytes,
@@ -370,10 +376,18 @@ impl From<psychoscript::Limits> for LimitsKey {
             max_objects,
             max_strings,
             max_array_length,
+            names:
+                psychoscript::LimitNames {
+                    max_objects: name_max_objects,
+                    max_strings: name_max_strings,
+                    max_heap_bytes: name_max_heap_bytes,
+                    max_result_bytes: name_max_result_bytes,
+                },
         } = l;
         LimitsKey {
             timeout_ms,
             max_output_bytes,
+            max_result_bytes,
             max_heap_bytes,
             max_value_depth,
             max_source_bytes,
@@ -382,6 +396,10 @@ impl From<psychoscript::Limits> for LimitsKey {
             max_objects,
             max_strings,
             max_array_length,
+            name_max_objects,
+            name_max_strings,
+            name_max_heap_bytes,
+            name_max_result_bytes,
             clock_thread_cpu: clock == psychoscript::Clock::ThreadCpu,
         }
     }
