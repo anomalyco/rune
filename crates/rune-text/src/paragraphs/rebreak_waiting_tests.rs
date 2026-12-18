@@ -177,7 +177,7 @@ fn narrow_and_widen_skip_remeasuring_fitting_runs_and_match_cold_before_and_afte
 }
 
 #[test]
-fn narrow_past_fit_min_content_and_fractional_line_height_still_remeasure() {
+fn narrow_past_fit_and_min_content_remeasure_while_fractional_lh_reuses() {
     let style = TextStyle::new(14.0, 400.0).lh(20.0);
     let scale = 1.0;
     let (doc, ranges) = build_doc(120, |i| format!("line {i:03} short text"));
@@ -217,7 +217,7 @@ fn narrow_past_fit_min_content_and_fractional_line_height_still_remeasure() {
         assert_full_parity(&drain_isolated(&pl_wide), &cold, &samples, "min-to-300");
     }
 
-    // 3. Fractional line height (`.lh(19.3)`) must conservatively rescan even when lines still fit.
+    // 3. Fractional line height (`.lh(19.3)`) reuses fitting waiting runs with bit-exact parity.
     {
         let frac_style = TextStyle::new(14.0, 400.0).lh(19.3);
         let frac_spec = editor_input(&doc, &[], frac_style);
@@ -228,8 +228,10 @@ fn narrow_past_fit_min_content_and_fractional_line_height_still_remeasure() {
         assert!(pl0.waiting());
         let _ = layout::take_rebreak_run_rescans();
         let pl1 = relayout(&mut ts, &frac_spec, true, scale, Some(300.0), Alignment::Start, pl0, false, "frac-lh");
-        assert!(layout::take_rebreak_run_rescans() >= 1, "fractional line height must rescan waiting run");
-        assert_full_parity(&drain_isolated(&pl1), &cold_drained(&frac_spec, true, scale, Some(300.0), Alignment::Start), &samples, "frac-lh");
+        assert_eq!(layout::take_rebreak_run_rescans(), 0, "fitting fractional line height waiting run must be reused");
+        let cold = cold_drained(&frac_spec, true, scale, Some(300.0), Alignment::Start);
+        assert_eq!(pl1.height.to_bits(), cold.height.to_bits(), "frac-lh pre-fill height");
+        assert_full_parity(&drain_isolated(&pl1), &cold, &samples, "frac-lh");
     }
 }
 
@@ -604,5 +606,43 @@ fn post_splice_blank_separator_edits_and_unseeded_self_heal_avoid_fill_scans() {
         assert!(!pl.waiting(), "{mode}: drain must complete");
         assert_eq!(pl.cache_cost(), cold_dn.cache_cost(), "{mode}: drained cache_cost parity");
         assert_full_parity(&pl, &cold_dn, &samples_dn, mode);
+    }
+}
+
+#[test]
+fn fractional_scale_rebreak_reuses_fitting_run_after_wrapping_header() {
+    let style = TextStyle::new(14.0, 400.0).lh(17.5);
+    let (doc, ranges) = build_doc(160, |i| {
+        if i == 0 {
+            "header line wide enough to wrap cleanly when narrowed past three hundred logical points ok".to_string()
+        } else {
+            format!("row {i:03} ok")
+        }
+    });
+    let samples = [0, ranges[0].0 + 20, ranges[10].0, ranges[80].0 + 4, ranges[159].1];
+    let spec = editor_input(&doc, &[], style);
+
+    for scale in [1.25_f32, 1.333] {
+        for use_owned in [false, true] {
+            let label = format!("scale={scale}/owned={use_owned}");
+            let (wide_w, narrow_w) = (1000.0 * scale, 300.0 * scale);
+            let mut ts = local_text_system();
+            let TextLayout::Paragraphs(pl0) = ts.layout_text(&spec, true, scale, Some(wide_w), Alignment::Start, None) else {
+                panic!("{label}: expected initial ParagraphLayout");
+            };
+            assert!(pl0.waiting(), "{label}: expected waiting run");
+            let _ = layout::take_rebreak_run_rescans();
+            let pl1 = relayout(&mut ts, &spec, true, scale, Some(narrow_w), Alignment::Start, pl0.clone(), use_owned, &label);
+            assert_eq!(layout::take_rebreak_run_rescans(), 0, "{label}: fitting fractional-height waiting run must not rescan");
+            assert!(pl1.waiting(), "{label}: waiting run must remain deferred");
+            assert!(pl1.total_visual_lines() > pl0.total_visual_lines(), "{label}: eager header line must wrap");
+
+            let mut cold_ts = local_text_system();
+            let TextLayout::Paragraphs(cold_pre) = cold_ts.layout_text(&spec, true, scale, Some(narrow_w), Alignment::Start, None) else {
+                panic!("{label}: expected cold pre-fill ParagraphLayout");
+            };
+            assert_prefill_parity(&pl1, &cold_pre, &label);
+            assert_full_parity(&drain_isolated(&pl1), &cold_drained(&spec, true, scale, Some(narrow_w), Alignment::Start), &samples, &label);
+        }
     }
 }

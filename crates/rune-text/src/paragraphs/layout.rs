@@ -476,8 +476,6 @@ impl TextSystem {
                 p.shaped_epoch.get() == self.shaped_epoch && p.text_indent == 0.0 && p.hanging_indent == spec.hanging_indent && p.line_layouts.is_empty() && p.line_widgets.is_empty()
                     && p.lazy.as_deref().is_some_and(|l| l.has_config_parity(spec, scale, style_key, forced, start_flow) && !l.ascii.narrow(p.max_width) && !l.ascii.narrow(max_width))
             });
-        let can_keep_waiting_runs = can_rebreak_waiting && line.fract() == 0.0
-            && source.prev().and_then(|p| p.lazy.as_deref()).is_some_and(|l| l.ascii.height.fract() == 0.0);
         let can_rebreak_fw_cached = can_rebreak_waiting && can_fw_now
             && source.prev().and_then(|p| p.lazy.as_deref()).is_some_and(|l| l.wrap_cache.is_some());
 
@@ -706,11 +704,13 @@ impl TextSystem {
                 let waiting_rebreak = kept_idx.and_then(|oi| {
                     let old = source.old_slice();
                     let o = &old[oi];
-                    (!o.is_shaped() && (rebreak || (o.is_fixed_wrap() && !can_fw_now))).then(|| (o.is_run(), o.is_fixed_wrap(), o.height, o.widths[0], o.lines, o.key, oi.checked_sub(1).map_or(start_flow, |i| old[i].flow())))
+                    (!o.is_shaped() && (rebreak || (o.is_fixed_wrap() && !can_fw_now))).then(|| (o.is_run(), o.is_fixed_wrap(), o.widths[0], o.lines, o.key, oi.checked_sub(1).map_or(start_flow, |i| old[i].flow())))
                 });
-                if let Some((is_run, is_fixed_wrap, o_height, o_width, o_lines, o_key, prev_from)) = waiting_rebreak {
+                if let Some((is_run, is_fixed_wrap, o_width, o_lines, o_key, prev_from)) = waiting_rebreak {
                     let from = last_placed_flow;
-                    if !is_fixed_wrap && can_keep_waiting_runs && old_span.is_some() && is_run && o_height.fract() == 0.0 && from == prev_from && lazy::AsciiLine::fits_one_line(o_width, max_width) {
+                    if !is_fixed_wrap && can_rebreak_waiting && old_span.is_some() && is_run && from == prev_from && lazy::AsciiLine::fits_one_line(o_width, max_width) {
+                        #[cfg(debug_assertions)]
+                        if let (Some(oi), Some(pl)) = (kept_idx, source.prev().and_then(|p| p.lazy.as_deref())) { debug_assert_eq!(source.old_slice()[oi].height.to_bits(), (lazy::advance_waiting_y(0.0, o_lines, pl.ascii.height) as f32).to_bits()); }
                         let flow = f.2;
                         place_one(ts, ascii, source, f, kept_idx);
                         last_placed_flow = flow;
