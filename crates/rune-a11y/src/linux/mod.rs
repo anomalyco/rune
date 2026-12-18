@@ -5,6 +5,7 @@
 
 mod adapter;
 mod bus;
+mod collection;
 mod context;
 mod hypertext;
 mod interfaces;
@@ -16,6 +17,8 @@ mod wrapper;
 
 #[cfg(test)]
 mod adapter_tests;
+#[cfg(test)]
+mod collection_tests;
 #[cfg(test)]
 mod hypertext_tests;
 #[cfg(test)]

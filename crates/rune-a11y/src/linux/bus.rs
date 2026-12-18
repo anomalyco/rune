@@ -11,12 +11,10 @@ use crate::model::NodeId;
 
 use super::context::get_or_init_app_context;
 use super::interfaces::{
-    ActionInterface, ApplicationInterface, CacheInterface, ComponentInterface, DocumentInterface,
-    EditableTextInterface, HyperlinkInterface, HypertextInterface, ImageInterface,
-    NodeAccessibleInterface,
-    RootAccessibleInterface, SelectionInterface, TableCellInterface, TableInterface, TextInterface,
-    ValueInterface,
-    cache_item_for_node,
+    ActionInterface, ApplicationInterface, CacheInterface, CollectionInterface, ComponentInterface,
+    DocumentInterface, EditableTextInterface, HyperlinkInterface, HypertextInterface,
+    ImageInterface, NodeAccessibleInterface, RootAccessibleInterface, SelectionInterface,
+    TableCellInterface, TableInterface, TextInterface, ValueInterface, cache_item_for_node,
 };
 use super::node::{PlatformNode, PlatformRoot};
 use super::wire::{
@@ -105,6 +103,12 @@ impl Bus {
         if new_interfaces.contains(Interface::Action) {
             self.conn.serve_at(path.as_str(), ActionInterface::new(node.clone()));
         }
+        if new_interfaces.contains(Interface::Collection) {
+            self.conn.serve_at(
+                path.as_str(),
+                CollectionInterface::new(bus_name.clone(), node.clone()),
+            );
+        }
         if new_interfaces.contains(Interface::Component) {
             self.conn.serve_at(path.as_str(), ComponentInterface::new(bus_name.clone(), node.clone()));
         }
@@ -153,6 +157,7 @@ impl Bus {
         let all = [
             Interface::Accessible,
             Interface::Action,
+            Interface::Collection,
             Interface::Component,
             Interface::Document,
             Interface::EditableText,
