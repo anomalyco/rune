@@ -3379,6 +3379,8 @@ pub mod scroll {
     mod end_padding_tests;
     #[path = "scroll/overscroll_tests.rs"]
     mod overscroll_tests;
+    #[path = "scroll/mouse_drag_tests.rs"]
+    mod mouse_drag_tests;
     #[path = "scroll/touch_bounce_tests.rs"]
     mod touch_bounce_tests;
     #[path = "scroll/touch_coast_tests.rs"]
