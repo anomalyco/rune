@@ -151,7 +151,9 @@ impl PaintContentTextCoreExt for RuntimeCore {
             && (scale_motion != ScaleMotion::Still
                 || rotated
                 || (self.text.outline_gliding() && (subpx_glide || rtl_opening || self.motion.wrap_glides.contains_key(&node_id))));
-        let place_masks = if has_grad || has_path {
+        // A settle can be the last frame the host paints. Resting glyphs
+        // need their atlas masks now, without an outline landing frame.
+        let place_masks = if has_grad || has_path || (self.settled && !moving_outline) {
             self.text.set_emit(crate::text::outline::Emit::Atlas);
             false
         } else {

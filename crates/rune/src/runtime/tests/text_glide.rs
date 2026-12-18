@@ -139,3 +139,34 @@ fn a_glide_lands_on_the_resting_frame() {
     assert!(bytes(&rt) == bytes(&still), "the landed card draws as a still one");
 }
 
+/// A hard settle paints the final masks now. A normal spring still has its
+/// outline landing frame, but here there may never be another frame.
+#[test]
+fn settling_an_outline_glide_draws_the_resting_masks_immediately() {
+    let mut rt = Runtime::new(Card { at: [0.0; 2], spring: 0.3 }, card, (240.0, 120.0), Env::new(true, 2.0));
+    rt.set_font_smoothing(crate::FontSmoothing::WindfoilChromium);
+    rt.frame(0.0);
+    let glyphs = |rt: &Runtime<Card>| {
+        let mut counts = [0, 0];
+        for q in rt.instances.iter().filter(|q| q.params[1] == KIND_GLYPH) {
+            counts[usize::from(q.radii[3] > 0.0)] += 1;
+        }
+        counts
+    };
+    let still = glyphs(&rt);
+    assert!(still[0] > 0 && still[1] == 0);
+    rt.update(|s, tx| { s.at[0] = 13.0; tx.animated(); });
+    for _ in 0..8 {
+        rt.frame(1.0 / 120.0);
+        if glyphs(&rt)[1] > 0 { break; }
+    }
+    assert!(glyphs(&rt)[1] > 0, "the moving text must draw from outlines");
+    rt.update(|_, tx| tx.settle());
+    let active = rt.frame(1.0 / 120.0);
+    assert_eq!(glyphs(&rt), still, "the first settled paint already uses masks");
+    assert!(!active);
+    assert!(rt.next_wake().is_none());
+    let ink = ink_at(&rt);
+    assert!(!rt.frame(1.0 / 120.0));
+    assert_eq!(ink, ink_at(&rt));
+}

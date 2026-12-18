@@ -1,0 +1,1 @@
+- Keep the caret clear of a message as it leaves an empty editor. Typing again brings the caret back immediately.
