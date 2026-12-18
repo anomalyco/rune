@@ -1,6 +1,8 @@
 use std::sync::{Arc, Mutex};
 
-use super::macos::{map_av_authorization_status, usage_description_key};
+use super::macos::{
+    is_valid_usage_description, map_av_authorization_status, usage_description_key,
+};
 use super::{
     Permission, PermissionStatus, PrivacyError, SystemSettingsPane, clear_headless_state,
     clear_headless_status, macos_settings_uri, open_privacy_settings, open_settings_supported,
@@ -201,4 +203,16 @@ fn headless_overrides_request_and_settings_recording() {
     assert!(take_open_settings_requests().is_empty());
 
     clear_headless_state();
+}
+
+#[test]
+fn usage_description_validation_rejects_missing_and_blank() {
+    // Non-`NSString` `Info.plist` entries are rejected via `isKindOfClass:` in `macos::live`
+    // before reaching `is_valid_usage_description`.
+    assert!(!is_valid_usage_description(None));
+    assert!(!is_valid_usage_description(Some("")));
+    assert!(!is_valid_usage_description(Some("   \n\t")));
+    assert!(!is_valid_usage_description(Some("\u{00A0}\u{2003}")));
+    assert!(is_valid_usage_description(Some("Needed for voice")));
+    assert!(is_valid_usage_description(Some("  Needed for voice  ")));
 }

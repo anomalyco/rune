@@ -28,6 +28,16 @@ pub(super) const fn usage_description_key(permission: Permission) -> Option<&'st
     }
 }
 
+/// Returns `true` when an `Info.plist` usage-description string is present and contains at least
+/// one non-whitespace Unicode scalar.
+///
+/// The macOS backend verifies `isKindOfClass:[NSString class]` before reading the value so
+/// non-`NSString` `Info.plist` entries (such as booleans, numbers, arrays, or dictionaries) are
+/// rejected alongside missing, empty, or whitespace-only strings before calling TCC.
+pub(super) fn is_valid_usage_description(val: Option<&str>) -> bool {
+    val.is_some_and(|s| !s.trim().is_empty())
+}
+
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 pub(super) mod live {
@@ -41,7 +51,7 @@ pub(super) mod live {
         from_objc_bool, lookup_class, msg_send,
     };
 
-    use super::{map_av_authorization_status, usage_description_key};
+    use super::{is_valid_usage_description, map_av_authorization_status, usage_description_key};
     use crate::privacy::{Permission, PermissionStatus};
 
     type Callback = Box<dyn FnOnce(PermissionStatus) + Send>;
@@ -57,13 +67,85 @@ pub(super) mod live {
         static kAXTrustedCheckOptionPrompt: *const AnyObject;
     }
 
-    // SAFETY: Standard macOS 10.15+ TCC preflight/request symbols in `CoreGraphics.framework`.
-    #[link(name = "CoreGraphics", kind = "framework")]
-    unsafe extern "C" {
-        fn CGPreflightScreenCaptureAccess() -> u8;
-        fn CGRequestScreenCaptureAccess() -> u8;
-        fn CGPreflightListenEventAccess() -> u8;
-        fn CGRequestListenEventAccess() -> u8;
+    const COREGRAPHICS_PATH: &CStr =
+        c"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics";
+
+    type CgAccessFn = unsafe extern "C" fn() -> bool;
+
+    struct CoreGraphicsTcc {
+        preflight_screen_capture: Option<CgAccessFn>,
+        request_screen_capture: Option<CgAccessFn>,
+        preflight_listen_event: Option<CgAccessFn>,
+        request_listen_event: Option<CgAccessFn>,
+    }
+
+    static CORE_GRAPHICS_TCC: OnceLock<CoreGraphicsTcc> = OnceLock::new();
+
+    /// Resolves a macOS 10.15+ CoreGraphics TCC function returning C `bool` from `handle`.
+    ///
+    /// # Safety
+    /// `handle` must be `libc::RTLD_DEFAULT` or a `CoreGraphics.framework` handle kept open for
+    /// the process lifetime, and `name` must name a C function with signature `bool fn(void)`.
+    unsafe fn lookup_cg_access_fn(handle: *mut c_void, name: &'static CStr) -> Option<CgAccessFn> {
+        // SAFETY: `handle` is `libc::RTLD_DEFAULT` or a retained `CoreGraphics.framework` handle,
+        // and `name` is a static NUL-terminated C string.
+        let sym = unsafe { libc::dlsym(handle, name.as_ptr()) };
+        if sym.is_null() {
+            return None;
+        }
+        // SAFETY: Caller guarantees `name` exports a C function with ABI `bool fn(void)` whose
+        // defining image stays loaded for the process lifetime; `sym` is non-null.
+        Some(unsafe { std::mem::transmute::<*mut c_void, CgAccessFn>(sym) })
+    }
+
+    fn load_core_graphics_tcc() -> &'static CoreGraphicsTcc {
+        CORE_GRAPHICS_TCC.get_or_init(|| {
+            const NAMES: [&CStr; 4] = [
+                c"CGPreflightScreenCaptureAccess",
+                c"CGRequestScreenCaptureAccess",
+                c"CGPreflightListenEventAccess",
+                c"CGRequestListenEventAccess",
+            ];
+            // SAFETY: `libc::RTLD_DEFAULT` searches loaded images; all four symbols (added in
+            // macOS 10.15) have C signature `bool fn(void)` in `CoreGraphics.framework`.
+            let mut syms =
+                NAMES.map(|name| unsafe { lookup_cg_access_fn(libc::RTLD_DEFAULT, name) });
+            if syms.iter().any(Option::is_none) {
+                // SAFETY: Static NUL-terminated Apple system framework path; `RTLD_LAZY |
+                // RTLD_LOCAL` loads CoreGraphics once and the handle is intentionally never
+                // `dlclose`d so resolved function pointers stay valid for the process lifetime.
+                let handle = unsafe {
+                    libc::dlopen(
+                        COREGRAPHICS_PATH.as_ptr(),
+                        libc::RTLD_LAZY | libc::RTLD_LOCAL,
+                    )
+                };
+                if !handle.is_null() {
+                    for (slot, name) in syms.iter_mut().zip(NAMES) {
+                        if slot.is_none() {
+                            // SAFETY: `handle` is a non-null retained `CoreGraphics.framework`
+                            // handle and each symbol has C signature `bool fn(void)`.
+                            *slot = unsafe { lookup_cg_access_fn(handle, name) };
+                        }
+                    }
+                }
+            }
+            CoreGraphicsTcc {
+                preflight_screen_capture: syms[0],
+                request_screen_capture: syms[1],
+                preflight_listen_event: syms[2],
+                request_listen_event: syms[3],
+            }
+        })
+    }
+
+    fn call_cg_access(func: Option<CgAccessFn>) -> PermissionStatus {
+        match func {
+            // SAFETY: `func` was resolved from `CoreGraphics.framework` with C signature
+            // `bool fn(void)` and accepts no arguments.
+            Some(f) => bool_status(unsafe { f() }),
+            None => PermissionStatus::Unsupported,
+        }
     }
 
     struct AvFoundation {
@@ -174,9 +256,23 @@ pub(super) mod live {
             if !bundle.bundle_path().to_string_utf8().ends_with(".app") {
                 return true;
             }
-            bundle
-                .object_for_info_dictionary_key(&NSString::from_str(key))
-                .is_some()
+            let Some(value) = bundle.object_for_info_dictionary_key(&NSString::from_str(key))
+            else {
+                return false;
+            };
+            let Some(ns_string_cls) = lookup_class(c"NSString") else {
+                return false;
+            };
+            // SAFETY: `value` is a live retained Objective-C object from `Info.plist` and
+            // `ns_string_cls` is the registered `NSString` class; `isKindOfClass:` returns `BOOL`.
+            let is_string: BOOL = unsafe { msg_send![&*value, isKindOfClass: ns_string_cls] };
+            if !from_objc_bool(is_string) {
+                return false;
+            }
+            // SAFETY: `value` is non-null (`Retained<AnyObject>`) and was confirmed to be an
+            // `NSString` (toll-free bridged with `CFStringRef`) via `isKindOfClass:` above.
+            let text = unsafe { NSString::read_ptr(value.as_ptr().cast_const()) };
+            is_valid_usage_description(Some(text.as_str()))
         })
     }
 
@@ -215,12 +311,10 @@ pub(super) mod live {
             // SAFETY: `AXIsProcessTrusted` never prompts and returns a `Boolean`.
             Permission::Accessibility => bool_status(unsafe { AXIsProcessTrusted() } != 0),
             Permission::ScreenRecording => {
-                // SAFETY: `CGPreflightScreenCaptureAccess` takes no arguments and returns `bool`.
-                bool_status(unsafe { CGPreflightScreenCaptureAccess() } != 0)
+                call_cg_access(load_core_graphics_tcc().preflight_screen_capture)
             }
             Permission::InputMonitoring => {
-                // SAFETY: `CGPreflightListenEventAccess` takes no arguments and returns `bool`.
-                bool_status(unsafe { CGPreflightListenEventAccess() } != 0)
+                call_cg_access(load_core_graphics_tcc().preflight_listen_event)
             }
             Permission::Microphone | Permission::Camera => status_media(permission),
         }
@@ -230,12 +324,14 @@ pub(super) mod live {
         match permission {
             Permission::Accessibility => callback(bool_status(request_accessibility())),
             Permission::ScreenRecording => {
-                // SAFETY: `CGRequestScreenCaptureAccess` takes no arguments and returns `bool`.
-                callback(bool_status(unsafe { CGRequestScreenCaptureAccess() } != 0));
+                callback(call_cg_access(
+                    load_core_graphics_tcc().request_screen_capture,
+                ));
             }
             Permission::InputMonitoring => {
-                // SAFETY: `CGRequestListenEventAccess` takes no arguments and returns `bool`.
-                callback(bool_status(unsafe { CGRequestListenEventAccess() } != 0));
+                callback(call_cg_access(
+                    load_core_graphics_tcc().request_listen_event,
+                ));
             }
             Permission::Microphone | Permission::Camera => {
                 if let Some(key) = usage_description_key(permission)

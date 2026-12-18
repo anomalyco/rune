@@ -11,14 +11,16 @@
 //!   - [`Permission::Accessibility`]: `AXIsProcessTrusted` / `AXIsProcessTrustedWithOptions`
 //!     (`ApplicationServices.framework`).
 //!   - [`Permission::ScreenRecording`]: `CGPreflightScreenCaptureAccess` /
-//!     `CGRequestScreenCaptureAccess` (`CoreGraphics.framework`).
+//!     `CGRequestScreenCaptureAccess` (resolved lazily via `dlsym` from `CoreGraphics.framework`;
+//!     returns [`PermissionStatus::Unsupported`] when absent on macOS < 10.15).
 //!   - [`Permission::InputMonitoring`]: `CGPreflightListenEventAccess` /
-//!     `CGRequestListenEventAccess` (`CoreGraphics.framework`).
+//!     `CGRequestListenEventAccess` (resolved lazily via `dlsym` from `CoreGraphics.framework`;
+//!     returns [`PermissionStatus::Unsupported`] when absent on macOS < 10.15).
 //!   - [`Permission::Microphone`] and [`Permission::Camera`]: `AVCaptureDevice` loaded lazily via
 //!     `dlopen` of `AVFoundation.framework` so `desktop-shell` does not force-link `AVFoundation`.
 //!     On `.app` bundles, [`request`] verifies `NSMicrophoneUsageDescription` /
-//!     `NSCameraUsageDescription` in `Info.plist` first and reports [`PermissionStatus::Denied`]
-//!     when missing instead of triggering a TCC abort.
+//!     `NSCameraUsageDescription` in `Info.plist` is a non-empty, non-whitespace `NSString` first
+//!     and reports [`PermissionStatus::Denied`] otherwise instead of triggering a TCC abort.
 //!   - Accessibility, Screen Recording, and Input Monitoring only expose a boolean check on macOS,
 //!     so `false` maps to [`PermissionStatus::Denied`] and [`request`] still invokes the OS prompt
 //!     or registration call.
