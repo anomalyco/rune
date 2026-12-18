@@ -468,3 +468,68 @@ module.exports = {
         "ui.box(STYLE) ({whole_r}) and ui.box(STYLE, {{}}) ({layered_r}) must stay coherent"
     );
 }
+#[test]
+fn jsx_hoisted_static_props_populate_and_share_template_cache() {
+    let cache: CacheSlot = Rc::new(RefCell::new(None));
+    let cache_in = Rc::clone(&cache);
+    let capture = HostNode::new("capture", move |args| {
+        *cache_in.borrow_mut() = Some(Rc::clone(&args.env.templates));
+        Ok(rune::el())
+    });
+    let seen_chip: Rc<RefCell<Vec<(Option<String>, Option<String>)>>> = Rc::default();
+    let seen_chip_in = Rc::clone(&seen_chip);
+    let chip = HostNode::new("chip", move |args| {
+        seen_chip_in.borrow_mut().push((
+            args.string("variant").map(str::to_owned),
+            args.string("tag").map(str::to_owned),
+        ));
+        Ok(rune::el())
+    })
+    .props(|n| matches!(n, "variant" | "tag"));
+
+    let src = r#"
+export default {
+    render() {
+        const boxes = [];
+        for (let i = 0; i < 8; i++) {
+            boxes.push(<box key={`b${i}`} w={6} h={10} fill="card" />);
+        }
+        const tKey = "t-dyn";
+        const c0 = "zero";
+        const c1 = "one";
+        return (
+            <col w={400} h={400}>
+                <capture />
+                {boxes}
+                <box fill="card" h={10} w={6} />
+                <text size={14} key={tKey}>hi</text>
+                <chip variant="solid" tag={c0} />
+                <chip tag={c1} variant="solid" />
+            </col>
+        );
+    },
+};
+"#;
+    let script = Script::with_options(
+        "jsx_hoist_cache",
+        Sources::new().with("init.tsx", src),
+        ScriptOptions::new().node(capture).node(chip),
+    );
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+
+    let _el = script.render_uncached::<()>("render", false);
+    assert!(script.log().is_empty(), "logs: {:?}", script.log());
+
+    let slot = cache.borrow();
+    let templates = slot.as_ref().expect("templates").borrow();
+    // 1 Whole (<col>), 1 Under (<text>), 1 Both (<box> shared across 8 mixed + 1 reordered static).
+    assert_eq!(templates.body_counts(), (1, 1, 1));
+    assert_eq!(templates.host.entries.len(), 1);
+    assert_eq!(
+        *seen_chip.borrow(),
+        vec![
+            (Some("solid".to_owned()), Some("zero".to_owned())),
+            (Some("solid".to_owned()), Some("one".to_owned())),
+        ]
+    );
+}

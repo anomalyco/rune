@@ -5,6 +5,7 @@
 //! directly to the author's `.ts` / `.tsx` / `.jsx` / `.js` source lines.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use oxc_allocator::Allocator;
@@ -28,12 +29,22 @@ use text::{
 /// modules into plain CommonJS JS while keeping line numbers identical to the input.
 ///
 /// Plain CommonJS `.js` files with no `import`/`export` tokens bypass parsing completely.
+#[cfg(test)]
 pub(crate) fn transform<'a>(path: &str, source: &'a str) -> Result<Cow<'a, str>, ScriptError> {
+    transform_module(path, source).map(|(code, _)| code)
+}
+
+/// Like `transform`, also returning the collision-free module wrapper parameter name bound to the
+/// VM's native freeze helper whenever static JSX prop templates were hoisted.
+pub(crate) fn transform_module<'a>(
+    path: &str,
+    source: &'a str,
+) -> Result<(Cow<'a, str>, Option<String>), ScriptError> {
     let is_tsx = path.ends_with(".tsx");
     let is_jsx = path.ends_with(".jsx");
     let is_ts = path.ends_with(".ts");
     if !is_ts && !is_tsx && !is_jsx && !contains_esm_keyword(source) {
-        return Ok(Cow::Borrowed(source));
+        return Ok((Cow::Borrowed(source), None));
     }
     let allocator = Allocator::default();
     let st = if is_tsx {
@@ -71,18 +82,121 @@ pub(crate) fn transform<'a>(path: &str, source: &'a str) -> Result<Cow<'a, str>,
         error: None,
         next_mod: 0,
         has_esm: false,
+        templates: Vec::new(),
+        template_ids: BTreeMap::new(),
+        template_prefix: None,
     };
     c.visit_program(&ret.program);
     if let Some(err) = c.error {
         return Err(err);
     }
-    if c.has_esm {
-        c.insert(0, "\"use strict\"; ".to_owned());
+    let mut freeze_param = None;
+    if c.has_esm || !c.templates.is_empty() {
+        let mut preamble = String::new();
+        if c.has_esm {
+            preamble.push_str("\"use strict\"; ");
+        }
+        let pos = if c.has_esm {
+            0
+        } else {
+            ret.program
+                .directives
+                .last()
+                .map_or(0, |d| d.span.end as usize)
+        };
+        if !c.templates.is_empty() {
+            if pos > 0 && source.as_bytes().get(pos - 1) != Some(&b';') {
+                preamble.push(';');
+            }
+            let freeze = pick_fresh_ident(source, "__rune_freeze");
+            let prefix = c.template_prefix.as_deref().unwrap_or("__rune_t");
+            for (id, body) in c.templates.iter().enumerate() {
+                write!(preamble, "const {prefix}{id} = {freeze}({body}); ").ok();
+            }
+            freeze_param = Some(freeze);
+        }
+        c.insert(pos, preamble);
     }
     if c.edits.is_empty() {
-        return Ok(Cow::Borrowed(source));
+        return Ok((Cow::Borrowed(source), None));
     }
-    Ok(Cow::Owned(apply_edits(source, c.edits)))
+    Ok((Cow::Owned(apply_edits(source, c.edits)), freeze_param))
+}
+
+fn pick_fresh_ident(source: &str, base: &str) -> String {
+    let unescaped = source.contains("\\u").then(|| unescape_js_unicode(source));
+    let mut p = base.to_owned();
+    let mut n = 0usize;
+    while source.contains(&p) || unescaped.as_deref().is_some_and(|u| u.contains(&p)) {
+        p.clear();
+        write!(p, "{base}{n}_").ok();
+        n += 1;
+    }
+    p
+}
+
+/// Decodes valid JS `\uXXXX` and `\u{X...}` Unicode escapes into a scratch copy so identifier
+/// collision checks catch escaped bindings like `__rune_\u0066reeze` or `__rune_\u{66}reeze`.
+fn unescape_js_unicode(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len());
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'\\'
+            && bytes[i + 1] == b'u'
+            && let Some((ch, next)) = decode_unicode_escape(bytes, i)
+        {
+            out.push_str(&source[last..i]);
+            out.push(ch);
+            i = next;
+            last = next;
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&source[last..]);
+    out
+}
+
+fn decode_unicode_escape(bytes: &[u8], start: usize) -> Option<(char, usize)> {
+    if bytes.get(start + 2) == Some(&b'{') {
+        let mut j = start + 3;
+        let mut val = 0u32;
+        let mut digits = 0usize;
+        while let Some(&b) = bytes.get(j) {
+            if b == b'}' {
+                if digits == 0 {
+                    return None;
+                }
+                return char::from_u32(val).map(|ch| (ch, j + 1));
+            }
+            let d = hex_digit(b)?;
+            digits += 1;
+            val = (val << 4) | d;
+            if val > 0x10_FFFF {
+                return None;
+            }
+            j += 1;
+        }
+        None
+    } else {
+        let slice = bytes.get(start + 2..start + 6)?;
+        let mut val = 0u32;
+        for &b in slice {
+            val = (val << 4) | hex_digit(b)?;
+        }
+        char::from_u32(val).map(|ch| (ch, start + 6))
+    }
+}
+
+fn hex_digit(b: u8) -> Option<u32> {
+    match b {
+        b'0'..=b'9' => Some(u32::from(b - b'0')),
+        b'a'..=b'f' => Some(u32::from(b - b'a' + 10)),
+        b'A'..=b'F' => Some(u32::from(b - b'A' + 10)),
+        _ => None,
+    }
 }
 
 fn esm_member(tmp: &str, name: &str) -> String {
@@ -100,6 +214,9 @@ struct Collector<'s> {
     error: Option<ScriptError>,
     next_mod: usize,
     has_esm: bool,
+    templates: Vec<String>,
+    template_ids: BTreeMap<String, usize>,
+    template_prefix: Option<String>,
 }
 
 impl<'s> Collector<'s> {
@@ -174,6 +291,22 @@ impl<'s> Collector<'s> {
         let id = self.next_mod;
         self.next_mod += 1;
         format!("__m{id}")
+    }
+
+    pub(super) fn intern_template(&mut self, body: String) -> String {
+        let id = if let Some(&id) = self.template_ids.get(&body) {
+            id
+        } else {
+            let id = self.templates.len();
+            self.template_ids.insert(body.clone(), id);
+            self.templates.push(body);
+            id
+        };
+        let source = self.source;
+        let prefix = self
+            .template_prefix
+            .get_or_insert_with(|| pick_fresh_ident(source, "__rune_t"));
+        format!("{prefix}{id}")
     }
 
     fn handle_ts_decl(&mut self, outer: Span, decl: &Declaration<'_>) -> bool {

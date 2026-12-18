@@ -16,6 +16,7 @@ pub(crate) use events::{Attach, Event, attach, run_press};
 #[cfg(feature = "compiler")]
 pub(crate) use colors::{COLOR_CACHE_CAP, MAX_COLOR_KEY_BYTES};
 pub(crate) mod host;
+pub(crate) mod jsx;
 pub(crate) mod motion;
 pub(crate) mod nodes;
 pub(crate) mod props;

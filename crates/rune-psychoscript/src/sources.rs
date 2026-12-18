@@ -429,8 +429,8 @@ fn compile_one(path: &str, source: &str) -> Result<psychoscript::CompiledModule,
             format!("{path}: module exceeds maximum size ({MAX_MODULE_BYTES} bytes)"),
         ));
     }
-    let transformed = crate::transform::transform(path, source)?;
-    let wrapped = wrap_module_source(&transformed);
+    let (transformed, freeze_param) = crate::transform::transform_module(path, source)?;
+    let wrapped = wrap_module_source(&transformed, freeze_param.as_deref());
     let rt = psychoscript::Runtime::make().limits(psychoscript::Limits {
         max_source_bytes: Some(MAX_MODULE_BYTES),
         ..Default::default()
@@ -466,9 +466,14 @@ pub(crate) fn is_script_path(path: &str) -> bool {
 /// Wraps a module body in a CommonJS-compatible function expression without adding a leading
 /// newline so 1-based line numbers in stack traces match the module file directly.
 #[cfg(feature = "compiler")]
-pub(crate) fn wrap_module_source(source: &str) -> String {
-    let mut out = String::with_capacity(source.len() + 64);
-    out.push_str("return (function(require, module, exports) {");
+pub(crate) fn wrap_module_source(source: &str, freeze_param: Option<&str>) -> String {
+    let mut out = String::with_capacity(source.len() + 80);
+    out.push_str("return (function(require, module, exports");
+    if let Some(param) = freeze_param {
+        out.push_str(", ");
+        out.push_str(param);
+    }
+    out.push_str(") {");
     out.push_str(source);
     out.push_str("\n});");
     out
