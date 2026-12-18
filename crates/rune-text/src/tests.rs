@@ -304,25 +304,46 @@ fn italic_uses_the_real_face_or_a_synthetic_oblique() {
     }
 }
 
-/// Hebrew, Arabic, Devanagari, Bengali and Thai load their system fonts on first use and
-/// shape with real glyphs; Latin text loads none of them.
+/// Every script in `fallback::SCRIPT_FONTS` (Hebrew, Arabic, Devanagari, Bengali, Tamil, and Thai)
+/// loads its system fonts on first use and shapes with real glyphs; Latin text loads none of them.
 #[test]
 fn scripts_load_their_system_fonts_on_first_use() {
     let mut ts = TextSystem::default();
     ts.layout_rich("Hello, “café” — naïve…", &[], TextStyle::new(13.0, 400.0), 2.0, None);
     assert_eq!(ts.font_state.scripts, 0, "Latin text must not load script fallbacks");
-    let samples = ["שלום עולם", "مرحبا بالعالم", "नमस्ते दुनिया", "ওহে বিশ্ব", "สวัสดีชาวโลก"];
     let mut tested = 0usize;
-    for (fonts, sample) in fallback::SCRIPT_FONTS.iter().zip(samples) {
-        assert!(sample.chars().any(|ch| fonts.covers(ch)), "{sample} is not {:?}", fonts.script);
+    for (idx, fonts) in fallback::SCRIPT_FONTS.iter().enumerate() {
+        let tag = String::from_utf8_lossy(fonts.script);
+        let sample = match fonts.script {
+            b"Hebr" => "שלום עולם",
+            b"Arab" => "مرحبا بالعالم",
+            b"Deva" => "नमस्ते दुनिया",
+            b"Beng" => "ওহে বিশ্ব",
+            b"Taml" => "வணக்கம் உலகம்",
+            b"Thai" => "สวัสดีชาวโลก",
+            _ => panic!("missing test sample for SCRIPT_FONTS entry {tag}"),
+        };
+        assert!(
+            sample.chars().any(|ch| fonts.covers(ch)),
+            "{sample} is not {tag}"
+        );
         if system_font_files(fonts.files).is_empty() {
-            eprintln!("skipping {}: no font installed", String::from_utf8_lossy(fonts.script));
+            eprintln!("skipping {tag}: no font installed");
             continue;
         }
         let glyphs = faces(&mut ts, &format!("a {sample}"), &[], TextStyle::new(13.0, 400.0));
         assert!(glyphs.iter().all(|(_, id)| *id != 0), "tofu in {sample}: {glyphs:?}");
         tested += 1;
-        assert_eq!(ts.font_state.scripts.count_ones() as usize, tested, "{:?} should mark its script bit on first use", fonts.script);
+        assert_ne!(
+            ts.font_state.scripts & (1u64 << idx),
+            0,
+            "{tag} should mark its script bit on first use"
+        );
+        assert_eq!(
+            ts.font_state.scripts.count_ones() as usize,
+            tested,
+            "{tag} should mark only its own script bit on first use"
+        );
     }
     assert_eq!(ts.font_state.scripts.count_ones() as usize, tested);
 }
