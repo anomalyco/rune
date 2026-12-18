@@ -14034,3 +14034,208 @@ test('IME sync hardening: collapsed reselect ignores direction, unchanged semant
         bridge.destroy(ctx.h);
     }
 });
+
+test('mid-field IME empty preedit anchors at caret instead of EOF and preserves external syncs', async () => {
+    const ctx = setup();
+    const seen = [];
+    const selCalls = [];
+    let model = 'abcdefghij';
+    let modelAnchor = 10;
+    let modelFocus = 10;
+    let hLive;
+    const resetField = (text, anchor, focus = anchor) => {
+        model = text;
+        modelAnchor = anchor;
+        modelFocus = focus;
+        bridge.sync(hLive, 'prompt', text, 0, anchor, focus, false);
+        seen.length = 0;
+        selCalls.length = 0;
+    };
+    try {
+        hLive = bridge.mount(ctx.canvas, msg => {
+            const ev = JSON.parse(msg);
+            seen.push(ev);
+            if (ev.kind === 'key') {
+                if (ev.key === 'Home') { modelAnchor = 0; modelFocus = 0; }
+                else if (ev.key === 'ArrowRight') {
+                    modelFocus = Math.min(model.length, modelFocus + 1);
+                    modelAnchor = modelFocus;
+                }
+                bridge.sync(hLive, 'prompt', model, 0, modelAnchor, modelFocus, false);
+                hLive.textarea.selectionDirection = 'none';
+            } else if (ev.kind === 'preedit' && ev.text === '' && ev.start === ev.end) {
+                // Mirror Rust web_edit: apply anchor/focus on empty no-op preedit and soft-reset.
+                modelAnchor = ev.anchor;
+                modelFocus = ev.focus;
+                bridge.cancelIme(hLive);
+                bridge.sync(hLive, 'prompt', model, 0, modelAnchor, modelFocus, false);
+            } else if (ev.kind === 'edit') {
+                model = model.slice(0, ev.start) + ev.text + model.slice(ev.end);
+                modelAnchor = ev.anchor;
+                modelFocus = ev.focus;
+                bridge.cancelIme(hLive);
+                bridge.sync(hLive, 'prompt', model, 0, modelAnchor, modelFocus, false);
+            }
+        }, false, false, false);
+        bridge.sync(hLive, 'prompt', 'abcdefghij', 0, 10, 10, false);
+        bridge.activate(hLive);
+        const origSetSel = hLive.textarea.setSelectionRange.bind(hLive.textarea);
+        hLive.textarea.setSelectionRange = (...args) => {
+            selCalls.push(args);
+            return origSetSel(...args);
+        };
+
+        // 1. Click moves caret from 10 to 3; compositionupdate microtask fires before browser
+        //    writes 'n' into textarea.value.
+        bridge.sync(hLive, 'prompt', 'abcdefghij', 0, 3, 3, false);
+        hLive.textarea.selectionDirection = 'none';
+        seen.length = 0;
+        selCalls.length = 0;
+        hLive.textarea.dispatchEvent({ type: 'compositionstart' });
+        hLive.textarea.dispatchEvent({ type: 'compositionupdate', data: 'n' });
+        await Promise.resolve();
+        assert.deepEqual(seen, [
+            { kind: 'preedit', key: 'prompt', base: 0, expected: 'abcdefghij', start: 3, end: 3, text: '', anchor: 3, focus: 3 },
+        ]);
+        assert.equal(hLive.textarea.selectionStart, 3);
+        assert.equal(hLive.textarea.selectionEnd, 3);
+        assert.deepEqual(selCalls, [], 'empty mid-field preedit must not call setSelectionRange');
+        assert.equal(hLive.imeSoftReset, true);
+
+        // Browser inserts 'n' at offset 3 and later commits '你' -> 'abc你defghij'.
+        hLive.textarea.value = 'abcndefghij';
+        hLive.textarea.selectionStart = 4;
+        hLive.textarea.selectionEnd = 4;
+        hLive.textarea.selectionDirection = 'none';
+        hLive.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: 'n', isComposing: true });
+        assert.equal(hLive.composing, true, 'isComposing input re-arms after soft reset');
+        hLive.textarea.value = 'abc你defghij';
+        hLive.textarea.selectionStart = 4;
+        hLive.textarea.selectionEnd = 4;
+        hLive.textarea.dispatchEvent({ type: 'compositionend', data: '你' });
+        assert.equal(model, 'abc你defghij');
+        assert.equal(hLive.textarea.value, 'abc你defghij');
+        assert.equal(hLive.textarea.selectionStart, 4);
+
+        // 2. Keyboard navigation (Home, ArrowRight x 3) from EOF to offset 3.
+        resetField('abcdefghij', 10);
+        for (const k of ['Home', 'ArrowRight', 'ArrowRight', 'ArrowRight']) {
+            hLive.textarea.dispatchEvent({ type: 'keydown', key: k, code: k, preventDefault() {} });
+        }
+        assert.equal(hLive.textarea.selectionStart, 3);
+        seen.length = 0;
+        selCalls.length = 0;
+        hLive.textarea.dispatchEvent({ type: 'compositionstart' });
+        hLive.textarea.dispatchEvent({ type: 'compositionupdate', data: 'n' });
+        await Promise.resolve();
+        assert.equal(seen[0].start, 3);
+        assert.equal(seen[0].end, 3);
+        assert.equal(hLive.textarea.selectionStart, 3);
+        assert.deepEqual(selCalls, []);
+        hLive.textarea.value = 'abc你defghij';
+        hLive.textarea.selectionStart = 4;
+        hLive.textarea.selectionEnd = 4;
+        hLive.textarea.dispatchEvent({ type: 'compositionend', data: '你' });
+        assert.equal(model, 'abc你defghij');
+
+        // 3. Clearing an active mid-field preedit back to unchanged text via input keeps caret at 3.
+        resetField('abcdefghij', 3);
+        hLive.textarea.selectionDirection = 'none';
+        hLive.textarea.dispatchEvent({ type: 'compositionstart' });
+        hLive.textarea.value = 'abcndefghij';
+        hLive.textarea.selectionStart = 4;
+        hLive.textarea.selectionEnd = 4;
+        hLive.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: 'n', isComposing: true });
+        seen.length = 0;
+        hLive.textarea.value = 'abcdefghij';
+        hLive.textarea.selectionStart = 3;
+        hLive.textarea.selectionEnd = 3;
+        hLive.textarea.dispatchEvent({ type: 'compositionupdate', data: '' });
+        hLive.textarea.dispatchEvent({ type: 'input', inputType: 'insertCompositionText', data: '', isComposing: true });
+        assert.deepEqual(seen, [
+            { kind: 'preedit', key: 'prompt', base: 0, expected: 'abcdefghij', start: 3, end: 3, text: '', anchor: 3, focus: 3 },
+        ]);
+        assert.equal(hLive.textarea.selectionStart, 3);
+        assert.deepEqual(selCalls, []);
+
+        // 4. Mid-field CJK, CRLF, and mid-surrogate boundary safety.
+        resetField('你好世界', 1);
+        hLive.textarea.selectionDirection = 'none';
+        hLive.textarea.dispatchEvent({ type: 'compositionstart' });
+        hLive.textarea.dispatchEvent({ type: 'compositionupdate', data: 'm' });
+        await Promise.resolve();
+        assert.equal(seen[0].start, 1);
+        assert.equal(seen[0].end, 1);
+        assert.equal(hLive.textarea.selectionStart, 1);
+        hLive.textarea.value = '你吗好世界';
+        hLive.textarea.selectionStart = 2;
+        hLive.textarea.selectionEnd = 2;
+        hLive.textarea.dispatchEvent({ type: 'compositionend', data: '吗' });
+        assert.equal(model, '你吗好世界');
+
+        resetField('a\r\nb\r\nc', 3);
+        hLive.textarea.selectionDirection = 'none';
+        hLive.textarea.dispatchEvent({ type: 'compositionstart' });
+        hLive.textarea.dispatchEvent({ type: 'compositionupdate', data: 'n' });
+        await Promise.resolve();
+        assert.equal(seen[0].start, 3);
+        assert.equal(seen[0].end, 3);
+        assert.equal(seen[0].anchor, 3);
+        assert.equal(hLive.textarea.selectionStart, 2);
+
+        resetField('a😀b', 1);
+        hLive.textarea.selectionStart = 2;
+        hLive.textarea.selectionEnd = 2;
+        hLive.textarea.dispatchEvent({ type: 'compositionstart' });
+        hLive.textarea.dispatchEvent({ type: 'compositionupdate', data: 'n' });
+        await Promise.resolve();
+        assert.equal(seen[0].start, 1, 'no-op diff must snap off a split surrogate pair');
+        assert.equal(seen[0].end, 1);
+
+        // 5. Non-collapsed forward and backward mid-field selections remain intact.
+        resetField('abcdefghij', 3, 6);
+        hLive.textarea.dispatchEvent({ type: 'compositionstart' });
+        hLive.textarea.dispatchEvent({ type: 'compositionupdate', data: 'n' });
+        await Promise.resolve();
+        assert.deepEqual(seen[0], { kind: 'preedit', key: 'prompt', base: 0, expected: 'abcdefghij', start: 6, end: 6, text: '', anchor: 3, focus: 6 });
+        assert.equal(hLive.textarea.selectionStart, 3);
+        assert.equal(hLive.textarea.selectionEnd, 6);
+        assert.deepEqual(selCalls, []);
+
+        resetField('abcdefghij', 6, 3);
+        hLive.textarea.dispatchEvent({ type: 'compositionstart' });
+        hLive.textarea.dispatchEvent({ type: 'compositionupdate', data: 'n' });
+        await Promise.resolve();
+        assert.deepEqual(seen[0], { kind: 'preedit', key: 'prompt', base: 0, expected: 'abcdefghij', start: 6, end: 6, text: '', anchor: 6, focus: 3 });
+        assert.equal(hLive.textarea.selectionStart, 3);
+        assert.equal(hLive.textarea.selectionEnd, 6);
+        assert.equal(hLive.textarea.selectionDirection, 'backward');
+        assert.deepEqual(selCalls, []);
+
+        // 6. Mid-field recomposition matching existing text before the caret is preserved.
+        resetField('abcdefghij', 3);
+        hLive.textarea.dispatchEvent({ type: 'compositionstart' });
+        hLive.textarea.dispatchEvent({ type: 'compositionupdate', data: 'abc' });
+        await Promise.resolve();
+        assert.deepEqual(seen, [
+            { kind: 'preedit', key: 'prompt', base: 0, expected: 'abcdefghij', start: 0, end: 3, text: 'abc', anchor: 3, focus: 3 },
+        ]);
+        hLive.textarea.dispatchEvent({ type: 'compositioncancel' });
+
+        // 7. Genuine external Rust sync when not composing (and after cancelIme) still updates selection.
+        resetField('abcdefghij', 3);
+        bridge.sync(hLive, 'prompt', 'abcdefghij', 0, 10, 10, false);
+        assert.equal(hLive.textarea.selectionStart, 10);
+        assert.deepEqual(selCalls, [[10, 10, 'forward']]);
+
+        resetField('abcdefghij', 3);
+        hLive.textarea.dispatchEvent({ type: 'compositionstart' });
+        bridge.cancelIme(hLive);
+        bridge.sync(hLive, 'prompt', 'abcdefghij', 0, 7, 7, false);
+        assert.equal(hLive.textarea.selectionStart, 7);
+        assert.deepEqual(selCalls, [[7, 7, 'forward']]);
+    } finally {
+        if (hLive) bridge.destroy(hLive);
+        bridge.destroy(ctx.h);
+    }
+});
