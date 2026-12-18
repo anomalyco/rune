@@ -68,7 +68,7 @@ struct BreakPoint {
 }
 
 #[inline]
-fn printable_ascii_mask(bytes: &[u8]) -> Option<u128> {
+pub(super) fn printable_ascii_mask(bytes: &[u8]) -> Option<u128> {
     let mut mask = 0_u128;
     for &b in bytes {
         if !(0x20..0x7f).contains(&b) {
@@ -188,70 +188,6 @@ impl FixedWrapCfg {
         plan.table.can_shape(bytes, used_mask, true, true)
     }
 
-    /// Whether a proportional printable-ASCII (`0x20..=0x7E`) row rejected by
-    /// [`Self::can_defer_printable`] (for example an Inter `->` or `=>` contextual rule) may be
-    /// deferred with an unslacked table-estimated wrap height.
-    ///
-    /// Fails closed on tabs, non-ASCII, `> PROP_WRAP_MAX_BYTES`, negative tracking (`shape_plan`
-    /// absent), and unaudited/synthetic tables lacking static `max_x_advance` bounds for every
-    /// used byte (preserving `#9525`'s contextual advance verification).
-    #[inline]
-    pub(in crate::paragraphs) fn can_defer_estimated_printable(
-        self,
-        ascii: &AsciiLine,
-        bytes: &[u8],
-    ) -> bool {
-        if !self.proportional || bytes.is_empty() || bytes.len() > PROP_WRAP_MAX_BYTES {
-            return false;
-        }
-        let Some(plan) = ascii.shape_plan.as_ref() else {
-            return false;
-        };
-        let Some(max_adv) = plan.table.max_x_advance() else {
-            return false;
-        };
-        let Some(mask) = printable_ascii_mask(bytes) else {
-            return false;
-        };
-        let mut bits = mask >> 0x20;
-        while bits != 0 {
-            let s = bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            if max_adv
-                .get(s)
-                .is_none_or(|&a| a < 0 || a == crate::engine::ascii_table::UNBOUNDED_ADVANCE)
-            {
-                return false;
-            }
-        }
-        true
-    }
-
-    /// Measures a genuinely wrapping (`lines >= 2`) proportional printable-ASCII row rejected by
-    /// `can_shape` using unslacked table advances.
-    ///
-    /// Borderline single-line rows (`lines < 2`) that failed `one_line_with_pairs` are rejected so
-    /// contextual widening (such as `*` -> `asterisk.case`) cannot misreport a 2-line row as 1 line.
-    /// Returns an empty break-validity interval so callers never cache estimated rows as exact.
-    pub(in crate::paragraphs) fn measure_estimated_line(
-        self,
-        ascii: &AsciiLine,
-        words: &str,
-        pairs: Option<&AsciiPairCache>,
-    ) -> Option<FixedWrapMetrics> {
-        let bytes = words.as_bytes();
-        if !self.can_defer_estimated_printable(ascii, bytes) {
-            return None;
-        }
-        let mut m = self.measure_validated_bytes(ascii, bytes, false, pairs);
-        if m.lines < 2 {
-            return None;
-        }
-        m.w_lo = f32::INFINITY;
-        m.w_hi = 0.0;
-        Some(m)
-    }
-
     /// Advances `column` across `b` (followed by paragraph-level `next`) and returns its
     /// device-px advance (widening `\t` to the next monospace tab stop matching
     /// `mono_tab_stops_with_styles` / `mono_tab_widening_for_keep` on fixed-pitch faces).
@@ -365,15 +301,15 @@ impl FixedWrapCfg {
     }
 
     /// Like [`Self::measure_or_encode_groups`], returning `(metrics, has_groups, exact)` and, when
-    /// `allow_estimated` is `true`, falling back to [`Self::measure_estimated_line`] (`exact = false`)
-    /// for genuinely wrapping proportional ASCII rows rejected by `can_shape`.
+    /// `allow_bounded` is `true`, falling back to [`Self::measure_bounded_line`] (`exact = false`)
+    /// for genuinely wrapping proportional ASCII rows whose wrap breaks are certified exact.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::paragraphs) fn measure_for_keying(
         self,
         ascii: &AsciiLine,
         words: &str,
         eligible_known: bool,
-        allow_estimated: bool,
+        allow_bounded: bool,
         pairs: Option<&AsciiPairCache>,
         group_plan: Option<super::BreakGroupPlan>,
         group_buf: &mut Vec<u16>,
@@ -391,8 +327,8 @@ impl FixedWrapCfg {
             return Some((m, has_g, true));
         }
         group_buf.clear();
-        allow_estimated
-            .then(|| self.measure_estimated_line(ascii, words, pairs))
+        allow_bounded
+            .then(|| self.measure_bounded_line(ascii, words, pairs))
             .flatten()
             .map(|m| (m, false, false))
     }

@@ -488,7 +488,7 @@ impl PaintTextFillCoreExt for RuntimeCore {
                 n.id
             };
             self.tree.text_fill_gen = self.tree.text_fill_gen.wrapping_add(1);
-            // Exact waiting heights stay unchanged; estimated wrapped rows may adjust on fill.
+            // Waiting heights are certified exact; if one still shifts on fill, invalidate and relayout.
             if moved {
                 let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
                 if i < present_len && self.commit.layout.mounted_node_index(node_id.0) == Some(i) {

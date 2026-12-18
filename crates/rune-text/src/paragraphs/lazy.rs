@@ -12,6 +12,7 @@ mod content;
 mod evict;
 mod fallback;
 mod fixed_wrap;
+mod fixed_wrap_bounds;
 mod split;
 mod wrap_cache;
 #[cfg(test)]

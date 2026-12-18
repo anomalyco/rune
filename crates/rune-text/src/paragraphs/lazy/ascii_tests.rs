@@ -702,8 +702,8 @@ fn deferred_contextual_ascii_wrap_resize_hit_and_distinct_control() {
         };
         assert!(synth.one_line("a->b", Some(1_000.0), 500.0, true).is_none(), "unbounded !can_shape must fail closed even under floor shortcut");
         if let Some(fw_synth) = super::FixedWrapCfg::from_ascii(&synth, style.family, scale, Some(400.0), std::num::NonZeroU8::new(4).unwrap(), false) {
-            assert!(!fw_synth.can_defer_estimated_printable(&synth, b"a->b"));
-            assert!(fw_synth.measure_estimated_line(&synth, "a->b", None).is_none());
+            assert!(!fw_synth.can_defer_bounded_printable(&synth, b"a->b"));
+            assert!(fw_synth.measure_bounded_line(&synth, "a->b", None).is_none());
         }
     }
 
@@ -920,5 +920,36 @@ fn deferred_selection_geometry_is_invariant_across_cache_warming() {
     let partial_after_evict = flow.range_boxes(0, partial_end, false);
     for (i, (a, b)) in partial_before.iter().zip(&partial_after_evict).enumerate() {
         assert_eq!(bits(a.0), bits(b.0), "partial range_boxes[{i}] changed after cache eviction");
+    }
+}
+
+#[test]
+fn deferred_wrapped_contextual_selection_is_bounded_and_cache_invariant() {
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let scale = 2.0_f32;
+    let mw = Some(435.0_f32);
+    let (doc, ranges) = build_doc(300, "\n", |i| format!("x {i:04} -> y words words more plain words here"));
+    let mut ts = local_text_system();
+    let pl = unwrap_pl(ts.layout_text_owned(&editor_input(&doc, style), true, scale, mw, Alignment::Start, None));
+    let (ms, _) = ranges[150];
+    assert!(pl.waiting() && !pl.piece_at(ms).shaped, "certified distinct wrapped rows must defer");
+    let flow = TextFlow::Paragraphs(&pl);
+    let bits = |b: crate::BoundingBox| (b.x0.to_bits(), b.x1.to_bits(), b.y0.to_bits(), b.y1.to_bits());
+
+    let _ = take_fallback_shape_calls();
+    let boxes_before = flow.range_boxes(0, doc.len(), false);
+    let shaped = take_fallback_shape_calls();
+    assert_eq!(boxes_before.len(), 600);
+    assert!(shaped > 0 && shaped <= 64, "wrapped range_boxes shaped {shaped} deferred rows");
+    assert_eq!(flow.range_boxes(0, doc.len(), false).len(), 600);
+    assert_eq!(take_fallback_shape_calls(), 0, "repeat wrapped select-all must hit advance cache");
+
+    // Warming an out-of-budget middle row via caret must not alter budgeted select-all geometry.
+    let _ = flow.caret(ms + 8, crate::Affinity::Downstream, 2.0);
+    assert_eq!(take_fallback_shape_calls(), 1);
+    let boxes_after = flow.range_boxes(0, doc.len(), false);
+    assert_eq!(boxes_before.len(), boxes_after.len());
+    for (i, (a, b)) in boxes_before.iter().zip(&boxes_after).enumerate() {
+        assert_eq!(bits(a.0), bits(b.0), "wrapped range_boxes[{i}] changed after cache warm");
     }
 }

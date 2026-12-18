@@ -119,7 +119,7 @@ fn split_fixed_wrap_run(
                 ([w, w], 1u32, false)
             } else if let Some(m) = cfg
                 .measure_line(&lazy.ascii, words, true)
-                .or_else(|| cfg.measure_estimated_line(&lazy.ascii, words, None))
+                .or_else(|| cfg.measure_bounded_line(&lazy.ascii, words, None))
             {
                 (m.widths, m.lines, true)
             } else {

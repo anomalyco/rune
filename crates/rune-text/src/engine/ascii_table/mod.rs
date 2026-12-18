@@ -23,7 +23,7 @@ use rune_font::{
     ShapePlan, Shaper, Tag, UnicodeBuffer, tags,
 };
 
-pub(crate) use bounds::UNBOUNDED_ADVANCE;
+pub(crate) use bounds::{AdvanceBounds, UNBOUNDED_ADVANCE};
 pub(crate) use context::ContextRuleSet;
 pub use segment::SegmentPlan;
 
@@ -110,7 +110,7 @@ pub struct AsciiShapeTable {
     kern_second_mask: u128,
     glyph_id: [u16; ASCII_COUNT],
     base_x_advance: [i32; ASCII_COUNT],
-    max_x_advance: Option<[i32; ASCII_COUNT]>,
+    advance_bounds: Option<Box<AdvanceBounds>>,
     kern_offsets: [u16; ASCII_COUNT + 1],
     kern_right: Box<[u8]>,
     kern_delta: Box<[i32]>,
@@ -196,7 +196,14 @@ impl AsciiShapeTable {
     /// `None` when the face cannot be bounded statically.
     #[inline]
     pub(crate) fn max_x_advance(&self) -> Option<&[i32; ASCII_COUNT]> {
-        self.max_x_advance.as_ref()
+        self.advance_bounds.as_deref().map(|b| &b.max)
+    }
+
+    /// Sound per-byte lower/upper font-unit advance bounds and GSUB mutability masks, or `None`
+    /// when the face cannot be bounded statically.
+    #[inline]
+    pub(crate) fn advance_bounds(&self) -> Option<&AdvanceBounds> {
+        self.advance_bounds.as_deref()
     }
 
     #[inline]
@@ -252,6 +259,7 @@ impl AsciiShapeTable {
             + std::mem::size_of_val(&*self.kern_delta)
             + std::mem::size_of_val(&*self.normalized_coords)
             + self.context_rules.as_deref().map_or(0, ContextRuleSet::heap_bytes)
+            + self.advance_bounds.as_deref().map_or(0, std::mem::size_of_val)
     }
 
     /// Returns a test-only clone with printable-ASCII base-advance and pair-delta overrides
@@ -316,7 +324,7 @@ impl AsciiShapeTable {
             kern_second_mask,
             glyph_id: self.glyph_id,
             base_x_advance,
-            max_x_advance: None,
+            advance_bounds: None,
             kern_offsets,
             kern_right: kern_right.into_boxed_slice(),
             kern_delta: kern_delta.into_boxed_slice(),
@@ -488,7 +496,7 @@ fn build_inner(
             pair_second_mask |= m;
         }
     }
-    let max_x_advance = bounds::compute_max_x_advance(
+    let advance_bounds = bounds::compute_advance_bounds(
         &bounds::BoundsInput {
             font: &font,
             gsub: gsub.as_ref(),
@@ -503,7 +511,8 @@ fn build_inner(
             state: &st,
         },
         &is_mark,
-    );
+    )
+    .map(Box::new);
     let context_rules = ContextRuleSet::from_audited(st.context_rules, st.eligible);
     let (ctx_anchor_mask, ctx_adj_union_mask) = context_rules
         .as_deref()
@@ -561,7 +570,7 @@ fn build_inner(
         kern_second_mask,
         glyph_id,
         base_x_advance,
-        max_x_advance,
+        advance_bounds,
         kern_offsets,
         kern_right: kern_right.into_boxed_slice(),
         kern_delta: kern_delta.into_boxed_slice(),

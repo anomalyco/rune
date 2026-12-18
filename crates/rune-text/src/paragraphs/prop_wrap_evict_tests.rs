@@ -258,9 +258,9 @@ fn prop_wrapped_waiting_matches_drained_oracle_0ulp_across_matrix() {
         }
     }
 
-    // Fail-closed gates: bounded wrapping `!can_shape` rows defer with estimated heights (while
-    // `can_defer_printable` still rejects them), whereas `\t`, `> 2,048 B`, negative tracking, and
-    // `Justify` stay eager.
+    // Fail-closed gates: bounded wrapping `!can_shape` rows with certified exact wrap breaks defer
+    // (while `can_defer_printable` still rejects them), whereas `\t`, `> 2,048 B`, negative
+    // tracking, and `Justify` stay eager.
     let style = TextStyle::new(14.0, 400.0).lh(20.0);
     let over_cap = "AV ".repeat((lazy::PROP_WRAP_MAX_BYTES / 3) + 8);
     assert!(over_cap.len() > lazy::PROP_WRAP_MAX_BYTES);
@@ -288,6 +288,8 @@ fn prop_wrapped_waiting_matches_drained_oracle_0ulp_across_matrix() {
     }
     let drained_gate = drain_clone(&pl_gate);
     assert_eq!(drained_gate.paragraphs.len(), gate_ranges.len());
+    assert_eq!(pl_gate.total_visual_lines(), drained_gate.total_visual_lines(), "certified wrap lines must match drained");
+    assert_eq!(pl_gate.height.to_bits(), drained_gate.height.to_bits(), "certified wrap height must match drained");
 
     let (clean_doc, _) = make_clean_prop_doc(70, "\n");
     let neg_style = TextStyle::new(14.0, 400.0).lh(20.0).tracking(-3.5);
