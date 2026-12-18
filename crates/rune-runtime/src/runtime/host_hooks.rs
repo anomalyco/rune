@@ -171,6 +171,9 @@ pub struct PlatformRuntimeHooks {
     #[cfg(feature = "desktop-shell")]
     #[doc(hidden)]
     pub trash_paths_native: fn(Vec<std::path::PathBuf>, TrashReply) -> Result<(), TrashError>,
+    #[cfg(feature = "desktop-shell")]
+    #[doc(hidden)]
+    pub quick_look_path_native: fn(std::path::PathBuf) -> Result<(), OpenPathError>,
 }
 
 /// Window- and frame-level host hooks supplied by the host crate.
@@ -348,6 +351,8 @@ static DEFAULT_PLATFORM: PlatformRuntimeHooks = PlatformRuntimeHooks {
         reply.disarm();
         Err(TrashError::Unsupported)
     },
+    #[cfg(feature = "desktop-shell")]
+    quick_look_path_native: |_| Err(OpenPathError::Unsupported),
 };
 
 static DEFAULT_WINDOW: WindowRuntimeHooks = WindowRuntimeHooks {
@@ -1004,6 +1009,13 @@ pub fn trash_paths_native(
     reply: TrashReply,
 ) -> Result<(), TrashError> {
     (platform().trash_paths_native)(paths, reply)
+}
+
+#[cfg(feature = "desktop-shell")]
+#[inline]
+#[doc(hidden)]
+pub fn quick_look_path_native(path: std::path::PathBuf) -> Result<(), OpenPathError> {
+    (platform().quick_look_path_native)(path)
 }
 
 #[inline]

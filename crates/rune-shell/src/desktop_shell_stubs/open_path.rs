@@ -16,6 +16,12 @@ pub fn reveal_path(_path: impl AsRef<Path>) -> Result<(), OpenPathError> {
 }
 
 #[inline(always)]
+pub fn quick_look_path(path: impl AsRef<Path>) -> Result<(), OpenPathError> {
+    let _ = rune_el::open_path::check_quick_look_path(path.as_ref())?;
+    Err(OpenPathError::Unsupported)
+}
+
+#[inline(always)]
 pub fn open_paths_with(
     _application: impl AsRef<OsStr>,
     _paths: impl IntoIterator<Item = impl AsRef<Path>>,

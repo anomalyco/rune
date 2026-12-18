@@ -613,6 +613,9 @@ impl HeadlessLoop<'_> {
         for req in w.app.rt_mut().host.take_path_requests() {
             eprintln!("rune: {} {} (headless: not opened)", req.action.verb(), req.path.display());
         }
+        for path in w.app.rt_mut().host.take_quick_look_requests() {
+            eprintln!("rune: quick_look_path {} (headless: not previewed)", path.display());
+        }
         for req in w.app.rt_mut().host.take_open_with_requests() {
             let paths: Vec<_> = req.paths.iter().map(|p| p.display().to_string()).collect();
             eprintln!(

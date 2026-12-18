@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 use super::{
@@ -9,6 +9,7 @@ use super::{
 enum MacosJob {
     Path(PathRequest),
     OpenWith(OpenWithRequest, Option<OpenWithReply>),
+    QuickLook(PathBuf),
 }
 
 fn worker() -> Result<&'static mpsc::Sender<MacosJob>, OpenPathError> {
@@ -30,6 +31,12 @@ fn worker() -> Result<&'static mpsc::Sender<MacosJob>, OpenPathError> {
                             }
                             MacosJob::OpenWith(req, on_done) => {
                                 run_macos_open_with(req, on_done);
+                            }
+                            MacosJob::QuickLook(path) => {
+                                let display = path.display().to_string();
+                                if let Err(e) = super::quick_look_macos::run_macos(path) {
+                                    eprintln!("rune: quick_look_path({display}): {e}");
+                                }
                             }
                         }
                     }
@@ -53,6 +60,12 @@ fn worker() -> Result<&'static mpsc::Sender<MacosJob>, OpenPathError> {
 ) -> Result<(), OpenPathError> {
     worker()?
         .send(MacosJob::OpenWith(request, on_done))
+        .map_err(|_| OpenPathError::Failed("open_path worker stopped".into()))
+}
+
+#[doc(hidden)] pub fn dispatch_quick_look_native(path: PathBuf) -> Result<(), OpenPathError> {
+    worker()?
+        .send(MacosJob::QuickLook(path))
         .map_err(|_| OpenPathError::Failed("open_path worker stopped".into()))
 }
 

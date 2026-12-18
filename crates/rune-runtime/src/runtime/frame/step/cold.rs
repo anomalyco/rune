@@ -329,6 +329,9 @@ impl RuntimeCore {
         if !end_of_frame.trash_paths.is_empty() {
             self.trash_paths(end_of_frame.trash_paths);
         }
+        if !end_of_frame.quick_look_paths.is_empty() {
+            self.quick_look_paths(end_of_frame.quick_look_paths);
+        }
         if !end_of_frame.look_ups.is_empty() {
             self.queue_look_ups(end_of_frame.look_ups);
         }
