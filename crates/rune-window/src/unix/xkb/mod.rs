@@ -327,15 +327,41 @@ impl KeyboardContext {
         });
     }
 
+    #[cfg(all(test, feature = "x11"))]
+    pub(crate) fn xkb_context_for_test(&self) -> &XkbContext {
+        &self.context
+    }
+
     #[cfg(feature = "x11")]
-    pub(crate) fn set_keymap_from_x11(&mut self, xcb: *mut std::ffi::c_void) {
+    pub(crate) fn apply_x11_keymap_pair(
+        &mut self,
+        keymap: Option<XkbKeymap>,
+        state: Option<XkbState>,
+    ) -> bool {
+        if let (Some(keymap), Some(state)) = (keymap, state) {
+            self.state = Some(state);
+            self.keymap = Some(keymap);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(feature = "x11")]
+    pub(crate) fn set_keymap_from_x11(&mut self, xcb: *mut std::ffi::c_void) -> bool {
         let keymap = XkbKeymap::from_x11_keymap(&self.context, xcb, self.core_keyboard_id);
         let state = keymap.as_ref().and_then(|km| XkbState::new_x11(xcb, km));
-        if keymap.is_none() || state.is_none() {
-            crate::diag_log!(warn, "failed to update X11 XKB keymap");
+        if self.apply_x11_keymap_pair(keymap, state) {
+            true
+        } else {
+            let action = if self.keymap.is_some() && self.state.is_some() {
+                "keeping previous keymap"
+            } else {
+                "keyboard input may be unavailable"
+            };
+            crate::diag_log!(warn, "failed to update X11 XKB keymap; {action}");
+            false
         }
-        self.state = state;
-        self.keymap = keymap;
     }
 
     pub(crate) fn key_context(&mut self) -> Option<KeyContext<'_>> {

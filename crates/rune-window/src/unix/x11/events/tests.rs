@@ -1,11 +1,13 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 
-use rune_x11::{CURRENT_TIME, xinput::Fp3232};
+use rune_x11::{CURRENT_TIME, Event as XrbEvent, xinput::Fp3232, xkb, xproto};
 
 use crate::dpi::{LogicalSize, PhysicalSize, Size};
 use crate::event::{Modifiers, WindowEvent};
 use crate::keyboard::{Key, ModifiersState, NamedKey};
 use crate::unix::xkb::{KeyboardContext, XkbContext, xkb_state_component};
+use crate::unix::x11::connection::xkb_select_events_masks;
+use crate::unix::x11::event_loop::pop_next_xcb_event;
 use crate::unix::x11::hints::{adjust_size_for_dpi, cast_size_to_hint, dpi_normal_hints};
 use crate::unix::x11::input::{DeviceValuators, ScrollAxis, ValuatorInfo};
 use crate::unix::x11::make_window_id;
@@ -20,7 +22,10 @@ use super::input::{
     decode_xi_raw_valuators, decode_xi_scroll_valuators, push_xkb_key_event_with_state,
     sync_active_window_modifiers, xi_valuator_index,
 };
-use super::{PendingDndRequest, matches_pending_dnd_request};
+use super::{
+    PendingDndRequest, is_keyboard_mapping_notify, is_keymap_reload_event,
+    matches_pending_dnd_request,
+};
 
 fn fp(integral: i32) -> Fp3232 {
     Fp3232 { integral, frac: 0 }
@@ -568,4 +573,80 @@ fn x11_key_reconcile_preserves_unknown_initial_group_and_keymap_reload_syncs_mod
         drain_window_events(&mut sink),
         vec![(wid_a, WindowEvent::ModifiersChanged(Modifiers::default()))],
     );
+}
+
+#[test]
+fn keymap_reload_events_match_and_coalesce_without_crossing_key_events() {
+    let (events, map_parts) = xkb_select_events_masks();
+    assert_eq!(
+        events,
+        xkb::EventType::NEW_KEYBOARD_NOTIFY
+            | xkb::EventType::MAP_NOTIFY
+            | xkb::EventType::STATE_NOTIFY,
+    );
+    assert_eq!(map_parts, xkb::MapPart::ALL);
+    assert_ne!(map_parts.0 & xkb::MapPart::KEY_SYMS.0, 0);
+    assert_ne!(map_parts.0 & xkb::MapPart::MODIFIER_MAP.0, 0);
+
+    let map_ev = |request| xproto::MappingNotifyEvent { request, ..Default::default() };
+    assert!(is_keyboard_mapping_notify(&map_ev(xproto::Mapping::MODIFIER.0)));
+    assert!(is_keyboard_mapping_notify(&map_ev(xproto::Mapping::KEYBOARD.0)));
+    assert!(!is_keyboard_mapping_notify(&map_ev(xproto::Mapping::POINTER.0)));
+    assert!(!is_keyboard_mapping_notify(&map_ev(3)));
+    assert!(!is_keyboard_mapping_notify(&map_ev(u8::MAX)));
+
+    let mapping = |request| XrbEvent::MappingNotify(map_ev(request));
+    let xkb_map = || XrbEvent::XkbMapNotify(xkb::MapNotifyEvent::default());
+    let xkb_nkn = || XrbEvent::XkbNewKeyboardNotify(xkb::NewKeyboardNotifyEvent::default());
+    let xkb_state = || XrbEvent::XkbStateNotify(xkb::StateNotifyEvent::default());
+    let kp = |detail| XrbEvent::KeyPress(xproto::KeyPressEvent { detail, ..Default::default() });
+
+    assert!(is_keymap_reload_event(&xkb_nkn()));
+    assert!(is_keymap_reload_event(&xkb_map()));
+    assert!(is_keymap_reload_event(&mapping(xproto::Mapping::KEYBOARD.0)));
+    assert!(is_keymap_reload_event(&mapping(xproto::Mapping::MODIFIER.0)));
+    assert!(!is_keymap_reload_event(&mapping(xproto::Mapping::POINTER.0)));
+    assert!(!is_keymap_reload_event(&xkb_state()));
+    assert!(!is_keymap_reload_event(&kp(255)));
+
+    // Consecutive reload notifications coalesce into one synchronous reload before KeyPress.
+    let mut burst = VecDeque::from([
+        xkb_nkn(),
+        xkb_map(),
+        mapping(xproto::Mapping::KEYBOARD.0),
+        mapping(xproto::Mapping::MODIFIER.0),
+        kp(255),
+    ]);
+    assert_eq!(pop_next_xcb_event(&mut burst), Some(xkb_nkn()));
+    assert_eq!(pop_next_xcb_event(&mut burst), Some(kp(255)));
+    assert_eq!(pop_next_xcb_event(&mut burst), None);
+
+    // Reloads separated by KeyPress or XkbStateNotify are never merged across them.
+    let mut interleaved = VecDeque::from([xkb_map(), kp(255), xkb_map(), kp(254)]);
+    assert_eq!(pop_next_xcb_event(&mut interleaved), Some(xkb_map()));
+    assert_eq!(pop_next_xcb_event(&mut interleaved), Some(kp(255)));
+    assert_eq!(pop_next_xcb_event(&mut interleaved), Some(xkb_map()));
+    assert_eq!(pop_next_xcb_event(&mut interleaved), Some(kp(254)));
+    assert_eq!(pop_next_xcb_event(&mut interleaved), None);
+
+    let mut with_state = VecDeque::from([
+        mapping(xproto::Mapping::KEYBOARD.0),
+        xkb_state(),
+        mapping(xproto::Mapping::KEYBOARD.0),
+    ]);
+    assert_eq!(pop_next_xcb_event(&mut with_state), Some(mapping(xproto::Mapping::KEYBOARD.0)));
+    assert_eq!(pop_next_xcb_event(&mut with_state), Some(xkb_state()));
+    assert_eq!(pop_next_xcb_event(&mut with_state), Some(mapping(xproto::Mapping::KEYBOARD.0)));
+    assert_eq!(pop_next_xcb_event(&mut with_state), None);
+
+    // Pointer MappingNotify does not trigger or get swallowed by reload coalescing.
+    let mut with_pointer = VecDeque::from([
+        mapping(xproto::Mapping::KEYBOARD.0),
+        mapping(xproto::Mapping::POINTER.0),
+        mapping(xproto::Mapping::KEYBOARD.0),
+    ]);
+    assert_eq!(pop_next_xcb_event(&mut with_pointer), Some(mapping(xproto::Mapping::KEYBOARD.0)));
+    assert_eq!(pop_next_xcb_event(&mut with_pointer), Some(mapping(xproto::Mapping::POINTER.0)));
+    assert_eq!(pop_next_xcb_event(&mut with_pointer), Some(mapping(xproto::Mapping::KEYBOARD.0)));
+    assert_eq!(pop_next_xcb_event(&mut with_pointer), None);
 }

@@ -4,7 +4,7 @@
 use super::conn::{ExtensionInformation, ExtensionSet};
 use super::errors::{ConnectionError, ErrorKind, ParseError};
 use super::events::{Event, parse_xcb_event};
-use super::extensions::{randr, render, xinput};
+use super::extensions::{randr, render, xinput, xkb};
 use super::ffi::{
     IOV_ARRAY_LEN, IOV_SCRATCH_SLOTS, STANDARD_MAX_REQUEST_BYTES, checked_request_wire_len,
     fill_iov,
@@ -599,4 +599,91 @@ fn wm_hints_accepts_8_word_legacy_and_9_word_properties() {
     assert_eq!(parsed_full.window_group, Some(0x1234));
     assert_eq!(parsed_full.to_words()[8], 0x1234);
     assert_eq!(parsed_full.to_words()[0] & (1 << 6), 1 << 6);
+}
+
+#[test]
+fn xkb_select_events_header_and_mapping_notify_decode_correctly() {
+    let all_parts = xkb::MapPart::KEY_TYPES
+        | xkb::MapPart::KEY_SYMS
+        | xkb::MapPart::MODIFIER_MAP
+        | xkb::MapPart::EXPLICIT_COMPONENTS
+        | xkb::MapPart::KEY_ACTIONS
+        | xkb::MapPart::KEY_BEHAVIORS
+        | xkb::MapPart::VIRTUAL_MODS
+        | xkb::MapPart::VIRTUAL_MOD_MAP;
+    assert_eq!(xkb::MapPart::ALL, all_parts);
+    assert_eq!(xkb::MapPart::ALL.0, 0x00ff);
+
+    let mut assigned = xkb::MapPart::default();
+    assigned |= xkb::MapPart::KEY_SYMS;
+    assert_eq!(assigned, xkb::MapPart::KEY_SYMS);
+
+    let events = xkb::EventType::NEW_KEYBOARD_NOTIFY
+        | xkb::EventType::MAP_NOTIFY
+        | xkb::EventType::STATE_NOTIFY;
+    let hdr = xkb::encode_select_events_header(
+        135,
+        xkb::ID::USE_CORE_KBD.into(),
+        xkb::EventType::default(),
+        events,
+        xkb::MapPart::ALL,
+        xkb::MapPart::ALL,
+    );
+    assert_eq!(hdr[0], 135);
+    assert_eq!(hdr[1], 1);
+    assert_eq!(&hdr[4..6], &0x0100u16.to_ne_bytes());
+    assert_eq!(&hdr[6..8], &0x0007u16.to_ne_bytes());
+    assert_eq!(&hdr[8..10], &0x0000u16.to_ne_bytes());
+    assert_eq!(&hdr[10..12], &0x0007u16.to_ne_bytes());
+    assert_eq!(&hdr[12..14], &0x00ffu16.to_ne_bytes());
+    assert_eq!(&hdr[14..16], &0x00ffu16.to_ne_bytes());
+
+    let exts = ExtensionSet {
+        xkb: Some(ExtensionInformation { major_opcode: 135, first_event: 85, first_error: 137 }),
+        ..ExtensionSet::default()
+    };
+    for (raw_type, req, first, count) in [
+        (xproto::MAPPING_NOTIFY_EVENT, xproto::Mapping::MODIFIER.0, 0u8, 0u8),
+        (xproto::MAPPING_NOTIFY_EVENT, xproto::Mapping::KEYBOARD.0, 255, 1),
+        (xproto::MAPPING_NOTIFY_EVENT | 0x80, xproto::Mapping::POINTER.0, 0, 0),
+    ] {
+        let mut raw = [0u8; 32];
+        raw[0] = raw_type;
+        wr_u16(&mut raw, 2, 42);
+        raw[4] = req;
+        raw[5] = first;
+        raw[6] = count;
+        match parse_xcb_event(&raw, &exts).expect("parse MappingNotify") {
+            Event::MappingNotify(ev) => {
+                assert_eq!(ev.response_type, raw_type);
+                assert_eq!(ev.sequence, 42);
+                assert_eq!(ev.request, req);
+                assert_eq!(ev.first_keycode, first);
+                assert_eq!(ev.count, count);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    let mut xkb_nkn = [0u8; 32];
+    xkb_nkn[0] = 85;
+    xkb_nkn[1] = 0;
+    wr_u16(&mut xkb_nkn, 2, 7);
+    wr_u32(&mut xkb_nkn, 4, 99);
+    xkb_nkn[8] = 3;
+    assert_eq!(
+        parse_xcb_event(&xkb_nkn, &exts).expect("parse XkbNewKeyboardNotify"),
+        Event::XkbNewKeyboardNotify(xkb::NewKeyboardNotifyEvent {
+            sequence: 7,
+            time: 99,
+            device_id: 3,
+        }),
+    );
+
+    let mut xkb_map = xkb_nkn;
+    xkb_map[1] = 1;
+    assert_eq!(
+        parse_xcb_event(&xkb_map, &exts).expect("parse XkbMapNotify"),
+        Event::XkbMapNotify(xkb::MapNotifyEvent { sequence: 7, time: 99, device_id: 3 }),
+    );
 }

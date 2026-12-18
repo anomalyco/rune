@@ -36,6 +36,18 @@ pub(crate) fn take_bounded_property_bytes(
     Some(reply.value)
 }
 
+/// XKB event and map-part masks requested by [`XConnection::select_xkb_events`].
+///
+/// `XkbSelectEvents` carries `MapNotify`'s filter in `affect_map`/`map` rather than `select_all`
+/// or `details`; leaving them zero keeps the server's map-notify mask empty and suppresses
+/// `XkbMapNotify` on `ChangeKeyboardMapping` (`xmodmap`, `xdotool`, Steam OSK).
+pub(crate) fn xkb_select_events_masks() -> (xkb::EventType, xkb::MapPart) {
+    let events = xkb::EventType::NEW_KEYBOARD_NOTIFY
+        | xkb::EventType::MAP_NOTIFY
+        | xkb::EventType::STATE_NOTIFY;
+    (events, xkb::MapPart::ALL)
+}
+
 /// Shared X11 connection state built directly over `rune_x11::XcbConn`.
 pub(crate) struct XConnection {
     xcb: XcbConn,
@@ -357,18 +369,17 @@ impl XConnection {
             c.reply().ok();
         }
         let details = xkb::SelectEventsAux::new();
-        let events = xkb::EventType::NEW_KEYBOARD_NOTIFY
-            | xkb::EventType::MAP_NOTIFY
-            | xkb::EventType::STATE_NOTIFY;
+        let (events, map_parts) = xkb_select_events_masks();
         if let Ok(c) = self.xcb.xkb_select_events(
             xkb::ID::USE_CORE_KBD.into(),
             xkb::EventType::default(),
             events,
-            xkb::MapPart::default(),
-            xkb::MapPart::default(),
+            map_parts,
+            map_parts,
             &details,
-        ) {
-            c.ignore_error();
+        ) && let Err(err) = c.check()
+        {
+            crate::diag_log!(warn, "X11 XKB SelectEvents failed: {err}");
         }
     }
 
