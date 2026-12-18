@@ -10,7 +10,7 @@ use crate::roles::{Action, AriaCurrent, CustomAction, Live, Orientation, Role, T
 use crate::tree::NodeRef;
 
 use super::adapter::TreeAdapter;
-use super::table::is_table_cell;
+use super::table::{is_table_cell, is_table_role};
 use super::wire::{
     AtspiRole, CacheNode, CoordType, DocumentEvent, Interface, InterfaceSet, NodeIdOrRoot,
     ObjectEvent, Politeness, Property, State, StateSet, WindowBounds,
@@ -395,6 +395,9 @@ impl NodeWrapper<'_> {
         }
         if self.supports_value() {
             interfaces.insert(Interface::Value);
+        }
+        if is_table_role(self.0.role()) {
+            interfaces.insert(Interface::Table);
         }
         if is_table_cell(self.0) {
             interfaces.insert(Interface::TableCell);

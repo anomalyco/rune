@@ -11,7 +11,7 @@ use crate::roles::{Action, ActionData, ActionRequest};
 use crate::tree::{A11yTree, NodeRef};
 
 use super::context::{AdapterContext, AppContext};
-use super::table::{TableHeaderAxis, cell_row_index, enclosing_table, table_cell_headers};
+use super::table::{self, TableHeaderAxis, cell_row_index, enclosing_table, is_table_role, table_cell_headers};
 use super::wire::{
     AtspiAction, AtspiRect, AtspiRole, CacheNode, CoordType, Error, Interface, InterfaceSet, Layer,
     NodeIdOrRoot, RelationType, Result, ScrollType, State, StateSet,
@@ -146,6 +146,77 @@ impl PlatformNode {
 
     pub(crate) fn table_cell_row_header_cells(&self) -> Result<Vec<NodeId>> {
         self.resolve(|node| Ok(table_cell_headers(&node, TableHeaderAxis::Row)))
+    }
+
+    fn resolve_for_table_with_context<F, T>(&self, f: F) -> Result<T>
+    where
+        for<'a> F: FnOnce(NodeRef<'a>, &'a A11yTree, &AdapterContext) -> Result<T>,
+    {
+        self.resolve_with_context(|node, tree, context| {
+            if is_table_role(node.role()) {
+                f(node, tree, context)
+            } else {
+                Err(Error::UnsupportedInterface)
+            }
+        })
+    }
+
+    fn resolve_for_table<F, T>(&self, f: F) -> Result<T>
+    where
+        for<'a> F: FnOnce(NodeRef<'a>) -> Result<T>,
+    {
+        self.resolve(|node| {
+            if is_table_role(node.role()) {
+                f(node)
+            } else {
+                Err(Error::UnsupportedInterface)
+            }
+        })
+    }
+
+    pub(crate) fn table_n_rows(&self) -> Result<i32> { self.resolve_for_table(|n| Ok(table::table_dimensions(n).0)) }
+    pub(crate) fn table_n_columns(&self) -> Result<i32> { self.resolve_for_table(|n| Ok(table::table_dimensions(n).1)) }
+    pub(crate) fn table_caption(&self) -> Result<Option<NodeId>> { self.resolve_for_table_with_context(|n, t, _| Ok(table::table_caption(n, t))) }
+    pub(crate) fn table_summary(&self) -> Result<Option<NodeId>> { self.resolve_for_table(|_| Ok(None)) }
+    pub(crate) fn table_accessible_at(&self, row: i32, col: i32) -> Result<Option<NodeId>> { self.resolve_for_table(|n| Ok(table::table_accessible_at(n, row, col))) }
+    pub(crate) fn table_index_at(&self, row: i32, col: i32) -> Result<i32> { self.resolve_for_table(|n| Ok(table::table_index_at(n, row, col))) }
+    pub(crate) fn table_row_at_index(&self, index: i32) -> Result<i32> { self.resolve_for_table(|n| Ok(table::table_row_at_index(n, index))) }
+    pub(crate) fn table_column_at_index(&self, index: i32) -> Result<i32> { self.resolve_for_table(|n| Ok(table::table_column_at_index(n, index))) }
+    pub(crate) fn table_row_description(&self, row: i32) -> Result<String> { self.resolve_for_table_with_context(|n, t, _| Ok(table::table_row_description(n, t, row))) }
+    pub(crate) fn table_column_description(&self, col: i32) -> Result<String> { self.resolve_for_table_with_context(|n, t, _| Ok(table::table_column_description(n, t, col))) }
+    pub(crate) fn table_row_extent_at(&self, row: i32, col: i32) -> Result<i32> { self.resolve_for_table(|n| Ok(table::table_row_extent_at(n, row, col))) }
+    pub(crate) fn table_column_extent_at(&self, row: i32, col: i32) -> Result<i32> { self.resolve_for_table(|n| Ok(table::table_column_extent_at(n, row, col))) }
+    pub(crate) fn table_row_header(&self, row: i32) -> Result<Option<NodeId>> { self.resolve_for_table(|n| Ok(table::table_row_header(n, row))) }
+    pub(crate) fn table_column_header(&self, col: i32) -> Result<Option<NodeId>> { self.resolve_for_table(|n| Ok(table::table_column_header(n, col))) }
+    pub(crate) fn table_selected_rows(&self) -> Result<Vec<i32>> { self.resolve_for_table_with_context(|n, t, _| Ok(table::table_selected_rows(n, t))) }
+    pub(crate) fn table_n_selected_rows(&self) -> Result<i32> { self.table_selected_rows().map(|r| i32::try_from(r.len()).unwrap_or(i32::MAX)) }
+    pub(crate) fn table_selected_columns(&self) -> Result<Vec<i32>> { self.resolve_for_table(|_| Ok(Vec::new())) }
+    pub(crate) fn table_n_selected_columns(&self) -> Result<i32> { self.resolve_for_table(|_| Ok(0)) }
+    pub(crate) fn table_is_row_selected(&self, row: i32) -> Result<bool> { self.resolve_for_table_with_context(|n, t, _| Ok(table::table_is_row_selected(n, t, row))) }
+    pub(crate) fn table_is_column_selected(&self, _col: i32) -> Result<bool> { self.resolve_for_table(|_| Ok(false)) }
+    pub(crate) fn table_is_selected(&self, row: i32, col: i32) -> Result<bool> { self.resolve_for_table_with_context(|n, t, _| Ok(table::table_is_selected(n, t, row, col))) }
+    pub(crate) fn table_add_row_selection(&self, row: i32) -> Result<bool> { self.set_table_row_selected(row, true) }
+    pub(crate) fn table_remove_row_selection(&self, row: i32) -> Result<bool> { self.set_table_row_selected(row, false) }
+    pub(crate) fn table_add_column_selection(&self, _col: i32) -> Result<bool> { self.resolve_for_table(|_| Ok(false)) }
+    pub(crate) fn table_remove_column_selection(&self, _col: i32) -> Result<bool> { self.resolve_for_table(|_| Ok(false)) }
+    pub(crate) fn table_row_column_extents_at_index(&self, index: i32) -> Result<(bool, i32, i32, i32, i32, bool)> {
+        self.resolve_for_table_with_context(|n, t, _| Ok(table::table_row_column_extents_at_index(n, t, index)))
+    }
+
+    fn set_table_row_selected(&self, row: i32, want: bool) -> Result<bool> {
+        self.resolve_for_table_with_context(|node, tree, context| {
+            let Some(row_id) = table::table_row_node(node, row) else { return Ok(false); };
+            let Some(row_node) = tree.node_by_id(row_id) else { return Ok(false); };
+            if row_node.is_selected() == Some(want) {
+                Ok(true)
+            } else if row_node.is_selectable() && row_node.is_clickable(&filter) {
+                let (target_node, target_tree) = tree.locate_node(row_id).ok_or(Error::Defunct)?;
+                context.do_action(ActionRequest { action: Action::Click, target_tree, target_node, data: None });
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        })
     }
 
     pub(crate) fn child_at_index(&self, index: usize) -> Result<Option<NodeId>> {
