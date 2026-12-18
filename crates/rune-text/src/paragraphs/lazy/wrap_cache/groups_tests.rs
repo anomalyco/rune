@@ -305,9 +305,10 @@ fn edit_splice_invalidates_only_touched_row_shifts_surviving_groups_and_serves_r
     assert_eq!(snap_wc.borrow().group_block_count(), expected_blocks);
 
     // 1. Edit middle deferred row 300 inside the unsplit 512-row packed run (changing length so tail
-    // rows shift). Line-aligned edit invalidation preserves all 600 cached rows (including the 4
-    // leading and 24 trailing rows that `key_paragraphs` eagerly shapes) and keeps the 18 untouched
-    // prefix GroupBlocks shared; return resize hits break groups on every remaining waiting row.
+    // rows shift). Line-aligned edit invalidation preserves all 600 cached rows and keeps the 18
+    // untouched prefix GroupBlocks shared; the splice keeps all `deferred - 1` untouched rows
+    // waiting (without re-shaping the leading/trailing eager windows), so return resize hits break
+    // groups on every waiting source row.
     let touched = EAGER_START + 296;
     lines[touched] = lines[touched].replace("alpha", "alpha-edited-extra");
     let doc1 = lines.join("\n");
@@ -322,11 +323,16 @@ fn edit_splice_invalidates_only_touched_row_shifts_surviving_groups_and_serves_r
         assert_eq!(c.gauge_bytes(), c.heap_bytes());
     }
 
-    let expected_waiting = deferred - EAGER_START - EAGER_END;
+    let waiting_rows: usize = pl_ed
+        .resolved_paragraphs()
+        .filter(|p| !p.is_shaped())
+        .map(|p| doc1.as_bytes()[p.start_byte()..p.end_byte()].iter().filter(|&&b| b == b'\n').count() + 1)
+        .sum();
+    assert_eq!(waiting_rows, deferred - 1, "only the edited middle row should leave the waiting set");
     let _ = (layout::take_rebreak_run_rescans(), take_wrap_cache_group_hits());
     let pl_ret = unwrap_pl(ts.layout_text_owned(&editor_input(&doc1, style), true, 1.0, Some(760.0), Alignment::Start, Some(TextLayout::Paragraphs(pl_ed))));
     assert_eq!(layout::take_rebreak_run_rescans(), 0);
-    assert_eq!(take_wrap_cache_group_hits(), expected_waiting, "every remaining waiting row must serve return resize from break groups");
+    assert_eq!(take_wrap_cache_group_hits(), waiting_rows, "every remaining waiting row must serve return resize from break groups");
     let mut cold_ts = local_text_system();
     let cold_ret = unwrap_pl(cold_ts.layout_text(&editor_input(&doc1, style), true, 1.0, Some(760.0), Alignment::Start, None));
     assert_eq!(pl_ret.height.to_bits(), cold_ret.height.to_bits());
