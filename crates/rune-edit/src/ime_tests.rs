@@ -1,4 +1,4 @@
-use super::{Clause, IME_WINDOW_BYTES, Ime, splits_crlf};
+use super::{Clause, IME_TEXT_CONTEXT_BYTES, IME_WINDOW_BYTES, Ime, ImeText, splits_crlf};
 use crate::TextEdit;
 
 #[test]
@@ -348,4 +348,137 @@ fn certified_preedit_display_interleaved_matches_full_hashes_across_transitions(
     check_transitions(rich, jp_pos, jp_pos);
     check_transitions(rich, crlf_pos, jp_pos + '日'.len_utf8());
     check_transitions(rich, rich.len(), rich.len());
+}
+
+#[test]
+fn ime_text_bounded_search_matches_full_scan_and_handles_edge_cases() {
+    const CTX: usize = IME_TEXT_CONTEXT_BYTES;
+
+    fn reference_ime_text(edit: &TextEdit) -> Option<ImeText> {
+        if edit.is_secure() || edit.is_composing() {
+            return None;
+        }
+        let (a, b) = edit.range();
+        let t = &edit.text;
+        let mut start = t[..a]
+            .rfind('\n')
+            .map_or(0, |i| i + 1)
+            .max(a.saturating_sub(CTX));
+        while !t.is_char_boundary(start) {
+            start += 1;
+        }
+        let mut end = t[b..]
+            .find('\n')
+            .map_or(t.len(), |i| b + i)
+            .min(b.saturating_add(CTX));
+        while !t.is_char_boundary(end) {
+            end -= 1;
+        }
+        Some(ImeText {
+            text: t[start..end].to_owned(),
+            start,
+            selection: a - start..b - start,
+        })
+    }
+
+    let check_eq = |s: &str, a: usize, b: usize| {
+        let mut edit = TextEdit::new(s);
+        edit.set_selection(a, b);
+        assert_eq!(
+            edit.ime_text(),
+            reference_ime_text(&edit),
+            "mismatch at {a}..{b} (len={})",
+            s.len()
+        );
+    };
+
+    // Empty, short, multi-line, and CRLF inputs (including caret between \r and \n).
+    check_eq("", 0, 0);
+    for sample in ["hello", "a\nb\nc", "a\r\nb\r\nc", "\r\n", "\n\n"] {
+        for pos in sample.char_indices().map(|(i, _)| i).chain([sample.len()]) {
+            check_eq(sample, pos, pos);
+            check_eq(sample, 0, pos);
+            check_eq(sample, pos, sample.len());
+        }
+    }
+
+    // LF placed around exact CTX - 1, CTX, CTX + 1 offsets on both sides of the selection.
+    for delta in [CTX - 2, CTX - 1, CTX, CTX + 1, CTX + 2] {
+        let left = format!("HEAD\n{}A", "x".repeat(delta));
+        let a = left.len();
+        let right = format!("B{}\nTAIL", "y".repeat(delta));
+        let doc = format!("{left}{right}");
+        check_eq(&doc, a, a);
+        check_eq(&doc, a - 1, a + 1);
+        check_eq(&doc, a + 1, a - 1);
+    }
+
+    // Multi-byte UTF-8 (2-, 3-, 4-byte) straddling exact a - CTX and b + CTX boundaries.
+    for ch in ['é', '日', '😀'] {
+        let w = ch.len_utf8();
+        for pad in 0..=w {
+            let lead = format!(
+                "{}\n{}{}",
+                "q".repeat(16),
+                ch.to_string().repeat(600),
+                "p".repeat(pad)
+            );
+            let a = lead.len();
+            let tail = format!(
+                "{}{}\n{}",
+                "s".repeat(pad),
+                ch.to_string().repeat(600),
+                "z".repeat(16)
+            );
+            let doc = format!("{lead}{tail}");
+            check_eq(&doc, a, a);
+            check_eq(&doc, a, a + pad);
+        }
+        // Newline directly before/after a multi-byte scalar near the boundary.
+        for pad in [CTX - w - 1, CTX - w, CTX - 1, CTX, CTX + 1] {
+            let doc = format!("X\n{ch}{}|{}{ch}\nY", "a".repeat(pad), "b".repeat(pad));
+            let mid = doc.find('|').unwrap();
+            check_eq(&doc, mid, mid);
+            check_eq(&doc, mid, mid + 1);
+        }
+    }
+
+    // Non-collapsed selection spanning > 2 KiB with embedded newlines keeps full selection + CTX.
+    let big_sel = format!(
+        "prefix\n{}{}\n{}suffix",
+        "L".repeat(CTX + 50),
+        "M".repeat(CTX * 3),
+        "R".repeat(CTX + 50),
+    );
+    let sel_a = "prefix\n".len() + CTX + 50;
+    let sel_b = sel_a + CTX * 3 + 1;
+    check_eq(&big_sel, sel_a, sel_b);
+    let mut big_edit = TextEdit::new(&big_sel);
+    big_edit.set_selection(sel_a, sel_b);
+    let got_big = big_edit.ime_text().unwrap();
+    assert_eq!(got_big.text.len(), CTX + (sel_b - sel_a) + CTX);
+
+    // Secure and active-preedit states still return None.
+    let mut sec = TextEdit::new("secret text").secure();
+    assert_eq!(sec.ime_text(), None);
+    sec.set_secure(false);
+    sec.set_caret(3);
+    let _outcome = sec.ime(&Ime::Preedit("に".into(), Some((0, 3)), Vec::new()));
+    assert!(sec.is_composing());
+    assert_eq!(sec.ime_text(), None);
+
+    // Long single-line paragraph stays bounded to at most 2 * CTX around a collapsed caret.
+    let n = 256 * 1024;
+    let long = "x".repeat(n);
+    let mut edit = TextEdit::new(&long);
+    for at in [0, 1, CTX - 1, CTX, n / 2, n - CTX, n - 1, n] {
+        edit.set_caret(at);
+        let ctx = edit.ime_text().unwrap();
+        assert!(ctx.text.len() <= 2 * CTX);
+        assert_eq!(ctx.start + ctx.selection.start, at);
+        assert_eq!(ctx.selection.start, ctx.selection.end);
+        assert_eq!(&long[ctx.start..ctx.start + ctx.text.len()], ctx.text);
+        assert_eq!(ctx.start, at.saturating_sub(CTX));
+        assert_eq!(ctx.start + ctx.text.len(), (at + CTX).min(n));
+    }
 }
