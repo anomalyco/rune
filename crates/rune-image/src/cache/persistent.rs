@@ -283,8 +283,10 @@ fn run_native<F>(
                 Some(Ok(ok_dec)) => {
                     if let Some(strong) = weak.upgrade() {
                         store_reload(&strong, reload_input, &waker);
-                        Image::new(strong)
-                            .finish_from_worker(Ok::<_, crate::DecodeFailure>(ok_dec), &waker);
+                        Image::new(strong).finish_swappable_from_worker(
+                            Ok::<_, crate::DecodeFailure>(ok_dec),
+                            &waker,
+                        );
                         req.etag = entry.meta.etag.clone();
                         req.last_modified = entry.meta.last_modified.clone();
                         rendered_stale = true;
@@ -483,7 +485,7 @@ async fn run_web<F>(
             match decode_input_web(input, &weak, &alive).await {
                 Some(Ok(ok_dec)) => {
                     if let Some(strong) = weak.upgrade() {
-                        Image::new(strong).finish(Ok::<_, crate::DecodeFailure>(ok_dec));
+                        Image::new(strong).finish_swappable(Ok::<_, crate::DecodeFailure>(ok_dec));
                         waker();
                         req.etag = entry.meta.etag.clone();
                         req.last_modified = entry.meta.last_modified.clone();

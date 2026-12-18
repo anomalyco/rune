@@ -336,7 +336,8 @@ fn image_cache_fetch_persistent_hit_and_stale_while_revalidate() {
     assert_eq!(img3.to_rgba(), Some((2, 2, green2x2.clone())));
     assert_eq!(img3.mip_to_rgba(0), Some((2, 2, green2x2.clone())));
     assert_eq!(img3.mip_count(), 2);
-    assert!(img3.decoded_bytes() >= 16);
+    assert_eq!(img3.frame_ends(), None);
+    assert_eq!(img3.decoded_bytes(), 2 * 2 * 4);
     assert_eq!(img3.pixels().to_rgba(), Some((2, 2, green2x2.clone())));
     assert_eq!(pers.get(key).unwrap().meta.etag.as_deref(), Some("\"v2\""));
 
@@ -446,4 +447,99 @@ fn disk_preserves_fresh_tmp_cleans_old_tmp_and_coordinates_shared_dir() {
     );
     assert_eq!(c1.get(ka).unwrap().bytes.as_ref(), b"aaaaaaaa");
     assert_eq!(c1.get(kc).unwrap().bytes.as_ref(), b"cccccccc");
+}
+
+#[cfg(all(
+    feature = "runtime",
+    feature = "png",
+    feature = "gif",
+    feature = "animated"
+))]
+#[test]
+fn stale_while_revalidate_drops_previous_decoded_slot_and_updates_frame_ends() {
+    use std::sync::{Arc, Weak};
+
+    use crate::{DecodedSlot, FetchResponse, ImageCache, encode_png_rgba8};
+
+    let dir = TempDir::new("swr-drop");
+    let pers = PersistentCache::open_dir(&dir.0, PersistentCacheConfig::new()).unwrap();
+    let gif: Arc<[u8]> = crate::test_fixtures::encode_gif_solid_frames(
+        8,
+        8,
+        &[([220, 40, 20, 255], 100), ([20, 40, 220, 255], 100)],
+        true,
+    )
+    .into();
+    let green2x2 = [0u8, 255, 0, 255].repeat(4);
+    let png: Arc<[u8]> = encode_png_rgba8(2, 2, &green2x2).unwrap().into();
+    let key = cache_key("https://example.com/banner.gif");
+
+    // Seed an expired (no must-revalidate) 2-frame 8x8 animated GIF.
+    let stale_meta = CachedMeta::from_headers(
+        Some("\"g1\""),
+        None,
+        Some("max-age=0"),
+        Some("image/gif"),
+        None,
+    )
+    .unwrap();
+    pers.put(key, &gif, stale_meta).unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let ic = ImageCache::new(Arc::new(|| {})).with_persistent_cache(pers);
+    let png_clone = Arc::clone(&png);
+    let img = ic.fetch_persistent(key, move |req| {
+        assert_eq!(req.etag.as_deref(), Some("\"g1\""));
+        rx.recv_timeout(Duration::from_secs(5)).ok();
+        done_tx.send(()).ok();
+        Ok(FetchResponse::Fresh {
+            bytes: png_clone,
+            etag: Some("\"p2\"".into()),
+            last_modified: None,
+            cache_control: Some("max-age=3600".into()),
+            content_type: Some("image/png".into()),
+        })
+    });
+
+    assert_eq!(img.wait(), Ok([8, 8]));
+    assert!(img.is_animated());
+    assert_eq!(img.frame_count(), 2);
+    assert_eq!(img.frame_ends().map(<[f64]>::len), Some(2));
+    assert!(img.duration().is_some());
+    assert!(img.decoded_bytes() >= 8 * 8 * 4);
+
+    let old_weak: Weak<crate::Decoded> = match img.decoded_slot() {
+        Some(Ok(DecodedSlot::Swappable(slot))) => Arc::downgrade(&slot.current()),
+        _ => panic!("expected Swappable decoded slot for stale persistent image"),
+    };
+    assert!(old_weak.upgrade().is_some());
+
+    tx.send(()).unwrap();
+    done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let deadline = rune_core::time::now() + Duration::from_secs(5);
+    while (img.size() != Some([2, 2]) || img.frame_ends().is_some() || old_weak.upgrade().is_some())
+        && rune_core::time::now() < deadline
+    {
+        std::thread::yield_now();
+    }
+    assert_eq!(img.size(), Some([2, 2]));
+    assert!(!img.is_animated());
+    assert_eq!(img.frame_count(), 1);
+    assert_eq!(
+        img.frame_ends(),
+        None,
+        "frame_ends must not return stale animation metadata after replacement"
+    );
+    assert_eq!(img.duration(), None);
+    assert_eq!(
+        img.decoded_bytes(),
+        2 * 2 * 4,
+        "decoded_bytes must match only the replacement 2x2 image"
+    );
+    assert!(
+        old_weak.upgrade().is_none(),
+        "original Decoded allocation must be dropped after replacement"
+    );
+    assert_eq!(img.to_rgba(), Some((2, 2, green2x2)));
 }

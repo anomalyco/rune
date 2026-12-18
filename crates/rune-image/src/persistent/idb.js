@@ -74,32 +74,40 @@ export async function idbGet(dbName, keyHex) {
     const db = await openDb(dbName);
     if (!db) return null;
     return new Promise((resolve) => {
+        let result = null;
+        let settled = false;
+        const finish = (value) => {
+            if (!settled) {
+                settled = true;
+                resolve(value);
+            }
+        };
         try {
-            const tx = db.transaction(STORE, 'readonly');
-            const req = tx.objectStore(STORE).get(keyHex);
+            const tx = db.transaction(STORE, 'readwrite');
+            const store = tx.objectStore(STORE);
+            const req = store.get(keyHex);
             req.onsuccess = () => {
                 const rec = req.result;
                 if (!rec || !(rec.blob instanceof Uint8Array)) {
-                    resolve(null);
                     return;
                 }
+                result = rec.blob;
                 try {
-                    const wtx = db.transaction(STORE, 'readwrite');
-                    wtx.onerror = () => {};
-                    wtx.onabort = () => {};
-                    wtx.objectStore(STORE).put({
+                    const putReq = store.put({
                         key: keyHex,
                         blob: rec.blob,
-                        size: rec.size || rec.blob.byteLength,
+                        size: typeof rec.size === 'number' ? rec.size : rec.blob.byteLength,
                         lru: nextLru(),
                     });
+                    putReq.onerror = () => {};
                 } catch {}
-                resolve(rec.blob);
             };
-            req.onerror = () => resolve(null);
-            tx.onabort = () => resolve(null);
+            req.onerror = () => finish(null);
+            tx.oncomplete = () => finish(result);
+            tx.onerror = () => finish(result);
+            tx.onabort = () => finish(result);
         } catch {
-            resolve(null);
+            finish(null);
         }
     });
 }

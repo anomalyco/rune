@@ -420,19 +420,19 @@ pub(crate) fn run_publish_tail_job(state: Arc<State>) {
         finalize_ready_without_tail(state);
         return;
     }
-    let snapshot = if let Some(d) = state.revalidated_decoded() {
-        (d.motion.is_none() && d.is_non_empty()).then_some((d, None))
-    } else {
-        match state.decoded.get() {
-            Some(Ok(DecodedSlot::Retained(d))) if d.motion.is_none() && d.is_non_empty() => {
-                Some((Arc::clone(d), None))
-            }
-            Some(Ok(DecodedSlot::GpuOnly(h))) => h
-                .snapshot()
-                .filter(|d| d.motion.is_none() && d.is_non_empty())
-                .map(|d| (d, Some(Arc::clone(h)))),
-            _ => None,
+    let snapshot = match state.decoded.get() {
+        Some(Ok(DecodedSlot::Retained(d))) if d.motion.is_none() && d.is_non_empty() => {
+            Some((Arc::clone(d), None))
         }
+        Some(Ok(DecodedSlot::Swappable(s))) => {
+            let d = s.current();
+            (d.motion.is_none() && d.is_non_empty()).then_some((d, None))
+        }
+        Some(Ok(DecodedSlot::GpuOnly(h))) => h
+            .snapshot()
+            .filter(|d| d.motion.is_none() && d.is_non_empty())
+            .map(|d| (d, Some(Arc::clone(h)))),
+        _ => None,
     };
     let Some((decoded, gpu_only)) = snapshot else {
         finalize_ready_without_tail(state);
@@ -641,30 +641,30 @@ fn dispatch_gpu_upload_inner(
     if pending_uploaders.is_empty() {
         return any_active;
     }
-    let (decoded, gpu_only) = if let Some(decoded) = state.revalidated_decoded() {
-        if decoded.motion.is_some() || !decoded.is_non_empty() {
-            return any_active;
-        }
-        (decoded, None)
-    } else {
-        match slot {
-            DecodedSlot::Retained(decoded) => {
-                if decoded.motion.is_some() || !decoded.is_non_empty() {
-                    return any_active;
-                }
-                (Arc::clone(decoded), None)
+    let (decoded, gpu_only) = match slot {
+        DecodedSlot::Retained(decoded) => {
+            if decoded.motion.is_some() || !decoded.is_non_empty() {
+                return any_active;
             }
-            DecodedSlot::GpuOnly(handle) => match handle.snapshot() {
-                Some(decoded) if decoded.motion.is_none() && decoded.is_non_empty() => {
-                    (decoded, Some(Arc::clone(handle)))
-                }
-                _ => {
-                    state.gpu.note_pending_reload(target_device);
-                    handle.request_reload();
-                    return any_active;
-                }
-            },
+            (Arc::clone(decoded), None)
         }
+        DecodedSlot::Swappable(swappable) => {
+            let decoded = swappable.current();
+            if decoded.motion.is_some() || !decoded.is_non_empty() {
+                return any_active;
+            }
+            (decoded, None)
+        }
+        DecodedSlot::GpuOnly(handle) => match handle.snapshot() {
+            Some(decoded) if decoded.motion.is_none() && decoded.is_non_empty() => {
+                (decoded, Some(Arc::clone(handle)))
+            }
+            _ => {
+                state.gpu.note_pending_reload(target_device);
+                handle.request_reload();
+                return any_active;
+            }
+        },
     };
     for uploader in pending_uploaders {
         let key = uploader.device_key();
@@ -720,26 +720,26 @@ pub(crate) fn dispatch_gpu_tail_level_for_pixels(
     let Some(uploader) = uploaders.into_iter().next() else {
         return false;
     };
-    let (decoded, gpu_only) = if let Some(decoded) = state.revalidated_decoded() {
-        if decoded.motion.is_some() || !decoded.is_non_empty() {
-            return false;
-        }
-        (decoded, None)
-    } else {
-        match slot {
-            DecodedSlot::Retained(decoded) => {
-                if decoded.motion.is_some() || !decoded.is_non_empty() {
-                    return false;
-                }
-                (Arc::clone(decoded), None)
+    let (decoded, gpu_only) = match slot {
+        DecodedSlot::Retained(decoded) => {
+            if decoded.motion.is_some() || !decoded.is_non_empty() {
+                return false;
             }
-            DecodedSlot::GpuOnly(handle) => match handle.snapshot() {
-                Some(decoded) if decoded.motion.is_none() && decoded.is_non_empty() => {
-                    (decoded, Some(Arc::clone(handle)))
-                }
-                _ => return false,
-            },
+            (Arc::clone(decoded), None)
         }
+        DecodedSlot::Swappable(swappable) => {
+            let decoded = swappable.current();
+            if decoded.motion.is_some() || !decoded.is_non_empty() {
+                return false;
+            }
+            (decoded, None)
+        }
+        DecodedSlot::GpuOnly(handle) => match handle.snapshot() {
+            Some(decoded) if decoded.motion.is_none() && decoded.is_non_empty() => {
+                (decoded, Some(Arc::clone(handle)))
+            }
+            _ => return false,
+        },
     };
     if !state.gpu.try_begin_tail_upload(target_device, generation, level) {
         return true;

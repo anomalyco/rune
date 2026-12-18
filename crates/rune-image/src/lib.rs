@@ -526,6 +526,7 @@ impl From<ImageError> for DecodeFailure {
 #[cfg(feature = "runtime")]
 pub(crate) enum DecodedSlot {
     Retained(Arc<Decoded>),
+    Swappable(Arc<image::SwappableSlot>),
     GpuOnly(Arc<GpuOnlyImage>),
 }
 
@@ -613,7 +614,6 @@ pub(crate) struct State {
     id: ImageId,
     pixels: Pixels,
     decoded: OnceLock<Result<DecodedSlot, DecodeFailure>>,
-    revalidated: std::sync::Mutex<Option<Arc<Decoded>>>,
     ready: std::sync::atomic::AtomicBool,
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     last_requested_seq: std::sync::atomic::AtomicU64,
@@ -650,7 +650,6 @@ impl State {
             id,
             pixels,
             decoded: OnceLock::new(),
-            revalidated: std::sync::Mutex::new(None),
             ready: std::sync::atomic::AtomicBool::new(false),
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             last_requested_seq: std::sync::atomic::AtomicU64::new(next_request_seq()),
