@@ -533,6 +533,12 @@ unsafe fn run_event(
                         queue.push_back(Event::Wake);
                     }
                 }
+                Effect::NetworkPathChanged => {
+                    inner.app.notify_network_path_change();
+                    if inner.state.can_draw() {
+                        queue.push_back(Event::Wake);
+                    }
+                }
                 Effect::SetVisible(visible) => inner.app.set_visible(visible),
                 Effect::SetActive(active) => inner.app.set_active(active),
                 Effect::TrimMemory {

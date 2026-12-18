@@ -461,6 +461,7 @@ impl IosApp for BoxedApp {
     }
 
     fn trim_memory(&mut self, all: bool, memory_warning: bool) -> bool { self.trim_memory_impl(all, memory_warning) }
+    fn notify_network_path_change(&mut self) { self.state.notify_network_path_change(); }
     fn notify_clock_change(&mut self, kind: crate::ClockChangeKind) { self.state.notify_clock_change(kind); }
     fn scroll_to_top(&mut self) -> bool { self.state.scroll_to_top() }
     fn will_terminate(&mut self) { self.will_terminate_impl(); }

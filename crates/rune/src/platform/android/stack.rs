@@ -666,6 +666,15 @@ impl PageStack {
         }
     }
 
+    /// Delivers a same-kind network path transition to every initialized page.
+    #[cfg(target_os = "android")]
+    pub(crate) fn notify_network_path_change(&mut self) {
+        for page in self.slots.iter_mut().flatten() {
+            page.notify_network_path_change();
+        }
+        _ = self.pump();
+    }
+
     /// Delivers a system wall-clock or time-zone change notification to every initialized page.
     #[cfg(target_os = "android")]
     pub(crate) fn notify_clock_change(&mut self, kind: crate::ClockChangeKind) {

@@ -2,15 +2,56 @@
 
 crate::link::link!("iphlpapi.dll" "system" {
     pub fn CancelMibChangeNotify2(notificationhandle: crate::Win32::Foundation::HANDLE) -> crate::Win32::Foundation::WIN32_ERROR;
+    pub fn FreeMibTable(memory: *const ::core::ffi::c_void);
     pub fn GetBestInterfaceEx(pdestaddr: *const crate::Win32::Networking::WinSock::SOCKADDR, pdwbestifindex: *mut u32) -> u32;
+    pub fn GetBestRoute2(interfaceluid: *const crate::Win32::NetworkManagement::Ndis::NET_LUID_LH, interfaceindex: u32, sourceaddress: *const crate::Win32::Networking::WinSock::SOCKADDR_INET, destinationaddress: *const crate::Win32::Networking::WinSock::SOCKADDR_INET, addresssortoptions: u32, bestroute: *mut MIB_IPFORWARD_ROW2, bestsourceaddress: *mut crate::Win32::Networking::WinSock::SOCKADDR_INET) -> crate::Win32::Foundation::WIN32_ERROR;
     pub fn GetIfEntry2(row: *mut MIB_IF_ROW2) -> crate::Win32::Foundation::WIN32_ERROR;
+    pub fn GetUnicastIpAddressTable(family: crate::Win32::Networking::WinSock::ADDRESS_FAMILY, table: *mut *mut MIB_UNICASTIPADDRESS_TABLE) -> crate::Win32::Foundation::WIN32_ERROR;
     pub fn NotifyIpInterfaceChange(family: crate::Win32::Networking::WinSock::ADDRESS_FAMILY, callback: PIPINTERFACE_CHANGE_CALLBACK, callercontext: *const ::core::ffi::c_void, initialnotification: bool, notificationhandle: *mut crate::Win32::Foundation::HANDLE) -> crate::Win32::Foundation::WIN32_ERROR;
     pub fn NotifyRouteChange2(addressfamily: crate::Win32::Networking::WinSock::ADDRESS_FAMILY, callback: PIPFORWARD_CHANGE_CALLBACK, callercontext: *const ::core::ffi::c_void, initialnotification: bool, notificationhandle: *mut crate::Win32::Foundation::HANDLE) -> crate::Win32::Foundation::WIN32_ERROR;
+    pub fn NotifyUnicastIpAddressChange(family: crate::Win32::Networking::WinSock::ADDRESS_FAMILY, callback: PUNICAST_IPADDRESS_CHANGE_CALLBACK, callercontext: *const ::core::ffi::c_void, initialnotification: bool, notificationhandle: *mut crate::Win32::Foundation::HANDLE) -> crate::Win32::Foundation::WIN32_ERROR;
 });
 
 pub type MIB_NOTIFICATION_TYPE = i32;
 pub type PIPFORWARD_CHANGE_CALLBACK = Option<unsafe extern "system" fn(callercontext: *const ::core::ffi::c_void, row: *const MIB_IPFORWARD_ROW2, notificationtype: MIB_NOTIFICATION_TYPE)>;
 pub type PIPINTERFACE_CHANGE_CALLBACK = Option<unsafe extern "system" fn(callercontext: *const ::core::ffi::c_void, row: *const MIB_IPINTERFACE_ROW, notificationtype: MIB_NOTIFICATION_TYPE)>;
+pub type PUNICAST_IPADDRESS_CHANGE_CALLBACK = Option<unsafe extern "system" fn(callercontext: *const ::core::ffi::c_void, row: *const MIB_UNICASTIPADDRESS_ROW, notificationtype: MIB_NOTIFICATION_TYPE)>;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MIB_UNICASTIPADDRESS_ROW {
+    pub Address: crate::Win32::Networking::WinSock::SOCKADDR_INET,
+    pub InterfaceLuid: crate::Win32::NetworkManagement::Ndis::NET_LUID_LH,
+    pub InterfaceIndex: u32,
+    pub PrefixOrigin: i32,
+    pub SuffixOrigin: i32,
+    pub ValidLifetime: u32,
+    pub PreferredLifetime: u32,
+    pub OnLinkPrefixLength: u8,
+    pub SkipAsSource: bool,
+    pub DadState: i32,
+    pub ScopeId: crate::Win32::Networking::WinSock::SCOPE_ID,
+    pub CreationTimeStamp: i64,
+}
+
+impl Default for MIB_UNICASTIPADDRESS_ROW {
+    fn default() -> Self {
+        unsafe { ::core::mem::zeroed() }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MIB_UNICASTIPADDRESS_TABLE {
+    pub NumEntries: u32,
+    pub Table: [MIB_UNICASTIPADDRESS_ROW; 1],
+}
+
+impl Default for MIB_UNICASTIPADDRESS_TABLE {
+    fn default() -> Self {
+        unsafe { ::core::mem::zeroed() }
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]

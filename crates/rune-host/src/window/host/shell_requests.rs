@@ -351,11 +351,11 @@ impl Host {
     }
 
     /// Handles a desktop OS network reachability update inside the window's turn scope.
-    #[doc(hidden)] pub fn network_status_changed_in_turn(&mut self, event_loop: &ActiveEventLoop, status: crate::NetworkStatus) {
+    #[doc(hidden)] pub fn network_status_changed_in_turn(&mut self, event_loop: &ActiveEventLoop, status: crate::NetworkStatus, watch_gen: u64) {
         if !self.started || self.life.finished() || self.poll_gpu_loss() {
             return;
         }
-        if !self.app.set_network_status(status) {
+        if !self.app.apply_network_watch_snapshot(status, watch_gen) {
             return;
         }
         self.drain(event_loop, false);

@@ -57,6 +57,10 @@ use crate::time::Instant;
         self.driver(|rt, app| rt.set_network_status(app, status))
     }
 
+    fn apply_network_watch_snapshot(&mut self, status: crate::NetworkStatus, watch_gen: u64) -> bool {
+        self.driver(|rt, app| rt.apply_network_watch_snapshot(app, status, watch_gen))
+    }
+
     fn popup_answer(&mut self, popup: &mut dyn PopupMenuPresenter) -> bool {
         self.driver(|rt, app| popup.answer_core(rt, app))
     }

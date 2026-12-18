@@ -389,8 +389,8 @@ impl Windows {
             self.power_watch.sync(&self.hosts, &self.proxy);
             self.clipboard_watch.sync(&self.hosts, &self.proxy);
             self.network_watch.sync(&self.hosts, &self.proxy);
-            if let Some(status) = self.network_watch.latest() {
-                self.network_status(event_loop, status);
+            if let Some((status, watch_gen)) = self.network_watch.latest_snapshot() {
+                self.network_status(event_loop, status, watch_gen);
             }
             self.active_space_watch.sync(&self.hosts, &self.proxy);
             self.clock_watch.sync(&mut self.hosts, &self.proxy);

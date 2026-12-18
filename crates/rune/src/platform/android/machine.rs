@@ -207,6 +207,8 @@ pub(crate) enum Event {
     LanguagesChanged(Vec<String>),
     /// Network reachability or path properties changed (`ConnectivityManager`).
     NetworkStatusChanged(crate::NetworkStatus),
+    /// Same-kind network path transition reported via `onLinkPropertiesChanged` / `networkHandle`.
+    NetworkPathChanged,
     /// System 12/24-hour preference changed (`DateFormat.is24HourFormat(context)`).
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     HourCycleChanged(crate::HourCycle),
@@ -276,6 +278,7 @@ pub(crate) enum Effect {
     SetTextScale(f32),
     SetLanguages(Vec<String>),
     SetNetworkStatus(crate::NetworkStatus),
+    NetworkPathChanged,
     SetHourCycle(crate::HourCycle),
     /// Synchronize top-page visibility (`App::on_visibility` and live wake latch).
     SetVisible(bool),
@@ -778,6 +781,10 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             if let Some(action) = classify_trim_memory(level) {
                 effects.push(Effect::TrimMemory(action));
             }
+        }
+        Event::NetworkPathChanged => {
+            effects.push(Effect::NetworkPathChanged);
+            request_frame(state, &mut effects);
         }
         Event::ClockChanged(kind) => {
             effects.push(Effect::ClockChanged(kind));

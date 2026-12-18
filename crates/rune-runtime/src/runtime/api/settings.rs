@@ -662,6 +662,26 @@ impl<S: 'static> Runtime<S> {
         self.set_network_status_all(status)
     }
 
+    /// Monotonic counter incremented on every [`NetworkStatus`](crate::NetworkStatus) transition
+    /// and every same-kind network path change reported by the host (such as a VPN toggle or DHCP
+    /// IP/gateway switch). Note that desktop fingerprints (Linux and Windows) cannot detect Wi-Fi
+    /// AP roaming when interface, gateway, and IP remain unchanged, and WebAssembly remains
+    /// status-only.
+    #[inline(always)]
+    pub fn network_path_generation(&self) -> u64 {
+        self.core().network_path_generation()
+    }
+
+    /// Emits a same-kind network path change transition for headless tests: increments
+    /// [`Self::network_path_generation`] and invokes
+    /// [`App::on_network_change`](crate::App::on_network_change) with the current
+    /// [`NetworkStatus`](crate::NetworkStatus) without dirtying views or memos that only read
+    /// [`Cx::network_status`](crate::Cx::network_status).
+    #[inline(always)]
+    pub fn notify_network_path_change(&mut self) {
+        self.notify_network_path_change_all();
+    }
+
     /// Sets [`App::on_popup_menu`](crate::App::on_popup_menu) on this runtime, for hosts that build
     /// it without an `App` (such as an embedded `LayerHost` drawing pop-up menus in its own layer
     /// when [`Self::set_in_window_popup_menus`] is enabled).

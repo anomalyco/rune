@@ -361,6 +361,7 @@ mod tests {
         fn take_keyboard_dismiss_request(&mut self) -> bool { false }
         fn set_display_features(&mut self, _features: Vec<crate::DisplayFeature>) {}
         fn set_network_status(&mut self, _status: crate::NetworkStatus) -> bool { false }
+        fn notify_network_path_change(&mut self) {}
         fn sync_edr_headroom(&mut self, _headroom: crate::EdrHeadroom) {}
         fn set_visible(&mut self, _visible: bool) {}
         fn set_active(&mut self, _active: bool) {}
