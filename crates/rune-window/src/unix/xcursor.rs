@@ -2,7 +2,7 @@
 //!
 //! Resolves `XCURSOR_SIZE`, `XCURSOR_THEME`, `XCURSOR_PATH`, `HOME`, `XDG_DATA_HOME`,
 //! `XDG_DATA_DIRS`, `XDG_CONFIG_HOME` (`gtk-4.0/settings.ini`, `gtk-3.0/settings.ini`,
-//! `kdeglobals`), `index.theme` `Inherits=` chains, and existing theme cursor directories once via
+//! `kcminputrc`), `index.theme` `Inherits=` chains, and existing theme cursor directories once via
 //! `OnceLock`, and caches parsed cursor bitmaps within a bounded entry/byte budget so frame-loop
 //! cursor switches perform zero environment lookups and zero filesystem I/O after first load.
 
@@ -17,7 +17,7 @@ use crate::cursor::CursorIcon;
 /// Maximum XCursor file size read from disk (8 MiB) to guard against corrupt/oversized files.
 const MAX_XCURSOR_FILE_BYTES: u64 = 8 * 1024 * 1024;
 /// Maximum metadata/config file size read from disk (64 KiB) for `index.theme`, `settings.ini`,
-/// and `kdeglobals`.
+/// and `kcminputrc`.
 const MAX_CONFIG_FILE_BYTES: u64 = 64 * 1024;
 /// Maximum number of unique themes expanded via `index.theme` `Inherits=` entries.
 const MAX_INHERITED_THEMES: usize = 16;
@@ -212,14 +212,25 @@ fn search_roots(
     roots
 }
 
-fn unquote_ini_value(raw: &str) -> &str {
+fn unquote_ini_value(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
-    trimmed
+    if let Some((quote, rest)) = trimmed
         .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .or_else(|| trimmed.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
-        .unwrap_or(trimmed)
-        .trim()
+        .map(|r| ('"', r))
+        .or_else(|| trimmed.strip_prefix('\'').map(|r| ('\'', r)))
+    {
+        let (inner, after) = rest.split_once(quote)?;
+        let trailing = after.trim_start();
+        if !trailing.is_empty() && !trailing.starts_with(['#', ';']) {
+            return None;
+        }
+        return Some(inner.trim());
+    }
+    let without_comment = trimmed.split_once(['#', ';']).map_or(trimmed, |(v, _)| v).trim();
+    if without_comment.ends_with(['"', '\'']) {
+        return None;
+    }
+    Some(without_comment)
 }
 
 fn parse_ini_value<'a>(
@@ -251,16 +262,16 @@ fn parse_ini_value<'a>(
 }
 
 fn parse_ini_theme(contents: &str, section: &str, key: &str) -> Option<String> {
-    let val = unquote_ini_value(parse_ini_value(contents, section, key)?);
+    let val = unquote_ini_value(parse_ini_value(contents, section, key)?)?;
     is_valid_theme_name(val).then(|| val.to_owned())
 }
 
 fn parse_index_theme_inherits(contents: &str) -> Vec<String> {
-    let Some(raw) = parse_ini_value(contents, "Icon Theme", "Inherits") else {
+    let Some(val) = parse_ini_value(contents, "Icon Theme", "Inherits").and_then(unquote_ini_value)
+    else {
         return Vec::new();
     };
-    unquote_ini_value(raw)
-        .split(',')
+    val.split(',')
         .map(str::trim)
         .filter(|name| is_valid_theme_name(name))
         .map(str::to_owned)
@@ -271,7 +282,7 @@ fn config_themes(config_home: &Path) -> Vec<String> {
     const SOURCES: [(&str, &str, &str); 3] = [
         ("gtk-4.0/settings.ini", "Settings", "gtk-cursor-theme-name"),
         ("gtk-3.0/settings.ini", "Settings", "gtk-cursor-theme-name"),
-        ("kdeglobals", "Icons", "Theme"),
+        ("kcminputrc", "Mouse", "cursorTheme"),
     ];
     let mut themes = Vec::new();
     for (rel_path, section, key) in SOURCES {
@@ -615,6 +626,9 @@ Inherits=AlsoWrong
             vec!["ParentA", "ParentB", "ParentC"]
         );
         assert!(parse_index_theme_inherits("[Icon Theme]\nName=NoParent\n").is_empty());
+        assert_eq!(parse_index_theme_inherits("[Icon Theme]\nInherits=A, B # note\n"), vec!["A", "B"]);
+        assert_eq!(parse_index_theme_inherits("[Icon Theme]\nInherits=A, B;note\n"), vec!["A", "B"]);
+        assert!(parse_index_theme_inherits("[Icon Theme]\nInherits=\"Unclosed, B\n").is_empty());
         assert!(parse_ini_theme("[Settings]\ngtk-cursor-theme-name=a\0b\n", "Settings", "gtk-cursor-theme-name").is_none());
     }
 
@@ -653,7 +667,8 @@ Inherits=AlsoWrong
     }
 
     #[test]
-    fn parse_and_read_config_themes_handles_gtk_kde_and_precedence() {
+    fn parse_and_read_config_themes_handles_gtk_kde_comments_and_quotes() {
+        let gtk = |line: &str| parse_ini_theme(&format!("[Settings]\n{line}\n"), "Settings", "gtk-cursor-theme-name");
         assert_eq!(
             parse_ini_theme(
                 "\u{feff}[Other]\ngtk-cursor-theme-name=Nope\n[Settings]\n# comment\ngtk-cursor-theme-name = \"Breeze_Amber\"\n",
@@ -662,37 +677,30 @@ Inherits=AlsoWrong
             ).as_deref(),
             Some("Breeze_Amber")
         );
+        assert_eq!(gtk("gtk-cursor-theme-name='Bibata-2.0' ; note").as_deref(), Some("Bibata-2.0"));
+        assert_eq!(gtk("gtk-cursor-theme-name=Breeze # note").as_deref(), Some("Breeze"));
+        assert_eq!(gtk("gtk-cursor-theme-name=Breeze;note").as_deref(), Some("Breeze"));
+        assert_eq!(gtk("gtk-cursor-theme-name=\"Breeze#1\" # note").as_deref(), Some("Breeze#1"));
+        assert_eq!(gtk("gtk-cursor-theme-name='Breeze;1' # note").as_deref(), Some("Breeze;1"));
+        for bad in ["\"Breeze", "Breeze'", "\"Breeze'", "Breeze\" # note", "\"Breeze\" junk", "../evil", "# only"] {
+            assert!(gtk(&format!("gtk-cursor-theme-name={bad}")).is_none(), "expected rejection for {bad}");
+        }
         assert_eq!(
-            parse_ini_theme(
-                "[Settings]\n; comment\ngtk-cursor-theme-name='Bibata-2.0'\n",
-                "Settings",
-                "gtk-cursor-theme-name",
-            ).as_deref(),
-            Some("Bibata-2.0")
-        );
-        assert_eq!(
-            parse_ini_theme(
-                "[Colors:Window]\nTheme=Wrong\n[Icons]\nTheme=Breeze_Dark\n",
-                "Icons",
-                "Theme",
-            ).as_deref(),
+            parse_ini_theme("[Other]\ncursorTheme=Wrong\n[Mouse]\ncursorTheme=Breeze_Dark # kde\n", "Mouse", "cursorTheme").as_deref(),
             Some("Breeze_Dark")
-        );
-        assert!(
-            parse_ini_theme(
-                "[Settings]\ngtk-cursor-theme-name=../evil\n",
-                "Settings",
-                "gtk-cursor-theme-name",
-            ).is_none()
         );
 
         let tmp = TempDir::new("cfg");
-        tmp.write("kdeglobals", "[Icons]\nTheme=KdeTheme\n");
+        // kdeglobals [Icons] Theme is the icon theme, not the cursor theme, and must be ignored.
+        tmp.write("kdeglobals", "[Icons]\nTheme=IconOnlyTheme\n");
+        assert!(config_themes(tmp.path()).is_empty());
+
+        tmp.write("kcminputrc", "[Mouse]\ncursorTheme=KdeCursor\n");
         tmp.write("gtk-3.0/settings.ini", "[Settings]\ngtk-cursor-theme-name=Gtk3Theme\n");
-        assert_eq!(config_themes(tmp.path()), vec!["Gtk3Theme", "KdeTheme"]);
+        assert_eq!(config_themes(tmp.path()), vec!["Gtk3Theme", "KdeCursor"]);
 
         tmp.write("gtk-4.0/settings.ini", "[Settings]\ngtk-cursor-theme-name=\"Gtk4Theme\"\n");
-        assert_eq!(config_themes(tmp.path()), vec!["Gtk4Theme", "Gtk3Theme", "KdeTheme"]);
+        assert_eq!(config_themes(tmp.path()), vec!["Gtk4Theme", "Gtk3Theme", "KdeCursor"]);
     }
 
     #[test]
