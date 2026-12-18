@@ -5,6 +5,8 @@ without a code change (goldens, layout, input), newest first, with the rev that 
 
 ## dev
 
+- **Windows: borderless fullscreen now covers the taskbar and clears `WS_MAXIMIZE` when entered from maximized.** `WindowFlags::to_window_styles` and fullscreen flag transitions strip `WS_MAXIMIZE` alongside `WS_OVERLAPPEDWINDOW` while fullscreen (restoring `WindowFlags::MAXIMIZED` and deferring `WS_MAXIMIZE` to `SetWindowPlacement(SW_SHOWMAXIMIZED)` on exit), and `Cloak` (plus `WindowHandle::set_concealed(false)`) re-syncs `ITaskbarList2::MarkFullscreenWindow` (`FALSE` then `TRUE`, plus `SetWindowPos(HWND_TOP)` when visible, foreground, and not always-on-bottom) after `DWMWA_CLOAK` clears and DWM flushes so Explorer demotes the taskbar behind fullscreen windows. (#9648)
+
 - Hot reload (`rune/hot`, `rune dev`, and `scripts/rune-dev`): allow value-only `const` edits (primitives, `&str`, fixed arrays, slices, tuples, and literal values in pure value constructors when not used in layout/type/discriminant/`const fn`/`static` contracts) to patch live without a restart, and re-run `AppSpec::setup` / `OverlaySpec::setup` through the patch table on each live edit before the view recommits.
 
 - Added application-controlled playback (`AnimPlayback`, `AnimLoop`, `PlaybackClock`) for animated monochrome SVG icons via `El::icon_playback`, `El::icon_progress`, `El::live_icon_progress` (120 Hz `Live<f32>` scrubbing with `Tx::live_only()`), `InlineIcon::playback`/`progress`, and `PillStyle::icon_playback`/`icon_progress`, composing with `AnimRate` and respecting reduced motion.

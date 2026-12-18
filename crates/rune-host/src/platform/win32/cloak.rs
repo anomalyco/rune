@@ -18,6 +18,7 @@ use std::time::Instant;
 use rune_win32::Win32::Graphics::Dwm::{
     DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmSetWindowAttribute,
 };
+use winit::platform::windows::WindowExtWindows;
 
 /// Whether DWM keeps the window off screen.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -27,15 +28,17 @@ use rune_win32::Win32::Graphics::Dwm::{
     Lifted,
     /// Cloaked until its frame lands, or `until` at the latest; `activate` when it takes the
     /// focus as it comes on screen; `suppress_transitions` when `DWMWA_TRANSITIONS_FORCEDISABLED`
-    /// is held across the transition and restored after `DwmFlush` on uncloak.
-    Held { until: Instant, activate: bool, suppress_transitions: bool },
+    /// is held across the transition and restored after `DwmFlush` on uncloak; `sync_fullscreen`
+    /// when `ITaskbarList2::MarkFullscreenWindow` must be re-applied after uncloaking.
+    Held { until: Instant, activate: bool, suppress_transitions: bool, sync_fullscreen: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)] pub enum CloakEvent {
-    /// Cloak until `until` at the latest, activating on lift if asked and optionally disabling
-    /// DWM transition animations until after the uncloaked frame is flushed.
-    Hold { until: Instant, activate: bool, suppress_transitions: bool },
+    /// Cloak until `until` at the latest, activating on lift if asked, optionally disabling DWM
+    /// transition animations until after the uncloaked frame is flushed, and optionally
+    /// re-syncing Explorer's fullscreen taskbar state after uncloaking.
+    Hold { until: Instant, activate: bool, suppress_transitions: bool, sync_fullscreen: bool },
     /// Making the GPU took part of the wait: give up at `until` instead.
     Extend { until: Instant },
     /// Its frame landed.
@@ -54,26 +57,28 @@ use rune_win32::Win32::Graphics::Dwm::{
     Cloak { suppress_transitions: bool },
     /// Already cloaked: disable DWM transitions until the cloak lifts.
     SuppressTransitions,
-    /// Uncloak, flush and restore DWM transitions when `restore_transitions` is true, and
-    /// activate the window when the cloak was asked to.
-    Uncloak { activate: bool, restore_transitions: bool },
+    /// Uncloak, flush and restore DWM transitions when `restore_transitions` is true, activate
+    /// the window when asked, and re-sync the fullscreen taskbar mark when `sync_fullscreen` is
+    /// true.
+    Uncloak { activate: bool, restore_transitions: bool, sync_fullscreen: bool },
 }
 
 impl CloakState {
     #[doc(hidden)] pub fn step(self, event: CloakEvent) -> (CloakState, CloakEffect) {
         match (self, event) {
-            (CloakState::Lifted, CloakEvent::Hold { until, activate, suppress_transitions }) => (
-                CloakState::Held { until, activate, suppress_transitions },
+            (CloakState::Lifted, CloakEvent::Hold { until, activate, suppress_transitions, sync_fullscreen }) => (
+                CloakState::Held { until, activate, suppress_transitions, sync_fullscreen },
                 CloakEffect::Cloak { suppress_transitions },
             ),
             (
-                CloakState::Held { activate: was, suppress_transitions: was_sup, .. },
-                CloakEvent::Hold { until, activate, suppress_transitions },
+                CloakState::Held { activate: was, suppress_transitions: was_sup, sync_fullscreen: was_sync, .. },
+                CloakEvent::Hold { until, activate, suppress_transitions, sync_fullscreen },
             ) => (
                 CloakState::Held {
                     until,
                     activate: was || activate,
                     suppress_transitions: was_sup || suppress_transitions,
+                    sync_fullscreen: was_sync || sync_fullscreen,
                 },
                 if !was_sup && suppress_transitions {
                     CloakEffect::SuppressTransitions
@@ -81,24 +86,24 @@ impl CloakState {
                     CloakEffect::None
                 },
             ),
-            (CloakState::Held { activate, suppress_transitions, .. }, CloakEvent::Extend { until }) => (
-                CloakState::Held { until, activate, suppress_transitions },
+            (CloakState::Held { activate, suppress_transitions, sync_fullscreen, .. }, CloakEvent::Extend { until }) => (
+                CloakState::Held { until, activate, suppress_transitions, sync_fullscreen },
                 CloakEffect::None,
             ),
-            (CloakState::Held { activate, suppress_transitions, .. }, CloakEvent::Lift) => (
+            (CloakState::Held { activate, suppress_transitions, sync_fullscreen, .. }, CloakEvent::Lift) => (
                 CloakState::Lifted,
-                CloakEffect::Uncloak { activate, restore_transitions: suppress_transitions },
+                CloakEffect::Uncloak { activate, restore_transitions: suppress_transitions, sync_fullscreen },
             ),
             (CloakState::Held { suppress_transitions, .. }, CloakEvent::Hidden) => (
                 CloakState::Lifted,
-                CloakEffect::Uncloak { activate: false, restore_transitions: suppress_transitions },
+                CloakEffect::Uncloak { activate: false, restore_transitions: suppress_transitions, sync_fullscreen: false },
             ),
-            (CloakState::Held { until, activate, suppress_transitions }, CloakEvent::Tick { now })
+            (CloakState::Held { until, activate, suppress_transitions, sync_fullscreen }, CloakEvent::Tick { now })
                 if until <= now =>
             {
                 (
                     CloakState::Lifted,
-                    CloakEffect::Uncloak { activate, restore_transitions: suppress_transitions },
+                    CloakEffect::Uncloak { activate, restore_transitions: suppress_transitions, sync_fullscreen },
                 )
             }
             (state, _) => (state, CloakEffect::None),
@@ -113,6 +118,7 @@ impl CloakState {
     fn set_transitions_disabled(&mut self, disabled: bool);
     fn dwm_flush(&mut self);
     fn activate(&mut self);
+    fn sync_fullscreen(&mut self);
 }
 
 struct RealCloakSeam<'a> {
@@ -137,6 +143,7 @@ impl<S: CloakSeam> CloakSeam for KeepCloakedSeam<'_, S> {
         self.inner.dwm_flush();
     }
     fn activate(&mut self) {}
+    fn sync_fullscreen(&mut self) {}
 }
 
 impl CloakSeam for RealCloakSeam<'_> {
@@ -147,6 +154,7 @@ impl CloakSeam for RealCloakSeam<'_> {
         unsafe { let _ = DwmFlush(); }
     }
     fn activate(&mut self) { activate(self.window); }
+    fn sync_fullscreen(&mut self) { let _ = sync_fullscreen_taskbar(self.window); }
 }
 
 /// A window's cloak.
@@ -159,20 +167,26 @@ impl Cloak {
     /// Cloaks the window until `lift`, or `until` at the latest; with `activate` it takes
     /// the focus as the cloak lifts.
     #[doc(hidden)] pub fn hold(&self, window: &winit::window::Window, until: Instant, activate: bool) {
-        self.apply(window, CloakEvent::Hold { until, activate, suppress_transitions: false });
+        self.apply(window, CloakEvent::Hold { until, activate, suppress_transitions: false, sync_fullscreen: false });
     }
 
     /// Cloaks the window with DWM transitions disabled until `lift` (or `until` at the latest),
     /// flushing DWM before re-enabling transitions so style/size switches never flash a ghost or
     /// classic frame.
     #[doc(hidden)] pub fn hold_without_transitions(&self, window: &winit::window::Window, until: Instant, activate: bool) {
-        self.apply(window, CloakEvent::Hold { until, activate, suppress_transitions: true });
+        self.apply(window, CloakEvent::Hold { until, activate, suppress_transitions: true, sync_fullscreen: false });
     }
 
-    /// Cloaks an already-visible window across an in-place frame/size transition (such as entering
-    /// or leaving full screen) without stealing or re-running focus activation.
+    /// Cloaks a window across a fullscreen show or transition, re-syncing
+    /// `ITaskbarList2::MarkFullscreenWindow` once the cloak lifts and DWM flushes.
+    #[doc(hidden)] pub fn hold_fullscreen(&self, window: &winit::window::Window, until: Instant, activate: bool) {
+        self.apply(window, CloakEvent::Hold { until, activate, suppress_transitions: true, sync_fullscreen: true });
+    }
+
+    /// Cloaks an already-visible window across an in-place fullscreen frame/size transition
+    /// without stealing or re-running focus activation, re-syncing the taskbar once uncloaked.
     #[doc(hidden)] pub fn hold_transition(&self, window: &winit::window::Window, until: Instant) {
-        self.hold_without_transitions(window, until, false);
+        self.hold_fullscreen(window, until, false);
     }
 
     #[doc(hidden)] pub fn held(&self) -> bool { self.state.get() != CloakState::Lifted }
@@ -247,7 +261,7 @@ impl Cloak {
                 self.state.set(next);
                 seam.set_transitions_disabled(true);
             }
-            CloakEffect::Uncloak { activate: then, restore_transitions } => {
+            CloakEffect::Uncloak { activate: then, restore_transitions, sync_fullscreen } => {
                 self.state.set(next);
                 seam.set_cloaked(false);
                 if restore_transitions {
@@ -256,6 +270,7 @@ impl Cloak {
                 }
                 crate::marks::mark("window.uncloaked");
                 if then { seam.activate(); }
+                if sync_fullscreen { seam.sync_fullscreen(); }
             }
         }
     }
@@ -266,6 +281,23 @@ impl Cloak {
     let value = i32::from(cloaked);
     // SAFETY: DWMWA_CLOAK reads one BOOL from `value` for a window this thread owns.
     unsafe { DwmSetWindowAttribute(hwnd, DWMWA_CLOAK as u32, (&raw const value).cast(), 4) >= 0 }
+}
+
+/// Re-syncs `ITaskbarList2::MarkFullscreenWindow` for `window` after uncloaking.
+#[doc(hidden)] pub fn sync_fullscreen_taskbar(window: &winit::window::Window) -> bool {
+    window.win32_hwnd().is_some_and(winit::platform::windows::sync_hwnd_fullscreen_taskbar)
+}
+
+/// Applies `DWMWA_CLOAK` for `WindowHandle::set_concealed`, flushing DWM and re-syncing
+/// Explorer's fullscreen taskbar mark when unconcealing a fullscreen window.
+#[doc(hidden)] pub fn set_concealed_cloaked(window: &winit::window::Window, cloaked: bool) -> bool {
+    if !set_cloaked(window, cloaked) { return false; }
+    if !cloaked && window.fullscreen().is_some() {
+        // SAFETY: `DwmFlush` takes no arguments and waits for DWM to commit the uncloak.
+        unsafe { let _ = DwmFlush(); }
+        let _ = sync_fullscreen_taskbar(window);
+    }
+    true
 }
 
 #[doc(hidden)] pub fn set_transitions_disabled(window: &winit::window::Window, disabled: bool) {

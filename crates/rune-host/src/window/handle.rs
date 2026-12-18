@@ -768,7 +768,7 @@ impl ConcealSeam for NativeConcealSeam<'_> {
     }
     fn set_visually_concealed(&mut self, concealed: bool) -> bool {
         #[cfg(target_os = "macos")] { crate::platform::macos::set_alpha(self.window, if concealed { 0.0 } else { f64::from(self.handle.opacity()) }) }
-        #[cfg(target_os = "windows")] { crate::platform::win32::set_cloaked(self.window, concealed) }
+        #[cfg(target_os = "windows")] { crate::platform::win32::cloak::set_concealed_cloaked(self.window, concealed) }
     }
     fn set_cursor_hittest(&mut self, hittest: bool) -> bool {
         if self.window.set_cursor_hittest(hittest).is_err() { return false; }

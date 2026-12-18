@@ -516,7 +516,9 @@ impl WindowFlags {
             style_ex &= !WS_EX_APPWINDOW;
         }
         if self.intersects(Self::MARKER_EXCLUSIVE_FULLSCREEN | Self::MARKER_BORDERLESS_FULLSCREEN) {
-            style &= !WS_OVERLAPPEDWINDOW;
+            // `WS_OVERLAPPEDWINDOW` excludes `WS_MAXIMIZE`; strip it too so entering fullscreen
+            // from a maximized window clears `IsZoomed(hwnd)` while fullscreen.
+            style &= !(WS_OVERLAPPEDWINDOW | WS_MAXIMIZE);
             style_ex &=
                 !(WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE);
         }
