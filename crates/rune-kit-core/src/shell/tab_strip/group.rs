@@ -2,6 +2,7 @@
 //! strip into draggable units (groups + ungrouped tabs), building draggable group headers and
 //! layered tear-out ghosts, and driving group drag gestures.
 
+use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -98,6 +99,155 @@ impl GroupLane {
     }
 }
 
+/// Maximum capacity (in entries) retained by each pooled [`TabStripScratch`] buffer between
+/// builds so a single oversized strip cannot pin idle heap slack.
+pub(super) const TAB_STRIP_SCRATCH_MAX_CAP: usize = 256;
+
+/// Reusable per-build scratch buffers for [`super::layout::TabStripCore::assemble`] and
+/// [`PreparedGroups`].
+pub(super) struct TabStripScratch {
+    pub(super) broken: Vec<bool>,
+    pub(super) room: Vec<f32>,
+    pub(super) barriers: Vec<bool>,
+    /// Where each built tab's element is in `tabs`.
+    pub(super) at_child: Vec<Option<usize>>,
+    pub(super) group_starts: Vec<bool>,
+    pub(super) has_after: Vec<bool>,
+    pub(super) ranges: Vec<Range<usize>>,
+    pub(super) barrier: Vec<bool>,
+    pub(super) group_unit: Vec<usize>,
+    pub(super) group_prefix: Vec<usize>,
+}
+
+thread_local! {
+    static TAB_STRIP_SCRATCH: RefCell<TabStripScratch> = {
+        rune::register_thread_rest_hook(clear_tab_strip_scratch);
+        rune::register_thread_trim_hook(clear_tab_strip_scratch);
+        RefCell::new(TabStripScratch::new())
+    };
+}
+
+#[inline]
+fn reset_scratch_vec<T>(buf: &mut Vec<T>) {
+    buf.clear();
+    if buf.capacity() > TAB_STRIP_SCRATCH_MAX_CAP {
+        buf.shrink_to(TAB_STRIP_SCRATCH_MAX_CAP);
+    }
+}
+
+#[inline]
+fn release_scratch_vec<T>(buf: &mut Vec<T>) {
+    *buf = Vec::new();
+}
+
+#[inline]
+fn reset_fill<T: Copy>(buf: &mut Vec<T>, len: usize, val: T) {
+    buf.clear();
+    buf.resize(len, val);
+}
+
+impl TabStripScratch {
+    const fn new() -> Self {
+        Self {
+            broken: Vec::new(),
+            room: Vec::new(),
+            barriers: Vec::new(),
+            at_child: Vec::new(),
+            group_starts: Vec::new(),
+            has_after: Vec::new(),
+            ranges: Vec::new(),
+            barrier: Vec::new(),
+            group_unit: Vec::new(),
+            group_prefix: Vec::new(),
+        }
+    }
+
+    pub(super) fn init_layout(&mut self, count: usize) {
+        reset_fill(&mut self.broken, count + 1, false);
+        reset_fill(&mut self.room, count + 1, 0.0);
+        self.barriers.clear();
+        self.barriers.reserve(count + 1);
+        reset_fill(&mut self.at_child, count, None);
+        reset_fill(&mut self.group_starts, count + 1, false);
+        reset_fill(&mut self.has_after, count, false);
+    }
+
+    fn finish(&mut self) {
+        reset_scratch_vec(&mut self.broken);
+        reset_scratch_vec(&mut self.room);
+        reset_scratch_vec(&mut self.barriers);
+        reset_scratch_vec(&mut self.at_child);
+        reset_scratch_vec(&mut self.group_starts);
+        reset_scratch_vec(&mut self.has_after);
+        reset_scratch_vec(&mut self.ranges);
+        reset_scratch_vec(&mut self.barrier);
+        reset_scratch_vec(&mut self.group_unit);
+        reset_scratch_vec(&mut self.group_prefix);
+    }
+
+    fn release(&mut self) {
+        release_scratch_vec(&mut self.broken);
+        release_scratch_vec(&mut self.room);
+        release_scratch_vec(&mut self.barriers);
+        release_scratch_vec(&mut self.at_child);
+        release_scratch_vec(&mut self.group_starts);
+        release_scratch_vec(&mut self.has_after);
+        release_scratch_vec(&mut self.ranges);
+        release_scratch_vec(&mut self.barrier);
+        release_scratch_vec(&mut self.group_unit);
+        release_scratch_vec(&mut self.group_prefix);
+    }
+}
+
+struct TabStripScratchGuard<'a>(&'a mut TabStripScratch);
+
+impl TabStripScratchGuard<'_> {
+    #[inline]
+    fn get_mut(&mut self) -> &mut TabStripScratch {
+        self.0
+    }
+}
+
+impl Drop for TabStripScratchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.finish();
+    }
+}
+
+pub(super) fn clear_tab_strip_scratch() {
+    TAB_STRIP_SCRATCH
+        .try_with(|c| {
+            if let Ok(mut buf) = c.try_borrow_mut() {
+                buf.release();
+            }
+        })
+        .ok();
+}
+
+/// Runs `f` with the thread-local [`TabStripScratch`], falling back to a fresh local instance
+/// when re-entered (for example from a lazy tab builder or group-header wrapper) or during
+/// thread teardown. Always clears and shrinks each buffer back to
+/// [`TAB_STRIP_SCRATCH_MAX_CAP`] on exit, including on unwind.
+pub(super) fn with_tab_strip_scratch<R>(f: impl FnOnce(&mut TabStripScratch) -> R) -> R {
+    let mut slot = Some(f);
+    let result = TAB_STRIP_SCRATCH.try_with(|cell| {
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return None;
+        };
+        let f = slot.take().expect("closure runs once");
+        let mut scratch = TabStripScratchGuard(&mut guard);
+        Some(f(scratch.get_mut()))
+    });
+    match result {
+        Ok(Some(out)) => out,
+        _ => {
+            let mut local = TabStripScratch::new();
+            let f = slot.expect("closure runs once");
+            f(&mut local)
+        }
+    }
+}
+
 /// Groups normalized against the strip's tab slots, before horizontal tab width is computed.
 pub(super) struct PreparedGroups {
     pub groups: Vec<TabGroupCore>,
@@ -121,6 +271,7 @@ impl PreparedGroups {
         gap: f32,
         vertical: bool,
         has_breaks_before: &[bool],
+        ranges: &mut Vec<Range<usize>>,
     ) -> Self {
         let count = slots.len();
         for g in &mut groups {
@@ -130,9 +281,10 @@ impl PreparedGroups {
             g.header_length = g.header_length.max(0.0);
         }
         stable_sort_by_key(&mut groups, |g| (g.range.start, g.range.end));
-        let mut ranges: Vec<Range<usize>> = groups.iter().map(|g| g.range.clone()).collect();
-        rune_headless::tab_strip::normalize_group_ranges(&mut ranges, pinned, count);
-        for (g, r) in groups.iter_mut().zip(ranges) {
+        ranges.clear();
+        ranges.extend(groups.iter().map(|g| g.range.clone()));
+        rune_headless::tab_strip::normalize_group_ranges(ranges, pinned, count);
+        for (g, r) in groups.iter_mut().zip(ranges.drain(..)) {
             g.range = r;
         }
 
@@ -191,11 +343,13 @@ impl PreparedGroups {
         gap: f32,
         tear: Option<TearOutSpec>,
         slop: f32,
+        group_unit: &mut Vec<usize>,
+        barrier: &mut Vec<bool>,
     ) -> GroupLayout {
         let count = pitches.len();
         let mut units: Vec<StripUnit> = Vec::new();
         let mut tab_unit: Vec<Option<usize>> = vec![None; count];
-        let mut group_unit: Vec<usize> = vec![0; self.groups.len()];
+        reset_fill(group_unit, self.groups.len(), 0);
 
         let mut next_group = 0usize;
         let mut i = pinned;
@@ -234,7 +388,7 @@ impl PreparedGroups {
 
         // An explicit TabBreak at index `b` acts as a barrier between unit `u - 1` and `u`
         // when `units[u - 1]` started strictly before `b` and `units[u]` starts at `b`.
-        let mut barrier = vec![false; units_rc.len()];
+        reset_fill(barrier, units_rc.len(), false);
         for u in 1..units_rc.len() {
             let b = units_rc[u].tab_range.start;
             if units_rc[u - 1].tab_range.start < b && broken[b] {
@@ -279,10 +433,11 @@ pub(super) struct GroupLayout {
 impl GroupLayout {
     /// Builds per-group snapshot metadata carrying live resolved member IDs and half-open slot and
     /// group reorder partitions bounded by pinned tabs and live [`TabBreak`](super::TabBreak)s.
-    pub(super) fn snapshots(&self) -> Vec<GroupSnapshot> {
+    pub(super) fn snapshots(&self, group_prefix: &mut Vec<usize>) -> Vec<GroupSnapshot> {
         let Some(first) = self.lanes.first() else { return Vec::new() };
         let units = &first.units;
-        let mut group_prefix = Vec::with_capacity(units.len() + 1);
+        group_prefix.clear();
+        group_prefix.reserve(units.len() + 1);
         group_prefix.push(0usize);
         for u in units.iter() {
             let next = group_prefix[group_prefix.len() - 1] + usize::from(u.group_index.is_some());

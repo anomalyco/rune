@@ -576,3 +576,140 @@ fn group_header_click_single_tab_confinement_and_accent_color() {
     }
     assert_eq!(rt.state.tab_reorders.len(), 1, "ungrouped tab t2 stayed between alpha and beta");
 }
+
+#[test]
+fn tab_strip_scratch_reuses_bounds_reenters_and_releases_on_hooks() {
+    group::clear_tab_strip_scratch();
+
+    let kit = Kit::neutral(true);
+    let build_strip = |tabs_n: usize, groups_n: usize| {
+        let tabs = (0..tabs_n).map(|i| TabItem::new(format!("t{i}"), format!("Tab {i}")));
+        let groups = (0..groups_n)
+            .map(|i| TabGroup::new(format!("g{i}"), i..i + 1, el().key(format!("h{i}")), 24.0));
+        TabStrip::<()>::new("scratch-strip", TabOrientation::Horizontal)
+            .tabs(tabs)
+            .groups(groups)
+            .breaks([TabBreak::new("brk", 1, el().size(1.0, 16.0), 1.0)])
+            .viewport_width(Some(600.0))
+            .build(&kit)
+    };
+    let snapshot = || {
+        group::with_tab_strip_scratch(|s| {
+            assert!(
+                s.broken.is_empty()
+                    && s.room.is_empty()
+                    && s.barriers.is_empty()
+                    && s.at_child.is_empty()
+                    && s.group_starts.is_empty()
+                    && s.has_after.is_empty()
+                    && s.ranges.is_empty()
+                    && s.barrier.is_empty()
+                    && s.group_unit.is_empty()
+                    && s.group_prefix.is_empty()
+            );
+            (
+                [
+                    s.broken.capacity(),
+                    s.room.capacity(),
+                    s.barriers.capacity(),
+                    s.at_child.capacity(),
+                    s.group_starts.capacity(),
+                    s.has_after.capacity(),
+                    s.ranges.capacity(),
+                    s.barrier.capacity(),
+                    s.group_unit.capacity(),
+                    s.group_prefix.capacity(),
+                ],
+                [
+                    s.broken.as_ptr().addr(),
+                    s.room.as_ptr().addr(),
+                    s.barriers.as_ptr().addr(),
+                    s.at_child.as_ptr().addr(),
+                    s.group_starts.as_ptr().addr(),
+                    s.has_after.as_ptr().addr(),
+                    s.ranges.as_ptr().addr(),
+                    s.barrier.as_ptr().addr(),
+                    s.group_unit.as_ptr().addr(),
+                    s.group_prefix.as_ptr().addr(),
+                ],
+            )
+        })
+    };
+
+    // An oversized build shrinks every pooled buffer back to TAB_STRIP_SCRATCH_MAX_CAP.
+    let big = group::TAB_STRIP_SCRATCH_MAX_CAP + 40;
+    drop(build_strip(big, big));
+    let (caps, ptrs) = snapshot();
+    for cap in caps {
+        assert!(
+            cap > 0 && cap <= group::TAB_STRIP_SCRATCH_MAX_CAP,
+            "cap={cap}"
+        );
+    }
+
+    // A subsequent smaller build reuses the exact same pooled buffers without reallocating.
+    drop(build_strip(6, 2));
+    assert_eq!(
+        snapshot(),
+        (caps, ptrs),
+        "small build must reuse pooled scratch buffers"
+    );
+
+    // Re-entering with_tab_strip_scratch or TabStrip::build falls back to a distinct local scratch.
+    group::with_tab_strip_scratch(|outer| {
+        outer.broken.push(true);
+        let outer_addr = outer.broken.as_ptr().addr();
+        group::with_tab_strip_scratch(|inner| {
+            assert!(inner.broken.is_empty());
+            inner.broken.push(false);
+            assert_ne!(inner.broken.as_ptr().addr(), outer_addr);
+        });
+        drop(build_strip(4, 1));
+        assert_eq!(outer.broken, [true]);
+    });
+    assert_eq!(snapshot(), (caps, ptrs));
+
+    // Unwinding inside with_tab_strip_scratch still clears and shrinks buffers back to the cap.
+    let unwound = std::panic::catch_unwind(|| {
+        group::with_tab_strip_scratch(|s| {
+            s.broken.resize(group::TAB_STRIP_SCRATCH_MAX_CAP + 32, true);
+            panic!("unwind");
+        });
+    });
+    assert!(unwound.is_err());
+    let (after_unwind, _) = snapshot();
+    assert!(after_unwind[0] <= group::TAB_STRIP_SCRATCH_MAX_CAP);
+
+    let assert_released = |ctx: &str| {
+        assert_eq!(snapshot().0, [0; 10], "{ctx}");
+    };
+    group::clear_tab_strip_scratch();
+    assert_released("direct clear");
+
+    // Resting one runtime with an active sibling fires the thread trim hook; resting the last
+    // runtime fires the thread rest hook.
+    let mut rt_a = rune::Runtime::new(
+        (),
+        |_: &(), _: &mut rune::Cx<()>| col(),
+        (100.0, 100.0),
+        rune::Env::new(true, 1.0),
+    );
+    let mut rt_b = rune::Runtime::new(
+        (),
+        |_: &(), _: &mut rune::Cx<()>| col(),
+        (100.0, 100.0),
+        rune::Env::new(true, 1.0),
+    );
+    rt_a.frame(0.0);
+    rt_b.frame(0.0);
+
+    drop(build_strip(6, 2));
+    assert!(snapshot().0.iter().all(|&c| c > 0));
+    rt_b.rest();
+    assert_released("thread trim hook");
+
+    drop(build_strip(6, 2));
+    assert!(snapshot().0.iter().all(|&c| c > 0));
+    rt_a.rest();
+    assert_released("thread rest hook");
+}
