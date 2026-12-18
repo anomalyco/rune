@@ -288,6 +288,12 @@ impl Visual {
         self.cold.rare_get().is_some_and(|r| r.screen_box)
     }
 
+    /// Whether this element's own painted surface emits an occluder (`El::occludes`, default `true`).
+    #[inline]
+    #[doc(hidden)] pub fn occludes(&self) -> bool {
+        !self.cold.rare_get().is_some_and(|r| r.no_occlude)
+    }
+
     #[inline]
     #[doc(hidden)] pub fn has_shape(&self) -> bool {
         self.cold.get().is_some_and(|c| c.shape.is_some() || c.shape_builder.is_some())

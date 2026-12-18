@@ -298,6 +298,9 @@ pub struct VisualRare {
     /// `El::screen_box`: cancel inherited ancestor user scale while preserving this element's own
     /// scale so this box and its subtree draw, cull, and hit-test in screen units (not inherited).
     #[doc(hidden)] pub screen_box: bool,
+    /// `El::occludes(false)`: omit this element's own painted surface from `Runtime::drawn_above`,
+    /// `NativeViewDraw::occluders`, and in-app drag previews (not inherited).
+    #[doc(hidden)] pub no_occlude: bool,
 }
 
 impl VisualCold {
@@ -510,5 +513,6 @@ impl Empty for VisualRare {
         paint_order: 0,
         screen_units: crate::el::ScreenUnitOverride::INHERIT,
         screen_box: false,
+        no_occlude: false,
     };
 }
