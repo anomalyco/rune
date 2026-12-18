@@ -233,6 +233,11 @@ pub enum CopyRingTarget {
         generation: u64,
         buffer_count: u8,
     },
+    PreservingIndexed {
+        generation: u64,
+        image_index: u8,
+        image_preserved: bool,
+    },
 }
 
 /// Copy plan emitted by [`CopyRing::plan_copy`].

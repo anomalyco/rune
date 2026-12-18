@@ -93,6 +93,8 @@ use super::*;
         let _submit = StageGuard::enter(FrameStage::Submit);
         renderer.core.submit_tracked(&gpu.queue, encoder)
     };
+    #[cfg(all(target_os = "linux", not(feature = "test-gpu-noop")))]
+    if frame_submission == rune_gpu::SubmissionIndex::new(0) { renderer.core.release_damage_copy(); }
     renderer.sync_confirmed_tiled_residency(&mut host.app.rt_mut().text.atlas);
     // Drop the view before checking/presenting; never call `pre_present_notify()` (which arms an
     // unfulfillable Wayland frame callback) or `queue.present()` on a lost/latched device under
@@ -118,7 +120,7 @@ use super::*;
         host.note_frame_texture_released();
         return crate::time::now();
     }
-    let (Some(l), Some((gpu, _))) = (host.win.as_mut(), host.gpu.as_mut()) else {
+    let (Some(l), Some((gpu, renderer))) = (host.win.as_mut(), host.gpu.as_mut()) else {
         if let Some(batch) = capture.take() {
             batch.fail(crate::CaptureError::DeviceLost, &mut |id, res| {
                 host.frame_capture.send(id, res)
@@ -189,7 +191,7 @@ use super::*;
         }
     }
     #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
-    if host.wayland
+    if host.wayland && !(cfg!(all(target_os = "linux", not(feature = "test-gpu-noop"))) && frame_submission == rune_gpu::SubmissionIndex::new(0))
         && let (Some(rects), Some(surface)) = (&present_rect, l.surface.as_ref())
     {
         damage::vulkan_present::set_present_rects(surface, rects);
@@ -301,7 +303,7 @@ use super::*;
         all(target_os = "windows", feature = "windows-system-material")
     )))]
     gpu.queue.present(frame);
-    if l.surface.as_ref().is_some_and(rune_gpu::Surface::take_present_uncommitted) { l.window.cancel_present_notify(); l.window.request_redraw(); }
+    if l.surface.as_ref().is_some_and(rune_gpu::Surface::take_present_uncommitted) { l.window.cancel_present_notify(); l.window.request_redraw(); renderer.core.disarm_damage(); }
     present_stage.end();
     // `frame` has been consumed by `queue.present`: mark released before any post-present polls.
     host.note_frame_texture_released();

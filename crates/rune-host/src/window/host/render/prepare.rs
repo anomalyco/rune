@@ -282,17 +282,38 @@ pub use self::unfocused::{
                         && compositor_active
                         && host.app.compositor_partial_frames(),
                 );
+                let copy_eligible = whole.is_none() && corners == 0.0 && !compositor_active;
                 #[cfg(target_os = "windows")]
-                let compositor_mailbox_preserving = l.compositor_paced_mailbox_preserving();
-                #[cfg(not(target_os = "windows"))]
-                let compositor_mailbox_preserving = false;
-                renderer.set_damage_copy_target(damage::copy_ring_target_with_pacing(
+                let copy_target = damage::copy_ring_target_with_pacing(
                     l.surface.as_ref(),
                     swap,
                     l.config.present_mode,
-                    whole.is_none() && corners == 0.0 && !compositor_active,
-                    compositor_mailbox_preserving,
-                ));
+                    copy_eligible,
+                    l.compositor_paced_mailbox_preserving(),
+                );
+                #[cfg(all(target_os = "linux", not(feature = "test-gpu-noop")))]
+                let copy_target = damage::copy_ring_target_with_image(
+                    drawable.swapchain_image_info(),
+                    swap,
+                    l.config.present_mode,
+                    copy_eligible,
+                    host.wayland,
+                    host.wayland
+                        && copy_eligible
+                        && l.surface.as_ref().is_some_and(damage::vulkan_present::presents_rects),
+                );
+                #[cfg(not(any(
+                    target_os = "windows",
+                    all(target_os = "linux", not(feature = "test-gpu-noop")),
+                )))]
+                let copy_target = damage::copy_ring_target_with_pacing(
+                    l.surface.as_ref(),
+                    swap,
+                    l.config.present_mode,
+                    copy_eligible,
+                    false,
+                );
+                renderer.set_damage_copy_target(copy_target);
                 let loop_ok = !suppressed_unfocused
                     && looped.is_none_or(|p| {
                         match l.damage.can_patch_loop(

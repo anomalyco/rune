@@ -563,6 +563,20 @@ impl PresentDamage {
 /// Always fails closed to [`crate::render::CopyRingTarget::NonPreserving`].
 #[cfg(not(target_arch = "wasm32"))]
 #[inline(always)]
+#[doc(hidden)] pub const fn copy_ring_target_with_image(
+    _image_info: Option<(u8, bool)>,
+    _swap_generation: u64,
+    _present_mode: rune_gpu::PresentMode,
+    _eligible: bool,
+    _wayland: bool,
+    _surface_presents_rects: bool,
+) -> crate::render::CopyRingTarget {
+    crate::render::CopyRingTarget::NonPreserving
+}
+
+/// Always fails closed to [`crate::render::CopyRingTarget::NonPreserving`].
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(always)]
 #[doc(hidden)] pub fn copy_ring_target_with_pacing(
     _surface: Option<&rune_gpu::Surface<'_>>,
     _swap_generation: u64,

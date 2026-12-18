@@ -1,4 +1,4 @@
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 use std::sync::{Arc, Mutex, mpsc};
 
@@ -115,6 +115,8 @@ fn make_test_generation(shared: &Arc<VulkanDeviceShared>, image: vk::Image) -> A
         image_layouts: Mutex::new(vec![vk::ImageLayout::UNDEFINED]),
         last_used_serial: AtomicU64::new(0),
         has_presented: AtomicBool::new(false),
+        presented_images_mask: AtomicU32::new(0),
+        allows_preserving: true,
         needs_recreate: AtomicBool::new(false),
         defer_retire: AtomicBool::new(false),
         surface_handle,
@@ -130,6 +132,8 @@ fn make_test_surface_texture(
         index: 0,
         acquire_sem_idx: 0,
         suboptimal: false,
+        image_preserved: false,
+        submit_failed: false,
         acquire_consumed: false,
         present_signaled: false,
         presented: false,
@@ -781,7 +785,9 @@ fn failed_present_respects_vk_queue_present_semaphore_semantics() {
     // `Ok(false)` (`VK_SUCCESS`) sets `has_presented` and keeps `needs_recreate` / `poisoned` clear.
     let (st_ok, gen_ok, sc_ok) = make_ready(shared, 0x8080, false);
     assert!(matches!(sc_ok.present_with(&queue.0, st_ok, |_| Ok(false)), Ok(SurfaceStatus::Good)));
-    assert!(gen_ok.has_presented.load(Ordering::Acquire));
+    assert!(gen_ok.has_presented.load(Ordering::Acquire) && gen_ok.presented_images_mask.load(Ordering::Acquire) == 1);
+    let (mut st_sf, gen_sf, sc_sf) = make_ready(shared, 0x8089, false); st_sf.submit_failed = true;
+    assert!(matches!(sc_sf.present_with(&queue.0, st_sf, |_| Ok(false)), Ok(SurfaceStatus::Good)) && gen_sf.presented_images_mask.load(Ordering::Acquire) == 0);
     assert!(!gen_ok.needs_recreate.load(Ordering::Acquire));
     {
         let slot = lock_unpoison(&gen_ok.present_semaphores[0]);
@@ -797,7 +803,7 @@ fn failed_present_respects_vk_queue_present_semaphore_semantics() {
         let (st_oom, gen_oom, sc_oom) = make_ready(shared, 0x8081 + idx as u64, true);
         let res = sc_oom.present_with(&queue.0, st_oom, |_| Err(code));
         assert!(matches!(res, Err(VulkanError::OutOfMemory)));
-        assert!(!gen_oom.has_presented.load(Ordering::Acquire));
+        assert!(!gen_oom.has_presented.load(Ordering::Acquire) && gen_oom.presented_images_mask.load(Ordering::Acquire) == 0);
         assert!(gen_oom.needs_recreate.load(Ordering::Acquire));
         assert!(!gen_oom.defer_retire.load(Ordering::Acquire));
         {
@@ -821,7 +827,7 @@ fn failed_present_respects_vk_queue_present_semaphore_semantics() {
         let serial_before = shared.sync.last_submitted_serial();
         assert_eq!(sc_err.present_with(&queue.0, st_err, |_| Err(code)).expect("mapped status"), want);
         assert_eq!(shared.sync.last_submitted_serial(), serial_before, "must not double-wait indeterminate sem");
-        assert!(gen_err.has_presented.load(Ordering::Acquire));
+        assert!(gen_err.has_presented.load(Ordering::Acquire) && gen_err.presented_images_mask.load(Ordering::Acquire) == 0);
         assert!(gen_err.needs_recreate.load(Ordering::Acquire));
         assert!(!gen_err.defer_retire.load(Ordering::Acquire));
         assert!(lock_unpoison(&gen_err.present_semaphores[0]).poisoned);
@@ -837,7 +843,7 @@ fn failed_present_respects_vk_queue_present_semaphore_semantics() {
         assert_eq!(res.expect("device lost status"), SurfaceStatus::Lost);
         assert!(lost_shared.is_hardware_lost());
         assert_eq!(lost_shared.sync.last_submitted_serial(), serial_before);
-        assert!(gen_lost.has_presented.load(Ordering::Acquire));
+        assert!(gen_lost.has_presented.load(Ordering::Acquire) && gen_lost.presented_images_mask.load(Ordering::Acquire) == 0);
         assert!(gen_lost.needs_recreate.load(Ordering::Acquire));
         assert!(!gen_lost.defer_retire.load(Ordering::Acquire));
         assert!(lock_unpoison(&gen_lost.present_semaphores[0]).poisoned);
@@ -909,12 +915,12 @@ fn select_composite_alpha_and_surface_format_and_usage_policy_matrix() {
         ..Default::default()
     };
     let s_raw = vk::SurfaceKHR::from_raw(0x88);
-    let plan = plan_swapchain_create(s_raw, &cfg, &caps, &sup, &[vk::PresentModeKHR::FIFO], false, vk::SwapchainKHR::from_raw(0x99)).unwrap().expect("plan");
+    let plan = plan_swapchain_create(s_raw, &cfg, &caps, &sup, &[vk::PresentModeKHR::FIFO], false, false, vk::SwapchainKHR::from_raw(0x99)).unwrap().expect("plan");
     assert_eq!((plan.create_info.image_format, plan.create_info.image_color_space, plan.create_info.composite_alpha, plan.create_info.image_usage, plan.create_info.min_image_count),
         (F::R16G16B16A16_SFLOAT, CS::EXTENDED_SRGB_LINEAR_EXT, CA::POST_MULTIPLIED, U::COLOR_ATTACHMENT | U::TRANSFER_DST, 3));
-    assert_eq!((plan.create_info.old_swapchain, plan.view_formats.is_none()), (vk::SwapchainKHR::from_raw(0x99), true));
+    assert_eq!((plan.create_info.old_swapchain, plan.view_formats.is_none(), plan.create_info.clipped, plan.allows_preserving), (vk::SwapchainKHR::from_raw(0x99), true, vk::TRUE, false));
     let min_caps = vk::SurfaceCapabilitiesKHR { current_extent: vk::Extent2D { width: 0, height: 0 }, ..caps };
-    assert!(plan_swapchain_create(s_raw, &cfg, &min_caps, &sup, &[vk::PresentModeKHR::FIFO], false, vk::SwapchainKHR::null()).unwrap().is_none());
+    assert!(plan_swapchain_create(s_raw, &cfg, &min_caps, &sup, &[vk::PresentModeKHR::FIFO], false, false, vk::SwapchainKHR::null()).unwrap().is_none());
 }
 
 #[test]

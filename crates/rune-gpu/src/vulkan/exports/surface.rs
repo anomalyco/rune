@@ -113,6 +113,7 @@ impl Queue {
                 .collect();
             if !targets.is_empty() {
                 let (res, callbacks) = self.0.submit_for_surfaces_with_mode(cbs, &mut targets, false);
+                if res.is_err() { for target in &mut targets { target.submit_failed = true; } }
                 drop(targets);
                 drop(guards);
                 for callback in callbacks {
@@ -243,6 +244,7 @@ pub struct SurfaceTexture {
     pub suboptimal: bool,
     inner: Arc<SurfaceInner>,
     swapchain_gen: u64,
+    image_info: Option<(u8, bool)>,
     device: VulkanDevice,
     hub: Arc<ErrorHub>,
     raw: SharedFrameSlot,
@@ -318,6 +320,13 @@ pub(crate) fn take_matching_active_surfaces(
 }
 
 impl SurfaceTexture {
+    /// Returns `(image_index, image_preserved)` for an unclipped preserving swapchain image, or
+    /// `None` when the swapchain is non-preserving (`clipped = VK_TRUE`) or its index exceeds `u8::MAX`.
+    #[must_use]
+    pub const fn swapchain_image_info(&self) -> Option<(u8, bool)> {
+        self.image_info
+    }
+
     fn release_frame(&self) -> Option<VulkanSurfaceTexture> {
         self.frame_live.store(false, Ordering::Release);
         self.device
@@ -357,6 +366,7 @@ impl SurfaceTexture {
             return;
         };
         let queue = VulkanQueue::new(Arc::clone(&self.device.shared));
+        if !st.acquire_consumed && !st.present_signaled { st.submit_failed = true; }
         if !st.present_signaled {
             if let Some(raw_tex) = &self.texture.raw {
                 st.generation.set_image_layout(st.index, raw_tex.committed_layout(0, 0));
@@ -655,6 +665,7 @@ impl<'window> Surface<'window> {
         st: VulkanSurfaceTexture,
     ) -> CurrentSurfaceTexture {
         let suboptimal = st.is_suboptimal();
+        let image_info = st.generation.allows_preserving.then(|| u8::try_from(st.image_index()).ok().map(|i| (i, st.image_preserved()))).flatten();
         let init_layout = st.generation.image_layout(st.index);
         let raw_image = st.raw_image();
         let format = st.format();
@@ -736,6 +747,7 @@ impl<'window> Surface<'window> {
             suboptimal,
             inner: Arc::clone(&self.inner),
             swapchain_gen: generation,
+            image_info,
             device,
             hub,
             raw: shared_st,
