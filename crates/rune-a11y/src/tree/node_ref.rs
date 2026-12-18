@@ -207,7 +207,10 @@ impl<'a> NodeRef<'a> {
                 }
                 Frame::Visit(node, pt) => {
                     let res = filter(&node);
-                    if res == FilterResult::ExcludeSubtree {
+                    if res == FilterResult::ExcludeSubtree
+                        || (node.clips_children()
+                            && node.raw_bounds().is_some_and(|r| !r.contains(pt)))
+                    {
                         continue;
                     }
                     if res == FilterResult::Include {

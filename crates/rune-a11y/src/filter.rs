@@ -68,8 +68,29 @@ pub(crate) fn is_clipped_by_scroll_parent(
     false
 }
 
+const MAX_ANCESTOR_DEPTH: usize = 4096;
+
+/// Returns `true` when `node` lies strictly inside a `Role::Document` or `Role::RootWebArea`
+/// subtree (stopping at `Role::Terminal` boundaries and capping traversal depth against cycles).
+fn has_document_ancestor(node: &NodeRef<'_>) -> bool {
+    let mut cur = node.parent();
+    for _ in 0..MAX_ANCESTOR_DEPTH {
+        let Some(ancestor) = cur else {
+            return false;
+        };
+        match ancestor.role() {
+            Role::Terminal => return false,
+            Role::Document | Role::RootWebArea => return true,
+            _ => cur = ancestor.parent(),
+        }
+    }
+    false
+}
+
 /// Standard filter excluding hidden subtrees, `GenericContainer` / `TextRun` wrappers,
-/// and off-screen clipped items beyond the one-item scroll buffer.
+/// and off-screen clipped items beyond the one-item scroll buffer (except strictly inside
+/// `Role::Document` / `Role::RootWebArea` subtrees, where mounted off-screen descendants remain
+/// exposed so document navigation can reach them with `IsOffscreen = true`).
 pub fn common_filter(node: &NodeRef<'_>) -> FilterResult {
     if let Some(result) = common_filter_base(node) {
         return result;
@@ -81,7 +102,9 @@ pub fn common_filter(node: &NodeRef<'_>) -> FilterResult {
         return FilterResult::ExcludeSubtree;
     }
 
-    if is_clipped_by_scroll_parent(node, &common_filter_without_parent_checks) {
+    if is_clipped_by_scroll_parent(node, &common_filter_without_parent_checks)
+        && !has_document_ancestor(node)
+    {
         return FilterResult::ExcludeSubtree;
     }
 
@@ -95,3 +118,7 @@ pub fn common_filter_with_root_exception(node: &NodeRef<'_>) -> FilterResult {
     }
     common_filter(node)
 }
+
+#[cfg(test)]
+#[path = "filter_tests.rs"]
+mod tests;
