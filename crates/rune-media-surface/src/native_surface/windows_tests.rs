@@ -870,10 +870,24 @@ fn import_decoded_tracks_combined_shader_resource_state() {
         .poll(rune_gpu::PollType::wait_indefinitely())
         .unwrap();
     assert_eq!(surface.last_error(), None);
-    for (plane, tex) in textures.iter().enumerate() {
+    let cached = renderer
+        .windows_importer()
+        .unwrap()
+        .cached_decoded_planes(&planes)
+        .expect("renderer cached decoded NV12 planes");
+    for (plane, tex) in cached.iter().enumerate() {
         let raw_tex = tex.raw_dx12().expect("DX12 decoded plane texture");
         assert_eq!(raw_tex.committed_subresource_state(plane as u32), expected);
     }
     // SAFETY: plain read of the completed fence value after draining past `release_decoded`.
-    assert!(unsafe { planes.fences.release.GetCompletedValue() } >= 1);
+    let completed = unsafe { planes.fences.release.GetCompletedValue() };
+    assert_ne!(
+        completed,
+        u64::MAX,
+        "release fence returned UINT64_MAX (DXGI device removed)"
+    );
+    assert!(
+        completed >= 1,
+        "expected release fence >= 1, got {completed}"
+    );
 }

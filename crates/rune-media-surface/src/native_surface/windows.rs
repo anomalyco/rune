@@ -576,6 +576,17 @@ impl Importer {
     pub(super) fn source_wrap_count(&self) -> usize {
         self.source_wraps
     }
+
+    pub(super) fn cached_decoded_planes(
+        &self,
+        planes: &DecodedPlanes,
+    ) -> Option<&[rune_gpu::Texture; 2]> {
+        let key = planes.resource.as_raw() as usize;
+        self.planes
+            .iter()
+            .find(|(k, live, _)| *k == key && live.strong_count() > 0)
+            .map(|(_, _, textures)| textures)
+    }
 }
 
 #[cfg(test)]

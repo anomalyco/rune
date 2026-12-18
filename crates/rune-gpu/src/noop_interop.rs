@@ -184,6 +184,10 @@ mod dx12_stubs {
     }
 
     impl NoopTexture {
+        #[must_use]
+        pub const fn raw_dx12(&self) -> Option<&crate::dx12::upload::Dx12Texture> {
+            None
+        }
         #[must_use] pub const fn set_next_copy_subrects(&self, _rects: &[[u32; 4]]) -> bool { false }
     }
 }
