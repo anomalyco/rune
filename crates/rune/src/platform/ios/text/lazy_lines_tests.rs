@@ -435,15 +435,25 @@ fn lazy_lines_cover_multiline_selection_wrap_blanks_cache_eviction_and_raw_word_
         selection_rects_for_range(&active_sel.doc, &eager_sel, sa, sb),
     );
 
-    // 2. Wrapped narrow rows + blank rows match eager geometry.
-    let mut mixed = String::new();
-    for i in 0..600usize {
-        if i % 15 == 0 {
-            mixed.push_str("\n\n");
-        } else {
+    // 2. Wrapped narrow rows (no leading blank line, >= 64 KiB so offscreen rows stay deferred)
+    //    plus interior blank rows: assert a real deferred fixed-wrap piece exists and verify
+    //    unclamped full-document queries across both the fixed-wrap piece and an interior blank row.
+    let mut mixed = String::with_capacity(1_600 * 68);
+    let mut blank_byte = None;
+    for i in 0..1_600usize {
+        if i > 0 && i % 25 == 14 {
+            if blank_byte.is_none() {
+                blank_byte = Some(mixed.len());
+            }
+            mixed.push('\n');
+        } else if i % 5 == 0 {
             mixed.push_str(&format!("{i:04} hello world x=>x arrow x->x wrap test line\n"));
+        } else {
+            mixed.push_str(&format!("{i:04} alpha beta gamma delta epsilon zeta eta theta wrap line\n"));
         }
     }
+    assert!(mixed.len() >= 64 * 1024 && !mixed.starts_with('\n'));
+    let blank_pos = blank_byte.expect("interior blank row");
     let mut rt_w = Runtime::with_text(
         App { doc: TextEdit::new(&mixed), other: TextEdit::new("o"), width: 140.0 },
         view,
@@ -455,27 +465,54 @@ fn lazy_lines_cover_multiline_selection_wrap_blanks_cache_eviction_and_raw_word_
     rt_w.frame(0.0);
     rt_w.update(|s, tx| { s.doc.set_caret(0); tx.focus("input", false); });
     settle(&mut rt_w);
+    let (fw_start, fw_end) = {
+        let idx = rt_w.core().focused_index().expect("focused");
+        let Some(TextLayout::Paragraphs(pl)) = rt_w.core().tree.nodes[idx].text_layout() else {
+            panic!("expected ParagraphLayout");
+        };
+        let piece = crate::text::TextFlow::Paragraphs(pl)
+            .pieces()
+            .find(|p| !p.shaped && pl.is_piece_fixed_wrap(p.index))
+            .expect("expected a deferred fixed-wrap waiting piece");
+        (piece.start, piece.end)
+    };
     let mut mgr_w = SessionManager::default();
     assert!(sync(&mut rt_w, &mut mgr_w).1, "wrapped + blank doc must be lazy");
     let eager_w = rt_w.core().focused_field_lines().expect("eager_w");
     let active_w = mgr_w.active().expect("active_w");
     assert_eq!(active_w.materialized_line_count(), 0);
-    let doc_w = &active_w.doc;
+    assert!(!active_w.doc.text().is_empty(), "row 0 IME window must be non-empty");
+    let full_ime_w = crate::edit::ImeText { text: mixed.clone(), start: 0, selection: 0..0 };
+    let full_doc_w = super::doc::TextDoc::new(super::doc::DocKind::PlainField, false, true, Some(&full_ime_w), None, false);
+    let lazy_w = active_w.lazy_lines().expect("lazy_w");
     let fb_w = active_w.caret_rect;
-    for pos in [0, 1, 2, 10, 45, 90, doc_w.utf16_len().min(300)] {
+    let fw_mid = (fw_start + fw_end) / 2;
+    for pos in [0, 12, blank_pos, fw_start, fw_start + 18, fw_mid, fw_end.saturating_sub(1), mixed.len()] {
         assert_eq!(
-            active_w.caret_rect_for_position(pos).map(f32::to_bits),
-            caret_rect_for_position(doc_w, &eager_w, fb_w, pos).map(f32::to_bits),
+            lazy_w.caret_rect_for_position(&full_doc_w, fb_w, pos).map(f32::to_bits),
+            caret_rect_for_position(&full_doc_w, &eager_w, fb_w, pos).map(f32::to_bits),
             "wrapped caret({pos})",
         );
     }
-    for &idx in &[0usize, 1, eager_w.len() / 2, eager_w.len() - 1] {
+    assert_eq!(
+        lazy_w.selection_rects_for_range(&full_doc_w, fw_start + 4, (fw_start + 120).min(fw_end)),
+        selection_rects_for_range(&full_doc_w, &eager_w, fw_start + 4, (fw_start + 120).min(fw_end)),
+        "fixed-wrap multi-line selection",
+    );
+    let fw_line_idx = eager_w.iter().position(|l| l.range.start >= fw_start && l.range.end <= fw_end).expect("fw line");
+    let blank_line_idx = eager_w.iter().position(|l| l.range.start == blank_pos).expect("blank line");
+    for idx in [0, blank_line_idx, fw_line_idx, (fw_line_idx + 1).min(eager_w.len() - 1), eager_w.len() - 1] {
         let ln = &eager_w[idx];
         let pt = (24.0_f32, ln.rect[1] + ln.rect[3] * 0.5);
         assert_eq!(
-            active_w.closest_position_to_point(pt, None),
-            closest_position_to_point(doc_w, &eager_w, pt, None),
+            lazy_w.closest_position_to_point(&full_doc_w, pt, None),
+            closest_position_to_point(&full_doc_w, &eager_w, pt, None),
             "wrapped closest[{idx}]",
+        );
+        assert_eq!(
+            lazy_w.character_range_at_point(&full_doc_w, pt),
+            character_range_at_point(&full_doc_w, &eager_w, pt),
+            "wrapped char_range[{idx}]",
         );
     }
 

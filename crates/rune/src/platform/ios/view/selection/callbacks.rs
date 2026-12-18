@@ -204,12 +204,11 @@ pub(in crate::platform::ios) unsafe fn handle_floating_cursor_update(
         );
         let (_, target) = apply_field_touch_effects(inner, effs, &mut pending);
         target.and_then(|pt| {
-            if inner.text_sessions.active_for(sid)?.needs_layout_rebind()
-                && let Some((rt, _)) = inner.app.runtime_core_mut()
-            {
-                inner.text_sessions.rebind_active_from(sid, rt);
+            let session = inner.text_sessions.active_for(sid)?;
+            if session.needs_layout_rebind() {
+                inner.app.rebind_text_session(&inner.text_sessions, sid);
             }
-            Some(inner.text_sessions.active_for(sid)?.closest_position_to_point(pt, None))
+            Some(session.closest_position_to_point(pt, None))
         })
     };
     if !pending.is_empty() {

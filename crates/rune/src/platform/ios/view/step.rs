@@ -541,13 +541,11 @@ unsafe fn run_event(
                 }
                 Effect::SetVisible(visible) => inner.app.set_visible(visible),
                 Effect::SetActive(active) => inner.app.set_active(active),
-                Effect::TrimMemory {
-                    all,
-                    memory_warning,
-                } => {
-                    if inner.app.trim_memory(all, memory_warning) && inner.state.can_draw() {
-                        queue.push_back(Event::Wake);
-                    }
+                Effect::TrimMemory { all, memory_warning } => {
+                    inner.text_sessions.detach_layout_refs();
+                    let wake = inner.app.trim_memory(all, memory_warning) && inner.state.can_draw();
+                    if let Some(id) = inner.text_sessions.active().map(|s| s.id) { inner.app.rebind_text_session(&inner.text_sessions, id); }
+                    if wake { queue.push_back(Event::Wake); }
                 }
                 Effect::ClockChanged(kind) => {
                     inner.app.notify_clock_change(kind);

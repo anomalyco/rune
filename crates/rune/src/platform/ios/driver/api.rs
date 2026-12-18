@@ -142,6 +142,7 @@ pub(in crate::platform::ios) trait IosApp {
     fn open_selection_text_menu(&mut self) -> bool;
     fn resolve_text_menu(&mut self, picked: Option<&str>);
     fn sample_text_session(&mut self, previous: Option<&ActiveSession>) -> Option<SessionSnapshot>;
+    fn rebind_text_session(&self, _sessions: &crate::platform::ios::text::session::SessionManager, _id: crate::platform::ios::text::session::SessionId) {}
     fn queue_keyboard_edit(&mut self, target: KeyboardTarget, edit: KeyboardEdit);
     fn queue_keyboard_closed(&mut self, target: KeyboardTarget);
     fn frame_at(&mut self, at: Instant) -> Option<FrameSummary>;

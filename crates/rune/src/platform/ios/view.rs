@@ -165,24 +165,13 @@ pub(super) unsafe fn query_text_session<R>(
         return None;
     }
     // SAFETY: `cell` stays alive while `view` is retained on the main thread.
-    let needs_rebind = {
-        let guard = unsafe { (*cell).inner.try_borrow().ok()? };
-        let inner = guard.as_ref()?;
-        let session = inner.text_sessions.active_for(id)?;
-        if !session.needs_layout_rebind() {
-            return Some(f(session));
-        }
-        true
-    };
-    if needs_rebind {
-        let mut guard = unsafe { (*cell).inner.try_borrow_mut().ok()? };
-        let inner = guard.as_mut()?;
-        if let Some((rt, _)) = inner.app.runtime_core_mut() {
-            inner.text_sessions.rebind_active_from(id, rt);
-        }
-        return inner.text_sessions.active_for(id).map(f);
+    let guard = unsafe { (*cell).inner.try_borrow().ok()? };
+    let inner = guard.as_ref()?;
+    let session = inner.text_sessions.active_for(id)?;
+    if session.needs_layout_rebind() {
+        inner.app.rebind_text_session(&inner.text_sessions, id);
     }
-    None
+    Some(f(session))
 }
 
 pub(super) unsafe fn mutate_text_session(
