@@ -137,14 +137,19 @@ pub(super) fn hlsl_ident(name: &str) -> String {
         | "asm_fragment" | "Buffer" | "Texture1D" | "Texture2D" | "Texture2DMS"
         | "Texture2DArray" | "Texture3D" | "TextureCube" | "TextureCubeArray" | "RWTexture2D"
         | "ByteAddressBuffer" | "RWByteAddressBuffer" | "StructuredBuffer"
-        | "RWStructuredBuffer" | "SamplerState" | "SamplerComparisonState" => {
+        | "RWStructuredBuffer" | "SamplerState" | "SamplerComparisonState"
+        | "_RuneSpecialConstants" | "_rune_first_vertex" | "_rune_first_instance"
+        | "_rune_special_other" => {
             format!("_r_{name}")
         }
         _ => name.to_owned(),
     }
 }
 
-fn resolve_io_struct_name<'a>(module: &'a ValidatedModule, ty: &'a TypeExpr) -> Option<&'a str> {
+pub(super) fn resolve_io_struct_name<'a>(
+    module: &'a ValidatedModule,
+    ty: &'a TypeExpr,
+) -> Option<&'a str> {
     let TypeExpr::Named(name) = ty else { return None };
     if module.structs().contains_key(name) {
         return Some(name.as_str());

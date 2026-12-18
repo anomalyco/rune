@@ -22,6 +22,8 @@ mod binding_tests;
 #[cfg(test)]
 mod codegen_tests;
 #[cfg(test)]
+mod io_tests;
+#[cfg(test)]
 mod ptr_binding_tests;
 use bindings::{
     Reachability, collect_reachability, collect_stmt_local_names, topo_sorted_reachable_helpers,
@@ -41,6 +43,8 @@ pub struct HlslOptions {
     pub sampler_index_buffers: BTreeMap<u32, (u32, u32)>,
     /// Optional immediate root constant `(space, register)` (defaults to `(0, 0)` when present).
     pub immediates_register: Option<(u32, u32)>,
+    /// Optional 3-dword special-constants `(space, register)` (`first_vertex`, `first_instance`, `other`).
+    pub special_constants_register: Option<(u32, u32)>,
     /// Optional `override` constant values (`name -> f64`).
     pub overrides: BTreeMap<String, f64>,
     /// Optional single entry point to emit (all entry points emitted when `None`).
@@ -326,6 +330,7 @@ impl<'a> HlslWriter<'a> {
             write!(self.out, "{mods}{ptr_mod}{base_ty} {pname}{dims}{sem}").ok();
         }
         writeln!(self.out, "){ret_sem} {{").ok();
+        self.emit_vertex_index_offsets(stage, ep, &f.params);
         self.in_function_body = true;
         for stmt in &f.body {
             self.write_stmt(stmt, 1)?;

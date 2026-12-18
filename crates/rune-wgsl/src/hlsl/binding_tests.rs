@@ -11,7 +11,7 @@ use crate::ast::{Expr, Stmt};
 use crate::tests::verify_hlsl_with_fxc;
 use crate::{HlslOptions, Span, WgslStage, compile_to_hlsl, parse_and_validate};
 
-fn assert_no_duplicate_registers(hlsl: &str) {
+pub(super) fn assert_no_duplicate_registers(hlsl: &str) {
     let mut seen: HashSet<(char, u32, u32)> = HashSet::new();
     let has_heap = hlsl.contains("_SamplerHeap[2048] : register(s0, space0);");
     for line in hlsl.lines() {

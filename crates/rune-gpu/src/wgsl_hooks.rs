@@ -65,6 +65,7 @@ pub struct HlslEmitRequest<'a> {
     pub resource_map: &'a [((u32, u32), (u32, u32))],
     pub sampler_index_buffers: &'a [(u32, (u32, u32))],
     pub immediates_register: Option<(u32, u32)>,
+    pub special_constants_register: Option<(u32, u32)>,
     pub constants: &'a [(&'a str, f64)],
 }
 

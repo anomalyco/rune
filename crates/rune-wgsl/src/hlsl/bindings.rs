@@ -7,6 +7,10 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use super::helpers::{entry_stage, format_hlsl_f32, hlsl_ident, hlsl_scalar, hlsl_type_from_resolved};
+use super::io::{
+    SPECIAL_CONSTANTS_CBUFFER, SPECIAL_FIRST_INSTANCE, SPECIAL_FIRST_VERTEX, SPECIAL_OTHER,
+    needs_vertex_special_constants,
+};
 use super::matrix::{emit_cbuffer_global, topo_sorted_consts};
 use super::ptr::{OccupiedRegisters, RegisterClass, global_register_class};
 use super::texture::hlsl_storage_tex_elem;
@@ -431,6 +435,33 @@ impl<'a> HlslWriter<'a> {
         }
     }
 
+    fn check_cbv_conflict(
+        &self,
+        globals: &[GlobalBindingInfo],
+        target: (u32, u32),
+        option_name: &str,
+    ) -> Result<(), WgslError> {
+        if let Some(conflict) = globals.iter().find(|g| {
+            self.reachable.includes_global(&g.name)
+                && matches!(global_register_class(g), Some(RegisterClass::Cbv))
+                && self
+                    .opts
+                    .resource_map
+                    .get(&(g.group.unwrap_or(0), g.binding.unwrap_or(0)))
+                    == Some(&target)
+        }) {
+            return Err(WgslError::msg(format!(
+                "HLSL {option_name} (b{}, space{}) collides with uniform '{}' at @group({}) @binding({})",
+                target.1,
+                target.0,
+                conflict.name,
+                conflict.group.unwrap_or(0),
+                conflict.binding.unwrap_or(0)
+            )));
+        }
+        Ok(())
+    }
+
     pub(super) fn write_globals(&mut self) -> Result<(), WgslError> {
         let globals: &'a [GlobalBindingInfo] = self.module.globals();
         let mut cbv = Some((0u32, 0u32));
@@ -441,7 +472,12 @@ impl<'a> HlslWriter<'a> {
         let has_imm = globals
             .iter()
             .any(|g| g.space == AddressSpace::Immediate && self.reachable.includes_global(&g.name));
+        let needs_special = self.opts.special_constants_register.is_some()
+            && needs_vertex_special_constants(self.module, self.opts.entry_point.as_deref());
         let mut occupied = OccupiedRegisters::from_options(globals, self.opts, &self.reachable);
+        if let Some(sc) = self.opts.special_constants_register {
+            occupied.cbv.insert(sc);
+        }
         let mut emitted_cbv: HashSet<(u32, u32)> = HashSet::new();
         let mut emitted_srv: HashSet<(u32, u32)> = HashSet::new();
         let mut emitted_uav: HashSet<(u32, u32)> = HashSet::new();
@@ -450,24 +486,7 @@ impl<'a> HlslWriter<'a> {
 
         if has_imm {
             let (sp, reg) = if let Some(imm) = self.opts.immediates_register {
-                if let Some(conflict) = globals.iter().find(|g| {
-                    self.reachable.includes_global(&g.name)
-                        && matches!(global_register_class(g), Some(RegisterClass::Cbv))
-                        && self
-                            .opts
-                            .resource_map
-                            .get(&(g.group.unwrap_or(0), g.binding.unwrap_or(0)))
-                            == Some(&imm)
-                }) {
-                    return Err(WgslError::msg(format!(
-                        "HLSL immediates_register (b{}, space{}) collides with uniform '{}' at @group({}) @binding({})",
-                        imm.1,
-                        imm.0,
-                        conflict.name,
-                        conflict.group.unwrap_or(0),
-                        conflict.binding.unwrap_or(0)
-                    )));
-                }
+                self.check_cbv_conflict(globals, imm, "immediates_register")?;
                 occupied.cbv.insert(imm);
                 imm
             } else {
@@ -484,6 +503,22 @@ impl<'a> HlslWriter<'a> {
             cbv = Some((1, 1));
         } else if let Some(imm) = self.opts.immediates_register {
             occupied.cbv.insert(imm);
+        }
+
+        if needs_special && let Some(sc @ (sp, reg)) = self.opts.special_constants_register {
+            if emitted_cbv.contains(&sc) {
+                return Err(WgslError::msg(format!(
+                    "HLSL special_constants_register (b{reg}, space{sp}) collides with immediates_register"
+                )));
+            }
+            self.check_cbv_conflict(globals, sc, "special_constants_register")?;
+            emitted_cbv.insert(sc);
+            writeln!(
+                self.out,
+                "cbuffer {SPECIAL_CONSTANTS_CBUFFER} : register(b{reg}, space{sp}) {{ uint {SPECIAL_FIRST_VERTEX}; uint {SPECIAL_FIRST_INSTANCE}; uint {SPECIAL_OTHER}; }};"
+            )
+            .ok();
+            emitted_any = true;
         }
 
         let use_heap = !self.opts.sampler_index_buffers.is_empty();

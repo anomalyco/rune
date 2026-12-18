@@ -84,6 +84,7 @@ fn emit_hlsl(req: &HlslEmitRequest<'_>) -> Result<HlslEmitResponse, String> {
     let mut opts = HlslOptions {
         entry_point: req.entry_point.map(str::to_owned),
         immediates_register: req.immediates_register,
+        special_constants_register: req.special_constants_register,
         ..Default::default()
     };
     for &(k, v) in req.constants {
