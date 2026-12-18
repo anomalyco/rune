@@ -237,6 +237,13 @@ fn setup_meta_merge_and_effective_schemes_deduplicate() {
         merged.file_types[0].effective_prog_id(&merged.app_id),
         "com.acme.studio.doc"
     );
+    assert!(meta.family_prefix.is_empty());
+    assert!(merged.family_prefix.is_empty());
+    let opted = ProductSpec::new("Acme Studio", "com.acme.studio", "acme.exe", "2.3.4")
+        .with_family("com.acme.studio", vec!["com.acme.legacy".to_owned()]);
+    let round = SetupMeta::from_product(&opted).to_product();
+    assert_eq!(round.family_prefix, "com.acme.studio");
+    assert_eq!(round.family_ids, vec!["com.acme.legacy"]);
 }
 
 #[test]

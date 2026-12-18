@@ -124,6 +124,49 @@ pub fn read_display_version_under(base_key: &str, id: &str) -> Option<String> {
         .ok()
 }
 
+/// Returns `(key_name, InstallLocation, exe_name)` for every uninstall entry under
+/// `HKCU\<base_key>` whose key is not `app_id` (ASCII case-insensitive), independent of
+/// [`ProductSpec`] family discovery.
+pub(crate) fn all_other_entries_under(
+    base_key: &str,
+    app_id: &str,
+) -> Vec<(String, PathBuf, Option<String>)> {
+    let Ok(key) = CURRENT_USER.open(base_key) else {
+        return Vec::new();
+    };
+    let Ok(names) = key.subkey_names() else {
+        return Vec::new();
+    };
+    names
+        .into_iter()
+        .filter(|name| !name.eq_ignore_ascii_case(app_id))
+        .filter_map(|name| {
+            let entry = key.open(&name).ok()?;
+            let loc = read_strict_string(&entry, "InstallLocation")?;
+            if loc.is_empty() {
+                return None;
+            }
+            let exe = extract_exe_name_from_uninstall_entry(&entry);
+            Some((name, PathBuf::from(loc), exe))
+        })
+        .collect()
+}
+
+/// Returns `true` when any uninstall entry under `HKCU\<base_key>` other than `spec.app_id` or
+/// an explicit entry in `spec.family_ids` points its `InstallLocation` at `root`.
+#[cfg(any(test, feature = "in-app"))]
+pub(crate) fn foreign_entry_at_under(base_key: &str, spec: &ProductSpec, root: &Path) -> bool {
+    all_other_entries_under(base_key, &spec.app_id)
+        .into_iter()
+        .any(|(name, loc, _)| {
+            !spec
+                .family_ids
+                .iter()
+                .any(|id| !id.is_empty() && name.eq_ignore_ascii_case(id))
+                && same_path(&loc, root)
+        })
+}
+
 /// Returns sibling uninstall key names in `spec`'s family installed for the current user.
 pub fn other_entries(spec: &ProductSpec) -> Vec<String> {
     other_entries_under(UNINSTALL_KEY, spec)
@@ -163,6 +206,17 @@ pub fn entry_at_under(base_key: &str, spec: &ProductSpec, root: &Path) -> bool {
             .and_then(|entry| read_strict_string(&entry, "InstallLocation"))
             .is_some_and(|location| same_path(Path::new(&location), root))
     })
+}
+
+/// Returns `true` when an uninstall entry under `HKCU\<base_key>` whose key is `spec.app_id` or
+/// an explicit entry in `spec.family_ids` (never matching via `family_prefix`) points its
+/// `InstallLocation` at `root`.
+#[cfg(any(test, feature = "in-app"))]
+pub(crate) fn owned_entry_at_under(base_key: &str, spec: &ProductSpec, root: &Path) -> bool {
+    std::iter::once(spec.app_id.as_str())
+        .chain(spec.family_ids.iter().map(String::as_str))
+        .filter(|id| !id.is_empty() && !id.contains(['\\', '/', '\0']))
+        .any(|id| entry_root_under(base_key, id).is_some_and(|loc| same_path(&loc, root)))
 }
 
 /// Finds the registered uninstall entry under `HKCU\<base_key>` whose `InstallLocation` matches
@@ -415,8 +469,10 @@ mod tests {
     use rune_core::win_reg::CURRENT_USER;
     use rune_win32::Win32::System::Registry::{REG_DWORD, REG_EXPAND_SZ, REG_QWORD, REG_SZ};
 
+    use super::super::product::ProductSpec;
     use super::{
-        entry_root_under, remove_entry_if_ours_under, updates_disabled_by_policy,
+        entry_at_under, entry_root_under, other_entries_under, owned_entry_at_under,
+        remove_entry_if_ours_under, updates_disabled_by_policy, write_entry_under,
     };
 
     static SEQ: AtomicU64 = AtomicU64::new(1);
@@ -535,5 +591,50 @@ mod tests {
         assert_eq!(entry_root_under(&base.0, id), None);
         assert_eq!(remove_entry_if_ours_under(&base.0, id, root), None);
         assert!(CURRENT_USER.open(&entry_path).is_ok());
+    }
+
+    #[test]
+    fn family_and_owned_entries_isolate_suffix_channels() {
+        let base = TempKey::new("family-isolate");
+        let stable_root = Path::new(r"C:\Apps\Demo");
+        let test_root = Path::new(r"C:\Apps\Demo Test");
+        let legacy_root = Path::new(r"C:\Apps\Demo Legacy");
+
+        let stable = ProductSpec::new("Demo", "com.example.demo", "demo.exe", "1.0.0");
+        let test_ch = ProductSpec::new("Demo Test", "com.example.demo.test", "demo.exe", "1.0.0");
+        let legacy = ProductSpec::new("Demo Legacy", "com.example.legacy", "demo.exe", "0.9.0");
+        write_entry_under(&base.0, &stable, stable_root, 100).unwrap();
+        write_entry_under(&base.0, &test_ch, test_root, 100).unwrap();
+        write_entry_under(&base.0, &legacy, legacy_root, 100).unwrap();
+
+        assert!(other_entries_under(&base.0, &stable).is_empty());
+        assert!(entry_at_under(&base.0, &stable, stable_root));
+        assert!(!entry_at_under(&base.0, &stable, test_root));
+        assert!(!entry_at_under(&base.0, &stable, legacy_root));
+        assert!(owned_entry_at_under(&base.0, &stable, stable_root));
+        assert!(!owned_entry_at_under(&base.0, &stable, test_root));
+        assert!(!owned_entry_at_under(&base.0, &stable, legacy_root));
+
+        let prefixed = stable
+            .clone()
+            .with_family("com.example.demo", vec!["com.example.legacy".to_owned()]);
+        let mut others = other_entries_under(&base.0, &prefixed);
+        others.sort();
+        assert_eq!(others, vec!["com.example.demo.test", "com.example.legacy"]);
+        assert!(entry_at_under(&base.0, &prefixed, test_root));
+        assert!(owned_entry_at_under(&base.0, &prefixed, stable_root));
+        assert!(owned_entry_at_under(&base.0, &prefixed, legacy_root));
+        assert!(!owned_entry_at_under(&base.0, &prefixed, test_root));
+
+        let bogus = ProductSpec::new("Demo", "", "demo.exe", "1.0.0").with_family(
+            "",
+            vec![
+                String::new(),
+                r"..\other".to_owned(),
+                "a/b".to_owned(),
+                "a\0b".to_owned(),
+            ],
+        );
+        assert!(!owned_entry_at_under(&base.0, &bogus, stable_root));
     }
 }

@@ -37,8 +37,10 @@
 //!    `HKCU\Software\Classes\<prog_id>\shell\open\command`), removed on [`unregister`] ONLY when
 //!    the registered command points inside `root`.
 //! 6. **Ownership (`resolve_owned`):** In-app self-update treats `root` as an owned installation
-//!    when [`has_receipt`] validates `<root>\install.json`, OR when [`installed_by_setup`] finds a
-//!    family `HKCU\...\Uninstall` entry pointing at `root` (backfilling `install.json` atomically),
+//!    when [`has_receipt`] validates `<root>\install.json`, OR when `<root>\install.json` is
+//!    absent and an `HKCU\...\Uninstall` entry keyed by `spec.app_id` or an explicit
+//!    `spec.family_ids` entry (never `family_prefix`) points at `root` (backfilling `install.json`
+//!    atomically),
 //!    or when explicitly unlocked for unsigned local testing (`force_owned` /
 //!    `WindowsPublisherPolicy::Disabled`).
 
