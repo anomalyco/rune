@@ -605,10 +605,17 @@ fn on_scroll_offset_state_receives_exact_scroll_pos_mutates_state_and_commits() 
 
     let mut rt = Runtime::new(State::default(), view, (300.0, 240.0), Env::default());
     assert!(rt.frame(0.0));
-    assert_eq!(rt.state.seen.as_slice(), &[ScrollPos {
-        offset: [0.0, 0.0], max: [0.0, 800.0], viewport: [300.0, 200.0],
-        drawn: [300.0, 200.0], direction: Direction::Ltr, source: ScrollSource::None,
-    }]);
+    assert_eq!(
+        rt.state.seen.as_slice(),
+        &[ScrollPos::from_parts(
+            [0.0, 0.0],
+            [0.0, 800.0],
+            [300.0, 200.0],
+            [300.0, 200.0],
+            Direction::Ltr,
+            ScrollSource::None,
+        )]
+    );
     assert!(!rt.frame(1.0 / 60.0));
     assert_eq!(label_text(&rt), "y=0:u=0");
     assert_eq!(rt.state.seen.len(), 1);
@@ -621,10 +628,17 @@ fn on_scroll_offset_state_receives_exact_scroll_pos_mutates_state_and_commits() 
     rt.wheel(100.0, 120.0, -40.0);
     assert!(rt.frame(1.0 / 60.0));
     assert_eq!(rt.state.seen.len(), 2);
-    assert_eq!(rt.state.seen[1], ScrollPos {
-        offset: [0.0, 40.0], max: [0.0, 800.0], viewport: [300.0, 200.0],
-        drawn: [300.0, 200.0], direction: Direction::Ltr, source: ScrollSource::Direct,
-    });
+    assert_eq!(
+        rt.state.seen[1],
+        ScrollPos::from_parts(
+            [0.0, 40.0],
+            [0.0, 800.0],
+            [300.0, 200.0],
+            [300.0, 200.0],
+            Direction::Ltr,
+            ScrollSource::Direct,
+        )
+    );
     assert!(!rt.frame(1.0 / 60.0));
     assert_eq!(label_text(&rt), "y=40:u=0");
     assert!(rt.stats.commits > commits_idle);
