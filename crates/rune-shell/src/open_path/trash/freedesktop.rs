@@ -1,5 +1,6 @@
 #![allow(unsafe_code)]
 
+use std::ffi::CString;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -32,9 +33,18 @@ fn worker() -> Result<&'static mpsc::Sender<(Vec<PathBuf>, TrashReply)>, TrashEr
 }
 
 pub(crate) fn dispatch_native(paths: Vec<PathBuf>, reply: TrashReply) -> Result<(), TrashError> {
-    worker()?
-        .send((paths, reply))
-        .map_err(|_| TrashError::Failed("trash worker stopped".into()))
+    let tx = match worker() {
+        Ok(tx) => tx,
+        Err(err) => {
+            reply.disarm();
+            return Err(err);
+        }
+    };
+    if let Err(err) = tx.send((paths, reply)) {
+        err.0.1.disarm();
+        return Err(TrashError::Failed("trash worker stopped".into()));
+    }
+    Ok(())
 }
 
 #[cfg(all(target_os = "linux", feature = "dbus"))]
@@ -185,43 +195,111 @@ fn find_mount_topdir(resolved: &Path, src_dev: u64) -> Option<PathBuf> {
     Some(cur.to_path_buf())
 }
 
-fn ensure_real_dir(path: &Path) -> Result<(), String> {
+fn effective_uid() -> u32 {
+    // SAFETY: `geteuid(2)` has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// Validates ownership and permissions for a per-user FreeDesktop Trash directory or its
+/// `files`/`info` child.
+#[doc(hidden)]
+pub const fn validate_dir_metadata(
+    is_symlink: bool,
+    is_dir: bool,
+    uid: u32,
+    expected_uid: u32,
+    mode: u32,
+    require_0700: bool,
+) -> Result<(), &'static str> {
+    if is_symlink || !is_dir {
+        return Err("is not a real directory");
+    }
+    if uid != expected_uid {
+        return Err("is owned by a different user");
+    }
+    let perms = mode & 0o777;
+    if (perms & 0o022) != 0 || (require_0700 && perms != 0o700) {
+        return Err("has unsafe permissions");
+    }
+    Ok(())
+}
+
+fn check_owned_dir(
+    path: &Path,
+    meta: &std::fs::Metadata,
+    expected_uid: u32,
+    require_0700: bool,
+) -> Result<(), String> {
+    validate_dir_metadata(
+        meta.file_type().is_symlink(),
+        meta.file_type().is_dir(),
+        meta.uid(),
+        expected_uid,
+        meta.mode(),
+        require_0700,
+    )
+    .map_err(|reason| format!("{} {reason}", path.display()))
+}
+
+fn ensure_owned_dir(
+    path: &Path,
+    expected_uid: u32,
+    recursive: bool,
+    require_0700: bool,
+) -> Result<std::fs::Metadata, String> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                return Err(format!("{} is not a real directory", path.display()));
-            }
-            Ok(())
+            check_owned_dir(path, &meta, expected_uid, require_0700)?;
+            Ok(meta)
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(path)
-            .map_err(|err| format!("failed to create {}: {err}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::DirBuilder::new()
+                .recursive(recursive)
+                .mode(0o700)
+                .create(path)
+            {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(format!("failed to create {}: {err}", path.display())),
+            }
+            let meta = std::fs::symlink_metadata(path)
+                .map_err(|err| format!("failed to inspect {}: {err}", path.display()))?;
+            check_owned_dir(path, &meta, expected_uid, require_0700)?;
+            Ok(meta)
+        }
         Err(e) => Err(format!("failed to inspect {}: {e}", path.display())),
     }
 }
 
-fn try_prepare_trash_dir(trash_dir: &Path, src_dev: u64) -> bool {
-    if ensure_real_dir(trash_dir).is_err() {
+fn try_prepare_trash_dir(
+    trash_dir: &Path,
+    src_dev: u64,
+    uid: u32,
+    recursive: bool,
+    require_0700: bool,
+) -> bool {
+    let Ok(meta) = ensure_owned_dir(trash_dir, uid, recursive, require_0700) else {
+        return false;
+    };
+    if meta.dev() != src_dev {
         return false;
     }
-    std::fs::symlink_metadata(trash_dir)
-        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.dev() == src_dev)
+    ensure_owned_dir(&trash_dir.join("files"), uid, false, false).is_ok_and(|m| m.dev() == src_dev)
+        && ensure_owned_dir(&trash_dir.join("info"), uid, false, false)
+            .is_ok_and(|m| m.dev() == src_dev)
 }
 
 fn find_trash_dir(resolved: &Path, src_dev: u64) -> Result<(PathBuf, Option<PathBuf>), String> {
+    let uid = effective_uid();
     if let Some(home) = home_trash_dir()
         && nearest_existing_dev(&home) == Some(src_dev)
-        && try_prepare_trash_dir(&home, src_dev)
+        && try_prepare_trash_dir(&home, src_dev, uid, true, true)
     {
         return Ok((home, None));
     }
     let Some(topdir) = find_mount_topdir(resolved, src_dev) else {
         return Err("volume has no usable trash directory".to_owned());
     };
-    // SAFETY: `getuid` has no preconditions and cannot fail.
-    let uid = unsafe { libc::getuid() };
     let shared = topdir.join(".Trash");
     if let Ok(meta) = std::fs::symlink_metadata(&shared)
         && !meta.file_type().is_symlink()
@@ -230,15 +308,77 @@ fn find_trash_dir(resolved: &Path, src_dev: u64) -> Result<(PathBuf, Option<Path
         && (meta.mode() & STICKY_BIT) != 0
     {
         let dir = shared.join(uid.to_string());
-        if try_prepare_trash_dir(&dir, src_dev) {
+        if try_prepare_trash_dir(&dir, src_dev, uid, false, false) {
             return Ok((dir, Some(topdir)));
         }
     }
     let per_user = topdir.join(format!(".Trash-{uid}"));
-    if try_prepare_trash_dir(&per_user, src_dev) {
+    if try_prepare_trash_dir(&per_user, src_dev, uid, false, false) {
         return Ok((per_user, Some(topdir)));
     }
     Err("volume has no usable trash directory".to_owned())
+}
+
+fn path_to_cstring(path: &Path) -> std::io::Result<CString> {
+    CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL byte in path"))
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::unnecessary_cast)]
+fn rename_noreplace(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let src_c = path_to_cstring(src)?;
+    let dst_c = path_to_cstring(dst)?;
+    // SAFETY: `SYS_renameat2` takes `(olddirfd, oldpath, newdirfd, newpath, flags)`. Both
+    // `CString` pointers remain valid for the duration of the call, and `RENAME_NOREPLACE` is
+    // widened to `c_ulong` to match the variadic `syscall(2)` slot width.
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2 as libc::c_long,
+            libc::AT_FDCWD,
+            src_c.as_ptr(),
+            libc::AT_FDCWD,
+            dst_c.as_ptr(),
+            libc::RENAME_NOREPLACE as libc::c_ulong,
+        )
+    };
+    if ret == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn rename_noreplace(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(src)?;
+    if meta.file_type().is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "cannot move directory without overwriting: atomic non-replacing rename is unsupported on this target",
+        ));
+    }
+    let src_c = path_to_cstring(src)?;
+    let dst_c = path_to_cstring(dst)?;
+    // `linkat(..., 0)` does not follow symlinks and atomically fails with `EEXIST` if `dst` exists.
+    // SAFETY: Both `CString` pointers remain valid for the duration of the call.
+    let ret = unsafe {
+        libc::linkat(
+            libc::AT_FDCWD,
+            src_c.as_ptr(),
+            libc::AT_FDCWD,
+            dst_c.as_ptr(),
+            0,
+        )
+    };
+    if ret != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if let Err(err) = std::fs::remove_file(src) {
+        std::fs::remove_file(dst).ok();
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Moves `resolved` into an explicit FreeDesktop Trash directory (`trash_dir/{files,info}`),
@@ -251,11 +391,12 @@ pub fn trash_into_dir(
     epoch_ms: i64,
     offset_secs: Option<i32>,
 ) -> Result<(), String> {
+    let uid = effective_uid();
     let files_dir = trash_dir.join("files");
     let info_dir = trash_dir.join("info");
-    ensure_real_dir(trash_dir)?;
-    ensure_real_dir(&files_dir)?;
-    ensure_real_dir(&info_dir)?;
+    ensure_owned_dir(trash_dir, uid, true, false)?;
+    ensure_owned_dir(&files_dir, uid, false, false)?;
+    ensure_owned_dir(&info_dir, uid, false, false)?;
     let base_name = resolved
         .file_name()
         .ok_or_else(|| "cannot trash path without a file name".to_owned())?;
@@ -290,9 +431,30 @@ pub fn trash_into_dir(
             return Err(format!("failed to write trash info file: {e}"));
         }
         drop(file);
-        if let Err(e) = std::fs::rename(resolved, &dest_file) {
-            std::fs::remove_file(&info_path).ok();
-            return Err(e.to_string());
+        match rename_noreplace(resolved, &dest_file) {
+            Ok(()) => {}
+            Err(e)
+                if e.raw_os_error() == Some(libc::EEXIST)
+                    || e.kind() == std::io::ErrorKind::AlreadyExists =>
+            {
+                std::fs::remove_file(&info_path).ok();
+                continue;
+            }
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
+                ) =>
+            {
+                std::fs::remove_file(&info_path).ok();
+                return Err(format!(
+                    "filesystem does not support atomic non-replacing rename: {e}"
+                ));
+            }
+            Err(e) => {
+                std::fs::remove_file(&info_path).ok();
+                return Err(e.to_string());
+            }
         }
         return Ok(());
     }

@@ -3,6 +3,7 @@
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rune_core::Waker;
@@ -24,7 +25,8 @@ pub struct TrashFailure {
 pub enum TrashError {
     /// Nothing to trash: the path list was empty, or an entry was empty.
     Empty,
-    /// Not a valid path (for example, contains an embedded NUL byte).
+    /// Not a valid path (for example, contains an embedded NUL byte, or names a filesystem root,
+    /// `.`, or `..`).
     Invalid,
     /// Moving local paths to the Trash or Recycle Bin is not supported on this platform.
     Unsupported,
@@ -121,24 +123,54 @@ pub struct TrashCall {
     pub done: TrashDone,
 }
 
-/// Thread-safe reply handle handed to off-thread native trash workers so finished requests enqueue
-/// their outcome and wake the owning host event loop.
-#[derive(Clone)]
-#[doc(hidden)]
-pub struct TrashReply {
+struct TrashReplyInner {
     id: u64,
     answered: Arc<Mutex<Vec<(u64, Result<(), TrashError>)>>>,
     wake: Waker,
+    settled: AtomicBool,
 }
 
-impl TrashReply {
-    #[doc(hidden)]
-    pub fn send(&self, result: Result<(), TrashError>) {
+impl TrashReplyInner {
+    fn settle(&self, result: Result<(), TrashError>) {
+        if self.settled.swap(true, Ordering::AcqRel) {
+            return;
+        }
         self.answered
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push((self.id, result));
         (self.wake)();
+    }
+}
+
+impl Drop for TrashReplyInner {
+    fn drop(&mut self) {
+        if !*self.settled.get_mut() {
+            self.settle(Err(TrashError::Failed(
+                "trash worker dropped request without replying".into(),
+            )));
+        }
+    }
+}
+
+/// Thread-safe, exactly-once reply handle handed to off-thread native trash workers so finished
+/// requests enqueue their outcome and wake the owning host event loop. Dropping the final clone
+/// without calling [`Self::send`] or [`Self::disarm`] delivers [`TrashError::Failed`] once.
+#[derive(Clone)]
+#[doc(hidden)]
+pub struct TrashReply(Arc<TrashReplyInner>);
+
+impl TrashReply {
+    #[doc(hidden)]
+    pub fn send(&self, result: Result<(), TrashError>) {
+        self.0.settle(result);
+    }
+
+    /// Marks this handle settled without enqueueing a result or waking the host (used for manual
+    /// headless settlement and synchronous dispatch errors).
+    #[doc(hidden)]
+    pub fn disarm(&self) {
+        self.0.settled.store(true, Ordering::Release);
     }
 }
 
@@ -192,11 +224,12 @@ impl TrashQueue {
         inner.next_id = inner.next_id.wrapping_add(1).max(1);
         let id = inner.next_id;
         inner.callbacks.push((id, done));
-        let reply = TrashReply {
+        let reply = TrashReply(Arc::new(TrashReplyInner {
             id,
             answered: Arc::clone(&inner.answered),
             wake: Arc::clone(&inner.wake),
-        };
+            settled: AtomicBool::new(false),
+        }));
         (id, reply)
     }
 
@@ -219,6 +252,11 @@ impl TrashQueue {
             return None;
         }
         let pos = inner.callbacks.iter().position(|(cb_id, _)| *cb_id == id)?;
+        inner
+            .answered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(answered_id, _)| *answered_id != id);
         Some(inner.callbacks.swap_remove(pos).1)
     }
 
@@ -279,6 +317,84 @@ pub fn trash_done<S: 'static>(
     TrashDone(Rc::new(Cell::new(Some(f))))
 }
 
+fn is_disallowed_trash_path(path: &Path) -> bool {
+    if path.file_name().is_none() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = path.as_os_str().as_bytes();
+        let mut end = bytes.len();
+        while end > 0 && bytes[end - 1] == b'/' {
+            end -= 1;
+        }
+        if end == 0 {
+            return true;
+        }
+        let trimmed = &bytes[..end];
+        let last = match trimmed.iter().rposition(|&b| b == b'/') {
+            Some(idx) => &trimmed[idx + 1..],
+            None => trimmed,
+        };
+        if last == b"." || last == b".." {
+            return true;
+        }
+    }
+    let Some(s) = path.to_str() else {
+        return false;
+    };
+    let trimmed = s.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty()
+        || trimmed
+            .rsplit(['/', '\\'])
+            .next()
+            .is_some_and(|seg| seg == "." || seg == "..")
+    {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    // Reject Windows drive roots and drive-relative dot paths (`C:`, `C:\`, `C:/`, `C:\\\`, `C:.`).
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let rest = s[2..].trim_end_matches(['/', '\\']);
+        if matches!(rest, "" | "." | "..") {
+            return true;
+        }
+    }
+    // Reject Windows UNC and verbatim/device roots (`\\server\share`, `\\?\C:\`, `\\?\UNC\server\share`).
+    if s.starts_with("\\\\") {
+        let mut parts = trimmed
+            .trim_start_matches('\\')
+            .split(['/', '\\'])
+            .filter(|seg| !seg.is_empty());
+        match parts.next() {
+            None => return true,
+            Some("?" | ".") => match parts.next() {
+                None => return true,
+                Some(seg) if seg.eq_ignore_ascii_case("unc") => {
+                    let _ = parts.next();
+                    let _ = parts.next();
+                    if parts.next().is_none() {
+                        return true;
+                    }
+                }
+                Some(_) => {
+                    if parts.next().is_none() {
+                        return true;
+                    }
+                }
+            },
+            Some(_) => {
+                let _ = parts.next();
+                if parts.next().is_none() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 #[doc(hidden)]
 pub fn make_trash_paths(
     next_path: &mut dyn FnMut() -> Option<PathBuf>,
@@ -293,7 +409,7 @@ pub fn make_trash_paths(
         if os.is_empty() {
             return Err(TrashError::Empty);
         }
-        if has_embedded_nul(os) {
+        if has_embedded_nul(os) || is_disallowed_trash_path(&path) {
             return Err(TrashError::Invalid);
         }
         paths.push(path);
@@ -310,7 +426,8 @@ impl crate::Tx {
     /// delivering `Result<(), TrashError>` to `on_result` on a later frame.
     ///
     /// Only syntax is checked synchronously (`Empty` if `paths` is empty or any entry is empty;
-    /// embedded NUL -> `Invalid`; web/mobile -> `Unsupported`), and `on_result` never runs when a
+    /// embedded NUL, filesystem/drive/UNC roots, `.`, or `..` -> `Invalid`; web/mobile ->
+    /// `Unsupported`), and `on_result` never runs when a
     /// call is refused here. On desktop platforms (macOS via `NSFileManager`, Windows via
     /// `IFileOperation` with `FOFX_RECYCLEONDELETE`, Unix/Linux via the FreeDesktop Trash spec
     /// and `org.freedesktop.portal.Trash` when sandboxed), every path in the batch is attempted

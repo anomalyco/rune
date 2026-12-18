@@ -87,9 +87,33 @@ fn worker() -> Result<&'static mpsc::Sender<(Vec<PathBuf>, JobReply)>, TrashErro
 }
 
 pub(crate) fn dispatch_native(paths: Vec<PathBuf>, reply: TrashReply) -> Result<(), TrashError> {
-    worker()?
-        .send((paths, JobReply::Async(reply)))
-        .map_err(|_| TrashError::Failed("trash worker stopped".into()))
+    let tx = match worker() {
+        Ok(tx) => tx,
+        Err(err) => {
+            reply.disarm();
+            return Err(err);
+        }
+    };
+    if let Err(err) = tx.send((paths, JobReply::Async(reply))) {
+        if let JobReply::Async(reply) = err.0.1 {
+            reply.disarm();
+        }
+        return Err(TrashError::Failed("trash worker stopped".into()));
+    }
+    Ok(())
+}
+
+/// Validates `IFileOperation::GetAnyOperationsAborted`, returning an error on both a failed query
+/// `HRESULT` and a confirmed abort.
+#[doc(hidden)]
+pub fn check_operations_aborted(aborted_hr: HResult, aborted: BOOL) -> Result<(), String> {
+    aborted_hr
+        .ok()
+        .map_err(|e| format!("IFileOperation::GetAnyOperationsAborted failed: {e}"))?;
+    if aborted != 0 {
+        return Err("Recycle Bin operation was aborted".into());
+    }
+    Ok(())
 }
 
 pub(crate) fn trash_paths_sync(paths: Vec<PathBuf>) -> Result<(), TrashError> {
@@ -304,8 +328,5 @@ fn trash_one(path: &Path) -> Result<(), String> {
     perform_hr
         .ok()
         .map_err(|e| format!("IFileOperation::PerformOperations failed: {e}"))?;
-    if aborted_hr.ok().is_ok() && aborted != 0 {
-        return Err("Recycle Bin operation was aborted".into());
-    }
-    Ok(())
+    check_operations_aborted(aborted_hr, aborted)
 }

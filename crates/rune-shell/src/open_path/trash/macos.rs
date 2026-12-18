@@ -27,9 +27,18 @@ fn worker() -> Result<&'static mpsc::Sender<(Vec<PathBuf>, TrashReply)>, TrashEr
 }
 
 pub(crate) fn dispatch_native(paths: Vec<PathBuf>, reply: TrashReply) -> Result<(), TrashError> {
-    worker()?
-        .send((paths, reply))
-        .map_err(|_| TrashError::Failed("trash worker stopped".into()))
+    let tx = match worker() {
+        Ok(tx) => tx,
+        Err(err) => {
+            reply.disarm();
+            return Err(err);
+        }
+    };
+    if let Err(err) = tx.send((paths, reply)) {
+        err.0.1.disarm();
+        return Err(TrashError::Failed("trash worker stopped".into()));
+    }
+    Ok(())
 }
 
 pub(crate) fn trash_paths_sync(paths: Vec<PathBuf>) -> Result<(), TrashError> {

@@ -202,10 +202,12 @@ impl RuntimeCore {
                 }
                 #[cfg(not(feature = "desktop-shell"))]
                 {
-                    let _ = (call.paths, reply);
+                    reply.disarm();
+                    let _ = call.paths;
                     let _ = self.complete_trash(id, Err(TrashError::Unsupported));
                 }
             } else {
+                reply.disarm();
                 self.host.trash.push_pending(id, call.paths);
             }
         }

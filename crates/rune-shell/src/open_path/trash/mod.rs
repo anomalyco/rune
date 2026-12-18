@@ -68,7 +68,8 @@ pub(crate) fn trash_paths_sync(_paths: Vec<PathBuf>) -> Result<(), TrashError> {
         not(any(target_os = "macos", target_os = "ios", target_os = "android"))
     ),
 )))]
-pub(crate) fn dispatch_native(_paths: Vec<PathBuf>, _reply: TrashReply) -> Result<(), TrashError> {
+pub(crate) fn dispatch_native(_paths: Vec<PathBuf>, reply: TrashReply) -> Result<(), TrashError> {
+    reply.disarm();
     Err(TrashError::Unsupported)
 }
 

@@ -344,7 +344,10 @@ static DEFAULT_PLATFORM: PlatformRuntimeHooks = PlatformRuntimeHooks {
     #[cfg(feature = "desktop-shell")]
     open_with_path_native: |_, _| Err(OpenPathError::Unsupported),
     #[cfg(feature = "desktop-shell")]
-    trash_paths_native: |_, _| Err(TrashError::Unsupported),
+    trash_paths_native: |_, reply| {
+        reply.disarm();
+        Err(TrashError::Unsupported)
+    },
 };
 
 static DEFAULT_WINDOW: WindowRuntimeHooks = WindowRuntimeHooks {
