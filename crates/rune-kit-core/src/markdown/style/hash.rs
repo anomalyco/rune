@@ -39,6 +39,11 @@ pub(in crate::markdown) fn hash_style(s: &MarkdownStyle, include_text_width: boo
             body,
             headings,
             heading_color,
+            heading_level_colors,
+            heading_rule,
+            lead_heading_margin,
+            list_item_line_height,
+            linked_code_chip,
             code_block,
             code_text,
             plain_code_text,
@@ -116,6 +121,14 @@ pub(in crate::markdown) fn hash_style(s: &MarkdownStyle, include_text_width: boo
     } = *s;
         (text, muted, accent, link_underline, code_bg, code_block_fill, code_block_border, quote_rule, rule).hash(state);
         (body, headings, heading_color, code_block, (code_text, plain_code_text, inline_code_text, strong_color), (shortcut_keycaps, shortcut_border), shell, link_hover, list_outside, list_nested.map(|n| n.map(f32_bits)), table_align).hash(state);
+        (
+            heading_level_colors,
+            heading_rule.map(|r| r.map(|(c, p)| (c, f32_bits(p)))),
+            lead_heading_margin,
+            list_item_line_height.map(f32_bits),
+            linked_code_chip.map(|c| (c.fill, f32_bits(c.vpad), f32_bits(c.radius))),
+        )
+            .hash(state);
         (f32_bits(quote.width), f32_bits(quote.pad), quote.text).hash(state);
         [inline_code_scale, inline_code_weight, inline_code_pad, code_block_pad[0], code_block_pad[1], code_block_radius, table_radius, list_indent, list_gap, strong_weight, table_min_column]
             .map(f32_bits)

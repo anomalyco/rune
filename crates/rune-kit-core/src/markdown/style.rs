@@ -30,6 +30,17 @@ pub struct MarkdownStyle {
     pub(super) headings: [TextStyle; 6],
     /// Heading text colour for all levels (levels 1 to 3 use `text` and 4+ use `muted` by default).
     pub(super) heading_color: Option<Color>,
+    /// Per-level heading text colour overrides (levels 1 through 6), taking precedence over
+    /// `heading_color`.
+    pub(super) heading_level_colors: [Option<Color>; 6],
+    /// Optional 1 pt bottom rule `(color, pad)` under headings of levels 1 through 6.
+    pub(super) heading_rule: [Option<(Color, f32)>; 6],
+    /// Whether a heading opening the document keeps its top margin (`false` by default).
+    pub(super) lead_heading_margin: bool,
+    /// Optional line height in points for list item paragraphs (and markers/tasks).
+    pub(super) list_item_line_height: Option<f32>,
+    /// Optional background chip behind [`Markdown::code_link`] spans.
+    pub(super) linked_code_chip: Option<LinkedCodeChip>,
     pub(super) code_block: TextStyle,
     /// Code blocks' text where the highlighter leaves it (the body text colour by default).
     pub(super) code_text: Option<Color>,
@@ -136,6 +147,14 @@ pub(super) struct QuoteLook {
     pub(super) text: Option<Color>,
 }
 
+/// Background chip behind a [`Markdown::code_link`] span (see [`MarkdownStyle::linked_code_chip`]).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct LinkedCodeChip {
+    pub(super) fill: Color,
+    pub(super) vpad: f32,
+    pub(super) radius: f32,
+}
+
 /// Shell fences' frame and text (see [`MarkdownStyle::shell_code`]).
 #[derive(Clone, Copy, Debug, Hash)]
 pub(super) struct ShellLook {
@@ -217,6 +236,11 @@ impl MarkdownStyle {
                 heading(13.0, 20.0),
             ],
             heading_color: None,
+            heading_level_colors: [None; 6],
+            heading_rule: [None; 6],
+            lead_heading_margin: false,
+            list_item_line_height: None,
+            linked_code_chip: None,
             code_block: TextStyle { size: k.text_size(13.0), line_height: k.text_size(20.0), ..k.ty.mono },
             code_text: None,
             plain_code_text: None,
@@ -382,6 +406,24 @@ impl MarkdownStyle {
         (base.max((marker_w + pad).ceil()), Some(sp))
     }
 
+    /// Resolved heading ink colour for heading `level` (1 to 6).
+    #[inline]
+    pub(super) fn heading_ink(&self, level: u8) -> Color {
+        let idx = (level.clamp(1, 6) - 1) as usize;
+        self.heading_level_colors[idx]
+            .or(self.heading_color)
+            .unwrap_or(if level >= 4 { self.muted } else { self.text })
+    }
+
+    /// Resolved body font for paragraphs and markers inside lists.
+    #[inline]
+    pub(super) fn list_body(&self) -> TextStyle {
+        match self.list_item_line_height {
+            Some(lh) => TextStyle { line_height: lh, ..self.body },
+            None => self.body,
+        }
+    }
+
     /// Resolved diagram palette, font, and layout limits (for runtime diagram renderers).
     #[inline]
     pub fn diagram_paint(&self) -> &DiagramPaint {
@@ -420,6 +462,8 @@ impl MarkdownStyle {
     }
 }
 
+#[cfg(test)]
+mod css_parity_tests;
 #[cfg(test)]
 mod list_marker_tests;
 #[cfg(test)]

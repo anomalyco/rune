@@ -129,7 +129,7 @@ impl Renderer<'_> {
             .size(t.size, t.size)
             .ml(ml)
             .mr(mr)
-            .mt(t.top.unwrap_or(((self.s.body.line_height - t.size) * 0.5).max(0.0)))
+            .mt(t.top.unwrap_or(((self.s.list_body().line_height - t.size) * 0.5).max(0.0)))
             .center()
             .radius(t.radius)
             .fill(fill)
@@ -186,13 +186,14 @@ impl Renderer<'_> {
 
     fn list_marker(&self, start: Option<u64>, k: usize, indent: f32, space: &mut Option<f32>) -> El {
         let s = &self.s;
+        let body = s.list_body();
         if start.is_none() && s.list_outside {
-            el().w(indent).h(s.body.line_px()).child(el().outside_list_disc(s.body).fill(s.muted))
+            el().w(indent).h(body.line_px()).child(el().outside_list_disc(body).fill(s.muted))
         } else {
             let words = start.map_or_else(|| "•".into(), |num| format!("{}.", num.saturating_add(k as u64)));
             // CSS Lists Level 3 / Blink UA stylesheet sets `::marker { font-variant-numeric: tabular-nums; }`
             // so `1.` aligns with `2.` and `3.`.
-            let font = if start.is_some() { TextStyle { features: table::with_tnum(s.body.features), ..s.body } } else { s.body };
+            let font = if start.is_some() { TextStyle { features: table::with_tnum(body.features), ..body } } else { body };
             let marker = text(words).font(font).color(s.muted).exact_lines().w(indent);
             if s.list_outside {
                 let sp = *space.get_or_insert_with(|| s.list_marker_space());
@@ -228,18 +229,29 @@ impl Renderer<'_> {
             _ => None,
         };
         match b {
-            Block::Para(inl) => self.para(InlineBlockKind::Paragraph, inl, inl_map, s.body, self.flow.get().ink.unwrap_or(s.text), self.para_justify(open_tail, block_key, inl_map, &inl.text)),
-            Block::Heading(l, inl) => self
-                .para(
-                    InlineBlockKind::Heading(*l),
-                    inl,
-                    inl_map,
-                    s.headings[(*l as usize).clamp(1, 6) - 1],
-                    s.heading_color.unwrap_or(if *l >= 4 { s.muted } else { s.text }),
-                    super::inline::ParaJustify::Ragged,
-                )
-                .role("heading")
-                .level(u32::from(l.saturating_add(self.heading_level_offset).min(6))),
+            Block::Para(inl) => {
+                let flow = self.flow.get();
+                let font = if flow.lists > 0 { s.list_body() } else { s.body };
+                self.para(InlineBlockKind::Paragraph, inl, inl_map, font, flow.ink.unwrap_or(s.text), self.para_justify(open_tail, block_key, inl_map, &inl.text))
+            }
+            Block::Heading(l, inl) => {
+                let idx = (*l as usize).clamp(1, 6) - 1;
+                let mut h = self
+                    .para(
+                        InlineBlockKind::Heading(*l),
+                        inl,
+                        inl_map,
+                        s.headings[idx],
+                        s.heading_ink(*l),
+                        super::inline::ParaJustify::Ragged,
+                    )
+                    .role("heading")
+                    .level(u32::from(l.saturating_add(self.heading_level_offset).min(6)));
+                if let Some((color, pad)) = s.heading_rule[idx] {
+                    h = h.pb(pad).border_sides([0.0, 0.0, 1.0, 0.0], color).border_layout();
+                }
+                h
+            }
             Block::Code(code) => {
                 let n = self.next_source.get();
                 self.next_source.set(n + 1);

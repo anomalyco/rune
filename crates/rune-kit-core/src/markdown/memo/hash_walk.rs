@@ -487,6 +487,7 @@ impl Renderer<'_> {
         (1u8, pb.digest, n, sampled, row_len, head_font, body_font).hash(&mut h);
         (
             inline_code_key,
+            self.s.linked_code_chip.is_some(),
             epoch,
             self.link_pill.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_pill)),
             cap.to_bits(),
@@ -512,6 +513,7 @@ impl Renderer<'_> {
             n,
             fkey,
             inline_code_key,
+            self.s.linked_code_chip.is_some(),
             epoch,
             cells.len().min(n),
             self.link_pill.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_pill)),
