@@ -173,6 +173,7 @@ fn try_evict_info(ctx: &EvictCtx<'_>, p: &Paragraph, (ps, pe, qy): (usize, usize
         }
         if p.flow() == Flow::Ltr && words.len() >= GROUP_MIN_BYTES
             && let Some(fw) = ctx.fixed_wrap
+            && !fw.wrap_anywhere
             && let Some(plan) = ctx.group_plan
             && let Some(ews) = wrap_stage.filter(|e| e.stage.can_stage_groups())
             && old_wc.is_none_or(|(wc, s)| wc.lookup_hit(s, ps, pe - ps, fw.max_width).is_none())

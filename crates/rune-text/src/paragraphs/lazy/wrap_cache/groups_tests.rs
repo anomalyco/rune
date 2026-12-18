@@ -128,7 +128,7 @@ fn break_groups_match_full_uncached_layout_0_ulp_across_styles_scales_and_edge_t
     ];
     let widths = [24.0_f32, 48.0, 72.0, 96.0, 128.0, 180.0, 240.0, 320.0, 387.0, 512.0, 760.0];
 
-    // Non-dyadic proportional scale (1.333) and wrap_anywhere must fail closed to None.
+    // Non-dyadic proportional scale (1.333) fails closed; proportional wrap_anywhere is eligible (#9674).
     let inter14 = TextStyle::new(14.0, 400.0).lh(20.0);
     let a_1333 = ts.ascii_line_with(inter14, 1.333, false, &[]).expect("inter 1.333");
     let fw_1333 = FixedWrapCfg::from_ascii(&a_1333, inter14.family, 1.333, Some(300.0), tab, false).unwrap();
@@ -136,7 +136,7 @@ fn break_groups_match_full_uncached_layout_0_ulp_across_styles_scales_and_edge_t
 
     let a_wa = ts.ascii_line_with(inter14, 1.0, true, &[]).expect("inter wa");
     let fw_wa = FixedWrapCfg::from_ascii(&a_wa, inter14.family, 1.0, Some(300.0), tab, true).unwrap();
-    assert!(BreakGroupPlan::from_ascii_cfg(&a_wa, fw_wa).is_none(), "wrap_anywhere must fail closed");
+    assert!(matches!(BreakGroupPlan::from_ascii_cfg(&a_wa, fw_wa), Some(BreakGroupPlan::Proportional { wrap_anywhere: true, .. })), "proportional wrap_anywhere must enable break groups");
 
     let configs: &[(&str, TextStyle, bool, &[f32])] = &[
         ("inter14", inter14, false, &[1.0, 1.25, 1.5, 1.75, 2.0]),
