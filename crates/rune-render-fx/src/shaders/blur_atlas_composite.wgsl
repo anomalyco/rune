@@ -36,7 +36,23 @@ struct Out {
 @vertex
 fn vs_blur_atlas_composite(i: In) -> Out {
     let corner = vec2<f32>(f32(i.vi & 1u), f32(i.vi >> 1u));
-    let screen = i.rect.xy + corner * i.rect.zw;
+    var lo = i.rect.xy;
+    var hi = lo + i.rect.zw;
+    // Clip the axis-aligned quad against `i.clip` (±1 px AA apron, `grow = 0.0`); `fs` derives coords from `i.pos.xy`.
+    let clip_finite = all((bitcast<vec4<u32>>(i.clip) & vec4<u32>(0x7F800000u)) < vec4<u32>(0x71000000u));
+    let quad_finite = all((bitcast<vec4<u32>>(vec4<f32>(lo, hi)) & vec4<u32>(0x7F800000u)) < vec4<u32>(0x7F800000u));
+    if (clip_finite && quad_finite) {
+        if (i.clip.z <= i.clip.x || i.clip.w <= i.clip.y) {
+            hi = lo;
+        } else {
+            lo = max(lo, i.clip.xy - vec2<f32>(1.0));
+            hi = min(hi, i.clip.zw + vec2<f32>(1.0));
+            if (hi.x <= lo.x || hi.y <= lo.y) {
+                hi = lo;
+            }
+        }
+    }
+    let screen = select(lo, hi, corner > vec2<f32>(0.5));
     let size_px = select(g.viewport, projection.zw, projection.z > 0.0);
     let local = screen - projection.xy;
     var o: Out;
@@ -102,6 +118,10 @@ fn fs_blur_atlas_composite(i: Out) -> @location(0) vec4<f32> {
     let screen = i.pos.xy + projection.xy;
     let p = screen - i.rect.xy;
     if (any(p < vec2<f32>(0.0)) || any(p >= i.rect.zw)) {
+        discard;
+    }
+    let mask = i.fill.a * clip_alpha_stops(screen, i.clip, i.fade, g.flags.zw) * blur_atlas_hole_alpha(screen, i.radii);
+    if (mask <= 0.0) {
         discard;
     }
     let lo = i.uv.xy;
@@ -203,5 +223,5 @@ fn fs_blur_atlas_composite(i: Out) -> @location(0) vec4<f32> {
             color = sample_atlas_tile(center, lo, size, inv_dim, false);
         }
     }
-    return color * i.fill.a * clip_alpha_stops(screen, i.clip, i.fade, g.flags.zw) * blur_atlas_hole_alpha(screen, i.radii);
+    return color * mask;
 }
