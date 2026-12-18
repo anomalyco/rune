@@ -829,3 +829,118 @@ fn virtualized_tree_begin_edit_reveals_offscreen_row_and_escape_cancels_when_unf
     assert_eq!(rt.state.cancels, ["r110"]);
     assert!(rt.state.renames.is_empty());
 }
+
+#[test]
+fn unrelated_sibling_update_skips_full_key_scan_while_reconciling_order_and_replacement() {
+    use std::cell::Cell;
+
+    const COUNT: usize = 240;
+
+    thread_local! {
+        static GET_CALLS: Cell<usize> = const { Cell::new(0) };
+        static TOP_SELECTED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    struct App {
+        counter: usize,
+        files: TreeModel<String>,
+    }
+
+    fn make_model(prefix: &str, label_prefix: &str) -> TreeModel<String> {
+        let mut files = TreeModel::new().key("files");
+        for i in 0..COUNT {
+            files.insert(None, format!("{prefix}{i:04}"), format!("{label_prefix} {i:04}"));
+        }
+        files
+    }
+
+    fn app_view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        col()
+            .size(260.0, 144.0)
+            .child(rune::text(format!("count {}", s.counter)).h(24.0))
+            .child(
+                Tree::new(
+                    |a: &App| {
+                        GET_CALLS.with(|c| c.set(c.get() + 1));
+                        &a.files
+                    },
+                    |a: &mut App| &mut a.files,
+                    owned_label,
+                )
+                .row_el(|_: &App, _: &String, r: &TreeRow<'_>, e: El| {
+                    if r.id == "r0239" {
+                        TOP_SELECTED.with(|c| c.set(r.selected));
+                    }
+                    e
+                })
+                .name("Files")
+                .build(s, &k)
+                .h(120.0),
+            )
+    }
+
+    let live_row = |rt: &Runtime<App>, id: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.role == "treeitem" && e.key.as_deref() == Some(id))
+    };
+
+    let mut rt = Runtime::new(
+        App { counter: 0, files: make_model("r", "Row") },
+        app_view,
+        (260.0, 144.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    let mounted = rt
+        .elements()
+        .into_iter()
+        .filter(|e| !e.exiting && e.role == "treeitem")
+        .count();
+    assert!(mounted > 0 && mounted < COUNT / 2, "expected virtualized window, got {mounted}");
+    assert!(live_row(&rt, "r0000").is_some());
+    assert!(live_row(&rt, "r0239").is_none());
+
+    // Unrelated sibling update must stay O(mounted) instead of rescanning all row keys.
+    GET_CALLS.with(|c| c.set(0));
+    rt.update(|s, _| s.counter += 1);
+    rt.frame(1.0 / 60.0);
+    let sibling_gets = GET_CALLS.with(Cell::get);
+    assert!(
+        sibling_gets <= mounted * 3 + 16 && sibling_gets < COUNT,
+        "expected O(mounted) getter calls (mounted={mounted}), got {sibling_gets} for {COUNT} rows",
+    );
+
+    // Equal-count reorder still reconciles mounted keys and bounds.
+    rt.update(|s, _| s.files.sort_by(|a, b| b.cmp(a)));
+    rt.frame(1.0 / 60.0);
+    let first = live_row(&rt, "r0239").expect("reordered first row must mount");
+    let second = live_row(&rt, "r0238").expect("reordered second row must mount");
+    assert!(first.target[1] < second.target[1]);
+    assert!(live_row(&rt, "r0000").is_none(), "reordered last row must unmount");
+
+    // Selection and label updates still reach mounted row builders without rescanning all keys.
+    TOP_SELECTED.with(|c| c.set(false));
+    GET_CALLS.with(|c| c.set(0));
+    rt.update(|s, _| {
+        *s.files.get_mut("r0239").unwrap() = "Renamed".into();
+        s.files.select("r0239");
+    });
+    rt.frame(1.0 / 60.0);
+    let edit_gets = GET_CALLS.with(Cell::get);
+    assert!(
+        edit_gets <= mounted * 3 + 16 && edit_gets < COUNT,
+        "expected O(mounted) getter calls on relabel/select (mounted={mounted}), got {edit_gets}",
+    );
+    assert_eq!(live_row(&rt, "r0239").and_then(|e| e.label).as_deref(), Some("Renamed"));
+    assert!(TOP_SELECTED.with(Cell::get), "selected flag must reach mounted row builder");
+
+    // Equal-count replacement with a fresh TreeModel under the same key reconciles mounted rows.
+    rt.update(|s, _| s.files = make_model("n", "New"));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(live_row(&rt, "n0000").and_then(|e| e.label).as_deref(), Some("New 0000"));
+    assert!(live_row(&rt, "r0239").is_none(), "replaced model rows must unmount");
+}

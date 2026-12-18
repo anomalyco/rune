@@ -324,3 +324,70 @@ fn navigation_stack_overflowing_deadline_settles_without_wedging() {
     assert!(nav.poll(0.0));
     assert!(nav.phase().is_idle());
 }
+
+#[test]
+fn update_swipe_ignores_non_monotonic_timestamps() {
+    let mut nav = NavigationStackState::new(Route::Home);
+    drop(nav.push_at(Route::List, 0.0));
+    assert!(nav.settle());
+    drop(nav.begin_swipe(400.0, 1.0));
+    drop(nav.update_swipe(20.0, 400.0, 1.02));
+    let v_before = match nav.phase() {
+        &NavigationPhase::Swiping { velocity, last_time, last_move_time, .. } => {
+            assert_eq!(last_time, 1.02);
+            assert_eq!(last_move_time, 1.02);
+            velocity
+        }
+        other => panic!("expected swiping, got {other:?}"),
+    };
+    assert!((v_before - 1000.0).abs() < 1e-2);
+
+    drop(nav.update_swipe(35.0, 400.0, 0.5));
+    drop(nav.update_swipe(40.0, 400.0, f64::NAN));
+    match nav.phase() {
+        &NavigationPhase::Swiping { velocity, last_time, last_move_time, offset, progress, .. } => {
+            assert_eq!(last_time, 1.02);
+            assert_eq!(last_move_time, 1.02);
+            assert_eq!(velocity, v_before);
+            assert_eq!(offset, 20.0);
+            assert!((progress - 0.05).abs() < 1e-6);
+        }
+        other => panic!("expected swiping, got {other:?}"),
+    }
+}
+
+#[test]
+fn update_swipe_backward_timestamp_does_not_spike_velocity_on_next_sample() {
+    let mut nav = NavigationStackState::new(Route::Home);
+    drop(nav.push_at(Route::List, 0.0));
+    assert!(nav.settle());
+
+    // Slow drag: 0 -> 40 pt over 1.0 s = 40 pt/s (10% progress, well below commit thresholds).
+    drop(nav.begin_swipe(400.0, 1.0));
+    drop(nav.update_swipe(40.0, 400.0, 2.0));
+    assert!((nav.swipe_velocity() - 40.0).abs() < 1e-2);
+
+    // Out-of-order backward and NaN samples must not rewind prev_offset to 0.0.
+    drop(nav.update_swipe(0.0, 400.0, 0.5));
+    drop(nav.update_swipe(0.0, 400.0, f64::NAN));
+    assert_eq!(nav.swipe_offset(), 40.0);
+    assert!((nav.swipe_velocity() - 40.0).abs() < 1e-2);
+
+    // Next valid forward sample: 40 -> 41 pt over 0.02 s = 50 pt/s; EMA = 40*0.35 + 50*0.65 = 46.5.
+    drop(nav.update_swipe(41.0, 400.0, 2.02));
+    assert_eq!(nav.swipe_offset(), 41.0);
+    assert!(
+        (nav.swipe_velocity() - 46.5).abs() < 1e-1,
+        "expected ~46.5 pt/s without spike, got {}",
+        nav.swipe_velocity(),
+    );
+    drop(nav.end_swipe(None, false, 2.02));
+    assert_eq!(nav.depth(), 2, "backward timestamp must not cause a false velocity commit");
+
+    // NaN timestamp right at t = 0.0 (matching last_time) also leaves offset/baseline untouched.
+    assert!(nav.settle());
+    drop(nav.begin_swipe(400.0, 0.0));
+    drop(nav.update_swipe(120.0, 400.0, f64::NAN));
+    assert_eq!(nav.swipe_offset(), 0.0);
+    assert_eq!(nav.swipe_velocity(), 0.0);
+}

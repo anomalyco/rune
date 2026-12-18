@@ -797,8 +797,8 @@ pub use rune_core::{
     DiagnosticSubsystem, HourCycle, MAX_DIAGNOSTIC_MESSAGE_BYTES, NetworkKind, NetworkStatus,
     Selector, SelectorInvalidator, Weekday, back_gesture, blend_mode, clear_diagnostic_hook, color,
     color_matrix, diagnostic, dirs, env, gradient, growth, hour_cycle, latest, locale, machine,
-    marks, network, on_diagnostic, prefs, selector, sync, tap_diagnostics, task, theme, time, tok,
-    tracked,
+    marks, network, on_diagnostic, prefs, process, selector, sync, tap_diagnostics, task, theme,
+    time, tok, tracked,
 };
 #[cfg(feature = "full-runtime")]
 pub use rune_shape as shape;

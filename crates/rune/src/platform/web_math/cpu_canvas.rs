@@ -7,10 +7,25 @@ use crate::window::WebStart;
 
 use super::draw_mode::{CpuReason, WebDrawMode};
 
+mod swizzle;
+
+pub(crate) use swizzle::swizzle_bgra_strip_to_rgba;
+
 /// Maximum height (in device pixels) of the reusable JS-heap `ImageData` strip held by
-/// `CpuCanvas`. At `1290 px` width (3x phone viewport), `1290 * 256 * 4 = 1.26 MiB` instead of
-/// `13.76 MiB` for a full `1290 x 2796` viewport `ImageData`.
+/// `CpuCanvas` on mobile/tablet (and unknown) hosts. At `1290 px` width (3x phone viewport),
+/// `1290 * 256 * 4 = 1.26 MiB` instead of `13.76 MiB` for a full `1290 x 2796` viewport
+/// `ImageData`.
 pub(crate) const CPU_IMAGE_STRIP_MAX_ROWS: u32 = 256;
+
+/// Maximum height (in device pixels) of the reusable JS-heap `ImageData` strip on desktop hosts,
+/// still bounded by [`CPU_IMAGE_STRIP_MAX_BYTES`] so wide viewports never exceed 4 MiB while
+/// cutting `putImageData` calls (e.g. `485` rows / 3 strips instead of 6 at `2160 x 1290`).
+pub(crate) const CPU_IMAGE_STRIP_DESKTOP_MAX_ROWS: u32 = 512;
+
+/// Maximum byte size of a single reusable `CpuCanvas` RGBA strip (`ImageData` and Wasm
+/// `rgba_strip` each stay `<= 4 MiB` when `canvas_w * 4 <= 4 MiB`), preserving bounded mobile and
+/// high-resolution memory usage.
+pub(crate) const CPU_IMAGE_STRIP_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 /// Maximum device-pixel ratio used for a temporary `CpuReason::PendingGpu` boot canvas backing
 /// buffer. High-DPR displays (such as `2x`/`3x` phones, tablets, or Retina screens) keep CSS
@@ -251,12 +266,39 @@ pub(crate) fn cpu_needs_backing_resize(
     cpu_size != target_size
 }
 
-/// Reusable strip `ImageData` height for a canvas of height `canvas_h`: `min(canvas_h, 256)`.
-pub(crate) const fn cpu_strip_height(canvas_h: u32) -> u32 {
-    if canvas_h < CPU_IMAGE_STRIP_MAX_ROWS {
+/// Maximum strip height (in rows) for a canvas of width `canvas_w`, bounded by
+/// [`CPU_IMAGE_STRIP_MAX_ROWS`] (`256`) when `is_mobile` is `true` or
+/// [`CPU_IMAGE_STRIP_DESKTOP_MAX_ROWS`] (`512`) on desktop, and by
+/// [`CPU_IMAGE_STRIP_MAX_BYTES`] (always at least `1` row so an ultra-wide canvas still makes
+/// forward progress).
+pub(crate) const fn strip_max_rows(canvas_w: u32, is_mobile: bool) -> u32 {
+    let cap = if is_mobile {
+        CPU_IMAGE_STRIP_MAX_ROWS
+    } else {
+        CPU_IMAGE_STRIP_DESKTOP_MAX_ROWS
+    };
+    let row_bytes = (canvas_w as u64) * 4;
+    if row_bytes == 0 {
+        return cap;
+    }
+    let by_bytes = (CPU_IMAGE_STRIP_MAX_BYTES as u64) / row_bytes;
+    if by_bytes <= 1 {
+        1
+    } else if by_bytes >= cap as u64 {
+        cap
+    } else {
+        by_bytes as u32
+    }
+}
+
+/// Reusable strip `ImageData` height for a `canvas_w x canvas_h` canvas:
+/// `min(canvas_h, strip_max_rows(canvas_w, is_mobile))`.
+pub(crate) const fn cpu_strip_height(canvas_w: u32, canvas_h: u32, is_mobile: bool) -> u32 {
+    let max_rows = strip_max_rows(canvas_w, is_mobile);
+    if canvas_h < max_rows {
         canvas_h
     } else {
-        CPU_IMAGE_STRIP_MAX_ROWS
+        max_rows
     }
 }
 
@@ -516,166 +558,6 @@ pub(crate) fn dirty_rect_strip_slices(
         row_bytes: (canvas_w as usize) * 4,
         max_strip_rows,
     }
-}
-
-fn swizzle_opaque_row(src: &[u8], dst: &mut [u8]) {
-    debug_assert_eq!(src.len(), dst.len());
-    debug_assert_eq!(src.len() % 4, 0);
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    let (src, dst) = {
-        use core::arch::wasm32::{u8x16, u8x16_swizzle, v128, v128_load, v128_store};
-        let mask = u8x16(2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
-        let simd_bytes = src.len() & !15;
-        let (s_head, s_tail) = src.split_at(simd_bytes);
-        let (d_head, d_tail) = dst.split_at_mut(simd_bytes);
-        for (sc, dc) in s_head.chunks_exact(16).zip(d_head.chunks_exact_mut(16)) {
-            #[allow(unsafe_code)]
-            // SAFETY: `chunks_exact(16)` and `chunks_exact_mut(16)` guarantee 16 readable/writable
-            // bytes; `v128_load`/`v128_store` perform unaligned loads/stores on wasm32.
-            unsafe {
-                let v = v128_load(sc.as_ptr().cast::<v128>());
-                v128_store(dc.as_mut_ptr().cast::<v128>(), u8x16_swizzle(v, mask));
-            }
-        }
-        (s_tail, d_tail)
-    };
-    let swar_bytes = src.len() & !7;
-    let (s_head, s_tail) = src.split_at(swar_bytes);
-    let (d_head, d_tail) = dst.split_at_mut(swar_bytes);
-    for (sc, dc) in s_head.chunks_exact(8).zip(d_head.chunks_exact_mut(8)) {
-        let w = u64::from_le_bytes([sc[0], sc[1], sc[2], sc[3], sc[4], sc[5], sc[6], sc[7]]);
-        let swapped = (w & 0xff00_ff00_ff00_ff00)
-            | ((w >> 16) & 0x0000_00ff_0000_00ff)
-            | ((w & 0x0000_00ff_0000_00ff) << 16);
-        dc.copy_from_slice(&swapped.to_le_bytes());
-    }
-    for (sc, dc) in s_tail.chunks_exact(4).zip(d_tail.chunks_exact_mut(4)) {
-        dc[0] = sc[2];
-        dc[1] = sc[1];
-        dc[2] = sc[0];
-        dc[3] = sc[3];
-    }
-}
-
-#[inline]
-fn swizzle_premul_pixel(sc: &[u8], dc: &mut [u8]) {
-    let a = sc[3];
-    if a == 255 {
-        dc[0] = sc[2];
-        dc[1] = sc[1];
-        dc[2] = sc[0];
-        dc[3] = 255;
-    } else if a == 0 {
-        dc[0] = 0;
-        dc[1] = 0;
-        dc[2] = 0;
-        dc[3] = 0;
-    } else {
-        let a32 = u32::from(a);
-        let half = a32 >> 1;
-        dc[0] = ((u32::from(sc[2]) * 255 + half) / a32).min(255) as u8;
-        dc[1] = ((u32::from(sc[1]) * 255 + half) / a32).min(255) as u8;
-        dc[2] = ((u32::from(sc[0]) * 255 + half) / a32).min(255) as u8;
-        dc[3] = a;
-    }
-}
-
-fn swizzle_transparent_row(src: &[u8], dst: &mut [u8]) {
-    debug_assert_eq!(src.len(), dst.len());
-    debug_assert_eq!(src.len() % 4, 0);
-    let swar_bytes = src.len() & !7;
-    let (s_head, s_tail) = src.split_at(swar_bytes);
-    let (d_head, d_tail) = dst.split_at_mut(swar_bytes);
-    for (sc, dc) in s_head.chunks_exact(8).zip(d_head.chunks_exact_mut(8)) {
-        let w = u64::from_le_bytes([sc[0], sc[1], sc[2], sc[3], sc[4], sc[5], sc[6], sc[7]]);
-        let alphas = w & 0xff00_0000_ff00_0000;
-        if alphas == 0xff00_0000_ff00_0000 {
-            let swapped = (w & 0xff00_ff00_ff00_ff00)
-                | ((w >> 16) & 0x0000_00ff_0000_00ff)
-                | ((w & 0x0000_00ff_0000_00ff) << 16);
-            dc.copy_from_slice(&swapped.to_le_bytes());
-        } else if alphas == 0 {
-            dc.fill(0);
-        } else {
-            swizzle_premul_pixel(&sc[0..4], &mut dc[0..4]);
-            swizzle_premul_pixel(&sc[4..8], &mut dc[4..8]);
-        }
-    }
-    for (sc, dc) in s_tail.chunks_exact(4).zip(d_tail.chunks_exact_mut(4)) {
-        swizzle_premul_pixel(sc, dc);
-    }
-}
-
-/// Swizzles dirty strip `[x0, x0 + rw) x [0, rh)` from row-aligned BGRA bytes (`bgra_rows`,
-/// covering `rh` rows at `canvas_w` pixels per row) into tightly packed RGBA bytes in `out_rgba`
-/// (`rw * rh * 4` bytes).
-///
-/// When `transparent` is `true`, unpremultiplies translucent pixels (`0 < a < 255`) from
-/// `CpuPainter`'s premultiplied sRGB BGRA into HTML Canvas 2D `ImageData`'s straight sRGB RGBA.
-/// Returns `false` (leaving `out_rgba` empty) when bounds or slice lengths are invalid.
-pub(crate) fn swizzle_bgra_strip_to_rgba(
-    bgra_rows: &[u8],
-    canvas_w: u32,
-    x0: u32,
-    rw: u32,
-    rh: u32,
-    transparent: bool,
-    out_rgba: &mut Vec<u8>,
-) -> bool {
-    let Some(x1) = x0.checked_add(rw) else {
-        out_rgba.clear();
-        return false;
-    };
-    if canvas_w == 0 || rw == 0 || rh == 0 || x1 > canvas_w {
-        out_rgba.clear();
-        return false;
-    }
-    let Some(src_row_bytes) = (canvas_w as usize).checked_mul(4) else {
-        out_rgba.clear();
-        return false;
-    };
-    let Some(need_src) = (rh as usize).checked_mul(src_row_bytes) else {
-        out_rgba.clear();
-        return false;
-    };
-    let Some(dst_row_bytes) = (rw as usize).checked_mul(4) else {
-        out_rgba.clear();
-        return false;
-    };
-    let Some(out_len) = (rh as usize).checked_mul(dst_row_bytes) else {
-        out_rgba.clear();
-        return false;
-    };
-    if bgra_rows.len() < need_src {
-        out_rgba.clear();
-        return false;
-    }
-    out_rgba.resize(out_len, 0);
-    if x0 == 0 && rw == canvas_w {
-        if transparent {
-            swizzle_transparent_row(&bgra_rows[..out_len], &mut out_rgba[..out_len]);
-        } else {
-            swizzle_opaque_row(&bgra_rows[..out_len], &mut out_rgba[..out_len]);
-        }
-    } else {
-        let x0_bytes = (x0 as usize) * 4;
-        for row in 0..rh as usize {
-            let s0 = row * src_row_bytes + x0_bytes;
-            let d0 = row * dst_row_bytes;
-            if transparent {
-                swizzle_transparent_row(
-                    &bgra_rows[s0..s0 + dst_row_bytes],
-                    &mut out_rgba[d0..d0 + dst_row_bytes],
-                );
-            } else {
-                swizzle_opaque_row(
-                    &bgra_rows[s0..s0 + dst_row_bytes],
-                    &mut out_rgba[d0..d0 + dst_row_bytes],
-                );
-            }
-        }
-    }
-    true
 }
 
 /// How the web CPU 2D canvas responds when an exact `CpuPainter::paint` fails with `NeedsGpu`.

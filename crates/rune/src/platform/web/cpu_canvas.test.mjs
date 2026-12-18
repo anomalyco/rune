@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { putRgbaStrip } from './cpu_canvas.js';
+import { isMobileHost, putRgbaStrip } from './cpu_canvas.js';
 
 function makeImageData(width, height, fill = 0) {
     const data = new Uint8ClampedArray(width * height * 4);
@@ -263,4 +263,79 @@ test('putRgbaStrip ignores hidden/released ImageData and uploads cleanly into a 
     const lastRowInStrip = w * 4;
     const lastRowInSrc = 9 * w * 4;
     assert.deepEqual([...reallocated.data.slice(lastRowInStrip, lastRowInStrip + 4)], [...rgba.slice(lastRowInSrc, lastRowInSrc + 4)]);
+});
+
+test('putRgbaStrip copies directly into Uint8ClampedArray without reading data.buffer or dropping byteOffset', () => {
+    const w = 4;
+    const h = 3;
+    const backing = new ArrayBuffer(w * h * 4 + 12);
+    const sentinel = new Uint8Array(backing);
+    sentinel.fill(0xee);
+    const data = new Uint8ClampedArray(backing, 8, w * h * 4);
+    data.fill(0x11);
+    Object.defineProperty(data, 'buffer', {
+        get() {
+            throw new Error('putRgbaStrip should not wrap or materialize data.buffer');
+        },
+    });
+    const image = { width: w, height: h, data };
+    const ctx = makeCtx();
+
+    // Full-width write.
+    const full = new Uint8Array(w * 2 * 4);
+    for (let i = 0; i < full.length; i++) full[i] = i;
+    assert.equal(putRgbaStrip(ctx, image, full, 0, 0, w, 2), true);
+    assert.deepEqual([...data.slice(0, full.length)], [...full]);
+
+    // Sub-width write on row 0 at x0 = 1, rw = 2.
+    const sub = new Uint8Array([9, 8, 7, 6, 5, 4, 3, 2]);
+    assert.equal(putRgbaStrip(ctx, image, sub, 1, 5, 2, 1), true);
+    assert.deepEqual([...data.slice(4, 12)], [...sub]);
+
+    // Guard bytes outside the offset slice stay untouched.
+    assert.deepEqual([...sentinel.slice(0, 8)], Array(8).fill(0xee));
+    assert.deepEqual([...sentinel.slice(8 + w * h * 4)], Array(4).fill(0xee));
+});
+
+test('isMobileHost defaults conservative on mobile, tablet, iPadOS desktop mode, and unknown hosts', () => {
+    const mobileCases = [
+        null,
+        {},
+        false,
+        { platform: '', userAgent: '' },
+        { userAgentData: { mobile: true, platform: 'Android' } },
+        { userAgentData: { mobile: true, platform: 'Windows' } },
+        { userAgentData: { mobile: false, platform: 'Android' } },
+        { userAgentData: { mobile: false, platform: 'iOS' } },
+        { platform: 'iPhone', userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)' },
+        { platform: 'iPad', userAgent: 'Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X)' },
+        { platform: 'MacIntel', maxTouchPoints: 5, userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)' },
+        { platform: 'Linux armv8l', userAgent: 'Mozilla/5.0 (Android 15; Mobile; rv:162.0) Gecko/162.0 Firefox/162.0' },
+        { platform: 'Linux aarch64', userAgent: 'Mozilla/5.0 (Android 15; Tablet; rv:162.0) Gecko/162.0 Firefox/162.0' },
+    ];
+    for (const nav of mobileCases) {
+        assert.equal(isMobileHost(nav), true, `expected mobile: ${JSON.stringify(nav)}`);
+    }
+    const desktopCases = [
+        { userAgentData: { mobile: false, platform: 'Windows' }, maxTouchPoints: 10 },
+        { userAgentData: { mobile: false, platform: 'macOS' } },
+        { userAgentData: { mobile: false, platform: 'Linux' } },
+        { userAgentData: { mobile: false, platform: 'Chrome OS' } },
+        { userAgentData: { mobile: false, platform: 'Unknown' }, platform: 'Win32' },
+        { platform: 'Win32', userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:162.0) Gecko/20100101 Firefox/162.0' },
+        { platform: 'MacIntel', maxTouchPoints: 0, userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)' },
+        { platform: 'Linux x86_64', userAgent: 'Mozilla/5.0 (X11; Linux x86_64; rv:162.0) Gecko/20100101 Firefox/162.0' },
+    ];
+    for (const nav of desktopCases) {
+        assert.equal(isMobileHost(nav), false, `expected desktop: ${JSON.stringify(nav)}`);
+    }
+    // Missing globalThis.navigator defaults to mobile (conservative 256-row cap).
+    const desc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    Object.defineProperty(globalThis, 'navigator', { value: undefined, configurable: true });
+    try {
+        assert.equal(isMobileHost(), true);
+    } finally {
+        if (desc) Object.defineProperty(globalThis, 'navigator', desc);
+        else delete globalThis.navigator;
+    }
 });

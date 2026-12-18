@@ -23,8 +23,11 @@ use super::lease::{
     LEASE_REPORT_CAP, LeaseAcquireResult, LeaseDrainBatch, LeaseGateInputs, LeaseRecord,
     PoseLeaseCore, apply_lease_drain_records, available_lease_permits, can_grant_lease,
 };
-use crate::frame::encoded::FrameReports;
+use crate::frame::encoded::{FrameCacheCounts, FrameEncoded, FrameReports};
 use crate::frame::presented::{FramePresentReports, PresentSource};
+use crate::frame::stage::{
+    FrameExecPath, FramePacingCode, ObservationRegistration, ObservationSlot,
+};
 use crate::present::{
     ArmedPoseLayer, CompositingMode, DeviceGeneration, FrameId, FrameStatus, FrameTiming,
     HitEntry, HitOutcome, HitQuery, HitTimestampTrust, LayerContentKey,
@@ -784,4 +787,201 @@ fn interleaved_late_registered_drawable_completion_is_not_lost() {
         *events.borrow(),
         vec![("encoded", 0), ("presented", 0), ("encoded", 1), ("presented", 1)]
     );
+}
+
+fn push_worker_frame(
+    lease: &PoseLeaseCore<()>,
+    id: u64,
+    tx: f32,
+    now: impl Fn() -> Instant,
+    drawable_seq: Option<u64>,
+) {
+    let frame = make_frame(id, id as f64 * 0.016, tx, true);
+    let _ = lease.on_frame(
+        &frame,
+        now,
+        |()| match drawable_seq {
+            Some(seq) => LeaseAcquireResult::Ready(((), Some(seq))),
+            None => LeaseAcquireResult::Timeout,
+        },
+        |(), &(), _| true,
+        |(), ()| {},
+    );
+}
+
+#[test]
+fn drain_does_not_attribute_or_drop_pending_ui_input() {
+    let base = crate::time::now();
+    let ms = |n| base + Duration::from_millis(n);
+
+    for (worker_ms, drawable_seq) in [(16u64, Some(11)), (22, Some(11)), (16, None)] {
+        let lease = new_lease(LEASE_REPORT_CAP);
+        let seen: Rc<RefCell<Vec<(u64, Option<Duration>)>>> = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&seen);
+        let mut reports = FrameReports::with_presented_seq(
+            Some(Box::new(move |f| {
+                sink.borrow_mut().push((f.seq(), f.input_to_frame()));
+            })),
+            true,
+            Some("main"),
+        );
+        let mut presented = FramePresentReports::new(None, Some("main"));
+
+        push_worker_frame(&lease, 2, 12.0, || ms(worker_ms), drawable_seq);
+        reports.note_input_dispatch(ms(20));
+
+        let mut batch = LeaseDrainBatch::default();
+        lease.drain_into(&mut batch);
+        apply_lease_drain_records(&mut batch, &mut reports, &mut presented, None);
+
+        reports.latch_input();
+        let _ = reports.drawn(Some(ms(24)), None, ms(22), 0.5);
+
+        assert_eq!(
+            *seen.borrow(),
+            vec![(0, None), (1, Some(Duration::from_millis(4)))],
+            "worker_ms={worker_ms}, drawable_seq={drawable_seq:?}",
+        );
+        assert_eq!(presented.max_pending_drawable_seq(), drawable_seq);
+    }
+
+    // Without a hook, sequence tracking still advances and registers drawn drawables.
+    let lease = new_lease(LEASE_REPORT_CAP);
+    let mut reports = FrameReports::with_presented_seq(None, true, Some("main"));
+    let mut presented = FramePresentReports::new(None, Some("main"));
+    push_worker_frame(&lease, 2, 12.0, || ms(16), Some(11));
+    push_worker_frame(&lease, 3, 24.0, || ms(22), None);
+    let mut batch = LeaseDrainBatch::default();
+    lease.drain_into(&mut batch);
+    apply_lease_drain_records(&mut batch, &mut reports, &mut presented, None);
+    assert_eq!(reports.next_seq(), Some(2));
+    assert_eq!(presented.max_pending_drawable_seq(), Some(11));
+}
+
+#[test]
+fn mixed_drain_preserves_latched_input_post_latch_arrival_and_pending_metadata() {
+    let base = crate::time::now();
+    let ms = |n| base + Duration::from_millis(n);
+    let lease = new_lease(LEASE_REPORT_CAP);
+    let source = Arc::new(FakePresentSource::default());
+    let frames: Rc<RefCell<Vec<FrameEncoded>>> = Rc::new(RefCell::new(Vec::new()));
+    let frame_sink = Rc::clone(&frames);
+    let obs_seqs: Rc<RefCell<Vec<u64>>> = Rc::new(RefCell::new(Vec::new()));
+    let obs_sink = Rc::clone(&obs_seqs);
+    let gate = crate::FrameGate::new(true);
+    let slot = ObservationSlot::new(ObservationRegistration {
+        gate: gate.clone(),
+        hook: Box::new(move |obs| {
+            if let crate::FrameObservation::Encoded(f) = obs {
+                obs_sink.borrow_mut().push(f.seq());
+            }
+        }),
+    });
+    let mut reports = FrameReports::with_observability(
+        Some(Box::new(move |f| frame_sink.borrow_mut().push(f.clone()))),
+        true,
+        Some(slot),
+        Some("main"),
+    );
+    let pres_seqs: Rc<RefCell<Vec<u64>>> = Rc::new(RefCell::new(Vec::new()));
+    let pres_sink = Rc::clone(&pres_seqs);
+    let mut presented = FramePresentReports::new(
+        Some(Box::new(move |p| pres_sink.borrow_mut().push(p.seq()))),
+        Some("main"),
+    );
+    presented.set_source(Arc::clone(&source) as Arc<dyn PresentSource>);
+
+    let clock = AtomicU64::new(15);
+    push_worker_frame(
+        &lease,
+        2,
+        12.0,
+        || ms(clock.fetch_add(1, Ordering::Relaxed)),
+        Some(11),
+    );
+    source.push(11, Some(ms(21)));
+    push_worker_frame(&lease, 3, 24.0, || ms(22), None);
+
+    let saved = reports.begin_attempt(Some(gate.state()));
+    gate.set_enabled(false);
+    reports.note_input_dispatch(ms(10));
+    reports.latch_input();
+    reports.note_input_dispatch(ms(18));
+    let cache = FrameCacheCounts::new(7, 2, 11, 3);
+    reports.set_cache_counts(cache);
+    reports.set_exec_path(FrameExecPath::Commit);
+    reports.set_pacing_code(FramePacingCode::Tick);
+    reports.set_paint_passes(2);
+    reports.set_present_meta(Some(FrameId(99)), Some(500), Some(Vec2::new(3.0, 4.0)));
+
+    let mut batch = LeaseDrainBatch::default();
+    lease.drain_into(&mut batch);
+    assert_eq!(batch.records.len(), 2);
+    apply_lease_drain_records(&mut batch, &mut reports, &mut presented, None);
+    presented.drain();
+    assert_eq!(*pres_seqs.borrow(), vec![0]);
+
+    assert_eq!(reports.drawn(Some(ms(24)), None, ms(22), 0.5), Some(2));
+    reports.end_attempt(saved);
+
+    assert_eq!(*obs_seqs.borrow(), vec![2]);
+
+    // Inverse transition: queued while gate is disabled, drained after enabling, while the live UI
+    // attempt remains latched disabled.
+    push_worker_frame(&lease, 4, 36.0, || ms(26), Some(12));
+    push_worker_frame(&lease, 5, 48.0, || ms(27), None);
+    let saved2 = reports.begin_attempt(Some(gate.state()));
+    gate.set_enabled(true);
+    lease.drain_into(&mut batch);
+    apply_lease_drain_records(&mut batch, &mut reports, &mut presented, None);
+    reports.latch_input();
+    assert_eq!(reports.drawn(Some(ms(30)), None, ms(28), 0.5), Some(5));
+    reports.end_attempt(saved2);
+
+    let frames = frames.borrow();
+    assert_eq!(frames.len(), 6);
+
+    let (w_draw, w_skip, ui_first) = (&frames[0], &frames[1], &frames[2]);
+    assert_eq!(w_draw.seq(), 0);
+    assert_eq!(w_draw.outcome(), FrameOutcome::Drawn);
+    assert_eq!(w_draw.started(), Some(ms(15)));
+    assert_eq!(w_draw.at(), ms(16));
+    assert_eq!(w_draw.present_returned(), Some(ms(17)));
+    assert_eq!(w_draw.update_ms(), Some(0.0));
+    assert_eq!(w_draw.encode_ms(), Some(1.0));
+    assert_eq!(w_draw.input_to_frame(), None);
+    assert_eq!(w_draw.cache_counts(), None);
+    assert_eq!(w_draw.exec_path(), FrameExecPath::PoseOnly);
+    assert_eq!(w_draw.pacing_code(), FramePacingCode::Unknown);
+    assert_eq!(w_draw.paint_passes(), 0);
+    assert_eq!(w_draw.present_frame_id(), Some(FrameId(2)));
+    assert_eq!(w_draw.drawable_seq(), Some(11));
+    assert_eq!(w_draw.presented_translation(), Some(Vec2::new(12.0, 0.0)));
+
+    assert_eq!(w_skip.seq(), 1);
+    assert_eq!(w_skip.outcome(), FrameOutcome::Skipped);
+    assert_eq!(w_skip.skipped(), Some(FrameSkip::Timeout));
+    assert_eq!(w_skip.at(), ms(22));
+    assert_eq!(w_skip.input_to_frame(), None);
+    assert_eq!(w_skip.cache_counts(), None);
+    assert_eq!(w_skip.exec_path(), FrameExecPath::SkippedTimeout);
+    assert_eq!(w_skip.pacing_code(), FramePacingCode::Unknown);
+
+    assert_eq!(ui_first.seq(), 2);
+    assert_eq!(ui_first.outcome(), FrameOutcome::Drawn);
+    assert_eq!(ui_first.input_to_frame(), Some(Duration::from_millis(14)));
+    assert_eq!(ui_first.cache_counts(), Some(cache));
+    assert_eq!(ui_first.exec_path(), FrameExecPath::Commit);
+    assert_eq!(ui_first.pacing_code(), FramePacingCode::Tick);
+    assert_eq!(ui_first.paint_passes(), 2);
+    assert_eq!(ui_first.present_frame_id(), Some(FrameId(99)));
+    assert_eq!(ui_first.drawable_seq(), Some(500));
+    assert_eq!(ui_first.presented_translation(), Some(Vec2::new(3.0, 4.0)));
+
+    assert_eq!(frames[3].input_to_frame(), None);
+    assert_eq!(frames[4].input_to_frame(), None);
+    assert_eq!(frames[5].seq(), 5);
+    assert_eq!(frames[5].outcome(), FrameOutcome::Drawn);
+    assert_eq!(frames[5].input_to_frame(), Some(Duration::from_millis(12)));
+    assert_eq!(*obs_seqs.borrow(), vec![2, 3, 4]);
 }

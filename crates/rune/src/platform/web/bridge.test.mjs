@@ -14239,3 +14239,27 @@ test('mid-field IME empty preedit anchors at caret instead of EOF and preserves 
         bridge.destroy(ctx.h);
     }
 });
+
+test('syncA11y and focusA11y mirror aria-modal from mo flag and clear it when unset', () => {
+    const { h } = setup();
+    try {
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'group', p: '#0/dlg', r: [0, 0, 320, 200], g: 'div', o: 'dialog', t: 'Confirm', mo: true },
+            { k: 'group', p: '#0/plain', r: [0, 0, 320, 200], g: 'div', o: 'dialog', t: 'Info' },
+        ]));
+        const dlg = h.a11yNodes.get('div:#0/dlg');
+        const plain = h.a11yNodes.get('div:#0/plain');
+        assert.equal(dlg.getAttribute('aria-modal'), 'true');
+        assert.equal(plain.getAttribute('aria-modal'), null);
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'group', p: '#0/dlg', r: [0, 0, 320, 200], g: 'div', o: 'dialog', t: 'Confirm' },
+        ]));
+        assert.equal(dlg.getAttribute('aria-modal'), null);
+        bridge.focusA11y(h, JSON.stringify({ id: '1', o: 'dialog', t: 'Confirm', r: [0, 0, 320, 200], mo: true }));
+        assert.equal(h.focusProxies[h.focusTurn].getAttribute('aria-modal'), 'true');
+        bridge.focusA11y(h, JSON.stringify({ id: '2', o: 'dialog', t: 'Info', r: [0, 0, 320, 200] }));
+        assert.equal(h.focusProxies[h.focusTurn].getAttribute('aria-modal'), null);
+    } finally {
+        bridge.destroy(h);
+    }
+});

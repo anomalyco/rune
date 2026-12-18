@@ -58,7 +58,7 @@ impl IslandManager {
             let mut borrowed = page::Borrowed::default();
             borrowed.canvas(&canvas);
             let attrs = Window::default_attributes()
-                .with_title(pending.title)
+                .with_title(pending.title.as_ref())
                 .with_prevent_default(false)
                 .with_active(false)
                 .with_html_canvas(Some(canvas.clone()))
@@ -548,8 +548,7 @@ impl IslandManager {
                     if slot.independent_shared {
                         slot.shared.set_gpu_adapter_info(Some(adapter_info.clone()));
                     }
-                    app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
-                    app.rt_mut().set_gpu_adapter_info(Some(adapter_info));
+                    super::super::draw::sync_rt_gpu(app.rt_mut(), Some(adapter_info));
                     Draw::Gpu(side)
                 }
                 None => {
@@ -567,12 +566,11 @@ impl IslandManager {
                         }
                     };
                     crate::render::cpu_boot::attach_text(&mut app.rt_mut().text.atlas);
+                    let reason = web_math::draw_mode::CpuReason::for_start(slot.start);
                     if slot.independent_shared {
                         slot.shared.set_gpu_adapter_info(None);
                     }
-                    app.rt_mut().set_renderer_kind(crate::RendererKind::Cpu);
-                    app.rt_mut().set_gpu_adapter_info(None);
-                    let reason = web_math::draw_mode::CpuReason::for_start(slot.start);
+                    super::super::draw::sync_rt_cpu(app.rt_mut(), reason.render_tier());
                     let cpu = cpu.with_cap(web_math::cpu_canvas::CpuBackingCap::for_reason(reason));
                     Draw::Cpu { cpu, reason }
                 }

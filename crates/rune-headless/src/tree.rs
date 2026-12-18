@@ -22,6 +22,7 @@ use std::cell::{Ref, RefCell};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use rune::{El, KeyEvent, Mods, Tx};
 
@@ -91,8 +92,7 @@ enum Shown { Hidden, Path, Match }
 
 struct Filter { shown: Vec<Shown>, closed: Vec<bool> }
 
-#[derive(Default)]
-struct Visible { rows: Vec<usize>, row_of: Vec<usize> }
+struct Visible { rows: Vec<usize>, row_of: Vec<usize>, version: u64 }
 
 /// Data-agnostic tree topology, expand/collapse state, filter, multi-selection, type-ahead
 /// buffer, and keyboard cursor shared by `rune_kit::TreeModel` and custom headless trees.
@@ -150,6 +150,13 @@ impl TreeState {
     pub fn clear_selection(&mut self) { self.nodes.iter_mut().for_each(|n| n.selected = false); }
     pub fn is_filtering(&self) -> bool { self.filter.is_some() }
     pub fn visible_len(&self) -> usize { self.rows().rows.len() }
+
+    /// Process-unique identity of the cached visible row order.
+    ///
+    /// Stays unchanged across selection, cursor, and inline edit updates that leave the flattened
+    /// rows intact, and changes whenever the visible list is rebuilt (including across `clear` and
+    /// fresh `TreeState` replacements). Any future in-place node ID mutation must call `dirty()`.
+    pub fn visible_version(&self) -> u64 { self.rows().version }
 
     /// Updates cached viewport height and row height used for `PageUp` / `PageDown`.
     pub fn update_viewport(&mut self, height: f32, row_height: f32, tx: &mut Tx) {
@@ -472,7 +479,9 @@ impl TreeState {
 
     fn rows(&self) -> Ref<'_, Visible> {
         if self.visible.borrow().is_none() {
-            let mut v = Visible { rows: Vec::new(), row_of: vec![usize::MAX; self.nodes.len()] };
+            static NEXT_VISIBLE_VERSION: AtomicU64 = AtomicU64::new(1);
+            let version = NEXT_VISIBLE_VERSION.fetch_add(1, AtomicOrdering::Relaxed);
+            let mut v = Visible { rows: Vec::new(), row_of: vec![usize::MAX; self.nodes.len()], version };
             let mut stack: Vec<usize> = self.roots.iter().rev().copied().collect();
             while let Some(i) = stack.pop() {
                 if !self.shown(i) { continue; }
@@ -502,11 +511,18 @@ impl TreeState {
 
     /// Computes 1-based `(pos_in_set, set_size)` for visible row `row` among its visible siblings.
     pub fn sibling_position(&self, row: usize) -> Option<(usize, usize)> {
-        let node = *self.rows().rows.get(row)?;
+        let vis = self.rows();
+        let node = *vis.rows.get(row)?;
         let siblings = match self.nodes[node].parent {
             Some(p) => &self.nodes[p].children[..],
             None => &self.roots[..],
         };
+        if self.filter.is_none() {
+            // Without a filter, every sibling of a visible node is visited in slice order, so
+            // `vis.row_of` is strictly increasing across `siblings` despite intervening subtrees.
+            let idx = siblings.partition_point(|&s| vis.row_of[s] < row);
+            return (siblings.get(idx) == Some(&node)).then_some((idx + 1, siblings.len()));
+        }
         let (mut pos, mut count) = (0, 0);
         for &s in siblings {
             if self.shown(s) {
@@ -538,7 +554,27 @@ impl TreeState {
         }
     }
 
-    pub fn handle_key<'a>(&mut self, ev: &KeyEvent, label: &dyn Fn(usize) -> &'a str, tx: &mut Tx) -> TreeKey {
+    pub fn handle_key<'a>(
+        &mut self,
+        ev: &KeyEvent,
+        label: &dyn Fn(usize) -> &'a str,
+        tx: &mut Tx,
+    ) -> TreeKey {
+        self.handle_key_inner(ev, Some(label), tx)
+    }
+
+    /// Like [`Self::handle_key`], resolving type-ahead labels directly from each node's ID without
+    /// allocating an upfront label snapshot.
+    fn handle_key_with_default_labels(&mut self, ev: &KeyEvent, tx: &mut Tx) -> TreeKey {
+        self.handle_key_inner(ev, None, tx)
+    }
+
+    fn handle_key_inner<'a>(
+        &mut self,
+        ev: &KeyEvent,
+        label: Option<&dyn Fn(usize) -> &'a str>,
+        tx: &mut Tx,
+    ) -> TreeKey {
         let len = self.visible_len();
         let at = self.cursor.map(|c| self.rows().row_of[c]).filter(|&r| r != usize::MAX);
         let page = page_size(self.viewport, self.row_height);
@@ -567,7 +603,11 @@ impl TreeState {
             TreeNavAction::Collapse { row } => { let i = self.rows().rows[row]; self.set_open(i, false); TreeKey::Handled }
             TreeNavAction::TypeAhead(t) => {
                 let prefix = self.type_ahead.step(&t, tx.clock());
-                match self.type_select(&prefix, label) {
+                let matched = match label {
+                    Some(label) => self.type_select(&prefix, label),
+                    None => self.type_select(&prefix, &|i| self.nodes[i].id.as_str()),
+                };
+                match matched {
                     Some(r) => self.go(r, false, tx),
                     None => TreeKey::Handled,
                 }

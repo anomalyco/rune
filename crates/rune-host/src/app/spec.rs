@@ -1,11 +1,13 @@
 //! [`AppSpec`] and scene resolution/application helpers.
 
+use std::borrow::Cow;
+
 use crate::edit::KeyEvent;
 use crate::el::{El, Tx};
 use crate::runtime::{Cx, Waker};
 
 pub struct AppSpec<S: 'static> {
-    pub title: &'static str,
+    pub title: Cow<'static, str>,
     pub size: (f32, f32),
     /// The smallest window the user can resize to, in points (None: 420×400).
     pub min_size: Option<(f32, f32)>,
@@ -52,14 +54,14 @@ impl<S: 'static> AppSpec<S> {
     /// The required parts; everything else at its default. Literals that set a few more fields
     /// end with `..AppSpec::new(..)`, so new fields don't break them.
     pub fn new(
-        title: &'static str,
+        title: impl Into<Cow<'static, str>>,
         size: (f32, f32),
         init: fn() -> S,
         view: fn(&S, &mut Cx<S>) -> El,
     ) -> Self {
         super::ensure_host_hooks();
         AppSpec {
-            title,
+            title: title.into(),
             size,
             min_size: None,
             init,
@@ -81,7 +83,7 @@ impl<S: 'static> AppSpec<S> {
     /// Launching the resulting spec without supplying an initializer panics with guidance pointing
     /// to those methods.
     pub fn without_init(
-        title: &'static str,
+        title: impl Into<Cow<'static, str>>,
         size: (f32, f32),
         view: fn(&S, &mut Cx<S>) -> El,
     ) -> Self {

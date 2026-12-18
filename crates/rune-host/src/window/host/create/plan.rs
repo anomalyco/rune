@@ -59,7 +59,7 @@ impl Host {
         let effective_theme = self.window_theme();
         #[allow(unused_mut)]
         let mut attrs = self.options.attributes_with_theme(
-            self.app.rt().host.window_title.current().unwrap_or(self.geometry.title),
+            self.app.rt().host.window_title.current().unwrap_or(&self.geometry.title),
             size,
             self.geometry.min_size,
             visible,

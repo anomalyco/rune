@@ -15,6 +15,7 @@ mod scene;
 mod spring;
 
 use std::any::Any;
+use std::borrow::Cow;
 
 use rune_core::Waker;
 
@@ -22,7 +23,7 @@ pub use el::{Cx, El, KeyEvent, Tx, col, el, row, text};
 
 /// Application specification matching the full runtime's `AppSpec<S>` literal shape.
 pub struct AppSpec<S: 'static> {
-    pub title: &'static str,
+    pub title: Cow<'static, str>,
     pub size: (f32, f32),
     /// The smallest window the user can resize to, in points.
     pub min_size: Option<(f32, f32)>,
@@ -46,13 +47,13 @@ pub struct AppSpec<S: 'static> {
 impl<S: 'static> AppSpec<S> {
     /// The required parts; everything else at its default.
     pub fn new(
-        title: &'static str,
+        title: impl Into<Cow<'static, str>>,
         size: (f32, f32),
         init: fn() -> S,
         view: fn(&S, &mut Cx<S>) -> El,
     ) -> Self {
         Self {
-            title,
+            title: title.into(),
             size,
             min_size: None,
             init,
@@ -93,7 +94,7 @@ pub fn run<S: 'static>(spec: AppSpec<S>) {
 
 #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 fn run_erased(
-    title: &'static str,
+    title: Cow<'static, str>,
     size: (f32, f32),
     min_size: Option<(f32, f32)>,
     state: Box<dyn Any>,
@@ -108,6 +109,7 @@ use native::run_erased;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 mod native {
     use std::any::Any;
+    use std::borrow::Cow;
     use std::mem;
     use std::sync::Arc;
 
@@ -128,7 +130,7 @@ mod native {
     use super::spring::SpringTable;
 
     pub(super) fn run_erased(
-        title: &'static str,
+        title: Cow<'static, str>,
         size: (f32, f32),
         min_size: Option<(f32, f32)>,
         state: Box<dyn Any>,
@@ -155,7 +157,7 @@ mod native {
     }
 
     struct LaunchSpec {
-        title: &'static str,
+        title: Cow<'static, str>,
         size: (f32, f32),
         min_size: Option<(f32, f32)>,
         payload: AppPayload,
@@ -178,7 +180,7 @@ mod native {
     }
 
     enum Effect {
-        CreateWindow(&'static str, (f32, f32), Option<(f32, f32)>),
+        CreateWindow(Cow<'static, str>, (f32, f32), Option<(f32, f32)>),
         InitGpu(Arc<Window>, u32, u32),
         HandleWindowEvent(WindowEvent, Option<[u32; 2]>),
         ResizeGpu(u32, u32),
@@ -662,7 +664,7 @@ mod native {
 
     fn create_window(
         event_loop: &ActiveEventLoop,
-        title: &'static str,
+        title: Cow<'static, str>,
         size: (f32, f32),
         min_size: Option<(f32, f32)>,
     ) -> Event {

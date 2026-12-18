@@ -868,3 +868,38 @@ fn nan_and_inf_inputs_preserve_destination_and_match_across_simd_and_scalar_tail
         assert_eq!(big_g, vec![[F16_MAX, -F16_MAX, 0.0, 0.0]; w]);
     }
 }
+
+#[test]
+fn composite_row_by_skips_zero_and_neg_zero_pixels() {
+    let nz = [0.4f32, 0.2, 0.6, 0.5];
+    let zeros: &[[f32; 4]] = &[[0.0; 4], [-0.0; 4], [-0.0, 0.0, -0.0, 0.0], [0.0, -0.0, 0.0, -0.0]];
+    let opacities: &[f32] = &[0.0, -0.0, 0.25, 0.5, 1.0, 2.0, f32::NAN, f32::INFINITY];
+    for w in [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17] {
+        let all_zero: Vec<[f32; 4]> = (0..w).map(|i| zeros[i % zeros.len()]).collect();
+        let mixed: Vec<[f32; 4]> =
+            (0..w).map(|i| if i % 5 == 0 || i + 1 == w { nz } else { zeros[i % zeros.len()] }).collect();
+        for &op in opacities {
+            let eff = crate::raster::unit_opacity(op);
+            for align in 0..4 {
+                let range = align..align + w * 4;
+                let seed = pattern_bytes(align + w * 4 + 3, 0x2026 + w as u32);
+                let (mut s_zero, mut l_zero) = (seed.clone(), seed.clone());
+                scalar::composite_row_by(&mut s_zero[range.clone()], &all_zero, op);
+                lanes::composite_row_by(&mut l_zero[range.clone()], &all_zero, op);
+                assert_eq!(s_zero, seed, "scalar all-zero w={w} align={align} op={op:?}");
+                assert_eq!(l_zero, seed, "lanes all-zero w={w} align={align} op={op:?}");
+
+                let (mut s_mix, mut l_mix, mut oracle) = (seed.clone(), seed.clone(), seed.clone());
+                scalar::composite_row_by(&mut s_mix[range.clone()], &mixed, op);
+                lanes::composite_row_by(&mut l_mix[range.clone()], &mixed, op);
+                if eff > 0.0 {
+                    for (p, s) in oracle[range.clone()].as_chunks_mut::<4>().0.iter_mut().zip(&mixed) {
+                        scalar::over_rgba_px(p, [s[0] * eff, s[1] * eff, s[2] * eff, s[3] * eff]);
+                    }
+                }
+                assert_eq!(s_mix, oracle, "scalar mixed-zero w={w} align={align} op={op:?}");
+                assert_eq!(l_mix, oracle, "lanes mixed-zero w={w} align={align} op={op:?}");
+            }
+        }
+    }
+}

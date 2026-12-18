@@ -485,7 +485,8 @@ impl<R: Send> PoseLeaseCore<R> {
 
 /// Emits `on_frame_encoded` for every drained lease record and registers `(drawable_seq, frame_seq)`
 /// in `frame_presented` + `bridge` **before** `frame_presented.drain_with` runs, guaranteeing
-/// strict `on_frame_encoded(seq)` -> `on_frame_presented(seq)` ordering.
+/// strict `on_frame_encoded(seq)` -> `on_frame_presented(seq)` ordering without touching the live
+/// UI attempt's input-latency state or pending frame metadata.
 #[doc(hidden)] pub fn apply_lease_drain_records(
     batch: &mut LeaseDrainBatch,
     frame_reports: &mut FrameReports,
@@ -504,20 +505,13 @@ impl<R: Send> PoseLeaseCore<R> {
                 present_returned,
             } => {
                 drawn_ids.push(frame_id);
-                frame_reports.set_exec_path(FrameExecPath::PoseOnly);
-                frame_reports.set_paint_passes(0);
-                frame_reports.set_present_meta(
-                    Some(frame_id),
-                    Some(drawable_seq),
-                    Some(translation),
-                );
-                let frame_seq = frame_reports.drawn_with_present(
-                    Some(encoded_at),
-                    Some(present_returned),
-                    None,
+                let frame_seq = frame_reports.drawn_buffered(
                     started_at,
-                    0.0,
-                    false,
+                    encoded_at,
+                    present_returned,
+                    FrameExecPath::PoseOnly,
+                    0,
+                    (Some(frame_id), Some(drawable_seq), Some(translation)),
                 );
                 if let Some(b) = bridge.as_deref_mut() {
                     b.note_host_frame_encoded_for_id(
@@ -538,8 +532,7 @@ impl<R: Send> PoseLeaseCore<R> {
                     FrameSkip::Surface => FrameExecPath::SkippedSurface,
                     _ => FrameExecPath::Unknown,
                 };
-                frame_reports.set_exec_path(exec_path);
-                frame_reports.skipped_at(reason, at);
+                frame_reports.skipped_buffered(reason, at, exec_path);
             }
         }
     }

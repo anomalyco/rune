@@ -865,3 +865,117 @@ fn toast_countdown_catches_up_after_one_second_stall_without_drifting_from_dismi
         "hover after 1.0 s stall must not jump: before={before_hover}, after={after_hover}"
     );
 }
+
+#[test]
+fn toast_custom_omits_title_row_and_preserves_surface_and_hooks() {
+    fn find_a11y<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
+        if v["key"] == key {
+            return Some(v);
+        }
+        v["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
+    }
+
+    struct App {
+        closable: bool,
+        role: &'static str,
+        hovered: Vec<bool>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        let body = col().w_full().h(40.0).key("custom-body").child(rune::text("Update ready"));
+        let mut toast = Toast::custom("upd", body)
+            .role(s.role)
+            .on_hover_change(|a: &mut App, over, _| a.hovered.push(over));
+        if s.closable {
+            toast = toast.closable();
+        }
+        root(col(), [ToastRegion::new().toast(toast.build(&k)).build(&k)])
+    }
+
+    let mut rt = Runtime::new(
+        App { closable: false, role: "status", hovered: Vec::new() },
+        view,
+        (600.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+
+    assert!(find_el(&rt, "top").is_none());
+    assert!(find_el(&rt, "title").is_none());
+    assert!(find_el(&rt, "content").is_none());
+    let card = find_el(&rt, "upd").expect("card").target;
+    let body = find_el(&rt, "custom-body").expect("body").target;
+    assert!((card[2] - 320.0).abs() < 0.5, "default width 320 pt, got {}", card[2]);
+    assert!((card[3] - 64.0).abs() < 0.5, "no title row: expected 64 pt, got {}", card[3]);
+    assert!((body[0] - (card[0] + 12.0)).abs() < 0.5);
+    assert!((body[1] - (card[1] + 12.0)).abs() < 0.5);
+    assert!((body[2] - 296.0).abs() < 0.5);
+
+    let tree = rt.accessibility_json();
+    let upd = find_a11y(&tree, "upd").expect("toast a11y");
+    assert_eq!(upd["role"], "status");
+    assert!(upd["states"].as_array().is_some_and(|s| s.iter().any(|v| v == "live-polite")));
+
+    rt.pointer_move(card[0] + 10.0, card[1] + 10.0);
+    settle(&mut rt);
+    assert_eq!(rt.state.hovered, vec![true]);
+
+    // Adding a close button places it beside `body` without an empty title row above it.
+    rt.update(|s, _| {
+        s.closable = true;
+        s.role = "alert";
+    });
+    settle(&mut rt);
+    assert!(find_el(&rt, "title").is_none());
+    assert!(find_el(&rt, "content").is_none());
+    let card2 = find_el(&rt, "upd").expect("card").target;
+    let body2 = find_el(&rt, "custom-body").expect("body").target;
+    let close = find_el(&rt, "close").expect("close").target;
+    assert!((body2[1] - (card2[1] + 12.0)).abs() < 0.5);
+    assert!(body2[0] + body2[2] <= close[0] + 0.5);
+    let tree2 = rt.accessibility_json();
+    let upd2 = find_a11y(&tree2, "upd").expect("alert a11y");
+    assert_eq!(upd2["role"], "alert");
+    assert!(upd2["states"].as_array().is_some_and(|s| s.iter().any(|v| v == "live-assertive")));
+}
+
+#[test]
+fn toast_action_row_indents_only_when_icon_is_present() {
+    struct App {
+        custom: bool,
+        icon: bool,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        let mut toast = if s.custom {
+            Toast::custom("t", col().w_full().h(20.0).key("body"))
+        } else {
+            Toast::new("t", "Saved")
+        };
+        if s.icon {
+            toast = toast.icon(&k, k.glyph.check);
+        }
+        toast = toast.action(&k, "Undo", true, |_: &mut App, _: &mut Tx| {});
+        root(col(), [ToastRegion::new().toast(toast.build(&k)).build(&k)])
+    }
+
+    for (custom, icon) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut rt = Runtime::new(App { custom, icon }, view, (600.0, 400.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        let card = find_el(&rt, "t").expect("card").target;
+        let btn = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.role == "button")
+            .expect("action button")
+            .target;
+        let expected_x = card[0] + 12.0 + if icon { 28.0 } else { 0.0 };
+        assert!(
+            (btn[0] - expected_x).abs() < 0.5,
+            "custom={custom} icon={icon}: expected action x={expected_x}, got {}",
+            btn[0]
+        );
+    }
+}

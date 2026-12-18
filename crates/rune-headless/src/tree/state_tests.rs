@@ -303,3 +303,249 @@ fn clear_preserves_rtl_and_collapse_all_hoists_in_one_pass() {
     assert!(st.is_selected("r") && !st.is_selected("c"));
     assert_eq!(st.anchor, Some(0));
 }
+
+#[test]
+fn visible_version_tracks_order_changes_and_stays_unique_across_replacements() {
+    let populate = |st: &mut TreeState| {
+        assert!(st.insert(None, "a".into(), true));
+        assert!(st.insert(Some("a"), "a/1".into(), false));
+        assert!(st.insert(None, "b".into(), true));
+        assert!(st.insert(Some("b"), "b/1".into(), false));
+    };
+
+    let mut st = TreeState::new();
+    populate(&mut st);
+    let v0 = st.visible_version();
+    assert_ne!(v0, 0);
+    assert_eq!(st.visible_version(), v0);
+
+    // Selection, cursor, and inline edit on an already-visible row keep the same version.
+    st.select("a");
+    st.set_multi(true);
+    st.set_selected("b", true);
+    assert!(st.begin_edit("a", "a"));
+    assert_eq!(st.cancel_edit().as_deref(), Some("a"));
+    st.clear_selection();
+    assert_eq!(st.visible_version(), v0);
+
+    // No-op collapse_all when all branches are closed and cursor/anchor are already roots.
+    st.select("a");
+    st.collapse_all();
+    assert_eq!(st.visible_version(), v0);
+
+    // Expanding and equal-count swap between expanded folders both produce fresh versions.
+    st.set_expanded("a", true);
+    assert_eq!(st.visible_len(), 3);
+    let v_open_a = st.visible_version();
+    assert_ne!(v_open_a, v0);
+
+    st.set_expanded("a", false);
+    st.set_expanded("b", true);
+    assert_eq!(st.visible_len(), 3);
+    let v_open_b = st.visible_version();
+    assert_ne!(v_open_b, v_open_a);
+
+    // Reordering without changing visible count produces a fresh version.
+    st.sort_by(&mut |x, y| y.cmp(&x));
+    assert_eq!(st.visible_len(), 3);
+    let v_sorted = st.visible_version();
+    assert_ne!(v_sorted, v_open_b);
+
+    // Equal-count filter swaps and clearing the filter each produce fresh versions.
+    st.filter(&|i| i == 1);
+    assert_eq!(st.visible_len(), 2);
+    let v_filter_a = st.visible_version();
+    assert_ne!(v_filter_a, v_sorted);
+
+    st.filter(&|i| i == 3);
+    assert_eq!(st.visible_len(), 2);
+    let v_filter_b = st.visible_version();
+    assert_ne!(v_filter_b, v_filter_a);
+
+    st.clear_filter();
+    let v_unfiltered = st.visible_version();
+    assert_ne!(v_unfiltered, v_filter_b);
+
+    // Clearing and replacing with a fresh TreeState of identical nodes produce fresh versions.
+    st.clear();
+    let v_cleared = st.visible_version();
+    assert_ne!(v_cleared, v_unfiltered);
+    populate(&mut st);
+    let v_rebuilt = st.visible_version();
+    assert_ne!(v_rebuilt, v_cleared);
+    assert_ne!(v_rebuilt, v0);
+
+    let mut fresh = TreeState::new();
+    populate(&mut fresh);
+    let v_fresh = fresh.visible_version();
+    assert_ne!(v_fresh, v_rebuilt);
+    assert_ne!(v_fresh, v0);
+}
+
+#[test]
+fn sibling_position_binary_search_and_filtered_scan() {
+    let mut st = TreeState::new();
+    assert_eq!(st.sibling_position(0), None);
+
+    assert!(st.insert(None, "r0".into(), true));
+    assert_eq!(st.sibling_position(0), Some((1, 1)));
+    assert_eq!(st.sibling_position(1), None);
+
+    assert!(st.insert(Some("r0"), "r0_a".into(), false));
+    assert!(st.insert(Some("r0"), "r0_b".into(), true));
+    assert!(st.insert(Some("r0_b"), "r0_b_0".into(), false));
+    assert!(st.insert(Some("r0_b"), "r0_b_1".into(), false));
+    assert!(st.insert(Some("r0"), "r0_c".into(), true));
+    assert!(st.insert(Some("r0_c"), "r0_c_hidden".into(), false));
+    assert!(st.insert(Some("r0"), "r0_d".into(), false));
+    assert!(st.insert(None, "r1".into(), true));
+    assert!(st.insert(Some("r1"), "r1_hidden".into(), false));
+    assert!(st.insert(None, "r2".into(), false));
+    st.set_expanded("r0", true);
+    st.set_expanded("r0_b", true);
+
+    let assert_rows = |st: &TreeState, expected: &[(&str, (usize, usize))]| {
+        assert_eq!(st.visible_len(), expected.len());
+        for (row, &(id, pos)) in expected.iter().enumerate() {
+            assert_eq!(st.visible_id(row), Some(id));
+            assert_eq!(st.sibling_position(row), Some(pos), "row {row} ({id})");
+        }
+        assert_eq!(st.sibling_position(expected.len()), None);
+    };
+
+    assert_rows(
+        &st,
+        &[
+            ("r0", (1, 3)),
+            ("r0_a", (1, 4)),
+            ("r0_b", (2, 4)),
+            ("r0_b_0", (1, 2)),
+            ("r0_b_1", (2, 2)),
+            ("r0_c", (3, 4)),
+            ("r0_d", (4, 4)),
+            ("r1", (2, 3)),
+            ("r2", (3, 3)),
+        ],
+    );
+
+    // Reordering invalidates the cached row map so binary search tracks sorted DFS positions.
+    let ids: Vec<String> = (0..st.len()).map(|i| st.id_of(i).to_owned()).collect();
+    st.sort_by(&mut |a, b| ids[b].cmp(&ids[a]));
+    let sorted = [
+        ("r2", (1, 3)),
+        ("r1", (2, 3)),
+        ("r0", (3, 3)),
+        ("r0_d", (1, 4)),
+        ("r0_c", (2, 4)),
+        ("r0_b", (3, 4)),
+        ("r0_b_1", (1, 2)),
+        ("r0_b_0", (2, 2)),
+        ("r0_a", (4, 4)),
+    ];
+    assert_rows(&st, &sorted);
+
+    // Filtering hides intervening siblings (`row_of == usize::MAX`), using the filtered scan.
+    st.filter(&|i| matches!(ids[i].as_str(), "r2" | "r0_d" | "r0_a"));
+    assert_rows(
+        &st,
+        &[
+            ("r2", (1, 2)),
+            ("r0", (2, 2)),
+            ("r0_d", (1, 2)),
+            ("r0_a", (2, 2)),
+        ],
+    );
+
+    st.set_expanded("r0", false);
+    assert_rows(&st, &[("r2", (1, 2)), ("r0", (2, 2))]);
+
+    st.clear_filter();
+    assert_rows(&st, &sorted);
+
+    // Wide sibling group with expanded subtrees exercises multi-step binary search.
+    let mut wide = TreeState::new();
+    for k in 0..128 {
+        let root = format!("root-{k:03}");
+        assert!(wide.insert(None, root.clone(), k % 4 == 0));
+        if k % 4 == 0 {
+            assert!(wide.insert(Some(&root), format!("{root}-c0"), false));
+            assert!(wide.insert(Some(&root), format!("{root}-c1"), false));
+            wide.set_expanded(&root, true);
+        }
+    }
+    let mut vis_row = 0;
+    for k in 0..128 {
+        assert_eq!(wide.sibling_position(vis_row), Some((k + 1, 128)));
+        vis_row += 1;
+        if k % 4 == 0 {
+            assert_eq!(wide.sibling_position(vis_row), Some((1, 2)));
+            vis_row += 1;
+            assert_eq!(wide.sibling_position(vis_row), Some((2, 2)));
+            vis_row += 1;
+        }
+    }
+    assert_eq!(wide.visible_len(), vis_row);
+    assert_eq!(wide.sibling_position(vis_row), None);
+}
+
+#[test]
+fn handle_key_with_default_labels_matches_live_node_ids() {
+    let mut st = TreeState::new();
+    assert!(st.insert(None, "alpha".into(), false));
+    assert!(st.insert(None, "beta".into(), false));
+    assert!(st.insert(None, "bravo".into(), false));
+    assert!(st.insert(None, "dir".into(), true));
+    assert!(st.insert(Some("dir"), "delta".into(), false));
+
+    let mut tx = Tx::default();
+    let key = |k: Key| KeyEvent {
+        key: k,
+        mods: Mods::default(),
+    };
+
+    assert_eq!(
+        st.handle_key_with_default_labels(&key(Key::Text("b".into())), &mut tx),
+        TreeKey::Handled
+    );
+    assert_eq!(st.cursor(), Some("beta"));
+
+    // Repeating the same letter cycles to the next matching visible node ID.
+    assert_eq!(
+        st.handle_key_with_default_labels(&key(Key::Text("b".into())), &mut tx),
+        TreeKey::Handled
+    );
+    assert_eq!(st.cursor(), Some("bravo"));
+
+    // Multi-character prefix matches and unmatched queries leave the cursor unchanged.
+    st.type_ahead_mut().reset();
+    assert_eq!(
+        st.handle_key_with_default_labels(&key(Key::Text("al".into())), &mut tx),
+        TreeKey::Handled
+    );
+    assert_eq!(st.cursor(), Some("alpha"));
+
+    st.type_ahead_mut().reset();
+    assert_eq!(
+        st.handle_key_with_default_labels(&key(Key::Text("z".into())), &mut tx),
+        TreeKey::Handled
+    );
+    assert_eq!(st.cursor(), Some("alpha"));
+
+    // Newly inserted nodes are immediately searchable without rebuilding a label snapshot.
+    assert!(st.insert(None, "zebra".into(), false));
+    st.type_ahead_mut().reset();
+    assert_eq!(
+        st.handle_key_with_default_labels(&key(Key::Text("z".into())), &mut tx),
+        TreeKey::Handled
+    );
+    assert_eq!(st.cursor(), Some("zebra"));
+
+    assert_eq!(
+        st.handle_key_with_default_labels(&key(Key::Enter), &mut tx),
+        TreeKey::Open("zebra".into())
+    );
+    assert_eq!(
+        st.handle_key_with_default_labels(&key(Key::Escape), &mut tx),
+        TreeKey::Ignored
+    );
+}

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 #[cfg(not(target_os = "linux"))]
 use std::sync::atomic::AtomicUsize;
@@ -24,7 +25,7 @@ static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 #[doc(hidden)] pub struct HubCoreInner {
     #[doc(hidden)] pub control: Arc<Control>,
     errors: Mutex<Vec<ShortcutError>>,
-    #[doc(hidden)] pub title: OnceLock<&'static str>,
+    #[doc(hidden)] pub title: OnceLock<Cow<'static, str>>,
     unmodified: AtomicBool,
 }
 
@@ -53,7 +54,7 @@ impl crate::app::shell_hooks::ShortcutsCoreHost for HubCoreInner {
     fn fire_phase(&self, shortcut: &Shortcut, phase: ShortcutPhase) -> Result<(), ShortcutError> { Self::fire_phase(self, shortcut, phase) }
     #[cfg(any(test, feature = "test-hooks"))]
     fn fire_double_press(&self, modifier: ShortcutModifier, phase: ShortcutPhase) -> Result<(), ShortcutError> { Self::fire_double_press(self, modifier, phase) }
-    fn named(&self, title: &'static str) { Self::named(self, title); }
+    fn named(&self, title: Cow<'static, str>) { Self::named(self, title); }
 }
 
 #[doc(hidden)] pub trait ShortcutsCoreExt {
@@ -144,7 +145,7 @@ impl HubCoreInner {
         self.errors.lock().unwrap().push(error);
     }
 
-    #[doc(hidden)] pub fn named(&self, title: &'static str) { self.title.set(title).ok(); }
+    #[doc(hidden)] pub fn named(&self, title: Cow<'static, str>) { self.title.set(title).ok(); }
 
     #[doc(hidden)] pub fn allow_unmodified(&self) { self.unmodified.store(true, Ordering::Relaxed); }
 

@@ -322,11 +322,12 @@ impl Tree {
     pub fn build(self, snapshot: &TreeState) -> El {
         let count = snapshot.visible_len();
         let active_key = snapshot.cursor().map(|id| tree_item_key(&self.key, id));
-        let node_label = self.node_label.as_deref();
-        let labels: Rc<[String]> = (0..snapshot.len())
-            .map(|i| (i, snapshot.id_of(i)))
-            .map(|(i, id)| node_label.map_or_else(|| id.to_owned(), |f| f(i, id)))
-            .collect();
+        // Skip allocating a snapshot when unset; rows and type-ahead read each node's ID directly.
+        let labels: Option<Rc<[String]>> = self.node_label.as_deref().map(|f| {
+            (0..snapshot.len())
+                .map(|i| f(i, snapshot.id_of(i)))
+                .collect()
+        });
 
         let mut root = self.container.unwrap_or_else(col);
         if root.key_ref().is_none() && !self.key.is_empty() {
@@ -344,8 +345,12 @@ impl Tree {
                 let st = state_mut(s.reborrow());
                 let prev_cursor = st.cursor().map(str::to_owned);
                 let prev_expanded = prev_cursor.as_deref().map(|id| st.is_expanded(id));
-                let key_res =
-                    st.handle_key(ev, &|i| labels_k.get(i).map_or("", String::as_str), tx);
+                let key_res = match labels_k.as_deref() {
+                    Some(labels) => {
+                        st.handle_key(ev, &|i| labels.get(i).map_or("", String::as_str), tx)
+                    }
+                    None => st.handle_key_with_default_labels(ev, tx),
+                };
                 let next_cursor = st.cursor().map(str::to_owned);
                 let next_expanded = prev_cursor.as_deref().map(|id| st.is_expanded(id));
                 match key_res {
@@ -415,7 +420,7 @@ impl Tree {
 /// Per-row wiring shared by the virtualized and eager [`Tree`] row paths.
 struct TreeRows {
     tree_key: String,
-    labels: Rc<[String]>,
+    labels: Option<Rc<[String]>>,
     toggle_on_click: bool,
     state_mut: Option<Lens<TreeState>>,
     render_row: Option<TreeRowRender>,
@@ -429,7 +434,11 @@ impl TreeRows {
         let (node_idx, row) = st.row(vis_idx)?;
         let (pos, set_size) = st.sibling_position(vis_idx).unwrap_or((1, 1));
         let item_key = tree_item_key(&self.tree_key, row.id);
-        let lbl = self.labels.get(node_idx).map_or(row.id, String::as_str);
+        let lbl = self
+            .labels
+            .as_deref()
+            .and_then(|labels| labels.get(node_idx))
+            .map_or(row.id, String::as_str);
         let toggle = self.toggle_on_click && row.expanded.is_some();
         let aria = TreeItemAria::from_row(&row)
             .label(lbl)

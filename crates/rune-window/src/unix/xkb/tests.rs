@@ -336,3 +336,107 @@ fn keymap_fd_failure_preserves_existing_keymap_and_default_keymap_is_safe() {
         }
     }
 }
+
+#[cfg(feature = "x11")]
+#[test]
+fn apply_x11_keymap_pair_replaces_atomically_and_preserves_previous_on_failure() {
+    use super::{XkbKeymap, XkbState};
+    use crate::keyboard::ModifiersState;
+
+    const INITIAL_KEYMAP: &str = r#"xkb_keymap {
+        xkb_keycodes "remap_test" {
+            minimum = 8;
+            maximum = 255;
+            <LFSH> = 50;
+            <CAPS> = 66;
+            <K255> = 255;
+        };
+        xkb_types "remap_test" {
+            type "ONE_LEVEL" {
+                modifiers = none;
+                level_name[Level1] = "Any";
+            };
+            type "TWO_LEVEL" {
+                modifiers = Shift;
+                map[Shift] = Level2;
+                level_name[Level1] = "Base";
+                level_name[Level2] = "Shift";
+            };
+        };
+        xkb_compat "remap_test" {};
+        xkb_symbols "remap_test" {
+            key <LFSH> { [ Shift_L ] };
+            key <CAPS> { [ Caps_Lock ] };
+            key <K255> { type = "TWO_LEVEL", [ a, A ] };
+            modifier_map Shift { <LFSH> };
+            modifier_map Lock { <CAPS> };
+        };
+    };"#;
+    const REMAPPED_KEYMAP: &str = r#"xkb_keymap {
+        xkb_keycodes "remap_test" {
+            minimum = 8;
+            maximum = 255;
+            <LFSH> = 50;
+            <CAPS> = 66;
+            <K254> = 254;
+            <K255> = 255;
+        };
+        xkb_types "remap_test" {
+            type "ONE_LEVEL" {
+                modifiers = none;
+                level_name[Level1] = "Any";
+            };
+            type "TWO_LEVEL" {
+                modifiers = Shift;
+                map[Shift] = Level2;
+                level_name[Level1] = "Base";
+                level_name[Level2] = "Shift";
+            };
+        };
+        xkb_compat "remap_test" {};
+        xkb_symbols "remap_test" {
+            key <LFSH> { [ Shift_L ] };
+            key <CAPS> { [ Caps_Lock ] };
+            key <K254> { type = "TWO_LEVEL", [ c, C ] };
+            key <K255> { type = "TWO_LEVEL", [ b, B ] };
+            modifier_map Shift { <LFSH> };
+            modifier_map Lock { <CAPS> };
+        };
+    };"#;
+
+    if XkbContext::new().is_none() {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "libxkbcommon.so must be loadable on Linux CI",
+        );
+        return;
+    }
+    let mut ctx = KeyboardContext::from_in_memory(INITIAL_KEYMAP, ABNT2_COMPOSE, "en_US.UTF-8")
+        .expect("compile initial keymap");
+    let lock_idx = ctx.state_mut().expect("xkb state").keymap().mod_get_index("Lock");
+    assert_ne!(lock_idx, MOD_INVALID, "Lock modifier must exist in test keymap");
+    let lock_bit = 1u32 << lock_idx;
+    ctx.state_mut().expect("xkb state").update_mask(0, 0, lock_bit, 0, 0, 0);
+
+    let (km2, st2) = {
+        let xkb_ctx = ctx.xkb_context_for_test();
+        let km = XkbKeymap::new_from_str(xkb_ctx, REMAPPED_KEYMAP).expect("compile remapped");
+        let st = XkbState::new(&km).expect("create remapped state");
+        (km, st)
+    };
+
+    // Transient failures (both missing or either half missing) must keep the previous pair intact.
+    assert!(!ctx.apply_x11_keymap_pair(None, None));
+    assert!(!ctx.apply_x11_keymap_pair(Some(km2.clone()), None));
+    let st_only = XkbState::new(&km2).expect("create temp state");
+    assert!(!ctx.apply_x11_keymap_pair(None, Some(st_only)));
+    assert_eq!(press(&mut ctx, 255).text.as_deref(), Some("A"));
+    assert_eq!(press(&mut ctx, 254).text, None);
+    assert_eq!(ctx.state_mut().expect("xkb state").modifiers(), ModifiersState::CAPS_LOCK);
+
+    // Replacing both succeeds and reflects the remapped and newly mapped spare keycodes.
+    assert!(ctx.apply_x11_keymap_pair(Some(km2), Some(st2)));
+    assert_eq!(press(&mut ctx, 255).text.as_deref(), Some("b"));
+    assert_eq!(press(&mut ctx, 254).text.as_deref(), Some("c"));
+    assert_eq!(ctx.state_mut().expect("xkb state").modifiers(), ModifiersState::empty());
+}

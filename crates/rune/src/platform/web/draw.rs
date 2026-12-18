@@ -121,6 +121,15 @@ impl Draw {
         self.mode().kind()
     }
 
+    /// Settled CPU [`crate::RenderTier`] when currently drawing on `Draw::Cpu` (`None` while
+    /// `PendingGpu`, `WebGpuRecovering`, or outside `Draw::Cpu`).
+    pub(super) const fn cpu_render_tier(&self) -> Option<crate::RenderTier> {
+        match self {
+            Draw::Cpu { reason, .. } => reason.render_tier(),
+            _ => None,
+        }
+    }
+
     /// Transitions `Draw::Gpu` -> `Draw::ContextLost` via `WebDrawMode::step`, returning the
     /// detached `GpuSide` for cleanup when the transition applies.
     pub(super) fn pause_for_restore(&mut self, event: WebDrawEvent) -> Option<GpuSide> {
@@ -161,12 +170,14 @@ impl Draw {
             Some(WebDrawEffect::EnterCpu { reason, clear_last_presented }) => {
                 let side = match std::mem::replace(self, Draw::Moving) {
                     Draw::Gpu(side) => {
-                        let cpu = new_cpu.expect("EnterCpu from Gpu requires CpuCanvas");
+                        let mut cpu = new_cpu.expect("EnterCpu from Gpu requires CpuCanvas");
+                        if reason == CpuReason::WebGlLost { cpu.disable_gl(); }
                         *self = Draw::Cpu { cpu, reason };
                         side
                     }
                     Draw::HandingOver(h) => {
-                        let HandingOver { cpu, side, .. } = *h;
+                        let HandingOver { mut cpu, side, .. } = *h;
+                        if reason == CpuReason::WebGlLost { cpu.disable_gl(); }
                         *self = Draw::Cpu { cpu, reason };
                         side
                     }
@@ -178,7 +189,8 @@ impl Draw {
                 CpuFallbackOutcome::Switched { side, clear_last_presented }
             }
             Some(WebDrawEffect::SetCpuReason(reason)) => {
-                if let Draw::Cpu { reason: slot, .. } = self {
+                if let Draw::Cpu { cpu, reason: slot } = self {
+                    if reason == CpuReason::WebGlLost { cpu.disable_gl(); }
                     *slot = reason;
                     CpuFallbackOutcome::UpdatedReason
                 } else {
@@ -281,4 +293,43 @@ impl Draw {
         *self = Draw::Gpu(side);
         Some(cpu)
     }
+}
+
+/// Synchronizes `rt`'s active backend, settled [`crate::RenderTier`], and GPU adapter metadata
+/// for `RendererKind::Gpu`.
+pub(super) fn sync_rt_gpu(
+    rt: &mut crate::runtime::RuntimeCore,
+    adapter_info: Option<std::sync::Arc<rune_gpu::AdapterInfo>>,
+) {
+    let tier = adapter_info.as_deref().map(super::web_math::gpu_recovery::render_tier_for_adapter);
+    rt.set_renderer_kind(crate::RendererKind::Gpu);
+    rt.set_render_tier(tier);
+    rt.set_gpu_adapter_info(adapter_info);
+}
+
+/// Synchronizes `rt`'s active backend and settled [`crate::RenderTier`], clearing GPU adapter
+/// metadata for `RendererKind::Cpu`. Returns whether the stored tier changed.
+pub(super) fn sync_rt_cpu(
+    rt: &mut crate::runtime::RuntimeCore,
+    tier: Option<crate::RenderTier>,
+) -> bool {
+    rt.set_renderer_kind(crate::RendererKind::Cpu);
+    let changed = rt.set_render_tier(tier);
+    rt.set_gpu_adapter_info(None);
+    changed
+}
+
+/// Propagates the parent canvas's CPU [`crate::RenderTier`] to all in-canvas children currently
+/// using `RendererKind::Cpu`, returning whether any child's tier changed.
+pub(super) fn sync_cpu_children(
+    manager: &mut super::web_math::in_canvas::InCanvasManager,
+    tier: Option<crate::RenderTier>,
+) -> bool {
+    let mut changed = false;
+    manager.for_each_rt_mut(|rt| {
+        if rt.renderer_kind() == crate::RendererKind::Cpu {
+            changed |= rt.set_render_tier(tier);
+        }
+    });
+    changed
 }

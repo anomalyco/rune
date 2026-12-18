@@ -42,7 +42,7 @@ class GenApiIndexTests(unittest.TestCase):
             "`El::set_w(&mut self, w: f32) -> &mut Self`",
             "`App::new_with(spec: AppSpec<S>, init: impl FnOnce() -> S + 'static) -> Self`",
             "`AppSpec::new(",
-            "`AppSpec.title: &'static str`",
+            "`AppSpec.title: Cow<'static, str>`",
             "`Tx::live_only(&mut self)`",
             '`Tx::requested(&self) -> Requested<\'_>` `[cfg(feature = "test-support")]`',
             '`Tx::at(clock: f64) -> Tx` `[cfg(feature = "test-support")]`',

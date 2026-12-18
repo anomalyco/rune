@@ -4,9 +4,9 @@ use std::time::Duration;
 use super::*;
 use crate::pacing::display_link::{DisplayLinkCore, Opportunity};
 
-const PERIOD_60: Duration = Duration::from_nanos(1_000_000_000 / 60); // 16.666_666 ms
-const PERIOD_120: Duration = Duration::from_nanos(1_000_000_000 / 120); // 8.333_333 ms
-const STEADY_JITTER: Duration = Duration::from_micros(100); // 0.1 ms matching #4098 report
+pub(super) const PERIOD_60: Duration = Duration::from_nanos(1_000_000_000 / 60); // 16.666_666 ms
+pub(super) const PERIOD_120: Duration = Duration::from_nanos(1_000_000_000 / 120); // 8.333_333 ms
+pub(super) const STEADY_JITTER: Duration = Duration::from_micros(100); // 0.1 ms matching #4098 report
 
 #[derive(Clone, Copy, Debug)]
 struct QueuedDrawable {
@@ -22,26 +22,26 @@ struct QueuedDrawable {
 /// drawable per vsync. Any drawable submitted after a hiccup that pushes it behind its target
 /// occupies a later vsync slot, shifting all subsequent back-to-back submissions behind it until
 /// a refresh is skipped.
-struct SimFifo {
+pub(super) struct SimFifo {
     t0: Instant,
     period: Duration,
     lead_refreshes: u64,
     frame_latency: u32,
-    core: DisplayLinkCore,
+    pub(super) core: DisplayLinkCore,
     next_seq: u64,
     /// Last vsync index already claimed by a drawable in the FIFO.
     last_claimed_vsync: u64,
     fifo: VecDeque<QueuedDrawable>,
     /// Recorded `(seq, lag)` for every completed fast/slow drawable.
-    lags: Vec<(u64, Duration)>,
+    pub(super) lags: Vec<(u64, Duration)>,
     draws: u64,
-    skips: u64,
-    skip_ticks: Vec<u64>,
-    static_offset: Duration,
+    pub(super) skips: u64,
+    pub(super) skip_ticks: Vec<u64>,
+    pub(super) static_offset: Duration,
 }
 
 impl SimFifo {
-    fn new(period: Duration, lead_refreshes: u64, frame_latency: u32) -> Self {
+    pub(super) fn new(period: Duration, lead_refreshes: u64, frame_latency: u32) -> Self {
         let t0 = rune_core::time::now();
         let mut core = DisplayLinkCore::new(period);
         let _ = core.start();
@@ -62,7 +62,7 @@ impl SimFifo {
         }
     }
 
-    fn vsync_time(&self, idx: u64) -> Instant {
+    pub(super) fn vsync_time(&self, idx: u64) -> Instant {
         self.t0 + Duration::from_nanos(self.period.as_nanos() as u64 * idx)
     }
 
@@ -84,7 +84,7 @@ impl SimFifo {
     /// Runs one tick `k` with optional `acquire_wait`, `cpu_work`, and extra `extra_queue_depth`
     /// (modeling a stall that pushes the drawable `extra_queue_depth` refreshes past `target`,
     /// capped to `frame_latency`).
-    fn step_tick(
+    pub(super) fn step_tick(
         &mut self,
         k: u64,
         acquire_wait: Duration,
@@ -129,12 +129,12 @@ impl SimFifo {
         }
     }
 
-    fn current_queue_depth(&self, k: u64) -> u64 {
+    pub(super) fn current_queue_depth(&self, k: u64) -> u64 {
         let target_vsync = k + self.lead_refreshes;
         self.last_claimed_vsync.saturating_sub(target_vsync)
     }
 
-    fn flush(&mut self, final_vsync: u64) {
+    pub(super) fn flush(&mut self, final_vsync: u64) {
         self.retire_up_to(final_vsync + 16);
     }
 }
@@ -606,7 +606,9 @@ fn non_drainable_lag_after_healthy_baseline_backs_off_exponentially() {
         d.record_presented(*s, Some(target + lag), PERIOD_60);
         *s += 1;
     };
-    submit_and_present(&mut drain, &mut seq, STEADY_JITTER);
+    for _ in 0..FLOOR_LOWER_CONFIRM_FRAMES {
+        submit_and_present(&mut drain, &mut seq, STEADY_JITTER);
+    }
     assert_eq!(drain.min_seen_lag(), Some(STEADY_JITTER));
 
     // Now every frame lags by 1 refresh even across probe skips (e.g. sustained GPU overload or
@@ -686,9 +688,12 @@ fn discarded_untracked_transactional_stop_and_period_change_behave_cleanly() {
         }
     ));
 
-    // Early presentation (`shown < target`) produces zero lag without underflow.
-    core.note_submitted(106, t0 + PERIOD_60 * 10, Duration::from_millis(1));
-    core.note_presented(106, Some(t0 + PERIOD_60 * 10 - Duration::from_millis(1)));
+    // Early presentation (`shown < target`) produces zero lag without underflow once confirmed.
+    for seq in 106..106 + u64::from(FLOOR_LOWER_CONFIRM_FRAMES) {
+        let target = t0 + PERIOD_60 * (seq - 96) as u32;
+        core.note_submitted(seq, target, Duration::from_millis(1));
+        core.note_presented(seq, Some(target - Duration::from_millis(1)));
+    }
     assert_eq!(core.drain().min_seen_lag(), Some(Duration::ZERO));
 
     // `stop()` and `reset_drain()` clear in-flight / phase while keeping display `min_seen_lag`.
@@ -707,8 +712,11 @@ fn discarded_untracked_transactional_stop_and_period_change_behave_cleanly() {
     assert_eq!(core.drain().min_seen_lag(), None);
     assert_eq!(core.drain().floor(), Duration::ZERO);
 
-    core.note_submitted(107, t0 + PERIOD_120, Duration::from_millis(1));
-    core.note_presented(107, Some(t0 + PERIOD_120));
+    for seq in 109..109 + u64::from(FLOOR_LOWER_CONFIRM_FRAMES) {
+        let target = t0 + PERIOD_120 * (seq - 108) as u32;
+        core.note_submitted(seq, target, Duration::from_millis(1));
+        core.note_presented(seq, Some(target));
+    }
     assert_eq!(core.drain().min_seen_lag(), Some(Duration::ZERO));
     core.reset_display_drain();
     assert_eq!(core.drain().min_seen_lag(), None);
@@ -774,10 +782,10 @@ fn promotion_120hz_steady_offset_ignores_transitional_ramp_ticks_across_pauses()
     assert_eq!(drain_tick(&mut drain, t0, seq), TickDecision::Skip);
     skips += 1;
 
-    // A transitional 80 Hz tick during `AwaitingProbe` must not disturb the probe or `min_seen_lag`.
+    // A transitional 80 Hz tick during `AwaitingProbe` must not disturb the probe or confirm `min_seen_lag`.
     step_drain(&mut drain, t0, &mut seq, fast, Some(PERIOD_120), Some(p80));
     assert!(matches!(drain.phase(), DrainPhase::AwaitingProbe { .. }));
-    assert_eq!(drain.min_seen_lag(), Some(offset));
+    assert_eq!(drain.min_seen_lag(), None);
 
     // Steady 120 Hz post-skip frame lands at 16.67 ms -> latches `floor = 16.67 ms` once.
     step_drain(&mut drain, t0, &mut seq, fast, Some(offset), Some(PERIOD_120));
@@ -795,7 +803,7 @@ fn promotion_120hz_steady_offset_ignores_transitional_ramp_ticks_across_pauses()
             assert_eq!(drain_tick(&mut drain, t0, seq), TickDecision::Draw);
             step_drain(&mut drain, t0, &mut seq, fast, Some(offset), Some(PERIOD_120));
         }
-        assert_eq!(drain.floor(), offset);
+        assert_eq!((drain.floor(), drain.min_seen_lag()), (offset, Some(offset)));
     }
     assert_eq!(skips, 1);
 }
@@ -851,7 +859,8 @@ fn on_time_completion_disarms_pending_skip_and_clears_plateau() {
     let t0 = rune_core::time::now();
     let (plateau, spike, fast) = (PERIOD_120 * 2, PERIOD_120 * 3, Duration::from_millis(1));
     let (mut drain, mut seq) = (PresentDrain::new(), 1u64);
-    step_drain(&mut drain, t0, &mut seq, fast, Some(PERIOD_120), None);
+    for _ in 0..FLOOR_LOWER_CONFIRM_FRAMES { step_drain(&mut drain, t0, &mut seq, fast, Some(PERIOD_120), None); }
+    drain.cancel_pending_skip();
     drain.on_gap();
     // Establish failed plateau (`next_cooldown == 8`), then arm `PendingSkip` via 2 spike frames.
     for _ in 0..2 { step_drain(&mut drain, t0, &mut seq, fast, Some(plateau), None); }
@@ -874,8 +883,9 @@ fn poisoned_min_seen_lag_failed_plateau_backoff_and_excess_lag_recovery() {
     let fast = Duration::from_millis(1);
     let (mut drain, mut seq) = (PresentDrain::new(), 1u64);
 
-    // Poison `min_seen_lag` with a genuine 8.33 ms frame, then settle via gap.
-    step_drain(&mut drain, t0, &mut seq, fast, Some(PERIOD_120), None);
+    // Confirm `min_seen_lag` at 8.33 ms across `FLOOR_LOWER_CONFIRM_FRAMES` steady frames, then settle.
+    for _ in 0..FLOOR_LOWER_CONFIRM_FRAMES { step_drain(&mut drain, t0, &mut seq, fast, Some(PERIOD_120), None); }
+    drain.cancel_pending_skip();
     drain.on_gap();
     assert_eq!(drain.min_seen_lag(), Some(PERIOD_120));
 
@@ -955,7 +965,7 @@ fn drain_diagnostics_tracks_gauges_and_monotonic_probe_counters() {
     assert_eq!((d2.drain_floor_us, d2.drain_last_pre_skip_lag_us, d2.drain_probes_unchanged, d2.drain_floor_latches), (0, 0, 1, 1));
 
     // 3. Inconclusive probes (CPU overrun + Metal discard).
-    step_drain(&mut drain, t0, &mut seq, fast, Some(STEADY_JITTER), None);
+    for _ in 0..FLOOR_LOWER_CONFIRM_FRAMES { step_drain(&mut drain, t0, &mut seq, fast, Some(STEADY_JITTER), None); }
     for (cpu, post_lag) in [(PERIOD_120, Some(offset)), (fast, None)] {
         step_drain(&mut drain, t0, &mut seq, fast, Some(offset), None);
         step_drain(&mut drain, t0, &mut seq, fast, Some(offset), None);

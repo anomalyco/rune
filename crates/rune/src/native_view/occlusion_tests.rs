@@ -924,3 +924,54 @@ fn suppress_under_punch_paints_fill_preserves_draw_and_invalidates_keep() {
     cpu_boot::paint(&scene2, &mut CpuTarget::new(&mut bgra, w, h), 1).expect("cpu_boot punched");
     assert_eq!(&bgra[at..at + 4], &[0, 0, 0, 0], "unsuppressed under-host must punch alpha to 0");
 }
+
+#[test]
+fn el_occludes_false_excludes_overlay_from_native_view_occluders() {
+    struct State {
+        slot: NativeView,
+        bezel_occludes: bool,
+    }
+
+    let slot = NativeView::new();
+    let mut rt = Runtime::new(
+        State {
+            slot: slot.clone(),
+            bezel_occludes: false,
+        },
+        |s, _| {
+            el().size(240.0, 180.0)
+                .child(
+                    el().key("host")
+                        .absolute(10.0, 10.0)
+                        .size(200.0, 140.0)
+                        .native_view(&s.slot),
+                )
+                .child(
+                    el().key("bezel")
+                        .absolute(10.0, 10.0)
+                        .size(200.0, 140.0)
+                        .fill(rgb(0.1, 0.1, 0.1))
+                        .occludes(s.bezel_occludes),
+                )
+        },
+        (240.0, 180.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(
+        rt.native_views()[0].occluders.is_empty(),
+        "occludes(false) must skip native_view cutout"
+    );
+
+    rt.update(|s, tx| {
+        s.bezel_occludes = true;
+        tx.instant();
+    });
+    rt.frame(0.016);
+    assert_eq!(
+        rt.native_views()[0].occluders.len(),
+        1,
+        "re-enabling occludes(true) must record occluder"
+    );
+    assert!(rt.native_views()[0].occluders[0].is_opaque());
+}

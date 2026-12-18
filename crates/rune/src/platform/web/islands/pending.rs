@@ -1,6 +1,7 @@
 //! Pending web island specs (`PendingIsland`), builders from `App<S>` / `WebIsland<S>`,
 //! and the public `rune::web::mount_island` entry point.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use crate::app::{IslandControl, IslandHandle, OnWindow, SharedCore};
@@ -17,7 +18,7 @@ pub(crate) struct PendingIsland {
     pub(super) id: u64,
     pub(super) canvas_id: String,
     pub(super) window_key: String,
-    pub(super) title: &'static str,
+    pub(super) title: Cow<'static, str>,
     pub(super) size: (f32, f32),
     pub(super) fit_height: bool,
     pub(super) transparent: bool,
@@ -61,7 +62,7 @@ impl PendingIsland {
             id: q.id,
             window_key: q.canvas_id.clone(),
             canvas_id: q.canvas_id,
-            title: "",
+            title: Cow::Borrowed(""),
             size: q.size,
             fit_height: q.fit_height,
             transparent: q.transparent,
@@ -190,7 +191,7 @@ pub(crate) fn pending_from_erased(
     let automation = super::super::app::resolve_web_automation(web_automation);
     #[cfg(debug_assertions)]
     let dev_state_key =
-        has_dev_state.then(|| super::super::dev_state::storage_key(title, Some(&canvas_id)));
+        has_dev_state.then(|| super::super::dev_state::storage_key(&title, Some(&canvas_id)));
     #[cfg(debug_assertions)]
     let restore_key = dev_state_key.clone();
     let start = wrap_start_with_startup_drain(launcher.into_start(

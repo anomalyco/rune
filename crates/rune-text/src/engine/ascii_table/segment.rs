@@ -9,7 +9,12 @@ pub(crate) const INLINE_DIRTY_SPANS: usize = 8;
 pub(crate) const MAX_DIRTY_SPANS: usize = 512;
 const MAX_RAW_DIRTY_SPANS: usize = 8_192;
 const BYTES_PER_DIRTY_SPAN_BUDGET: usize = 64;
-const MIN_SEGMENT_CLEAN_BYTES: usize = 16;
+/// Minimum clean bytes for a single-span plan (keeps shaping at one call on fewer bytes while
+/// unlocking cross-line and incremental edit reuse).
+pub(super) const MIN_SINGLE_SEGMENT_CLEAN_BYTES: usize = 8;
+/// Minimum clean bytes for multi-span plans (avoids splitting one shaping call into many just to
+/// skip a handful of bytes on variable runs).
+pub(super) const MIN_SEGMENT_CLEAN_BYTES: usize = 16;
 
 /// Non-overlapping padded dirty spans inside a plain-ASCII run requiring `harfrust` shaping.
 pub struct SegmentPlan {
@@ -42,7 +47,10 @@ impl AsciiShapeTable {
         whole_text: bool,
     ) -> Option<SegmentPlan> {
         let n = bytes.len();
-        if self.segment_pad == 0 || n < MIN_SEGMENT_CLEAN_BYTES + 2 || u32::try_from(n).is_err() {
+        if self.segment_pad == 0
+            || n < MIN_SINGLE_SEGMENT_CLEAN_BYTES + 2
+            || u32::try_from(n).is_err()
+        {
             return None;
         }
         let mut allowed = self.eligible_mask;
@@ -128,10 +136,17 @@ impl AsciiShapeTable {
         if len > MAX_DIRTY_SPANS {
             dirty_bytes = coalesce_dirty_spans(&mut overflow, n)?;
             len = overflow.len();
-        } else if n.saturating_sub(dirty_bytes) < MIN_SEGMENT_CLEAN_BYTES
-            || (len > INLINE_DIRTY_SPANS && dirty_bytes > n / 2)
-        {
-            return None;
+        } else {
+            let min_clean = if len == 1 {
+                MIN_SINGLE_SEGMENT_CLEAN_BYTES
+            } else {
+                MIN_SEGMENT_CLEAN_BYTES
+            };
+            if n.saturating_sub(dirty_bytes) < min_clean
+                || (len > INLINE_DIRTY_SPANS && dirty_bytes > n / 2)
+            {
+                return None;
+            }
         }
         Some(SegmentPlan { inline, overflow, len, dirty_bytes })
     }

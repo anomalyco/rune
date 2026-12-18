@@ -5,9 +5,9 @@ use std::sync::OnceLock;
 
 #[doc(hidden)]
 pub use rune_unicode::{
-    GraphemeIndices, Graphemes, WordBoundIndices, ceil_grapheme_boundary, floor_grapheme_boundary,
-    grapheme_indices, graphemes, next_grapheme_boundary, prev_grapheme_boundary,
-    split_word_bound_indices,
+    GeneralCategory, GraphemeIndices, Graphemes, WordBoundIndices, ceil_grapheme_boundary,
+    floor_grapheme_boundary, general_category, grapheme_indices, graphemes, next_grapheme_boundary,
+    prev_grapheme_boundary, split_word_bound_indices,
 };
 
 static WORDS_HOOK: OnceLock<fn(&str) -> Vec<usize>> = OnceLock::new();

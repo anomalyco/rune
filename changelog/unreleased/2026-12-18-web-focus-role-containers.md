@@ -1,0 +1,1 @@
+- **Preserve composite widget and document roles on the web focus proxy (`rune-el`):** Map `Role::ListBox`, `Menu`, `MenuBar`, `Tree`, `TabList`, `TabPanel`, `RadioGroup`, `Toolbar`, `Grid`, `TreeGrid`, and `Document` to their WAI-ARIA roles in `roles::focus_role` instead of falling back to `"group"` when those containers receive focus.

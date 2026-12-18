@@ -303,6 +303,12 @@ impl Pixels {
             .gamut()
     }
 
+    /// Stub handles only carry empty or unscanned raw RGBA buffers, so they report `false`.
+    #[doc(hidden)]
+    pub fn is_opaque(&self) -> bool {
+        false
+    }
+
     #[doc(hidden)]
     pub fn signature(&self) -> (u64, u64) {
         let frame = self.inner.lock().unwrap_or_else(|e| e.into_inner());

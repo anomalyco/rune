@@ -1,0 +1,1 @@
+- **Keep `ScrollOverflow` edge chevrons out of keyboard focus order (`rune-kit-core`):** Add `.focusable(false).no_focus_ring()` to `ScrollOverflow`'s `overflow-start` and `overflow-end` edge chevrons so `El::on_press` promoting them to role `button` does not turn them into invisible, unlabeled `Tab` stops under `Cx::web_focus()` (matching the widget's documented contract).

@@ -64,6 +64,18 @@ pub(crate) fn is_software_adapter(info: &rune_gpu::AdapterInfo) -> bool {
         || is_software_adapter_name(&info.driver_info)
 }
 
+/// Classifies an attached web GPU adapter into [`crate::RenderTier::HardwareGpu`] or
+/// [`crate::RenderTier::SoftwareGpu`], reusing [`crate::render::render_tier_for_adapter`] while
+/// also catching WebGPU/WebGL2 software rasterizer metadata when a browser omits
+/// `GPUAdapterInfo.isFallbackAdapter`.
+pub(crate) fn render_tier_for_adapter(info: &rune_gpu::AdapterInfo) -> crate::RenderTier {
+    if is_software_adapter(info) {
+        crate::RenderTier::SoftwareGpu
+    } else {
+        crate::render::render_tier_for_adapter(info)
+    }
+}
+
 /// Validates an acquired web adapter against the `reject_software` policy before creating a
 /// device or locking the canvas to a GPU context.
 pub(crate) fn check_adapter(info: &rune_gpu::AdapterInfo, reject_software: bool) -> Result<(), String> {

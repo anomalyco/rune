@@ -226,6 +226,10 @@ impl DisplayLinkCore {
         self.precise_scroll_until.is_some_and(|until| now <= until)
     }
 
+    fn is_interactive(&self, now: Instant) -> bool {
+        self.steering.is_steered(now) || self.is_precise_scrolling(now)
+    }
+
     #[doc(hidden)]
     pub fn steering(&self) -> Steering {
         self.steering
@@ -414,12 +418,14 @@ impl DisplayLinkCore {
         let (next, skip) = match candidate {
             Opportunity::Tick(target) => {
                 let was_rested = rested(self.last_present, self.last_target, now, self.period);
-                match self.drain.on_tick_opportunity(
+                let interactive = self.is_interactive(now);
+                match self.drain.on_tick_opportunity_with_input(
                     self.last_target,
                     target,
                     self.period,
                     was_rested,
                     urgent,
+                    interactive,
                 ) {
                     TickDecision::Draw => (Opportunity::Tick(target), None),
                     TickDecision::Skip => {

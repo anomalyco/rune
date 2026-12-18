@@ -61,6 +61,8 @@ pub struct ExportMeta {
     pub pacing_mode: Option<&'static str>,
     /// Optional active pacing frame-rate cap in Hz (omitted from JSON when `None`).
     pub pacing_cap: Option<u32>,
+    /// Optional static active renderer label (omitted from JSON when `None`).
+    pub renderer: Option<&'static str>,
 }
 
 impl Default for ExportMeta {
@@ -88,6 +90,7 @@ impl Default for ExportMeta {
             display_max_hz: None,
             pacing_mode: None,
             pacing_cap: None,
+            renderer: None,
         }
     }
 }
@@ -126,6 +129,12 @@ impl ExportMeta {
     #[inline]
     pub const fn with_pacing_cap(mut self, cap: Option<u32>) -> Self {
         self.pacing_cap = cap;
+        self
+    }
+
+    #[inline]
+    pub const fn with_renderer(mut self, renderer: &'static str) -> Self {
+        self.renderer = Some(renderer);
         self
     }
 }

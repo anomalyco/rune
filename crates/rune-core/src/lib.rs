@@ -52,6 +52,7 @@ pub mod network;
 #[doc(hidden)]
 pub mod offscreen_latch;
 pub mod prefs;
+pub mod process;
 #[doc(hidden)]
 pub mod render_used;
 pub mod renderer_kind;

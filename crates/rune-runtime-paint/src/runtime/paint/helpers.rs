@@ -416,3 +416,21 @@ impl PaintHelpersCoreExt for RuntimeCore {
     let pat = crate::text::DecoPattern { mode: crate::text::DecoPattern::WAVY, thickness: t, period: (6.0 * k).max(1.0), aux: k, phase: 0.0 };
     out.push(deco_line_inst([start, y.round(), w, 2.0 * k + t], color, pat, clip, fade));
 }
+
+/// Maximum stepped `DotCycle` wake cadence in Hz while rendering on `RendererKind::Cpu`.
+///
+/// GPU renderers (and macOS Core Animation offload) keep the cycle's full `effective_fps()`.
+pub(crate) const CPU_DOT_CYCLE_MAX_HZ: f64 = 10.0;
+
+/// Returns `(hz, interval_s)` for a stepped `DotCycle` wake, capping rates above
+/// `CPU_DOT_CYCLE_MAX_HZ` on `RendererKind::Cpu` while leaving GPU and lower rates unchanged.
+#[inline]
+pub(crate) fn dot_cycle_wake_rate(spec: &crate::DotCycle, cpu: bool) -> Option<(f64, f64)> {
+    let dt = spec.frame_interval()?;
+    let hz = f64::from(spec.effective_fps());
+    if cpu && hz > CPU_DOT_CYCLE_MAX_HZ {
+        Some((CPU_DOT_CYCLE_MAX_HZ, 1.0 / CPU_DOT_CYCLE_MAX_HZ))
+    } else {
+        Some((hz, dt))
+    }
+}

@@ -89,7 +89,7 @@ pub fn parse(input: &str) -> Result<Document<'_>, JsonError> {
 /// Parses `input` into a new [`Document`] using explicit [`ParseOptions`].
 pub fn parse_with(input: &str, options: ParseOptions) -> Result<Document<'_>, JsonError> {
     let mut tape = Tape::new();
-    run_parser(&mut tape, input, options)?;
+    run_parser(&mut tape, input, options, true)?;
     Ok(Document::new(tape, input))
 }
 
@@ -109,7 +109,16 @@ pub fn parse_into_with<'a>(
     input: &'a str,
     options: ParseOptions,
 ) -> Result<Node<'a>, JsonError> {
-    run_parser(tape, input, options)?;
+    parse_into_with_mode(tape, input, options, true)
+}
+
+pub(crate) fn parse_into_with_mode<'a>(
+    tape: &'a mut Tape,
+    input: &'a str,
+    options: ParseOptions,
+    clear_on_err: bool,
+) -> Result<Node<'a>, JsonError> {
+    run_parser(tape, input, options, clear_on_err)?;
     Ok(tape.root(input))
 }
 
@@ -124,7 +133,12 @@ pub fn parse_owned_with(input: &str, options: ParseOptions) -> Result<Value, Jso
     Ok(doc.root().to_value())
 }
 
-fn run_parser(tape: &mut Tape, input: &str, options: ParseOptions) -> Result<(), JsonError> {
+fn run_parser(
+    tape: &mut Tape,
+    input: &str,
+    options: ParseOptions,
+    clear_on_err: bool,
+) -> Result<(), JsonError> {
     tape.clear();
     tape.unique_keys = options.reject_duplicate_keys;
     let mut parser = Parser {
@@ -137,7 +151,9 @@ fn run_parser(tape: &mut Tape, input: &str, options: ParseOptions) -> Result<(),
         state: Expect::Value,
     };
     if let Err(err) = parser.parse() {
-        parser.tape.clear();
+        if clear_on_err {
+            parser.tape.clear();
+        }
         return Err(err);
     }
     Ok(())

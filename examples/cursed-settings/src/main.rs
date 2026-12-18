@@ -158,7 +158,7 @@ fn page(p: Page) -> impl Fn(&mut Cursed) {
 fn main() {
     rune::run_with(
         AppSpec {
-            title: "Settings",
+            title: "Settings".into(),
             size: (960.0, 660.0),
             min_size: Some((860.0, 600.0)),
             init: Cursed::new,

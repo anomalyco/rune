@@ -1,26 +1,30 @@
 //! A page's frames painted on the CPU (`render::cpu_boot`), from the module's first frame until
 //! WebGPU takes over, and for good where it never does. The painter keeps a BGRA buffer of the
 //! frame it painted last and says which rectangles changed; those go to a 2D canvas under the
-//! GPU's, swizzled to RGBA into a bounded `<= 256`-row reusable JS-heap `ImageData` strip and
+//! GPU's, swizzled to RGBA into a bounded (`<= 256`-row mobile, `<= 512`-row desktop, `<= 4 MiB`) reusable JS-heap `ImageData` strip and
 //! uploaded in horizontal `putImageData(imageData, 0, dstY, x0, 0, rw, chunkH)` slices
 //! (`cpu_canvas.js`). The GPU's canvas lies over it, see-through until the GPU's first frame is
 //! done (`web.rs`), and takes the page's input all along.
+
+mod gl;
 
 use std::cell::Cell;
 
 use wasm_bindgen::{JsCast, JsValue, prelude::*};
 
 use super::web_math::cpu_canvas::{
-    CPU_IMAGE_STRIP_MAX_ROWS, CpuBackingCap, CpuBackingPrep, CpuGiveBackOutcome, NeedsGpuLogMask,
-    WebCpuNeedsGpuAction, check_in_place_2d_context, classify_cpu_needs_gpu,
-    cpu_backing_scale_for_size, cpu_effective_native_size, cpu_strip_height, dirty_rect_strip_slices,
-    plan_cpu_backing_prep_with_dom, plan_cpu_give_back, swizzle_bgra_strip_to_rgba,
+    CpuBackingCap, CpuBackingPrep, CpuGiveBackOutcome, NeedsGpuLogMask, WebCpuNeedsGpuAction,
+    check_in_place_2d_context, classify_cpu_needs_gpu, cpu_backing_scale_for_size,
+    cpu_effective_native_size, cpu_strip_height, dirty_rect_strip_slices,
+    plan_cpu_backing_prep_with_dom, plan_cpu_give_back, strip_max_rows, swizzle_bgra_strip_to_rgba,
 };
 use crate::render::cpu_boot::{CpuPainter, NeedsGpu, Scene, Target};
 use crate::runtime::RuntimeCore;
 
 #[wasm_bindgen(module = "/src/platform/web/cpu_canvas.js")]
 extern "C" {
+    #[wasm_bindgen(js_name = isMobileHost)]
+    fn is_mobile_host() -> bool;
     #[wasm_bindgen(catch, js_name = putRgbaStrip)]
     fn put_rgba_strip(
         ctx: &web_sys::CanvasRenderingContext2d,
@@ -33,12 +37,23 @@ extern "C" {
     ) -> Result<bool, JsValue>;
 }
 
+pub(super) enum Backend {
+    Canvas2d {
+        ctx: web_sys::CanvasRenderingContext2d,
+        /// Reusable bounded `w x min(h, 256)` `ImageData` strip in JS-heap memory.
+        image: Option<web_sys::ImageData>,
+    },
+    WebGl2(gl::GlUploader),
+    /// Discharged WebGL2 underlay after `give_back(true)` or `disable_gl`; replaced on next `paint`.
+    Released,
+}
+
 pub(super) struct CpuCanvas {
-    /// Overlay GPU canvas this 2D canvas sits beneath (`CpuCanvas::under`), or `None` when
+    /// Overlay GPU canvas this sibling sits beneath (`CpuCanvas::under`), or `None` when
     /// painting directly onto the host's own inline `<canvas>` (`CpuCanvas::on`).
     over: Option<web_sys::HtmlCanvasElement>,
     canvas: web_sys::HtmlCanvasElement,
-    ctx: web_sys::CanvasRenderingContext2d,
+    backend: Backend,
     painter: CpuPainter,
     transparent: bool,
     /// The frame painted last, `size.0 * 4` bytes a row, B, G, R, A.
@@ -49,15 +64,11 @@ pub(super) struct CpuCanvas {
     /// Backing resolution cap tier (`Boot` while `PendingGpu`, `Permanent` on `CpuOnly` or
     /// fallback/recovery, `Native` when scaled backing is disabled).
     cap: CpuBackingCap,
-    /// Reusable Wasm-side RGBA strip scratch (`<= w * min(h, 256) * 4` bytes), swizzled from
-    /// `self.buffer` before calling `put_rgba_strip` so Wasm memory growth never invalidates JS views.
+    /// Reusable Wasm-side RGBA strip scratch (high-water, `<= 4 MiB`), freed on WebGL2/shrink/drop.
     rgba_strip: Vec<u8>,
-    /// Reusable bounded `w x min(h, 256)` `ImageData` strip in the page's own memory: an
-    /// `ImageData` backed directly by WASM linear memory takes Chromium tens of milliseconds to
-    /// put, whereas uploading dirty rectangles in `<= 256`-row horizontal slices through a
-    /// bounded JS-heap strip avoids per-scanline WASM<->JS crossings and bounds JS heap to
-    /// `<= 1.26 MiB` at `1290 px` width instead of a `13.76 MiB` full-viewport `ImageData`.
-    image: Option<web_sys::ImageData>,
+    gl_disabled: bool,
+    boot_frames: u8,
+    wake: Option<super::EventLoopProxy<super::Wake>>,
     /// Whether the last painted frame used `Scene::degraded(true)` fallback mode (so hand-over
     /// drift counting skips comparing deliberately degraded CPU pixels against the GPU frame).
     last_degraded: bool,
@@ -88,9 +99,11 @@ pub(super) struct Cost {
 thread_local! {
     /// Whether the page asked for each frame's cost, read once.
     static STATS: Cell<Option<bool>> = const { Cell::new(None) };
+    /// Whether the host is mobile/tablet (retains the 256-row strip cap), read once.
+    static IS_MOBILE: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
-fn create_2d_context(
+pub(super) fn create_2d_context(
     canvas: &web_sys::HtmlCanvasElement,
     transparent: bool,
 ) -> Option<web_sys::CanvasRenderingContext2d> {
@@ -123,10 +136,11 @@ impl CpuCanvas {
         ctx: web_sys::CanvasRenderingContext2d,
         transparent: bool,
     ) -> CpuCanvas {
+        let gl_disabled = over.is_none();
         CpuCanvas {
             over,
             canvas,
-            ctx,
+            backend: Backend::Canvas2d { ctx, image: None },
             painter: CpuPainter::new(1),
             transparent,
             buffer: Vec::new(),
@@ -134,7 +148,9 @@ impl CpuCanvas {
             scale: 1.0,
             cap: CpuBackingCap::Permanent,
             rgba_strip: Vec::new(),
-            image: None,
+            gl_disabled,
+            boot_frames: 0,
+            wake: None,
             last_degraded: false,
             logged_needs_gpu: NeedsGpuLogMask::default(),
             #[cfg(all(target_os = "unknown", feature = "web-video"))]
@@ -211,7 +227,9 @@ impl CpuCanvas {
     pub(super) fn on_host_resized(&mut self) {
         if self.over.is_none() {
             self.painter.forget();
-            self.ctx.set_image_smoothing_enabled(false);
+            if let Backend::Canvas2d { ctx, .. } = &self.backend {
+                ctx.set_image_smoothing_enabled(false);
+            }
         }
     }
 
@@ -267,45 +285,63 @@ impl CpuCanvas {
             Some(s) => (s.size.0.max(1), s.size.1.max(1), s.scale),
             None => (size.0.max(1), size.1.max(1), native_scale),
         };
+        #[cfg(all(target_os = "unknown", feature = "web-video"))]
+        let allow_gl = !self.had_surfaces
+            && match &scaled {
+                Some(s) => s.surfaces.is_empty(),
+                None => app.rt().surfaces.is_empty(),
+            };
+        #[cfg(not(all(target_os = "unknown", feature = "web-video")))]
+        let allow_gl = true;
+        let wants_gl = self.should_promote_gl(allow_gl);
+        let has_surface = match &self.backend {
+            Backend::Canvas2d { image, .. } => image.is_some(),
+            Backend::WebGl2(_) => true,
+            Backend::Released => false,
+        };
         let dom_size = (self.canvas.width(), self.canvas.height());
-        match plan_cpu_backing_prep_with_dom(self.size, dom_size, (w, h), self.image.is_some()) {
+        let mut full_upload = false;
+        match plan_cpu_backing_prep_with_dom(self.size, dom_size, (w, h), has_surface) {
             CpuBackingPrep::ResizeAndReset => {
                 self.sync_bounds();
-                // A new size clears the canvas, and the buffer starts again: every tile paints.
-                self.canvas.set_width(w);
-                self.canvas.set_height(h);
-                // Resizing resets the 2D context state back to defaults.
-                self.ctx.set_image_smoothing_enabled(false);
-                self.painter.forget();
-                self.image = self
-                    .ctx
-                    .create_image_data_with_sw_and_sh(f64::from(w), f64::from(cpu_strip_height(h)))
-                    .ok();
-                if self.image.is_none() {
-                    self.buffer = Vec::new();
-                    self.rgba_strip = Vec::new();
-                    self.size = (0, 0);
-                    self.last_degraded = false;
-                    self.canvas.set_width(0);
-                    self.canvas.set_height(0);
-                    return Err(NeedsGpu::Target);
+                if !matches!(self.backend, Backend::Released) {
+                    self.canvas.set_width(w);
+                    self.canvas.set_height(h);
                 }
+                self.painter.forget();
+                let strip_h = cpu_strip_height(w, h, is_mobile());
+                if let Backend::Canvas2d { ctx, image } = &mut self.backend {
+                    ctx.set_image_smoothing_enabled(false);
+                    *image = (!wants_gl)
+                        .then(|| ctx.create_image_data_with_sw_and_sh(f64::from(w), f64::from(strip_h)).ok())
+                        .flatten();
+                    if !wants_gl && image.is_none() {
+                        self.buffer = Vec::new();
+                        self.rgba_strip = Vec::new();
+                        self.size = (0, 0);
+                        self.last_degraded = false;
+                        self.canvas.set_width(0); self.canvas.set_height(0);
+                        return Err(NeedsGpu::Target);
+                    }
+                }
+                let max_strip_bytes = (w as usize).saturating_mul(strip_h as usize).saturating_mul(4);
+                if self.rgba_strip.capacity() > max_strip_bytes { self.rgba_strip = Vec::new(); }
                 self.buffer.clear();
                 self.buffer.resize(w as usize * h as usize * 4, 0);
                 self.size = (w, h);
+                full_upload = true;
             }
             CpuBackingPrep::ReallocStripAndForget => {
                 self.painter.forget();
-                self.image = self
-                    .ctx
-                    .create_image_data_with_sw_and_sh(f64::from(w), f64::from(cpu_strip_height(h)))
-                    .ok();
-                if self.image.is_none() {
-                    self.rgba_strip = Vec::new();
-                    self.size = (0, 0);
-                    self.last_degraded = false;
-                    return Err(NeedsGpu::Target);
+                if let Backend::Canvas2d { ctx, image } = &mut self.backend && !wants_gl {
+                    let strip_h = cpu_strip_height(w, h, is_mobile());
+                    *image = ctx.create_image_data_with_sw_and_sh(f64::from(w), f64::from(strip_h)).ok();
+                    if image.is_none() {
+                        self.rgba_strip = Vec::new(); self.size = (0, 0); self.last_degraded = false;
+                        return Err(NeedsGpu::Target);
+                    }
                 }
+                full_upload = true;
             }
             CpuBackingPrep::Keep => {}
         }
@@ -523,13 +559,16 @@ impl CpuCanvas {
         self.last_degraded = degraded;
         let put = crate::time::now();
         let measure = stats_wanted();
-        let Some((px, swizzle_us)) = self.upload_rects(&painted.rects, w, h, measure) else {
+        let Some((px, swizzle_us)) = self.upload_frame(&painted.rects, w, h, full_upload, allow_gl, measure) else {
             self.rgba_strip = Vec::new();
             self.size = (0, 0);
             self.last_degraded = false;
             self.painter.forget();
             return Err(NeedsGpu::Target);
         };
+        if matches!(self.cap, CpuBackingCap::Boot) {
+            self.boot_frames = self.boot_frames.saturating_add(1);
+        }
         app.rt_mut().record_presented_damage_u32_at_scale(&painted.rects, effective_scale);
         #[cfg(all(target_os = "unknown", feature = "web-video"))]
         {
@@ -539,13 +578,15 @@ impl CpuCanvas {
                 None => rt.surfaces.as_slice(),
             };
             let mut drew_any = false;
-            for draw in surfaces {
-                if draw.surface.draw_to_canvas_2d(&self.ctx, draw).unwrap_or(false) {
-                    drew_any = true;
+            if let Backend::Canvas2d { ctx, .. } = &self.backend {
+                for draw in surfaces {
+                    if draw.surface.draw_to_canvas_2d(ctx, draw).unwrap_or(false) {
+                        drew_any = true;
+                    }
                 }
             }
             if drew_any || self.had_surfaces {
-                // Composited surfaces live on `self.ctx` rather than `self.buffer`; reset tile
+                // Composited surfaces live on `ctx` rather than `self.buffer`; reset tile
                 // hashes so the next CPU frame refreshes pixels cleanly beneath moved or cleared
                 // surfaces without ghosting.
                 self.painter.forget();
@@ -568,24 +609,20 @@ impl CpuCanvas {
         Ok((cost, comp_animating))
     }
 
-    /// Swizzles and uploads `rects` from `self.buffer` in `<= 256`-row horizontal strips.
+    /// Swizzles and uploads `rects` from `self.buffer` in bounded horizontal strips.
     ///
     /// Runs Wasm BGRA->RGBA swizzle into `self.rgba_strip` BEFORE calling `put_rgba_strip` so
     /// any `Vec` growth happens before `wasm-bindgen` creates its transient `Uint8Array` view.
-    fn upload_rects(
-        &mut self,
-        rects: &[[u32; 4]],
-        w: u32,
-        h: u32,
-        measure: bool,
-    ) -> Option<(u64, f64)> {
-        let image = self.image.as_ref()?;
+    pub(super) fn upload_rects_2d(&mut self, rects: &[[u32; 4]], w: u32, h: u32, measure: bool) -> Option<(u64, f64)> {
+        let Backend::Canvas2d { ctx, image } = &self.backend else { return None };
+        let image = image.as_ref()?;
+        let max_rows = strip_max_rows(w, is_mobile());
         let mut px = 0u64;
         let mut swizzle_us = 0.0f64;
         for &rect in rects {
-            for upload in dirty_rect_strip_slices(w, h, rect, CPU_IMAGE_STRIP_MAX_ROWS) {
+            for upload in dirty_rect_strip_slices(w, h, rect, max_rows) {
                 let began = measure.then(crate::time::now);
-                let ok = swizzle_bgra_strip_to_rgba(
+                let out_len = swizzle_bgra_strip_to_rgba(
                     &self.buffer[upload.byte_start..upload.byte_end],
                     w,
                     upload.x0,
@@ -597,18 +634,10 @@ impl CpuCanvas {
                 if let Some(t0) = began {
                     swizzle_us += crate::time::now().saturating_duration_since(t0).as_secs_f64() * 1e6;
                 }
-                if !ok {
+                let Some(out_len) = out_len else {
                     return None;
-                }
-                match put_rgba_strip(
-                    &self.ctx,
-                    image,
-                    &self.rgba_strip,
-                    upload.x0,
-                    upload.y0,
-                    upload.rw,
-                    upload.rh,
-                ) {
+                };
+                match put_rgba_strip(ctx, image, &self.rgba_strip[..out_len], upload.x0, upload.y0, upload.rw, upload.rh) {
                     Ok(true) => px += u64::from(upload.rw) * u64::from(upload.rh),
                     Ok(false) | Err(_) => return None,
                 }
@@ -624,7 +653,11 @@ impl CpuCanvas {
         if self.size != (w, h) { return; }
         let mut dirty = Vec::new();
         if !windows.paint_cpu_over(&mut self.buffer, (w, h), &mut dirty) { return; }
-        if self.upload_rects(&dirty, w, h, false).is_none() {
+        #[cfg(all(target_os = "unknown", feature = "web-video"))]
+        let allow_gl = !self.had_surfaces;
+        #[cfg(not(all(target_os = "unknown", feature = "web-video")))]
+        let allow_gl = true;
+        if self.upload_frame(&dirty, w, h, false, allow_gl, false).is_none() {
             self.rgba_strip = Vec::new();
         }
         self.painter.forget();
@@ -660,12 +693,12 @@ impl CpuCanvas {
         if all {
             self.buffer = Vec::new();
             self.rgba_strip = Vec::new();
-            self.image = None;
+            self.dispose_gl_if_active();
+            if let Backend::Canvas2d { image, .. } = &mut self.backend {
+                *image = None;
+            }
             self.size = (0, 0);
             self.last_degraded = false;
-            // A 0x0 canvas frees the browser's 2D backing store immediately instead of waiting for
-            // GC; the next `paint()` sees `self.size != (w, h)`, resizes the canvas, and restores
-            // `ctx.set_image_smoothing_enabled(false)` after the HTML spec's context-state reset.
             self.canvas.set_width(0);
             self.canvas.set_height(0);
         }
@@ -675,9 +708,8 @@ impl CpuCanvas {
     /// The frame painted last: B, G, R, A, `size.0 * 4` bytes a row.
     pub(super) fn pixels(&self) -> &[u8] { &self.buffer }
 
-    /// Releases the 2D backing store immediately (a 0x0 canvas holds no backing pixels) and
-    /// removes the sibling canvas when created via [`Self::under`], leaving an in-place host
-    /// canvas in the DOM.
+    /// Releases the backing store immediately and removes the sibling canvas when created via
+    /// [`Self::under`], leaving an in-place host canvas in the DOM.
     pub(super) fn remove(self) {
         drop(self);
     }
@@ -687,7 +719,10 @@ impl Drop for CpuCanvas {
     fn drop(&mut self) {
         self.buffer = Vec::new();
         self.rgba_strip = Vec::new();
-        self.image = None;
+        self.dispose_gl_if_active();
+        if let Backend::Canvas2d { image, .. } = &mut self.backend {
+            *image = None;
+        }
         self.canvas.set_width(0);
         self.canvas.set_height(0);
         if self.over.is_some() {
@@ -726,6 +761,15 @@ fn native_scene_for_attribution<'a>(
         scene = scene.lcd(false);
     }
     scene
+}
+
+/// Whether the host browser is mobile/tablet (or unknown), keeping the 256-row strip cap.
+pub(super) fn is_mobile() -> bool {
+    IS_MOBILE.get().unwrap_or_else(|| {
+        let mobile = is_mobile_host();
+        IS_MOBILE.set(Some(mobile));
+        mobile
+    })
 }
 
 /// Whether the page attached `globalThis.__runeCpuFrames` to collect per-frame CPU timings.

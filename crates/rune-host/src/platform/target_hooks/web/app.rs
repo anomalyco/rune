@@ -1,6 +1,7 @@
 //! Non-generic web application and island erasure boundary decoupling `app/run.rs` and
 //! `window/spec/erased.rs` (and the future `rune-host` crate) from `platform::web`.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use crate::app::shell_hooks::{MenuGuard, ShortcutsGuard};
@@ -195,7 +196,7 @@ impl WebAppLauncher {
 
 /// Type-erased unstarted web `App<S>` carrying all non-generic metadata needed by `platform::web`.
 #[doc(hidden)] pub struct ErasedWebApp {
-    #[doc(hidden)] pub title: &'static str,
+    #[doc(hidden)] pub title: Cow<'static, str>,
     #[doc(hidden)] pub size: (f32, f32),
     #[doc(hidden)] pub primary_window_key: String,
     #[doc(hidden)] pub explicit_window_key: Option<String>,
@@ -256,7 +257,7 @@ impl ErasedWebApp {
         let shared = app.shared.core.clone();
         #[cfg(debug_assertions)]
         let has_dev_state = app.dev_state.is_some();
-        let title = app.spec.title;
+        let title = app.spec.title.clone();
         let size = app.spec.size;
         let document = app.web_document;
         let web_automation = app.web_automation;

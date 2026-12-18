@@ -23,7 +23,8 @@ use rune_win32::Win32::UI::Input::Touch::{
     TOUCHEVENTF_UP, TOUCHINPUT,
 };
 use rune_win32::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, PT_MOUSE, PT_PEN, PT_TOUCH, PT_TOUCHPAD, WHEEL_DELTA, WM_CAPTURECHANGED,
+    GetClientRect, HTCAPTION, PT_MOUSE, PT_PEN, PT_TOUCH, PT_TOUCHPAD, WHEEL_DELTA,
+    WM_CAPTURECHANGED,
     WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERUP,
@@ -62,12 +63,13 @@ pub(crate) unsafe fn handle_pointer_message(
             let y = i32::from(get_y_lparam(lparam as u32));
             let position = PhysicalPosition::new(f64::from(x), f64::from(y));
 
-            let (was_inside, has_pressed, capture_count_zero) = {
+            let (was_inside, has_pressed, capture_count_zero, has_pending_drag) = {
                 let state = userdata.window_state_lock();
                 (
                     state.mouse.cursor_flags().contains(CursorFlags::IN_WINDOW),
                     state.mouse.pressed_buttons != 0,
                     state.mouse.capture_count == 0,
+                    state.pending_drag.is_some(),
                 )
             };
             if has_pressed {
@@ -78,15 +80,37 @@ pub(crate) unsafe fn handle_pointer_message(
                     let lost = {
                         let mut state = userdata.window_state_lock();
                         let mouse = &mut state.mouse;
-                        let mask = drain_released_move_buttons(wparam, true, &mut mouse.pressed_buttons);
+                        let mask =
+                            drain_released_move_buttons(wparam, true, &mut mouse.pressed_buttons);
                         if mask != 0 {
                             mouse.clear_capture_tracking();
+                            state.pending_drag = None;
                         }
                         mask != 0
                     };
                     if lost {
                         userdata.send_window_event(window_id, WindowEvent::CaptureLost);
                     }
+                }
+            }
+            if has_pressed || has_pending_drag {
+                let left_down = (wparam & MK_LBUTTON as usize) != 0;
+                let start_drag = {
+                    let mut state = userdata.window_state_lock();
+                    if left_down
+                        && (state.mouse.pressed_buttons & pressed_button_bit(MouseButton::Left))
+                            != 0
+                    {
+                        state.mouse.left_move_position = Some((x, y));
+                    }
+                    state.advance_pending_drag((x, y), left_down)
+                };
+                if start_drag {
+                    // SAFETY: lock is released; `window` is a live HWND on this UI thread.
+                    unsafe {
+                        super::window::dispatch_os_drag_unlocked(window, HTCAPTION as usize);
+                    }
+                    return Some(ProcResult::Value(0));
                 }
             }
             match pointer_move_kind(window, was_inside, x, y) {
@@ -216,6 +240,11 @@ pub(crate) unsafe fn handle_pointer_message(
             let gaining = ptr::with_exposed_provenance_mut::<c_void>(lparam as usize);
             let lost = {
                 let mut state = userdata.window_state_lock();
+                if gaining != window {
+                    state.pending_drag = None;
+                    state.mouse.left_down_position = None;
+                    state.mouse.left_move_position = None;
+                }
                 let mouse = &mut state.mouse;
                 drain_capture_lost_buttons(
                     gaining == window,
@@ -336,8 +365,13 @@ unsafe fn emit_button_down(
     let _scope = PressPointScope::enter(window, x, y, Some(activated));
     {
         let mut state = userdata.window_state_lock();
+        state.pending_drag = None;
         state.mouse.capture_count = state.mouse.capture_count.saturating_add(1);
         state.mouse.pressed_buttons |= pressed_button_bit(button);
+        if button == MouseButton::Left {
+            state.mouse.left_down_position = Some((x, y));
+            state.mouse.left_move_position = None;
+        }
     }
     if !window.is_null() {
         // SAFETY: retains mouse capture after releasing `window_state_lock`.
@@ -359,6 +393,11 @@ unsafe fn emit_button_up(window: HWND, lparam: LPARAM, userdata: &WindowData, bu
         let had_capture = state.mouse.capture_count > 0;
         state.mouse.capture_count = state.mouse.capture_count.saturating_sub(1);
         state.mouse.pressed_buttons &= !pressed_button_bit(button);
+        if button == MouseButton::Left {
+            state.pending_drag = None;
+            state.mouse.left_down_position = None;
+            state.mouse.left_move_position = None;
+        }
         had_capture && state.mouse.capture_count == 0
     };
     if should_release && !window.is_null() {

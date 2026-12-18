@@ -485,26 +485,103 @@ impl FrameReports {
         Some(seq)
     }
 
+    /// Reports a buffered `Drawn` frame encoded off the UI thread (for example a drained Metal
+    /// pose-lease record), advancing `seq` without reading or mutating the live UI attempt's
+    /// input-latency state, pending per-frame metadata, or observation latch.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn drawn_buffered(
+        &mut self,
+        started: Instant,
+        at: Instant,
+        present_returned: Instant,
+        exec_path: FrameExecPath,
+        paint_passes: u8,
+        present_meta: (Option<FrameId>, Option<u64>, Option<Vec2>),
+    ) -> Option<u64> {
+        let encode_ms = at.saturating_duration_since(started).as_secs_f64() * 1000.0;
+        self.report_buffered(
+            ReportOutcome::Drawn,
+            at,
+            Some(present_returned),
+            Some((started, 0.0, encode_ms)),
+            exec_path,
+            paint_passes,
+            present_meta,
+        )
+    }
+
+    /// Reports a buffered `Skipped` frame recorded off the UI thread (for example a drained Metal
+    /// pose-lease timeout), advancing `seq` without reading or mutating the live UI attempt's
+    /// input-latency state, pending per-frame metadata, or observation latch.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)]
+    pub fn skipped_buffered(&mut self, reason: FrameSkip, at: Instant, exec_path: FrameExecPath) {
+        self.report_buffered(
+            ReportOutcome::Skipped(reason),
+            at,
+            None,
+            None,
+            exec_path,
+            1,
+            (None, None, None),
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    fn report_buffered(
+        &mut self,
+        outcome: ReportOutcome,
+        at: Instant,
+        present_returned: Option<Instant>,
+        work: Option<(Instant, f64, f64)>,
+        exec_path: FrameExecPath,
+        paint_passes: u8,
+        present_meta: (Option<FrameId>, Option<u64>, Option<Vec2>),
+    ) -> Option<u64> {
+        let r = self.0.as_mut()?;
+        let seq = r.seq;
+        let deliver_legacy = r.hook.is_some();
+        let deliver_obs = r.obs.as_ref().is_some_and(|o| o.gate().enabled());
+        if deliver_legacy || deliver_obs {
+            self.report(
+                deliver_legacy,
+                deliver_obs,
+                outcome,
+                at,
+                present_returned,
+                None,
+                work,
+                None,
+                None,
+                None,
+                false,
+                exec_path,
+                FramePacingCode::Unknown,
+                paint_passes,
+                present_meta,
+            );
+        } else {
+            r.seq += 1;
+        }
+        Some(seq)
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub fn unchanged(&mut self, presents_at: Option<Instant>) {
-        self.undrawn(ReportOutcome::Unchanged, presents_at, None);
+        self.undrawn(ReportOutcome::Unchanged, presents_at);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn skipped(&mut self, reason: FrameSkip) {
-        self.undrawn(ReportOutcome::Skipped(reason), None, None);
-    }
-
-    /// Like [`Self::skipped`], stamping an explicit monotonic timestamp (used when draining
-    /// buffered skips emitted on an off-UI-thread Metal pose lease).
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn skipped_at(&mut self, reason: FrameSkip, at: Instant) {
-        self.undrawn(ReportOutcome::Skipped(reason), None, Some(at));
+        self.undrawn(ReportOutcome::Skipped(reason), None);
     }
 
     /// Reports an `Unchanged` or `Skipped` frame, which carries no work, input or cache counts.
     #[cfg(not(target_arch = "wasm32"))]
-    fn undrawn(&mut self, outcome: ReportOutcome, presents_at: Option<Instant>, at: Option<Instant>) {
+    fn undrawn(&mut self, outcome: ReportOutcome, presents_at: Option<Instant>) {
         let Some(r) = self.0.as_mut() else { return };
         let deliver_legacy = r.hook.is_some();
         let deliver_obs = r.obs_wanted();
@@ -526,7 +603,7 @@ impl FrameReports {
                 deliver_legacy,
                 deliver_obs,
                 outcome,
-                at.unwrap_or_else(rune_core::time::now),
+                rune_core::time::now(),
                 None,
                 presents_at,
                 None,

@@ -36,7 +36,8 @@ use rune_win32::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, GetWindowTextLengthW, GetWindowTextW, HTBOTTOM, HTBOTTOMLEFT,
     HTBOTTOMRIGHT, HTCAPTION, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsWindowVisible,
     MF_BYCOMMAND, MFS_DISABLED, MFS_ENABLED, NID_READY, PostMessageW, RegisterClassExW,
-    SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE, SM_DIGITIZER, SWP_ASYNCWINDOWPOS,
+    SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE, SM_CXDRAG, SM_CYDRAG, SM_DIGITIZER,
+    SWP_ASYNCWINDOWPOS,
     SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetCursorPos,
     SetForegroundWindow, SetMenuDefaultItem, SetWindowDisplayAffinity, SetWindowPos,
     SetWindowTextW, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
@@ -47,6 +48,7 @@ use rune_core::com::HResult;
 use crate::backend::WindowBackend;
 use crate::cursor::Cursor;
 use crate::dpi::{PhysicalPosition, PhysicalSize, Position, Size};
+use crate::event::MouseButton;
 use crate::event_loop::{ExternalError, NotSupportedError, OsError};
 use crate::icon::Icon;
 use crate::monitor::MonitorHandle;
@@ -68,7 +70,7 @@ use super::icon::{IconType, WinIcon, unset_for_window};
 use super::ime::ImeContext;
 use super::keyboard::KeyEventBuilder;
 use super::monitor::{available_monitors, current_monitor, primary_monitor};
-use super::pointer::should_release_capture;
+use super::pointer::{pressed_button_bit, should_release_capture};
 use super::state::{CursorFlags, MouseProperties, WindowAtomics, WindowFlags, WindowState};
 use super::wndproc::{WindowData, public_window_callback};
 use super::{
@@ -197,28 +199,63 @@ impl Win32Window {
         drop(retired);
     }
 
-    fn start_os_drag(&self, wparam: usize) {
+    fn start_os_drag(&self, wparam: usize, defer_caption: bool) {
         let window = self.window;
         let state = Arc::clone(&self.window_state);
         self.thread_executor.execute_in_thread(move || {
             let hwnd = window.raw();
-            {
+            let threshold = if defer_caption {
+                system_drag_threshold()
+            } else {
+                (0, 0)
+            };
+            let start = {
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                if !guard.begin_os_drag_tracking() {
-                    return;
+                if defer_caption {
+                    let left_held =
+                        (guard.mouse.pressed_buttons & pressed_button_bit(MouseButton::Left)) != 0;
+                    guard.begin_or_defer_caption_drag(left_held, threshold)
+                } else {
+                    guard.begin_os_drag_tracking()
                 }
-            }
-            let mut pos = POINT::default();
-            // SAFETY: packs screen `(x, y)` BY VALUE into `LPARAM` (never a dangling `&POINTS`).
-            unsafe {
-                crate::win32::ignore(GetCursorPos(&mut pos));
-                if should_release_capture(true, hwnd, GetCapture()) {
-                    crate::win32::ignore(ReleaseCapture());
-                }
-                let packed = pack_points(POINTS { x: pos.x as i16, y: pos.y as i16 });
-                crate::win32::ignore(PostMessageW(hwnd, WM_NCLBUTTONDOWN, wparam, packed));
+            };
+            if start {
+                // SAFETY: lock is released; `hwnd` belongs to this UI thread.
+                unsafe { dispatch_os_drag_unlocked(hwnd, wparam) };
             }
         });
+    }
+}
+
+/// Normalizes raw `SM_CXDRAG` / `SM_CYDRAG` metrics into non-negative physical-pixel thresholds.
+#[inline]
+pub(crate) const fn normalize_drag_threshold(cx: i32, cy: i32) -> (u32, u32) {
+    (cx.unsigned_abs(), cy.unsigned_abs())
+}
+
+/// Queries Win32's `(SM_CXDRAG, SM_CYDRAG)` pointer-drag deadband in physical pixels.
+#[inline]
+pub(crate) fn system_drag_threshold() -> (u32, u32) {
+    // SAFETY: `GetSystemMetrics` is a pure query for documented `SM_C*DRAG` indices.
+    unsafe { normalize_drag_threshold(GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)) }
+}
+
+/// Releases window capture (if still owned) and posts `WM_NCLBUTTONDOWN` to enter an OS move/size
+/// loop. Callers must call `WindowState::begin_os_drag_tracking` and drop the `WindowState` lock
+/// first so synchronous `WM_CAPTURECHANGED` neither deadlocks nor emits `CaptureLost`.
+pub(crate) unsafe fn dispatch_os_drag_unlocked(hwnd: HWND, wparam: usize) {
+    let mut pos = POINT::default();
+    // SAFETY: packs screen `(x, y)` BY VALUE into `LPARAM` (never a dangling `&POINTS`).
+    unsafe {
+        crate::win32::ignore(GetCursorPos(&mut pos));
+        if should_release_capture(true, hwnd, GetCapture()) {
+            crate::win32::ignore(ReleaseCapture());
+        }
+        let packed = pack_points(POINTS {
+            x: pos.x as i16,
+            y: pos.y as i16,
+        });
+        crate::win32::ignore(PostMessageW(hwnd, WM_NCLBUTTONDOWN, wparam, packed));
     }
 }
 
@@ -542,7 +579,7 @@ impl WindowBackend for Win32Window {
         );
     }
     fn drag_window(&self) -> Result<(), ExternalError> {
-        self.start_os_drag(HTCAPTION as usize);
+        self.start_os_drag(HTCAPTION as usize, true);
         Ok(())
     }
     fn drag_resize_window(&self, direction: ResizeDirection) -> Result<(), ExternalError> {
@@ -556,7 +593,7 @@ impl WindowBackend for Win32Window {
             ResizeDirection::SouthWest => HTBOTTOMLEFT,
             ResizeDirection::West => HTLEFT,
         };
-        self.start_os_drag(ht as usize);
+        self.start_os_drag(ht as usize, false);
         Ok(())
     }
     fn show_window_menu(&self, position: Position) {

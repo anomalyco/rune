@@ -14,7 +14,7 @@ fn mock_backend_errors_are_not_confused_with_conflicts() {
     }
     for error in [ShortcutError::Conflict, ShortcutError::Unsupported, ShortcutError::PermissionDenied, ShortcutError::Backend("disconnected".into())] {
         let bindings = Bindings::Connected { native: Box::new(Mock(error.clone())) as NativeBackend, registrations: HashMap::new() };
-        let mut engine = Engine { title: "mock", wayland: false, sink: Arc::new(|_, _, _| {}), connect: connect_unused, bindings };
+        let mut engine = Engine { title: "mock".into(), wayland: false, sink: Arc::new(|_, _, _| {}), connect: connect_unused, bindings };
         assert_eq!(engine.register(ShortcutId(1), "ctrl+a".parse().unwrap()), Err(error));
         assert!(matches!(engine.bindings, Bindings::Disconnected));
     }
@@ -31,7 +31,7 @@ fn conflicts_name_the_app_that_holds_the_chord() {
         fn unregister(&mut self, _: ShortcutId) -> Result<(), ShortcutError> { Ok(()) }
     }
     let chord: Shortcut = "ctrl+alt+shift+f17".parse().unwrap();
-    let native = |title| Engine { title, wayland: false, sink: Arc::new(|_, _, _| {}), connect: connect_unused, bindings: Bindings::Connected { native: Box::new(Accept) as NativeBackend, registrations: HashMap::new() } };
+    let native = |title: &'static str| Engine { title: title.into(), wayland: false, sink: Arc::new(|_, _, _| {}), connect: connect_unused, bindings: Bindings::Connected { native: Box::new(Accept) as NativeBackend, registrations: HashMap::new() } };
     let (mut first, mut second) = (native("First"), native("Second"));
     first.register(ShortcutId(u32::MAX - 1), chord.clone()).unwrap();
     assert_eq!(second.register(ShortcutId(u32::MAX - 2), chord.clone()), Err(ShortcutError::Conflict),
@@ -187,7 +187,7 @@ fn grab(_: bool, _: Sink) -> Result<NativeBackend, ShortcutError> { Ok(Box::new(
 fn a_backend_retires_before_its_chord_stops_naming_an_owner() {
     RETIRED_WITH_CLAIM.lock().unwrap().clear();
     let shortcut = GRAB_CHORD.parse::<Shortcut>().unwrap();
-    let mut engine = Engine { title: "Grab", wayland: false, sink: Arc::new(|_, _, _| {}), connect: grab, bindings: Bindings::Disconnected };
+    let mut engine = Engine { title: "Grab".into(), wayland: false, sink: Arc::new(|_, _, _| {}), connect: grab, bindings: Bindings::Disconnected };
     let id = ShortcutId(0x7000_0001);
     engine.register(id, shortcut.clone()).unwrap();
     engine.unregister(id).unwrap();

@@ -551,6 +551,9 @@ impl SheetState {
 
     fn record_velocity(&mut self, dy: f32, now: f64, prev_v: f32) -> f32 {
         let (dt, delta) = (now - self.last_time, dy - self.last_dy);
+        if dt.is_nan() || dt < 0.0 {
+            return prev_v;
+        }
         let v = if dt >= MIN_VELOCITY_DT && delta.abs() > f32::EPSILON {
             let inst = delta / dt as f32;
             let blended = if self.has_velocity {

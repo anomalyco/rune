@@ -738,3 +738,57 @@ fn tab_strip_chains_close_button_press_and_tablist_key() {
     assert_eq!(rt.state.active, 1);
     assert_eq!(rt.state.events, [("caller-key", 0), ("select", 1)]);
 }
+
+#[test]
+fn tab_strip_item_pitch_ignores_non_finite_and_disabled_close_button_is_disabled() {
+    assert_eq!(TabStripItem::new("a", "A").pitch(80.0).pitch, Some(80.0));
+    assert_eq!(TabStripItem::new("a", "A").pitch(0.0).pitch, Some(1.0));
+    assert_eq!(TabStripItem::new("a", "A").pitch(-10.0).pitch, Some(1.0));
+    for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+        assert_eq!(TabStripItem::new("a", "A").pitch(bad).pitch, None);
+        assert_eq!(TabStripItem::new("a", "A").pitch(80.0).pitch(bad).pitch, None);
+    }
+
+    #[derive(Default)]
+    struct App {
+        closes: usize,
+    }
+
+    fn view(_: &App, _: &mut Cx<App>) -> El {
+        TabStrip::new("dis")
+            .close_tab_stop(true)
+            .tab(TabStripItem::new("a", "Alpha").closable(true).disabled(true))
+            .tab(TabStripItem::new("b", "Beta").closable(true))
+            .render_tab(|st| row().size(80.0, 28.0).child(text(st.label)))
+            .render_close(|_| row().size(20.0, 20.0).child(text("x")))
+            .on_close(|a: &mut App, _, _| a.closes += 1)
+            .build()
+    }
+
+    let mut rt = Runtime::new(App::default(), view, (200.0, 40.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let close_0 = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("dis-close-0"))
+        .expect("disabled close button");
+    assert!(close_0.disabled);
+    let close_1 = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("dis-close-1"))
+        .expect("enabled close button");
+    assert!(!close_1.disabled);
+
+    let tree = rt.accessibility_json();
+    let a11y_0 = find_a11y(&tree, "dis-close-0").expect("disabled close a11y");
+    assert!(a11y_0["states"].as_array().is_some_and(|s| s.iter().any(|v| v == "disabled")));
+
+    let r = close_0.rect;
+    let (cx, cy) = (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+    rt.pointer_move(cx, cy);
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(0.016);
+    assert_eq!(rt.state.closes, 0);
+}

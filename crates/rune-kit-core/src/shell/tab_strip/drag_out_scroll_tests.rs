@@ -701,7 +701,7 @@ fn horizontal_scroll_variable_width_drag_reorder_groups_and_lazy_tabs() {
             |&n, _: &mut rune::Cx<usize>| {
                 let k = Kit::neutral(true);
                 let slots = (0..n)
-                    .map(|i| TabSlot { id: format!("t{i}").into(), pinned: i == 0, two_line: false, keep: false })
+                    .map(|i| TabSlot::new(format!("t{i}")).pinned(i == 0))
                     .collect();
                 let strip = TabStrip::<usize>::new("lazy", TabOrientation::Horizontal)
                     .overflow(TabOverflow::Scroll { fade_width: 16.0 })

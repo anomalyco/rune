@@ -25,6 +25,7 @@ use super::context::{
     ContextRule, ContextRuleSet, MAX_CONTEXT_RULES, MAX_CTX_BACK, MAX_CTX_LOOK, MAX_CTX_REST,
     push_or_merge_rule,
 };
+use super::segment::{MIN_SEGMENT_CLEAN_BYTES, MIN_SINGLE_SEGMENT_CLEAN_BYTES};
 use super::{
     ASCII_COUNT, ASCII_START, AsciiShapeTable, MAX_CONTEXT_PAD, PRINTABLE_MASK, has_byte,
     scan_plain_ascii,
@@ -789,4 +790,97 @@ fn padded_edit_window_matches_full_can_shape_for_max_17_byte_rule() {
     let mut dirty_new = dirty_old.clone();
     dirty_new.push(b'.');
     assert!(!window_ok(&dirty_old, &dirty_new, dirty_old.len(), dirty_new.len()));
+}
+
+#[test]
+fn plan_segments_single_span_and_multi_span_clean_byte_thresholds() {
+    let arrow_table = |segment_pad: u8| {
+        let mut fallback_next_mask = [0_u128; ASCII_COUNT];
+        fallback_next_mask[slot(b'-')] |= bit(b'>');
+        AsciiShapeTable {
+            id: None,
+            eligible_mask: PRINTABLE_MASK,
+            non_ascii_context_unsafe_mask: 0,
+            edge_context_unsafe_mask: 0,
+            fallback_first_mask: bit(b'-'),
+            fallback_second_mask: bit(b'>'),
+            pair_first_mask: bit(b'-'),
+            pair_second_mask: bit(b'>'),
+            fallback_next_mask,
+            context_rules: None,
+            kern_first_mask: 0,
+            kern_second_mask: 0,
+            glyph_id: [1; ASCII_COUNT],
+            base_x_advance: [1; ASCII_COUNT],
+            kern_offsets: [0; ASCII_COUNT + 1],
+            kern_right: Box::default(),
+            kern_delta: Box::default(),
+            normalized_coords: Box::default(),
+            segment_guard: 1,
+            segment_pad,
+        }
+    };
+
+    // Single span at index 0 with `segment_pad = 1` (`0..3`, 3 dirty bytes): also exercises the
+    // early length guard (`MIN_SINGLE_SEGMENT_CLEAN_BYTES + 2`), accepting `n = 11` (< old 18).
+    let pad1 = arrow_table(1);
+    for clean in 0..MIN_SINGLE_SEGMENT_CLEAN_BYTES {
+        let bytes = format!("->{}", "a".repeat(1 + clean));
+        let mask = scan_plain_ascii(bytes.as_bytes()).expect("plain ascii");
+        assert!(
+            pad1.plan_segments(bytes.as_bytes(), mask, true, true)
+                .is_none()
+        );
+    }
+    let min_single = format!("->{}", "a".repeat(1 + MIN_SINGLE_SEGMENT_CLEAN_BYTES));
+    let mask = scan_plain_ascii(min_single.as_bytes()).expect("plain ascii");
+    let plan = pad1
+        .plan_segments(min_single.as_bytes(), mask, true, true)
+        .expect("single plan");
+    assert_eq!(plan.dirty_spans(), [(0, 3)].as_slice());
+    assert_eq!(plan.dirty_bytes(), 3);
+
+    // Merged 58-byte single span (`1..59`, `segment_pad = 8`) mirroring the 73->74 byte cliff:
+    // lengths 66..=74 (8..=16 clean bytes) plan, while 65 (7 clean bytes) returns `None`.
+    let pad8 = arrow_table(8);
+    let merged = format!(
+        "{}->{}->{}->aa->{}",
+        "a".repeat(9),
+        "a".repeat(16),
+        "a".repeat(16),
+        "a".repeat(8),
+    );
+    assert_eq!(merged.len(), 59);
+    for (tail, expect_some) in [(6_usize, false), (7, true), (14, true), (15, true)] {
+        let bytes = format!("{merged}{}", "a".repeat(tail));
+        let mask = scan_plain_ascii(bytes.as_bytes()).expect("plain ascii");
+        let plan = pad8.plan_segments(bytes.as_bytes(), mask, true, true);
+        if expect_some {
+            let plan = plan.expect("merged single-span plan");
+            assert_eq!(plan.dirty_spans(), [(1, 59)].as_slice());
+            assert_eq!(plan.dirty_bytes(), 58);
+        } else {
+            assert!(plan.is_none());
+        }
+    }
+
+    // Two disjoint dirty spans (`segment_pad = 2`, `0..4` and `4 + clean..8 + clean`, 8 dirty
+    // bytes) still require `MIN_SEGMENT_CLEAN_BYTES` (16) clean bytes.
+    let pad2 = arrow_table(2);
+    for clean in [MIN_SINGLE_SEGMENT_CLEAN_BYTES, MIN_SEGMENT_CLEAN_BYTES - 1] {
+        let bytes = format!("->{}->", "a".repeat(4 + clean));
+        let mask = scan_plain_ascii(bytes.as_bytes()).expect("plain ascii");
+        assert!(
+            pad2.plan_segments(bytes.as_bytes(), mask, true, true)
+                .is_none(),
+            "two-span run with {clean} clean bytes must stay unsegmented",
+        );
+    }
+    let multi = format!("->{}->", "a".repeat(4 + MIN_SEGMENT_CLEAN_BYTES));
+    let mask = scan_plain_ascii(multi.as_bytes()).expect("plain ascii");
+    let plan = pad2
+        .plan_segments(multi.as_bytes(), mask, true, true)
+        .expect("multi plan");
+    assert_eq!(plan.dirty_spans(), [(0, 4), (20, 24)].as_slice());
+    assert_eq!(plan.dirty_bytes(), 8);
 }

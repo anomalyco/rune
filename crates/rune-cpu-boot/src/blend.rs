@@ -1,13 +1,16 @@
 //! The GPU's premultiplied source-over on a `Bgra8Unorm` target, byte for byte: the fragment's
 //! colour converted to the target's 8-bit steps first (round to nearest, ties to even), then
-//! `src + dst × (1 − src.a)`, rounded the same way. Row spans dispatch to 4-/8-pixel SSE2/AVX2
-//! and NEON kernels in `blend/lanes.rs` while retaining exact scalar tails and a scalar oracle.
+//! `src + dst × (1 − src.a)`, rounded the same way. Row spans dispatch to 4-/8-pixel SSE2/AVX2,
+//! NEON, and `wasm32` `simd128` kernels in `blend/lanes.rs` while retaining exact scalar tails
+//! and a scalar oracle.
 
 #![allow(unsafe_code)]
 
 mod lanes;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
 mod neon;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod wasm;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 #[cfg(test)]
@@ -84,7 +87,12 @@ pub(super) fn over_rgba(p: &mut [u8], c: [f32; 4]) {
         let packed = _mm_packus_epi16(_mm_packs_epi32(bytes, zero), zero);
         p[..4].copy_from_slice(&_mm_cvtsi128_si32(packed).to_ne_bytes());
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    wasm::over_rgba_px(p, c);
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
     lanes::scalar::over_rgba_px(p, c);
 }
 

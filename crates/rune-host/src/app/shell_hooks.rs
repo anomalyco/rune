@@ -17,6 +17,7 @@
 #![forbid(unsafe_code)]
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::ffi::OsString;
 use std::future::Future;
 use std::marker::PhantomData;
@@ -886,7 +887,7 @@ impl crate::overlay::runtime_hooks::shell_presenters::NativeMenuGuard for MenuGu
     fn fire_double_press(&self, _modifier: ShortcutModifier, _phase: ShortcutPhase) -> Result<(), ShortcutError> {
         unreachable!("test-only hook");
     }
-    fn named(&self, title: &'static str);
+    fn named(&self, title: Cow<'static, str>);
 }
 
 #[doc(hidden)] pub struct NoopShortcutsCore;
@@ -909,7 +910,7 @@ impl ShortcutsCoreHost for NoopShortcutsCore {
     ) -> Result<(), ShortcutError> {
         Err(ShortcutError::NotRunning)
     }
-    fn named(&self, _title: &'static str) {}
+    fn named(&self, _title: Cow<'static, str>) {}
 }
 
 /// Owned, type-erased shortcut hub core (re-exported as `crate::shortcuts::HubCore`).
@@ -926,7 +927,7 @@ impl ShortcutsCore {
     #[doc(hidden)] pub fn from_host(inner: Box<dyn ShortcutsCoreHost>) -> Self { Self { inner } }
     #[doc(hidden)] pub fn noop() -> Arc<Self> { Arc::new(Self { inner: Box::new(NoopShortcutsCore) }) }
     #[inline] #[doc(hidden)] pub fn as_any(&self) -> &dyn Any { self.inner.as_any() }
-    #[inline] #[doc(hidden)] pub fn named(&self, title: &'static str) { self.inner.named(title); }
+    #[inline] #[doc(hidden)] pub fn named(&self, title: Cow<'static, str>) { self.inner.named(title); }
     #[inline] #[doc(hidden)] pub fn fire(&self, shortcut: &Shortcut) -> Result<(), ShortcutError> { self.inner.fire(shortcut) }
     #[inline] #[doc(hidden)] pub fn fire_phase(&self, shortcut: &Shortcut, phase: ShortcutPhase) -> Result<(), ShortcutError> { self.inner.fire_phase(shortcut, phase) }
     #[cfg(any(test, feature = "test-hooks"))]
@@ -935,7 +936,7 @@ impl ShortcutsCore {
 
 /// Lazily initialized, type-erased global-shortcut hub owned by [`Shared<S>`].
 #[doc(hidden)] pub struct ShortcutsHub<S: 'static = ()> {
-    title: OnceLock<&'static str>,
+    title: OnceLock<Cow<'static, str>>,
     core: OnceLock<Arc<ShortcutsCore>>,
     hub: OnceLock<ErasedShellCore>,
     _marker: PhantomData<fn(&mut S)>,
@@ -958,10 +959,10 @@ impl<S: 'static> Default for ShortcutsHub<S> {
 }
 
 impl<S: 'static> ShortcutsHub<S> {
-    #[doc(hidden)] pub fn named(&self, title: &'static str) {
-        self.title.set(title).ok();
+    #[doc(hidden)] pub fn named(&self, title: Cow<'static, str>) {
+        let title = self.title.get_or_init(|| title);
         if let Some(core) = self.core.get() {
-            core.named(title);
+            core.named(title.clone());
         }
     }
 
@@ -971,8 +972,8 @@ impl<S: 'static> ShortcutsHub<S> {
     ) -> &Arc<ShortcutsCore> {
         self.core.get_or_init(|| {
             let core = init_core();
-            if let Some(&title) = self.title.get() {
-                core.named(title);
+            if let Some(title) = self.title.get() {
+                core.named(title.clone());
             }
             core
         })
