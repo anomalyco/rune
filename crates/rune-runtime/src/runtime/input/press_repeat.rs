@@ -20,7 +20,7 @@ use super::*;
     #[default]
     Idle,
     /// `path`'s drag hears the pointer again at `due` (clock seconds), as attempt `attempt`.
-    Armed { attempt: Attempt, path: String, due: f64 },
+    Armed { attempt: Attempt, path: types::NodePath, due: f64 },
 }
 
 impl Repeat {
@@ -34,7 +34,7 @@ impl Repeat {
 
 #[doc(hidden)] pub enum Event<'a> {
     /// `path`'s drag handler asked for a repeat due at this clock time.
-    Arm { path: &'a str, due: f64 },
+    Arm { path: &'a types::NodePath, due: f64 },
     /// The release or a cancel ends the repeat.
     End,
     /// A frame at `now`, carrying the `attempt` its wake was asked for: the repeat fires only
@@ -45,7 +45,7 @@ impl Repeat {
 #[derive(Debug, PartialEq)]
 #[doc(hidden)] pub enum Effect {
     /// `path`'s drag hears the pointer again.
-    Fire(String),
+    Fire(types::NodePath),
     /// Wake at this clock time, when the repeat is due.
     WakeAt(f64),
 }
@@ -54,7 +54,7 @@ impl Repeat {
     match event {
         Event::Arm { path, due } => {
             let attempt = seq.next();
-            *state = Repeat::Armed { attempt, path: path.to_owned(), due };
+            *state = Repeat::Armed { attempt, path: path.clone(), due };
             Effects::one(Effect::WakeAt(due))
         }
         Event::End => {
@@ -100,8 +100,8 @@ impl PressRepeat {
 
     /// Follows a held press whose path shifted across a sibling change.
     #[doc(hidden)] pub fn rebind(&mut self, old: &str, new: &str) {
-        if let Repeat::Armed { path, .. } = &mut self.state && path == old {
-            new.clone_into(path);
+        if let Repeat::Armed { path, .. } = &mut self.state && path.as_str() == old {
+            *path = types::NodePath::from(new);
         }
     }
 }
@@ -111,8 +111,8 @@ impl capture::PointerState {
     /// was armed. `press_repeat_deadline` exposes `Repeat::Armed` directly to `poll_wake_deadline`,
     /// so re-arming or releasing leaves no stale frame wake behind.
     #[inline]
-    #[doc(hidden)] pub fn arm_press_repeat(&mut self, path: &str, due: f64) -> bool {
-        if self.press.path() != Some(path) { return false; }
+    #[doc(hidden)] pub fn arm_press_repeat(&mut self, path: &types::NodePath, due: f64) -> bool {
+        if self.press.path() != Some(path.as_str()) { return false; }
         self.press_repeat.step(Event::Arm { path, due }).into_iter().any(|e| matches!(e, Effect::WakeAt(_)))
     }
 
@@ -138,7 +138,7 @@ impl capture::PointerState {
     }
 
     /// Consumes and returns the path of any press repeat due by `now`.
-    #[doc(hidden)] pub fn take_due_press_repeat(&mut self, now: f64) -> Option<String> {
+    #[doc(hidden)] pub fn take_due_press_repeat(&mut self, now: f64) -> Option<types::NodePath> {
         let attempt = self.press_repeat.attempt()?;
         self.press_repeat.step(Event::Due { attempt, now }).into_iter().find_map(|e| match e {
             Effect::Fire(path) => Some(path),
@@ -150,7 +150,7 @@ impl capture::PointerState {
 impl RuntimeCore {
     /// After `path`'s drag handler asked for a repeat `after` from now: due then, while the
     /// press it heard is still held.
-    #[doc(hidden)] pub fn arm_press_repeat(&mut self, path: &str, after: std::time::Duration) {
+    #[doc(hidden)] pub fn arm_press_repeat(&mut self, path: &types::NodePath, after: std::time::Duration) {
         let due = self.clock + after.as_secs_f64();
         self.pointer.arm_press_repeat(path, due);
     }
@@ -165,7 +165,7 @@ impl RuntimeCore {
         if !self.drags_with(i, held.button) { return false; }
         let node = &self.tree.nodes[i];
         if !keys.iter().any(|k| node.named(k)) { return false; }
-        let path = held.path.clone();
+        let path = node.path.clone();
         self.pointer.arm_press_repeat(&path, self.clock)
     }
 
@@ -175,21 +175,21 @@ impl RuntimeCore {
     /// Sends the repeat due by this frame to the drag still holding its press.
     #[doc(hidden)] pub fn fire_press_repeat(&mut self) {
         if let Some(path) = self.pointer.take_due_press_repeat(self.clock) {
-            self.send_press_repeat(&path);
+            self.send_press_repeat(path);
         }
     }
 
     /// `path`'s drag, if it still holds the press, hears the pointer again.
-    fn send_press_repeat(&mut self, path: &str) {
+    fn send_press_repeat(&mut self, path: types::NodePath) {
         let Some(held) = self.pointer.press.held().filter(|h| h.path == path) else { return };
         let (d, at, button, activation, velocity, time) = (held.drag, held.at, held.button, held.activation, self.sample_drag_velocity(&held.vel), self.sample_drag_time(&held.vel));
         let (x, y) = self.pointer.pos.unwrap_or(at);
         let (dx, dy) = (x - at.0, y - at.1);
-        let (node_path, [lx, ly]) = if let Some(i) = self.live_index(path) {
+        let (node_path, [lx, ly]) = if let Some(i) = self.live_index(&path) {
             if !self.allowed(i) || self.node_disabled(i) { return; }
             (self.tree.nodes[i].path.clone(), self.to_local(i, x, y))
-        } else if held.drag_handler.is_some() && self.virtual_drag_alive(path) {
-            (types::NodePath::from(path), [d.start_x + dx, d.start_y + dy])
+        } else if held.drag_handler.is_some() && self.virtual_drag_alive(&path) {
+            (path, [d.start_x + dx, d.start_y + dy])
         } else {
             return;
         };

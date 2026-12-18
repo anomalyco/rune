@@ -302,7 +302,7 @@ impl RuntimeCore {
             let key_rc: Option<Rc<str>> = current_key.map(Rc::from);
             let path = self.tree.nodes[i].path.clone();
             if let Some(st) = self.scroll.scrolls.get_mut(&id) { st.snap.reported = Some(key_rc.clone()); }
-            self.frame.queue.push(Action::ScrollSnap(path.to_string(), key_rc));
+            self.frame.queue.push(Action::ScrollSnap(path, key_rc));
             queued = true;
         }
         queued

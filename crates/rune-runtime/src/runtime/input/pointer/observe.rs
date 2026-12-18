@@ -69,10 +69,10 @@ fn classify_action(action: &Action) -> (PointerHandled, bool, Option<&str>) {
         Action::FocusControl(p)
         | Action::Focus(p, ..)
         | Action::FieldMenu(p, ..)
-        | Action::SelectionChange(p, _)
         | Action::Dismiss(p)
         | Action::A11y(p, _) => (PointerHandled::BuiltIn, false, Some(p.as_str())),
-        Action::ScrimWheelDismiss(p) => (PointerHandled::BuiltIn, false, Some(p.as_str())),
+        Action::SelectionChange(p, _)
+        | Action::ScrimWheelDismiss(p) => (PointerHandled::BuiltIn, false, Some(p.as_str())),
         Action::HandleDrag(..)
         | Action::TextDrag(..)
         | Action::SecondaryRepost { .. }

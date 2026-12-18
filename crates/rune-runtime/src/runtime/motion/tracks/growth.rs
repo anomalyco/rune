@@ -226,7 +226,7 @@ impl RuntimeCore {
                     {
                         self.frame
                             .queue
-                            .push(Action::GrowthSettled(self.tree.nodes[ri].path.to_string()));
+                            .push(Action::GrowthSettled(self.tree.nodes[ri].path.clone()));
                     }
                 }
                 g.was_moving = now_moving;
