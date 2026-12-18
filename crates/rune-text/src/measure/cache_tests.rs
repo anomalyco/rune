@@ -108,9 +108,15 @@ fn invalidates_on_families_emoji_add_font_pretty_wrap_guards_and_isolation() {
     let mono_style = TextStyle::new(14.0, 400.0).mono();
     let sans_style = TextStyle::new(14.0, 400.0);
 
+    // Warm lazy `ui-monospace` loading once so the first probe below does not change
+    // `collection_epoch` / `files_len` mid-measure and discard its cache insertion.
+    let _ = lend(&mut ts, || measure("warmup", &[], mono_style, None));
+    clear_cache();
+
     // 1. set_families invalidates immediately.
     let s0 = scope_of(&ts);
     let _ = lend(&mut ts, || measure("iiiiiiiiii", &[], mono_style, None));
+    assert_eq!(scope_of(&ts), s0, "warmed mono measurement must keep shared scope stable");
     assert!(cache_len_for_test() > 0);
     assert!(ts.set_families("Inter", "Inter"));
     let s1 = scope_of(&ts);

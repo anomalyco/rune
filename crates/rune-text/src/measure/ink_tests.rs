@@ -192,7 +192,22 @@ fn ink_and_metrics_stamp_invalidate_on_shared_fallback_and_collection_mutations(
     assert_ne!(s1, s0, "async fallback arrival on shared sibling must advance metrics_stamp");
     assert!(w2.shaped > shaped_w2, "async fallback arrival on shared sibling must invalidate cached ink");
 
+    // Direct shared mutations below bypass `w2`'s per-window `layouts` cache, so `ink` can miss
+    // `CACHE` and still reuse the cached `"H"` layout without incrementing `w2.shaped`.
+    // Overwrite the active `"H"` entry with a `None` sentinel before each mutation so a stale
+    // `CACHE` hit is directly observable.
+    let prime_stale_ink = |ts: &mut crate::TextSystem| {
+        assert!(lend(ts, || ink("H", style)).is_some());
+        let style_key = StyleKey::from(style);
+        CACHE.with_borrow_mut(|c| {
+            assert_eq!(c.scope, Some(scope_of(ts)));
+            c.insert(Cache::key("H", style_key), "H", style_key, None);
+        });
+        assert!(lend(ts, || ink("H", style)).is_none());
+    };
+
     // 2. Direct `FontCollection` fallback mutation invalidates even when `SharedCollectionState::mutation_epoch` stays flat.
+    prime_stale_ink(&mut w2);
     let shared_ep_before = shared.state.mutation_epoch();
     let inter_id = w1.font_state.fonts.family_id("Inter").expect("Inter family present");
     let key = crate::fonts::locale::FallbackKey::new(
@@ -201,23 +216,22 @@ fn ink_and_metrics_stamp_invalidate_on_shared_fallback_and_collection_mutations(
     );
     let _ = w1.font_state.fonts.append_fallbacks(key, [inter_id]);
     assert_eq!(shared.state.mutation_epoch(), shared_ep_before);
-    let shaped_w2 = w2.shaped;
-    let (s2, _) = lend(&mut w2, || (metrics_stamp(), ink("H", style)));
+    let (s2, ink2) = lend(&mut w2, || (metrics_stamp(), ink("H", style)));
     assert!(s2.is_some());
     assert_ne!(s2, s1, "FontCollection::mutation_epoch alone must advance metrics_stamp");
-    assert!(w2.shaped > shaped_w2, "FontCollection::mutation_epoch alone must invalidate cached ink");
+    assert!(ink2.is_some(), "FontCollection::mutation_epoch alone must invalidate cached ink");
 
     // 3. Shared `FamilyAliases` insertion alone invalidates both stamp and cached ink.
+    prime_stale_ink(&mut w2);
     assert!(w1.font_state.family_aliases.record_requested(
         &w1.font_state.fonts,
         "RuneInkAliasProbe",
         &[inter_id],
     ));
-    let shaped_w2 = w2.shaped;
-    let (s3, _) = lend(&mut w2, || (metrics_stamp(), ink("H", style)));
+    let (s3, ink3) = lend(&mut w2, || (metrics_stamp(), ink("H", style)));
     assert!(s3.is_some());
     assert_ne!(s3, s2, "shared FamilyAliases insertion must advance metrics_stamp");
-    assert!(w2.shaped > shaped_w2, "shared FamilyAliases insertion must invalidate cached ink");
+    assert!(ink3.is_some(), "shared FamilyAliases insertion must invalidate cached ink");
 }
 
 #[test]
