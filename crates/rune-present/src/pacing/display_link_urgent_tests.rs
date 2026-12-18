@@ -219,8 +219,10 @@ fn display_link_normalizes_zero_and_handles_max_period() {
         Duration::MAX,
         true,
     ));
-    max.note_submitted(1, t1, Duration::from_millis(1));
-    max.note_presented(1, Some(t2));
+    for seq in 1..=u64::from(crate::pacing::drain::FLOOR_LOWER_CONFIRM_FRAMES) {
+        max.note_submitted(seq, t1, Duration::from_millis(1));
+        max.note_presented(seq, Some(t2));
+    }
     assert_eq!(max.drain().phase(), DrainPhase::default());
     assert_eq!(max.drain().min_seen_lag(), Some(Duration::from_millis(16)));
     let mut drain = PresentDrain::new();
