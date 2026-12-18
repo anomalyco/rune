@@ -29,6 +29,8 @@ mod cursor_tests;
 #[cfg(test)]
 mod dpi_nccalcsize_tests;
 #[cfg(test)]
+mod fullscreen_tests;
+#[cfg(test)]
 mod hooks_tests;
 #[cfg(test)]
 mod tests;

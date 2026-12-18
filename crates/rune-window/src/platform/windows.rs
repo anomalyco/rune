@@ -505,6 +505,16 @@ pub fn set_hwnd_skip_taskbar_reapply(hwnd: HWND, skip: bool) -> bool {
     { let _ = (hwnd, skip); false }
 }
 
+/// Re-syncs `ITaskbarList2::MarkFullscreenWindow` (and raises to `HWND_TOP` when visible,
+/// foreground, and not always-on-bottom) for `hwnd` after it becomes visible to DWM again.
+#[doc(hidden)]
+pub fn sync_hwnd_fullscreen_taskbar(hwnd: HWND) -> bool {
+    #[cfg(all(target_os = "windows", feature = "windows"))]
+    { crate::win32::hooks::sync_hwnd_fullscreen_taskbar(hwnd) }
+    #[cfg(not(all(target_os = "windows", feature = "windows")))]
+    { let _ = hwnd; false }
+}
+
 /// Updates the content aspect ratio stored in `hwnd`'s `WindowState`.
 pub fn set_hwnd_content_aspect_ratio(hwnd: HWND, ratio: Option<(f32, f32)>) -> bool {
     #[cfg(all(target_os = "windows", feature = "windows"))]

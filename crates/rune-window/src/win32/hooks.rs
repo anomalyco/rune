@@ -743,6 +743,27 @@ pub(crate) fn set_hwnd_skip_taskbar_reapply(hwnd: isize, skip: bool) -> bool {
     with_live_window(hwnd, |wd| { wd.window_state_lock().skip_taskbar = skip; }).is_some()
 }
 
+pub(crate) fn sync_hwnd_fullscreen_taskbar(hwnd: isize) -> bool {
+    let Some((fullscreen, visible, always_on_bottom)) = with_live_window(hwnd, |wd| {
+        let state = wd.window_state_lock();
+        let flags = state.window_flags();
+        (
+            state.fullscreen.is_some(),
+            flags.contains(WindowFlags::VISIBLE),
+            flags.contains(WindowFlags::ALWAYS_ON_BOTTOM),
+        )
+    }) else {
+        return false;
+    };
+    let raw = std::ptr::with_exposed_provenance_mut::<c_void>(hwnd as usize);
+    // SAFETY: `with_live_window` confirmed `hwnd` is a live window on this UI thread and released
+    // the state lock before invoking COM / `SetWindowPos`.
+    unsafe {
+        super::fullscreen::resync_taskbar_fullscreen(raw, fullscreen, visible, always_on_bottom);
+    }
+    true
+}
+
 pub(crate) fn set_hwnd_content_aspect_ratio(hwnd: isize, ratio: Option<(f32, f32)>) -> bool {
     with_live_window(hwnd, |wd| { wd.window_state_lock().content_aspect_ratio = ratio; }).is_some()
 }

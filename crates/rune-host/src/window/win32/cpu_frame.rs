@@ -539,7 +539,7 @@ impl Host {
         if open_as != crate::windows::OpenAs::Normal {
             let until = crate::time::now() + win::READY_FALLBACK;
             if open_as.full_screens() {
-                cloak.hold_without_transitions(&window, until, focus);
+                cloak.hold_fullscreen(&window, until, focus);
             } else {
                 cloak.hold(&window, until, focus);
             }
