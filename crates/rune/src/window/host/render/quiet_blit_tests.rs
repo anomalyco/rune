@@ -804,7 +804,8 @@ fn unfocused_partial_cadence_rearms_cold_renderer_and_preserves_quiet_blit_lease
             t3 + UNFOCUSED_RETAINED_RELEASE_AFTER - Duration::from_millis(1),
         ));
         // Synthetic quiet-blit probe respects active `cadence_keep_until` past `t0 + 2 s` without
-        // evicting the live `Current` texture back into priming.
+        // evicting the live `Current` texture or resetting `unfocused_since`.
+        let quiet_at = t3 + Duration::from_millis(500);
         assert_eq!(
             prepare_unfocused_synthetic_quiet_blit(
                 &renderer,
@@ -814,14 +815,23 @@ fn unfocused_partial_cadence_rearms_cold_renderer_and_preserves_quiet_blit_lease
                 size,
                 OFFSCREEN_FORMAT,
                 copy_dst,
-                t3 + Duration::from_millis(500),
+                quiet_at,
             ),
             UnfocusedQuietArm::NotApplicable,
         );
-        assert!(renderer.core.lock_damage().retained.is_current());
+        assert!(matches!(
+            renderer.core.lock_damage().retained,
+            RetainedState::Current {
+                unfocused_since,
+                cadence_keep_until,
+                ..
+            } if unfocused_since == Some(t0)
+                && cadence_keep_until == Some(quiet_at + UNFOCUSED_RETAINED_RELEASE_AFTER)
+        ));
+        assert!(renderer.core.is_damage_sustained_unfocused_at(quiet_at));
 
-        // Subsequent partial frame now renders `KeptDraw::Partial`, and 2 s idle after `t3 + 500`
-        // releases retained damage cleanly.
+        // Subsequent partial frame now renders `KeptDraw::Partial`, and 2 s idle after `quiet_at`
+        // releases retained damage cleanly while preserving `unfocused_since == t0`.
         renderer.arm_damage_culled_with_synthetic(
             &gpu.device, &gpu.queue, &rt.instances, &rect, clear, size, OFFSCREEN_FORMAT, copy_dst, false,
         );
@@ -830,10 +840,12 @@ fn unfocused_partial_cadence_rearms_cold_renderer_and_preserves_quiet_blit_lease
         assert!(renderer.draw_armed(&mut enc4, &view4));
         assert_eq!(renderer.damage_drawn(), Ok(KeptDraw::Partial));
         renderer.submit(&gpu.queue, enc4);
-        assert!(renderer.core.trim_unfocused_resources(
-            t3 + Duration::from_millis(500) + UNFOCUSED_RETAINED_RELEASE_AFTER,
-        ));
+        assert!(renderer.core.trim_unfocused_resources(quiet_at + UNFOCUSED_RETAINED_RELEASE_AFTER));
         assert!(!renderer.core.has_retained_damage());
+        assert!(matches!(
+            renderer.core.lock_damage().retained,
+            RetainedState::ColdUnfocused { since } if since == t0
+        ));
 
         // Apple TBDR and Mobile TBDR > 8 MiB remain rejected with zero allocation.
         renderer.core.lock_damage().policy = RetainedDamagePolicy::AppleTbdr;

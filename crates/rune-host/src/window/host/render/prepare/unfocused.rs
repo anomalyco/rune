@@ -90,7 +90,7 @@ pub enum UnfocusedQuietArm {
     #[cfg_attr(
         any(
             target_arch = "wasm32",
-            not(any(feature = "partial-damage", test, feature = "test-hooks"))
+            not(any(feature = "partial-damage", feature = "test-hooks"))
         ),
         allow(dead_code)
     )]
@@ -103,7 +103,7 @@ pub enum UnfocusedQuietArm {
 
 #[cfg(all(
     not(target_arch = "wasm32"),
-    any(feature = "partial-damage", test, feature = "test-hooks")
+    any(feature = "partial-damage", feature = "test-hooks")
 ))]
 fn reject_unfocused_arm(
     d: &mut rune_render_core::damaged::DamageState,
@@ -122,7 +122,7 @@ fn reject_unfocused_arm(
 
 #[cfg(all(
     not(target_arch = "wasm32"),
-    any(feature = "partial-damage", test, feature = "test-hooks")
+    any(feature = "partial-damage", feature = "test-hooks")
 ))]
 fn allocate_and_install_unfocused_retained(
     d: &mut rune_render_core::damaged::DamageState,
@@ -188,7 +188,7 @@ fn allocate_and_install_unfocused_retained(
 
 #[cfg(all(
     not(target_arch = "wasm32"),
-    any(feature = "partial-damage", test, feature = "test-hooks")
+    any(feature = "partial-damage", feature = "test-hooks")
 ))]
 fn arm_unfocused_direct_state(
     d: &mut rune_render_core::damaged::DamageState,
@@ -231,7 +231,7 @@ fn arm_unfocused_direct_state(
 /// Whole-frame fallback when `partial-damage` is disabled.
 #[cfg(all(
     not(target_arch = "wasm32"),
-    not(any(feature = "partial-damage", test, feature = "test-hooks"))
+    not(any(feature = "partial-damage", feature = "test-hooks"))
 ))]
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
@@ -254,7 +254,7 @@ pub fn prepare_unfocused_synthetic_quiet_blit(
 /// expiring cleanly after `UNFOCUSED_RETAINED_RELEASE_AFTER` (`2 s`) of unfocused idle.
 #[cfg(all(
     not(target_arch = "wasm32"),
-    any(feature = "partial-damage", test, feature = "test-hooks")
+    any(feature = "partial-damage", feature = "test-hooks")
 ))]
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)]
@@ -335,12 +335,18 @@ pub fn prepare_unfocused_synthetic_quiet_blit(
                     cadence_keep_until,
                     ..
                 } => {
-                    let unexpired = now.saturating_duration_since(*since)
-                        < UNFOCUSED_RETAINED_RELEASE_AFTER
-                        || cadence_keep_until.is_some_and(|until| now < until);
-                    if unexpired && retained.matches(spec) {
-                        *since = now;
-                        *cadence_keep_until = None;
+                    let cadence_until = (*cadence_keep_until).filter(|&until| now < until);
+                    let within_unfocus =
+                        now.saturating_duration_since(*since) < UNFOCUSED_RETAINED_RELEASE_AFTER;
+                    if (cadence_until.is_some() || within_unfocus) && retained.matches(spec) {
+                        if let Some(until) = cadence_until {
+                            // Keep `unfocused_since` intact so spare layers still reclaim at 2 s.
+                            *cadence_keep_until =
+                                Some(until.max(now + UNFOCUSED_RETAINED_RELEASE_AFTER));
+                        } else {
+                            *since = now;
+                            *cadence_keep_until = None;
+                        }
                         Step::NotApplicable
                     } else if mobile_tbdr_gated {
                         Step::Reject(d.policy.reject_reason_for(false, true))
@@ -413,7 +419,7 @@ pub fn prepare_unfocused_synthetic_quiet_blit(
 /// Whole-frame fallback when `partial-damage` is disabled.
 #[cfg(all(
     not(target_arch = "wasm32"),
-    not(any(feature = "partial-damage", test, feature = "test-hooks"))
+    not(any(feature = "partial-damage", feature = "test-hooks"))
 ))]
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
@@ -441,7 +447,7 @@ pub fn prepare_unfocused_partial_cadence(
 /// [`UnfocusedQuietArm::Rejected`].
 #[cfg(all(
     not(target_arch = "wasm32"),
-    any(feature = "partial-damage", test, feature = "test-hooks")
+    any(feature = "partial-damage", feature = "test-hooks")
 ))]
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)]
