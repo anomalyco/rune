@@ -46,14 +46,14 @@ fn classify_action(action: &Action) -> (PointerHandled, bool, Option<&str>) {
         | Action::Link(p, ..) => (PointerHandled::Handler, true, Some(p.as_str())),
         Action::MiddlePress(p, ..)
         | Action::SecondaryPress(p, ..)
-        | Action::LinkSecondary(p, ..)
-        | Action::Drag(p, ..)
-        | Action::DragStart(p)
-        | Action::LongPress(p, _)
-        | Action::LongPressDrag(p, _) => (PointerHandled::Handler, false, Some(p.as_str())),
+        | Action::LinkSecondary(p, ..) => (PointerHandled::Handler, false, Some(p.as_str())),
         Action::PointerMove(p, _)
+        | Action::Drag(p, ..)
         | Action::DragRepeat(p, ..)
+        | Action::DragStart(p)
         | Action::DragEnd(p, _)
+        | Action::LongPress(p, _)
+        | Action::LongPressDrag(p, _)
         | Action::EdgeDrag(p, _) => (PointerHandled::Handler, false, Some(p.as_str())),
         Action::GestureArena(ev) => (PointerHandled::Handler, false, Some(ev.path.as_str())),
         Action::AppDrag(..) => (PointerHandled::Handler, false, None),

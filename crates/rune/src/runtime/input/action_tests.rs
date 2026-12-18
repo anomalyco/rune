@@ -878,7 +878,7 @@ fn continuous_actions_share_node_path_allocation() {
     use std::ops::Range;
 
     use super::Action;
-    use crate::{ScrollSpec, col};
+    use crate::{GrowthSpec, ScrollSpec, col};
 
     #[derive(Default)]
     struct S {
@@ -891,6 +891,7 @@ fn continuous_actions_share_node_path_allocation() {
         let rows = col()
             .key("rows")
             .w_full()
+            .growth(GrowthSpec::default())
             .virtual_rows(
                 200,
                 20.0,

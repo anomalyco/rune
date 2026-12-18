@@ -281,6 +281,7 @@ impl RuntimeCore {
         let Some(fallback) = held.drag_handler.clone() else { return };
         let live = self.node_index(&held.path).filter(|&i| self.drags_with(i, held.button));
         let handler = live.and_then(|i| self.tree.nodes[i].handlers.on_drag.clone()).unwrap_or(fallback);
+        let node_path = live.map_or_else(|| types::NodePath::from(held.path.as_str()), |i| self.tree.nodes[i].path.clone());
         let (path, at, button, activation, prev_drag, time) =
             (held.path.clone(), held.at, held.button, held.activation, held.drag, self.sample_drag_time(&held.vel));
         let (x, y) = self.pointer.pos.unwrap_or(at);
@@ -293,8 +294,8 @@ impl RuntimeCore {
         let telemetry = self.pointer.drag_telemetry(prev_drag.telemetry);
         let d = Drag { phase: Phase::Up, x: lx, y: ly, dx, dy, cancelled: true, escaped: false, window: [x, y], screen, velocity: [0.0; 2], time, frame_id: self.frame.active_frame_id(), telemetry, ..prev_drag };
         self.stop_drag_edge_scroll();
-        self.pointer.push_drag_gone(path.clone(), handler);
-        self.frame.queue.push_press(Action::Drag(path, d, button), activation);
+        self.pointer.push_drag_gone(path, handler);
+        self.frame.queue.push_press(Action::Drag(node_path, d, button), activation);
     }
 
     /// Transfers the held primary press from its pressed descendant to claiming ancestor `node`:
@@ -361,7 +362,7 @@ impl RuntimeCore {
             self.pointer.hover_dirty = true;
             self.pointer.end_press_repeat();
             self.begin_pressing_observer();
-            self.frame.queue.push_press(Action::Drag(path.to_string(), down, crate::PointerButton::Primary), activation);
+            self.frame.queue.push_press(Action::Drag(path, down, crate::PointerButton::Primary), activation);
             return true;
         }
         let Some(at) = origin else { return false };
@@ -381,7 +382,7 @@ impl RuntimeCore {
         self.pointer.hover_dirty = true;
         self.pointer.end_press_repeat();
         self.begin_pressing_observer();
-        self.frame.queue.push_press(Action::Drag(path.to_string(), down, crate::PointerButton::Primary), None);
+        self.frame.queue.push_press(Action::Drag(path, down, crate::PointerButton::Primary), None);
         true
     }
 }

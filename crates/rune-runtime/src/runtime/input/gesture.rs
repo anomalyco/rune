@@ -742,7 +742,7 @@ impl RuntimeCore {
         held.click_slop = self.tree.nodes[i].handlers.click_slop;
         self.pointer.hold_press(held);
         self.begin_pressing_observer();
-        if has_drag { self.frame.queue.push_press(Action::Drag(path.to_string(), d, button), activation); }
+        if has_drag { self.frame.queue.push_press(Action::Drag(path, d, button), activation); }
         if prev_pos.is_some_and(|p| p != (x, y)) {
             self.refresh_hover(x, y);
         }

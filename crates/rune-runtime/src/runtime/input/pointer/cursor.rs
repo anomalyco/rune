@@ -328,7 +328,7 @@ impl RuntimeCore {
                     self.sync_pressing_observer_bounds(false);
                 }
                 if drag_move
-                    && let Some(path) = self.pointer.press.path().map(str::to_owned)
+                    && let Some(path) = self.pointer.press.path().map(types::NodePath::from)
                 {
                     let (dx, dy) = (x - at.0, y - at.1);
                     let [lx, ly] = [d.start_x + dx, d.start_y + dy];
@@ -379,10 +379,8 @@ impl RuntimeCore {
             }
             self.sync_pressing_observer_bounds(inside);
         }
-        if has_drag
-            && drag_move
-            && let Some(path) = self.pointer.press.path().map(str::to_owned)
-        {
+        if has_drag && drag_move && self.pointer.press.is_held() {
+            let path = self.tree.nodes[i].path.clone();
             let (dx, dy) = (x - at.0, y - at.1);
             let [lx, ly] = self.to_local(i, x, y);
             let d = Drag {

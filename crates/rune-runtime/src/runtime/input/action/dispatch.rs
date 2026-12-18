@@ -391,8 +391,8 @@ impl RuntimeCore {
                 }
                 true
             }
-            Action::LongPress(path, point) => self.run_long_press(app, path, point, one),
-            Action::LongPressDrag(path, d) => self.run_long_press_drag(app, path, d, one),
+            Action::LongPress(path, point) => self.run_long_press(app, &path, point, one),
+            Action::LongPressDrag(path, d) => self.run_long_press_drag(app, &path, d, one),
             Action::DragStart(path) => {
                 let fallback = self.pointer.app_drag.take_handoff_drag_start(&path);
                 let Some(f) = self

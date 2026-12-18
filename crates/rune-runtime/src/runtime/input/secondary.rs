@@ -441,7 +441,7 @@ impl RuntimeCore {
         self.pointer.hold_press(held);
         self.begin_pressing_observer();
         if has_drag {
-            self.frame.queue.push_press(Action::Drag(path.to_string(), d, crate::PointerButton::Secondary), activation);
+            self.frame.queue.push_press(Action::Drag(path, d, crate::PointerButton::Secondary), activation);
         }
         true
     }

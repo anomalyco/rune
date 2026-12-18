@@ -428,6 +428,7 @@ impl RuntimeCore {
             item = item.allow_move();
         }
         let n = &self.tree.nodes[si];
+        let node_path = n.path.clone();
         let bounds = self.offset_xywh_for_presented(
             si,
             self.paint
@@ -461,7 +462,7 @@ impl RuntimeCore {
         self.pointer_leave();
         log_event!(self, "text-drag-out {source_path}");
         self.drop_drag_out_request();
-        self.frame.queue.push(Action::DragStart(source_path.clone()));
+        self.frame.queue.push(Action::DragStart(node_path));
         self.pointer.drag_out_request = Some(crate::drag_out::DragOutStart {
             path: source_path,
             item,
