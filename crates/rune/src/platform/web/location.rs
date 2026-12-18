@@ -16,14 +16,14 @@ use super::{Draw, Running, page, platform};
 pub(super) struct LocationWatch {
     dispose: js_sys::Function,
     _panic_cleanup: super::panic_hook::CleanupGuard,
-    _cb: Closure<dyn FnMut(String)>,
+    _cb: Closure<dyn FnMut(String, bool)>,
     sync_id: u64,
 }
 
 impl LocationWatch {
     pub(super) fn start(running: Weak<RefCell<Option<Running>>>, window: Arc<Window>) -> Self {
         let (cb_running, cb_window) = (running.clone(), window.clone());
-        let cb = Closure::<dyn FnMut(String)>::new(move |href: String| {
+        let cb = Closure::<dyn FnMut(String, bool)>::new(move |href: String, is_popstate: bool| {
             if super::panic_hook::is_panicked() { return; }
             crate::platform::web_history::set_live_page_url(Some(&href));
             let Some(running) = cb_running.upgrade() else { return };
@@ -35,7 +35,7 @@ impl LocationWatch {
             if let Some(r) = &mut *running {
                 let _island = r.panic_target.enter();
                 let _phase = super::panic_hook::enter_phase(crate::PanicPhase::Handler);
-                if r.on_location_change(&href) {
+                if r.on_location_change(&href, is_popstate) {
                     r.request_redraw(&cb_window);
                 }
             }
@@ -79,12 +79,17 @@ impl Drop for LocationWatch {
 }
 
 impl Running {
-    /// Applies a browser `popstate` / `hashchange` URL change, returning whether to request a frame.
-    pub(super) fn on_location_change(&mut self, href: &str) -> bool {
+    /// Applies a browser `popstate` / `hashchange` URL event, returning whether to request a frame.
+    pub(super) fn on_location_change(&mut self, href: &str, is_popstate: bool) -> bool {
         if matches!(self.draw, Draw::TerminalFailed) {
             return false;
         }
-        if !self.app.apply_url_change(href) {
+        let handled = if is_popstate {
+            self.app.apply_popstate(href)
+        } else {
+            self.app.apply_url_change(href)
+        };
+        if !handled {
             return false;
         }
         self.frame_touch.mark_full();

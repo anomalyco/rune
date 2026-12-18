@@ -765,6 +765,9 @@ impl<S: 'static> Runtime<S> {
         self.with_scoped_driver(|core, app| core.notify_url_change(app, url))
     }
 
+    /// Delivers a browser-like `popstate` in headless tests, invoking [`App::on_url_change`](crate::App::on_url_change) even when `url` is unchanged.
+    pub fn notify_popstate(&mut self, url: &str) -> bool { self.with_scoped_driver(|core, app| core.notify_popstate(app, url)) }
+
     /// Replaces the entire per-script fallback font map across every runtime on this thread
     /// (matching [`Tx::set_script_fallbacks`](crate::Tx::set_script_fallbacks)).
     #[inline(always)]

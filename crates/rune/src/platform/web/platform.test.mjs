@@ -2359,7 +2359,7 @@ test('installPageLifecycle coordinates beforeunload across multiple mounted isla
     assert.equal(win.listeners.get('pageshow')?.length ?? 0, 0);
 });
 
-function installHistoryEnv(initialHref, { pushError = null, replaceError = null } = {}) {
+function installHistoryEnv(initialHref, { pushError = null, replaceError = null, backError = null } = {}) {
     const win = new FakeEventTarget();
     const state = {
         href: initialHref,
@@ -2380,6 +2380,10 @@ function installHistoryEnv(initialHref, { pushError = null, replaceError = null 
             if (replaceError) throw replaceError;
             state.href = new URL(url, state.href).href;
         },
+        back() {
+            state.calls.push({ op: 'back' });
+            if (backError) throw backError;
+        },
     };
     win.location = loc;
     win.history = hist;
@@ -2398,8 +2402,8 @@ test('currentUrl reads startup deep link and watchLocation delivers Back/Forward
     const delivered = [];
     const dispose = platform.watchLocation(href => delivered.push(href));
 
-    // Duplicate event for the initial URL does not fire.
-    win.dispatchEvent({ type: 'popstate' });
+    // Duplicate hashchange for the initial URL does not fire.
+    win.dispatchEvent({ type: 'hashchange' });
     assert.deepEqual(delivered, []);
 
     // Back navigation fires popstate and then hashchange for the same URL: delivered once.
@@ -2482,6 +2486,51 @@ test('pushUrl and replaceUrl reject cross-origin or non-HTTP URLs and catch brow
     sec.win.dispatchEvent({ type: 'popstate' });
     assert.deepEqual(seen, ['https://app.example/back']);
     dispose();
+});
+
+test('watchLocation forwards same-URL popstate while deduplicating hashchange, and historyBack invokes history.back cleanly', () => {
+    const { win, state } = installHistoryEnv('https://app.example/items/42');
+    const events = [];
+    const dispose = platform.watchLocation((href, isPopstate) => events.push([href, isPopstate]));
+
+    // Same-URL pushUrl (modal Back-guard) does not fire callback and leaves history.state null.
+    assert.equal(platform.pushUrl('/items/42'), 'https://app.example/items/42');
+    assert.equal(state.calls[0].data, null);
+    assert.deepEqual(events, []);
+
+    // Same-URL popstate fires with isPopstate=true; trailing hashchange for the same URL is skipped.
+    win.dispatchEvent({ type: 'popstate' });
+    win.dispatchEvent({ type: 'hashchange' });
+    win.dispatchEvent({ type: 'popstate' });
+    assert.deepEqual(events, [
+        ['https://app.example/items/42', true],
+        ['https://app.example/items/42', true],
+    ]);
+
+    // Hashchange to a new fragment delivers with isPopstate=false; duplicate hashchange is skipped.
+    state.href = 'https://app.example/items/42#details';
+    win.dispatchEvent({ type: 'hashchange' });
+    win.dispatchEvent({ type: 'hashchange' });
+    assert.deepEqual(events[2], ['https://app.example/items/42#details', false]);
+    assert.equal(events.length, 3);
+
+    // Empty href is ignored on popstate.
+    state.href = '';
+    win.dispatchEvent({ type: 'popstate' });
+    assert.equal(events.length, 3);
+    dispose();
+
+    // historyBack calls history.back(), swallows errors, and no-ops when unavailable.
+    platform.historyBack();
+    assert.deepEqual(state.calls.at(-1), { op: 'back' });
+
+    const errEnv = installHistoryEnv('https://app.example/home', { backError: new Error('blocked') });
+    assert.doesNotThrow(() => platform.historyBack());
+    assert.deepEqual(errEnv.state.calls, [{ op: 'back' }]);
+
+    errEnv.win.history = null;
+    Object.defineProperty(globalThis, 'history', { value: null, configurable: true });
+    assert.doesNotThrow(() => platform.historyBack());
 });
 
 test('pngBytes downscales >4 MP images, retries once at 0.5x on oversize PNG, and zeroes canvas backing store in finally', async () => {

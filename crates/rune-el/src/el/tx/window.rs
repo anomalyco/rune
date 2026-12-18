@@ -392,6 +392,13 @@ impl Tx {
         Ok(())
     }
 
+    /// On web, steps back one entry in browser history via `history.back()`.
+    /// Headless runs record calls for [`Runtime::take_history_back_requests`](crate::Runtime::take_history_back_requests); no-op on live native windows.
+    pub fn history_back(&mut self) {
+        let count = &mut self.cold_mut().history_backs;
+        *count = count.saturating_add(1);
+    }
+
     /// iOS: asks UIKit to register for remote (APNs) notifications via
     /// `UIApplication.sharedApplication.registerForRemoteNotifications` once this handler's
     /// transaction commits.

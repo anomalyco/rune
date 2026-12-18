@@ -369,6 +369,12 @@ impl<S: 'static> Runtime<S> {
         self.core_mut().host.take_history_requests()
     }
 
+    /// Takes the number of [`Tx::history_back`] calls recorded in headless runs and tests.
+    #[inline(always)]
+    pub fn take_history_back_requests(&mut self) -> usize {
+        self.core_mut().host.take_history_back_requests()
+    }
+
     /// Takes the schemes [`AppHandle::register_url_scheme`](crate::AppHandle::register_url_scheme)
     /// and [`AppHandle::claim_url_scheme`](crate::AppHandle::claim_url_scheme) asked to claim
     /// that this runtime didn't claim with the system (lowercased, in order): all of them in

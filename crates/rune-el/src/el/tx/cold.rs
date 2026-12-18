@@ -378,6 +378,8 @@ tx_cold_fields! {
             window_frame: Option<crate::window::frame::FrameRequest>,
             /// Number of `Tx::request_paste` calls queued in this transaction (saturating).
             paste: u8,
+            /// Number of `Tx::history_back` calls queued in this transaction (saturating).
+            history_backs: u32,
             clear_secret: bool,
             copy: Option<crate::ClipboardWrite>,
             copy_image_callback: Option<CopyImageCallback>,
@@ -449,6 +451,7 @@ impl TxCold {
             popup_menu_resolution,
             window_frame,
             paste,
+            history_backs,
             clear_secret,
             copy,
             copy_image_callback,
@@ -487,6 +490,7 @@ impl TxCold {
             self.window_frame = Some(self.window_frame.unwrap_or_default().merge(request));
         }
         self.paste = self.paste.saturating_add(paste);
+        self.history_backs = self.history_backs.saturating_add(history_backs);
         if clear_secret && self.copy.as_ref().is_some_and(crate::ClipboardWrite::is_secret) { self.copy = None; }
         self.clear_secret |= clear_secret;
         if copy.is_some() {

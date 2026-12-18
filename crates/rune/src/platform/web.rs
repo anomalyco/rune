@@ -161,6 +161,11 @@ pub fn replace_url(url: &str) -> Result<(), String> {
     replace_url_resolved(url).map(|_| ())
 }
 
+/// Steps back one entry in browser history via `history.back()` (no-op when unavailable).
+pub fn history_back() {
+    platform::history_back();
+}
+
 /// Tears down all active Rune web apps, sibling islands, DOM/viewport/font/lifecycle/network
 /// listeners, winit `ResizeObserver` / `IntersectionObserver` / input listeners, pending timers,
 /// WebGPU watches, and surfaces on this page.

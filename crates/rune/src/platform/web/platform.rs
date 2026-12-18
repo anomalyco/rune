@@ -21,6 +21,8 @@ extern "C" {
     pub(crate) fn push_url(url: &str) -> Result<String, JsValue>;
     #[wasm_bindgen(catch, js_name = replaceUrl)]
     pub(crate) fn replace_url(url: &str) -> Result<String, JsValue>;
+    #[wasm_bindgen(js_name = historyBack)]
+    pub(crate) fn history_back();
     #[wasm_bindgen(js_name = syncLocation)]
     pub(crate) fn sync_location() -> String;
     #[wasm_bindgen(js_name = watchLocation)]

@@ -141,6 +141,24 @@ impl RuntimeCore {
         }
     }
 
+    /// Applies queued `Tx::history_back` requests: calls `history.back()` on live `wasm32` pages,
+    /// records them in headless runs, and no-ops on live native windows or offscreen renders.
+    #[cold]
+    #[inline(never)]
+    #[doc(hidden)] pub fn apply_history_backs(&mut self, count: u32) {
+        if crate::compose::offscreen_dialogs_suppressed() {
+            return;
+        }
+        if !self.host.open_urls_natively {
+            self.host.add_history_back_requests(count);
+            return;
+        }
+        #[cfg(target_arch = "wasm32")]
+        for _ in 0..count {
+            crate::runtime::host_hooks::web_history_back();
+        }
+    }
+
     /// Steps the minimize the app asked for, saying whether this shell carries it out now. The
     /// one effect is a minimize, run once the window is as the turn leaves it.
     #[inline]

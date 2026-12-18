@@ -555,3 +555,61 @@ fn parse_origin_and_resolve_same_origin_reject_malformed_ipv6_ports_and_scheme_t
         "https://[::1]:443/b"
     );
 }
+
+#[test]
+fn tx_history_back_and_same_url_notify_popstate() {
+    let mut rt = router_app(false, false);
+    rt.set_current_url(Some("https://app.example/home"));
+    rt.frame(0.0);
+
+    // Same-URL push_url guard does not fire on_url_change, and notify_url_change still deduplicates.
+    rt.update(|_, tx| {
+        assert_eq!(tx.push_url("/home"), Ok(()));
+    });
+    assert!(rt.state.seen_changes.is_empty());
+    assert_eq!(
+        rt.take_history_requests(),
+        vec![HistoryRequest { url: "https://app.example/home".into(), action: HistoryAction::Push }]
+    );
+    assert!(!rt.notify_url_change("https://app.example/home"));
+    assert!(rt.state.seen_changes.is_empty());
+
+    // notify_popstate forwards even when the URL matches, ignores empty URLs, and updates on change.
+    assert!(rt.notify_popstate("https://app.example/home"));
+    assert!(rt.notify_popstate("https://app.example/home"));
+    assert!(!rt.notify_popstate(""));
+    assert!(rt.notify_popstate("https://app.example/next"));
+    assert_eq!(
+        rt.state.seen_changes,
+        vec![
+            "https://app.example/home",
+            "https://app.example/home",
+            "https://app.example/next",
+        ]
+    );
+    assert_eq!(rt.current_url(), Some("https://app.example/next"));
+
+    // Tx::history_back is recorded separately from HistoryRequest without altering current_url.
+    assert_eq!(rt.take_history_back_requests(), 0);
+    rt.update(|_, tx| {
+        assert_eq!(tx.push_url("/guard"), Ok(()));
+        tx.history_back();
+        tx.history_back();
+    });
+    assert_eq!(rt.take_history_back_requests(), 2);
+    assert_eq!(rt.take_history_back_requests(), 0);
+    assert_eq!(
+        rt.take_history_requests(),
+        vec![HistoryRequest { url: "https://app.example/guard".into(), action: HistoryAction::Push }]
+    );
+    assert_eq!(rt.current_url(), Some("https://app.example/guard"));
+
+    // Without an on_url_change handler, same-URL popstate returns false without dirtying commit.
+    let mut plain = Runtime::new((), |_, _| el(), (100.0, 100.0), Env::default());
+    plain.set_current_url(Some("https://app.example/home"));
+    plain.frame(0.0);
+    assert!(!plain.notify_popstate("https://app.example/home"));
+    assert!(!plain.needs_commit());
+    assert!(plain.notify_popstate("https://app.example/other"));
+    assert_eq!(plain.current_url(), Some("https://app.example/other"));
+}
