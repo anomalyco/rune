@@ -4,17 +4,21 @@
 //! Pure classification and transition-deduplication helpers live here so every platform's mapping
 //! compiles and is unit-tested on all host targets:
 //! - **macOS & iOS** ([`apple`]): `Network.framework` `nw_path_monitor` on a dedicated serial GCD
-//!   queue.
-//! - **Windows** (`win32`): IP Helper `NotifyRouteChange2` / `NotifyIpInterfaceChange` +
-//!   `GetBestInterfaceEx` / `GetIfEntry2` + dynamic `GetNetworkConnectivityHint`, deregistered
-//!   synchronously via `CancelMibChangeNotify2` on `Drop`.
+//!   queue (same-kind transitions compared via `nw_path_is_equal`).
+//! - **Windows** (`win32`): IP Helper `NotifyRouteChange2` / `NotifyIpInterfaceChange` /
+//!   `NotifyUnicastIpAddressChange` + `GetBestInterfaceEx` / `GetBestRoute2` / `GetIfEntry2` +
+//!   dynamic `GetNetworkConnectivityHint`, deregistered via `CancelMibChangeNotify2` on `Drop`.
 //! - **Linux** (`linux`): non-blocking `AF_NETLINK` (`NETLINK_ROUTE`) socket on a tiny background
 //!   thread with a `pipe2` shutdown channel, probing `/proc/net/route`, `/proc/net/ipv6_route`,
-//!   and `/sys/class/net/*`.
-//! - **Android**: `ConnectivityManager.registerDefaultNetworkCallback` (`NetworkCapabilities`)
-//!   decoded via [`decode_android_status`].
-//! - **Web (`wasm32`)**: `navigator.onLine`, `online`/`offline`, and optional `navigator.connection`
-//!   decoded via [`classify_web_status`].
+//!   `/sys/class/net/*`, and `getifaddrs`.
+//! - **Android**: `ConnectivityManager.registerDefaultNetworkCallback` (`NetworkCapabilities` +
+//!   `LinkProperties`) decoded via [`decode_android_status`].
+//! - **Web (`wasm32`)**: status-only via `navigator.onLine`, `online`/`offline`, and optional
+//!   `navigator.connection` decoded via [`classify_web_status`] (no same-kind path detection).
+//!
+//! Note: desktop active-path fingerprints (Linux and Windows) hash only the winning interface,
+//! active default gateway/next-hop per family, and trackable unicast IPs; they cannot detect Wi-Fi
+//! AP roaming when the interface, gateway, and IP remain unchanged.
 
 #[cfg(target_vendor = "apple")]
 #[doc(hidden)] pub mod apple;
@@ -461,10 +465,8 @@ const LINUX_ARPHRD_LOOPBACK: u32 = 772;
 #[cfg_attr(not(any(test, feature = "test-hooks", target_os = "linux")), allow(dead_code))]
 const LINUX_RTF_UP: u32 = 0x1;
 
-/// Parses `/proc/net/route` and returns `(iface, gateway_hex)` pairs for active non-loopback
-/// IPv4 default routes (`Destination == 00000000`, `RTF_UP`), ordered by route metric ascending.
 #[cfg_attr(not(any(test, feature = "test-hooks", target_os = "linux")), allow(dead_code))]
-#[doc(hidden)] pub fn parse_proc_net_route_entries(text: &str) -> Vec<(String, String)> {
+fn parse_proc_net_route_with_metric(text: &str) -> Vec<(u32, String, String)> {
     let mut routes: Vec<(u32, String, String)> = Vec::new();
     for line in text.lines().skip(1) {
         let mut cols = line.split_whitespace();
@@ -490,7 +492,17 @@ const LINUX_RTF_UP: u32 = 0x1;
         routes.push((metric, iface.to_owned(), gateway.to_ascii_uppercase()));
     }
     rune_core::sort::sort_by_u64_key_stable(&mut routes, |(metric, _, _)| u64::from(*metric));
-    routes.into_iter().map(|(_, iface, gw)| (iface, gw)).collect()
+    routes
+}
+
+/// Parses `/proc/net/route` and returns `(iface, gateway_hex)` pairs for active non-loopback
+/// IPv4 default routes (`Destination == 00000000`, `RTF_UP`), ordered by route metric ascending.
+#[cfg_attr(not(any(test, feature = "test-hooks", target_os = "linux")), allow(dead_code))]
+#[doc(hidden)] pub fn parse_proc_net_route_entries(text: &str) -> Vec<(String, String)> {
+    parse_proc_net_route_with_metric(text)
+        .into_iter()
+        .map(|(_, iface, gw)| (iface, gw))
+        .collect()
 }
 
 /// Parses `/proc/net/route` and returns non-loopback interface names with an active IPv4 default
@@ -500,10 +512,8 @@ const LINUX_RTF_UP: u32 = 0x1;
     parse_proc_net_route_entries(text).into_iter().map(|(iface, _)| iface).collect()
 }
 
-/// Parses `/proc/net/ipv6_route` and returns `(iface, next_hop_hex)` pairs for active non-loopback
-/// IPv6 default routes (`dest == 0..0`, `prefix_len == 00`, `RTF_UP`), ordered by metric ascending.
 #[cfg_attr(not(any(test, feature = "test-hooks", target_os = "linux")), allow(dead_code))]
-#[doc(hidden)] pub fn parse_proc_net_ipv6_route_entries(text: &str) -> Vec<(String, String)> {
+fn parse_proc_net_ipv6_route_with_metric(text: &str) -> Vec<(u32, String, String)> {
     let mut routes: Vec<(u32, String, String)> = Vec::new();
     for line in text.lines() {
         let cols: Vec<&str> = line.split_whitespace().collect();
@@ -529,7 +539,17 @@ const LINUX_RTF_UP: u32 = 0x1;
         routes.push((metric, iface.to_owned(), next_hop.to_ascii_uppercase()));
     }
     rune_core::sort::sort_by_u64_key_stable(&mut routes, |(metric, _, _)| u64::from(*metric));
-    routes.into_iter().map(|(_, iface, gw)| (iface, gw)).collect()
+    routes
+}
+
+/// Parses `/proc/net/ipv6_route` and returns `(iface, next_hop_hex)` pairs for active non-loopback
+/// IPv6 default routes (`dest == 0..0`, `prefix_len == 00`, `RTF_UP`), ordered by metric ascending.
+#[cfg_attr(not(any(test, feature = "test-hooks", target_os = "linux")), allow(dead_code))]
+#[doc(hidden)] pub fn parse_proc_net_ipv6_route_entries(text: &str) -> Vec<(String, String)> {
+    parse_proc_net_ipv6_route_with_metric(text)
+        .into_iter()
+        .map(|(_, iface, gw)| (iface, gw))
+        .collect()
 }
 
 /// Parses `/proc/net/ipv6_route` and returns non-loopback interface names with an active IPv6
@@ -586,33 +606,37 @@ fn linux_iface_is_usable(iface: &LinuxIfaceInfo) -> bool {
 }
 
 /// Pure classifier combining Linux routing tables and `/sys/class/net/*` metadata into a
-/// canonical [`NetworkStatus`], the winning interface name (if any), and its default-route
-/// gateway/next-hop tags (`4:<hex>` / `6:<hex>`).
+/// canonical [`NetworkStatus`], the winning interface name (if any), and the single winning
+/// (lowest-metric, tie-broken deterministically by gateway address) default-route gateway/next-hop
+/// tag per address family (`4:<hex>` / `6:<hex>`).
 #[cfg_attr(not(any(test, feature = "test-hooks", target_os = "linux")), allow(dead_code))]
 #[doc(hidden)] pub fn classify_linux_active_path(
     routes_v4: &str,
     routes_v6: &str,
     ifaces: &[LinuxIfaceInfo],
 ) -> (NetworkStatus, Option<String>, Vec<String>) {
-    let v4 = parse_proc_net_route_entries(routes_v4);
-    let v6 = parse_proc_net_ipv6_route_entries(routes_v6);
+    let v4 = parse_proc_net_route_with_metric(routes_v4);
+    let v6 = parse_proc_net_ipv6_route_with_metric(routes_v6);
+    fn best_gateway<'a>(entries: &'a [(u32, String, String)], iface: &str) -> Option<&'a str> {
+        entries
+            .iter()
+            .filter(|(_, name, _)| name == iface)
+            .min_by(|(m1, _, g1), (m2, _, g2)| m1.cmp(m2).then_with(|| g1.cmp(g2)))
+            .map(|(_, _, gw)| gw.as_str())
+    }
     let gateways_for = |iface: &str| -> Vec<String> {
-        let mut gws = Vec::new();
-        for (name, gw) in &v4 {
-            if name == iface {
-                gws.push(format!("4:{gw}"));
-            }
+        let mut gws = Vec::with_capacity(2);
+        if let Some(gw) = best_gateway(&v4, iface) {
+            gws.push(format!("4:{gw}"));
         }
-        for (name, gw) in &v6 {
-            if name == iface {
-                gws.push(format!("6:{gw}"));
-            }
+        if let Some(gw) = best_gateway(&v6, iface) {
+            gws.push(format!("6:{gw}"));
         }
         gws
     };
 
     // Prefer the lowest-metric default-route interface that is currently up/usable.
-    for (name, _) in v4.iter().chain(v6.iter()) {
+    for (_, name, _) in v4.iter().chain(v6.iter()) {
         if let Some(info) = ifaces.iter().find(|i| i.name == *name) {
             if linux_iface_is_usable(info) {
                 let kind = classify_linux_iface_kind(info);

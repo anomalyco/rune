@@ -663,8 +663,10 @@ impl<S: 'static> Runtime<S> {
     }
 
     /// Monotonic counter incremented on every [`NetworkStatus`](crate::NetworkStatus) transition
-    /// and every same-kind network path change (such as Wi-Fi roaming, VPN toggle, or DHCP
-    /// IP/gateway switch).
+    /// and every same-kind network path change reported by the host (such as a VPN toggle or DHCP
+    /// IP/gateway switch). Note that desktop fingerprints (Linux and Windows) cannot detect Wi-Fi
+    /// AP roaming when interface, gateway, and IP remain unchanged, and WebAssembly remains
+    /// status-only.
     #[inline(always)]
     pub fn network_path_generation(&self) -> u64 {
         self.core().network_path_generation()

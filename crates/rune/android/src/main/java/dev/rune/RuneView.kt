@@ -144,6 +144,7 @@ open class RuneView @JvmOverloads constructor(
     private var crossWindowBlurListener: Consumer<Boolean>? = null
     private var accessibilitySettingsObserver: ContentObserver? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var lastNetwork: Network? = null
     private var lastNetworkStatusKey: Int = -1
     private var lastNetworkPathKey: String? = null
     private var contrastChangeListener: Any? = null
@@ -1142,19 +1143,19 @@ open class RuneView @JvmOverloads constructor(
         syncNetworkStatus(cm)
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                postNetworkStatus(cm)
+                postNetworkStatus(cm, this, network)
             }
 
             override fun onLost(network: Network) {
-                postNetworkStatus(cm)
+                postNetworkStatus(cm, this, network, isLost = true)
             }
 
             override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
-                postNetworkStatus(cm, capabilities)
+                postNetworkStatus(cm, this, network, capabilitiesOverride = capabilities)
             }
 
             override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-                postNetworkStatus(cm, linkPropertiesOverride = linkProperties)
+                postNetworkStatus(cm, this, network, linkPropertiesOverride = linkProperties)
             }
         }
         try {
@@ -1168,6 +1169,7 @@ open class RuneView @JvmOverloads constructor(
     private fun unregisterNetworkCallback() {
         val callback = networkCallback ?: return
         networkCallback = null
+        lastNetwork = null
         lastNetworkStatusKey = -1
         lastNetworkPathKey = null
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
@@ -1180,32 +1182,51 @@ open class RuneView @JvmOverloads constructor(
 
     private fun postNetworkStatus(
         cm: ConnectivityManager,
+        expectedCallback: ConnectivityManager.NetworkCallback,
+        network: Network,
         capabilitiesOverride: NetworkCapabilities? = null,
         linkPropertiesOverride: LinkProperties? = null,
+        isLost: Boolean = false,
     ) {
         mainHandler.post {
-            if (!detached && !destroyed) {
-                syncNetworkStatus(cm, capabilitiesOverride, linkPropertiesOverride)
+            if (!detached && !destroyed && networkCallback === expectedCallback) {
+                syncNetworkStatus(cm, network, capabilitiesOverride, linkPropertiesOverride, isLost)
             }
         }
     }
 
     private fun syncNetworkStatus(
         cm: ConnectivityManager,
+        sourceNetwork: Network? = null,
         capabilitiesOverride: NetworkCapabilities? = null,
         linkPropertiesOverride: LinkProperties? = null,
+        isLost: Boolean = false,
     ) {
         if (detached || destroyed) return
         try {
-            val active = cm.activeNetwork
-            val caps = capabilitiesOverride ?: active?.let { cm.getNetworkCapabilities(it) }
-            val online = caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            if (!online) {
+            val currentNetwork = cm.activeNetwork
+            // Drop queued callbacks from superseded networks so stale capabilities/LinkProperties
+            // are never mixed with the current default network handle. Allow `onLost` through when
+            // `currentNetwork` is null so going offline is still reported.
+            if (sourceNetwork != null && (!isLost || currentNetwork != null) && sourceNetwork != currentNetwork) {
+                return
+            }
+            val caps = if (currentNetwork != null) {
+                capabilitiesOverride ?: cm.getNetworkCapabilities(currentNetwork)
+            } else {
+                null
+            }
+            if (currentNetwork == null ||
+                caps == null ||
+                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            ) {
+                lastNetwork = null
                 lastNetworkStatusKey = NETWORK_KIND_OFFLINE shl 3
                 lastNetworkPathKey = null
                 nativeNetworkStatus(false, false, false, NETWORK_KIND_OFFLINE)
                 return
             }
+            val active = currentNetwork
             val expensive = !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
             val constrained = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
                 cm.restrictBackgroundStatus == ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED
@@ -1216,8 +1237,8 @@ open class RuneView @JvmOverloads constructor(
                 else -> NETWORK_KIND_OTHER
             }
             val statusKey = (kind shl 3) or 4 or (if (expensive) 2 else 0) or (if (constrained) 1 else 0)
-            val lp = linkPropertiesOverride ?: active?.let { cm.getLinkProperties(it) }
-            val pathKey = if (active != null && lp != null) {
+            val lp = linkPropertiesOverride ?: cm.getLinkProperties(active)
+            val computedPathKey = if (lp != null) {
                 val gws = lp.routes.filter { it.isDefaultRoute }
                     .mapNotNull { it.gateway?.hostAddress }.distinct().sorted().joinToString(",")
                 val ips = lp.linkAddresses.map { it.address }
@@ -1227,11 +1248,24 @@ open class RuneView @JvmOverloads constructor(
             } else {
                 null
             }
+            val prevNetwork = lastNetwork
             val prevStatus = lastNetworkStatusKey
             val prevPath = lastNetworkPathKey
+            val networkChanged = prevNetwork != active
+            // Preserve the previous fingerprint when `getLinkProperties(active)` is transiently
+            // null on the same network; only clear or replace it once valid properties arrive or
+            // `currentNetwork` changes.
+            val nextPath = when {
+                computedPathKey != null -> computedPathKey
+                networkChanged -> null
+                else -> prevPath
+            }
+            lastNetwork = active
             lastNetworkStatusKey = statusKey
-            lastNetworkPathKey = pathKey
-            if (prevStatus == statusKey && prevPath != null && pathKey != null && prevPath != pathKey) {
+            lastNetworkPathKey = nextPath
+            val pathChanged = (computedPathKey != null && prevPath != null && prevPath != computedPathKey) ||
+                (networkChanged && prevNetwork != null)
+            if (prevStatus == statusKey && pathChanged) {
                 nativeNetworkPathChanged()
             } else {
                 nativeNetworkStatus(true, expensive, constrained, kind)

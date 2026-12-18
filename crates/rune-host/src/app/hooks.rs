@@ -86,11 +86,11 @@ impl<S: 'static> App<S> {
         /// - **Android:** `ConnectivityManager.registerDefaultNetworkCallback` (`NetworkCapabilities`).
         /// - **Web:** `navigator.onLine`, `online`/`offline` window events, and `navigator.connection`.
         ///
-        /// Fires strictly on real sanitized [`crate::NetworkStatus`] transitions; identical
-        /// consecutive OS notifications are deduplicated. Views can also read the latest snapshot
-        /// reactively with [`Cx::network_status`](crate::Cx::network_status), and headless tests
-        /// drive transitions deterministically via
-        /// [`Runtime::set_network_status`](crate::Runtime::set_network_status).
+        /// Fires on sanitized [`crate::NetworkStatus`] transitions and same-kind online path
+        /// changes (identical events dedupe). Linux/Windows fingerprints cannot detect AP roaming
+        /// when interface, gateway, and IP stay unchanged; WebAssembly remains status-only.
+        /// Read reactively via [`Cx::network_status`](crate::Cx::network_status); drive tests via
+        /// `Runtime::set_network_status` and `Runtime::notify_network_path_change`.
         ///
         /// ```
         /// use rune::{App, AppSpec, NetworkStatus, el};

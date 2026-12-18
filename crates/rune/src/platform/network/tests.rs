@@ -469,3 +469,101 @@ fn active_path_fingerprint_ignores_order_duplicates_and_non_trackable_ips() {
     assert_eq!(iface.as_deref(), Some("wlan0"));
     assert_eq!(gws, ["4:0101A8C0"]);
 }
+
+#[test]
+fn linux_active_path_picks_winning_default_gateway_per_family() {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    let ifaces = [LinuxIfaceInfo {
+        name: "wlan0".into(),
+        operstate: "up".into(),
+        carrier: Some(true),
+        arp_type: Some(1),
+        has_wireless: true,
+        devtype: Some("wlan".into()),
+        has_device: true,
+    }];
+    let wifi = NetworkStatus::online_with(NetworkKind::Wifi);
+    let addrs = [IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))];
+    let header = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\n";
+    let fp_of = |v4: &str, v6: &str| {
+        let (status, iface, gws) = classify_linux_active_path(v4, v6, &ifaces);
+        assert_eq!(status, wifi);
+        assert_eq!(iface.as_deref(), Some("wlan0"));
+        let gw_refs: Vec<&[u8]> = gws.iter().map(String::as_bytes).collect();
+        let fp = fingerprint_active_path(b"wlan0", &gw_refs, &addrs);
+        (gws, fp)
+    };
+
+    let mut gate = NetworkGate::new();
+    let v4_single = format!("{header}wlan0\t00000000\t0101A8C0\t0003\t0\t0\t100\n");
+    let (gws1, fp1) = fp_of(&v4_single, "");
+    assert_eq!(gws1, ["4:0101A8C0"]);
+    assert_eq!(gate.observe_path(wifi, fp1), Some(wifi));
+
+    // (a) Adding a higher-metric backup IPv4 gateway must not change the fingerprint or fire.
+    let v4_with_backup = format!(
+        "{header}\
+wlan0\t00000000\t0101A8C0\t0003\t0\t0\t100\n\
+wlan0\t00000000\t0201A8C0\t0003\t0\t0\t600\n"
+    );
+    let (gws2, fp2) = fp_of(&v4_with_backup, "");
+    assert_eq!(gws2, ["4:0101A8C0"]);
+    assert_eq!(fp2, fp1);
+    assert_eq!(gate.observe_path(wifi, fp2), None);
+
+    // (b) Lowering the backup IPv4 gateway metric below the active gateway fires a transition.
+    let v4_promoted = format!(
+        "{header}\
+wlan0\t00000000\t0101A8C0\t0003\t0\t0\t100\n\
+wlan0\t00000000\t0201A8C0\t0003\t0\t0\t50\n"
+    );
+    let (gws3, fp3) = fp_of(&v4_promoted, "");
+    assert_eq!(gws3, ["4:0201A8C0"]);
+    assert_ne!(fp3, fp1);
+    assert_eq!(gate.observe_path(wifi, fp3), Some(wifi));
+
+    // Equal-metric gateways tie-break deterministically by gateway address regardless of row order.
+    let v4_tie_a = format!(
+        "{header}\
+wlan0\t00000000\t0201A8C0\t0003\t0\t0\t100\n\
+wlan0\t00000000\t0101A8C0\t0003\t0\t0\t100\n"
+    );
+    let v4_tie_b = format!(
+        "{header}\
+wlan0\t00000000\t0101A8C0\t0003\t0\t0\t100\n\
+wlan0\t00000000\t0201A8C0\t0003\t0\t0\t100\n"
+    );
+    assert_eq!(fp_of(&v4_tie_a, "").0, ["4:0101A8C0"]);
+    assert_eq!(fp_of(&v4_tie_b, "").0, ["4:0101A8C0"]);
+
+    // IPv6 independently selects only its winning (lowest-metric, address-tie-broken) gateway.
+    let v6_single = "00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000064 00000001 00000000 00000003 wlan0\n";
+    let (gws_v6_1, fp_v6_1) = fp_of(&v4_promoted, v6_single);
+    assert_eq!(
+        gws_v6_1,
+        ["4:0201A8C0", "6:FE800000000000000000000000000001"]
+    );
+    assert_eq!(gate.observe_path(wifi, fp_v6_1), Some(wifi));
+
+    let v6_backup = concat!(
+        "00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000064 00000001 00000000 00000003 wlan0\n",
+        "00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000002 00000200 00000001 00000000 00000003 wlan0\n",
+    );
+    let (gws_v6_2, fp_v6_2) = fp_of(&v4_promoted, v6_backup);
+    assert_eq!(gws_v6_2, gws_v6_1);
+    assert_eq!(fp_v6_2, fp_v6_1);
+    assert_eq!(gate.observe_path(wifi, fp_v6_2), None);
+
+    let v6_promoted = concat!(
+        "00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000064 00000001 00000000 00000003 wlan0\n",
+        "00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000002 00000020 00000001 00000000 00000003 wlan0\n",
+    );
+    let (gws_v6_3, fp_v6_3) = fp_of(&v4_promoted, v6_promoted);
+    assert_eq!(
+        gws_v6_3,
+        ["4:0201A8C0", "6:FE800000000000000000000000000002"]
+    );
+    assert_ne!(fp_v6_3, fp_v6_1);
+    assert_eq!(gate.observe_path(wifi, fp_v6_3), Some(wifi));
+}

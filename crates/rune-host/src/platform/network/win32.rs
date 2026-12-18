@@ -10,7 +10,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ptr;
 use std::sync::{
     Mutex, OnceLock,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use rune_win32::Win32::Foundation::{HANDLE, NO_ERROR, WIN32_ERROR};
@@ -235,9 +235,15 @@ fn probe_windows_network() -> (NetworkStatus, u64) {
     (status, fp)
 }
 
+struct PublishState {
+    gate: NetworkGate,
+    latest_gen: u64,
+}
+
 #[doc(hidden)] pub struct WatchContext {
     alive: AtomicBool,
-    gate: Mutex<NetworkGate>,
+    probe_gen: AtomicU64,
+    publish: Mutex<PublishState>,
     emit: NetworkEmit,
 }
 
@@ -246,14 +252,21 @@ impl WatchContext {
         if !self.alive.load(Ordering::Acquire) {
             return;
         }
+        // Capture a monotonic generation before probing so concurrent callbacks cannot publish
+        // stale snapshots out of order.
+        let current_gen = self
+            .probe_gen
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
         let (next, fp) = probe_windows_network();
-        let transition = {
-            let mut gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
-            gate.observe_path(next, fp)
-        };
-        if let Some(changed) = transition
-            && self.alive.load(Ordering::Acquire)
-        {
+        let mut state = self.publish.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.alive.load(Ordering::Acquire) || current_gen < state.latest_gen {
+            return;
+        }
+        state.latest_gen = current_gen;
+        if let Some(changed) = state.gate.observe_path(next, fp) {
+            // Hold `publish` across `emit` so `latest_packed` / `WakeEvent` order matches
+            // `latest_gen` (`emit` only stores atomics and posts to the event-loop proxy).
             (self.emit)(changed);
         }
     }
@@ -320,7 +333,8 @@ unsafe extern "system" fn on_unicast_change(
 }
 
 /// Active Windows IP Helper network change monitor. Deregisters all notification handles
-/// synchronously via `CancelMibChangeNotify2` on `Drop` before reclaiming callback state.
+/// synchronously via `CancelMibChangeNotify2` on `Drop` before reclaiming callback state
+/// (leaking the allocation if any cancellation fails so a still-registered callback cannot UAF).
 #[doc(hidden)] pub struct Win32NetworkWatch {
     route_handle: HANDLE,
     iface_handle: HANDLE,
@@ -332,7 +346,11 @@ impl Win32NetworkWatch {
     #[doc(hidden)] pub fn new(emit: NetworkEmit) -> Option<Self> {
         let ctx = Box::into_raw(Box::new(WatchContext {
             alive: AtomicBool::new(true),
-            gate: Mutex::new(NetworkGate::new()),
+            probe_gen: AtomicU64::new(0),
+            publish: Mutex::new(PublishState {
+                gate: NetworkGate::new(),
+                latest_gen: 0,
+            }),
             emit,
         }));
 
@@ -399,27 +417,26 @@ impl Drop for Win32NetworkWatch {
     fn drop(&mut self) {
         // SAFETY: `self.ctx` is valid until reclaimed below.
         unsafe { (&*self.ctx).alive.store(false, Ordering::Release) };
-        if !self.route_handle.is_null() {
-            // SAFETY: `self.route_handle` came from `NotifyRouteChange2`; `CancelMibChangeNotify2`
-            // deregisters it and blocks until any in-flight callback returns.
-            let rc = unsafe { CancelMibChangeNotify2(self.route_handle) };
-            debug_assert_eq!(rc, NO_ERROR);
+        let mut all_cancelled = true;
+        for handle in [self.route_handle, self.iface_handle, self.unicast_handle] {
+            if !handle.is_null() {
+                // SAFETY: `handle` was returned by `NotifyRouteChange2`,
+                // `NotifyIpInterfaceChange`, or `NotifyUnicastIpAddressChange`. When it returns
+                // `NO_ERROR`, `CancelMibChangeNotify2` deregisters it and blocks until any
+                // in-flight callback returns.
+                if unsafe { CancelMibChangeNotify2(handle) } != NO_ERROR {
+                    all_cancelled = false;
+                }
+            }
         }
-        if !self.iface_handle.is_null() {
-            // SAFETY: `self.iface_handle` came from `NotifyIpInterfaceChange`;
-            // `CancelMibChangeNotify2` deregisters it and blocks until any in-flight callback returns.
-            let rc = unsafe { CancelMibChangeNotify2(self.iface_handle) };
-            debug_assert_eq!(rc, NO_ERROR);
+        if all_cancelled {
+            // SAFETY: Every registered handle returned `NO_ERROR` from `CancelMibChangeNotify2`,
+            // so all callbacks have drained and `self.ctx` has no remaining external references.
+            drop(unsafe { Box::from_raw(self.ctx) });
         }
-        if !self.unicast_handle.is_null() {
-            // SAFETY: `self.unicast_handle` came from `NotifyUnicastIpAddressChange`;
-            // `CancelMibChangeNotify2` deregisters it and blocks until any in-flight callback returns.
-            let rc = unsafe { CancelMibChangeNotify2(self.unicast_handle) };
-            debug_assert_eq!(rc, NO_ERROR);
-        }
-        // SAFETY: Both notification handles have been cancelled and drained; no callbacks can
-        // touch `self.ctx` anymore.
-        let owned = unsafe { Box::from_raw(self.ctx) };
-        drop(owned);
+        // If any `CancelMibChangeNotify2` failed, leave the `Box::into_raw` allocation leaked
+        // (without reconstructing a `Box`, so we never alias an in-flight `&WatchContext`).
+        // `alive` is already `false`, so any still-registered callback exits immediately without
+        // risking a use-after-free.
     }
 }
