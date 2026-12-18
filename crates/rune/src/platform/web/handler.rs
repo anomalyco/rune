@@ -179,6 +179,13 @@ impl ApplicationHandler<Wake> for Browser {
         let (web_cpu_first, web_asked) = if cfg!(feature = "cpu-boot") {
             (app.cpu_first, asked.as_deref())
         } else {
+            if let Some(msg) = crate::window::cpu_first::warn_missing_cpu_boot(
+                app.cpu_first,
+                "globalThis.RUNE_CPU_FIRST",
+                asked.as_deref(),
+            ) {
+                web_sys::console::warn_1(&format!("rune: {msg}").into());
+            }
             (crate::CpuFirst::Off, None)
         };
         self.start = web_math::cpu_canvas::resolve_web_start(

@@ -249,7 +249,15 @@ impl HostedWindow {
     }
 
     #[doc(hidden)] pub fn effective_cpu_first(&self) -> crate::CpuFirst {
-        self.cpu_first.resolve(crate::env::var("RUNE_CPU_FIRST").as_deref())
+        let env = crate::env::var("RUNE_CPU_FIRST");
+        if !cfg!(feature = "cpu-boot") {
+            let _ = rune_host::window::cpu_first::warn_missing_cpu_boot(
+                self.cpu_first,
+                "RUNE_CPU_FIRST",
+                env.as_deref(),
+            );
+        }
+        self.cpu_first.resolve(env.as_deref())
     }
 
     #[doc(hidden)] pub fn visible(&self) -> bool { self.life.shown() }

@@ -7,6 +7,16 @@
 /// Configure per window with [`App::cpu_first`](crate::App::cpu_first) or
 /// [`WindowSpec::cpu_first`](crate::WindowSpec::cpu_first). Defaults to [`CpuFirst::Auto`].
 ///
+/// # Feature requirement
+///
+/// Requires Rune's default-on `cpu-boot` Cargo feature. When `rune` is built with
+/// `default-features = false` and without `cpu-boot`, windows open directly on the GPU. Default
+/// [`CpuFirst::Auto`] (with `RUNE_CPU_FIRST` unset) and resolved [`CpuFirst::Off`] stay silent;
+/// explicitly requesting CPU-first rendering via [`CpuFirst::Only`], [`CpuFirst::Gpu`], or a
+/// recognized non-off `RUNE_CPU_FIRST` / `globalThis.RUNE_CPU_FIRST` value emits a once-per-process
+/// degraded warning (stderr on native, `console.warn` on web, `SurfaceFeatureFallback` diagnostic,
+/// and the `cpu_first.feature_missing` mark).
+///
 /// # Environment override
 ///
 /// `RUNE_CPU_FIRST` (on Windows, Linux, and macOS) and `globalThis.RUNE_CPU_FIRST` (on web) override the
@@ -764,6 +774,12 @@ fn needs_gpu_log_enabled() -> bool {
     let hz = refresh_mhz.map_or(60.0, |mhz| f64::from(mhz) / 1000.0);
     std::time::Duration::from_secs_f64(1.0 / hz.clamp(24.0, 480.0))
 }
+
+mod feature_warn;
+#[doc(hidden)]
+pub use feature_warn::{
+    format_missing_cpu_boot_warning, warn_missing_cpu_boot, warn_missing_cpu_boot_with,
+};
 
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 #[doc(hidden)] pub mod frame_host;
