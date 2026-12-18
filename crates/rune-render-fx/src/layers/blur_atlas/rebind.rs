@@ -4,7 +4,7 @@
 use std::mem::size_of;
 use std::sync::Arc;
 
-use rune_alloc::SmallVec;
+use rune_alloc::{SmallBuf, SmallVec};
 
 use super::super::*;
 use super::{
@@ -168,7 +168,7 @@ impl LayersBlurAtlasRebindFxExt for crate::Renderer {
                         page.direct_comp_uses_pool = exclusive;
                     }
                 }
-                let to_add: Vec<_> = {
+                let to_add = {
                     let dtex = if exclusive {
                         fx.blur_pool.primary_texture()
                     } else {
@@ -177,7 +177,7 @@ impl LayersBlurAtlasRebindFxExt for crate::Renderer {
                             .as_ref()
                             .map(|(t, _)| t.as_ref())
                     };
-                    let mut out = Vec::new();
+                    let mut out: SmallBuf<((u64, u32), rune_gpu::BindGroup), 4> = SmallBuf::new();
                     if let Some(t) = dtex {
                         for &key in &needed_parents {
                             if !fx.blur_atlas.pages[page_idx]
@@ -260,7 +260,7 @@ impl LayersBlurAtlasRebindFxExt for crate::Renderer {
                         page.reduced_comp_uses_pool = exclusive;
                     }
                 }
-                let to_add: Vec<_> = {
+                let to_add = {
                     let rtex = if exclusive {
                         fx.blur_pool.work_texture()
                     } else {
@@ -269,7 +269,7 @@ impl LayersBlurAtlasRebindFxExt for crate::Renderer {
                             .as_ref()
                             .map(|(t, _)| t.as_ref())
                     };
-                    let mut out = Vec::new();
+                    let mut out: SmallBuf<((u64, u32), rune_gpu::BindGroup), 4> = SmallBuf::new();
                     if let Some(t) = rtex {
                         for &key in &needed_parents {
                             if !fx.blur_atlas.pages[page_idx]

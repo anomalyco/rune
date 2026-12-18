@@ -9,6 +9,8 @@
 //! on the blurred backdrop sample before coverage/tint compositing.
 use std::mem::size_of;
 
+use rune_alloc::SmallBuf;
+
 use super::*;
 
 pub use rune_paint::backdrop_math::{
@@ -346,9 +348,9 @@ impl BackdropFilterGpu {
     ) {
         let (bind_layout, pipeline_layout, mut shaders, mut shaders_precompiled) =
             Self::init_base(device, uber, uber_key);
-        let mut seen: Vec<rune_gpu::TextureFormat> = Vec::with_capacity(formats.len());
+        let mut seen: SmallBuf<rune_gpu::TextureFormat, 4> = SmallBuf::new();
         for &format in formats {
-            if seen.contains(&format) {
+            if seen.iter().any(|f| *f == format) {
                 continue;
             }
             seen.push(format);
