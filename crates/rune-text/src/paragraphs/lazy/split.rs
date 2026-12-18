@@ -8,6 +8,35 @@ use super::{BreakGroupPlan, FixedWrapCfg, WrapCacheStamp, WrapStage, advance_wai
 /// per line.
 const SPLIT_LINES: usize = 64;
 
+#[derive(Clone, Copy)]
+enum SplitTarget {
+    Rows(f32, f32),
+    Bytes(usize, usize, usize),
+}
+
+/// Maps document byte range `lo..hi` inside `run_bytes` (starting at `r_start`, `n` source lines)
+/// to the enclosing `a..b` source-line range (`0 <= a < b <= n`), matching
+/// `partition_point_start_byte_le`.
+fn byte_range_lines(run_bytes: &[u8], r_start: usize, n: usize, lo: usize, hi: usize) -> (usize, usize) {
+    let (mut a, mut b, mut line_idx, mut pos) = (0usize, n, 0usize, 0usize);
+    while let Some(rel) = run_bytes[pos..].iter().position(|&c| c == b'\n') {
+        let next_start = r_start + pos + rel + 1;
+        line_idx += 1;
+        if next_start <= lo {
+            a = line_idx;
+        }
+        if next_start > hi {
+            b = line_idx;
+            break;
+        }
+        pos += rel + 1;
+    }
+    if b <= a {
+        b = (a + 1).min(n);
+    }
+    (a, b)
+}
+
 /// Run `k` taken apart where `rows` meet it, or at its end nearest them: its lines there as
 /// waiting paragraphs of their own, keyed as `key_paragraphs` keys a line, between the runs its
 /// lines before and after them stay, each as wide as its widest line.
@@ -24,11 +53,107 @@ pub(super) fn split_run(
     family_features_hash: u64,
     lazy_unique: bool,
 ) -> Vec<Paragraph> {
+    split_run_with(lazy, max_width, align, paragraphs, k, sh, SplitTarget::Rows(rows.0, rows.1), shaped_epoch, family_features_hash, lazy_unique)
+}
+
+/// Returns a cloned [`ParagraphLayout`] (never mutating `laid`) with packed waiting run `k` split
+/// into untouched packed waiting prefix/suffix runs around the source lines covering `lo..hi`.
+/// Returns `None` if `k` is not a packed waiting run, no split occurs, or the unpacked slice
+/// exceeds `max_lines`.
+pub(in crate::paragraphs) fn split_waiting_run_in_layout(
+    laid: &ParagraphLayout,
+    k: usize,
+    lo: usize,
+    hi: usize,
+    max_lines: usize,
+    family_features_hash: u64,
+) -> Option<ParagraphLayout> {
+    let lazy = laid.lazy.as_deref()?;
+    let r = laid.paragraphs.get(k)?;
+    if r.is_shaped() || !r.is_run() {
+        return None;
+    }
+    let keyed = laid.keyed.as_ref()?;
+    let sh = keyed.shifts.delta_at(k);
+    let lines = split_run_with(
+        lazy,
+        laid.max_width,
+        laid.align,
+        &laid.paragraphs,
+        k,
+        sh,
+        SplitTarget::Bytes(lo, hi, max_lines),
+        laid.shaped_epoch.get(),
+        family_features_hash,
+        false,
+    );
+    let added = lines.len();
+    if added <= 1 || lines.iter().map(|q| q.lines).fold(0u32, u32::saturating_add) != r.lines {
+        return None;
+    }
+    let old_para_len = laid.paragraphs.len();
+    let old_widths = r.widths;
+    let mut paragraphs = (*laid.paragraphs).clone();
+    let mut shifts = keyed.shifts.clone();
+    let mut w_top2 = Some(keyed.width_top2);
+    let mut fw_top2 = Some(keyed.full_width_top2);
+    super::update_top2_for_replace(&mut w_top2, old_widths[0], lines.iter().map(|q| q.widths[0]));
+    super::update_top2_for_replace(&mut fw_top2, old_widths[1], lines.iter().map(|q| q.widths[1]));
+    types::reserve_paragraph_growth(&mut paragraphs, added - 1);
+    paragraphs.splice(k..k + 1, lines);
+    shifts.splice_or_materialize(&mut paragraphs, old_para_len, k, k + 1, added, types::ShiftDelta::ZERO);
+    let (w_top2, fw_top2) = match (w_top2, fw_top2) {
+        (Some(w), Some(fw)) => (w, fw),
+        (w_opt, fw_opt) => {
+            let (sw, sfw) = types::Top2Width::scan_paragraphs(&paragraphs);
+            (w_opt.unwrap_or(sw), fw_opt.unwrap_or(sfw))
+        }
+    };
+    let new_id = types::ParagraphLayoutId::next();
+    let mut next = laid.clone();
+    next.id = new_id;
+    next.paragraphs = std::rc::Rc::new(paragraphs);
+    let delta = added - 1;
+    let exact_int_y = keyed.exact_int_y && lazy.ascii.height.fract() == 0.0 && laid.height < 16_777_216.0;
+    if let Some(nk) = next.keyed.as_mut() {
+        nk.set_metrics(w_top2, fw_top2, exact_int_y);
+        nk.set_shifts(shifts);
+    }
+    if let Some(mut nl) = next.lazy.take() {
+        if nl.waiting_stats.0 == laid.id || nl.cost_stats.0 == laid.id {
+            let nl_mut = std::rc::Rc::make_mut(&mut nl);
+            if nl_mut.waiting_stats.0 == laid.id {
+                nl_mut.waiting_stats = (new_id, nl_mut.waiting_stats.1.saturating_add(delta));
+            }
+            if nl_mut.cost_stats.0 == laid.id {
+                nl_mut.cost_stats.0 = new_id;
+            }
+        }
+        next.lazy = Some(nl);
+    }
+    next.width = w_top2.max;
+    next.full_width = fw_top2.max;
+    Some(next)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn split_run_with(
+    lazy: &Lazy,
+    max_width: Option<f32>,
+    align: Alignment,
+    paragraphs: &[Paragraph],
+    k: usize,
+    sh: types::ShiftDelta,
+    target: SplitTarget,
+    shaped_epoch: u64,
+    family_features_hash: u64,
+    lazy_unique: bool,
+) -> Vec<Paragraph> {
     let r = &paragraphs[k];
     if r.is_fixed_wrap()
         && let Some(cfg) = FixedWrapCfg::from_lazy(lazy, max_width, align)
     {
-        return split_fixed_wrap_run(lazy, cfg, r, sh, rows, shaped_epoch, family_features_hash, lazy_unique);
+        return split_fixed_wrap_run_with(lazy, cfg, r, sh, target, shaped_epoch, family_features_hash, lazy_unique);
     }
     let (r_start, r_end, r_y, mut line_offset) = r.resolved_coords(sh);
     let run_slice = lazy.content.slice(r_start..r_end);
@@ -36,15 +161,26 @@ pub(super) fn split_run(
     let src_n = keying::count_newlines(run_str.as_bytes()) + 1;
     let (n, vis_n, h) = (src_n.max(1), (r.lines as usize).max(1), lazy.ascii.height);
     let base_y = f64::from(r_y) + f64::from(r.y_frac);
-    let (a, b) = if vis_n > n {
-        // Wrapped run without fixed-wrap config: unpack every actual source line so none drop.
-        (0, n)
-    } else {
-        let pick = |y: f32| ((f64::from(y) - base_y) / f64::from(h)).floor().clamp(0.0, n as f64) as usize;
-        let (top, bottom) = (pick(rows.0), (pick(rows.1) + 1).min(n));
-        let room = SPLIT_LINES.saturating_sub(bottom.saturating_sub(top)).div_ceil(2);
-        let a = top.saturating_sub(room).min(n.saturating_sub(SPLIT_LINES));
-        (a, (bottom + room).max(a + SPLIT_LINES).min(n))
+    let (a, b) = match target {
+        SplitTarget::Rows(r0, r1) => {
+            if vis_n > n {
+                // Wrapped run without fixed-wrap config: unpack every actual source line so none drop.
+                (0, n)
+            } else {
+                let pick = |y: f32| ((f64::from(y) - base_y) / f64::from(h)).floor().clamp(0.0, n as f64) as usize;
+                let (top, bottom) = (pick(r0), (pick(r1) + 1).min(n));
+                let room = SPLIT_LINES.saturating_sub(bottom.saturating_sub(top)).div_ceil(2);
+                let a = top.saturating_sub(room).min(n.saturating_sub(SPLIT_LINES));
+                (a, (bottom + room).max(a + SPLIT_LINES).min(n))
+            }
+        }
+        SplitTarget::Bytes(lo, hi, max_lines) => {
+            let (a, b) = if vis_n > n { (0, n) } else { byte_range_lines(run_str.as_bytes(), r_start, n, lo, hi) };
+            if b - a > max_lines {
+                return Vec::new();
+            }
+            (a, b)
+        }
     };
     let mut out = Vec::with_capacity(b - a + 2);
     let mut flow = k.checked_sub(1).map_or(lazy.start_flow, |i| paragraphs[i].flow());
@@ -84,12 +220,12 @@ pub(super) fn split_run(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn split_fixed_wrap_run(
+fn split_fixed_wrap_run_with(
     lazy: &Lazy,
     cfg: FixedWrapCfg,
     r: &Paragraph,
     sh: types::ShiftDelta,
-    rows: (f32, f32),
+    target: SplitTarget,
     shaped_epoch: u64,
     family_features_hash: u64,
     lazy_unique: bool,
@@ -133,13 +269,26 @@ fn split_fixed_wrap_run(
     if n == 0 {
         return Vec::new();
     }
-    let pick = |y: f32| ((f64::from(y) - base_y) / f64::from(h)).floor().clamp(0.0, total_vis as f64) as usize;
-    let (vis_top, vis_bot) = (pick(rows.0), (pick(rows.1) + 1).min(total_vis));
-    let top = src.partition_point(|&(_, _, _, vl, _, vs)| vs + vl as usize <= vis_top).min(n);
-    let bottom = src.partition_point(|&(_, _, _, _, _, vs)| vs < vis_bot).min(n);
-    let room = SPLIT_LINES.saturating_sub(bottom.saturating_sub(top)).div_ceil(2);
-    let a = top.saturating_sub(room).min(n.saturating_sub(SPLIT_LINES));
-    let b = (bottom + room).max(a + SPLIT_LINES).min(n);
+    let (a, b) = match target {
+        SplitTarget::Rows(r0, r1) => {
+            let pick = |y: f32| ((f64::from(y) - base_y) / f64::from(h)).floor().clamp(0.0, total_vis as f64) as usize;
+            let (vis_top, vis_bot) = (pick(r0), (pick(r1) + 1).min(total_vis));
+            let top = src.partition_point(|&(_, _, _, vl, _, vs)| vs + vl as usize <= vis_top).min(n);
+            let bottom = src.partition_point(|&(_, _, _, _, _, vs)| vs < vis_bot).min(n);
+            let room = SPLIT_LINES.saturating_sub(bottom.saturating_sub(top)).div_ceil(2);
+            let a = top.saturating_sub(room).min(n.saturating_sub(SPLIT_LINES));
+            (a, (bottom + room).max(a + SPLIT_LINES).min(n))
+        }
+        SplitTarget::Bytes(lo, hi, max_lines) => {
+            let a = src.partition_point(|&(s, ..)| s <= lo).saturating_sub(1);
+            let b = src.partition_point(|&(s, ..)| s <= hi).max(a + 1).min(n);
+            let mid_vlines: usize = src[a..b].iter().map(|&(_, _, _, vl, _, _)| vl as usize).sum();
+            if b - a > max_lines || mid_vlines > max_lines {
+                return Vec::new();
+            }
+            (a, b)
+        }
+    };
     let mut out = Vec::with_capacity(b - a + 2);
     let mut stage = WrapStage::for_existing(lazy.wrap_cache.as_ref(), Some(&stamp));
     let mut y = base_y;

@@ -11,6 +11,7 @@ use super::super::keying::EditSplice;
 use super::super::*;
 use super::classify::{
     can_classify_eager_splice, can_splice_waiting_old_mid, eager_edit_newline_cap,
+    maybe_split_large_waiting_for_edit,
 };
 use std::rc::Rc;
 
@@ -405,10 +406,13 @@ impl TextSystem {
         else {
             return SpliceOutcome::Fallback;
         };
-        let Some(sp) = map_two_spans(prev_ref, old_len, content, pair) else {
+        let Some(delta1) = isize::try_from(pair.i1)
+            .ok()
+            .and_then(|i| i.checked_sub(isize::try_from(pair.r1).ok()?))
+        else {
             return SpliceOutcome::Fallback;
         };
-        let Some(mid_len) = old_len.checked_add_signed(sp.delta1) else {
+        let Some(mid_len) = old_len.checked_add_signed(delta1) else {
             return SpliceOutcome::Fallback;
         };
         if old_len > u32::MAX as usize
@@ -417,17 +421,12 @@ impl TextSystem {
         {
             return SpliceOutcome::Fallback;
         }
-        let ps = &prev_ref.paragraphs;
-        let prev_para_len = ps.len();
-        let old_mid1 = &ps[sp.h1..sp.t1];
-        let old_mid2 = &ps[sp.h2..sp.t2];
-        let mid1_waiting = old_mid1.iter().filter(|p| !p.is_shaped()).count();
-        let mid2_waiting = old_mid2.iter().filter(|p| !p.is_shaped()).count();
         let allow_fw = lazy::FixedWrapCfg::input_eligible(input, spec, align, can_defer);
         let can_fw_now = allow_fw
             && max_width.is_some_and(|w| w.is_finite() && w > 0.0)
             && scale.is_finite()
             && scale > 0.0;
+        let mut split_prev: Option<Rc<ParagraphLayout>> = None;
         if let Some(pl) = prev_ref.lazy.as_deref() {
             if !can_defer
                 || !pl.has_config_parity(spec, scale, style_key, forced, start_flow)
@@ -435,13 +434,53 @@ impl TextSystem {
             {
                 return SpliceOutcome::Fallback;
             }
+            if input
+                && !spec.by_line
+                && max_width.is_some_and(|w| w.is_finite() && w > 0.0)
+                && pl.waiting_stats.0 == prev_ref.id
+            {
+                if let Some(s1) = maybe_split_large_waiting_for_edit(
+                    prev_ref,
+                    pair.a1,
+                    pair.a1 + pair.r1,
+                    &content[pair.a1..pair.a1 + pair.i1],
+                    self.font_state.family_features_hash,
+                ) {
+                    split_prev = Some(Rc::new(s1));
+                }
+                if let Some(n2_s) = pair.a2.checked_add_signed(delta1)
+                    && let Some(n2_e) = n2_s.checked_add(pair.i2)
+                    && let Some(s2) = maybe_split_large_waiting_for_edit(
+                        split_prev.as_deref().unwrap_or(prev_ref),
+                        pair.a2,
+                        pair.a2 + pair.r2,
+                        &content[n2_s..n2_e],
+                        self.font_state.family_features_hash,
+                    )
+                {
+                    split_prev = Some(Rc::new(s2));
+                }
+            }
+        }
+        let use_split = split_prev.is_some();
+        let work_ref = split_prev.as_deref().unwrap_or(prev_ref);
+        let Some(sp) = map_two_spans(work_ref, old_len, content, pair) else {
+            return SpliceOutcome::Fallback;
+        };
+        let ps = &work_ref.paragraphs;
+        let prev_para_len = ps.len();
+        let old_mid1 = &ps[sp.h1..sp.t1];
+        let old_mid2 = &ps[sp.h2..sp.t2];
+        let mid1_waiting = old_mid1.iter().filter(|p| !p.is_shaped()).count();
+        let mid2_waiting = old_mid2.iter().filter(|p| !p.is_shaped()).count();
+        if let Some(pl) = work_ref.lazy.as_deref() {
             if (mid1_waiting > 0 && !can_splice_waiting_old_mid(spec, input, max_width, old_mid1))
                 || (mid2_waiting > 0
                     && !can_splice_waiting_old_mid(spec, input, max_width, old_mid2))
             {
                 return SpliceOutcome::Fallback;
             }
-            if pl.waiting_stats.0 == prev_ref.id {
+            if pl.waiting_stats.0 == work_ref.id {
                 if pl.waiting_stats.1 < mid1_waiting.saturating_add(mid2_waiting) {
                     return SpliceOutcome::Fallback;
                 }
@@ -453,7 +492,7 @@ impl TextSystem {
             spec,
             input,
             max_width,
-            prev_ref.lazy.as_deref().map(|l| l.ascii.as_ref()),
+            work_ref.lazy.as_deref().map(|l| l.ascii.as_ref()),
         );
         let nl1 = if can_defer && sp.dirty_end1 - sp.at1 >= LAZY_MIN {
             count_newlines(&bytes[sp.at1..sp.dirty_end1])
@@ -488,7 +527,7 @@ impl TextSystem {
         if dirty_end_flow(&content[sp.at2_new..sp.dirty_end2], head_flow2, forced) != entering2 {
             return SpliceOutcome::Fallback;
         }
-        let verified_lazy = match prev_ref.lazy.as_deref() {
+        let verified_lazy = match work_ref.lazy.as_deref() {
             Some(pl) => match pl.content.splice_checked_two(
                 old_len,
                 (sp.at1, sp.t1_old, &content[sp.at1..sp.t1_new]),
@@ -510,6 +549,11 @@ impl TextSystem {
             certified,
             edit_old: (pair.a1, pair.a1 + pair.r1),
         };
+        let (step1_prev, step1_key) = if use_split {
+            (&mut split_prev, Some(cache_key))
+        } else {
+            (prev, take_owned_key)
+        };
         let spliced1 = match self.try_splice_paragraphs(
             spec,
             input,
@@ -517,8 +561,8 @@ impl TextSystem {
             max_width,
             align,
             (whole, cache_key),
-            prev,
-            take_owned_key,
+            step1_prev,
+            step1_key,
             None,
             b1,
             Some(h),

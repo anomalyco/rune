@@ -610,7 +610,7 @@ pub(super) struct LayoutLazyCtx<'a, 'b> {
 
 /// Snaps a verified byte-level edit `raw_lo..raw_hi` (inside `at..old_t`) outward to enclosing line
 /// boundaries so `FixedWrapCache` preserves unaffected cached rows when a whole packed run rekeys.
-fn snap_wrap_edit(content: &str, at: usize, old_t: usize, new_t: usize, delta: isize, (raw_lo, raw_hi): (usize, usize)) -> (usize, usize, usize) {
+pub(in crate::paragraphs) fn snap_wrap_edit(content: &str, at: usize, old_t: usize, new_t: usize, delta: isize, (raw_lo, raw_hi): (usize, usize)) -> (usize, usize, usize) {
     const MAX_SCAN: usize = 16 * 1024;
     let Some(raw_new_hi) = raw_hi.checked_add_signed(delta) else { return (at, old_t, new_t); };
     if raw_lo < at || raw_hi > old_t || raw_lo > raw_hi || raw_new_hi > new_t || (raw_lo == raw_hi && delta == 0) {

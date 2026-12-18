@@ -108,9 +108,13 @@ impl TextSystem {
             if !can_defer || !pl.has_config_parity(spec, scale, style_key, forced, start_flow) || (pl.has_fixed_wrap_runs && !can_fw_now) {
                 return SpliceOutcome::Fallback;
             }
-            if !old_mid_all_shaped
-                && !can_splice_waiting_old_mid(spec, input, max_width, &ps[head_len..tail_start])
-            {
+            if !old_mid_all_shaped && !can_splice_waiting_old_mid(spec, input, max_width, &ps[head_len..tail_start]) {
+                if matches!(lazy_override, SpliceLazyOverride::Check)
+                    && let Some((split_pl, sb)) = classify::try_split_for_single_splice(prev_ref, spec, input, max_width, layout_spans.is_empty(), bounds, start_flow, self.font_state.family_features_hash)
+                {
+                    let mut split_rc = Some(Rc::new(split_pl));
+                    return self.try_splice_paragraphs(spec, input, scale, max_width, align, (whole, cache_key), &mut split_rc, Some(cache_key), other, sb, hint, layout_spans, layout_disjoint, disjoint_spans, span_proof, style_key, forced, start_flow, can_defer, lazy_override);
+                }
                 return SpliceOutcome::Fallback;
             }
         }
@@ -752,7 +756,9 @@ impl TextSystem {
                 prev_was_settled, prev_has_shaped, old_mid_all_shaped, prev_cost_units,
                 prev_cost_shaped, old_mid_shaped_bytes, old_mid_shaped_count, new_mid_shaped_bytes,
                 new_mid_shaped_count, mid_has_blank, any_tail_rebroken, still_waiting, next_waiting,
-                new_mid_has_fw, allow_fw, wrap_edit: (at, t_old, t_new), epoch_start, stamped_epoch,
+                new_mid_has_fw, allow_fw,
+                wrap_edit: classify::resolve_splice_wrap_edit(content, input, old_mid_len, old_mid_waiting, layout_spans.is_empty(), converged_steps, wrap_stage.is_empty(), at, t_old, t_new, delta, bounds.edit_old),
+                epoch_start, stamped_epoch,
                 family_features_hash: self.font_state.family_features_hash,
             },
             &keyed, prev_lazy_rc, verified_lazy_content, probe_ascii, wrap_stage,
