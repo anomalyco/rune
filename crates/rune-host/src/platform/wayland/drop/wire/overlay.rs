@@ -125,7 +125,7 @@ impl QueueState {
     pub(super) fn complete_pending_finishes(&mut self, token: WindowToken) {
         let ready: Vec<OfferId> = self
             .pending_finishes
-            .extract_if(.., |&(t, _)| t == token)
+            .extract_if(.., |&mut (t, _)| t == token)
             .map(|(_, offer)| offer)
             .collect();
         for offer in ready {
@@ -142,7 +142,7 @@ impl QueueState {
     pub(super) fn cancel_pending_finishes(&mut self, token: WindowToken) {
         let stale: Vec<OfferId> = self
             .pending_finishes
-            .extract_if(.., |&(t, _)| t == token)
+            .extract_if(.., |&mut (t, _)| t == token)
             .map(|(_, offer)| offer)
             .collect();
         for offer in stale {
@@ -153,7 +153,7 @@ impl QueueState {
     pub(super) fn cancel_seat_pending_finishes(&mut self, seat_name: u32) {
         let stale: Vec<OfferId> = self
             .pending_finishes
-            .extract_if(.., |&(_, offer)| {
+            .extract_if(.., |&mut (_, offer)| {
                 self.offer_seat.get(&offer) == Some(&seat_name)
             })
             .map(|(_, offer)| offer)
