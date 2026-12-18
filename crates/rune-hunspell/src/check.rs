@@ -79,12 +79,6 @@ pub(crate) fn classify_case(word: &str) -> CaseKind {
 /// Converts `word` to title case (first scalar uppercased, remainder lowercased).
 pub(crate) fn to_title_case(word: &str) -> String {
     let mut out = String::with_capacity(word.len());
-    push_title_case(word, &mut out);
-    out
-}
-
-/// Appends the title-cased form of `word` (first scalar uppercased, remainder lowercased) to `out`.
-pub(crate) fn push_title_case(word: &str, out: &mut String) {
     let mut chars = word.chars();
     if let Some(first) = chars.next() {
         for ch in first.to_uppercase() {
@@ -93,6 +87,33 @@ pub(crate) fn push_title_case(word: &str, out: &mut String) {
         for ch in chars {
             for lc in ch.to_lowercase() {
                 out.push(lc);
+            }
+        }
+    }
+    out
+}
+
+/// Returns the canonical uppercase fold of `word` (`to_lowercase` then `to_uppercase`).
+pub(crate) fn to_upper_key(word: &str) -> String {
+    let mut out = String::with_capacity(word.len());
+    push_upper_key(word, &mut out);
+    out
+}
+
+/// Appends the canonical uppercase fold of `word` (`to_lowercase` then `to_uppercase`) to `out`,
+/// so expanding Unicode scalars (such as `ß`/`ẞ` -> `SS`, `ς`/`σ` -> `Σ`, and `İ` -> `I\u{0307}`)
+/// match consistently after `to_title_case` or `to_lowercase`.
+pub(crate) fn push_upper_key(word: &str, out: &mut String) {
+    if word.is_ascii() {
+        for b in word.bytes() {
+            out.push(char::from(b.to_ascii_uppercase()));
+        }
+        return;
+    }
+    for ch in word.chars() {
+        for lc in ch.to_lowercase() {
+            for uc in lc.to_uppercase() {
+                out.push(uc);
             }
         }
     }
@@ -158,14 +179,36 @@ impl Dictionary {
         !word.is_empty() && word.len() <= MAX_WORD_BYTES && self.check_converted(word, true)
     }
 
-    fn check_converted(&self, word: &str, for_suggest: bool) -> bool {
-        let mut steps = MAX_BREAK_STEPS;
-        self.eval_break_piece(word, for_suggest, true, true, 0, &mut steps) == CheckHit::Valid
+    /// Checks a space-containing candidate phrase as a whole dictionary entry before
+    /// `suggest` falls back to validating whitespace-separated words independently.
+    ///
+    /// Returns `Some(true)` if the phrase is directly valid for suggestions, `Some(false)` if the
+    /// phrase is invalid/oversized, `FORBIDDENWORD`, or suppressed by `NOSUGGEST`, and `None` when
+    /// it does not match a dictionary phrase as a whole.
+    pub(crate) fn check_phrase_for_suggest(&self, word: &str) -> Option<bool> {
+        if word.is_empty() || word.len() > MAX_WORD_BYTES {
+            return Some(false);
+        }
+        match self.eval_converted(word, true) {
+            CheckHit::Valid => Some(true),
+            CheckHit::Forbidden => Some(false),
+            CheckHit::Miss => (self.eval_converted(word, false) == CheckHit::Valid).then_some(false),
+        }
     }
 
-    /// Applies Hunspell capitalization folding: exact -> Title (including `ALLCAPS`-only index
-    /// entries for mixed-case and flagged all-caps stems) -> lower for `ALLCAPS`, exact -> lower
-    /// for `InitCap`, and exact only for `Lower`/`Mixed`.
+    fn check_converted(&self, word: &str, for_suggest: bool) -> bool {
+        self.eval_converted(word, for_suggest) == CheckHit::Valid
+    }
+
+    fn eval_converted(&self, word: &str, for_suggest: bool) -> CheckHit {
+        let mut steps = MAX_BREAK_STEPS;
+        self.eval_break_piece(word, for_suggest, true, true, 0, &mut steps)
+    }
+
+    /// Applies Hunspell capitalization folding: exact -> Title -> lower -> `ALLCAPS`-only
+    /// uppercase-folded index (probed on Title then lower so mixed-case and flagged all-caps stems
+    /// match across affixes and compounds while independent lowercase entries still win) for
+    /// `ALLCAPS`, exact -> lower for `InitCap`, and exact only for `Lower`/`Mixed`.
     fn check_with_case(&self, word: &str, for_suggest: bool) -> CheckHit {
         let exact = self.check_single(word, CheckOpts::standalone(false, for_suggest));
         if exact != CheckHit::Miss {
@@ -185,21 +228,37 @@ impl Dictionary {
             CaseKind::AllCap => {
                 let title = to_title_case(word);
                 if title.as_str() != word {
-                    let title_opts = CheckOpts {
-                        allow_onlyupcase: true,
-                        ..folded
-                    };
-                    let hit = self.check_single(&title, title_opts);
+                    let hit = self.check_single(&title, folded);
                     if hit != CheckHit::Miss {
                         return hit;
                     }
                 }
                 let lower = word.to_lowercase();
-                if lower.as_str() != word && lower != title {
+                let lower_hit = if lower.as_str() != word && lower != title {
                     self.check_single(&lower, folded)
                 } else {
                     CheckHit::Miss
+                };
+                if lower_hit == CheckHit::Valid || !self.words.has_onlyupcase() {
+                    return lower_hit;
                 }
+                let up_opts = CheckOpts {
+                    allow_onlyupcase: true,
+                    ..folded
+                };
+                if title.as_str() != word {
+                    let hit = self.check_single(&title, up_opts);
+                    if hit != CheckHit::Miss {
+                        return hit;
+                    }
+                }
+                if lower.as_str() != word && lower != title {
+                    let hit = self.check_single(&lower, up_opts);
+                    if hit != CheckHit::Miss {
+                        return hit;
+                    }
+                }
+                lower_hit
             }
         }
     }
@@ -333,16 +392,37 @@ impl Dictionary {
         CheckHit::Miss
     }
 
-    /// Probes `ALLCAPS`-only original stems mapped to `key`. Forbidden hidden stems are skipped so
-    /// a mixed-case `FORBIDDENWORD` never shadows a sibling stem or an eligible lowercase entry.
+    /// Probes uppercase-folded stems matching `key` during `ALLCAPS` fallback: first the direct
+    /// folded uppercase form (for flagged all-caps stems such as `OD/S`), then indexed mixed-case
+    /// and fold-expanding stems. Any valid sibling wins; otherwise a forbidden hit is preserved so
+    /// a forbidden entry blocks affix stripping, compounds, and `BREAK` splitting while still
+    /// allowing an independently valid lowercase form (already checked earlier) to pass.
     fn check_onlyupcase(&self, key: &str, mut probe: impl FnMut(&str) -> CheckHit) -> CheckHit {
+        let upper = to_upper_key(key);
+        let mut forbidden = false;
+        if upper.as_str() != key {
+            match probe(&upper) {
+                CheckHit::Valid => return CheckHit::Valid,
+                CheckHit::Forbidden => forbidden = true,
+                CheckHit::Miss => {}
+            }
+        }
         let mut matched = false;
-        self.words.for_each_onlyupcase_stem(key, |stem| {
-            matched = probe(stem) == CheckHit::Valid;
-            matched
+        self.words.for_each_onlyupcase_stem(&upper, |stem| match probe(stem) {
+            CheckHit::Valid => {
+                matched = true;
+                true
+            }
+            CheckHit::Forbidden => {
+                forbidden = true;
+                false
+            }
+            CheckHit::Miss => false,
         });
         if matched {
             CheckHit::Valid
+        } else if forbidden {
+            CheckHit::Forbidden
         } else {
             CheckHit::Miss
         }

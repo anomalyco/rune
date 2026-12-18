@@ -549,3 +549,144 @@ PFX P 0 un \u{064E}k\u{00AD}
         assert!(!dict.check("unbind"));
     }
 }
+
+#[test]
+fn allcaps_matches_mixed_case_and_flagged_allcaps_stems() {
+    let aff = concat!(
+        "SET UTF-8\nKEEPCASE K\nFORBIDDENWORD !\n",
+        "SFX S Y 1\nSFX S 0 s .\nSFX Q Y 1\nSFX Q 0 s/K .\n",
+        "SFX P Y 1\nSFX P 0 's .\nSFX O Y 1\nSFX O 0 os .\nPFX U Y 1\nPFX U 0 un .\n",
+    );
+    let dic = concat!(
+        "19\niPhone\nMcDonald\nO'Neil\nMcCaf\u{00E9}\n\u{00E9}Cole\niPad/S\niWatch/Q\n",
+        "OD/S\nUNESCO/P\nUnesco\ngHz/K\nbadMix/!\niPod/O\niPodos/!\nmAc/!\nmaC\n",
+        "iPhone-iPad/!\neBay/S\neBays/!\n",
+    );
+    let mut dict = Dictionary::new(aff, dic).expect("parse allcaps mixed-case dict");
+    dict.add("ipodos").expect("add lowercase ipodos");
+    dict.add("d'Art").expect("add runtime mixed-case");
+    dict.add("iPhone/SU").expect("add runtime suffix/prefix homonym");
+    assert_eq!(dict.len(), 22);
+
+    for good in [
+        "iPhone", "IPHONE", "iPhones", "IPHONES", "uniPhone", "UNIPHONE", "McDonald", "MCDONALD",
+        "O'Neil", "O'NEIL", "McCaf\u{00E9}", "MCCAF\u{00C9}", "\u{00E9}Cole", "\u{00C9}COLE",
+        "iPad", "iPads", "IPAD", "IPADS", "IPHONE-MCDONALD", "iWatch", "IWATCH", "iWatchs", "OD",
+        "ODs", "ODS", "UNESCO", "UNESCO's", "UNESCO'S", "Unesco", "gHz", "iPod", "IPOD", "ipodos",
+        "IPODOS", "maC", "MAC", "d'Art", "D'ART", "eBay", "EBAY",
+    ] {
+        assert!(dict.check(good), "expected accepted: {good}");
+    }
+    for bad in [
+        "Iphone", "iphone", "iPhOnE", "Iphones", "Uniphone", "uniphone", "Mcdonald", "mcdonald",
+        "O'neil", "o'neil", "Mccaf\u{00E9}", "\u{00C9}cole", "Ipad", "Ipads", "Iphone-ipad",
+        "IPHONE-IPAD", "IWATCHS", "Od", "Ods", "od", "ods", "Unesco's", "GHZ", "Ghz", "ghz",
+        "badMix", "BADMIX", "ipod", "iPodos", "mAc", "D'art", "eBays", "EBAYS",
+    ] {
+        assert!(!dict.check(bad), "expected rejected: {bad}");
+    }
+
+    // Forbidden affixed mixed-case entry stays rejected without an independent lowercase match.
+    let fb = Dictionary::new("SET UTF-8\nFORBIDDENWORD !\nSFX S Y 1\nSFX S 0 s .\n", "2\niPhone/S\niPhones/!\n")
+        .expect("parse forbidden affixed dict");
+    assert!(fb.check("iPhone") && fb.check("IPHONE"));
+    assert!(!fb.check("iPhones") && !fb.check("IPHONES"));
+
+    // Forbidden bare homonym does not block an independently linked affixed form.
+    let hom = Dictionary::new("SET UTF-8\nFORBIDDENWORD !\nSFX S Y 1\nSFX S 0 s .\n", "2\nmAc/S\nmAc/!\n")
+        .expect("parse homonym dict");
+    assert!(!hom.check("mAc") && !hom.check("MAC"));
+    assert!(hom.check("mAcs") && hom.check("MACS"));
+
+    // KEEPCASE blocks ALLCAPS folding on mixed-case stems while preserving the exact entry.
+    let kc = Dictionary::new("SET UTF-8\nKEEPCASE K\n", "1\niPhone/K\n").expect("parse kc");
+    assert!(kc.check("iPhone"));
+    for bad in ["IPHONE", "Iphone", "iphone", "iPhOnE"] {
+        assert!(!kc.check(bad), "expected KEEPCASE rejection: {bad}");
+    }
+
+    // Runtime add toggles base and added FORBIDDENWORD mixed-case entries in ALLCAPS too.
+    dict.add("badMix").expect("override forbidden mixed-case");
+    assert!(dict.check("badMix") && dict.check("BADMIX"));
+    dict.add("d'Art/!").expect("forbid runtime mixed-case");
+    assert!(!dict.check("d'Art") && !dict.check("D'ART"));
+    dict.add("O'Neil/!").expect("forbid base mixed-case");
+    assert!(!dict.check("O'Neil") && !dict.check("O'NEIL"));
+
+    // Case-only suggestions keep exact mixed-case spelling ahead of ALLCAPS.
+    assert_eq!(suggest(&dict, "iphone").first().map(String::as_str), Some("iPhone"));
+    assert_eq!(suggest(&kc, "IPHONE").first().map(String::as_str), Some("iPhone"));
+}
+
+#[test]
+fn allcaps_compounds_unicode_folding_and_multiword_suggest_guards() {
+    let cpd_aff = "SET UTF-8\nCOMPOUNDFLAG C\nCOMPOUNDMIN 2\nKEEPCASE K\n";
+    let cpd = Dictionary::new(cpd_aff, "6\nSun/C\niPhone/C\niPad/C\napp/C\nOD/C\ngHz/KC\n")
+        .expect("parse compound allcaps");
+    for good in ["SuniPhone", "SUNIPHONE", "IPHONEIPAD", "IPHONEAPP", "IPHONEOD", "ODIPHONE"] {
+        assert!(cpd.check(good), "expected accepted compound: {good}");
+    }
+    for bad in ["Suniphone", "suniphone", "Iphoneipad", "Iphoneapp", "SUNGHZ"] {
+        assert!(!cpd.check(bad), "expected rejected compound: {bad}");
+    }
+
+    let lc_cpd = Dictionary::new(cpd_aff, "2\nsun/C\niPhone/C\n").expect("parse lower compound");
+    assert!(lc_cpd.check("SUNIPHONE") && !lc_cpd.check("suniphone") && !lc_cpd.check("Suniphone"));
+
+    let rule_cpd = Dictionary::new(
+        "SET UTF-8\nCOMPOUNDMIN 2\nCOMPOUNDRULE 1\nCOMPOUNDRULE ab\n",
+        "2\nSun/a\niPhone/b\n",
+    )
+    .expect("parse compoundrule allcaps");
+    assert!(rule_cpd.check("SUNIPHONE") && !rule_cpd.check("Suniphone"));
+
+    // Unicode expanding/folding scalars: ß/ẞ -> SS, İ -> I\u{0307}, σ/ς -> Σ.
+    let uni_aff = "SET UTF-8\nCOMPOUNDFLAG C\nSFX S Y 1\nSFX S 0 s .\n";
+    let uni = Dictionary::new(
+        uni_aff,
+        "4\nSun/C\nStra\u{00DF}enBahn/CS\na\u{0130}/S\ni\u{039F}\u{03C2}\n",
+    )
+    .expect("parse unicode allcaps");
+    for good in [
+        "Stra\u{00DF}enBahn",
+        "STRASSENBAHN",
+        "STRA\u{1E9E}ENBAHN",
+        "STRASSENBAHNS",
+        "SUNSTRASSENBAHN",
+        "a\u{0130}",
+        "A\u{0130}",
+        "A\u{0130}S",
+        "i\u{039F}\u{03C2}",
+        "I\u{039F}\u{03A3}",
+    ] {
+        assert!(uni.check(good), "expected accepted unicode: {good}");
+    }
+    for bad in [
+        "Stra\u{00DF}enbahn",
+        "Strassenbahn",
+        "strassenbahn",
+        "Sunstrassenbahn",
+        "AI",
+        "Ai\u{0307}",
+        "I\u{03BF}\u{03C2}",
+    ] {
+        assert!(!uni.check(bad), "expected rejected unicode: {bad}");
+    }
+    assert_eq!(suggest(&uni, "strassenbahn").first().map(String::as_str), Some("Stra\u{00DF}enBahn"));
+
+    // Forbidden and NOSUGGEST multiword stems must not leak via per-word fallback.
+    let mw = Dictionary::new(
+        "SET UTF-8\nTRY NY\nFORBIDDENWORD !\nNOSUGGEST N\n",
+        "9\nNew\nYork\nNew York/!\nSan\nJose\nSan Jose/N\nLos\nAngeles\nLos Angeles\n",
+    )
+    .expect("parse multiword dict");
+    assert!(!mw.check("NEW YORK"));
+    assert!(mw.check("SAN JOSE"));
+    for q in ["new york", "New york"] {
+        let out = suggest(&mw, q);
+        assert!(!out.iter().any(|s| s == "New York" || s == "NEW YORK"), "q={q} got {out:?}");
+    }
+    let sj = suggest(&mw, "san jose");
+    assert!(!sj.iter().any(|s| s == "San Jose" || s == "SAN JOSE"), "got {sj:?}");
+    assert_eq!(suggest(&mw, "los angeles").first().map(String::as_str), Some("Los Angeles"));
+}
