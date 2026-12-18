@@ -564,6 +564,16 @@ impl ImeWindow {
     }
 
     fn edit_set_selection(&mut self, start_u16: i32, end_u16: i32) -> Vec<TextInputAction> {
+        if matches!(self.phase, WindowPhase::Composing { .. })
+            && let Some(v) = self.visible()
+        {
+            let (lo, hi) = normalize_utf16_bounds(&v.text, start_u16, end_u16);
+            let cur_lo = byte_to_utf16(&v.text, v.selection.start);
+            let cur_hi = byte_to_utf16(&v.text, v.selection.end);
+            if (lo, hi) == (cur_lo, cur_hi) {
+                return Vec::new();
+            }
+        }
         let Some((was_composing, _, _)) = self.fold_composing_into_committed() else {
             return Vec::new();
         };

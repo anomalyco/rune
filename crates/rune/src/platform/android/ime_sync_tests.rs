@@ -321,3 +321,72 @@ fn pending_ime_sync_coalesces_restarts_disables_and_preserves_composing_span() {
     assert!(!p.record_selection(false, Some(comp)));
     assert_eq!(p.take(), (None, None));
 }
+
+#[test]
+fn set_selection_echo_preserves_active_preedit_and_real_move_finishes_it() {
+    let mut h = SyncHost::new("a😀");
+    let _ = h.tap(1, 260.0, 20.0, 0.0);
+
+    // Open a multi-byte composition ("a😀" = 3 UTF-16, "é👋" = 3 UTF-16 -> caret at 6, comp 3..6).
+    assert!(apply_ime_edit(
+        h.rt.core_mut(),
+        &mut h.ime_window,
+        ImeEdit::SetComposingText {
+            text: "é👋".into(),
+            new_cursor_position: 1
+        },
+    ));
+    // Same-batch echo before sync_after_frame leaves composition intact and emits no wake.
+    assert!(!apply_ime_edit(
+        h.rt.core_mut(),
+        &mut h.ime_window,
+        ImeEdit::SetSelection { start: 6, end: 6 },
+    ));
+    assert!(h.ime_window.is_composing());
+
+    let (effects, sync) = h.step_frame();
+    assert!(effects.is_empty());
+    let expected = SelectionState {
+        sel_start: 6,
+        sel_end: 6,
+        composing_start: 3,
+        composing_end: 6,
+    };
+    assert_eq!(sync.update_selection, Some(expected));
+    assert_eq!(h.rt.state.note.preedit(), Some(("é👋", Some((6, 6)))));
+
+    // Post-frame IME echo of the exact reported caret preserves preedit without scheduling a wake
+    // or echoing a redundant updateSelection.
+    assert!(!apply_ime_edit(
+        h.rt.core_mut(),
+        &mut h.ime_window,
+        ImeEdit::SetSelection { start: 6, end: 6 },
+    ));
+    assert!(h.ime_window.is_composing());
+    assert_eq!(h.rt.state.note.preedit(), Some(("é👋", Some((6, 6)))));
+    let (idle_fx, idle_sync) = h.step_frame();
+    assert!(idle_fx.is_empty());
+    assert_eq!(idle_sync, WindowSync::NONE);
+
+    // Moving the selection away from the current caret still finishes composition and repositions.
+    assert!(apply_ime_edit(
+        h.rt.core_mut(),
+        &mut h.ime_window,
+        ImeEdit::SetSelection { start: 3, end: 3 },
+    ));
+    let (move_fx, move_sync) = h.step_frame();
+    assert!(move_fx.is_empty());
+    assert!(!h.ime_window.is_composing());
+    assert_eq!(h.rt.state.note.preedit(), None);
+    assert_eq!(h.rt.state.note.text, "a😀é👋");
+    assert_eq!(h.rt.state.note.range(), (5, 5));
+    assert_eq!(
+        move_sync.update_selection,
+        Some(SelectionState {
+            sel_start: 3,
+            sel_end: 3,
+            composing_start: -1,
+            composing_end: -1
+        }),
+    );
+}
