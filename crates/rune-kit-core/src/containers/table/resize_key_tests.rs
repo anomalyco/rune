@@ -526,3 +526,88 @@ fn keyboard_resize_virtual_columns_pins_focused_divider_on_horizontal_scroll() {
     assert_close(rt.state.table.column_width("c1").unwrap(), 104.0, "c1 -16");
     assert!(rt.live_only_warnings().is_empty(), "live_only warnings: {:?}", rt.live_only_warnings());
 }
+
+#[test]
+fn keyboard_resize_virtual_columns_stays_pinned_after_fit_reset_until_blur() {
+    struct VirtApp {
+        table: TableState,
+    }
+
+    fn view(s: &VirtApp, _: &mut Cx<VirtApp>) -> El {
+        let k = Kit::neutral(true);
+        let mut t = Table::new(
+            |s: &VirtApp| &s.table,
+            |s: &mut VirtApp| &mut s.table,
+            |_| 3,
+            |_, i| Cow::Owned(format!("r{i}")),
+        )
+        .scroll_wide(true)
+        .virtual_columns(true)
+        .virtual_overscan(0.25, 0.1)
+        .keyboard_resize(true);
+        for c in 0..30 {
+            t = t.column(TableColumn::new(format!("c{c}"), format!("Col {c}")).width(120.0));
+        }
+        col().size(480.0, 240.0).child(t.cell(|_, i, c| Cell::text(format!("{c}-{i}"))).build(s, &k).h(240.0))
+    }
+
+    let mut rt =
+        Runtime::new(VirtApp { table: TableState::new().key("virt") }, view, (480.0, 240.0), Env::new(true, 1.0));
+    for _ in 0..6 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    assert!(
+        rt.accessibility_action_by_role("separator", "Resize Col 0", Action::Focus, None).expect("focus c0 divider")
+    );
+    settle(&mut rt);
+
+    // Resize then press Enter to reset (clearing the transient key_resize session while focused).
+    press(&mut rt, Key::Right, false);
+    assert_close(rt.state.table.column_width("c0").unwrap(), 136.0, "c0 +16");
+    press(&mut rt, Key::Enter, false);
+    assert_eq!(rt.state.table.column_width("c0"), None);
+    assert_eq!(rt.state.table.column_width("c1"), None);
+
+    // Horizontal scrolling still keeps the focused divider and Pair neighbour pinned.
+    rt.update(|_, tx| tx.scroll_to_x("virt/viewport", 2000.0));
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        find_el(&rt, |e| e.role == "columnheader" && e.key.as_deref() == Some("c5")).is_none(),
+        "unpinned c5 should unmount"
+    );
+    assert!(
+        find_el(&rt, |e| e.role == "separator" && e.label.as_deref() == Some("Resize Col 0") && e.focused).is_some(),
+        "focused divider must remain pinned after Enter reset"
+    );
+    assert!(
+        find_el(&rt, |e| e.role == "columnheader" && e.key.as_deref() == Some("c1")).is_some(),
+        "paired neighbour c1 must remain pinned after Enter reset"
+    );
+
+    // Assistive Increment also clears key_resize without dropping the focus pin.
+    assert!(
+        rt.accessibility_action_by_role("separator", "Resize Col 0", Action::Increment, None).expect("increment c0")
+    );
+    rt.update(|_, tx| tx.scroll_to_x("virt/viewport", 2400.0));
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        find_el(&rt, |e| e.role == "separator" && e.label.as_deref() == Some("Resize Col 0") && e.focused).is_some(),
+        "focused divider must remain pinned after assistive adjustment"
+    );
+
+    // Blurring the divider releases the pin so the off-screen column unmounts cleanly.
+    assert!(rt.accessibility_action("virt", Action::Focus, None));
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        find_el(&rt, |e| e.role == "separator" && e.label.as_deref() == Some("Resize Col 0")).is_none(),
+        "off-screen divider should unmount once blurred"
+    );
+    assert!(rt.live_only_warnings().is_empty(), "live_only warnings: {:?}", rt.live_only_warnings());
+}

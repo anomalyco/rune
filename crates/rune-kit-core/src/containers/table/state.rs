@@ -300,6 +300,7 @@ pub struct TableState {
     pub(super) header_width: f32,
     pub(super) resize: Grip<ResizeDrag>,
     pub(super) key_resize: Option<KeyResizeSession>,
+    pub(super) focused_divider: Option<(String, Option<String>)>,
     pub(super) selected: HashSet<String>,
     pub(super) cursor: Option<String>,
     /// Where the cursor's row was last seen, to find it again without a scan.
@@ -341,6 +342,7 @@ impl TableState {
             header_width: 0.0,
             resize: Grip::Idle,
             key_resize: None,
+            focused_divider: None,
             selected: HashSet::new(),
             cursor: None,
             cursor_hint: std::cell::Cell::new(0),

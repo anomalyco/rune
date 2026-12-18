@@ -392,18 +392,20 @@ pub(super) fn bind_resize_handle<S: 'static>(
     handle.on_focus_change(move |s: &mut S, focused: bool, tx: &mut Tx| {
         let left = &columns[left_idx];
         let right = right_idx.map(|ri| &columns[ri]);
-        let (end, state_changed) = {
+        let (end, pin_changed) = {
             let Some(st) = get_mut(s) else { return };
+            let r_id = right.map(|r| r.id.as_str());
             if focused {
-                let started = st.begin_key_resize(left, right);
-                if !started {
+                let pinned = st.set_focused_divider(&left.id, r_id, true);
+                st.begin_key_resize(left, right);
+                if !pinned {
                     tx.live_only();
                 }
                 return;
             }
-            st.end_key_resize(left, right)
+            (st.end_key_resize(left, right), st.set_focused_divider(&left.id, r_id, false))
         };
-        if end.is_empty() && !state_changed {
+        if end.is_empty() && !pin_changed {
             tx.live_only();
         } else if !end.is_empty() {
             emit_resize_end(&on_resize_end, s, &end, tx);
@@ -446,13 +448,25 @@ impl TableState {
         }
     }
 
-    pub(super) fn key_resizing_pair(&self) -> [Option<&str>; 2] {
-        match &self.key_resize {
-            Some(s) => [
-                Some(s.left.id.as_str()),
-                s.right.as_ref().map(|r| r.id.as_str()),
-            ],
+    pub(super) fn focused_divider_pair(&self) -> [Option<&str>; 2] {
+        match &self.focused_divider {
+            Some((l, r)) => [Some(l.as_str()), r.as_deref()],
             None => [None, None],
+        }
+    }
+
+    fn set_focused_divider(&mut self, left: &str, right: Option<&str>, focused: bool) -> bool {
+        if focused {
+            if self.focused_divider.as_ref().is_some_and(|(l, r)| l == left && r.as_deref() == right) {
+                return false;
+            }
+            self.focused_divider = Some((left.to_owned(), right.map(str::to_owned)));
+            true
+        } else if self.focused_divider.as_ref().is_some_and(|(l, _)| l == left) {
+            self.focused_divider = None;
+            true
+        } else {
+            false
         }
     }
 
@@ -513,13 +527,9 @@ impl TableState {
             .is_some_and(|s| session_matches(s, left, right))
     }
 
-    pub(super) fn begin_key_resize(
-        &mut self,
-        left: &TableColumn,
-        right: Option<&TableColumn>,
-    ) -> bool {
+    pub(super) fn begin_key_resize(&mut self, left: &TableColumn, right: Option<&TableColumn>) {
         if self.resize.is_held() || !left.resizable {
-            return false;
+            return;
         }
         let make = |c: &TableColumn| {
             let restore = self.column_width(&c.id);
@@ -530,12 +540,7 @@ impl TableState {
                 from: self.resize_start_width(c),
             }
         };
-        self.key_resize = Some(KeyResizeSession {
-            left: make(left),
-            right: right.map(make),
-            dirty: false,
-        });
-        true
+        self.key_resize = Some(KeyResizeSession { left: make(left), right: right.map(make), dirty: false });
     }
 
     pub(super) fn step_key_resize(
@@ -628,17 +633,13 @@ impl TableState {
         }
     }
 
-    pub(super) fn end_key_resize(
-        &mut self,
-        left: &TableColumn,
-        right: Option<&TableColumn>,
-    ) -> (ResizeEnd, bool) {
+    pub(super) fn end_key_resize(&mut self, left: &TableColumn, right: Option<&TableColumn>) -> ResizeEnd {
         if !self.has_key_session(left, right) {
-            return (ResizeEnd::default(), false);
+            return ResizeEnd::default();
         }
         let end = self.commit_key_resize(left, right);
         self.key_resize = None;
-        (end, true)
+        end
     }
 
     pub(super) fn cancel_key_resize(
@@ -694,14 +695,7 @@ impl TableState {
         let l_from = self.resize_start_width(left);
         let l_restore = self.column_width(&left.id);
         let r_info = right.map(|r| (r, self.resize_start_width(r), self.column_width(&r.id)));
-        apply_resize_delta(
-            &mut self.widths,
-            left,
-            l_from,
-            l_restore,
-            r_info,
-            target_left - l_from,
-        );
+        apply_resize_delta(&mut self.widths, left, l_from, l_restore, r_info, target_left - l_from);
         let changed = |id: &str, restore: Option<f32>, from: f32| {
             let after = self.column_width(id);
             if after != restore {

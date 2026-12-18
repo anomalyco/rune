@@ -301,7 +301,7 @@ pub(super) fn pinned_indices(state: &TableState, columns: &[TableColumn]) -> Vec
     for id in state
         .resizing_pair()
         .into_iter()
-        .chain(state.key_resizing_pair())
+        .chain(state.focused_divider_pair())
         .flatten()
     {
         if let Some(idx) = columns.iter().position(|c| c.id == id)
