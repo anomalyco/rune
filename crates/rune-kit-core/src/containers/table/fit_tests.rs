@@ -795,10 +795,10 @@ fn element_cells_measure_intrinsic_width_and_fit_measure_override() {
                 _ => None,
             }
         })
-        .cell(|s: &ElFitApp, i, col| {
+        .cell(|s: &ElFitApp, i, col_id| {
             s.cell_calls.set(s.cell_calls.get() + 1);
             let k = Kit::neutral(true);
-            match col {
+            match col_id {
                 "status" => Cell::el(
                     Badge::new(if i == 1 { WIDE_BADGE } else { SHORT_BADGE }).build(&k),
                 ),
@@ -927,4 +927,39 @@ fn element_cells_measure_intrinsic_width_and_fit_measure_override() {
     let badge_text = find_all(&rt, |e| e.text.as_deref() == Some(WIDE_BADGE));
     assert_eq!(badge_text.len(), 1);
     assert!(!badge_text[0].text_cut, "wide badge must not truncate after fit");
+}
+
+#[test]
+fn intrinsic_width_preserves_signed_negative_margins_in_row_and_column() {
+    let measure = |e: &El| rune::el::layout::intrinsic_width_with(e, &mut |_, _, _| 0.0);
+
+    // Overlapping avatar row: 8 pad + (24 + (24 - 8) + (24 - 8)) = 64.
+    let avatars = row().px(4.0).child(el().w(24.0)).child(el().w(24.0).ml(-8.0)).child(el().w(24.0).ml(-8.0));
+    assert_eq!(measure(&avatars), 64.0);
+
+    // Child whose negative margin exceeds its own width offsets the row sum rather than clamping to 0.
+    let offset_row = row().child(el().w(10.0).ml(-20.0)).child(el().w(30.0));
+    assert_eq!(measure(&offset_row), 20.0);
+
+    // Mixed negative left and positive right margin sum signed: 20 + (-4 + 10) = 26.
+    let mixed = row().child(el().w(20.0).ml(-4.0).mr(10.0));
+    assert_eq!(measure(&mixed), 26.0);
+
+    // Row with net-negative child width clamps final inner width to 0, preserving container chrome.
+    let neg_padded = row().px(6.0).child(el().w(10.0).ml(-20.0));
+    assert_eq!(measure(&neg_padded), 12.0);
+    let neg_bare = row().child(el().w(10.0).ml(-20.0));
+    assert_eq!(measure(&neg_bare), 0.0);
+
+    // Column / block takes max of signed child outer widths, floored at 0.
+    let neg_col = col().px(4.0).child(el().w(50.0).ml(-10.0)).child(el().w(30.0));
+    assert_eq!(measure(&neg_col), 48.0);
+    let all_neg_col = col().child(el().w(10.0).mx(-20.0));
+    assert_eq!(measure(&all_neg_col), 0.0);
+    let recovered_col = col().child(el().w(10.0).mx(-20.0)).child(el().w(25.0));
+    assert_eq!(measure(&recovered_col), 25.0);
+
+    // Non-finite margin sides are ignored (treated as 0).
+    let nan_margin = row().child(el().w(16.0).ml(f32::NAN).mr(f32::NEG_INFINITY));
+    assert_eq!(measure(&nan_margin), 16.0);
 }

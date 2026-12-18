@@ -660,8 +660,16 @@ fn intrinsic_finite(v: f32) -> f32 {
     if v.is_finite() { v.max(0.0) } else { 0.0 }
 }
 
+fn intrinsic_signed_finite(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+fn intrinsic_signed_len(raw: CompactLength) -> Option<f32> {
+    raw.resolve_to_option(None).filter(|v| v.is_finite())
+}
+
 fn intrinsic_len(raw: CompactLength) -> Option<f32> {
-    raw.resolve_to_option(None).filter(|v| v.is_finite()).map(|v| v.max(0.0))
+    intrinsic_signed_len(raw).map(|v| v.max(0.0))
 }
 
 fn intrinsic_chrome(style: &CompactStyle) -> f32 {
@@ -677,9 +685,9 @@ fn intrinsic_chrome(style: &CompactStyle) -> f32 {
 
 fn intrinsic_margin(style: &CompactStyle) -> f32 {
     let m = style.margin();
-    intrinsic_finite(
-        intrinsic_len(m.left.into_raw()).unwrap_or(0.0)
-            + intrinsic_len(m.right.into_raw()).unwrap_or(0.0),
+    intrinsic_signed_finite(
+        intrinsic_signed_len(m.left.into_raw()).unwrap_or(0.0)
+            + intrinsic_signed_len(m.right.into_raw()).unwrap_or(0.0),
     )
 }
 
@@ -730,12 +738,12 @@ fn intrinsic_node_width(
             if child.style.is_hidden() || child.style.position().is_out_of_flow() {
                 continue;
             }
-            let cw = intrinsic_finite(
+            let cw = intrinsic_signed_finite(
                 intrinsic_node_width(child, depth + 1, measure_text)
                     + intrinsic_margin(&child.style),
             );
             if is_row {
-                children_w = intrinsic_finite(children_w + cw);
+                children_w = intrinsic_signed_finite(children_w + cw);
                 flow_count += 1;
             } else {
                 children_w = children_w.max(cw);
@@ -743,9 +751,9 @@ fn intrinsic_node_width(
         }
         if is_row && flow_count > 1 {
             let gap = intrinsic_len(el.style.gap().width.into_raw()).unwrap_or(0.0);
-            children_w = intrinsic_finite(children_w + gap * (flow_count - 1) as f32);
+            children_w = intrinsic_signed_finite(children_w + gap * (flow_count - 1) as f32);
         }
-        inner = inner.max(children_w);
+        inner = inner.max(intrinsic_finite(children_w));
     }
     clamp_intrinsic_width(intrinsic_finite(inner + chrome), &el.style, chrome)
 }
