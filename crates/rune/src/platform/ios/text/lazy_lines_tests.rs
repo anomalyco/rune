@@ -54,7 +54,7 @@ fn view(s: &App, _: &mut Cx<App>) -> El {
 fn settle(rt: &mut Runtime<App>) {
     for _ in 0..256 {
         let busy = rt.frame(1.0 / 60.0);
-        if !busy && !rt.core().text_fill_due() && !rt.core().text.has_retired_paragraphs() {
+        if !busy {
             return;
         }
     }
@@ -256,7 +256,7 @@ fn lazy_session_drops_retained_layout_on_blur_focus_switch_security_and_close_al
     assert!(w.upgrade().is_none(), "security transition must drop lazy layout");
 
     // 4. close_all.
-    let (mut rt, mut mgr) = make_focused();
+    let (rt, mut mgr) = make_focused();
     let w = weak_of(&rt);
     let _ = mgr.close_all();
     drop(rt);
