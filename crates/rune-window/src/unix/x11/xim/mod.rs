@@ -7,7 +7,6 @@ pub(crate) mod context;
 pub(crate) mod ffi;
 pub(crate) mod method;
 
-use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, c_int, c_short, c_void};
 use std::os::fd::RawFd;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -15,6 +14,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 
+use rune_core::{FxHashMap, FxHashSet};
 use rune_x11::xproto::KeyPressEvent;
 
 use self::context::ImeContext;
@@ -74,9 +74,9 @@ struct XimInner {
     is_fallback: bool,
     primary_modifier: Option<CString>,
     instantiate_registered: bool,
-    contexts: HashMap<u32, Option<ImeContext>>,
-    focused_windows: HashSet<u32>,
-    allowed_windows: HashSet<u32>,
+    contexts: FxHashMap<u32, Option<ImeContext>>,
+    focused_windows: FxHashSet<u32>,
+    allowed_windows: FxHashSet<u32>,
     event_sender: Sender<(u32, ImeEvent)>,
     is_destroyed: bool,
     destroy_cb: XIMCallback,
@@ -360,7 +360,7 @@ impl XimInner {
         self.is_fallback = opened.is_fallback;
         self.is_destroyed = false;
 
-        let mut rebuilt = HashMap::with_capacity(windows.len());
+        let mut rebuilt = FxHashMap::with_capacity_and_hasher(windows.len(), Default::default());
         for (window, old_spot) in windows {
             // Read permission from `allowed_windows` independently of XIC existence so IM
             // reconnects after `set_ime_allowed(false)` never re-enable IME on a password field.
@@ -463,9 +463,9 @@ impl XimManager {
             is_fallback: false,
             primary_modifier,
             instantiate_registered: false,
-            contexts: HashMap::new(),
-            focused_windows: HashSet::new(),
-            allowed_windows: HashSet::new(),
+            contexts: FxHashMap::default(),
+            focused_windows: FxHashSet::default(),
+            allowed_windows: FxHashSet::default(),
             event_sender: event_tx,
             is_destroyed: true,
             destroy_cb: XIMCallback { client_data: ptr::null_mut(), callback: None },

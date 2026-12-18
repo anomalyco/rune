@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use rune_core::FxHashMap;
 use rune_wayland::backend::ObjectId;
 use rune_wayland::protocol::wl_compositor::WlCompositor;
 use rune_wayland::protocol::wl_output::WlOutput;
@@ -114,10 +115,10 @@ pub(crate) struct WaylandState {
     pub(crate) monitors: Arc<Mutex<Vec<OutputInfo>>>,
     pub(crate) outputs_generation: Arc<AtomicU64>,
     pub(crate) serial_tracker: Arc<Mutex<WaylandSerialTracker>>,
-    pub(crate) seats: HashMap<ObjectId, SeatState>,
+    pub(crate) seats: FxHashMap<ObjectId, SeatState>,
     pub(crate) windows: HashMap<WindowId, Arc<Mutex<WaylandWindowState>>>,
     pub(crate) closed_flags: HashMap<WindowId, Arc<AtomicBool>>,
-    pub(crate) redraw_flags: HashMap<WindowId, Arc<AtomicBool>>,
+    pub(crate) redraw_flags: FxHashMap<WindowId, Arc<AtomicBool>>,
 
     pub(crate) events_sink: EventSink,
     pub(crate) timer_queue: TimerQueue,
@@ -155,10 +156,10 @@ impl WaylandState {
             monitors: Arc::new(Mutex::new(Vec::new())),
             outputs_generation: Arc::new(AtomicU64::new(1)),
             serial_tracker: Arc::new(Mutex::new(WaylandSerialTracker::default())),
-            seats: HashMap::new(),
+            seats: FxHashMap::default(),
             windows: HashMap::new(),
             closed_flags: HashMap::new(),
-            redraw_flags: HashMap::new(),
+            redraw_flags: FxHashMap::default(),
             events_sink: EventSink::new(),
             timer_queue: TimerQueue::default(),
             repeat_timer_seats: HashMap::new(),
@@ -186,20 +187,21 @@ impl WaylandState {
     /// Collects configured windows with a pending redraw and no in-flight frame callback,
     /// clearing each returned window's redraw flag and consuming any completed callback latch.
     pub(crate) fn take_ready_redraws(&self) -> Vec<WindowId> {
-        self.redraw_flags
-            .iter()
-            .filter_map(|(&wid, flag)| {
-                if !flag.load(Ordering::Acquire) {
-                    return None;
-                }
-                let ready = self.windows.get(&wid).is_some_and(|w| {
-                    w.lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .take_redraw_ready()
-                });
-                (ready && flag.swap(false, Ordering::AcqRel)).then_some(wid)
-            })
-            .collect()
+        let mut ready_windows = Vec::new();
+        for (&wid, flag) in &self.redraw_flags {
+            if !flag.load(Ordering::Acquire) {
+                continue;
+            }
+            let ready = self.windows.get(&wid).is_some_and(|w| {
+                w.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take_redraw_ready()
+            });
+            if ready && flag.swap(false, Ordering::AcqRel) {
+                ready_windows.push(wid);
+            }
+        }
+        ready_windows
     }
 
     /// Destroys Wayland protocol objects for every already-dropped window, returning removed
@@ -624,5 +626,41 @@ impl Dispatch<WlRegistry, ()> for WaylandState {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn take_ready_redraws_is_zero_alloc_when_idle_and_tracks_multiple_flags() {
+        let mut state = WaylandState::new();
+        let w1 = WindowId(1);
+        let w2 = WindowId(2);
+        let f1 = Arc::new(AtomicBool::new(false));
+        let f2 = Arc::new(AtomicBool::new(false));
+        state.redraw_flags.insert(w1, Arc::clone(&f1));
+        state.redraw_flags.insert(w2, Arc::clone(&f2));
+        assert_eq!(state.redraw_flags.len(), 2);
+        assert!(state.redraw_flags.contains_key(&w1));
+        assert!(state.redraw_flags.contains_key(&w2));
+
+        let idle = state.take_ready_redraws();
+        assert!(idle.is_empty());
+        assert_eq!(idle.capacity(), 0);
+        assert!(!state.has_pending_redraws());
+
+        // A set flag whose window is absent (or not ready) must stay unswapped and not allocate.
+        f1.store(true, Ordering::Release);
+        let unready = state.take_ready_redraws();
+        assert!(unready.is_empty());
+        assert_eq!(unready.capacity(), 0);
+        assert!(f1.load(Ordering::Acquire));
+
+        assert!(state.redraw_flags.remove(&w1).is_some());
+        assert!(!state.redraw_flags.contains_key(&w1));
+        assert!(state.redraw_flags.contains_key(&w2));
+        assert_eq!(state.redraw_flags.len(), 1);
     }
 }

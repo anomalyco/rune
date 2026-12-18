@@ -1,9 +1,9 @@
 //! X11 pointer cursors via pure-Rust XCursor theme parsing + XRender `CreateCursor` + core X11
 //! `"cursor"` glyph fallback (zero `xcursor` crate, zero `libXcursor`).
 
-use std::collections::HashMap;
 use std::sync::Mutex;
 
+use rune_core::FxHashMap;
 use rune_x11::{ConnectionError, VoidCookie, XcbConn, render, xproto};
 
 use crate::cursor::{Cursor, CursorIcon, CustomCursorSource};
@@ -19,7 +19,7 @@ const BIG_REQUEST_EXTRA_BYTES: usize = 4;
 
 /// Per-connection X11 cursor cache.
 pub(crate) struct X11CursorCache {
-    named: Mutex<HashMap<CursorIcon, xproto::Cursor>>,
+    named: Mutex<FxHashMap<CursorIcon, xproto::Cursor>>,
     hidden: Mutex<Option<xproto::Cursor>>,
     cursor_font: Mutex<Option<xproto::Font>>,
 }
@@ -27,7 +27,7 @@ pub(crate) struct X11CursorCache {
 impl X11CursorCache {
     pub(crate) fn new(_xconn: &XConnection) -> Self {
         Self {
-            named: Mutex::new(HashMap::new()),
+            named: Mutex::new(FxHashMap::default()),
             hidden: Mutex::new(None),
             cursor_font: Mutex::new(None),
         }

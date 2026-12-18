@@ -14,6 +14,7 @@ pub(crate) mod touch;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use rune_core::FxHashMap;
 use rune_wayland::backend::ObjectId;
 use rune_wayland::protocol::wl_seat::{self, Capability, WlSeat};
 use rune_wayland::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
@@ -50,7 +51,7 @@ pub(crate) struct SeatState {
     #[cfg(feature = "wayland-full")]
     pub(crate) pinch_gesture: Option<ZwpPointerGesturePinchV1>,
     pub(crate) touch: Option<rune_wayland::protocol::wl_touch::WlTouch>,
-    pub(crate) touch_points: HashMap<i32, TouchPoint>,
+    pub(crate) touch_points: FxHashMap<i32, TouchPoint>,
     #[cfg(feature = "wayland-full")]
     pub(crate) text_input: Option<TextInputState>,
     pub(crate) modifiers: ModifiersState,
@@ -67,7 +68,7 @@ impl SeatState {
             #[cfg(feature = "wayland-full")]
             pinch_gesture: None,
             touch: None,
-            touch_points: HashMap::new(),
+            touch_points: FxHashMap::default(),
             #[cfg(feature = "wayland-full")]
             text_input: None,
             modifiers: ModifiersState::empty(),

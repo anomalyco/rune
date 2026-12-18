@@ -1,7 +1,6 @@
 //! X11 XInput2 focus filtering, scroll valuators, fixed-point decoding, and button mapping.
 
-use std::collections::HashMap;
-
+use rune_core::FxHashMap;
 use rune_x11::xinput::{self, NotifyDetail, NotifyMode};
 
 use crate::event::MouseButton;
@@ -64,7 +63,7 @@ pub(crate) struct ValuatorInfo {
 /// Per-device XI2 scroll valuator map keyed by `(source_device_id, valuator_number)`.
 #[derive(Debug, Default)]
 pub(crate) struct DeviceValuators {
-    pub(crate) scroll: HashMap<(u16, u16), ValuatorInfo>,
+    pub(crate) scroll: FxHashMap<(u16, u16), ValuatorInfo>,
 }
 
 impl DeviceValuators {

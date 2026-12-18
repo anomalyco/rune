@@ -5,9 +5,10 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+use rune_core::FxHashMap;
 
 use crate::platform::wayland::{
     WaylandCapturedSerial, WaylandOutputSnapshot, WaylandSerialEvent, WaylandSerialKind,
@@ -43,7 +44,7 @@ struct SeatSerials {
 /// Live per-display seat input serial tracker updated directly by `WaylandState` dispatch.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct WaylandSerialTracker {
-    seats: HashMap<u32, SeatSerials>,
+    seats: FxHashMap<u32, SeatSerials>,
     next_order: u64,
 }
 
@@ -373,10 +374,10 @@ struct LiveDisplayEntry {
     outputs_generation: Weak<AtomicU64>,
 }
 
-static LIVE_DISPLAYS: OnceLock<Mutex<HashMap<usize, LiveDisplayEntry>>> = OnceLock::new();
+static LIVE_DISPLAYS: OnceLock<Mutex<FxHashMap<usize, LiveDisplayEntry>>> = OnceLock::new();
 
-fn registry() -> &'static Mutex<HashMap<usize, LiveDisplayEntry>> {
-    LIVE_DISPLAYS.get_or_init(|| Mutex::new(HashMap::new()))
+fn registry() -> &'static Mutex<FxHashMap<usize, LiveDisplayEntry>> {
+    LIVE_DISPLAYS.get_or_init(|| Mutex::new(FxHashMap::default()))
 }
 
 pub(crate) fn register_live_display(
@@ -485,4 +486,55 @@ pub(crate) fn outputs_generation(display_ptr: usize) -> Option<u64> {
     }?;
     let arc = weak.upgrade()?;
     Some(arc.load(Ordering::Acquire))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serial_tracker_tracks_multiple_seats_and_removal_under_fxhash() {
+        let mut tracker = WaylandSerialTracker::default();
+        tracker.on_seat_added(1);
+        tracker.on_seat_added(2);
+        tracker.on_pointer_enter(1, 10);
+        tracker.on_pointer_button(1, 100, true);
+        tracker.on_touch_down(2, 10, 200);
+        tracker.on_keyboard_enter(2, 20);
+        tracker.on_keyboard_key(2, 300, true);
+
+        // Seat 2 pressed surface 10 more recently than seat 1.
+        assert_eq!(
+            tracker.latest_press(10),
+            Some(WaylandCapturedSerial {
+                seat: 2,
+                serial: 200,
+                kind: WaylandSerialKind::Touch,
+                source_surface: Some(10),
+            }),
+        );
+        assert_eq!(
+            tracker.latest_input(),
+            Some(WaylandCapturedSerial {
+                seat: 2,
+                serial: 300,
+                kind: WaylandSerialKind::Keyboard,
+                source_surface: Some(20),
+            }),
+        );
+
+        // Removing seat 2 falls back to seat 1's earlier press on surface 10 and clears surface 20.
+        tracker.on_seat_removed(2);
+        assert_eq!(
+            tracker.latest_press(10),
+            Some(WaylandCapturedSerial {
+                seat: 1,
+                serial: 100,
+                kind: WaylandSerialKind::Pointer,
+                source_surface: Some(10),
+            }),
+        );
+        assert_eq!(tracker.latest_popup_grab(20), None);
+        assert_eq!(tracker.latest_input().map(|s| s.seat), Some(1));
+    }
 }
