@@ -11,7 +11,7 @@ use super::origins::{
     evaluate_scroller, prune_scroll_origins, validate_reused_span,
 };
 use super::{DiffScratch, OrderEntry, PatchState, SentEntry, SentItem, build_patch_value};
-use crate::runtime::HashMap;
+use crate::runtime::{HashMap, HashSet};
 
 #[inline]
 fn parent_key(items: &[CachedItem], idx: usize) -> &str {
@@ -117,7 +117,7 @@ fn upsert_one(
     } else {
         let normalized = SentItem::from_owned((*ci.item).clone(), origin, parent_base, scroll_base);
         upserts.push(normalized.to_patch_json());
-        sent.insert(key.to_owned(), SentEntry { item: normalized, parent_key: Rc::clone(pk_rc), seen_epoch: 0, dirty_epoch: 0, drop_epoch: 0 });
+        sent.insert(key.to_owned(), SentEntry { item: normalized, parent_key: Rc::clone(pk_rc), seen_epoch: 0, dirty_epoch: 0, drop_epoch: 0, masked: false });
     }
 }
 
@@ -170,9 +170,22 @@ impl PatchState {
         root_lang: Option<&str>,
         field_labels: (&str, &str),
     ) -> Option<Value> {
+        self.diff_cached_with_mask(cache, root_dir, root_lang, field_labels, None)
+    }
+
+    /// Like [`Self::diff_cached`], retaining live entries whose path is in `masked_paths` and
+    /// emitting sorted top-most masked root keys under `m` when they change.
+    #[doc(hidden)] pub fn diff_cached_with_mask(
+        &mut self,
+        cache: &MirrorTreeCache,
+        root_dir: &'static str,
+        root_lang: Option<&str>,
+        field_labels: (&str, &str),
+        masked_paths: Option<&HashSet<&str>>,
+    ) -> Option<Value> {
         let next_id = cache.cur_buf().build_id;
         #[cfg(any(test, feature = "test-helpers"))] { self.last_stats = super::PatchDiffStats::default(); }
-        let out = self.diff_cached_inner(cache, root_dir, root_lang, field_labels);
+        let out = self.diff_cached_inner(cache, root_dir, root_lang, field_labels, masked_paths);
         // Always advance `synced_build_id` before returning, including on `None` returns.
         self.synced_build_id = Some(next_id);
         out
@@ -184,16 +197,24 @@ impl PatchState {
         root_dir: &'static str,
         root_lang: Option<&str>,
         field_labels: (&str, &str),
+        masked_paths: Option<&HashSet<&str>>,
     ) -> Option<Value> {
         let (prev, next, spans) = (cache.prev_meta(), cache.cur_buf(), cache.reused_spans());
         let can_delta = self.synced_build_id == Some(prev.build_id) && prev.build_id != 0;
-        if !can_delta || self.sent_has_dup_keys || prev.has_dup_keys || next.has_dup_keys {
-            return self.diff_cached_full(next, root_dir, root_lang, field_labels, true);
+        if !can_delta
+            || self.sent_has_dup_keys
+            || prev.has_dup_keys
+            || next.has_dup_keys
+            || next.modal_active
+            || masked_paths.is_some()
+            || !self.masked_roots.is_empty()
+        {
+            return self.diff_cached_full(next, root_dir, root_lang, field_labels, true, masked_paths);
         }
         if cache.last_sync_unchanged() {
             #[cfg(any(test, feature = "test-helpers"))] { self.last_stats.tier = 1; }
             let meta = self.update_root_meta(Some(root_dir), Some(root_lang), Some(field_labels));
-            return build_patch_value(Vec::new(), Vec::new(), Vec::new(), Some(root_dir), Some(root_lang), Some(field_labels), meta);
+            return build_patch_value(Vec::new(), Vec::new(), Vec::new(), Some(root_dir), Some(root_lang), Some(field_labels), meta, None);
         }
         let prev_gaps = cache.prev_gaps();
         if !self.sent.is_empty() {
@@ -259,7 +280,7 @@ impl PatchState {
                 }
             }
             if origins_changed {
-                return self.diff_cached_full(next, root_dir, root_lang, field_labels, false);
+                return self.diff_cached_full(next, root_dir, root_lang, field_labels, false, None);
             }
         }
         // Tier 2: same length, identical span offsets and parents, and matching `(key, parent_key)`
@@ -288,7 +309,7 @@ impl PatchState {
             });
             #[cfg(any(test, feature = "test-helpers"))] { self.last_stats = super::PatchDiffStats { tier: 2, sent_compared, orders_rebuilt: 0, origin_children_probed: self.last_stats.origin_children_probed }; }
             let meta = self.update_root_meta(Some(root_dir), Some(root_lang), Some(field_labels));
-            return build_patch_value(Vec::new(), upserts, Vec::new(), Some(root_dir), Some(root_lang), Some(field_labels), meta);
+            return build_patch_value(Vec::new(), upserts, Vec::new(), Some(root_dir), Some(root_lang), Some(field_labels), meta, None);
         }
         self.diff_cached_tier3(cache, root_dir, root_lang, field_labels)
     }
@@ -316,7 +337,7 @@ impl PatchState {
         let mut check_end = 0usize;
         for &(s, l) in &self.scratch.old_spans {
             if s < check_end || s + l > prev.items_len {
-                return self.diff_cached_full(next, root_dir, root_lang, field_labels, false);
+                return self.diff_cached_full(next, root_dir, root_lang, field_labels, false, None);
             }
             check_end = s + l;
         }
@@ -332,10 +353,10 @@ impl PatchState {
             true
         }) && gc == prev_gaps.len();
         if !gaps_ok {
-            return self.diff_cached_full(next, root_dir, root_lang, field_labels, false);
+            return self.diff_cached_full(next, root_dir, root_lang, field_labels, false, None);
         }
         if !spans.iter().all(|sp| sp.old_outer_parent.is_none_or(|p| cache.prev_item_meta(p).is_some())) {
-            return self.diff_cached_full(next, root_dir, root_lang, field_labels, false);
+            return self.diff_cached_full(next, root_dir, root_lang, field_labels, false, None);
         }
         self.scratch.key_seen.clear();
         let unique = for_each_new_gap(next.items.len(), spans, |ni| {
@@ -350,7 +371,7 @@ impl PatchState {
         });
         if !unique {
             self.scratch.key_seen.clear();
-            return self.diff_cached_full(next, root_dir, root_lang, field_labels, false);
+            return self.diff_cached_full(next, root_dir, root_lang, field_labels, false, None);
         }
 
         let empty = self.scratch.empty_key();
@@ -471,7 +492,7 @@ impl PatchState {
         self.scratch.clear_rc_maps();
         self.sent_has_dup_keys = false;
         let meta = self.update_root_meta(Some(root_dir), Some(root_lang), Some(field_labels));
-        build_patch_value(removed, upserts, changed_orders, Some(root_dir), Some(root_lang), Some(field_labels), meta)
+        build_patch_value(removed, upserts, changed_orders, Some(root_dir), Some(root_lang), Some(field_labels), meta, None)
     }
 
     fn diff_cached_full(
@@ -481,6 +502,7 @@ impl PatchState {
         root_lang: Option<&str>,
         field_labels: (&str, &str),
         update_origins: bool,
+        masked_paths: Option<&HashSet<&str>>,
     ) -> Option<Value> {
         let items = &next.items;
         let epoch = self.bump_epoch();
@@ -554,6 +576,7 @@ impl PatchState {
             #[cfg(any(test, feature = "test-helpers"))] { sent_compared += 1; }
             if let Some(entry) = self.sent.get_mut(ks) {
                 entry.seen_epoch = epoch;
+                entry.masked = false;
                 if entry.parent_key != *pk_rc {
                     entry.parent_key = Rc::clone(pk_rc);
                 }
@@ -564,14 +587,46 @@ impl PatchState {
             } else {
                 self.sent.insert(
                     ks.to_owned(),
-                    SentEntry { item: SentItem::from_owned((*ci.item).clone(), origin, parent_base, scroll_base), parent_key: Rc::clone(pk_rc), seen_epoch: epoch, dirty_epoch: epoch, drop_epoch: 0 },
+                    SentEntry { item: SentItem::from_owned((*ci.item).clone(), origin, parent_base, scroll_base), parent_key: Rc::clone(pk_rc), seen_epoch: epoch, dirty_epoch: epoch, drop_epoch: 0, masked: false },
                 );
             }
         }
         let mut removed = Vec::new();
+        let mut has_masked = false;
         self.sent.retain(|k, entry| {
-            if entry.seen_epoch == epoch { true } else { removed.push(k.clone()); false }
+            if entry.seen_epoch == epoch {
+                true
+            } else if masked_paths.is_some_and(|set| set.contains(entry.item.path())) {
+                entry.masked = true;
+                has_masked = true;
+                true
+            } else {
+                removed.push(k.clone());
+                false
+            }
         });
+        if has_masked {
+            let mut orphans = Vec::new();
+            loop {
+                orphans.clear();
+                for (k, entry) in &self.sent {
+                    if entry.masked
+                        && !entry.parent_key.is_empty()
+                        && !self.sent.contains_key(entry.parent_key.as_ref())
+                    {
+                        orphans.push(k.clone());
+                    }
+                }
+                if orphans.is_empty() {
+                    break;
+                }
+                for k in orphans.drain(..) {
+                    self.sent.remove(&k);
+                    removed.push(k);
+                }
+            }
+            has_masked = self.sent.values().any(|entry| entry.masked);
+        }
         prune_scroll_origins(&mut self.scroll_origins, &self.sent);
         rune_core::sort::small_sort_unstable_by(&mut removed, |a, b| a < b);
         let mut upserts = Vec::new();
@@ -582,14 +637,85 @@ impl PatchState {
             }
         }
         let mut changed_orders = Vec::new();
-        for (slot, pk_rc) in order_parents_rc.iter().enumerate() {
-            sync_order_entry(&mut self.orders, pk_rc, &order_lists[slot], items, epoch, &mut changed_orders);
+        if !has_masked {
+            for (slot, pk_rc) in order_parents_rc.iter().enumerate() {
+                sync_order_entry(&mut self.orders, pk_rc, &order_lists[slot], items, epoch, &mut changed_orders);
+            }
+        } else {
+            for (slot, pk_rc) in order_parents_rc.iter().enumerate() {
+                let pks: &str = pk_rc;
+                let mut desired: Vec<String> = self
+                    .orders
+                    .get(pks)
+                    .map(|existing| {
+                        existing
+                            .children
+                            .iter()
+                            .filter(|c| self.sent.get(c.as_str()).is_some_and(|e| e.masked && e.parent_key.as_ref() == pks))
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if desired.is_empty() {
+                    sync_order_entry(&mut self.orders, pks, &order_lists[slot], items, epoch, &mut changed_orders);
+                    continue;
+                }
+                let next_indices = &order_lists[slot];
+                desired.reserve(next_indices.len());
+                for &ci in next_indices {
+                    desired.push(items[ci].key.to_string());
+                }
+                if let Some(entry) = self.orders.get_mut(pks) {
+                    entry.seen_epoch = epoch;
+                    if entry.children != desired {
+                        entry.children = desired;
+                        changed_orders.push((pks.to_owned(), json!(&entry.children)));
+                    }
+                }
+            }
+            let sent = &self.sent;
+            for (pk, entry) in &mut self.orders {
+                if entry.seen_epoch == epoch {
+                    continue;
+                }
+                let pk_str = pk.as_str();
+                if !pk_str.is_empty() && !sent.contains_key(pk_str) {
+                    continue;
+                }
+                entry.children.retain(|c| sent.get(c.as_str()).is_some_and(|e| e.masked && e.parent_key.as_ref() == pk_str));
+                if !entry.children.is_empty() {
+                    entry.seen_epoch = epoch;
+                }
+            }
         }
         self.orders.retain(|_, entry| entry.seen_epoch == epoch);
         #[cfg(any(test, feature = "test-helpers"))] { self.last_stats = super::PatchDiffStats { tier: 0, sent_compared, orders_rebuilt: order_parents_rc.len(), origin_children_probed: self.last_stats.origin_children_probed }; }
         self.scratch.clear_rc_maps();
         self.sent_has_dup_keys = has_dup;
         let meta = self.update_root_meta(Some(root_dir), Some(root_lang), Some(field_labels));
-        build_patch_value(removed, upserts, changed_orders, Some(root_dir), Some(root_lang), Some(field_labels), meta)
+        let masked_out = if has_masked {
+            let mut next_masked = Vec::new();
+            for (k, entry) in &self.sent {
+                if entry.masked
+                    && (entry.parent_key.is_empty()
+                        || !self.sent.get(entry.parent_key.as_ref()).is_some_and(|p| p.masked))
+                {
+                    next_masked.push(k.clone());
+                }
+            }
+            rune_core::sort::small_sort_unstable_by(&mut next_masked, |a, b| a < b);
+            if next_masked != self.masked_roots {
+                self.masked_roots = next_masked;
+                Some(self.masked_roots.as_slice())
+            } else {
+                None
+            }
+        } else if !self.masked_roots.is_empty() {
+            self.masked_roots.clear();
+            Some(self.masked_roots.as_slice())
+        } else {
+            None
+        };
+        build_patch_value(removed, upserts, changed_orders, Some(root_dir), Some(root_lang), Some(field_labels), meta, masked_out)
     }
 }

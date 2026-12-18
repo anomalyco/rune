@@ -259,11 +259,16 @@ impl WebA11ySyncCoreExt for RuntimeCore {
         });
         let lang_str = root_lang.map(|l| l.to_string());
         let (text_label, password_label) = super::patch::resolved_field_labels();
-        let patch = mirror.patch.diff_cached(
+        let masked_paths = (mirror.tree_cache.cur_buf().modal_active && mirror.patch.has_sent())
+            .then(|| self.a11y_modal_mask())
+            .flatten()
+            .map(|mask| collect_modal_masked_paths(self, &mask));
+        let patch = mirror.patch.diff_cached_with_mask(
             &mirror.tree_cache,
             root_dir,
             lang_str.as_deref(),
             (&text_label, &password_label),
+            masked_paths.as_ref(),
         );
         mirror.tree_cache.release_oversized_prev();
         let patch = patch?;
@@ -742,6 +747,50 @@ fn copy_reused_indices(
         if keep(ni) { out.push(ni); }
         k += 1;
     }
+}
+
+/// Collects node paths that are live and unpruned except for being hidden by `mask`.
+fn collect_modal_masked_paths<'a>(
+    core: &'a RuntimeCore,
+    mask: &crate::runtime::semantic::hooks::A11yModalMask,
+) -> crate::runtime::HashSet<&'a str> {
+    let nodes = &core.tree.nodes;
+    let n_len = nodes.len();
+    let mut status = vec![0u8; n_len];
+    let mut chain = Vec::new();
+    let mut out = crate::runtime::HashSet::default();
+    for i in 0..n_len {
+        if i >= mask.included.len() || mask.included[i] || mask.outer_modal[i] {
+            continue;
+        }
+        let mut cur = i;
+        chain.clear();
+        let resolved = loop {
+            if status[cur] != 0 {
+                break status[cur];
+            }
+            let n = &nodes[cur];
+            if n.is_moved_stub() || !core.scene.contains(n.id) || core.node_prunes_a11y_subtree(cur, n) {
+                status[cur] = 2;
+                break 2;
+            }
+            chain.push(cur);
+            match n.parent() {
+                Some(p) if p < n_len && p != cur && chain.len() <= n_len => cur = p,
+                _ => break 1,
+            }
+        };
+        for &idx in &chain {
+            status[idx] = resolved;
+        }
+        if resolved == 1 {
+            let path = nodes[i].path.as_str();
+            if !path.is_empty() {
+                out.insert(path);
+            }
+        }
+    }
+    out
 }
 
 #[inline]

@@ -14263,3 +14263,171 @@ test('syncA11y and focusA11y mirror aria-modal from mo flag and clear it when un
         bridge.destroy(h);
     }
 });
+test('syncA11yPatch marks masked roots inert and aria-hidden without recreating nodes or clobbering pre-hidden elements', () => {
+    const { h, events } = setup();
+    try {
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [
+                { k: 'group', g: 'div', p: '#0/pane', r: [0, 0, 300, 200] },
+                { k: 'text', p: '#0/pane/r0', r: [0, 0, 300, 20], t: 'Row 0' },
+                { k: 'link', p: '#0/pane/link', r: [0, 20, 120, 20], t: 'Docs', h: 'https://example.com' },
+                { k: 'button', p: '#0/bg', r: [0, 210, 100, 24], t: 'Background' },
+                { k: 'button', p: '#0/drop-me', r: [0, 240, 100, 24], t: 'Drop me' },
+                { k: 'group', g: 'div', p: '#0/pre-hidden', r: [0, 270, 100, 24], t: 'Pre' },
+            ],
+            o: {
+                '': ['div:#0/pane', 'button:#0/bg', 'button:#0/drop-me', 'div:#0/pre-hidden'],
+                'div:#0/pane': ['p:#0/pane/r0', 'a:#0/pane/link'],
+            },
+        }));
+        const pane = h.a11yNodes.get('div:#0/pane');
+        const row = h.a11yNodes.get('p:#0/pane/r0');
+        const link = h.a11yNodes.get('a:#0/pane/link');
+        const bg = h.a11yNodes.get('button:#0/bg');
+        const preHidden = h.a11yNodes.get('div:#0/pre-hidden');
+        preHidden.inert = true;
+        preHidden.setAttribute('aria-hidden', 'true');
+        h.hoverLink = link;
+        h.hoverClientX = NaN;
+
+        // Open modal: background roots stay mounted with the exact same DOM node identity.
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [{ k: 'group', g: 'div', p: '#0/dlg', r: [10, 10, 200, 100], o: 'dialog', t: 'Confirm', mo: true }],
+            o: { '': ['div:#0/pane', 'button:#0/bg', 'button:#0/drop-me', 'div:#0/pre-hidden', 'div:#0/dlg'] },
+            m: ['button:#0/bg', 'button:#0/drop-me', 'div:#0/pane', 'div:#0/pre-hidden'],
+        }));
+        const dlg = h.a11yNodes.get('div:#0/dlg');
+        assert.equal(dlg.getAttribute('aria-modal'), 'true');
+        assert.equal(dlg.inert, false);
+        assert.equal(dlg.getAttribute('aria-hidden'), null);
+        assert.equal(h.a11yNodes.get('div:#0/pane'), pane);
+        assert.equal(h.a11yNodes.get('p:#0/pane/r0'), row);
+        assert.equal(pane.inert, true);
+        assert.equal(pane.getAttribute('aria-hidden'), 'true');
+        assert.equal(row.getAttribute('aria-hidden'), null, 'only top-most masked root carries aria-hidden');
+        assert.equal(bg.inert, true);
+        assert.equal(bg.getAttribute('aria-hidden'), 'true');
+        assert.equal(h.hoverLink, null, 'hover link inside masked root is disarmed');
+
+        // Clicking a masked button must not dispatch a11y_press.
+        bg.dispatchEvent({ type: 'click', preventDefault() {}, defaultPrevented: false, button: 0 });
+        assert.equal(events.filter(e => e.kind === 'a11y_press').length, 0);
+
+        // Omitting `m` while modal stays open preserves existing masks; deleting removes from h.a11yMasked.
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            d: ['button:#0/drop-me'],
+            u: [{ k: 'group', g: 'div', p: '#0/dlg', r: [10, 10, 200, 100], o: 'dialog', t: 'Confirm 2', mo: true }],
+        }));
+        assert.equal(pane.inert, true);
+        assert.equal(h.a11yMasked.has('button:#0/drop-me'), false);
+
+        // Close modal: masks clear cleanly while preserving DOM node identity and pre-existing hidden state.
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            d: ['div:#0/dlg'],
+            o: { '': ['div:#0/pane', 'button:#0/bg', 'div:#0/pre-hidden'] },
+            m: [],
+        }));
+        assert.equal(h.a11yNodes.has('div:#0/dlg'), false);
+        assert.equal(h.a11yNodes.get('div:#0/pane'), pane);
+        assert.equal(h.a11yNodes.get('p:#0/pane/r0'), row);
+        assert.equal(h.a11yNodes.get('button:#0/bg'), bg);
+        assert.equal(pane.inert, false);
+        assert.equal(pane.getAttribute('aria-hidden'), null);
+        assert.equal(bg.inert, false);
+        assert.equal(bg.getAttribute('aria-hidden'), null);
+        assert.equal(preHidden.inert, true, 'pre-existing inert preserved');
+        assert.equal(preHidden.getAttribute('aria-hidden'), 'true', 'pre-existing aria-hidden preserved');
+        assert.equal(h.a11yMasked.size, 0);
+
+        bg.dispatchEvent({ type: 'click', preventDefault() {}, defaultPrevented: false, button: 0 });
+        assert.equal(events.filter(e => e.kind === 'a11y_press' && e.path === '#0/bg').length, 1);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('syncA11yPatch nested modals mask outer modal on open and keep page background masked until outer closes', () => {
+    const { h, events } = setup();
+    try {
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [{ k: 'button', p: '#0/bg', r: [0, 0, 100, 24], t: 'Background' }],
+            o: { '': ['button:#0/bg'] },
+        }));
+        const bg = h.a11yNodes.get('button:#0/bg');
+
+        // Open modal A.
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [
+                { k: 'group', g: 'div', p: '#0/dlg-a', r: [10, 10, 240, 160], o: 'dialog', t: 'Outer', mo: true },
+                { k: 'button', p: '#0/dlg-a/a-btn', r: [10, 10, 100, 24], t: 'Outer action' },
+            ],
+            o: { '': ['button:#0/bg', 'div:#0/dlg-a'], 'div:#0/dlg-a': ['button:#0/dlg-a/a-btn'] },
+            m: ['button:#0/bg'],
+        }));
+        const dlgA = h.a11yNodes.get('div:#0/dlg-a');
+        const aBtn = h.a11yNodes.get('button:#0/dlg-a/a-btn');
+        assert.equal(bg.inert, true);
+        assert.equal(dlgA.inert, false);
+
+        // Open modal B inside modal A: both bg and dlg-a masked; dlg-b stays interactive.
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [
+                { k: 'group', g: 'div', p: '#0/dlg-a/dlg-b', r: [20, 20, 160, 90], o: 'dialog', t: 'Inner', mo: true },
+                { k: 'button', p: '#0/dlg-a/dlg-b/b-btn', r: [20, 20, 100, 24], t: 'Inner action' },
+            ],
+            o: {
+                '': ['button:#0/bg', 'div:#0/dlg-a', 'div:#0/dlg-a/dlg-b'],
+                'div:#0/dlg-a/dlg-b': ['button:#0/dlg-a/dlg-b/b-btn'],
+            },
+            m: ['button:#0/bg', 'div:#0/dlg-a'],
+        }));
+        const dlgB = h.a11yNodes.get('div:#0/dlg-a/dlg-b');
+        const bBtn = h.a11yNodes.get('button:#0/dlg-a/dlg-b/b-btn');
+        assert.equal(bg.inert, true);
+        assert.equal(bg.getAttribute('aria-hidden'), 'true');
+        assert.equal(dlgA.inert, true);
+        assert.equal(dlgA.getAttribute('aria-hidden'), 'true');
+        assert.equal(dlgB.inert, false);
+        assert.equal(dlgB.getAttribute('aria-hidden'), null);
+        aBtn.dispatchEvent({ type: 'click', preventDefault() {}, defaultPrevented: false, button: 0 });
+        assert.equal(events.filter(e => e.kind === 'a11y_press' && e.path === '#0/dlg-a/a-btn').length, 0);
+        bBtn.dispatchEvent({ type: 'click', preventDefault() {}, defaultPrevented: false, button: 0 });
+        assert.equal(events.filter(e => e.kind === 'a11y_press' && e.path === '#0/dlg-a/dlg-b/b-btn').length, 1);
+
+        // Close modal B: dlg-a unmasks with identical DOM node, bg remains masked.
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            d: ['button:#0/dlg-a/dlg-b/b-btn', 'div:#0/dlg-a/dlg-b'],
+            o: { '': ['button:#0/bg', 'div:#0/dlg-a'] },
+            m: ['button:#0/bg'],
+        }));
+        assert.equal(h.a11yNodes.get('div:#0/dlg-a'), dlgA);
+        assert.equal(dlgA.inert, false);
+        assert.equal(dlgA.getAttribute('aria-hidden'), null);
+        assert.equal(bg.inert, true);
+        assert.equal(bg.getAttribute('aria-hidden'), 'true');
+        aBtn.dispatchEvent({ type: 'click', preventDefault() {}, defaultPrevented: false, button: 0 });
+        assert.equal(events.filter(e => e.kind === 'a11y_press' && e.path === '#0/dlg-a/a-btn').length, 1);
+
+        // Close modal A: bg restores with identical DOM node.
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            d: ['button:#0/dlg-a/a-btn', 'div:#0/dlg-a'],
+            o: { '': ['button:#0/bg'] },
+            m: [],
+        }));
+        assert.equal(h.a11yNodes.get('button:#0/bg'), bg);
+        assert.equal(bg.inert, false);
+        assert.equal(bg.getAttribute('aria-hidden'), null);
+        assert.equal(h.a11yMasked.size, 0);
+    } finally {
+        bridge.destroy(h);
+    }
+});

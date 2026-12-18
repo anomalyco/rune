@@ -138,6 +138,11 @@ impl SentItem {
         [self.0.rect[0], self.0.rect[1]]
     }
 
+    #[inline]
+    pub(super) fn path(&self) -> &str {
+        &self.0.path
+    }
+
     /// Zero-clone equality against an unnormalized `raw` item shifted by `parent_origin` and
     /// `scroll_base`.
     #[doc(hidden)] pub fn matches_ref(
@@ -317,6 +322,7 @@ struct SentEntry {
     seen_epoch: u64,
     dirty_epoch: u64,
     drop_epoch: u64,
+    masked: bool,
 }
 
 #[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
@@ -391,6 +397,8 @@ impl DiffScratch {
     synced_build_id: Option<u64>,
     /// Whether the snapshot currently stored in `sent` contained duplicate item keys.
     sent_has_dup_keys: bool,
+    /// Sorted top-most DOM mirror keys currently masked (`inert` / `aria-hidden`) behind a modal.
+    masked_roots: Vec<String>,
     scratch: DiffScratch,
     #[cfg(any(test, feature = "test-helpers"))]
     last_stats: PatchDiffStats,
@@ -400,6 +408,11 @@ impl DiffScratch {
 impl PatchState {
     #[doc(hidden)] pub fn has_sent_field_labels(&self) -> bool {
         self.field_labels.is_some()
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn has_sent(&self) -> bool {
+        !self.sent.is_empty()
     }
 
     /// Records fallback field labels already delivered to the bridge by `web_a11y_focus` so a
@@ -614,6 +627,7 @@ impl PatchState {
                 let normalized = SentItem::from_owned(item, raw_origins[idx], parent_base, scroll_base);
                 if let Some(entry) = self.sent.get_mut(key) {
                     entry.seen_epoch = epoch;
+                    entry.masked = false;
                     if entry.parent_key.as_ref() != parent_key {
                         entry.parent_key = if parent_key.is_empty() { Rc::clone(&empty) } else { Rc::from(parent_key) };
                     }
@@ -625,7 +639,7 @@ impl PatchState {
                     let pk = if parent_key.is_empty() { Rc::clone(&empty) } else { Rc::from(parent_key) };
                     self.sent.insert(
                         key.to_owned(),
-                        SentEntry { item: normalized, parent_key: pk, seen_epoch: epoch, dirty_epoch: epoch, drop_epoch: 0 },
+                        SentEntry { item: normalized, parent_key: pk, seen_epoch: epoch, dirty_epoch: epoch, drop_epoch: 0, masked: false },
                     );
                 }
             }
@@ -702,11 +716,17 @@ impl PatchState {
         self.orders.retain(|_, entry| entry.seen_epoch == epoch);
 
         let meta = self.update_root_meta(next_root_dir, next_root_lang, next_field_labels);
-        build_patch_value(removed, upserts, changed_orders, next_root_dir, next_root_lang, next_field_labels, meta)
+        let masked_changed = !self.masked_roots.is_empty();
+        if masked_changed {
+            self.masked_roots.clear();
+        }
+        let masked_out = masked_changed.then_some(self.masked_roots.as_slice());
+        build_patch_value(removed, upserts, changed_orders, next_root_dir, next_root_lang, next_field_labels, meta, masked_out)
     }
 }
 
 #[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
+#[allow(clippy::too_many_arguments)]
 fn build_patch_value(
     removed: Vec<String>,
     upserts: Vec<Value>,
@@ -715,6 +735,7 @@ fn build_patch_value(
     next_root_lang: Option<Option<&str>>,
     next_field_labels: Option<(&str, &str)>,
     (dir_changed, lang_changed, fl_changed): (bool, bool, bool),
+    masked_roots: Option<&[String]>,
 ) -> Option<Value> {
     if removed.is_empty()
         && upserts.is_empty()
@@ -722,6 +743,7 @@ fn build_patch_value(
         && !dir_changed
         && !lang_changed
         && !fl_changed
+        && masked_roots.is_none()
     {
         return None;
     }
@@ -744,6 +766,9 @@ fn build_patch_value(
     }
     if !changed_orders.is_empty() {
         patch.push(("o".into(), Value::Object(changed_orders)));
+    }
+    if let Some(masked) = masked_roots {
+        patch.push(("m".into(), Value::Array(masked.iter().map(|k| json!(k.as_str())).collect())));
     }
     Some(Value::Object(patch))
 }
