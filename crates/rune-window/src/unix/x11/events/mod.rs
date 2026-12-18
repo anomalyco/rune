@@ -246,12 +246,12 @@ impl X11EventProcessor {
                         emit(make_window_id(win), WindowEvent::Ime(Ime::Commit(text)));
                     }
                 }
-                XimDrainedEvent::ReplayedKey { window, keycode, pressed } => {
-                    if windows.contains_key(&window) && !self.composing_windows.contains(&window) {
-                        if let Some(ev) = self.build_xkb_key_event(keycode, pressed) {
-                            emit(make_window_id(window), ev);
-                        }
-                    }
+                XimDrainedEvent::ReplayedKey { window, keycode, pressed, state } => {
+                    dispatch_xim_replayed_key(
+                        &mut self.xkb, &mut self.pressed_keys, &self.composing_windows,
+                        self.active_window, windows.contains_key(&window), window, keycode,
+                        pressed, state, &mut emit,
+                    );
                 }
             }
         }
@@ -764,6 +764,21 @@ pub(crate) fn is_keymap_reload_event(event: &XrbEvent) -> bool {
         XrbEvent::XkbNewKeyboardNotify(_) | XrbEvent::XkbMapNotify(_) => true,
         XrbEvent::MappingNotify(ev) => is_keyboard_mapping_notify(ev),
         _ => false,
+    }
+}
+
+/// Emits a non-zero XIM-replayed key event using its own captured X11 modifier `state` (matching
+/// `on_key_event`) so late async replays (e.g. XTest chords under IBus after modifier release)
+/// retain their original modifiers and restore XKB state immediately afterward.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn dispatch_xim_replayed_key(
+    xkb: &mut xkb::KeyboardContext, pressed_keys: &mut HashSet<u32>,
+    composing_windows: &HashSet<u32>, active_window: Option<u32>, has_window: bool,
+    window: u32, keycode: u32, pressed: bool, state: u16,
+    emit: impl FnMut(WindowId, WindowEvent),
+) {
+    if has_window && keycode != 0 && !composing_windows.contains(&window) {
+        input::emit_xkb_key_event_with_state(xkb, pressed_keys, active_window, window, keycode, pressed, state, emit);
     }
 }
 

@@ -50,10 +50,6 @@ impl X11EventProcessor {
         }
     }
 
-    pub(super) fn build_xkb_key_event(&mut self, keycode: u32, pressed: bool) -> Option<WindowEvent> {
-        build_xkb_key_event_inner(&mut self.xkb, &mut self.pressed_keys, keycode, pressed)
-    }
-
     pub(super) fn on_xi_button(
         &mut self,
         ev: &xinput::ButtonPressEvent,
@@ -278,15 +274,15 @@ fn build_xkb_key_event_inner(
 /// `active_window == Some(window)`, otherwise `ModifiersState::empty()`). Restores `xkb`'s exact
 /// depressed/latched/locked masks and layout groups immediately after decoding.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn push_xkb_key_event_with_state(
+pub(super) fn emit_xkb_key_event_with_state(
     xkb: &mut KeyboardContext,
     pressed_keys: &mut HashSet<u32>,
     active_window: Option<u32>,
-    events_sink: &mut EventSink,
     window: u32,
     keycode: u32,
     pressed: bool,
     ev_state: u16,
+    mut emit: impl FnMut(crate::window::WindowId, WindowEvent),
 ) {
     let Some(st) = xkb.state_mut() else {
         return;
@@ -305,16 +301,31 @@ pub(super) fn push_xkb_key_event_with_state(
     let assumed_host_mods =
         if active_window == Some(window) { live_mods } else { ModifiersState::empty() };
     if event_mods != assumed_host_mods {
-        events_sink
-            .push_window_event(WindowEvent::ModifiersChanged(Modifiers::from(event_mods)), wid);
-        events_sink.push_window_event(win_ev, wid);
-        events_sink.push_window_event(
-            WindowEvent::ModifiersChanged(Modifiers::from(assumed_host_mods)),
-            wid,
-        );
+        emit(wid, WindowEvent::ModifiersChanged(Modifiers::from(event_mods)));
+        emit(wid, win_ev);
+        emit(wid, WindowEvent::ModifiersChanged(Modifiers::from(assumed_host_mods)));
     } else {
-        events_sink.push_window_event(win_ev, wid);
+        emit(wid, win_ev);
     }
+}
+
+/// Pushes the key event (and any bracketing `ModifiersChanged`) produced by
+/// [`emit_xkb_key_event_with_state`] into `events_sink`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn push_xkb_key_event_with_state(
+    xkb: &mut KeyboardContext,
+    pressed_keys: &mut HashSet<u32>,
+    active_window: Option<u32>,
+    events_sink: &mut EventSink,
+    window: u32,
+    keycode: u32,
+    pressed: bool,
+    ev_state: u16,
+) {
+    emit_xkb_key_event_with_state(
+        xkb, pressed_keys, active_window, window, keycode, pressed, ev_state,
+        |wid, ev| events_sink.push_window_event(ev, wid),
+    );
 }
 
 /// Emits `ModifiersChanged` for `active_window` matching `xkb`'s current state (or empty if `xkb`

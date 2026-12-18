@@ -47,7 +47,15 @@ pub(crate) enum ImeRequest {
 #[derive(Debug)]
 pub(crate) enum XimDrainedEvent {
     Commit(u32, String),
-    ReplayedKey { window: u32, keycode: u32, pressed: bool },
+    ReplayedKey { window: u32, keycode: u32, pressed: bool, state: u16 },
+}
+
+/// Extracts the low 16-bit X11/XKB `KeyPressEvent.state` mask from an Xlib `XKeyEvent.state`,
+/// discarding IM-private upper bits (such as IBus bits 24–25) while preserving modifiers (`0..=7`)
+/// and XKB layout group bits (`13..=14`).
+#[inline]
+pub(crate) fn x11_key_state_from_xlib(state: u32) -> u16 {
+    state as u16
 }
 
 /// Independently heap-owned atomic flags touched by Xlib IM destroy/instantiate callbacks.
@@ -729,11 +737,12 @@ impl XimManager {
                             }
                         }
                     }
-                } else {
+                } else if key.keycode != 0 {
                     out.push(XimDrainedEvent::ReplayedKey {
                         window: win,
                         keycode: key.keycode,
                         pressed: ty == ffi::KeyPress,
+                        state: x11_key_state_from_xlib(key.state),
                     });
                 }
             }
