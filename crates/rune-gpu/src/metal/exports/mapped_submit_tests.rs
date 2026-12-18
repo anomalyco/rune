@@ -213,13 +213,14 @@ fn record_while_mapped_mutate_unmap_then_submit_succeeds() {
     enc.map_buffer_on_submit(&dst, MapMode::Read, .., |r| assert!(r.is_ok()));
     enc.map_buffer_on_submit(&tex_rb, MapMode::Read, .., |r| assert!(r.is_ok()));
     let cb = enc.finish();
-    assert_eq!(cb.used_buffers.iter().filter(|b| *b == &src).count(), 1);
-    assert!(cb.used_buffers.contains(&vb));
-    assert!(cb.used_buffers.contains(&ib));
-    assert!(cb.used_buffers.contains(&ub));
-    assert!(cb.used_buffers.contains(&cu));
+    let tracked = |b: &exports::Buffer| cb.used_buffers.iter().any(|m| Arc::ptr_eq(m, &b.map_tracker));
+    assert_eq!(cb.used_buffers.iter().filter(|m| Arc::ptr_eq(m, &src.map_tracker)).count(), 1);
+    assert!(tracked(&vb));
+    assert!(tracked(&ib));
+    assert!(tracked(&ub));
+    assert!(tracked(&cu));
     if has_indirect {
-        assert!(cb.used_buffers.contains(&indirect));
+        assert!(tracked(&indirect));
     }
 
     queue.submit([cb]);

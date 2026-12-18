@@ -6,6 +6,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use rune_alloc::SmallBuf;
 use rune_core::sync::Mutex;
 
 use crate::lazy_init::Subresource;
@@ -224,7 +225,7 @@ pub(super) struct BoundGroup {
     pub(super) offsets: SmallU32,
     /// Resolved `Arc<BufferRaw>` entries for `group`'s buffers in stage order, valid while
     /// `buffers_cached` is `true` and `SWAPS` has not advanced.
-    buffers: Vec<Arc<BufferRaw>>,
+    buffers: SmallBuf<Arc<BufferRaw>, 8>,
     buffers_cached: bool,
 }
 
@@ -271,7 +272,7 @@ impl BoundGroup {
     }
 
     #[inline]
-    pub(super) fn resolved_buffers(&self) -> &[Arc<BufferRaw>] {
+    pub(super) fn resolved_buffers(&self) -> &SmallBuf<Arc<BufferRaw>, 8> {
         &self.buffers
     }
 }

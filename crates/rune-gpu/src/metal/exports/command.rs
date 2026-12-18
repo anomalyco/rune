@@ -10,6 +10,7 @@ use core::ops::{Range, RangeBounds};
 use core::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
+use rune_alloc::SmallBuf;
 use rune_objc::NSRange;
 use rune_objc::metal::{MTLEvent, MTLScissorRect, MTLViewport};
 
@@ -28,7 +29,7 @@ use super::super::pass::begin::{
     DirectColorAttachment, DirectDepthStencilAttachment, DirectRenderPassDesc,
 };
 use super::resources::{
-    BindGroup, BindGroupLayout, Buffer, BufferSlice, ComputePipeline, ExternalTexture,
+    BindGroup, BindGroupLayout, Buffer, BufferSlice, ComputePipeline, ExternalTexture, MetalMapState,
     PipelineCache, PipelineLayout, QuerySet, RenderPipeline, Sampler, ShaderModule, Texture,
     TextureView, resolve_bounds,
 };
@@ -167,7 +168,7 @@ pub(crate) type DeferredWorkFn = Box<dyn FnOnce() + Send + 'static>;
 
 pub struct CommandBuffer {
     pub(crate) raw: Option<MetalCommandBuffer>,
-    pub(crate) used_buffers: Vec<Buffer>,
+    pub(crate) used_buffers: Vec<Arc<MetalMapState>>,
     pub(crate) deferred_maps: Vec<(Buffer, MapMode, Range<u64>, DeferredMapFn)>,
     pub(crate) work_done: Vec<DeferredWorkFn>,
     scratch: Option<Arc<ExportsEncoderScratch>>,
@@ -227,23 +228,23 @@ impl Hash for CommandEncoder {
 
 const USED_BUFFER_DEDUP_TAIL: usize = 8;
 
-fn push_used_buffer(used_buffers: &Mutex<Vec<Buffer>>, buffer: &Buffer) {
+fn push_used_buffer(used_buffers: &Mutex<Vec<Arc<MetalMapState>>>, tracker: &Arc<MetalMapState>) {
     let mut used = used_buffers.lock().unwrap_or_else(|e| e.into_inner());
     let start = used.len().saturating_sub(USED_BUFFER_DEDUP_TAIL);
-    if !used[start..].contains(buffer) {
-        used.push(buffer.clone());
+    if !used[start..].iter().any(|m| Arc::ptr_eq(m, tracker)) {
+        used.push(Arc::clone(tracker));
     }
 }
 
-fn push_used_buffers(used_buffers: &Mutex<Vec<Buffer>>, buffers: &[Buffer]) {
-    if buffers.is_empty() {
+fn push_used_buffers<const N: usize>(used_buffers: &Mutex<Vec<Arc<MetalMapState>>>, trackers: &SmallBuf<Arc<MetalMapState>, N>) {
+    if trackers.is_empty() {
         return;
     }
     let mut used = used_buffers.lock().unwrap_or_else(|e| e.into_inner());
-    for buffer in buffers {
+    for tracker in trackers {
         let start = used.len().saturating_sub(USED_BUFFER_DEDUP_TAIL);
-        if !used[start..].contains(buffer) {
-            used.push(buffer.clone());
+        if !used[start..].iter().any(|m| Arc::ptr_eq(m, tracker)) {
+            used.push(Arc::clone(tracker));
         }
     }
 }
@@ -294,7 +295,7 @@ impl CommandEncoder {
     }
 
     fn track_buffer(&self, buffer: &Buffer) {
-        push_used_buffer(&self.scratch().used_buffers, buffer);
+        push_used_buffer(&self.scratch().used_buffers, &buffer.map_tracker);
     }
 
     /// Encodes an `MTLSharedEvent` acquire wait before subsequent passes on this encoder.
@@ -640,11 +641,11 @@ impl RenderPass<'_> {
 
     fn track_buffer(&self, buffer: &Buffer) {
         if let (Some(_), Some(scratch)) = (&self.raw, &self.scratch) {
-            push_used_buffer(&scratch.used_buffers, buffer);
+            push_used_buffer(&scratch.used_buffers, &buffer.map_tracker);
         }
     }
 
-    fn track_buffers(&self, buffers: &[Buffer]) {
+    fn track_buffers<const N: usize>(&self, buffers: &SmallBuf<Arc<MetalMapState>, N>) {
         if let (Some(_), Some(scratch)) = (&self.raw, &self.scratch) {
             push_used_buffers(&scratch.used_buffers, buffers);
         }
@@ -656,12 +657,9 @@ impl RenderPass<'_> {
         }
     }
     pub fn set_bind_group<'b>(&mut self, index: u32, bind_group: impl Into<Option<&'b BindGroup>>, offsets: &[DynamicOffset]) {
-        let bg = bind_group.into();
-        if let Some(b) = bg {
-            self.track_buffers(&b.buffers);
-        }
+        let group = bind_group.into().and_then(|b| b.raw.as_ref());
+        if let Some(g) = group { self.track_buffers(&g.bound_buffers); }
         if let Some(p) = &mut self.raw {
-            let group = bg.and_then(|b| b.raw.as_ref()).map(|g| &g.raw);
             p.set_bind_group_raw(index, group, offsets);
         }
     }
@@ -754,11 +752,11 @@ impl ComputePass<'_> {
 
     fn track_buffer(&self, buffer: &Buffer) {
         if let (Some(_), Some(scratch)) = (&self.raw, &self.scratch) {
-            push_used_buffer(&scratch.used_buffers, buffer);
+            push_used_buffer(&scratch.used_buffers, &buffer.map_tracker);
         }
     }
 
-    fn track_buffers(&self, buffers: &[Buffer]) {
+    fn track_buffers<const N: usize>(&self, buffers: &SmallBuf<Arc<MetalMapState>, N>) {
         if let (Some(_), Some(scratch)) = (&self.raw, &self.scratch) {
             push_used_buffers(&scratch.used_buffers, buffers);
         }
@@ -770,12 +768,9 @@ impl ComputePass<'_> {
         }
     }
     pub fn set_bind_group<'b>(&mut self, index: u32, bind_group: impl Into<Option<&'b BindGroup>>, offsets: &[DynamicOffset]) {
-        let bg = bind_group.into();
-        if let Some(b) = bg {
-            self.track_buffers(&b.buffers);
-        }
+        let group = bind_group.into().and_then(|b| b.raw.as_ref());
+        if let Some(g) = group { self.track_buffers(&g.bound_buffers); }
         if let Some(p) = &mut self.raw {
-            let group = bg.and_then(|b| b.raw.as_ref()).map(|g| &g.raw);
             p.set_bind_group_direct(index, group, offsets);
         }
     }

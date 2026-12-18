@@ -7,6 +7,7 @@
 //! adding the layout's base.
 
 use std::sync::Arc;
+use rune_alloc::{SmallBuf, SmallVec};
 use super::submit::TextureUses;
 
 use rune_objc::metal::{MTLSamplerState, MTLTexture};
@@ -16,6 +17,7 @@ use super::shader::{
 };
 
 use crate::lazy_init::SubresourceRange;
+use super::exports::resources::MetalMapState;
 use super::resource::{Live, TextureRaw, ViewRaw};
 use super::store::Store;
 use super::{Obj, Shared, send_sync};
@@ -87,10 +89,6 @@ impl LayoutRaw {
     }
 }
 
-pub(crate) struct BindGroup {
-    pub(super) raw: Arc<GroupRaw>,
-}
-
 impl GroupRaw {
     pub(super) fn new_for_device(device_id: usize, live: Live) -> Self {
         Self {
@@ -112,16 +110,19 @@ pub(crate) struct GroupRaw {
     pub(super) stages: [StageBinds; 3],
     /// Storage buffers' bound lengths by `(binding, array_index, byte_size)`, which the sizes
     /// buffer reports (`array_index == 0` for non-array storage buffers).
-    pub(super) sizes: Vec<(u32, u32, u32)>,
+    pub(super) sizes: SmallVec<(u32, u32, u32), 4>,
     /// Samplers referenced via `gpuResourceID()` inside Tier 2 argument buffers (not `MTLResource`,
     /// so not passed to `useResource:`, but retained until GPU execution completes).
     #[allow(dead_code, reason = "held to keep samplers referenced via gpuResourceID alive")]
     pub(super) retained_samplers: Vec<Obj<MTLSamplerState>>,
     /// In-flight usage counters of shared textures bound by this group.
-    pub(super) texture_uses: Vec<Arc<TextureUses>>,
+    pub(super) texture_uses: SmallBuf<Arc<TextureUses>, 2>,
     /// Lazy-initialized texture views (Private render targets and uninitialized Shared textures)
     /// bound by this group.
-    pub(super) lazy_views: Vec<(Arc<TextureRaw>, SubresourceRange)>,
+    pub(super) lazy_views: SmallBuf<(Arc<TextureRaw>, SubresourceRange), 2>,
+    /// Device-independent buffer map trackers referenced by this group, for mapped-buffer
+    /// submission checks (never `Buffer`, which would close a `Keep -> GroupRaw -> MetalBuffer -> Shared` cycle).
+    pub(crate) bound_buffers: SmallBuf<Arc<MetalMapState>, 4>,
     /// Owners of the textures it binds that this backend didn't make.
     #[allow(dead_code, reason = "held, never read")]
     owners: Vec<super::Owner>,
@@ -131,9 +132,9 @@ pub(crate) struct GroupRaw {
 
 #[derive(Debug, Default)]
 pub(super) struct StageBinds {
-    pub(super) buffers: Vec<BufferBind>,
-    pub(super) textures: Vec<(u8, Obj<MTLTexture>)>,
-    pub(super) samplers: Vec<(u8, Obj<MTLSamplerState>)>,
+    pub(super) buffers: SmallBuf<BufferBind, 4>,
+    pub(super) textures: SmallBuf<(u8, Obj<MTLTexture>), 4>,
+    pub(super) samplers: SmallBuf<(u8, Obj<MTLSamplerState>), 2>,
 }
 
 #[derive(Debug)]
@@ -147,7 +148,7 @@ pub(super) struct BufferBind {
 }
 
 send_sync!(GroupRaw);
-super::shader::debug_stub!(BindGroupLayout, PipelineLayout, LayoutRaw, BindGroup, GroupRaw);
+super::shader::debug_stub!(BindGroupLayout, PipelineLayout, LayoutRaw, GroupRaw);
 
 /// The bind target an entry takes in a stage, advancing `counts` with overflow checks.
 pub(super) fn try_target(entry: &crate::types::BindGroupLayoutEntry, counts: &mut Counts) -> Result<BindTarget, String> {
