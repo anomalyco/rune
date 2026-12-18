@@ -40,8 +40,9 @@ impl RuntimeCore {
         self.host.in_window_popup_menus || !crate::runtime::host_hooks::popup_menu_supported()
     }
 
-    /// Whether `(tx, ty)` lands directly inside any painted glyph box of model byte range
-    /// `(ra, rb)` in `e` (never in blank space beside or below a field's text).
+    /// Whether `(tx, ty)` lands directly inside any painted glyph box of model byte range `(ra, rb)`
+    /// in `e` using unclamped local coordinates (never in blank space or vertical padding above,
+    /// beside, or below a field's text). Caret placement keeps its own clamping separately.
     fn field_range_hit(
         e: &crate::edit::TextEdit,
         l: TextFlow<'_>,
@@ -49,7 +50,6 @@ impl RuntimeCore {
         tx: f32,
         ty: f32,
         s: f32,
-        single: bool,
     ) -> bool {
         if ra >= rb || e.text.is_empty() {
             return false;
@@ -58,17 +58,38 @@ impl RuntimeCore {
         if da >= db {
             return false;
         }
-        let px = tx * s;
-        let max_y = (l.height() - 1e-3).max(0.0);
-        let py = if single || tx < 0.0 { (ty * s).clamp(0.0, max_y) } else { (ty * s).max(0.0) };
+        let (px, py) = (tx * s, ty * s);
         l.range_boxes(da, db, true)
             .into_iter()
             .any(|(bb, _)| px >= bb.x0 && px <= bb.x1 && py >= bb.y0 && py <= bb.y1)
     }
 
+    /// Whether a resolved custom-geometry or shaped-layout point lands directly inside any painted
+    /// glyph box of model byte range `(ra, rb)` in `e`.
+    fn resolved_range_hit(
+        e: &crate::edit::TextEdit,
+        geom_lines: Option<(&[crate::el::TextGeometryLine], f32, f32)>,
+        layout_pt: Option<(TextFlow<'_>, [f32; 2])>,
+        (ra, rb): (usize, usize),
+        s: f32,
+    ) -> bool {
+        if ra >= rb || e.text.is_empty() {
+            return false;
+        }
+        if let Some((lines, gx, gy)) = geom_lines {
+            return crate::runtime::selection::field_lines::geometry_glyph_offset(e, lines, gx, gy)
+                .is_some_and(|glyph| glyph >= ra && glyph < rb);
+        }
+        let Some((l, [tx, ty])) = layout_pt else {
+            return false;
+        };
+        Self::field_range_hit(e, l, (ra, rb), tx, ty, s)
+    }
+
     /// Whether window point `(x, y)` lands directly inside any painted glyph box of model byte
-    /// range `(ra, rb)` in editable field node `i` (using custom `TextGeometryLine`s when present
-    /// and mapped, otherwise its shaped `TextLayout`).
+    /// range `range` in editable field node `i`, matching `resolve_input_hit`'s fallback from
+    /// custom `TextGeometryLine`s to the shaped `TextLayout` when geometry is empty or yields no
+    /// hit (for example non-finite line rects).
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub(super) fn field_point_in_range(
         &self,
@@ -76,35 +97,29 @@ impl RuntimeCore {
         e: &crate::edit::TextEdit,
         x: f32,
         y: f32,
-        (ra, rb): (usize, usize),
-        single: bool,
+        range: (usize, usize),
     ) -> bool {
-        if ra >= rb || e.text.is_empty() {
-            return false;
-        }
         let Some(n) = self.tree.nodes.get(i) else {
             return false;
         };
-        if let Some((lines, [gx, gy])) = n
+        let geom_lines = n
             .input
             .as_deref()
             .and_then(|inp| inp.geometry.as_deref())
+            .filter(|lines| !lines.is_empty())
             .zip(self.input_geometry_point(i, x, y))
-        {
-            return crate::runtime::selection::field_lines::geometry_glyph_offset(e, lines, gx, gy)
-                .is_some_and(|glyph| glyph >= ra && glyph < rb);
-        }
-        let Some(layout) = n.text_layout() else {
-            return false;
-        };
-        let Some([tx, ty]) = self.input_text_point(i, x, y) else {
-            return false;
-        };
-        Self::field_range_hit(e, layout.view(), (ra, rb), tx, ty, self.env.scale, single)
+            .and_then(|(lines, [gx, gy])| {
+                super::input_click::hit_input_geometry(e, lines, gx, gy).map(|_| (lines, gx, gy))
+            });
+        let layout_pt = n
+            .text_layout()
+            .map(TextLayout::view)
+            .zip(self.input_text_point(i, x, y));
+        Self::resolved_range_hit(e, geom_lines, layout_pt, range, self.env.scale)
     }
 
     /// Word byte range when `(tx, ty)` lands directly on a non-whitespace word box in `e` (not
-    /// in the blank space beside or below a field's text).
+    /// in the blank space or vertical padding around a field's text).
     fn field_word_hit(
         e: &crate::edit::TextEdit,
         l: TextFlow<'_>,
@@ -112,7 +127,6 @@ impl RuntimeCore {
         tx: f32,
         ty: f32,
         s: f32,
-        single: bool,
     ) -> Option<(usize, usize)> {
         if e.is_secure() || e.text.is_empty() {
             return None;
@@ -121,7 +135,7 @@ impl RuntimeCore {
         if wa >= wb || e.text[wa..wb].trim().is_empty() {
             return None;
         }
-        Self::field_range_hit(e, l, (wa, wb), tx, ty, s, single).then_some((wa, wb))
+        Self::field_range_hit(e, l, (wa, wb), tx, ty, s).then_some((wa, wb))
     }
 
     #[doc(hidden)] pub fn build_field_menu_impl(
@@ -274,17 +288,9 @@ impl RuntimeCore {
                 }).flatten()
             });
             let point_in_range = |e: &crate::edit::TextEdit, ra: usize, rb: usize| -> bool {
-                if ra >= rb {
-                    return false;
-                }
-                if let Some((_, lines, gx, gy)) = geom_hit {
-                    crate::runtime::selection::field_lines::geometry_glyph_offset(e, lines, gx, gy)
-                        .is_some_and(|glyph| glyph >= ra && glyph < rb)
-                } else if let Some((l, [tx, ty])) = layout.as_ref().map(TextLayout::view).zip(point) {
-                    Self::field_range_hit(e, l, (ra, rb), tx, ty, s, single)
-                } else {
-                    false
-                }
+                let geom_lines = geom_hit.map(|(_, lines, gx, gy)| (lines, gx, gy));
+                let layout_pt = layout.as_ref().map(TextLayout::view).zip(point);
+                Self::resolved_range_hit(e, geom_lines, layout_pt, (ra, rb), s)
             };
             if let Some(h) = resolved_hit {
                 let caret = h.caret;
@@ -322,7 +328,7 @@ impl RuntimeCore {
                                     if let Some((_, lines, gx, gy)) = geom_hit {
                                         super::input_click::geometry_word_hit(&e, lines, h, gx, gy)
                                     } else if let Some((l, [tx, ty])) = layout.as_ref().map(TextLayout::view).zip(point) {
-                                        Self::field_word_hit(&e, l, h, tx, ty, s, single)
+                                        Self::field_word_hit(&e, l, h, tx, ty, s)
                                     } else {
                                         None
                                     }

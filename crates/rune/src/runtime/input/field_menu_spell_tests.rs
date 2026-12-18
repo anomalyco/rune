@@ -321,3 +321,154 @@ fn desktop_right_click_blank_space_does_not_select_misspelled_word() {
     rt.resolve_popup(None)
         .expect("dismiss misspelled-word menu");
 }
+
+#[test]
+fn single_line_vertical_padding_and_empty_geometry_fall_back_consistently() {
+    let _guard = crate::spell::with_test_misspelled(fake_checker);
+
+    struct PadState {
+        single: TextEdit,
+        empty_geom: TextEdit,
+    }
+
+    fn pad_view(s: &PadState, _: &mut Cx<PadState>) -> El {
+        col()
+            .size(400.0, 200.0)
+            .child(
+                text_input(&s.single, style())
+                    .key("single")
+                    .label("Single")
+                    .single_line()
+                    .w(360.0)
+                    .h(80.0)
+                    .spellcheck(true)
+                    .on_edit(|s: &mut PadState| &mut s.single),
+            )
+            .child(
+                text_input(&s.empty_geom, style())
+                    .key("empty-geom")
+                    .label("EmptyGeom")
+                    .single_line()
+                    .text_geometry(Vec::<crate::TextGeometryLine>::new())
+                    .w(360.0)
+                    .h(40.0)
+                    .spellcheck(true)
+                    .on_edit(|s: &mut PadState| &mut s.empty_geom),
+            )
+    }
+
+    let mut single = TextEdit::new("hello wrnog");
+    single.focused = true;
+    single.set_caret(0);
+    let mut rt = Runtime::new(
+        PadState {
+            single,
+            empty_geom: TextEdit::new("hello wrnog"),
+        },
+        pad_view,
+        (400.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let probe = |rt: &Runtime<PadState>, key: &str| {
+        let c = rt.core();
+        let i = c
+            .tree
+            .nodes
+            .iter()
+            .position(|n| n.key.as_deref() == Some(key))
+            .unwrap();
+        let n = &c.tree.nodes[i];
+        let (spec, flow, s) = (
+            n.text().unwrap(),
+            n.text_layout().unwrap().view(),
+            c.env.scale,
+        );
+        let rect = c.drawn_box(i);
+        let [ox, oy] =
+            crate::runtime::text_origin(c.tree.tables.node_inset(n), spec, flow, rect, s, 1.0);
+        let bb = flow.caret(7, crate::text::Affinity::Downstream, 1.5 * s);
+        (
+            ox + bb.x0 / s + 1.0,
+            oy + ((bb.y0 + bb.y1) * 0.5) / s,
+            oy + bb.y1 / s,
+            rect,
+        )
+    };
+
+    // 1. Single-line field: clicking in vertical padding below "wrnog" must neither select it
+    //    nor claim "app_field" (caret placement still lands on the line).
+    let (sx, sy, s_bottom, s_rect) = probe(&rt, "single");
+    let pad_y = s_rect[1] + s_rect[3] - 4.0;
+    assert!(
+        pad_y > s_bottom + 4.0,
+        "test point pad_y={pad_y} must sit strictly below line bottom {s_bottom}"
+    );
+    rt.pointer_move(sx, pad_y);
+    rt.secondary_down(sx, pad_y);
+    assert_eq!(
+        rt.core().secondary_claim_web(),
+        "field",
+        "vertical padding below single-line misspelled word must not claim app_field"
+    );
+    rt.secondary_up(sx, pad_y);
+    rt.frame(1.0 / 60.0);
+    let r = rt.state.single.range();
+    assert_eq!(
+        r.0, r.1,
+        "vertical padding right-click must leave a collapsed caret, got {r:?}"
+    );
+    assert!(
+        rt.popup_menu()
+            .expect("single-line menu opens in vertical padding")
+            .find("learn-spelling")
+            .is_none(),
+        "vertical padding right-click must not offer Learn Spelling"
+    );
+    rt.resolve_popup(None).expect("dismiss padding menu");
+
+    // 2. Single-line field: direct right-click on "wrnog"'s glyphs still selects it and claims "app_field".
+    rt.pointer_move(sx, sy);
+    rt.secondary_down(sx, sy);
+    assert_eq!(rt.core().secondary_claim_web(), "app_field");
+    rt.secondary_up(sx, sy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.single.range(), (6, 11));
+    assert!(
+        rt.popup_menu()
+            .expect("single-line menu opens on word")
+            .find("learn-spelling")
+            .is_some()
+    );
+    rt.resolve_popup(None).expect("dismiss word menu");
+
+    // 3. Empty custom text_geometry falls back to shaped layout identically on web and desktop.
+    rt.update(|_, tx| tx.focus("empty-geom", false));
+    rt.frame(1.0 / 60.0);
+    let (ex, ey, _, e_rect) = probe(&rt, "empty-geom");
+    rt.pointer_move(ex, ey);
+    rt.secondary_down(ex, ey);
+    assert_eq!(
+        rt.core().secondary_claim_web(),
+        "app_field",
+        "empty text_geometry must fall back to shaped layout for web secondary claim"
+    );
+    rt.secondary_up(ex, ey);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.empty_geom.range(), (6, 11));
+    rt.resolve_popup(None).expect("dismiss empty-geom menu");
+
+    rt.state.empty_geom.set_caret(0);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    let e_right = e_rect[0] + e_rect[2] - 12.0;
+    rt.pointer_move(e_right, ey);
+    rt.secondary_down(e_right, ey);
+    assert_eq!(rt.core().secondary_claim_web(), "field");
+    rt.secondary_up(e_right, ey);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.empty_geom.range(), (11, 11));
+    rt.resolve_popup(None)
+        .expect("dismiss empty-geom blank menu");
+}
