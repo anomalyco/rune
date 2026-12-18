@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use super::*;
 
 fn icon(side: u32, tag: usize) -> Pixels {
