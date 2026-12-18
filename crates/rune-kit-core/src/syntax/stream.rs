@@ -17,6 +17,7 @@ use std::rc::Rc;
 
 use rune_highlights::{Lang, LineBytePos, LineEnding, LineStatus, SessionConfig, SessionEdit, Token};
 
+use super::theme::paint_mask;
 use super::{Highlight, MAX_TOKENS, Paint, SyntaxSession, SyntaxTheme, kind};
 
 pub(super) const MAX_STREAMS: usize = 4;
@@ -257,6 +258,10 @@ pub(super) struct CachedStream {
     settled_tail: [u8; SETTLED_SENTINEL_LEN],
     /// How many entries of `highlights` belong to settled lines.
     settled: usize,
+    /// Bitmask of [`Paint::Kind`] bits present in `highlights[..settled]`.
+    settled_syntax_mask: u32,
+    /// Bitmask of [`Paint::Kind`] bits present in all of `highlights` (settled and tail).
+    syntax_mask: u32,
     /// Whether `highlights[..settled]` already hit `MAX_TOKENS` and broke.
     capped: bool,
     /// Cached `Rc<[Highlight]>` for the current `highlights`, reused when nothing changed.
@@ -292,6 +297,8 @@ impl CachedStream {
             settled_head: [0; SETTLED_SENTINEL_LEN],
             settled_tail: [0; SETTLED_SENTINEL_LEN],
             settled: 0,
+            settled_syntax_mask: 0,
+            syntax_mask: 0,
             capped: false,
             rc: None,
             themed: None,
@@ -314,6 +321,8 @@ impl CachedStream {
         self.settled_head = [0; SETTLED_SENTINEL_LEN];
         self.settled_tail = [0; SETTLED_SENTINEL_LEN];
         self.settled = 0;
+        self.settled_syntax_mask = 0;
+        self.syntax_mask = 0;
         self.capped = false;
         if let Some(t) = &mut self.themed {
             t.buf.clear();
@@ -409,6 +418,7 @@ impl CachedStream {
         match self.session.apply_edit(edit) {
             Ok(report) if !report.next_pending_line.is_some_and(|n| n < self.settled_lines) => {
                 self.highlights.truncate(self.settled);
+                self.syntax_mask = self.settled_syntax_mask;
                 if let Some(t) = &mut self.themed {
                     t.buf.truncate(self.settled);
                 }
@@ -482,6 +492,7 @@ impl CachedStream {
         self.settled_lines = line;
         self.settled_bytes = off;
         self.settled = self.highlights.len();
+        self.settled_syntax_mask = self.syntax_mask;
         while !self.capped && off < code.len() && line < lc {
             let line_len = self.session.line_text(line).map_or(0, str::len);
             let end_len = self.session.line_ending(line).map_or(0, LineEnding::len_bytes);
@@ -512,6 +523,7 @@ impl CachedStream {
                 break;
             }
             self.highlights.push((r.start + offset..r.end + offset, *paint));
+            self.syntax_mask |= paint_mask(*paint);
         }
         let used = self.line_scratch.len();
         let cap = self.line_scratch.capacity();
@@ -570,7 +582,10 @@ impl CachedStream {
         spans.clone()
     }
 
-    fn color_spans(&mut self, theme: &SyntaxTheme, offset: usize) -> Rc<[rune::ColorSpan]> {
+    fn color_spans(&mut self, theme: &SyntaxTheme, offset: usize) -> Option<Rc<[rune::ColorSpan]>> {
+        if (theme.weight_mask() & self.syntax_mask) != 0 {
+            return None;
+        }
         let slot = match &mut self.themed {
             Some(t) if t.theme == *theme && t.offset == offset && matches!(t.buf, StreamSpanBuf::Color { .. }) => t,
             slot => slot.insert(ThemedStreamSpans {
@@ -590,7 +605,7 @@ impl CachedStream {
         if cap > LINE_SCRATCH_SHRINK_THRESHOLD && used.saturating_mul(4) < cap {
             spans.shrink_to(used.saturating_mul(2).max(LINE_SCRATCH_SHRINK_THRESHOLD));
         }
-        rc.get_or_insert_with(|| Rc::from(spans.as_slice())).clone()
+        Some(rc.get_or_insert_with(|| Rc::from(spans.as_slice())).clone())
     }
 
     #[cfg(test)]

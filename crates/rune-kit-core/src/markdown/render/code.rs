@@ -150,10 +150,11 @@ impl Renderer<'_> {
         let needs_tab_pad = code.contains('\t') && !matches!(s.code_block.family, Family::Mono | Family::SystemMono);
         let body = if shell.is_some() {
             tabbed(code, rune::text::CertifiedSpans::new(), highlights, s.code_block)
-        } else if !needs_tab_pad && !s.syntax.has_weights() {
-            match self.color_syntax_spans(code, source) {
-                Some(cspans) if !cspans.is_empty() => rich(code, Vec::new()).color_spans_shared(cspans),
-                _ => rich(code, Vec::new()),
+        } else if !needs_tab_pad && let Some(cspans) = self.color_syntax_spans(code, source) {
+            if cspans.is_empty() {
+                rich(code, Vec::new())
+            } else {
+                rich(code, Vec::new()).color_spans_shared(cspans)
             }
             .text_highlights(highlights)
         } else if !needs_tab_pad && let Some(shared) = self.shared_syntax_spans(code, source) {
@@ -218,17 +219,14 @@ impl Renderer<'_> {
         frame.px(s.code_block_pad[0]).py(s.code_block_pad[1]).child(self.select(body.w_full()))
     }
 
-    /// Compact 24-byte paint-only [`ColorSpan`](rune::ColorSpan)s for `code` whenever
-    /// `!self.s.syntax.has_weights()`, avoiding 92-byte [`Span`] allocation while reusing the
-    /// streaming lexer's settled frontier on open fences.
+    /// Compact 24-byte paint-only [`ColorSpan`](rune::ColorSpan)s for `code` when none of its
+    /// highlighted tokens configure a font weight in `self.s.syntax`, avoiding 92-byte [`Span`]
+    /// allocation while reusing the streaming lexer's settled frontier on open fences.
     pub(in crate::markdown) fn color_syntax_spans(
         &self,
         code: &str,
         source: Option<&Source>,
     ) -> Option<std::rc::Rc<[rune::ColorSpan]>> {
-        if self.s.syntax.has_weights() {
-            return None;
-        }
         let src = source.filter(|_| self.s.highlight)?;
         let lang = src.lang.as_deref();
         #[cfg(feature = "syntax")]

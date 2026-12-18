@@ -409,18 +409,19 @@ impl Lexers {
     /// Converts a live, still-growing code prefix into compact 24-byte `Rc<[rune::ColorSpan]>`,
     /// reusing settled colour spans up to the session's stable frontier without reconverting
     /// already-settled lines or inserting superseded prefixes into [`crate::syntax::CACHE`].
+    /// Returns `None` when any highlighted token configures a font weight in `theme`.
     pub(in crate::syntax) fn color_spans_streaming(
         &mut self,
         lang: Lang,
         code: &str,
         theme: &SyntaxTheme,
         offset: usize,
-    ) -> Rc<[rune::ColorSpan]> {
+    ) -> Option<Rc<[rune::ColorSpan]>> {
         if let Some(out) = self.with_multiline_stream(lang, code, |s| s.color_spans(theme, offset)) {
             return out;
         }
         let hl = self.highlights_streaming_rc(lang, code);
-        theme.color_spans(&hl, offset).into()
+        theme.color_spans_shared(&hl, offset)
     }
 
     pub(in crate::syntax) fn trim_unused(&mut self) {
