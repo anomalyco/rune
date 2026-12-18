@@ -29,7 +29,7 @@ use bindings::{
     Reachability, collect_reachability, collect_stmt_local_names, topo_sorted_reachable_helpers,
 };
 use helpers::*;
-use io::{hlsl_param_io, hlsl_return_io};
+use io::{SpecialConstantsNames, hlsl_param_io, hlsl_return_io};
 use ptr::{PtrTarget, collect_io_struct_kinds};
 use super::{WgslError, WgslStage};
 
@@ -87,6 +87,7 @@ pub(super) struct HlslWriter<'a> {
     pub(super) buffer_structs: HashSet<String>,
     /// Storage buffer globals lowered to DX12 raw `ByteAddressBuffer` / `RWByteAddressBuffer`.
     pub(super) raw_storage: HashMap<String, Type>,
+    pub(super) special_constants: Option<SpecialConstantsNames>,
     pub(super) global_array_elems: HashMap<String, String>,
     pub(super) locals: HashMap<String, String>,
     pub(super) local_array_elems: HashMap<String, String>,
@@ -141,6 +142,7 @@ impl<'a> HlslWriter<'a> {
             io_struct_kinds,
             buffer_structs,
             raw_storage,
+            special_constants: None,
             global_array_elems: HashMap::new(),
             locals: HashMap::new(),
             local_array_elems: HashMap::new(),

@@ -7,10 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use super::helpers::{entry_stage, format_hlsl_f32, hlsl_ident, hlsl_scalar, hlsl_type_from_resolved};
-use super::io::{
-    SPECIAL_CONSTANTS_CBUFFER, SPECIAL_FIRST_INSTANCE, SPECIAL_FIRST_VERTEX, SPECIAL_OTHER,
-    needs_vertex_special_constants,
-};
+use super::io::{SpecialConstantsNames, needs_vertex_special_constants};
 use super::matrix::{emit_cbuffer_global, topo_sorted_consts};
 use super::ptr::{OccupiedRegisters, RegisterClass, global_register_class};
 use super::texture::hlsl_storage_tex_elem;
@@ -513,11 +510,14 @@ impl<'a> HlslWriter<'a> {
             }
             self.check_cbv_conflict(globals, sc, "special_constants_register")?;
             emitted_cbv.insert(sc);
+            let names = SpecialConstantsNames::allocate(self.module);
             writeln!(
                 self.out,
-                "cbuffer {SPECIAL_CONSTANTS_CBUFFER} : register(b{reg}, space{sp}) {{ uint {SPECIAL_FIRST_VERTEX}; uint {SPECIAL_FIRST_INSTANCE}; uint {SPECIAL_OTHER}; }};"
+                "cbuffer {} : register(b{reg}, space{sp}) {{ uint {}; uint {}; uint {}; }};",
+                names.cbuffer, names.first_vertex, names.first_instance, names.other
             )
             .ok();
+            self.special_constants = Some(names);
             emitted_any = true;
         }
 

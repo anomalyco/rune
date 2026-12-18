@@ -108,12 +108,19 @@ fn vs_plain(@location(0) pos: vec4<f32>) -> @builtin(position) vec4<f32> {
     };
     let out = compile_to_hlsl(src, &opts).expect("struct/alias/escaped HLSL");
     assert!(
-        out.source.contains("    input._r_sample += _rune_first_vertex;\n"),
+        out.source.contains(
+            "cbuffer _RuneSpecialConstants : register(b0, space0) { uint _rune_first_vertex_1; uint _rune_first_instance; uint _rune_special_other; };"
+        ),
         "HLSL:\n{}",
         out.source
     );
     assert!(
-        out.source.contains("    _r__rune_first_vertex += _rune_first_instance;\n"),
+        out.source.contains("    input._r_sample += _rune_first_vertex_1;\n"),
+        "HLSL:\n{}",
+        out.source
+    );
+    assert!(
+        out.source.contains("    _rune_first_vertex += _rune_first_instance;\n"),
         "HLSL:\n{}",
         out.source
     );
@@ -221,4 +228,79 @@ fn fs_unmapped() -> @location(0) vec4<f32> {
     let ok = compile_to_hlsl(src, &pruned_ok).expect("pruned uniform must not collide");
     assert!(ok.source.contains("cbuffer _RuneSpecialConstants : register(b2, space1)"));
     assert_no_duplicate_registers(&ok.source);
+}
+
+#[test]
+fn special_constants_avoids_escaped_field_and_entry_point_collisions() {
+    let fields_src = r#"
+struct Dual {
+    @builtin(vertex_index) _rune_first_vertex: u32,
+    @location(0) _r__rune_first_vertex: f32,
+    @location(1) _rune_first_vertex_1: f32,
+    @location(2) _rune_first_instance: f32,
+    @location(3) _r__rune_first_instance: f32,
+}
+
+@vertex
+fn vs(inp: Dual, @builtin(instance_index) inst: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(
+        f32(inp._rune_first_vertex) + inp._r__rune_first_vertex,
+        inp._rune_first_vertex_1,
+        inp._rune_first_instance + inp._r__rune_first_instance,
+        f32(inst),
+    );
+}
+"#;
+    let opts = HlslOptions { special_constants_register: Some((0, 0)), ..Default::default() };
+    let fields_out = compile_to_hlsl(fields_src, &opts).expect("dual field HLSL");
+    assert_eq!(fields_out.source.matches("uint _rune_first_vertex : SV_VertexID;").count(), 1);
+    assert_eq!(fields_out.source.matches("float _r__rune_first_vertex : LOC0;").count(), 1);
+    assert_eq!(fields_out.source.matches("float _rune_first_instance : LOC2;").count(), 1);
+    assert_eq!(fields_out.source.matches("float _r__rune_first_instance : LOC3;").count(), 1);
+    assert!(
+        fields_out.source.contains(
+            "cbuffer _RuneSpecialConstants : register(b0, space0) { uint _rune_first_vertex_2; uint _rune_first_instance_1; uint _rune_special_other; };"
+        ),
+        "HLSL:\n{}",
+        fields_out.source
+    );
+    assert!(
+        fields_out.source.contains("    inp._rune_first_vertex += _rune_first_vertex_2;\n"),
+        "HLSL:\n{}",
+        fields_out.source
+    );
+    assert!(
+        fields_out.source.contains("    inst += _rune_first_instance_1;\n"),
+        "HLSL:\n{}",
+        fields_out.source
+    );
+    assert!(!fields_out.source.contains("inp._r__rune_first_vertex +="));
+    assert_no_duplicate_registers(&fields_out.source);
+    verify_hlsl_with_fxc("special_constants_dual_fields", &fields_out.source, &fields_out.entry_points);
+
+    let ep_src = r#"
+@vertex
+fn _RuneSpecialConstants(@builtin(vertex_index) id: u32) -> @builtin(position) vec4<f32> {
+    let _rune_special_other = 1u;
+    return vec4<f32>(f32(id + _rune_special_other), 0.0, 0.0, 1.0);
+}
+
+@vertex
+fn _rune_first_vertex(@builtin(vertex_index) id: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(f32(id), 0.0, 0.0, 1.0);
+}
+"#;
+    let ep_out = compile_to_hlsl(ep_src, &opts).expect("entry-point collision HLSL");
+    assert!(ep_out.source.contains("float4 _RuneSpecialConstants(uint id : SV_VertexID)"));
+    assert!(ep_out.source.contains("float4 _rune_first_vertex(uint id : SV_VertexID)"));
+    assert!(
+        ep_out.source.contains(
+            "cbuffer _RuneSpecialConstants_1 : register(b0, space0) { uint _rune_first_vertex_1; uint _rune_first_instance; uint _rune_special_other_1; };"
+        ),
+        "HLSL:\n{}",
+        ep_out.source
+    );
+    assert_eq!(ep_out.source.matches("    id += _rune_first_vertex_1;\n").count(), 2);
+    assert_no_duplicate_registers(&ep_out.source);
+    verify_hlsl_with_fxc("special_constants_ep_collision", &ep_out.source, &ep_out.entry_points);
 }

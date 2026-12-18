@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use crate::WgslStage;
@@ -11,19 +12,96 @@ use crate::check::{
     InterpolationType, Type, ValidatedModule, is_integer_io_type,
 };
 
+use super::bindings::collect_stmt_local_names;
 use super::helpers::{entry_stage, hlsl_ident};
 use super::ptr::resolve_io_struct_name;
 use super::{HlslWriter, IoKind};
 
-pub(super) const SPECIAL_CONSTANTS_CBUFFER: &str = "_RuneSpecialConstants";
-pub(super) const SPECIAL_FIRST_VERTEX: &str = "_rune_first_vertex";
-pub(super) const SPECIAL_FIRST_INSTANCE: &str = "_rune_first_instance";
-pub(super) const SPECIAL_OTHER: &str = "_rune_special_other";
+const SPECIAL_CONSTANTS_CBUFFER: &str = "_RuneSpecialConstants";
+const SPECIAL_FIRST_VERTEX: &str = "_rune_first_vertex";
+const SPECIAL_FIRST_INSTANCE: &str = "_rune_first_instance";
+const SPECIAL_OTHER: &str = "_rune_special_other";
 
-fn vertex_offset_field(builtin: &str) -> Option<&'static str> {
+/// Collision-free HLSL identifiers allocated for the synthesized DX12 special-constants cbuffer.
+pub(super) struct SpecialConstantsNames {
+    pub(super) cbuffer: String,
+    pub(super) first_vertex: String,
+    pub(super) first_instance: String,
+    pub(super) other: String,
+}
+
+fn reserve_ident(used: &mut HashSet<String>, name: &str) {
+    used.insert(name.to_owned());
+    used.insert(hlsl_ident(name));
+}
+
+fn alloc_fresh_ident(used: &mut HashSet<String>, base: &str) -> String {
+    if used.insert(base.to_owned()) {
+        return base.to_owned();
+    }
+    let mut n = 1usize;
+    loop {
+        let candidate = format!("{base}_{n}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+impl SpecialConstantsNames {
+    /// Allocates cbuffer and member names absent from every raw and `hlsl_ident`-escaped
+    /// identifier in `module` (globals, consts, overrides, aliases, structs, struct fields,
+    /// entry points, helper functions, parameters, and locals).
+    pub(super) fn allocate(module: &ValidatedModule) -> Self {
+        let mut used = HashSet::new();
+        for g in module.globals() {
+            reserve_ident(&mut used, &g.name);
+        }
+        for g in &module.ast.globals {
+            reserve_ident(&mut used, &g.name);
+        }
+        for c in &module.ast.consts {
+            reserve_ident(&mut used, &c.name);
+        }
+        for o in &module.ast.overrides {
+            reserve_ident(&mut used, &o.name);
+        }
+        for a in &module.ast.aliases {
+            reserve_ident(&mut used, &a.name);
+        }
+        for s in &module.ast.structs {
+            reserve_ident(&mut used, &s.name);
+            for field in &s.fields {
+                reserve_ident(&mut used, &field.name);
+            }
+        }
+        for f in &module.ast.functions {
+            reserve_ident(&mut used, &f.name);
+            for param in &f.params {
+                reserve_ident(&mut used, &param.name);
+            }
+            collect_stmt_local_names(&f.body, &mut used);
+        }
+        Self {
+            cbuffer: alloc_fresh_ident(&mut used, SPECIAL_CONSTANTS_CBUFFER),
+            first_vertex: alloc_fresh_ident(&mut used, SPECIAL_FIRST_VERTEX),
+            first_instance: alloc_fresh_ident(&mut used, SPECIAL_FIRST_INSTANCE),
+            other: alloc_fresh_ident(&mut used, SPECIAL_OTHER),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum VertexOffsetKind {
+    FirstVertex,
+    FirstInstance,
+}
+
+fn vertex_offset_kind(builtin: &str) -> Option<VertexOffsetKind> {
     match builtin {
-        "vertex_index" => Some(SPECIAL_FIRST_VERTEX),
-        "instance_index" => Some(SPECIAL_FIRST_INSTANCE),
+        "vertex_index" => Some(VertexOffsetKind::FirstVertex),
+        "instance_index" => Some(VertexOffsetKind::FirstInstance),
         _ => None,
     }
 }
@@ -50,11 +128,11 @@ fn for_each_vertex_param_offset(
     module: &ValidatedModule,
     io: Option<&EntryPointIo>,
     param: &FnParam,
-    mut visit: impl FnMut(Option<&str>, &'static str),
+    mut visit: impl FnMut(Option<&str>, VertexOffsetKind),
 ) {
     let binding = io.and_then(|entry| entry.binding.as_ref());
-    if let Some(member) = builtin_name(binding, &param.attrs).and_then(vertex_offset_field) {
-        visit(None, member);
+    if let Some(kind) = builtin_name(binding, &param.attrs).and_then(vertex_offset_kind) {
+        visit(None, kind);
         return;
     }
     let struct_name = match io.map(|entry| &entry.ty) {
@@ -65,15 +143,15 @@ fn for_each_vertex_param_offset(
     if let Some(layout) = module.struct_layout(struct_name) {
         for field in &layout.fields {
             if let Some(FieldBinding::Builtin(b)) = &field.binding
-                && let Some(member) = vertex_offset_field(b)
+                && let Some(kind) = vertex_offset_kind(b)
             {
-                visit(Some(&field.name), member);
+                visit(Some(&field.name), kind);
             }
         }
     } else if let Some(decl) = module.ast.structs.iter().find(|s| s.name == struct_name) {
         for field in &decl.fields {
-            if let Some(member) = builtin_name(None, &field.attrs).and_then(vertex_offset_field) {
-                visit(Some(&field.name), member);
+            if let Some(kind) = builtin_name(None, &field.attrs).and_then(vertex_offset_kind) {
+                visit(Some(&field.name), kind);
             }
         }
     }
@@ -122,22 +200,30 @@ impl HlslWriter<'_> {
         ep: Option<&EntryPointInfo>,
         params: &[FnParam],
     ) {
-        if stage != Some(WgslStage::Vertex) || self.opts.special_constants_register.is_none() {
+        if stage != Some(WgslStage::Vertex) || self.special_constants.is_none() {
             return;
         }
         for (idx, param) in params.iter().enumerate() {
             let pname = self.emit_local_ident(&param.name);
+            let Some(names) = self.special_constants.as_ref() else { return };
             let out = &mut self.out;
             for_each_vertex_param_offset(
                 self.module,
                 ep.and_then(|e| e.inputs.get(idx)),
                 param,
-                |field, member| match field {
-                    Some(field_name) => {
-                        writeln!(out, "    {pname}.{} += {member};", hlsl_ident(field_name)).ok();
-                    }
-                    None => {
-                        writeln!(out, "    {pname} += {member};").ok();
+                |field, kind| {
+                    let member = match kind {
+                        VertexOffsetKind::FirstVertex => &names.first_vertex,
+                        VertexOffsetKind::FirstInstance => &names.first_instance,
+                    };
+                    match field {
+                        Some(field_name) => {
+                            writeln!(out, "    {pname}.{} += {member};", hlsl_ident(field_name))
+                                .ok();
+                        }
+                        None => {
+                            writeln!(out, "    {pname} += {member};").ok();
+                        }
                     }
                 },
             );

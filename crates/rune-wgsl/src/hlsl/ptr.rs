@@ -137,9 +137,7 @@ pub(super) fn hlsl_ident(name: &str) -> String {
         | "asm_fragment" | "Buffer" | "Texture1D" | "Texture2D" | "Texture2DMS"
         | "Texture2DArray" | "Texture3D" | "TextureCube" | "TextureCubeArray" | "RWTexture2D"
         | "ByteAddressBuffer" | "RWByteAddressBuffer" | "StructuredBuffer"
-        | "RWStructuredBuffer" | "SamplerState" | "SamplerComparisonState"
-        | "_RuneSpecialConstants" | "_rune_first_vertex" | "_rune_first_instance"
-        | "_rune_special_other" => {
+        | "RWStructuredBuffer" | "SamplerState" | "SamplerComparisonState" => {
             format!("_r_{name}")
         }
         _ => name.to_owned(),
