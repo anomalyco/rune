@@ -14,7 +14,7 @@ use super::geom::{
     backdrop_blur_expanded_bounds, clamp_blit_dst, edge_disjoint_layer_pad, expand_rect_clamped,
     hash_noclip, hazard_expanded_bounds, is_scroll_safe_layer,
     is_stationary_enclosing_scroll_layer, moved_by, shift_rect_clamped, stationary_invariant,
-    visit_layer_scope_bounds,
+    trim_dst_to_enclosing_stationary, visit_layer_scope_bounds,
 };
 use super::occlude::{ScrollOccluder, subtract_later_occluders};
 use super::{MatchKind, Pair, ScrollScratch, Tag};
@@ -758,11 +758,14 @@ fn try_trim_obstacle(
                         || intersect_rect(b, src_rect).is_some())
                     && !stationary_invariant(inst, both, dx, dy)
                 {
+                    let mut untrimmed = false;
                     if occluders.is_empty() {
                         let next = try_trim_obstacle(dst_rect, src_rect, b, false, dx, dy, size)?;
                         if next != dst_rect {
                             dst_rect = next;
                             src_rect = shift_rect_clamped(dst_rect, -dx, -dy, size)?;
+                        } else {
+                            untrimmed = true;
                         }
                     } else if let Some(b_near) = intersect_rect(b, both) {
                         let rem = subtract_later_occluders(b_near, i, occluders);
@@ -772,8 +775,18 @@ fn try_trim_obstacle(
                             if next != dst_rect {
                                 dst_rect = next;
                                 src_rect = shift_rect_clamped(dst_rect, -dx, -dy, size)?;
+                            } else {
+                                untrimmed |= intersect_rect(piece, dst_rect).is_some()
+                                    || intersect_rect(piece, src_rect).is_some();
                             }
                         }
+                    }
+                    if untrimmed
+                        && let Some(next) =
+                            trim_dst_to_enclosing_stationary(inst, b, dst_rect, dx, dy, size)
+                    {
+                        dst_rect = next;
+                        src_rect = shift_rect_clamped(dst_rect, -dx, -dy, size)?;
                     }
                 }
                 i += 1;

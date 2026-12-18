@@ -9,7 +9,7 @@ use crate::render::{
     INSTANCE_WORDS, Instance, Kind, corner_extent, f16_bits_to_f32, unpack_clip_radii, word,
 };
 
-use super::super::diff::{bounds, clip_bounds, intersect_rect};
+use super::super::diff::{area_u64, bounds, clip_bounds, intersect_rect, join};
 
 /// Antialiasing safety margin in device pixels.
 #[doc(hidden)] pub const AA_MARGIN: f32 = 1.0;
@@ -560,6 +560,137 @@ fn max_corner_reach(w: f32, h: f32, radii: [f32; 4]) -> f32 {
         return true;
     }
     false
+}
+
+/// When a stationary uniform-bordered `Kind::Rect` encloses `dst_rect` (`inst_bounds`) yet fails
+/// [`stationary_invariant`] because `dst_rect ∪ src_rect` reaches into its border, rounded
+/// corners, or clip AA margin, returns the largest sub-rectangle of `dst_rect` whose
+/// `join(cand, cand - (dx, dy))` satisfies [`stationary_invariant`] while retaining strictly more
+/// than half of `dst_rect`'s area.
+///
+/// Mirrors how `bands::push_ring` lets border-only rings carve only their outer edges off
+/// `dst_rect` rather than leaving a combined fill+border rect uncarved and forcing a whole frame.
+pub(super) fn trim_dst_to_enclosing_stationary(
+    inst: &Instance,
+    inst_bounds: [u32; 4],
+    dst_rect: [u32; 4],
+    dx: i32,
+    dy: i32,
+    size: (u32, u32),
+) -> Option<[u32; 4]> {
+    if inst_bounds[0] > dst_rect[0]
+        || inst_bounds[1] > dst_rect[1]
+        || inst_bounds[2] < dst_rect[2]
+        || inst_bounds[3] < dst_rect[3]
+        || inst.kind() != Some(Kind::Rect)
+        || inst.fade != [0; 4]
+        || inst.params[2] != 0.0
+        || inst.uv != [0.0; 4]
+        || !all_finite(inst.rect)
+        || !all_finite(inst.radii)
+        || !all_finite(inst.fill)
+        || !all_finite(inst.border)
+        || !all_finite(inst.params)
+        || !all_finite(inst.clip)
+        || size.0 == 0
+        || size.1 == 0
+    {
+        return None;
+    }
+    let [rx, ry, rw, rh] = inst.rect;
+    let bw = inst.params[0];
+    if !(rw > 0.0 && rh > 0.0 && bw >= 0.0)
+        || !(inst.clip[2] > inst.clip[0] && inst.clip[3] > inst.clip[1])
+        || !(rx + rw).is_finite()
+        || !(ry + rh).is_finite()
+    {
+        return None;
+    }
+    let dst_area = area_u64(dst_rect);
+    if dst_area == 0 {
+        return None;
+    }
+    let max_r = (rw * 0.5).min(rh * 0.5);
+    let reach = |r: f32| {
+        if r < 0.0 {
+            corner_extent(-(-r).min(max_r))
+        } else {
+            r.min(max_r)
+        }
+    };
+    let [r_tl, r_tr, r_br, r_bl] = inst.radii.map(reach);
+    let m = bw + AA_MARGIN;
+    let (w, h) = (size.0 as f32, size.1 as f32);
+    let ceil_u = |v: f32, lim: f32| v.ceil().clamp(0.0, lim) as u32;
+    let floor_u = |v: f32, lim: f32| v.floor().clamp(0.0, lim) as u32;
+    let to_box = |x0: f32, y0: f32, x1: f32, y1: f32| -> Option<[u32; 4]> {
+        if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
+            return None;
+        }
+        let r = [ceil_u(x0, w), ceil_u(y0, h), floor_u(x1, w), floor_u(y1, h)];
+        (r[2] > r[0] && r[3] > r[1]).then_some(r)
+    };
+    let cx0 = ceil_u(inst.clip[0] + AA_MARGIN, w);
+    let cy0 = ceil_u(inst.clip[1] + AA_MARGIN, h);
+    let cx1 = floor_u(inst.clip[2] - AA_MARGIN, w);
+    let cy1 = floor_u(inst.clip[3] - AA_MARGIN, h);
+    let clip_inner = (cx1 > cx0 && cy1 > cy0).then_some([cx0, cy0, cx1, cy1]);
+    let horiz = clip_inner.and_then(|c| {
+        to_box(
+            rx + r_tl.max(r_bl) + m,
+            ry + m,
+            rx + rw - r_tr.max(r_br) - m,
+            ry + rh - m,
+        )
+        .and_then(|r| intersect_rect(r, c))
+    });
+    let vert = clip_inner.and_then(|c| {
+        to_box(
+            rx + m,
+            ry + r_tl.max(r_tr) + m,
+            rx + rw - m,
+            ry + rh - r_bl.max(r_br) - m,
+        )
+        .and_then(|r| intersect_rect(r, c))
+    });
+    let reach_all = r_tl.max(r_tr).max(r_br).max(r_bl);
+    let axis_m = reach_all + bw + 2.0;
+    let axis = if dx == 0 && cy1 > cy0 {
+        to_box(0.0, ry + axis_m, w, ry + rh - axis_m)
+            .and_then(|r| intersect_rect(r, [0, cy0, size.0, cy1]))
+    } else if dy == 0 && cx1 > cx0 {
+        to_box(rx + axis_m, 0.0, rx + rw - axis_m, h)
+            .and_then(|r| intersect_rect(r, [cx0, 0, cx1, size.1]))
+    } else {
+        None
+    };
+
+    let mut best: Option<([u32; 4], u64)> = None;
+    for inv in [horiz, vert, axis].into_iter().flatten() {
+        let Some(shifted) = shift_rect_clamped(inv, dx, dy, size) else {
+            continue;
+        };
+        let Some(valid) = intersect_rect(inv, shifted) else {
+            continue;
+        };
+        let Some(cand) = intersect_rect(dst_rect, valid) else {
+            continue;
+        };
+        let Some(cand_src) = shift_rect_clamped(cand, -dx, -dy, size) else {
+            continue;
+        };
+        if cand_src[2] - cand_src[0] != cand[2] - cand[0]
+            || cand_src[3] - cand_src[1] != cand[3] - cand[1]
+            || !stationary_invariant(inst, join(cand, cand_src), dx, dy)
+        {
+            continue;
+        }
+        let area = area_u64(cand);
+        if area.saturating_mul(2) > dst_area && best.is_none_or(|b| area > b.1) {
+            best = Some((cand, area));
+        }
+    }
+    best.map(|(r, _)| r)
 }
 
 /// Translates `[x0, y0, x1, y1]` by `(dx, dy)` clamping to `[0..size]`, returning `None` if empty.

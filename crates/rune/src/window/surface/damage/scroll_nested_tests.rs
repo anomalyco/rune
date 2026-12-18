@@ -7,10 +7,13 @@
 use bytemuck::Zeroable;
 
 use super::*;
+use crate::pixels::ImageAtlas;
+use crate::render::cpu_boot::{Scene, Target, paint};
 use crate::render::{
     BlendMode, Instance, KIND_BACKDROP_BLUR, KIND_EFFECT, KIND_GLYPH, KIND_IMAGE, KIND_RECT,
-    LayerSpec, NO_CLIP,
+    LayerSpec, NO_CLIP, ScrollBlit,
 };
+use crate::text::Atlas;
 
 const MOBILE_SIZE: (u32, u32) = (1220, 2712);
 const MOBILE_CLEAR: [f32; 4] = [0.04, 0.05, 0.07, 1.0];
@@ -405,5 +408,315 @@ fn opaque_enclosing_layer_with_non_normal_blend_or_cutout_descendant_declines_sc
     assert!(
         scroll::stationary_occluder_rects(&cutout_stream, MOBILE_SIZE).is_empty(),
         "enclosing layer containing a circular cutout-hole descendant must export zero occluders",
+    );
+}
+
+const CARD_SIZE: (u32, u32) = (1280, 720);
+const CARD_RECT: [f32; 4] = [240.0, 20.0, 1020.0, 680.0];
+const CARD_FILL: [f32; 4] = [0.045, 0.063, 0.099, 0.45];
+const CARD_BORDER: [f32; 4] = [0.32, 0.36, 0.44, 0.80];
+
+fn bordered_card(radii: [f32; 4], bw: f32, fill: [f32; 4], border: [f32; 4]) -> Instance {
+    Instance {
+        rect: CARD_RECT,
+        radii,
+        fill,
+        border,
+        params: [bw, KIND_RECT, 0.0, 1.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    }
+}
+
+fn plan_card_pair(f0: &[Instance], f1: &[Instance]) -> Plan {
+    let mut dmg = Damage::default();
+    let atlas = GlyphAtlas::default();
+    let first = dmg.plan_with(
+        None,
+        f0,
+        CARD_SIZE,
+        MOBILE_CLEAR,
+        1,
+        atlas,
+        [0.0; 2],
+        true,
+        false,
+    );
+    assert!(matches!(first, Plan::All(_)));
+    dmg.plan_with(
+        Some(f0),
+        f1,
+        CARD_SIZE,
+        MOBILE_CLEAR,
+        1,
+        atlas,
+        [0.0; 2],
+        true,
+        false,
+    )
+}
+
+fn assert_card_blit_pixel_exact(
+    f0: &[Instance],
+    f1: &[Instance],
+    blit: ScrollBlit,
+    draw: &[[u32; 4]],
+    label: &str,
+) {
+    let render = |instances: &[Instance]| {
+        let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+        let scene =
+            Scene::new(instances, &atlas, &images, CARD_SIZE, MOBILE_CLEAR).srgb_blend(true);
+        let mut out = vec![0u8; (CARD_SIZE.0 * CARD_SIZE.1 * 4) as usize];
+        paint(
+            &scene,
+            &mut Target::new(&mut out, CARD_SIZE.0, CARD_SIZE.1),
+            1,
+        )
+        .expect("fresh CPU paint must succeed");
+        out
+    };
+    let (kept, fresh) = (render(f0), render(f1));
+    assert!(
+        blit.is_valid_for(CARD_SIZE),
+        "{label}: invalid blit {blit:?}"
+    );
+    let stride = (CARD_SIZE.0 as usize) * 4;
+    let mut sim = kept.clone();
+    for row in 0..blit.height as usize {
+        let src_off = (blit.src_y as usize + row) * stride + (blit.src_x as usize) * 4;
+        let dst_off = (blit.dst_y as usize + row) * stride + (blit.dst_x as usize) * 4;
+        let row_bytes = (blit.width as usize) * 4;
+        sim[dst_off..dst_off + row_bytes].copy_from_slice(&kept[src_off..src_off + row_bytes]);
+    }
+    for &[x, y, w, h] in draw {
+        let row_bytes = (w as usize) * 4;
+        for row in 0..h as usize {
+            let off = (y as usize + row) * stride + (x as usize) * 4;
+            sim[off..off + row_bytes].copy_from_slice(&fresh[off..off + row_bytes]);
+        }
+    }
+    let diffs = sim
+        .chunks_exact(4)
+        .zip(fresh.chunks_exact(4))
+        .filter(|(a, b)| a != b)
+        .count();
+    assert_eq!(
+        diffs, 0,
+        "{label}: ScrollBlit ({blit:?}, draw={draw:?}) differed in {diffs} px"
+    );
+}
+
+fn push_card_rows(out: &mut Vec<Instance>, scroll_y: f32, clip: [f32; 4], clip_r: f32) {
+    let x0 = clip[0];
+    let w = clip[2] - clip[0];
+    for row in 0..36usize {
+        let y = 20.0 + row as f32 * 24.0 - scroll_y;
+        if y + 24.0 <= 20.0 || y >= 700.0 {
+            continue;
+        }
+        let shade = 0.14 + (row as f32) * 0.015;
+        let mut r = rect(x0, y, w, 20.0, [0.0; 4], [shade, 0.20, 0.26, 1.0], clip);
+        if clip_r != 0.0 {
+            r.round_clip_corners([clip_r; 4]);
+        }
+        out.push(r);
+    }
+}
+
+#[test]
+fn translucent_bordered_enclosing_card_preserves_pixel_exact_scroll_blit() {
+    let viewport_area = u64::from(CARD_SIZE.0) * u64::from(CARD_SIZE.1);
+    let inner_clip = [242.0, 22.0, 1258.0, 698.0];
+    let outer_clip = [240.0, 20.0, 1260.0, 700.0];
+    let sidebar = rect(
+        0.0,
+        0.0,
+        220.0,
+        720.0,
+        [0.0; 4],
+        [0.07, 0.08, 0.10, 1.0],
+        NO_CLIP,
+    );
+
+    // 1. Single translucent bordered card behind scrolled rows (circular rounded-clip, continuous
+    //    rounded-clip, sharp tight border, and plain-clip rounded corners) keeps `ScrollBlit`
+    //    and matches a fresh CPU repaint pixel-for-pixel, both with and without a later opaque
+    //    sibling occluder (sidebar).
+    let cases = [
+        (
+            "circular rounded-clip",
+            22.0f32,
+            inner_clip,
+            20.0f32,
+            265u32,
+            1235u32,
+            false,
+        ),
+        (
+            "circular with occluder",
+            22.0,
+            inner_clip,
+            20.0,
+            265,
+            1235,
+            true,
+        ),
+        (
+            "continuous rounded-clip",
+            -22.0,
+            inner_clip,
+            -20.0,
+            277,
+            1223,
+            false,
+        ),
+        ("sharp tight border", 0.0, outer_clip, 0.0, 243, 1257, false),
+        (
+            "rounded plain clip",
+            22.0,
+            inner_clip,
+            0.0,
+            265,
+            1235,
+            false,
+        ),
+    ];
+    for (label, card_r, clip, clip_r, expect_x0, expect_x1, with_sidebar) in cases {
+        let build = |sy: f32| {
+            let mut out = vec![bordered_card([card_r; 4], 2.0, CARD_FILL, CARD_BORDER)];
+            push_card_rows(&mut out, sy, clip, clip_r);
+            if with_sidebar {
+                out.push(sidebar);
+            }
+            out
+        };
+        let (f0, f1) = (build(0.0), build(24.0));
+        let Plan::ScrollBlit { blit, draw, .. } = plan_card_pair(&f0, &f1) else {
+            panic!("{label}: translucent bordered enclosing card must emit Plan::ScrollBlit");
+        };
+        assert_eq!(blit.delta(), (0, -24), "{label}");
+        assert!(
+            blit.dst_x >= expect_x0 && blit.dst_x + blit.width <= expect_x1,
+            "{label}: blit {blit:?} must stay inside [{expect_x0}..{expect_x1}]",
+        );
+        let draw_area: u64 = draw
+            .iter()
+            .map(|&[_, _, w, h]| u64::from(w) * u64::from(h))
+            .sum();
+        assert!(
+            draw_area * 5 < viewport_area,
+            "{label}: expected narrow dirty strips (< 20%), got {draw_area} / {viewport_area} ({draw:?})",
+        );
+        assert_card_blit_pixel_exact(&f0, &f1, blit, &draw, label);
+    }
+
+    // 2. Horizontal scroll inside a translucent bordered rounded card also trims cleanly.
+    let build_horiz = |sx: f32| {
+        let mut out = vec![bordered_card([22.0; 4], 2.0, CARD_FILL, CARD_BORDER)];
+        for col in 0..50usize {
+            let x = 240.0 + col as f32 * 24.0 - sx;
+            if x + 24.0 <= 240.0 || x >= 1260.0 {
+                continue;
+            }
+            let shade = 0.14 + (col as f32) * 0.012;
+            out.push(rect(
+                x,
+                22.0,
+                20.0,
+                676.0,
+                [0.0; 4],
+                [shade, 0.20, 0.26, 1.0],
+                inner_clip,
+            ));
+        }
+        out
+    };
+    let (h0, h1) = (build_horiz(0.0), build_horiz(24.0));
+    let Plan::ScrollBlit {
+        blit: h_blit,
+        draw: h_draw,
+        ..
+    } = plan_card_pair(&h0, &h1)
+    else {
+        panic!("horizontal scroll in translucent bordered card must emit Plan::ScrollBlit");
+    };
+    assert_eq!(h_blit.delta(), (-24, 0));
+    assert_card_blit_pixel_exact(&h0, &h1, h_blit, &h_draw, "horizontal bordered card");
+
+    // 3. Non-enclosing translucent overlay painted on top of the scrolled rows (both unbordered
+    //    and bordered, so its edges/border intersect the scrolled region) still declines.
+    for (label, bw) in [
+        ("translucent overlay over scroll", 0.0f32),
+        ("bordered overlay over scroll", 2.0),
+    ] {
+        let overlay = Instance {
+            rect: [300.0, 100.0, 900.0, 520.0],
+            fill: CARD_FILL,
+            border: CARD_BORDER,
+            params: [bw, KIND_RECT, 0.0, 1.0],
+            clip: NO_CLIP,
+            ..Instance::zeroed()
+        };
+        let build = |sy: f32| {
+            let mut out = vec![bordered_card([0.0; 4], 2.0, CARD_FILL, CARD_BORDER)];
+            push_card_rows(&mut out, sy, outer_clip, 0.0);
+            out.push(overlay);
+            out
+        };
+        let plan = plan_card_pair(&build(0.0), &build(24.0));
+        assert!(
+            !matches!(plan, Plan::ScrollBlit { .. }),
+            "{label} must decline, got {plan:?}"
+        );
+    }
+
+    // 4. Thick border consuming >= 50% of the scrolled rect, feathered edge, and rounded-clipped
+    //    card fail closed; translucent bordered card over a stationary `Kind::Image` still fails.
+    let mut clipped_card = bordered_card([0.0; 4], 2.0, CARD_FILL, CARD_BORDER);
+    clipped_card.clip = outer_clip;
+    clipped_card.round_clip_corners([16.0; 4]);
+    let mut feathered_card = bordered_card([0.0; 4], 2.0, CARD_FILL, CARD_BORDER);
+    feathered_card.params[2] = 2.0;
+    let reject_cards = [
+        (
+            "thick border intersecting scroll",
+            bordered_card([22.0; 4], 200.0, CARD_FILL, CARD_BORDER),
+        ),
+        ("feathered border card", feathered_card),
+        ("rounded-clipped outer card", clipped_card),
+    ];
+    for (label, card) in reject_cards {
+        let build = |sy: f32| {
+            let mut out = vec![card];
+            push_card_rows(&mut out, sy, outer_clip, 0.0);
+            out
+        };
+        let plan = plan_card_pair(&build(0.0), &build(24.0));
+        assert!(
+            !matches!(plan, Plan::ScrollBlit { .. }),
+            "{label} must decline, got {plan:?}"
+        );
+    }
+    let card_bg_img = Instance {
+        rect: [0.0, 0.0, CARD_SIZE.0 as f32, CARD_SIZE.1 as f32],
+        fill: [0.0, 0.0, 0.0, 1.0],
+        params: [0.0, KIND_IMAGE, 1.0, 1.0],
+        uv: [0.0, 0.0, CARD_SIZE.0 as f32, CARD_SIZE.1 as f32],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    };
+    let build_over_img = |sy: f32| {
+        let mut out = vec![
+            card_bg_img,
+            bordered_card([22.0; 4], 2.0, CARD_FILL, CARD_BORDER),
+        ];
+        push_card_rows(&mut out, sy, inner_clip, 20.0);
+        out
+    };
+    let img_plan = plan_card_pair(&build_over_img(0.0), &build_over_img(24.0));
+    assert!(
+        !matches!(img_plan, Plan::ScrollBlit { .. }),
+        "translucent bordered card over stationary image must decline, got {img_plan:?}",
     );
 }
