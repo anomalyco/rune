@@ -6,16 +6,14 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::{Arc, Mutex};
 
-use rune_core::android_ffi::{JNI_FALSE, JNI_TRUE, JNIEnv, jboolean, jint, jlong, jmethodID, jobject, jvalue};
+use rune_core::android_ffi::{JNI_FALSE, JNIEnv, jboolean, jint, jlong, jmethodID, jobject, jvalue};
 
 use crate::platform::android::bridge::{
-    self, LocalRef, call_float_0, call_void_0, call_void_4_ints, call_void_int,
-    call_void_long, jni_clear_exception, jni_delete_global_ref, to_jstring_ref,
+    self, LocalRef, call_float_0, call_void_0, call_void_int, call_void_long, jni_clear_exception,
+    jni_delete_global_ref,
 };
 use crate::platform::android::document;
-use crate::platform::android::editor::EditorConfig;
 use crate::platform::android::haptics;
-use crate::platform::android::ime_window::SelectionState;
 use crate::platform::android::machine::{self, Effect, Event, Surface};
 use crate::platform::android::picker::{PickAnswer, PickRequest, PickStep};
 use crate::platform::android::presence::{PresenceRequest, PresenceStep};
@@ -26,6 +24,7 @@ use crate::platform::android::stack::BackOutcome;
 use crate::platform::android::surface::AndroidSurface;
 use crate::platform::android::a11y;
 
+use super::ime::PendingImeCalls;
 use super::jni::{deliver_file_pick_from_jni, deliver_user_presence_from_jni};
 use super::selection::step_selection;
 use super::{HOST, Host, ViewBridge, apply_exclude_from_capture};
@@ -172,8 +171,7 @@ pub(super) fn dispatch_with_target(
     let mut pending_window = PendingWindowGuard(pending_window);
     // Local refs promoted under the bridge lock: Java code run before these calls (selection UI)
     // can re-enter and tear the view down, deleting its global ref.
-    let mut pending_ime: Option<(LocalRef, jmethodID, Option<EditorConfig>, Option<[i32; 4]>, bool)> = None;
-    let mut pending_selection: Option<(LocalRef, jmethodID, SelectionState)> = None;
+    let mut pending_ime = PendingImeCalls::new();
     let mut pending_exclude_from_capture: Option<(LocalRef, jmethodID, bool)> = None;
     let mut pending_translucent: Option<(LocalRef, jmethodID, bool)> = None;
     let mut pending_pointer_icon: Option<(LocalRef, jmethodID, i32)> = None;
@@ -410,17 +408,8 @@ pub(super) fn dispatch_with_target(
                 }
                 Effect::SetIme { editor, restart } => {
                     if editor.is_none() { host.stack.clear_ime_window(); }
-                    let next_ime = {
-                        let guard = host.bridge.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.as_ref().map(|v| {
-                            // SAFETY: `env` is the UI thread's `JNIEnv*` and `v.obj` is live under the lock.
-                            unsafe { LocalRef::promote(env, v.obj) }
-                                .map(|obj| (obj, v.set_ime_state, editor, None, restart))
-                        })
-                    };
-                    if let Some(ime) = next_ime {
-                        pending_ime = ime;
-                    }
+                    // SAFETY: `env` is the UI thread's valid `JNIEnv*`.
+                    unsafe { pending_ime.record_set_ime(env, &host.bridge, editor, None, restart) };
                 }
                 Effect::CancelFrame => {
                     #[cfg(feature = "accessibility")]
@@ -539,36 +528,28 @@ pub(super) fn dispatch_with_target(
                         );
                         for next in follow {
                             if let Effect::SetIme { editor, restart } = next {
-                                let next_ime = {
-                                    let guard = host.bridge.lock().unwrap_or_else(|e| e.into_inner());
-                                    guard.as_ref().map(|v| {
-                                        // SAFETY: `env` is the UI thread's `JNIEnv*` and `v.obj` is live under the lock.
-                                        unsafe { LocalRef::promote(env, v.obj) }
-                                            .map(|obj| (obj, v.set_ime_state, editor, field_bounds_px, restart))
-                                    })
-                                };
-                                if let Some(ime) = next_ime {
-                                    pending_ime = ime;
+                                // SAFETY: `env` is the UI thread's valid `JNIEnv*`.
+                                unsafe {
+                                    pending_ime.record_set_ime(
+                                        env,
+                                        &host.bridge,
+                                        editor,
+                                        field_bounds_px,
+                                        restart,
+                                    );
                                 }
                             } else {
                                 apply_view_schedule(env, &host.bridge, next);
                             }
                         }
-                        if pending_ime.is_none()
-                            && host.state.ime_editor.is_some()
-                            && let Some(sel) = window_sync.update_selection
-                        {
-                            let next_selection = {
-                                let guard = host.bridge.lock().unwrap_or_else(|e| e.into_inner());
-                                guard.as_ref().map(|v| {
-                                    // SAFETY: `env` is the UI thread's `JNIEnv*` and `v.obj` is live under the lock.
-                                    unsafe { LocalRef::promote(env, v.obj) }
-                                        .map(|obj| (obj, v.update_ime_selection, sel))
-                                })
-                            };
-                            if let Some(selection) = next_selection {
-                                pending_selection = selection;
-                            }
+                        // SAFETY: `env` is the UI thread's valid `JNIEnv*`.
+                        unsafe {
+                            pending_ime.record_selection(
+                                env,
+                                &host.bridge,
+                                host.state.ime_editor.is_some(),
+                                window_sync.update_selection,
+                            );
                         }
                         #[cfg(feature = "accessibility")]
                         if let Some(sync) = host.stack.a11y_sync(&mut host.a11y, crate::time::now()) {
@@ -704,58 +685,8 @@ pub(super) fn dispatch_with_target(
 
     // Run `setImeState`, `updateImeSelection`, and SAF pickers after releasing the `HOST`
     // RefCell borrow so synchronous Java callbacks cannot re-enter a borrowed `HOST`.
-    if let Some((obj, method, editor, bounds_px, restart)) = pending_ime {
-        let (enabled, input_type, ime_options, autofill_hint, autofill_off, accepts_content) = match editor {
-            Some(cfg) => (
-                true,
-                cfg.input_type,
-                cfg.ime_options,
-                cfg.autofill_hint(),
-                cfg.autofill_off(),
-                cfg.accepts_content,
-            ),
-            None => (false, 0, 0, None, false, false),
-        };
-        let [left, top, right, bottom] = if enabled {
-            bounds_px.unwrap_or([0, 0, 0, 0])
-        } else {
-            [0, 0, 0, 0]
-        };
-        // SAFETY: `env` is the UI thread's `JNIEnv*` and `obj` is a local ref we own.
-        unsafe {
-            let hint_ref = autofill_hint.and_then(|h| to_jstring_ref(env, h));
-            let args = [
-                jvalue { z: if enabled { JNI_TRUE } else { JNI_FALSE } },
-                jvalue { z: if restart { JNI_TRUE } else { JNI_FALSE } },
-                jvalue { i: input_type },
-                jvalue { i: ime_options },
-                jvalue { l: hint_ref.as_ref().map_or(ptr::null_mut(), LocalRef::obj) },
-                jvalue { z: if autofill_off { JNI_TRUE } else { JNI_FALSE } },
-                jvalue { i: left },
-                jvalue { i: top },
-                jvalue { i: right },
-                jvalue { i: bottom },
-                jvalue { z: if accepts_content { JNI_TRUE } else { JNI_FALSE } },
-            ];
-            if let Some(call) = (**env).CallVoidMethodA {
-                call(env, obj.obj(), method, args.as_ptr());
-                jni_clear_exception(env);
-            }
-        }
-    } else if let Some((obj, method, sel)) = pending_selection {
-        // SAFETY: `env` is the UI thread's `JNIEnv*` and `obj` is a local ref we own.
-        unsafe {
-            call_void_4_ints(
-                env,
-                obj.obj(),
-                method,
-                sel.sel_start,
-                sel.sel_end,
-                sel.composing_start,
-                sel.composing_end,
-            );
-        }
-    }
+    // SAFETY: `env` is the UI thread's valid `JNIEnv*` and `HOST` is not borrowed.
+    unsafe { pending_ime.flush(env) };
     drop(shutdown_bridge);
     drop(pending_window);
     for (bridge, req) in pending_picks {

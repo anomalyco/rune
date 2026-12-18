@@ -34,6 +34,7 @@ use self::emit::post_wake_from_any_thread;
 mod back;
 mod emit;
 mod first_frame;
+mod ime;
 mod insets;
 mod inspect;
 mod jni;
@@ -43,6 +44,8 @@ mod selection;
 pub use self::jni::jni_on_load;
 #[cfg(test)]
 pub(super) use self::first_frame::FirstFrameLatch;
+#[cfg(test)]
+pub(super) use self::ime::{PendingImeState, PendingImeSync};
 #[cfg(feature = "accessibility")]
 pub(super) use self::emit::schedule_a11y_wake;
 pub(super) use self::jni::{
