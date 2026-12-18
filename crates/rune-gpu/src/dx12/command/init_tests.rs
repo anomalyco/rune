@@ -158,7 +158,7 @@ fn partial_upload_and_load_pass_zero_dirty_recycled_atlas() {
     )
     .expect("copy icon sub-rect");
     assert!(lazy.has_uninit(), "unsubmitted lazy clear must stay local");
-    assert_eq!(enc.local_lazy_init.len(), 1);
+    assert_eq!(enc.scratch().local_lazy_init.len(), 1);
     {
         let _rp = enc
             .begin_render_pass(&Dx12RenderPassDescriptor {
@@ -894,13 +894,13 @@ fn stencil_plane_barriers_failed_pass_and_upload_requeue() {
     let mut e = device.create_command_encoder(&CommandEncoderDescriptor::default()).expect("enc");
     e.queue_texture_view(&all_v, dw);
     e.queue_texture_view(&st_v, srv);
-    assert_eq!(e.pending_barriers.iter().map(|b| (b.subresource, b.before, b.after)).collect::<Vec<_>>(), [(ds_p, dw, srv)]);
+    assert_eq!(e.scratch().pending_barriers.iter().map(|b| (b.subresource, b.before, b.after)).collect::<Vec<_>>(), [(ds_p, dw, srv)]);
     queue.submit([e.finish().expect("finish")]).expect("submit");
     assert_eq!((ds_s.committed_subresource_state(ds_d), ds_s.committed_subresource_state(ds_p)), (dw, srv));
     let mut e = device.create_command_encoder(&CommandEncoderDescriptor::default()).expect("enc");
     e.queue_texture_view(&all_v, dw);
     e.queue_texture_view(&dp_v, srv);
-    assert_eq!(e.pending_barriers.iter().map(|b| (b.subresource, b.before, b.after)).collect::<Vec<_>>(), [(ds_d, dw, srv)]);
+    assert_eq!(e.scratch().pending_barriers.iter().map(|b| (b.subresource, b.before, b.after)).collect::<Vec<_>>(), [(ds_d, dw, srv)]);
     queue.submit([e.finish().expect("finish")]).expect("submit");
     assert_eq!((ds_s.committed_subresource_state(ds_d), ds_s.committed_subresource_state(ds_p)), (srv, dw));
     let s8_s = mk_tex(8, 8, 1, 1, 1, Tf::Stencil8, TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING);
@@ -943,7 +943,7 @@ fn stencil_plane_barriers_failed_pass_and_upload_requeue() {
         }).is_err());
     }
     let cmd = enc.finish().expect("finish");
-    assert!(cmd.list.is_none() && cmd.lazy_init_ops.is_empty());
+    assert!(cmd.list.is_none() && cmd.scratch.lazy_init_ops.is_empty());
     queue.submit([cmd]).expect("submit");
     assert!(rt.lazy_init.as_ref().expect("rt lazy").has_uninit());
     assert!(msaa.lazy_init.as_ref().expect("msaa lazy").has_uninit());

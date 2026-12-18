@@ -218,8 +218,8 @@ impl Dx12CommandEncoder {
         }
         self.queue_buffer_transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE);
         self.queue_buffer_transition(dst, D3D12_RESOURCE_STATE_COPY_DEST);
-        self.retained.buffers.push(src.clone());
-        self.retained.buffers.push(dst.clone());
+        self.retained_mut().buffers.push(src.clone());
+        self.retained_mut().buffers.push(dst.clone());
         let list = self.ensure_list()?;
         // SAFETY: validated buffer copy region on open command list.
         unsafe { list.CopyBufferRegion(&dst.resource, dst_offset, &src.resource, src_offset, size) };
@@ -327,8 +327,8 @@ impl Dx12CommandEncoder {
             return Ok(());
         }
         self.queue_buffer_transition(dst, D3D12_RESOURCE_STATE_COPY_DEST);
-        self.retained.textures.push(src.clone());
-        self.retained.buffers.push(dst.clone());
+        self.retained_mut().textures.push(src.clone());
+        self.retained_mut().buffers.push(dst.clone());
 
         if src.dimension == types::TextureDimension::D3 {
             self.record_subresource_use(src, mip_level, 0)?;
@@ -435,8 +435,8 @@ impl Dx12CommandEncoder {
             return Ok(());
         }
         self.queue_buffer_transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        self.retained.buffers.push(src.clone());
-        self.retained.textures.push(dst.clone());
+        self.retained_mut().buffers.push(src.clone());
+        self.retained_mut().textures.push(dst.clone());
         let skip_init = can_skip_non_rtds_init(dst, false, mip_ext, origin, size);
 
         if dst.dimension == types::TextureDimension::D3 {
@@ -683,8 +683,8 @@ impl Dx12CommandEncoder {
                 self.queue_texture_subresource(dst, sub, D3D12_RESOURCE_STATE_COPY_DEST);
             }
         }
-        self.retained.textures.push(src.clone());
-        self.retained.textures.push(dst.clone());
+        self.retained_mut().textures.push(src.clone());
+        self.retained_mut().textures.push(dst.clone());
         let list = self.ensure_list()?;
         let use_subrects = !requires_full
             && plane_len == 1

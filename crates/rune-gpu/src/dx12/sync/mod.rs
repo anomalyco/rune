@@ -21,7 +21,7 @@ use crate::win_com::{DxWrapper, SendCom};
 
 use self::pool::CommandPool;
 use crate::dx12::command::{
-    AllocatorTrimState, Dx12CommandBuffer, LazyInitShadow, RetainedResources, SubmissionStats,
+    AllocatorTrimState, Dx12CommandBuffer, Dx12EncoderScratch, LazyInitShadow, SubmissionStats,
     build_lazy_init_preamble,
 };
 use crate::dx12::device::Dx12Device;
@@ -265,9 +265,7 @@ impl Dx12SyncState {
                 if let Some(list) = cb.list.take() {
                     self.cmd_pool.release_command_list(list);
                 }
-                drop(cb.retained);
-                drop(cb.initial_tex_states);
-                drop(cb.initial_buf_states);
+                self.cmd_pool.release_scratch(cb.scratch);
                 if let (Some(alloc), Some(trim)) = (cb.allocator.take(), cb.trim_state.take()) {
                     self.cmd_pool.release_allocator(&self.device, alloc, trim, cb.stats);
                 }
@@ -421,9 +419,9 @@ impl Dx12SyncState {
     ) -> Result<Option<Dx12CommandBuffer>, Dx12Error> {
         let mut transitions: Vec<(ID3D12Resource, u32, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)> =
             Vec::new();
-        let mut retained = RetainedResources::default();
+        let mut scratch: Option<Box<Dx12EncoderScratch>> = None;
 
-        for rec in &cb.initial_tex_states {
+        for rec in &cb.scratch.initial_tex_states {
             let mut shared = rec
                 .texture
                 .subresource_states
@@ -446,11 +444,11 @@ impl Dx12SyncState {
                 *cur = final_state;
             }
             if any_needed {
-                retained.textures.push(rec.texture.clone());
+                scratch.get_or_insert_with(|| self.cmd_pool.acquire_scratch()).retained.textures.push(rec.texture.clone());
             }
         }
 
-        for rec in &cb.initial_buf_states {
+        for rec in &cb.scratch.initial_buf_states {
             let mut shared = rec.buffer.state.lock().unwrap_or_else(|e| e.into_inner());
             if *shared != rec.first_needed {
                 transitions.push((
@@ -459,18 +457,22 @@ impl Dx12SyncState {
                     *shared,
                     rec.first_needed,
                 ));
-                retained.buffers.push(rec.buffer.clone());
+                scratch.get_or_insert_with(|| self.cmd_pool.acquire_scratch()).retained.buffers.push(rec.buffer.clone());
             }
             *shared = rec.final_state;
         }
 
-        if transitions.is_empty() {
-            return Ok(None);
-        }
-        let (allocator, trim_state, list) = self.acquire_command_pair(
+        let Some(scratch) = scratch else { return Ok(None); };
+        let (allocator, trim_state, list) = match self.acquire_command_pair(
             "CreateCommandAllocator(preamble)",
             "CreateCommandList(preamble)",
-        )?;
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.cmd_pool.release_scratch(scratch);
+                return Err(err);
+            }
+        };
         let raw_barriers: Vec<D3D12_RESOURCE_BARRIER> = transitions
             .iter()
             .map(|(res, sub, before, after)| D3D12_RESOURCE_BARRIER {
@@ -495,6 +497,7 @@ impl Dx12SyncState {
         if let Err(e) = unsafe { list.Close() } {
             drop(list);
             self.release_allocator(allocator, trim_state, SubmissionStats::default());
+            self.cmd_pool.release_scratch(scratch);
             return Err(Dx12Error::from_win("Close(preamble)", &e));
         }
         Ok(Some(Dx12CommandBuffer {
@@ -503,10 +506,7 @@ impl Dx12SyncState {
             stats: SubmissionStats { lists: 1, commands: cmd_count },
             list: Some(list),
             drain_marker,
-            initial_tex_states: Vec::new(),
-            initial_buf_states: Vec::new(),
-            lazy_init_ops: Vec::new(),
-            retained,
+            scratch,
             pending_maps: Vec::new(),
             pending_work_done: Vec::new(),
         }))
@@ -689,10 +689,10 @@ impl Dx12Queue {
             }
             let upcoming_serial = self.sync.fence.last_submitted().saturating_add(1);
             for cb in &user_buffers {
-                for buf in &cb.retained.buffers {
+                for buf in &cb.scratch.retained.buffers {
                     ensure_buffer_submittable(buf, upcoming_serial)?;
                 }
-                for bg in &cb.retained.bind_groups {
+                for bg in &cb.scratch.retained.bind_groups {
                     for (buf, _) in bg.buffers_to_bind.iter() {
                         ensure_buffer_submittable(buf, upcoming_serial)?;
                     }
@@ -765,16 +765,16 @@ impl Dx12Queue {
 
             lazy_shadow.commit();
             if let (Some(guard), Some(up)) = (staged_uploads.take(), submitted_buffers.first_mut()) {
-                guard.commit(&mut up.retained);
+                guard.commit(&mut up.scratch.retained);
             }
 
             let serial = self.sync.fence.next_serial();
             for cb in &submitted_buffers {
-                cb.retained.commit_query_writes();
-                for buf in &cb.retained.buffers {
+                cb.scratch.retained.commit_query_writes();
+                for buf in &cb.scratch.retained.buffers {
                     buf.last_used_serial.fetch_max(serial, Ordering::AcqRel);
                 }
-                for bg in &cb.retained.bind_groups {
+                for bg in &cb.scratch.retained.bind_groups {
                     for (buf, _) in bg.buffers_to_bind.iter() {
                         buf.last_used_serial.fetch_max(serial, Ordering::AcqRel);
                     }

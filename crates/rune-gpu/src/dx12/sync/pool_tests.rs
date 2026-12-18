@@ -33,6 +33,50 @@ fn bounded_pool_trim_drains_idle_entries_and_preserves_cap() {
     assert_eq!(pool.push(50), Some(50));
 }
 
+#[test]
+fn command_pool_scratch_reuses_caps_trims_and_rejects_after_loss() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::pool::{ALLOCATOR_POOL_CAP, CommandPool};
+
+    let removed = Arc::new(AtomicBool::new(false));
+    let pool = CommandPool::new(0, Arc::clone(&removed));
+    assert_eq!(pool.scratch_pool_len(), 0);
+
+    let mut scratch = pool.acquire_scratch();
+    assert!(scratch.is_empty());
+    scratch.retained.buffers.reserve(32);
+    pool.release_scratch(scratch);
+    assert_eq!(pool.scratch_pool_len(), 1);
+
+    let reused = pool.acquire_scratch();
+    assert!(reused.is_empty());
+    assert!(reused.retained.buffers.capacity() >= 32);
+    assert_eq!(pool.scratch_pool_len(), 0);
+    pool.release_scratch(reused);
+
+    let extra: Vec<_> = (0..(ALLOCATOR_POOL_CAP + 4))
+        .map(|_| pool.acquire_scratch())
+        .collect();
+    for s in extra {
+        pool.release_scratch(s);
+    }
+    assert_eq!(pool.scratch_pool_len(), ALLOCATOR_POOL_CAP);
+
+    pool.trim();
+    assert_eq!(pool.scratch_pool_len(), 0);
+
+    pool.release_scratch(pool.acquire_scratch());
+    assert_eq!(pool.scratch_pool_len(), 1);
+    removed.store(true, Ordering::Release);
+    let after_loss = pool.acquire_scratch();
+    assert!(after_loss.is_empty());
+    assert_eq!(pool.scratch_pool_len(), 0);
+    pool.release_scratch(after_loss);
+    assert_eq!(pool.scratch_pool_len(), 0);
+}
+
 /// Serializes WARP pool tests because `rune_core::rest_hooks` global trim/rest hooks drain every
 /// live DX12 device's idle command pool across the process.
 #[cfg(not(feature = "test-gpu-noop"))]
@@ -113,6 +157,7 @@ fn in_flight_entries_before_fence_completion_are_never_recycled_or_dropped_by_tr
             .expect("record idle copy");
     }
     assert_eq!(queue.sync.cmd_pool.pool_lens(), (1, 1));
+    assert_eq!(queue.sync.cmd_pool.scratch_pool_len(), 1);
 
     let pending_serial = queue.sync.fence.last_submitted() + 100;
     queue
@@ -143,6 +188,7 @@ fn in_flight_entries_before_fence_completion_are_never_recycled_or_dropped_by_tr
     // without touching the in-flight entry.
     rune_core::rest_hooks::run_thread_trim_hooks();
     assert_eq!(queue.sync.cmd_pool.pool_lens(), (0, 0));
+    assert_eq!(queue.sync.cmd_pool.scratch_pool_len(), 0);
     assert_eq!(
         queue
             .sync
@@ -188,8 +234,10 @@ fn in_flight_entries_before_fence_completion_are_never_recycled_or_dropped_by_tr
             .is_empty()
     );
     assert_eq!(queue.sync.cmd_pool.pool_lens(), (1, 1));
+    assert_eq!(queue.sync.cmd_pool.scratch_pool_len(), 1);
     rune_core::rest_hooks::run_thread_rest_hooks();
     assert_eq!(queue.sync.cmd_pool.pool_lens(), (0, 0));
+    assert_eq!(queue.sync.cmd_pool.scratch_pool_len(), 0);
 }
 
 #[cfg(not(feature = "test-gpu-noop"))]
