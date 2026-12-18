@@ -190,6 +190,8 @@ fn main() {
         .reveal_fps(configured_reveal_fps())
         .playground(
             Playground::<Prefs>::new()
+                // This example is also the release binary for the motion audit.
+                .enabled(true)
                 .page("Lists/Live devices", devices_page)
                 .trigger("Lists/Many devices", 'a', "Add device", |s, _| s.devices.push("New device"))
                 .trigger("Lists/Many devices", 'x', "Remove the last", |s, _| { s.devices.pop(); })
