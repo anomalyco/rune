@@ -60,11 +60,12 @@ pub const EXT_SWAPCHAIN_COLORSPACE_NAME: &CStr = c"VK_EXT_swapchain_colorspace";
 pub const EXT_DEBUG_UTILS_NAME: &CStr = c"VK_EXT_debug_utils";
 pub const LUNARG_DIRECT_DRIVER_LOADING_NAME: &CStr = c"VK_LUNARG_direct_driver_loading";
 
-// Device extension names (19)
+// Device extension names (20)
 pub const KHR_SWAPCHAIN_NAME: &CStr = c"VK_KHR_swapchain";
 pub const KHR_SWAPCHAIN_MUTABLE_FORMAT_NAME: &CStr = c"VK_KHR_swapchain_mutable_format";
 pub const KHR_IMAGE_FORMAT_LIST_NAME: &CStr = c"VK_KHR_image_format_list";
 pub const KHR_INCREMENTAL_PRESENT_NAME: &CStr = c"VK_KHR_incremental_present";
+pub const GOOGLE_DISPLAY_TIMING_NAME: &CStr = c"VK_GOOGLE_display_timing";
 pub const KHR_MAINTENANCE1_NAME: &CStr = c"VK_KHR_maintenance1";
 pub const KHR_GET_MEMORY_REQUIREMENTS2_NAME: &CStr = c"VK_KHR_get_memory_requirements2";
 pub const KHR_BIND_MEMORY2_NAME: &CStr = c"VK_KHR_bind_memory2";

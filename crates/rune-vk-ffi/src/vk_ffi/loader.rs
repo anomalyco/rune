@@ -147,6 +147,7 @@ pub struct DeviceExtensions {
     pub khr_external_memory_fd: bool,
     pub khr_external_semaphore_fd: bool,
     pub android_external_memory_ahb: bool,
+    pub google_display_timing: bool,
 }
 
 impl DeviceExtensions {
@@ -163,6 +164,7 @@ impl DeviceExtensions {
             khr_external_memory_fd: has(KHR_EXTERNAL_MEMORY_FD_NAME),
             khr_external_semaphore_fd: has(KHR_EXTERNAL_SEMAPHORE_FD_NAME),
             android_external_memory_ahb: has(ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_NAME),
+            google_display_timing: has(GOOGLE_DISPLAY_TIMING_NAME),
         }
     }
 }

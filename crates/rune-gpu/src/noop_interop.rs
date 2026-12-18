@@ -100,6 +100,10 @@ mod unix_surface_stubs {
         #[must_use] pub const fn presents_rects(&self) -> bool { false }
         pub fn set_present_rects(&self, _rects: &[[i32; 4]]) {}
         #[must_use] pub const fn set_next_acquire_timeout(&self, _timeout: Option<Duration>) -> bool { false }
+        #[must_use] pub const fn supports_display_timing(&self) -> bool { false }
+        pub fn set_next_present_id(&self, _id: u32) {}
+        #[must_use] pub const fn refresh_cycle_duration_ns(&self) -> Option<u64> { None }
+        pub fn take_past_presentation_timings(&self, _out: &mut Vec<crate::types::PastPresentationTiming>) {}
     }
 }
 

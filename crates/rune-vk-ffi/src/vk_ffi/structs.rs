@@ -611,6 +611,15 @@ vk_plain_struct!(PresentRegionKHR, { rectangle_count: u32, p_rectangles: *const 
 vk_in_struct!(PresentRegionsKHR, PRESENT_REGIONS_KHR, {
     swapchain_count: u32, p_regions: *const PresentRegionKHR,
 });
+vk_val_struct!(RefreshCycleDurationGOOGLE, { refresh_duration: u64, });
+vk_val_struct!(PastPresentationTimingGOOGLE, {
+    present_id: u32, desired_present_time: u64, actual_present_time: u64,
+    earliest_present_time: u64, present_margin: u64,
+});
+vk_val_struct!(PresentTimeGOOGLE, { present_id: u32, desired_present_time: u64, });
+vk_in_struct!(PresentTimesInfoGOOGLE, PRESENT_TIMES_INFO_GOOGLE, {
+    swapchain_count: u32, p_times: *const PresentTimeGOOGLE,
+});
 vk_in_struct!(PresentInfoKHR, PRESENT_INFO_KHR, {
     wait_semaphore_count: u32, p_wait_semaphores: *const Semaphore, swapchain_count: u32,
     p_swapchains: *const SwapchainKHR, p_image_indices: *const u32, p_results: *mut Result,

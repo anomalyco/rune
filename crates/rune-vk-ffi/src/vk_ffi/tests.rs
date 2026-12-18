@@ -230,18 +230,20 @@ fn loader_gates_promoted_and_extension_commands_on_negotiated_version_and_exts()
     assert!(!d10.has_bind_image_memory2());
     assert!(!d10.has_timeline_semaphore());
     assert!(!d10.has_swapchain());
+    assert!(!d10.has_display_timing());
     let q = QUERIED.lock().unwrap().clone();
     assert!(!q.iter().any(|s| s == "vkTrimCommandPool" || s == "vkTrimCommandPoolKHR" || s == "vkWaitSemaphores" || s == "vkWaitSemaphoresKHR"));
 
     // Device 1.1 with KHR_timeline_semaphore: core 1.1 trim/bind2, KHR timeline (never core 1.2).
     QUERIED.lock().unwrap().clear();
-    let dexts = DeviceExtensions { khr_timeline_semaphore: true, khr_swapchain: true, ..Default::default() };
+    let dexts = DeviceExtensions { khr_timeline_semaphore: true, khr_swapchain: true, google_display_timing: true, ..Default::default() };
     // SAFETY: `fake_gdpa` returns valid non-null function pointers for inspection without invocation.
     let d11 = unsafe { Device::load(Arc::clone(&lib), fake_gdpa, h_dev, API_VERSION_1_1, dexts) }.unwrap();
     assert!(d11.has_trim_command_pool());
     assert!(d11.has_bind_image_memory2());
     assert!(d11.has_timeline_semaphore());
     assert!(d11.has_swapchain());
+    assert!(d11.has_display_timing());
     let q = QUERIED.lock().unwrap().clone();
     assert!(q.iter().any(|s| s == "vkTrimCommandPool"));
     assert!(!q.iter().any(|s| s == "vkWaitSemaphores"));
@@ -287,4 +289,45 @@ fn surface_transform_flags_match_vulkan_spec() {
     let rot = SurfaceTransformFlagsKHR::IDENTITY | SurfaceTransformFlagsKHR::ROTATE_90;
     assert_eq!(rot & SurfaceTransformFlagsKHR::ROTATE_90, SurfaceTransformFlagsKHR::ROTATE_90);
     assert_eq!(rot & !SurfaceTransformFlagsKHR::ROTATE_90, SurfaceTransformFlagsKHR::IDENTITY);
+}
+
+#[test]
+fn google_display_timing_abi_matches_vulkan_spec() {
+    assert_eq!(GOOGLE_DISPLAY_TIMING_NAME, c"VK_GOOGLE_display_timing");
+    assert_eq!(StructureType::PRESENT_TIMES_INFO_GOOGLE.as_raw(), 1_000_092_000);
+    assert_eq!(size_of::<RefreshCycleDurationGOOGLE>(), 8);
+    assert_eq!(offset_of!(RefreshCycleDurationGOOGLE, refresh_duration), 0);
+    let info = PresentTimesInfoGOOGLE::default();
+    assert_eq!(info.s_type, StructureType::PRESENT_TIMES_INFO_GOOGLE);
+    assert!(info.p_next.is_null());
+    #[cfg(not(target_arch = "x86"))]
+    {
+        assert_eq!(size_of::<PresentTimeGOOGLE>(), 16);
+        assert_eq!(align_of::<PresentTimeGOOGLE>(), 8);
+        assert_eq!(offset_of!(PresentTimeGOOGLE, desired_present_time), 8);
+        assert_eq!(size_of::<PastPresentationTimingGOOGLE>(), 40);
+        assert_eq!(align_of::<PastPresentationTimingGOOGLE>(), 8);
+        assert_eq!(offset_of!(PastPresentationTimingGOOGLE, desired_present_time), 8);
+        assert_eq!(offset_of!(PastPresentationTimingGOOGLE, actual_present_time), 16);
+        assert_eq!(offset_of!(PastPresentationTimingGOOGLE, earliest_present_time), 24);
+        assert_eq!(offset_of!(PastPresentationTimingGOOGLE, present_margin), 32);
+    }
+    #[cfg(target_arch = "x86")]
+    {
+        assert_eq!(size_of::<PresentTimeGOOGLE>(), 12);
+        assert_eq!(size_of::<PastPresentationTimingGOOGLE>(), 36);
+        assert_eq!(offset_of!(PastPresentationTimingGOOGLE, actual_present_time), 12);
+    }
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(size_of::<PresentTimesInfoGOOGLE>(), 32);
+        assert_eq!(offset_of!(PresentTimesInfoGOOGLE, swapchain_count), 16);
+        assert_eq!(offset_of!(PresentTimesInfoGOOGLE, p_times), 24);
+    }
+    #[cfg(target_pointer_width = "32")]
+    {
+        assert_eq!(size_of::<PresentTimesInfoGOOGLE>(), 16);
+        assert_eq!(offset_of!(PresentTimesInfoGOOGLE, swapchain_count), 8);
+        assert_eq!(offset_of!(PresentTimesInfoGOOGLE, p_times), 12);
+    }
 }

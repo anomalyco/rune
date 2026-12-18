@@ -10,9 +10,10 @@ use super::vk_ffi as vk;
 
 use super::{VulkanError, check_same_device, lock_unpoison};
 use super::device::VulkanDeviceShared;
+use super::display_timing::{self, PresentTimingState};
 use super::surface::VulkanSurfaceHandle;
 use super::sync::{RetainedObject, VulkanQueue, submit_empty_drain};
-use crate::types::{Extent3d, SurfaceConfiguration, SurfaceStatus, TextureFormat};
+use crate::types::{Extent3d, PastPresentationTiming, SurfaceConfiguration, SurfaceStatus, TextureFormat};
 
 #[path = "swapchain_policy.rs"]
 mod policy;
@@ -323,6 +324,7 @@ struct SwapchainState {
     next_acquire_index: usize,
     next_acquire_timeout: Option<Duration>,
     present_rects: PresentRects,
+    present_timing: PresentTimingState,
 }
 
 /// Active Vulkan swapchain owned by `VulkanSurface` (shared via `Arc` so acquire waits and
@@ -459,6 +461,7 @@ impl VulkanSwapchain {
                 next_acquire_index: 0,
                 next_acquire_timeout: None,
                 present_rects: PresentRects::new(device.has_incremental_present, extent),
+                present_timing: PresentTimingState::new(device.has_display_timing),
             }),
         }))
     }
@@ -477,6 +480,10 @@ impl VulkanSwapchain {
     pub fn set_next_acquire_timeout(&self, timeout: Option<Duration>) {
         lock_unpoison(&self.state).next_acquire_timeout = timeout;
     }
+    #[must_use] pub fn supports_display_timing(&self) -> bool { self.generation.device.has_display_timing }
+    pub fn set_next_present_id(&self, id: u32) { lock_unpoison(&self.state).present_timing.set_next(id); }
+    #[must_use] pub fn refresh_cycle_duration_ns(&self) -> Option<u64> { display_timing::refresh_cycle_duration_ns(&self.generation, &self.retired, &self.op_lock) }
+    pub fn take_past_presentation_timings(&self, out: &mut Vec<PastPresentationTiming>) { display_timing::drain_swapchain(&self.generation, &self.retired, &self.op_lock, out); }
 
     fn precheck_acquire(&self) -> Option<SurfaceStatus> {
         if self.generation.device.is_lost() {
@@ -625,7 +632,7 @@ impl VulkanSwapchain {
     }
 
     pub fn discard(&self, mut texture: VulkanSurfaceTexture) {
-        lock_unpoison(&self.state).present_rects.on_discard();
+        { let mut st = lock_unpoison(&self.state); st.present_rects.on_discard(); st.present_timing.clear(); }
         texture.consume_pending_semaphores();
         // Without `VK_EXT_swapchain_maintenance1`, an unpresented acquired image stays owned by
         // the application until the swapchain is recreated with `old_swapchain`.
@@ -691,21 +698,25 @@ impl VulkanSwapchain {
                 p_image_indices: indices.as_ptr(),
                 ..Default::default()
             };
-            let rects = lock_unpoison(&self.state).present_rects.take_for_present();
+            let (rects, present_id) = {
+                let mut st = lock_unpoison(&self.state);
+                (st.present_rects.take_for_present(), st.present_timing.take_for_present())
+            };
             let region;
             let mut regions;
             if !rects.is_empty() {
-                region = [vk::PresentRegionKHR {
-                    rectangle_count: rects.len() as u32,
-                    p_rectangles: rects.as_ptr(),
-                }];
-                regions = vk::PresentRegionsKHR {
-                    swapchain_count: region.len() as u32,
-                    p_regions: region.as_ptr(),
-                    ..Default::default()
-                };
+                region = [vk::PresentRegionKHR { rectangle_count: rects.len() as u32, p_rectangles: rects.as_ptr() }];
+                regions = vk::PresentRegionsKHR { swapchain_count: 1, p_regions: region.as_ptr(), ..Default::default() };
                 // SAFETY: `info` and `regions` have Vulkan headers and outlive `vkQueuePresentKHR`.
                 unsafe { vk::push_next(&mut info, &mut regions) };
+            }
+            let present_time;
+            let mut present_times;
+            if present_id != 0 {
+                present_time = [vk::PresentTimeGOOGLE { present_id, desired_present_time: 0 }];
+                present_times = vk::PresentTimesInfoGOOGLE { swapchain_count: 1, p_times: present_time.as_ptr(), ..Default::default() };
+                // SAFETY: `info` and `present_times` have Vulkan headers and outlive `vkQueuePresentKHR`.
+                unsafe { vk::push_next(&mut info, &mut present_times) };
             }
             let res = submit_present(&info);
             lock_unpoison(&self.state).present_rects.on_present_result(res.is_ok());

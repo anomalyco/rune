@@ -385,6 +385,26 @@ impl PresentationTimestamp {
     }
 }
 
+/// One past presentation timing sample reported by a Vulkan swapchain (`VK_GOOGLE_display_timing`).
+///
+/// Timestamps and durations are in nanoseconds on the platform's monotonic presentation clock
+/// (`CLOCK_MONOTONIC` on Android). `actual_present_time_ns == 0` or `present_id == 0` indicates
+/// unavailable timing; callers must not substitute submission or vsync timestamps.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PastPresentationTiming {
+    /// Non-zero caller-assigned presentation tag passed with `VkPresentTimesInfoGOOGLE`.
+    pub present_id: u32,
+    /// Requested target time in nanoseconds (`0` when presented as soon as possible).
+    pub desired_present_time_ns: u64,
+    /// Actual display presentation timestamp in nanoseconds (`0` when unavailable or invalid).
+    pub actual_present_time_ns: u64,
+    /// Earliest possible presentation time reported by the display engine in nanoseconds.
+    pub earliest_present_time_ns: u64,
+    /// How early rendering finished before the presentation deadline, in nanoseconds.
+    pub present_margin_ns: u64,
+}
+
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
 pub enum PowerPreference {

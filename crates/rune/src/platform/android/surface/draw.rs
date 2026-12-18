@@ -218,6 +218,7 @@ impl AndroidSurface {
         frame: rune_gpu::SurfaceTexture,
         has_compositor: bool,
         obs_seq: Option<u64>,
+        obs_target: Option<Instant>,
         gpu_telemetry: &mut Option<Box<AndroidGpuTelemetry>>,
     ) -> PreparedPageFrame {
         let (target_format, target, size, dmg_target) = {
@@ -236,8 +237,12 @@ impl AndroidSurface {
             );
             (target_format, target, size, dmg_target)
         };
-        if obs_seq.is_some() {
+        if let Some(frame_seq) = obs_seq {
             renderer.reset_frame_draw_stats();
+            if self.is_vulkan && !self.gpu.is_lost() && let Some(attached) = &self.surface && attached.surface.supports_display_timing() {
+                let swap_gen = crate::window::surface_generation(&attached.surface);
+                gpu_telemetry.get_or_insert_with(|| Box::new(AndroidGpuTelemetry::new())).arm_display_timing(&attached.surface, swap_gen, frame_seq, obs_target);
+            }
         }
         #[cfg(feature = "media")]
         let mut pre_surface_revs = Vec::new();
@@ -468,6 +473,12 @@ impl FrameHost for PageDraw<'_> {
             || rt.text.async_fallbacks_ready();
         self.summary = FrameSummary { drew: false, animating: keep_ticking, wake_after_secs: embed_frame::wake_after_secs(rt), wake_from_clock_secs: embed_frame::wake_from_clock_secs(rt), cpu_us: t0.elapsed().as_micros() as u64 };
         self.frame_scope.end();
+        if self.frame_reports.obs_fast_path_target().is_some() && self.surface.is_vulkan && !self.surface.gpu.is_lost()
+            && let Some(attached) = &self.surface.surface && let Some(telemetry) = self.gpu_telemetry.as_deref_mut()
+        {
+            telemetry.harvest_display_timings(&attached.surface, crate::window::surface_generation(&attached.surface));
+            telemetry.deliver_pending_present_times(self.frame_reports);
+        }
         self.frame_reports.unchanged(self.target);
     }
 
@@ -576,13 +587,13 @@ impl FrameHost for PageDraw<'_> {
     fn prepare_render(
         &mut self,
         drawable: rune_gpu::SurfaceTexture,
-        _info: &mut StepInfo,
+        info: &mut StepInfo,
     ) -> RenderPrep<PreparedPageFrame> {
         let _upload = StageGuard::enter(FrameStage::Upload);
         let obs_seq = self.frame_reports.obs_fast_path_target().map(|(_, seq)| seq);
         let has_compositor = self.page.has_compositor();
         RenderPrep::Ready(self.surface.prepare_draw(
-            self.renderer, self.damage, self.page.core_mut(), drawable, has_compositor, obs_seq, self.gpu_telemetry,
+            self.renderer, self.damage, self.page.core_mut(), drawable, has_compositor, obs_seq, info.presents_at, self.gpu_telemetry,
         ))
     }
 
@@ -724,6 +735,9 @@ impl FrameHost for PageDraw<'_> {
                 };
                 self.surface
                     .harvest_completed_gpu_times(self.renderer, self.gpu_telemetry, mode);
+                if self.surface.is_vulkan && let Some(attached) = &self.surface.surface && let Some(telemetry) = self.gpu_telemetry.as_deref_mut() {
+                    telemetry.harvest_display_timings(&attached.surface, crate::window::surface_generation(&attached.surface));
+                }
             }
             AndroidGpuTelemetry::deliver_observed_frame(
                 self.gpu_telemetry,

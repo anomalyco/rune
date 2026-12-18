@@ -136,6 +136,8 @@ pub struct Device {
     get_memory_fd_properties_khr: Option<unsafe extern "system" fn(DeviceHandle, ExternalMemoryHandleTypeFlags, c_int, *mut MemoryFdPropertiesKHR) -> Result>,
     import_semaphore_fd_khr: Option<unsafe extern "system" fn(DeviceHandle, *const ImportSemaphoreFdInfoKHR) -> Result>,
     get_android_hardware_buffer_properties_android: Option<unsafe extern "system" fn(DeviceHandle, *const AHardwareBuffer, *mut AndroidHardwareBufferPropertiesANDROID) -> Result>,
+    get_refresh_cycle_duration_google: Option<unsafe extern "system" fn(DeviceHandle, SwapchainKHR, *mut RefreshCycleDurationGOOGLE) -> Result>,
+    get_past_presentation_timing_google: Option<unsafe extern "system" fn(DeviceHandle, SwapchainKHR, *mut u32, *mut PastPresentationTimingGOOGLE) -> Result>,
 }
 
 macro_rules! vk_create {
@@ -278,12 +280,17 @@ impl Device {
             get_memory_fd_properties_khr: load_dev_opt!(gdpa, h, exts.khr_external_memory_fd, c"vkGetMemoryFdPropertiesKHR", _),
             import_semaphore_fd_khr: load_dev_opt!(gdpa, h, exts.khr_external_semaphore_fd, c"vkImportSemaphoreFdKHR", _),
             get_android_hardware_buffer_properties_android: load_dev_opt!(gdpa, h, exts.android_external_memory_ahb, c"vkGetAndroidHardwareBufferPropertiesANDROID", _),
+            get_refresh_cycle_duration_google: load_dev_opt!(gdpa, h, exts.google_display_timing, c"vkGetRefreshCycleDurationGOOGLE", _),
+            get_past_presentation_timing_google: load_dev_opt!(gdpa, h, exts.google_display_timing, c"vkGetPastPresentationTimingGOOGLE", _),
         })
     }
 
     #[inline] #[must_use] pub const fn handle(&self) -> DeviceHandle { self.handle }
     #[inline] #[must_use] pub const fn has_timeline_semaphore(&self) -> bool {
         self.get_semaphore_counter_value.is_some() && self.wait_semaphores.is_some()
+    }
+    #[inline] #[must_use] pub const fn has_display_timing(&self) -> bool {
+        self.get_refresh_cycle_duration_google.is_some() && self.get_past_presentation_timing_google.is_some()
     }
     #[cfg(test)]
     #[must_use]
@@ -726,5 +733,27 @@ impl Device {
         let Some(f) = self.get_android_hardware_buffer_properties_android else { return Err(Result::ERROR_EXTENSION_NOT_PRESENT); };
         // SAFETY: `buffer` is a valid live `AHardwareBuffer*` and `out` has a valid `p_next` chain.
         vk_ok(unsafe { f(self.handle, buffer, out) })
+    }
+    pub unsafe fn get_refresh_cycle_duration_google(&self, sc: SwapchainKHR) -> VkResult<u64> {
+        let Some(f) = self.get_refresh_cycle_duration_google else { return Err(Result::ERROR_EXTENSION_NOT_PRESENT); };
+        let mut props = RefreshCycleDurationGOOGLE::default();
+        // SAFETY: `sc` is live on `self.handle` and `props` is valid writable storage.
+        vk_ok(unsafe { f(self.handle, sc, &mut props) })?;
+        Ok(props.refresh_duration)
+    }
+    pub unsafe fn drain_past_presentation_timing_google(
+        &self,
+        sc: SwapchainKHR,
+        buf: &mut [PastPresentationTimingGOOGLE],
+    ) -> VkResult<(usize, bool)> {
+        let Some(f) = self.get_past_presentation_timing_google else { return Err(Result::ERROR_EXTENSION_NOT_PRESENT); };
+        if buf.is_empty() { return Ok((0, false)); }
+        let mut count = buf.len().min(u32::MAX as usize) as u32;
+        // SAFETY: `sc` is live on `self.handle` and `buf` holds `count` writable entries.
+        match unsafe { f(self.handle, sc, &mut count, buf.as_mut_ptr()) } {
+            Result::SUCCESS => Ok(((count as usize).min(buf.len()), false)),
+            Result::INCOMPLETE => Ok(((count as usize).min(buf.len()), true)),
+            err => Err(err),
+        }
     }
 }
