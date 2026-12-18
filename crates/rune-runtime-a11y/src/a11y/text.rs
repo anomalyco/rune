@@ -145,16 +145,22 @@ const FIELD_SELECTION: bool = cfg!(any(target_os = "windows", target_os = "macos
                     out.push((id, run));
                 });
             } else {
+                let merged_uncopied = if spec.cold.uncopied.is_empty() {
+                    Vec::new()
+                } else {
+                    uncopied::merge_uncopied(&content, &spec.cold.uncopied)
+                };
                 let mut built = lang::build_link_nodes(view, i, spec, w, box_base, local_box);
                 let mut emitted = vec![false; built.len()];
                 let mut closed = vec![false; built.len()];
                 let mut active: Option<(usize, usize)> = None;
                 for_each_run(lines, &content, n.id, base, w, |l_start, l_end, _, id, run, _| {
-                    let owner = (l_start < l_end).then(|| {
-                        let idx = wrappable.partition_point(|&(_, e, _)| e <= l_start);
+                    let (rs, re) = uncopied::trim_uncopied(&merged_uncopied, l_start, l_end);
+                    let owner = (rs < re).then(|| {
+                        let idx = wrappable.partition_point(|&(_, e, _)| e <= rs);
                         wrappable.get(idx).and_then(|&(s, e, k)| {
-                            (l_start >= s
-                                && l_end <= e
+                            (rs >= s
+                                && re <= e
                                 && !closed[k]
                                 && (active.is_some_and(|(ak, _)| ak == k) || built[k].is_some()))
                             .then_some(k)

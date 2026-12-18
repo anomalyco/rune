@@ -35,7 +35,7 @@ use super::runs::Line;
 }
 
 /// Normalizes `uncopied` into sorted, disjoint, char-boundary-aligned byte ranges within `content`.
-fn merge_uncopied(content: &str, uncopied: &[(u32, u32)]) -> Vec<(usize, usize)> {
+pub(super) fn merge_uncopied(content: &str, uncopied: &[(u32, u32)]) -> Vec<(usize, usize)> {
     let len = content.len();
     let mut ranges: Vec<(usize, usize)> = uncopied
         .iter()
@@ -55,6 +55,31 @@ fn merge_uncopied(content: &str, uncopied: &[(u32, u32)]) -> Vec<(usize, usize)>
         }
     }
     merged
+}
+
+/// Trims leading and trailing bytes covered by sorted, disjoint `merged` uncopied spans from
+/// `s..e` so a stripped run whose raw span absorbed an adjacent uncopied delimiter (such as
+/// `"Go~now"` with `.uncopied(2..3)` producing raw `0..3` for `"Go"`) still matches its link.
+#[inline]
+pub(super) fn trim_uncopied(merged: &[(usize, usize)], mut s: usize, mut e: usize) -> (usize, usize) {
+    if merged.is_empty() || s >= e {
+        return (s, e);
+    }
+    let li = merged.partition_point(|&(_, b)| b <= s);
+    if let Some(&(a, b)) = merged.get(li)
+        && a <= s
+    {
+        s = b.min(e);
+    }
+    if s < e {
+        let ri = merged.partition_point(|&(a, _)| a < e);
+        if let Some(&(a, b)) = ri.checked_sub(1).and_then(|i| merged.get(i))
+            && b >= e
+        {
+            e = a.max(s);
+        }
+    }
+    (s, e)
 }
 
 /// Normalizes `a11y_replacements` into sorted, disjoint, char-boundary-aligned ranges in `content`.
