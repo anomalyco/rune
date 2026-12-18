@@ -225,6 +225,7 @@ pub struct Dx12CommandEncoder {
 
 impl Dx12CommandEncoder {
     pub(crate) fn new(device: &Dx12Device, label: types::Label<'_>) -> Result<Self, Dx12Error> {
+        device.sync.try_reap_idle_buffers();
         let (allocator, trim_state) = device.sync.acquire_allocator(device.vendor_id)?;
         set_debug_name(&*allocator, label);
         let mut encoding = EncodingState::Idle;
@@ -397,16 +398,11 @@ impl Dx12CommandEncoder {
         if eff == EncodingEffect::OpenListAndFlushBarriers || self.list_state == ListState::Closed {
             if self.list.is_none() {
                 let alloc = self.allocator.as_deref().expect("allocator live before finish");
-                // SAFETY: create an open direct command list using `self.allocator`.
-                let list: ID3D12GraphicsCommandList = unsafe {
-                    self.device.raw.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, None)
-                }
-                .map_err(|e| {
+                let list = self.device.sync.acquire_command_list(alloc).map_err(|e| {
                     let _ = self.encoding.step(EncodingEvent::Fail);
-                    Dx12Error::from_win("CreateCommandList", &e)
+                    e
                 })?;
-                // SAFETY: command list is exclusively owned by this encoder and never aliased.
-                self.list = Some(unsafe { SendCom::from_wrapper(list) });
+                self.list = Some(list);
                 self.list_state = ListState::Open;
                 self.stats.lists += 1;
             }
@@ -771,8 +767,14 @@ impl Dx12CommandEncoder {
         let list = self.list.take().expect("list present");
         let drain_marker = self.device.sync.drain.record(&list);
         // SAFETY: closing an open direct command list prior to `ExecuteCommandLists`.
-        unsafe { list.Close() }
-            .map_err(|e| Dx12Error::from_win("ID3D12GraphicsCommandList::Close", &e))?;
+        if let Err(e) = unsafe { list.Close() } {
+            self.list_state = ListState::Closed;
+            drop(list);
+            if let Some(allocator) = self.allocator.take() {
+                self.device.sync.release_allocator(allocator, self.trim_state, SubmissionStats::default());
+            }
+            return Err(Dx12Error::from_win("ID3D12GraphicsCommandList::Close", &e));
+        }
         self.list_state = ListState::Closed;
         Ok(Dx12CommandBuffer {
             allocator: self.allocator.take(),
@@ -792,11 +794,30 @@ impl Dx12CommandEncoder {
 
 impl Drop for Dx12CommandEncoder {
     fn drop(&mut self) {
-        if self.list_state == ListState::Open {
-            if let Some(list) = self.list.as_ref() {
-                // SAFETY: close an abandoned open command list before field drop releases list then allocator.
-                unsafe { list.Close() }.ok();
+        match (self.list.take(), self.allocator.take()) {
+            (Some(list), Some(allocator)) if self.list_state == ListState::Open => {
+                self.device.sync.release_abandoned_open(list, allocator, self.trim_state);
             }
+            (Some(list), Some(allocator)) => {
+                self.device.sync.cmd_pool.release_command_list(list);
+                self.device.sync.release_allocator(allocator, self.trim_state, SubmissionStats::default());
+            }
+            (Some(list), None) => {
+                if self.list_state == ListState::Open {
+                    // SAFETY: close an abandoned open command list before releasing it.
+                    if unsafe { list.Close() }.is_ok() {
+                        self.device.sync.cmd_pool.release_command_list(list);
+                    } else {
+                        drop(list);
+                    }
+                } else {
+                    self.device.sync.cmd_pool.release_command_list(list);
+                }
+            }
+            (None, Some(allocator)) => {
+                self.device.sync.release_allocator(allocator, self.trim_state, SubmissionStats::default());
+            }
+            (None, None) => {}
         }
     }
 }

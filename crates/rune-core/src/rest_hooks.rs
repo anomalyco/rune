@@ -5,7 +5,8 @@
 
 use std::cell::{Cell, RefCell};
 use std::num::NonZeroU64;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 thread_local! {
     /// Thread-shared font-independent rest callbacks; fired only once every live runtime rests.
@@ -16,6 +17,49 @@ thread_local! {
     /// Re-entrancy guard preventing nested `run_thread_trim_hooks` calls from re-invoking
     /// earlier hooks from index 0.
     static IN_TRIM_HOOKS: Cell<bool> = const { Cell::new(false) };
+}
+
+static HAS_GLOBAL_REST_HOOKS: AtomicBool = AtomicBool::new(false);
+static GLOBAL_REST_HOOKS: OnceLock<Mutex<Vec<fn()>>> = OnceLock::new();
+static HAS_GLOBAL_TRIM_HOOKS: AtomicBool = AtomicBool::new(false);
+static GLOBAL_TRIM_HOOKS: OnceLock<Mutex<Vec<fn()>>> = OnceLock::new();
+
+fn register_global_hook(has: &AtomicBool, hooks: &OnceLock<Mutex<Vec<fn()>>>, hook: fn()) {
+    let mut list = hooks
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !list.iter().any(|&f| std::ptr::fn_addr_eq(f, hook)) {
+        list.push(hook);
+        has.store(true, Ordering::Release);
+    }
+}
+
+fn run_global_hooks(has: &AtomicBool, hooks: &OnceLock<Mutex<Vec<fn()>>>) {
+    if !has.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(mutex) = hooks.get() else {
+        return;
+    };
+    let snapshot = mutex.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for f in snapshot {
+        f();
+    }
+}
+
+/// Registers a process-global cache rest callback invoked after thread-local rest hooks on any
+/// thread (for example GPU pools created on a background handover worker thread that has exited).
+#[doc(hidden)]
+pub fn register_global_rest_hook(hook: fn()) {
+    register_global_hook(&HAS_GLOBAL_REST_HOOKS, &GLOBAL_REST_HOOKS, hook);
+}
+
+/// Registers a process-global cache trim callback invoked after thread-local trim hooks on any
+/// thread (for example GPU pools created on a background handover worker thread that has exited).
+#[doc(hidden)]
+pub fn register_global_trim_hook(hook: fn()) {
+    register_global_hook(&HAS_GLOBAL_TRIM_HOOKS, &GLOBAL_TRIM_HOOKS, hook);
 }
 
 /// Usable element capacity `hashbrown` allocates for `shrink_to(cap)` (`HashMap` / `HashSet`).
@@ -85,6 +129,7 @@ pub fn run_thread_rest_hooks() {
         f();
         i += 1;
     }
+    run_global_hooks(&HAS_GLOBAL_REST_HOOKS, &GLOBAL_REST_HOOKS);
 }
 
 /// Registers a thread-local cache soft-trim callback for companion crates and applications.
@@ -151,6 +196,7 @@ pub fn run_thread_trim_hooks() {
         f();
         i += 1;
     }
+    run_global_hooks(&HAS_GLOBAL_TRIM_HOOKS, &GLOBAL_TRIM_HOOKS);
 }
 
 /// Compare a Tx call on the UI thread with a handle request published under the queue lock.

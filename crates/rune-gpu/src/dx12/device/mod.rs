@@ -355,10 +355,12 @@ impl Dx12Adapter {
         let sync = Arc::new(Dx12SyncState::new(
             raw.clone(),
             queue_raw,
+            self.desc.VendorId,
             self.is_software,
             upload_ring,
             Arc::clone(&removed),
         )?);
+        Dx12SyncState::register_trim_hooks(&sync);
 
         // SAFETY: `GetAdapterLuid` is a plain query on a live `ID3D12Device`.
         let adapter_luid = unsafe { raw.GetAdapterLuid() };
@@ -462,7 +464,14 @@ impl Dx12Device {
     }
 
     pub fn destroy(&self) {
+        self.sync.trim_unused();
         self.error_hub.destroy();
+    }
+
+    /// Drops idle pooled command allocators and closed command lists without touching in-flight
+    /// GPU submissions.
+    pub fn trim_unused(&self) {
+        self.sync.trim_unused();
     }
 
     pub fn record_error(&self, err: types::Error) {
