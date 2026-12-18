@@ -105,9 +105,12 @@ pub(crate) fn parse_protocol_click(url: &str, expected_scheme: &str) -> Option<C
         .get(..LINK_HOST.len())
         .filter(|h| h.eq_ignore_ascii_case(LINK_HOST))
         .and_then(|_| rest[LINK_HOST.len()..].strip_prefix('/'))?;
+    if rest.contains('#') {
+        return None;
+    }
     let (raw_path, query) = rest.split_once('?').unwrap_or((rest, ""));
     let raw_id = raw_path.strip_suffix('/').unwrap_or(raw_path);
-    if raw_id.is_empty() || raw_id.contains(['/', '\\', '#']) {
+    if raw_id.is_empty() || raw_id.contains(['/', '\\']) {
         return None;
     }
     let id = unpercent(raw_id);

@@ -915,6 +915,7 @@ fn click_from_url_with_scheme_validates_before_adoption() {
         "opencode://notification/a\\b",
         "opencode://notification/a%5cb",
         "opencode://notification/1#frag",
+        "opencode://notification/1?k=v#frag",
         "opencode://notification/1\0",
         "opencode://notification/1%00",
         "opencode://notification/1%0a",
