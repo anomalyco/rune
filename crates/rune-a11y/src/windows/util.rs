@@ -567,12 +567,25 @@ pub(crate) fn framework_id_for<'a>(
     toolkit: &'a str,
     chrome_doc: bool,
 ) -> &'a str {
-    if chrome_doc
-        && core::iter::successors(Some(*node), crate::NodeRef::parent)
-            .any(|n| matches!(n.role(), crate::Role::Document | crate::Role::RootWebArea))
-    {
+    if chrome_doc && in_chrome_document_subtree(node) {
         "Chrome"
     } else {
         toolkit
     }
+}
+
+fn in_chrome_document_subtree(node: &crate::NodeRef<'_>) -> bool {
+    const MAX_DEPTH: usize = 4096;
+    let mut cur = Some(*node);
+    for _ in 0..MAX_DEPTH {
+        let Some(n) = cur else {
+            return false;
+        };
+        match n.role() {
+            crate::Role::Terminal => return false,
+            crate::Role::Document | crate::Role::RootWebArea => return true,
+            _ => cur = n.parent(),
+        }
+    }
+    false
 }

@@ -285,3 +285,34 @@ fn framework_id_defaults_to_toolkit_and_gates_chrome_to_document_subtrees() {
         assert_eq!(prop_bstr(&doc_el, UIA_FrameworkIdPropertyId), "Rune");
     }
 }
+
+#[test]
+fn framework_id_stops_at_terminal_boundary_inside_document() {
+    let ctx = make_context(
+        vec![
+            (NodeId(0), box_node(Role::Window, vec![NodeId(1)])),
+            (
+                NodeId(1),
+                box_node(Role::Document, vec![NodeId(2), NodeId(3)]),
+            ),
+            (NodeId(2), box_node(Role::Label, vec![])),
+            (NodeId(3), box_node(Role::Terminal, vec![NodeId(4)])),
+            (NodeId(4), box_node(Role::Label, vec![NodeId(5)])),
+            (NodeId(5), text_run("prompt")),
+        ],
+        Some("Rune"),
+    );
+
+    let tree = ctx.read_tree();
+    let doc = tree.node_by_id(NodeId(1)).unwrap();
+    let doc_child = tree.node_by_id(NodeId(2)).unwrap();
+    let terminal = tree.node_by_id(NodeId(3)).unwrap();
+    let terminal_child = tree.node_by_id(NodeId(4)).unwrap();
+    let terminal_text = tree.node_by_id(NodeId(5)).unwrap();
+
+    assert_eq!(framework_id_for(&doc, "Rune", true), "Chrome");
+    assert_eq!(framework_id_for(&doc_child, "Rune", true), "Chrome");
+    assert_eq!(framework_id_for(&terminal, "Rune", true), "Rune");
+    assert_eq!(framework_id_for(&terminal_child, "Rune", true), "Rune");
+    assert_eq!(framework_id_for(&terminal_text, "Rune", true), "Rune");
+}
