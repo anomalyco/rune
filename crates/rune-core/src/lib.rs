@@ -125,6 +125,10 @@ pub use network::{NetworkKind, NetworkStatus};
 pub use renderer_kind::{RenderTier, RendererKind};
 #[doc(hidden)]
 pub use rest_hooks::hash_usable_cap;
+#[doc(hidden)]
+pub use rune_alloc::SmallBuf;
+#[doc(hidden)]
+pub use rune_alloc::SmallVec;
 pub use selector::Selector;
 pub use selector::SelectorInvalidator;
 pub use system_prefs::{ScrollBars, ShortcutsInhibitStatus, SystemAccent, SystemContrast};

@@ -370,21 +370,23 @@ impl RowExtentIndex {
                     run.extent = target_raw;
                     *run_gen = target_gen;
                 } else {
-                    let mut runs = Vec::with_capacity(3);
-                    if index > 0 {
+                    let (has_left, has_right) = (index > 0, index + 1 < orig.count);
+                    let cap = usize::from(has_left) + 1 + usize::from(has_right);
+                    let mut runs = Vec::with_capacity(cap);
+                    if has_left {
                         runs.push(Run { count: index, extent: orig.extent });
                     }
                     runs.push(Run { count: 1, extent: target_raw });
-                    if index + 1 < orig.count {
+                    if has_right {
                         runs.push(Run { count: orig.count - index - 1, extent: orig.extent });
                     }
                     let leaf = if orig_gen == target_gen {
                         Node::leaf_uniform(runs, target_gen)
                     } else {
                         let mut gens = Vec::with_capacity(runs.len());
-                        if index > 0 { gens.push(orig_gen); }
+                        if has_left { gens.push(orig_gen); }
                         gens.push(target_gen);
-                        if index + 1 < orig.count { gens.push(orig_gen); }
+                        if has_right { gens.push(orig_gen); }
                         Node::leaf_with_gens(runs, LeafGens::Mixed(gens))
                     };
                     self.root = Root::Tree(Box::new(leaf));
@@ -508,8 +510,8 @@ impl RowExtentIndex {
         match old {
             Root::Empty => self.root = root_from_coalesced(new_runs, target_gen),
             Root::Single(orig, orig_gen) => {
-                if orig_gen == target_gen && new_runs.len() <= 1 {
-                    let mut buf = [Run::default_run(0); 3];
+                if orig_gen == target_gen && new_runs.len() <= INLINE_SINGLE_SPLICE_RUNS {
+                    let mut buf = [Run::default_run(0); INLINE_SINGLE_SPLICE_RUNS + 2];
                     let mut buf_len = 0usize;
                     if start > 0 {
                         push_coalesced_buf(
@@ -518,7 +520,7 @@ impl RowExtentIndex {
                             Run { count: start, extent: orig.extent },
                         );
                     }
-                    if let Some(&r) = new_runs.first() {
+                    for &r in new_runs {
                         push_coalesced_buf(&mut buf, &mut buf_len, r);
                     }
                     if end < orig.count {
@@ -530,7 +532,8 @@ impl RowExtentIndex {
                     }
                     self.root = root_from_coalesced(&buf[..buf_len], target_gen);
                 } else if orig_gen == target_gen {
-                    let mut combined = Vec::with_capacity(new_runs.len() + 2);
+                    let cap = new_runs.len() + usize::from(start > 0) + usize::from(end < orig.count);
+                    let mut combined = Vec::with_capacity(cap);
                     if start > 0 { push_coalesced(&mut combined, Run { count: start, extent: orig.extent }); }
                     for &r in new_runs { push_coalesced(&mut combined, r); }
                     if end < orig.count {
@@ -632,8 +635,10 @@ impl RowExtentIndex {
     }
 }
 
+const INLINE_SINGLE_SPLICE_RUNS: usize = 16;
+
 #[inline]
-fn push_coalesced_buf(buf: &mut [Run; 3], len: &mut usize, run: Run) {
+fn push_coalesced_buf(buf: &mut [Run], len: &mut usize, run: Run) {
     if run.count == 0 {
         return;
     }
