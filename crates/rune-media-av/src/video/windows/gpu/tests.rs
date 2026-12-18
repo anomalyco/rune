@@ -66,3 +66,20 @@ fn a_burst_of_seeks_that_draws_nothing_leaves_a_texture_for_the_last_seek() {
         slots.reclaim(&mut inbox);
     }
 }
+
+#[test]
+fn publish_slot_keeps_sequence_and_slot_unchanged_when_signal_fails() {
+    let mut seq = 4;
+    let mut slot_value = UNREAD;
+    // DXGI_ERROR_DEVICE_REMOVED (0x887A0005).
+    let err = publish_slot(&mut seq, &mut slot_value, 5, Err(HResult(0x887A_0005_u32 as i32)))
+        .expect_err("failed D3D11 Signal must fail the publish");
+    assert!(err.starts_with("signal video fence:"), "unexpected error: {err}");
+    assert_eq!(seq, 4);
+    assert_eq!(slot_value, UNREAD);
+    assert!(writable(1, slot_value, 4));
+
+    assert_eq!(publish_slot(&mut seq, &mut slot_value, 5, Ok(())), Ok(5));
+    assert_eq!(seq, 5);
+    assert_eq!(slot_value, 5);
+}

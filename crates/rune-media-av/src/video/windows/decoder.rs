@@ -712,9 +712,9 @@ impl Decoder {
                 if self.facts.hardware {
                     self.reader.confirm_hardware();
                 }
-                ring.copy(slot, texture, *index)
+                ring.copy(slot, texture, *index)?
             }
-            None => ring.upload(slot, &mf::nv12_bytes(sample, &picture)?),
+            None => ring.upload(slot, &mf::nv12_bytes(sample, &picture)?)?,
         };
         Ok((Pic::Gpu(planes, value), texture))
     }

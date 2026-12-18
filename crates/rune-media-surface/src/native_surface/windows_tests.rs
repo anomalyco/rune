@@ -807,3 +807,87 @@ fn shared_importer_reuses_cached_hal_wrappers_caps_opened_at_6_and_trims_idle_co
         "trim_unused must shrink idle CopyRing from COPY_SLOTS (3) down to 1"
     );
 }
+
+#[test]
+fn import_decoded_tracks_combined_shader_resource_state() {
+    use rune_gpu::win_com::{
+        D3D12_FENCE_FLAG_NONE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+    };
+
+    let Some(gpu) = Gpu::headless_wgpu() else {
+        return;
+    };
+    let Some(raw) = gpu.device.try_raw_d3d12_device() else {
+        return;
+    };
+    let Some(resource) = try_make_shared_d3d12_array(&gpu.device, 16, 16, 1, DXGI_FORMAT_NV12)
+    else {
+        return;
+    };
+    // SAFETY: plain non-shared fences on the live D3D12 device; `ready` is signaled to 1 before
+    // `import_decoded` queues a wait on value 1 so the command queue never blocks.
+    let (ready, release) = unsafe {
+        let ready: ID3D12Fence = raw.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        ready.Signal(1).unwrap();
+        let release: ID3D12Fence = raw.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        (ready, release)
+    };
+    let planes = Arc::new(DecodedPlanes {
+        resource,
+        size: [16, 16],
+        fences: Arc::new(VideoFences { ready, release }),
+        device: raw.as_raw() as usize,
+    });
+    let expected =
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    let mut importer = Importer::new(&gpu.device).unwrap();
+    let textures = importer.import_decoded(&gpu.queue, &planes, 1).unwrap();
+    for (plane, tex) in textures.iter().enumerate() {
+        let raw_tex = tex.raw_dx12().expect("DX12 decoded plane texture");
+        assert_eq!(raw_tex.committed_subresource_state(plane as u32), expected);
+    }
+
+    let mut renderer = SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let surface = NativeSurface::new();
+    surface.push_decoded(
+        planes.clone(),
+        1,
+        1,
+        Format::Nv12Video,
+        ColorInfo::default(),
+        Orient::default(),
+    );
+    let _ = render(
+        &gpu,
+        &mut renderer,
+        &[draw(&surface, [0.0, 0.0, 16.0, 16.0])],
+        (16, 16),
+    );
+    let drain_enc = gpu.device.create_command_encoder(&Default::default());
+    renderer.submit(&gpu.queue, drain_enc);
+    gpu.device
+        .poll(rune_gpu::PollType::wait_indefinitely())
+        .unwrap();
+    assert_eq!(surface.last_error(), None);
+    let cached = renderer
+        .windows_importer()
+        .unwrap()
+        .cached_decoded_planes(&planes)
+        .expect("renderer cached decoded NV12 planes");
+    for (plane, tex) in cached.iter().enumerate() {
+        let raw_tex = tex.raw_dx12().expect("DX12 decoded plane texture");
+        assert_eq!(raw_tex.committed_subresource_state(plane as u32), expected);
+    }
+    // SAFETY: plain read of the completed fence value after draining past `release_decoded`.
+    let completed = unsafe { planes.fences.release.GetCompletedValue() };
+    assert_ne!(
+        completed,
+        u64::MAX,
+        "release fence returned UINT64_MAX (DXGI device removed)"
+    );
+    assert!(
+        completed >= 1,
+        "expected release fence >= 1, got {completed}"
+    );
+}
