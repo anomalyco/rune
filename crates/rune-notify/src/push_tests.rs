@@ -142,6 +142,7 @@ fn support_endpoint_subscription_and_json_escaping() {
         "https://push.example.com:8443/v1?k=1",
         "https://[::1]/push",
         "https://[::1]:443/push",
+        "https://[2001:db8::1]/push",
         "HTTPS://EXAMPLE.COM:443",
         "https://example.com/push?a=@b",
     ] {
@@ -172,6 +173,8 @@ fn support_endpoint_subscription_and_json_escaping() {
         "https://[::1/push",
         "https://[::1]foo/push",
         "https://[::1]:/push",
+        "https://[invalid]/push",
+        "https://[:::]/push",
         "https://::1/push",
         "https://ex.com/\n",
         "https://ex.com/ a",

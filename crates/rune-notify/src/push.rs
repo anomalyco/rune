@@ -512,7 +512,7 @@ pub(crate) fn validate_endpoint(endpoint: &str) -> Result<String, PushError> {
                 "PushSubscription endpoint has an unterminated IPv6 host".into(),
             ));
         };
-        if inner.contains(['[', ']']) {
+        if inner.parse::<std::net::Ipv6Addr>().is_err() {
             return Err(PushError::Failed(
                 "PushSubscription endpoint has an invalid IPv6 host".into(),
             ));
