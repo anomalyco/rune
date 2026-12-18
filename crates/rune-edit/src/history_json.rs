@@ -952,9 +952,9 @@ mod tests {
         assert!(!retained.is_empty());
         let (mut rw, mut ra) = retained.clear_and_take_buffers();
         assert!(!rw.is_empty());
+        super::wipe_tape_buffers(&mut rw, &mut ra);
         let (rw_ptr, rw_cap) = (rw.as_ptr(), rw.capacity());
         let (ra_ptr, ra_cap) = (ra.as_ptr(), ra.capacity());
-        super::wipe_tape_buffers(&mut rw, &mut ra);
         // SAFETY: `wipe_tape_buffers` wrote zeros across all `rw_cap` words of `rw` at `rw_ptr`.
         let raw_rw = unsafe { std::slice::from_raw_parts(rw_ptr, rw_cap) };
         // SAFETY: `wipe_tape_buffers` wrote zeros across all `ra_cap` bytes of `ra` at `ra_ptr`.
