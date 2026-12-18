@@ -17,17 +17,18 @@ use super::super::web_math::{
     },
 };
 
+pub(super) fn side_has_scheduled_gpu_recovery(side: &super::super::gpu::GpuSide) -> bool {
+    side.gpu.is_lost()
+        || matches!(
+            super::super::gpu::surface_health(side),
+            web_math::SurfaceHealth::WaitingRetry { .. } | web_math::SurfaceHealth::Unconfigured
+        )
+}
+
 impl WebFrameHost<'_> {
     pub(super) fn has_scheduled_gpu_recovery(&self) -> bool {
         match &self.r.draw {
-            Draw::Gpu(side) => {
-                side.gpu.is_lost()
-                    || matches!(
-                        super::super::gpu::surface_health(side),
-                        web_math::SurfaceHealth::WaitingRetry { .. }
-                            | web_math::SurfaceHealth::Unconfigured
-                    )
-            }
+            Draw::Gpu(side) => side_has_scheduled_gpu_recovery(side),
             Draw::ContextLost => true,
             Draw::Cpu { .. } | Draw::HandingOver(_) | Draw::TerminalFailed | Draw::Moving => false,
         }
@@ -43,12 +44,19 @@ impl WebFrameHost<'_> {
         self.r.cpu_blocked_on_gpu = true;
         self.r.note_covered_dirty();
         self.cpu_needs_gpu_at = Some(self.now.unwrap_or_else(crate::time::Instant::now));
-        let hidden = self
-            .window
-            .html_canvas()
-            .as_ref()
-            .is_some_and(super::super::health::canvas_hidden_or_detached);
-        let covered = hidden || self.r.is_covered_now();
+        let live_collapsed = self.window.html_canvas().as_ref().is_none_or(|c| {
+            let rect = c.get_bounding_client_rect();
+            web_math::cpu_canvas::canvas_live_box_collapsed(
+                super::super::health::canvas_hidden_or_detached(c),
+                (c.client_width(), c.client_height()),
+                (rect.width(), rect.height()),
+            )
+        });
+        if live_collapsed && !self.r.suspended {
+            self.r.frame_touch.mark_full();
+            self.window.reset_cached_size();
+        }
+        let covered = live_collapsed || self.r.is_covered_now();
         if web_math::cpu_canvas::should_fail_cpu_pre_present(
             self.r.presented,
             self.r.suspended,
@@ -58,7 +66,7 @@ impl WebFrameHost<'_> {
         ) {
             self.fatal_error =
                 Some(format!("CPU canvas could not paint initial frame ({})", why.name()));
-            self.fatal_kind = super::FrameFatalKind::CpuPaint;
+            self.fatal_kind = super::FrameFatalKind::CpuPaint(reason);
         }
     }
 

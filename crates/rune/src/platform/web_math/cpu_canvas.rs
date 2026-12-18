@@ -684,6 +684,45 @@ pub(crate) const fn should_fail_cpu_pre_present(
         )
 }
 
+/// Whether a fatal pre-Frame-0 `CpuCanvas::paint` error should emit `runegpufallback` /
+/// `App::on_gpu_fallback` for `reason`.
+///
+/// Always `false`: `CpuOnly` explicitly excludes GPU fallback notifications, and every permanent
+/// fallback reason (`InitFailed`, `ShaderFailed`, `HandoverTimedOut`, `WebGpuExhausted`) already
+/// emitted `runegpufallback` when transitioning onto the CPU canvas.
+#[inline]
+pub(crate) const fn cpu_fatal_notifies_gpu_fallback(reason: super::draw_mode::CpuReason) -> bool {
+    use super::draw_mode::CpuReason;
+    match reason {
+        CpuReason::CpuOnly
+        | CpuReason::InitFailed
+        | CpuReason::ShaderFailed
+        | CpuReason::HandoverTimedOut
+        | CpuReason::WebGpuExhausted
+        | CpuReason::PendingGpu
+        | CpuReason::WebGpuRecovering
+        | CpuReason::WebGlLost => false,
+    }
+}
+
+/// Whether a canvas's live DOM layout box is detached, hidden, or zero-sized (including CSS
+/// `transform: scale(0)` or zero `clientWidth`/`clientHeight` before `ResizeObserver` delivers
+/// `Resized(0, 0)`).
+#[inline]
+pub(crate) fn canvas_live_box_collapsed(
+    hidden_or_detached: bool,
+    client: (i32, i32),
+    bounding: (f64, f64),
+) -> bool {
+    hidden_or_detached
+        || client.0 <= 0
+        || client.1 <= 0
+        || !bounding.0.is_finite()
+        || !bounding.1.is_finite()
+        || bounding.0 <= 0.0
+        || bounding.1 <= 0.0
+}
+
 #[cfg(test)]
 #[path = "cpu_canvas_tests.rs"]
 mod tests;

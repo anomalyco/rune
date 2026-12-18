@@ -18,7 +18,7 @@ pub(super) use super::panic_hook::run_with_island_recovery;
 pub(super) use super::surface::{CPU_MAX_DIM, ResizeRedraw, band_css, set_band_height};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum FrameFatalKind { Generic, Swapchain, CpuPaint }
+pub(super) enum FrameFatalKind { Generic, Swapchain, CpuPaint(web_math::draw_mode::CpuReason) }
 
 enum WebDrawable {
     Cpu,
@@ -350,6 +350,7 @@ impl FrameHost for WebFrameHost<'_> {
             self.r.sync_retained_present_before_render();
             if let Some(side) = self.r.draw.gpu_mut() { side.renderer.clear_staged_pose(); }
         }
+        let (presented, covered) = (self.r.presented, self.r.is_covered_now());
         match (&mut self.r.draw, drawable) {
             (Draw::Cpu { .. }, WebDrawable::Cpu) => RenderPrep::Ready(PreparedWeb::Cpu),
             (Draw::HandingOver(h), WebDrawable::Cpu) => {
@@ -400,8 +401,12 @@ impl FrameHost for WebFrameHost<'_> {
                                 Some(self.r.window_key.as_str()),
                                 &msg,
                             );
-                            if web_math::web_miss_action(missed) == web_math::WebMissAction::RetryNextFrame {
-                                self.retry_handover = true;
+                            match web_math::handover_machine::handover_miss_action(missed, presented, covered, quiet::side_has_scheduled_gpu_recovery(side)) {
+                                web_math::handover_machine::HandoverMissAction::RetryNextFrame => self.retry_handover = true,
+                                web_math::handover_machine::HandoverMissAction::FailHandover => {
+                                    self.handover_gpu_error |= state.step(seq, HandoverEvent::GpuError).into_iter().any(|e| e == HandoverEffect::FailGpuError);
+                                }
+                                web_math::handover_machine::HandoverMissAction::Wait => {}
                             }
                             None
                         }

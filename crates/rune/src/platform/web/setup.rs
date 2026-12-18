@@ -93,30 +93,38 @@ pub(super) fn error_with_options(
     }) {
         return;
     }
+    let parent = target.and_then(|canvas| canvas.parent_node());
+    let placement = web_math::gpu_recovery::error_overlay_placement(embedded, parent.is_some());
+    if placement == web_math::gpu_recovery::ErrorOverlayPlacement::ConsoleOnly {
+        return;
+    }
     if let Ok(label) = doc.create_element("pre") {
         label.set_attribute("data-rune-error", "").ok();
         label.set_text_content(Some(message));
-        if embedded
-            && let Some(canvas) = target
-            && let Some(parent) = canvas.parent_node()
-        {
-            label
-                .set_attribute(
-                    "style",
-                    "margin:0;padding:16px;white-space:pre-wrap;background:Canvas;color:CanvasText;border:1px solid #444;border-radius:8px",
-                )
-                .ok();
-            parent.insert_before(&label, Some(canvas)).ok();
-            return;
-        }
-        if let Some(body) = doc.body() {
-            label
-                .set_attribute(
-                    "style",
-                    "position:fixed;inset:0;z-index:2147483647;padding:24px;white-space:pre-wrap;background:Canvas;color:CanvasText",
-                )
-                .ok();
-            body.append_child(&label).ok();
+        match placement {
+            web_math::gpu_recovery::ErrorOverlayPlacement::Inline => {
+                if let (Some(canvas), Some(parent)) = (target, parent) {
+                    label
+                        .set_attribute(
+                            "style",
+                            "margin:0;padding:16px;white-space:pre-wrap;background:Canvas;color:CanvasText;border:1px solid #444;border-radius:8px",
+                        )
+                        .ok();
+                    parent.insert_before(&label, Some(canvas)).ok();
+                }
+            }
+            web_math::gpu_recovery::ErrorOverlayPlacement::FullPage => {
+                if let Some(body) = doc.body() {
+                    label
+                        .set_attribute(
+                            "style",
+                            "position:fixed;inset:0;z-index:2147483647;padding:24px;white-space:pre-wrap;background:Canvas;color:CanvasText",
+                        )
+                        .ok();
+                    body.append_child(&label).ok();
+                }
+            }
+            web_math::gpu_recovery::ErrorOverlayPlacement::ConsoleOnly => {}
         }
     }
 }

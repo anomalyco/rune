@@ -652,3 +652,87 @@ fn initial_suspended_startup_wake_requests_cached_size_reset_for_same_size_retur
     assert!(old_size.replace((0, 0)) == (0, 0), "still-zero layout stays suppressed");
     assert!(old_size.replace((1080, 2400)) != (1080, 2400), "returning to prior size emits Resized");
 }
+
+#[test]
+fn handover_miss_action_fails_handover_on_fatal_miss_without_recovery() {
+    use super::handover_machine::{
+        HandoverEffect, HandoverEvent, HandoverMissAction, HandoverState, handover_miss_action,
+    };
+
+    assert_eq!(handover_miss_action(Missed::Timeout, false, false, false), HandoverMissAction::RetryNextFrame);
+    assert_eq!(handover_miss_action(Missed::Outdated, false, false, false), HandoverMissAction::RetryNextFrame);
+    assert_eq!(handover_miss_action(Missed::Occluded, false, false, false), HandoverMissAction::Wait);
+    assert_eq!(handover_miss_action(Missed::Unconfigured, false, true, true), HandoverMissAction::Wait);
+
+    for (presented, covered, recovery) in [
+        (false, false, false),
+        (false, false, true),
+        (false, true, false),
+        (true, false, false),
+        (true, true, false),
+        (true, true, true),
+    ] {
+        assert_eq!(
+            handover_miss_action(Missed::Unconfigured, presented, covered, recovery),
+            HandoverMissAction::FailHandover,
+            "mismatch for presented={presented}, covered={covered}, recovery={recovery}",
+        );
+    }
+
+    for initial in [HandoverState::Building { built: true }, HandoverState::ReadyToFlip] {
+        let (mut seq, mut state) = (crate::machine::Seq::default(), initial);
+        let effects: Vec<_> = state.step(&mut seq, HandoverEvent::GpuError).into_iter().collect();
+        assert_eq!(effects, vec![HandoverEffect::FailGpuError]);
+        assert_eq!(state, HandoverState::Failed);
+    }
+}
+
+#[test]
+fn cpu_pre_present_fatal_never_emits_gpu_fallback_notification() {
+    use super::cpu_canvas::cpu_fatal_notifies_gpu_fallback;
+    use super::draw_mode::CpuReason;
+
+    for reason in [
+        CpuReason::CpuOnly,
+        CpuReason::InitFailed,
+        CpuReason::ShaderFailed,
+        CpuReason::HandoverTimedOut,
+        CpuReason::WebGpuExhausted,
+        CpuReason::PendingGpu,
+        CpuReason::WebGpuRecovering,
+        CpuReason::WebGlLost,
+    ] {
+        assert!(!cpu_fatal_notifies_gpu_fallback(reason), "{reason:?} must not emit runegpufallback");
+    }
+}
+
+#[test]
+fn canvas_live_box_collapsed_suppresses_pre_present_cpu_fatal_despite_cached_size() {
+    use super::cpu_canvas::{canvas_live_box_collapsed, should_fail_cpu_pre_present};
+    use super::draw_mode::CpuReason;
+
+    assert!(canvas_live_box_collapsed(true, (400, 800), (400.0, 800.0)));
+    assert!(canvas_live_box_collapsed(false, (0, 800), (400.0, 800.0)));
+    assert!(canvas_live_box_collapsed(false, (400, 0), (400.0, 800.0)));
+    assert!(canvas_live_box_collapsed(false, (-1, 800), (400.0, 800.0)));
+    assert!(canvas_live_box_collapsed(false, (400, 800), (0.0, 800.0)));
+    assert!(canvas_live_box_collapsed(false, (400, 800), (400.0, 0.0)));
+    assert!(canvas_live_box_collapsed(false, (400, 800), (f64::NAN, 800.0)));
+    assert!(canvas_live_box_collapsed(false, (400, 800), (400.0, f64::INFINITY)));
+    assert!(!canvas_live_box_collapsed(false, (400, 800), (400.0, 800.0)));
+
+    let collapsed = canvas_live_box_collapsed(false, (0, 0), (0.0, 0.0));
+    assert!(!should_fail_cpu_pre_present(false, false, collapsed, (1080, 2400), CpuReason::InitFailed));
+    let visible = canvas_live_box_collapsed(false, (412, 915), (412.0, 915.0));
+    assert!(should_fail_cpu_pre_present(false, false, visible, (1080, 2400), CpuReason::InitFailed));
+}
+
+#[test]
+fn error_overlay_placement_never_covers_host_page_for_embedded_islands() {
+    use super::gpu_recovery::{ErrorOverlayPlacement, error_overlay_placement};
+
+    assert_eq!(error_overlay_placement(true, false), ErrorOverlayPlacement::ConsoleOnly);
+    assert_eq!(error_overlay_placement(true, true), ErrorOverlayPlacement::Inline);
+    assert_eq!(error_overlay_placement(false, false), ErrorOverlayPlacement::FullPage);
+    assert_eq!(error_overlay_placement(false, true), ErrorOverlayPlacement::FullPage);
+}

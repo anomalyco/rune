@@ -157,7 +157,7 @@ impl Browser {
     /// Handles a fatal error reported by `WebFrameHost`: routes swapchain acquisition failures
     /// through [`Self::handle_swapchain_error`] (falling back to `CpuCanvas` on full-window
     /// `CpuFirst` pages instead of terminating the loop), latches `GpuLossPolicy::Terminal`, and
-    /// reports fatal pre-Frame-0 CPU paint failures via [`Self::fail_gpu_fatal`].
+    /// reports fatal pre-Frame-0 CPU paint failures via [`Self::fail_cpu_pre_present_fatal`].
     pub(super) fn finish_frame_fatal(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -176,8 +176,8 @@ impl Browser {
             self.enter_terminal_gpu_loss(msg);
             return;
         }
-        if kind == super::frame::FrameFatalKind::CpuPaint {
-            self.fail_gpu_fatal(event_loop, crate::GpuFallbackStage::Init, &msg, &msg);
+        if let super::frame::FrameFatalKind::CpuPaint(cpu_reason) = kind {
+            self.fail_cpu_pre_present_fatal(event_loop, cpu_reason, &msg);
             return;
         }
         super::error(
@@ -201,7 +201,7 @@ impl Browser {
         reason: &str,
         message: &str,
     ) {
-        self.fail_gpu_fatal_inner(event_loop, stage, reason, message, false);
+        self.fail_gpu_fatal_inner(event_loop, Some((stage, reason)), message, false);
     }
 
     /// Fatal handler for per-canvas `Loss::SwapchainError`: when an inline primary canvas shares
@@ -215,14 +215,28 @@ impl Browser {
         reason: &str,
         message: &str,
     ) {
-        self.fail_gpu_fatal_inner(event_loop, stage, reason, message, true);
+        self.fail_gpu_fatal_inner(event_loop, Some((stage, reason)), message, true);
+    }
+
+    /// Fatal handler for an unrecoverable pre-Frame-0 `CpuCanvas::paint` failure. Omits
+    /// `runegpufallback` / `App::on_gpu_fallback` (excluded under `CpuFirst::Only`, and already
+    /// dispatched when any permanent GPU-failure fallback entered `Draw::Cpu`), and preserves live
+    /// sibling islands instead of exiting the shared event loop.
+    fn fail_cpu_pre_present_fatal(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        cpu_reason: web_math::draw_mode::CpuReason,
+        message: &str,
+    ) {
+        let fallback = web_math::cpu_canvas::cpu_fatal_notifies_gpu_fallback(cpu_reason)
+            .then_some((crate::GpuFallbackStage::Init, message));
+        self.fail_gpu_fatal_inner(event_loop, fallback, message, true);
     }
 
     fn fail_gpu_fatal_inner(
         &mut self,
         event_loop: &ActiveEventLoop,
-        stage: crate::GpuFallbackStage,
-        reason: &str,
+        fallback: Option<(crate::GpuFallbackStage, &str)>,
         message: &str,
         preserve_siblings: bool,
     ) {
@@ -230,7 +244,8 @@ impl Browser {
         self.borrowed.give_back_styles();
         let canvas_hidden_before = canvas.as_ref().is_some_and(health::canvas_hidden_or_detached);
         self.shared.set_window_error(Some(message.to_owned()));
-        let fallback_prevented = self.notify_gpu_fallback(stage, reason);
+        let fallback_prevented =
+            fallback.is_some_and(|(stage, reason)| self.notify_gpu_fallback(stage, reason));
         let canvas_hidden_after = canvas.as_ref().is_some_and(health::canvas_hidden_or_detached);
         let quitting = self.shared.quitting.load(Ordering::Acquire);
         error_with_options(

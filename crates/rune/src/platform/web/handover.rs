@@ -410,6 +410,10 @@ impl Browser {
             if let Some(cpu) = r.draw.cpu_mut() {
                 cpu.set_cap(web_math::cpu_canvas::CpuBackingCap::Permanent);
             }
+            if !r.presented {
+                r.frame_touch.mark_full();
+                r.note_covered_dirty();
+            }
             r.window_key.clone()
         });
         self.request_primary_redraw();

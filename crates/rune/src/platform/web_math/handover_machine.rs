@@ -238,6 +238,38 @@ impl HandoverState {
     }
 }
 
+/// Action taken when `gpu::acquire_texture` misses while `Draw::HandingOver` is preparing a
+/// GPU verification or flip frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HandoverMissAction {
+    /// Transient miss (`Timeout`): keep painting on CPU and retry hand-over next rAF.
+    RetryNextFrame,
+    /// Fatal acquisition miss (`Missed::Unconfigured`) without scheduled recovery: fail hand-over
+    /// closed so the page transitions to `Draw::Cpu` (`InitFailed`) instead of stalling.
+    FailHandover,
+    /// Covered/occluded or suppressed pre-present miss with scheduled recovery: wait quietly.
+    Wait,
+}
+
+/// Classifies a missed GPU texture acquisition during `Draw::HandingOver`.
+#[inline]
+pub(crate) fn handover_miss_action(
+    missed: crate::window::Missed,
+    presented: bool,
+    covered: bool,
+    recovery_scheduled: bool,
+) -> HandoverMissAction {
+    match super::web_miss_action(missed) {
+        super::WebMissAction::RetryNextFrame => HandoverMissAction::RetryNextFrame,
+        super::WebMissAction::Fatal
+            if !super::should_suppress_fatal_web_miss(presented, covered, recovery_scheduled) =>
+        {
+            HandoverMissAction::FailHandover
+        }
+        super::WebMissAction::Fatal | super::WebMissAction::CoveredOnly => HandoverMissAction::Wait,
+    }
+}
+
 /// Explicit state machine driving non-blocking WebGL2 `Device::poll(PollType::Poll)` on
 /// `requestAnimationFrame` turns until an async wgpu callback (`on_submitted_work_done` or
 /// `map_async`) completes, fails, is cancelled, or exhausts its polling budget.

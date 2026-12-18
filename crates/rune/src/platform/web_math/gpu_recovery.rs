@@ -130,6 +130,35 @@ pub(crate) const fn should_show_error_overlay(ctx: ErrorOverlayContext) -> bool 
         && !ctx.quitting
 }
 
+/// Where `setup::error_with_options` should mount a `<pre data-rune-error>` element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ErrorOverlayPlacement {
+    /// Embedded island with a live parent node: insert inline before the canvas.
+    Inline,
+    /// Non-embedded full-page app: attach a full-viewport `position: fixed` overlay to `body`.
+    FullPage,
+    /// Embedded island without a mounted canvas/parent: log to `console.error` only so the host
+    /// page is never covered by a full-viewport overlay.
+    ConsoleOnly,
+}
+
+/// Chooses the DOM placement for a default fatal error overlay.
+#[inline]
+pub(crate) const fn error_overlay_placement(
+    embedded: bool,
+    has_parent: bool,
+) -> ErrorOverlayPlacement {
+    if embedded {
+        if has_parent {
+            ErrorOverlayPlacement::Inline
+        } else {
+            ErrorOverlayPlacement::ConsoleOnly
+        }
+    } else {
+        ErrorOverlayPlacement::FullPage
+    }
+}
+
 /// Explicit state machine for bounded WebGPU device-loss re-acquisition under
 /// `GpuLossPolicy::Recover`.
 ///
