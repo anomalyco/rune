@@ -214,6 +214,7 @@ impl AppDragState {
     #[inline] #[doc(hidden)] pub fn pending_path(&self) -> Option<&str> { match &self.phase { AppDragPhase::Pending { path, .. } => Some(path.as_str()), _ => None } }
     #[inline] #[doc(hidden)] pub fn owns_active(&self) -> bool { matches!(&self.phase, AppDragPhase::Dragging { id, .. } if global::is_global_id(*id)) }
     #[inline] #[doc(hidden)] pub fn has_hover(&self) -> bool { self.hovered.is_some() }
+    #[inline] #[doc(hidden)] pub fn hovered_path(&self) -> Option<&types::NodePath> { self.hovered.as_ref().map(|h| &h.path) }
 
     #[doc(hidden)] pub fn rebind_path(&mut self, old: &str, next: &str) {
         if let AppDragPhase::Pending { path, .. } = &mut self.phase

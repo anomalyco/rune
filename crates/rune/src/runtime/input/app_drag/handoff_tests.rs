@@ -655,13 +655,12 @@ fn hover_hit_pressing_observer_and_app_drag_share_node_path() {
         drag_rt
             .pointer
             .app_drag
-            .hovered
-            .as_ref()
-            .map(|h| h.path.as_str().as_ptr()),
+            .hovered_path()
+            .map(|p| p.as_str().as_ptr()),
         Some(folder_ptr)
     );
     drag_rt.pointer_up(120.0, 30.0);
     drag_rt.frame(2.0 / 60.0);
     assert!(matches!(drag_rt.pointer.app_drag.phase, AppDragPhase::Idle));
-    assert!(drag_rt.pointer.app_drag.hovered.is_none());
+    assert!(!drag_rt.pointer.app_drag.has_hover());
 }
