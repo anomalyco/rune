@@ -507,7 +507,7 @@ impl LayerSurface {
     /// any due held-key repeat.
     pub fn dispatch(&mut self) -> Changes {
         let armed = self.state.repeat.attempt();
-        self.turn();
+        self.turn(true);
         if !self.is_ending() && let Some(attempt) = armed {
             self.state.fire_repeat(attempt, crate::time::now());
         }
@@ -525,7 +525,7 @@ impl LayerSurface {
     /// frees an undispatched event without closing its fd, so a queue left alone leaks every
     /// `wl_keyboard.keymap` (each virtual keyboard a paste tool makes sends a few).
     pub fn drain(&mut self) -> Option<CloseKind> {
-        self.turn();
+        self.turn(false);
         self.state.step_repeat(repeat::Event::Stop);
         self.state.reset_compose();
         self.state.step_pointer(pointer::Event::Reset);
@@ -536,7 +536,7 @@ impl LayerSurface {
         self.state.readiness.close_kind()
     }
 
-    fn turn(&mut self) {
+    fn turn(&mut self, deliver_dnd: bool) {
         let was_closed = self.state.readiness.closed();
         if was_closed {
             self.key_watchdog = None;
@@ -565,9 +565,10 @@ impl LayerSurface {
             self.state.step_readiness(readiness::Event::CloseSyncDone, self.globals.conn(), &qh);
         }
         self.reconcile_catcher();
-        self.pump_dnd();
-        if self.state.readiness.closed() {
+        if self.is_ending() {
             self.teardown_dnd(true);
+        } else {
+            self.pump_dnd_inner(deliver_dnd);
         }
         if !self.state.readiness.closed()
             && self.key_watchdog.as_ref().is_some_and(key_watchdog::KeyWatchdog::take_released)
@@ -673,7 +674,6 @@ impl Drop for LayerSurface {
         self.state.reset_text_input_gone();
         if self.globals.is_dead() {
             self.state.dnd.abandon_dead_display();
-            self.globals.dnd.abandon_dead_display();
             std::mem::forget(self.state.frame_callback.take());
             std::mem::forget(std::mem::take(&mut self.state.close_sync));
             return;

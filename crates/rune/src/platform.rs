@@ -528,6 +528,9 @@ pub mod layer_shell {
     #[allow(unsafe_code)]
     mod dnd_tests;
     #[cfg(test)]
+    #[path = "layer_shell/dnd_routing_tests.rs"]
+    mod dnd_routing_tests;
+    #[cfg(test)]
     #[path = "layer_shell_tests.rs"]
     mod tests;
     #[cfg(test)]

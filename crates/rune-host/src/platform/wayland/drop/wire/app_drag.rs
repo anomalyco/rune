@@ -236,7 +236,7 @@ impl QueueState {
             Event::Enter { serial, surface: surface_id, target: None, x, y, offer: None },
         );
         let Some(info) = offer.as_ref() else { return false };
-        let target = self.windows.token(surface_id);
+        let target = self.app_drag.steps.entries.get(&surface_id).map(|&(token, _)| token);
         self.step_app_drag(AdEvent::OfferEnter {
             seat: seat_name,
             offer: info.id,

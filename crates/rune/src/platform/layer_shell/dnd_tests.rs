@@ -20,7 +20,7 @@ use crate::platform::wayland::wire_test_support::{host_read_once, push_str, push
 use crate::window::FileStep;
 use crate::{KeyPolicy, OverlayInput, OverlayOptions};
 
-fn placement() -> Placement {
+pub(super) fn placement() -> Placement {
     Placement {
         size: (320.0, 120.0),
         edge: ScreenEdge::Top,
@@ -30,7 +30,7 @@ fn placement() -> Placement {
     }
 }
 
-fn fixed_u32(v: f32) -> u32 {
+pub(super) fn fixed_u32(v: f32) -> u32 {
     ((v * 256.0) as i32) as u32
 }
 
@@ -144,7 +144,7 @@ fn recv_chunk(stream: &UnixStream, buf: &mut Vec<u8>, fds: &mut Vec<OwnedFd>) ->
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum DndWire {
+pub(super) enum DndWire {
     Bind { iface: String, version: u32 },
     GetDataDevice { device_id: u32, seat_id: u32 },
     DataDeviceRelease { device_id: u32 },
@@ -162,19 +162,19 @@ enum DndWire {
 }
 
 #[derive(Default)]
-struct ServerState {
-    events: Vec<DndWire>,
+pub(super) struct ServerState {
+    pub(super) events: Vec<DndWire>,
     surface_id: u32,
-    surface_ids: Vec<u32>,
+    pub(super) surface_ids: Vec<u32>,
     pointer_id: u32,
     keyboard_id: u32,
-    data_device_id: u32,
+    pub(super) data_device_id: u32,
     source_id: u32,
     receive_payload: Option<Vec<u8>>,
 }
 
-struct WireLog {
-    shared: Mutex<ServerState>,
+pub(super) struct WireLog {
+    pub(super) shared: Mutex<ServerState>,
     notify: Condvar,
 }
 
@@ -192,7 +192,7 @@ impl WireLog {
         self.notify.notify_all();
     }
 
-    fn wait_for(&self, pred: impl Fn(&ServerState) -> bool) -> Vec<DndWire> {
+    pub(super) fn wait_for(&self, pred: impl Fn(&ServerState) -> bool) -> Vec<DndWire> {
         let deadline = crate::time::now() + Duration::from_secs(2);
         let mut s = self.shared.lock().unwrap();
         while !pred(&s) {
@@ -206,7 +206,7 @@ impl WireLog {
     }
 }
 
-fn spawn_dnd_compositor(
+pub(super) fn spawn_dnd_compositor(
     server: UnixStream,
     ddm_version: u32,
     receive_payload: Option<Vec<u8>>,
