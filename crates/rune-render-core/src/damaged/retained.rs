@@ -13,9 +13,11 @@ use rune_core::time::Instant;
 use std::time::Duration;
 
 mod blit;
+mod cadence;
 mod policy;
 pub mod purge;
 pub use self::blit::{Blit, Clear, OffsetBlit};
+pub use self::cadence::UnfocusedCadence;
 pub use self::policy::{
     ACTIVE_TRIM_BEHIND_MAX_AGE, ACTIVE_TRIM_CURRENT_MAX_AGE, ACTIVE_TRIM_RELEASE_FRAMES,
     APPLE_TBDR_BEHIND_RELEASE_FRAMES, APPLE_TBDR_GATE_MIN_BYTES, APPLE_TBDR_RETAINED_MAX_BYTES,
@@ -197,6 +199,8 @@ pub enum RetainedState {
     Cold,
     /// Unallocated while unfocused since `since`: suppresses non-scroll allocations until focus.
     ColdUnfocused { since: Instant },
+    /// Cadence-gated re-arming sub-state for a cold unfocused window emitting `>= 4 Hz` partials.
+    UnfocusedCadence(UnfocusedCadence),
     /// Apple Silicon TBDR `> 8 MiB` small-area streak gate awaiting consecutive `<= 20%` frames.
     TbdrGate(TbdrDamageGate),
     /// First eligible partial-damage frame armed for `spec` (draws whole directly, no allocation).
@@ -247,6 +251,9 @@ pub enum RetainedEvent {
     /// A validated GPU scroll-blit frame is being armed for `spec`, preserving 2-frame priming
     /// on TBDR policies instead of waiting on `TbdrDamageGate`.
     ArmScroll { spec: RetainedSpec },
+    /// A non-synthetic partial-damage frame is being armed while unfocused for `spec`, gated by
+    /// [`UNFOCUSED_ACTIVE_PARTIAL_MAX_INTERVAL`] (`250 ms`, `>= 4 Hz`).
+    ArmPartial { spec: RetainedSpec, armed_pixels: u64 },
     /// An armed draw is beginning GPU encoding (demotes `Current` to `Behind` until completion so
     /// a mid-draw panic leaves the next frame to catch up whole).
     BeginDraw,
@@ -378,35 +385,6 @@ impl RetainedState {
         (effect, retired)
     }
 
-    #[inline]
-    pub(super) fn unfocused_since(&self) -> Option<Instant> {
-        match self {
-            Self::ColdUnfocused { since }
-            | Self::PrimingUnfocused { since, .. }
-            | Self::PrimedUnfocused { since, .. } => Some(*since),
-            Self::Behind { unfocused_since, .. } | Self::Current { unfocused_since, .. } => {
-                *unfocused_since
-            }
-            Self::Cold | Self::TbdrGate(_) | Self::Priming(_) | Self::Primed(_) => None,
-        }
-    }
-
-    /// Whether non-scroll partial-damage arming is suppressed while unfocused (no retained
-    /// texture allocated). Unfocused scroll-blit arming (`ArmScroll`) remains allowed.
-    #[inline]
-    pub fn is_suppressed_unfocused(&self) -> bool {
-        matches!(self, Self::ColdUnfocused { .. } | Self::PrimingUnfocused { .. } | Self::PrimedUnfocused { .. })
-    }
-
-    /// Whether the window has been continuously unfocused for at least
-    /// [`UNFOCUSED_RETAINED_RELEASE_AFTER`] (`2 s`).
-    #[inline]
-    pub fn is_sustained_unfocused(&self, now: Instant) -> bool {
-        self.unfocused_since().is_some_and(|since| {
-            now.saturating_duration_since(since) >= UNFOCUSED_RETAINED_RELEASE_AFTER
-        })
-    }
-
     fn release(&mut self) -> Option<Retained> {
         match std::mem::take(self) {
             Self::Behind { retained, .. } | Self::Current { retained, .. } => Some(retained),
@@ -423,26 +401,15 @@ impl RetainedState {
         retired
     }
 
-    #[inline]
-    pub(super) fn is_retained_unfocused_expired(&self, now: Instant) -> bool {
-        let keep_until = match self {
-            Self::Behind { cadence_keep_until, .. } | Self::Current { cadence_keep_until, .. } => {
-                *cadence_keep_until
-            }
-            _ => None,
-        };
-        policy::is_unfocused_retained_expired(
-            self.unfocused_since(),
-            keep_until,
-            now,
-            UNFOCUSED_RETAINED_RELEASE_AFTER,
-        )
-    }
-
     fn active_trim_due(&self, now: Instant) -> bool {
         if self.is_retained_unfocused_expired(now) {
             return self.as_allocated().is_some()
-                || matches!(self, Self::PrimingUnfocused { .. } | Self::PrimedUnfocused { .. });
+                || matches!(
+                    self,
+                    Self::PrimingUnfocused { .. }
+                        | Self::PrimedUnfocused { .. }
+                        | Self::UnfocusedCadence(_)
+                );
         }
         match self {
             Self::Behind { behind_since, last_partial_at, frames_since_partial, .. } => {
@@ -545,10 +512,22 @@ impl RetainedState {
                 }
                 return self.arm(spec, 0, true, false, policy);
             }
+            RetainedEvent::ArmPartial { spec, armed_pixels } => {
+                return self.step_arm_partial(spec, armed_pixels, policy, now);
+            }
             RetainedEvent::WindowFocus { focused: true } => match self {
-                Self::ColdUnfocused { .. } => *self = Self::Cold,
-                Self::PrimingUnfocused { spec, .. } => *self = Self::Priming(*spec),
-                Self::PrimedUnfocused { spec, .. } => *self = Self::Primed(*spec),
+                Self::ColdUnfocused { .. }
+                | Self::UnfocusedCadence(
+                    UnfocusedCadence::Pending { .. } | UnfocusedCadence::Observed { .. },
+                ) => *self = Self::Cold,
+                Self::PrimingUnfocused { spec, .. }
+                | Self::UnfocusedCadence(UnfocusedCadence::Priming { spec, .. }) => {
+                    *self = Self::Priming(*spec);
+                }
+                Self::PrimedUnfocused { spec, .. }
+                | Self::UnfocusedCadence(UnfocusedCadence::Primed { spec, .. }) => {
+                    *self = Self::Primed(*spec);
+                }
                 Self::Behind { retained, unfocused_since, cadence_keep_until, .. }
                 | Self::Current { retained, unfocused_since, cadence_keep_until, .. } => {
                     *unfocused_since = None;
@@ -568,6 +547,11 @@ impl RetainedState {
                     Self::ColdUnfocused { .. }
                     | Self::PrimingUnfocused { .. }
                     | Self::PrimedUnfocused { .. } => {}
+                    Self::UnfocusedCadence(gate) if gate.is_stale(t) => {
+                        let since = gate.since();
+                        *self = Self::ColdUnfocused { since };
+                    }
+                    Self::UnfocusedCadence(_) => {}
                     Self::Behind { unfocused_since, .. } | Self::Current { unfocused_since, .. } => {
                         unfocused_since.get_or_insert(t);
                         if self.is_retained_unfocused_expired(t) {
@@ -597,6 +581,15 @@ impl RetainedState {
                     Self::PrimingUnfocused { spec, since } => {
                         Self::PrimedUnfocused { spec, since }
                     }
+                    Self::UnfocusedCadence(UnfocusedCadence::Priming {
+                        spec,
+                        since,
+                        last_partial_at,
+                    }) => Self::UnfocusedCadence(UnfocusedCadence::Primed {
+                        spec,
+                        since,
+                        last_partial_at,
+                    }),
                     Self::Behind {
                         retained,
                         frames_since_partial,
@@ -643,6 +636,9 @@ impl RetainedState {
             }
             RetainedEvent::DrawFailedOrUnarmed => {
                 let t = now();
+                if self.settle_unfocused_cadence_unarmed(t) {
+                    return (RetainedEffect::None, None);
+                }
                 if self.is_retained_unfocused_expired(t) {
                     return (RetainedEffect::None, self.release_preserving_focus());
                 }
@@ -668,16 +664,26 @@ impl RetainedState {
     }
 
     pub fn install(&mut self, retained: Retained) {
-        let now = rune_core::time::now();
-        let unfocused_since = self.unfocused_since();
+        let (behind_since, last_partial_at, unfocused_since, cadence_keep_until) = match self {
+            Self::UnfocusedCadence(UnfocusedCadence::Primed { since, last_partial_at, .. }) => (
+                *last_partial_at,
+                *last_partial_at,
+                Some(*since),
+                Some(*last_partial_at + UNFOCUSED_RETAINED_RELEASE_AFTER),
+            ),
+            _ => {
+                let now = rune_core::time::now();
+                (now, now, self.unfocused_since(), None)
+            }
+        };
         *self = Self::Behind {
             retained,
             frames: 0,
             frames_since_partial: 0,
-            behind_since: now,
-            last_partial_at: now,
+            behind_since,
+            last_partial_at,
             unfocused_since,
-            cadence_keep_until: None,
+            cadence_keep_until,
         };
     }
 
@@ -705,6 +711,7 @@ impl RetainedState {
         match self {
             Self::Priming(spec)
             | Self::PrimingUnfocused { spec, .. }
+            | Self::UnfocusedCadence(UnfocusedCadence::Priming { spec, .. })
             | Self::TbdrGate(TbdrDamageGate::Armed { spec, .. }) => Some(*spec),
             _ => None,
         }
@@ -762,11 +769,18 @@ impl RetainedState {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn target_size(&self) -> Option<(u32, u32)> {
         match self {
-            Self::Cold | Self::ColdUnfocused { .. } => None,
+            Self::Cold
+            | Self::ColdUnfocused { .. }
+            | Self::UnfocusedCadence(
+                UnfocusedCadence::Pending { .. } | UnfocusedCadence::Observed { .. },
+            ) => None,
             Self::Priming(spec)
             | Self::Primed(spec)
             | Self::PrimingUnfocused { spec, .. }
             | Self::PrimedUnfocused { spec, .. }
+            | Self::UnfocusedCadence(
+                UnfocusedCadence::Priming { spec, .. } | UnfocusedCadence::Primed { spec, .. },
+            )
             | Self::TbdrGate(
                 TbdrDamageGate::Armed { spec, .. } | TbdrDamageGate::Settled { spec, .. },
             ) => Some(spec.size),
