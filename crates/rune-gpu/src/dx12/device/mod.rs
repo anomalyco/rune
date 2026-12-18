@@ -355,6 +355,7 @@ impl Dx12Adapter {
         let sync = Arc::new(Dx12SyncState::new(
             raw.clone(),
             queue_raw,
+            self.desc.VendorId,
             self.is_software,
             upload_ring,
             Arc::clone(&removed),

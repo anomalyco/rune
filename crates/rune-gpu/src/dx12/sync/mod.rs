@@ -4,6 +4,9 @@
 #![allow(unsafe_code)]
 
 mod drain;
+mod pool;
+#[cfg(test)]
+mod pool_tests;
 
 pub use drain::{DRAIN_MARKER_SLOTS, DrainTracker, Dx12Fence, RemovalFence};
 use crate::retire::{CallbackRetireGuard, CallbackRetireTracker};
@@ -16,9 +19,10 @@ use std::sync::{Arc, Mutex};
 use crate::win_com::d3d12::*;
 use crate::win_com::{DxWrapper, SendCom};
 
+use self::pool::CommandPool;
 use crate::dx12::command::{
-    AllocatorTrimEffect, AllocatorTrimEvent, AllocatorTrimState, Dx12CommandBuffer,
-    LazyInitShadow, RetainedResources, SubmissionStats, build_lazy_init_preamble,
+    AllocatorTrimState, Dx12CommandBuffer, LazyInitShadow, RetainedResources, SubmissionStats,
+    build_lazy_init_preamble,
 };
 use crate::dx12::device::Dx12Device;
 use crate::dx12::readback::BufferMapState;
@@ -27,7 +31,6 @@ use crate::dx12::{Dx12Error, borrow_interface_temporarily};
 use crate::types;
 
 const TEMP_LISTS_RETAIN_CAPACITY: usize = 64;
-const ALLOCATOR_POOL_CAP: usize = 8;
 
 pub(crate) fn ensure_buffer_submittable(
     buf: &Dx12Buffer,
@@ -108,7 +111,7 @@ pub struct Dx12SyncState {
     pub removed: Arc<AtomicBool>,
     pub(crate) submit_lock: Mutex<()>,
     reap_lock: Mutex<()>,
-    allocator_pool: Mutex<Vec<(SendCom<ID3D12CommandAllocator>, AllocatorTrimState)>>,
+    pub(crate) cmd_pool: CommandPool,
     temp_lists: Mutex<Vec<Option<SendCom<ID3D12CommandList>>>>,
     in_flight: Mutex<VecDeque<InFlightSubmission>>,
     pub(crate) work_callbacks: Mutex<Vec<PendingWorkCallback>>,
@@ -120,6 +123,7 @@ impl Dx12SyncState {
     pub fn new(
         device: ID3D12Device,
         queue: ID3D12CommandQueue,
+        vendor_id: u32,
         is_software: bool,
         upload_ring: Arc<UploadRing>,
         removed: Arc<AtomicBool>,
@@ -139,7 +143,7 @@ impl Dx12SyncState {
             removed,
             submit_lock: Mutex::new(()),
             reap_lock: Mutex::new(()),
-            allocator_pool: Mutex::new(Vec::new()),
+            cmd_pool: CommandPool::new(vendor_id),
             temp_lists: Mutex::new(Vec::new()),
             in_flight: Mutex::new(VecDeque::new()),
             work_callbacks: Mutex::new(Vec::new()),
@@ -152,77 +156,79 @@ impl Dx12SyncState {
         &self,
         vendor_id: u32,
     ) -> Result<(SendCom<ID3D12CommandAllocator>, AllocatorTrimState), Dx12Error> {
-        if let Some(entry) = self
-            .allocator_pool
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop()
-        {
-            return Ok(entry);
-        }
-        // SAFETY: create a fresh direct command allocator on the live `ID3D12Device`.
-        let alloc: ID3D12CommandAllocator =
-            unsafe { self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }
-                .map_err(|e| Dx12Error::from_win("CreateCommandAllocator", &e))?;
-        // SAFETY: freshly created allocator is exclusively owned by the returned encoder/pool slot.
-        Ok((unsafe { SendCom::from_wrapper(alloc) }, AllocatorTrimState::for_vendor(vendor_id)))
+        self.cmd_pool.acquire_allocator(&self.device, vendor_id, "")
     }
 
-    /// Drives `AllocatorTrimState`, resetting or recreating a retired allocator before pooling it.
+    pub(crate) fn acquire_command_list(
+        &self,
+        allocator: &ID3D12CommandAllocator,
+    ) -> Result<SendCom<ID3D12GraphicsCommandList>, Dx12Error> {
+        self.cmd_pool.acquire_command_list(&self.device, allocator, "")
+    }
+
+    pub(crate) fn acquire_command_pair(
+        &self,
+        label: &str,
+    ) -> Result<
+        (SendCom<ID3D12CommandAllocator>, AllocatorTrimState, SendCom<ID3D12GraphicsCommandList>),
+        Dx12Error,
+    > {
+        self.cmd_pool.acquire_pair(&self.device, label)
+    }
+
     pub(crate) fn release_allocator(
         &self,
         allocator: SendCom<ID3D12CommandAllocator>,
-        mut trim_state: AllocatorTrimState,
+        trim_state: AllocatorTrimState,
         stats: SubmissionStats,
     ) {
-        if self.removed.load(Ordering::Acquire) {
-            drop(allocator);
-            return;
-        }
-        let effect = trim_state.step(AllocatorTrimEvent::Reset(stats));
-        let ready = match effect {
-            AllocatorTrimEffect::RecreateAllocator => {
-                drop(allocator);
-                // SAFETY: recreate cooled-down allocator on AMD/WARP so driver releases peak slabs.
-                match unsafe { self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) } {
-                    Ok(fresh) => {
-                        let _ = trim_state.step(AllocatorTrimEvent::Recreated);
-                        // SAFETY: freshly created allocator is exclusively owned and pooled under a Mutex.
-                        Some(unsafe { SendCom::from_wrapper(fresh) })
-                    }
-                    Err(_) => {
-                        let _ = trim_state.step(AllocatorTrimEvent::RecreateFailed);
-                        None
-                    }
-                }
-            }
-            AllocatorTrimEffect::ResetInPlace | AllocatorTrimEffect::None => {
-                // SAFETY: allocator belongs to a completed submission (or unused encoder).
-                if unsafe { allocator.Reset() }.is_ok() {
-                    Some(allocator)
-                } else {
-                    drop(allocator);
-                    None
-                }
-            }
-        };
-        let mut dropped_overflow = None;
-        if let Some(alloc) = ready {
-            let mut pool = self.allocator_pool.lock().unwrap_or_else(|e| e.into_inner());
-            if pool.len() < ALLOCATOR_POOL_CAP {
-                pool.push((alloc, trim_state));
-            } else {
-                dropped_overflow = Some(alloc);
-            }
-        }
-        drop(dropped_overflow);
+        self.cmd_pool.release_allocator(
+            &self.device,
+            self.removed.load(Ordering::Acquire),
+            allocator,
+            trim_state,
+            stats,
+        );
     }
 
-    /// Reaps completed submissions, recycles allocators via `AllocatorTrimState`, retires upload
-    /// slabs, and returns callbacks ready to run strictly OUTSIDE all internal locks.
-    pub(crate) fn reap_completed(&self, completed: u64) -> ReapedCallbacks<'_> {
-        // Lock order: never acquire `submit_lock` or run user callbacks while holding `reap_lock`.
-        let _reap_guard = self.reap_lock.lock().unwrap_or_else(|e| e.into_inner());
+    pub(crate) fn release_abandoned_open(
+        &self,
+        list: SendCom<ID3D12GraphicsCommandList>,
+        allocator: SendCom<ID3D12CommandAllocator>,
+        trim_state: AllocatorTrimState,
+    ) {
+        self.cmd_pool.release_abandoned_open(
+            &self.device,
+            self.removed.load(Ordering::Acquire),
+            list,
+            allocator,
+            trim_state,
+        );
+    }
+
+    /// Opportunistically recycles completed command buffers and upload slabs when either idle pool
+    /// is empty, without invoking user work-done or map callbacks. Must be called outside
+    /// `submit_lock` and `reap_lock`.
+    pub(crate) fn try_reap_idle_buffers(&self) {
+        if !self.cmd_pool.needs_reap() || self.removed.load(Ordering::Acquire) {
+            return;
+        }
+        if self.in_flight.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            return;
+        }
+        if let Some(done) = self.fence.reached(&self.device)
+            && done > 0
+        {
+            let reap_guard = self.reap_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.reap_completed_buffers_locked(&reap_guard, done);
+        }
+    }
+
+    fn reap_completed_buffers_locked(
+        &self,
+        _reap_guard: &std::sync::MutexGuard<'_, ()>,
+        completed: u64,
+    ) {
         let mut retired_buffers = Vec::new();
         {
             let mut q = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
@@ -232,19 +238,32 @@ impl Dx12SyncState {
                 }
             }
         }
+        let removed = self.removed.load(Ordering::Acquire);
         for batch in retired_buffers {
             for mut cb in batch {
-                // Drop command list & retained GPU dependencies before resetting/pooling allocator
-                // and before releasing `reap_lock` so concurrent `configure` sees dropped refs.
-                drop(cb.list.take());
+                // Recycle closed command list & drop retained GPU dependencies before resetting
+                // the allocator and before releasing `reap_lock` so concurrent `configure` sees
+                // dropped backbuffer refs.
+                if let Some(list) = cb.list.take() {
+                    self.cmd_pool.release_command_list(removed, list);
+                }
                 drop(cb.retained);
                 drop(cb.initial_tex_states);
+                drop(cb.initial_buf_states);
                 if let (Some(alloc), Some(trim)) = (cb.allocator.take(), cb.trim_state.take()) {
-                    self.release_allocator(alloc, trim, cb.stats);
+                    self.cmd_pool.release_allocator(&self.device, removed, alloc, trim, cb.stats);
                 }
             }
         }
         self.upload_ring.retire_up_to(completed);
+    }
+
+    /// Reaps completed submissions, recycles lists and allocators via `CommandPool`, retires
+    /// upload slabs, and returns callbacks ready to run strictly OUTSIDE all internal locks.
+    pub(crate) fn reap_completed(&self, completed: u64) -> ReapedCallbacks<'_> {
+        // Lock order: never acquire `submit_lock` or run user callbacks while holding `reap_lock`.
+        let reap_guard = self.reap_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.reap_completed_buffers_locked(&reap_guard, completed);
 
         let mut work = Vec::new();
         {
@@ -428,14 +447,7 @@ impl Dx12SyncState {
         if transitions.is_empty() {
             return Ok(None);
         }
-        // SAFETY: create direct allocator + list for submit-time preamble barriers.
-        let allocator: ID3D12CommandAllocator =
-            unsafe { self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }
-                .map_err(|e| Dx12Error::from_win("CreateCommandAllocator(preamble)", &e))?;
-        // SAFETY: create open direct list on `allocator`.
-        let list: ID3D12GraphicsCommandList =
-            unsafe { self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None) }
-                .map_err(|e| Dx12Error::from_win("CreateCommandList(preamble)", &e))?;
+        let (allocator, trim_state, list) = self.acquire_command_pair("preamble")?;
         let raw_barriers: Vec<D3D12_RESOURCE_BARRIER> = transitions
             .iter()
             .map(|(res, sub, before, after)| D3D12_RESOURCE_BARRIER {
@@ -455,15 +467,18 @@ impl Dx12SyncState {
         // SAFETY: valid preamble transition barrier batch on open list.
         unsafe { list.ResourceBarrier(&raw_barriers) };
         let drain_marker = self.drain.record(&list);
+        let cmd_count = raw_barriers.len() as u32;
         // SAFETY: close preamble command list prior to execution.
-        unsafe { list.Close() }.map_err(|e| Dx12Error::from_win("Close(preamble)", &e))?;
+        if let Err(e) = unsafe { list.Close() } {
+            drop(list);
+            self.release_allocator(allocator, trim_state, SubmissionStats::default());
+            return Err(Dx12Error::from_win("Close(preamble)", &e));
+        }
         Ok(Some(Dx12CommandBuffer {
-            // SAFETY: preamble allocator is exclusively owned by this command buffer.
-            allocator: Some(unsafe { SendCom::from_wrapper(allocator) }),
-            trim_state: None,
-            stats: SubmissionStats::default(),
-            // SAFETY: closed preamble command list is exclusively owned by this command buffer.
-            list: Some(unsafe { SendCom::from_wrapper(list) }),
+            allocator: Some(allocator),
+            trim_state: Some(trim_state),
+            stats: SubmissionStats { lists: 1, commands: cmd_count },
+            list: Some(list),
             drain_marker,
             initial_tex_states: Vec::new(),
             initial_buf_states: Vec::new(),
@@ -640,6 +655,7 @@ impl Dx12Queue {
         let mut submitted_buffers = Vec::with_capacity(user_buffers.len() * 2 + 2);
         let mut dropped_list_refs: Vec<Option<SendCom<ID3D12CommandList>>> = Vec::new();
         let mut immediate_callbacks: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
+        self.sync.try_reap_idle_buffers();
         let result = {
             let _submit_guard = self.sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
             if self.sync.removal_fence.is_removed(&self.sync.device) {
@@ -662,8 +678,7 @@ impl Dx12Queue {
             let mut lazy_shadow = LazyInitShadow::default();
             let mut staged_uploads = None;
             if let Some((up, guard)) = self.sync.upload_ring.flush_staged_copies(
-                &self.sync.device,
-                &self.sync.drain,
+                &self.sync,
                 &mut lazy_shadow,
             )? {
                 submitted_buffers.push(up);
@@ -672,7 +687,7 @@ impl Dx12Queue {
             while let Some(cb) = user_buffers.front() {
                 if cb.list.is_some()
                     && let Some(init_cb) = build_lazy_init_preamble(
-                        &self.sync.device, &self.sync.drain, &self.sync.upload_ring, cb, &mut lazy_shadow,
+                        &self.sync, cb, &mut lazy_shadow,
                     )?
                 {
                     submitted_buffers.push(init_cb);

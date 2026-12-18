@@ -10,15 +10,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::win_com::d3d12::*;
-use crate::win_com::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC, SendCom};
+use crate::win_com::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 
 use super::{
     Dx12Buffer, Dx12Texture, StagedTextureWritePlan, align_up, can_skip_non_rtds_init,
     plan_staged_texture_write, resolve_dx12_texture_copy, zero_buffer_uncovered,
 };
-use crate::dx12::command::{LazyInitShadow, RetainedResources, ensure_subresource_initialized_direct};
+use crate::dx12::command::{
+    LazyInitShadow, RetainedResources, SubmissionStats, ensure_subresource_initialized_direct,
+};
 use crate::dx12::readback::BufferMapState;
-use crate::dx12::sync::{DrainTracker, ensure_buffer_submittable};
+use crate::dx12::sync::{Dx12SyncState, ensure_buffer_submittable};
 use crate::dx12::{Dx12CommandBuffer, Dx12Error, borrow_interface_temporarily};
 use crate::types;
 
@@ -560,8 +562,7 @@ impl UploadRing {
     /// Returned [`StagedUploadGuard`] restores drained copies on drop until `commit` runs.
     pub(crate) fn flush_staged_copies(
         self: &Arc<Self>,
-        device: &ID3D12Device,
-        drain: &DrainTracker,
+        sync: &Dx12SyncState,
         lazy_shadow: &mut LazyInitShadow,
     ) -> Result<Option<(Dx12CommandBuffer, StagedUploadGuard)>, Dx12Error> {
         let copies = {
@@ -572,14 +573,9 @@ impl UploadRing {
             std::mem::take(&mut guard.staged)
         };
         let staged_guard = StagedUploadGuard { ring: Arc::clone(self), copies };
-        // SAFETY: create a direct allocator + command list for this upload batch.
-        let allocator: ID3D12CommandAllocator =
-            unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }
-                .map_err(|e| Dx12Error::from_win("CreateCommandAllocator(upload)", &e))?;
-        // SAFETY: create an open direct command list using `allocator`.
-        let list: ID3D12GraphicsCommandList =
-            unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None) }
-                .map_err(|e| Dx12Error::from_win("CreateCommandList(upload)", &e))?;
+        let device = &sync.device;
+        let drain = &sync.drain;
+        let (allocator, trim_state, list) = sync.acquire_command_pair("upload")?;
 
         let mut retained = RetainedResources::default();
         let record_res = (|| -> Result<(), Dx12Error> {
@@ -684,20 +680,22 @@ impl UploadRing {
         Ok(())
         })();
         if let Err(err) = record_res {
-            // SAFETY: close the open upload command list before dropping list then allocator.
-            unsafe { list.Close() }.ok();
+            sync.release_abandoned_open(list, allocator, trim_state);
             return Err(err);
         }
         let drain_marker = drain.record(&list);
         // SAFETY: closing open upload command list prior to submission.
-        unsafe { list.Close() }.map_err(|e| Dx12Error::from_win("Close(upload)", &e))?;
+        if let Err(e) = unsafe { list.Close() } {
+            drop(list);
+            sync.release_allocator(allocator, trim_state, SubmissionStats::default());
+            return Err(Dx12Error::from_win("Close(upload)", &e));
+        }
+        let commands = staged_guard.copies.len() as u32;
         Ok(Some((Dx12CommandBuffer {
-            // SAFETY: upload allocator is exclusively owned by this command buffer.
-            allocator: Some(unsafe { SendCom::from_wrapper(allocator) }),
-            trim_state: None,
-            stats: Default::default(),
-            // SAFETY: closed upload command list is exclusively owned by this command buffer.
-            list: Some(unsafe { SendCom::from_wrapper(list) }),
+            allocator: Some(allocator),
+            trim_state: Some(trim_state),
+            stats: SubmissionStats { lists: 1, commands },
+            list: Some(list),
             drain_marker,
             initial_tex_states: Vec::new(),
             initial_buf_states: Vec::new(),

@@ -24,14 +24,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::dx12::Dx12Error;
-use crate::dx12::sync::DrainTracker;
+use crate::dx12::sync::Dx12SyncState;
 use crate::dx12::upload::{
     Dx12Buffer, Dx12Texture, Dx12TextureView, UploadRing, emit_non_rtds_zero_subresource,
     zero_buffers_direct,
 };
 use crate::lazy_init::{Event, LazyInit, Subresource, SubresourceRange};
 use crate::types;
-use crate::win_com::{SendCom, d3d12::*};
+use crate::win_com::d3d12::*;
 
 #[cfg(all(test, not(feature = "test-gpu-noop")))]
 use super::clear::{d3d12_plane_count, dsv_clear_flags_for_aspect};
@@ -335,7 +335,7 @@ struct ClearTask<'a> {
 ///
 /// Updates `shadow` once preamble recording succeeds; on error `shadow` rolls back saved states.
 pub(crate) fn build_lazy_init_preamble(
-    device: &ID3D12Device, drain: &DrainTracker, ring: &UploadRing,
+    sync: &Dx12SyncState,
     cb: &Dx12CommandBuffer, shadow: &mut LazyInitShadow,
 ) -> Result<Option<Dx12CommandBuffer>, Dx12Error> {
     let recorded = &cb.lazy_init_ops;
@@ -366,12 +366,11 @@ pub(crate) fn build_lazy_init_preamble(
     let preamble = if tasks.is_empty() && bufs.is_empty() {
         None
     } else {
-        // SAFETY: create direct allocator + list for submit-time lazy-init clears.
-        let allocator: ID3D12CommandAllocator = unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }
-            .map_err(|e| Dx12Error::from_win("CreateCommandAllocator(lazy_init_preamble)", &e))?;
-        // SAFETY: create open direct list on `allocator`.
-        let list: ID3D12GraphicsCommandList = unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None) }
-            .map_err(|e| Dx12Error::from_win("CreateCommandList(lazy_init_preamble)", &e))?;
+        let device = &sync.device;
+        let drain = &sync.drain;
+        let ring = &sync.upload_ring;
+        let commands = (bufs.len() + tasks.len()) as u32;
+        let (allocator, trim_state, list) = sync.acquire_command_pair("lazy_init_preamble")?;
         let mut retained = RetainedResources::default();
         let record_res = (|| -> Result<(), Dx12Error> {
             zero_buffers_direct(device, ring, &list, &bufs, shadow, &mut retained)?;
@@ -387,20 +386,21 @@ pub(crate) fn build_lazy_init_preamble(
             Ok(())
         })();
         if let Err(err) = record_res {
-            // SAFETY: close the open preamble list before dropping list then allocator.
-            unsafe { list.Close() }.ok();
+            sync.release_abandoned_open(list, allocator, trim_state);
             return Err(err);
         }
         let drain_marker = drain.record(&list);
         // SAFETY: close lazy-init preamble command list prior to execution.
-        unsafe { list.Close() }.map_err(|e| Dx12Error::from_win("Close(lazy_init_preamble)", &e))?;
+        if let Err(e) = unsafe { list.Close() } {
+            drop(list);
+            sync.release_allocator(allocator, trim_state, SubmissionStats::default());
+            return Err(Dx12Error::from_win("Close(lazy_init_preamble)", &e));
+        }
         Some(Dx12CommandBuffer {
-            // SAFETY: preamble allocator is exclusively owned by this command buffer.
-            allocator: Some(unsafe { SendCom::from_wrapper(allocator) }),
-            trim_state: None,
-            stats: SubmissionStats::default(),
-            // SAFETY: closed preamble command list is exclusively owned by this command buffer.
-            list: Some(unsafe { SendCom::from_wrapper(list) }),
+            allocator: Some(allocator),
+            trim_state: Some(trim_state),
+            stats: SubmissionStats { lists: 1, commands },
+            list: Some(list),
             drain_marker, retained,
             initial_tex_states: Vec::new(), initial_buf_states: Vec::new(), lazy_init_ops: Vec::new(),
             pending_maps: Vec::new(), pending_work_done: Vec::new(),
