@@ -704,7 +704,7 @@ impl RuntimeCore {
         };
         let Some(access) = access else { return false };
         let use_rev_change = !app_closure && !secure;
-        let Some((saved_overrides, before_fp, before_rev, before_sel)) = access(app.states()).map(|edit| {
+        let Some((saved_overrides, before_fp, before_rev, before_sel, before_composing)) = access(app.states()).map(|edit| {
             edit.set_single_line(single_line);
             if secure && !edit.is_secure() { edit.set_secure(true); }
             if let Some(rev) = revealed_override { edit.set_revealed(rev); }
@@ -712,7 +712,7 @@ impl RuntimeCore {
             let saved = crate::runtime::selection::click::SavedEditOverrides::apply(edit, overrides);
             let before_fp = (change.is_some() && !use_rev_change).then(|| edit.text_fingerprint());
             let before_rev = edit.content_revision();
-            (saved, before_fp, before_rev, edit.caret_stamp())
+            (saved, before_fp, before_rev, edit.caret_stamp(), edit.is_composing())
         }) else { return false };
         let field_local = self.focused_input_local_only();
         self.edit.input_click.clear_last();
@@ -740,8 +740,9 @@ impl RuntimeCore {
             if let Some(edit) = access(app.states()) { edit.mark_edited(); }
             ran_cb = true;
         }
-        let after = access(app.states()).map(|e| (e.caret_stamp(), e.has_any_selection()));
-        if let Some((after_sel, _has_sel)) = after && !before_sel.same_carets(&after_sel) {
+        let after = access(app.states()).map(|e| (e.caret_stamp(), e.has_any_selection(), e.is_composing()));
+        let after_composing = after.as_ref().is_none_or(|(_, _, c)| *c);
+        if let Some((after_sel, _has_sel, _)) = after && !before_sel.same_carets(&after_sel) {
             if let Some(selection_change) = selection_change {
                 if ran_cb { tx.chain_step(|tx| selection_change(app.states(), tx)); } else { selection_change(app.states(), tx); }
                 ran_cb = true;
@@ -751,6 +752,7 @@ impl RuntimeCore {
                 self.primary_selection_changed();
             }
         }
+        let had_copy = out.copy.is_some();
         if let Some(c) = out.copy {
             tx.copy(c);
         }
@@ -782,6 +784,8 @@ impl RuntimeCore {
                 return false;
             }
         }
+        self.kbd.pure_focused_edit = !app_closure && !ran_cb && !out.blur && !out.submit
+            && !delegated_default && !had_copy && !before_composing && !after_composing;
         if field_local && !delegated_default {
             tx.local_only = true;
         }
