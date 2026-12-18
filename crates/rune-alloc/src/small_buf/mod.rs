@@ -404,6 +404,9 @@ impl<T, const N: usize> SmallBuf<T, N> {
     /// Returns a contiguous slice of all elements, spilling to the heap once if
     /// currently non-empty and inline. Returns `&[]` without allocating when
     /// empty.
+    ///
+    /// Prefer [`Self::with_slice`] when consuming the buffer to borrow up to 12
+    /// inline elements on the stack without allocating.
     pub fn make_slice(&mut self) -> &[T] {
         if let SmallBufRepr::Inline { len, .. } = &self.0 {
             let count = *len;
@@ -436,6 +439,44 @@ impl<T, const N: usize> SmallBuf<T, N> {
         match &mut self.0 {
             SmallBufRepr::Heap(vec) => vec.as_mut_slice(),
             SmallBufRepr::Inline { .. } => unreachable!(),
+        }
+    }
+
+    /// Consumes this buffer and passes a contiguous slice of its elements to
+    /// `f`, avoiding heap allocation when inline with at most 12 elements.
+    ///
+    /// Larger inline buffers spill once via [`Self::into_vec`], and
+    /// already-spilled buffers borrow their existing `Vec<T>` without copying.
+    pub fn with_slice<R>(self, f: impl FnOnce(&[T]) -> R) -> R {
+        macro_rules! dispatch {
+            ($slice:expr, $f:ident, $([$($s:ident),+]),+ $(,)?) => {
+                match $slice {
+                    [] => return $f(&[]),
+                    $([$($s),+] => match [$($s.take()),+] {
+                        [$(Some($s)),+] => return $f(&[$($s),+]),
+                        rest => {
+                            let vec: Vec<T> = rest.into_iter().flatten().collect();
+                            return $f(vec.as_slice());
+                        }
+                    },)+
+                    _ => {}
+                }
+            };
+        }
+        match self.0 {
+            SmallBufRepr::Heap(vec) => f(vec.as_slice()),
+            SmallBufRepr::Inline { mut buf, len } => {
+                dispatch!(
+                    &mut buf[..len], f,
+                    [a], [a, b], [a, b, c], [a, b, c, d],
+                    [a, b, c, d, e], [a, b, c, d, e, g],
+                    [a, b, c, d, e, g, h], [a, b, c, d, e, g, h, i],
+                    [a, b, c, d, e, g, h, i, j], [a, b, c, d, e, g, h, i, j, k],
+                    [a, b, c, d, e, g, h, i, j, k, l], [a, b, c, d, e, g, h, i, j, k, l, m],
+                );
+                let vec = Self(SmallBufRepr::Inline { buf, len }).into_vec();
+                f(vec.as_slice())
+            }
         }
     }
 
@@ -585,5 +626,49 @@ impl<T, const N: usize> FromIterator<T> for SmallBuf<T, N> {
         let mut out = Self::with_capacity(lower);
         out.extend(iter);
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::string::{String, ToString};
+    use alloc::vec::Vec;
+    use core::cell::Cell;
+
+    use super::SmallBuf;
+
+    struct Tracked<'a>(usize, &'a Cell<usize>);
+    impl Drop for Tracked<'_> {
+        fn drop(&mut self) { self.1.set(self.1.get() + 1); }
+    }
+
+    fn check_with_slice<const N: usize>() {
+        for count in 0..=16usize {
+            let drops = Cell::new(0usize);
+            let mut buf: SmallBuf<Tracked<'_>, N> = SmallBuf::new();
+            for i in 0..count { buf.push(Tracked(i, &drops)); }
+            assert_eq!(buf.spilled(), count > N);
+            let seen: Vec<usize> = buf.with_slice(|s| {
+                assert_eq!(drops.get(), 0);
+                s.iter().map(|t| t.0).collect()
+            });
+            assert!(seen.iter().copied().eq(0..count));
+            assert_eq!(drops.get(), count);
+        }
+        let vec: Vec<String> = (0..3).map(|i| i.to_string()).collect();
+        let ptr = vec.as_ptr();
+        SmallBuf::<String, N>::from_vec(vec).with_slice(|s| {
+            assert_eq!(s.as_ptr(), ptr);
+            assert_eq!(s, ["0", "1", "2"]);
+        });
+    }
+
+    #[test]
+    fn with_slice_inline_spilled_and_drops() {
+        check_with_slice::<0>();
+        check_with_slice::<4>();
+        check_with_slice::<8>();
+        check_with_slice::<12>();
+        check_with_slice::<16>();
     }
 }

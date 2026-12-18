@@ -263,7 +263,7 @@ impl fmt::Debug for SurfaceTexture {
 }
 
 pub(crate) fn peek_matching_active_surfaces(
-    active_surfaces: &Mutex<std::collections::HashMap<vk::Image, SharedFrameSlot>>,
+    active_surfaces: &Mutex<rune_core::FxHashMap<vk::Image, SharedFrameSlot>>,
     cbs: &[super::super::command::VulkanCommandBuffer],
 ) -> Vec<SharedFrameSlot> {
     let map = active_surfaces.lock().unwrap_or_else(|e| e.into_inner());
@@ -296,7 +296,7 @@ pub(crate) fn peek_matching_active_surfaces(
 
 #[cfg(test)]
 pub(crate) fn take_matching_active_surfaces(
-    active_surfaces: &Mutex<std::collections::HashMap<vk::Image, SharedFrameSlot>>,
+    active_surfaces: &Mutex<rune_core::FxHashMap<vk::Image, SharedFrameSlot>>,
     cbs: &[super::super::command::VulkanCommandBuffer],
 ) -> Vec<SharedFrameSlot> {
     let mut map = active_surfaces.lock().unwrap_or_else(|e| e.into_inner());

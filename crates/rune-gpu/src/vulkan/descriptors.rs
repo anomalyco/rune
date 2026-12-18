@@ -160,11 +160,12 @@ impl DescriptorArena {
             let mut state = lock_unpoison(&self.state);
             if let Some(chunk) = state.chunks.last_mut() {
                 let info = vk::DescriptorSetAllocateInfo { descriptor_pool: chunk.raw, descriptor_set_count: layouts.len() as u32, p_set_layouts: layouts.as_ptr(), ..Default::default() };
-                // SAFETY: `chunk.raw` and `layout` are live handles on `raw`, synchronized by mutex.
-                match unsafe { raw.allocate_descriptor_sets(&info) } {
-                    Ok(mut sets) => {
+                let mut sets = [vk::DescriptorSet::null(); 1];
+                // SAFETY: `chunk.raw` and `layout` are live handles on `raw`, synchronized by mutex, and `sets.len() == info.descriptor_set_count`.
+                match unsafe { raw.allocate_descriptor_sets_into(&info, &mut sets) } {
+                    Ok(()) => {
                         chunk.live_sets += 1;
-                        return Ok((chunk.id, sets.pop().unwrap()));
+                        return Ok((chunk.id, sets[0]));
                     }
                     Err(vk::Result::ERROR_OUT_OF_POOL_MEMORY | vk::Result::ERROR_FRAGMENTED_POOL) => {}
                     Err(err) => return Err(VulkanError::from_vk("vkAllocateDescriptorSets", err)),
@@ -187,22 +188,19 @@ impl DescriptorArena {
             .map_err(|e| VulkanError::from_vk("vkCreateDescriptorPool", e))?;
 
         let alloc_info = vk::DescriptorSetAllocateInfo { descriptor_pool: pool, descriptor_set_count: layouts.len() as u32, p_set_layouts: layouts.as_ptr(), ..Default::default() };
-        // SAFETY: `pool` was freshly created exclusively by this call.
-        let mut sets = match unsafe { raw.allocate_descriptor_sets(&alloc_info) } {
-            Ok(sets) => sets,
-            Err(err) => {
-                // SAFETY: `pool` has zero allocated sets; destroy on failure.
-                unsafe { raw.destroy_descriptor_pool(pool) };
-                return Err(VulkanError::from_vk("vkAllocateDescriptorSets(fresh)", err));
-            }
-        };
-        let set = sets.pop().unwrap();
+        let mut sets = [vk::DescriptorSet::null(); 1];
+        // SAFETY: `pool` was freshly created exclusively by this call, and `sets.len() == alloc_info.descriptor_set_count`.
+        if let Err(err) = unsafe { raw.allocate_descriptor_sets_into(&alloc_info, &mut sets) } {
+            // SAFETY: `pool` has zero allocated sets; destroy on failure.
+            unsafe { raw.destroy_descriptor_pool(pool) };
+            return Err(VulkanError::from_vk("vkAllocateDescriptorSets(fresh)", err));
+        }
 
         let mut state = lock_unpoison(&self.state);
         let id = state.next_id;
         state.next_id += 1;
         state.chunks.push(PoolChunk { id, raw: pool, live_sets: 1 });
-        Ok((id, set))
+        Ok((id, sets[0]))
     }
 
     pub(crate) fn free(&self, raw: &vk::Device, pool_id: u64, set: vk::DescriptorSet) {

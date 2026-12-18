@@ -4,7 +4,6 @@
 
 use core::ffi::{CStr, c_char};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 
 use rune_core::FxHashMap;
@@ -111,7 +110,7 @@ pub struct VulkanDeviceShared {
     pub(crate) counters: super::query::VulkanCounters,
     /// Active acquired swapchain frames keyed by swapchain `VkImage`, shared between `Surface`,
     /// `Device`, and `Queue` so unrelated submits never consume another surface's sync (P0-2).
-    pub(crate) active_surfaces: Mutex<HashMap<vk::Image, Arc<Mutex<Option<super::swapchain::VulkanSurfaceTexture>>>>>,
+    pub(crate) active_surfaces: Mutex<FxHashMap<vk::Image, Arc<Mutex<Option<super::swapchain::VulkanSurfaceTexture>>>>>,
     pub(crate) queue_lock: Mutex<()>,
     pub(crate) submit_lock: Mutex<()>,
     pub(crate) allocator: VulkanAllocator,
@@ -348,7 +347,7 @@ impl VulkanDevice {
             limits: adapter.limits().clone(),
             error_hub: ErrorHub::new(),
             counters: super::query::VulkanCounters::default(),
-            active_surfaces: Mutex::new(HashMap::new()),
+            active_surfaces: Mutex::new(FxHashMap::default()),
             queue_lock: Mutex::new(()),
             submit_lock: Mutex::new(()),
             allocator,
