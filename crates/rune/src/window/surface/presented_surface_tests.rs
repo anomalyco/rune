@@ -449,13 +449,13 @@ fn presented_rejects_same_instances_with_new_swap_alpha_corners_pixels_shader_fa
 #[test]
 fn resting_app_runtime_eligible_fails_closed_for_native_effects_retained_capture_marks_and_passive_rev()
  {
-    #[cfg(feature = "media")]
+    #[cfg(feature = "native-surface")]
     use crate::native_surface::{NativeSurface, SurfaceFit, synthetic};
     use std::cell::Cell;
     use std::rc::Rc;
 
     struct St {
-        #[cfg(feature = "media")]
+        #[cfg(feature = "native-surface")]
         surface: Option<NativeSurface>,
         native_view: Option<crate::NativeView>,
         material: bool,
@@ -479,7 +479,7 @@ fn resting_app_runtime_eligible_fails_closed_for_native_effects_retained_capture
                     .mark(s.mark)
                     .on_press(|_: &mut St| {}),
             );
-        #[cfg(feature = "media")]
+        #[cfg(feature = "native-surface")]
         if let Some(surf) = &s.surface {
             root = root.child(
                 el().key("surf")
@@ -551,7 +551,7 @@ fn resting_app_runtime_eligible_fails_closed_for_native_effects_retained_capture
     };
 
     let base = || St {
-        #[cfg(feature = "media")]
+        #[cfg(feature = "native-surface")]
         surface: None,
         native_view: None,
         material: false,
@@ -601,7 +601,7 @@ fn resting_app_runtime_eligible_fails_closed_for_native_effects_retained_capture
     assert!(!resting_app_runtime_eligible(clean.core()));
 
     // Push-driven non-video NativeSurface stays eligible; pull-driven video surface fails closed.
-    #[cfg(feature = "media")]
+    #[cfg(feature = "native-surface")]
     {
         let surf = NativeSurface::new();
         surf.push_bytes(synthetic(8, 8, 1), 1).unwrap();
@@ -619,20 +619,23 @@ fn resting_app_runtime_eligible_fails_closed_for_native_effects_retained_capture
             "push-driven non-video NativeSurface must stay resting_app_runtime_eligible"
         );
 
-        let player = crate::Player::file("missing.mp4");
-        assert!(
-            !resting_app_runtime_eligible(
-                make(
-                    St {
-                        surface: Some(player.surface().clone()),
-                        ..base()
-                    },
-                    false
-                )
-                .core()
-            ),
-            "pull-driven video NativeSurface must fail closed"
-        );
+        #[cfg(feature = "media")]
+        {
+            let player = crate::Player::file("missing.mp4");
+            assert!(
+                !resting_app_runtime_eligible(
+                    make(
+                        St {
+                            surface: Some(player.surface().clone()),
+                            ..base()
+                        },
+                        false
+                    )
+                    .core()
+                ),
+                "pull-driven video NativeSurface must fail closed"
+            );
+        }
     }
     assert!(!resting_app_runtime_eligible(
         make(
@@ -739,7 +742,7 @@ fn active_desktop_backend_records_moving_presentations() {
     ));
 }
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "media"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-surface"))]
 #[test]
 fn presented_surface_revision_bump_never_reports_unchanged_after_idle_build_skip() {
     use crate::native_surface::{NativeSurface, SurfaceFit, synthetic};
@@ -807,7 +810,7 @@ fn presented_surface_revision_bump_never_reports_unchanged_after_idle_build_skip
     );
 }
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "media"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "native-surface"))]
 #[test]
 fn presented_settle_invalidates_when_surface_frame_pushed_between_latch_and_settle() {
     use crate::native_surface::{NativeSurface, SurfaceFit, synthetic};

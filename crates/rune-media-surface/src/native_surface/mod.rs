@@ -43,11 +43,7 @@ pub mod linux;
 pub mod lock;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod macos;
-#[cfg(any(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"),
-    test
-))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-surface", test))]
 mod metal;
 #[cfg(test)]
 mod metal_tests;
@@ -64,11 +60,7 @@ mod release;
 mod read_worker_tests;
 #[cfg(test)]
 mod release_tests;
-#[cfg(any(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"),
-    test
-))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-surface", test))]
 mod spv;
 #[cfg(test)]
 mod spv_tests;
@@ -81,7 +73,7 @@ mod video_source;
 
 /// Lazily registers `rune-media-surface`'s precompiled native-surface shader archives (Metal, DXBC,
 /// SPIR-V) so standalone video pipelines resolve without `wgsl-compiler`.
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-surface"))]
 pub(crate) fn register_builtin_libraries() {
     metal::register_builtin_library();
     spv::register_builtin_library();
@@ -142,11 +134,9 @@ pub use types::Frame;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 pub(crate) use types::WebVideoFrame;
 pub use types::{
-    ByteFrame, ByteFrameDelta, ColorInfo, DirtyByteFrame, Format, Matrix, Orient, Transfer,
+    ByteFrame, ByteFrameDelta, ColorInfo, DirtyByteFrame, Format, Matrix, Orient, PlaneRecycler,
+    Transfer,
 };
-#[cfg(any(target_os = "linux", test, feature = "test-hooks"))]
-#[doc(hidden)]
-pub use types::PlaneRecycler;
 pub(crate) use types::Source;
 #[doc(hidden)]
 pub use types::validate_orient;
@@ -352,10 +342,10 @@ impl NativeSurface {
         self.push_bytes_oriented_with_peak(frame, None, frame_id, Orient::UP, None)
     }
 
-    /// Like [`Self::push_bytes`], returning the owned plane buffers to `recycler` once the last
-    /// handle to the published [`Frame`] drops (or immediately if validation rejects the frame).
-    #[cfg(any(target_os = "linux", test, feature = "test-hooks"))]
-    #[doc(hidden)]
+    /// Like [`Self::push_bytes`], returning `frame.planes` to `recycler` once the last internal
+    /// handle to the published frame drops (after it is replaced, cleared, or the surface drops
+    /// and any importer/GPU upload handle is released), or immediately if validation rejects it.
+    /// `recycle` runs outside the surface mailbox lock and may be invoked from any thread.
     pub fn push_bytes_with_recycler(
         &self,
         frame: ByteFrame,
@@ -363,7 +353,7 @@ impl NativeSurface {
         recycler: Arc<dyn PlaneRecycler>,
     ) -> Result<(), String> {
         if let Err(err) = validate_byte_frame(&frame) {
-            recycler.recycle(frame.planes);
+            types::recycle_planes_guarded(recycler, frame.planes);
             return Err(err);
         }
         let size = [frame.width, frame.height];
@@ -671,7 +661,7 @@ impl NativeSurface {
         s.latest.clone().map(|f| (f, s.mirrored, s.revision))
     }
 
-    #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-video")), allow(dead_code))]
+    #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-surface")), allow(dead_code))]
     pub(crate) fn latest_draw_snapshot(
         &self,
     ) -> Option<(Arc<Frame>, bool, u64, Option<ByteFrameDelta>)> {
@@ -708,10 +698,7 @@ impl NativeSurface {
         self.state().revision
     }
 
-    #[cfg(any(
-        not(all(target_arch = "wasm32", target_os = "unknown")),
-        all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")
-    ))]
+    #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-surface"))]
     fn report(&self, timing: FrameTiming) {
         let (observer, submitted_video) = {
             // Called from wgpu's work-done callbacks, where a panic could abort the process.

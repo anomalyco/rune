@@ -236,7 +236,7 @@ impl NativeViewStamp {
     #[doc(hidden)] pub digest_cache: std::cell::Cell<Option<(DigestKey, [u64; 2])>>,
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)] pub digest_computations: std::cell::Cell<u64>,
-    #[cfg(feature = "media")]
+    #[cfg(feature = "native-surface")]
     #[doc(hidden)] pub surfaces: Vec<crate::native_surface::SurfaceStamp>,
     #[doc(hidden)] pub materials: Vec<rune_el::runtime_pods::system_material::MaterialDraw>,
     #[doc(hidden)] pub native_views: Vec<NativeViewStamp>,
@@ -365,7 +365,7 @@ impl Presented {
 
     #[inline]
     fn clear_stamps(&mut self) {
-        #[cfg(feature = "media")]
+        #[cfg(feature = "native-surface")]
         self.surfaces.clear();
         self.materials.clear();
         self.native_views.clear();
@@ -514,7 +514,7 @@ impl Presented {
 
     /// Snapshots each mounted `SurfaceDraw`'s mailbox revision right before `prepare_surfaces`
     /// latches frames for GPU rendering (`Self::surface_revisions_advanced`).
-    #[cfg(all(not(target_arch = "wasm32"), feature = "media"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native-surface"))]
     #[inline]
     #[doc(hidden)] pub fn capture_surface_revisions(rt: &RuntimeCore, out: &mut Vec<u64>) {
         out.clear();
@@ -524,7 +524,7 @@ impl Presented {
     /// Whether any mounted `SurfaceDraw`'s mailbox revision advanced past `pre_prepare_revs`
     /// (sampled right before `prepare_surfaces`), meaning a newer frame arrived while the rendered
     /// frame was in flight and settle must fail closed (`idle = false`, invalidate `Presented`).
-    #[cfg(all(not(target_arch = "wasm32"), feature = "media"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native-surface"))]
     #[inline]
     #[doc(hidden)] pub fn surface_revisions_advanced(rt: &RuntimeCore, pre_prepare_revs: &[u64]) -> bool {
         rt.surfaces.len() != pre_prepare_revs.len()
@@ -620,7 +620,7 @@ impl Presented {
             digest_cache: std::cell::Cell::new(None),
             #[cfg(any(test, feature = "test-hooks"))]
             digest_computations: std::cell::Cell::new(0),
-            #[cfg(feature = "media")]
+            #[cfg(feature = "native-surface")]
             surfaces: Vec::new(),
             materials: Vec::new(),
             native_views: Vec::new(),
@@ -643,7 +643,7 @@ impl Presented {
             p.instances_len = rt.instances.len();
             p.instances_digest = p.digest_for(rt);
             p.visible_snapshot = visible_instances_digest(&rt.instances, config.width, config.height);
-            #[cfg(feature = "media")]
+            #[cfg(feature = "native-surface")]
             p.surfaces.extend(
                 rt.surfaces
                     .iter()
@@ -827,9 +827,9 @@ impl Presented {
             && self.native_views.len() == rt.native_views().len()
             && self.native_views.iter().zip(rt.native_views()).all(|(shown, draw)| shown.matches(draw))
             && {
-                #[cfg(feature = "media")]
+                #[cfg(feature = "native-surface")]
                 { self.surfaces.len() == rt.surfaces.len() && self.surfaces.iter().zip(&rt.surfaces).all(|(s, d)| *s == d.stamp()) }
-                #[cfg(not(feature = "media"))]
+                #[cfg(not(feature = "native-surface"))]
                 { true }
             }
             && self.element_shaders.len() == rt.element_shaders().len()

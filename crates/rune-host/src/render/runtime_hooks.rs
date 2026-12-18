@@ -192,7 +192,7 @@ fn element_shader() -> Option<&'static ElementShaderHooks> {
 }
 
 /// Dispatch table for renderer-typed `El::video` / `El::native_surface` GPU surface preparation.
-#[cfg(feature = "media")]
+#[cfg(feature = "native-surface")]
 #[doc(hidden)] pub struct GpuSurfaceHooks {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[doc(hidden)] pub build_gpu_surfaces: fn(&mut Renderer, &rune_gpu::Device, &RuntimeCore),
@@ -200,15 +200,15 @@ fn element_shader() -> Option<&'static ElementShaderHooks> {
         fn(&mut Renderer, &rune_gpu::Device, &rune_gpu::Queue, &RuntimeCore, (u32, u32)),
 }
 
-#[cfg(feature = "media")]
+#[cfg(feature = "native-surface")]
 static GPU_SURFACE_HOOK: HookSlot<GpuSurfaceHooks> = HookSlot::new();
 
-#[cfg(feature = "media")]
+#[cfg(feature = "native-surface")]
 fn build_gpu_surfaces_impl(renderer: &mut Renderer, device: &rune_gpu::Device, rt: &RuntimeCore) {
     renderer.build_surfaces(device, &rt.surfaces, rt.live_notifier());
 }
 
-#[cfg(feature = "media")]
+#[cfg(feature = "native-surface")]
 fn prepare_gpu_surfaces_impl(
     renderer: &mut Renderer,
     device: &rune_gpu::Device,
@@ -219,7 +219,7 @@ fn prepare_gpu_surfaces_impl(
     renderer.prepare_surfaces(device, queue, &rt.surfaces, size);
 }
 
-#[cfg(feature = "media")]
+#[cfg(feature = "native-surface")]
 #[cold]
 #[inline(never)]
 fn register_gpu_surfaces_cold() {
@@ -230,7 +230,7 @@ fn register_gpu_surfaces_cold() {
     });
 }
 
-#[cfg(feature = "media")]
+#[cfg(feature = "native-surface")]
 #[inline(always)]
 fn gpu_surfaces() -> Option<&'static GpuSurfaceHooks> {
     if let Some(h) = GPU_SURFACE_HOOK.get() {
@@ -243,7 +243,7 @@ fn gpu_surfaces() -> Option<&'static GpuSurfaceHooks> {
     None
 }
 
-#[cfg(feature = "media")]
+#[cfg(feature = "native-surface")]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[inline]
 #[doc(hidden)] pub fn build_gpu_surfaces(
@@ -261,7 +261,7 @@ fn gpu_surfaces() -> Option<&'static GpuSurfaceHooks> {
     (h.build_gpu_surfaces)(renderer, device, rt);
 }
 
-#[cfg(feature = "media")]
+#[cfg(feature = "native-surface")]
 #[inline]
 #[doc(hidden)] pub fn prepare_gpu_surfaces(
     renderer: &mut Renderer,

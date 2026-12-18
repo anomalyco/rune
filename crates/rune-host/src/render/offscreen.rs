@@ -38,7 +38,7 @@ impl super::Renderer {
         let size = (target.width, target.height);
         let core = rt.core_mut();
         self.upload_images(device, queue, &mut core.images);
-        #[cfg(feature = "media")]
+        #[cfg(feature = "native-surface")]
         super::runtime_hooks::prepare_gpu_surfaces(self, device, queue, core, size);
         let (atlas_epoch, binding_epoch) = self.pose_epochs();
         let (plan, base_stream_rev) = {
@@ -153,7 +153,7 @@ impl super::Renderer {
     ) -> rune_gpu::SubmissionIndex {
         let size = (target.width, target.height);
         self.upload_images(device, queue, &mut rt.images);
-        #[cfg(feature = "media")]
+        #[cfg(feature = "native-surface")]
         super::runtime_hooks::prepare_gpu_surfaces(self, device, queue, rt, size);
         self.set_fade_stops(rt.fade_stops());
         self.set_element_shaders(rt.element_shaders());

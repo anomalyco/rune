@@ -552,7 +552,7 @@
                         target = Offscreen::with_format(&gpu.device, w, h, format);
                     }
                     renderer.upload_images(&gpu.device, &gpu.queue, &mut core.images);
-                    #[cfg(feature = "media")]
+                    #[cfg(feature = "native-surface")]
                     renderer.prepare_surfaces(&gpu.device, &gpu.queue, &core.surfaces, (w, h));
                     renderer.set_fade_stops(core.fade_stops());
                     renderer.set_element_shaders(core.element_shaders());

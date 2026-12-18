@@ -135,7 +135,6 @@ impl VideoFrame {
                 orient: Orient::UP,
                 meta,
                 release: None,
-                #[cfg(any(target_os = "linux", test, feature = "test-hooks"))]
                 recycler: None,
             },
         })

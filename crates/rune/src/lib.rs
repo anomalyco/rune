@@ -849,7 +849,7 @@ pub use rune_json;
 #[cfg(feature = "media")]
 pub use rune_media_av as media;
 #[cfg(feature = "full-runtime")]
-#[cfg(feature = "media")]
+#[cfg(feature = "native-surface")]
 pub use rune_media_surface::{
     DisplayGeometry, FrameError, FrameIndex, FrameMemory, FrameRate, FrameStorageKind,
     NativeSurface, RationalTime, SampleAspect, VideoFrame, VideoFrameBuilder, WeakVideoFrame,

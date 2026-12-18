@@ -502,7 +502,7 @@ impl<S: 'static> Frame<'_, S> {
     ///     }
     /// }
     /// ```
-    #[cfg(feature = "media")]
+    #[cfg(feature = "native-surface")]
     #[inline]
     pub fn surface_texture(&mut self, surface: &crate::NativeSurface) -> Result<Option<crate::native_surface::ImportedSurface>, String> {
         frame_surface_texture(self.ui, self.device, self.queue, self.encoder, surface)
@@ -588,7 +588,7 @@ impl<S: 'static> Frame<'_, S> {
 
 struct ScaledDrawCtx<'a> { #[doc(hidden)] pub core: &'a mut RuntimeCore, #[doc(hidden)] pub ui: &'a mut Renderer, #[doc(hidden)] pub device: &'a rune_gpu::Device, #[doc(hidden)] pub queue: &'a rune_gpu::Queue, #[doc(hidden)] pub encoder: &'a mut rune_gpu::CommandEncoder, #[doc(hidden)] pub size: (u32, u32) }
 
-#[cfg(feature = "media")]
+#[cfg(feature = "native-surface")]
 #[inline(never)]
 fn frame_surface_texture(ui: &mut Renderer, device: &rune_gpu::Device, queue: &rune_gpu::Queue, encoder: &mut rune_gpu::CommandEncoder, surface: &crate::NativeSurface) -> Result<Option<crate::native_surface::ImportedSurface>, String> {
     let imported = ui.surface_texture(device, queue, surface)?;
@@ -624,12 +624,12 @@ fn draw_ui_scaled_core(mut ctx: ScaledDrawCtx<'_>, rect: Option<[f32; 4]>, view:
 fn draw_scaled_range_core(ctx: &mut ScaledDrawCtx<'_>, scaled: &ScaledPaint, view: &rune_gpu::TextureView, format: rune_gpu::TextureFormat, load: rune_gpu::LoadOp<rune_gpu::Color>, range: std::ops::Range<u32>, hook: &mut EffectBackdropHook<'_>) {
     ctx.core.frame.clear_default_ui_prepared();
     let paint = ctx.core.paint_buffers_mut();
-    #[cfg(feature = "media")]
+    #[cfg(feature = "native-surface")]
     let had_live_surfaces = !paint.surfaces.is_empty();
-    #[cfg(not(feature = "media"))]
+    #[cfg(not(feature = "native-surface"))]
     let _ = ctx.size;
     ctx.ui.draw_scaled_target_range_with(ctx.device, ctx.queue, ctx.encoder, paint.images, paint.atlas, scaled, view, format, load, range, hook);
-    #[cfg(feature = "media")]
+    #[cfg(feature = "native-surface")]
     if had_live_surfaces || !scaled.surfaces.is_empty() { ctx.ui.prepare_surfaces(ctx.device, ctx.queue, paint.surfaces, ctx.size); }
 }
 

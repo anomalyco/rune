@@ -26,9 +26,54 @@ fn media_feature_is_default_on_and_opt_out_drops_rune_media() {
     ))
     .expect("read crates/rune-render-fx/Cargo.toml");
 
+    let native_surface_line = rune_manifest
+        .lines()
+        .find(|line| line.trim_start().starts_with("native-surface = ["))
+        .expect("crates/rune/Cargo.toml must define native-surface feature");
+    assert_eq!(
+        native_surface_line.trim(),
+        r#"native-surface = ["full-runtime", "dep:rune-media-surface", "rune-media-surface/web-surface", "rune-render-core/media", "rune-render-fx?/media", "rune-el/media", "rune-runtime/media", "rune-runtime-paint/media", "rune-host/native-surface", "rune-devtools/native-surface"]"#,
+    );
     assert!(
-        rune_manifest.contains(r#"media = ["full-runtime", "dep:rune-media-surface", "dep:rune-media-av", "rune-render-core/media", "rune-render-fx?/media", "rune-el/media", "rune-runtime/media", "rune-runtime-paint/media", "rune-host/media", "rune-devtools/media"]"#),
-        "rune must define media feature enabling full-runtime, dep:rune-media-surface, dep:rune-media-av, rune-render-core/media, rune-render-fx?/media, rune-el/media, and rune-runtime/media"
+        !native_surface_line.contains("rune-media-av"),
+        "rune native-surface must not pull in rune-media-av: {native_surface_line}"
+    );
+    assert!(
+        rune_manifest.contains(r#"media = ["native-surface", "dep:rune-media-av", "rune-host/media", "rune-devtools/media"]"#),
+        "rune media feature must imply native-surface and enable dep:rune-media-av, rune-host/media, and rune-devtools/media"
+    );
+    for (name, rel) in [
+        ("crates/rune-host/Cargo.toml", "/../rune-host/Cargo.toml"),
+        ("crates/rune-devtools/Cargo.toml", "/../rune-devtools/Cargo.toml"),
+    ] {
+        let manifest = std::fs::read_to_string(format!("{}{rel}", env!("CARGO_MANIFEST_DIR")))
+            .unwrap_or_else(|e| panic!("read {name}: {e}"));
+        let start = manifest
+            .find("native-surface = [")
+            .unwrap_or_else(|| panic!("{name} must define native-surface feature"));
+        let end = manifest[start..].find(']').expect("closing bracket") + start + 1;
+        let block = &manifest[start..end];
+        assert!(
+            !block.contains("rune-media-av"),
+            "{name} native-surface must not pull in rune-media-av: {block}"
+        );
+    }
+    let ms_manifest = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../rune-media-surface/Cargo.toml"
+    ))
+    .expect("read crates/rune-media-surface/Cargo.toml");
+    assert!(
+        ms_manifest
+            .lines()
+            .any(|line| line.trim() == "web-surface = []"),
+        "rune-media-surface web-surface must enable SurfaceRenderer without web-sys or rune-media-av"
+    );
+    assert!(
+        ms_manifest.contains(
+            r#"web-video = ["web-surface", "dep:js-sys", "dep:wasm-bindgen", "dep:web-sys"]"#
+        ),
+        "rune-media-surface web-video must imply web-surface"
     );
 
     let rune_default = rune_manifest
@@ -190,10 +235,27 @@ fn non_media_surface_fit_color_info_and_size_invariants_hold() {
         }
     );
 
-    #[cfg(feature = "media")]
+    #[cfg(feature = "native-surface")]
     {
+        use rune::native_surface::{ByteFrame, Format, PlaneRecycler};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingRecycler(AtomicUsize);
+        impl PlaneRecycler for CountingRecycler {
+            fn recycle(&self, _planes: [Vec<u8>; 2]) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
         let surf = rune::NativeSurface::new();
+        let recycler = Arc::new(CountingRecycler(AtomicUsize::new(0)));
+        let frame = ByteFrame::new(2, 2, Format::Bgra, info, [vec![0_u8; 16], Vec::new()]);
+        surf.push_bytes_with_recycler(frame, 1, Arc::clone(&recycler) as Arc<dyn PlaneRecycler>)
+            .expect("push recyclable frame");
         let _video_el = el().size(64.0, 48.0).native_surface(&surf, SurfaceFit::Fit);
+        surf.clear();
+        assert_eq!(recycler.0.load(Ordering::Relaxed), 1);
     }
 }
 

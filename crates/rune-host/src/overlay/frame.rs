@@ -171,7 +171,7 @@ impl LoopGate {
     {
         let rt = app.rt_mut();
         f.ui.upload_images(f.device, f.queue, &mut rt.images);
-        #[cfg(feature = "media")]
+        #[cfg(feature = "native-surface")]
         {
             crate::render::runtime_hooks::build_gpu_surfaces(f.ui, f.device, rt);
             crate::render::runtime_hooks::prepare_gpu_surfaces(f.ui, f.device, f.queue, rt, f.size);

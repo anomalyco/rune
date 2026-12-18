@@ -206,7 +206,7 @@ impl Host {
     urgent_admitted: bool,
     #[doc(hidden)] pub quiet_origin: Option<crate::window::surface::QuietOrigin>,
     #[doc(hidden)] pub post_acquire_live_checked: bool,
-    #[cfg(feature = "media")]
+    #[cfg(feature = "native-surface")]
     pre_prepare_surface_revs: Vec<u64>,
     #[cfg(any(
         target_os = "windows",
