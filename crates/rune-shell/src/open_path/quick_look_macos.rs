@@ -120,11 +120,11 @@ unsafe extern "C-unwind" fn imp_accepts_preview_panel_control(
     }
     // SAFETY: `this` is the live Objective-C responder queried by AppKit on the main thread.
     let cls = unsafe { object_getClass(this.cast_const()) };
-    let active = std::panic::catch_unwind(|| {
+    let active = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         !cls.is_null()
             && INSTALLED_CLASSES.with(|list| list.borrow().contains(&cls))
             && CURRENT_URL.with(|slot| slot.borrow().is_some())
-    })
+    }))
     .unwrap_or(false);
     objc_bool(active)
 }
