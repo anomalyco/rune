@@ -693,6 +693,106 @@ impl RuntimeCore {
     Some(super::click::hit(e, l.view(), tx, ty, s, single))
 }
 
+/// Non-owning, ABA-safe scalar identity of the layout and transform inputs that determine
+/// [`RuntimeCore::focused_field_lines`] for a plain, non-secure, non-redacted multiline
+/// `ParagraphLayout` field. Holds only `Copy` scalars (no `Rc`/`Arc` handles); callers pair it
+/// with an exact snapshot of the field's display bytes to verify zero-collision byte equality.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)] pub struct FieldLinesStamp {
+    layout_stamp: (std::num::NonZeroU64, u64, u64, u32, u32, (u64, u64)),
+    max_width_bits: Option<u32>,
+    align: crate::text::Alignment,
+    paragraphs_len: usize,
+    waiting: bool,
+    model_id: u64,
+    content_rev: u64,
+    content_len: usize,
+    scale_bits: u32,
+    drawn_scale_bits: u32,
+    zoom_bits: u32,
+    origin_bits: [u32; 2],
+    line_px_bits: u32,
+    ends_with_newline: bool,
+    focus_gen: u64,
+    composition_gen: u64,
+}
+
+/// Result of [`RuntimeCore::focused_field_lines_with_reuse`].
+#[derive(Clone, Debug, PartialEq)]
+#[doc(hidden)] pub enum FocusedFieldLines {
+    /// No eligible focused non-secure field or layout is present.
+    None,
+    /// Caller's previously built lines for the matching stamp and display bytes remain exact.
+    Reused(FieldLinesStamp),
+    /// Freshly built lines plus an optional `(stamp, display_bytes)` snapshot for future reuse.
+    Fresh { lines: Vec<FieldLine>, reuse: Option<(FieldLinesStamp, Box<[u8]>)> },
+}
+
+impl RuntimeCore {
+    fn focused_field_lines_candidate(&self) -> Option<(FieldLinesStamp, &str)> {
+        let i = self.focused_index()?;
+        if self.subtree_exiting(i) || self.node_disabled(i) { return None; }
+        let n = self.tree.nodes.get(i)?;
+        if n.is_secure() { return None; }
+        let (inp, spec) = (n.input.as_deref()?, n.text_spec()?);
+        if !inp.edit.focused || inp.edit.is_secure() || inp.single_line || inp.geometry.is_some()
+            || spec.redacted || !spec.is_input_plain_content() || !inp.edit.is_direct_display()
+            || !spec.cold.pills.is_empty() || !spec.cold.inline_boxes.is_empty()
+            || !spec.cold.line_widgets.is_empty() || !spec.cold.span_boxes.is_empty()
+        {
+            return None;
+        }
+        let laid = n.text_layout()?;
+        let crate::text::TextLayout::Paragraphs(pl) = laid else { return None; };
+        let layout_stamp = pl.unredacted_geometry_stamp()?;
+        let valid = self.tree.built && self.paint.drawn.len() == self.tree.nodes.len();
+        let rect = if valid { self.drawn_box(i) } else { n.target };
+        let z = if valid { self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4) } else { 1.0 };
+        let (s, zoom, line_px) = (self.env.scale, self.host.zoom.k, spec.style.line_px());
+        let [ox, oy] = links::origin(self.tree.tables.node_inset(n), spec, laid.view(), rect, s, z);
+        if !(s.is_finite() && z.is_finite() && zoom.is_finite() && ox.is_finite() && oy.is_finite() && line_px.is_finite()) {
+            return None;
+        }
+        let content = spec.display_str(Some(inp));
+        let stamp = FieldLinesStamp {
+            layout_stamp, max_width_bits: pl.max_width().map(f32::to_bits), align: pl.align(),
+            paragraphs_len: pl.paragraphs.len(), waiting: pl.waiting(),
+            model_id: inp.edit.model_id(), content_rev: inp.edit.content_revision(),
+            content_len: content.len(), scale_bits: s.to_bits(), drawn_scale_bits: z.to_bits(),
+            zoom_bits: zoom.to_bits(), origin_bits: [ox.to_bits(), oy.to_bits()],
+            line_px_bits: line_px.to_bits(), ends_with_newline: content.ends_with('\n'),
+            focus_gen: self.kbd.focus_gen, composition_gen: self.edit.composition_gen,
+        };
+        Some((stamp, content))
+    }
+
+    /// Like [`Self::focused_field_lines`], returning [`FocusedFieldLines::Reused`] without
+    /// walking or rebuilding `Vec<FieldLine>` when `previous` matches both the current verified
+    /// [`FieldLinesStamp`] and the exact live display bytes. Deferred (`waiting()`) layouts remain
+    /// eligible because every clone, fill, eviction, split, splice, or fallback rebuild bumps
+    /// `ParagraphLayout::id()`.
+    #[cfg_attr(not(any(target_os = "ios", any(test, feature = "test-helpers"))), allow(dead_code))]
+    #[doc(hidden)] pub fn focused_field_lines_with_reuse(
+        &self,
+        previous: Option<(FieldLinesStamp, &[u8])>,
+    ) -> FocusedFieldLines {
+        let candidate = self.focused_field_lines_candidate();
+        if let (Some((prev_stamp, prev_bytes)), Some((cur_stamp, content))) = (previous, candidate)
+            && prev_stamp == cur_stamp
+            && prev_bytes == content.as_bytes()
+        {
+            return FocusedFieldLines::Reused(cur_stamp);
+        }
+        match self.focused_field_lines() {
+            Some(lines) => {
+                let reuse = candidate.map(|(stamp, content)| (stamp, Box::<[u8]>::from(content.as_bytes())));
+                FocusedFieldLines::Fresh { lines, reuse }
+            }
+            None => FocusedFieldLines::None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

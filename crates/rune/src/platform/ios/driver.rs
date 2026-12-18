@@ -31,7 +31,7 @@ use super::edit_actions::EditAction;
 use super::keys::MappedKey;
 use super::lifecycle;
 use super::picker::{self, IosModalPick};
-use super::text::session::{self as text_session, SessionSnapshot};
+use super::text::session::{self as text_session, ActiveSession, SessionSnapshot};
 
 #[inline]
 fn effective_dark(scheme: ColorScheme, system_dark: bool) -> bool {
@@ -586,7 +586,7 @@ impl IosApp for BoxedApp {
     fn has_open_text_menu(&self) -> bool { self.state.core().is_some_and(|rt| rt.front_is_text_menu()) }
     fn open_selection_text_menu(&mut self) -> bool { let mut opened = false; self.state.with_driver(&mut |c, a| opened = c.open_selection_text_menu(a)); opened }
     fn resolve_text_menu(&mut self, picked: Option<&str>) { if self.state.core().is_some() { let _ = self.state.resolve_popup(picked); self.flush_clipboard(); } }
-    fn sample_text_session(&mut self) -> Option<SessionSnapshot> { Some(text_session::sample_runtime(self.state.core_mut()?)) }
+    fn sample_text_session(&mut self, previous: Option<&ActiveSession>) -> Option<SessionSnapshot> { Some(text_session::sample_runtime_for(self.state.core_mut()?, previous)) }
     fn queue_keyboard_edit(&mut self, target: KeyboardTarget, edit: KeyboardEdit) { if let Some(rt) = self.state.core_mut() { rt.queue_keyboard_edit(target, edit); } }
     fn queue_keyboard_closed(&mut self, target: KeyboardTarget) { if let Some(rt) = self.state.core_mut() { rt.queue_keyboard_closed(target); } }
 

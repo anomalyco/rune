@@ -145,7 +145,6 @@ impl<'a> Iterator for ResolvedParagraphs<'a> {
 impl ExactSizeIterator for ResolvedParagraphs<'_> {}
 
 #[doc(hidden)]
-#[derive(Clone)]
 pub struct ParagraphLayout {
     pub paragraphs: Rc<Vec<Paragraph>>,
     pub line_widgets: Vec<PlacedLineWidget>,
@@ -153,6 +152,21 @@ pub struct ParagraphLayout {
     max_width: Option<f32>,
     align: Alignment,
     span_proof: SpanProof,
+}
+
+impl Clone for ParagraphLayout {
+    fn clone(&self) -> Self {
+        let raw = NEXT_PARA_LAYOUT_ID.fetch_add(1, Ordering::Relaxed).max(1);
+        let id = NonZeroU64::new(raw).unwrap_or(NonZeroU64::MIN);
+        Self {
+            paragraphs: Rc::clone(&self.paragraphs),
+            line_widgets: self.line_widgets.clone(),
+            id,
+            max_width: self.max_width,
+            align: self.align,
+            span_proof: self.span_proof,
+        }
+    }
 }
 
 impl ParagraphLayout {
@@ -208,6 +222,7 @@ impl ParagraphLayout {
         rune_text_types::edit::hints::evict_model_edit_hints(model_id);
     }
     #[inline] pub const fn id(&self) -> NonZeroU64 { self.id }
+    #[inline] #[doc(hidden)] pub fn unredacted_geometry_stamp(&self) -> Option<(NonZeroU64, u64, u64, u32, u32, (u64, u64))> { None }
     #[inline] pub fn waiting(&self) -> bool { false }
     #[inline] pub const fn span_proof(&self) -> SpanProof { self.span_proof }
     #[inline] pub fn waiting_ascii(&self) -> Option<&AsciiLine> { None }

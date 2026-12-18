@@ -234,7 +234,6 @@ impl ParagraphLayoutId {
 }
 
 /// A by-paragraph field's paragraphs, top to bottom, in device px.
-#[derive(Clone)]
 pub struct ParagraphLayout {
     /// Process-monotonic non-zero identity stamped on every built, filled, or re-proven layout.
     pub(super) id: ParagraphLayoutId,
@@ -711,6 +710,7 @@ impl Paragraph {
     #[inline] pub(super) fn set_bytes(&mut self, start: usize, end: usize) { self.raw_start = Self::sat_u32(start); self.raw_end = Self::sat_u32(end); }
     #[inline] pub(super) fn set_placement(&mut self, y: f32, y_frac: f32, line_offset: u32) { self.raw_y = y; self.y_frac = y_frac; self.raw_line_offset = line_offset; }
     #[doc(hidden)] #[inline] pub fn set_raw_y_for_test(&mut self, y: f32) { self.raw_y = y; }
+    #[inline] pub(super) const fn raw_span_y(&self) -> (u32, u32, u32) { (self.raw_start, self.raw_end, self.raw_y.to_bits()) }
 
     /// Resolved base direction of this paragraph.
     #[inline] pub const fn flow(&self) -> Flow { if self.flags & Self::FLAG_RTL != 0 { Flow::Rtl } else { Flow::Ltr } }
