@@ -5,13 +5,13 @@ pub(crate) mod candidate;
 mod tests;
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::ffi::{OsString, c_void};
 use std::mem;
 use std::os::windows::ffi::OsStringExt;
 use std::ptr;
 use std::sync::Mutex;
 
+use rune_core::{FxBuildHasher, FxHashMap};
 use rune_win32::Win32::Foundation::{HWND, LPARAM};
 use rune_win32::Win32::UI::Input::Ime::{
     ATTR_TARGET_CONVERTED, ATTR_TARGET_NOTCONVERTED, CPS_CANCEL, GCS_COMPATTR, GCS_COMPCLAUSE,
@@ -37,8 +37,8 @@ use super::state::{ImeState, WindowState};
 use super::wndproc::WindowData;
 
 thread_local! {
-    static CANDIDATE_STATES: RefCell<HashMap<isize, CandidateWindowState>> =
-        RefCell::new(HashMap::new());
+    static CANDIDATE_STATES: RefCell<FxHashMap<isize, CandidateWindowState>> =
+        const { RefCell::new(FxHashMap::with_hasher(FxBuildHasher)) };
 }
 
 /// `WM_IME_COMPOSITION` `lParam` flags signaling a preedit text, caret, attribute, or clause update.

@@ -337,6 +337,42 @@ impl PresenterEngine {
         out
     }
 
+    /// Drains queued feedback and currently unpinned released fences into caller-owned scratch
+    /// buffers, splitting any [`PresenterFeedback::ResourcesReleased`] payloads into `fences_out`
+    /// so `worker::publish_state` avoids wrapping and immediately stripping them.
+    #[cfg(any(not(target_arch = "wasm32"), test))]
+    pub(crate) fn drain_feedback_and_fences_into(
+        &mut self,
+        feedback_out: &mut Vec<PresenterFeedback>,
+        fences_out: &mut Vec<ResourceFence>,
+    ) {
+        #[inline]
+        fn push_fences(out: &mut Vec<ResourceFence>, fences: Vec<ResourceFence>) {
+            if fences.is_empty() {
+                return;
+            }
+            if out.is_empty() && fences.capacity() > out.capacity() {
+                *out = fences;
+            } else {
+                out.extend_from_slice(&fences);
+            }
+        }
+
+        feedback_out.clear();
+        fences_out.clear();
+        for item in self.feedback.drain(..) {
+            match item {
+                PresenterFeedback::ResourcesReleased { fences } => push_fences(fences_out, fences),
+                other => feedback_out.push(other),
+            }
+        }
+        if self.feedback.capacity() > 256 {
+            self.feedback.shrink_to(64);
+        }
+        let fences = self.drain_released_fences();
+        push_fences(fences_out, fences);
+    }
+
     #[inline]
     pub(crate) fn released_fences(&self) -> &ReleasedFenceQueue {
         &self.released_fences
