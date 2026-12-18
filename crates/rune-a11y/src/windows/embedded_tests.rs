@@ -388,3 +388,47 @@ fn leading_embedded_controls_move_strictly_forward_across_siblings_and_into_firs
     assert_eq!(enclosing_aid(&back), "b1");
     assert_eq!(move_r(&back, TextUnit_Character, -1), 0);
 }
+
+#[test]
+fn inline_link_owning_its_text_run_keeps_single_line_without_duplication() {
+    let mut r0 = run_n("Here is a paragraph with a ");
+    let mut r1 = run_n("Example Link");
+    let mut r2 = run_n(" for inline link testing.");
+    r0.set_next_on_line(NodeId(5));
+    r1.set_previous_on_line(NodeId(3));
+    r1.set_next_on_line(NodeId(6));
+    r2.set_previous_on_line(NodeId(5));
+    let mut link = box_n(Role::Link, "link-1", vec![NodeId(5)]);
+    link.set_label("Example Link");
+    link.set_url("https://example.com");
+    let ctx = make_ctx(vec![
+        (NodeId(0), box_n(Role::Window, "win", vec![NodeId(1)])),
+        (NodeId(1), box_n(Role::Document, "doc", vec![NodeId(2)])),
+        (
+            NodeId(2),
+            box_n(Role::Label, "b2", vec![NodeId(3), NodeId(4), NodeId(6)]),
+        ),
+        (NodeId(3), r0),
+        (NodeId(4), link),
+        (NodeId(5), r1),
+        (NodeId(6), r2),
+    ]);
+    let tp = tp_of(&ctx, 1);
+    // SAFETY: in-process COM call in unit test.
+    let doc = unsafe { test_client::document_range(&tp) }.unwrap();
+    let r_link = rfc(&ctx, &tp, 4);
+    assert_eq!(
+        text_of(&doc),
+        "Here is a paragraph with a Example Link for inline link testing."
+    );
+    assert_eq!(text_of(&r_link), "Example Link");
+    assert_eq!(enclosing_aid(&r_link), "link-1");
+    let line = clone_r(&r_link);
+    // SAFETY: in-process COM call in unit test.
+    unsafe { test_client::range_expand_to_enclosing_unit(&line, TextUnit_Line) }.unwrap();
+    assert_eq!(
+        text_of(&line),
+        "Here is a paragraph with a Example Link for inline link testing."
+    );
+    assert_eq!(enclosing_aid(&line), "b2");
+}
