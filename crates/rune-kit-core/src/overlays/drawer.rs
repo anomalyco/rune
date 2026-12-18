@@ -47,6 +47,8 @@ enum EdgePanPhase {
 /// the sole touch edge handler.
 struct PointerEdgePanRecognizer {
     open_sign: f32,
+    min_x: f32,
+    max_x: f32,
     slop: f32,
     arena_won: bool,
     phase: EdgePanPhase,
@@ -54,8 +56,21 @@ struct PointerEdgePanRecognizer {
 }
 
 impl PointerEdgePanRecognizer {
-    fn new(open_sign: f32) -> Self {
-        Self { open_sign, slop: POINTER_EDGE_SLOP, arena_won: false, phase: EdgePanPhase::Idle, pending: Vec::new() }
+    fn new(edge: SwipeEdge, edge_width: f32, viewport_w: f32, safe: [f32; 4], open_sign: f32) -> Self {
+        // Match `edge_drag::in_zone` in window-space logical points.
+        let (min_x, max_x) = match edge {
+            SwipeEdge::Right => (viewport_w - safe[1] - edge_width, f32::INFINITY),
+            _ => (f32::NEG_INFINITY, safe[3] + edge_width),
+        };
+        Self {
+            open_sign,
+            min_x,
+            max_x,
+            slop: POINTER_EDGE_SLOP,
+            arena_won: false,
+            phase: EdgePanPhase::Idle,
+            pending: Vec::new(),
+        }
     }
 
     fn emit(&mut self, item: RecognizerOutput, out: &mut Vec<RecognizerOutput>) {
@@ -88,6 +103,10 @@ impl ArenaMember for PointerEdgePanRecognizer {
         "drawer_pointer_edge_pan"
     }
 
+    fn priority(&self) -> i32 {
+        1
+    }
+
     fn on_event(
         &mut self,
         event: &ArenaEvent,
@@ -100,7 +119,12 @@ impl ArenaMember for PointerEdgePanRecognizer {
         match self.phase {
             EdgePanPhase::Idle => {
                 if ev.kind == ArenaPointerKind::Down {
-                    if ev.touch || contacts.len() > 1 {
+                    if ev.touch
+                        || contacts.len() > 1
+                        || !ev.pos.0.is_finite()
+                        || ev.pos.0 < self.min_x
+                        || ev.pos.0 > self.max_x
+                    {
                         return self.reject();
                     }
                     self.phase = EdgePanPhase::Armed { contact_id: ev.contact_id, origin: ev.pos };
@@ -522,43 +546,43 @@ impl Drawer {
     }
 
     /// Attaches edge-swipe-to-open onto `root` (touch `El::on_edge_drag` by default, plus an
-    /// optional pointer edge strip when [`Self::pointer_edge_drag`] is enabled). Keeps the handler
-    /// mounted while `Closed` and `DraggingOpen` so in-flight open swipes are never cancelled.
+    /// optional enclosing `GestureArena` ancestor wrapper when [`Self::pointer_edge_drag`] is
+    /// enabled so underlying `GestureArena` handlers stay inside the hit chain and compete cleanly).
+    /// Keeps the handler mounted while `Closed` and `DraggingOpen` so in-flight open swipes are
+    /// never cancelled, and keeps the wrapper node mounted while `pointer_edge_drag` is enabled so
+    /// `root`'s subtree identity does not churn across open/close transitions.
     pub fn attach_edge_swipe<S: 'static>(&self, mut root: El, cx: &Cx<S>) -> El {
-        if self.state.is_open() {
-            return root;
-        }
         let cfg = self.effective_config();
-        let panel_w = cfg.panel_width(cx.window_size().0);
-        let reduced = self.reduced_motion || self.state.reduced_motion() || cx.is_reduced_motion();
-        let slot = live_slot(&self.key);
-        let Some(handler) = self.make_drag_handler(true, cfg, panel_w, reduced, &slot) else {
-            return root;
-        };
-        let edge = cfg.effective_edge();
-        let edge_w = cfg.sanitized_edge_width();
-        root = root.on_edge_drag_handler(edge, edge_w, handler.clone());
-        if self.pointer_edge_drag
-            && let Some(arena_handler) = self.make_pointer_edge_handler(cfg, panel_w, reduced, &slot)
-        {
-            let open_sign = cfg.open_sign();
-            let strip = match edge {
-                SwipeEdge::Right => el().pin(None, Some(0.0), Some(0.0), Some(0.0)),
-                _ => el().pin(Some(0.0), Some(0.0), None, Some(0.0)),
+        let (vw, _) = cx.window_size();
+        let mut arena_handler = None;
+        if !self.state.is_open() {
+            let panel_w = cfg.panel_width(vw);
+            let reduced = self.reduced_motion || self.state.reduced_motion() || cx.is_reduced_motion();
+            let slot = live_slot(&self.key);
+            if let Some(handler) = self.make_drag_handler(true, cfg, panel_w, reduced, &slot) {
+                let edge = cfg.effective_edge();
+                let edge_w = cfg.sanitized_edge_width();
+                root = root.on_edge_drag_handler(edge, edge_w, handler);
+                if self.pointer_edge_drag {
+                    arena_handler = self.make_pointer_edge_handler(cfg, panel_w, reduced, &slot);
+                }
             }
-            .key(drawer_edge_strip_key(&self.key))
-            .w(edge_w)
-            .h_full()
-            .unmirrored()
-            .hover_passes_below()
-            .wheel_passes_below()
-            .on_gesture_arena_handler(
-                move |arena| {
-                    arena.add(PointerEdgePanRecognizer::new(open_sign));
-                },
-                arena_handler,
-            );
-            root = root.child(strip);
+        }
+        if self.pointer_edge_drag {
+            let mut wrap = el().key(drawer_edge_strip_key(&self.key)).w_full().h_full();
+            if let Some(handler) = arena_handler {
+                let edge = cfg.effective_edge();
+                let edge_w = cfg.sanitized_edge_width();
+                let open_sign = cfg.open_sign();
+                let safe = cx.safe_area();
+                wrap = wrap.on_gesture_arena_handler(
+                    move |arena| {
+                        arena.add(PointerEdgePanRecognizer::new(edge, edge_w, vw, safe, open_sign));
+                    },
+                    handler,
+                );
+            }
+            root = wrap.child(root);
         }
         root
     }

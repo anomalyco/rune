@@ -99,25 +99,40 @@ fn closed_pointer_edge_drag_passes_clicks_and_claims_inward_drag() {
     rt.frame(1.0 / 60.0);
     assert!(!rt.state.drawer.is_visible());
 
+    // Outward drag rejects instead of opening; releasing at (2, 20) still inside the 80x40 button
+    // (which has no drag handler) fires a press, incrementing clicks to 3.
     rt.pointer_down(16.0, 20.0);
     rt.pointer_move(2.0, 20.0);
     rt.pointer_up(2.0, 20.0);
     rt.frame(1.0 / 60.0);
     assert!(!rt.state.drawer.is_visible());
+    assert_eq!(rt.state.clicks, 3);
+
+    // Short inward horizontal drag past slop that still releases INSIDE the 80x40 button cancels
+    // the button press (no click) and snaps back closed without opening.
+    rt.pointer_down(10.0, 20.0);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(30.0, 20.0);
+    rt.frame(1.0 / 60.0);
+    assert!(matches!(rt.state.drawer.phase(), DrawerPhase::DraggingOpen { .. }));
+    rt.pointer_up(30.0, 20.0);
+    settle(&mut rt);
+    assert_eq!(rt.state.clicks, 3, "claimed inward drag released inside button must not click");
+    assert!(!rt.state.drawer.is_open());
 
     // Inward horizontal drag past slop claims the gesture, cancels the button press, and opens.
     rt.pointer_down(10.0, 20.0);
     rt.frame(1.0 / 60.0);
     rt.pointer_move(160.0, 20.0);
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.clicks, 2, "claimed edge drag must cancel underlying button press");
+    assert_eq!(rt.state.clicks, 3, "claimed edge drag must cancel underlying button press");
     assert!(matches!(rt.state.drawer.phase(), DrawerPhase::DraggingOpen { .. }));
 
     rt.pointer_up(160.0, 20.0);
     rt.frame(1.0 / 60.0);
     assert!(rt.state.drawer.is_open());
     assert_eq!(rt.state.opens, 1);
-    assert_eq!(rt.state.clicks, 2);
+    assert_eq!(rt.state.clicks, 3);
 }
 
 #[test]
@@ -182,4 +197,93 @@ fn interactive_drag_open_does_not_double_apply_entrance_transition() {
         "right drag-open must reflect only live offset +200 (x=700), got {}",
         right_rect[0]
     );
+}
+
+#[test]
+fn pointer_edge_drag_competes_with_underlying_gesture_arena_child() {
+    use rune::{GesturePhase, PanRecognizer, RecognizerOutput, TapRecognizer};
+
+    struct ArenaApp {
+        drawer: DrawerState,
+        taps: usize,
+        v_pans_began: usize,
+        v_pans_ended: usize,
+        opens: usize,
+    }
+    fn arena_view(s: &ArenaApp, cx: &mut Cx<ArenaApp>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let drawer = Drawer::new("arena-nav", &s.drawer)
+            .edge(SwipeEdge::Left)
+            .width(300.0)
+            .edge_width(24.0)
+            .pointer_edge_drag(true)
+            .bind(|s: &mut ArenaApp| &mut s.drawer)
+            .on_open(|s: &mut ArenaApp| s.opens += 1)
+            .child(text("Drawer"));
+        let child = el().key("arena-child").pin(Some(0.0), Some(0.0), None, None).size(200.0, 200.0).on_gesture_arena(
+            |arena| {
+                arena.add(TapRecognizer::exclusive());
+                arena.add(PanRecognizer::vertical());
+            },
+            |s: &mut ArenaApp, out, _| match out.output {
+                RecognizerOutput::Tap { .. } => s.taps += 1,
+                RecognizerOutput::Pan { phase: GesturePhase::Began, .. } => s.v_pans_began += 1,
+                RecognizerOutput::Pan { phase: GesturePhase::Ended, cancelled: false, .. } => {
+                    s.v_pans_ended += 1;
+                }
+                _ => {}
+            },
+        );
+        let shell = el().key("shell").w_full().h_full().child(child);
+        let base = drawer.attach_edge_swipe(shell, cx);
+        drawer.build(&k, cx, &mut layer);
+        root(base, layer)
+    }
+
+    let mut rt = Runtime::new(
+        ArenaApp { drawer: DrawerState::new(), taps: 0, v_pans_began: 0, v_pans_ended: 0, opens: 0 },
+        arena_view,
+        (800.0, 600.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+
+    // Tap inside the 24 pt edge zone reaches the underlying TapRecognizer.
+    rt.pointer_down(10.0, 20.0);
+    rt.pointer_up(10.0, 20.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.taps, 1);
+    assert!(!rt.state.drawer.is_visible());
+
+    // Vertical drag inside the 24 pt edge zone rejects the edge recognizer and fires child PanRecognizer.
+    rt.pointer_down(10.0, 20.0);
+    rt.pointer_move(10.0, 60.0);
+    rt.pointer_up(10.0, 60.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.v_pans_began, 1);
+    assert_eq!(rt.state.v_pans_ended, 1);
+    assert!(!rt.state.drawer.is_visible());
+
+    // Horizontal drag starting outside the 24 pt edge zone rejects immediately and never opens the drawer.
+    rt.pointer_down(60.0, 20.0);
+    rt.pointer_move(200.0, 20.0);
+    rt.pointer_up(200.0, 20.0);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.drawer.is_visible());
+
+    // Inward horizontal drag starting inside the 24 pt edge zone cancels underlying recognizers and opens.
+    rt.pointer_down(10.0, 20.0);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(160.0, 20.0);
+    rt.frame(1.0 / 60.0);
+    assert!(matches!(rt.state.drawer.phase(), DrawerPhase::DraggingOpen { .. }));
+    rt.pointer_up(160.0, 20.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.drawer.is_open());
+    assert_eq!(rt.state.opens, 1);
+    assert_eq!(rt.state.taps, 1);
+    assert_eq!(rt.state.v_pans_began, 1);
 }
