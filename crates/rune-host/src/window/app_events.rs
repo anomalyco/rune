@@ -370,6 +370,46 @@ impl Windows {
         }
     }
 
+    /// Marks every live window host's `on_placement` watcher dirty (e.g. after display changes).
+    #[doc(hidden)] pub fn mark_placements_dirty(&mut self) {
+        for host in self.hosts.iter_mut().flatten() {
+            if let Some(window_host) = host.as_inspect_host() {
+                window_host.placement_watch.mark_dirty();
+            }
+        }
+    }
+
+    /// Delivers newly observed display change events to live hosts (such as overlays with
+    /// `OverlaySpec::on_displays`) and marks window placement watchers dirty when non-empty.
+    #[doc(hidden)] pub fn on_display_events(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        events: &[crate::DisplayEvent],
+    ) {
+        if events.is_empty() {
+            return;
+        }
+        let displays = &self.display_watch.last;
+        for event in events {
+            for host in self.hosts.iter_mut().flatten() {
+                if !host.finished() {
+                    host.displays_changed(event_loop, event, displays);
+                }
+            }
+        }
+        self.mark_placements_dirty();
+    }
+
+    /// Delivers a macOS active-Space change notification to every live host.
+    #[doc(hidden)] pub fn active_space_changed(&mut self, event_loop: &ActiveEventLoop) {
+        self.active_space_watch.clear_queued();
+        for host in self.hosts.iter_mut().flatten() {
+            if !host.finished() {
+                host.active_space_changed(event_loop);
+            }
+        }
+    }
+
     /// Delivers a system wall-clock, time-zone, or sleep/wake notification to every live host.
     #[doc(hidden)] pub fn clock_change(
         &mut self,

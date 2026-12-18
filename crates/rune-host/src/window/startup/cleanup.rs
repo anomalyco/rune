@@ -77,6 +77,7 @@ impl Windows {
                 }
             }
             self.display_watch.shutdown();
+            self.active_space_watch.shutdown();
             self.power_watch.shutdown();
             self.clipboard_watch.shutdown();
             self.memory_pressure.shutdown();
@@ -126,6 +127,8 @@ impl Windows {
             for host in self.hosts.iter_mut().flatten() { host.cancel_menus(); }
         }
         if !exiting && !should_exit {
+            let _ = self.display_watch.sync_hosts(&self.hosts, event_loop, None, &self.proxy);
+            self.active_space_watch.sync(&self.hosts, &self.proxy);
             self.power_watch.sync(&self.hosts, &self.proxy);
             self.clipboard_watch.sync(&self.hosts, &self.proxy);
             self.network_watch.sync(&self.hosts, &self.proxy);

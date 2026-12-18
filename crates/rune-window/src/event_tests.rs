@@ -127,6 +127,7 @@ fn force_normalization_and_event_variants() {
     assert_eq!(MouseButton::Other(4), MouseButton::Other(4));
     assert_eq!(Ime::Commit("ok".into()), Ime::Commit("ok".into()));
     assert_eq!(WindowEvent::ThemeChanged(Theme::Dark), WindowEvent::ThemeChanged(Theme::Dark));
+    assert_eq!(WindowEvent::ScreenChanged, WindowEvent::ScreenChanged);
 }
 
 #[test]

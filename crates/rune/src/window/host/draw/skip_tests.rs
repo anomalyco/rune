@@ -39,6 +39,7 @@ fn minimal_app(now: crate::time::Instant) -> TypedWindowApp<()> {
         on_reopen: None,
         on_power: None,
         on_clipboard_change: None,
+        on_active_space: None,
         on_open_args: None,
         on_spotlight_open: None, on_share: None, on_services: Default::default(),
         on_window_event: None,

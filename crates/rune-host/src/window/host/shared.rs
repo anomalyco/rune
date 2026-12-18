@@ -245,6 +245,7 @@ impl Host {
             on_reopen: None,
             on_power: None,
             on_clipboard_change: None,
+            on_active_space: None,
             on_open_args: None,
             on_spotlight_open: None,
             on_share: None,

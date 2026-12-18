@@ -354,6 +354,14 @@ impl<S: 'static> App<S> {
         /// - **Web:** `visibilitychange` foreground resume with `Date.getTimezoneOffset()` and
         ///   coarse wall-clock drift detection.
         on_clock_change(f: fn(&mut S, crate::ClockChangeKind, &mut Tx)) => runtime.on_clock_change;
+        /// macOS: runs on the UI thread when the active Space changes
+        /// (`NSWorkspaceActiveSpaceDidChangeNotification`), including fullscreen Space transitions.
+        ///
+        /// Strictly opt-in: no `NSWorkspace` observer is registered unless at least one live window
+        /// or overlay installs `on_active_space`. Runs inside a normal update transaction on every
+        /// live subscriber (including hidden overlays and windowless apps). No-op on other
+        /// platforms.
+        on_active_space(f: fn(&mut S, &mut Tx)) => on_active_space;
     }
     /// Runs on the UI thread when the OS clipboard changes. Strictly opt-in: no listener or
     /// background watcher runs unless registered (Windows `WM_CLIPBOARDUPDATE`, macOS 250 ms
@@ -685,8 +693,9 @@ impl<S: 'static> App<S> {
         ///     .run();
         /// ```
         on_display_close(f: impl FnOnce() + 'static) => on_display_close;
-        /// Runs on the UI thread whenever a display is added, removed, or changes geometry, scale,
-        /// name, or primary status, with the [`DisplayEvent`](crate::DisplayEvent) and the updated
+        /// Runs on the UI thread whenever a display is added, removed, or changes geometry
+        /// (including work area and macOS safe-area/auxiliary notch rects), scale, name, or primary
+        /// status, with the [`DisplayEvent`](crate::DisplayEvent) and the updated
         /// list of connected displays.
         ///
         /// Multiple changes observed together are delivered in order: removals first, then changes,

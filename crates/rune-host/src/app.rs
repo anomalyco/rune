@@ -134,6 +134,10 @@ use app_args::{app_id_in, set_app_id_in};
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[doc(hidden)] pub type OnDisplays = Box<dyn FnMut(&crate::DisplayEvent, &[crate::Display])>;
 
+/// `App::on_active_space`'s hook, run on the UI thread when the active Space changes on macOS.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[doc(hidden)] pub type OnActiveSpace<S> = fn(&mut S, &mut Tx);
+
 /// An `AppSpec` with its lifetime: by default it opens one window and quits when it closes,
 /// like `rune::run`.
 pub struct App<S: 'static> {
@@ -185,6 +189,8 @@ pub struct App<S: 'static> {
     #[doc(hidden)] pub on_reopen: Option<fn(&mut S, bool, &mut Tx) -> bool>,
     #[doc(hidden)] pub on_power: Option<OnPower<S>>,
     #[doc(hidden)] pub on_clipboard_change: Option<OnClipboardChange<S>>,
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
+    #[doc(hidden)] pub on_active_space: Option<OnActiveSpace<S>>,
     #[doc(hidden)] pub on_open_url: Option<OnOpenUrl<S>>,
     #[doc(hidden)] pub on_open_files: Option<OnOpenFiles<S>>,
     #[doc(hidden)] pub on_open_args: Option<OnOpenArgs<S>>,
@@ -369,6 +375,7 @@ impl<S: 'static> App<S> {
             on_reopen: None,
             on_power: None,
             on_clipboard_change: None,
+            on_active_space: None,
             on_open_url: None,
             on_open_files: None,
             on_open_args: None,

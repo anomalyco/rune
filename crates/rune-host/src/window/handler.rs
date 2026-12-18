@@ -302,7 +302,9 @@ impl ApplicationHandler<WakeEvent> for Windows {
                     return;
                 }
                 WakeEvent::DisplaysChanged => {
-                    this.display_watch.refresh(event_loop);
+                    let events = this.display_watch.refresh(event_loop);
+                    this.on_display_events(event_loop, &events);
+                    this.mark_placements_dirty();
                     #[cfg(target_os = "windows")]
                     {
                         crate::platform::win32::compositor_clock::notify_display_change();
@@ -312,6 +314,11 @@ impl ApplicationHandler<WakeEvent> for Windows {
                             }
                         }
                     }
+                    this.cleanup(event_loop);
+                    return;
+                }
+                WakeEvent::ActiveSpaceChanged => {
+                    this.active_space_changed(event_loop);
                     this.cleanup(event_loop);
                     return;
                 }

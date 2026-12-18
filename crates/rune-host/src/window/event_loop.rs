@@ -367,6 +367,7 @@ fn run_configured(
         wayland_wake: super::wayland_wake::State::default(),
         on_display_close: Vec::new(),
         display_watch: super::displays::DisplayWatch::default(),
+        active_space_watch: super::displays::ActiveSpaceWatch::default(),
         power_watch: super::shell_hooks::PowerWatch::default(),
         clipboard_watch: Default::default(),
         memory_pressure: crate::platform::memory_pressure::MemoryPressureWatch::default(),

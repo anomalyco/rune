@@ -329,3 +329,251 @@ fn win32_display_watch_receives_wm_displaychange_and_coalesces() {
     }
     assert_eq!(wakes.load(Ordering::Relaxed), 2);
 }
+#[test]
+fn display_safe_area_and_auxiliary_helpers_and_fallbacks() {
+    let headless = display("headless", (0, 0), (1512, 982), 2.0, true);
+    assert_eq!(headless.safe_area(), [0.0; 4]);
+    assert_eq!(headless.auxiliary_top_left_area(), None);
+    assert_eq!(headless.auxiliary_top_right_area(), None);
+
+    // NSEdgeInsets (top, left, bottom, right) -> [top, right, bottom, left] matching Cx::safe_area.
+    assert_eq!(
+        crate::window::spec::macos_safe_area_insets(38.0, 4.0, 12.0, 8.0),
+        [38.0, 8.0, 12.0, 4.0],
+    );
+    assert_eq!(
+        crate::window::spec::macos_safe_area_insets(-5.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY),
+        [0.0; 4],
+    );
+
+    // Primary 1512x982 notched MacBook display: AppKit bottom-up -> top-down global logical points.
+    assert_eq!(
+        crate::window::spec::macos_appkit_rect_to_top_down_points(982.0, [0.0, 944.0, 650.0, 38.0]),
+        Some([0.0, 0.0, 650.0, 38.0]),
+    );
+    assert_eq!(
+        crate::window::spec::macos_appkit_rect_to_top_down_points(982.0, [862.0, 944.0, 650.0, 38.0]),
+        Some([862.0, 0.0, 650.0, 38.0]),
+    );
+    // Secondary notched display positioned directly above the primary screen.
+    assert_eq!(
+        crate::window::spec::macos_appkit_rect_to_top_down_points(982.0, [100.0, 1926.0, 600.0, 38.0]),
+        Some([100.0, -982.0, 600.0, 38.0]),
+    );
+    // Empty (NSZeroRect on non-notched displays) and non-finite rects return None.
+    assert_eq!(crate::window::spec::macos_appkit_rect_to_top_down_points(982.0, [0.0; 4]), None);
+    assert_eq!(crate::window::spec::macos_appkit_rect_to_top_down_points(982.0, [0.0, 944.0, 0.0, 38.0]), None);
+    assert_eq!(crate::window::spec::macos_appkit_rect_to_top_down_points(982.0, [0.0, 944.0, 650.0, -1.0]), None);
+    assert_eq!(crate::window::spec::macos_appkit_rect_to_top_down_points(f64::NAN, [0.0, 944.0, 650.0, 38.0]), None);
+    assert_eq!(crate::window::spec::macos_appkit_rect_to_top_down_points(982.0, [f64::INFINITY, 944.0, 650.0, 38.0]), None);
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[test]
+fn diff_displays_with_geometry_detects_work_area_safe_area_and_auxiliary_changes() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let d = display("Built-in", (0, 0), (3024, 1964), 2.0, true);
+    let base = DisplayGeometrySnapshot {
+        work_area: ((0, 76), (3024, 1748)),
+        safe_area: [38.0, 0.0, 0.0, 0.0],
+        auxiliary_top_left: Some([0.0, 0.0, 650.0, 38.0]),
+        auxiliary_top_right: Some([862.0, 0.0, 650.0, 38.0]),
+    };
+    assert!(diff_displays_with_geometry(
+        std::slice::from_ref(&d),
+        &[base],
+        std::slice::from_ref(&d),
+        &[base],
+    ).is_empty());
+
+    let variants = [
+        DisplayGeometrySnapshot { work_area: ((0, 76), (3024, 1888)), ..base },
+        DisplayGeometrySnapshot { safe_area: [0.0; 4], ..base },
+        DisplayGeometrySnapshot { auxiliary_top_left: Some([0.0, 0.0, 640.0, 38.0]), ..base },
+        DisplayGeometrySnapshot { auxiliary_top_right: None, ..base },
+    ];
+    for next in variants {
+        assert_eq!(
+            diff_displays_with_geometry(
+                std::slice::from_ref(&d),
+                &[base],
+                std::slice::from_ref(&d),
+                &[next],
+            ),
+            vec![DisplayEvent::Changed(d.clone())],
+        );
+    }
+
+    crate::window::displays::reset();
+    let seen: Rc<RefCell<Vec<DisplayEvent>>> = Rc::default();
+    let seen_cb = seen.clone();
+    let mut watch = DisplayWatch::test_with_hook(vec![d.clone()], move |event, _| {
+        seen_cb.borrow_mut().push(event.clone());
+    });
+    watch.last_geometry = vec![base];
+    assert!(watch.apply_snapshot_with_geometry(vec![d.clone()], vec![base]).is_empty());
+    assert!(seen.borrow().is_empty());
+
+    let dock_hidden = variants[0];
+    let emitted = watch.apply_snapshot_with_geometry(vec![d.clone()], vec![dock_hidden]);
+    assert_eq!(emitted, vec![DisplayEvent::Changed(d.clone())]);
+    assert_eq!(*seen.borrow(), vec![DisplayEvent::Changed(d)]);
+    assert_eq!(watch.last_geometry, vec![dock_hidden]);
+    watch.shutdown();
+    crate::window::displays::reset();
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[test]
+fn active_space_watch_and_overlay_display_hooks_wire_and_deliver() {
+    use std::sync::Arc;
+
+    use crate::overlay::OverlayHandle;
+    use crate::overlay::app::host::build_parts;
+    use crate::overlay::app::{AppOverlayDefaults, OverlayApp, OverlayDefaults, OverlayHost};
+    use crate::window::{AnyHost, TypedWindowApp, WindowApp};
+
+    let make_spec = || crate::AppSpec::new("hud-host", (320.0, 200.0), || 0usize, |_, _| crate::el());
+    let mut plain_app = TypedWindowApp::from_app(crate::App::new(make_spec()), Arc::new(|| {}));
+    assert!(!plain_app.has_active_space());
+    assert!(!plain_app.queue_on_active_space());
+
+    let mut space_app = TypedWindowApp::from_app(
+        crate::App::new(make_spec()).on_active_space(|count, _| *count += 1),
+        Arc::new(|| {}),
+    );
+    assert!(space_app.has_active_space());
+    assert!(space_app.queue_on_active_space());
+
+    #[derive(Default)]
+    struct OvState {
+        display_events: usize,
+        last_display_count: usize,
+        space_changes: usize,
+    }
+    fn ov_view(_: &OvState, _: &mut crate::Cx<OvState>) -> crate::El {
+        crate::el()
+    }
+    let app_spec = make_spec();
+    let defaults = OverlayDefaults::bare_from_spec(&app_spec, AppOverlayDefaults::default());
+    let d = display("Built-in", (0, 0), (3024, 1964), 2.0, true);
+    let ev = DisplayEvent::Changed(d.clone());
+    let all = [d];
+
+    let (shared_plain, _hp) = OverlayHandle::<OvState>::pending();
+    let (_, mut plain_typed, _) = build_parts(
+        crate::OverlaySpec::new("plain", (120.0, 32.0), ov_view),
+        OvState::default(),
+        &defaults,
+        shared_plain,
+    );
+    assert!(!plain_typed.has_on_displays());
+    assert!(!plain_typed.notify_displays(&ev, &all));
+    assert!(!plain_typed.has_on_active_space());
+    assert!(!plain_typed.notify_active_space());
+
+    let make_watched_ov = || {
+        crate::OverlaySpec::new("hud", (320.0, 38.0), ov_view)
+            .on_displays(|s, _ev, displays, _tx| {
+                s.display_events += 1;
+                s.last_display_count = displays.len();
+            })
+            .on_active_space(|s, _tx| s.space_changes += 1)
+    };
+    let (shared_watched, _hw) = OverlayHandle::<OvState>::pending();
+    let (_, mut watched_typed, _) =
+        build_parts(make_watched_ov(), OvState::default(), &defaults, shared_watched);
+    assert!(watched_typed.has_on_displays());
+    assert!(watched_typed.has_on_active_space());
+    assert!(watched_typed.notify_displays(&ev, &all));
+    assert!(watched_typed.notify_active_space());
+    assert_eq!(watched_typed.rt.state.display_events, 1);
+    assert_eq!(watched_typed.rt.state.last_display_count, 1);
+    assert_eq!(watched_typed.rt.state.space_changes, 1);
+
+    let (plain_host, _h0) = OverlayHost::new(
+        crate::OverlaySpec::new("plain-host", (120.0, 32.0), ov_view),
+        OvState::default(),
+        &app_spec,
+        AppOverlayDefaults::default(),
+    );
+    let (watched_host, _h1) = OverlayHost::new(
+        make_watched_ov(),
+        OvState::default(),
+        &app_spec,
+        AppOverlayDefaults::default(),
+    );
+    assert!(!plain_host.wants_display_watch());
+    assert!(!plain_host.wants_active_space_watch());
+    assert!(watched_host.wants_display_watch());
+    assert!(watched_host.wants_active_space_watch());
+
+    let mut space_watch = ActiveSpaceWatch::default();
+    let mut starts = 0usize;
+    let plain_hosts: Vec<Option<Box<dyn AnyHost>>> = vec![Some(Box::new(plain_host))];
+    space_watch.sync_with(&plain_hosts, |_| {
+        starts += 1;
+        true
+    });
+    assert_eq!(starts, 0);
+    assert!(!space_watch.started);
+
+    let watched_hosts: Vec<Option<Box<dyn AnyHost>>> = vec![Some(Box::new(watched_host))];
+    space_watch.sync_with(&watched_hosts, |_| {
+        starts += 1;
+        true
+    });
+    assert_eq!(starts, 1);
+    assert!(space_watch.started);
+    space_watch.sync_with(&watched_hosts, |_| {
+        starts += 1;
+        true
+    });
+    assert_eq!(starts, 1);
+    space_watch.sync_with(&[], |_| {
+        starts += 1;
+        true
+    });
+    assert!(!space_watch.started);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[allow(unsafe_code)]
+fn macos_active_space_watch_coalesces_and_removes_observer_on_drop() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use rune_objc::foundation::NSNotificationCenter;
+    use rune_objc::{AnyObject, NSString};
+
+    let center = NSNotificationCenter::new();
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = Arc::clone(&wakes);
+    let watch = macos::MacActiveSpaceWatch::from_center(
+        center.clone(),
+        Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::SeqCst);
+        }),
+    );
+    let post = || {
+        let name = NSString::from_str("NSWorkspaceActiveSpaceDidChangeNotification");
+        let obj: Option<&AnyObject> = None;
+        // SAFETY: `center` is a live local `NSNotificationCenter` owned by this test.
+        unsafe { center.post_notification_name(&name, obj, None) };
+    };
+
+    post();
+    post();
+    assert_eq!(wakes.load(Ordering::SeqCst), 1, "burst must coalesce until clear_queued");
+
+    watch.clear_queued();
+    post();
+    assert_eq!(wakes.load(Ordering::SeqCst), 2);
+
+    drop(watch);
+    post();
+    assert_eq!(wakes.load(Ordering::SeqCst), 2, "observer must unregister on drop");
+}

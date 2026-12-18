@@ -25,8 +25,9 @@ use crate::windows::Display;
 #[path = "displays/watch.rs"]
 #[doc(hidden)] pub mod watch;
 pub use watch::DisplayEvent;
+#[doc(hidden)] pub use watch::{DisplayGeometrySnapshot, diff_displays_with_geometry};
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-#[doc(hidden)] pub use watch::DisplayWatch;
+#[doc(hidden)] pub use watch::{ActiveSpaceWatch, DisplayWatch};
 
 thread_local! {
     /// The native windows made on this thread, to read monitors from.

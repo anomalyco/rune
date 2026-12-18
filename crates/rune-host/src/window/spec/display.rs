@@ -146,6 +146,51 @@ impl Display {
         }
         false
     }
+
+    /// Safe-area insets in logical points, in `[top, right, bottom, left]` order (matching
+    /// [`Cx::safe_area`](crate::Cx::safe_area)).
+    ///
+    /// On macOS 12+, queries `NSScreen.safeAreaInsets` on the main thread (for example,
+    /// `safe_area()[0]` gives the hardware camera-housing inset on notched MacBooks). Returns
+    /// `[0.0; 4]` when there is no inset, off the main thread, on macOS < 12, on other platforms,
+    /// or for headless virtual displays.
+    pub fn safe_area(&self) -> [f32; 4] {
+        #[cfg(target_os = "macos")]
+        if let Some(crate::NativeDisplayId::MacOS(id)) = self.native_id() {
+            return crate::platform::macos::display_safe_area(id);
+        }
+        [0.0; 4]
+    }
+
+    /// Unobstructed rectangle to the left of the camera housing (`NSScreen.auxiliaryTopLeftArea`,
+    /// macOS 12+) as `[x, y, width, height]` in global top-down logical points, matching
+    /// [`native_bounds`](Self::native_bounds) (usable directly as
+    /// [`OverlayPlacement::Rect`](crate::OverlayPlacement::Rect) on `DisplayTarget::Primary`, or
+    /// subtract `native_bounds()`'s origin for display-local points).
+    ///
+    /// Returns `None` when the display has no camera housing (empty rect), on macOS < 12, off the
+    /// main thread, on other platforms, or for headless virtual displays.
+    pub fn auxiliary_top_left_area(&self) -> Option<[f64; 4]> {
+        #[cfg(target_os = "macos")]
+        if let Some(crate::NativeDisplayId::MacOS(id)) = self.native_id() {
+            return crate::platform::macos::display_auxiliary_top_left_area(id);
+        }
+        None
+    }
+
+    /// Unobstructed rectangle to the right of the camera housing
+    /// (`NSScreen.auxiliaryTopRightArea`, macOS 12+) as `[x, y, width, height]` in global top-down
+    /// logical points, matching [`native_bounds`](Self::native_bounds).
+    ///
+    /// Returns `None` when the display has no camera housing (empty rect), on macOS < 12, off the
+    /// main thread, on other platforms, or for headless virtual displays.
+    pub fn auxiliary_top_right_area(&self) -> Option<[f64; 4]> {
+        #[cfg(target_os = "macos")]
+        if let Some(crate::NativeDisplayId::MacOS(id)) = self.native_id() {
+            return crate::platform::macos::display_auxiliary_top_right_area(id);
+        }
+        None
+    }
 }
 
 #[doc(hidden)] pub fn native_bounds_for(
@@ -177,6 +222,35 @@ impl Display {
     let w = (vw * scale).round() as u32;
     let h = (vh * scale).round() as u32;
     ((x, y), (w, h))
+}
+
+/// Sanitizes AppKit `NSEdgeInsets` `(top, left, bottom, right)` in logical points into
+/// `[top, right, bottom, left]` order matching [`Cx::safe_area`](crate::Cx::safe_area).
+#[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
+#[doc(hidden)] pub fn macos_safe_area_insets(top: f64, left: f64, bottom: f64, right: f64) -> [f32; 4] {
+    let clean = |v: f64| if v.is_finite() { v.max(0.0) as f32 } else { 0.0 };
+    [clean(top), clean(right), clean(bottom), clean(left)]
+}
+
+/// Converts an AppKit bottom-up `NSScreen` rectangle `[x, y, w, h]` (in global points relative to
+/// the primary screen's bottom-left with height `primary_height`) into top-down global logical
+/// points `[x, y, w, h]` matching [`Display::native_bounds`]. Returns `None` for empty or
+/// non-finite rectangles (such as `NSZeroRect` on displays without a camera housing).
+#[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
+#[doc(hidden)] pub fn macos_appkit_rect_to_top_down_points(
+    primary_height: f64,
+    rect: [f64; 4],
+) -> Option<[f64; 4]> {
+    let [x, y, w, h] = rect;
+    if !primary_height.is_finite()
+        || !x.is_finite()
+        || !y.is_finite()
+        || !(w > 0.0 && w.is_finite())
+        || !(h > 0.0 && h.is_finite())
+    {
+        return None;
+    }
+    Some([x, primary_height - y - h, w, h])
 }
 
 /// A window's place on the desktop, in physical pixels: what to save to reopen it there.
