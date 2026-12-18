@@ -10,6 +10,60 @@ use super::super::{Target, raster};
 /// paying per-wave thread-pool barriers.
 const MIN_WAVE_ROWS: u32 = TILE_H * 2;
 
+/// Bytes per `Bgra8` visible pixel in a CPU paint target.
+#[cfg(any(target_os = "windows", test))]
+const BYTES_PER_PIXEL: u64 = 4;
+
+/// Maximum visible `Bgra8` client footprint (`8 MiB`) below which small per-thread vertical waves
+/// stay sequential on Windows instead of paying per-wave thread-pool wake and join barriers.
+#[cfg(any(target_os = "windows", test))]
+const WIN_SEQ_MAX_VISIBLE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Minimum full-width vertical wave payload per participating thread (`80 KiB`) required to fan
+/// out `move_tiles` across threads on Windows while the visible client is under
+/// [`WIN_SEQ_MAX_VISIBLE_BYTES`].
+#[cfg(any(target_os = "windows", test))]
+const WIN_SEQ_MIN_WAVE_BYTES_PER_THREAD: u64 = 80 * 1024;
+
+/// Returns `true` when both the visible client footprint and the largest full-width vertical wave
+/// per participating thread fall below Windows' barrier-amortization cutoffs, so copying
+/// sequentially avoids repeated thread-pool wakes and joins.
+#[cfg(any(target_os = "windows", test))]
+#[inline]
+fn wave_below_windows_threshold(size: (u32, u32), shift_y: u32, workers: usize) -> bool {
+    let width = u64::from(size.0);
+    let visible_bytes = width
+        .saturating_mul(u64::from(size.1))
+        .saturating_mul(BYTES_PER_PIXEL);
+    if visible_bytes >= WIN_SEQ_MAX_VISIBLE_BYTES {
+        return false;
+    }
+    let max_wave_rows = shift_y.min(size.1.saturating_sub(shift_y));
+    let wave_bytes = width
+        .saturating_mul(u64::from(max_wave_rows))
+        .saturating_mul(BYTES_PER_PIXEL);
+    let min_wave_bytes = WIN_SEQ_MIN_WAVE_BYTES_PER_THREAD.saturating_mul(workers.max(1) as u64);
+    wave_bytes < min_wave_bytes
+}
+
+/// Returns `true` when a vertical or 2D `move_tiles` call should run on the calling thread rather
+/// than splitting into parallel row waves.
+#[inline]
+fn should_move_sequentially(size: (u32, u32), shift_y: u32, workers: usize) -> bool {
+    if workers <= 1 || shift_y < MIN_WAVE_ROWS {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        wave_below_windows_threshold(size, shift_y, workers)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = size;
+        false
+    }
+}
+
 struct MoveGrid<'a> {
     size: (u32, u32),
     stride: usize,
@@ -196,7 +250,8 @@ impl MoveGrid<'_> {
 /// was `(dx, dy)` pixels back. Pure horizontal shifts (`dy == 0`) parallelize directly across
 /// independent scanlines with direction-safe `copy_within` spans; vertical and 2D shifts (`dy != 0`)
 /// split large vertical moves (`|dy| >= MIN_WAVE_ROWS`) into disjoint `|dy|`-row waves across
-/// `threads`'s workers in non-clobbering row order, or copy sequentially for small shifts.
+/// `threads`'s workers in non-clobbering row order, or copy sequentially for small shifts (and on
+/// Windows when both visible bytes and per-thread wave bytes fall below the barrier cutoffs).
 pub(crate) fn move_tiles(threads: &dyn raster::Exec, target: &mut Target<'_>, size: (u32, u32), cols: u32, clean: &[bool], dx: i32, dy: i32) {
     let (sx, sy) = (dx.unsigned_abs(), dy.unsigned_abs());
     if (sx == 0 && sy == 0) || sx >= size.0 || sy >= size.1 || size.0 == 0 || size.1 == 0 { return; }
@@ -205,7 +260,7 @@ pub(crate) fn move_tiles(threads: &dyn raster::Exec, target: &mut Target<'_>, si
         grid.move_horizontal(threads, target.pixels, dx);
         return;
     }
-    if threads.threads() <= 1 || sy < MIN_WAVE_ROWS {
+    if should_move_sequentially(size, sy, threads.threads()) {
         grid.move_sequential(target.pixels, dx, dy);
         return;
     }
@@ -233,6 +288,132 @@ pub(crate) fn move_tiles(threads: &dyn raster::Exec, target: &mut Target<'_>, si
                 grid.copy_wave(threads, dst_buf, src_buf, dst_start, dst_end, dx, dy);
             }
             dst_start = dst_end;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    struct CountingExec {
+        threads: usize,
+        calls: AtomicUsize,
+    }
+
+    impl CountingExec {
+        fn new(threads: usize) -> Self {
+            Self {
+                threads,
+                calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::Relaxed)
+        }
+    }
+
+    impl raster::Exec for CountingExec {
+        fn threads(&self) -> usize {
+            self.threads
+        }
+
+        fn run(&self, job: &(dyn Fn() + Sync)) {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            job();
+        }
+    }
+
+    fn clean_mask(size: (u32, u32), dy: i32) -> (u32, Vec<bool>) {
+        let cols = size.0.div_ceil(TILE_W);
+        let tile_rows = size.1.div_ceil(TILE_H);
+        let mut clean = vec![false; (cols * tile_rows) as usize];
+        for ty in 0..tile_rows {
+            let (y0, y1) = (ty * TILE_H, ((ty + 1) * TILE_H).min(size.1));
+            if y0 as i32 - dy >= 0 && y1 as i32 - dy <= size.1 as i32 {
+                let start = (ty * cols) as usize;
+                clean[start..start + cols as usize].fill(true);
+            }
+        }
+        (cols, clean)
+    }
+
+    fn patterned_pixels(size: (u32, u32)) -> Vec<u8> {
+        let len = (size.0 as usize) * (size.1 as usize) * 4;
+        (0..len)
+            .map(|i| ((i.wrapping_mul(131) ^ (i >> 5)) & 0xff) as u8)
+            .collect()
+    }
+
+    #[test]
+    fn windows_wave_threshold_gates_small_clients_and_waves() {
+        // 1366x900 (4.69 MiB < 8 MiB) on 12 threads: 64 px (28.5 KiB/t) and 160 px (71.1 KiB/t)
+        // stay sequential; 192 px (85.4 KiB/t >= 80 KiB/t) stays parallel.
+        assert!(wave_below_windows_threshold((1366, 900), 64, 12));
+        assert!(wave_below_windows_threshold((1366, 900), 160, 12));
+        assert!(!wave_below_windows_threshold((1366, 900), 192, 12));
+        assert!(wave_below_windows_threshold((680, 760), 64, 4));
+
+        // Exact 8 MiB visible-bytes boundary (2048x1024x4) stays parallel; one row less is gated.
+        assert!(!wave_below_windows_threshold((2048, 1024), 64, 12));
+        assert!(wave_below_windows_threshold((2048, 1023), 64, 12));
+        assert!(!wave_below_windows_threshold((2560, 1440), 64, 12));
+
+        // Exact 80 KiB/thread wave boundary (1280x64x4 = 327,680 = 4 * 80 KiB).
+        assert!(!wave_below_windows_threshold((1280, 1000), 64, 4));
+        assert!(wave_below_windows_threshold((1280, 1000), 64, 5));
+
+        // Shifts past half-height only copy `height - shift_y` rows in their sole wave.
+        assert!(wave_below_windows_threshold((1366, 900), 836, 12));
+
+        // Overflow guards: huge dimensions never wrap below 8 MiB; huge worker count never wraps.
+        assert!(!wave_below_windows_threshold((u32::MAX, u32::MAX), 64, 12));
+        assert!(wave_below_windows_threshold((1024, 1024), 64, usize::MAX));
+
+        // Sub-MIN_WAVE_ROWS and single-thread calls are sequential on every target.
+        assert!(should_move_sequentially(
+            (2560, 1440),
+            MIN_WAVE_ROWS - 1,
+            12
+        ));
+        assert!(should_move_sequentially((2560, 1440), 192, 1));
+    }
+
+    #[test]
+    fn move_tiles_skips_wave_barriers_below_windows_threshold_and_matches_sequential() {
+        let on_windows = cfg!(target_os = "windows");
+
+        // Just below and right at 80 KiB/thread on 4 threads (1024x79x4 vs 1024x80x4).
+        for (size, dy, threads, expect_parallel) in [
+            ((1024, 320), -79, 4, !on_windows),
+            ((1024, 320), 79, 4, !on_windows),
+            ((1024, 320), -80, 4, true),
+            ((1366, 900), -64, 12, !on_windows),
+            ((1366, 900), 64, 12, !on_windows),
+            ((2048, 1024), -64, 12, true),
+            ((2048, 1024), -32, 12, false),
+        ] {
+            let (cols, clean) = clean_mask(size, dy);
+            let initial = patterned_pixels(size);
+            let mut actual = initial.clone();
+            let exec = CountingExec::new(threads);
+            let mut target = Target::new(&mut actual, size.0, size.1);
+            move_tiles(&exec, &mut target, size, cols, &clean, 0, dy);
+            assert_eq!(
+                exec.calls() > 0,
+                expect_parallel,
+                "size={size:?} dy={dy} threads={threads} calls={}",
+                exec.calls(),
+            );
+
+            let mut expected = initial;
+            let single = CountingExec::new(1);
+            let mut ref_target = Target::new(&mut expected, size.0, size.1);
+            move_tiles(&single, &mut ref_target, size, cols, &clean, 0, dy);
+            assert_eq!(actual, expected, "pixel mismatch for size={size:?} dy={dy}");
         }
     }
 }
