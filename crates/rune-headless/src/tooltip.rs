@@ -4,6 +4,9 @@
 //! Zero default visual chrome or design tokens, and zero wall-clock calls:
 //! callers drive [`TooltipState::step`] with their own monotonic clock in seconds (`now: f64`).
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use rune::machine::Effects;
 use rune::{BoolHandler, El, Tx, TxHandler};
 
@@ -387,6 +390,7 @@ struct FloatingHintCore {
     trigger_hover: Option<BoolHandler>,
     trigger_focus: Option<BoolHandler>,
     content_hover: Option<BoolHandler>,
+    content_focus: Option<BoolHandler>,
     escape: Option<TxHandler>,
 }
 
@@ -414,6 +418,7 @@ impl FloatingHintCore {
             self.label => label,
             self.description => description,
             self.content_hover => on_hover_change_handler,
+            self.content_focus => chain_on_focus_within_change_handler,
             self.escape => on_escape_handler,
         );
         let positioned = match &self.anchor {
@@ -441,8 +446,34 @@ impl FloatingHintCore {
             }
             t
         });
-        let mut anchor = anchor_trigger(anchor_key, trigger);
-        apply_opt!(anchor; trigger_hover => on_hover_change_handler, trigger_focus => on_focus_within_change_handler);
+        let mut anchor = anchor_trigger(anchor_key.clone(), trigger);
+        apply_opt!(anchor; trigger_hover => on_hover_change_handler);
+        if let Some(handler) = trigger_focus {
+            if open {
+                let transferring = Rc::new(Cell::new(false));
+                let wrap = |handler: BoolHandler, other: String, flag: Rc<Cell<bool>>| {
+                    BoolHandler::from_erased(move |state, focused, tx| {
+                        if focused {
+                            if flag.replace(false) {
+                                return;
+                            }
+                        } else if tx.focus_within(&other) {
+                            flag.set(true);
+                            return;
+                        }
+                        handler.call(state, focused, tx);
+                    })
+                };
+                anchor = anchor.chain_on_focus_within_change_handler(wrap(
+                    handler.clone(),
+                    surface_key.clone(),
+                    Rc::clone(&transferring),
+                ));
+                self.content_focus = Some(wrap(handler, anchor_key, transferring));
+            } else {
+                anchor = anchor.chain_on_focus_within_change_handler(handler);
+            }
+        }
         self.build_overlay(surface_key, default_surface, layer);
         anchor
     }

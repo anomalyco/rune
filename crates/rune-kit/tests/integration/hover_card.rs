@@ -36,7 +36,7 @@ fn hover_card_defaults_stay_unchanged_and_closed_mounts_no_card() {
     settle(&mut rt);
     assert!(rt.elements().iter().all(|e| e.key.as_deref() != Some("preview-card")));
 
-    // Open with short body: min_w(200.0), 4 pt gutter below trigger, default dialog role, no label.
+    // Open with short body: min_w(200.0), 4 pt gutter below trigger, default group role, no label.
     rt.state.open = true;
     rt.update(|_, _| {});
     settle(&mut rt);
@@ -50,7 +50,7 @@ fn hover_card_defaults_stay_unchanged_and_closed_mounts_no_card() {
         card.target,
         trigger.target,
     );
-    assert_eq!(card.role, "dialog");
+    assert_eq!(card.role, "group");
     assert_eq!(card.label, None);
 
     // Open with wide body: capped at max_w(320.0).
@@ -364,4 +364,64 @@ fn hover_card_focus_opens_escape_dismisses_and_described_by_links_when_open() {
     assert_eq!(rt.state.escapes, 1);
     let focused = rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key);
     assert_eq!(focused.as_deref(), Some("user-btn"));
+}
+
+#[test]
+fn hover_card_stays_open_when_focus_moves_into_card_and_closes_when_leaving_both() {
+    #[derive(Default)]
+    struct State {
+        open: bool,
+        focus_events: Vec<bool>,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let trigger = HoverCard::new("profile")
+            .trigger(Button::new("Ada").build(&k).key("profile-btn"))
+            .label("Ada Lovelace")
+            .open(s.open)
+            .on_trigger_focus(|s: &mut State, focused| {
+                s.focus_events.push(focused);
+                s.open = focused;
+            })
+            .child(Button::new("View profile").build(&k).key("card-action"))
+            .build(&k, &mut layer);
+        root(
+            col()
+                .size(400.0, 240.0)
+                .padding(24.0)
+                .gap(8.0)
+                .child(trigger)
+                .child(Button::new("Outside").build(&k).key("outside-btn")),
+            layer,
+        )
+    }
+
+    let mut rt = Runtime::new(State::default(), view, (400.0, 240.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    rt.update(|_, tx| tx.focus("profile-btn", true));
+    settle(&mut rt);
+    assert!(rt.state.open);
+    assert_eq!(rt.state.focus_events, vec![true]);
+
+    // Moving focus from the trigger into the open card must keep it open without spurious events.
+    rt.update(|_, tx| tx.focus("card-action", true));
+    settle(&mut rt);
+    assert!(rt.state.open);
+    assert_eq!(rt.state.focus_events, vec![true]);
+
+    // Moving focus back from the card to the trigger also stays open without duplicate `true`.
+    rt.update(|_, tx| tx.focus("profile-btn", true));
+    settle(&mut rt);
+    assert!(rt.state.open);
+    assert_eq!(rt.state.focus_events, vec![true]);
+
+    // Return into the card, then leave both subtrees -> fires `false` once and closes.
+    rt.update(|_, tx| tx.focus("card-action", true));
+    settle(&mut rt);
+    rt.update(|_, tx| tx.focus("outside-btn", true));
+    settle(&mut rt);
+    assert!(!rt.state.open);
+    assert_eq!(rt.state.focus_events, vec![true, false]);
 }

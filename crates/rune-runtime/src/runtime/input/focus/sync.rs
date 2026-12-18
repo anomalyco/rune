@@ -213,12 +213,12 @@ impl RuntimeCore {
             Some("") => false,
             Some(s) => nodes[j]
                 .parent()
-                .is_some_and(|p| crate::runtime::element_path::in_scope(&nodes[p].path, Some(s))),
+                .is_some_and(|p| super::focus_scope_matches(&nodes[p].path, s)),
         };
         let link_target = |scope: Option<&str>, key: &str| {
             (0..nodes.len()).find_map(|j| {
                 if nodes[j].input.is_some() { return None; }
-                if !scope.is_none_or(|s| !s.is_empty() && crate::runtime::element_path::in_scope(&nodes[j].path, Some(s))) {
+                if !scope.is_none_or(|s| !s.is_empty() && super::focus_scope_matches(&nodes[j].path, s)) {
                     return None;
                 }
                 let k = nodes[j].text()?.cold.links.iter().position(|l| l.id == key)?;

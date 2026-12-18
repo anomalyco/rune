@@ -259,11 +259,14 @@ impl Accordion {
             .enumerate()
             .map(|(i, item)| item.key.clone().unwrap_or_else(|| format!("item{i}")))
             .collect();
-        let enabled_keys: Rc<[String]> = self
+        let enabled_items: Rc<[(String, bool)]> = self
             .items
             .iter()
             .zip(&item_keys)
-            .filter_map(|(item, key)| (item.state != State::Disabled).then(|| key.clone()))
+            .filter_map(|(item, key)| {
+                let has_siblings = !item.inline_trailing.is_empty() || !item.trailing.is_empty();
+                (item.state != State::Disabled).then(|| (key.clone(), has_siblings))
+            })
             .collect::<Vec<_>>()
             .into();
         let mut enabled_pos = 0usize;
@@ -284,7 +287,7 @@ impl Accordion {
             let nav = if enabled {
                 let pos = enabled_pos;
                 enabled_pos += 1;
-                (enabled_keys.len() > 1).then(|| header_nav_handler(Rc::clone(&enabled_keys), pos))
+                (enabled_items.len() > 1).then(|| header_nav_handler(Rc::clone(&enabled_items), pos))
             } else {
                 None
             };
@@ -440,12 +443,40 @@ impl Accordion {
     }
 }
 
-fn header_nav_handler(enabled_keys: Rc<[String]>, pos: usize) -> KeyHandler {
+fn push_encoded_segment(out: &mut String, key: &str) {
+    let b = key.as_bytes();
+    let is_num = b.len() > 1 && b[0] == b'#' && b[1..].iter().all(u8::is_ascii_digit);
+    let is_portal = b.len() >= 2 && b[0] == b'#' && b[1] == b'p' && b[2..].iter().all(u8::is_ascii_digit);
+    let needs_escape =
+        b.is_empty() || b.contains(&b'/') || (b[0] == b'#' && (b.get(1) == Some(&b'!') || is_num || is_portal));
+    if !out.is_empty() {
+        out.push('/');
+    }
+    if !needs_escape {
+        out.push_str(key);
+        return;
+    }
+    out.push_str("#!");
+    let mut start = 0;
+    for (i, &byte) in b.iter().enumerate() {
+        let repl = match byte {
+            b'/' => "%2F",
+            b'%' => "%25",
+            _ => continue,
+        };
+        out.push_str(&key[start..i]);
+        out.push_str(repl);
+        start = i + 1;
+    }
+    out.push_str(&key[start..]);
+}
+
+fn header_nav_handler(enabled_items: Rc<[(String, bool)]>, pos: usize) -> KeyHandler {
     KeyHandler::from_erased(move |_, ev, tx| {
         if ev.mods != Mods::default() {
             return false;
         }
-        let len = enabled_keys.len();
+        let len = enabled_items.len();
         let next = match &ev.key {
             Key::Down => (pos + 1) % len,
             Key::Up => (pos + len - 1) % len,
@@ -453,7 +484,22 @@ fn header_nav_handler(enabled_keys: Rc<[String]>, pos: usize) -> KeyHandler {
             Key::End => len - 1,
             _ => return false,
         };
-        tx.focus_in(enabled_keys[next].as_str(), "trigger", true);
+        let cur_suffix = if enabled_items[pos].1 { "/header/heading/trigger" } else { "/heading/trigger" };
+        let (next_key, next_siblings) = &enabled_items[next];
+        let next_suffix = if *next_siblings { "/header/heading" } else { "/heading" };
+        let scoped = tx.focused_path().and_then(|path| {
+            let item_path = path.strip_suffix(cur_suffix)?;
+            let (acc_path, _) = item_path.rsplit_once('/')?;
+            let mut out = String::with_capacity(acc_path.len() + 1 + next_key.len() + next_suffix.len());
+            out.push_str(acc_path);
+            push_encoded_segment(&mut out, next_key);
+            out.push_str(next_suffix);
+            Some(out)
+        });
+        match scoped {
+            Some(scope) => tx.focus_in(scope, "trigger", true),
+            None => tx.focus_in(next_key.as_str(), "trigger", true),
+        }
         true
     })
 }

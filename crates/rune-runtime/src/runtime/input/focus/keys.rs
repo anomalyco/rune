@@ -319,7 +319,7 @@ impl RuntimeCore {
                     Some(focus_machine::FocusRequest::Blur | focus_machine::FocusRequest::StepIn { .. }) => true,
                     Some(focus_machine::FocusRequest::Focus(scope, to, ..)) => {
                         let out_of_scope = scope.as_deref().is_some_and(|s| {
-                            s.is_empty() || !self.tree.nodes.get(target).and_then(|n| n.parent()).is_some_and(|p| crate::runtime::element_path::in_scope(&self.tree.nodes[p].path, Some(s)))
+                            s.is_empty() || !self.tree.nodes.get(target).and_then(|n| n.parent()).is_some_and(|p| super::focus_scope_matches(&self.tree.nodes[p].path, s))
                         });
                         out_of_scope || (to != &path && key.as_deref() != Some(to.as_str()))
                     }

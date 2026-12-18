@@ -682,6 +682,18 @@ fn ancestor_paths(mut path: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+/// Whether `path` lies within `scope`, matching either a canonical `/`-separated path prefix
+/// (when `scope` contains `/`) or a single decoded key segment via `element_path::in_scope`.
+#[inline]
+pub(super) fn focus_scope_matches(path: &str, scope: &str) -> bool {
+    (scope.contains('/')
+        && (path == scope
+            || (path.len() > scope.len()
+                && path.starts_with(scope)
+                && path.as_bytes()[scope.len()] == b'/')))
+        || crate::runtime::element_path::in_scope(path, Some(scope))
+}
+
 /// The rescue's pick for [`RuntimeCore::focus_fallback`] and [`RuntimeCore::fallback_in_new`]:
 /// `scopes` are the containers that survived, nearest first, each with the end of its
 /// descendants' span (indices in document order; `at` lost focus). In each container, the next

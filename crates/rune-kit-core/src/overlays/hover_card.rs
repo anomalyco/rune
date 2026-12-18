@@ -62,7 +62,7 @@ impl HoverCard {
             trigger_focus: None,
             escape: None,
             described_by: true,
-            role: Some("dialog"),
+            role: None,
             label: None,
             surface: PopupSurface::default(),
         }
@@ -200,8 +200,8 @@ impl HoverCard {
         self.hover = Some(Box::new(move |c| c.on_hover_tx(f)));
         self
     }
-    /// Called with `true` when keyboard focus enters the trigger subtree and `false` when it
-    /// leaves, mirroring hover-open for keyboard users.
+    /// Called with `true` when keyboard focus enters the trigger or open card subtree and `false`
+    /// when it leaves both, mirroring hover-open for keyboard users.
     pub fn on_trigger_focus<S: 'static>(mut self, f: impl Fn(&mut S, bool) + 'static) -> Self {
         self.trigger_focus = Some(Box::new(move |c| c.on_trigger_focus(f)));
         self
@@ -227,9 +227,10 @@ impl HoverCard {
         self.described_by = enabled;
         self
     }
-    /// Accessible role for the open card surface (defaults to non-modal `"dialog"`; for example
-    /// `"region"`, `"note"`, `"tooltip"`, or `"group"`). Blank values restore the default
-    /// `"dialog"` role. Does not trap focus or hide background elements.
+    /// Accessible role for the open card surface (for example `"dialog"`, `"region"`, `"note"`,
+    /// `"tooltip"`, or `"group"`). Defaults to non-modal `"dialog"` when [`Self::label`] is
+    /// non-blank, and `"group"` when unnamed so cards never expose unnamed ARIA dialogs. Blank
+    /// values restore the default. Does not trap focus or hide background elements.
     ///
     /// ```
     /// # extern crate rune_kit_core as rune_kit;
@@ -238,7 +239,7 @@ impl HoverCard {
     /// let _card = HoverCard::new("preview").role("dialog").label("File preview");
     /// ```
     pub fn role(mut self, r: &'static str) -> Self {
-        self.role = Some(if r.trim().is_empty() { "dialog" } else { r });
+        self.role = (!r.trim().is_empty()).then_some(r);
         self
     }
     /// Accessible name for the open card surface (ARIA `aria-label`).
@@ -290,7 +291,7 @@ impl HoverCard {
         if !self.open {
             return card;
         }
-        if let Some(r) = self.role {
+        if let Some(r) = self.role.or_else(|| self.label.is_some().then_some("dialog")) {
             card = card.role(r);
         }
         if let Some(l) = self.label {

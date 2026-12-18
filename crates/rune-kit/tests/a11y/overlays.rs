@@ -585,12 +585,18 @@ fn hover_card_role_and_label_reach_accessibility_tree_and_web_mirror() {
         rt
     };
 
-    // Default without role or label uses non-modal dialog role and unnamed surface.
+    // Default without role or label keeps group role so unnamed cards are not ARIA dialogs.
     let rt_default = mount_local(None, None);
     let tree = rt_default.accessibility_json();
-    assert_eq!(said(node(&tree, "preview-card")), ("dialog", ""));
+    assert_eq!(said(node(&tree, "preview-card")), ("group", ""));
     assert!(!has(node(&tree, "preview-card"), "modal"));
     assert_eq!(node(&tree, "trigger-btn")["description"], "File metadata");
+
+    // Named card without an explicit role defaults to non-modal dialog.
+    let rt_named = mount_local(None, Some("File preview"));
+    let tree = rt_named.accessibility_json();
+    assert_eq!(said(node(&tree, "preview-card")), ("dialog", "File preview"));
+    assert!(!has(node(&tree, "preview-card"), "modal"));
 
     // Explicit role("dialog") and label reach AccessKit and web DOM mirror.
     let rt_dialog = mount_local(Some("dialog"), Some("File preview"));
@@ -612,9 +618,9 @@ fn hover_card_role_and_label_reach_accessibility_tree_and_web_mirror() {
         "RTL HoverCard region label reaches web mirror: {mirror:?}",
     );
 
-    // Blank role or label falls back cleanly to default dialog / unnamed.
+    // Blank role or label falls back cleanly to default group / unnamed.
     let rt_blank = mount_local(Some("   "), Some("   "));
-    assert_eq!(said(node(&rt_blank.accessibility_json(), "preview-card")), ("dialog", ""));
+    assert_eq!(said(node(&rt_blank.accessibility_json(), "preview-card")), ("group", ""));
 }
 
 #[test]

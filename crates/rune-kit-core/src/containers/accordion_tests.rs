@@ -336,3 +336,54 @@ fn accordion_wraps_triggers_in_headings_and_navigates_enabled_headers_with_arrow
     press(&mut rt, Key::Down, plain);
     assert_eq!(rt.state.outer_keys, 2);
 }
+
+#[test]
+fn accordion_arrow_navigation_stays_within_owning_default_keyed_instance() {
+    use rune::{Key, KeyEvent, Mods};
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        col()
+            .size(360.0, 260.0)
+            .child(Accordion::new().item(AccordionItem::new("A0")).item(AccordionItem::new("A1")).build(&k))
+            .child(
+                Accordion::new()
+                    .item(AccordionItem::new("B0"))
+                    .item(AccordionItem::new("B1").trailing(Button::new("X").build(&k).key("bx")))
+                    .item(AccordionItem::new("B2").key("sec/2"))
+                    .build(&k),
+            )
+    }
+    let focused_path = |rt: &Runtime<()>| rt.elements().into_iter().find(|e| e.focused).map(|e| e.path);
+    let press = |rt: &mut Runtime<()>, key: Key| {
+        rt.key(KeyEvent { key, mods: Mods::default() });
+        settle(rt);
+    };
+
+    let mut rt = Runtime::new((), view, (360.0, 260.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    // Tab past A0 and A1 into the second default-keyed accordion's first header (B0).
+    for _ in 0..3 {
+        press(&mut rt, Key::Tab);
+    }
+    let b0 = focused_path(&rt).expect("B0 focused");
+    assert!(b0.ends_with("/#1/item0/heading/trigger"), "expected B0, got {b0}");
+
+    press(&mut rt, Key::Down);
+    let b1 = focused_path(&rt).expect("B1 focused");
+    assert!(b1.ends_with("/#1/item1/header/heading/trigger"), "expected B1, got {b1}");
+
+    press(&mut rt, Key::Down);
+    let b2 = focused_path(&rt).expect("B2 focused");
+    assert!(b2.ends_with("/#1/#!sec%2F2/heading/trigger"), "expected B2, got {b2}");
+
+    press(&mut rt, Key::Down);
+    assert_eq!(focused_path(&rt).as_deref(), Some(b0.as_str()));
+
+    press(&mut rt, Key::End);
+    assert_eq!(focused_path(&rt).as_deref(), Some(b2.as_str()));
+
+    press(&mut rt, Key::Home);
+    assert_eq!(focused_path(&rt).as_deref(), Some(b0.as_str()));
+}
