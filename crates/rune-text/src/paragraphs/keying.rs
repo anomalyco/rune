@@ -524,29 +524,7 @@ pub(super) fn reuse_bounds_validated(
         {
             (prev_base_len, prev_base_len)
         } else {
-            let ed = h.last_edit?;
-            if ed.prev_rev != prev_rev
-                || ed.new_rev != h.rev
-                || ed.prev_hash != keyed.text_hash
-                || ed.new_hash != h.text_hash
-            {
-                return None;
-            }
-            let (at, removed, inserted) = (ed.at as usize, ed.removed as usize, ed.inserted as usize);
-            let after_removed = at.checked_add(removed)?;
-            let after_inserted = at.checked_add(inserted)?;
-            if after_removed > prev_base_len
-                || after_inserted > curr_base_len
-                || prev_base_len - removed + inserted != curr_base_len
-            {
-                return None;
-            }
-            if h.preedit.is_none()
-                && (!content.is_char_boundary(at) || !content.is_char_boundary(after_inserted))
-            {
-                return None;
-            }
-            (at, prev_base_len - after_removed)
+            super::splice::verified_edit_bounds(prev_rev, keyed.text_hash, prev_base_len, h, curr_base_len, content)?
         };
         let pre = pre_p1.min(pre_ed).min(pre_p2);
         let suf = suf_p1.min(suf_ed).min(suf_p2);

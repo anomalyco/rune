@@ -15,11 +15,11 @@ pub(in crate::paragraphs) const RESIZE_PROTECT_MAX_PARAS: usize = 1_024;
 #[cfg(test)]
 pub(in crate::paragraphs) use rune_text_types::edit::hints::clear_edit_hints;
 pub(crate) use rune_text_types::edit::hints::{
-    DisplaySplice, EditHint, fx_hash_bytes, lookup_edit_hint,
+    DisplaySplice, EditHint, EditSplice, fx_hash_bytes, lookup_edit_hint,
 };
 pub(in crate::paragraphs) use rune_text_types::edit::hints::{
     certify_edit_hint_shape, evict_model_edit_hints, hint_content_hash, note_edit_hint,
-    note_preedit_hint,
+    note_preedit_hint, note_prev_edit_hint,
 };
 
 /// A text's key inputs that aren't per paragraph, so an edit keys only the paragraphs it touched

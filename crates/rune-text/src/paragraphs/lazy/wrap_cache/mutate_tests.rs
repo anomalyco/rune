@@ -12,7 +12,7 @@ use super::rows::{CHUNK_MIN_BUDGET, CHUNK_ROWS, take_row_chunk_allocs};
 use super::{
     BreakGroupPlan, FIXED_WRAP_CACHE_MAX_BYTES, FIXED_WRAP_ROW_MAX_BYTES, FixedWrapCache,
     MonoCellSums, WrapCacheCursor, WrapCacheLookup, WrapCacheStamp, WrapStage, encode_break_groups,
-    finish_layout_wrap_cache, finish_spliced_wrap_cache, measure_break_groups,
+    finish_layout_wrap_cache, finish_spliced_wrap_cache, finish_spliced_wrap_cache_with_len, measure_break_groups,
     take_wrap_cache_merge_peak_bytes, try_rebreak_fixed_wrap_run,
 };
 
@@ -835,4 +835,95 @@ fn accented_and_cjk_edits_preserve_chunk_alignment_and_invalidate_row() {
     pl = unwrap_pl(ts.layout_text_owned(&editor_input(&e2e_doc, style), true, 1.0, Some(220.0), Alignment::Start, Some(TextLayout::Paragraphs(pl))));
     let cold_back = unwrap_pl(cold_ts.layout_text(&editor_input(&e2e_doc, style), true, 1.0, Some(220.0), Alignment::Start, None));
     assert_layout_bits_eq(&drain_clone(&pl), &drain_clone(&cold_back), "accent-return-ascii-e2e");
+}
+
+#[test]
+fn intermediate_accented_first_edit_keeps_probe_when_second_edit_changes_length() {
+    let mut ts = local_text_system();
+    let style = prop_style();
+    let ascii = ts.ascii_line_with(style, 1.0, false, &[]).expect("ascii");
+    let cap = FIXED_WRAP_CACHE_MAX_BYTES;
+    let width = 320.0;
+    let line = "alpha beta gamma delta epsilon zeta eta theta iota kappa";
+
+    for (tag, grow) in [("grow-second", true), ("shrink-second", false)] {
+        let (mut doc, ranges, _, cache) =
+            make_uniform_cache(&ascii, style, width, 4096, line, "\n", true, cap, true);
+        let (a1, b1) = ranges[1024];
+        let old_len = doc.len();
+        doc.replace_range(a1 + 2..a1 + 3, "\u{00e9}");
+        let new_len1 = (b1 - a1) + 1;
+        let mid_len = old_len + 1;
+        let edit1 = (a1, b1 + 1, b1 + 2);
+
+        let (a2, b2) = (ranges[3072].0 + 1, ranges[3072].1 + 1);
+        let (edit2, delta2): ((usize, usize, usize), isize) = if grow {
+            let ins = " extra padded words here";
+            doc.insert_str(a2 + 5, ins);
+            ((a2, b2 + 1, b2 + 1 + ins.len()), ins.len() as isize)
+        } else {
+            let rep = "short";
+            doc.replace_range(a2..b2, rep);
+            ((a2, b2 + 1, a2 + rep.len() + 1), rep.len() as isize - (b2 - a2) as isize)
+        };
+        let final_len = doc.len();
+        assert_ne!(mid_len, final_len, "{tag}: second edit must change document length");
+
+        let spec = editor_input(&doc, style);
+        let _ = take_row_chunk_allocs();
+        let staged1 = WrapStage::with_existing_bytes(cap, cache.borrow().heap_bytes());
+        let mid = finish_spliced_wrap_cache_with_len(
+            Some(cache),
+            &ascii,
+            &spec,
+            1.0,
+            Some(width),
+            STYLE_KEY,
+            true,
+            old_len,
+            mid_len,
+            edit1,
+            1,
+            1,
+            0,
+            staged1,
+        )
+        .expect("intermediate step must keep wrap cache");
+        assert_eq!(take_row_chunk_allocs(), 0, "{tag}: step 1 must preserve chunk alignment");
+        {
+            let mc = mid.borrow();
+            assert_eq!(mc.row_count(), 4096, "{tag}: step 1 keeps invalid placeholder slot");
+            assert!(mc.lookup_hit(&mc.stamp, a1, new_len1, width).is_none(), "{tag}: step 1 accented row must miss");
+            assert!(!mc.row_has_groups_at(1024), "{tag}: step 1 clears stale break groups");
+        }
+
+        let staged2 = WrapStage::with_existing_bytes(cap, mid.borrow().heap_bytes());
+        let out = finish_spliced_wrap_cache_with_len(
+            Some(mid),
+            &ascii,
+            &spec,
+            1.0,
+            Some(width),
+            STYLE_KEY,
+            true,
+            mid_len,
+            final_len,
+            edit2,
+            1,
+            1,
+            0,
+            staged2,
+        )
+        .expect("second step must keep wrap cache");
+        assert_eq!(take_row_chunk_allocs(), 0, "{tag}: step 2 must preserve chunk alignment");
+        let c = out.borrow();
+        assert_eq!(c.row_count(), 4096, "{tag}: final row count preserved");
+        assert!(c.lookup_hit(&c.stamp, a1, new_len1, width).is_none(), "{tag}: accented row remains invalid");
+        assert!(!c.row_has_groups_at(1024), "{tag}: accented row keeps no break groups");
+        assert!(c.lookup_hit(&c.stamp, ranges[1023].0, ranges[1023].1 - ranges[1023].0, width).is_some());
+        assert!(c.lookup_hit(&c.stamp, ranges[1025].0 + 1, ranges[1025].1 - ranges[1025].0, width).is_some());
+        let r3073 = ranges[3073].0.checked_add_signed(1 + delta2).unwrap();
+        assert!(c.lookup_hit(&c.stamp, r3073, ranges[3073].1 - ranges[3073].0, width).is_some());
+        assert_eq!(c.gauge_bytes(), c.heap_bytes(), "{tag}: gauge matches heap");
+    }
 }

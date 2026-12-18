@@ -178,6 +178,16 @@ impl ParagraphLayout {
         );
     }
 
+    pub fn note_prev_edit_hint(
+        ptr: usize,
+        len: usize,
+        model_id: u64,
+        rev: u64,
+        prev_edit: Option<(u64, u64, u64, u64, u32, u32, u32)>,
+    ) {
+        rune_text_types::edit::hints::note_prev_edit_hint(ptr, len, model_id, rev, prev_edit);
+    }
+
     pub fn certify_edit_hint_shape(ptr: usize, len: usize, content_hash: u64, shape_key: u64) {
         rune_text_types::edit::hints::certify_edit_hint_shape(ptr, len, content_hash, shape_key);
     }

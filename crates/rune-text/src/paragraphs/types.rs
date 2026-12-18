@@ -313,6 +313,19 @@ impl ParagraphLayout {
         super::keying::note_preedit_hint(ptr, len, model_id, rev, text_hash, preedit, last_edit);
     }
 
+    /// Attaches the immediately preceding single-range edit splice to an existing hint for
+    /// `(ptr, len, model_id, rev)` so layout can splice two disjoint edits in one frame.
+    #[doc(hidden)]
+    pub fn note_prev_edit_hint(
+        ptr: usize,
+        len: usize,
+        model_id: u64,
+        rev: u64,
+        prev_edit: Option<(u64, u64, u64, u64, u32, u32, u32)>,
+    ) {
+        super::keying::note_prev_edit_hint(ptr, len, model_id, rev, prev_edit);
+    }
+
     /// Binds a commit-certified `shape_key` to a previously noted edit or preedit hint for
     /// `(ptr, len, content_hash)` so `reuse_bounds` verifies document identity in O(1).
     #[doc(hidden)]

@@ -350,7 +350,18 @@ impl TextSystem {
         let rebreak_first = prev_rc.as_deref().is_some_and(|p| p.text_indent != spec.text_indent);
         let can_defer = no_pills_or_blocks && spec.language.is_none() && spec.line_height_mode == crate::LineHeightMode::Relative && (!spec.by_line || (matches!(style.family, Family::Mono | Family::SystemMono)
             && align == Alignment::Start && start_flow == Flow::Ltr && forced != Some(Flow::Rtl)));
-        let mut bounds = {
+        let take_owned_key = match take_prev { TakePrev::EditSplice(k) => Some(k), _ => None };
+        let mut reject_two = false;
+        if no_pills_or_blocks && !rebreak && !rebreak_first && layout_spans.is_empty() && prev_rc.is_some()
+            && valid_hint.is_some_and(|(h, _)| h.prev_edit.is_some() && h.last_edit.is_some())
+        {
+            match self.try_splice_two_paragraphs(spec, input, scale, max_width, align, (whole, cache_key), &mut prev_rc, take_owned_key, valid_hint, disjoint_spans, span_proof, style_key, forced, start_flow, can_defer) {
+                splice::SpliceOutcome::Spliced(spliced) => return (spliced, false),
+                splice::SpliceOutcome::RejectBounds => reject_two = true,
+                splice::SpliceOutcome::Fallback => {}
+            }
+        }
+        let mut bounds = if reject_two { None } else {
             let prev = prev_rc.as_deref();
             let lazy_source = prev
                 .filter(|_| input && can_defer)
@@ -367,8 +378,7 @@ impl TextSystem {
             && !rebreak_first
             && (b.byte_delta != 0 || b.head_len < prev_rc.as_deref().map_or(0, |p| p.paragraphs.len()))
         {
-            let take_owned_key = match take_prev { TakePrev::EditSplice(k) => Some(k), _ => None };
-            match self.try_splice_paragraphs(spec, input, scale, max_width, align, (whole, cache_key), &mut prev_rc, take_owned_key, other, b, keyed_hint, &layout_spans, layout_disjoint, disjoint_spans, span_proof, style_key, forced, start_flow, can_defer) {
+            match self.try_splice_paragraphs(spec, input, scale, max_width, align, (whole, cache_key), &mut prev_rc, take_owned_key, other, b, keyed_hint, &layout_spans, layout_disjoint, disjoint_spans, span_proof, style_key, forced, start_flow, can_defer, splice::SpliceLazyOverride::Check) {
                 splice::SpliceOutcome::Spliced(spliced) => return (spliced, false),
                 splice::SpliceOutcome::RejectBounds => bounds = None,
                 splice::SpliceOutcome::Fallback => {}

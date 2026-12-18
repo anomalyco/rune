@@ -30,7 +30,7 @@ pub(super) use fixed_wrap::FixedWrapMetrics;
 pub(in crate::paragraphs) use wrap_cache::{
     BreakGroupPlan, FixedWrapCache, GROUP_MIN_BYTES, MonoCellSums, WrapCacheCursor,
     WrapCacheLookup, WrapCacheStamp, WrapStage, encode_break_groups, finish_layout_wrap_cache,
-    finish_spliced_wrap_cache, measure_break_groups, try_rebreak_fixed_wrap_run,
+    finish_spliced_wrap_cache_with_len, measure_break_groups, try_rebreak_fixed_wrap_run,
 };
 #[cfg(test)]
 pub(in crate::paragraphs) use wrap_cache::{

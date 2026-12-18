@@ -483,6 +483,8 @@ impl TextEdit {
     pub fn content_revision(&self) -> u64 { 0 }
     #[doc(hidden)]
     pub fn last_edit(&self) -> Option<LastEdit> { None }
+    #[doc(hidden)]
+    pub fn prev_edit(&self) -> Option<LastEdit> { None }
     pub fn model_id(&self) -> u64 { 0 }
     pub fn text_fingerprint(&self) -> (usize, u64) { (self.text.len(), Self::hash_bytes(self.text.as_bytes())) }
     #[doc(hidden)]
