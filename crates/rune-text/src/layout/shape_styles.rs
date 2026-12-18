@@ -260,62 +260,33 @@ impl ShapeScratch {
         fn vec_bytes<T>(v: &Vec<T>) -> usize {
             v.capacity().saturating_mul(std::mem::size_of::<T>())
         }
-        let stacks_bytes: usize = self
-            .stacks
-            .iter()
-            .map(|s| {
-                vec_bytes(s)
-                    .saturating_add(s.iter().map(family_name_heap_bytes).sum::<usize>())
-            })
-            .sum();
+        fn fam_bytes(v: &Vec<FontFamilyName<'static>>) -> usize {
+            vec_bytes(v).saturating_add(v.iter().map(family_name_heap_bytes).sum::<usize>())
+        }
+        let stacks_bytes: usize = self.stacks.iter().map(fam_bytes).sum();
         let r = &self.resolved_styles;
         let resolved_bytes = vec_bytes(&r.families)
-            .saturating_add(
-                r.families
-                    .iter()
-                    .map(|(_, v)| {
-                        vec_bytes(v)
-                            .saturating_add(v.iter().map(family_name_heap_bytes).sum::<usize>())
-                    })
-                    .sum::<usize>(),
-            )
+            .saturating_add(r.families.iter().map(|(_, v)| fam_bytes(v)).sum::<usize>())
             .saturating_add(vec_bytes(&r.features))
             .saturating_add(r.features.iter().map(|(_, v)| vec_bytes(v)).sum::<usize>())
             .saturating_add(vec_bytes(&r.baselines))
             .saturating_add(vec_bytes(&r.letter_spacings))
             .saturating_add(vec_bytes(&r.scripts))
-            .saturating_add(
-                r.scripts
-                    .iter()
-                    .map(|(_, v)| {
-                        vec_bytes(v)
-                            .saturating_add(v.iter().map(family_name_heap_bytes).sum::<usize>())
-                    })
-                    .sum::<usize>(),
-            )
+            .saturating_add(r.scripts.iter().map(|(_, v)| fam_bytes(v)).sum::<usize>())
             .saturating_add(vec_bytes(&r.family_primary_lens))
             .saturating_add(vec_bytes(&r.script_primary_lens))
-            .saturating_add(vec_bytes(&r.math_script))
-            .saturating_add(r.math_script.iter().map(family_name_heap_bytes).sum::<usize>());
-        std::mem::size_of::<Self>()
-            .saturating_add(vec_bytes(&self.pills))
-            .saturating_add(vec_bytes(&self.padded_boxes))
-            .saturating_add(vec_bytes(&self.no_wrap))
-            .saturating_add(vec_bytes(&self.zero_spacing))
-            .saturating_add(vec_bytes(&self.routes))
-            .saturating_add(vec_bytes(&self.named_excluded))
-            .saturating_add(vec_bytes(&self.span_spacing))
-            .saturating_add(vec_bytes(&self.placed_boxes))
-            .saturating_add(vec_bytes(&self.span_axes))
-            .saturating_add(resolved_bytes)
-            .saturating_add(stacks_bytes)
-            .saturating_add(vec_bytes(&self.routed))
-            .saturating_add(vec_bytes(&self.mono_ranges))
-            .saturating_add(vec_bytes(&self.cuts))
-            .saturating_add(vec_bytes(&self.lang_overrides))
-            .saturating_add(self.arena.heap_bytes())
-            .saturating_add(self.compose.heap_bytes())
-            .saturating_add(vec_bytes(&self.engine_boxes))
+            .saturating_add(fam_bytes(&r.math_script));
+        [
+            std::mem::size_of::<Self>(), vec_bytes(&self.pills), vec_bytes(&self.padded_boxes),
+            vec_bytes(&self.no_wrap), vec_bytes(&self.zero_spacing), vec_bytes(&self.routes),
+            vec_bytes(&self.named_excluded), vec_bytes(&self.span_spacing),
+            vec_bytes(&self.placed_boxes), vec_bytes(&self.span_axes), resolved_bytes,
+            stacks_bytes, vec_bytes(&self.routed), vec_bytes(&self.mono_ranges),
+            vec_bytes(&self.cuts), vec_bytes(&self.lang_overrides), self.arena.heap_bytes(),
+            self.compose.heap_bytes(), vec_bytes(&self.engine_boxes),
+        ]
+        .into_iter()
+        .fold(0usize, usize::saturating_add)
     }
 
     #[cfg(test)]
