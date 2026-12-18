@@ -22,8 +22,10 @@ pub use machine::{
     PROMOTION_WATCHDOG_HEALTHY_PERIOD_NS, PROMOTION_WATCHDOG_MAX_REBUILDS,
     PROMOTION_WATCHDOG_MIN_SCREEN_HZ, PromotionWatchdog, PromotionWatchdogEffect,
     PromotionWatchdogEvent, THERMAL_CRITICAL_AMBIENT_FRAME, THERMAL_CRITICAL_STEERED_FRAME,
-    THERMAL_SERIOUS_AMBIENT_FRAME, ThermalState, UrgentAdmission, UrgentEffect, UrgentEvent,
-    keep_alive_ticks, power_poll_due, step, step_promotion_watchdog, step_urgent,
+    THERMAL_SERIOUS_AMBIENT_FRAME, ThermalState, UNPHASED_SCROLL_GRACE_MAX,
+    UNPHASED_SCROLL_GRACE_MIN, UNPHASED_SCROLL_GRACE_MULTIPLIER, UnphasedScrollAction,
+    UrgentAdmission, UrgentEffect, UrgentEvent, classify_unphased_scroll, keep_alive_ticks,
+    power_poll_due, step, step_promotion_watchdog, step_urgent, unphased_scroll_grace,
 };
 pub use rules::{
     Opportunity, PacingSkip, defers_start, min_tick_lead, pacing_of, rested, tick_is_fresh,
@@ -56,6 +58,8 @@ pub struct DisplayLinkCore {
     last_tick: Option<(Instant, Instant)>,
     /// Active precise trackpad scroll window (`PixelDelta` direct/momentum deltas).
     precise_scroll_until: Option<Instant>,
+    /// Short pacing-only grace hold after an unphased continuous (`PixelDelta`) wheel event.
+    unphased_scroll_hold_until: Option<Instant>,
     period: Duration,
     capped: bool,
     thermal: ThermalState,
@@ -80,6 +84,7 @@ impl DisplayLinkCore {
             last_target: None,
             last_tick: None,
             precise_scroll_until: None,
+            unphased_scroll_hold_until: None,
             period,
             capped: false,
             thermal: ThermalState::Nominal,
@@ -213,11 +218,38 @@ impl DisplayLinkCore {
     /// Updates active precise trackpad scroll state (`PixelDelta` direct/momentum deltas) at `at`.
     #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
     pub fn note_precise_scroll(&mut self, at: Instant, active: bool) {
-        self.precise_scroll_until = if active {
-            at.checked_add(PRECISE_SCROLL_WINDOW)
+        if active {
+            self.precise_scroll_until = at.checked_add(PRECISE_SCROLL_WINDOW);
         } else {
-            None
-        };
+            self.precise_scroll_until = None;
+            self.unphased_scroll_hold_until = None;
+        }
+    }
+
+    /// Extends the pacing-only grace window after an unphased continuous (`PixelDelta`) wheel
+    /// event at `at` (3 hardware refreshes, clamped to 24–50 ms).
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    pub fn note_unphased_precise_scroll(&mut self, at: Instant) {
+        self.unphased_scroll_hold_until = at.checked_add(unphased_scroll_grace(self.period));
+    }
+
+    /// Clears any active unphased continuous-scroll pacing hold immediately.
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    pub fn clear_unphased_precise_scroll(&mut self) {
+        self.unphased_scroll_hold_until = None;
+    }
+
+    /// Returns the expiry deadline while an unphased continuous-scroll pacing hold is active at
+    /// `now` (`now < until`), or `None` once expired or cleared.
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    pub fn unphased_scroll_hold_deadline(&self, now: Instant) -> Option<Instant> {
+        self.unphased_scroll_hold_until.filter(|&until| now < until)
+    }
+
+    /// Whether an unphased continuous-scroll pacing hold is active at `now`.
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    pub fn has_unphased_precise_scroll_hold(&self, now: Instant) -> bool {
+        self.unphased_scroll_hold_deadline(now).is_some()
     }
 
     /// Whether a precise trackpad scroll gesture/momentum stream is active at `now`.
@@ -295,6 +327,7 @@ impl DisplayLinkCore {
         let _ = self.take_urgent();
         self.last_tick = None;
         self.precise_scroll_until = None;
+        self.unphased_scroll_hold_until = None;
         self.drain.reset_queue();
         step(&mut self.state, LinkEvent::Stop)
     }

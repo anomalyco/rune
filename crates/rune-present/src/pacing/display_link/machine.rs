@@ -72,6 +72,63 @@ pub const KEEP_ALIVE: Duration = Duration::from_millis(150);
 /// How long an active precise trackpad scroll (`PixelDelta` direct/momentum deltas) keeps the
 /// `Coasting -> Active` tick-freshness window at `hw_period / 2` if no `Ended` phase arrives.
 pub const PRECISE_SCROLL_WINDOW: Duration = Duration::from_millis(100);
+/// Hardware-refresh multiplier for the macOS pacing-only grace window after an unphased continuous
+/// (`PixelDelta`) wheel event (smooth-scrolling mice, scroll utilities, synthetic streams).
+pub const UNPHASED_SCROLL_GRACE_MULTIPLIER: u32 = 3;
+/// Minimum unphased continuous-scroll pacing grace so 60 Hz smooth-scroll mice (~16.7 ms plus
+/// jitter) survive inter-event gaps on 120–240 Hz displays without pushing integer-nanosecond
+/// `3 * (1s / 120)` (`24_999_999 ns`) onto a 4th refresh tick.
+pub const UNPHASED_SCROLL_GRACE_MIN: Duration = Duration::from_millis(24);
+/// Maximum unphased continuous-scroll pacing grace so lower-refresh displays settle promptly.
+pub const UNPHASED_SCROLL_GRACE_MAX: Duration = Duration::from_millis(50);
+
+/// Grace duration to hold display-link pacing warm after an unphased continuous wheel event on a
+/// display with hardware refresh `period` (3 refreshes, clamped to 24–50 ms).
+pub fn unphased_scroll_grace(period: Duration) -> Duration {
+    let base = if period.is_zero() {
+        LOW_POWER_FRAME
+    } else {
+        period
+    };
+    base.saturating_mul(UNPHASED_SCROLL_GRACE_MULTIPLIER)
+        .clamp(UNPHASED_SCROLL_GRACE_MIN, UNPHASED_SCROLL_GRACE_MAX)
+}
+
+/// Update to apply to `DisplayLinkCore`'s pacing-only unphased continuous-scroll grace window
+/// after the runtime has processed a wheel event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnphasedScrollAction {
+    /// Extend the short grace window (`at + unphased_scroll_grace(period)`).
+    Hold,
+    /// Clear any active grace window immediately (a phased gesture began or ended).
+    Clear,
+    /// Leave the grace window unchanged (notched wheel, zero/non-finite delta, or a `Moved` event
+    /// already tracked by an active phased gesture).
+    Ignore,
+}
+
+/// Classifies a wheel event for the pacing-only unphased continuous-scroll grace window without
+/// altering runtime phased-gesture state.
+pub fn classify_unphased_scroll(
+    is_pixel_delta: bool,
+    dx: f64,
+    dy: f64,
+    is_phase_boundary: bool,
+    wheel_gesture_active: bool,
+) -> UnphasedScrollAction {
+    if is_phase_boundary {
+        UnphasedScrollAction::Clear
+    } else if is_pixel_delta
+        && !wheel_gesture_active
+        && dx.is_finite()
+        && dy.is_finite()
+        && (dx != 0.0 || dy != 0.0)
+    {
+        UnphasedScrollAction::Hold
+    } else {
+        UnphasedScrollAction::Ignore
+    }
+}
 pub const KEEP_ALIVE_MIN_TICKS: u8 = 8;
 pub const KEEP_ALIVE_MAX_TICKS: u8 = 30;
 

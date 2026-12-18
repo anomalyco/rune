@@ -438,7 +438,7 @@ impl WindowFrame<'_> {
         let gesture_active = self.gesture_keeps_pacing_active(submitted);
         #[cfg(target_os = "macos")]
         {
-            let scroll_active = scroll_promotes_drawables(self.host.app.rt(), self.host.app.rt().input_gesture_active());
+            let scroll_active = scroll_promotes_drawables(self.host.app.rt(), self.host.app.rt().input_gesture_active() || gesture_active);
             let ext = window_moving || surfaces_advanced
                 || (info.animating && !info.runtime_animating) || self.host.app.compositor_animating();
             let active = frame_promotes_drawables(self.host.app.rt(), self.host.idle, trace_frames, ext, next_tick);

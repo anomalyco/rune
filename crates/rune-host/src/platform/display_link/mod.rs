@@ -495,6 +495,19 @@ impl DisplayLink {
         self.core.note_precise_scroll(at, active);
     }
 
+    #[doc(hidden)] pub fn note_unphased_precise_scroll(&mut self, at: Instant) {
+        self.sync_period();
+        self.core.note_unphased_precise_scroll(at);
+    }
+
+    #[doc(hidden)] pub fn clear_unphased_precise_scroll(&mut self) {
+        self.core.clear_unphased_precise_scroll();
+    }
+
+    #[doc(hidden)] pub fn unphased_scroll_hold_deadline(&self, now: Instant) -> Option<Instant> {
+        self.core.unphased_scroll_hold_deadline(now)
+    }
+
     #[doc(hidden)] pub fn presented(&mut self, at: Instant) {
         self.last_claim = None;
         self.core.presented(at);

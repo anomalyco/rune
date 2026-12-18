@@ -214,11 +214,14 @@ impl AnyHost for Host {
         #[cfg(not(target_os = "windows"))]
         let under_opaque = None;
         #[cfg(target_os = "macos")]
-        let gesturing = self.app.rt().wheel_gesture_active();
+        let unphased_scroll_due = win.and_then(|w| w.native.pacing.as_ref()).and_then(|p| p.unphased_scroll_hold_deadline(now));
+        #[cfg(target_os = "macos")]
+        let gesturing = self.app.rt().wheel_gesture_active() || unphased_scroll_due.is_some();
         #[cfg(not(target_os = "macos"))]
-        let gesturing = false;
+        let (unphased_scroll_due, gesturing): (Option<Instant>, bool) = (None, false);
         let settled_idle = self.idle && !gesturing && !self.has_trace_frames();
         runtime.into_iter()
+            .chain(unphased_scroll_due.filter(|_| !paced))
             .chain(handover)
             .chain(covered_draw)
             .chain(resize_sync)

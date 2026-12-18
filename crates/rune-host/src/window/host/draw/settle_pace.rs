@@ -722,12 +722,17 @@ impl WindowFrame<'_> {
     }
 
     /// Whether an active input gesture should keep the platform display pacer active at `at`.
-    #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(unused_variables))]
     #[doc(hidden)] pub fn gesture_keeps_pacing_active(&self, at: Instant) -> bool {
         #[cfg(not(any(target_os = "macos", target_os = "windows")))] { false }
         #[cfg(any(target_os = "macos", target_os = "windows"))] {
-            if self.state.hidden || self.state.live_resize || !self.host.app.rt().input_gesture_active() { return false; }
+            if self.state.hidden || self.state.live_resize { return false; }
             let Some(l) = self.host.win.as_ref() else { return false; };
+            #[cfg(target_os = "macos")]
+            let unphased_scroll = l.native.pacing.as_ref().is_some_and(|p| p.unphased_scroll_hold_deadline(at).is_some());
+            #[cfg(not(target_os = "macos"))]
+            let unphased_scroll = false;
+            if !self.host.app.rt().input_gesture_active() && !unphased_scroll { return false; }
             let async_pending = self.host.gpu.as_ref().is_some_and(|(_, r)| r.async_pipelines_pending());
             #[cfg(target_os = "macos")]
             let ok = l.native.pacing.is_some() && !macos_native_blocking(self.state.shown.is_some(),
