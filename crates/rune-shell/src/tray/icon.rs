@@ -291,10 +291,12 @@ impl TrayIcon {
         self
     }
 
-    /// Marks the icon as a macOS template image (`NSImage.isTemplate`).
+    /// Marks the icon as a monochrome template image.
     ///
-    /// Template images use their alpha channel as a mask so macOS tints the glyph for light and
-    /// dark menu bars. Ignored on other platforms. Defaults to `false`.
+    /// Template images use their alpha channel as a mask: macOS sets `NSImage.isTemplate`, and
+    /// Windows auto-tints non-transparent pixels white on dark taskbars or black on light taskbars
+    /// (following `SystemUsesLightTheme` on creation, `WM_SETTINGCHANGE`, and `TaskbarCreated`).
+    /// Ignored on other platforms. Defaults to `false`.
     ///
     /// ```
     /// use rune::TrayIcon;

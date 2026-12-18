@@ -160,6 +160,12 @@ pub enum TrayEvent {
     /// [`TraySpec::accept_file_drops`]). Emitted once per accepted drop without activating the app,
     /// opening a window, or reading file contents.
     FilesDropped(Vec<PathBuf>),
+    /// The system taskbar theme changed (`true` when dark, `false` when light).
+    ///
+    /// Emitted on Windows when `SystemUsesLightTheme` transitions (detected on
+    /// `WM_SETTINGCHANGE` for `"ImmersiveColorSet"` / null `lParam` and on `TaskbarCreated`).
+    /// Never emitted on other platforms.
+    ThemeChanged(bool),
 }
 
 #[derive(Clone, Debug)]
@@ -229,6 +235,22 @@ impl std::error::Error for TrayError {}
 pub struct Tray {
     #[cfg(any(all(target_os = "linux", feature = "dbus"), target_os = "macos", target_os = "windows"))]
     #[doc(hidden)] pub native: native::Native,
+}
+
+/// Whether the Windows taskbar is currently dark (`Some(true)` when `SystemUsesLightTheme` is
+/// `0` or absent, `Some(false)` when non-zero), or `None` on non-Windows platforms.
+///
+/// Callable before [`Tray::new`] to pick an initial bitmap for multi-color tray icons; monochrome
+/// icons can instead set [`TrayIcon::template`] to `true` for automatic Windows tinting.
+pub fn taskbar_dark() -> Option<bool> {
+    #[cfg(target_os = "windows")]
+    {
+        Some(native::taskbar_dark())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
 }
 
 /// Takes every tray icon off the notification area now, before a fast exit ends the process
@@ -321,6 +343,19 @@ pub struct Tray {
 /// `None` unless `rgba` holds exactly `width × height` pixels of a non-empty icon.
 #[cfg_attr(not(any(target_os = "windows", test, feature = "test-hooks")), allow(dead_code))]
 #[doc(hidden)] pub fn win32_icon_bits(width: u32, height: u32, rgba: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    win32_icon_bits_tinted(width, height, rgba, None)
+}
+
+/// Like [`win32_icon_bits`], optionally replacing every non-transparent pixel's RGB channels with
+/// `tint_rgb` while preserving alpha (and writing `[0, 0, 0, 0]` where `alpha == 0` so the 1-bit
+/// AND mask never XORs stale RGB). Used to auto-tint `TrayIcon::template(true)` icons on Windows.
+#[cfg_attr(not(any(target_os = "windows", test, feature = "test-hooks")), allow(dead_code))]
+#[doc(hidden)] pub fn win32_icon_bits_tinted(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    tint_rgb: Option<u8>,
+) -> Option<(Vec<u8>, Vec<u8>)> {
     let (w, h) = (usize::try_from(width).ok()?, usize::try_from(height).ok()?);
     if w == 0 || h == 0 || w.checked_mul(h)?.checked_mul(4)? != rgba.len() {
         return None;
@@ -330,8 +365,14 @@ pub struct Tray {
     let mut bgra = Vec::with_capacity(rgba.len());
     for (y, row) in rgba.chunks_exact(w * 4).enumerate() {
         for (x, p) in row.as_chunks::<4>().0.iter().enumerate() {
-            bgra.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
-            if p[3] == 0 {
+            let a = p[3];
+            let px = match tint_rgb {
+                Some(_) if a == 0 => [0, 0, 0, 0],
+                Some(v) => [v, v, v, a],
+                None => [p[2], p[1], p[0], a],
+            };
+            bgra.extend_from_slice(&px);
+            if a == 0 {
                 mask[y * stride + x / 8] |= 0x80 >> (x % 8);
             }
         }

@@ -310,3 +310,149 @@ fn menu_phase_closing_and_unwind_reset_preserve_invariants() {
         assert_eq!(p, MenuPhase::Idle);
     }
 }
+
+#[test]
+fn system_uses_light_theme_decodes_dark_default_and_light() {
+    assert!(system_uses_light_theme_is_dark(None));
+    assert!(system_uses_light_theme_is_dark(Some(0)));
+    assert!(!system_uses_light_theme_is_dark(Some(1)));
+    assert!(!system_uses_light_theme_is_dark(Some(u32::MAX)));
+}
+
+#[test]
+fn template_tint_rgb_and_theme_transition_plan() {
+    assert_eq!(template_tint_rgb(true, true), Some(0xff));
+    assert_eq!(template_tint_rgb(true, false), Some(0x00));
+    assert_eq!(template_tint_rgb(false, true), None);
+    assert_eq!(template_tint_rgb(false, false), None);
+
+    assert_eq!(
+        plan_theme_transition(true, Some(true), true, true),
+        ThemeTransition {
+            changed: false,
+            rebuild_icon: false,
+        }
+    );
+    assert_eq!(
+        plan_theme_transition(true, Some(true), false, true),
+        ThemeTransition {
+            changed: true,
+            rebuild_icon: true,
+        }
+    );
+    assert_eq!(
+        plan_theme_transition(false, None, true, false),
+        ThemeTransition {
+            changed: true,
+            rebuild_icon: false,
+        }
+    );
+    assert_eq!(
+        plan_theme_transition(true, None, true, false),
+        ThemeTransition {
+            changed: false,
+            rebuild_icon: false,
+        }
+    );
+}
+
+#[test]
+fn failed_template_retint_retries_without_reemitting_theme_changed() {
+    let mut reported = true;
+    let mut applied = Some(true);
+
+    // 1. Dark -> light: icon creation fails. Reported theme advances and emits once, while
+    //    `applied` stays stale at `Some(true)`.
+    let tr = plan_theme_transition(reported, applied, false, true);
+    reported = false;
+    assert_eq!(
+        tr,
+        ThemeTransition {
+            changed: true,
+            rebuild_icon: true,
+        }
+    );
+    applied = applied_dark_after_rebuild(applied, false, false, false);
+    assert_eq!(applied, Some(true));
+
+    // 2. Same-theme retry: icon creation succeeds, but `Shell_NotifyIconW` fails. Must retry
+    //    without re-emitting `ThemeChanged`, and clear `applied` to `None` because the slot swapped
+    //    without a confirmed shell update.
+    let tr = plan_theme_transition(reported, applied, false, true);
+    assert_eq!(
+        tr,
+        ThemeTransition {
+            changed: false,
+            rebuild_icon: true,
+        }
+    );
+    applied = applied_dark_after_rebuild(applied, false, true, false);
+    assert_eq!(applied, None);
+
+    // Even a reverse-theme transition retries when `applied` is `None`.
+    assert_eq!(
+        plan_theme_transition(false, applied, true, true),
+        ThemeTransition {
+            changed: true,
+            rebuild_icon: true,
+        }
+    );
+
+    // 3. Same-theme retry succeeds: `applied` advances to `Some(false)`, no `ThemeChanged`.
+    let tr = plan_theme_transition(reported, applied, false, true);
+    assert_eq!(
+        tr,
+        ThemeTransition {
+            changed: false,
+            rebuild_icon: true,
+        }
+    );
+    applied = applied_dark_after_rebuild(applied, false, true, true);
+    assert_eq!(applied, Some(false));
+
+    // 4. Subsequent same-theme refresh is a no-op once applied.
+    assert_eq!(
+        plan_theme_transition(reported, applied, false, true),
+        ThemeTransition {
+            changed: false,
+            rebuild_icon: false,
+        }
+    );
+
+    // 5. `TaskbarCreated` transitions: failure clears `applied`; success records rebuilt tint or
+    //    preserves `prev_applied` when creation failed; non-template clears `applied`.
+    assert_eq!(
+        applied_dark_after_taskbar_created(Some(true), false, true, true, true, false),
+        None
+    );
+    assert_eq!(
+        applied_dark_after_taskbar_created(Some(true), false, true, true, false, true),
+        Some(true)
+    );
+    assert_eq!(
+        applied_dark_after_taskbar_created(Some(true), false, true, true, true, true),
+        Some(false)
+    );
+    assert_eq!(
+        applied_dark_after_taskbar_created(Some(false), false, true, false, false, true),
+        Some(false)
+    );
+    assert_eq!(
+        applied_dark_after_taskbar_created(Some(false), false, false, false, false, true),
+        None
+    );
+}
+
+#[test]
+fn should_refresh_theme_area_matches_immersive_color_set_and_null() {
+    let utf16 = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+    assert!(should_refresh_theme_area(None));
+    assert!(should_refresh_theme_area(Some(&utf16("ImmersiveColorSet"))));
+    assert!(should_refresh_theme_area(Some(&utf16("immersivecolorset"))));
+    assert!(should_refresh_theme_area(Some(&utf16("IMMERSIVECOLORSET"))));
+    for other in ["", "Intl", "Environment", "Policy", "ImmersiveColorSe", "ImmersiveColorSet2"] {
+        assert!(!should_refresh_theme_area(Some(&utf16(other))), "{other:?} must not match");
+    }
+    let non_ascii = [0x0149u16; 17];
+    assert!(!should_refresh_theme_area(Some(&non_ascii)));
+}

@@ -232,6 +232,111 @@ impl Win32MenuPlan {
     }
 }
 
+/// Decodes Windows' `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`
+/// `SystemUsesLightTheme` DWORD into whether the taskbar is dark.
+///
+/// `Some(0)` and `None` (absent value, the Windows default dark taskbar) map to `true` (dark);
+/// any non-zero value maps to `false` (light).
+#[doc(hidden)] pub const fn system_uses_light_theme_is_dark(value: Option<u32>) -> bool {
+    !matches!(value, Some(v) if v != 0)
+}
+
+/// Whether a Windows `WM_SETTINGCHANGE` UTF-16 area name (`None` when `lParam == 0`) signals a
+/// taskbar color-set refresh (`"ImmersiveColorSet"`, ASCII case-insensitive, or `None`).
+#[doc(hidden)] pub fn should_refresh_theme_area(area: Option<&[u16]>) -> bool {
+    rune_host::platform::accent::windows::is_immersive_color_set_area(area)
+}
+
+/// Returns the monochrome RGB channel (`0xff` white on a dark taskbar, `0x00` black on a light
+/// taskbar) used to auto-tint `TrayIcon::template(true)` bitmaps on Windows, or `None` for
+/// non-template icons.
+#[doc(hidden)] pub const fn template_tint_rgb(template: bool, taskbar_dark: bool) -> Option<u8> {
+    if template {
+        Some(if taskbar_dark { 0xff } else { 0x00 })
+    } else {
+        None
+    }
+}
+
+/// Planned action after re-reading the Windows taskbar theme.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct ThemeTransition {
+    /// Whether the taskbar's dark/light state changed from `reported_dark`.
+    #[doc(hidden)]
+    pub changed: bool,
+    /// Whether the retained template `HICON` must be rebuilt and applied
+    /// (`is_template && applied_dark != Some(next_dark)`).
+    #[doc(hidden)]
+    pub rebuild_icon: bool,
+}
+
+/// Computes whether a taskbar theme reading requires rebuilding a template icon and emitting
+/// [`super::TrayEvent::ThemeChanged`].
+///
+/// Tracks the observed/reported taskbar theme (`reported_dark`) separately from the tint last
+/// successfully applied to the live template icon (`applied_dark`), so a failed icon creation or
+/// `Shell_NotifyIconW` update retries on the next same-theme notification (including
+/// `TaskbarCreated`) without re-emitting `ThemeChanged`.
+#[doc(hidden)]
+pub const fn plan_theme_transition(
+    reported_dark: bool,
+    applied_dark: Option<bool>,
+    next_dark: bool,
+    is_template: bool,
+) -> ThemeTransition {
+    let changed = reported_dark != next_dark;
+    let tint_matches = match applied_dark {
+        Some(d) => d == next_dark,
+        None => false,
+    };
+    ThemeTransition {
+        changed,
+        rebuild_icon: is_template && !tint_matches,
+    }
+}
+
+/// Returns the updated `applied_dark` tint after attempting to rebuild and deliver a template icon
+/// for `next_dark`.
+///
+/// - `created == false`: the existing `HICON` stays in place, so `prev_applied` is preserved.
+/// - `created && delivered`: returns `Some(next_dark)`.
+/// - `created && !delivered`: the slot was swapped without a confirmed shell update, so returns
+///   `None` to force a retry on both same-theme and reverse-theme refreshes.
+#[doc(hidden)]
+pub const fn applied_dark_after_rebuild(
+    prev_applied: Option<bool>,
+    next_dark: bool,
+    created: bool,
+    delivered: bool,
+) -> Option<bool> {
+    match (created, delivered) {
+        (false, _) => prev_applied,
+        (true, true) => Some(next_dark),
+        (true, false) => None,
+    }
+}
+
+/// Returns the updated `applied_dark` tint after handling `TaskbarCreated` (`NIM_DELETE` +
+/// `NIM_ADD`).
+#[doc(hidden)]
+pub const fn applied_dark_after_taskbar_created(
+    prev_applied: Option<bool>,
+    next_dark: bool,
+    is_template: bool,
+    rebuilt: bool,
+    created: bool,
+    added: bool,
+) -> Option<bool> {
+    if !is_template || !added {
+        None
+    } else if rebuilt {
+        applied_dark_after_rebuild(prev_applied, next_dark, created, true)
+    } else {
+        prev_applied
+    }
+}
+
 /// Explicit lifecycle state for the tray thread's modal `TrackPopupMenu` loop.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[doc(hidden)] pub enum MenuPhase {
