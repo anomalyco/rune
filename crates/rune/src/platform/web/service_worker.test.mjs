@@ -513,3 +513,92 @@ test('missing, throwing, or rejected sw.ready and hostile deferred registrations
         process.off('unhandledRejection', onUnhandled);
     }
 });
+
+test('deferred attach ignores reg.waiting without controller and notifies when controlled (waiting or installing)', async () => {
+    // Without a controller (first install), deferred reg.waiting must not fire.
+    const dUncontrolled = deferred();
+    const sw1 = new FakeTarget();
+    sw1.controller = null;
+    sw1.ready = dUncontrolled.promise;
+    sw1.getRegistration = () => Promise.resolve(undefined);
+    await withGlobals({ serviceWorker: sw1 }, undefined, async () => {
+        let updates = 0;
+        const dispose = watchServiceWorkerUpdate(() => { updates += 1; });
+        await flushMicrotasks();
+        const reg = new FakeTarget();
+        reg.waiting = new FakeWorker('installed');
+        dUncontrolled.resolve(reg);
+        await flushMicrotasks();
+        assert.equal(updates, 0);
+        dispose();
+    });
+
+    // With a controller, deferred reg.installing notifies once it reaches installed.
+    const dInstalling = deferred();
+    const sw2 = new FakeTarget();
+    sw2.controller = {};
+    sw2.ready = dInstalling.promise;
+    sw2.getRegistration = () => Promise.resolve(undefined);
+    await withGlobals({ serviceWorker: sw2 }, undefined, async () => {
+        let updates = 0;
+        const dispose = watchServiceWorkerUpdate(() => { updates += 1; });
+        await flushMicrotasks();
+        const reg = new FakeTarget();
+        const w = new FakeWorker('installing');
+        reg.installing = w;
+        dInstalling.resolve(reg);
+        await flushMicrotasks();
+        assert.equal(updates, 0);
+        w.state = 'installed';
+        reg.waiting = w;
+        w.emit('statechange');
+        assert.equal(updates, 1);
+        dispose();
+    });
+
+    // controllerchange and sw.ready resolving to the same registration deduplicate updatefound.
+    const dSame = deferred();
+    const sameReg = new FakeTarget();
+    const sw3 = new FakeTarget();
+    sw3.controller = {};
+    sw3.ready = dSame.promise;
+    let calls = 0;
+    sw3.getRegistration = () => Promise.resolve(++calls === 1 ? undefined : sameReg);
+    await withGlobals({ serviceWorker: sw3 }, undefined, async () => {
+        const dispose = watchServiceWorkerUpdate(() => {});
+        await flushMicrotasks();
+        sw3.emit('controllerchange');
+        await flushMicrotasks();
+        dSame.resolve(sameReg);
+        await flushMicrotasks();
+        assert.equal(sameReg.count('updatefound'), 1);
+        dispose();
+    });
+});
+
+test('throwing addEventListener/removeEventListener getters do not block sw.ready or dispose', async () => {
+    const reg = new FakeTarget();
+    const readyDef = deferred();
+    const sw = {
+        controller: {},
+        ready: readyDef.promise,
+        getRegistration: () => Promise.resolve(undefined),
+        get addEventListener() { throw new Error('boom add'); },
+        get removeEventListener() { throw new Error('boom remove'); },
+    };
+    await withGlobals({ serviceWorker: sw }, undefined, async () => {
+        let updates = 0;
+        const dispose = watchServiceWorkerUpdate(() => { updates += 1; });
+        await flushMicrotasks();
+        reg.waiting = new FakeWorker('installed');
+        readyDef.resolve(reg);
+        await flushMicrotasks();
+        assert.equal(updates, 1);
+        assert.equal(reg.count('updatefound'), 1);
+        Object.defineProperty(reg, 'removeEventListener', {
+            get() { throw new Error('boom reg remove'); },
+            configurable: true,
+        });
+        assert.doesNotThrow(() => dispose());
+    });
+});

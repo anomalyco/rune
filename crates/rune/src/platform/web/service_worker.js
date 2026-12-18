@@ -46,8 +46,9 @@ function cancelActiveApply() {
  * If no registration exists yet when called (for example when `register()` is deferred until after
  * first paint on a fresh session), waits on `navigator.serviceWorker.ready` (and
  * `controllerchange`) and attaches once a registration becomes available.
- * Fires `onUpdate()` immediately if `reg.waiting` is already present, and whenever a newly
- * found worker reaches `'installed'` while `navigator.serviceWorker.controller` is set (so
+ * Fires `onUpdate()` immediately if `reg.waiting` is already present on an existing registration
+ * (or on a deferred registration while `navigator.serviceWorker.controller` is set), and whenever
+ * a newly found worker reaches `'installed'` while `navigator.serviceWorker.controller` is set (so
  * first-ever installs do not fire). Returns an idempotent dispose function.
  */
 export function watchServiceWorkerUpdate(onUpdate) {
@@ -115,11 +116,21 @@ export function watchServiceWorkerUpdate(onUpdate) {
         attachInstalling(reg.installing);
     };
 
+    const hasController = () => {
+        try {
+            return Boolean(sw.controller);
+        } catch {
+            return false;
+        }
+    };
+
     const detachRegistration = () => {
         detachInstalling();
-        if (reg && typeof reg.removeEventListener === 'function') {
+        if (reg) {
             try {
-                reg.removeEventListener('updatefound', onUpdateFound);
+                if (typeof reg.removeEventListener === 'function') {
+                    reg.removeEventListener('updatefound', onUpdateFound);
+                }
             } catch {
                 // Ignore listener cleanup errors.
             }
@@ -130,21 +141,22 @@ export function watchServiceWorkerUpdate(onUpdate) {
     const detachControllerChange = () => {
         if (!listeningControllerChange) return;
         listeningControllerChange = false;
-        if (typeof sw.removeEventListener === 'function') {
-            try {
+        try {
+            if (typeof sw.removeEventListener === 'function') {
                 sw.removeEventListener('controllerchange', onControllerChange);
-            } catch {
-                // Ignore listener cleanup errors.
             }
+        } catch {
+            // Ignore listener cleanup errors.
         }
     };
 
-    const attach = (found) => {
+    const attach = (found, deferred = false) => {
         if (disposed || !found) return;
+        const controlled = hasController();
         if (reg === found) {
             if (reg.waiting) {
-                notify(reg.waiting);
-            } else if (reg.installing && sw.controller && installing !== reg.installing) {
+                if (!deferred || controlled) notify(reg.waiting);
+            } else if (reg.installing && controlled && installing !== reg.installing) {
                 attachInstalling(reg.installing);
             }
             return;
@@ -152,16 +164,16 @@ export function watchServiceWorkerUpdate(onUpdate) {
         detachRegistration();
         detachControllerChange();
         reg = found;
-        if (typeof reg.addEventListener === 'function') {
-            try {
+        try {
+            if (typeof reg.addEventListener === 'function') {
                 reg.addEventListener('updatefound', onUpdateFound);
-            } catch {
-                // Ignore listener errors.
             }
+        } catch {
+            // Ignore listener errors.
         }
         if (reg.waiting) {
-            notify(reg.waiting);
-        } else if (reg.installing && sw.controller) {
+            if (!deferred || controlled) notify(reg.waiting);
+        } else if (reg.installing && controlled) {
             attachInstalling(reg.installing);
         }
     };
@@ -170,7 +182,7 @@ export function watchServiceWorkerUpdate(onUpdate) {
         if (disposed || reg) return;
         try {
             Promise.resolve(sw.getRegistration())
-                .then(attach, () => {})
+                .then((found) => attach(found, true), () => {})
                 .catch(() => {});
         } catch {
             // Ignore synchronous lookup errors on restricted or synthetic containers.
@@ -179,10 +191,12 @@ export function watchServiceWorkerUpdate(onUpdate) {
 
     const waitForRegistration = () => {
         if (disposed || reg) return;
-        if (!listeningControllerChange && typeof sw.addEventListener === 'function') {
+        if (!listeningControllerChange) {
             try {
-                sw.addEventListener('controllerchange', onControllerChange);
-                listeningControllerChange = true;
+                if (typeof sw.addEventListener === 'function') {
+                    sw.addEventListener('controllerchange', onControllerChange);
+                    listeningControllerChange = true;
+                }
             } catch {
                 // Ignore listener errors.
             }
@@ -191,7 +205,7 @@ export function watchServiceWorkerUpdate(onUpdate) {
             const ready = sw.ready;
             if (ready && typeof ready.then === 'function') {
                 Promise.resolve(ready)
-                    .then(attach, () => {})
+                    .then((found) => attach(found, true), () => {})
                     .catch(() => {});
             }
         } catch {
