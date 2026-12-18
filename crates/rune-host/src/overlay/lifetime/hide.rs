@@ -67,15 +67,9 @@ impl OverlayCore {
                     if !self.presence.drawing() {
                         #[cfg(target_os = "macos")]
                         if crate::window::HiddenDrawable::should_shrink_overlay(false, self.release == Release::Now)
-                            && self.shrink_hidden_drawable()
-                            && self.gpu.is_some()
+                            && self.shrink_hidden_drawable_internal(crate::window::HiddenDrawableEvent::Hide)
                         {
-                            if self.retire.deadline().is_none() && let Some(gpu) = self.gpu.as_ref() {
-                                self.retire.retire_now(gpu, crate::time::now());
-                            }
-                            if self.retire.deadline().is_none() {
-                                let _ = self.apply_hidden_drawable_shrink(crate::window::HiddenDrawableEvent::Drained);
-                            }
+                            self.arm_hidden_drawable_retire(crate::time::now());
                         }
                         self.after_hidden_did_hide(app, surface_destroyed);
                     }

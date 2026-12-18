@@ -363,6 +363,8 @@ impl Backing {
     /// Whether the layer's `drawableSize` was shrunk to `1×1` while hidden.
     #[cfg(target_os = "macos")]
     #[doc(hidden)] pub hidden_drawable: crate::window::HiddenDrawable,
+    #[cfg(target_os = "macos")]
+    pub(crate) hidden_drawable_drain: crate::window::surface::hidden_drawable::HiddenDrawableDrain,
     /// Opt-in Windows 11 `El::system_material` visuals behind the swap chain.
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
     #[doc(hidden)] pub materials: crate::window::shell_hooks::WindowsMaterials,

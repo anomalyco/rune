@@ -236,6 +236,7 @@ impl AnyHost for Host {
             .chain(self.rest.wake_deadline(paced, settled_idle, now))
             .chain(self.minimized_gpu.deadline())
             .chain(self.retire.deadline())
+            .chain(self.hidden_drawable_drain_deadline())
             .chain(self.frame_hold.deadline())
             .chain(wayland_drop_deadline(win))
             .chain(wayland_activation_deadline(win))

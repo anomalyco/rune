@@ -45,6 +45,8 @@ pub mod mipmap;
 mod msl_version;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod pace_state;
+#[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
+pub(crate) mod present_gate;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pick;
 pub mod power;

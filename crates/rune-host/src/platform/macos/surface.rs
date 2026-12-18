@@ -298,7 +298,7 @@ unsafe fn set_wide_color_layer(layer: &AnyObject, color_space: rune_gpu::Surface
 /// action-disabled `CATransaction`, flushes Core Animation, and (on native Metal) suppresses
 /// acquires/presents and lowers `maximumDrawableCount` to `2` once idle. Returns `true` when a
 /// drawable is still checked out or in flight on the GPU and must be purged again after drain.
-#[doc(hidden)] pub fn release_hidden_drawable(surface: &rune_gpu::Surface<'_>) -> bool {
+pub(crate) fn release_hidden_drawable(surface: &rune_gpu::Surface<'_>) -> bool {
     #[cfg(feature = "metal-backend")]
     if let Some(still_busy) = crate::gpu::metal::release_surface_drawables(surface) {
         return still_busy;
@@ -327,7 +327,7 @@ unsafe fn set_wide_color_layer(layer: &AnyObject, color_space: rune_gpu::Surface
 
 /// Restores `CAMetalLayer` drawables to `(width, height)` (clamped to at least `1×1`) and
 /// re-enables presentation after [`release_hidden_drawable`].
-#[doc(hidden)] pub fn restore_hidden_drawable(
+pub(crate) fn restore_hidden_drawable(
     surface: &rune_gpu::Surface<'_>,
     width: u32,
     height: u32,

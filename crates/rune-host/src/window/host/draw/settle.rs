@@ -569,7 +569,7 @@ impl Host {
         if self.frame_latency.is_some() || !self.life.shown() { return None; }
         let l = self.win.as_mut()?;
         if !l.surface_ok || l.surface.is_none() || self.gpu.is_none() || l.minimized()
-            || l.native.hidden_drawable.is_shrunk()
+            || l.native.hidden_drawable == crate::window::surface::HiddenDrawable::Shrunk
             || l.config.width == 0 || l.config.height == 0
         {
             return None;
@@ -602,7 +602,7 @@ impl Host {
             return false;
         }
         l.config.desired_maximum_frame_latency = latency;
-        if l.native.hidden_drawable.is_shrunk() {
+        if l.native.hidden_drawable == crate::window::surface::HiddenDrawable::Shrunk {
             return true;
         }
         match configure(surface, gpu, &l.config) {
@@ -690,14 +690,6 @@ impl Host {
     /// Completes deferred hidden-drawable purge and `Three -> Two` demotion after `Retire::poll_due`.
     #[doc(hidden)] pub fn on_macos_drawable_retire_due(&mut self) {
         use crate::window::surface::launch_drawables::{DrawableCountEffect, DrawableCountEvent};
-        let shown = self.life.shown();
-        let covered = self.life.covered();
-        let drain_busy = self.win.as_mut().is_some_and(|l| {
-            l.native.hidden_drawable.is_draining()
-                && (!shown || covered || l.is_minimized_native())
-                && l.apply_hidden_drawable_shrink(crate::window::surface::HiddenDrawableEvent::Drained)
-        });
-        if drain_busy { self.arm_macos_hidden_drawable_retire(); }
         if !can_demote_on_rest(self.rest, false) { return; }
         let can_demote = self.gpu.as_ref().is_some_and(|(gpu, _)| !gpu.is_lost() && crate::gpu::native(&gpu.queue));
         let demote_to = self.win.as_mut().and_then(|l| {
@@ -719,8 +711,8 @@ impl Host {
         ) {
             return;
         }
-        if l.apply_hidden_drawable_shrink(crate::window::surface::HiddenDrawableEvent::Unseen) {
-            self.arm_macos_hidden_drawable_retire();
+        if l.shrink_hidden_drawable_internal(crate::window::surface::HiddenDrawableEvent::Unseen) {
+            self.arm_macos_hidden_drawable_retire(crate::time::now());
         }
     }
 }

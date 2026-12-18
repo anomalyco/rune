@@ -148,7 +148,7 @@ impl Host {
                     #[cfg(target_os = "macos")]
                     {
                         self.sync_metal_surface_host_occluded(false);
-                        restored_hidden |= self.win.as_ref().is_some_and(|w| w.native.hidden_drawable.is_shrunk());
+                        restored_hidden |= self.win.as_ref().is_some_and(|w| w.native.hidden_drawable == crate::window::surface::HiddenDrawable::Shrunk);
                     }
                     if let Some(w) = &mut self.win { w.show(focus); }
                     #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
@@ -169,7 +169,7 @@ impl Host {
                 RevealEffect::Unminimize => {
                     if let Some(w) = &mut self.win {
                         #[cfg(target_os = "macos")]
-                        { restored_hidden |= w.restore_hidden_drawable(); }
+                        { restored_hidden |= w.restore_hidden_drawable_internal(); }
                         unminimize_window(w, true, restore_maximized);
                         #[cfg(target_os = "macos")]
                         self.native_handle.refresh_macos_minimized(&w.window);
@@ -305,7 +305,7 @@ impl Host {
         }
         #[cfg(target_os = "macos")]
         if self.life.shown() && let Some(w) = self.win.as_mut() {
-            let _ = w.restore_hidden_drawable();
+            let _ = w.restore_hidden_drawable_internal();
         }
         let Some(w) = self.shown_win() else { return };
         unminimize_window(w, w.is_minimized_native(), false);
