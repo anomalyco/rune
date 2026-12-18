@@ -223,7 +223,7 @@ fn build_shifted_suffix_cache(
 
 #[test]
 fn misaligned_disjoint_prefix_preflight_skips_unfit_keeps_shifts_lazy_and_matches_boundaries() {
-    let ts = local_text_system();
+    let mut ts = local_text_system();
     let style = TextStyle::new(14.0, 400.0).lh(20.0);
     let ascii = ts.ascii_line_with(style, 1.0, false, &[]).expect("ascii");
     let mw = 320.0;
@@ -317,7 +317,9 @@ fn misaligned_disjoint_prefix_preflight_skips_unfit_keeps_shifts_lazy_and_matche
     staged_trim.push_row(ranges2[0].0, ranges2[0].1 - ranges2[0].0, m0_2, true, false);
     let live2 = cache2.borrow().heap_bytes();
     let groups2_before = cache2.borrow().group_block_count();
-    let trim_cap = live2 + staged_trim.allocated_bytes() + est_req_one - 1;
+    // Stay strictly below any recoverable staging pointer-vec shrink slack (e.g. 8 -> 1 slots)
+    // so `strip_words_to_fit` alone cannot satisfy `row_budget` and `strip_groups_to_fit` runs.
+    let trim_cap = live2 + est_req_one;
     cache2
         .borrow_mut()
         .merge_staged_with_cap(staged_trim, trim_cap);
@@ -431,8 +433,8 @@ fn skipped_misaligned_prefix_stays_bit_exact_on_subsequent_resizes() {
     assert_eq!(wc.borrow().gauge_bytes(), wc.borrow().heap_bytes());
 
     let mut cur = pl_ed;
-    let mut cold_ts = local_text_system();
     for width in [760.0f32, 260.0f32] {
+        let mut cold_ts = local_text_system();
         ts.last_paragraphs = None;
         ts.paragraphs.clear();
         cur = unwrap_pl(ts.layout_text_owned(
