@@ -11,6 +11,7 @@ use rune_core::HashMap as FxHashMap;
 use rune_core::tok::Family;
 
 use crate::fonts::fallback::Route;
+use super::shape::compose::{ComposeScratch, SpanArena};
 use crate::{PillChip, PillMetrics, SpanBoxRun, TextSystem, family_list, named_list};
 
 mod letter_spacing;
@@ -111,6 +112,8 @@ pub(super) const DIRTY_SPAN_AXES: u32 = 1 << 5;
 pub(super) const DIRTY_RESOLVED: u32 = 1 << 6;
 pub(super) const DIRTY_STACKS: u32 = 1 << 7;
 pub(super) const DIRTY_LANG_OVERRIDES: u32 = 1 << 8;
+pub(super) const DIRTY_ARENA: u32 = 1 << 9;
+pub(super) const DIRTY_CUTS: u32 = 1 << 10;
 
 #[derive(Default)]
 pub(super) struct ShapeScratch {
@@ -131,6 +134,9 @@ pub(super) struct ShapeScratch {
     pub(super) mono_ranges: Vec<Range<usize>>,
     pub(super) cuts: Vec<usize>,
     pub(super) lang_overrides: Vec<(Range<usize>, Option<crate::fonts::locale::Language>)>,
+    pub(super) arena: SpanArena,
+    pub(super) compose: ComposeScratch,
+    pub(super) engine_boxes: Vec<crate::engine::InlineBox>,
 }
 
 impl ShapeScratch {
@@ -166,6 +172,8 @@ impl ShapeScratch {
             self.resolved_styles.clear();
             clear_vec(&mut self.mono_ranges);
             clear_vec(&mut self.cuts);
+        } else if (d & DIRTY_CUTS) != 0 {
+            clear_vec(&mut self.cuts);
         }
         if (d & DIRTY_STACKS) != 0 {
             for stack in &mut self.stacks {
@@ -176,6 +184,11 @@ impl ShapeScratch {
         }
         if (d & DIRTY_LANG_OVERRIDES) != 0 {
             clear_vec(&mut self.lang_overrides);
+        }
+        if (d & DIRTY_ARENA) != 0 {
+            self.arena.clear_bounded(SCRATCH_CAP_LIMIT);
+            self.compose.clear_bounded(SCRATCH_CAP_LIMIT);
+            clear_vec(&mut self.engine_boxes);
         }
     }
 
@@ -300,6 +313,9 @@ impl ShapeScratch {
             .saturating_add(vec_bytes(&self.mono_ranges))
             .saturating_add(vec_bytes(&self.cuts))
             .saturating_add(vec_bytes(&self.lang_overrides))
+            .saturating_add(self.arena.heap_bytes())
+            .saturating_add(self.compose.heap_bytes())
+            .saturating_add(vec_bytes(&self.engine_boxes))
     }
 
     #[cfg(test)]
@@ -311,6 +327,9 @@ impl ShapeScratch {
             + self.stacks.iter().map(Vec::capacity).sum::<usize>()
             + self.routed.capacity() + self.mono_ranges.capacity() + self.cuts.capacity()
             + self.lang_overrides.capacity()
+            + self.arena.total_capacity()
+            + self.compose.total_capacity()
+            + self.engine_boxes.capacity()
     }
 }
 

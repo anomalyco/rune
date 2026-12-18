@@ -217,6 +217,7 @@ fn predict_windows_weights_and_bold(
     style: TextStyle,
     sans: &[FontFamilyName<'static>],
     mono: &[FontFamilyName<'static>],
+    cuts: &mut Vec<usize>,
 ) -> (Vec<(Range<usize>, f32)>, Vec<Range<usize>>) {
     if text.is_empty() {
         return (Vec::new(), Vec::new());
@@ -251,7 +252,8 @@ fn predict_windows_weights_and_bold(
         } else {
             SpanMap::new(spans.iter().filter(|s| s.italic && s.start < s.end).map(|s| ((s.start as usize).min(len)..(s.end as usize).min(len), ())))
         };
-        let mut cuts = Vec::with_capacity(2 + spans.len() * 2 + resolved_families.len() * 2 + resolved_scripts.len() * 2);
+        cuts.clear();
+        cuts.reserve(2 + spans.len() * 2 + resolved_families.len() * 2 + resolved_scripts.len() * 2);
         cuts.push(0);
         cuts.push(len);
         for s in spans {
@@ -263,7 +265,7 @@ fn predict_windows_weights_and_bold(
         for (r, _) in resolved_families { cuts.push(r.start.min(len)); cuts.push(r.end.min(len)); }
         for (r, _) in resolved_scripts { cuts.push(r.start.min(len)); cuts.push(r.end.min(len)); }
         for (r, _) in routed.iter().chain(pua_routed.iter()) { cuts.push(r.start.min(len)); cuts.push(r.end.min(len)); }
-        rune_core::sort::sort_usize(&mut cuts);
+        rune_core::sort::sort_usize(cuts);
         cuts.dedup();
         for win in cuts.windows(2) {
             let (a, b) = (win[0], win[1]);

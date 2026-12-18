@@ -1,0 +1,1 @@
+- Reuse pooled `SpanArena`, `ComposeScratch`, and `engine::InlineBox` buffers (and `ShapeScratch::cuts` for Windows weight/synthetic-bold prediction) inside `ShapeScratch` in `rune-text`, clearing and bounding retained capacities via `DIRTY_ARENA` / `DIRTY_CUTS` while preserving `Keep::Secret` isolation and zero-byte idle drop on `trim_unused()` / `rest()`.

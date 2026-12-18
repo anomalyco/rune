@@ -99,9 +99,52 @@ pub(super) enum Prop {
     TextWrap(bool),
 }
 
+#[inline]
+fn clear_vec_bounded<T>(v: &mut Vec<T>, cap_limit: usize) {
+    v.clear();
+    if v.capacity() > cap_limit {
+        v.shrink_to(cap_limit);
+    }
+}
+
+#[inline]
+fn vec_heap_bytes<T>(v: &Vec<T>) -> usize {
+    v.capacity().saturating_mul(std::mem::size_of::<T>())
+}
+
+/// Reusable sweep-line buffers for [`SpanArena::compose_with_scratch`], kept separate from
+/// [`SpanArena`] so `SpanInput<'a>` outputs borrow only the arena.
+#[derive(Default)]
+pub(in crate::layout) struct ComposeScratch {
+    pub(super) cuts: Vec<usize>,
+    pub(super) events: Vec<(usize, usize, usize)>,
+    pub(super) active: Vec<(usize, usize)>,
+}
+
+impl ComposeScratch {
+    /// Clears all sweep-line vectors and caps retained capacities to `cap_limit`.
+    #[inline]
+    pub(in crate::layout) fn clear_bounded(&mut self, cap_limit: usize) {
+        clear_vec_bounded(&mut self.cuts, cap_limit);
+        clear_vec_bounded(&mut self.events, cap_limit);
+        clear_vec_bounded(&mut self.active, cap_limit);
+    }
+
+    pub(in crate::layout) fn heap_bytes(&self) -> usize {
+        vec_heap_bytes(&self.cuts)
+            .saturating_add(vec_heap_bytes(&self.events))
+            .saturating_add(vec_heap_bytes(&self.active))
+    }
+
+    #[cfg(test)]
+    pub(in crate::layout) fn total_capacity(&self) -> usize {
+        self.cuts.capacity() + self.events.capacity() + self.active.capacity()
+    }
+}
+
 /// Sweep-line property compositor backing owned feature/variation/family arenas for one shape pass.
 #[derive(Default)]
-pub(super) struct SpanArena {
+pub(in crate::layout) struct SpanArena {
     pub(super) families: Vec<FamilyStack>,
     pub(super) features: Vec<Vec<Feature>>,
     pub(super) variations: Vec<Vec<Variation>>,
@@ -114,6 +157,44 @@ impl SpanArena {
         self.features.clear();
         self.variations.clear();
         self.props.clear();
+    }
+
+    /// Clears all arena vectors (dropping interned inner vectors and heap family stacks) and caps
+    /// retained outer capacities to `cap_limit`.
+    #[inline]
+    pub(in crate::layout) fn clear_bounded(&mut self, cap_limit: usize) {
+        clear_vec_bounded(&mut self.families, cap_limit);
+        clear_vec_bounded(&mut self.features, cap_limit);
+        clear_vec_bounded(&mut self.variations, cap_limit);
+        clear_vec_bounded(&mut self.props, cap_limit);
+    }
+
+    pub(in crate::layout) fn heap_bytes(&self) -> usize {
+        let family_heap: usize = self
+            .families
+            .iter()
+            .map(|f| match f {
+                FamilyStack::Inline { .. } => 0,
+                FamilyStack::Heap { items, .. } => vec_heap_bytes(items),
+            })
+            .sum();
+        let feature_heap: usize = self.features.iter().map(vec_heap_bytes).sum();
+        let variation_heap: usize = self.variations.iter().map(vec_heap_bytes).sum();
+        vec_heap_bytes(&self.families)
+            .saturating_add(family_heap)
+            .saturating_add(vec_heap_bytes(&self.features))
+            .saturating_add(feature_heap)
+            .saturating_add(vec_heap_bytes(&self.variations))
+            .saturating_add(variation_heap)
+            .saturating_add(vec_heap_bytes(&self.props))
+    }
+
+    #[cfg(test)]
+    pub(in crate::layout) fn total_capacity(&self) -> usize {
+        self.families.capacity()
+            + self.features.capacity()
+            + self.variations.capacity()
+            + self.props.capacity()
     }
 
     #[inline]
@@ -147,15 +228,32 @@ impl SpanArena {
     /// Composes all pushed property overlays onto `default_span` into sorted non-overlapping
     /// [`SpanInput`]s (zero allocations when `self.props` is empty).
     pub(super) fn compose<'a>(&'a self, text: &str, default_span: &SpanInput<'a>) -> Vec<SpanInput<'a>> {
+        self.compose_with_scratch(&mut ComposeScratch::default(), text, default_span)
+    }
+
+    /// Like [`Self::compose`], reusing caller-supplied `scratch` sweep-line buffers across passes
+    /// without tying the scratch borrow to the returned `SpanInput<'a>` slices.
+    pub(super) fn compose_with_scratch<'a>(
+        &'a self,
+        scratch: &mut ComposeScratch,
+        text: &str,
+        default_span: &SpanInput<'a>,
+    ) -> Vec<SpanInput<'a>> {
+        scratch.cuts.clear();
+        scratch.events.clear();
+        scratch.active.clear();
         if self.props.is_empty() || text.is_empty() {
             return Vec::new();
         }
         let len = text.len();
-        let mut cuts = Vec::with_capacity(2 + self.props.len() * 2);
+        let cuts = &mut scratch.cuts;
+        let events = &mut scratch.events;
+        let active = &mut scratch.active;
+        cuts.reserve(2 + self.props.len() * 2);
         cuts.push(0);
         cuts.push(len);
         // Pre-snap and sort `(start, end, prop_idx)` by `start` so the sweep advances linearly.
-        let mut events: Vec<(usize, usize, usize)> = Vec::with_capacity(self.props.len());
+        events.reserve(self.props.len());
         for (idx, (r, _)) in self.props.iter().enumerate() {
             let s = snap_boundary(text, r.start.min(len));
             let e = snap_boundary(text, r.end.min(len));
@@ -168,11 +266,10 @@ impl SpanArena {
         if events.is_empty() {
             return Vec::new();
         }
-        rune_core::sort::sort_usize(&mut cuts);
+        rune_core::sort::sort_usize(cuts);
         cuts.dedup();
-        rune_core::sort::small_sort_unstable_by(&mut events, |&(sa, _, ia), &(sb, _, ib)| (sa, ia) < (sb, ib));
+        rune_core::sort::small_sort_unstable_by(events, |&(sa, _, ia), &(sb, _, ib)| (sa, ia) < (sb, ib));
 
-        let mut active: Vec<(usize, usize)> = Vec::new();
         let mut ev_cursor = 0usize;
         let mut out: Vec<SpanInput<'a>> = Vec::with_capacity(cuts.len().saturating_sub(1));
         for w in cuts.windows(2) {
@@ -194,7 +291,7 @@ impl SpanArena {
             }
             let mut cur = default_span.clone();
             cur.range = a..b;
-            for &(idx, _) in &active {
+            for &(idx, _) in active.iter() {
                 match self.props[idx].1 {
                     Prop::SpanId(id) => cur.span_id = id,
                     Prop::Families(i) => cur.families = self.families[i].clone(),
@@ -568,5 +665,173 @@ pub(super) fn push_span_props(
     }
     for &(ref range, lang) in &scratch.resolved_styles.locales {
         arena.push(range.clone(), Prop::Locale(Some(lang)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fonts::collection::FamilyId;
+    use crate::layout::shape_styles::{DIRTY_ARENA, DIRTY_CUTS};
+
+    fn assert_spans_eq(got: &[SpanInput<'_>], expected: &[SpanInput<'_>]) {
+        assert_eq!(got.len(), expected.len(), "span count mismatch");
+        for (i, (a, b)) in got.iter().zip(expected.iter()).enumerate() {
+            assert_eq!(a.range, b.range, "range mismatch at {i}");
+            assert!(same_span_fields(a, b), "fields mismatch at {i}: {a:?} != {b:?}");
+        }
+    }
+
+    #[test]
+    fn compose_with_scratch_matches_fresh_across_passes() {
+        let mut arena = SpanArena::default();
+        let mut scratch = ComposeScratch::default();
+        let default_span = SpanInput::plain(FamilyStack::new(), 14.0);
+
+        // Pass 1: overlapping spans, features, variations, family stack, and mid-char snap.
+        let text1 = "hello café world!";
+        let fam = arena.intern_families(FamilyStack::from_slice(&[FamilyId::new(3)]));
+        let feats_a = arena.intern_features(vec![Feature::new(*b"tnum", 1)]);
+        let feats_b = arena.intern_features(vec![Feature::new(*b"ss01", 1), Feature::new(*b"liga", 0)]);
+        let vars_a = arena.intern_variations(vec![Variation::new(*b"opsz", 18.0)]);
+        let vars_b = arena.intern_variations(vec![Variation::new(*b"wght", 650.0)]);
+        arena.push(0..12, Prop::SpanId(1));
+        arena.push(2..15, Prop::Weight(FontWeight::new(700.0)));
+        arena.push(4..10, Prop::Families(fam));
+        arena.push(0..8, Prop::Features(feats_a));
+        arena.push(6..14, Prop::Features(feats_b));
+        arena.push(3..11, Prop::Variations(vars_a));
+        arena.push(9..17, Prop::Variations(vars_b));
+        arena.push(10..15, Prop::LetterSpacing(0.5));
+        let got1 = arena.compose_with_scratch(&mut scratch, text1, &default_span);
+        let exp1 = arena.compose(text1, &default_span);
+        assert!(!got1.is_empty());
+        assert_spans_eq(&got1, &exp1);
+        drop(got1);
+        drop(exp1);
+
+        // Pass 2: smaller pass reuses existing capacity without leaking pass-1 entries.
+        let cuts_cap = scratch.cuts.capacity();
+        let events_cap = scratch.events.capacity();
+        assert!(cuts_cap > 0 && events_cap > 0);
+        arena.clear();
+        arena.push(1..4, Prop::FontStyle(FontStyle::Italic));
+        let got2 = arena.compose_with_scratch(&mut scratch, "short", &default_span);
+        let exp2 = arena.compose("short", &default_span);
+        assert_eq!(got2.len(), 1);
+        assert_eq!(got2[0].range, 1..4);
+        assert_spans_eq(&got2, &exp2);
+        assert_eq!(scratch.cuts.capacity(), cuts_cap);
+        assert_eq!(scratch.events.capacity(), events_cap);
+        drop(got2);
+        drop(exp2);
+
+        // Pass 3: overlapping nested retry overrides with later-push-wins precedence, plus empty.
+        arena.clear();
+        let f1 = arena.intern_features(vec![Feature::new(*b"kern", 1)]);
+        let f2 = arena.intern_features(vec![Feature::new(*b"liga", 1), Feature::new(*b"clig", 1)]);
+        let v1 = arena.intern_variations(vec![Variation::new(*b"opsz", 14.0)]);
+        let v2 = arena.intern_variations(vec![Variation::new(*b"opsz", 24.0)]);
+        arena.push(0..16, Prop::Features(f1));
+        arena.push(0..16, Prop::Variations(v1));
+        arena.push(4..12, Prop::Features(f2));
+        arena.push(8..16, Prop::Variations(v2));
+        arena.push(0..8, Prop::LineHeight(LineHeight::Absolute(20.0)));
+        let got3 = arena.compose_with_scratch(&mut scratch, "0123456789abcdef", &default_span);
+        let exp3 = arena.compose("0123456789abcdef", &default_span);
+        assert_spans_eq(&got3, &exp3);
+        drop(got3);
+        drop(exp3);
+
+        assert!(arena.compose_with_scratch(&mut scratch, "", &default_span).is_empty());
+        assert!(scratch.cuts.is_empty() && scratch.events.is_empty() && scratch.active.is_empty());
+        arena.clear();
+        arena.push(100..120, Prop::SynthBold(true));
+        assert!(arena.compose_with_scratch(&mut scratch, "abc", &default_span).is_empty());
+    }
+
+    #[test]
+    fn clear_bounded_drops_entries_and_shrinks_oversized_buffers() {
+        const CAP: usize = 256;
+        let mut arena = SpanArena::default();
+        let mut scratch = ComposeScratch::default();
+        let text = "a".repeat(400);
+        for i in 0..320usize {
+            let mut stack = FamilyStack::new();
+            let count = if i == 0 { 10 } else { 1 };
+            for k in 0..count {
+                stack.push(FamilyId::new(k as u32 + 1));
+            }
+            let fi = arena.intern_families(stack);
+            let fe = arena.intern_features(vec![Feature::new(*b"tnum", 1); 4]);
+            let va = arena.intern_variations(vec![Variation::new(*b"opsz", 14.0 + i as f32); 2]);
+            arena.push(0..(i + 1), Prop::Families(fi));
+            arena.push(i..(i + 2), Prop::Features(fe));
+            arena.push(i..(i + 3), Prop::Variations(va));
+        }
+        let default_span = SpanInput::plain(FamilyStack::new(), 14.0);
+        let out = arena.compose_with_scratch(&mut scratch, &text, &default_span);
+        assert!(!out.is_empty());
+        drop(out);
+
+        assert!(arena.families.capacity() > CAP);
+        assert!(arena.features.capacity() > CAP);
+        assert!(arena.variations.capacity() > CAP);
+        assert!(arena.props.capacity() > CAP);
+        assert!(scratch.cuts.capacity() > CAP);
+        assert!(scratch.events.capacity() > CAP);
+        assert!(scratch.active.capacity() > CAP);
+
+        let arena_bytes_before = arena.heap_bytes();
+        let scratch_bytes_before = scratch.heap_bytes();
+        arena.clear_bounded(CAP);
+        scratch.clear_bounded(CAP);
+
+        assert!(arena.families.is_empty() && arena.families.capacity() <= CAP);
+        assert!(arena.features.is_empty() && arena.features.capacity() <= CAP);
+        assert!(arena.variations.is_empty() && arena.variations.capacity() <= CAP);
+        assert!(arena.props.is_empty() && arena.props.capacity() <= CAP);
+        assert!(scratch.cuts.is_empty() && scratch.cuts.capacity() <= CAP);
+        assert!(scratch.events.is_empty() && scratch.events.capacity() <= CAP);
+        assert!(scratch.active.is_empty() && scratch.active.capacity() <= CAP);
+        assert!(arena.heap_bytes() < arena_bytes_before);
+        assert!(scratch.heap_bytes() < scratch_bytes_before);
+
+        let retained_props = arena.props.capacity();
+        let retained_cuts = scratch.cuts.capacity();
+        arena.clear_bounded(CAP);
+        scratch.clear_bounded(CAP);
+        assert_eq!(arena.props.capacity(), retained_props);
+        assert_eq!(scratch.cuts.capacity(), retained_cuts);
+    }
+
+    #[test]
+    fn shape_scratch_dirty_arena_and_cuts_clear_bounded() {
+        let mut s = ShapeScratch::default();
+        s.arena.props.reserve(300);
+        s.arena.push(0..4, Prop::SynthBold(true));
+        s.compose.cuts.extend(0..300usize);
+        for i in 0..300u64 {
+            s.engine_boxes.push(EngineInlineBox {
+                id: i,
+                kind: InlineBoxKind::InFlow,
+                index: i as usize,
+                width: 8.0,
+                height: 8.0,
+                baseline: None,
+                vertical_align: VerticalAlign::BASELINE,
+                keep_with_prev: false,
+                keep_with_next: false,
+                transparent_break: false,
+            });
+        }
+        s.cuts.extend(0..300usize);
+        s.dirty |= DIRTY_ARENA | DIRTY_CUTS;
+        s.clear_for_reuse();
+        assert_eq!(s.dirty, 0);
+        assert!(s.arena.props.is_empty() && s.arena.props.capacity() <= 256);
+        assert!(s.compose.cuts.is_empty() && s.compose.cuts.capacity() <= 256);
+        assert!(s.engine_boxes.is_empty() && s.engine_boxes.capacity() <= 256);
+        assert!(s.cuts.is_empty() && s.cuts.capacity() <= 256);
     }
 }
