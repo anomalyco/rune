@@ -11,12 +11,14 @@ use rune_win32::Win32::UI::Accessibility::*;
 
 use crate::long_text::long_text;
 use crate::{
-    Action, AriaCurrent, FilterResult, HasPopup, Live, NodeRef, Orientation, Role, SortDirection,
-    Toggled, common_filter as filter,
+    Action, AriaCurrent, FilterResult, HasPopup, Live, NodeId, NodeRef, Orientation, Role,
+    SortDirection, Toggled, common_filter as filter,
 };
 
 use super::com::IRawElementProviderSimple;
 use super::context::Context;
+use super::document::{VisibleClip, visible_clip_rect};
+use super::node::PlatformNodeHandle;
 use super::util::{AriaProperties, LocaleName, QueuedEvent, StrWrapper, Variant, WideString};
 
 pub(crate) struct NodeWrapper<'a> {
@@ -28,9 +30,8 @@ impl NodeWrapper<'_> {
     pub(crate) fn control_type(&self) -> UIA_CONTROLTYPE_ID {
         match self.node.role() {
             Role::Unknown | Role::TextRun => UIA_CustomControlTypeId,
-            Role::Cell | Role::GridCell | Role::Row | Role::RowHeader | Role::ColumnHeader => {
-                UIA_DataItemControlTypeId
-            }
+            Role::Cell | Role::GridCell | Role::Row => UIA_DataItemControlTypeId,
+            Role::RowHeader | Role::ColumnHeader => UIA_HeaderItemControlTypeId,
             Role::Label | Role::Alert | Role::Code | Role::Heading => UIA_TextControlTypeId,
             Role::Image | Role::Canvas | Role::SvgRoot => UIA_ImageControlTypeId,
             Role::Link => UIA_HyperlinkControlTypeId,
@@ -485,6 +486,10 @@ impl NodeWrapper<'_> {
         self.node.is_modal()
     }
 
+    pub(crate) fn is_offscreen(&self) -> bool {
+        matches!(visible_clip_rect(self.node), VisibleClip::Hidden)
+    }
+
     pub(crate) fn enqueue_property_changes(
         &mut self,
         queue: &mut Vec<QueuedEvent>,
@@ -513,6 +518,13 @@ impl NodeWrapper<'_> {
             });
         }
     }
+}
+
+/// Returns the first included `labelled_by` target node ID for `UIA_LabeledByPropertyId`.
+pub(crate) fn labeled_by_id(node: &NodeRef<'_>) -> Option<NodeId> {
+    node.labelled_by()
+        .find(|label| filter(label) == FilterResult::Include)
+        .map(|label| label.id())
 }
 
 pub(crate) fn long_value_unchanged(new: &NodeRef<'_>, old: &NodeRef<'_>) -> bool {
@@ -611,6 +623,22 @@ macro_rules! properties {
                         controls.into(),
                     );
                 }
+
+                let old_labeled_by = labeled_by_id(old.node);
+                let new_labeled_by = labeled_by_id(self.node);
+                if old_labeled_by != new_labeled_by {
+                    let new_value = new_labeled_by
+                        .and_then(|id| context.get_or_create_platform_node(id).ok())
+                        .map(PlatformNodeHandle::into_unknown)
+                        .into();
+                    enqueue_property_change(
+                        queue,
+                        element,
+                        UIA_LabeledByPropertyId,
+                        Variant::empty(),
+                        new_value,
+                    );
+                }
             }
         }
     };
@@ -628,6 +656,7 @@ properties! {
     (UIA_IsControlElementPropertyId, is_content_element),
     (UIA_IsEnabledPropertyId, is_enabled),
     (UIA_IsKeyboardFocusablePropertyId, is_focusable),
+    (UIA_IsOffscreenPropertyId, is_offscreen),
     (UIA_HasKeyboardFocusPropertyId, is_focused),
     (UIA_LiveSettingPropertyId, live_setting),
     (UIA_AutomationIdPropertyId, automation_id),

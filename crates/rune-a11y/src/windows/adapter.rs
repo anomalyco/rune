@@ -13,10 +13,10 @@ use rune_win32::Win32::{
     System::Variant::VARIANT,
     UI::{
         Accessibility::{
-            AutomationIdentifierType_Property, ControlType_Property_GUID, UIA_EVENT_ID,
-            UIA_PROPERTY_ID, UiaClientsAreListening, UiaDisconnectProvider, UiaLookupId,
-            UiaRaiseAutomationEvent, UiaRaiseAutomationPropertyChangedEvent,
-            UiaReturnRawElementProvider, UiaRootObjectId,
+            AutomationIdentifierType_Property, ControlType_Property_GUID, StructureChangeType,
+            UIA_EVENT_ID, UIA_PROPERTY_ID, UiaClientsAreListening, UiaDisconnectProvider,
+            UiaLookupId, UiaRaiseAutomationEvent, UiaRaiseAutomationPropertyChangedEvent,
+            UiaRaiseStructureChangedEvent, UiaReturnRawElementProvider, UiaRootObjectId,
         },
         WindowsAndMessaging::{IsWindow, OBJID_CLIENT},
     },
@@ -37,7 +37,7 @@ use super::context::{
     ActionBatchHandler, ActionHandlerNoMut, ActionHandlerWrapper, Context, PartialScrollOffset,
     ScrollOffsetHandler, WindowHandle,
 };
-use super::node::PlatformNodeHandle;
+use super::node::{PlatformNodeHandle, RUNTIME_ID_SIZE};
 use super::util::QueuedEvent;
 
 /// Shortened idle-deactivation grace for bare root-only `WM_GETOBJECT` probes (Windows Shell,
@@ -615,6 +615,17 @@ impl QueuedEvents {
                 })
             },
             resolve_uia_raise_notification_event(),
+            |element, change_type, mut runtime_id| {
+                let (id_ptr, id_len) = match &mut runtime_id {
+                    Some(ids) => (ids.as_mut_ptr(), ids.len() as i32),
+                    None => (ptr::null_mut(), 0),
+                };
+                // SAFETY: `element` is a live `IRawElementProviderSimple`; `id_ptr` is null with
+                // `id_len == 0` or points to `id_len` valid `i32`s for this synchronous FFI call.
+                HResult(unsafe {
+                    UiaRaiseStructureChangedEvent(element.as_raw(), change_type, id_ptr, id_len)
+                })
+            },
         );
     }
 
@@ -628,6 +639,11 @@ impl QueuedEvents {
             VARIANT,
         ) -> HResult,
         raise_notification: Option<UiaRaiseNotificationEventFn>,
+        mut raise_structure_changed: impl FnMut(
+            &ComPtr<IRawElementProviderSimple>,
+            StructureChangeType,
+            Option<[i32; RUNTIME_ID_SIZE]>,
+        ) -> HResult,
     ) {
         for event in self.0 {
             match event {
@@ -664,6 +680,13 @@ impl QueuedEvents {
                         |el, event_id| raise_event(el, event_id).ok(),
                     )
                     .ok();
+                }
+                QueuedEvent::StructureChanged {
+                    element,
+                    change_type,
+                    runtime_id,
+                } => {
+                    raise_structure_changed(&element, change_type, runtime_id).ok();
                 }
             }
         }

@@ -22,9 +22,10 @@ use rune_win32::Win32::{
     },
     UI::{
         Accessibility::{
-            NotificationKind, NotificationProcessing, UIA_E_ELEMENTNOTAVAILABLE,
-            UIA_E_ELEMENTNOTENABLED, UIA_E_INVALIDOPERATION, UIA_E_NOTSUPPORTED, UIA_EVENT_ID,
-            UIA_PROPERTY_ID, UiaGetReservedMixedAttributeValue, UiaGetReservedNotSupportedValue,
+            NotificationKind, NotificationProcessing, StructureChangeType,
+            UIA_E_ELEMENTNOTAVAILABLE, UIA_E_ELEMENTNOTENABLED, UIA_E_INVALIDOPERATION,
+            UIA_E_NOTSUPPORTED, UIA_EVENT_ID, UIA_PROPERTY_ID, UiaGetReservedMixedAttributeValue,
+            UiaGetReservedNotSupportedValue,
         },
         WindowsAndMessaging::{DefWindowProcW, WM_GETTEXT, WM_GETTEXTLENGTH},
     },
@@ -35,6 +36,7 @@ use crate::{A11yTree, Point};
 
 use super::com::IRawElementProviderSimple;
 use super::context::WindowHandle;
+use super::node::RUNTIME_ID_SIZE;
 
 thread_local! {
     static STRING_SCRATCH: RefCell<Vec<Vec<u16>>> = const { RefCell::new(Vec::new()) };
@@ -400,6 +402,12 @@ pub(crate) enum QueuedEvent {
         processing: NotificationProcessing,
         display_string: BStr,
         activity_id: BStr,
+    },
+    StructureChanged {
+        element: ComPtr<IRawElementProviderSimple>,
+        change_type: StructureChangeType,
+        /// Child runtime ID for `ChildAdded` / `ChildRemoved`; `None` for `ChildrenInvalidated`.
+        runtime_id: Option<[i32; RUNTIME_ID_SIZE]>,
     },
 }
 

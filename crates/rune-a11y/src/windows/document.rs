@@ -212,13 +212,13 @@ fn enclosing_element_id(range: &TextRange<'_>) -> NodeId {
         .unwrap_or(root_id)
 }
 
-enum VisibleClip {
+pub(super) enum VisibleClip {
     Hidden,
     Unbounded,
     Rect(Rect),
 }
 
-fn visible_clip_rect(node: &NodeRef<'_>) -> VisibleClip {
+pub(super) fn visible_clip_rect(node: &NodeRef<'_>) -> VisibleClip {
     if node.is_hidden() {
         return VisibleClip::Hidden;
     }

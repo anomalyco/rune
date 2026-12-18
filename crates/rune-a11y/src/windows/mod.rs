@@ -29,6 +29,8 @@ mod adapter_tests;
 #[cfg(test)]
 mod scroll_tests;
 #[cfg(test)]
+mod structure_tests;
+#[cfg(test)]
 mod table_tests;
 #[cfg(test)]
 mod document_tests;

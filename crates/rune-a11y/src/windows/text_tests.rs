@@ -848,13 +848,19 @@ fn queued_events_raise_survives_error_hresults_and_flushes_remaining_batch() {
         |_, id| { events.push(id); if events.len() == 1 { RPC_E_DISCONNECTED } else { HResult::S_OK } },
         |_, id, _, _| { props.push(id); if props.len() == 1 { HResult::E_FAIL } else { HResult::S_OK } },
         Some(mock_fail),
+        |_, _, _| HResult::S_OK,
     );
     assert_eq!(events, vec![UIA_AutomationFocusChangedEventId, UIA_LiveRegionChangedEventId]);
     assert_eq!(props, vec![UIA_NamePropertyId, UIA_IsEnabledPropertyId]);
     assert_eq!(FAIL_CALLS.load(Ordering::SeqCst), 1);
 
     QueuedEvents::from_events(vec![notif("fb"), simple(UIA_AutomationFocusChangedEventId)])
-        .raise_with(|_, id| { fb.push(id); HResult::E_FAIL }, |_, _, _, _| HResult::S_OK, Some(mock_unimpl));
+        .raise_with(
+            |_, id| { fb.push(id); HResult::E_FAIL },
+            |_, _, _, _| HResult::S_OK,
+            Some(mock_unimpl),
+            |_, _, _| HResult::S_OK,
+        );
     assert_eq!(UNIMPL_CALLS.load(Ordering::SeqCst), 1);
     assert_eq!(fb, vec![UIA_LiveRegionChangedEventId, UIA_AutomationFocusChangedEventId]);
 }
