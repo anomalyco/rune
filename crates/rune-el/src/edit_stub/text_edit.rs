@@ -499,6 +499,16 @@ impl TextEdit {
     pub fn certified_text_hash(&self) -> Option<u64> { None }
     #[doc(hidden)]
     pub fn clear_certified_text_hash(&mut self) {}
+    #[doc(hidden)]
+    pub fn begin_edit_burst(&mut self) -> Option<std::num::NonZeroU64> { None }
+    #[doc(hidden)]
+    pub fn finish_edit_burst(&mut self, _token: std::num::NonZeroU64) {}
+
+    #[doc(hidden)]
+    pub fn cancel_edit_burst(_token: std::num::NonZeroU64) {}
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    pub fn take_splice_fingerprint_pairs() -> usize { 0 }
     fn masked_display(&self) -> String {
         match self.masking() {
             Masking::Hidden { multiline: false } => {

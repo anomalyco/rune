@@ -313,6 +313,19 @@ impl RuntimeCore {
         repeat: bool,
     ) {
         let composing = self.composing(app);
+        self.note_key_down_with_composing(composing, physical, logical, repeat);
+    }
+
+    /// Like [`Self::note_key_down`], reusing a caller-supplied composition state so an exclusive
+    /// text-edit burst does not re-invoke the focused field's `on_edit` accessor.
+    #[doc(hidden)]
+    pub fn note_key_down_with_composing(
+        &mut self,
+        composing: bool,
+        physical: Option<PhysicalKeyCode>,
+        logical: Option<&crate::Key>,
+        repeat: bool,
+    ) {
         let ime_consumed = composing && logical.is_none_or(is_ime_key);
         let focused = (!ime_consumed && !repeat && logical.is_some())
             .then(|| self.kbd.focus.path().and_then(|p| self.live_index(p)))

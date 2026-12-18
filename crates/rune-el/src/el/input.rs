@@ -268,7 +268,12 @@ impl El {
         /// [`El::disabled`], [`El::inert`], length budget), and key interceptors across queued
         /// events in the same frame. When `true`, consecutive plain text keys and non-empty
         /// `Ime::Commit` events coalesce their mid-queue pre-route rebuilds into a single frame
-        /// commit while keeping per-event ordering and `content_revision` increments. Off by
+        /// commit while keeping per-event ordering and `content_revision` increments. When two or
+        /// more consecutive plain text keys or `Ime::Commit` events arrive without `on_change` or
+        /// `on_selection_change`, the runtime may invoke [`El::on_edit`] once and hold its
+        /// `&mut TextEdit` borrow exclusively across the contiguous burst so it can publish one
+        /// verified combined edit range; `on_edit` must therefore be a side-effect-free field
+        /// accessor and must not expect to observe intermediate per-event revisions. Off by
         /// default (`false`) so views that derive `read_only`, `disabled`, or the binding
         /// directly from `TextEdit::text` without a callback still rebuild between queued events.
         [input(i)] coalesce_edits(on: bool) => i.coalesce_edits = on;

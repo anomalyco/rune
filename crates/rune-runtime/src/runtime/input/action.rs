@@ -1,5 +1,10 @@
 //! The actions input and layout queue for the next frame's handlers, and how a frame runs them.
 use super::*;
+#[cfg(feature = "text-edit")]
+mod burst;
+#[cfg(all(feature = "text-edit", any(test, feature = "test-helpers")))]
+#[doc(hidden)]
+pub use burst::run_with_burst_guard_for_test;
 #[doc(hidden)] pub mod dispatch;
 #[doc(hidden)] pub mod host_callbacks;
 #[doc(hidden)] pub mod queue;

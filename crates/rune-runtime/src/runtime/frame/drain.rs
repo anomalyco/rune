@@ -508,8 +508,52 @@ impl RuntimeCore {
                     );
                 }
                 let had_non_deferred_ran = *ran && deferred_text_edit.is_none();
+                #[cfg_attr(not(feature = "text-edit"), allow(unused_mut))]
+                let mut input = input;
+                let mut text_kind = text_kind;
                 self.kbd.space_arm_suppressed = space_suppressed;
-                let res = self.run_action(app, action, press_activation, mods_snapshot, tx);
+                let burst_res = {
+                    #[cfg(feature = "text-edit")]
+                    {
+                        if !had_non_deferred_ran
+                            && deferred_text_edit.is_none()
+                            && !*drag_cancelled
+                            && a11y_fence.is_none()
+                            && press_activation.is_none()
+                            && !self.commit.dirty
+                            && !self.scroll_tell_pending()
+                            && !self.commit.is_settling()
+                            && tx.reveals_asked().is_empty()
+                            && tx.cold().is_none_or(|c| c.select.is_none())
+                        {
+                            self.try_run_exclusive_text_edit_burst(
+                                app,
+                                action,
+                                at,
+                                input,
+                                space_suppressed,
+                                mods_snapshot,
+                                ext.hyper() || ext.xkb_meta(),
+                                &mut pending_actions,
+                                tx,
+                                &mut input,
+                            )
+                        } else {
+                            Err(action)
+                        }
+                    }
+                    #[cfg(not(feature = "text-edit"))]
+                    {
+                        Err(action)
+                    }
+                };
+                let res = match burst_res {
+                    Ok((res, last_kind)) => {
+                        text_kind = last_kind;
+                        res
+                    }
+                    Err(action) => self.run_action(app, action, press_activation, mods_snapshot, tx),
+                };
                 self.kbd.space_arm_suppressed = false;
                 #[cfg(debug_assertions)]
                 let non_live = res.ran && checks == self.frame.live_checks();
