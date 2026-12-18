@@ -1,5 +1,5 @@
-//! Pipeline compilation and offscreen layer-target allocation records carried through
-//! [`super::stage::FrameObservation`].
+//! Pipeline compilation, offscreen layer-target allocation, and acquire/present-worker timing
+//! records carried through [`super::stage::FrameObservation`].
 //!
 //! Zero GPU or windowing dependencies: pure data structures and bounded, session-tagged
 //! cross-thread handoff shared between `rune`, `rune-render`, and `rune-perf-monitor` across
@@ -11,15 +11,21 @@ use std::time::Duration;
 
 use rune_core::time::Instant;
 
-use crate::timing::stage::{WeakGate, any_gate_enabled};
+use crate::timing::stage::{FrameObservation, WeakGate, any_gate_enabled};
 
 /// Hard upper bound on queued off-UI-thread pipeline builds waiting to be drained by their
 /// originating observed UI window. Prevents unbounded heap growth if a `FrameGate` stays enabled
 /// while no UI window draws.
 const MAX_PENDING_BACKGROUND_BUILDS: usize = 256;
 
+// Lock order: `PENDING_BACKGROUND_*` before `OBSERVERS`. Never hold both queue mutexes at once;
+// `OBSERVERS` is strictly a leaf lock. `clear_queued` and `retain_other_observer` always lock the
+// queue unconditionally so they serialize with `push_queued`'s in-lock session validation.
 static PENDING_BACKGROUND_COUNT: AtomicUsize = AtomicUsize::new(0);
 static PENDING_BACKGROUND_BUILDS: Mutex<Vec<(ObserverSession, PipelineBuildEvent)>> =
+    Mutex::new(Vec::new());
+static PENDING_BACKGROUND_PRESENT_COUNT: AtomicUsize = AtomicUsize::new(0);
+static PENDING_BACKGROUND_PRESENT_WORKERS: Mutex<Vec<(ObserverSession, PresentWorkerTiming)>> =
     Mutex::new(Vec::new());
 static OBSERVERS: Mutex<Vec<(u64, WeakGate)>> = Mutex::new(Vec::new());
 
@@ -78,6 +84,63 @@ pub struct LayerTargetAllocEvent {
     pub seq: Option<u64>,
 }
 
+/// One contiguous monotonic wall-clock span anchored by its completion instant, matching
+/// [`PipelineBuildEvent::completed_at`] and [`PipelineBuildEvent::duration`].
+///
+/// Storing the completion instant alongside duration lets consumers place concurrent spans on
+/// separate timeline tracks without treating overlapping work as additive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ObservationSpan {
+    /// Monotonic instant captured when the measured wait or work finished.
+    pub completed_at: Instant,
+    /// Wall-clock duration of the measured wait or work.
+    pub duration: Duration,
+}
+
+/// UI-thread breakdown of one surface-acquisition wait, separating time spent waiting on a prior
+/// off-thread `PresentWorker` job from time spent waiting on swapchain image acquisition.
+///
+/// Both sub-spans fall within the frame's `Acquire` work (or a pre-acquire reblend drain when
+/// `image_wait` is `None`), so consumers must not add them on top of
+/// [`super::stage::FrameStage::Acquire`]. Unmeasured or unexecuted waits stay `None`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FrameAcquireTiming {
+    /// Per-window frame sequence number matching [`super::encoded::FrameEncoded::seq`] of the
+    /// waiting frame.
+    pub seq: u64,
+    /// Sequence number of the prior off-thread frame waited on when `prev_worker_wait` is `Some`
+    /// and that job originated from the same active observer session (same window and gate epoch).
+    /// `None` when no prior worker job was waited on, when the prior job was unobserved, or when
+    /// it belonged to a different page or session sharing the swapchain.
+    pub waited_on_seq: Option<u64>,
+    /// Time spent blocking on the previous off-thread `PresentWorker` job before acquiring, or
+    /// `None` when no off-thread job was in flight.
+    pub prev_worker_wait: Option<ObservationSpan>,
+    /// Time spent acquiring a swapchain image (including any single outdated-surface reconfigure
+    /// retry), or `None` when acquisition did not run (for example when the GPU was lost, the
+    /// surface was missing or occluded, or only a pre-acquire reblend drained the worker).
+    pub image_wait: Option<ObservationSpan>,
+}
+
+/// Asynchronously completed off-thread `PresentWorker` submit and present-call timings, tagged
+/// with the originating frame's sequence number and scoped to its active [`ObserverSession`].
+///
+/// Because this work runs off the UI thread and may overlap the next frame's UI work or
+/// [`FrameAcquireTiming::prev_worker_wait`], consumers should render these spans on a separate
+/// track rather than summing them into UI-thread stage totals. Unmeasured phases stay `None`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PresentWorkerTiming {
+    /// Per-window frame sequence number matching [`super::encoded::FrameEncoded::seq`] of the
+    /// frame that was submitted and presented on the worker thread.
+    pub seq: u64,
+    /// Worker-thread time spent finishing the command encoder and submitting it to the queue
+    /// (`encoder.finish()` + `queue.submit()`), or `None` when unmeasured.
+    pub submit: Option<ObservationSpan>,
+    /// Worker-thread time spent inside the present call (`queue.present()`), or `None` when
+    /// unmeasured. Measures the CPU present call rather than display scanout time.
+    pub present: Option<ObservationSpan>,
+}
+
 pub(super) fn register_observer(observer_id: u64, gate: WeakGate) {
     let mut observers = OBSERVERS.lock().unwrap_or_else(|e| e.into_inner());
     observers.retain(|(id, g)| *id != observer_id && g.is_alive());
@@ -89,13 +152,16 @@ pub(super) fn unregister_observer(observer_id: u64) {
         let mut observers = OBSERVERS.lock().unwrap_or_else(|e| e.into_inner());
         observers.retain(|(id, g)| *id != observer_id && g.is_alive());
     }
-    if has_pending_background_pipeline_builds() {
-        let mut queue = PENDING_BACKGROUND_BUILDS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        queue.retain(|(session, _)| session.observer_id != observer_id);
-        PENDING_BACKGROUND_COUNT.store(queue.len(), Ordering::Release);
-    }
+    retain_other_observer(
+        &PENDING_BACKGROUND_COUNT,
+        &PENDING_BACKGROUND_BUILDS,
+        observer_id,
+    );
+    retain_other_observer(
+        &PENDING_BACKGROUND_PRESENT_COUNT,
+        &PENDING_BACKGROUND_PRESENT_WORKERS,
+        observer_id,
+    );
 }
 
 fn snapshot_active_sessions() -> Vec<ObserverSession> {
@@ -157,11 +223,89 @@ pub fn is_observer_session_active(session: ObserverSession) -> bool {
     })
 }
 
+#[inline(always)]
+fn has_queued(count: &AtomicUsize) -> bool {
+    count.load(Ordering::Acquire) > 0
+}
+
+fn retain_other_observer<T>(
+    count: &AtomicUsize,
+    queue: &Mutex<Vec<(ObserverSession, T)>>,
+    observer_id: u64,
+) {
+    let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.is_empty() {
+        guard.retain(|(session, _)| session.observer_id != observer_id);
+        count.store(guard.len(), Ordering::Release);
+    }
+}
+
+fn push_queued<T>(
+    count: &AtomicUsize,
+    queue: &Mutex<Vec<(ObserverSession, T)>>,
+    session: ObserverSession,
+    event: T,
+) {
+    if !any_gate_enabled() {
+        return;
+    }
+    let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
+    if !is_observer_session_active(session) {
+        return;
+    }
+    if guard.len() >= MAX_PENDING_BACKGROUND_BUILDS {
+        guard.remove(0);
+    }
+    guard.push((session, event));
+    count.store(guard.len(), Ordering::Release);
+}
+
+fn drain_queued<T>(
+    count: &AtomicUsize,
+    queue: &Mutex<Vec<(ObserverSession, T)>>,
+    session: ObserverSession,
+    mut f: impl FnMut(T),
+) {
+    if !has_queued(count) {
+        return;
+    }
+    let drained = {
+        let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
+        let active = snapshot_active_sessions();
+        let target_active = active.contains(&session);
+        let mut kept = Vec::new();
+        let mut out = Vec::new();
+        for (ev_session, ev) in guard.drain(..) {
+            if ev_session == session {
+                if target_active {
+                    out.push(ev);
+                }
+            } else if active.contains(&ev_session) {
+                kept.push((ev_session, ev));
+            }
+        }
+        *guard = kept;
+        count.store(guard.len(), Ordering::Release);
+        out
+    };
+    for ev in drained {
+        f(ev);
+    }
+}
+
+fn clear_queued<T>(count: &AtomicUsize, queue: &Mutex<Vec<(ObserverSession, T)>>) {
+    let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.is_empty() || guard.capacity() > 0 {
+        *guard = Vec::new();
+        count.store(0, Ordering::Release);
+    }
+}
+
 /// Returns `true` when at least one off-UI-thread [`PipelineBuildEvent`] is queued for delivery.
 /// Costs a single acquire atomic load on the empty steady-state fast path.
 #[inline(always)]
 pub fn has_pending_background_pipeline_builds() -> bool {
-    PENDING_BACKGROUND_COUNT.load(Ordering::Acquire) > 0
+    has_queued(&PENDING_BACKGROUND_COUNT)
 }
 
 /// Queues a [`PipelineBuildEvent`] produced on a background thread (`EffectWarm`, element-shader
@@ -170,17 +314,12 @@ pub fn has_pending_background_pipeline_builds() -> bool {
 /// Drops the event immediately if `session` is no longer active (disabled, re-enabled on a newer
 /// epoch, or dropped). Bounded to [`MAX_PENDING_BACKGROUND_BUILDS`].
 pub fn push_background_pipeline_build(session: ObserverSession, event: PipelineBuildEvent) {
-    if !is_observer_session_active(session) {
-        return;
-    }
-    let mut queue = PENDING_BACKGROUND_BUILDS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if queue.len() >= MAX_PENDING_BACKGROUND_BUILDS {
-        queue.remove(0);
-    }
-    queue.push((session, event));
-    PENDING_BACKGROUND_COUNT.store(queue.len(), Ordering::Release);
+    push_queued(
+        &PENDING_BACKGROUND_COUNT,
+        &PENDING_BACKGROUND_BUILDS,
+        session,
+        event,
+    );
 }
 
 /// Drains all queued off-UI-thread [`PipelineBuildEvent`]s belonging to `session` in FIFO order,
@@ -190,47 +329,78 @@ pub fn push_background_pipeline_build(session: ObserverSession, event: PipelineB
 /// (disabled, re-enabled, or dropped) sessions are pruned automatically.
 pub fn drain_background_pipeline_builds_for(
     session: ObserverSession,
-    mut f: impl FnMut(PipelineBuildEvent),
+    f: impl FnMut(PipelineBuildEvent),
 ) {
-    if !has_pending_background_pipeline_builds() {
-        return;
-    }
-    let active = snapshot_active_sessions();
-    let target_active = active.contains(&session);
-    let drained = {
-        let mut queue = PENDING_BACKGROUND_BUILDS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut kept = Vec::new();
-        let mut out = Vec::new();
-        for (ev_session, ev) in queue.drain(..) {
-            if ev_session == session {
-                if target_active {
-                    out.push(ev);
-                }
-            } else if active.contains(&ev_session) {
-                kept.push((ev_session, ev));
-            }
-        }
-        *queue = kept;
-        PENDING_BACKGROUND_COUNT.store(queue.len(), Ordering::Release);
-        out
-    };
-    for ev in drained {
-        f(ev);
-    }
+    drain_queued(
+        &PENDING_BACKGROUND_COUNT,
+        &PENDING_BACKGROUND_BUILDS,
+        session,
+        f,
+    );
 }
 
 /// Drops any queued off-UI-thread [`PipelineBuildEvent`]s and releases their buffer. Called when
 /// the last enabled [`super::stage::FrameGate`] turns off so stale events never leak into a later
 /// recording session.
 pub fn clear_background_pipeline_builds() {
-    if !has_pending_background_pipeline_builds() {
-        return;
-    }
-    let mut queue = PENDING_BACKGROUND_BUILDS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    *queue = Vec::new();
-    PENDING_BACKGROUND_COUNT.store(0, Ordering::Release);
+    clear_queued(&PENDING_BACKGROUND_COUNT, &PENDING_BACKGROUND_BUILDS);
+}
+
+/// Returns `true` when at least one off-UI-thread [`PresentWorkerTiming`] is queued for delivery.
+/// Costs a single acquire atomic load on the empty steady-state fast path.
+#[inline(always)]
+pub fn has_pending_background_present_workers() -> bool {
+    has_queued(&PENDING_BACKGROUND_PRESENT_COUNT)
+}
+
+/// Queues a [`PresentWorkerTiming`] produced on an off-UI-thread `PresentWorker` for delivery to
+/// its originating [`ObserverSession`].
+///
+/// Drops the event immediately if `session` is no longer active (disabled, re-enabled on a newer
+/// epoch, or dropped). Bounded to [`MAX_PENDING_BACKGROUND_BUILDS`] independently of pipeline
+/// build events.
+pub fn push_background_present_worker(session: ObserverSession, event: PresentWorkerTiming) {
+    push_queued(
+        &PENDING_BACKGROUND_PRESENT_COUNT,
+        &PENDING_BACKGROUND_PRESENT_WORKERS,
+        session,
+        event,
+    );
+}
+
+/// Drains all queued off-UI-thread [`PresentWorkerTiming`]s belonging to `session` in FIFO order,
+/// invoking `f` outside all locks.
+pub fn drain_background_present_workers_for(
+    session: ObserverSession,
+    f: impl FnMut(PresentWorkerTiming),
+) {
+    drain_queued(
+        &PENDING_BACKGROUND_PRESENT_COUNT,
+        &PENDING_BACKGROUND_PRESENT_WORKERS,
+        session,
+        f,
+    );
+}
+
+/// Drops any queued off-UI-thread [`PresentWorkerTiming`]s and releases their buffer.
+pub fn clear_background_present_workers() {
+    clear_queued(
+        &PENDING_BACKGROUND_PRESENT_COUNT,
+        &PENDING_BACKGROUND_PRESENT_WORKERS,
+    );
+}
+
+#[inline(always)]
+pub(super) fn has_pending_background_events() -> bool {
+    has_pending_background_pipeline_builds() || has_pending_background_present_workers()
+}
+
+pub(super) fn drain_background_events_for(
+    observer_id: u64,
+    epoch: u64,
+    mut f: impl FnMut(FrameObservation<'_>),
+) {
+    let session = ObserverSession { observer_id, epoch };
+    drain_background_pipeline_builds_for(session, |ev| f(FrameObservation::PipelineBuilt(&ev)));
+    drain_background_present_workers_for(session, |ev| f(FrameObservation::PresentWorker(&ev)));
 }

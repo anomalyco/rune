@@ -6,13 +6,16 @@ use std::io::{self, Write};
 use crate::json_fmt::{write_f64, write_json_str, write_ns_as_us, write_u64};
 use crate::stages::stage_name_by_index;
 
-use super::build_events::{write_layer_target_alloc_json, write_pipeline_build_json};
+use super::build_events::{
+    write_layer_target_alloc_json, write_pipeline_build_json, write_present_wait_json,
+};
 use super::{ChromeTraceExport, TraceEvent, TraceEventKind};
 
 const PID: u64 = 1;
 const TID_UI: u64 = 1;
 const TID_GPU: u64 = 2;
 const TID_EFFECT_WARM: u64 = 3;
+const TID_PRESENT_WORKER: u64 = 4;
 
 const OUTCOME_NAMES: [&str; 3] = ["drawn", "unchanged", "skipped"];
 const SKIP_NAMES: [&str; 3] = ["timeout", "covered", "surface"];
@@ -42,9 +45,23 @@ pub(super) fn write_chrome_trace_json(
         write_meta_name(out, &mut first, "thread_name", TID_GPU, "GPU")?;
         write_meta_sort_index(out, &mut first, TID_GPU, 1)?;
     }
+    let has_present_worker_track = export
+        .events
+        .iter()
+        .any(|ev| matches!(ev.kind, TraceEventKind::PresentWait(pw) if pw.kind.is_worker_track()));
     if has_warm_track {
         write_meta_name(out, &mut first, "thread_name", TID_EFFECT_WARM, "EffectWarm")?;
         write_meta_sort_index(out, &mut first, TID_EFFECT_WARM, 2)?;
+    }
+    if has_present_worker_track {
+        write_meta_name(
+            out,
+            &mut first,
+            "thread_name",
+            TID_PRESENT_WORKER,
+            "PresentWorker",
+        )?;
+        write_meta_sort_index(out, &mut first, TID_PRESENT_WORKER, 3)?;
     }
 
     for ev in export.events.iter() {
@@ -250,6 +267,9 @@ fn write_event(out: &mut impl Write, ev: &TraceEvent) -> io::Result<()> {
         }
         TraceEventKind::LayerTargetAlloc(la) => {
             write_layer_target_alloc_json(out, ev.ts_ns, la, PID, TID_UI)
+        }
+        TraceEventKind::PresentWait(pw) => {
+            write_present_wait_json(out, ev.ts_ns, pw, PID, TID_UI, TID_PRESENT_WORKER)
         }
         TraceEventKind::Interrupted => {
             out.write_all(b"{\"name\":\"interrupted\",\"cat\":\"stage\",\"ph\":\"i\",\"s\":\"t\",\"pid\":")?;

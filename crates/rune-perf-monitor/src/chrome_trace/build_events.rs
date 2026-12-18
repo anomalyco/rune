@@ -4,7 +4,10 @@
 use std::io::{self, Write};
 
 use rune::time::Instant;
-use rune::{LayerTargetAllocEvent, PipelineBuildEvent};
+use rune::{
+    FrameAcquireTiming, LayerTargetAllocEvent, ObservationSpan, PipelineBuildEvent,
+    PresentWorkerTiming,
+};
 
 use crate::json_fmt::{write_json_str, write_ns_as_us, write_u64};
 
@@ -30,6 +33,31 @@ pub(crate) struct LayerTargetAllocTrace {
     pub(crate) bytes: u64,
     pub(crate) reused_pool: bool,
     pub(crate) seq: Option<u64>,
+}
+
+/// Discriminant for one acquire-wait or off-thread `PresentWorker` span stored in `TraceRing`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PresentWaitKind {
+    AcquireWorkerWait,
+    AcquireImageWait,
+    WorkerSubmit,
+    WorkerPresent,
+}
+
+impl PresentWaitKind {
+    #[inline]
+    pub(crate) const fn is_worker_track(self) -> bool {
+        matches!(self, Self::WorkerSubmit | Self::WorkerPresent)
+    }
+}
+
+/// Recorded acquire-wait or `PresentWorker` span stored inline inside `TraceRing` (`Copy`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PresentWaitTrace {
+    pub(crate) kind: PresentWaitKind,
+    pub(crate) seq: u64,
+    pub(crate) waited_on_seq: Option<u64>,
+    pub(crate) dur_ns: u64,
 }
 
 impl ChromeTraceRecorder {
@@ -87,6 +115,96 @@ impl ChromeTraceRecorder {
                 seq: ev.seq,
             }),
         );
+    }
+
+    /// Anchors `self.epoch` to `start` when unset, or shifts already-recorded timestamps forward
+    /// when a span started before the current epoch so consecutive spans never collapse onto `0`.
+    fn anchor_epoch(&mut self, start: Instant) {
+        let Some(prev) = self.epoch else {
+            self.epoch = Some(start);
+            return;
+        };
+        if start >= prev {
+            return;
+        }
+        let shift = prev
+            .saturating_duration_since(start)
+            .as_nanos()
+            .min(u64::MAX as u128) as u64;
+        if let Some(ring) = &mut self.ring {
+            for ev in &mut ring.items {
+                ev.ts_ns = ev.ts_ns.saturating_add(shift);
+            }
+        }
+        for open in &mut self.open[..self.open_len] {
+            open.start_ns = open.start_ns.saturating_add(shift);
+        }
+        for slot in self.recent_encoded.iter_mut().flatten() {
+            slot.1 = slot.1.saturating_add(shift);
+        }
+        self.last_ts_ns = self.last_ts_ns.saturating_add(shift);
+        self.epoch = Some(start);
+    }
+
+    fn record_present_span(
+        &mut self,
+        kind: PresentWaitKind,
+        seq: u64,
+        waited_on_seq: Option<u64>,
+        span: ObservationSpan,
+    ) {
+        let dur_ns = span.duration.as_nanos().min(u64::MAX as u128) as u64;
+        let start_ns = match span.completed_at.checked_sub(span.duration) {
+            Some(start) => {
+                self.anchor_epoch(start);
+                let s = self.rel_ns(start);
+                let _ = self.rel_ns(span.completed_at);
+                s
+            }
+            None => self.rel_ns(span.completed_at).saturating_sub(dur_ns),
+        };
+        self.push_event(
+            start_ns,
+            TraceEventKind::PresentWait(PresentWaitTrace {
+                kind,
+                seq,
+                waited_on_seq,
+                dur_ns,
+            }),
+        );
+    }
+
+    /// Records UI-thread acquire wait sub-spans (`prev_worker_wait` and `image_wait`) anchored to
+    /// their captured completion instants; missing (`None`) spans are omitted.
+    pub(super) fn record_frame_acquire(&mut self, ev: &FrameAcquireTiming) {
+        if !self.recording {
+            return;
+        }
+        if let Some(span) = ev.prev_worker_wait {
+            self.record_present_span(
+                PresentWaitKind::AcquireWorkerWait,
+                ev.seq,
+                ev.waited_on_seq,
+                span,
+            );
+        }
+        if let Some(span) = ev.image_wait {
+            self.record_present_span(PresentWaitKind::AcquireImageWait, ev.seq, None, span);
+        }
+    }
+
+    /// Records off-thread `PresentWorker` submit and present-call spans anchored to their captured
+    /// completion instants on the dedicated `"PresentWorker"` track; missing spans are omitted.
+    pub(super) fn record_present_worker(&mut self, ev: &PresentWorkerTiming) {
+        if !self.recording {
+            return;
+        }
+        if let Some(span) = ev.submit {
+            self.record_present_span(PresentWaitKind::WorkerSubmit, ev.seq, None, span);
+        }
+        if let Some(span) = ev.present {
+            self.record_present_span(PresentWaitKind::WorkerPresent, ev.seq, None, span);
+        }
     }
 }
 
@@ -159,6 +277,43 @@ pub(super) fn write_layer_target_alloc_json(
     if let Some(seq) = ev.seq {
         out.write_all(b",\"seq\":")?;
         write_u64(out, seq)?;
+    }
+    out.write_all(b"}}")
+}
+
+/// Serializes one `PresentWaitTrace` as a Chrome Trace complete duration span (`ph: "X"`) on the
+/// UI track (`cat: "frame.acquire"`) or `"PresentWorker"` track (`cat: "gpu.present"`).
+pub(super) fn write_present_wait_json(
+    out: &mut impl Write,
+    ts_ns: u64,
+    ev: PresentWaitTrace,
+    pid: u64,
+    tid_ui: u64,
+    tid_worker: u64,
+) -> io::Result<()> {
+    let (name, cat, tid) = match ev.kind {
+        PresentWaitKind::AcquireWorkerWait => ("acquire_worker_wait", "frame.acquire", tid_ui),
+        PresentWaitKind::AcquireImageWait => ("acquire_image_wait", "frame.acquire", tid_ui),
+        PresentWaitKind::WorkerSubmit => ("present_worker_submit", "gpu.present", tid_worker),
+        PresentWaitKind::WorkerPresent => ("present_worker_present", "gpu.present", tid_worker),
+    };
+    out.write_all(b"{\"name\":")?;
+    write_json_str(out, name)?;
+    out.write_all(b",\"cat\":")?;
+    write_json_str(out, cat)?;
+    out.write_all(b",\"ph\":\"X\",\"pid\":")?;
+    write_u64(out, pid)?;
+    out.write_all(b",\"tid\":")?;
+    write_u64(out, tid)?;
+    out.write_all(b",\"ts\":")?;
+    write_ns_as_us(out, ts_ns)?;
+    out.write_all(b",\"dur\":")?;
+    write_ns_as_us(out, ev.dur_ns)?;
+    out.write_all(b",\"args\":{\"seq\":")?;
+    write_u64(out, ev.seq)?;
+    if let Some(waited_on) = ev.waited_on_seq {
+        out.write_all(b",\"waited_on_seq\":")?;
+        write_u64(out, waited_on)?;
     }
     out.write_all(b"}}")
 }

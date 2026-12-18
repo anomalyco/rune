@@ -296,3 +296,27 @@ fn the_state_holds_the_sender_only_while_jobs_go_to_the_thread() {
         "a panicked worker runs jobs inline for good"
     );
 }
+
+#[test]
+fn is_busy_and_is_inline_track_offloaded_and_panicked_states() {
+    let mut worker = PresentWorker::spawn().expect("a thread");
+    assert!(!worker.is_busy());
+    assert!(!worker.is_inline());
+
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    worker.run(move || {
+        rx.recv().unwrap();
+    });
+    assert!(worker.is_busy());
+    assert!(!worker.is_inline());
+    tx.send(()).unwrap();
+    worker.wait();
+    assert!(!worker.is_busy());
+    assert!(!worker.is_inline());
+
+    worker.run(|| panic!("boom"));
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker.wait()));
+    assert!(caught.is_err());
+    assert!(!worker.is_busy());
+    assert!(worker.is_inline());
+}

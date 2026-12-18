@@ -51,6 +51,20 @@ impl PresentWorker {
         self.inner.run(job);
     }
 
+    /// Returns `true` while an off-thread job is in flight and has not yet been awaited.
+    #[inline]
+    #[doc(hidden)]
+    pub fn is_busy(&self) -> bool {
+        self.inner.is_busy()
+    }
+
+    /// Returns `true` when the worker has fallen back to running jobs inline on the caller's thread.
+    #[inline]
+    #[doc(hidden)]
+    pub fn is_inline(&self) -> bool {
+        self.inner.is_inline()
+    }
+
     /// Blocks until the job in flight, if any, has finished.
     #[inline]
     #[doc(hidden)] pub fn wait(&mut self) {

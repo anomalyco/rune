@@ -4,9 +4,11 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use crate::timing::build::{
-    LayerTargetAllocEvent, ObserverSession, PipelineBuildEvent, active_observer_session,
-    clear_background_pipeline_builds, has_pending_background_pipeline_builds,
-    is_observer_session_active, push_background_pipeline_build,
+    FrameAcquireTiming, LayerTargetAllocEvent, ObservationSpan, ObserverSession,
+    PipelineBuildEvent, PresentWorkerTiming, active_observer_session,
+    clear_background_pipeline_builds, clear_background_present_workers,
+    has_pending_background_pipeline_builds, has_pending_background_present_workers,
+    is_observer_session_active, push_background_pipeline_build, push_background_present_worker,
 };
 use crate::timing::encoded::FrameReports;
 use crate::timing::stage::{
@@ -400,4 +402,178 @@ fn disable_and_reenable_drops_stale_warm_builds_without_leaking_into_new_epoch()
     }
     assert_eq!(*pipes.borrow(), vec!["fresh_new_epoch"]);
     assert!(!has_pending_background_pipeline_builds());
+}
+
+#[test]
+fn present_worker_events_isolate_sessions_prune_stale_epochs_and_deliver_acquire() {
+    let _guard = GATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    clear_background_present_workers();
+
+    let gate_a = FrameGate::new(true);
+    let gate_b = FrameGate::new(true);
+    let seen_a_worker = Rc::new(RefCell::new(Vec::<PresentWorkerTiming>::new()));
+    let seen_a_acq = Rc::new(RefCell::new(Vec::<FrameAcquireTiming>::new()));
+    let seen_b_worker = Rc::new(RefCell::new(Vec::<PresentWorkerTiming>::new()));
+
+    let (aw, aa, bw) = (
+        Rc::clone(&seen_a_worker),
+        Rc::clone(&seen_a_acq),
+        Rc::clone(&seen_b_worker),
+    );
+    let obs_a = HostObservability::new(
+        WindowObservability {
+            on_frame_observation: Some(ObservationRegistration {
+                gate: gate_a.clone(),
+                hook: Box::new(move |ev| match ev {
+                    FrameObservation::PresentWorker(w) => aw.borrow_mut().push(*w),
+                    FrameObservation::Acquire(a) => aa.borrow_mut().push(*a),
+                    _ => {}
+                }),
+            }),
+            ..Default::default()
+        },
+        Some("page-a"),
+    );
+    let obs_b = HostObservability::new(
+        WindowObservability {
+            on_frame_observation: Some(ObservationRegistration {
+                gate: gate_b.clone(),
+                hook: Box::new(move |ev| {
+                    if let FrameObservation::PresentWorker(w) = ev {
+                        bw.borrow_mut().push(*w);
+                    }
+                }),
+            }),
+            ..Default::default()
+        },
+        Some("page-b"),
+    );
+    let mut reports_a =
+        FrameReports::with_observability(None, true, obs_a.observation_slot(), Some("page-a"));
+    let mut reports_b =
+        FrameReports::with_observability(None, true, obs_b.observation_slot(), Some("page-b"));
+
+    let now = rune_core::time::now();
+    let span = ObservationSpan {
+        completed_at: now,
+        duration: Duration::from_millis(2),
+    };
+    let session_a = {
+        let mut scope = obs_a.enter_frame(&mut reports_a);
+        let (session, seq) = reports_a.obs_session().expect("active session");
+        assert_eq!(seq, 0);
+        reports_a.deliver_frame_acquire(&FrameAcquireTiming {
+            seq,
+            waited_on_seq: None,
+            prev_worker_wait: None,
+            image_wait: Some(span),
+        });
+        scope.end();
+        reports_a.end_attempt(scope.saved_attempt());
+        session
+    };
+    assert_eq!(seen_a_acq.borrow().len(), 1);
+    assert_eq!(seen_a_acq.borrow()[0].seq, 0);
+    assert_eq!(seen_a_acq.borrow()[0].image_wait, Some(span));
+
+    // Queue page A's worker completion; page B's frame must NOT steal it.
+    let ev_a = PresentWorkerTiming {
+        seq: 0,
+        submit: Some(span),
+        present: Some(span),
+    };
+    push_background_present_worker(session_a, ev_a);
+    assert!(has_pending_background_present_workers());
+    {
+        let mut scope = obs_b.enter_frame(&mut reports_b);
+        scope.end();
+        reports_b.end_attempt(scope.saved_attempt());
+    }
+    assert!(seen_b_worker.borrow().is_empty());
+    assert!(has_pending_background_present_workers());
+
+    // Page A drains its own completion on its next frame.
+    {
+        let mut scope = obs_a.enter_frame(&mut reports_a);
+        scope.end();
+        reports_a.end_attempt(scope.saved_attempt());
+    }
+    assert_eq!(*seen_a_worker.borrow(), vec![ev_a]);
+    assert!(!has_pending_background_present_workers());
+
+    // Toggling page A's gate off and back on invalidates stale epoch completions.
+    let stale_ev = PresentWorkerTiming {
+        seq: 7,
+        submit: Some(span),
+        present: None,
+    };
+    push_background_present_worker(session_a, stale_ev);
+    gate_a.set_enabled(false);
+    gate_a.set_enabled(true);
+    push_background_present_worker(session_a, stale_ev);
+    {
+        let mut scope = obs_a.enter_frame(&mut reports_a);
+        scope.end();
+        reports_a.end_attempt(scope.saved_attempt());
+    }
+    assert_eq!(*seen_a_worker.borrow(), vec![ev_a]);
+    assert!(!has_pending_background_present_workers());
+
+    // Dropping an observer unregisters it and prunes queued PresentWorkerTiming entries.
+    let (session_b, _) = {
+        let mut scope = obs_b.enter_frame(&mut reports_b);
+        let pair = reports_b.obs_session().expect("page b session");
+        scope.end();
+        reports_b.end_attempt(scope.saved_attempt());
+        pair
+    };
+    push_background_present_worker(session_b, stale_ev);
+    assert!(has_pending_background_present_workers());
+    drop(obs_b);
+    drop(reports_b);
+    drop(obs_a);
+    drop(reports_a);
+    gate_a.set_enabled(false);
+    gate_b.set_enabled(false);
+    assert!(!has_pending_background_present_workers());
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        for _ in 0..32 {
+            let gate = FrameGate::new(true);
+            let obs = HostObservability::new(
+                WindowObservability {
+                    on_frame_observation: Some(ObservationRegistration {
+                        gate: gate.clone(),
+                        hook: Box::new(|_| {}),
+                    }),
+                    ..Default::default()
+                },
+                Some("race"),
+            );
+            let mut reports =
+                FrameReports::with_observability(None, true, obs.observation_slot(), Some("race"));
+            let session = {
+                let mut scope = obs.enter_frame(&mut reports);
+                let (s, _) = reports.obs_session().expect("session");
+                scope.end();
+                reports.end_attempt(scope.saved_attempt());
+                s
+            };
+            let ev = PresentWorkerTiming {
+                seq: 1,
+                submit: Some(span),
+                present: None,
+            };
+            std::thread::scope(|s| {
+                s.spawn(move || push_background_present_worker(session, ev));
+                gate.set_enabled(false);
+            });
+            if !any_gate_enabled() {
+                assert!(!has_pending_background_present_workers());
+            }
+            drop(obs);
+            assert!(!has_pending_background_present_workers());
+        }
+    }
 }

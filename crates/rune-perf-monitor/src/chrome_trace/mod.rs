@@ -77,6 +77,8 @@ pub(crate) enum TraceEventKind {
     PipelineBuild(build_events::PipelineBuildTrace),
     /// Offscreen layer-target allocation/reuse marker (`"ph":"i"`, UI track, `cat: "gpu.layer"`).
     LayerTargetAlloc(build_events::LayerTargetAllocTrace),
+    /// Acquire-wait sub-span (UI track) or off-thread `PresentWorker` span (`"PresentWorker"`).
+    PresentWait(build_events::PresentWaitTrace),
     /// Nested host interruption marker (`"ph":"i"`, `"s":"t"`, UI track, `cat: "stage"`).
     Interrupted,
 }
@@ -87,6 +89,7 @@ impl TraceEvent {
         let (phase_rank, dur_ns) = match self.kind {
             TraceEventKind::Stage { dur_ns, .. } => (0, dur_ns),
             TraceEventKind::PipelineBuild(pb) => (0, pb.dur_ns),
+            TraceEventKind::PresentWait(pw) => (0, pw.dur_ns),
             TraceEventKind::GpuFrame { gpu_us, .. } => (0, u64::from(gpu_us).saturating_mul(1_000)),
             TraceEventKind::Encoded { .. } | TraceEventKind::LayerTargetAlloc(_) | TraceEventKind::Interrupted => (1, 0),
         };
@@ -407,6 +410,8 @@ impl ChromeTraceRecorder {
             }
             FrameObservation::PipelineBuilt(ev) => self.record_pipeline_build(ev),
             FrameObservation::LayerTargetAllocated(ev) => self.record_layer_target_alloc(ev),
+            FrameObservation::Acquire(ev) => self.record_frame_acquire(ev),
+            FrameObservation::PresentWorker(ev) => self.record_present_worker(ev),
             FrameObservation::Interrupted => {
                 self.open_len = 0;
                 self.push_event(self.last_ts_ns, TraceEventKind::Interrupted);

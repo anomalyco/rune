@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 use crate::timing::build::{
-    LayerTargetAllocEvent, PipelineBuildEvent, clear_background_pipeline_builds,
+    FrameAcquireTiming, LayerTargetAllocEvent, PipelineBuildEvent, PresentWorkerTiming,
+    clear_background_pipeline_builds, clear_background_present_workers,
 };
 use crate::timing::encoded::{CompletedPresentTime, FrameEncoded, FramePacingCode};
 use crate::timing::fast_paths::FrameFastPaths;
@@ -30,6 +31,7 @@ static ACTIVE_GATES: AtomicUsize = AtomicUsize::new(0);
 fn dec_active_gates() {
     if ACTIVE_GATES.fetch_sub(1, Ordering::AcqRel) == 1 {
         clear_background_pipeline_builds();
+        clear_background_present_workers();
     }
 }
 
@@ -134,11 +136,12 @@ impl FrameGate {
                     return;
                 }
                 let next = (cur >> 1).wrapping_add(1) << 1;
-                match self
-                    .state
-                    .0
-                    .compare_exchange_weak(cur, next, Ordering::Acquire, Ordering::Relaxed)
-                {
+                match self.state.0.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                ) {
                     Ok(_) => {
                         dec_active_gates();
                         return;
@@ -192,6 +195,12 @@ pub enum FrameObservation<'a> {
     PipelineBuilt(&'a PipelineBuildEvent),
     /// An offscreen layer-target texture allocation or spare-pool reuse during layer preparation.
     LayerTargetAllocated(&'a LayerTargetAllocEvent),
+    /// UI-thread breakdown of one surface-acquisition wait, separating prior off-thread
+    /// `PresentWorker` wait from swapchain-image wait.
+    Acquire(&'a FrameAcquireTiming),
+    /// Asynchronously completed off-thread `PresentWorker` submit and present-call timings tagged
+    /// with the originating frame's `seq`.
+    PresentWorker(&'a PresentWorkerTiming),
     /// Another host entered a nested scope while this window's redraw scope was open,
     /// invalidating exclusive stage and UI-thread allocation attribution for the outer attempt.
     Interrupted,
