@@ -323,5 +323,5 @@ fn valid_due(now: f64, delay: f64) -> Option<f64> {
         return None;
     }
     let due = now + delay;
-    due.is_finite().then_some(due)
+(due.is_finite() && due > now).then_some(due)
 }

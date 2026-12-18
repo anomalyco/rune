@@ -528,6 +528,26 @@ fn time_disabled_digits_uses_partial_drafts_and_h12_bounds() {
         time_disabled_digits(&mid, HourCycle::H12, mid_lo, mid_hi),
         allow_digits(&[2])
     );
+    // Empty `11:00..=12:59` H12 field: typing `1` implicitly defaults `is_pm()` to `Some(false)`,
+    // yet period was NOT explicitly chosen, so both `1` (`11 AM`) and `2` (`12 PM`) stay enabled.
+    let noon_span_lo = TimeValue::hm(11, 0);
+    let noon_span_hi = TimeValue::hm(12, 59);
+    let mut span = TimeFieldState::empty();
+    span.phase = SegmentEditPhase::Focused { segment: TimeSegment::Hour };
+    assert_eq!(time_disabled_digits(&span, HourCycle::H12, noon_span_lo, noon_span_hi), allow_digits(&[1]));
+    span.apply_segment_number(TimeSegment::Hour, 1, HourCycle::H12);
+    span.phase = SegmentEditPhase::Typing { segment: TimeSegment::Hour, buffer: 1, digits: 1 };
+    assert_eq!(span.is_pm(), Some(false));
+    assert_eq!(time_disabled_digits(&span, HourCycle::H12, noon_span_lo, noon_span_hi), allow_digits(&[1, 2]));
+    span.set_period(false);
+    assert_eq!(time_disabled_digits(&span, HourCycle::H12, noon_span_lo, noon_span_hi), allow_digits(&[1]));
+    span.set_period(true);
+    assert_eq!(time_disabled_digits(&span, HourCycle::H12, noon_span_lo, noon_span_hi), allow_digits(&[2]));
+    span.clear_segment(TimeSegment::Period, true, HourCycle::H12);
+    assert_eq!(time_disabled_digits(&span, HourCycle::H12, noon_span_lo, noon_span_hi), allow_digits(&[1, 2]));
+    span.apply_segment_number(TimeSegment::Hour, 12, HourCycle::H12);
+    span.phase = SegmentEditPhase::Typing { segment: TimeSegment::Hour, buffer: 12, digits: 2 };
+    assert_eq!(time_disabled_digits(&span, HourCycle::H12, noon_span_lo, noon_span_hi), [true; 10]);
 }
 
 #[test]
@@ -649,4 +669,35 @@ fn hold_state_guards_non_finite_delays_and_timeout_now() {
         .collect();
     assert_eq!(out, vec![NumberPadEffect::Emit(PadKey::Clear)]);
     assert_eq!((st.phase(), st.due()), (NumberPadPhase::Cleared, None));
+    // Finite sub-ULP delays/intervals that round back to `now` (`1.0 + 1e-20 == 1.0`) must not
+    // schedule a deadline or emit a 32-backspace burst on the same timestamp.
+    let sub_ulp = 1e-20;
+    let mut sub_clear = NumberPadState::new();
+    let sub_clear_cfg = NumberPadHoldConfig { mode: BackspaceHold::Clear, clear_delay: sub_ulp, ..Default::default() };
+    assert!(sub_clear.step(NumberPadEvent::BackspaceDown { now: 1.0, config: sub_clear_cfg }).is_empty());
+    assert_eq!((sub_clear.phase(), sub_clear.due()), (NumberPadPhase::Idle, None));
+
+    let mut sub_rep_delay = NumberPadState::new();
+    let sub_rep_delay_cfg = NumberPadHoldConfig {
+        mode: BackspaceHold::Repeat,
+        repeat_delay: sub_ulp,
+        repeat_interval: sub_ulp,
+        ..Default::default()
+    };
+    assert!(sub_rep_delay.step(NumberPadEvent::BackspaceDown { now: 1.0, config: sub_rep_delay_cfg }).is_empty());
+    assert_eq!((sub_rep_delay.phase(), sub_rep_delay.due()), (NumberPadPhase::Idle, None));
+
+    let mut sub_rep = NumberPadState::new();
+    let sub_rep_cfg = NumberPadHoldConfig {
+        mode: BackspaceHold::Repeat,
+        repeat_delay: 0.5,
+        repeat_interval: sub_ulp,
+        ..Default::default()
+    };
+    let down_fx: Vec<_> = sub_rep.step(NumberPadEvent::BackspaceDown { now: 0.5, config: sub_rep_cfg }).into_iter().collect();
+    assert_eq!(down_fx.len(), 1);
+    let tick_fx: Vec<_> = sub_rep.step(NumberPadEvent::Tick { now: 1.0 }).into_iter().collect();
+    assert_eq!(tick_fx, vec![NumberPadEffect::Emit(PadKey::Backspace)]);
+    assert_eq!((sub_rep.phase(), sub_rep.due()), (NumberPadPhase::Cleared, None));
+    assert!(sub_rep.step(NumberPadEvent::Tick { now: 1.0 }).is_empty());
 }

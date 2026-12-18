@@ -40,7 +40,7 @@ pub fn time_disabled_digits(
     min: Option<TimeValue>,
     max: Option<TimeValue>,
 ) -> [bool; 10] {
-    let draft = TimeDraft { hour: state.hour(), minute: state.minute(), is_pm: state.is_pm() };
+    let draft = TimeDraft { hour: state.hour(), minute: state.minute(), is_pm: state.explicit_pm() };
     time_phase_disabled_digits(state.phase(), draft, cycle, min, max)
 }
 
@@ -61,7 +61,7 @@ pub fn date_time_disabled_digits(
     }
     let date_draft = DateDraft { year: state.year(), month: state.month() };
     let ts = state.time_state();
-    let time_draft = TimeDraft { hour: ts.hour(), minute: ts.minute(), is_pm: ts.is_pm() };
+    let time_draft = TimeDraft { hour: ts.hour(), minute: ts.minute(), is_pm: ts.explicit_pm() };
     match phase {
         SegmentEditPhase::Idle => [false; 10],
         SegmentEditPhase::Focused { segment: DateTimeSegment::Date(seg) }
@@ -246,18 +246,16 @@ fn h12_hour_disabled_mask(
     }
     let min_h = min.map_or(0, TimeValue::hour);
     let max_h = max.map_or(23, TimeValue::hour);
-    // `TimeFieldState::apply_segment_number` defaults an unset period to AM on the first digit,
-    // so mid-entry falls back to checking both periods when the active period has no valid hour
-    // in `[min_h, max_h]` (e.g. typing `1` then `2` for `12:00..=12:59`).
-    let period_has_valid = |pm: bool| if pm { max_h >= 12 } else { min_h < 12 };
-    let effective_pm = is_pm.filter(|&pm| typed == 0 || period_has_valid(pm));
+    // `is_pm` comes from `TimeFieldState::explicit_pm`, so `None` covers both unset period and
+    // the implicit AM default applied on the first H12 digit (preserving both AM and PM, e.g.
+    // `11 AM` and `12 PM` for `11:00..=12:59`, until the user explicitly chooses a period).
     let allowed = |h: u32| -> bool {
         if !(1..=12).contains(&h) {
             return false;
         }
         let am = (h % 12) as u8;
         let in_range = |h24: u8| h24 >= min_h && h24 <= max_h;
-        match effective_pm {
+        match is_pm {
             Some(false) => in_range(am),
             Some(true) => in_range(am + 12),
             None => in_range(am) || in_range(am + 12),
