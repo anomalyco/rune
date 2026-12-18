@@ -792,3 +792,88 @@ fn container_and_leaf_gridcell_mirror_selected_state_without_polluting_listitem_
         Some(&json!(false))
     );
 }
+
+#[test]
+fn web_a11y_focus_does_not_dedup_identical_payload_across_different_owner_fields() {
+    use crate::{TextEdit, text_input};
+
+    struct State {
+        a: TextEdit,
+        b: TextEdit,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        crate::col()
+            .size(320.0, 200.0)
+            .child(
+                text_input(&s.a, crate::tok::type_::BODY)
+                    .single_line()
+                    .key("field-a")
+                    .label("Email")
+                    .active_descendant("shared-opt")
+                    .size(200.0, 28.0)
+                    .on_edit(|s: &mut State| &mut s.a),
+            )
+            .child(
+                text_input(&s.b, crate::tok::type_::BODY)
+                    .single_line()
+                    .key("field-b")
+                    .label("Email")
+                    .active_descendant("shared-opt")
+                    .size(200.0, 28.0)
+                    .on_edit(|s: &mut State| &mut s.b),
+            )
+            .child(
+                crate::col()
+                    .key("shared-list")
+                    .role("listbox")
+                    .label("Matches")
+                    .size(200.0, 40.0)
+                    .child(
+                        crate::el()
+                            .key("shared-opt")
+                            .role("option")
+                            .label("Run")
+                            .size(160.0, 24.0),
+                    ),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        State {
+            a: TextEdit::new(""),
+            b: TextEdit::new(""),
+        },
+        view,
+        (320.0, 200.0),
+        Env::default(),
+    );
+    rt.frame(0.0);
+    let mut mirror = A11yMirror::default();
+
+    rt.update(|_, tx| tx.focus("field-a", false));
+    rt.frame(0.0);
+    let first = rt
+        .core()
+        .web_a11y_focus(&mut mirror)
+        .expect("initial focus payload")
+        .to_owned();
+    assert!(
+        rt.core().web_a11y_focus(&mut mirror).is_none(),
+        "unchanged owner must still dedup"
+    );
+
+    // Switch to a different field pointing to the same active descendant with an identical payload.
+    rt.update(|_, tx| tx.focus("field-b", false));
+    rt.frame(0.0);
+    let second = rt
+        .core()
+        .web_a11y_focus(&mut mirror)
+        .expect("changing owning field must re-emit even when focus_json is identical")
+        .to_owned();
+    assert_eq!(second, first);
+    assert!(
+        rt.core().web_a11y_focus(&mut mirror).is_none(),
+        "subsequent idle frame on field-b must dedup again"
+    );
+}

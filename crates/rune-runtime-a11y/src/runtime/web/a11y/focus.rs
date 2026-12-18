@@ -219,11 +219,30 @@ impl WebA11yFocusCoreExt for RuntimeCore {
                 item.to_string()
             }
         }).unwrap_or_default();
-        if mirror.focus_json == next { return None; }
+        let focus_owner = focused.map(|(i, _, _, _, text_owner)| {
+            (self.tree.nodes[i].id.0, self.tree.nodes[i].path.as_str(), text_owner)
+        });
+        let same_owner = match (&mirror.focus_owner, focus_owner) {
+            (Some((pid, ppath, pt)), Some((id, path, t))) => {
+                *pid == id && ppath.as_str() == path && *pt == t
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        if mirror.focus_json == next && same_owner { return None; }
         if let Some((text, password)) = emitted_fl {
             mirror.patch.note_sent_field_labels(&text, &password);
         }
         mirror.focus_json = next;
+        match (focus_owner, &mut mirror.focus_owner) {
+            (Some((id, path, t)), Some((pid, ppath, pt))) => {
+                *pid = id;
+                path.clone_into(ppath);
+                *pt = t;
+            }
+            (Some((id, path, t)), slot @ None) => *slot = Some((id, path.to_owned(), t)),
+            (None, slot) => *slot = None,
+        }
         Some(&mirror.focus_json)
     }
 }

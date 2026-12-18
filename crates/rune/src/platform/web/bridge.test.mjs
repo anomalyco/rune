@@ -15684,6 +15684,81 @@ test('ensureA11yNode replaces mismatched tag in place without detaching and pres
         assert.equal(input2.tagName, 'INPUT');
         assert.equal(parent.children.indexOf(input2), idx0);
         assert.equal(doc.activeElement, canvas, 'unfocused tag replacement must not steal focus');
+
+        // Explicit item.g ('input' -> 'textarea' -> 'input') changes the cache key (input:#0/gfield
+        // vs textarea:#0/gfield); replace in place and transfer focus under h.syncing with both patch.d
+        // (no patch.o) and full-snapshot cursor replacement (with strict DOM insertBefore check).
+        const origInsertBefore = ha.a11y.insertBefore.bind(ha.a11y);
+        ha.a11y.insertBefore = (node, ref) => {
+            if (ref && (ref.parentNode ?? ref.parentElement ?? null) !== ha.a11y) {
+                const err = new Error('NotFoundError: reference node is not a child of this node');
+                err.name = 'NotFoundError';
+                throw err;
+            }
+            return origInsertBefore(node, ref);
+        };
+
+        bridge.syncA11y(ha, JSON.stringify([
+            { k: 'text', p: '#0/head', r: [0, 0, 80, 20], t: 'Head' },
+            { k: 'textbox', g: 'input', p: '#0/gfield', r: [0, 24, 160, 24], o: 'textbox', t: 'Note', v: 'abc' },
+            { k: 'text', p: '#0/tail', r: [0, 52, 80, 20], t: 'Tail' },
+        ]));
+        const gInput = ha.a11yNodes.get('input:#0/gfield');
+        assert.equal(gInput.tagName, 'INPUT');
+        const gIdx = ha.a11y.children.indexOf(gInput);
+        bridge.sync(ha, '#0/gfield', 'abc', 0, 3, 3, false);
+        gInput.focus();
+        assert.equal(doc.activeElement, gInput);
+        events.length = 0;
+
+        // Patch with patch.d deleting old key and patch.u inserting new key (omitting patch.o).
+        bridge.syncA11y(ha, JSON.stringify({
+            p: 1,
+            d: ['input:#0/gfield'],
+            u: [{ k: 'textbox', g: 'textarea', p: '#0/gfield', r: [0, 24, 160, 60], o: 'textbox', t: 'Note', v: 'abc', ml: true }],
+        }));
+        const gTextarea = ha.a11yNodes.get('textarea:#0/gfield');
+        assert.equal(ha.a11yNodes.has('input:#0/gfield'), false);
+        assert.equal(gTextarea.tagName, 'TEXTAREA');
+        assert.equal(gInput.parentElement, null);
+        assert.equal(ha.a11y.children.indexOf(gTextarea), gIdx, 'explicit item.g patch must preserve sibling index without patch.o');
+        assert.equal(doc.activeElement, gTextarea, 'explicit item.g patch must transfer focus to textarea');
+        assert.equal(ha.a11yByPath.get('#0/gfield'), gTextarea);
+        assert.deepEqual(events.filter(m => m.kind === 'field_blur' || m.kind === 'a11y_press'), []);
+
+        // Full snapshot replacing the exact node held as the insertion cursor must update cursor (no NotFoundError)
+        // and preserve order and focus (both explicit item.g textarea -> input and same-key div -> input).
+        bridge.syncA11y(ha, JSON.stringify([
+            { k: 'textbox', g: 'input', p: '#0/gfield', r: [0, 0, 160, 24], o: 'textbox', t: 'Note', v: 'abc' },
+            { k: 'text', p: '#0/tail', r: [0, 28, 80, 20], t: 'Tail' },
+        ]));
+        const gInput2 = ha.a11yNodes.get('input:#0/gfield');
+        const tailEl = ha.a11yNodes.get('p:#0/tail');
+        assert.equal(gInput2.tagName, 'INPUT');
+        assert.equal(doc.activeElement, gInput2, 'full snapshot cross-key replacement must preserve focus');
+        const gIdx2 = ha.a11y.children.indexOf(gInput2);
+        assert.equal(ha.a11y.children[gIdx2 + 1], tailEl, 'replaced cursor node must stay before tail');
+
+        // Full snapshot with omitted item.g where firstItem(h.a11y) is the replaced node itself (same key).
+        bridge.syncA11y(ha, JSON.stringify([
+            { k: 'textbox', p: '#0/lead', r: [0, 0, 160, 24], o: 'textbox', t: 'Lead', v: '1' },
+            { k: 'text', p: '#0/follow', r: [0, 28, 80, 20], t: 'Follow' },
+        ]));
+        const leadIn = ha.a11yNodes.get('div:#0/lead');
+        const followEl = ha.a11yNodes.get('p:#0/follow');
+        assert.equal(leadIn.tagName, 'INPUT');
+        bridge.sync(ha, '#0/lead', '1', 0, 1, 1, false);
+        leadIn.focus();
+        events.length = 0;
+        bridge.syncA11y(ha, JSON.stringify([
+            { k: 'textbox', p: '#0/lead', r: [0, 0, 160, 60], o: 'textbox', t: 'Lead', v: '1', ml: true },
+            { k: 'text', p: '#0/follow', r: [0, 64, 80, 20], t: 'Follow' },
+        ]));
+        const leadTa = ha.a11yNodes.get('div:#0/lead');
+        assert.equal(leadTa.tagName, 'TEXTAREA');
+        assert.equal(ha.a11y.children[ha.a11y.children.indexOf(leadTa) + 1], followEl);
+        assert.equal(doc.activeElement, leadTa);
+        assert.deepEqual(events.filter(m => m.kind === 'field_blur' || m.kind === 'a11y_press'), []);
     } finally {
         bridge.destroy(ha);
     }
