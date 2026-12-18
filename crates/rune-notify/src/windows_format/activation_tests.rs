@@ -1,4 +1,5 @@
 use super::*;
+use crate::protocol::is_valid_activation_scheme;
 
 #[test]
 fn parse_protocol_click_rejects_mismatched_and_disallowed_schemes() {

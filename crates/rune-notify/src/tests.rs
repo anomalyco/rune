@@ -842,3 +842,90 @@ fn unavailable_process_returns_empty_delivered_and_ignores_remove_group() {
     remove_group("chat-1");
     remove_group("");
 }
+
+#[test]
+fn click_from_url_with_scheme_validates_before_adoption() {
+    // Works cross-platform before any `register`/`adopt` call seeds `SCHEME`.
+    let click = click_from_url_with_scheme(
+        "opencode://notification/run-1?session=ses_1&server=sidecar",
+        "opencode",
+    )
+    .expect("valid protocol link");
+    assert_eq!(click.id, "run-1");
+    assert_eq!(click.get("session"), Some("ses_1"));
+    assert_eq!(click.get("server"), Some("sidecar"));
+
+    let mixed = click_from_url_with_scheme("OpenCode://Notification/run-2/?k=v", "OPENCODE")
+        .expect("mixed-case scheme/host and single trailing slash");
+    assert_eq!(mixed.id, "run-2");
+    assert_eq!(mixed.get("k"), Some("v"));
+
+    let encoded = click_from_url_with_scheme("opencode://notification/run%201%3A2", "opencode")
+        .expect("percent-encoded non-separator id");
+    assert_eq!(encoded.id, "run 1:2");
+
+    for bad_scheme in [
+        "",
+        "   ",
+        " opencode",
+        "opencode ",
+        "open code",
+        "open\tcode",
+        "a",
+        "1bad",
+    ] {
+        assert!(
+            click_from_url_with_scheme("opencode://notification/1", bad_scheme).is_none(),
+            "must reject invalid scheme {bad_scheme:?}"
+        );
+    }
+    for disallowed in [
+        "http",
+        "https",
+        "HTTPS",
+        "file",
+        "javascript",
+        "data",
+        "mailto",
+    ] {
+        let url = format!("{disallowed}://notification/1");
+        assert!(
+            click_from_url_with_scheme(&url, "opencode").is_none(),
+            "must reject {url} against opencode"
+        );
+        assert!(
+            click_from_url_with_scheme(&url, disallowed).is_none(),
+            "must reject disallowed scheme {disallowed}"
+        );
+    }
+    for bad_url in [
+        "evil://notification/1",
+        "opencode://other/1",
+        "opencode://notification",
+        "opencode://notification/",
+        "opencode://notification/?k=v",
+        "opencode://notification/a/b",
+        "opencode://notification//1",
+        "opencode://notification/1//",
+        "opencode://notification/.",
+        "opencode://notification/..",
+        "opencode://notification/%2e%2e",
+        "opencode://notification/a%2fb",
+        "opencode://notification/a%2Fb",
+        "opencode://notification/a\\b",
+        "opencode://notification/a%5cb",
+        "opencode://notification/1#frag",
+        "opencode://notification/1?k=v#frag",
+        "opencode://notification/1\0",
+        "opencode://notification/1%00",
+        "opencode://notification/1%0a",
+    ] {
+        assert!(
+            click_from_url_with_scheme(bad_url, "opencode").is_none(),
+            "must reject {bad_url:?}"
+        );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    assert!(click_from_url("opencode://notification/1").is_none());
+}
