@@ -748,6 +748,7 @@ impl TextSystem {
             if let Some(nw) = next_waiting { debug_assert_eq!(nw, actual_waiting); }
         }
         let new_id = types::ParagraphLayoutId::next();
+        let wrap_edit = classify::resolve_splice_wrap_edit(content, prev_lazy_rc.as_deref().map(|lz| &lz.content), old_len, input, old_mid_len, old_mid_waiting, layout_spans.is_empty(), converged_steps, wrap_stage.is_empty(), at, t_old, t_new, delta, bounds.edit_old);
         let next_lazy = finish_spliced_lazy(
             SplicedLazyCtx {
                 spec, scale, max_width, whole, cache_key, style_key, forced, start_flow,
@@ -756,9 +757,7 @@ impl TextSystem {
                 prev_was_settled, prev_has_shaped, old_mid_all_shaped, prev_cost_units,
                 prev_cost_shaped, old_mid_shaped_bytes, old_mid_shaped_count, new_mid_shaped_bytes,
                 new_mid_shaped_count, mid_has_blank, any_tail_rebroken, still_waiting, next_waiting,
-                new_mid_has_fw, allow_fw,
-                wrap_edit: classify::resolve_splice_wrap_edit(content, input, old_mid_len, old_mid_waiting, layout_spans.is_empty(), converged_steps, wrap_stage.is_empty(), at, t_old, t_new, delta, bounds.edit_old),
-                epoch_start, stamped_epoch,
+                new_mid_has_fw, allow_fw, wrap_edit, epoch_start, stamped_epoch,
                 family_features_hash: self.font_state.family_features_hash,
             },
             &keyed, prev_lazy_rc, verified_lazy_content, probe_ascii, wrap_stage,

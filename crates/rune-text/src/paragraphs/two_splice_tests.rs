@@ -7,11 +7,11 @@ use super::*;
 const INTER: &[u8] = include_bytes!("../../../rune/assets/Inter-Regular.ttf");
 const PLEX: &[u8] = include_bytes!("../../../rune/assets/IBMPlexMono-Regular.ttf");
 
-fn local_ts() -> TextSystem {
+pub(super) fn local_ts() -> TextSystem {
     TextSystem::new_local(&[INTER, PLEX], ("Inter", "IBM Plex Mono"))
 }
 
-fn editor_style() -> TextStyle {
+pub(super) fn editor_style() -> TextStyle {
     TextStyle::new(14.0, 400.0).lh(20.0)
 }
 
@@ -23,14 +23,17 @@ fn editor_input<'a>(content: &'a str, spans: &'a [Span], style: TextStyle) -> Te
     }
 }
 
-fn expect_pl(tl: TextLayout, label: &str) -> Rc<ParagraphLayout> {
+pub(super) fn expect_pl(tl: TextLayout, label: &str) -> Rc<ParagraphLayout> {
     match tl {
         TextLayout::Paragraphs(pl) => pl,
         _ => panic!("{label}: expected ParagraphLayout"),
     }
 }
 
-fn build_doc(count: usize, make_line: impl Fn(usize) -> String) -> (String, Vec<(usize, usize)>) {
+pub(super) fn build_doc(
+    count: usize,
+    make_line: impl Fn(usize) -> String,
+) -> (String, Vec<(usize, usize)>) {
     let mut doc = String::new();
     let mut ranges = Vec::with_capacity(count);
     for i in 0..count {
@@ -44,7 +47,7 @@ fn build_doc(count: usize, make_line: impl Fn(usize) -> String) -> (String, Vec<
     (doc, ranges)
 }
 
-fn splice_str(s: &str, lo: usize, hi: usize, ins: &str) -> String {
+pub(super) fn splice_str(s: &str, lo: usize, hi: usize, ins: &str) -> String {
     let mut out = String::with_capacity(s.len() - (hi - lo) + ins.len());
     out.push_str(&s[..lo]);
     out.push_str(ins);
@@ -52,7 +55,7 @@ fn splice_str(s: &str, lo: usize, hi: usize, ins: &str) -> String {
     out
 }
 
-fn finish_fill(ts: &mut TextSystem, mut pl: Rc<ParagraphLayout>) -> Rc<ParagraphLayout> {
+pub(super) fn finish_fill(ts: &mut TextSystem, mut pl: Rc<ParagraphLayout>) -> Rc<ParagraphLayout> {
     if pl.waiting() {
         let _ = ts.fill_paragraphs_in_place(
             &mut pl,
@@ -65,7 +68,7 @@ fn finish_fill(ts: &mut TextSystem, mut pl: Rc<ParagraphLayout>) -> Rc<Paragraph
     pl
 }
 
-fn assert_bit_exact(inc: &ParagraphLayout, cold: &ParagraphLayout, label: &str) {
+pub(super) fn assert_bit_exact(inc: &ParagraphLayout, cold: &ParagraphLayout, label: &str) {
     assert_eq!(inc.paragraphs.len(), cold.paragraphs.len(), "{label}: len");
     assert_eq!(
         inc.height.to_bits(),
@@ -97,7 +100,7 @@ fn assert_bit_exact(inc: &ParagraphLayout, cold: &ParagraphLayout, label: &str) 
     }
 }
 
-fn note_two(
+pub(super) fn note_two(
     doc: &str,
     model: u64,
     e1: (u64, u64, u64, u64, u32, u32, u32),
@@ -672,7 +675,7 @@ fn splice_checked_two_and_dual_splice_reject_unreported_deep_middle_mutation() {
     assert_bit_exact(&pl1, &cold, "stale-deep-middle");
 }
 
-fn layout_doc(
+pub(super) fn layout_doc(
     ts: &mut TextSystem,
     doc: &str,
     style: TextStyle,
@@ -693,13 +696,18 @@ fn layout_doc(
     )
 }
 
-fn cold_settled(doc: &str, style: TextStyle, mw: f32, label: &str) -> Rc<ParagraphLayout> {
+pub(super) fn cold_settled(
+    doc: &str,
+    style: TextStyle,
+    mw: f32,
+    label: &str,
+) -> Rc<ParagraphLayout> {
     let mut ts = local_ts();
     let raw = layout_doc(&mut ts, doc, style, mw, None, label);
     finish_fill(&mut ts, raw)
 }
 
-fn build_doc_sep(
+pub(super) fn build_doc_sep(
     count: usize,
     sep: &str,
     make_line: impl Fn(usize) -> String,

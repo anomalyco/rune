@@ -22,7 +22,7 @@ use super::{FixedWrapRow, WrapShiftSpan};
 #[cfg(test)]
 thread_local! { static ROW_CHUNK_ALLOCS: Cell<usize> = const { Cell::new(0) }; }
 #[cfg(test)]
-pub(super) fn take_row_chunk_allocs() -> usize { ROW_CHUNK_ALLOCS.with(|c| c.replace(0)) }
+pub(in crate::paragraphs) fn take_row_chunk_allocs() -> usize { ROW_CHUNK_ALLOCS.with(|c| c.replace(0)) }
 
 pub(super) const CHUNK_ROWS: usize = 16;
 const CHUNK_MIN_ROWS: usize = 512;

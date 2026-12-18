@@ -68,6 +68,8 @@ mod splice_tests;
 mod tests;
 mod types;
 #[cfg(test)]
+mod two_splice_guard_tests;
+#[cfg(test)]
 mod two_splice_tests;
 #[cfg(test)]
 mod waiting_flow_tests;

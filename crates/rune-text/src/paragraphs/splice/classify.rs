@@ -187,6 +187,8 @@ pub(super) fn can_splice_waiting_old_mid(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn resolve_splice_wrap_edit(
     content: &str,
+    prev_content: Option<&lazy::LazyContent>,
+    old_len: usize,
     input: bool,
     old_mid_len: usize,
     old_mid_waiting: usize,
@@ -199,19 +201,48 @@ pub(super) fn resolve_splice_wrap_edit(
     delta: isize,
     edit_old: (usize, usize),
 ) -> (usize, usize, usize) {
-    if input
+    if !(input
         && old_mid_len > 0
         && old_mid_waiting == old_mid_len
         && layout_spans_empty
         && converged_steps == 0
         && wrap_stage_empty
         && t_new <= content.len()
-        && t_old.checked_add_signed(delta) == Some(t_new)
+        && t_old.checked_add_signed(delta) == Some(t_new))
     {
-        layout::rebreak_reuse::snap_wrap_edit(content, at, t_old, t_new, delta, edit_old)
-    } else {
-        (at, t_old, t_new)
+        return (at, t_old, t_new);
     }
+    let narrowed @ (lo, hi_old, hi_new) =
+        layout::rebreak_reuse::snap_wrap_edit(content, at, t_old, t_new, delta, edit_old);
+    if narrowed == (at, t_old, t_new) {
+        return narrowed;
+    }
+    // Verify the retained prefix/suffix bytes inside the packed record match `prev_content` so an
+    // unreported mutation outside `edit_old` falls back to full-record invalidation instead of
+    // leaving stale wrap metrics. In dual-splice step 2 (`Preverified`), `prev_content` still
+    // holds `D0` while `old_len` and `(at, lo, hi_old, t_old)` are in `D1 = D0 + delta1`, so
+    // shifting by `old.len() - old_len` maps strictly past edit 1 back into `D0`.
+    let Some(old) = prev_content else {
+        return (at, t_old, t_new);
+    };
+    let Some(shift) = isize::try_from(old.len())
+        .ok()
+        .and_then(|o| isize::try_from(old_len).ok().and_then(|l| o.checked_sub(l)))
+    else {
+        return (at, t_old, t_new);
+    };
+    let bytes = content.as_bytes();
+    let pre_ok = lo == at
+        || at
+            .checked_add_signed(shift)
+            .zip(lo.checked_add_signed(shift))
+            .is_some_and(|(os, oe)| old.bytes_eq(os..oe, &bytes[at..lo]));
+    let suf_ok = hi_old == t_old
+        || hi_old
+            .checked_add_signed(shift)
+            .zip(t_old.checked_add_signed(shift))
+            .is_some_and(|(os, oe)| old.bytes_eq(os..oe, &bytes[hi_new..t_new]));
+    if pre_ok && suf_ok { narrowed } else { (at, t_old, t_new) }
 }
 
 /// Splits boundary packed waiting run(s) exceeding [`CLASSIFIED_SPLICE_MAX_NEWLINES`] around the
