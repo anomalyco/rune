@@ -630,3 +630,285 @@ fn full_swipe_distance_and_flick_guard_non_finite_zero_and_negative_inputs() {
     assert_eq!(s.full_swipe_flick_velocity(), Some(800.0));
     assert_eq!(s.full_swipe_flick_min_distance(), 0.0);
 }
+
+#[test]
+fn closing_open_tray_never_arms_or_commits_when_full_swipe_distance_is_smaller() {
+    let cfg = SwipeConfig::default();
+    let b = SwipeRowBounds::new(390.0, 1, 1, &cfg); // tray = 76 pt > 64 pt full_swipe_distance
+    let mut s = SwipeState::<u32>::with_config(cfg).with_full_swipe_distance(64.0);
+
+    for (side, sign) in [
+        (SwipeSide::Leading, 1.0_f32),
+        (SwipeSide::Trailing, -1.0_f32),
+    ] {
+        drop(s.step(SwipeEvent::Open {
+            id: 1,
+            side,
+            width: 76.0,
+        }));
+        assert_eq!(s.physical_offset_for(&1, false), sign * 76.0);
+        assert_eq!(s.physical_offset_for(&1, true), -sign * 76.0);
+
+        // Dragging 10 pt toward closed (76 -> 66 pt, still >= 64 pt) must neither arm nor commit.
+        drop(s.step(SwipeEvent::DragStart {
+            id: 1,
+            bounds: b,
+            now: 0.0,
+        }));
+        let m_close = collect(s.step(SwipeEvent::DragMove {
+            id: 1,
+            logical_dx: -sign * 10.0,
+            bounds: b,
+            now: 0.2,
+        }));
+        assert!(m_close.is_empty(), "side={side:?}: {m_close:?}");
+        assert_eq!(s.armed_side(&1), None);
+        let e_close = collect(s.step(SwipeEvent::DragEnd {
+            id: 1,
+            logical_dx: -sign * 10.0,
+            bounds: b,
+            now: 0.4,
+        }));
+        assert!(e_close.is_empty(), "side={side:?}: {e_close:?}");
+        assert_eq!(s.open_row(), Some((&1, side)));
+
+        // Zero-delta release and 1 pt outward jitter must not arm or commit either.
+        for jitter in [0.0_f32, sign * 1.0] {
+            drop(s.step(SwipeEvent::DragStart {
+                id: 1,
+                bounds: b,
+                now: 1.0,
+            }));
+            assert!(
+                collect(s.step(SwipeEvent::DragMove {
+                    id: 1,
+                    logical_dx: jitter,
+                    bounds: b,
+                    now: 1.2,
+                }))
+                .is_empty()
+            );
+            assert!(
+                collect(s.step(SwipeEvent::DragEnd {
+                    id: 1,
+                    logical_dx: jitter,
+                    bounds: b,
+                    now: 1.4,
+                }))
+                .is_empty()
+            );
+            assert_eq!(s.open_row(), Some((&1, side)));
+        }
+
+        // Pulling inward past the reveal threshold closes the tray cleanly without committing.
+        drop(s.step(SwipeEvent::DragStart {
+            id: 1,
+            bounds: b,
+            now: 2.0,
+        }));
+        assert!(
+            collect(s.step(SwipeEvent::DragMove {
+                id: 1,
+                logical_dx: -sign * 56.0,
+                bounds: b,
+                now: 2.2,
+            }))
+            .is_empty()
+        );
+        let closed = collect(s.step(SwipeEvent::DragEnd {
+            id: 1,
+            logical_dx: -sign * 56.0,
+            bounds: b,
+            now: 2.4,
+        }));
+        assert_eq!(closed, vec![SwipeEffect::Closed(1)]);
+        assert_eq!(s.open_row(), None);
+
+        // Deliberate outward travel by a full 64 pt beyond the 76 pt open tray (to 140 pt) arms
+        // and commits on release.
+        drop(s.step(SwipeEvent::Open {
+            id: 1,
+            side,
+            width: 76.0,
+        }));
+        drop(s.step(SwipeEvent::DragStart {
+            id: 1,
+            bounds: b,
+            now: 3.0,
+        }));
+        assert!(
+            collect(s.step(SwipeEvent::DragMove {
+                id: 1,
+                logical_dx: sign * 50.0,
+                bounds: b,
+                now: 3.2,
+            }))
+            .is_empty()
+        );
+        let armed = collect(s.step(SwipeEvent::DragMove {
+            id: 1,
+            logical_dx: sign * 64.0,
+            bounds: b,
+            now: 3.4,
+        }));
+        assert_eq!(armed, vec![SwipeEffect::FullSwipeArmed { id: 1, side }]);
+        let committed = collect(s.step(SwipeEvent::DragEnd {
+            id: 1,
+            logical_dx: sign * 64.0,
+            bounds: b,
+            now: 3.6,
+        }));
+        assert_eq!(committed, vec![SwipeEffect::Committed { id: 1, side }]);
+        assert_eq!(s.open_row(), None);
+
+        // When the open tray already fills the entire row width, no outward travel is possible.
+        let full_b = SwipeRowBounds::new(76.0, 1, 1, &cfg);
+        drop(s.step(SwipeEvent::Open {
+            id: 1,
+            side,
+            width: 76.0,
+        }));
+        drop(s.step(SwipeEvent::DragStart {
+            id: 1,
+            bounds: full_b,
+            now: 4.0,
+        }));
+        assert!(
+            collect(s.step(SwipeEvent::DragMove {
+                id: 1,
+                logical_dx: -sign * 10.0,
+                bounds: full_b,
+                now: 4.2,
+            }))
+            .is_empty()
+        );
+        assert!(
+            collect(s.step(SwipeEvent::DragEnd {
+                id: 1,
+                logical_dx: sign * 10.0,
+                bounds: full_b,
+                now: 4.4,
+            }))
+            .is_empty()
+        );
+        drop(s.close());
+    }
+
+    // Crossing from open Trailing (-76 pt) across 0 into Leading (+64 pt) still arms Leading.
+    drop(s.step(SwipeEvent::Open {
+        id: 1,
+        side: SwipeSide::Trailing,
+        width: 76.0,
+    }));
+    drop(s.step(SwipeEvent::DragStart {
+        id: 1,
+        bounds: b,
+        now: 5.0,
+    }));
+    let cross = collect(s.step(SwipeEvent::DragMove {
+        id: 1,
+        logical_dx: 140.0,
+        bounds: b,
+        now: 5.2,
+    }));
+    assert_eq!(
+        cross,
+        vec![SwipeEffect::FullSwipeArmed {
+            id: 1,
+            side: SwipeSide::Leading
+        }]
+    );
+    drop(s.close());
+}
+
+#[test]
+fn stale_velocity_after_pause_with_release_jitter_does_not_flick_commit() {
+    let cfg = SwipeConfig::default();
+    let b = SwipeRowBounds::new(390.0, 1, 1, &cfg); // reveal = 34.2 pt > 31 pt
+    let mut s = SwipeState::<u32>::with_config(cfg).with_full_swipe_flick(800.0, 24.0);
+
+    for (side, sign) in [
+        (SwipeSide::Leading, 1.0_f32),
+        (SwipeSide::Trailing, -1.0_f32),
+    ] {
+        // Move 30 pt in 10 ms (3000 pt/s), pause 250 ms, release at 31 pt (1 pt lift jitter):
+        // stale velocity must reset before blending so the release does not flick-commit.
+        drop(s.step(SwipeEvent::DragStart {
+            id: 1,
+            bounds: b,
+            now: 0.0,
+        }));
+        drop(s.step(SwipeEvent::DragMove {
+            id: 1,
+            logical_dx: sign * 30.0,
+            bounds: b,
+            now: 0.010,
+        }));
+        let end = collect(s.step(SwipeEvent::DragEnd {
+            id: 1,
+            logical_dx: sign * 31.0,
+            bounds: b,
+            now: 0.260,
+        }));
+        assert!(end.is_empty(), "side={side:?}: {end:?}");
+        assert_eq!(s.open_row(), None);
+
+        // Stationary intermediate moves during the 250 ms pause followed by 1 pt jitter 1 ms before
+        // release must still produce zero velocity because `now - last_move_time` exceeded 80 ms.
+        drop(s.step(SwipeEvent::DragStart {
+            id: 1,
+            bounds: b,
+            now: 1.0,
+        }));
+        drop(s.step(SwipeEvent::DragMove {
+            id: 1,
+            logical_dx: sign * 30.0,
+            bounds: b,
+            now: 1.010,
+        }));
+        for t in [1.06, 1.11, 1.16, 1.21, 1.259] {
+            drop(s.step(SwipeEvent::DragMove {
+                id: 1,
+                logical_dx: sign * 30.0,
+                bounds: b,
+                now: t,
+            }));
+        }
+        let end_stat = collect(s.step(SwipeEvent::DragEnd {
+            id: 1,
+            logical_dx: sign * 31.0,
+            bounds: b,
+            now: 1.260,
+        }));
+        assert!(end_stat.is_empty(), "side={side:?}: {end_stat:?}");
+        assert_eq!(s.open_row(), None);
+
+        // 1 pt jitter arriving on DragMove after a 250 ms pause resets EMA before blending, so an
+        // immediate DragEnd 5 ms later does not retain the prior 3000 pt/s velocity.
+        drop(s.step(SwipeEvent::DragStart {
+            id: 1,
+            bounds: b,
+            now: 2.0,
+        }));
+        drop(s.step(SwipeEvent::DragMove {
+            id: 1,
+            logical_dx: sign * 30.0,
+            bounds: b,
+            now: 2.010,
+        }));
+        drop(s.step(SwipeEvent::DragMove {
+            id: 1,
+            logical_dx: sign * 31.0,
+            bounds: b,
+            now: 2.260,
+        }));
+        let end_move = collect(s.step(SwipeEvent::DragEnd {
+            id: 1,
+            logical_dx: sign * 31.0,
+            bounds: b,
+            now: 2.265,
+        }));
+        assert!(end_move.is_empty(), "side={side:?}: {end_move:?}");
+        assert_eq!(s.open_row(), None);
+    }
+}

@@ -28,7 +28,7 @@ pub const DEFAULT_SWIPE_VELOCITY: f32 = 300.0;
 pub const DEFAULT_OVERSWIPE_LIMIT: f32 = 48.0;
 
 const MIN_VELOCITY_DT: f64 = 1e-4;
-const STALE_VELOCITY_DT: f64 = 0.12;
+const STALE_VELOCITY_DT: f64 = 0.08;
 const VELOCITY_EMA_ALPHA: f32 = 0.65;
 const FULL_SWIPE_TRAY_CLEARANCE: f32 = 24.0;
 const MAX_FULL_SWIPE_FRACTION: f32 = 0.90;
@@ -358,6 +358,9 @@ impl<Id> SwipeState<Id> {
         if dt.is_nan() || dt < 0.0 {
             return prev_v;
         }
+        if dt > STALE_VELOCITY_DT || (now - self.last_move_time) > STALE_VELOCITY_DT {
+            self.has_velocity = false;
+        }
         let v = if dt >= MIN_VELOCITY_DT && delta.abs() > f32::EPSILON {
             let inst = delta / dt as f32;
             let blended = if self.has_velocity {
@@ -368,11 +371,10 @@ impl<Id> SwipeState<Id> {
             self.has_velocity = true;
             self.last_move_time = now;
             blended
-        } else if dt >= STALE_VELOCITY_DT {
-            self.has_velocity = false;
-            0.0
-        } else {
+        } else if self.has_velocity {
             prev_v
+        } else {
+            0.0
         };
         if delta.abs() > f32::EPSILON || dt >= MIN_VELOCITY_DT {
             self.last_dx = dx;
@@ -479,7 +481,8 @@ impl<Id: Clone + PartialEq> SwipeState<Id> {
                 let next_v = self.record_velocity(dx, t, velocity);
                 let offset = self.clamp_offset(start_offset + dx, bounds);
                 let mut fx = Effects::none();
-                let armed = self.update_latch(&id, offset, bounds, full_swipe_armed, &mut fx);
+                let armed =
+                    self.update_latch(&id, offset, start_offset, bounds, full_swipe_armed, &mut fx);
                 self.phase = SwipePhase::Dragging {
                     id, offset, start_offset, start_side, velocity: next_v, full_swipe_armed: armed,
                 };
@@ -491,12 +494,21 @@ impl<Id: Clone + PartialEq> SwipeState<Id> {
                 };
                 if cur != &id { return Effects::none(); }
                 let (dx, t) = (finite_delta(logical_dx), finite_time(now));
+                let paused_before_release = (t - self.last_move_time) > STALE_VELOCITY_DT;
                 let next_v = self.record_velocity(dx, t, velocity);
-                let fresh_v = if self.has_velocity && (t - self.last_move_time) <= STALE_VELOCITY_DT { next_v } else { 0.0 };
+                let fresh_v = if !paused_before_release
+                    && self.has_velocity
+                    && (t - self.last_move_time) <= STALE_VELOCITY_DT
+                {
+                    next_v
+                } else {
+                    0.0
+                };
                 self.reset_velocity();
                 let offset = self.clamp_offset(start_offset + dx, bounds);
                 let mut fx = Effects::none();
-                let armed = self.update_latch(&id, offset, bounds, full_swipe_armed, &mut fx);
+                let armed =
+                    self.update_latch(&id, offset, start_offset, bounds, full_swipe_armed, &mut fx);
                 if let Some(side) = armed {
                     self.phase = SwipePhase::Closed;
                     fx.push(SwipeEffect::Committed { id, side });
@@ -621,30 +633,68 @@ impl<Id: Clone + PartialEq> SwipeState<Id> {
             .then_some(side)
     }
 
+    fn latch_thresholds(
+        &self,
+        bounds: SwipeRowBounds,
+        side: SwipeSide,
+        start_offset: f32,
+    ) -> (f32, f32) {
+        let base_arm = self.full_swipe_distance_for(bounds, side);
+        let start_mag = match side {
+            SwipeSide::Leading => start_offset.max(0.0),
+            SwipeSide::Trailing => (-start_offset).max(0.0),
+        };
+        if start_mag < base_arm || !base_arm.is_finite() {
+            return (base_arm, self.full_swipe_disarm_distance_for(bounds, side));
+        }
+        // Drag began already at or past `base_arm` on `side` (e.g. closing an open 76 pt tray when
+        // `full_swipe_distance` is 64 pt): require deliberate outward travel past `start_mag`.
+        let w = finite_nonneg(bounds.row_width, 0.0);
+        let arm = (start_mag + base_arm).min(w);
+        if arm <= start_mag {
+            return (f32::INFINITY, f32::INFINITY);
+        }
+        let hyst = finite_clamp(
+            self.config.full_swipe_hysteresis,
+            0.0,
+            0.25,
+            DEFAULT_FULL_SWIPE_HYSTERESIS,
+        );
+        (arm, (arm * (1.0 - hyst)).max(start_mag))
+    }
+
     fn update_latch(
         &self,
         id: &Id,
         offset: f32,
+        start_offset: f32,
         bounds: SwipeRowBounds,
         current: Option<SwipeSide>,
         fx: &mut Effects<SwipeEffect<Id>>,
     ) -> Option<SwipeSide> {
         let mut armed = current;
         if let Some(side) = armed {
-            let disarm = self.full_swipe_disarm_distance_for(bounds, side);
-            let mag = match side { SwipeSide::Leading => offset, SwipeSide::Trailing => -offset };
+            let (_, disarm) = self.latch_thresholds(bounds, side, start_offset);
+            let mag = match side {
+                SwipeSide::Leading => offset,
+                SwipeSide::Trailing => -offset,
+            };
             if !bounds.allows_full_swipe(side) || mag < disarm {
                 fx.push(SwipeEffect::FullSwipeDisarmed { id: id.clone(), side });
                 armed = None;
             }
         }
         if armed.is_none() {
-            let cand = if offset > 0.0 { Some((SwipeSide::Leading, offset)) }
-                else if offset < 0.0 { Some((SwipeSide::Trailing, -offset)) }
-                else { None };
+            let cand = if offset > 0.0 {
+                Some((SwipeSide::Leading, offset))
+            } else if offset < 0.0 {
+                Some((SwipeSide::Trailing, -offset))
+            } else {
+                None
+            };
             if let Some((side, mag)) = cand
                 && bounds.allows_full_swipe(side)
-                && mag >= self.full_swipe_distance_for(bounds, side)
+                && mag >= self.latch_thresholds(bounds, side, start_offset).0
             {
                 fx.push(SwipeEffect::FullSwipeArmed { id: id.clone(), side });
                 armed = Some(side);
