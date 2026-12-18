@@ -66,6 +66,43 @@ impl RuntimeCore {
             .any(|(bb, _)| px >= bb.x0 && px <= bb.x1 && py >= bb.y0 && py <= bb.y1)
     }
 
+    /// Whether window point `(x, y)` lands directly inside any painted glyph box of model byte
+    /// range `(ra, rb)` in editable field node `i` (using custom `TextGeometryLine`s when present
+    /// and mapped, otherwise its shaped `TextLayout`).
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(super) fn field_point_in_range(
+        &self,
+        i: usize,
+        e: &crate::edit::TextEdit,
+        x: f32,
+        y: f32,
+        (ra, rb): (usize, usize),
+        single: bool,
+    ) -> bool {
+        if ra >= rb || e.text.is_empty() {
+            return false;
+        }
+        let Some(n) = self.tree.nodes.get(i) else {
+            return false;
+        };
+        if let Some((lines, [gx, gy])) = n
+            .input
+            .as_deref()
+            .and_then(|inp| inp.geometry.as_deref())
+            .zip(self.input_geometry_point(i, x, y))
+        {
+            return crate::runtime::selection::field_lines::geometry_glyph_offset(e, lines, gx, gy)
+                .is_some_and(|glyph| glyph >= ra && glyph < rb);
+        }
+        let Some(layout) = n.text_layout() else {
+            return false;
+        };
+        let Some([tx, ty]) = self.input_text_point(i, x, y) else {
+            return false;
+        };
+        Self::field_range_hit(e, layout.view(), (ra, rb), tx, ty, self.env.scale, single)
+    }
+
     /// Word byte range when `(tx, ty)` lands directly on a non-whitespace word box in `e` (not
     /// in the blank space beside or below a field's text).
     fn field_word_hit(
@@ -270,7 +307,7 @@ impl RuntimeCore {
                         .then(|| crate::spell::misspelled_at(&e.text, caret))
                         .flatten()
                         .filter(|&(wa, wb)| {
-                            (!select_word || point_in_range(&e, wa, wb))
+                            point_in_range(&e, wa, wb)
                                 && !self
                                     .tree
                                     .nodes

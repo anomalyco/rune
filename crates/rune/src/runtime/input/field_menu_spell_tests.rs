@@ -205,3 +205,119 @@ fn field_menu_pick_rechecks_secure_and_skip_before_suggestion_replace() {
     pick_cached_suggestion(&mut rt, &path);
     assert_eq!(rt.state.edit.text, "Hello wrong world");
 }
+
+#[test]
+fn desktop_right_click_blank_space_does_not_select_misspelled_word() {
+    let _guard = crate::spell::with_test_misspelled(fake_checker);
+    let mut rt = make_runtime();
+    assert!(
+        !rt.core().host.text_menus,
+        "desktop test runtime must have host.text_menus == false"
+    );
+
+    rt.state.edit = TextEdit::new("hello wrnog");
+    rt.state.edit.focused = true;
+    rt.state.edit.set_caret(0);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+
+    let (gx, gy, rect) = {
+        let c = rt.core();
+        let i = c
+            .tree
+            .nodes
+            .iter()
+            .position(|n| n.key.as_deref() == Some("field"))
+            .unwrap();
+        let n = &c.tree.nodes[i];
+        let (spec, flow, s) = (
+            n.text().unwrap(),
+            n.text_layout().unwrap().view(),
+            c.env.scale,
+        );
+        let rect = c.drawn_box(i);
+        let [ox, oy] =
+            crate::runtime::text_origin(c.tree.tables.node_inset(n), spec, flow, rect, s, 1.0);
+        let bb = flow.caret(7, crate::text::Affinity::Downstream, 1.5 * s);
+        (ox + bb.x0 / s + 1.0, oy + ((bb.y0 + bb.y1) * 0.5) / s, rect)
+    };
+
+    // 1. Right-click blank space to the right of trailing misspelled "wrnog": collapsed caret,
+    //    no Learn Spelling, and secondary_claim stays "field".
+    let right_x = rect[0] + rect[2] - 12.0;
+    rt.pointer_move(right_x, gy);
+    rt.secondary_down(right_x, gy);
+    assert_eq!(
+        rt.core().secondary_claim(),
+        "field",
+        "blank space past misspelled word must not claim app menu"
+    );
+    rt.secondary_up(right_x, gy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.edit.range(),
+        (11, 11),
+        "blank space right-click must leave a collapsed caret"
+    );
+    assert!(
+        rt.popup_menu()
+            .expect("field menu opens on blank trailing space")
+            .find("learn-spelling")
+            .is_none(),
+        "blank space right-click must not offer Learn Spelling",
+    );
+    rt.resolve_popup(None).expect("dismiss trailing-blank menu");
+
+    // 2. Right-click blank space below line 0 (horizontally over "wrnog"): also collapsed caret.
+    rt.state.edit.set_caret(0);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    let below_y = (gy + 32.0).min(rect[1] + rect[3] - 4.0);
+    rt.pointer_move(gx, below_y);
+    rt.secondary_down(gx, below_y);
+    assert_eq!(
+        rt.core().secondary_claim(),
+        "field",
+        "blank space below misspelled word must not claim app menu"
+    );
+    rt.secondary_up(gx, below_y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.edit.range(),
+        (11, 11),
+        "below-text right-click must leave a collapsed caret"
+    );
+    assert!(
+        rt.popup_menu()
+            .expect("field menu opens below text")
+            .find("learn-spelling")
+            .is_none(),
+        "below-text right-click must not offer Learn Spelling",
+    );
+    rt.resolve_popup(None).expect("dismiss below-text menu");
+
+    // 3. Right-click directly on "wrnog"'s glyphs: selects "wrnog", claims "app", and offers Learn Spelling.
+    rt.pointer_move(gx, gy);
+    rt.secondary_down(gx, gy);
+    assert_eq!(
+        rt.core().secondary_claim(),
+        "app",
+        "direct right-click on misspelled word must claim app menu"
+    );
+    rt.secondary_up(gx, gy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.edit.range(),
+        (6, 11),
+        "direct right-click on misspelled word must select it"
+    );
+    assert!(
+        rt.popup_menu()
+            .expect("field menu opens on misspelled word")
+            .find("learn-spelling")
+            .is_some(),
+        "direct right-click on misspelled word must offer Learn Spelling",
+    );
+    rt.resolve_popup(None)
+        .expect("dismiss misspelled-word menu");
+}
