@@ -620,6 +620,9 @@ impl Running {
                     self.last_presented = None;
                     self.frame_cap.reset_timing();
                     self.frame_cap.arm_urgent();
+                    if self.resume_if_laid_out(window) {
+                        self.frame_touch.mark_full();
+                    }
                     self.ensure_webgpu_surface_configured();
                     let focused = event["focused"].as_bool().unwrap_or_else(Self::document_has_focus);
                     self.on_window_focus_changed(focused, crate::time::Instant::now());

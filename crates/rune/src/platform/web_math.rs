@@ -35,9 +35,10 @@ pub(crate) use runtime_start::*;
 pub(crate) use startup::{
     CONFIGURE_MAX_FAILURES, CONFIGURE_RETRY_BASE, GPU_START_QUIET, GPU_START_QUIET_LIMIT,
     GpuStartPhase, GpuStartup, GpuStartupEffect, GpuStartupEvent, SurfaceHealth,
-    SurfaceHealthEffect, SurfaceHealthEvent, WebResizeSurfaceAction, gpu_reveal_needs_redraw,
-    initial_web_suspended, needs_ready_yield, plan_web_surface_resize,
-    should_unconfigure_web_surface, web_surface_covered,
+    SurfaceHealthEffect, SurfaceHealthEvent, WebResizeSurfaceAction, WebStartupWake,
+    gpu_reveal_needs_redraw, initial_web_suspended, needs_ready_yield, plan_web_surface_resize,
+    should_report_surface_loss, should_unconfigure_web_surface, web_startup_wake,
+    web_surface_covered,
 };
 
 /// The canvas's size in device pixels. `css` is the canvas's CSS box and `reported` what winit
@@ -465,6 +466,22 @@ pub(crate) fn web_miss_action(missed: crate::window::Missed) -> WebMissAction {
         #[cfg(not(target_arch = "wasm32"))]
         Missed::Outdated => WebMissAction::RetryNextFrame,
     }
+}
+
+/// Whether `WebFrameHost::on_missed` may suppress a fatal acquisition miss
+/// (`Missed::Unconfigured`) before Frame 0.
+///
+/// Suppresses only when `!presented`, the canvas is currently covered, and a recovery path is
+/// already scheduled (intentionally unconfigured until reveal, waiting on a configure retry timer,
+/// device lost, or `ContextLost` awaiting restore). Leaves unrecoverable pre-Frame-0 misses active
+/// so startup never stalls silently.
+#[inline]
+pub(crate) const fn should_suppress_fatal_web_miss(
+    presented: bool,
+    covered: bool,
+    recovery_scheduled: bool,
+) -> bool {
+    !presented && covered && recovery_scheduled
 }
 
 /// Whether `WebFrameHost::post_step_check` should drop the acquired drawable and reblend.

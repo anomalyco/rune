@@ -113,7 +113,7 @@ pub(super) fn error_with_options(
             label
                 .set_attribute(
                     "style",
-                    "position:fixed;inset:0;z-index:1;padding:24px;white-space:pre-wrap;background:Canvas;color:CanvasText",
+                    "position:fixed;inset:0;z-index:2147483647;padding:24px;white-space:pre-wrap;background:Canvas;color:CanvasText",
                 )
                 .ok();
             body.append_child(&label).ok();
@@ -611,8 +611,16 @@ impl Browser {
             let _ = self.notify_gpu_fallback(crate::GpuFallbackStage::Init, &reason);
         } else if should_end || is_quitting {
             self.retire_primary_or_end(event_loop);
-        } else if !start_covered {
-            self.request_primary_redraw();
+        } else {
+            match web_math::web_startup_wake(start_covered, initial_suspended) {
+                web_math::WebStartupWake::RequestRedraw => self.request_primary_redraw(),
+                web_math::WebStartupWake::ResetCachedSize => {
+                    if let Some(window) = &self.window {
+                        window.reset_cached_size();
+                    }
+                }
+                web_math::WebStartupWake::WaitForReveal => {}
+            }
         }
     }
 }

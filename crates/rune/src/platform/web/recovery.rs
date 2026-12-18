@@ -85,7 +85,12 @@ impl Browser {
                     cpu.set_cap(web_math::cpu_canvas::CpuBackingCap::Permanent);
                     web_math::cpu_canvas::cpu_needs_backing_resize(cpu.size(), paint_native, native_scale, cpu.cap().effective(allow_scaled))
                 });
-                if (upgrade || tier_changed) && let Some(w) = window {
+                let blocked = r.cpu_blocked_on_gpu && !r.presented;
+                if blocked {
+                    r.frame_touch.mark_full();
+                    r.note_covered_dirty();
+                }
+                if (upgrade || tier_changed || blocked) && let Some(w) = window {
                     r.request_redraw(w);
                 }
                 return CpuCanvasFallback::UpdatedReason;
@@ -147,6 +152,41 @@ impl Browser {
             hook(&fallback);
         }
         prevented
+    }
+
+    /// Handles a fatal error reported by `WebFrameHost`: routes swapchain acquisition failures
+    /// through [`Self::handle_swapchain_error`] (falling back to `CpuCanvas` on full-window
+    /// `CpuFirst` pages instead of terminating the loop), latches `GpuLossPolicy::Terminal`, and
+    /// reports fatal pre-Frame-0 CPU paint failures via [`Self::fail_gpu_fatal`].
+    pub(super) fn finish_frame_fatal(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        kind: super::frame::FrameFatalKind,
+        msg: String,
+        embedded: bool,
+        document: bool,
+    ) {
+        if kind == super::frame::FrameFatalKind::Swapchain
+            && let Some(window) = self.window.clone()
+        {
+            self.handle_swapchain_error(event_loop, &window, &msg);
+            return;
+        }
+        if self.gpu_loss_policy == crate::GpuLossPolicy::Terminal {
+            self.enter_terminal_gpu_loss(msg);
+            return;
+        }
+        if kind == super::frame::FrameFatalKind::CpuPaint {
+            self.fail_gpu_fatal(event_loop, crate::GpuFallbackStage::Init, &msg, &msg);
+            return;
+        }
+        super::error(
+            &msg,
+            self.window.as_ref().and_then(|w| w.html_canvas()).as_ref(),
+            embedded,
+            document,
+        );
+        self.end(event_loop);
     }
 
     /// Terminates the web app after a fatal GPU failure: restores borrowed page/canvas inline

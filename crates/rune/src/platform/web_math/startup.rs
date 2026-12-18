@@ -269,6 +269,42 @@ pub(crate) fn initial_web_suspended(
     hidden_or_detached || css_size.0 <= 0.0 || (!fit_height && css_size.1 <= 0.0)
 }
 
+/// Whether a `SurfaceHealthEffect::ReportGaveUp` (or swapchain acquisition failure) should record
+/// a pending `Loss::SwapchainError` to trigger CPU fallback or fatal reporting.
+///
+/// Skips when the GPU device is already lost (so `device.lost` recovery owns it) or when an
+/// earlier loss is already queued.
+#[inline]
+pub(crate) const fn should_report_surface_loss(gpu_lost: bool, has_pending_loss: bool) -> bool {
+    !gpu_lost && !has_pending_loss
+}
+
+/// Initial wake action at the end of web app or island startup once `start_covered` and
+/// `initial_suspended` are resolved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WebStartupWake {
+    /// Visible and non-zero at startup: request the initial rAF redraw.
+    RequestRedraw,
+    /// Suspended at startup (`0x0`, `display: none`, or detached): clear any cached non-zero
+    /// `old_size` to `0x0` and re-arm `ResizeObserver` so returning to that same size still emits
+    /// `WindowEvent::Resized`.
+    ResetCachedSize,
+    /// Covered with a non-zero box (hidden tab or occluded): wait for reveal.
+    WaitForReveal,
+}
+
+/// Chooses the post-startup wake action from `start_covered` and `initial_suspended`.
+#[inline]
+pub(crate) const fn web_startup_wake(start_covered: bool, initial_suspended: bool) -> WebStartupWake {
+    if !start_covered {
+        WebStartupWake::RequestRedraw
+    } else if initial_suspended {
+        WebStartupWake::ResetCachedSize
+    } else {
+        WebStartupWake::WaitForReveal
+    }
+}
+
 /// Returns the final `is_intersecting` state from a chronologically ordered
 /// `IntersectionObserverEntry` batch (so rapid `[hide, reveal]` batches observe `reveal`).
 #[cfg(test)]

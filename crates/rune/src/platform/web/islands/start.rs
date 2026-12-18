@@ -697,8 +697,12 @@ impl IslandManager {
             *slot.running.borrow_mut() = Some(run);
             if should_unmount {
                 failed_ids.push(slot.id);
-            } else if !start_covered {
-                slot.window.request_redraw();
+            } else {
+                match web_math::web_startup_wake(start_covered, initial_suspended) {
+                    web_math::WebStartupWake::RequestRedraw => slot.window.request_redraw(),
+                    web_math::WebStartupWake::ResetCachedSize => slot.window.reset_cached_size(),
+                    web_math::WebStartupWake::WaitForReveal => {}
+                }
             }
         }
         for id in failed_ids {

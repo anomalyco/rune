@@ -182,6 +182,10 @@ pub trait WindowExtWebSys {
     fn prevent_default(&self) -> bool;
     /// Sets whether default browser event handling is prevented on this canvas.
     fn set_prevent_default(&self, prevent_default: bool);
+    /// Clears cached canvas dimensions to `0x0` and re-arms `ResizeObserver` so returning from a
+    /// transient `0x0` or hidden layout to the prior size still emits `WindowEvent::Resized`.
+    #[doc(hidden)]
+    fn reset_cached_size(&self) {}
 }
 
 macro_rules! on_web {
@@ -203,6 +207,9 @@ impl WindowExtWebSys for Window {
     fn prevent_default(&self) -> bool { on_web!(self.inner.web_prevent_default(), else true) }
     fn set_prevent_default(&self, prevent_default: bool) {
         on_web!(self.inner.web_set_prevent_default(prevent_default), else { let _ = prevent_default; })
+    }
+    fn reset_cached_size(&self) {
+        on_web!(self.inner.web_reset_cached_size(), else {})
     }
 }
 

@@ -1,6 +1,8 @@
 //! Web GPU quiet-frame gating, unchanged-frame skipping (resting and offscreen text-fill ticks),
 //! and `Running::last_presented` reconciliation extracted from `platform/web/frame.rs`.
 
+use rune_window::platform::web::WindowExtWebSys;
+
 use crate::frame::host_step::{FrameHost, Gate, StepInfo};
 use crate::window::{Presented, rest};
 
@@ -16,6 +18,50 @@ use super::super::web_math::{
 };
 
 impl WebFrameHost<'_> {
+    pub(super) fn has_scheduled_gpu_recovery(&self) -> bool {
+        match &self.r.draw {
+            Draw::Gpu(side) => {
+                side.gpu.is_lost()
+                    || matches!(
+                        super::super::gpu::surface_health(side),
+                        web_math::SurfaceHealth::WaitingRetry { .. }
+                            | web_math::SurfaceHealth::Unconfigured
+                    )
+            }
+            Draw::ContextLost => true,
+            Draw::Cpu { .. } | Draw::HandingOver(_) | Draw::TerminalFailed | Draw::Moving => false,
+        }
+    }
+
+    pub(super) fn note_cpu_paint_error(
+        &mut self,
+        why: crate::render::cpu_boot::NeedsGpu,
+        size: (u32, u32),
+        reason: web_math::draw_mode::CpuReason,
+    ) {
+        self.drawn = false;
+        self.r.cpu_blocked_on_gpu = true;
+        self.r.note_covered_dirty();
+        self.cpu_needs_gpu_at = Some(self.now.unwrap_or_else(crate::time::Instant::now));
+        let hidden = self
+            .window
+            .html_canvas()
+            .as_ref()
+            .is_some_and(super::super::health::canvas_hidden_or_detached);
+        let covered = hidden || self.r.is_covered_now();
+        if web_math::cpu_canvas::should_fail_cpu_pre_present(
+            self.r.presented,
+            self.r.suspended,
+            covered,
+            size,
+            reason,
+        ) {
+            self.fatal_error =
+                Some(format!("CPU canvas could not paint initial frame ({})", why.name()));
+            self.fatal_kind = super::FrameFatalKind::CpuPaint;
+        }
+    }
+
     pub(super) fn quiet_gate(&mut self) -> Gate {
         let kind = self.r.draw.kind();
         if matches!(web_math::web_frame_gate(false, kind, false), Gate::Skip) {

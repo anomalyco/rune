@@ -95,6 +95,8 @@ pub(in crate::platform::web) fn configure_surface(side: &GpuSide) {
     let retry_due = side.retry_due.clone();
     let proxy = side.proxy.clone();
     let window_key = side.window_key.clone();
+    let gpu_lost = side.gpu.lost_flag();
+    let lost = side.lost.clone();
     crate::window::configure_then(&side.surface, &side.gpu, &side.config, move |res| {
         let ok = res.is_ok();
         if !ok {
@@ -132,7 +134,7 @@ pub(in crate::platform::web) fn configure_surface(side: &GpuSide) {
                 }
                 SurfaceHealthEffect::ReportGaveUp(err) => {
                     let msg = format!(
-                        "web canvas surface gave up after {CONFIGURE_MAX_FAILURES} failures, waiting for resize: {err}"
+                        "web canvas surface gave up after {CONFIGURE_MAX_FAILURES} failures: {err}"
                     );
                     web_sys::console::error_1(&format!("rune: {msg}").into());
                     rune_core::diagnostic::emit(
@@ -142,6 +144,13 @@ pub(in crate::platform::web) fn configure_surface(side: &GpuSide) {
                         window_key.as_deref(),
                         &msg,
                     );
+                    let is_gpu_lost = gpu_lost.load(std::sync::atomic::Ordering::Acquire);
+                    let mut slot = lost.borrow_mut();
+                    if web_math::should_report_surface_loss(is_gpu_lost, slot.is_some()) {
+                        *slot = Some(super::Loss::SwapchainError(msg));
+                        drop(slot);
+                        proxy.send_event(Wake::App).ok();
+                    }
                 }
                 SurfaceHealthEffect::ScheduleRetry { attempt, delay } => {
                     let retry_due = retry_due.clone();

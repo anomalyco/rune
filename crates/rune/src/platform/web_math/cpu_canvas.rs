@@ -654,6 +654,36 @@ pub(crate) const fn can_take_pending_gpu(
     mode.can_take_pending_gpu(presented, cpu_blocked_on_gpu, start, webgl_restoring)
 }
 
+/// Whether a `CpuCanvas::paint` `Err(NeedsGpu)` before Frame 0 must surface as a fatal error
+/// instead of waiting silently for a GPU backend that will never arrive.
+///
+/// Waits while initial GPU startup (`PendingGpu`), bounded WebGPU recovery (`WebGpuRecovering`),
+/// or WebGL2 context restore (`WebGlLost`) is still active, and skips once presented or while the
+/// canvas is suspended, covered, or zero-sized (waiting for `ResizeObserver` or reveal).
+#[inline]
+pub(crate) const fn should_fail_cpu_pre_present(
+    presented: bool,
+    suspended: bool,
+    covered: bool,
+    size: (u32, u32),
+    reason: super::draw_mode::CpuReason,
+) -> bool {
+    use super::draw_mode::CpuReason;
+    !presented
+        && !suspended
+        && !covered
+        && size.0 > 0
+        && size.1 > 0
+        && matches!(
+            reason,
+            CpuReason::CpuOnly
+                | CpuReason::InitFailed
+                | CpuReason::ShaderFailed
+                | CpuReason::HandoverTimedOut
+                | CpuReason::WebGpuExhausted
+        )
+}
+
 #[cfg(test)]
 #[path = "cpu_canvas_tests.rs"]
 mod tests;

@@ -71,6 +71,11 @@ impl Browser {
                     }
                     let tier = r.draw.cpu_render_tier();
                     upgrade_redraw |= r.app.rt_mut().set_render_tier(tier) | r.in_canvas.set_cpu_render_tier(tier);
+                    if r.cpu_blocked_on_gpu && !r.presented {
+                        r.frame_touch.mark_full();
+                        r.note_covered_dirty();
+                        upgrade_redraw = true;
+                    }
                     fallback = Some((stage, why, r.window_key.clone()));
                     false
                 }
