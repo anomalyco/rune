@@ -2,6 +2,8 @@
 //! Text Replacement) applied on user typing as standalone undoable edit steps, matching
 //! native macOS `NSTextView` semantics.
 
+use rune_text_types::segmenter::{GeneralCategory, general_category};
+
 use super::*;
 
 const EN_DASH: &str = "\u{2013}";
@@ -193,20 +195,55 @@ pub(crate) fn smart_dash_match(before: &str, insert_start: usize) -> Option<(usi
     }
 }
 
-/// Whether `ch` immediately before the first space of a double-space can end a sentence and
+/// Whether `ch` (a base scalar after stripping trailing combining marks) can end a sentence and
 /// trigger `". "` substitution. Excludes whitespace, sentence/clause punctuation, and the inline
 /// pill sentinel `'\u{FFFC}'`.
 #[inline]
 fn is_period_preceding_char(ch: char) -> bool {
-    ch.is_alphanumeric() || matches!(ch, ')' | ']' | '}' | '"' | '\'' | '\u{201D}' | '\u{2019}')
+    ch.is_alphanumeric()
+        || matches!(ch, '"' | '\'')
+        || matches!(
+            general_category(ch),
+            GeneralCategory::ClosePunctuation | GeneralCategory::FinalPunctuation
+        )
+}
+
+/// Whether a non-ASCII extended grapheme cluster is a pictographic emoji (excluding punctuation
+/// pictographs such as `‼`/`⁉`), a regional-indicator flag, or a keycap sequence.
+#[inline]
+fn is_period_preceding_emoji(cluster: &str) -> bool {
+    let is_keycap = cluster.contains('\u{20E3}')
+        && matches!(cluster.as_bytes().first(), Some(b'0'..=b'9' | b'#' | b'*'));
+    is_keycap
+        || cluster.chars().any(|c| {
+            (rune_text_types::is_pictographic(c)
+                && general_category(c) != GeneralCategory::OtherPunctuation)
+                || matches!(c, '\u{1F1E6}'..='\u{1F1FF}')
+        })
 }
 
 #[inline]
 fn has_period_preceding_char(text: &str, space_start: usize) -> bool {
+    let bytes = text.as_bytes();
     // An ASCII `' '` byte guarantees `space_start` is a valid UTF-8 char boundary.
-    space_start > 0
-        && text.as_bytes().get(space_start) == Some(&b' ')
-        && text[..space_start].chars().next_back().is_some_and(is_period_preceding_char)
+    if space_start == 0 || bytes.get(space_start) != Some(&b' ') {
+        return false;
+    }
+    let prev = bytes[space_start - 1];
+    if prev.is_ascii() {
+        return prev.is_ascii_alphanumeric() || matches!(prev, b')' | b']' | b'}' | b'"' | b'\'');
+    }
+    let start = prev_char(text, space_start);
+    let cluster = &text[start..space_start];
+    if cluster
+        .chars()
+        .rev()
+        .find(|&c| !general_category(c).is_mark())
+        .is_some_and(is_period_preceding_char)
+    {
+        return true;
+    }
+    is_period_preceding_emoji(cluster)
 }
 
 /// Whether typing `c` terminates a word and triggers user text replacements.

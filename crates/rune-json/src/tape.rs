@@ -140,6 +140,21 @@ impl Tape {
         self.unique_keys = false;
     }
 
+    /// Clears scratch state and returns `(words, arena)` with both heap
+    /// allocations intact (for example, so a caller can volatile-zeroize
+    /// numeric tape words and escaped strings across their full capacity before
+    /// freeing them, including after a parse error cleared their lengths).
+    #[must_use]
+    pub fn clear_and_take_buffers(&mut self) -> (Vec<u64>, String) {
+        self.frames.clear();
+        self.keys.clear();
+        self.unique_keys = false;
+        (
+            core::mem::take(&mut self.words),
+            core::mem::take(&mut self.arena),
+        )
+    }
+
     /// Shrinks internal buffers to fit their current contents.
     pub fn shrink_to_fit(&mut self) {
         self.words.shrink_to_fit();
@@ -196,6 +211,18 @@ impl Tape {
         options: ParseOptions,
     ) -> Result<Node<'a>, JsonError> {
         crate::parser::parse_into_with(self, input, options)
+    }
+
+    /// Parses `input` like [`Self::parse_with`], leaving partially written `words` and `arena`
+    /// lengths intact on error instead of calling [`Self::clear`] so callers can wipe live
+    /// entries and full spare capacity via [`Self::clear_and_take_buffers`] before returning.
+    #[doc(hidden)]
+    pub fn parse_with_retain_on_error<'a>(
+        &'a mut self,
+        input: &'a str,
+        options: ParseOptions,
+    ) -> Result<Node<'a>, JsonError> {
+        crate::parser::parse_into_with_mode(self, input, options, false)
     }
 
     #[inline]

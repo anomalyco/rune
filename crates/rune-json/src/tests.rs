@@ -887,3 +887,42 @@ fn value_convenience_predicates_and_into_array() {
         assert_eq!(non_array.into_array(), None);
     }
 }
+
+#[test]
+fn clear_and_take_buffers_preserves_capacities_after_parse_and_error() {
+    let mut tape = Tape::new();
+    let root = tape
+        .parse(r#"{"k":"hello\nworld","n":123456789012345}"#)
+        .unwrap();
+    assert_eq!(
+        root.get("k").and_then(crate::Node::as_str),
+        Some("hello\nworld")
+    );
+    assert_eq!(
+        root.get("n").and_then(crate::Node::as_u64),
+        Some(123_456_789_012_345)
+    );
+    let word_cap = tape.word_capacity();
+    let arena_cap = tape.arena_capacity();
+    assert!(word_cap >= tape.len());
+    assert!(arena_cap >= "hello\nworld".len());
+    let (words, arena) = tape.clear_and_take_buffers();
+    assert!(tape.is_empty());
+    assert_eq!(tape.word_capacity(), 0);
+    assert_eq!(tape.arena_len(), 0);
+    assert_eq!(tape.arena_capacity(), 0);
+    assert_eq!(words.capacity(), word_cap);
+    assert!(words.contains(&123_456_789_012_345));
+    assert_eq!(arena.capacity(), arena_cap);
+    assert_eq!(arena, "hello\nworld");
+
+    let mut failing = Tape::with_capacity(16, 64);
+    assert!(failing.parse(r#"{"n":987654321,"k":"secret\n"#).is_err());
+    assert!(failing.is_empty());
+    assert_eq!(failing.arena_len(), 0);
+    let (failing_words, failing_arena) = failing.clear_and_take_buffers();
+    assert_eq!(failing.word_capacity(), 0);
+    assert_eq!(failing.arena_capacity(), 0);
+    assert!(failing_words.capacity() >= 16);
+    assert!(failing_arena.capacity() >= 64);
+}

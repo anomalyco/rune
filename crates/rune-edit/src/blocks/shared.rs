@@ -21,6 +21,11 @@ impl<T> SharedSlice<T> {
     }
 
     #[inline]
+    pub(crate) fn get_mut(&mut self) -> Option<&mut [T]> {
+        self.0.as_mut().and_then(Arc::get_mut)
+    }
+
+    #[inline]
     pub(crate) fn clear(&mut self) {
         self.0 = None;
     }
