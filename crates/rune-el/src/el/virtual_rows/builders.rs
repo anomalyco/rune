@@ -303,6 +303,41 @@ impl El {
         self
     }
 
+    /// Keeps every item of a virtual list ([`El::virtual_rows`], [`El::virtualize`],
+    /// [`El::virtual_cols`], or [`El::virtual_grid`]) mounted when its total item count is at most
+    /// `cap` (`0`, the default, disables this policy and uses the normal overscan window).
+    ///
+    /// Preserves known heights, stamp caching, [`El::virtual_rows_append_only`], scroll anchoring,
+    /// and strictly viewport-only [`El::on_visible_rows`], [`El::on_fully_visible_rows`], and
+    /// [`El::on_visible_rows_detail`] reporting (reporting only rows overlapping the real scroll
+    /// viewport, not `0..count`) without exceeding [`El::virtual_overscan`]'s cap. Once the item
+    /// count exceeds `cap`, the list reverts to its normal overscan window. When active, all
+    /// `0..count` items mount in one pass regardless of [`El::virtual_fill`]; mounted offscreen
+    /// rows behave like overscanned rows in layout and accessibility (including any `rune-a11y`
+    /// scroll-clipping filter and offscreen state).
+    ///
+    /// ```
+    /// # use rune::{GrowthSpec, ScrollSpec, col, text};
+    /// # struct App { rows: Vec<String> }
+    /// # let s = App { rows: vec!["row-0".into()] };
+    /// # let _ =
+    /// col().scroll(ScrollSpec { stick_bottom: false }).grow(1.0).child(
+    ///     col().key("rows").growth(GrowthSpec::default())
+    ///         .virtual_rows(
+    ///             s.rows.len(),
+    ///             80.0,
+    ///             |s: &App, i| s.rows[i].as_str().into(),
+    ///             |s: &App, i| text(&s.rows[i]),
+    ///         )
+    ///         .virtual_keep_mounted_up_to(200),
+    /// )
+    /// # ;
+    /// ```
+    pub fn virtual_keep_mounted_up_to(mut self, cap: usize) -> Self {
+        self.cold_mut().virtual_keep_mounted_up_to = cap;
+        self
+    }
+
     /// Sets how an index-built virtual list ([`El::virtual_rows`], [`El::virtual_cols`], or
     /// [`El::virtual_grid`]) fills its offscreen overscan window after mounting the visible
     /// viewport.

@@ -154,6 +154,8 @@ impl std::ops::DerefMut for ElCold {
     #[doc(hidden)] pub virtual_selection_skip_eager: bool,
     /// [`El::virtual_overscan`](crate::El::virtual_overscan), clamped `(overscan, edge)` in viewports.
     #[doc(hidden)] pub virtual_overscan: Option<(f32, f32)>,
+    /// [`El::virtual_keep_mounted_up_to`](crate::El::virtual_keep_mounted_up_to); `0` disables.
+    #[doc(hidden)] pub virtual_keep_mounted_up_to: usize,
     /// [`El::virtual_fill`](crate::El::virtual_fill), offscreen overscan fill policy.
     #[doc(hidden)] pub virtual_fill: crate::el::VirtualFill,
     /// [`El::virtual_row_heights`](crate::El::virtual_row_heights).
@@ -260,7 +262,7 @@ impl Empty for ElRare {
         growth: None, virtual_estimate: None, virtual_axis: None, virtual_grid: None,
         virtual_grid_full_rows: None,
         virtual_rows: None, virtual_rows_version: None, virtual_rows_prefix_version: None, virtual_rows_append_only: false,
-        virtual_selection_skip_eager: false, virtual_overscan: None, virtual_fill: crate::el::VirtualFill::Budgeted, virtual_row_heights: None,
+        virtual_selection_skip_eager: false, virtual_overscan: None, virtual_keep_mounted_up_to: 0, virtual_fill: crate::el::VirtualFill::Budgeted, virtual_row_heights: None,
         virtual_row_heights_version: None, virtual_row_estimates: None,
         virtual_row_estimates_version: None, virtual_row_set_pos: None, virtual_row_labels: None,
         virtual_sticky_headers: None, virtual_visible_inset: None, virtual_items: None, retained: None, retained_layer: None,

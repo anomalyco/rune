@@ -237,6 +237,16 @@ impl VirtualList {
     #[doc(hidden)] pub fn select_with(&mut self, offset: f64, pinned: bool, budget: SelectBudget<'_>, committing: bool) {
         let max = self.camera_max_offset();
         let offset = if pinned { max } else if self.nested && self.passed { offset } else { offset.min(max) };
+        if self.keeps_all_mounted() {
+            let disable = pinned || self.passed || !self.anchors_at(offset);
+            self.anchor_offset = (!disable).then_some(offset);
+            self.anchor = if disable { None } else { self.anchor_at(offset) };
+            if committing {
+                self.overscan_fill = OverscanFill::Settled;
+            }
+            self.place(0..self.row_count());
+            return;
+        }
         let (pad, gap, vp, est) = (self.pad_start_f64(), f64::from(self.gap), f64::from(self.viewport), f64::from(self.estimate));
         let (mut full_start, full_end) = self.overscan(offset);
         if pinned {

@@ -175,6 +175,7 @@ impl Measurement<'_> {
         v.anchor_off_top = !v.no_anchor && (el.cold.scroll_edges.anchor_off_top() || scroll_anchor_off_top);
         v.selection.skip_eager_selection = el.cold.virtual_selection_skip_eager;
         let overscan_changed = v.set_overscan(el.cold.virtual_overscan);
+        let keep_changed = v.set_keep_mounted_up_to(el.cold.virtual_keep_mounted_up_to);
         let fill_changed = v.set_fill_mode(el.cold.virtual_fill);
         let sticky_changed = v.set_sticky_headers(el.cold.virtual_sticky_headers.clone());
         v.set_visible_inset(el.cold.virtual_visible_inset);
@@ -236,6 +237,7 @@ impl Measurement<'_> {
                 && raw_scroll_offset == 0.0
                 && !force_all
                 && !eager_fill
+                && !v.keeps_all_mounted_for(rows.count)
                 && !is_rtl
                 && !scroll_ctx.resize_proportion
                 && !has_pending_scroll_request
@@ -278,6 +280,7 @@ impl Measurement<'_> {
                 && !held
                 && !force_all
                 && !eager_fill
+                && !v.keeps_all_mounted_for(rows.count)
                 && !is_rtl
                 && !scroll_ctx.resize_proportion
                 && !has_pending_scroll_request
@@ -638,7 +641,7 @@ impl Measurement<'_> {
         // viewport, as skipping the commit would: re-picking the overscan for a viewport that
         // changed since would build rows the handler had nothing to do with.
         v.prefix_bootstrap = None;
-        if self.hold_windows && !restored && same && !sole_changed && !overscan_changed && !fill_changed && !sticky_changed && !grid_cols_changed && !heights_changed && !estimates_changed && self.pass.spreads_rows() && !force_all && !v.needs_window(offset, pinned) {
+        if self.hold_windows && !restored && same && !sole_changed && !overscan_changed && !keep_changed && !fill_changed && !sticky_changed && !grid_cols_changed && !heights_changed && !estimates_changed && self.pass.spreads_rows() && !force_all && !v.needs_window(offset, pinned) {
             v.hold(offset, pinned);
         } else {
             v.select_with(offset, pinned, budget, self.committing);
