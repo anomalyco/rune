@@ -118,48 +118,7 @@ pub struct TabReorder {
     pub to: usize,
 }
 
-/// A drop that landed tab `id` onto another tab `target_id`
-/// ([`TabStrip::on_drop_onto`](super::TabStrip::on_drop_onto)).
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct TabDropOnto {
-    pub id: String,
-    pub index: usize,
-    pub target_id: String,
-    pub target_index: usize,
-}
-
-/// A tab dragged off the strip and released: the app opens it in a window of its own.
-#[derive(Clone, Debug, PartialEq)]
-pub struct TabTearOut {
-    pub id: String,
-    pub index: usize,
-    /// Pointer travel since the press, in points.
-    pub offset: [f32; 2],
-    /// Where it was released, in window points.
-    pub window_point: Option<[f32; 2]>,
-    /// The same point on the desktop in physical pixels (`Drag::screen_point`), for placing the
-    /// new window under the pointer. `None` headless.
-    pub screen_point: Option<(i32, i32)>,
-}
-
-/// The pointer moving a torn-out tab, or bringing it back to the strip (`torn` false), while
-/// the button is still down: the app can open the tab's window now and move it with the
-/// pointer, so the drag carries on in the new window ([`TabDragState::hand_off`](super::TabDragState::hand_off)).
-#[derive(Clone, Debug, PartialEq)]
-pub struct TabTearMove {
-    pub id: String,
-    pub index: usize,
-    /// Off the strip; false once the tab came back within the reattach distance.
-    pub torn: bool,
-    /// Where the press landed in the tab, in points from its top-left: where the pointer sits
-    /// in the tab the new window shows.
-    pub grab: [f32; 2],
-    /// The pointer in window points.
-    pub window_point: [f32; 2],
-    /// The pointer on the desktop in physical pixels. `None` headless.
-    pub screen_point: Option<(i32, i32)>,
-}
+pub use rune_headless::{TabDropOnto, TabTearMove, TabTearOut};
 
 /// What a strip knows of a tab it may not build ([`TabStrip::lazy_tabs`](super::TabStrip::lazy_tabs)):
 /// its id, and what sets its length along the strip and keeps it built. Construct via

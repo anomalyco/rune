@@ -116,6 +116,13 @@ impl El {
         self.handlers.on_middle_press = Some(handler);
         self
     }
+
+    /// Chains a middle-click handler after any [`El::on_middle_press`] already installed on this
+    /// element without altering its role.
+    pub fn chain_on_middle_press<M>(mut self, handler: impl IntoPressHandler<M>) -> Self {
+        let _ = into_press::chain_press_into(&mut self.handlers.on_middle_press, handler);
+        self
+    }
     /// Installs a pointer-only primary press handler for a non-empty modifier chord (`Alt+click`,
     /// `Cmd+click`, `Ctrl+Shift+click`, etc.) without promoting the element's role to `"button"`,
     /// advertising an AccessKit `Click` action, taking keyboard focus, or showing pressed paint.

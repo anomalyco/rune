@@ -198,25 +198,7 @@ pub enum TabDragMode {
     },
 }
 
-/// A strip's tear-out gesture: dragging a tab or group this far across the strip detaches it, and
-/// bringing it back within `reattach_distance` docks it again.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct TearOutSpec {
-    /// Points across the strip before a drag detaches (36 for a horizontal strip, 48 vertical).
-    pub detach_distance: f32,
-    /// Points across the strip within which a torn-out tab or group rejoins the reorder (24).
-    pub reattach_distance: f32,
-    /// Whether the strip's only tab (or only group) tears out too (false). Set it when a window's
-    /// last tab or group can go to another window's strip, as a browser's can, and the window it
-    /// leaves then closes.
-    pub lone: bool,
-}
-
-impl Default for TearOutSpec {
-    fn default() -> Self {
-        Self { detach_distance: 36.0, reattach_distance: 24.0, lone: false }
-    }
-}
+pub use rune_headless::TearOutSpec;
 
 /// One tab's place in the gesture: its index, the range it reorders in, its own pitch, and the
 /// strip's per-tab pitches and drop-onto settings.
