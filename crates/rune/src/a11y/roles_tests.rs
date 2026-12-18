@@ -394,6 +394,17 @@ fn canonical_table_preserves_web_and_warning_projections() {
     assert_eq!(focus_role(Role::ColumnHeader), "columnheader");
     assert_eq!(focus_role(Role::RowHeader), "rowheader");
     assert_eq!(focus_role(Role::Image), "img");
+    assert_eq!(focus_role(Role::ListBox), "listbox");
+    assert_eq!(focus_role(Role::Menu), "menu");
+    assert_eq!(focus_role(Role::MenuBar), "menubar");
+    assert_eq!(focus_role(Role::Tree), "tree");
+    assert_eq!(focus_role(Role::TabList), "tablist");
+    assert_eq!(focus_role(Role::TabPanel), "tabpanel");
+    assert_eq!(focus_role(Role::RadioGroup), "radiogroup");
+    assert_eq!(focus_role(Role::Toolbar), "toolbar");
+    assert_eq!(focus_role(Role::Grid), "grid");
+    assert_eq!(focus_role(Role::TreeGrid), "treegrid");
+    assert_eq!(focus_role(Role::Document), "document");
     assert_eq!(focus_role(Role::List), "group");
 }
 
