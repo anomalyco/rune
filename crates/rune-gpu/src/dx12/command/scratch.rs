@@ -4,7 +4,7 @@ use rune_core::FxHashMap;
 
 use crate::dx12::pipeline::{Dx12BindGroup, Dx12ComputePipeline, Dx12RenderPipeline};
 use crate::dx12::upload::{Dx12Buffer, Dx12Texture, Dx12TextureView, UploadSlabPin, UploadSlice};
-use crate::win_com::d3d12::{D3D12_RESOURCE_STATES, ID3D12Resource};
+use crate::win_com::d3d12::{D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_STATES, ID3D12Resource};
 
 use super::init::RecordedLazyInit;
 use super::{Dx12QuerySet, PendingBarrier, validate};
@@ -16,12 +16,22 @@ use super::{Dx12QuerySet, PendingBarrier, validate};
 pub(super) const SCRATCH_VEC_RETAIN_CAP: usize = 1024;
 /// Maximum retained capacity per pooled scratch `FxHashMap` after `clear()`.
 pub(super) const SCRATCH_MAP_RETAIN_CAP: usize = 512;
+/// Minimum retained capacity per barrier scratch `Vec` after `finish_barrier_flush()`.
+pub(super) const BARRIER_RETAIN_FLOOR: usize = 64;
 
 #[inline]
 fn clear_and_cap_vec<T>(vec: &mut Vec<T>) {
     vec.clear();
     if vec.capacity() > SCRATCH_VEC_RETAIN_CAP {
         vec.shrink_to(SCRATCH_VEC_RETAIN_CAP);
+    }
+}
+
+#[inline]
+fn clear_and_trim_barrier_vec<T>(vec: &mut Vec<T>, used: usize) {
+    vec.clear();
+    if vec.capacity() > used.saturating_mul(4).max(BARRIER_RETAIN_FLOOR) {
+        vec.shrink_to(used.saturating_mul(2).max(BARRIER_RETAIN_FLOOR));
     }
 }
 
@@ -188,6 +198,9 @@ pub(crate) struct RecordedBufferState {
 pub(crate) struct Dx12EncoderScratch {
     pub(crate) retained: RetainedResources,
     pub(super) pending_barriers: Vec<PendingBarrier>,
+    /// Transient D3D12 barrier batch reused across `flush_pending_barriers` calls; always cleared
+    /// immediately after `ResourceBarrier` so no borrowed `ManuallyDrop` COM pointer lingers.
+    pub(super) raw_barriers: Vec<D3D12_RESOURCE_BARRIER>,
     pub(super) local_tex_states: FxHashMap<usize, RecordedTextureStates>,
     pub(super) local_buf_states: FxHashMap<usize, RecordedBufferState>,
     pub(super) local_lazy_init: FxHashMap<usize, RecordedLazyInit>,
@@ -203,6 +216,7 @@ impl Dx12EncoderScratch {
         let Self {
             retained,
             pending_barriers,
+            raw_barriers,
             local_tex_states,
             local_buf_states,
             local_lazy_init,
@@ -212,12 +226,32 @@ impl Dx12EncoderScratch {
         } = self;
         retained.clear();
         clear_and_cap_vec(pending_barriers);
+        clear_and_cap_vec(raw_barriers);
         clear_and_cap_map(local_tex_states);
         clear_and_cap_map(local_buf_states);
         clear_and_cap_map(local_lazy_init);
         clear_and_cap_vec(initial_tex_states);
         clear_and_cap_vec(initial_buf_states);
         clear_and_cap_vec(lazy_init_ops);
+    }
+
+    /// Returns the number of queued barriers, clearing and reserving `raw_barriers` when non-zero.
+    #[inline]
+    pub(super) fn prepare_raw_barriers(&mut self) -> usize {
+        let used = self.pending_barriers.len();
+        if used != 0 {
+            self.raw_barriers.clear();
+            self.raw_barriers.reserve(used);
+        }
+        used
+    }
+
+    /// Clears `pending_barriers` and `raw_barriers` after `ResourceBarrier`, trimming either
+    /// buffer only after a burst far above `used` and [`BARRIER_RETAIN_FLOOR`].
+    #[inline]
+    pub(super) fn finish_barrier_flush(&mut self, used: usize) {
+        clear_and_trim_barrier_vec(&mut self.pending_barriers, used);
+        clear_and_trim_barrier_vec(&mut self.raw_barriers, used);
     }
 
     /// Drains local per-encoder tracking maps into the submit-time vectors without dropping either
@@ -238,6 +272,7 @@ impl Dx12EncoderScratch {
     pub(crate) fn is_empty(&self) -> bool {
         self.retained.is_empty()
             && self.pending_barriers.is_empty()
+            && self.raw_barriers.is_empty()
             && self.local_tex_states.is_empty()
             && self.local_buf_states.is_empty()
             && self.local_lazy_init.is_empty()
@@ -246,3 +281,7 @@ impl Dx12EncoderScratch {
             && self.lazy_init_ops.is_empty()
     }
 }
+
+#[cfg(test)]
+#[path = "scratch_tests.rs"]
+mod tests;

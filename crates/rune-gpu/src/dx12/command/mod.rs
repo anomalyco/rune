@@ -41,6 +41,7 @@ use std::ops::Range;
 use std::ptr;
 use std::sync::Arc;
 
+use rune_alloc::{SmallBuf, SmallVec};
 use rune_win32::Win32::Foundation::RECT;
 use crate::win_com::{SendCom, d3d12::*};
 
@@ -48,8 +49,6 @@ use crate::dx12::device::Dx12Device;
 use crate::dx12::upload::{Dx12Buffer, Dx12Texture, Dx12TextureView};
 use crate::dx12::{Dx12Error, borrow_interface_temporarily, map_texture_format, set_debug_name};
 use crate::types;
-
-const BARRIER_RETAIN_FLOOR: usize = 64;
 
 #[inline]
 pub(crate) const fn is_pure_generic_read_state(state: D3D12_RESOURCE_STATES) -> bool {
@@ -397,14 +396,11 @@ impl Dx12CommandEncoder {
     pub(super) fn flush_pending_barriers(&mut self) {
         let Some(list) = self.list.as_ref() else { return };
         let scratch = self.scratch.as_deref_mut().expect("scratch live before finish");
-        if scratch.pending_barriers.is_empty() {
-            return;
-        }
-        let used = scratch.pending_barriers.len();
-        let mut raw_barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(used);
+        let used = scratch.prepare_raw_barriers();
+        if used == 0 { return; }
         for b in &scratch.pending_barriers {
             if b.is_uav {
-                raw_barriers.push(D3D12_RESOURCE_BARRIER {
+                scratch.raw_barriers.push(D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
                     Anonymous: D3D12_RESOURCE_BARRIER_0 {
@@ -415,7 +411,7 @@ impl Dx12CommandEncoder {
                     },
                 });
             } else {
-                raw_barriers.push(D3D12_RESOURCE_BARRIER {
+                scratch.raw_barriers.push(D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
                     Anonymous: D3D12_RESOURCE_BARRIER_0 {
@@ -432,14 +428,8 @@ impl Dx12CommandEncoder {
             scratch.retained.raw_resources.push(b.resource.clone());
         }
         // SAFETY: `raw_barriers` slice and all borrowed resources remain live during `ResourceBarrier`.
-        unsafe { list.ResourceBarrier(&raw_barriers) };
-        scratch.pending_barriers.clear();
-        let cap = scratch.pending_barriers.capacity();
-        if cap > used.saturating_mul(4).max(BARRIER_RETAIN_FLOOR) {
-            scratch
-                .pending_barriers
-                .shrink_to(used.saturating_mul(2).max(BARRIER_RETAIN_FLOOR));
-        }
+        unsafe { list.ResourceBarrier(&scratch.raw_barriers) };
+        scratch.finish_barrier_flush(used);
     }
 
     pub fn write_timestamp(&mut self, query_set: &Dx12QuerySet, query_index: u32) -> Result<(), Dx12Error> {
@@ -536,9 +526,9 @@ impl Dx12CommandEncoder {
         if let Some((qs, idx)) = begin_ts {
             pass::validate_timestamp_write(qs.ty, qs.count, idx)?;
         }
-        let mut validated_colors = Vec::with_capacity(active_len);
+        let mut validated_colors = SmallBuf::<_, 8>::with_capacity(active_len);
         let mut resolves = Vec::new();
-        let mut pending_lazy = Vec::new();
+        let mut pending_lazy = init::PendingLazyBuf::new();
         let (mut vp_w, mut vp_h) = (0u32, 0u32);
 
         for ca in desc.color_attachments[..active_len].iter().flatten() {
@@ -609,7 +599,7 @@ impl Dx12CommandEncoder {
         )?;
         self.commit_prepared_lazy_init(inline_clears, &pending_lazy);
 
-        let mut raw_rtvs = Vec::with_capacity(validated_colors.len());
+        let mut raw_rtvs = SmallVec::<_, 8>::with_capacity(validated_colors.len());
         for &(ca, rtv) in &validated_colors {
             self.queue_texture_view(ca.view, D3D12_RESOURCE_STATE_RENDER_TARGET);
             let retained = self.retained_mut();

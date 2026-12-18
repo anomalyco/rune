@@ -342,9 +342,11 @@ pub type Dx12MappedRange<'a> = Dx12BufferView<'a>;
 pub type Dx12MappedRangeMut<'a> = Dx12BufferViewMut<'a>;
 
 type MapAsyncCb = Box<dyn FnOnce(Result<(), types::BufferAsyncError>) + Send>;
-type PendingMapSlot = Arc<Mutex<Option<(u64, MapAsyncCb)>>>;
+type PendingMapCb = Mutex<Option<(u64, MapAsyncCb)>>;
+#[cfg(test)]
+type PendingMapSlot = Arc<PendingMapCb>;
 
-fn take_pending_map_cb(slot: &PendingMapSlot, expected_gen: u64) -> Option<MapAsyncCb> {
+fn take_pending_map_cb(slot: &PendingMapCb, expected_gen: u64) -> Option<MapAsyncCb> {
     let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
     if guard.as_ref().is_some_and(|(stored_gen, _)| *stored_gen == expected_gen) {
         guard.take().map(|(_, cb)| cb)
@@ -355,7 +357,7 @@ fn take_pending_map_cb(slot: &PendingMapSlot, expected_gen: u64) -> Option<MapAs
 
 fn cancel_pending_map(
     st: &mut BufferMapState,
-    pending_map_cb: &PendingMapSlot,
+    pending_map_cb: &PendingMapCb,
     event: BufferMapEvent,
 ) -> Option<MapAsyncCb> {
     let eff = st.step(event);
@@ -367,7 +369,7 @@ fn cancel_pending_map(
 
 fn complete_pending_map(
     map_state: &Mutex<BufferMapState>,
-    pending_map_cb: &PendingMapSlot,
+    pending_map_cb: &PendingMapCb,
     expected_gen: u64,
     ok: bool,
 ) {
@@ -502,12 +504,17 @@ impl Dx12Buffer {
         };
         drop(stale_cb);
         if let Some((sub, expected_gen)) = awaiting {
-            let map_state = Arc::clone(&self.map_state);
-            let pending_map_cb = Arc::clone(&self.pending_map_cb);
+            let inner = Arc::clone(&self.inner);
             sync.push_map_callback(PendingMapCallback {
                 submission: sub,
                 callback: Box::new(move |res| {
-                    complete_pending_map(&map_state, &pending_map_cb, expected_gen, res.is_ok());
+                    complete_pending_map(
+                        &inner.map_state,
+                        &inner.pending_map_cb,
+                        expected_gen,
+                        res.is_ok(),
+                    );
+                    drop(inner);
                 }),
             });
         }

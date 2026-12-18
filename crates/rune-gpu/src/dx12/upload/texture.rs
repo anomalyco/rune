@@ -3,7 +3,10 @@
 
 #![allow(unsafe_code)]
 
+use std::ops::Deref;
 use std::sync::{Arc, Mutex, OnceLock};
+
+use rune_alloc::SmallVec;
 
 use crate::win_com::DXGI_SAMPLE_DESC;
 use crate::win_com::d3d12::*;
@@ -21,13 +24,21 @@ use crate::dx12::{
 use crate::lazy_init::LazyInit;
 use crate::types;
 
-pub(crate) struct Dx12TextureInner {
-    _placed: Option<PlacedAllocation>,
+/// Builds per-subresource state storage without allocating for 0 or 1 subresources.
+#[inline]
+pub(super) fn init_subresource_states(
+    initial: D3D12_RESOURCE_STATES,
+    count: usize,
+) -> SmallVec<D3D12_RESOURCE_STATES, 1> {
+    match count {
+        0 => SmallVec::new(),
+        1 => SmallVec::from_array([initial]),
+        _ => SmallVec::from_vec(vec![initial; count]),
+    }
 }
 
-/// Concrete zero-vtable DX12 GPU texture with per-subresource state tracking.
-#[derive(Clone)]
-pub struct Dx12Texture {
+#[doc(hidden)]
+pub struct Dx12TextureInner {
     pub resource: ID3D12Resource,
     pub size: types::Extent3d,
     pub mip_level_count: u32,
@@ -37,12 +48,27 @@ pub struct Dx12Texture {
     pub format: types::TextureFormat,
     pub usage: types::TextureUsages,
     pub plane_slice: u32,
-    pub(crate) subresource_states: Arc<Mutex<Vec<D3D12_RESOURCE_STATES>>>,
+    pub(crate) subresource_states: Mutex<SmallVec<D3D12_RESOURCE_STATES, 1>>,
     pub(crate) lazy_init: Option<Arc<LazyInit>>,
-    pub(crate) copy_subrects: Arc<Mutex<Vec<[u32; 4]>>>,
+    pub(crate) copy_subrects: Mutex<Vec<[u32; 4]>>,
     pub(crate) device: ID3D12Device,
     pub(crate) heaps: Arc<DescriptorHeaps>,
+    _placed: Option<PlacedAllocation>,
+}
+
+/// Concrete zero-vtable DX12 GPU texture with per-subresource state tracking.
+#[derive(Clone)]
+pub struct Dx12Texture {
     pub(crate) inner: Arc<Dx12TextureInner>,
+}
+
+impl Deref for Dx12Texture {
+    type Target = Dx12TextureInner;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
 }
 
 /// Validates and resolves `(view_dim, mip_count, layer_count)` for `desc` against texture bounds,
@@ -165,21 +191,26 @@ impl Dx12Texture {
         let lazy_init = (class == HeapClass::RtDsTextures || placed.as_ref().is_some_and(|p| p.recycled))
             .then(|| Arc::new(LazyInit::new(mips, array_layers.saturating_mul(lazy_init_plane_count(desc.format)))));
         Ok(Self {
-            resource,
-            size: desc.size,
-            mip_level_count: mips,
-            array_layer_count: array_layers,
-            sample_count: desc.sample_count.max(1),
-            dimension: desc.dimension,
-            format: desc.format,
-            usage: desc.usage,
-            plane_slice: 0,
-            subresource_states: Arc::new(Mutex::new(vec![D3D12_RESOURCE_STATE_COMMON; sub_count])),
-            lazy_init,
-            copy_subrects: Arc::new(Mutex::new(Vec::new())),
-            device: device.clone(),
-            heaps: Arc::clone(heaps),
-            inner: Arc::new(Dx12TextureInner { _placed: placed }),
+            inner: Arc::new(Dx12TextureInner {
+                resource,
+                size: desc.size,
+                mip_level_count: mips,
+                array_layer_count: array_layers,
+                sample_count: desc.sample_count.max(1),
+                dimension: desc.dimension,
+                format: desc.format,
+                usage: desc.usage,
+                plane_slice: 0,
+                subresource_states: Mutex::new(init_subresource_states(
+                    D3D12_RESOURCE_STATE_COMMON,
+                    sub_count,
+                )),
+                lazy_init,
+                copy_subrects: Mutex::new(Vec::new()),
+                device: device.clone(),
+                heaps: Arc::clone(heaps),
+                _placed: placed,
+            }),
         })
     }
 
@@ -211,21 +242,23 @@ impl Dx12Texture {
         let planes = (plane_slice as usize).saturating_add(1).max(d3d12_plane_count(desc.format) as usize);
         let sub_count = (mips as usize) * (array_layers as usize) * planes;
         Self {
-            resource,
-            size: desc.size,
-            mip_level_count: mips,
-            array_layer_count: array_layers,
-            sample_count: desc.sample_count.max(1),
-            dimension: desc.dimension,
-            format: desc.format,
-            usage: desc.usage,
-            plane_slice,
-            subresource_states: Arc::new(Mutex::new(vec![initial_state; sub_count])),
-            lazy_init: None,
-            copy_subrects: Arc::new(Mutex::new(Vec::new())),
-            device,
-            heaps,
-            inner: Arc::new(Dx12TextureInner { _placed: None }),
+            inner: Arc::new(Dx12TextureInner {
+                resource,
+                size: desc.size,
+                mip_level_count: mips,
+                array_layer_count: array_layers,
+                sample_count: desc.sample_count.max(1),
+                dimension: desc.dimension,
+                format: desc.format,
+                usage: desc.usage,
+                plane_slice,
+                subresource_states: Mutex::new(init_subresource_states(initial_state, sub_count)),
+                lazy_init: None,
+                copy_subrects: Mutex::new(Vec::new()),
+                device,
+                heaps,
+                _placed: None,
+            }),
         }
     }
 

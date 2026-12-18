@@ -3,6 +3,7 @@
 
 #![allow(unsafe_code)]
 
+use std::ops::Deref;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, Weak};
@@ -16,16 +17,33 @@ use crate::dx12::sync::Dx12SyncState;
 use crate::dx12::{Dx12Error, borrow_interface_temporarily, set_debug_name};
 use crate::types;
 
-struct Dx12BufferInner {
-    resource: ID3D12Resource,
-    mapped_ptr: Option<NonNull<u8>>,
+#[doc(hidden)]
+pub struct Dx12BufferInner {
+    pub resource: ID3D12Resource,
+    pub gpu_va: u64,
+    size: u64,
+    pub usage: types::BufferUsages,
+    pub(crate) heap_type: D3D12_HEAP_TYPE,
+    pub(crate) needs_zero_init: AtomicBool,
+    pub(crate) mapped_ptr: Option<NonNull<u8>>,
+    pub(crate) creation_staging: Mutex<Option<super::UploadSlice>>,
+    pub(crate) last_used_serial: AtomicU64,
+    pub(crate) state: Mutex<D3D12_RESOURCE_STATES>,
+    pub(crate) map_state: Mutex<BufferMapState>,
+    pub(crate) map_leases: Mutex<ActiveMapLeases>,
+    pub(crate) map_gen: AtomicU64,
+    pub(crate) pending_map_cb:
+        Mutex<Option<(u64, Box<dyn FnOnce(Result<(), types::BufferAsyncError>) + Send>)>>,
+    pub(crate) host_write_lock: Mutex<()>,
+    pub(crate) sync: Weak<Dx12SyncState>,
     _placed: Option<PlacedAllocation>,
 }
 
-// SAFETY: `mapped_ptr` points into `resource`'s persistently mapped host memory; unmapped in `Drop`.
+// SAFETY: `mapped_ptr` points into `resource`'s persistently mapped host memory (unmapped in
+// `Drop`); every other field is `Send + Sync` or synchronized via `Mutex` / atomics.
 unsafe impl Send for Dx12BufferInner {}
 // SAFETY: access to `mapped_ptr` is synchronized via `BufferMapState`, `ActiveMapLeases`, and
-// `host_write_lock`.
+// `host_write_lock`; every other mutable field is wrapped in `Mutex` or an atomic.
 unsafe impl Sync for Dx12BufferInner {}
 
 impl Drop for Dx12BufferInner {
@@ -38,32 +56,23 @@ impl Drop for Dx12BufferInner {
 }
 
 /// Concrete zero-vtable DX12 GPU buffer.
+///
+/// Shares all synchronization and COM state inside a single `Arc<Dx12BufferInner>` while keeping
+/// `aligned_size` inline (16 bytes total) so cloned handles can override it independently in tests.
 #[derive(Clone)]
 pub struct Dx12Buffer {
-    pub resource: ID3D12Resource,
-    pub gpu_va: u64,
-    size: u64,
     pub(crate) aligned_size: u64,
-    pub usage: types::BufferUsages,
-    pub(crate) heap_type: D3D12_HEAP_TYPE,
-    pub(crate) needs_zero_init: Arc<AtomicBool>,
-    pub(crate) mapped_ptr: Option<NonNull<u8>>,
-    pub(crate) creation_staging: Arc<Mutex<Option<super::UploadSlice>>>,
-    pub(crate) last_used_serial: Arc<AtomicU64>,
-    pub(crate) state: Arc<Mutex<D3D12_RESOURCE_STATES>>,
-    pub(crate) map_state: Arc<Mutex<BufferMapState>>,
-    pub(crate) map_leases: Arc<Mutex<ActiveMapLeases>>,
-    pub(crate) map_gen: Arc<AtomicU64>,
-    pub(crate) pending_map_cb: Arc<Mutex<Option<(u64, Box<dyn FnOnce(Result<(), types::BufferAsyncError>) + Send>)>>>,
-    pub(crate) host_write_lock: Arc<Mutex<()>>,
-    pub(crate) sync: Weak<Dx12SyncState>,
-    inner: Arc<Dx12BufferInner>,
+    pub(crate) inner: Arc<Dx12BufferInner>,
 }
 
-// SAFETY: `mapped_ptr` is owned by `inner` and synchronized by `map_state`/`map_leases`/`host_write_lock`.
-unsafe impl Send for Dx12Buffer {}
-// SAFETY: all mutable state inside `Dx12Buffer` is synchronized via `Mutex` / atomics.
-unsafe impl Sync for Dx12Buffer {}
+impl Deref for Dx12Buffer {
+    type Target = Dx12BufferInner;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
 
 impl Dx12Buffer {
     pub(crate) fn new(
@@ -150,32 +159,27 @@ impl Dx12Buffer {
             BufferMapState::Unmapped
         };
         let inner = Arc::new(Dx12BufferInner {
-            resource: resource.clone(),
-            mapped_ptr,
-            _placed: placed,
-        });
-        Ok(Self {
             resource,
             gpu_va,
             size: desc.size,
-            aligned_size,
             usage: desc.usage,
             heap_type,
-            needs_zero_init: Arc::new(AtomicBool::new(
+            needs_zero_init: AtomicBool::new(
                 heap_type == D3D12_HEAP_TYPE_DEFAULT && !desc.mapped_at_creation && is_recycled,
-            )),
+            ),
             mapped_ptr,
-            creation_staging: Arc::new(Mutex::new(creation_staging)),
-            last_used_serial: Arc::new(AtomicU64::new(0)),
-            state: Arc::new(Mutex::new(initial_state)),
-            map_state: Arc::new(Mutex::new(initial_map_state)),
-            map_leases: Arc::new(Mutex::new(ActiveMapLeases::default())),
-            map_gen: Arc::new(AtomicU64::new(0)),
-            pending_map_cb: Arc::new(Mutex::new(None)),
-            host_write_lock: Arc::new(Mutex::new(())),
+            creation_staging: Mutex::new(creation_staging),
+            last_used_serial: AtomicU64::new(0),
+            state: Mutex::new(initial_state),
+            map_state: Mutex::new(initial_map_state),
+            map_leases: Mutex::new(ActiveMapLeases::default()),
+            map_gen: AtomicU64::new(0),
+            pending_map_cb: Mutex::new(None),
+            host_write_lock: Mutex::new(()),
             sync: Arc::downgrade(sync),
-            inner,
-        })
+            _placed: placed,
+        });
+        Ok(Self { aligned_size, inner })
     }
 
     #[inline]
@@ -253,3 +257,7 @@ impl Dx12Buffer {
         *cur = target;
     }
 }
+
+#[cfg(test)]
+#[path = "resource_tests.rs"]
+mod tests;
