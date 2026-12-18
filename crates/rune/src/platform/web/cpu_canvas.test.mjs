@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { putRgbaStrip } from './cpu_canvas.js';
+import { isMobileHost, putRgbaStrip } from './cpu_canvas.js';
 
 function makeImageData(width, height, fill = 0) {
     const data = new Uint8ClampedArray(width * height * 4);
@@ -295,4 +295,47 @@ test('putRgbaStrip copies directly into Uint8ClampedArray without reading data.b
     // Guard bytes outside the offset slice stay untouched.
     assert.deepEqual([...sentinel.slice(0, 8)], Array(8).fill(0xee));
     assert.deepEqual([...sentinel.slice(8 + w * h * 4)], Array(4).fill(0xee));
+});
+
+test('isMobileHost defaults conservative on mobile, tablet, iPadOS desktop mode, and unknown hosts', () => {
+    const mobileCases = [
+        null,
+        {},
+        false,
+        { platform: '', userAgent: '' },
+        { userAgentData: { mobile: true, platform: 'Android' } },
+        { userAgentData: { mobile: true, platform: 'Windows' } },
+        { userAgentData: { mobile: false, platform: 'Android' } },
+        { userAgentData: { mobile: false, platform: 'iOS' } },
+        { platform: 'iPhone', userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)' },
+        { platform: 'iPad', userAgent: 'Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X)' },
+        { platform: 'MacIntel', maxTouchPoints: 5, userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)' },
+        { platform: 'Linux armv8l', userAgent: 'Mozilla/5.0 (Android 15; Mobile; rv:162.0) Gecko/162.0 Firefox/162.0' },
+        { platform: 'Linux aarch64', userAgent: 'Mozilla/5.0 (Android 15; Tablet; rv:162.0) Gecko/162.0 Firefox/162.0' },
+    ];
+    for (const nav of mobileCases) {
+        assert.equal(isMobileHost(nav), true, `expected mobile: ${JSON.stringify(nav)}`);
+    }
+    const desktopCases = [
+        { userAgentData: { mobile: false, platform: 'Windows' }, maxTouchPoints: 10 },
+        { userAgentData: { mobile: false, platform: 'macOS' } },
+        { userAgentData: { mobile: false, platform: 'Linux' } },
+        { userAgentData: { mobile: false, platform: 'Chrome OS' } },
+        { userAgentData: { mobile: false, platform: 'Unknown' }, platform: 'Win32' },
+        { platform: 'Win32', userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:162.0) Gecko/20100101 Firefox/162.0' },
+        { platform: 'MacIntel', maxTouchPoints: 0, userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)' },
+        { platform: 'Linux x86_64', userAgent: 'Mozilla/5.0 (X11; Linux x86_64; rv:162.0) Gecko/20100101 Firefox/162.0' },
+    ];
+    for (const nav of desktopCases) {
+        assert.equal(isMobileHost(nav), false, `expected desktop: ${JSON.stringify(nav)}`);
+    }
+    // Missing globalThis.navigator defaults to mobile (conservative 256-row cap).
+    const desc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    Object.defineProperty(globalThis, 'navigator', { value: undefined, configurable: true });
+    try {
+        assert.equal(isMobileHost(), true);
+    } finally {
+        if (desc) Object.defineProperty(globalThis, 'navigator', desc);
+        else delete globalThis.navigator;
+    }
 });

@@ -46,28 +46,34 @@ fn dirty_rect_row_slice_clamps_bounds_and_computes_tight_row_range() {
 
 #[test]
 fn cpu_strip_height_caps_rows_and_bytes_and_strip_slices_cover_rects_exactly() {
-    assert_eq!(CPU_IMAGE_STRIP_MAX_ROWS, 512);
+    assert_eq!(CPU_IMAGE_STRIP_MAX_ROWS, 256);
+    assert_eq!(CPU_IMAGE_STRIP_DESKTOP_MAX_ROWS, 512);
     assert_eq!(CPU_IMAGE_STRIP_MAX_BYTES, 4 * 1024 * 1024);
-    assert_eq!(cpu_strip_height(1290, 1), 1);
-    assert_eq!(cpu_strip_height(1290, 120), 120);
-    assert_eq!(cpu_strip_height(1290, 512), 512);
-    assert_eq!(cpu_strip_height(1290, 2796), 512);
-    for (w, expected_rows) in [
-        (0u32, 512u32), (880, 512), (1290, 512), (2048, 512),
-        (2160, 485), (2732, 383), (3840, 273), (1_048_577, 1), (u32::MAX, 1),
+    assert_eq!(cpu_strip_height(1290, 1, true), 1);
+    assert_eq!(cpu_strip_height(1290, 120, true), 120);
+    assert_eq!(cpu_strip_height(1290, 256, true), 256);
+    assert_eq!(cpu_strip_height(1290, 2796, true), 256);
+    assert_eq!(cpu_strip_height(1290, 2796, false), 512);
+    for (w, mob, desk) in [
+        (0u32, 256u32, 512u32), (880, 256, 512), (1290, 256, 512), (2048, 256, 512),
+        (2160, 256, 485), (2732, 256, 383), (3840, 256, 273), (4096, 256, 256),
+        (4097, 255, 255), (1_048_577, 1, 1), (u32::MAX, 1, 1),
     ] {
-        assert_eq!(strip_max_rows(w), expected_rows, "strip_max_rows({w})");
+        assert_eq!(strip_max_rows(w, true), mob, "mobile strip_max_rows({w})");
+        assert_eq!(strip_max_rows(w, false), desk, "desktop strip_max_rows({w})");
     }
-    let desktop: Vec<_> = dirty_rect_strip_slices(2160, 1290, [0, 0, 2160, 1290], strip_max_rows(2160)).collect();
+    let desktop: Vec<_> = dirty_rect_strip_slices(2160, 1290, [0, 0, 2160, 1290], strip_max_rows(2160, false)).collect();
     assert_eq!(desktop.iter().map(|s| s.rh).collect::<Vec<_>>(), vec![485, 485, 320]);
     assert!((2160usize * 485 * 4) <= CPU_IMAGE_STRIP_MAX_BYTES);
+    let mobile_wide: Vec<_> = dirty_rect_strip_slices(2160, 1290, [0, 0, 2160, 1290], strip_max_rows(2160, true)).collect();
+    assert_eq!(mobile_wide.iter().map(|s| s.rh).collect::<Vec<_>>(), vec![256, 256, 256, 256, 256, 10]);
 
-    // Full 3x iPhone viewport (1290 x 2796): 5 strips of 512 rows + final 236-row strip = 6 chunks.
-    let full: Vec<_> = dirty_rect_strip_slices(1290, 2796, [0, 0, 1290, 2796], strip_max_rows(1290)).collect();
-    assert_eq!(full.len(), 6);
+    // Full 3x iPhone viewport (1290 x 2796): 10 strips of 256 rows + final 236-row strip = 11 chunks.
+    let full: Vec<_> = dirty_rect_strip_slices(1290, 2796, [0, 0, 1290, 2796], strip_max_rows(1290, true)).collect();
+    assert_eq!(full.len(), 11);
     let mut expected_y = 0u32;
     for (idx, strip) in full.iter().enumerate() {
-        let expected_h = if idx < 5 { 512 } else { 236 };
+        let expected_h = if idx < 10 { 256 } else { 236 };
         assert_eq!((strip.x0, strip.rw, strip.y0, strip.rh), (0, 1290, expected_y, expected_h));
         assert_eq!(strip.byte_start, expected_y as usize * 1290 * 4);
         assert_eq!(strip.byte_end, (expected_y + expected_h) as usize * 1290 * 4);
@@ -75,25 +81,25 @@ fn cpu_strip_height_caps_rows_and_bytes_and_strip_slices_cover_rects_exactly() {
     }
     assert_eq!(expected_y, 2796);
 
-    // Partial dirty rect with non-zero x0 and y0 spanning 3 strips: [100, 300, 500, 1412) on 1290 x 2796.
-    let partial: Vec<_> = dirty_rect_strip_slices(1290, 2796, [100, 300, 500, 1412], CPU_IMAGE_STRIP_MAX_ROWS).collect();
+    // Partial dirty rect with non-zero x0 and y0 spanning 3 strips: [100, 300, 500, 900) on 1290 x 2796.
+    let partial: Vec<_> = dirty_rect_strip_slices(1290, 2796, [100, 300, 500, 900], CPU_IMAGE_STRIP_MAX_ROWS).collect();
     assert_eq!(
         partial,
         vec![
-            DirtyRectUpload { x0: 100, y0: 300, rw: 400, rh: 512, byte_start: 300 * 1290 * 4, byte_end: 812 * 1290 * 4 },
-            DirtyRectUpload { x0: 100, y0: 812, rw: 400, rh: 512, byte_start: 812 * 1290 * 4, byte_end: 1324 * 1290 * 4 },
-            DirtyRectUpload { x0: 100, y0: 1324, rw: 400, rh: 88, byte_start: 1324 * 1290 * 4, byte_end: 1412 * 1290 * 4 },
+            DirtyRectUpload { x0: 100, y0: 300, rw: 400, rh: 256, byte_start: 300 * 1290 * 4, byte_end: 556 * 1290 * 4 },
+            DirtyRectUpload { x0: 100, y0: 556, rw: 400, rh: 256, byte_start: 556 * 1290 * 4, byte_end: 812 * 1290 * 4 },
+            DirtyRectUpload { x0: 100, y0: 812, rw: 400, rh: 88, byte_start: 812 * 1290 * 4, byte_end: 900 * 1290 * 4 },
         ],
     );
 
-    // Exact multiple of 512 rows and out-of-bounds clamping produce exact non-empty strips.
-    let exact: Vec<_> = dirty_rect_strip_slices(64, 1200, [8, 12, 80, 1036], CPU_IMAGE_STRIP_MAX_ROWS).collect();
+    // Exact multiple of 256 rows and out-of-bounds clamping produce exact non-empty strips.
+    let exact: Vec<_> = dirty_rect_strip_slices(64, 600, [8, 12, 80, 524], CPU_IMAGE_STRIP_MAX_ROWS).collect();
     assert_eq!(exact.len(), 2);
-    assert_eq!((exact[0].x0, exact[0].y0, exact[0].rw, exact[0].rh), (8, 12, 56, 512));
-    assert_eq!((exact[1].x0, exact[1].y0, exact[1].rw, exact[1].rh), (8, 524, 56, 512));
+    assert_eq!((exact[0].x0, exact[0].y0, exact[0].rw, exact[0].rh), (8, 12, 56, 256));
+    assert_eq!((exact[1].x0, exact[1].y0, exact[1].rw, exact[1].rh), (8, 268, 56, 256));
 
     // Empty, inverted, out-of-bounds, or zero-height strip cap yield zero slices.
-    assert!(dirty_rect_strip_slices(64, 64, [10, 10, 10, 20], 512).next().is_none());
+    assert!(dirty_rect_strip_slices(64, 64, [10, 10, 10, 20], 256).next().is_none());
     assert!(dirty_rect_strip_slices(64, 64, [0, 0, 64, 64], 0).next().is_none());
 }
 
@@ -481,7 +487,7 @@ fn cpu_canvas_hide_releases_backing_and_next_paint_reallocates_cleanly() {
         if resized {
             buffer.clear();
             buffer.resize(w as usize * h as usize * 4, 0);
-            *strip_h = cpu_strip_height(w, h);
+            *strip_h = cpu_strip_height(w, h, true);
             painter.forget();
             *size = (w, h);
         }
@@ -546,7 +552,7 @@ fn cpu_canvas_hide_releases_backing_and_next_paint_reallocates_cleanly() {
     assert!(resized_resume, "resumed paint must detect size == (0, 0) != (w, h)");
     assert!(!blit_resume, "resumed paint must not self-blit from a cleared 0x0 canvas");
     assert_eq!(size, NATIVE_SIZE);
-    assert_eq!(strip_h, cpu_strip_height(NATIVE_SIZE.0, NATIVE_SIZE.1));
+    assert_eq!(strip_h, cpu_strip_height(NATIVE_SIZE.0, NATIVE_SIZE.1, true));
     let strips: Vec<_> = rects_resume
         .iter()
         .flat_map(|&r| dirty_rect_strip_slices(NATIVE_SIZE.0, NATIVE_SIZE.1, r, CPU_IMAGE_STRIP_MAX_ROWS))
@@ -808,14 +814,14 @@ fn swizzle_bgra_strip_to_rgba_matches_oracle_across_prime_widths_multi_strip_and
     }
     assert_eq!(&out[768 * 4..768 * 4 + 4], &[0, 0, 0, 0], "alpha=0 clears non-zero premul junk");
 
-    // 4. Multi-strip (> 512 rows) upload matches full-frame oracle pixel-for-pixel.
-    let (mw, mh) = (19u32, 560u32);
+    // 4. Multi-strip (> 256 rows) upload matches full-frame oracle pixel-for-pixel.
+    let (mw, mh) = (19u32, 300u32);
     let mut tall = vec![0u8; (mw * mh * 4) as usize];
     for (i, b) in tall.iter_mut().enumerate() {
         *b = ((i * 17 + 3) & 0xff) as u8;
     }
     let mut canvas = vec![0x33u8; (mw * mh * 4) as usize];
-    let strips: Vec<_> = dirty_rect_strip_slices(mw, mh, [3, 10, 16, 550], CPU_IMAGE_STRIP_MAX_ROWS).collect();
+    let strips: Vec<_> = dirty_rect_strip_slices(mw, mh, [3, 10, 16, 290], CPU_IMAGE_STRIP_MAX_ROWS).collect();
     assert_eq!(strips.len(), 2);
     for s in strips {
         assert_eq!(
@@ -832,7 +838,7 @@ fn swizzle_bgra_strip_to_rgba_matches_oracle_across_prime_widths_multi_strip_and
     for y in 0..mh as usize {
         for x in 0..mw as usize {
             let p = (y * mw as usize + x) * 4;
-            if (3..16).contains(&x) && (10..550).contains(&y) {
+            if (3..16).contains(&x) && (10..290).contains(&y) {
                 assert_eq!(&canvas[p..p + 4], &full_expected[p..p + 4], "strip ({x},{y})");
             } else {
                 assert_eq!(&canvas[p..p + 4], &[0x33; 4], "untouched ({x},{y})");

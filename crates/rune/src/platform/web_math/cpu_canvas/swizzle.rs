@@ -31,6 +31,26 @@ const fn swap_rb_u64(w: u64) -> u64 {
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline]
+fn load_v128(src: &[u8; 16]) -> core::arch::wasm32::v128 {
+    #[allow(unsafe_code)]
+    // SAFETY: `[u8; 16]` guarantees 16 readable bytes; `v128_load` allows unaligned wasm32 loads.
+    unsafe {
+        core::arch::wasm32::v128_load(src.as_ptr().cast())
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+fn store_v128(dst: &mut [u8; 16], v: core::arch::wasm32::v128) {
+    #[allow(unsafe_code)]
+    // SAFETY: `[u8; 16]` guarantees 16 writable bytes; `v128_store` allows unaligned wasm32 stores.
+    unsafe {
+        core::arch::wasm32::v128_store(dst.as_mut_ptr().cast(), v);
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
 fn swap_rb_16(v: core::arch::wasm32::v128) -> core::arch::wasm32::v128 {
     core::arch::wasm32::u8x16_shuffle::<2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15>(v, v)
 }
@@ -46,38 +66,22 @@ fn swizzle_opaque_row(src: &[u8], dst: &mut [u8]) {
     debug_assert_eq!(src.len() % 4, 0);
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     let (src, dst) = {
-        use core::arch::wasm32::{v128, v128_load, v128_store};
-        let simd64 = src.len() & !63;
-        let (s64, s_rem) = src.split_at(simd64);
-        let (d64, d_rem) = dst.split_at_mut(simd64);
-        for (sc, dc) in s64.chunks_exact(64).zip(d64.chunks_exact_mut(64)) {
-            let sp = sc.as_ptr();
-            let dp = dc.as_mut_ptr();
-            #[allow(unsafe_code)]
-            // SAFETY: `chunks_exact(64)` and `chunks_exact_mut(64)` guarantee 64 readable/writable
-            // bytes (`4 * 16`); `v128_load`/`v128_store` perform unaligned loads/stores on wasm32.
-            unsafe {
-                let v0 = v128_load(sp.cast::<v128>());
-                let v1 = v128_load(sp.add(16).cast::<v128>());
-                let v2 = v128_load(sp.add(32).cast::<v128>());
-                let v3 = v128_load(sp.add(48).cast::<v128>());
-                v128_store(dp.cast::<v128>(), swap_rb_16(v0));
-                v128_store(dp.add(16).cast::<v128>(), swap_rb_16(v1));
-                v128_store(dp.add(32).cast::<v128>(), swap_rb_16(v2));
-                v128_store(dp.add(48).cast::<v128>(), swap_rb_16(v3));
-            }
+        let (s_chunks, s_tail) = src.as_chunks::<16>();
+        let (d_chunks, d_tail) = dst.as_chunks_mut::<16>();
+        let (s4, s1) = s_chunks.as_chunks::<4>();
+        let (d4, d1) = d_chunks.as_chunks_mut::<4>();
+        for (sc, dc) in s4.iter().zip(d4.iter_mut()) {
+            let v0 = load_v128(&sc[0]);
+            let v1 = load_v128(&sc[1]);
+            let v2 = load_v128(&sc[2]);
+            let v3 = load_v128(&sc[3]);
+            store_v128(&mut dc[0], swap_rb_16(v0));
+            store_v128(&mut dc[1], swap_rb_16(v1));
+            store_v128(&mut dc[2], swap_rb_16(v2));
+            store_v128(&mut dc[3], swap_rb_16(v3));
         }
-        let simd16 = s_rem.len() & !15;
-        let (s16, s_tail) = s_rem.split_at(simd16);
-        let (d16, d_tail) = d_rem.split_at_mut(simd16);
-        for (sc, dc) in s16.chunks_exact(16).zip(d16.chunks_exact_mut(16)) {
-            #[allow(unsafe_code)]
-            // SAFETY: `chunks_exact(16)` and `chunks_exact_mut(16)` guarantee 16 readable/writable
-            // bytes; `v128_load`/`v128_store` perform unaligned loads/stores on wasm32.
-            unsafe {
-                let v = v128_load(sc.as_ptr().cast::<v128>());
-                v128_store(dc.as_mut_ptr().cast::<v128>(), swap_rb_16(v));
-            }
+        for (sc, dc) in s1.iter().zip(d1.iter_mut()) {
+            store_v128(dc, swap_rb_16(load_v128(sc)));
         }
         (s_tail, d_tail)
     };
@@ -124,26 +128,15 @@ fn swizzle_transparent_row(src: &[u8], dst: &mut [u8]) {
     debug_assert_eq!(src.len() % 4, 0);
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     let (src, dst) = {
-        use core::arch::wasm32::{
-            u32x4_all_true, u32x4_eq, u32x4_splat, v128, v128_and, v128_any_true, v128_load,
-            v128_store,
-        };
+        use core::arch::wasm32::{u32x4_all_true, u32x4_eq, u32x4_splat, v128_and, v128_any_true};
         let alpha_mask = u32x4_splat(0xff00_0000);
-        let simd16 = src.len() & !15;
-        let (s_head, s_tail) = src.split_at(simd16);
-        let (d_head, d_tail) = dst.split_at_mut(simd16);
-        for (sc, dc) in s_head.chunks_exact(16).zip(d_head.chunks_exact_mut(16)) {
-            #[allow(unsafe_code)]
-            // SAFETY: `chunks_exact(16)` guarantees 16 readable bytes; `v128_load` performs an
-            // unaligned load on wasm32.
-            let v = unsafe { v128_load(sc.as_ptr().cast::<v128>()) };
+        let (s_chunks, s_tail) = src.as_chunks::<16>();
+        let (d_chunks, d_tail) = dst.as_chunks_mut::<16>();
+        for (sc, dc) in s_chunks.iter().zip(d_chunks.iter_mut()) {
+            let v = load_v128(sc);
             let alphas = v128_and(v, alpha_mask);
             if u32x4_all_true(u32x4_eq(alphas, alpha_mask)) {
-                #[allow(unsafe_code)]
-                // SAFETY: `chunks_exact_mut(16)` guarantees 16 writable bytes for `v128_store`.
-                unsafe {
-                    v128_store(dc.as_mut_ptr().cast::<v128>(), swap_rb_16(v));
-                }
+                store_v128(dc, swap_rb_16(v));
             } else if !v128_any_true(alphas) {
                 dc.fill(0);
             } else {
@@ -223,6 +216,7 @@ pub(crate) fn swizzle_bgra_strip_to_rgba(
         return None;
     }
     if out_rgba.len() < out_len {
+        out_rgba.reserve_exact(out_len - out_rgba.len());
         out_rgba.resize(out_len, 0);
     }
     if x0 == 0 && rw == canvas_w {

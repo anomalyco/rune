@@ -57,15 +57,27 @@ fn swizzle_rows_match_scalar_oracle_across_lengths_0_to_140_pixels() {
 
             let mut opaque_dst = vec![0xaa; byte_len];
             swizzle_opaque_row(&src, &mut opaque_dst);
-            for (i, (s, d)) in src.chunks_exact(4).zip(opaque_dst.chunks_exact(4)).enumerate() {
+            for (i, (s, d)) in src
+                .chunks_exact(4)
+                .zip(opaque_dst.chunks_exact(4))
+                .enumerate()
+            {
                 // Opaque row swizzle swaps B and R while preserving alpha unchanged.
-                assert_eq!(d, &[s[2], s[1], s[0], s[3]], "opaque p={pattern} len_px={len_px} i={i}");
+                assert_eq!(
+                    d,
+                    &[s[2], s[1], s[0], s[3]],
+                    "opaque p={pattern} len_px={len_px} i={i}"
+                );
             }
 
             let mut trans_dst = vec![0x55; byte_len];
             swizzle_transparent_row(&src, &mut trans_dst);
             let mut ref_px = [0u8; 4];
-            for (i, (s, d)) in src.chunks_exact(4).zip(trans_dst.chunks_exact(4)).enumerate() {
+            for (i, (s, d)) in src
+                .chunks_exact(4)
+                .zip(trans_dst.chunks_exact(4))
+                .enumerate()
+            {
                 swizzle_premul_pixel(s, &mut ref_px);
                 assert_eq!(d, &ref_px, "transparent p={pattern} len_px={len_px} i={i}");
             }
@@ -134,4 +146,27 @@ fn swizzle_bgra_strip_preserves_high_water_length_across_smaller_strips() {
         None,
     );
     assert!(out.is_empty());
+}
+
+#[test]
+fn swizzle_bgra_strip_grows_exact_without_geometric_doubling() {
+    let mut out = Vec::new();
+    let initial_len = 1920 * 16 * 4;
+    let grown_len = 2048 * 16 * 4;
+    let initial = vec![0x33u8; initial_len];
+    let grown = vec![0x66u8; grown_len];
+
+    assert_eq!(
+        swizzle_bgra_strip_to_rgba(&initial, 1920, 0, 1920, 16, false, &mut out),
+        Some(initial_len),
+    );
+    assert_eq!(out.capacity(), initial_len);
+
+    // Growing slightly past the previous high-water mark must not double capacity (e.g. 2x).
+    assert_eq!(
+        swizzle_bgra_strip_to_rgba(&grown, 2048, 0, 2048, 16, false, &mut out),
+        Some(grown_len),
+    );
+    assert_eq!(out.capacity(), grown_len);
+    assert!(out.capacity() < initial_len * 2);
 }

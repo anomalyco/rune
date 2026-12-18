@@ -12,11 +12,15 @@ mod swizzle;
 pub(crate) use swizzle::swizzle_bgra_strip_to_rgba;
 
 /// Maximum height (in device pixels) of the reusable JS-heap `ImageData` strip held by
-/// `CpuCanvas`, paired with [`CPU_IMAGE_STRIP_MAX_BYTES`] so wide viewports never exceed the byte
-/// ceiling while desktop uploads issue fewer `putImageData` calls. At `1290 px` width (3x phone),
-/// `1290 * 512 * 4 = 2.52 MiB` (vs `13.76 MiB` full-viewport); at `2160 px` width, the 4 MiB cap
-/// selects `485` rows (`4.00 MiB`, 3 strips instead of 6 on `2160 x 1290`).
-pub(crate) const CPU_IMAGE_STRIP_MAX_ROWS: u32 = 512;
+/// `CpuCanvas` on mobile/tablet (and unknown) hosts. At `1290 px` width (3x phone viewport),
+/// `1290 * 256 * 4 = 1.26 MiB` instead of `13.76 MiB` for a full `1290 x 2796` viewport
+/// `ImageData`.
+pub(crate) const CPU_IMAGE_STRIP_MAX_ROWS: u32 = 256;
+
+/// Maximum height (in device pixels) of the reusable JS-heap `ImageData` strip on desktop hosts,
+/// still bounded by [`CPU_IMAGE_STRIP_MAX_BYTES`] so wide viewports never exceed 4 MiB while
+/// cutting `putImageData` calls (e.g. `485` rows / 3 strips instead of 6 at `2160 x 1290`).
+pub(crate) const CPU_IMAGE_STRIP_DESKTOP_MAX_ROWS: u32 = 512;
 
 /// Maximum byte size of a single reusable `CpuCanvas` RGBA strip (`ImageData` and Wasm
 /// `rgba_strip` each stay `<= 4 MiB` when `canvas_w * 4 <= 4 MiB`), preserving bounded mobile and
@@ -262,28 +266,35 @@ pub(crate) fn cpu_needs_backing_resize(
     cpu_size != target_size
 }
 
-/// Maximum strip height (in rows) for a canvas of width `canvas_w`, bounded by both
-/// [`CPU_IMAGE_STRIP_MAX_ROWS`] and [`CPU_IMAGE_STRIP_MAX_BYTES`] (always at least `1` row so an
-/// ultra-wide canvas still makes forward progress).
-pub(crate) const fn strip_max_rows(canvas_w: u32) -> u32 {
+/// Maximum strip height (in rows) for a canvas of width `canvas_w`, bounded by
+/// [`CPU_IMAGE_STRIP_MAX_ROWS`] (`256`) when `is_mobile` is `true` or
+/// [`CPU_IMAGE_STRIP_DESKTOP_MAX_ROWS`] (`512`) on desktop, and by
+/// [`CPU_IMAGE_STRIP_MAX_BYTES`] (always at least `1` row so an ultra-wide canvas still makes
+/// forward progress).
+pub(crate) const fn strip_max_rows(canvas_w: u32, is_mobile: bool) -> u32 {
+    let cap = if is_mobile {
+        CPU_IMAGE_STRIP_MAX_ROWS
+    } else {
+        CPU_IMAGE_STRIP_DESKTOP_MAX_ROWS
+    };
     let row_bytes = (canvas_w as u64) * 4;
     if row_bytes == 0 {
-        return CPU_IMAGE_STRIP_MAX_ROWS;
+        return cap;
     }
     let by_bytes = (CPU_IMAGE_STRIP_MAX_BYTES as u64) / row_bytes;
     if by_bytes <= 1 {
         1
-    } else if by_bytes >= CPU_IMAGE_STRIP_MAX_ROWS as u64 {
-        CPU_IMAGE_STRIP_MAX_ROWS
+    } else if by_bytes >= cap as u64 {
+        cap
     } else {
         by_bytes as u32
     }
 }
 
 /// Reusable strip `ImageData` height for a `canvas_w x canvas_h` canvas:
-/// `min(canvas_h, strip_max_rows(canvas_w))`.
-pub(crate) const fn cpu_strip_height(canvas_w: u32, canvas_h: u32) -> u32 {
-    let max_rows = strip_max_rows(canvas_w);
+/// `min(canvas_h, strip_max_rows(canvas_w, is_mobile))`.
+pub(crate) const fn cpu_strip_height(canvas_w: u32, canvas_h: u32, is_mobile: bool) -> u32 {
+    let max_rows = strip_max_rows(canvas_w, is_mobile);
     if canvas_h < max_rows {
         canvas_h
     } else {

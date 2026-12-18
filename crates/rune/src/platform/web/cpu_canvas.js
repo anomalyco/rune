@@ -1,6 +1,38 @@
+// Returns true on mobile/tablet (or unknown) hosts — including iPadOS desktop mode
+// (`MacIntel` with `maxTouchPoints > 1`) — so `CpuCanvas` keeps the conservative 256-row strip cap.
+export function isMobileHost(nav = globalThis.navigator) {
+    if (!nav || typeof nav !== 'object') return true;
+    if (nav.userAgentData?.mobile === true) return true;
+    const uad = typeof nav.userAgentData?.platform === 'string'
+        ? nav.userAgentData.platform.trim().toLowerCase()
+        : '';
+    const plat = typeof nav.platform === 'string' ? nav.platform.trim().toLowerCase() : '';
+    const ua = typeof nav.userAgent === 'string' ? nav.userAgent.toLowerCase() : '';
+    if (uad && uad !== 'unknown') {
+        if (/android|ios|iphone|ipad|ipod/.test(uad)) return true;
+        if (uad === 'windows' || uad === 'macos' || uad === 'linux'
+            || uad === 'chrome os' || uad === 'chromeos' || uad === 'chromium os') {
+            return false;
+        }
+    }
+    if (/iphone|ipad|ipod|android|mobile|windows phone|wince/.test(plat)
+        || /iphone|ipad|ipod|android|mobile|windows phone|wince/.test(ua)) {
+        return true;
+    }
+    if (plat === 'macintel' && typeof nav.maxTouchPoints === 'number' && nav.maxTouchPoints > 1) {
+        return true;
+    }
+    if (plat.includes('win') || plat.includes('mac') || plat.includes('linux')
+        || plat.includes('x11') || plat.includes('cros')) {
+        return false;
+    }
+    return !/windows|macintosh|mac os x|linux|cros/.test(ua);
+}
+
 // Uploads a pre-swizzled RGBA strip (`rw x chunkH`, tightly packed `rw * chunkH * 4` bytes) from
 // WASM memory through a bounded reusable JS-heap `ImageData` strip (`imgW x stripH`,
-// `stripH <= 512`, `<= 4 MiB`) via `putImageData(imageData, 0, dstY, x0, 0, rw, chunkH)`.
+// `stripH <= 256` on mobile/tablet, `<= 512` on desktop, `<= 4 MiB`) via
+// `putImageData(imageData, 0, dstY, x0, 0, rw, chunkH)`.
 //
 // Never retains `rgbaBytes` across calls because `wasm-bindgen` hands JS a transient `Uint8Array`
 // view into `WebAssembly.Memory` that detaches if Wasm linear memory grows.
