@@ -304,11 +304,13 @@ fn unique_rect_match(monitors: &[RandrMonitor], target: [f64; 4], tol: f64) -> O
                     .map(|m| monitor_hint(m, Some(NativeDisplayId::Wayland(id))))
             }
             DisplayTarget::Id(id) => {
-                let monitor = id.monitor()?;
-                if let Some(el) = event_loop && !el.available_monitors().any(|m| &m == monitor) {
-                    return None;
-                }
-                Some(monitor_hint(monitor, id.native_id()))
+                let stored = id.monitor()?;
+                let live = if let Some(el) = event_loop {
+                    Some(el.available_monitors().find(|m| id.matches_monitor(m))?)
+                } else {
+                    None
+                };
+                Some(monitor_hint(live.as_ref().unwrap_or(stored), id.native_id()))
             }
             DisplayTarget::Native(native) => match *native {
                 NativeDisplayId::X11Crtc(_) | NativeDisplayId::X11Output(_) => Some(DisplayHint {

@@ -367,7 +367,7 @@ fn display_from_monitor_id(
         position,
         size,
         scale,
-        primary: primary == Some(&monitor),
+        primary: primary.is_some_and(|p| crate::overlay::options::same_monitor(p, &monitor)),
     }
 }
 
