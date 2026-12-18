@@ -387,3 +387,39 @@ fn accordion_arrow_navigation_stays_within_owning_default_keyed_instance() {
     press(&mut rt, Key::Home);
     assert_eq!(focused_path(&rt).as_deref(), Some(b0.as_str()));
 }
+
+#[test]
+fn focus_in_keeps_literal_slash_key_distinct_from_canonical_focus_in_path() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        col()
+            .key("page")
+            .size(320.0, 160.0)
+            .child(col().key("row").child(Button::new("Nested").build(&k).key("trigger")))
+            .child(col().key("page/row").child(Button::new("Literal").build(&k).key("trigger")))
+    }
+    let focused_path = |rt: &Runtime<()>| rt.elements().into_iter().find(|e| e.focused).map(|e| e.path);
+
+    let mut rt = Runtime::new((), view, (320.0, 160.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    let nested = find_el(&rt, "/row/trigger").path;
+    let literal = find_el(&rt, "/#!page%2Frow/trigger").path;
+    let nested_scope = nested.strip_suffix("/trigger").unwrap().to_owned();
+    assert_eq!(nested_scope, "page/row");
+
+    // `focus_in("page/row", ...)` must match the literal `"page/row"` ancestor, not canonical `page/row`.
+    rt.update(|_, tx| tx.focus_in("page/row", "trigger", true));
+    settle(&mut rt);
+    assert_eq!(focused_path(&rt).as_deref(), Some(literal.as_str()));
+
+    // `focus_in_path` matches only the canonical path prefix.
+    rt.update(|_, tx| tx.focus_in_path("page/row", "trigger", true));
+    settle(&mut rt);
+    assert_eq!(focused_path(&rt).as_deref(), Some(nested.as_str()));
+
+    let literal_scope = literal.strip_suffix("/trigger").unwrap().to_owned();
+    rt.update(move |_, tx| tx.focus_in_path(literal_scope, "trigger", true));
+    settle(&mut rt);
+    assert_eq!(focused_path(&rt).as_deref(), Some(literal.as_str()));
+}

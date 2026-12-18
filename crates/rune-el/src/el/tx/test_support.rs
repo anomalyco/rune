@@ -237,7 +237,7 @@ impl<'a> Requested<'a> {
             key: key.as_str(),
             ring: *ring,
             kind: match ask {
-                FocusAsk::Focus => FocusKind::Focus,
+                FocusAsk::Focus | FocusAsk::FocusPath => FocusKind::Focus,
                 FocusAsk::WhenShown => FocusKind::WhenShown,
                 FocusAsk::Return => FocusKind::Return,
                 FocusAsk::NextIn => FocusKind::NextIn,

@@ -497,7 +497,7 @@ fn header_nav_handler(enabled_items: Rc<[(String, bool)]>, pos: usize) -> KeyHan
             Some(out)
         });
         match scoped {
-            Some(scope) => tx.focus_in(scope, "trigger", true),
+            Some(scope) => tx.focus_in_path(scope, "trigger", true),
             None => tx.focus_in(next_key.as_str(), "trigger", true),
         }
         true

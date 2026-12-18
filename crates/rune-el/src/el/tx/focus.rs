@@ -10,6 +10,7 @@ use crate::Tx;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)] pub enum FocusAsk {
     Focus,
+    FocusPath,
     WhenShown,
     Return,
     NextIn,
@@ -56,6 +57,24 @@ impl Tx {
     /// handle keyed `"grip"` inside each row of a list) never collide across rows.
     pub fn focus_in(&mut self, scope: impl Into<String>, key: impl Into<String>, ring: bool) {
         rune_core::render_used::mark_layer_isolation(); self.cold_mut().focus_to = Some((Some(scope.into()), key.into(), ring, FocusAsk::Focus));
+    }
+
+    /// [`Tx::focus_in`] scoped strictly to elements inside an ancestor whose canonical element
+    /// path equals or starts with `scope_path` (never falling back to literal ancestor keys).
+    #[doc(hidden)]
+    pub fn focus_in_path(
+        &mut self,
+        scope_path: impl Into<String>,
+        key: impl Into<String>,
+        ring: bool,
+    ) {
+        rune_core::render_used::mark_layer_isolation();
+        self.cold_mut().focus_to = Some((
+            Some(scope_path.into()),
+            key.into(),
+            ring,
+            FocusAsk::FocusPath,
+        ));
     }
 
     /// [`Tx::focus`] for an element that may not be shown yet: content still loading, a card that

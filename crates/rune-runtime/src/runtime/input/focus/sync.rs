@@ -208,17 +208,17 @@ impl RuntimeCore {
         let first_link = |j: usize| {
             (nodes[j].input.is_none() && links::link_count(&nodes[j]) > 0).then_some(0)
         };
-        let in_focus_scope = |j: usize, scope: Option<&str>| match scope {
+        let in_focus_scope = |j: usize, scope: Option<&str>, ask: crate::el::FocusAsk| match scope {
             None => true,
             Some("") => false,
             Some(s) => nodes[j]
                 .parent()
-                .is_some_and(|p| super::focus_scope_matches(&nodes[p].path, s)),
+                .is_some_and(|p| super::focus_scope_matches(&nodes[p].path, s, ask)),
         };
-        let link_target = |scope: Option<&str>, key: &str| {
+        let link_target = |scope: Option<&str>, key: &str, ask: crate::el::FocusAsk| {
             (0..nodes.len()).find_map(|j| {
                 if nodes[j].input.is_some() { return None; }
-                if !scope.is_none_or(|s| !s.is_empty() && super::focus_scope_matches(&nodes[j].path, s)) {
+                if !scope.is_none_or(|s| !s.is_empty() && super::focus_scope_matches(&nodes[j].path, s, ask)) {
                     return None;
                 }
                 let k = nodes[j].text()?.cold.links.iter().position(|l| l.id == key)?;
@@ -261,7 +261,7 @@ impl RuntimeCore {
                         .or_else(|| candidates.into_iter().next())
                         .map(|j| (j, first_link(j)))
                 });
-                let (j, link) = by_key.or_else(|| link_target(None, key).map(|(j, k)| (j, Some(k))))?;
+                let (j, link) = by_key.or_else(|| link_target(None, key, crate::el::FocusAsk::Return).map(|(j, k)| (j, Some(k))))?;
                 if pointer_return_blocked(j) {
                     restore_suppressed = true;
                     return None;
@@ -303,13 +303,13 @@ impl RuntimeCore {
         let asked = asked.and_then(|(scope, key, ring, ask)| {
             let scope_ref = scope.as_deref();
             let by_key = (0..nodes.len())
-                .find(|&j| nodes[j].key.as_deref() == Some(key.as_str()) && shown(j) && in_focus_scope(j, scope_ref))
+                .find(|&j| nodes[j].key.as_deref() == Some(key.as_str()) && shown(j) && in_focus_scope(j, scope_ref, ask))
                 .and_then(|anchor| {
                     (anchor..nodes.len()).take_while(|&j| node_in_subtree(nodes, j, anchor))
                         .find(|&j| within(&nodes[j].path, &nodes[anchor].path) && self.locally_focusable(&nodes[j]) && shown(j) && !ancestor_disabled(nodes, j))
                         .map(|j| (j, first_link(j)))
                 });
-            let (j, link) = by_key.or_else(|| link_target(scope_ref, key.as_str()).map(|(j, k)| (j, Some(k))))?;
+            let (j, link) = by_key.or_else(|| link_target(scope_ref, key.as_str(), ask).map(|(j, k)| (j, Some(k))))?;
             if ask == crate::el::FocusAsk::Return && !ring && pointer_return_blocked(j) {
                 return_suppressed = true;
                 return None;
@@ -412,6 +412,7 @@ impl RuntimeCore {
             .or_else(|| asked.as_ref().map(|(p, _, ring, ask)| {
                 let sel = match ask {
                     crate::el::FocusAsk::Focus
+                    | crate::el::FocusAsk::FocusPath
                     | crate::el::FocusAsk::WhenShown
                     | crate::el::FocusAsk::NextIn
                     | crate::el::FocusAsk::PreviousIn => true,
