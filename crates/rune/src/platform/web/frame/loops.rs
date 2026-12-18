@@ -23,15 +23,14 @@ pub(super) fn restore_cpu_if_flip_deferred(
     }
     let rt = app.rt_mut();
     crate::window::cpu_takes_atlases_back(rt);
-    rt.set_renderer_kind(crate::RendererKind::Cpu);
-    rt.set_gpu_adapter_info(None);
+    super::super::draw::sync_rt_cpu(rt, None);
     app.frame(0.0);
+    in_canvas.set_cpu_render_tier(None);
     if !in_canvas.manager.is_empty() {
         in_canvas.manager.for_each_rt_mut(|c| {
             if c.renderer_kind() != crate::RendererKind::Cpu {
                 crate::window::cpu_takes_atlases_back(c);
-                c.set_renderer_kind(crate::RendererKind::Cpu);
-                c.set_gpu_adapter_info(None);
+                super::super::draw::sync_rt_cpu(c, None);
             }
         });
         in_canvas.manager.sync_window_gpu_adapter_info(None, |_| false);
@@ -73,6 +72,7 @@ pub(super) fn paint_handover_cpu(
     let cap = cpu.cap().effective(!in_canvas.manager.has_visible());
     *drawn = cpu.paint(app, size, cap, false, 0.0, 0.0).is_ok();
     if *drawn {
+        in_canvas.set_cpu_render_tier(app.rt().render_tier());
         cpu.paint_in_canvas(in_canvas, size);
         *cpu_blocked_on_gpu = false;
     }

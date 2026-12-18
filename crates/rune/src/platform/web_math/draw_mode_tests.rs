@@ -682,3 +682,19 @@ fn pause_terminal_and_missing_cpu_canvas_preserve_invariants() {
         }
     }
 }
+
+#[test]
+fn cpu_reason_render_tier_distinguishes_pending_from_settled() {
+    for reason in ALL_CPU_REASONS {
+        let expected = match reason {
+            CpuReason::PendingGpu | CpuReason::WebGpuRecovering => None,
+            CpuReason::CpuOnly
+            | CpuReason::InitFailed
+            | CpuReason::ShaderFailed
+            | CpuReason::HandoverTimedOut
+            | CpuReason::WebGlLost
+            | CpuReason::WebGpuExhausted => Some(crate::RenderTier::SoftwareCpu),
+        };
+        assert_eq!(reason.render_tier(), expected, "unexpected render_tier for {reason:?}");
+    }
+}

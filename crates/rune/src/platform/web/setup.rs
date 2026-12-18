@@ -371,8 +371,7 @@ impl Browser {
                     }
                     let adapter_info = std::sync::Arc::new(side.gpu.adapter.get_info());
                     self.shared.set_gpu_adapter_info(Some(adapter_info.clone()));
-                    app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
-                    app.rt_mut().set_gpu_adapter_info(Some(adapter_info));
+                    super::draw::sync_rt_gpu(app.rt_mut(), Some(adapter_info));
                     Draw::Gpu(side)
                 }
                 Err(e) if !gpu_first => {
@@ -394,14 +393,11 @@ impl Browser {
                         return;
                     };
                     crate::render::cpu_boot::attach_text(&mut app.rt_mut().text.atlas);
+                    let reason = web_math::draw_mode::CpuReason::InitFailed;
                     self.shared.set_gpu_adapter_info(None);
-                    app.rt_mut().set_renderer_kind(crate::RendererKind::Cpu);
-                    app.rt_mut().set_gpu_adapter_info(None);
+                    super::draw::sync_rt_cpu(app.rt_mut(), reason.render_tier());
                     early_gpu_fallback = Some(e);
-                    Draw::Cpu {
-                        cpu,
-                        reason: web_math::draw_mode::CpuReason::InitFailed,
-                    }
+                    Draw::Cpu { cpu, reason }
                 }
                 Err(e) => {
                     if self.gpu_loss_policy == crate::GpuLossPolicy::Terminal {
@@ -434,10 +430,9 @@ impl Browser {
                 };
                 // The first frame's glyphs queue fills for the CPU painter.
                 crate::render::cpu_boot::attach_text(&mut app.rt_mut().text.atlas);
-                self.shared.set_gpu_adapter_info(None);
-                app.rt_mut().set_renderer_kind(crate::RendererKind::Cpu);
-                app.rt_mut().set_gpu_adapter_info(None);
                 let reason = web_math::draw_mode::CpuReason::for_start(self.start);
+                self.shared.set_gpu_adapter_info(None);
+                super::draw::sync_rt_cpu(app.rt_mut(), reason.render_tier());
                 let cpu = cpu.with_cap(web_math::cpu_canvas::CpuBackingCap::for_reason(reason));
                 Draw::Cpu { cpu, reason }
             }
@@ -501,6 +496,7 @@ impl Browser {
             initial_overlays,
         );
         in_canvas.manager.set_wall_start(now);
+        in_canvas.set_cpu_render_tier(draw.cpu_render_tier());
         app.rt_mut().set_gpu_resources_hosted(true);
         let window_handle = crate::WindowHandle::new(&window_key);
         let _memory = super::memory::Registration::register(
