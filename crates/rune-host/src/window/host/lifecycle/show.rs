@@ -167,9 +167,16 @@ impl Host {
                     self.sync_window_backdrop(true);
                 }
                 RevealEffect::Unminimize => {
+                    #[cfg(target_os = "macos")]
+                    self.sync_metal_surface_host_occluded(false);
                     if let Some(w) = &mut self.win {
                         #[cfg(target_os = "macos")]
-                        { restored_hidden |= w.restore_hidden_drawable_internal(); }
+                        {
+                            restored_hidden |= w.restore_hidden_drawable_internal();
+                            if !w.is_panel() {
+                                w.native.prime.arm_window(crate::time::now());
+                            }
+                        }
                         unminimize_window(w, true, restore_maximized);
                         #[cfg(target_os = "macos")]
                         self.native_handle.refresh_macos_minimized(&w.window);
@@ -304,8 +311,19 @@ impl Host {
             return;
         }
         #[cfg(target_os = "macos")]
-        if self.life.shown() && let Some(w) = self.win.as_mut() {
+        let unminimizing = if self.life.shown() && let Some(w) = self.win.as_mut() {
             let _ = w.restore_hidden_drawable_internal();
+            let was_min = w.is_minimized_native() && !w.is_panel();
+            if was_min {
+                w.native.prime.arm_window(crate::time::now());
+            }
+            was_min
+        } else {
+            false
+        };
+        #[cfg(target_os = "macos")]
+        if unminimizing {
+            self.sync_metal_surface_host_occluded(false);
         }
         let Some(w) = self.shown_win() else { return };
         unminimize_window(w, w.is_minimized_native(), false);

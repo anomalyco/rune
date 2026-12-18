@@ -525,7 +525,11 @@ impl Drop for PresumeShown {
     }
 }
 
+/// Whether `window` is ordered out (`!isVisible`) or lacks `NSWindowOcclusionState::Visible`.
 #[doc(hidden)] pub fn occlusion_hidden(window: &NSWindow) -> bool {
+    if !window.is_visible() {
+        return true;
+    }
     // SAFETY: a property read on the main thread.
     let state: usize = unsafe { msg_send![window, occlusionState] };
     state & OCCLUSION_VISIBLE == 0
