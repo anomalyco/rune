@@ -189,6 +189,18 @@ impl<'a, S: 'static> TabItem<'a, S> {
         /// drop-onto is disabled.
         [some] allow_drop_onto(allow: bool) => core.allow_drop_onto;
     }
+    /// Sets the tab's explicit unshrunk horizontal width in points in place of measuring its
+    /// title, for a tab that draws its own title (for example inside [`Self::decorate`]). Applies
+    /// to unpinned horizontal tabs in [`TabOverflow::Scroll`] and [`TabOverflow::ShrinkThenScroll`]
+    /// with [`TabStrip::intrinsic_widths`] enabled, clamped to the strip's min and max bounds.
+    /// Negative and non-finite values clamp to `0.0` before bound clamping. Ignored on pinned
+    /// tabs, vertical strips, and equal-width `ShrinkThenScroll`. For lazy strips past
+    /// [`BAND_PAST`], pass the same width on [`TabSlot::width`] so unbuilt tabs reserve matching
+    /// space.
+    pub fn width(mut self, points: f32) -> Self {
+        self.core.width = Some(crate::tokens::metrics::non_neg(points));
+        self
+    }
     /// Wraps the built tab: a context menu handler, a hover card's anchor, or a pane chip with
     /// `.on_drag(...).claims_drag_axis(vertical).touch_drag_axis(vertical)`.
     pub fn decorate(mut self, f: impl FnOnce(El, TabDensity) -> El + 'a) -> Self { self.core.wrap = Some(Box::new(f)); self }

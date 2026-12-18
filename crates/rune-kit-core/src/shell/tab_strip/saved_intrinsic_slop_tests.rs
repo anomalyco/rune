@@ -426,7 +426,7 @@ fn shrink_then_scroll_intrinsic_widths_lazy_over_band_past_does_not_double_shrin
         let _ = s.tick;
         let k = Kit::neutral(true);
         let slots: Vec<TabSlot<'static>> = (0..COUNT)
-            .map(|i| TabSlot { id: format!("t{i}").into(), pinned: false, two_line: false, keep: false })
+            .map(|i| TabSlot::new(format!("t{i}")))
             .collect();
         let strip = TabStrip::new("lazy-strip", TabOrientation::Horizontal)
             .overflow(TabOverflow::ShrinkThenScroll {

@@ -669,7 +669,7 @@ fn lazy_strip_over_band_past_respects_per_tab_allow_drop_onto_overrides() {
     fn view(s: &LazyApp, _: &mut rune::Cx<LazyApp>) -> El {
         let k = Kit::neutral(true);
         let slots: Vec<TabSlot<'static>> = (0..COUNT)
-            .map(|i| TabSlot { id: format!("t{i}").into(), pinned: false, two_line: false, keep: false })
+            .map(|i| TabSlot::new(format!("t{i}")))
             .collect();
         let (opt_out, opt_in) = (s.opt_out_idx, s.opt_in_idx);
         let strip = TabStrip::new("lazy", TabOrientation::Horizontal)
