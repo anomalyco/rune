@@ -140,9 +140,12 @@ impl Win {
                 }
                 // A frame right after order-in can read as occluded before AppKit's commit
                 // lands, and launchers drop native occlusion events.
-                self.native.prime.arm();
+                self.native.prime.arm_panel();
                 return;
             }
+            // A frame right after order-in can read as occluded before AppKit's commit lands;
+            // keep presuming shown until AppKit reports occlusion or `REVEAL_PRIME_LIMIT` expires.
+            self.native.prime.arm_window(crate::time::now());
             if !focus {
                 crate::platform::macos::show_without_focus(&self.window);
                 return;
