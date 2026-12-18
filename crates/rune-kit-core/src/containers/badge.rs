@@ -1,6 +1,6 @@
 //! Badge / tag (`@opencode/ui` data-display/badge) and Divider (`layout/divider`).
 
-use rune::{Color, Direction, El, Icon, TextStyle, el, icon, row, text};
+use rune::{Color, Direction, El, Icon, Orientation, TextStyle, el, icon, row, text};
 
 use crate::Kit;
 
@@ -72,9 +72,9 @@ impl Badge {
             font_override: None,
             text_mode: BadgeTextMode::SingleLine,
             dir: None,
-            role: Some("status"),
+            role: None,
             a11y_label: None,
-            a11y_children: false,
+            a11y_children: true,
             leading: None,
             trailing: None,
             fill_override: None,
@@ -102,16 +102,17 @@ impl Badge {
         self.leading = Some(BadgeLeading::Icon(i));
         self
     }
-    /// Leading element before the label (a status dot, swatch, or custom glyph). Hidden from
-    /// assistive technology by default so the status node reads its label cleanly; pass
-    /// [`Self::a11y_children`] with `true` to expose it. Replaces any prior [`Self::icon`].
+    /// Leading element before the label (a status dot, swatch, or custom glyph). Exposed to
+    /// assistive technology by default so semantic controls remain reachable; mark decorative
+    /// slots with [`El::a11y_hidden`] or pass [`Self::a11y_children`]`(false)`. Replaces any prior
+    /// [`Self::icon`].
     pub fn leading(mut self, el: El) -> Self {
         self.leading = Some(BadgeLeading::El(el));
         self
     }
-    /// Trailing element after the label (a count, dismiss button, or custom glyph). Hidden from
-    /// assistive technology by default so the status node reads its label cleanly; pass
-    /// [`Self::a11y_children`] with `true` to expose interactive or semantic controls.
+    /// Trailing element after the label (a count, dismiss button, or custom glyph). Exposed to
+    /// assistive technology by default so interactive controls (such as dismiss buttons) remain
+    /// reachable; pass [`Self::a11y_children`]`(false)` to hide decorative slots.
     pub fn trailing(mut self, el: El) -> Self {
         self.trailing = Some(el);
         self
@@ -150,14 +151,14 @@ impl Badge {
         self.font_override = Some(style);
         self
     }
-    /// Sets the badge's accessible role (default `Some("status")`). `None` or a blank string
-    /// removes the live status role so static tags do not announce as live regions.
+    /// Sets the badge's accessible role (default `None` so static badges and tags do not announce
+    /// as polite live regions). Pass `Some("status")` to opt in to a polite live status region.
     pub fn role(mut self, role: Option<&'static str>) -> Self {
         self.role = role.and_then(|r| (!r.trim().is_empty()).then_some(r));
         self
     }
-    /// Shorthand for `.role(None)`: removes the default live `role="status"` so static chips and
-    /// tags expose their text without live-region announcements.
+    /// Shorthand for `.role(None)`: clears any accessible role so static chips and tags expose
+    /// their text without live-region announcements (also the default).
     pub fn non_live(mut self) -> Self {
         self.role = None;
         self
@@ -168,9 +169,9 @@ impl Badge {
         self.a11y_label = crate::nonblank(label);
         self
     }
-    /// Keeps custom [`Self::leading`] elements, [`Self::trailing`] controls, and the label text
-    /// visible to assistive technology (default `false`, where decorative slots stay hidden).
-    /// Leading vector [`Self::icon`] glyphs remain decorative and hidden.
+    /// Controls whether custom [`Self::leading`] and [`Self::trailing`] elements stay visible to
+    /// assistive technology (default `true`, so dismiss buttons remain reachable). Leading vector
+    /// [`Self::icon`] glyphs always remain decorative and hidden.
     pub fn a11y_children(mut self, exposed: bool) -> Self {
         self.a11y_children = exposed;
         self
@@ -342,7 +343,11 @@ impl Divider {
     pub fn build(self, k: &Kit) -> El {
         let thickness = k.divider_thickness();
         let e = el().role("separator").fill(k.c.border_base);
-        if self.vertical { e.w(thickness).h_full() } else { e.h(thickness).w_full() }
+        if self.vertical {
+            e.orientation(Orientation::Vertical).w(thickness).h_full()
+        } else {
+            e.h(thickness).w_full()
+        }
     }
 }
 

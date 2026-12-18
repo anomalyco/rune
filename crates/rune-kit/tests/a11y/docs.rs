@@ -59,6 +59,54 @@ fn an_in_progress_task_reads_as_a_mixed_checkbox() {
 }
 
 #[test]
+fn task_item_keeps_links_and_nested_lists_navigable_beside_checkbox() {
+    fn view(_: &App, _: &mut Cx<App>) -> El {
+        col().w(600.0).child(
+            Markdown::new("- [ ] Read [the guide](https://example.com/guide)\n  - [x] Subtask\n")
+                .on_link(|s: &mut App, url| s.chosen = Some(url.to_owned()))
+                .on_task(|s: &mut App, _, _, checked| s.on = checked)
+                .build(&kit())
+                .key("doc"),
+        )
+    }
+    let mut rt = mount(App::default(), view);
+    let tree = rt.accessibility_json();
+    let lists = with_role(&tree, "list");
+    let outer_children = lists[0]["children"]
+        .as_array()
+        .expect("outer list children");
+    assert_eq!(outer_children.len(), 1);
+    let item = &outer_children[0];
+    assert_eq!(
+        (item["role"].as_str(), item["position"].as_u64()),
+        (Some("list-item"), Some(1))
+    );
+    let item_children = item["children"].as_array().expect("listitem children");
+    assert_eq!(item_children[0]["role"].as_str(), Some("check-box"));
+    assert!(
+        item_children[0]["children"].is_null(),
+        "checkbox must not swallow item body"
+    );
+    let link = node(item, "https://example.com/guide");
+    assert_eq!(said(link), ("link", "the guide"));
+    assert_eq!(with_role(lists[1], "list-item").len(), 1);
+    assert_eq!(with_role(lists[1], "check-box").len(), 1);
+
+    assert!(act(&mut rt, "https://example.com/guide", Action::Click));
+    assert_eq!(rt.state.chosen.as_deref(), Some("https://example.com/guide"));
+    assert!(
+        !rt.state.on,
+        "clicking a link inside a task item must not toggle the checkbox"
+    );
+    assert!(
+        rt.accessibility_action_by_role("checkbox", "Read the guide", Action::Click, None)
+            .unwrap()
+    );
+    settle(&mut rt);
+    assert!(rt.state.on);
+}
+
+#[test]
 fn markdown_reads_as_a_document() {
     let mut rt = mount(App::default(), markdown);
     let tree = rt.accessibility_json();
@@ -70,7 +118,17 @@ fn markdown_reads_as_a_document() {
     assert!(can(link, "click"));
     let lists = with_role(&tree, "list");
     assert_eq!(lists.len(), 3, "bullets, numbers and tasks are lists");
-    assert_eq!(with_role(lists[0], "check-box").len(), 2, "a task list holds its checkboxes");
+    assert_eq!(
+        with_role(lists[0], "list-item").len(),
+        2,
+        "a task list owns list items"
+    );
+    assert_eq!(
+        with_role(lists[0], "check-box").len(),
+        2,
+        "each task list item holds its checkbox"
+    );
+    assert_eq!(lists[0]["setSize"], 2);
     let items = with_role(lists[1], "list-item");
     // Read through its text, not named from it too (it takes no focus).
     assert_eq!((said(items[0]), items[0]["position"].as_u64()), (("list-item", ""), Some(1)));
@@ -97,8 +155,11 @@ fn markdown_reads_as_a_document() {
 
     assert!(act(&mut rt, "https://example.com/guide", Action::Click));
     assert_eq!(rt.state.chosen.as_deref(), Some("https://example.com/guide"));
-    let docs = with_role(&rt.accessibility_json(), "check-box")[1]["key"].as_str().unwrap().to_owned();
-    assert!(act(&mut rt, &docs, Action::Click));
+    assert!(
+        rt.accessibility_action_by_role("checkbox", "docs", Action::Click, None)
+            .unwrap()
+    );
+    settle(&mut rt);
     assert!(rt.state.on, "a reader's click checks the task");
 }
 
