@@ -19,6 +19,12 @@
 use std::sync::atomic::Ordering;
 
 mod binds;
+mod blur;
+#[doc(hidden)]
+pub use blur::{
+    backdrop_blur_visible_in_pass, slices_have_clipped_backdrop_blur,
+    slices_missing_backdrop_filters,
+};
 mod chrome;
 mod encode;
 #[cfg(not(target_arch = "wasm32"))]
@@ -107,6 +113,7 @@ pub(super) fn slices_have_overlapping_backdrop_blur(
                 .is_none_or(|reach| !rects_disjoint_f32(reach, scissor))
     })
 }
+
 
 impl Renderer {
     /// Returns `(atlas_epoch, binding_epoch)` validated before admitting a `PoseOnly` GPU draw.
@@ -331,12 +338,14 @@ impl Renderer {
                     }
                 }
             }
-            if rune_paint::backdrop_math::plan_region(inst, self.layers.viewport).is_some() {
-                if !self.has_backdrop_blur_at(at) {
-                    return false;
-                }
-                any_blur = true;
+            let vp = [self.layers.viewport.0, self.layers.viewport.1];
+            if rune_paint::backdrop_math::plan_region(inst, self.layers.viewport).is_none()
+                || !self.has_backdrop_blur_at(at)
+                || !backdrop_blur_visible_in_pass(inst, [0.0, 0.0], vp)
+            {
+                return false;
             }
+            any_blur = true;
         }
         if !any_blur {
             return !self.has_backdrop_blur();
@@ -518,6 +527,13 @@ impl Renderer {
             || self.has_active_surfaces()
             || slices_have_pose_incompatible_markers(prefix, retained, suffix)
             || slices_have_overlapping_backdrop_blur(prefix, suffix, plan.scissor_px)
+            || slices_missing_backdrop_filters(
+                prefix,
+                retained,
+                suffix,
+                &self.layers.pending_backdrop_filters,
+            )
+            || slices_have_clipped_backdrop_blur(prefix, suffix, [viewport.0, viewport.1])
         {
             self.disarm_pose();
             return false;

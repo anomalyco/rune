@@ -93,9 +93,12 @@ fn plan_disjoint_from_pose_range_rejects_overlapping_enclosing_and_effects() {
 
     // Disjoint prefix layer with ScrollFadeBlur disposition or field fails closed.
     layers.plan[0] = make_layer(1, 5);
-    layers.planner.dispositions.push(Disposition::ScrollFadeBlur {
-        rect: [0.0, 0.0, 100.0, 40.0],
-    });
+    layers
+        .planner
+        .dispositions
+        .push(Disposition::ScrollFadeBlur {
+            rect: [0.0, 0.0, 100.0, 40.0],
+        });
     assert!(!layers.plan_disjoint_from_pose_range(10, 50));
 
     layers.planner.dispositions[0] = Disposition::Inline;
@@ -153,8 +156,16 @@ fn has_ready_pose_targets_fails_closed_when_stationary_target_or_pipeline_missin
     let mut sfb_open: crate::Instance = bytemuck::Zeroable::zeroed();
     sfb_open.params[1] = crate::KIND_LAYER;
     sfb_open.params[3] = crate::LAYER_SCROLL_FADE_BLUR_PARAM;
-    assert!(crate::pose::slices_have_pose_incompatible_markers(&[sfb_open], &[], &[]));
-    assert!(!crate::pose::slices_have_pose_incompatible_markers(&[], &[], &[]));
+    assert!(crate::pose::slices_have_pose_incompatible_markers(
+        &[sfb_open],
+        &[],
+        &[]
+    ));
+    assert!(!crate::pose::slices_have_pose_incompatible_markers(
+        &[],
+        &[],
+        &[]
+    ));
     // Root-pass Kind::BackdropBlur in prefix/suffix is allowed; retained or nested inside a layer is rejected.
     let mut bb: crate::Instance = bytemuck::Zeroable::zeroed();
     bb.params[1] = crate::KIND_BACKDROP_BLUR;
@@ -162,7 +173,150 @@ fn has_ready_pose_targets_fails_closed_when_stationary_target_or_pipeline_missin
     layer_open.params[1] = crate::KIND_LAYER;
     let mut layer_close: crate::Instance = bytemuck::Zeroable::zeroed();
     layer_close.params[1] = crate::KIND_LAYER_END;
-    assert!(!crate::pose::slices_have_pose_incompatible_markers(&[bb], &[], &[]));
-    assert!(!crate::pose::slices_have_pose_incompatible_markers(&[], &[], &[bb]));
-    assert!(crate::pose::slices_have_pose_incompatible_markers(&[], &[bb], &[]));
-    assert!(crate::pose::slices_have_pose_incompatible_markers(&[layer_open, bb, layer_close], &[], &[]));}
+    assert!(!crate::pose::slices_have_pose_incompatible_markers(
+        &[bb],
+        &[],
+        &[]
+    ));
+    assert!(!crate::pose::slices_have_pose_incompatible_markers(
+        &[],
+        &[],
+        &[bb]
+    ));
+    assert!(crate::pose::slices_have_pose_incompatible_markers(
+        &[],
+        &[bb],
+        &[]
+    ));
+    assert!(crate::pose::slices_have_pose_incompatible_markers(
+        &[layer_open, bb, layer_close],
+        &[],
+        &[]
+    ));
+}
+
+#[test]
+fn pose_rejects_missing_backdrop_filters_and_fully_clipped_blurs() {
+    let rect_inst = || -> crate::Instance {
+        let mut inst: crate::Instance = bytemuck::Zeroable::zeroed();
+        inst.params[1] = crate::KIND_RECT;
+        inst
+    };
+    let blur_inst = |rect: [f32; 4], clip: [f32; 4], filtered: bool| -> crate::Instance {
+        let mut inst: crate::Instance = bytemuck::Zeroable::zeroed();
+        inst.rect = rect;
+        inst.clip = clip;
+        inst.params[0] = 8.0;
+        inst.params[1] = crate::KIND_BACKDROP_BLUR;
+        inst.params[2] = if filtered {
+            crate::BACKDROP_FILTER_PARAM
+        } else {
+            0.0
+        };
+        inst
+    };
+    let filter_at = |instance: u32| BackdropFilterDraw {
+        instance,
+        matrix: rune_core::ColorMatrix::IDENTITY,
+        state_hash: 1,
+    };
+
+    let bb_plain = blur_inst([0.0, 0.0, 40.0, 20.0], NO_CLIP, false);
+    let bb_filt = blur_inst([0.0, 0.0, 40.0, 20.0], NO_CLIP, true);
+    let r = rect_inst();
+
+    // Empty filter table with no blur markers is allowed.
+    assert!(!crate::pose::slices_missing_backdrop_filters(
+        &[r],
+        &[r],
+        &[r],
+        &[]
+    ));
+    // Empty filter table while any Kind::BackdropBlur marker exists must fail closed.
+    assert!(crate::pose::slices_missing_backdrop_filters(
+        &[bb_plain],
+        &[],
+        &[],
+        &[]
+    ));
+    assert!(crate::pose::slices_missing_backdrop_filters(
+        &[bb_filt],
+        &[],
+        &[],
+        &[]
+    ));
+    assert!(crate::pose::slices_missing_backdrop_filters(
+        &[r],
+        &[r],
+        &[bb_filt],
+        &[]
+    ));
+    // Suffix blur sits at global index prefix.len() + retained.len() + 0 = 2.
+    assert!(crate::pose::slices_missing_backdrop_filters(
+        &[r],
+        &[r],
+        &[bb_filt],
+        &[filter_at(0)]
+    ));
+    assert!(!crate::pose::slices_missing_backdrop_filters(
+        &[r],
+        &[r],
+        &[bb_filt],
+        &[filter_at(2)]
+    ));
+    // Multiple blur markers require filter metadata for every marker.
+    assert!(crate::pose::slices_missing_backdrop_filters(
+        &[bb_filt],
+        &[r],
+        &[bb_plain],
+        &[filter_at(0)]
+    ));
+    assert!(!crate::pose::slices_missing_backdrop_filters(
+        &[bb_filt],
+        &[r],
+        &[bb_plain],
+        &[filter_at(0), filter_at(2)],
+    ));
+
+    // Fully clipped, empty-clip, out-of-bounds, and non-finite blurs are rejected before proj_buf writes.
+    let visible = blur_inst([10.0, 10.0, 40.0, 20.0], NO_CLIP, true);
+    let disjoint_clip = blur_inst([10.0, 10.0, 40.0, 20.0], [100.0, 0.0, 120.0, 20.0], true);
+    let empty_clip = blur_inst([10.0, 10.0, 40.0, 20.0], [10.0, 10.0, 10.0, 20.0], true);
+    let outside_pass = blur_inst([250.0, 10.0, 40.0, 20.0], NO_CLIP, true);
+    let nan_rect = blur_inst([f32::NAN, 10.0, 40.0, 20.0], NO_CLIP, true);
+    assert!(crate::pose::backdrop_blur_visible_in_pass(
+        &visible,
+        [0.0, 0.0],
+        [200, 100]
+    ));
+    assert!(!crate::pose::backdrop_blur_visible_in_pass(
+        &visible,
+        [0.0, 0.0],
+        [0, 100]
+    ));
+    assert!(!crate::pose::slices_have_clipped_backdrop_blur(
+        &[visible],
+        &[],
+        [200, 100]
+    ));
+    assert!(crate::pose::slices_have_clipped_backdrop_blur(
+        &[disjoint_clip],
+        &[],
+        [200, 100]
+    ));
+    assert!(crate::pose::slices_have_clipped_backdrop_blur(
+        &[empty_clip],
+        &[],
+        [200, 100]
+    ));
+    assert!(crate::pose::slices_have_clipped_backdrop_blur(
+        &[],
+        &[outside_pass],
+        [200, 100]
+    ));
+    assert!(crate::pose::slices_have_clipped_backdrop_blur(
+        &[nan_rect],
+        &[],
+        [200, 100]
+    ));
+}

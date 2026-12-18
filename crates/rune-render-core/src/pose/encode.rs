@@ -93,9 +93,12 @@ impl Renderer {
             b: clear[2] as f64,
             a: clear[3] as f64,
         };
-        let target_size = self.target_frame(None).1;
+        let (target_origin, target_size) = self.target_frame(None);
+        let pass_size = [target_size[0].min(tex.width()), target_size[1].min(tex.height())];
         let load = rune_gpu::LoadOp::Clear(clear_color);
         let raw_range = 0..plan.total_instances;
+        let prefix = self.cleared_range(view, &load, self.format, 0..plan.prefix_end);
+        let suffix = plan.retained_end..plan.total_instances;
         let has_blurs = self.has_backdrop_blur();
         let (root_clear_bits, cached_blur_epoch, encode_blur_now) = if has_blurs {
             let unscaled_pre = target_size[0] > 0
@@ -113,7 +116,13 @@ impl Renderer {
             if cached.is_none()
                 && (!allow_encode_blur
                     || clear_bits.is_none()
-                    || !tex.usage().contains(rune_gpu::TextureUsages::COPY_SRC))
+                    || !tex.usage().contains(rune_gpu::TextureUsages::COPY_SRC)
+                    || !self.pose_blur_records_encodable(
+                        &prefix,
+                        &suffix,
+                        target_origin,
+                        pass_size,
+                    ))
             {
                 return None;
             }
@@ -130,8 +139,6 @@ impl Renderer {
         self.write_buffer(device, queue, encoder, &proj_buf, 0, &proj_bytes);
         let chrome_quads_written = self.apply_pose_chrome_writes(device, queue, encoder, &plan);
         self.flush_uploads(encoder);
-
-        let prefix = self.cleared_range(view, &load, self.format, 0..plan.prefix_end);
         let opaque = clear[3] >= 1.0;
         let mut read_tiled = false;
         let mut reused_blur = false;
@@ -459,6 +466,17 @@ impl Renderer {
                 input.suffix,
                 input.plan.scissor_px,
             )
+            || super::slices_missing_backdrop_filters(
+                input.prefix,
+                input.retained,
+                input.suffix,
+                backdrop_filters,
+            )
+            || super::slices_have_clipped_backdrop_blur(
+                input.prefix,
+                input.suffix,
+                [input.viewport.0, input.viewport.1],
+            )
         {
             self.disarm_pose();
             return None;
@@ -486,9 +504,8 @@ impl Renderer {
             }
             if !self.layers.plan_is_empty() {
                 let _ = self.encode_layers_timed_inner(encoder, None, &mut |_, _| {});
-                if let Some(pose) = self.pose.as_deref_mut()
-                    && !self.has_backdrop_blur()
-                {
+                let no_blur = !self.has_backdrop_blur();
+                if no_blur && let Some(pose) = self.pose.as_deref_mut() {
                     pose.targets_encoded = true;
                 }
             }
