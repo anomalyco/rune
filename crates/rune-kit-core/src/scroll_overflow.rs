@@ -216,6 +216,8 @@ fn chevron(look: &Look, edges: &Rc<Edges>, end: bool, target: String) -> El {
         .w(w)
         .center()
         .hover_group()
+        .focusable(false)
+        .no_focus_ring()
         .a11y_hidden()
         .live_opacity(edges.shown[usize::from(end)].smooth_with(FADE));
     backing = if look.solid {
