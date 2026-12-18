@@ -663,6 +663,10 @@ impl InputSpec {
     /// Acquires a pooled [`InputSpec`] view snapshot for `edit` (non-secure) or allocates a fresh
     /// unpooled snapshot (secure or pool miss), capturing [`InputModelFlags`] before any view
     /// mutation and matching [`text_input`]'s exact pool and eviction invariants.
+    ///
+    /// Leaves the returned snapshot uncertified because `edit.text` is publicly mutable before
+    /// [`Self::into_text_input`]; in-place same-length writes would otherwise keep the previous
+    /// `(ptr, capacity, len)` and revision and feed a stale hash into paragraph layout.
     #[doc(hidden)]
     pub fn acquire_snapshot(edit: &TextEdit) -> Box<Self> {
         crate::el::used::mark_edit();
@@ -673,11 +677,11 @@ impl InputSpec {
             crate::text::edit::hints::evict_model_edit_hints(model_id);
             Box::new(Self::new(edit.view_snapshot(), model_flags))
         } else if let Some(mut pooled) = Self::take_pooled(edit.model_id()) {
-            edit.refresh_view_snapshot_certified_into(&mut pooled.edit);
+            edit.refresh_view_snapshot_into(&mut pooled.edit);
             pooled.model_flags = model_flags; pooled.selectable = false;
             pooled
         } else {
-            Box::new(Self::new(edit.view_snapshot_certified(), model_flags))
+            Box::new(Self::new(edit.view_snapshot(), model_flags))
         };
         spec.edit.sync_invariants();
         spec
