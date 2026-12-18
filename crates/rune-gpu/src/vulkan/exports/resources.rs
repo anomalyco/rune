@@ -57,28 +57,32 @@ pub(super) fn resolve_bounds<S: RangeBounds<BufferAddress>>(bounds: S, total: u6
     start..end.max(start)
 }
 
+#[derive(Clone)]
+enum BufferKind {
+    Valid(VulkanBuffer),
+    Invalid { hub: Arc<ErrorHub>, size: u64, usage: BufferUsages },
+}
+
 /// Concrete infallible Vulkan buffer handle (inert when creation failed into an error scope).
 #[derive(Clone)]
-pub struct Buffer {
-    pub(crate) raw: Option<VulkanBuffer>,
-    pub(crate) hub: Arc<ErrorHub>,
-    size: u64,
-    usage: BufferUsages,
-}
+pub struct Buffer(BufferKind);
 
 impl fmt::Debug for Buffer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VulkanExportBuffer")
-            .field("valid", &self.raw.is_some())
-            .field("size", &self.size)
+            .field("valid", &self.raw_vulkan().is_some())
+            .field("size", &self.size())
             .finish()
     }
 }
 impl PartialEq for Buffer {
     fn eq(&self, other: &Self) -> bool {
-        match (&self.raw, &other.raw) {
-            (Some(a), Some(b)) => Arc::ptr_eq(&a.inner, &b.inner),
-            (None, None) => Arc::ptr_eq(&self.hub, &other.hub) && self.size == other.size,
+        match (&self.0, &other.0) {
+            (BufferKind::Valid(a), BufferKind::Valid(b)) => Arc::ptr_eq(&a.inner, &b.inner),
+            (
+                BufferKind::Invalid { hub: a_hub, size: a_size, .. },
+                BufferKind::Invalid { hub: b_hub, size: b_size, .. },
+            ) => Arc::ptr_eq(a_hub, b_hub) && a_size == b_size,
             _ => false,
         }
     }
@@ -86,23 +90,29 @@ impl PartialEq for Buffer {
 impl Eq for Buffer {}
 
 impl Buffer {
-    pub(super) fn valid(raw: VulkanBuffer, hub: Arc<ErrorHub>) -> Self {
-        let size = raw.size();
-        let usage = raw.usage();
-        Self { raw: Some(raw), hub, size, usage }
+    pub(super) fn valid(raw: VulkanBuffer) -> Self {
+        Self(BufferKind::Valid(raw))
     }
 
+    #[cold]
+    #[inline(never)]
     pub(super) fn invalid(hub: Arc<ErrorHub>, size: u64, usage: BufferUsages) -> Self {
-        Self { raw: None, hub, size, usage }
+        Self(BufferKind::Invalid { hub, size, usage })
     }
 
-    #[inline] #[must_use] pub fn size(&self) -> BufferAddress { self.size }
-    #[inline] #[must_use] pub fn usage(&self) -> BufferUsages { self.usage }
-    #[inline] #[must_use] pub fn raw_vulkan(&self) -> Option<&VulkanBuffer> { self.raw.as_ref() }
+    #[inline] #[must_use] pub fn size(&self) -> BufferAddress {
+        match &self.0 { BufferKind::Valid(raw) => raw.size(), BufferKind::Invalid { size, .. } => *size }
+    }
+    #[inline] #[must_use] pub fn usage(&self) -> BufferUsages {
+        match &self.0 { BufferKind::Valid(raw) => raw.usage(), BufferKind::Invalid { usage, .. } => *usage }
+    }
+    #[inline] #[must_use] pub fn raw_vulkan(&self) -> Option<&VulkanBuffer> {
+        match &self.0 { BufferKind::Valid(raw) => Some(raw), BufferKind::Invalid { .. } => None }
+    }
 
     #[must_use]
     pub fn slice<S: RangeBounds<BufferAddress>>(&self, bounds: S) -> BufferSlice<'_> {
-        let range = resolve_bounds(bounds, self.size);
+        let range = resolve_bounds(bounds, self.size());
         BufferSlice {
             buffer: self,
             offset: range.start,
@@ -120,7 +130,7 @@ impl Buffer {
         BufferBinding {
             buffer: self,
             offset: 0,
-            size: BufferSize::new(self.size),
+            size: BufferSize::new(self.size()),
         }
     }
 
@@ -148,15 +158,15 @@ impl Buffer {
     }
 
     pub fn unmap(&self) {
-        if let Some(raw) = &self.raw {
+        if let Some(raw) = self.raw_vulkan() {
             if let Err(err) = raw.unmap() {
-                report_vk_error(&self.hub, &err);
+                report_vk_error(&raw.inner.shared.error_hub, &err);
             }
         }
     }
 
     pub fn destroy(&self) {
-        if let Some(raw) = &self.raw {
+        if let Some(raw) = self.raw_vulkan() {
             raw.destroy();
         }
     }
@@ -179,7 +189,7 @@ impl<'a> BufferSlice<'a> {
         mode: MapMode,
         callback: impl FnOnce(Result<(), BufferAsyncError>) + Send + Sync + 'static,
     ) {
-        let Some(raw) = &self.buffer.raw else {
+        let Some(raw) = self.buffer.raw_vulkan() else {
             callback(Err(BufferAsyncError));
             return;
         };
@@ -190,8 +200,7 @@ impl<'a> BufferSlice<'a> {
     pub fn get_mapped_range(&self) -> Result<BufferView, MapRangeError> {
         let raw = self
             .buffer
-            .raw
-            .as_ref()
+            .raw_vulkan()
             .ok_or_else(|| MapRangeError("invalid Vulkan buffer".into()))?;
         let end = self
             .offset
@@ -206,8 +215,7 @@ impl<'a> BufferSlice<'a> {
     pub fn get_mapped_range_mut(&self) -> Result<BufferViewMut, MapRangeError> {
         let raw = self
             .buffer
-            .raw
-            .as_ref()
+            .raw_vulkan()
             .ok_or_else(|| MapRangeError("invalid Vulkan buffer".into()))?;
         let end = self
             .offset
@@ -304,10 +312,8 @@ impl Drop for QueueWriteBufferView<'_> {
     }
 }
 
-#[derive(Clone)]
-pub struct Texture {
-    pub(crate) raw: Option<VulkanTexture>,
-    pub(crate) hub: Arc<ErrorHub>,
+struct InvalidVulkanTexture {
+    hub: Arc<ErrorHub>,
     size: Extent3d,
     mip_level_count: u32,
     sample_count: u32,
@@ -316,20 +322,31 @@ pub struct Texture {
     usage: TextureUsages,
 }
 
+#[derive(Clone)]
+enum TextureKind {
+    Valid(VulkanTexture),
+    Invalid(Arc<InvalidVulkanTexture>),
+}
+
+#[derive(Clone)]
+pub struct Texture(TextureKind);
+
 impl fmt::Debug for Texture {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VulkanExportTexture")
-            .field("valid", &self.raw.is_some())
-            .field("size", &self.size)
-            .field("format", &self.format)
+            .field("valid", &self.raw_vulkan().is_some())
+            .field("size", &self.size())
+            .field("format", &self.format())
             .finish()
     }
 }
 impl PartialEq for Texture {
     fn eq(&self, other: &Self) -> bool {
-        match (&self.raw, &other.raw) {
-            (Some(a), Some(b)) => Arc::ptr_eq(&a.inner, &b.inner),
-            (None, None) => Arc::ptr_eq(&self.hub, &other.hub) && self.size == other.size,
+        match (&self.0, &other.0) {
+            (TextureKind::Valid(a), TextureKind::Valid(b)) => Arc::ptr_eq(&a.inner, &b.inner),
+            (TextureKind::Invalid(a), TextureKind::Invalid(b)) => {
+                Arc::ptr_eq(&a.hub, &b.hub) && a.size == b.size
+            }
             _ => false,
         }
     }
@@ -337,22 +354,17 @@ impl PartialEq for Texture {
 impl Eq for Texture {}
 
 impl Texture {
-    pub(super) fn valid(raw: VulkanTexture, hub: Arc<ErrorHub>) -> Self {
-        let size = raw.size();
-        let mip_level_count = raw.mip_level_count();
-        let sample_count = raw.sample_count();
-        let dimension = raw.dimension();
-        let format = raw.format();
-        let usage = raw.usage();
-        Self { raw: Some(raw), hub, size, mip_level_count, sample_count, dimension, format, usage }
+    pub(super) fn valid(raw: VulkanTexture) -> Self {
+        Self(TextureKind::Valid(raw))
     }
 
+    #[cold]
+    #[inline(never)]
     pub(super) fn invalid(
         hub: Arc<ErrorHub>,
         desc: &crate::types::TextureDescriptor<Label<'_>, &[TextureFormat]>,
     ) -> Self {
-        Self {
-            raw: None,
+        Self(TextureKind::Invalid(Arc::new(InvalidVulkanTexture {
             hub,
             size: desc.size,
             mip_level_count: desc.mip_level_count.max(1),
@@ -360,20 +372,34 @@ impl Texture {
             dimension: desc.dimension,
             format: desc.format,
             usage: desc.usage,
-        }
+        })))
     }
 
-    #[inline] #[must_use] pub fn raw_vulkan(&self) -> Option<&VulkanTexture> { self.raw.as_ref() }
-    #[inline] #[must_use] pub fn raw_vk_image(&self) -> Option<vk::Image> { self.raw.as_ref().map(VulkanTexture::raw) }
-    #[inline] #[must_use] pub fn size(&self) -> Extent3d { self.size }
-    #[inline] #[must_use] pub fn width(&self) -> u32 { self.size.width }
-    #[inline] #[must_use] pub fn height(&self) -> u32 { self.size.height }
-    #[inline] #[must_use] pub fn depth_or_array_layers(&self) -> u32 { self.size.depth_or_array_layers }
-    #[inline] #[must_use] pub fn mip_level_count(&self) -> u32 { self.mip_level_count }
-    #[inline] #[must_use] pub fn sample_count(&self) -> u32 { self.sample_count }
-    #[inline] #[must_use] pub fn dimension(&self) -> TextureDimension { self.dimension }
-    #[inline] #[must_use] pub fn format(&self) -> TextureFormat { self.format }
-    #[inline] #[must_use] pub fn usage(&self) -> TextureUsages { self.usage }
+    #[inline] #[must_use] pub fn raw_vulkan(&self) -> Option<&VulkanTexture> {
+        match &self.0 { TextureKind::Valid(raw) => Some(raw), TextureKind::Invalid(_) => None }
+    }
+    #[inline] #[must_use] pub fn raw_vk_image(&self) -> Option<vk::Image> { self.raw_vulkan().map(VulkanTexture::raw) }
+    #[inline] #[must_use] pub fn size(&self) -> Extent3d {
+        match &self.0 { TextureKind::Valid(raw) => raw.size(), TextureKind::Invalid(inv) => inv.size }
+    }
+    #[inline] #[must_use] pub fn width(&self) -> u32 { self.size().width }
+    #[inline] #[must_use] pub fn height(&self) -> u32 { self.size().height }
+    #[inline] #[must_use] pub fn depth_or_array_layers(&self) -> u32 { self.size().depth_or_array_layers }
+    #[inline] #[must_use] pub fn mip_level_count(&self) -> u32 {
+        match &self.0 { TextureKind::Valid(raw) => raw.mip_level_count(), TextureKind::Invalid(inv) => inv.mip_level_count }
+    }
+    #[inline] #[must_use] pub fn sample_count(&self) -> u32 {
+        match &self.0 { TextureKind::Valid(raw) => raw.sample_count(), TextureKind::Invalid(inv) => inv.sample_count }
+    }
+    #[inline] #[must_use] pub fn dimension(&self) -> TextureDimension {
+        match &self.0 { TextureKind::Valid(raw) => raw.dimension(), TextureKind::Invalid(inv) => inv.dimension }
+    }
+    #[inline] #[must_use] pub fn format(&self) -> TextureFormat {
+        match &self.0 { TextureKind::Valid(raw) => raw.format(), TextureKind::Invalid(inv) => inv.format }
+    }
+    #[inline] #[must_use] pub fn usage(&self) -> TextureUsages {
+        match &self.0 { TextureKind::Valid(raw) => raw.usage(), TextureKind::Invalid(inv) => inv.usage }
+    }
 
     #[must_use]
     pub fn as_image_copy(&self) -> TexelCopyTextureInfo<&Self> {
@@ -382,20 +408,20 @@ impl Texture {
 
     #[must_use]
     pub fn create_view(&self, desc: &TextureViewDescriptor<Label<'_>>) -> TextureView {
-        let Some(raw) = &self.raw else {
+        let Some(raw) = self.raw_vulkan() else {
             return TextureView { raw: None, texture: self.clone() };
         };
         match raw.create_view(desc) {
             Ok(v) => TextureView { raw: Some(v), texture: self.clone() },
             Err(err) => {
-                report_vk_error(&self.hub, &err);
+                report_vk_error(&raw.inner.shared.error_hub, &err);
                 TextureView { raw: None, texture: self.clone() }
             }
         }
     }
 
     pub fn destroy(&self) {
-        if let Some(raw) = &self.raw {
+        if let Some(raw) = self.raw_vulkan() {
             raw.destroy();
         }
     }
@@ -452,7 +478,7 @@ impl fmt::Debug for BindGroup {
 #[derive(Clone)]
 pub struct PipelineLayout {
     pub(crate) raw: Option<Arc<VulkanPipelineLayout>>,
-    pub(crate) layouts: Vec<Option<BindGroupLayout>>,
+    pub(crate) layouts: Arc<[Option<BindGroupLayout>]>,
 }
 impl fmt::Debug for PipelineLayout {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -508,7 +534,7 @@ impl PipelineCache {
 
 pub(crate) struct RenderPipelineInner {
     pub(crate) raw: Option<VulkanRenderPipeline>,
-    pub(crate) layouts: Vec<Option<BindGroupLayout>>,
+    pub(crate) layouts: Arc<[Option<BindGroupLayout>]>,
 }
 #[derive(Clone)]
 pub struct RenderPipeline(pub(crate) Arc<RenderPipelineInner>);
@@ -517,7 +543,7 @@ impl PartialEq for RenderPipeline {
 }
 impl Eq for RenderPipeline {}
 impl RenderPipeline {
-    pub(crate) fn new(raw: Option<VulkanRenderPipeline>, layouts: Vec<Option<BindGroupLayout>>) -> Self {
+    pub(crate) fn new(raw: Option<VulkanRenderPipeline>, layouts: Arc<[Option<BindGroupLayout>]>) -> Self {
         Self(Arc::new(RenderPipelineInner { raw, layouts }))
     }
     #[inline]
@@ -542,7 +568,7 @@ impl fmt::Debug for RenderPipeline {
 #[derive(Clone)]
 pub struct ComputePipeline {
     pub(crate) raw: Option<VulkanComputePipeline>,
-    pub(crate) layouts: Vec<Option<BindGroupLayout>>,
+    pub(crate) layouts: Arc<[Option<BindGroupLayout>]>,
 }
 impl ComputePipeline {
     #[must_use]

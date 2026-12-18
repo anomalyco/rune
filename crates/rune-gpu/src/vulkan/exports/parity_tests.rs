@@ -260,45 +260,45 @@ fn parity_buffer_validation_matrix_and_zero_size() {
         let b = device.create_buffer(&BufferDescriptor {
             label: None, size: u64::MAX, usage: BufferUsages::COPY_DST, mapped_at_creation: false,
         });
-        assert!(b.raw.is_none());
+        assert!(b.raw_vulkan().is_none());
     });
     if max_buf <= u64::MAX - 4 {
         assert_validation(&device, "size max_buffer_size + 4", || {
             let b = device.create_buffer(&BufferDescriptor {
                 label: None, size: max_buf + 4, usage: BufferUsages::COPY_DST, mapped_at_creation: false,
             });
-            assert!(b.raw.is_none());
+            assert!(b.raw_vulkan().is_none());
         });
     }
     assert_validation(&device, "empty usage", || {
         let b = device.create_buffer(&BufferDescriptor {
             label: None, size: 16, usage: BufferUsages::empty(), mapped_at_creation: false,
         });
-        assert!(b.raw.is_none());
+        assert!(b.raw_vulkan().is_none());
     });
     assert_validation(&device, "unknown usage bits", || {
         let b = device.create_buffer(&BufferDescriptor {
             label: None, size: 16, usage: BufferUsages::from_bits_retain(1 << 31), mapped_at_creation: false,
         });
-        assert!(b.raw.is_none());
+        assert!(b.raw_vulkan().is_none());
     });
     assert_validation(&device, "MAP_READ | MAP_WRITE", || {
         let b = device.create_buffer(&BufferDescriptor {
             label: None, size: 16, usage: BufferUsages::MAP_READ | BufferUsages::MAP_WRITE, mapped_at_creation: false,
         });
-        assert!(b.raw.is_none());
+        assert!(b.raw_vulkan().is_none());
     });
     assert_validation(&device, "mapped_at_creation size = 6", || {
         let b = device.create_buffer(&BufferDescriptor {
             label: None, size: 6, usage: BufferUsages::COPY_DST, mapped_at_creation: true,
         });
-        assert!(b.raw.is_none());
+        assert!(b.raw_vulkan().is_none());
     });
     assert_validation(&device, "create_buffer_init invalid usage", || {
         let b = device.create_buffer_init(&exports::util::BufferInitDescriptor {
             label: None, contents: &[1, 2, 3, 4], usage: BufferUsages::MAP_READ | BufferUsages::MAP_WRITE,
         });
-        assert!(b.raw.is_none());
+        assert!(b.raw_vulkan().is_none());
     });
 
     assert_no_validation(&device, "valid buffers and size 0", || {
@@ -307,13 +307,13 @@ fn parity_buffer_validation_matrix_and_zero_size() {
             usage: BufferUsages::MAP_READ | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        assert!(r.raw.is_some());
+        assert!(r.raw_vulkan().is_some());
         let w = device.create_buffer(&BufferDescriptor {
             label: None, size: 16,
             usage: BufferUsages::MAP_WRITE | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        assert!(w.raw.is_some());
+        assert!(w.raw_vulkan().is_some());
         // Wrong MapMode must fail asynchronously.
         let wrong_mode = Arc::new(AtomicBool::new(false));
         let wm_c = Arc::clone(&wrong_mode);
@@ -326,14 +326,14 @@ fn parity_buffer_validation_matrix_and_zero_size() {
         let z0 = device.create_buffer(&BufferDescriptor {
             label: None, size: 0, usage: BufferUsages::MAP_READ, mapped_at_creation: false,
         });
-        assert!(z0.raw.is_some());
+        assert!(z0.raw_vulkan().is_some());
         assert_eq!(z0.size(), 0);
         assert!(read_buffer(&device, &z0).is_empty());
 
         let z1 = device.create_buffer(&BufferDescriptor {
             label: None, size: 0, usage: BufferUsages::COPY_SRC, mapped_at_creation: true,
         });
-        assert!(z1.raw.is_some());
+        assert!(z1.raw_vulkan().is_some());
         assert_eq!(z1.size(), 0);
         assert!(z1.slice(..).get_mapped_range_mut().expect("empty map").is_empty());
         z1.unmap();
@@ -341,7 +341,7 @@ fn parity_buffer_validation_matrix_and_zero_size() {
         let zi = device.create_buffer_init(&exports::util::BufferInitDescriptor {
             label: None, contents: &[], usage: BufferUsages::COPY_SRC,
         });
-        assert!(zi.raw.is_some());
+        assert!(zi.raw_vulkan().is_some());
         assert_eq!(zi.size(), 0);
     });
 }
@@ -599,12 +599,12 @@ fn parity_texture_zero_init_subrect_copy_and_msaa_validation() {
     for (name, desc) in &cases {
         assert_validation(&device, name, || {
             let t = device.create_texture(desc);
-            assert!(t.raw.is_none());
+            assert!(t.raw_vulkan().is_none());
         });
     }
     assert_no_validation(&device, "valid 4x MSAA Rgba8Unorm", || {
         let msaa = device.create_texture(&base);
-        assert!(msaa.raw.is_some());
+        assert!(msaa.raw_vulkan().is_some());
         let v = msaa.create_view(&TextureViewDescriptor::default());
         assert!(v.raw.is_some());
         assert_validation(&device, "msaa D2Array view", || {
@@ -774,7 +774,7 @@ fn parity_texture_view_gpu_sampling_and_validation() {
             usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
-        assert!(ds_tex.raw.is_some());
+        assert!(ds_tex.raw_vulkan().is_some());
         let ds_all = ds_tex.create_view(&TextureViewDescriptor::default());
         let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
         {
@@ -892,8 +892,8 @@ fn parity_audit_regression_guards() {
     enc.on_submitted_work_done(move || wd_c.store(true, Ordering::SeqCst));
     assert_validation(&dev_a, "cross-device deferred map", || assert_eq!(q_a.submit([enc.finish()]).index, 0));
     assert!(fa.load(Ordering::SeqCst) && fb.load(Ordering::SeqCst) && !wd.load(Ordering::SeqCst));
-    assert!(!buf_a.raw.as_ref().unwrap().inner.map_state.lock().unwrap().is_mapped_or_pending());
-    assert!(!buf_b.raw.as_ref().unwrap().inner.map_state.lock().unwrap().is_mapped_or_pending());
+    assert!(!buf_a.raw_vulkan().unwrap().inner.map_state.lock().unwrap().is_mapped_or_pending());
+    assert!(!buf_b.raw_vulkan().unwrap().inner.map_state.lock().unwrap().is_mapped_or_pending());
 
     // 2. Deferred surface submit returns rejected callbacks without running while a slot guard is held.
     let slot = Arc::new(Mutex::new(()));
@@ -958,7 +958,7 @@ fn parity_audit_regression_guards() {
                 mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
                 format: fmt, usage: TextureUsages::TEXTURE_BINDING, view_formats: &[],
             });
-            assert!(t.raw.is_none());
+            assert!(t.raw_vulkan().is_none());
         });
     }
 
@@ -982,7 +982,7 @@ fn parity_audit_regression_guards() {
     let dr_c = Arc::clone(&done_res);
     let scheduled = {
         let _g = dev_b.0.shared.submit_lock.lock().unwrap();
-        done_buf.raw.as_ref().unwrap().schedule_map_at_locked(
+        done_buf.raw_vulkan().unwrap().schedule_map_at_locked(
             s1.index, MapMode::Read, 0..16, Box::new(move |r| *dr_c.lock().unwrap() = Some(r.is_ok())),
         )
     };
@@ -991,6 +991,6 @@ fn parity_audit_regression_guards() {
     assert_eq!(*done_res.lock().unwrap(), Some(true));
     assert!(matches!(dev_b.0.poll(PollType::Poll), Err(VulkanError::DeviceLost)));
     assert_eq!(*pending_res.lock().unwrap(), Some(false));
-    assert!(!buf_b.raw.as_ref().unwrap().inner.map_state.lock().unwrap().is_mapped_or_pending());
+    assert!(!buf_b.raw_vulkan().unwrap().inner.map_state.lock().unwrap().is_mapped_or_pending());
     done_buf.unmap();
 }

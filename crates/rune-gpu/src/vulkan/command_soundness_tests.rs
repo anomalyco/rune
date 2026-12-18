@@ -388,7 +388,7 @@ fn depth_stencil_aspect_zero_extent_z_bounds_and_msaa_copy_guards() {
         usage: TextureUsages::COPY_SRC | TextureUsages::COPY_DST | TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     });
-    let raw_copy_tex = copy_tex.raw.as_ref().expect("copy_tex");
+    let raw_copy_tex = copy_tex.raw_vulkan().expect("copy_tex");
     assert!(build_buf_img_copy(16, 0, 0, 0, raw_copy_tex, 0, Origin3d::ZERO, ext(0, 4, 1)).is_err());
     let no_copy_tex = device.create_texture(&exports::TextureDescriptor {
         label: Some("no_copy_tex"), size: ext(4, 4, 1), mip_level_count: 1, sample_count: 1,
@@ -558,13 +558,13 @@ fn main() {
     let raw_bg_sa = bg_sa.raw.as_ref().expect("bg_sa");
     let raw_bg_wa = bg_wa.raw.as_ref().expect("bg_wa");
     let raw_bg_wb = bg_wb.raw.as_ref().expect("bg_wb");
-    let raw_a = tex_a.raw.as_ref().expect("tex_a");
-    let raw_b = tex_b.raw.as_ref().expect("tex_b");
+    let raw_a = tex_a.raw_vulkan().expect("tex_a");
+    let raw_b = tex_b.raw_vulkan().expect("tex_b");
     let (key_a, key_b) = (Arc::as_ptr(&raw_a.inner).addr(), Arc::as_ptr(&raw_b.inner).addr());
     let rb = device.create_buffer(&BufferDescriptor {
         label: Some("copy_rb"), size: 64, usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ, mapped_at_creation: false,
     });
-    let raw_rb = rb.raw.as_ref().expect("rb");
+    let raw_rb = rb.raw_vulkan().expect("rb");
 
     let mut raw_enc = device.0.create_command_encoder().expect("raw enc");
     raw_enc.pass_binds.set_pipeline_layout(Arc::clone(raw_pipe.layout()));
@@ -862,10 +862,10 @@ fn live_render_pass_failed_begin_cleanup_nested_occlusion_and_pure_storage_barri
     let rt_a = mk_tex("rt_a", 4, 4, TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING);
     let rt_b = mk_tex("rt_b", 8, 8, TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING);
     let no_rt = mk_tex("no_rt", 4, 4, TextureUsages::TEXTURE_BINDING);
-    let raw_rt_a = rt_a.raw.as_ref().expect("rt_a");
+    let raw_rt_a = rt_a.raw_vulkan().expect("rt_a");
     let va = raw_rt_a.create_view(&TextureViewDescriptor::default()).expect("va");
-    let vb = rt_b.raw.as_ref().expect("rt_b").create_view(&TextureViewDescriptor::default()).expect("vb");
-    let vn = no_rt.raw.as_ref().expect("no_rt").create_view(&TextureViewDescriptor::default()).expect("vn");
+    let vb = rt_b.raw_vulkan().expect("rt_b").create_view(&TextureViewDescriptor::default()).expect("vb");
+    let vn = no_rt.raw_vulkan().expect("no_rt").create_view(&TextureViewDescriptor::default()).expect("vn");
 
     // Failed begin_render_pass must not leak staged post-pass transitions or active_render_extent.
     {
@@ -886,9 +886,9 @@ fn live_render_pass_failed_begin_cleanup_nested_occlusion_and_pure_storage_barri
     // Live query/clear/buffer/scissor guards, nested & unreset occlusion query rejection, and
     // deduplicated post-render-pass barrier for pure STORAGE_BINDING (no TEXTURE_BINDING).
     let rt_plain = mk_tex("rt_plain", 4, 4, TextureUsages::RENDER_ATTACHMENT);
-    let rt_view = rt_plain.raw.as_ref().expect("rt_plain").create_view(&TextureViewDescriptor::default()).expect("rt_view");
+    let rt_view = rt_plain.raw_vulkan().expect("rt_plain").create_view(&TextureViewDescriptor::default()).expect("rt_view");
     let pure_st = mk_tex("pure_st", 4, 4, TextureUsages::STORAGE_BINDING);
-    let raw_st = pure_st.raw.as_ref().expect("pure_st");
+    let raw_st = pure_st.raw_vulkan().expect("pure_st");
     let st_view = raw_st.create_view(&TextureViewDescriptor::default()).expect("st_view");
     let bgl = device.0.create_bind_group_layout(&[BindGroupLayoutEntry {
         binding: 0,
@@ -913,7 +913,7 @@ fn live_render_pass_failed_begin_cleanup_nested_occlusion_and_pure_storage_barri
     let copy_buf = device.create_buffer(&BufferDescriptor {
         label: Some("copy_buf"), size: 64, usage: BufferUsages::COPY_SRC | BufferUsages::COPY_DST, mapped_at_creation: false,
     });
-    let (raw_q_dst, raw_copy_buf) = (q_dst.raw.as_ref().expect("q_dst"), copy_buf.raw.as_ref().expect("copy_buf"));
+    let (raw_q_dst, raw_copy_buf) = (q_dst.raw_vulkan().expect("q_dst"), copy_buf.raw_vulkan().expect("copy_buf"));
 
     let mut enc = device.0.create_command_encoder().expect("enc");
     assert!(matches!(enc.reset_query_set(raw_oqs, 2..1), Err(VulkanError::InvalidArgument(_))));
@@ -991,7 +991,7 @@ fn live_sparse_render_pass_key_and_3d_self_copy_layout() {
         label: Some("vol3d"), size: Extent3d { width: 4, height: 4, depth_or_array_layers: 4 }, mip_level_count: 1, sample_count: 1,
         dimension: TextureDimension::D3, format: TextureFormat::Rgba8Unorm, usage: TextureUsages::COPY_SRC | TextureUsages::COPY_DST, view_formats: &[],
     });
-    let raw_vol = vol.raw.as_ref().expect("vol");
+    let raw_vol = vol.raw_vulkan().expect("vol");
     let (z0, z1, z2) = (Origin3d { x: 0, y: 0, z: 0 }, Origin3d { x: 0, y: 0, z: 1 }, Origin3d { x: 0, y: 0, z: 2 });
     assert!(matches!(enc.copy_texture_to_texture(raw_vol, 0, z0, TextureAspect::All, raw_vol, 0, z1, TextureAspect::All, Extent3d { width: 4, height: 4, depth_or_array_layers: 2 }), Err(VulkanError::InvalidArgument(_))));
     enc.copy_texture_to_texture(raw_vol, 0, z0, TextureAspect::All, raw_vol, 0, z2, TextureAspect::All, Extent3d { width: 4, height: 4, depth_or_array_layers: 1 }).expect("disjoint 3d copy");

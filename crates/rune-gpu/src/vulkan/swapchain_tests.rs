@@ -310,7 +310,7 @@ fn exports_failed_mapped_submit_preserves_active_surface_slot_for_retry_and_mult
         usage: TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    let raw_tex = tex.raw.as_ref().expect("valid texture").clone();
+    let raw_tex = tex.raw_vulkan().expect("valid texture").clone();
     let img = raw_tex.raw();
 
     let st = make_test_surface_texture(shared, img);
@@ -935,7 +935,7 @@ fn cloned_swapchain_texture_and_view_pin_generation_and_reject_post_present_view
         mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2,
         format: cfg.format, usage: cfg.usage, view_formats: &[],
     });
-    let img = backing.raw.as_ref().expect("backing texture").raw();
+    let img = backing.raw_vulkan().expect("backing texture").raw();
     let handle = Arc::new(VulkanSurfaceHandle::new_for_test(vk::SurfaceKHR::from_raw(0x5A21), |_| {}));
     let exp_surf = exports::Surface::new(VulkanSurface::new_for_test(Arc::clone(&shared.instance), handle), None);
     let vf: Arc<[TextureFormat]> = Arc::from(cfg.view_formats.as_slice());
@@ -973,7 +973,7 @@ fn cloned_swapchain_texture_and_view_pin_generation_and_reject_post_present_view
     // Present clears liveness; cloned texture rejects new views while pinning `SwapchainGeneration`.
     frame.present();
     assert!(lock_unpoison(&exp_surf.inner.live_frame).is_none());
-    let raw_cloned = cloned_tex.raw.as_ref().expect("raw texture");
+    let raw_cloned = cloned_tex.raw_vulkan().expect("raw texture");
     assert!(matches!(raw_cloned.create_view(&TextureViewDescriptor::default()), Err(VulkanError::InvalidArgument(_))));
     let s1 = submit_binary_semaphore_op(shared, None, None);
     raw_cloned.inner.mark_used(s1);
@@ -997,7 +997,7 @@ fn cloned_swapchain_texture_and_view_pin_generation_and_reject_post_present_view
         let t = f.texture.clone();
         if uncfg { exp_surf.unconfigure(); } else { drop(f); }
         assert!(lock_unpoison(&exp_surf.inner.live_frame).is_none());
-        assert!(matches!(t.raw.as_ref().unwrap().create_view(&TextureViewDescriptor::default()), Err(VulkanError::InvalidArgument(_))));
+        assert!(matches!(t.raw_vulkan().unwrap().create_view(&TextureViewDescriptor::default()), Err(VulkanError::InvalidArgument(_))));
     }
     drop(exp_surf);
     device.poll(PollType::wait_indefinitely()).expect("poll cleanup");
