@@ -57,7 +57,96 @@ static HIDES: AtomicU64 = AtomicU64::new(0);
 #[doc(hidden)] pub fn appkit_handles(sent: bool, appkit_sees_visible: bool) -> bool { !sent || appkit_sees_visible }
 
 #[cfg(target_os = "macos")]
-#[doc(hidden)] pub use mac::{accessory, front, install, unhide};
+static LAST_APP_HIDE_ORDER: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a finishing window host or overlay should dispatch a pending whole-app hide/unhide
+/// request: true when the app keeps running (`!exiting && !pending_quit`), false on quit/exit.
+#[inline]
+#[doc(hidden)] pub const fn should_apply_app_hide_on_finish(exiting: bool, pending_quit: bool) -> bool {
+    !exiting && !pending_quit
+}
+
+#[cfg(all(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")), any(test, feature = "test-hooks")))]
+thread_local! {
+    static APP_HIDE_OBSERVER: std::cell::RefCell<Option<Vec<(std::num::NonZeroU64, crate::AppHideRequest)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Captures whole-app hide/unhide dispatches on the current thread instead of invoking AppKit.
+#[cfg(all(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")), any(test, feature = "test-hooks")))]
+#[doc(hidden)] pub fn record_app_hide_for_test<R>(
+    f: impl FnOnce() -> R,
+) -> (R, Vec<(std::num::NonZeroU64, crate::AppHideRequest)>) {
+    struct Restore(Option<Vec<(std::num::NonZeroU64, crate::AppHideRequest)>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            APP_HIDE_OBSERVER.with(|cell| *cell.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = APP_HIDE_OBSERVER.with(|cell| cell.borrow_mut().replace(Vec::new()));
+    let guard = Restore(prev);
+    let out = f();
+    let recorded = APP_HIDE_OBSERVER.with(|cell| cell.borrow_mut().take()).unwrap_or_default();
+    drop(guard);
+    (out, recorded)
+}
+
+/// Dispatches an already-taken whole-app hide/unhide request to the active test observer or
+/// (on macOS) AppKit.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[doc(hidden)] pub fn dispatch_app_hide_ordered(
+    order: std::num::NonZeroU64,
+    req: crate::AppHideRequest,
+) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if APP_HIDE_OBSERVER.with(|cell| {
+        if let Some(log) = cell.borrow_mut().as_mut() {
+            log.push((order, req));
+            true
+        } else {
+            false
+        }
+    }) {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    apply_app_hide(order, req);
+    #[cfg(not(target_os = "macos"))]
+    let _ = (order, req);
+}
+
+/// Consumes any latched whole-app hide/unhide request on `rt` and dispatches it when
+/// `should_apply_app_hide_on_finish(exiting, pending_quit)` holds.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[doc(hidden)] pub fn dispatch_app_hide_with_flags(
+    rt: &mut crate::runtime::RuntimeCore,
+    exiting: bool,
+    pending_quit: bool,
+    before_apply: impl FnOnce(),
+) -> bool {
+    let Some((order, req)) = rt.host.take_app_hide_ordered() else {
+        return false;
+    };
+    if !should_apply_app_hide_on_finish(exiting, pending_quit) {
+        return false;
+    }
+    before_apply();
+    dispatch_app_hide_ordered(order, req);
+    true
+}
+
+/// Consumes any latched whole-app hide/unhide request on `rt` and dispatches it unless the app is
+/// exiting or has a pending quit.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[doc(hidden)] pub fn dispatch_app_hide(
+    rt: &mut crate::runtime::RuntimeCore,
+    exiting: bool,
+) -> bool {
+    dispatch_app_hide_with_flags(rt, exiting, crate::quit::cleanup::has_pending_quit(), || {})
+}
+
+#[cfg(target_os = "macos")]
+#[doc(hidden)] pub use mac::{accessory, apply_app_hide, front, hide, install, unhide};
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
@@ -86,12 +175,33 @@ mod mac {
             != NSApplicationActivationPolicy::Regular
     }
 
+    /// Hides the entire app (`[NSApp hide:nil]`), matching Command-H: orders out every window
+    /// and resigns active status; clicking the Dock icon or calling [`unhide`] restores it.
+    #[doc(hidden)] pub fn hide() {
+        if !NSThread::is_main_thread() { return; }
+        // SAFETY: verified main thread above.
+        let app = unsafe { NSApplication::shared_application() };
+        if !app.is_hidden() { app.hide(None); }
+    }
+
     /// Unhides the app if it is hidden (⌘H, Hide Others), which also activates it.
     #[doc(hidden)] pub fn unhide() {
         if !NSThread::is_main_thread() { return; }
         // SAFETY: verified main thread above.
         let app = unsafe { NSApplication::shared_application() };
         if app.is_hidden() { app.unhide(None); }
+    }
+
+    /// Applies a whole-app hide/unhide request on the main thread when `order` is strictly newer
+    /// than any request already applied, so an older host's drain cannot undo a newer one.
+    #[doc(hidden)] pub fn apply_app_hide(order: std::num::NonZeroU64, req: crate::AppHideRequest) {
+        if !NSThread::is_main_thread() { return; }
+        let stamp = order.get();
+        if super::LAST_APP_HIDE_ORDER.fetch_max(stamp, super::Ordering::AcqRel) >= stamp { return; }
+        match req {
+            crate::AppHideRequest::Hide => hide(),
+            crate::AppHideRequest::Unhide => unhide(),
+        }
     }
 
     /// Activates the app with `window` key and in front. Unlike winit's `focus_window`, this

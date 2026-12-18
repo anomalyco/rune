@@ -341,6 +341,9 @@ impl RuntimeCore {
         if let Some((order, key)) = tx.take_cold(|cold| &mut cold.focus_window) {
             self.host.queue_focus_window(order, key);
         }
+        if let Some((order, req)) = tx.take_cold(|cold| &mut cold.app_hide) {
+            self.host.latch_app_hide(order, req);
+        }
         if tx.take_cold(|cold| &mut cold.clear_secret) {
             if self.copy_request.as_ref().is_some_and(crate::ClipboardWrite::is_secret) { self.copy_request = None; }
             self.edit.clear_secret_request = true;

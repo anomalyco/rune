@@ -415,23 +415,27 @@ impl<S: 'static> HeadlessSecondaryOps<S> for Runtime<S> {
             });
         }
         self.hide_secondary_by_index(idx);
-        let (pending_opens, pending_focus, quit_req, keep_running) = {
+        let (pending_opens, pending_focus, pending_app_hide, quit_req, keep_running) = {
             let Some(host) = self.headless_host_mut() else { return (true, false) };
             let win = &mut host.windows[idx];
             let pending = std::mem::take(&mut win.core.host.pending_shared_windows);
             let focus = win.core.host.pending_focus_window.take();
+            let app_hide = win.core.host.take_app_hide_ordered();
             let quit = match win.core.shell_request.take() {
                 Some(q @ (Shell::Quit | Shell::Relaunch)) => Some(q),
                 _ => None,
             };
             let _ = win.core.take_user_close_request();
-            (pending, focus, quit, win.keep_running)
+            (pending, focus, app_hide, quit, win.keep_running)
         };
         if !pending_opens.is_empty() {
             self.core_mut().host.pending_shared_windows.extend(pending_opens);
         }
         if let Some((order, key)) = pending_focus {
             self.core_mut().host.queue_focus_window(order, key);
+        }
+        if let Some((order, req)) = pending_app_hide {
+            self.core_mut().host.latch_app_hide(order, req);
         }
         if let Some(q) = quit_req {
             self.shell_request = self.shell_request.max(Some(q));

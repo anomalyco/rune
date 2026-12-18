@@ -422,6 +422,15 @@ impl Host {
         self.app.rt().has_pending_input() || self.app.rt().drag_ends_pending()
     }
 
+    fn apply_pending_app_hide(&mut self, exiting: bool) {
+        let Some((order, req)) = self.app.rt_mut().host.take_app_hide_ordered() else { return };
+        if crate::platform::reopen::should_apply_app_hide_on_finish(exiting, crate::quit::cleanup::has_pending_quit()) {
+            #[cfg(target_os = "macos")]
+            self.revoke_metal_pose_lease();
+            crate::platform::reopen::dispatch_app_hide_ordered(order, req);
+        }
+    }
+
     /// Carries out what a handler or update asked with `Tx::close_window` / `Tx::quit`, then
     /// opens the pop-up menu it asked for, if the window is still there to open it over.
     #[doc(hidden)] pub fn shell(&mut self, event_loop: &ActiveEventLoop) {
@@ -495,6 +504,7 @@ impl Host {
                 return;
             }
             if self.life.finished() || event_loop.exiting() || crate::quit::cleanup::has_pending_quit() {
+                self.apply_pending_app_hide(event_loop.exiting());
                 if !native_dialogs { self.app.driver(|rt, app| { rt.refuse_offscreen_requests(app, false); }); }
                 self.app.popup_cancel(&mut self.popup);
                 self.app.file_dialog_cancel(&mut self.file_dialog);
@@ -502,11 +512,13 @@ impl Host {
                 if crate::runtime::hooks::user_presence_registered() { self.app.user_presence_cancel(); }
                 return;
             }
+            self.apply_pending_app_hide(false);
             if self.gpu_loss_failed() {
                 if self.app.rt().shell_request.is_none()
                     && !self.app.rt().has_quit_consent()
                     && !self.app.rt().has_user_close_request()
                     && !self.app.rt().host.minimize.field()
+                    && !self.app.rt().host.has_app_hide_request()
                 {
                     return;
                 }
@@ -541,6 +553,7 @@ impl Host {
                 && !self.app.rt().has_quit_consent()
                 && !self.app.rt().has_user_close_request()
                 && !self.app.rt().host.minimize.field()
+                && !self.app.rt().host.has_app_hide_request()
             {
                 return;
             }

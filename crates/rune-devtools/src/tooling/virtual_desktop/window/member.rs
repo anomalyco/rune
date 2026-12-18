@@ -81,6 +81,9 @@ impl Member for Window {
         self.menus.drain();
         let _receiving = self.shortcuts.receiving();
         let requests = self.app.drain_updates(&mut self.menus);
+        if let Some((order, req)) = requests.app_hide {
+            self.app.rt_mut().host.latch_app_hide(order, req);
+        }
         if let Some(p) = requests.position { self.move_to(desktop.to_points(p)); }
         if let Some((x, y)) = requests.logical_position { self.move_to((x as f32, y as f32)); }
         if let Some(place) = &requests.place { self.place(desktop, place, t); }

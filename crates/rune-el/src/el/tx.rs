@@ -12,6 +12,7 @@ use rune_motion::{Anim, Spring};
 
 use crate::el::*;
 
+mod app_hide;
 mod appearance;
 mod capture;
 mod cold;
@@ -33,6 +34,7 @@ mod window;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)] pub use appearance::PreparedRequest;
+pub use app_hide::AppHideRequest;
 pub use capture::{SubtreeCaptureFn, SubtreeCaptureRequest};
 #[doc(hidden)]
 pub use cold::SharedWindowRequest;

@@ -221,7 +221,7 @@ pub use el::layout_watch::{IntersectionEntry, IntersectionSpec, ScrollPos, Scrol
 pub use el::motion::{MotionBlur, MotionIntent};
 pub use el::{
     A11yActionHandler, AcceptsDragHandler, AcceptsPayloadHandler, ActionHandler, Align,
-    AlignContent, Anchor, AnyPressHandler, AutoComplete, Autocapitalize, Autofill,
+    AlignContent, Anchor, AnyPressHandler, AppHideRequest, AutoComplete, Autocapitalize, Autofill,
     BackGestureHandler, BackdropBlur, BoolHandler, ButtonHandler, CaretStyle, Current, Cursor,
     CursorImage, Cycle, Direction, DotCycle, DotCycleDot, Drag, DragAutoScroll, DragEndHandler,
     DragHandler, DragPayloadHandler, DragPreviewHandler, DropDescription, DropDescriptionKind,

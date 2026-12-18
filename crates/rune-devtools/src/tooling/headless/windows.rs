@@ -338,6 +338,9 @@ impl HostedWindow {
         let mut changes = WindowChanges::default();
         self.shortcuts.drain();
         let requests = self.shared_core.take_window();
+        if let Some((order, req)) = requests.app_hide {
+            self.app.rt_mut().host.latch_app_hide(order, req);
+        }
         self.menus.drain();
         let _receiving = self.shortcuts.receiving();
         self.app.drain_updates(&mut self.menus);

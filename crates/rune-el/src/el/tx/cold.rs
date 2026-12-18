@@ -349,6 +349,8 @@ tx_cold_fields! {
             menu_return_focus: Option<MenuReturnFocusOp>,
             /// `Tx::focus_window`: monotonic request order and key of the open window to activate.
             focus_window: Option<(std::num::NonZeroU64, String)>,
+            /// `Tx::hide_app` / `Tx::unhide_app`: monotonic request order and whole-app hide action.
+            app_hide: Option<(std::num::NonZeroU64, super::AppHideRequest)>,
             /// `Tx::set_cursor`: `Some(Some(c))` overrides the window cursor, `Some(None)` clears.
             cursor_override: Option<Option<crate::Cursor>>,
             /// `Tx::set_keymap` / `Tx::clear_keymap`; the last call in a turn wins.

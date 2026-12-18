@@ -175,6 +175,7 @@ impl OverlayCore {
             self.open_popup(app);
             let dialog_answered = self.open_file_dialog(app);
             if !dialog_answered && (stale || !app.rt().needs_commit()) && !app.rt().has_pending_input() {
+                crate::platform::reopen::dispatch_app_hide(app.rt_mut(), false);
                 app.rt_mut().schedule_pending_wakes();
                 return;
             }

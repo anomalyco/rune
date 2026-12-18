@@ -4,6 +4,28 @@ use crate::runtime::*;
 
 use super::FitHold;
 
+/// Monotonic last-call-wins whole-app hide/unhide slot stored on [`HostState`].
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct AppHideSlot {
+    pending: Option<(std::num::NonZeroU64, crate::AppHideRequest)>,
+    last_order: u64,
+}
+
+impl HostState {
+    #[inline]
+    #[doc(hidden)] pub fn window_origin(&self) -> (f32, f32) {
+        self.window_origin
+    }
+
+    /// Updates the cached global screen origin; returns true when it changed.
+    #[inline]
+    #[doc(hidden)] pub fn set_window_origin(&mut self, origin: (f32, f32)) -> bool {
+        if !origin.0.is_finite() || !origin.1.is_finite() || self.window_origin == origin { return false; }
+        self.window_origin = origin;
+        true
+    }
+}
+
 impl HostState {
     /// Asks the window for the content's new height, on this commit's spring. The first
     /// commit, a viewport change and `Tx::instant` jump.
@@ -70,6 +92,32 @@ impl HostState {
     #[inline]
     #[doc(hidden)] pub fn set_resize_anchor(&mut self, anchor: crate::ResizeAnchor) {
         self.resize_anchor = anchor;
+    }
+
+    /// Latches a whole-app hide/unhide request when `order` is strictly newer than any request
+    /// already latched or consumed.
+    #[inline]
+    #[doc(hidden)] pub fn latch_app_hide(&mut self, order: std::num::NonZeroU64, req: crate::AppHideRequest) {
+        if order.get() > self.app_hide.last_order {
+            self.app_hide.last_order = order.get();
+            self.app_hide.pending = Some((order, req));
+        }
+    }
+
+    /// Whether a whole-app hide/unhide request is currently latched.
+    #[inline]
+    #[doc(hidden)] pub fn has_app_hide_request(&self) -> bool { self.app_hide.pending.is_some() }
+
+    /// Takes and clears the latched whole-app hide/unhide request with its monotonic call order.
+    #[inline]
+    #[doc(hidden)] pub fn take_app_hide_ordered(&mut self) -> Option<(std::num::NonZeroU64, crate::AppHideRequest)> {
+        self.app_hide.pending.take()
+    }
+
+    /// Takes and clears the latched whole-app hide/unhide request.
+    #[inline]
+    #[doc(hidden)] pub fn take_app_hide_request(&mut self) -> Option<crate::AppHideRequest> {
+        self.app_hide.pending.take().map(|(_, req)| req)
     }
 
     #[inline]

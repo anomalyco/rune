@@ -207,6 +207,7 @@ impl OverlayCore {
     /// pending content size not already consumed in the same frame by `take_live_fit_resize`.
     /// A hidden overlay records it for its next show; a shown one queues it.
     #[doc(hidden)] pub fn take_window_requests(&mut self, rt: &mut RuntimeCore) {
+        crate::platform::reopen::dispatch_app_hide(rt, false);
         self.apply_prewarm_shaders(rt);
         let Some(raw) = drop_window_requests(rt) else {
             return;
