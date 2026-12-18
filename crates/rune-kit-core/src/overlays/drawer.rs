@@ -39,12 +39,25 @@ enum EdgePanPhase {
     Done,
 }
 
+fn edge_zone_bounds(edge: SwipeEdge, edge_width: f32, viewport_w: f32, safe: [f32; 4]) -> (f32, f32) {
+    // Match `edge_drag::in_zone` in window-space logical points.
+    match edge {
+        SwipeEdge::Right => (viewport_w - safe[1] - edge_width, f32::INFINITY),
+        _ => (f32::NEG_INFINITY, safe[3] + edge_width),
+    }
+}
+
+fn in_edge_zone(pos: (f32, f32), min_x: f32, max_x: f32) -> bool {
+    pos.0.is_finite() && pos.0 >= min_x && pos.0 <= max_x
+}
+
 /// Mouse/pen-only horizontal edge-pan recognizer with movement slop matching `El::on_edge_drag`.
 ///
 /// Leaves `Down` pending so clicks within `POINTER_EDGE_SLOP` (and vertical or outward drags)
 /// pass straight through to underlying controls; only inward horizontal travel past slop accepts
-/// and cancels the competing press. Touch contacts reject immediately so `El::on_edge_drag` stays
-/// the sole touch edge handler.
+/// and cancels the competing press. Eligibility (non-touch and inside the edge zone) is filtered
+/// before registration via `El::on_gesture_arena_handler_when` so ineligible presses never join
+/// the arena or trigger sole-survivor promotion on competing single-recognizer children.
 struct PointerEdgePanRecognizer {
     open_sign: f32,
     min_x: f32,
@@ -56,12 +69,7 @@ struct PointerEdgePanRecognizer {
 }
 
 impl PointerEdgePanRecognizer {
-    fn new(edge: SwipeEdge, edge_width: f32, viewport_w: f32, safe: [f32; 4], open_sign: f32) -> Self {
-        // Match `edge_drag::in_zone` in window-space logical points.
-        let (min_x, max_x) = match edge {
-            SwipeEdge::Right => (viewport_w - safe[1] - edge_width, f32::INFINITY),
-            _ => (f32::NEG_INFINITY, safe[3] + edge_width),
-        };
+    fn new(min_x: f32, max_x: f32, open_sign: f32) -> Self {
         Self {
             open_sign,
             min_x,
@@ -119,12 +127,7 @@ impl ArenaMember for PointerEdgePanRecognizer {
         match self.phase {
             EdgePanPhase::Idle => {
                 if ev.kind == ArenaPointerKind::Down {
-                    if ev.touch
-                        || contacts.len() > 1
-                        || !ev.pos.0.is_finite()
-                        || ev.pos.0 < self.min_x
-                        || ev.pos.0 > self.max_x
-                    {
+                    if ev.touch || contacts.len() > 1 || !in_edge_zone(ev.pos, self.min_x, self.max_x) {
                         return self.reject();
                     }
                     self.phase = EdgePanPhase::Armed { contact_id: ev.contact_id, origin: ev.pos };
@@ -574,10 +577,11 @@ impl Drawer {
                 let edge = cfg.effective_edge();
                 let edge_w = cfg.sanitized_edge_width();
                 let open_sign = cfg.open_sign();
-                let safe = cx.safe_area();
-                wrap = wrap.on_gesture_arena_handler(
+                let (min_x, max_x) = edge_zone_bounds(edge, edge_w, vw, cx.safe_area());
+                wrap = wrap.on_gesture_arena_handler_when(
+                    move |pos, touch| !touch && in_edge_zone(pos, min_x, max_x),
                     move |arena| {
-                        arena.add(PointerEdgePanRecognizer::new(edge, edge_w, vw, safe, open_sign));
+                        arena.add(PointerEdgePanRecognizer::new(min_x, max_x, open_sign));
                     },
                     handler,
                 );

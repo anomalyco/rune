@@ -287,3 +287,99 @@ fn pointer_edge_drag_competes_with_underlying_gesture_arena_child() {
     assert_eq!(rt.state.taps, 1);
     assert_eq!(rt.state.v_pans_began, 1);
 }
+
+#[test]
+fn pointer_edge_drag_does_not_promote_sole_pan_child_on_touch_or_out_of_zone() {
+    use rune::{GesturePhase, PanRecognizer, RecognizerOutput, TouchPhase};
+
+    struct SingleApp {
+        drawer: DrawerState,
+        clicks: usize,
+        v_pans_began: usize,
+        v_pans_ended: usize,
+        opens: usize,
+    }
+    fn single_view(s: &SingleApp, cx: &mut Cx<SingleApp>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let drawer = Drawer::new("single-nav", &s.drawer)
+            .edge(SwipeEdge::Left)
+            .width(300.0)
+            .edge_width(24.0)
+            .pointer_edge_drag(true)
+            .reduced_motion(true)
+            .bind(|s: &mut SingleApp| &mut s.drawer)
+            .on_open(|s: &mut SingleApp| s.opens += 1)
+            .child(text("Drawer"));
+        let btn = Button::new("Action")
+            .on_press(|s: &mut SingleApp| s.clicks += 1)
+            .build(&k)
+            .key("single-btn")
+            .pin(Some(0.0), Some(0.0), None, None)
+            .size(100.0, 40.0);
+        // Only PanRecognizer::vertical() (no TapRecognizer): if PointerEdgePanRecognizer entered
+        // the arena and rejected on Down, try_promote_sole_survivor would immediately promote it
+        // and suppress the underlying button click and touch edge gesture.
+        let child = el().key("single-pan-child").pin(Some(0.0), Some(0.0), None, None).size(200.0, 200.0).on_gesture_arena(
+            |arena| {
+                arena.add(PanRecognizer::vertical());
+            },
+            |s: &mut SingleApp, out, _| match out.output {
+                RecognizerOutput::Pan { phase: GesturePhase::Began, .. } => s.v_pans_began += 1,
+                RecognizerOutput::Pan { phase: GesturePhase::Ended, cancelled: false, .. } => {
+                    s.v_pans_ended += 1;
+                }
+                _ => {}
+            },
+        ).child(btn);
+        let shell = el().key("single-shell").w_full().h_full().child(child);
+        let base = drawer.attach_edge_swipe(shell, cx);
+        drawer.build(&k, cx, &mut layer);
+        root(base, layer)
+    }
+
+    let mut rt = Runtime::new(
+        SingleApp { drawer: DrawerState::new(), clicks: 0, v_pans_began: 0, v_pans_ended: 0, opens: 0 },
+        single_view,
+        (800.0, 600.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+
+    // (a) Out-of-zone click and in-zone touch tap both reach the button without promoting pan.
+    rt.pointer_down(60.0, 20.0);
+    rt.pointer_up(60.0, 20.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.clicks, 1);
+    assert_eq!(rt.state.v_pans_began, 0);
+
+    rt.touch(1, TouchPhase::Started, 10.0, 20.0, 0.0);
+    rt.touch(1, TouchPhase::Ended, 10.0, 20.0, 0.05);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.clicks, 2);
+    assert_eq!(rt.state.v_pans_began, 0);
+
+    // (b) Out-of-zone vertical pan still fires.
+    rt.pointer_down(60.0, 60.0);
+    rt.pointer_move(60.0, 120.0);
+    rt.pointer_up(60.0, 120.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.v_pans_began, 1);
+    assert_eq!(rt.state.v_pans_ended, 1);
+    assert_eq!(rt.state.clicks, 2);
+
+    // (c) In-zone inward pointer drag still opens the drawer.
+    rt.pointer_down(10.0, 20.0);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(160.0, 20.0);
+    rt.frame(1.0 / 60.0);
+    assert!(matches!(rt.state.drawer.phase(), DrawerPhase::DraggingOpen { .. }));
+    rt.pointer_up(160.0, 20.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.drawer.is_open());
+    assert_eq!(rt.state.opens, 1);
+    assert_eq!(rt.state.clicks, 2);
+    assert_eq!(rt.state.v_pans_began, 1);
+}
