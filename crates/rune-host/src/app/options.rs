@@ -79,6 +79,11 @@ impl<S: 'static> App<S> {
         /// `RUNE_CPU_FIRST` (or `globalThis.RUNE_CPU_FIRST` on web) overrides this setting without a
         /// rebuild (`0`/`off`, `only`, `auto`, `gpu`/`prefer-gpu`), matching `RUNE_GPU_BACKEND`.
         ///
+        /// Requires the default-on `cpu-boot` Cargo feature on `rune`. Without `cpu-boot`, windows
+        /// open directly on the GPU, and explicitly requesting CPU-first rendering emits a
+        /// once-per-process warning (default `Auto` with no env override and resolved `Off` stay
+        /// silent).
+        ///
         /// ```no_run
         /// use rune::{App, AppSpec, CpuFirst, el};
         ///

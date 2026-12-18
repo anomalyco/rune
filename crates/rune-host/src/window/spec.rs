@@ -275,6 +275,8 @@ impl<S: 'static> WindowSpec<S> {
         /// ```
         gpu_loss_policy(policy: crate::GpuLossPolicy);
         /// Configure CPU-first startup and handover for this window, like [`App::cpu_first`].
+        /// Requires the default-on `cpu-boot` feature on `rune`; without it, windows open directly
+        /// on the GPU and explicit CPU-first requests warn once per process.
         ///
         /// ```no_run
         /// use rune::{AppSpec, CpuFirst, WindowSpec, el};

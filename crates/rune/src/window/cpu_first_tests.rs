@@ -854,3 +854,97 @@ fn linux_hidden_x11_transparent_gpu_fallback_decision_matrix() {
         assert!(!CpuFirst::Off.transparent_gpu_fallback(hidden_x11, true, Policy::Automatic, failure));
     }
 }
+
+#[test]
+fn missing_cpu_boot_warning_only_fires_for_explicit_non_off_requests() {
+    use super::format_missing_cpu_boot_warning;
+
+    for (configured, env) in [
+        (CpuFirst::Auto, None),
+        (CpuFirst::Auto, Some("")),
+        (CpuFirst::Auto, Some("unknown")),
+        (CpuFirst::Off, None),
+        (CpuFirst::Auto, Some("0")),
+        (CpuFirst::Only, Some("off")),
+        (CpuFirst::Gpu, Some(" OFF ")),
+    ] {
+        assert_eq!(
+            format_missing_cpu_boot_warning(configured, "RUNE_CPU_FIRST", env),
+            None,
+            "expected silence for ({configured:?}, {env:?})",
+        );
+    }
+
+    for (configured, env_name, env, needle) in [
+        (CpuFirst::Only, "RUNE_CPU_FIRST", None, "CpuFirst::Only"),
+        (CpuFirst::Gpu, "RUNE_CPU_FIRST", None, "CpuFirst::Gpu"),
+        (CpuFirst::Only, "RUNE_CPU_FIRST", Some("unknown"), "CpuFirst::Only"),
+        (CpuFirst::Auto, "RUNE_CPU_FIRST", Some("only"), "RUNE_CPU_FIRST=only"),
+        (CpuFirst::Off, "RUNE_CPU_FIRST", Some(" auto "), "RUNE_CPU_FIRST=auto"),
+        (
+            CpuFirst::Auto,
+            "globalThis.RUNE_CPU_FIRST",
+            Some("prefer-gpu"),
+            "globalThis.RUNE_CPU_FIRST=prefer-gpu",
+        ),
+    ] {
+        let msg = format_missing_cpu_boot_warning(configured, env_name, env)
+            .expect("expected missing cpu-boot warning");
+        assert!(msg.contains(needle), "expected {needle:?} in {msg:?}");
+        assert!(msg.contains("cpu-boot"), "expected `cpu-boot` in {msg:?}");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn warn_missing_cpu_boot_emits_diagnostic_and_mark_once() {
+    use std::sync::{Arc, Mutex, atomic::AtomicBool};
+
+    use super::{warn_missing_cpu_boot, warn_missing_cpu_boot_with};
+
+    if cfg!(feature = "cpu-boot") {
+        assert_eq!(
+            warn_missing_cpu_boot(CpuFirst::Only, "RUNE_CPU_FIRST", Some("only")),
+            None,
+        );
+    }
+
+    let _marks = crate::marks::test_scope();
+    let tid = std::thread::current().id();
+    let diags = Arc::new(Mutex::new(Vec::<(rune_core::diagnostic::DiagnosticCode, String)>::new()));
+    let sink = Arc::clone(&diags);
+    let _tap = rune_core::diagnostic::tap_diagnostics(move |d| {
+        if std::thread::current().id() == tid {
+            sink.lock().unwrap().push((d.code(), d.message().to_owned()));
+        }
+    });
+
+    let warned = AtomicBool::new(false);
+    // Silent combinations must neither warn nor arm the once-gate.
+    assert_eq!(warn_missing_cpu_boot_with(&warned, CpuFirst::Auto, "RUNE_CPU_FIRST", None), None);
+    assert_eq!(
+        warn_missing_cpu_boot_with(&warned, CpuFirst::Only, "RUNE_CPU_FIRST", Some("off")),
+        None,
+    );
+    assert!(diags.lock().unwrap().is_empty());
+
+    let first = warn_missing_cpu_boot_with(&warned, CpuFirst::Only, "RUNE_CPU_FIRST", None)
+        .expect("first explicit request must warn");
+    assert!(first.contains("CpuFirst::Only") && first.contains("cpu-boot"));
+
+    // Subsequent requests using the same once-gate stay silent.
+    assert_eq!(
+        warn_missing_cpu_boot_with(&warned, CpuFirst::Auto, "RUNE_CPU_FIRST", Some("only")),
+        None,
+    );
+
+    let recorded = diags.lock().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].0, rune_core::diagnostic::DiagnosticCode::SurfaceFeatureFallback);
+    assert_eq!(recorded[0].1, first);
+    assert_eq!(
+        crate::marks::marks().iter().filter(|&&(k, _)| k == "cpu_first.feature_missing").count(),
+        1,
+    );
+    assert!(crate::marks::notes().contains(&("cpu_first.feature_missing", "cpu-boot")));
+}

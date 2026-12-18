@@ -118,6 +118,13 @@ impl IslandManager {
             let (island_cpu_first, island_asked) = if cfg!(feature = "cpu-boot") {
                 (pending.cpu_first, asked.as_deref())
             } else {
+                if let Some(msg) = crate::window::cpu_first::warn_missing_cpu_boot(
+                    pending.cpu_first,
+                    "globalThis.RUNE_CPU_FIRST",
+                    asked.as_deref(),
+                ) {
+                    web_sys::console::warn_1(&format!("rune: {msg}").into());
+                }
                 (crate::CpuFirst::Off, None)
             };
             let start = web_math::cpu_canvas::resolve_web_start(

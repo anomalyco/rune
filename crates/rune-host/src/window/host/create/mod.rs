@@ -169,6 +169,15 @@ impl Host {
             crate::platform::win32::apply_window_frame(&window, None, None, min, true, self.resize_anchor, self.aspect_ratio);
         }
         crate::marks::mark("window.frame_installed");
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+        if !cfg!(feature = "cpu-boot") && !self.is_terminal_gpu_policy() {
+            let env = crate::env::var("RUNE_CPU_FIRST");
+            let _ = crate::window::cpu_first::warn_missing_cpu_boot(
+                self.cpu_first,
+                "RUNE_CPU_FIRST",
+                env.as_deref(),
+            );
+        }
         #[cfg(target_os = "windows")]
         let cloak = crate::platform::win32::Cloak::default();
         // Its first frame on the CPU renderer, painted before it shows (`cpu_frame`).
