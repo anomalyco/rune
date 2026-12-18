@@ -42,7 +42,10 @@ function cancelActiveApply() {
 }
 
 /**
- * Watches the page's already-registered Service Worker for a waiting update.
+ * Watches the page's Service Worker registration for a waiting update.
+ * If no registration exists yet when called (for example when `register()` is deferred until after
+ * first paint on a fresh session), waits on `navigator.serviceWorker.ready` (and
+ * `controllerchange`) and attaches once a registration becomes available.
  * Fires `onUpdate()` immediately if `reg.waiting` is already present, and whenever a newly
  * found worker reaches `'installed'` while `navigator.serviceWorker.controller` is set (so
  * first-ever installs do not fire). Returns an idempotent dispose function.
@@ -57,6 +60,7 @@ export function watchServiceWorkerUpdate(onUpdate) {
     let installing = null;
     let onStateChange = null;
     let lastNotified = null;
+    let listeningControllerChange = false;
 
     const detachInstalling = () => {
         if (installing && onStateChange && typeof installing.removeEventListener === 'function') {
@@ -111,23 +115,99 @@ export function watchServiceWorkerUpdate(onUpdate) {
         attachInstalling(reg.installing);
     };
 
+    const detachRegistration = () => {
+        detachInstalling();
+        if (reg && typeof reg.removeEventListener === 'function') {
+            try {
+                reg.removeEventListener('updatefound', onUpdateFound);
+            } catch {
+                // Ignore listener cleanup errors.
+            }
+        }
+        reg = null;
+    };
+
+    const detachControllerChange = () => {
+        if (!listeningControllerChange) return;
+        listeningControllerChange = false;
+        if (typeof sw.removeEventListener === 'function') {
+            try {
+                sw.removeEventListener('controllerchange', onControllerChange);
+            } catch {
+                // Ignore listener cleanup errors.
+            }
+        }
+    };
+
+    const attach = (found) => {
+        if (disposed || !found) return;
+        if (reg === found) {
+            if (reg.waiting) {
+                notify(reg.waiting);
+            } else if (reg.installing && sw.controller && installing !== reg.installing) {
+                attachInstalling(reg.installing);
+            }
+            return;
+        }
+        detachRegistration();
+        detachControllerChange();
+        reg = found;
+        if (typeof reg.addEventListener === 'function') {
+            try {
+                reg.addEventListener('updatefound', onUpdateFound);
+            } catch {
+                // Ignore listener errors.
+            }
+        }
+        if (reg.waiting) {
+            notify(reg.waiting);
+        } else if (reg.installing && sw.controller) {
+            attachInstalling(reg.installing);
+        }
+    };
+
+    const onControllerChange = () => {
+        if (disposed || reg) return;
+        try {
+            Promise.resolve(sw.getRegistration())
+                .then(attach, () => {})
+                .catch(() => {});
+        } catch {
+            // Ignore synchronous lookup errors on restricted or synthetic containers.
+        }
+    };
+
+    const waitForRegistration = () => {
+        if (disposed || reg) return;
+        if (!listeningControllerChange && typeof sw.addEventListener === 'function') {
+            try {
+                sw.addEventListener('controllerchange', onControllerChange);
+                listeningControllerChange = true;
+            } catch {
+                // Ignore listener errors.
+            }
+        }
+        try {
+            const ready = sw.ready;
+            if (ready && typeof ready.then === 'function') {
+                Promise.resolve(ready)
+                    .then(attach, () => {})
+                    .catch(() => {});
+            }
+        } catch {
+            // Ignore restricted or throwing `ready` getters.
+        }
+    };
+
     try {
         Promise.resolve(sw.getRegistration())
             .then(
                 (found) => {
-                    if (disposed || !found) return;
-                    reg = found;
-                    if (typeof reg.addEventListener === 'function') {
-                        try {
-                            reg.addEventListener('updatefound', onUpdateFound);
-                        } catch {
-                            // Ignore listener errors.
-                        }
-                    }
-                    if (reg.waiting) {
-                        notify(reg.waiting);
-                    } else if (reg.installing && sw.controller) {
-                        attachInstalling(reg.installing);
+                    if (disposed) return;
+                    if (found) {
+                        attach(found);
+                    } else {
+                        waitForRegistration();
                     }
                 },
                 () => {},
@@ -142,15 +222,8 @@ export function watchServiceWorkerUpdate(onUpdate) {
         if (disposed) return;
         disposed = true;
         activeWatchers = Math.max(0, activeWatchers - 1);
-        detachInstalling();
-        if (reg && typeof reg.removeEventListener === 'function') {
-            try {
-                reg.removeEventListener('updatefound', onUpdateFound);
-            } catch {
-                // Ignore listener cleanup errors.
-            }
-        }
-        reg = null;
+        detachControllerChange();
+        detachRegistration();
         lastNotified = null;
         // Only cancel a pending apply when the final watcher tears down, so disposing one island
         // never cancels an in-flight update initiated for sibling islands.

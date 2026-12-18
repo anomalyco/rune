@@ -318,3 +318,198 @@ test('exceptions thrown during getRegistration fulfillment produce zero unhandle
         process.off('unhandledRejection', onUnhandled);
     }
 });
+
+test('attaches after deferred registration via sw.ready without firing on first install', async () => {
+    const readyDef = deferred();
+    const sw = new FakeTarget();
+    sw.controller = null;
+    sw.ready = readyDef.promise;
+    sw.getRegistration = () => Promise.resolve(undefined);
+
+    await withGlobals({ serviceWorker: sw }, undefined, async () => {
+        let updates = 0;
+        const dispose = watchServiceWorkerUpdate(() => { updates += 1; });
+        await flushMicrotasks();
+        assert.equal(updates, 0);
+        assert.equal(sw.count('controllerchange'), 1);
+
+        // First-ever registration resolves with an installing worker and no controller -> no notification.
+        const reg = new FakeTarget();
+        const v1 = new FakeWorker('installing');
+        reg.installing = v1;
+        readyDef.resolve(reg);
+        await flushMicrotasks();
+        assert.equal(updates, 0);
+        assert.equal(reg.count('updatefound'), 1);
+        assert.equal(sw.count('controllerchange'), 0);
+        v1.state = 'installed';
+        v1.emit('statechange');
+        assert.equal(updates, 0);
+
+        // Subsequent update while controlled fires once.
+        sw.controller = v1;
+        reg.installing = null;
+        const v2 = new FakeWorker('installing');
+        reg.installing = v2;
+        reg.emit('updatefound');
+        v2.state = 'installed';
+        reg.waiting = v2;
+        v2.emit('statechange');
+        assert.equal(updates, 1);
+
+        dispose();
+        assert.equal(reg.count('updatefound'), 0);
+        assert.equal(sw.count('controllerchange'), 0);
+    });
+});
+
+test('deferred attach via sw.ready notifies for existing waiting or controlled installing worker', async () => {
+    const readyDef = deferred();
+    const sw = new FakeTarget();
+    sw.controller = {};
+    sw.ready = readyDef.promise;
+    sw.getRegistration = () => Promise.resolve(undefined);
+
+    await withGlobals({ serviceWorker: sw }, undefined, async () => {
+        let updates = 0;
+        const dispose = watchServiceWorkerUpdate(() => { updates += 1; });
+        await flushMicrotasks();
+        const reg = new FakeTarget();
+        const waiting = new FakeWorker('installed');
+        reg.waiting = waiting;
+        readyDef.resolve(reg);
+        await flushMicrotasks();
+        assert.equal(updates, 1);
+        dispose();
+        assert.equal(reg.count('updatefound'), 0);
+    });
+});
+
+test('dispose before sw.ready resolves cleans up controllerchange and skips attach', async () => {
+    const readyDef = deferred();
+    const sw = new FakeTarget();
+    sw.controller = {};
+    sw.ready = readyDef.promise;
+    sw.getRegistration = () => Promise.resolve(undefined);
+
+    await withGlobals({ serviceWorker: sw }, undefined, async () => {
+        let updates = 0;
+        const dispose = watchServiceWorkerUpdate(() => { updates += 1; });
+        await flushMicrotasks();
+        assert.equal(sw.count('controllerchange'), 1);
+
+        dispose();
+        assert.equal(sw.count('controllerchange'), 0);
+
+        const reg = new FakeTarget();
+        reg.waiting = new FakeWorker('installed');
+        readyDef.resolve(reg);
+        await flushMicrotasks();
+        assert.equal(updates, 0);
+        assert.equal(reg.count('updatefound'), 0);
+    });
+});
+
+test('controllerchange fallback attaches once, deduplicates with sw.ready, and switches on a new registration', async () => {
+    const readyDef = deferred();
+    const reg1 = new FakeTarget();
+    const reg2 = new FakeTarget();
+    let currentReg = undefined;
+    const sw = new FakeTarget();
+    sw.controller = {};
+    sw.ready = readyDef.promise;
+    sw.getRegistration = () => Promise.resolve(currentReg);
+
+    await withGlobals({ serviceWorker: sw }, undefined, async () => {
+        let updates = 0;
+        const dispose = watchServiceWorkerUpdate(() => { updates += 1; });
+        await flushMicrotasks();
+        assert.equal(sw.count('controllerchange'), 1);
+
+        // controllerchange before registration exists leaves listener armed.
+        sw.emit('controllerchange');
+        await flushMicrotasks();
+        assert.equal(sw.count('controllerchange'), 1);
+
+        // controllerchange once reg1 exists attaches updatefound and detaches controllerchange.
+        currentReg = reg1;
+        sw.emit('controllerchange');
+        await flushMicrotasks();
+        assert.equal(reg1.count('updatefound'), 1);
+        assert.equal(sw.count('controllerchange'), 0);
+
+        // Resolving sw.ready to a replacement registration swaps listeners cleanly without leaks.
+        readyDef.resolve(reg2);
+        await flushMicrotasks();
+        assert.equal(reg1.count('updatefound'), 0);
+        assert.equal(reg2.count('updatefound'), 1);
+
+        const w = new FakeWorker('installing');
+        reg2.installing = w;
+        reg2.emit('updatefound');
+        w.state = 'installed';
+        reg2.waiting = w;
+        w.emit('statechange');
+        assert.equal(updates, 1);
+
+        dispose();
+        assert.equal(reg2.count('updatefound'), 0);
+    });
+});
+
+test('missing, throwing, or rejected sw.ready and hostile deferred registrations produce zero unhandled rejections', async () => {
+    const rejections = [];
+    const onUnhandled = (reason) => rejections.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+        // Missing / non-thenable sw.ready.
+        const swMissing = new FakeTarget();
+        swMissing.ready = null;
+        swMissing.getRegistration = () => Promise.resolve(undefined);
+        await withGlobals({ serviceWorker: swMissing }, undefined, async () => {
+            const dispose = watchServiceWorkerUpdate(() => {});
+            await flushMicrotasks();
+            dispose();
+            assert.equal(swMissing.count('controllerchange'), 0);
+        });
+
+        // Throwing sw.ready getter.
+        const swThrow = new FakeTarget();
+        Object.defineProperty(swThrow, 'ready', { get() { throw new Error('denied'); } });
+        swThrow.getRegistration = () => Promise.resolve(undefined);
+        await withGlobals({ serviceWorker: swThrow }, undefined, async () => {
+            const dispose = watchServiceWorkerUpdate(() => {});
+            await flushMicrotasks();
+            dispose();
+        });
+
+        // Rejected sw.ready.
+        const swRej = new FakeTarget();
+        swRej.ready = Promise.reject(new Error('ready rejected'));
+        swRej.getRegistration = () => Promise.resolve(undefined);
+        await withGlobals({ serviceWorker: swRej }, undefined, async () => {
+            const dispose = watchServiceWorkerUpdate(() => {});
+            await flushMicrotasks();
+            dispose();
+        });
+
+        // Hostile registration resolved via sw.ready.
+        const swHostile = new FakeTarget();
+        swHostile.ready = Promise.resolve({
+            addEventListener() {},
+            removeEventListener() {},
+            get waiting() { throw new Error('hostile waiting'); },
+        });
+        swHostile.getRegistration = () => Promise.resolve(undefined);
+        await withGlobals({ serviceWorker: swHostile }, undefined, async () => {
+            const dispose = watchServiceWorkerUpdate(() => {});
+            await flushMicrotasks();
+            dispose();
+        });
+
+        await new Promise((r) => setImmediate(r));
+        assert.equal(rejections.length, 0);
+    } finally {
+        process.off('unhandledRejection', onUnhandled);
+    }
+});
