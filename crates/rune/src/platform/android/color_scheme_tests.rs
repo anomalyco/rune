@@ -252,3 +252,50 @@ fn android_color_scheme_jni_and_kotlin_bridge_contract() {
     assert!(activity_src.contains("RuneView.applySystemBarAppearance("));
     assert!(activity_src.contains("colorScheme = retainedScheme"));
 }
+
+#[test]
+fn android_system_bar_appearance_initializes_decor_view_before_insets_controller() {
+    let activity_src = include_str!("../../../android/src/main/java/dev/rune/RuneActivity.kt");
+    let view_src = include_str!("../../../android/src/main/java/dev/rune/RuneView.kt");
+
+    // 1. RuneActivity.onCreate must install the content view (both plain and splash branches)
+    // before calling RuneView.applySystemBarAppearance so PhoneWindow.mDecor is initialized.
+    let on_create_start = activity_src
+        .find("override fun onCreate(")
+        .expect("RuneActivity.onCreate");
+    let on_create = &activity_src[on_create_start..];
+    let plain_content = on_create
+        .find("setContentView(runeView)")
+        .expect("setContentView(runeView)");
+    let splash_content = on_create
+        .find("setContentView(RuneSplash.wrapWithSplash(this, runeView, splashView))")
+        .expect("setContentView(RuneSplash.wrapWithSplash(...))");
+    let apply_call = on_create
+        .find("RuneView.applySystemBarAppearance(")
+        .expect("RuneView.applySystemBarAppearance(");
+    assert!(
+        plain_content < apply_call && splash_content < apply_call,
+        "RuneActivity.onCreate must call setContentView before RuneView.applySystemBarAppearance",
+    );
+
+    // 2. Api30SystemBars.apply must read window.decorView before window.insetsController so
+    // synchronous setColorScheme calls during RuneView init (before setContentView) cannot
+    // hit PhoneWindow.getInsetsController() NPE on a null mDecor.
+    let helper_start = view_src
+        .find("private object Api30SystemBars")
+        .expect("Api30SystemBars");
+    let helper_end = view_src[helper_start..]
+        .find("companion object")
+        .expect("Api30SystemBars end");
+    let helper = &view_src[helper_start..helper_start + helper_end];
+    let decor_pos = helper
+        .find("val decor = window.decorView")
+        .expect("Api30SystemBars must read window.decorView");
+    let controller_pos = helper
+        .find("val controller = window.insetsController")
+        .expect("Api30SystemBars must read window.insetsController");
+    assert!(
+        decor_pos < controller_pos,
+        "Api30SystemBars.apply must read window.decorView before window.insetsController",
+    );
+}

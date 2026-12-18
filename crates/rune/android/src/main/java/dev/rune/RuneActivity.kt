@@ -118,11 +118,6 @@ open class RuneActivity : Activity() {
         val retained = takeRetainedInstance()
         val hostToken = retained?.hostToken ?: 0L
         pendingPickRequestId = retained?.pendingPickRequestId
-        RuneView.applySystemBarAppearance(
-            window,
-            retained?.colorScheme ?: RuneView.COLOR_SCHEME_SYSTEM,
-            lastDark,
-        )
         RuneView.stageSavedState(savedInstanceState?.getByteArray(KEY_SAVED_STATE))
         runeView = RuneView(this, nativeLibraryName(), hostToken)
         runeView.autoRegisterMemoryCallbacks = false
@@ -141,6 +136,14 @@ open class RuneActivity : Activity() {
         } else {
             setContentView(RuneSplash.wrapWithSplash(this, runeView, splashView))
         }
+        // Apply system bar appearance after setContentView so PhoneWindow.mDecor is installed on
+        // API 30+, keeping any explicit scheme already synced during RuneView initialization.
+        val initialColorScheme = if (runeView.colorScheme != RuneView.COLOR_SCHEME_SYSTEM) {
+            runeView.colorScheme
+        } else {
+            retained?.colorScheme ?: RuneView.COLOR_SCHEME_SYSTEM
+        }
+        RuneView.applySystemBarAppearance(window, initialColorScheme, lastDark)
         runeView.requestFocus()
         actionBar?.hide()
         if (savedInstanceState == null) {
