@@ -1,9 +1,10 @@
 //! Pure DX12 command, barrier-state, copy, query-write, and render-pass attachment validators.
 
-use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use rune_core::FxHashMap;
 
 use crate::dx12::Dx12Error;
 use crate::dx12::upload::is_full_subresource_slice;
@@ -126,7 +127,7 @@ impl RecordedQueryWrites {
 /// Per-encoder pending query writes merged into shared `QueryWriteBits` upon queue submission.
 #[derive(Default)]
 pub(crate) struct LocalQueryWrites {
-    entries: HashMap<usize, RecordedQueryWrites>,
+    entries: FxHashMap<usize, RecordedQueryWrites>,
 }
 
 impl LocalQueryWrites {
