@@ -642,10 +642,21 @@ fn fast_diff_cross_codec_parity_with_pure_rust_apply() {
     }
     next_blob.extend_from_slice(&anchor_block);
 
-    let mut added_blob = Vec::with_capacity(96 * 1024);
-    for i in 0..96 * 1024usize {
-        added_blob.push(b"alpha-beta-gamma-0123\n"[(i + (i / 1024)) % 22]);
+    // Unpatched Replace payload with a 4 KiB high-entropy block repeated past a 176 KiB gap so
+    // libzstd -19 emits a back-reference beyond rune-zstd's 64 KiB encoder window (window_log > 16)
+    // without bidiff absorbing the match.
+    let mut long_ref = vec![0u8; 4 * 1024];
+    rng.fill_bytes(&mut long_ref);
+    let mut added_blob = Vec::with_capacity(184 * 1024);
+    added_blob.extend_from_slice(&long_ref);
+    for i in 0..176 * 1024usize {
+        added_blob.push(if (i & 3) == 0 {
+            b"alpha-beta-gamma-0123\n"[(i + (i / 1024)) % 22]
+        } else {
+            (rng.next_u64() & 0xff) as u8
+        });
     }
+    added_blob.extend_from_slice(&long_ref);
     let same_blob = b"unchanged sibling payload across versions\n";
 
     write_file(&old_dir, "bin/shifted.bin", &base_blob, true);

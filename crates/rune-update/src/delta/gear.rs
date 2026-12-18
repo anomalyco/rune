@@ -368,7 +368,7 @@ fn emit_diff_segment<F: FnMut(&Control<'_>) -> Result<(), DiffError>>(
         &old_bytes[old_range.clone()],
         &new_bytes[new_range.clone()],
         diff_params,
-        |mut m| {
+        |mut m: Match| {
             m.add_old_start += old_range.start;
             m.add_new_start += new_range.start;
             m.copy_end += new_range.start;
