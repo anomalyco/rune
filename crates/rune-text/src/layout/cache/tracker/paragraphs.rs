@@ -126,6 +126,50 @@ impl Cache<Rc<ParagraphLayout>> {
         Some(prev)
     }
 
+    /// Scans cached [`ParagraphLayout`] entries whose inline `shape` key matches `whole` and
+    /// returns the best entry accepted by `accept`, returning `None` immediately when empty or
+    /// when the table exceeds `max_entries` (or `4 * max_entries` bucket capacity) so miss paths
+    /// stay strictly bounded.
+    ///
+    /// Filtering on `entry.shape() == whole` skips dereferencing unrelated `Rc<ParagraphLayout>`
+    /// payloads. Ties break deterministically without touching SLRU recency: non-zero widths beat
+    /// `Some(0.0)` probes, then promoted entries, then smallest commit-generation age from `g`.
+    pub(crate) fn find_paragraph_by_whole(
+        &self,
+        whole: u64,
+        g: u32,
+        max_entries: usize,
+        mut accept: impl FnMut(&ParagraphLayout) -> bool,
+    ) -> Option<Rc<ParagraphLayout>> {
+        if self.map.is_empty()
+            || self.map.len() > max_entries
+            || self.map.capacity() > max_entries.saturating_mul(4)
+        {
+            return None;
+        }
+        let mut best: Option<((bool, bool, u32, Option<u32>, usize), &Rc<ParagraphLayout>)> = None;
+        for entry in self.map.values() {
+            if entry.shape() != whole {
+                continue;
+            }
+            let pl = &entry.value;
+            if !accept(pl) {
+                continue;
+            }
+            let rank = (
+                pl.max_width != Some(0.0),
+                entry.is_promoted(),
+                u32::MAX - g.wrapping_sub(entry.used),
+                pl.max_width.map(f32::to_bits),
+                pl.paragraphs.len(),
+            );
+            if best.is_none_or(|(best_rank, _)| rank > best_rank) {
+                best = Some((rank, pl));
+            }
+        }
+        best.map(|(_, pl)| Rc::clone(pl))
+    }
+
     pub(crate) fn replace_value_shared_paragraphs(
         &mut self,
         k: &u64,

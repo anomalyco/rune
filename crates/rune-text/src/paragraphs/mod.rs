@@ -75,6 +75,8 @@ mod splice;
 #[cfg(test)]
 mod splice_tests;
 #[cfg(test)]
+mod switch_reuse_tests;
+#[cfg(test)]
 mod tests;
 mod types;
 #[cfg(test)]

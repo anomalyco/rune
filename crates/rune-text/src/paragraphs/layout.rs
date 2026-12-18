@@ -6,8 +6,8 @@ mod defer_rebreak;
 pub(super) mod rebreak_reuse;
 #[cfg(test)]
 pub(super) use defer_rebreak::{
-    DEFER_SHAPED_REBREAK_MIN, take_match_key_cmps, take_rebreak_run_rescans, take_shaped_rebreaks,
-    take_staged_found_stats,
+    DEFER_SHAPED_REBREAK_MIN, MAX_CACHED_OTHER_SCAN, take_match_key_cmps, take_rebreak_run_rescans,
+    take_shaped_rebreaks, take_staged_found_stats,
 };
 use defer_rebreak::{note_match_key_cmp, note_staged_found};
 
@@ -257,11 +257,9 @@ impl TextSystem {
             }
             _ => (None, TakePrev::None, false),
         };
-        // This text laid out at another width measuring asked for this commit: a paragraph
-        // neither keeps is broken again from it rather than shaped twice.
+        // Reuse this text's last layout at another width (e.g. a second measure this commit).
         let other = self.last_paragraphs.as_ref().filter(|o| {
-            o.shaped_epoch.get() == self.shaped_epoch && o.whole == whole && o.code_block == spec.code_block
-                && (o.max_width != max_width || o.align != align || o.text_indent != spec.text_indent || o.hanging_indent != spec.hanging_indent || !same_ll(o))
+            o.shaped_epoch.get() == self.shaped_epoch && o.whole == whole && o.code_block == spec.code_block && !same_params(o)
                 && !(matches!(take_prev, TakePrev::Rebreak(_)) && indented.is_none() && prev.as_ref().is_some_and(|p| Rc::ptr_eq(p, o)))
         }).cloned();
         let (mut raw_built, was_promoted) = self.lay_out_paragraphs(spec, effective_proof, input, scale, max_width, align, (whole, key), prev, take_prev, prev_poisoned, other.as_deref());
@@ -324,6 +322,8 @@ impl TextSystem {
                 splice::SpliceOutcome::Fallback => {}
             }
         }
+        let cached_other = other.is_none().then(|| defer_rebreak::find_cached_other(defer_rebreak::CachedOtherQuery { paragraphs: &self.paragraphs, generation: self.generation, shaped_epoch: self.shaped_epoch, whole, style_key, start_flow, forced, scale, max_width, align, input, no_pills_or_blocks, take_rebreak: matches!(take_prev, TakePrev::Rebreak(_)), prev: prev_rc.as_deref(), spec, layout_spans: &layout_spans, trimmed_ll, keyed_hint })).flatten();
+        let other = other.or(cached_other.as_deref());
         let mut bounds = if reject_two { None } else {
             let prev = prev_rc.as_deref();
             let lazy_source = prev

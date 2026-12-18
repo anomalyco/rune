@@ -7,9 +7,10 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use crate::{Flow, LineWidgetRun, Span, TextInput, TextSystem};
+use crate::layout::cache::Cache;
+use crate::{Alignment, Family, Flow, LineLayout, LineWidgetRun, Span, TextInput, TextSystem};
 
-use super::super::keying::{Found, ReuseBounds, Runs, key_paragraphs_with_bounded};
+use super::super::keying::{EditHint, Found, ReuseBounds, Runs, key_paragraphs_with_bounded};
 use super::super::lazy::{
     AsciiLine, AsciiPairCache, FixedWrapCache, FixedWrapCfg, WrapCacheCursor, WrapCacheLookup,
     WrapCacheStamp, WrapStage, try_rebreak_fixed_wrap_run,
@@ -30,6 +31,110 @@ use super::super::types::{Paragraph, ParagraphLayout, ShiftCursor};
 /// one in-place re-break pass (and a forced full drain later re-shapes deferred rows); preserving
 /// existing shaped data behind a byte-bounded cache is left to a measured follow-up.
 pub(in crate::paragraphs) const DEFER_SHAPED_REBREAK_MIN: usize = 2_048;
+
+/// Maximum live entry count in `TextSystem::paragraphs` scanned when looking up a settled
+/// other-width layout after `last_paragraphs` moved to a different document. Keeps cache-miss
+/// probes strictly `O(1)` in L1 cache while covering typical multi-document editor working sets.
+pub(in crate::paragraphs) const MAX_CACHED_OTHER_SCAN: usize = 256;
+
+/// Verified lookup parameters for [`find_cached_other`].
+pub(super) struct CachedOtherQuery<'a, 'b> {
+    pub(super) paragraphs: &'a Cache<Rc<ParagraphLayout>>,
+    pub(super) generation: u32,
+    pub(super) shaped_epoch: u64,
+    pub(super) whole: u64,
+    pub(super) style_key: u64,
+    pub(super) start_flow: Flow,
+    pub(super) forced: Option<Flow>,
+    pub(super) scale: f32,
+    pub(super) max_width: Option<f32>,
+    pub(super) align: Alignment,
+    pub(super) input: bool,
+    pub(super) no_pills_or_blocks: bool,
+    pub(super) take_rebreak: bool,
+    pub(super) prev: Option<&'a ParagraphLayout>,
+    pub(super) spec: &'a TextInput<'b>,
+    pub(super) layout_spans: &'a [Span],
+    pub(super) trimmed_ll: &'a [LineLayout],
+    pub(super) keyed_hint: Option<EditHint>,
+}
+
+/// Finds a settled, non-redacted, other-width [`ParagraphLayout`] in `q.paragraphs` for the same
+/// unchanged plain document when `last_paragraphs` was overwritten by another document (e.g.
+/// switching back to document B after resizing document A).
+///
+/// Skips when `q.prev` already carries `q.whole` (or `q.take_rebreak` is armed) so ordinary
+/// same-document resizes never scan the cache or bump `prev`'s `Rc::strong_count`. Also skips
+/// pending (`waiting()`) layouts, redacted inputs or candidates, and `pretty` line-breaking.
+pub(super) fn find_cached_other(q: CachedOtherQuery<'_, '_>) -> Option<Rc<ParagraphLayout>> {
+    let pretty_active = q.spec.by_line
+        && q.spec.pretty
+        && !q.input
+        && q.max_width.is_some()
+        && !matches!(q.spec.style.family, Family::Mono | Family::SystemMono);
+    if !q.no_pills_or_blocks
+        || q.spec.redacted
+        || q.spec.content.is_empty()
+        || pretty_active
+        || q.take_rebreak
+        || q.prev.is_some_and(|p| p.whole == q.whole)
+    {
+        return None;
+    }
+    q.paragraphs.find_paragraph_by_whole(q.whole, q.generation, MAX_CACHED_OTHER_SCAN, |o| {
+        if o.shaped_epoch.get() != q.shaped_epoch
+            || o.whole != q.whole
+            || o.waiting()
+            || o.paragraphs.is_empty()
+            || o.scale.to_bits() != q.scale.to_bits()
+            || o.code_block != q.spec.code_block
+        {
+            return false;
+        }
+        if o.max_width == q.max_width
+            && o.align == q.align
+            && o.text_indent == q.spec.text_indent
+            && o.hanging_indent == q.spec.hanging_indent
+            && crate::layout::indent::same_line_layouts(&o.line_layouts, q.trimmed_ll)
+        {
+            return false;
+        }
+        let Some(k) = o.keyed.as_ref() else {
+            return false;
+        };
+        if k.style_key != q.style_key
+            || k.start_flow != q.start_flow
+            || k.forced != q.forced
+            || k.doc_len != q.spec.content.len()
+            || k.lazy_meta.as_deref().is_some_and(|m| m.redacted)
+            || o.paragraphs.first().is_some_and(|p| p.is_shaped() && p.layout.redacted.get())
+        {
+            return false;
+        }
+        let old_spans = k.spans.as_deref().unwrap_or(&[]);
+        if old_spans.len() != q.layout_spans.len()
+            || (!std::ptr::eq(old_spans.as_ptr(), q.layout_spans.as_ptr())
+                && old_spans != q.layout_spans)
+        {
+            return false;
+        }
+        match k.model_id {
+            Some(prev_model) => {
+                k.rev.get().is_some()
+                    && q.keyed_hint.is_some_and(|h| {
+                        h.model_id == prev_model
+                            && h.text_hash == k.text_hash
+                            && h.preedit == k.preedit
+                    })
+            }
+            None => k.content.as_deref().is_some_and(|old| {
+                old.len() == q.spec.content.len()
+                    && (std::ptr::eq(old.as_ptr(), q.spec.content.as_ptr())
+                        || old == q.spec.content)
+            }),
+        }
+    })
+}
 
 #[cfg(test)]
 thread_local! {
