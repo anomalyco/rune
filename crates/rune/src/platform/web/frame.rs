@@ -96,16 +96,19 @@ impl FrameHost for WebFrameHost<'_> {
     fn gate(&mut self) -> Gate { self.quiet_gate() }
 
     fn needs_reblend(&self) -> bool {
-        matches!(&self.r.draw, Draw::Gpu(side) if side.renderer.srgb_blend() != self.r.app.rt().srgb_blend())
+        let rt = self.r.app.rt();
+        matches!(&self.r.draw, Draw::Gpu(side) if side.renderer.srgb_blend() != rt.srgb_blend())
+            || self.r.draw.needs_under_alpha_reconfigure(rt.transparent, super::draw::draws_need_under_alpha(rt.native_views()))
     }
 
     fn reblend(&mut self) -> bool {
-        let target = self.r.app.rt().srgb_blend();
-        self.reblend_tried = Some(target);
+        self.reblend_tried = Some(self.r.app.rt().srgb_blend());
         if let Draw::Gpu(side) = &mut self.r.draw {
-            gpu::reblend(side, self.r.app.rt_mut());
-            self.r.last_presented = None;
-            self.r.reset_idle_surface();
+            let rt = self.r.app.rt_mut();
+            let want_under = super::draw::draws_need_under_alpha(rt.native_views());
+            gpu::reblend(side, rt);
+            gpu::sync_under_alpha(side, rt.transparent, want_under);
+            self.r.last_presented = None; self.r.reset_idle_surface();
         }
         true
     }
@@ -191,6 +194,8 @@ impl FrameHost for WebFrameHost<'_> {
             self.touch = web_math::present::WebFrameTouch::Full;
             self.frame_decision = web_math::present::WebFrameDecision::Full;
         }
+        let sup = !self.r.draw.supports_under_alpha(self.r.app.rt().transparent);
+        self.r.app.rt_mut().paint.set_suppress_under_punch(sup);
         let (_, quit) = self.r.drain_in_canvas();
         if quit { self.should_end = true; }
         if let Draw::Cpu { reason, .. } = &self.r.draw { self.r.in_canvas.set_cpu_render_tier(reason.render_tier()); }
@@ -231,17 +236,10 @@ impl FrameHost for WebFrameHost<'_> {
     }
 
     fn post_step_check(&mut self, _info: &mut StepInfo) -> PostStepCheck {
-        if let Draw::Gpu(side) = &self.r.draw
-            && web_math::should_post_step_reblend(
-                side.renderer.srgb_blend(),
-                self.r.app.rt().srgb_blend(),
-                self.reblend_tried,
-            )
-        {
-            PostStepCheck::Reacquire(ReacquireReason::Reblend)
-        } else {
-            PostStepCheck::Keep
-        }
+        let rt = self.r.app.rt();
+        let need_srgb = matches!(&self.r.draw, Draw::Gpu(side) if web_math::should_post_step_reblend(side.renderer.srgb_blend(), rt.srgb_blend(), self.reblend_tried));
+        let need_alpha = self.r.draw.needs_under_alpha_reconfigure(rt.transparent, super::draw::draws_need_under_alpha(rt.native_views()));
+        if need_srgb || need_alpha { PostStepCheck::Reacquire(ReacquireReason::Reblend) } else { PostStepCheck::Keep }
     }
 
     fn prepare_reacquire(&mut self, reason: ReacquireReason, _info: &mut StepInfo) -> bool {

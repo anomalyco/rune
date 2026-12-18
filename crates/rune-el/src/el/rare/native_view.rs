@@ -141,8 +141,8 @@ impl El {
 
     /// Hosts an app-owned platform view beneath Rune's canvas so Rune's UI, borders, overlays,
     /// and glass draw over it on targets where
-    /// [`NativeView::under_supported`](crate::NativeView::under_supported) is `true` (macOS
-    /// and Windows).
+    /// [`NativeView::under_supported`](crate::NativeView::under_supported) is `true` (macOS,
+    /// Windows, and web).
     ///
     /// Punches a transparent hole through Rune's canvas at this element's paint position (after
     /// ancestor backgrounds and outer shadows, before borders, outlines, and children). While
@@ -157,9 +157,23 @@ impl El {
     /// automatically degrades to [`NativeViewPlacement::Above`](crate::NativeViewPlacement::Above)
     /// so child `HWND`s never show a punched black hole.
     ///
-    /// On targets where [`NativeView::under_supported`](crate::NativeView::under_supported) is
-    /// `false`, records [`NativeViewPlacement::Above`](crate::NativeViewPlacement::Above)
-    /// gracefully.
+    /// On web (`wasm32`), Rune mounts under-hosted DOM containers beneath the canvas inside an
+    /// isolated stacking context (`isolation: isolate`) across viewport, embedded, and
+    /// `web_document` modes, and routes pointer and wheel events through a transparent
+    /// `clip-path` hit-shield above the canvas so Rune overlays stay interactive over cross-origin
+    /// `<iframe>`s while uncovered regions remain clickable and scrollable (browsers still do not
+    /// deliver parent `pointermove` events while the cursor stays inside an uncovered cross-origin
+    /// frame). Opaque WebGPU canvases dynamically promote to `premultiplied` alpha while an
+    /// under-host is active; opaque 2D/WebGL2 fallback canvases whose alpha is fixed at context
+    /// creation degrade automatically to
+    /// [`NativeViewPlacement::Above`](crate::NativeViewPlacement::Above) and suppress the hole
+    /// punch (request `WindowOptions::transparent(true)` if under-hosting is needed without WebGPU).
+    ///
+    /// On Linux, [`NativeView::under_supported`](crate::NativeView::under_supported) currently
+    /// returns `false` and records [`NativeViewPlacement::Above`](crate::NativeViewPlacement::Above):
+    /// X11 cannot composite a child window beneath its parent, and Wayland
+    /// `wl_subsurface.place_below` is deferred behind a runtime Wayland/X11 capability check and
+    /// Wayland scroll-clipping support.
     pub fn native_view_under(self, view: &(impl AsHostedNativeView + ?Sized)) -> Self {
         self.native_view_inner(view.to_hosted_native_view(true))
     }

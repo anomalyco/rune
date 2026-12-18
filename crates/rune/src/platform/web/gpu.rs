@@ -9,7 +9,7 @@ mod restore;
 pub(super) use restore::{
     acquire_texture, adopt_canvas_gpu, configure_surface, drain_configure_retry,
     has_configure_retry_due, is_unconfigured, on_covered_resized, on_presented, on_resized,
-    reblend, surface_health, unconfigure_surface,
+    reblend, surface_health, sync_under_alpha, unconfigure_surface,
 };
 
 use super::{Wake, app::{CompositorFrame, WebApp}, health, readback::{PageOnly, poll_until_done}};

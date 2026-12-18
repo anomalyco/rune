@@ -8,7 +8,10 @@ use wasm_bindgen::JsValue;
 
 use super::super::focus::{FocusInbox, PlatformFocusEvent, ResponderCommand};
 use super::super::{NativeViewDraw, NativeViewId, NativeViewInner, upgrade_inner};
-use super::plan::{WebSlotPlan, build_frame_plan, encode_slot_updates, responder_command_json};
+use super::plan::{
+    WebSlotPlan, build_frame_plan_with_under, build_shield_clip_path, encode_slot_updates,
+    responder_command_json,
+};
 
 static NEXT_WEB_HOST_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -32,6 +35,8 @@ struct NativeViewsInner {
     handle: JsValue,
     tracked: Vec<Tracked>,
     last_plans: Vec<WebSlotPlan>,
+    last_shield: Option<String>,
+    last_allow_under: bool,
     last_scale: f32,
     sync_nums: Vec<f64>,
     sync_clips: String,
@@ -46,6 +51,8 @@ impl NativeViewsInner {
             handle,
             tracked: Vec::new(),
             last_plans: Vec::new(),
+            last_shield: None,
+            last_allow_under: false,
             last_scale: 0.0,
             sync_nums: Vec::new(),
             sync_clips: String::new(),
@@ -107,24 +114,45 @@ impl NativeViewsInner {
 
     /// Synchronizes hosted DOM overlay containers with `draws` (physical pixels), converting to
     /// CSS pixels via `scale` and shifting by `doc_y_offset` in `App::web_document` mode.
-    #[doc(hidden)] pub fn sync(&mut self, draws: &[NativeViewDraw], scale: f32, doc_y_offset: f64) {
+    #[doc(hidden)] pub fn sync(
+        &mut self,
+        draws: &[NativeViewDraw],
+        scale: f32,
+        doc_y_offset: f64,
+        allow_under: bool,
+        layer_size: [f64; 2],
+    ) {
         let pruned_dead = self.tracked.iter().any(|t| t.weak.strong_count() == 0);
         if pruned_dead {
             self.tracked.retain(|t| t.weak.strong_count() > 0);
         }
         let scale_changed = scale.to_bits() != self.last_scale.to_bits();
-        let plans = build_frame_plan(draws, scale, doc_y_offset);
-        if plans.is_empty() && self.last_plans.is_empty() && !pruned_dead {
+        let plans = build_frame_plan_with_under(draws, scale, doc_y_offset, allow_under);
+        let has_under = plans.iter().any(|p| p.under && !p.inert && !p.fully_occluded);
+        let mut next_shield = if has_under {
+            build_shield_clip_path(draws, &plans, scale, doc_y_offset, layer_size)
+        } else {
+            None
+        };
+        if plans.is_empty()
+            && self.last_plans.is_empty()
+            && !pruned_dead
+            && self.last_shield.is_none()
+        {
             self.last_scale = scale;
+            self.last_allow_under = allow_under;
             return;
         }
         if !pruned_dead
             && !scale_changed
+            && allow_under == self.last_allow_under
             && plans == self.last_plans
+            && next_shield == self.last_shield
             && !self.needs_attach_or_prune(draws, &plans)
         {
             return;
         }
+        let planned_len = plans.len();
 
         self.newly_attached.clear();
         let mut effective = Vec::with_capacity(plans.len());
@@ -146,6 +174,7 @@ impl NativeViewsInner {
                     &id_str,
                     clip_el.as_ref(),
                     container_el.as_ref(),
+                    plan.under,
                 );
                 inner.backend.set_attached_host(self.host_id);
                 self.newly_attached.push(plan.view_id);
@@ -169,16 +198,28 @@ impl NativeViewsInner {
             &mut self.sync_clips,
         );
         self.newly_attached.clear();
-        if !self.sync_nums.is_empty() || pruned_dead {
+        if effective.len() != planned_len {
+            next_shield = if effective.iter().any(|p| p.under && !p.inert && !p.fully_occluded) {
+                build_shield_clip_path(draws, &effective, scale, doc_y_offset, layer_size)
+            } else {
+                None
+            };
+        }
+        let shield_changed = next_shield != self.last_shield;
+        if !self.sync_nums.is_empty() || pruned_dead || shield_changed {
             rune_host::platform::target_hooks::web_sync_native_views(
                 &self.handle,
                 f64::from(scale),
                 pruned_dead,
                 &self.sync_nums,
                 &self.sync_clips,
+                shield_changed,
+                next_shield.as_deref().unwrap_or(""),
             );
         }
         self.last_scale = scale;
+        self.last_allow_under = allow_under;
+        self.last_shield = next_shield;
         self.last_plans = effective;
     }
 
@@ -201,6 +242,8 @@ impl NativeViewsInner {
             }
         }
         self.last_plans.clear();
+        self.last_shield = None;
+        self.last_allow_under = false;
         self.last_scale = 0.0;
         self.sync_nums.clear();
         self.sync_clips.clear();
@@ -226,7 +269,7 @@ struct NativeViewWebHooks {
     take_focus_events: fn(&dyn std::any::Any) -> Vec<PlatformFocusEvent>,
     has_hosted_first_responder: fn(&dyn std::any::Any) -> bool,
     schedule_reclaim_on_rune_press: fn(&dyn std::any::Any),
-    sync: fn(&mut dyn std::any::Any, &[NativeViewDraw], f32, f64),
+    sync: fn(&mut dyn std::any::Any, &[NativeViewDraw], f32, f64, bool, [f64; 2]),
     detach_all: fn(&mut dyn std::any::Any),
     drop_inner: fn(Box<dyn std::any::Any>),
 }
@@ -278,8 +321,15 @@ fn schedule_reclaim_on_rune_press_impl(inner: &dyn std::any::Any) {
     downcast_ref(inner).schedule_reclaim_on_rune_press();
 }
 
-fn sync_impl(inner: &mut dyn std::any::Any, draws: &[NativeViewDraw], scale: f32, doc_y: f64) {
-    downcast_mut(inner).sync(draws, scale, doc_y);
+fn sync_impl(
+    inner: &mut dyn std::any::Any,
+    draws: &[NativeViewDraw],
+    scale: f32,
+    doc_y: f64,
+    allow_under: bool,
+    layer_size: [f64; 2],
+) {
+    downcast_mut(inner).sync(draws, scale, doc_y, allow_under, layer_size);
 }
 
 fn detach_all_impl(inner: &mut dyn std::any::Any) {
@@ -386,7 +436,14 @@ impl NativeViews {
         (h.schedule_reclaim_on_rune_press)(inner);
     }
 
-    #[doc(hidden)] pub fn sync(&mut self, draws: &[NativeViewDraw], scale: f32, doc_y_offset: f64) {
+    #[doc(hidden)] pub fn sync(
+        &mut self,
+        draws: &[NativeViewDraw],
+        scale: f32,
+        doc_y_offset: f64,
+        allow_under: bool,
+        layer_size: [f64; 2],
+    ) {
         let slot = self.inner.get_mut();
         if slot.is_none() && draws.is_empty() {
             return;
@@ -400,7 +457,7 @@ impl NativeViews {
         };
         let inner = slot
             .get_or_insert_with(|| (h.create)(self.handle.clone(), self.wake.borrow().clone()));
-        (h.sync)(inner.as_mut(), draws, scale, doc_y_offset);
+        (h.sync)(inner.as_mut(), draws, scale, doc_y_offset, allow_under, layer_size);
     }
 
     #[doc(hidden)] pub fn detach_all(&mut self) {

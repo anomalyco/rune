@@ -54,6 +54,29 @@ pub(in crate::platform::web) fn reblend(side: &mut GpuSide, rt: &mut RuntimeCore
     side.renderer.set_srgb_blend(chosen.srgb_blend());
 }
 
+/// Switches an opaque WebGPU canvas between `Opaque` and `PreMultiplied` while
+/// `El::native_view_under` is active without altering `RuntimeCore::transparent`.
+pub(in crate::platform::web) fn sync_under_alpha(
+    side: &mut GpuSide,
+    rt_transparent: bool,
+    want_under: bool,
+) {
+    let Some(target) = web_math::web_under_alpha_target(
+        side.backend,
+        rt_transparent,
+        side.config.alpha_mode,
+        want_under,
+    ) else {
+        return;
+    };
+    side.config.alpha_mode = target;
+    side.damage.reset();
+    side.renderer.disarm_pose();
+    if !is_unconfigured(side) {
+        configure_surface(side);
+    }
+}
+
 /// Configures `side.surface` through the guarded web helper and updates `side.health` with its
 /// outcome (synchronously on WebGL2, asynchronously on WebGPU).
 pub(in crate::platform::web) fn configure_surface(side: &GpuSide) {

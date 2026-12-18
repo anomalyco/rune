@@ -206,6 +206,10 @@ impl CpuCanvas {
         self.cap = cap;
     }
 
+    #[inline]
+    pub(super) const fn is_transparent(&self) -> bool {
+        self.transparent
+    }
     /// Current backing resolution cap tier on this canvas.
     pub(super) fn cap(&self) -> CpuBackingCap {
         self.cap
