@@ -28,7 +28,10 @@ unsafe extern "C" {
 }
 
 use super::macos::build_macos_file_url;
-use super::{OpenPathError, resolve_path};
+use super::{
+    OpenPathError, QuickLookAcquire, QuickLookPostAcquire, quick_look_acquire,
+    quick_look_post_acquire, resolve_path,
+};
 
 const QUICK_LOOK_UI_PATHS: [&CStr; 2] = [
     c"/System/Library/Frameworks/QuickLookUI.framework/QuickLookUI",
@@ -379,37 +382,88 @@ fn show_on_main_thread(path_str: &str, is_dir: bool) -> Result<(), &'static str>
     }
     .ok_or("QLPreviewPanel.sharedPreviewPanel returned nil")?;
     let url = build_macos_file_url(path_str, is_dir);
-    // Stage the retained URL before calling `updateController` so `acceptsPreviewPanelControl:`
-    // returns `YES` when AppKit walks the responder chain.
+    // Stage the retained URL before negotiating control so `acceptsPreviewPanelControl:` returns
+    // `YES` and any immediate item query during ordering sees the new URL.
     CURRENT_URL.with(|slot| {
-        *slot.borrow_mut() = Some(url);
+        *slot.borrow_mut() = Some(url.clone());
     });
     let panel_ptr = panel.as_ptr();
-    // SAFETY: `panel` is a retained `QLPreviewPanel` on the AppKit main thread.
-    let cur_ds: *mut AnyObject = unsafe {
-        let (): () = msg_send![panel_ptr, updateController];
-        msg_send![panel_ptr, dataSource]
+    // SAFETY: `panel` is a retained `QLPreviewPanel` (`NSWindow` subclass) on the AppKit main
+    // thread; `-isVisible` returns `BOOL`.
+    let was_visible = from_objc_bool(unsafe {
+        let visible: BOOL = msg_send![panel_ptr, isVisible];
+        visible
+    });
+    // `QLPreviewPanel.updateController` is a no-op while hidden: order a hidden panel front first
+    // so AppKit walks the responder chain (`acceptsPreviewPanelControl:` ->
+    // `beginPreviewPanelControl:`). Keep `updateController` first when already visible.
+    // SAFETY: `panel` is a retained `QLPreviewPanel` on the AppKit main thread; `updateController`,
+    // `makeKeyAndOrderFront:`, `dataSource`, and `currentController` are standard `QLPreviewPanel`
+    // / `NSWindow` selectors invoked with matching ABI.
+    let (cur_ds, cur_controller): (*mut AnyObject, *mut AnyObject) = unsafe {
+        match quick_look_acquire(was_visible) {
+            QuickLookAcquire::UpdateController => {
+                let (): () = msg_send![panel_ptr, updateController];
+            }
+            QuickLookAcquire::MakeKeyAndOrderFront => {
+                let (): () =
+                    msg_send![panel_ptr, makeKeyAndOrderFront: ptr::null_mut::<AnyObject>()];
+            }
+        }
+        (msg_send![panel_ptr, dataSource], msg_send![panel_ptr, currentController])
     };
     let accepted = CONTROLLED_PANEL.with(|slot| slot.get()) == panel_ptr;
-    if cur_ds != ds_ptr || !accepted {
-        CURRENT_URL.with(|slot| {
-            *slot.borrow_mut() = None;
-        });
-        return Err(if !cur_ds.is_null() {
-            "QLPreviewPanel is owned by another controller's data source"
-        } else {
-            "QLPreviewPanel did not accept Rune as controller"
-        });
+    let matches_data_source = cur_ds == ds_ptr;
+    match quick_look_post_acquire(
+        was_visible,
+        accepted,
+        matches_data_source,
+        !cur_ds.is_null(),
+        !cur_controller.is_null(),
+    ) {
+        QuickLookPostAcquire::Show { bring_to_front } => {
+            // Restore the staged URL if a Rune-to-Rune controller transfer fired
+            // `endPreviewPanelControl:` before `beginPreviewPanelControl:` during negotiation.
+            CURRENT_URL.with(|slot| {
+                let mut guard = slot.borrow_mut();
+                if guard.is_none() {
+                    *guard = Some(url);
+                }
+            });
+            let zero: NSInteger = 0;
+            // SAFETY: `panel` is a retained `QLPreviewPanel` on the AppKit main thread, accepted
+            // via `beginPreviewPanelControl:`, and its `dataSource` was verified equal to `ds_ptr`.
+            unsafe {
+                let (): () = msg_send![panel_ptr, reloadData];
+                let (): () = msg_send![panel_ptr, setCurrentPreviewItemIndex: zero];
+                if bring_to_front {
+                    let (): () =
+                        msg_send![panel_ptr, makeKeyAndOrderFront: ptr::null_mut::<AnyObject>()];
+                }
+            }
+            Ok(())
+        }
+        QuickLookPostAcquire::Reject { order_out, reason } => {
+            CURRENT_URL.with(|slot| {
+                *slot.borrow_mut() = None;
+            });
+            if !matches_data_source {
+                CONTROLLED_PANEL.with(|slot| {
+                    if slot.get() == panel_ptr {
+                        slot.set(ptr::null_mut());
+                    }
+                });
+            }
+            if order_out {
+                // SAFETY: `panel` is a retained `QLPreviewPanel` (`NSWindow` subclass) on the
+                // AppKit main thread; it was hidden before this call and we just ordered it front.
+                unsafe {
+                    let (): () = msg_send![panel_ptr, orderOut: ptr::null_mut::<AnyObject>()];
+                }
+            }
+            Err(reason)
+        }
     }
-    let zero: NSInteger = 0;
-    // SAFETY: `panel` is a retained `QLPreviewPanel` on the AppKit main thread, accepted via
-    // `beginPreviewPanelControl:`, and its `dataSource` was verified equal to `ds_ptr`.
-    unsafe {
-        let (): () = msg_send![panel_ptr, reloadData];
-        let (): () = msg_send![panel_ptr, setCurrentPreviewItemIndex: zero];
-        let (): () = msg_send![panel_ptr, makeKeyAndOrderFront: ptr::null_mut::<AnyObject>()];
-    }
-    Ok(())
 }
 
 pub(super) fn run_macos(path: PathBuf) -> Result<(), OpenPathError> {

@@ -528,3 +528,137 @@ pub fn trash_paths(
 ) -> Result<(), OpenPathError> {
     Err(OpenPathError::Unsupported)
 }
+
+/// First AppKit action issued on macOS `QLPreviewPanel` after staging `CURRENT_URL`.
+///
+/// `QLPreviewPanel.updateController` is a no-op while `isVisible == NO`, so a hidden panel must
+/// be ordered front first so AppKit walks the responder chain (`acceptsPreviewPanelControl:` ->
+/// `beginPreviewPanelControl:`). An already-visible panel calls `updateController` first so an
+/// active foreign controller is not disturbed.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuickLookAcquire {
+    UpdateController,
+    MakeKeyAndOrderFront,
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[inline]
+const fn quick_look_acquire(was_visible: bool) -> QuickLookAcquire {
+    if was_visible {
+        QuickLookAcquire::UpdateController
+    } else {
+        QuickLookAcquire::MakeKeyAndOrderFront
+    }
+}
+
+/// Follow-up action after inspecting macOS `QLPreviewPanel` ownership post-negotiation.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuickLookPostAcquire {
+    /// Rune owns the panel (`accepted && dataSource == ds_ptr`). Reload and reset item index to 0;
+    /// bring the panel to front only when it was already visible (hidden panels were just ordered
+    /// front by `QuickLookAcquire::MakeKeyAndOrderFront`).
+    Show { bring_to_front: bool },
+    /// Ownership was not granted to Rune. When `order_out` is true, reverse the
+    /// `makeKeyAndOrderFront:` issued on a previously hidden panel so no stray panel stays open.
+    Reject { order_out: bool, reason: &'static str },
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[inline]
+const fn quick_look_post_acquire(
+    was_visible: bool,
+    accepted: bool,
+    matches_data_source: bool,
+    has_data_source: bool,
+    has_controller: bool,
+) -> QuickLookPostAcquire {
+    if accepted && matches_data_source {
+        QuickLookPostAcquire::Show { bring_to_front: was_visible }
+    } else {
+        let reason = if has_data_source && !matches_data_source {
+            "QLPreviewPanel is owned by another controller's data source"
+        } else if has_controller {
+            "QLPreviewPanel is owned by another controller"
+        } else {
+            "QLPreviewPanel did not accept Rune as controller"
+        };
+        QuickLookPostAcquire::Reject { order_out: !was_visible, reason }
+    }
+}
+
+#[cfg(test)]
+mod quick_look_plan_tests {
+    use super::{
+        QuickLookAcquire, QuickLookPostAcquire, quick_look_acquire, quick_look_post_acquire,
+    };
+
+    #[test]
+    fn quick_look_negotiation_handles_hidden_visible_reject_and_reopen() {
+        // Hidden (first open or after close): order front first, then reload without re-ordering.
+        assert_eq!(quick_look_acquire(false), QuickLookAcquire::MakeKeyAndOrderFront);
+        assert_eq!(
+            quick_look_post_acquire(false, true, true, true, true),
+            QuickLookPostAcquire::Show { bring_to_front: false },
+        );
+
+        // Hidden + rejected: always order out so no stray panel stays on screen.
+        assert_eq!(
+            quick_look_post_acquire(false, false, false, false, false),
+            QuickLookPostAcquire::Reject {
+                order_out: true,
+                reason: "QLPreviewPanel did not accept Rune as controller",
+            },
+        );
+        assert_eq!(
+            quick_look_post_acquire(false, false, false, true, true),
+            QuickLookPostAcquire::Reject {
+                order_out: true,
+                reason: "QLPreviewPanel is owned by another controller's data source",
+            },
+        );
+        assert_eq!(
+            quick_look_post_acquire(false, false, false, false, true),
+            QuickLookPostAcquire::Reject {
+                order_out: true,
+                reason: "QLPreviewPanel is owned by another controller",
+            },
+        );
+        // Stale Rune dataSource without active acceptance reports generic non-acceptance.
+        assert_eq!(
+            quick_look_post_acquire(false, false, true, true, false),
+            QuickLookPostAcquire::Reject {
+                order_out: true,
+                reason: "QLPreviewPanel did not accept Rune as controller",
+            },
+        );
+
+        // Already visible + Rune owns it: updateController first, then reload + bring to front.
+        assert_eq!(quick_look_acquire(true), QuickLookAcquire::UpdateController);
+        assert_eq!(
+            quick_look_post_acquire(true, true, true, true, true),
+            QuickLookPostAcquire::Show { bring_to_front: true },
+        );
+
+        // Already visible + rejected: never order out an existing panel.
+        for (accepted, matches_ds, has_ds, has_ctrl, expected_reason) in [
+            (false, false, true, true, "QLPreviewPanel is owned by another controller's data source"),
+            (true, false, true, true, "QLPreviewPanel is owned by another controller's data source"),
+            (false, false, false, true, "QLPreviewPanel is owned by another controller"),
+            (false, false, false, false, "QLPreviewPanel did not accept Rune as controller"),
+        ] {
+            assert_eq!(
+                quick_look_post_acquire(true, accepted, matches_ds, has_ds, has_ctrl),
+                QuickLookPostAcquire::Reject { order_out: false, reason: expected_reason },
+            );
+        }
+
+        // Repeat open after close returns to the hidden acquire path.
+        assert_eq!(quick_look_acquire(false), QuickLookAcquire::MakeKeyAndOrderFront);
+        assert_eq!(
+            quick_look_post_acquire(false, true, true, true, true),
+            QuickLookPostAcquire::Show { bring_to_front: false },
+        );
+    }
+}
