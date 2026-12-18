@@ -70,9 +70,59 @@ pub(crate) fn is_clipped_by_scroll_parent(
 
 const MAX_ANCESTOR_DEPTH: usize = 4096;
 
+/// Clipped screen-space visibility shared by Windows UIA (`IsOffscreen`, `GetVisibleRanges`)
+/// and Linux AT-SPI2 (`State::Showing`).
+#[cfg_attr(not(all(target_os = "windows", feature = "windows")), allow(dead_code))]
+pub(crate) enum VisibleClip {
+    Hidden,
+    Unbounded,
+    Rect(Rect),
+}
+
+/// Computes `node`'s visible bounding rectangle clipped against every `clips_children()` ancestor
+/// and the root node's bounds, returning `VisibleClip::Unbounded` when neither `node` nor any
+/// clipping ancestor carries bounds.
+#[cfg_attr(not(all(target_os = "windows", feature = "windows")), allow(dead_code))]
+pub(crate) fn visible_clip_rect(node: &NodeRef<'_>) -> VisibleClip {
+    if node.is_hidden() {
+        return VisibleClip::Hidden;
+    }
+    let mut clip = node.bounding_box();
+    if clip.is_some_and(|r| r.is_empty()) {
+        return VisibleClip::Hidden;
+    }
+    let mut cur = node.parent();
+    while let Some(ancestor) = cur {
+        if ancestor.is_hidden() {
+            return VisibleClip::Hidden;
+        }
+        if (ancestor.clips_children() || ancestor.is_root())
+            && let Some(bounds) = ancestor.bounding_box()
+        {
+            let next = match clip {
+                Some(existing) => existing.intersect(bounds),
+                None => bounds,
+            };
+            if next.is_empty() {
+                return VisibleClip::Hidden;
+            }
+            clip = Some(next);
+        }
+        cur = ancestor.parent();
+    }
+    match clip {
+        Some(rect) => VisibleClip::Rect(rect),
+        None => VisibleClip::Unbounded,
+    }
+}
+
 /// Returns `true` when `node` lies strictly inside a `Role::Document` or `Role::RootWebArea`
-/// subtree (stopping at `Role::Terminal` boundaries and capping traversal depth against cycles).
+/// subtree (returning `false` for `Role::Terminal` itself or across a `Role::Terminal` ancestor,
+/// and capping traversal depth against cycles).
 fn has_document_ancestor(node: &NodeRef<'_>) -> bool {
+    if node.role() == Role::Terminal {
+        return false;
+    }
     let mut cur = node.parent();
     for _ in 0..MAX_ANCESTOR_DEPTH {
         let Some(ancestor) = cur else {

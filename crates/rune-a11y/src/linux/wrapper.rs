@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use crate::filter::{FilterResult, common_filter as filter};
+use crate::filter::{FilterResult, VisibleClip, common_filter as filter, visible_clip_rect};
 use crate::geometry::{Affine, Point, Rect};
 use crate::long_text::long_text;
 use crate::model::NodeId;
@@ -197,7 +197,9 @@ impl NodeWrapper<'_> {
         }
         if filter(self.0) == FilterResult::Include {
             atspi_state.insert(State::Visible);
-            atspi_state.insert(State::Showing);
+            if !matches!(visible_clip_rect(self.0), VisibleClip::Hidden) {
+                atspi_state.insert(State::Showing);
+            }
         }
         if state.is_required() {
             atspi_state.insert(State::Required);

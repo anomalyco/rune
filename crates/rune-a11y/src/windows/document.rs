@@ -217,44 +217,7 @@ fn enclosing_element_id(range: &TextRange<'_>) -> NodeId {
         .unwrap_or(root_id)
 }
 
-pub(super) enum VisibleClip {
-    Hidden,
-    Unbounded,
-    Rect(Rect),
-}
-
-pub(super) fn visible_clip_rect(node: &NodeRef<'_>) -> VisibleClip {
-    if node.is_hidden() {
-        return VisibleClip::Hidden;
-    }
-    let mut clip = node.bounding_box();
-    if clip.is_some_and(|r| r.is_empty()) {
-        return VisibleClip::Hidden;
-    }
-    let mut cur = node.parent();
-    while let Some(ancestor) = cur {
-        if ancestor.is_hidden() {
-            return VisibleClip::Hidden;
-        }
-        if (ancestor.clips_children() || ancestor.is_root())
-            && let Some(bounds) = ancestor.bounding_box()
-        {
-            let next = match clip {
-                Some(existing) => existing.intersect(bounds),
-                None => bounds,
-            };
-            if next.is_empty() {
-                return VisibleClip::Hidden;
-            }
-            clip = Some(next);
-        }
-        cur = ancestor.parent();
-    }
-    match clip {
-        Some(rect) => VisibleClip::Rect(rect),
-        None => VisibleClip::Unbounded,
-    }
-}
+pub(super) use crate::filter::{VisibleClip, visible_clip_rect};
 
 fn is_run_visible(run: &NodeRef<'_>, root_id: NodeId, doc_clip: Option<Rect>) -> bool {
     if run.is_hidden() {

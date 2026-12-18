@@ -330,3 +330,113 @@ fn blurring_focused_clipped_child_retires_deferred_node() {
     assert_eq!(signals.iter().filter(|s| is_cache_removed(s, NodeId(2))).count(), 1);
     assert_eq!(signals.iter().filter(|s| is_unreg_accessible(s, NodeId(2))).count(), 1);
 }
+
+#[test]
+fn document_offscreen_rows_keep_visible_and_omit_showing_until_onscreen() {
+    use crate::A11yTree;
+
+    use super::super::wrapper::NodeWrapper;
+
+    let mut doc = bounded(Role::Document, 0.0, 20.0);
+    doc.set_clips_children();
+    doc.set_children(vec![
+        NodeId(10),
+        NodeId(11),
+        NodeId(12),
+        NodeId(13),
+        NodeId(14),
+        NodeId(15),
+    ]);
+    let mut root = bounded(Role::Window, 0.0, 200.0);
+    root.set_children(vec![NodeId(1)]);
+
+    let initial = TreeUpdate {
+        nodes: vec![
+            (NodeId(0), root),
+            (NodeId(1), doc),
+            (NodeId(10), bounded(Role::Paragraph, -40.0, -20.0)),
+            (NodeId(11), bounded(Role::Paragraph, -20.0, 0.0)),
+            (NodeId(12), bounded(Role::Paragraph, 0.0, 20.0)),
+            (NodeId(13), bounded(Role::Paragraph, 20.0, 40.0)),
+            (NodeId(14), bounded(Role::Paragraph, 40.0, 60.0)),
+            (NodeId(15), Node::new(Role::Label)),
+        ],
+        tree: Some(TreeInfo::new(NodeId(0))),
+        tree_id: TreeId::ROOT,
+        focus: NodeId(0),
+        kind: UpdateKind::Full,
+    };
+
+    let tree = A11yTree::new(initial.clone(), false);
+    for (raw, want_showing) in [
+        (10, false),
+        (11, false),
+        (12, true),
+        (13, false),
+        (14, false),
+        (15, true),
+    ] {
+        let node = tree.node_by_id(NodeId(raw)).unwrap();
+        let st = NodeWrapper(&node).state(true);
+        assert!(st.contains(State::Visible), "node {raw} stays Visible");
+        assert_eq!(
+            st.contains(State::Showing),
+            want_showing,
+            "node {raw} Showing"
+        );
+    }
+
+    // Synthetic unbounded tree (no bounds on root or node) keeps both Visible and Showing.
+    let unbounded_tree = A11yTree::new(
+        TreeUpdate {
+            nodes: vec![
+                (NodeId(0), with_children(Role::Window, &[NodeId(1)])),
+                (NodeId(1), Node::new(Role::Button)),
+            ],
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+            kind: UpdateKind::Full,
+        },
+        false,
+    );
+    let synthetic = unbounded_tree.node_by_id(NodeId(1)).unwrap();
+    let synthetic_state = NodeWrapper(&synthetic).state(true);
+    assert!(synthetic_state.contains(State::Visible));
+    assert!(synthetic_state.contains(State::Showing));
+
+    // Moving a distant offscreen document row into view and back emits StateChanged(Showing, ...).
+    let (mut adapter, log) = build_adapter(initial);
+    log.lock().unwrap().clear();
+
+    let has_showing_change = |want: bool| {
+        log.lock().unwrap().iter().any(|sig| {
+            matches!(
+                sig,
+                TestSignal::Event(Event::Object {
+                    target: NodeIdOrRoot::Node(NodeId(10)),
+                    event: ObjectEvent::StateChanged(State::Showing, active),
+                }) if *active == want
+            )
+        })
+    };
+
+    adapter.update(update(vec![(
+        NodeId(10),
+        bounded(Role::Paragraph, 0.0, 20.0),
+    )]));
+    assert!(
+        has_showing_change(true),
+        "expected StateChanged(Showing, true)"
+    );
+    log.lock().unwrap().clear();
+
+    adapter.update(update(vec![(
+        NodeId(10),
+        bounded(Role::Paragraph, -40.0, -20.0),
+    )]));
+    assert!(
+        has_showing_change(false),
+        "expected StateChanged(Showing, false)"
+    );
+}

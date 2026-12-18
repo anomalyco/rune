@@ -220,3 +220,70 @@ fn hit_test_ignores_clipped_offscreen_document_rows_overlapping_earlier_sibling(
         Some(NodeId(4)),
     );
 }
+
+#[test]
+fn common_filter_excludes_distant_terminal_directly_inside_document() {
+    let make_doc_with_terminals = |role: Role, base: u64| -> Vec<(NodeId, Node)> {
+        let mut t_top = bounded(Role::Terminal, -40.0, -20.0);
+        t_top.set_children([NodeId(base + 10)]);
+        let t_top_child = bounded(Role::Label, -40.0, -20.0);
+        let t_prev = bounded(Role::Terminal, -20.0, 0.0);
+        let visible = bounded(Role::Paragraph, 0.0, 20.0);
+        let t_next = bounded(Role::Terminal, 20.0, 40.0);
+        let mut t_bot = bounded(Role::Terminal, 40.0, 60.0);
+        t_bot.set_children([NodeId(base + 11)]);
+        let t_bot_child = bounded(Role::Label, 40.0, 60.0);
+        let mut wrap = Node::new(Role::GenericContainer);
+        wrap.set_children([NodeId(base + 12)]);
+        let t_wrapped = bounded(Role::Terminal, 80.0, 100.0);
+
+        let mut doc = bounded(role, 0.0, 20.0);
+        doc.set_clips_children();
+        doc.set_children([
+            NodeId(base + 1),
+            NodeId(base + 2),
+            NodeId(base + 3),
+            NodeId(base + 4),
+            NodeId(base + 5),
+            NodeId(base + 6),
+        ]);
+        vec![
+            (NodeId(base), doc),
+            (NodeId(base + 1), t_top),
+            (NodeId(base + 2), t_prev),
+            (NodeId(base + 3), visible),
+            (NodeId(base + 4), t_next),
+            (NodeId(base + 5), t_bot),
+            (NodeId(base + 6), wrap),
+            (NodeId(base + 10), t_top_child),
+            (NodeId(base + 11), t_bot_child),
+            (NodeId(base + 12), t_wrapped),
+        ]
+    };
+
+    let mut root = Node::new(Role::Window);
+    root.set_children([NodeId(100), NodeId(200)]);
+    let mut nodes = vec![(NodeId(0), root)];
+    nodes.extend(make_doc_with_terminals(Role::Document, 100));
+    nodes.extend(make_doc_with_terminals(Role::RootWebArea, 200));
+
+    let tree = make_tree(NodeId(0), nodes);
+    for base in [100, 200] {
+        for off in [1, 5, 10, 11, 12] {
+            assert_eq!(
+                common_filter(&tree.node_by_id(NodeId(base + off)).unwrap()),
+                FilterResult::ExcludeSubtree,
+                "node {} must be culled",
+                base + off
+            );
+        }
+        for off in [2, 3, 4] {
+            assert_eq!(
+                common_filter(&tree.node_by_id(NodeId(base + off)).unwrap()),
+                FilterResult::Include,
+                "node {} must stay included",
+                base + off
+            );
+        }
+    }
+}
