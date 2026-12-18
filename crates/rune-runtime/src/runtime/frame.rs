@@ -18,7 +18,7 @@ use super::*;
 #[doc(hidden)] pub struct EndOfFrameRequests {
     pub open_urls: Vec<crate::open_url::Link>,
     pub open_paths: Vec<crate::open_path::PathRequest>,
-    pub open_with_paths: Vec<crate::open_path::OpenWithRequest>,
+    pub open_with_paths: Vec<crate::open_path::OpenWithCall>,
     pub look_ups: Vec<crate::look_up::PendingLookUp>,
     pub haptics: Vec<crate::Haptic>,
 }
@@ -400,6 +400,7 @@ impl RuntimeCore {
         }
         self.motion.clear_handovers();
         let _ = self.take_share_answers();
+        let _ = self.take_open_with_results();
         // A coarse headless step still polls at its timer deadlines, independent of FPS, as an
         // idle window wakes for them. Like a window's timer floor (`window::timer_deadline`),
         // a poll comes at most once a frame interval and takes every deadline due by then, so

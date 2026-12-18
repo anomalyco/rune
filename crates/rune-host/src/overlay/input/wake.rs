@@ -29,7 +29,8 @@ impl OverlayCore {
         };
         let cb = self.clipboard.receive_core(app.rt_mut());
         let cap = self.frame_capture.receive_core(app.rt_mut());
-        if !cb && !cap && !sub { return; }
+        let ow = app.rt_mut().take_open_with_results();
+        if !cb && !cap && !sub && !ow { return; }
         self.dirty = true;
         if self.frameless() { self.advance(app); }
     }

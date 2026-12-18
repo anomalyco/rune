@@ -24,8 +24,8 @@
 //! standalone [`open_path`] / [`reveal_path`] / [`open_paths_with`] validate and return `Ok(())`.
 
 use std::ffi::OsStr;
-#[cfg(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))), test, feature = "test-hooks"))]
-#[allow(unused_imports)] use std::ffi::OsString;
+#[cfg(any(target_os = "macos", target_os = "windows", all(unix, not(any(target_os = "ios", target_os = "android"))), test, feature = "test-hooks"))]
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
@@ -50,7 +50,7 @@ use windows_shell::{dispatch_native, dispatch_open_with_native};
 pub use rune_el::open_path::{OpenPathError, OpenWithRequest, PathAction, PathRequest};
 #[cfg(any(test, feature = "test-hooks"))]
 #[allow(unused_imports)] use rune_el::open_path::check_for_platform;
-use rune_el::open_path::{SUPPORTED_PLATFORM, make_open_with_request, make_request};
+use rune_el::open_path::{OpenWithReply, SUPPORTED_PLATFORM, make_open_with_request, make_request};
 
 /// Open a local file or folder in the system's default application without a [`crate::Tx`], for
 /// windowless app-half services and background worker callers.
@@ -119,7 +119,7 @@ pub fn open_paths_with(
         &mut next,
         SUPPORTED_PLATFORM,
         headless(),
-        dispatch_open_with_native,
+        |request| dispatch_open_with_native(request, None),
     )
 }
 
@@ -171,8 +171,9 @@ pub fn open_paths_with(
 #[inline]
 #[doc(hidden)] pub fn dispatch_open_with_path_native(
     request: OpenWithRequest,
+    on_done: Option<OpenWithReply>,
 ) -> Result<(), OpenPathError> {
-    dispatch_open_with_native(request)
+    dispatch_open_with_native(request, on_done)
 }
 
 /// Encodes an absolute Unix path's raw bytes as an RFC 8089 `file://` URI for
@@ -352,7 +353,24 @@ pub fn open_paths_with(
     std::fs::metadata(&resolved).is_ok_and(|m| m.is_dir()).then_some(resolved)
 }
 
-/// Spawns an executable with resolved target paths, detached stdio, and a guaranteed reaper thread.
+/// Builds the direct-executable argument vector: `args_before`, resolved `paths`, `args_after`.
+#[cfg(any(
+    target_os = "macos",
+    target_os = "windows",
+    all(unix, not(any(target_os = "ios", target_os = "android"))),
+    test, feature = "test-hooks",
+))]
+#[doc(hidden)] pub fn build_open_with_argv(request: &OpenWithRequest) -> Vec<OsString> {
+    let mut argv =
+        Vec::with_capacity(request.args_before.len() + request.paths.len() + request.args_after.len());
+    argv.extend(request.args_before.iter().cloned());
+    argv.extend(request.paths.iter().map(|p| resolve_path(p).into_os_string()));
+    argv.extend(request.args_after.iter().cloned());
+    argv
+}
+
+/// Spawns an executable with ordered arguments, resolved target paths, detached stdio, and a
+/// guaranteed reaper thread.
 #[cfg(any(
     target_os = "macos",
     target_os = "windows",
@@ -360,7 +378,7 @@ pub fn open_paths_with(
 ))]
 #[doc(hidden)] pub fn spawn_application(request: &OpenWithRequest) -> Result<(), OpenPathError> {
     let resolved_app = resolve_application_path(&request.application);
-    let resolved_paths: Vec<PathBuf> = request.paths.iter().map(|p| resolve_path(p)).collect();
+    let argv = build_open_with_argv(request);
     let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), OpenPathError>>(1);
     // Spawn the reaper thread first so `Command::spawn` is always paired with a guaranteed
     // `child.wait()` and never leaves a zombie if thread creation fails.
@@ -368,7 +386,7 @@ pub fn open_paths_with(
         .name("rune-open-with-reap".into())
         .spawn(move || {
             match std::process::Command::new(&resolved_app)
-                .args(&resolved_paths)
+                .args(&argv)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
@@ -402,6 +420,9 @@ pub fn open_paths_with(
     target_os = "windows",
     all(unix, not(any(target_os = "ios", target_os = "android"))),
 )))]
-#[doc(hidden)] pub fn dispatch_open_with_native(_: OpenWithRequest) -> Result<(), OpenPathError> {
+#[doc(hidden)] pub fn dispatch_open_with_native(
+    _: OpenWithRequest,
+    _: Option<OpenWithReply>,
+) -> Result<(), OpenPathError> {
     Err(OpenPathError::Unsupported)
 }

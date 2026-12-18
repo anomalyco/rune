@@ -131,6 +131,7 @@ impl OverlayCore {
             rt.set_live_waker(wake.clone());
             rt.enable_async_system_fallbacks();
             rt.host.open_urls_natively = true;
+            rt.host.set_open_with_waker(wake.clone());
             rt.frame.set_record_events(false);
         }
         self.clipboard.connect(wake.clone());

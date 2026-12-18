@@ -2,7 +2,7 @@ use std::path::Path;
 
 #[cfg(all(target_os = "linux", feature = "dbus"))]
 use super::file_uri_from_bytes;
-use super::{OpenPathError, OpenWithRequest, PathAction, PathRequest, resolve_path, reveal_fallback_target, spawn_application, xdg_open_arg};
+use super::{OpenPathError, OpenWithReply, OpenWithRequest, PathAction, PathRequest, resolve_path, reveal_fallback_target, spawn_application, xdg_open_arg};
 
 #[cfg(all(target_os = "linux", feature = "dbus"))]
 #[doc(hidden)] pub fn dispatch_native(request: PathRequest) -> Result<(), OpenPathError> {
@@ -155,19 +155,27 @@ fn open_uri_portal(
     tx.send(request).map_err(|_| OpenPathError::Failed("open_path worker stopped".into()))
 }
 
-#[doc(hidden)] pub fn dispatch_open_with_native(request: OpenWithRequest) -> Result<(), OpenPathError> {
+#[doc(hidden)] pub fn dispatch_open_with_native(
+    request: OpenWithRequest,
+    on_done: Option<OpenWithReply>,
+) -> Result<(), OpenPathError> {
     use std::sync::{OnceLock, mpsc};
-    static WORKER: OnceLock<Result<mpsc::Sender<OpenWithRequest>, String>> = OnceLock::new();
+    type OpenWithJob = (OpenWithRequest, Option<OpenWithReply>);
+    static WORKER: OnceLock<Result<mpsc::Sender<OpenWithJob>, String>> = OnceLock::new();
     let tx = WORKER
         .get_or_init(|| {
-            let (tx, rx) = mpsc::channel::<OpenWithRequest>();
+            let (tx, rx) = mpsc::channel::<OpenWithJob>();
             std::thread::Builder::new()
                 .name("rune-open-with".into())
                 .spawn(move || {
-                    while let Ok(req) = rx.recv() {
+                    while let Ok((req, on_done)) = rx.recv() {
                         let app = req.application.display().to_string();
-                        if let Err(e) = spawn_application(&req) {
+                        let res = spawn_application(&req);
+                        if let Err(ref e) = res {
                             eprintln!("rune: open_paths_with({app}): {e}");
+                        }
+                        if let Some(done) = on_done {
+                            done.send(res);
                         }
                     }
                 })
@@ -176,7 +184,7 @@ fn open_uri_portal(
         })
         .as_ref()
         .map_err(|e| OpenPathError::Failed(e.clone()))?;
-    tx.send(request)
+    tx.send((request, on_done))
         .map_err(|_| OpenPathError::Failed("open_paths_with worker stopped".into()))
 }
 

@@ -167,6 +167,11 @@ use queue::{handler_name_for, stall_path};
         crate::open_url::OpenedFn,
         Result<(), crate::open_url::OpenUrlError>,
     ),
+    /// A `Tx::open_paths_with_then` or `Tx::open_with` callback and what came of the launch.
+    OpenWithDone(
+        crate::open_path::OpenWithFn,
+        Result<(), crate::open_path::OpenPathError>,
+    ),
     /// A `Tx::capture_frame*` callback's id and captured pixels.
     FrameCaptured(
         u64,

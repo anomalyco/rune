@@ -31,7 +31,8 @@ impl Host {
         let captured = self.frame_capture.receive_core(self.app.rt_mut());
         let answered = self.app.popup_answer(&mut self.popup)
             | self.file_dialog.answer_core(self.app.rt_mut())
-            | self.app.rt_mut().take_share_answers();
+            | self.app.rt_mut().take_share_answers()
+            | self.app.rt_mut().take_open_with_results();
         let producer_only = !(clipboard || captured || answered);
         #[cfg(all(target_os = "linux", feature = "dbus"))]
         if self.menus.needs_window_attach() && let Some(w) = &self.win {

@@ -238,6 +238,8 @@ impl RuntimeCore {
 
         /// Queues a `Tx::open_url_then` callback with what came of its open.
         #[doc(hidden)] pub fn url_opened(f: crate::open_url::OpenedFn, result: Result<(), crate::open_url::OpenUrlError>) => Action::UrlOpened(f, result);
+        /// Queues a `Tx::open_paths_with_then` or `Tx::open_with` callback with its launch outcome.
+        #[doc(hidden)] pub fn open_with_done(f: crate::open_path::OpenWithFn, result: Result<(), crate::open_path::OpenPathError>) => Action::OpenWithDone(f, result);
     }
 
     /// Queues a `Tx::copy_then`, `Tx::copy_rich_then`, `Tx::copy_formats_then`, or

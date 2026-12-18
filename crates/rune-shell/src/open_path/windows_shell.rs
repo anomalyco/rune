@@ -1,13 +1,13 @@
 use std::sync::{OnceLock, mpsc};
 
 use super::{
-    OpenPathError, OpenWithRequest, PathAction, PathRequest, WINDOWS_OPEN_VERB, resolve_path,
-    spawn_application, windows_shell_wide_from_units,
+    OpenPathError, OpenWithReply, OpenWithRequest, PathAction, PathRequest, WINDOWS_OPEN_VERB,
+    resolve_path, spawn_application, windows_shell_wide_from_units,
 };
 
 enum WindowsJob {
     Path(PathRequest),
-    OpenWith(OpenWithRequest),
+    OpenWith(OpenWithRequest, Option<OpenWithReply>),
 }
 
 #[allow(unsafe_code)]
@@ -29,10 +29,14 @@ fn worker() -> Result<&'static mpsc::Sender<WindowsJob>, OpenPathError> {
                                     eprintln!("rune: {verb}({display}): {e}");
                                 }
                             }
-                            WindowsJob::OpenWith(req) => {
+                            WindowsJob::OpenWith(req, on_done) => {
                                 let app = req.application.display().to_string();
-                                if let Err(e) = spawn_application(&req) {
+                                let res = spawn_application(&req);
+                                if let Err(ref e) = res {
                                     eprintln!("rune: open_paths_with({app}): {e}");
+                                }
+                                if let Some(done) = on_done {
+                                    done.send(res);
                                 }
                             }
                         }
@@ -51,9 +55,12 @@ fn worker() -> Result<&'static mpsc::Sender<WindowsJob>, OpenPathError> {
         .map_err(|_| OpenPathError::Failed("open_path worker stopped".into()))
 }
 
-#[doc(hidden)] pub fn dispatch_open_with_native(request: OpenWithRequest) -> Result<(), OpenPathError> {
+#[doc(hidden)] pub fn dispatch_open_with_native(
+    request: OpenWithRequest,
+    on_done: Option<OpenWithReply>,
+) -> Result<(), OpenPathError> {
     worker()?
-        .send(WindowsJob::OpenWith(request))
+        .send(WindowsJob::OpenWith(request, on_done))
         .map_err(|_| OpenPathError::Failed("open_path worker stopped".into()))
 }
 

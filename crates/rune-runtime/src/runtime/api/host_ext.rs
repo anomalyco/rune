@@ -10,8 +10,8 @@ use rune_el::QuitReason;
 use rune_el::haptics::Haptic;
 use rune_el::look_up::{LookUpAnchor, LookUpRequest, PendingLookUp};
 #[cfg(feature = "desktop-shell")]
-use rune_el::open_path::OpenPathError;
-use rune_el::open_path::{OpenWithRequest, PathRequest};
+use rune_el::open_path::{OpenPathError, OpenWithCallback, OpenWithReply, OpenWithRequest};
+use rune_el::open_path::{OpenWithCall, PathRequest};
 use rune_el::runtime_pods::app::CloseResponse;
 use rune_el::runtime_pods::quit::{QuitCleanupStatus, QuitResponse};
 use rune_el::runtime_pods::system_material::MaterialDraw;
@@ -49,26 +49,6 @@ impl HostState {
         }
     }
 
-    #[doc(hidden)] pub fn open_paths_with(&mut self, requests: Vec<OpenWithRequest>) {
-        self.dispatch_open_with(requests, crate::runtime::host_hooks::open_with_path_native);
-    }
-
-    #[doc(hidden)] pub fn dispatch_open_with(
-        &mut self,
-        requests: Vec<OpenWithRequest>,
-        mut launch: impl FnMut(OpenWithRequest) -> Result<(), OpenPathError>,
-    ) {
-        for request in requests {
-            if self.open_urls_natively {
-                let app = request.application.display().to_string();
-                if let Err(e) = launch(request) {
-                    eprintln!("rune: open_paths_with({app}): {e}");
-                }
-            } else {
-                self.push_open_with_request(request);
-            }
-        }
-    }
 }
 
 impl RuntimeCore {
@@ -122,16 +102,76 @@ impl RuntimeCore {
 
     #[cfg(feature = "desktop-shell")]
     #[inline]
-    #[doc(hidden)] pub fn open_paths_with(&mut self, requests: Vec<OpenWithRequest>) {
+    #[doc(hidden)] pub fn open_paths_with(&mut self, calls: Vec<OpenWithCall>) {
         if rune_core::offscreen_latch::offscreen_dialogs_suppressed() {
+            for call in calls {
+                if let Some(f) = call.on_result.as_ref().and_then(OpenWithCallback::take) {
+                    self.open_with_done(
+                        f,
+                        Err(OpenPathError::Failed(
+                            "offscreen input cannot launch external applications".into(),
+                        )),
+                    );
+                }
+            }
             return;
         }
-        self.host.open_paths_with(requests);
+        self.dispatch_open_with(calls, crate::runtime::host_hooks::open_with_path_native);
+    }
+
+    #[cfg(feature = "desktop-shell")]
+    #[doc(hidden)] pub fn dispatch_open_with(
+        &mut self,
+        calls: Vec<OpenWithCall>,
+        mut launch: impl FnMut(OpenWithRequest, Option<OpenWithReply>) -> Result<(), OpenPathError>,
+    ) {
+        for call in calls {
+            let callback = call.on_result.as_ref().and_then(OpenWithCallback::take);
+            let request = call.request;
+            if self.host.open_urls_natively {
+                let app = request.application.display().to_string();
+                let (id, reply) = match callback {
+                    Some(f) => {
+                        let (id, reply) = self.host.open_with_pending_mut().register(f);
+                        (Some(id), Some(reply))
+                    }
+                    None => (None, None),
+                };
+                if let Err(e) = launch(request, reply) {
+                    eprintln!("rune: open_paths_with({app}): {e}");
+                    if let Some(id) = id
+                        && let Some(f) = self.host.open_with_pending_mut().cancel(id)
+                    {
+                        self.open_with_done(f, Err(e));
+                    }
+                }
+            } else {
+                let result = self.host.headless_open_with_result();
+                self.host.push_open_with_request(request);
+                if let Some(f) = callback {
+                    self.open_with_done(f, result);
+                }
+            }
+        }
     }
 
     #[cfg(not(feature = "desktop-shell"))]
     #[inline(always)]
-    #[doc(hidden)] pub fn open_paths_with(&mut self, _requests: Vec<OpenWithRequest>) {}
+    #[doc(hidden)] pub fn open_paths_with(&mut self, _calls: Vec<OpenWithCall>) {}
+
+    /// Whether an off-thread `Tx::open_paths_with_then` / `Tx::open_with` result awaits draining.
+    #[inline]
+    #[doc(hidden)] pub fn has_open_with_results(&self) -> bool {
+        self.host.has_open_with_results()
+    }
+
+    /// Moves completed off-thread `open_paths_with` outcomes into the frame action queue.
+    #[doc(hidden)] pub fn take_open_with_results(&mut self) -> bool {
+        let queue = &mut self.frame.queue;
+        self.host.open_with_pending_mut().drain_completed(|f, result| {
+            queue.push(crate::runtime::input::action::Action::OpenWithDone(f, result));
+        })
+    }
 
     /// Virtual wall-clock override snapshot, exposed for `app::shared_runtime`.
     #[inline(always)]

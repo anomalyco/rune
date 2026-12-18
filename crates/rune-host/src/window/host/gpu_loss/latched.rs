@@ -34,7 +34,9 @@ impl Host {
     #[doc(hidden)] pub fn drain_terminal(&mut self, event_loop: &ActiveEventLoop, wake: bool) {
         let _ = self.clipboard.receive_core(self.app.rt_mut());
         let _ = self.frame_capture.receive_core(self.app.rt_mut());
-        let _ = self.app.popup_answer(&mut self.popup) | self.file_dialog.answer_core(self.app.rt_mut());
+        let _ = self.app.popup_answer(&mut self.popup)
+            | self.file_dialog.answer_core(self.app.rt_mut())
+            | self.app.rt_mut().take_open_with_results();
         let (requests, _, _) = self.app.drain_window(&self.shortcuts, &mut self.menus);
         if self.app.rt().has_pending_frame_captures() {
             self.app.frame_capture_cancel(crate::CaptureError::DeviceLost);
