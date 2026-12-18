@@ -15309,20 +15309,104 @@ test('focusA11y clears all stale syncFieldA11y ARIA attributes from activeText w
         bridge.focusA11y(h, JSON.stringify({ o: 'option', t: 'Beta', f: 'Commands', fac: 'list', fti: 'cmd', te: true }));
         assert.equal(acWrites, 0, 'unchanged aria-autocomplete must not churn DOM');
         assert.equal(tiWrites, 0, 'unchanged data-testid must not churn DOM');
+
+        // 5. Same-owner textbox highlighting its own suggestion preserves aria-required, aria-invalid,
+        //    and description attributes (while clearing aria-keyshortcuts), then clears once focus
+        //    moves to a different field key or non-editable control.
+        h.textarea.setAttribute = origSet;
+        h.textarea.removeAttribute = origRemove;
+        bridge.sync(h, '#0/email', 'ada', 0, 3, 3, false);
+        bridge.focusA11y(h, JSON.stringify(richTextbox));
+        h.textarea.setAttribute('aria-describedby', 'email-err');
+        bridge.focusA11y(h, JSON.stringify({
+            o: 'option',
+            t: 'ada@example.com',
+            f: 'Email',
+            fac: 'list',
+            fti: 'email-field',
+            te: true,
+        }));
+        assert.equal(h.textarea.getAttribute('aria-required'), 'true', 'same owner must keep aria-required');
+        assert.equal(h.textarea.getAttribute('aria-invalid'), 'true', 'same owner must keep aria-invalid');
+        assert.equal(h.textarea.getAttribute('aria-description'), 'Enter a valid email address', 'same owner must keep aria-description');
+        assert.equal(h.textarea.getAttribute('aria-describedby'), 'email-err', 'same owner must keep aria-describedby');
+        assert.equal(h.textarea.getAttribute('aria-placeholder'), 'ada@example.com', 'same owner must keep aria-placeholder');
+        assert.equal(h.textarea.getAttribute('aria-autocomplete'), 'list');
+        assert.equal(h.textarea.getAttribute('data-testid'), 'email-field');
+        assert.equal(h.textarea.getAttribute('aria-keyshortcuts'), null, 'active descendant clears aria-keyshortcuts');
+
+        // Navigating to a second suggestion of the same owner continues preserving its semantics.
+        bridge.focusA11y(h, JSON.stringify({
+            o: 'option',
+            t: 'grace@example.com',
+            f: 'Email',
+            fac: 'list',
+            fti: 'email-field',
+            te: true,
+        }));
+        assert.equal(h.textarea.getAttribute('aria-required'), 'true');
+        assert.equal(h.textarea.getAttribute('aria-invalid'), 'true');
+        assert.equal(h.textarea.getAttribute('aria-description'), 'Enter a valid email address');
+
+        // Moving to a different field key (even with an identical label) clears the prior field's attributes.
+        bridge.sync(h, '#0/other-email', '', 0, 0, 0, false);
+        bridge.focusA11y(h, JSON.stringify({
+            o: 'option',
+            t: 'other@example.com',
+            f: 'Email',
+            fac: 'list',
+            fti: 'other-field',
+            te: true,
+        }));
+        assert.equal(h.textarea.getAttribute('aria-required'), null, 'different owner must clear aria-required');
+        assert.equal(h.textarea.getAttribute('aria-invalid'), null, 'different owner must clear aria-invalid');
+        assert.equal(h.textarea.getAttribute('aria-description'), null, 'different owner must clear aria-description');
+        assert.equal(h.textarea.getAttribute('data-testid'), 'other-field');
     } finally {
         bridge.destroy(h);
     }
 });
 
-test('applyA11yItem clears stale textContent/_sig on noContent transitions and stale main tabindex', () => {
-    const { h } = setup();
+test('applyA11yItem clears stale textContent/_sig, textbox listeners/tabIndex on noContent transitions, and stale main tabindex', () => {
+    const { h, events: sent } = setup();
+    const installDomTextContent = node => {
+        const initial = node.textContent;
+        delete node.textContent;
+        const readText = cur => {
+            if (cur.tagName === '#TEXT') return String(cur.textContent ?? '');
+            if (cur !== node && Object.prototype.hasOwnProperty.call(cur, 'textContent')) {
+                return String(cur.textContent ?? '') + cur.children.map(readText).join('');
+            }
+            return cur.children.map(readText).join('');
+        };
+        Object.defineProperty(node, 'textContent', {
+            configurable: true,
+            get() { return readText(node); },
+            set(value) {
+                const str = value == null ? '' : String(value);
+                node.replaceChildren(...(str ? [document.createTextNode(str)] : []));
+            },
+        });
+        if (initial !== undefined) node.textContent = initial;
+    };
     try {
-        // 1. Reused div transitioning from non-automation textbox to image/group clears old text and _sig.
+        // 1. Reused div transitioning from non-automation textbox to image/group/progressbar clears
+        //    old text, _sig, textbox click/focus listeners, and tabIndex.
+        h.page = true;
         bridge.syncA11y(h, JSON.stringify([
             { k: 'textbox', p: '#0/slot', r: [0, 0, 120, 24], o: 'textbox', t: 'Note', v: 'draft value' },
         ]));
         const slot = h.a11yNodes.get('div:#0/slot');
+        installDomTextContent(slot);
         assert.equal(slot.textContent, 'draft value');
+        assert.equal(slot._textboxBound, true);
+        assert.equal(slot.tabIndex, 0);
+
+        sent.length = 0;
+        let prevented = false;
+        slot.dispatchEvent({ type: 'click', preventDefault() { prevented = true; } });
+        assert.equal(prevented, true);
+        assert.deepEqual(sent.filter(m => m.kind === 'a11y_press'), [{ kind: 'a11y_press', path: '#0/slot' }]);
 
         bridge.syncA11y(h, JSON.stringify({
             p: 1,
@@ -15332,15 +15416,33 @@ test('applyA11yItem clears stale textContent/_sig on noContent transitions and s
         assert.equal(slot.getAttribute('role'), 'img');
         assert.equal(slot.getAttribute('aria-label'), 'Preview');
         assert.equal(slot.textContent, '', 'stale textbox text must be cleared on image transition');
+        assert.equal(slot._textboxBound, false, 'image transition must clear _textboxBound');
+        assert.equal(slot.getAttribute('tabindex'), null, 'image transition must remove tabindex attribute');
+        assert.equal(slot.tabIndex, -1, 'image transition must reset tabIndex to -1');
+        assert.equal(slot.listeners.get('click')?.length ?? 0, 0, 'image transition must remove textbox click listener');
+        assert.equal(slot.listeners.get('focus')?.length ?? 0, 0, 'image transition must remove textbox focus listener');
 
-        // Reverting back to textbox with the identical value must repopulate textContent.
+        sent.length = 0;
+        prevented = false;
+        slot.dispatchEvent({ type: 'click', preventDefault() { prevented = true; } });
+        slot.dispatchEvent({ type: 'focus' });
+        assert.equal(prevented, false, 'former textbox click handler must not preventDefault');
+        assert.deepEqual(sent.filter(m => m.kind === 'a11y_press'), [], 'former textbox handlers must not fire on image');
+
+        // Reverting back to textbox with the identical value must repopulate textContent and rebind listeners.
         bridge.syncA11y(h, JSON.stringify({
             p: 1,
             u: [{ k: 'textbox', p: '#0/slot', r: [0, 0, 120, 24], o: 'textbox', t: 'Note', v: 'draft value' }],
         }));
         assert.equal(slot.textContent, 'draft value');
+        assert.equal(slot._textboxBound, true);
+        assert.equal(slot.tabIndex, 0);
+        sent.length = 0;
+        slot.dispatchEvent({ type: 'focus' });
+        assert.deepEqual(sent.filter(m => m.kind === 'a11y_press'), [{ kind: 'a11y_press', path: '#0/slot' }]);
 
-        // Transitioning from textbox to a scrolled group clears stale text without dropping _scrollContent.
+        // Transitioning from textbox to a scrolled group clears stale direct text and listeners
+        // without dropping _scrollContent; real DOM textContent reflects only the descendant 'Child'.
         bridge.syncA11y(h, JSON.stringify({
             p: 1,
             u: [
@@ -15350,8 +15452,33 @@ test('applyA11yItem clears stale textContent/_sig on noContent transitions and s
             o: { 'div:#0/slot': ['p:#0/slot/0'] },
         }));
         assert.ok(slot._scrollContent, 'scroll content wrapper must survive textbox -> group transition');
-        assert.equal(slot.textContent, '', 'group host must not keep stale textbox textContent');
+        assert.deepEqual(slot.children, [slot._scrollContent], 'group host must drop stale direct text node and keep only _scrollContent');
+        assert.equal(slot.textContent, 'Child', 'real DOM textContent must contain only descendant text');
         assert.equal(slot._scrollContent.firstElementChild?.textContent, 'Child');
+        assert.equal(slot._textboxBound, false);
+        assert.equal(slot.getAttribute('tabindex'), null);
+        assert.equal(slot.tabIndex, -1);
+        sent.length = 0;
+        prevented = false;
+        slot.dispatchEvent({ type: 'click', target: slot._scrollContent.firstElementChild, preventDefault() { prevented = true; } });
+        assert.equal(prevented, false, 'bubbled child click must not trigger former textbox handler');
+        assert.deepEqual(sent.filter(m => m.kind === 'a11y_press'), []);
+
+        // Transitioning from textbox -> progressbar also clears textbox listeners and tabIndex.
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [{ k: 'textbox', p: '#0/slot', r: [0, 0, 120, 24], o: 'textbox', t: 'Note', v: 'x' }],
+        }));
+        assert.equal(slot._textboxBound, true);
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [{ k: 'progressbar', p: '#0/slot', r: [0, 0, 120, 8], t: 'Loading', rg: [0, 100, 50] }],
+        }));
+        assert.equal(slot._textboxBound, false);
+        assert.equal(slot.getAttribute('tabindex'), null);
+        assert.equal(slot.tabIndex, -1);
+        assert.equal(slot.listeners.get('click')?.length ?? 0, 0);
+        assert.equal(slot.listeners.get('focus')?.length ?? 0, 0);
 
         // 2. Div losing role="main" while keeping its id clears the tabindex="-1" added for skip links.
         bridge.syncA11y(h, JSON.stringify([

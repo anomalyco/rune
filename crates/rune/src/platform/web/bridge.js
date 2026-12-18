@@ -2868,6 +2868,9 @@ export function sync(
     const autoCorr = wantAppIme ? '' : (autocorrect || '');
     const useInput = !secure && !wantAppIme && !!singleLine && (mode !== 'text' || af !== '');
     const nextField = secure ? h.password : (useInput ? h.input : h.textarea);
+    if (!key || key !== h.key || nextField !== h.field) {
+        h.field._a11yOwnerKey = '';
+    }
     if (!key || wantAppIme || key !== h.key || nextField !== h.field || text !== h.value || base !== h.base || mode !== h.inputMode || af !== h.autofill) {
         h.imeSoftReset = false;
     }
@@ -4903,17 +4906,31 @@ function ensureA11yNode(h, item, tag, key) {
             });
         } else {
             el.tabIndex = h.page ? 0 : -1;
+            el._textboxTabIndex = true;
             const focusField = () => {
                 if (el.getAttribute('aria-disabled') === 'true' || h.disposed || h.syncing) return;
                 h.send({ kind: 'a11y_press', path: el._a11yPath });
             };
-            el.addEventListener('click', ev => {
+            el._textboxClick = ev => {
                 ev.preventDefault();
                 focusField();
-            });
-            el.addEventListener('focus', () => {
+            };
+            el._textboxFocus = () => {
                 focusField();
-            });
+            };
+            el.addEventListener('click', el._textboxClick);
+            el.addEventListener('focus', el._textboxFocus);
+        }
+    } else if (item.k !== 'textbox' && el._textboxBound && !el._autoTextbox) {
+        if (el._textboxClick) el.removeEventListener('click', el._textboxClick);
+        if (el._textboxFocus) el.removeEventListener('focus', el._textboxFocus);
+        delete el._textboxClick;
+        delete el._textboxFocus;
+        el._textboxBound = false;
+        if (el._textboxTabIndex) {
+            delete el._textboxTabIndex;
+            el.tabIndex = -1;
+            removeAttrIfPresent(el, 'tabindex');
         }
     }
     el._a11yPath = item.p;
@@ -5510,6 +5527,7 @@ function syncFocusWrappers(h, f) {
 }
 
 function syncFieldA11y(h, field, f, defaultLabel, { label = f?.t || '', ac = f?.ac || undefined, testId = f?.ti || undefined } = {}) {
+    field._a11yOwnerKey = f ? (h.key || '') : '';
     setFieldLabel(h, field, label, defaultLabel);
     const attrs = [
         ['aria-description', f?.d || undefined],
@@ -5644,13 +5662,29 @@ export function focusA11y(h, json) {
     }
     const inactiveText = activeText === h.input ? h.textarea : h.input;
     const taAc = (f.fac ?? (f.o === 'combobox' ? f.ac : undefined)) || undefined;
+    const sameFieldOwner = fieldOwns
+        && f.f !== undefined
+        && Boolean(h.key)
+        && activeText._a11yOwnerKey === h.key;
     syncFieldA11y(h, h.password, null, h.passwordInputLabel);
     syncFieldA11y(h, inactiveText, null, h.textInputLabel);
-    syncFieldA11y(h, activeText, null, h.textInputLabel, {
-        label: fieldOwns && f.f ? f.f : '',
-        ac: taAc,
-        testId: f.fti || undefined,
-    });
+    if (sameFieldOwner) {
+        // Active-descendant payloads (`focus.rs`) carry only limited owner metadata (`f`, `fac`,
+        // `fti`), so keep the focused textbox's `aria-required`, `aria-invalid`, and description
+        // attributes while updating supplied overrides and clearing `aria-keyshortcuts`.
+        removeAttrIfPresent(activeText, 'aria-keyshortcuts');
+        setFieldLabel(h, activeText, f.f || '', h.textInputLabel);
+        if (taAc === undefined) removeAttrIfPresent(activeText, 'aria-autocomplete');
+        else setAttrIfChanged(activeText, 'aria-autocomplete', taAc);
+        if (f.fti) setAttrIfChanged(activeText, h.testIdAttr, f.fti);
+        else removeAttrIfPresent(activeText, h.testIdAttr);
+    } else {
+        syncFieldA11y(h, activeText, null, h.textInputLabel, {
+            label: fieldOwns && f.f ? f.f : '',
+            ac: taAc,
+            testId: f.fti || undefined,
+        });
+    }
     syncFocusWrappers(h, f);
     clearFocusProxy(h.focusProxies[h.focusTurn]);
     h.focusTurn ^= 1;
