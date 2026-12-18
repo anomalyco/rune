@@ -3,6 +3,7 @@
 //! knobless linear scrub-bar mode, mixed multi-value mode, Escape/cancel restore, keyboard
 //! stepping, and disabled-safe handler wiring via `rune`'s type-erased handler handles.
 
+mod core;
 mod range;
 
 use std::cell::Cell;
@@ -10,10 +11,12 @@ use std::ops::RangeInclusive;
 use std::rc::Rc;
 
 use rune::{
-    BoolHandler, Direction, Drag, DragHandler, El, Phase, StateAccess, StepHandler, Tx, TxHandler,
+    BoolHandler, Drag, DragHandler, El, Phase, StateAccess, StepHandler, Tx, TxHandler,
     ValueHandler, el,
 };
 
+use self::core::{SliderCore, SliderSink, emit_slider_action, handle_drag_f64};
+pub use self::core::{SliderChangeHandler64, SliderChangePhase, SliderChangePhaseHandler};
 pub use self::range::{RangeHandle, RangeSlider, RangeSliderChangeHandler, RangeSliderSpec};
 
 /// Extra pointer grab radius in points around a slider knob before a press is treated as a track
@@ -112,8 +115,11 @@ pub(super) fn step_slider_drag(
             };
             if jump && g.cur_lx.is_finite() {
                 let next = to_value(g.cur_lx);
-                live.set(next);
-                emit_change(s, next, false, tx);
+                if g.mixed || next != live.get() {
+                    live.set(next);
+                    d.set_data_xy([1.0, 0.0]);
+                    emit_change(s, next, false, tx);
+                }
             }
         }
         Phase::Move => {
@@ -121,13 +127,17 @@ pub(super) fn step_slider_drag(
                 return;
             }
             let next = to_value(g.cur_lx - grab_offset(d.data));
-            live.set(next);
-            tx.instant();
-            emit_change(s, next, false, tx);
+            if next != live.get() {
+                live.set(next);
+                d.set_data_xy([1.0, 0.0]);
+                tx.instant();
+                emit_change(s, next, false, tx);
+            }
         }
         Phase::Up => {
+            let started_mixed = d.data.is_nan();
+            let moved = d.data_xy()[0] != 0.0;
             if d.cancelled() {
-                let started_mixed = d.data.is_nan();
                 live.set(if started_mixed {
                     g.fallback_value
                 } else {
@@ -135,13 +145,15 @@ pub(super) fn step_slider_drag(
                 });
                 if let Some(cancel) = on_cancel {
                     cancel.call(s, tx);
-                } else if !started_mixed {
+                } else if !started_mixed && moved {
                     emit_change(s, d.data, true, tx);
                 }
             } else if g.cur_lx.is_finite() {
                 let next = to_value(g.cur_lx - grab_offset(d.data));
-                live.set(next);
-                emit_change(s, next, true, tx);
+                if started_mixed || moved || next != d.data {
+                    live.set(next);
+                    emit_change(s, next, true, tx);
+                }
             }
         }
     }
@@ -232,15 +244,20 @@ macro_rules! slider_field_setters {
         }
     )* };
     (@common) => {
-        /// Returns the element key configured on this slider builder.
-        pub fn key(&self) -> &str {
-            &self.key
-        }
+        slider_field_setters!(@common_shared);
         slider_field_setters!(@value
             /// Sets the inclusive minimum and maximum values (default `0.0..=1.0`).
             range(range: std::ops::RangeInclusive<f32>);
             /// Sets the quantization step increment for pointer drags and assistive `SetValue`.
             step(step: f32);
+        );
+    };
+    (@common_shared) => {
+        /// Returns the element key configured on this slider builder.
+        pub fn key(&self) -> &str {
+            &self.key
+        }
+        slider_field_setters!(@value
             /// Sets the knob diameter in points used for travel inset and grab-offset hit testing.
             knob_size(diameter: f32);
             /// Disables the slider, removing it from Tab order and stripping all input handlers.
@@ -373,13 +390,19 @@ impl SliderSpec {
         }
         let base = if current.is_nan() { min64 } else { f64::from(current) };
         let target = base + f64::from(delta) * self.kbd_step;
-        if self.explicit_kbd_step.is_some() {
+        let next = if self.explicit_kbd_step.is_some() {
             // An explicit `keyboard_step` steps directly by that increment without re-snapping onto
             // `step`, so sub-step or non-multiple intervals (e.g. `step(1.0).keyboard_step(0.4)` or
             // `1.5`) never stall or round away from the requested keyboard step.
             (target.clamp(min64, max64) as f32).clamp(min, max)
         } else {
             self.snap(target)
+        };
+        let clamped_base = (base.clamp(min64, max64) as f32).clamp(min, max);
+        if (delta > 0 && next < clamped_base) || (delta < 0 && next > clamped_base) {
+            clamped_base
+        } else {
+            next
         }
     }
 
@@ -407,52 +430,15 @@ impl SliderSpec {
     }
 }
 
-fn handle_drag(
-    b: SliderSpec,
-    live: &Cell<f32>,
-    s: StateAccess<'_>,
-    d: &mut Drag,
-    tx: &mut Tx,
-    on_change: Option<&SliderChangeHandler>,
-    on_cancel: Option<&TxHandler>,
-) {
-    let rtl = d.direction() == Direction::Rtl;
-    let logical = |x: f32| if rtl { d.w - x } else { x };
-    let travel = (d.w.max(b.knob) - b.knob).max(0.0);
-    let g = DragGeometry {
-        knob: b.knob,
-        travel,
-        start_lx: logical(d.start_x),
-        cur_lx: logical(d.x),
-        knobless: b.knobless,
-        mixed: b.mixed,
-        fallback_value: b.value,
-    };
-    step_slider_drag(
-        g,
-        live,
-        s,
-        d,
-        tx,
-        |v| b.frac(v),
-        |lx| b.value_from_frac(pointer_frac(lx, b.knob, travel)),
-        |s, v, done, tx| {
-            if let Some(f) = on_change {
-                f(s, v, done, tx);
-            }
-        },
-        on_cancel,
-    );
-}
-
 /// Composable headless slider primitive (`role="slider"`) wrapping a caller-supplied visual [`El`]
 /// with zero default visual chrome.
 pub struct Slider {
     key: String,
-    value: f32,
-    range: RangeInclusive<f32>,
-    step: f32,
-    keyboard_step: f32,
+    value: f64,
+    range: RangeInclusive<f64>,
+    step: f64,
+    keyboard_step: f64,
+    round_f32: bool,
     knob_size: f32,
     knobless: bool,
     mixed: bool,
@@ -460,7 +446,7 @@ pub struct Slider {
     value_text: Option<String>,
     disabled: bool,
     content: Option<El>,
-    on_change: Option<SliderChangeHandler>,
+    on_change: Option<SliderSink>,
     on_cancel: Option<TxHandler>,
 }
 
@@ -471,16 +457,24 @@ impl Slider {
     /// `knob_size = 0.0`, and enabled state.
     #[inline]
     pub fn new(key: impl Into<String>, value: f32) -> Slider {
-        Slider::new_inner(key.into(), value)
+        Slider::new_inner(key.into(), f64::from(value), true)
     }
 
-    fn new_inner(key: String, value: f32) -> Slider {
+    /// Creates a double-precision (`f64`) headless slider keyed `key` for ranges where `f32` loses
+    /// precision (such as long or sub-millisecond media timelines).
+    #[inline]
+    pub fn new_f64(key: impl Into<String>, value: f64) -> Slider {
+        Slider::new_inner(key.into(), value, false)
+    }
+
+    fn new_inner(key: String, value: f64, round_f32: bool) -> Slider {
         Slider {
             key,
             value,
             range: 0.0..=1.0,
             step: 0.0,
             keyboard_step: 0.0,
+            round_f32,
             knob_size: 0.0,
             knobless: false,
             mixed: false,
@@ -493,7 +487,47 @@ impl Slider {
         }
     }
 
-    slider_field_setters!(@common);
+    slider_field_setters!(@common_shared);
+
+    /// Sets the inclusive minimum and maximum values (default `0.0..=1.0`).
+    pub fn range(mut self, range: RangeInclusive<f32>) -> Self {
+        self.range = f64::from(*range.start())..=f64::from(*range.end());
+        self
+    }
+
+    /// Sets the inclusive `f64` minimum and maximum values and enables full `f64` precision.
+    pub fn range_f64(mut self, range: RangeInclusive<f64>) -> Self {
+        self.range = range;
+        self.round_f32 = false;
+        self
+    }
+
+    /// Sets the quantization step increment for pointer drags and assistive `SetValue`.
+    pub fn step(mut self, step: f32) -> Self {
+        self.step = f64::from(step);
+        self
+    }
+
+    /// Sets the `f64` quantization step increment and enables full `f64` precision.
+    pub fn step_f64(mut self, step: f64) -> Self {
+        self.step = step;
+        self.round_f32 = false;
+        self
+    }
+
+    /// Sets an independent step increment for keyboard stepping and assistive
+    /// `Increment`/`Decrement` without quantizing pointer drags or assistive `SetValue`.
+    pub fn keyboard_step(mut self, step: f32) -> Self {
+        self.keyboard_step = f64::from(step);
+        self
+    }
+
+    /// Sets an independent `f64` keyboard/assistive step increment and enables full `f64` precision.
+    pub fn keyboard_step_f64(mut self, step: f64) -> Self {
+        self.keyboard_step = step;
+        self.round_f32 = false;
+        self
+    }
 
     /// Returns whether knobless linear scrub-bar mode is enabled.
     pub fn is_knobless(&self) -> bool {
@@ -506,9 +540,6 @@ impl Slider {
     }
 
     slider_field_setters!(@value
-        /// Sets an independent step increment for keyboard stepping and assistive
-        /// `Increment`/`Decrement` without quantizing pointer drags or assistive `SetValue`.
-        keyboard_step(step: f32);
         /// Enables or disables knobless linear scrub-bar drag mapping (zero grab offset, full track
         /// travel).
         knobless(knobless: bool);
@@ -533,28 +564,98 @@ impl Slider {
 
     /// [`Self::on_change`] with access to the commit transaction [`Tx`].
     pub fn on_change_tx<S: 'static>(
-        mut self,
+        self,
         f: impl Fn(&mut S, f32, bool, &mut Tx) + 'static,
     ) -> Self {
-        self.on_change = Some(Rc::new(move |s: StateAccess<'_>, v, done, tx: &mut Tx| {
+        self.on_change_handler(Rc::new(move |s: StateAccess<'_>, v, done, tx: &mut Tx| {
             f(s.downcast::<S>(), v, done, tx);
-        }));
-        self
+        }))
     }
 
     /// Installs a pre-erased [`SliderChangeHandler`].
     pub fn on_change_handler(mut self, handler: SliderChangeHandler) -> Self {
-        self.on_change = Some(handler);
+        self.on_change = Some(SliderSink::Done32(handler));
+        self
+    }
+
+    /// Like [`Self::on_change`], delivering full `f64` precision.
+    pub fn on_change_f64<S: 'static>(self, f: impl Fn(&mut S, f64, bool) + 'static) -> Self {
+        self.on_change_f64_tx(move |s: &mut S, value, done, _| f(s, value, done))
+    }
+
+    /// [`Self::on_change_f64`] with access to the commit transaction [`Tx`].
+    pub fn on_change_f64_tx<S: 'static>(
+        self,
+        f: impl Fn(&mut S, f64, bool, &mut Tx) + 'static,
+    ) -> Self {
+        self.on_change_f64_handler(Rc::new(move |s: StateAccess<'_>, v, done, tx: &mut Tx| {
+            f(s.downcast::<S>(), v, done, tx);
+        }))
+    }
+
+    /// Installs a pre-erased [`SliderChangeHandler64`] and enables full `f64` precision.
+    pub fn on_change_f64_handler(mut self, handler: SliderChangeHandler64) -> Self {
+        self.round_f32 = false;
+        self.on_change = Some(SliderSink::Done64(handler));
+        self
+    }
+
+    /// Called when the slider's value changes, reporting [`SliderChangePhase`] so callers can
+    /// distinguish drag cancellation from a committed release without a separate `on_cancel`.
+    pub fn on_change_phase<S: 'static>(
+        self,
+        f: impl Fn(&mut S, f32, SliderChangePhase) + 'static,
+    ) -> Self {
+        self.on_change_phase_tx(move |s: &mut S, value, phase, _| f(s, value, phase))
+    }
+
+    /// [`Self::on_change_phase`] with access to the commit transaction [`Tx`].
+    pub fn on_change_phase_tx<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, f32, SliderChangePhase, &mut Tx) + 'static,
+    ) -> Self {
+        self.on_change = Some(SliderSink::Phase64(Rc::new(
+            move |s: StateAccess<'_>, v, phase, tx: &mut Tx| {
+                f(s.downcast::<S>(), v as f32, phase, tx);
+            },
+        )));
+        self
+    }
+
+    /// Like [`Self::on_change_phase`], delivering full `f64` precision.
+    pub fn on_change_phase_f64<S: 'static>(
+        self,
+        f: impl Fn(&mut S, f64, SliderChangePhase) + 'static,
+    ) -> Self {
+        self.on_change_phase_f64_tx(move |s: &mut S, value, phase, _| f(s, value, phase))
+    }
+
+    /// [`Self::on_change_phase_f64`] with access to the commit transaction [`Tx`].
+    pub fn on_change_phase_f64_tx<S: 'static>(
+        self,
+        f: impl Fn(&mut S, f64, SliderChangePhase, &mut Tx) + 'static,
+    ) -> Self {
+        self.on_change_phase_handler(Rc::new(
+            move |s: StateAccess<'_>, v, phase, tx: &mut Tx| {
+                f(s.downcast::<S>(), v, phase, tx);
+            },
+        ))
+    }
+
+    /// Installs a pre-erased [`SliderChangePhaseHandler`] and enables full `f64` precision.
+    pub fn on_change_phase_handler(mut self, handler: SliderChangePhaseHandler) -> Self {
+        self.round_f32 = false;
+        self.on_change = Some(SliderSink::Phase64(handler));
         self
     }
 
     /// Computes the normalized [`SliderSpec`] for the builder's current configuration.
     pub fn spec(&self) -> SliderSpec {
         SliderSpec::new(
-            self.value,
-            self.range.clone(),
-            self.step,
-            self.keyboard_step,
+            self.value as f32,
+            (*self.range.start() as f32)..=(*self.range.end() as f32),
+            self.step as f32,
+            self.keyboard_step as f32,
             self.knob_size,
             self.knobless,
             self.mixed,
@@ -564,7 +665,16 @@ impl Slider {
     /// Returns the caller's [`El`] (or an empty `el()`) decorated with `role="slider"`, ARIA range
     /// attributes, focusability, and disabled-safe drag/keyboard/assistive handlers.
     pub fn build(self) -> El {
-        let b = self.spec();
+        let b = SliderCore::new(
+            self.value,
+            self.range,
+            self.step,
+            self.keyboard_step,
+            self.knob_size,
+            self.knobless,
+            self.mixed,
+            self.round_f32,
+        );
         let mut control = self.content.unwrap_or_else(el);
         if !self.key.is_empty() || control.key_ref().is_none() {
             control = control.key(self.key);
@@ -572,8 +682,8 @@ impl Slider {
         control = wire_slider_semantics(
             control,
             b.a11y_value(),
-            b.min64(),
-            b.max64(),
+            b.min,
+            b.max,
             b.kbd_step,
             self.label,
             self.value_text,
@@ -587,7 +697,7 @@ impl Slider {
         if change.is_some() || cancel.is_some() {
             let (change_drag, cancel_drag, live_drag) = (change.clone(), cancel, Rc::clone(&live));
             control = control.on_drag_handler(DragHandler::from_erased(move |s, d, tx| {
-                handle_drag(
+                handle_drag_f64(
                     b,
                     &live_drag,
                     s,
@@ -599,24 +709,21 @@ impl Slider {
             }));
         }
         if let Some(change) = change {
-            let (f_step, live_step) = (Rc::clone(&change), Rc::clone(&live));
-            let (f_limit, live_limit) = (Rc::clone(&change), Rc::clone(&live));
+            let (f_step, live_step) = (change.clone(), Rc::clone(&live));
+            let (f_limit, live_limit) = (change.clone(), Rc::clone(&live));
             control = wire_slider_actions(
                 control,
                 move |s, delta, tx| {
                     let next = b.step_by(live_step.get(), delta);
-                    live_step.set(next);
-                    f_step(s, next, true, tx);
+                    emit_slider_action(b, &live_step, &f_step, s, next, tx);
                 },
                 move |s, to_max, tx| {
                     let next = b.limit(to_max);
-                    live_limit.set(next);
-                    f_limit(s, next, true, tx);
+                    emit_slider_action(b, &live_limit, &f_limit, s, next, tx);
                 },
                 move |s, target, tx| {
                     let next = b.value_from_a11y(live.get(), target);
-                    live.set(next);
-                    change(s, next, true, tx);
+                    emit_slider_action(b, &live, &change, s, next, tx);
                 },
             );
         }

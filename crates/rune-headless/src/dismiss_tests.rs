@@ -317,3 +317,23 @@ fn escape_dismiss_helpers_chain_caller_on_escape() {
         assert_eq!(rt.state.log, ["caller", "dismiss"], "mode={mode}");
     }
 }
+
+#[test]
+fn dismiss_implements_clone_and_debug_across_all_modes() {
+    let cases = [
+        ("Modal", Dismiss::modal("m-scrim", |_: &mut ()| {})),
+        ("NonModal", Dismiss::non_modal("n-scrim", |_: &mut ()| {})),
+        ("OutsideOnly", Dismiss::outside_only("o-scrim", |_: &mut ()| {})),
+        ("EscapeOnly", Dismiss::escape_only_tx(|_: &mut (), _| {})),
+    ];
+    for (name, dismiss) in cases {
+        let cloned = dismiss.clone();
+        let dbg = format!("{cloned:?}");
+        assert!(dbg.contains("Dismiss") && dbg.contains(name), "debug={dbg}");
+        let mut layer_a = Vec::new();
+        let mut layer_b = Vec::new();
+        let _ = dismiss.mount(col().key("a"), &mut layer_a);
+        let _ = cloned.mount(col().key("b"), &mut layer_b);
+        assert_eq!(layer_a.len(), layer_b.len());
+    }
+}

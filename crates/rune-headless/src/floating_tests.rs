@@ -546,3 +546,32 @@ fn floating_compute_in_sanitizes_non_finite_inputs_and_centers_in_f64() {
     assert_eq!(clamped_h.rect[0], f32::MAX);
     assert_eq!(clamped_h.rect[1], f32::MAX);
 }
+
+#[test]
+fn floating_apply_and_apply_rect_forward_flip_flip_align_and_shift() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let locked = FloatingPlacement::new(Placement::BottomStart)
+            .gap(4.0)
+            .margin(8.0)
+            .flip(false)
+            .flip_align(false)
+            .shift(false)
+            .fit(false);
+        let default = FloatingPlacement::new(Placement::BottomStart)
+            .gap(4.0)
+            .margin(8.0)
+            .fit(false);
+        col()
+            .size(400.0, 200.0)
+            .child(el().key("btn").absolute(340.0, 170.0).size(40.0, 20.0))
+            .child(locked.apply(el().key("p-key").size(100.0, 60.0), "btn"))
+            .child(locked.apply_rect(el().key("p-rect").size(100.0, 60.0), [340.0, 170.0, 40.0, 20.0]))
+            .child(default.apply(el().key("p-def").size(100.0, 60.0), "btn"))
+    }
+
+    let mut rt = Runtime::new((), view, (400.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(rt.presented("p-key").unwrap().0, [340.0, 194.0, 100.0, 60.0]);
+    assert_eq!(rt.presented("p-rect").unwrap().0, [340.0, 194.0, 100.0, 60.0]);
+    assert_eq!(rt.presented("p-def").unwrap().0, [280.0, 106.0, 100.0, 60.0]);
+}

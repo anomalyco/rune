@@ -4,7 +4,8 @@ use rune::a11y::{Action, ActionData};
 use rune::{Cx, Direction, DragHandler, El, Env, Key, KeyEvent, Mods, Phase, Runtime, col, el, row};
 
 use super::{
-    DragGeometry, RangeHandle, RangeSlider, RangeSliderSpec, Slider, SliderSpec, normalize_range,
+    DragGeometry, RangeHandle, RangeSlider, RangeSliderSpec, Slider, SliderChangePhase,
+    SliderSpec, normalize_range,
     pointer_frac, step_slider_drag,
 };
 
@@ -560,4 +561,242 @@ fn range_slider_drag_uses_rail_transform_scale_not_handle_height() {
         rt.frame(1.0 / 60.0);
         assert!((rt.state.low - 15.0).abs() < 1.0, "{name}: re-render drag expected ~15, got {}", rt.state.low);
     }
+}
+
+#[test]
+fn slider_f64_precision_phase_cancel_and_noop_suppression() {
+    struct App {
+        value: f64,
+        events: Vec<(f64, SliderChangePhase)>,
+        flat_events: usize,
+        low: f32,
+        high: f32,
+        range_events: usize,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let tl = Slider::new_f64("tl", s.value)
+            .range_f64(16_777_216.0..=16_777_218.0)
+            .step_f64(0.5)
+            .knobless(true)
+            .label("Timeline")
+            .content(el().size(200.0, 24.0))
+            .on_change_phase_f64(|a: &mut App, v, phase| {
+                a.value = v;
+                a.events.push((v, phase));
+            })
+            .build();
+        let flat = Slider::new("flat", 5.0)
+            .range(5.0..=5.0)
+            .label("Flat")
+            .content(el().size(100.0, 24.0))
+            .on_change(|a: &mut App, _, _| a.flat_events += 1)
+            .build();
+        let rs = RangeSlider::new("rs", s.low, s.high)
+            .range(0.0..=100.0)
+            .container(row().size(100.0, 24.0))
+            .low_handle(el().size(20.0, 24.0))
+            .high_handle(el().size(20.0, 24.0))
+            .on_change(|a: &mut App, h, v, _| {
+                match h {
+                    RangeHandle::Low => a.low = v,
+                    RangeHandle::High => a.high = v,
+                }
+                a.range_events += 1;
+            })
+            .build();
+        col().child(tl).child(flat).child(rs)
+    }
+
+    let mut rt = Runtime::new(
+        App {
+            value: 16_777_216.5,
+            events: Vec::new(),
+            flat_events: 0,
+            low: 0.0,
+            high: 100.0,
+            range_events: 0,
+        },
+        view,
+        (240.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let node = find_a11y(&rt.accessibility_json(), "tl").unwrap().clone();
+    assert_eq!(
+        node["range"],
+        rune::rune_json::json!([16_777_216.5, 16_777_216.0, 16_777_218.0, 0.5])
+    );
+
+    rt.update(|_, tx| tx.focus("tl", true));
+    rt.frame(0.0);
+    press_key(&mut rt, Key::Right);
+    assert_eq!(rt.state.value, 16_777_217.0);
+    assert_eq!(rt.state.events.last(), Some(&(16_777_217.0, SliderChangePhase::Commit)));
+
+    // Same-value SetValue and stepping past max emit no duplicate events.
+    let count = rt.state.events.len();
+    assert!(rt.accessibility_action(
+        "tl",
+        Action::SetValue,
+        Some(ActionData::NumericValue(16_777_217.0)),
+    ));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.events.len(), count);
+    press_key(&mut rt, Key::End);
+    assert_eq!(rt.state.value, 16_777_218.0);
+    let at_max = rt.state.events.len();
+    press_key(&mut rt, Key::Right);
+    assert_eq!(rt.state.events.len(), at_max);
+
+    // Drag cancel restores exact f64 `.5` across rebuilds with SliderChangePhase::Cancel.
+    rt.update(|a, _| {
+        a.value = 16_777_216.5;
+        a.events.clear();
+    });
+    rt.frame(0.0);
+    let r = rect_of(&rt, "tl");
+    let y = r[1] + r[3] * 0.5;
+    rt.pointer_down(r[0] + 150.0, y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.events.last(), Some(&(16_777_217.5, SliderChangePhase::Live)));
+    press_key(&mut rt, Key::Escape);
+    assert_eq!(rt.state.value, 16_777_216.5);
+    assert_eq!(rt.state.events.last(), Some(&(16_777_216.5, SliderChangePhase::Cancel)));
+    rt.pointer_up(r[0] + 150.0, y);
+    rt.frame(1.0 / 60.0);
+
+    // Collapsed range suppresses drag, keyboard, and a11y SetValue emissions.
+    let fr = rect_of(&rt, "flat");
+    rt.pointer_down(fr[0] + 10.0, fr[1] + 12.0);
+    rt.pointer_move(fr[0] + 90.0, fr[1] + 12.0);
+    rt.pointer_up(fr[0] + 90.0, fr[1] + 12.0);
+    rt.frame(1.0 / 60.0);
+    rt.update(|_, tx| tx.focus("flat", true));
+    rt.frame(0.0);
+    press_key(&mut rt, Key::Right);
+    press_key(&mut rt, Key::Home);
+    let _ = rt.accessibility_action("flat", Action::SetValue, Some(ActionData::NumericValue(5.0)));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.flat_events, 0);
+
+    // Clamped RangeSlider keyboard actions emit no no-op events.
+    rt.update(|_, tx| tx.focus("rs-low", true));
+    rt.frame(0.0);
+    press_key(&mut rt, Key::Left);
+    press_key(&mut rt, Key::Home);
+    rt.update(|_, tx| tx.focus("rs-high", true));
+    rt.frame(0.0);
+    press_key(&mut rt, Key::Right);
+    assert_eq!(rt.state.range_events, 0);
+}
+
+#[test]
+fn slider_stationary_click_preserves_f64_and_clamped_step_never_reverses() {
+    struct App {
+        value: f64,
+        events: Vec<(f64, SliderChangePhase)>,
+        step_val: f32,
+        step_events: usize,
+        low: f32,
+        high: f32,
+        range_events: usize,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        col()
+            .child(
+                Slider::new_f64("prec", s.value)
+                    .range_f64(0.0..=33_554_432.0)
+                    .knob_size(16.0)
+                    .label("Precise")
+                    .content(el().size(216.0, 24.0))
+                    .on_change_phase_f64(|a: &mut App, v, phase| {
+                        a.value = v;
+                        a.events.push((v, phase));
+                    })
+                    .build(),
+            )
+            .child(
+                Slider::new("clamped", s.step_val)
+                    .range(0.0..=10.0)
+                    .step(3.0)
+                    .label("Clamped")
+                    .content(el().size(100.0, 24.0))
+                    .on_change(|a: &mut App, v, _| {
+                        a.step_val = v;
+                        a.step_events += 1;
+                    })
+                    .build(),
+            )
+            .child(
+                RangeSlider::new("rclamped", s.low, s.high)
+                    .range(0.0..=10.0)
+                    .step(3.0)
+                    .container(row().size(100.0, 24.0))
+                    .low_handle(el().size(16.0, 24.0))
+                    .high_handle(el().size(16.0, 24.0))
+                    .on_change(|a: &mut App, h, v, _| {
+                        match h {
+                            RangeHandle::Low => a.low = v,
+                            RangeHandle::High => a.high = v,
+                        }
+                        a.range_events += 1;
+                    })
+                    .build(),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        App {
+            value: 16_777_216.5,
+            events: Vec::new(),
+            step_val: 10.0,
+            step_events: 0,
+            low: 2.0,
+            high: 10.0,
+            range_events: 0,
+        },
+        view,
+        (260.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Stationary click on knob (including off-center grab and zero-delta move) preserves exact f64.
+    let r = rect_of(&rt, "prec");
+    let y = r[1] + r[3] * 0.5;
+    for dx in [108.0_f32, 112.0_f32] {
+        rt.pointer_down(r[0] + dx, y);
+        rt.pointer_move(r[0] + dx, y);
+        rt.pointer_up(r[0] + dx, y);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.value, 16_777_216.5);
+        assert!(rt.state.events.is_empty(), "stationary click at dx={dx} must not emit");
+    }
+
+    // Dragging away from the knob preserves f64 sub-ULP offset in relative delta.
+    rt.pointer_down(r[0] + 108.0, y);
+    rt.pointer_move(r[0] + 158.0, y);
+    rt.pointer_up(r[0] + 158.0, y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.value, 25_165_824.5);
+
+    // Clamped step on non-multiple max (0..=10, step 3, value 10) must not snap backwards to 9.
+    rt.update(|_, tx| tx.focus("clamped", true));
+    rt.frame(0.0);
+    press_key(&mut rt, Key::Right);
+    assert_eq!(rt.state.step_val, 10.0);
+    assert_eq!(rt.state.step_events, 0);
+    assert_eq!(SliderSpec::new(10.0, 0.0..=10.0, 3.0, 0.0, 0.0, false, false).step_by(10.0, 1), 10.0);
+
+    // RangeSlider: high=10 + Right must not snap back to 9; high=2 + Left must not snap up to 3.
+    rt.update(|_, tx| tx.focus("rclamped-high", true));
+    rt.frame(0.0);
+    press_key(&mut rt, Key::Right);
+    assert_eq!(rt.state.high, 10.0);
+    assert_eq!(rt.state.range_events, 0);
+    let rspec = RangeSliderSpec::new(2.0, 10.0, 0.0..=10.0, 3.0, 0.0, 16.0, 100.0);
+    assert_eq!(rspec.step_by(RangeHandle::High, 2.0, 10.0, 1), 10.0);
+    assert_eq!(rspec.step_by(RangeHandle::High, 2.0, 2.0, -1), 2.0);
+    assert_eq!(rspec.step_by(RangeHandle::Low, 2.0, 2.0, 1), 2.0);
 }

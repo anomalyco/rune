@@ -32,6 +32,12 @@ pub struct Anchor {
     /// [`El::anchored_backdrop`]: stays at the bounds origin `(0, 0)` at window scale while
     /// adopting its anchor's modal scope and stacking above it when mounted earlier in tree order.
     pub backdrop: bool,
+    /// Whether the overlay flips to the opposite side when overflowing (`true` by default).
+    pub flip: bool,
+    /// Whether `Start`/`End` alignment flips when overflowing (`true` by default).
+    pub flip_align: bool,
+    /// Whether the overlay shifts/clamps inside its bounds (`true` by default).
+    pub shift: bool,
 }
 
 impl Anchor {
@@ -112,6 +118,9 @@ impl El {
             unscaled: false,
             round: false,
             backdrop: false,
+            flip: true,
+            flip_align: true,
+            shift: true,
         });
         cold.above_boundary = None;
         self
@@ -154,6 +163,9 @@ impl El {
             unscaled: true,
             round: false,
             backdrop: false,
+            flip: true,
+            flip_align: true,
+            shift: true,
         });
         cold.above_boundary = None;
         self
@@ -205,6 +217,9 @@ impl El {
             unscaled: true,
             round: false,
             backdrop: true,
+            flip: true,
+            flip_align: true,
+            shift: true,
         });
         cold.above_boundary = None;
         self
@@ -214,6 +229,27 @@ impl El {
     pub fn anchored_unscaled(mut self) -> Self {
         if let Some(a) = self.cold.rare_get_mut_if_some().and_then(|r| r.above.as_mut()) {
             a.unscaled = true;
+        }
+        self
+    }
+    /// Whether this anchored overlay flips to the opposite side when it does not fit (default `true`).
+    pub fn anchored_flip(mut self, flip: bool) -> Self {
+        if let Some(a) = self.cold.rare_get_mut_if_some().and_then(|r| r.above.as_mut()) {
+            a.flip = flip;
+        }
+        self
+    }
+    /// Whether this anchored overlay flips `Start`/`End` alignment when it overflows (default `true`).
+    pub fn anchored_flip_align(mut self, flip_align: bool) -> Self {
+        if let Some(a) = self.cold.rare_get_mut_if_some().and_then(|r| r.above.as_mut()) {
+            a.flip_align = flip_align;
+        }
+        self
+    }
+    /// Whether this anchored overlay shifts/clamps inside its bounds (default `true`).
+    pub fn anchored_shift(mut self, shift: bool) -> Self {
+        if let Some(a) = self.cold.rare_get_mut_if_some().and_then(|r| r.above.as_mut()) {
+            a.shift = shift;
         }
         self
     }
@@ -303,6 +339,9 @@ pub fn anchor_rect_in(trigger: [f32; 4], size: (f32, f32), side: Side, align: Al
         unscaled: false,
         round: false,
         backdrop: false,
+        flip: true,
+        flip_align: true,
+        shift: true,
     };
     let (x, y, _, _) = anchor_position(&a, trigger, (w, h), bounds);
     let x1 = clamp_f32(f64::from(x) + f64::from(w));
@@ -343,24 +382,26 @@ pub fn anchor_rect_in(trigger: [f32; 4], size: (f32, f32), side: Side, align: Al
         Side::Right => (t2 + gap, along(t1, t3, h)),
     };
     // Flip the side when the other one fits (Floating UI's `flip`).
-    match a.side {
-        Side::Bottom if y + h > bottom_max && t1 - h - gap >= top_min => {
-            y = t1 - h - gap;
-            side = Side::Top;
+    if a.flip {
+        match a.side {
+            Side::Bottom if y + h > bottom_max && t1 - h - gap >= top_min => {
+                y = t1 - h - gap;
+                side = Side::Top;
+            }
+            Side::Top if y < top_min && t3 + gap + h <= bottom_max => {
+                y = t3 + gap;
+                side = Side::Bottom;
+            }
+            Side::Right if x + w > right_max && t0 - w - gap >= left_min => {
+                x = t0 - w - gap;
+                side = Side::Left;
+            }
+            Side::Left if x < left_min && t2 + gap + w <= right_max => {
+                x = t2 + gap;
+                side = Side::Right;
+            }
+            _ => {}
         }
-        Side::Top if y < top_min && t3 + gap + h <= bottom_max => {
-            y = t3 + gap;
-            side = Side::Bottom;
-        }
-        Side::Right if x + w > right_max && t0 - w - gap >= left_min => {
-            x = t0 - w - gap;
-            side = Side::Left;
-        }
-        Side::Left if x < left_min && t2 + gap + w <= right_max => {
-            x = t2 + gap;
-            side = Side::Right;
-        }
-        _ => {}
     }
     // Flip the alignment when it overflows and the other end fits, then shift along the side.
     let vertical = matches!(a.side, Side::Top | Side::Bottom);
@@ -369,22 +410,26 @@ pub fn anchor_rect_in(trigger: [f32; 4], size: (f32, f32), side: Side, align: Al
     } else {
         (&mut y, t1, t3, h, top_min, bottom_max)
     };
-    match a.align {
-        Align::End if *pos < b_lo && lo + len <= b_hi => {
-            *pos = lo;
-            align = Align::Start;
+    if a.flip_align {
+        match a.align {
+            Align::End if *pos < b_lo && lo + len <= b_hi => {
+                *pos = lo;
+                align = Align::Start;
+            }
+            Align::Start if *pos + len > b_hi && hi - len >= b_lo => {
+                *pos = hi - len;
+                align = Align::End;
+            }
+            _ => {}
         }
-        Align::Start if *pos + len > b_hi && hi - len >= b_lo => {
-            *pos = hi - len;
-            align = Align::End;
-        }
-        _ => {}
     }
-    let clamp_hi = (b_hi - len).max(b_lo);
-    *pos = if pos.is_finite() { pos.clamp(b_lo, clamp_hi) } else { b_lo };
-    // Along the main axis only keep the start edge inside; a long list may run off the far end
-    // (`El::anchored_fit` bounds it instead).
-    if vertical { y = y.max(top_min) } else { x = x.max(left_min) }
+    if a.shift {
+        let clamp_hi = (b_hi - len).max(b_lo);
+        *pos = if pos.is_finite() { pos.clamp(b_lo, clamp_hi) } else { b_lo };
+        // Along the main axis only keep the start edge inside; a long list may run off the far end
+        // (`El::anchored_fit` bounds it instead).
+        if vertical { y = y.max(top_min) } else { x = x.max(left_min) }
+    }
     if a.round {
         // `Math.round`: halves go up.
         return (clamp_f32((x + 0.5).floor()), clamp_f32((y + 0.5).floor()), side, align);
@@ -427,6 +472,9 @@ mod tests {
             unscaled: false,
             round,
             backdrop,
+            flip: true,
+            flip_align: true,
+            shift: true,
         }
     }
 

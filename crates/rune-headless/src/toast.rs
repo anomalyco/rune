@@ -483,9 +483,10 @@ impl Toast {
         self
     }
 
-    /// Accessible description (`aria-description`) on the toast.
+    /// Accessible description (`aria-description`) on the toast (blank values leave it unset so
+    /// [`Self::described_by`] can take effect).
     pub fn description(mut self, description: impl Into<String>) -> Self {
-        self.description = Some(description.into());
+        self.description = nonblank(description);
         self
     }
 

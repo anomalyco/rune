@@ -24,10 +24,11 @@ use super::{
         Side::Left | Side::Right => (t[0] - gap - (bounds[0] + margin), bounds[2] - margin - (t[2] + gap)),
     };
     let (own, other) = if matches!(a.side, Side::Top | Side::Left) { (before, after) } else { (after, before) };
-    if own.is_nan() || other.is_nan() || len <= own || len <= other {
+    if own.is_nan() || len <= own || (a.flip && (other.is_nan() || len <= other)) {
         return None;
     }
-    let bound = (own.max(other) - 0.5).floor().max(0.0);
+    let room = if a.flip { own.max(other) } else { own };
+    let bound = (room - 0.5).floor().max(0.0);
     (bound.is_finite() && len > bound).then_some(bound)
 }
 
