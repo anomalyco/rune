@@ -65,6 +65,8 @@ mod require;
 mod script;
 #[cfg(feature = "runtime")]
 mod scroll;
+#[cfg(feature = "runtime")]
+mod signal;
 mod sources;
 #[cfg(feature = "runtime")]
 mod task;

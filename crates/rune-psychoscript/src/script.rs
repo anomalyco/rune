@@ -190,7 +190,17 @@ impl Script {
     }
 
     /// Fires host signal `name` with `args`.
+    ///
+    /// Returns `false` without entering the VM or converting `args` when the script is not
+    /// running, `name` is unregistered, or `name` currently has no listeners.
     pub fn fire(&self, name: &str, args: impl IntoIterator<Item = Data>) -> bool {
+        if !self
+            .inner
+            .vm()
+            .is_some_and(|vm| vm.has_signal_listeners(name))
+        {
+            return false;
+        }
         let args: Vec<Data> = args.into_iter().collect();
         let fired = self
             .inner

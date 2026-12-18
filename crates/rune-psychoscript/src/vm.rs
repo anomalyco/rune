@@ -14,6 +14,7 @@ use crate::bridge::{FnHandle, HostCtx, Session, Val, ValHandle};
 use crate::error::{JsError, JsResult};
 use crate::handle::JsObj;
 use crate::require::ModuleLoader;
+use crate::signal::{HostSignal, create_host_signal, signals_retained_bytes};
 use crate::sources::Compiled;
 use crate::task::{self, Sched};
 use crate::ui::host::HostNode;
@@ -150,7 +151,7 @@ pub(crate) struct Vm {
     pub(crate) templates: Rc<RefCell<crate::ui::Templates>>,
     pub(crate) colors: Rc<RefCell<crate::ui::ColorCache>>,
     pub(crate) env_cache: RefCell<Option<Rc<crate::ui::Env>>>,
-    signals: Rc<RefCell<FxHashMap<String, FnHandle>>>,
+    signals: Rc<RefCell<FxHashMap<String, HostSignal>>>,
     pub(crate) run_task: FnHandle,
     dispose_abort: FnHandle,
     disposed: Cell<bool>,
@@ -166,7 +167,7 @@ impl Drop for Vm {
 pub struct Host<'a> {
     ctx: HostCtx<'a>,
     modules: &'a Rc<RefCell<FxHashMap<String, ValHandle>>>,
-    signals: &'a Rc<RefCell<FxHashMap<String, FnHandle>>>,
+    signals: &'a Rc<RefCell<FxHashMap<String, HostSignal>>>,
     prelude_signal: FnHandle,
     prelude_script_signal: FnHandle,
     dispose_signal: ValHandle,
@@ -206,25 +207,9 @@ impl<'a> Host<'a> {
 
     /// Creates a host `Signal` (`Connect`, `Once`, `Wait`) fired via [`Script::fire`](crate::Script::fire).
     pub fn signal(&mut self, name: &str) -> JsResult<Val> {
-        let f = self.ctx.get_fn(self.prelude_signal);
-        let pair = self
-            .ctx
-            .call_fn_val(f, Val::UNDEFINED, &[])
-            .map_err(|e| JsError::runtime(self.ctx.format_val(e)))?;
-        let sig = self
-            .ctx
-            .obj_get_str(pair, "signal")
-            .ok_or_else(|| JsError::runtime("prelude signal missing"))?;
-        let fire_val = self
-            .ctx
-            .obj_get_str(pair, "fire")
-            .ok_or_else(|| JsError::runtime("prelude signal fire missing"))?;
-        let fire = self
-            .ctx
-            .pin_fn(fire_val)
-            .ok_or_else(|| JsError::runtime("prelude signal fire not callable"))?;
-        if let Some(old) = self.signals.borrow_mut().insert(name.to_owned(), fire) {
-            self.ctx.unpin_fn(old);
+        let (sig, entry) = create_host_signal(&mut self.ctx, self.prelude_signal)?;
+        if let Some(old) = self.signals.borrow_mut().insert(name.to_owned(), entry) {
+            self.ctx.unpin_fn(old.fire());
         }
         Ok(sig)
     }
@@ -276,7 +261,7 @@ pub(crate) struct Base {
     id: u64,
     view: Option<ValHandle>,
     modules: Rc<RefCell<FxHashMap<String, ValHandle>>>,
-    signals: Rc<RefCell<FxHashMap<String, FnHandle>>>,
+    signals: Rc<RefCell<FxHashMap<String, HostSignal>>>,
     run_task: FnHandle,
     dispose_abort: FnHandle,
 }
@@ -290,7 +275,7 @@ impl Base {
         session.set_user_data(Sched::new(setup.shared, 0.0));
 
         let modules: Rc<RefCell<FxHashMap<String, ValHandle>>> = Rc::default();
-        let signals: Rc<RefCell<FxHashMap<String, FnHandle>>> = Rc::default();
+        let signals: Rc<RefCell<FxHashMap<String, HostSignal>>> = Rc::default();
 
         let ui_enabled = setup.ui;
         let nodes = setup.nodes;
@@ -500,19 +485,7 @@ impl Base {
                     .saturating_add(m.keys().map(String::capacity).sum::<usize>());
             }
         }
-        if seen_shared.insert(Rc::as_ptr(&self.signals) as usize) {
-            bytes = bytes.saturating_add(
-                RC_HEADER + std::mem::size_of::<RefCell<FxHashMap<String, FnHandle>>>(),
-            );
-            if let Ok(s) = self.signals.try_borrow() {
-                bytes = bytes
-                    .saturating_add(
-                        s.capacity()
-                            .saturating_mul(std::mem::size_of::<(String, FnHandle)>() + 1),
-                    )
-                    .saturating_add(s.keys().map(String::capacity).sum::<usize>());
-            }
-        }
+        bytes = bytes.saturating_add(signals_retained_bytes(&self.signals, seen_shared));
         bytes
     }
 }
@@ -696,21 +669,7 @@ impl Vm {
         &self,
         seen_shared: &mut std::collections::HashSet<usize>,
     ) -> usize {
-        const RC_HEADER: usize = 2 * std::mem::size_of::<usize>();
-        if !seen_shared.insert(Rc::as_ptr(&self.signals) as usize) {
-            return 0;
-        }
-        let mut bytes = RC_HEADER + std::mem::size_of::<RefCell<FxHashMap<String, FnHandle>>>();
-        if let Ok(signals) = self.signals.try_borrow() {
-            bytes = bytes
-                .saturating_add(
-                    signals
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<(String, FnHandle)>() + 1),
-                )
-                .saturating_add(signals.keys().map(String::capacity).sum::<usize>());
-        }
-        bytes
+        signals_retained_bytes(&self.signals, seen_shared)
     }
 
     pub(crate) fn module_obj(&self) -> Option<JsObj> {
@@ -725,33 +684,51 @@ impl Vm {
             .flatten()
     }
 
-    /// Fires host signal `name` with `args`.
+    /// Whether host signal `name` currently has any registered listener or pending waiter.
+    pub(crate) fn has_signal_listeners(&self, name: &str) -> bool {
+        self.signals
+            .borrow()
+            .get(name)
+            .is_some_and(HostSignal::has_listeners)
+    }
+
+    /// Fires host signal `name` with `args`, returning `Ok(false)` without converting `args` or
+    /// entering the VM when `name` is unregistered or has no listeners.
     pub(crate) fn fire(
         &self,
         session: &mut Session,
         name: &str,
         args: &[Data],
     ) -> Result<bool, ScriptError> {
-        let Some(fire_fn) = self.signals.borrow().get(name).copied() else {
+        let Some(signal) = self.signals.borrow().get(name).cloned() else {
             return Ok(false);
         };
-        session
-            .with_ctx(|ctx| -> Result<(), ScriptError> {
-                let f = ctx.get_fn(fire_fn);
-                let res = if args.len() <= 8 {
-                    let mut js_args = [Val::UNDEFINED; 8];
-                    for (dst, a) in js_args[..args.len()].iter_mut().zip(args) {
-                        *dst = a.to_val(ctx);
-                    }
-                    ctx.call_fn_val(f, Val::UNDEFINED, &js_args[..args.len()])
-                } else {
-                    let js_args: Vec<Val> = args.iter().map(|a| a.to_val(ctx)).collect();
-                    ctx.call_fn_val(f, Val::UNDEFINED, &js_args)
-                };
-                res.map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))?;
-                Ok(())
-            })
-            .map_err(ScriptError::from)??;
+        if !signal.has_listeners() {
+            return Ok(false);
+        }
+        let (prev_once, prev_waiting) = signal.begin_fire();
+        let res = match session.with_ctx(|ctx| -> Result<(), ScriptError> {
+            let f = ctx.get_fn(signal.fire());
+            let res = if args.len() <= 8 {
+                let mut js_args = [Val::UNDEFINED; 8];
+                for (dst, a) in js_args[..args.len()].iter_mut().zip(args) {
+                    *dst = a.to_val(ctx);
+                }
+                ctx.call_fn_val(f, Val::UNDEFINED, &js_args[..args.len()])
+            } else {
+                let js_args: Vec<Val> = args.iter().map(|a| a.to_val(ctx)).collect();
+                ctx.call_fn_val(f, Val::UNDEFINED, &js_args)
+            };
+            res.map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))?;
+            Ok(())
+        }) {
+            Ok(inner) => inner,
+            Err(err) => Err(ScriptError::from(err)),
+        };
+        if res.is_err() {
+            signal.restore_oneshots(prev_once, prev_waiting);
+        }
+        res?;
         Ok(true)
     }
 
