@@ -655,26 +655,21 @@ impl DescriptorHeaps {
             return Ok(self.general.at(0, 0));
         }
         let dst = self.general.allocate(count)?;
-        let mut stage = self.stage.lock().unwrap_or_else(|e| e.into_inner());
-        stage.clear();
-        for &h in src_handles {
-            stage.push(h);
-        }
-        let ones = vec![1u32; src_handles.len()];
         // SAFETY: caller guarantees every handle in `src_handles` is a live CPU-only CBV/SRV/UAV
-        // descriptor; `dst` is an exclusively allocated contiguous slice in `self.general`.
+        // descriptor; `src_handles` is contiguous for `count` single-descriptor ranges (`src_sizes`
+        // is `None` / `NULL`, meaning 1 descriptor per source range per D3D12), and `dst` is an
+        // exclusively allocated contiguous slice of `count` descriptors in `self.general`.
         unsafe {
             device.CopyDescriptors(
                 1,
                 &dst.cpu,
                 Some(&count),
                 count,
-                stage.as_slice().as_ptr(),
-                Some(ones.as_ptr()),
+                src_handles.as_ptr(),
+                None,
                 D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
             );
         }
-        stage.clear();
         Ok(dst)
     }
 
