@@ -1,9 +1,13 @@
-//! Headless interactive [`NodeGraph`] pane builder wiring unbounded pan/zoom, marquee selection,
-//! edge hover/click picking, live vector layers, and keyboard shortcuts.
+//! Non-generic [`ErasedNodeGraph`] pane builder wiring unbounded pan/zoom, marquee selection,
+//! edge hover/click picking, live vector layers, and keyboard shortcuts; the generic
+//! [`NodeGraph<S>`] façade lives in `facade`.
 
 use std::rc::Rc;
 
-use rune::{Cursor, Drag, El, Phase, Tx, canvas_live, el};
+use rune::{
+    BoolHandler, Cursor, DragHandler, El, KeyHandler, MagnifyHandler, Phase, PointerHandler,
+    StateAccess, StateRef, Tx, WheelHandler, canvas_live, el,
+};
 
 use super::edges::{
     EDGE_LABEL_MIN_SCALE, EdgeLabelCtx, default_headless_edge_label, push_edge_overlays,
@@ -20,49 +24,34 @@ use super::types::{
     ConnectionRequest, DEFAULT_NUDGE_STEP, GraphEdge, GraphEdgeId, GraphNode, GraphNodeId,
     GridStyle, NodeGraphChange, NodeRenderCtx, PortSpec,
 };
+use crate::Lens;
 use crate::zoom_pan::{DEFAULT_MAX_SCALE, DEFAULT_MIN_SCALE, WheelMode};
 
-pub(super) type StateLens<S> = Rc<dyn for<'a> Fn(&'a mut S) -> &'a mut NodeGraphState>;
-pub(super) type ChangeCallback<S> = Rc<dyn Fn(&mut S, NodeGraphChange, &mut Tx)>;
-pub(super) type ValidatorFn<S> = Rc<dyn Fn(&S, &ConnectionRequest) -> bool>;
-pub(super) type ReparentValidatorFn<S> =
-    Rc<dyn Fn(&S, &GraphNodeId, Option<&GraphNodeId>) -> bool>;
-pub(super) type EdgeLabelPressCallback<S> = Rc<dyn Fn(&mut S, GraphEdgeId, &mut Tx)>;
-pub(super) type NodeActivateCallback<S> = Rc<dyn Fn(&mut S, GraphNodeId, &mut Tx)>;
+mod facade;
+
+pub use facade::{HeadlessNodeGraph, NodeGraph};
+
+/// Type-erased change-event callback for [`ErasedNodeGraph`].
+pub type NodeGraphChangeHandler = Rc<dyn Fn(StateAccess<'_>, NodeGraphChange, &mut Tx)>;
+/// Type-erased connection validation predicate for [`ErasedNodeGraph`].
+pub type NodeGraphConnectionValidator = Rc<dyn Fn(StateRef<'_>, &ConnectionRequest) -> bool>;
+/// Type-erased reparent validation predicate for [`ErasedNodeGraph`].
+pub type NodeGraphReparentValidator =
+    Rc<dyn Fn(StateRef<'_>, &GraphNodeId, Option<&GraphNodeId>) -> bool>;
+/// Type-erased midpoint edge-label press callback for [`ErasedNodeGraph`].
+pub type NodeGraphEdgeLabelPressHandler = Rc<dyn Fn(StateAccess<'_>, GraphEdgeId, &mut Tx)>;
+/// Type-erased node activation callback for [`ErasedNodeGraph`].
+pub type NodeGraphNodeActivateHandler = Rc<dyn Fn(StateAccess<'_>, GraphNodeId, &mut Tx)>;
 type NodeViewFn = Box<dyn Fn(&GraphNode, NodeRenderCtx) -> El>;
 type EdgeLabelViewFn = Box<dyn Fn(&GraphEdge, EdgeLabelCtx) -> El>;
 pub(super) type PortStyleFn = Rc<dyn Fn(&GraphNode, &PortSpec) -> PortStyle>;
 type PortViewFn = Box<dyn Fn(&PortSpec, PortRenderCtx) -> El>;
 
-/// Alias for the design-system-agnostic headless [`NodeGraph`] builder, convenient when importing
-/// alongside a themed wrapper such as `rune_kit_core::NodeGraph`.
-pub type HeadlessNodeGraph<S> = NodeGraph<S>;
-
-/// Design-system-agnostic, interactive infinite-canvas node graph editor backed by
-/// [`NodeGraphState`].
-///
-/// Reuses [`ZoomPan`](crate::ZoomPan) in unbounded mode for live panning, cursor-anchored wheel /
-/// pinch zooming, and fit-to-graph; paints repeating dot/line grids, cubic Bézier / straight /
-/// orthogonal edges, live draft connection wires, and marquee selection boxes via
-/// [`LiveShape`](rune::LiveShape) layers driven by [`NodeGraphLook`]; supports multi-node dragging
-/// with `Begin` / `Update` / `Commit` / `Cancel` change phases, typed port wiring with validation
-/// and cycle detection, arbitrary custom node elements, viewport culling, and keyboard
-/// accessibility.
-///
-/// ```
-/// # use rune_headless::node_graph::{GraphNode, NodeGraph, NodeGraphState, PortSpec};
-/// # struct App { graph: NodeGraphState }
-/// # let mut graph = NodeGraphState::new();
-/// # graph.add_node(GraphNode::new("a", "Input", [40.0, 80.0]).port(PortSpec::output("out", "Out")));
-/// # let app = App { graph };
-/// # let _el =
-/// NodeGraph::new(|s: &mut App| &mut s.graph)
-///     .label("Workflow editor")
-///     .build(&app.graph, [800.0, 500.0])
-/// # ;
-/// ```
-pub struct NodeGraph<S> {
-    lens: StateLens<S>,
+/// Non-generic, type-erased companion to [`NodeGraph<S>`] driven by [`Lens<NodeGraphState>`],
+/// [`StateRef`], and [`StateAccess`], allowing component libraries to assemble interactive node
+/// graphs without threading `<S: 'static>` through public signatures.
+pub struct ErasedNodeGraph {
+    lens: Lens<NodeGraphState>,
     key: String,
     label: Option<String>,
     grid: GridStyle,
@@ -83,57 +72,62 @@ pub struct NodeGraph<S> {
     edge_label_view: Option<EdgeLabelViewFn>,
     port_style_for: Option<PortStyleFn>,
     port_view: Option<PortViewFn>,
-    validator: Option<ValidatorFn<S>>,
-    reparent_validator: Option<ReparentValidatorFn<S>>,
-    on_change: Option<ChangeCallback<S>>,
-    on_edge_label_press: Option<EdgeLabelPressCallback<S>>,
-    on_node_activate: Option<NodeActivateCallback<S>>,
+    validator: Option<NodeGraphConnectionValidator>,
+    reparent_validator: Option<NodeGraphReparentValidator>,
+    on_change: Option<NodeGraphChangeHandler>,
+    on_edge_label_press: Option<NodeGraphEdgeLabelPressHandler>,
+    on_node_activate: Option<NodeGraphNodeActivateHandler>,
 }
 
-pub(super) struct SharedCtx<S: 'static> {
+pub(super) struct SharedCtx {
     pub graph_key: String,
-    pub lens: StateLens<S>,
+    pub lens: Lens<NodeGraphState>,
     pub wheel_mode: Option<WheelMode>,
-    pub validator: Option<ValidatorFn<S>>,
-    pub reparent_validator: Option<ReparentValidatorFn<S>>,
-    pub on_change: Option<ChangeCallback<S>>,
-    pub on_node_activate: Option<NodeActivateCallback<S>>,
+    pub validator: Option<NodeGraphConnectionValidator>,
+    pub reparent_validator: Option<NodeGraphReparentValidator>,
+    pub on_change: Option<NodeGraphChangeHandler>,
+    pub on_node_activate: Option<NodeGraphNodeActivateHandler>,
     pub read_only: bool,
     pub follow_focus: bool,
     pub arrow_keys: ArrowKeys,
     pub nudge_step: f32,
 }
 
-impl<S: 'static> SharedCtx<S> {
-    pub(super) fn validate_extra(&self, state: &S, req: &ConnectionRequest) -> bool {
+impl SharedCtx {
+    pub(super) fn validate_extra(&self, state: StateRef<'_>, req: &ConnectionRequest) -> bool {
         self.validator.as_ref().is_none_or(|f| f(state, req))
     }
 
     pub(super) fn validate_reparent(
         &self,
-        state: &S,
+        state: StateRef<'_>,
         node: &GraphNodeId,
         candidate_parent: Option<&GraphNodeId>,
     ) -> bool {
-        self.reparent_validator.as_ref().is_none_or(|f| f(state, node, candidate_parent))
+        self.reparent_validator
+            .as_ref()
+            .is_none_or(|f| f(state, node, candidate_parent))
     }
 
-    pub(super) fn emit(&self, state: &mut S, changes: Vec<NodeGraphChange>, tx: &mut Tx) {
+    pub(super) fn emit(
+        &self,
+        state: &mut StateAccess<'_>,
+        changes: Vec<NodeGraphChange>,
+        tx: &mut Tx,
+    ) {
         if let Some(cb) = &self.on_change {
             for change in changes {
-                cb(state, change, tx);
+                cb(state.reborrow(), change, tx);
             }
         }
     }
 }
 
-impl<S: 'static> NodeGraph<S> {
-    /// Creates a headless node graph bound to the app's [`NodeGraphState`] through `lens`.
-    pub fn new(
-        lens: impl for<'a> Fn(&'a mut S) -> &'a mut NodeGraphState + 'static,
-    ) -> Self {
+impl ErasedNodeGraph {
+    /// Creates a type-erased headless node graph routing mutations through `lens`.
+    pub fn new(lens: Lens<NodeGraphState>) -> Self {
         Self {
-            lens: Rc::new(lens),
+            lens,
             key: "node-graph".into(),
             label: None,
             grid: GridStyle::default(),
@@ -321,34 +315,25 @@ impl<S: 'static> NodeGraph<S> {
         self
     }
 
-    /// Supplies an additional application-level connection validation predicate evaluated after
-    /// built-in port direction, data type, duplicate, capacity, and cycle checks pass.
-    pub fn connection_validator(
-        mut self,
-        f: impl Fn(&S, &ConnectionRequest) -> bool + 'static,
-    ) -> Self {
-        self.validator = Some(Rc::new(f));
+    /// Installs a pre-erased connection validation predicate evaluated after built-in port
+    /// direction, data type, duplicate, capacity, and cycle checks pass.
+    pub fn connection_validator_handler(mut self, f: NodeGraphConnectionValidator) -> Self {
+        self.validator = Some(f);
         self
     }
 
-    /// Supplies a predicate deciding whether `node` may be reparented into `candidate_parent`
-    /// (`Some(group_id)` or `None` for root). Drives both the live drop-target highlight during
-    /// drag and eager reparenting + [`NodeGraphChange::Reparent`] on drop.
-    pub fn reparent_validator(
-        mut self,
-        f: impl Fn(&S, &GraphNodeId, Option<&GraphNodeId>) -> bool + 'static,
-    ) -> Self {
-        self.reparent_validator = Some(Rc::new(f));
+    /// Installs a pre-erased predicate deciding whether `node` may be reparented into
+    /// `candidate_parent` (`Some(group_id)` or `None` for root). Drives both the live drop-target
+    /// highlight during drag and eager reparenting + [`NodeGraphChange::Reparent`] on drop.
+    pub fn reparent_validator_handler(mut self, f: NodeGraphReparentValidator) -> Self {
+        self.reparent_validator = Some(f);
         self
     }
 
-    /// Registers a typed change-event callback for drags (`Begin`/`Update`/`Commit`/`Cancel`),
+    /// Installs a pre-erased change-event handler for drags (`Begin`/`Update`/`Commit`/`Cancel`),
     /// reparenting, connections, deletions, and selection changes.
-    pub fn on_change(
-        mut self,
-        f: impl Fn(&mut S, NodeGraphChange, &mut Tx) + 'static,
-    ) -> Self {
-        self.on_change = Some(Rc::new(f));
+    pub fn on_change_handler(mut self, f: NodeGraphChangeHandler) -> Self {
+        self.on_change = Some(f);
         self
     }
 
@@ -375,24 +360,18 @@ impl<S: 'static> NodeGraph<S> {
         self
     }
 
-    /// Registers an activation callback fired when pressing `Enter` on a focused node or
+    /// Installs a pre-erased activation handler fired when pressing `Enter` on a focused node or
     /// double-clicking a node body (without dragging, and never on ports or edge labels).
-    pub fn on_node_activate(
-        mut self,
-        f: impl Fn(&mut S, GraphNodeId, &mut Tx) + 'static,
-    ) -> Self {
-        self.on_node_activate = Some(Rc::new(f));
+    pub fn on_node_activate_handler(mut self, f: NodeGraphNodeActivateHandler) -> Self {
+        self.on_node_activate = Some(f);
         self
     }
 
-    /// Registers a press handler on midpoint edge label pills, making each label pill a focusable
-    /// `role("button")` control activatable by click or `Enter`/`Space`. When unset, edge labels
-    /// remain display-only and `a11y_hidden` unless [`Self::focusable_edges`] is enabled.
-    pub fn on_edge_label_press(
-        mut self,
-        f: impl Fn(&mut S, GraphEdgeId, &mut Tx) + 'static,
-    ) -> Self {
-        self.on_edge_label_press = Some(Rc::new(f));
+    /// Installs a pre-erased press handler on midpoint edge label pills, making each label pill a
+    /// focusable `role("button")` control activatable by click or `Enter`/`Space`. When unset,
+    /// edge labels remain display-only and `a11y_hidden` unless [`Self::focusable_edges`] is enabled.
+    pub fn on_edge_label_press_handler(mut self, f: NodeGraphEdgeLabelPressHandler) -> Self {
+        self.on_edge_label_press = Some(f);
         self
     }
 
@@ -651,50 +630,62 @@ impl<S: 'static> NodeGraph<S> {
             .clip_soft(0.0)
             .focusable(true)
             .cursor(cursor)
-            .on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
-                let graph = (bg_drag.lens)(s);
-                let mods = d.press_mods();
-                let event = match d.phase {
-                    Phase::Down => {
-                        tx.focus(bg_drag.graph_key.clone(), false);
-                        let world = graph.screen_to_world([d.start_x, d.start_y]);
-                        NodeGraphEvent::BgDown {
-                            view: graph.camera().view(),
-                            world,
-                            marquee: mods.shift,
-                            additive: mods.cmd || mods.ctrl,
+            .on_drag_handler(DragHandler::from_erased(move |mut s, d, tx| {
+                let changes = {
+                    let graph = (bg_drag.lens)(s.reborrow());
+                    let mods = d.press_mods();
+                    let event = match d.phase {
+                        Phase::Down => {
+                            tx.focus(bg_drag.graph_key.clone(), false);
+                            let world = graph.screen_to_world([d.start_x, d.start_y]);
+                            NodeGraphEvent::BgDown {
+                                view: graph.camera().view(),
+                                world,
+                                marquee: mods.shift,
+                                additive: mods.cmd || mods.ctrl,
+                            }
                         }
-                    }
-                    Phase::Move => {
-                        let world = graph.screen_to_world([d.start_x + d.dx, d.start_y + d.dy]);
-                        NodeGraphEvent::BgMove { travel: [d.dx, d.dy], world }
-                    }
-                    Phase::Up if d.cancelled() => NodeGraphEvent::BgCancel,
-                    Phase::Up => NodeGraphEvent::BgUp { clicks: d.clicks },
+                        Phase::Move => {
+                            let world =
+                                graph.screen_to_world([d.start_x + d.dx, d.start_y + d.dy]);
+                            NodeGraphEvent::BgMove {
+                                travel: [d.dx, d.dy],
+                                world,
+                            }
+                        }
+                        Phase::Up if d.cancelled() => NodeGraphEvent::BgCancel,
+                        Phase::Up => NodeGraphEvent::BgUp { clicks: d.clicks },
+                    };
+                    graph.step_interaction(event, tx, true, |_| true)
                 };
-                let changes = graph.step_interaction(event, tx, true, |_| true);
-                bg_drag.emit(s, changes, tx);
-            })
-            .on_wheel(move |s: &mut S, ev, tx| {
+                bg_drag.emit(&mut s, changes, tx);
+            }))
+            .on_wheel_handler(WheelHandler::from_erased(move |s, ev, tx| {
                 let graph = (bg_wheel.lens)(s);
-                let mode = bg_wheel.wheel_mode.unwrap_or_else(|| graph.camera().wheel_mode());
+                let mode = bg_wheel
+                    .wheel_mode
+                    .unwrap_or_else(|| graph.camera().wheel_mode());
                 let handled = graph.camera_mut().handle_wheel_with_mode(ev, mode, tx);
                 if handled {
                     graph.sync_live_shapes();
                 }
                 handled
-            })
-            .on_magnify(move |s: &mut S, ev, tx| {
+            }))
+            .on_magnify_handler(MagnifyHandler::from_erased(move |s, ev, tx| {
                 let graph = (bg_magnify.lens)(s);
-                let mode = bg_magnify.wheel_mode.unwrap_or_else(|| graph.camera().wheel_mode());
+                let mode = bg_magnify
+                    .wheel_mode
+                    .unwrap_or_else(|| graph.camera().wheel_mode());
                 let handled = graph.camera_mut().handle_magnify_with_mode(ev, mode, tx);
                 if handled {
                     graph.sync_live_shapes();
                 }
                 handled
-            })
-            .on_key(move |s: &mut S, ev, tx| bg_key.handle_key(s, KeyTarget::Canvas, ev, tx))
-            .on_pointer_move_local(move |s: &mut S, ev, tx| {
+            }))
+            .on_key_handler(KeyHandler::from_erased(move |mut s, ev, tx| {
+                bg_key.handle_key(&mut s, KeyTarget::Canvas, ev, tx)
+            }))
+            .on_pointer_move_local_handler(PointerHandler::from_erased(move |s, ev, tx| {
                 if ev.pressing {
                     return;
                 }
@@ -704,15 +695,15 @@ impl<S: 'static> NodeGraph<S> {
                 {
                     tx.live_only();
                 }
-            })
-            .on_hover_change(move |s: &mut S, hovered, tx| {
+            }))
+            .on_hover_change_handler(BoolHandler::from_erased(move |s, hovered, tx| {
                 if !hovered {
                     let graph = (bg_hover.lens)(s);
                     if graph.clear_hover() {
                         tx.live_only();
                     }
                 }
-            })
+            }))
             .child(grid_layer)
             .child(edges_layer)
             .child(world_layer)

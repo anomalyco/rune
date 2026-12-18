@@ -3,7 +3,10 @@
 use std::borrow::Cow;
 use std::rc::Rc;
 
-use rune::{Cursor, Drag, El, Key, LineCap, LiveRegion, Path, Phase, Shape, Tx, canvas, el, text};
+use rune::{
+    BoolHandler, Cursor, Drag, DragHandler, El, Key, KeyHandler, LineCap, LiveRegion, Path, Phase,
+    Shape, StateAccess, Tx, canvas, el, text,
+};
 
 use super::geometry::port_local_anchor_for_size;
 use super::look::{NodeGraphLook, PortRenderCtx, PortShape, PortStyle};
@@ -179,7 +182,7 @@ pub(super) fn default_headless_node_view(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn build_node_el<S: 'static>(
+pub(super) fn build_node_el(
     state: &NodeGraphState,
     node: &GraphNode,
     is_group: bool,
@@ -196,7 +199,7 @@ pub(super) fn build_node_el<S: 'static>(
     default_port_shape: PortShape,
     port_style_for: Option<&dyn Fn(&GraphNode, &PortSpec) -> PortStyle>,
     port_renderer: &dyn Fn(&PortSpec, PortRenderCtx) -> El,
-    shared: &Rc<SharedCtx<S>>,
+    shared: &Rc<SharedCtx>,
     look: NodeGraphLook,
 ) -> El {
     let [w, h] = eff_size;
@@ -283,7 +286,7 @@ pub(super) fn build_node_el<S: 'static>(
         .focusable(true)
         .focus_selected(selected)
         .cursor(cursor)
-        .on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
+        .on_drag_handler(DragHandler::from_erased(move |mut s, d, tx| {
             let mods = d.press_mods();
             let additive = mods.shift || mods.cmd || mods.ctrl;
             let allow_live = drag_ctx.on_change.is_none();
@@ -291,7 +294,7 @@ pub(super) fn build_node_el<S: 'static>(
             let mut should_activate = false;
             match d.phase {
                 Phase::Down => {
-                    let graph = (drag_ctx.lens)(s);
+                    let graph = (drag_ctx.lens)(s.reborrow());
                     tx.focus(node_el_key(&drag_ctx.graph_key, &drag_id), false);
                     let already_selected = graph.is_node_selected(&drag_id);
                     if (additive || !already_selected) && graph.select_node(&drag_id, additive) {
@@ -312,7 +315,7 @@ pub(super) fn build_node_el<S: 'static>(
                 Phase::Move => {
                     if !drag_ctx.read_only {
                         let (snapped, pointer_world, excluded_ids) = {
-                            let graph = (drag_ctx.lens)(s);
+                            let graph = (drag_ctx.lens)(s.reborrow());
                             let sc = graph.scale().max(f32::EPSILON);
                             let raw = [d.dx / sc, d.dy / sc];
                             let anchor_origin =
@@ -332,7 +335,7 @@ pub(super) fn build_node_el<S: 'static>(
                             (snapped, pointer_world, excluded_ids)
                         };
                         {
-                            let graph = (drag_ctx.lens)(s);
+                            let graph = (drag_ctx.lens)(s.reborrow());
                             changes.extend(graph.step_interaction(
                                 NodeGraphEvent::NodeMove {
                                     travel_px: [d.dx, d.dy],
@@ -344,7 +347,7 @@ pub(super) fn build_node_el<S: 'static>(
                             ));
                         }
                         let candidate = {
-                            let graph = (drag_ctx.lens)(s);
+                            let graph = (drag_ctx.lens)(s.reborrow());
                             if graph.phase().is_dragging_nodes() {
                                 graph.hit_test_group(pointer_world, &excluded_ids)
                             } else {
@@ -354,9 +357,9 @@ pub(super) fn build_node_el<S: 'static>(
                         let drop_target = candidate.filter(|group_id| {
                             excluded_ids
                                 .iter()
-                                .any(|nid| drag_ctx.validate_reparent(s, nid, Some(group_id)))
+                                .any(|nid| drag_ctx.validate_reparent(s.as_state_ref(), nid, Some(group_id)))
                         });
-                        let graph = (drag_ctx.lens)(s);
+                        let graph = (drag_ctx.lens)(s.reborrow());
                         if graph.phase().is_dragging_nodes() {
                             changes.extend(graph.step_interaction(
                                 NodeGraphEvent::SetDropTarget(drop_target),
@@ -368,7 +371,7 @@ pub(super) fn build_node_el<S: 'static>(
                     }
                 }
                 Phase::Up if d.cancelled() => {
-                    let graph = (drag_ctx.lens)(s);
+                    let graph = (drag_ctx.lens)(s.reborrow());
                     changes.extend(graph.step_interaction(
                         NodeGraphEvent::NodeCancel,
                         tx,
@@ -378,7 +381,7 @@ pub(super) fn build_node_el<S: 'static>(
                 }
                 Phase::Up => {
                     let drop_info = {
-                        let graph = (drag_ctx.lens)(s);
+                        let graph = (drag_ctx.lens)(s.reborrow());
                         if let NodeGraphPhase::DraggingNodes { origins, moved: true, .. } =
                             graph.phase()
                         {
@@ -407,14 +410,14 @@ pub(super) fn build_node_el<S: 'static>(
                     if let Some((candidate, changing)) = drop_info {
                         let accepted: Vec<GraphNodeId> = changing
                             .into_iter()
-                            .filter(|nid| drag_ctx.validate_reparent(s, nid, candidate.as_ref()))
+                            .filter(|nid| drag_ctx.validate_reparent(s.as_state_ref(), nid, candidate.as_ref()))
                             .collect();
-                        let graph = (drag_ctx.lens)(s);
+                        let graph = (drag_ctx.lens)(s.reborrow());
                         changes.extend(
                             graph.commit_node_drag_with_reparent(&accepted, candidate, tx),
                         );
                     } else {
-                        let graph = (drag_ctx.lens)(s);
+                        let graph = (drag_ctx.lens)(s.reborrow());
                         changes.extend(graph.step_interaction(
                             NodeGraphEvent::NodeUp,
                             tx,
@@ -427,22 +430,26 @@ pub(super) fn build_node_el<S: 'static>(
                     should_activate = !moved && plain_mods && d.clicks == 2;
                 }
             }
-            drag_ctx.emit(s, changes, tx);
+            drag_ctx.emit(&mut s, changes, tx);
             if should_activate && let Some(cb) = &drag_ctx.on_node_activate {
                 cb(s, drag_id.clone(), tx);
             }
-        })
-        .on_key(move |s: &mut S, ev, tx| key_ctx.handle_key(s, KeyTarget::Node(&key_id), ev, tx))
+        }))
+        .on_key_handler(KeyHandler::from_erased(move |mut s, ev, tx| {
+            key_ctx.handle_key(&mut s, KeyTarget::Node(&key_id), ev, tx)
+        }))
         .children(children);
 
     if shared.follow_focus {
         let focus_ctx = shared.clone();
         let focus_id = node_id;
-        wrapper = wrapper.on_focus_change(move |s: &mut S, focused: bool, tx: &mut Tx| {
-            if focused && tx.focus_visible() {
-                (focus_ctx.lens)(s).reveal_node(&focus_id, tx);
-            }
-        });
+        wrapper = wrapper.on_focus_change_handler(BoolHandler::from_erased(
+            move |s, focused, tx| {
+                if focused && tx.focus_visible() {
+                    (focus_ctx.lens)(s).reveal_node(&focus_id, tx);
+                }
+            },
+        ));
     }
     if dragging {
         wrapper = wrapper.live_offset(state.drag_live_offset());
@@ -451,7 +458,7 @@ pub(super) fn build_node_el<S: 'static>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_port_el<S: 'static>(
+fn build_port_el(
     state: &NodeGraphState,
     node: &GraphNode,
     port: &PortSpec,
@@ -461,7 +468,7 @@ fn build_port_el<S: 'static>(
     default_port_shape: PortShape,
     port_style_for: Option<&dyn Fn(&GraphNode, &PortSpec) -> PortStyle>,
     port_renderer: &dyn Fn(&PortSpec, PortRenderCtx) -> El,
-    shared: &Rc<SharedCtx<S>>,
+    shared: &Rc<SharedCtx>,
     look: NodeGraphLook,
 ) -> El {
     let endpoint = PortEndpoint { node: node.id.clone(), port: port.id.clone() };
@@ -519,31 +526,31 @@ fn build_port_el<S: 'static>(
         .radius(hit_size * 0.5)
         .focusable(true)
         .cursor(if shared.read_only { Cursor::Default } else { Cursor::Crosshair })
-        .on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
-            handle_port_drag(&drag_ctx, &drag_ep, hit_size, s, d, tx);
-        })
-        .on_key(move |s: &mut S, ev, tx| {
+        .on_drag_handler(DragHandler::from_erased(move |mut s, d, tx| {
+            handle_port_drag(&drag_ctx, &drag_ep, hit_size, &mut s, d, tx);
+        }))
+        .on_key_handler(KeyHandler::from_erased(move |mut s, ev, tx| {
             let no_mods = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt;
             let activate = no_mods
                 && (matches!(ev.key, Key::Enter) || matches!(&ev.key, Key::Text(t) if t == " "));
             if activate {
                 if !key_ctx.read_only {
-                    handle_port_keyboard_connect(&key_ctx, &key_ep, &port_label, s, tx);
+                    handle_port_keyboard_connect(&key_ctx, &key_ep, &port_label, &mut s, tx);
                     return true;
                 }
                 return false;
             }
-            key_ctx.handle_key(s, KeyTarget::Port(&key_ep.node), ev, tx)
-        })
+            key_ctx.handle_key(&mut s, KeyTarget::Port(&key_ep.node), ev, tx)
+        }))
         .child(visual)
         .focus_ring(look.focus_ring_width, 1.0, look.focus_ring)
 }
 
-fn handle_port_drag<S: 'static>(
-    ctx: &SharedCtx<S>,
+fn handle_port_drag(
+    ctx: &SharedCtx,
     ep: &PortEndpoint,
     hit_size: f32,
-    s: &mut S,
+    s: &mut StateAccess<'_>,
     d: &mut Drag,
     tx: &mut Tx,
 ) {
@@ -553,7 +560,7 @@ fn handle_port_drag<S: 'static>(
     match d.phase {
         Phase::Down => {
             tx.focus(port_el_key(&ctx.graph_key, &ep.node, &ep.port), false);
-            let graph = (ctx.lens)(s);
+            let graph = (ctx.lens)(s.reborrow());
             if let Some(origin) = graph.port_world_position(ep) {
                 graph.step_interaction(
                     NodeGraphEvent::PortDragDown { from: ep.clone(), world: origin },
@@ -565,7 +572,7 @@ fn handle_port_drag<S: 'static>(
         }
         Phase::Move => {
             let (world, target, base_valid) = {
-                let graph = (ctx.lens)(s);
+                let graph = (ctx.lens)(s.reborrow());
                 let sc = graph.scale().max(f32::EPSILON);
                 let origin = graph.port_world_position(ep).unwrap_or([0.0, 0.0]);
                 let half = hit_size * 0.5;
@@ -583,14 +590,14 @@ fn handle_port_drag<S: 'static>(
                 && let Some(target_ep) = &target
             {
                 let req = {
-                    let graph = (ctx.lens)(s);
+                    let graph = (ctx.lens)(s.reborrow());
                     graph.validate_connection(ep, target_ep).ok()
                 };
-                req.is_some_and(|r| ctx.validate_extra(s, &r))
+                req.is_some_and(|r| ctx.validate_extra(s.as_state_ref(), &r))
             } else {
                 false
             };
-            let graph = (ctx.lens)(s);
+            let graph = (ctx.lens)(s.reborrow());
             graph.step_interaction(
                 NodeGraphEvent::PortDragMove { world, target, valid },
                 tx,
@@ -599,12 +606,12 @@ fn handle_port_drag<S: 'static>(
             );
         }
         Phase::Up if d.cancelled() => {
-            let graph = (ctx.lens)(s);
+            let graph = (ctx.lens)(s.reborrow());
             graph.step_interaction(NodeGraphEvent::PortDragCancel, tx, true, |_| true);
         }
         Phase::Up => {
             let candidate = {
-                let graph = (ctx.lens)(s);
+                let graph = (ctx.lens)(s.reborrow());
                 if let NodeGraphPhase::Connecting { from, target: Some(to), valid: true, .. } =
                     graph.phase()
                 {
@@ -613,14 +620,13 @@ fn handle_port_drag<S: 'static>(
                     None
                 }
             };
-            let allowed = candidate.as_ref().is_some_and(|req| ctx.validate_extra(s, req));
-            let graph = (ctx.lens)(s);
-            let changes = graph.step_interaction(
-                NodeGraphEvent::PortDragUp,
-                tx,
-                false,
-                |_| allowed,
-            );
+            let allowed = candidate
+                .as_ref()
+                .is_some_and(|req| ctx.validate_extra(s.as_state_ref(), req));
+            let changes = {
+                let graph = (ctx.lens)(s.reborrow());
+                graph.step_interaction(NodeGraphEvent::PortDragUp, tx, false, |_| allowed)
+            };
             if changes.iter().any(|c| matches!(c, NodeGraphChange::Connect { .. })) {
                 tx.announce("Connected ports", LiveRegion::Polite);
             }
@@ -629,15 +635,15 @@ fn handle_port_drag<S: 'static>(
     }
 }
 
-fn handle_port_keyboard_connect<S: 'static>(
-    ctx: &SharedCtx<S>,
+fn handle_port_keyboard_connect(
+    ctx: &SharedCtx,
     ep: &PortEndpoint,
     port_label: &str,
-    s: &mut S,
+    s: &mut StateAccess<'_>,
     tx: &mut Tx,
 ) {
     let pending = {
-        let graph = (ctx.lens)(s);
+        let graph = (ctx.lens)(s.reborrow());
         if let NodeGraphPhase::KeyboardConnecting { from } = graph.phase() {
             Some(from.clone())
         } else {
@@ -646,7 +652,7 @@ fn handle_port_keyboard_connect<S: 'static>(
     };
     match pending {
         None => {
-            let graph = (ctx.lens)(s);
+            let graph = (ctx.lens)(s.reborrow());
             graph.step_interaction(
                 NodeGraphEvent::StartKeyboardConnect { from: ep.clone() },
                 tx,
@@ -661,20 +667,23 @@ fn handle_port_keyboard_connect<S: 'static>(
             );
         }
         Some(from) if &from == ep => {
-            let graph = (ctx.lens)(s);
+            let graph = (ctx.lens)(s.reborrow());
             graph.cancel_interaction(tx);
             tx.announce("Cancelled connection", LiveRegion::Polite);
         }
         Some(from) => {
             let validation = {
-                let graph = (ctx.lens)(s);
+                let graph = (ctx.lens)(s.reborrow());
                 graph.validate_connection(&from, ep)
             };
             match validation {
-                Ok(req) if ctx.validate_extra(s, &req) => {
-                    let graph = (ctx.lens)(s);
-                    graph.cancel_interaction(tx);
-                    if let Ok(edge) = graph.connect(req.from, req.to) {
+                Ok(req) if ctx.validate_extra(s.as_state_ref(), &req) => {
+                    let connected = {
+                        let graph = (ctx.lens)(s.reborrow());
+                        graph.cancel_interaction(tx);
+                        graph.connect(req.from, req.to).ok()
+                    };
+                    if let Some(edge) = connected {
                         tx.instant();
                         tx.announce("Connected ports", LiveRegion::Polite);
                         ctx.emit(s, vec![NodeGraphChange::Connect { edge }], tx);
