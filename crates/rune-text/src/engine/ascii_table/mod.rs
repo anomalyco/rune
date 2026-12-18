@@ -488,6 +488,22 @@ fn build_inner(
             pair_second_mask |= m;
         }
     }
+    let max_x_advance = bounds::compute_max_x_advance(
+        &bounds::BoundsInput {
+            font: &font,
+            gsub: gsub.as_ref(),
+            gpos: gpos.as_ref(),
+            cmap_gids: &cmap_gids,
+            slot_gids: &slot_gid[..ASCII_COUNT],
+            base_x_advance: &base_x_advance,
+            eligible: st.eligible,
+            has_nonzero_coords,
+            has_language: language.is_some(),
+            has_legacy_kern_active: has_legacy_kern && active_tags.contains(&tags::KERN),
+            state: &st,
+        },
+        &is_mark,
+    );
     let context_rules = ContextRuleSet::from_audited(st.context_rules, st.eligible);
     let (ctx_anchor_mask, ctx_adj_union_mask) = context_rules
         .as_deref()
@@ -529,23 +545,6 @@ fn build_inner(
             .saturating_add(1);
         if pad <= MAX_SEGMENT_PAD { (guard, pad) } else { (0_u8, 0_u8) }
     };
-
-    let max_x_advance = bounds::compute_max_x_advance(
-        &bounds::BoundsInput {
-            font: &font,
-            gsub: gsub.as_ref(),
-            gpos: gpos.as_ref(),
-            cmap_gids: &cmap_gids,
-            slot_gids: &slot_gid[..ASCII_COUNT],
-            base_x_advance: &base_x_advance,
-            eligible: st.eligible,
-            has_nonzero_coords,
-            has_language: language.is_some(),
-            has_legacy_kern_active: has_legacy_kern && active_tags.contains(&tags::KERN),
-            state: &st,
-        },
-        &is_mark,
-    );
 
     Some(Box::new(AsciiShapeTable {
         id: next_table_id(),
