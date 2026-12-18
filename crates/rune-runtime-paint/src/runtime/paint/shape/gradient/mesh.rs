@@ -4,7 +4,8 @@ use std::f32::consts::{PI, TAU};
 
 use super::{
     AREA_EPS, BandFill, ClipPoly, ClipVert, GradientScratch, MAX_CACHED_BANDS, MAX_LINEAR_CUTS,
-    MAX_RADIAL_RINGS, MAX_RADIAL_SECTORS, MIN_RADIAL_SECTORS, PolyVert, clip_poly_halfplane,
+    MAX_RADIAL_RINGS, MAX_RADIAL_SECTORS, MIN_RADIAL_SECTORS, PolyClip, PolyVert,
+    clip_poly_halfplane_poly,
     clip_poly_t, coincident, max_channel_diff, origin_dist_to_tri, sample_premul,
 };
 use crate::render::{Instance, KIND_TRIANGLE};
@@ -219,7 +220,10 @@ fn sample_linear_band(stops: &[(f32, [f32; 4])], lo: f32, hi: f32, k: usize, ban
         let dy = p[1] - center_px[1];
         [(v_px[1] * dx - v_px[0] * dy) * inv_det, (-u_px[1] * dx + u_px[0] * dy) * inv_det]
     };
-    let norm_pts: Vec<[f32; 2]> = pts_px.iter().map(|&p| to_norm(p)).collect();
+    scratch.norm_pts.clear();
+    scratch.norm_pts.reserve(pts_px.len());
+    scratch.norm_pts.extend(pts_px.iter().map(|&p| to_norm(p)));
+    let norm_pts = scratch.norm_pts.as_slice();
     let max_r = norm_pts
         .iter()
         .map(|&q| q[0].hypot(q[1]))
@@ -240,22 +244,20 @@ fn sample_linear_band(stops: &[(f32, [f32; 4])], lo: f32, hi: f32, k: usize, ban
     }
     let cuts = scratch.cuts.as_slice();
 
-    let dirs: Vec<[f32; 2]> = (0..sectors)
-        .map(|j| {
-            let a = TAU * (j as f32 / sectors as f32);
-            let (s, c) = a.sin_cos();
-            [c * u_px[0] + s * v_px[0], c * u_px[1] + s * v_px[1]]
-        })
-        .collect();
+    let mut dirs = [[0.0f32; 2]; MAX_RADIAL_SECTORS];
+    for (j, dir) in dirs[..sectors].iter_mut().enumerate() {
+        let a = TAU * (j as f32 / sectors as f32);
+        let (s, c) = a.sin_cos();
+        *dir = [c * u_px[0] + s * v_px[0], c * u_px[1] + s * v_px[1]];
+    }
     let ring_pt = |r: f32, j: usize| -> [f32; 2] {
         let d = dirs[j];
         [center_px[0] + r * d[0], center_px[1] + r * d[1]]
     };
 
     let last_fill = stops[stops.len() - 1].1;
-    let mut buf_a = Vec::with_capacity(8);
-    let mut buf_b = Vec::with_capacity(8);
-    let mut cell = Vec::with_capacity(4);
+    let mut buf_a = PolyClip::new();
+    let mut buf_b = PolyClip::new();
 
     for &([ia, ib, ic], aa) in tris {
         let (a, mut b, mut c) = (pts_px[ia], pts_px[ib], pts_px[ic]);
@@ -293,20 +295,31 @@ fn sample_linear_band(stops: &[(f32, [f32; 4])], lo: f32, hi: f32, k: usize, ban
             }
             for j in 0..sectors {
                 let jn = (j + 1) % sectors;
-                cell.clear();
-                if r_in <= 1e-6 {
-                    cell.push(PolyVert { p: center_px, edge_aa: false });
-                    cell.push(PolyVert { p: ring_pt(r_out, j), edge_aa: false });
-                    cell.push(PolyVert { p: ring_pt(r_out, jn), edge_aa: false });
+                let (cell_buf, cell_len) = if r_in <= 1e-6 {
+                    (
+                        [
+                            PolyVert { p: center_px, edge_aa: false },
+                            PolyVert { p: ring_pt(r_out, j), edge_aa: false },
+                            PolyVert { p: ring_pt(r_out, jn), edge_aa: false },
+                            PolyVert::default(),
+                        ],
+                        3,
+                    )
                 } else {
-                    cell.push(PolyVert { p: ring_pt(r_in, j), edge_aa: false });
-                    cell.push(PolyVert { p: ring_pt(r_out, j), edge_aa: false });
-                    cell.push(PolyVert { p: ring_pt(r_out, jn), edge_aa: false });
-                    cell.push(PolyVert { p: ring_pt(r_in, jn), edge_aa: false });
-                }
+                    (
+                        [
+                            PolyVert { p: ring_pt(r_in, j), edge_aa: false },
+                            PolyVert { p: ring_pt(r_out, j), edge_aa: false },
+                            PolyVert { p: ring_pt(r_out, jn), edge_aa: false },
+                            PolyVert { p: ring_pt(r_in, jn), edge_aa: false },
+                        ],
+                        4,
+                    )
+                };
+                let cell = &cell_buf[..cell_len];
                 let (mut cx0, mut cy0, mut cx1, mut cy1) =
                     (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
-                for v in &cell {
+                for v in cell {
                     cx0 = cx0.min(v.p[0]);
                     cy0 = cy0.min(v.p[1]);
                     cx1 = cx1.max(v.p[0]);
@@ -315,26 +328,31 @@ fn sample_linear_band(stops: &[(f32, [f32; 4])], lo: f32, hi: f32, k: usize, ban
                 if cx1 < tx0 || cx0 > tx1 || cy1 < ty0 || cy0 > ty1 {
                     continue;
                 }
-                clip_poly_halfplane(&cell, &mut buf_a, a, b, aa_ab);
-                if buf_a.len() < 3 {
+                clip_poly_halfplane_poly(cell, &mut buf_a, a, b, aa_ab);
+                if buf_a.as_slice().len() < 3 {
                     continue;
                 }
-                clip_poly_halfplane(&buf_a, &mut buf_b, b, c, aa_bc);
-                if buf_b.len() < 3 {
+                clip_poly_halfplane_poly(buf_a.as_slice(), &mut buf_b, b, c, aa_bc);
+                if buf_b.as_slice().len() < 3 {
                     continue;
                 }
-                clip_poly_halfplane(&buf_b, &mut buf_a, c, a, aa_ca);
-                if buf_a.len() < 3 {
+                clip_poly_halfplane_poly(buf_b.as_slice(), &mut buf_a, c, a, aa_ca);
+                let clipped = buf_a.as_slice();
+                if clipped.len() < 3 {
                     continue;
                 }
-                let last = buf_a.len() - 1;
+                let last = clipped.len() - 1;
                 for k in 1..last {
-                    let tri_aa = ((k == 1 && buf_a[0].edge_aa) as u32)
-                        | ((buf_a[k].edge_aa as u32) << 1)
-                        | (((k + 1 == last && buf_a[last].edge_aa) as u32) << 2);
-                    emit_tri(out, buf_a[0].p, buf_a[k].p, buf_a[k + 1].p, tri_aa, fill, clip, packed_fade);
+                    let tri_aa = ((k == 1 && clipped[0].edge_aa) as u32)
+                        | ((clipped[k].edge_aa as u32) << 1)
+                        | (((k + 1 == last && clipped[last].edge_aa) as u32) << 2);
+                    emit_tri(out, clipped[0].p, clipped[k].p, clipped[k + 1].p, tri_aa, fill, clip, packed_fade);
                 }
             }
         }
     }
 }
+
+#[cfg(test)]
+#[path = "mesh_tests.rs"]
+mod tests;

@@ -72,6 +72,7 @@ impl ClipPoly {
 
 #[doc(hidden)] pub struct GradientScratch {
     #[doc(hidden)] pub pts_px: Vec<[f32; 2]>,
+    #[doc(hidden)] pub norm_pts: Vec<[f32; 2]>,
     #[doc(hidden)] pub t_vals: Vec<f32>,
     #[doc(hidden)] pub raw_steps: Vec<usize>,
     #[doc(hidden)] pub cuts: Vec<f32>,
@@ -80,10 +81,11 @@ impl ClipPoly {
 
 impl GradientScratch {
     #[doc(hidden)] pub const fn new() -> Self {
-        Self { pts_px: Vec::new(), t_vals: Vec::new(), raw_steps: Vec::new(), cuts: Vec::new(), band_fills: Vec::new() }
+        Self { pts_px: Vec::new(), norm_pts: Vec::new(), t_vals: Vec::new(), raw_steps: Vec::new(), cuts: Vec::new(), band_fills: Vec::new() }
     }
     fn trim_retained(&mut self) {
         trim_vec(&mut self.pts_px, MAX_RETAINED_PTS);
+        trim_vec(&mut self.norm_pts, MAX_RETAINED_PTS);
         trim_vec(&mut self.t_vals, MAX_RETAINED_PTS);
         trim_vec(&mut self.raw_steps, MAX_RETAINED_STEPS);
         trim_vec(&mut self.cuts, MAX_RETAINED_CUTS);
@@ -121,10 +123,74 @@ fn with_gradient_scratch<R>(f: impl FnOnce(&mut GradientScratch) -> R) -> R {
     })
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 #[doc(hidden)] pub struct PolyVert {
     #[doc(hidden)] pub p: [f32; 2],
     #[doc(hidden)] pub edge_aa: bool,
+}
+
+/// Fixed-capacity stack clip buffer with safe heap spill beyond [`INLINE_CLIP_VERTS`].
+#[doc(hidden)] pub enum PolyClip {
+    Inline { len: u8, data: [PolyVert; INLINE_CLIP_VERTS] },
+    Heap(Vec<PolyVert>),
+}
+
+impl Default for PolyClip {
+    #[inline]
+    fn default() -> Self { Self::new() }
+}
+
+impl PolyClip {
+    #[inline]
+    #[doc(hidden)] pub fn new() -> Self { Self::Inline { len: 0, data: [PolyVert::default(); INLINE_CLIP_VERTS] } }
+    #[inline]
+    #[doc(hidden)] pub fn clear(&mut self) { match self { Self::Inline { len, .. } => *len = 0, Self::Heap(v) => v.clear() } }
+    #[inline]
+    #[doc(hidden)] pub fn as_slice(&self) -> &[PolyVert] { match self { Self::Inline { len, data } => &data[..usize::from(*len)], Self::Heap(v) => v.as_slice() } }
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [PolyVert] { match self { Self::Inline { len, data } => &mut data[..usize::from(*len)], Self::Heap(v) => v.as_mut_slice() } }
+    #[inline]
+    #[doc(hidden)] pub fn push(&mut self, v: PolyVert) {
+        match self {
+            Self::Inline { len, data } if usize::from(*len) < INLINE_CLIP_VERTS => { data[usize::from(*len)] = v; *len += 1; }
+            Self::Inline { len, data } => {
+                let mut vec = Vec::with_capacity(INLINE_CLIP_VERTS * 2);
+                vec.extend_from_slice(&data[..usize::from(*len)]);
+                vec.push(v);
+                *self = Self::Heap(vec);
+            }
+            Self::Heap(vec) => vec.push(v),
+        }
+    }
+    #[inline]
+    #[doc(hidden)] pub fn truncate(&mut self, new_len: usize) {
+        match self {
+            Self::Inline { len, .. } if new_len < usize::from(*len) => *len = new_len as u8,
+            Self::Inline { .. } => {}
+            Self::Heap(vec) => vec.truncate(new_len),
+        }
+    }
+}
+
+trait PolyBuf {
+    fn clear(&mut self);
+    fn push(&mut self, v: PolyVert);
+    fn as_mut_slice(&mut self) -> &mut [PolyVert];
+    fn truncate(&mut self, new_len: usize);
+}
+
+impl PolyBuf for Vec<PolyVert> {
+    #[inline] fn clear(&mut self) { Vec::clear(self); }
+    #[inline] fn push(&mut self, v: PolyVert) { Vec::push(self, v); }
+    #[inline] fn as_mut_slice(&mut self) -> &mut [PolyVert] { Vec::as_mut_slice(self) }
+    #[inline] fn truncate(&mut self, new_len: usize) { Vec::truncate(self, new_len); }
+}
+
+impl PolyBuf for PolyClip {
+    #[inline] fn clear(&mut self) { PolyClip::clear(self); }
+    #[inline] fn push(&mut self, v: PolyVert) { PolyClip::push(self, v); }
+    #[inline] fn as_mut_slice(&mut self) -> &mut [PolyVert] { PolyClip::as_mut_slice(self) }
+    #[inline] fn truncate(&mut self, new_len: usize) { PolyClip::truncate(self, new_len); }
 }
 
 #[doc(hidden)] pub const INLINE_PREMUL_STOPS: usize = 8;
@@ -405,6 +471,27 @@ fn coincident(a: [f32; 2], b: [f32; 2]) -> bool {
     v: [f32; 2],
     edge_aa: bool,
 ) {
+    clip_poly_halfplane_into(input, out, u, v, edge_aa);
+}
+
+/// Stack-backed variant of [`clip_poly_halfplane`] targeting a [`PolyClip`].
+#[doc(hidden)] pub fn clip_poly_halfplane_poly(
+    input: &[PolyVert],
+    out: &mut PolyClip,
+    u: [f32; 2],
+    v: [f32; 2],
+    edge_aa: bool,
+) {
+    clip_poly_halfplane_into(input, out, u, v, edge_aa);
+}
+
+fn clip_poly_halfplane_into<B: PolyBuf>(
+    input: &[PolyVert],
+    out: &mut B,
+    u: [f32; 2],
+    v: [f32; 2],
+    edge_aa: bool,
+) {
     out.clear();
     let n = input.len();
     if n < 3 { return; }
@@ -440,12 +527,13 @@ fn coincident(a: [f32; 2], b: [f32; 2]) -> bool {
         in_cur = in_nxt;
     }
     let mut write = 0usize;
-    let len = out.len();
+    let slice = out.as_mut_slice();
+    let len = slice.len();
     for read in 0..len {
-        let next = out[if read + 1 == len { 0 } else { read + 1 }];
-        let cur = out[read];
+        let next = slice[if read + 1 == len { 0 } else { read + 1 }];
+        let cur = slice[read];
         if coincident(cur.p, next.p) { continue; }
-        out[write] = cur;
+        slice[write] = cur;
         write += 1;
     }
     out.truncate(write);
