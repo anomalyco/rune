@@ -749,7 +749,7 @@ impl PaintBuildScaledWalkNodeCoreExt for RuntimeCore {
             ),
         };
         if self.tree.has_sticky {
-            self.fade_beside_sticky_at_scale(i, s, mode.ratio(), false);
+            self.fade_beside_sticky_at_scale_with_own(i, s, mode.ratio(), false, Some((first_instance, faded_slot)));
         }
         Ok(None)
     }

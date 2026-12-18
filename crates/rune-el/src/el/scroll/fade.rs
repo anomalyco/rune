@@ -198,8 +198,8 @@ impl ScrollFade {
     ///
     /// On horizontal scroll viewports, side fades and clips also inset to the inner edge of any
     /// direct [`crate::El::sticky_left`] / [`crate::El::sticky_right`] children stuck at the
-    /// viewport's sides (mirroring under [`crate::Direction::Rtl`]) so scrolled siblings fade
-    /// beside frozen column groups while the stuck cells keep the viewport's clip and stay unfaded.
+    /// viewport's sides (mirroring under [`crate::Direction::Rtl`]) so scrolled siblings and their
+    /// scrolling parent's own paint fade beside frozen groups while stuck cells stay unfaded.
     pub fn below_sticky(mut self) -> Self {
         self.style.below_sticky = true;
         self

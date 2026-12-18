@@ -37,6 +37,8 @@ use crate::runtime::rect::intersect;
 #[doc(hidden)] pub fn blocked_by_sticky(rt: &RuntimeCore, i: usize) -> bool {
     rt.tree.has_sticky
         && (rt.tree.nodes[i].sticky.is_some()
+            || (rt.scroll.sticky_frame.has_below_sticky_x()
+                && rt.scroll.sticky_frame.sticky_x_ancestor_mask(i) != 0)
             || rt.tree.nodes[i].parent().is_some_and(|p| crate::runtime::scroll::edge::sticky_band_for(&rt.scroll.sticky_bands, p).is_some()))
 }
 

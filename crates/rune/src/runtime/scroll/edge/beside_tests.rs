@@ -656,3 +656,90 @@ fn soft_fade_isolation_defers_for_below_sticky_blurred_bottom_footer() {
         .count();
     assert_eq!(non_sfb_at_end, 1, "card retains soft_fade_isolate once bottom_hidden is 0");
 }
+
+#[test]
+fn fade_beside_sticky_insets_scrolling_parent_row_paint_and_preserves_viewport_bg() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let fade = ScrollFade::strength(24.0).below_sticky();
+        let mut band = row()
+            .key("band")
+            .w(600.0)
+            .h(40.0)
+            .fill(BLUE)
+            .child(el().key("l0").w(60.0).h(40.0).fill(RED).sticky_left(0.0));
+        for idx in 0..8 {
+            band = band.child(el().key(format!("m{idx}")).w(60.0).h(40.0).fill(GREEN));
+        }
+        band = band.child(el().key("r0").w(60.0).h(40.0).fill(CYAN).sticky_right(0.0));
+
+        let direct = row()
+            .key("direct")
+            .size(300.0, 40.0)
+            .fill(YELLOW)
+            .scroll_x()
+            .scroll_fade(fade)
+            .child(el().key("dl0").w(60.0).h(40.0).fill(RED).sticky_left(0.0))
+            .child(el().key("dm0").w(540.0).h(40.0));
+
+        col()
+            .size(300.0, 120.0)
+            .child(
+                col()
+                    .key("scroll")
+                    .size(300.0, 60.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .scroll_x()
+                    .scroll_fade(fade)
+                    .child(band),
+            )
+            .child(direct)
+    }
+
+    let mut rt_1x = Runtime::new((), view, (300.0, 120.0), Env::new(true, 1.0));
+    let mut rt_2x = Runtime::new((), view, (300.0, 120.0), Env::new(true, 2.0));
+    rt_1x.frame(0.0);
+    rt_2x.frame(0.0);
+
+    // At scroll_x = 0: only the trailing sticky edge (240) is stuck; left clip stays 0.
+    let band_0 = rt_1x
+        .core()
+        .instances
+        .iter()
+        .find(|i| i.params[1] == crate::render::KIND_RECT && is_rgb(i, false, false, true))
+        .expect("band rect at scroll 0");
+    assert_eq!(band_0.clip[0], 0.0);
+    assert!((band_0.clip[2] - 240.0).abs() <= 0.5, "trailing inset at scroll 0: {:?}", band_0.clip);
+
+    // At scroll_x = 120: both leading (60) and trailing (240) edges inset & fade band's own fill.
+    for rt in [&mut rt_1x, &mut rt_2x] {
+        rt.update(|_, tx| {
+            tx.scroll_to_instant("scroll", 120.0, 0.0);
+            tx.scroll_to_instant("direct", 120.0, 0.0);
+        });
+        rt.frame(0.0);
+    }
+    for (scale, insts) in [(1.0_f32, &rt_1x.core().instances), (2.0_f32, &rt_2x.core().instances)] {
+        let band_rect = insts
+            .iter()
+            .find(|i| i.params[1] == crate::render::KIND_RECT && is_rgb(i, false, false, true))
+            .expect("band rect scrolled");
+        assert!((band_rect.clip[0] - 60.0 * scale).abs() <= 0.5, "scale {scale}: {:?}", band_rect.clip);
+        assert!((band_rect.clip[2] - 240.0 * scale).abs() <= 0.5, "scale {scale}: {:?}", band_rect.clip);
+        let (fw, fo) = crate::render::unpack_fade(band_rect.fade);
+        assert!(fw[0] > 0.0 && fw[2] > 0.0, "scale {scale} fades: {fw:?}");
+        assert!(fo[0] <= 0.02 && fo[2] <= 0.02, "scale {scale} fade starts at clip edges: {fo:?}");
+
+        let direct_bg = insts
+            .iter()
+            .find(|i| i.params[1] == crate::render::KIND_RECT && is_rgb(i, true, true, false))
+            .expect("direct viewport bg");
+        assert_eq!(direct_bg.clip[0], 0.0, "viewport's own stationary fill must not be inset");
+    }
+
+    let scaled = rt_1x.paint_at_scale(2.0).expect("paint_at_scale(2.0)");
+    assert_eq!(
+        bytemuck::cast_slice::<Instance, u8>(&scaled.instances),
+        bytemuck::cast_slice::<Instance, u8>(&rt_2x.core().instances),
+        "paint_at_scale(2.0) must match native 2.0x live paint bit-for-bit",
+    );
+}

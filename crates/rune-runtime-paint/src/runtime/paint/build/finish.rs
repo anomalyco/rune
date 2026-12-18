@@ -456,7 +456,7 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
                 self.register_node_hits(i, pinh_clip, (hit_opacity, visible), hit_rect, (press_k, press_xy, press_anchor, hit_press_off));
             }
             if self.tree.has_sticky {
-                self.finish_sticky_fade_cold(i, s);
+                self.finish_sticky_fade_cold(i, s, first_instance, faded_slot);
             }
             if !self.paint.is_masked_snapshot_pass() {
                 if matches!(self.paint.node_image, paint_keep::NodeImage::Unkeepable) {
