@@ -2,9 +2,11 @@ use std::sync::Arc;
 
 use crate::types::{
     BindGroupLayoutEntry, BindingType, BufferBindingType, BufferDescriptor, BufferUsages, Color,
-    CommandEncoderDescriptor, DeviceDescriptor, ErrorFilter, Extent3d, InstanceDescriptor, LoadOp,
-    Operations, PollType, RequestAdapterOptions, ShaderStages, StoreOp, TextureDimension,
-    TextureFormat, TextureSampleType, TextureUsages, TextureViewDescriptor, TextureViewDimension,
+    ColorTargetState, ColorWrites, CommandEncoderDescriptor, DeviceDescriptor, ErrorFilter,
+    Extent3d, IndexFormat, InstanceDescriptor, LoadOp, MultisampleState, Operations,
+    PipelineCompilationOptions, PollType, PrimitiveState, RequestAdapterOptions,
+    SamplerDescriptor, ShaderStages, StoreOp, TextureDimension, TextureFormat, TextureSampleType,
+    TextureUsages, TextureViewDescriptor, TextureViewDimension,
 };
 
 use super as exports;
@@ -23,12 +25,16 @@ fn bind_group_identity_smallbuf_spill_and_mapped_submit_reject() {
 
     let bufs: Vec<_> = (0..5)
         .map(|i| {
-            device.create_buffer(&BufferDescriptor {
+            let buf = device.create_buffer(&BufferDescriptor {
                 label: None,
                 size: 16,
                 usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-                mapped_at_creation: i == 4,
-            })
+                mapped_at_creation: true,
+            });
+            if i < 4 {
+                buf.unmap();
+            }
+            buf
         })
         .collect();
     let make_tex = |usage| {
@@ -169,9 +175,11 @@ fn bind_group_submit_drop_without_poll_releases_shared() {
         label: None,
         size: 16,
         usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
-        mapped_at_creation: false,
+        mapped_at_creation: true,
     });
-    let weak_tracker = Arc::downgrade(&buf.map_tracker);
+    buf.unmap();
+    let tracker = buf.map_tracker.as_ref().expect("mapped_at_creation buffer carries map_tracker");
+    let weak_tracker = Arc::downgrade(tracker);
     let bgl = device.create_bind_group_layout(&exports::BindGroupLayoutDescriptor {
         label: None,
         entries: &[BindGroupLayoutEntry {
@@ -201,7 +209,7 @@ fn bind_group_submit_drop_without_poll_releases_shared() {
         cp.set_bind_group(0, &bg, &[]);
     }
     let mut cb = enc.finish();
-    assert!(cb.used_buffers.iter().any(|m| Arc::ptr_eq(m, &buf.map_tracker)));
+    assert!(cb.used_buffers.iter().any(|m| Arc::ptr_eq(m, tracker)));
 
     // Commit without draining so `Pending::keep` is guaranteed to retain `Arc<GroupRaw>` in
     // `Shared::state` when the last external handles drop (no explicit `Device::poll`).
@@ -219,4 +227,210 @@ fn bind_group_submit_drop_without_poll_releases_shared() {
     );
     assert!(weak_group.upgrade().is_none(), "GroupRaw leaked after Shared dropped");
     assert!(weak_tracker.upgrade().is_none(), "MetalMapState leaked after Shared dropped");
+}
+
+#[test]
+fn unmappable_buffers_skip_tracker_and_share_layouts_and_sampler_eq() {
+    let Some((device, queue)) = open_metal() else { return };
+    let scope = device.push_error_scope(ErrorFilter::Validation);
+
+    let make_buf = |usage| {
+        device.create_buffer(&BufferDescriptor {
+            label: None,
+            size: 16,
+            usage,
+            mapped_at_creation: false,
+        })
+    };
+    let ub = make_buf(BufferUsages::UNIFORM | BufferUsages::COPY_DST);
+    let sb = make_buf(BufferUsages::STORAGE | BufferUsages::COPY_DST);
+    let vb = make_buf(BufferUsages::VERTEX | BufferUsages::COPY_DST);
+    let ib = make_buf(BufferUsages::INDEX | BufferUsages::COPY_DST);
+    for b in [&ub, &sb, &vb, &ib] {
+        assert!(b.map_tracker.is_none());
+        assert!(!b.is_mapped_or_pending());
+    }
+
+    let bgl = device.create_bind_group_layout(&exports::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[
+            BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::VERTEX_FRAGMENT,
+                ty: BindingType::Buffer {
+                    ty: BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            BindGroupLayoutEntry {
+                binding: 1,
+                visibility: ShaderStages::FRAGMENT,
+                ty: BindingType::Buffer {
+                    ty: BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ],
+    });
+    let bg = device.create_bind_group(&exports::BindGroupDescriptor {
+        label: None,
+        layout: &bgl,
+        entries: &[
+            exports::BindGroupEntry { binding: 0, resource: ub.as_entire_binding() },
+            exports::BindGroupEntry { binding: 1, resource: sb.as_entire_binding() },
+        ],
+    });
+    let group = bg.raw.as_ref().expect("valid bind group");
+    assert!(!group.invalid && group.bound_buffers.is_empty() && !group.bound_buffers.spilled());
+
+    let rt_view = device
+        .create_texture(&exports::TextureDescriptor {
+            label: None,
+            size: Extent3d { width: 2, height: 2, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        })
+        .create_view(&TextureViewDescriptor::default());
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    {
+        let mut rp = enc.begin_render_pass(&exports::RenderPassDescriptor {
+            color_attachments: &[Some(exports::RenderPassColorAttachment {
+                view: &rt_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: Operations {
+                    load: LoadOp::Clear(Color::TRANSPARENT),
+                    store: StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        rp.set_bind_group(0, &bg, &[]);
+        rp.set_vertex_buffer(0, vb.slice(..));
+        rp.set_index_buffer(ib.slice(..), IndexFormat::Uint16);
+    }
+    let cb = enc.finish();
+    assert!(cb.used_buffers.is_empty());
+    assert_ne!(queue.submit([cb]).index, 0);
+    device.poll(PollType::wait_indefinitely()).expect("poll ok");
+
+    // Flattened `Sampler` drops the outer `Arc` while keeping pointer-identity equality.
+    assert_eq!(core::mem::size_of::<exports::Sampler>(), core::mem::size_of::<Arc<()>>());
+    assert_eq!(core::mem::size_of::<exports::Buffer>(), 2 * core::mem::size_of::<Arc<()>>());
+    let smp = device.create_sampler(&SamplerDescriptor::default());
+    let smp_clone = smp.clone();
+    let smp2 = device.create_sampler(&SamplerDescriptor::default());
+    assert_eq!(smp, smp_clone);
+    assert_ne!(smp, smp2);
+    assert!(Arc::ptr_eq(&smp.raw.raw, &smp_clone.raw.raw));
+
+    // Pipeline layouts stay inline up to 4 groups, handle spilled counts, and share `Arc<[_]>`.
+    let pl_empty = device.create_pipeline_layout(&exports::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[],
+        immediate_size: 0,
+    });
+    let pl_empty2 = device.create_pipeline_layout(&exports::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[],
+        immediate_size: 0,
+    });
+    assert!(pl_empty.layouts.is_empty());
+    assert!(Arc::ptr_eq(&pl_empty.layouts, &pl_empty2.layouts));
+
+    let pl = device.create_pipeline_layout(&exports::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[Some(&bgl)],
+        immediate_size: 0,
+    });
+    assert!(Arc::ptr_eq(&pl.layouts, &pl.clone().layouts));
+
+    let pl_spill = device.create_pipeline_layout(&exports::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[Some(&bgl), None, Some(&bgl), Some(&bgl), Some(&bgl)],
+        immediate_size: 0,
+    });
+    assert_eq!(pl_spill.layouts.len(), 5);
+    assert!(pl_spill.layouts[1].is_none());
+    assert!(pl_spill.raw.as_ref().is_some_and(|r| !r.raw.invalid));
+
+    let msl = rune_objc::NSString::from_str(concat!(
+        "#include <metal_stdlib>\nusing namespace metal;\n",
+        "vertex float4 vs_main(uint vid [[vertex_id]]) { return float4(0.0, 0.0, 0.0, 1.0 + float(vid)); }\n",
+        "fragment float4 fs_main() { return float4(1.0); }\n",
+    ));
+    let lib = device
+        .raw_metal_device()
+        .new_library_with_source(&msl, None)
+        .expect("compile minimal MSL render shader");
+    let shader = exports::ShaderModule {
+        raw: Arc::new(super::super::shader::ShaderModule::Library {
+            library: Ok(lib),
+            entries: vec![("vs_main".to_owned(), [1, 1, 1]), ("fs_main".to_owned(), [1, 1, 1])],
+        }),
+    };
+    let make_rp = |layout| {
+        device.create_render_pipeline(&exports::RenderPipelineDescriptor {
+            label: None,
+            layout,
+            vertex: exports::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: MultisampleState::default(),
+            fragment: Some(exports::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: PipelineCompilationOptions::default(),
+                targets: &[Some(ColorTargetState {
+                    format: TextureFormat::Rgba8Unorm,
+                    blend: None,
+                    write_mask: ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+    // Precompiled MSL libraries reject layouts with a storage-buffer sizes buffer, so use a
+    // separate uniform-only bind group layout to verify `RenderPipeline` creation and sharing.
+    let rp_bgl = device.create_bind_group_layout(&exports::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[BindGroupLayoutEntry {
+            binding: 0,
+            visibility: ShaderStages::VERTEX_FRAGMENT,
+            ty: BindingType::Buffer {
+                ty: BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    });
+    let rp_pl = device.create_pipeline_layout(&exports::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[Some(&rp_bgl)],
+        immediate_size: 0,
+    });
+    let rp_with_pl = make_rp(Some(&rp_pl));
+    assert!(rp_with_pl.0.raw.is_some());
+    assert!(Arc::ptr_eq(&rp_with_pl.0.layouts, &rp_pl.layouts));
+    assert!(Arc::ptr_eq(&rp_with_pl.get_bind_group_layout(0).raw, &rp_bgl.raw));
+    let rp_no_pl = make_rp(None);
+    assert!(rp_no_pl.0.raw.is_some());
+    assert!(Arc::ptr_eq(&rp_no_pl.0.layouts, &pl_empty.layouts));
+
+    assert!(rune_core::task::block_on(scope.pop()).is_none());
 }

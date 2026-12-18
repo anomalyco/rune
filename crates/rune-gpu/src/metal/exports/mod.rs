@@ -25,8 +25,9 @@ use core::fmt;
 use core::future::{Ready, ready};
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::ptr::NonNull;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
+use rune_alloc::SmallBuf;
 use rune_objc::Retained;
 use rune_objc::metal::{MTLDevice, MTLPixelFormat, MTLTexture};
 
@@ -280,6 +281,11 @@ fn clear_and_cap_used_buffers(used: &mut Vec<Arc<MetalMapState>>) {
     if used.capacity() > USED_BUFFERS_RETAIN_CAP {
         used.shrink_to(USED_BUFFERS_RETAIN_CAP);
     }
+}
+
+fn empty_layouts() -> Arc<[Option<BindGroupLayout>]> {
+    static EMPTY: OnceLock<Arc<[Option<BindGroupLayout>]>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::from([])))
 }
 
 /// Shared per-encoder pass lock and tracked-buffer scratch, pooled per [`Device`].
@@ -565,7 +571,7 @@ impl Device {
 
     #[must_use]
     pub fn create_sampler(&self, desc: &SamplerDescriptor<Label<'_>>) -> Sampler {
-        Sampler { raw: Arc::new(MetalSampler::new(&self.0.shared, desc)) }
+        Sampler { raw: MetalSampler::new(&self.0.shared, desc) }
     }
 
     #[must_use]
@@ -580,17 +586,17 @@ impl Device {
 
     #[must_use]
     pub fn create_pipeline_layout(&self, desc: &PipelineLayoutDescriptor<'_>) -> PipelineLayout {
-        let groups: Vec<Option<&RawBindGroupLayout>> = desc
+        let groups: SmallBuf<Option<&RawBindGroupLayout>, 4> = desc
             .bind_group_layouts
             .iter()
             .map(|slot| slot.map(|l| &*l.raw))
             .collect();
-        let saved_layouts: Vec<Option<BindGroupLayout>> = desc
-            .bind_group_layouts
-            .iter()
-            .map(|slot| slot.cloned())
-            .collect();
-        match RawPipelineLayout::try_from_groups(&groups, desc.immediate_size) {
+        let saved_layouts: Arc<[Option<BindGroupLayout>]> = if desc.bind_group_layouts.is_empty() {
+            empty_layouts()
+        } else {
+            desc.bind_group_layouts.iter().map(|slot| slot.cloned()).collect()
+        };
+        match groups.with_slice(|gs| RawPipelineLayout::try_from_groups(gs, desc.immediate_size)) {
             Ok(pl) => PipelineLayout { raw: Some(Arc::new(pl)), layouts: saved_layouts },
             Err(msg) => {
                 self.0.shared.error_hub.report_validation(msg);
@@ -606,18 +612,14 @@ impl Device {
 
     #[must_use]
     pub fn create_render_pipeline(&self, desc: &RenderPipelineDescriptor<'_>) -> RenderPipeline {
-        let raw = pipeline_direct::create_render_pipeline_direct(&self.0.shared, desc);
-        let layouts = desc.layout.map(|pl| pl.layouts.clone()).unwrap_or_default();
-        RenderPipeline::new(raw.0.raw.clone(), layouts)
+        let layouts = desc.layout.map_or_else(empty_layouts, |pl| Arc::clone(&pl.layouts));
+        pipeline_direct::create_render_pipeline_direct(&self.0.shared, desc, layouts)
     }
 
     #[must_use]
     pub fn create_compute_pipeline(&self, desc: &ComputePipelineDescriptor<'_>) -> ComputePipeline {
-        let mut pipe = pipeline_direct::create_compute_pipeline_direct(&self.0.shared, desc);
-        if let Some(pl) = desc.layout {
-            pipe.layouts = pl.layouts.clone();
-        }
-        pipe
+        let layouts = desc.layout.map_or_else(empty_layouts, |pl| Arc::clone(&pl.layouts));
+        pipeline_direct::create_compute_pipeline_direct(&self.0.shared, desc, layouts)
     }
 
     /// # Safety
