@@ -15,6 +15,8 @@ use rune_core::web_promise::{JsFuture, spawn_local};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 
+pub(crate) mod push;
+
 use super::web_format::{self, MAX_TRACKED_NOTIFICATIONS, WebNotificationOptions, WebTracker};
 use super::{DeliveredNotification, Notification, Permission};
 
@@ -115,7 +117,7 @@ fn retire_seq(seq: u64, close: bool) {
     }
 }
 
-fn window_object() -> Option<JsValue> {
+pub(super) fn window_object() -> Option<JsValue> {
     let global = js_sys::global();
     let win = Reflect::get(&global, &JsValue::from_str("window")).ok()?;
     if win.is_null() || win.is_undefined() || !win.is_object() {
@@ -124,7 +126,7 @@ fn window_object() -> Option<JsValue> {
     Some(win)
 }
 
-fn notification_ctor() -> Option<Function> {
+pub(super) fn notification_ctor() -> Option<Function> {
     let global = js_sys::global();
     let has_window = window_object().is_some();
     let is_secure_context = Reflect::get(&global, &JsValue::from_str("isSecureContext"))
@@ -139,14 +141,14 @@ fn notification_ctor() -> Option<Function> {
     ctor
 }
 
-fn read_permission(ctor: &Function) -> Permission {
+pub(super) fn read_permission(ctor: &Function) -> Permission {
     let raw = Reflect::get(ctor.as_ref(), &JsValue::from_str("permission"))
         .ok()
         .and_then(|v| v.as_string());
     web_format::permission_from_str(raw.as_deref())
 }
 
-fn permission_now() -> Permission {
+pub(super) fn permission_now() -> Permission {
     notification_ctor().map_or(Permission::Unavailable, |ctor| read_permission(&ctor))
 }
 
@@ -389,7 +391,7 @@ pub(super) fn remove(ids: &[&str]) {
     }
 }
 
-fn service_worker_registration_promise() -> Option<Promise> {
+pub(super) fn service_worker_container() -> Option<JsValue> {
     let global = js_sys::global();
     let nav = Reflect::get(&global, &JsValue::from_str("navigator")).ok()?;
     if nav.is_null() || nav.is_undefined() || !nav.is_object() {
@@ -399,6 +401,11 @@ fn service_worker_registration_promise() -> Option<Promise> {
     if sw.is_null() || sw.is_undefined() || !sw.is_object() {
         return None;
     }
+    Some(sw)
+}
+
+fn service_worker_registration_promise() -> Option<Promise> {
+    let sw = service_worker_container()?;
     let get_reg = Reflect::get(&sw, &JsValue::from_str("getRegistration"))
         .ok()?
         .dyn_into::<Function>()

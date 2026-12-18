@@ -37,6 +37,8 @@
 //!   `Notification.requestPermission()`, `post` constructs `new Notification(title, options)` when
 //!   permission is `"granted"` with `body`, `tag` (`Notification::id`), and `silent`, `onclick`
 //!   focuses the window and dispatches to `on_click`, and `remove` closes tracked notifications.
+//!   Opt-in Web Push (`push_supported`, `subscribe_push`, `current_push_subscription`,
+//!   `unsubscribe_push`) uses `navigator.serviceWorker` and `PushManager` with VAPID keys.
 //! - **Elsewhere:** `available` is false and every call does nothing.
 //!
 //! Notifications are silent by default; call `Notification::sound(true)` to opt into the
@@ -61,6 +63,7 @@ mod linux_format;
 #[cfg(target_os = "macos")]
 mod mac;
 mod model;
+mod push;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 mod web;
 #[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
@@ -80,6 +83,10 @@ pub(crate) use model::{ACTION, Action, INPUT, TOKEN};
 pub use permission::{
     Permission, PermissionOptions, on_permission_change, permission, request_permission,
     request_permission_with_options,
+};
+pub use push::{
+    PushError, PushSubscription, current_push_subscription, push_supported, subscribe_push,
+    unsubscribe_push,
 };
 pub use settings::{
     MEMORY_ENV, OpenSettingsError, is_headless, open_settings_supported, set_headless,
@@ -583,6 +590,8 @@ mod android_tests;
 mod image_tests;
 #[cfg(test)]
 mod ios_tests;
+#[cfg(test)]
+mod push_tests;
 #[cfg(test)]
 mod settings_tests;
 #[cfg(test)]
