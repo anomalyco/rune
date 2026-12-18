@@ -95,15 +95,15 @@ use queue::{handler_name_for, stall_path};
     SecondaryRepost {
         inner: Box<SecondaryRepost>,
     },
-    Drag(String, Drag, crate::PointerButton),
+    Drag(types::NodePath, Drag, crate::PointerButton),
     /// A held press's drag hearing the pointer again (`Tx::drag_repeat_after`).
     DragRepeat(types::NodePath, Drag, crate::PointerButton),
-    DragStart(String),
+    DragStart(types::NodePath),
     DragEnd(types::NodePath, crate::DragOutcome),
     /// A phase of an `El::on_edge_drag` swipe (`runtime/input/edge_drag.rs`).
     EdgeDrag(types::NodePath, Drag),
-    LongPress(String, PointerEvent),
-    LongPressDrag(String, Drag),
+    LongPress(types::NodePath, PointerEvent),
+    LongPressDrag(types::NodePath, Drag),
     /// A file drag from another app moved, left, or dropped (`drop_dispatch`).
     Files(drop_dispatch::FileEvent),
     /// An in-app typed payload drag started, hovered, dropped, or ended (`app_drag`).
@@ -224,10 +224,11 @@ use queue::{handler_name_for, stall_path};
     #[doc(hidden)] pub phased: bool,
 }
 
-// `Drag` still sits inline (200 B; `DragRepeat` uses `NodePath`); `Files`, `AppDrag`, `Wheel`, `WheelRepost`,
-// and `SecondaryRepost` are boxed/packed so `Action` never regresses above 208 B.
+// `Drag` and `DragRepeat` sit inline (`NodePath` + `Drag` + `PointerButton`, 188 B payload);
+// `Files`, `AppDrag`, `Wheel`, `WheelRepost`, and `SecondaryRepost` are boxed/packed so `Action`
+// never regresses above 192 B.
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<Action>() <= 208);
+const _: () = assert!(std::mem::size_of::<Action>() <= 192);
 
 /// What an outside wheel dismissed before [`WheelRepost`] routes to what lies beneath.
 #[doc(hidden)] pub enum WheelRepostTarget {

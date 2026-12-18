@@ -15,7 +15,7 @@ use super::touch::{HoldEvent, TouchHoldPolicy};
 use super::*;
 
 struct ArmedMouse {
-    path: String,
+    path: types::NodePath,
     origin: (f32, f32),
     pos: (f32, f32),
     due: f64,
@@ -26,7 +26,7 @@ struct ArmedMouse {
 }
 
 struct ArmedTouch {
-    path: String,
+    path: types::NodePath,
     /// `true` unless a strict descendant owns a pending `drag_payload` / `on_drag_payload`
     /// source that gets first shot at touch hold lifting.
     owns_timer: bool,
@@ -35,7 +35,7 @@ struct ArmedTouch {
 }
 
 struct ActiveLongPressDrag {
-    path: String,
+    path: types::NodePath,
     origin: (f32, f32),
     pos: (f32, f32),
     #[doc(hidden)] pub touch: bool,
@@ -54,7 +54,7 @@ struct ActiveLongPressDrag {
     active_drag: Option<ActiveLongPressDrag>,
     /// Fallback handlers for cancelled `Action::LongPressDrag` `Phase::Up` events whose element
     /// left the tree, became inert/disabled, or dropped `on_long_press_drag`.
-    gone: Vec<(String, crate::el::DragFn)>,
+    gone: Vec<(types::NodePath, crate::el::DragFn)>,
     drag_data: f32,
     drag_data_xy: [f32; 2],
     drag_data_rect: [f32; 4],
@@ -130,13 +130,13 @@ impl LongPressState {
 
     #[doc(hidden)] pub fn rebind_path(&mut self, old: &str, next: &str) {
         if let Some(armed) = self.mouse_armed.as_mut().filter(|a| a.path == old) {
-            armed.path = next.to_owned();
+            armed.path = types::NodePath::from(next);
         }
         if let Some(armed) = self.touch_armed.as_mut().filter(|a| a.path == old) {
-            armed.path = next.to_owned();
+            armed.path = types::NodePath::from(next);
         }
         if let Some(active) = self.active_drag.as_mut().filter(|a| a.path == old) {
-            active.path = next.to_owned();
+            active.path = types::NodePath::from(next);
         }
     }
 
@@ -215,7 +215,7 @@ impl RuntimeCore {
         x: f32,
         y: f32,
         kind: crate::PointerKind,
-    ) -> Option<(String, Option<f64>)> {
+    ) -> Option<(types::NodePath, Option<f64>)> {
         if self.modal_blocking_point(x, y).is_some() {
             return None;
         }
@@ -230,7 +230,7 @@ impl RuntimeCore {
                 && spec.has_handler()
                 && !self.node_disabled(i)
             {
-                return spec.allows_pointer_kind(kind).then(|| (n.path.to_string(), spec.delay));
+                return spec.allows_pointer_kind(kind).then(|| (n.path.clone(), spec.delay));
             }
             at = n.parent();
         }
@@ -475,7 +475,7 @@ impl RuntimeCore {
         self.pointer.press.take_first();
 
         if let Some(ev) = point {
-            self.frame.queue.push_press(Action::LongPress(target_path.to_string(), ev), activation);
+            self.frame.queue.push_press(Action::LongPress(target_path.clone(), ev), activation);
         }
 
         if let Some(handler) = drag_handler {
@@ -508,7 +508,7 @@ impl RuntimeCore {
                 self.pointer.current_telemetry_with_touch(touch),
             );
             self.pointer.long_press.active_drag = Some(ActiveLongPressDrag {
-                path: target_path.to_string(),
+                path: target_path.clone(),
                 origin: pos,
                 pos,
                 touch,
@@ -519,7 +519,7 @@ impl RuntimeCore {
                 handler,
             });
             self.pointer.hover_dirty = true;
-            self.frame.queue.push_press(Action::LongPressDrag(target_path.to_string(), d), activation);
+            self.frame.queue.push_press(Action::LongPressDrag(target_path, d), activation);
             return Some(true);
         }
 
@@ -732,8 +732,8 @@ impl RuntimeCore {
         self.cancel_long_press_drag_with(false);
     }
 
-    #[doc(hidden)] pub fn run_long_press(&mut self, app: &mut dyn AppDriver, path: String, point: PointerEvent, one: &mut Tx) -> bool {
-        let Some(i) = self.live_long_press_index(&path, point.pointer_kind()) else { return false };
+    #[doc(hidden)] pub fn run_long_press(&mut self, app: &mut dyn AppDriver, path: &str, point: PointerEvent, one: &mut Tx) -> bool {
+        let Some(i) = self.live_long_press_index(path, point.pointer_kind()) else { return false };
         let Some(f) = self.tree.nodes[i].handlers.long_press.as_deref().and_then(|s| s.on_press.clone()) else {
             return false;
         };
@@ -744,12 +744,12 @@ impl RuntimeCore {
         true
     }
 
-    #[doc(hidden)] pub fn run_long_press_drag(&mut self, app: &mut dyn AppDriver, path: String, mut d: Drag, one: &mut Tx) -> bool {
+    #[doc(hidden)] pub fn run_long_press_drag(&mut self, app: &mut dyn AppDriver, path: &str, mut d: Drag, one: &mut Tx) -> bool {
         let gone = (d.phase == Phase::Up && d.cancelled)
-            .then(|| self.pointer.long_press.take_gone(&path))
+            .then(|| self.pointer.long_press.take_gone(path))
             .flatten();
         let Some(f) = gone.or_else(|| {
-            self.node(&path).and_then(|n| n.handlers.long_press.as_deref()?.on_drag.clone())
+            self.node(path).and_then(|n| n.handlers.long_press.as_deref()?.on_drag.clone())
         }) else {
             return false;
         };

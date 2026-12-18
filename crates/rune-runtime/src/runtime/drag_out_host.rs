@@ -84,7 +84,8 @@ impl RuntimeCore {
         let f = self.tree.nodes[idx].handlers.drag_out.clone()?;
         let item = f(app.states_ref()).filter(|item| !item.is_empty())?;
         let n = &self.tree.nodes[idx];
-        let path = n.path.to_string();
+        let node_path = n.path.clone();
+        let path = node_path.to_string();
         let r = self.offset_xywh_for_presented(
             idx,
             self.paint
@@ -108,7 +109,7 @@ impl RuntimeCore {
         let k = self.host.zoom();
         log_event!(self, "drag-out {path}");
         self.drop_drag_out_request();
-        self.frame.queue.push(Action::DragStart(path.clone()));
+        self.frame.queue.push(Action::DragStart(node_path));
         self.drop_press();
         self.pointer_leave();
         Some(crate::drag_out::DragOutStart {

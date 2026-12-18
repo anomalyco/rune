@@ -85,8 +85,12 @@ impl RuntimeCore {
             | Action::LinkHover(p, ..)
             | Action::TextHoverOffset(p, ..)
             | Action::ScrimWheelDismiss(p)
+            | Action::Drag(p, ..)
             | Action::DragRepeat(p, ..)
+            | Action::DragStart(p)
             | Action::DragEnd(p, _)
+            | Action::LongPress(p, _)
+            | Action::LongPressDrag(p, _)
             | Action::EdgeDrag(p, _) => self.path_local_only(p.as_str()),
             Action::Dismiss(p)
             | Action::ScrollSnap(p, _)
@@ -101,10 +105,6 @@ impl RuntimeCore {
             | Action::Link(p, ..)
             | Action::LinkSecondary(p, ..)
             | Action::SecondaryPress(p, ..)
-            | Action::Drag(p, ..)
-            | Action::DragStart(p)
-            | Action::LongPress(p, _)
-            | Action::LongPressDrag(p, _)
             | Action::Focus(p, ..)
             | Action::FieldMenu(p, ..)
             | Action::A11y(p, _) => self.path_local_only(p),
@@ -587,8 +587,12 @@ impl IntoIterator for ActionQueue {
         | Action::Visible(path, _)
         | Action::Intersection(path, _)
         | Action::PressingChange(path, ..)
+        | Action::Drag(path, ..)
         | Action::DragRepeat(path, ..)
+        | Action::DragStart(path)
         | Action::DragEnd(path, _)
+        | Action::LongPress(path, _)
+        | Action::LongPressDrag(path, _)
         | Action::EdgeDrag(path, _) => Some(path.as_str()),
         Action::SelectionChange(path, _)
         | Action::Press(path, ..)
@@ -598,11 +602,7 @@ impl IntoIterator for ActionQueue {
         | Action::AnyPress(path, ..)
         | Action::Link(path, ..)
         | Action::LinkSecondary(path, ..)
-        | Action::SecondaryPress(path, ..)
-        | Action::Drag(path, ..)
-        | Action::DragStart(path)
-        | Action::LongPress(path, _)
-        | Action::LongPressDrag(path, _) => Some(path),
+        | Action::SecondaryPress(path, ..) => Some(path),
         Action::Wheel(w) => w
             .chain
             .as_deref()

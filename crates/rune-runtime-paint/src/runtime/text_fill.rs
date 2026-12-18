@@ -100,8 +100,11 @@ impl PaintTextFillCoreExt for RuntimeCore {
             | Action::DoublePress(path, ..)
             | Action::MiddlePress(path, ..)
             | Action::ModifiedPress(path, ..)
-            | Action::SecondaryPress(path, ..)
-            | Action::LongPress(path, ..)
+            | Action::SecondaryPress(path, ..) => {
+                let target = self.tree.index_of_path(path)?;
+                Some(TextFillScope::Subtrees([Some(target), None]))
+            }
+            Action::LongPress(path, ..)
             | Action::LongPressDrag(path, ..)
             | Action::Drag(path, ..)
             | Action::DragStart(path) => {
