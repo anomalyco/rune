@@ -609,3 +609,126 @@ fn delta_adversarial_corruption_tampered_base_and_cow_fault_injection() {
         assert_eq!(snapshot_tree(&out_cow), snapshot_tree(&new_dir));
     }
 }
+
+#[cfg(feature = "fast-diff")]
+#[test]
+fn fast_diff_cross_codec_parity_with_pure_rust_apply() {
+    let ws = TempDir::new("fast-diff-parity");
+    let old_dir = ws.join("old");
+    let new_dir = ws.join("new");
+    fs::create_dir_all(&old_dir).unwrap();
+    fs::create_dir_all(&new_dir).unwrap();
+
+    // Skewed 256 KiB payload with a >160 KiB back-reference so libzstd -19 exercises Huffman
+    // literals, custom FSE tables, and match offsets beyond rune-zstd's 64 KiB encoder window.
+    let mut rng = SplitMix64::new(0xfa57_d1ff_0001);
+    let mut base_blob = vec![0u8; 256 * 1024];
+    for (i, b) in base_blob.iter_mut().enumerate() {
+        let r = rng.next_u64();
+        *b = if (r & 3) != 0 {
+            ((i / 7) & 0x0f) as u8
+        } else {
+            (r >> 8) as u8
+        };
+    }
+    let anchor_block = base_blob[16 * 1024..16 * 1024 + 128].to_vec();
+    let mut next_blob = Vec::with_capacity(base_blob.len() + 512);
+    next_blob.extend((0..384u16).map(|i| (i.wrapping_mul(17) ^ 0x5a) as u8));
+    next_blob.extend_from_slice(&base_blob);
+    for off in [2048usize, 70_000, 145_000, 220_000] {
+        for b in &mut next_blob[off..off + 24] {
+            *b ^= 0xa5;
+        }
+    }
+    next_blob.extend_from_slice(&anchor_block);
+
+    let mut added_blob = Vec::with_capacity(96 * 1024);
+    for i in 0..96 * 1024usize {
+        added_blob.push(b"alpha-beta-gamma-0123\n"[(i + (i / 1024)) % 22]);
+    }
+    let same_blob = b"unchanged sibling payload across versions\n";
+
+    write_file(&old_dir, "bin/shifted.bin", &base_blob, true);
+    write_file(&old_dir, "bin/same.bin", same_blob, false);
+    write_file(&new_dir, "bin/shifted.bin", &next_blob, true);
+    write_file(&new_dir, "bin/same.bin", same_blob, false);
+    write_file(&new_dir, "assets/new.txt", &added_blob, false);
+
+    let sha_from = "1111111111111111111111111111111111111111111111111111111111111111";
+    let sha_to = "2222222222222222222222222222222222222222222222222222222222222222";
+
+    for fmt in [PatchFormat::OcPatchV1, PatchFormat::RunePatchV1] {
+        let tag = fmt.as_str();
+        let patch_path = ws.join(&format!("fast-{tag}.patch"));
+        let opts = DiffOptions {
+            format: fmt,
+            zstd_level: 19,
+            zstd_threads: Some(2),
+            sort_partitions: 2,
+            from_sha256: Some(sha_from.into()),
+            to_sha256: Some(sha_to.into()),
+            ..DiffOptions::default()
+        };
+        let stats = create_patch(&old_dir, &new_dir, &patch_path, &opts).unwrap();
+        assert_eq!(
+            (
+                stats.copied_files,
+                stats.patched_files,
+                stats.replaced_files
+            ),
+            (1, 1, 1)
+        );
+
+        let raw = fs::read(&patch_path).unwrap();
+        assert_eq!(&raw[..8], fmt.magic());
+        let manifest_len = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+        let frame = &raw[12 + manifest_len..];
+        assert_eq!(&frame[..4], &rune_zstd::ZSTD_MAGIC_BYTES);
+        assert_ne!(
+            frame[4] & 0x04,
+            0,
+            "expected RFC 8878 content checksum flag"
+        );
+
+        let (detected, manifest) = inspect_patch_with_format(&patch_path).unwrap();
+        assert_eq!(detected, fmt);
+        assert_eq!(manifest.format, tag);
+        assert_eq!(manifest.from_sha256.as_deref(), Some(sha_from));
+        assert_eq!(manifest.to_sha256.as_deref(), Some(sha_to));
+
+        let out_dir = ws.join(&format!("out-{tag}"));
+        let applied = apply_patch(
+            &old_dir,
+            &patch_path,
+            &out_dir,
+            Some(sha_from),
+            Some(sha_to),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                applied.copied_files,
+                applied.patched_files,
+                applied.replaced_files
+            ),
+            (1, 1, 1)
+        );
+        assert_eq!(snapshot_tree(&out_dir), snapshot_tree(&new_dir));
+
+        let mut bad_crc = raw;
+        *bad_crc.last_mut().unwrap() ^= 0x01;
+        assert!(
+            apply_patch_reader_with(
+                &old_dir,
+                bad_crc.as_slice(),
+                &ws.join(&format!("bad-crc-{tag}")),
+                None,
+                None,
+                ApplyHooks::default(),
+            )
+            .is_err(),
+            "corrupted zstd checksum trailer must be rejected by pure-Rust apply"
+        );
+    }
+}
