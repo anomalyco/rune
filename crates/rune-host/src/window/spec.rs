@@ -25,7 +25,7 @@ pub use transient::{TransientOutcome, TransientParent};
 
 #[doc(hidden)] pub use display::{OpenAs, PlaceRequest};
 #[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
-#[doc(hidden)] pub use display::macos_visible_frame_to_work_area;
+#[doc(hidden)] pub use display::{macos_appkit_rect_to_top_down_points, macos_safe_area_insets, macos_visible_frame_to_work_area};
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)] pub use display::native_bounds_for;
 #[cfg(any(test, feature = "test-hooks", not(target_arch = "wasm32")))]
@@ -453,6 +453,8 @@ impl<S: 'static> WindowSpec<S> {
         /// Runs when the system wall clock, time zone, or sleep/wake boundary changes, like
         /// [`App::on_clock_change`].
         on_clock_change(f: fn(&mut S, crate::ClockChangeKind, &mut crate::Tx));
+        /// macOS: runs when the active Space changes, like [`App::on_active_space`].
+        on_active_space(f: fn(&mut S, &mut crate::Tx));
         /// Runs when the OS clipboard changes, like [`App::on_clipboard_change`].
         on_clipboard_change(f: fn(&mut S, &mut crate::Tx));
         /// Receives links opened with the app, like `App::on_open_url`.

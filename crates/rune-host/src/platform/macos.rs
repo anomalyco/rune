@@ -54,6 +54,7 @@ mod presentation;
 #[doc(hidden)] pub use aspect_ratio::AspectRatio;
 #[doc(hidden)] pub use geometry::{
     backing_scale, content_origin, content_rect_for_outer, current_outer_size, display_bounds,
+    display_auxiliary_top_left_area, display_auxiliary_top_right_area, display_safe_area,
     display_wide_color, display_work_area, outer_rect_for_content, outer_size, overlay_rect,
     overlay_screen_area, place_window, pointer_display, primary_screen_height, screen_bounds,
     set_outer_frame, set_window_frame, visible_area_for_rect, window_geometry,

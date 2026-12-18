@@ -233,6 +233,9 @@ pub enum WindowEvent {
     Moved { x: i32, y: i32 },
     /// Window backing scale factor changed. Always forwarded to Rune.
     ScaleFactorChanged { scale_factor: f64 },
+    /// Window moved to a different display or its backing properties changed (including when
+    /// `scale_factor` is unchanged). Always forwarded to Rune.
+    ScreenChanged,
     /// Window became occluded (`true`) or visible (`false`). Always forwarded to Rune.
     Occluded(bool),
     /// The OS or user requested closing the window. Always forwarded to Rune.
@@ -497,6 +500,7 @@ fn map_touch_phase(phase: winit::event::TouchPhase) -> TouchPhase {
         W::ScaleFactorChanged { scale_factor, .. } => {
             Some(WindowEvent::ScaleFactorChanged { scale_factor: *scale_factor })
         }
+        W::ScreenChanged => Some(WindowEvent::ScreenChanged),
         W::Occluded(occluded) => Some(WindowEvent::Occluded(*occluded)),
         W::CloseRequested => Some(WindowEvent::CloseRequested),
         _ => None,

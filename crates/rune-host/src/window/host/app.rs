@@ -229,6 +229,8 @@ pub(super) fn memory_warning_app_with_drop(
     fn queue_on_power(&mut self, event: crate::app::shell_hooks::PowerEvent) -> bool;
     fn has_clipboard_change(&self) -> bool;
     fn queue_on_clipboard_change(&mut self) -> bool;
+    fn has_active_space(&self) -> bool;
+    fn queue_on_active_space(&mut self) -> bool;
     /// Whether the app set `App::on_window_event`.
     fn has_window_event(&self) -> bool;
     /// Runs `App::on_window_event` synchronously for one translated native event.
@@ -381,6 +383,7 @@ impl dyn WindowApp + '_ {
         on_reopen: None,
         on_power: None,
         on_clipboard_change: None,
+        on_active_space: None,
         on_open_args: None,
         on_spotlight_open: None,
         on_share: None,

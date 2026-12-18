@@ -90,6 +90,7 @@ fn consumable_vs_lifecycle_event_classification() {
         WindowEvent::Resized { width: 1280, height: 720 },
         WindowEvent::Moved { x: 100, y: 200 },
         WindowEvent::ScaleFactorChanged { scale_factor: 2.0 },
+        WindowEvent::ScreenChanged,
         WindowEvent::Occluded(true),
         WindowEvent::CloseRequested,
     ];
@@ -291,6 +292,7 @@ fn from_winit_translates_pointer_wheel_touch_gestures_ime_and_lifecycle() {
         from_winit(&WEvent::Moved(PhysicalPosition::new(-10, 50)), mods, 1.0, None),
         Some(WindowEvent::Moved { x: -10, y: 50 })
     );
+    assert_eq!(from_winit(&WEvent::ScreenChanged, mods, 1.0, None), Some(WindowEvent::ScreenChanged));
     assert_eq!(from_winit(&WEvent::Occluded(true), mods, 1.0, None), Some(WindowEvent::Occluded(true)));
     assert_eq!(from_winit(&WEvent::CloseRequested, mods, 1.0, None), Some(WindowEvent::CloseRequested));
 

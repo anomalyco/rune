@@ -95,6 +95,11 @@ use super::*;
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
     DisplaysChanged,
+    /// macOS: the active Space changed (`NSWorkspaceActiveSpaceDidChangeNotification`); delivered
+    /// to every live host's `on_active_space` hook.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    ActiveSpaceChanged,
     /// macOS: coalesced screen-parameter or window-screen notification; re-check EDR headroom.
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -327,6 +332,15 @@ use super::*;
     fn invalidate_dormant_clock_memos(&mut self) {}
     /// Delivers a system wall-clock, time-zone, or sleep/wake notification to this host.
     fn clock_change(&mut self, _event_loop: &ActiveEventLoop, _kind: crate::ClockChangeKind) {}
+    /// Whether this live host watches display-change notifications (overlays with `on_displays`,
+    /// or macOS windows with `App::on_placement`).
+    fn wants_display_watch(&self) -> bool { false }
+    /// Delivers a display change event to this host (used by `OverlaySpec::on_displays`).
+    fn displays_changed(&mut self, _event_loop: &ActiveEventLoop, _event: &crate::DisplayEvent, _displays: &[crate::Display]) {}
+    /// Whether this live host watches macOS active-Space changes (`on_active_space`).
+    fn wants_active_space_watch(&self) -> bool { false }
+    /// Delivers a macOS active-Space change notification to this host.
+    fn active_space_changed(&mut self, _event_loop: &ActiveEventLoop) {}
     /// Applies what was asked of it through its handle since the last wake, now rather than
     /// when that wake arrives.
     fn apply_pending(&mut self, _event_loop: &ActiveEventLoop) {}

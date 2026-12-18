@@ -39,7 +39,7 @@ impl<T: 'static> OverlaySpec<T> {
             on_materials: None, animate_reveal: false, suspend_during_file_dialog: false, release_after: None, rest_after: crate::window::rest::REST_AFTER,
             renderer: crate::RendererKind::Gpu, pointer_edge: PointerEdgePolicy::default(), sizing: crate::ContentSizing::Fixed, min_size: None, max_size: None,
             outside_namespace: None, outside_all_outputs: false, outside_layer: None,
-            outside_hole_frame: crate::OutsideHoleFrame::Catcher, on_outside_press: None,
+            outside_hole_frame: crate::OutsideHoleFrame::Catcher, on_outside_press: None, on_displays: None, on_active_space: None,
             wayland_layer: crate::overlay::wayland_layer::WaylandLayerConfig::default(),
             wayland_surface: WaylandSurface::Layer,
             prewarm_shaders: None,
@@ -303,6 +303,12 @@ impl<T: 'static> OverlaySpec<T> {
         /// Runs when the system wall clock, time zone, or sleep/wake boundary changes, like
         /// [`App::on_clock_change`](crate::App::on_clock_change).
         on_clock_change(f: fn(&mut T, crate::ClockChangeKind, &mut crate::Tx)) => runtime.on_clock_change;
+        /// Runs inside an update transaction when connected displays change (including work area
+        /// and macOS safe-area/auxiliary notch rects), complementing [`App::on_displays`](crate::App::on_displays).
+        on_displays(f: fn(&mut T, &crate::DisplayEvent, &[crate::Display], &mut crate::Tx)) => on_displays;
+        /// macOS: runs inside an update transaction when the active Space changes, like
+        /// [`App::on_active_space`](crate::App::on_active_space).
+        on_active_space(f: fn(&mut T, &mut crate::Tx)) => on_active_space;
     }
 
     /// Fallback handler for text-field menus when native pop-ups are unavailable, like

@@ -150,6 +150,7 @@ unsafe extern "C-unwind" fn imp_did_change_backing(this: *mut AnyObject, _cmd: S
     let d = unsafe { del_ref(this) };
     let Some(d) = d else { return };
     let scale_factor = d.scale_factor();
+    d.queue_event(WindowEvent::ScreenChanged);
     if scale_factor == d.ivars().previous_scale_factor.get() { return; }
     d.ivars().previous_scale_factor.set(scale_factor);
     let mtm = d.mtm();
@@ -242,11 +243,13 @@ unsafe extern "C-unwind" fn imp_did_change_occlusion(this: *mut AnyObject, _cmd:
 unsafe extern "C-unwind" fn imp_did_change_screen(this: *mut AnyObject, _cmd: Sel, _: *mut NSNotification) {
     // SAFETY: Valid `RuneWindowDelegate` receiver on the main thread.
     let d = unsafe { del_ref(this) };
-    if let Some(d) = d
-        && d.ivars().is_simple_fullscreen.get()
-        && let Some(screen) = d.window().screen()
-    {
-        d.window().set_frame(screen.frame(), true);
+    if let Some(d) = d {
+        if d.ivars().is_simple_fullscreen.get()
+            && let Some(screen) = d.window().screen()
+        {
+            d.window().set_frame(screen.frame(), true);
+        }
+        d.queue_event(WindowEvent::ScreenChanged);
     }
 }
 

@@ -5,7 +5,7 @@ use core::ptr;
 
 use crate::cf::NSString;
 #[cfg(feature = "foundation")]
-use crate::foundation::{NSArray, NSDictionary};
+use crate::foundation::{NSArray, NSDictionary, NSEdgeInsets};
 use crate::macros::{opt_ptr, responds_to};
 use crate::retained::Retained;
 use crate::runtime::{
@@ -410,6 +410,43 @@ impl NSScreen {
         }
         // SAFETY: Verified above that `obj` responds to `maximumFramesPerSecond`.
         Some(unsafe { msg_send![obj, maximumFramesPerSecond] })
+    }
+
+    /// Returns `safeAreaInsets` in logical points (macOS 12+; `None` if unavailable).
+    #[cfg(feature = "foundation")]
+    #[inline]
+    pub fn safe_area_insets(&self) -> Option<NSEdgeInsets> {
+        let obj = self.as_objc_ptr();
+        // SAFETY: `self` is a valid `NSScreen`.
+        if !unsafe { responds_to(obj, sel!(safeAreaInsets)) } {
+            return None;
+        }
+        // SAFETY: Verified above that `obj` responds to `safeAreaInsets`.
+        Some(unsafe { msg_send![obj, safeAreaInsets] })
+    }
+
+    /// Returns `auxiliaryTopLeftArea` in global bottom-up points (macOS 12+; `None` if unavailable).
+    #[inline]
+    pub fn auxiliary_top_left_area(&self) -> Option<NSRect> {
+        let obj = self.as_objc_ptr();
+        // SAFETY: `self` is a valid `NSScreen`.
+        if !unsafe { responds_to(obj, sel!(auxiliaryTopLeftArea)) } {
+            return None;
+        }
+        // SAFETY: Verified above that `obj` responds to `auxiliaryTopLeftArea`.
+        Some(unsafe { msg_send![obj, auxiliaryTopLeftArea] })
+    }
+
+    /// Returns `auxiliaryTopRightArea` in global bottom-up points (macOS 12+; `None` if unavailable).
+    #[inline]
+    pub fn auxiliary_top_right_area(&self) -> Option<NSRect> {
+        let obj = self.as_objc_ptr();
+        // SAFETY: `self` is a valid `NSScreen`.
+        if !unsafe { responds_to(obj, sel!(auxiliaryTopRightArea)) } {
+            return None;
+        }
+        // SAFETY: Verified above that `obj` responds to `auxiliaryTopRightArea`.
+        Some(unsafe { msg_send![obj, auxiliaryTopRightArea] })
     }
 }
 

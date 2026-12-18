@@ -6,7 +6,7 @@ use crate::windows::Display;
 
 #[cfg(target_os = "macos")]
 #[path = "macos.rs"]
-mod macos;
+#[doc(hidden)] pub mod macos;
 #[cfg(target_os = "windows")]
 #[path = "win32.rs"]
 #[doc(hidden)] pub mod win32;
@@ -21,7 +21,8 @@ pub enum DisplayEvent {
     Added(Display),
     /// A previously connected display was disconnected or deactivated.
     Removed(Display),
-    /// A connected display's geometry, scale, name, or primary status changed.
+    /// A connected display's geometry (including work area and macOS safe-area/auxiliary notch
+    /// rects), scale, name, or primary status changed.
     Changed(Display),
 }
 
@@ -84,6 +85,29 @@ impl<'k, 'a> KeyIndex<'k, 'a> {
     }
 }
 
+/// Extra per-display geometry sampled alongside [`Display`] for `App::on_displays` diffing
+/// without adding fields to the public [`Display`] struct.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[doc(hidden)] pub struct DisplayGeometrySnapshot {
+    pub work_area: ((i32, i32), (u32, u32)),
+    pub safe_area: [f32; 4],
+    pub auxiliary_top_left: Option<[f64; 4]>,
+    pub auxiliary_top_right: Option<[f64; 4]>,
+}
+
+impl DisplayGeometrySnapshot {
+    /// Captures `display`'s work area and (on macOS) safe-area and auxiliary notch rects.
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
+    #[doc(hidden)] pub fn capture(display: &Display) -> Self {
+        Self {
+            work_area: display.work_area(),
+            safe_area: display.safe_area(),
+            auxiliary_top_left: display.auxiliary_top_left_area(),
+            auxiliary_top_right: display.auxiliary_top_right_area(),
+        }
+    }
+}
+
 fn display_changed(a: &Display, b: &Display) -> bool {
     a.name != b.name
         || a.position != b.position
@@ -92,11 +116,12 @@ fn display_changed(a: &Display, b: &Display) -> bool {
         || a.primary != b.primary
 }
 
-/// Computes the ordered display change events transitioning from `previous` to `current`:
-/// removals first (in `previous` order), then changes (in `current` order), then additions
-/// (in `current` order).
-#[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
-#[doc(hidden)] pub fn diff_displays(previous: &[Display], current: &[Display]) -> Vec<DisplayEvent> {
+fn diff_displays_inner(
+    previous: &[Display],
+    previous_geometry: Option<&[DisplayGeometrySnapshot]>,
+    current: &[Display],
+    current_geometry: Option<&[DisplayGeometrySnapshot]>,
+) -> Vec<DisplayEvent> {
     let prev_keys = build_keys(previous);
     let curr_keys = build_keys(current);
 
@@ -110,12 +135,16 @@ fn display_changed(a: &Display, b: &Display) -> bool {
             events.push(DisplayEvent::Removed(prev.clone()));
         }
     }
-    // 2. Changes for displays that stayed connected with updated properties.
+    // 2. Changes for displays that stayed connected with updated properties or geometry.
     for (i, curr) in current.iter().enumerate() {
-        if let Some(pi) = prev_index.get(&curr_keys[i])
-            && display_changed(&previous[pi], curr)
-        {
-            events.push(DisplayEvent::Changed(curr.clone()));
+        if let Some(pi) = prev_index.get(&curr_keys[i]) {
+            let geom_changed = match (previous_geometry, current_geometry) {
+                (Some(pg), Some(cg)) => pg.get(pi) != cg.get(i),
+                _ => false,
+            };
+            if display_changed(&previous[pi], curr) || geom_changed {
+                events.push(DisplayEvent::Changed(curr.clone()));
+            }
         }
     }
     // 3. Additions last.
@@ -125,6 +154,26 @@ fn display_changed(a: &Display, b: &Display) -> bool {
         }
     }
     events
+}
+
+/// Computes the ordered display change events transitioning from `previous` to `current`:
+/// removals first (in `previous` order), then changes (in `current` order), then additions
+/// (in `current` order).
+#[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
+#[doc(hidden)] pub fn diff_displays(previous: &[Display], current: &[Display]) -> Vec<DisplayEvent> {
+    diff_displays_inner(previous, None, current, None)
+}
+
+/// Like [`diff_displays`], also emitting [`DisplayEvent::Changed`] when a display's sampled
+/// [`DisplayGeometrySnapshot`] (work area, macOS safe area, or auxiliary notch rects) changed.
+#[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
+#[doc(hidden)] pub fn diff_displays_with_geometry(
+    previous: &[Display],
+    previous_geometry: &[DisplayGeometrySnapshot],
+    current: &[Display],
+    current_geometry: &[DisplayGeometrySnapshot],
+) -> Vec<DisplayEvent> {
+    diff_displays_inner(previous, Some(previous_geometry), current, Some(current_geometry))
 }
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
@@ -150,8 +199,15 @@ fn display_changed(a: &Display, b: &Display) -> bool {
 #[doc(hidden)] pub struct DisplayWatch {
     #[doc(hidden)] pub hooks: Vec<crate::app::OnDisplays>,
     #[doc(hidden)] pub last: Vec<Display>,
+    #[doc(hidden)] pub last_geometry: Vec<DisplayGeometrySnapshot>,
+    #[doc(hidden)] pub has_host_hooks: bool,
     #[doc(hidden)] pub started: bool,
     #[doc(hidden)] pub platform: PlatformWatch,
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+fn capture_all(displays: &[Display]) -> Vec<DisplayGeometrySnapshot> {
+    displays.iter().map(DisplayGeometrySnapshot::capture).collect()
 }
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
@@ -164,6 +220,10 @@ impl DisplayWatch {
         is_windows || !hooks_empty
     }
 
+    fn has_watchers(&self) -> bool {
+        !self.hooks.is_empty() || self.has_host_hooks
+    }
+
     /// Registers `hooks` and starts the platform display watch on the first registration
     /// (and unconditionally on Windows so `WM_DISPLAYCHANGE` always revalidates surfaces).
     #[doc(hidden)] pub fn add_hooks(
@@ -172,27 +232,55 @@ impl DisplayWatch {
         event_loop: &winit::event_loop::ActiveEventLoop,
         initial: Option<&[Display]>,
         proxy: &winit::event_loop::EventLoopProxy<crate::window::WakeEvent>,
-    ) {
-        let had_hooks = !self.hooks.is_empty();
+    ) -> Vec<DisplayEvent> {
+        let had_watchers = self.has_watchers();
         self.hooks.extend(hooks);
-        if !Self::should_start_platform(self.hooks.is_empty(), cfg!(target_os = "windows")) {
-            return;
+        self.ensure_started(had_watchers, event_loop, initial, proxy)
+    }
+
+    /// Updates whether any live host (such as an overlay with `OverlaySpec::on_displays`, or a
+    /// macOS window with `App::on_placement`) wants display-change notifications, starting the
+    /// platform watcher on the first subscriber.
+    #[doc(hidden)] pub fn sync_hosts(
+        &mut self,
+        hosts: &[Option<Box<dyn crate::window::AnyHost>>],
+        event_loop: &winit::event_loop::ActiveEventLoop,
+        initial: Option<&[Display]>,
+        proxy: &winit::event_loop::EventLoopProxy<crate::window::WakeEvent>,
+    ) -> Vec<DisplayEvent> {
+        let had_watchers = self.has_watchers();
+        self.has_host_hooks = hosts.iter().flatten().any(|h| !h.finished() && h.wants_display_watch());
+        self.ensure_started(had_watchers, event_loop, initial, proxy)
+    }
+
+    fn ensure_started(
+        &mut self,
+        had_watchers: bool,
+        event_loop: &winit::event_loop::ActiveEventLoop,
+        initial: Option<&[Display]>,
+        proxy: &winit::event_loop::EventLoopProxy<crate::window::WakeEvent>,
+    ) -> Vec<DisplayEvent> {
+        if !Self::should_start_platform(!self.has_watchers(), cfg!(target_os = "windows")) {
+            return Vec::new();
         }
         if !self.started {
             self.started = true;
-            self.start_platform(event_loop, initial, proxy);
-        } else if !had_hooks && !self.hooks.is_empty() {
+            self.start_platform(event_loop, initial, proxy)
+        } else if !had_watchers && self.has_watchers() {
             let first_read = super::read(event_loop);
-            self.seed_from_first_read(initial, first_read);
+            self.seed_from_first_read(initial, first_read)
+        } else {
+            Vec::new()
         }
     }
 
+    #[allow(clippy::needless_return)]
     fn start_platform(
         &mut self,
         event_loop: &winit::event_loop::ActiveEventLoop,
         initial: Option<&[Display]>,
         proxy: &winit::event_loop::EventLoopProxy<crate::window::WakeEvent>,
-    ) {
+    ) -> Vec<DisplayEvent> {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         {
             let _ = proxy;
@@ -203,15 +291,15 @@ impl DisplayWatch {
                 {
                     let first_read = super::read_from_wayland_watch(event_loop, &watch);
                     self.platform = PlatformWatch::Wayland(watch);
-                    self.seed_from_optional_first_read(initial, first_read, || super::collect(event_loop));
-                    return;
+                    return self.seed_from_optional_first_read(initial, first_read, || super::collect(event_loop));
                 }
                 self.last = initial.map_or_else(|| super::collect(event_loop), <[Display]>::to_vec);
-            } else {
-                self.platform = PlatformWatch::X11;
-                let first_read = super::read(event_loop);
-                self.seed_from_first_read(initial, first_read);
+                self.last_geometry = capture_all(&self.last);
+                return Vec::new();
             }
+            self.platform = PlatformWatch::X11;
+            let first_read = super::read(event_loop);
+            return self.seed_from_first_read(initial, first_read);
         }
         #[cfg(target_os = "windows")]
         {
@@ -222,10 +310,11 @@ impl DisplayWatch {
             if let Some(watch) = win32::Win32DisplayWatch::new(wake) {
                 self.platform = PlatformWatch::Win32(watch);
             }
-            if !self.hooks.is_empty() {
+            if self.has_watchers() {
                 let first_read = super::read(event_loop);
-                self.seed_from_first_read(initial, first_read);
+                return self.seed_from_first_read(initial, first_read);
             }
+            return Vec::new();
         }
         #[cfg(target_os = "macos")]
         {
@@ -237,7 +326,7 @@ impl DisplayWatch {
                 self.platform = PlatformWatch::MacOS(watch);
             }
             let first_read = super::read(event_loop);
-            self.seed_from_first_read(initial, first_read);
+            return self.seed_from_first_read(initial, first_read);
         }
         #[cfg(not(any(
             target_os = "windows",
@@ -247,6 +336,8 @@ impl DisplayWatch {
         {
             let _ = proxy;
             self.last = initial.map_or_else(|| super::collect(event_loop), <[Display]>::to_vec);
+            self.last_geometry = capture_all(&self.last);
+            Vec::new()
         }
     }
 
@@ -259,15 +350,18 @@ impl DisplayWatch {
         &mut self,
         initial: Option<&[Display]>,
         first_read: Vec<Display>,
-    ) {
+    ) -> Vec<DisplayEvent> {
         match initial {
             Some(initial) => {
                 self.last = initial.to_vec();
-                self.apply_snapshot(first_read);
+                self.last_geometry = capture_all(&self.last);
+                self.apply_snapshot(first_read)
             }
             None => {
                 super::remember(&first_read);
+                self.last_geometry = capture_all(&first_read);
                 self.last = first_read;
+                Vec::new()
             }
         }
     }
@@ -284,12 +378,13 @@ impl DisplayWatch {
         initial: Option<&[Display]>,
         first_read: Vec<Display>,
         fallback: impl FnOnce() -> Vec<Display>,
-    ) {
+    ) -> Vec<DisplayEvent> {
         if first_read.is_empty() {
             self.last = initial.map_or_else(fallback, <[Display]>::to_vec);
-            return;
+            self.last_geometry = capture_all(&self.last);
+            return Vec::new();
         }
-        self.seed_from_first_read(initial, first_read);
+        self.seed_from_first_read(initial, first_read)
     }
 
     /// Output topology updates arrive directly on `rune-window`'s primary Wayland queue, so
@@ -305,8 +400,8 @@ impl DisplayWatch {
 
     /// Driven from `Windows::about_to_wait` to dispatch Wayland output watch events and inspect
     /// X11's winit-cached monitor list without extra threads or roundtrips.
-    #[doc(hidden)] pub fn poll(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
-        if self.hooks.is_empty() {
+    #[doc(hidden)] pub fn poll(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) -> Vec<DisplayEvent> {
+        if !self.has_watchers() {
             #[cfg(all(target_os = "linux", feature = "x11"))]
             if !crate::window::is_wayland(event_loop)
                 && crate::window::shell_hooks::desktop_pointer_has_active_subscribers()
@@ -316,30 +411,38 @@ impl DisplayWatch {
             }
             #[cfg(not(all(target_os = "linux", feature = "x11")))]
             let _ = event_loop;
-            return;
+            return Vec::new();
         }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         match &mut self.platform {
             PlatformWatch::Wayland(watch) => {
                 if watch.take_changed() {
                     let current = super::read_from_wayland_watch(event_loop, watch);
-                    self.apply_snapshot(current);
+                    return self.apply_snapshot(current);
                 }
             }
             PlatformWatch::X11 => {
                 let current = super::read(event_loop);
-                self.apply_snapshot(current);
+                // Avoid per-wake synchronous `_NET_WORKAREA` XCB roundtrips when cached RandR
+                // monitor metadata is unchanged.
+                let events = diff_displays(&self.last, &current);
+                if !events.is_empty() {
+                    let geometry = capture_all(&current);
+                    self.commit_snapshot(current, geometry, &events);
+                    return events;
+                }
             }
             PlatformWatch::None => {}
         }
         #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
         let _ = event_loop;
+        Vec::new()
     }
 
     /// Driven from `WakeEvent::DisplaysChanged` (Windows / macOS) to re-query displays, refresh
     /// the synchronized primary-display metrics snapshot (even with zero `on_displays` hooks),
     /// and notify hooks of any removals, changes, or additions.
-    #[doc(hidden)] pub fn refresh(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
+    #[doc(hidden)] pub fn refresh(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) -> Vec<DisplayEvent> {
         #[cfg(target_os = "windows")]
         if let PlatformWatch::Win32(watch) = &self.platform {
             watch.clear_queued();
@@ -349,24 +452,53 @@ impl DisplayWatch {
             watch.clear_queued();
         }
         let current = super::read(event_loop);
-        if self.hooks.is_empty() {
+        if !self.has_watchers() {
             super::remember(&current);
+            self.last_geometry = capture_all(&current);
             self.last = current;
-            return;
+            return Vec::new();
         }
-        self.apply_snapshot(current);
+        self.apply_snapshot(current)
     }
 
-    /// Diffs `current` against `self.last`; when anything changed, updates `rune::displays()`
-    /// first and invokes every registered hook with removals, then changes, then additions.
-    #[doc(hidden)] pub fn apply_snapshot(&mut self, current: Vec<Display>) {
-        let events = diff_displays(&self.last, &current);
+    /// Diffs `current` (including sampled work area and macOS safe-area/auxiliary notch geometry)
+    /// against `self.last`; when anything changed, updates `rune::displays()` first and invokes
+    /// every registered hook with removals, then changes, then additions.
+    #[doc(hidden)] pub fn apply_snapshot(&mut self, current: Vec<Display>) -> Vec<DisplayEvent> {
+        let geometry = capture_all(&current);
+        self.apply_snapshot_with_geometry(current, geometry)
+    }
+
+    /// Like [`apply_snapshot`](Self::apply_snapshot), using caller-supplied `current_geometry`
+    /// snapshots (aligned 1:1 with `current`) instead of re-querying the OS.
+    #[doc(hidden)] pub fn apply_snapshot_with_geometry(
+        &mut self,
+        current: Vec<Display>,
+        current_geometry: Vec<DisplayGeometrySnapshot>,
+    ) -> Vec<DisplayEvent> {
+        let events = diff_displays_with_geometry(
+            &self.last,
+            &self.last_geometry,
+            &current,
+            &current_geometry,
+        );
         if events.is_empty() {
-            return;
+            return events;
         }
+        self.commit_snapshot(current, current_geometry, &events);
+        events
+    }
+
+    fn commit_snapshot(
+        &mut self,
+        current: Vec<Display>,
+        current_geometry: Vec<DisplayGeometrySnapshot>,
+        events: &[DisplayEvent],
+    ) {
         super::remember(&current);
         self.last = current;
-        for event in &events {
+        self.last_geometry = current_geometry;
+        for event in events {
             for hook in &mut self.hooks {
                 hook(event, &self.last);
             }
@@ -378,6 +510,8 @@ impl DisplayWatch {
     #[doc(hidden)] pub fn shutdown(&mut self) {
         self.platform = PlatformWatch::None;
         self.hooks.clear();
+        self.last_geometry.clear();
+        self.has_host_hooks = false;
         self.started = false;
     }
 
@@ -386,9 +520,12 @@ impl DisplayWatch {
         initial: Vec<Display>,
         hook: impl FnMut(&DisplayEvent, &[Display]) + 'static,
     ) -> Self {
+        let last_geometry = capture_all(&initial);
         Self {
             hooks: vec![Box::new(hook)],
             last: initial,
+            last_geometry,
+            has_host_hooks: false,
             started: true,
             platform: PlatformWatch::None,
         }
@@ -400,6 +537,8 @@ impl DisplayWatch {
         Some(Self {
             hooks: Vec::new(),
             last: Vec::new(),
+            last_geometry: Vec::new(),
+            has_host_hooks: false,
             started: true,
             platform: PlatformWatch::Win32(watch),
         })
@@ -418,5 +557,81 @@ impl DisplayWatch {
         if let PlatformWatch::Win32(watch) = &self.platform {
             watch.clear_queued();
         }
+    }
+}
+
+/// Lazy zero-polling macOS observer for `NSWorkspaceActiveSpaceDidChangeNotification`, driving
+/// `App::on_active_space`, `WindowSpec::on_active_space`, and `OverlaySpec::on_active_space`.
+/// No-op on other platforms.
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[derive(Default)]
+#[doc(hidden)] pub struct ActiveSpaceWatch {
+    #[doc(hidden)] pub started: bool,
+    #[cfg(target_os = "macos")]
+    platform: Option<macos::MacActiveSpaceWatch>,
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+impl ActiveSpaceWatch {
+    #[doc(hidden)] pub fn sync(
+        &mut self,
+        hosts: &[Option<Box<dyn crate::window::AnyHost>>],
+        proxy: &winit::event_loop::EventLoopProxy<crate::window::WakeEvent>,
+    ) {
+        self.sync_with(hosts, |this| this.start_platform(proxy));
+    }
+
+    #[doc(hidden)] pub fn sync_with(
+        &mut self,
+        hosts: &[Option<Box<dyn crate::window::AnyHost>>],
+        start: impl FnOnce(&mut Self) -> bool,
+    ) {
+        let needed = hosts.iter().flatten().any(|h| !h.finished() && h.wants_active_space_watch());
+        if !needed {
+            self.shutdown();
+            return;
+        }
+        if !self.started {
+            self.started = start(self);
+        }
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+    fn start_platform(
+        &mut self,
+        proxy: &winit::event_loop::EventLoopProxy<crate::window::WakeEvent>,
+    ) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            let wake_proxy = proxy.clone();
+            let wake = std::sync::Arc::new(move || {
+                wake_proxy.send_event(crate::window::WakeEvent::ActiveSpaceChanged).ok();
+            });
+            if let Some(watch) = macos::MacActiveSpaceWatch::new(wake) {
+                self.platform = Some(watch);
+                true
+            } else {
+                false
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    #[doc(hidden)] pub fn clear_queued(&self) {
+        #[cfg(target_os = "macos")]
+        if let Some(watch) = &self.platform {
+            watch.clear_queued();
+        }
+    }
+
+    #[doc(hidden)] pub fn shutdown(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            self.platform = None;
+        }
+        self.started = false;
     }
 }

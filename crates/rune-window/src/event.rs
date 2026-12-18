@@ -253,6 +253,8 @@ pub enum WindowEvent {
     Touch(Touch),
     /// Display scale factor changed; caller may synchronously adjust the inner size.
     ScaleFactorChanged { scale_factor: f64, inner_size_writer: InnerSizeWriter },
+    /// Window moved to a different display or its backing properties changed.
+    ScreenChanged,
     /// System light/dark theme changed for this window.
     ThemeChanged(Theme),
     /// Window became completely occluded (`true`) or visible again (`false`).

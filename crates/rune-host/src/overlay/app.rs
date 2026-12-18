@@ -41,6 +41,10 @@ use crate::window::DriverBridge;
         allow(dead_code)
     )]
     fn notify_outside_press(&mut self, button: crate::PointerButton) -> bool;
+    fn has_on_displays(&self) -> bool;
+    fn notify_displays(&mut self, event: &crate::DisplayEvent, displays: &[crate::Display]) -> bool;
+    fn has_on_active_space(&self) -> bool;
+    fn notify_active_space(&mut self) -> bool;
     /// Drains queued typed updates into `rt`, returning `(queued, updated)`.
     fn drain_updates(&mut self) -> (bool, bool);
     /// Closes the typed `updates` queue and drops all pending updates unrun outside the mutex.
@@ -330,6 +334,31 @@ impl<T: 'static> Drop for AfterCommittedSlot<T> {
     true
 }
 
+#[doc(hidden)] pub fn notify_displays<T: 'static>(
+    rt: &mut Runtime<T>,
+    cb: Option<fn(&mut T, &crate::DisplayEvent, &[crate::Display], &mut Tx)>,
+    event: &crate::DisplayEvent,
+    displays: &[crate::Display],
+) -> bool {
+    let Some(f) = cb else { return false };
+    rt.update(|state, tx| f(state, event, displays, tx));
+    true
+}
+
+#[doc(hidden)] pub fn notify_active_space<T: 'static>(
+    rt: &mut Runtime<T>,
+    cb: Option<fn(&mut T, &mut Tx)>,
+) -> bool {
+    let Some(f) = cb else { return false };
+    rt.update(|state, tx| {
+        #[cfg(feature = "hot")]
+        crate::app::tooling_hooks::patched_or_original!("on_active_space", f, state, tx);
+        #[cfg(not(feature = "hot"))]
+        f(state, tx);
+    });
+    true
+}
+
 #[doc(hidden)] pub fn drain_shared_updates<T: 'static>(rt: &mut Runtime<T>, shared: &Shared<T>) -> (bool, bool) {
     let updates = crate::sync::lock_unpoisoned(&shared.updates).take();
     let queued = !updates.is_empty();
@@ -378,6 +407,26 @@ macro_rules! impl_overlay_app {
 
             fn notify_outside_press(&mut self, button: $crate::input::canvas_input::PointerButton) -> bool {
                 notify_callback(&mut $($deref)? self.rt, self.on_outside_press, button)
+            }
+
+            fn has_on_displays(&self) -> bool {
+                self.on_displays.is_some()
+            }
+
+            fn notify_displays(
+                &mut self,
+                event: &$crate::window::displays::DisplayEvent,
+                displays: &[$crate::window::spec::Display],
+            ) -> bool {
+                $crate::overlay::app::notify_displays(&mut $($deref)? self.rt, self.on_displays, event, displays)
+            }
+
+            fn has_on_active_space(&self) -> bool {
+                self.on_active_space.is_some()
+            }
+
+            fn notify_active_space(&mut self) -> bool {
+                $crate::overlay::app::notify_active_space(&mut $($deref)? self.rt, self.on_active_space)
             }
 
             fn drain_updates(&mut self) -> (bool, bool) {
@@ -524,6 +573,8 @@ pub use crate::impl_overlay_app;
     #[doc(hidden)] pub setup: Option<fn(&mut T, Waker)>,
     #[doc(hidden)] pub on_availability: Option<fn(&mut T, Availability, &mut Tx)>,
     #[doc(hidden)] pub on_outside_press: Option<fn(&mut T, crate::PointerButton, &mut Tx)>,
+    #[doc(hidden)] pub on_displays: Option<fn(&mut T, &crate::DisplayEvent, &[crate::Display], &mut Tx)>,
+    #[doc(hidden)] pub on_active_space: Option<fn(&mut T, &mut Tx)>,
     #[doc(hidden)] pub shared: Arc<Shared<T>>,
     #[doc(hidden)] pub after_hidden_slot: AfterHiddenSlot<T>,
     #[doc(hidden)] pub after_presented_slot: AfterPresentedSlot<T>,

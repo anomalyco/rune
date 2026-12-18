@@ -56,9 +56,12 @@ impl Windows {
                 this.dev_state = Some(bridge);
             }
             this.on_display_close.extend(on_display_close);
-            this.display_watch.add_hooks(on_displays, event_loop, Some(&displays), &this.proxy);
+            let init_display_events = this.display_watch.add_hooks(on_displays, event_loop, Some(&displays), &this.proxy);
             this.session_lock.resumed(event_loop, &this.proxy);
             this.connect_overlays(overlays, event_loop);
+            let overlay_display_events = this.display_watch.sync_hosts(&this.hosts, event_loop, Some(&displays), &this.proxy);
+            this.on_display_events(event_loop, &init_display_events);
+            this.on_display_events(event_loop, &overlay_display_events);
             // A launch with no window makes its menu bar now; a window's first frame made it.
             #[cfg(target_os = "macos")]
             crate::overlay::runtime_hooks::shell_presenters::native_menu_bar_ready();
@@ -92,6 +95,7 @@ impl Windows {
                 }));
             }
             app_events::install_quit(&this.hosts, &this.proxy);
+            this.active_space_watch.sync(&this.hosts, &this.proxy);
             this.power_watch.sync(&this.hosts, &this.proxy);
             this.clipboard_watch.sync(&this.hosts, &this.proxy);
             this.memory_pressure.start(&this.proxy);
@@ -145,7 +149,8 @@ impl Windows {
             #[cfg(target_os = "macos")]
             crate::platform::app_icon::settle();
             if !event_loop.exiting() {
-                this.display_watch.poll(event_loop);
+                let display_events = this.display_watch.poll(event_loop);
+                this.on_display_events(event_loop, &display_events);
                 this.session_lock.poll(event_loop);
                 for host in this.hosts.iter_mut().flatten() {
                     host.poll_file_dialog();
@@ -209,6 +214,7 @@ impl Windows {
                 if let Some(status) = this.network_watch.latest() {
                     this.network_status(event_loop, status);
                 }
+                this.active_space_watch.sync(&this.hosts, &this.proxy);
                 this.clock_watch.sync(&mut this.hosts, &this.proxy);
             }
             if !event_loop.exiting() && !this.retired_gpus.is_empty() {
@@ -351,6 +357,7 @@ impl Windows {
         }
         self.session_lock.exiting();
         self.display_watch.shutdown();
+        self.active_space_watch.shutdown();
         self.power_watch.shutdown();
         self.clipboard_watch.shutdown();
         self.memory_pressure.shutdown();

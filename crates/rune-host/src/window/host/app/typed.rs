@@ -36,6 +36,7 @@ use crate::window::shell_hooks::{OnOpenArgs, ShortcutsGuard};
     #[doc(hidden)] pub on_reopen: Option<fn(&mut S, bool, &mut Tx) -> bool>,
     #[doc(hidden)] pub on_power: Option<crate::app::OnPower<S>>,
     #[doc(hidden)] pub on_clipboard_change: Option<OnClipboardChange<S>>,
+    #[doc(hidden)] pub on_active_space: Option<crate::app::OnActiveSpace<S>>,
     #[doc(hidden)] pub on_open_args: Option<OnOpenArgs<S>>,
     #[doc(hidden)] pub on_spotlight_open: Option<crate::app::OnSpotlightOpen<S>>,
     #[doc(hidden)] pub on_share: Option<OnShare<S>>,
@@ -77,6 +78,7 @@ impl<S: 'static> TypedWindowApp<S> {
             on_reopen: None,
             on_power: None,
             on_clipboard_change: None,
+            on_active_space: None,
             on_open_args: None,
             on_spotlight_open: None,
             on_share: None,
@@ -145,6 +147,7 @@ impl<S: 'static> TypedWindowApp<S> {
             on_reopen: None,
             on_power: None,
             on_clipboard_change: None,
+            on_active_space: None,
             on_open_args: None,
             on_spotlight_open: None,
             on_share: None,
@@ -168,6 +171,7 @@ impl<S: 'static> TypedWindowApp<S> {
             app.on_close_request, app.on_quit_request, app.on_open_failed, app.on_close, app.on_rest, app.on_memory_warning, app.on_active_trim, app.on_reopen, app.on_power, app.on_clipboard_change, app.on_quit, app.on_quit_cleanup, app.keep_visible_during_quit_cleanup,
         );
         let on_quit_key = app.on_quit_key;
+        let on_active_space = app.on_active_space;
         let on_open_args = app.on_open_args.take();
         let on_spotlight_open = app.on_spotlight_open.take();
         let on_share = app.on_share.take();
@@ -195,7 +199,7 @@ impl<S: 'static> TypedWindowApp<S> {
         };
         let turn_scope = rt.take_turn_scope();
         Self {
-            rt, shared, shared_waker: waker, shared_defaults: Some(shared_defaults), comp, on_frame_drawn: None, on_close_request, on_quit_request, on_quit_key, on_open_failed, on_close, on_rest, on_memory_warning, on_active_trim, on_quit, on_quit_cleanup, keep_visible_during_quit_cleanup, on_reopen, on_power, on_clipboard_change, on_open_args, on_spotlight_open, on_share, on_services, on_window_event, on_geometry, on_placement, on_edr, turn_scope, turn_scope_key: None,
+            rt, shared, shared_waker: waker, shared_defaults: Some(shared_defaults), comp, on_frame_drawn: None, on_close_request, on_quit_request, on_quit_key, on_open_failed, on_close, on_rest, on_memory_warning, on_active_trim, on_quit, on_quit_cleanup, keep_visible_during_quit_cleanup, on_reopen, on_power, on_clipboard_change, on_active_space, on_open_args, on_spotlight_open, on_share, on_services, on_window_event, on_geometry, on_placement, on_edr, turn_scope, turn_scope_key: None,
             keep_layout, kept_layout: layout_seed,
             #[cfg(all(debug_assertions, not(target_os = "android")))]
             dev_state,
@@ -426,6 +430,20 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
             crate::app::tooling_hooks::patched_or_original!("on_power", f, s, event, tx);
             #[cfg(not(feature = "hot"))]
             f(s, event, tx);
+            true
+        }));
+        true
+    }
+
+    fn has_active_space(&self) -> bool { self.on_active_space.is_some() }
+
+    fn queue_on_active_space(&mut self) -> bool {
+        let Some(f) = self.on_active_space else { return false };
+        self.shared.queue_update(Box::new(move |s, tx| {
+            #[cfg(feature = "hot")]
+            crate::app::tooling_hooks::patched_or_original!("on_active_space", f, s, tx);
+            #[cfg(not(feature = "hot"))]
+            f(s, tx);
             true
         }));
         true

@@ -479,6 +479,8 @@ pub struct OverlaySpec<T: 'static> {
     #[doc(hidden)] pub outside_layer: Option<crate::WaylandLayer>,
     #[doc(hidden)] pub outside_hole_frame: OutsideHoleFrame,
     #[doc(hidden)] pub on_outside_press: Option<fn(&mut T, crate::PointerButton, &mut crate::Tx)>,
+    #[doc(hidden)] pub on_displays: Option<fn(&mut T, &crate::DisplayEvent, &[crate::Display], &mut crate::Tx)>,
+    #[doc(hidden)] pub on_active_space: Option<fn(&mut T, &mut crate::Tx)>,
     #[doc(hidden)] pub wayland_layer: crate::overlay::wayland_layer::WaylandLayerConfig,
     #[doc(hidden)] pub wayland_surface: WaylandSurface,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]

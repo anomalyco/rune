@@ -278,6 +278,51 @@ unsafe extern "C" { fn CGDisplayBounds(display: u32) -> NSRect; }
     })
 }
 
+/// Safe-area insets (`NSScreen.safeAreaInsets`, macOS 12+) of the connected macOS screen matching
+/// `id`, in `[top, right, bottom, left]` logical points.
+#[doc(hidden)] pub fn display_safe_area(id: u32) -> [f32; 4] {
+    if !NSThread::is_main_thread() {
+        return [0.0; 4];
+    }
+    autoreleasepool(|| {
+        rune_screens()
+            .into_iter()
+            .find(|s| rune_screen_id(s) == id)
+            .and_then(|s| s.safe_area_insets())
+            .map_or([0.0; 4], |i| {
+                crate::window::spec::macos_safe_area_insets(i.top, i.left, i.bottom, i.right)
+            })
+    })
+}
+
+fn display_auxiliary_area(id: u32, read: fn(&NSScreen) -> Option<NSRect>) -> Option<[f64; 4]> {
+    if !NSThread::is_main_thread() {
+        return None;
+    }
+    autoreleasepool(|| {
+        let screens = rune_screens();
+        let primary_height = screens.first()?.frame().size.height;
+        let screen = screens.iter().find(|s| rune_screen_id(s) == id)?;
+        let rect = read(screen)?;
+        crate::window::spec::macos_appkit_rect_to_top_down_points(
+            primary_height,
+            [rect.origin.x, rect.origin.y, rect.size.width, rect.size.height],
+        )
+    })
+}
+
+/// Unobstructed top-left area beside the camera housing (`NSScreen.auxiliaryTopLeftArea`,
+/// macOS 12+) in global top-down logical points, or `None` when absent.
+#[doc(hidden)] pub fn display_auxiliary_top_left_area(id: u32) -> Option<[f64; 4]> {
+    display_auxiliary_area(id, NSScreen::auxiliary_top_left_area)
+}
+
+/// Unobstructed top-right area beside the camera housing (`NSScreen.auxiliaryTopRightArea`,
+/// macOS 12+) in global top-down logical points, or `None` when absent.
+#[doc(hidden)] pub fn display_auxiliary_top_right_area(id: u32) -> Option<[f64; 4]> {
+    display_auxiliary_area(id, NSScreen::auxiliary_top_right_area)
+}
+
 /// Connected macOS displays' global top-left point bounds (`CGDisplayBounds`) and backing scale
 /// factors, plus `NSScreen::mainScreen`'s backing scale as the fallback scale.
 #[allow(unsafe_code)]
