@@ -156,10 +156,17 @@ impl MetalQueue {
     pub(super) fn present_direct(&self, output: &MetalOutput) {
         let Some(drawable) = &output.drawable else { return };
         let mtl_drawable: &MTLDrawable = drawable;
+        let is_current = || {
+            output
+                .present_gate
+                .as_ref()
+                .is_none_or(|(gate, acquired)| gate.is_current(*acquired))
+        };
         let wait_cb = {
             let mut st = self.0.lock();
             let Held { cb, value, keep, has_external_wait } = match st.held.take() {
                 Some(held) => held,
+                None if !is_current() => return,
                 None => {
                     let Some(cb) = self.0.command_buffer() else {
                         let lost = self.0.record_lost(&mut st, crate::types::DeviceLostReason::Unknown, "Metal could not create a command buffer".to_owned());
@@ -173,21 +180,37 @@ impl MetalQueue {
                     Held { cb, value: st.last, keep: Keep::default(), has_external_wait: false }
                 }
             };
-            if !output.transaction {
-                cb.present_drawable(mtl_drawable);
-            }
-            let wait_cb = output.transaction.then(|| cb.clone());
+            let wait_cb = if !output.transaction {
+                match &output.present_gate {
+                    Some((gate, acquired)) => {
+                        let _ = gate.run_if_current(*acquired, || cb.present_drawable(mtl_drawable));
+                    }
+                    None => cb.present_drawable(mtl_drawable),
+                }
+                None
+            } else {
+                is_current().then(|| cb.clone())
+            };
+            // Always commit and signal the shared-event fence even when presentation was skipped
+            // so completion waiters never deadlock and `drawable` stays alive until the GPU ends.
             self.0.commit_pending(&mut st, Pending { value, cb, keep, drawable: Some(drawable.clone()), has_external_wait });
             st.frames.push_back(FrameEntry {
                 surface_id: output.surface_id,
                 value,
-                transaction: output.transaction,
+                transaction: wait_cb.is_some(),
             });
             wait_cb
         };
         if let Some(cb) = wait_cb {
             cb.wait_until_scheduled();
-            mtl_drawable.present();
+            // Re-check under the gate lock after `wait_until_scheduled()` so a hide during the
+            // wait or a full hide–restore cycle cannot present a stale drawable.
+            match &output.present_gate {
+                Some((gate, acquired)) => {
+                    let _ = gate.run_if_current(*acquired, || mtl_drawable.present());
+                }
+                None => mtl_drawable.present(),
+            }
         }
     }
 

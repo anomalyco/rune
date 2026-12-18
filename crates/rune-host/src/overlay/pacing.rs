@@ -107,7 +107,7 @@ impl OverlayCore {
             .chain(self.activation_tokens.deadline())
             .chain(self.frame_hold.deadline())
             .chain(self.rest.deadline())
-            .chain(self.retire.deadline()).min()
+            .chain(self.retire.deadline()).chain(self.hidden_drawable_drain_deadline()).min()
     }
 
     #[doc(hidden)] pub fn clear_app_wake(&self) {

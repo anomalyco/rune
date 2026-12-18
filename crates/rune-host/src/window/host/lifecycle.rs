@@ -576,6 +576,8 @@ impl Host {
                 self.revoke_metal_pose_lease();
             }
             self.rest_step(RestEvent::Unseen);
+            #[cfg(target_os = "macos")]
+            self.shrink_macos_unseen_drawable();
             if !self.launcher() && !rune_image::gpu_budget_active() {
                 self.app.rt_mut().drop_images();
             }
@@ -594,7 +596,15 @@ impl Host {
         if !l.native.mode.cpu_draws() {
             crate::platform::display_link::DisplayLink::rebuild_or_create_slot(&mut l.native.pacing, &l.window, &self.frame_wake, |p| self.pacing_config.apply(p));
         }
-        if was {
+        #[cfg(target_os = "macos")]
+        let restored = if crate::window::surface::hidden_drawable::should_restore_on_cover(self.life, l.is_minimized_native()) {
+            l.restore_hidden_drawable_internal()
+        } else {
+            false
+        };
+        #[cfg(not(target_os = "macos"))]
+        let restored = false;
+        if was || restored {
             self.app.rt_mut().settle_reveal(); l.request_redraw(); self.reset_frame_hold();
         } else if self.app.rt().stale() {
             l.request_redraw(); self.reset_frame_hold();
@@ -618,7 +628,9 @@ impl Host {
     /// Runs a due non-blocking retry of what a give-back left in flight; once it retires on a
     /// rested window, the staging chunks it held are trimmed too.
     #[doc(hidden)] pub fn retire_due(&mut self, now: crate::time::Instant) {
-        if !self.retire.poll_due(now) { return; }
+        let retired = self.retire.poll_due(now);
+        #[cfg(target_os = "macos")] self.poll_macos_hidden_drawable_drain(now, retired);
+        if !retired { return; }
         #[cfg(target_os = "macos")] self.on_macos_drawable_retire_due();
         if self.rest == crate::window::Rest::Rested {
             if let Some((_, renderer)) = &mut self.gpu { renderer.trim_uploads(); }

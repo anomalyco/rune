@@ -70,7 +70,7 @@ impl OverlayFrame<'_> {
         #[cfg(target_os = "windows")]
         live.slot.reconfigured(ok);
         #[cfg(target_os = "macos")]
-        if ok { let _ = live.hidden_drawable.step(crate::window::HiddenDrawableEvent::Configured); }
+        if ok { let _ = live.hidden_drawable.step(crate::window::HiddenDrawableEvent::Configured); live.hidden_drawable_drain.clear(); }
         ok
     }
 
@@ -106,6 +106,7 @@ impl OverlayFrame<'_> {
             Ok(true) => {
                 live.reset_damage();
                 let effects = live.hidden_drawable.step(crate::window::HiddenDrawableEvent::Configured);
+                live.hidden_drawable_drain.clear();
                 debug_assert!(effects.is_empty());
                 true
             }
@@ -141,6 +142,7 @@ impl OverlayFrame<'_> {
             Ok(true) => {
                 live.reset_damage();
                 let effects = live.hidden_drawable.step(crate::window::HiddenDrawableEvent::Configured);
+                live.hidden_drawable_drain.clear();
                 debug_assert!(effects.is_empty());
                 true
             }

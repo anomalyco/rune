@@ -233,6 +233,7 @@ impl OverlayCore {
         #[cfg(target_os = "macos")]
         {
             let _ = live.hidden_drawable.step(crate::window::HiddenDrawableEvent::Configured);
+            live.hidden_drawable_drain.clear();
             crate::platform::macos::sync_contents_scale(&live.surface, scale);
         }
         #[cfg(target_os = "windows")]
@@ -331,22 +332,109 @@ impl Drop for OverlayCore {
 impl OverlayCore {
     #[cfg(target_os = "macos")]
     #[doc(hidden)] pub fn shrink_hidden_drawable(&mut self) {
-        let Some(live) = self.surface.live_mut() else { return };
-        for effect in live.hidden_drawable.step(crate::window::HiddenDrawableEvent::Hide) {
+        if self.shrink_hidden_drawable_internal(crate::window::HiddenDrawableEvent::Hide)
+            && let Some(live) = self.surface.live_mut()
+        {
+            live.hidden_drawable_drain.record_busy_if_idle(crate::time::now());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn shrink_hidden_drawable_internal(
+        &mut self,
+        event: crate::window::HiddenDrawableEvent,
+    ) -> bool {
+        let Some(live) = self.surface.live_mut() else { return false };
+        let mut still_busy = live.hidden_drawable_drain.is_draining();
+        for effect in live.hidden_drawable.step(event) {
             if effect == crate::window::HiddenDrawableEffect::Shrink {
-                crate::platform::macos::set_drawable_size(&live.surface, 1, 1);
+                still_busy = crate::platform::macos::surface::release_hidden_drawable(&live.surface);
+                if !still_busy {
+                    live.hidden_drawable_drain.clear();
+                }
             }
+        }
+        still_busy
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn arm_hidden_drawable_retire(&mut self, now: crate::time::Instant) {
+        if self.retire.deadline().is_none() && let Some(gpu) = self.gpu.as_ref() {
+            self.retire.retire_now(gpu, now);
+        }
+        let retire_armed = self.retire.deadline().is_some();
+        let Some(live) = self.surface.live_mut() else { return };
+        let shrunk = live.hidden_drawable == crate::window::HiddenDrawable::Shrunk;
+        let surface = &live.surface;
+        live.hidden_drawable_drain.schedule_after_busy(now, retire_armed, || {
+            shrunk && crate::platform::macos::surface::release_hidden_drawable(surface)
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn poll_hidden_drawable_drain(&mut self, now: crate::time::Instant, retired: bool) {
+        if self.presence.drawing() {
+            return;
+        }
+        let retry_needed = self.surface.live_mut().is_some_and(|live| {
+            let due = retired || live.hidden_drawable_drain.is_due(now);
+            if !live.hidden_drawable_drain.is_draining() || !due {
+                return false;
+            }
+            if live.hidden_drawable != crate::window::HiddenDrawable::Shrunk {
+                live.hidden_drawable_drain.clear();
+                return false;
+            }
+            if crate::platform::macos::surface::release_hidden_drawable(&live.surface) {
+                true
+            } else {
+                live.hidden_drawable_drain.clear();
+                false
+            }
+        });
+        if retry_needed {
+            if self.retire.deadline().is_none() && let Some(gpu) = self.gpu.as_ref() {
+                self.retire.retire_now(gpu, now);
+            }
+            if let Some(live) = self.surface.live_mut() {
+                live.hidden_drawable_drain.record_busy(now);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn hidden_drawable_drain_deadline(&self) -> Option<crate::time::Instant> {
+        #[cfg(target_os = "macos")]
+        {
+            self.surface.live().and_then(|l| l.hidden_drawable_drain.deadline())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
         }
     }
 
     #[cfg(target_os = "macos")]
     #[doc(hidden)] pub fn restore_hidden_drawable(&mut self) {
-        let Some(live) = self.surface.live_mut() else { return };
+        let _ = self.restore_hidden_drawable_internal();
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn restore_hidden_drawable_internal(&mut self) -> bool {
+        let Some(live) = self.surface.live_mut() else { return false };
+        live.hidden_drawable_drain.clear();
+        let mut restored = false;
         for effect in live.hidden_drawable.step(crate::window::HiddenDrawableEvent::Wake) {
             if effect == crate::window::HiddenDrawableEffect::Restore {
-                crate::platform::macos::set_drawable_size(&live.surface, live.config.width, live.config.height);
+                crate::platform::macos::surface::restore_hidden_drawable(
+                    &live.surface,
+                    live.config.width,
+                    live.config.height,
+                );
+                restored = true;
             }
         }
+        restored
     }
 
     /// Its surface refused a new configuration: the overlay hides and drops it, so wgpu never

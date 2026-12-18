@@ -243,6 +243,11 @@ impl Host {
     /// awaiting Metal's `addPresentedHandler` callback without re-encoding a redundant Frame 2.
     #[cfg(target_os = "macos")]
     #[doc(hidden)] pub fn on_macos_window_uncovered(&mut self, event_loop: &ActiveEventLoop) {
+        self.on_macos_window_uncovered_internal(event_loop, false);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn on_macos_window_uncovered_internal(&mut self, event_loop: &ActiveEventLoop, restored_drawable: bool) {
         self.poll_macos_launch_display(event_loop);
         let redraw = if let Some(w) = self.win.as_mut() {
             let effects = w
@@ -258,13 +263,13 @@ impl Host {
         } else {
             false
         };
-        if redraw {
+        if redraw || restored_drawable {
             self.trigger_macos_launch_redraw(event_loop);
         }
     }
 
     #[cfg(target_os = "macos")]
-    fn trigger_macos_launch_redraw(&mut self, event_loop: &ActiveEventLoop) {
+    pub(crate) fn trigger_macos_launch_redraw(&mut self, event_loop: &ActiveEventLoop) {
         if self.life.finished()
             || event_loop.exiting()
             || self.gpu_loss_failed()

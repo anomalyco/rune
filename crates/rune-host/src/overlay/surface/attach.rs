@@ -432,6 +432,8 @@ impl OverlayCore {
             present: None,
             #[cfg(target_os = "macos")]
             hidden_drawable: crate::window::HiddenDrawable::Full,
+            #[cfg(target_os = "macos")]
+            hidden_drawable_drain: Default::default(),
             #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
             materials: crate::window::shell_hooks::WindowsMaterials::new(),
             #[cfg(target_os = "windows")]

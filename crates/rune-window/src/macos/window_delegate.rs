@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use rune_objc::app_kit::{
     NSAppearance, NSApplication, NSApplicationPresentationOptions, NSRequestUserAttentionType,
-    NSResponder, NSView, NSWindow, NSWindowButton, NSWindowOcclusionState, NSWindowSharingType,
+    NSResponder, NSView, NSWindow, NSWindowButton, NSWindowSharingType,
     NSWindowStyleMask,
 };
 use rune_objc::foundation::{
@@ -90,7 +90,7 @@ static RAW_CLASS: OnceLock<&'static Class> = OnceLock::new();
 static CLASS_AND_OFFSET: OnceLock<(&'static Class, isize)> = OnceLock::new();
 
 #[inline]
-unsafe fn del_ref<'a>(this: *mut AnyObject) -> Option<&'a RuneWindowDelegate> {
+pub(super) unsafe fn del_ref<'a>(this: *mut AnyObject) -> Option<&'a RuneWindowDelegate> {
     // SAFETY: Caller passes a live `RuneWindowDelegate` receiver from `objc_msgSend`.
     unsafe { this.cast::<RuneWindowDelegate>().as_ref() }
 }
@@ -231,14 +231,6 @@ unsafe extern "C-unwind" fn imp_did_fail_exit_fs(this: *mut AnyObject, _cmd: Sel
     if let Some(d) = d { d.on_did_fail_exit_fullscreen(); }
 }
 
-unsafe extern "C-unwind" fn imp_did_change_occlusion(this: *mut AnyObject, _cmd: Sel, _: *mut NSNotification) {
-    // SAFETY: Valid `RuneWindowDelegate` receiver on the main thread.
-    let d = unsafe { del_ref(this) };
-    if let Some(d) = d {
-        let visible = d.effective_window().occlusion_state().contains(NSWindowOcclusionState::Visible);
-        d.queue_event(WindowEvent::Occluded(!visible));
-    }
-}
 
 unsafe extern "C-unwind" fn imp_did_change_screen(this: *mut AnyObject, _cmd: Sel, _: *mut NSNotification) {
     // SAFETY: Valid `RuneWindowDelegate` receiver on the main thread.
@@ -334,7 +326,7 @@ impl RuneWindowDelegate {
                     add_m!(b, sel!(windowDidExitFullScreen:), imp_did_exit_fs, FnNotif, ENC_VOID_1);
                     add_m!(b, sel!(windowDidFailToEnterFullScreen:), imp_did_fail_enter_fs, FnWin, ENC_VOID_1);
                     add_m!(b, sel!(windowDidFailToExitFullScreen:), imp_did_fail_exit_fs, FnWin, ENC_VOID_1);
-                    add_m!(b, sel!(windowDidChangeOcclusionState:), imp_did_change_occlusion, FnNotif, ENC_VOID_1);
+                    super::occlusion::register(b);
                     add_m!(b, sel!(windowDidChangeScreen:), imp_did_change_screen, FnNotif, ENC_VOID_1);
                     add_m!(b, sel!(retryInitialFullScreen:), imp_retry_initial_fs, unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *const AnyObject), ENC_VOID_1);
                     add_m!(b, sel!(observeValueForKeyPath:ofObject:change:context:), imp_observe_value, unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *const AnyObject, *const AnyObject, *const NSDictionary, *mut c_void), ENC_VOID_4_KVO);
@@ -640,7 +632,7 @@ impl RuneWindowDelegate {
     pub(crate) fn id(&self) -> WindowId { self.window().id() }
     pub(crate) fn wants_initial_activation(&self) -> bool { self.ivars().initial_active.get() }
 
-    fn queue_event(&self, event: WindowEvent) {
+    pub(super) fn queue_event(&self, event: WindowEvent) {
         self.ivars().app_delegate.maybe_queue_window_event(self.id(), event);
     }
 

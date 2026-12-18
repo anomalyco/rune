@@ -474,13 +474,65 @@ impl Host {
             // Its hidden frame delivers the focus loss.
             if launcher { w.request_redraw(); }
             #[cfg(target_os = "macos")]
-            if crate::window::HiddenDrawable::should_shrink_window(launcher, self.release_gpu) {
-                w.shrink_hidden_drawable();
-            }
+            let hidden_busy = crate::window::HiddenDrawable::should_shrink_window(launcher, self.release_gpu)
+                && w.shrink_hidden_drawable_internal(crate::window::HiddenDrawableEvent::Hide);
             self.reset_frame_presented();
+            #[cfg(target_os = "macos")]
+            if hidden_busy {
+                self.arm_macos_hidden_drawable_retire(crate::time::now());
+            }
         }
         if rest_ran {
             self.app.rt_mut().schedule_pending_wakes();
+        }
+    }
+
+    /// Ensures a retry deadline is armed after hiding while a macOS drawable was still checked out
+    /// or in flight, without discarding a busy second purge when the GPU queue is empty.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn arm_macos_hidden_drawable_retire(&mut self, now: crate::time::Instant) {
+        if self.retire.deadline().is_none() && let Some((gpu, _)) = self.gpu.as_ref() {
+            self.retire.retire_now(gpu, now);
+        }
+        let retire_armed = self.retire.deadline().is_some();
+        if let Some(l) = self.win.as_mut() {
+            l.schedule_hidden_drawable_drain(now, retire_armed);
+        }
+    }
+
+    /// Re-runs a pending hidden-drawable purge once `Retire` finishes or the drain deadline fires.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn poll_macos_hidden_drawable_drain(&mut self, now: crate::time::Instant, retired: bool) {
+        let life = self.life;
+        let retry_needed = self.win.as_mut().is_some_and(|l| {
+            let due = retired || l.native.hidden_drawable_drain.is_due(now);
+            if !l.native.hidden_drawable_drain.is_draining() || !due {
+                return false;
+            }
+            if crate::window::surface::hidden_drawable::should_restore_on_cover(life, l.is_minimized_native()) {
+                return false;
+            }
+            l.retry_hidden_drawable_shrink_internal()
+        });
+        if retry_needed {
+            if self.retire.deadline().is_none() && let Some((gpu, _)) = self.gpu.as_ref() {
+                self.retire.retire_now(gpu, now);
+            }
+            if let Some(l) = self.win.as_mut() {
+                l.native.hidden_drawable_drain.record_busy(now);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn hidden_drawable_drain_deadline(&self) -> Option<crate::time::Instant> {
+        #[cfg(target_os = "macos")]
+        {
+            self.win.as_ref().and_then(|w| w.native.hidden_drawable_drain.deadline())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
         }
     }
 

@@ -66,8 +66,10 @@ impl OverlayCore {
                     let surface_destroyed = self.hide_window(app, fade);
                     if !self.presence.drawing() {
                         #[cfg(target_os = "macos")]
-                        if crate::window::HiddenDrawable::should_shrink_overlay(false, self.release == Release::Now) {
-                            self.shrink_hidden_drawable();
+                        if crate::window::HiddenDrawable::should_shrink_overlay(false, self.release == Release::Now)
+                            && self.shrink_hidden_drawable_internal(crate::window::HiddenDrawableEvent::Hide)
+                        {
+                            self.arm_hidden_drawable_retire(crate::time::now());
                         }
                         self.after_hidden_did_hide(app, surface_destroyed);
                     }
