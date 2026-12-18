@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use rune_core::HashMap;
 
 use rune_paint::atlas::{
     AtlasCpuResidency, GlyphAtlas, OutlineBacking, OutlineSupport, OutlineSurface,

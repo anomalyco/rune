@@ -567,7 +567,7 @@ fn mobile_tbdr_retains_fullscreen_sheet_spare_across_reopen_and_releases_on_give
     // Closing and calling give_back() (rest / onTrimMemory / backgrounding) releases it.
     mobile.prepare_layers(&device, &queue, &[], viewport);
     assert_eq!(mobile.spare_layers(), 1);
-    let mut resident = std::collections::HashMap::new();
+    let mut resident = Default::default();
     let images = rune_image::pixels::ImageAtlas::default();
     mobile.give_back(false, &mut resident, &images);
     assert_eq!(mobile.spare_layers(), 0, "give_back() must release parked mobile spares");

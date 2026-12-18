@@ -169,7 +169,7 @@ impl WebWindows {
 
     /// Releases retained CPU painter caches and BGRA buffers across all live slots on tab hide.
     pub(super) fn give_back_cpu(&mut self) {
-        let mut resident = std::collections::HashMap::new();
+        let mut resident = Default::default();
         let mut dropped_active = false;
         for slot in self.cpu.iter_mut().flatten() {
             dropped_active |= slot.painter.give_back(true, &mut resident);

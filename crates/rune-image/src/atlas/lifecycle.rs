@@ -95,8 +95,8 @@ impl ImageAtlas {
     }
 
     #[inline(never)]
-    pub(super) fn active_gpu_slot_ptrs_impl(&self) -> HashSet<usize> {
-        let mut live = HashSet::new();
+    pub(super) fn active_gpu_slot_ptrs_impl(&self) -> rune_core::HashSet<usize> {
+        let mut live = rune_core::HashSet::default();
         for page in &self.pages {
             if !page.is_active() {
                 continue;

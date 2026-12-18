@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use rune_core::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// Width and maximum height of each greyscale glyph atlas page, in texels (`2048 × 2048`).

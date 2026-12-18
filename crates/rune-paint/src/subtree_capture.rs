@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use rune_core::HashMap;
 use std::hash::Hasher;
 use std::sync::OnceLock;
 

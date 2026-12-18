@@ -615,7 +615,7 @@ fn trim_unused_keeps_shader_modules_warm_while_give_back_releases_them() {
 
     // Active periodic soft trim (30 s sustained drawing) MUST keep ShaderModules and DX12
     // shader_cache warm so active frames never stall on synchronous recompilation.
-    let mut resident = std::collections::HashMap::new();
+    let mut resident = Default::default();
     r1.trim_unused(&mut resident, &crate::pixels::ImageAtlas::default());
     assert!(r1.shader.is_some(), "active trim_unused must keep Renderer::shader warm");
     assert!(cache.get_uber(r1.uber_key).and_then(|u| u.shader).is_some());
@@ -672,7 +672,7 @@ fn vulkan_disk_cache_releases_on_rest_respects_borrows_and_pins_external_clones(
 
     let mut r = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
     r.wait_pinned();
-    let mut resident = std::collections::HashMap::new();
+    let mut resident = Default::default();
 
     // Active periodic trim_unused must NOT release the persistent PipelineCache handle.
     r.trim_unused(&mut resident, &crate::pixels::ImageAtlas::default());

@@ -4,7 +4,6 @@
 #![forbid(unsafe_code)]
 
 use std::cell::RefCell;
-use std::collections::HashMap as StdHashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -18,11 +17,6 @@ use crate::present::{
     ArmedPoseLayer, FrameId, PosePlan, PoseRejectReason, PoseTelemetry, PresentBridge,
 };
 use crate::render::{Instance, SubtreeCapture, UploadPrefixProof};
-#[cfg(any(
-    feature = "devtools",
-    all(debug_assertions, feature = "json"),
-    any(test, feature = "test-helpers")
-))]
 use crate::runtime::HashMap;
 use crate::runtime::input::action::Action;
 use crate::runtime::input::help::draw::TipRow;
@@ -164,7 +158,7 @@ impl PaintState {
     #[inline(always)] #[doc(hidden)] pub fn scale_settling(&self) -> bool { super::scale_settling(self) }
     #[inline(always)] #[doc(hidden)] pub fn prune_static_scales(&mut self, scene: &Scene) { super::prune_static_scales(self, scene) }
     #[inline(always)] #[doc(hidden)] pub fn record_static_scale_target(&mut self, id: NodeId, target: f32) { super::record_static_scale_target(self, id, target) }
-    #[inline(always)] #[doc(hidden)] pub fn prune_caches(&mut self, has_cache: bool, scene: &Scene, resident_caches: &mut StdHashMap<u64, u64>) { super::prune_caches(self, has_cache, scene, resident_caches) }
+    #[inline(always)] #[doc(hidden)] pub fn prune_caches(&mut self, has_cache: bool, scene: &Scene, resident_caches: &mut HashMap<u64, u64>) { super::prune_caches(self, has_cache, scene, resident_caches) }
     #[inline(always)] #[doc(hidden)] pub fn begin_frame(&mut self) { super::begin_frame(self) }
     #[inline] #[doc(hidden)] pub fn record_moved(&mut self, ids: impl IntoIterator<Item = NodeId>) {
         if self.keep.as_slot().is_none() {

@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap as StdHashMap;
+use rune_core::HashMap;
 
 use rune_motion::NodeId;
 
@@ -203,7 +203,7 @@ fn has_node_caches(ps: &PaintState) -> bool {
     ps.node_caches.get().is_some_and(|m| !m.is_empty())
 }
 
-fn invalidate_resident_cache_idle(ps: &mut PaintState, resident_caches: &StdHashMap<u64, u64>) {
+fn invalidate_resident_cache_idle(ps: &mut PaintState, resident_caches: &HashMap<u64, u64>) {
     if ps.node_caches.get().is_some_and(|m| {
         m.iter()
             .any(|(id, c)| c.awaiting_elision && resident_caches.get(&id.0) == Some(&c.signature))

@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -127,7 +126,7 @@ fn give_back_all_under_active_gpu_budget_resets_drawn_buffers_while_pruning_imag
     // Hidden-window give_back(true) with gpu_budget_active() == true tears down all drawn
     // frame buffers and shrinks the oversized instance buffer while keeping live budgeted
     // ImageAtlas textures resident.
-    let mut resident = HashMap::new();
+    let mut resident = Default::default();
     let _ = renderer.give_back(true, &mut resident, &images);
     assert_eq!(renderer.count, 0);
     assert!(matches!(renderer.compact_glyphs, CompactGlyphState::Inactive(_)));

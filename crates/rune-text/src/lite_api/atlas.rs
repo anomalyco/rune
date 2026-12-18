@@ -5,7 +5,7 @@
 //! inserted) and tracks dirty rectangles for GPU upload. Without `text-system-core`, it is a
 //! zero-allocation inert stub.
 
-use std::collections::HashMap;
+use rune_core::HashMap;
 
 pub use rune_paint::atlas::{ATLAS_SIZE, AtlasCpuResidency, QueuedFill};
 use rune_paint::atlas::{GlyphAtlas, OutlineSurface, ResidentTileEntry};
@@ -115,8 +115,8 @@ impl Atlas {
         Self {
             data: Vec::new(),
             dirty: None,
-            resident_caches: HashMap::new(),
-            resident_cache_tiles: HashMap::new(),
+            resident_caches: Default::default(),
+            resident_cache_tiles: Default::default(),
             pages: Vec::new(),
             lcd: false,
             lcd_wanted: false,

@@ -5,7 +5,7 @@
 
 #[allow(unused_imports)]
 use crate::RendererFxAccessExt as _;
-use std::collections::HashMap;
+use rune_core::HashMap;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 
@@ -137,7 +137,7 @@ fn resident_coord_pool_retains_capacity_and_enforces_bounds() {
 
     // Syncing an empty `TiledLayers` drains `out` into `resident_coords_pool` without dropping capacity.
     let mut tiled = TiledLayers::default();
-    let mut out = HashMap::new();
+    let mut out = HashMap::default();
     let coords = vec![pack_tile_coord(0, 0), pack_tile_coord(1, 0), pack_tile_coord(0, 1)];
     let out_ptr = coords.as_ptr();
     let out_cap = coords.capacity();
@@ -286,7 +286,7 @@ fn unconfirmed_or_dropped_tile_encoder_never_poisons_cache_while_confirmed_hits(
     renderer.prepare(&device, &queue, &mut atlas, &[], vp);
     assert_eq!(renderer.layers_fx().tiled.retained.len(), 1);
     renderer.layers_fx().tiled.retained[0].target.encode_sync.invalidate();
-    let mut out = HashMap::new();
+    let mut out = HashMap::default();
     renderer.sync_resident_cache_tiles(&mut out);
     assert!(out.is_empty());
 
@@ -332,7 +332,7 @@ fn sync_resident_cache_tiles_reuses_vec_capacity_across_160hz_frames() {
     let tile_count = renderer.layers_fx().tiled.active[0].tiles.len();
     assert!(tile_count >= 1);
 
-    let mut out = HashMap::new();
+    let mut out = HashMap::default();
     renderer.sync_resident_cache_tiles(&mut out);
     let entry_a = out.get(&77).expect("node 77 synced");
     let ptr_a = entry_a.3.as_ptr();
@@ -392,8 +392,8 @@ fn sync_resident_cache_tiles_omits_unsubmitted_tiles_until_confirmed() {
     assert!(!atlas.resident_cache_tiles.contains_key(&77));
     assert!(!atlas.resident_caches.contains_key(&77));
 
-    let mut tiles_out = HashMap::new();
-    let mut caches_out = HashMap::new();
+    let mut tiles_out = HashMap::default();
+    let mut caches_out = HashMap::default();
     renderer.sync_resident_cache_tiles(&mut tiles_out);
     renderer.sync_resident_caches(&mut caches_out);
     assert!(tiles_out.is_empty());

@@ -317,11 +317,11 @@ fn reclamation_entry_points_exist_across_native_and_wasm32() {
     type GiveBackFn = fn(
         &mut crate::Renderer,
         bool,
-        &mut std::collections::HashMap<u64, u64>,
+        &mut rune_core::HashMap<u64, u64>,
         &crate::ImageAtlas,
     ) -> bool;
     type TrimUnusedFn =
-        fn(&mut crate::Renderer, &mut std::collections::HashMap<u64, u64>, &crate::ImageAtlas);
+        fn(&mut crate::Renderer, &mut rune_core::HashMap<u64, u64>, &crate::ImageAtlas);
     let _give_back: GiveBackFn = crate::Renderer::give_back;
     let _trim_unused: TrimUnusedFn = crate::Renderer::trim_unused;
     let _trim_uploads: fn(&crate::Renderer) = crate::Renderer::trim_uploads;

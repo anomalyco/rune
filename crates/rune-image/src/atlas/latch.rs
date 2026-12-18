@@ -6,7 +6,7 @@
 //! guard to its empty-atlas fast path and dead-strips the `#[inline(never)]` / `#[cold]` bodies
 //! in `lifecycle.rs` and `upload.rs`.
 
-use std::collections::HashSet;
+use rune_core::HashSet;
 
 use super::{Backing, ImageAtlas, Placed, RelocatedSlot};
 use crate::pixels::Pixels;
@@ -92,7 +92,7 @@ impl ImageAtlas {
     #[inline]
     pub fn active_gpu_slot_ptrs(&self) -> HashSet<usize> {
         if !rune_core::render_used::image_used() {
-            return HashSet::new();
+            return Default::default();
         }
         self.active_gpu_slot_ptrs_impl()
     }

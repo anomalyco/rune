@@ -3,8 +3,6 @@
 //! sub-rect batching and out-of-scissor clamping, isolated `Show::Render` layers with CSS Backdrop
 //! Root, `EffectFallback` suppression, and retained multi-frame `CpuPainter` soundness.
 
-use std::collections::HashMap;
-
 use super::effect::{CPU_EFFECT_GAUGE, MAX_RETAINED_EFFECT_BUF_BYTES};
 use super::{
     CpuEffectSite, CpuPainter, CpuPixelFormat, NeedsGpu, Scene, Target, paint, paint_with,
@@ -527,7 +525,7 @@ fn retained_painter_soundness_partial_damage_idle_zero_tiles_and_memory_bounds()
     assert_eq!(right_calls, 0, "stationary bounded effect outside dirty region must not re-run");
 
     // Memory lifecycle: `trim_unused` (after idle trim window) & `give_back` release scratch to 0.
-    let mut resident = HashMap::new();
+    let mut resident = Default::default();
     painter.trim_unused(&mut resident); // first trim resets used_since_trim
     painter.trim_unused(&mut resident); // second trim while idle frees to 0
     assert_eq!(painter.effect_scratch_bytes(), 0);

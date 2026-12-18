@@ -467,7 +467,7 @@ fn retained_damage_volatile_tracking_skips_resident_promote_and_wires_focus_and_
     assert!(!is_volatile(&renderer), "focus gain must promote retained texture back to non-volatile");
 
     // 4. `trim_unused` at rest marks surviving allocated retained damage volatile.
-    let mut resident = std::collections::HashMap::new();
+    let mut resident = Default::default();
     let images = rune_image::pixels::ImageAtlas::default();
     renderer.trim_unused(&mut resident, &images);
     assert!(is_volatile(&renderer), "trim_unused must mark surviving retained damage volatile");

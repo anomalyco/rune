@@ -498,3 +498,210 @@ fn lifo_queue_separates_tail_levels_shrinks_after_burst_and_clears_on_take_all()
     assert!(q.is_empty());
     assert_eq!(q.tracked_len(), 0);
 }
+
+#[test]
+fn touch_active_and_evict_stale_retain_active_and_drop_expired_with_empty_keep_set() {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Condvar, Mutex, Weak};
+    use std::time::Duration;
+
+    use rune_image::{
+        GpuImageUploader, GpuUploadPayload, ImageCache, ImageId, register_gpu_uploader_no_flush,
+        unregister_gpu_uploader,
+    };
+
+    const DEV_KEY: u64 = 0xfeed_0059_u64;
+
+    struct CaptureUploader {
+        wanted: [ImageId; 2],
+        alive: Arc<AtomicBool>,
+        enqueued: Mutex<Vec<GpuUploadPayload>>,
+    }
+
+    impl GpuImageUploader for CaptureUploader {
+        fn device_key(&self) -> u64 {
+            DEV_KEY
+        }
+
+        fn max_texture_dim(&self) -> u32 {
+            4096
+        }
+
+        fn is_live(&self) -> bool {
+            self.alive.load(Ordering::Acquire)
+        }
+
+        fn enqueue(&self, payload: GpuUploadPayload) -> bool {
+            if !self.is_live()
+                || payload.target_tail_level.is_some()
+                || !self.wanted.contains(&payload.id)
+            {
+                return false;
+            }
+            self.enqueued
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(payload);
+            true
+        }
+    }
+
+    struct UploaderGuard(Arc<CaptureUploader>);
+    impl Drop for UploaderGuard {
+        fn drop(&mut self) {
+            self.0.alive.store(false, Ordering::Release);
+            unregister_gpu_uploader(DEV_KEY);
+        }
+    }
+
+    struct WorkerRegistryGuard {
+        worker: Arc<super::ImageUploadWorker>,
+    }
+    impl Drop for WorkerRegistryGuard {
+        fn drop(&mut self) {
+            self.worker.alive.store(false, Ordering::Release);
+            let mut reg = super::WORKER_REGISTRY
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            reg.retain(|(_, w)| w.upgrade().is_some_and(|u| u.device_key != DEV_KEY));
+        }
+    }
+
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let mut pixels_a = vec![0x59u8; 16 * 16 * 4];
+    pixels_a[0] = 1;
+    let mut pixels_b = vec![0x59u8; 16 * 16 * 4];
+    pixels_b[0] = 2;
+    let img_a = cache.rgba(16, 16, pixels_a);
+    let img_b = cache.rgba(16, 16, pixels_b);
+    assert_eq!(img_a.wait(), Ok([16, 16]));
+    assert_eq!(img_b.wait(), Ok([16, 16]));
+
+    let alive = Arc::new(AtomicBool::new(true));
+    let uploader = Arc::new(CaptureUploader {
+        wanted: [img_a.id(), img_b.id()],
+        alive: Arc::new(AtomicBool::new(true)),
+        enqueued: Mutex::new(Vec::new()),
+    });
+    let uploader_guard = UploaderGuard(Arc::clone(&uploader));
+    assert!(register_gpu_uploader_no_flush(
+        Arc::downgrade(&uploader) as Weak<dyn GpuImageUploader>,
+    ));
+
+    img_a.warm();
+    img_b.warm();
+
+    let payloads =
+        std::mem::take(&mut *uploader.enqueued.lock().unwrap_or_else(|e| e.into_inner()));
+    let payload_a = payloads
+        .iter()
+        .find(|p| p.id == img_a.id())
+        .expect("img_a enqueued");
+    let payload_b = payloads
+        .iter()
+        .find(|p| p.id == img_b.id())
+        .expect("img_b enqueued");
+    let slot_a = payload_a
+        .publish(DEV_KEY, Arc::downgrade(&alive), Arc::new(1u8))
+        .expect("slot_a live")
+        .upgrade()
+        .expect("slot_a strong");
+    let slot_b = payload_b
+        .publish(DEV_KEY, Arc::downgrade(&alive), Arc::new(2u8))
+        .expect("slot_b live")
+        .upgrade()
+        .expect("slot_b strong");
+    assert!(img_a.is_resident_on(DEV_KEY));
+    assert!(img_b.is_resident_on(DEV_KEY));
+    drop(uploader_guard);
+
+    let t0 = rune_core::time::now();
+    let worker = Arc::new(super::ImageUploadWorker {
+        device_key: DEV_KEY,
+        device_id: None,
+        max_texture_dim: 4096,
+        alive,
+        lost: Arc::new(AtomicBool::new(false)),
+        tail_pool: crate::upload::tail_pool::DeviceTailPool::new(DEV_KEY, 4096),
+        state: Mutex::new(super::WorkerState {
+            closed: false,
+            active_workers: 0,
+            queue: UploadJobQueue::default(),
+            gpu: None,
+            lru: VecDeque::from([
+                super::ResidentRecord {
+                    slot: Arc::downgrade(&slot_a),
+                    bytes: 1024,
+                    last_used: t0,
+                },
+                super::ResidentRecord {
+                    slot: Arc::downgrade(&slot_b),
+                    bytes: 1024,
+                    last_used: t0,
+                },
+            ]),
+            resident_bytes: 2048,
+            max_entries: super::DEFAULT_MAX_RESIDENT_ENTRIES,
+            max_bytes: super::DEFAULT_MAX_RESIDENT_BYTES,
+        }),
+        done_cvar: Condvar::new(),
+    });
+    super::WORKER_REGISTRY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((None, Arc::downgrade(&worker)));
+    let _worker_guard = WorkerRegistryGuard {
+        worker: Arc::clone(&worker),
+    };
+
+    rune_core::render_used::mark_image();
+    let min_age = Duration::from_secs(2);
+    let mut active = rune_core::HashSet::default();
+    active.insert(Arc::as_ptr(&slot_a) as usize);
+
+    // Touching `slot_a` refreshes its timestamp so an empty keep-set evicts only `slot_b`.
+    let t1 = t0 + Duration::from_secs(1);
+    super::touch_active_for_device(DEV_KEY, &active, t1);
+    let t2 = t0 + min_age;
+    assert!(super::evict_stale_for_device(
+        DEV_KEY,
+        &Default::default(),
+        t2,
+        min_age
+    ));
+    assert!(
+        img_a.is_resident_on(DEV_KEY),
+        "touched slot must stay resident before min_age"
+    );
+    assert!(
+        !img_b.is_resident_on(DEV_KEY),
+        "expired untouched slot must evict"
+    );
+
+    // Passing `slot_a` in `keep_slot_ptrs` retains it past `min_age` and refreshes `last_used`.
+    let t3 = t2 + Duration::from_secs(5);
+    assert!(!super::evict_stale_for_device(
+        DEV_KEY, &active, t3, min_age
+    ));
+    assert!(
+        img_a.is_resident_on(DEV_KEY),
+        "active keep-set slot must stay resident"
+    );
+
+    // Once `slot_a` ages out again, an empty `Default::default()` keep-set evicts it.
+    let t4 = t3 + min_age;
+    assert!(super::evict_stale_for_device(
+        DEV_KEY,
+        &Default::default(),
+        t4,
+        min_age
+    ));
+    assert!(
+        !img_a.is_resident_on(DEV_KEY),
+        "empty keep-set must evict expired slot"
+    );
+    let st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(st.lru.is_empty());
+    assert_eq!(st.resident_bytes, 0);
+}

@@ -6,7 +6,6 @@
 
 #[allow(unused_imports)]
 use crate::RendererFxAccessExt as _;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use bytemuck::Zeroable;
@@ -82,7 +81,7 @@ fn renderer_resize_trim_pyramid_atlas_and_offscreen_into_texture() {
     let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
     let mut atlas = Atlas::new();
     let images = ImageAtlas::default();
-    let mut resident = HashMap::new();
+    let mut resident = Default::default();
 
     // 1. Isolated layer target + backdrop blur pyramid allocation, resize, and idle release.
     let frame1 = [

@@ -2,7 +2,7 @@
 //! disabled. Keeps every public and internal signature compiling across all targets and feature
 //! matrices while omitting the software rasterizer from the build.
 
-use std::collections::HashMap;
+use rune_core::HashMap;
 use std::marker::PhantomData;
 use std::path::PathBuf;
 

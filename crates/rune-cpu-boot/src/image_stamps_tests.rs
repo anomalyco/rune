@@ -2,7 +2,6 @@
 //! caching in `CpuPainter` without clearing GPU `ImagePage::dirty` upload rects.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::sync::Mutex;
 
 use bytemuck::Zeroable;
@@ -564,7 +563,7 @@ fn parallel_miss_map_is_capped_and_soft_trim_and_give_back_drop_stale_crops() {
     let img_b = image_inst(slot_b.page, [36.0, 4.0, 16.0, 16.0], slot_b.rect.map(|v| v as f32));
 
     let mut painter = CpuPainter::new(1);
-    let mut resident = HashMap::new();
+    let mut resident = Default::default();
     let both = [img_a, img_b];
     painter
         .paint(&Scene::new(&both, &atlas, &images, (w, h), clear), &mut Target::new(&mut buf, w, h))

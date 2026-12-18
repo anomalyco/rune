@@ -9,7 +9,7 @@
 #![forbid(unsafe_code)]
 #![allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
 
-use std::collections::HashMap;
+use rune_core::HashMap;
 use std::ops::Range;
 
 use rune_paint::backdrop_math::{BackdropFilterDraw, EffectBackdropDraw};
@@ -610,7 +610,7 @@ fn give_back(r: &mut Renderer, all: bool, _: &mut HashMap<u64, u64>, images: &Im
             #[cfg(not(target_arch = "wasm32"))]
             let _ = crate::upload::worker::evict_stale_for_device(
                 r.device_key.as_u64(),
-                &std::collections::HashSet::new(),
+                &Default::default(),
                 rune_core::time::now(),
                 crate::upload::worker::REST_EVICT_STALE_AGE,
             );
