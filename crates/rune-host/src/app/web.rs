@@ -193,6 +193,8 @@ impl<S: 'static> App<S> {
     /// Ignored on native.
     pub fn web_island_with(&mut self, island: WebIsland<S>) -> IslandHandle {
         let handle = self.shared.new_web_island_handle(island.canvas_id());
+        #[cfg(target_arch = "wasm32")]
+        super::web_island::rebind_direct_canvas_to_island(&island.canvas_id, handle.inner.id());
         self.web_islands.push((island, handle.clone()));
         handle
     }
@@ -214,12 +216,31 @@ impl<S: 'static> App<S> {
         self
     }
 
-    /// Mount onto an existing `<canvas id="…">` in the web document instead of appending a
-    /// full-viewport canvas and locking `document.body`. The canvas sits inline in the page at
-    /// its parent's width: pair with [`Self::fit_content_height`] to embed a Rune view in a
-    /// scrollable page, or add [`Self::full_viewport`] to cover the screen. Ignored on native.
+    /// Mount onto an existing `<canvas id="…">` in the web document (or an open shadow root)
+    /// instead of appending a full-viewport canvas and locking `document.body`. Clears any earlier
+    /// [`Self::canvas`] on `wasm32`. The canvas sits inline in the page at its parent's width: pair
+    /// with [`Self::fit_content_height`] to embed a Rune view in a scrollable page, or add
+    /// [`Self::full_viewport`] to cover the screen. Ignored on native.
     pub fn canvas_id(mut self, id: impl Into<String>) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(prev) = self.canvas_id.as_deref() {
+            super::web_island::release_direct_canvas(prev);
+        }
         self.canvas_id = Some(id.into());
+        self
+    }
+
+    /// Mount directly onto an existing `web_sys::HtmlCanvasElement` instead of looking up an `id`
+    /// in the document. Supports anonymous canvases and canvases inside open or closed shadow
+    /// roots. Clears any earlier [`Self::canvas_id`]. The canvas sits inline in the page unless
+    /// paired with [`Self::full_viewport`] or [`Self::web_document`].
+    #[cfg(target_arch = "wasm32")]
+    pub fn canvas(mut self, canvas: web_sys::HtmlCanvasElement) -> Self {
+        if let Some(prev) = self.canvas_id.as_deref() {
+            super::web_island::release_direct_canvas(prev);
+        }
+        let owner = self.shared.core.id();
+        self.canvas_id = Some(super::web_island::encode_direct_canvas(canvas, owner));
         self
     }
 

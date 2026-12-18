@@ -14911,3 +14911,318 @@ test('clamped hidden textarea mirror preserves selection bounds on repeating-cha
         bridge.destroy(h);
     }
 });
+test('embedded canvas inside a ShadowRoot mounts mirror/fields/layers/styles into the shadow root, syncs ResizeObserver box, fullscreens host, and cleans up (#6517)', () => {
+    const origResizeObserver = globalThis.ResizeObserver;
+    const origGetComputedStyleDesc = Object.getOwnPropertyDescriptor(globalThis, 'getComputedStyle');
+    const observers = [];
+    class FakeResizeObserver {
+        constructor(cb) {
+            this.cb = cb;
+            this.observed = [];
+            this.disconnected = false;
+            observers.push(this);
+        }
+        observe(el) { this.observed.push(el); }
+        disconnect() { this.disconnected = true; }
+        trigger() { this.cb(); }
+    }
+    const makeShadowRoot = host => {
+        const sr = {
+            nodeType: 11,
+            host,
+            children: [],
+            fullscreenElement: null,
+            activeElement: null,
+            append(...nodes) {
+                for (const node of nodes) {
+                    if (node.parentNode) node.remove();
+                    node.parentElement = null;
+                    node.parentNode = sr;
+                    node.getRootNode = () => sr;
+                    node.remove = () => {
+                        const i = sr.children.indexOf(node);
+                        if (i >= 0) sr.children.splice(i, 1);
+                        node.parentNode = null;
+                        node.parentElement = null;
+                    };
+                    Object.defineProperty(node, 'nextSibling', {
+                        configurable: true,
+                        get() {
+                            const i = sr.children.indexOf(node);
+                            return i >= 0 ? (sr.children[i + 1] ?? null) : null;
+                        },
+                    });
+                    Object.defineProperty(node, 'nextElementSibling', {
+                        configurable: true,
+                        get() {
+                            const i = sr.children.indexOf(node);
+                            return i >= 0 ? (sr.children[i + 1] ?? null) : null;
+                        },
+                    });
+                    sr.children.push(node);
+                }
+            },
+            insertBefore(node, ref) {
+                if (node.parentNode) node.remove();
+                sr.append(node);
+                const cur = sr.children.indexOf(node);
+                if (cur >= 0) sr.children.splice(cur, 1);
+                const i = ref ? sr.children.indexOf(ref) : -1;
+                if (i >= 0) sr.children.splice(i, 0, node);
+                else sr.children.push(node);
+                return node;
+            },
+            contains(node) {
+                if (sr.children.includes(node)) return true;
+                return sr.children.some(c => typeof c.contains === 'function' && c.contains(node));
+            },
+        };
+        return sr;
+    };
+
+    try {
+        globalThis.ResizeObserver = FakeResizeObserver;
+        const { doc, body } = installDom({ platform: 'Linux x86_64' });
+        const head = doc.head;
+        const host = doc.createElement('div');
+        body.append(host);
+        const shadowRoot = makeShadowRoot(host);
+        host.shadowRoot = shadowRoot;
+
+        Object.defineProperty(globalThis, 'getComputedStyle', {
+            configurable: true,
+            value: el => {
+                if (el === shadowRoot || el?.nodeType === 11) {
+                    throw new TypeError('getComputedStyle cannot be called on a ShadowRoot');
+                }
+                return { position: el.style?.position || 'static' };
+            },
+        });
+
+        // 1. Direct child of ShadowRoot (canvas.parentElement === null, parentNode === shadowRoot).
+        const canvas = doc.createElement('canvas');
+        canvas.id = 'island';
+        canvas.offsetLeft = 10;
+        canvas.offsetTop = 12;
+        canvas.offsetWidth = 300;
+        canvas.offsetHeight = 160;
+        shadowRoot.append(canvas);
+        assert.equal(canvas.parentElement, null);
+        assert.equal(canvas.parentNode, shadowRoot);
+
+        const fsCalls = [];
+        doc.fullscreenEnabled = true;
+        doc.fullscreenElement = null;
+        doc.documentElement.requestFullscreen = () => { fsCalls.push('doc'); };
+        host.requestFullscreen = () => { fsCalls.push('host'); return Promise.resolve(); };
+
+        const events = [];
+        const h = bridge.mount(canvas, msg => events.push(JSON.parse(msg)), true, false, false);
+        try {
+            assert.equal(host.style.position, 'relative', 'shadow host becomes positioned containing block');
+            assert.ok(shadowRoot.children.includes(h.a11y), 'a11y mirror mounts inside shadow root');
+            assert.ok(shadowRoot.children.includes(h.textarea), 'hidden textarea mounts inside shadow root');
+            assert.ok(shadowRoot.children.includes(h.form), 'hidden form mounts inside shadow root');
+            assert.equal(body.children.includes(h.a11y), false);
+            assert.equal(body.children.includes(h.textarea), false);
+            assert.equal(body.children.includes(h.form), false);
+            assert.ok(h.a11y.style.cssText.includes('position:absolute'));
+
+            // ResizeObserver observes the canvas and syncEmbeddedMirrorBox updates overlay dimensions.
+            assert.equal(observers.length, 1);
+            assert.deepEqual(observers[0].observed, [canvas]);
+            assert.equal(h.a11y.style.width, '300px');
+            assert.equal(h.a11y.style.height, '160px');
+            canvas.offsetWidth = 420;
+            canvas.offsetHeight = 200;
+            observers[0].trigger();
+            assert.equal(h.a11y.style.width, '420px');
+            assert.equal(h.a11y.style.height, '200px');
+
+            // focusContainer, webImages, nativeViews, and nativeViewStyle mount inside shadowRoot.
+            bridge.focusA11y(h, JSON.stringify({ o: 'button', t: 'Ok', r: [0, 0, 40, 20] }));
+            assert.ok(shadowRoot.children.includes(h.focusContainer));
+            assert.equal(h.focusContainer.style.width, '420px');
+
+            bridge.syncWebImages(h, JSON.stringify([
+                { id: '1', u: 'https://cdn.example.com/a.png', r: [0, 0, 20, 20] },
+            ]));
+            assert.ok(shadowRoot.children.includes(h.webImages));
+            assert.ok(shadowRoot.children.indexOf(h.webImages) < shadowRoot.children.indexOf(h.a11y));
+
+            bridge.attachNativeView(h, 'nv1', doc.createElement('div'), doc.createElement('div'));
+            assert.ok(shadowRoot.children.includes(h.nativeViews));
+            assert.ok(shadowRoot.children.includes(h.nativeViewStyle));
+            assert.equal(head.children.includes(h.nativeViewStyle), false);
+
+            // Fullscreen targets shadow host (not ShadowRoot) and detects host or inner shadow fullscreen.
+            bridge.setFullScreen(h, true);
+            assert.deepEqual(fsCalls, ['host']);
+            doc.fullscreenElement = host;
+            doc.dispatchEvent({ type: 'fullscreenchange' });
+            assert.deepEqual(events.filter(e => e.kind === 'fullscreen'), [{ kind: 'fullscreen', active: true }]);
+
+            events.length = 0;
+            doc.fullscreenElement = host;
+            shadowRoot.fullscreenElement = canvas;
+            doc.dispatchEvent({ type: 'fullscreenchange' });
+            assert.deepEqual(events.filter(e => e.kind === 'fullscreen'), []);
+
+            doc.fullscreenElement = null;
+            shadowRoot.fullscreenElement = null;
+            doc.dispatchEvent({ type: 'fullscreenchange' });
+            assert.deepEqual(events.filter(e => e.kind === 'fullscreen'), [{ kind: 'fullscreen', active: false }]);
+        } finally {
+            bridge.destroy(h);
+        }
+        assert.equal(observers[0].disconnected, true);
+        assert.deepEqual(shadowRoot.children, [canvas], 'destroy removes all bridge nodes from shadow root');
+
+        // 2. Canvas inside a wrapper element inside a ShadowRoot: wrapper is styled/fullscreened,
+        //    while hidden fields stay in the shadow root.
+        const wrapper = doc.createElement('div');
+        wrapper.requestFullscreen = () => { fsCalls.push('wrapper'); return Promise.resolve(); };
+        shadowRoot.append(wrapper);
+        const nested = doc.createElement('canvas');
+        nested.getRootNode = () => shadowRoot;
+        wrapper.append(nested);
+        fsCalls.length = 0;
+        const hNested = bridge.mount(nested, () => {}, true, false, false);
+        try {
+            assert.equal(wrapper.style.position, 'relative');
+            assert.equal(hNested.a11y.parentElement, wrapper);
+            assert.ok(shadowRoot.children.includes(hNested.textarea));
+            bridge.setFullScreen(hNested, true);
+            assert.deepEqual(fsCalls, ['wrapper']);
+        } finally {
+            bridge.destroy(hNested);
+        }
+
+        // 3. Detached canvas (getRootNode() === canvas) still falls back to position:fixed on body.
+        const detached = doc.createElement('canvas');
+        detached.getRootNode = () => detached;
+        const hDet = bridge.mount(detached, () => {}, true, false, false);
+        try {
+            assert.ok(hDet.a11y.style.cssText.includes('position:fixed'));
+            assert.ok(body.children.includes(hDet.a11y));
+        } finally {
+            bridge.destroy(hDet);
+        }
+    } finally {
+        globalThis.ResizeObserver = origResizeObserver;
+        if (origGetComputedStyleDesc) Object.defineProperty(globalThis, 'getComputedStyle', origGetComputedStyleDesc);
+        else delete globalThis.getComputedStyle;
+    }
+});
+
+test('shadow DOM activeElement resolves across select, copy, sync mirror focus, and auto-textbox handoff', () => {
+    const { doc, body } = installDom({ platform: 'Linux x86_64' });
+    const host = doc.createElement('div');
+    body.append(host);
+    const shadowRoot = {
+        nodeType: 11,
+        host,
+        children: [],
+        activeElement: null,
+        fullscreenElement: null,
+        append(...nodes) {
+            for (const node of nodes) {
+                if (node.parentNode) node.remove();
+                node.parentElement = null;
+                node.parentNode = shadowRoot;
+                node.getRootNode = () => shadowRoot;
+                const origFocus = node.focus?.bind(node);
+                node.focus = opts => {
+                    origFocus?.(opts);
+                    doc.activeElement = host;
+                    shadowRoot.activeElement = node;
+                };
+                node.remove = () => {
+                    const i = shadowRoot.children.indexOf(node);
+                    if (i >= 0) shadowRoot.children.splice(i, 1);
+                    node.parentNode = null;
+                };
+                shadowRoot.children.push(node);
+            }
+        },
+        insertBefore(node, ref) {
+            shadowRoot.append(node);
+            const cur = shadowRoot.children.indexOf(node);
+            if (cur >= 0) shadowRoot.children.splice(cur, 1);
+            const i = ref ? shadowRoot.children.indexOf(ref) : -1;
+            if (i >= 0) shadowRoot.children.splice(i, 0, node);
+            else shadowRoot.children.push(node);
+            return node;
+        },
+        contains(node) {
+            return shadowRoot.children.includes(node)
+                || shadowRoot.children.some(c => typeof c.contains === 'function' && c.contains(node));
+        },
+    };
+    host.shadowRoot = shadowRoot;
+
+    const canvas = doc.createElement('canvas');
+    shadowRoot.append(canvas);
+    const events = [];
+    const h = bridge.mount(canvas, json => events.push(JSON.parse(json)), true, false, false, 'data-testid', true);
+    try {
+        // 1. Copy event sees canvas focused inside ShadowRoot while document.activeElement is host.
+        bridge.syncCopy(h, 'shadow-secret');
+        doc.activeElement = host;
+        shadowRoot.activeElement = canvas;
+        let copied = null;
+        let prevented = false;
+        doc.dispatchEvent({
+            type: 'copy',
+            target: host,
+            clipboardData: { setData: (t, v) => { if (t === 'text/plain') copied = v; } },
+            preventDefault: () => { prevented = true; },
+        });
+        assert.equal(copied, 'shadow-secret');
+        assert.equal(prevented, true);
+
+        // 2. Select event on hidden textarea inside ShadowRoot emits selection while doc.activeElement is host.
+        h.key = 'name';
+        h.field = h.textarea;
+        h.base = 0;
+        h.value = 'hello';
+        h.textarea.value = 'hello';
+        h.textarea.selectionStart = 1;
+        h.textarea.selectionEnd = 4;
+        doc.activeElement = host;
+        shadowRoot.activeElement = h.textarea;
+        events.length = 0;
+        h.textarea.dispatchEvent({ type: 'select', target: h.textarea });
+        const sel = events.find(e => e.kind === 'select' || e.kind === 'selection');
+        assert.ok(sel, `expected selection event, got ${JSON.stringify(events)}`);
+
+        // 3. Automation mirror field focus inside ShadowRoot sets h.domFocused during sync & handoff.
+        const mirror = doc.createElement('input');
+        mirror.getRootNode = () => shadowRoot;
+        mirror.focus = () => {
+            doc.activeElement = host;
+            shadowRoot.activeElement = mirror;
+        };
+        mirror._autoTextbox = true;
+        h.a11yByPath.set('name', mirror);
+        h.a11y.append(mirror);
+        h.domFocused = false;
+        doc.activeElement = host;
+        shadowRoot.activeElement = h.textarea;
+        bridge.sync(h, 'name', 'hello', 0, 0, 5, false, true);
+        assert.equal(shadowRoot.activeElement, mirror);
+        assert.equal(h.domFocused, true);
+
+        // 4. syncA11y auto-textbox handoff transfers focus from hidden textarea inside ShadowRoot.
+        doc.activeElement = host;
+        shadowRoot.activeElement = h.textarea;
+        h.key = 'name2';
+        h.a11yByPath.clear();
+        bridge.syncA11y(h, JSON.stringify([{ k: 'textbox', g: 'input', p: 'name2', o: 'textbox', t: 'Name', v: '', r: [0, 0, 100, 24] }]));
+        const created = h.a11yByPath.get('name2');
+        assert.ok(created && created._autoTextbox);
+        assert.equal(doc.activeElement === created || shadowRoot.activeElement === created, true);
+    } finally {
+        bridge.destroy(h);
+    }
+});

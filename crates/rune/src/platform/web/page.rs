@@ -8,11 +8,14 @@ use std::cell::RefCell;
 type Quitting = Box<dyn Fn() -> bool>;
 type Start = Box<dyn FnOnce() -> Result<(), String>>;
 type AttachIsland = Box<dyn FnMut(super::islands::PendingIsland) -> Result<(), String>>;
-type CanAttachInline = Box<dyn Fn(Option<&str>, bool, bool) -> Result<bool, String>>;
+type CanAttachInline =
+    Box<dyn Fn(Option<&str>, &str, Option<&web_sys::HtmlCanvasElement>, bool, bool) -> Result<bool, String>>;
+type HasCanvasConflict = Box<dyn Fn(Option<&str>, &web_sys::HtmlCanvasElement) -> bool>;
 
 struct ActiveHost {
     attach: AttachIsland,
     can_attach_inline: CanAttachInline,
+    has_canvas_conflict: HasCanvasConflict,
 }
 
 #[derive(Default)]
@@ -55,21 +58,41 @@ pub(super) fn occupy(quitting: Quitting, router: Option<Box<dyn Fn(&str) -> bool
 
 /// Registers the active `Browser` host so dynamic `mount_island` calls and sibling inline
 /// `App::canvas_id` runs attach directly onto the shared page event loop.
-pub(super) fn set_host(attach: AttachIsland, can_attach_inline: CanAttachInline) {
+pub(super) fn set_host(
+    attach: AttachIsland,
+    can_attach_inline: CanAttachInline,
+    has_canvas_conflict: HasCanvasConflict,
+) {
     PAGE.with_borrow_mut(|page| {
-        page.host = Some(ActiveHost { attach, can_attach_inline });
+        page.host = Some(ActiveHost { attach, can_attach_inline, has_canvas_conflict });
     });
+}
+
+/// Returns `true` if a live, non-quitting page host already owns or queued `registry_key` or `canvas`.
+pub(super) fn has_canvas_conflict(registry_key: Option<&str>, canvas: &web_sys::HtmlCanvasElement) -> bool {
+    PAGE.with_borrow(|page| {
+        if page.live.as_ref().is_none_or(|quitting| quitting()) {
+            return false;
+        }
+        page.host.as_ref().is_some_and(|host| (host.has_canvas_conflict)(registry_key, canvas))
+    })
 }
 
 /// Checks whether an incoming `App::try_run()` can attach as an inline island on the currently
 /// running non-quitting page host.
-pub(super) fn can_attach_inline(canvas_id: Option<&str>, embedded: bool, document: bool) -> Result<bool, String> {
+pub(super) fn can_attach_inline(
+    registry_key: Option<&str>,
+    display_id: &str,
+    canvas: Option<&web_sys::HtmlCanvasElement>,
+    embedded: bool,
+    document: bool,
+) -> Result<bool, String> {
     PAGE.with_borrow(|page| {
         if page.live.as_ref().is_none_or(|quitting| quitting()) {
             return Ok(false);
         }
         match page.host.as_ref() {
-            Some(host) => (host.can_attach_inline)(canvas_id, embedded, document),
+            Some(host) => (host.can_attach_inline)(registry_key, display_id, canvas, embedded, document),
             None => Ok(false),
         }
     })

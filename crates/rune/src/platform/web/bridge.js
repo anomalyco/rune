@@ -516,9 +516,36 @@ function shadowParentOf(node) {
         || (root.nodeType === 11 && 'host' in root);
     return isShadow && typeof root.insertBefore === 'function' ? root : null;
 }
+
+function canvasShadowRoot(canvas) {
+    if (typeof canvas?.getRootNode !== 'function') return null;
+    const root = canvas.getRootNode();
+    if (!root || root === canvas || (typeof document !== 'undefined' && root === document)) return null;
+    return root.host || root.nodeType === 11 ? root : null;
+}
+
+function canvasParentContainer(canvas) {
+    if (!canvas) return null;
+    if (canvas.parentElement) return canvas.parentElement;
+    const parent = canvas.parentNode;
+    if (parent && parent !== canvas) return parent;
+    const shadow = canvasShadowRoot(canvas);
+    return shadow && typeof shadow.append === 'function' ? shadow : null;
+}
+
+function canvasRootContainer(canvas) {
+    const shadow = canvasShadowRoot(canvas);
+    return shadow && typeof shadow.append === 'function' ? shadow : document.body;
+}
+
+function canvasStyleRoot(canvas) {
+    const shadow = canvasShadowRoot(canvas);
+    return shadow && typeof shadow.append === 'function' ? shadow : document.head;
+}
+
 function syncEmbeddedMirrorBox(h) {
     const canvasShadow = shadowParentOf(h.canvas);
-    if (!h.embedded || h.page || (!h.canvas.parentElement && !canvasShadow)) return;
+    if (!h.embedded || h.page || (!canvasParentContainer(h.canvas) && !canvasShadow)) return;
     const w = h.canvas.offsetWidth;
     const ht = h.canvas.offsetHeight;
     if (typeof w !== 'number' || typeof ht !== 'number' || w <= 0 || ht <= 0) return;
@@ -587,7 +614,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         field.inert = true;
     }
     form.append(input, password);
-    document.body.append(textarea, form);
+    canvasRootContainer(canvas).append(textarea, form);
     // The mirror's text is transparent over the canvas. `forced-color-adjust:none` keeps it so in
     // Windows' contrast themes, which would otherwise paint it, on backplates, over what Rune drew.
     const a11y = document.createElement('div');
@@ -608,14 +635,18 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         const style = document.createElement('style');
         style.textContent = PAGE_CSS;
         a11y.append(style);
-        document.body.append(a11y);
-    } else if (embedded && canvas.parentElement) {
-        if (getComputedStyle(canvas.parentElement).position === 'static') canvas.parentElement.style.position = 'relative';
+        canvasRootContainer(canvas).append(a11y);
+    } else if (embedded && canvasParentContainer(canvas)) {
+        const container = canvasParentContainer(canvas);
+        const styleHost = canvas.parentElement ?? (canvasShadowRoot(canvas)?.host || null);
+        if (styleHost && getComputedStyle(styleHost).position === 'static') styleHost.style.position = 'relative';
         a11y.style.cssText = 'position:absolute;inset:0;overflow:hidden;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;';
-        canvas.after(a11y);
+        if (canvas.parentElement && typeof canvas.after === 'function') canvas.after(a11y);
+        else if (typeof container.insertBefore === 'function') container.insertBefore(a11y, canvas.nextSibling ?? null);
+        else if (typeof container.append === 'function') container.append(a11y);
     } else {
         a11y.style.cssText = 'position:fixed;inset:0;overflow:hidden;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;';
-        document.body.append(a11y);
+        canvasRootContainer(canvas).append(a11y);
     }
     const h = { instanceId, canvas, form, textarea, input, password, textInputLabel: DEFAULT_TEXT_INPUT_LABEL, passwordInputLabel: DEFAULT_PASSWORD_INPUT_LABEL, textareaUsesFallback: true, inputUsesFallback: true, passwordUsesFallback: true, a11y, focusContainer: null, focusRow: null, focusProxies: null, focusTurn: 0, focusActive: false, focusSemSig: '', focusOwner: null, canvasObserver: null, addedRole: false, addedAriaLabel: false, docLangSaved: false, docLangBefore: null, docLangFallback: null, pickStyle: null, automation: auto, testIdAttr: safeTestIdAttr(testIdAttr), a11yNodes: new Map(), a11yMasked: new Set(), a11yByPath: new Map(), a11yPointers: new Map(), forwardedClick: null, webImages: null, webImageNodes: new Map(), nativeViews: null, nativeViewsUnder: null, nativeViewsShield: null, nvShieldActive: false, nvShieldClipPath: '', nvCanvasPeBefore: null, nvIsoHost: null, nvIsoBefore: '', nativeViewStyle: null, nativeViewSlots: new Map(), nativeViewFocusedId: null, nvEntering: null, nvReclaiming: false, nvFocusGen: 0, nvListeners: [], pageHeight: 0, mirrorSel: false, field: textarea, key: '', base: 0, value: '', domValue: '', crlfs: null,
         inputMode: 'text', enterKeyHint: '', autofill: '', autocapitalize: '', autocorrect: '', peerKey: '', peerSecure: false,
@@ -1551,7 +1582,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             send({ kind: 'sync' });
         });
         listen(textField, 'select', () => {
-            if (h.syncing || h.field !== textField || document.activeElement !== textField) return;
+            if (h.syncing || h.field !== textField || activeElementIn(h) !== textField) return;
             if (isAppImeField(textField) && h.composing && textField.value) {
                 const p = readAppImePreedit(textField, textField.value);
                 emitAppImePreedit(p.text, p.start, p.end);
@@ -1830,7 +1861,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
                     const gen = h.focusGen;
                     queueMicrotask(() => {
                         if (h.disposed || h.syncing || !isAppImeField(field) || h.focusGen !== gen) return;
-                        if (document.activeElement === textarea) return;
+                        if (activeElementIn(h) === textarea) return;
                         h.domFocused = false;
                         h.composing = false;
                         h.composition = '';
@@ -1878,7 +1909,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     listen(document, 'copy', event => {
         if (handleFieldClipboard(event, false)) return;
         if (event.target?.hasAttribute?.('data-rune-clipboard')) return;
-        const active = document.activeElement;
+        const active = activeElementIn(h);
         const ownsCopy = active === canvas
             || (h.appIme && active === textarea)
             || (active instanceof Node && a11y.contains(active))
@@ -2156,7 +2187,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     if (embedded && !page) {
         listen(window, 'scroll', () => { if (!h.disposed && (h.key || h.appIme) && h.caret && !h.fieldArmed) placeCaretFields(h); }, { passive: true });
         listen(window, 'resize', () => { if (!h.disposed) syncEmbeddedMirrorBox(h); }, { passive: true });
-        if (typeof globalThis.ResizeObserver === 'function' && canvas.parentElement) {
+        if (typeof globalThis.ResizeObserver === 'function' && canvasParentContainer(canvas)) {
             h.canvasObserver = new globalThis.ResizeObserver(() => {
                 if (!h.disposed) {
                     syncEmbeddedMirrorBox(h);
@@ -2911,7 +2942,7 @@ export function sync(
         if ((editing && active !== mirrorField) || (active === h.canvas && !h.pendingFieldBlur)) {
             mirrorField.focus({ preventScroll: true });
         }
-        if (document.activeElement === mirrorField) h.domFocused = true;
+        if (activeElementIn(h) === mirrorField) h.domFocused = true;
     } else {
         h.setAppImeEnabled?.(false);
         if (h.field.inert) h.field.inert = false;
@@ -3536,18 +3567,21 @@ export function exitPointerLock(h) {
     }
 }
 
-function currentFullScreenElement() {
+function currentFullScreenElement(h) {
+    const shadow = canvasShadowRoot(h?.canvas);
+    const shadowFs = shadow?.fullscreenElement ?? shadow?.webkitFullscreenElement ?? null;
+    if (shadowFs) return shadowFs;
     if (typeof document === 'undefined' || !document) return null;
     return document.fullscreenElement ?? document.webkitFullscreenElement ?? null;
 }
 
 function fullScreenTarget(h) {
-    if (h.embedded) return h.canvas?.parentElement || h.canvas || null;
+    if (h.embedded) return h.canvas?.parentElement || canvasShadowRoot(h.canvas)?.host || h.canvas || null;
     return (typeof document !== 'undefined' && document?.documentElement) || h.canvas || null;
 }
 
 function isHandleFullScreen(h) {
-    const fs = currentFullScreenElement();
+    const fs = currentFullScreenElement(h);
     if (!fs) return false;
     const target = fullScreenTarget(h);
     return fs === target || fs === h.canvas || (!h.embedded && fs === document.body);
@@ -3625,7 +3659,7 @@ export function showMenu(h, json, x, y, minWidth, dark) {
             h.send({ kind: 'menu', id }, () => {
                 if (h.disposed || typeof h.menu?.done === 'function' || !refocus) return;
                 if (h.key || h.appIme || h.runeFocused) activate(h);
-                else releaseHostFocus(h, document.activeElement);
+                else releaseHostFocus(h, activeElementIn(h));
             });
             return;
         }
@@ -3817,7 +3851,7 @@ function closeMenu(h, refocus) {
     menu.done();
     if (h.clickThroughEmpty) updateClickThrough(h, false);
     if (refocus) {
-        if (h.preserveHostFocus && !h.key && !h.appIme && !h.runeFocused) releaseHostFocus(h, document.activeElement);
+        if (h.preserveHostFocus && !h.key && !h.appIme && !h.runeFocused) releaseHostFocus(h, activeElementIn(h));
         else activate(h);
     }
 }
@@ -4469,9 +4503,9 @@ function armMenu(h, x, y, browser) {
             h.pick.setAttribute('data-rune-selection', '');
             const style = document.createElement('style');
             style.textContent = '[data-rune-selection]::selection{background:transparent;color:transparent}';
-            document.head.append(style);
+            canvasStyleRoot(h.canvas)?.append(style);
             h.pickStyle = style;
-            document.body.append(h.pick);
+            canvasRootContainer(h.canvas).append(h.pick);
         }
         h.pick.textContent = h.copyText;
         h.pick.style.cssText = `position:fixed;left:${x - 4}px;top:${y - 4}px;width:8px;height:8px;overflow:hidden;white-space:pre;color:transparent;forced-color-adjust:none;z-index:2;user-select:text;-webkit-user-select:text;`;
@@ -5238,7 +5272,7 @@ function syncA11yPatch(h, patch) {
 function syncAutoTextboxHandoff(h) {
     const mirrorField = activeAutoTextbox(h);
     if (!mirrorField) return;
-    const active = document.activeElement;
+    const active = activeElementIn(h);
     const onHidden = active === h.textarea || active === h.input || active === h.password;
     parkHiddenFields(h);
     applyInputSemantics(
@@ -5496,7 +5530,7 @@ export function focusA11y(h, json) {
         container.id = `rune-focus-container-${h.instanceId}`;
         container.setAttribute('data-rune-focus-container', '');
         container.setAttribute('role', 'none');
-        const embeddedOverlay = Boolean(h.embedded && h.canvas.parentElement);
+        const embeddedOverlay = Boolean(h.embedded && canvasParentContainer(h.canvas));
         container.style.cssText = embeddedOverlay
             ? 'position:absolute;inset:0;overflow:hidden;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;'
             : 'position:fixed;inset:0;overflow:hidden;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;';
@@ -6122,7 +6156,7 @@ function ensureWebImagesLayer(h) {
     layer.setAttribute('aria-hidden', 'true');
     if (h.page) {
         layer.style.cssText = `position:absolute;left:0;top:0;width:100%;height:${h.pageHeight || 0}px;overflow:hidden;overflow:clip;pointer-events:none;z-index:1;`;
-    } else if (h.embedded && h.canvas.parentElement) {
+    } else if (h.embedded && canvasParentContainer(h.canvas)) {
         layer.style.cssText = 'position:absolute;inset:0;overflow:hidden;pointer-events:none;z-index:1;';
     } else {
         layer.style.cssText = 'position:fixed;inset:0;overflow:hidden;pointer-events:none;z-index:1;';
@@ -6132,8 +6166,9 @@ function ensureWebImagesLayer(h) {
     }
     // Place directly before a11y (same z-index, earlier in DOM order) so the images sit above
     // the canvas while the a11y mirror stays above them for selection and focus outlines.
-    if (h.a11y.parentElement) h.a11y.parentElement.insertBefore(layer, h.a11y);
-    else document.body.append(layer);
+    const a11yParent = h.a11y?.parentNode ?? h.a11y?.parentElement ?? null;
+    if (a11yParent) a11yParent.insertBefore(layer, h.a11y);
+    else canvasRootContainer(h.canvas).append(layer);
     h.webImages = layer;
     syncEmbeddedMirrorBox(h);
     return layer;
@@ -6453,7 +6488,7 @@ function scheduleNativeViewReclaim(h, targetId, forceIfBody = false) {
 }
 
 function ensureNativeViewStyle(h) {
-    const target = shadowParentOf(h.canvas) || document.head;
+    const target = shadowParentOf(h.canvas) || canvasStyleRoot(h.canvas);
     if (!h.nativeViewStyle && target) {
         const style = document.createElement('style');
         style.setAttribute('data-rune-native-view-style', '');
@@ -6468,7 +6503,7 @@ function nativeViewLayerCss(h, zIndex, extra = '') {
     if (h.page) {
         return `position:absolute;left:0;top:0;width:100%;height:${h.pageHeight || 0}px;overflow:hidden;overflow:clip;pointer-events:none;z-index:${zIndex};${extra}`;
     }
-    if (h.embedded && (h.canvas.parentElement || shadowParentOf(h.canvas))) {
+    if (h.embedded && (canvasParentContainer(h.canvas) || shadowParentOf(h.canvas))) {
         return `position:absolute;inset:0;overflow:hidden;pointer-events:none;z-index:${zIndex};${extra}`;
     }
     return `position:fixed;inset:0;overflow:hidden;pointer-events:none;z-index:${zIndex};${extra}`;
@@ -6557,13 +6592,13 @@ function ensureNativeViewsLayer(h) {
         layer.style.transform = `translate3d(0, ${-h.keyboardShiftY}px, 0)`;
     }
     const canvasShadow = shadowParentOf(h.canvas);
-    const a11yParent = h.a11y.parentElement || shadowParentOf(h.a11y);
+    const a11yParent = h.a11y?.parentElement || shadowParentOf(h.a11y) || h.a11y?.parentNode || null;
     if (canvasShadow && a11yParent !== canvasShadow) {
         canvasShadow.insertBefore(layer, (h.nativeViewsShield ? h.nativeViewsShield.nextElementSibling : h.canvas.nextElementSibling) ?? null);
     } else if (a11yParent) {
-        a11yParent.insertBefore(layer, h.a11y.nextElementSibling ?? null);
+        a11yParent.insertBefore(layer, h.a11y.nextElementSibling ?? h.a11y.nextSibling ?? null);
     } else {
-        document.body.append(layer);
+        canvasRootContainer(h.canvas).append(layer);
     }
     ensureNativeViewStyle(h);
     attachNativeViewLayerListeners(h, layer);

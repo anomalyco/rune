@@ -131,7 +131,7 @@ libc = { workspace = true }
 js-sys = { workspace = true }
 rune-json = { workspace = true }
 rune-window = { workspace = true, features = ["web"] }
-web-sys = { workspace = true, features = ["HtmlCanvasElement", "Window"] }
+web-sys = { workspace = true, features = ["Element", "HtmlCanvasElement", "Window"] }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 rune-objc = { workspace = true, features = ["core-graphics", "foundation", "metal", "quartz-core"] }

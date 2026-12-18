@@ -133,6 +133,7 @@ use super::runtime_start::drain_runtime_updates_checked;
 
 trait ErasedWebAppLauncherTrait {
     fn check(&mut self) -> Result<(), String>;
+    fn pending_shared_island_targets(&self) -> Vec<String>;
     fn fail_pending_islands(&mut self, err: &str);
     fn into_start(
         self: Box<Self>,
@@ -147,10 +148,12 @@ trait ErasedWebAppLauncherTrait {
 struct TypedWebAppLauncher<S: 'static>(App<S>);
 
 impl<S: 'static> ErasedWebAppLauncherTrait for TypedWebAppLauncher<S> {
-    fn check(&mut self) -> Result<(), String> {
-        check_pending_web_app(&mut self.0)
+    fn check(&mut self) -> Result<(), String> { check_pending_web_app(&mut self.0) }
+    fn pending_shared_island_targets(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.0.web_islands.iter().map(|(i, _)| i.canvas_id.clone()).collect();
+        out.extend(self.0.shared.web_island_canvas_ids());
+        out
     }
-
     fn fail_pending_islands(&mut self, err: &str) {
         fail_pending_web_islands(&mut self.0, err);
     }
@@ -179,6 +182,7 @@ impl<S: 'static> ErasedWebAppLauncherTrait for TypedWebAppLauncher<S> {
 #[doc(hidden)] pub struct WebAppLauncher(Box<dyn ErasedWebAppLauncherTrait>);
 
 impl WebAppLauncher {
+    #[doc(hidden)] pub fn fail_pending_islands(&mut self, err: &str) { self.0.fail_pending_islands(err); }
     #[doc(hidden)] pub fn into_start(
         self,
         window_key: Option<String>,
@@ -338,9 +342,8 @@ impl ErasedWebApp {
         self.launcher.0.check()
     }
 
-    #[doc(hidden)] pub fn fail_pending_islands(&mut self, err: &str) {
-        self.launcher.0.fail_pending_islands(err);
-    }
+    #[doc(hidden)] pub fn pending_shared_island_targets(&self) -> Vec<String> { self.launcher.0.pending_shared_island_targets() }
+    #[doc(hidden)] pub fn fail_pending_islands(&mut self, err: &str) { self.launcher.0.fail_pending_islands(err); }
 }
 
 fn with_fonts(mut fonts: &'static [&'static [u8]], extra: Vec<Vec<u8>>) -> &'static [&'static [u8]] {
@@ -494,7 +497,9 @@ fn queued_from_shared<S: 'static>(
 ) -> QueuedWebIsland {
     let (state, defaults) = parent.sibling_blueprint();
     let shared_typed = parent.shared_handle();
-    let canvas_id = island.canvas_id.clone();
+    let display_id = island.canvas_id().to_owned();
+    let canvas_id = std::mem::replace(&mut island.canvas_id, display_id);
+    crate::app::web_island::rebind_direct_canvas_to_island(&canvas_id, handle.inner.id());
     let size = island.size;
     let fit_height = island.fit_content_height;
     let transparent = island.transparent;

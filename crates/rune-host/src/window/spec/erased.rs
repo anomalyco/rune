@@ -360,7 +360,8 @@ impl<S: 'static> ErasedWindow for Erased<S> {
     #[cfg(target_arch = "wasm32")]
     fn into_web_island(self: Box<Self>) -> Result<crate::platform::target_hooks::ErasedWebIsland, String> {
         let Erased { mut spec, .. } = *self;
-        let (canvas_id, control) = prepare_web_island_control(spec.app.canvas_id.as_deref())?;
+        let display = spec.app.canvas_id.as_deref().map(crate::app::web_island::display_canvas_id);
+        let (canvas_id, control) = prepare_web_island_control(display)?;
         spec.app.window_options = spec.options;
         Ok((canvas_id, spec.key, crate::platform::target_hooks::ErasedWebApp::from_app(spec.app), control))
     }

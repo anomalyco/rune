@@ -490,7 +490,7 @@ rune-window = { workspace = true, features = ["web"] }
 wasm-bindgen = { workspace = true }
 js-sys = { workspace = true }
 rune-json = { workspace = true }
-web-sys = { workspace = true, features = ["Window", "Document", "Element", "HtmlElement", "HtmlCanvasElement", "CanvasRenderingContext2d", "ImageData", "CssStyleDeclaration", "MediaQueryList", "Node", "console"] }
+web-sys = { workspace = true, features = ["Window", "Document", "DocumentFragment", "Element", "HtmlElement", "HtmlCanvasElement", "CanvasRenderingContext2d", "ImageData", "CssStyleDeclaration", "MediaQueryList", "Node", "ShadowRoot", "console"] }
 
 # Metal on macOS and iOS: present timing and system materials on macOS.
 [target.'cfg(target_vendor = "apple")'.dependencies]

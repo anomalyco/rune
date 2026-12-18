@@ -244,12 +244,18 @@ impl<S: 'static> Shared<S> {
 
     /// Queues a dynamically mounted shared-state web island and wakes the event loop.
     #[doc(hidden)] pub fn push_web_island(self: &Arc<Self>, island: WebIsland<S>, handle: IslandHandle) {
-        if self.core.is_closed() { return; }
+        if self.core.is_closed() {
+            #[cfg(target_arch = "wasm32")]
+            super::super::web_island::release_direct_canvas(&island.canvas_id);
+            return;
+        }
         self.bind_web_island(&handle);
         {
             let mut islands = crate::sync::lock_unpoisoned(&self.web_islands);
             if self.core.is_closed() {
                 drop(islands);
+                #[cfg(target_arch = "wasm32")]
+                super::super::web_island::release_direct_canvas(&island.canvas_id);
                 drop((island, handle));
                 return;
             }
@@ -340,6 +346,15 @@ impl<S: 'static> Shared<S> {
     #[cfg_attr(not(any(target_arch = "wasm32", test, feature = "test-hooks")), allow(dead_code))]
     #[doc(hidden)] pub fn has_web_islands(&self) -> bool {
         !crate::sync::lock_unpoisoned(&self.web_islands).is_empty()
+    }
+
+    /// Clones raw canvas targets for queued shared-state web islands without draining them.
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)] pub fn web_island_canvas_ids(&self) -> Vec<String> {
+        crate::sync::lock_unpoisoned(&self.web_islands)
+            .iter()
+            .map(|(island, _)| island.canvas_id.clone())
+            .collect()
     }
 
     /// Drains queued shared-state web islands requested through `AppHandle::mount_web_island`.
