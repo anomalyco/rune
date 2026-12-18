@@ -511,11 +511,18 @@ impl TreeState {
 
     /// Computes 1-based `(pos_in_set, set_size)` for visible row `row` among its visible siblings.
     pub fn sibling_position(&self, row: usize) -> Option<(usize, usize)> {
-        let node = *self.rows().rows.get(row)?;
+        let vis = self.rows();
+        let node = *vis.rows.get(row)?;
         let siblings = match self.nodes[node].parent {
             Some(p) => &self.nodes[p].children[..],
             None => &self.roots[..],
         };
+        if self.filter.is_none() {
+            // Without a filter, every sibling of a visible node is visited in slice order, so
+            // `vis.row_of` is strictly increasing across `siblings` despite intervening subtrees.
+            let idx = siblings.partition_point(|&s| vis.row_of[s] < row);
+            return (siblings.get(idx) == Some(&node)).then_some((idx + 1, siblings.len()));
+        }
         let (mut pos, mut count) = (0, 0);
         for &s in siblings {
             if self.shown(s) {
@@ -547,7 +554,27 @@ impl TreeState {
         }
     }
 
-    pub fn handle_key<'a>(&mut self, ev: &KeyEvent, label: &dyn Fn(usize) -> &'a str, tx: &mut Tx) -> TreeKey {
+    pub fn handle_key<'a>(
+        &mut self,
+        ev: &KeyEvent,
+        label: &dyn Fn(usize) -> &'a str,
+        tx: &mut Tx,
+    ) -> TreeKey {
+        self.handle_key_inner(ev, Some(label), tx)
+    }
+
+    /// Like [`Self::handle_key`], resolving type-ahead labels directly from each node's ID without
+    /// allocating an upfront label snapshot.
+    fn handle_key_with_default_labels(&mut self, ev: &KeyEvent, tx: &mut Tx) -> TreeKey {
+        self.handle_key_inner(ev, None, tx)
+    }
+
+    fn handle_key_inner<'a>(
+        &mut self,
+        ev: &KeyEvent,
+        label: Option<&dyn Fn(usize) -> &'a str>,
+        tx: &mut Tx,
+    ) -> TreeKey {
         let len = self.visible_len();
         let at = self.cursor.map(|c| self.rows().row_of[c]).filter(|&r| r != usize::MAX);
         let page = page_size(self.viewport, self.row_height);
@@ -576,7 +603,11 @@ impl TreeState {
             TreeNavAction::Collapse { row } => { let i = self.rows().rows[row]; self.set_open(i, false); TreeKey::Handled }
             TreeNavAction::TypeAhead(t) => {
                 let prefix = self.type_ahead.step(&t, tx.clock());
-                match self.type_select(&prefix, label) {
+                let matched = match label {
+                    Some(label) => self.type_select(&prefix, label),
+                    None => self.type_select(&prefix, &|i| self.nodes[i].id.as_str()),
+                };
+                match matched {
                     Some(r) => self.go(r, false, tx),
                     None => TreeKey::Handled,
                 }
