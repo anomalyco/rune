@@ -394,7 +394,7 @@ pub(super) fn prepare_gpu_pose_frame(
     }
 }
 
-/// Uploads dirty images, registers the renderer's frame wake, plans retained partial damage (or a
+/// Uploads dirty images, syncs effect slices, registers the renderer's frame wake, plans retained partial damage (or a
 /// loop-only `Renderer::arm_loop` frame when `looped` applies), and opens the command encoder.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_gpu_frame(
@@ -419,6 +419,7 @@ pub(super) fn prepare_gpu_frame(
         rt,
         size,
     );
+    crate::frame::host_step::sync_effect_slices(&mut side.renderer, rt);
     side.renderer.set_frame_wake(rt.live_wake());
     crate::frame::host_step::watch_element_shaders(&mut side.renderer, &side.gpu, rt);
     // Register the pending instance slice and upload prefix proof BEFORE `arm_loop` so

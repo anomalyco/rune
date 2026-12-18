@@ -893,3 +893,97 @@ fn sync_effect_slices_skips_identical_re_sync_and_updates_on_change() {
     assert!(renderer.core.layers.pending_scroll_fade_blurs.is_empty());
     assert!(renderer.core.layers.pending_backdrop_filters.is_empty());
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn compositor_render_syncs_effect_slices_before_prepare_ui_and_draw_with() {
+    use crate::compose::{Compositor, Frame};
+    use crate::frame::compositor::{CompositorArgs, render as render_compositor};
+    use crate::render::{ElementShaderDraw, LayerMaskDraw, LayerMotionBlurDraw, OFFSCREEN_FORMAT, Offscreen};
+    use rune_render_core::ShaderSpec;
+
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let target = Offscreen::new(&gpu.device, 32, 32);
+    let mut rt = Runtime::new((), |_, _| el().size(32.0, 32.0), (32.0, 32.0), Env::default());
+    rt.frame(0.0);
+
+    #[derive(Clone, Copy)]
+    enum Mode { EmptyDrawWith, InspectOnly, ClearShaderThenPrepare }
+    struct Probe { mode: Mode, seen: (usize, Option<f32>, usize, usize), caps: (usize, usize, usize) }
+    impl Compositor<()> for Probe {
+        fn render(&mut self, f: &mut Frame<'_, ()>) {
+            let l = &f.ui.core.layers;
+            self.seen = (l.pending_shaders.len(), l.pending_shaders.first().map(|s| s.params[0][0]), l.pending_masks.len(), l.pending_motion_blurs.len());
+            self.caps = (l.pending_shaders.capacity(), l.pending_masks.capacity(), l.pending_motion_blurs.capacity());
+            match self.mode {
+                Mode::EmptyDrawWith => {
+                    let clear = f.rt.clear_color();
+                    f.prepare_ui();
+                    f.ui.draw_with(f.encoder, f.target, clear, &mut |_, _| {});
+                }
+                Mode::InspectOnly => {}
+                Mode::ClearShaderThenPrepare => {
+                    f.ui.set_element_shaders(&[]);
+                    f.prepare_ui();
+                }
+            }
+        }
+    }
+
+    let run = |mode: Mode, rt: &mut Runtime<()>, ui: &mut Renderer| -> Probe {
+        let mut probe = Probe { mode, seen: (0, None, 0, 0), caps: (0, 0, 0) };
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        assert!(!render_compositor(Some(&mut probe), rt, CompositorArgs {
+            device: &gpu.device, queue: &gpu.queue, encoder: &mut encoder, target: &target.view,
+            format: OFFSCREEN_FORMAT, size: (32, 32), dt: 0.0, update_ms: 0.0, ui,
+        }));
+        let _ = ui.submit(&gpu.queue, encoder);
+        probe
+    };
+
+    // Empty slices stay empty without allocating and `prepare_ui` + `draw_with` succeeds.
+    let p0 = run(Mode::EmptyDrawWith, &mut rt, &mut renderer);
+    assert_eq!((p0.seen, p0.caps), ((0, None, 0, 0), (0, 0, 0)));
+
+    // Populated slices sync before `Compositor::render` without `prepare_gpu_resources` or `draw_default_ui`.
+    let mut params = [[0.0; 4]; 16];
+    params[0][0] = 0.25;
+    let spec = ShaderSpec::new("@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4(1.0); }");
+    let shader = ElementShaderDraw::new(1, spec, [32.0, 32.0], [0.0, 0.0, 32.0, 32.0], 1.0, 0.0, params, 1);
+    let mask = LayerMaskDraw::new(2, [0.0, 0.0, 32.0, 32.0], 0.0, &[(0.0, 0.0), (1.0, 1.0)]);
+    let mb = LayerMotionBlurDraw::new(3, [0.0, 0.0, 32.0, 32.0], [16.0, 16.0], [4.0, 0.0], [0.0; 4], 8.0, true).expect("active motion blur");
+    let paint = &mut rt.core_mut().paint;
+    paint.element_shaders.push(shader.clone());
+    paint.layer_masks.push(mask.clone());
+    paint.layer_motion_blurs.push(mb.clone());
+    assert_eq!(run(Mode::InspectOnly, &mut rt, &mut renderer).seen, (1, Some(0.25), 1, 1));
+
+    // Uniform updates propagate on the next frame; `prepare_ui` preserves an explicit `f.ui` override.
+    rt.core_mut().paint.element_shaders[0].params[0][0] = 0.75;
+    assert_eq!(run(Mode::InspectOnly, &mut rt, &mut renderer).seen, (1, Some(0.75), 1, 1));
+    rt.core_mut().paint.layer_masks.clear();
+    rt.core_mut().paint.layer_motion_blurs.clear();
+    assert_eq!(run(Mode::ClearShaderThenPrepare, &mut rt, &mut renderer).seen, (1, Some(0.75), 0, 0));
+    assert!(renderer.core.layers.pending_shaders.is_empty());
+
+    // `draw_ui()` itself clears stale non-empty pending slices when `rt` is empty.
+    rt.core_mut().paint.element_shaders.clear();
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    {
+        renderer.set_element_shaders(&[shader]);
+        renderer.set_layer_masks(&[mask]);
+        renderer.set_layer_motion_blurs(&[mb]);
+        let l = &renderer.core.layers;
+        assert_eq!((l.pending_shaders.len(), l.pending_masks.len(), l.pending_motion_blurs.len()), (1, 1, 1));
+        let mut f = Frame {
+            device: &gpu.device, queue: &gpu.queue, encoder: &mut encoder, target: &target.view,
+            format: OFFSCREEN_FORMAT, size: (32, 32), dt: 0.0, update_ms: 0.0,
+            rt: &mut rt, ui: &mut renderer,
+        };
+        f.draw_ui();
+    }
+    let _ = renderer.submit(&gpu.queue, encoder);
+    let l = &renderer.core.layers;
+    assert!(l.pending_shaders.is_empty() && l.pending_masks.is_empty() && l.pending_motion_blurs.is_empty());
+}

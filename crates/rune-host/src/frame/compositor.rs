@@ -24,6 +24,9 @@ use crate::runtime::Runtime;
 #[doc(hidden)] pub fn render<S: 'static>(compositor: Option<&mut (dyn Compositor<S> + 'static)>, rt: &mut Runtime<S>, args: CompositorArgs<'_>) -> bool {
     let Some(c) = compositor else { return false };
     rt.core_mut().frame.take_compositor_redraw();
+    // Ensure every host exposes current effect slices before `Compositor::render` (matching
+    // native `prepare_gpu_resources_with`; identical or empty re-syncs skip cloning).
+    super::host_step::sync_effect_slices(args.ui, rt.core());
     let mut f = Frame {
         device: args.device,
         queue: args.queue,

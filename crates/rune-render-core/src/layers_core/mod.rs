@@ -246,6 +246,9 @@ impl LayersCore {
 
     #[inline]
     pub(crate) fn set_blur_cohort(&mut self, cohort: &[rune_paint::BlurCohortSlot]) {
+        if self.blur_cohort.as_slice() == cohort {
+            return;
+        }
         self.blur_cohort.clear();
         self.blur_cohort.extend_from_slice(cohort);
     }
