@@ -41,10 +41,12 @@ pub(crate) struct SessionSnapshot {
     pub(crate) secure_nonempty: bool,
     pub(crate) caret_rect: [f32; 4],
     pub(crate) lines: Vec<FieldLine>,
-    lines_reuse: Option<FieldLinesStamp>,
-    /// Set to `Some(prev.id)` when `sample_runtime_for` verified `prev`'s lines are still exact
-    /// so `SessionManager::sync` retains `cur.lines` in place without cloning or rebuilding.
-    lines_reused_from: Option<SessionId>,
+    /// Non-owning stamp paired with an exact snapshot of the non-secure display bytes when fresh
+    /// lines are eligible for reuse on subsequent frames (`None` when reused or ineligible).
+    lines_reuse: Option<(FieldLinesStamp, Box<[u8]>)>,
+    /// Set to `Some((prev.id, stamp))` when `sample_runtime_for` verified `prev`'s lines and exact
+    /// display bytes are still equal so `SessionManager::sync` retains `cur.lines` in place.
+    lines_reused_from: Option<(SessionId, FieldLinesStamp)>,
     pub(crate) field_tap: bool,
 }
 
@@ -112,7 +114,7 @@ pub(crate) struct ActiveSession {
     pub(crate) doc: TextDoc,
     pub(crate) caret_rect: [f32; 4],
     pub(crate) lines: Vec<FieldLine>,
-    lines_reuse: Option<FieldLinesStamp>,
+    lines_reuse: Option<(FieldLinesStamp, Box<[u8]>)>,
     responder: ResponderState,
 }
 
@@ -129,8 +131,8 @@ pub(crate) fn sample_runtime(rt: &mut RuntimeCore) -> SessionSnapshot {
 }
 
 /// Samples a [`SessionSnapshot`] from `rt` after a frame, skipping the full `Vec<FieldLine>`
-/// rebuild when `previous` is the same non-secure focused field and its verified
-/// [`FieldLinesStamp`] is unchanged.
+/// rebuild when `previous` is the same non-secure focused field and both its verified
+/// [`FieldLinesStamp`] and exact live display bytes match.
 pub(crate) fn sample_runtime_for(
     rt: &mut RuntimeCore,
     previous: Option<&ActiveSession>,
@@ -195,19 +197,23 @@ pub(crate) fn sample_runtime_for(
                 .unwrap_or([0.0, 0.0, 2.0, 18.0]);
             let plain_active = !secure && traits.is_some_and(|t| !t.secure_text_entry);
             let prev_reuse = previous.filter(|_| plain_active).and_then(|prev| {
-                (prev.target == target && !prev.traits.secure_text_entry)
-                    .then(|| prev.lines_reuse.map(|stamp| (prev.id, stamp)))
-                    .flatten()
+                if prev.target == target && !prev.traits.secure_text_entry {
+                    prev.lines_reuse
+                        .as_ref()
+                        .map(|(stamp, bytes)| (prev.id, *stamp, bytes.as_ref()))
+                } else {
+                    None
+                }
             });
             let (lines, lines_reuse, lines_reused_from) = if !plain_active {
                 (Vec::new(), None, None)
             } else {
-                match rt.focused_field_lines_with_reuse(prev_reuse.map(|(_, stamp)| stamp)) {
+                match rt.focused_field_lines_with_reuse(prev_reuse.map(|(_, s, b)| (s, b))) {
                     FocusedFieldLines::None => (Vec::new(), None, None),
                     FocusedFieldLines::Reused(stamp) => {
-                        (Vec::new(), Some(stamp), prev_reuse.map(|(id, _)| id))
+                        (Vec::new(), None, prev_reuse.map(|(id, _, _)| (id, stamp)))
                     }
-                    FocusedFieldLines::Fresh { lines, stamp } => (lines, stamp, None),
+                    FocusedFieldLines::Fresh { lines, reuse } => (lines, reuse, None),
                 }
             };
             SessionSnapshot {
@@ -345,12 +351,15 @@ impl SessionManager {
         };
 
         cur.caret_rect = snapshot.caret_rect;
-        if snapshot.lines_reused_from == Some(cur.id)
+        if let Some((from_id, stamp)) = snapshot.lines_reused_from
+            && from_id == cur.id
             && !next_traits.secure_text_entry
-            && cur.lines_reuse.is_some()
-            && cur.lines_reuse == snapshot.lines_reuse
+            && cur
+                .lines_reuse
+                .as_ref()
+                .is_some_and(|(cur_stamp, _)| *cur_stamp == stamp)
         {
-            // Verified geometry and display-byte stamp matched: retain `cur.lines` in place.
+            // Verified geometry and exact display bytes matched: retain `cur.lines` in place.
         } else {
             cur.lines = snapshot.lines;
             cur.lines_reuse =

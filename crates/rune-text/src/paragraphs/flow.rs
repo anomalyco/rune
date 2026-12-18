@@ -594,6 +594,32 @@ impl rune_text_types::VisualLineLayout for TextLayout {
     }
 }
 
+impl Clone for ParagraphLayout {
+    fn clone(&self) -> Self {
+        let Self {
+            id: _, paragraphs, line_widgets, width, full_width, height, max_width, align,
+            text_indent, text_indent_px, hanging_indent, line_layouts, scale, code_block, whole,
+            shaped_epoch, newline, blank_box, disjoint_spans, span_proof, keyed, lazy,
+        } = self;
+        Self {
+            // Mint a fresh monotonic id on every clone (including `Rc::make_mut`) so mutating the
+            // cloned layout can never masquerade under the original snapshot's id. Keep the outer
+            // `Rc<Lazy>` clone intact so shared-lazy callers/tests keep their exact refcount.
+            id: types::ParagraphLayoutId::next(),
+            paragraphs: std::rc::Rc::clone(paragraphs),
+            line_widgets: line_widgets.clone(),
+            width: *width, full_width: *full_width, height: *height,
+            max_width: *max_width, align: *align,
+            text_indent: *text_indent, text_indent_px: *text_indent_px,
+            hanging_indent: *hanging_indent, line_layouts: line_layouts.clone(),
+            scale: *scale, code_block: *code_block, whole: *whole,
+            shaped_epoch: shaped_epoch.clone(), newline: *newline, blank_box: *blank_box,
+            disjoint_spans: *disjoint_spans, span_proof: *span_proof,
+            keyed: keyed.clone(), lazy: lazy.clone(),
+        }
+    }
+}
+
 impl ParagraphLayout {
     /// Compact, ABA-safe geometry stamp `(id, shaped_epoch, whole, width_bits, scale_bits)` for
     /// callers reusing derived line geometry (such as iOS `UITextInput` `FieldLine` lists) without

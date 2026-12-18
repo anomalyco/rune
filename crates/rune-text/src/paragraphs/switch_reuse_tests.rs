@@ -556,6 +556,18 @@ fn unredacted_geometry_stamp_rejects_any_redacted_paragraph_and_tracks_id() {
     let stamp = pl.unredacted_geometry_stamp().expect("unredacted layout produces stamp");
     assert_eq!(stamp.0, pl.id());
 
+    // Cloning a `ParagraphLayout` (including via `Rc::make_mut`) must mint a distinct monotonic id
+    // so subsequent edits to the clone cannot reuse the original snapshot's stamp.
+    let cloned = (*pl).clone();
+    assert_ne!(cloned.id(), pl.id(), "ParagraphLayout::clone must mint a fresh id");
+    let cloned_stamp = cloned.unredacted_geometry_stamp().expect("cloned stamp");
+    assert_ne!(cloned_stamp, stamp);
+    let mut shared = Rc::clone(&pl);
+    let shared_mut = Rc::make_mut(&mut shared);
+    Rc::make_mut(&mut shared_mut.paragraphs)[0].height += 12.0;
+    assert_ne!(shared.id(), pl.id(), "Rc::make_mut mutation must invalidate prior layout id");
+    assert_ne!(shared.unredacted_geometry_stamp().expect("mutated stamp"), stamp);
+
     // Marking the second paragraph redacted (leaving the first unredacted) must reject reuse.
     assert!(!pl.paragraphs[0].layout.redacted.get());
     pl.paragraphs[1].layout.redacted.set(true);

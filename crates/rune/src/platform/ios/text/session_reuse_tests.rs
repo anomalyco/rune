@@ -2,11 +2,12 @@
 //! (`anomalyco/rune#9849`).
 
 use std::rc::Rc;
+use std::time::Duration;
 
 use crate::edit::TextEdit;
 use crate::el::{PillStyle, TextGeometryLine};
 use crate::runtime::selection::field_lines::FieldLinesStamp;
-use crate::text::TextLayout;
+use crate::text::{Affinity, TextFlow, TextLayout};
 use crate::{Cx, El, Env, Runtime, ScrollSpec, TextStyle, col, text_input};
 
 use super::geometry::{
@@ -357,25 +358,27 @@ fn scroll_and_deferred_waiting_multiline_field_reuse_and_invalidate() {
         col().size(1100.0, 470.0).child(
             col()
                 .key("scroller")
-                .w(1100.0)
-                .h(80.0)
-                .scroll(ScrollSpec::default())
+                .size(1100.0, 80.0)
+                .scroll(ScrollSpec { stick_bottom: false })
                 .child(
                     text_input(&s.doc, TextStyle::new(14.0, 400.0).lh(20.0))
                         .key("doc")
                         .w(1080.0)
-                        .h(8000.0)
                         .on_edit(|s: &mut ScrollState| &mut s.doc),
                 ),
         )
     }
 
+    // Exceed `AUTO_VIEWPORT_FILL_MIN_BYTES` (64 KiB) so the clipped scroll input stays
+    // viewport-bounded and leaves offscreen rows in deferred waiting runs after `settle`.
     let mut text = String::new();
-    for i in 0..400usize {
+    for i in 0..1_200usize {
         text.push_str(&format!(
             "{i:06} lantern orchard morning bright green park maple tree da!\n"
         ));
     }
+    assert!(text.len() > 64 * 1024);
+    let row600_pos = text.find("000600 ").expect("row 600");
     let mut rt = Runtime::new(
         ScrollState { doc: TextEdit::new(text) },
         scroll_view,
@@ -390,11 +393,21 @@ fn scroll_and_deferred_waiting_multiline_field_reuse_and_invalidate() {
     });
     settle(&mut rt);
 
+    {
+        let core = rt.core_mut();
+        let idx = core.focused_index().expect("focused");
+        let Some(TextLayout::Paragraphs(pl)) = core.tree.nodes[idx].text_layout() else {
+            panic!("expected ParagraphLayout");
+        };
+        assert!(pl.waiting(), "clipped >64 KiB input must retain deferred waiting rows");
+        assert!(!TextFlow::Paragraphs(pl).piece_at(row600_pos).shaped, "row 600 must start deferred");
+    }
+
     let mut mgr = SessionManager::default();
     let _ = sync_reusing(&mut rt, &mut mgr);
     assert_lines_match_fresh(&mut rt, &mgr, "deferred initial");
 
-    // Selection within row 0 reuses all 401 lines in place, preserving geometry queries.
+    // Selection within row 0 reuses all 1,201 lines in place, preserving geometry queries.
     let ptr0 = mgr.active().expect("active").lines.as_ptr();
     rt.update(|s, _| s.doc.set_selection(2, 6));
     settle(&mut rt);
@@ -414,37 +427,44 @@ fn scroll_and_deferred_waiting_multiline_field_reuse_and_invalidate() {
     assert!(reused2 && out2.effects.is_empty());
     assert_eq!(mgr.active().expect("active").lines.as_ptr(), ptr0);
 
-    // Scrolling the ancestor viewport shifts `origin` and forces a rebuild.
+    // Scrolling the ancestor viewport unconditionally shifts `origin` and forces a rebuild.
     let y_before = mgr.active().expect("active").lines[0].rect[1];
-    rt.update(|_, tx| tx.scroll_to("scroller", 0.0, 120.0));
+    rt.update(|_, tx| tx.scroll_to("scroller", 0.0, 200.0));
     settle(&mut rt);
     let (reused_scroll, _) = sync_reusing(&mut rt, &mut mgr);
     let y_after = mgr.active().expect("active").lines[0].rect[1];
-    if y_after.to_bits() != y_before.to_bits() {
-        assert!(!reused_scroll, "scroll changing origin must rebuild lines");
-    }
+    assert_ne!(y_after.to_bits(), y_before.to_bits(), "scroll must change line 0 origin");
+    assert!(!reused_scroll, "scroll changing origin must rebuild lines");
     assert_lines_match_fresh(&mut rt, &mgr, "after scroll");
 
-    // Jumping into a deferred row bumps ParagraphLayout::id and forces a rebuild.
-    let idx_before = rt.core_mut().focused_index().expect("focused");
-    let id_before = match rt.core_mut().tree.nodes[idx_before].text_layout() {
-        Some(TextLayout::Paragraphs(pl)) => Some(pl.id()),
-        _ => None,
+    // Filling a deferred row (with identical scroll origin) unconditionally bumps `ParagraphLayout::id`
+    // and invalidates reuse.
+    assert!(sync_reusing(&mut rt, &mut mgr).0, "re-primed after scroll");
+    let y_fill_before = mgr.active().expect("active").lines[0].rect[1];
+    let (id_before, id_after) = {
+        let core = rt.core_mut();
+        let idx = core.focused_index().expect("focused");
+        let Some(TextLayout::Paragraphs(mut pl)) = core.tree.nodes[idx].take_text_layout() else {
+            panic!("expected ParagraphLayout");
+        };
+        assert!(!TextFlow::Paragraphs(&pl).piece_at(row600_pos).shaped, "row 600 must remain deferred");
+        let id_before = pl.id();
+        let bb = TextFlow::Paragraphs(&pl).caret(row600_pos, Affinity::Downstream, 0.0);
+        let filled = core.text.fill_paragraphs_in_place(
+            &mut pl,
+            Duration::MAX,
+            (bb.y0, bb.y1.max(bb.y0 + 1.0)),
+            0.0,
+        );
+        assert!(filled.is_some(), "fill_paragraphs_in_place must shape deferred row 600");
+        assert!(TextFlow::Paragraphs(&pl).piece_at(row600_pos).shaped, "row 600 must now be shaped");
+        let id_after = pl.id();
+        core.tree.nodes[idx].set_text_layout(Some(TextLayout::Paragraphs(pl)));
+        (id_before, id_after)
     };
-    rt.update(|s, _| {
-        if let Some(pos) = s.doc.text.find("000200 ") {
-            s.doc.set_caret(pos + 7);
-        }
-    });
-    settle(&mut rt);
-    let (reused_jump, _) = sync_reusing(&mut rt, &mut mgr);
-    let idx_after = rt.core_mut().focused_index().expect("focused");
-    let id_after = match rt.core_mut().tree.nodes[idx_after].text_layout() {
-        Some(TextLayout::Paragraphs(pl)) => Some(pl.id()),
-        _ => None,
-    };
-    if id_before != id_after {
-        assert!(!reused_jump, "filling a deferred row (ParagraphLayout::id change) must rebuild");
-    }
-    assert_lines_match_fresh(&mut rt, &mgr, "after deferred caret jump");
+    assert_ne!(id_after, id_before, "filling a deferred row must bump ParagraphLayout::id");
+    let (reused_fill, _) = sync_reusing(&mut rt, &mut mgr);
+    assert!(!reused_fill, "deferred fill must invalidate reuse even at identical scroll origin");
+    assert_eq!(mgr.active().expect("active").lines[0].rect[1].to_bits(), y_fill_before.to_bits());
+    assert_lines_match_fresh(&mut rt, &mgr, "after deferred fill");
 }

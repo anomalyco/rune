@@ -693,9 +693,10 @@ impl RuntimeCore {
     Some(super::click::hit(e, l.view(), tx, ty, s, single))
 }
 
-/// Non-owning, ABA-safe identity of every input that determines
+/// Non-owning, ABA-safe scalar identity of the layout and transform inputs that determine
 /// [`RuntimeCore::focused_field_lines`] for a plain, non-secure, non-redacted multiline
-/// `ParagraphLayout` field. Holds only `Copy` scalars (no `Rc`/`Arc` handles).
+/// `ParagraphLayout` field. Holds only `Copy` scalars (no `Rc`/`Arc` handles); callers pair it
+/// with an exact snapshot of the field's display bytes to verify zero-collision byte equality.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)] pub struct FieldLinesStamp {
     layout_stamp: (std::num::NonZeroU64, u64, u64, u32, u32),
@@ -706,7 +707,6 @@ impl RuntimeCore {
     model_id: u64,
     content_rev: u64,
     content_len: usize,
-    content_hash: u64,
     scale_bits: u32,
     drawn_scale_bits: u32,
     zoom_bits: u32,
@@ -722,14 +722,14 @@ impl RuntimeCore {
 #[doc(hidden)] pub enum FocusedFieldLines {
     /// No eligible focused non-secure field or layout is present.
     None,
-    /// Caller's previously built lines for the matching [`FieldLinesStamp`] remain exact.
+    /// Caller's previously built lines for the matching stamp and display bytes remain exact.
     Reused(FieldLinesStamp),
-    /// Freshly built lines plus an optional [`FieldLinesStamp`] eligible for future reuse.
-    Fresh { lines: Vec<FieldLine>, stamp: Option<FieldLinesStamp> },
+    /// Freshly built lines plus an optional `(stamp, display_bytes)` snapshot for future reuse.
+    Fresh { lines: Vec<FieldLine>, reuse: Option<(FieldLinesStamp, Box<[u8]>)> },
 }
 
 impl RuntimeCore {
-    fn focused_field_lines_stamp(&self) -> Option<FieldLinesStamp> {
+    fn focused_field_lines_candidate(&self) -> Option<(FieldLinesStamp, &str)> {
         let i = self.focused_index()?;
         if self.subtree_exiting(i) || self.node_disabled(i) { return None; }
         let n = self.tree.nodes.get(i)?;
@@ -754,30 +754,40 @@ impl RuntimeCore {
             return None;
         }
         let content = spec.display_str(Some(inp));
-        Some(FieldLinesStamp {
+        let stamp = FieldLinesStamp {
             layout_stamp, max_width_bits: pl.max_width().map(f32::to_bits), align: pl.align(),
             paragraphs_len: pl.paragraphs.len(), waiting: pl.waiting(),
             model_id: inp.edit.model_id(), content_rev: inp.edit.content_revision(),
-            content_len: content.len(), content_hash: crate::edit::TextEdit::hash_bytes(content.as_bytes()),
-            scale_bits: s.to_bits(), drawn_scale_bits: z.to_bits(), zoom_bits: zoom.to_bits(),
-            origin_bits: [ox.to_bits(), oy.to_bits()], line_px_bits: line_px.to_bits(),
-            ends_with_newline: content.ends_with('\n'),
+            content_len: content.len(), scale_bits: s.to_bits(), drawn_scale_bits: z.to_bits(),
+            zoom_bits: zoom.to_bits(), origin_bits: [ox.to_bits(), oy.to_bits()],
+            line_px_bits: line_px.to_bits(), ends_with_newline: content.ends_with('\n'),
             focus_gen: self.kbd.focus_gen, composition_gen: self.edit.composition_gen,
-        })
+        };
+        Some((stamp, content))
     }
 
     /// Like [`Self::focused_field_lines`], returning [`FocusedFieldLines::Reused`] without
-    /// walking or rebuilding `Vec<FieldLine>` when `previous` matches the current verified
-    /// [`FieldLinesStamp`]. Deferred (`waiting()`) layouts remain eligible because every fill,
-    /// eviction, split, splice, or fallback rebuild bumps `ParagraphLayout::id()`.
+    /// walking or rebuilding `Vec<FieldLine>` when `previous` matches both the current verified
+    /// [`FieldLinesStamp`] and the exact live display bytes. Deferred (`waiting()`) layouts remain
+    /// eligible because every clone, fill, eviction, split, splice, or fallback rebuild bumps
+    /// `ParagraphLayout::id()`.
     #[cfg_attr(not(any(target_os = "ios", any(test, feature = "test-helpers"))), allow(dead_code))]
-    #[doc(hidden)] pub fn focused_field_lines_with_reuse(&self, previous: Option<FieldLinesStamp>) -> FocusedFieldLines {
-        let stamp = self.focused_field_lines_stamp();
-        if let (Some(prev), Some(cur)) = (previous, stamp) && prev == cur {
-            return FocusedFieldLines::Reused(cur);
+    #[doc(hidden)] pub fn focused_field_lines_with_reuse(
+        &self,
+        previous: Option<(FieldLinesStamp, &[u8])>,
+    ) -> FocusedFieldLines {
+        let candidate = self.focused_field_lines_candidate();
+        if let (Some((prev_stamp, prev_bytes)), Some((cur_stamp, content))) = (previous, candidate)
+            && prev_stamp == cur_stamp
+            && prev_bytes == content.as_bytes()
+        {
+            return FocusedFieldLines::Reused(cur_stamp);
         }
         match self.focused_field_lines() {
-            Some(lines) => FocusedFieldLines::Fresh { lines, stamp },
+            Some(lines) => {
+                let reuse = candidate.map(|(stamp, content)| (stamp, Box::<[u8]>::from(content.as_bytes())));
+                FocusedFieldLines::Fresh { lines, reuse }
+            }
             None => FocusedFieldLines::None,
         }
     }

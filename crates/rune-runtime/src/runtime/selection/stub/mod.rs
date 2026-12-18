@@ -501,7 +501,7 @@ macro_rules! stub_voids {
     #[doc(hidden)] pub enum FocusedFieldLines {
         None,
         Reused(FieldLinesStamp),
-        Fresh { lines: Vec<FieldLine>, stamp: Option<FieldLinesStamp> },
+        Fresh { lines: Vec<FieldLine>, reuse: Option<(FieldLinesStamp, Box<[u8]>)> },
     }
 
     stub_fns! {

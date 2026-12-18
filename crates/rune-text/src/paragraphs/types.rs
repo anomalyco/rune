@@ -234,7 +234,6 @@ impl ParagraphLayoutId {
 }
 
 /// A by-paragraph field's paragraphs, top to bottom, in device px.
-#[derive(Clone)]
 pub struct ParagraphLayout {
     /// Process-monotonic non-zero identity stamped on every built, filled, or re-proven layout.
     pub(super) id: ParagraphLayoutId,
