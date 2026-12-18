@@ -165,6 +165,57 @@ pub(super) fn plan_block_levels<'a>(
     Some(levels)
 }
 
+/// Whether a native block-compressed payload that cannot use a single multi-mip texture should be
+/// uploaded as separate 1-mip native block textures (`true`) rather than falling back to RGBA8.
+///
+/// Requires `phys_base_w.max(phys_base_h) <= max_dim` so non-block-aligned textures whose rounded
+/// base mip overflows `max_texture_dimension_2d` (e.g. `8192×120` ASTC 6×6 → `8196×120` at 8192)
+/// take the RGBA8 fallback instead of skipping mip 0 or cancelling single-mip images.
+#[inline]
+pub(super) fn should_use_per_mip_block(
+    native_ok: bool,
+    multi_mip_ok: bool,
+    phys_base_w: u32,
+    phys_base_h: u32,
+    max_dim: u32,
+) -> bool {
+    native_ok && !multi_mip_ok && phys_base_w.max(phys_base_h) <= max_dim
+}
+
+/// Pre-validates all per-mip native block-compressed levels `0..mip_count` against virtual base
+/// dimensions `(base_w, base_h)` and `max_dim` without skipping oversized leading levels.
+///
+/// Returns `(mip_level, phys_w, phys_h, bytes_per_row, rows_per_image, bytes)` for each level.
+pub(super) fn plan_per_mip_block_levels<'a>(
+    format: BlockFormat,
+    base_w: u32,
+    base_h: u32,
+    mip_count: u32,
+    max_dim: u32,
+    mut get_level: impl FnMut(u32) -> Option<(u32, u32, &'a [u8])>,
+) -> Option<Vec<(u32, u32, u32, u32, u32, &'a [u8])>> {
+    if !format.is_valid()
+        || base_w == 0
+        || base_h == 0
+        || mip_count == 0
+        || mip_count > max_mip_level_count(base_w, base_h)
+        || checked_block_phys_dims(format, base_w, base_h, max_dim).is_none()
+    {
+        return None;
+    }
+    let mut levels = Vec::with_capacity(mip_count as usize);
+    for lv in 0..mip_count {
+        let (virt_w, virt_h, bytes) = get_level(lv)?;
+        if (virt_w, virt_h) != expected_mip_dims(base_w, base_h, lv) {
+            return None;
+        }
+        let (pw, ph, row_bytes, rows) =
+            checked_block_write_layout(format, virt_w, virt_h, max_dim, bytes.len())?;
+        levels.push((lv, pw, ph, row_bytes, rows, bytes));
+    }
+    Some(levels)
+}
+
 /// Computes `(mid_row, split_byte)` for splitting a tightly packed RGBA8 mip in half for the
 /// test-only half-write hook, returning `None` on overflow or insufficient bytes.
 #[cfg(any(test, feature = "test-hooks"))]
@@ -350,6 +401,7 @@ pub(super) fn upload_payload(
     });
     let uploaded = Arc::new(UploadedImageTexture {
         texture,
+        per_mip: Vec::new(),
         device_key,
         generation: payload.generation,
         format,
@@ -422,11 +474,11 @@ fn upload_block_payload(
         return;
     }
     let (bw, bh) = info.format.block_dimensions();
-    let feats = device.features();
-    let native_ok = match info.format {
-        BlockFormat::Bc7 => feats.contains(rune_gpu::Features::TEXTURE_COMPRESSION_BC),
-        BlockFormat::Astc { .. } => feats.contains(rune_gpu::Features::TEXTURE_COMPRESSION_ASTC),
-    };
+    let native_ok = crate::upload::compressed::supports_block_format_with(
+        device,
+        super::worker_disabled_compression_features(device_key),
+        info.format,
+    );
     let target_format = block_wgpu_format(info.format, info.srgb);
     let effective_mips = if budgeted {
         rune_image::head_mip_count(info.base_size, info.mip_count as usize) as u32
@@ -520,11 +572,107 @@ fn upload_block_payload(
         });
         let uploaded = Arc::new(UploadedImageTexture {
             texture,
+            per_mip: Vec::new(),
             device_key,
             generation: payload.generation,
             format: target_format,
             base_mip: 0,
             mip_count: effective_mips,
+            is_block_native: true,
+        });
+        if let Some(slot) =
+            payload.publish_with_budget(device_key, worker.alive_weak(), uploaded, budget_head)
+        {
+            worker.record_resident(slot, logical_bytes);
+        }
+        return;
+    }
+
+    if should_use_per_mip_block(native_ok, multi_mip_ok, phys_base_w, phys_base_h, max_dim) {
+        let Some(levels) = run_validated_head_before_tail(
+            budgeted && !payload.has_live_tail(device_key),
+            || {
+                plan_per_mip_block_levels(
+                    info.format,
+                    info.base_size[0],
+                    info.base_size[1],
+                    effective_mips,
+                    max_dim,
+                    |lv| {
+                        if !worker.is_live() || !payload.is_alive() {
+                            return None;
+                        }
+                        payload.block_level(lv as usize)
+                    },
+                )
+            },
+            || {
+                let _tail_ok = worker.ensure_tail(device, queue, payload);
+            },
+        ) else {
+            payload.cancel(device_key);
+            return;
+        };
+        let supports_purgeable = budgeted && rune_gpu::supports_purgeable_textures(device);
+        let group = budgeted.then(|| {
+            crate::upload::head_control::OwnedMipGroupControl::new_with_slot(
+                supports_purgeable,
+                Some(payload.slot_weak()),
+                device_key,
+            )
+        });
+        let mut per_mip = Vec::with_capacity(levels.len());
+        let mut logical_bytes = 0u64;
+        for (lv, pw, ph, row_bytes, rows, bytes) in levels {
+            if !worker.is_live() || !payload.is_alive() {
+                payload.cancel(device_key);
+                return;
+            }
+            let texture = Renderer::block_image_texture(device, target_format, pw, ph, 1);
+            #[cfg(any(test, feature = "test-hooks"))]
+            super::note_texture_write();
+            queue.write_texture(
+                rune_gpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: 0,
+                    origin: rune_gpu::Origin3d::ZERO,
+                    aspect: rune_gpu::TextureAspect::All,
+                },
+                bytes,
+                rune_gpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row_bytes),
+                    rows_per_image: Some(rows),
+                },
+                rune_gpu::Extent3d { width: pw, height: ph, depth_or_array_layers: 1 },
+            );
+            let mip_bytes = crate::residency::texture_logical_bytes(&texture);
+            logical_bytes = if let Some(ref g) = group {
+                g.upsert_mip(lv, texture.clone(), mip_bytes)
+            } else {
+                logical_bytes.saturating_add(mip_bytes)
+            };
+            per_mip.push((lv, texture));
+        }
+        if !worker.is_live() || !payload.is_alive() {
+            payload.cancel(device_key);
+            return;
+        }
+        let first_tex = per_mip[0].1.clone();
+        let gpu_mips = per_mip.len() as u32;
+        let budget_head = group.map(|g| {
+            let control: Arc<dyn rune_image::GpuHeadControl> =
+                crate::upload::head_control::OwnedMipGroupLease::new(g);
+            (logical_bytes, control, supports_purgeable)
+        });
+        let uploaded = Arc::new(UploadedImageTexture {
+            texture: first_tex,
+            per_mip,
+            device_key,
+            generation: payload.generation,
+            format: target_format,
+            base_mip: 0,
+            mip_count: gpu_mips,
             is_block_native: true,
         });
         if let Some(slot) =
@@ -624,6 +772,7 @@ fn upload_block_payload(
     });
     let uploaded = Arc::new(UploadedImageTexture {
         texture,
+        per_mip: Vec::new(),
         device_key,
         generation: payload.generation,
         format: fallback_format,

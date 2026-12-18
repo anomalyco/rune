@@ -45,15 +45,19 @@ pub(crate) use counters::{
     note_texture_write, note_upload_page_visited,
 };
 #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
-pub(crate) use counters::{note_texture_adopted, note_upload_encoder_submitted};
+pub(crate) use counters::{note_texture_adopted, note_upload_encoder_submitted, set_disabled_compression_features};
 #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
-use counters::lookup_half_write_hook;
+use counters::{lookup_half_write_hook, worker_disabled_compression_features};
+#[cfg(all(not(any(test, feature = "test-hooks")), not(target_arch = "wasm32")))] #[inline] fn worker_disabled_compression_features(_: u64) -> rune_gpu::Features { rune_gpu::Features::empty() }
 
 /// Completed multi-mip GPU texture published atomically by [`ImageUploadWorker`] into an image's
 /// [`rune_image::GpuResidentSlot`].
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct UploadedImageTexture {
     pub(crate) texture: rune_gpu::Texture,
+    /// Per-mip 1-level native block textures when `native_ok && !multi_mip_ok` (empty for
+    /// single-texture multi-mip uploads). `texture` holds the first mip handle for consistency.
+    pub(crate) per_mip: Vec<(u32, rune_gpu::Texture)>,
     pub(crate) device_key: u64,
     pub(crate) generation: u64,
     pub(crate) format: rune_gpu::TextureFormat,
@@ -62,6 +66,23 @@ pub(crate) struct UploadedImageTexture {
     pub(crate) base_mip: u32,
     pub(crate) mip_count: u32,
     pub(crate) is_block_native: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl UploadedImageTexture {
+    #[inline]
+    pub(crate) fn is_per_mip(&self) -> bool {
+        !self.per_mip.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn mip_texture(&self, mip_level: u32) -> Option<(rune_gpu::Texture, u32)> {
+        if self.per_mip.is_empty() {
+            Some((self.texture.clone(), mip_level.checked_sub(self.base_mip)?))
+        } else {
+            self.per_mip.iter().find(|(lv, _)| *lv == mip_level).map(|(_, t)| (t.clone(), 0))
+        }
+    }
 }
 
 #[cfg(all(not(target_arch = "wasm32"), any(target_os = "ios", target_os = "android")))]
@@ -526,6 +547,7 @@ impl ImageUploadWorker {
 impl Drop for ImageUploadWorker {
     fn drop(&mut self) {
         self.alive.store(false, Ordering::Release);
+        #[cfg(any(test, feature = "test-hooks"))] set_disabled_compression_features(self.device_key, rune_gpu::Features::empty());
     }
 }
 
