@@ -346,6 +346,7 @@ pub(super) fn resolve_swapchain_image_usage(
 pub(super) struct SwapchainCreatePlan {
     pub(super) create_info: vk::SwapchainCreateInfoKHR,
     pub(super) view_formats: Option<Vec<vk::Format>>,
+    pub(super) allows_preserving: bool,
 }
 
 /// Validates and assembles `VkSwapchainCreateInfoKHR` (plus optional alias format list).
@@ -356,6 +357,7 @@ pub(super) fn plan_swapchain_create(
     formats: &[vk::SurfaceFormatKHR],
     modes: &[vk::PresentModeKHR],
     supports_mutable: bool,
+    allow_preserving: bool,
     old_swapchain: vk::SwapchainKHR,
 ) -> Result<Option<SwapchainCreatePlan>, VulkanError> {
     let view_formats =
@@ -375,6 +377,10 @@ pub(super) fn plan_swapchain_create(
     } else {
         vk::SwapchainCreateFlagsKHR::empty()
     };
+    let present_mode = select_present_mode(config.present_mode, modes);
+    // `clipped = VK_TRUE` lets drivers discard obscured swapchain pixels, which would corrupt
+    // preserving sub-rect copies when those regions are later uncovered.
+    let allows_preserving = allow_preserving && present_mode == vk::PresentModeKHR::FIFO;
     let create_info = vk::SwapchainCreateInfoKHR {
         flags,
         surface,
@@ -387,12 +393,12 @@ pub(super) fn plan_swapchain_create(
         image_sharing_mode: vk::SharingMode::EXCLUSIVE,
         pre_transform: select_pre_transform(caps.supported_transforms, caps.current_transform),
         composite_alpha: select_composite_alpha(config.alpha_mode, caps.supported_composite_alpha),
-        present_mode: select_present_mode(config.present_mode, modes),
-        clipped: vk::TRUE,
+        present_mode,
+        clipped: if allows_preserving { vk::FALSE } else { vk::TRUE },
         old_swapchain,
         ..Default::default()
     };
-    Ok(Some(SwapchainCreatePlan { create_info, view_formats }))
+    Ok(Some(SwapchainCreatePlan { create_info, view_formats, allows_preserving }))
 }
 
 /// Returns the bit for swapchain image `index` in a `u32` presented-image mask, or `None` for
@@ -400,26 +406,32 @@ pub(super) fn plan_swapchain_create(
 #[inline]
 #[must_use]
 pub(super) const fn presented_image_bit(index: u32) -> Option<u32> {
-    if (index as usize) < 32 { Some(1u32 << index) } else { None }
+    if index < 32 { Some(1u32 << index) } else { None }
 }
 
 /// Atomically reads and clears the presented bit for swapchain image `index` on acquire.
 ///
 /// Clearing on acquire guarantees an image dropped, discarded, or invalidated before
-/// `vkQueuePresentKHR` succeeds is never assumed to remain in `PRESENT_SRC_KHR` later.
+/// `vkQueuePresentKHR` succeeds is never assumed to remain in `PRESENT_SRC_KHR` later. Returns
+/// `false` whenever `allows_preserving` is `false` (for example `clipped = VK_TRUE` swapchains).
 #[inline]
 #[must_use]
-pub(super) fn take_presented_image(mask: &AtomicU32, index: u32) -> bool {
+pub(super) fn take_presented_image(mask: &AtomicU32, index: u32, allows_preserving: bool) -> bool {
     let Some(bit) = presented_image_bit(index) else {
         return false;
     };
-    (mask.fetch_and(!bit, Ordering::AcqRel) & bit) != 0
+    let was_presented = (mask.fetch_and(!bit, Ordering::AcqRel) & bit) != 0;
+    allows_preserving && was_presented
 }
 
-/// Records that swapchain image `index` completed `vkQueuePresentKHR` (`Ok(_)`) on this
-/// generation so a subsequent acquire may preserve `PRESENT_SRC_KHR`. Indices `>= 32` are ignored.
+/// Records that swapchain image `index` completed `vkQueuePresentKHR` (`Ok(_)`) on a preserving
+/// swapchain without a failed rendering submission so a later acquire may preserve
+/// `PRESENT_SRC_KHR`. Indices `>= 32` and `preserve == false` are ignored.
 #[inline]
-pub(super) fn mark_presented_image(mask: &AtomicU32, index: u32) {
+pub(super) fn mark_presented_image(mask: &AtomicU32, index: u32, preserve: bool) {
+    if !preserve {
+        return;
+    }
     if let Some(bit) = presented_image_bit(index) {
         mask.fetch_or(bit, Ordering::Release);
     }
@@ -441,40 +453,105 @@ mod tests {
         let mask = AtomicU32::new(0);
 
         // First acquire before any present is unpreserved (`UNDEFINED`).
-        assert!(!take_presented_image(&mask, 0));
+        assert!(!take_presented_image(&mask, 0, true));
         assert_eq!(acquired_image_layout(false), vk::ImageLayout::UNDEFINED);
 
-        // Simulated `Err` present (bit not set) leaves the image unpreserved.
-        assert!(!take_presented_image(&mask, 0));
+        // `preserve == false` (clipped swapchain or rejected submit) leaves the bit clear.
+        mark_presented_image(&mask, 0, false);
+        assert!(!take_presented_image(&mask, 0, true));
         assert_eq!(mask.load(Ordering::Acquire), 0);
 
         // Successful present sets only that image's bit; siblings stay unpreserved.
-        mark_presented_image(&mask, 1);
-        assert!(!take_presented_image(&mask, 0));
-        assert!(!take_presented_image(&mask, 2));
-        assert!(take_presented_image(&mask, 1));
+        mark_presented_image(&mask, 1, true);
+        assert!(!take_presented_image(&mask, 0, true));
+        assert!(!take_presented_image(&mask, 2, true));
+        assert!(take_presented_image(&mask, 1, true));
         assert_eq!(acquired_image_layout(true), vk::ImageLayout::PRESENT_SRC_KHR);
 
         // Second acquire without an intervening present (e.g. drop/discard) fails closed.
-        assert!(!take_presented_image(&mask, 1));
+        assert!(!take_presented_image(&mask, 1, true));
+        assert_eq!(mask.load(Ordering::Acquire), 0);
+
+        // `allows_preserving == false` fails closed and still clears any stale bit.
+        mark_presented_image(&mask, 2, true);
+        assert!(!take_presented_image(&mask, 2, false));
         assert_eq!(mask.load(Ordering::Acquire), 0);
 
         // Independent slots and upper bound index 31 round-trip cleanly.
-        mark_presented_image(&mask, 0);
-        mark_presented_image(&mask, 7);
-        mark_presented_image(&mask, 31);
-        assert!(take_presented_image(&mask, 7));
-        assert!(!take_presented_image(&mask, 7));
-        assert!(take_presented_image(&mask, 31));
-        assert!(take_presented_image(&mask, 0));
+        mark_presented_image(&mask, 0, true);
+        mark_presented_image(&mask, 7, true);
+        mark_presented_image(&mask, 31, true);
+        assert!(take_presented_image(&mask, 7, true));
+        assert!(!take_presented_image(&mask, 7, true));
+        assert!(take_presented_image(&mask, 31, true));
+        assert!(take_presented_image(&mask, 0, true));
         assert_eq!(mask.load(Ordering::Acquire), 0);
 
         // Indices `>= 32` never shift-overflow, never mutate the mask, and fail closed.
         for oob in [32u32, 33, 64, u32::MAX] {
             assert_eq!(presented_image_bit(oob), None);
-            mark_presented_image(&mask, oob);
-            assert!(!take_presented_image(&mask, oob));
+            mark_presented_image(&mask, oob, true);
+            assert!(!take_presented_image(&mask, oob, true));
         }
         assert_eq!(mask.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn plan_swapchain_create_sets_clipped_false_only_for_preserving_fifo() {
+        let caps = vk::SurfaceCapabilitiesKHR {
+            min_image_count: 2,
+            max_image_count: 8,
+            current_extent: vk::Extent2D { width: 800, height: 600 },
+            min_image_extent: vk::Extent2D { width: 1, height: 1 },
+            max_image_extent: vk::Extent2D { width: 4096, height: 4096 },
+            supported_transforms: vk::SurfaceTransformFlagsKHR::IDENTITY,
+            current_transform: vk::SurfaceTransformFlagsKHR::IDENTITY,
+            supported_composite_alpha: vk::CompositeAlphaFlagsKHR::OPAQUE,
+            supported_usage_flags: vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST,
+            ..Default::default()
+        };
+        let formats = [vk::SurfaceFormatKHR {
+            format: texture_format_to_vk(TextureFormat::Bgra8UnormSrgb),
+            color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
+        }];
+        let all_modes = [
+            vk::PresentModeKHR::FIFO,
+            vk::PresentModeKHR::MAILBOX,
+            vk::PresentModeKHR::IMMEDIATE,
+            vk::PresentModeKHR::FIFO_RELAXED,
+        ];
+        let cfg_for = |present_mode| SurfaceConfiguration {
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_DST,
+            format: TextureFormat::Bgra8UnormSrgb,
+            color_space: SurfaceColorSpace::Auto,
+            width: 800,
+            height: 600,
+            present_mode,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: CompositeAlphaMode::Opaque,
+            view_formats: Vec::new(),
+        };
+
+        let non_pres = plan_swapchain_create(
+            vk::SurfaceKHR::from_raw(0x88), &cfg_for(PresentMode::Fifo), &caps, &formats, &all_modes,
+            false, false, vk::SwapchainKHR::null(),
+        ).unwrap().expect("plan");
+        assert!(!non_pres.allows_preserving && non_pres.create_info.clipped == vk::TRUE);
+
+        for mode in [PresentMode::Fifo, PresentMode::AutoVsync] {
+            let plan = plan_swapchain_create(
+                vk::SurfaceKHR::from_raw(0x88), &cfg_for(mode), &caps, &formats, &all_modes,
+                false, true, vk::SwapchainKHR::null(),
+            ).unwrap().expect("plan");
+            assert!(plan.allows_preserving && plan.create_info.clipped == vk::FALSE);
+        }
+
+        for mode in [PresentMode::Mailbox, PresentMode::Immediate, PresentMode::FifoRelaxed] {
+            let plan = plan_swapchain_create(
+                vk::SurfaceKHR::from_raw(0x88), &cfg_for(mode), &caps, &formats, &all_modes,
+                false, true, vk::SwapchainKHR::null(),
+            ).unwrap().expect("plan");
+            assert!(!plan.allows_preserving && plan.create_info.clipped == vk::TRUE);
+        }
     }
 }

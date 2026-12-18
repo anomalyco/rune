@@ -502,6 +502,10 @@ fn clamp_rect_list(rects: &[[u32; 4]], size: (u32, u32)) -> RectList<[u32; 4]> {
     to_sorted_xywh(&buf[..len])
 }
 
+/// Coalesces up to `CAP` clamped rectangles (`32` sequential, `72` indexed) into at most
+/// `MAX_RECTS` pairwise-disjoint rectangles via minimum-waste merging, falling back to
+/// [`CopyPlan::Whole`] if a `(CAP + 1)`-th rectangle arrives (`> CAP`), the result is empty, or
+/// the merged area reaches `>= 60%` of the viewport.
 fn coalesce_frames<'a, const CAP: usize>(
     frames: impl IntoIterator<Item = &'a RectList<[u32; 4]>>,
     size: (u32, u32),

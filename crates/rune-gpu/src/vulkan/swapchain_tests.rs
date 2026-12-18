@@ -116,6 +116,7 @@ fn make_test_generation(shared: &Arc<VulkanDeviceShared>, image: vk::Image) -> A
         last_used_serial: AtomicU64::new(0),
         has_presented: AtomicBool::new(false),
         presented_images_mask: AtomicU32::new(0),
+        allows_preserving: true,
         needs_recreate: AtomicBool::new(false),
         defer_retire: AtomicBool::new(false),
         surface_handle,
@@ -132,6 +133,7 @@ fn make_test_surface_texture(
         acquire_sem_idx: 0,
         suboptimal: false,
         image_preserved: false,
+        submit_failed: false,
         acquire_consumed: false,
         present_signaled: false,
         presented: false,
@@ -784,6 +786,8 @@ fn failed_present_respects_vk_queue_present_semaphore_semantics() {
     let (st_ok, gen_ok, sc_ok) = make_ready(shared, 0x8080, false);
     assert!(matches!(sc_ok.present_with(&queue.0, st_ok, |_| Ok(false)), Ok(SurfaceStatus::Good)));
     assert!(gen_ok.has_presented.load(Ordering::Acquire) && gen_ok.presented_images_mask.load(Ordering::Acquire) == 1);
+    let (mut st_sf, gen_sf, sc_sf) = make_ready(shared, 0x8089, false); st_sf.submit_failed = true;
+    assert!(matches!(sc_sf.present_with(&queue.0, st_sf, |_| Ok(false)), Ok(SurfaceStatus::Good)) && gen_sf.presented_images_mask.load(Ordering::Acquire) == 0);
     assert!(!gen_ok.needs_recreate.load(Ordering::Acquire));
     {
         let slot = lock_unpoison(&gen_ok.present_semaphores[0]);
@@ -911,12 +915,12 @@ fn select_composite_alpha_and_surface_format_and_usage_policy_matrix() {
         ..Default::default()
     };
     let s_raw = vk::SurfaceKHR::from_raw(0x88);
-    let plan = plan_swapchain_create(s_raw, &cfg, &caps, &sup, &[vk::PresentModeKHR::FIFO], false, vk::SwapchainKHR::from_raw(0x99)).unwrap().expect("plan");
+    let plan = plan_swapchain_create(s_raw, &cfg, &caps, &sup, &[vk::PresentModeKHR::FIFO], false, false, vk::SwapchainKHR::from_raw(0x99)).unwrap().expect("plan");
     assert_eq!((plan.create_info.image_format, plan.create_info.image_color_space, plan.create_info.composite_alpha, plan.create_info.image_usage, plan.create_info.min_image_count),
         (F::R16G16B16A16_SFLOAT, CS::EXTENDED_SRGB_LINEAR_EXT, CA::POST_MULTIPLIED, U::COLOR_ATTACHMENT | U::TRANSFER_DST, 3));
-    assert_eq!((plan.create_info.old_swapchain, plan.view_formats.is_none()), (vk::SwapchainKHR::from_raw(0x99), true));
+    assert_eq!((plan.create_info.old_swapchain, plan.view_formats.is_none(), plan.create_info.clipped, plan.allows_preserving), (vk::SwapchainKHR::from_raw(0x99), true, vk::TRUE, false));
     let min_caps = vk::SurfaceCapabilitiesKHR { current_extent: vk::Extent2D { width: 0, height: 0 }, ..caps };
-    assert!(plan_swapchain_create(s_raw, &cfg, &min_caps, &sup, &[vk::PresentModeKHR::FIFO], false, vk::SwapchainKHR::null()).unwrap().is_none());
+    assert!(plan_swapchain_create(s_raw, &cfg, &min_caps, &sup, &[vk::PresentModeKHR::FIFO], false, false, vk::SwapchainKHR::null()).unwrap().is_none());
 }
 
 #[test]

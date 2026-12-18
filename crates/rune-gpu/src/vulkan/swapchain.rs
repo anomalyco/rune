@@ -90,6 +90,7 @@ pub(crate) struct SwapchainGeneration {
     pub(crate) last_used_serial: AtomicU64,
     pub(crate) has_presented: AtomicBool,
     pub(crate) presented_images_mask: AtomicU32,
+    pub(crate) allows_preserving: bool,
     pub(crate) needs_recreate: AtomicBool,
     pub(crate) defer_retire: AtomicBool,
     pub(crate) surface_handle: Arc<VulkanSurfaceHandle>,
@@ -179,6 +180,7 @@ pub struct VulkanSurfaceTexture {
     pub(crate) acquire_sem_idx: usize,
     pub(crate) suboptimal: bool,
     pub(crate) image_preserved: bool,
+    pub(crate) submit_failed: bool,
     pub(crate) acquire_consumed: bool,
     pub(crate) present_signaled: bool,
     pub(crate) presented: bool,
@@ -378,7 +380,7 @@ impl VulkanSwapchain {
             .filter(|o| Arc::ptr_eq(&o.generation.device, device))
             .map_or(vk::SwapchainKHR::null(), |o| o.generation.raw);
         let Some(mut plan) =
-            plan_swapchain_create(surface, config, &caps, &formats, &modes, supports_mutable, old_handle)?
+            plan_swapchain_create(surface, config, &caps, &formats, &modes, supports_mutable, surface_handle.is_wayland && device.has_incremental_present, old_handle)?
         else {
             return Ok(None);
         };
@@ -457,6 +459,7 @@ impl VulkanSwapchain {
                 last_used_serial: AtomicU64::new(0),
                 has_presented: AtomicBool::new(false),
                 presented_images_mask: AtomicU32::new(0),
+                allows_preserving: plan.allows_preserving,
                 needs_recreate: AtomicBool::new(false),
                 defer_retire: AtomicBool::new(false),
                 surface_handle: Arc::clone(surface_handle),
@@ -571,10 +574,7 @@ impl VulkanSwapchain {
                     Ok(pair) => {
                         let len = self.generation.acquire_semaphores.len();
                         lock_unpoison(&self.state).next_acquire_index = (sem_idx + 1) % len;
-                        let preserved = take_presented_image(
-                            &self.generation.presented_images_mask,
-                            pair.0,
-                        );
+                        let preserved = take_presented_image(&self.generation.presented_images_mask, pair.0, self.generation.allows_preserving);
                         self.generation.set_image_layout(pair.0, acquired_image_layout(preserved));
                         Ok((pair.0, pair.1, preserved))
                     }
@@ -605,6 +605,7 @@ impl VulkanSwapchain {
             acquire_sem_idx: sem_idx,
             suboptimal: normalize_suboptimal(raw_suboptimal),
             image_preserved,
+            submit_failed: false,
             acquire_consumed: false,
             present_signaled: false,
             presented: false,
@@ -712,7 +713,7 @@ impl VulkanSwapchain {
             };
             let (rects, present_id) = {
                 let mut st = lock_unpoison(&self.state);
-                (st.present_rects.take_for_present(), st.present_timing.take_for_present())
+                (if texture.submit_failed { st.present_rects.on_discard(); Vec::new() } else { st.present_rects.take_for_present() }, st.present_timing.take_for_present())
             };
             let region;
             let mut regions;
@@ -737,7 +738,7 @@ impl VulkanSwapchain {
                 Ok(_) => {
                     // Only `VK_SUCCESS` and `VK_SUBOPTIMAL_KHR` enqueue the present on the queue.
                     self.generation.has_presented.store(true, Ordering::Release);
-                    mark_presented_image(&self.generation.presented_images_mask, texture.index);
+                    mark_presented_image(&self.generation.presented_images_mask, texture.index, self.generation.allows_preserving && !texture.submit_failed);
                     texture.presented = true;
                 }
                 Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY) => {}
