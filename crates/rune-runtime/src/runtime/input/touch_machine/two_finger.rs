@@ -77,6 +77,21 @@ fn emit_rotate(degrees: f32, mid: (f32, f32), hit: (f32, f32), phase: GesturePha
     TouchEffect::EmitRotate { degrees, mid, hit, phase, cancelled }
 }
 
+/// Which tracked finger in [`TwoFinger`] owns a buffered move awaiting its paired sample.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContactSlot {
+    First,
+    Second,
+}
+
+/// Single-finger move held until the paired finger reports at the same timestamp or the
+/// recognizer flushes, preventing half-updated pairs from crossing slop thresholds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PendingMove {
+    slot: ContactSlot,
+    time: f64,
+}
+
 /// Two active fingers tracked together after cancelling any single-finger press/hold/pan.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[doc(hidden)] pub struct TwoFinger {
@@ -90,6 +105,8 @@ fn emit_rotate(degrees: f32, mid: (f32, f32), hit: (f32, f32), phase: GesturePha
     #[doc(hidden)] pub pan: PanChannel,
     #[doc(hidden)] pub pinch: PinchChannel,
     #[doc(hidden)] pub rotate: RotateChannel,
+    /// Buffered finite-timestamp move waiting for the paired finger at the same timestamp.
+    pending: Option<PendingMove>,
 }
 
 impl TwoFinger {
@@ -106,7 +123,7 @@ impl TwoFinger {
         } else {
             RotateChannel::Disabled
         };
-        Self { first, second, initial_mid, mid: initial_mid, pan, pinch, rotate }
+        Self { first, second, initial_mid, mid: initial_mid, pan, pinch, rotate, pending: None }
     }
 
     #[inline]
@@ -195,40 +212,90 @@ impl TwoFinger {
             }
         }
     }
+
+    #[inline]
+    fn contact_slot(&self, id: u64) -> Option<ContactSlot> {
+        if id == self.first.id { Some(ContactSlot::First) } else if id == self.second.id { Some(ContactSlot::Second) } else { None }
+    }
+
+    #[inline]
+    fn set_slot_pos(&mut self, slot: ContactSlot, pos: (f32, f32)) {
+        match slot { ContactSlot::First => self.first.pos = pos, ContactSlot::Second => self.second.pos = pos }
+    }
+
+    /// Evaluates pan, pinch, and rotation in strict order against the current `(first, second)`
+    /// pair so pan followed by zoom keeps both fingers pinned to their world points.
+    fn evaluate(&mut self, effects: &mut Effects<TouchEffect>) {
+        let next_mid = midpoint(self.first.pos, self.second.pos);
+        if finite_point(next_mid) { self.mid = next_mid; }
+        let raw_span = span(self.first.pos, self.second.pos);
+        self.step_pan(effects);
+        let mut pinch_effects = Effects::none();
+        if self.step_pinch(raw_span, &mut pinch_effects) && matches!(self.pan, PanChannel::Armed) {
+            // Matching Chromium `GestureProvider::SendImpl` on `kGesturePinchBegin`: begin pan at
+            // the current midpoint with (0, 0) ahead of `Magnify(Began)` so subsequent moves track
+            // both fingers 1:1 without waiting another 8 pt.
+            self.pan = PanChannel::Active { prev_mid: self.mid };
+            effects.push(emit_wheel((0.0, 0.0), self.mid, self.initial_mid, GesturePhase::Began, false));
+        }
+        effects.extend(pinch_effects);
+        self.step_rotate(raw_span, effects);
+    }
+
+    fn flush_pending(&mut self) -> Effects<TouchEffect> {
+        let mut effects = Effects::none();
+        if self.pending.take().is_some() { self.evaluate(&mut effects); }
+        effects
+    }
+
+    fn flush_pending_before_end(&mut self, slot: ContactSlot, pos: (f32, f32), time: f64, cancelled: bool) -> Option<(f64, Effects<TouchEffect>)> {
+        let pending = self.pending?;
+        if !cancelled && finite_point(pos) && pending.slot != slot && pending.time == time {
+            self.set_slot_pos(slot, pos);
+        }
+        Some((pending.time, self.flush_pending()))
+    }
+
+    fn emit_end_effects(&self, mid: (f32, f32), cancelled: bool, effects: &mut Effects<TouchEffect>) {
+        if matches!(self.pan, PanChannel::Active { .. }) { effects.push(emit_wheel((0.0, 0.0), mid, mid, GesturePhase::Ended, cancelled)); }
+        if matches!(self.pinch, PinchChannel::Active { .. }) { effects.push(emit_magnify(0.0, mid, mid, GesturePhase::Ended, cancelled)); }
+        if matches!(self.rotate, RotateChannel::Active { .. }) { effects.push(emit_rotate(0.0, mid, mid, GesturePhase::Ended, cancelled)); }
+    }
 }
 
 /// Processes a move while two fingers are tracked. Ignores any third or further finger.
-/// Emits events strictly in order: two-finger pan (`on_wheel`, `touch: true`), then pinch
-/// (`on_magnify`), then rotation (`on_rotate`), so pan followed by zoom keeps both fingers
-/// pinned to their world points.
-#[doc(hidden)] pub fn step_two_finger_move(tf: &mut TwoFinger, id: u64, pos: (f32, f32)) -> Effects<TouchEffect> {
-    if id == tf.first.id { tf.first.pos = pos; } else if id == tf.second.id { tf.second.pos = pos; } else { return Effects::none(); }
-    let next_mid = midpoint(tf.first.pos, tf.second.pos);
-    if finite_point(next_mid) { tf.mid = next_mid; }
-    let raw_span = span(tf.first.pos, tf.second.pos);
-    let mut effects = Effects::none();
-    tf.step_pan(&mut effects);
-    let mut pinch_effects = Effects::none();
-    if tf.step_pinch(raw_span, &mut pinch_effects) && matches!(tf.pan, PanChannel::Armed) {
-        // Matching Chromium `GestureProvider::SendImpl` on `kGesturePinchBegin`: begin pan at
-        // the current midpoint with (0, 0) ahead of `Magnify(Began)` so subsequent moves track
-        // both fingers 1:1 without waiting another 8 pt.
-        tf.pan = PanChannel::Active { prev_mid: tf.mid };
-        effects.push(emit_wheel((0.0, 0.0), tf.mid, tf.initial_mid, GesturePhase::Began, false));
+/// Holds the first finite-timestamp move of a sample until the paired finger reports at the same
+/// timestamp (or a distinct timestamp, contact end, or frame boundary flushes it), then emits pan
+/// (`on_wheel`, `touch: true`), pinch (`on_magnify`), and rotation (`on_rotate`) in order.
+#[doc(hidden)] pub fn step_two_finger_move(tf: &mut TwoFinger, id: u64, pos: (f32, f32), time: f64) -> Effects<TouchEffect> {
+    let Some(slot) = tf.contact_slot(id) else { return Effects::none() };
+    let mut effects = if tf.pending.is_some_and(|p| p.time != time) { tf.flush_pending() } else { Effects::none() };
+    tf.set_slot_pos(slot, pos);
+    if !time.is_finite() {
+        tf.evaluate(&mut effects);
+    } else if tf.pending.is_some_and(|p| p.slot != slot) {
+        tf.pending = None;
+        tf.evaluate(&mut effects);
+    } else {
+        tf.pending = Some(PendingMove { slot, time });
     }
-    effects.extend(pinch_effects);
-    tf.step_rotate(raw_span, &mut effects);
     effects
 }
 
-#[doc(hidden)] pub fn step_two_finger_end(tf: TwoFinger, id: u64, pos: (f32, f32), cancelled: bool) -> Option<(Contact, Effects<TouchEffect>)> {
-    let remaining = if id == tf.first.id { tf.second } else if id == tf.second.id { tf.first } else { return None };
+#[doc(hidden)] pub fn step_two_finger_end(mut tf: TwoFinger, id: u64, pos: (f32, f32), time: f64, cancelled: bool) -> Option<(Contact, Effects<TouchEffect>)> {
+    let slot = tf.contact_slot(id)?;
+    let mut effects = tf.flush_pending_before_end(slot, pos, time, cancelled).map_or_else(Effects::none, |(_, e)| e);
+    let remaining = match slot { ContactSlot::First => tf.second, ContactSlot::Second => tf.first };
     let mid = if cancelled || !finite_point(pos) { tf.mid } else { midpoint(remaining.pos, pos) };
-    let mut effects = Effects::none();
-    if matches!(tf.pan, PanChannel::Active { .. }) { effects.push(emit_wheel((0.0, 0.0), mid, mid, GesturePhase::Ended, cancelled)); }
-    if matches!(tf.pinch, PinchChannel::Active { .. }) { effects.push(emit_magnify(0.0, mid, mid, GesturePhase::Ended, cancelled)); }
-    if matches!(tf.rotate, RotateChannel::Active { .. }) { effects.push(emit_rotate(0.0, mid, mid, GesturePhase::Ended, cancelled)); }
+    tf.emit_end_effects(mid, cancelled, &mut effects);
     Some((remaining, effects))
+}
+
+/// Cancels an active two-finger gesture without flushing any uncommitted half-sample.
+#[doc(hidden)] pub fn step_two_finger_cancel(tf: TwoFinger) -> Effects<TouchEffect> {
+    let mut effects = Effects::none();
+    tf.emit_end_effects(tf.mid, true, &mut effects);
+    effects
 }
 
 /// Keeps the remaining finger's live position current while quiescent after a pinch ends.
@@ -247,6 +314,37 @@ impl super::ExtraContacts {
 }
 
 impl super::TouchState {
+    /// Whether a two-finger `Move` is buffered awaiting a same-timestamp partner or flush.
+    #[inline]
+    #[doc(hidden)] pub fn has_pending_two_finger_move(&self) -> bool {
+        matches!(self, Self::TwoFinger(tf) if tf.pending.is_some())
+    }
+
+    /// Flushes a buffered two-finger move before a `Move` on tracked finger `id` when `time`
+    /// starts a different sample, returning `(sample_time, effects)`.
+    #[doc(hidden)] pub fn flush_two_finger_before_move(&mut self, id: u64, time: f64) -> Option<(f64, Effects<TouchEffect>)> {
+        let Self::TwoFinger(tf) = self else { return None };
+        tf.contact_slot(id)?;
+        let pending = tf.pending?;
+        if pending.time == time { return None; }
+        Some((pending.time, tf.flush_pending()))
+    }
+
+    /// Flushes a buffered two-finger move before an `End` on tracked finger `id`, pairing the
+    /// ending finger's non-cancelled finite position when it shares the buffered timestamp.
+    #[doc(hidden)] pub fn flush_two_finger_before_end(&mut self, id: u64, pos: (f32, f32), time: f64, cancelled: bool) -> Option<(f64, Effects<TouchEffect>)> {
+        let Self::TwoFinger(tf) = self else { return None };
+        let slot = tf.contact_slot(id)?;
+        tf.flush_pending_before_end(slot, pos, time, cancelled)
+    }
+
+    /// Flushes any buffered two-finger move unconditionally, returning `(sample_time, effects)`.
+    #[doc(hidden)] pub fn flush_two_finger(&mut self) -> Option<(f64, Effects<TouchEffect>)> {
+        let Self::TwoFinger(tf) = self else { return None };
+        let pending = tf.pending?;
+        Some((pending.time, tf.flush_pending()))
+    }
+
     #[inline]
     #[doc(hidden)] pub fn has_contact(&self, id: u64) -> bool {
         match self {

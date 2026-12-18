@@ -20,6 +20,7 @@ use super::touch_machine::{
 #[doc(hidden)] pub mod hold;
 #[doc(hidden)] pub mod press_delay;
 #[doc(hidden)] pub mod raw;
+mod two_finger;
 #[cfg(any(test, feature = "test-helpers"))]
 use hold::{HOST_HOLD_FALLBACK, compensated_hold_due, hold_duration};
 use hold::{LONG_PRESS, sanitize_long_press};
@@ -445,18 +446,9 @@ impl RuntimeCore {
                 TouchEffect::EndHoldSelectionDrag { pos: (x, y), cancelled } => {
                     self.end_hold_selection_drag(app, x, y, cancelled);
                 }
-                TouchEffect::EmitTouchWheel { dx, dy, mid, hit, phase, cancelled } => {
-                    self.touch_wheel_event_at(
-                        crate::WheelEvent::new(dx, dy).at(mid.0, mid.1).phase(phase).cancelled(cancelled).precise(true).touch(true),
-                        hit,
-                    );
-                }
-                TouchEffect::EmitMagnify { delta, mid, hit, phase, cancelled } => {
-                    self.magnify_event_at(crate::MagnifyEvent::new(delta).at(mid.0, mid.1).phase(phase).cancelled(cancelled), hit);
-                }
-                TouchEffect::EmitRotate { degrees, mid, hit, phase, cancelled } => {
-                    self.rotate_event_at(crate::RotateEvent::new(degrees).at(mid.0, mid.1).phase(phase).cancelled(cancelled), hit);
-                }
+                TouchEffect::EmitTouchWheel { .. }
+                | TouchEffect::EmitMagnify { .. }
+                | TouchEffect::EmitRotate { .. } => self.emit_two_finger_effect(effect),
             }
         }
     }
@@ -592,6 +584,7 @@ impl RuntimeCore {
                     SlopResolution { press_drags, drag_axis, across, claim, select_drag: false }
                 })
             };
+            rt.flush_two_finger_before_move(id, time);
             let effects = step_touch(&mut rt.pointer.touch.state, TouchInput::Move { id, pos: (x, y), time, slop });
             if rt.pointer.touch.active_edge.is_none()
                 && rt.pointer.touch.state.single().is_some_and(|f| matches!(f.mode, Mode::Edge { .. }))
@@ -617,6 +610,7 @@ impl RuntimeCore {
                 }
                 rt.finish_touch_keyboard_dismiss(cancelled);
             }
+            rt.flush_two_finger_before_end(id, (x, y), time, cancelled);
             rt.dispatch_touch(app, TouchInput::End { id, pos: (x, y), time, cancelled });
             if !rt.pointer.touch.state.is_active() {
                 rt.pointer.touch.down_telemetry = None;

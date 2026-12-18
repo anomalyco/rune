@@ -107,6 +107,7 @@ impl RuntimeCore {
                     .keep_loops_on_clock(&self.scene, self.t, self.clock, self.time_scale, dt);
             }
         }
+        self.flush_two_finger_touch();
         let (polled, due) = self.frame.begin_frame_poll(self.clock);
         let due_touch = self
             .pointer
@@ -250,7 +251,8 @@ impl RuntimeCore {
             #[cfg(debug_assertions)]
             &mut ran_other,
         );
-        if deferred_touch_hold {
+        if deferred_touch_hold || self.pointer.touch.state.has_pending_two_finger_move() {
+            self.flush_two_finger_touch();
             self.run_deferred_touch_hold_cold(
                 app, &mut tx, &mut ran, &mut ran_shared, &mut ran_layout, &mut why,
                 &mut pointer_hover, &mut handler_ran, &mut drag_cancelled,

@@ -52,6 +52,7 @@ impl RuntimeCore {
             if single_id.is_some() {
                 self.finish_touch_keyboard_dismiss(true);
             }
+            self.flush_two_finger_touch();
             let effects = self.pointer.touch.state.cancel_all();
             if let Some(extra) = drain
                 && !extra.is_empty()
