@@ -677,6 +677,15 @@ impl<'a> NodeRef<'a> {
             .iter()
             .filter_map(move |&id| tree.node_by_id(id))
     }
+
+    #[cfg(all(target_os = "windows", feature = "windows"))]
+    pub(crate) fn labelled_by(&self) -> impl DoubleEndedIterator<Item = NodeRef<'a>> + use<'a> {
+        let tree = self.tree;
+        self.node
+            .labelled_by()
+            .iter()
+            .filter_map(move |&id| tree.node_by_id(id))
+    }
 }
 
 fn append_label_part(node: &NodeRef<'_>, out: &mut String, need_space: bool) -> Result<bool, fmt::Error> {

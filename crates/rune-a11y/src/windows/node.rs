@@ -33,9 +33,9 @@ use super::util::{
 };
 use super::wrapper::NodeWrapper;
 
-const RUNTIME_ID_SIZE: usize = 4;
+pub(crate) const RUNTIME_ID_SIZE: usize = 4;
 
-fn runtime_id_from_node_id(tree_id: TreeId, id: NodeId) -> [i32; RUNTIME_ID_SIZE] {
+pub(crate) fn runtime_id_from_node_id(tree_id: TreeId, id: NodeId) -> [i32; RUNTIME_ID_SIZE] {
     [
         UiaAppendRuntimeId as i32,
         tree_id.0.cast_signed(),
@@ -548,6 +548,14 @@ unsafe extern "system" fn simple_get_property_value(
                     }
                     UIA_ProviderDescriptionPropertyId => {
                         result = toolkit_description(tree, &mut buffer).into();
+                    }
+                    UIA_LabeledByPropertyId => {
+                        if let Some(target_id) = super::wrapper::labeled_by_id(&node) {
+                            result = context
+                                .get_or_create_platform_node(target_id)?
+                                .into_unknown()
+                                .into();
+                        }
                     }
                     UIA_ControllerForPropertyId => {
                         let mut controlled = Vec::new();

@@ -12,6 +12,7 @@ mod com;
 mod context;
 mod node;
 mod patterns;
+mod structure;
 mod table_scroll;
 mod text;
 mod document;
@@ -28,6 +29,8 @@ pub use rune_win32::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 mod adapter_tests;
 #[cfg(test)]
 mod scroll_tests;
+#[cfg(test)]
+mod structure_tests;
 #[cfg(test)]
 mod table_tests;
 #[cfg(test)]
