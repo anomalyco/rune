@@ -377,12 +377,10 @@ impl X11EventProcessor {
                 self.valuators.refresh(&self.xconn);
             }
             XrbEvent::XkbNewKeyboardNotify(_) | XrbEvent::XkbMapNotify(_) => {
-                self.xkb.set_keymap_from_x11(self.xconn.xcb().get_raw_xcb_connection());
-                input::sync_active_window_modifiers(
-                    &mut self.xkb,
-                    self.active_window,
-                    &mut self.events_sink,
-                );
+                self.reload_keymap_from_x11();
+            }
+            XrbEvent::MappingNotify(ev) if is_keyboard_mapping_notify(&ev) => {
+                self.reload_keymap_from_x11();
             }
             XrbEvent::XkbStateNotify(ev) => {
                 if let Some(st) = self.xkb.state_mut() {
@@ -408,6 +406,16 @@ impl X11EventProcessor {
             _ => {}
         }
         self.collect_xim_queue();
+    }
+
+    fn reload_keymap_from_x11(&mut self) {
+        if self.xkb.set_keymap_from_x11(self.xconn.xcb().get_raw_xcb_connection()) {
+            input::sync_active_window_modifiers(
+                &mut self.xkb,
+                self.active_window,
+                &mut self.events_sink,
+            );
+        }
     }
 
     fn reset_dnd(&mut self) {
@@ -739,6 +747,24 @@ fn matches_pending_dnd_request(
         && requestor == req.requestor
         && target == req.target
         && (req.time == x11::CURRENT_TIME || time == req.time)
+}
+
+/// Returns `true` for core X11 `MappingNotify` events covering modifier or keyboard mappings,
+/// ignoring `Mapping::POINTER` and unknown `request` values.
+#[inline]
+pub(crate) fn is_keyboard_mapping_notify(ev: &xproto::MappingNotifyEvent) -> bool {
+    matches!(xproto::Mapping(ev.request), xproto::Mapping::MODIFIER | xproto::Mapping::KEYBOARD)
+}
+
+/// Returns `true` when `event` requires reloading the cached X11 XKB keymap before translating
+/// subsequent key events.
+#[inline]
+pub(crate) fn is_keymap_reload_event(event: &XrbEvent) -> bool {
+    match event {
+        XrbEvent::XkbNewKeyboardNotify(_) | XrbEvent::XkbMapNotify(_) => true,
+        XrbEvent::MappingNotify(ev) => is_keyboard_mapping_notify(ev),
+        _ => false,
+    }
 }
 
 #[cfg(test)]

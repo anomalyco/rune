@@ -285,6 +285,15 @@ impl Property {
     pub const DELETE: Self = Self(1);
 }
 
+/// Core X11 `MappingNotify` `request` values (X11 protocol §11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Mapping(pub u8);
+impl Mapping {
+    pub const MODIFIER: Self = Self(0);
+    pub const KEYBOARD: Self = Self(1);
+    pub const POINTER: Self = Self(2);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct WindowClass(pub u16);
 impl WindowClass {

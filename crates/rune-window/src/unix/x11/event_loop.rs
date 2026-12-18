@@ -34,10 +34,23 @@ use crate::window::{ActivationToken, Theme, WindowAttributes};
 use super::X11OwnedDisplay;
 use super::connection::XConnection;
 use super::cursor::X11CursorCache;
-use super::events::X11EventProcessor;
+use super::events::{X11EventProcessor, is_keymap_reload_event};
 use super::make_window_id;
 use super::window::{X11Window, X11WindowInner};
 use super::xim::{ImeRequest, XimManager};
+
+/// Pops the next queued XCB event, coalescing immediately following consecutive keymap-reload
+/// notifications so bursts (such as `XkbNewKeyboardNotify` + `XkbMapNotify` or duplicate
+/// `MappingNotify`) trigger one synchronous reload strictly before the next non-reload event.
+pub(super) fn pop_next_xcb_event(pending: &mut VecDeque<XrbEvent>) -> Option<XrbEvent> {
+    let ev = pending.pop_front()?;
+    if is_keymap_reload_event(&ev) {
+        while pending.front().is_some_and(is_keymap_reload_event) {
+            pending.pop_front();
+        }
+    }
+    Some(ev)
+}
 
 struct ProxyShared<T> {
     queue: Mutex<VecDeque<T>>,
@@ -321,7 +334,7 @@ impl<T: Send + 'static> X11EventLoop<T> {
         let snapshot = self.windows.borrow().clone();
         self.processor.drain_ime_with(&snapshot, |wid, ev| app.window_event(active, wid, ev));
         self.poll_xcb_nonblocking()?;
-        while let Some(ev) = self.pending_xcb_events.pop_front() {
+        while let Some(ev) = pop_next_xcb_event(&mut self.pending_xcb_events) {
             self.processor.process_event(ev, &snapshot);
             self.flush_event_sink(active, app);
             self.processor
