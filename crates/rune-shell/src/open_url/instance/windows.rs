@@ -17,12 +17,13 @@ use rune_win32::Win32::System::Pipes::{
 };
 use rune_win32::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use rune_win32::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcessId, INFINITE, OpenEventW, OpenProcess, PROCESS_SYNCHRONIZE, SetEvent, WaitForMultipleObjects,
-    WaitForSingleObject,
+    AttachThreadInput, CreateEventW, GetCurrentProcessId, GetCurrentThreadId, INFINITE, OpenEventW, OpenProcess,
+    PROCESS_SYNCHRONIZE, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
 };
 use rune_win32::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetWindow, GetWindowLongW, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible, SW_RESTORE, SetForegroundWindow, ShowWindow, WS_EX_TOOLWINDOW,
+    ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GW_OWNER, GWL_EXSTYLE, GetForegroundWindow, GetWindow,
+    GetWindowLongW, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindowVisible, SW_RESTORE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, ShowWindow, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
 use crate::machine::{Effects, Seq};
@@ -602,8 +603,9 @@ impl Drop for Process {
     // SAFETY: `pipe` is the open client handle. The first process may take the foreground
     // for the window this launch asks for, as this process, which the user just started, could.
     unsafe {
-        if GetNamedPipeServerProcessId(pipe, &mut server) != 0 {
-            AllowSetForegroundWindow(server);
+        let allowed = GetNamedPipeServerProcessId(pipe, &mut server) != 0 && AllowSetForegroundWindow(server) != 0;
+        if !allowed {
+            AllowSetForegroundWindow(ASFW_ANY);
         }
     }
     // A killed process's pipe outlasts its exit code until the kernel closes its handles:
@@ -736,6 +738,29 @@ impl Drop for Process {
         if IsIconic(found) != 0 {
             ShowWindow(found, SW_RESTORE);
         }
-        SetForegroundWindow(found);
+        if SetForegroundWindow(found) == 0 {
+            let fg = GetForegroundWindow();
+            let them = if fg.is_null() { 0 } else { GetWindowThreadProcessId(fg, std::ptr::null_mut()) };
+            let us = GetCurrentThreadId();
+            let attached = them != 0 && them != us && AttachThreadInput(us, them, 1) != 0;
+            let ok = if attached {
+                BringWindowToTop(found);
+                let ok = SetForegroundWindow(found) != 0;
+                AttachThreadInput(us, them, 0);
+                ok
+            } else {
+                false
+            };
+            if !ok {
+                const FLAGS: u32 = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+                let was_topmost = GetWindowLongW(found, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0;
+                SetWindowPos(found, HWND_TOPMOST, 0, 0, 0, 0, FLAGS);
+                if !was_topmost {
+                    SetWindowPos(found, HWND_NOTOPMOST, 0, 0, 0, 0, FLAGS);
+                }
+                BringWindowToTop(found);
+                SetForegroundWindow(found);
+            }
+        }
     }
 }

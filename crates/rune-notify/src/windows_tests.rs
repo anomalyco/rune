@@ -900,3 +900,79 @@ fn toast_key_and_group_enforce_64_utf16_code_unit_winrt_hstring_limit() {
     assert_eq!(encoded_boundary_group.encode_utf16().count(), USER_GROUP_PREFIX.len() + 16);
     assert_eq!(group_from_toast(&encoded_boundary_group), Some(expected_group_hash));
 }
+
+#[test]
+fn parse_activation_args_handles_protocol_urls_and_button_queries() {
+    let url = "OpenCode://Notification/run-ses_1?session=ses_1&server=sidecar&window=w1";
+    let click = parse_activation_args(
+        url,
+        Some("opencode"),
+        vec![("input.reply".into(), "ok".into())],
+    )
+    .expect("matching adopted scheme parses protocol link");
+    assert_eq!(click.id, "run-ses_1");
+    assert_eq!(click.get("session"), Some("ses_1"));
+    assert_eq!(click.get("server"), Some("sidecar"));
+    assert_eq!(click.get("input.reply"), Some("ok"));
+    assert!(parse_protocol_click(url, "opencode").is_some());
+    assert!(parse_protocol_click(url, "other").is_none());
+    let btn = parse_activation_args(
+        "rune.action=once&rune.id=req-9&session=ses_9",
+        None,
+        Vec::new(),
+    )
+    .expect("query-encoded button args parse without scheme");
+    assert_eq!(btn.id, "req-9");
+    assert_eq!(btn.action(), Some("once"));
+    assert_eq!(btn.get("session"), Some("ses_9"));
+}
+
+struct FakeFg {
+    us: u32,
+    owner: u32,
+    them: u32,
+    attach_ok: bool,
+    fg_results: Vec<bool>,
+    calls: Vec<String>,
+}
+
+impl ForegroundOps for FakeFg {
+    fn restore_or_show(&mut self) { self.calls.push("show".into()); }
+    fn set_foreground(&mut self) -> bool {
+        self.calls.push("fg".into());
+        self.fg_results.remove(0)
+    }
+    fn bring_to_top(&mut self) { self.calls.push("top".into()); }
+    fn pulse_topmost(&mut self) { self.calls.push("pulse".into()); }
+    fn current_thread(&self) -> u32 { self.us }
+    fn owner_thread(&self) -> u32 { self.owner }
+    fn foreground_thread(&self) -> u32 { self.them }
+    fn attach_thread_input(&mut self, from: u32, to: u32, attach: bool) -> bool {
+        self.calls.push(format!("{}:{from}->{to}", if attach { "att" } else { "det" }));
+        !attach || self.attach_ok
+    }
+}
+
+#[test]
+fn raise_window_fast_path_stops_after_first_set_foreground() {
+    let mut fg = FakeFg { us: 1, owner: 1, them: 2, attach_ok: true, fg_results: vec![true], calls: vec![] };
+    assert!(raise_window(&mut fg));
+    assert_eq!(fg.calls, ["show", "fg"]);
+}
+
+#[test]
+fn raise_window_attaches_caller_and_owner_then_detaches_in_reverse() {
+    let mut fg = FakeFg { us: 1, owner: 2, them: 3, attach_ok: true, fg_results: vec![false, true], calls: vec![] };
+    assert!(raise_window(&mut fg));
+    assert_eq!(fg.calls, ["show", "fg", "att:1->3", "att:2->3", "top", "fg", "det:2->3", "det:1->3"]);
+}
+
+#[test]
+fn raise_window_pulses_topmost_when_foreground_missing_or_attach_denied() {
+    let mut null_fg = FakeFg { us: 1, owner: 1, them: 0, attach_ok: true, fg_results: vec![false, true], calls: vec![] };
+    assert!(raise_window(&mut null_fg));
+    assert_eq!(null_fg.calls, ["show", "fg", "pulse", "top", "fg"]);
+    let mut denied = FakeFg { us: 1, owner: 1, them: 2, attach_ok: false, fg_results: vec![false, false], calls: vec![] };
+    assert!(!raise_window(&mut denied));
+    assert_eq!(denied.calls, ["show", "fg", "att:1->2", "pulse", "top", "fg"]);
+}

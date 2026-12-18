@@ -22,7 +22,7 @@ pub(crate) use removal::{ActivationGate, TrackedToast};
 pub(crate) use removal::{EventToken, PostedTracker};
 
 use super::{
-    Action, DEFAULT_CLICK_RETENTION, Identity, MAX_CLICK_RETENTION, Notification, Permission,
+    Action, Click, DEFAULT_CLICK_RETENTION, Identity, MAX_CLICK_RETENTION, Notification, Permission,
     Urgency,
 };
 
@@ -533,6 +533,196 @@ pub(crate) const fn clamp_click_retention(limit: usize) -> usize {
     }
 }
 
+/// Returns whether `scheme` is a valid RFC 3986 URL scheme of at least two characters.
+pub(crate) fn is_valid_scheme(scheme: &str) -> bool {
+    scheme.len() >= 2
+        && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+/// Decodes percent-encoded `key=value&key=value` toast launch/action arguments, sorted by pair.
+pub(crate) fn decode_args(args: &str) -> Vec<(String, String)> {
+    let mut pairs: Vec<(String, String)> = args
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            let (k, v) = p.split_once('=').unwrap_or((p, ""));
+            (unpercent(k), unpercent(v))
+        })
+        .collect();
+    pairs.sort_unstable();
+    pairs
+}
+
+fn unpercent(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = (b[i] == b'%' && i + 2 < b.len())
+            .then(|| {
+                std::str::from_utf8(&b[i + 1..i + 3])
+                    .ok()
+                    .and_then(|h| u8::from_str_radix(h, 16).ok())
+            })
+            .flatten();
+        match hex {
+            Some(v) => {
+                out.push(v);
+                i += 3;
+            }
+            None => {
+                out.push(b[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Standard web, script, file, and messaging schemes that are never accepted as Windows toast
+/// protocol-activation schemes, even if supplied as `expected_scheme`.
+const DISALLOWED_ACTIVATION_SCHEMES: &[&str] = &[
+    "about",
+    "blob",
+    "data",
+    "file",
+    "ftp",
+    "http",
+    "https",
+    "javascript",
+    "mailto",
+    "vbscript",
+    "ws",
+    "wss",
+];
+
+/// Returns whether `scheme` is a valid custom URL scheme allowed for toast protocol activation.
+pub(crate) fn is_valid_activation_scheme(scheme: &str) -> bool {
+    is_valid_scheme(scheme)
+        && !DISALLOWED_ACTIVATION_SCHEMES
+            .iter()
+            .any(|blocked| scheme.eq_ignore_ascii_case(blocked))
+}
+
+/// Parses a protocol-activated notification link (`<scheme>://notification/<id>?<info>`).
+///
+/// Requires `expected_scheme` to be a valid custom activation scheme (never a standard web,
+/// script, file, or messaging scheme) and matches the URL's scheme ASCII case-insensitively.
+/// The `notification` host is matched ASCII case-insensitively to tolerate shell normalization.
+/// Rejects empty notification IDs, extra path segments, raw or percent-encoded path separators
+/// (`/` and `\`), fragment markers (`#`), NUL bytes, and `.` / `..` traversal components.
+pub(crate) fn parse_protocol_click(url: &str, expected_scheme: &str) -> Option<Click> {
+    if !is_valid_activation_scheme(expected_scheme) {
+        return None;
+    }
+    let (head, rest) = url.trim().split_once("://")?;
+    if !head.eq_ignore_ascii_case(expected_scheme) {
+        return None;
+    }
+    let rest = rest
+        .get(..LINK_HOST.len())
+        .filter(|h| h.eq_ignore_ascii_case(LINK_HOST))
+        .and_then(|_| rest[LINK_HOST.len()..].strip_prefix('/'))?;
+    let (raw_path, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let raw_id = raw_path.strip_suffix('/').unwrap_or(raw_path);
+    if raw_id.is_empty() || raw_id.contains(['/', '\\', '#']) {
+        return None;
+    }
+    let id = unpercent(raw_id);
+    if id.is_empty() || matches!(id.as_str(), "." | "..") || id.contains(['/', '\\', '\0']) {
+        return None;
+    }
+    Some(Click {
+        id,
+        info: decode_args(query),
+    })
+}
+
+/// Parses `INotificationActivationCallback::Activate` arguments and appends user-input values.
+///
+/// Any `args` in `<scheme>://...` URL form (no `=` or `&` before `"://"`) is parsed strictly via
+/// [`parse_protocol_click`] against the caller's adopted `expected_scheme` (encoded query
+/// arguments produced by [`encode_args_into`] percent-encode `:` and `/`, so they never match).
+/// Returns `None` when a protocol link arrives without an adopted `expected_scheme`, with a
+/// mismatched or disallowed scheme, or with an invalid notification path.
+pub(crate) fn parse_activation_args(
+    args: &str,
+    expected_scheme: Option<&str>,
+    inputs: Vec<(String, String)>,
+) -> Option<Click> {
+    let mut click = if args
+        .trim()
+        .split_once("://")
+        .is_some_and(|(head, _)| !head.contains(['=', '&']))
+    {
+        parse_protocol_click(args, expected_scheme?)?
+    } else {
+        let info = decode_args(args);
+        let id = info
+            .iter()
+            .find(|(k, _)| k == ARG_ID)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        Click { id, info }
+    };
+    click.info.extend(inputs);
+    Some(click)
+}
+
+/// Win32 foreground-activation primitives exercised by [`raise_window`].
+pub(crate) trait ForegroundOps {
+    fn restore_or_show(&mut self);
+    fn set_foreground(&mut self) -> bool;
+    fn bring_to_top(&mut self);
+    fn pulse_topmost(&mut self);
+    fn current_thread(&self) -> u32;
+    fn owner_thread(&self) -> u32;
+    fn foreground_thread(&self) -> u32;
+    fn attach_thread_input(&mut self, from: u32, to: u32, attach: bool) -> bool;
+}
+
+/// Restores and brings a Windows app window to the foreground, falling back to
+/// `AttachThreadInput` and a `HWND_TOPMOST`/`HWND_NOTOPMOST` Z-order pulse when Windows
+/// rejects `SetForegroundWindow` (for example when the foreground window is null during toast
+/// dismissal, elevated, or the protocol launcher lacked `AllowSetForegroundWindow`).
+pub(crate) fn raise_window<O: ForegroundOps>(ops: &mut O) -> bool {
+    ops.restore_or_show();
+    if ops.set_foreground() {
+        return true;
+    }
+    let them = ops.foreground_thread();
+    if them != 0 {
+        let us = ops.current_thread();
+        let owner = ops.owner_thread();
+        let attached_us = us != 0 && us != them && ops.attach_thread_input(us, them, true);
+        let attached_owner =
+            owner != 0 && owner != them && owner != us && ops.attach_thread_input(owner, them, true);
+        let ok = if attached_us || attached_owner {
+            ops.bring_to_top();
+            ops.set_foreground()
+        } else {
+            false
+        };
+        if attached_owner {
+            ops.attach_thread_input(owner, them, false);
+        }
+        if attached_us {
+            ops.attach_thread_input(us, them, false);
+        }
+        if ok {
+            return true;
+        }
+    }
+    ops.pulse_topmost();
+    ops.bring_to_top();
+    ops.set_foreground()
+}
+
+#[cfg(test)]
+mod activation_tests;
 #[cfg(test)]
 #[path = "windows_tests.rs"]
 mod tests;
