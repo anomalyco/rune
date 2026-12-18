@@ -502,3 +502,32 @@ fn appending_digits_keeps_the_old_ink_while_the_column_opens() {
         }
     }
 }
+
+#[test]
+fn a_paused_table_keeps_room_for_the_last_cell() {
+    for scale in [1.0, 1.5, 2.0] {
+        for pad in [6.0, 9.0] {
+            let mut rt = new_rt(StreamDoc {
+                src: "| File | Change |\n|---|---|".into(),
+                style: MarkdownStyle::neutral(true).table_full_width(true)
+                    .table_cell_padding(10.0, pad),
+                width: 320.0,
+                streaming: true,
+                streaming_motion: true,
+                scroll_wide: true,
+            }, scale);
+            for chunk in ["\n| Rust | *.rs", "\r", "\n"] {
+                push_chunk(&mut rt, chunk);
+                for _ in 0..144 { rt.frame(1.0 / 120.0); }
+                let row = by_key(&rt, "reply").rect;
+                let md = by_key(&rt, "md").rect;
+                let cell = by_suffix(&rt, "/r0/c1").rect;
+                let missing = md[1] + md[3] - row[1] - row[3];
+                assert!(!rt.animating);
+                assert!(missing.abs() * scale <= 0.5,
+                    "last cell held back {missing} pt at rest: {cell:?} in {row:?}");
+                cell_ink_bounds(&rt, cell, scale, "paused value");
+            }
+        }
+    }
+}

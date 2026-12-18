@@ -1,0 +1,1 @@
+- Fixed a dim or clipped last row when a streamed Markdown table pauses inside a growing reply.

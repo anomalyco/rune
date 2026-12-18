@@ -361,6 +361,10 @@ impl RuntimeCore {
                 if let Some(k) = last_visible
                     && (nodes[j].target[3] - nodes[k].target[3]).abs() <= 8.0
                     && nodes[k].text().is_some_and(|t| t.wrap && !t.wrap_anywhere() && t.reveal >= 0.0)
+                    // A cell's last line doesn't represent the bottom of its card.
+                    // Withholding it here also clamps the card's paint clip at rest.
+                    && !std::iter::successors(Some(k), |&i| nodes[i].parent())
+                        .take_while(|&i| i >= j).any(|i| nodes[i].vis.growth_card.is_some())
                     && let Some(laid) = &nodes[k].text_layout()
                 {
                     let n = &nodes[k];
