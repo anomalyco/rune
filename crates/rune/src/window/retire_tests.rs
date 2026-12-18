@@ -952,21 +952,35 @@ fn visible_rest_poll_plan_coalesces_to_at_most_one_poll() {
     // Lost devices never poll; drops still clear stale Retire state.
     assert_eq!(plan_visible_rest_poll(true, true, true, false, false), VisibleRestPoll::None);
     assert_eq!(plan_visible_rest_poll(true, true, true, false, true), VisibleRestPoll::ClearLost);
+    use rune_gpu::{PollStatus, PollType};
+    let now = crate::time::now();
+    let busy_retire = || {
+        let mut r: Retire<()> = Retire::default();
+        r.step(RetireEvent::Busy { gpu: (), done: Arc::new(AtomicBool::new(false)), now });
+        r
+    };
+    // Execute every combination across all poll outcomes (including GPU-busy PollStatus::Poll in
+    // retire_now_with, async and sync callback completion) and count actual poll calls.
     for bits in 0u8..32 {
-        let plan = plan_visible_rest_poll(
-            bits & 1 != 0,
-            bits & 2 != 0,
-            bits & 4 != 0,
-            bits & 8 != 0,
-            bits & 16 != 0,
-        );
-        let mut polls = 0u8;
-        match plan {
-            VisibleRestPoll::None | VisibleRestPoll::ClearLost => {}
-            VisibleRestPoll::PollOnce | VisibleRestPoll::RetireNow => polls += 1,
+        let oversized = bits & 4 != 0;
+        let plan = plan_visible_rest_poll(bits & 1 != 0, bits & 2 != 0, oversized, bits & 8 != 0, bits & 16 != 0);
+        for case in 0u8..4 {
+            let (mut retire, mut polls, mut armed) = (busy_retire(), 0u8, 0u8);
+            let trim = retire.run_visible_rest_poll(
+                plan, oversized, || (), now,
+                |k| { assert!(matches!(k, PollType::Poll)); polls += 1; match case { 0 => Some(PollStatus::QueueEmpty), 1 | 2 => Some(PollStatus::Poll), _ => None } },
+                |flag| { armed += 1; if case == 2 { flag.store(true, Ordering::Release); } },
+            );
+            let expected = u8::from(matches!(plan, VisibleRestPoll::PollOnce | VisibleRestPoll::RetireNow));
+            assert_eq!((polls, trim), (expected, oversized && expected == 1), "bits={bits:#07b} case={case}");
+            assert!(polls <= 1);
+            assert_eq!(armed, u8::from(plan == VisibleRestPoll::RetireNow && matches!(case, 1 | 2)));
+            assert_eq!(retire.deadline().is_some(), matches!(plan, VisibleRestPoll::None | VisibleRestPoll::PollOnce) || (plan == VisibleRestPoll::RetireNow && case == 1));
         }
-        assert!(polls <= 1, "visible rest plan must poll at most once (bits={bits:#07b})");
     }
+    let (mut lost, mut lost_polls) = (busy_retire(), 0u8);
+    lost.retire_now_with(true, || (), now, |_| { lost_polls += 1; Some(PollStatus::Poll) }, |_| panic!("must not arm when lost"));
+    assert_eq!((lost_polls, lost.deadline()), (0, None));
 }
 
 #[test]

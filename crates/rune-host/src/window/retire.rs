@@ -192,6 +192,66 @@ impl<G> Retire<G> {
     #[doc(hidden)] pub fn clear(&mut self) {
         self.step(RetireEvent::Finished);
     }
+
+    /// Runs a single non-blocking `PollType::Poll` via `poll` and arms deferred retry via
+    /// `on_work_done` when `PollStatus::Poll` reports work still in flight. Never polls a second
+    /// time after registering `on_work_done`: if work drained in that window without firing
+    /// synchronously, the next due `poll_due` clears it instead of double-polling.
+    #[doc(hidden)] pub fn retire_now_with(
+        &mut self,
+        gpu_lost: bool,
+        gpu_ref: impl FnOnce() -> G,
+        now: Instant,
+        mut poll: impl FnMut(rune_gpu::PollType) -> Option<rune_gpu::PollStatus>,
+        on_work_done: impl FnOnce(Arc<AtomicBool>),
+    ) {
+        if gpu_lost {
+            self.clear();
+            return;
+        }
+        match poll(rune_gpu::PollType::Poll) {
+            Some(rune_gpu::PollStatus::Poll) => {
+                let done = Arc::new(AtomicBool::new(false));
+                on_work_done(done.clone());
+                if done.load(Ordering::Acquire) {
+                    self.clear();
+                } else {
+                    self.step(RetireEvent::Busy { gpu: gpu_ref(), done, now });
+                }
+            }
+            Some(rune_gpu::PollStatus::QueueEmpty | rune_gpu::PollStatus::WaitSucceeded) | None => {
+                self.clear();
+            }
+        }
+    }
+
+    /// Executes `plan` via injected `poll` / `on_work_done` hooks (at most one `PollType::Poll`,
+    /// preserving `ClearLost` clearing) and returns whether oversized uploads should be trimmed.
+    #[doc(hidden)] pub fn run_visible_rest_poll(
+        &mut self,
+        plan: VisibleRestPoll,
+        oversized_in_flight: bool,
+        gpu_ref: impl FnOnce() -> G,
+        now: Instant,
+        mut poll: impl FnMut(rune_gpu::PollType) -> Option<rune_gpu::PollStatus>,
+        on_work_done: impl FnOnce(Arc<AtomicBool>),
+    ) -> bool {
+        match plan {
+            VisibleRestPoll::None => false,
+            VisibleRestPoll::ClearLost => {
+                self.clear();
+                false
+            }
+            VisibleRestPoll::PollOnce => {
+                poll(rune_gpu::PollType::Poll);
+                oversized_in_flight
+            }
+            VisibleRestPoll::RetireNow => {
+                self.retire_now_with(false, gpu_ref, now, poll, on_work_done);
+                oversized_in_flight
+            }
+        }
+    }
 }
 
 impl Retire<Weak<Gpu>> {
@@ -199,27 +259,13 @@ impl Retire<Weak<Gpu>> {
     /// non-blocking retry so dropped textures and renderer resources still retire once that work
     /// ends, even if every surface on the device is idle afterwards.
     #[doc(hidden)] pub fn retire_now(&mut self, gpu: &Arc<Gpu>, now: Instant) {
-        if gpu.is_lost() {
-            self.clear();
-            return;
-        }
-        match rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll) {
-            Ok(rune_gpu::PollStatus::Poll) => {
-                let done = Arc::new(AtomicBool::new(false));
-                let flag = done.clone();
-                gpu.queue.on_submitted_work_done(move || flag.store(true, Ordering::Release));
-                if matches!(rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll), Ok(rune_gpu::PollStatus::QueueEmpty) | Err(_))
-                    || done.load(Ordering::Acquire)
-                {
-                    self.clear();
-                } else {
-                    self.step(RetireEvent::Busy { gpu: Arc::downgrade(gpu), done, now });
-                }
-            }
-            Ok(rune_gpu::PollStatus::QueueEmpty | rune_gpu::PollStatus::WaitSucceeded) | Err(_) => {
-                self.clear();
-            }
-        }
+        self.retire_now_with(
+            gpu.is_lost(),
+            || Arc::downgrade(gpu),
+            now,
+            |kind| rune_gpu::health::poll(&gpu.device, kind).ok(),
+            |flag| gpu.queue.on_submitted_work_done(move || flag.store(true, Ordering::Release)),
+        );
     }
 
     /// Runs a due non-blocking poll, clearing once the tracked submission has retired or backing
@@ -314,17 +360,14 @@ impl Retire<Weak<Gpu>> {
                 released_damage,
                 dropped_resources,
             );
-            match plan {
-                VisibleRestPoll::None => {}
-                VisibleRestPoll::ClearLost => self.clear(),
-                VisibleRestPoll::PollOnce => {
-                    rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll).ok();
-                }
-                VisibleRestPoll::RetireNow => self.retire_now(gpu, now),
-            }
-            if oversized_in_flight
-                && matches!(plan, VisibleRestPoll::PollOnce | VisibleRestPoll::RetireNow)
-            {
+            if self.run_visible_rest_poll(
+                plan,
+                oversized_in_flight,
+                || Arc::downgrade(gpu),
+                now,
+                |kind| rune_gpu::health::poll(&gpu.device, kind).ok(),
+                |flag| gpu.queue.on_submitted_work_done(move || flag.store(true, Ordering::Release)),
+            ) {
                 renderer.core.uploads.trim_oversized();
                 renderer.sync_staging_cpu_gauge();
                 after = None;
