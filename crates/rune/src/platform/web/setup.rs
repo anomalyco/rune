@@ -382,7 +382,7 @@ impl Browser {
                     let Some(canvas) = window.html_canvas() else {
                         return;
                     };
-                    let Some(cpu) = cpu_canvas::CpuCanvas::under(&canvas, self.transparent) else {
+                    let Some(mut cpu) = cpu_canvas::CpuCanvas::under(&canvas, self.transparent) else {
                         error(
                             "This page couldn't make a canvas to draw in.",
                             Some(&canvas),
@@ -392,6 +392,7 @@ impl Browser {
                         self.end(event_loop);
                         return;
                     };
+                    cpu.set_wake(&self.proxy);
                     crate::render::cpu_boot::attach_text(&mut app.rt_mut().text.atlas);
                     let reason = web_math::draw_mode::CpuReason::InitFailed;
                     self.shared.set_gpu_adapter_info(None);
@@ -420,7 +421,7 @@ impl Browser {
                     cpu_canvas::CpuCanvas::under(&canvas, self.transparent)
                         .ok_or("This page couldn't make a canvas to draw in.")
                 };
-                let cpu = match cpu {
+                let mut cpu = match cpu {
                     Ok(cpu) => cpu,
                     Err(msg) => {
                         error(msg, Some(&canvas), self.embedded, self.document);
@@ -433,6 +434,10 @@ impl Browser {
                 let reason = web_math::draw_mode::CpuReason::for_start(self.start);
                 self.shared.set_gpu_adapter_info(None);
                 super::draw::sync_rt_cpu(app.rt_mut(), reason.render_tier());
+                cpu.set_wake(&self.proxy);
+                if reason == web_math::draw_mode::CpuReason::CpuOnly {
+                    cpu.disable_gl();
+                }
                 let cpu = cpu.with_cap(web_math::cpu_canvas::CpuBackingCap::for_reason(reason));
                 Draw::Cpu { cpu, reason }
             }

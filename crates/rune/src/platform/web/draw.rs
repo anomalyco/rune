@@ -170,12 +170,14 @@ impl Draw {
             Some(WebDrawEffect::EnterCpu { reason, clear_last_presented }) => {
                 let side = match std::mem::replace(self, Draw::Moving) {
                     Draw::Gpu(side) => {
-                        let cpu = new_cpu.expect("EnterCpu from Gpu requires CpuCanvas");
+                        let mut cpu = new_cpu.expect("EnterCpu from Gpu requires CpuCanvas");
+                        if reason == CpuReason::WebGlLost { cpu.disable_gl(); }
                         *self = Draw::Cpu { cpu, reason };
                         side
                     }
                     Draw::HandingOver(h) => {
-                        let HandingOver { cpu, side, .. } = *h;
+                        let HandingOver { mut cpu, side, .. } = *h;
+                        if reason == CpuReason::WebGlLost { cpu.disable_gl(); }
                         *self = Draw::Cpu { cpu, reason };
                         side
                     }
@@ -187,7 +189,8 @@ impl Draw {
                 CpuFallbackOutcome::Switched { side, clear_last_presented }
             }
             Some(WebDrawEffect::SetCpuReason(reason)) => {
-                if let Draw::Cpu { reason: slot, .. } = self {
+                if let Draw::Cpu { cpu, reason: slot } = self {
+                    if reason == CpuReason::WebGlLost { cpu.disable_gl(); }
                     *slot = reason;
                     CpuFallbackOutcome::UpdatedReason
                 } else {

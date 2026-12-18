@@ -427,6 +427,12 @@ impl ApplicationHandler<Wake> for Browser {
                         r.frame_cap.arm_urgent();
                         urgent_redraw = true;
                     }
+                    if r.draw.cpu_mut().is_some_and(|c| c.is_gl_lost()) {
+                        r.last_presented = None;
+                        r.frame_touch.mark_full();
+                        r.frame_cap.arm_urgent();
+                        urgent_redraw = true;
+                    }
                     if in_canvas_quit {
                         should_end = true;
                     }

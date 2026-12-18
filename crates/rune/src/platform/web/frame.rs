@@ -743,6 +743,10 @@ impl Browser {
                     r.last_presented = None;
                     r.reset_idle_surface();
                 }
+                if r.draw.cpu_mut().is_some_and(|c| c.is_gl_lost()) {
+                    r.last_presented = None;
+                    r.frame_touch.mark_full();
+                }
                 let (reclaimed_in_raf, reclaim_was_untouched) = if in_raf {
                     r.prepare_idle_surface_reclaim_in_raf()
                 } else {
