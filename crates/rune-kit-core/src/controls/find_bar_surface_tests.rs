@@ -1,4 +1,4 @@
-use rune::{Color, Cx, El, Env, Key, KeyEvent, Mods, Runtime, TextEdit, col};
+use rune::{Autofill, Color, Cx, El, Env, Key, KeyEvent, Mods, Runtime, TextEdit, col};
 
 use super::{FindBar, FindBarAppearance};
 use crate::{ButtonSkin, ButtonVariant, ControlSize, FindBarStatusPlacement, IconButton, IconButtonVariant, Kit};
@@ -523,4 +523,79 @@ fn status_placement_inside_input_disabled_matches_beside_opacity() {
         assert!((status.opacity - beside.opacity).abs() < 1e-4);
         assert!((label.layer_opacity - beside_label.layer_opacity).abs() < 1e-4);
     }
+}
+
+#[test]
+fn find_bar_action_tooltips_close_hover_ink_and_autofill() {
+    struct App {
+        q1: TextEdit,
+        q2: TextEdit,
+    }
+    const RED_HOVER: Color = Color { r: 0.74, g: 0.05, b: 0.11, a: 1.0 };
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(false);
+        col().gap(8.0)
+            .child(
+                FindBar::new(&s.q1)
+                    .key("def")
+                    .previous_label("Previous match")
+                    .next_label("Next match")
+                    .close_label("Close search")
+                    .close_skin_with(|skin| skin.fill(Color::TRANSPARENT).hover(RED_HOVER).icon_hover(Color::WHITE))
+                    .on_edit(|a: &mut App| &mut a.q1)
+                    .build(&k),
+            )
+            .child(
+                FindBar::new(&s.q2)
+                    .key("custom")
+                    .previous_help("Jump backward")
+                    .previous_shortcut("shift+enter")
+                    .next_help("")
+                    .close_help("Hide bar")
+                    .autofill(Autofill::Username)
+                    .on_edit(|a: &mut App| &mut a.q2)
+                    .build(&k),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        App { q1: TextEdit::new("a"), q2: TextEdit::new("b") },
+        view, (480.0, 180.0), Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let els = rt.elements();
+
+    // Without shortcuts, action buttons default hover tooltips to their resolved labels without
+    // duplicating the label as an accessibility description.
+    assert_eq!(find_path(&els, "def/prev").help.as_deref(), Some("Previous match"));
+    assert_eq!(find_path(&els, "def/next").help.as_deref(), Some("Next match"));
+    assert_eq!(find_path(&els, "def/close").help.as_deref(), Some("Close search"));
+    assert_eq!(find_path(&els, "def/close").label.as_deref(), Some("Close search"));
+    assert_eq!(find_path(&els, "def/close").description, None);
+
+    // Explicit `*_help` overrides tooltip (joining shortcut when present); empty suppresses it.
+    let prev_custom_help = find_path(&els, "custom/prev").help.as_deref().unwrap();
+    assert!(prev_custom_help.starts_with("Jump backward  "), "got {prev_custom_help:?}");
+    assert_eq!(find_path(&els, "custom/next").help, None);
+    assert_eq!(find_path(&els, "custom/close").help.as_deref(), Some("Hide bar"));
+    assert_eq!(find_path(&els, "custom/close").description.as_deref(), Some("Hide bar"));
+
+    // Light-theme close button keeps resting muted ink and switches to white on hover.
+    let light = Kit::neutral(false);
+    assert_eq!(find_path(&els, "def/close/icon").text_color, Some(light.c.icon_muted));
+    let cr = find_path(&els, "def/close").rect;
+    rt.pointer_move(cr[0] + cr[2] * 0.5, cr[1] + cr[3] * 0.5);
+    rt.frame(0.016);
+    rt.settle_all();
+    rt.frame(0.032);
+    assert_eq!(find_path(&rt.elements(), "def/close/icon").text_color, Some(Color::WHITE));
+
+    // Query input defaults to `Autofill::Off` and honors explicit `.autofill(...)`.
+    rt.update(|_, tx| tx.focus("def", false));
+    rt.frame(0.0);
+    assert_eq!(rt.core().focused_editable_autofill(), Some(Autofill::Off));
+    rt.update(|_, tx| tx.focus("custom", false));
+    rt.frame(0.0);
+    assert_eq!(rt.core().focused_editable_autofill(), Some(Autofill::Username));
 }

@@ -49,6 +49,10 @@ pub struct ButtonSkin {
     pub pressed: Color,
     pub ink: Color,
     pub icon: Color,
+    /// Optional icon colour override while hovered (falls back to variant hover ink or `icon`).
+    pub icon_hover: Option<Color>,
+    /// Optional icon colour override while pressed (falls back to `icon_hover`, variant hover ink, or `icon`).
+    pub icon_pressed: Option<Color>,
     pub disabled_opacity: f32,
 }
 
@@ -110,6 +114,8 @@ impl<'a> BorrowedButtonSkin<'a> {
             pressed: self.pressed,
             ink: self.ink,
             icon: self.icon,
+            icon_hover: None,
+            icon_pressed: None,
             disabled_opacity: self.disabled_opacity,
         }
     }
@@ -171,6 +177,11 @@ impl ButtonSkin {
     pub fn ink(mut self, ink: Color) -> Self { self.ink = ink; self }
     /// Sets the icon and slot colour.
     pub fn icon(mut self, icon: Color) -> Self { self.icon = icon; self }
+    /// Sets the icon colour while hovered, keeping [`Self::icon`] as the resting colour.
+    pub fn icon_hover(mut self, icon_hover: Color) -> Self { self.icon_hover = Some(icon_hover); self }
+    /// Sets the icon colour while pressed (falls back to [`Self::icon_hover`] when unset).
+    /// Applies to forced `State::Pressed` on `Button`/`IconButton` and live presses on `IconButton`.
+    pub fn icon_pressed(mut self, icon_pressed: Color) -> Self { self.icon_pressed = Some(icon_pressed); self }
     /// Sets the layer opacity applied when disabled.
     pub fn disabled_opacity(mut self, disabled_opacity: f32) -> Self {
         self.disabled_opacity = disabled_opacity;
