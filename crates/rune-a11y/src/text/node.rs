@@ -4,7 +4,7 @@
 
 use crate::geometry::Point;
 use crate::model::Node;
-use crate::roles::{Role, TextDirection};
+use crate::roles::{ListStyle, Role, TextDirection};
 use crate::tree::{NodeRef, PASSWORD_MASKING_CHARACTER, has_distinct_items};
 
 use super::range::{TextRange, TextRangePropertyValue, character_index_at_point, text_node_filter};
@@ -69,7 +69,7 @@ impl<'a> NodeRef<'a> {
     }
 
     pub(crate) fn text_attributes_differ(&self, other: &Self) -> bool {
-        self.language() != other.language()
+        text_format_key(self) != text_format_key(other)
     }
 
     pub(crate) fn text_runs(&self) -> impl DoubleEndedIterator<Item = NodeRef<'a>> + use<'a> {
@@ -373,5 +373,116 @@ impl<'a> NodeRef<'a> {
             total = next_total;
         }
         (index == total).then(|| self.document_end())
+    }
+}
+
+/// Fallback lines per logical page when container or line bounds are unavailable or non-positive.
+pub(crate) const DEFAULT_PAGE_LINES: usize = 20;
+
+fn positive_finite_height(node: &NodeRef<'_>) -> Option<f64> {
+    node.bounding_box()
+        .map(|r| r.height())
+        .filter(|h| h.is_finite() && *h > 0.0)
+}
+
+fn viewport_height(container: &NodeRef<'_>) -> Option<f64> {
+    let mut best = positive_finite_height(container);
+    let mut cur = container.parent();
+    for _ in 0..tree_node_cap(container.tree) {
+        let Some(ancestor) = cur else { break };
+        if (ancestor.role() == Role::ScrollView || ancestor.data().clips_children())
+            && let Some(h) = positive_finite_height(&ancestor)
+        {
+            best = Some(best.map_or(h, |b| b.min(h)));
+        }
+        cur = ancestor.parent();
+    }
+    best
+}
+
+/// Computes lines per page as `floor(viewport_height / line_height)` clamped to `>= 1` when both
+/// heights are finite and positive, falling back to [`DEFAULT_PAGE_LINES`] otherwise.
+pub(crate) fn page_lines_from_bounds(container: &NodeRef<'_>, line_height: Option<f64>) -> usize {
+    let Some(lh) = line_height.filter(|h| h.is_finite() && *h > 0.0) else {
+        return DEFAULT_PAGE_LINES;
+    };
+    let Some(vh) = viewport_height(container) else {
+        return DEFAULT_PAGE_LINES;
+    };
+    let ratio = (vh / lh).floor();
+    if !(ratio.is_finite() && ratio >= 1.0) {
+        return 1;
+    }
+    if ratio >= usize::MAX as f64 {
+        usize::MAX
+    } else {
+        ratio as usize
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SemanticTextStyle {
+    Normal,
+    Heading(Option<usize>),
+    Blockquote,
+    Code,
+    ListItem(Option<ListStyle>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TextFormatKey<'a> {
+    language: Option<&'a str>,
+    direction: Option<TextDirection>,
+    spelling_error: bool,
+    style: SemanticTextStyle,
+    in_code: bool,
+    link: Option<&'a str>,
+}
+
+fn text_format_key<'a>(node: &NodeRef<'a>) -> TextFormatKey<'a> {
+    let mut style = SemanticTextStyle::Normal;
+    let mut in_code = false;
+    let mut link = None;
+    let mut cur = Some(*node);
+    for _ in 0..tree_node_cap(node.tree) {
+        let Some(n) = cur else { break };
+        if n.is_text_input()
+            || matches!(n.role(), Role::Document | Role::RootWebArea | Role::Terminal)
+        {
+            break;
+        }
+        match n.role() {
+            Role::Link if link.is_none() => link = Some(n.url().unwrap_or("")),
+            Role::Code => {
+                in_code = true;
+                if style == SemanticTextStyle::Normal {
+                    style = SemanticTextStyle::Code;
+                }
+            }
+            Role::Heading if style == SemanticTextStyle::Normal => {
+                style = SemanticTextStyle::Heading(n.level());
+            }
+            Role::Blockquote if style == SemanticTextStyle::Normal => {
+                style = SemanticTextStyle::Blockquote;
+            }
+            Role::ListItem if style == SemanticTextStyle::Normal => {
+                let list_style = n
+                    .parent()
+                    .filter(|p| p.role() == Role::List)
+                    .and_then(|p| p.data().list_style())
+                    .or_else(|| n.data().list_style());
+                style = SemanticTextStyle::ListItem(list_style);
+            }
+            _ => {}
+        }
+        cur = n.parent();
+    }
+    TextFormatKey {
+        language: node.language(),
+        direction: node.text_direction(),
+        spelling_error: node.data().is_spelling_error(),
+        style,
+        in_code,
+        link,
     }
 }

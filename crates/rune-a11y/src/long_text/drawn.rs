@@ -178,6 +178,49 @@ pub fn spelling_run_at(drawn: &[DrawnLine<'_>], text_len: usize, at: usize) -> (
     (start, end, false)
 }
 
+/// Contiguous `(start, end)` UTF-8 byte span containing `at` with uniform formatting attributes
+/// per [`NodeRef::text_attributes_differ`]; bytes outside `drawn` inherit `default_node`.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn format_run_at(
+    drawn: &[DrawnLine<'_>],
+    text_len: usize,
+    at: usize,
+    default_node: &NodeRef<'_>,
+) -> (usize, usize) {
+    let mut spans: Vec<(usize, usize, NodeRef<'_>)> = Vec::new();
+    for d in drawn {
+        if d.start >= d.end || !d.node.text_attributes_differ(default_node) {
+            continue;
+        }
+        if let Some(last) = spans.last_mut()
+            && last.1 == d.start
+            && !last.2.text_attributes_differ(&d.node)
+        {
+            last.1 = d.end;
+        } else {
+            spans.push((d.start, d.end, d.node));
+        }
+    }
+    if spans.is_empty() {
+        return (0, text_len);
+    }
+    let at = at.min(text_len);
+    if at == text_len {
+        return spans.last().map_or((0, text_len), |&(s, e, _)| {
+            if e == text_len { (s, e) } else { (e, text_len) }
+        });
+    }
+    let idx = spans.partition_point(|&(_, e, _)| e <= at);
+    if let Some(&(s, e, _)) = spans.get(idx)
+        && s <= at
+    {
+        return (s, e);
+    }
+    let start = if idx > 0 { spans[idx - 1].1 } else { 0 };
+    let end = spans.get(idx).map_or(text_len, |&(s, _, _)| s);
+    (start, end)
+}
+
 /// Spelling state across byte range `a..b`: `Some(true)` = all misspelled, `Some(false)` = all
 /// clean, `None` = mixed.
 pub fn spelling_in_range(

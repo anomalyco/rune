@@ -64,6 +64,115 @@ pub(crate) fn long_unit(unit: TextUnit) -> ComResult<Unit> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LongNav {
+    Base(Unit),
+    Page,
+    Format,
+}
+
+fn long_nav(unit: TextUnit) -> ComResult<LongNav> {
+    match unit {
+        TextUnit_Page => Ok(LongNav::Page),
+        TextUnit_Format => Ok(LongNav::Format),
+        _ => long_unit(unit).map(LongNav::Base),
+    }
+}
+
+fn long_page_size(node: &NodeRef<'_>, state: &crate::long_text::DrawnState<'_>, at: usize) -> usize {
+    let lh = state
+        .lines
+        .iter()
+        .find(|d| d.start <= at && at < d.end)
+        .or_else(|| state.lines.first())
+        .and_then(|d| d.node.bounding_box())
+        .map(|r| r.height());
+    crate::text::page_lines_from_bounds(node, lh)
+}
+
+fn long_special_start(
+    text: crate::long_text::Text<'_>,
+    node: &NodeRef<'_>,
+    state: &crate::long_text::DrawnState<'_>,
+    is_page: bool,
+    at: usize,
+) -> usize {
+    let at = text.clamp(at);
+    if !is_page {
+        return if text.is_empty() {
+            0
+        } else {
+            crate::long_text::format_run_at(&state.lines, text.len(), at.min(text.len() - 1), node).0
+        };
+    }
+    let page = long_page_size(node, state, at);
+    let ls = text.start_of_in(at, Unit::Line, state);
+    let rem = text.line_of_in(ls, state) % page;
+    if rem == 0 {
+        ls
+    } else {
+        text.step_in(ls, Unit::Line, -(rem.min(i32::MAX as usize) as i32), &state.lines).0
+    }
+}
+
+fn long_special_next(
+    text: crate::long_text::Text<'_>,
+    node: &NodeRef<'_>,
+    state: &crate::long_text::DrawnState<'_>,
+    is_page: bool,
+    at: usize,
+) -> usize {
+    let at = text.clamp(at);
+    if at >= text.len() {
+        return text.len();
+    }
+    if !is_page {
+        return crate::long_text::format_run_at(&state.lines, text.len(), at, node).1;
+    }
+    let page = long_page_size(node, state, at);
+    let ls = text.start_of_in(at, Unit::Line, state);
+    let steps = (page - (text.line_of_in(ls, state) % page)).min(i32::MAX as usize) as i32;
+    text.step_in(ls, Unit::Line, steps, &state.lines).0
+}
+
+fn long_special_step(
+    text: crate::long_text::Text<'_>,
+    node: &NodeRef<'_>,
+    state: &crate::long_text::DrawnState<'_>,
+    is_page: bool,
+    at: usize,
+    count: i32,
+) -> (usize, i32) {
+    let mut cur = text.clamp(at);
+    if count == 0 {
+        return (cur, 0);
+    }
+    let forward = count > 0;
+    let mut moved = 0i32;
+    for _ in 0..count.unsigned_abs() {
+        let next = if forward {
+            long_special_next(text, node, state, is_page, cur)
+        } else if cur == 0 {
+            0
+        } else if !is_page {
+            let (s, _) = crate::long_text::format_run_at(&state.lines, text.len(), cur, node);
+            if s < cur { s } else { crate::long_text::format_run_at(&state.lines, text.len(), cur - 1, node).0 }
+        } else {
+            let page = long_page_size(node, state, cur);
+            let ls = text.start_of_in(cur, Unit::Line, state);
+            let idx = text.line_of_in(ls, state);
+            let back = if ls == cur && idx.is_multiple_of(page) { page } else { idx % page };
+            if back == 0 { ls } else { text.step_in(ls, Unit::Line, -(back.min(i32::MAX as usize) as i32), &state.lines).0 }
+        };
+        if next == cur {
+            break;
+        }
+        cur = next;
+        moved = moved.saturating_add(1);
+    }
+    (cur, if forward { moved } else { -moved })
+}
+
 pub(crate) fn upgrade_range<'a>(weak: &WeakRange, tree: &'a A11yTree) -> ComResult<Range<'a>> {
     weak.upgrade(tree).ok_or_else(element_not_available)
 }
@@ -534,25 +643,26 @@ impl PlatformRange {
     pub(super) fn expand_to_enclosing_unit(&self, unit: TextUnit) -> ComResult<()> {
         if self.is_long() {
             return self.long_write(|text, node, _, start, end| {
-                let unit = long_unit(unit)?;
-                if unit == Unit::Character && *start == text.len() {
-                    return Ok(());
-                }
-                if unit == Unit::Line {
-                    let state = crate::long_text::drawn_state(&node, text);
-                    *start = text.start_of_in(*start, unit, &state);
-                    *end = if *start == text.len() {
-                        *start
-                    } else {
-                        text.next_in(*start, unit, &state.lines)
-                    };
-                } else {
-                    *start = text.start_of(*start, unit);
-                    *end = if *start == text.len() {
-                        *start
-                    } else {
-                        text.next(*start, unit)
-                    };
+                match long_nav(unit)? {
+                    LongNav::Base(unit) => {
+                        if unit == Unit::Character && *start == text.len() {
+                            return Ok(());
+                        }
+                        if unit == Unit::Line {
+                            let state = crate::long_text::drawn_state(&node, text);
+                            *start = text.start_of_in(*start, unit, &state);
+                            *end = if *start == text.len() { *start } else { text.next_in(*start, unit, &state.lines) };
+                        } else {
+                            *start = text.start_of(*start, unit);
+                            *end = if *start == text.len() { *start } else { text.next(*start, unit) };
+                        }
+                    }
+                    LongNav::Page | LongNav::Format => {
+                        let is_page = unit == TextUnit_Page;
+                        let state = crate::long_text::drawn_state(&node, text);
+                        *start = long_special_start(text, &node, &state, is_page, *start);
+                        *end = long_special_next(text, &node, &state, is_page, *start);
+                    }
                 }
                 Ok(())
             });
@@ -583,27 +693,37 @@ impl PlatformRange {
     pub(super) fn move_unit(&self, unit: TextUnit, count: i32) -> ComResult<i32> {
         if self.is_long() {
             return self.long_write(|text, node, _, start, end| {
-                let unit = long_unit(unit)?;
-                let state = (unit == Unit::Line).then(|| crate::long_text::drawn_state(&node, text));
-                let drawn = state.as_ref().map_or(&[][..], |s| s.lines.as_slice());
                 let degenerate = start == end;
-                let from = if degenerate {
-                    *start
-                } else if let Some(st) = &state {
-                    text.start_of_in(*start, unit, st)
-                } else {
-                    text.start_of(*start, unit)
-                };
-                let (at, moved) = text.step_in(from, unit, count, drawn);
-                if moved != 0 {
-                    *start = at;
-                    *end = if degenerate || at == text.len() {
-                        at
-                    } else {
-                        text.next_in(at, unit, drawn)
-                    };
+                match long_nav(unit)? {
+                    LongNav::Base(unit) => {
+                        let state = (unit == Unit::Line).then(|| crate::long_text::drawn_state(&node, text));
+                        let drawn = state.as_ref().map_or(&[][..], |s| s.lines.as_slice());
+                        let from = if degenerate {
+                            *start
+                        } else if let Some(st) = &state {
+                            text.start_of_in(*start, unit, st)
+                        } else {
+                            text.start_of(*start, unit)
+                        };
+                        let (at, moved) = text.step_in(from, unit, count, drawn);
+                        if moved != 0 {
+                            *start = at;
+                            *end = if degenerate || at == text.len() { at } else { text.next_in(at, unit, drawn) };
+                        }
+                        Ok(moved)
+                    }
+                    LongNav::Page | LongNav::Format => {
+                        let is_page = unit == TextUnit_Page;
+                        let state = crate::long_text::drawn_state(&node, text);
+                        let from = if degenerate { *start } else { long_special_start(text, &node, &state, is_page, *start) };
+                        let (at, moved) = long_special_step(text, &node, &state, is_page, from, count);
+                        if moved != 0 {
+                            *start = at;
+                            *end = if degenerate || at == text.len() { at } else { long_special_next(text, &node, &state, is_page, at) };
+                        }
+                        Ok(moved)
+                    }
                 }
-                Ok(moved)
             });
         }
         self.write(|range| {
@@ -636,18 +756,21 @@ impl PlatformRange {
     ) -> ComResult<i32> {
         if self.is_long() {
             return self.long_write(|text, node, _, start, end| {
-                let unit = long_unit(unit)?;
-                let drawn = if unit == Unit::Line {
-                    crate::long_text::drawn_lines(&node, text)
-                } else {
-                    Vec::new()
-                };
                 let at = match endpoint {
                     TextPatternRangeEndpoint_Start => *start,
                     TextPatternRangeEndpoint_End => *end,
                     _ => return Err(invalid_arg()),
                 };
-                let (at, moved) = text.step_in(at, unit, count, &drawn);
+                let (at, moved) = match long_nav(unit)? {
+                    LongNav::Base(unit) => {
+                        let drawn = if unit == Unit::Line { crate::long_text::drawn_lines(&node, text) } else { Vec::new() };
+                        text.step_in(at, unit, count, &drawn)
+                    }
+                    LongNav::Page | LongNav::Format => {
+                        let state = crate::long_text::drawn_state(&node, text);
+                        long_special_step(text, &node, &state, unit == TextUnit_Page, at, count)
+                    }
+                };
                 set_long_endpoint(start, end, endpoint, at);
                 Ok(moved)
             });

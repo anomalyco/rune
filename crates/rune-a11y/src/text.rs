@@ -269,7 +269,7 @@ impl<'a> TextPosition<'a> {
                     .inner
                     .node
                     .preceding_text_runs(&self.root_node)
-                    .next()
+                    .find(|n| run_character_len(n) > 0)
                     .is_some_and(|prev| self.inner.node.text_attributes_differ(&prev)))
     }
 
@@ -315,6 +315,9 @@ impl<'a> TextPosition<'a> {
     #[inline]
     pub fn is_page_start(&self) -> bool {
         self.is_document_start()
+            || (self.is_line_start()
+                && !self.is_document_end()
+                && self.line_index().is_multiple_of(self.page_lines()))
     }
 
     #[inline]
@@ -458,8 +461,12 @@ impl<'a> TextPosition<'a> {
 
     #[inline]
     pub fn forward_to_format_start(&self) -> Self {
-        for node in self.inner.node.following_text_runs(&self.root_node) {
-            if self.inner.node.text_attributes_differ(&node) {
+        let start = self.biased_to_start();
+        if start.is_document_end() {
+            return start;
+        }
+        for node in start.inner.node.following_text_runs(&self.root_node) {
+            if run_character_len(&node) > 0 && start.inner.node.text_attributes_differ(&node) {
                 return Self {
                     root_node: self.root_node,
                     inner: InnerPosition { node, character_index: 0 },
@@ -488,6 +495,9 @@ impl<'a> TextPosition<'a> {
             }
         }
         for node in self.inner.node.preceding_text_runs(&self.root_node) {
+            if run_character_len(&node) == 0 {
+                continue;
+            }
             let candidate = Self {
                 root_node: self.root_node,
                 inner: InnerPosition { node, character_index: 0 },
@@ -666,19 +676,68 @@ impl<'a> TextPosition<'a> {
         cur
     }
 
-    #[inline]
+    fn line_index(&self) -> usize {
+        let mut cur = if self.is_line_start() { *self } else { self.backward_to_line_start() };
+        let mut idx = 0usize;
+        for _ in 0..tree_node_cap(self.root_node.tree) {
+            if cur.is_document_start() { break; }
+            let prev = cur.backward_to_line_start();
+            if prev == cur { break; }
+            cur = prev;
+            idx += 1;
+        }
+        idx
+    }
+
+    fn page_lines(&self) -> usize {
+        let lh = (self.inner.node.role() == Role::TextRun)
+            .then(|| self.inner.node.bounding_box().map(|r| r.height()))
+            .flatten()
+            .filter(|h| h.is_finite() && *h > 0.0)
+            .or_else(|| {
+                self.root_node.text_runs().find_map(|r| {
+                    r.bounding_box().map(|b| b.height()).filter(|h| h.is_finite() && *h > 0.0)
+                })
+            });
+        node::page_lines_from_bounds(&self.root_node, lh)
+    }
+
     pub fn forward_to_page_start(&self) -> Self {
-        self.document_end()
+        let start = self.biased_to_start();
+        if start.is_document_end() { return start; }
+        let page = start.page_lines();
+        let line_start = if start.is_line_start() { start } else { start.backward_to_line_start() };
+        let steps = (page - (line_start.line_index() % page)).min(tree_node_cap(self.root_node.tree));
+        let mut cur = line_start;
+        for _ in 0..steps {
+            let next = cur.forward_to_line_start();
+            if next == cur { break; }
+            cur = next;
+            if cur.is_document_end() { break; }
+        }
+        cur
     }
 
     #[inline]
     pub fn forward_to_page_end(&self) -> Self {
-        self.document_end()
+        self.forward_to_page_start().biased_to_end()
     }
 
-    #[inline]
     pub fn backward_to_page_start(&self) -> Self {
-        self.document_start()
+        if self.is_document_start() { return *self; }
+        let page = self.page_lines();
+        let line_start = if self.is_line_start() { *self } else { self.backward_to_line_start() };
+        let rem = line_start.line_index() % page;
+        let steps = if self.is_line_start() && rem == 0 { page } else { rem }
+            .min(tree_node_cap(self.root_node.tree));
+        let mut cur = line_start;
+        for _ in 0..steps {
+            if cur.is_document_start() { break; }
+            let prev = cur.backward_to_line_start();
+            if prev == cur { break; }
+            cur = prev;
+        }
+        cur
     }
 
     #[inline]
@@ -716,12 +775,14 @@ impl PartialOrd for TextPosition<'_> {
 mod node;
 mod range;
 
+#[cfg_attr(not(any(windows, test)), allow(unused_imports))]
+pub(crate) use node::page_lines_from_bounds;
+#[cfg(test)] pub(crate) use node::DEFAULT_PAGE_LINES;
 pub use range::{TextRange, TextRangePropertyValue, WeakRange};
 
 #[cfg(test)]
 #[path = "text_tests.rs"]
 mod tests;
 
-#[cfg(test)]
-#[path = "text_empty_doc_tests.rs"]
-mod empty_doc_tests;
+#[cfg(test)] #[path = "text_empty_doc_tests.rs"] mod empty_doc_tests;
+#[cfg(test)] #[path = "text_page_format_tests.rs"] mod page_format_tests;

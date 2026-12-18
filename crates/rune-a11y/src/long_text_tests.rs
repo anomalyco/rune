@@ -317,3 +317,69 @@ fn line_in_and_line_of_in_count_partial_gap_lines_consistently() {
         assert_eq!(text.line_of_in(content.len(), &state), expected.len() - 1, "content={content:?}");
     }
 }
+
+#[test]
+fn format_run_at_splits_language_spelling_and_direction_and_merges_matching_drawn_lines() {
+    use super::format_run_at;
+    use crate::roles::TextDirection;
+
+    let content = "Hi monde! ok";
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![NodeId(1)]);
+    let mut field = Node::new(Role::MultilineTextInput);
+    field.set_value(content);
+    field.set_language("en");
+    field.set_text_direction(TextDirection::LeftToRight);
+    field.set_text_selection(TextSelection {
+        anchor: TextPosition { node: NodeId(1), character_index: 0 },
+        focus: TextPosition { node: NodeId(1), character_index: 0 },
+    });
+    field.set_children(vec![NodeId(10)]);
+    let mut lbox = Node::new(Role::GenericContainer);
+    lbox.set_class_name(LINES_BOX_CLASS);
+    lbox.set_author_id("7:0");
+    lbox.set_children(vec![NodeId(11), NodeId(12), NodeId(13)]);
+
+    let seg = |span: &str| {
+        let mut n = Node::new(Role::GenericContainer);
+        n.set_class_name(LINE_CLASS);
+        n.set_author_id(span);
+        n
+    };
+    let mut s1 = seg("3:5");
+    s1.set_language("fr");
+    let mut s2 = seg("5:8");
+    s2.set_language("fr");
+    let mut s3 = seg("8:10");
+    s3.set_language("fr");
+    s3.set_is_spelling_error();
+
+    let tree = A11yTree::new(
+        TreeUpdate {
+            nodes: vec![
+                (NodeId(0), root),
+                (NodeId(1), field),
+                (NodeId(10), lbox),
+                (NodeId(11), s1),
+                (NodeId(12), s2),
+                (NodeId(13), s3),
+            ],
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(1),
+            kind: UpdateKind::Full,
+        },
+        true,
+    );
+    let fnode = tree.node_by_id(NodeId(1)).unwrap();
+    let (text, _) = long_text(&fnode).unwrap();
+    let state = drawn_state(&fnode, text);
+
+    // Adjacent matching "fr" segments merge into (3, 8); gap outside drawn lines inherits default.
+    assert_eq!(format_run_at(&state.lines, text.len(), 0, &fnode), (0, 3));
+    assert_eq!(format_run_at(&state.lines, text.len(), 4, &fnode), (3, 8));
+    assert_eq!(format_run_at(&state.lines, text.len(), 6, &fnode), (3, 8));
+    assert_eq!(format_run_at(&state.lines, text.len(), 9, &fnode), (8, 10));
+    assert_eq!(format_run_at(&state.lines, text.len(), 11, &fnode), (10, 12));
+    assert_eq!(format_run_at(&state.lines, text.len(), 12, &fnode), (10, 12));
+}
