@@ -18,19 +18,37 @@ const HISTORY_FORMAT: u64 = 2;
 /// plus per-step overhead while bounding untrusted payloads.
 const MAX_HISTORY_JSON_VALUES: usize = 1 << 20;
 
+/// Upper bound on `rune_json::Tape` `u64` words emitted for `json_len` bytes with at most
+/// `max_values` values (even on a failing parse): `[` / `{` emit 2 words per byte, `]` / `}` emit
+/// 1, numbers emit 2 for `>= 1` byte, strings (values or keys) emit 1 inline or 3 wide words for
+/// `>= 2` bytes (`<= 1.5` words/byte), and literals emit 1 for `>= 4` bytes. Capping by
+/// `max_values * 6 + 3` (at most 3 words per value plus 3 per preceding object key, plus one
+/// trailing key on error) bounds allocation on whitespace-padded inputs.
+fn tape_word_capacity(json_len: usize, max_values: usize) -> usize {
+    json_len
+        .saturating_mul(2)
+        .min(max_values.saturating_mul(6).saturating_add(3))
+}
+
 fn wipe_tape_buffers(words: &mut Vec<u64>, arena: &mut String) {
     words.zeroize();
     wipe(arena);
 }
 
-/// Drops a parsed [`Tape`] after volatile-zeroizing both its numeric/tagged tape words and
-/// escaped-string arena (including spare capacity retained after `Tape::clear` on parse errors).
+/// Drops a parsed [`Tape`] after volatile-zeroizing both its live and spare numeric/tagged tape
+/// words and escaped-string arena.
 struct ZeroizingTape(Tape);
+
+impl ZeroizingTape {
+    fn wipe_now(&mut self) {
+        let (mut words, mut arena) = self.0.clear_and_take_buffers();
+        wipe_tape_buffers(&mut words, &mut arena);
+    }
+}
 
 impl Drop for ZeroizingTape {
     fn drop(&mut self) {
-        let (mut words, mut arena) = self.0.clear_and_take_buffers();
-        wipe_tape_buffers(&mut words, &mut arena);
+        self.wipe_now();
     }
 }
 
@@ -369,19 +387,24 @@ impl TextEdit {
         if self.secure || self.group.is_open() {
             return false;
         }
-        // Decoded JSON strings are strictly shorter than their raw escaped input, so sizing the
-        // arena to `json.len()` whenever an escape appears avoids un-zeroized `realloc` growth.
+        // Pre-size both `words` and `arena` to their worst-case bounds so parsing never grows via
+        // `realloc` (which could leave an un-zeroized prior allocation behind), and retain partial
+        // lengths on error so `wipe_now` scrubs live entries and full spare capacity before
+        // returning without truncating via `Tape::clear` first.
+        let words_cap = tape_word_capacity(json.len(), MAX_HISTORY_JSON_VALUES);
         let arena_cap = if json.as_bytes().contains(&b'\\') {
             json.len()
         } else {
             0
         };
-        let mut tape = ZeroizingTape(Tape::with_capacity(0, arena_cap));
+        let mut tape = ZeroizingTape(Tape::with_capacity(words_cap, arena_cap));
         let options = ParseOptions::new().max_values(MAX_HISTORY_JSON_VALUES);
-        tape.0
-            .parse_with(json, options)
-            .ok()
-            .is_some_and(|root| self.restore_history_node(root))
+        let ok = tape
+            .0
+            .parse_with_retain_on_error(json, options)
+            .is_ok_and(|root| self.restore_history_node(root));
+        tape.wipe_now();
+        ok
     }
 }
 
@@ -887,9 +910,11 @@ mod tests {
         assert_eq!((words.as_ptr(), words.capacity()), (w_ptr, w_cap));
         assert!(arena.is_empty());
         assert_eq!((arena.as_ptr(), arena.capacity()), (a_ptr, a_cap));
-        // SAFETY: `wipe_tape_buffers` wrote zeros across every word/byte of both live allocations
-        // and kept both allocations live at their original pointers and capacities.
+        // SAFETY: `wipe_tape_buffers` wrote zeros across all `w_cap` words of `words` and kept
+        // the allocation live at `w_ptr`.
         let raw_words = unsafe { std::slice::from_raw_parts(w_ptr, w_cap) };
+        // SAFETY: `wipe_tape_buffers` wrote zeros across all `a_cap` bytes of `arena` and kept
+        // the allocation live at `a_ptr`.
         let raw_arena = unsafe { std::slice::from_raw_parts(a_ptr, a_cap) };
         assert!(raw_words.iter().all(|&w| w == 0));
         assert!(raw_arena.iter().all(|&b| b == 0));
@@ -908,11 +933,34 @@ mod tests {
         let (fa_ptr, fa_cap) = (fa.as_ptr(), fa.capacity());
         assert!(fw_cap >= 32 && fa_cap >= 128);
         super::wipe_tape_buffers(&mut fw, &mut fa);
-        // SAFETY: `wipe_tape_buffers` initialized every word/byte of both live allocations to 0.
+        // SAFETY: `wipe_tape_buffers` initialized all `fw_cap` words of `fw` to 0 at `fw_ptr`.
         let raw_fw = unsafe { std::slice::from_raw_parts(fw_ptr, fw_cap) };
+        // SAFETY: `wipe_tape_buffers` initialized all `fa_cap` bytes of `fa` to 0 at `fa_ptr`.
         let raw_fa = unsafe { std::slice::from_raw_parts(fa_ptr, fa_cap) };
         assert!(raw_fw.iter().all(|&w| w == 0));
         assert!(raw_fa.iter().all(|&b| b == 0));
+
+        // Pre-sized tape does not reallocate and retains partial lengths on error until wiped.
+        let bad = r#"{"n":987654321098765,"k":"secret\n"#;
+        let wcap = super::tape_word_capacity(bad.len(), MAX_HISTORY_JSON_VALUES);
+        let mut retained = rune_json::Tape::with_capacity(wcap, bad.len());
+        let (init_wcap, init_acap) = (retained.word_capacity(), retained.arena_capacity());
+        let opts = rune_json::ParseOptions::new().max_values(MAX_HISTORY_JSON_VALUES);
+        assert!(retained.parse_with_retain_on_error(bad, opts).is_err());
+        assert_eq!(retained.word_capacity(), init_wcap);
+        assert_eq!(retained.arena_capacity(), init_acap);
+        assert!(!retained.is_empty());
+        let (mut rw, mut ra) = retained.clear_and_take_buffers();
+        assert!(!rw.is_empty());
+        let (rw_ptr, rw_cap) = (rw.as_ptr(), rw.capacity());
+        let (ra_ptr, ra_cap) = (ra.as_ptr(), ra.capacity());
+        super::wipe_tape_buffers(&mut rw, &mut ra);
+        // SAFETY: `wipe_tape_buffers` wrote zeros across all `rw_cap` words of `rw` at `rw_ptr`.
+        let raw_rw = unsafe { std::slice::from_raw_parts(rw_ptr, rw_cap) };
+        // SAFETY: `wipe_tape_buffers` wrote zeros across all `ra_cap` bytes of `ra` at `ra_ptr`.
+        let raw_ra = unsafe { std::slice::from_raw_parts(ra_ptr, ra_cap) };
+        assert!(raw_rw.iter().all(|&w| w == 0));
+        assert!(raw_ra.iter().all(|&b| b == 0));
     }
 
     #[test]

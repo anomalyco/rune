@@ -294,7 +294,9 @@ impl Change {
 
     pub(super) fn wipe_unique_marks(&mut self) {
         wipe_unique_marks(&mut self.before.marks);
+        self.before.marks.clear();
         wipe_unique_marks(&mut self.after.marks);
+        self.after.marks.clear();
     }
 
     /// The step from `before` to `after`.
@@ -397,11 +399,16 @@ pub(super) fn push_change(history: &mut Arc<History>, rich: bool, change: Change
     let into_empty = rich && prior.empty;
     let h = Arc::make_mut(history);
     if !prior.leads {
+        for mut c in h.undo.drain(..).chain(h.redo.drain(..)) {
+            c.wipe_unique_marks();
+        }
         *h = History::default();
     }
     let redo_bytes: usize = h.redo.iter().map(Change::bytes).sum();
     h.sub_bytes(redo_bytes);
-    h.redo.clear();
+    for mut c in h.redo.drain(..) {
+        c.wipe_unique_marks();
+    }
     let record = step(&mut h.run, kind, into_empty);
     if record == Record::Join
         && prior.collapsed

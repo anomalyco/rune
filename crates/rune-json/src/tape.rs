@@ -213,6 +213,18 @@ impl Tape {
         crate::parser::parse_into_with(self, input, options)
     }
 
+    /// Parses `input` like [`Self::parse_with`], leaving partially written `words` and `arena`
+    /// lengths intact on error instead of calling [`Self::clear`] so callers can wipe live
+    /// entries and full spare capacity via [`Self::clear_and_take_buffers`] before returning.
+    #[doc(hidden)]
+    pub fn parse_with_retain_on_error<'a>(
+        &'a mut self,
+        input: &'a str,
+        options: ParseOptions,
+    ) -> Result<Node<'a>, JsonError> {
+        crate::parser::parse_into_with_mode(self, input, options, false)
+    }
+
     #[inline]
     pub(crate) fn root<'a>(&'a self, input: &'a str) -> Node<'a> {
         debug_assert!(!self.words.is_empty());
