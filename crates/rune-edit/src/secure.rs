@@ -3,6 +3,9 @@
 
 use super::*;
 
+mod burst;
+pub(crate) use burst::note_splice_fingerprint_pair;
+
 /// Fixed mask shown by a hidden multi-line secure field when non-empty, hiding both byte length
 /// and line count.
 #[doc(hidden)]
@@ -240,6 +243,30 @@ impl EditRevision {
         new_len: usize,
     ) {
         self.bump_splice_inner(prev_hash, new_hash, at, removed, inserted, new_len, false);
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn set_burst_splice(
+        &mut self,
+        prev_rev: u64,
+        prev_hash: u64,
+        new_hash: u64,
+        at: usize,
+        removed: usize,
+        inserted: usize,
+        new_len: usize,
+    ) {
+        let new_rev = self.rev;
+        self.cached_hash = Some((new_len, new_hash));
+        self.certified_buf = None;
+        self.last_edit = match (u32::try_from(at), u32::try_from(removed), u32::try_from(inserted)) {
+            (Ok(at), Ok(removed), Ok(inserted)) if new_rev != prev_rev => {
+                Some(LastEdit { prev_rev, new_rev, prev_hash, new_hash, at, removed, inserted })
+            }
+            _ => None,
+        };
+        self.reserve_slack = self.last_edit.is_some();
     }
 
     #[inline]

@@ -670,3 +670,119 @@ fn prev_edit_chains_two_consecutive_splices_and_clears_on_bump_or_reset() {
     assert_eq!(e.prev_edit(), None);
     assert_eq!(e.last_edit(), None);
 }
+
+#[test]
+fn edit_burst_combines_adjacent_splices_into_one_fingerprint_pair_and_last_edit() {
+    let base = "0123456789abcdefghijklmnopqrstuvwxyz".repeat(64);
+    let mut edit = TextEdit::new(base.clone());
+    edit.set_caret(2);
+    let rev0 = edit.content_revision();
+    let h0 = edit.text_fingerprint().1;
+    let _ = TextEdit::take_splice_fingerprint_pairs();
+
+    // 1. 12 adjacent inserts compute 1 fingerprint pair and match a single 12-byte splice range.
+    let token = edit.begin_edit_burst().expect("burst starts");
+    assert!(edit.begin_edit_burst().is_none(), "nested burst refused");
+    for (idx, ch) in "abcdefghijkl".chars().enumerate() {
+        edit.insert(&ch.to_string());
+        assert_eq!(edit.content_revision(), rev0 + idx as u64 + 1);
+        assert!(edit.last_edit().is_none(), "mid-burst last_edit stays None");
+        assert!(edit.cached_text_hash().is_none(), "mid-burst cached_text_hash stays None");
+        assert!(edit.certified_text_hash().is_none());
+    }
+    // A clone taken mid-burst does not interfere with the active burst.
+    let mut snap = edit.clone();
+    snap.insert("!");
+    assert!(snap.last_edit().is_some());
+    assert_eq!(TextEdit::take_splice_fingerprint_pairs(), 2); // 1 burst entry + 1 clone splice
+
+    edit.finish_edit_burst(token);
+    let h12 = edit.text_fingerprint().1;
+    assert_eq!(
+        edit.last_edit(),
+        Some(LastEdit {
+            prev_rev: rev0,
+            new_rev: rev0 + 12,
+            prev_hash: h0,
+            new_hash: h12,
+            at: 2,
+            removed: 0,
+            inserted: 12,
+        })
+    );
+    assert_eq!(edit.cached_text_hash(), Some(h12));
+    assert_eq!(TextEdit::take_splice_fingerprint_pairs(), 0);
+
+    // 2. Same-text / empty no-op burst hashes zero times and leaves revision and last_edit intact.
+    let rev_keep = edit.content_revision();
+    let le_keep = edit.last_edit();
+    let tok_noop = edit.begin_edit_burst().expect("noop burst");
+    edit.insert("");
+    edit.set_selection(2, 3);
+    edit.insert("a");
+    edit.finish_edit_burst(tok_noop);
+    assert_eq!(TextEdit::take_splice_fingerprint_pairs(), 0);
+    assert_eq!(edit.content_revision(), rev_keep);
+    assert_eq!(edit.last_edit(), le_keep);
+
+    // 3. Adjacent insert + delete + backspace compose cleanly, and cancel on insert+backspace.
+    let rev_c = edit.content_revision();
+    let h_c = edit.text_fingerprint().1;
+    edit.set_caret(2);
+    let tok_c = edit.begin_edit_burst().expect("compose burst");
+    edit.set_selection(2, 5);
+    edit.insert("XY"); // (2, 3, 2)
+    edit.insert("Z");  // (2, 3, 3)
+    edit.set_selection(4, 5);
+    edit.insert("");   // (2, 3, 2)
+    edit.finish_edit_burst(tok_c);
+    assert_eq!(TextEdit::take_splice_fingerprint_pairs(), 1);
+    assert_eq!(
+        edit.last_edit(),
+        Some(LastEdit {
+            prev_rev: rev_c,
+            new_rev: rev_c + 3,
+            prev_hash: h_c,
+            new_hash: edit.text_fingerprint().1,
+            at: 2,
+            removed: 3,
+            inserted: 2,
+        })
+    );
+
+    // 4. Non-adjacent edits inside a burst fall back to last_edit() == None with 1 pair.
+    let rev_na = edit.content_revision();
+    let tok_na = edit.begin_edit_burst().expect("non-adjacent burst");
+    edit.set_caret(0);
+    edit.insert("A");
+    edit.set_caret(25);
+    edit.insert("B");
+    edit.finish_edit_burst(tok_na);
+    assert_eq!(TextEdit::take_splice_fingerprint_pairs(), 1);
+    assert_eq!(edit.content_revision(), rev_na + 2);
+    assert!(edit.last_edit().is_none());
+
+    // 5. Early abort via cancel_edit_burst clears thread-local cleanly; next edit records normally.
+    let tok_ab = edit.begin_edit_burst().expect("abort burst");
+    edit.set_caret(0);
+    edit.insert("Q");
+    TextEdit::cancel_edit_burst(tok_ab);
+    assert!(edit.last_edit().is_none());
+    let _ = TextEdit::take_splice_fingerprint_pairs();
+    let rev_after = edit.content_revision();
+    edit.insert("W");
+    assert_eq!(TextEdit::take_splice_fingerprint_pairs(), 1);
+    assert_eq!(edit.last_edit().map(|l| (l.prev_rev, l.new_rev, l.at, l.inserted)), Some((rev_after, rev_after + 1, 1, 1)));
+
+    // 6. Out-of-band direct mutation to `edit.text` mid-burst aborts the burst safely.
+    let tok_oob = edit.begin_edit_burst().expect("oob burst");
+    edit.set_caret(0);
+    edit.insert("R");
+    edit.text.push('!');
+    edit.finish_edit_burst(tok_oob);
+    assert!(edit.last_edit().is_none());
+
+    // 7. Secure fields never arm a burst.
+    let mut sec = TextEdit::new("secret").secure();
+    assert!(sec.begin_edit_burst().is_none());
+}

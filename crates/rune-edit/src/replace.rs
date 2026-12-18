@@ -309,9 +309,10 @@ impl TextEdit {
     /// Replaces `a..b` with `s`, shifting display transforms and the history group, and puts the
     /// caret after the inserted text.
     fn splice_text(&mut self, (a, b): (usize, usize), s: &str) {
-        if &self.text[a..b] != s {
+        if &self.text[a..b] != s && !self.try_splice_in_burst(a, b, s) {
             let (prev_hash, new_hash) =
                 fx_hash_splice_pair(self.text.as_bytes(), a, b, s.as_bytes());
+            secure::note_splice_fingerprint_pair();
             if let Some(new_len) = (self.text.len() - (b - a)).checked_add(s.len()) {
                 self.reserve_for_text_len(new_len);
             }

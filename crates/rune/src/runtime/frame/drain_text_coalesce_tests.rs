@@ -467,3 +467,105 @@ fn tx_clean_check_rejects_cold_requests_and_allows_baseline_edit_state() {
     wall.wake_at_unix(1_700_000_000_000);
     assert!(!wall.is_clean_for_text_coalesce());
 }
+
+#[test]
+fn coalesced_12_key_and_ime_bursts_compute_one_fingerprint_pair_and_combined_last_edit() {
+    let initial = ("words here. ".repeat(5) + "abc\n").repeat(64);
+    let mut rt = plain_runtime(&initial, false);
+    rt.state.edit.set_caret(2);
+    let pending = rt.frame(1.0 / 120.0);
+    settle(&mut rt, pending);
+
+    // Reference: single 12-char insertion at byte 2.
+    let mut single = TextEdit::new(initial.clone());
+    single.set_caret(2);
+    single.insert("abababababab");
+    let single_le = single.last_edit().expect("single insert last_edit");
+
+    // 1. 12 queued Key::Text events -> 1 commit, 1 view build, 1 fingerprint pair, combined LastEdit.
+    let commits0 = rt.stats.commits;
+    rt.state.builds.set(0);
+    let rev0 = rt.state.edit.content_revision();
+    let h0 = rt.state.edit.text_fingerprint().1;
+    #[cfg(debug_assertions)]
+    let _ = TextEdit::take_splice_fingerprint_pairs();
+    for i in 0..12 {
+        rt.key(text_key(if i % 2 == 0 { "a" } else { "b" }));
+    }
+    let pending = rt.frame(1.0 / 120.0);
+    settle(&mut rt, pending);
+    assert_eq!(rt.stats.commits - commits0, 1);
+    assert_eq!(rt.state.builds.get(), 1);
+    assert_eq!(rt.state.edit.text, single.text);
+    assert_eq!(rt.state.edit.content_revision(), rev0 + 12);
+    let le = rt.state.edit.last_edit().expect("combined last_edit");
+    assert_eq!(
+        (le.prev_rev, le.new_rev, le.prev_hash, le.new_hash, le.at, le.removed, le.inserted),
+        (
+            rev0,
+            rev0 + 12,
+            h0,
+            rt.state.edit.text_fingerprint().1,
+            single_le.at,
+            single_le.removed,
+            single_le.inserted,
+        )
+    );
+    #[cfg(debug_assertions)]
+    assert_eq!(TextEdit::take_splice_fingerprint_pairs(), 1);
+
+    // 2. 12 queued Ime::Commit events at byte 14 -> 1 commit, 1 build, 1 pair, combined LastEdit.
+    let commits1 = rt.stats.commits;
+    rt.state.builds.set(0);
+    let rev1 = rt.state.edit.content_revision();
+    let h1 = rt.state.edit.text_fingerprint().1;
+    #[cfg(debug_assertions)]
+    let _ = TextEdit::take_splice_fingerprint_pairs();
+    for i in 0..12 {
+        rt.ime(Ime::Commit(if i % 2 == 0 { "x" } else { "y" }.into()));
+    }
+    let pending = rt.frame(1.0 / 120.0);
+    settle(&mut rt, pending);
+    assert_eq!(rt.stats.commits - commits1, 1);
+    assert_eq!(rt.state.builds.get(), 1);
+    assert_eq!(rt.state.edit.content_revision(), rev1 + 12);
+    let le_ime = rt.state.edit.last_edit().expect("combined ime last_edit");
+    assert_eq!(
+        (le_ime.prev_rev, le_ime.new_rev, le_ime.prev_hash, le_ime.new_hash, le_ime.at, le_ime.removed, le_ime.inserted),
+        (rev1, rev1 + 12, h1, rt.state.edit.text_fingerprint().1, 14, 0, 12)
+    );
+    #[cfg(debug_assertions)]
+    assert_eq!(TextEdit::take_splice_fingerprint_pairs(), 1);
+
+    // 3. Burst interrupted by Key::Left flushes cleanly before routing the non-text key, then
+    //    combines the trailing 4-key burst into its own single fingerprint pair.
+    let rev2 = rt.state.edit.content_revision();
+    #[cfg(debug_assertions)]
+    let _ = TextEdit::take_splice_fingerprint_pairs();
+    for _ in 0..4 {
+        rt.key(text_key("p"));
+    }
+    rt.key(KeyEvent { key: Key::Left, mods: Mods::default() });
+    for _ in 0..4 {
+        rt.key(text_key("q"));
+    }
+    let pending = rt.frame(1.0 / 120.0);
+    settle(&mut rt, pending);
+    assert_eq!(rt.state.edit.content_revision(), rev2 + 8);
+    let le_tail = rt.state.edit.last_edit().expect("trailing burst last_edit");
+    assert_eq!((le_tail.prev_rev, le_tail.new_rev, le_tail.removed, le_tail.inserted), (rev2 + 4, rev2 + 8, 0, 4));
+    #[cfg(debug_assertions)]
+    assert_eq!(TextEdit::take_splice_fingerprint_pairs(), 2);
+
+    // 4. Single unbatched keystroke still records a single-step LastEdit and 1 fingerprint pair.
+    let rev3 = rt.state.edit.content_revision();
+    #[cfg(debug_assertions)]
+    let _ = TextEdit::take_splice_fingerprint_pairs();
+    rt.key(text_key("z"));
+    let pending = rt.frame(1.0 / 120.0);
+    settle(&mut rt, pending);
+    let le_one = rt.state.edit.last_edit().expect("single key last_edit");
+    assert_eq!((le_one.prev_rev, le_one.new_rev, le_one.removed, le_one.inserted), (rev3, rev3 + 1, 0, 1));
+    #[cfg(debug_assertions)]
+    assert_eq!(TextEdit::take_splice_fingerprint_pairs(), 1);
+}

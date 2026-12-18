@@ -198,6 +198,7 @@ impl RuntimeCore {
             .begin_wheel_drain(pending_actions.iter().map(|q| &q.action));
         let mut cancel_seq = self.pointer.cancel_pointer_seq;
         let mut deferred_text_edit: Option<input::action::DeferredTextEdit> = None;
+        let mut active_burst: Option<input::action::ActiveTextBurst> = None;
         let _input_stage =
             crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Input);
         while let Some(queued) = pending_actions.pop_front() {
@@ -217,6 +218,7 @@ impl RuntimeCore {
                     mods: self.kbd.held_mods,
                     key_modifier_state: self.kbd.key_modifier_state,
                 });
+                if let Some(burst) = active_burst.take() { burst.finish(app); }
                 if let Some(flushed) = self.edit.paste_queue.buffer_or_overflow(queued) {
                     for item in flushed.into_iter().rev() {
                         pending_actions.push_front(item);
@@ -333,6 +335,7 @@ impl RuntimeCore {
                     && t.matches(self)
                     && t.allows(text_kind)
             });
+            if !defer_route_commit && let Some(burst) = active_burst.take() { burst.finish(app); }
             if !defer_route_commit
                 && (split
                     || (*ran || dirty || retained_routed || !tx.reveals_asked().is_empty())
@@ -508,6 +511,29 @@ impl RuntimeCore {
                     );
                 }
                 let had_non_deferred_ran = *ran && deferred_text_edit.is_none();
+                if active_burst.is_none()
+                    && !had_non_deferred_ran
+                    && deferred_text_edit.is_none()
+                    && !pending_actions.is_empty()
+                    && !self.commit.dirty
+                    && !self.scroll_tell_pending()
+                    && !self.commit.is_settling()
+                    && tx.reveals_asked().is_empty()
+                    && tx.cold().is_none_or(|c| c.select.is_none())
+                    && matches!(
+                        text_kind,
+                        input::action::TextActionKind::TextKey
+                            | input::action::TextActionKind::PhysicalTextKey
+                            | input::action::TextActionKind::ImeCommit
+                    )
+                {
+                    active_burst = self.try_begin_text_edit_burst(
+                        app,
+                        text_kind,
+                        self.kbd.key_modifier_state,
+                        &pending_actions,
+                    );
+                }
                 self.kbd.space_arm_suppressed = space_suppressed;
                 let res = self.run_action(app, action, press_activation, mods_snapshot, tx);
                 self.kbd.space_arm_suppressed = false;
@@ -541,11 +567,18 @@ impl RuntimeCore {
                     res,
                     tx,
                 );
+                if self.commit.panic.caught_in_frame() {
+                    active_burst = None;
+                } else if deferred_text_edit.is_none() && let Some(burst) = active_burst.take() {
+                    burst.finish(app);
+                }
             }
             if self.commit.panic.caught_in_frame() {
+                active_burst = None;
                 break;
             }
             if self.has_raw_touch_replay() {
+                if let Some(burst) = active_burst.take() { burst.finish(app); }
                 deferred_text_edit = None;
                 self.flush_raw_touch_replay(
                     app,
@@ -571,6 +604,7 @@ impl RuntimeCore {
                 }
             }
             if self.run_pick_reads(app, tx) {
+                if let Some(burst) = active_burst.take() { burst.finish(app); }
                 deferred_text_edit = None;
             }
             if self.commit.panic.caught_in_frame() {
@@ -580,6 +614,7 @@ impl RuntimeCore {
                 .cold()
                 .is_some_and(|c| c.cancel_pointer || c.handoff_drag_out.is_some())
             {
+                if let Some(burst) = active_burst.take() { burst.finish(app); }
                 deferred_text_edit = None;
             }
             *drag_cancelled |= self.flush_cancel_pointer(
@@ -603,6 +638,9 @@ impl RuntimeCore {
                     _ => true,
                 });
             }
+        }
+        if let Some(burst) = active_burst.take() {
+            if self.commit.panic.caught_in_frame() { drop(burst); } else { burst.finish(app); }
         }
     }
 

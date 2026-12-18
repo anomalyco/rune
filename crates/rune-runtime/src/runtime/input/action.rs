@@ -1,8 +1,11 @@
 //! The actions input and layout queue for the next frame's handlers, and how a frame runs them.
 use super::*;
+mod burst;
 #[doc(hidden)] pub mod dispatch;
 #[doc(hidden)] pub mod host_callbacks;
 #[doc(hidden)] pub mod queue;
+
+pub(crate) use burst::ActiveTextBurst;
 
 #[doc(hidden)] pub use queue::action_path;
 #[doc(hidden)] pub use queue::merge;
