@@ -409,6 +409,8 @@ pub struct InputSpec {
     #[doc(hidden)] pub drag_selection: bool,
     /// [`El::accepts_text_drop`]: built-in plain-text drag-and-drop insertion into this field.
     #[doc(hidden)] pub accepts_text_drop: bool,
+    /// [`El::coalesce_edits`]: caller guarantees plain edits keep binding and edit policy stable.
+    #[doc(hidden)] pub coalesce_edits: bool,
     /// [`El::multi_caret_click`]: modifier key mode for additive pointer multi-caret clicks/drags.
     #[doc(hidden)] pub multi_caret_click: MultiCaretClick,
     /// `El::read_only`: mirrors read-only state onto offscreen virtual inputs.
@@ -626,6 +628,7 @@ impl InputSpec {
             select_all_on_focus: false,
             drag_selection: true,
             accepts_text_drop: true,
+            coalesce_edits: false,
             multi_caret_click: MultiCaretClick::Off,
             read_only: false,
             selectable: false,
@@ -710,6 +713,7 @@ impl InputSpec {
         self.select_all_on_focus = false;
         self.drag_selection = true;
         self.accepts_text_drop = true;
+        self.coalesce_edits = false;
         self.multi_caret_click = MultiCaretClick::Off;
         self.read_only = false;
         self.selectable = false;

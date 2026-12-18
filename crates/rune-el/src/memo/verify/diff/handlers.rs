@@ -188,6 +188,7 @@ use super::{MemoDiff, diff, f32_eq, opt_box_eq, opt_f32_eq, snippet};
         || ia.select_all_on_focus != ib.select_all_on_focus
         || ia.drag_selection != ib.drag_selection
         || ia.accepts_text_drop != ib.accepts_text_drop
+        || ia.coalesce_edits != ib.coalesce_edits
         || ia.multi_caret_click != ib.multi_caret_click
         || ia.read_only != ib.read_only
         || ia.local_only != ib.local_only

@@ -285,6 +285,13 @@ macro_rules! common_field_setters {
             self.read_only = read_only;
             self
         }
+        /// Opt into coalescing consecutive same-frame plain text edits when this field's binding
+        /// and edit policy stay stable without callbacks ([`El::coalesce_edits`](rune::El::coalesce_edits)).
+        /// Off by default (`false`).
+        pub fn coalesce_edits(mut self, on: bool) -> Self {
+            self.edits.visual(move |e| e.coalesce_edits(on));
+            self
+        }
         crate::controls::state_setters!();
     };
 }

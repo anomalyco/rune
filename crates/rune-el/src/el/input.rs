@@ -263,6 +263,15 @@ impl El {
         /// with [`.drag_selection(false)`](El::drag_selection) to disable all built-in text
         /// drag-and-drop on a text field.
         [input(i)] accepts_text_drop(on: bool) => i.accepts_text_drop = on;
+        /// Declare that plain built-in text edits (without running any app callback) leave this
+        /// field mounted with the same [`El::on_edit`] binding, edit policy ([`El::read_only`],
+        /// [`El::disabled`], [`El::inert`], length budget), and key interceptors across queued
+        /// events in the same frame. When `true`, consecutive plain text keys and non-empty
+        /// `Ime::Commit` events coalesce their mid-queue pre-route rebuilds into a single frame
+        /// commit while keeping per-event ordering and `content_revision` increments. Off by
+        /// default (`false`) so views that derive `read_only`, `disabled`, or the binding
+        /// directly from `TextEdit::text` without a callback still rebuild between queued events.
+        [input(i)] coalesce_edits(on: bool) => i.coalesce_edits = on;
         /// Configure modifier+click additive multi-caret placement and dragging on this
         /// [`text_input`]. Accepts a [`MultiCaretClick`] mode or `bool` (`true` ->
         /// [`MultiCaretClick::Primary`], `false` -> [`MultiCaretClick::Off`]).
