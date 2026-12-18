@@ -47,6 +47,8 @@ pub(super) struct PendingApp {
     pub(super) size: (f32, f32),
     pub(super) window_key: String,
     pub(super) canvas_id: Option<String>,
+    pub(super) primary_registry_key: Option<String>,
+    pub(super) canvas: Option<web_sys::HtmlCanvasElement>,
     pub(super) embedded: bool,
     pub(super) document: bool,
     pub(super) fit_height: bool,
@@ -87,13 +89,17 @@ pub(super) struct PendingApp {
 
 
 impl PendingApp {
-    pub(super) fn from_erased(mut app: ErasedWebApp) -> Result<PendingApp, String> {
+    pub(super) fn from_erased(
+        mut app: ErasedWebApp,
+        primary_registry_key: Option<String>,
+    ) -> Result<PendingApp, String> {
         app.check()?;
         let ErasedWebApp {
             title,
             size,
             primary_window_key: window_key,
             canvas_id,
+            canvas,
             web_inline,
             document,
             web_automation,
@@ -136,12 +142,18 @@ impl PendingApp {
         for window in raw_windows {
             if window.has_canvas_id() {
                 let (cid, wkey, child_app, control) = window.into_web_island()?;
+                let reg_key = super::canvas::next_registry_key(&cid, child_app.canvas.is_some());
                 initial_windows.push(super::islands::pending_from_erased(
-                    cid, wkey, child_app, control, false,
+                    cid, reg_key, wkey, child_app, control, false,
                 )?);
             } else {
                 initial_in_canvas.push(window);
             }
+        }
+        let mut seen_keys: Vec<String> = primary_registry_key.iter().cloned().collect();
+        let mut seen_canvases: Vec<web_sys::HtmlCanvasElement> = canvas.iter().cloned().collect();
+        for extra in &mut initial_windows {
+            super::canvas::validate_pending_tree(extra, &mut seen_keys, &mut seen_canvases, false)?;
         }
         let automation = resolve_web_automation(web_automation);
         let embedded = web_inline && !document;
@@ -163,6 +175,8 @@ impl PendingApp {
             size,
             window_key,
             canvas_id,
+            primary_registry_key,
+            canvas,
             embedded,
             document,
             fit_height,

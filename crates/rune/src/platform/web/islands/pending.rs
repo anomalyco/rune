@@ -16,7 +16,9 @@ use super::super::page;
 /// Deferred island waiting to bind its `<canvas id="…">` onto the running browser event loop.
 pub(crate) struct PendingIsland {
     pub(super) id: u64,
-    pub(super) canvas_id: String,
+    pub(in crate::platform::web) canvas_id: String,
+    pub(in crate::platform::web) registry_key: String,
+    pub(in crate::platform::web) canvas: Option<web_sys::HtmlCanvasElement>,
     pub(super) window_key: String,
     pub(super) title: Cow<'static, str>,
     pub(super) size: (f32, f32),
@@ -48,9 +50,9 @@ pub(crate) struct PendingIsland {
     pub(super) shared: Arc<SharedCore>,
     pub(super) independent_shared: bool,
     pub(super) independent_quit_unmounts: bool,
-    pub(super) control: Arc<IslandControl>,
+    pub(in crate::platform::web) control: Arc<IslandControl>,
     pub(super) compositor_features: rune_gpu::Features,
-    pub(super) extra_windows: Vec<PendingIsland>,
+    pub(in crate::platform::web) extra_windows: Vec<PendingIsland>,
     #[cfg(debug_assertions)]
     pub(super) dev_state_key: Option<String>,
     start: StartFn,
@@ -59,10 +61,15 @@ pub(crate) struct PendingIsland {
 
 impl PendingIsland {
     pub(in crate::platform::web) fn from_queued(q: QueuedWebIsland) -> Self {
+        let registry_key = super::super::canvas::next_registry_key(&q.canvas_id, q.canvas.is_some());
+        let window_key =
+            if q.canvas_id.trim().is_empty() { registry_key.clone() } else { q.canvas_id.clone() };
         Self {
             id: q.id,
-            window_key: q.canvas_id.clone(),
+            window_key,
             canvas_id: q.canvas_id,
+            registry_key,
+            canvas: q.canvas,
             title: Cow::Borrowed(""),
             size: q.size,
             fit_height: q.fit_height,
@@ -120,8 +127,10 @@ pub(crate) fn pending_from_app<S: 'static>(
     control: Arc<IslandControl>,
     independent_quit_unmounts: bool,
 ) -> Result<PendingIsland, String> {
+    let registry_key = super::super::canvas::next_registry_key(&canvas_id, app.canvas.is_some());
     pending_from_erased(
         canvas_id,
+        registry_key,
         window_key,
         ErasedWebApp::from_app(app),
         control,
@@ -132,12 +141,13 @@ pub(crate) fn pending_from_app<S: 'static>(
 /// Converts a type-erased independent `ErasedWebApp` into a `PendingIsland` bound to `canvas_id`.
 pub(crate) fn pending_from_erased(
     canvas_id: String,
+    registry_key: String,
     window_key: String,
     mut app: ErasedWebApp,
     control: Arc<IslandControl>,
     independent_quit_unmounts: bool,
 ) -> Result<PendingIsland, String> {
-    if let Err(err) = IslandRegistry::validate_canvas_id(&canvas_id) {
+    if let Err(err) = IslandRegistry::validate_canvas_id(&registry_key) {
         control.fail(err.clone());
         return Err(err);
     }
@@ -154,6 +164,7 @@ pub(crate) fn pending_from_erased(
     let ErasedWebApp {
         title,
         size,
+        canvas,
         web_automation,
         fit_height,
         transparent,
@@ -189,12 +200,13 @@ pub(crate) fn pending_from_erased(
     let mut extra_windows = Vec::with_capacity(raw_windows.len());
     for window in raw_windows {
         let (cid, wkey, child_app, child_ctrl) = window.into_web_island()?;
-        extra_windows.push(pending_from_erased(cid, wkey, child_app, child_ctrl, false)?);
+        let child_key = super::super::canvas::next_registry_key(&cid, child_app.canvas.is_some());
+        extra_windows.push(pending_from_erased(cid, child_key, wkey, child_app, child_ctrl, false)?);
     }
     let automation = super::super::app::resolve_web_automation(web_automation);
     #[cfg(debug_assertions)]
     let dev_state_key =
-        has_dev_state.then(|| super::super::dev_state::storage_key(&title, Some(&canvas_id)));
+        has_dev_state.then(|| super::super::dev_state::storage_key(&title, Some(&registry_key)));
     #[cfg(debug_assertions)]
     let restore_key = dev_state_key.clone();
     let start = wrap_start_with_startup_drain(launcher.into_start(
@@ -208,6 +220,8 @@ pub(crate) fn pending_from_erased(
     Ok(PendingIsland {
         id: control.id(),
         canvas_id,
+        registry_key,
+        canvas,
         window_key,
         title,
         size,
@@ -246,36 +260,71 @@ pub(crate) fn pending_from_erased(
     })
 }
 
-/// Mounts an independent Rune island into `<canvas id="canvas_id">` on the current web page.
+/// Mounts an independent Rune island into `<canvas id="canvas_id">` on the current web page
+/// (checking open shadow roots when absent from the light DOM).
 ///
-/// Shares the page's single winit event loop (and WebGPU device when active) with any already
-/// running Rune app or sibling islands. Returns an [`crate::AppHandle<S>`] for driving updates
-/// and an [`IslandHandle`] whose [`IslandHandle::unmount`] tears down only this island without
-/// affecting sibling islands.
+/// Validates the target `<canvas>` synchronously before queueing or starting the event loop,
+/// returning an `Err` when `canvas_id` is empty, missing, not a `<canvas>`, disconnected, or
+/// already mounted/queued. Shares the page's single event loop (and WebGPU device when active)
+/// with any already running Rune app or sibling islands.
 pub fn mount_island<S: 'static>(
     canvas_id: impl Into<String>,
+    mut app: App<S>,
+) -> Result<(crate::AppHandle<S>, IslandHandle), String> {
+    let canvas_id = canvas_id.into();
+    IslandRegistry::validate_canvas_id(&canvas_id)?;
+    let canvas = super::super::canvas::resolve_by_id(&canvas_id)?;
+    let registry_key = canvas_id.clone();
+    app.canvas_id = Some(canvas_id.clone());
+    app.canvas = None;
+    mount_resolved(canvas_id, registry_key, canvas, app)
+}
+
+/// Mounts an independent Rune island directly into `canvas` on the current web page.
+///
+/// Use this for anonymous canvases or canvases inside closed shadow roots where ID lookup cannot
+/// reach them. Validates `canvas` synchronously before queueing or starting the event loop,
+/// returning an `Err` when `canvas` is disconnected or already mounted/queued.
+pub fn mount_canvas<S: 'static>(
+    canvas: web_sys::HtmlCanvasElement,
+    mut app: App<S>,
+) -> Result<(crate::AppHandle<S>, IslandHandle), String> {
+    super::super::canvas::validate_direct(&canvas)?;
+    let canvas_id = canvas.id();
+    let registry_key = super::super::canvas::next_registry_key(&canvas_id, true);
+    app.canvas_id = None;
+    app.canvas = None;
+    mount_resolved(canvas_id, registry_key, canvas, app)
+}
+
+fn mount_resolved<S: 'static>(
+    canvas_id: String,
+    registry_key: String,
+    canvas: web_sys::HtmlCanvasElement,
     mut app: App<S>,
 ) -> Result<(crate::AppHandle<S>, IslandHandle), String> {
     super::super::panic_hook::install();
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     crate::time::install_browser_clock();
     super::super::segmenter::install();
-    let canvas_id = canvas_id.into();
-    IslandRegistry::validate_canvas_id(&canvas_id)?;
     let app_handle = app.handle();
     let island_handle = IslandHandle::new(canvas_id.clone());
-    app_handle.shared.bind_web_island(&island_handle);
-    app.canvas_id = Some(canvas_id.clone());
     app.full_viewport = false;
     app.web_document = false;
-    let window_key = app.window_key.clone().unwrap_or_else(|| canvas_id.clone());
-    let pending = pending_from_app(
+    let window_key = app.window_key.clone().unwrap_or_else(|| {
+        if canvas_id.trim().is_empty() { registry_key.clone() } else { canvas_id.clone() }
+    });
+    let mut pending = pending_from_erased(
         canvas_id,
+        registry_key,
         window_key,
-        app,
+        ErasedWebApp::from_app(app),
         island_handle.inner.clone(),
         true,
     )?;
+    pending.canvas = Some(canvas);
+    super::super::canvas::validate_pending_tree(&mut pending, &mut Vec::new(), &mut Vec::new(), true)?;
+    app_handle.shared.bind_web_island(&island_handle);
     match page::try_attach_island(pending) {
         Ok(res) => {
             res?;

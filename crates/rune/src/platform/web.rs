@@ -11,6 +11,7 @@ use app::{PendingApp, WebApp};
 use gpu::Draw;
 
 mod app;
+mod canvas;
 mod cpu_canvas;
 #[cfg(debug_assertions)]
 mod dev_state;
@@ -54,7 +55,7 @@ pub(crate) use memory::{sample_island_memory, sample_primary_memory};
 pub(crate) use windows::notify_opened;
 pub use crate::IslandHandle;
 pub use crate::prefs::{StorageEstimate, storage_estimate, storage_persist, storage_persisted};
-pub use islands::mount_island;
+pub use islands::{mount_canvas, mount_island};
 #[cfg(all(target_os = "unknown", feature = "web-video"))]
 pub use native_surfaces::{WebSurfaceHandle, register_surface};
 pub use static_snapshot::{clear_static_html, load_static_html, store_static_html};
@@ -257,24 +258,14 @@ fn run_erased(app: crate::platform::target_hooks::ErasedWebApp) -> Result<(), St
     ensure_target_host_hooks();
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     crate::time::install_browser_clock();
-    if app.web_inline && !app.document && page::can_attach_inline(app.canvas_id.as_deref(), true, false)? {
-        let canvas_id = app.canvas_id.clone().expect("inline canvas_id");
-        let window_key = app.explicit_window_key.clone().unwrap_or_else(|| canvas_id.clone());
-        let control = crate::app::IslandControl::new(canvas_id.clone());
-        let pending = islands::pending_from_erased(canvas_id, window_key, app, control, true)?;
-        if let Ok(res) = page::try_attach_island(pending) {
-            return res;
-        }
-        return Err("failed to attach inline island to active web event loop".into());
+    match canvas::prepare_or_attach_inline(app)? {
+        None => Ok(()),
+        Some((app, primary_key)) => run_pending(PendingApp::from_erased(app, primary_key)?),
     }
-    run_pending(PendingApp::from_erased(app)?)
 }
 
 fn report_island_error(canvas_id: &str, msg: &str) {
-    let target_canvas = web_sys::window()
-        .and_then(|w| w.document())
-        .and_then(|d| d.get_element_by_id(canvas_id))
-        .and_then(|el| el.dyn_into::<web_sys::HtmlCanvasElement>().ok());
+    let target_canvas = canvas::find_canvas_best_effort(canvas_id);
     error(msg, target_canvas.as_ref(), true, false);
 }
 
@@ -292,7 +283,7 @@ pub(super) fn spawn_island_host(first: islands::PendingIsland) -> Result<(), Str
     let proxy = event_loop.create_proxy();
     let shared = Arc::new(SharedCore::default());
     let app_woken = crate::window::WakeGate::new();
-    let islands = islands::IslandManager::new(None, false, true);
+    let islands = islands::IslandManager::new(None, None, false, true);
     islands.enqueue(first)?;
     islands.install_page_host(&proxy);
     page::set_url_wake(proxy.clone());
@@ -332,7 +323,7 @@ fn spawn(mut app: PendingApp) -> Result<(), String> {
     let app_woken = crate::window::WakeGate::new();
     let wake = proxy.clone();
     shared.connect(app_woken.waker(move || wake.send_event(Wake::App).is_ok()));
-    let islands = islands::IslandManager::new(app.canvas_id.clone(), true, app.embedded);
+    let islands = islands::IslandManager::new(app.primary_registry_key.clone(), app.canvas.clone(), true, app.embedded);
     for extra in std::mem::take(&mut app.initial_windows) {
         islands.enqueue(extra)?;
     }
@@ -645,7 +636,7 @@ impl Browser {
             canvas.remove();
         }
         std::mem::take(&mut self.borrowed).give_back();
-        self.islands.registry.borrow_mut().retire_primary();
+        self.islands.retire_primary();
         if self.islands.should_exit_loop() {
             self.end(event_loop);
         }

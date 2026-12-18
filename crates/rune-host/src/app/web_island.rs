@@ -291,9 +291,63 @@ impl IslandHandle {
 /// Mutating `S` from any shared-state island (or through [`crate::AppHandle::update`])
 /// automatically marks every sibling island sharing `S` dirty and schedules its redraw.
 /// Ignored on native targets.
+#[cfg(target_arch = "wasm32")]
+mod canvas_slot {
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_CANVAS_SLOT: AtomicU64 = AtomicU64::new(1);
+
+    thread_local! {
+        static CANVAS_SLOTS: RefCell<Vec<(u64, web_sys::HtmlCanvasElement)>> =
+            const { RefCell::new(Vec::new()) };
+    }
+
+    /// Thread-safe handle storing a browser-thread `web_sys::HtmlCanvasElement` in thread-local
+    /// storage without `unsafe`, keeping [`super::WebIsland`] and [`crate::AppHandle`] `Send + Sync`.
+    #[derive(Debug)]
+    #[doc(hidden)] pub struct WebCanvasSlot(u64);
+
+    impl WebCanvasSlot {
+        pub(super) fn new(canvas: web_sys::HtmlCanvasElement) -> Self {
+            let id = NEXT_CANVAS_SLOT.fetch_add(1, Ordering::Relaxed);
+            CANVAS_SLOTS.with_borrow_mut(|slots| slots.push((id, canvas)));
+            Self(id)
+        }
+
+        #[doc(hidden)] pub fn take(self) -> Option<web_sys::HtmlCanvasElement> {
+            let id = self.0;
+            std::mem::forget(self);
+            remove(id)
+        }
+    }
+
+    fn remove(id: u64) -> Option<web_sys::HtmlCanvasElement> {
+        CANVAS_SLOTS
+            .try_with(|cell| {
+                let mut slots = cell.try_borrow_mut().ok()?;
+                let pos = slots.iter().position(|(k, _)| *k == id)?;
+                Some(slots.swap_remove(pos).1)
+            })
+            .ok()
+            .flatten()
+    }
+
+    impl Drop for WebCanvasSlot {
+        fn drop(&mut self) {
+            drop(remove(self.0));
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[doc(hidden)] pub use canvas_slot::WebCanvasSlot;
+
 #[cfg_attr(not(any(target_arch = "wasm32", test, feature = "test-hooks")), allow(dead_code))]
 pub struct WebIsland<S: 'static> {
     #[doc(hidden)] pub canvas_id: String,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)] pub canvas: Option<WebCanvasSlot>,
     #[doc(hidden)] pub view: fn(&S, &mut Cx<S>) -> El,
     #[doc(hidden)] pub size: (f32, f32),
     #[doc(hidden)] pub fit_content_height: bool,
@@ -320,6 +374,8 @@ impl<S: 'static> WebIsland<S> {
         super::ensure_host_hooks();
         Self {
             canvas_id: canvas_id.into(),
+            #[cfg(target_arch = "wasm32")]
+            canvas: None,
             view,
             size: (640.0, 480.0),
             fit_content_height: false,
@@ -338,6 +394,19 @@ impl<S: 'static> WebIsland<S> {
             on_frame_observation: None,
             redraw_key: None,
         }
+    }
+
+    /// Creates an inline web island that renders `view` directly into `canvas` while sharing state
+    /// `S` with its owning [`crate::App<S>`]. Use this for anonymous canvases or canvases inside
+    /// closed shadow roots where ID lookup cannot reach them.
+    #[cfg(target_arch = "wasm32")]
+    pub fn from_canvas(
+        canvas: web_sys::HtmlCanvasElement,
+        view: fn(&S, &mut Cx<S>) -> El,
+    ) -> Self {
+        let mut island = Self::new(canvas.id(), view);
+        island.canvas = Some(WebCanvasSlot::new(canvas));
+        island
     }
 
     /// The HTML `id` of the `<canvas>` element this island targets.

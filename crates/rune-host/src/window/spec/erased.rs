@@ -356,11 +356,12 @@ impl<S: 'static> ErasedWindow for Erased<S> {
         crate::platform::target_hooks::ErasedAndroidPage::from_spec(spec, handle, secondary, subscribe)
     }
     #[cfg(target_arch = "wasm32")]
-    fn has_canvas_id(&self) -> bool { self.spec.app.canvas_id.is_some() }
+    fn has_canvas_id(&self) -> bool { self.spec.app.canvas_id.is_some() || self.spec.app.canvas.is_some() }
     #[cfg(target_arch = "wasm32")]
     fn into_web_island(self: Box<Self>) -> Result<crate::platform::target_hooks::ErasedWebIsland, String> {
         let Erased { mut spec, .. } = *self;
-        let (canvas_id, control) = prepare_web_island_control(spec.app.canvas_id.as_deref())?;
+        let id = spec.app.canvas_id.clone().or_else(|| spec.app.canvas.as_ref().map(|c| c.id()));
+        let (canvas_id, control) = prepare_web_island_control(id.as_deref())?;
         spec.app.window_options = spec.options;
         Ok((canvas_id, spec.key, crate::platform::target_hooks::ErasedWebApp::from_app(spec.app), control))
     }

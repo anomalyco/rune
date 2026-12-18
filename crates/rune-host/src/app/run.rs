@@ -414,7 +414,11 @@ impl<S: 'static> App<S> {
     /// `fit_content_height`) rather than covering the viewport.
     #[cfg_attr(not(any(test, feature = "test-hooks", target_arch = "wasm32")), allow(dead_code))]
     #[doc(hidden)] pub fn web_inline(&self) -> bool {
-        self.canvas_id.is_some() && (self.fit_content_height || !self.full_viewport)
+        #[cfg(target_arch = "wasm32")]
+        let has_canvas = self.canvas_id.is_some() || self.canvas.is_some();
+        #[cfg(not(target_arch = "wasm32"))]
+        let has_canvas = self.canvas_id.is_some();
+        has_canvas && (self.fit_content_height || !self.full_viewport)
     }
 
     /// The state is boxed as soon as `init` returns it, and passed on as a pointer

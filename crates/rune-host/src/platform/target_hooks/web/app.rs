@@ -44,6 +44,7 @@ use super::runtime_start::drain_runtime_updates_checked;
 #[doc(hidden)] pub struct QueuedWebIsland {
     #[doc(hidden)] pub id: u64,
     #[doc(hidden)] pub canvas_id: String,
+    #[doc(hidden)] pub canvas: Option<web_sys::HtmlCanvasElement>,
     #[doc(hidden)] pub size: (f32, f32),
     #[doc(hidden)] pub fit_height: bool,
     #[doc(hidden)] pub transparent: bool,
@@ -205,6 +206,7 @@ impl WebAppLauncher {
     #[doc(hidden)] pub primary_window_key: String,
     #[doc(hidden)] pub explicit_window_key: Option<String>,
     #[doc(hidden)] pub canvas_id: Option<String>,
+    #[doc(hidden)] pub canvas: Option<web_sys::HtmlCanvasElement>,
     #[doc(hidden)] pub web_inline: bool,
     #[doc(hidden)] pub document: bool,
     #[doc(hidden)] pub web_automation: bool,
@@ -252,6 +254,7 @@ impl ErasedWebApp {
         let primary_window_key = app.primary_window_key().to_owned();
         let explicit_window_key = app.window_key.clone();
         let canvas_id = app.canvas_id.take();
+        let canvas = app.canvas.take();
         let prewarm_effects = rune_render::effect_warm::resolve_web_prewarm_effects(
             app.prewarm_effects,
             app.prewarm_effects_explicit,
@@ -296,6 +299,7 @@ impl ErasedWebApp {
             primary_window_key,
             explicit_window_key,
             canvas_id,
+            canvas,
             web_inline,
             document,
             web_automation,
@@ -495,6 +499,7 @@ fn queued_from_shared<S: 'static>(
     let (state, defaults) = parent.sibling_blueprint();
     let shared_typed = parent.shared_handle();
     let canvas_id = island.canvas_id.clone();
+    let canvas = island.canvas.take().and_then(|slot| slot.take());
     let size = island.size;
     let fit_height = island.fit_content_height;
     let transparent = island.transparent;
@@ -546,6 +551,7 @@ fn queued_from_shared<S: 'static>(
     QueuedWebIsland {
         id: handle.inner.id(),
         canvas_id,
+        canvas,
         size,
         fit_height,
         transparent,

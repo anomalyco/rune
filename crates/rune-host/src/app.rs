@@ -279,6 +279,8 @@ pub struct App<S: 'static> {
     #[doc(hidden)] pub window_options: crate::WindowOptions,
     #[doc(hidden)] pub window_key: Option<String>,
     #[doc(hidden)] pub canvas_id: Option<String>,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)] pub canvas: Option<web_sys::HtmlCanvasElement>,
     #[doc(hidden)] pub full_viewport: bool,
     #[doc(hidden)] pub fit_content_height: bool,
     #[doc(hidden)] pub resize_anchor: crate::ResizeAnchor,
@@ -439,6 +441,8 @@ impl<S: 'static> App<S> {
             window_options: crate::WindowOptions::default(),
             window_key: None,
             canvas_id: None,
+            #[cfg(target_arch = "wasm32")]
+            canvas: None,
             full_viewport: false,
             fit_content_height: false,
             resize_anchor: crate::ResizeAnchor::TopLeft,

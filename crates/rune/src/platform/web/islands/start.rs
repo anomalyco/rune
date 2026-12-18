@@ -3,7 +3,6 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use wasm_bindgen::JsCast;
 use rune_window::event_loop::{ActiveEventLoop, EventLoopProxy};
 use rune_window::platform::web::{WindowAttributesExtWebSys, WindowExtWebSys};
 use rune_window::window::Window;
@@ -31,30 +30,36 @@ impl IslandManager {
                 continue;
             }
             let extra = std::mem::take(&mut pending.extra_windows);
-            if let Err(err) = self.registry.borrow_mut().register(pending.id, &pending.canvas_id) {
-                error(&err, None, true, false);
+            let canvas = match pending.canvas.take() {
+                Some(c) => match super::super::canvas::validate_direct(&c) {
+                    Ok(()) => c,
+                    Err(msg) => {
+                        error(&msg, Some(&c), true, false);
+                        pending.control.fail(msg);
+                        continue;
+                    }
+                },
+                None => match super::super::canvas::resolve_by_id(&pending.canvas_id) {
+                    Ok(c) => c,
+                    Err(msg) => {
+                        error(&msg, None, true, false);
+                        pending.control.fail(msg);
+                        continue;
+                    }
+                },
+            };
+            if self.has_active_canvas(&pending.registry_key, &canvas) {
+                let msg = super::super::canvas::already_mounted(&pending.canvas_id);
+                error(&msg, Some(&canvas), true, false);
+                pending.control.fail(msg);
+                continue;
+            }
+            if let Err(err) = self.registry.borrow_mut().register(pending.id, &pending.registry_key) {
+                error(&err, Some(&canvas), true, false);
                 pending.control.fail(err);
                 continue;
             }
-            let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
-                self.registry.borrow_mut().unregister(pending.id);
-                pending.control.fail("document is unavailable");
-                continue;
-            };
-            let Some(el) = doc.get_element_by_id(&pending.canvas_id) else {
-                let msg = format!("canvas #{} not found in document", pending.canvas_id);
-                error(&msg, None, true, false);
-                self.registry.borrow_mut().unregister(pending.id);
-                pending.control.fail(msg);
-                continue;
-            };
-            let Ok(canvas) = el.dyn_into::<web_sys::HtmlCanvasElement>() else {
-                let msg = format!("element #{} is not a <canvas>", pending.canvas_id);
-                error(&msg, None, true, false);
-                self.registry.borrow_mut().unregister(pending.id);
-                pending.control.fail(msg);
-                continue;
-            };
+            self.active_canvases.borrow_mut().push((pending.id, canvas.clone()));
             let mut borrowed = page::Borrowed::default();
             borrowed.canvas(&canvas);
             let attrs = Window::default_attributes()
@@ -69,6 +74,7 @@ impl IslandManager {
                     let msg = e.to_string();
                     error(&msg, Some(&canvas), true, false);
                     borrowed.give_back();
+                    self.active_canvases.borrow_mut().retain(|(sid, _)| *sid != pending.id);
                     self.registry.borrow_mut().unregister(pending.id);
                     pending.control.fail(msg);
                     continue;

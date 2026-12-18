@@ -98,7 +98,7 @@ pub(super) fn error_with_options(
         label.set_text_content(Some(message));
         if embedded
             && let Some(canvas) = target
-            && let Some(parent) = canvas.parent_element()
+            && let Some(parent) = canvas.parent_node()
         {
             label
                 .set_attribute(

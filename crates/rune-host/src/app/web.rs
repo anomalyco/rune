@@ -214,12 +214,28 @@ impl<S: 'static> App<S> {
         self
     }
 
-    /// Mount onto an existing `<canvas id="…">` in the web document instead of appending a
-    /// full-viewport canvas and locking `document.body`. The canvas sits inline in the page at
-    /// its parent's width: pair with [`Self::fit_content_height`] to embed a Rune view in a
-    /// scrollable page, or add [`Self::full_viewport`] to cover the screen. Ignored on native.
+    /// Mount onto an existing `<canvas id="…">` in the web document (or an open shadow root)
+    /// instead of appending a full-viewport canvas and locking `document.body`. Clears any earlier
+    /// [`Self::canvas`] on `wasm32`. The canvas sits inline in the page at its parent's width: pair
+    /// with [`Self::fit_content_height`] to embed a Rune view in a scrollable page, or add
+    /// [`Self::full_viewport`] to cover the screen. Ignored on native.
     pub fn canvas_id(mut self, id: impl Into<String>) -> Self {
         self.canvas_id = Some(id.into());
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.canvas = None;
+        }
+        self
+    }
+
+    /// Mount directly onto an existing `web_sys::HtmlCanvasElement` instead of looking up an `id`
+    /// in the document. Supports anonymous canvases and canvases inside open or closed shadow
+    /// roots. Clears any earlier [`Self::canvas_id`]. The canvas sits inline in the page unless
+    /// paired with [`Self::full_viewport`] or [`Self::web_document`].
+    #[cfg(target_arch = "wasm32")]
+    pub fn canvas(mut self, canvas: web_sys::HtmlCanvasElement) -> Self {
+        self.canvas_id = None;
+        self.canvas = Some(canvas);
         self
     }
 

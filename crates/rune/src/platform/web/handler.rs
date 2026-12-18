@@ -2,7 +2,6 @@
 
 use crate::platform::web::app::WebAppExt as _;
 use std::{sync::{Arc, atomic::Ordering}, time::Duration};
-use wasm_bindgen::JsCast;
 use rune_window::{
     application::ApplicationHandler,
     event::WindowEvent,
@@ -118,23 +117,24 @@ impl ApplicationHandler<Wake> for Browser {
         self.click_through_empty = web_math::click_through::resolve_click_through_empty(app.click_through_empty, self.document);
         self.preserve_host_focus = web_math::focus_policy::resolve_preserve_host_focus(app.preserve_host_focus, self.document);
         self.gpu_loss_policy = app.gpu_loss_policy;
-        let existing = match &app.canvas_id {
-            Some(id) => {
-                let Some(el) = web_sys::window().and_then(|w| w.document()).and_then(|d| d.get_element_by_id(id)) else {
-                    error(&format!("canvas #{id} not found in document"), None, true, self.document);
+        let existing = match (&app.canvas, &app.canvas_id) {
+            (Some(canvas), _) => match super::canvas::validate_direct(canvas) {
+                Ok(()) => Some(canvas.clone()),
+                Err(msg) => {
+                    error(&msg, Some(canvas), self.embedded, self.document);
                     self.end(event_loop);
                     return;
-                };
-                match el.dyn_into::<web_sys::HtmlCanvasElement>() {
-                    Ok(canvas) => Some(canvas),
-                    Err(_) => {
-                        error(&format!("element #{id} is not a <canvas>"), None, true, self.document);
-                        self.end(event_loop);
-                        return;
-                    }
                 }
-            }
-            None => None,
+            },
+            (None, Some(id)) => match super::canvas::resolve_by_id(id) {
+                Ok(canvas) => Some(canvas),
+                Err(msg) => {
+                    error(&msg, None, self.embedded, self.document);
+                    self.end(event_loop);
+                    return;
+                }
+            },
+            (None, None) => None,
         };
         self.owns_canvas = existing.is_none();
         if let Some(canvas) = &existing { self.borrowed.canvas(canvas); }
