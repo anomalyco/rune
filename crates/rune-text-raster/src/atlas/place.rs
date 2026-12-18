@@ -423,6 +423,100 @@ pub use rune_text_types::raster::WINDFOIL_KEY;
 /// subpixel masks stay cached separately in the atlas, glyph run cache, and on-disk mask cache.
 pub const SUBPIXEL_BGR_KEY: u8 = 0x20;
 
+/// Per-run invariants for [`place`], hoisted out of tight glyph-emission loops while keeping
+/// 0-ULP bit-exact parity with [`place`].
+#[derive(Clone, Copy, Debug)]
+pub struct RunPlacePlan {
+    baseline: f32,
+    steps: f32,
+    phase_scale: f32,
+    glide_x: f32,
+    glide_y: f32,
+    fy0: f32,
+    subpy0: u8,
+    skia: bool,
+}
+
+#[inline]
+fn place_y(y: f32, glide_y: f32) -> (f32, u8) {
+    let n = GLIDE_PHASES as f32;
+    // Canonicalize `-0.0` to `+0.0` so negative sub-half pens (`-0.25`) under `-0.05` vs `0.0`
+    // glides emit bit-identical `+0.0` coordinates across fresh and cached paths.
+    let y = (y.round() * n + glide_y) + 0.0;
+    let fy = (y / n).floor();
+    let subpy = ((y - fy * n) as u8).min(GlyphKey::MAX_SUBPY);
+    (fy, subpy)
+}
+
+impl RunPlacePlan {
+    /// Precomputes the quantisation, glide, and baseline (`g.y == 0.0`) placement terms shared by
+    /// every glyph in a run at device-pixel `baseline`, `ppem`, `glide`, and pen-rounding mode.
+    #[inline]
+    pub fn new(baseline: f32, ppem: f32, glide: [f32; 2], skia: bool) -> Self {
+        let n = GLIDE_PHASES as f32;
+        let (steps, phase_scale) = if skia {
+            (0.0, 0.0)
+        } else {
+            let steps = coretext_match::quantisation_steps(ppem);
+            (steps, coretext_match::PHASES / steps)
+        };
+        let glide_x = (glide[0] * n).round() * (coretext_match::PHASES / n);
+        let glide_y = (glide[1] * n).round();
+        let (fy0, subpy0) = place_y(baseline, glide_y);
+        Self {
+            baseline,
+            steps,
+            phase_scale,
+            glide_x,
+            glide_y,
+            fy0,
+            subpy0,
+            skia,
+        }
+    }
+
+    /// Places a glyph at device-pixel pen `at`, reusing the precomputed baseline `(fy0, subpy0)`
+    /// when `at[1] == baseline`, with 0-ULP bit-exact parity against [`place`].
+    #[inline]
+    pub fn place(self, at: [f32; 2]) -> ([f32; 2], [u8; 2]) {
+        let (fy, subpy) = if at[1] == self.baseline {
+            (self.fy0, self.subpy0)
+        } else {
+            place_y(at[1], self.glide_y)
+        };
+        self.place_with_y(at[0], fy, subpy)
+    }
+
+    /// Places a glyph sitting directly on this plan's `baseline` (`g.y == 0.0`), skipping the
+    /// per-glyph vertical round and floor.
+    #[inline]
+    pub fn place_baseline(self, x: f32) -> ([f32; 2], [u8; 2]) {
+        self.place_with_y(x, self.fy0, self.subpy0)
+    }
+
+    #[inline]
+    fn place_with_y(self, x: f32, fy: f32, subpy: u8) -> ([f32; 2], [u8; 2]) {
+        let (rx, r_subpx) = if self.skia {
+            windows::glyph_x(x)
+        } else {
+            // Keep `/ self.steps` instead of `* (1.0 / self.steps)`: `1.0 / 3.0` and `1.0 / 5.0`
+            // are inexact in IEEE-754 f32 and can diverge from `coretext_match::glyph_x`.
+            let qx = ((x * 256.0).round() / 256.0 * self.steps).floor() / self.steps;
+            let fx = qx.floor();
+            let phase = ((qx - fx) * self.steps).round();
+            if phase >= self.steps {
+                (fx + 1.0, 0)
+            } else {
+                (fx, (phase * self.phase_scale) as u8)
+            }
+        };
+        let gx = rx * coretext_match::PHASES + r_subpx as f32 + self.glide_x;
+        let fx = (gx / coretext_match::PHASES).floor();
+        let subpx = ((gx - fx * coretext_match::PHASES) as u8).min(GlyphKey::MAX_SUBPX);
+        ([fx, fy], [subpx, subpy])
+    }
+}
+
 /// Where a glyph with its resting pen at `at` draws at `ppem` device px, gliding by `glide`: its
 /// quad's whole-pixel pen and its x phase (sixtieths, [`coretext_match::PHASES`]) and y phase
 /// ([`GLIDE_PHASES`] a pixel). Pens sit on CoreGraphics' subpixel steps, or on Skia's quarters
@@ -502,4 +596,185 @@ pub struct Face {
     /// Drawn in synthetic bold ([`synthetic_bold`]).
     pub bold: bool,
     pub baseline: f32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[inline]
+    fn assert_same_bits(
+        actual: ([f32; 2], [u8; 2]),
+        expected: ([f32; 2], [u8; 2]),
+        label: &str,
+        skia: bool,
+        ppem: f32,
+        glide: [f32; 2],
+        at: [f32; 2],
+    ) {
+        if actual.0[0].to_bits() != expected.0[0].to_bits()
+            || actual.0[1].to_bits() != expected.0[1].to_bits()
+            || actual.1 != expected.1
+        {
+            panic!(
+                "{label} mismatch for skia={skia} ppem={ppem} glide={glide:?} at={at:?}: \
+                 actual=([{:#010x}, {:#010x}], {:?}) expected=([{:#010x}, {:#010x}], {:?})",
+                actual.0[0].to_bits(),
+                actual.0[1].to_bits(),
+                actual.1,
+                expected.0[0].to_bits(),
+                expected.0[1].to_bits(),
+                expected.1,
+            );
+        }
+    }
+
+    #[test]
+    fn run_place_plan_matches_place_bit_for_bit() {
+        // Covers every CoreGraphics quantisation bucket (5, 4, 3, 2, 1 steps/px), boundaries
+        // around 33.33 / N, non-power-of-two sizes, zero, negative, and NaN ppem.
+        let ppems: &[f32] = &[
+            -1.0,
+            0.0,
+            6.0,
+            8.3,
+            8.34,
+            10.0,
+            11.1,
+            11.12,
+            13.0,
+            16.66,
+            16.67,
+            20.0,
+            33.33,
+            33.34,
+            48.0,
+            f32::NAN,
+        ];
+        let scales: &[f32] = &[1.0, 1.1, 1.25, 1.333_333_4, 1.5, 1.75, 2.0];
+        let glides: &[[f32; 2]] = &[
+            [0.0, 0.0],
+            [-0.0, -0.0],
+            [-0.05, -0.05],
+            [0.125, -0.125],
+            [-0.25, 0.25],
+            [0.375, -0.375],
+            [-0.5, 0.5],
+        ];
+        let baselines: &[f32] = &[-1024.0, -0.0, 0.0, 16.0];
+        let y_offsets: &[f32] = &[0.0, -0.0, 0.25, -0.25, 0.5, -0.5, 3.0, -3.5];
+        let key_xs: &[f32] = &[
+            -300_000.25,
+            -353.0 - 1.0 / 256.0,
+            -1.0 / 3.0,
+            -1.0 / 5.0,
+            -1.0 / 256.0,
+            -0.0,
+            0.0,
+            1.0 / 256.0,
+            1.0 / 5.0,
+            1.0 / 3.0,
+            0.5,
+            0.999,
+            353.0 - 1.0 / 256.0,
+            262_144.25,
+            300_000.25,
+            1.0e7,
+        ];
+
+        for &skia in &[false, true] {
+            // Broad matrix across ppem, scale, glide, baseline, and boundary x values.
+            for &ppem_base in ppems {
+                for &scale in scales {
+                    let ppem = ppem_base * scale;
+                    for &glide in glides {
+                        for &baseline in baselines {
+                            let plan = RunPlacePlan::new(baseline, ppem, glide, skia);
+                            for &x in key_xs {
+                                let at = [x, baseline];
+                                let expected = place(at, ppem, glide, skia);
+                                assert_same_bits(
+                                    plan.place(at),
+                                    expected,
+                                    "place",
+                                    skia,
+                                    ppem,
+                                    glide,
+                                    at,
+                                );
+                                assert_same_bits(
+                                    plan.place_baseline(x),
+                                    expected,
+                                    "place_baseline",
+                                    skia,
+                                    ppem,
+                                    glide,
+                                    at,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Dense 1/256-px sweep covering every quantisation step count (5, 4, 3, 2, 1).
+            for &ppem in &[6.0, 10.0, 14.0, 20.0, 40.0] {
+                for &glide in &[[0.0, 0.0], [-0.05, -0.05], [0.25, -0.375]] {
+                    let baseline = 16.0;
+                    let plan = RunPlacePlan::new(baseline, ppem, glide, skia);
+                    for i in -512..=512 {
+                        let x = i as f32 / 256.0;
+                        let at = [x, baseline];
+                        let expected = place(at, ppem, glide, skia);
+                        assert_same_bits(plan.place(at), expected, "dense", skia, ppem, glide, at);
+                        assert_same_bits(
+                            plan.place_baseline(x),
+                            expected,
+                            "dense_base",
+                            skia,
+                            ppem,
+                            glide,
+                            at,
+                        );
+                    }
+                }
+            }
+
+            // Vertical offset parity (`y == 0.0`, `-0.0`, and `y != 0.0`).
+            for &baseline in baselines {
+                for &glide in glides {
+                    let plan = RunPlacePlan::new(baseline, 14.0, glide, skia);
+                    for &dy in y_offsets {
+                        for &x in &[-1.25, -0.0, 0.0, 1.0 / 3.0, 12.75] {
+                            let at = [x, baseline + dy];
+                            assert_same_bits(
+                                plan.place(at),
+                                place(at, 14.0, glide, skia),
+                                "y_offset",
+                                skia,
+                                14.0,
+                                glide,
+                                at,
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Non-finite vertical coordinate bypasses the baseline shortcut.
+            let plan = RunPlacePlan::new(f32::NAN, 14.0, [0.0, 0.0], skia);
+            let actual = plan.place([1.25, 16.0]);
+            assert_same_bits(
+                actual,
+                place([1.25, 16.0], 14.0, [0.0, 0.0], skia),
+                "nan_baseline",
+                skia,
+                14.0,
+                [0.0, 0.0],
+                [1.25, 16.0],
+            );
+            let nan_y = plan.place([1.25, f32::NAN]);
+            assert!(nan_y.0[1].is_nan());
+        }
+    }
 }

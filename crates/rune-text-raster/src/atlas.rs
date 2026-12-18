@@ -296,7 +296,7 @@ pub struct Atlas {
     pub lcd_wanted: bool,
     /// Per page, the entries whose GPU fill is queued (`atlas_fill.rs`).
     #[doc(hidden)] pub fills: Vec<Vec<GlyphKey>>,
-    #[doc(hidden)] pub icons: HashMap<IconKey, Option<AtlasGlyph>>,
+    #[doc(hidden)] pub icons: FxHashMap<IconKey, Option<AtlasGlyph>>,
     /// Explicit lifecycle machine tracking settled Windfoil outlines for GPU compaction.
     #[doc(hidden)] pub outline_epoch: fill::OutlineEpochState,
     /// Glyph outlines drawn straight on the GPU, uploaded with the pages.
@@ -558,7 +558,7 @@ impl Atlas {
             lcd: false,
             lcd_wanted: false,
             fills: Vec::new(),
-            icons: HashMap::new(),
+            icons: FxHashMap::default(),
             outline_epoch: fill::OutlineEpochState::Empty,
             outlines: super::outline::OutlineStore::empty(),
             gauge: procwatch::Lease::empty(&ATLAS_GAUGE),

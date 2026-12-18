@@ -316,7 +316,7 @@ impl Atlas {
         self.set_outline_fills(false);
         self.step_outline_epoch(super::fill::OutlineEpochEvent::Cleared);
         self.fills = Vec::new();
-        self.icons = HashMap::new();
+        self.icons = crate::FxHashMap::default();
         self.sync_gauge();
         if reset_backing {
             self.outlines.release();
