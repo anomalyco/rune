@@ -355,6 +355,18 @@ impl SharedGlobals {
         inner.queue.flush().is_ok() && !self.is_dead()
     }
 
+    /// True while `wl_data_device_manager` (version >= 1) is advertised in the shared registry.
+    /// Reads the registry without binding it.
+    #[doc(hidden)] pub fn has_data_device_manager(&self) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.drain_globals_queue(&mut inner);
+        inner.globals.as_ref().is_some_and(|globals| {
+            globals.contents().with_list(|list| {
+                list.iter().any(|g| g.interface == "wl_data_device_manager" && g.version >= 1)
+            })
+        })
+    }
+
     /// Returns the shared `wl_data_device_manager` (up to v3), binding it at most once while
     /// advertised.
     #[doc(hidden)] pub fn data_device_manager(&self) -> Option<WlDataDeviceManager> {

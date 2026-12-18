@@ -20,7 +20,7 @@ use crate::platform::wayland::wire_test_support::{host_read_once, push_str, push
 use crate::window::FileStep;
 use crate::{KeyPolicy, OverlayInput, OverlayOptions};
 
-fn placement() -> Placement {
+pub(super) fn placement() -> Placement {
     Placement {
         size: (320.0, 120.0),
         edge: ScreenEdge::Top,
@@ -30,7 +30,7 @@ fn placement() -> Placement {
     }
 }
 
-fn fixed_u32(v: f32) -> u32 {
+pub(super) fn fixed_u32(v: f32) -> u32 {
     ((v * 256.0) as i32) as u32
 }
 
@@ -144,7 +144,7 @@ fn recv_chunk(stream: &UnixStream, buf: &mut Vec<u8>, fds: &mut Vec<OwnedFd>) ->
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum DndWire {
+pub(super) enum DndWire {
     Bind { iface: String, version: u32 },
     GetDataDevice { device_id: u32, seat_id: u32 },
     DataDeviceRelease { device_id: u32 },
@@ -162,19 +162,19 @@ enum DndWire {
 }
 
 #[derive(Default)]
-struct ServerState {
-    events: Vec<DndWire>,
+pub(super) struct ServerState {
+    pub(super) events: Vec<DndWire>,
     surface_id: u32,
-    surface_ids: Vec<u32>,
+    pub(super) surface_ids: Vec<u32>,
     pointer_id: u32,
     keyboard_id: u32,
-    data_device_id: u32,
+    pub(super) data_device_id: u32,
     source_id: u32,
     receive_payload: Option<Vec<u8>>,
 }
 
-struct WireLog {
-    shared: Mutex<ServerState>,
+pub(super) struct WireLog {
+    pub(super) shared: Mutex<ServerState>,
     notify: Condvar,
 }
 
@@ -192,7 +192,7 @@ impl WireLog {
         self.notify.notify_all();
     }
 
-    fn wait_for(&self, pred: impl Fn(&ServerState) -> bool) -> Vec<DndWire> {
+    pub(super) fn wait_for(&self, pred: impl Fn(&ServerState) -> bool) -> Vec<DndWire> {
         let deadline = crate::time::now() + Duration::from_secs(2);
         let mut s = self.shared.lock().unwrap();
         while !pred(&s) {
@@ -206,7 +206,7 @@ impl WireLog {
     }
 }
 
-fn spawn_dnd_compositor(
+pub(super) fn spawn_dnd_compositor(
     server: UnixStream,
     ddm_version: u32,
     receive_payload: Option<Vec<u8>>,
@@ -844,6 +844,136 @@ fn layer_shell_drop_negotiates_source_actions_feedback_and_deferred_ask_finish()
     )));
 
     drop(layer);
+    drop(conn);
+    drop(tx);
+    handle.join().ok();
+}
+#[test]
+fn layer_shell_multiple_overlays_share_one_data_device_and_deliver_to_later_overlay() {
+    let (client, server) = UnixStream::pair().expect("socketpair");
+    let (log, mut tx, handle) = spawn_dnd_compositor(server, 3, Some(b"file:///tmp/second.png\r\n".to_vec()));
+    let conn = Connection::from_socket(client).expect("wayland conn");
+    let display = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
+        NonNull::new(conn.backend().display_ptr().cast()).unwrap(),
+    ));
+    let opts = OverlayOptions { input: OverlayInput::All, ..Default::default() };
+    let passive_opts = OverlayOptions { input: OverlayInput::None, ..Default::default() };
+    let mut first = LayerSurface::new(display, "dnd-first", placement(), true, &opts, None, false).unwrap();
+    let mut second = LayerSurface::new(display, "dnd-second", placement(), true, &opts, None, false).unwrap();
+    let passive = LayerSurface::new(display, "dnd-passive", placement(), false, &passive_opts, None, false).unwrap();
+
+    let mut q = conn.new_event_queue::<()>();
+    q.roundtrip(&mut ()).ok();
+    let (dev_id, second_surface_id, get_device_count) = {
+        let s = log.shared.lock().unwrap();
+        let count = s.events.iter().filter(|e| matches!(e, DndWire::GetDataDevice { .. })).count();
+        (s.data_device_id, s.surface_ids[1], count)
+    };
+    assert_ne!(dev_id, 0);
+    assert_eq!(get_device_count, 1, "interactive layer surfaces must share one wl_data_device");
+    let _ = first.dispatch();
+    let _ = second.dispatch();
+
+    // Drag arrives on the single shared device targeting the second overlay's surface.
+    let offer = 0xff00_0000u32;
+    let copy_move = 1u32 | 2u32;
+    send_msg(&mut tx, dev_id, 0, &offer.to_ne_bytes()).unwrap(); // data_offer
+    let mut p = Vec::new();
+    push_str(&mut p, "text/uri-list");
+    send_msg(&mut tx, offer, 0, &p).unwrap(); // offer
+    send_msg(&mut tx, offer, 1, &copy_move.to_ne_bytes()).unwrap(); // source_actions(Copy|Move)
+    send_msg(&mut tx, offer, 2, &1u32.to_ne_bytes()).unwrap(); // action(Copy)
+    let mut enter = Vec::new();
+    push_u32(&mut enter, 50);
+    push_u32(&mut enter, second_surface_id);
+    push_u32(&mut enter, fixed_u32(12.0));
+    push_u32(&mut enter, fixed_u32(24.0));
+    push_u32(&mut enter, offer);
+    send_msg(&mut tx, dev_id, 1, &enter).unwrap(); // enter
+    host_read_once(&conn);
+    assert!(!first.dispatch().input.iter().any(|i| matches!(i, Input::FileDrop(_))));
+
+    // Even when the first overlay pumps the pipe-reader reply, the second stays pending and gets it.
+    log.wait_for(|s| s.events.iter().any(|e| matches!(e, DndWire::OfferReceive { offer_id, .. } if *offer_id == offer)));
+    let mut got_enter = false;
+    for _ in 0..40 {
+        assert!(!first.dispatch().input.iter().any(|i| matches!(i, Input::FileDrop(_))));
+        if second.has_pending_events() {
+            let changes = second.dispatch();
+            if changes.input.iter().any(|i| matches!(
+                i,
+                Input::FileDrop(FileStep::EnterWith { paths, at: (x, y), .. })
+                    if *paths == vec![PathBuf::from("/tmp/second.png")] && (*x, *y) == (12.0, 24.0)
+            )) {
+                got_enter = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(got_enter, "second overlay must receive EnterWith on the shared wl_data_device");
+
+    // Second overlay updates feedback; first overlay's rejection must not clobber it.
+    let fb = crate::DropFeedback::move_files().accepts(
+        crate::DragOperations::COPY | crate::DragOperations::MOVE,
+    );
+    second.set_drop_feedback(Some(&fb));
+    first.set_drop_feedback(Some(&crate::DropFeedback::none()));
+    q.roundtrip(&mut ()).ok();
+    {
+        let events = &log.shared.lock().unwrap().events;
+        assert!(events.iter().any(|e| matches!(
+            e,
+            DndWire::OfferSetActions { offer_id, actions: 3, preferred: 2 } if *offer_id == offer
+        )));
+        assert!(!events.iter().any(|e| matches!(e, DndWire::OfferAccept { offer_id, mime: None, .. } if *offer_id == offer)));
+        assert!(!events.iter().any(|e| matches!(
+            e,
+            DndWire::OfferSetActions { offer_id, actions: 0, preferred: 0 } if *offer_id == offer
+        )));
+    }
+
+    // Action update + motion reach the second overlay after the first overlay pumps the queue.
+    send_msg(&mut tx, offer, 2, &2u32.to_ne_bytes()).unwrap(); // action(Move)
+    let mut motion = Vec::new();
+    push_u32(&mut motion, 120);
+    push_u32(&mut motion, fixed_u32(40.0));
+    push_u32(&mut motion, fixed_u32(50.0));
+    send_msg(&mut tx, dev_id, 3, &motion).unwrap(); // motion
+    host_read_once(&conn);
+    assert!(!first.dispatch().input.iter().any(|i| matches!(i, Input::FileDrop(_))));
+    assert!(second.has_pending_events());
+    let changes = second.dispatch();
+    assert!(changes.input.iter().any(|i| matches!(
+        i,
+        Input::FileDrop(FileStep::MoveWith { at: (x, y), operation: Some(crate::DragOperation::Move), .. })
+            if (*x, *y) == (40.0, 50.0)
+    )));
+
+    // Dropping the first overlay mid-drag keeps the shared device alive for the drop on the second.
+    drop(first);
+    q.roundtrip(&mut ()).ok();
+    assert!(!log.shared.lock().unwrap().events.iter().any(|e| matches!(e, DndWire::DataDeviceRelease { .. })));
+
+    send_msg(&mut tx, dev_id, 4, &[]).unwrap(); // drop
+    host_read_once(&conn);
+    let changes = second.dispatch();
+    assert!(changes.input.iter().any(|i| matches!(
+        i,
+        Input::FileDrop(FileStep::DropWith { paths, at: (x, y), operation: Some(crate::DragOperation::Move), .. })
+            if *paths == vec![PathBuf::from("/tmp/second.png")] && (*x, *y) == (40.0, 50.0)
+    )));
+    log.wait_for(|s| {
+        s.events.iter().any(|e| matches!(e, DndWire::OfferFinish { offer_id } if *offer_id == offer))
+            && s.events.iter().any(|e| matches!(e, DndWire::OfferDestroy { offer_id } if *offer_id == offer))
+    });
+
+    // Dropping the last interactive overlay releases the shared device even while passive stays live.
+    drop(second);
+    log.wait_for(|s| s.events.iter().any(|e| matches!(e, DndWire::DataDeviceRelease { device_id } if *device_id == dev_id)));
+
+    drop(q);
+    drop(passive);
     drop(conn);
     drop(tx);
     handle.join().ok();
