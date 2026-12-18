@@ -549,7 +549,7 @@ fn web_browser_feature_gates_manifest_deps_and_js_snippets() {
         }
     }
     module_sites.sort();
-    assert_eq!(module_sites, vec!["from_url.rs", "svg/header.rs"]);
+    assert_eq!(module_sites, vec!["from_url.rs", "svg/header.rs", "transform/web.rs"]);
 }
 
 #[cfg(all(feature = "runtime", not(feature = "web-browser")))]
@@ -613,6 +613,7 @@ fn runtime_disabled_stubs_preserve_pixels_urls_and_font_file() {
     assert!(!crate::heif_available());
     assert!(crate::downsample_rgba(1, 1, &[0; 4], 1, 1).is_err());
     assert!(crate::probe_raster(b"", crate::ImageLimits::new()).is_err());
+    let _ = (crate::CropRect::new(0, 0, 1, 1), crate::EncodeFormat::jpeg(80));
     let mut atlas = crate::pixels::ImageAtlas::default();
     assert!(atlas.pages.is_empty());
     assert_eq!(atlas.place(&from, [1.0, 1.0]), None);
