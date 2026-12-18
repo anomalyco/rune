@@ -663,3 +663,72 @@ pub fn space_ahead(layout: &BrokenParagraph, at: usize, side: crate::Affinity, r
     };
     adj.is_some_and(|vc| vc.cluster.is_space_or_nbsp() && vc.cluster.is_rtl() != right)
 }
+
+/// Whether `at` sits at or after a non-bare `PILL_BOX` trailing edge on `line`, with only
+/// whitespace between that pill's end and `at`.
+fn is_after_pill_on_line(layout: &BrokenParagraph, line: &LineView<'_>, at: usize) -> bool {
+    let Some(trail_idx) = line
+        .items()
+        .filter_map(|it| match it {
+            PositionedItem::InlineBox(b)
+                if b.id & PILL_BOX != 0 && b.id & PILL_BARE == 0 && b.id & 1 == 1 =>
+            {
+                layout.inline_boxes().find(|ib| ib.id == b.id).map(|ib| ib.index)
+            }
+            _ => None,
+        })
+        .max()
+    else {
+        return false;
+    };
+    if at < trail_idx {
+        return false;
+    }
+    !line.runs().any(|run| {
+        let r = run.text_range();
+        r.start < at
+            && trail_idx < r.end
+            && run.clusters().any(|c| {
+                let cr = c.text_range();
+                cr.start >= trail_idx && cr.end <= at && c.advance() > 0.0 && !c.is_space_or_nbsp()
+            })
+    })
+}
+
+/// Clamps a post-pill caret (for example after the trailing space inserted following a wrapped
+/// pill) back inside a bounded line box so `caret_rect_in_clip` (`rect[0] < clip[2]`) and
+/// `finish_endpoint_rects` keep it visible even after integer pixel rounding. Leaves plain text
+/// without pills (and lines whose non-hanging content itself overflows, or unbounded lines)
+/// untouched so trailing-space caret positions in plain text stay distinct.
+pub(super) fn clamp_post_pill_caret_x(
+    layout: &BrokenParagraph,
+    line: &LineView<'_>,
+    at: usize,
+    x: f32,
+    caret_w: f32,
+    m: &LineMetrics,
+) -> f32 {
+    if layout.max_width.is_none()
+        || !m.inline_max_coord.is_finite()
+        || m.inline_max_coord >= f32::MAX * 0.5
+        || !is_after_pill_on_line(layout, line, at)
+    {
+        return x;
+    }
+    let wrap_anywhere = layout.shaped.span_overflow_wrap(0);
+    if line_is_rtl(layout, line) {
+        if (wrap_anywhere || m.min_coord + m.hanging_advance >= m.inline_min_coord - 0.5)
+            && x < m.inline_min_coord
+        {
+            return m.inline_min_coord;
+        }
+    } else if wrap_anywhere || m.min_coord + m.advance - m.hanging_advance <= m.inline_max_coord + 0.5 {
+        // Reserve at least 1 px (or `caret_w` when wider) so `caret_pixel_rect`'s `.round()` at
+        // scale 1.0 stays strictly `< clip[2]`, satisfying `caret_rect_in_clip`.
+        let max_x = (m.inline_max_coord - caret_w.max(1.0)).max(m.inline_min_coord);
+        if x > max_x {
+            return max_x;
+        }
+    }
+    x
+}

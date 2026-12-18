@@ -75,6 +75,7 @@ fn has_label_on_line(line: LineView<'_>, lead_start: usize, trail_end: usize) ->
 /// right after, stranding it apart from its word on `next`.
 #[allow(clippy::too_many_arguments)]
 fn orphan_line_fix(
+    layout: &BrokenParagraph,
     box_meta: &BoxMetaMap,
     line: LineView<'_>,
     next: LineView<'_>,
@@ -101,14 +102,15 @@ fn orphan_line_fix(
         word_w += adv;
         word_end = end;
     }
-    let trail_w = trail_id.and_then(|tid| {
-        let &(idx, _) = box_meta.get(&tid)?;
-        (idx <= word_end).then(|| {
-            next.items()
-                .find_map(|it| match it { PositionedItem::InlineBox(b) if b.id == tid => Some(b.width), _ => None })
-                .unwrap_or(0.0)
+    let (trail_idx, trail_w) = trail_id
+        .and_then(|tid| {
+            let &(idx, _) = box_meta.get(&tid)?;
+            let w = layout.inline_boxes().find(|b| b.id == tid).map_or(0.0, |b| b.width);
+            Some((idx, w))
         })
-    }).unwrap_or(0.0);
+        .unzip();
+    let trail_w = trail_w.unwrap_or(0.0);
+    let word_trail_w = if trail_idx.is_some_and(|idx| idx <= word_end) { trail_w } else { 0.0 };
 
     if wrap_anywhere {
         let mut chars_on_line: u32 = line.items()
@@ -116,21 +118,25 @@ fn orphan_line_fix(
             .count() as u32;
         for run in line.runs() { chars_on_line += run.clusters().count() as u32; }
         let (mut used, mut add_chars, mut took_visible, mut broke_mid_word) = (m.advance, 0u32, false, false);
-        for &(_, _, adv, is_ws, is_nl) in &next_clusters {
+        for &(_, end, adv, is_ws, is_nl) in &next_clusters {
             if is_ws || is_nl { break; }
-            if took_visible && used + adv > room + 0.5 { broke_mid_word = true; break; }
+            let reserve = if trail_idx.is_some_and(|ti| end >= ti) { trail_w } else { 0.0 };
+            if used + adv + reserve > room { broke_mid_word = true; break; }
             used += adv;
             add_chars += 1;
             if adv > 0.0 { took_visible = true; }
         }
-        if broke_mid_word && add_chars > 0 {
-            let mut n = chars_on_line + add_chars;
-            if let Some(LineCap::Chars(prev_n)) = caps.get(key) && n <= prev_n { n = prev_n + 1; }
+        let overflows = word_w > 0.0 && m.advance + word_w + word_trail_w > room;
+        if broke_mid_word || overflows {
+            if !took_visible || add_chars == 0 { return None; }
+            let n = chars_on_line + add_chars;
+            if matches!(caps.get(key), Some(LineCap::Chars(prev_n)) if n <= prev_n) { return None; }
             return Some(LineCap::Chars(n));
         }
     }
 
-    (word_w > 0.0).then_some(LineCap::Width(m.advance + word_w + trail_w + 1.0))
+    let target = m.advance + word_w + word_trail_w + 1.0;
+    (word_w > 0.0).then_some(LineCap::Width(if wrap_anywhere { target.min(room) } else { target }))
 }
 
 fn line_anchor(line: LineView<'_>, box_meta: &BoxMetaMap) -> Anchor {
@@ -147,6 +153,57 @@ fn line_anchor(line: LineView<'_>, box_meta: &BoxMetaMap) -> Anchor {
         Some((box_start, _, id)) if box_start <= text_start => (box_start, Some(id)),
         _ => (text_start, None),
     }
+}
+
+/// When a line containing a non-bare `PILL_BOX` still overflows `room` under `wrap_anywhere = true`
+/// (because `lead`/`trail` `keep_with_next`/`keep_with_prev` kept an edge box glued to an adjacent
+/// glyph in a container too narrow for `lead + glyph + trail`), returns `LineCap::Chars(n)` that
+/// breaks before the first overflowing item after a positive-width prefix while always keeping at
+/// least 1 logical item for forward progress.
+fn split_overflowing_pill_line(
+    box_meta: &BoxMetaMap,
+    line: LineView<'_>,
+    room: f32,
+) -> Option<LineCap> {
+    let m = line.metrics();
+    if m.advance - m.hanging_advance <= room + 0.01 {
+        return None;
+    }
+    let mut atoms: Vec<(usize, usize, f32, bool, bool)> = Vec::new();
+    for it in line.items() {
+        if let PositionedItem::InlineBox(b) = it
+            && b.kind == InlineBoxKind::InFlow
+            && let Some(&(idx, ord)) = box_meta.get(&b.id)
+        {
+            atoms.push((idx, ord, b.width, false, false));
+        }
+    }
+    for run in line.runs() {
+        for c in run.clusters() {
+            let r = c.text_range();
+            atoms.push((r.start, usize::MAX, c.advance(), c.is_space_or_nbsp(), c.is_hard_line_break()));
+        }
+    }
+    rune_core::sort::small_sort_unstable_by(&mut atoms, |a, b| (a.0, a.1) < (b.0, b.1));
+    let mut non_hang = atoms.len();
+    let mut rem_hang = m.hanging_advance;
+    while non_hang > 0 && (atoms[non_hang - 1].4 || (rem_hang > 0.01 && atoms[non_hang - 1].3)) {
+        rem_hang -= atoms[non_hang - 1].2;
+        non_hang -= 1;
+    }
+    if non_hang <= 1 {
+        return None;
+    }
+    let mut used = 0.0f32;
+    let mut fit = 0usize;
+    for &(_, _, adv, _, _) in &atoms[..non_hang] {
+        if used > 0.0 && used + adv > room {
+            break;
+        }
+        used += adv;
+        fit += 1;
+    }
+    (fit >= 1 && fit < non_hang).then_some(LineCap::Chars(fit as u32))
 }
 
 fn shrink_before_box(logical_x: f32, prefix_w: f32, box_w: f32, zero_width_backstep: bool) -> LineCap {
@@ -230,14 +287,16 @@ pub(super) fn collect_misplaced_pills(
                 if trail.is_some() {
                     None
                 } else if !has_label {
-                    layout.get(li + 1).and_then(|next| orphan_line_fix(box_meta, line, next, room, wrap_anywhere, Some(lead.id | 1), caps, key))
-                } else {
+                    layout.get(li + 1).and_then(|next| orphan_line_fix(layout, box_meta, line, next, room, wrap_anywhere, Some(lead.id | 1), caps, key))
+                } else if !wrap_anywhere {
                     layout.get(li + 1).and_then(|next| {
                         let nm = next.metrics();
                         let t = next.items().find_map(|it| match it { PositionedItem::InlineBox(b) if b.id == lead.id | 1 => Some(b), _ => None })?;
                         let x = t.x - nm.inline_min_coord - nm.offset;
                         (x < 0.5).then_some(LineCap::Width(m.advance + x + t.width + 1.0))
                     })
+                } else {
+                    None
                 }
             } else {
                 Some(shrink_before_box(logical_x, prefix_w, boxes[first].width, true))
@@ -250,6 +309,15 @@ pub(super) fn collect_misplaced_pills(
             }
         }
         if adjusted { continue; }
+        if wrap_anywhere
+            && boxes.iter().any(|b| b.id & PILL_BARE == 0)
+            && let Some(cap_val) = split_overflowing_pill_line(box_meta, line, room)
+            && caps.insert_anchored(key, anchor, cap_val)
+        {
+            changed = true;
+            skip_line = Some((key.0, key.1 + 1));
+            continue;
+        }
         let lr = line.text_range();
         let orphaned_lead = line.items().find_map(|it| match it {
             PositionedItem::InlineBox(b) if b.id & SPAN_BOX != 0 && b.id & 1 == 0 => {
@@ -257,7 +325,7 @@ pub(super) fn collect_misplaced_pills(
                 if !(lr.start >= lr.end || ib_index >= lr.end) { return None; }
                 let (logical_x, prefix_w) = logical_prefix_before(layout, box_meta, line, &b, ib_index, at);
                 if (logical_x - prefix_w).max(0.0) < 0.5 {
-                    layout.get(li + 1).and_then(|next| orphan_line_fix(box_meta, line, next, room, wrap_anywhere, Some(b.id | 1), caps, key))
+                    layout.get(li + 1).and_then(|next| orphan_line_fix(layout, box_meta, line, next, room, wrap_anywhere, Some(b.id | 1), caps, key))
                 } else {
                     Some(shrink_before_box(logical_x, prefix_w, b.width, false))
                 }
@@ -272,21 +340,52 @@ pub(super) fn collect_misplaced_pills(
         if let Some(next) = layout.get(li + 1) {
             let (nm, nr) = (next.metrics(), next.text_range());
             let orphaned_trail = next.items().find_map(|it| match it {
-                PositionedItem::InlineBox(b) if b.id & SPAN_BOX != 0 && b.id & 1 == 1 => {
+                PositionedItem::InlineBox(b)
+                    if b.id & 1 == 1
+                        && (b.id & SPAN_BOX != 0
+                            || (wrap_anywhere && b.id & PILL_BOX != 0 && b.id & PILL_BARE == 0 && b.width > 0.0)) =>
+                {
                     let &(ib_index, _) = box_meta.get(&b.id)?;
                     let x = b.x - nm.inline_min_coord - nm.offset;
-                    (x < 0.5 && ib_index <= nr.start).then_some((x, b.width))
+                    (x < 0.5 && ib_index <= nr.start).then_some((b.id, x, b.width))
                 }
                 _ => None,
             });
-            if let Some((x, tw)) = orphaned_trail {
-                let shrink = (m.advance - 1.0).max(1.0);
-                let cap_val = if m.advance > 1.5 && !caps.contains_anchored(key.0, anchor, LineCap::Width(shrink)) {
-                    LineCap::Width(shrink)
+            if let Some((tid, x, tw)) = orphaned_trail {
+                let cap_val = if wrap_anywhere {
+                    if let Some(LineCap::Chars(prev_n)) = caps.get(key) {
+                        let vis_clusters = line.runs().flat_map(|r| r.clusters()).filter(|c| c.advance() > 0.0).count();
+                        let in_flow_boxes = line.items()
+                            .filter(|it| matches!(it, PositionedItem::InlineBox(b) if b.kind == InlineBoxKind::InFlow))
+                            .count() as u32;
+                        if m.advance + x + tw <= room {
+                            Some(LineCap::Chars(prev_n + 1))
+                        } else if vis_clusters >= 2 && prev_n > in_flow_boxes + 1 {
+                            let dec = LineCap::Chars(prev_n - 1);
+                            (!caps.contains_anchored(key.0, anchor, dec)).then_some(dec)
+                        } else {
+                            None
+                        }
+                    } else if m.advance + x + tw <= room
+                        && !caps.contains_anchored(key.0, anchor, LineCap::Width(room))
+                    {
+                        Some(LineCap::Width(room))
+                    } else {
+                        let shrink = (m.advance - 1.0).min((room - tw).max(1.0)).max(1.0);
+                        (m.advance > 1.5 && !caps.contains_anchored(key.0, anchor, LineCap::Width(shrink)))
+                            .then_some(LineCap::Width(shrink))
+                    }
+                } else if tid & PILL_BOX == 0 {
+                    let shrink = (m.advance - 1.0).max(1.0);
+                    Some(if m.advance > 1.5 && !caps.contains_anchored(key.0, anchor, LineCap::Width(shrink)) {
+                        LineCap::Width(shrink)
+                    } else {
+                        LineCap::Width(m.advance + x + tw + 1.0)
+                    })
                 } else {
-                    LineCap::Width(m.advance + x + tw + 1.0)
+                    None
                 };
-                if caps.insert_anchored(key, anchor, cap_val) {
+                if let Some(cap_val) = cap_val && caps.insert_anchored(key, anchor, cap_val) {
                     changed = true;
                     skip_line = Some((key.0, key.1 + 1));
                 }

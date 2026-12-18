@@ -347,15 +347,15 @@ pub(crate) fn line_block_bounds(cursor: &Cursor, layout: &BrokenParagraph) -> Op
 pub fn cursor_geometry(cursor: &Cursor, layout: &BrokenParagraph, size: f32) -> BoundingBox {
     let at = cursor.index();
     let Some((_, line)) = line_for_cursor(layout, at, cursor.affinity()) else { return BoundingBox::default(); };
-    let (y0, y1) = line_vertical_bounds(&line.metrics());
-    let x = primary_x(layout, &line, at);
-    let w = if size.is_finite() && size > 0.0 { size } else { 0.0 };
-    let mut bb = BoundingBox::new(x, y0 as f32, x + w, y1 as f32);
+    let m = line.metrics();
+    let (y0, y1) = line_vertical_bounds(&m);
+    let mut x = primary_x(layout, &line, at);
     if let Some(px) = pill_edge(layout, &line, at) {
-        bb.x0 = px;
-        bb.x1 = px + w;
+        x = px;
     }
-    bb
+    let w = if size.is_finite() && size > 0.0 { size } else { 0.0 };
+    x = selection::clamp_post_pill_caret_x(layout, &line, at, x, w, &m);
+    BoundingBox::new(x, y0 as f32, x + w, y1 as f32)
 }
 
 /// The x just outside the pill chip whose label starts or ends at byte `at`, on `line`: after
