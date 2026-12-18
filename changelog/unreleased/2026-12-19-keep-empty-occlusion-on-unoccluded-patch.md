@@ -1,0 +1,1 @@
+- Keep a valid empty `Occlusion` map across patched UI slot uploads in `O(|patched|)` when no prior `i > 0` opaque occluder or occlusion-disabling layer exists and every patched slot stays a non-structural primitive without introducing an `i > 0` opaque occluder.

@@ -6,11 +6,11 @@
 use bytemuck::Zeroable;
 
 use crate::{
-    Blend, BlendMode, Instance, KIND_BACKDROP_BLUR, KIND_EFFECT, KIND_GLYPH, KIND_RECT,
+    Blend, BlendMode, Instance, KIND_BACKDROP_BLUR, KIND_EFFECT, KIND_GLYPH, KIND_RECT, Kind,
     LAYER_MASK_PARAM, LayerSpec, NO_CLIP,
 };
 
-use super::{Occlusion, tail_breaks_empty_occlusion};
+use super::{Occlusion, patched_slot_preserves_unoccluded_empty, tail_breaks_empty_occlusion};
 
 fn rect(x: f32, y: f32, w: f32, h: f32, alpha: f32) -> Instance {
     Instance {
@@ -399,4 +399,139 @@ fn covered_blur_guard_protects_partial_draw_range_while_full_frame_still_culls()
         "intermediate occluder 2 (< covered_by 3) must NOT cull halo glyph 0",
     );
     assert!(!occ_halo.is_occluded_within(0, 3));
+}
+
+#[test]
+fn patched_slot_preserves_unoccluded_empty_classifies_all_kinds_and_slot0() {
+    let with_kind = |kind: Kind, w: f32, h: f32, alpha: f32| Instance {
+        rect: [0.0, 0.0, w, h],
+        fill: [0.2, 0.4, 0.6, alpha],
+        params: [0.0, kind.as_f32(), 0.0, 0.0],
+        clip: NO_CLIP,
+        ..Zeroable::zeroed()
+    };
+    let small = rect(0.0, 0.0, 16.0, 16.0, 1.0);
+    let plain_kinds = [
+        Kind::Rect,
+        Kind::Shadow,
+        Kind::Glyph,
+        Kind::Inset,
+        Kind::Gradient,
+        Kind::Segment,
+        Kind::Triangle,
+        Kind::Image,
+        Kind::Dashed,
+        Kind::Radial,
+    ];
+    for kind in plain_kinds {
+        let inst = with_kind(kind, 16.0, 16.0, 1.0);
+        assert!(patched_slot_preserves_unoccluded_empty(1, &small, &inst));
+        assert!(patched_slot_preserves_unoccluded_empty(1, &inst, &small));
+        assert!(patched_slot_preserves_unoccluded_empty(0, &small, &inst));
+        if kind != Kind::Rect {
+            let large_non_rect = with_kind(kind, 200.0, 200.0, 1.0);
+            assert!(patched_slot_preserves_unoccluded_empty(
+                1,
+                &small,
+                &large_non_rect,
+            ));
+        }
+    }
+
+    // Translucent and soft-edged large rects are not opaque occluders.
+    let translucent = rect(0.0, 0.0, 200.0, 200.0, 0.5);
+    let mut soft = rect(0.0, 0.0, 200.0, 200.0, 1.0);
+    soft.params[2] = 1.0;
+    assert!(patched_slot_preserves_unoccluded_empty(1, &small, &translucent));
+    assert!(patched_slot_preserves_unoccluded_empty(1, &small, &soft));
+
+    // Qualifying opaque box at index > 0 breaks; slot 0 cannot occlude any earlier slot.
+    let opaque_box = rect(0.0, 0.0, 200.0, 200.0, 1.0);
+    assert!(!patched_slot_preserves_unoccluded_empty(1, &small, &opaque_box));
+    assert!(patched_slot_preserves_unoccluded_empty(0, &small, &opaque_box));
+    assert!(patched_slot_preserves_unoccluded_empty(0, &opaque_box, &small));
+
+    // Structural kinds (including pure inline layers) and unknown `None` kinds fail closed on
+    // either side at both slot 0 and slot > 0.
+    let pure_layer = inline_layer([0.0, 0.0, 400.0, 300.0], NO_CLIP);
+    let disable_layer = Instance::begin_layer(
+        [0.0, 0.0, 400.0, 300.0],
+        NO_CLIP,
+        LayerSpec { blend: Blend::PlusLighter, ..LayerSpec::default() },
+    );
+    let effect = with_kind(Kind::Effect, 160.0, 160.0, 1.0);
+    let blur = backdrop_blur(0.0, 0.0, 160.0, 160.0, 8.0);
+    let unknown_num = Instance { params: [0.0, 99.0, 0.0, 0.0], ..small };
+    let unknown_nan = Instance { params: [0.0, f32::NAN, 0.0, 0.0], ..small };
+    for barrier in [pure_layer, disable_layer, Instance::end_layer(), effect, blur, unknown_num, unknown_nan] {
+        for idx in [0, 1] {
+            assert!(!patched_slot_preserves_unoccluded_empty(idx, &small, &barrier));
+            assert!(!patched_slot_preserves_unoccluded_empty(idx, &barrier, &small));
+        }
+    }
+}
+
+#[test]
+fn can_keep_unoccluded_empty_requires_valid_empty_without_occluders_or_disable_layers() {
+    let mut occ = Occlusion::default();
+    assert!(!occ.can_keep_unoccluded_empty(0));
+
+    // Large opaque root rect at slot 0 does not set `any_occluder`.
+    let plain = vec![
+        rect(0.0, 0.0, 1280.0, 800.0, 1.0),
+        rect(10.0, 10.0, 12.0, 12.0, 1.0),
+        glyph(40.0, 40.0),
+    ];
+    occ.rebuild_with_fences(&plain, &[]);
+    assert!(occ.can_keep_unoccluded_empty(plain.len()));
+    assert!(!occ.can_keep_unoccluded_empty(plain.len() - 1));
+    assert!(!occ.can_keep_unoccluded_empty(plain.len() + 1));
+
+    occ.invalidate_from(1);
+    assert!(!occ.can_keep_unoccluded_empty(plain.len()));
+    occ.invalidate();
+    assert!(!occ.can_keep_unoccluded_empty(plain.len()));
+
+    // Non-disabling inline layer without `i > 0` occluders remains eligible.
+    let inline_scene = vec![
+        inline_layer([0.0, 0.0, 400.0, 300.0], NO_CLIP),
+        rect(10.0, 10.0, 12.0, 12.0, 1.0),
+        Instance::end_layer(),
+    ];
+    occ.rebuild_with_fences(&inline_scene, &[]);
+    assert!(occ.can_keep_unoccluded_empty(inline_scene.len()));
+
+    // Uncovering opaque occluder at `i > 0` (`culled_count == 0`, `any_occluder == true`).
+    let idle_occ = vec![
+        rect(500.0, 500.0, 10.0, 10.0, 1.0),
+        rect(0.0, 0.0, 300.0, 300.0, 1.0),
+    ];
+    occ.rebuild_with_fences(&idle_occ, &[]);
+    assert!(occ.is_valid_empty_for(idle_occ.len()));
+    assert!(!occ.can_keep_unoccluded_empty(idle_occ.len()));
+
+    // Non-empty occlusion map (`culled_count > 0`).
+    let culled = vec![
+        rect(40.0, 40.0, 10.0, 10.0, 1.0),
+        rect(0.0, 0.0, 300.0, 300.0, 1.0),
+    ];
+    occ.rebuild_with_fences(&culled, &[]);
+    assert_eq!(occ.culled_count(), 1);
+    assert!(!occ.can_keep_unoccluded_empty(culled.len()));
+
+    // Disabling layer (`any_disable_layer == true`), both multi-instance and single-instance.
+    let disable_layer = Instance::begin_layer(
+        [0.0, 0.0, 400.0, 300.0],
+        NO_CLIP,
+        LayerSpec { blend: Blend::PlusLighter, ..LayerSpec::default() },
+    );
+    let disabled_scene = vec![disable_layer, rect(10.0, 10.0, 12.0, 12.0, 1.0), Instance::end_layer()];
+    occ.rebuild_with_fences(&disabled_scene, &[]);
+    assert!(occ.is_valid_empty_for(disabled_scene.len()));
+    assert!(!occ.can_keep_unoccluded_empty(disabled_scene.len()));
+
+    let single_disabled = vec![disable_layer];
+    occ.rebuild_with_fences(&single_disabled, &[]);
+    assert!(occ.is_valid_empty_for(1));
+    assert!(!occ.can_keep_unoccluded_empty(1));
 }

@@ -396,3 +396,44 @@ pub(super) fn collect_slot0_occluders(
     }
     end0.saturating_sub(1)
 }
+
+#[inline]
+const fn plain_occlusion_kind(kind: Option<Kind>) -> Option<Kind> {
+    match kind {
+        Some(
+            k @ (Kind::Rect
+            | Kind::Shadow
+            | Kind::Glyph
+            | Kind::Inset
+            | Kind::Gradient
+            | Kind::Segment
+            | Kind::Triangle
+            | Kind::Image
+            | Kind::Dashed
+            | Kind::Radial),
+        ) => Some(k),
+        Some(Kind::Layer | Kind::LayerEnd | Kind::Effect | Kind::BackdropBlur) | None => None,
+    }
+}
+
+/// Returns `true` when replacing `old` with `new` at painter index `index` preserves a valid,
+/// empty [`super::Occlusion`] map that already satisfies `!any_occluder && !any_disable_layer`.
+///
+/// Rejects unknown (`None`) and structural/barrier kinds on either side so layer-scope pairing,
+/// occlusion-disabling layer flags, and effect/blur boundaries still route through rebuild. For
+/// `index > 0`, also rejects replacements that qualify as an opaque occluder; slot `0` is visited
+/// last in `Occlusion::rebuild`, cannot occlude any earlier slot, and never sets `any_occluder`.
+#[inline]
+pub(in crate::upload) fn patched_slot_preserves_unoccluded_empty(
+    index: usize,
+    old: &Instance,
+    new: &Instance,
+) -> bool {
+    if plain_occlusion_kind(old.kind()).is_none() {
+        return false;
+    }
+    let Some(new_kind) = plain_occlusion_kind(new.kind()) else {
+        return false;
+    };
+    index == 0 || new_kind != Kind::Rect || occluder_opaque_box_max_area(new).is_none()
+}
