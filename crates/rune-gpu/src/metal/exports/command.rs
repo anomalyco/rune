@@ -10,6 +10,7 @@ use core::ops::{Range, RangeBounds};
 use core::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
+use rune_alloc::SmallBuf;
 use rune_objc::NSRange;
 use rune_objc::metal::{MTLEvent, MTLScissorRect, MTLViewport};
 
@@ -235,7 +236,7 @@ fn push_used_buffer(used_buffers: &Mutex<Vec<Buffer>>, buffer: &Buffer) {
     }
 }
 
-fn push_used_buffers(used_buffers: &Mutex<Vec<Buffer>>, buffers: &[Buffer]) {
+fn push_used_buffers<const N: usize>(used_buffers: &Mutex<Vec<Buffer>>, buffers: &SmallBuf<Buffer, N>) {
     if buffers.is_empty() {
         return;
     }
@@ -644,7 +645,7 @@ impl RenderPass<'_> {
         }
     }
 
-    fn track_buffers(&self, buffers: &[Buffer]) {
+    fn track_buffers<const N: usize>(&self, buffers: &SmallBuf<Buffer, N>) {
         if let (Some(_), Some(scratch)) = (&self.raw, &self.scratch) {
             push_used_buffers(&scratch.used_buffers, buffers);
         }
@@ -656,12 +657,9 @@ impl RenderPass<'_> {
         }
     }
     pub fn set_bind_group<'b>(&mut self, index: u32, bind_group: impl Into<Option<&'b BindGroup>>, offsets: &[DynamicOffset]) {
-        let bg = bind_group.into();
-        if let Some(b) = bg {
-            self.track_buffers(&b.buffers);
-        }
+        let group = bind_group.into().and_then(|b| b.raw.as_ref());
+        if let Some(g) = group { self.track_buffers(&g.bound_buffers); }
         if let Some(p) = &mut self.raw {
-            let group = bg.and_then(|b| b.raw.as_ref()).map(|g| &g.raw);
             p.set_bind_group_raw(index, group, offsets);
         }
     }
@@ -758,7 +756,7 @@ impl ComputePass<'_> {
         }
     }
 
-    fn track_buffers(&self, buffers: &[Buffer]) {
+    fn track_buffers<const N: usize>(&self, buffers: &SmallBuf<Buffer, N>) {
         if let (Some(_), Some(scratch)) = (&self.raw, &self.scratch) {
             push_used_buffers(&scratch.used_buffers, buffers);
         }
@@ -770,12 +768,9 @@ impl ComputePass<'_> {
         }
     }
     pub fn set_bind_group<'b>(&mut self, index: u32, bind_group: impl Into<Option<&'b BindGroup>>, offsets: &[DynamicOffset]) {
-        let bg = bind_group.into();
-        if let Some(b) = bg {
-            self.track_buffers(&b.buffers);
-        }
+        let group = bind_group.into().and_then(|b| b.raw.as_ref());
+        if let Some(g) = group { self.track_buffers(&g.bound_buffers); }
         if let Some(p) = &mut self.raw {
-            let group = bg.and_then(|b| b.raw.as_ref()).map(|g| &g.raw);
             p.set_bind_group_direct(index, group, offsets);
         }
     }

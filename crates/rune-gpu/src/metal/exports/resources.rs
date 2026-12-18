@@ -19,8 +19,7 @@ use crate::types::{
 use super::super::cache::PipelineCache as RawPipelineCache;
 use super::super::compute::ComputePipeline as RawComputePipeline;
 use super::super::layout::{
-    BindGroup as RawBindGroup, BindGroupLayout as RawBindGroupLayout,
-    PipelineLayout as RawPipelineLayout,
+    BindGroupLayout as RawBindGroupLayout, GroupRaw, PipelineLayout as RawPipelineLayout,
 };
 use super::super::pipeline::RenderPipeline as RawRenderPipeline;
 use super::super::query::QuerySet as RawQuerySet;
@@ -557,8 +556,7 @@ impl fmt::Debug for BindGroupLayout {
 
 #[derive(Clone)]
 pub struct BindGroup {
-    pub(crate) raw: Option<Arc<RawBindGroup>>,
-    pub(crate) buffers: Vec<Buffer>,
+    pub(crate) raw: Option<Arc<GroupRaw>>,
 }
 impl fmt::Debug for BindGroup {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
