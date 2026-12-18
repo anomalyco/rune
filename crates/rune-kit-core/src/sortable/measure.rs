@@ -7,6 +7,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::rc::Rc;
 
 use rune::{El, LayoutHandler, Live, ScrollPos};
@@ -92,13 +93,13 @@ pub(crate) struct SortableMeasure {
 }
 
 struct MeasureMap {
-    entries: HashMap<String, Rc<SortableMeasure>>,
+    entries: HashMap<String, Rc<SortableMeasure>, BuildHasherDefault<rune_motion::Fx>>,
     next_prune_at: usize,
 }
 
 impl Default for MeasureMap {
     fn default() -> Self {
-        Self { entries: HashMap::new(), next_prune_at: KEPT }
+        Self { entries: HashMap::default(), next_prune_at: KEPT }
     }
 }
 
@@ -157,7 +158,7 @@ pub(crate) fn for_list(list_key: &str) -> Rc<SortableMeasure> {
         host_is_scrolled: Cell::new(false),
         cross_group: Cell::new(true),
         can_move_actions: RefCell::new(None),
-        can_move_built: RefCell::new(HashMap::new()),
+        can_move_built: RefCell::new(ActionMask::default()),
         can_move_rebuilt_from_sync: Cell::new(false),
         can_move_probe_gen: Cell::new(0),
         groups: RefCell::new(Vec::new()),
@@ -552,7 +553,7 @@ impl SortableMeasure {
         // with no allocation; a lookup built on the first positional miss keeps reorders and
         // insertions O(N) rather than O(N²).
         {
-            let mut item_rects: Option<HashMap<&str, [f32; 4]>> = None;
+            let mut item_rects: Option<HashMap<&str, [f32; 4], BuildHasherDefault<rune_motion::Fx>>> = None;
             for (g_idx, g) in next.iter().enumerate() {
                 let positional = cache.layout.groups.get(g_idx).filter(|old| old.id == g.id);
                 let old =

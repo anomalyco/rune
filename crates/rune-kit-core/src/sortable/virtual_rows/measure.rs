@@ -3,7 +3,8 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::BuildHasherDefault;
 use std::ops::Range;
 
 use rune::{El, Live};
@@ -54,7 +55,7 @@ pub(crate) struct VirtualMeasure {
     body_rect: Live<[f32; 4]>,
     visible_range: RefCell<Option<Range<usize>>>,
     rows: RefCell<BTreeMap<usize, VirtualRowEntry>>,
-    seed_rects: RefCell<HashMap<String, [f32; 4]>>,
+    seed_rects: RefCell<HashMap<String, [f32; 4], BuildHasherDefault<rune_motion::Fx>>>,
     /// Sorted ascending original indices of `dragged_ids` captured on `Phase::Down` for O(log K)
     /// multi-item target resolution on `Phase::Move`.
     drag_indices: RefCell<Vec<usize>>,
@@ -86,7 +87,7 @@ impl VirtualMeasure {
             body_rect: Live::new([0.0; 4]),
             visible_range: RefCell::new(None),
             rows: RefCell::new(BTreeMap::new()),
-            seed_rects: RefCell::new(HashMap::new()),
+            seed_rects: RefCell::new(HashMap::default()),
             drag_indices: RefCell::new(Vec::new()),
             drag_content: RefCell::new(None),
             lifted_focus_key: RefCell::new(None),
@@ -265,7 +266,7 @@ impl VirtualMeasure {
         let rows = self.rows.borrow();
         let mut indices = Vec::new();
         let mut id_refs: Vec<&str> = Vec::new();
-        let mut seen: Option<std::collections::HashSet<&str>> = None;
+        let mut seen: Option<HashSet<&str, BuildHasherDefault<rune_motion::Fx>>> = None;
         for (&idx, entry) in rows.iter() {
             if !entry.selected || !entry.item_draggable || !is_draggable(idx) {
                 continue;
@@ -277,7 +278,7 @@ impl VirtualMeasure {
                 false
             } else {
                 if id_refs.len() >= 15 {
-                    let mut set: std::collections::HashSet<&str> = id_refs.iter().copied().collect();
+                    let mut set: HashSet<&str, BuildHasherDefault<rune_motion::Fx>> = id_refs.iter().copied().collect();
                     set.insert(id);
                     seen = Some(set);
                 }

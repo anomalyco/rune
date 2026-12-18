@@ -3,6 +3,7 @@
 //! time with ordered indexes rather than scanning or emptying itself.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::hash::BuildHasherDefault;
 use std::rc::Rc;
 use rune::Color;
 
@@ -401,10 +402,12 @@ struct Row {
     tick: u64,
 }
 
+type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<rune_motion::Fx>>;
+
 /// The rows [`super::collect`] built, keyed per runtime id and row key, with the least recently
 /// built or waiting row dropped first across all runtimes on this thread.
 pub(super) struct Rows {
-    rows: HashMap<u64, HashMap<Rc<str>, Row>>,
+    rows: FxHashMap<u64, FxHashMap<Rc<str>, Row>>,
     order: Lru<(u64, Rc<str>)>,
     count: usize,
     max: usize,
@@ -418,7 +421,7 @@ impl Default for Rows {
 
 impl Rows {
     pub(super) fn with_limit(max: usize) -> Self {
-        Rows { rows: HashMap::new(), order: Lru::new(), count: 0, max: max.max(1) }
+        Rows { rows: FxHashMap::default(), order: Lru::new(), count: 0, max: max.max(1) }
     }
 
     /// Row `(runtime_id, key)` built again, drawing `waiting` while it rendered.

@@ -1,7 +1,6 @@
 //! Eager (flat and grouped) view assembly for [`SortableList`](super::SortableList).
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use rune::{El, LayoutHandler, Live, Spring, Tx, col, el};
@@ -112,7 +111,7 @@ pub(crate) fn build_eager_list<S: 'static>(mut args: EagerBuildArgs<S>, view_sta
     if !needs_probe_sync {
         args.measure.clear_can_move_actions();
     }
-    let built_actions_cell = needs_probe_sync.then(|| RefCell::new(HashMap::new()));
+    let built_actions_cell = needs_probe_sync.then(|| RefCell::new(ActionMask::default()));
     let ctx = BuildCtx {
         measure: &args.measure,
         scroll_key: &args.active_scroll_key,

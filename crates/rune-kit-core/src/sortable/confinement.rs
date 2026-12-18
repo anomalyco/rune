@@ -7,6 +7,7 @@
 //! selections so locked-out peer groups are never pulled into a drag.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasherDefault;
 use std::rc::Rc;
 
 use super::items::SortableGroup;
@@ -16,7 +17,7 @@ use super::layout::{KeyboardStep, SortableLayout, can_step_from};
 pub(crate) type CanMoveFn<S> = Rc<dyn Fn(&S, &[String], Option<&str>) -> bool>;
 
 /// Per-item `(can_move_up, can_move_down)` AccessKit action flags keyed by `(group_id, item_id)`.
-pub(crate) type ActionMask = HashMap<(Option<String>, String), (bool, bool)>;
+pub(crate) type ActionMask = HashMap<(Option<String>, String), (bool, bool), BuildHasherDefault<rune_motion::Fx>>;
 
 /// Returns whether an item originating in `src_idx` may statically move into `dst_idx` under
 /// `cross_group` and per-group `group_locked` flags.
@@ -107,7 +108,7 @@ pub(crate) fn compute_can_move_actions<S>(
     group_locked: &[bool],
     can_move: &CanMoveFn<S>,
 ) -> ActionMask {
-    let mut map = HashMap::new();
+    let mut map = ActionMask::default();
     for g in &layout.groups {
         let gid = g.id.as_deref();
         for (idx, it) in g.items.iter().enumerate() {
@@ -142,7 +143,7 @@ pub(crate) fn collect_selected_ids_for_group(
 ) -> Option<Rc<[String]>> {
     let src_locked = groups.get(src_idx).is_some_and(|g| g.locked);
     let mut refs: Vec<&str> = Vec::new();
-    let mut seen: Option<HashSet<&str>> = None;
+    let mut seen: Option<HashSet<&str, BuildHasherDefault<rune_motion::Fx>>> = None;
     for (peer_idx, group) in groups.iter().enumerate() {
         let peer_allowed = peer_idx == src_idx || (cross_group && !src_locked && !group.locked);
         if !peer_allowed {
