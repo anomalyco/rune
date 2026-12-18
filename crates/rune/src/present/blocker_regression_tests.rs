@@ -974,3 +974,98 @@ fn dead_threaded_worker_falls_back_to_inline_without_dropping_content() {
         "retained card must remain rendered after worker recovery"
     );
 }
+
+#[test]
+fn retained_layer_replace_hit_regions_preserves_hover_cursor_and_tooltip_while_next_frame_unconfirmed()
+{
+    struct State {
+        show_sibling: bool,
+    }
+    fn view(s: &State, cx: &mut Cx<State>) -> El {
+        cx.help_look(crate::HelpLook::system(true).delay(0.0).fade(0.08, 0.08, 1.0));
+        let mut list = col().w_full().gap(8.0).child(
+            crate::text("Dax Wrist + Smooth Cloth")
+                .key("md")
+                .selectable(true)
+                .link(
+                    crate::Link::new(0..24, "https://example.com/wrist.png")
+                        .help("192.168.1.202:8092/baku-rig/wrist.png")
+                        .hover(crate::LinkPaint::new().underline(BLUE)),
+                ),
+        );
+        if s.show_sibling {
+            list = list.child(
+                el().key("sibling")
+                    .size(80.0, 24.0)
+                    .fill(GREEN)
+                    .on_press(|_: &mut State| {}),
+            );
+        }
+        el().w_full().h_full().fill(BG).child(
+            el().key("timeline")
+                .w_full()
+                .h(200.0)
+                .scroll(crate::ScrollSpec::default())
+                .retained_layer(
+                    RetainedLayerSpec::new(RetainedLayerId(96)).with_scroll(
+                        ScrollConfig::vertical(PopulatedRange::vertical(0.0, 200.0), 0.0),
+                    ),
+                )
+                .child(list),
+        )
+    }
+
+    let mut rt = Runtime::new(
+        State { show_sibling: false },
+        view,
+        (360.0, 220.0),
+        Env::new(true, 1.0),
+    );
+    let _ = rt.frame(0.0);
+    let f1_id = rt.present_latest_frame().expect("frame 1 presented").frame_id;
+    assert!(rt.present_confirm_frame(f1_id, 0.0));
+
+    let (lx, ly) = rt
+        .core()
+        .find_link("https://example.com/wrist.png")
+        .expect("link drawn inside retained timeline");
+    rt.pointer_move(lx, ly);
+    let _ = rt.frame(1.0 / 60.0);
+    let f_hover_id = rt.present_latest_frame().expect("hover frame presented").frame_id;
+    assert!(rt.present_confirm_frame(f_hover_id, 1.0 / 60.0));
+    let _ = rt.frame(1.0 / 60.0);
+
+    assert_eq!(rt.cursor(), crate::Cursor::Pointer, "baseline link cursor");
+    assert!(rt.core().hovered_link().is_some(), "baseline link hover");
+    assert_eq!(
+        rt.help_tooltip().map(|(t, _)| t),
+        Some("192.168.1.202:8092/baku-rig/wrist.png"),
+        "baseline link tooltip open"
+    );
+
+    // Mutate an unrelated sibling target inside the same retained scrollport so
+    // `commit_as_patch` emits `StructuralOp::ReplaceHitRegions`, leaving the new
+    // frame `Submitted` (not yet scanout-confirmed by the host).
+    rt.state.show_sibling = true;
+    rt.invalidate();
+    let _ = rt.frame(1.0 / 60.0);
+
+    assert_eq!(
+        rt.cursor(),
+        crate::Cursor::Pointer,
+        "cursor must stay Pointer (not flash Default arrow) while ReplaceHitRegions frame is unconfirmed"
+    );
+    assert!(
+        rt.core().hovered_link().is_some(),
+        "hovered link must stay active (underline must not flicker off) while ReplaceHitRegions frame is unconfirmed"
+    );
+    assert_eq!(
+        rt.help_tooltip().map(|(t, _)| t),
+        Some("192.168.1.202:8092/baku-rig/wrist.png"),
+        "link tooltip must stay open instead of fading out while ReplaceHitRegions frame is unconfirmed"
+    );
+    assert!(
+        !rt.core().pointer.help_leaving(),
+        "link tooltip must not enter fade-out leaving state while ReplaceHitRegions frame is unconfirmed"
+    );
+}
