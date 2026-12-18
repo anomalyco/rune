@@ -328,10 +328,13 @@ impl Frame {
 /// Invokes `recycler.recycle(planes)` without allowing a panic to unwind across callers,
 /// GPU completion callbacks, mailbox lock drops, or active unwinds.
 pub(crate) fn recycle_planes_guarded(recycler: Arc<dyn PlaneRecycler>, planes: [Vec<u8>; 2]) {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         recycler.recycle(planes);
-    }))
-    .ok();
+    })) && let Err(nested) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        drop(payload);
+    })) {
+        std::mem::forget(nested);
+    }
 }
 
 impl Drop for Frame {
