@@ -325,7 +325,9 @@ fn cached_in(
                 order_len += 1;
             }
         }
-        order[..order_len].sort_unstable_by_key(|&idx| std::cmp::Reverse(c.recent[idx].key.src.len()));
+        rune_core::sort::small_sort_unstable_by(&mut order[..order_len], |&a, &b| {
+            c.recent[a].key.src.len() > c.recent[b].key.src.len()
+        });
         for &idx in &order[..order_len] {
             let entry = &c.recent[idx];
             if starts_with_counted(src, &entry.key.src) {

@@ -132,7 +132,7 @@ pub(crate) struct PipelineBuildToken {
 
 /// Starts timing a pipeline compilation if observation is active on this thread, returning `None`
 /// with zero clock reads when inactive.
-#[inline(always)]
+#[inline]
 pub(crate) fn begin_pipeline_build() -> Option<PipelineBuildToken> {
     let hooks = HOOKS.get()?;
     if is_warm_thread() {

@@ -114,7 +114,7 @@ fn lane<L: Lanes>(a2: L, a1: L, q1: L, q3: L, v: L, rising: L::Mask) -> L {
 
 /// The box-filtered winding of a piece `q1 q2 q3` (relative to the texel's centre) within the
 /// rows its y lanes `t` bound, `2 * hx` wide: the rest of `outline_integrate`.
-#[inline(always)]
+#[inline]
 pub fn integrate_x<L: Lanes>(q1: [L; 2], q2: [L; 2], q3: [L; 2], t: [L; 2], hx: L) -> L {
     let (zero, two) = (L::splat(0.0), L::splat(2.0));
     let a2 = [q1[0] - two * q2[0] + q3[0], q1[1] - two * q2[1] + q3[1]];

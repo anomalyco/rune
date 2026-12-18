@@ -131,7 +131,7 @@ use super::{Inh, InhCold, Node, RuntimeCore, ScaleMotion, ShiftNode, ShiftRec, f
 
 /// Full safety check for reusing a subtree across a changing inherited `growth_bottom`.
 #[allow(clippy::too_many_arguments)]
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[doc(hidden)] pub fn growth_bottom_shift_ok(
     sr: ShiftRec,
     old_gb: Option<f32>,

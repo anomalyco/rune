@@ -369,7 +369,7 @@ impl Stall {
 
     /// `what` names the callback in the message, as "`poll`" or "`on_press` on \"#0/save\"";
     /// it warns once per `site`.
-    #[inline(always)]
+    #[inline]
     #[cfg_attr(not(debug_assertions), allow(unused_variables))]
     #[doc(hidden)] pub fn end(self, what: impl FnOnce() -> (String, String)) {
         #[cfg(debug_assertions)]

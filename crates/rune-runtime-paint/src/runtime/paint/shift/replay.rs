@@ -42,7 +42,7 @@ fn intern_inh_cold_with_parent(
     next_idx
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[allow(clippy::too_many_arguments)]
 fn remap_kept_inh_cold_with_parent(
     parent_idx: Option<usize>,
