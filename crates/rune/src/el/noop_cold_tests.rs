@@ -148,7 +148,7 @@ fn noop_read_only_and_macro_setters_preserve_sharing() {
 
     let rw = ro.clone().read_only(false);
     assert!(!rw.cold.a11y.more.as_deref().unwrap().read_only());
-    assert!(!rw.cold.input.as_deref().unwrap().read_only());
+    assert!(!rw.cold.input.as_deref().unwrap().read_only);
     assert!(ro.cold.input.as_deref().unwrap().read_only);
 
     // `[a11y]` setters still record explicit values on bare elements, then skip matching writes.
