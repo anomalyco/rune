@@ -1,0 +1,1 @@
+- Fix macOS windows launched with an initial size outside their min/max limits briefly laying out at the pre-clamped size by clamping the initial `NSWindow` content size before creation, suppressing `frameDidChange:` resize events until window initialization finishes, and dropping superseded deferred resize closures.

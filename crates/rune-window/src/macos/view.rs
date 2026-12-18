@@ -51,7 +51,8 @@ use crate::dpi::{LogicalPosition, LogicalSize};
 use crate::event::{DeviceEvent, ElementState, Modifiers, MouseScrollDelta, WindowEvent};
 use crate::keyboard::Key;
 use crate::platform::macos::{
-    MacosA11yViewHandler, MacosDragDestination, MacosImeDocument, OptionAsAlt,
+    MacosA11yViewHandler, MacosDragDestination, MacosImeDocument, MacosResizeAction,
+    MacosResizeGate, OptionAsAlt,
 };
 
 #[derive(Debug)]
@@ -102,6 +103,7 @@ pub(crate) struct ViewState {
     accepts_first_mouse: bool,
     ns_window: Weak<RuneWindow>,
     pub(crate) option_as_alt: Cell<OptionAsAlt>,
+    resize_gate: Cell<MacosResizeGate>,
 }
 
 impl fmt::Debug for ViewState {
@@ -230,9 +232,12 @@ unsafe extern "C-unwind" fn imp_frame_did_change(this: *mut AnyObject, _cmd: Sel
     if let Some(v) = v {
         v.ivars().last_mouse_location.set(None);
         v.reset_tracking_rect();
-        let rect = v.frame();
-        let physical = LogicalSize::new(rect.size.width, rect.size.height).to_physical::<u32>(v.scale_factor());
-        v.queue_event(WindowEvent::Resized(physical));
+        if let Some(window) = v.ivars().ns_window.load() {
+            let rect = v.frame();
+            let physical = LogicalSize::new(rect.size.width, rect.size.height)
+                .to_physical::<u32>(v.scale_factor());
+            v.ivars().app_delegate.dispatch_resize_event(v, window.id(), physical);
+        }
     }
 }
 
@@ -698,6 +703,7 @@ impl RuneView {
             accepts_first_mouse,
             ns_window: Weak::new(window),
             option_as_alt: Cell::new(option_as_alt),
+            resize_gate: Cell::new(MacosResizeGate::Initializing),
         };
         // SAFETY: `alloc` + writing `_rune_ivars` + designated `-[NSView init]` returns a `+1`
         // `RuneView` (or releases `raw` on failure, firing `imp_dealloc`).
@@ -881,6 +887,23 @@ impl RuneView {
 
     pub(crate) fn queue_event(&self, event: WindowEvent) {
         self.ivars().app_delegate.maybe_queue_window_event(self.window().id(), event);
+    }
+
+    pub(crate) fn mark_ready_for_resize_events(&self) {
+        let mut gate = self.ivars().resize_gate.get();
+        gate.mark_ready();
+        self.ivars().resize_gate.set(gate);
+    }
+
+    pub(crate) fn on_frame_did_change_resize(&self, event_handler_in_use: bool) -> MacosResizeAction {
+        let mut gate = self.ivars().resize_gate.get();
+        let action = gate.on_frame_did_change(event_handler_in_use);
+        self.ivars().resize_gate.set(gate);
+        action
+    }
+
+    pub(crate) fn should_dispatch_deferred_resize(&self, generation: u64) -> bool {
+        self.ivars().resize_gate.get().should_dispatch_deferred(generation)
     }
 
     pub(crate) fn dispatch_keyboard_event(

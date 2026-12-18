@@ -606,6 +606,7 @@ impl RuneWindowDelegate {
             }
         }
         if attrs.maximized && !maximize_first { delegate.set_maximized(true); }
+        delegate.view().mark_ready_for_resize_events();
 
         Ok(delegate)
     }

@@ -38,8 +38,10 @@ use super::objc::{
 use super::view::RuneView;
 use super::window_delegate::RuneWindowDelegate;
 use super::{DEVICE_ID, MainThreadMarker, ffi};
+use crate::dpi::PhysicalSize;
 use crate::event::{DeviceEvent, ElementState, Event, StartCause, WindowEvent};
 use crate::event_loop::{ActiveEventLoop, ControlFlow, DeviceEvents};
+use crate::platform::macos::MacosResizeAction;
 use crate::window::WindowId;
 
 type SendEventFn = unsafe extern "C-unwind" fn(*mut NSApplication, Sel, *mut NSEvent);
@@ -428,6 +430,40 @@ impl RuneApplicationDelegate {
 
     pub(crate) fn maybe_queue_window_event(&self, window_id: WindowId, event: WindowEvent) {
         self.maybe_queue_event(Event::WindowEvent { window_id, event });
+    }
+
+    /// Dispatches a `WindowEvent::Resized` from `RuneView::frameDidChange:`, suppressing events
+    /// during initial window construction and dropping deferred snapshots superseded by a later
+    /// resize before the main `CFRunLoop` delivers them.
+    pub(crate) fn dispatch_resize_event(
+        &self,
+        view: &RuneView,
+        window_id: WindowId,
+        size: PhysicalSize<u32>,
+    ) {
+        match view.on_frame_did_change_resize(self.ivars().event_handler.in_use()) {
+            MacosResizeAction::Suppress => {}
+            MacosResizeAction::DispatchImmediate => {
+                self.handle_event(Event::WindowEvent {
+                    window_id,
+                    event: WindowEvent::Resized(size),
+                });
+            }
+            MacosResizeAction::QueueDeferred { generation } => {
+                let this = self.retain();
+                let weak_view = ObjcWeak::new(view);
+                self.ivars().run_loop.queue_closure(move || {
+                    if let Some(view) = weak_view.load()
+                        && view.should_dispatch_deferred_resize(generation)
+                    {
+                        this.handle_event(Event::WindowEvent {
+                            window_id,
+                            event: WindowEvent::Resized(size),
+                        });
+                    }
+                });
+            }
+        }
     }
 
     /// Dispatches a keyboard press event paired 1:1 with its per-key `KeyEventMetadata`,

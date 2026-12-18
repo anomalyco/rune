@@ -34,6 +34,7 @@ use crate::event_loop::{ExternalError, NotSupportedError, OsError};
 use crate::monitor::{MonitorHandle, MonitorNativeId};
 use crate::platform::macos::{
     MacosA11yViewHandler, MacosDragDestination, MacosImeDocument, OptionAsAlt,
+    initial_macos_content_size,
 };
 use crate::window::{
     CursorGrabMode, Fullscreen, ImePurpose, ResizeDirection, Theme, UserAttentionType,
@@ -147,13 +148,13 @@ pub(crate) fn new_ns_window(
             Some(screen) => screen.frame(),
             None => {
                 let scale = main_screen().map_or(1.0, |s| s.backing_scale_factor());
-                let size = match attrs.inner_size {
-                    Some(s) => {
-                        let logical = s.to_logical::<f64>(scale);
-                        NSSize::new(logical.width, logical.height)
-                    }
-                    None => NSSize::new(800.0, 600.0),
-                };
+                let (width, height) = initial_macos_content_size(
+                    attrs.inner_size,
+                    attrs.min_inner_size,
+                    attrs.max_inner_size,
+                    scale,
+                );
+                let size = NSSize::new(width, height);
                 let origin = match attrs.position {
                     Some(p) => {
                         let logical = p.to_logical::<f64>(scale);

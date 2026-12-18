@@ -673,3 +673,96 @@ pub fn invisible_ns_cursor() -> rune_objc::Retained<rune_objc::app_kit::NSCursor
         rune_objc::app_kit::NSCursor::arrow_cursor()
     }
 }
+
+/// Computes the initial logical content size `(width, height)` for a non-fullscreen macOS window
+/// by clamping `inner_size` (or default `800×600`) to `min_inner_size` then `max_inner_size` in
+/// logical points at `scale_factor`.
+///
+/// Applies `min` before `max` to match [`crate::dpi::Size::clamp`] and `RuneWindowDelegate::new`'s
+/// `set_min_inner_size` / `set_max_inner_size` clamping order.
+#[cfg_attr(not(all(target_os = "macos", feature = "macos")), allow(dead_code))]
+#[inline]
+pub(crate) fn initial_macos_content_size(
+    inner_size: Option<crate::dpi::Size>,
+    min_inner_size: Option<crate::dpi::Size>,
+    max_inner_size: Option<crate::dpi::Size>,
+    scale_factor: f64,
+) -> (f64, f64) {
+    let mut size = inner_size
+        .map(|s| s.to_logical::<f64>(scale_factor))
+        .unwrap_or_else(|| crate::dpi::LogicalSize::new(800.0, 600.0));
+    if let Some(min) = min_inner_size {
+        let min = min.to_logical::<f64>(scale_factor);
+        size.width = size.width.max(min.width);
+        size.height = size.height.max(min.height);
+    }
+    if let Some(max) = max_inner_size {
+        let max = max.to_logical::<f64>(scale_factor);
+        size.width = size.width.min(max.width);
+        size.height = size.height.min(max.height);
+    }
+    (size.width, size.height)
+}
+
+/// Lifecycle state machine gating macOS `NSViewFrameDidChangeNotification` resize delivery.
+///
+/// Suppresses pre-ready resize emissions while `RuneWindowDelegate::new` constructs and configures
+/// the window, and tracks a monotonic generation once active so deferred `CFRunLoop` closures
+/// carrying a superseded intermediate size are dropped (matching Wayland's
+/// `EventSink::push_resized_coalesced`).
+#[cfg_attr(not(all(target_os = "macos", feature = "macos")), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum MacosResizeGate {
+    #[default]
+    Initializing,
+    Active {
+        generation: u64,
+    },
+}
+
+/// Dispatch action decided by [`MacosResizeGate::on_frame_did_change`].
+#[cfg_attr(not(all(target_os = "macos", feature = "macos")), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MacosResizeAction {
+    Suppress,
+    DispatchImmediate,
+    QueueDeferred { generation: u64 },
+}
+
+#[cfg_attr(not(all(target_os = "macos", feature = "macos")), allow(dead_code))]
+impl MacosResizeGate {
+    /// Transitions from `Initializing` to `Active` once initial window setup completes.
+    #[inline]
+    pub(crate) fn mark_ready(&mut self) {
+        if matches!(*self, Self::Initializing) {
+            *self = Self::Active { generation: 0 };
+        }
+    }
+
+    /// Steps the gate on `NSViewFrameDidChangeNotification` and returns how to dispatch `Resized`.
+    #[inline]
+    pub(crate) fn on_frame_did_change(&mut self, event_handler_in_use: bool) -> MacosResizeAction {
+        match *self {
+            Self::Initializing => MacosResizeAction::Suppress,
+            Self::Active { generation } => {
+                let next = generation.wrapping_add(1);
+                *self = Self::Active { generation: next };
+                if event_handler_in_use {
+                    MacosResizeAction::QueueDeferred { generation: next }
+                } else {
+                    MacosResizeAction::DispatchImmediate
+                }
+            }
+        }
+    }
+
+    /// Returns `true` iff a deferred `Resized` closure tagged with `generation` is still current.
+    #[inline]
+    pub(crate) fn should_dispatch_deferred(self, generation: u64) -> bool {
+        matches!(self, Self::Active { generation: current } if current == generation)
+    }
+}
+
+#[cfg(test)]
+#[path = "macos_tests.rs"]
+mod tests;
