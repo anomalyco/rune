@@ -359,7 +359,7 @@ pub struct QueueWriteBufferView<'a> {
 }
 impl Deref for QueueWriteBufferView<'_> { type Target = [u8]; #[inline] fn deref(&self) -> &[u8] { &self.data } }
 impl DerefMut for QueueWriteBufferView<'_> { #[inline] fn deref_mut(&mut self) -> &mut [u8] { &mut self.data } }
-impl Drop for QueueWriteBufferView<'_> { fn drop(&mut self) { self.queue.write_buffer(&self.buffer, self.offset, &self.data); } }
+impl Drop for QueueWriteBufferView<'_> { fn drop(&mut self) { let data = core::mem::take(&mut self.data); self.queue.write_buffer(&self.buffer, self.offset, &data); recycle_write_scratch(&self.queue.inner.write_scratch, &self.queue.inner.retained_pool_closed, data); } }
 
 struct TextureInner {
     raw: GpuTexture,
@@ -514,15 +514,24 @@ pub(crate) struct QueueInner {
     in_flight: Cell<u32>,
     pub(super) retained_scratch_pool: RefCell<Vec<Vec<WebGpuBuffer>>>,
     retained_pool_closed: Cell<bool>,
+    write_scratch: RefCell<Vec<u8>>,
 }
 
 impl QueueInner {
     pub(crate) fn new(raw: GpuQueue) -> Self {
-        Self { raw, next_submission: Cell::new(1), in_flight: Cell::new(0), retained_scratch_pool: RefCell::new(Vec::new()), retained_pool_closed: Cell::new(false) }
+        Self { raw, next_submission: Cell::new(1), in_flight: Cell::new(0), retained_scratch_pool: RefCell::new(Vec::new()), retained_pool_closed: Cell::new(false), write_scratch: RefCell::new(Vec::new()) }
     }
     #[inline] pub(super) fn pop_retained_scratch(&self) -> Vec<WebGpuBuffer> { pop_retained_scratch(&self.retained_scratch_pool) }
     #[inline] pub(super) fn recycle_retained_scratch(&self, buffers: Vec<WebGpuBuffer>) { recycle_retained_scratch(&self.retained_scratch_pool, &self.retained_pool_closed, buffers); }
 }
+pub(super) const MAX_WRITE_SCRATCH_CAP: usize = 1 << 20;
+#[inline] pub(super) fn take_write_scratch(slot: &RefCell<Vec<u8>>, len: usize) -> Vec<u8> { let mut b = slot.try_borrow_mut().ok().map_or_else(Vec::new, |mut s| core::mem::take(&mut *s)); b.clear(); b.resize(len, 0); b }
+#[inline] pub(super) fn recycle_write_scratch(slot: &RefCell<Vec<u8>>, closed: &Cell<bool>, mut b: Vec<u8>) {
+    b.clear();
+    let cap = b.capacity();
+    if !closed.get() && cap > 0 && cap <= MAX_WRITE_SCRATCH_CAP && let Ok(mut s) = slot.try_borrow_mut() && cap > s.capacity() { *s = b; }
+}
+#[inline] pub(super) fn clear_write_scratch(slot: &RefCell<Vec<u8>>) { if let Ok(mut s) = slot.try_borrow_mut() { *s = Vec::new(); } }
 
 /// Concrete browser `GPUQueue` handle.
 #[derive(Clone)]
@@ -537,7 +546,7 @@ impl fmt::Debug for WebGpuQueue {
 impl WebGpuQueue {
     pub(crate) fn new(inner: QueueInner) -> Self { Self { inner: Rc::new(inner) } }
     #[inline] pub(crate) fn in_flight_submissions(&self) -> u32 { self.inner.in_flight.get() }
-    pub(super) fn clear_retained_scratch_pool(&self) { clear_retained_scratch(&self.inner.retained_scratch_pool, &self.inner.retained_pool_closed); }
+    pub(super) fn clear_retained_scratch_pool(&self) { clear_retained_scratch(&self.inner.retained_scratch_pool, &self.inner.retained_pool_closed); clear_write_scratch(&self.inner.write_scratch); }
 
     /// Writes `data` directly from WASM linear memory via `queue.writeBuffer(buf, off, mem, ptr, len)`.
     /// Bounded strictly to `[ptr..ptr + data.len()]` by the IDL `size` parameter with zero copy.
@@ -555,7 +564,7 @@ impl WebGpuQueue {
 
     #[must_use] pub fn write_buffer_with(&self, buffer: &WebGpuBuffer, offset: BufferAddress, size: BufferSize) -> Option<QueueWriteBufferView<'_>> {
         let len = usize::try_from(size.get()).ok()?;
-        Some(QueueWriteBufferView { queue: self, buffer: buffer.clone(), offset, data: vec![0u8; len] })
+        Some(QueueWriteBufferView { queue: self, buffer: buffer.clone(), offset, data: take_write_scratch(&self.inner.write_scratch, len) })
     }
 
     /// Writes texels into `texture` using a strictly bounded `Uint8Array::view(data)` preserving
