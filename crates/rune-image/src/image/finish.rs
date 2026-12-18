@@ -22,7 +22,7 @@ impl PendingPixels {
         }
     }
 
-    fn notify(&self) {
+    pub(super) fn notify(&self) {
         self.source.notify();
         self.inner.derived.notify();
     }

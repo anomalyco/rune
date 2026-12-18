@@ -249,6 +249,25 @@ impl GpuResidentSlot {
         self.warm_requested.load(Ordering::Acquire)
     }
 
+    /// Drops all cached GPU head/tail handles when stale-while-revalidate swaps pixels in place.
+    #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-browser"))]
+    pub(crate) fn clear_all(&self) {
+        let (entries, tails) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.in_flight.clear();
+            inner.in_flight_tails.clear();
+            inner.pending_reload = PendingReload::None;
+            self.has_resident.store(false, Ordering::Release);
+            self.has_tail.store(false, Ordering::Release);
+            (
+                std::mem::take(&mut inner.entries),
+                std::mem::take(&mut inner.tails),
+            )
+        };
+        drop(entries);
+        drop(tails);
+    }
+
     pub(crate) fn note_pending_reload(&self, target_device: Option<u64>) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.pending_reload = match (inner.pending_reload, target_device) {

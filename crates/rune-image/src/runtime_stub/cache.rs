@@ -76,6 +76,16 @@ impl ImageCache {
     }
 
     #[inline]
+    pub fn with_persistent_cache(self, _cache: crate::PersistentCache) -> Self {
+        self
+    }
+
+    #[inline]
+    pub fn persistent_cache(&self) -> Option<&crate::PersistentCache> {
+        None
+    }
+
+    #[inline]
     pub fn evict(&self, _id: ImageId) -> bool {
         false
     }
@@ -165,6 +175,64 @@ impl ImageCache {
     ) -> Image
     where
         F: FnOnce(usize) -> Result<Arc<[u8]>, ImageError> + Send + 'static,
+    {
+        Image::disabled()
+    }
+
+    #[inline]
+    pub fn fetch_persistent<F>(&self, _key: ImageId, _fetcher: F) -> Image
+    where
+        F: FnOnce(crate::ConditionalRequest) -> Result<crate::FetchResponse, ImageError>
+            + Send
+            + 'static,
+    {
+        Image::disabled()
+    }
+
+    #[inline]
+    pub fn fetch_persistent_with_limits<F>(
+        &self,
+        _key: ImageId,
+        _limits: ImageLimits,
+        _fetcher: F,
+    ) -> Image
+    where
+        F: FnOnce(crate::ConditionalRequest) -> Result<crate::FetchResponse, ImageError>
+            + Send
+            + 'static,
+    {
+        Image::disabled()
+    }
+
+    #[inline]
+    pub fn fetch_persistent_scaled<F>(
+        &self,
+        _key: ImageId,
+        _size_pt: f32,
+        _scale: f32,
+        _fetcher: F,
+    ) -> Image
+    where
+        F: FnOnce(crate::ConditionalRequest) -> Result<crate::FetchResponse, ImageError>
+            + Send
+            + 'static,
+    {
+        Image::disabled()
+    }
+
+    #[inline]
+    pub fn fetch_persistent_scaled_with_limits<F>(
+        &self,
+        _key: ImageId,
+        _size_pt: f32,
+        _scale: f32,
+        _limits: ImageLimits,
+        _fetcher: F,
+    ) -> Image
+    where
+        F: FnOnce(crate::ConditionalRequest) -> Result<crate::FetchResponse, ImageError>
+            + Send
+            + 'static,
     {
         Image::disabled()
     }

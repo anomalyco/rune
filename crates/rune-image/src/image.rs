@@ -68,6 +68,9 @@ impl Image {
     }
     pub fn id(&self) -> ImageId { self.0.id }
     pub fn size(&self) -> Option<[u32; 2]> {
+        if let Some(d) = self.0.revalidated.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            return d.size();
+        }
         match self.decoded_slot()?.ok()? {
             DecodedSlot::Retained(d) => d.size(),
             DecodedSlot::GpuOnly(h) => Some(h.meta.size),
@@ -98,6 +101,9 @@ impl Image {
     /// # }
     /// ```
     pub fn intrinsic_size(&self) -> Option<[f32; 2]> {
+        if let Some(d) = self.0.revalidated.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            return d.intrinsic.or_else(|| d.size().map(|[w, h]| [w as f32, h as f32]));
+        }
         match self.decoded_slot()?.ok()? {
             DecodedSlot::Retained(d) => {
                 d.intrinsic.or_else(|| d.size().map(|[w, h]| [w as f32, h as f32]))
@@ -272,11 +278,33 @@ impl Image {
             self.0.wait_ready();
             d
         };
-        match decoded.as_ref().map_err(|f| &f.error)? {
+        let slot = decoded.as_ref().map_err(|f| &f.error)?;
+        if let Some(d) = self.0.revalidated.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            return Ok(d.size().unwrap_or([0, 0]));
+        }
+        match slot {
             DecodedSlot::Retained(d) => Ok(d.size().unwrap_or([0, 0])),
             DecodedSlot::GpuOnly(h) => Ok(h.meta.size),
         }
     }
+    /// Hot-swaps decoded pixels in place after background stale-while-revalidate succeeds.
+    #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-browser"))]
+    pub(crate) fn replace_decoded(self, decoded: Arc<Decoded>, waker: &rune_core::Waker) {
+        let old = self
+            .0
+            .revalidated
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(Arc::clone(&decoded));
+        drop(old);
+        self.0.pixels.store_mips(decoded);
+        self.0.gpu.clear_all();
+        let pending = finish::PendingPixels::from_state(&self.0);
+        drop(self);
+        pending.notify();
+        waker();
+    }
+
     pub(crate) fn decoded_slot(&self) -> Option<Result<&DecodedSlot, &ImageError>> {
         self.0.decoded.get().map(|r| r.as_ref().map_err(|f| &f.error))
     }

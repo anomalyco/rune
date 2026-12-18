@@ -6,7 +6,7 @@ use rune_core::diagnostic::{
     DiagnosticCode, DiagnosticSeverity, DiagnosticSubsystem, tap_diagnostics,
 };
 
-use super::{FETCHERS, FetchJob, FetchQueue};
+use super::{FETCHERS, FetchJob, FetchQueue, FetchWork};
 use crate::pixels::{Backing, ImageAtlas};
 use crate::place::ImageFilter;
 use crate::{ImageCache, ImageError, ImageId, ImageLimits};
@@ -429,9 +429,11 @@ fn fetch_queue_aging_uses_immutable_enqueued_seq_even_when_touched() {
         let state = Arc::new(crate::State::new([i; 32], crate::Pixels::new()));
         queue.push(FetchJob {
             state: Arc::downgrade(&state),
-            fetcher: Box::new(|_| Err(ImageError("unused".into()))),
-            max_px: None,
-            limits: ImageLimits::new(),
+            work: FetchWork::Bytes {
+                fetcher: Box::new(|_| Err(ImageError("unused".into()))),
+                max_px: None,
+                limits: ImageLimits::new(),
+            },
             waker: Arc::clone(&waker),
             enqueued_seq: 0,
         });

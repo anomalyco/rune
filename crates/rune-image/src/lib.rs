@@ -152,6 +152,7 @@ mod png_encode {
         Err(ImageError("PNG encoding needs rune's `png` feature".into()))
     }
 }
+mod persistent;
 #[cfg(feature = "runtime")]
 mod probe;
 #[cfg(feature = "runtime")]
@@ -337,6 +338,11 @@ pub use app_icon::app_icon_rgba;
 pub use blocks::BlockPageMeta;
 pub use blocks::{BlockFormat, Blocks};
 pub use cache::{ImageCache, RgbaError};
+pub use persistent::{
+    CacheControl, CacheKey, CachedEntry, CachedMeta, ConditionalRequest, FetchResponse,
+    PersistentCache, PersistentCacheConfig, PersistentCacheError, PersistentCacheStats, cache_key,
+    cache_key_scoped,
+};
 pub use color_info::{
     ColorInfo, DEFAULT_HDR_PEAK_NITS, Matrix, PQ_PEAK_NITS, SDR_REFERENCE_WHITE_NITS, Transfer,
     pq_eotf, pq_inv_eotf,
@@ -611,6 +617,7 @@ pub(crate) struct State {
     id: ImageId,
     pixels: Pixels,
     decoded: OnceLock<Result<DecodedSlot, DecodeFailure>>,
+    revalidated: std::sync::Mutex<Option<Arc<Decoded>>>,
     ready: std::sync::atomic::AtomicBool,
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     last_requested_seq: std::sync::atomic::AtomicU64,
@@ -647,6 +654,7 @@ impl State {
             id,
             pixels,
             decoded: OnceLock::new(),
+            revalidated: std::sync::Mutex::new(None),
             ready: std::sync::atomic::AtomicBool::new(false),
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             last_requested_seq: std::sync::atomic::AtomicU64::new(next_request_seq()),
