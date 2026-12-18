@@ -14,9 +14,9 @@
 
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU32, Ordering};
-use std::collections::HashMap;
 use std::sync::Mutex;
 
+use rune_core::FxHashMap;
 use super::vk_ffi as vk;
 
 use super::{VulkanError, lock_unpoison};
@@ -459,7 +459,7 @@ impl VulkanAllocation {
 
 struct AllocatorState {
     next_slab_id: u64,
-    pools: HashMap<SlabPoolKey, Vec<Slab>>,
+    pools: FxHashMap<SlabPoolKey, Vec<Slab>>,
     dedicated_bytes: u64,
 }
 
@@ -495,7 +495,7 @@ impl VulkanAllocator {
             dedicated_host_buffer_cap: dedicated_host_buffer_cap(max_alloc),
             dedicated_device_images: AtomicU32::new(0),
             dedicated_device_image_cap: dedicated_device_image_cap(max_alloc),
-            state: Mutex::new(AllocatorState { next_slab_id: 1, pools: HashMap::new(), dedicated_bytes: 0 }),
+            state: Mutex::new(AllocatorState { next_slab_id: 1, pools: FxHashMap::default(), dedicated_bytes: 0 }),
         }
     }
 
