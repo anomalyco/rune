@@ -188,9 +188,10 @@ fn build_shifted_suffix_cache(
     assert_eq!(initial.borrow().row_count(), cached_lines);
 
     // Insert 7 bytes inside line 0 while holding `initial` so every chunk stays shared and a lazy
-    // byte shift span records the +7 shift across all cached suffix rows.
+    // byte shift span records the +7 shift across all cached suffix rows. Use a trailing space
+    // (not `"prefix-"`) so proportional `Inter` does not decline `"-A"` in `AsciiShapeTable::can_shape`.
     let old_len = doc.len();
-    doc.insert_str(0, "prefix-");
+    doc.insert_str(0, "prefix ");
     let shifted_ranges: Vec<(usize, usize)> = ranges
         .into_iter()
         .enumerate()
