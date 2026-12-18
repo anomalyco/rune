@@ -143,6 +143,8 @@ pub mod paint_ext {
     #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
     #[doc(hidden)] pub use crate::runtime::paint::keep::cycle::layers::PaintCycleLayersCoreExt;
     #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+    #[doc(hidden)] pub use crate::runtime::paint::keep::cycle::offset::PaintCycleOffsetCoreExt;
+    #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
     #[doc(hidden)] pub use crate::runtime::paint::keep::cycle::quiet::PaintCycleQuietCoreExt;
     #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
     #[doc(hidden)] pub use crate::runtime::paint::keep::cycle::scroll::PaintCycleScrollCoreExt;
