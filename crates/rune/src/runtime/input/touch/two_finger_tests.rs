@@ -205,3 +205,41 @@ fn raw_touch_third_contact_interleave_defers_flush_until_partner_replays() {
         assert!(!lone.has_pending_input(), "claim_pad={claim_pad}");
     }
 }
+
+#[test]
+fn raw_touch_replay_preserves_non_finite_cancel_timestamp_when_clock_advanced() {
+    for cancel_time in [f64::NAN, f64::INFINITY] {
+        // 1. token == 0 replay: third contact over on_touch pad queues Cancelled behind it after
+        //    input_clock() advances past the buffered 0.016 half-sample.
+        let mut rt = rig(true);
+        rt.touch(1, TouchPhase::Started, 70.0, 200.0, 0.0);
+        rt.touch(2, TouchPhase::Started, 230.0, 200.0, 0.0);
+        rt.frame(1.0);
+        assert!(rt.core().input_clock() > 0.5);
+        rt.touch(1, TouchPhase::Moved, 70.0, 160.0, 0.016);
+        rt.touch(3, TouchPhase::Started, 320.0, 320.0, 0.016);
+        rt.touch(2, TouchPhase::Cancelled, 0.0, 0.0, cancel_time);
+        rt.touch(1, TouchPhase::Cancelled, 0.0, 0.0, cancel_time);
+        rt.frame(0.016);
+        assert!(rt.state.wheels.is_empty(), "token=0 t={cancel_time}");
+        assert!(rt.state.magnifies.is_empty(), "token=0 t={cancel_time}");
+        assert!(rt.state.rotates.is_empty(), "token=0 t={cancel_time}");
+        assert_eq!((rt.state.angle, rt.state.zoom, rt.has_pending_input()), (0.0, 1.0, false));
+
+        // 2. ContactRoute::Declined replay: second contact enters via the declined branch after an
+        //    interleaved third contact on the pad (midpoint (195, 260) lies outside chart).
+        let mut dec = rig(false);
+        dec.frame(1.0);
+        dec.touch(1, TouchPhase::Started, 70.0, 200.0, 0.0);
+        dec.touch(3, TouchPhase::Started, 320.0, 320.0, 0.0);
+        dec.touch(2, TouchPhase::Started, 230.0, 200.0, 0.0);
+        dec.touch(1, TouchPhase::Moved, 70.0, 160.0, 0.016);
+        dec.touch(2, TouchPhase::Cancelled, 0.0, 0.0, cancel_time);
+        dec.touch(1, TouchPhase::Cancelled, 0.0, 0.0, cancel_time);
+        dec.frame(0.016);
+        assert!(dec.state.wheels.is_empty(), "declined t={cancel_time}");
+        assert!(dec.state.magnifies.is_empty(), "declined t={cancel_time}");
+        assert!(dec.state.rotates.is_empty(), "declined t={cancel_time}");
+        assert_eq!((dec.state.angle, dec.state.zoom, dec.has_pending_input()), (0.0, 1.0, false));
+    }
+}
