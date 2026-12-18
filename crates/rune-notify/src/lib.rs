@@ -221,9 +221,9 @@ pub fn available() -> bool {
 /// `Notification.permission` is not `"granted"` or `new Notification(...)` throws.
 ///
 /// On macOS, `requestAuthorizationWithOptions:completionHandler:` is invoked on the calling thread
-/// (with no internal thread check or main-queue dispatch) and `post` returns `true` before
-/// submission; the actual `addNotificationRequest:withCompletionHandler:` runs asynchronously on
-/// `UNUserNotificationCenter`'s completion queue, and any `expires_after` timer triggers
+/// (with no internal thread check or main-queue dispatch), scheduling submission asynchronously and
+/// returning `true` without waiting for completion; `addNotificationRequest:withCompletionHandler:`
+/// runs from `UNUserNotificationCenter`'s completion queue, and any `expires_after` timer triggers
 /// [`remove`] on libdispatch's `QOS_CLASS_UTILITY` global queue. Internal generation and category
 /// tables are mutex-protected.
 #[cfg_attr(not(any(target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows", all(target_arch = "wasm32", target_os = "unknown"))), allow(unused_variables))]
@@ -290,8 +290,8 @@ pub fn remove(ids: &[&str]) {
 ///
 /// - **macOS & iOS:** queries `UNUserNotificationCenter::getDeliveredNotificationsWithCompletionHandler:`
 ///   directly on the calling thread (no internal thread check or main-queue dispatch). When not
-///   [`available`], `cb(Vec::new())` runs synchronously on the calling thread; otherwise `cb` runs
-///   on `UNUserNotificationCenter`'s completion queue.
+///   [`available`] or when `currentNotificationCenter` is null, `cb(Vec::new())` runs synchronously
+///   on the calling thread; otherwise `cb` runs on `UNUserNotificationCenter`'s completion queue.
 /// - **Windows:** queries `ToastNotificationManager::History()::GetHistoryWithId`.
 /// - **Android:** queries `NotificationManager.getActiveNotifications()` (API 23+).
 /// - **Linux:** returns the active notifications tracked in-process (neither

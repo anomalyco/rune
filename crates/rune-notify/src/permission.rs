@@ -83,12 +83,13 @@ pub(crate) fn permission_from_un_authorization_status(status: isize) -> Permissi
 /// `cb` may run synchronously on the calling thread or asynchronously on a background thread
 /// (wake the app's loop from it).
 ///
-/// - **macOS:** when [`available`](crate::available), calls
+/// - **macOS & iOS:** when [`available`](crate::available), calls
 ///   `UNUserNotificationCenter::getNotificationSettingsWithCompletionHandler:` directly on the
 ///   calling thread (no internal thread check or main-queue dispatch), reporting `NotDetermined`,
-///   `Denied`, `Allowed`, or `Provisional` from the center's completion queue. Outside a `.app`
-///   bundle (or without a bundle identifier), calls `cb(Permission::Unavailable)` synchronously on
-///   the calling thread.
+///   `Denied`, `Allowed`, or `Provisional` from the center's completion queue (or `Unavailable` if
+///   settings are null). Outside a `.app` bundle (without a bundle identifier) or on iOS when
+///   `currentNotificationCenter` is null, calls `cb(Permission::Unavailable)` synchronously on the
+///   calling thread.
 /// - **Windows:** reads `ToastNotifier::Setting()` for the registered `AppUserModelID`,
 ///   reporting `Allowed` when enabled (or when `Setting()` returns `ERROR_NOT_FOUND` for a newly
 ///   registered `AppUserModelID` with no per-app settings entry yet), `Denied` when disabled (for
@@ -157,9 +158,9 @@ pub fn request_permission(cb: impl FnOnce(Permission) + Send + 'static) {
 /// - **macOS & iOS:** when [`available`](crate::available), calls
 ///   `UNUserNotificationCenter::requestAuthorizationWithOptions:` (alert and badge, plus
 ///   `UNAuthorizationOptionSound` when `options.has_sound()` is `true`) directly on the calling
-///   thread (no internal thread check or main-queue dispatch on macOS), invoking `cb` from the
-///   center's completion queue. Outside a `.app` bundle, calls `cb(Permission::Unavailable)`
-///   synchronously on the calling thread.
+///   thread (no internal thread check or main-queue dispatch), invoking `cb` from the center's
+///   completion queue. Outside a `.app` bundle (or on iOS when `currentNotificationCenter` is
+///   null), calls `cb(Permission::Unavailable)` synchronously on the calling thread.
 /// - **Android:** ignores `options` (notification channels control sound) and requests
 ///   `android.permission.POST_NOTIFICATIONS` on Android 13+ (API 33+).
 /// - **Web (`wasm32-unknown-unknown`):** ignores `options` and calls
