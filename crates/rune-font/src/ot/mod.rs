@@ -25,6 +25,8 @@ mod context_digest_tests;
 #[cfg(test)]
 mod gpos_pair_tests;
 #[cfg(test)]
+mod lazy_context_tests;
+#[cfg(test)]
 mod parity_tests;
 #[cfg(test)]
 mod regression_tests;
