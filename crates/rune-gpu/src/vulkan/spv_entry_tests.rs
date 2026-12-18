@@ -190,24 +190,31 @@ fn rejects_malformed_spirv_and_word_count_overflow_safely() {
     assert!(rewrite_short_entry_points(&[SPIRV_MAGIC, 0x0101_0300, 0, 1, 0]).is_none());
     assert!(rewrite_short_entry_points(&[SPIRV_MAGIC, 0x0001_0300, 0, 0, 0]).is_none());
     assert!(rewrite_short_entry_points(&[SPIRV_MAGIC, 0x0001_0300, 0, 1, 1]).is_none());
+
+    // Prefix each malformed instruction with two valid short entries (`vs`, `fs`) so rejection is
+    // exercised independently of the `short_count < 2` early return.
+    let vs = entry_point(0, 1, "vs", &[]);
+    let fs = entry_point(4, 2, "fs", &[]);
+    assert!(rewrite_short_entry_points(&make_module(&[vs.clone(), fs.clone()])).is_some());
+
     // wc == 0
-    assert!(rewrite_short_entry_points(&[SPIRV_MAGIC, 0x0001_0300, 0, 1, 0, 0]).is_none());
-    // wc past end
-    assert!(rewrite_short_entry_points(&[SPIRV_MAGIC, 0x0001_0300, 0, 1, 0, 5 << 16]).is_none());
+    assert!(rewrite_short_entry_points(&make_module(&[vs.clone(), fs.clone(), vec![0]])).is_none());
+    // wc past end (truncated instruction)
+    assert!(rewrite_short_entry_points(&make_module(&[vs.clone(), fs.clone(), vec![5 << 16]])).is_none());
     // OpEntryPoint wc < 4
-    let short_ep = vec![(3u32 << 16) | u32::from(OP_ENTRY_POINT), 0, 1];
-    assert!(rewrite_short_entry_points(&make_module(&[short_ep])).is_none());
+    let short_ep = vec![(3u32 << 16) | u32::from(OP_ENTRY_POINT), 5, 3];
+    assert!(rewrite_short_entry_points(&make_module(&[vs.clone(), fs.clone(), short_ep])).is_none());
     // Missing NUL terminator
-    let no_nul = vec![(4u32 << 16) | u32::from(OP_ENTRY_POINT), 0, 1, u32::from_le_bytes(*b"abcd")];
-    assert!(rewrite_short_entry_points(&make_module(&[no_nul])).is_none());
+    let no_nul = vec![(4u32 << 16) | u32::from(OP_ENTRY_POINT), 5, 3, u32::from_le_bytes(*b"abcd")];
+    assert!(rewrite_short_entry_points(&make_module(&[vs.clone(), fs.clone(), no_nul])).is_none());
     // Non-zero byte after NUL in padding
-    let bad_pad = vec![(4u32 << 16) | u32::from(OP_ENTRY_POINT), 0, 1, u32::from_le_bytes([b'v', b's', 0, 1])];
-    assert!(rewrite_short_entry_points(&make_module(&[bad_pad])).is_none());
+    let bad_pad = vec![(4u32 << 16) | u32::from(OP_ENTRY_POINT), 5, 3, u32::from_le_bytes([b'a', b'b', 0, 1])];
+    assert!(rewrite_short_entry_points(&make_module(&[vs.clone(), fs.clone(), bad_pad])).is_none());
     // Invalid UTF-8
-    let bad_utf8 = vec![(4u32 << 16) | u32::from(OP_ENTRY_POINT), 0, 1, u32::from_le_bytes([0xFF, 0, 0, 0])];
-    assert!(rewrite_short_entry_points(&make_module(&[bad_utf8])).is_none());
+    let bad_utf8 = vec![(4u32 << 16) | u32::from(OP_ENTRY_POINT), 5, 3, u32::from_le_bytes([0xFF, 0, 0, 0])];
+    assert!(rewrite_short_entry_points(&make_module(&[vs.clone(), fs.clone(), bad_utf8])).is_none());
     // u16::MAX word-count overflow when growing name from 1 word to 2 words
     let max_iface = vec![99u32; u16::MAX as usize - 4];
-    let huge = make_module(&[entry_point(0, 1, "vs", &max_iface), entry_point(4, 2, "fs", &[])]);
+    let huge = make_module(&[entry_point(0, 1, "vs", &max_iface), fs]);
     assert!(rewrite_short_entry_points(&huge).is_none());
 }

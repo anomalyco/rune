@@ -114,6 +114,8 @@ impl VulkanShaderModule {
         Self::from_spv(shared, &words)
     }
 
+    /// Returns the underlying `VkShaderModule`. On Android Qualcomm Adreno, modules with `>= 2`
+    /// short (`<= 3`-byte) `OpEntryPoint` names may be rewritten; direct callers should use `>= 4` bytes.
     #[must_use] pub const fn raw(&self) -> vk::ShaderModule { self.raw }
     #[must_use] pub(crate) fn renames(&self) -> &[(String, CString)] { &self.renames }
 }
