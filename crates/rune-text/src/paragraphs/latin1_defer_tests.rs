@@ -330,3 +330,73 @@ fn distant_accented_latin1_rows_defer_on_open_and_narrow_resize_with_exact_parit
     );
     assert_eq!(pl_f.paragraphs.len(), fail_ranges.len());
 }
+
+#[test]
+fn deferred_latin1_with_opentype_features_and_arrow_ligatures_matches_shaped_layout() {
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let feature_sets: &[(&str, &[([u8; 4], u16)])] = &[
+        ("default", &[]),
+        ("ss05", &[(*b"ss05", 1)]),
+        ("ss06", &[(*b"ss06", 1)]),
+        ("tnum", &[(*b"tnum", 1)]),
+        ("dlig", &[(*b"dlig", 1)]),
+        ("calt", &[(*b"calt", 1)]),
+    ];
+    let rows = ["é x=>x", "é x->x", "é *I", "é simple", "café 0123456789"];
+    for row in rows {
+        let (doc, ranges) = build_rows(112, "\n", |_| row.to_owned());
+        for &(tag_name, feats) in feature_sets {
+            let mut input = editor_input(&doc, style);
+            input.element_features = feats;
+            let mut ts = local_ts();
+            let TextLayout::Paragraphs(pl) =
+                ts.layout_text(&input, true, 1.333, Some(610.0), Alignment::Start, None)
+            else {
+                panic!("expected ParagraphLayout");
+            };
+            let dr = drain_clone(&pl);
+            assert_eq!(pl.total_visual_lines(), dr.total_visual_lines(), "{row} {tag_name} lines");
+            assert_eq!(pl.height.to_bits(), dr.height.to_bits(), "{row} {tag_name} height");
+            assert_eq!(pl.width.to_bits(), dr.width.to_bits(), "{row} {tag_name} width");
+            assert_row_parity(&pl, &dr, &doc, ranges[45], &format!("{row}-{tag_name}"));
+        }
+    }
+
+    // Additional scales (1.0x, 1.25x, 1.333x) and narrow wrapping width for `é x=>x` + `ss05=1`,
+    // plus pure ASCII `x=>x` parity with `ss05=1`.
+    for row in ["é x=>x", "x=>x"] {
+        let (doc, ranges) = build_rows(112, "\n", |_| row.to_owned());
+        for &(scale, max_w) in &[(1.0_f32, 610.0_f32), (1.25, 610.0), (1.333, 40.0)] {
+            let mut input = editor_input(&doc, style);
+            input.element_features = &[(*b"ss05", 1)];
+            let mut ts = local_ts();
+            let TextLayout::Paragraphs(pl) =
+                ts.layout_text(&input, true, scale, Some(max_w * scale), Alignment::Start, None)
+            else {
+                panic!("expected ParagraphLayout");
+            };
+            let dr = drain_clone(&pl);
+            assert_eq!(pl.total_visual_lines(), dr.total_visual_lines(), "{row} {scale} {max_w}");
+            assert_eq!(pl.height.to_bits(), dr.height.to_bits(), "{row} {scale} {max_w}");
+            assert_eq!(pl.width.to_bits(), dr.width.to_bits(), "{row} {scale} {max_w}");
+            assert_row_parity(&pl, &dr, &doc, ranges[45], &format!("{row}-{scale}-{max_w}"));
+        }
+    }
+
+    // Plain Latin-1 without ligature-enabling punctuation still defers (no perf regression).
+    let (plain_doc, plain_ranges) = build_rows(112, "\n", |_| "é café".to_owned());
+    let mut ts = local_ts();
+    let TextLayout::Paragraphs(pl_plain) = ts.layout_text(
+        &editor_input(&plain_doc, style),
+        true,
+        1.333,
+        Some(610.0),
+        Alignment::Start,
+        None,
+    ) else {
+        panic!("expected ParagraphLayout");
+    };
+    assert!(!pl_plain.piece_at(plain_ranges[45].0).shaped, "plain Latin-1 row must still defer");
+    let dr_plain = drain_clone(&pl_plain);
+    assert_row_parity(&pl_plain, &dr_plain, &plain_doc, plain_ranges[45], "plain-cafe");
+}

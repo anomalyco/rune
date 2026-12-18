@@ -4,8 +4,10 @@
 //! Built lazily on the first non-ASCII Latin-1 row of a style (zero bytes and zero work for pure
 //! ASCII documents). Any Latin-1 letter covered by a matching `GSUB` substitution or non-advance
 //! `GPOS` positioning is dropped; any ASCII byte that can anchor a `GSUB` rule when combined with
-//! the Latin-1 set is excluded from `safe_ascii_mask`. Consequently, zero `GSUB` substitutions can
-//! fire on any row whose characters belong strictly to `safe_ascii_mask ∪ eligible_mask`.
+//! the Latin-1 set is excluded from `safe_ascii_mask`. Each candidate's `GSUB` audit tracks its
+//! full reachable glyph set (seeded with nominal `cmap` and shaped singleton when distinct, and
+//! expanded across global `Single` lookups), so only context-independent global `Single`
+//! substitutions (already baked into the shaped singleton) can fire on `safe_ascii_mask ∪ eligible_mask`.
 
 #![forbid(unsafe_code)]
 
@@ -55,107 +57,85 @@ pub(crate) struct Latin1Table {
     pub(crate) kern_ll: Box<[i16]>,
 }
 
+const MAX_REACH_PER_SLOT: usize = 32;
+
+fn push_reach(slot: &mut Vec<GlyphId>, g: GlyphId) -> bool {
+    if slot.contains(&g) {
+        return true;
+    }
+    if slot.len() >= MAX_REACH_PER_SLOT {
+        return false;
+    }
+    slot.push(g);
+    true
+}
+
+fn expand_single_reach(
+    reach: &mut Vec<GlyphId>,
+    apply: &impl Fn(GlyphId) -> Option<Option<GlyphId>>,
+    is_mark: &impl Fn(GlyphId) -> bool,
+) -> Option<bool> {
+    let mut i = 0;
+    while i < reach.len() {
+        let g = reach[i];
+        if let Some(next) = apply(g)?
+            && (next == GlyphId::NOTDEF || is_mark(next) || !push_reach(reach, next))
+        {
+            return Some(false);
+        }
+        i += 1;
+    }
+    Some(true)
+}
+
 struct GlyphSets {
+    /// Final shaped singleton glyphs (post-GSUB), used by `audit_gpos_latin1`.
     asc: [GlyphId; ASCII_COUNT],
     lat: [GlyphId; LATIN1_COUNT],
-    asc_mask: u128,
-    lat_mask: u64,
+    /// Reachable glyphs across `GSUB` (seeded with nominal `cmap` + shaped singleton when
+    /// distinct, expanded through global `Single` lookups).
+    asc_reach: Box<[Vec<GlyphId>]>,
+    lat_reach: Box<[Vec<GlyphId>]>,
     safe_asc: u128,
     safe_lat: u64,
 }
 
 impl GlyphSets {
-    fn contains(&self, g: GlyphId) -> bool {
-        if g == GlyphId::NOTDEF {
-            return false;
-        }
-        for s in 0..ASCII_COUNT {
-            if has_byte(self.asc_mask, ASCII_START + s as u8) && self.asc[s] == g {
+    fn any_safe(&self, mut pred: impl FnMut(GlyphId) -> bool) -> bool {
+        for (s, reach) in self.asc_reach.iter().enumerate() {
+            if has_byte(self.safe_asc, ASCII_START + s as u8) && reach.iter().copied().any(&mut pred) {
                 return true;
             }
         }
-        for s in 0..LATIN1_COUNT {
-            if (self.lat_mask & (1_u64 << s)) != 0 && self.lat[s] == g {
-                return true;
-            }
-        }
-        false
-    }
-
-    fn hits_cov(&self, cov: &Coverage<'_>) -> bool {
-        for s in 0..ASCII_COUNT {
-            if has_byte(self.asc_mask, ASCII_START + s as u8) && cov.get(self.asc[s]).is_some() {
-                return true;
-            }
-        }
-        for s in 0..LATIN1_COUNT {
-            if (self.lat_mask & (1_u64 << s)) != 0 && cov.get(self.lat[s]).is_some() {
+        for (s, reach) in self.lat_reach.iter().enumerate() {
+            if (self.safe_lat & (1_u64 << s)) != 0 && reach.iter().copied().any(&mut pred) {
                 return true;
             }
         }
         false
     }
 
-    fn hits_class(&self, cd: &ClassDef<'_>, class: u16) -> bool {
-        for s in 0..ASCII_COUNT {
-            if has_byte(self.asc_mask, ASCII_START + s as u8) && cd.get(self.asc[s]) == class {
-                return true;
-            }
-        }
-        for s in 0..LATIN1_COUNT {
-            if (self.lat_mask & (1_u64 << s)) != 0 && cd.get(self.lat[s]) == class {
-                return true;
-            }
-        }
-        false
-    }
-
-    fn drop_gid(&mut self, g: GlyphId) {
-        for s in 0..ASCII_COUNT {
+    fn drop_where(&mut self, mut pred: impl FnMut(GlyphId) -> bool) {
+        for (s, reach) in self.asc_reach.iter().enumerate() {
             let b = ASCII_START + s as u8;
-            if has_byte(self.safe_asc, b) && self.asc[s] == g {
+            if has_byte(self.safe_asc, b) && reach.iter().copied().any(&mut pred) {
                 self.safe_asc &= !(1_u128 << b);
             }
         }
-        for s in 0..LATIN1_COUNT {
-            if (self.safe_lat & (1_u64 << s)) != 0 && self.lat[s] == g {
+        for (s, reach) in self.lat_reach.iter().enumerate() {
+            if (self.safe_lat & (1_u64 << s)) != 0 && reach.iter().copied().any(&mut pred) {
                 self.safe_lat &= !(1_u64 << s);
             }
         }
     }
 
-    fn drop_cov(&mut self, cov: &Coverage<'_>) {
-        for s in 0..ASCII_COUNT {
-            let b = ASCII_START + s as u8;
-            if has_byte(self.safe_asc, b) && cov.get(self.asc[s]).is_some() {
-                self.safe_asc &= !(1_u128 << b);
-            }
-        }
-        for s in 0..LATIN1_COUNT {
-            if (self.safe_lat & (1_u64 << s)) != 0 && cov.get(self.lat[s]).is_some() {
-                self.safe_lat &= !(1_u64 << s);
-            }
-        }
-    }
-
+    fn contains(&self, g: GlyphId) -> bool { g != GlyphId::NOTDEF && self.any_safe(|r| r == g) }
+    fn hits_cov(&self, cov: &Coverage<'_>) -> bool { self.any_safe(|r| cov.get(r).is_some()) }
+    fn hits_class(&self, cd: &ClassDef<'_>, class: u16) -> bool { self.any_safe(|r| cd.get(r) == class) }
+    fn drop_gid(&mut self, g: GlyphId) { self.drop_where(|r| r == g); }
+    fn drop_cov(&mut self, cov: &Coverage<'_>) { self.drop_where(|r| cov.get(r).is_some()); }
     fn drop_cov_class(&mut self, cov: &Coverage<'_>, cd: &ClassDef<'_>, class: u16) {
-        for s in 0..ASCII_COUNT {
-            let b = ASCII_START + s as u8;
-            if has_byte(self.safe_asc, b)
-                && cov.get(self.asc[s]).is_some()
-                && cd.get(self.asc[s]) == class
-            {
-                self.safe_asc &= !(1_u128 << b);
-            }
-        }
-        for s in 0..LATIN1_COUNT {
-            if (self.safe_lat & (1_u64 << s)) != 0
-                && cov.get(self.lat[s]).is_some()
-                && cd.get(self.lat[s]) == class
-            {
-                self.safe_lat &= !(1_u64 << s);
-            }
-        }
+        self.drop_where(|r| cov.get(r).is_some() && cd.get(r) == class);
     }
 }
 
@@ -252,18 +232,40 @@ impl Latin1Table {
         }
 
         let mut asc_gids = [GlyphId::NOTDEF; ASCII_COUNT];
-        let asc_mask = ascii.eligible_mask & super::PRINTABLE_MASK;
+        let mut asc_mask = ascii.eligible_mask & super::PRINTABLE_MASK;
+        let mut asc_reach = vec![Vec::new(); ASCII_COUNT].into_boxed_slice();
         for s in 0..ASCII_COUNT {
             let b = ASCII_START + s as u8;
-            if has_byte(asc_mask, b) {
-                asc_gids[s] = GlyphId::new(ascii.glyph_id(b));
+            if !has_byte(asc_mask, b) {
+                continue;
+            }
+            let cmap_gid = charmap.map(char::from(b)).unwrap_or(GlyphId::NOTDEF);
+            let shaped_gid = GlyphId::new(ascii.glyph_id(b));
+            if cmap_gid == GlyphId::NOTDEF
+                || shaped_gid == GlyphId::NOTDEF
+                || is_mark(cmap_gid)
+                || is_mark(shaped_gid)
+            {
+                asc_mask &= !(1_u128 << b);
+                continue;
+            }
+            asc_gids[s] = shaped_gid;
+            asc_reach[s].push(cmap_gid);
+            if shaped_gid != cmap_gid {
+                asc_reach[s].push(shaped_gid);
+            }
+        }
+        let mut lat_reach = vec![Vec::new(); LATIN1_COUNT].into_boxed_slice();
+        for (s, reach) in lat_reach.iter_mut().enumerate() {
+            if (lat_mask & (1_u64 << s)) != 0 {
+                reach.push(lat_gids[s]);
             }
         }
         let mut gs = GlyphSets {
             asc: asc_gids,
             lat: lat_gids,
-            asc_mask,
-            lat_mask,
+            asc_reach,
+            lat_reach,
             safe_asc: asc_mask,
             safe_lat: lat_mask,
         };
@@ -272,7 +274,7 @@ impl Latin1Table {
             let (sl, fl) = (gsub.script_list().ok()?, gsub.feature_list().ok()?);
             let active = (!gsub.has_feature_variations())
                 .then(|| audit::default_latin_lookups(&sl, &fl, &active_tags))??;
-            audit_gsub_latin1(&gsub, &active, &mut gs)?;
+            audit_gsub_latin1(&gsub, &active, &is_mark, &mut gs)?;
         }
         if gs.safe_lat == 0 || gs.safe_asc == 0 {
             return None;
@@ -305,7 +307,12 @@ fn skips_non_marks(flag: LookupFlag) -> bool {
     flag.contains(LookupFlag::IGNORE_BASE_GLYPHS) || flag.contains(LookupFlag::IGNORE_LIGATURES)
 }
 
-fn audit_gsub_latin1(gsub: &Gsub<'_>, active: &[u16], gs: &mut GlyphSets) -> Option<()> {
+fn audit_gsub_latin1(
+    gsub: &Gsub<'_>,
+    active: &[u16],
+    is_mark: &impl Fn(GlyphId) -> bool,
+    gs: &mut GlyphSets,
+) -> Option<()> {
     let lookups = gsub.lookup_list().ok()?;
     for &li in active {
         let lookup = lookups.get(usize::from(li)).ok()?;
@@ -317,16 +324,22 @@ fn audit_gsub_latin1(gsub: &Gsub<'_>, active: &[u16], gs: &mut GlyphSets) -> Opt
             // invalid/nested/out-of-bounds/mixed/unknown inner types; also reject empty ones.
             SubstitutionSubtables::EmptyExtension => return None,
             SubstitutionSubtables::Single(subs) => {
+                // Global `Single` lookups are context-independent and already reflected in the
+                // shaped singleton; expand reachable sets so earlier/later non-`Single` lookups
+                // observe every intermediate glyph without needlessly dropping safe alternates
+                // such as tabular figures (`tnum`).
                 for sub in subs.iter() {
                     let sub = sub.ok()?;
-                    for s in 0..ASCII_COUNT {
+                    let apply = |g| sub.apply(g).ok();
+                    for (s, reach) in gs.asc_reach.iter_mut().enumerate() {
                         let b = ASCII_START + s as u8;
-                        if has_byte(gs.safe_asc, b) && sub.apply(gs.asc[s]).ok()?.is_some() {
+                        if has_byte(gs.safe_asc, b) && !expand_single_reach(reach, &apply, is_mark)? {
                             gs.safe_asc &= !(1_u128 << b);
                         }
                     }
-                    for s in 0..LATIN1_COUNT {
-                        if (gs.safe_lat & (1_u64 << s)) != 0 && sub.apply(gs.lat[s]).ok()?.is_some()
+                    for (s, reach) in gs.lat_reach.iter_mut().enumerate() {
+                        if (gs.safe_lat & (1_u64 << s)) != 0
+                            && !expand_single_reach(reach, &apply, is_mark)?
                         {
                             gs.safe_lat &= !(1_u64 << s);
                         }
@@ -352,40 +365,11 @@ fn audit_gsub_latin1(gsub: &Gsub<'_>, active: &[u16], gs: &mut GlyphSets) -> Opt
                 for sub in subs.iter() {
                     let sub = sub.ok()?;
                     let (cov, lsets) = (sub.coverage(), sub.ligature_sets());
-                    for s in 0..ASCII_COUNT {
-                        let b = ASCII_START + s as u8;
-                        if !has_byte(gs.safe_asc, b) {
-                            continue;
-                        }
-                        if let Some(ci) = cov.get(gs.asc[s]) {
-                            for lig in lsets.get(usize::from(ci)).ok()?.ligatures().iter() {
-                                if lig
-                                    .ok()?
-                                    .component_glyph_ids()
-                                    .iter()
-                                    .all(|c| gs.contains(c))
-                                {
-                                    gs.safe_asc &= !(1_u128 << b);
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    for s in 0..LATIN1_COUNT {
-                        if (gs.safe_lat & (1_u64 << s)) == 0 {
-                            continue;
-                        }
-                        if let Some(ci) = cov.get(gs.lat[s]) {
-                            for lig in lsets.get(usize::from(ci)).ok()?.ligatures().iter() {
-                                if lig
-                                    .ok()?
-                                    .component_glyph_ids()
-                                    .iter()
-                                    .all(|c| gs.contains(c))
-                                {
-                                    gs.safe_lat &= !(1_u64 << s);
-                                    break;
-                                }
+                    for (g, ci) in cov_union_iter(gs, &cov) {
+                        for lig in lsets.get(ci).ok()?.ligatures().iter() {
+                            if lig.ok()?.component_glyph_ids().iter().all(|c| gs.contains(c)) {
+                                gs.drop_gid(g);
+                                break;
                             }
                         }
                     }
@@ -518,18 +502,22 @@ fn audit_gsub_latin1(gsub: &Gsub<'_>, active: &[u16], gs: &mut GlyphSets) -> Opt
 
 fn cov_union_iter(gs: &GlyphSets, cov: &Coverage<'_>) -> Vec<(GlyphId, usize)> {
     let mut out = Vec::new();
-    for s in 0..ASCII_COUNT {
-        if has_byte(gs.safe_asc, ASCII_START + s as u8)
-            && let Some(ci) = cov.get(gs.asc[s])
-        {
-            out.push((gs.asc[s], usize::from(ci)));
+    for (s, reach) in gs.asc_reach.iter().enumerate() {
+        if has_byte(gs.safe_asc, ASCII_START + s as u8) {
+            for &g in reach {
+                if let Some(ci) = cov.get(g) && !out.iter().any(|&(p, _)| p == g) {
+                    out.push((g, usize::from(ci)));
+                }
+            }
         }
     }
-    for s in 0..LATIN1_COUNT {
-        if (gs.safe_lat & (1_u64 << s)) != 0
-            && let Some(ci) = cov.get(gs.lat[s])
-        {
-            out.push((gs.lat[s], usize::from(ci)));
+    for (s, reach) in gs.lat_reach.iter().enumerate() {
+        if (gs.safe_lat & (1_u64 << s)) != 0 {
+            for &g in reach {
+                if let Some(ci) = cov.get(g) && !out.iter().any(|&(p, _)| p == g) {
+                    out.push((g, usize::from(ci)));
+                }
+            }
         }
     }
     out
@@ -820,5 +808,41 @@ mod tests {
         );
         assert_eq!(mask, 0);
         assert_eq!(kern[0], 0);
+    }
+
+    #[test]
+    fn reachable_set_catches_nominal_cmap_rules_while_keeping_clean_single_substitutions() {
+        let eq = usize::from(b'=' - ASCII_START);
+        let zero = usize::from(b'0' - ASCII_START);
+        let (eq_cmap, eq_tf) = (GlyphId::new(10), GlyphId::new(110));
+        let (z_cmap, z_mid, z_tf) = (GlyphId::new(20), GlyphId::new(120), GlyphId::new(220));
+        let mut asc = [GlyphId::NOTDEF; ASCII_COUNT];
+        asc[eq] = eq_tf;
+        asc[zero] = z_tf;
+        let mut asc_reach = vec![Vec::new(); ASCII_COUNT].into_boxed_slice();
+        asc_reach[eq] = vec![eq_cmap, eq_tf];
+        asc_reach[zero] = vec![z_cmap, z_tf];
+        let mut gs = GlyphSets {
+            asc,
+            lat: [GlyphId::NOTDEF; LATIN1_COUNT],
+            asc_reach,
+            lat_reach: vec![Vec::new(); LATIN1_COUNT].into_boxed_slice(),
+            safe_asc: (1_u128 << b'=') | (1_u128 << b'0'),
+            safe_lat: 0,
+        };
+        // Global Single expansion adds intermediate glyph `z_mid` without dropping `'0'`.
+        let apply = |g| Some((g == z_cmap).then_some(z_mid));
+        assert_eq!(expand_single_reach(&mut gs.asc_reach[zero], &apply, &|_| false), Some(true));
+        assert!(gs.contains(z_mid));
+        // A Single substitution producing a mark or NOTDEF fails closed.
+        assert_eq!(expand_single_reach(&mut gs.asc_reach[zero], &|g| Some((g == z_mid).then_some(GlyphId::new(999))), &|g| g == GlyphId::new(999)), Some(false));
+        assert_eq!(expand_single_reach(&mut gs.asc_reach[zero], &|g| Some((g == z_mid).then_some(GlyphId::NOTDEF)), &|_| false), Some(false));
+        // Matching the nominal cmap glyph `eq_cmap` drops `'='` even though `asc[eq]` is `eq_tf`.
+        assert!(gs.contains(eq_cmap));
+        gs.drop_gid(eq_cmap);
+        assert!(!has_byte(gs.safe_asc, b'='));
+        // `'0'` remains safe because neither its cmap nor shaped/intermediate glyph matched.
+        assert!(has_byte(gs.safe_asc, b'0'));
+        assert_eq!(gs.asc[zero], z_tf);
     }
 }
