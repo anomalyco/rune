@@ -586,8 +586,7 @@ fn begin_recording(seed: Option<Reads>) -> (bool, Option<Reads>) {
 fn end_recording(
     framed: bool,
     fallback: Option<Reads>,
-    states: Vec<(u64, u64)>,
-    deps: Vec<crate::tracked::RecordedDep>,
+    tracked_scope: Option<crate::tracked::ReadScope>,
 ) -> Reads {
     let mut reads = if framed {
         SCOPES
@@ -596,21 +595,10 @@ fn end_recording(
     } else {
         fallback.unwrap_or_default()
     };
-    if !states.is_empty() {
-        if reads.states.capacity() == 0 {
-            reads.states = states;
-        } else {
-            reads.states.extend(states);
-        }
+    if let Some(tracked_scope) = tracked_scope {
+        tracked_scope.finish_generational_into(&mut reads.states, &mut reads.deps);
     }
     dedup_states(&mut reads.states);
-    if !deps.is_empty() {
-        if reads.deps.capacity() == 0 {
-            reads.deps = deps;
-        } else {
-            reads.deps.extend(deps);
-        }
-    }
     dedup_deps(&mut reads.deps);
     if !reads.is_empty() {
         SCOPES.with_borrow_mut(|scopes| {
@@ -734,11 +722,8 @@ impl RetainedRegionReads {
     let tracked_scope = tracked.then(crate::tracked::ReadScope::new);
     let paused = (!tracked).then(crate::tracked::Paused::new);
     let out = f();
-    let (states, deps) = tracked_scope
-        .map(crate::tracked::ReadScope::finish_generational_with_deps)
-        .unwrap_or_default();
     drop(paused);
-    (out, scope.finish(states, deps))
+    (out, scope.finish(tracked_scope))
 }
 
 struct Recording {
@@ -747,14 +732,10 @@ struct Recording {
 }
 
 impl Recording {
-    fn finish(
-        mut self,
-        states: Vec<(u64, u64)>,
-        deps: Vec<crate::tracked::RecordedDep>,
-    ) -> Reads {
+    fn finish(mut self, tracked_scope: Option<crate::tracked::ReadScope>) -> Reads {
         let framed = std::mem::take(&mut self.framed);
         let fallback = self.fallback.take();
-        end_recording(framed, fallback, states, deps)
+        end_recording(framed, fallback, tracked_scope)
     }
 }
 
