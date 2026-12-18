@@ -162,7 +162,7 @@ mod native {
 
     #[cold]
     #[inline(never)]
-    pub(super) fn install() {
+    pub(crate) fn install() {
         INSTALLED.call_once(|| {
             let _installed = install_wgsl_hooks(WgslHookTable {
                 parse_msl,
