@@ -12,15 +12,6 @@ use crate::platform::android::surface::AndroidSurface;
 use crate::platform::embed::EmbedFrame;
 use crate::runtime::{Env, Waker};
 
-#[inline]
-fn effective_dark(scheme: ColorScheme, system_dark: bool) -> bool {
-    match scheme {
-        ColorScheme::System => system_dark,
-        ColorScheme::Dark => true,
-        ColorScheme::Light => false,
-    }
-}
-
 impl Drop for TypedPage {
     fn drop(&mut self) {
         self.notify_released();
@@ -104,7 +95,9 @@ impl TypedPage {
             return;
         }
         let _startup = self.observability.scope_stages(None);
-        let dark = effective_dark(self.color_scheme, env.dark);
+        let dark = self
+            .color_scheme
+            .effective_dark(env.app_color_scheme, env.dark);
         if !self.state.start_runtime(
             env.viewport,
             Env::new(dark, env.scale),
@@ -166,7 +159,9 @@ impl TypedPage {
     }
 
     pub(in super::super) fn sync_env_inner(&mut self, env: StackEnv) {
-        let dark = effective_dark(self.color_scheme, env.dark);
+        let dark = self
+            .color_scheme
+            .effective_dark(env.app_color_scheme, env.dark);
         if let Some(core) = self.state.core_mut() {
             #[cfg(target_os = "android")]
             if core.env.scale.to_bits() != env.scale.to_bits() {
@@ -212,7 +207,7 @@ impl TypedPage {
 
     pub(in super::super) fn set_color_scheme_inner(&mut self, scheme: ColorScheme, system_dark: bool) {
         self.color_scheme = scheme;
-        let dark = effective_dark(scheme, system_dark);
+        let dark = scheme.is_dark(system_dark);
         if let Some(core) = self.state.core_mut() {
             let _ = core.host.window_color_scheme.take();
             core.host.set_color_scheme(scheme);

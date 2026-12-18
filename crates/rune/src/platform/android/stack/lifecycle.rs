@@ -194,10 +194,13 @@ impl PageStack {
         }
     }
 
-    /// Effective [`ColorScheme`] of the topmost visible page (defaults to [`ColorScheme::System`]).
+    /// Effective [`ColorScheme`] of the topmost visible page (defaults to [`ColorScheme::System`]),
+    /// resolving [`ColorScheme::System`] against the app-wide override.
     #[cfg(any(target_os = "android", test))]
     pub(crate) fn top_color_scheme(&self) -> ColorScheme {
-        self.top_page().map_or(ColorScheme::System, AndroidPage::color_scheme)
+        self.top_page()
+            .map_or(ColorScheme::System, AndroidPage::color_scheme)
+            .effective_for_window(self.env.app_color_scheme)
     }
 
     /// Drains any pending `Tx::set_color_scheme` override from every live slot immediately.
@@ -212,12 +215,21 @@ impl PageStack {
         changed
     }
 
-    fn set_slot_color_scheme(&mut self, slot: usize, scheme: ColorScheme) -> bool {
+    pub(super) fn set_slot_color_scheme(&mut self, slot: usize, scheme: ColorScheme) -> bool {
         let Some(Some(page)) = self.slots.get_mut(slot) else {
             return false;
         };
-        page.set_color_scheme(scheme, self.env.dark);
+        page.set_color_scheme(scheme, self.env.app_color_scheme.is_dark(self.env.dark));
         self.visible_stack.last().copied() == Some(slot)
+    }
+
+    fn set_app_color_scheme(&mut self, scheme: ColorScheme) -> bool {
+        if self.env.app_color_scheme == scheme {
+            return false;
+        }
+        self.env.app_color_scheme = scheme;
+        self.sync_top_env();
+        true
     }
 
     fn set_slot_exclude_from_capture(&mut self, slot: usize, exclude: bool) -> bool {
@@ -307,7 +319,7 @@ impl PageStack {
                 changed = true;
             }
             if let Some(scheme) = batch.color_scheme {
-                changed |= self.set_slot_color_scheme(slot, scheme);
+                changed |= self.set_app_color_scheme(scheme);
             }
             match batch.window {
                 Some(WindowRequest::Open(_) | WindowRequest::Show) => {

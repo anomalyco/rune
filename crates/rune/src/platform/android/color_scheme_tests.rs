@@ -105,11 +105,49 @@ fn android_color_scheme_tracks_initial_tx_handle_app_handle_stack_and_lifecycle(
     assert_eq!(stack.top_color_scheme(), ColorScheme::Dark);
     assert!(stack.top_runtime_core().unwrap().env.system_dark);
 
-    // AppHandle::set_color_scheme applies after pump.
+    // AppHandle::set_color_scheme preserves an explicit per-window override.
     app_handle.set_color_scheme(ColorScheme::Light);
+    assert!(stack.pump());
+    assert_eq!(stack.top_color_scheme(), ColorScheme::Dark);
+    assert!(stack.top_runtime_core().unwrap().env.system_dark);
+
+    // A System page resolves against app_color_scheme (ignoring OS dark) and can override or reset.
+    stack.set_dark(true);
+    assert!(stack.top_runtime_core().unwrap().env.system_dark);
+    let sub_sys = open_window(WindowSpec::new(
+        "sub_sys",
+        AppSpec::new("SubSys", (360.0, 800.0), || (), |_, _| el()),
+    ));
     assert!(stack.pump());
     assert_eq!(stack.top_color_scheme(), ColorScheme::Light);
     assert!(!stack.top_runtime_core().unwrap().env.system_dark);
+
+    app_handle.set_color_scheme(ColorScheme::Dark);
+    assert!(stack.pump());
+    assert_eq!(stack.top_color_scheme(), ColorScheme::Dark);
+    assert!(stack.top_runtime_core().unwrap().env.system_dark);
+
+    sub_sys.set_color_scheme(ColorScheme::Light);
+    assert!(stack.pump());
+    assert_eq!(stack.top_color_scheme(), ColorScheme::Light);
+    assert!(!stack.top_runtime_core().unwrap().env.system_dark);
+
+    sub_sys.set_color_scheme(ColorScheme::System);
+    assert!(stack.pump());
+    assert_eq!(stack.top_color_scheme(), ColorScheme::Dark);
+    assert!(stack.top_runtime_core().unwrap().env.system_dark);
+    assert_eq!(stack.handle_back(), BackOutcome::Consumed);
+    assert_eq!(stack.top_color_scheme(), ColorScheme::Dark);
+
+    // Resetting the root page back to System inherits the app-wide scheme.
+    app_handle.set_color_scheme(ColorScheme::Light);
+    assert!(stack.pump());
+    assert_eq!(stack.top_color_scheme(), ColorScheme::Dark);
+    win_handle.set_color_scheme(ColorScheme::System);
+    assert!(stack.pump());
+    assert_eq!(stack.top_color_scheme(), ColorScheme::Light);
+    assert!(!stack.top_runtime_core().unwrap().env.system_dark);
+    stack.set_dark(false);
 
     // Pushing a stacked page switches top_color_scheme; popping restores the root page's scheme.
     let _sub = open_window(
