@@ -22,7 +22,7 @@ pub(crate) use removal::{ActivationGate, TrackedToast};
 pub(crate) use removal::{EventToken, PostedTracker};
 
 use super::{
-    Action, DEFAULT_CLICK_RETENTION, Identity, MAX_CLICK_RETENTION, Notification, Permission,
+    Action, Click, DEFAULT_CLICK_RETENTION, Identity, MAX_CLICK_RETENTION, Notification, Permission,
     Urgency,
 };
 
@@ -531,6 +531,146 @@ pub(crate) const fn clamp_click_retention(limit: usize) -> usize {
     } else {
         limit
     }
+}
+
+/// Returns whether `scheme` is a valid RFC 3986 URL scheme of at least two characters.
+pub(crate) fn is_valid_scheme(scheme: &str) -> bool {
+    scheme.len() >= 2
+        && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+/// Decodes percent-encoded `key=value&key=value` toast launch/action arguments, sorted by pair.
+pub(crate) fn decode_args(args: &str) -> Vec<(String, String)> {
+    let mut pairs: Vec<(String, String)> = args
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            let (k, v) = p.split_once('=').unwrap_or((p, ""));
+            (unpercent(k), unpercent(v))
+        })
+        .collect();
+    pairs.sort_unstable();
+    pairs
+}
+
+fn unpercent(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = (b[i] == b'%' && i + 2 < b.len())
+            .then(|| {
+                std::str::from_utf8(&b[i + 1..i + 3])
+                    .ok()
+                    .and_then(|h| u8::from_str_radix(h, 16).ok())
+            })
+            .flatten();
+        match hex {
+            Some(v) => {
+                out.push(v);
+                i += 3;
+            }
+            None => {
+                out.push(b[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Parses a protocol-activated notification link (`<scheme>://notification/<id>?<info>`).
+///
+/// When `expected_scheme` is `Some`, the URL's scheme must match ASCII case-insensitively.
+/// The `notification` host is matched ASCII case-insensitively to tolerate shell normalization.
+pub(crate) fn parse_protocol_click(url: &str, expected_scheme: Option<&str>) -> Option<Click> {
+    let (head, rest) = url.trim().split_once("://")?;
+    if !is_valid_scheme(head) || expected_scheme.is_some_and(|s| !head.eq_ignore_ascii_case(s)) {
+        return None;
+    }
+    let rest = rest
+        .get(..LINK_HOST.len())
+        .filter(|h| h.eq_ignore_ascii_case(LINK_HOST))
+        .and_then(|_| rest[LINK_HOST.len()..].strip_prefix('/'))?;
+    let (id, query) = rest.split_once('?').unwrap_or((rest, ""));
+    Some(Click {
+        id: unpercent(id.trim_end_matches('/')),
+        info: decode_args(query),
+    })
+}
+
+/// Parses `INotificationActivationCallback::Activate` arguments and appends user-input values.
+///
+/// Checks protocol-link form first so a toast carrying `<scheme>://notification/<id>?...` is
+/// not mangled into a bogus `<scheme>://notification/<id>?<first-key>` pair (encoded query
+/// arguments percent-encode `:` and `/`, so they never match `://notification/`).
+pub(crate) fn parse_activation_args(args: &str, inputs: Vec<(String, String)>) -> Click {
+    let mut click = match parse_protocol_click(args, None) {
+        Some(click) => click,
+        None => {
+            let info = decode_args(args);
+            let id = info
+                .iter()
+                .find(|(k, _)| k == ARG_ID)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+            Click { id, info }
+        }
+    };
+    click.info.extend(inputs);
+    click
+}
+
+/// Win32 foreground-activation primitives exercised by [`raise_window`].
+pub(crate) trait ForegroundOps {
+    fn restore_or_show(&mut self);
+    fn set_foreground(&mut self) -> bool;
+    fn bring_to_top(&mut self);
+    fn pulse_topmost(&mut self);
+    fn current_thread(&self) -> u32;
+    fn owner_thread(&self) -> u32;
+    fn foreground_thread(&self) -> u32;
+    fn attach_thread_input(&mut self, from: u32, to: u32, attach: bool) -> bool;
+}
+
+/// Restores and brings a Windows app window to the foreground, falling back to
+/// `AttachThreadInput` and a `HWND_TOPMOST`/`HWND_NOTOPMOST` Z-order pulse when Windows
+/// rejects `SetForegroundWindow` (for example when the foreground window is null during toast
+/// dismissal, elevated, or the protocol launcher lacked `AllowSetForegroundWindow`).
+pub(crate) fn raise_window<O: ForegroundOps>(ops: &mut O) -> bool {
+    ops.restore_or_show();
+    if ops.set_foreground() {
+        return true;
+    }
+    let them = ops.foreground_thread();
+    if them != 0 {
+        let us = ops.current_thread();
+        let owner = ops.owner_thread();
+        let attached_us = us != 0 && us != them && ops.attach_thread_input(us, them, true);
+        let attached_owner =
+            owner != 0 && owner != them && owner != us && ops.attach_thread_input(owner, them, true);
+        let ok = if attached_us || attached_owner {
+            ops.bring_to_top();
+            ops.set_foreground()
+        } else {
+            false
+        };
+        if attached_owner {
+            ops.attach_thread_input(owner, them, false);
+        }
+        if attached_us {
+            ops.attach_thread_input(us, them, false);
+        }
+        if ok {
+            return true;
+        }
+    }
+    ops.pulse_topmost();
+    ops.bring_to_top();
+    ops.set_foreground()
 }
 
 #[cfg(test)]
