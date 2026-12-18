@@ -888,5 +888,12 @@ fn refresh_view_snapshot_grows_wiped_large_empty_buffer_with_guards() {
     assert_eq!(exact_dst.text.capacity(), 4096);
     exact.replace_text("");
     exact.refresh_view_snapshot_into(&mut exact_dst);
+    assert_eq!(exact_dst.text.capacity(), 4096);
+    exact.replace_text(&"z".repeat(200 * 1024));
+    exact.refresh_view_snapshot_into(&mut exact_dst);
+    assert!(exact_dst.text.capacity() >= 200 * 1024);
+    exact.replace_text("");
+    exact.refresh_view_snapshot_into(&mut exact_dst);
     assert_eq!(exact_dst.text.capacity(), 0);
+    assert!(exact_dst.text.is_empty());
 }
