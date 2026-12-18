@@ -758,3 +758,167 @@ fn virtual_rows_keeps_visible_sibling_below_expanding_fold_glide_after_invalidat
             .all(|e| e.key.as_deref() != Some("item-17") || e.exiting)
     );
 }
+
+/// Remount retries (`full_virtual_window = true`) and measurement retries whose `node_index` holds
+/// stale provisional indices after `recycle_pass()` must still keep a visible 201 pt sibling
+/// mounted below an expanding `fold_glide` row, while non-finite viewport/limit inputs return early.
+#[test]
+fn virtual_rows_fold_glide_retry_and_stale_node_index_keep_visible_sibling() {
+    struct State {
+        expanding_h: f32,
+    }
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        let list = col()
+            .w_full()
+            .key("items")
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                40,
+                40.0,
+                |_: &State, i| format!("item-{i}").into(),
+                |s: &State, i| {
+                    let h = match i {
+                        16 => s.expanding_h,
+                        17 => 201.0,
+                        _ => 40.0,
+                    };
+                    col()
+                        .w_full()
+                        .h(h)
+                        .fold_glide(rune_motion::Spring::new(0.30, 0.0))
+                        .child(el().key(format!("hdr-{i}")).w_full().h(40.0))
+                },
+            )
+            .virtual_rows_version(())
+            .virtual_overscan(0.5, 0.25);
+        col()
+            .key("vp")
+            .size(400.0, 400.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(list)
+    }
+    let dt = 1.0 / 60.0;
+    let start_expanding = || {
+        let mut rt = Runtime::new(
+            State { expanding_h: 40.0 },
+            view,
+            (400.0, 400.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.update(|_, tx| tx.scroll_to_instant("vp", 0.0, 480.0));
+        for _ in 0..40 {
+            rt.frame(dt);
+        }
+        rt.update(|s, tx| {
+            s.expanding_h = 2400.0;
+            tx.animated();
+            tx.keep_on_screen("hdr-16");
+        });
+        rt.frame(dt);
+        rt.core_mut().note_drawn_rows();
+        rt
+    };
+
+    // 1. Remount retry (`full_virtual_window = true`) uses `SelectBudget::None` over settled
+    //    heights and must still invoke `extend_for_active_growth` to keep item-17 mounted.
+    let mut rt_retry = start_expanding();
+    {
+        let (core, app) = rt_retry.split_mut();
+        let (m, text) = core.measurement(&app, true);
+        let outcome = m.remount_virtuals(
+            text,
+            crate::runtime::commit::remount::RemountBoundaryEnv::default(),
+            true,
+        );
+        assert!(matches!(
+            outcome,
+            crate::runtime::commit::remount::RemountOutcome::Measured(_)
+        ));
+    }
+    assert!(
+        rt_retry.core().commit.virtuals["vp/items"]
+            .range
+            .contains(&17),
+        "full_virtual_window = true remount retry must keep visible 201 pt sibling mounted"
+    );
+
+    // 2. Stale provisional `node_index` (wrong slot and out-of-bounds slot) falls back to scanning
+    //    committed `nodes` by `NodeId`, and non-finite viewport/offset inputs return early safely.
+    let rt_stale = start_expanding();
+    let core = rt_stale.core();
+    let list_idx = core
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.path == "vp/items")
+        .expect("list node");
+    let item16_id = core
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("item-16"))
+        .expect("item-16")
+        .id;
+    let item17_id = core
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("item-17"))
+        .expect("item-17")
+        .id;
+    assert_ne!(core.tree.nodes[0].id, item16_id);
+    let mut stale_index = core.tree.node_index.clone();
+    stale_index.insert(item16_id, 0);
+    stale_index.insert(item17_id, usize::MAX);
+
+    let mut v = core.commit.virtuals["vp/items"].clone();
+    v.select_with(
+        480.0,
+        false,
+        crate::el::virtual_list::SelectBudget::None,
+        true,
+    );
+    let shrunk = v.range.clone();
+    assert!(
+        !shrunk.contains(&17),
+        "settled-height select_with drops 201 pt sibling when overscan is 200 pt"
+    );
+
+    for (bad_vp, bad_off) in [
+        (f32::NAN, 480.0),
+        (f32::INFINITY, 480.0),
+        (400.0, f64::NAN),
+        (400.0, f64::INFINITY),
+        (400.0, f64::NEG_INFINITY),
+    ] {
+        let mut probe = v.clone();
+        probe.viewport = bad_vp;
+        crate::runtime::virtual_list::window::extend_for_active_growth(
+            &mut probe,
+            Some(list_idx),
+            &core.tree.nodes,
+            &stale_index,
+            Some(&core.motion),
+            bad_off,
+            false,
+        );
+        assert_eq!(probe.range, shrunk);
+    }
+
+    crate::runtime::virtual_list::window::extend_for_active_growth(
+        &mut v,
+        Some(list_idx),
+        &core.tree.nodes,
+        &stale_index,
+        Some(&core.motion),
+        480.0,
+        false,
+    );
+    assert!(
+        v.range.contains(&17),
+        "stale node_index fallback must keep visible 201 pt sibling mounted during fold_glide"
+    );
+}

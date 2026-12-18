@@ -10,7 +10,8 @@ use super::fill::{FillEffect, FillEvent};
 /// Returns immediately with zero allocations when pinned, non-growth (horizontal or grid), empty,
 /// already mounted through `row_count()`, or when no growth stack is actively moving or growing.
 #[inline]
-pub(crate) fn extend_for_active_growth(
+#[doc(hidden)]
+pub fn extend_for_active_growth(
     v: &mut crate::el::virtual_list::VirtualList,
     list: Option<usize>,
     nodes: &[Node],
@@ -21,7 +22,15 @@ pub(crate) fn extend_for_active_growth(
 ) {
     let rows = v.row_count();
     let (start, end) = (v.range.start, v.range.end);
-    if pinned || !v.uses_growth_rows() || v.viewport <= 0.0 || start >= end || end >= rows {
+    if pinned
+        || !v.uses_growth_rows()
+        || !v.viewport.is_finite()
+        || v.viewport <= 0.0
+        || !offset.is_finite()
+        || start >= end
+        || end >= rows
+        || (v.keep_mounted_up_to != 0 && v.keeps_all_mounted())
+    {
         return;
     }
     let Some(motion) = motion.filter(|m| !m.stacks.is_empty() && !m.grows.is_empty()) else {
@@ -33,6 +42,15 @@ pub(crate) fn extend_for_active_growth(
         .filter(|s| s.moving || s.growing || !s.nested_deficits.is_empty())
     else {
         return;
+    };
+    // `node_index` can describe a provisional retried pass after `recycle_pass()`, so fall back to
+    // scanning committed `nodes` by `NodeId` when the indexed slot misses.
+    let committed_node = |id: &NodeId| {
+        node_index
+            .get(id)
+            .and_then(|&ri| nodes.get(ri))
+            .filter(|n| n.id == *id)
+            .or_else(|| nodes.iter().find(|n| n.id == *id))
     };
     let presented_h = |id: &NodeId| {
         let g = motion.grows.get(id)?;
@@ -48,12 +66,7 @@ pub(crate) fn extend_for_active_growth(
         if stack.closing.contains_key(id) {
             continue;
         }
-        let Some(key) = node_index
-            .get(id)
-            .and_then(|&ri| nodes.get(ri))
-            .filter(|n| n.id == *id)
-            .and_then(|n| n.key.as_deref())
-        else {
+        let Some(key) = committed_node(id).and_then(|n| n.key.as_deref()) else {
             continue;
         };
         let Some(idx) = v.index_of(key).filter(|&idx| idx >= start && idx < end) else {
@@ -74,6 +87,9 @@ pub(crate) fn extend_for_active_growth(
     let limit = clamped + f64::from(v.viewport) * (1.0 + f64::from(v.overscan_vp()));
     let gap = f64::from(v.gap_val());
     let mut y = f64::from(v.pad_start()) + v.prefix(end) - deficit;
+    if !limit.is_finite() || !y.is_finite() {
+        return;
+    }
     let mut hi = end;
     while hi < rows && y < limit {
         let row_h = v
@@ -84,8 +100,8 @@ pub(crate) fn extend_for_active_growth(
                     if stack.closing.contains_key(id) {
                         return None;
                     }
-                    let node = node_index.get(id).and_then(|&ri| nodes.get(ri))?;
-                    if node.id == *id && node.key.as_deref() == Some(key.as_str()) {
+                    let node = committed_node(id)?;
+                    if node.key.as_deref() == Some(key.as_str()) {
                         presented_h(id)
                     } else {
                         None

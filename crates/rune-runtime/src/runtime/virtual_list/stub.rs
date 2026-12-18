@@ -85,7 +85,8 @@ pub mod window {
     use super::{MotionState, Node, NodeIndex, VL};
 
     #[inline]
-    pub(crate) fn extend_for_active_growth(
+    #[doc(hidden)]
+    pub fn extend_for_active_growth(
         _: &mut VL,
         _: Option<usize>,
         _: &[Node],
