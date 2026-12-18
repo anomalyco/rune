@@ -184,6 +184,13 @@ impl DateValue {
         labels.day_label(self)
     }
 
+    /// Returns the signed number of whole calendar days from `self` to `other`
+    /// (`other` minus `self`).
+    pub const fn days_until(self, other: DateValue) -> i64 {
+        days_from_civil(other.year, other.month, other.day)
+            - days_from_civil(self.year, self.month, self.day)
+    }
+
     /// Adds signed `days` to this civil date, returning `None` if the result falls outside
     /// `0001-01-01..=9999-12-31`.
     pub const fn add_days(self, days: i32) -> Option<DateValue> {

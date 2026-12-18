@@ -93,6 +93,20 @@ pub struct DatePickerState {
     range: CalendarRangeState,
 }
 
+/// Compares observable calendar state (`view`, `selected`, `phase`, `selection_mode`, and
+/// `range`), ignoring the private per-instance default-key `id`.
+impl PartialEq for DatePickerState {
+    fn eq(&self, other: &Self) -> bool {
+        self.view == other.view
+            && self.selected == other.selected
+            && self.phase == other.phase
+            && self.selection_mode == other.selection_mode
+            && self.range == other.range
+    }
+}
+
+impl Eq for DatePickerState {}
+
 impl Default for DatePickerState {
     fn default() -> Self {
         DatePickerState::new(None)
@@ -218,9 +232,24 @@ impl DatePickerState {
         self.range.active_range()
     }
 
-    /// The currently displayed calendar month.
+    /// The currently displayed (leading) calendar month.
     pub fn view_month(&self) -> CalendarMonth {
         self.view
+    }
+
+    /// Consecutive calendar months visible starting at [`Self::view_month`] when rendering `count`
+    /// months side by side (clamped to `1..=12` and stopping at `9999-12`).
+    pub fn visible_months(&self, count: usize) -> Vec<CalendarMonth> {
+        let count = count.clamp(1, 12);
+        let mut out = Vec::with_capacity(count);
+        for offset in 0..count {
+            if let Some(m) = self.view.add_months(offset as i32) {
+                out.push(m);
+            } else {
+                break;
+            }
+        }
+        out
     }
 
     /// Displayed year (`1..=9999`).
@@ -269,9 +298,16 @@ impl DatePickerState {
         }
     }
 
-    /// Cancels any in-progress range anchor (keeping any previously committed range intact).
+    /// Cancels any in-progress range anchor and transient hover/focus preview (keeping any
+    /// previously committed range intact).
     pub fn clear_range_anchor(&mut self) {
         self.range.clear_anchor();
+    }
+
+    /// Clears transient hover and keyboard range-preview endpoints without changing the committed
+    /// range or pending anchor.
+    pub fn clear_preview(&mut self) {
+        self.range.clear_preview();
     }
 
     /// Navigates the displayed calendar to `year`/`month` (clamped), keeping the focused day of
@@ -300,9 +336,31 @@ impl DatePickerState {
         };
     }
 
+    fn sync_view_for_date(&mut self, date: DateValue, visible_months: usize) {
+        let target = CalendarMonth::from_date(date);
+        if visible_months <= 1 {
+            self.view = target;
+            return;
+        }
+        let span = (visible_months - 1) as i32;
+        let last = self
+            .view
+            .add_months(span)
+            .unwrap_or(CalendarMonth::from_date(MAX_CIVIL_DATE));
+        if target < self.view {
+            self.view = target;
+        } else if target > last {
+            self.view = target
+                .add_months(-span)
+                .unwrap_or(CalendarMonth::from_date(MIN_CIVIL_DATE));
+        }
+    }
+
     fn update_keyboard_preview(&mut self, target: DateValue, constraints: &DateConstraints) {
-        if self.selection_mode == DateSelectionMode::Range && self.range.is_selecting() {
-            let valid = (!constraints.is_disabled(target)).then_some(target);
+        if self.selection_mode == DateSelectionMode::Range
+            && let Some(anchor) = self.range.anchor()
+        {
+            let valid = constraints.is_valid_range_end(anchor, target).then_some(target);
             self.range.set_preview_focus(valid);
         }
     }
@@ -325,9 +383,20 @@ impl DatePickerState {
         first_day_of_week: Weekday,
         constraints: &DateConstraints,
     ) -> Effects<DatePickerEffect> {
+        self.step_with_options(event, first_day_of_week, constraints, 1)
+    }
+
+    pub(crate) fn step_with_options(
+        &mut self,
+        event: DatePickerEvent,
+        first_day_of_week: Weekday,
+        constraints: &DateConstraints,
+        visible_months: usize,
+    ) -> Effects<DatePickerEffect> {
+        let visible_months = visible_months.clamp(1, 12);
         match event {
             DatePickerEvent::CellFocused(date) => {
-                self.view = CalendarMonth::from_date(date);
+                self.sync_view_for_date(date, visible_months);
                 self.phase = DatePickerPhase::Focused { focused: date };
                 self.update_keyboard_preview(date, constraints);
                 Effects::none()
@@ -340,11 +409,11 @@ impl DatePickerState {
             }
             DatePickerEvent::CellHovered(date) => {
                 if self.selection_mode == DateSelectionMode::Range {
-                    if constraints.is_disabled(date) {
-                        self.range.set_hovered(None);
-                    } else {
-                        self.range.set_hovered(Some(date));
-                    }
+                    let valid = match self.range.anchor() {
+                        Some(anchor) => constraints.is_valid_range_end(anchor, date),
+                        None => !constraints.is_disabled(date),
+                    };
+                    self.range.set_hovered(valid.then_some(date));
                 }
                 Effects::none()
             }
@@ -360,7 +429,7 @@ impl DatePickerState {
                     .add_days(days)
                     .unwrap_or(if days < 0 { MIN_CIVIL_DATE } else { MAX_CIVIL_DATE });
                 let target = constraints.clamp(raw);
-                self.view = CalendarMonth::from_date(target);
+                self.sync_view_for_date(target, visible_months);
                 self.phase = DatePickerPhase::Focused { focused: target };
                 self.update_keyboard_preview(target, constraints);
                 Effects::one(DatePickerEffect::FocusDate(target))
@@ -378,12 +447,13 @@ impl DatePickerState {
                     .add_months(delta)
                     .unwrap_or(if delta < 0 { MIN_CIVIL_DATE } else { MAX_CIVIL_DATE });
                 let target = constraints.clamp(raw);
-                self.view = CalendarMonth::from_date(target);
                 if focus_cell {
+                    self.sync_view_for_date(target, visible_months);
                     self.phase = DatePickerPhase::Focused { focused: target };
                     self.update_keyboard_preview(target, constraints);
                     Effects::one(DatePickerEffect::FocusDate(target))
                 } else {
+                    self.view = CalendarMonth::from_date(target);
                     self.set_focused_date(target);
                     if self.selection_mode == DateSelectionMode::Range {
                         self.range.set_hovered(None);
@@ -404,12 +474,13 @@ impl DatePickerState {
                     .add_years(delta)
                     .unwrap_or(if delta < 0 { MIN_CIVIL_DATE } else { MAX_CIVIL_DATE });
                 let target = constraints.clamp(raw);
-                self.view = CalendarMonth::from_date(target);
                 if focus_cell {
+                    self.sync_view_for_date(target, visible_months);
                     self.phase = DatePickerPhase::Focused { focused: target };
                     self.update_keyboard_preview(target, constraints);
                     Effects::one(DatePickerEffect::FocusDate(target))
                 } else {
+                    self.view = CalendarMonth::from_date(target);
                     self.set_focused_date(target);
                     if self.selection_mode == DateSelectionMode::Range {
                         self.range.set_hovered(None);
@@ -419,14 +490,14 @@ impl DatePickerState {
             }
             DatePickerEvent::StartOfWeek => {
                 let target = constraints.clamp(start_of_week(self.focused(), first_day_of_week));
-                self.view = CalendarMonth::from_date(target);
+                self.sync_view_for_date(target, visible_months);
                 self.phase = DatePickerPhase::Focused { focused: target };
                 self.update_keyboard_preview(target, constraints);
                 Effects::one(DatePickerEffect::FocusDate(target))
             }
             DatePickerEvent::EndOfWeek => {
                 let target = constraints.clamp(end_of_week(self.focused(), first_day_of_week));
-                self.view = CalendarMonth::from_date(target);
+                self.sync_view_for_date(target, visible_months);
                 self.phase = DatePickerPhase::Focused { focused: target };
                 self.update_keyboard_preview(target, constraints);
                 Effects::one(DatePickerEffect::FocusDate(target))
@@ -435,7 +506,7 @@ impl DatePickerState {
                 if constraints.is_disabled(date) {
                     return Effects::none();
                 }
-                self.view = CalendarMonth::from_date(date);
+                self.sync_view_for_date(date, visible_months);
                 self.phase = DatePickerPhase::Focused { focused: date };
                 match self.selection_mode {
                     DateSelectionMode::Single => {
@@ -443,8 +514,12 @@ impl DatePickerState {
                         Effects::one(DatePickerEffect::Selected(date))
                     }
                     DateSelectionMode::Range => {
-                        if self.range.anchor().is_some_and(|a| constraints.is_disabled(a)) {
-                            self.range.clear_anchor();
+                        if let Some(anchor) = self.range.anchor() {
+                            if constraints.is_disabled(anchor) {
+                                self.range.clear_anchor();
+                            } else if !constraints.is_valid_range_end(anchor, date) {
+                                return Effects::none();
+                            }
                         }
                         match self.range.pick(date) {
                             None => Effects::one(DatePickerEffect::RangeAnchor(date)),

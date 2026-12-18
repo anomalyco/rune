@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use super::labels::DateLabels;
 use super::picker_state::DatePickerEvent;
-use super::range::RangeRole;
+use super::range::{DateRange, RangeRole};
 use super::value::{DateValue, MAX_YEAR, MIN_YEAR, Weekday};
 
 /// Predicate for disabling individual dates (for example weekends or holidays).
@@ -197,12 +197,21 @@ pub const fn end_of_week(date: DateValue, first_day_of_week: Weekday) -> DateVal
     }
 }
 
+/// Maximum inclusive span (in days, ~10 years) scanned synchronously when
+/// `allow_disabled_in_range(false)` is paired with a custom [`DisabledDateFn`] predicate.
+/// Wider spans fail closed so hover and keyboard previews cannot stall the UI thread; when no
+/// custom predicate is set (only `min`/`max` bounds), spans of any length validate in `O(1)`.
+pub(crate) const MAX_DISABLED_SCAN_DAYS: u32 = 3_660;
+
 /// Normalized inclusive `min`/`max` bounds and optional custom disabled-date predicate.
 #[derive(Clone, Default)]
 pub(crate) struct DateConstraints {
     pub min: Option<DateValue>,
     pub max: Option<DateValue>,
     pub disabled: Option<DisabledDateFn>,
+    pub min_span: Option<u32>,
+    pub max_span: Option<u32>,
+    pub disallow_disabled_in_range: bool,
 }
 
 impl DateConstraints {
@@ -215,7 +224,62 @@ impl DateConstraints {
             (Some(lo), Some(hi)) if lo > hi => (Some(lo), Some(lo)),
             other => other,
         };
-        DateConstraints { min, max, disabled }
+        DateConstraints {
+            min,
+            max,
+            disabled,
+            min_span: None,
+            max_span: None,
+            disallow_disabled_in_range: false,
+        }
+    }
+
+    pub(crate) fn with_range_rules(
+        mut self,
+        min_span: Option<u32>,
+        max_span: Option<u32>,
+        allow_disabled_in_range: bool,
+    ) -> DateConstraints {
+        let (min_span, max_span) = match (min_span.map(|n| n.max(1)), max_span.map(|n| n.max(1))) {
+            (Some(lo), Some(hi)) if lo > hi => (Some(lo), Some(lo)),
+            other => other,
+        };
+        self.min_span = min_span;
+        self.max_span = max_span;
+        self.disallow_disabled_in_range = !allow_disabled_in_range;
+        self
+    }
+
+    pub(crate) fn is_valid_range_end(&self, anchor: DateValue, end: DateValue) -> bool {
+        if !self.in_bounds(anchor) || !self.in_bounds(end) {
+            return false;
+        }
+        let range = DateRange::new(anchor, end);
+        let span = range.len_days();
+        if self.min_span.is_some_and(|lo| span < lo) || self.max_span.is_some_and(|hi| span > hi) {
+            return false;
+        }
+        let Some(f) = &self.disabled else {
+            return true;
+        };
+        if self.disallow_disabled_in_range && span > MAX_DISABLED_SCAN_DAYS {
+            return false;
+        }
+        if f(anchor) || (end != anchor && f(end)) {
+            return false;
+        }
+        if self.disallow_disabled_in_range && span > 2 {
+            let mut cur = range.start;
+            while let Some(next) = cur.add_days(1)
+                && next < range.end
+            {
+                if f(next) {
+                    return false;
+                }
+                cur = next;
+            }
+        }
+        true
     }
 
     pub(crate) fn is_bounded(&self) -> bool {

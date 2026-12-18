@@ -1,10 +1,11 @@
 //! Inclusive date ranges ([`DateRange`]), cell role classification ([`RangeRole`]), and two-step
 //! anchor/preview/commit selection state ([`CalendarRangeState`]) for [`DatePicker`](super::DatePicker).
 
+use std::borrow::Cow;
 use std::fmt;
 use std::ops::RangeInclusive;
 
-use super::labels::DateLabels;
+use super::labels::{DEFAULT_RANGE_CANCELLED, DateLabels, default_range_cell_description};
 use super::value::DateValue;
 
 const fn is_after(a: DateValue, b: DateValue) -> bool {
@@ -123,6 +124,12 @@ impl DateRange {
         } else {
             RangeRole::Middle
         }
+    }
+
+    /// Number of inclusive calendar days in this range (`1` for a single-day range).
+    pub const fn len_days(self) -> u32 {
+        let n = self.normalized();
+        (n.start.days_until(n.end) + 1) as u32
     }
 
     /// Converts this range to a `std::ops::RangeInclusive<DateValue>`.
@@ -254,6 +261,7 @@ impl CalendarRangeState {
         let range = DateRange::new(anchor, date);
         self.committed = Some(range);
         self.preview_focus = None;
+        self.hovered = None;
         range
     }
 
@@ -273,16 +281,18 @@ impl CalendarRangeState {
     pub fn cancel_anchor(&mut self) -> bool {
         if self.anchor.take().is_some() {
             self.preview_focus = None;
+            self.hovered = None;
             true
         } else {
             false
         }
     }
 
-    /// Clears any in-progress anchor without changing the committed range.
+    /// Clears any in-progress anchor and transient preview without changing the committed range.
     pub fn clear_anchor(&mut self) {
         self.anchor = None;
         self.preview_focus = None;
+        self.hovered = None;
     }
 
     /// Updates the pointer-hovered date used for range preview.
@@ -314,24 +324,23 @@ impl CalendarRangeState {
     }
 }
 
-fn fmt_day(date: DateValue, labels: Option<&DateLabels>) -> String {
-    labels.map_or_else(|| date.full_label(), |l| l.day_label(date))
-}
-
 pub(crate) fn range_grid_status(
     range: &CalendarRangeState,
     labels: Option<&DateLabels>,
 ) -> Option<String> {
+    if let Some(l) = labels {
+        return l.range_grid_status(range);
+    }
     if let Some(anchor) = range.anchor() {
-        Some(format!("Range start {}, select end date", fmt_day(anchor, labels)))
+        Some(format!("Range start {}, select end date", anchor.full_label()))
     } else if let Some(committed) = range.selected() {
         if committed.is_single() {
-            Some(format!("Selected range {}", fmt_day(committed.start, labels)))
+            Some(format!("Selected range {}", committed.start.full_label()))
         } else {
             Some(format!(
                 "Selected range {} to {}",
-                fmt_day(committed.start, labels),
-                fmt_day(committed.end, labels),
+                committed.start.full_label(),
+                committed.end.full_label(),
             ))
         }
     } else {
@@ -339,32 +348,35 @@ pub(crate) fn range_grid_status(
     }
 }
 
-pub(crate) fn range_cell_description(role: RangeRole, preview: bool) -> Option<&'static str> {
-    match (role, preview) {
-        (RangeRole::None, _) => None,
-        (RangeRole::Start, false) => Some("Range start"),
-        (RangeRole::Middle, false) => Some("In selected range"),
-        (RangeRole::End, false) => Some("Range end"),
-        (RangeRole::Single, false) => Some("Range start and end"),
-        (RangeRole::Start, true) => Some("Range start preview"),
-        (RangeRole::Middle, true) => Some("In range preview"),
-        (RangeRole::End, true) => Some("Range end preview"),
-        (RangeRole::Single, true) => Some("Range start"),
+pub(crate) fn range_cell_description(
+    role: RangeRole,
+    preview: bool,
+    labels: Option<&DateLabels>,
+) -> Option<Cow<'_, str>> {
+    if let Some(l) = labels {
+        return l.range_cell_description(role, preview);
     }
+    default_range_cell_description(role, preview).map(Cow::Borrowed)
 }
 
 pub(crate) fn range_anchor_announcement(anchor: DateValue, labels: Option<&DateLabels>) -> String {
-    format!("Range start {}. Select end date.", fmt_day(anchor, labels))
+    if let Some(l) = labels {
+        return l.range_anchor_announcement(anchor);
+    }
+    format!("Range start {}. Select end date.", anchor.full_label())
 }
 
 pub(crate) fn range_commit_announcement(range: DateRange, labels: Option<&DateLabels>) -> String {
-    if range.is_single() {
-        format!("Selected range {}", fmt_day(range.start, labels))
-    } else {
-        format!(
-            "Selected range {} to {}",
-            fmt_day(range.start, labels),
-            fmt_day(range.end, labels),
-        )
+    if let Some(l) = labels {
+        return l.range_commit_announcement(range);
     }
+    if range.is_single() {
+        format!("Selected range {}", range.start.full_label())
+    } else {
+        format!("Selected range {} to {}", range.start.full_label(), range.end.full_label())
+    }
+}
+
+pub(crate) fn range_cancelled_announcement(labels: Option<&DateLabels>) -> &str {
+    labels.map_or(DEFAULT_RANGE_CANCELLED, DateLabels::range_cancelled_label)
 }
