@@ -30,7 +30,7 @@ pub(crate) use queue::{
 pub(crate) use png::decode_png_rgba;
 #[cfg(feature = "png")]
 pub(crate) use png::png_filter_overhead;
-#[cfg(all(feature = "svg-raster", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(feature = "svg-raster")]
 pub(crate) use raster::decode_svg_embedded_raster;
 #[cfg(any(
     feature = "png",

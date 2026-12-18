@@ -302,9 +302,12 @@ pub(super) fn decode_still_raster_with_limits(
     )))
 }
 
-/// Decodes embedded `data:image/{png,jpeg,gif,webp}` rasters inside SVG documents when `svg-raster`
-/// is enabled (omitted on browser `wasm32`, matching the `jpeg`/`gif`/`webp` codec contract).
-#[cfg(all(feature = "svg-raster", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+/// Decodes embedded `data:image/*` rasters inside SVG documents when `svg-raster` is enabled.
+///
+/// Supports PNG, JPEG, GIF, and WebP on native and non-browser `wasm32` targets. On browser
+/// `wasm32`, only PNG (via `rune-codecs::png`) is decoded synchronously; JPEG, GIF, and WebP are
+/// omitted to match the `jpeg`/`gif`/`webp` codec contract and return `Err`.
+#[cfg(feature = "svg-raster")]
 pub(crate) fn decode_svg_embedded_raster(
     bytes: &[u8],
     budget: ImageLimits,
@@ -314,16 +317,19 @@ pub(crate) fn decode_svg_embedded_raster(
             .expect("always alive")
             .map(StillRaster::into_rgba);
     }
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     if bytes.starts_with(&[0xff, 0xd8]) {
         return super::jpeg::decode_jpeg_alive(bytes, budget, None, &|| true)
             .expect("always alive")
             .map(StillRaster::into_rgba);
     }
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         return super::webp::decode_webp_alive(bytes, budget, None, &|| true)
             .expect("always alive")
             .map(StillRaster::into_rgba);
     }
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
         return super::gif::decode_gif(bytes, budget, None);
     }

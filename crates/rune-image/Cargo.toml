@@ -88,9 +88,10 @@ icc = []
 # natively via isolated `<img>` + Canvas 2D.
 svg = ["runtime", "dep:rune-svg", "rune-svg/svg"]
 # Embedded raster `<image>` / `<feImage>` decoding inside SVGs (PNG, JPEG, GIF, WebP).
-# Keep plain `svg` usable without extra raster decoders in stripped builds. No effect on browser
-# `wasm32`, matching `jpeg`, `gif`, and `webp` (disable `svg` to render SVGs with embedded rasters
-# through the browser's `<img>` + Canvas 2D path).
+# Keep plain `svg` usable without extra raster decoders in stripped builds. On browser `wasm32`,
+# only embedded PNG decoding (via `rune-codecs::png`) stays active; JPEG, GIF, and WebP are omitted
+# to match the `jpeg`, `gif`, and `webp` features (disable `svg` to render SVGs containing non-PNG
+# embedded rasters through the browser's `<img>` + Canvas 2D path).
 svg-raster = ["svg", "png", "jpeg", "gif", "webp"]
 # Opt-in SVG `<text>` rasterization using app-supplied font bytes (`SvgRasterOptions`,
 # `svg_rgba_with_options`) via `rune-svg/text`, isolated from host system fonts. Off by default

@@ -10,7 +10,7 @@
 use std::sync::{Arc, LazyLock, Mutex};
 
 use rune_svg::{CompileBudget, CompiledSvg, SvgOptions};
-#[cfg(all(feature = "svg-raster", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[cfg(feature = "svg-raster")]
 use rune_svg::DecodedRaster;
 
 #[cfg(any(
@@ -135,7 +135,7 @@ fn build_options(
                 .map_err(|e| rune_svg::SvgError::new(e.0))
         });
 
-    #[cfg(all(feature = "svg-raster", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+    #[cfg(feature = "svg-raster")]
     let raster_decode: Option<rune_svg::RasterDecodeFn> = if decode_rasters {
         Some(Arc::new(move |_mime: &str, data: &[u8]| {
             match crate::decode::decode_svg_embedded_raster(data, ImageLimits::new()) {
@@ -151,7 +151,7 @@ fn build_options(
         None
     };
 
-    #[cfg(any(not(feature = "svg-raster"), all(target_arch = "wasm32", target_os = "unknown")))]
+    #[cfg(not(feature = "svg-raster"))]
     let raster_decode: Option<rune_svg::RasterDecodeFn> = {
         let _ = decode_rasters;
         None
