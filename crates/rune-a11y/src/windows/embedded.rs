@@ -174,14 +174,16 @@ pub(super) fn cmp_resolved(
     a: &ResolvedEp<'_>,
     b: &ResolvedEp<'_>,
 ) -> ComResult<Ordering> {
-    let parts = |ep: &ResolvedEp<'_>| match ep {
-        ResolvedEp::DocStart(p) => (p, -2i8),
-        ResolvedEp::Embedded { anchor, .. } => (anchor, -1i8),
-        ResolvedEp::Text(p) => (p, 0i8),
-        ResolvedEp::DocEnd(p) => (p, 2i8),
-    };
-    let (pa, sa) = parts(a);
-    let (pb, sb) = parts(b);
+    fn ep_parts<'r, 't>(ep: &'r ResolvedEp<'t>) -> (&'r TextPosition<'t>, i8) {
+        match ep {
+            ResolvedEp::DocStart(p) => (p, -2i8),
+            ResolvedEp::Embedded { anchor, .. } => (anchor, -1i8),
+            ResolvedEp::Text(p) => (p, 0i8),
+            ResolvedEp::DocEnd(p) => (p, 2i8),
+        }
+    }
+    let (pa, sa) = ep_parts(a);
+    let (pb, sb) = ep_parts(b);
     Ok(pa
         .partial_cmp(pb)
         .ok_or_else(invalid_arg)?
@@ -227,7 +229,7 @@ fn next_preorder<'a>(
     mut cur: NodeRef<'a>,
     descend: bool,
 ) -> Option<NodeRef<'a>> {
-    if descend && !is_text_boundary(&cur) {
+    if descend && (cur.id() == root_id || !is_text_boundary(&cur)) {
         if let Some(first) = cur.children().next() {
             return Some(first);
         }
