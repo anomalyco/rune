@@ -871,3 +871,83 @@ fn deferred_popstate_blocks_later_immediate_popstate_until_flushed() {
     back.history_back();
     assert!(!back.is_clean_for_text_coalesce());
 }
+
+#[test]
+fn reentrant_popstate_during_host_one_flush_preserves_host_two_fifo() {
+    clear_live_page_url();
+    let _guard = LiveUrlGuard;
+
+    let hub = Rc::new(RefCell::new(UrlSyncHub::default()));
+    let seen1 = Rc::new(RefCell::new(Vec::<String>::new()));
+    let seen2 = Rc::new(RefCell::new(Vec::<String>::new()));
+    let h1_cell = Rc::new(Cell::new(0u64));
+    let h2_cell = Rc::new(Cell::new(0u64));
+
+    let hub_cb = hub.clone();
+    let seen1_cb = seen1.clone();
+    let h1_cb = h1_cell.clone();
+    let h2_cb = h2_cell.clone();
+    let h1 = hub.borrow_mut().register(move |href, is_popstate| {
+        assert!(is_popstate);
+        seen1_cb.borrow_mut().push(href.to_owned());
+        if href == "https://app.example/a" {
+            let id1 = h1_cb.get();
+            let id2 = h2_cb.get();
+            assert!(UrlSyncHub::has_pending_popstate_cell(&hub_cb, id1));
+            assert!(UrlSyncHub::has_pending_popstate_cell(&hub_cb, id2));
+            assert!(UrlSyncHub::deliver_or_defer_popstate_cell(
+                &hub_cb,
+                id1,
+                "https://app.example/b",
+                || panic!("host 1 must not receive B synchronously while flushing A"),
+            ));
+            assert!(UrlSyncHub::deliver_or_defer_popstate_cell(
+                &hub_cb,
+                id2,
+                "https://app.example/b",
+                || panic!("host 2 must not receive B synchronously before its queued A"),
+            ));
+        }
+        UrlSyncOutcome::Synced
+    });
+
+    let seen2_cb = seen2.clone();
+    let h2 = hub.borrow_mut().register(move |href, is_popstate| {
+        assert!(is_popstate);
+        seen2_cb.borrow_mut().push(href.to_owned());
+        UrlSyncOutcome::Synced
+    });
+    h1_cell.set(h1);
+    h2_cell.set(h2);
+
+    assert!(UrlSyncHub::defer_popstate_cell(
+        &hub,
+        h1,
+        "https://app.example/a"
+    ));
+    assert!(UrlSyncHub::defer_popstate_cell(
+        &hub,
+        h2,
+        "https://app.example/a"
+    ));
+
+    // First flush delivers the initial snapshot [A] to each host; B stays queued for next flush.
+    assert!(!UrlSyncHub::flush_cell(&hub));
+    assert_eq!(*seen1.borrow(), vec!["https://app.example/a"]);
+    assert_eq!(*seen2.borrow(), vec!["https://app.example/a"]);
+    assert!(UrlSyncHub::has_pending_popstate_cell(&hub, h1));
+    assert!(UrlSyncHub::has_pending_popstate_cell(&hub, h2));
+
+    // Second flush delivers [B] behind [A] in FIFO order on both hosts.
+    assert!(!UrlSyncHub::flush_cell(&hub));
+    assert_eq!(
+        *seen1.borrow(),
+        vec!["https://app.example/a", "https://app.example/b"]
+    );
+    assert_eq!(
+        *seen2.borrow(),
+        vec!["https://app.example/a", "https://app.example/b"]
+    );
+    assert!(!UrlSyncHub::has_pending_popstate_cell(&hub, h1));
+    assert!(!UrlSyncHub::has_pending_popstate_cell(&hub, h2));
+}

@@ -250,6 +250,24 @@ struct UrlSyncHost {
     id: u64,
     sync: UrlSyncFn,
     pending_popstates: Vec<std::rc::Rc<str>>,
+    flushing: bool,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+struct HostFlushGuard<'a> {
+    hub: &'a std::cell::RefCell<UrlSyncHub>,
+    host_id: u64,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl Drop for HostFlushGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut h) = self.hub.try_borrow_mut()
+            && let Some(host) = h.hosts.iter_mut().find(|entry| entry.id == self.host_id)
+        {
+            host.flushing = false;
+        }
+    }
 }
 
 /// Multi-host URL sync registry shared across the primary web app and every mounted sibling
@@ -286,6 +304,7 @@ impl UrlSyncHub {
             id,
             sync: std::rc::Rc::new(sync),
             pending_popstates: Vec::new(),
+            flushing: false,
         });
         id
     }
@@ -324,9 +343,9 @@ impl UrlSyncHub {
 
     /// Returns whether `host_id` currently has queued deferred `popstate` URLs waiting to flush.
     pub(crate) fn has_pending_popstate(&self, host_id: u64) -> bool {
-        self.hosts
-            .iter()
-            .any(|entry| entry.id == host_id && !entry.pending_popstates.is_empty())
+        self.hosts.iter().any(|entry| {
+            entry.id == host_id && (entry.flushing || !entry.pending_popstates.is_empty())
+        })
     }
 
     /// Returns whether `host_id` currently has queued deferred `popstate` URLs waiting to flush.
@@ -374,56 +393,68 @@ impl UrlSyncHub {
     /// Flushes queued per-host `popstate` events in FIFO order, then any deferred programmatic URL
     /// synchronization using the latest live URL. Returns `true` if a host is still borrowed.
     pub(crate) fn flush_cell(hub: &std::cell::RefCell<Self>) -> bool {
-        let (pending_url, popstate_batch) = {
+        let (pending_url, pending_hosts) = {
             let mut h = hub.borrow_mut();
             let pending_url = h.pending_url.take();
-            let mut batch = Vec::new();
-            for host in &mut h.hosts {
-                if !host.pending_popstates.is_empty() {
-                    batch.push((
-                        host.id,
-                        host.sync.clone(),
-                        std::mem::take(&mut host.pending_popstates),
-                    ));
-                }
-            }
-            (pending_url, batch)
+            let pending_hosts: Vec<(u64, usize)> = h
+                .hosts
+                .iter()
+                .filter(|host| !host.flushing && !host.pending_popstates.is_empty())
+                .map(|host| (host.id, host.pending_popstates.len()))
+                .collect();
+            (pending_url, pending_hosts)
         };
-        if pending_url.is_none() && popstate_batch.is_empty() {
+        if pending_url.is_none() && pending_hosts.is_empty() {
             return false;
         }
-        let mut gone = Vec::new();
-        let mut restore: Vec<(u64, Vec<std::rc::Rc<str>>)> = Vec::new();
         let mut deferred = false;
-        for (id, sync, popstates) in popstate_batch {
-            let mut iter = popstates.into_iter();
-            while let Some(url_rc) = iter.next() {
+        for (id, mut remaining) in pending_hosts {
+            let _guard = {
+                let mut h = hub.borrow_mut();
+                let Some(host) = h
+                    .hosts
+                    .iter_mut()
+                    .find(|entry| entry.id == id && !entry.flushing)
+                else {
+                    continue;
+                };
+                host.flushing = true;
+                HostFlushGuard { hub, host_id: id }
+            };
+            while remaining > 0 {
+                let next = {
+                    let mut h = hub.borrow_mut();
+                    h.hosts
+                        .iter_mut()
+                        .find(|entry| entry.id == id)
+                        .and_then(|host| {
+                            if host.pending_popstates.is_empty() {
+                                None
+                            } else {
+                                let url_rc = host.pending_popstates.remove(0);
+                                Some((host.sync.clone(), url_rc))
+                            }
+                        })
+                };
+                let Some((sync, url_rc)) = next else {
+                    break;
+                };
+                remaining -= 1;
                 match sync(url_rc.as_ref(), true) {
                     UrlSyncOutcome::Synced => {}
                     UrlSyncOutcome::Deferred => {
                         deferred = true;
-                        let mut rem = Vec::with_capacity(1 + iter.len());
-                        rem.push(url_rc);
-                        rem.extend(iter);
-                        restore.push((id, rem));
+                        let mut h = hub.borrow_mut();
+                        if let Some(host) = h.hosts.iter_mut().find(|entry| entry.id == id) {
+                            host.pending_popstates.insert(0, url_rc);
+                            cap_popstates(&mut host.pending_popstates);
+                        }
                         break;
                     }
                     UrlSyncOutcome::Gone => {
-                        gone.push(id);
+                        hub.borrow_mut().hosts.retain(|entry| entry.id != id);
                         break;
                     }
-                }
-            }
-        }
-        if !gone.is_empty() || !restore.is_empty() {
-            let mut h = hub.borrow_mut();
-            if !gone.is_empty() {
-                h.hosts.retain(|entry| !gone.contains(&entry.id));
-            }
-            for (id, rem) in restore {
-                if let Some(host) = h.hosts.iter_mut().find(|entry| entry.id == id) {
-                    host.pending_popstates.splice(0..0, rem);
-                    cap_popstates(&mut host.pending_popstates);
                 }
             }
         }
