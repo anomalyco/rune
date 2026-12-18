@@ -13,8 +13,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use rune::{
-    Anim, Cx, Drag, DragHandler, El, FlingRule, Live, Phase, ScrollSpec, Spring, StateAccess, SwipeEdge, Transition,
-    Tx, TxHandler, col, el, row, text,
+    Anim, ArenaDecision, ArenaEvent, ArenaMember, ArenaOutput, ArenaPointerKind, ArenaResolution, ContactTracker, Cx,
+    Drag, DragHandler, El, FlingRule, GestureArenaHandler, GesturePhase, Live, Phase, RecognizerOutput, ScrollSpec,
+    Spring, StateAccess, SwipeEdge, Transition, Tx, TxHandler, col, el, row, text,
 };
 
 pub use rune_headless::drawer::{
@@ -26,13 +27,190 @@ use crate::{ControlSize, IconButton, IconButtonVariant, Kit, nonblank};
 
 const DEFAULT_PADDING: f32 = 16.0;
 const KEPT_DRAWERS: usize = 64;
+const POINTER_EDGE_SLOP: f32 = 8.0;
 
 type DrawerLens = Rc<dyn for<'a> Fn(StateAccess<'a>) -> Option<&'a mut DrawerState>>;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum EdgePanPhase {
+    Idle,
+    Armed { contact_id: u64, origin: (f32, f32) },
+    Active { contact_id: u64, prev: (f32, f32), total: (f32, f32), last_time: f64 },
+    Done,
+}
+
+/// Mouse/pen-only horizontal edge-pan recognizer with movement slop matching `El::on_edge_drag`.
+///
+/// Leaves `Down` pending so clicks within `POINTER_EDGE_SLOP` (and vertical or outward drags)
+/// pass straight through to underlying controls; only inward horizontal travel past slop accepts
+/// and cancels the competing press. Touch contacts reject immediately so `El::on_edge_drag` stays
+/// the sole touch edge handler.
+struct PointerEdgePanRecognizer {
+    open_sign: f32,
+    slop: f32,
+    arena_won: bool,
+    phase: EdgePanPhase,
+    pending: Vec<RecognizerOutput>,
+}
+
+impl PointerEdgePanRecognizer {
+    fn new(open_sign: f32) -> Self {
+        Self { open_sign, slop: POINTER_EDGE_SLOP, arena_won: false, phase: EdgePanPhase::Idle, pending: Vec::new() }
+    }
+
+    fn emit(&mut self, item: RecognizerOutput, out: &mut Vec<RecognizerOutput>) {
+        if self.arena_won {
+            out.push(item);
+        } else {
+            self.pending.push(item);
+        }
+    }
+
+    fn reject(&mut self) -> ArenaDecision {
+        self.phase = EdgePanPhase::Done;
+        ArenaDecision::Reject
+    }
+}
+
+fn pan_out(
+    phase: GesturePhase,
+    pos: (f32, f32),
+    d: (f32, f32),
+    total: (f32, f32),
+    time: f64,
+    cancelled: bool,
+) -> RecognizerOutput {
+    RecognizerOutput::Pan { phase, pos, dx: d.0, dy: d.1, total_dx: total.0, total_dy: total.1, time, cancelled }
+}
+
+impl ArenaMember for PointerEdgePanRecognizer {
+    fn name(&self) -> &'static str {
+        "drawer_pointer_edge_pan"
+    }
+
+    fn on_event(
+        &mut self,
+        event: &ArenaEvent,
+        contacts: &ContactTracker,
+        out: &mut Vec<RecognizerOutput>,
+    ) -> ArenaDecision {
+        let ArenaEvent::Pointer(ev) = *event else {
+            return ArenaDecision::Pending;
+        };
+        match self.phase {
+            EdgePanPhase::Idle => {
+                if ev.kind == ArenaPointerKind::Down {
+                    if ev.touch || contacts.len() > 1 {
+                        return self.reject();
+                    }
+                    self.phase = EdgePanPhase::Armed { contact_id: ev.contact_id, origin: ev.pos };
+                }
+                ArenaDecision::Pending
+            }
+            EdgePanPhase::Armed { contact_id, origin } => {
+                if ev.touch || contacts.len() > 1 {
+                    return self.reject();
+                }
+                if ev.contact_id != contact_id {
+                    return ArenaDecision::Pending;
+                }
+                match ev.kind {
+                    ArenaPointerKind::Move => {
+                        let (dx0, dy0) = (ev.pos.0 - origin.0, ev.pos.1 - origin.1);
+                        if !dx0.is_finite() || !dy0.is_finite() {
+                            return ArenaDecision::Pending;
+                        }
+                        let (inward, ay) = (dx0 * self.open_sign, dy0.abs());
+                        if inward > self.slop && inward > ay {
+                            let excess = (inward - self.slop) * self.open_sign;
+                            self.phase = EdgePanPhase::Active {
+                                contact_id,
+                                prev: ev.pos,
+                                total: (excess, dy0),
+                                last_time: ev.time,
+                            };
+                            self.emit(
+                                pan_out(GesturePhase::Began, origin, (0.0, 0.0), (0.0, 0.0), ev.time, false),
+                                out,
+                            );
+                            self.emit(
+                                pan_out(GesturePhase::Moved, ev.pos, (excess, dy0), (excess, dy0), ev.time, false),
+                                out,
+                            );
+                            if self.arena_won { ArenaDecision::Pending } else { ArenaDecision::Accept }
+                        } else if ay > self.slop || -inward > self.slop {
+                            self.reject()
+                        } else {
+                            ArenaDecision::Pending
+                        }
+                    }
+                    ArenaPointerKind::Up | ArenaPointerKind::Cancel => self.reject(),
+                    ArenaPointerKind::Down => ArenaDecision::Pending,
+                }
+            }
+            EdgePanPhase::Active { contact_id, prev, total, .. } => {
+                if ev.contact_id != contact_id {
+                    return ArenaDecision::Pending;
+                }
+                match ev.kind {
+                    ArenaPointerKind::Move => {
+                        let (dx, dy) = (ev.pos.0 - prev.0, ev.pos.1 - prev.1);
+                        if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
+                            return ArenaDecision::Pending;
+                        }
+                        let next_total = (total.0 + dx, total.1 + dy);
+                        self.phase =
+                            EdgePanPhase::Active { contact_id, prev: ev.pos, total: next_total, last_time: ev.time };
+                        self.emit(pan_out(GesturePhase::Moved, ev.pos, (dx, dy), next_total, ev.time, false), out);
+                        ArenaDecision::Pending
+                    }
+                    ArenaPointerKind::Up | ArenaPointerKind::Cancel => {
+                        let cancelled = ev.kind == ArenaPointerKind::Cancel;
+                        self.phase = EdgePanPhase::Done;
+                        self.emit(pan_out(GesturePhase::Ended, ev.pos, (0.0, 0.0), total, ev.time, cancelled), out);
+                        ArenaDecision::Pending
+                    }
+                    ArenaPointerKind::Down => ArenaDecision::Pending,
+                }
+            }
+            EdgePanPhase::Done => ArenaDecision::Pending,
+        }
+    }
+
+    fn on_resolve(&mut self, resolution: ArenaResolution, out: &mut Vec<RecognizerOutput>) {
+        match resolution {
+            ArenaResolution::Accepted => {
+                self.arena_won = true;
+                out.append(&mut self.pending);
+            }
+            ArenaResolution::Rejected => {
+                self.pending.clear();
+                self.phase = EdgePanPhase::Done;
+            }
+            ArenaResolution::Cancelled => {
+                self.pending.clear();
+                if self.arena_won
+                    && let EdgePanPhase::Active { prev, total, last_time, .. } = self.phase
+                {
+                    out.push(pan_out(GesturePhase::Ended, prev, (0.0, 0.0), total, last_time, true));
+                }
+                self.phase = EdgePanPhase::Done;
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        self.arena_won = false;
+        self.phase = EdgePanPhase::Idle;
+        self.pending.clear();
+    }
+}
 
 struct LiveDrawer {
     offset: Live<[f32; 2]>,
     scrim_opacity: Live<f32>,
     drag_active: Cell<bool>,
+    opened_interactively: Cell<bool>,
     last_commit: Cell<u64>,
 }
 
@@ -42,6 +220,7 @@ impl LiveDrawer {
             offset: Live::new([0.0, 0.0]),
             scrim_opacity: Live::new(0.0),
             drag_active: Cell::new(false),
+            opened_interactively: Cell::new(false),
             last_commit: Cell::new(commit),
         }
     }
@@ -188,8 +367,9 @@ impl Drawer {
         self.fling = Some(rule);
         self
     }
-    /// Opts into a transparent pointer (mouse/pen) edge-drag strip in addition to touch
-    /// `El::on_edge_drag` when attaching via [`Self::attach_edge_swipe`]. Defaults to `false`.
+    /// Opts into a movement-gated pointer (mouse/pen) edge-drag strip (`GestureArena` pan slop) in
+    /// addition to touch `El::on_edge_drag` when attaching via [`Self::attach_edge_swipe`]. Clicks
+    /// within slop, hover, and wheel events pass through to underlying controls. Defaults to `false`.
     pub fn pointer_edge_drag(mut self, enabled: bool) -> Self {
         self.pointer_edge_drag = enabled;
         self
@@ -284,6 +464,26 @@ impl Drawer {
         cfg
     }
 
+    fn drag_ctx(
+        &self,
+        opening: bool,
+        cfg: DrawerConfig,
+        panel_w: f32,
+        reduced: bool,
+        slot: &Rc<LiveDrawer>,
+    ) -> Option<DragCtx> {
+        Some(DragCtx {
+            lens: self.lens.clone()?,
+            on_open: self.on_open.clone(),
+            on_close: self.on_close.clone(),
+            slot: Rc::clone(slot),
+            opening,
+            cfg,
+            panel_w,
+            reduced,
+        })
+    }
+
     fn make_drag_handler(
         &self,
         opening: bool,
@@ -292,78 +492,32 @@ impl Drawer {
         reduced: bool,
         slot: &Rc<LiveDrawer>,
     ) -> Option<DragHandler> {
-        let (lens, on_open, on_close, slot) =
-            (self.lens.clone()?, self.on_open.clone(), self.on_close.clone(), Rc::clone(slot));
-        Some(DragHandler::from_erased(move |mut state: StateAccess<'_>, d: &mut Drag, tx: &mut Tx| {
+        let ctx = self.drag_ctx(opening, cfg, panel_w, reduced, slot)?;
+        Some(DragHandler::from_erased(move |state: StateAccess<'_>, d: &mut Drag, tx: &mut Tx| {
             let now = tx.clock();
-            match d.phase {
-                Phase::Down => {
-                    let Some(drawer) = lens(state) else { return };
-                    if opening && drawer.is_open() {
-                        return;
-                    }
-                    if !opening && !drawer.is_open() {
-                        return;
-                    }
-                    drawer.set_config(cfg);
-                    drop(drawer.step(DrawerEvent::DragStart { opening, now }));
-                    slot.drag_active.set(true);
-                    slot.snap(drawer.visual_offset_x(panel_w), drawer.scrim_opacity());
-                    // When opening from closed, let one view rebuild mount the drawer into `layer`.
-                    if !opening {
-                        tx.live_only();
-                    }
-                }
-                Phase::Move => {
-                    let Some(drawer) = lens(state) else { return };
-                    if !drawer.is_dragging() {
-                        tx.live_only();
-                        return;
-                    }
-                    drop(drawer.step(DrawerEvent::DragMove { dx: d.dx, panel_width: panel_w, now }));
-                    slot.snap(drawer.visual_offset_x(panel_w), drawer.scrim_opacity());
-                    tx.live_only();
-                }
-                Phase::Up if d.cancelled() => {
-                    let (target_x, target_scrim) = {
-                        let Some(drawer) = lens(state) else { return };
-                        drop(drawer.step(DrawerEvent::DragCancel));
-                        let x = if drawer.is_open() { 0.0 } else { drawer.closed_offset_x(panel_w) };
-                        (x, if drawer.is_open() { 1.0 } else { 0.0 })
-                    };
-                    slot.drag_active.set(false);
-                    slot.set_with_velocity(reduced, target_x, target_scrim, 0.0);
-                }
-                Phase::Up => {
-                    let raw_vx = d.velocity()[0];
-                    let vel_opt = (raw_vx.is_finite() && raw_vx.abs() > 1e-2).then_some(raw_vx);
-                    let (mut opened, mut dismissed) = (false, false);
-                    let (target_x, target_scrim, release_vx) = {
-                        let Some(drawer) = lens(state.reborrow()) else { return };
-                        for eff in drawer.step(DrawerEvent::DragEnd {
-                            dx: d.dx,
-                            panel_width: panel_w,
-                            now,
-                            velocity_x: vel_opt,
-                        }) {
-                            match eff {
-                                DrawerEffect::Opened => opened = true,
-                                DrawerEffect::Dismissed => dismissed = true,
-                                DrawerEffect::SnappedOpen | DrawerEffect::SnappedClosed => {}
-                            }
-                        }
-                        let x = if drawer.is_open() { 0.0 } else { drawer.closed_offset_x(panel_w) };
-                        (x, if drawer.is_open() { 1.0 } else { 0.0 }, drawer.last_release_velocity())
-                    };
-                    slot.drag_active.set(false);
-                    slot.set_with_velocity(reduced, target_x, target_scrim, release_vx);
-                    if opened && let Some(cb) = &on_open {
-                        cb.call(state, tx);
-                    } else if dismissed && let Some(cb) = &on_close {
-                        cb.call(state, tx);
-                    }
-                }
-            }
+            ctx.step(state, d.phase, d.dx, now, d.cancelled(), Some(d.velocity()[0]), tx);
+        }))
+    }
+
+    fn make_pointer_edge_handler(
+        &self,
+        cfg: DrawerConfig,
+        panel_w: f32,
+        reduced: bool,
+        slot: &Rc<LiveDrawer>,
+    ) -> Option<GestureArenaHandler> {
+        let ctx = self.drag_ctx(true, cfg, panel_w, reduced, slot)?;
+        Some(GestureArenaHandler::from_erased(move |state: StateAccess<'_>, out: ArenaOutput, tx: &mut Tx| {
+            let RecognizerOutput::Pan { phase, total_dx, time, cancelled, .. } = out.output else {
+                return;
+            };
+            let now = if time.is_finite() { time } else { tx.clock() };
+            let drag_phase = match phase {
+                GesturePhase::Began => Phase::Down,
+                GesturePhase::Moved => Phase::Move,
+                GesturePhase::Ended => Phase::Up,
+            };
+            ctx.step(state, drag_phase, total_dx, now, cancelled, None, tx);
         }))
     }
 
@@ -384,7 +538,10 @@ impl Drawer {
         let edge = cfg.effective_edge();
         let edge_w = cfg.sanitized_edge_width();
         root = root.on_edge_drag_handler(edge, edge_w, handler.clone());
-        if self.pointer_edge_drag {
+        if self.pointer_edge_drag
+            && let Some(arena_handler) = self.make_pointer_edge_handler(cfg, panel_w, reduced, &slot)
+        {
+            let open_sign = cfg.open_sign();
             let strip = match edge {
                 SwipeEdge::Right => el().pin(None, Some(0.0), Some(0.0), Some(0.0)),
                 _ => el().pin(Some(0.0), Some(0.0), None, Some(0.0)),
@@ -393,8 +550,14 @@ impl Drawer {
             .w(edge_w)
             .h_full()
             .unmirrored()
-            .claims_drag_axis(true)
-            .on_drag_handler(handler);
+            .hover_passes_below()
+            .wheel_passes_below()
+            .on_gesture_arena_handler(
+                move |arena| {
+                    arena.add(PointerEdgePanRecognizer::new(open_sign));
+                },
+                arena_handler,
+            );
             root = root.child(strip);
         }
         root
@@ -409,9 +572,10 @@ impl Drawer {
         let panel_w = cfg.panel_width(vw);
         let reduced = self.reduced_motion || self.state.reduced_motion() || cx.is_reduced_motion();
         let slot = live_slot(&self.key);
-        let closed_x = self.state.closed_offset_x(panel_w);
+        let closed_x = -cfg.open_sign() * panel_w;
 
         if !self.state.is_visible() {
+            slot.opened_interactively.set(false);
             if slot.drag_active.replace(false)
                 || reduced
                 || slot.offset.get() != [closed_x, 0.0]
@@ -448,6 +612,7 @@ impl Drawer {
                         notify = d.close().into_iter().any(|e| matches!(e, DrawerEffect::Dismissed));
                     }
                     slot_c.drag_active.set(false);
+                    slot_c.opened_interactively.set(false);
                     slot_c.set_with_velocity(reduced, closed_x, 0.0, 0.0);
                     if notify && let Some(cb) = &on_close {
                         cb.call(state, tx);
@@ -549,8 +714,16 @@ impl Drawer {
         if let Some(drag) = dismiss_handler {
             drawer_el = drawer_el.touch_drag_axis(true).claims_drag_axis(true).on_drag_handler(drag);
         }
+        // Suppress the full-width entrance offset when opening interactively so `live_offset`
+        // and presence transition are not summed together by the scene frame builder.
+        let interactive_open =
+            matches!(self.state.phase(), DrawerPhase::DraggingOpen { .. }) || slot.opened_interactively.get();
         drawer_el = if reduced {
             drawer_el.transition(Transition::none()).instant_changes()
+        } else if interactive_open {
+            drawer_el
+                .transition(Transition::asymmetric(Transition::identity(), Transition::offset(closed_x, 0.0)))
+                .transition_motion(Anim::INSTANT, anim)
         } else {
             drawer_el.transition(Transition::offset(closed_x, 0.0)).transition_motion(anim, anim)
         };
@@ -571,6 +744,10 @@ impl Drawer {
             .a11y_hidden();
         backdrop = if reduced {
             backdrop.transition(Transition::none())
+        } else if interactive_open {
+            backdrop
+                .transition(Transition::asymmetric(Transition::identity(), Transition::opacity()))
+                .transition_motion(Anim::INSTANT, anim)
         } else {
             backdrop.transition(Transition::opacity()).transition_motion(anim, anim)
         };
@@ -580,3 +757,97 @@ impl Drawer {
         );
     }
 }
+
+struct DragCtx {
+    lens: DrawerLens,
+    on_open: Option<TxHandler>,
+    on_close: Option<TxHandler>,
+    slot: Rc<LiveDrawer>,
+    opening: bool,
+    cfg: DrawerConfig,
+    panel_w: f32,
+    reduced: bool,
+}
+
+impl DragCtx {
+    fn step(
+        &self,
+        mut state: StateAccess<'_>,
+        phase: Phase,
+        dx: f32,
+        now: f64,
+        cancelled: bool,
+        raw_vx: Option<f32>,
+        tx: &mut Tx,
+    ) {
+        let closed_x = -self.cfg.open_sign() * self.panel_w;
+        match phase {
+            Phase::Down => {
+                let Some(drawer) = (self.lens)(state) else { return };
+                if (self.opening && drawer.is_open()) || (!self.opening && !drawer.is_open()) {
+                    return;
+                }
+                drawer.set_config(self.cfg);
+                drop(drawer.step(DrawerEvent::DragStart { opening: self.opening, now }));
+                self.slot.drag_active.set(true);
+                if self.opening {
+                    self.slot.opened_interactively.set(true);
+                }
+                self.slot.snap(drawer.visual_offset_x(self.panel_w), drawer.scrim_opacity());
+                // When opening from closed, let one view rebuild mount the drawer into `layer`.
+                if !self.opening {
+                    tx.live_only();
+                }
+            }
+            Phase::Move => {
+                let Some(drawer) = (self.lens)(state) else { return };
+                if !drawer.is_dragging() {
+                    tx.live_only();
+                    return;
+                }
+                drop(drawer.step(DrawerEvent::DragMove { dx, panel_width: self.panel_w, now }));
+                self.slot.snap(drawer.visual_offset_x(self.panel_w), drawer.scrim_opacity());
+                tx.live_only();
+            }
+            Phase::Up if cancelled => {
+                let (target_x, target_scrim) = {
+                    let Some(drawer) = (self.lens)(state) else { return };
+                    drop(drawer.step(DrawerEvent::DragCancel));
+                    let open = drawer.is_open();
+                    (if open { 0.0 } else { closed_x }, if open { 1.0 } else { 0.0 })
+                };
+                self.slot.drag_active.set(false);
+                self.slot.set_with_velocity(self.reduced, target_x, target_scrim, 0.0);
+            }
+            Phase::Up => {
+                let vel_opt = raw_vx.filter(|v| v.is_finite() && v.abs() > 1e-2);
+                let (mut opened, mut dismissed) = (false, false);
+                let (target_x, target_scrim, release_vx) = {
+                    let Some(drawer) = (self.lens)(state.reborrow()) else { return };
+                    for eff in
+                        drawer.step(DrawerEvent::DragEnd { dx, panel_width: self.panel_w, now, velocity_x: vel_opt })
+                    {
+                        match eff {
+                            DrawerEffect::Opened => opened = true,
+                            DrawerEffect::Dismissed => dismissed = true,
+                            DrawerEffect::SnappedOpen | DrawerEffect::SnappedClosed => {}
+                        }
+                    }
+                    let open = drawer.is_open();
+                    (if open { 0.0 } else { closed_x }, if open { 1.0 } else { 0.0 }, drawer.last_release_velocity())
+                };
+                self.slot.drag_active.set(false);
+                self.slot.set_with_velocity(self.reduced, target_x, target_scrim, release_vx);
+                if opened && let Some(cb) = &self.on_open {
+                    cb.call(state, tx);
+                } else if dismissed && let Some(cb) = &self.on_close {
+                    cb.call(state, tx);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "drawer_tests.rs"]
+mod tests;
