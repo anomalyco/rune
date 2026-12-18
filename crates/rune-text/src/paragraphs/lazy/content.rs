@@ -592,17 +592,12 @@ impl LazyContent {
 
     fn finalize_pieces(mut out: Vec<LazyPiece>, full_new: &str) -> Self {
         let new_len = full_new.len();
-        if out.len() > MAX_PIECES {
-            if !try_partial_compact(&mut out, full_new) {
-                note_whole_compaction(new_len);
-                return Self::whole(Rc::from(full_new));
-            }
-        } else {
-            let backing_bytes = unique_backing_bytes(&out);
-            if backing_bytes > 0 && new_len.saturating_mul(2) < backing_bytes {
-                note_whole_compaction(new_len);
-                return Self::whole(Rc::from(full_new));
-            }
+        let backing_bytes = unique_backing_bytes(&out);
+        if (backing_bytes > 0 && new_len.saturating_mul(2) < backing_bytes)
+            || (out.len() > MAX_PIECES && !try_partial_compact(&mut out, full_new))
+        {
+            note_whole_compaction(new_len);
+            return Self::whole(Rc::from(full_new));
         }
         let mut doc_end = 0u32;
         for p in &mut out {

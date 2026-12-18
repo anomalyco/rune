@@ -340,8 +340,9 @@ fn partial_compaction_waiting_layout_stays_bit_exact_to_cold_build() {
     );
 
     let drained_inc = finish_fill(&mut ts, pl);
+    let mut cold_ts = local_text_system();
     let cold_raw = expect_pl(
-        ts.layout_text_owned(
+        cold_ts.layout_text_owned(
             &editor_input(&doc, style),
             true,
             scale,
@@ -351,6 +352,52 @@ fn partial_compaction_waiting_layout_stays_bit_exact_to_cold_build() {
         ),
         "cold",
     );
-    let drained_cold = finish_fill(&mut ts, cold_raw);
+    let drained_cold = finish_fill(&mut cold_ts, cold_raw);
     assert_layouts_bit_exact(&drained_inc, &drained_cold, "post-partial-compaction");
+}
+
+#[test]
+fn live_ratio_guard_runs_before_partial_compaction_over_piece_limit() {
+    let orig_len = 2 * 1024 * 1024;
+    let chunk_len = 20 * 1024;
+    let keep = 8 * 1024;
+
+    let mut doc = "a".repeat(orig_len);
+    let mut lc = lazy::LazyContent::whole(Rc::from(doc.as_str()));
+    assert_eq!(lc.piece_count(), 1);
+
+    let _ = lazy::take_compaction_stats();
+    for i in 0..31usize {
+        let ch = (b'b' + (i % 25) as u8) as char;
+        let chunk = std::iter::repeat_n(ch, chunk_len).collect::<String>();
+        let old_len = doc.len();
+        doc.push_str(&chunk);
+        lc = lc
+            .splice_checked(old_len, old_len, old_len, &chunk, &doc, true)
+            .expect("append 20 KiB chunk");
+    }
+    assert_eq!(lc.piece_count(), 32);
+    let pre = lazy::take_compaction_stats();
+    assert_eq!((pre.whole_count, pre.partial_count), (0, 0));
+
+    // Delete the middle of the original 2 MiB buffer, keeping 8 KiB at each end:
+    // 33 pending pieces (2 original slices + 31 appends), 636 KiB live (< 50% of ~2.6 MiB backing).
+    let old_len = doc.len();
+    let del_start = keep;
+    let del_end = orig_len - keep;
+    doc.drain(del_start..del_end);
+    lc = lc
+        .splice_checked(old_len, del_start, del_end, "", &doc, false)
+        .expect("delete middle of original buffer");
+
+    let stats = lazy::take_compaction_stats();
+    assert_eq!(doc.len(), 636 * 1024);
+    assert_eq!(
+        stats.whole_count, 1,
+        "50% live-ratio guard must trigger whole compaction before partial compaction: {stats:?}"
+    );
+    assert_eq!(stats.partial_count, 0);
+    assert_eq!(lc.piece_count(), 1);
+    assert_eq!(lc.backing_bytes(), doc.len());
+    assert!(lc.eq_str(&doc));
 }
