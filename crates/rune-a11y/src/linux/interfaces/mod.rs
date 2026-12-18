@@ -4,6 +4,7 @@
 mod accessible;
 mod cache;
 mod component_action;
+mod table;
 mod table_cell;
 mod text;
 mod value_selection;
@@ -42,6 +43,7 @@ pub(crate) use cache::{CacheInterface, cache_item_for_node};
 pub(crate) use component_action::{
     ActionInterface, ComponentInterface, DocumentInterface, HyperlinkInterface, ImageInterface,
 };
+pub(crate) use table::TableInterface;
 pub(crate) use table_cell::TableCellInterface;
 pub(crate) use text::{EditableTextInterface, TextInterface};
 pub(crate) use value_selection::{SelectionInterface, ValueInterface};

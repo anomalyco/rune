@@ -3,10 +3,12 @@
 
 use core::ops::Range;
 
-use crate::filter::common_filter as filter;
+use crate::filter::{FilterResult, common_filter as filter};
 use crate::model::NodeId;
 use crate::roles::Role;
-use crate::tree::NodeRef;
+use crate::tree::{A11yTree, NodeRef};
+
+use super::wrapper::NodeWrapper;
 
 pub(crate) fn is_table_role(role: Role) -> bool {
     matches!(role, Role::Table | Role::Grid | Role::TreeGrid)
@@ -56,11 +58,13 @@ struct TableCellInfo {
     role: Role,
     row_range: Option<Range<usize>>,
     col_range: Option<Range<usize>>,
+    is_selected: Option<bool>,
 }
 
 struct TableScan {
     next_row_index: usize,
     row_spans: Vec<(Range<usize>, Range<usize>)>,
+    rows: Vec<(usize, NodeId)>,
     cells: Vec<TableCellInfo>,
 }
 
@@ -101,6 +105,7 @@ fn scan_table_row(
         if role == Role::Row {
             let nested_row = child.data().row_index().unwrap_or(scan.next_row_index);
             scan.next_row_index = nested_row.saturating_add(1);
+            scan.rows.push((nested_row, child.id()));
             let mut nested_col = 0;
             scan_table_row(child, nested_row, &mut nested_col, scan);
         } else if is_table_cell_role(role) {
@@ -122,6 +127,7 @@ fn scan_table_row(
                 role,
                 row_range: Some(row_range),
                 col_range: Some(col_range),
+                is_selected: child.is_selected(),
             });
         } else {
             scan_table_row(child, row_idx, col_cursor, scan);
@@ -138,6 +144,7 @@ fn scan_table_descendants(node: NodeRef<'_>, scan: &mut TableScan) {
         if role == Role::Row {
             let row_idx = child.data().row_index().unwrap_or(scan.next_row_index);
             scan.next_row_index = row_idx.saturating_add(1);
+            scan.rows.push((row_idx, child.id()));
             let mut col_cursor = 0;
             scan_table_row(child, row_idx, &mut col_cursor, scan);
         } else if is_table_cell_role(role) {
@@ -156,6 +163,7 @@ fn scan_table_descendants(node: NodeRef<'_>, scan: &mut TableScan) {
                 role,
                 row_range,
                 col_range,
+                is_selected: child.is_selected(),
             });
         } else {
             scan_table_descendants(child, scan);
@@ -170,12 +178,7 @@ pub(crate) fn table_cell_headers(node: &NodeRef<'_>, axis: TableHeaderAxis) -> V
     let Some(table) = enclosing_table(node) else {
         return Vec::new();
     };
-    let mut scan = TableScan {
-        next_row_index: 0,
-        row_spans: Vec::new(),
-        cells: Vec::new(),
-    };
-    scan_table_descendants(table, &mut scan);
+    let scan = scan_table(table);
     let target_id = node.id();
     let Some(target) = scan.cells.iter().find(|cell| cell.id == target_id) else {
         return Vec::new();
@@ -215,4 +218,256 @@ pub(crate) fn table_cell_headers(node: &NodeRef<'_>, axis: TableHeaderAxis) -> V
         })
         .map(|cell| cell.id)
         .collect()
+}
+
+fn to_i32_nonneg(value: usize) -> i32 {
+    i32::try_from(value).unwrap_or(i32::MAX)
+}
+
+fn to_i32_index(value: usize) -> i32 {
+    i32::try_from(value).unwrap_or(-1)
+}
+
+fn scan_table(table: NodeRef<'_>) -> TableScan {
+    let mut scan = TableScan {
+        next_row_index: 0,
+        row_spans: Vec::new(),
+        rows: Vec::new(),
+        cells: Vec::new(),
+    };
+    scan_table_descendants(table, &mut scan);
+    scan
+}
+
+fn cell_at(scan: &TableScan, row: usize, col: usize) -> Option<(usize, &TableCellInfo)> {
+    scan.cells.iter().enumerate().find(|(_, cell)| {
+        cell.row_range.as_ref().is_some_and(|r| r.contains(&row))
+            && cell.col_range.as_ref().is_some_and(|c| c.contains(&col))
+    })
+}
+
+fn range_extent(range: &Range<usize>) -> i32 {
+    to_i32_nonneg(range.end.saturating_sub(range.start).max(1))
+}
+
+fn row_node_selected(tree: &A11yTree, scan: &TableScan, row: usize) -> bool {
+    scan.rows
+        .iter()
+        .find(|&&(r, _)| r == row)
+        .and_then(|&(_, id)| tree.node_by_id(id))
+        .is_some_and(|n| n.is_selected() == Some(true))
+}
+
+fn header_node_description(tree: &A11yTree, header_id: Option<NodeId>) -> String {
+    let Some(hdr) = header_id.and_then(|id| tree.node_by_id(id)) else {
+        return String::new();
+    };
+    hdr.description()
+        .filter(|s| !s.is_empty())
+        .or_else(|| NodeWrapper(&hdr).name())
+        .unwrap_or_default()
+}
+
+pub(crate) fn table_dimensions(table: NodeRef<'_>) -> (i32, i32) {
+    let scan = scan_table(table);
+    let max_cell_row = scan
+        .cells
+        .iter()
+        .filter_map(|c| c.row_range.as_ref().map(|r| r.end))
+        .max()
+        .unwrap_or(0);
+    let max_row_node = scan
+        .rows
+        .iter()
+        .map(|&(r, _)| r.saturating_add(1))
+        .max()
+        .unwrap_or(0);
+    let max_col = scan
+        .cells
+        .iter()
+        .filter_map(|c| c.col_range.as_ref().map(|r| r.end))
+        .max()
+        .unwrap_or(0);
+    let rows = table.data().row_count().unwrap_or_else(|| max_cell_row.max(max_row_node));
+    let cols = table.data().column_count().unwrap_or(max_col);
+    (to_i32_nonneg(rows), to_i32_nonneg(cols))
+}
+
+pub(crate) fn table_caption(table: NodeRef<'_>, tree: &A11yTree) -> Option<NodeId> {
+    table
+        .data()
+        .labelled_by()
+        .iter()
+        .copied()
+        .find(|&id| tree.node_by_id(id).is_some_and(|n| filter(&n) == FilterResult::Include))
+}
+
+pub(crate) fn table_accessible_at(table: NodeRef<'_>, row: i32, col: i32) -> Option<NodeId> {
+    let (r, c) = (usize::try_from(row).ok()?, usize::try_from(col).ok()?);
+    let scan = scan_table(table);
+    cell_at(&scan, r, c).map(|(_, cell)| cell.id)
+}
+
+pub(crate) fn table_index_at(table: NodeRef<'_>, row: i32, col: i32) -> i32 {
+    let (Ok(r), Ok(c)) = (usize::try_from(row), usize::try_from(col)) else {
+        return -1;
+    };
+    let scan = scan_table(table);
+    cell_at(&scan, r, c).map_or(-1, |(idx, _)| to_i32_index(idx))
+}
+
+pub(crate) fn table_row_at_index(table: NodeRef<'_>, index: i32) -> i32 {
+    let Ok(idx) = usize::try_from(index) else {
+        return -1;
+    };
+    let scan = scan_table(table);
+    scan.cells
+        .get(idx)
+        .and_then(|c| c.row_range.as_ref())
+        .map_or(-1, |r| to_i32_index(r.start))
+}
+
+pub(crate) fn table_column_at_index(table: NodeRef<'_>, index: i32) -> i32 {
+    let Ok(idx) = usize::try_from(index) else {
+        return -1;
+    };
+    let scan = scan_table(table);
+    scan.cells
+        .get(idx)
+        .and_then(|c| c.col_range.as_ref())
+        .map_or(-1, |c| to_i32_index(c.start))
+}
+
+pub(crate) fn table_row_extent_at(table: NodeRef<'_>, row: i32, col: i32) -> i32 {
+    let (Ok(r), Ok(c)) = (usize::try_from(row), usize::try_from(col)) else {
+        return 0;
+    };
+    let scan = scan_table(table);
+    cell_at(&scan, r, c)
+        .and_then(|(_, cell)| cell.row_range.as_ref())
+        .map_or(0, range_extent)
+}
+
+pub(crate) fn table_column_extent_at(table: NodeRef<'_>, row: i32, col: i32) -> i32 {
+    let (Ok(r), Ok(c)) = (usize::try_from(row), usize::try_from(col)) else {
+        return 0;
+    };
+    let scan = scan_table(table);
+    cell_at(&scan, r, c)
+        .and_then(|(_, cell)| cell.col_range.as_ref())
+        .map_or(0, range_extent)
+}
+
+pub(crate) fn table_row_header(table: NodeRef<'_>, row: i32) -> Option<NodeId> {
+    let r = usize::try_from(row).ok()?;
+    let scan = scan_table(table);
+    scan.cells
+        .iter()
+        .find(|c| c.role == Role::RowHeader && c.row_range.as_ref().is_some_and(|rr| rr.contains(&r)))
+        .map(|c| c.id)
+}
+
+pub(crate) fn table_column_header(table: NodeRef<'_>, col: i32) -> Option<NodeId> {
+    let c = usize::try_from(col).ok()?;
+    let scan = scan_table(table);
+    scan.cells
+        .iter()
+        .find(|cell| {
+            cell.role == Role::ColumnHeader
+                && cell.col_range.as_ref().is_some_and(|cr| cr.contains(&c))
+        })
+        .map(|cell| cell.id)
+}
+
+pub(crate) fn table_row_description(table: NodeRef<'_>, tree: &A11yTree, row: i32) -> String {
+    let Ok(r) = usize::try_from(row) else {
+        return String::new();
+    };
+    let scan = scan_table(table);
+    if let Some(desc) = scan
+        .rows
+        .iter()
+        .find(|&&(idx, _)| idx == r)
+        .and_then(|&(_, id)| tree.node_by_id(id))
+        .and_then(|n| n.description())
+        .filter(|s| !s.is_empty())
+    {
+        return desc;
+    }
+    let hdr = scan
+        .cells
+        .iter()
+        .find(|c| c.role == Role::RowHeader && c.row_range.as_ref().is_some_and(|rr| rr.contains(&r)))
+        .map(|c| c.id);
+    header_node_description(tree, hdr)
+}
+
+pub(crate) fn table_column_description(table: NodeRef<'_>, tree: &A11yTree, col: i32) -> String {
+    header_node_description(tree, table_column_header(table, col))
+}
+
+pub(crate) fn table_row_node(table: NodeRef<'_>, row: i32) -> Option<NodeId> {
+    let r = usize::try_from(row).ok()?;
+    let scan = scan_table(table);
+    scan.rows.iter().find(|&&(idx, _)| idx == r).map(|&(_, id)| id)
+}
+
+pub(crate) fn table_selected_rows(table: NodeRef<'_>, tree: &A11yTree) -> Vec<i32> {
+    let scan = scan_table(table);
+    let mut out: Vec<i32> = scan
+        .rows
+        .iter()
+        .filter_map(|&(idx, id)| {
+            let selected = tree.node_by_id(id).is_some_and(|n| n.is_selected() == Some(true));
+            if selected { i32::try_from(idx).ok() } else { None }
+        })
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+pub(crate) fn table_is_row_selected(table: NodeRef<'_>, tree: &A11yTree, row: i32) -> bool {
+    let Ok(r) = usize::try_from(row) else {
+        return false;
+    };
+    let scan = scan_table(table);
+    row_node_selected(tree, &scan, r)
+}
+
+pub(crate) fn table_is_selected(table: NodeRef<'_>, tree: &A11yTree, row: i32, col: i32) -> bool {
+    let (Ok(r), Ok(c)) = (usize::try_from(row), usize::try_from(col)) else {
+        return false;
+    };
+    let scan = scan_table(table);
+    let Some((_, cell)) = cell_at(&scan, r, c) else {
+        return false;
+    };
+    cell.is_selected.unwrap_or_else(|| row_node_selected(tree, &scan, r))
+}
+
+pub(crate) fn table_row_column_extents_at_index(
+    table: NodeRef<'_>,
+    tree: &A11yTree,
+    index: i32,
+) -> (bool, i32, i32, i32, i32, bool) {
+    let Ok(idx) = usize::try_from(index) else {
+        return (false, -1, -1, 0, 0, false);
+    };
+    let scan = scan_table(table);
+    let Some(cell) = scan.cells.get(idx) else {
+        return (false, -1, -1, 0, 0, false);
+    };
+    let (Some(rr), Some(cr)) = (&cell.row_range, &cell.col_range) else {
+        return (false, -1, -1, 0, 0, false);
+    };
+    let selected = cell.is_selected.unwrap_or_else(|| row_node_selected(tree, &scan, rr.start));
+    (
+        true,
+        to_i32_index(rr.start),
+        to_i32_index(cr.start),
+        range_extent(rr),
+        range_extent(cr),
+        selected,
+    )
 }

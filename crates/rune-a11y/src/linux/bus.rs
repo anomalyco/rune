@@ -13,7 +13,8 @@ use super::context::get_or_init_app_context;
 use super::interfaces::{
     ActionInterface, ApplicationInterface, CacheInterface, ComponentInterface, DocumentInterface,
     EditableTextInterface, HyperlinkInterface, ImageInterface, NodeAccessibleInterface,
-    RootAccessibleInterface, SelectionInterface, TableCellInterface, TextInterface, ValueInterface,
+    RootAccessibleInterface, SelectionInterface, TableCellInterface, TableInterface, TextInterface,
+    ValueInterface,
     cache_item_for_node,
 };
 use super::node::{PlatformNode, PlatformRoot};
@@ -124,6 +125,9 @@ impl Bus {
         if new_interfaces.contains(Interface::Text) {
             self.conn.serve_at(path.as_str(), TextInterface::new(node.clone()));
         }
+        if new_interfaces.contains(Interface::Table) {
+            self.conn.serve_at(path.as_str(), TableInterface::new(bus_name.clone(), node.clone()));
+        }
         if new_interfaces.contains(Interface::TableCell) {
             self.conn.serve_at(path.as_str(), TableCellInterface::new(bus_name.clone(), node.clone()));
         }
@@ -149,6 +153,7 @@ impl Bus {
             Interface::Image,
             Interface::Selection,
             Interface::Text,
+            Interface::Table,
             Interface::TableCell,
             Interface::Value,
         ];
