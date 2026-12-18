@@ -438,6 +438,7 @@ pub use split_drag::ratio_bounds;
 pub use split_drag::step as step_split_drag;
 pub use split_drag::step_key as step_split_key;
 pub use swipe_row::DEFAULT_ACTION_WIDTH;
+pub use swipe_row::DEFAULT_FLICK_COMMIT_MIN_DISTANCE;
 pub use swipe_row::DEFAULT_FULL_SWIPE_FRACTION;
 pub use swipe_row::DEFAULT_FULL_SWIPE_HYSTERESIS;
 pub use swipe_row::DEFAULT_OVERSWIPE_LIMIT;

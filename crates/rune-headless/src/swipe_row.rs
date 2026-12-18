@@ -24,6 +24,8 @@ pub const DEFAULT_FULL_SWIPE_FRACTION: f32 = 0.62;
 pub const DEFAULT_FULL_SWIPE_HYSTERESIS: f32 = 0.06;
 /// Default horizontal release velocity (points/second) for a fast flick open or closed.
 pub const DEFAULT_SWIPE_VELOCITY: f32 = 300.0;
+/// Default minimum swipe travel (logical points) required before a fast flick commits the first action.
+pub const DEFAULT_FLICK_COMMIT_MIN_DISTANCE: f32 = 24.0;
 /// Default rubber-band overswipe limit (logical points) when full-swipe is disabled.
 pub const DEFAULT_OVERSWIPE_LIMIT: f32 = 48.0;
 
@@ -34,6 +36,7 @@ const FULL_SWIPE_TRAY_CLEARANCE: f32 = 24.0;
 const MAX_FULL_SWIPE_FRACTION: f32 = 0.90;
 
 fn finite_nonneg(v: f32, fallback: f32) -> f32 { if v.is_finite() { v.max(0.0) } else { fallback } }
+fn finite_pos(v: Option<f32>) -> Option<f32> { v.filter(|p| p.is_finite() && *p > 0.0) }
 fn finite_clamp(v: f32, lo: f32, hi: f32, fb: f32) -> f32 { if v.is_finite() { v.clamp(lo, hi) } else { fb } }
 fn finite_time(now: f64) -> f64 { if now.is_finite() { now } else { 0.0 } }
 fn finite_delta(v: f32) -> f32 { if v.is_finite() { v } else { 0.0 } }
@@ -64,8 +67,18 @@ pub struct SwipeConfig {
     pub action_width: f32,
     pub reveal_threshold: f32,
     pub full_swipe_fraction: f32,
+    /// Optional full-swipe arm/commit distance in logical points. When `Some(d)` with finite
+    /// `d > 0.0`, replaces [`Self::full_swipe_fraction`] and the tray-width clearance floor.
+    pub full_swipe_distance: Option<f32>,
     pub full_swipe_hysteresis: f32,
     pub flick_velocity: f32,
+    /// Optional release velocity (points/second) at or above which a flick commits the first
+    /// full-swipe action once travel reaches [`Self::flick_commit_min_distance`]. `None` disables
+    /// flick-to-commit so fast flicks only snap the tray open.
+    pub flick_commit_velocity: Option<f32>,
+    /// Minimum swipe travel (logical points) required before a release at or above
+    /// [`Self::flick_commit_velocity`] commits the first action.
+    pub flick_commit_min_distance: f32,
     pub leading_full_swipe: bool,
     pub trailing_full_swipe: bool,
     pub overswipe_limit: f32,
@@ -77,8 +90,11 @@ impl Default for SwipeConfig {
             action_width: DEFAULT_ACTION_WIDTH,
             reveal_threshold: DEFAULT_REVEAL_THRESHOLD,
             full_swipe_fraction: DEFAULT_FULL_SWIPE_FRACTION,
+            full_swipe_distance: None,
             full_swipe_hysteresis: DEFAULT_FULL_SWIPE_HYSTERESIS,
             flick_velocity: DEFAULT_SWIPE_VELOCITY,
+            flick_commit_velocity: None,
+            flick_commit_min_distance: DEFAULT_FLICK_COMMIT_MIN_DISTANCE,
             leading_full_swipe: true,
             trailing_full_swipe: true,
             overswipe_limit: DEFAULT_OVERSWIPE_LIMIT,
@@ -100,12 +116,31 @@ impl SwipeConfig {
             finite_clamp(fraction, 0.25, MAX_FULL_SWIPE_FRACTION, DEFAULT_FULL_SWIPE_FRACTION);
         self
     }
+    /// Sets a fixed full-swipe arm/commit distance in logical points, replacing
+    /// [`Self::full_swipe_fraction`] and the tray-width floor. Non-finite or `<= 0.0` values
+    /// clear the override (`None`).
+    pub fn full_swipe_distance(mut self, points: Option<f32>) -> Self {
+        self.full_swipe_distance = finite_pos(points);
+        self
+    }
     pub fn full_swipe_hysteresis(mut self, fraction: f32) -> Self {
         self.full_swipe_hysteresis = finite_clamp(fraction, 0.0, 0.25, DEFAULT_FULL_SWIPE_HYSTERESIS);
         self
     }
     pub fn flick_velocity(mut self, velocity: f32) -> Self {
         self.flick_velocity = finite_nonneg(velocity, DEFAULT_SWIPE_VELOCITY);
+        self
+    }
+    /// Sets the release velocity (points/second) at or above which a flick commits the first
+    /// full-swipe action once travel reaches [`Self::flick_commit_min_distance`]. Non-finite
+    /// or `<= 0.0` values disable flick-to-commit (`None`).
+    pub fn flick_commit_velocity(mut self, velocity: Option<f32>) -> Self {
+        self.flick_commit_velocity = finite_pos(velocity);
+        self
+    }
+    /// Sets the minimum swipe travel (logical points) required before a fast flick commits.
+    pub fn flick_commit_min_distance(mut self, points: f32) -> Self {
+        self.flick_commit_min_distance = finite_nonneg(points, DEFAULT_FLICK_COMMIT_MIN_DISTANCE);
         self
     }
     pub fn leading_full_swipe(mut self, enabled: bool) -> Self { self.leading_full_swipe = enabled; self }
@@ -156,14 +191,29 @@ impl SwipeRowBounds {
         let w = finite_nonneg(self.row_width, 0.0);
         if w <= 0.0 { return f32::INFINITY; }
         let cap = w * MAX_FULL_SWIPE_FRACTION;
+        if let Some(points) = finite_pos(config.full_swipe_distance) {
+            return points.min(cap);
+        }
+        let frac = finite_clamp(
+            config.full_swipe_fraction,
+            0.25,
+            MAX_FULL_SWIPE_FRACTION,
+            DEFAULT_FULL_SWIPE_FRACTION,
+        );
         let min_past_tray = (self.tray_width(side) + FULL_SWIPE_TRAY_CLEARANCE).min(cap);
-        (w * config.full_swipe_fraction).max(min_past_tray).min(cap)
+        (w * frac).max(min_past_tray).min(cap)
     }
     /// Positive swipe magnitude below which an armed full-swipe disarms (with hysteresis).
     pub fn full_swipe_disarm_distance(&self, config: &SwipeConfig, side: SwipeSide) -> f32 {
         let w = finite_nonneg(self.row_width, 0.0);
         let arm = self.full_swipe_distance(config, side);
-        (arm - w * config.full_swipe_hysteresis).max(self.tray_width(side).min(arm))
+        if !arm.is_finite() { return f32::INFINITY; }
+        let hyst = finite_clamp(config.full_swipe_hysteresis, 0.0, 0.25, DEFAULT_FULL_SWIPE_HYSTERESIS);
+        if finite_pos(config.full_swipe_distance).is_some() {
+            (arm * (1.0 - hyst)).max(0.0)
+        } else {
+            (arm - w * hyst).max(self.tray_width(side).min(arm))
+        }
     }
 }
 
@@ -395,7 +445,7 @@ impl<Id: Clone + PartialEq> SwipeState<Id> {
                 let next_v = self.record_velocity(dx, t, velocity);
                 let offset = self.clamp_offset(start_offset + dx, bounds);
                 let mut fx = Effects::none();
-                let armed = self.update_latch(&id, offset, bounds, full_swipe_armed, &mut fx);
+                let armed = self.update_latch(&id, offset, (start_offset, start_side), bounds, full_swipe_armed, &mut fx);
                 self.phase = SwipePhase::Dragging {
                     id, offset, start_offset, start_side, velocity: next_v, full_swipe_armed: armed,
                 };
@@ -412,16 +462,42 @@ impl<Id: Clone + PartialEq> SwipeState<Id> {
                 self.reset_velocity();
                 let offset = self.clamp_offset(start_offset + dx, bounds);
                 let mut fx = Effects::none();
-                let armed = self.update_latch(&id, offset, bounds, full_swipe_armed, &mut fx);
+                let armed = self.update_latch(&id, offset, (start_offset, start_side), bounds, full_swipe_armed, &mut fx);
                 if let Some(side) = armed {
                     self.phase = SwipePhase::Closed;
                     fx.push(SwipeEffect::Committed { id, side });
                     return fx;
                 }
+                if full_swipe_armed.is_none()
+                    && let Some(commit_v) = finite_pos(self.config.flick_commit_velocity)
+                {
+                    let min_dist = finite_nonneg(
+                        self.config.flick_commit_min_distance,
+                        DEFAULT_FLICK_COMMIT_MIN_DISTANCE,
+                    );
+                    let flick_side = if offset > 0.0 {
+                        Some((SwipeSide::Leading, offset, dx, fresh_v))
+                    } else if offset < 0.0 {
+                        Some((SwipeSide::Trailing, -offset, -dx, -fresh_v))
+                    } else {
+                        None
+                    };
+                    if let Some((side, mag, signed_dx, signed_v)) = flick_side
+                        && bounds.allows_full_swipe(side)
+                        && signed_v >= commit_v
+                        && mag >= min_dist
+                        && signed_dx >= min_dist
+                    {
+                        self.phase = SwipePhase::Closed;
+                        fx.push(SwipeEffect::FullSwipeArmed { id: id.clone(), side });
+                        fx.push(SwipeEffect::Committed { id, side });
+                        return fx;
+                    }
+                }
                 let settle_side = |side: SwipeSide, mag: f32, signed_v: f32| -> Option<f32> {
                     let tray = bounds.tray_width(side);
                     if tray <= 0.0 { return None; }
-                    let flick = self.config.flick_velocity;
+                    let flick = finite_nonneg(self.config.flick_velocity, DEFAULT_SWIPE_VELOCITY);
                     let open = signed_v >= flick || (signed_v > -flick && mag >= tray * self.config.reveal_threshold);
                     open.then_some(tray)
                 };
@@ -507,17 +583,60 @@ impl<Id: Clone + PartialEq> SwipeState<Id> {
         }
     }
 
+    fn effective_latch_distances(
+        &self,
+        bounds: SwipeRowBounds,
+        side: SwipeSide,
+        start: (f32, Option<SwipeSide>),
+    ) -> (f32, f32) {
+        let base_arm = bounds.full_swipe_distance(&self.config, side);
+        let base_disarm = bounds.full_swipe_disarm_distance(&self.config, side);
+        let (start_offset, start_side) = start;
+        if finite_pos(self.config.full_swipe_distance).is_some() && start_side == Some(side) {
+            let start_mag = match side {
+                SwipeSide::Leading => start_offset.max(0.0),
+                SwipeSide::Trailing => (-start_offset).max(0.0),
+            };
+            let w = finite_nonneg(bounds.row_width, 0.0);
+            let cap = w * MAX_FULL_SWIPE_FRACTION;
+            let raw = start_mag + FULL_SWIPE_TRAY_CLEARANCE;
+            let min_from_open = if cap > start_mag {
+                raw.min(cap)
+            } else if w > start_mag {
+                raw.min(w)
+            } else {
+                f32::INFINITY
+            };
+            if min_from_open > base_arm {
+                let hyst = finite_clamp(
+                    self.config.full_swipe_hysteresis,
+                    0.0,
+                    0.25,
+                    DEFAULT_FULL_SWIPE_HYSTERESIS,
+                );
+                let disarm = if min_from_open.is_finite() {
+                    (min_from_open * (1.0 - hyst)).max(start_mag)
+                } else {
+                    f32::INFINITY
+                };
+                return (min_from_open, disarm);
+            }
+        }
+        (base_arm, base_disarm)
+    }
+
     fn update_latch(
         &self,
         id: &Id,
         offset: f32,
+        start: (f32, Option<SwipeSide>),
         bounds: SwipeRowBounds,
         current: Option<SwipeSide>,
         fx: &mut Effects<SwipeEffect<Id>>,
     ) -> Option<SwipeSide> {
         let mut armed = current;
         if let Some(side) = armed {
-            let disarm = bounds.full_swipe_disarm_distance(&self.config, side);
+            let (_, disarm) = self.effective_latch_distances(bounds, side, start);
             let mag = match side { SwipeSide::Leading => offset, SwipeSide::Trailing => -offset };
             if !bounds.allows_full_swipe(side) || mag < disarm {
                 fx.push(SwipeEffect::FullSwipeDisarmed { id: id.clone(), side });
@@ -530,7 +649,7 @@ impl<Id: Clone + PartialEq> SwipeState<Id> {
                 else { None };
             if let Some((side, mag)) = cand
                 && bounds.allows_full_swipe(side)
-                && mag >= bounds.full_swipe_distance(&self.config, side)
+                && mag >= self.effective_latch_distances(bounds, side, start).0
             {
                 fx.push(SwipeEffect::FullSwipeArmed { id: id.clone(), side });
                 armed = Some(side);

@@ -212,3 +212,171 @@ fn record_velocity_ignores_non_monotonic_timestamps() {
     assert_eq!(s.record_velocity(50.0, f64::NAN, v_before), v_before);
     assert_eq!(s.last_time, 1.02);
 }
+
+#[test]
+fn full_swipe_distance_replaces_fraction_and_tray_floor_with_hysteresis() {
+    // Defaults stay unchanged: fraction-based with tray + 24 pt floor and flick-commit off.
+    let def = SwipeConfig::default();
+    assert_eq!(def.full_swipe_distance, None);
+    assert_eq!(def.flick_commit_velocity, None);
+    assert_eq!(def.flick_commit_min_distance, DEFAULT_FLICK_COMMIT_MIN_DISTANCE);
+    let phone_default = SwipeRowBounds::new(390.0, 1, 2, &def);
+    assert!((phone_default.full_swipe_distance(&def, SwipeSide::Leading) - 390.0 * 0.62).abs() < 0.1);
+    let min_frac = SwipeConfig::default().full_swipe_fraction(0.25);
+    assert!((phone_default.full_swipe_distance(&min_frac, SwipeSide::Leading) - 100.0).abs() < 0.1);
+
+    // Point override replaces both fraction and tray floor on leading (76 pt) and trailing (152 pt).
+    let cfg = SwipeConfig::default().full_swipe_distance(Some(64.0));
+    let mut s = SwipeState::<u32>::with_config(cfg);
+    let b = SwipeRowBounds::new(390.0, 1, 2, s.config());
+    assert_eq!(b.full_swipe_distance(s.config(), SwipeSide::Leading), 64.0);
+    assert_eq!(b.full_swipe_distance(s.config(), SwipeSide::Trailing), 64.0);
+
+    // Hysteresis stays below arm even when arm < tray width, and stays independent of row width.
+    let disarm = b.full_swipe_disarm_distance(s.config(), SwipeSide::Leading);
+    let wide = SwipeRowBounds::new(1200.0, 1, 2, s.config());
+    assert!((disarm - 64.0 * (1.0 - DEFAULT_FULL_SWIPE_HYSTERESIS)).abs() < 1e-3);
+    assert!((wide.full_swipe_disarm_distance(s.config(), SwipeSide::Leading) - disarm).abs() < 1e-3);
+
+    drop(s.step(SwipeEvent::DragStart { id: 1, bounds: b, now: 0.0 }));
+    assert!(collect(s.step(SwipeEvent::DragMove { id: 1, logical_dx: 63.0, bounds: b, now: 0.1 })).is_empty());
+    assert_eq!(
+        collect(s.step(SwipeEvent::DragMove { id: 1, logical_dx: 64.0, bounds: b, now: 0.2 })),
+        vec![SwipeEffect::FullSwipeArmed { id: 1, side: SwipeSide::Leading }],
+    );
+    // Inside hysteresis band stays armed; below disarm disarms once.
+    assert!(collect(s.step(SwipeEvent::DragMove { id: 1, logical_dx: 61.0, bounds: b, now: 0.3 })).is_empty());
+    assert_eq!(s.armed_side(&1), Some(SwipeSide::Leading));
+    assert_eq!(
+        collect(s.step(SwipeEvent::DragMove { id: 1, logical_dx: 58.0, bounds: b, now: 0.4 })),
+        vec![SwipeEffect::FullSwipeDisarmed { id: 1, side: SwipeSide::Leading }],
+    );
+    assert_eq!(
+        collect(s.step(SwipeEvent::DragMove { id: 1, logical_dx: 66.0, bounds: b, now: 0.5 })),
+        vec![SwipeEffect::FullSwipeArmed { id: 1, side: SwipeSide::Leading }],
+    );
+    assert_eq!(
+        collect(s.step(SwipeEvent::DragEnd { id: 1, logical_dx: 66.0, bounds: b, now: 0.6 })),
+        vec![SwipeEffect::Committed { id: 1, side: SwipeSide::Leading }],
+    );
+
+    // Dragging an already-open row (76 pt > 64 pt) backward to close must not arm full-swipe.
+    drop(s.step(SwipeEvent::Open { id: 2, side: SwipeSide::Leading, width: 76.0 }));
+    drop(s.step(SwipeEvent::DragStart { id: 2, bounds: b, now: 1.0 }));
+    assert!(collect(s.step(SwipeEvent::DragMove { id: 2, logical_dx: -6.0, bounds: b, now: 1.1 })).is_empty());
+    assert_eq!(s.armed_side(&2), None);
+    let fx_close = collect(s.step(SwipeEvent::DragEnd { id: 2, logical_dx: -60.0, bounds: b, now: 1.2 }));
+    assert_eq!(fx_close, vec![SwipeEffect::Closed(2)]);
+
+    // Narrow row still caps at 90% of row width; invalid point overrides fall back to fraction + floor.
+    let narrow = SwipeRowBounds::new(50.0, 1, 0, s.config());
+    assert!((narrow.full_swipe_distance(s.config(), SwipeSide::Leading) - 45.0).abs() < 1e-3);
+    for bad in [None, Some(0.0), Some(-12.0), Some(f32::NAN), Some(f32::INFINITY)] {
+        let mut mutated = SwipeConfig::default();
+        mutated.full_swipe_distance = bad;
+        assert!((phone_default.full_swipe_distance(&mutated, SwipeSide::Leading) - 390.0 * 0.62).abs() < 0.1);
+        assert_eq!(SwipeConfig::default().full_swipe_distance(bad).full_swipe_distance, None);
+    }
+}
+
+#[test]
+fn flick_commit_commits_with_arm_effect_once_velocity_and_min_travel_pass() {
+    let cfg = SwipeConfig::default()
+        .full_swipe_distance(Some(64.0))
+        .flick_commit_velocity(Some(500.0))
+        .trailing_full_swipe(false);
+    let mut s = SwipeState::<u32>::with_config(cfg);
+    let b = SwipeRowBounds::new(390.0, 1, 1, s.config());
+
+    // 1. Fast flick below min distance (18 < 24 pt) does not commit; snaps tray open.
+    drop(s.step(SwipeEvent::DragStart { id: 1, bounds: b, now: 0.0 }));
+    drop(s.step(SwipeEvent::DragMove { id: 1, logical_dx: 18.0, bounds: b, now: 0.02 }));
+    let fx_short = collect(s.step(SwipeEvent::DragEnd { id: 1, logical_dx: 18.0, bounds: b, now: 0.03 }));
+    assert_eq!(fx_short, vec![SwipeEffect::Opened { id: 1, side: SwipeSide::Leading }]);
+    drop(s.close());
+
+    // 2. Fast flick at/above min distance (28 >= 24 pt, 933 pt/s >= 500) commits with arm + commit effects.
+    drop(s.step(SwipeEvent::DragStart { id: 2, bounds: b, now: 1.0 }));
+    assert!(collect(s.step(SwipeEvent::DragMove { id: 2, logical_dx: 28.0, bounds: b, now: 1.03 })).is_empty());
+    let fx_flick = collect(s.step(SwipeEvent::DragEnd { id: 2, logical_dx: 28.0, bounds: b, now: 1.04 }));
+    assert_eq!(
+        fx_flick,
+        vec![
+            SwipeEffect::FullSwipeArmed { id: 2, side: SwipeSide::Leading },
+            SwipeEffect::Committed { id: 2, side: SwipeSide::Leading },
+        ]
+    );
+    assert_eq!(s.open_row(), None);
+
+    // 3. Fast flick paused before release (> STALE_VELOCITY_DT) does not flick-commit.
+    drop(s.step(SwipeEvent::DragStart { id: 3, bounds: b, now: 2.0 }));
+    drop(s.step(SwipeEvent::DragMove { id: 3, logical_dx: 28.0, bounds: b, now: 2.03 }));
+    let fx_paused = collect(s.step(SwipeEvent::DragEnd { id: 3, logical_dx: 28.0, bounds: b, now: 2.30 }));
+    assert!(fx_paused.is_empty());
+    assert_eq!(s.open_row(), None);
+
+    // 4. Side with full-swipe disabled never flick-commits (only snaps tray open).
+    drop(s.step(SwipeEvent::DragStart { id: 4, bounds: b, now: 3.0 }));
+    drop(s.step(SwipeEvent::DragMove { id: 4, logical_dx: -36.0, bounds: b, now: 3.03 }));
+    let fx_trail = collect(s.step(SwipeEvent::DragEnd { id: 4, logical_dx: -36.0, bounds: b, now: 3.04 }));
+    assert_eq!(fx_trail, vec![SwipeEffect::Opened { id: 4, side: SwipeSide::Trailing }]);
+
+    // 5. Flicking across zero from an open trailing row by only 8 pt into leading does not commit leading.
+    drop(s.step(SwipeEvent::DragStart { id: 4, bounds: b, now: 4.0 }));
+    drop(s.step(SwipeEvent::DragMove { id: 4, logical_dx: 84.0, bounds: b, now: 4.04 }));
+    let fx_cross = collect(s.step(SwipeEvent::DragEnd { id: 4, logical_dx: 84.0, bounds: b, now: 4.05 }));
+    assert_eq!(fx_cross, vec![SwipeEffect::Opened { id: 4, side: SwipeSide::Leading }]);
+
+    // 6. Small nudge from an already-open leading row (+4 pt fast) does not commit (signed_dx < 24).
+    drop(s.step(SwipeEvent::DragStart { id: 4, bounds: b, now: 5.0 }));
+    drop(s.step(SwipeEvent::DragMove { id: 4, logical_dx: 4.0, bounds: b, now: 5.004 }));
+    let fx_nudge = collect(s.step(SwipeEvent::DragEnd { id: 4, logical_dx: 4.0, bounds: b, now: 5.01 }));
+    assert!(fx_nudge.is_empty());
+    assert_eq!(s.open_row(), Some((&4, SwipeSide::Leading)));
+    drop(s.close());
+
+    // 7. Trailing flick commits when trailing_full_swipe is enabled; min_distance 0 allows short flicks.
+    let cfg_both = SwipeConfig::default()
+        .full_swipe_distance(Some(64.0))
+        .flick_commit_velocity(Some(450.0))
+        .flick_commit_min_distance(0.0);
+    s.set_config(cfg_both);
+    let b_both = SwipeRowBounds::new(390.0, 1, 1, s.config());
+    drop(s.step(SwipeEvent::DragStart { id: 5, bounds: b_both, now: 6.0 }));
+    drop(s.step(SwipeEvent::DragMove { id: 5, logical_dx: -10.0, bounds: b_both, now: 6.015 }));
+    let fx_short_trail = collect(s.step(SwipeEvent::DragEnd { id: 5, logical_dx: -10.0, bounds: b_both, now: 6.02 }));
+    assert_eq!(
+        fx_short_trail,
+        vec![
+            SwipeEffect::FullSwipeArmed { id: 5, side: SwipeSide::Trailing },
+            SwipeEffect::Committed { id: 5, side: SwipeSide::Trailing },
+        ]
+    );
+
+    // 8. Non-finite or non-positive flick_commit_velocity disables flick-commit.
+    for bad in [None, Some(0.0), Some(-50.0), Some(f32::NAN), Some(f32::INFINITY)] {
+        assert_eq!(SwipeConfig::default().flick_commit_velocity(bad).flick_commit_velocity, None);
+    }
+}
+
+#[test]
+fn default_narrow_row_open_drag_keeps_existing_cap_threshold() {
+    // Default config (`full_swipe_distance: None`) on a 180 pt row with 2 default actions
+    // (tray = 152 pt, 0.9 * row_width = 162 pt < 152 + 24) keeps arming at 162 pt when dragged from open.
+    let mut s = SwipeState::<u32>::new();
+    let b = SwipeRowBounds::new(180.0, 2, 0, s.config());
+    assert!((b.full_swipe_distance(s.config(), SwipeSide::Leading) - 162.0).abs() < 1e-3);
+
+    drop(s.step(SwipeEvent::Open { id: 1, side: SwipeSide::Leading, width: 152.0 }));
+    drop(s.step(SwipeEvent::DragStart { id: 1, bounds: b, now: 0.0 }));
+    assert!(collect(s.step(SwipeEvent::DragMove { id: 1, logical_dx: 9.0, bounds: b, now: 0.1 })).is_empty());
+    assert_eq!(s.armed_side(&1), None);
+    assert_eq!(
+        collect(s.step(SwipeEvent::DragMove { id: 1, logical_dx: 10.0, bounds: b, now: 0.2 })),
+        vec![SwipeEffect::FullSwipeArmed { id: 1, side: SwipeSide::Leading }],
+    );
+    assert_eq!(
+        collect(s.step(SwipeEvent::DragEnd { id: 1, logical_dx: 10.0, bounds: b, now: 0.3 })),
+        vec![SwipeEffect::Committed { id: 1, side: SwipeSide::Leading }],
+    );
+}

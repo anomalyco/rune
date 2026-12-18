@@ -16,10 +16,10 @@ use rune::{
 };
 
 pub use rune_headless::swipe_row::{
-    DEFAULT_ACTION_WIDTH, DEFAULT_FULL_SWIPE_FRACTION, DEFAULT_FULL_SWIPE_HYSTERESIS,
-    DEFAULT_OVERSWIPE_LIMIT, DEFAULT_REVEAL_THRESHOLD, DEFAULT_SWIPE_VELOCITY, SwipeConfig,
-    SwipeContextMenu, SwipeEffect, SwipeEvent, SwipePhase, SwipeRowBounds, SwipeSide, SwipeState,
-    swipe_action_key, swipe_content_key, swipe_menu_key,
+    DEFAULT_ACTION_WIDTH, DEFAULT_FLICK_COMMIT_MIN_DISTANCE, DEFAULT_FULL_SWIPE_FRACTION,
+    DEFAULT_FULL_SWIPE_HYSTERESIS, DEFAULT_OVERSWIPE_LIMIT, DEFAULT_REVEAL_THRESHOLD,
+    DEFAULT_SWIPE_VELOCITY, SwipeConfig, SwipeContextMenu, SwipeEffect, SwipeEvent, SwipePhase,
+    SwipeRowBounds, SwipeSide, SwipeState, swipe_action_key, swipe_content_key, swipe_menu_key,
 };
 
 use crate::{Kit, Menu, MenuItem, nonblank};
@@ -353,7 +353,7 @@ impl<'a, Id: Clone + PartialEq + 'static> SwipeRow<'a, Id> {
                         trailing_full_swipe: allow_trail_full && row_w > 0.0,
                     };
                     let logical_dx = if row_rtl { -d.dx } else { d.dx };
-                    let now = tx.clock();
+                    let now = if d.time().is_finite() { d.time() } else { tx.clock() };
                     match d.phase {
                         Phase::Down => {
                             let Some(swipe) = drag_lens(state) else { return };

@@ -731,3 +731,77 @@ fn context_menu_opens_without_swipe_actions_and_swiping_is_noop() {
     settle_post(&mut rt);
     assert!(rt.state.swipe.context_menu().is_none());
 }
+
+#[test]
+fn touch_full_swipe_distance_and_flick_commit_fire_haptic_and_commit_action() {
+    use super::SwipeConfig;
+
+    let mut app = App::new();
+    app.swipe.set_config(
+        SwipeConfig::default()
+            .full_swipe_distance(Some(64.0))
+            .flick_commit_velocity(Some(500.0))
+            .flick_commit_min_distance(16.0)
+            .trailing_full_swipe(false),
+    );
+    let mut rt = Runtime::new(app, view, (390.0, 320.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    drop(rt.take_haptics());
+
+    // 1. Slow drag past 64 pt (below 76 pt tray width and old 100 pt floor) arms with haptic and commits once.
+    rt.touch(1, TouchPhase::Started, 20.0, 24.0, 0.0);
+    rt.touch(1, TouchPhase::Moved, 78.0, 24.0, 0.20);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.take_haptics().is_empty(), "58 pt is below 64 pt threshold");
+    rt.touch(1, TouchPhase::Moved, 88.0, 24.0, 0.40);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.take_haptics(), vec![Haptic::Impact(ImpactStrength::Medium)]);
+    rt.touch(1, TouchPhase::Ended, 88.0, 24.0, 0.60);
+    settle(&mut rt);
+    assert!(rt.take_haptics().is_empty(), "no duplicate haptic on release after arm");
+    assert_eq!(rt.state.log, vec![(0, "pin")]);
+    assert_eq!(rt.state.swipe.open_row(), None);
+
+    // 2. Quick same-frame flick (28 pt in 0.03 s = 933 pt/s >= 500, >= 16 pt min, < 64 pt full swipe)
+    //    commits row 1's first leading action with the haptic at commit.
+    rt.touch(2, TouchPhase::Started, 20.0, 72.0, 1.00);
+    rt.touch(2, TouchPhase::Moved, 48.0, 72.0, 1.03);
+    rt.touch(2, TouchPhase::Ended, 48.0, 72.0, 1.04);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.take_haptics(), vec![Haptic::Impact(ImpactStrength::Medium)]);
+    assert_eq!(rt.state.log, vec![(0, "pin"), (1, "pin")]);
+    assert_eq!(rt.state.swipe.open_row(), None);
+
+    // 3. Fast flick below flick_commit_min_distance (12 pt < 16 pt) does not commit; opens tray instead.
+    rt.touch(3, TouchPhase::Started, 20.0, 120.0, 2.00);
+    rt.touch(3, TouchPhase::Moved, 32.0, 120.0, 2.015);
+    rt.touch(3, TouchPhase::Ended, 32.0, 120.0, 2.02);
+    settle(&mut rt);
+    assert!(rt.take_haptics().is_empty());
+    assert_eq!(rt.state.log, vec![(0, "pin"), (1, "pin")]);
+    assert_eq!(rt.state.swipe.open_row(), Some((&2, SwipeSide::Leading)));
+
+    // 4. Fast flick toward trailing side (trailing_full_swipe == false) never commits; opens tray.
+    rt.touch(4, TouchPhase::Started, 320.0, 72.0, 3.00);
+    rt.touch(4, TouchPhase::Moved, 280.0, 72.0, 3.03);
+    rt.touch(4, TouchPhase::Ended, 280.0, 72.0, 3.04);
+    settle(&mut rt);
+    assert!(rt.take_haptics().is_empty());
+    assert_eq!(rt.state.log, vec![(0, "pin"), (1, "pin")]);
+    assert_eq!(rt.state.swipe.open_row(), Some((&1, SwipeSide::Trailing)));
+
+    // 5. RTL mirrors flick-commit: fast physical-left flick commits Leading ("pin") with haptic.
+    rt.update(|s, _| {
+        s.direction = Direction::Rtl;
+        drop(s.swipe.close());
+    });
+    settle(&mut rt);
+    drop(rt.take_haptics());
+    rt.touch(5, TouchPhase::Started, 320.0, 24.0, 4.00);
+    rt.touch(5, TouchPhase::Moved, 290.0, 24.0, 4.03);
+    rt.touch(5, TouchPhase::Ended, 290.0, 24.0, 4.04);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.take_haptics(), vec![Haptic::Impact(ImpactStrength::Medium)]);
+    assert_eq!(rt.state.log, vec![(0, "pin"), (1, "pin"), (0, "pin")]);
+    assert_eq!(rt.state.swipe.open_row(), None);
+}
