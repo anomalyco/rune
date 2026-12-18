@@ -11,7 +11,7 @@ use crate::runtime::web_ext::*;
 use std::cell::RefCell;
 use std::sync::{Arc, OnceLock};
 
-use rune_window::event::{ElementState, WindowEvent};
+use rune_window::event::{ElementState, MouseScrollDelta, WindowEvent};
 use rune_window::event_loop::EventLoopProxy;
 use rune_window::window::Window;
 
@@ -564,7 +564,7 @@ impl Running {
                 None
             }
             WindowEvent::MouseWheel { delta, phase, .. } => {
-                let points = self.app.rt().wheel_line().unwrap_or(crate::runtime::LINE_POINTS);
+                let points = self.input.wheel_line_points(self.app.rt().wheel_line(), matches!(delta, MouseScrollDelta::LineDelta(_, _)));
                 let (phase, cancelled) = crate::input::host_events::gesture_step(*phase);
                 let wheel = crate::input::host_events::web_mouse_wheel_input_with_meta(
                     *delta,

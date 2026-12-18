@@ -10628,6 +10628,68 @@ test('sync wires enterkeyhint for all 7 variants, InputMode::Search default, sec
         bridge.destroy(h);
     }
 });
+test('wheelLineHeight measures default CSS line height, falls back safely, and cleans up probe', () => {
+    const makeDoc = ({ rectH = 19.2, offsetH = 0, useDocEl = false, throwRect = false } = {}) => {
+        const container = {
+            children: [],
+            appendChild(node) { this.children.push(node); node.parentElement = this; return node; },
+            removeChild(node) { this.children = this.children.filter(c => c !== node); node.parentElement = null; },
+        };
+        let created = null;
+        const doc = {
+            body: useDocEl ? null : container,
+            documentElement: useDocEl ? container : null,
+            createElement(tag) {
+                const attrs = new Map();
+                created = {
+                    tagName: tag.toUpperCase(),
+                    style: { cssText: '' },
+                    textContent: '',
+                    offsetHeight: offsetH,
+                    setAttribute(k, v) { attrs.set(k, v); },
+                    getAttribute(k) { return attrs.get(k); },
+                    getBoundingClientRect() {
+                        if (throwRect) throw new Error('boom');
+                        return { height: rectH };
+                    },
+                    remove() { container.removeChild(this); },
+                };
+                return created;
+            },
+        };
+        return { doc, container, getCreated: () => created };
+    };
+
+    const ok = makeDoc({ rectH: 19.2 });
+    assert.equal(bridge.wheelLineHeight(ok.doc), 19.2);
+    assert.equal(ok.container.children.length, 0, 'probe must be removed after measurement');
+    assert.equal(ok.getCreated().getAttribute('aria-hidden'), 'true');
+    assert.match(ok.getCreated().style.cssText, /all:initial/);
+    assert.match(ok.getCreated().style.cssText, /font-size:medium/);
+    assert.match(ok.getCreated().style.cssText, /line-height:normal/);
+
+    const off = makeDoc({ rectH: 0, offsetH: 21 });
+    assert.equal(bridge.wheelLineHeight(off.doc), 21);
+    assert.equal(off.container.children.length, 0);
+
+    const docEl = makeDoc({ rectH: 18, useDocEl: true });
+    assert.equal(bridge.wheelLineHeight(docEl.doc), 18);
+    assert.equal(docEl.container.children.length, 0);
+
+    for (const bad of [0, -4, Number.NaN, Number.POSITIVE_INFINITY]) {
+        const b = makeDoc({ rectH: bad, offsetH: 0 });
+        assert.ok(Number.isNaN(bridge.wheelLineHeight(b.doc)), `expected NaN for rectH=${bad}`);
+        assert.equal(b.container.children.length, 0);
+    }
+
+    assert.ok(Number.isNaN(bridge.wheelLineHeight(null)));
+    assert.ok(Number.isNaN(bridge.wheelLineHeight({})));
+
+    const boom = makeDoc({ throwRect: true });
+    assert.throws(() => bridge.wheelLineHeight(boom.doc), /boom/);
+    assert.equal(boom.container.children.length, 0, 'probe must be removed even on throw');
+});
+
 test('isMac matches KeyPlatform::from_browser_platform with userAgentData.platform precedence', () => {
     assert.equal(bridge.isMac({ userAgentData: { platform: 'macOS' }, platform: 'Linux x86_64' }), true);
     assert.equal(bridge.isMac({ userAgentData: { platform: 'iOS' }, platform: 'Linux armv8l' }), true);

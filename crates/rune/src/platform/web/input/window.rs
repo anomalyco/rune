@@ -146,7 +146,7 @@ impl Running {
             WindowEvent::MouseWheel { delta, phase, .. } => {
                 // Browsers give WheelEvent no gesture phase (always Moved), matching unphased
                 // desktop mouse wheels so WheelLock uses its idle timeout.
-                let points = self.app.rt().wheel_line().unwrap_or(crate::runtime::LINE_POINTS);
+                let points = self.input.wheel_line_points(self.app.rt().wheel_line(), matches!(delta, MouseScrollDelta::LineDelta(_, _)));
                 let (phase, cancelled) = crate::input::host_events::gesture_step(*phase);
                 let input = crate::input::host_events::web_mouse_wheel_input_with_meta(
                     *delta, phase, cancelled, scale,

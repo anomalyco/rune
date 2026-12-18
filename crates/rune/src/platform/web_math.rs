@@ -692,6 +692,42 @@ pub(crate) fn web_autoscroll_enabled_from_hint(hint: &str) -> bool {
     web_autoscroll_enabled(uad, plat, ua, mobile)
 }
 
+/// Fallback CSS pixels per `WheelEvent.DOM_DELTA_LINE` unit when browser layout measurement is
+/// unavailable (matches a default 16 px `line-height: normal` line, ~19–20 CSS px).
+pub(crate) const WEB_WHEEL_LINE_DEFAULT: f32 = 20.0;
+pub(crate) const WEB_WHEEL_LINE_MIN: f32 = 8.0;
+pub(crate) const WEB_WHEEL_LINE_MAX: f32 = 128.0;
+
+/// Sanitizes a measured browser CSS line height for `DOM_DELTA_LINE` scaling: non-finite or
+/// non-positive readings fall back to [`WEB_WHEEL_LINE_DEFAULT`]; positive finite readings clamp
+/// to `[WEB_WHEEL_LINE_MIN, WEB_WHEEL_LINE_MAX]`.
+pub(crate) fn sanitize_web_wheel_line(measured_px: f32) -> f32 {
+    if measured_px.is_finite() && measured_px > 0.0 {
+        measured_px.clamp(WEB_WHEEL_LINE_MIN, WEB_WHEEL_LINE_MAX)
+    } else {
+        WEB_WHEEL_LINE_DEFAULT
+    }
+}
+
+/// Resolves CSS pixels per `DOM_DELTA_LINE` unit. Explicit `App::wheel_line` overrides win without
+/// touching the DOM; `DOM_DELTA_PIXEL` events (`!is_line`) return [`WEB_WHEEL_LINE_DEFAULT`]
+/// without measuring; `DOM_DELTA_LINE` lazily measures and caches the sanitized browser line
+/// height until `cache` is cleared (e.g. on root `text_scale` change).
+pub(crate) fn resolve_web_wheel_line(
+    explicit: Option<f32>,
+    is_line: bool,
+    cache: &mut Option<f32>,
+    measure: impl FnOnce() -> f32,
+) -> f32 {
+    if let Some(points) = explicit {
+        return points;
+    }
+    if !is_line {
+        return WEB_WHEEL_LINE_DEFAULT;
+    }
+    *cache.get_or_insert_with(|| sanitize_web_wheel_line(measure()))
+}
+
 /// Maps a browser `PointerEvent.timeStamp` (milliseconds since `timeOrigin`) onto the runtime
 /// clock (`rt_now`, seconds since `wall_start`). Clamps future timestamps to `perf_now_ms`, and
 /// falls back to `rt_now` (delivery time) when either browser reading is malformed or non-positive.
