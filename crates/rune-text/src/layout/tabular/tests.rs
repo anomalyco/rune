@@ -882,3 +882,73 @@ fn tabular_follows_script_fallbacks_measurer_and_canonical_zero_styles() {
         assert_eq!(text.tabular.gauge_bytes(), 0);
     }
 }
+
+/// Builds a minimal GSUB v1.0 table with one `liga` feature referencing two lookups:
+/// Lookup 0 is Type 3 `AlternateSubst` mapping `src` to `alts`;
+/// Lookup 1 is Type 4 `LigatureSubst` turning `lig_seq` into `lig_target`.
+fn build_alt_and_lig_gsub(src: u16, alts: &[u16], lig_seq: &[u16], lig_target: u16) -> Vec<u8> {
+    let mut b = Vec::new();
+    let push_u16 = |b: &mut Vec<u8>, v: u16| b.extend_from_slice(&v.to_be_bytes());
+    push_u16(&mut b, 1); push_u16(&mut b, 0);
+    push_u16(&mut b, 10); push_u16(&mut b, 30); push_u16(&mut b, 46);
+    push_u16(&mut b, 1);
+    b.extend_from_slice(b"DFLT"); push_u16(&mut b, 8);
+    push_u16(&mut b, 4); push_u16(&mut b, 0);
+    push_u16(&mut b, 0); push_u16(&mut b, 0xffff); push_u16(&mut b, 1); push_u16(&mut b, 0);
+    assert_eq!(b.len(), 30);
+    push_u16(&mut b, 1);
+    b.extend_from_slice(b"liga"); push_u16(&mut b, 8);
+    push_u16(&mut b, 0); push_u16(&mut b, 2); push_u16(&mut b, 0); push_u16(&mut b, 1);
+    assert_eq!(b.len(), 46);
+    let ll = b.len();
+    let l0_len = 8 + 8 + 6 + 2 + alts.len() * 2;
+    push_u16(&mut b, 2); push_u16(&mut b, 6); push_u16(&mut b, (6 + l0_len) as u16);
+    assert_eq!(b.len(), ll + 6);
+    push_u16(&mut b, 3); push_u16(&mut b, 0); push_u16(&mut b, 1); push_u16(&mut b, 8);
+    push_u16(&mut b, 1); push_u16(&mut b, 8); push_u16(&mut b, 1); push_u16(&mut b, 14);
+    push_u16(&mut b, 1); push_u16(&mut b, 1); push_u16(&mut b, src);
+    push_u16(&mut b, alts.len() as u16);
+    for &g in alts { push_u16(&mut b, g); }
+    assert_eq!(b.len(), ll + 6 + l0_len);
+    push_u16(&mut b, 4); push_u16(&mut b, 0); push_u16(&mut b, 1); push_u16(&mut b, 8);
+    push_u16(&mut b, 1); push_u16(&mut b, 8); push_u16(&mut b, 1); push_u16(&mut b, 14);
+    push_u16(&mut b, 1); push_u16(&mut b, 1); push_u16(&mut b, lig_seq[0]);
+    push_u16(&mut b, 1); push_u16(&mut b, 4);
+    push_u16(&mut b, lig_target); push_u16(&mut b, lig_seq.len() as u16);
+    for &c in &lig_seq[1..] { push_u16(&mut b, c); }
+    b
+}
+
+#[test]
+fn pos_glyphs_inline_and_spilled_gsub_reachability() {
+    let digits: [u32; 10] =
+        std::array::from_fn(|d| u32::from(gid_of(IBM_PLEX_MONO, (b'0' + d as u8) as char)));
+    let (g0, g1) = (digits[0] as u16, digits[1] as u16);
+    let (gcolon, gx, gz) = (gid_of(IBM_PLEX_MONO, ':'), gid_of(IBM_PLEX_MONO, 'X'), gid_of(IBM_PLEX_MONO, 'Z'));
+    let letters: Vec<u16> = ('A'..='O').map(|c| gid_of(IBM_PLEX_MONO, c)).collect();
+    let style = TextStyle::new(14.0, 400.0);
+    let fixed = |g: u16| [(1, u32::from(g))];
+
+    // Inline boundary: 1 base ':' + 11 distinct alternates ('A'..='K') = 12, plus duplicate 'A'.
+    let mut inline_alts = letters[..11].to_vec();
+    inline_alts.push(letters[0]);
+    let inline_ok = patch_sfnt_table(IBM_PLEX_MONO, *b"GSUB", &build_alt_and_lig_gsub(gcolon, &inline_alts, &[g1, gz], gx));
+    assert!(tables::verify_run_tables(inline_ok, 0, b"0:", style, &[], &[digits], &fixed(letters[10])));
+    assert!(!tables::verify_run_tables(inline_ok, 0, b"0:", style, &[], &[digits], &fixed(letters[11])));
+    let inline_lig = patch_sfnt_table(IBM_PLEX_MONO, *b"GSUB", &build_alt_and_lig_gsub(gcolon, &inline_alts, &[g1, letters[10]], gx));
+    assert!(!tables::verify_run_tables(inline_lig, 0, b"0:", style, &[], &[digits], &fixed(gcolon)));
+
+    // Spilled fixed position: 1 base ':' + 15 distinct alternates ('A'..='O') = 16 (> 12).
+    let spilled_ok = patch_sfnt_table(IBM_PLEX_MONO, *b"GSUB", &build_alt_and_lig_gsub(gcolon, &letters, &[g1, gz], gx));
+    assert!(tables::verify_run_tables(spilled_ok, 0, b"0:", style, &[], &[digits], &fixed(letters[14])));
+    let spilled_lig = patch_sfnt_table(IBM_PLEX_MONO, *b"GSUB", &build_alt_and_lig_gsub(gcolon, &letters, &[g1, letters[14]], gx));
+    assert!(!tables::verify_run_tables(spilled_lig, 0, b"0:", style, &[], &[digits], &fixed(gcolon)));
+
+    // Spilled digit position: 10 base digits + 4 alternates on '0' = 14 (> 12).
+    let mut obs_spilled = digits;
+    obs_spilled[0] = u32::from(letters[3]);
+    let digit_ok = patch_sfnt_table(IBM_PLEX_MONO, *b"GSUB", &build_alt_and_lig_gsub(g0, &letters[..4], &[gz, gcolon], gx));
+    assert!(tables::verify_run_tables(digit_ok, 0, b"0:", style, &[], &[obs_spilled], &fixed(gcolon)));
+    let digit_lig = patch_sfnt_table(IBM_PLEX_MONO, *b"GSUB", &build_alt_and_lig_gsub(g0, &letters[..4], &[letters[3], gcolon], gx));
+    assert!(!tables::verify_run_tables(digit_lig, 0, b"0:", style, &[], &[digits], &fixed(gcolon)));
+}

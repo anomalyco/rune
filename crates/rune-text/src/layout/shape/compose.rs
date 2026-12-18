@@ -17,7 +17,7 @@ use crate::fonts::aliases::FamilyAliases;
 use crate::fonts::collection::FontCollection;
 use crate::fonts::locale::{FontStyle, FontWeight, Language};
 use crate::layout::shape_styles::{ShapeScratch, resolve_variations};
-use crate::layout::span::LIGATURES_OFF;
+use crate::layout::span::{LIGATURES_OFF, LIGATURES_ON};
 use crate::{HIDDEN_SIZE, LineHeightMode, PILL_BARE, PILL_BOX, SPAN_BOX, Span, SpanStyle};
 
 
@@ -146,8 +146,8 @@ impl ComposeScratch {
 #[derive(Default)]
 pub(in crate::layout) struct SpanArena {
     pub(super) families: Vec<FamilyStack>,
-    pub(super) features: Vec<Vec<Feature>>,
-    pub(super) variations: Vec<Vec<Variation>>,
+    pub(super) features: Vec<InlineFeatures>,
+    pub(super) variations: Vec<ResolvedVariations>,
     pub(super) props: Vec<(Range<usize>, Prop)>,
 }
 
@@ -159,7 +159,7 @@ impl SpanArena {
         self.props.clear();
     }
 
-    /// Clears all arena vectors (dropping interned inner vectors and heap family stacks) and caps
+    /// Clears all arena vectors (dropping spilled inner vectors and heap family stacks) and caps
     /// retained outer capacities to `cap_limit`.
     #[inline]
     pub(in crate::layout) fn clear_bounded(&mut self, cap_limit: usize) {
@@ -178,8 +178,8 @@ impl SpanArena {
                 FamilyStack::Heap { items, .. } => vec_heap_bytes(items),
             })
             .sum();
-        let feature_heap: usize = self.features.iter().map(vec_heap_bytes).sum();
-        let variation_heap: usize = self.variations.iter().map(vec_heap_bytes).sum();
+        let feature_heap: usize = self.features.iter().map(InlineFeatures::heap_bytes).sum();
+        let variation_heap: usize = self.variations.iter().map(ResolvedVariations::heap_bytes).sum();
         vec_heap_bytes(&self.families)
             .saturating_add(family_heap)
             .saturating_add(vec_heap_bytes(&self.features))
@@ -205,14 +205,14 @@ impl SpanArena {
     }
 
     #[inline]
-    pub(super) fn intern_features(&mut self, feats: Vec<Feature>) -> usize {
+    pub(super) fn intern_features(&mut self, feats: InlineFeatures) -> usize {
         let idx = self.features.len();
         self.features.push(feats);
         idx
     }
 
     #[inline]
-    pub(super) fn intern_variations(&mut self, vars: Vec<Variation>) -> usize {
+    pub(super) fn intern_variations(&mut self, vars: ResolvedVariations) -> usize {
         let idx = self.variations.len();
         self.variations.push(vars);
         idx
@@ -402,66 +402,198 @@ pub(super) fn push_inline_boxes(
     rune_core::sort::sort_by_u64_key_stable(out, |b| b.index as u64);
 }
 
+const INLINE_FEATURES_CAP: usize = 6;
+const EMPTY_FEATURE: Feature = Feature::new([0; 4], 0);
+
+/// Stack-inline (`<= 6` entries) or heap OpenType feature list, avoiding per-span `Vec<Feature>`
+/// allocations for common monospace, inline-code, and override spans.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum InlineFeatures {
+    Empty,
+    Inline {
+        buf: [Feature; INLINE_FEATURES_CAP],
+        len: u8,
+    },
+    Heap(Vec<Feature>),
+}
+
+impl InlineFeatures {
+    #[inline]
+    pub(super) fn from_slice(slice: &[Feature]) -> Self {
+        if slice.is_empty() {
+            Self::Empty
+        } else if slice.len() <= INLINE_FEATURES_CAP {
+            let mut buf = [EMPTY_FEATURE; INLINE_FEATURES_CAP];
+            buf[..slice.len()].copy_from_slice(slice);
+            Self::Inline {
+                buf,
+                len: slice.len() as u8,
+            }
+        } else {
+            Self::Heap(slice.to_vec())
+        }
+    }
+
+    pub(super) fn from_slice_with_ligatures(feats: &[Feature], reenable: bool) -> Self {
+        let mut out = Self::Empty;
+        if reenable {
+            for feat in LIGATURES_ON {
+                if !feats.iter().any(|f| f.tag == feat.tag) {
+                    out.push(feat);
+                }
+            }
+        }
+        out.extend_from_slice(feats);
+        out
+    }
+
+    #[inline]
+    fn push(&mut self, feat: Feature) {
+        self.extend_from_slice(std::slice::from_ref(&feat));
+    }
+
+    fn extend_from_slice(&mut self, slice: &[Feature]) {
+        if slice.is_empty() {
+            return;
+        }
+        match self {
+            Self::Empty => *self = Self::from_slice(slice),
+            Self::Inline { buf, len } if usize::from(*len) + slice.len() <= INLINE_FEATURES_CAP => {
+                let cur = usize::from(*len);
+                buf[cur..cur + slice.len()].copy_from_slice(slice);
+                *len = (cur + slice.len()) as u8;
+            }
+            Self::Inline { buf, len } => {
+                let mut vec = Vec::with_capacity(usize::from(*len) + slice.len());
+                vec.extend_from_slice(&buf[..usize::from(*len)]);
+                vec.extend_from_slice(slice);
+                *self = Self::Heap(vec);
+            }
+            Self::Heap(vec) => vec.extend_from_slice(slice),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[Feature] {
+        match self {
+            Self::Empty => &[],
+            Self::Inline { buf, len } => &buf[..usize::from(*len)],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Empty | Self::Inline { .. } => 0,
+            Self::Heap(vec) => vec_heap_bytes(vec),
+        }
+    }
+}
+
+/// Borrowed, stack-inline (`<= 6` entries), or heap paragraph-default OpenType feature list,
+/// avoiding per-paragraph `.to_vec()` clones on cold shapes.
+#[derive(Debug)]
+pub(super) enum ResolvedDefaultFeatures<'a> {
+    Empty,
+    Borrowed(&'a [Feature]),
+    Inline {
+        buf: [Feature; INLINE_FEATURES_CAP],
+        len: u8,
+    },
+    Heap(Vec<Feature>),
+}
+
+impl<'a> ResolvedDefaultFeatures<'a> {
+    #[inline]
+    fn borrowed(slice: &'a [Feature]) -> Self {
+        if slice.is_empty() {
+            Self::Empty
+        } else {
+            Self::Borrowed(slice)
+        }
+    }
+
+    #[inline]
+    fn from_inline(feats: InlineFeatures) -> Self {
+        match feats {
+            InlineFeatures::Empty => Self::Empty,
+            InlineFeatures::Inline { buf, len } => Self::Inline { buf, len },
+            InlineFeatures::Heap(vec) => Self::Heap(vec),
+        }
+    }
+
+    #[inline]
+    pub(super) fn as_slice(&self) -> &[Feature] {
+        match self {
+            Self::Empty => &[],
+            Self::Borrowed(slice) => slice,
+            Self::Inline { buf, len } => &buf[..usize::from(*len)],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn into_boxed_slice(self) -> Box<[Feature]> {
+        match self {
+            Self::Empty => Box::default(),
+            Self::Borrowed(s) if s.is_empty() => Box::default(),
+            Self::Borrowed(s) => Box::from(s),
+            Self::Inline { buf, len } => Box::from(&buf[..usize::from(len)]),
+            Self::Heap(v) if v.is_empty() => Box::default(),
+            Self::Heap(v) => v.into_boxed_slice(),
+        }
+    }
+}
+
 /// Computes the default OpenType feature list for a paragraph matching
-/// `family_features::push_default_features`.
+/// `family_features::push_default_features`, borrowing input slices when unchanged.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn resolve_default_features(
+pub(super) fn resolve_default_features<'a>(
     mono_style: bool,
     reenable_ligatures: bool,
     has_explicit_or_stripped: bool,
-    features: &[Feature],
+    features: &'a [Feature],
     explicit_trak: Option<bool>,
-    ligated_features: Option<&[Feature]>,
-    unligated: &[Feature],
+    ligated_features: Option<&'a [Feature]>,
+    unligated: &'a [Feature],
     predicted_family_defaults: Option<&[([u8; 4], u16)]>,
-) -> Vec<Feature> {
+) -> ResolvedDefaultFeatures<'a> {
     let Some(defaults) = predicted_family_defaults.filter(|d| !d.is_empty()) else {
         if mono_style {
-            return unligated.to_vec();
+            return ResolvedDefaultFeatures::borrowed(unligated);
         }
         if reenable_ligatures {
             return match ligated_features {
-                Some(slice) => slice.to_vec(),
-                None => [b"liga", b"clig"]
-                    .into_iter()
-                    .map(|tag| Feature::new(*tag, 1))
-                    .chain(features.iter().copied())
-                    .collect(),
+                Some(slice) => ResolvedDefaultFeatures::borrowed(slice),
+                None => {
+                    let mut out = InlineFeatures::from_slice(&LIGATURES_ON);
+                    out.extend_from_slice(features);
+                    ResolvedDefaultFeatures::from_inline(out)
+                }
             };
         }
         if has_explicit_or_stripped {
-            return features.to_vec();
+            return ResolvedDefaultFeatures::borrowed(features);
         }
-        return Vec::new();
+        return ResolvedDefaultFeatures::Empty;
     };
-    let merged = if mono_style {
-        crate::fonts::family_features::merge_family_features(
-            defaults,
-            features,
-            explicit_trak,
-            Some(&LIGATURES_OFF),
-            &[],
-        )
-    } else {
-        crate::fonts::family_features::merge_family_features(
-            defaults,
-            features,
-            explicit_trak,
-            None,
-            &[],
-        )
-    };
+    let mono_off = mono_style.then_some(LIGATURES_OFF.as_slice());
+    let merged = crate::fonts::family_features::merge_family_features(
+        defaults, features, explicit_trak, mono_off, &[],
+    );
     if !mono_style && reenable_ligatures {
-        let mut out = Vec::with_capacity(merged.len() + 2);
-        for tag in [b"liga", b"clig"] {
-            if !merged.iter().any(|f| f.tag == *tag) {
-                out.push(Feature::new(*tag, 1));
-            }
+        if LIGATURES_ON.iter().any(|l| !merged.iter().any(|f| f.tag == l.tag)) {
+            ResolvedDefaultFeatures::from_inline(InlineFeatures::from_slice_with_ligatures(
+                &merged, true,
+            ))
+        } else {
+            ResolvedDefaultFeatures::Heap(merged)
         }
-        out.extend(merged);
-        out
+    } else if merged.is_empty() {
+        ResolvedDefaultFeatures::Empty
     } else {
-        merged
+        ResolvedDefaultFeatures::Heap(merged)
     }
 }
 
@@ -484,11 +616,10 @@ impl ResolvedVariations {
     }
 
     #[inline]
-    pub(super) fn into_vec(self) -> Vec<Variation> {
+    fn heap_bytes(&self) -> usize {
         match self {
-            Self::Empty => Vec::new(),
-            Self::One([one]) => vec![one],
-            Self::Many(list) => list,
+            Self::Empty | Self::One(_) => 0,
+            Self::Many(list) => vec_heap_bytes(list),
         }
     }
 }
@@ -635,7 +766,7 @@ pub(super) fn push_span_props(
             .unwrap_or(base_axes);
         if resized || axes != base_axes {
             let vars = resolve_engine_variations(style, s.size.unwrap_or(style.size), axes);
-            let vi = arena.intern_variations(vars.into_vec());
+            let vi = arena.intern_variations(vars);
             arena.push(r.clone(), Prop::Variations(vi));
         }
         if let Some((v, _)) = scratch.span_spacing.get(i).copied().flatten()
@@ -650,17 +781,9 @@ pub(super) fn push_span_props(
         let fi = arena.intern_families(resolve_family_stack_split(fonts, aliases, stack, primary_len));
         arena.push(range.clone(), Prop::Families(fi));
     }
+    let reenable = !mono_style && style.tracking == 0.0 && corrected;
     for (range, feats) in &scratch.resolved_styles.features {
-        let mut mapped = Vec::with_capacity(feats.len() + 2);
-        if !mono_style && style.tracking == 0.0 && corrected {
-            for tag in [b"liga", b"clig"] {
-                if !feats.iter().any(|f| f.tag == *tag) {
-                    mapped.push(Feature::new(*tag, 1));
-                }
-            }
-        }
-        mapped.extend_from_slice(feats);
-        let fi = arena.intern_features(mapped);
+        let fi = arena.intern_features(InlineFeatures::from_slice_with_ligatures(feats, reenable));
         arena.push(range.clone(), Prop::Features(fi));
     }
     for &(ref range, lang) in &scratch.resolved_styles.locales {
