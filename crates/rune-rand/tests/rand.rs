@@ -15,6 +15,8 @@ use rune_rand::{
         any(target_env = "gnu", target_env = "musl", target_env = "ohos")
     ),
     target_os = "android",
+    target_os = "dragonfly",
+    target_os = "illumos",
     target_vendor = "apple",
     target_os = "freebsd",
     target_os = "openbsd",

@@ -8,9 +8,13 @@ use crate::error::EntropyError;
 
 /// Fills `dest` with cryptographically secure random bytes from the operating system.
 ///
-/// - **Linux (`gnu`, `musl`, `ohos`) and Android:** calls `libc::getrandom` on Linux and
-///   `libc::syscall(libc::SYS_getrandom, ...)` on Android (so API 26+ links without Bionic's
-///   API 28 wrapper) in a loop, retrying on `EINTR` and advancing past partial reads.
+/// - **Linux (`gnu`, `musl`, `ohos`), DragonFly BSD (5.7+), illumos (since Dec 2018
+///   `getrandom(2)`), and Android (API 26+):** calls `libc::getrandom` (with `flags = 0`) on
+///   Linux, DragonFly BSD, and illumos, and `libc::syscall(libc::SYS_getrandom, ...)` on
+///   Android (so API 26+ links without Bionic's API 28 wrapper) in a loop, retrying on `EINTR`,
+///   advancing past partial reads, mapping `ENOSYS` to [`EntropyError::Unsupported`], returning
+///   other `errno` values as [`EntropyError::Os`], and rejecting zero-byte or out-of-range
+///   counts with [`EntropyError::Unavailable`].
 /// - **Apple (macOS, iOS, tvOS, watchOS, visionOS), FreeBSD, OpenBSD, and NetBSD:** calls
 ///   `libc::getentropy` in chunks of at most 256 bytes.
 /// - **Windows:** calls `ProcessPrng` from `bcryptprimitives.dll` (`raw-dylib`, `+verbatim`) in
@@ -36,9 +40,13 @@ pub fn os_u64() -> Result<u64, EntropyError> {
     Ok(u64::from_le_bytes(bytes))
 }
 
-#[cfg(all(
-    target_os = "linux",
-    any(target_env = "gnu", target_env = "musl", target_env = "ohos")
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_env = "gnu", target_env = "musl", target_env = "ohos")
+    ),
+    target_os = "dragonfly",
+    target_os = "illumos",
 ))]
 fn raw_getrandom(buf: &mut [u8]) -> isize {
     // SAFETY: `buf` is a valid, exclusively borrowed writable byte slice with `buf.len() > 0`.
@@ -71,17 +79,30 @@ fn raw_getrandom(buf: &mut [u8]) -> isize {
         any(target_env = "gnu", target_env = "musl", target_env = "ohos")
     ),
     target_os = "android",
+    target_os = "dragonfly",
+    target_os = "illumos",
+    test,
 ))]
-fn fill_os_random_inner(dest: &mut [u8]) -> Result<(), EntropyError> {
+fn fill_with_getrandom<F, E>(
+    dest: &mut [u8],
+    eintr: i32,
+    enosys: i32,
+    mut read_chunk: F,
+    mut read_errno: E,
+) -> Result<(), EntropyError>
+where
+    F: FnMut(&mut [u8]) -> isize,
+    E: FnMut() -> i32,
+{
     let mut remaining = dest;
     while !remaining.is_empty() {
-        let n = raw_getrandom(remaining);
-        if n < 0 {
-            let code = last_errno();
-            if code == libc::EINTR {
+        let n = read_chunk(remaining);
+        if n == -1 {
+            let code = read_errno();
+            if code == eintr {
                 continue;
             }
-            if code == libc::ENOSYS {
+            if code == enosys {
                 return Err(EntropyError::Unsupported);
             }
             return Err(EntropyError::Os(code));
@@ -96,6 +117,19 @@ fn fill_os_random_inner(dest: &mut [u8]) -> Result<(), EntropyError> {
         remaining = rest;
     }
     Ok(())
+}
+
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_env = "gnu", target_env = "musl", target_env = "ohos")
+    ),
+    target_os = "android",
+    target_os = "dragonfly",
+    target_os = "illumos",
+))]
+fn fill_os_random_inner(dest: &mut [u8]) -> Result<(), EntropyError> {
+    fill_with_getrandom(dest, libc::EINTR, libc::ENOSYS, raw_getrandom, last_errno)
 }
 
 #[cfg(any(
@@ -124,13 +158,28 @@ fn fill_os_random_inner(dest: &mut [u8]) -> Result<(), EntropyError> {
     Ok(())
 }
 
-#[cfg(all(
-    target_os = "linux",
-    any(target_env = "gnu", target_env = "musl", target_env = "ohos")
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(target_env = "gnu", target_env = "musl", target_env = "ohos")
+    ),
+    target_os = "dragonfly",
 ))]
 fn last_errno() -> i32 {
     // SAFETY: `__errno_location` returns the calling thread's `errno` slot pointer.
     let ptr = unsafe { libc::__errno_location() };
+    if ptr.is_null() {
+        0
+    } else {
+        // SAFETY: `ptr` is non-null and points to the calling thread's `errno` slot.
+        unsafe { *ptr }
+    }
+}
+
+#[cfg(target_os = "illumos")]
+fn last_errno() -> i32 {
+    // SAFETY: `___errno` returns the calling thread's `errno` slot pointer.
+    let ptr = unsafe { libc::___errno() };
     if ptr.is_null() {
         0
     } else {
@@ -264,6 +313,8 @@ fn fill_os_random_inner(dest: &mut [u8]) -> Result<(), EntropyError> {
         any(target_env = "gnu", target_env = "musl", target_env = "ohos")
     ),
     target_os = "android",
+    target_os = "dragonfly",
+    target_os = "illumos",
     target_vendor = "apple",
     target_os = "freebsd",
     target_os = "openbsd",
@@ -274,3 +325,8 @@ fn fill_os_random_inner(dest: &mut [u8]) -> Result<(), EntropyError> {
 fn fill_os_random_inner(_dest: &mut [u8]) -> Result<(), EntropyError> {
     Err(EntropyError::Unsupported)
 }
+
+#[cfg(test)]
+#[forbid(unsafe_code)]
+#[path = "os_tests.rs"]
+mod tests;

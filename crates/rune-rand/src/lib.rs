@@ -4,11 +4,12 @@
 //! # Modules
 //!
 //! - **OS entropy (`fill_os_random`, `os_u32`, `os_u64`):** Uses `libc::getrandom` on Linux
-//!   (`gnu`, `musl`, `ohos`), `libc::syscall(libc::SYS_getrandom, ...)` on Android (API 26+), `libc::getentropy` (in 256-byte chunks) on Apple,
-//!   FreeBSD, OpenBSD, and NetBSD, and `ProcessPrng` from `bcryptprimitives.dll` (`raw-dylib`)
-//!   on Windows. On `wasm32`, callers may install a host callback (such as
-//!   `crypto.getRandomValues`) with `set_wasm_entropy_hook`; otherwise [`fill_os_random`]
-//!   returns [`EntropyError::Unsupported`].
+//!   (`gnu`, `musl`, `ohos`), DragonFly BSD (5.7+), and illumos (since Dec 2018 `getrandom(2)`),
+//!   `libc::syscall(libc::SYS_getrandom, ...)` on Android (API 26+), `libc::getentropy` (in
+//!   256-byte chunks) on Apple, FreeBSD, OpenBSD, and NetBSD, and `ProcessPrng` from
+//!   `bcryptprimitives.dll` (`raw-dylib`) on Windows. On `wasm32`, callers may install a host
+//!   callback (such as `crypto.getRandomValues`) with `set_wasm_entropy_hook`; otherwise
+//!   [`fill_os_random`] returns [`EntropyError::Unsupported`].
 //! - **PRNGs ([`WyRand`], [`Xoshiro256StarStar`], [`SplitMix64`]):** `#![forbid(unsafe_code)]`,
 //!   non-cryptographic generators with unbiased Lemire range sampling, uniform `[0.0, 1.0)`
 //!   floats, booleans, byte filling, and in-place Fisher-Yates shuffling.
