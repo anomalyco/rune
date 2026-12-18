@@ -1,15 +1,19 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
     isSplitCallerStub,
     verifyDeterminism,
     verifySplitBuild,
 } from './check-web-split.mjs';
+
+const CLI = resolve(fileURLToPath(new URL('./check-web-split.mjs', import.meta.url)));
 
 function uleb(n) {
     const out = [];
@@ -471,5 +475,25 @@ test('verifySplitBuild requireGenericWrapper enforces a linked __rune_gen_* expo
         });
         const ok = verifySplitBuild(dir, { expectNames: false, requireGenericWrapper: true });
         assert.equal(ok.ok, true, `expected matching __rune_gen_42 pair to pass: ${ok.errors.join('; ')}`);
+    });
+});
+
+test('CLI runs when invoked through a symlinked path without firing on import (#9717)', () => {
+    withTempDir((dir) => {
+        const scriptsDirLink = join(dir, 'scripts-link');
+        symlinkSync(dirname(CLI), scriptsDirLink, process.platform === 'win32' ? 'junction' : 'dir');
+        const cliViaDirLink = join(scriptsDirLink, 'check-web-split.mjs');
+
+        const helpOut = execFileSync(process.execPath, [cliViaDirLink, '--help'], { encoding: 'utf8' });
+        assert.match(helpOut, /Usage: node scripts\/check-web-split\.mjs/);
+
+        const importerPath = join(dir, 'importer.mjs');
+        writeFileSync(
+            importerPath,
+            `import { DEFAULT_BUDGETS } from ${JSON.stringify(pathToFileURL(cliViaDirLink).href)};\n`
+            + 'process.stdout.write(`budget:${DEFAULT_BUDGETS.maxMainRawBytes}\\n`);\n',
+        );
+        const importOut = execFileSync(process.execPath, [importerPath], { encoding: 'utf8' });
+        assert.match(importOut, /^budget:\d+\n$/);
     });
 });

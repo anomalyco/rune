@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
     analyzeWasm,
@@ -755,4 +755,77 @@ test('analyzeWasm attributes v0-demangled wasm functions to real crates and stri
         report.top_functions.some((fn) => fn.name === '<[f32] as rune_math::SimdSlice>::sum'),
         'slice type [f32] must be preserved in top_functions',
     );
+});
+
+test('CLI runs --strip-name, --brotli-size, and reports when invoked via symlinked paths (#9717)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'rune-wasm-symlink-cli-'));
+    try {
+        const namedWasm = buildSyntheticWasm({ includeNameSection: true });
+        const namedPath = join(dir, 'named.wasm');
+        const dstPath = join(dir, 'app_bg.wasm');
+        writeFileSync(namedPath, namedWasm);
+        // Mirror web-build.sh: dst already holds the unstripped wasm before --strip-name overwrites it.
+        writeFileSync(dstPath, namedWasm);
+
+        const scriptsDirLink = join(dir, 'scripts-link');
+        symlinkSync(dirname(CLI), scriptsDirLink, process.platform === 'win32' ? 'junction' : 'dir');
+        const cliViaDirLink = join(scriptsDirLink, 'wasm-size-report.mjs');
+
+        // 1. --strip-name via symlinked directory must overwrite dst with a name-stripped binary
+        execFileSync(process.execPath, [cliViaDirLink, '--strip-name', namedPath, dstPath], {
+            encoding: 'utf8',
+        });
+        const strippedBytes = new Uint8Array(readFileSync(dstPath));
+        const parsedStripped = parseWasm(strippedBytes);
+        assert.equal(parsedStripped.hasNameSection, false, 'custom(name) section must be stripped');
+        assert.ok(strippedBytes.length < namedWasm.length, 'stripped wasm must be smaller than named wasm');
+
+        // 2. --brotli-size via symlinked directory must print the compressed byte count
+        const brotliOut = execFileSync(
+            process.execPath,
+            [cliViaDirLink, '--brotli-size', dstPath],
+            { encoding: 'utf8' },
+        ).trim();
+        assert.match(brotliOut, /^[1-9]\d*$/, `expected positive integer brotli size, got ${JSON.stringify(brotliOut)}`);
+
+        // 3. --json size report via symlinked directory must emit non-empty JSON report
+        const jsonOut = execFileSync(
+            process.execPath,
+            [cliViaDirLink, '--wasm', dstPath, '--named', namedPath, '--json', '--no-twiggy'],
+            { encoding: 'utf8' },
+        );
+        const parsed = JSON.parse(jsonOut);
+        assert.equal(parsed.sizes.raw, strippedBytes.length);
+        assert.ok(parsed.crates.some((c) => c.crate === 'rune'));
+
+        // 4. Direct symlink to the script file (including a different filename) must also run CLI
+        const cliFileLink = join(dir, 'size-report-alias.mjs');
+        let createdFileLink = false;
+        try {
+            symlinkSync(CLI, cliFileLink);
+            createdFileLink = true;
+        } catch (err) {
+            if (process.platform !== 'win32' || err.code !== 'EPERM') throw err;
+        }
+        if (createdFileLink) {
+            const textOut = execFileSync(
+                process.execPath,
+                [cliFileLink, '--wasm', dstPath, '--named', namedPath, '--no-twiggy'],
+                { encoding: 'utf8' },
+            );
+            assert.match(textOut, /=== Wasm Size Report:/);
+        }
+
+        // 5. Importing the module from another script invoked through a symlink must not trigger the CLI
+        const importerPath = join(dir, 'importer.mjs');
+        writeFileSync(
+            importerPath,
+            `import { WASM_MAGIC } from ${JSON.stringify(pathToFileURL(cliViaDirLink).href)};\n`
+            + 'process.stdout.write(`imported:${WASM_MAGIC.length}\\n`);\n',
+        );
+        const importOut = execFileSync(process.execPath, [importerPath], { encoding: 'utf8' });
+        assert.equal(importOut, 'imported:4\n');
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
 });
