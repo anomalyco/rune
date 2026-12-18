@@ -322,3 +322,76 @@ fn frame_pool_caps_burst_and_shrink_tracked_slab_trims_active_and_idle() {
     .join()
     .expect("frame pool shrink test thread panicked");
 }
+
+#[test]
+fn pop_with_clears_and_truncates_frame_when_closure_panics() {
+    std::thread::spawn(|| {
+        let a = Tracked::new(1u32);
+        let b = Tracked::new(2u32);
+        let outer = ReadScope::new();
+        let _ = *a;
+        let mut burst = Vec::new();
+        for _ in 0..=MAX_POOLED_FRAMES {
+            burst.push(ReadScope::new());
+        }
+        drop(burst);
+        READS.with(|r| {
+            let stack = r.borrow();
+            assert_eq!(stack.depth, 1);
+            assert_eq!(stack.frames.len(), MAX_POOLED_FRAMES + 2);
+            assert_eq!(stack.frames[0].keys.len(), 1);
+        });
+
+        std::mem::forget(outer);
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let _res: Option<()> = super::pop_frame_with(|_| panic!("boom"));
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(RECORDING.get(), 0);
+        READS.with(|r| {
+            let stack = r.borrow();
+            assert_eq!(stack.depth, 0);
+            assert_eq!(stack.frames.len(), MAX_POOLED_FRAMES);
+            assert_eq!(stack.frames.capacity(), MAX_POOLED_FRAMES);
+            assert!(stack.frames[0].keys.is_empty());
+            assert!(stack.frames[0].deps.is_empty());
+        });
+
+        let next = ReadScope::new();
+        let _ = *b;
+        assert_eq!(
+            next.finish_generational(),
+            vec![(Tracked::packed_key(&b), 0)]
+        );
+    })
+    .join()
+    .expect("pop_with unwind test thread panicked");
+}
+
+#[test]
+fn read_scope_drop_while_reads_borrowed_or_empty_keeps_recording_synced() {
+    std::thread::spawn(|| {
+        let scope = ReadScope::new();
+        READS.with(|r| {
+            let _borrow = r.borrow();
+            drop(scope);
+        });
+        assert_eq!(RECORDING.get(), 1);
+        READS.with(|r| {
+            let mut stack = r.borrow_mut();
+            assert_eq!(stack.depth, 1);
+            assert!(stack.discard());
+            assert!(!stack.discard());
+        });
+        RECORDING.set(0);
+
+        let orphan = ReadScope::new();
+        let _ = super::end_generational();
+        RECORDING.set(1);
+        drop(orphan);
+        assert_eq!(RECORDING.get(), 1);
+        RECORDING.set(0);
+    })
+    .join()
+    .expect("read scope drop sync test thread panicked");
+}

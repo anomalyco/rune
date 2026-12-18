@@ -46,7 +46,6 @@ use slab::{
 
 /// Maximum number of inactive [`ReadFrame`] slots retained in the thread-local stack once idle.
 const MAX_POOLED_FRAMES: usize = 16;
-
 /// Maximum `keys` or `deps` capacity retained per pooled [`ReadFrame`] after pop.
 const MAX_POOLED_FRAME_CAP: usize = 64;
 
@@ -121,23 +120,24 @@ impl ReadStack {
 
     #[inline]
     fn pop_with<R>(&mut self, f: impl FnOnce(&mut ReadFrame) -> R) -> Option<R> {
+        struct ClearOnDrop<'a>(&'a mut ReadStack);
+        impl Drop for ClearOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.frames[self.0.depth].clear_retained();
+                self.0.maybe_truncate_idle();
+            }
+        }
         let idx = self.depth.checked_sub(1)?;
         self.depth = idx;
-        let frame = &mut self.frames[idx];
-        let out = f(frame);
-        frame.clear_retained();
-        self.maybe_truncate_idle();
+        let guard = ClearOnDrop(self);
+        let out = f(&mut guard.0.frames[idx]);
+        drop(guard);
         Some(out)
     }
 
     #[inline]
-    fn discard(&mut self) {
-        let Some(idx) = self.depth.checked_sub(1) else {
-            return;
-        };
-        self.depth = idx;
-        self.frames[idx].clear_retained();
-        self.maybe_truncate_idle();
+    fn discard(&mut self) -> bool {
+        self.pop_with(|_| ()).is_some()
     }
 
     fn shrink(&mut self) {
@@ -773,15 +773,13 @@ impl Default for ReadScope {
 
 impl Drop for ReadScope {
     fn drop(&mut self) {
-        if self.0 {
+        // Only decrement when a frame popped (or after TLS teardown) so `RECORDING` matches `depth`.
+        if self.0
+            && READS
+                .try_with(|r| r.try_borrow_mut().is_ok_and(|mut s| s.discard()))
+                .unwrap_or(true)
+        {
             RECORDING.set(RECORDING.get().saturating_sub(1));
-            READS
-                .try_with(|r| {
-                    if let Ok(mut stack) = r.try_borrow_mut() {
-                        stack.discard();
-                    }
-                })
-                .ok();
         }
     }
 }
