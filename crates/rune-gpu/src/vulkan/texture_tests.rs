@@ -821,7 +821,7 @@ fn live_transient_single_layer_validity_and_transition_texture_guard() {
             dimension: TextureDimension::D2,
             format: TextureFormat::Rgba8Unorm,
             usage: transient,
-            view_formats: &[],
+            view_formats: &[] as &[TextureFormat],
         };
         device.0.create_texture(&desc).expect("transient texture")
     };
