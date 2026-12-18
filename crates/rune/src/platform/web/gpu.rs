@@ -2,9 +2,11 @@
 
 use std::{cell::{Cell, RefCell}, rc::Rc};
 use rune_window::event_loop::EventLoopProxy;
-use crate::{render::{Gpu, Renderer}, runtime::RuntimeCore, time::Instant};
+use crate::{render::{Gpu, Renderer}, runtime::RuntimeCore};
 pub(super) use super::draw::{CpuFallbackOutcome, Draw};
-pub(super) use super::readback::{DoneBarrier, FINISH_LIMIT, Readback, drift_wanted, when_done};
+pub(super) use super::readback::{
+    DoneBarrier, FINISH_LIMIT, Readback, drift_wanted, when_done, when_done_or_timeout,
+};
 mod restore;
 pub(super) use restore::{
     acquire_texture, adopt_canvas_gpu, configure_surface, drain_configure_retry,
@@ -714,6 +716,6 @@ fn finish_capture(
         }
     });
     if let Some(device) = poll_device {
-        poll_until_done(device, &done, Instant::now() + FINISH_LIMIT);
+        poll_until_done(device, &done, FINISH_LIMIT, None);
     }
 }

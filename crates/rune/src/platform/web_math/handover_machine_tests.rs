@@ -296,99 +296,283 @@ fn ready_to_flip_ignores_late_timeout_and_defers_if_new_check_starts() {
     assert_eq!(state, HandoverState::WaitingChecks);
 }
 
+fn poll_effects(e: crate::machine::Effects<GlSyncPollEffect>) -> Vec<GlSyncPollEffect> {
+    e.into_iter().collect()
+}
+
+fn expect_raf(eff: &[GlSyncPollEffect]) -> crate::machine::Attempt {
+    match eff {
+        [GlSyncPollEffect::RequestAnimationFrame { attempt }] => *attempt,
+        other => panic!("expected RequestAnimationFrame, got {other:?}"),
+    }
+}
+
 #[test]
 fn gl_sync_poll_runs_on_animation_frames_and_stops_cleanly() {
     let mut seq = Seq::default();
     let mut poll = GlSyncPoll::default();
     let t0 = crate::time::now();
-    let deadline = t0 + FINISH_LIMIT;
 
     // Start always waits for the next rAF (never polls synchronously in the submit turn).
-    let start_eff: Vec<_> = poll.step(&mut seq, GlSyncPollEvent::Start { deadline }).into_iter().collect();
-    let a1 = match start_eff.as_slice() {
-        [GlSyncPollEffect::RequestAnimationFrame { attempt }] => *attempt,
-        other => panic!("expected RequestAnimationFrame, got {other:?}"),
-    };
+    let a1 = expect_raf(&poll_effects(poll.step(&mut seq, GlSyncPollEvent::Start { timeout: FINISH_LIMIT })));
 
     // Stale rAF attempt is ignored.
     let stale = seq.next();
     assert!(poll.step(&mut seq, GlSyncPollEvent::AnimationFrame { attempt: stale, now: t0 }).is_empty());
 
     // Frame 1 rAF -> PollDevice -> still pending -> schedules Frame 2 rAF with a new attempt.
-    let f1: Vec<_> = poll.step(&mut seq, GlSyncPollEvent::AnimationFrame {
-        attempt: a1,
-        now: t0 + Duration::from_millis(16),
-    }).into_iter().collect();
-    assert_eq!(f1, vec![GlSyncPollEffect::PollDevice { attempt: a1 }]);
+    assert_eq!(
+        poll_effects(poll.step(&mut seq, GlSyncPollEvent::AnimationFrame {
+            attempt: a1,
+            now: t0 + Duration::from_millis(16),
+        })),
+        vec![GlSyncPollEffect::PollDevice { attempt: a1 }],
+    );
 
-    let p1: Vec<_> = poll.step(&mut seq, GlSyncPollEvent::Polled {
+    let a2 = expect_raf(&poll_effects(poll.step(&mut seq, GlSyncPollEvent::Polled {
         attempt: a1,
         completed: false,
         device_error: false,
         now: t0 + Duration::from_millis(16),
-    }).into_iter().collect();
-    let a2 = match p1.as_slice() {
-        [GlSyncPollEffect::RequestAnimationFrame { attempt }] => *attempt,
-        other => panic!("expected next RequestAnimationFrame, got {other:?}"),
-    };
+    })));
     assert_ne!(a1, a2);
 
     // Frame 2 rAF -> PollDevice -> completed -> Done with zero further rAFs.
-    let f2: Vec<_> = poll.step(&mut seq, GlSyncPollEvent::AnimationFrame {
-        attempt: a2,
-        now: t0 + Duration::from_millis(33),
-    }).into_iter().collect();
-    assert_eq!(f2, vec![GlSyncPollEffect::PollDevice { attempt: a2 }]);
+    assert_eq!(
+        poll_effects(poll.step(&mut seq, GlSyncPollEvent::AnimationFrame {
+            attempt: a2,
+            now: t0 + Duration::from_millis(33),
+        })),
+        vec![GlSyncPollEffect::PollDevice { attempt: a2 }],
+    );
 
-    let p2: Vec<_> = poll.step(&mut seq, GlSyncPollEvent::Polled {
+    assert!(poll.step(&mut seq, GlSyncPollEvent::Polled {
         attempt: a2,
         completed: true,
         device_error: false,
         now: t0 + Duration::from_millis(33),
-    }).into_iter().collect();
-    assert!(p2.is_empty());
+    }).is_empty());
     assert_eq!(poll, GlSyncPoll::Done);
 }
 
 #[test]
 fn gl_sync_poll_stops_on_deadline_device_error_or_cancel() {
     let t0 = crate::time::now();
-    let deadline = t0 + FINISH_LIMIT;
 
-    // 1. Reaching deadline at rAF stops without polling.
+    // 1. Barrier that truly never completes times out once FINISH_LIMIT elapses after frame 1,
+    //    after still polling the device on the boundary rAF.
     let mut seq = Seq::default();
     let mut poll = GlSyncPoll::default();
-    let a1 = match poll.step(&mut seq, GlSyncPollEvent::Start { deadline }).into_iter().next() {
-        Some(GlSyncPollEffect::RequestAnimationFrame { attempt }) => attempt,
-        other => panic!("unexpected: {other:?}"),
-    };
-    assert!(poll.step(&mut seq, GlSyncPollEvent::AnimationFrame { attempt: a1, now: deadline }).is_empty());
+    let a1 = expect_raf(&poll_effects(poll.step(&mut seq, GlSyncPollEvent::Start { timeout: FINISH_LIMIT })));
+    let first = t0 + Duration::from_millis(16);
+    assert_eq!(
+        poll_effects(poll.step(&mut seq, GlSyncPollEvent::AnimationFrame { attempt: a1, now: first })),
+        vec![GlSyncPollEffect::PollDevice { attempt: a1 }],
+    );
+    let a2 = expect_raf(&poll_effects(poll.step(&mut seq, GlSyncPollEvent::Polled {
+        attempt: a1,
+        completed: false,
+        device_error: false,
+        now: first,
+    })));
+    let at_deadline = first + FINISH_LIMIT;
+    assert_eq!(
+        poll_effects(poll.step(&mut seq, GlSyncPollEvent::AnimationFrame { attempt: a2, now: at_deadline })),
+        vec![GlSyncPollEffect::PollDevice { attempt: a2 }],
+    );
+    assert_eq!(
+        poll_effects(poll.step(&mut seq, GlSyncPollEvent::Polled {
+            attempt: a2,
+            completed: false,
+            device_error: false,
+            now: at_deadline,
+        })),
+        vec![GlSyncPollEffect::TimedOut],
+    );
     assert_eq!(poll, GlSyncPoll::Done);
 
-    // 2. Device error on poll stops immediately without scheduling another rAF.
+    // 2. Device error on poll stops immediately without scheduling another rAF or emitting TimedOut.
     let mut poll = GlSyncPoll::default();
-    let a1 = match poll.step(&mut seq, GlSyncPollEvent::Start { deadline }).into_iter().next() {
-        Some(GlSyncPollEffect::RequestAnimationFrame { attempt }) => attempt,
-        other => panic!("unexpected: {other:?}"),
-    };
+    let a1 = expect_raf(&poll_effects(poll.step(&mut seq, GlSyncPollEvent::Start { timeout: FINISH_LIMIT })));
     let _ = poll.step(&mut seq, GlSyncPollEvent::AnimationFrame { attempt: a1, now: t0 + Duration::from_millis(8) });
     assert!(poll.step(&mut seq, GlSyncPollEvent::Polled {
         attempt: a1,
         completed: false,
         device_error: true,
-        now: t0 + Duration::from_millis(8),
+        now: t0 + Duration::from_secs(10),
     }).is_empty());
     assert_eq!(poll, GlSyncPoll::Done);
 
-    // 3. Cancel stops pending wait immediately.
+    // 3. Cancel stops pending wait immediately before the first rAF and ignores late frames.
     let mut poll = GlSyncPoll::default();
-    let a1 = match poll.step(&mut seq, GlSyncPollEvent::Start { deadline }).into_iter().next() {
-        Some(GlSyncPollEffect::RequestAnimationFrame { attempt }) => attempt,
-        other => panic!("unexpected: {other:?}"),
-    };
+    let a1 = expect_raf(&poll_effects(poll.step(&mut seq, GlSyncPollEvent::Start { timeout: FINISH_LIMIT })));
     assert!(poll.step(&mut seq, GlSyncPollEvent::Cancel).is_empty());
     assert_eq!(poll, GlSyncPoll::Done);
     assert!(poll.step(&mut seq, GlSyncPollEvent::AnimationFrame { attempt: a1, now: t0 + Duration::from_millis(8) }).is_empty());
+}
+
+#[test]
+fn gl_sync_poll_polls_after_paused_animation_frames_past_finish_limit() {
+    let mut seq = Seq::default();
+    let t0 = crate::time::now();
+    let resumed = t0 + Duration::from_secs(7);
+
+    // 1. First rAF delayed past FINISH_LIMIT (e.g. background tab): still polls and completes
+    //    without emitting TimedOut when the barrier already resolved during the pause.
+    let mut poll = GlSyncPoll::default();
+    let a1 = expect_raf(&poll_effects(poll.step(&mut seq, GlSyncPollEvent::Start { timeout: FINISH_LIMIT })));
+    assert_eq!(
+        poll_effects(poll.step(&mut seq, GlSyncPollEvent::AnimationFrame { attempt: a1, now: resumed })),
+        vec![GlSyncPollEffect::PollDevice { attempt: a1 }],
+    );
+    assert!(poll.step(&mut seq, GlSyncPollEvent::Polled {
+        attempt: a1,
+        completed: true,
+        device_error: false,
+        now: resumed,
+    }).is_empty());
+    assert_eq!(poll, GlSyncPoll::Done);
+
+    // 2. First rAF delayed past FINISH_LIMIT and GPU still needs another turn after resume:
+    //    keeps polling within the active FINISH_LIMIT budget anchored on `resumed`.
+    let mut poll = GlSyncPoll::default();
+    let a1 = expect_raf(&poll_effects(poll.step(&mut seq, GlSyncPollEvent::Start { timeout: FINISH_LIMIT })));
+    assert_eq!(
+        poll_effects(poll.step(&mut seq, GlSyncPollEvent::AnimationFrame { attempt: a1, now: resumed })),
+        vec![GlSyncPollEffect::PollDevice { attempt: a1 }],
+    );
+    let a2 = expect_raf(&poll_effects(poll.step(&mut seq, GlSyncPollEvent::Polled {
+        attempt: a1,
+        completed: false,
+        device_error: false,
+        now: resumed,
+    })));
+    assert_eq!(
+        poll_effects(poll.step(&mut seq, GlSyncPollEvent::AnimationFrame {
+            attempt: a2,
+            now: resumed + Duration::from_millis(16),
+        })),
+        vec![GlSyncPollEffect::PollDevice { attempt: a2 }],
+    );
+    assert!(poll.step(&mut seq, GlSyncPollEvent::Polled {
+        attempt: a2,
+        completed: true,
+        device_error: false,
+        now: resumed + Duration::from_millis(16),
+    }).is_empty());
+    assert_eq!(poll, GlSyncPoll::Done);
+
+    // 3. First rAF delayed past FINISH_LIMIT and barrier truly never completes: times out after
+    //    FINISH_LIMIT of active polling following `resumed`.
+    let mut poll = GlSyncPoll::default();
+    let a1 = expect_raf(&poll_effects(poll.step(&mut seq, GlSyncPollEvent::Start { timeout: FINISH_LIMIT })));
+    let _ = poll.step(&mut seq, GlSyncPollEvent::AnimationFrame { attempt: a1, now: resumed });
+    let a2 = expect_raf(&poll_effects(poll.step(&mut seq, GlSyncPollEvent::Polled {
+        attempt: a1,
+        completed: false,
+        device_error: false,
+        now: resumed,
+    })));
+    assert_eq!(
+        poll_effects(poll.step(&mut seq, GlSyncPollEvent::AnimationFrame {
+            attempt: a2,
+            now: resumed + FINISH_LIMIT,
+        })),
+        vec![GlSyncPollEffect::PollDevice { attempt: a2 }],
+    );
+    assert_eq!(
+        poll_effects(poll.step(&mut seq, GlSyncPollEvent::Polled {
+            attempt: a2,
+            completed: false,
+            device_error: false,
+            now: resumed + FINISH_LIMIT,
+        })),
+        vec![GlSyncPollEffect::TimedOut],
+    );
+    assert_eq!(poll, GlSyncPoll::Done);
+
+    // 4. Pause AFTER the first rAF past the armed deadline: still polls once before deciding.
+    let first = t0 + Duration::from_millis(16);
+    for (completed, expected_eff) in [
+        (true, vec![]),
+        (false, vec![GlSyncPollEffect::TimedOut]),
+    ] {
+        let mut poll = GlSyncPoll::default();
+        let a1 = expect_raf(&poll_effects(poll.step(&mut seq, GlSyncPollEvent::Start { timeout: FINISH_LIMIT })));
+        let _ = poll.step(&mut seq, GlSyncPollEvent::AnimationFrame { attempt: a1, now: first });
+        let a2 = expect_raf(&poll_effects(poll.step(&mut seq, GlSyncPollEvent::Polled {
+            attempt: a1,
+            completed: false,
+            device_error: false,
+            now: first,
+        })));
+        let late = first + FINISH_LIMIT + Duration::from_secs(7);
+        assert_eq!(
+            poll_effects(poll.step(&mut seq, GlSyncPollEvent::AnimationFrame { attempt: a2, now: late })),
+            vec![GlSyncPollEffect::PollDevice { attempt: a2 }],
+        );
+        assert_eq!(
+            poll_effects(poll.step(&mut seq, GlSyncPollEvent::Polled {
+                attempt: a2,
+                completed,
+                device_error: false,
+                now: late,
+            })),
+            expected_eff,
+        );
+        assert_eq!(poll, GlSyncPoll::Done);
+    }
+}
+
+#[test]
+fn build_timeout_fails_only_unbuilt_handover_and_expired_gpu_attempt_matches_deadline() {
+    let mut seq = Seq::default();
+    let t0 = crate::time::now();
+    let attempt = seq.next();
+    let deadline = t0 + FINISH_LIMIT;
+
+    let mut unbuilt = HandoverState::default();
+    assert_eq!(
+        effects(unbuilt.step(&mut seq, HandoverEvent::BuildTimeout)),
+        vec![HandoverEffect::FailTimeout],
+    );
+    assert_eq!(unbuilt, HandoverState::Failed);
+    assert!(unbuilt.step(&mut seq, HandoverEvent::Built { checking_gpu: false }).is_empty());
+    assert!(unbuilt.step(&mut seq, HandoverEvent::BuildTimeout).is_empty());
+
+    let other_states = [
+        HandoverState::Building { built: true },
+        HandoverState::WaitingChecks,
+        HandoverState::WaitingDone { attempt, deadline },
+        HandoverState::ReadyToFlip,
+        HandoverState::WaitingFlipDone { attempt, deadline },
+        HandoverState::Done,
+        HandoverState::Failed,
+    ];
+    for mut state in other_states {
+        let before = state;
+        assert!(state.step(&mut seq, HandoverEvent::BuildTimeout).is_empty());
+        assert_eq!(state, before);
+    }
+
+    for non_waiting in [
+        HandoverState::Building { built: false },
+        HandoverState::Building { built: true },
+        HandoverState::WaitingChecks,
+        HandoverState::ReadyToFlip,
+        HandoverState::Done,
+        HandoverState::Failed,
+    ] {
+        assert_eq!(non_waiting.expired_gpu_attempt(deadline + Duration::from_secs(7)), None);
+    }
+    for waiting in [
+        HandoverState::WaitingDone { attempt, deadline },
+        HandoverState::WaitingFlipDone { attempt, deadline },
+    ] {
+        assert_eq!(waiting.expired_gpu_attempt(deadline - Duration::from_millis(1)), None);
+        assert_eq!(waiting.expired_gpu_attempt(deadline), Some(attempt));
+        assert_eq!(waiting.expired_gpu_attempt(deadline + Duration::from_secs(7)), Some(attempt));
+    }
 }
 
 #[test]
@@ -462,6 +646,7 @@ fn gpu_error_fails_closed_from_every_active_handover_state_and_blocks_complete()
         // Subsequent handover events (especially GpuDone / GpuSubmitted) must never fire Complete.
         for follow_up in [
             HandoverEvent::Built { checking_gpu: false },
+            HandoverEvent::BuildTimeout,
             HandoverEvent::ChecksSettled { still_checking: false },
             HandoverEvent::BeginStep { checking_gpu: false },
             HandoverEvent::PrepareFrame { checking_gpu: false },

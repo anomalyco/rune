@@ -66,7 +66,7 @@ impl Readback {
             list.push(&row);
         });
         if let Some(device) = poll_device {
-            poll_until_done(device, &done, Instant::now() + FINISH_LIMIT);
+            poll_until_done(device, &done, FINISH_LIMIT, None);
         }
     }
 }
@@ -77,7 +77,7 @@ pub(super) fn drift_wanted() -> bool {
 }
 
 /// Keeps an active `on_submitted_work_done` callback barrier alive. Dropping it cancels any
-/// further WebGL2 rAF polling for that barrier.
+/// further WebGL2 rAF polling for that barrier and suppresses stale wake delivery.
 pub(super) struct DoneBarrier {
     done: Rc<Cell<bool>>,
 }
@@ -88,34 +88,70 @@ impl DoneBarrier {
     }
 }
 
+impl Drop for DoneBarrier {
+    fn drop(&mut self) {
+        // The queue callback retains its own `Rc` clone until it runs or the device drops, so
+        // flip the shared flag here to cancel any pending `poll_until_done` animation frame.
+        self.done.set(true);
+    }
+}
+
 /// A barrier the GPU's queue marks done once the work submitted so far finishes, waking the loop.
 /// On WebGL2 (`wgpu-core`), schedules non-blocking `Device::poll(PollType::Poll)` checks on
-/// `requestAnimationFrame` via `GlSyncPoll` until the callback fires or `FINISH_LIMIT` passes;
-/// on WebGPU the browser resolves it from its task queue.
+/// `requestAnimationFrame` via `GlSyncPoll` until the callback fires or `FINISH_LIMIT` of active
+/// animation-frame polling passes; on WebGPU the browser resolves it from its task queue.
 pub(super) fn when_done(side: &GpuSide, proxy: &EventLoopProxy<Wake>, event: Wake) -> DoneBarrier {
+    when_done_with_timeout(side, proxy, event, None)
+}
+
+/// Like [`when_done`], and sends `timeout` on `proxy` if WebGL2 polling exhausts `FINISH_LIMIT`
+/// of active animation-frame polling without the barrier resolving.
+pub(super) fn when_done_or_timeout(
+    side: &GpuSide,
+    proxy: &EventLoopProxy<Wake>,
+    event: Wake,
+    timeout: Wake,
+) -> DoneBarrier {
+    when_done_with_timeout(side, proxy, event, Some((proxy.clone(), timeout)))
+}
+
+fn when_done_with_timeout(
+    side: &GpuSide,
+    proxy: &EventLoopProxy<Wake>,
+    event: Wake,
+    on_timeout: Option<(EventLoopProxy<Wake>, Wake)>,
+) -> DoneBarrier {
     let done = Rc::new(Cell::new(false));
     let set = PageOnly((done.clone(), proxy.clone()));
     side.gpu.queue.on_submitted_work_done(move || {
         let PageOnly((done, proxy)) = &set;
-        done.set(true);
-        proxy.send_event(event).ok();
+        if !done.replace(true) {
+            proxy.send_event(event).ok();
+        }
     });
     if super::web_math::needs_device_poll(side.backend) {
-        poll_until_done(side.gpu.device.clone(), &done, Instant::now() + FINISH_LIMIT);
+        poll_until_done(side.gpu.device.clone(), &done, FINISH_LIMIT, on_timeout);
     }
     DoneBarrier { done }
 }
 
 /// Drives `wgpu-core` callbacks on WebGL2 from `requestAnimationFrame` turns (WebGL2 sync
 /// objects only transition to `SIGNALED` across browser turns, and polling on rAF stays
-/// phase-locked to display vsync instead of drifting on a fixed timer). Stops as soon as `flag`
-/// flips, is dropped, the device reports an error, or `deadline` passes.
-pub(super) fn poll_until_done(device: rune_gpu::Device, flag: &Rc<Cell<bool>>, deadline: Instant) {
+/// phase-locked to display vsync instead of drifting on a fixed timer). Anchors `timeout` on the
+/// first delivered animation frame and always polls before stopping on timeout, sending
+/// `on_timeout` when `timeout` expires without completion or a device error.
+pub(super) fn poll_until_done(
+    device: rune_gpu::Device,
+    flag: &Rc<Cell<bool>>,
+    timeout: Duration,
+    on_timeout: Option<(EventLoopProxy<Wake>, Wake)>,
+) {
     use super::web_math::handover_machine::{GlSyncPoll, GlSyncPollEffect, GlSyncPollEvent};
 
     struct PollLoop {
         device: rune_gpu::Device,
         weak: std::rc::Weak<Cell<bool>>,
+        on_timeout: Option<(EventLoopProxy<Wake>, Wake)>,
         seq: RefCell<crate::machine::Seq>,
         state: RefCell<GlSyncPoll>,
     }
@@ -169,6 +205,13 @@ pub(super) fn poll_until_done(device: rune_gpu::Device, flag: &Rc<Cell<bool>>, d
                     );
                     apply(lp, eff);
                 }
+                GlSyncPollEffect::TimedOut => {
+                    if let Some((proxy, wake)) = &lp.on_timeout {
+                        if lp.weak.upgrade().is_some_and(|flag| !flag.get()) {
+                            proxy.send_event(*wake).ok();
+                        }
+                    }
+                }
             }
         }
     }
@@ -176,12 +219,13 @@ pub(super) fn poll_until_done(device: rune_gpu::Device, flag: &Rc<Cell<bool>>, d
     let lp = Rc::new(PollLoop {
         device,
         weak: Rc::downgrade(flag),
+        on_timeout,
         seq: RefCell::new(crate::machine::Seq::default()),
         state: RefCell::new(GlSyncPoll::default()),
     });
     let eff = lp.state.borrow_mut().step(
         &mut lp.seq.borrow_mut(),
-        GlSyncPollEvent::Start { deadline },
+        GlSyncPollEvent::Start { timeout },
     );
     apply(&lp, eff);
 }

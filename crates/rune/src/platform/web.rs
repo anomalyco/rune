@@ -218,6 +218,9 @@ enum Wake {
     GpuCheck,
     /// The empty-queue barrier after `Renderer::try_new` resolved (`HandoverEvent::Built`).
     HandoverBuilt,
+    /// The initial empty-queue WebGL2 barrier timed out after active polling (`HandoverEvent::BuildTimeout`),
+    /// tagged with `Gpu::device_key().as_u64()`.
+    HandoverBuiltTimeout(u64),
     /// The hand-over GPU frame's `onSubmittedWorkDone` resolved (`HandoverEvent::GpuDone`).
     HandoverDone(crate::machine::Attempt),
     /// The hand-over `FINISH_LIMIT` timeout fired (`HandoverEvent::Tick`).
