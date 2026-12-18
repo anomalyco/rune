@@ -2,7 +2,9 @@
 
 use crate::geom::{AvailableSpace, MaybeMath, MaybeResolve, Rect, ResolveOrZero, Size};
 use crate::length::LengthPercentageAuto;
-use crate::scratch::{FlexItem, RectAxisExt, SizeAxisExt, wrap_is_multi_line, wrap_is_reverse};
+use crate::scratch::{
+    FlexItem, RectAxisExt, SizeAxisExt, sort_by_order_keys, wrap_is_multi_line, wrap_is_reverse,
+};
 use crate::solver::LayoutSolver;
 use crate::solver::aspect::{ContainerCtx, resolve_container_size_and_ratio, resolve_flex_child_sizing};
 use crate::store::SlotId;
@@ -183,14 +185,16 @@ pub(super) fn generate_anonymous_flex_items(
         });
     }
     if any_order {
-        let items = &mut solver.store.scratch.flex_items[base..];
+        let sc = &mut solver.store.scratch;
+        let items = &mut sc.flex_items[base..];
         if !items.is_sorted_by_key(|it| it.css_order) {
-            let mut keys: Vec<(u64, u32)> = items
-                .iter()
-                .enumerate()
-                .map(|(i, it)| (u64::from((it.css_order as u32) ^ (1u32 << 31)), i as u32))
-                .collect();
-            super::sort_flex_items_by_keys(items, &mut keys);
+            sort_by_order_keys(
+                items,
+                &mut sc.order_keys,
+                &mut sc.peak_order_keys,
+                |it| u64::from((it.css_order as u32) ^ (1u32 << 31)),
+                super::sort_flex_items_by_keys,
+            );
         }
     }
 }

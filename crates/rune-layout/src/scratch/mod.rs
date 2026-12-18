@@ -265,6 +265,7 @@ pub(crate) struct SolverScratch {
     pub(crate) flex_items: Vec<FlexItem>,
     pub(crate) flex_lines: Vec<FlexLineRange>,
     pub(crate) flex_unfrozen: Vec<u32>,
+    pub(crate) order_keys: Vec<(u64, u32)>,
     #[cfg(any(feature = "css-grid", test))]
     pub(crate) grid_cols: Vec<GridTrackState>,
     #[cfg(any(feature = "css-grid", test))]
@@ -288,6 +289,7 @@ pub(crate) struct SolverScratch {
     peak_flex_items: usize,
     peak_flex_lines: usize,
     pub(crate) peak_flex_unfrozen: usize,
+    pub(crate) peak_order_keys: usize,
     #[cfg(any(feature = "css-grid", test))]
     peak_grid_cols: usize,
     #[cfg(any(feature = "css-grid", test))]
@@ -347,6 +349,38 @@ fn shrink_scratch_vec<T>(vec: &mut Vec<T>, peak: &mut usize, active_floor: usize
     *peak = 0;
 }
 
+/// Maximum item count whose CSS `order` sort keys stay on the stack without touching `order_keys`.
+pub(crate) const STACK_ORDER_KEYS: usize = 32;
+
+/// Populates `(key, original_index)` pairs on the stack for `items.len() <= 32` or in `order_keys`
+/// otherwise, invokes `sort`, records peak scratch usage, and clears `order_keys`.
+#[inline]
+pub(crate) fn sort_by_order_keys<T>(
+    items: &mut [T],
+    order_keys: &mut Vec<(u64, u32)>,
+    peak: &mut usize,
+    mut key_of: impl FnMut(&T) -> u64,
+    sort: fn(&mut [T], &mut [(u64, u32)]),
+) {
+    assert!(items.len() < u32::MAX as usize);
+    let len = items.len();
+    if len <= STACK_ORDER_KEYS {
+        let mut stack = [(0u64, 0u32); STACK_ORDER_KEYS];
+        let keys = &mut stack[..len];
+        for (i, (dst, item)) in keys.iter_mut().zip(items.iter()).enumerate() {
+            *dst = (key_of(item), i as u32);
+        }
+        sort(items, keys);
+    } else {
+        order_keys.clear();
+        order_keys.reserve(len);
+        order_keys.extend(items.iter().enumerate().map(|(i, item)| (key_of(item), i as u32)));
+        *peak = (*peak).max(order_keys.len());
+        sort(items, order_keys.as_mut_slice());
+        order_keys.clear();
+    }
+}
+
 impl SolverScratch {
     #[inline]
     pub(crate) const fn new() -> Self {
@@ -356,6 +390,7 @@ impl SolverScratch {
             flex_items: Vec::new(),
             flex_lines: Vec::new(),
             flex_unfrozen: Vec::new(),
+            order_keys: Vec::new(),
             #[cfg(any(feature = "css-grid", test))]
             grid_cols: Vec::new(),
             #[cfg(any(feature = "css-grid", test))]
@@ -379,6 +414,7 @@ impl SolverScratch {
             peak_flex_items: 0,
             peak_flex_lines: 0,
             peak_flex_unfrozen: 0,
+            peak_order_keys: 0,
             #[cfg(any(feature = "css-grid", test))]
             peak_grid_cols: 0,
             #[cfg(any(feature = "css-grid", test))]
@@ -402,6 +438,7 @@ impl SolverScratch {
         self.flex_items.clear();
         self.flex_lines.clear();
         self.flex_unfrozen.clear();
+        self.order_keys.clear();
         #[cfg(any(feature = "css-grid", test))]
         {
             self.grid_cols.clear();
@@ -427,6 +464,7 @@ impl SolverScratch {
         self.peak_flex_items = self.peak_flex_items.max(self.flex_items.len());
         self.peak_flex_lines = self.peak_flex_lines.max(self.flex_lines.len());
         self.peak_flex_unfrozen = self.peak_flex_unfrozen.max(self.flex_unfrozen.len());
+        self.peak_order_keys = self.peak_order_keys.max(self.order_keys.len());
     }
 
     #[cfg(any(feature = "css-grid", test))]
@@ -438,6 +476,7 @@ impl SolverScratch {
         self.peak_grid_occ = self.peak_grid_occ.max(self.grid_occ.len());
         self.peak_grid_defs = self.peak_grid_defs.max(self.grid_defs.len());
         self.peak_grid_cursors = self.peak_grid_cursors.max(self.grid_cursors.len());
+        self.peak_order_keys = self.peak_order_keys.max(self.order_keys.len());
     }
 
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
@@ -464,6 +503,7 @@ impl SolverScratch {
             + self.flex_items.capacity() * size_of::<FlexItem>()
             + self.flex_lines.capacity() * size_of::<FlexLineRange>()
             + self.flex_unfrozen.capacity() * size_of::<u32>()
+            + self.order_keys.capacity() * size_of::<(u64, u32)>()
             + grid_bytes
             + self.oof_list.capacity() * size_of::<OofCandidate>()
     }
@@ -487,6 +527,7 @@ impl SolverScratch {
             shrink_scratch_vec(&mut self.flex_items, &mut self.peak_flex_items, 64);
             shrink_scratch_vec(&mut self.flex_lines, &mut self.peak_flex_lines, 16);
             shrink_scratch_vec(&mut self.flex_unfrozen, &mut self.peak_flex_unfrozen, 32);
+            shrink_scratch_vec(&mut self.order_keys, &mut self.peak_order_keys, 16);
             #[cfg(any(feature = "css-grid", test))]
             {
                 shrink_scratch_vec(&mut self.grid_cols, &mut self.peak_grid_cols, 32);

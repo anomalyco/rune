@@ -5,7 +5,7 @@ use crate::geom::Line;
 use crate::length::{
     AutoRepeatMode, GridPlacement, GridTrack, LengthPercentage, MAX_GRID_TRACKS, TrackDef,
 };
-use crate::scratch::{GridItemState, GridTrackState, SolverScratch};
+use crate::scratch::{GridItemState, GridTrackState, SolverScratch, sort_by_order_keys};
 use crate::solver::aspect::resolve_grid_child_sizing;
 use crate::store::{SlotId, SlotMeta};
 use crate::style::LayoutStyle;
@@ -177,7 +177,7 @@ fn span_of(p: Line<GridPlacement>) -> usize {
 }
 
 /// Dynamic 2D occupancy grid stored in `scratch.grid_occ` (`primary` = row when row-flow, col when col-flow).
-struct Occupancy<'a> {
+pub(crate) struct Occupancy<'a> {
     bits: &'a mut Vec<u64>,
     stride: usize,
     rows: usize,
@@ -192,7 +192,7 @@ fn reserve_occ_words(bits: &mut Vec<u64>, words: usize) {
 }
 
 impl<'a> Occupancy<'a> {
-    fn new(bits: &'a mut Vec<u64>, cols: usize, rows: usize) -> Self {
+    pub(crate) fn new(bits: &'a mut Vec<u64>, cols: usize, rows: usize) -> Self {
         bits.clear();
         let stride = cols.clamp(1, MAX_GRID_TRACKS);
         let rows = rows.min(MAX_GRID_TRACKS);
@@ -205,24 +205,34 @@ impl<'a> Occupancy<'a> {
         Self { bits, stride, rows }
     }
 
-    fn ensure(&mut self, need_cols: usize, need_rows: usize) {
+    pub(crate) fn ensure(&mut self, need_cols: usize, need_rows: usize) {
         let need_cols = need_cols.min(MAX_GRID_TRACKS);
         let need_rows = need_rows.min(MAX_GRID_TRACKS);
         if need_cols > self.stride {
             let new_stride = need_cols.max(self.stride.saturating_mul(2)).min(MAX_GRID_TRACKS);
             let old_stride = self.stride;
-            let new_rows = self.rows.max(need_rows);
-            let mut next = vec![0u64; new_stride.saturating_mul(new_rows).div_ceil(64)];
-            for r in 0..self.rows {
-                for c in 0..old_stride {
+            let old_rows = self.rows;
+            let new_rows = old_rows.max(need_rows);
+            let new_words = new_stride.saturating_mul(new_rows).div_ceil(64);
+            debug_assert!(new_stride > old_stride);
+            if new_words > self.bits.len() {
+                reserve_occ_words(self.bits, new_words);
+                self.bits.resize(new_words, 0);
+            }
+            // Row 0 keeps identical indices; for `r >= 1` and `new_stride > old_stride`,
+            // `r * new_stride + c > r * old_stride + c`, so reverse row-major traversal never
+            // overwrites an unread bit.
+            for r in (1..old_rows).rev() {
+                for c in (0..old_stride).rev() {
                     let oi = r * old_stride + c;
-                    if (self.bits[oi >> 6] & (1u64 << (oi & 63))) != 0 {
+                    let mask = 1u64 << (oi & 63);
+                    if (self.bits[oi >> 6] & mask) != 0 {
+                        self.bits[oi >> 6] &= !mask;
                         let ni = r * new_stride + c;
-                        next[ni >> 6] |= 1u64 << (ni & 63);
+                        self.bits[ni >> 6] |= 1u64 << (ni & 63);
                     }
                 }
             }
-            *self.bits = next;
             self.stride = new_stride;
             self.rows = new_rows;
         } else if need_rows > self.rows {
@@ -236,7 +246,7 @@ impl<'a> Occupancy<'a> {
     }
 
     #[inline]
-    fn is_free(&self, c0: usize, c1: usize, r0: usize, r1: usize) -> bool {
+    pub(crate) fn is_free(&self, c0: usize, c1: usize, r0: usize, r1: usize) -> bool {
         if r1 > self.rows || c1 > self.stride {
             for r in r0..r1.min(self.rows) {
                 for c in c0..c1.min(self.stride) {
@@ -260,7 +270,7 @@ impl<'a> Occupancy<'a> {
     }
 
     #[inline]
-    fn mark(&mut self, c0: usize, c1: usize, r0: usize, r1: usize) {
+    pub(crate) fn mark(&mut self, c0: usize, c1: usize, r0: usize, r1: usize) {
         self.ensure(c1, r1);
         for r in r0..r1 {
             for c in c0..c1 {
@@ -268,6 +278,21 @@ impl<'a> Occupancy<'a> {
                 self.bits[idx >> 6] |= 1u64 << (idx & 63);
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stride(&self) -> usize {
+        self.stride
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rows(&self) -> usize {
+        self.rows
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bits(&self) -> &[u64] {
+        self.bits
     }
 }
 
@@ -355,13 +380,13 @@ pub(super) fn collect_and_place(
     if any_order {
         let items = &mut scratch.grid_items[item_base..item_end];
         if !items.is_sorted_by_key(|it| it.css_order) {
-            assert!(items.len() < u32::MAX as usize);
-            let mut keys: Vec<(u64, u32)> = items
-                .iter()
-                .enumerate()
-                .map(|(i, it)| (u64::from((it.css_order as u32) ^ (1u32 << 31)), i as u32))
-                .collect();
-            sort_grid_items_by_keys(items, &mut keys);
+            sort_by_order_keys(
+                items,
+                &mut scratch.order_keys,
+                &mut scratch.peak_order_keys,
+                |it| u64::from((it.css_order as u32) ^ (1u32 << 31)),
+                sort_grid_items_by_keys,
+            );
         }
     }
 

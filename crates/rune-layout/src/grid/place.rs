@@ -208,7 +208,8 @@ pub(super) fn align_item_axis(
     (with_rel, no_rel, rm)
 }
 
-pub(super) fn build_detailed_grid_info(
+pub(super) fn fill_detailed_grid_info(
+    dst: &mut DetailedGridInfo,
     cols: &[GridTrackState],
     rows: &[GridTrackState],
     items: &[GridItemState],
@@ -218,37 +219,39 @@ pub(super) fn build_detailed_grid_info(
     row_neg: u16,
     row_exp: u16,
     row_count: u16,
-) -> DetailedGridInfo {
-    let pack_tracks = |ts: &[GridTrackState], neg: u16, exp: u16, total: u16| {
-        let mut positions = Vec::with_capacity(total as usize);
-        let mut collapsed = Vec::new();
-        for c in 0..total as usize {
-            let t = &ts[2 * c + 1];
-            positions.push(Line { start: t.offset, end: t.offset + t.base_size });
-            if t.is_collapsed {
-                collapsed.push(c..c + 1);
+) {
+    let fill_tracks =
+        |out: &mut DetailedGridTracksInfo, ts: &[GridTrackState], neg: u16, exp: u16, total: u16| {
+            let DetailedGridTracksInfo {
+                negative_implicit_tracks,
+                explicit_tracks,
+                positive_implicit_tracks,
+                positions,
+                collapsed_tracks,
+            } = out;
+            *negative_implicit_tracks = neg;
+            *explicit_tracks = exp;
+            *positive_implicit_tracks = total.saturating_sub(neg.saturating_add(exp));
+            positions.clear();
+            positions.reserve(total as usize);
+            collapsed_tracks.clear();
+            for c in 0..total as usize {
+                let t = &ts[2 * c + 1];
+                positions.push(Line { start: t.offset, end: t.offset + t.base_size });
+                if t.is_collapsed {
+                    collapsed_tracks.push(c..c + 1);
+                }
             }
-        }
-        DetailedGridTracksInfo {
-            negative_implicit_tracks: neg,
-            explicit_tracks: exp,
-            positive_implicit_tracks: total.saturating_sub(neg.saturating_add(exp)),
-            positions,
-            collapsed_tracks: collapsed,
-        }
-    };
-    let packed_items = items
-        .iter()
-        .map(|it| DetailedGridItemsInfo {
-            row_start: it.row_start.saturating_add(1),
-            row_end: it.row_end.saturating_add(1),
-            column_start: it.col_start.saturating_add(1),
-            column_end: it.col_end.saturating_add(1),
-        })
-        .collect();
-    DetailedGridInfo {
-        columns: pack_tracks(cols, col_neg, col_exp, col_count),
-        rows: pack_tracks(rows, row_neg, row_exp, row_count),
-        items: packed_items,
-    }
+        };
+    let DetailedGridInfo { columns, rows: dst_rows, items: dst_items } = dst;
+    fill_tracks(columns, cols, col_neg, col_exp, col_count);
+    fill_tracks(dst_rows, rows, row_neg, row_exp, row_count);
+    dst_items.clear();
+    dst_items.reserve(items.len());
+    dst_items.extend(items.iter().map(|it| DetailedGridItemsInfo {
+        row_start: it.row_start.saturating_add(1),
+        row_end: it.row_end.saturating_add(1),
+        column_start: it.col_start.saturating_add(1),
+        column_end: it.col_end.saturating_add(1),
+    }));
 }

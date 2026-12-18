@@ -7,6 +7,8 @@ mod setup;
 mod track;
 mod uniform;
 
+#[cfg(test)]
+pub(crate) use auto_place::Occupancy;
 pub(crate) use setup::enter_grid;
 
 use crate::geom::{AbstractAxis, AvailableSpace, Line, MaybeMath, Point, Rect, Size};
@@ -344,10 +346,20 @@ pub(crate) fn step_grid(
                 }
                 let node_key = s.node.0 as u64;
                 if s.keep_detail || !cands.is_empty() {
-                    let info = place::build_detailed_grid_info(
-                        &solver.store.scratch.grid_cols[s.col_base as usize..s.col_end as usize],
-                        &solver.store.scratch.grid_rows[s.row_base as usize..s.row_end as usize],
-                        &solver.store.scratch.grid_items[s.item_base as usize..s.item_end as usize],
+                    let store = &mut *solver.store;
+                    let entry = store
+                        .grid_infos
+                        .entry(node_key)
+                        .or_insert_with(|| DetailedLayoutInfo::Grid(Box::default()));
+                    if matches!(entry, DetailedLayoutInfo::None) {
+                        *entry = DetailedLayoutInfo::Grid(Box::default());
+                    }
+                    let DetailedLayoutInfo::Grid(info) = entry else { unreachable!() };
+                    place::fill_detailed_grid_info(
+                        info,
+                        &store.scratch.grid_cols[s.col_base as usize..s.col_end as usize],
+                        &store.scratch.grid_rows[s.row_base as usize..s.row_end as usize],
+                        &store.scratch.grid_items[s.item_base as usize..s.item_end as usize],
                         s.col_neg_implicit,
                         s.col_explicit,
                         s.col_count,
@@ -355,7 +367,6 @@ pub(crate) fn step_grid(
                         s.row_explicit,
                         s.row_count,
                     );
-                    solver.store.grid_infos.insert(node_key, DetailedLayoutInfo::Grid(Box::new(info)));
                 } else if !solver.store.grid_infos.is_empty() {
                     solver.store.grid_infos.remove(&node_key);
                 }
