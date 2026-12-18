@@ -194,6 +194,31 @@ impl NodeWrapper<'_> {
         wrote.then_some(result)
     }
 
+    /// UIA `Name` property value: strips trailing `U+200B` parity markers appended by Rune's
+    /// `Announcement::words()` on live regions while leaving raw [`Self::name`] intact so
+    /// `changes.rs` still detects repeated identical announcements and raises notifications.
+    fn exposed_name(&mut self) -> Option<WideString<'_>> {
+        if self.node.live() == Live::Off {
+            return self.name();
+        }
+        let mut raw = String::new();
+        let wrote = if self.node.label_comes_from_value() {
+            self.node.write_value(&mut raw).unwrap()
+        } else {
+            self.node.write_label(&mut raw).unwrap()
+        };
+        if !wrote {
+            return None;
+        }
+        let trimmed = raw.trim_end_matches('\u{200B}');
+        if trimmed.is_empty() && !raw.is_empty() {
+            return None;
+        }
+        let mut result = WideString::new(self.string_buffer);
+        result.write_str(trimmed).unwrap();
+        Some(result)
+    }
+
     pub(crate) fn description(&mut self) -> Option<WideString<'_>> {
         self.node.description().map(|s| {
             let mut result = WideString::new(self.string_buffer);
@@ -620,7 +645,7 @@ properties! {
     (UIA_ControlTypePropertyId, control_type),
     (UIA_LocalizedControlTypePropertyId, localized_control_type),
     (UIA_AriaRolePropertyId, aria_role),
-    (UIA_NamePropertyId, name),
+    (UIA_NamePropertyId, exposed_name),
     (UIA_FullDescriptionPropertyId, description),
     (UIA_CulturePropertyId, culture),
     (UIA_HelpTextPropertyId, placeholder),

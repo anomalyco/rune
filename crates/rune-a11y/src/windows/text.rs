@@ -5,6 +5,7 @@
 #![allow(non_upper_case_globals)]
 
 use core::ffi::c_void;
+use core::fmt::Write as _;
 use core::ptr;
 use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 use std::sync::{Arc, RwLock, Weak};
@@ -23,7 +24,7 @@ use crate::long_text::{
 };
 use crate::text::{TextRange as Range, TextRangePropertyValue, WeakPosition};
 use crate::{
-    A11yTree, Action, ActionData, ActionRequest, NodeId, NodeRef, ScrollHint, TextSelection,
+    A11yTree, Action, ActionData, ActionRequest, NodeId, NodeRef, Role, ScrollHint, TextSelection,
 };
 
 use super::com::{
@@ -468,7 +469,7 @@ impl PlatformRange {
             }
             let mut buffer = StringBuffer::acquire();
             let mut result = WideString::new(&mut buffer);
-            range.write_text(&mut result).unwrap();
+            write_range_text(&range, &mut result);
             result.to_bstr_max(max_length)
         })
     }
@@ -712,6 +713,25 @@ unsafe extern "system" fn range_get_enclosing_element(
 ) -> HResult {
     // SAFETY: `this` is a COM `PlatformRangeCom` slot-0 pointer.
     unsafe { range_out(this, ret_val, ptr::null_mut(), |me| Ok(me.get_enclosing_element()?.into_raw())) }
+}
+
+fn write_range_text(range: &Range<'_>, result: &mut WideString<'_>) {
+    let root_id = range.node().id();
+    let owner_of = |run: &NodeRef<'_>| {
+        core::iter::successors(run.parent(), NodeRef::parent)
+            .find(|n| n.id() == root_id || !matches!(n.role(), Role::Link | Role::TextRun))
+            .map_or(root_id, |n| n.id())
+    };
+    let (mut prev_owner, mut prev_id, mut prev_next, mut ended_nl) = (None, None, None, false);
+    range.traverse_text(|run, s| {
+        if s.is_empty() { return None; }
+        let (id, owner) = (run.id(), owner_of(run));
+        let same_line = prev_id.is_some_and(|p| prev_next == Some(id) || run.data().previous_on_line() == Some(p));
+        if !same_line && prev_owner.is_some_and(|po| po != owner) && !ended_nl { result.write_char('\n').unwrap(); }
+        result.write_str(s).unwrap();
+        (prev_owner, prev_id, prev_next, ended_nl) = (Some(owner), Some(id), run.data().next_on_line(), s.ends_with(['\n', '\r']));
+        None::<()>
+    });
 }
 
 unsafe extern "system" fn range_get_text(this: *mut c_void, max_length: i32, ret_val: *mut BSTR) -> HResult {

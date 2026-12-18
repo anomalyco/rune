@@ -389,12 +389,10 @@ impl Renderer<'_> {
         if stationary_body {
             decor = decor.padding(inset);
         }
-        if windowed_body || omitted_rows > 0 {
-            if fixed.is_some() {
-                decor = decor.row_count(t.rows.len() + 1).column_count(n);
-            } else {
-                frame = frame.row_count(t.rows.len() + 1).column_count(n);
-            }
+        if fixed.is_some() {
+            decor = decor.row_count(t.rows.len() + 1).column_count(n);
+        } else {
+            frame = frame.row_count(t.rows.len() + 1).column_count(n);
         }
         if !s.table_full_width {
             frame = frame.max_w(total + 2.0 * inset);
@@ -435,7 +433,7 @@ impl Renderer<'_> {
             // Keep the header row mounted at the top of the table frame above `vrows` (outside
             // the virtualized body) so it scrolls with the enclosing document.
             let head = data.head(self, &geom);
-            frame = frame.child(if windowed_body { head.row_index(1) } else { head });
+            frame = frame.child(head.row_index(1));
             let bot_r = if t.rows.is_empty() { r } else { body.radius };
             viewport_corners = [r, r, bot_r, bot_r];
             if !t.rows.is_empty() {
@@ -446,7 +444,7 @@ impl Renderer<'_> {
                         .child(self.windowed_table_rows(t, pre_block, pre, row_maps, &geom, top_level));
                 } else {
                     for i in 0..visible_rows {
-                        rows = rows.child(data.body(self, &geom, i));
+                        rows = rows.child(data.body(self, &geom, i).row_index(i + 2));
                     }
                     if omitted_rows > 0 {
                         rows = rows.child(self.table_truncation_row(omitted_rows, false, 0.0));
@@ -484,14 +482,14 @@ impl Renderer<'_> {
             // Keep the header row mounted at the top of the table frame above `vrows` (outside
             // the virtualized body) so it scrolls with the enclosing document.
             let head = data.head(self, &geom);
-            frame = frame.child(if windowed_body { head.row_index(1) } else { head });
+            frame = frame.child(head.row_index(1));
             if windowed_body {
                 frame = frame
                     .child_exit(rune::Transition::none())
                     .child(self.windowed_table_rows(t, pre_block, pre, row_maps, &geom, top_level));
             } else {
                 for i in 0..visible_rows {
-                    frame = frame.child(self.table_rule(Some(i), false)).child(data.body(self, &geom, i));
+                    frame = frame.child(self.table_rule(Some(i), false)).child(data.body(self, &geom, i).row_index(i + 2));
                 }
                 if omitted_rows > 0 {
                     let radius = (s.table_radius - geom.inset).max(0.0);
@@ -668,7 +666,7 @@ impl Renderer<'_> {
             // Under WidestFirst, every cell grows from zero at one rate up to its natural width so
             // flex freezing gives short columns their content's width first; in a full-width table,
             // hidden gaps with proportional growth hand out any width left after every cell stops.
-            let cell = col().key(format!("c{j}")).role(cell_role);
+            let cell = col().key(format!("c{j}")).role(cell_role).column_index(j + 1);
             let cell = match (widths.and_then(|w| w.get(j)), full, self.scroll_wide, widest_first) {
                 (Some(w), ..) => cell.w(*w),
                 (None, false, _, true) => cell.grow(1.0).min_w(*min).max_w(natural.max(*min)),

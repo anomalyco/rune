@@ -421,6 +421,8 @@ fn aria_reports_exact_row_count_column_count_and_row_indices() {
         assert_eq!(find_a11y(&top_tree, "th").unwrap()["rowIndex"], 1, "{label}: header rowIndex");
         assert_eq!(find_a11y(&top_tree, "r0").unwrap()["rowIndex"], 2, "{label}: r0 rowIndex");
         assert_eq!(find_a11y(&top_tree, "r1").unwrap()["rowIndex"], 3, "{label}: r1 rowIndex");
+        assert_eq!(find_a11y(find_a11y(&top_tree, "th").unwrap(), "c0").unwrap()["columnIndex"], 1, "{label}: th c0");
+        assert_eq!(find_a11y(find_a11y(&top_tree, "r0").unwrap(), "c2").unwrap()["columnIndex"], 3, "{label}: r0 c2");
         assert!(find_a11y(&top_tree, "r49").is_none(), "{label}: r49 should start unmounted");
 
         rt.update(|_, tx| tx.scroll_to_bottom_instant("vp"));
@@ -431,6 +433,42 @@ fn aria_reports_exact_row_count_column_count_and_row_indices() {
         assert_eq!(table_bot["rowCount"], 51, "{label}: rowCount at bottom");
         assert_eq!(table_bot["columnCount"], 3, "{label}: columnCount at bottom");
         assert_eq!(find_a11y(&bot_tree, "r49").unwrap()["rowIndex"], 51, "{label}: r49 rowIndex");
+        assert_eq!(find_a11y(find_a11y(&bot_tree, "r49").unwrap(), "c1").unwrap()["columnIndex"], 2, "{label}: r49 c1");
+    }
+}
+
+#[test]
+fn non_windowed_table_reports_row_column_counts_and_indices() {
+    let kit = Kit::neutral(true);
+    let cases = [
+        ("plain-flex", MarkdownStyle::neutral(true).table_full_width(true), false),
+        ("plain-fixed", MarkdownStyle::neutral(true).table_full_width(true).text_width(360.0), true),
+        ("card-flex", MarkdownStyle::from_kit(&kit).table_card(&kit), false),
+        ("card-fixed", MarkdownStyle::from_kit(&kit).table_card(&kit).text_width(360.0), true),
+    ];
+    let src = "| Col A | Col B |\n|---|---|\n| Val 1 | Val 2 |\n| Val 3 | Val 4 |\n";
+
+    for (label, style, scroll_wide) in cases {
+        let mut rt = Runtime::new(
+            (src, style, scroll_wide),
+            |(doc, s, wide): &(&str, MarkdownStyle, bool), _| {
+                col().size(360.0, 240.0).child(Markdown::new(*doc).scroll_wide(*wide).windowed(false).render(s).key("md"))
+            },
+            (360.0, 240.0),
+            Env::new(true, 1.0),
+        );
+        settle(&mut rt);
+
+        let tree = rt.accessibility_json();
+        let table = find_a11y_by_role(&tree, "table").unwrap_or_else(|| panic!("{label}: missing table"));
+        assert_eq!(table["rowCount"], 3, "{label}: rowCount");
+        assert_eq!(table["columnCount"], 2, "{label}: columnCount");
+        for (row_key, want_row) in [("th", 1), ("r0", 2), ("r1", 3)] {
+            let row = find_a11y(&tree, row_key).unwrap_or_else(|| panic!("{label}: missing {row_key}"));
+            assert_eq!(row["rowIndex"], want_row, "{label}: {row_key} rowIndex");
+            assert_eq!(find_a11y(row, "c0").unwrap()["columnIndex"], 1, "{label}: {row_key} c0");
+            assert_eq!(find_a11y(row, "c1").unwrap()["columnIndex"], 2, "{label}: {row_key} c1");
+        }
     }
 }
 
