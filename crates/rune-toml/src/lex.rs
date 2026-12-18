@@ -1,10 +1,11 @@
-//! Context-driven TOML v1.0 lexer for whitespace, comments, keys, and strings.
+//! Context-driven TOML v1.0 / v1.1 lexer for whitespace, comments, keys, and strings.
 
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::error::{Span, TomlError, TomlErrorKind};
+use crate::parser::TomlVersion;
 use crate::scalar::{looks_like_date, parse_unquoted_scalar};
 use crate::value::Value;
 
@@ -29,22 +30,30 @@ const fn is_value_delim(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'#' | b',' | b']' | b'}')
 }
 
-/// Byte-oriented TOML v1.0 lexer operating over a valid UTF-8 source slice.
+/// Byte-oriented TOML lexer operating over a valid UTF-8 source slice.
 pub(crate) struct Lexer<'a> {
     input: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    version: TomlVersion,
 }
 
 impl<'a> Lexer<'a> {
     /// Creates a lexer positioned at the start of `input`.
     #[inline]
-    pub(crate) const fn new(input: &'a str) -> Self {
+    pub(crate) const fn new(input: &'a str, version: TomlVersion) -> Self {
         Self {
             input,
             bytes: input.as_bytes(),
             pos: 0,
+            version,
         }
+    }
+
+    /// Returns the configured TOML specification version.
+    #[inline]
+    pub(crate) const fn version(&self) -> TomlVersion {
+        self.version
     }
 
     /// Returns the full underlying source text.
@@ -427,6 +436,8 @@ impl<'a> Lexer<'a> {
             Some(b'r') => out.push('\r'),
             Some(b'"') => out.push('"'),
             Some(b'\\') => out.push('\\'),
+            Some(b'e') if self.version.is_v1_1() => out.push('\u{001B}'),
+            Some(b'x') if self.version.is_v1_1() => out.push(self.scan_unicode_escape(2, esc_pos)?),
             Some(b'u') => out.push(self.scan_unicode_escape(4, esc_pos)?),
             Some(b'U') => out.push(self.scan_unicode_escape(8, esc_pos)?),
             _ => return Err(self.err(TomlErrorKind::InvalidEscape, esc_pos)),
@@ -496,7 +507,7 @@ impl<'a> Lexer<'a> {
                 if raw.is_empty() {
                     return Err(self.err(TomlErrorKind::ExpectedValue, start));
                 }
-                let value = parse_unquoted_scalar(raw, self.input, start)?;
+                let value = parse_unquoted_scalar(raw, self.input, start, self.version)?;
                 Ok((value, Span::new(start, self.pos)))
             }
         }

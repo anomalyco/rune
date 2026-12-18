@@ -1,4 +1,4 @@
-//! Strict TOML v1.0.0 iterative parser.
+//! Iterative TOML v1.0 / v1.1 parser.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -12,40 +12,105 @@ use crate::value::Value;
 /// Default maximum nesting depth for arrays, inline tables, and table key paths.
 pub const DEFAULT_MAX_DEPTH: usize = 128;
 
-/// Options controlling TOML v1.0 parsing.
+/// TOML specification version enforced during parsing.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TomlVersion {
+    /// Strict TOML v1.0.0 grammar.
+    V1_0,
+    /// TOML v1.1.0 grammar (default): extends v1.0.0 with `\e` and `\xHH`
+    /// basic-string escapes, omitted seconds in time values, and multiline
+    /// inline tables with comments and optional trailing commas.
+    #[default]
+    V1_1,
+}
+
+impl TomlVersion {
+    /// Returns `true` when TOML v1.1.0 grammar extensions are enabled.
+    #[inline]
+    pub(crate) const fn is_v1_1(self) -> bool {
+        matches!(self, Self::V1_1)
+    }
+}
+
+/// Options controlling TOML parsing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ParseOptions {
     /// Maximum nesting depth permitted across arrays, inline tables, and key paths.
     pub max_depth: usize,
+    /// TOML specification version enforced during parsing (default: [`TomlVersion::V1_1`]).
+    pub version: TomlVersion,
+}
+
+impl ParseOptions {
+    /// Creates default parse options (`max_depth = DEFAULT_MAX_DEPTH`,
+    /// `version = TomlVersion::V1_1`).
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            max_depth: DEFAULT_MAX_DEPTH,
+            version: TomlVersion::V1_1,
+        }
+    }
+
+    /// Creates strict TOML v1.0.0 parse options (`max_depth = DEFAULT_MAX_DEPTH`,
+    /// `version = TomlVersion::V1_0`).
+    #[inline]
+    #[must_use]
+    pub const fn strict_v1_0() -> Self {
+        Self::new().version(TomlVersion::V1_0)
+    }
+
+    /// Sets the maximum allowed nesting depth.
+    #[inline]
+    #[must_use]
+    pub const fn max_depth(mut self, max_depth: usize) -> Self {
+        self.max_depth = max_depth;
+        self
+    }
+
+    /// Sets the TOML specification version enforced during parsing.
+    #[inline]
+    #[must_use]
+    pub const fn version(mut self, version: TomlVersion) -> Self {
+        self.version = version;
+        self
+    }
 }
 
 impl Default for ParseOptions {
     #[inline]
     fn default() -> Self {
-        Self {
-            max_depth: DEFAULT_MAX_DEPTH,
-        }
+        Self::new()
     }
 }
 
-/// Parses a complete TOML v1.0 document using [`ParseOptions::default`].
+/// Parses a complete TOML document using [`ParseOptions::default`] ([`TomlVersion::V1_1`]).
+///
+/// A leading UTF-8 byte-order mark (`U+FEFF`) is rejected; callers that accept
+/// BOM-prefixed inputs should strip it before calling this function
+/// (`input.strip_prefix('\u{FEFF}').unwrap_or(input)`).
 pub fn parse(input: &str) -> Result<Value, TomlError> {
     parse_with(input, ParseOptions::default())
 }
 
-/// Parses a complete TOML v1.0 document with explicit [`ParseOptions`].
+/// Parses a complete TOML document with explicit [`ParseOptions`].
+///
+/// Use [`ParseOptions::strict_v1_0`] to enforce strict TOML v1.0.0 grammar.
+/// A leading UTF-8 byte-order mark (`U+FEFF`) is rejected regardless of
+/// [`ParseOptions::version`]; strip it before calling if desired.
 pub fn parse_with(input: &str, options: ParseOptions) -> Result<Value, TomlError> {
-    let mut parser = Parser::new(input, options.max_depth, false);
+    let mut parser = Parser::new(input, options, false);
     parser.parse_document()?;
     Ok(parser.arena.into_value())
 }
 
-/// Parses a TOML v1.0 document and returns both the root [`Value`] and its [`SpanIndex`].
+/// Parses a TOML document and returns both the root [`Value`] and its [`SpanIndex`].
 pub(crate) fn parse_indexed(
     input: &str,
     options: ParseOptions,
 ) -> Result<(Value, SpanIndex), TomlError> {
-    let mut parser = Parser::new(input, options.max_depth, true);
+    let mut parser = Parser::new(input, options, true);
     parser.parse_document()?;
     let spans = parser.spans.expect("indexed parser initializes SpanIndex");
     Ok((parser.arena.into_value(), spans))
@@ -85,7 +150,7 @@ struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
-    fn new(input: &'a str, max_depth: usize, track_spans: bool) -> Self {
+    fn new(input: &'a str, options: ParseOptions, track_spans: bool) -> Self {
         let (spans, active_section) = if track_spans {
             let mut index = SpanIndex::default();
             index.sections.push(SectionSpan {
@@ -99,12 +164,33 @@ impl<'a> Parser<'a> {
             (None, None)
         };
         Self {
-            lex: Lexer::new(input),
-            arena: Arena::new(max_depth),
+            lex: Lexer::new(input, options.version),
+            arena: Arena::new(options.max_depth),
             current_table: 0,
             spans,
             current_path: Vec::new(),
             active_section,
+        }
+    }
+
+    fn skip_inline_ws(&mut self) -> Result<(), TomlError> {
+        if self.lex.version().is_v1_1() {
+            self.lex.skip_ws_comment_newlines()
+        } else {
+            self.lex.skip_ws();
+            self.reject_inline_newline()
+        }
+    }
+
+    fn reject_inline_newline(&self) -> Result<(), TomlError> {
+        match self.lex.peek() {
+            Some(b'\r') if self.lex.peek_at(1) != Some(b'\n') => {
+                Err(self.lex.err(TomlErrorKind::BareCarriageReturn, self.lex.pos()))
+            }
+            Some(b'\n' | b'\r' | b'#') => {
+                Err(self.lex.err(TomlErrorKind::NewlineInInlineTable, self.lex.pos()))
+            }
+            _ => Ok(()),
         }
     }
 
@@ -226,9 +312,7 @@ impl<'a> Parser<'a> {
         }
         self.lex.advance(1);
         self.lex.skip_ws();
-        if matches!(self.lex.peek(), Some(b'\n' | b'\r' | b'#')) {
-            return Err(self.lex.err(TomlErrorKind::NewlineInInlineTable, self.lex.pos()));
-        }
+        self.reject_inline_newline()?;
         let (target_table, _) = self
             .arena
             .resolve_dotted_target(tbl_node, &keys)
@@ -312,7 +396,7 @@ impl<'a> Parser<'a> {
                     } else {
                         None
                     };
-                    self.lex.skip_ws_comment_newlines()?;
+                    self.skip_inline_ws()?;
                     match self.lex.peek() {
                         Some(b'}') => {
                             let close_pos = self.lex.pos();
@@ -416,12 +500,18 @@ impl<'a> Parser<'a> {
                             });
                         }
 
-                        self.lex.skip_ws_comment_newlines()?;
+                        self.skip_inline_ws()?;
                         match self.lex.peek() {
                             Some(b',') => {
                                 self.lex.advance(1);
-                                self.lex.skip_ws_comment_newlines()?;
+                                self.skip_inline_ws()?;
                                 if self.lex.peek() == Some(b'}') {
+                                    if !self.lex.version().is_v1_1() {
+                                        return Err(self.lex.err(
+                                            TomlErrorKind::TrailingCommaInInlineTable,
+                                            self.lex.pos(),
+                                        ));
+                                    }
                                     let close_pos = self.lex.pos();
                                     self.lex.advance(1);
                                     if let (Some(spans), Some(si)) = (&mut self.spans, s_idx) {

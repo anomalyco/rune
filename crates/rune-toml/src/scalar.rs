@@ -1,9 +1,10 @@
-//! Parsing of unquoted TOML v1.0 scalar tokens (booleans, integers, floats, datetimes).
+//! Parsing of unquoted TOML scalar tokens (booleans, integers, floats, datetimes).
 
 use alloc::string::String;
 
-use crate::datetime::parse_datetime;
+use crate::datetime::parse_datetime_with;
 use crate::error::{TomlError, TomlErrorKind};
+use crate::parser::TomlVersion;
 use crate::value::Value;
 
 /// Returns `true` if `b` is a 10-byte `YYYY-MM-DD` digit/hyphen pattern.
@@ -66,11 +67,12 @@ fn validate_digits(bytes: &[u8], is_digit: fn(&u8) -> bool) -> Option<bool> {
     Some(has_underscore)
 }
 
-/// Parses a non-empty unquoted TOML v1.0 scalar token starting at byte offset `start` in `input`.
+/// Parses a non-empty unquoted TOML scalar token starting at byte offset `start` in `input`.
 pub(crate) fn parse_unquoted_scalar(
     raw: &str,
     input: &str,
     start: usize,
+    version: TomlVersion,
 ) -> Result<Value, TomlError> {
     match raw {
         "true" => return Ok(Value::Bool(true)),
@@ -95,7 +97,7 @@ pub(crate) fn parse_unquoted_scalar(
         b.len() >= 3 && b[0].is_ascii_digit() && b[1].is_ascii_digit() && b[2] == b':';
     let is_date_like = b.len() >= 5 && b[..4].iter().all(u8::is_ascii_digit) && b[4] == b'-';
     if is_time_like || is_date_like {
-        return parse_datetime(raw)
+        return parse_datetime_with(raw, version)
             .map(Value::Datetime)
             .map_err(|err| TomlError::at(err.kind, input, start + err.offset));
     }

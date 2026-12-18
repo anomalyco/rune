@@ -136,13 +136,13 @@ fn strings_basic_literal_and_multiline() {
     );
     assert_eq!(doc.get("mll_q2").and_then(Value::as_str), Some("x''"));
 
-    // Invalid strings and escapes (including TOML v1.1-only \e and \x).
+    // Invalid strings and escapes.
     assert_err_kind("s = \"unterminated", TomlErrorKind::UnterminatedString);
     assert_err_kind("s = \"line\nbreak\"", TomlErrorKind::UnterminatedString);
     assert_err_kind("s = 'line\nbreak'", TomlErrorKind::UnterminatedString);
     assert_err_kind("s = \"\\a\"", TomlErrorKind::InvalidEscape);
-    assert_err_kind("s = \"\\e\"", TomlErrorKind::InvalidEscape);
-    assert_err_kind("s = \"\\x41\"", TomlErrorKind::InvalidEscape);
+    assert_eq!(parse_with("s = \"\\e\"", ParseOptions::strict_v1_0()).unwrap_err().kind, TomlErrorKind::InvalidEscape);
+    assert_eq!(parse_with("s = \"\\x41\"", ParseOptions::strict_v1_0()).unwrap_err().kind, TomlErrorKind::InvalidEscape);
     assert_err_kind("s = \"\\u004\"", TomlErrorKind::InvalidUnicodeEscape);
     assert_err_kind("s = \"\\uD800\"", TomlErrorKind::InvalidUnicodeEscape);
     assert_err_kind("s = \"\\U00110000\"", TomlErrorKind::InvalidUnicodeEscape);
@@ -345,7 +345,6 @@ fn datetimes_rfc3339() {
         "d = 2024-13-01",
         "d = 2024-04-31",
         "d = 2024-01-01Z",
-        "d = 07:32",
         "d = 07:32:00Z",
         "d = 24:00:00",
         "d = 23:59:61",
@@ -355,6 +354,7 @@ fn datetimes_rfc3339() {
     ] {
         assert_err_kind(bad, TomlErrorKind::InvalidDatetime);
     }
+    assert_eq!(parse_with("d = 07:32", ParseOptions::strict_v1_0()).unwrap_err().kind, TomlErrorKind::InvalidDatetime);
     assert_err_kind("d = 2024-01-01\t00:00:00", TomlErrorKind::ExpectedNewline);
 }
 
@@ -460,7 +460,7 @@ fn depth_limit_and_error_location() {
     assert_err_kind(&deep_src, TomlErrorKind::MaxDepthExceeded);
 
     let deeper = format!("a = {}{}", "[".repeat(2000), "]".repeat(2000));
-    let val = parse_with(&deeper, ParseOptions { max_depth: 2048 }).unwrap();
+    let val = parse_with(&deeper, ParseOptions::new().max_depth(2048)).unwrap();
     let cloned = val.clone();
     assert_eq!(val, cloned);
     drop(cloned);

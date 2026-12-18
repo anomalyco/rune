@@ -30,6 +30,7 @@ pub struct DocumentMut {
     source: String,
     root: Value,
     index: SpanIndex,
+    options: ParseOptions,
 }
 
 impl Default for DocumentMut {
@@ -64,22 +65,36 @@ impl DocumentMut {
     /// Creates an empty editable TOML document.
     #[must_use]
     pub fn new() -> Self {
+        let options = ParseOptions::default();
         let (root, index) =
-            parse_indexed("", ParseOptions::default()).expect("empty TOML document is valid");
+            parse_indexed("", options).expect("empty TOML document is valid");
         Self {
             source: String::new(),
             root,
             index,
+            options,
         }
     }
 
-    /// Parses `input` into a span-tracked [`DocumentMut`].
+    /// Parses `input` into a span-tracked [`DocumentMut`] using [`ParseOptions::default`].
+    ///
+    /// A leading UTF-8 BOM (`U+FEFF`) is rejected; strip it before calling if needed.
     pub fn parse(input: &str) -> Result<Self, TomlError> {
-        let (root, index) = parse_indexed(input, ParseOptions::default())?;
+        Self::parse_with(input, ParseOptions::default())
+    }
+
+    /// Parses `input` into a span-tracked [`DocumentMut`] with explicit [`ParseOptions`].
+    ///
+    /// Subsequent mutations re-parse with the same `options` (for example keeping
+    /// [`ParseOptions::strict_v1_0`] across edits). A leading UTF-8 BOM (`U+FEFF`)
+    /// is rejected regardless of grammar version.
+    pub fn parse_with(input: &str, options: ParseOptions) -> Result<Self, TomlError> {
+        let (root, index) = parse_indexed(input, options)?;
         Ok(Self {
             source: String::from(input),
             root,
             index,
+            options,
         })
     }
 
@@ -260,7 +275,7 @@ impl DocumentMut {
             return Err(TomlError::synthetic(TomlErrorKind::UnsupportedEdit));
         }
         let next = remove_ranges(&self.source, ranges);
-        let (root, index) = parse_indexed(&next, ParseOptions::default())
+        let (root, index) = parse_indexed(&next, self.options)
             .map_err(|_| TomlError::synthetic(TomlErrorKind::UnsupportedEdit))?;
         if root.get_path(path).is_some() {
             return Err(TomlError::synthetic(TomlErrorKind::UnsupportedEdit));
@@ -466,7 +481,7 @@ impl DocumentMut {
     }
 
     fn commit(&mut self, next_source: String) -> Result<(), TomlError> {
-        let (root, index) = parse_indexed(&next_source, ParseOptions::default())?;
+        let (root, index) = parse_indexed(&next_source, self.options)?;
         self.source = next_source;
         self.root = root;
         self.index = index;

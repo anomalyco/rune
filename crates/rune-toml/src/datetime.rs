@@ -1,9 +1,10 @@
-//! RFC 3339 date, time, UTC offset, and combined TOML v1.0 datetime types.
+//! RFC 3339 date, time, UTC offset, and combined TOML datetime types.
 
 use core::fmt;
 use core::str::FromStr;
 
 use crate::error::{TomlError, TomlErrorKind};
+use crate::parser::TomlVersion;
 
 /// Calendar date (`YYYY-MM-DD`).
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -184,7 +185,7 @@ impl FromStr for Datetime {
     type Err = TomlError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        parse_datetime(s)
+        parse_datetime_with(s, TomlVersion::V1_1)
     }
 }
 
@@ -235,33 +236,47 @@ fn parse_date(b: &[u8]) -> Option<Date> {
     Some(Date { year, month, day })
 }
 
-fn parse_time(b: &[u8], start: usize) -> Option<(Time, usize)> {
-    if b.len() < start + 8 || b[start + 2] != b':' || b[start + 5] != b':' {
+fn parse_time(b: &[u8], start: usize, allow_omitted_seconds: bool) -> Option<(Time, usize)> {
+    if b.len() < start + 5 || b[start + 2] != b':' {
         return None;
     }
     let hour = parse_u8_2(b, start)?;
     let minute = parse_u8_2(b, start + 3)?;
-    let second = parse_u8_2(b, start + 6)?;
-    if hour > 23 || minute > 59 || second > 60 {
+    if hour > 23 || minute > 59 {
         return None;
     }
-    let mut i = start + 8;
-    let mut nanosecond = 0u32;
-    if i < b.len() && b[i] == b'.' {
-        i += 1;
-        let frac_start = i;
-        let mut scale = 100_000_000u32;
-        while i < b.len() && b[i].is_ascii_digit() {
-            if scale > 0 {
-                nanosecond += u32::from(b[i] - b'0') * scale;
-                scale /= 10;
-            }
-            i += 1;
-        }
-        if i == frac_start {
+    let mut i = start + 5;
+    let (second, nanosecond) = if b.get(i) == Some(&b':') {
+        if b.len() < i + 3 {
             return None;
         }
-    }
+        let second = parse_u8_2(b, i + 1)?;
+        if second > 60 {
+            return None;
+        }
+        i += 3;
+        let mut nanosecond = 0u32;
+        if i < b.len() && b[i] == b'.' {
+            i += 1;
+            let frac_start = i;
+            let mut scale = 100_000_000u32;
+            while i < b.len() && b[i].is_ascii_digit() {
+                if scale > 0 {
+                    nanosecond += u32::from(b[i] - b'0') * scale;
+                    scale /= 10;
+                }
+                i += 1;
+            }
+            if i == frac_start {
+                return None;
+            }
+        }
+        (second, nanosecond)
+    } else if allow_omitted_seconds {
+        (0, 0)
+    } else {
+        return None;
+    };
     Some((
         Time {
             hour,
@@ -296,12 +311,13 @@ fn parse_offset(b: &[u8], start: usize) -> Option<(Offset, usize)> {
     }
 }
 
-/// Parses a single RFC 3339 / TOML v1.0 date, time, or date-time literal.
-pub(crate) fn parse_datetime(s: &str) -> Result<Datetime, TomlError> {
+/// Parses a single RFC 3339 / TOML date, time, or date-time literal.
+pub(crate) fn parse_datetime_with(s: &str, version: TomlVersion) -> Result<Datetime, TomlError> {
+    let allow_omitted_seconds = version.is_v1_1();
     let b = s.as_bytes();
     if b.len() >= 3 && b[0].is_ascii_digit() && b[1].is_ascii_digit() && b[2] == b':' {
-        let (time, end) =
-            parse_time(b, 0).ok_or_else(|| TomlError::at(TomlErrorKind::InvalidDatetime, s, 0))?;
+        let (time, end) = parse_time(b, 0, allow_omitted_seconds)
+            .ok_or_else(|| TomlError::at(TomlErrorKind::InvalidDatetime, s, 0))?;
         if end != b.len() {
             return Err(TomlError::at(TomlErrorKind::InvalidDatetime, s, end));
         }
@@ -322,8 +338,8 @@ pub(crate) fn parse_datetime(s: &str) -> Result<Datetime, TomlError> {
     if !matches!(b[10], b'T' | b't' | b' ') {
         return Err(TomlError::at(TomlErrorKind::InvalidDatetime, s, 10));
     }
-    let (time, after_time) =
-        parse_time(b, 11).ok_or_else(|| TomlError::at(TomlErrorKind::InvalidDatetime, s, 11))?;
+    let (time, after_time) = parse_time(b, 11, allow_omitted_seconds)
+        .ok_or_else(|| TomlError::at(TomlErrorKind::InvalidDatetime, s, 11))?;
     if after_time == b.len() {
         return Ok(Datetime {
             date: Some(date),

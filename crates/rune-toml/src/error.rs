@@ -58,19 +58,19 @@ pub enum TomlErrorKind {
     InvalidControlChar,
     /// Bare carriage return (`\r`) not immediately followed by `\n`.
     BareCarriageReturn,
-    /// Backslash escape sequence is not allowed by TOML v1.0.
+    /// Backslash escape sequence is not allowed by the selected TOML version.
     InvalidEscape,
-    /// `\uXXXX` or `\UXXXXXXXX` escape had invalid hex digits or a non-scalar code point.
+    /// `\xHH`, `\uXXXX`, or `\UXXXXXXXX` escape had invalid hex digits or a non-scalar code point.
     InvalidUnicodeEscape,
     /// Six or more consecutive quotes appeared at the end of a multiline string.
     InvalidMultilineQuote,
     /// Multiline strings (`"""` or `'''`) are not permitted as keys.
     MultilineKey,
-    /// Integer or floating-point literal violated TOML v1.0 syntax.
+    /// Integer or floating-point literal violated TOML syntax.
     InvalidNumber,
     /// Integer literal overflowed the signed 64-bit (`i64`) range.
     NumberOutOfRange,
-    /// Date, time, or offset date-time violated RFC 3339 / TOML v1.0 syntax or range.
+    /// Date, time, or offset date-time violated RFC 3339 / TOML syntax or range.
     InvalidDatetime,
     /// Unquoted token was not a valid boolean, number, or datetime.
     InvalidLiteral,
