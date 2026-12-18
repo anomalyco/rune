@@ -244,6 +244,16 @@ impl TextSystem {
         self.shape_broken(spec.content, spec.style, scale, max_width, align)
     }
 
+    #[doc(hidden)]
+    pub fn try_measure_min_content_width_only(
+        &mut self,
+        _spec: &TextInput<'_>,
+        _scale: f32,
+        _predicted_width: Option<f32>,
+    ) -> Option<f32> {
+        None
+    }
+
     pub fn layout_live_spec(
         &mut self,
         spec: &TextInput<'_>,

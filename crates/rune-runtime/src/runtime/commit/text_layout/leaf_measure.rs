@@ -245,12 +245,24 @@ fn compute_layout_inner(
 ) {
     text.forget_diff();
     let mut min_content_cache: HashMap<(usize, bool), (u64, f32, f32, Option<(f32, f32)>)> = HashMap::default();
+    let mut min_content_width_cache: HashMap<usize, (u64, f32)> = HashMap::default();
     let mut dropped_in_measure: HashSet<usize> = HashSet::default();
     let measure = |inputs: LayoutInput, ctx: Option<usize>, style: &CompactStyle| {
         let want_baseline = inputs.run_mode == RunMode::PerformLayout;
         let mut leaf_baseline: Option<(f32, f32)> = None;
         let mut out = rune_layout::compute_leaf_layout(inputs, style, |known, avail| {
             let Some(i) = ctx else { return Size::ZERO };
+            let is_horiz_min = inputs.run_mode == RunMode::ComputeSize
+                && inputs.axis == rune_layout::types::RequestedAxis::Horizontal
+                && avail.width == AvailableSpace::MinContent;
+            let prev_def_width = if is_horiz_min {
+                let tl = nodes.as_slice()[i].text_layout();
+                tl.and_then(TextLayout::single)
+                    .and_then(|l| l.max_width)
+                    .filter(|w| *w > 0.0)
+            } else {
+                None
+            };
             if nodes.drop_kept_for_measure(i, avail.width, tables, text, scale) {
                 dropped_in_measure.insert(i);
             }
@@ -414,6 +426,28 @@ fn compute_layout_inner(
                 && spec.align == Align::Start
                 && nodes[i].text_layout().is_none()
                 && spec.shape().is_some_and(|(sb, _)| sb == scale.to_bits());
+            let vc = inputs.vertical_margins_are_collapsible;
+            let width_only_min = min_content && is_horiz_min && !vc.start && !vc.end
+                && known.width.is_none() && !took_input_prev && !is_masked_secure
+                && !node_secure && !nodes[i].has_unmasked_secret() && !spec.redacted
+                && live_ph.is_none() && spec.cold.live.is_none() && !clamped_wrap
+                && !spec.truncate && !spec.truncate_fade && spec.max_lines == 0
+                && spec.spans.is_empty() && !spec.cold.text_columns.is_active()
+                && spec.cold.trailing_last_line.is_none()
+                && CoreStyle::aspect_ratio(style).is_none() && !text.has_measurer();
+            if width_only_min {
+                let h = known.height.unwrap_or(0.0);
+                if let Some(&(ep, cw)) = min_content_width_cache.get(&i) && ep == epoch_before {
+                    return Size { width: cw, height: h };
+                }
+                let input = spec.as_text_input_with(nodes[i].input.as_deref(), scale);
+                let mw = text.try_measure_min_content_width_only(&input, scale, prev_def_width);
+                if let Some(min_w_px) = mw {
+                    let lw = text_width(min_w_px) / scale;
+                    min_content_width_cache.insert(i, (text.text_epoch(), lw));
+                    return Size { width: lw, height: h };
+                }
+            }
             let fresh_laid = if existing_layout.is_some() {
                 None
             } else {

@@ -21,10 +21,9 @@ use crate::engine::breaker::splice::{
 use crate::engine::incremental::{IncrementalShapeParams, VerifiedFace, face_is_window_safe, scan_text_flags};
 use crate::engine::{
     Alignment, AnalysisMode, BaseDirection, BreakParams as EngineBreakParams, BrokenParagraph,
-    FamilyStack, Feature, LineHeight, SpanInput, Variation, VerticalAlign,
 };
 use crate::fonts::fallback;
-use crate::fonts::locale::{FontStyle, FontWeight, Language};
+use crate::fonts::locale::Language;
 use crate::layout::cache::CacheLease;
 use crate::layout::id::LayoutId;
 use crate::paragraphs::Top2Width;
@@ -36,7 +35,7 @@ use super::{LINE_BREAK_CONFIG, justify, line_break};
 #[path = "incremental_budget.rs"]
 mod budget;
 
-pub(crate) use budget::{MAX_INCR_TEXT_BYTES, MIN_INCR_TEXT_BYTES};
+pub(crate) use budget::{MAX_INCR_TEXT_BYTES, MIN_INCR_TEXT_BYTES, OwnedDefaultSpan};
 use budget::{INCR_SLOTS, TEXT_GROWTH_HEADROOM};
 
 #[cfg(test)]
@@ -55,8 +54,8 @@ pub(crate) fn take_incremental_hits() -> (usize, usize) {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct IncrementalConfigKey {
-    shaped_epoch: u64,
-    family_features_hash: u64,
+    pub(super) shaped_epoch: u64,
+    pub(super) family_features_hash: u64,
     family: Family,
     size_bits: u32,
     weight_bits: u32,
@@ -82,7 +81,7 @@ pub(crate) struct IncrementalConfigKey {
 
 impl IncrementalConfigKey {
     #[allow(clippy::too_many_arguments)]
-    fn build(
+    pub(super) fn build(
         shaped_epoch: u64,
         family_features_hash: u64,
         spec: &TextInput<'_>,
@@ -139,72 +138,14 @@ impl IncrementalConfigKey {
     }
 }
 
-/// Owned snapshot of the verified default [`SpanInput`] (including macOS AAT `trak` spacing +
-/// `liga`/`clig` features, Windows `synthetic_bold::ADVANCE` + weight/optical overrides, and
-/// variations) stored inside an [`IncrementalSlot`].
-pub(crate) struct OwnedDefaultSpan {
-    pub(crate) families: FamilyStack,
-    pub(crate) font_size: f32,
-    pub(crate) weight: FontWeight,
-    pub(crate) font_style: FontStyle,
-    pub(crate) line_height: LineHeight,
-    pub(crate) vertical_align: VerticalAlign,
-    pub(crate) letter_spacing: f32,
-    pub(crate) synth_bold: bool,
-    pub(crate) locale: Option<Language>,
-    pub(crate) features: Box<[Feature]>,
-    pub(crate) variations: Box<[Variation]>,
-    pub(crate) overflow_wrap: bool,
-    pub(crate) default_style_index: u32,
-    pub(crate) ascii_font_hint: Option<crate::engine::shaper::AsciiFontHint>,
-}
-
-impl OwnedDefaultSpan {
-    pub(crate) fn from_span_input(
-        span: &SpanInput<'_>,
-        default_style_index: u32,
-        ascii_font_hint: Option<crate::engine::shaper::AsciiFontHint>,
-    ) -> Self {
-        Self {
-            families: span.families.clone(),
-            font_size: span.font_size,
-            weight: span.weight,
-            font_style: span.font_style,
-            line_height: span.line_height,
-            vertical_align: span.vertical_align,
-            letter_spacing: span.letter_spacing,
-            synth_bold: span.synth_bold,
-            locale: span.locale,
-            features: if span.features.is_empty() { Box::default() } else { Box::from(span.features) },
-            variations: if span.variations.is_empty() { Box::default() } else { Box::from(span.variations) },
-            overflow_wrap: span.overflow_wrap,
-            default_style_index,
-            ascii_font_hint,
-        }
-    }
-
-    fn as_span_input(&self) -> SpanInput<'_> {
-        let mut s = SpanInput::plain(self.families.clone(), self.font_size);
-        s.weight = self.weight;
-        s.font_style = self.font_style;
-        s.line_height = self.line_height;
-        s.vertical_align = self.vertical_align;
-        s.letter_spacing = self.letter_spacing;
-        s.synth_bold = self.synth_bold;
-        s.locale = self.locale;
-        s.features = &self.features;
-        s.variations = &self.variations;
-        s.overflow_wrap = self.overflow_wrap;
-        s
-    }
-
-    fn heap_bytes(&self) -> usize {
-        let fam_bytes = match &self.families {
-            FamilyStack::Inline { .. } => 0,
-            FamilyStack::Heap { items, .. } => items.capacity() * std::mem::size_of::<crate::FamilyId>(),
-        };
-        fam_bytes + std::mem::size_of_val(&*self.features) + std::mem::size_of_val(&*self.variations)
-    }
+/// Most recent Stage-1 incremental splice diff for width-only min-content updates (`#9373`).
+#[derive(Clone, Copy)]
+pub(super) struct LastIncrementalDiff {
+    pub(super) generation: u32,
+    pub(super) old_shape_key: u64,
+    pub(super) old_layout_id: LayoutId,
+    pub(super) new_shape_key: u64,
+    pub(super) diff: IncrementalBreakDiff,
 }
 
 /// Same-commit Stage-1 diff record enabling two-pass Taffy `MinContent (Some(0.0)) -> Definite(w)`
@@ -219,14 +160,14 @@ struct SameCommitDiff {
     diff: IncrementalBreakDiff,
 }
 
-struct IncrementalSlot {
-    config: IncrementalConfigKey,
+pub(super) struct IncrementalSlot {
+    pub(super) config: IncrementalConfigKey,
     default_span: OwnedDefaultSpan,
     verified_default_faces: Vec<VerifiedFace>,
-    shape_key: u64,
+    pub(super) shape_key: u64,
     last_key: u64,
-    layout_id: LayoutId,
-    text: Zeroizing<String>,
+    pub(super) layout_id: LayoutId,
+    pub(super) text: Zeroizing<String>,
     text_hash: u64,
     model_id: Option<u64>,
     is_plain_ascii: bool,
@@ -235,6 +176,7 @@ struct IncrementalSlot {
     top2_width: Option<[Top2Width; 2]>,
     same_commit_diff: Option<SameCommitDiff>,
     certified_ascii_table: Option<NonZeroU64>,
+    pub(super) min_content_top2: Option<super::min_content::MinTop2>,
 }
 
 impl IncrementalSlot {
@@ -251,9 +193,10 @@ impl IncrementalSlot {
 /// `rune.text.caches` (`CACHES_GAUGE`) and retaining `0 B` on `Keep::Secret` / `spec.redacted`.
 #[derive(Default)]
 pub(crate) struct IncrementalEditCache {
-    slots: [Option<IncrementalSlot>; INCR_SLOTS],
+    pub(super) slots: [Option<IncrementalSlot>; INCR_SLOTS],
     next_evict: usize,
     lease: CacheLease,
+    pub(super) last_diff: Option<LastIncrementalDiff>,
 }
 
 impl IncrementalEditCache {
@@ -261,6 +204,7 @@ impl IncrementalEditCache {
         self.slots = [None, None];
         self.next_evict = 0;
         self.lease.set(0);
+        self.last_diff = None;
     }
 
     fn sync_gauge(&mut self) {
@@ -401,6 +345,7 @@ struct MatchedEdit {
     has_bidi_now: bool,
     has_brackets_now: bool,
     old_slot_top2: Option<[Top2Width; 2]>,
+    old_shape_key: u64,
     old_layout_id: LayoutId,
     old_was_definite: bool,
 }
@@ -473,11 +418,12 @@ impl TextSystem {
             config, default_span, verified_default_faces, shape_key, last_key: key, layout_id,
             text: Zeroizing::new(owned), text_hash, model_id, is_plain_ascii, has_bidi,
             has_brackets_or_explicit, top2_width, same_commit_diff: None, certified_ascii_table,
+            min_content_top2: None,
         });
         self.incremental_edit.sync_gauge();
     }
 
-    fn find_matching_incremental_slot(
+    pub(super) fn find_matching_incremental_slot(
         &self,
         cfg: &IncrementalConfigKey,
         hint_model: Option<u64>,
@@ -602,7 +548,7 @@ impl TextSystem {
             MatchedEdit {
                 edit_start, old_edit_end, new_edit_end, new_model_id, new_text_hash,
                 whole_plain_ascii, has_bidi_now, has_brackets_now,
-                old_slot_top2: slot.top2_width, old_layout_id: slot.layout_id,
+                old_slot_top2: slot.top2_width, old_shape_key: slot.shape_key, old_layout_id: slot.layout_id,
                 old_was_definite: old_cache_key.is_some() && old_bp_ref.max_width.is_some_and(|w| w > 0.0),
             }
         };
@@ -655,8 +601,9 @@ impl TextSystem {
 
         let (mut layout_rc, recycled_cap, _) = self.layouts.take_recycled(text.len(), keep == Keep::Owned);
         let target = Rc::get_mut(&mut layout_rc).expect("exclusive BrokenParagraph");
-        let inc_break_out = if let Some(bp) =
-            build_incremental_break_params(&s1.shaped, text, spec, scale, max_width, align)
+        let inc_break_out = if !(max_width == Some(0.0) && matched.old_was_definite)
+            && let Some(bp) =
+                build_incremental_break_params(&s1.shaped, text, spec, scale, max_width, align)
         {
             let old_bp_opt: Option<&BrokenParagraph> = match prev_hint {
                 Some(b) => Some(b),
@@ -702,6 +649,7 @@ impl TextSystem {
         let new_layout_id = crate::layout::id::of(&finished).unwrap_or(0);
 
         let mut drop_slot = false;
+        let mut updated_diff = None;
         if let Some(max_cap) = self.incremental_edit.prepare_update(slot_idx, text.len())
             && let Some(slot) = self.incremental_edit.slots[slot_idx].as_mut()
         {
@@ -716,6 +664,16 @@ impl TextSystem {
                 slot.last_key = key;
                 slot.layout_id = new_layout_id;
                 slot.certified_ascii_table = certified_ascii_table;
+                slot.min_content_top2 = None;
+                if matched.old_shape_key != shape_key {
+                    updated_diff = Some(LastIncrementalDiff {
+                        generation: g,
+                        old_shape_key: matched.old_shape_key,
+                        old_layout_id: matched.old_layout_id,
+                        new_shape_key: shape_key,
+                        diff,
+                    });
+                }
                 if cache && max_width == Some(0.0) && matched.old_was_definite
                     && let Some(prev_def_key) = old_cache_key
                 {
@@ -733,6 +691,7 @@ impl TextSystem {
             }
         }
         if drop_slot { self.incremental_edit.slots[slot_idx] = None; }
+        self.incremental_edit.last_diff = updated_diff;
         self.incremental_edit.sync_gauge();
         #[cfg(test)]
         INCR_SHAPE_HITS.with(|c| c.set(c.get() + 1));

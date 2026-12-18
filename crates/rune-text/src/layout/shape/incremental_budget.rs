@@ -12,6 +12,9 @@
 
 #![forbid(unsafe_code)]
 
+use crate::engine::{FamilyStack, Feature, LineHeight, SpanInput, Variation, VerticalAlign};
+use crate::fonts::locale::{FontStyle, FontWeight, Language};
+
 use super::IncrementalEditCache;
 
 pub(super) const INCR_SLOTS: usize = 2;
@@ -271,5 +274,73 @@ impl IncrementalEditCache {
         if dropped {
             self.sync_gauge();
         }
+    }
+}
+
+/// Owned snapshot of the verified default [`SpanInput`] (including macOS AAT `trak` spacing +
+/// `liga`/`clig` features, Windows `synthetic_bold::ADVANCE` + weight/optical overrides, and
+/// variations) stored inside an [`IncrementalSlot`](super::IncrementalSlot).
+pub(crate) struct OwnedDefaultSpan {
+    pub(crate) families: FamilyStack,
+    pub(crate) font_size: f32,
+    pub(crate) weight: FontWeight,
+    pub(crate) font_style: FontStyle,
+    pub(crate) line_height: LineHeight,
+    pub(crate) vertical_align: VerticalAlign,
+    pub(crate) letter_spacing: f32,
+    pub(crate) synth_bold: bool,
+    pub(crate) locale: Option<Language>,
+    pub(crate) features: Box<[Feature]>,
+    pub(crate) variations: Box<[Variation]>,
+    pub(crate) overflow_wrap: bool,
+    pub(crate) default_style_index: u32,
+    pub(crate) ascii_font_hint: Option<crate::engine::shaper::AsciiFontHint>,
+}
+
+impl OwnedDefaultSpan {
+    pub(crate) fn from_span_input(
+        span: &SpanInput<'_>,
+        default_style_index: u32,
+        ascii_font_hint: Option<crate::engine::shaper::AsciiFontHint>,
+    ) -> Self {
+        Self {
+            families: span.families.clone(),
+            font_size: span.font_size,
+            weight: span.weight,
+            font_style: span.font_style,
+            line_height: span.line_height,
+            vertical_align: span.vertical_align,
+            letter_spacing: span.letter_spacing,
+            synth_bold: span.synth_bold,
+            locale: span.locale,
+            features: if span.features.is_empty() { Box::default() } else { Box::from(span.features) },
+            variations: if span.variations.is_empty() { Box::default() } else { Box::from(span.variations) },
+            overflow_wrap: span.overflow_wrap,
+            default_style_index,
+            ascii_font_hint,
+        }
+    }
+
+    pub(super) fn as_span_input(&self) -> SpanInput<'_> {
+        let mut s = SpanInput::plain(self.families.clone(), self.font_size);
+        s.weight = self.weight;
+        s.font_style = self.font_style;
+        s.line_height = self.line_height;
+        s.vertical_align = self.vertical_align;
+        s.letter_spacing = self.letter_spacing;
+        s.synth_bold = self.synth_bold;
+        s.locale = self.locale;
+        s.features = &self.features;
+        s.variations = &self.variations;
+        s.overflow_wrap = self.overflow_wrap;
+        s
+    }
+
+    pub(super) fn heap_bytes(&self) -> usize {
+        let fam_bytes = match &self.families {
+            FamilyStack::Inline { .. } => 0,
+            FamilyStack::Heap { items, .. } => items.capacity() * std::mem::size_of::<crate::FamilyId>(),
+        };
+        fam_bytes + std::mem::size_of_val(&*self.features) + std::mem::size_of_val(&*self.variations)
     }
 }

@@ -741,3 +741,92 @@ fn live_size_probe_at_unchanged_final_width_restores_exact_width_and_alignment()
         assert!(e_off > c_off, "Align::End offset ({e_off}) must exceed Align::Center offset ({c_off})");
     }
 }
+
+#[test]
+fn flex_row_min_content_probe_typing_skips_rebreak_and_preserves_auto_min_size() {
+    const INTER: &[u8] = include_bytes!("../../../../assets/Inter-Regular.ttf");
+    struct App {
+        edit: crate::TextEdit,
+        narrow: crate::TextEdit,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let st = TextStyle::new(14.0, 400.0).lh(20.0);
+        crate::col()
+            .w_full()
+            .child(
+                crate::row().w_full().child(
+                    crate::text_input(&s.edit, st)
+                        .key("editor")
+                        .grow(1.0)
+                        .on_edit(|s: &mut App| &mut s.edit),
+                ),
+            )
+            .child(
+                crate::row().w(120.0).child(
+                    crate::text_input(&s.narrow, st)
+                        .key("narrow")
+                        .grow(1.0)
+                        .on_edit(|s: &mut App| &mut s.narrow),
+                ),
+            )
+    }
+    let seed =
+        "In the morning everyone went to the park to watch a game and have some tea. ".repeat(360);
+    let mut edit = crate::TextEdit::new(seed.clone());
+    edit.focused = true;
+    edit.set_caret(seed.len());
+    let long_word = format!("{} tail", "W".repeat(320));
+    let narrow = crate::TextEdit::new(long_word.clone());
+    let mut rt = Runtime::with_text(
+        App { edit, narrow },
+        view,
+        (440.0, 956.0),
+        Env::new(true, 1.0),
+        crate::text::TextSystem::new(&[INTER], ("Inter", "Inter")),
+    );
+    rt.frame(0.0);
+    rt.update(|s, _| s.edit.insert("a"));
+    rt.frame(1.0 / 60.0);
+    let rebroken0 = rt.core().text.rebroken;
+    for (step, ch) in ["b", "c", "d", "e", " ", "f", "g", "h"]
+        .into_iter()
+        .enumerate()
+    {
+        rt.update(|s, _| s.edit.insert(ch));
+        rt.frame((step + 2) as f64 / 60.0);
+    }
+    assert_eq!(
+        rt.core().text.rebroken,
+        rebroken0,
+        "warm flex-row edits must reuse the predicted definite layout with 0 width-0 rebreaks",
+    );
+    let final_text = format!("{seed}abcde fgh");
+    let mut cold = Runtime::with_text(
+        App {
+            edit: crate::TextEdit::new(final_text),
+            narrow: crate::TextEdit::new(long_word),
+        },
+        view,
+        (440.0, 956.0),
+        Env::new(true, 1.0),
+        crate::text::TextSystem::new(&[INTER], ("Inter", "Inter")),
+    );
+    cold.frame(0.0);
+    let find_rect = |r: &Runtime<App>, k: &str| {
+        let n = r
+            .core()
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some(k))
+            .unwrap();
+        (n.local.w, n.local.h)
+    };
+    assert_eq!(find_rect(&rt, "editor"), find_rect(&cold, "editor"));
+    let narrow_rect = find_rect(&rt, "narrow");
+    assert_eq!(narrow_rect, find_rect(&cold, "narrow"));
+    assert!(
+        narrow_rect.0 > 120.0,
+        "automatic min-content width must still expand for long unbroken word"
+    );
+}
