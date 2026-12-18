@@ -39,8 +39,8 @@ use rune_el::open_path::check_for_platform;
 #[cfg(test)]
 #[allow(unused_imports)]
 use rune_el::open_path::{
-    OpenWithCall, SUPPORTED_PLATFORM, make_open_with_request, make_request, open_with_callback,
-    validate_open_with_request,
+    OpenWithCall, SUPPORTED_PLATFORM, make_open_with_request, make_request, make_trash_paths,
+    open_with_callback, validate_open_with_request,
 };
 #[cfg(test)]
 #[path = "open_path_tests.rs"]

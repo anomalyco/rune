@@ -374,7 +374,8 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn keys_queued(&self) -> bool {
         self.has_share_answers()
             || self.has_open_with_results()
-            || self.frame.queue.iter().any(|a| matches!(a, Action::Physical(..) | Action::Key { .. } | Action::KeyUp(_) | Action::Keymap(_) | Action::FinishIme { .. } | Action::WindowFocus(_) | Action::Files(_) | Action::FileDialog(..) | Action::Shared(..) | Action::UserPresence(..) | Action::UrlOpened(..) | Action::OpenWithDone(..)))
+            || self.has_trash_answers()
+            || self.frame.queue.iter().any(|a| matches!(a, Action::Physical(..) | Action::Key { .. } | Action::KeyUp(_) | Action::Keymap(_) | Action::FinishIme { .. } | Action::WindowFocus(_) | Action::Files(_) | Action::FileDialog(..) | Action::Shared(..) | Action::UserPresence(..) | Action::UrlOpened(..) | Action::OpenWithDone(..) | Action::Trashed(..)))
     }
 
     /// Host time on the logical clock.

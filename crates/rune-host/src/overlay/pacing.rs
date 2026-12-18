@@ -136,6 +136,7 @@ impl OverlayCore {
         }
         self.clipboard.connect(wake.clone());
         self.frame_capture.connect(wake.clone());
+        app.rt_mut().host.trash.connect(wake.clone());
         self.popup.connect(wake.clone());
         self.file_dialog.connect(wake.clone());
         self.gpu_pool = gpu;

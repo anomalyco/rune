@@ -177,6 +177,8 @@ use queue::{handler_name_for, stall_path};
         crate::open_path::OpenWithFn,
         Result<(), crate::open_path::OpenPathError>,
     ),
+    /// A `Tx::trash_paths` callback and what came of moving the paths to Trash or Recycle Bin.
+    Trashed(crate::open_path::TrashDoneFn, Result<(), crate::TrashError>),
     /// A `Tx::capture_frame*` callback's id and captured pixels.
     FrameCaptured(
         u64,

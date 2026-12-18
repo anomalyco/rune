@@ -1,6 +1,8 @@
 use std::ffi::OsStr;
 use std::path::Path;
-pub use rune_el::open_path::{OpenPathError, OpenWithRequest, PathAction, PathRequest};
+pub use rune_el::open_path::{
+    OpenPathError, OpenWithRequest, PathAction, PathRequest, TrashError, TrashFailure, TrashRequest,
+};
 
 
 #[inline(always)]
@@ -19,4 +21,11 @@ pub fn open_paths_with(
     _paths: impl IntoIterator<Item = impl AsRef<Path>>,
 ) -> Result<(), OpenPathError> {
     Err(OpenPathError::Unsupported)
+}
+
+#[inline(always)]
+pub fn trash_paths(
+    _paths: impl IntoIterator<Item = impl AsRef<Path>>,
+) -> Result<(), TrashError> {
+    Err(TrashError::Unsupported)
 }

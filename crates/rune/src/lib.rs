@@ -637,7 +637,10 @@ pub use native_view::{
     NativeViewPlacement,
 };
 #[cfg(feature = "full-runtime")]
-pub use open_path::{OpenPathError, OpenWithRequest, PathAction, PathRequest, open_path, open_paths_with, reveal_path};
+pub use open_path::{
+    OpenPathError, OpenWithRequest, PathAction, PathRequest, TrashError, TrashFailure, TrashRequest,
+    open_path, open_paths_with, reveal_path, trash_paths,
+};
 #[cfg(feature = "full-runtime")]
 pub use open_url::instance::{LaunchArgs, release_instance, single_instance, url_schemes};
 #[cfg(feature = "full-runtime")]

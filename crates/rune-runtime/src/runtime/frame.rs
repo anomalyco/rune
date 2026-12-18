@@ -19,6 +19,7 @@ use super::*;
     pub open_urls: Vec<crate::open_url::Link>,
     pub open_paths: Vec<crate::open_path::PathRequest>,
     pub open_with_paths: Vec<crate::open_path::OpenWithCall>,
+    pub trash_paths: Vec<crate::open_path::TrashCall>,
     pub look_ups: Vec<crate::look_up::PendingLookUp>,
     pub haptics: Vec<crate::Haptic>,
 }
@@ -29,6 +30,7 @@ impl EndOfFrameRequests {
         self.open_urls.is_empty()
             && self.open_paths.is_empty()
             && self.open_with_paths.is_empty()
+            && self.trash_paths.is_empty()
             && self.look_ups.is_empty()
             && self.haptics.is_empty()
     }
@@ -42,6 +44,7 @@ impl EndOfFrameRequests {
             open_urls: std::mem::take(&mut cold.open_urls),
             open_paths: std::mem::take(&mut cold.open_paths),
             open_with_paths: std::mem::take(&mut cold.open_with_paths),
+            trash_paths: std::mem::take(&mut cold.trash_paths),
             look_ups: std::mem::take(&mut cold.look_ups),
             haptics: std::mem::take(&mut cold.haptics),
         }
@@ -55,6 +58,7 @@ impl EndOfFrameRequests {
         self.open_urls.extend(std::mem::take(&mut cold.open_urls));
         self.open_paths.extend(std::mem::take(&mut cold.open_paths));
         self.open_with_paths.extend(std::mem::take(&mut cold.open_with_paths));
+        self.trash_paths.extend(std::mem::take(&mut cold.trash_paths));
         self.look_ups.extend(std::mem::take(&mut cold.look_ups));
         self.haptics.extend(std::mem::take(&mut cold.haptics));
     }
@@ -63,6 +67,7 @@ impl EndOfFrameRequests {
         self.open_urls.extend(other.open_urls);
         self.open_paths.extend(other.open_paths);
         self.open_with_paths.extend(other.open_with_paths);
+        self.trash_paths.extend(other.trash_paths);
         self.look_ups.extend(other.look_ups);
         self.haptics.extend(other.haptics);
     }
@@ -71,6 +76,7 @@ impl EndOfFrameRequests {
         if self.open_urls.is_empty()
             && self.open_paths.is_empty()
             && self.open_with_paths.is_empty()
+            && self.trash_paths.is_empty()
             && self.look_ups.is_empty()
             && self.haptics.is_empty()
         {
@@ -80,6 +86,7 @@ impl EndOfFrameRequests {
         cold.open_urls.extend(self.open_urls);
         cold.open_paths.extend(self.open_paths);
         cold.open_with_paths.extend(self.open_with_paths);
+        cold.trash_paths.extend(self.trash_paths);
         cold.look_ups.extend(self.look_ups);
         cold.haptics.extend(self.haptics);
     }
@@ -401,6 +408,7 @@ impl RuntimeCore {
         self.motion.clear_handovers();
         let _ = self.take_share_answers();
         let _ = self.take_open_with_results();
+        let _ = self.take_trash_answers();
         // A coarse headless step still polls at its timer deadlines, independent of FPS, as an
         // idle window wakes for them. Like a window's timer floor (`window::timer_deadline`),
         // a poll comes at most once a frame interval and takes every deadline due by then, so

@@ -605,6 +605,7 @@ impl Host {
         let clipboard = crate::overlay::runtime_hooks::shell_presenters::ClipboardSlot::new(waker.clone());
         let mut frame_capture = crate::frame::capture::CaptureClient::default();
         frame_capture.connect(waker.clone());
+        app.rt_mut().host.trash.connect(waker.clone());
         let popup = crate::overlay::runtime_hooks::shell_presenters::PopupMenuSlot::new(waker.clone());
         #[cfg(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))]
         let inspect_active = inspect_socket || args.inspect_socket.is_some();

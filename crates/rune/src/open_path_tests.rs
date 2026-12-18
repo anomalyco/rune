@@ -908,3 +908,311 @@ fn native_open_with_async_reply_wakes_and_delivers_and_sync_err_reports() {
         assert_eq!(suppressed_res, Some(Err(OpenPathError::Unsupported)));
     }
 }
+
+#[test]
+fn validates_trash_paths_syntax_and_display() {
+    let check = |items: &[&str], supported: bool| {
+        let mut iter = items.iter().copied().map(PathBuf::from);
+        let mut next = || iter.next();
+        make_trash_paths(&mut next, supported)
+    };
+    assert_eq!(check(&[], true), Err(TrashError::Empty));
+    assert_eq!(check(&[""], true), Err(TrashError::Empty));
+    assert_eq!(check(&["/tmp/a.txt", ""], true), Err(TrashError::Empty));
+    assert_eq!(check(&["a\0b"], true), Err(TrashError::Invalid));
+    assert_eq!(check(&["/tmp/a.txt"], false), Err(TrashError::Unsupported));
+    assert_eq!(
+        check(&["/tmp/a.jpg", "relative/b.xmp"], true),
+        Ok(vec![PathBuf::from("/tmp/a.jpg"), PathBuf::from("relative/b.xmp")]),
+    );
+    assert_eq!(TrashError::Empty.to_string(), "empty path");
+    assert_eq!(TrashError::Invalid.to_string(), "not a valid path");
+    assert!(TrashError::Unsupported.to_string().contains("not supported"));
+    assert_eq!(
+        TrashError::Failed("boom".into()).to_string(),
+        "couldn't move path to the Trash or Recycle Bin: boom",
+    );
+    let single = TrashError::Batch {
+        succeeded: Vec::new(),
+        failed: vec![TrashFailure { path: PathBuf::from("a.jpg"), reason: "missing".into() }],
+    };
+    assert_eq!(single.to_string(), "couldn't move a.jpg to the Trash or Recycle Bin: missing");
+    let partial = TrashError::Batch {
+        succeeded: vec![PathBuf::from("ok.jpg")],
+        failed: vec![TrashFailure { path: PathBuf::from("bad.jpg"), reason: "denied".into() }],
+    };
+    assert!(partial.to_string().contains("1 of 2"));
+}
+
+#[test]
+fn trash_paths_headless_manual_settlement_and_fencing() {
+    let mut rt = Runtime::new(
+        Vec::<Result<(), TrashError>>::new(),
+        |_, _| el(),
+        (40.0, 40.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    type Outcomes = Vec<Result<(), TrashError>>;
+    let mut sync_results = Vec::new();
+    rt.update(|_, tx| {
+        sync_results.push(tx.trash_paths(std::iter::empty::<&str>(), |s: &mut Outcomes, r, _| {
+            s.push(r);
+        }));
+        sync_results.push(tx.trash_paths(["bad\0path"], |s: &mut Outcomes, r, _| s.push(r)));
+        sync_results.push(tx.trash_paths(
+            ["/tmp/a.jpg", "/tmp/a.xmp"],
+            |s: &mut Outcomes, r, _| s.push(r),
+        ));
+        sync_results.push(tx.trash_paths(["/tmp/b.jpg"], |s: &mut Outcomes, r, _| s.push(r)));
+    });
+    if !SUPPORTED_PLATFORM {
+        assert!(sync_results.iter().all(|r| *r == Err(TrashError::Unsupported)));
+        return;
+    }
+    assert_eq!(sync_results, [Err(TrashError::Empty), Err(TrashError::Invalid), Ok(()), Ok(())]);
+    // Untaken and unknown ids cannot be settled yet.
+    assert!(!rt.complete_trash(0, Ok(())));
+    assert!(!rt.complete_trash(1, Ok(())));
+    assert!(rt.state.is_empty());
+
+    let reqs = rt.take_trash_requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].paths, [PathBuf::from("/tmp/a.jpg"), PathBuf::from("/tmp/a.xmp")]);
+    assert_eq!(reqs[1].paths, [PathBuf::from("/tmp/b.jpg")]);
+    assert_ne!(reqs[0].id, reqs[1].id);
+    assert!(rt.take_trash_requests().is_empty());
+    // Dropping the unused native reply handle must not auto-settle headless requests.
+    rt.frame(0.016);
+    assert!(rt.state.is_empty());
+
+    let batch_err = TrashError::Batch {
+        succeeded: Vec::new(),
+        failed: vec![TrashFailure {
+            path: PathBuf::from("/tmp/b.jpg"),
+            reason: "locked".into(),
+        }],
+    };
+    assert!(rt.complete_trash(reqs[0].id, Ok(())));
+    assert!(!rt.complete_trash(reqs[0].id, Ok(())));
+    assert!(rt.complete_trash(reqs[1].id, Err(batch_err.clone())));
+    rt.frame(0.016);
+    assert_eq!(rt.state, [Ok(()), Err(batch_err)]);
+}
+
+#[test]
+fn trash_batch_dispatch_and_platform_helpers() {
+    let mut iter = ["a.txt", "b.txt"].into_iter().map(PathBuf::from);
+    let mut next = || iter.next();
+    let mut seen = Vec::new();
+    assert_eq!(
+        trash::dispatch_trash_for_platform(&mut next, true, true, |p| {
+            seen = p;
+            Ok(())
+        }),
+        Ok(()),
+    );
+    assert!(seen.is_empty());
+
+    let outcome = trash::run_batch(
+        vec![PathBuf::from("one"), PathBuf::from("two"), PathBuf::from("three")],
+        |p| {
+            if p == Path::new("two") {
+                Err("locked".into())
+            } else {
+                Ok(())
+            }
+        },
+    );
+    assert_eq!(
+        outcome,
+        Err(TrashError::Batch {
+            succeeded: vec![PathBuf::from("one"), PathBuf::from("three")],
+            failed: vec![TrashFailure { path: PathBuf::from("two"), reason: "locked".into() }],
+        }),
+    );
+
+    let info = trash::format_trashinfo(b"/home/me/My Photo #1%.jpg", 1_700_000_000_000, Some(0));
+    assert_eq!(
+        info,
+        "[Trash Info]\nPath=/home/me/My%20Photo%20%231%25.jpg\nDeletionDate=2023-11-14T22:13:20\n",
+    );
+
+    #[cfg(target_os = "windows")]
+    {
+        let flags = trash::windows::WINDOWS_TRASH_FLAGS;
+        assert_ne!(flags & 0x0008_0000, 0, "FOFX_RECYCLEONDELETE");
+        assert_ne!(flags & 0x2000_0000, 0, "FOFX_ADDUNDORECORD");
+        assert_ne!(flags & 0x0040, 0, "FOF_ALLOWUNDO");
+        assert_eq!(flags & 0x0614, 0x0614, "FOF_NO_UI");
+    }
+
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+    {
+        let base = std::env::temp_dir().join(format!("rune-trash-test-{}", std::process::id()));
+        std::fs::remove_dir_all(&base).ok();
+        let trash_dir = base.join("Trash");
+        let f1 = base.join("note.txt");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(&f1, b"first").unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            let f2 = base.join("note.txt");
+            trash::freedesktop::trash_into_dir(&f1, &trash_dir, b"/note.txt", 1_700_000_000_000, Some(0)).unwrap();
+            assert!(!f1.exists());
+            assert_eq!(std::fs::read(trash_dir.join("files/note.txt")).unwrap(), b"first");
+            assert!(trash_dir.join("info/note.txt.trashinfo").is_file());
+            std::fs::write(&f2, b"second").unwrap();
+            trash::freedesktop::trash_into_dir(&f2, &trash_dir, b"/note.txt", 1_700_000_000_000, Some(0)).unwrap();
+            assert_eq!(std::fs::read(trash_dir.join("files/note.txt.2")).unwrap(), b"second");
+            assert!(trash_dir.join("info/note.txt.2.trashinfo").is_file());
+            // Pre-existing destination without .trashinfo is never overwritten; symlinks and dangling
+            // symlinks move without following their targets.
+            let orphan = trash_dir.join("files/collide.txt");
+            std::fs::write(&orphan, b"keep-me").unwrap();
+            let src_c = base.join("collide.txt");
+            std::fs::write(&src_c, b"incoming").unwrap();
+            trash::freedesktop::trash_into_dir(&src_c, &trash_dir, b"/collide.txt", 1_700_000_000_000, Some(0)).unwrap();
+            assert_eq!(std::fs::read(&orphan).unwrap(), b"keep-me");
+            assert_eq!(std::fs::read(trash_dir.join("files/collide.txt.2")).unwrap(), b"incoming");
+
+            let target = base.join("real.txt");
+            std::fs::write(&target, b"stay").unwrap();
+            let link = base.join("sym.txt");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            trash::freedesktop::trash_into_dir(&link, &trash_dir, b"/sym.txt", 1_700_000_000_000, Some(0)).unwrap();
+            assert!(std::fs::symlink_metadata(&link).is_err());
+            assert_eq!(std::fs::read(&target).unwrap(), b"stay");
+            assert!(std::fs::symlink_metadata(trash_dir.join("files/sym.txt")).unwrap().file_type().is_symlink());
+
+            let dangling = base.join("dangling.txt");
+            std::os::unix::fs::symlink(base.join("missing.txt"), &dangling).unwrap();
+            trash::freedesktop::trash_into_dir(&dangling, &trash_dir, b"/dangling.txt", 1_700_000_000_000, Some(0)).unwrap();
+            assert!(std::fs::symlink_metadata(&dangling).is_err());
+            assert!(std::fs::symlink_metadata(trash_dir.join("files/dangling.txt")).unwrap().file_type().is_symlink());
+
+            let dir_src = base.join("folder");
+            std::fs::create_dir(&dir_src).unwrap();
+            std::fs::write(dir_src.join("in.txt"), b"x").unwrap();
+            let dir_trailing = PathBuf::from(format!("{}/", dir_src.display()));
+            trash::freedesktop::trash_into_dir(&dir_trailing, &trash_dir, b"/folder/", 1_700_000_000_000, Some(0)).unwrap();
+            assert!(trash_dir.join("files/folder/in.txt").is_file());
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(
+                trash::freedesktop::trash_into_dir(&f1, &trash_dir, b"/note.txt", 1_700_000_000_000, Some(0)).unwrap_err(),
+                "atomic non-replacing rename unavailable on this platform",
+            );
+            assert_eq!(std::fs::read(&f1).unwrap(), b"first");
+            assert!(!trash_dir.join("files/note.txt").exists());
+            assert!(!trash_dir.join("info/note.txt.trashinfo").exists());
+            let dir_src = base.join("folder");
+            std::fs::create_dir(&dir_src).unwrap();
+            let dir_trailing = PathBuf::from(format!("{}/", dir_src.display()));
+            assert!(trash::freedesktop::trash_into_dir(&dir_trailing, &trash_dir, b"/folder/", 1_700_000_000_000, Some(0)).is_err());
+            assert!(dir_src.is_dir());
+        }
+
+        // Unsafe trash directories (symlink, wrong mode, non-dir, wrong uid) are rejected.
+        use std::os::unix::fs::PermissionsExt;
+        let f_bad = base.join("victim.txt");
+        std::fs::write(&f_bad, b"safe").unwrap();
+        let sym_trash = base.join("SymTrash");
+        std::os::unix::fs::symlink(&trash_dir, &sym_trash).unwrap();
+        assert!(trash::freedesktop::trash_into_dir(&f_bad, &sym_trash, b"/victim.txt", 1_700_000_000_000, Some(0)).is_err());
+        let world_trash = base.join("WorldTrash");
+        std::fs::create_dir_all(world_trash.join("files")).unwrap();
+        std::fs::create_dir_all(world_trash.join("info")).unwrap();
+        std::fs::set_permissions(&world_trash, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(trash::freedesktop::trash_into_dir(&f_bad, &world_trash, b"/victim.txt", 1_700_000_000_000, Some(0)).is_err());
+        std::fs::set_permissions(&world_trash, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(world_trash.join("files"), std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(trash::freedesktop::trash_into_dir(&f_bad, &world_trash, b"/victim.txt", 1_700_000_000_000, Some(0)).is_err());
+        assert!(f_bad.exists());
+        assert!(trash::freedesktop::validate_dir_metadata(false, true, 1000, 1000, 0o700, true).is_ok());
+        assert!(trash::freedesktop::validate_dir_metadata(false, true, 1000, 1000, 0o755, true).is_err());
+        assert!(trash::freedesktop::validate_dir_metadata(false, true, 1000, 1000, 0o755, false).is_ok());
+        assert!(trash::freedesktop::validate_dir_metadata(false, true, 1000, 1000, 0o720, false).is_err());
+        assert!(trash::freedesktop::validate_dir_metadata(false, true, 1001, 1000, 0o700, false).is_err());
+        assert!(trash::freedesktop::validate_dir_metadata(true, true, 1000, 1000, 0o700, false).is_err());
+        assert!(trash::freedesktop::validate_dir_metadata(false, false, 1000, 1000, 0o700, false).is_err());
+        std::fs::remove_dir_all(&base).ok();
+    }
+}
+
+#[test]
+fn trash_paths_rejects_roots_and_dot_segments_and_allows_trailing_file_separators() {
+    let check = |p: &str| {
+        let mut iter = std::iter::once(PathBuf::from(p));
+        let mut next = || iter.next();
+        make_trash_paths(&mut next, true)
+    };
+    for bad in [
+        "/", "///", ".", "./", ".\\", "..", "../", "..\\", "/.", "/..", "foo/.", "foo/..",
+        "C:", "C:\\", "C:/", "C:\\\\\\", "C:///", "C:\\.", "C:\\..", "C:.", "C:..",
+        "\\\\", "\\\\server", "\\\\server\\share", "\\\\server\\share\\",
+        "\\\\?\\C:\\", "\\\\?\\UNC\\server\\share",
+    ] {
+        assert_eq!(check(bad), Err(TrashError::Invalid), "expected Invalid for {bad:?}");
+    }
+    for ok in [
+        "/tmp/dir/", "/tmp/dir///", "/tmp/.hidden", "/tmp/..hidden",
+        "C:\\Users\\me\\a.txt", "\\\\server\\share\\file.txt", "\\\\?\\C:\\file.txt",
+    ] {
+        assert_eq!(check(ok), Ok(vec![PathBuf::from(ok)]), "expected Ok for {ok:?}");
+    }
+    #[cfg(target_os = "windows")]
+    {
+        assert!(trash::windows::check_operations_aborted(rune_core::com::HResult::S_OK, 0).is_ok());
+        assert!(trash::windows::check_operations_aborted(rune_core::com::HResult::S_OK, 1).is_err());
+        assert!(trash::windows::check_operations_aborted(rune_core::com::HResult(0x8000_4005_u32 as i32), 0).is_err());
+        assert!(trash::windows::check_operations_aborted(rune_core::com::HResult(0x8000_4005_u32 as i32), 1).is_err());
+    }
+}
+
+#[test]
+fn trash_reply_drop_guard_and_duplicate_send_are_exactly_once() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut q = rune_el::open_path::TrashQueue::default();
+    let wakes = Arc::new(AtomicUsize::new(0));
+    q.connect({
+        let w = Arc::clone(&wakes);
+        Arc::new(move || { w.fetch_add(1, Ordering::AcqRel); })
+    });
+    let (id1, r1) = q.alloc(Box::new(|_, _, _| {}));
+    let r2 = r1.clone();
+    drop(r1);
+    assert!(!q.has_answers());
+    assert_eq!(wakes.load(Ordering::Acquire), 0);
+    drop(r2);
+    assert!(q.has_answers());
+    assert_eq!(wakes.load(Ordering::Acquire), 1);
+    let mut got = Vec::new();
+    assert!(q.take_answers(|_, res| got.push(res)));
+    assert_eq!(got.len(), 1);
+    assert!(matches!(got[0], Err(TrashError::Failed(_))));
+    assert!(q.complete(id1).is_none());
+
+    let (_, s1) = q.alloc(Box::new(|_, _, _| {}));
+    let s2 = s1.clone();
+    s1.send(Ok(()));
+    s1.send(Err(TrashError::Failed("dup1".into())));
+    s2.send(Err(TrashError::Failed("dup2".into())));
+    drop((s1, s2));
+    assert_eq!(wakes.load(Ordering::Acquire), 2);
+    got.clear();
+    assert!(q.take_answers(|_, res| got.push(res)));
+    assert_eq!(got, [Ok(())]);
+
+    let (id3, h) = q.alloc(Box::new(|_, _, _| {}));
+    h.disarm();
+    q.push_pending(id3, vec![PathBuf::from("/tmp/x")]);
+    drop(h);
+    assert!(!q.has_answers());
+    assert_eq!(wakes.load(Ordering::Acquire), 2);
+    assert_eq!(q.take_requests().len(), 1);
+    assert!(q.complete(id3).is_some());
+}

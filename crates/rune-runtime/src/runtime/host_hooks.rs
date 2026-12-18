@@ -21,7 +21,7 @@ use rune_core::system_prefs::SystemScrollBars;
 use rune_el::QuitReason;
 use rune_el::el::SharedWindowRequest;
 #[cfg(feature = "desktop-shell")]
-use rune_el::open_path::{OpenPathError, OpenWithReply, OpenWithRequest, PathRequest};
+use rune_el::open_path::{OpenPathError, OpenWithReply, OpenWithRequest, PathRequest, TrashError, TrashReply};
 
 use crate::frame::profile::Phase;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
@@ -168,6 +168,9 @@ pub struct PlatformRuntimeHooks {
     #[cfg(feature = "desktop-shell")]
     #[doc(hidden)]
     pub open_with_path_native: fn(OpenWithRequest, Option<OpenWithReply>) -> Result<(), OpenPathError>,
+    #[cfg(feature = "desktop-shell")]
+    #[doc(hidden)]
+    pub trash_paths_native: fn(Vec<std::path::PathBuf>, TrashReply) -> Result<(), TrashError>,
 }
 
 /// Window- and frame-level host hooks supplied by the host crate.
@@ -340,6 +343,11 @@ static DEFAULT_PLATFORM: PlatformRuntimeHooks = PlatformRuntimeHooks {
     open_path_native: |_| Err(OpenPathError::Unsupported),
     #[cfg(feature = "desktop-shell")]
     open_with_path_native: |_, _| Err(OpenPathError::Unsupported),
+    #[cfg(feature = "desktop-shell")]
+    trash_paths_native: |_, reply| {
+        reply.disarm();
+        Err(TrashError::Unsupported)
+    },
 };
 
 static DEFAULT_WINDOW: WindowRuntimeHooks = WindowRuntimeHooks {
@@ -986,6 +994,16 @@ pub fn open_with_path_native(
     on_done: Option<OpenWithReply>,
 ) -> Result<(), OpenPathError> {
     (platform().open_with_path_native)(request, on_done)
+}
+
+#[cfg(feature = "desktop-shell")]
+#[inline]
+#[doc(hidden)]
+pub fn trash_paths_native(
+    paths: Vec<std::path::PathBuf>,
+    reply: TrashReply,
+) -> Result<(), TrashError> {
+    (platform().trash_paths_native)(paths, reply)
 }
 
 #[inline]

@@ -276,7 +276,9 @@ pub use memo::{
     IntoMemoKey, RegionSubscription, RegionToken, RetainedFallbackReason, RetainedKey,
     RetainedRegion, RetainedStats, memo, region, region_with,
 };
-pub use open_path::{OpenPathError, OpenWithRequest, PathAction, PathRequest};
+pub use open_path::{
+    OpenPathError, OpenWithRequest, PathAction, PathRequest, TrashError, TrashFailure, TrashRequest,
+};
 pub use open_url::scheme::{
     UrlSchemeError, UrlSchemeHandler, UrlSchemeRestore, UrlSchemeRestoreToken, UrlSchemeStatus,
 };
