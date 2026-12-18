@@ -360,6 +360,9 @@ impl PaintBuildSnapshotHeadlessStepCoreExt for RuntimeCore {
                 );
                 border_bot_a = resolve_border(rest_bot).0.a * o;
             }
+            if bw_px > 0.0 && focus_border.is_none() && let Some(rg) = n.vis.border_linear.as_deref() {
+                border_bot_a = border_bot_a.max(rg.stops.iter().fold(0.0f32, |m, &(_, c)| m.max(c.a)) * o);
+            }
             let sides_px = n
                 .vis
                 .border_sides

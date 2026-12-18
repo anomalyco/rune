@@ -184,6 +184,7 @@ impl types::TreeState {
                     && (v.border_width() == 0.0
                         || v.border().a == 0.0
                             && v.border_bottom.is_none_or(|c| c.a == 0.0)
+                            && v.border_linear.as_deref().is_none_or(|rg| rg.stops.iter().all(|&(_, c)| c.a == 0.0))
                             && n.focus.border.is_none_or(|c| c.a == 0.0))
                     && v.shadows.is_empty()
                     && !v.has_surface()

@@ -291,11 +291,11 @@ pub use cx::provided::{Provided, provided};
 #[doc(hidden)] pub use cx::provided::with_provided;
 use cx::COMMITS;
 pub use frame::scene_setup::{SceneClock, scene_clock, scene_focus, scene_hover};
-pub use input::focus::access_keys::{focus_target_key_matches, keyboard_cues_visible};
+pub use input::focus::access_keys::{focus_target_key_matches, has_native_menubar, keyboard_cues_visible};
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)] pub use frame::scene_setup::push_scene_window_any;
 #[doc(hidden)] pub use frame::scene_setup::{SceneSetup, with_scene_clock, with_scene_setup, with_scene_setup_windows};
-pub use elements::{ClickError, ElementInfo, FlexAlign, FlexInfo, FlexJustify, FrameDamage, MatchedHandover, Occluder, OverflowKind, OverflowWarning, Pose, PresentedDamage, ResolvedTextStyle, RoleQueryError, TextHit};
+pub use elements::{ClickError, ElementDetails, ElementInfo, FlexAlign, FlexInfo, FlexJustify, FrameDamage, MatchedHandover, Occluder, OverflowKind, OverflowWarning, Pose, PresentedDamage, ResolvedTextStyle, RoleQueryError, TextHit};
 pub use panic_recovery::{PanicPhase, PanicReport};
 pub use pick::{Pick, Picked};
 #[cfg(debug_assertions)]

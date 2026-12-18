@@ -867,3 +867,118 @@ fn truncate_middle_with_cold_alloc_cache_isolation_links_and_max_lines() {
     assert_eq!(ea1.ellipsis_len, 3);
     assert_ne!(node_by(&rt, "a").epoch, epoch_before);
 }
+
+#[test]
+fn truncate_middle_with_guards_path_and_element_details_displayed_text() {
+    use crate::MiddleTruncateOptions;
+
+    const FILE: &str = "quarterly_financial_report_v3.pdf";
+    const SAMPLE_PATH: &str = "src/components/navigation/sidebar/Button.tsx";
+    struct GuardState {
+        opts: MiddleTruncateOptions,
+        tail_w: f32,
+        full_w: f32,
+    }
+    fn view(s: &GuardState, _: &mut Cx<GuardState>) -> El {
+        col()
+            .w(400.0)
+            .child(crate::text(FILE).key("full").w(s.full_w + 40.0).font(style()).truncate_middle_options(s.opts.clone()))
+            .child(crate::text(FILE).key("unguarded").w(s.tail_w + 2.0).font(style()).truncate_middle_options(s.opts.clone()))
+            .child(crate::text(FILE).key("guarded").w(s.tail_w + 2.0).font(style()).truncate_middle_options(s.opts.clone().min_head_graphemes(1)))
+            .child(crate::text(FILE).key("min_w").w(s.tail_w + 12.0).font(style()).truncate_middle_options(s.opts.clone().min_head_width(80.0)))
+            .child(crate::text("short.rs").key("min_g").w(20.0).font(style()).truncate_middle_options(MiddleTruncateOptions::new().min_graphemes(12)))
+            .child(crate::text(SAMPLE_PATH).key("path").w(crate::text::advance("src/components/…/Button.tsx", style()) + 16.0).font(style()).truncate_middle_options(MiddleTruncateOptions::new().path()))
+    }
+    let state = GuardState {
+        opts: MiddleTruncateOptions::tail(7).ellipsis("..."),
+        tail_w: crate::text::advance("..._v3.pdf", style()),
+        full_w: crate::text::advance(FILE, style()),
+    };
+    let mut rt = Runtime::new(state, view, (400.0, 240.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let els = rt.elements();
+    let info = |k: &str| els.iter().find(|e| e.key.as_deref() == Some(k)).unwrap();
+    let det = |k: &str| rt.element_details(k).unwrap();
+    assert!(rt.element_details("missing").is_none());
+
+    // Unelided text reports identical `text` and `displayed_text`.
+    assert_eq!(info("full").text.as_deref(), Some(FILE));
+    assert_eq!(det("full").displayed_text(), Some(FILE));
+
+    // Unguarded emits `..._v3.pdf` at `tail_w + 2.0`; min_head_graphemes(1) falls back to end truncation.
+    assert_eq!(info("unguarded").text.as_deref(), Some(FILE));
+    assert_eq!(det("unguarded").displayed_text(), Some("..._v3.pdf"));
+    let guarded_det = det("guarded");
+    let guarded_disp = guarded_det.displayed_text().unwrap();
+    assert_eq!(info("guarded").text.as_deref(), Some(FILE));
+    assert!(guarded_disp.starts_with('q') && guarded_disp.ends_with("..."), "got {guarded_disp:?}");
+
+    // min_head_width(80.0) cannot be satisfied at tail_w + 12.0 -> end truncation fallback.
+    let min_w_det = det("min_w");
+    let min_w_disp = min_w_det.displayed_text().unwrap();
+    assert!(min_w_disp.ends_with("...") && !min_w_disp.ends_with("_v3.pdf"), "got {min_w_disp:?}");
+
+    // min_graphemes(12) leaves 8-grapheme string unelided.
+    assert_eq!(det("min_g").displayed_text(), Some("short.rs"));
+    let min_g_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("min_g")).unwrap();
+    assert!(min_g_node.elided.is_none());
+
+    // Path mode keeps trailing segment and snaps prefix to a separator.
+    let path_det = det("path");
+    let path_disp = path_det.displayed_text().unwrap();
+    assert!(path_disp.ends_with("/Button.tsx") && path_disp.contains("/…/"), "got {path_disp:?}");
+    assert_eq!(info("path").text.as_deref(), Some(SAMPLE_PATH));
+}
+
+#[test]
+fn clamped_middle_even_honors_min_head_guards() {
+    use crate::MiddleTruncateOptions;
+
+    const BODY: &str = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda";
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let base = MiddleTruncateOptions::new().ellipsis("...");
+        col()
+            .w(400.0)
+            .child(crate::text(BODY).key("even").w(100.0).font(style()).max_lines(2).elide_middle_options(base.clone()))
+            .child(crate::text(BODY).key("min_g").w(100.0).font(style()).max_lines(2).elide_middle_options(base.clone().min_head_graphemes(30)))
+            .child(crate::text(BODY).key("min_w").w(100.0).font(style()).max_lines(2).elide_middle_options(base.min_head_width(300.0)))
+    }
+    let mut rt = Runtime::new((), view, (400.0, 240.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let elided = |k: &str| rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap().elided.expect(k);
+    assert!(elided("even").tail < BODY.len(), "unguarded balanced clamp keeps a tail");
+    assert_eq!(elided("min_g").tail, BODY.len(), "min_head_graphemes falls back to end clamp");
+    assert_eq!(elided("min_w").tail, BODY.len(), "min_head_width falls back to end clamp");
+}
+
+#[test]
+fn middle_truncate_options_retained_bytes_counts_owned_buffers() {
+    use crate::MiddleTruncateOptions;
+
+    let bytes = |opts: MiddleTruncateOptions| {
+        let e = crate::text("hello").truncate_middle_options(opts);
+        let mut seen = Default::default();
+        e.text.as_ref().expect("text spec").retained_bytes(&mut seen)
+    };
+    let borrowed = bytes(MiddleTruncateOptions::new().path().ellipsis("..."));
+    let mut seps = String::with_capacity(128);
+    seps.push_str("/\\");
+    let with_seps = bytes(MiddleTruncateOptions::new().separators(seps).ellipsis("..."));
+    assert!(with_seps >= borrowed + 128, "owned separators must be counted: {with_seps} vs {borrowed}");
+
+    let mut seps2 = String::with_capacity(128);
+    seps2.push_str("/\\");
+    let mut ell = String::with_capacity(256);
+    ell.push_str("...");
+    let with_both = bytes(MiddleTruncateOptions::new().separators(seps2).ellipsis(ell));
+    assert!(
+        with_both >= with_seps + 256,
+        "owned ellipsis and cloned base buffer must be counted: {with_both} vs {with_seps}"
+    );
+
+    let base_borrowed = bytes(MiddleTruncateOptions::new().ellipsis("..."));
+    let mut base_ell = String::with_capacity(96);
+    base_ell.push_str("...");
+    let base_owned = bytes(MiddleTruncateOptions::new().ellipsis(base_ell));
+    assert!(base_owned >= base_borrowed + 96, "base owned ellipsis: {base_owned} vs {base_borrowed}");
+}

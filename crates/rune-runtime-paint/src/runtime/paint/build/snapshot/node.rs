@@ -295,6 +295,10 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
         let padding_px = sides_px.unwrap_or([bw_px; 4]);
         let border_dash = n.vis.border_dash.map(|[d, g]| [d * stroke_user_sc, g * stroke_user_sc]);
         let border_c = scale_color_alpha(resolved_border, o);
+        let has_border_linear = bw_px > 0.0 && focus_border.is_none() && border_replace_w < 1.0 && n.vis.border_dash.is_none() && n.vis.border_linear.is_some();
+        if has_border_linear {
+            border_bot_a = border_bot_a.max(n.vis.border_linear.as_deref().map_or(0.0, |rg| rg.stops.iter().fold(0.0f32, |m, &(_, c)| m.max(c.a))) * o);
+        }
         let border_visible = has_area && bw_px > 0.0 && border_c.a > 0.0005;
         let border_inset = if has_area && bw_px > 0.0 && border_c.a.max(border_bot_a) > 0.0005 {
             padding_px
@@ -302,7 +306,7 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
             [0.0; 4]
         };
         if let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
-            if has_border_grad && has_area {
+            if (has_border_grad || has_border_linear) && has_area {
                 rec.warn("border_gradient", key_arc.as_deref());
             }
             if border_visible {

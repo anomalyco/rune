@@ -329,6 +329,7 @@ pub use crate::measure::FontsGuard;
 pub use crate::measure::MeasuredLineMetrics;
 pub use crate::measure::MiddleFit;
 pub use crate::measure::MiddleTruncate;
+pub use crate::measure::MiddleTruncateOptions;
 pub use crate::measure::TextInk;
 #[doc(hidden)]
 pub use crate::measure::active_measurer;
@@ -339,6 +340,7 @@ pub use crate::measure::content_widths;
 pub use crate::measure::content_widths_styled;
 pub use crate::measure::content_widths_with;
 pub use crate::measure::fit_middle;
+pub use crate::measure::fit_middle_with;
 pub use crate::measure::font_epoch;
 pub use crate::measure::ink;
 #[doc(hidden)]

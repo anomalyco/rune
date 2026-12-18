@@ -596,6 +596,139 @@ impl Default for MiddleTruncate {
     }
 }
 
+/// Extended middle-truncation options pairing [`MiddleTruncate`] with opt-in minimum-length,
+/// head-preservation, and separator/path awareness.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct MiddleTruncateOptions {
+    /// Base trailing grapheme count and ellipsis string.
+    pub base: MiddleTruncate,
+    /// Minimum total extended grapheme clusters required before truncation applies (`0` disables).
+    pub min_graphemes: usize,
+    /// Minimum non-whitespace leading extended grapheme clusters required to keep a middle cut
+    /// (`0` disables). When fewer fit (for example `head == 0`, which would otherwise emit
+    /// `"…tail"`), truncation falls back to standard end truncation with the same ellipsis.
+    pub min_head_graphemes: usize,
+    min_head_width_bits: u32,
+    separators: Cow<'static, str>,
+}
+
+impl MiddleTruncateOptions {
+    /// Default path separators (`"/"` and `"\\"`), used by [`Self::path`].
+    pub const PATH_SEPARATORS: &str = "/\\";
+    /// Default configuration: even head/tail split with `"…"`, no guards or separators.
+    pub const DEFAULT: Self = Self {
+        base: MiddleTruncate::DEFAULT,
+        min_graphemes: 0,
+        min_head_graphemes: 0,
+        min_head_width_bits: 0,
+        separators: Cow::Borrowed(""),
+    };
+
+    /// Creates the default configuration (even head/tail split, `"…"` ellipsis).
+    #[inline] pub const fn new() -> Self { Self::DEFAULT }
+    /// Creates options preserving the last `graphemes` extended grapheme clusters.
+    #[inline]
+    pub const fn tail(graphemes: usize) -> Self {
+        Self { base: MiddleTruncate::tail(graphemes), min_graphemes: 0, min_head_graphemes: 0, min_head_width_bits: 0, separators: Cow::Borrowed("") }
+    }
+    /// Wraps an existing [`MiddleTruncate`] configuration with no extra guards or separators.
+    #[inline] pub fn from_truncate(base: MiddleTruncate) -> Self { Self { base, ..Self::DEFAULT } }
+    /// Sets the number of trailing extended grapheme clusters to preserve (`0` = end truncation).
+    #[inline] pub const fn tail_graphemes(mut self, graphemes: usize) -> Self { self.base.tail_graphemes = Some(graphemes); self }
+    /// Resets the split to an even balance between prefix and suffix (`tail_graphemes = None`).
+    #[inline] pub const fn even(mut self) -> Self { self.base.tail_graphemes = None; self }
+    /// Sets a custom ellipsis string (for example `"..."`, `" ⋯ "`, or `""`).
+    #[inline] pub fn ellipsis(mut self, ellipsis: impl Into<Cow<'static, str>>) -> Self { self.base.ellipsis = ellipsis.into(); self }
+    /// Minimum total extended grapheme clusters before truncation applies (`0` disables).
+    #[inline] pub const fn min_graphemes(mut self, graphemes: usize) -> Self { self.min_graphemes = graphemes; self }
+    /// Minimum non-whitespace leading graphemes required for a middle cut (`0` disables).
+    #[inline] pub const fn min_head_graphemes(mut self, graphemes: usize) -> Self { self.min_head_graphemes = graphemes; self }
+    /// Minimum leading prefix width in logical points required for a middle cut (non-positive or
+    /// non-finite disables); falls back to end truncation when narrower.
+    #[inline]
+    pub const fn min_head_width(mut self, points: f32) -> Self {
+        self.min_head_width_bits = if points > 0.0 && points < f32::INFINITY { points.to_bits() } else { 0 };
+        self
+    }
+    /// Returns the minimum leading prefix width in logical points (`0.0` when unset).
+    #[inline] pub const fn min_head_width_points(&self) -> f32 { f32::from_bits(self.min_head_width_bits) }
+    /// Segment separator characters (e.g. `"/\\"`). With `tail_graphemes == None`, preserves the
+    /// final segment intact; in both modes snaps the leading cut down to an earlier separator when
+    /// it fits without violating head guards.
+    #[inline] pub fn separators(mut self, separators: impl Into<Cow<'static, str>>) -> Self { self.separators = separators.into(); self }
+    /// Enables path-segment awareness using [`Self::PATH_SEPARATORS`] (`"/"` and `"\\"`).
+    #[inline] pub fn path(mut self) -> Self { self.separators = Cow::Borrowed(Self::PATH_SEPARATORS); self }
+    /// Returns the configured ellipsis string.
+    #[inline] pub fn ellipsis_str(&self) -> &str { self.base.ellipsis_str() }
+    /// Returns the configured segment separator characters (empty when unset).
+    #[inline] pub fn separators_str(&self) -> &str { self.separators.as_ref() }
+    /// Retained heap capacity in bytes of owned `base.ellipsis` and `separators` strings.
+    #[doc(hidden)] #[inline] pub fn retained_bytes(&self) -> usize {
+        let cap = |c: &Cow<'_, str>| match c { Cow::Owned(s) => s.capacity(), Cow::Borrowed(_) => 0 };
+        cap(&self.base.ellipsis).saturating_add(cap(&self.separators))
+    }
+    /// Whether any guard or separator option beyond [`Self::base`] is set.
+    #[inline]
+    pub fn has_extended_options(&self) -> bool {
+        self.min_graphemes != 0 || self.min_head_graphemes != 0 || self.min_head_width_bits != 0 || !self.separators.is_empty()
+    }
+    /// Whether this matches [`Self::DEFAULT`].
+    #[inline] pub fn is_default(&self) -> bool { self.base.is_default() && !self.has_extended_options() }
+    /// Whether a leading prefix guard (`min_head_graphemes > 0` or `min_head_width > 0.0`) is set.
+    #[doc(hidden)] #[inline]
+    pub const fn has_head_guard(&self) -> bool { self.min_head_graphemes > 0 || self.min_head_width_bits != 0 }
+    /// Whether `cluster` is a single Unicode scalar matching one of the configured separators.
+    #[doc(hidden)] #[inline]
+    pub fn is_separator_cluster(&self, cluster: &str) -> bool {
+        let seps = self.separators.as_ref();
+        if seps.is_empty() { return false; }
+        let mut chars = cluster.chars();
+        matches!((chars.next(), chars.next()), (Some(c), None) if seps.contains(c))
+    }
+    /// Grapheme index (`0 < idx < n - 1`) of the last separator before the final non-separator.
+    /// Returns `None` if `bounds` contains an out-of-bounds, inverted, or mid-UTF-8-char offset.
+    #[doc(hidden)]
+    pub fn last_segment_separator(&self, text: &str, bounds: &[usize]) -> Option<usize> {
+        let n = bounds.len().checked_sub(1)?;
+        if self.separators.is_empty() || n < 3 { return None; }
+        let mut last = None;
+        for g in (0..n).rev() {
+            if !self.is_separator_cluster(text.get(bounds[g]..bounds[g + 1])?) {
+                last = Some(g);
+                break;
+            }
+        }
+        let last = last?;
+        if last <= 1 { return None; }
+        for g in (1..last).rev() {
+            if self.is_separator_cluster(text.get(bounds[g]..bounds[g + 1])?) { return Some(g); }
+        }
+        None
+    }
+    /// Snaps `head_g` down to the latest separator boundary `s < head_g` (`s >= max(1, min_head)`).
+    /// Returns `None` if `bounds` contains an out-of-bounds, inverted, or mid-UTF-8-char offset.
+    #[doc(hidden)]
+    pub fn snap_head_separator(&self, text: &str, bounds: &[usize], head_g: usize) -> Option<usize> {
+        if self.separators.is_empty() || head_g <= 1 || head_g >= bounds.len() { return None; }
+        if self.is_separator_cluster(text.get(bounds[head_g - 1]..bounds[head_g])?) { return None; }
+        let min_s = self.min_head_graphemes.max(1);
+        if min_s >= head_g { return None; }
+        for g in (min_s - 1..head_g - 1).rev() {
+            if self.is_separator_cluster(text.get(bounds[g]..bounds[g + 1])?) { return Some(g + 1); }
+        }
+        None
+    }
+}
+
+impl Default for MiddleTruncateOptions {
+    #[inline] fn default() -> Self { Self::DEFAULT }
+}
+
+impl From<MiddleTruncate> for MiddleTruncateOptions {
+    #[inline] fn from(base: MiddleTruncate) -> Self { Self::from_truncate(base) }
+}
+
 /// Result of fitting a string into a horizontal width with [`fit_middle`].
 ///
 /// `head` and `tail` are UTF-8 byte offsets into the input string on extended grapheme cluster

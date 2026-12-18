@@ -124,3 +124,128 @@ fn border_gradient_pixels_run_top_to_bottom_with_border_coverage() {
     assert!(a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0.iter()).all(|(a, b)| a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 1)));
     assert_ne!(px(&a, 68, 8), px(&a, 68, 20), "the rim shows over the fill");
 }
+
+#[test]
+fn border_linear_gradient_renders_angled_multi_stop_ring_and_clears_invalid() {
+    use rune::{
+        KeyboardDismissMode, LargeContentSpec, ScrollSnapAlign, ScrollSnapStop, ScrollSnapType,
+    };
+    use std::cell::Cell;
+    use std::f32::consts::FRAC_PI_2;
+    use std::rc::Rc;
+
+    const GREEN: Color = Color { r: 0.0, g: 1.0, b: 0.0, a: 1.0 };
+
+    // Angled (left-to-right) 3-stop gradient border rasterized on CPU.
+    let mut rt = Runtime::new(
+        (),
+        |_, _| {
+            el().key("ring")
+                .size(80.0, 80.0)
+                .border_linear_gradient(8.0, FRAC_PI_2, [(0.0, TOP), (0.5, GREEN), (1.0, BOTTOM)])
+        },
+        (80.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(!rt.instances.is_empty(), "border_linear_gradient must emit instances");
+    #[cfg(feature = "cpu-boot")]
+    {
+        use rune::render::cpu_boot::{CpuPainter, Scene, Target};
+        let mut buf = vec![0u8; 80 * 80 * 4];
+        let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (80, 80), [0.0; 4]);
+        CpuPainter::new(1).paint(&scene, &mut Target::new(&mut buf, 80, 80)).unwrap();
+        let rgba = |x: usize, y: usize| {
+            let o = (y * 80 + x) * 4;
+            [buf[o + 2], buf[o + 1], buf[o], buf[o + 3]]
+        };
+        let left = rgba(2, 40);
+        let mid = rgba(40, 2);
+        let right = rgba(77, 40);
+        let center = rgba(40, 40);
+        assert!(left[0] > 200 && left[1] < 100 && left[3] > 240, "left={left:?}");
+        assert!(mid[1] > 200 && mid[0] < 100 && mid[2] < 100 && mid[3] > 240, "mid={mid:?}");
+        assert!(right[2] > 200 && right[1] < 100 && right[3] > 240, "right={right:?}");
+        assert_eq!(center[3], 0, "interior must stay hollow: {center:?}");
+    }
+
+    // Invalid inputs clear the border cleanly without emitting instances.
+    let mut invalid = Runtime::new(
+        (),
+        |_, _| {
+            el().size(40.0, 40.0)
+                .border_linear_gradient(4.0, FRAC_PI_2, [(0.0, TOP), (1.0, BOTTOM)])
+                .border_linear_gradient(0.0, FRAC_PI_2, [(0.0, TOP), (1.0, BOTTOM)])
+        },
+        (40.0, 40.0),
+        Env::new(true, 1.0),
+    );
+    invalid.frame(0.0);
+    assert!(invalid.instances.is_empty());
+
+    // El::large_content_spec forwards static spec without cloning and clears on empty.
+    let static_spec = LargeContentSpec::from_static("Home", None);
+    let tab = el().large_content_spec(static_spec);
+    assert_eq!(tab.large_content_ref().and_then(|s| s.title()), Some("Home"));
+    assert!(tab.large_content_spec(LargeContentSpec::from_static("", None)).large_content_ref().is_none());
+
+    // Unmounted El getters and mounted ElementInfo fields + ambient has_native_menubar().
+    let probe = el()
+        .key("probe")
+        .size(40.0, 40.0)
+        .border_gradient(2.0, TOP, BOTTOM)
+        .keyboard_dismiss_mode(KeyboardDismissMode::Interactive)
+        .ignores_invert_colors(true)
+        .scroll_snap_type(ScrollSnapType::y_mandatory())
+        .scroll_snap_align_xy(ScrollSnapAlign::Start, ScrollSnapAlign::Center)
+        .scroll_snap_stop(ScrollSnapStop::Always)
+        .scroll_snap_margin_sides([1.0, 2.0, 3.0, 4.0])
+        .scroll_padding_sides([5.0, 6.0, 7.0, 8.0]);
+    assert_eq!(probe.border_bottom_color(), Some(BOTTOM));
+    assert_eq!(probe.keyboard_dismiss_mode_value(), KeyboardDismissMode::Interactive);
+    assert_eq!(probe.ignores_invert_colors_value(), Some(true));
+    assert_eq!(probe.scroll_snap_type_value(), ScrollSnapType::y_mandatory());
+    assert_eq!(probe.scroll_snap_align_value(), [ScrollSnapAlign::Start, ScrollSnapAlign::Center]);
+    assert_eq!(probe.scroll_snap_stop_value(), ScrollSnapStop::Always);
+    assert_eq!(probe.scroll_snap_margin_value(), [1.0, 2.0, 3.0, 4.0]);
+    assert_eq!(probe.scroll_padding_value(), Some([5.0, 6.0, 7.0, 8.0]));
+
+    assert!(!rune::runtime::has_native_menubar());
+    let seen = Rc::new(Cell::new(false));
+    let mut g_rt = Runtime::new(
+        seen.clone(),
+        |s: &Rc<Cell<bool>>, _: &mut Cx<Rc<Cell<bool>>>| {
+            s.set(rune::runtime::has_native_menubar());
+            el().key("probe")
+                .size(40.0, 40.0)
+                .border_gradient(2.0, TOP, BOTTOM)
+                .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag)
+                .ignores_invert_colors(false)
+                .scroll_snap_type(ScrollSnapType::y_mandatory())
+                .scroll_snap_align(ScrollSnapAlign::Center)
+                .scroll_snap_stop(ScrollSnapStop::Always)
+                .scroll_snap_margin(4.0)
+                .scroll_padding(8.0)
+        },
+        (40.0, 40.0),
+        Env::new(true, 1.0),
+    );
+    g_rt.frame(0.0);
+    assert!(!seen.get());
+    let info = g_rt.elements().into_iter().find(|e| e.key.as_deref() == Some("probe")).unwrap();
+    assert_eq!(info.border_color, Some(TOP));
+    let details = g_rt.element_details("probe").unwrap();
+    assert_eq!(details.border_bottom(), Some(BOTTOM));
+    assert_eq!(details.keyboard_dismiss_mode(), KeyboardDismissMode::OnDrag);
+    assert_eq!(details.ignores_invert_colors(), Some(false));
+    assert_eq!(details.scroll_snap_type(), ScrollSnapType::y_mandatory());
+    assert_eq!(details.scroll_snap_align(), [ScrollSnapAlign::Center; 2]);
+    assert_eq!(details.scroll_snap_stop(), ScrollSnapStop::Always);
+    assert_eq!(details.scroll_snap_margin(), [4.0; 4]);
+    assert_eq!(details.scroll_padding(), Some([8.0; 4]));
+
+    g_rt.set_has_native_menubar(true);
+    g_rt.frame(0.1);
+    assert!(seen.get());
+    assert!(!rune::runtime::has_native_menubar());
+}

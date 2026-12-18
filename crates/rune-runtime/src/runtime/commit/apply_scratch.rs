@@ -36,6 +36,7 @@ use super::*;
                     && vr.rotate_x == 0.0
                     && vr.blur == 0.0
                     && vr.border_bottom.is_none()
+                    && vr.border_linear.is_none()
                     && vr.icon_turn == 0.0
                     && vr.enter_delay == 0.0
             })

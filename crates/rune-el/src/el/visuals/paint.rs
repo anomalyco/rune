@@ -19,6 +19,7 @@ impl El {
             e.vis.set_border(width, c);
             if let Some(rare) = e.vis.cold.rare_get_mut_if_some() {
                 rare.border_bottom = None;
+                rare.border_linear = None;
                 rare.border_sides = None;
             }
         };
@@ -353,6 +354,7 @@ impl El {
         if !uniform || self.vis.cold.rare_get().is_some() {
             let cold = self.vis.cold_mut();
             cold.border_bottom = None;
+            cold.border_linear = None;
             cold.border_sides = (!uniform).then_some(widths);
         }
         self
@@ -367,13 +369,57 @@ impl El {
 
     /// A border whose colour runs from `top` at the top edge to `bottom` at the bottom edge,
     /// e.g. a top-lit hairline rim. Drawn like [`El::border`], inside the box over the fill.
-    /// Replaces any `border`, and `border` replaces it.
+    /// Replaces any `border` or `border_linear_gradient`, and `border` replaces it.
     pub fn border_gradient(mut self, width: f32, top: Color, bottom: Color) -> Self {
         self.vis.set_border(width, top);
         let cold = self.vis.cold_mut();
         cold.border_bottom = Some(bottom);
         cold.border_sides = None;
+        cold.border_linear = None;
         self
+    }
+
+    /// A uniform-width border painted with a linear gradient at `angle` radians (CSS convention:
+    /// `0.0` is bottom-to-top, `FRAC_PI_2` is left-to-right, `PI` is top-to-bottom) and up to 16
+    /// `(position, color)` stops, matching [`El::linear_gradient`].
+    ///
+    /// Drawn inside the border box over the fill and inset shadows, following the corner radii.
+    /// A non-positive or non-finite `width`, non-finite `angle`, or empty/all-`NaN` stop list
+    /// clears the border without allocating cold visual storage when unset. Replaces any `border`,
+    /// `border_sides`, or `border_gradient`. Dashed borders continue to use [`El::border`] or
+    /// [`El::border_gradient`].
+    pub fn border_linear_gradient(
+        mut self,
+        width: f32,
+        angle: f32,
+        stops: impl AsRef<[(f32, Color)]>,
+    ) -> Self {
+        let valid = width.is_finite() && width > 0.0 && angle.is_finite();
+        let Some(rg) = valid
+            .then(|| normalize_gradient_stops(GradientGeometry::Linear { angle }, stops.as_ref()))
+            .flatten()
+        else {
+            self.vis.set_border(0.0, Color::TRANSPARENT);
+            if let Some(rare) = self.vis.cold.rare_get_mut_if_some() {
+                rare.border_bottom = None;
+                rare.border_sides = None;
+                rare.border_linear = None;
+            }
+            return self;
+        };
+        let first = rg.stops[0].1;
+        self.vis.set_border(width, first);
+        let cold = self.vis.cold_mut();
+        cold.border_bottom = None;
+        cold.border_sides = None;
+        cold.border_linear = Some(Box::new(rg));
+        self
+    }
+
+    /// The bottom colour stop set by [`El::border_gradient`], or `None` when unset.
+    #[inline]
+    pub fn border_bottom_color(&self) -> Option<Color> {
+        self.vis.cold.rare_get().and_then(|r| r.border_bottom)
     }
 
     /// Build a connector from keyed siblings' presented rectangles relative to this canvas,

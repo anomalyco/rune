@@ -2,8 +2,13 @@
 //! leaves (`truncated_custom`, `clamped_custom`), mirroring [`super::elision`] for Parley
 //! `TextLayout::Single`.
 
-use super::elision::{bounded, cut_bounds, is_blank_slice, spec_middle_options};
+use super::elision::{bounded, cut_bounds, has_fewer_graphemes, head_meets_min_px, head_prefix_meets_min_px, is_blank_slice, refine_middle_tail, resolve_middle_tail_idx, spec_middle_options};
 use super::*;
+
+fn custom_head_width_px(text: &TextSystem, spec: &TextSpec, input: &crate::text::TextInput<'_>, content_len: usize, head: usize, scale: f32) -> f32 {
+    if head == 0 { return 0.0; }
+    layout_cut_custom(text, spec, input, &mut String::new(), Elision::new(head, content_len, 0), "", crate::text::TextWidth::MaxContent, crate::text::PlainWrap::NoWrap, crate::text::Alignment::Start, scale).map_or(0.0, |l| custom_first_line_width(&l))
+}
 
 #[derive(Clone, Copy)]
 struct EllipsisSpec {
@@ -198,8 +203,8 @@ where
     max_w: f32,
 ) -> Option<(Rc<crate::text::CustomTextLayout>, Elision)> {
     let mt = spec_middle_options(spec);
-    let primary = mt.map_or(Elision::ELLIPSIS, crate::text::MiddleTruncate::ellipsis_str);
-    let tail_graphemes = mt.and_then(|m| m.tail_graphemes);
+    let primary = mt.as_ref().map_or(Elision::ELLIPSIS, crate::text::MiddleTruncateOptions::ellipsis_str);
+    let tail_graphemes = mt.as_ref().and_then(|m| m.base.tail_graphemes);
     let bounds = cut_bounds(content, 0, content.len(), &[]);
     let n = bounds.len() - 1;
     let blank = |g: usize| is_blank_slice(&content[bounds[g]..bounds[g + 1]]);
@@ -225,78 +230,40 @@ where
                 scale,
             )
         };
-        if spec.elide() == crate::el::Elide::End || tail_graphemes == Some(0) {
+        if mt.as_ref().is_some_and(|m| m.min_graphemes > n) { return CustomElideOutcome::Unelided; }
+        let mh = |hb: usize| custom_head_width_px(text, spec, &input, content.len(), hb, scale);
+        if spec.elide() == crate::el::Elide::End || tail_graphemes.is_some_and(|g| g == 0 || g >= n) {
             end_truncated_custom(content, &bounds, &blank, ell, max_w, &mut make)
-        } else if let Some(tail_g) = tail_graphemes {
-            if tail_g >= n {
+        } else if let Some(tail_idx) = resolve_middle_tail_idx(mt.as_ref(), content, &bounds) {
+            let tail_b = bounds[tail_idx];
+            let e0 = ell.elision(0, tail_b);
+            let Some(l0) = make(e0) else { return CustomElideOutcome::Declined; };
+            if !fits(&l0) {
                 end_truncated_custom(content, &bounds, &blank, ell, max_w, &mut make)
             } else {
-                let tail_idx = n - tail_g;
-                let tail_b = bounds[tail_idx];
-                let e0 = ell.elision(0, tail_b);
-                let Some(l0) = make(e0) else {
-                    return CustomElideOutcome::Declined;
-                };
-                if !fits(&l0) {
-                    end_truncated_custom(content, &bounds, &blank, ell, max_w, &mut make)
-                } else {
-                    let cut = |mut head: usize| {
-                        while head > 0 && blank(head - 1) {
-                            head -= 1;
-                        }
-                        ell.elision(bounds[head], tail_b)
-                    };
-                    let Some((lo, best)) = search_custom_elision(
-                        0,
-                        tail_idx - 1,
-                        Some((0, l0, e0)),
-                        &cut,
-                        &mut make,
-                        &fits,
-                    ) else {
-                        return CustomElideOutcome::Declined;
-                    };
-                    match best {
-                        Some((k, l, e)) if k == lo => CustomElideOutcome::Elided(l, e),
-                        _ => {
-                            let e = cut(lo);
-                            match make(e) {
-                                Some(l) => CustomElideOutcome::Elided(l, e),
-                                None => CustomElideOutcome::Declined,
-                            }
-                        }
-                    }
+                let cut = |mut head: usize| { while head > 0 && blank(head - 1) { head -= 1; } ell.elision(bounds[head], tail_b) };
+                let Some((lo, best)) = search_custom_elision(0, tail_idx - 1, Some((0, l0, e0)), &cut, &mut make, &fits) else { return CustomElideOutcome::Declined; };
+                let CustomElideOutcome::Elided(l, e) = finish_custom(lo, best, &cut, &mut make) else { return CustomElideOutcome::Declined; };
+                match refine_middle_tail(&mut (), mt.as_ref(), content, &bounds, scale, l, e, |_, ce| make(ce), |layout| fits(layout), |_, hb| mh(hb)) {
+                    Ok(Some((l, e))) => CustomElideOutcome::Elided(l, e),
+                    Ok(None) => end_truncated_custom(content, &bounds, &blank, ell, max_w, &mut make),
+                    Err(()) => CustomElideOutcome::Declined,
                 }
             }
         } else {
             let cut = |k: usize| {
-                let (mut head, tail) = match spec.elide() {
-                    crate::el::Elide::Middle => (k - k / 2, k / 2),
-                    crate::el::Elide::Head => (0, k),
-                    crate::el::Elide::End => unreachable!(),
-                };
+                let (mut head, tail) = match spec.elide() { crate::el::Elide::Middle => (k - k / 2, k / 2), crate::el::Elide::Head => (0, k), crate::el::Elide::End => unreachable!() };
                 let mut tail = n - tail;
-                while head > 0 && blank(head - 1) {
-                    head -= 1;
-                }
-                while tail < n && blank(tail) {
-                    tail += 1;
-                }
+                while head > 0 && blank(head - 1) { head -= 1; }
+                while tail < n && blank(tail) { tail += 1; }
                 ell.elision(bounds[head], bounds[tail])
             };
-            let Some((lo, best)) = search_custom_elision(0, n, None, &cut, &mut make, &fits)
-            else {
-                return CustomElideOutcome::Declined;
-            };
-            match best {
-                Some((k, l, e)) if k == lo => CustomElideOutcome::Elided(l, e),
-                _ => {
-                    let e = cut(lo);
-                    match make(e) {
-                        Some(l) => CustomElideOutcome::Elided(l, e),
-                        None => CustomElideOutcome::Declined,
-                    }
-                }
+            let Some((lo, best)) = search_custom_elision(0, n, None, &cut, &mut make, &fits) else { return CustomElideOutcome::Declined; };
+            let CustomElideOutcome::Elided(l, e) = finish_custom(lo, best, &cut, &mut make) else { return CustomElideOutcome::Declined; };
+            if e.tail < content.len() && let Some(mt) = mt.as_ref() && mt.has_head_guard() && !head_meets_min_px(mt, bounds.binary_search(&e.head).unwrap_or(0), e.head, scale, mh) {
+                end_truncated_custom(content, &bounds, &blank, ell, max_w, &mut make)
+            } else {
+                CustomElideOutcome::Elided(l, e)
             }
         }
     })
@@ -367,7 +334,7 @@ fn custom_probe_sufficient(
         return Some((measure_prefix(content.len())?, content.len()));
     }
     let mt = spec_middle_options(spec);
-    let end_mode = spec.elide() == crate::el::Elide::End || mt.and_then(|m| m.tail_graphemes) == Some(0);
+    let end_mode = spec.elide() == crate::el::Elide::End || mt.and_then(|m| m.base.tail_graphemes) == Some(0);
     let mw = match tw {
         crate::text::TextWidth::AtMost(w) => w.max(0.0) * scale,
         crate::text::TextWidth::MinContent => 0.0,
@@ -488,7 +455,9 @@ where
 
 #[allow(clippy::too_many_arguments)]
 fn clamp_middle_tail_custom<M>(
+    text: &TextSystem,
     spec: &TextSpec,
+    input: &crate::text::TextInput<'_>,
     content: &str,
     full: &crate::text::CustomTextLayout,
     probe_end: usize,
@@ -497,15 +466,13 @@ fn clamp_middle_tail_custom<M>(
     max_w: f32,
     ellipsis: &str,
     ell: EllipsisSpec,
-    tail_g: usize,
+    tail_b: usize,
+    mt: Option<&crate::text::MiddleTruncateOptions>,
     make: &mut M,
 ) -> CustomElideOutcome
 where
     M: FnMut(Elision) -> Option<Rc<crate::text::CustomTextLayout>>,
 {
-    let Some(tail_b) = bounded::find_tail_grapheme_offset(content, tail_g, spec, &[]) else {
-        return clamp_end_custom(content, full, probe_end, lines, max_w, ell, make);
-    };
     let e0 = ell.elision(0, tail_b);
     let Some(l0) = make(e0) else {
         return CustomElideOutcome::Declined;
@@ -569,7 +536,12 @@ where
             }
         }
     }
-    finish_custom(lo, best, &cut, make)
+    let CustomElideOutcome::Elided(l, e) = finish_custom(lo, best, &cut, make) else { return CustomElideOutcome::Declined; };
+    match refine_middle_tail(&mut (), mt, content, &bounds, scale, l, e, |_, ce| make(ce), |layout| fits(layout), |_, hb| custom_head_width_px(text, spec, input, content.len(), hb, scale)) {
+        Ok(Some((l, e))) => CustomElideOutcome::Elided(l, e),
+        Ok(None) => clamp_end_custom(content, full, probe_end, lines, max_w, ell, make),
+        Err(()) => CustomElideOutcome::Declined,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -747,10 +719,11 @@ where
     let lines = spec.max_lines as usize;
     let max_w = w.max(0.0) * full.scale;
     let mt = spec_middle_options(spec);
-    let primary = mt.map_or(Elision::ELLIPSIS, crate::text::MiddleTruncate::ellipsis_str);
-    let tail_graphemes = mt.and_then(|m| m.tail_graphemes);
+    let primary = mt.as_ref().map_or(Elision::ELLIPSIS, crate::text::MiddleTruncateOptions::ellipsis_str);
+    let tail_graphemes = mt.as_ref().and_then(|m| m.base.tail_graphemes);
     let end_mode = spec.elide() == crate::el::Elide::End || tail_graphemes == Some(0);
     if lines == 0
+        || mt.as_ref().is_some_and(|m| has_fewer_graphemes(content, m.min_graphemes))
         || if end_mode {
             full.measured.lines.len() <= lines && custom_last_line_width(full, lines) <= max_w + 0.5
         } else {
@@ -759,29 +732,28 @@ where
     {
         return None;
     }
-    let tw = if spec.wrap {
-        crate::text::TextWidth::AtMost(w.max(0.0))
-    } else {
-        crate::text::TextWidth::MaxContent
-    };
+    let tw = if spec.wrap { crate::text::TextWidth::AtMost(w.max(0.0)) } else { crate::text::TextWidth::MaxContent };
     let pw = plain_wrap(spec);
     let align = line_alignment(spec);
-    let mut scratch = if spec.redacted {
-        String::new()
-    } else {
-        String::with_capacity(probe_end.min(4096) + primary.len().max(Elision::ASCII_ELLIPSIS.len()))
-    };
+    let mut scratch = if spec.redacted { String::new() } else { String::with_capacity(probe_end.min(4096) + primary.len().max(Elision::ASCII_ELLIPSIS.len())) };
     let input = spec.as_text_input_for(content, scale, false);
     try_ellipsis_fallbacks(primary, |ellipsis, ell| {
-        let mut make = |e: Elision| {
-            layout_cut_custom(text, spec, &input, &mut scratch, e, ellipsis, tw, pw, align, scale)
-        };
+        let mut make = |e: Elision| layout_cut_custom(text, spec, &input, &mut scratch, e, ellipsis, tw, pw, align, scale);
         if end_mode {
             clamp_end_custom(content, full, probe_end, lines, max_w, ell, &mut make)
-        } else if let Some(tail_g) = tail_graphemes {
-            clamp_middle_tail_custom(spec, content, full, probe_end, scale, lines, max_w, ellipsis, ell, tail_g, &mut make)
-        } else {
+        } else if spec.elide() == crate::el::Elide::Head {
             clamp_head_or_middle_custom(spec, content, scale, lines, max_w, ellipsis, ell, &mut make)
+        } else {
+            match bounded::resolve_clamp_tail(content, spec, &[], mt.as_ref()) {
+                bounded::ClampTail::EndFallback => clamp_end_custom(content, full, probe_end, lines, max_w, ell, &mut make),
+                bounded::ClampTail::At(tail_b) => clamp_middle_tail_custom(text, spec, &input, content, full, probe_end, scale, lines, max_w, ellipsis, ell, tail_b, mt.as_ref(), &mut make),
+                bounded::ClampTail::None => match clamp_head_or_middle_custom(spec, content, scale, lines, max_w, ellipsis, ell, &mut make) {
+                    CustomElideOutcome::Elided(l, e) if e.tail < content.len() && mt.as_ref().is_some_and(|m| m.has_head_guard() && !head_prefix_meets_min_px(m, content, e.head, scale, |hb| custom_head_width_px(text, spec, &input, content.len(), hb, scale))) => {
+                        clamp_end_custom(content, full, probe_end, lines, max_w, ell, &mut make)
+                    }
+                    other => other,
+                },
+            }
         }
     })
 }

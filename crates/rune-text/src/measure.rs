@@ -35,7 +35,7 @@ mod middle;
 mod stream;
 mod widths;
 pub use ink::{TextInk, ink};
-pub use middle::{MiddleFit, MiddleTruncate, fit_middle};
+pub use middle::{MiddleFit, MiddleTruncate, MiddleTruncateOptions, fit_middle, fit_middle_with};
 pub use stream::{measure_line_heights_with, stream_line_metrics_with};
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub use widths::line_starts;

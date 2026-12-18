@@ -245,6 +245,7 @@ fn same_visual_rare_semantic(a: &crate::el::VisualRare, b: &crate::el::VisualRar
         surface,
         surface_place,
         border_bottom,
+        border_linear,
         border_sides,
         border_layout,
         border_dash,
@@ -364,6 +365,7 @@ fn same_visual_rare_semantic(a: &crate::el::VisualRare, b: &crate::el::VisualRar
         }
     }) && a.surface_place == *surface_place
         && a.border_bottom == *border_bottom
+        && opt_box_eq(&a.border_linear, border_linear)
         && a.border_sides == *border_sides
         && a.border_layout == *border_layout
         && a.border_dash == *border_dash
@@ -634,6 +636,7 @@ fn same_text_cold(ta: &TextSpec, tb: &TextSpec) -> bool {
         && ra.hanging_indent == rb.hanging_indent
         && ra.line_layouts == rb.line_layouts
         && ra.middle_truncate == rb.middle_truncate
+        && opt_box_eq(&ra.middle_truncate_options, &rb.middle_truncate_options)
         && ra.strikes == rb.strikes
         && ra.double_strikes == rb.double_strikes
         && ra.double_underlines == rb.double_underlines

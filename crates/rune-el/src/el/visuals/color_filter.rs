@@ -116,4 +116,11 @@ impl El {
         self.vis.cold_mut().ignores_invert_colors = Some(ignore);
         self
     }
+
+    /// The explicit Smart Invert exemption override set by [`El::ignores_invert_colors`], or
+    /// `None` when automatic.
+    #[inline]
+    pub fn ignores_invert_colors_value(&self) -> Option<bool> {
+        self.vis.cold.get().and_then(|c| c.ignores_invert_colors)
+    }
 }

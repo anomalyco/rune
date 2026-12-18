@@ -86,7 +86,8 @@ pub use span::{
     reset_span_proof_stats, span_proof_stats,
 };
 pub use spec::{
-    ColumnPolicy, DEFAULT_MONO_TAB_COLUMNS, LineLayout, MiddleFit, MiddleTruncate, Run,
+    ColumnPolicy, DEFAULT_MONO_TAB_COLUMNS, LineLayout, MiddleFit, MiddleTruncate,
+    MiddleTruncateOptions, Run,
     TextColumns, set_pretty_wrap,
 };
 #[doc(hidden)]
