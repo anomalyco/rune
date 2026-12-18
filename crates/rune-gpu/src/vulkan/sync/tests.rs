@@ -3,9 +3,15 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use rune_alloc::SmallBuf;
+
 use crate::vulkan::vk_ffi as vk;
 
-use super::fixup::{FixupTransition, plan_batch_layout_fixups, plan_batch_layout_fixups_checked};
+use super::fixup::{
+    FixupTransition, INLINE_IMAGE_BARRIERS, INLINE_MEMORY_BARRIERS, INLINE_WORKING_STATES,
+    WorkingStates, plan_batch_layout_fixups, plan_batch_layout_fixups_checked,
+};
+use super::submit::INLINE_SUBMIT_SCRATCH;
 use super::{RetainedObject, RetainedResources, SubmitSignal, VulkanSync};
 use crate::types::{DeviceDescriptor, InstanceFlags, PowerPreference};
 use crate::vulkan::device::ImageAccessState;
@@ -716,4 +722,214 @@ fn fixup_transient_store_then_load_preserves_contents_and_rejects_uninitialized_
         plan_batch_layout_fixups_checked(&[vec![bad_undef_load]], |_, _, _| (color, c_mask)),
         Err(VulkanError::InvalidArgument(_))
     ));
+}
+
+#[test]
+fn fixup_working_states_inline_and_spill_parity() {
+    let color = state_for_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+    let sampled = state_for_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+    let xfer_dst = state_for_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+    let c_mask = vk::ImageAspectFlags::COLOR;
+    let empty = vk::ImageAspectFlags::empty();
+
+    let mut working = WorkingStates::new();
+    let mut expected = HashMap::new();
+    assert!(!working.spilled());
+
+    // Populate up to INLINE_WORKING_STATES (8) distinct subresources: must stay inline.
+    for i in 0..INLINE_WORKING_STATES {
+        let key = (i + 1, (i % 3) as u32, (i / 3) as u32);
+        let state = (if i % 2 == 0 { color } else { sampled }, c_mask);
+        let mut called = false;
+        let got = working.get_or_insert_with(key, || {
+            called = true;
+            state
+        });
+        assert!(called);
+        assert_eq!(got, state);
+        assert!(!working.spilled());
+        expected.insert(key, state);
+    }
+
+    // Re-reading and updating an existing key while full must not invoke init or spill.
+    let existing = (1, 0, 0);
+    let got_existing =
+        working.get_or_insert_with(existing, || panic!("existing inline key re-seeded"));
+    assert_eq!(got_existing, expected[&existing]);
+    working.insert(existing, (xfer_dst, empty));
+    expected.insert(existing, (xfer_dst, empty));
+    assert!(!working.spilled());
+
+    // Adding the 9th through 12th distinct subresources spills to FxHashMap while keeping parity.
+    for i in INLINE_WORKING_STATES..12 {
+        let key = (i + 1, 0, i as u32);
+        let state = (if i % 2 == 0 { xfer_dst } else { color }, c_mask);
+        let mut called = false;
+        let got = working.get_or_insert_with(key, || {
+            called = true;
+            state
+        });
+        assert!(called);
+        assert_eq!(got, state);
+        assert!(working.spilled());
+        expected.insert(key, state);
+    }
+
+    // Updates to both pre-spill and post-spill keys match the reference map.
+    working.insert((2, 1, 0), (sampled, empty));
+    expected.insert((2, 1, 0), (sampled, empty));
+    working.insert((12, 0, 11), (sampled, c_mask));
+    expected.insert((12, 0, 11), (sampled, c_mask));
+    let got_spilled =
+        working.get_or_insert_with((12, 0, 11), || panic!("existing spilled key re-seeded"));
+    assert_eq!(got_spilled, (sampled, c_mask));
+    for (&key, &state) in &expected {
+        assert_eq!(working.get(key), Some(state));
+    }
+    assert_eq!(working.get((999, 0, 0)), None);
+
+    // Direct insert on the 9th distinct key also spills cleanly and preserves prior entries.
+    let mut direct = WorkingStates::new();
+    for i in 0..=INLINE_WORKING_STATES {
+        direct.insert((i, 0, 0), (color, c_mask));
+        assert_eq!(direct.spilled(), i >= INLINE_WORKING_STATES);
+    }
+    for i in 0..=INLINE_WORKING_STATES {
+        assert_eq!(direct.get((i, 0, 0)), Some((color, c_mask)));
+    }
+}
+
+#[test]
+fn fixup_plan_small_buf_inline_and_spill_parity() {
+    let color = state_for_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+    let sampled = state_for_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+    let c_mask = vk::ImageAspectFlags::COLOR;
+
+    // 8 distinct subresources stay inline in WorkingStates and image_barriers; 12 spill both and
+    // preserve exact per-subresource transition parity across Vec, SmallBuf, and streaming inputs.
+    for (count, expect_img_spill) in [(INLINE_IMAGE_BARRIERS, false), (12usize, true)] {
+        let mut cb0: SmallBuf<FixupTransition, INLINE_IMAGE_BARRIERS> = SmallBuf::new();
+        let mut cb1 = Vec::with_capacity(count);
+        for i in 0..count {
+            let key = 1000 + i;
+            let raw = 0x1000 + i as u64;
+            cb0.push(make_transition(
+                key,
+                raw,
+                0,
+                0,
+                ImageAccessState::UNDEFINED,
+                color,
+            ));
+            cb1.push(make_transition(key, raw, 0, 0, sampled, sampled));
+        }
+        assert_eq!(cb0.spilled(), expect_img_spill);
+
+        let mut snapshots_vec = 0usize;
+        let vec_batches = [cb0.iter().copied().collect::<Vec<_>>(), cb1.clone()];
+        let plans_vec = plan_batch_layout_fixups_checked(&vec_batches, |_, _, _| {
+            snapshots_vec += 1;
+            (ImageAccessState::UNDEFINED, vk::ImageAspectFlags::empty())
+        })
+        .expect("vec batch plan");
+
+        let mut snapshots_stream = 0usize;
+        let plans_stream = plan_batch_layout_fixups_checked(
+            vec_batches.iter().map(|b| b.iter().copied()),
+            |_, _, _| {
+                snapshots_stream += 1;
+                (ImageAccessState::UNDEFINED, vk::ImageAspectFlags::empty())
+            },
+        )
+        .expect("streaming batch plan");
+
+        let mut snapshots_small = 0usize;
+        let small_batches = [cb0, cb1.into_iter().collect()];
+        let plans_small = plan_batch_layout_fixups_checked(&small_batches, |_, _, _| {
+            snapshots_small += 1;
+            (ImageAccessState::UNDEFINED, vk::ImageAspectFlags::empty())
+        })
+        .expect("smallbuf batch plan");
+
+        assert_eq!(
+            (snapshots_vec, snapshots_stream, snapshots_small),
+            (count, count, count)
+        );
+        for plans in [&plans_vec, &plans_stream, &plans_small] {
+            assert!(!plans.spilled());
+            assert_eq!(plans.len(), 2);
+            assert!(plans[0].is_empty());
+            assert!(plans[1].memory_barriers.is_empty());
+            assert_eq!(plans[1].image_barriers.len(), count);
+            assert_eq!(plans[1].image_barriers.spilled(), expect_img_spill);
+            for i in 0..count {
+                let ib = plans[1].image_barriers[i];
+                assert_eq!(ib.barrier.image, vk::Image::from_raw(0x1000 + i as u64));
+                assert_eq!(
+                    ib.barrier.old_layout,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+                );
+                assert_eq!(
+                    ib.barrier.new_layout,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                );
+                assert_eq!(ib.src_stage, color.stage);
+                assert_eq!(ib.dst_stage, sampled.stage);
+            }
+        }
+    }
+
+    // Memory-barrier SmallBuf stays inline at 2 and spills at 3 without dropping barriers.
+    for (count, expect_mem_spill) in [
+        (INLINE_MEMORY_BARRIERS, false),
+        (INLINE_MEMORY_BARRIERS + 1, true),
+    ] {
+        let cb: Vec<FixupTransition> = (0..count)
+            .map(|i| {
+                make_transition(
+                    2000 + i,
+                    0x2000 + i as u64,
+                    0,
+                    0,
+                    ImageAccessState::UNDEFINED,
+                    sampled,
+                )
+            })
+            .collect();
+        let plans = plan_batch_layout_fixups_checked(&[cb], |_, _, _| (color, c_mask))
+            .expect("memory barrier plan");
+        assert_eq!(plans[0].memory_barriers.len(), count);
+        assert_eq!(plans[0].memory_barriers.spilled(), expect_mem_spill);
+        assert!(plans[0].image_barriers.is_empty());
+        for i in 0..count {
+            assert_eq!(plans[0].memory_barriers[i].src_stage, color.stage);
+        }
+    }
+
+    // Outer plans SmallBuf stays inline at 8 CBs and spills at 9 CBs.
+    for (cb_count, expect_plans_spill) in [
+        (INLINE_SUBMIT_SCRATCH, false),
+        (INLINE_SUBMIT_SCRATCH + 1, true),
+    ] {
+        let batches: Vec<Vec<FixupTransition>> = (0..cb_count)
+            .map(|i| {
+                vec![make_transition(
+                    3000 + i,
+                    0x3000 + i as u64,
+                    0,
+                    0,
+                    ImageAccessState::UNDEFINED,
+                    sampled,
+                )]
+            })
+            .collect();
+        let plans = plan_batch_layout_fixups_checked(&batches, |_, _, _| (color, c_mask))
+            .expect("multi-cb plan");
+        assert_eq!(plans.len(), cb_count);
+        assert_eq!(plans.spilled(), expect_plans_spill);
+        for i in 0..cb_count {
+            assert_eq!(plans[i].memory_barriers.len(), 1);
+            assert!(!plans[i].memory_barriers.spilled());
+        }
+    }
 }
