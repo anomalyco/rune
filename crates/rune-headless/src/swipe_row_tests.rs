@@ -854,7 +854,7 @@ fn stale_velocity_after_pause_with_release_jitter_does_not_flick_commit() {
         assert_eq!(s.open_row(), None);
 
         // Stationary intermediate moves during the 250 ms pause followed by 1 pt jitter 1 ms before
-        // release must still produce zero velocity because `now - last_move_time` exceeded 80 ms.
+        // release must still produce zero velocity because `now - last_move_time` exceeded 120 ms.
         drop(s.step(SwipeEvent::DragStart {
             id: 1,
             bounds: b,
@@ -910,5 +910,50 @@ fn stale_velocity_after_pause_with_release_jitter_does_not_flick_commit() {
         }));
         assert!(end_move.is_empty(), "side={side:?}: {end_move:?}");
         assert_eq!(s.open_row(), None);
+    }
+}
+
+#[test]
+fn legacy_tray_snap_preserves_120ms_cutoff_while_flick_commit_uses_80ms() {
+    let cfg = SwipeConfig::default();
+    let b = SwipeRowBounds::new(390.0, 1, 1, &cfg);
+    for (side, sign) in [(SwipeSide::Leading, 1.0_f32), (SwipeSide::Trailing, -1.0_f32)] {
+        // Default SwipeState (no new options): 20 pt flick in 20 ms (1000 pt/s) followed by a
+        // 100 ms pause still snaps the tray open under the 120 ms legacy cutoff.
+        let mut legacy = SwipeState::<u32>::with_config(cfg);
+        drop(legacy.step(SwipeEvent::DragStart { id: 1, bounds: b, now: 0.0 }));
+        drop(legacy.step(SwipeEvent::DragMove {
+            id: 1,
+            logical_dx: sign * 20.0,
+            bounds: b,
+            now: 0.020,
+        }));
+        let fx = collect(legacy.step(SwipeEvent::DragEnd {
+            id: 1,
+            logical_dx: sign * 20.0,
+            bounds: b,
+            now: 0.120,
+        }));
+        assert_eq!(fx, vec![SwipeEffect::Opened { id: 1, side }], "side={side:?}");
+        assert_eq!(legacy.open_row(), Some((&1, side)));
+
+        // With flick-to-commit enabled, a 100 ms pause exceeds the 80 ms flick-commit cutoff so it
+        // does not commit, while still opening the tray under the 120 ms legacy tray cutoff.
+        let mut flick = SwipeState::<u32>::with_config(cfg).with_full_swipe_flick(500.0, 16.0);
+        drop(flick.step(SwipeEvent::DragStart { id: 1, bounds: b, now: 0.0 }));
+        drop(flick.step(SwipeEvent::DragMove {
+            id: 1,
+            logical_dx: sign * 20.0,
+            bounds: b,
+            now: 0.020,
+        }));
+        let fx_flick = collect(flick.step(SwipeEvent::DragEnd {
+            id: 1,
+            logical_dx: sign * 20.0,
+            bounds: b,
+            now: 0.120,
+        }));
+        assert_eq!(fx_flick, vec![SwipeEffect::Opened { id: 1, side }], "side={side:?}");
+        assert_eq!(flick.open_row(), Some((&1, side)));
     }
 }

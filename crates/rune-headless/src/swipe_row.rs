@@ -28,7 +28,8 @@ pub const DEFAULT_SWIPE_VELOCITY: f32 = 300.0;
 pub const DEFAULT_OVERSWIPE_LIMIT: f32 = 48.0;
 
 const MIN_VELOCITY_DT: f64 = 1e-4;
-const STALE_VELOCITY_DT: f64 = 0.08;
+const STALE_VELOCITY_DT: f64 = 0.12;
+const FLICK_COMMIT_STALE_VELOCITY_DT: f64 = 0.08;
 const VELOCITY_EMA_ALPHA: f32 = 0.65;
 const FULL_SWIPE_TRAY_CLEARANCE: f32 = 24.0;
 const MAX_FULL_SWIPE_FRACTION: f32 = 0.90;
@@ -494,13 +495,24 @@ impl<Id: Clone + PartialEq> SwipeState<Id> {
                 };
                 if cur != &id { return Effects::none(); }
                 let (dx, t) = (finite_delta(logical_dx), finite_time(now));
-                let paused_before_release = (t - self.last_move_time) > STALE_VELOCITY_DT;
+                let pause_before_release = t - self.last_move_time;
+                let paused_before_release = pause_before_release > STALE_VELOCITY_DT;
+                let paused_for_flick_commit =
+                    pause_before_release > FLICK_COMMIT_STALE_VELOCITY_DT;
                 let next_v = self.record_velocity(dx, t, velocity);
+                let since_move = t - self.last_move_time;
                 let fresh_v = if !paused_before_release
                     && self.has_velocity
-                    && (t - self.last_move_time) <= STALE_VELOCITY_DT
+                    && since_move <= STALE_VELOCITY_DT
                 {
                     next_v
+                } else {
+                    0.0
+                };
+                let flick_commit_v = if !paused_for_flick_commit
+                    && since_move <= FLICK_COMMIT_STALE_VELOCITY_DT
+                {
+                    fresh_v
                 } else {
                     0.0
                 };
@@ -514,7 +526,7 @@ impl<Id: Clone + PartialEq> SwipeState<Id> {
                     fx.push(SwipeEffect::Committed { id, side });
                     return fx;
                 }
-                if let Some(side) = self.flick_commit_side(offset, start_offset, fresh_v, bounds) {
+                if let Some(side) = self.flick_commit_side(offset, start_offset, flick_commit_v, bounds) {
                     self.phase = SwipePhase::Closed;
                     fx.push(SwipeEffect::FullSwipeArmed { id: id.clone(), side });
                     fx.push(SwipeEffect::Committed { id, side });
