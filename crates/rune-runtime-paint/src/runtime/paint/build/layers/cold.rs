@@ -483,10 +483,12 @@ impl PaintBuildLayersColdCoreExt for RuntimeCore {
         fade_origin: [f32; 4],
     ) -> (bool, bool) {
         let n = &self.tree.nodes[i];
-        // Keep horizontal soft fades on ancestors of stuck columns inside their own `below_sticky`
-        // horizontal viewport so `fade_beside_sticky` can inset the band clip/fade and exempt them.
-        let defers_to_sticky_x = self.defers_soft_fade_to_sticky_x(i, fade);
-        let soft_fade_isolate = !defers_to_sticky_x
+        // Keep soft fades on ancestors of stuck elements inside their own `below_sticky`
+        // viewport so sticky fade exemption and `fade_beside_sticky` / `fade_below_header` run
+        // instead of wrapping the stuck element in an isolated `marker.fade` layer.
+        let defers_to_sticky =
+            self.defers_soft_fade_to_sticky_x(i, fade) || self.defers_soft_fade_to_sticky_y(i, fade);
+        let soft_fade_isolate = !defers_to_sticky
             && in_fade([r[0], r[1], r[0] + w, r[1] + h], clip, fade, fade_origin)
             && {
                 let paints = self.live_own_paints(i, pmod_group)

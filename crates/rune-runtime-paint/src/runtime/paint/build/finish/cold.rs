@@ -96,25 +96,41 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
                 {
                     self.scroll.sticky_frame.mark_ancestor(pr);
                 }
-                if has_sticky
-                    && !n.hidden()
-                    && n.above.is_none()
-                    && let Some((edge, _)) = self.scroll.sticky_x_of(&self.tree.nodes, idx)
-                {
-                    let is_x_vp = |a: usize| {
-                        let pn = &self.tree.nodes[a];
-                        pn.scroll.is_some() && pn.scroll_axes.x()
-                    };
-                    if std::iter::successors(n.parent(), |&a| self.tree.nodes[a].parent()).any(is_x_vp) {
-                        let side = usize::from(edge == crate::el::StickyEdge::Right);
-                        let mut cur = n.parent();
-                        while let Some(pr) = cur {
-                            if is_x_vp(pr)
-                                || self.scroll.sticky_frame.mark_sticky_x_ancestor(pr, side, n_nodes)
-                            {
-                                break;
+                if has_sticky && !n.hidden() && n.above.is_none() {
+                    if let Some((edge, _)) = self.scroll.sticky_x_of(&self.tree.nodes, idx) {
+                        let is_x_vp = |a: usize| {
+                            let pn = &self.tree.nodes[a];
+                            pn.scroll.is_some() && pn.scroll_axes.x()
+                        };
+                        if std::iter::successors(n.parent(), |&a| self.tree.nodes[a].parent()).any(is_x_vp) {
+                            let side = usize::from(edge == crate::el::StickyEdge::Right);
+                            let mut cur = n.parent();
+                            while let Some(pr) = cur {
+                                if is_x_vp(pr)
+                                    || self.scroll.sticky_frame.mark_sticky_x_ancestor(pr, side, n_nodes)
+                                {
+                                    break;
+                                }
+                                cur = self.tree.nodes[pr].parent();
                             }
-                            cur = self.tree.nodes[pr].parent();
+                        }
+                    }
+                    if let Some((edge, _, _)) = self.scroll.sticky_y_of(&self.tree.nodes, idx) {
+                        let is_y_vp = |a: usize| {
+                            let pn = &self.tree.nodes[a];
+                            pn.scroll.is_some() && pn.scroll_axes.y()
+                        };
+                        if std::iter::successors(n.parent(), |&a| self.tree.nodes[a].parent()).any(is_y_vp) {
+                            let side = usize::from(edge == crate::el::StickyEdge::Bottom);
+                            let mut cur = n.parent();
+                            while let Some(pr) = cur {
+                                if is_y_vp(pr)
+                                    || self.scroll.sticky_frame.mark_sticky_y_ancestor(pr, side, n_nodes)
+                                {
+                                    break;
+                                }
+                                cur = self.tree.nodes[pr].parent();
+                            }
                         }
                     }
                 }
@@ -124,13 +140,31 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
                     if let Some(hold) = &keep.hold
                         && let Some(idx) = self.tree.index_of_path(&hold.path)
                     {
-                        let mut cur = self.tree.nodes[idx].parent();
+                        let hn = &self.tree.nodes[idx];
+                        let mut cur = hn.parent();
                         while let Some(pr) = cur {
                             if self.scroll.sticky_frame.is_ancestor(pr) {
                                 break;
                             }
                             self.scroll.sticky_frame.mark_ancestor(pr);
                             cur = self.tree.nodes[pr].parent();
+                        }
+                        if !hn.hidden() && hn.above.is_none() {
+                            let is_y_vp = |a: usize| {
+                                let pn = &self.tree.nodes[a];
+                                pn.scroll.is_some() && pn.scroll_axes.y()
+                            };
+                            if std::iter::successors(hn.parent(), |&a| self.tree.nodes[a].parent()).any(is_y_vp) {
+                                let mut cur = hn.parent();
+                                while let Some(pr) = cur {
+                                    if is_y_vp(pr)
+                                        || self.scroll.sticky_frame.mark_sticky_y_ancestor(pr, 0, n_nodes)
+                                    {
+                                        break;
+                                    }
+                                    cur = self.tree.nodes[pr].parent();
+                                }
+                            }
                         }
                     }
                 }
@@ -605,11 +639,15 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
     fn finish_sticky_fade_cold(&mut self, i: usize, s: f32) {
         let n = &self.tree.nodes[i];
         if n.scroll.is_some()
-            && n.scroll_axes.x()
             && n.scroll_edges.fade_style.below_sticky
             && n.scroll_edges.fade > 0.0
         {
-            self.scroll.sticky_frame.mark_below_sticky_x();
+            if n.scroll_axes.x() {
+                self.scroll.sticky_frame.mark_below_sticky_x();
+            }
+            if n.scroll_axes.y() {
+                self.scroll.sticky_frame.mark_below_sticky_y();
+            }
         }
         self.fade_below_header(i, s);
         self.fade_beside_sticky(i, s);
