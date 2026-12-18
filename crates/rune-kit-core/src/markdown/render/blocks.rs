@@ -50,9 +50,7 @@ impl Renderer<'_> {
             return self.windowed_top_level_blocks(blocks, pre, chunks, maps, starts, keys, copy_src);
         }
         if top_level
-            && self.streaming
             && keys.is_empty()
-            && blocks.len() > super::LEAF_SIZE
             && let (Some(pre), Some(chunks)) = (pre, chunks)
             && pre.len() == blocks.len()
         {

@@ -706,3 +706,107 @@ fn nested_and_quoted_streaming_lists_stay_flat_while_outer_list_chunks() {
         "quoted list must remain flat"
     );
 }
+
+fn assert_scrolled_fence_survives(paragraphs: usize, append: bool) {
+    struct Doc {
+        text: String,
+        live: bool,
+    }
+    let line = "x".repeat(500);
+    let mut rt = Runtime::new(
+        Doc { text: format!("~~~txt\n{line}\n~~~{}", "\n\np".repeat(paragraphs)), live: true },
+        |s: &Doc, _| {
+            let style = MarkdownStyle::neutral(true).code_scroll_bar(crate::ScrollBarStyle::neutral(true).always_visible());
+            let md = Markdown::new(s.text.as_str())
+                .streaming(s.live)
+                .stable_block_paths(true)
+                .streaming_motion(false)
+                .selectable(true)
+                .scroll_wide(true)
+                .wrap_code(false)
+                .render(&style)
+                .key("reply");
+            col().w(260.0).child(md)
+        },
+        (260.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let body = |rt: &Runtime<Doc>| {
+        rt.elements().into_iter().find(|e| !e.exiting && e.text.as_deref() == Some(line.as_str())).unwrap()
+    };
+    let initial = body(&rt);
+    let view = find_by_key(&rt, "scroll");
+    assert_eq!(view.scroll_axes, [true, false]);
+    rt.update(|_, tx| tx.scroll_to_x(&view.path, 151.0));
+    rt.frame(1.0 / 120.0);
+    let x = rt.scroll_offset_f64("scroll").expect("panned code").0;
+    assert!(x > 140.0, "fixture never scrolled: {x}");
+    let before = body(&rt);
+    assert!((initial.rect[0] - before.rect[0] - x as f32).abs() < 0.01);
+    rt.update(|doc, _| {
+        if append { doc.text.push_str("\n\nq"); } else { doc.live = false; }
+    });
+    for _ in 0..4 {
+        rt.frame(1.0 / 120.0);
+        let at = rt.scroll_offset_f64("scroll").expect("code viewport").0;
+        assert!((at - x).abs() < 0.01, "lost horizontal position: {x} -> {at}");
+        assert_eq!(find_by_key(&rt, "scroll").path, view.path);
+        let after = body(&rt);
+        assert_eq!(after.path, before.path);
+        assert!((after.rect[0] - before.rect[0]).abs() < 0.01);
+    }
+}
+
+#[test]
+fn appending_block_33_keeps_the_scrolled_code_fence() {
+    assert_scrolled_fence_survives(31, true);
+}
+
+#[test]
+fn settling_a_chunked_reply_keeps_the_scrolled_code_fence() {
+    assert_scrolled_fence_survives(32, false);
+}
+
+#[test]
+fn streaming_selection_keeps_its_source_through_block_33_and_completion() {
+    let mut rt = Runtime::new(
+        (numbered_paragraphs(31), true),
+        |(src, live): &(String, bool), _| {
+            col().w(600.0).child(
+                Markdown::new(src.as_str())
+                    .streaming(*live)
+                    .stable_block_paths(true)
+                    .streaming_motion(false)
+                    .selectable(true)
+                    .copy_source(true)
+                    .build(&Kit::neutral(true))
+                    .key("md"),
+            )
+        },
+        (600.0, 2200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let a = find_by_key(&rt, "b1").rect;
+    let b = find_by_key(&rt, "b2").rect;
+    rt.pointer_down(a[0] + 1.0, a[1] + a[3] * 0.5);
+    rt.pointer_move(b[0] + b[2] - 1.0, b[1] + b[3] * 0.5);
+    rt.pointer_up(b[0] + b[2] - 1.0, b[1] + b[3] * 0.5);
+    rt.frame(1.0 / 120.0);
+    for step in 0..=2 {
+        if step == 1 {
+            rt.update(|(s, _), _| s.push_str("\n\nMore"));
+        } else if step == 2 {
+            rt.update(|(_, live), _| *live = false);
+        }
+        rt.frame(1.0 / 120.0);
+        // A fresh clipboard must be populated by the still-active selection.
+        let clipboard = rune::clipboard::memory();
+        rt.use_clipboard(&clipboard);
+        rt.key(KeyEvent { key: Key::Command('c'), mods: Mods { cmd: true, ..Mods::default() } });
+        rt.frame(1.0 / 120.0);
+        let expected = "P0001: Check **Markdown** text and keep the original content.\n\nP0002: Check **Markdown** text and keep the original content.";
+        assert_eq!(clipboard.text().as_ref().map(|s| s.as_str()), Some(expected), "copy step {step}");
+    }
+}

@@ -42,6 +42,7 @@ impl Markdown {
             reveal_caret: None,
             streaming: false,
             streaming_motion: true,
+            stable_block_paths: false,
             windowed: false,
             on_link: None,
             on_link_secondary: None,
@@ -197,6 +198,11 @@ impl Markdown {
         /// [`Self::windowed`]`(true)` when streaming long documents inside a vertical scroll viewport
         /// so only visible blocks plus overscan stay mounted.
         [set] streaming(on: bool) => streaming;
+        /// Keep top-level block paths stable as the document grows and settles. Enable for the
+        /// entire lifetime of a streamed document containing interactive blocks. Uses the same
+        /// two grouping levels from the first block through the last. Caller-supplied block keys
+        /// and windowed documents keep their own paths.
+        [set] stable_block_paths(on: bool) => stable_block_paths;
         /// Windows large GFM tables (`> 32` body rows) and long top-level block sequences (`> 32`
         /// blocks) inside an enclosing vertical scroll viewport via [`El::virtual_rows_erased`] so
         /// only visible blocks/rows plus overscan are built and laid out (`false` by default).
@@ -393,6 +399,7 @@ impl Markdown {
             reveal_caret: _,
             streaming,
             streaming_motion,
+            stable_block_paths,
             windowed,
             on_link,
             on_link_secondary,
@@ -452,6 +459,7 @@ impl Markdown {
             reveal_caret: None,
             streaming: *streaming,
             streaming_motion: *streaming_motion,
+            stable_block_paths: *stable_block_paths,
             windowed: *windowed,
             on_link: on_link.clone(),
             on_link_secondary: on_link_secondary.clone(),

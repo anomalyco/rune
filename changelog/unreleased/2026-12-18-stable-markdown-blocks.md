@@ -1,0 +1,1 @@
+- `rune-kit`: use `Markdown::stable_block_paths(true)` throughout a streamed reply to keep scrolled code blocks in place when the reply reaches 33 blocks or finishes.
