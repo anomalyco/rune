@@ -572,13 +572,13 @@ fn tab_slot_and_item_explicit_width_defaults_and_clamps_invalid_values() {
 
 #[test]
 fn explicit_tab_width_applies_bounds_and_mode_scoping() {
-    let rect_of = |rt: &Runtime<()>, key: &str| -> [f32; 4] {
+    fn rect_of<S: 'static>(rt: &Runtime<S>, key: &str) -> [f32; 4] {
         rt.elements()
             .into_iter()
             .find(|e| e.key.as_deref() == Some(key))
             .unwrap_or_else(|| panic!("missing {key}"))
             .rect
-    };
+    }
 
     // 1. Horizontal TabOverflow::Scroll: explicit width overrides title measurement, clamps to
     //    [tab_min_width, tab_max_width], ignores pinned tabs, and treats non-finite/negative as 0.
@@ -634,10 +634,10 @@ fn explicit_tab_width_applies_bounds_and_mode_scoping() {
     // 2. ShrinkThenScroll: ignored in equal-width mode, proportionally shrunk with intrinsic_widths.
     for (intrinsic, viewport, exp_a, exp_b) in [(false, 400.0, 200.0, 200.0), (true, 170.0, 100.0, 70.0)] {
         let mut rt = Runtime::new(
-            (),
-            move |_, _| {
+            (intrinsic, viewport),
+            |&(intrinsic, viewport), _| {
                 let k = Kit::neutral(true);
-                let strip = TabStrip::<()>::new("sts", TabOrientation::Horizontal)
+                let strip = TabStrip::<(bool, f32)>::new("sts", TabOrientation::Horizontal)
                     .overflow(TabOverflow::ShrinkThenScroll {
                         min_width: 40.0,
                         max_width: 240.0,
