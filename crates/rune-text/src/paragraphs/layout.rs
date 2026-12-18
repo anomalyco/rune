@@ -714,12 +714,12 @@ impl TextSystem {
                     (qs, qe, q.flow(), q.key, q.is_run().then_some(keying::FoundRun { height: q.height, widths: q.widths, lines: q.lines, fixed_wrap: q.is_fixed_wrap() }), ok)
                 };
                 if defer_ok {
-                    if let Some(b) = shaped_batch.as_mut() && b.end_idx - b.start_idx < RUN_LINES && b.b < content.len() && next_line_start(bytes, b.b) == qs {
+                    if let Some(b) = shaped_batch.as_mut() && b.flow == flow && b.end_idx - b.start_idx < RUN_LINES && b.b < content.len() && next_line_start(bytes, b.b) == qs {
                         (b.end_idx, b.b) = (idx + 1, qe);
                         continue;
                     }
                     if let Some(b) = shaped_batch.take() { process_record(self, &mut ascii, &mut source, defer_rebreak::RecordOp::DeferShaped(b)); }
-                    shaped_batch = Some(defer_rebreak::ShapedBatch { start_idx: idx, end_idx: idx + 1, a: qs, b: qe });
+                    shaped_batch = Some(defer_rebreak::ShapedBatch { start_idx: idx, end_idx: idx + 1, a: qs, b: qe, flow });
                     continue;
                 }
                 if let Some(b) = shaped_batch.take() { process_record(self, &mut ascii, &mut source, defer_rebreak::RecordOp::DeferShaped(b)); }

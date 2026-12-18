@@ -14,11 +14,15 @@ const INTER: &[u8] = include_bytes!("../../../rune/assets/Inter-Regular.ttf");
 const INTER_SEMI: &[u8] = include_bytes!("../../../rune/assets/Inter-SemiBold.ttf");
 const PLEX: &[u8] = include_bytes!("../../../rune/assets/IBMPlexMono-Regular.ttf");
 
-fn local_text_system() -> TextSystem {
+pub(super) fn local_text_system() -> TextSystem {
     TextSystem::new_local(&[INTER, INTER_SEMI, PLEX], ("Inter", "IBM Plex Mono"))
 }
 
-fn editor_input<'a>(content: &'a str, spans: &'a [Span], style: TextStyle) -> TextInput<'a> {
+pub(super) fn editor_input<'a>(
+    content: &'a str,
+    spans: &'a [Span],
+    style: TextStyle,
+) -> TextInput<'a> {
     TextInput {
         by_paragraph: true,
         dir: TextDir::Plaintext(Some(Flow::Ltr)),
@@ -26,14 +30,14 @@ fn editor_input<'a>(content: &'a str, spans: &'a [Span], style: TextStyle) -> Te
     }
 }
 
-fn expect_pl(tl: TextLayout, label: &str) -> Rc<ParagraphLayout> {
+pub(super) fn expect_pl(tl: TextLayout, label: &str) -> Rc<ParagraphLayout> {
     match tl {
         TextLayout::Paragraphs(pl) => pl,
         _ => panic!("{label}: expected ParagraphLayout"),
     }
 }
 
-fn build_doc(
+pub(super) fn build_doc(
     count: usize,
     sep: &str,
     make_line: impl Fn(usize) -> String,
@@ -51,14 +55,19 @@ fn build_doc(
     (doc, ranges)
 }
 
-fn settle_in_place(ts: &mut TextSystem, pl: &mut Rc<ParagraphLayout>, label: &str) {
+pub(super) fn settle_in_place(ts: &mut TextSystem, pl: &mut Rc<ParagraphLayout>, label: &str) {
     if pl.waiting() {
-        let _ = ts.fill_paragraphs_in_place(pl, Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY);
+        let filled =
+            ts.fill_paragraphs_in_place(pl, Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY);
+        assert!(
+            filled.is_some(),
+            "{label}: fill_paragraphs_in_place must process waiting rows"
+        );
         assert!(!pl.waiting(), "{label}: drain must settle all waiting rows");
     }
 }
 
-fn glyph_bits(l: &BrokenParagraph) -> Vec<u32> {
+pub(super) fn glyph_bits(l: &BrokenParagraph) -> Vec<u32> {
     let mut out = Vec::new();
     for line in l.lines() {
         for item in line.items() {
@@ -73,7 +82,7 @@ fn glyph_bits(l: &BrokenParagraph) -> Vec<u32> {
     out
 }
 
-fn assert_bb_eq(a: BoundingBox, b: BoundingBox, exact_y: bool, x_tol: f32, label: &str) {
+pub(super) fn assert_bb_eq(a: BoundingBox, b: BoundingBox, exact_y: bool, x_tol: f32, label: &str) {
     if x_tol == 0.0 {
         assert_eq!(a.x0.to_bits(), b.x0.to_bits(), "{label}: x0 {a:?} vs {b:?}");
         assert_eq!(a.x1.to_bits(), b.x1.to_bits(), "{label}: x1 {a:?} vs {b:?}");
@@ -439,8 +448,30 @@ fn contextual_arrow_rows_defer_at_certified_width_and_fail_closed_at_ambiguous_w
     assert!(pl_1600.waiting() && !pl_1600.piece_at(mid).shaped);
     assert!(pl_1600.paragraphs.len() < 128);
 
-    // Narrowing those waiting single-line runs to certified wrapped 360 px must stay deferred (0 shapes).
+    // Narrowing from settled pl0 to 360 px fails closed when `->` sits on the widest line so
+    // `width` and `full_width` stay exact (rebreaking existing shaped paragraphs, 0 cold shapes).
     let pl_360 = expect_pl(
+        ts.layout_text(
+            &spec,
+            true,
+            scale,
+            Some(360.0),
+            Alignment::Start,
+            Some(&TextLayout::Paragraphs(Rc::clone(&pl0))),
+        ),
+        "narrow-360-settled",
+    );
+    assert_eq!(
+        ts.shaped, shaped0,
+        "non-exact width rebreak must not cold-shape"
+    );
+    assert!(pl_360.piece_at(mid).shaped);
+    assert_eq!(pl_360.width.to_bits(), cold_360.width.to_bits());
+    assert_eq!(pl_360.full_width.to_bits(), cold_360.full_width.to_bits());
+    assert_eq!(pl_360.height.to_bits(), cold_360.height.to_bits());
+    assert_eq!(pl_360.total_visual_lines(), cold_360.total_visual_lines());
+    // Narrowing from waiting single-line runs also fails closed to exact width/full_width parity.
+    let pl_360_w = expect_pl(
         ts.layout_text_owned(
             &spec,
             true,
@@ -449,16 +480,13 @@ fn contextual_arrow_rows_defer_at_certified_width_and_fail_closed_at_ambiguous_w
             Alignment::Start,
             Some(TextLayout::Paragraphs(pl_1600)),
         ),
-        "narrow-360",
+        "narrow-360-waiting",
     );
-    assert_eq!(
-        ts.shaped, shaped0,
-        "certified !can_shape waiting rebreak must not cold-shape"
-    );
-    assert!(pl_360.waiting() && !pl_360.piece_at(mid).shaped);
-    assert!(pl_360.paragraphs.len() < 128);
-    assert_eq!(pl_360.height.to_bits(), cold_360.height.to_bits());
-    assert_eq!(pl_360.total_visual_lines(), cold_360.total_visual_lines());
+    assert!(pl_360_w.piece_at(mid).shaped);
+    assert_eq!(pl_360_w.width.to_bits(), cold_360.width.to_bits());
+    assert_eq!(pl_360_w.full_width.to_bits(), cold_360.full_width.to_bits());
+    assert_eq!(pl_360_w.height.to_bits(), cold_360.height.to_bits());
+    assert_eq!(pl_360_w.total_visual_lines(), cold_360.total_visual_lines());
 
     // 2. Ambiguous widths (331 px, 400 px) fail closed and reuse existing shaped layouts (0 cold shapes).
     for amb_w in [331.0_f32, 400.0] {
@@ -497,7 +525,7 @@ fn contextual_arrow_rows_defer_at_certified_width_and_fail_closed_at_ambiguous_w
         );
     }
 
-    // 3. Unique contextual rows at certified 435 px defer directly and keep exact geometry.
+    // 3. Unique contextual rows with non-exact widest line fail closed with exact width parity.
     let (u_doc, u_ranges) = build_doc(N, "\n", |i| {
         format!("x {i:04} -> y words words more plain words -> z")
     });
@@ -509,7 +537,6 @@ fn contextual_arrow_rows_defer_at_certified_width_and_fail_closed_at_ambiguous_w
     );
     settle_in_place(&mut ts_u, &mut u0, "u-settle");
     let u_shaped0 = ts_u.shaped;
-    let _ = layout::take_shaped_rebreaks();
     let u1 = expect_pl(
         ts_u.layout_text_owned(
             &u_spec,
@@ -522,34 +549,50 @@ fn contextual_arrow_rows_defer_at_certified_width_and_fail_closed_at_ambiguous_w
         "u-435",
     );
     assert_eq!(ts_u.shaped, u_shaped0);
-    assert!(
-        layout::take_shaped_rebreaks() < 256,
-        "unique certified rows must defer most rebreaks"
+    let mut cold_u = expect_pl(
+        cold_ts.layout_text(&u_spec, true, scale, Some(435.0), Alignment::Start, None),
+        "cold-u",
     );
-    assert!(u1.waiting());
-    let mut u_drained = Rc::clone(&u1);
-    settle_in_place(&mut ts_u, &mut u_drained, "u-drain");
-    assert_eq!(u1.height.to_bits(), u_drained.height.to_bits());
-    assert_eq!(u1.total_visual_lines(), u_drained.total_visual_lines());
-    let (ms_u, me_u) = u_ranges
-        .iter()
-        .copied()
-        .find(|&(s, _)| !u1.piece_at(s).shaped)
-        .expect("at least one deferred unique contextual row");
-    let (wf, df) = (TextFlow::Paragraphs(&u1), TextFlow::Paragraphs(&u_drained));
-    for at in [ms_u, ms_u + 8, me_u - 2, me_u] {
-        assert_bb_eq(
-            wf.caret(at, Affinity::Downstream, 2.0),
-            df.caret(at, Affinity::Downstream, 2.0),
+    settle_in_place(&mut cold_ts, &mut cold_u, "cold-u");
+    assert_eq!(u1.width.to_bits(), cold_u.width.to_bits());
+    assert_eq!(u1.full_width.to_bits(), cold_u.full_width.to_bits());
+    assert_eq!(u1.height.to_bits(), cold_u.height.to_bits());
+    assert_eq!(u1.total_visual_lines(), cold_u.total_visual_lines());
+    assert!(u1.piece_at(u_ranges[1_200].0).shaped);
+
+    // 4. Contextual row whose clean wrapped line strictly dominates `->` defers with exact width.
+    let dom = "a->b mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm";
+    let (d_doc, d_ranges) = build_doc(N, "\n", |_| dom.to_owned());
+    let d_spec = editor_input(&d_doc, &[], style);
+    let mut ts_d = local_text_system();
+    let mut d0 = expect_pl(
+        ts_d.layout_text_owned(&d_spec, true, 1.0, Some(1_600.0), Alignment::Start, None),
+        "d-init",
+    );
+    settle_in_place(&mut ts_d, &mut d0, "d-settle");
+    let d_shaped0 = ts_d.shaped;
+    let d1 = expect_pl(
+        ts_d.layout_text_owned(
+            &d_spec,
             true,
-            1e-4,
-            "u-caret",
-        );
-    }
-    assert_eq!(
-        wf.range_boxes(0, u_doc.len(), false).len(),
-        u_drained.total_visual_lines()
+            1.0,
+            Some(300.0),
+            Alignment::Start,
+            Some(TextLayout::Paragraphs(d0)),
+        ),
+        "d-300",
     );
+    assert_eq!(ts_d.shaped, d_shaped0);
+    assert!(d1.waiting() && !d1.piece_at(d_ranges[1_200].0).shaped);
+    let mut cold_d = expect_pl(
+        cold_ts.layout_text(&d_spec, true, 1.0, Some(300.0), Alignment::Start, None),
+        "cold-d",
+    );
+    settle_in_place(&mut cold_ts, &mut cold_d, "cold-d");
+    assert_eq!(d1.width.to_bits(), cold_d.width.to_bits());
+    assert_eq!(d1.full_width.to_bits(), cold_d.full_width.to_bits());
+    assert_eq!(d1.height.to_bits(), cold_d.height.to_bits());
+    assert_eq!(d1.total_visual_lines(), cold_d.total_visual_lines());
 }
 
 #[test]

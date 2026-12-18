@@ -3,9 +3,9 @@
 
 #![forbid(unsafe_code)]
 
-use Rc;
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::rc::Rc;
 
 use crate::{Flow, LineWidgetRun, Span, TextInput, TextSystem};
 
@@ -115,6 +115,7 @@ pub(super) struct ShapedBatch {
     pub(super) end_idx: usize,
     pub(super) a: usize,
     pub(super) b: usize,
+    pub(super) flow: Flow,
 }
 
 /// Either a single retained/new record or a batched contiguous slice of shaped rows to re-defer.
