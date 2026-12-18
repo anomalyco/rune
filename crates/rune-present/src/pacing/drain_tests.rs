@@ -634,8 +634,10 @@ fn non_drainable_lag_after_healthy_baseline_backs_off_exponentially() {
     }
     assert_eq!(observed_cooldowns, vec![4, 8, 16, 32, 60]);
 
-    // A single healthy frame resets backoff immediately.
-    submit_and_present(&mut drain, &mut seq, STEADY_JITTER);
+    // Sustained healthy frames clear `failed_plateau` and reset backoff.
+    for _ in 0..PLATEAU_CLEAR_CONFIRM_FRAMES {
+        submit_and_present(&mut drain, &mut seq, STEADY_JITTER);
+    }
     assert_eq!(drain.phase(), DrainPhase::default());
 }
 
@@ -870,10 +872,12 @@ fn on_time_completion_disarms_pending_skip_and_clears_plateau() {
     for _ in 0..2 { step_drain(&mut drain, t0, &mut seq, fast, Some(spike), None); }
     assert!(matches!(drain.phase(), DrainPhase::PendingSkip { next_cooldown: 8, .. }));
 
-    // An on-time steady completion before the next tick disarms `PendingSkip` cleanly.
+    // One on-time frame disarms `PendingSkip`; sustained frames clear `failed_plateau`.
     step_drain(&mut drain, t0, &mut seq, fast, Some(STEADY_JITTER), None);
-    assert_eq!((drain.failed_plateau(), drain.phase()), (None, DrainPhase::default()));
+    assert_eq!((drain.failed_plateau(), drain.phase()), (Some(plateau), DrainPhase::monitoring(8, 8)));
     assert_eq!(drain_tick(&mut drain, t0, seq), TickDecision::Draw);
+    for _ in 1..PLATEAU_CLEAR_CONFIRM_FRAMES { step_drain(&mut drain, t0, &mut seq, fast, Some(STEADY_JITTER), None); }
+    assert_eq!((drain.failed_plateau(), drain.phase()), (None, DrainPhase::default()));
 }
 
 #[test]
@@ -935,8 +939,8 @@ fn poisoned_min_seen_lag_failed_plateau_backoff_and_excess_lag_recovery() {
         step_drain(&mut drain, t0, &mut seq, fast, Some(plateau), None);
     }
 
-    // An on-time frame clears `failed_plateau` and resets backoff.
-    step_drain(&mut drain, t0, &mut seq, fast, Some(STEADY_JITTER), None);
+    // Sustained on-time frames clear `failed_plateau` and reset backoff.
+    for _ in 0..PLATEAU_CLEAR_CONFIRM_FRAMES { step_drain(&mut drain, t0, &mut seq, fast, Some(STEADY_JITTER), None); }
     assert_eq!((drain.failed_plateau(), drain.phase()), (None, DrainPhase::default()));
 }
 

@@ -328,3 +328,481 @@ fn deferred_ignores_stale_above_plateau_completions_before_first_interactive_tic
         }
     );
 }
+
+fn push_120_with(
+    drain: &mut PresentDrain,
+    t0: Instant,
+    seq: &mut u64,
+    cpu: Duration,
+    lag: Option<Duration>,
+    interval: Option<Duration>,
+) {
+    let target = t0 + PERIOD_120 * (*seq as u32);
+    drain.record_submitted_with_interval(*seq, target, cpu, PERIOD_120, interval);
+    drain.record_presented(*seq, lag.map(|l| target + l), PERIOD_120);
+    *seq += 1;
+}
+
+fn push_120(drain: &mut PresentDrain, t0: Instant, seq: &mut u64, lag: Duration) {
+    push_120_with(drain, t0, seq, Duration::from_millis(1), Some(lag), None);
+}
+
+fn tick_120(drain: &mut PresentDrain, t0: Instant, seq: u64, interactive: bool) -> TickDecision {
+    let last = t0 + PERIOD_120 * (seq as u32 - 1);
+    drain.on_tick_opportunity_with_input(
+        Some(last),
+        last + PERIOD_120,
+        PERIOD_120,
+        false,
+        false,
+        interactive,
+    )
+}
+
+fn setup_120_floor(drain: &mut PresentDrain, t0: Instant, seq: &mut u64) {
+    push_120(drain, t0, seq, PERIOD_120);
+    push_120(drain, t0, seq, PERIOD_120);
+    assert_eq!(tick_120(drain, t0, *seq, true), TickDecision::Skip);
+    push_120(drain, t0, seq, PERIOD_120);
+    assert_eq!(drain.floor(), PERIOD_120);
+    assert_eq!(drain.min_seen_lag(), Some(PERIOD_120));
+}
+
+fn setup_120_probe_hold_after_deferred(t0: Instant) -> (PresentDrain, u64, Duration) {
+    let plateau = PERIOD_120 * 2;
+    let mut drain = PresentDrain::new();
+    let mut seq = 1u64;
+    setup_120_floor(&mut drain, t0, &mut seq);
+    push_120(&mut drain, t0, &mut seq, plateau);
+    push_120(&mut drain, t0, &mut seq, plateau);
+    assert_eq!(tick_120(&mut drain, t0, seq, true), TickDecision::Skip);
+    push_120(&mut drain, t0, &mut seq, plateau);
+    while !matches!(drain.phase(), DrainPhase::PendingSkip { .. }) {
+        push_120(&mut drain, t0, &mut seq, plateau);
+    }
+    assert_eq!(tick_120(&mut drain, t0, seq, false), TickDecision::Draw);
+    assert!(matches!(drain.phase(), DrainPhase::Deferred { .. }));
+    assert_eq!(tick_120(&mut drain, t0, seq, true), TickDecision::Draw);
+    push_120(&mut drain, t0, &mut seq, plateau);
+    push_120(&mut drain, t0, &mut seq, plateau);
+    assert_eq!(tick_120(&mut drain, t0, seq, true), TickDecision::Skip);
+    push_120(&mut drain, t0, &mut seq, PERIOD_120);
+    assert_eq!(drain.failed_plateau(), Some(plateau));
+    assert_eq!(drain.diagnostics().drain_probes_improved, 0);
+    (drain, seq, plateau)
+}
+
+#[test]
+fn ephemeral_skip_probe_rebound_counts_unchanged_and_preserves_backoff_and_plateau() {
+    let t0 = rune_core::time::now();
+    let plateau = PERIOD_120 * 2;
+    let mut drain = PresentDrain::new();
+    let mut seq = 1u64;
+    setup_120_floor(&mut drain, t0, &mut seq);
+
+    // Each interactive skip drops lag to 8.33 ms for 15 frames (< PROBE_HOLD_FRAMES) and then
+    // rebounds to 16.67 ms without a CPU overrun. The first rebound performs a tentative backed-off
+    // retry without confirming `failed_plateau`; from the second consecutive rebound onward
+    // (`PLATEAU_REBOUND_CONFIRM`), `failed_plateau` is confirmed and backoff climbs 4..480.
+    let mut observed = Vec::new();
+    for step in 0..8u64 {
+        while !matches!(drain.phase(), DrainPhase::PendingSkip { .. }) {
+            push_120(&mut drain, t0, &mut seq, plateau);
+        }
+        assert_eq!(tick_120(&mut drain, t0, seq, true), TickDecision::Skip);
+        for _ in 0..15 {
+            push_120(&mut drain, t0, &mut seq, PERIOD_120);
+        }
+        assert_eq!(drain.diagnostics().drain_probes_improved, 0);
+        push_120(&mut drain, t0, &mut seq, plateau);
+        push_120(&mut drain, t0, &mut seq, plateau);
+        let expected_plateau = (step + 1 >= u64::from(PLATEAU_REBOUND_CONFIRM)).then_some(plateau);
+        assert_eq!(drain.failed_plateau(), expected_plateau);
+        assert_eq!(drain.diagnostics().drain_probes_improved, 0);
+        assert_eq!(drain.diagnostics().drain_probes_unchanged, step + 2);
+        let DrainPhase::Monitoring { cooldown_left, .. } = drain.phase() else {
+            panic!("expected Monitoring with backoff, got {:?}", drain.phase());
+        };
+        observed.push(cooldown_left);
+    }
+    assert_eq!(observed, vec![4, 8, 16, 32, 60, 120, 240, 480]);
+
+    // Unsteered stream (#9665): first rebound stays tentative and retries once after
+    // `INITIAL_COOLDOWN`; second consecutive rebound confirms `failed_plateau` and defers all
+    // subsequent probes.
+    let mut unsteered = PresentDrain::new();
+    let mut useq = 1u64;
+    setup_120_floor(&mut unsteered, t0, &mut useq);
+    for expected_cd in [INITIAL_COOLDOWN, INITIAL_COOLDOWN * 2] {
+        while !matches!(unsteered.phase(), DrainPhase::PendingSkip { .. }) {
+            push_120(&mut unsteered, t0, &mut useq, plateau);
+        }
+        assert_eq!(
+            tick_120(&mut unsteered, t0, useq, false),
+            TickDecision::Skip
+        );
+        for _ in 0..15 {
+            push_120(&mut unsteered, t0, &mut useq, PERIOD_120);
+        }
+        push_120(&mut unsteered, t0, &mut useq, plateau);
+        push_120(&mut unsteered, t0, &mut useq, plateau);
+        assert_eq!(
+            unsteered.phase(),
+            DrainPhase::Monitoring {
+                consecutive_late: 0,
+                cooldown_left: expected_cd,
+                next_cooldown: expected_cd * 2,
+            }
+        );
+    }
+    assert_eq!(unsteered.failed_plateau(), Some(plateau));
+    while !matches!(unsteered.phase(), DrainPhase::PendingSkip { .. }) {
+        push_120(&mut unsteered, t0, &mut useq, plateau);
+    }
+    assert_eq!(
+        tick_120(&mut unsteered, t0, useq, false),
+        TickDecision::Draw
+    );
+    assert!(matches!(unsteered.phase(), DrainPhase::Deferred { .. }));
+    for _ in 0..200 {
+        assert_eq!(
+            tick_120(&mut unsteered, t0, useq, false),
+            TickDecision::Draw
+        );
+        push_120(&mut unsteered, t0, &mut useq, plateau);
+    }
+
+    // Re-probing after waking from `Deferred` retains `failed_plateau` and `MAX_COOLDOWN` when a
+    // 17-frame dip to 8.33 ms rebounds to 16.67 ms.
+    let (mut resumed, mut rseq, _) = setup_120_probe_hold_after_deferred(t0);
+    for _ in 1..17 {
+        push_120(&mut resumed, t0, &mut rseq, PERIOD_120);
+    }
+    assert_eq!(resumed.failed_plateau(), Some(plateau));
+    assert_eq!(resumed.diagnostics().drain_probes_improved, 0);
+    push_120(&mut resumed, t0, &mut rseq, plateau);
+    push_120(&mut resumed, t0, &mut rseq, plateau);
+    assert_eq!(resumed.failed_plateau(), Some(plateau));
+    assert_eq!(resumed.diagnostics().drain_probes_improved, 0);
+    assert_eq!(resumed.diagnostics().drain_probes_unchanged, 3);
+    assert_eq!(
+        resumed.phase(),
+        DrainPhase::Monitoring {
+            consecutive_late: 0,
+            cooldown_left: MAX_COOLDOWN,
+            next_cooldown: MAX_COOLDOWN,
+        }
+    );
+}
+
+#[test]
+fn isolated_transient_stalls_at_ticks_30_and_50_recover_at_60_and_120_hz() {
+    // Two isolated GPU stalls 20 ticks apart (inside `PROBE_HOLD_FRAMES`) must not leave an
+    // unattended animation permanently 1 refresh behind: the first rebound performs a tentative
+    // backed-off retry, drains back to depth 0, and clears backoff once steady frames hold.
+    for (hz, period) in [(60, PERIOD_60), (120, PERIOD_120)] {
+        for lead in [1u64, 2] {
+            for latency in [1u32, 2] {
+                for extra in [1u64, u64::from(latency)] {
+                    let mut sim = SimFifo::new(period, lead, latency);
+                    for k in 0..300u64 {
+                        let stall = if k == 30 || k == 50 { extra } else { 0 };
+                        let _ = sim.step_tick(k, Duration::ZERO, Duration::from_millis(1), stall);
+                    }
+                    sim.flush(300);
+                    assert_eq!(
+                        sim.current_queue_depth(299),
+                        0,
+                        "hz={hz} lead={lead} lat={latency} extra={extra} skips={:?}",
+                        sim.skip_ticks
+                    );
+                    assert_eq!(
+                        sim.core.drain().failed_plateau(),
+                        None,
+                        "hz={hz} lead={lead} lat={latency} extra={extra}"
+                    );
+                    assert_eq!(sim.core.drain().phase(), DrainPhase::default());
+                    assert!(
+                        sim.lags[sim.lags.len() - 100..]
+                            .iter()
+                            .all(|&(_, lag)| lag == STEADY_JITTER),
+                        "hz={hz} lead={lead} lat={latency} extra={extra}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn repeating_fifteen_on_time_two_late_one_on_time_two_late_does_not_defeat_backoff() {
+    let t0 = rune_core::time::now();
+    let plateau = PERIOD_120 * 2;
+
+    for interactive in [false, true] {
+        let mut drain = PresentDrain::new();
+        let mut seq = 1u64;
+        setup_120_floor(&mut drain, t0, &mut seq);
+        let mut skips = 0u64;
+        let cycles = if interactive { 400 } else { 200 };
+
+        for _ in 0..cycles {
+            if tick_120(&mut drain, t0, seq, interactive) == TickDecision::Skip {
+                skips += 1;
+                for _ in 0..15 {
+                    push_120(&mut drain, t0, &mut seq, PERIOD_120);
+                }
+                push_120(&mut drain, t0, &mut seq, plateau);
+                push_120(&mut drain, t0, &mut seq, plateau);
+            } else {
+                push_120(&mut drain, t0, &mut seq, PERIOD_120);
+                push_120(&mut drain, t0, &mut seq, plateau);
+                push_120(&mut drain, t0, &mut seq, plateau);
+            }
+        }
+
+        assert_eq!(drain.failed_plateau(), Some(plateau));
+        assert_eq!(drain.diagnostics().drain_probes_improved, 0);
+        if interactive {
+            assert!(
+                skips <= 10,
+                "interactive repeating flicker must back off (got {skips} skips)"
+            );
+            assert!(matches!(
+                drain.phase(),
+                DrainPhase::Monitoring {
+                    next_cooldown: MAX_COOLDOWN,
+                    ..
+                }
+            ));
+        } else {
+            assert_eq!(skips, u64::from(PLATEAU_REBOUND_CONFIRM));
+            assert!(matches!(drain.phase(), DrainPhase::Deferred { .. }));
+        }
+    }
+
+    // Literal flat repeating `(15 on-time, 2 late, 1 on-time, 2 late)` cadence without gating on
+    // `Skip` likewise retains `failed_plateau` and defers once unsteered.
+    let mut flat = PresentDrain::new();
+    let mut fseq = 1u64;
+    setup_120_floor(&mut flat, t0, &mut fseq);
+    let mut flat_skips = 0u64;
+    for _ in 0..60 {
+        for _ in 0..15 {
+            if tick_120(&mut flat, t0, fseq, false) == TickDecision::Skip {
+                flat_skips += 1;
+            }
+            push_120(&mut flat, t0, &mut fseq, PERIOD_120);
+        }
+        for _ in 0..2 {
+            if tick_120(&mut flat, t0, fseq, false) == TickDecision::Skip {
+                flat_skips += 1;
+            }
+            push_120(&mut flat, t0, &mut fseq, plateau);
+        }
+        if tick_120(&mut flat, t0, fseq, false) == TickDecision::Skip {
+            flat_skips += 1;
+        }
+        push_120(&mut flat, t0, &mut fseq, PERIOD_120);
+        for _ in 0..2 {
+            if tick_120(&mut flat, t0, fseq, false) == TickDecision::Skip {
+                flat_skips += 1;
+            }
+            push_120(&mut flat, t0, &mut fseq, plateau);
+        }
+    }
+    assert_eq!(flat_skips, u64::from(PLATEAU_REBOUND_CONFIRM));
+    assert_eq!(flat.failed_plateau(), Some(plateau));
+    assert!(matches!(flat.phase(), DrainPhase::Deferred { .. }));
+}
+
+#[test]
+fn skip_probe_hold_confirms_improvement_only_after_consecutive_on_time_frames() {
+    let t0 = rune_core::time::now();
+    let (mut drain, mut seq, plateau) = setup_120_probe_hold_after_deferred(t0);
+    let unchanged_before = drain.diagnostics().drain_probes_unchanged;
+
+    // 1 post-skip frame already ran; 28 more reach `PROBE_HOLD_FRAMES - 1` without clearing yet.
+    for _ in 0..PROBE_HOLD_FRAMES - 2 {
+        push_120(&mut drain, t0, &mut seq, PERIOD_120);
+    }
+    // Transitional ramp ticks are ignored and do not satisfy the hold window.
+    push_120_with(
+        &mut drain,
+        t0,
+        &mut seq,
+        Duration::from_millis(1),
+        Some(PERIOD_120),
+        Some(PERIOD_60),
+    );
+    assert_eq!(drain.diagnostics().drain_probes_improved, 0);
+    assert_eq!(drain.failed_plateau(), Some(plateau));
+
+    // A single-frame late blip resets the consecutive hold streak without recording a rebound.
+    push_120(&mut drain, t0, &mut seq, plateau);
+    assert_eq!(drain.diagnostics().drain_probes_unchanged, unchanged_before);
+    assert_eq!(drain.failed_plateau(), Some(plateau));
+
+    for _ in 0..PROBE_HOLD_FRAMES - 1 {
+        push_120(&mut drain, t0, &mut seq, PERIOD_120);
+    }
+    assert_eq!(drain.diagnostics().drain_probes_improved, 0);
+    assert_eq!(drain.failed_plateau(), Some(plateau));
+
+    // Completing `PROBE_HOLD_FRAMES` consecutive on-time frames confirms improvement and resets.
+    push_120(&mut drain, t0, &mut seq, PERIOD_120);
+    assert_eq!(drain.diagnostics().drain_probes_improved, 1);
+    assert_eq!(drain.diagnostics().drain_probes_unchanged, unchanged_before);
+    assert_eq!(drain.failed_plateau(), None);
+    assert_eq!(drain.phase(), DrainPhase::default());
+}
+
+#[test]
+fn skip_probe_hold_cancels_as_inconclusive_on_overrun_discard_and_gap() {
+    let t0 = rune_core::time::now();
+
+    // CPU overrun during hold marks probe inconclusive and preserves `failed_plateau`.
+    let (mut overrun, mut oseq, plateau) = setup_120_probe_hold_after_deferred(t0);
+    push_120_with(
+        &mut overrun,
+        t0,
+        &mut oseq,
+        PERIOD_120,
+        Some(PERIOD_120),
+        None,
+    );
+    assert_eq!(overrun.diagnostics().drain_probes_inconclusive, 1);
+    assert_eq!(overrun.diagnostics().drain_probes_improved, 0);
+    assert_eq!(overrun.failed_plateau(), Some(plateau));
+
+    // Metal discard during hold marks probe inconclusive and preserves `failed_plateau`.
+    let (mut discard, mut dseq, _) = setup_120_probe_hold_after_deferred(t0);
+    push_120_with(
+        &mut discard,
+        t0,
+        &mut dseq,
+        Duration::from_millis(1),
+        None,
+        None,
+    );
+    assert_eq!(discard.diagnostics().drain_probes_inconclusive, 1);
+    assert_eq!(discard.failed_plateau(), Some(plateau));
+
+    // Natural gap during hold marks probe inconclusive; a delayed pre-gap on-time completion does
+    // not advance the clear streak, and clearing requires `PLATEAU_CLEAR_CONFIRM_FRAMES` fresh
+    // consecutive post-gap on-time frames.
+    let (mut gapped, mut gseq, _) = setup_120_probe_hold_after_deferred(t0);
+    let delayed = gseq;
+    let delayed_target = t0 + PERIOD_120 * (delayed as u32);
+    gapped.record_submitted(
+        delayed,
+        delayed_target,
+        Duration::from_millis(1),
+        PERIOD_120,
+    );
+    gseq += 1;
+    gapped.on_gap();
+    assert_eq!(gapped.diagnostics().drain_probes_inconclusive, 1);
+    assert_eq!(gapped.failed_plateau(), Some(plateau));
+
+    gapped.record_presented(delayed, Some(delayed_target + PERIOD_120), PERIOD_120);
+    for _ in 0..PLATEAU_CLEAR_CONFIRM_FRAMES - 1 {
+        push_120(&mut gapped, t0, &mut gseq, PERIOD_120);
+    }
+    assert_eq!(gapped.failed_plateau(), Some(plateau));
+
+    push_120(&mut gapped, t0, &mut gseq, PERIOD_120);
+    assert_eq!(gapped.failed_plateau(), None);
+    assert_eq!(gapped.phase(), DrainPhase::default());
+}
+
+#[test]
+fn skip_probe_hold_spike_partial_rebound_and_unconfirmed_floor_behave_cleanly() {
+    let t0 = rune_core::time::now();
+    let (plateau, spike) = (PERIOD_120 * 2, PERIOD_120 * 3);
+    let mut drain = PresentDrain::new();
+    let mut seq = 1u64;
+    setup_120_floor(&mut drain, t0, &mut seq);
+
+    // First rebound (16.7 -> 8.3 -> 16.7 ms) is tentative; second consecutive rebound into a higher
+    // spike (16.7 -> 8.3 -> 25.0 ms) clamps `failed_plateau` to `lag_before` (16.7 ms) while
+    // letting subsequent 25.0 ms frames bypass cooldown and drain back to 16.7 ms.
+    push_120(&mut drain, t0, &mut seq, plateau);
+    push_120(&mut drain, t0, &mut seq, plateau);
+    assert_eq!(tick_120(&mut drain, t0, seq, true), TickDecision::Skip);
+    for _ in 0..3 {
+        push_120(&mut drain, t0, &mut seq, PERIOD_120);
+    }
+    push_120(&mut drain, t0, &mut seq, plateau);
+    push_120(&mut drain, t0, &mut seq, plateau);
+    assert_eq!(drain.failed_plateau(), None);
+
+    while !matches!(drain.phase(), DrainPhase::PendingSkip { .. }) {
+        push_120(&mut drain, t0, &mut seq, plateau);
+    }
+    assert_eq!(tick_120(&mut drain, t0, seq, true), TickDecision::Skip);
+    for _ in 0..3 {
+        push_120(&mut drain, t0, &mut seq, PERIOD_120);
+    }
+    push_120(&mut drain, t0, &mut seq, spike);
+    push_120(&mut drain, t0, &mut seq, spike);
+    assert_eq!(drain.failed_plateau(), Some(plateau));
+    assert_eq!(drain.diagnostics().drain_probes_unchanged, 3);
+    assert_eq!(
+        drain.phase(),
+        DrainPhase::Monitoring {
+            consecutive_late: 0,
+            cooldown_left: INITIAL_COOLDOWN * 2,
+            next_cooldown: INITIAL_COOLDOWN * 4,
+        }
+    );
+    push_120(&mut drain, t0, &mut seq, spike);
+    push_120(&mut drain, t0, &mut seq, spike);
+    assert_eq!(tick_120(&mut drain, t0, seq, true), TickDecision::Skip);
+    push_120(&mut drain, t0, &mut seq, plateau);
+    assert_eq!(drain.diagnostics().drain_probes_improved, 1);
+
+    // Partial rebound after overshoot (25.0 -> 8.3 -> 16.7 ms) counts as improved and settles on
+    // the known plateau without arming a plateau-level skip.
+    push_120(&mut drain, t0, &mut seq, spike);
+    push_120(&mut drain, t0, &mut seq, spike);
+    assert_eq!(tick_120(&mut drain, t0, seq, true), TickDecision::Skip);
+    for _ in 0..3 {
+        push_120(&mut drain, t0, &mut seq, PERIOD_120);
+    }
+    push_120(&mut drain, t0, &mut seq, plateau);
+    push_120(&mut drain, t0, &mut seq, plateau);
+    assert_eq!(drain.diagnostics().drain_probes_improved, 2);
+    assert_eq!(drain.failed_plateau(), Some(plateau));
+    assert_eq!(
+        drain.phase(),
+        DrainPhase::Monitoring {
+            consecutive_late: 0,
+            cooldown_left: INITIAL_COOLDOWN * 4,
+            next_cooldown: INITIAL_COOLDOWN * 4,
+        }
+    );
+
+    // Without a confirmed lower baseline at 60 Hz, one brief 2-frame dip and rebound retries
+    // tentatively; the second consecutive rebound latches `floor` at 16.7 ms.
+    let mut fresh = PresentDrain::new();
+    let mut fseq = 1u64;
+    for attempt in 0..2 {
+        while !matches!(fresh.phase(), DrainPhase::PendingSkip { .. }) {
+            push_60(&mut fresh, t0, &mut fseq, PERIOD_60);
+        }
+        assert_eq!(tick_60(&mut fresh, t0, fseq, true), TickDecision::Skip);
+        push_60(&mut fresh, t0, &mut fseq, STEADY_JITTER);
+        push_60(&mut fresh, t0, &mut fseq, STEADY_JITTER);
+        push_60(&mut fresh, t0, &mut fseq, PERIOD_60);
+        push_60(&mut fresh, t0, &mut fseq, PERIOD_60);
+        if attempt == 0 {
+            assert_eq!(fresh.floor(), Duration::ZERO);
+            assert_eq!(fresh.diagnostics().drain_floor_latches, 0);
+        }
+    }
+    assert_eq!(fresh.floor(), PERIOD_60);
+    assert_eq!(fresh.diagnostics().drain_floor_latches, 1);
+    assert_eq!(fresh.failed_plateau(), None);
+    assert_eq!(fresh.phase(), DrainPhase::default());
+}
