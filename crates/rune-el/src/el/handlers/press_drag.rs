@@ -84,6 +84,21 @@ impl El {
         self.handlers.on_press = Some(handler);
         self.focusable(false)
     }
+
+    /// Like [`El::on_background_press`], but preserves any previously installed press handler on
+    /// this element instead of overwriting it.
+    ///
+    /// When no press handler is installed yet, moves a [`TxHandler`]'s `Rc` straight into the slot
+    /// with zero extra allocation (or allocates a single `Rc` for a typed closure). When a handler
+    /// is already installed, runs the previously installed handler first and `handler` second,
+    /// reborrowing state across both layers and meeting [`Tx::live_only`] / [`Tx::local_only`]
+    /// flags. Unlike [`El::chain_on_press`], this never promotes the element's role to `"button"`;
+    /// unlike [`El::on_background_press`], it leaves the element's existing focusability intact
+    /// (avoiding clearing `.focusable(true)` or allocating cold focus state when unset).
+    pub fn chain_on_background_press<M>(mut self, handler: impl IntoPressHandler<M>) -> Self {
+        let _ = into_press::chain_press_into(&mut self.handlers.on_press, handler);
+        self
+    }
     /// Runs on the second of two presses on this element, as a double-click does: the second
     /// press lands within the system double-click interval of the first and within 4 pt of it,
     /// and releases inside. `on_press` still runs for each press, the first one right away, so a

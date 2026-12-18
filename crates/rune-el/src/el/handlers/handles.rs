@@ -3,7 +3,7 @@
 //! Component libraries can accept concrete handle types (`TxHandler`, `BoolHandler`, `KeyHandler`,
 //! `DragHandler`, `LayoutHandler`, `StepHandler`, `ValueHandler`, `EditLens`, `SecretEditLens`,
 //! `PointerHandler`, `PointerLockHandler`, `PhysicalInputHandler`, `WheelHandler`,
-//! `MagnifyHandler`, `A11yActionHandler`, `BackGestureHandler`) instead of monomorphizing
+//! `MagnifyHandler`, `A11yActionHandler`, `MagicTapHandler`, `BackGestureHandler`) instead of monomorphizing
 //! widget builders over an application state type `S` or double-wrapping closures in a second
 //! `Rc`. Each handle stores the exact `Rc<dyn Fn(...)>` representation that `El` already keeps
 //! internally, so installing a handle moves or clones that single `Rc` directly into the element's
@@ -13,8 +13,8 @@ use std::rc::Rc;
 
 use crate::edit::{SecretInput, TextEdit};
 use crate::el::{
-    A11yActionFn, BackGestureFn, Drag, DragFn, EditFn, InputKeyFn, LayoutTxFn, PointerEvent,
-    PointerFn, PointerMotionFn, PressFn, SetValueFn, StepFn, Tx, WindowFocusFn,
+    A11yActionFn, BackGestureFn, Drag, DragFn, EditFn, InputKeyFn, LayoutTxFn, MagicTapFn,
+    PointerEvent, PointerFn, PointerMotionFn, PressFn, SetValueFn, StepFn, Tx, WindowFocusFn,
 };
 use crate::input::canvas_input::{MagnifyFn, WheelFn};
 use crate::input::physical_input::Handler as PhysicalInputFn;
@@ -115,10 +115,12 @@ pub(crate) use {
 /// Opaque, cheaply cloneable single-`Rc` handler with signature `(&mut S, &mut Tx)`.
 ///
 /// Fits every `El` slot backed by that signature (`on_press`, `set_on_press`, `chain_on_press`,
-/// `on_background_press`, `on_double_press`, `on_middle_press`, `on_hover_handler`,
+/// `on_background_press`, `chain_on_background_press`, `on_double_press`, `on_middle_press`,
+/// `chain_on_middle_press`, `on_hover_handler`,
 /// `chain_on_hover_handler`,
 /// `on_drag_start_handler`, `on_escape_handler`, `on_mount_handler`, `on_unmount_handler`,
-/// `on_growth_settled_handler`, `on_focus_lost_handler`, `on_submit_handler`,
+/// `on_growth_settled_handler`, `on_focus_lost_handler`, `chain_on_focus_lost_handler`,
+/// `on_submit_handler`,
 /// `chain_on_submit_handler`, `on_input_change_handler`, `chain_on_input_change_handler`,
 /// `on_input_selection_handler`, `chain_on_input_selection_handler`, `chain_on_escape_handler`,
 /// `modal_handler`, and `a11y_action_handler`).
@@ -386,7 +388,8 @@ define_erased_handler! {
     ///
     /// Fits `on_key_handler`, `chain_on_key_handler`, `on_key_preview_handler`,
     /// `chain_on_key_preview_handler`, `on_key_up_handler`, `on_input_key_handler`,
-    /// `on_menu_bar_key_handler`, `key_layer_handler`, and `key_layer_up_handler`.
+    /// `on_menu_bar_key_handler`, `chain_on_menu_bar_key_handler`, `key_layer_handler`, and
+    /// `key_layer_up_handler`.
     "a" KeyHandler(InputKeyFn): fn(event: &KeyEvent, tx: &mut Tx) -> bool;
 
     /// Opaque, cheaply cloneable single-`Rc` handler with signature `(&mut S, &mut Drag, &mut Tx)`.
@@ -434,6 +437,12 @@ define_erased_handler! {
     ///
     /// Fits `on_a11y_action_handler`.
     "an" A11yActionHandler(A11yActionFn): fn(key: &str, action: crate::a11y::Action, tx: &mut Tx) -> bool;
+
+    /// Opaque, cheaply cloneable single-`Rc` handler with signature `(&mut S, &mut Tx) -> bool`.
+    ///
+    /// Fits `on_magic_tap_handler` and `chain_on_magic_tap_handler`. Return `true` to consume the
+    /// Magic Tap gesture or `false` to decline and let it bubble.
+    "a" MagicTapHandler(MagicTapFn): fn(tx: &mut Tx) -> bool;
 
     /// Opaque, cheaply cloneable single-`Rc` handler with signature
     /// `(&mut S, BackGestureEvent, &mut Tx) -> bool`.

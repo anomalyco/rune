@@ -27,8 +27,8 @@ pub use drag_drop::{
 };
 pub use handles::{
     A11yActionHandler, BackGestureHandler, BoolHandler, DragHandler, EditLens, KeyHandler,
-    LayoutHandler, MagnifyHandler, PhysicalInputHandler, PointerHandler, PointerLockHandler,
-    SecretEditLens, StepHandler, TxHandler, ValueHandler, WheelHandler,
+    LayoutHandler, MagicTapHandler, MagnifyHandler, PhysicalInputHandler, PointerHandler,
+    PointerLockHandler, SecretEditLens, StepHandler, TxHandler, ValueHandler, WheelHandler,
 };
 pub use into_press::IntoPressHandler;
 #[doc(hidden)] pub use keymap::ActionFn;
