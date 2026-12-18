@@ -666,3 +666,87 @@ fn ghost_muted_skin_with_transparent_hover_matches_between_forced_and_live_hover
     );
     assert_eq!(find_sub(&els, "gm-live-added", "icon").text_color, Some(k.c.icon_base));
 }
+
+#[test]
+fn button_skin_icon_hover_and_pressed_preserve_resting_ink_and_legacy_defaults() {
+    const RED_HOVER: Color = rgb(0.74, 0.05, 0.11);
+    const RED_PRESS: Color = rgb(0.91, 0.07, 0.14);
+    const PRESSED_INK: Color = rgb(1.0, 0.92, 0.60);
+
+    let k = skin_test_kit();
+    let both_el = IconButton::new(k.glyph.close)
+        .variant(IconButtonVariant::GhostMuted)
+        .label("Close")
+        .skin_with(|s| s.fill(Color::TRANSPARENT).hover(RED_HOVER).pressed(RED_PRESS).icon_hover(Color::WHITE).icon_pressed(PRESSED_INK))
+        .build(&k);
+    assert_eq!(both_el.vis.cold.get().and_then(|c| c.press_color), Some(PRESSED_INK));
+
+    let hover_only_el = IconButton::new(k.glyph.close)
+        .variant(IconButtonVariant::GhostMuted)
+        .label("Close")
+        .skin_with(|s| s.hover(RED_HOVER).icon_hover(Color::WHITE))
+        .build(&k);
+    assert_eq!(hover_only_el.vis.cold.get().and_then(|c| c.press_color), Some(Color::WHITE));
+
+    let press_only_el = IconButton::new(k.glyph.close)
+        .variant(IconButtonVariant::GhostMuted)
+        .label("Close")
+        .skin_with(|s| s.icon_pressed(PRESSED_INK))
+        .build(&k);
+    assert_eq!(press_only_el.vis.cold.get().and_then(|c| c.press_color), Some(PRESSED_INK));
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let k = skin_test_kit();
+        let make_ib = |state| {
+            IconButton::new(k.glyph.close)
+                .variant(IconButtonVariant::GhostMuted)
+                .label("Close")
+                .state(state)
+                .skin_with(|s| s.hover(RED_HOVER).pressed(RED_PRESS).icon_hover(Color::WHITE).icon_pressed(PRESSED_INK))
+                .build(&k)
+        };
+        let fixed_skin = ButtonSkin::for_variant(&k, ButtonVariant::Neutral)
+            .icon(CUSTOM_ICON)
+            .icon_hover(Color::WHITE);
+        let btn_rest = Button::new("Save").icon(k.glyph.check).skin(fixed_skin.clone()).build(&k);
+        let btn_hover = Button::new("Save").icon(k.glyph.check).state(State::Hover).skin(fixed_skin.clone()).build(&k);
+        let btn_press = Button::new("Save").icon(k.glyph.check).state(State::Pressed).skin(fixed_skin.icon_pressed(PRESSED_INK)).build(&k);
+        col().gap(4.0)
+            .child(make_ib(State::Rest).key("ib-live"))
+            .child(make_ib(State::Hover).key("ib-hover"))
+            .child(make_ib(State::Pressed).key("ib-press"))
+            .child(IconButton::new(k.glyph.close).variant(IconButtonVariant::GhostMuted).label("Close").state(State::Pressed).skin_with(|s| s.icon_hover(Color::WHITE)).build(&k).key("ib-press-fallback"))
+            .child(IconButton::new(k.glyph.close).variant(IconButtonVariant::GhostMuted).label("Close").state(State::Hover).skin_with(|s| s.icon_pressed(PRESSED_INK)).build(&k).key("ib-hover-default"))
+            .child(btn_rest.key("btn-live"))
+            .child(btn_hover.key("btn-hover"))
+            .child(btn_press.key("btn-press"))
+    }
+
+    let mut rt = Runtime::new((), view, (240.0, 320.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    let els = rt.elements();
+    assert_eq!(find_sub(&els, "ib-live", "icon").text_color, Some(k.c.icon_muted));
+    assert_eq!(find_sub(&els, "ib-hover", "icon").text_color, Some(Color::WHITE));
+    assert_eq!(find_sub(&els, "ib-press", "icon").text_color, Some(PRESSED_INK));
+    assert_eq!(find_sub(&els, "ib-press-fallback", "icon").text_color, Some(Color::WHITE));
+    assert_eq!(find_sub(&els, "ib-hover-default", "icon").text_color, Some(k.c.icon_base));
+    assert_eq!(find_sub(&els, "btn-live", "icon").text_color, Some(CUSTOM_ICON));
+    assert_eq!(find_sub(&els, "btn-hover", "icon").text_color, Some(Color::WHITE));
+    assert_eq!(find_sub(&els, "btn-press", "icon").text_color, Some(PRESSED_INK));
+
+    let (x, y) = rt.find("ib-live").unwrap();
+    rt.pointer_move(x, y);
+    rt.frame(0.016);
+    rt.settle_all();
+    rt.frame(0.032);
+    assert_eq!(find_sub(&rt.elements(), "ib-live", "icon").text_color, Some(Color::WHITE));
+
+    let (bx, by) = rt.find("btn-live").unwrap();
+    rt.pointer_move(bx, by);
+    rt.frame(0.048);
+    rt.settle_all();
+    rt.frame(0.064);
+    assert_eq!(find_sub(&rt.elements(), "btn-live", "icon").text_color, Some(Color::WHITE));
+}

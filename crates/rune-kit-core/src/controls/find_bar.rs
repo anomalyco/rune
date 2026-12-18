@@ -12,7 +12,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use rune::{
-    BoolHandler, ClipboardContent, Direction, EditLens, El, InputBudget, InputMode, InputPasteHandler, Key, KeyEvent,
+    Autofill, BoolHandler, ClipboardContent, Direction, EditLens, El, InputBudget, InputMode, InputPasteHandler, Key, KeyEvent,
     KeyHandler, Mods, StateAccess, TextEdit, Tx, TxHandler, el, row, text,
 };
 
@@ -215,6 +215,9 @@ struct Labels {
     previous: Option<String>,
     next: Option<String>,
     close: Option<String>,
+    previous_help: Option<String>,
+    next_help: Option<String>,
+    close_help: Option<String>,
     previous_shortcut: Option<String>,
     next_shortcut: Option<String>,
     close_shortcut: Option<String>,
@@ -314,6 +317,7 @@ pub struct FindBar {
     close_variant: IconButtonVariant,
     close_skin: Option<CloseSkin>,
     autofocus: bool,
+    autofill: Autofill,
     max_len: Option<usize>,
     input_budget: Option<InputBudget>,
     dir: Option<Direction>,
@@ -340,6 +344,7 @@ impl FindBar {
             close_variant: IconButtonVariant::GhostMuted,
             close_skin: None,
             autofocus: false,
+            autofill: Autofill::Off,
             max_len: None,
             input_budget: None,
             dir: None,
@@ -423,6 +428,12 @@ impl FindBar {
         [some_into] next_label(label: impl Into<String>) => labels.next;
         /// Accessible name for the Close button (defaults to `rune::Label::Close`).
         [some_into] close_label(label: impl Into<String>) => labels.close;
+        /// Hover tooltip override for the Previous button (defaults to its resolved label; `""` omits without a shortcut).
+        [some_into] previous_help(help: impl Into<String>) => labels.previous_help;
+        /// Hover tooltip override for the Next button (defaults to its resolved label; `""` omits without a shortcut).
+        [some_into] next_help(help: impl Into<String>) => labels.next_help;
+        /// Hover tooltip override for the Close button (defaults to its resolved label; `""` omits without a shortcut).
+        [some_into] close_help(help: impl Into<String>) => labels.close_help;
         /// Shortcut hint appended to the Previous button's hover tooltip (e.g. `"shift+enter"`).
         [some_into] previous_shortcut(shortcut: impl Into<String>) => labels.previous_shortcut;
         /// Shortcut hint appended to the Next button's hover tooltip (e.g. `"enter"`).
@@ -481,6 +492,8 @@ impl FindBar {
         [some_into] divider_key(key: impl Into<String>) => keys.divider;
         /// Marks the inner query input with [`TextInput::autofocus`].
         [flag] autofocus => autofocus;
+        /// Browser/OS autofill hint for the query input ([`TextInput::autofill`], defaults to [`Autofill::Off`]).
+        [set] autofill(hint: Autofill) => autofill;
         /// Caps the query length in Unicode scalar values ([`TextInput::max_len`]).
         [some] max_len(n: usize) => max_len;
         /// Sets an explicit length budget on the query input ([`TextInput::input_budget`]).
@@ -572,6 +585,7 @@ impl FindBar {
 
         let mut field = TextInput::new(&self.edit)
             .input_mode(InputMode::Search)
+            .autofill(self.autofill)
             .width(None)
             .height(input_height)
             .placeholder(placeholder)
@@ -605,24 +619,24 @@ impl FindBar {
             field = field.trailing(trailing);
         }
 
-        let btn = |glyph, label: Option<String>, fallback, shortcut: Option<String>, off| {
+        let btn = |glyph, label: Option<String>, help: Option<String>, fallback, shortcut: Option<String>, off| {
+            let resolved = resolve(label, fallback);
             let b = IconButton::new(glyph)
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(self.control_size)
-                .label(resolve(label, fallback))
                 .disabled(off);
+            // Default to passing `resolved` via `.help` so hover tooltips appear and
+            // `ActionCommon::finish` promotes it to `label` without repeating it as a description.
+            let b = match help {
+                Some(h) if !h.is_empty() && h != resolved => b.label(resolved).help(h),
+                Some(h) if h.is_empty() => b.label(resolved),
+                _ => b.help(resolved),
+            };
             apply_opt(b, shortcut, IconButton::shortcut)
         };
-        let mut prev = btn(
-            k.glyph.chevron_up,
-            labels.previous,
-            rune::Label::PreviousMatch,
-            labels.previous_shortcut,
-            step_disabled,
-        );
-        let mut next =
-            btn(k.glyph.chevron_down, labels.next, rune::Label::NextMatch, labels.next_shortcut, step_disabled);
-        let mut close = btn(k.glyph.close, labels.close, rune::Label::Close, labels.close_shortcut, disabled)
+        let mut prev = btn(k.glyph.chevron_up, labels.previous, labels.previous_help, rune::Label::PreviousMatch, labels.previous_shortcut, step_disabled);
+        let mut next = btn(k.glyph.chevron_down, labels.next, labels.next_help, rune::Label::NextMatch, labels.next_shortcut, step_disabled);
+        let mut close = btn(k.glyph.close, labels.close, labels.close_help, rune::Label::Close, labels.close_shortcut, disabled)
             .variant(self.close_variant);
         match self.close_skin {
             Some(CloseSkin::Fixed(skin)) => close = close.skin(skin),
