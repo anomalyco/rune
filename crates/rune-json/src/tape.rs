@@ -140,6 +140,18 @@ impl Tape {
         self.unique_keys = false;
     }
 
+    /// Clears the parsed tape and scratch buffers and returns the
+    /// escaped-string arena with its allocation intact (for example, so a
+    /// caller can volatile-zeroize it before freeing it).
+    #[must_use]
+    pub fn clear_and_take_arena(&mut self) -> String {
+        self.words.clear();
+        self.frames.clear();
+        self.keys.clear();
+        self.unique_keys = false;
+        core::mem::take(&mut self.arena)
+    }
+
     /// Shrinks internal buffers to fit their current contents.
     pub fn shrink_to_fit(&mut self) {
         self.words.shrink_to_fit();

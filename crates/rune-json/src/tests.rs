@@ -887,3 +887,29 @@ fn value_convenience_predicates_and_into_array() {
         assert_eq!(non_array.into_array(), None);
     }
 }
+
+#[test]
+fn clear_and_take_arena_preserves_capacity_after_parse_and_error() {
+    let mut tape = Tape::new();
+    let root = tape.parse(r#"{"k":"hello\nworld"}"#).unwrap();
+    assert_eq!(
+        root.get("k").and_then(crate::Node::as_str),
+        Some("hello\nworld")
+    );
+    let cap = tape.arena_capacity();
+    assert!(cap >= "hello\nworld".len());
+    let arena = tape.clear_and_take_arena();
+    assert!(tape.is_empty());
+    assert_eq!(tape.arena_len(), 0);
+    assert_eq!(tape.arena_capacity(), 0);
+    assert_eq!(arena.capacity(), cap);
+    assert_eq!(arena, "hello\nworld");
+
+    let mut failing = Tape::with_capacity(0, 64);
+    assert!(failing.parse(r#"{"k":"secret\n"#).is_err());
+    assert_eq!(failing.arena_len(), 0);
+    let failing_arena = failing.clear_and_take_arena();
+    assert!(failing.is_empty());
+    assert_eq!(failing.arena_capacity(), 0);
+    assert!(failing_arena.capacity() >= 64);
+}

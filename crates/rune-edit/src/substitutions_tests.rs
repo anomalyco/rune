@@ -295,6 +295,36 @@ fn smart_period_replaces_double_space_with_single_step_undo_and_guards() {
         ("'ok'", "'ok'. "),
         ("ok\u{201D}", "ok\u{201D}. "),
         ("ok\u{2019}", "ok\u{2019}. "),
+        // Combining marks (NFD accented Latin, stacked marks, Arabic, Devanagari Mn/Mc).
+        ("cafe\u{0301}", "cafe\u{0301}. "),
+        ("e\u{0301}\u{0327}", "e\u{0301}\u{0327}. "),
+        (
+            "\u{0643}\u{0650}\u{062A}\u{064E}\u{0627}\u{0628}\u{064C}",
+            "\u{0643}\u{0650}\u{062A}\u{064E}\u{0627}\u{0628}\u{064C}. ",
+        ),
+        (
+            "\u{0928}\u{092E}\u{0938}\u{094D}\u{0924}\u{0947}",
+            "\u{0928}\u{092E}\u{0938}\u{094D}\u{0924}\u{0947}. ",
+        ),
+        (
+            "\u{0939}\u{093F}\u{0902}\u{0926}\u{0940}",
+            "\u{0939}\u{093F}\u{0902}\u{0926}\u{0940}. ",
+        ),
+        // Emoji clusters (single, VS16, skin tone, ZWJ, flag, keycap).
+        ("hi \u{1F600}", "hi \u{1F600}. "),
+        ("hi \u{2764}\u{FE0F}", "hi \u{2764}\u{FE0F}. "),
+        ("hi \u{1F44D}\u{1F3FD}", "hi \u{1F44D}\u{1F3FD}. "),
+        (
+            "hi \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}",
+            "hi \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}. ",
+        ),
+        ("hi \u{1F1FA}\u{1F1F8}", "hi \u{1F1FA}\u{1F1F8}. "),
+        ("item 1\u{FE0F}\u{20E3}", "item 1\u{FE0F}\u{20E3}. "),
+        ("item #\u{FE0F}\u{20E3}", "item #\u{FE0F}\u{20E3}. "),
+        // Non-ASCII closing and final punctuation.
+        ("\u{00AB}ok\u{00BB}", "\u{00AB}ok\u{00BB}. "),
+        ("\u{300C}ok\u{300D}", "\u{300C}ok\u{300D}. "),
+        ("\u{FF08}ok\u{FF09}", "\u{FF08}ok\u{FF09}. "),
     ] {
         let mut e = TextEdit::new(prefix).with_substitutions(subs);
         e.set_caret(prefix.len());
@@ -304,8 +334,36 @@ fn smart_period_replaces_double_space_with_single_step_undo_and_guards() {
         assert_eq!(e.text, expected);
     }
 
-    // Start-of-text, whitespace, punctuation, opening delimiters, and pill sentinel do not.
-    for prefix in ["", " ", "hi ", "hi.", "hi!", "hi?", "hi,", "hi;", "hi:", "hi-", "hi/", "(", "[", "{", "hi\u{FFFC}"] {
+    // Start-of-text, whitespace, punctuation, opening delimiters, bare marks, and pill sentinel do not.
+    for prefix in [
+        "",
+        " ",
+        "hi ",
+        "hi.",
+        "hi!",
+        "hi?",
+        "hi,",
+        "hi;",
+        "hi:",
+        "hi-",
+        "hi/",
+        "(",
+        "[",
+        "{",
+        "hi\u{FFFC}",
+        "\u{0301}",
+        " \u{0301}",
+        "hi.\u{0301}",
+        "hi\u{FFFC}\u{0301}",
+        "hi\u{203C}",
+        "hi\u{200D}",
+        "\u{20E3}",
+        "\u{1F3FB}",
+        "\u{00AB}",
+        "\u{300C}",
+        "\u{FF08}",
+        "hi\u{3002}",
+    ] {
         let mut e = TextEdit::new(prefix).with_substitutions(subs);
         e.set_caret(prefix.len());
         type_str(&mut e, " ");
