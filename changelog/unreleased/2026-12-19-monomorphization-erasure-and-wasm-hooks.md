@@ -1,0 +1,1 @@
+- Erased `rune_font::cff::charstring::evaluate` and `rune_runtime_a11y`'s `emit_web_a11y_node` behind single non-generic trait-object bodies, and skipped registering `ensure_media_headless` in non-headless `wasm32` builds without the `headless` feature so LTO can dead-strip headless media hooks (Refs #9716, #9713).

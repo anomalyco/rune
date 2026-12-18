@@ -107,7 +107,38 @@ impl<'a, S: OutlineSink + ?Sized> Pen<'a, S> {
     }
 }
 
+#[repr(transparent)]
+struct RefSink<'a, S: OutlineSink + ?Sized>(&'a mut S);
+
+impl<S: OutlineSink + ?Sized> OutlineSink for RefSink<'_, S> {
+    #[inline]
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.0.move_to(x, y);
+    }
+
+    #[inline]
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.0.line_to(x, y);
+    }
+
+    #[inline]
+    fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
+        self.0.quad_to(cx, cy, x, y);
+    }
+
+    #[inline]
+    fn curve_to(&mut self, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) {
+        self.0.curve_to(c1x, c1y, c2x, c2y, x, y);
+    }
+
+    #[inline]
+    fn close(&mut self) {
+        self.0.close();
+    }
+}
+
 /// Evaluates a Type 2 or CFF2 CharString byte stream, emitting contours directly into `sink`.
+#[inline]
 pub(crate) fn evaluate<S: OutlineSink + ?Sized>(
     program: &[u8],
     ctx: &CharStringCtx<'_>,
@@ -116,6 +147,22 @@ pub(crate) fn evaluate<S: OutlineSink + ?Sized>(
     in_seac: bool,
     scratch: &mut CffScratch,
     sink: &mut S,
+) -> Result<Option<Seac>, FontError> {
+    // Wrap in a `Sized` forwarder so `?Sized` callers (such as `&mut dyn OutlineSink`) coerce
+    // cleanly into the single non-generic `evaluate_dyn` monomorphization.
+    let mut erased = RefSink(sink);
+    evaluate_dyn(program, ctx, initial_depth, ops, in_seac, scratch, &mut erased)
+}
+
+#[inline(never)]
+fn evaluate_dyn(
+    program: &[u8],
+    ctx: &CharStringCtx<'_>,
+    initial_depth: usize,
+    ops: &mut usize,
+    in_seac: bool,
+    scratch: &mut CffScratch,
+    sink: &mut dyn OutlineSink,
 ) -> Result<Option<Seac>, FontError> {
     if initial_depth > MAX_SUBR_DEPTH {
         return Err(FontError::SubroutineDepthExceeded);
@@ -559,4 +606,265 @@ fn emit_flex1<S: OutlineSink + ?Sized>(a: &[f32], pen: &mut Pen<'_, S>) -> Resul
     pen.rcurve(a[0], a[1], a[2], a[3], a[4], a[5]);
     pen.rcurve(a[6], a[7], a[8], a[9], dx6, dy6);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec::Vec;
+
+    use super::{CffScratch, CharStringCtx, evaluate, evaluate_dyn};
+    use crate::cff::OffsetSink;
+    use crate::cff::index::Index;
+    use crate::error::FontError;
+    use crate::outline::OutlineSink;
+
+    #[derive(Debug, PartialEq)]
+    enum Cmd {
+        Move(f32, f32),
+        Line(f32, f32),
+        Quad(f32, f32, f32, f32),
+        Curve(f32, f32, f32, f32, f32, f32),
+        Close,
+    }
+
+    #[derive(Default)]
+    struct RecordSink {
+        cmds: Vec<Cmd>,
+    }
+
+    impl OutlineSink for RecordSink {
+        fn move_to(&mut self, x: f32, y: f32) {
+            self.cmds.push(Cmd::Move(x, y));
+        }
+
+        fn line_to(&mut self, x: f32, y: f32) {
+            self.cmds.push(Cmd::Line(x, y));
+        }
+
+        fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
+            self.cmds.push(Cmd::Quad(cx, cy, x, y));
+        }
+
+        fn curve_to(&mut self, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) {
+            self.cmds.push(Cmd::Curve(c1x, c1y, c2x, c2y, x, y));
+        }
+
+        fn close(&mut self) {
+            self.cmds.push(Cmd::Close);
+        }
+    }
+
+    const fn enc(v: i32) -> u8 {
+        (v + 139) as u8
+    }
+
+    #[test]
+    fn seac_and_offset_sink_parity_through_evaluate_dyn() {
+        let ctx = CharStringCtx {
+            is_cff2: false,
+            global_subrs: Index::empty(),
+            local_subrs: Index::empty(),
+            vstore: None,
+            coords: &[],
+            vsindex: 0,
+        };
+        // `adx = 12, ady = -4, bchar = 65 ('A'), achar = 66 ('B'), endchar`.
+        let seac_prog = [enc(12), enc(-4), enc(65), enc(66), 14];
+        // Base: `rmoveto(10, 20), rlineto(30, 0), endchar`.
+        let base_prog = [enc(10), enc(20), 21, enc(30), enc(0), 5, 14];
+        // Accent: `rmoveto(1, 2), rlineto(5, 6), rrcurveto(1, 2, 3, 4, 5, 6), endchar`.
+        let accent_prog = [
+            enc(1),
+            enc(2),
+            21,
+            enc(5),
+            enc(6),
+            5,
+            enc(1),
+            enc(2),
+            enc(3),
+            enc(4),
+            enc(5),
+            enc(6),
+            8,
+            14,
+        ];
+        let expected = [
+            Cmd::Move(10.0, 20.0),
+            Cmd::Line(40.0, 20.0),
+            Cmd::Close,
+            Cmd::Move(13.0, -2.0),
+            Cmd::Line(18.0, 4.0),
+            Cmd::Curve(19.0, 6.0, 22.0, 10.0, 27.0, 16.0),
+            Cmd::Close,
+        ];
+
+        // 1. Concrete sink + `OffsetSink` via generic `evaluate`.
+        let mut scratch = CffScratch::new();
+        let mut ops_generic = 0usize;
+        let mut via_generic = RecordSink::default();
+        let seac = evaluate(
+            &seac_prog,
+            &ctx,
+            0,
+            &mut ops_generic,
+            false,
+            &mut scratch,
+            &mut via_generic,
+        )
+        .expect("seac header")
+        .expect("seac payload");
+        assert_eq!(
+            (seac.adx, seac.ady, seac.bchar, seac.achar, seac.depth),
+            (12.0, -4.0, 65, 66, 0),
+        );
+        assert!(
+            evaluate(
+                &base_prog,
+                &ctx,
+                seac.depth + 1,
+                &mut ops_generic,
+                true,
+                &mut scratch,
+                &mut via_generic,
+            )
+            .expect("base")
+            .is_none()
+        );
+        let mut shifted = OffsetSink {
+            inner: &mut via_generic,
+            dx: seac.adx,
+            dy: seac.ady,
+        };
+        assert!(
+            evaluate(
+                &accent_prog,
+                &ctx,
+                seac.depth + 1,
+                &mut ops_generic,
+                true,
+                &mut scratch,
+                &mut shifted,
+            )
+            .expect("accent")
+            .is_none()
+        );
+        assert_eq!(via_generic.cmds.as_slice(), &expected);
+
+        // 2. Unsized `&mut dyn OutlineSink` passed through `evaluate` (`?Sized` forwarder path).
+        let mut ops_unsized = 0usize;
+        let mut via_unsized = RecordSink::default();
+        {
+            let dyn_sink: &mut dyn OutlineSink = &mut via_unsized;
+            let s = evaluate(
+                &seac_prog,
+                &ctx,
+                0,
+                &mut ops_unsized,
+                false,
+                &mut scratch,
+                dyn_sink,
+            )
+            .expect("seac header")
+            .expect("seac payload");
+            assert!(
+                evaluate(
+                    &base_prog,
+                    &ctx,
+                    s.depth + 1,
+                    &mut ops_unsized,
+                    true,
+                    &mut scratch,
+                    dyn_sink,
+                )
+                .expect("base")
+                .is_none()
+            );
+            let mut shifted = OffsetSink {
+                inner: dyn_sink,
+                dx: s.adx,
+                dy: s.ady,
+            };
+            let shifted_dyn: &mut dyn OutlineSink = &mut shifted;
+            assert!(
+                evaluate(
+                    &accent_prog,
+                    &ctx,
+                    s.depth + 1,
+                    &mut ops_unsized,
+                    true,
+                    &mut scratch,
+                    shifted_dyn,
+                )
+                .expect("accent")
+                .is_none()
+            );
+        }
+        assert_eq!(via_unsized.cmds.as_slice(), &expected);
+        assert_eq!(ops_unsized, ops_generic);
+
+        // 3. Direct `evaluate_dyn` call.
+        let mut ops_direct = 0usize;
+        let mut via_direct = RecordSink::default();
+        let s = evaluate_dyn(
+            &seac_prog,
+            &ctx,
+            0,
+            &mut ops_direct,
+            false,
+            &mut scratch,
+            &mut via_direct,
+        )
+        .expect("seac header")
+        .expect("seac payload");
+        assert!(
+            evaluate_dyn(
+                &base_prog,
+                &ctx,
+                s.depth + 1,
+                &mut ops_direct,
+                true,
+                &mut scratch,
+                &mut via_direct,
+            )
+            .expect("base")
+            .is_none()
+        );
+        let mut shifted = OffsetSink {
+            inner: &mut via_direct,
+            dx: s.adx,
+            dy: s.ady,
+        };
+        assert!(
+            evaluate_dyn(
+                &accent_prog,
+                &ctx,
+                s.depth + 1,
+                &mut ops_direct,
+                true,
+                &mut scratch,
+                &mut shifted,
+            )
+            .expect("accent")
+            .is_none()
+        );
+        assert_eq!(via_direct.cmds.as_slice(), &expected);
+        assert_eq!(ops_direct, ops_generic);
+
+        // Nested `seac` (`in_seac = true`) remains rejected.
+        let mut ops_nested = 0usize;
+        assert_eq!(
+            evaluate_dyn(
+                &seac_prog,
+                &ctx,
+                1,
+                &mut ops_nested,
+                true,
+                &mut scratch,
+                &mut via_direct,
+            )
+            .unwrap_err(),
+            FontError::InvalidCharString,
+        );
+    }
 }
