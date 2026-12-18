@@ -340,11 +340,13 @@ fn process_line(bp: &mut BlockParser<'_>, raw: RawLine) {
         }
 
         if all_matched && bp.options.contains(Options::ENABLE_TABLES) {
+            let allow_interrupt = bp.options.contains(Options::TABLES_INTERRUPT_PARAGRAPH);
             let can_upgrade_table = {
                 let node = &mut bp.arena[tip];
                 match &node.kind {
                     NodeKind::Paragraph { lines } => {
                         lines.len() == 1
+                            || (allow_interrupt && lines.len() > 1)
                             || refdef::can_retry_refdefs(src, lines, &mut node.refdef_state)
                     }
                     _ => false,
@@ -548,26 +550,62 @@ fn try_upgrade_table<'a>(
             false,
         );
     }
-    if lines.len() == 1
-        && !matches!(
-            bp.arena[tip].refdef_state,
-            refdef::RefDefState::WaitByte { .. }
-        )
-    {
-        let hdr_line = lines[0];
-        let (header, header_cols) = split_table_row_counted(src, hdr_line.start, hdr_line.end);
-        if header_cols == alignments.len() {
-            bp.arena[tip].start = hdr_line.start;
-            bp.arena[tip].end = raw_end;
-            bp.arena[tip].kind = NodeKind::Table {
-                alignments,
-                header,
-                header_range: hdr_line.start..hdr_line.end,
-                rows: Vec::new(),
-            };
-            bp.clear_open_blank();
-            bp.extend_open_ends(raw_end);
-            return TableUpgrade::Upgraded;
+    if !matches!(
+        bp.arena[tip].refdef_state,
+        refdef::RefDefState::WaitByte { .. }
+    ) {
+        if lines.len() == 1 {
+            let hdr_line = lines[0];
+            let (header, header_cols) = split_table_row_counted(src, hdr_line.start, hdr_line.end);
+            if header_cols == alignments.len() {
+                bp.arena[tip].start = hdr_line.start;
+                bp.arena[tip].end = raw_end;
+                bp.arena[tip].kind = NodeKind::Table {
+                    alignments,
+                    header,
+                    header_range: hdr_line.start..hdr_line.end,
+                    rows: Vec::new(),
+                };
+                bp.clear_open_blank();
+                bp.extend_open_ends(raw_end);
+                return TableUpgrade::Upgraded;
+            }
+        } else if lines.len() > 1 && bp.options.contains(Options::TABLES_INTERRUPT_PARAGRAPH) {
+            let hdr_line = lines[lines.len() - 1];
+            let hdr_bytes = &src.as_bytes()[hdr_line.start..hdr_line.end];
+            // Require at least one unescaped `|` in the interrupting header line (matching
+            // `table.rs`'s backslash rule) so ordinary prose followed by `|---|` stays text.
+            let has_pipe = hdr_bytes
+                .iter()
+                .enumerate()
+                .any(|(i, &b)| b == b'|' && (i == 0 || hdr_bytes[i - 1] != b'\\'));
+            if has_pipe {
+                let (header, header_cols) =
+                    split_table_row_counted(src, hdr_line.start, hdr_line.end);
+                if header_cols == alignments.len() {
+                    lines.truncate(lines.len() - 1);
+                    bp.arena[tip].start = lines[0].start;
+                    bp.arena[tip].end = lines[lines.len() - 1].end;
+                    bp.arena[tip].kind = NodeKind::Paragraph { lines };
+                    bp.open.pop();
+                    let parent = bp.open[bp.open.len() - 1];
+                    let table_id = bp.add_child(
+                        parent,
+                        NodeKind::Table {
+                            alignments,
+                            header,
+                            header_range: hdr_line.start..hdr_line.end,
+                            rows: Vec::new(),
+                        },
+                        hdr_line.start,
+                        raw_end,
+                    );
+                    bp.open.push(table_id);
+                    bp.clear_open_blank();
+                    bp.extend_open_ends(raw_end);
+                    return TableUpgrade::Upgraded;
+                }
+            }
         }
     }
     if lines.is_empty() {

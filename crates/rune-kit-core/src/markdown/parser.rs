@@ -36,9 +36,45 @@ pub(super) fn parser_ext(src: &str, opts: Options) -> Parser<'_> {
     // wide tables while preserving interior empty cells.
     Parser::new_ext_with_max_block_depth(
         src,
-        opts | Options::NO_TABLE_CELL_PADDING,
+        opts | Options::NO_TABLE_CELL_PADDING | Options::TABLES_INTERRUPT_PARAGRAPH,
         PARSER_MAX_BLOCK_DEPTH,
     )
+}
+
+/// True when a top-level table starting at `at` directly follows a non-blank line and its
+/// delimiter row has not yet ended with `\n` or `\r`. While the delimiter line is still open at
+/// EOF, appending text (for example `x` or an extra `|---`) can turn the table back into lines of
+/// the preceding paragraph, so the incremental cache must hold its cut at the preceding block.
+fn unclosed_interrupting_table(src: &str, at: usize) -> bool {
+    if at == 0 {
+        return false;
+    }
+    let bytes = src.as_bytes();
+    let prev_end = if bytes[at - 1] == b'\n' && at >= 2 && bytes[at - 2] == b'\r' {
+        at - 2
+    } else {
+        at - 1
+    };
+    let prev_start = bytes[..prev_end]
+        .iter()
+        .rposition(|&b| matches!(b, b'\n' | b'\r'))
+        .map_or(0, |i| i + 1);
+    if bytes[prev_start..prev_end]
+        .iter()
+        .all(|&b| matches!(b, b' ' | b'\t'))
+    {
+        return false;
+    }
+    let Some(rel_hdr_eol) = bytes[at..].iter().position(|&b| matches!(b, b'\n' | b'\r')) else {
+        return true;
+    };
+    let mut delim_start = at + rel_hdr_eol + 1;
+    if bytes[at + rel_hdr_eol] == b'\r' && bytes.get(delim_start) == Some(&b'\n') {
+        delim_start += 1;
+    }
+    !bytes[delim_start..]
+        .iter()
+        .any(|&b| matches!(b, b'\n' | b'\r'))
 }
 
 /// What the source ends inside, from the last block-level start the walk met.
@@ -262,7 +298,9 @@ pub(super) fn parse_doc_tail(src: &str, dialect: Dialect) -> (ParsedDoc, Tail, b
             b.flush_inline();
             let at = src[..range.start].rfind(['\n', '\r']).map_or(0, |i| i + 1);
             b.root_start = at;
-            let hold_cut = math.holds_cut(at);
+            let hold_cut = math.holds_cut(at)
+                || (matches!(ev, Event::Start(Tag::Table(_)))
+                    && unclosed_interrupting_table(src, at));
             top_list_cut = None;
             top_list_loose = false;
             if !events.made() && !hold_cut {

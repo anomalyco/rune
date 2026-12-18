@@ -920,3 +920,68 @@ fn single_line_open_refdef_title_does_not_upgrade_to_table_while_waiting() {
     assert!(unclosed.reference_definitions().get("c").is_none());
     assert!(!unclosed.any(|e| matches!(e, Event::Start(Tag::Table(_)))));
 }
+
+#[test]
+fn tables_interrupt_paragraph_is_opt_in_and_preserves_refdefs() {
+    use rune_markdown::root_table_rows;
+
+    let has_tbl = |evs: &[Event<'_>]| evs.iter().any(|e| matches!(e, Event::Start(Tag::Table(_))));
+    let has_para = |evs: &[Event<'_>]| {
+        evs.iter()
+            .any(|e| matches!(e, Event::Start(Tag::Paragraph)))
+    };
+    let src = "Intro\n| a | b |\n|---|---|\n| 1 | 2 |\n";
+    let opt = Options::ENABLE_TABLES | Options::TABLES_INTERRUPT_PARAGRAPH;
+    let strict_opts = [
+        Options::ENABLE_TABLES,
+        Options::all(),
+        Options::TABLES_INTERRUPT_PARAGRAPH,
+    ];
+    for strict in strict_opts {
+        let evs: Vec<_> = Parser::new_ext(src, strict).collect();
+        assert!(!has_tbl(&evs), "{strict:?}");
+        assert!(root_table_rows(src, strict, MAX_NESTING_DEPTH).is_empty());
+    }
+
+    let pairs: Vec<_> = Parser::new_ext(src, opt).into_offset_iter().collect();
+    let p_start = pairs
+        .iter()
+        .any(|p| p == &(Event::Start(Tag::Paragraph), 0..5));
+    let p_end = pairs
+        .iter()
+        .any(|p| p == &(Event::End(TagEnd::Paragraph), 0..5));
+    let t_start = pairs
+        .iter()
+        .any(|(e, r)| matches!(e, Event::Start(Tag::Table(a)) if a.len() == 2) && *r == (6..36));
+    assert!(p_start && p_end && t_start, "{pairs:?}");
+    assert_eq!(root_table_rows(src, opt, MAX_NESTING_DEPTH), vec![26..35]);
+
+    let no_pipe: Vec<_> = Parser::new_ext("Intro\nNot a header\n|---|\n", opt).collect();
+    assert!(!has_tbl(&no_pipe));
+
+    // Leading refdefs drain cleanly; open multi-line refdef titles still wait.
+    let p_ref = Parser::new_ext("[a]: /u\n| a | b |\n|---|---|\n", opt);
+    assert_eq!(
+        p_ref.reference_definitions().get("a").map(|d| &*d.dest),
+        Some("/u")
+    );
+    let ref_evs: Vec<_> = p_ref.collect();
+    assert!(!has_para(&ref_evs) && has_tbl(&ref_evs));
+
+    let p_both = Parser::new_ext("[a]: /u\nIntro\n| a | b |\n|---|---|\n", opt);
+    assert_eq!(
+        p_both.reference_definitions().get("a").map(|d| &*d.dest),
+        Some("/u")
+    );
+    let both_evs: Vec<_> = p_both.collect();
+    assert!(has_para(&both_evs) && has_tbl(&both_evs));
+
+    let p_open = Parser::new_ext("[a]: /u\n\"open\n| a | b |\n|---|---|\nclose\"", opt);
+    let title = p_open
+        .reference_definitions()
+        .get("a")
+        .and_then(|d| d.title.as_deref());
+    assert_eq!(title, Some("open\n| a | b |\n|---|---|\nclose"));
+    let open_evs: Vec<_> = p_open.collect();
+    assert!(!has_tbl(&open_evs));
+}
