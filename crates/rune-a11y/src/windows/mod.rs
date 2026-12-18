@@ -28,6 +28,8 @@ pub use rune_win32::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 #[cfg(test)]
 mod adapter_tests;
 #[cfg(test)]
+mod nvda_tests;
+#[cfg(test)]
 mod scroll_tests;
 #[cfg(test)]
 mod structure_tests;
