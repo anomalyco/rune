@@ -665,3 +665,50 @@ fn large_ascii_edit_headroom_avoids_doubling_cliff_and_keeps_small_and_secret_ze
     sync_shaper_gauge();
     assert!(SHAPER_GAUGE.get() >= 0);
 }
+
+#[test]
+fn single_span_numbered_lines_reuse_across_old_16_byte_clean_threshold() {
+    // 66-byte prefix + 3-digit suffix = 69 bytes; under `Inter-Regular`, the single merged dirty
+    // span is `1..59` (58 bytes), so 69- and 73-byte rows have 11 and 15 clean bytes (previously
+    // rejected by the 16-byte threshold), while 74-byte rows have 16 clean bytes.
+    let prefix = "fn example(x: u32) -> u32 { let y = x * 2 + 1; y } // pasted code ";
+    let mut expected_bytes = None;
+    for extra in [0_usize, 4, 5] {
+        let mut de = DualEngine::new();
+        de.warm_inter();
+        let pad = "a".repeat(extra);
+        let (mut calls, mut reused, mut bytes) = (0_usize, 0_usize, 0_usize);
+        for i in 0..8 {
+            let line = format!("{prefix}{pad}{:03}", (i * 137) % 1000);
+            let (hits, c, r, b) = de.check_inter(&line, &line);
+            assert_eq!(
+                hits,
+                1,
+                "expected segmented ASCII hit for len {}",
+                line.len()
+            );
+            calls += c;
+            reused += r;
+            bytes += b;
+        }
+        assert_eq!(
+            (calls, reused),
+            (1, 7),
+            "extra={extra}: expected 1 segmented call and 7 reused spans",
+        );
+        let first = *expected_bytes.get_or_insert(bytes);
+        assert_eq!(
+            bytes, first,
+            "extra={extra}: expected identical single-span byte count",
+        );
+        assert!(
+            bytes > 0 && bytes < prefix.len() + 3,
+            "expected partial dirty span, got {bytes}",
+        );
+
+        // Editing inside the dirty span must reshape instead of reusing, keeping 0-ULP parity.
+        let edited = format!("{}{pad}999", prefix.replacen("2 + 1", "2 + 2", 1));
+        let (hits, c, r, b) = de.check_inter(&edited, "edited dirty span");
+        assert_eq!((hits, c, r, b), (1, 1, 0, first));
+    }
+}
