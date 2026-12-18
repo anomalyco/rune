@@ -11,7 +11,7 @@
 use rune_core::android_ffi::{jint, jobject, jvalue};
 
 use super::util::android_filter as filter;
-#[cfg(all(target_os = "android", feature = "android"))]
+#[cfg(any(all(target_os = "android", feature = "android"), test))]
 use crate::roles::Live;
 use crate::roles::{Action, Role, Toggled};
 use crate::tree::NodeRef;
@@ -22,10 +22,11 @@ use super::jni_ext::{Jni, jbool, range_to_java};
 use super::util::{
     ACTION_CLICK, ACTION_FOCUS, ACTION_NEXT_AT_MOVEMENT_GRANULARITY,
     ACTION_PREVIOUS_AT_MOVEMENT_GRANULARITY, ACTION_SCROLL_BACKWARD, ACTION_SCROLL_FORWARD,
-    ACTION_SET_SELECTION, LIVE_REGION_ASSERTIVE, LIVE_REGION_NONE, LIVE_REGION_POLITE,
-    MOVEMENT_GRANULARITY_CHARACTER, MOVEMENT_GRANULARITY_LINE, MOVEMENT_GRANULARITY_PARAGRAPH,
-    MOVEMENT_GRANULARITY_WORD, NodeIdMap,
+    ACTION_SET_SELECTION, MOVEMENT_GRANULARITY_CHARACTER, MOVEMENT_GRANULARITY_LINE,
+    MOVEMENT_GRANULARITY_PARAGRAPH, MOVEMENT_GRANULARITY_WORD,
 };
+#[cfg(any(all(target_os = "android", feature = "android"), test))]
+use super::util::{LIVE_REGION_ASSERTIVE, LIVE_REGION_NONE, LIVE_REGION_POLITE, NodeIdMap};
 use super::util::Range;
 
 #[cfg(all(target_os = "android", feature = "android"))]
@@ -37,7 +38,26 @@ pub(crate) fn add_action(jni: Jni<'_>, node_info: jobject, action: jint) -> bool
 
 pub(crate) struct NodeWrapper<'a>(pub(crate) &'a NodeRef<'a>);
 
+#[cfg(any(all(target_os = "android", feature = "android"), test))]
+pub(crate) const BOOL_PROP_METHODS: [&core::ffi::CStr; 9] = [
+    c"setClickable",
+    c"setEditable",
+    c"setEnabled",
+    c"setFocusable",
+    c"setFocused",
+    c"setPassword",
+    c"setScrollable",
+    c"setSelected",
+    c"setVisibleToUser",
+];
+
 impl NodeWrapper<'_> {
+    #[cfg_attr(not(any(all(target_os = "android", feature = "android"), test)), allow(dead_code))]
+    pub(crate) fn is_clickable(&self) -> bool {
+        let can_focus = self.is_focusable() && !self.0.is_focused();
+        self.0.is_clickable(&filter) || (can_focus && !self.is_range_control())
+    }
+
     #[cfg_attr(not(all(target_os = "android", feature = "android")), allow(dead_code))]
     pub(crate) fn is_editable(&self) -> bool {
         self.0.is_text_input() && !self.0.is_read_only()
@@ -241,7 +261,7 @@ impl NodeWrapper<'_> {
             .map(|value| (value - self.0.scroll_y_min().unwrap_or(0.0)) as i32)
     }
 
-    #[cfg(all(target_os = "android", feature = "android"))]
+    #[cfg(any(all(target_os = "android", feature = "android"), test))]
     pub(crate) fn snapshot_node_info(&self, id_map: &mut NodeIdMap) -> NodeInfoSnapshot {
         let child_ids = self
             .0
@@ -257,6 +277,7 @@ impl NodeWrapper<'_> {
         });
         let bounds = self.0.bounding_box().map(|rect| (rect, self.bounds_in_parent()));
         let can_focus = self.is_focusable() && !self.0.is_focused();
+        let clickable = self.is_clickable();
         let live_region = match self.0.live() {
             Live::Off => LIVE_REGION_NONE,
             Live::Polite => LIVE_REGION_POLITE,
@@ -269,6 +290,7 @@ impl NodeWrapper<'_> {
             checkable: self.is_checkable(),
             checked: self.is_checked(),
             bool_props: [
+                clickable,
                 self.is_editable(),
                 self.is_enabled(),
                 self.is_focusable(),
@@ -283,7 +305,7 @@ impl NodeWrapper<'_> {
             text_selection: self.text_selection(),
             url: self.url().map(str::to_owned),
             class_name: self.class_name(),
-            add_click: self.0.is_clickable(&filter) || (can_focus && !self.is_range_control()),
+            add_click: clickable,
             add_focus: can_focus,
             supports_text_navigation: self.supports_text_navigation(),
             scroll_backward: self.0.supports_action(Action::ScrollLeft, &filter)
@@ -301,27 +323,28 @@ impl NodeWrapper<'_> {
 
 /// Owned snapshot of all `AccessibilityNodeInfo` properties extracted under the tree read lock
 /// so JNI calls in `Adapter::create_accessibility_node_info` run completely lock-free.
-#[cfg(all(target_os = "android", feature = "android"))]
+#[cfg(any(all(target_os = "android", feature = "android"), test))]
+#[cfg_attr(not(all(target_os = "android", feature = "android")), allow(dead_code))]
 pub(crate) struct NodeInfoSnapshot {
     child_ids: Vec<i32>,
     parent: Option<Option<i32>>,
     bounds: Option<(crate::geometry::Rect, Option<[i32; 4]>)>,
     checkable: bool,
     checked: bool,
-    bool_props: [bool; 8],
+    pub(crate) bool_props: [bool; 9],
     content_description: Option<String>,
     text: Option<String>,
     text_selection: Option<(usize, usize)>,
     url: Option<String>,
     class_name: &'static str,
-    add_click: bool,
+    pub(crate) add_click: bool,
     add_focus: bool,
     supports_text_navigation: bool,
     scroll_backward: bool,
     scroll_forward: bool,
     range: Option<Range>,
     supports_set_progress: bool,
-    live_region: jint,
+    live_region: i32,
 }
 
 #[cfg(all(target_os = "android", feature = "android"))]
@@ -442,17 +465,7 @@ impl NodeInfoSnapshot {
                 return false;
             }
         }
-        let bool_methods: [&core::ffi::CStr; 8] = [
-            c"setEditable",
-            c"setEnabled",
-            c"setFocusable",
-            c"setFocused",
-            c"setPassword",
-            c"setScrollable",
-            c"setSelected",
-            c"setVisibleToUser",
-        ];
-        for (method, value) in bool_methods.into_iter().zip(self.bool_props) {
+        for (method, value) in BOOL_PROP_METHODS.into_iter().zip(self.bool_props) {
             if !jni.call_void(node_info, method, c"(Z)V", &[jvalue { z: jbool(value) }]) {
                 return false;
             }
