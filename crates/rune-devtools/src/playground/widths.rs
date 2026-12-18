@@ -24,7 +24,7 @@ const PREF_SIDE: &str = "playground_side_w";
 }
 
 impl Widths {
-    #[doc(hidden)] pub fn attach_prefs(&mut self, windowed: bool, title: &'static str) {
+    #[doc(hidden)] pub fn attach_prefs(&mut self, windowed: bool, title: &str) {
         if windowed && !cfg!(any(test, feature = "test-hooks")) && self.load.is_none() && self.save.is_none() {
             *self = Self::prefs(crate::tooling::app_id().unwrap_or(title));
         }

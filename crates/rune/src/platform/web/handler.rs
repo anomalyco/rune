@@ -141,7 +141,7 @@ impl ApplicationHandler<Wake> for Browser {
         // Not `active`: winit would focus the canvas before it's styled, and a browser scrolls a
         // focused element into view, so a page landed at its foot. The bridge focuses a
         // full-window canvas itself, without scrolling.
-        let mut attrs = Window::default_attributes().with_title(app.title).with_prevent_default(false).with_active(false);
+        let mut attrs = Window::default_attributes().with_title(app.title.as_ref()).with_prevent_default(false).with_active(false);
         attrs = match &existing {
             Some(c) => attrs.with_html_canvas(Some(c.clone())).with_append(false),
             None => attrs.with_append(true),
@@ -161,13 +161,13 @@ impl ApplicationHandler<Wake> for Browser {
             canvas.set_attribute("tabindex", "0").ok();
         }
         if self.document {
-            self.borrowed.style_document_canvas(&canvas, app.title);
+            self.borrowed.style_document_canvas(&canvas, &app.title);
         } else if self.embedded {
             platform::style_inline_canvas(&canvas, app.size.1, app.fit_height);
         } else if self.click_through_empty {
             page::style_overlay_canvas(&canvas);
         } else {
-            self.borrowed.style_fullscreen_canvas(&canvas, app.title);
+            self.borrowed.style_fullscreen_canvas(&canvas, &app.title);
         }
         // A full-window app starts on the CPU, under the GPU's canvas, which stays see-through
         // (and takes the input) until the GPU's first frame is done; one with a compositor too:

@@ -501,7 +501,7 @@ impl PreparedIosApp {
         runtime_config.trackpad_momentum.get_or_insert(true);
         let menus = MenuGuard::attach(&shared, false);
         #[cfg(feature = "accessibility")]
-        let root_name = spec.title.to_owned();
+        let root_name = spec.title.as_ref().to_owned();
         Self {
             color_scheme,
             system_chrome,

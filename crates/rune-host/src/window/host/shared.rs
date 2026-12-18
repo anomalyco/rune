@@ -1,5 +1,6 @@
 //! Native window host construction for secondary windows sharing an app's `S`.
 
+use std::borrow::Cow;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -214,7 +215,7 @@ impl Host {
         };
         let prewarm_shaders = prewarm_shaders.unwrap_or_else(|| defaults.prewarm_shaders.clone());
         let geometry = SpecGeometry {
-            title: "",
+            title: Cow::Borrowed(""),
             size,
             min_size,
         };

@@ -403,7 +403,7 @@ impl Default for Controls {
 #[doc(hidden)] pub fn attach<S: 'static>(rt: &mut crate::Runtime<S>, playground: Option<Playground<S>>, spec: &crate::AppSpec<S>, open: Option<Option<String>>, variant: Option<String>, windowed: bool) -> Result<(), String> {
     let Some(mut playground) = playground.filter(|p| p.0.is_enabled()) else { return Ok(()) };
     if open.is_none() && (!windowed || hidden_by_env()) { return Ok(()); }
-    playground.inner_mut().widths.attach_prefs(windowed, spec.title);
+    playground.inner_mut().widths.attach_prefs(windowed, &spec.title);
     let mut live = Live::new(playground, spec, windowed && cfg!(target_os = "macos"));
     live.core.queue_launch(open, variant)?;
     rt.attach_playground(live);

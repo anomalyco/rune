@@ -23,7 +23,7 @@ fn view(_: &(), _: &mut Cx<()>) -> El {
 }
 
 fn main() {
-    let spec = AppSpec { title: "Layer filter overlay", size: (620.0, 176.0), min_size: None,
+    let spec = AppSpec { title: "Layer filter overlay".into(), size: (620.0, 176.0), min_size: None,
         init: || (), view, scenes: &[], fonts: &[], families: ("sans-serif", "monospace"),
         setup: None, poll: None, on_key: None };
     rune::run_windows_with(RunOptions { accessory: true }, |_| {

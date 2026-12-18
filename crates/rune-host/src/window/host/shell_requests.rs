@@ -299,7 +299,7 @@ impl Host {
         #[cfg(target_os = "macos")]
         if let Some(w) = &self.win {
             if let Some(path) = represented_change {
-                let fallback_title = self.app.rt().host.window_title.current().unwrap_or(self.geometry.title);
+                let fallback_title = self.app.rt().host.window_title.current().unwrap_or(&self.geometry.title);
                 crate::platform::macos::document::set_represented_file(
                     &w.window,
                     path.as_deref(),

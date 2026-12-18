@@ -50,7 +50,7 @@ fn overlay_input_switch_waits_for_owned_drag_release() {
         crate::el().w_full().h_full().hit().on_drag(|phases: &mut Vec<crate::Phase>, drag, _| phases.push(drag.phase))
     }
     let app = AppSpec {
-        title: "input switch", size: (100.0, 100.0), min_size: None, init: Vec::new, view,
+        title: "input switch".into(), size: (100.0, 100.0), min_size: None, init: Vec::new, view,
         scenes: &[], fonts: &[], families: ("sans-serif", "monospace"), setup: None, poll: None, on_key: None,
     };
     let spec = OverlaySpec::new("input switch", app.size, view).options(OverlayOptions { input: OverlayInput::All, ..Default::default() });
@@ -155,7 +155,7 @@ fn generic_request_queue_preserves_open_take_and_closed_rejection() {
 fn inhibit_idle_handle_reflects_option_coalesces_requests_and_respects_close() {
     fn view(_: &(), _: &mut Cx<()>) -> El { crate::el() }
     let app = AppSpec {
-        title: "idle inhibit", size: (100.0, 100.0), min_size: None, init: || (), view,
+        title: "idle inhibit".into(), size: (100.0, 100.0), min_size: None, init: || (), view,
         scenes: &[], fonts: &[], families: ("sans-serif", "monospace"), setup: None, poll: None, on_key: None,
     };
 
@@ -193,7 +193,7 @@ fn inhibit_idle_handle_reflects_option_coalesces_requests_and_respects_close() {
 fn pending_overlay_preserves_pre_build_set_inhibit_idle_override() {
     fn view(_: &(), _: &mut Cx<()>) -> El { crate::el() }
     let app = AppSpec {
-        title: "pending idle inhibit", size: (100.0, 100.0), min_size: None, init: || (), view,
+        title: "pending idle inhibit".into(), size: (100.0, 100.0), min_size: None, init: || (), view,
         scenes: &[], fonts: &[], families: ("sans-serif", "monospace"), setup: None, poll: None, on_key: None,
     };
     let defaults = app::OverlayDefaults::from_spec(
@@ -230,7 +230,7 @@ fn pending_overlay_preserves_pre_build_set_inhibit_idle_override() {
 fn inhibit_shortcuts_handle_reflects_option_coalesces_requests_and_respects_close() {
     fn view(_: &(), _: &mut Cx<()>) -> El { crate::el() }
     let app = AppSpec {
-        title: "shortcuts inhibit", size: (100.0, 100.0), min_size: None, init: || (), view,
+        title: "shortcuts inhibit".into(), size: (100.0, 100.0), min_size: None, init: || (), view,
         scenes: &[], fonts: &[], families: ("sans-serif", "monospace"), setup: None, poll: None, on_key: None,
     };
 
@@ -267,7 +267,7 @@ fn inhibit_shortcuts_handle_reflects_option_coalesces_requests_and_respects_clos
 fn pending_overlay_preserves_pre_build_set_inhibit_shortcuts_override() {
     fn view(_: &(), _: &mut Cx<()>) -> El { crate::el() }
     let app = AppSpec {
-        title: "pending shortcuts inhibit", size: (100.0, 100.0), min_size: None, init: || (), view,
+        title: "pending shortcuts inhibit".into(), size: (100.0, 100.0), min_size: None, init: || (), view,
         scenes: &[], fonts: &[], families: ("sans-serif", "monospace"), setup: None, poll: None, on_key: None,
     };
     let defaults = app::OverlayDefaults::from_spec(
@@ -315,7 +315,7 @@ fn outside_handle_coalesces_latest_area_respects_close_and_delivers_press_callba
         }
     }
     let app = AppSpec {
-        title: "outside", size: (100.0, 100.0), min_size: None, init: || (), view: |_: &(), _| crate::el(),
+        title: "outside".into(), size: (100.0, 100.0), min_size: None, init: || (), view: |_: &(), _| crate::el(),
         scenes: &[], fonts: &[], families: ("sans-serif", "monospace"), setup: None, poll: None, on_key: None,
     };
 

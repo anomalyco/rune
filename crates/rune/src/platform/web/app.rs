@@ -2,6 +2,7 @@
 
 #[allow(unused_imports)]
 use crate::runtime::web_ext::*;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use wasm_bindgen::JsValue;
@@ -42,7 +43,7 @@ pub(super) fn wrap_start_with_startup_drain(raw: RawStartFn) -> StartFn {
 
 /// Everything `Browser` holds of an `App<S>` before `start_app` constructs its `Runtime<S>`.
 pub(super) struct PendingApp {
-    pub(super) title: &'static str,
+    pub(super) title: Cow<'static, str>,
     pub(super) size: (f32, f32),
     pub(super) window_key: String,
     pub(super) canvas_id: Option<String>,
@@ -144,7 +145,7 @@ impl PendingApp {
         let embedded = web_inline && !document;
         #[cfg(debug_assertions)]
         let dev_state_key =
-            has_dev_state.then(|| super::dev_state::storage_key(title, canvas_id.as_deref()));
+            has_dev_state.then(|| super::dev_state::storage_key(&title, canvas_id.as_deref()));
         #[cfg(debug_assertions)]
         let restore_key = dev_state_key.clone();
         let start = wrap_start_with_startup_drain(launcher.into_start(

@@ -207,7 +207,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(text(status).color(BLUE))
 }
 fn spec() -> AppSpec<State> {
-    AppSpec { title: "Overlay lab", size: (680.0, 160.0), min_size: None, init, view,
+    AppSpec { title: "Overlay lab".into(), size: (680.0, 160.0), min_size: None, init, view,
         scenes: &[
             ("pill", |_| {}),
             ("expanded", |s| s.expanded = true),

@@ -317,7 +317,7 @@ fn overlay() -> Overlay<u32> {
         crate::el().w_full().h_full().hit().on_drag(|_: &mut u32, _, _| {}).on_press(|_: &mut u32| {})
     }
     let app = AppSpec {
-        title: "sequences", size: (1000.0, 100.0), min_size: None, init: || 0, view,
+        title: "sequences".into(), size: (1000.0, 100.0), min_size: None, init: || 0, view,
         scenes: &[], fonts: &[], families: ("sans-serif", "monospace"), setup: None, poll: None, on_key: None,
     };
     let spec = OverlaySpec::new("sequences", app.size, view).options(OverlayOptions { input: OverlayInput::All, ..Default::default() });
@@ -441,7 +441,7 @@ fn lost_release_overlay() -> Overlay<Vec<(crate::Phase, bool)>> {
         crate::el().w_full().h_full().hit().on_drag(|s: &mut State, drag, _| s.push((drag.phase, drag.cancelled())))
     }
     let app = AppSpec {
-        title: "lost release", size: (100.0, 100.0), min_size: None, init: Vec::new, view,
+        title: "lost release".into(), size: (100.0, 100.0), min_size: None, init: Vec::new, view,
         scenes: &[], fonts: &[], families: ("sans-serif", "monospace"), setup: None, poll: None, on_key: None,
     };
     let spec = OverlaySpec::new("lost release", app.size, view).options(OverlayOptions { input: OverlayInput::All, ..Default::default() });
