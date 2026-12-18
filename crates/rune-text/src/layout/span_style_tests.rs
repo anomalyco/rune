@@ -327,7 +327,12 @@ fn script_fallbacks_route_each_script_and_keep_latin_primary() {
 /// monospace/symbol/system fallbacks. Also tests `add_script_fallback` multi-family chains.
 #[test]
 fn script_fallback_precedence_after_own_family_and_before_symbol_and_mono_fallbacks() {
-    let mut ts = TextSystem::new(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+    let mut ts = TextSystem::with_config(
+        FontConfig::new()
+            .fonts(&[INTER, PLEX])
+            .families("Inter", "IBM Plex Mono")
+            .system_fonts(false),
+    );
     let hebr_a: Vec<char> = "שלום".chars().collect();
     let hebr_b: Vec<char> = "אב".chars().collect();
     let hebr_all: Vec<char> = "שלוםאב".chars().collect();
