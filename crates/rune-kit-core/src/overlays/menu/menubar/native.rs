@@ -5,13 +5,13 @@
 //! [`Menubar`] whenever [`rune::Cx::has_native_menubar`] is `false` (Linux desktop, web, and
 //! Windows custom-titlebar or borderless windows).
 
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use rune::{
     BoolHandler, Chord, Cx, El, ErasedMenuItem, KeyEvent, KeyHandler, Label, MenuItemAction,
     MenuLocation, StateAccess, Tx, TxHandler,
 };
-use rune_core::{FxBuildHasher, FxHashSet};
 
 use super::super::{Menu, MenuEntry, MenuItem as KitMenuItem};
 use super::{Menubar, MenubarMenu};
@@ -177,7 +177,7 @@ fn map_entries<S: 'static>(
     shortcuts: &mut CollectedShortcuts<S>,
 ) -> Vec<MenuEntry> {
     let ordered = order_entries(entries);
-    let mut used_keys: FxHashSet<String> = FxHashSet::with_capacity_and_hasher(ordered.len(), FxBuildHasher);
+    let mut used_keys: HashSet<String> = HashSet::with_capacity(ordered.len());
     let mut out = Vec::with_capacity(ordered.len());
 
     for (idx, item) in ordered.into_iter().enumerate() {
@@ -434,7 +434,7 @@ impl Menubar {
         let ctx = BuildCtx { bar_key: &bar_key, access: &access };
         let mut shortcuts = CollectedShortcuts::default();
         let mut slots = Vec::with_capacity(groups.len());
-        let mut used_menu_keys: FxHashSet<String> = FxHashSet::with_capacity_and_hasher(groups.len(), FxBuildHasher);
+        let mut used_menu_keys: HashSet<String> = HashSet::with_capacity(groups.len());
 
         for (top_idx, (name, group_items)) in groups.into_iter().enumerate() {
             let base_menu_key = top_menu_key(&bar_key, name);

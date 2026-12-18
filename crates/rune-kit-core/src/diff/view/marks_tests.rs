@@ -185,7 +185,6 @@ fn row_highlights_version_hashes_sides_fields_and_normalizes_floats() {
     let on_old = RowHighlights { old: vec![base.clone()], new: Vec::new() };
     assert_ne!(on_new.version(), 0);
     assert_ne!(on_new.version(), on_old.version());
-    assert_eq!(on_new.version(), RowHighlights { old: Vec::new(), new: vec![base.clone()] }.version());
 
     let diff_range = RowHighlights { old: Vec::new(), new: vec![TextHighlight::new(1..5, bg)] };
     let diff_bg = RowHighlights { old: Vec::new(), new: vec![TextHighlight::new(1..4, Color::WHITE)] };

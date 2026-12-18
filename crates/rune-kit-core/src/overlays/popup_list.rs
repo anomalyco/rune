@@ -2,6 +2,7 @@
 //! field, such as a chat composer's `@`-mention and `/`-command popovers, and the shared list
 //! inside [`crate::Combobox`].
 
+use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
@@ -621,7 +622,7 @@ impl<S: 'static> PopupList<S> {
     /// and any tracked reads inside the callback) is unchanged. Bump `version` whenever any
     /// existing row's known height changes.
     pub fn virtual_row_heights_version(mut self, version: impl Hash) -> Self {
-        let mut h = rune_motion::Fx::default();
+        let mut h = DefaultHasher::new();
         version.hash(&mut h);
         self.handlers.row_heights_version = Some(h.finish());
         self

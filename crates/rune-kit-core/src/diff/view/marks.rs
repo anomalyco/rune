@@ -43,7 +43,7 @@ impl RowHighlights {
         if self.old.is_empty() && self.new.is_empty() {
             return 0;
         }
-        let mut h = rune_motion::Fx::default();
+        let mut h = std::hash::DefaultHasher::new();
         self.old.len().hash(&mut h);
         for item in &self.old {
             hash_highlight(item, &mut h);
