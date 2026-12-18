@@ -65,7 +65,7 @@ use super::{Inh, InhCold, Node, RuntimeCore, ScaleMotion, ShiftNode, ShiftRec, f
 /// matched without comparing against the parent) and otherwise accepting an XOR transition of
 /// `(rigid_gliding, rigid_corr)`.
 /// Returns `(growth_bottom_changed, rigid_glide_changed, combined_base_xor)`.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[doc(hidden)] pub fn match_offscreen_shift_base(
     sr_base: u64,
     new_base: u64,
@@ -93,7 +93,7 @@ use super::{Inh, InhCold, Node, RuntimeCore, ScaleMotion, ShiftNode, ShiftRec, f
 
 /// True when an offscreen subtree inherits `(rigid_gliding, rigid_corr)` directly from its parent
 /// on both frames without containment resets, non-uniform scroll children, or scaled snap layers.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[doc(hidden)] pub fn offscreen_rigid_transition_ok(
     sr: ShiftRec,
     cur_parent_cold: &InhCold,
