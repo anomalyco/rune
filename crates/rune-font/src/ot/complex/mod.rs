@@ -44,7 +44,7 @@ pub(crate) fn preprocess(
     shaper: ComplexShaper,
     script: Tag,
     cmap: &Cmap<'_>,
-    outer_chars: (&[char], &[char]),
+    outer: OuterContext<'_>,
     glyphs: &mut Vec<GlyphInfo>,
     scratch: &mut Vec<GlyphInfo>,
     has_thai_ot: bool,
@@ -53,7 +53,8 @@ pub(crate) fn preprocess(
     match shaper {
         ComplexShaper::Default | ComplexShaper::Myanmar { is_v2: false } => Ok(()),
         ComplexShaper::Arabic { syriac } => {
-            arabic::apply_masks_with_context(glyphs, outer_chars.0, outer_chars.1, syriac);
+            let chars = outer.chars();
+            arabic::apply_masks_with_context(glyphs, chars.pre(), chars.post(), syriac);
             Ok(())
         }
         ComplexShaper::Hebrew => hebrew::reorder_marks(glyphs, scratch),
@@ -68,7 +69,7 @@ pub(crate) fn preprocess(
         ComplexShaper::Myanmar { is_v2: true } => myanmar::preprocess(glyphs, scratch),
         ComplexShaper::Tibetan => tibetan::preprocess(cmap, glyphs, scratch, max_len),
         ComplexShaper::Use => {
-            use_shaper::preprocess(script, cmap, outer_chars, glyphs, scratch, max_len)
+            use_shaper::preprocess(script, cmap, outer, glyphs, scratch, max_len)
         }
     }
 }

@@ -8,7 +8,7 @@ use crate::latin::ShapedGlyph;
 use crate::ot::aat::feat::has_ranged_aat_feature;
 use crate::ot::aat::{FeatureSelector, TAG_TRAK, collect_aat_selectors, select_aat_tables, step_budget};
 use crate::ot::buffer::{
-    BufferClusterLevel, DecodedContext, enforce_monotone_clusters, flip_rtl_to_native_ltr,
+    BufferClusterLevel, LazyContext, enforce_monotone_clusters, flip_rtl_to_native_ltr,
     is_non_decreasing_clusters, merge_grapheme_clusters, populate_glyphs, vec_bytes,
 };
 use crate::ot::complex::{self, ComplexShaper, collect_staged_lookups, glyph_mask};
@@ -536,8 +536,8 @@ impl ShapePlan {
             &mut buf.glyphs,
         )?;
         self.shape_slots(
-            TableView::new(font, None), &cmap, coords, BufferClusterLevel::MonotoneCharacters, &[],
-            &[], &[], None, buf,
+            TableView::new(font, None), &cmap, coords, BufferClusterLevel::MonotoneCharacters,
+            OuterContext::EMPTY, &[], None, buf,
         )?;
         try_reserve(&mut buf.output, buf.glyphs.len())?;
         try_reserve(&mut buf.masks, buf.glyphs.len())?;
@@ -577,9 +577,15 @@ impl ShapePlan {
             self.direction.is_rtl(),
             &mut buf.glyphs,
         )?;
-        self.shape_slots(
-            tv, &cmap, coords, cluster_level, pre_context, post_context, features, point_size, buf,
-        )
+        let decoded_ctx;
+        let outer = if pre_context.is_empty() && post_context.is_empty() {
+            OuterContext::EMPTY
+        } else {
+            decoded_ctx =
+                LazyContext::new(pre_context, post_context, &cmap, self.direction.is_rtl());
+            OuterContext::new(&decoded_ctx)
+        };
+        self.shape_slots(tv, &cmap, coords, cluster_level, outer, features, point_size, buf)
     }
 
     fn shape_slots(
@@ -588,8 +594,7 @@ impl ShapePlan {
         cmap: &Cmap<'_>,
         coords: &[F2Dot14],
         cluster_level: BufferClusterLevel,
-        pre_context: &[u32],
-        post_context: &[u32],
+        outer: OuterContext<'_>,
         features: &[Feature],
         point_size: Option<f32>,
         buf: &mut ShapeBuffer,
@@ -615,16 +620,6 @@ impl ShapePlan {
         )?;
         let has_fraction = self.ranged.apply_masks(&mut buf.glyphs, features, target_rtl, is_rtl);
 
-        let decoded_ctx = DecodedContext::decode(pre_context, post_context, cmap, target_rtl);
-        let outer = OuterContext {
-            pre: &decoded_ctx.pre_gids[..decoded_ctx.pre_len],
-            post: &decoded_ctx.post_gids[..decoded_ctx.post_len],
-        };
-        let outer_chars = (
-            &decoded_ctx.pre_chars[..decoded_ctx.pre_len],
-            &decoded_ctx.post_chars[..decoded_ctx.post_len],
-        );
-
         let input_len = buf.glyphs.len();
         let max_len = input_len
             .saturating_mul(MAX_GSUB_EXPANSION_FACTOR)
@@ -644,7 +639,7 @@ impl ShapePlan {
             }
         } else {
             complex::preprocess(
-                self.complex, self.script, cmap, outer_chars, &mut buf.glyphs,
+                self.complex, self.script, cmap, outer, &mut buf.glyphs,
                 &mut buf.complex_scratch, self.has_thai_ot, max_len,
             )?;
             let gsub = if self.gsub_lookups.is_empty() { None } else { tv.gsub()? };
@@ -795,5 +790,39 @@ impl ShapePlan {
             hide_default_ignorables(cmap, &mut buf.glyphs);
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shape_with_context(
+        &self,
+        font: &FontRef<'_>,
+        chars: &[(char, u32)],
+        ctx: &LazyContext<'_>,
+        buf: &mut ShapeBuffer,
+    ) -> Result<(), FontError> {
+        buf.clear();
+        let tv = TableView::new(font, None);
+        let cmap = tv.cmap()?;
+        populate_glyphs(
+            chars.iter().map(|&(c, cl)| (cl, c)),
+            &cmap,
+            self.direction.is_rtl(),
+            &mut buf.glyphs,
+        )?;
+        let outer = if ctx.is_empty() {
+            OuterContext::EMPTY
+        } else {
+            OuterContext::new(ctx)
+        };
+        self.shape_slots(
+            tv,
+            &cmap,
+            &[],
+            BufferClusterLevel::MonotoneCharacters,
+            outer,
+            &[],
+            None,
+            buf,
+        )
     }
 }

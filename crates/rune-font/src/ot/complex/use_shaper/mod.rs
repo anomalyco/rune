@@ -21,6 +21,7 @@ use crate::be::{GlyphId, Tag, tags, try_reserve};
 use crate::cmap::Cmap;
 use crate::error::FontError;
 use crate::ot::complex::{arabic, clear_syllables, glyph_mask, sort_marks_by_class};
+use crate::ot::context::OuterContext;
 use crate::ot::layout::{GlyphInfo, LookupEntry};
 
 pub use table::{USE_TABLE_BYTES, UseCategory, categorize};
@@ -155,7 +156,7 @@ fn decompose_split_marks(
 pub(crate) fn preprocess(
     script: Tag,
     cmap: &Cmap<'_>,
-    outer_chars: (&[char], &[char]),
+    outer: OuterContext<'_>,
     glyphs: &mut Vec<GlyphInfo>,
     scratch: &mut Vec<GlyphInfo>,
     max_len: usize,
@@ -164,7 +165,8 @@ pub(crate) fn preprocess(
     decompose_split_marks(cmap, glyphs, scratch, max_len)?;
     sort_marks_by_class(glyphs, scratch, rune_unicode::canonical_combining_class)?;
     if has_arabic_joining(script) {
-        arabic::apply_masks_with_context(glyphs, outer_chars.0, outer_chars.1, false);
+        let chars = outer.chars();
+        arabic::apply_masks_with_context(glyphs, chars.pre(), chars.post(), false);
         if script == tags::MONG {
             reorder::copy_mongolian_vs_masks(glyphs);
         }

@@ -2,6 +2,9 @@
 //! shaping context, and `i32`-quantized glyph positions.
 
 use alloc::vec::Vec;
+#[cfg(test)]
+use core::cell::Cell;
+use core::cell::OnceCell;
 
 use crate::be::{GlyphId, Tag, try_reserve};
 use crate::cmap::{Cmap, VariationGlyph};
@@ -506,58 +509,189 @@ pub(crate) fn is_non_decreasing_clusters(glyphs: &[Slot]) -> bool {
     glyphs.windows(2).all(|w| w[0].cluster <= w[1].cluster)
 }
 
-/// Decodes raw pre-context (nearest-first) and post-context (nearest-first) codepoints into
-/// logical-order `char` and `GlyphId` arrays for backtrack/lookahead and Arabic joining.
-pub(crate) struct DecodedContext {
-    pub pre_chars: [char; MAX_CONTEXT_CODEPOINTS],
-    pub pre_gids: [GlyphId; MAX_CONTEXT_CODEPOINTS],
-    pub pre_len: usize,
-    pub post_chars: [char; MAX_CONTEXT_CODEPOINTS],
-    pub post_gids: [GlyphId; MAX_CONTEXT_CODEPOINTS],
-    pub post_len: usize,
+/// Logical-order pre- and post-context characters decoded for Arabic/Syriac/USE joining without
+/// querying `cmap`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ContextChars {
+    pre: [char; MAX_CONTEXT_CODEPOINTS],
+    pre_len: usize,
+    post: [char; MAX_CONTEXT_CODEPOINTS],
+    post_len: usize,
 }
 
-impl DecodedContext {
-    pub fn decode(pre_rev: &[u32], post_fwd: &[u32], cmap: &Cmap<'_>, is_rtl: bool) -> Self {
-        let mut out = Self {
-            pre_chars: ['\0'; MAX_CONTEXT_CODEPOINTS],
-            pre_gids: [GlyphId::NOTDEF; MAX_CONTEXT_CODEPOINTS],
-            pre_len: pre_rev.len().min(MAX_CONTEXT_CODEPOINTS),
-            post_chars: ['\0'; MAX_CONTEXT_CODEPOINTS],
-            post_gids: [GlyphId::NOTDEF; MAX_CONTEXT_CODEPOINTS],
-            post_len: post_fwd.len().min(MAX_CONTEXT_CODEPOINTS),
+impl ContextChars {
+    pub const EMPTY: Self = Self {
+        pre: ['\0'; MAX_CONTEXT_CODEPOINTS],
+        pre_len: 0,
+        post: ['\0'; MAX_CONTEXT_CODEPOINTS],
+        post_len: 0,
+    };
+
+    #[inline]
+    pub fn pre(&self) -> &[char] {
+        &self.pre[..self.pre_len]
+    }
+
+    #[inline]
+    pub fn post(&self) -> &[char] {
+        &self.post[..self.post_len]
+    }
+}
+
+/// Lazily decodes raw pre-context (nearest-first) and post-context (nearest-first) codepoints into
+/// logical-order `GlyphId` arrays on first cross-boundary read, and decodes `char` arrays without
+/// querying `cmap` when a joining shaper inspects neighboring characters.
+#[derive(Debug)]
+pub(crate) struct LazyContext<'a> {
+    pre_rev: &'a [u32],
+    post_fwd: &'a [u32],
+    cmap: &'a Cmap<'a>,
+    pre_gids: OnceCell<[GlyphId; MAX_CONTEXT_CODEPOINTS]>,
+    post_gids: OnceCell<[GlyphId; MAX_CONTEXT_CODEPOINTS]>,
+    is_rtl: bool,
+    #[cfg(test)]
+    mapped_codepoints: Cell<usize>,
+    #[cfg(test)]
+    char_decodes: Cell<usize>,
+}
+
+impl<'a> LazyContext<'a> {
+    #[inline]
+    pub fn new(pre_rev: &'a [u32], post_fwd: &'a [u32], cmap: &'a Cmap<'a>, is_rtl: bool) -> Self {
+        let pre_len = pre_rev.len().min(MAX_CONTEXT_CODEPOINTS);
+        let post_len = post_fwd.len().min(MAX_CONTEXT_CODEPOINTS);
+        Self {
+            pre_rev: &pre_rev[..pre_len],
+            post_fwd: &post_fwd[..post_len],
+            cmap,
+            pre_gids: OnceCell::new(),
+            post_gids: OnceCell::new(),
+            is_rtl,
+            #[cfg(test)]
+            mapped_codepoints: Cell::new(0),
+            #[cfg(test)]
+            char_decodes: Cell::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn pre_gids(&self) -> &[GlyphId] {
+        if self.pre_rev.is_empty() {
+            return &[];
+        }
+        let gids = match self.pre_gids.get() {
+            Some(gids) => gids,
+            None => self.init_pre_gids(),
         };
-        for (dst_idx, &cp) in pre_rev.iter().take(out.pre_len).rev().enumerate() {
-            let (ch, gid) = map_ctx_cp(cp, cmap, is_rtl);
-            out.pre_chars[dst_idx] = ch;
-            out.pre_gids[dst_idx] = gid;
+        &gids[..self.pre_rev.len()]
+    }
+
+    #[inline]
+    pub fn post_gids(&self) -> &[GlyphId] {
+        if self.post_fwd.is_empty() {
+            return &[];
         }
-        for (dst_idx, &cp) in post_fwd.iter().take(out.post_len).enumerate() {
-            let (ch, gid) = map_ctx_cp(cp, cmap, is_rtl);
-            out.post_chars[dst_idx] = ch;
-            out.post_gids[dst_idx] = gid;
+        let gids = match self.post_gids.get() {
+            Some(gids) => gids,
+            None => self.init_post_gids(),
+        };
+        &gids[..self.post_fwd.len()]
+    }
+
+    #[inline]
+    pub fn chars(&self) -> ContextChars {
+        let mut out = ContextChars {
+            pre: ['\0'; MAX_CONTEXT_CODEPOINTS],
+            pre_len: self.pre_rev.len(),
+            post: ['\0'; MAX_CONTEXT_CODEPOINTS],
+            post_len: self.post_fwd.len(),
+        };
+        for (dst, &cp) in out.pre.iter_mut().zip(self.pre_rev.iter().rev()) {
+            *dst = char::from_u32(cp).unwrap_or('\u{FFFD}');
         }
+        for (dst, &cp) in out.post.iter_mut().zip(self.post_fwd.iter()) {
+            *dst = char::from_u32(cp).unwrap_or('\u{FFFD}');
+        }
+        #[cfg(test)]
+        self.char_decodes.set(self.char_decodes.get() + 1);
         out
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_pre_gids(&self) -> &[GlyphId; MAX_CONTEXT_CODEPOINTS] {
+        self.pre_gids.get_or_init(|| {
+            let mut out = [GlyphId::NOTDEF; MAX_CONTEXT_CODEPOINTS];
+            for (dst, &cp) in out.iter_mut().zip(self.pre_rev.iter().rev()) {
+                *dst = map_ctx_gid(cp, self.cmap, self.is_rtl);
+            }
+            #[cfg(test)]
+            self.mapped_codepoints
+                .set(self.mapped_codepoints.get() + self.pre_rev.len());
+            out
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_post_gids(&self) -> &[GlyphId; MAX_CONTEXT_CODEPOINTS] {
+        self.post_gids.get_or_init(|| {
+            let mut out = [GlyphId::NOTDEF; MAX_CONTEXT_CODEPOINTS];
+            for (dst, &cp) in out.iter_mut().zip(self.post_fwd.iter()) {
+                *dst = map_ctx_gid(cp, self.cmap, self.is_rtl);
+            }
+            #[cfg(test)]
+            self.mapped_codepoints
+                .set(self.mapped_codepoints.get() + self.post_fwd.len());
+            out
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pre_rev.is_empty() && self.post_fwd.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_pre_decoded(&self) -> bool {
+        self.pre_gids.get().is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_post_decoded(&self) -> bool {
+        self.post_gids.get().is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mapped_codepoints(&self) -> usize {
+        self.mapped_codepoints.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn char_decodes(&self) -> usize {
+        self.char_decodes.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn decode_eager(&self) {
+        let _ = self.pre_gids();
+        let _ = self.post_gids();
     }
 }
 
 #[inline]
-fn map_ctx_cp(cp: u32, cmap: &Cmap<'_>, is_rtl: bool) -> (char, GlyphId) {
+fn map_ctx_gid(cp: u32, cmap: &Cmap<'_>, is_rtl: bool) -> GlyphId {
     let Some(ch) = char::from_u32(cp) else {
-        return (
-            '\u{FFFD}',
-            cmap.map_codepoint(cp).unwrap_or(GlyphId::NOTDEF),
-        );
+        return cmap.map_codepoint(cp).unwrap_or(GlyphId::NOTDEF);
     };
-    let mapped = if is_rtl {
-        rune_unicode::bidi_mirroring_glyph(ch)
+    if is_rtl
+        && let Some(gid) = rune_unicode::bidi_mirroring_glyph(ch)
             .mirroring_glyph
-            .filter(|&m| cmap.map(m).is_some())
-            .unwrap_or(ch)
-    } else {
-        ch
-    };
-    (ch, cmap.map(mapped).unwrap_or(GlyphId::NOTDEF))
+            .and_then(|m| cmap.map(m))
+    {
+        return gid;
+    }
+    cmap.map(ch).unwrap_or(GlyphId::NOTDEF)
 }
 /// Maps an iterator of `(cluster, char)` into internal shaping slots with RTL mirroring and
 /// variation-selector (`cmap` format 14) folding.
