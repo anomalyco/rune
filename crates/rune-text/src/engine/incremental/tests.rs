@@ -492,3 +492,420 @@ fn stage1_contextual_face_audit_certifies_clean_ascii_and_rejects_harfrust_windo
         "contextual face without AsciiShapeTable certification must fail closed to full-run shaping",
     );
 }
+
+fn expected_builder_bytes(b: &ShapedParagraphBuilder) -> usize {
+    fn vb<T>(v: &Vec<T>) -> usize {
+        v.capacity().saturating_mul(std::mem::size_of::<T>())
+    }
+    let ShapedParagraphBuilder {
+        text_len: _,
+        base_level: _,
+        quantize: _,
+        runs,
+        run_style_indices,
+        clusters,
+        glyphs,
+        faces,
+        font_metrics,
+        normalized_coords,
+        span_metrics,
+        span_flags,
+        style_span_ids,
+        cluster_style_indices,
+        has_multi_span_cluster: _,
+        ligature_advances,
+        large_cluster_byte_lens,
+        large_cluster_glyph_lens,
+        large_run_coords,
+        para_base_levels,
+        l1_resettable_clusters,
+        isolate_events,
+    } = b;
+    std::mem::size_of::<ShapedParagraphBuilder>()
+        + vb(runs)
+        + vb(run_style_indices)
+        + vb(clusters)
+        + vb(glyphs)
+        + vb(faces)
+        + vb(font_metrics)
+        + vb(normalized_coords)
+        + vb(span_metrics)
+        + vb(span_flags)
+        + vb(style_span_ids)
+        + vb(cluster_style_indices)
+        + vb(ligature_advances)
+        + vb(large_cluster_byte_lens)
+        + vb(large_cluster_glyph_lens)
+        + vb(large_run_coords)
+        + vb(para_base_levels)
+        + vb(l1_resettable_clusters)
+        + vb(isolate_events)
+}
+
+fn plain_ltr_params<'a>(
+    old_shaped: &'a ShapedParagraph,
+    old_text: &'a str,
+    new_text: &'a str,
+    edit_start: usize,
+    old_edit_end: usize,
+    new_edit_end: usize,
+    default_span: &'a SpanInput<'a>,
+) -> IncrementalShapeParams<'a> {
+    IncrementalShapeParams {
+        old_shaped,
+        old_text,
+        new_text,
+        edit_start,
+        old_edit_end,
+        new_edit_end,
+        default_span,
+        default_style_idx: 0,
+        base_direction: BaseDirection::Ltr,
+        mode: AnalysisMode::default(),
+        line_break: LineBreakConfig::default(),
+        whole_text_is_plain_ascii: true,
+        has_bidi: false,
+        has_brackets_or_explicit: false,
+        verified_faces: None,
+        old_certified_ascii_table: None,
+    }
+}
+
+#[test]
+fn stage1_window_builder_reused_accounted_shrunk_and_cleared() {
+    let fresh = Shaper::new();
+    assert!(fresh.window_builder.is_none());
+    assert_eq!(fresh.window_builder_retained_bytes(), 0);
+    assert_eq!(fresh.retained_bytes(), 0);
+
+    let (fonts, sans) = make_collection();
+    let span = default_span(&sans, 14.0);
+    let mid = 1_024;
+
+    for ascii_fast in [true, false] {
+        let mut scratch = EngineScratch::new();
+        scratch.shaper.ascii_fast_path = ascii_fast;
+        let mut text = "a".repeat(2_048);
+        let mut cur = scratch.shape_paragraph(
+            &text,
+            &span,
+            &[],
+            &[],
+            &[],
+            BaseDirection::Ltr,
+            AnalysisMode::default(),
+            LineBreakConfig::default(),
+            true,
+            &fonts,
+        );
+        assert!(
+            scratch.shaper.window_builder.is_none(),
+            "static shape_paragraph must stay lazy",
+        );
+        assert_eq!(scratch.shaper.window_builder_retained_bytes(), 0);
+
+        let mut next = text.clone();
+        next.replace_range(mid..mid + 1, "n");
+        let params = plain_ltr_params(&cur, &text, &next, mid, mid + 1, mid + 1, &span);
+        let out = scratch
+            .try_shape_incremental(&fonts, &params)
+            .expect("first incremental hit");
+        let cold = shape_cold(&fonts, &span, &next, BaseDirection::Ltr, ascii_fast);
+        assert_shaped_eq_0ulp(
+            &format!("wb_reuse ascii_fast={ascii_fast} init"),
+            &out.shaped,
+            &cold,
+        );
+        text = next;
+        cur = out.shaped;
+
+        let b = scratch
+            .shaper
+            .window_builder
+            .as_deref()
+            .expect("window_builder allocated");
+        let box_ptr = std::ptr::from_ref(b);
+        let runs_id = (b.runs.as_ptr(), b.runs.capacity());
+        let run_style_id = (b.run_style_indices.as_ptr(), b.run_style_indices.capacity());
+        let clusters_id = (b.clusters.as_ptr(), b.clusters.capacity());
+        let glyphs_id = (b.glyphs.as_ptr(), b.glyphs.capacity());
+        let faces_id = (b.faces.as_ptr(), b.faces.capacity());
+        let metrics_id = (b.font_metrics.as_ptr(), b.font_metrics.capacity());
+        assert!(
+            runs_id.1 > 0
+                && run_style_id.1 > 0
+                && clusters_id.1 > 0
+                && faces_id.1 > 0
+                && metrics_id.1 > 0
+        );
+        let expected_wb = expected_builder_bytes(b);
+        assert_eq!(scratch.shaper.window_builder_retained_bytes(), expected_wb);
+
+        let with_wb = scratch.shaper.retained_bytes();
+        let saved = scratch.shaper.window_builder.take();
+        assert_eq!(with_wb - scratch.shaper.retained_bytes(), expected_wb);
+        scratch.shaper.window_builder = saved;
+        assert!(crate::engine::shaper::total_retained_bytes() >= with_wb);
+
+        for (step, ch) in ["h", "m", "n", "o"].into_iter().enumerate() {
+            let mut next = text.clone();
+            next.replace_range(mid..mid + 1, ch);
+            let params = plain_ltr_params(&cur, &text, &next, mid, mid + 1, mid + 1, &span);
+            let out = scratch
+                .try_shape_incremental(&fonts, &params)
+                .expect("warm incremental hit");
+            let cold = shape_cold(&fonts, &span, &next, BaseDirection::Ltr, ascii_fast);
+            assert_shaped_eq_0ulp(
+                &format!("wb_reuse ascii_fast={ascii_fast} step={step}"),
+                &out.shaped,
+                &cold,
+            );
+            text = next;
+            cur = out.shaped;
+
+            let b = scratch
+                .shaper
+                .window_builder
+                .as_deref()
+                .expect("window_builder retained");
+            assert_eq!(std::ptr::from_ref(b), box_ptr);
+            assert_eq!((b.runs.as_ptr(), b.runs.capacity()), runs_id);
+            assert_eq!(
+                (b.run_style_indices.as_ptr(), b.run_style_indices.capacity()),
+                run_style_id,
+            );
+            assert_eq!((b.clusters.as_ptr(), b.clusters.capacity()), clusters_id);
+            assert_eq!((b.glyphs.as_ptr(), b.glyphs.capacity()), glyphs_id);
+            assert_eq!((b.faces.as_ptr(), b.faces.capacity()), faces_id);
+            assert_eq!(
+                (b.font_metrics.as_ptr(), b.font_metrics.capacity()),
+                metrics_id
+            );
+            assert_eq!(scratch.shaper.retained_bytes(), with_wb);
+        }
+
+        // Dirty metadata and oversized capacity (> 4,096) are reset and shrunk on the next call.
+        let b = scratch
+            .shaper
+            .window_builder
+            .as_deref_mut()
+            .expect("window_builder mut");
+        b.clusters.reserve(16_384);
+        assert!(b.clusters.capacity() > 4_096);
+        b.has_multi_span_cluster = true;
+        b.l1_resettable_clusters.push(0);
+        b.isolate_events.push((0, 1));
+        b.para_base_levels.push((0, BidiLevel::new(1)));
+
+        let mut next = text.clone();
+        next.replace_range(mid..mid + 1, "r");
+        let params = plain_ltr_params(&cur, &text, &next, mid, mid + 1, mid + 1, &span);
+        let out = scratch
+            .try_shape_incremental(&fonts, &params)
+            .expect("hit after reset");
+        let cold = shape_cold(&fonts, &span, &next, BaseDirection::Ltr, ascii_fast);
+        assert_shaped_eq_0ulp(
+            &format!("wb_reset ascii_fast={ascii_fast}"),
+            &out.shaped,
+            &cold,
+        );
+        text = next;
+        cur = out.shaped;
+
+        let b = scratch
+            .shaper
+            .window_builder
+            .as_deref()
+            .expect("window_builder retained");
+        assert!(
+            b.clusters.capacity() <= 4_096,
+            "oversized vec must shrink (got {})",
+            b.clusters.capacity(),
+        );
+        assert!(!b.has_multi_span_cluster);
+        assert!(b.l1_resettable_clusters.is_empty());
+        assert!(b.isolate_events.is_empty());
+        assert!(b.para_base_levels.is_empty());
+        assert_eq!(
+            scratch.shaper.window_builder_retained_bytes(),
+            expected_builder_bytes(b),
+        );
+
+        // Failing window shaping restores and clears the pooled builder rather than dropping it.
+        let box_before_fail = std::ptr::from_ref(b);
+        scratch.analyzer.analyze_window(
+            &text,
+            0..16,
+            BaseDirection::Ltr,
+            AnalysisMode::default(),
+            LineBreakConfig::default(),
+            &[],
+            true,
+            &mut scratch.analysis,
+        );
+        assert!(
+            scratch
+                .shaper
+                .shape_window(
+                    text.len() as u32,
+                    cur.base_level,
+                    cur.quantize,
+                    &text,
+                    0..16,
+                    &scratch.analysis,
+                    &span,
+                    &fonts,
+                    Some(&[]),
+                    false,
+                )
+                .is_none(),
+            "empty verified_faces must reject window shaping",
+        );
+        let b = scratch
+            .shaper
+            .window_builder
+            .as_deref()
+            .expect("builder restored on failure");
+        assert_eq!(std::ptr::from_ref(b), box_before_fail);
+        assert!(b.runs.is_empty() && b.clusters.is_empty() && b.faces.is_empty());
+
+        scratch.shaper.clear_caches();
+        assert!(scratch.shaper.window_builder.is_none());
+        assert_eq!(scratch.shaper.window_builder_retained_bytes(), 0);
+        assert_eq!(scratch.shaper.retained_bytes(), 0);
+    }
+}
+
+#[test]
+fn stage1_window_builder_resets_across_outer_pad_retry() {
+    let (fonts, sans) = make_collection();
+    let span = default_span(&sans, 14.0);
+    let old_text = "a".repeat(2_048);
+    let mid = 1_024;
+    let mut new_text = old_text.clone();
+    new_text.replace_range(mid..mid + 1, "h");
+
+    let mut scratch = EngineScratch::new();
+    scratch.shaper.ascii_fast_path = false;
+    let mut old_shaped = scratch.shape_paragraph(
+        &old_text,
+        &span,
+        &[],
+        &[],
+        &[],
+        BaseDirection::Ltr,
+        AnalysisMode::default(),
+        LineBreakConfig::default(),
+        true,
+        &fonts,
+    );
+
+    let mut warm_text = old_text.clone();
+    warm_text.replace_range(mid..mid + 1, "n");
+    let warm_params = plain_ltr_params(
+        &old_shaped,
+        &old_text,
+        &warm_text,
+        mid,
+        mid + 1,
+        mid + 1,
+        &span,
+    );
+    let _ = scratch
+        .try_shape_incremental(&fonts, &warm_params)
+        .expect("warm incremental hit");
+    let box_ptr = std::ptr::from_ref(
+        scratch
+            .shaper
+            .window_builder
+            .as_deref()
+            .expect("pooled builder"),
+    );
+
+    // Perturb the entire OUTER_PADS[0] (96) left seam collar so pass 0 fails seam verification
+    // and retries with OUTER_PADS[1] (384) against the same pooled builder.
+    for c in &mut Arc::get_mut(&mut old_shaped)
+        .expect("unique old_shaped")
+        .clusters[920..=996]
+    {
+        c.advance += 1.0;
+    }
+    let before_harf = scratch.shaper.harf_bytes_submitted();
+    let retry_params = plain_ltr_params(
+        &old_shaped,
+        &old_text,
+        &new_text,
+        mid,
+        mid + 1,
+        mid + 1,
+        &span,
+    );
+    let out = scratch
+        .try_shape_incremental(&fonts, &retry_params)
+        .expect("retry pass must succeed");
+    let harf_delta = scratch.shaper.harf_bytes_submitted() - before_harf;
+    assert!(
+        out.diff_start_byte < mid - OUTER_PADS[0],
+        "expected expansion past OUTER_PADS[0]",
+    );
+    assert!(
+        harf_delta > 2 * OUTER_PADS[1],
+        "expected both OUTER_PADS passes to run (got {harf_delta})",
+    );
+
+    let b = scratch
+        .shaper
+        .window_builder
+        .as_deref()
+        .expect("builder retained after retry");
+    assert_eq!(std::ptr::from_ref(b), box_ptr);
+    assert!(
+        b.clusters.len() < harf_delta,
+        "builder must reset between OUTER_PADS passes",
+    );
+    assert_eq!(
+        scratch.shaper.window_builder_retained_bytes(),
+        expected_builder_bytes(b),
+    );
+
+    let cold = shape_cold(&fonts, &span, &new_text, BaseDirection::Ltr, false);
+    assert_shaped_eq_0ulp("outer_pad_retry_pooled_builder", &out.shaped, &cold);
+}
+
+#[test]
+fn dirty_advances_inline_dedup_and_heap_spill_parity() {
+    let mut d = splice::DirtyAdvances::new();
+    assert!(d.as_slice().is_empty());
+    assert!(matches!(d, splice::DirtyAdvances::Inline { .. }));
+
+    for idx in [3, 1, 3, 4, 1, 2] {
+        d.push(idx);
+    }
+    assert_eq!(d.as_slice(), [3, 1, 4, 2]);
+    assert!(matches!(d, splice::DirtyAdvances::Inline { .. }));
+
+    d.push(9);
+    assert_eq!(d.as_slice(), [3, 1, 4, 2, 9]);
+    assert!(matches!(d, splice::DirtyAdvances::Heap(_)));
+
+    for idx in [3, 9, 7, 0] {
+        d.push(idx);
+    }
+    assert_eq!(d.as_slice(), [3, 1, 4, 2, 9, 7, 0]);
+
+    let mut rng = XorShift64(0xD1A7_0082_0001);
+    let mut dut = splice::DirtyAdvances::new();
+    let mut oracle: Vec<usize> = Vec::new();
+    for _ in 0..64 {
+        let idx = rng.range(16);
+        dut.push(idx);
+        if !oracle.contains(&idx) {
+            oracle.push(idx);
+        }
+        assert_eq!(dut.as_slice(), oracle.as_slice());
+        assert_eq!(
+            matches!(dut, splice::DirtyAdvances::Heap(_)),
+            oracle.len() > 4,
+        );
+    }
+}

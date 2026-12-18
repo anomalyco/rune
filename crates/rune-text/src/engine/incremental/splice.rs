@@ -12,6 +12,53 @@ use super::super::shaped::{
 use super::super::unicode::Whitespace;
 use super::super::FontMetrics;
 
+/// Stack-backed deduplicated list of run indices whose `advance` must be recomputed after splicing.
+/// Most splices dirty at most 4 seam runs (avoiding a heap allocation); larger bursts spill to a
+/// `Vec` while preserving insertion order and deduplication.
+pub(super) enum DirtyAdvances {
+    Inline { buf: [usize; 4], len: u8 },
+    Heap(Vec<usize>),
+}
+
+impl DirtyAdvances {
+    #[inline]
+    pub(super) const fn new() -> Self {
+        Self::Inline {
+            buf: [0; 4],
+            len: 0,
+        }
+    }
+
+    /// Appends `idx` if not already present, preserving insertion order.
+    #[inline]
+    pub(super) fn push(&mut self, idx: usize) {
+        if self.as_slice().contains(&idx) {
+            return;
+        }
+        match self {
+            Self::Inline { buf, len } if (*len as usize) < buf.len() => {
+                buf[*len as usize] = idx;
+                *len += 1;
+            }
+            Self::Inline { buf, len } => {
+                let mut heap = Vec::with_capacity((*len as usize) + 4);
+                heap.extend_from_slice(&buf[..*len as usize]);
+                heap.push(idx);
+                *self = Self::Heap(heap);
+            }
+            Self::Heap(heap) => heap.push(idx),
+        }
+    }
+
+    #[inline]
+    pub(super) fn as_slice(&self) -> &[usize] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len as usize],
+            Self::Heap(heap) => heap.as_slice(),
+        }
+    }
+}
+
 /// Lossless byte length of cluster `ci` inside a [`ShapedParagraphBuilder`].
 #[inline]
 pub(super) fn win_cluster_byte_len(win: &ShapedParagraphBuilder, ci: usize) -> usize {
@@ -453,12 +500,7 @@ pub(super) fn splice_shaped_paragraph(
     //    `advance`; every split or coalesced run is recorded in `dirty_advances` and recomputed
     //    left-to-right once the spliced `ligature_advances` table is ready for 0-ULP parity.
     let mut emitter = RunEmitter::from_old(old, old.runs.len() + win.runs.len());
-    let mut dirty_advances: Vec<usize> = Vec::with_capacity(4);
-    let mark_dirty = |list: &mut Vec<usize>, idx: usize| {
-        if !list.contains(&idx) {
-            list.push(idx);
-        }
-    };
+    let mut dirty_advances = DirtyAdvances::new();
     let start_ri = old.runs.partition_point(|r| (r.cluster_end as usize) <= old_right_seam);
 
     // 4a. Prefix runs overlapping 0..left_seam (strictly verbatim; no prefix coalescing).
@@ -481,7 +523,7 @@ pub(super) fn splice_shaped_paragraph(
             split.glyph_end = old_prefix_glyph_end as u32;
             let idx = emitter.runs.len();
             emitter.push_verbatim(split, style_idx, coords);
-            mark_dirty(&mut dirty_advances, idx);
+            dirty_advances.push(idx);
             break;
         }
     }
@@ -525,13 +567,13 @@ pub(super) fn splice_shaped_paragraph(
             if let Some((idx, coalesced)) = emitter.push_or_coalesce(nr, default_style_idx, coords)
                 && (coalesced || is_split)
             {
-                mark_dirty(&mut dirty_advances, idx);
+                dirty_advances.push(idx);
             }
         } else {
             let idx = emitter.runs.len();
             emitter.push_verbatim(nr, default_style_idx, coords);
             if is_split {
-                mark_dirty(&mut dirty_advances, idx);
+                dirty_advances.push(idx);
             }
         }
         is_first_mid = false;
@@ -563,7 +605,7 @@ pub(super) fn splice_shaped_paragraph(
             nr.glyph_start = shift_u32(old_suffix_glyph_start as u32, suffix_glyph_delta)?;
             nr.glyph_end = shift_u32(run.glyph_end, suffix_glyph_delta)?;
             if let Some((idx, _)) = emitter.push_or_coalesce(nr, style_idx, coords) {
-                mark_dirty(&mut dirty_advances, idx);
+                dirty_advances.push(idx);
             }
         }
         if old_first_suffix_ri.is_none() {
@@ -636,7 +678,7 @@ pub(super) fn splice_shaped_paragraph(
     // Recompute every split/coalesced run's advance in exact left-to-right `Shaper` order
     // (0-ULP parity with `emit_harfrust_slice` / `emit_clean_ascii_slice`); untouched runs retain
     // their original `advance` verbatim.
-    for idx in dirty_advances {
+    for &idx in dirty_advances.as_slice() {
         let r = &mut emitter.runs[idx];
         r.advance = sum_cluster_advances(
             &clusters,

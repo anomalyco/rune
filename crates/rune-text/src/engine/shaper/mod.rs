@@ -92,6 +92,7 @@ pub struct Shaper {
     char_offsets_scratch: Vec<usize>,
     segments_scratch: Vec<window::ItemizedSegment>,
     box_splits_scratch: Vec<usize>,
+    pub(super) window_builder: Option<Box<ShapedParagraphBuilder>>,
     pub(crate) pre_trak_scratch: Vec<(Range<usize>, f32)>,
     /// `(shaped_epoch, collection_epoch)` that last required a fallback-`trak` retry.
     pub(crate) fallback_trak_retry_epoch: Option<(u64, u64)>,
@@ -133,6 +134,7 @@ impl Shaper {
             char_offsets_scratch: Vec::new(),
             segments_scratch: Vec::new(),
             box_splits_scratch: Vec::new(),
+            window_builder: None,
             pre_trak_scratch: Vec::new(),
             fallback_trak_retry_epoch: None,
             peak_buffer_chars: 0,
@@ -207,6 +209,7 @@ impl Shaper {
         drop_vec(&mut self.char_offsets_scratch);
         drop_vec(&mut self.segments_scratch);
         drop_vec(&mut self.box_splits_scratch);
+        self.window_builder = None;
         drop_vec(&mut self.pre_trak_scratch);
         self.fallback_trak_retry_epoch = None;
         self.sync_retained_bytes();
@@ -238,7 +241,7 @@ impl Shaper {
             + self.segments_scratch.capacity() * std::mem::size_of::<window::ItemizedSegment>()
             + self.box_splits_scratch.capacity() * std::mem::size_of::<usize>()
             + self.pre_trak_scratch.capacity() * std::mem::size_of::<(Range<usize>, f32)>()
-            + unicode_buffer_bytes
+            + unicode_buffer_bytes + self.window_builder_retained_bytes()
     }
 
     fn sync_retained_bytes(&mut self) {
