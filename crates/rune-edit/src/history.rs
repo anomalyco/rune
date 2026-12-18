@@ -232,6 +232,22 @@ impl Meta {
     }
 }
 
+/// Volatile-zeroizes any owned string payload inside a `Link`, `Pill`, or `Color` mark.
+pub(super) fn wipe_mark_range(r: &mut MarkRange) {
+    if let Mark::Link(s) | Mark::Pill(s) | Mark::Color(s) = &mut r.mark {
+        crate::wipe(s);
+    }
+}
+
+/// Volatile-zeroizes mark string payloads when `marks` is the sole remaining `Arc` owner.
+pub(super) fn wipe_unique_marks(marks: &mut SharedSlice<MarkRange>) {
+    if let Some(slice) = marks.get_mut() {
+        for r in slice {
+            wipe_mark_range(r);
+        }
+    }
+}
+
 /// One sorted, UTF-8-trimmed text replacement inside a [`Change`], positioned in the step's
 /// before-document byte coordinates. Consecutive hunks are strictly disjoint
 /// (`prev.at + prev.removed.len() < next.at`) and satisfy `removed != inserted`.
@@ -274,6 +290,11 @@ impl Change {
 
     pub(super) fn bytes(&self) -> usize {
         self.text_bytes() + self.before.bytes() + self.after.unshared_bytes(&self.before)
+    }
+
+    pub(super) fn wipe_unique_marks(&mut self) {
+        wipe_unique_marks(&mut self.before.marks);
+        wipe_unique_marks(&mut self.after.marks);
     }
 
     /// The step from `before` to `after`.
@@ -447,7 +468,10 @@ impl History {
     /// single newest-to-oldest pass, always keeping the newest step.
     pub(super) fn trim(&mut self) {
         while self.undo.len() > HISTORY_STEPS {
-            if let Some(evicted) = self.undo.pop_front() { self.sub_bytes(evicted.bytes()); }
+            if let Some(mut evicted) = self.undo.pop_front() {
+                self.sub_bytes(evicted.bytes());
+                evicted.wipe_unique_marks();
+            }
         }
         if self.undo.len() <= 1 || self.bytes <= HISTORY_BYTES || self.bytes <= self.trim_after_bytes {
             return;
@@ -476,7 +500,10 @@ impl History {
             total = total.saturating_add(extra);
         }
         for _ in 0..drop_count {
-            if let Some(evicted) = self.undo.pop_front() { self.bytes -= evicted.bytes(); }
+            if let Some(mut evicted) = self.undo.pop_front() {
+                self.bytes -= evicted.bytes();
+                evicted.wipe_unique_marks();
+            }
         }
         self.trim_after_bytes = self.bytes.saturating_add(HISTORY_BYTES.saturating_sub(total));
     }

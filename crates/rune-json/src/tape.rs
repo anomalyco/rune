@@ -140,16 +140,19 @@ impl Tape {
         self.unique_keys = false;
     }
 
-    /// Clears the parsed tape and scratch buffers and returns the
-    /// escaped-string arena with its allocation intact (for example, so a
-    /// caller can volatile-zeroize it before freeing it).
+    /// Clears scratch state and returns `(words, arena)` with both heap
+    /// allocations intact (for example, so a caller can volatile-zeroize
+    /// numeric tape words and escaped strings across their full capacity before
+    /// freeing them, including after a parse error cleared their lengths).
     #[must_use]
-    pub fn clear_and_take_arena(&mut self) -> String {
-        self.words.clear();
+    pub fn clear_and_take_buffers(&mut self) -> (Vec<u64>, String) {
         self.frames.clear();
         self.keys.clear();
         self.unique_keys = false;
-        core::mem::take(&mut self.arena)
+        (
+            core::mem::take(&mut self.words),
+            core::mem::take(&mut self.arena),
+        )
     }
 
     /// Shrinks internal buffers to fit their current contents.

@@ -2,10 +2,14 @@
 //! `restore_history_json`, `restore_history_json_str`). Version 2 stores each step's text diff
 //! and metadata; version 1 stored full document snapshots and is still accepted on restore.
 
+use rune_core::zeroize::Zeroize;
 use rune_json::{Node, ParseOptions, Tape, Value, json};
 
 use super::*;
-use crate::history::{Change, History, Hunk, Meta, Snapshot, shared, shift_offset, update_delta};
+use crate::history::{
+    Change, History, Hunk, Meta, Snapshot, shared, shift_offset, update_delta, wipe_mark_range,
+    wipe_unique_marks,
+};
 
 const HISTORY_FORMAT: u64 = 2;
 /// Upper bound on total JSON values accepted by [`TextEdit::restore_history_json_str`].
@@ -14,14 +18,98 @@ const HISTORY_FORMAT: u64 = 2;
 /// plus per-step overhead while bounding untrusted payloads.
 const MAX_HISTORY_JSON_VALUES: usize = 1 << 20;
 
-/// Drops a parsed [`Tape`] after volatile-zeroizing its escaped-string arena (including spare
-/// capacity retained after `Tape::clear` on parse errors).
+fn wipe_tape_buffers(words: &mut Vec<u64>, arena: &mut String) {
+    words.zeroize();
+    wipe(arena);
+}
+
+/// Drops a parsed [`Tape`] after volatile-zeroizing both its numeric/tagged tape words and
+/// escaped-string arena (including spare capacity retained after `Tape::clear` on parse errors).
 struct ZeroizingTape(Tape);
 
 impl Drop for ZeroizingTape {
     fn drop(&mut self) {
-        let mut arena = self.0.clear_and_take_arena();
-        wipe(&mut arena);
+        let (mut words, mut arena) = self.0.clear_and_take_buffers();
+        wipe_tape_buffers(&mut words, &mut arena);
+    }
+}
+
+/// Types whose uniquely owned metadata mark strings (`Link`, `Pill`, `Color`) can be
+/// volatile-zeroized before discard.
+trait Wipe {
+    fn wipe(&mut self);
+}
+
+impl Wipe for MarkRange {
+    fn wipe(&mut self) {
+        wipe_mark_range(self);
+    }
+}
+
+impl Wipe for Meta {
+    fn wipe(&mut self) {
+        wipe_unique_marks(&mut self.marks);
+    }
+}
+
+impl Wipe for Snapshot {
+    fn wipe(&mut self) {
+        wipe_unique_marks(&mut self.marks);
+    }
+}
+
+impl Wipe for Change {
+    fn wipe(&mut self) {
+        self.wipe_unique_marks();
+    }
+}
+
+impl Wipe for Step {
+    fn wipe(&mut self) {
+        self.0.wipe();
+    }
+}
+
+impl<T: Wipe> Wipe for Vec<T> {
+    fn wipe(&mut self) {
+        for item in self {
+            item.wipe();
+        }
+    }
+}
+
+/// Wipes its inner value on drop unless disarmed with [`Self::into_inner`].
+struct WipeGuard<T: Wipe>(Option<T>);
+
+impl<T: Wipe> WipeGuard<T> {
+    fn new(value: T) -> Self {
+        Self(Some(value))
+    }
+
+    fn into_inner(mut self) -> T {
+        self.0.take().expect("WipeGuard already taken")
+    }
+}
+
+impl<T: Wipe> std::ops::Deref for WipeGuard<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.0.as_ref().expect("WipeGuard already taken")
+    }
+}
+
+impl<T: Wipe> std::ops::DerefMut for WipeGuard<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.0.as_mut().expect("WipeGuard already taken")
+    }
+}
+
+impl<T: Wipe> Drop for WipeGuard<T> {
+    fn drop(&mut self) {
+        if let Some(value) = &mut self.0 {
+            value.wipe();
+        }
     }
 }
 
@@ -124,7 +212,11 @@ impl<'a> JsonNode<'a> for Node<'a> {
 /// A stored step and the block-line counts of its before and after sides (`None` when unstated).
 type Step = (Change, [Option<usize>; 2]);
 /// A restored document and its undo and redo steps.
-type Parsed = (Zeroizing<String>, Vec<Step>, Vec<Step>);
+type Parsed = (
+    Zeroizing<String>,
+    WipeGuard<Vec<Step>>,
+    WipeGuard<Vec<Step>>,
+);
 
 impl TextEdit {
     /// The undo and redo history as JSON, for an app to keep past a restart and give back with
@@ -222,8 +314,20 @@ impl TextEdit {
         if !chain_holds(&doc, &undo_parsed, &redo_parsed) {
             return false;
         }
-        let mut undo: Vec<Change> = undo_parsed.into_iter().map(|p| p.0).collect();
-        let mut redo: Vec<Change> = redo_parsed.into_iter().map(|p| p.0).collect();
+        let mut undo = WipeGuard::new(
+            undo_parsed
+                .into_inner()
+                .into_iter()
+                .map(|p| p.0)
+                .collect::<Vec<Change>>(),
+        );
+        let mut redo = WipeGuard::new(
+            redo_parsed
+                .into_inner()
+                .into_iter()
+                .map(|p| p.0)
+                .collect::<Vec<Change>>(),
+        );
         self.sync_invariants();
         let now = self.snapshot_now();
         let same = |m: &Meta| {
@@ -238,8 +342,10 @@ impl TextEdit {
                 return false;
             };
             if *doc == now.text.as_str() {
+                drop(last);
                 return false;
             }
+            Wipe::wipe(&mut *redo);
             redo.clear();
             // `doc` is not read again: move its buffer instead of copying the document. `Wiped`
             // wipes it on drop as `Zeroizing` would have.
@@ -247,15 +353,16 @@ impl TextEdit {
             undo.push(Change::between(&stored, &now));
         }
         let mut h = History::default();
-        (h.undo, h.redo) = (undo.into(), redo);
+        (h.undo, h.redo) = (undo.into_inner().into(), redo.into_inner());
         h.bytes = h.undo.iter().chain(h.redo.iter()).map(Change::bytes).sum();
         h.trim();
         self.history = Arc::new(h);
         true
     }
 
-    /// Parses `json` into a bounded [`rune_json::Tape`] (volatile-zeroizing its escaped-string
-    /// arena on drop) and restores it with [`TextEdit::restore_history_json`]'s validation.
+    /// Parses `json` into a bounded [`rune_json::Tape`] (volatile-zeroizing its tape words and
+    /// escaped-string arena on drop) and restores it with [`TextEdit::restore_history_json`]'s
+    /// validation.
     /// Returns `false` without altering the field's history when `json` is not valid JSON,
     /// exceeds the parse limit, or is rejected by restore validation.
     pub fn restore_history_json_str(&mut self, json: &str) -> bool {
@@ -291,20 +398,36 @@ fn index<'a, J: JsonNode<'a>>(v: J) -> Option<usize> {
 /// Version 2: the document as written, and each step's change.
 fn read_v2<'a, J: JsonNode<'a>>(v: J) -> Option<Parsed> {
     let doc = Zeroizing::new(v.get("d")?.as_str()?.to_owned());
-    let read = |key: &str| each(v.get(key)?, change_from);
-    Some((doc, read("undo")?, read("redo")?))
+    let read = |key: &str| {
+        let steps = each(v.get(key)?, change_from)?;
+        Some(WipeGuard::new(
+            steps.into_iter().map(WipeGuard::into_inner).collect(),
+        ))
+    };
+    let undo = read("undo")?;
+    let redo = read("redo")?;
+    Some((doc, undo, redo))
 }
 
 /// Version 1: each step the document before and after it; the document as written is the
 /// newest undo step's after (or the next redo step's before).
 fn read_v1<'a, J: JsonNode<'a>>(v: J) -> Option<Parsed> {
     let pair = |c: J| Some((snapshot_from(c.get("b")?)?, snapshot_from(c.get("a")?)?));
-    let (undo, redo) = (each(v.get("undo")?, pair)?, each(v.get("redo")?, pair)?);
+    let undo = each(v.get("undo")?, pair)?;
+    let redo = each(v.get("redo")?, pair)?;
     let (after, before) = (undo.last().map(|c| &c.1), redo.last().map(|c| &c.0));
     let doc = Zeroizing::new(after.or(before)?.text.as_str().to_owned());
-    let wrap = |(b, a): &(Snapshot, Snapshot)| (Change::between(b, a), [None; 2]);
-    let undo = undo.iter().map(wrap).collect();
-    Some((doc, undo, redo.iter().map(wrap).collect()))
+    let wrap =
+        |(b, a): &(WipeGuard<Snapshot>, WipeGuard<Snapshot>)| (Change::between(b, a), [None; 2]);
+    let undo_steps = WipeGuard::new(undo.iter().map(wrap).collect());
+    let redo_steps = WipeGuard::new(redo.iter().map(wrap).collect());
+    // Disarm temporary snapshot guards now that `undo_steps` / `redo_steps` own clones of the same
+    // `Arc<[MarkRange]>` slices; dropping `undo`/`redo` restores strong count 1 so later rejection
+    // wipes every uniquely owned mark string.
+    for (b, a) in undo.into_iter().chain(redo) {
+        let _ = (b.into_inner(), a.into_inner());
+    }
+    Some((doc, undo_steps, redo_steps))
 }
 
 /// Whether `undo` leads back from `doc` step by step, and `redo` forward, every offset on a
@@ -402,7 +525,7 @@ fn change_json(c: &Change, before_lines: usize, after_lines: usize) -> Value {
     }
 }
 
-fn change_from<'a, J: JsonNode<'a>>(v: J) -> Option<Step> {
+fn change_from<'a, J: JsonNode<'a>>(v: J) -> Option<WipeGuard<Step>> {
     if !v.is_object() {
         return None;
     }
@@ -467,11 +590,11 @@ fn change_from<'a, J: JsonNode<'a>>(v: J) -> Option<Step> {
         inserted,
         extra,
         lens,
-        before,
-        after,
+        before: before.into_inner(),
+        after: after.into_inner(),
         shifts: Vec::new(),
     };
-    Some((change, [before_k_len, after_k_len]))
+    Some(WipeGuard::new((change, [before_k_len, after_k_len])))
 }
 
 fn block_json(b: Block) -> Value {
@@ -514,8 +637,8 @@ fn meta_json(m: &Meta, lines: usize) -> Value {
 
 /// A stored document's selection, marks, blocks and soft breaks, as numbers: `meta_holds`
 /// checks them against the text they're for.
-fn meta_from<'a, J: JsonNode<'a>>(v: J) -> Option<(Meta, Option<usize>)> {
-    let marks = each(v.get("m")?, |m| {
+fn meta_from<'a, J: JsonNode<'a>>(v: J) -> Option<(WipeGuard<Meta>, Option<usize>)> {
+    let guarded_marks = each(v.get("m")?, |m| {
         let (start, end) = (index(m.index(0)?)?, index(m.index(1)?)?);
         let kind = m.index(2)?;
         let mark = match (
@@ -533,7 +656,7 @@ fn meta_from<'a, J: JsonNode<'a>>(v: J) -> Option<(Meta, Option<usize>)> {
             (_, Some("fg"), Some(hex)) => Mark::Color(crate::html::normalize_hex(hex)?),
             _ => return None,
         };
-        Some(MarkRange { start, end, mark })
+        Some(WipeGuard::new(MarkRange { start, end, mark }))
     })?;
     let k = v.get("k")?;
     let k_len = k.array_len().filter(|&n| n > 0);
@@ -568,22 +691,29 @@ fn meta_from<'a, J: JsonNode<'a>>(v: J) -> Option<(Meta, Option<usize>)> {
             Some((index(pair.index(0)?)?, index(pair.index(1)?)?))
         })?,
     };
-    let meta = Meta {
-        anchor: index(v.get("a")?)?,
-        focus: index(v.get("f")?)?,
+    let anchor = index(v.get("a")?)?;
+    let focus = index(v.get("f")?)?;
+    let marks: Vec<MarkRange> = guarded_marks
+        .into_iter()
+        .map(WipeGuard::into_inner)
+        .collect();
+    let meta = WipeGuard::new(Meta {
+        anchor,
+        focus,
         secondary: SharedSlice::from_vec(secondary),
         marks: SharedSlice::from_vec(marks),
         blocks: SparseBlocks::from_dense(&blocks_dense),
         soft_breaks: SharedSlice::from_vec(soft_breaks),
-    };
+    });
     Some((meta, k_len))
 }
 
 /// A version-1 snapshot, when every offset in it is on a character boundary of its text.
-fn snapshot_from<'a, J: JsonNode<'a>>(v: J) -> Option<Snapshot> {
+fn snapshot_from<'a, J: JsonNode<'a>>(v: J) -> Option<WipeGuard<Snapshot>> {
     let text = Wiped(v.get("t")?.as_str()?.to_owned());
     let (m, k_len) = meta_from(v)?;
-    meta_holds(&m, k_len, &text).then(|| Snapshot::from_text_and_meta(Arc::new(text), m))
+    meta_holds(&m, k_len, &text)
+        .then(|| WipeGuard::new(Snapshot::from_text_and_meta(Arc::new(text), m.into_inner())))
 }
 
 #[cfg(test)]
@@ -734,5 +864,117 @@ mod tests {
         let mut rejected = TextEdit::new("hello world");
         assert!(!rejected.restore_history_json_str(&huge));
         assert_eq!(rejected.history_len(), (0, 0));
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn wipe_tape_buffers_zeroes_words_and_arena_full_capacity() {
+        let mut tape = rune_json::Tape::with_capacity(32, 128);
+        let root = tape
+            .parse(r#"{"n":123456789012345,"k":"secret\nvalue"}"#)
+            .expect("valid json");
+        assert_eq!(
+            root.get("n").and_then(rune_json::Node::as_u64),
+            Some(123_456_789_012_345)
+        );
+        let (mut words, mut arena) = tape.clear_and_take_buffers();
+        assert!(words.contains(&123_456_789_012_345));
+        assert!(arena.contains("secret\nvalue"));
+        let (w_ptr, w_cap) = (words.as_ptr(), words.capacity());
+        let (a_ptr, a_cap) = (arena.as_ptr(), arena.capacity());
+        super::wipe_tape_buffers(&mut words, &mut arena);
+        assert!(words.is_empty());
+        assert_eq!((words.as_ptr(), words.capacity()), (w_ptr, w_cap));
+        assert!(arena.is_empty());
+        assert_eq!((arena.as_ptr(), arena.capacity()), (a_ptr, a_cap));
+        // SAFETY: `wipe_tape_buffers` wrote zeros across every word/byte of both live allocations
+        // and kept both allocations live at their original pointers and capacities.
+        let raw_words = unsafe { std::slice::from_raw_parts(w_ptr, w_cap) };
+        let raw_arena = unsafe { std::slice::from_raw_parts(a_ptr, a_cap) };
+        assert!(raw_words.iter().all(|&w| w == 0));
+        assert!(raw_arena.iter().all(|&b| b == 0));
+
+        // Failed parses clear lengths to 0; wiping must still scrub full capacity.
+        let mut failing = rune_json::Tape::with_capacity(32, 128);
+        assert!(
+            failing
+                .parse(r#"{"n":987654321098765,"k":"secret\n"#)
+                .is_err()
+        );
+        let (mut fw, mut fa) = failing.clear_and_take_buffers();
+        assert!(fw.is_empty());
+        assert!(fa.is_empty());
+        let (fw_ptr, fw_cap) = (fw.as_ptr(), fw.capacity());
+        let (fa_ptr, fa_cap) = (fa.as_ptr(), fa.capacity());
+        assert!(fw_cap >= 32 && fa_cap >= 128);
+        super::wipe_tape_buffers(&mut fw, &mut fa);
+        // SAFETY: `wipe_tape_buffers` initialized every word/byte of both live allocations to 0.
+        let raw_fw = unsafe { std::slice::from_raw_parts(fw_ptr, fw_cap) };
+        let raw_fa = unsafe { std::slice::from_raw_parts(fa_ptr, fa_cap) };
+        assert!(raw_fw.iter().all(|&w| w == 0));
+        assert!(raw_fa.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn wipe_guard_and_meta_zeroize_link_pill_and_color_strings() {
+        use std::cell::Cell;
+
+        struct Spy<'a>(&'a Cell<bool>);
+        impl super::Wipe for Spy<'_> {
+            fn wipe(&mut self) {
+                self.0.set(true);
+            }
+        }
+
+        let dropped_wiped = Cell::new(false);
+        drop(super::WipeGuard::new(Spy(&dropped_wiped)));
+        assert!(dropped_wiped.get(), "WipeGuard must wipe on drop");
+
+        let kept_wiped = Cell::new(false);
+        let _ = super::WipeGuard::new(Spy(&kept_wiped)).into_inner();
+        assert!(!kept_wiped.get(), "WipeGuard::into_inner must disarm wipe");
+
+        let mut meta = crate::history::Meta {
+            anchor: 0,
+            focus: 0,
+            secondary: crate::SharedSlice::EMPTY,
+            marks: crate::SharedSlice::from_vec(vec![
+                crate::MarkRange::new(0..1, crate::Mark::Link("https://secret.example/tok".into())),
+                crate::MarkRange::new(1..2, crate::Mark::Pill("pill-secret-token".into())),
+                crate::MarkRange::new(2..3, crate::Mark::Color("#abcdef".into())),
+            ]),
+            blocks: crate::SparseBlocks::from_dense(&[]),
+            soft_breaks: crate::SharedSlice::EMPTY,
+        };
+        let spans: Vec<(*const u8, usize)> = meta
+            .marks
+            .iter()
+            .map(|r| match &r.mark {
+                crate::Mark::Link(s) | crate::Mark::Pill(s) | crate::Mark::Color(s) => {
+                    assert!(s.capacity() > 0);
+                    (s.as_ptr(), s.capacity())
+                }
+                _ => unreachable!(),
+            })
+            .collect();
+        super::Wipe::wipe(&mut meta);
+        for (r, (ptr, cap)) in meta.marks.iter().zip(spans) {
+            let s = match &r.mark {
+                crate::Mark::Link(s) | crate::Mark::Pill(s) | crate::Mark::Color(s) => s,
+                _ => unreachable!(),
+            };
+            assert!(s.is_empty());
+            assert_eq!((s.as_ptr(), s.capacity()), (ptr, cap));
+            // SAFETY: `Wipe::wipe` zeroed all `cap` bytes of `s`'s still-live allocation.
+            let raw = unsafe { std::slice::from_raw_parts(ptr, cap) };
+            assert!(raw.iter().all(|&b| b == 0));
+        }
+
+        // End-to-end: rejected payload with link/pill/color marks leaves history untouched.
+        let bad = r##"{"v":2,"d":"abc","undo":[{"at":0,"r":"","i":"abc","bl":0,"al":3,"b":{"a":0,"f":0,"m":[[0,1,["l","https://secret.example"]],[1,2,["p","pill-1"]],[2,3,["fg","#112233"]]],"k":[],"s":[]},"a":{"a":3,"f":3,"m":[],"k":[],"s":[]}}],"redo":[]}"##;
+        let mut target = TextEdit::new("abc");
+        assert!(!target.restore_history_json_str(bad));
+        assert_eq!(target.history_len(), (0, 0));
     }
 }
