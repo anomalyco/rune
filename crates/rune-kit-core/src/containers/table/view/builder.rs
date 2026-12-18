@@ -8,7 +8,7 @@ use super::{GetFn, GetMutFn, Table, TableCore, TableHandlers};
 use crate::Kit;
 use crate::containers::table::render::resolve_header_fn;
 use crate::containers::table::tree::DEFAULT_TREE_INDENT;
-use crate::containers::table::{Cell, SortDir, TableColumn, TableRole, TableState, TableStyle, ViewportScrollBar, scroll_bar_setters};
+use crate::containers::table::{Cell, ColumnResizeMode, SortDir, TableColumn, TableRole, TableState, TableStyle, ViewportScrollBar, scroll_bar_setters};
 use crate::overlays::combobox::builder_setters;
 
 fn pin_get_opt<S, F: for<'a> Fn(&'a S) -> Option<&'a TableState> + 'static>(f: F) -> F {
@@ -30,7 +30,7 @@ impl<S: 'static> Table<S> {
         Table {
             core: TableCore {
                 columns: Vec::new(), header_els: HashMap::new(), zebra: false, stick_bottom: false,
-                cursor_outline: true, scroll_wide: false, scroll_bar: ViewportScrollBar::None,
+                cursor_outline: true, scroll_wide: false, resize_mode: ColumnResizeMode::Pair, scroll_bar: ViewportScrollBar::None,
                 scroll_fade: None, selectable_cells: false, virtual_columns: false, frozen_columns: 0,
                 frozen_trailing_columns: 0, virtual_overscan: None, auto_row_height: false,
                 tree_column: None, tree_indent: DEFAULT_TREE_INDENT, style: None, name: None,
@@ -38,7 +38,7 @@ impl<S: 'static> Table<S> {
             },
             handlers: TableHandlers {
                 get, get_mut, len: Rc::new(len), row_id: Rc::new(row_id),
-                cell: None, header_cell: None, row: None, row_heights: None, row_heights_version: None, row_nesting: None,
+                cell: None, fit_measure: None, header_cell: None, row: None, row_heights: None, row_heights_version: None, row_nesting: None,
                 on_sort: None, on_select: None, on_open: None, on_toggle: None,
                 on_header_secondary_press: None, on_column_fit: None, on_column_fit_with: None,
                 on_column_resize_end: None, fit_on_double_click: false, on_reorder: None,
@@ -266,6 +266,13 @@ impl<S: 'static> Table<S> {
         ///     .build(&app, &k);
         /// ```
         [set] scroll_wide(on: bool) => core.scroll_wide;
+        /// Controls how dragging a resizable header divider distributes width changes (defaults to
+        /// [`ColumnResizeMode::Pair`], even when [`Self::scroll_wide`] is enabled).
+        ///
+        /// Set [`ColumnResizeMode::Single`] for horizontally scrolling tables where dragging a
+        /// divider should widen or narrow only its own column and shift subsequent columns rather
+        /// than trading width with the right neighbour.
+        [set] resize_mode(mode: ColumnResizeMode) => core.resize_mode;
         /// Fades the table's internal scroll viewport edges where content is hidden under them,
         /// forwarding `fade` to [`El::scroll_fade`](rune::El::scroll_fade) before any scroll bars
         /// wrap it (off by default).

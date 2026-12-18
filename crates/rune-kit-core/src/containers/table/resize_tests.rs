@@ -7,7 +7,7 @@ use rune::runtime::ElementInfo;
 use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, col, row};
 
 use super::state::clamp_pair_resize;
-use super::{Cell, Table, TableColumn, TableState, TableStyle};
+use super::{Cell, ColumnResizeMode, Table, TableColumn, TableState, TableStyle};
 use crate::Kit;
 
 const TABLE_W: f32 = 1000.0;
@@ -785,4 +785,133 @@ fn header_and_custom_rows_using_visible_columns_size_el_stay_aligned_on_fraction
     rt_capped.frame(1.0);
     double_click_handle(&mut rt_capped, "Resize B");
     assert_aligned(&rt_capped, [("a", 0.0, 240.0), ("b", 240.0, 100.0), ("c", 340.0, 120.0)], "capped reset");
+}
+
+#[test]
+fn single_resize_mode_resizes_only_dragged_column_and_grows_scroll_wide_content() {
+    assert_eq!(ColumnResizeMode::default(), ColumnResizeMode::Pair);
+
+    struct WideApp {
+        table: TableState,
+        mode: ColumnResizeMode,
+        fit_on_dbl: bool,
+        resize_ends: Vec<Vec<(String, f32)>>,
+    }
+
+    fn view(s: &WideApp, _: &mut Cx<WideApp>) -> El {
+        let k = Kit::neutral(true);
+        let mut t = Table::new(
+            |s: &WideApp| &s.table,
+            |s: &mut WideApp| &mut s.table,
+            |_: &WideApp| 4,
+            |_: &WideApp, i| Cow::Owned(format!("r{i}")),
+        )
+        .scroll_wide(true)
+        .resize_mode(s.mode)
+        .fit_on_double_click(s.fit_on_dbl)
+        .column(TableColumn::new("c0", "Column 0").width(140.0).min(80.0).max(260.0));
+        for c in 1..8 {
+            t = t.column(
+                TableColumn::new(format!("c{c}"), format!("Column {c}")).width(140.0).min(80.0),
+            );
+        }
+        col().size(600.0, 300.0).child(
+            t.cell(|_: &WideApp, i, c| Cell::text(format!("{c}-{i}")))
+                .on_column_resize_end(|s: &mut WideApp, cols, _| {
+                    s.resize_ends.push(cols.iter().map(|&(id, w)| (id.to_owned(), w)).collect());
+                })
+                .build(s, &k)
+                .h(300.0),
+        )
+    }
+
+    let content_w = |rt: &Runtime<WideApp>| {
+        find_all(rt, |e| e.key.as_deref() == Some("content"))[0].rect[2]
+    };
+
+    // 1. Default Pair mode stays unchanged under scroll_wide(true): c0 and c1 trade width.
+    let mut pair_rt = Runtime::new(
+        WideApp {
+            table: TableState::new(),
+            mode: ColumnResizeMode::Pair,
+            fit_on_dbl: false,
+            resize_ends: Vec::new(),
+        },
+        view,
+        (600.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    pair_rt.frame(0.0);
+    pair_rt.frame(1.0 / 60.0);
+    assert_close(content_w(&pair_rt), 1120.0, "pair initial content width");
+    drag_handle(&mut pair_rt, "Resize Column 0", 60.0);
+    assert_close(header(&pair_rt, "c0").rect[2], 200.0, "pair c0 widened");
+    assert_close(header(&pair_rt, "c1").rect[2], 80.0, "pair c1 shrunk");
+    assert_close(content_w(&pair_rt), 1120.0, "pair content width invariant");
+
+    // 2. Single mode changes only c0, shifts c1 right, and updates content width.
+    let mut rt = Runtime::new(
+        WideApp {
+            table: TableState::new(),
+            mode: ColumnResizeMode::Single,
+            fit_on_dbl: false,
+            resize_ends: Vec::new(),
+        },
+        view,
+        (600.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    // Active drag reports only c0; Escape cancels cleanly.
+    let h = handle_rect(&rt, "Resize Column 0");
+    let (hx, hy) = (h[0] + h[2] * 0.5, h[1] + h[3] * 0.5);
+    rt.pointer_down(hx, hy);
+    rt.frame(0.0);
+    rt.pointer_move(hx + 30.0, hy);
+    rt.frame(0.0);
+    assert!(rt.state.table.is_resizing());
+    assert_eq!(rt.state.table.resizing_columns(), Some(("c0", None)));
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    rt.frame(0.0);
+    rt.pointer_up(hx + 30.0, hy);
+    rt.frame(0.0);
+    assert!(!rt.state.table.is_resizing());
+    assert_eq!(rt.state.table.column_width("c0"), None);
+    assert!(rt.state.resize_ends.is_empty());
+
+    // Drag +60: c0 = 200, c1 = 140 (shifted to x = 200), content_w = 1180.
+    rt.frame(1.0);
+    drag_handle(&mut rt, "Resize Column 0", 60.0);
+    assert_eq!(rt.state.table.column_width("c0"), Some(200.0));
+    assert_eq!(rt.state.table.column_width("c1"), None);
+    assert_close(header(&rt, "c0").rect[2], 200.0, "single c0 widened");
+    assert_close(header(&rt, "c1").rect[2], 140.0, "single c1 unchanged");
+    assert_close(header(&rt, "c1").rect[0], 200.0, "single c1 shifted right");
+    assert_close(content_w(&rt), 1180.0, "single content width grown");
+    assert_eq!(rt.state.resize_ends, vec![vec![("c0".to_owned(), 200.0)]]);
+
+    // Clamps to max (260) and min (80) without touching c1.
+    drag_handle(&mut rt, "Resize Column 0", 200.0);
+    assert_eq!(rt.state.table.column_width("c0"), Some(260.0));
+    assert_close(header(&rt, "c1").rect[2], 140.0, "single c1 unchanged at max");
+    assert_close(content_w(&rt), 1240.0, "single content width at max");
+    drag_handle(&mut rt, "Resize Column 0", -200.0);
+    assert_eq!(rt.state.table.column_width("c0"), Some(80.0));
+    assert_close(content_w(&rt), 1060.0, "single content width at min");
+
+    // Double-click reset clears only c0, leaving c1's override intact.
+    rt.update(|s, _| s.table.set_column_width("c1", 180.0));
+    rt.frame(1.0);
+    double_click_handle(&mut rt, "Resize Column 0");
+    assert_eq!(rt.state.table.column_width("c0"), None);
+    assert_eq!(rt.state.table.column_width("c1"), Some(180.0));
+
+    // Double-click fit in Single mode fits only c0 and leaves c1's override intact.
+    rt.update(|s, _| s.fit_on_dbl = true);
+    rt.frame(1.0);
+    double_click_handle(&mut rt, "Resize Column 0");
+    assert!(rt.state.table.column_width("c0").is_some());
+    assert_eq!(rt.state.table.column_width("c1"), Some(180.0));
 }

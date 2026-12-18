@@ -11,7 +11,7 @@ use super::fit::FitTarget;
 use super::tree::{self, RowTreeBind, TreeVisuals};
 use super::view::{Layout, RowSpec, Table, TableBind};
 use super::window::{self, ColumnItem, ColumnPlan};
-use super::{Cell, CellContent, SortDir, TableColumn, TableState, TableStyle, Width};
+use super::{Cell, CellContent, ColumnResizeMode, SortDir, TableColumn, TableState, TableStyle, Width};
 use crate::Kit;
 
 pub(super) type HeaderCellFn<S> = Rc<dyn Fn(&S, &str, &Kit) -> Option<El>>;
@@ -294,12 +294,14 @@ fn spanned_cell_el(c: &TableColumn, mut cell: Cell, stretch: bool, spec: &RowSpe
     tree::prepend_tree_chrome(base, rt.nesting, tv, rt.bind_toggle).child(inner)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn header_row(
     k: &Kit,
     state: &TableState,
     layout: &Layout,
     plan: &ColumnPlan,
     style: &TableStyle,
+    resize_mode: ColumnResizeMode,
     bind: &dyn TableBind,
     tree: Option<&TreeVisuals>,
     rows_path: Option<&Rc<str>>,
@@ -383,7 +385,12 @@ pub(super) fn header_row(
             cell = cell.offset(dx, 0.0).raise().fill(k.c.bg_base).layer_opacity(0.9);
         }
         if c.resizable && bind.can_mutate_state() {
-            let next_idx = columns.get(j + 1).is_some_and(|n| n.resizable).then_some(j + 1);
+            let next_idx = match resize_mode {
+                ColumnResizeMode::Pair => {
+                    columns.get(j + 1).is_some_and(|n| n.resizable).then_some(j + 1)
+                }
+                ColumnResizeMode::Single => None,
+            };
             let fit_target = FitTarget {
                 style: *style,
                 sort_chevron_w: sort_tokens.chevron_size.ceil(),
@@ -402,8 +409,10 @@ pub(super) fn header_row(
 }
 
 /// The drag target on a header cell's right edge: a hairline that trades width between this
-/// column and its resizable right neighbour (or resizes this column alone when trailing or beside
-/// a non-resizable column), clamped to each column's bounds. A double click puts them back.
+/// column and its resizable right neighbour in [`ColumnResizeMode::Pair`] (or resizes this column
+/// alone in [`ColumnResizeMode::Single`], when trailing, or beside a non-resizable column), clamped
+/// to each column's bounds. A double click resets the affected column(s) unless a fit hook handles
+/// it.
 fn resize_handle(
     columns: Rc<[TableColumn]>,
     left_idx: usize,

@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::rc::Rc;
 
-use rune::{TextStyle, Tx};
+use rune::{El, Span, TextStyle, Tx};
 
 use super::tree::{NestingFn, TREE_CHROME_BASE, resolve_tree_column_index};
 use super::view::{CellFn, GetFn, GetMutFn, LenFn, RowActFn, RowIdFn, Table, TableHandlers};
@@ -16,6 +16,8 @@ use crate::Kit;
 pub(super) type ResizeEndFn<S> = Rc<dyn Fn(&mut S, &[(&str, f32)], &mut Tx)>;
 /// Callback invoked on header-divider double-click with the measured [`ColumnFit`].
 pub(super) type FitWithFn<S> = Rc<dyn Fn(&mut S, &str, ColumnFit, &mut Tx)>;
+/// Optional per-cell inner-width override callback for fit measurement.
+pub(super) type FitMeasureFn<S> = Rc<dyn Fn(&S, usize, &str) -> Option<f32>>;
 
 /// Maximum UTF-8 bytes shaped per cell or header string during fit measurement.
 const MAX_MEASURE_BYTES: usize = 8192;
@@ -79,6 +81,7 @@ pub(super) struct FitDoubleClick<S> {
     len: LenFn<S>,
     row_id: RowIdFn<S>,
     cell: Option<CellFn<S>>,
+    fit_measure: Option<FitMeasureFn<S>>,
     row_nesting: Option<NestingFn<S>>,
     on_column_fit: Option<RowActFn<S>>,
     on_column_fit_with: Option<FitWithFn<S>>,
@@ -94,6 +97,7 @@ impl<S> Clone for FitDoubleClick<S> {
             len: self.len.clone(),
             row_id: self.row_id.clone(),
             cell: self.cell.clone(),
+            fit_measure: self.fit_measure.clone(),
             row_nesting: self.row_nesting.clone(),
             on_column_fit: self.on_column_fit.clone(),
             on_column_fit_with: self.on_column_fit_with.clone(),
@@ -111,6 +115,7 @@ impl<S: 'static> FitDoubleClick<S> {
             len: h.len.clone(),
             row_id: h.row_id.clone(),
             cell: h.cell.clone(),
+            fit_measure: h.fit_measure.clone(),
             row_nesting: h.row_nesting.clone(),
             on_column_fit: h.on_column_fit.clone(),
             on_column_fit_with: h.on_column_fit_with.clone(),
@@ -212,6 +217,7 @@ impl<S: 'static> FitDoubleClick<S> {
             is_sorted,
             range,
             self.cell.as_ref(),
+            self.fit_measure.as_ref(),
             self.row_nesting.as_ref(),
         );
         if self.fit_on_double_click {
@@ -266,14 +272,27 @@ impl<S: 'static> FitDoubleClick<S> {
     }
 }
 
-fn measure_unwrapped(s: &str, font: TextStyle) -> f32 {
+fn measure_text_slice(s: &str, spans: &[Span], font: TextStyle) -> f32 {
     if s.is_empty() {
         return 0.0;
     }
     let end = s.floor_char_boundary(s.len().min(MAX_MEASURE_BYTES));
     let slice = &s[..end];
-    let w = rune::text::measure(slice, &[], font, None).0;
-    if w.is_finite() { w.max(0.0).ceil() } else { 0.0 }
+    // Drop spans when truncated so span byte ranges cannot exceed `slice.len()`.
+    let safe_spans = if end < s.len() { &[] } else { spans };
+    let w = rune::text::measure(slice, safe_spans, font, None).0;
+    if w.is_finite() { w.max(0.0) } else { 0.0 }
+}
+
+fn measure_unwrapped(s: &str, font: TextStyle) -> f32 {
+    measure_text_slice(s, &[], font).ceil()
+}
+
+fn measure_el_width(el: &El) -> Option<f32> {
+    let w = rune::el::layout::intrinsic_width_with(el, &mut |text, spans, font| {
+        measure_text_slice(text, spans, font)
+    });
+    if w.is_finite() && w > 0.0 { Some(w.ceil()) } else { None }
 }
 
 fn clamp_overscan(overscan: f32) -> f32 {
@@ -463,6 +482,7 @@ pub(super) fn direct_sample_row_range(
     sample_row_range(count, None, None, built_window, viewport_h, row_h, overscan)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn measure_column_with_range<S>(
     s: &S,
     col: &TableColumn,
@@ -470,6 +490,7 @@ fn measure_column_with_range<S>(
     is_sorted: bool,
     range: Range<usize>,
     cell: Option<&CellFn<S>>,
+    fit_measure: Option<&FitMeasureFn<S>>,
     row_nesting: Option<&NestingFn<S>>,
 ) -> ColumnFit {
     let style = &target.style;
@@ -486,7 +507,7 @@ fn measure_column_with_range<S>(
 
     let mut content = 0.0f32;
     let mut sampled_rows = 0usize;
-    if let Some(cell_fn) = cell {
+    if cell.is_some() || fit_measure.is_some() {
         for i in range {
             let mut tree_extra = 0.0f32;
             if let Some(nf) = row_nesting {
@@ -499,16 +520,22 @@ fn measure_column_with_range<S>(
                 }
             }
             sampled_rows += 1;
-            let c = cell_fn(s, i, &col.id);
-            let inner = match c.fit_width {
-                Some(w) => Some(w),
-                None => match &c.content {
-                    CellContent::Text(t) => {
-                        Some(measure_unwrapped(t, if c.mono { style.mono } else { style.font }))
-                    }
-                    CellContent::El(_) => None,
-                },
-            };
+            let override_w = fit_measure
+                .and_then(|fm| fm(s, i, &col.id))
+                .filter(|w| w.is_finite())
+                .map(|w| w.max(0.0));
+            let inner = override_w.or_else(|| {
+                let c = cell?(s, i, &col.id);
+                match c.fit_width {
+                    Some(w) => Some(w),
+                    None => match &c.content {
+                        CellContent::Text(t) => {
+                            Some(measure_unwrapped(t, if c.mono { style.mono } else { style.font }))
+                        }
+                        CellContent::El(e) => measure_el_width(e),
+                    },
+                }
+            });
             if let Some(inner_w) = inner {
                 content = content.max(pad + tree_extra + inner_w);
             }
@@ -561,6 +588,28 @@ impl<S: 'static> Table<S> {
         self
     }
 
+    /// Supplies an optional per-cell inner width override in points for
+    /// [`Self::measure_column_fit`] and [`Self::fit_on_double_click`] (excluding horizontal cell
+    /// padding and tree disclosure chrome), keeping [`TableColumn`] non-generic.
+    ///
+    /// Return an `f32` or `Option<f32>`:
+    /// - `Some(w)` (finite, clamped to `>= 0.0`) is used directly without calling [`Self::cell`]
+    ///   for that row and column (useful for canvases, deferred `memo` cells, or expensive element
+    ///   builders).
+    /// - `None` (or non-finite values) falls back to [`Cell::fit_width`](super::Cell::fit_width),
+    ///   then text shaping for [`Cell::text`](super::Cell::text) or automatic unwrapped intrinsic
+    ///   width measurement for [`Cell::el`](super::Cell::el).
+    ///
+    /// Spanned tree rows and tables constructed with [`Self::new_opt`] whose state is `None` skip
+    /// the callback.
+    pub fn fit_measure<W: Into<Option<f32>>>(
+        mut self,
+        f: impl Fn(&S, usize, &str) -> W + 'static,
+    ) -> Self {
+        self.handlers.fit_measure = Some(Rc::new(move |s, i, col| f(s, i, col).into()));
+        self
+    }
+
     /// Measures the fit-to-content widths of declared `column` (by column id) using the table's
     /// configured style, sort indicator, tree nesting, and an O(window) row sample.
     ///
@@ -608,6 +657,7 @@ impl<S: 'static> Table<S> {
             is_sorted,
             range,
             self.handlers.cell.as_ref(),
+            self.handlers.fit_measure.as_ref(),
             self.handlers.row_nesting.as_ref(),
         ))
     }

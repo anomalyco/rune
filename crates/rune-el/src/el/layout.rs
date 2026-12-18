@@ -653,3 +653,114 @@ impl PathBind {
         self
     }
 }
+/// Maximum element-tree depth traversed by [`intrinsic_width_with`].
+const MAX_INTRINSIC_DEPTH: usize = 32;
+
+fn intrinsic_finite(v: f32) -> f32 {
+    if v.is_finite() { v.max(0.0) } else { 0.0 }
+}
+
+fn intrinsic_len(raw: CompactLength) -> Option<f32> {
+    raw.resolve_to_option(None).filter(|v| v.is_finite()).map(|v| v.max(0.0))
+}
+
+fn intrinsic_chrome(style: &CompactStyle) -> f32 {
+    let pad = style.padding();
+    let border = style.border();
+    intrinsic_finite(
+        intrinsic_len(pad.left.into_raw()).unwrap_or(0.0)
+            + intrinsic_len(pad.right.into_raw()).unwrap_or(0.0)
+            + intrinsic_len(border.left.into_raw()).unwrap_or(0.0)
+            + intrinsic_len(border.right.into_raw()).unwrap_or(0.0),
+    )
+}
+
+fn intrinsic_margin(style: &CompactStyle) -> f32 {
+    let m = style.margin();
+    intrinsic_finite(
+        intrinsic_len(m.left.into_raw()).unwrap_or(0.0)
+            + intrinsic_len(m.right.into_raw()).unwrap_or(0.0),
+    )
+}
+
+fn clamp_intrinsic_width(w: f32, style: &CompactStyle, chrome: f32) -> f32 {
+    let content_box = matches!(style.box_sizing(), BoxSizing::ContentBox);
+    let to_border = |v: f32| if content_box { intrinsic_finite(v + chrome) } else { v };
+    let mut out = intrinsic_finite(w);
+    if let Some(max_w) = intrinsic_len(style.max_size().width.into_raw()) {
+        out = out.min(to_border(max_w));
+    }
+    if let Some(min_w) = intrinsic_len(style.min_size().width.into_raw()) {
+        out = out.max(to_border(min_w));
+    }
+    out.max(chrome)
+}
+
+fn intrinsic_node_width(
+    el: &El,
+    depth: usize,
+    measure_text: &mut impl FnMut(&str, &[Span], TextStyle) -> f32,
+) -> f32 {
+    if el.style.is_hidden() {
+        return 0.0;
+    }
+    let chrome = intrinsic_chrome(&el.style);
+    if let Some(explicit) = intrinsic_len(el.style.size().width.into_raw()) {
+        let border_w = if matches!(el.style.box_sizing(), BoxSizing::ContentBox) {
+            intrinsic_finite(explicit + chrome)
+        } else {
+            explicit
+        };
+        return clamp_intrinsic_width(border_w, &el.style, chrome);
+    }
+    let mut inner = 0.0f32;
+    if let Some(ts) = &el.text {
+        inner = inner.max(intrinsic_finite(measure_text(
+            ts.content.as_str(),
+            ts.spans.as_slice(),
+            ts.style,
+        )));
+    }
+    if !el.children.is_empty() && depth < MAX_INTRINSIC_DEPTH {
+        let is_row =
+            matches!(el.style.display(), Display::Flex) && el.style.flex_direction().is_row();
+        let mut flow_count = 0usize;
+        let mut children_w = 0.0f32;
+        for child in &el.children {
+            if child.style.is_hidden() || child.style.position().is_out_of_flow() {
+                continue;
+            }
+            let cw = intrinsic_finite(
+                intrinsic_node_width(child, depth + 1, measure_text)
+                    + intrinsic_margin(&child.style),
+            );
+            if is_row {
+                children_w = intrinsic_finite(children_w + cw);
+                flow_count += 1;
+            } else {
+                children_w = children_w.max(cw);
+            }
+        }
+        if is_row && flow_count > 1 {
+            let gap = intrinsic_len(el.style.gap().width.into_raw()).unwrap_or(0.0);
+            children_w = intrinsic_finite(children_w + gap * (flow_count - 1) as f32);
+        }
+        inner = inner.max(children_w);
+    }
+    clamp_intrinsic_width(intrinsic_finite(inner + chrome), &el.style, chrome)
+}
+
+/// Computes the unwrapped natural (max-content) border-box width of `el` in logical points,
+/// delegating text shaping to `measure_text`.
+///
+/// Definite pixel `width` / `min_width` / `max_width`, horizontal padding, layout border, child
+/// margins, flex `row` summation with column gaps, and `column` / block max are resolved without
+/// requiring a live `Runtime`. Hidden (`display: none`) and out-of-flow (`absolute` / `fixed`)
+/// children are excluded, and percentage widths are treated as `auto` for intrinsic sizing.
+#[doc(hidden)]
+pub fn intrinsic_width_with(
+    el: &El,
+    measure_text: &mut impl FnMut(&str, &[Span], TextStyle) -> f32,
+) -> f32 {
+    intrinsic_node_width(el, 0, measure_text)
+}

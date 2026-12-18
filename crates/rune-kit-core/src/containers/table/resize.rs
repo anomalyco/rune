@@ -8,6 +8,24 @@ use rune_headless::table::{self as htable, ColumnResizeDrag};
 
 use super::{TableColumn, TableState};
 
+/// How dragging a resizable column header divider distributes width changes in [`super::Table`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ColumnResizeMode {
+    /// Default: an interior divider trades width between this column and its resizable right
+    /// neighbour so their combined width stays invariant, resizing this column alone only when
+    /// trailing or beside a non-resizable column.
+    #[default]
+    Pair,
+    /// Every divider resizes only its own column (clamped to `[min, max]`). Only the dragged
+    /// column receives an explicit width override in [`TableState`], `on_column_resize_end`
+    /// reports only that column, and double-clicking without a fit handler resets only that
+    /// column. Fixed columns (and overflowing `scroll_wide` tables) shift unchanged and adjust the
+    /// scrollable content width; un-overridden flex columns inside a non-overflowing viewport
+    /// continue sharing remaining free width until their `min` widths overflow.
+    Single,
+}
+
 /// Active header-divider resize drag payload held inside a [`Grip`](crate::grip::Grip).
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct ResizeDrag {
@@ -164,7 +182,8 @@ impl TableState {
 
     /// The column(s) currently participating in an active header-divider resize drag:
     /// `Some((left, right))`, where `right` is `Some` for an interior divider between two
-    /// resizable columns and `None` for a trailing column or one beside a non-resizable column.
+    /// resizable columns in [`ColumnResizeMode::Pair`] and `None` for [`ColumnResizeMode::Single`],
+    /// a trailing column, or one beside a non-resizable column.
     ///
     /// ```
     /// # extern crate rune_kit_core as rune_kit;
