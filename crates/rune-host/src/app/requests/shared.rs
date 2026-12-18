@@ -342,6 +342,15 @@ impl<S: 'static> Shared<S> {
         !crate::sync::lock_unpoisoned(&self.web_islands).is_empty()
     }
 
+    /// Clones raw canvas targets for queued shared-state web islands without draining them.
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)] pub fn web_island_canvas_ids(&self) -> Vec<String> {
+        crate::sync::lock_unpoisoned(&self.web_islands)
+            .iter()
+            .map(|(island, _)| island.canvas_id.clone())
+            .collect()
+    }
+
     /// Drains queued shared-state web islands requested through `AppHandle::mount_web_island`.
     #[cfg_attr(not(any(target_arch = "wasm32", test, feature = "test-hooks")), allow(dead_code))]
     #[doc(hidden)] pub fn take_web_islands(&self) -> Vec<(WebIsland<S>, IslandHandle)> {

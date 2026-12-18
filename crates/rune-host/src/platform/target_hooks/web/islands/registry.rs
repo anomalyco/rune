@@ -65,12 +65,12 @@ use super::SHARED_ISLANDS_UNSUPPORTED_ERR;
     let queued = shared.take_web_islands();
     let count = queued.len();
     for (island, handle) in queued {
+        let display_id = island.canvas_id().to_owned();
         let msg = format!(
-            "cannot mount web island #{}: web shared-state islands do not support {reason}",
-            island.canvas_id,
+            "cannot mount web island #{display_id}: web shared-state islands do not support {reason}",
         );
         handle.inner.fail(msg.clone());
-        report(&island.canvas_id, &msg);
+        report(&display_id, &msg);
     }
     count
 }

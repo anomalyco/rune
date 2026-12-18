@@ -260,7 +260,9 @@ fn run_erased(app: crate::platform::target_hooks::ErasedWebApp) -> Result<(), St
     crate::time::install_browser_clock();
     match canvas::prepare_or_attach_inline(app)? {
         None => Ok(()),
-        Some((app, primary_key)) => run_pending(PendingApp::from_erased(app, primary_key)?),
+        Some((app, primary_key, primary_canvas)) => {
+            run_pending(PendingApp::from_erased(app, primary_key, primary_canvas)?)
+        }
     }
 }
 

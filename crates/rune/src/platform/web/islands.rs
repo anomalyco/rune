@@ -139,6 +139,22 @@ impl IslandSlot {
     }
 }
 
+fn pending_tree_conflicts(
+    pending: &PendingIsland,
+    registry_key: Option<&str>,
+    canvas: Option<&web_sys::HtmlCanvasElement>,
+) -> bool {
+    if registry_key.is_some_and(|key| pending.registry_key == key)
+        || canvas.is_some_and(|el| pending.canvas.as_ref().is_some_and(|c| c == el))
+    {
+        return true;
+    }
+    pending
+        .extra_windows
+        .iter()
+        .any(|extra| pending_tree_conflicts(extra, registry_key, canvas))
+}
+
 fn has_canvas_conflict(
     registry: &IslandRegistry,
     queued: &[PendingIsland],
@@ -147,15 +163,15 @@ fn has_canvas_conflict(
     registry_key: Option<&str>,
     canvas: Option<&web_sys::HtmlCanvasElement>,
 ) -> bool {
-    if registry_key.is_some_and(|key| {
-        registry.has_canvas(key) || queued.iter().any(|p| p.registry_key == key)
-    }) {
+    if registry_key.is_some_and(|key| registry.has_canvas(key))
+        || queued
+            .iter()
+            .any(|p| pending_tree_conflicts(p, registry_key, canvas))
+    {
         return true;
     }
     let Some(el) = canvas else { return false };
-    primary.is_some_and(|p| p == el)
-        || active.iter().any(|(_, c)| c == el)
-        || queued.iter().any(|p| p.canvas.as_ref().is_some_and(|c| c == el))
+    primary.is_some_and(|p| p == el) || active.iter().any(|(_, c)| c == el)
 }
 
 /// Manages all mounted web canvas islands sharing `Browser`'s event loop.
@@ -181,6 +197,10 @@ impl IslandManager {
             active_canvases: Rc::new(RefCell::new(Vec::new())),
             slots: Vec::new(),
         }
+    }
+
+    pub(super) fn set_primary_canvas(&self, canvas: web_sys::HtmlCanvasElement) {
+        *self.primary_canvas.borrow_mut() = Some(canvas);
     }
 
     pub(super) fn retire_primary(&self) {
@@ -268,7 +288,7 @@ impl IslandManager {
                     &h_q.borrow(),
                     h_pri.borrow().as_ref(),
                     &h_act.borrow(),
-                    Some(registry_key),
+                    registry_key,
                     Some(canvas),
                 )
             }),
@@ -635,6 +655,37 @@ impl IslandManager {
     }
 }
 
+fn check_enqueue_tree(
+    registry: &IslandRegistry,
+    queued: &[PendingIsland],
+    primary: Option<&web_sys::HtmlCanvasElement>,
+    active: &[(u64, web_sys::HtmlCanvasElement)],
+    node: &PendingIsland,
+) -> Result<(), String> {
+    IslandRegistry::validate_canvas_id(&node.registry_key)?;
+    if has_canvas_conflict(
+        registry,
+        queued,
+        primary,
+        active,
+        Some(&node.registry_key),
+        node.canvas.as_ref(),
+    ) {
+        return Err(super::canvas::already_mounted(&node.canvas_id));
+    }
+    for extra in &node.extra_windows {
+        check_enqueue_tree(registry, queued, primary, active, extra)?;
+    }
+    Ok(())
+}
+
+fn fail_pending_tree(node: &PendingIsland, err: &str) {
+    node.control.fail(err);
+    for extra in &node.extra_windows {
+        fail_pending_tree(extra, err);
+    }
+}
+
 fn enqueue_into(
     registry: &Rc<RefCell<IslandRegistry>>,
     queued: &Rc<RefCell<Vec<PendingIsland>>>,
@@ -642,20 +693,14 @@ fn enqueue_into(
     active: &Rc<RefCell<Vec<(u64, web_sys::HtmlCanvasElement)>>>,
     island: PendingIsland,
 ) -> Result<(), String> {
-    if let Err(err) = IslandRegistry::validate_canvas_id(&island.registry_key) {
-        island.control.fail(err.clone());
-        return Err(err);
-    }
-    if has_canvas_conflict(
+    if let Err(err) = check_enqueue_tree(
         &registry.borrow(),
         &queued.borrow(),
         primary.borrow().as_ref(),
         &active.borrow(),
-        Some(&island.registry_key),
-        island.canvas.as_ref(),
+        &island,
     ) {
-        let err = super::canvas::already_mounted(&island.canvas_id);
-        island.control.fail(err.clone());
+        fail_pending_tree(&island, &err);
         return Err(err);
     }
     queued.borrow_mut().push(island);

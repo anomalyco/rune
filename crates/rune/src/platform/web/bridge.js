@@ -1582,7 +1582,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             send({ kind: 'sync' });
         });
         listen(textField, 'select', () => {
-            if (h.syncing || h.field !== textField || document.activeElement !== textField) return;
+            if (h.syncing || h.field !== textField || activeElementIn(h) !== textField) return;
             if (isAppImeField(textField) && h.composing && textField.value) {
                 const p = readAppImePreedit(textField, textField.value);
                 emitAppImePreedit(p.text, p.start, p.end);
@@ -1861,7 +1861,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
                     const gen = h.focusGen;
                     queueMicrotask(() => {
                         if (h.disposed || h.syncing || !isAppImeField(field) || h.focusGen !== gen) return;
-                        if (document.activeElement === textarea) return;
+                        if (activeElementIn(h) === textarea) return;
                         h.domFocused = false;
                         h.composing = false;
                         h.composition = '';
@@ -1909,7 +1909,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     listen(document, 'copy', event => {
         if (handleFieldClipboard(event, false)) return;
         if (event.target?.hasAttribute?.('data-rune-clipboard')) return;
-        const active = document.activeElement;
+        const active = activeElementIn(h);
         const ownsCopy = active === canvas
             || (h.appIme && active === textarea)
             || (active instanceof Node && a11y.contains(active))
@@ -2942,7 +2942,7 @@ export function sync(
         if ((editing && active !== mirrorField) || (active === h.canvas && !h.pendingFieldBlur)) {
             mirrorField.focus({ preventScroll: true });
         }
-        if (document.activeElement === mirrorField) h.domFocused = true;
+        if (activeElementIn(h) === mirrorField) h.domFocused = true;
     } else {
         h.setAppImeEnabled?.(false);
         if (h.field.inert) h.field.inert = false;
@@ -3659,7 +3659,7 @@ export function showMenu(h, json, x, y, minWidth, dark) {
             h.send({ kind: 'menu', id }, () => {
                 if (h.disposed || typeof h.menu?.done === 'function' || !refocus) return;
                 if (h.key || h.appIme || h.runeFocused) activate(h);
-                else releaseHostFocus(h, document.activeElement);
+                else releaseHostFocus(h, activeElementIn(h));
             });
             return;
         }
@@ -3851,7 +3851,7 @@ function closeMenu(h, refocus) {
     menu.done();
     if (h.clickThroughEmpty) updateClickThrough(h, false);
     if (refocus) {
-        if (h.preserveHostFocus && !h.key && !h.appIme && !h.runeFocused) releaseHostFocus(h, document.activeElement);
+        if (h.preserveHostFocus && !h.key && !h.appIme && !h.runeFocused) releaseHostFocus(h, activeElementIn(h));
         else activate(h);
     }
 }
@@ -5272,7 +5272,7 @@ function syncA11yPatch(h, patch) {
 function syncAutoTextboxHandoff(h) {
     const mirrorField = activeAutoTextbox(h);
     if (!mirrorField) return;
-    const active = document.activeElement;
+    const active = activeElementIn(h);
     const onHidden = active === h.textarea || active === h.input || active === h.password;
     parkHiddenFields(h);
     applyInputSemantics(

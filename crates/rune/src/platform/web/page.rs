@@ -10,7 +10,7 @@ type Start = Box<dyn FnOnce() -> Result<(), String>>;
 type AttachIsland = Box<dyn FnMut(super::islands::PendingIsland) -> Result<(), String>>;
 type CanAttachInline =
     Box<dyn Fn(Option<&str>, &str, Option<&web_sys::HtmlCanvasElement>, bool, bool) -> Result<bool, String>>;
-type HasCanvasConflict = Box<dyn Fn(&str, &web_sys::HtmlCanvasElement) -> bool>;
+type HasCanvasConflict = Box<dyn Fn(Option<&str>, &web_sys::HtmlCanvasElement) -> bool>;
 
 struct ActiveHost {
     attach: AttachIsland,
@@ -69,7 +69,7 @@ pub(super) fn set_host(
 }
 
 /// Returns `true` if a live, non-quitting page host already owns or queued `registry_key` or `canvas`.
-pub(super) fn has_canvas_conflict(registry_key: &str, canvas: &web_sys::HtmlCanvasElement) -> bool {
+pub(super) fn has_canvas_conflict(registry_key: Option<&str>, canvas: &web_sys::HtmlCanvasElement) -> bool {
     PAGE.with_borrow(|page| {
         if page.live.as_ref().is_none_or(|quitting| quitting()) {
             return false;

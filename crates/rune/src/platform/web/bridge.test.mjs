@@ -15114,3 +15114,115 @@ test('embedded canvas inside a ShadowRoot mounts mirror/fields/layers/styles int
         else delete globalThis.getComputedStyle;
     }
 });
+
+test('shadow DOM activeElement resolves across select, copy, sync mirror focus, and auto-textbox handoff', () => {
+    const { doc, body } = installDom({ platform: 'Linux x86_64' });
+    const host = doc.createElement('div');
+    body.append(host);
+    const shadowRoot = {
+        nodeType: 11,
+        host,
+        children: [],
+        activeElement: null,
+        fullscreenElement: null,
+        append(...nodes) {
+            for (const node of nodes) {
+                if (node.parentNode) node.remove();
+                node.parentElement = null;
+                node.parentNode = shadowRoot;
+                node.getRootNode = () => shadowRoot;
+                const origFocus = node.focus?.bind(node);
+                node.focus = opts => {
+                    origFocus?.(opts);
+                    doc.activeElement = host;
+                    shadowRoot.activeElement = node;
+                };
+                node.remove = () => {
+                    const i = shadowRoot.children.indexOf(node);
+                    if (i >= 0) shadowRoot.children.splice(i, 1);
+                    node.parentNode = null;
+                };
+                shadowRoot.children.push(node);
+            }
+        },
+        insertBefore(node, ref) {
+            shadowRoot.append(node);
+            const cur = shadowRoot.children.indexOf(node);
+            if (cur >= 0) shadowRoot.children.splice(cur, 1);
+            const i = ref ? shadowRoot.children.indexOf(ref) : -1;
+            if (i >= 0) shadowRoot.children.splice(i, 0, node);
+            else shadowRoot.children.push(node);
+            return node;
+        },
+        contains(node) {
+            return shadowRoot.children.includes(node)
+                || shadowRoot.children.some(c => typeof c.contains === 'function' && c.contains(node));
+        },
+    };
+    host.shadowRoot = shadowRoot;
+
+    const canvas = doc.createElement('canvas');
+    shadowRoot.append(canvas);
+    const events = [];
+    const h = bridge.mount(canvas, json => events.push(JSON.parse(json)), true, false, false, 'data-testid', true);
+    try {
+        // 1. Copy event sees canvas focused inside ShadowRoot while document.activeElement is host.
+        bridge.syncCopy(h, 'shadow-secret');
+        doc.activeElement = host;
+        shadowRoot.activeElement = canvas;
+        let copied = null;
+        let prevented = false;
+        doc.dispatchEvent({
+            type: 'copy',
+            target: host,
+            clipboardData: { setData: (t, v) => { if (t === 'text/plain') copied = v; } },
+            preventDefault: () => { prevented = true; },
+        });
+        assert.equal(copied, 'shadow-secret');
+        assert.equal(prevented, true);
+
+        // 2. Select event on hidden textarea inside ShadowRoot emits selection while doc.activeElement is host.
+        h.key = 'name';
+        h.field = h.textarea;
+        h.base = 0;
+        h.value = 'hello';
+        h.textarea.value = 'hello';
+        h.textarea.selectionStart = 1;
+        h.textarea.selectionEnd = 4;
+        doc.activeElement = host;
+        shadowRoot.activeElement = h.textarea;
+        events.length = 0;
+        h.textarea.dispatchEvent({ type: 'select', target: h.textarea });
+        const sel = events.find(e => e.kind === 'select' || e.kind === 'selection');
+        assert.ok(sel, `expected selection event, got ${JSON.stringify(events)}`);
+
+        // 3. Automation mirror field focus inside ShadowRoot sets h.domFocused during sync & handoff.
+        const mirror = doc.createElement('input');
+        mirror.getRootNode = () => shadowRoot;
+        mirror.focus = () => {
+            doc.activeElement = host;
+            shadowRoot.activeElement = mirror;
+        };
+        mirror._autoTextbox = true;
+        h.a11yByPath.set('name', mirror);
+        h.a11y.append(mirror);
+        h.domFocused = false;
+        doc.activeElement = host;
+        shadowRoot.activeElement = h.textarea;
+        bridge.sync(h, 'name', 'hello', 0, 0, 5, false, true);
+        assert.equal(shadowRoot.activeElement, mirror);
+        assert.equal(h.domFocused, true);
+
+        // 4. syncA11y auto-textbox handoff transfers focus from hidden textarea inside ShadowRoot.
+        doc.activeElement = host;
+        shadowRoot.activeElement = h.textarea;
+        h.key = 'name2';
+        h.a11yByPath.clear();
+        bridge.syncA11y(h, JSON.stringify([{ k: 'textbox', g: 'input', p: 'name2', o: 'textbox', t: 'Name', v: '', r: [0, 0, 100, 24] }]));
+        const created = h.a11yByPath.get('name2');
+        assert.ok(created && created._autoTextbox);
+        assert.equal(doc.activeElement === created || shadowRoot.activeElement === created, true);
+    } finally {
+        bridge.destroy(h);
+    }
+});

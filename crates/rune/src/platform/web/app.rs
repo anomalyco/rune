@@ -92,14 +92,15 @@ impl PendingApp {
     pub(super) fn from_erased(
         mut app: ErasedWebApp,
         primary_registry_key: Option<String>,
+        canvas: Option<web_sys::HtmlCanvasElement>,
     ) -> Result<PendingApp, String> {
         app.check()?;
+        let shared_targets = app.pending_shared_island_targets();
         let ErasedWebApp {
             title,
             size,
             primary_window_key: window_key,
             canvas_id,
-            canvas,
             web_inline,
             document,
             web_automation,
@@ -134,7 +135,7 @@ impl PendingApp {
             overlay_defaults,
             #[cfg(debug_assertions)]
             has_dev_state,
-            launcher,
+            mut launcher,
             ..
         } = app;
         let mut initial_windows = Vec::new();
@@ -142,7 +143,11 @@ impl PendingApp {
         for window in raw_windows {
             if window.has_canvas_id() {
                 let (cid, wkey, child_app, control) = window.into_web_island()?;
-                let reg_key = super::canvas::next_registry_key(&cid, child_app.canvas.is_some());
+                let is_direct = child_app
+                    .canvas_id
+                    .as_deref()
+                    .is_some_and(crate::app::web_island::is_direct_canvas);
+                let reg_key = super::canvas::next_registry_key(&cid, is_direct);
                 initial_windows.push(super::islands::pending_from_erased(
                     cid, reg_key, wkey, child_app, control, false,
                 )?);
@@ -153,7 +158,21 @@ impl PendingApp {
         let mut seen_keys: Vec<String> = primary_registry_key.iter().cloned().collect();
         let mut seen_canvases: Vec<web_sys::HtmlCanvasElement> = canvas.iter().cloned().collect();
         for extra in &mut initial_windows {
-            super::canvas::validate_pending_tree(extra, &mut seen_keys, &mut seen_canvases, false)?;
+            if let Err(err) =
+                super::canvas::validate_pending_tree(extra, &mut seen_keys, &mut seen_canvases, false)
+            {
+                launcher.fail_pending_islands(&err);
+                return Err(err);
+            }
+        }
+        if let Err(err) = super::canvas::validate_shared_targets(
+            &shared_targets,
+            &mut seen_keys,
+            &mut seen_canvases,
+            false,
+        ) {
+            launcher.fail_pending_islands(&err);
+            return Err(err);
         }
         let automation = resolve_web_automation(web_automation);
         let embedded = web_inline && !document;

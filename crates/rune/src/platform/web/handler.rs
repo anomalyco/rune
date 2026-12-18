@@ -152,6 +152,7 @@ impl ApplicationHandler<Wake> for Browser {
         };
         crate::window::displays::track(&window);
         let canvas = window.html_canvas().expect("winit web canvas");
+        self.islands.set_primary_canvas(canvas.clone());
         // The app's own canvas, for pages and tests to find beside the CPU-first one (`data-rune-cpu`).
         canvas.remove_attribute(web_math::panic::PANIC_DOM_ATTR).ok();
         canvas.remove_attribute(web_math::panic::PANIC_SOURCE_DOM_ATTR).ok();

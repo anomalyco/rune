@@ -296,58 +296,109 @@ mod canvas_slot {
     use std::cell::RefCell;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    const PREFIX: &str = "\0rune-canvas:";
+    const ISLAND_OWNER_BIT: u64 = 1 << 63;
+
     static NEXT_CANVAS_SLOT: AtomicU64 = AtomicU64::new(1);
 
     thread_local! {
-        static CANVAS_SLOTS: RefCell<Vec<(u64, web_sys::HtmlCanvasElement)>> =
+        static CANVAS_SLOTS: RefCell<Vec<(u64, u64, web_sys::HtmlCanvasElement)>> =
             const { RefCell::new(Vec::new()) };
     }
 
-    /// Thread-safe handle storing a browser-thread `web_sys::HtmlCanvasElement` in thread-local
-    /// storage without `unsafe`, keeping [`super::WebIsland`] and [`crate::AppHandle`] `Send + Sync`.
-    #[derive(Debug)]
-    #[doc(hidden)] pub struct WebCanvasSlot(u64);
-
-    impl WebCanvasSlot {
-        pub(super) fn new(canvas: web_sys::HtmlCanvasElement) -> Self {
-            let id = NEXT_CANVAS_SLOT.fetch_add(1, Ordering::Relaxed);
-            CANVAS_SLOTS.with_borrow_mut(|slots| slots.push((id, canvas)));
-            Self(id)
-        }
-
-        #[doc(hidden)] pub fn take(self) -> Option<web_sys::HtmlCanvasElement> {
-            let id = self.0;
-            std::mem::forget(self);
-            remove(id)
-        }
+    fn parse(raw: &str) -> Option<(u64, &str)> {
+        let rest = raw.strip_prefix(PREFIX)?;
+        let (id_str, display) = rest.split_once(':')?;
+        Some((id_str.parse::<u64>().ok()?, display))
     }
 
-    fn remove(id: u64) -> Option<web_sys::HtmlCanvasElement> {
+    #[doc(hidden)] pub fn is_direct_canvas(raw: &str) -> bool {
+        parse(raw).is_some()
+    }
+
+    #[doc(hidden)] pub fn display_canvas_id(raw: &str) -> &str {
+        parse(raw).map_or(raw, |(_, display)| display)
+    }
+
+    #[doc(hidden)] pub fn encode_direct_canvas(canvas: web_sys::HtmlCanvasElement, owner: u64) -> String {
+        let id = NEXT_CANVAS_SLOT.fetch_add(1, Ordering::Relaxed);
+        let display = canvas.id();
+        CANVAS_SLOTS.with_borrow_mut(|slots| slots.push((id, owner, canvas)));
+        format!("{PREFIX}{id}:{display}")
+    }
+
+    #[doc(hidden)] pub fn peek_direct_canvas(raw: &str) -> Option<web_sys::HtmlCanvasElement> {
+        let (id, _) = parse(raw)?;
         CANVAS_SLOTS
             .try_with(|cell| {
-                let mut slots = cell.try_borrow_mut().ok()?;
-                let pos = slots.iter().position(|(k, _)| *k == id)?;
-                Some(slots.swap_remove(pos).1)
+                let slots = cell.try_borrow().ok()?;
+                slots.iter().find(|(k, _, _)| *k == id).map(|(_, _, c)| c.clone())
             })
             .ok()
             .flatten()
     }
 
-    impl Drop for WebCanvasSlot {
-        fn drop(&mut self) {
-            drop(remove(self.0));
+    #[doc(hidden)] pub fn take_direct_canvas(raw: &str) -> Option<web_sys::HtmlCanvasElement> {
+        let (id, _) = parse(raw)?;
+        CANVAS_SLOTS
+            .try_with(|cell| {
+                let mut slots = cell.try_borrow_mut().ok()?;
+                let pos = slots.iter().position(|(k, _, _)| *k == id)?;
+                Some(slots.swap_remove(pos).2)
+            })
+            .ok()
+            .flatten()
+    }
+
+    #[doc(hidden)] pub fn rebind_direct_canvas_to_island(raw: &str, island_id: u64) {
+        let Some((id, _)) = parse(raw) else { return };
+        let new_owner = island_id | ISLAND_OWNER_BIT;
+        let _ = CANVAS_SLOTS.try_with(|cell| {
+            if let Ok(mut slots) = cell.try_borrow_mut()
+                && let Some(entry) = slots.iter_mut().find(|(k, _, _)| *k == id)
+            {
+                entry.1 = new_owner;
+            }
+        });
+    }
+
+    #[doc(hidden)] pub fn release_direct_canvas(raw: &str) {
+        drop(take_direct_canvas(raw));
+    }
+
+    #[doc(hidden)] pub fn release_direct_canvases_for_owner(owner: u64) {
+        if owner == 0 {
+            return;
         }
+        let _ = CANVAS_SLOTS.try_with(|cell| {
+            if let Ok(mut slots) = cell.try_borrow_mut() {
+                slots.retain(|(_, o, _)| *o != owner);
+            }
+        });
+    }
+
+    #[doc(hidden)] pub fn release_direct_canvases_for_island(island_id: u64) {
+        release_direct_canvases_for_owner(island_id | ISLAND_OWNER_BIT);
     }
 }
 
 #[cfg(target_arch = "wasm32")]
-#[doc(hidden)] pub use canvas_slot::WebCanvasSlot;
+impl Drop for IslandControl {
+    fn drop(&mut self) {
+        canvas_slot::release_direct_canvases_for_island(self.id);
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[doc(hidden)] pub use canvas_slot::{
+    display_canvas_id, encode_direct_canvas, is_direct_canvas, peek_direct_canvas,
+    rebind_direct_canvas_to_island, release_direct_canvas, release_direct_canvases_for_owner,
+    take_direct_canvas,
+};
 
 #[cfg_attr(not(any(target_arch = "wasm32", test, feature = "test-hooks")), allow(dead_code))]
 pub struct WebIsland<S: 'static> {
     #[doc(hidden)] pub canvas_id: String,
-    #[cfg(target_arch = "wasm32")]
-    #[doc(hidden)] pub canvas: Option<WebCanvasSlot>,
     #[doc(hidden)] pub view: fn(&S, &mut Cx<S>) -> El,
     #[doc(hidden)] pub size: (f32, f32),
     #[doc(hidden)] pub fit_content_height: bool,
@@ -367,6 +418,13 @@ pub struct WebIsland<S: 'static> {
     #[doc(hidden)] pub redraw_key: Option<RedrawKey<S>>,
 }
 
+#[cfg(target_arch = "wasm32")]
+impl<S: 'static> Drop for WebIsland<S> {
+    fn drop(&mut self) {
+        canvas_slot::release_direct_canvas(&self.canvas_id);
+    }
+}
+
 impl<S: 'static> WebIsland<S> {
     /// Creates an inline web island that renders `view` into `<canvas id="canvas_id">` while
     /// sharing state `S` with its owning [`crate::App<S>`].
@@ -374,8 +432,6 @@ impl<S: 'static> WebIsland<S> {
         super::ensure_host_hooks();
         Self {
             canvas_id: canvas_id.into(),
-            #[cfg(target_arch = "wasm32")]
-            canvas: None,
             view,
             size: (640.0, 480.0),
             fit_content_height: false,
@@ -404,14 +460,19 @@ impl<S: 'static> WebIsland<S> {
         canvas: web_sys::HtmlCanvasElement,
         view: fn(&S, &mut Cx<S>) -> El,
     ) -> Self {
-        let mut island = Self::new(canvas.id(), view);
-        island.canvas = Some(WebCanvasSlot::new(canvas));
-        island
+        Self::new(canvas_slot::encode_direct_canvas(canvas, 0), view)
     }
 
     /// The HTML `id` of the `<canvas>` element this island targets.
     pub fn canvas_id(&self) -> &str {
-        &self.canvas_id
+        #[cfg(target_arch = "wasm32")]
+        {
+            canvas_slot::display_canvas_id(&self.canvas_id)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            &self.canvas_id
+        }
     }
 
     /// Fallback logical size `(width, height)` in CSS points when CSS does not size the canvas.

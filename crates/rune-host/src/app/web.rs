@@ -220,11 +220,11 @@ impl<S: 'static> App<S> {
     /// with [`Self::fit_content_height`] to embed a Rune view in a scrollable page, or add
     /// [`Self::full_viewport`] to cover the screen. Ignored on native.
     pub fn canvas_id(mut self, id: impl Into<String>) -> Self {
-        self.canvas_id = Some(id.into());
         #[cfg(target_arch = "wasm32")]
-        {
-            self.canvas = None;
+        if let Some(prev) = self.canvas_id.as_deref() {
+            super::web_island::release_direct_canvas(prev);
         }
+        self.canvas_id = Some(id.into());
         self
     }
 
@@ -234,8 +234,11 @@ impl<S: 'static> App<S> {
     /// paired with [`Self::full_viewport`] or [`Self::web_document`].
     #[cfg(target_arch = "wasm32")]
     pub fn canvas(mut self, canvas: web_sys::HtmlCanvasElement) -> Self {
-        self.canvas_id = None;
-        self.canvas = Some(canvas);
+        if let Some(prev) = self.canvas_id.as_deref() {
+            super::web_island::release_direct_canvas(prev);
+        }
+        let owner = self.shared.core.id();
+        self.canvas_id = Some(super::web_island::encode_direct_canvas(canvas, owner));
         self
     }
 

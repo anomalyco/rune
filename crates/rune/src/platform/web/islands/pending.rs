@@ -52,6 +52,7 @@ pub(crate) struct PendingIsland {
     pub(super) independent_quit_unmounts: bool,
     pub(in crate::platform::web) control: Arc<IslandControl>,
     pub(super) compositor_features: rune_gpu::Features,
+    pub(in crate::platform::web) shared_targets: Vec<String>,
     pub(in crate::platform::web) extra_windows: Vec<PendingIsland>,
     #[cfg(debug_assertions)]
     pub(super) dev_state_key: Option<String>,
@@ -61,15 +62,17 @@ pub(crate) struct PendingIsland {
 
 impl PendingIsland {
     pub(in crate::platform::web) fn from_queued(q: QueuedWebIsland) -> Self {
-        let registry_key = super::super::canvas::next_registry_key(&q.canvas_id, q.canvas.is_some());
+        let canvas = crate::app::web_island::take_direct_canvas(&q.canvas_id);
+        let canvas_id = crate::app::web_island::display_canvas_id(&q.canvas_id).to_owned();
+        let registry_key = super::super::canvas::next_registry_key(&canvas_id, canvas.is_some());
         let window_key =
-            if q.canvas_id.trim().is_empty() { registry_key.clone() } else { q.canvas_id.clone() };
+            if canvas_id.trim().is_empty() { registry_key.clone() } else { canvas_id.clone() };
         Self {
             id: q.id,
             window_key,
-            canvas_id: q.canvas_id,
+            canvas_id,
             registry_key,
-            canvas: q.canvas,
+            canvas,
             title: Cow::Borrowed(""),
             size: q.size,
             fit_height: q.fit_height,
@@ -100,6 +103,7 @@ impl PendingIsland {
             independent_quit_unmounts: false,
             control: q.control,
             compositor_features: rune_gpu::Features::empty(),
+            shared_targets: Vec::new(),
             extra_windows: Vec::new(),
             #[cfg(debug_assertions)]
             dev_state_key: None,
@@ -127,7 +131,11 @@ pub(crate) fn pending_from_app<S: 'static>(
     control: Arc<IslandControl>,
     independent_quit_unmounts: bool,
 ) -> Result<PendingIsland, String> {
-    let registry_key = super::super::canvas::next_registry_key(&canvas_id, app.canvas.is_some());
+    let is_direct = app
+        .canvas_id
+        .as_deref()
+        .is_some_and(crate::app::web_island::is_direct_canvas);
+    let registry_key = super::super::canvas::next_registry_key(&canvas_id, is_direct);
     pending_from_erased(
         canvas_id,
         registry_key,
@@ -161,10 +169,14 @@ pub(crate) fn pending_from_erased(
         control.fail(err.clone());
         return Err(err);
     }
+    let shared_targets = app.pending_shared_island_targets();
+    let canvas = app
+        .canvas_id
+        .as_deref()
+        .and_then(crate::app::web_island::take_direct_canvas);
     let ErasedWebApp {
         title,
         size,
-        canvas,
         web_automation,
         fit_height,
         transparent,
@@ -200,7 +212,11 @@ pub(crate) fn pending_from_erased(
     let mut extra_windows = Vec::with_capacity(raw_windows.len());
     for window in raw_windows {
         let (cid, wkey, child_app, child_ctrl) = window.into_web_island()?;
-        let child_key = super::super::canvas::next_registry_key(&cid, child_app.canvas.is_some());
+        let is_direct = child_app
+            .canvas_id
+            .as_deref()
+            .is_some_and(crate::app::web_island::is_direct_canvas);
+        let child_key = super::super::canvas::next_registry_key(&cid, is_direct);
         extra_windows.push(pending_from_erased(cid, child_key, wkey, child_app, child_ctrl, false)?);
     }
     let automation = super::super::app::resolve_web_automation(web_automation);
@@ -253,6 +269,7 @@ pub(crate) fn pending_from_erased(
         independent_quit_unmounts,
         control,
         compositor_features,
+        shared_targets,
         extra_windows,
         #[cfg(debug_assertions)]
         dev_state_key,
@@ -275,8 +292,10 @@ pub fn mount_island<S: 'static>(
     IslandRegistry::validate_canvas_id(&canvas_id)?;
     let canvas = super::super::canvas::resolve_by_id(&canvas_id)?;
     let registry_key = canvas_id.clone();
+    if let Some(prev) = app.canvas_id.take() {
+        crate::app::web_island::release_direct_canvas(&prev);
+    }
     app.canvas_id = Some(canvas_id.clone());
-    app.canvas = None;
     mount_resolved(canvas_id, registry_key, canvas, app)
 }
 
@@ -292,8 +311,9 @@ pub fn mount_canvas<S: 'static>(
     super::super::canvas::validate_direct(&canvas)?;
     let canvas_id = canvas.id();
     let registry_key = super::super::canvas::next_registry_key(&canvas_id, true);
-    app.canvas_id = None;
-    app.canvas = None;
+    if let Some(prev) = app.canvas_id.take() {
+        crate::app::web_island::release_direct_canvas(&prev);
+    }
     mount_resolved(canvas_id, registry_key, canvas, app)
 }
 
@@ -314,11 +334,22 @@ fn mount_resolved<S: 'static>(
     let window_key = app.window_key.clone().unwrap_or_else(|| {
         if canvas_id.trim().is_empty() { registry_key.clone() } else { canvas_id.clone() }
     });
+    let mut erased = ErasedWebApp::from_app(app);
+    let shared_targets = erased.pending_shared_island_targets();
+    let mut sk = vec![registry_key.clone()];
+    let mut sc = vec![canvas.clone()];
+    if let Err(err) =
+        super::super::canvas::validate_shared_targets(&shared_targets, &mut sk, &mut sc, true)
+    {
+        erased.fail_pending_islands(&err);
+        island_handle.inner.fail(err.clone());
+        return Err(err);
+    }
     let mut pending = pending_from_erased(
         canvas_id,
         registry_key,
         window_key,
-        ErasedWebApp::from_app(app),
+        erased,
         island_handle.inner.clone(),
         true,
     )?;

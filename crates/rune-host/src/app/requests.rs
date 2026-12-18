@@ -192,6 +192,13 @@ impl Default for SharedCoreId {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+impl Drop for SharedCoreId {
+    fn drop(&mut self) {
+        crate::app::web_island::release_direct_canvases_for_owner(self.0);
+    }
+}
+
 /// Non-generic shared state backing [`AppHandle<S>`] and the window host.
 #[derive(Default)]
 #[doc(hidden)] pub struct SharedCore {
