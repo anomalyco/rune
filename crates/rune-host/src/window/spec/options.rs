@@ -7,6 +7,46 @@ use super::shared::spec_setters;
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)] pub const DEFAULT_MIN_SIZE: (f32, f32) = (420.0, 400.0);
 
+#[allow(clippy::type_complexity)]
+#[doc(hidden)]
+pub type SharedSendWindowPointer =
+    std::sync::Arc<std::sync::Mutex<dyn FnMut(&crate::WindowPointerEvent) + Send>>;
+
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct WindowPointerHook(pub SharedSendWindowPointer);
+
+impl WindowPointerHook {
+    #[doc(hidden)]
+    pub fn new(f: impl FnMut(&crate::WindowPointerEvent) + Send + 'static) -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(f)))
+    }
+
+    #[doc(hidden)]
+    pub fn to_shared(&self) -> crate::frame::stage::SharedWindowPointer {
+        wrap_send_window_pointer(std::sync::Arc::clone(&self.0))
+    }
+}
+
+impl std::fmt::Debug for WindowPointerHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WindowPointerHook(..)")
+    }
+}
+
+#[doc(hidden)]
+pub fn wrap_send_window_pointer(
+    cb: SharedSendWindowPointer,
+) -> crate::frame::stage::SharedWindowPointer {
+    std::rc::Rc::new(std::cell::RefCell::new(
+        move |ev: &crate::WindowPointerEvent| {
+            if let Ok(mut f) = cb.try_lock() {
+                f(ev);
+            }
+        },
+    ))
+}
+
 #[derive(Clone, Debug, Default)]
 #[doc(hidden)] pub struct WindowOptionsExtra {
     #[doc(hidden)] pub native: Option<MacWindowOptions>,
@@ -17,6 +57,7 @@ use super::shared::spec_setters;
     #[doc(hidden)] pub inspect_deny_input: bool,
     #[doc(hidden)] pub whole_frames: bool,
     #[doc(hidden)] pub rest_after: Option<std::time::Duration>,
+    #[doc(hidden)] pub on_window_pointer: Option<WindowPointerHook>,
 }
 
 #[non_exhaustive]
@@ -145,6 +186,7 @@ impl WindowOptions {
         if enabled { self.extra_mut().whole_frames = true; } else if let Some(extra) = self.extra.as_mut() { extra.whole_frames = false; }
     }
     #[doc(hidden)] pub fn is_whole_frames(&self) -> bool { self.extra.as_ref().is_some_and(|e| e.whole_frames) }
+    #[doc(hidden)] pub fn window_pointer_hook(&self) -> Option<&WindowPointerHook> { self.extra.as_ref().and_then(|e| e.on_window_pointer.as_ref()) }
     #[doc(hidden)] pub fn extra_mut(&mut self) -> &mut WindowOptionsExtra { self.extra.get_or_insert_with(Default::default) }
     #[doc(hidden)] pub fn apply_to(
         mut self, target: &mut WindowOptions, mac: &mut MacWindowOptions,
@@ -155,9 +197,13 @@ impl WindowOptions {
         *win = WindowsWindowOptions::default();
         *linux = LinuxWindowOptions::default();
         let prev_whole = target.is_whole_frames();
+        let prev_ptr = target.extra.as_mut().and_then(|e| e.on_window_pointer.take());
         let rest_after = self.apply_pending_extra(mac, win, linux, edges, tr);
         *target = self;
         if prev_whole && !target.is_whole_frames() { target.set_whole_frames(true); }
+        if let Some(hook) = prev_ptr && target.window_pointer_hook().is_none() {
+            target.extra_mut().on_window_pointer = Some(hook);
+        }
         rest_after
     }
     #[doc(hidden)] pub fn apply_pending_extra(
@@ -171,7 +217,7 @@ impl WindowOptions {
         if let Some(e) = extra.resize_edges.take() { *edges = e; }
         let rest_after = extra.rest_after.take();
         tr.merge_from(std::mem::take(&mut extra.transient));
-        if !extra.inspect_deny_input && !extra.whole_frames { self.extra = None; }
+        if !extra.inspect_deny_input && !extra.whole_frames && extra.on_window_pointer.is_none() { self.extra = None; }
         rest_after
     }
 

@@ -27,7 +27,7 @@ enum WheelCall {
 /// How [`RuntimeCore::run_wheel`] finishes routing the event once handler dispatch ends.
 enum WheelOutcome {
     /// A handler claimed the event and owns `gesture`.
-    Taken,
+    Taken(Option<usize>),
     /// Route to native scrolling starting at `WheelStart` (`Unknown` resolves under `(ev.x, ev.y)`,
     /// `At(Some(i))` starts from a resolved `Tx::forward_wheel_to` target).
     Scroll(WheelStart, Option<(String, crate::NodeId, Box<WheelEvent>)>),
@@ -370,10 +370,35 @@ impl RuntimeCore {
         phased: bool,
         tx: &mut Tx,
     ) -> bool {
+        self.run_wheel_inner(app, gesture, chain, ev, phased, tx, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_wheel_inner(
+        &mut self,
+        app: &mut dyn AppDriver,
+        gesture: Attempt,
+        chain: Option<Vec<String>>,
+        ev: WheelEvent,
+        phased: bool,
+        tx: &mut Tx,
+        observe: bool,
+    ) -> bool {
+        use rune_present::timing::stage::PointerHandled;
+
         self.scroll.sync_wheel_gesture(gesture);
         if let Some(start) = self.wheel_forward_start(gesture) {
             self.apply_wheel_prefs(tx);
+            let scroll_fp = observe.then(|| self.scroll_obs_fingerprint()).flatten();
             self.wheel_scroll_for(gesture, ev, phased, start);
+            if let Some(fp) = scroll_fp {
+                let handled = if self.scroll_obs_fingerprint() != Some(fp) {
+                    PointerHandled::BuiltIn
+                } else {
+                    PointerHandled::None
+                };
+                self.emit_observed_scroll(ev.x, ev.y, None, handled);
+            }
             return false;
         }
         let mut commit = WheelCommit::default();
@@ -383,7 +408,11 @@ impl RuntimeCore {
                 match self.call_wheel(app, &path, ev, tx, &mut commit) {
                     WheelCall::Took => {
                         self.scroll.wheel_lock.clear_policy_owner(gesture);
-                        WheelOutcome::Taken
+                        let target = self
+                            .has_window_pointer_hook()
+                            .then(|| self.live_index(&path))
+                            .flatten();
+                        WheelOutcome::Taken(target)
                     }
                     WheelCall::Forward { from, key, event } => {
                         self.forward_wheel_target(gesture, from, &path, &key, ev, event, phased)
@@ -453,9 +482,10 @@ impl RuntimeCore {
             }
             _ => WheelOutcome::Scroll(WheelStart::Unknown, None),
         };
-        match outcome {
+        let (handled, target_idx) = match outcome {
             WheelOutcome::Scroll(start, custom_ev) => {
                 self.apply_wheel_prefs(tx);
+                let scroll_fp = observe.then(|| self.scroll_obs_fingerprint()).flatten();
                 // Queued from an earlier frame: what lies under the pointer may have moved since.
                 let (policy_handler, scroll_ev) = match custom_ev {
                     Some((handler_path, target_id, cev)) => (Some((handler_path, target_id)), *cev),
@@ -465,18 +495,33 @@ impl RuntimeCore {
                 if let Some((handler_path, target_id)) = policy_handler {
                     self.scroll.wheel_lock.park_policy_handler(gesture, target_id, handler_path);
                 }
+                let scrolled = scroll_fp.is_some_and(|fp| self.scroll_obs_fingerprint() != Some(fp));
+                let handled = if scrolled { PointerHandled::BuiltIn } else { PointerHandled::None };
+                (handled, None)
             }
-            WheelOutcome::Taken | WheelOutcome::Drop => {
-                if ev.phase == GesturePhase::Ended && self.scroll.trackpad_momentum() {
-                    if ev.cancelled {
-                        self.trackpad_lost();
-                    } else {
-                        self.trackpad_ended(self.now_clock());
-                    }
-                }
+            WheelOutcome::Taken(target) => {
+                self.finish_taken_wheel_momentum(ev);
+                (PointerHandled::Handler, target)
             }
+            WheelOutcome::Drop => {
+                self.finish_taken_wheel_momentum(ev);
+                (PointerHandled::None, None)
+            }
+        };
+        if observe {
+            self.emit_observed_scroll(ev.x, ev.y, target_idx, handled);
         }
         commit.apply(tx)
+    }
+
+    fn finish_taken_wheel_momentum(&mut self, ev: WheelEvent) {
+        if ev.phase == GesturePhase::Ended && self.scroll.trackpad_momentum() {
+            if ev.cancelled {
+                self.trackpad_lost();
+            } else {
+                self.trackpad_ended(self.now_clock());
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -499,9 +544,13 @@ impl RuntimeCore {
                 }
                 match self.call_wheel(app, &path, ev, tx, commit) {
                     WheelCall::Took => {
+                        let target = self
+                            .has_window_pointer_hook()
+                            .then(|| self.live_index(&path))
+                            .flatten();
                         self.scroll
                             .set_wheel_owner(gesture, WheelOwner::Handler(path));
-                        return WheelOutcome::Taken;
+                        return WheelOutcome::Taken(target);
                     }
                     WheelCall::Forward { from, key, event } => {
                         return self.forward_wheel_target(gesture, from, &path, &key, ev, event, phased);

@@ -48,7 +48,7 @@ impl RuntimeCore {
     }
 
     #[doc(hidden)] pub fn pointer_down(&mut self, app: &mut dyn AppDriver, x: f32, y: f32) {
-        let _ = self.press_down(app, x, y, false);
+        self.observe_pointer_down(x, y, true, None, |rt| { let _ = rt.press_down(app, x, y, false); });
     }
 
     /// Queues the focus or blur change caused by a primary press on non-textbox node `ti` at
@@ -408,6 +408,9 @@ impl RuntimeCore {
     }
 
     #[doc(hidden)] pub fn pointer_up(&mut self, app: &dyn ViewDriver, x: f32, y: f32) {
+        self.observe_pointer_up(x, y, true, None, false, |rt| rt.pointer_up_inner(app, x, y));
+    }
+    fn pointer_up_inner(&mut self, app: &dyn ViewDriver, x: f32, y: f32) {
         if !self.pointer.is_touch_input() {
             self.sync_primary_pointer(cx::PrimaryPointer::Hover);
         }

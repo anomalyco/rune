@@ -1,6 +1,6 @@
 //! Web multi-canvas island specifications ([`WebIsland`]) and lifecycle handles ([`IslandHandle`]).
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::edit::KeyEvent;
@@ -19,6 +19,44 @@ static NEXT_ISLAND_ID: AtomicU64 = AtomicU64::new(1);
 #[cfg_attr(not(any(target_arch = "wasm32", test, feature = "test-hooks")), allow(dead_code))]
 #[doc(hidden)] pub type OnIslandFrameObservation =
     (crate::FrameGate, Box<dyn FnMut(crate::FrameObservation<'_>) + Send>);
+#[cfg_attr(not(any(target_arch = "wasm32", test, feature = "test-hooks")), allow(dead_code))]
+#[doc(hidden)] pub type OnIslandWindowPointer = crate::window::spec::options::SharedSendWindowPointer;
+
+struct IslandPointerSlot {
+    key: usize,
+    hook: OnIslandWindowPointer,
+    has_user_obs: bool,
+}
+
+static ISLAND_POINTER_HOOK_COUNT: AtomicUsize = AtomicUsize::new(0);
+static ISLAND_POINTER_HOOKS: Mutex<Vec<IslandPointerSlot>> = Mutex::new(Vec::new());
+
+struct IslandPointerGuard(Arc<AtomicUsize>);
+
+impl Drop for IslandPointerGuard {
+    fn drop(&mut self) {
+        let key = self.0.swap(0, Ordering::AcqRel);
+        if key != 0 {
+            drop(remove_island_pointer_hook(key));
+        }
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn obs_box_key(cb: &(dyn for<'a> FnMut(crate::FrameObservation<'a>) + Send)) -> usize {
+    std::ptr::from_ref(cb).cast::<()>().addr()
+}
+
+fn remove_island_pointer_hook(key: usize) -> Option<IslandPointerSlot> {
+    if ISLAND_POINTER_HOOK_COUNT.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let mut hooks = crate::sync::lock_unpoisoned(&ISLAND_POINTER_HOOKS);
+    let pos = hooks.iter().position(|slot| slot.key == key)?;
+    let slot = hooks.swap_remove(pos);
+    ISLAND_POINTER_HOOK_COUNT.fetch_sub(1, Ordering::Release);
+    Some(slot)
+}
 #[cfg_attr(not(any(target_arch = "wasm32", test, feature = "test-hooks")), allow(dead_code))]
 #[doc(hidden)] pub type RedrawKey<S> = Box<dyn Fn(&S) -> u64 + Send>;
 
@@ -640,8 +678,93 @@ impl<S: 'static> WebIsland<S> {
         gate: crate::FrameGate,
         f: impl FnMut(crate::FrameObservation<'_>) + Send + 'static,
     ) -> Self {
+        let existing_ptr = self
+            .on_frame_observation
+            .as_ref()
+            .and_then(|(_, cb)| remove_island_pointer_hook(obs_box_key(cb.as_ref())))
+            .map(|slot| slot.hook);
         self.on_frame_observation = Some((gate, Box::new(f)));
+        if let Some(hook) = existing_ptr {
+            self.attach_window_pointer_hook(hook);
+        }
         self
+    }
+
+    /// Runs on the UI thread after Rune dispatches a pointer or scroll interaction on this island
+    /// (`WindowPointerEvent::window` identifies this island's `canvas_id`), like
+    /// [`crate::App::on_window_pointer`].
+    pub fn on_window_pointer(
+        mut self,
+        f: impl FnMut(&crate::WindowPointerEvent) + Send + 'static,
+    ) -> Self {
+        self.attach_window_pointer_hook(Arc::new(Mutex::new(f)) as OnIslandWindowPointer);
+        self
+    }
+
+    fn attach_window_pointer_hook(&mut self, hook: OnIslandWindowPointer) {
+        if ISLAND_POINTER_HOOK_COUNT.load(Ordering::Acquire) != 0
+            && let Some((_, cb)) = self.on_frame_observation.as_ref()
+        {
+            let key = obs_box_key(cb.as_ref());
+            let replaced = {
+                let mut hooks = crate::sync::lock_unpoisoned(&ISLAND_POINTER_HOOKS);
+                hooks
+                    .iter_mut()
+                    .find(|slot| slot.key == key)
+                    .map(|slot| std::mem::replace(&mut slot.hook, Arc::clone(&hook)))
+            };
+            if let Some(old) = replaced {
+                drop(old);
+                return;
+            }
+        }
+        let prev = self.on_frame_observation.take();
+        let has_user_obs = prev.is_some();
+        let (gate, mut user_cb) = match prev {
+            Some((gate, cb)) => (gate, Some(cb)),
+            None => (crate::FrameGate::new(false), None),
+        };
+        let key_slot = Arc::new(AtomicUsize::new(0));
+        let guard = IslandPointerGuard(Arc::clone(&key_slot));
+        let boxed: Box<dyn FnMut(crate::FrameObservation<'_>) + Send> =
+            Box::new(move |ev: crate::FrameObservation<'_>| {
+                let _keep = &guard;
+                if let Some(cb) = user_cb.as_mut() {
+                    cb(ev);
+                }
+            });
+        let key = obs_box_key(boxed.as_ref());
+        {
+            let mut hooks = crate::sync::lock_unpoisoned(&ISLAND_POINTER_HOOKS);
+            hooks.push(IslandPointerSlot {
+                key,
+                hook,
+                has_user_obs,
+            });
+            ISLAND_POINTER_HOOK_COUNT.fetch_add(1, Ordering::Release);
+        }
+        key_slot.store(key, Ordering::Release);
+        self.on_frame_observation = Some((gate, boxed));
+    }
+
+    #[cfg_attr(not(any(target_arch = "wasm32", test, feature = "test-hooks")), allow(dead_code))]
+    #[doc(hidden)]
+    pub fn window_pointer_hook(&self) -> Option<OnIslandWindowPointer> {
+        if ISLAND_POINTER_HOOK_COUNT.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let key = obs_box_key(self.on_frame_observation.as_ref()?.1.as_ref());
+        let hooks = crate::sync::lock_unpoisoned(&ISLAND_POINTER_HOOKS);
+        hooks
+            .iter()
+            .find(|slot| slot.key == key)
+            .map(|slot| Arc::clone(&slot.hook))
+    }
+
+    #[cfg_attr(not(any(target_arch = "wasm32", test, feature = "test-hooks")), allow(dead_code))]
+    #[doc(hidden)]
+    pub fn has_window_pointer_hook(&self) -> bool {
+        self.window_pointer_hook().is_some()
     }
 
     #[cfg_attr(not(any(target_arch = "wasm32", test, feature = "test-hooks")), allow(dead_code))]
@@ -659,11 +782,16 @@ impl<S: 'static> WebIsland<S> {
                 hook: Box::new(move |e: &crate::FrameStageEvent| f(e)),
             }
         });
-        let on_frame_observation = self.on_frame_observation.take().map(|(gate, mut f)| {
-            crate::frame::stage::ObservationRegistration {
+        let on_frame_observation = self.on_frame_observation.take().and_then(|(gate, mut f)| {
+            if let Some(slot) = remove_island_pointer_hook(obs_box_key(f.as_ref()))
+                && !slot.has_user_obs
+            {
+                return None;
+            }
+            Some(crate::frame::stage::ObservationRegistration {
                 gate,
                 hook: Box::new(move |e: crate::FrameObservation<'_>| f(e)),
-            }
+            })
         });
         crate::frame::stage::WindowObservability {
             on_frame_stage,

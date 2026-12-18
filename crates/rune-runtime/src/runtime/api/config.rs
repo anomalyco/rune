@@ -198,6 +198,7 @@ impl<S: 'static> Default for RuntimeConfig<S> {
     #[doc(hidden)] pub recover_panics: bool,
     #[doc(hidden)] pub capture_panic_location: bool,
     #[doc(hidden)] pub strict_keys: Option<bool>,
+    #[doc(hidden)] pub on_window_pointer: Option<rune_present::timing::stage::SharedWindowPointer>,
 }
 
 impl<S: 'static> Runtime<S> {
@@ -297,6 +298,7 @@ fn default_core_config() -> CoreConfig {
         recover_panics: false,
         capture_panic_location: false,
         strict_keys: None,
+        on_window_pointer: None,
     }
 }
 

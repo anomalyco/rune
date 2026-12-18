@@ -47,7 +47,7 @@ const _: () = {
 
 impl RuntimeCore {
     #[doc(hidden)] pub fn pointer_move(&mut self, app: &dyn ViewDriver, x: f32, y: f32) {
-        self.move_pointer(app, x, y, true, true);
+        self.observe_pointer_move(x, y, |rt| rt.move_pointer(app, x, y, true, true));
     }
 
     /// Queues `Action::PointerMove` for every allowed ancestor of `top` (including `top`) whose
@@ -442,7 +442,7 @@ impl RuntimeCore {
         let prev_edge = self.edit.selectable.edge.running();
         let prev_drag_edge = self.scroll.drag_edge.running();
         let prev_autoscroll = self.pointer.autoscroll_armed();
-        let known_hover_top = self.move_pointer_inner(app, x, y, true, true);
+        let known_hover_top = self.observe_pointer_move(x, y, |rt| rt.move_pointer_inner(app, x, y, true, true));
         if (!was_dirty && self.commit.dirty)
             || self.frame.queue.len() != queued
             || self.pointer.press_inside() != capture_inside

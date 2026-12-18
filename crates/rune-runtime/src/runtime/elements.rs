@@ -3,6 +3,7 @@
 use super::*;
 
 #[doc(hidden)] pub mod inspect;
+mod layout_visit;
 #[doc(hidden)] pub mod occluders;
 #[doc(hidden)] pub mod overflow;
 #[doc(hidden)] pub mod queries;
@@ -17,7 +18,7 @@ pub use overflow::{OverflowKind, OverflowWarning};
 pub use queries::ClickError;
 pub use role_query::RoleQueryError;
 
-pub use rune_el::runtime::elements::{ElementInfo, ResolvedTextStyle};
+pub use rune_el::runtime::elements::{ElementInfo, LayoutNode, ResolvedTextStyle};
 
 /// One `El::matched` handover completed on the last frame: `from` left the tree at `from_rect`
 /// as `to` took over on the same frame at `to_rect`.

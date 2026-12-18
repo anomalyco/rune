@@ -352,6 +352,9 @@ impl OverlayCore {
                 self.clipboard.flush_core(app.rt_mut());
             }
             crate::haptics::flush_live(app.rt_mut(), false);
+            if !prewarm {
+                self.frame_reports.skipped(crate::FrameSkip::Surface);
+            }
             self.surface_refused(app, "its GPU surface refused a new configuration".into());
             return;
         }
@@ -359,6 +362,7 @@ impl OverlayCore {
             #[cfg(target_os = "macos")]
             if missed == crate::window::Missed::Occluded { self.set_occluded(app, true); }
             self.missed(app, missed, paced, built);
+            self.frame_reports.skipped(crate::frame::encoded::skip_from_missed(missed));
             if self.after_committed.has_waiting_commit()
                 && (missed == crate::window::Missed::Occluded
                     || (self.awaiting_layer_frame() && missed == crate::window::Missed::Timeout))

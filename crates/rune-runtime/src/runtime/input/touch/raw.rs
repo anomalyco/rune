@@ -360,9 +360,9 @@ impl RuntimeCore {
         if phase != TouchPhase::Cancelled { self.sync_primary_pointer(pointer); }
         let start = self.frame.queue.len();
         let mut dispatch = |rt: &mut Self| match phase {
-            TouchPhase::Started => rt.touch_down(app, id, x, y, time),
-            TouchPhase::Moved => rt.touch_move(app, id, x, y, time),
-            TouchPhase::Ended | TouchPhase::Cancelled => rt.touch_up(app, id, x, y, time, phase == TouchPhase::Cancelled),
+            TouchPhase::Started => rt.observe_pointer_down(x, y, true, Some(id), |rt| rt.touch_down(app, id, x, y, time)),
+            TouchPhase::Moved => rt.observe_pointer_touch_move(x, y, |rt| rt.touch_move(app, id, x, y, time)),
+            TouchPhase::Ended | TouchPhase::Cancelled => rt.observe_pointer_up(x, y, true, Some(id), phase == TouchPhase::Cancelled, |rt| rt.touch_up(app, id, x, y, time, phase == TouchPhase::Cancelled)),
         };
         if let Some(telemetry) = telemetry { self.with_pointer_telemetry(telemetry, dispatch); } else { dispatch(self); }
         let spawned = self.frame.queue.split_off(start);
@@ -423,6 +423,8 @@ impl RuntimeCore {
                                         crate::el::handlers::restore_chain_flags(one, prev);
                                     }
                                 }
+                                self.clear_observed_pointer_down();
+                                self.emit_observed_pointer_node(rune_present::timing::stage::WindowPointerKind::Down, x, y, Some(i), rune_present::timing::stage::PointerHandled::Handler);
                                 return true;
                             }
                         }
@@ -440,9 +442,9 @@ impl RuntimeCore {
                             let live = self.live_touch_handler(path).map(|(i, fresh)| {
                                 let computed = self.node_geometry_ready(i).then(|| self.node_local_and_size(i, x, y));
                                 let local_only = self.is_node_local_only(i);
-                                (fresh, computed, local_only)
+                                (i, fresh, computed, local_only)
                             });
-                            if let Some((fresh, computed, local_only)) = live {
+                            if let Some((i, fresh, computed, local_only)) = live {
                                 let Some(c) = self.pointer.touch.raw.claimed_mut(token) else { return false };
                                 let (local, size) = computed.unwrap_or_else(|| c.projected((x, y)));
                                 let ev = build_touch_event(c.id, TouchPhase::Moved, local, size, c.start_local, (x, y), event_time, ev_telemetry);
@@ -451,7 +453,9 @@ impl RuntimeCore {
                                 c.last_window = (x, y);
                                 c.last_telemetry = ev_telemetry;
                                 c.handler = fresh.clone();
-                                self.invoke_touch(app, &fresh, ev, local_only, one)
+                                let ran = self.invoke_touch(app, &fresh, ev, local_only, one);
+                                self.emit_observed_pointer_node(rune_present::timing::stage::WindowPointerKind::Move, x, y, Some(i), rune_present::timing::stage::PointerHandled::Handler);
+                                ran
                             } else {
                                 self.pointer.touch.raw.remove_enqueued_token(token);
                                 let Some(ContactRoute::Claimed(c)) = self.pointer.touch.raw.take_route(token) else { return false };
@@ -478,7 +482,9 @@ impl RuntimeCore {
                                     resolve_touch_telemetry(c.id, telemetry)
                                 };
                                 let ev = build_touch_event(c.id, phase, local, size, c.start_local, (x, y), event_time, end_telemetry);
-                                self.invoke_touch(app, &fresh, ev, self.is_node_local_only(i), one)
+                                let ran = self.invoke_touch(app, &fresh, ev, self.is_node_local_only(i), one);
+                                self.emit_observed_pointer_node(rune_present::timing::stage::WindowPointerKind::Up, x, y, Some(i), rune_present::timing::stage::PointerHandled::Handler);
+                                ran
                             } else {
                                 self.finish_gone_claimed(app, *c, event_time, one)
                             }

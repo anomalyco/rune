@@ -34,6 +34,7 @@ impl RuntimeCore {
             || matches!(owners.rotate, capture::GestureOwner::Owned(_))
             || matches!(owners.touch_wheel, capture::GestureOwner::Owned(_));
         let unended = has_owned.then(|| Box::new(std::mem::take(&mut self.pointer.gesture_owners)));
+        self.clear_observed_pointer_down();
         self.cancel_pointer_keep_raw_touches_with(keep_hover && !was_left);
         unended
     }
