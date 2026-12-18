@@ -44,7 +44,7 @@ struct ComboApp {
     disabled: bool,
     split: bool,
     external: bool,
-    has_popup: Option<HasPopup>,
+    has_popup: Option<Option<HasPopup>>,
     controls: bool,
     chooses: Vec<String>,
     queries: Vec<String>,
@@ -66,7 +66,7 @@ impl Default for ComboApp {
             disabled: false,
             split: false,
             external: false,
-            has_popup: Some(HasPopup::Listbox),
+            has_popup: None,
             controls: true,
             chooses: Vec::new(),
             queries: Vec::new(),
@@ -82,7 +82,6 @@ fn make_combo(s: &ComboApp) -> Combobox<ComboApp> {
         .current_label(s.current_label.as_deref())
         .external_filter(s.external)
         .disabled(s.disabled)
-        .has_popup(s.has_popup)
         .controls(s.controls)
         .page_size(2)
         .trigger(row().key("model-value-trigger").size(160.0, 28.0))
@@ -94,6 +93,9 @@ fn make_combo(s: &ComboApp) -> Combobox<ComboApp> {
             s.current = Some(id.to_owned());
             s.chooses.push(id.to_owned());
         });
+    if let Some(hp) = s.has_popup {
+        cb = cb.has_popup(hp);
+    }
     if let Some(sl) = &s.search_label {
         cb = cb.search_label(sl);
     }
@@ -225,7 +227,7 @@ fn combobox_wai_aria_attributes_and_split_trigger_overlay_parity() {
     assert_eq!(trigger["role"], "combo-box");
     assert_eq!(trigger["name"], "Model");
     assert_eq!(trigger["value"], "Fast");
-    assert_eq!(trigger["hasPopup"], "listbox");
+    assert_eq!(trigger["hasPopup"], "dialog");
     assert_eq!(trigger["controls"], rune::rune_json::json!(["model-content"]));
     assert!(has_state(trigger, "expanded"));
     assert!(trigger.get("autoComplete").is_none());
@@ -252,9 +254,16 @@ fn combobox_wai_aria_attributes_and_split_trigger_overlay_parity() {
     assert!(has_state(smart, "selected"));
     assert!(rt_combined.elements().iter().any(|e| e.key.as_deref() == Some("combo-footer")));
 
+    // Explicit has_popup override remains intact (e.g. HasPopup::Listbox).
+    rt_combined.update(|s, _| s.has_popup = Some(Some(HasPopup::Listbox)));
+    rt_combined.frame(0.0);
+    let o_tree = rt_combined.accessibility_json();
+    let ot = find_a11y(&o_tree, "model-value-trigger").unwrap();
+    assert_eq!(ot["hasPopup"], "listbox");
+
     // Optional has_popup(None) / controls(false) omits popup attrs on trigger (styled parity).
     rt_combined.update(|s, _| {
-        s.has_popup = None;
+        s.has_popup = Some(None);
         s.controls = false;
     });
     rt_combined.frame(0.0);
