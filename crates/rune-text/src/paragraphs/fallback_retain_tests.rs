@@ -36,6 +36,14 @@ fn as_paragraphs(tl: &TextLayout) -> &Rc<ParagraphLayout> {
     }
 }
 
+fn layout_settled(ts: &mut TextSystem, doc: &str, style: TextStyle, scale: f32, max_w: Option<f32>) -> TextLayout {
+    let tl = ts.layout_text_owned(&editor_input(doc, &[], style), true, scale, max_w, Alignment::Start, None);
+    let TextLayout::Paragraphs(mut pl) = tl else { panic!("expected TextLayout::Paragraphs") };
+    if pl.waiting() { assert!(ts.fill_paragraphs_in_place(&mut pl, std::time::Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY).is_some()); }
+    assert!(!pl.waiting(), "filled layout must have 0 waiting lines");
+    TextLayout::Paragraphs(pl)
+}
+
 fn layout_ptrs(pl: &ParagraphLayout) -> Vec<usize> {
     pl.paragraphs
         .iter()
@@ -123,7 +131,7 @@ fn unaffected_settled_and_waiting_notes_preserve_paragraphs_across_fallback_arri
     let style = TextStyle::new(14.0, 400.0);
     let scale = 1.0;
 
-    // 1a. Settled wrapping note (all lines wrap so 0 waiting lines).
+    // 1a. Settled wrapping note (filled so 0 waiting lines).
     let settled_doc: String = (0..120)
         .map(|i| {
             format!(
@@ -133,14 +141,7 @@ fn unaffected_settled_and_waiting_notes_preserve_paragraphs_across_fallback_arri
         .collect::<Vec<_>>()
         .join("\n");
     let settled_w = Some(220.0);
-    let settled0 = ts.layout_text_owned(
-        &editor_input(&settled_doc, &[], style),
-        true,
-        scale,
-        settled_w,
-        Alignment::Start,
-        None,
-    );
+    let settled0 = layout_settled(&mut ts, &settled_doc, style, scale, settled_w);
     let pl_s0 = as_paragraphs(&settled0).clone();
     assert!(!pl_s0.waiting(), "wrapping settled note must have 0 waiting lines");
     assert_eq!(pl_s0.paragraphs.len(), 120);
@@ -238,14 +239,7 @@ fn mixed_note_reshapes_only_unclean_lines_matching_cold_layout_bit_for_bit() {
     lines[41] = "Mixed emoji line: 😀 🚀 and Latin tail wrapping across width".to_owned();
     let doc = lines.join("\n");
 
-    let tl0 = ts.layout_text_owned(
-        &editor_input(&doc, &[], style),
-        true,
-        scale,
-        max_w,
-        Alignment::Start,
-        None,
-    );
+    let tl0 = layout_settled(&mut ts, &doc, style, scale, max_w);
     let pl0 = as_paragraphs(&tl0).clone();
     assert!(!pl0.waiting());
     assert_eq!(pl0.paragraphs.len(), 60);
@@ -294,14 +288,7 @@ fn mixed_note_reshapes_only_unclean_lines_matching_cold_layout_bit_for_bit() {
     let mut cold = isolated_inter_ts(false);
     register_synthetic_cjk(&mut cold);
     register_synthetic_emoji(&mut cold);
-    let cold_tl = cold.layout_text(
-        &editor_input(&doc, &[], style),
-        true,
-        scale,
-        max_w,
-        Alignment::Start,
-        None,
-    );
+    let cold_tl = layout_settled(&mut cold, &doc, style, scale, max_w);
     let cold_pl = as_paragraphs(&cold_tl);
     assert_eq!(pl1.width.to_bits(), cold_pl.width.to_bits());
     assert_eq!(pl1.full_width.to_bits(), cold_pl.full_width.to_bits());
@@ -321,14 +308,7 @@ fn mixed_note_reshapes_only_unclean_lines_matching_cold_layout_bit_for_bit() {
 
     // Edit + arrival on the same frame: paragraph 7 & 41 are unclean, paragraph 25 is edited.
     let mut ts2 = isolated_inter_ts(false);
-    let base_tl = ts2.layout_text_owned(
-        &editor_input(&doc, &[], style),
-        true,
-        scale,
-        max_w,
-        Alignment::Start,
-        None,
-    );
+    let base_tl = layout_settled(&mut ts2, &doc, style, scale, max_w);
     let base_ptrs = layout_ptrs(as_paragraphs(&base_tl));
     let base_weaks = layout_weaks(as_paragraphs(&base_tl));
     register_synthetic_cjk(&mut ts2);
