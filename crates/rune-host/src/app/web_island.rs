@@ -295,6 +295,24 @@ impl IslandHandle {
 /// Mutating `S` from any shared-state island (or through [`crate::AppHandle::update`])
 /// automatically marks every sibling island sharing `S` dirty and schedules its redraw.
 /// Ignored on native targets.
+/// Threshold of unowned (`owner == 0`) direct-canvas registrations before scanning and pruning
+/// disconnected canvases (since `WebIsland` omits `Drop` to preserve partial-move destructuring).
+/// Live connected canvases are never evicted.
+#[doc(hidden)] pub const UNOWNED_CANVAS_PRUNE_THRESHOLD: usize = 64;
+
+/// Prunes unowned (`owner == 0`) direct-canvas slots whose canvas is no longer connected once the
+/// unowned count reaches [`UNOWNED_CANVAS_PRUNE_THRESHOLD`]. Owned slots (`owner != 0`) and live
+/// connected unowned slots are always preserved so creating 65+ `WebIsland::from_canvas` values
+/// before mounting keeps every registration valid.
+#[doc(hidden)] pub fn prune_disconnected_unowned_slots<T>(
+    slots: &mut Vec<(u64, u64, T)>,
+    is_connected: impl Fn(&T) -> bool,
+) {
+    if slots.iter().filter(|(_, owner, _)| *owner == 0).count() >= UNOWNED_CANVAS_PRUNE_THRESHOLD {
+        slots.retain(|(_, owner, canvas)| *owner != 0 || is_connected(canvas));
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 mod canvas_slot {
     use std::cell::RefCell;
@@ -302,10 +320,6 @@ mod canvas_slot {
 
     const PREFIX: &str = "\0rune-canvas:";
     const ISLAND_OWNER_BIT: u64 = 1 << 63;
-    /// Upper bound on unattached `WebIsland::from_canvas` entries (`owner == 0`) retained before
-    /// pruning disconnected canvases and evicting the oldest unowned slot (since `WebIsland` omits
-    /// `Drop` to preserve partial-move destructuring).
-    const MAX_UNOWNED_CANVAS_SLOTS: usize = 64;
 
     static NEXT_CANVAS_SLOT: AtomicU64 = AtomicU64::new(1);
 
@@ -332,21 +346,8 @@ mod canvas_slot {
         let id = NEXT_CANVAS_SLOT.fetch_add(1, Ordering::Relaxed);
         let display = canvas.id();
         CANVAS_SLOTS.with_borrow_mut(|slots| {
-            if owner == 0
-                && slots.iter().filter(|(_, o, _)| *o == 0).count() >= MAX_UNOWNED_CANVAS_SLOTS
-            {
-                slots.retain(|(_, o, c)| *o != 0 || c.is_connected());
-                while slots.iter().filter(|(_, o, _)| *o == 0).count() >= MAX_UNOWNED_CANVAS_SLOTS {
-                    let Some((pos, _)) = slots
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, (_, o, _))| *o == 0)
-                        .min_by_key(|(_, (slot_id, _, _))| *slot_id)
-                    else {
-                        break;
-                    };
-                    slots.swap_remove(pos);
-                }
+            if owner == 0 {
+                super::prune_disconnected_unowned_slots(slots, |c| c.is_connected());
             }
             slots.push((id, owner, canvas));
         });

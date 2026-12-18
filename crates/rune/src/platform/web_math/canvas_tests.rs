@@ -227,9 +227,15 @@ fn pending_targets_conflict_checks_queued_shared_targets_and_nested_extra_window
         }],
     };
 
-    let key_of = |p: &FakePending| Some(p.key);
-    let canvas_of = |p: &FakePending| p.canvas.as_ref();
-    let extras_of = |p: &FakePending| p.extras.as_slice();
+    fn key_of(p: &FakePending) -> Option<&str> {
+        Some(p.key)
+    }
+    fn canvas_of(p: &FakePending) -> Option<&u32> {
+        p.canvas.as_ref()
+    }
+    fn extras_of(p: &FakePending) -> &[FakePending] {
+        p.extras.as_slice()
+    }
     let conflicts = |in_key: Option<&str>, in_canvas: Option<u32>| {
         pending_targets_conflict(
             &queued,
@@ -280,4 +286,54 @@ fn web_island_allows_partial_move_destructuring() {
     assert_eq!(canvas_id, "panel");
     assert_eq!(size, (120.0, 40.0));
     let _fn_ptr: fn(&(), &mut crate::Cx<()>) -> crate::El = moved_view;
+}
+
+#[test]
+fn direct_canvas_pruning_keeps_65_plus_live_connected_slots_and_drops_disconnected_unowned() {
+    use crate::app::web_island::{
+        UNOWNED_CANVAS_PRUNE_THRESHOLD, prune_disconnected_unowned_slots,
+    };
+
+    assert_eq!(UNOWNED_CANVAS_PRUNE_THRESHOLD, 64);
+    let mut slots: Vec<(u64, u64, bool)> = Vec::new();
+    let mut next_id = 1_u64;
+    let mut register = |slots: &mut Vec<(u64, u64, bool)>, owner: u64, connected: bool| {
+        if owner == 0 {
+            prune_disconnected_unowned_slots(slots, |&c| c);
+        }
+        let id = next_id;
+        next_id += 1;
+        slots.push((id, owner, connected));
+        id
+    };
+
+    // Register 70 live connected unattached canvases before mounting any: every single one remains valid.
+    let mut live_ids = Vec::new();
+    for _ in 0..70 {
+        live_ids.push(register(&mut slots, 0, true));
+    }
+    assert_eq!(slots.len(), 70);
+    for id in &live_ids {
+        assert!(
+            slots.iter().any(|(k, _, _)| k == id),
+            "live connected unattached slot {id} must not be evicted"
+        );
+    }
+
+    // Owned disconnected slots (owner != 0) are preserved; unowned disconnected slots are pruned
+    // once the unowned count reaches the threshold.
+    let owned_stale = register(&mut slots, 1 << 63, false);
+    let unowned_stale = register(&mut slots, 0, false);
+    let extra_live = register(&mut slots, 0, true);
+    assert!(!slots.iter().any(|(k, _, _)| *k == unowned_stale));
+    assert!(slots.iter().any(|(k, _, _)| *k == owned_stale));
+    assert!(slots.iter().any(|(k, _, _)| *k == extra_live));
+    assert_eq!(slots.iter().filter(|(_, o, _)| *o == 0).count(), 71);
+
+    // Abandoned disconnected unowned canvases stay bounded at or below the threshold.
+    let mut stale_only: Vec<(u64, u64, bool)> = Vec::new();
+    for _ in 0..150 {
+        register(&mut stale_only, 0, false);
+    }
+    assert!(stale_only.len() <= UNOWNED_CANVAS_PRUNE_THRESHOLD);
 }
