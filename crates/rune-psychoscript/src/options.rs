@@ -87,6 +87,64 @@ impl RoutedEvent {
 /// Return `true` if the event was handled or queued, or `false` to drop it.
 pub type EventRouter = Rc<dyn Fn(u64, RoutedEvent, Option<&mut Tx>) -> bool>;
 
+/// Default maximum number of active callbacks (completions, due timers, and deferred tasks
+/// combined) executed in a single [`Script::poll`](crate::Script::poll).
+const DEFAULT_POLL_MAX_CALLBACKS: usize = 256;
+
+/// Shared work budget across all ready queues (host async completions, due timers, and deferred
+/// tasks) drained during a single [`Script::poll`](crate::Script::poll).
+///
+/// Once a poll has executed at least one active callback and hits either `max_callbacks` or
+/// `max_duration` (measured with `rune::time::Instant`, `wasm32`-safe), remaining ready work stays
+/// queued and rooted in order and an immediate follow-up wake is scheduled. `Some(0)` for
+/// `max_callbacks` still executes one callback per poll when ready work exists so polls always
+/// make forward progress. `max_duration` defaults to `None` so manual-step scenarios remain
+/// deterministic without wall-clock dependence.
+///
+/// Entry-boundary drains (`Script::call`, `Script::fire`, `Script::query`, UI event handlers, and
+/// module startup/reload) are unaffected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PollBudget {
+    pub max_callbacks: Option<usize>,
+    pub max_duration: Option<Duration>,
+}
+
+impl PollBudget {
+    /// Default shared poll budget (`256` callbacks per poll, no wall-clock cutoff).
+    pub const DEFAULT: Self = Self {
+        max_callbacks: Some(DEFAULT_POLL_MAX_CALLBACKS),
+        max_duration: None,
+    };
+
+    /// Disables both callback-count and duration limits for a single poll.
+    pub const fn unlimited() -> Self {
+        Self {
+            max_callbacks: None,
+            max_duration: None,
+        }
+    }
+
+    /// Bounds a single poll to at most `max_callbacks` active callbacks (at least `1` when ready).
+    pub const fn callbacks(max_callbacks: usize) -> Self {
+        Self {
+            max_callbacks: Some(max_callbacks),
+            max_duration: None,
+        }
+    }
+
+    /// Adds a wall-clock cutoff checked after each callback via `rune::time::Instant`.
+    pub const fn with_duration(mut self, max_duration: Duration) -> Self {
+        self.max_duration = Some(max_duration);
+        self
+    }
+}
+
+impl Default for PollBudget {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 /// Host configuration for a [`Script`](crate::Script).
 #[derive(Clone)]
 pub struct ScriptOptions {
@@ -101,6 +159,7 @@ pub struct ScriptOptions {
     pub(crate) time_limit: Duration,
     pub(crate) memory_limit: usize,
     pub(crate) completion_limits: CompletionLimits,
+    pub(crate) poll_budget: PollBudget,
     pub(crate) on_log: Option<Rc<LogFn>>,
     pub(crate) text: TextStyle,
     pub(crate) weights: [f32; 4],
@@ -122,6 +181,7 @@ impl Default for ScriptOptions {
             time_limit: Duration::from_millis(250),
             memory_limit: 64 << 20,
             completion_limits: CompletionLimits::DEFAULT,
+            poll_budget: PollBudget::DEFAULT,
             on_log: None,
             text: TextStyle::new(13.0, 400.0),
             weights: [400.0, 500.0, 600.0, 700.0],
@@ -165,6 +225,8 @@ impl ScriptOptions {
         memory_limit(bytes: usize) => memory_limit = bytes;
         /// Admission limits for queued binary async completions (default 64 entries / 256 MiB).
         completion_limits(limits: CompletionLimits) => completion_limits = limits;
+        /// Shared work budget across completions, due timers, and deferred tasks per UI poll.
+        poll_budget(budget: PollBudget) => poll_budget = budget;
         /// Receives `console.{log,warn,error}` and script error lines as they occur.
         on_log(f: impl Fn(LogLevel, &str) + 'static) => on_log = Some(Rc::new(f));
         /// Whether unknown `ui.*` props throw a runtime error (`true`) or log a one-time warning (`false`).
