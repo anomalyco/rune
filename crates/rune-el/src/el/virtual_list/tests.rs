@@ -400,3 +400,229 @@ fn pinned_needs_mounted_window_triggers_on_empty_passed_or_underfilled_ranges() 
     v.set_keys(Vec::new(), 1, None);
     assert!(!v.needs_mounted_window(0.0, true));
 }
+
+#[test]
+fn rekey_lazily_allocates_sparse_side_vectors_and_handles_empty_and_edges() {
+    let mut v = VirtualList::default();
+    v.set_estimate(20.0);
+    v.set_keys(vec!["a".into(), "b".into(), "c".into()], 0, None);
+    v.set_keys(vec!["b".into(), "c".into(), "d".into()], 1, None);
+    assert!(v.known.is_empty() && v.known.capacity() == 0);
+    assert!(v.estimates.is_empty() && v.estimates.capacity() == 0);
+    assert!(v.row_no_anchor.is_empty() && v.row_no_anchor.capacity() == 0);
+
+    // Dropping the only populated row leaves all three side vectors unallocated.
+    assert!(v.set_row_estimates(false, |i| (i == 0).then_some(55.0)));
+    assert!(v.set_known_heights(false, |i| (i == 0).then_some(44.0)));
+    v.set_no_anchor("b", true);
+    v.set_keys(vec!["c".into(), "d".into(), "e".into()], 2, None);
+    assert!(v.known.is_empty() && v.known.capacity() == 0);
+    assert!(v.estimates.is_empty() && v.estimates.capacity() == 0);
+    assert!(v.row_no_anchor.is_empty() && v.row_no_anchor.capacity() == 0);
+
+    // A non-empty all-false row_no_anchor buffer collapses without allocating on rekey.
+    v.set_no_anchor("c", true);
+    v.set_no_anchor("c", false);
+    assert!(!v.row_no_anchor.is_empty());
+    v.set_keys(vec!["c".into(), "d".into(), "e".into()], 3, None);
+    assert!(v.row_no_anchor.is_empty() && v.row_no_anchor.capacity() == 0);
+
+    // Single sparse entry at index 0 stays aligned with exact capacity.
+    assert!(v.set_row_estimates(false, |i| (i == 0).then_some(51.0)));
+    assert!(v.set_known_heights(false, |i| (i == 0).then_some(41.0)));
+    v.set_no_anchor("c", true);
+    v.set_keys(
+        vec!["c".into(), "x1".into(), "x2".into(), "x3".into(), "x4".into()],
+        4,
+        None,
+    );
+    assert_eq!((v.known.len(), v.known.capacity()), (5, 5));
+    assert_eq!((v.estimates.len(), v.estimates.capacity()), (5, 5));
+    assert_eq!((v.row_no_anchor.len(), v.row_no_anchor.capacity()), (5, 5));
+    for i in 0..5 {
+        assert_eq!(v.known_height(i), (i == 0).then_some(41.0));
+        assert_eq!(v.row_estimate(i), (i == 0).then_some(51.0));
+        assert_eq!(v.is_row_no_anchor(i), i == 0);
+    }
+    v.extents.assert_invariants();
+
+    // Moving that single entry to index n - 1 keeps leading entries empty and capacity exact.
+    v.set_keys(
+        vec!["y0".into(), "y1".into(), "y2".into(), "y3".into(), "y4".into(), "c".into()],
+        5,
+        None,
+    );
+    assert_eq!((v.known.len(), v.known.capacity()), (6, 6));
+    assert_eq!((v.estimates.len(), v.estimates.capacity()), (6, 6));
+    assert_eq!((v.row_no_anchor.len(), v.row_no_anchor.capacity()), (6, 6));
+    for i in 0..6 {
+        assert_eq!(v.known_height(i), (i == 5).then_some(41.0));
+        assert_eq!(v.row_estimate(i), (i == 5).then_some(51.0));
+        assert_eq!(v.is_row_no_anchor(i), i == 5);
+    }
+    v.extents.assert_invariants();
+
+    v.set_keys(Vec::new(), 6, None);
+    assert!(v.known.is_empty() && v.known.capacity() == 0);
+    assert!(v.estimates.is_empty() && v.estimates.capacity() == 0);
+    assert!(v.row_no_anchor.is_empty() && v.row_no_anchor.capacity() == 0);
+}
+
+#[test]
+fn rekey_deduping_inline_and_spilled_preserves_lazy_side_vectors() {
+    // Inline duplicate count (3 <= 8).
+    let mut v = VirtualList::default();
+    v.set_estimate(20.0);
+    v.set_keys(vec!["a".into(), "b".into(), "c".into()], 0, None);
+    assert!(v.set_known_heights(false, |i| (i == 0).then_some(33.0)));
+    assert!(v.set_row_estimates(false, |i| (i == 1).then_some(44.0)));
+    v.set_no_anchor("c", true);
+    let (_, renamed) = v.set_keys_deduping(
+        ["a", "a", "a", "a", "b", "c"].into_iter().map(RowKey::from).collect(),
+        1,
+        None,
+        false,
+    );
+    assert_eq!(renamed, vec![(1, "a".into()), (2, "a".into()), (3, "a".into())]);
+    assert_eq!(v.known_height(0), Some(33.0));
+    assert_eq!(v.row_estimate(4), Some(44.0));
+    assert!(v.is_row_no_anchor(5));
+    for i in 0..6 {
+        assert_eq!(v.known_height(i).is_some(), i == 0);
+        assert_eq!(v.row_estimate(i).is_some(), i == 4);
+        assert_eq!(v.is_row_no_anchor(i), i == 5);
+    }
+
+    // Spilled duplicate count (11 > 8) with a surviving known entry before and flag after dups.
+    let mut keys = Vec::with_capacity(14);
+    keys.push(RowKey::from("a"));
+    for _ in 0..12 {
+        keys.push(RowKey::from("x"));
+    }
+    keys.push(RowKey::from("c"));
+    let (_, renamed) = v.set_keys_deduping(keys, 2, None, false);
+    assert_eq!(renamed.len(), 11);
+    assert!(renamed.iter().enumerate().all(|(k, (idx, orig))| *idx == k + 2 && orig == "x"));
+    assert_eq!(v.keys[1].as_str(), "x");
+    assert_eq!(v.keys[2].as_str(), "x#dup1");
+    assert_eq!(v.keys[12].as_str(), "x#dup11");
+    assert_eq!((v.known.len(), v.known.capacity()), (14, 14));
+    assert_eq!(v.known_height(0), Some(33.0));
+    assert!((1..14).all(|i| v.known_height(i).is_none()));
+    assert!(v.estimates.is_empty() && v.estimates.capacity() == 0);
+    assert_eq!((v.row_no_anchor.len(), v.row_no_anchor.capacity()), (14, 14));
+    assert!(v.is_row_no_anchor(13) && (0..13).all(|i| !v.is_row_no_anchor(i)));
+
+    // Surviving sparse entry appearing only after the first duplicate (populated on retry pass).
+    let mut after = VirtualList::default();
+    after.set_keys(vec!["a".into(), "b".into()], 0, None);
+    assert!(after.set_known_heights(false, |i| (i == 1).then_some(77.0)));
+    let (_, renamed) = after.set_keys_deduping(
+        ["dup", "dup", "b"].into_iter().map(RowKey::from).collect(),
+        1,
+        None,
+        false,
+    );
+    assert_eq!(renamed, vec![(1, "dup".into())]);
+    assert_eq!(after.known.len(), 3);
+    assert_eq!(after.known_height(0), None);
+    assert_eq!(after.known_height(1), None);
+    assert_eq!(after.known_height(2), Some(77.0));
+}
+
+#[test]
+fn extent_index_single_root_splice_coalesces_and_splits_across_inline_cap() {
+    // Splicing matching runs into a uniform root stays a zero-heap single run.
+    let mut uniform = RowExtentIndex::new(10, 20.0);
+    uniform.splice(3..7, [None, None]);
+    assert_eq!((uniform.len(), uniform.run_count(), uniform.heap_bytes()), (8, 1, 0));
+    assert_eq!(uniform.total_extent(), 160.0);
+    uniform.assert_invariants();
+
+    // Multi-run splice whose outer edges coalesce into the surrounding single run.
+    let mut edged = RowExtentIndex::new(10, 20.0);
+    edged.splice(3..6, [None, Some(40.0), None]);
+    assert_eq!((edged.len(), edged.run_count(), edged.tree_height()), (10, 3, 0));
+    assert_eq!(edged.extent_of(3), Some(20.0));
+    assert_eq!(edged.extent_of(4), Some(40.0));
+    assert_eq!(edged.extent_of(5), Some(20.0));
+    assert_eq!(edged.total_extent(), 220.0);
+    edged.assert_invariants();
+
+    // Inline boundary (16 new runs -> 18 runs total) and spill boundary (17 -> 19 runs total).
+    for count in [16usize, 17usize] {
+        let mut idx = RowExtentIndex::new(6, 20.0);
+        idx.splice(2..4, (0..count).map(|i| Some(30.0 + i as f64)));
+        assert_eq!(idx.len(), 4 + count);
+        assert_eq!(idx.run_count(), count + 2);
+        assert_eq!(idx.tree_height(), 0);
+        assert_eq!(idx.extent_of(1), Some(20.0));
+        for i in 0..count {
+            assert_eq!(idx.extent_of(2 + i), Some(30.0 + i as f64));
+        }
+        assert_eq!(idx.extent_of(2 + count), Some(20.0));
+        idx.assert_invariants();
+    }
+
+    // Point edits on a single root (edges -> 2 runs, middle -> 3 runs, and mixed generation).
+    for pos in [0usize, 2, 4] {
+        let mut idx = RowExtentIndex::new(5, 20.0);
+        assert!(idx.set_extent(pos, 50.0));
+        assert_eq!(idx.run_count(), if pos == 2 { 3 } else { 2 });
+        assert_eq!(idx.extent_of(pos), Some(50.0));
+        idx.assert_invariants();
+    }
+    let mut mixed = RowExtentIndex::new(4, 20.0);
+    mixed.invalidate_generation();
+    assert!(!mixed.set_extent(0, 20.0));
+    assert_eq!(mixed.run_count(), 2);
+    assert!(!mixed.is_row_stale(0) && mixed.is_row_stale(1));
+    mixed.assert_invariants();
+}
+
+#[test]
+fn plan_effect_backdrop_batches_inline_and_spill_parity() {
+    let mk = |at: u32, target: Option<usize>, x0: f32, coalesce: bool| {
+        rune_paint::EffectBackdropInput {
+            at,
+            target,
+            region_px: [x0, 0.0, x0 + 10.0, 10.0],
+            coalesce,
+        }
+    };
+    assert!(rune_paint::plan_effect_backdrop_batches(&[], &[], &[], |_| None).is_empty());
+    assert_eq!(
+        rune_paint::plan_effect_backdrop_batches(&[mk(0, None, 0.0, true)], &[], &[], |_| None),
+        vec![vec![0]],
+    );
+
+    // 6 distinct targets spill the 4-slot by_target buffer while preserving per-target batching,
+    // surface barriers, singleton passes, and first-member `at` ordering.
+    let multi_target = [
+        mk(10, Some(4), 0.0, true),
+        mk(1, Some(0), 0.0, true),
+        mk(2, Some(0), 20.0, true),
+        mk(3, Some(1), 0.0, true),
+        mk(4, Some(1), 20.0, true),
+        mk(5, Some(2), 0.0, true),
+        mk(6, Some(3), 0.0, true),
+        mk(7, None, 0.0, true),
+        mk(11, Some(4), 20.0, true),
+    ];
+    assert_eq!(
+        rune_paint::plan_effect_backdrop_batches(&multi_target, &[], &[4], |_| None),
+        vec![vec![1, 2], vec![3], vec![4], vec![5], vec![6], vec![7], vec![0, 8]],
+    );
+
+    // Exceeding MAX_EFFECT_BACKDROP_BATCH spills both the inner index list and gap scratch,
+    // splits at the batch cap, and reuses the cleared gap scratch on the following target.
+    let cap = rune_paint::MAX_EFFECT_BACKDROP_BATCH;
+    let total = cap + 4;
+    let mut spill: Vec<_> = (0..total).map(|k| mk(k as u32, None, (k * 20) as f32, true)).collect();
+    spill.push(mk(total as u32, Some(0), 0.0, true));
+    spill.push(mk((total + 1) as u32, Some(0), 5.0, true));
+    assert_eq!(
+        rune_paint::plan_effect_backdrop_batches(&spill, &[], &[], |_| None),
+        vec![(0..cap).collect(), (cap..total).collect(), vec![total], vec![total + 1]],
+    );
+}

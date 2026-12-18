@@ -61,17 +61,17 @@ impl VirtualList {
             Vec::with_capacity(n),
             extent_index::ExtentBuilder::new(),
             if grid_cols == 0 { Vec::with_capacity(n) } else { Vec::new() },
-            if track_known { Vec::with_capacity(n) } else { Vec::new() },
-            if track_est { Vec::with_capacity(n) } else { Vec::new() },
-            if track_no_anchor { Vec::with_capacity(n) } else { Vec::new() },
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
         );
         let (mut all_existed, mut same_order, mut any_stayed) = (n == self.keys.len(), n == self.keys.len(), false);
-        let mut dups = Vec::new();
+        let mut dups: rune_core::SmallVec<usize, 8> = rune_core::SmallVec::new();
         for (idx, key) in keys.iter().enumerate() {
             let hash = Places::hash(key);
             if !places.insert_or_dup(&keys, key, hash, idx) { dups.push(idx); continue; }
             if !dups.is_empty() { continue; }
-            self.carry_row(idx, self.places.get_hashed(&self.keys, key, hash), commit, &mut born, &mut extents_builder, &mut measured, track_known.then_some(&mut known), track_est.then_some(&mut estimates), track_no_anchor.then_some(&mut row_no_anchor), &mut all_existed, &mut same_order, &mut any_stayed);
+            self.carry_row(idx, n, self.places.get_hashed(&self.keys, key, hash), commit, &mut born, &mut extents_builder, &mut measured, track_known.then_some(&mut known), track_est.then_some(&mut estimates), track_no_anchor.then_some(&mut row_no_anchor), &mut all_existed, &mut same_order, &mut any_stayed);
         }
         let renamed = if dups.is_empty() {
             Vec::new()
@@ -80,13 +80,10 @@ impl VirtualList {
             born.clear(); extents_builder.clear(); measured.clear(); known.clear(); estimates.clear(); row_no_anchor.clear();
             all_existed = n == self.keys.len(); same_order = all_existed; any_stayed = false;
             for (idx, key) in keys.iter().enumerate() {
-                self.carry_row(idx, self.index_of(key), commit, &mut born, &mut extents_builder, &mut measured, track_known.then_some(&mut known), track_est.then_some(&mut estimates), track_no_anchor.then_some(&mut row_no_anchor), &mut all_existed, &mut same_order, &mut any_stayed);
+                self.carry_row(idx, n, self.index_of(key), commit, &mut born, &mut extents_builder, &mut measured, track_known.then_some(&mut known), track_est.then_some(&mut estimates), track_no_anchor.then_some(&mut row_no_anchor), &mut all_existed, &mut same_order, &mut any_stayed);
             }
             renamed
         };
-        if !known.iter().any(|k| k.is_some()) { known = Vec::new(); }
-        if !estimates.iter().any(|e| e.is_some()) { estimates = Vec::new(); }
-        if !row_no_anchor.iter().any(|&v| v) { row_no_anchor = Vec::new(); }
         let effective_offset = (!(skip_anchor_on_reorder && all_existed)).then_some(offset).flatten();
         // A change that keeps none of the rows in view (a filter) leaves nothing to hold.
         let anchor = if any_stayed {
@@ -131,7 +128,7 @@ impl VirtualList {
 
     #[allow(clippy::too_many_arguments)]
     fn carry_row(
-        &self, idx: usize, old: Option<usize>, commit: u64,
+        &self, idx: usize, n: usize, old: Option<usize>, commit: u64,
         born: &mut Vec<u64>, extents: &mut extent_index::ExtentBuilder, measured: &mut Vec<OptExtent>, known: Option<&mut Vec<OptExtent>>, estimates: Option<&mut Vec<OptExtent>>, row_no_anchor: Option<&mut Vec<bool>>,
         all_existed: &mut bool, same_order: &mut bool, any_stayed: &mut bool,
     ) {
@@ -145,10 +142,10 @@ impl VirtualList {
                     let e = self.estimates.get(i).copied().unwrap_or(OptExtent::NONE);
                     extents.push(m.to_option().or_else(|| k.to_option()).or_else(|| e.to_option()).map(f64::from));
                     measured.push(m);
-                    if let Some(ks) = known { ks.push(k); }
-                    if let Some(es) = estimates { es.push(e); }
+                    if let Some(ks) = known && k.is_some() { set_lazy(ks, n, idx, k, OptExtent::NONE); }
+                    if let Some(es) = estimates && e.is_some() { set_lazy(es, n, idx, e, OptExtent::NONE); }
                 }
-                if let Some(flags) = row_no_anchor { flags.push(self.is_row_no_anchor(i)); }
+                if let Some(flags) = row_no_anchor && self.is_row_no_anchor(i) { set_lazy(flags, n, idx, true, false); }
             }
             None => {
                 *all_existed = false; *same_order = false;
@@ -156,10 +153,7 @@ impl VirtualList {
                 if self.grid_cols == 0 {
                     extents.push(None);
                     measured.push(OptExtent::NONE);
-                    if let Some(ks) = known { ks.push(OptExtent::NONE); }
-                    if let Some(es) = estimates { es.push(OptExtent::NONE); }
                 }
-                if let Some(flags) = row_no_anchor { flags.push(false); }
             }
         }
     }
@@ -181,4 +175,13 @@ impl VirtualList {
         #[cfg(debug_assertions)]
         { self.append_only_fast = false; }
     }
+}
+
+#[inline]
+fn set_lazy<T: Copy>(buf: &mut Vec<T>, len: usize, idx: usize, val: T, default: T) {
+    if buf.is_empty() {
+        buf.reserve_exact(len);
+        buf.resize(len, default);
+    }
+    buf[idx] = val;
 }

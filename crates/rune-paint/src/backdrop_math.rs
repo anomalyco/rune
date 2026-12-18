@@ -7,6 +7,8 @@
 use std::hash::{Hash, Hasher};
 use std::mem::offset_of;
 
+use rune_core::{SmallBuf, SmallVec};
+
 use crate::{Instance, Kind, shader_consts};
 
 /// Initial uniform-slot capacity for backdrop blurs in a frame. Frames with more blurred
@@ -733,19 +735,20 @@ pub fn plan_effect_backdrop_batches(
     if inputs.len() == 1 {
         return vec![vec![0]];
     }
-    let mut by_target: Vec<(Option<usize>, Vec<usize>)> = Vec::with_capacity(inputs.len().min(4));
+    let mut by_target: SmallBuf<(Option<usize>, SmallVec<usize, MAX_EFFECT_BACKDROP_BATCH>), 4> =
+        SmallBuf::new();
     for (idx, inp) in inputs.iter().enumerate() {
         if let Some((_, list)) = by_target.iter_mut().find(|(t, _)| *t == inp.target) {
             list.push(idx);
         } else {
-            by_target.push((inp.target, vec![idx]));
+            by_target.push((inp.target, SmallVec::from(std::slice::from_ref(&idx))));
         }
     }
     let mut out: Vec<Vec<usize>> = Vec::with_capacity(inputs.len());
-    let mut gaps: Vec<GapSummary> = Vec::new();
+    let mut gaps: SmallBuf<GapSummary, MAX_EFFECT_BACKDROP_BATCH> = SmallBuf::new();
     for (_, list) in by_target {
         if list.len() == 1 {
-            out.push(list);
+            out.push(list.into_vec());
             continue;
         }
         gaps.clear();
