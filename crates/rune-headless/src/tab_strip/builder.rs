@@ -69,7 +69,7 @@ pub struct TabStripItem {
     disabled: bool,
     pinned: bool,
     closable: bool,
-    pitch: Option<f32>,
+    pub(super) pitch: Option<f32>,
     controls: Option<String>,
     close_label: Option<String>,
     trigger: Option<El>,
@@ -103,8 +103,11 @@ impl TabStripItem {
     builder_setters!((set(bool): disabled, pinned, closable) (some_into(String): controls) (some(El): trigger));
 
     /// Explicit span along the strip axis in points used by drag-reorder slot math.
+    ///
+    /// Non-finite values are cleared (falling back to [`TabStrip::default_pitch`]); finite values
+    /// below `1.0` clamp to `1.0`.
     pub fn pitch(mut self, pitch: f32) -> Self {
-        self.pitch = Some(pitch.max(1.0));
+        self.pitch = pitch.is_finite().then(|| pitch.max(1.0));
         self
     }
 
@@ -400,6 +403,9 @@ impl TabStrip {
                         }));
                     }
                     btn = aria_tab_close(btn, &item.label, self.close_tab_stop && !item.disabled);
+                    if item.disabled {
+                        btn = btn.disabled(true);
+                    }
                     close_btn = Some(btn);
                 }
             }

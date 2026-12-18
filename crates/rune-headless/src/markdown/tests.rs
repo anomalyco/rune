@@ -394,4 +394,18 @@ fn markdown_task_box_slot_chains_caller_press_and_key() {
     rt.frame(0.016);
     assert_eq!(rt.state.task_state, MarkdownTaskState::Open);
     assert_eq!(rt.state.log, ["caller-key", "builder-toggle"]);
+
+    // `logo` and `shift` modifiers suppress task keyboard activation for both Enter and Space.
+    rt.state.log.clear();
+    for mods in [
+        Mods { logo: true, ..Mods::default() },
+        Mods { shift: true, ..Mods::default() },
+    ] {
+        for key in [Key::Enter, Key::Text(" ".into())] {
+            rt.key(KeyEvent { key, mods });
+            rt.frame(0.016);
+        }
+    }
+    assert_eq!(rt.state.task_state, MarkdownTaskState::Open);
+    assert!(!rt.state.log.contains(&"builder-toggle"));
 }
