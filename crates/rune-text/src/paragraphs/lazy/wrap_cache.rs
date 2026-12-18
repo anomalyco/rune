@@ -18,6 +18,8 @@ mod groups_tests;
 mod mutate;
 #[cfg(test)]
 mod mutate_tests;
+#[cfg(test)]
+mod prefix_preflight_tests;
 mod rebreak;
 mod rows;
 mod stage;
