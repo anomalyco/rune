@@ -170,3 +170,58 @@ fn platform_family_scope_resolves_subslice_overrides_with_last_match_precedence(
     let external = String::from("external");
     assert_eq!(scope.resolve(&external), "\"Geist\", system-ui, sans-serif");
 }
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+#[test]
+fn platform_face_borrowed_units_handle_hits_and_hash_collisions() {
+    use crate::fonts::platform_face::{UnitKey, Units};
+
+    let mut units = Units::default();
+    let base = UnitKey {
+        text: "alpha",
+        family: "Inter",
+        weight: 400,
+        italic: false,
+        rtl: false,
+        lang: "en",
+        generation: 1,
+    };
+    let id_base = units.id_of_borrowed(base);
+    assert_eq!(units.id_of_borrowed(base), id_base);
+    assert_eq!(units.len(), 1);
+    assert_eq!(units.text_of(id_base), Some("alpha"));
+
+    let variants = [
+        UnitKey { text: "beta", ..base },
+        UnitKey { family: "Georgia", ..base },
+        UnitKey { weight: 700, ..base },
+        UnitKey { italic: true, ..base },
+        UnitKey { rtl: true, ..base },
+        UnitKey { lang: "ja", ..base },
+        UnitKey { generation: 2, ..base },
+    ];
+    for (idx, key) in variants.into_iter().enumerate() {
+        let id = units.id_of_borrowed(key);
+        assert_ne!(id, id_base);
+        assert_eq!(units.id_of_borrowed(key), id);
+        assert_eq!(units.len(), idx + 2);
+    }
+
+    let mut collided = Units::default();
+    let k1 = UnitKey { text: "one", ..base };
+    let k2 = UnitKey { text: "two", ..base };
+    let k3 = UnitKey { text: "three", ..base };
+    let (id1, id2, id3) = (
+        collided.id_of_with_digest(0xDEAD_BEEF, k1),
+        collided.id_of_with_digest(0xDEAD_BEEF, k2),
+        collided.id_of_with_digest(0xDEAD_BEEF, k3),
+    );
+    assert_ne!(id1, id2);
+    assert_ne!(id2, id3);
+    assert_ne!(id1, id3);
+    assert_eq!(collided.bucket_len(0xDEAD_BEEF), 3);
+    assert_eq!(collided.id_of_with_digest(0xDEAD_BEEF, k1), id1);
+    assert_eq!(collided.id_of_with_digest(0xDEAD_BEEF, k2), id2);
+    assert_eq!(collided.id_of_with_digest(0xDEAD_BEEF, k3), id3);
+    assert_eq!(collided.len(), 3);
+}

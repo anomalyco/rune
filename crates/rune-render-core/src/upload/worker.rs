@@ -14,7 +14,7 @@ mod encode;
 mod guard;
 
 #[cfg(not(target_arch = "wasm32"))]
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
@@ -136,12 +136,12 @@ struct GenEntry { latest: u64, active: usize }
 #[cfg(not(target_arch = "wasm32"))]
 struct UploadJobQueue<J> {
     jobs: VecDeque<J>,
-    tracked: HashMap<(u64, Option<usize>), GenEntry>,
+    tracked: rune_core::fx::FxHashMap<(u64, Option<usize>), GenEntry>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl<J> Default for UploadJobQueue<J> {
-    fn default() -> Self { Self { jobs: VecDeque::new(), tracked: HashMap::new() } }
+    fn default() -> Self { Self { jobs: VecDeque::new(), tracked: rune_core::fx::FxHashMap::default() } }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

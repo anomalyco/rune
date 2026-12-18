@@ -54,9 +54,9 @@ fn walk_font_dirs() -> Vec<(String, std::path::PathBuf)> {
         dirs.extend(data_dirs.split(':').filter(|d| !d.is_empty()).map(|d| std::path::Path::new(d).join("fonts")));
     }
     let mut found: Vec<(String, std::path::PathBuf)> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = rune_core::fx::FxHashSet::default();
     let mut stack = dirs;
-    let mut visited = std::collections::HashSet::new();
+    let mut visited = rune_core::fx::FxHashSet::default();
     while let Some(dir) = stack.pop() {
         if visited.len() > 4096 || !visited.insert(dir.clone()) {
             continue;
