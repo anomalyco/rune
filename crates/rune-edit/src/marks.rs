@@ -5,8 +5,40 @@ use super::*;
 
 mod block;
 #[cfg(test)]
+mod caret_marks_tests;
+#[cfg(test)]
 mod has_mark_tests;
 mod normalize;
+
+#[cfg(test)]
+thread_local! {
+    static BLOCK_SCAN_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BLOCK_SCAN_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_block_scan_call() {
+    BLOCK_SCAN_CALLS.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(test)]
+fn note_block_scan_bytes(n: usize) {
+    BLOCK_SCAN_BYTES.with(|c| c.set(c.get() + n));
+}
+
+#[cfg(test)]
+fn reset_block_scan_counts() {
+    BLOCK_SCAN_CALLS.with(|c| c.set(0));
+    BLOCK_SCAN_BYTES.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+fn block_scan_counts() -> (usize, usize) {
+    (
+        BLOCK_SCAN_CALLS.with(std::cell::Cell::get),
+        BLOCK_SCAN_BYTES.with(std::cell::Cell::get),
+    )
+}
 
 impl TextEdit {
     /// Synchronize `blocks`, `soft_breaks`, and `marks` with `self.text`.
@@ -62,11 +94,7 @@ impl TextEdit {
         }
         self.normalize_marks();
         self.normalize_carets();
-        let anchor_blk = if self.blocks.is_empty() {
-            Block::Paragraph
-        } else {
-            self.blocks.get(self.line_of_byte(self.anchor))
-        };
+        let anchor_blk = self.block_at_byte(self.anchor);
         if self.typing.at((self.anchor, self.focus)).is_none()
             || matches!(anchor_blk, Block::Code | Block::Rule)
         {
@@ -77,24 +105,73 @@ impl TextEdit {
         }
     }
 
+    /// Whether `pos` sits at or before the start of its `\n`-delimited logical line (`O(1)`
+    /// equivalent of `pos <= self.line_range(self.line_of_byte(pos)).start`).
+    #[inline]
+    fn is_line_start(&self, pos: usize) -> bool {
+        pos == 0 || self.text.as_bytes().get(pos - 1) == Some(&b'\n')
+    }
+
+    #[inline]
+    fn has_code_or_rule_block(&self) -> bool {
+        self.blocks.any(|b| matches!(b, Block::Code | Block::Rule))
+    }
+
+    /// Block attribute of the `\n`-delimited line containing `pos`, returning `Block::Paragraph`
+    /// in `O(1)` when no non-paragraph runs exist and stopping as soon as the newline count
+    /// reaches the end of the final non-paragraph run.
+    #[inline]
+    pub(crate) fn block_at_byte(&self, pos: usize) -> Block {
+        let Some(stop_line) = self.blocks.runs().last().map(|r| r.end as usize) else {
+            return Block::Paragraph;
+        };
+        let bytes = &self.text.as_bytes()[..pos.min(self.text.len())];
+        #[cfg(test)]
+        note_block_scan_call();
+        let mut line_idx = 0usize;
+        for chunk in bytes.chunks(255) {
+            #[cfg(test)]
+            note_block_scan_bytes(chunk.len());
+            line_idx += count_newlines(chunk);
+            if line_idx >= stop_line {
+                return Block::Paragraph;
+            }
+        }
+        self.blocks.get(line_idx)
+    }
+
+    /// Collects canonical non-pill marks covering the byte immediately before `pos`
+    /// (`m.start < pos <= m.end`), deduplicated by [`Mark::same_kind`] in ascending mark order.
+    fn collect_inherited_marks_at(&self, pos: usize) -> Vec<Mark> {
+        let marks = self.marks.as_slice();
+        let end = marks.partition_point(|m| m.start < pos);
+        let mut out = Vec::new();
+        let mut seen = 0u16;
+        for m in &marks[..end] {
+            if pos <= m.end && !m.mark.is_pill() {
+                let bit = 1u16 << m.mark.kind_order();
+                if seen & bit == 0 {
+                    seen |= bit;
+                    out.push(m.mark.clone());
+                }
+            }
+        }
+        out
+    }
+
     /// Marks inherited from the character before `pos` according to AppKit rules:
     /// typing inside (`m.start < pos < m.end`) or at the trailing edge (`m.start < pos == m.end`)
     /// of a mark inherits it; typing at the start of a mark (`pos == m.start`) does not extend it.
     pub(super) fn inherited_marks_at(&self, pos: usize) -> Vec<Mark> {
-        if self.marks.is_empty() {
+        if self.marks.is_empty() || self.is_line_start(pos) {
             return Vec::new();
         }
-        let line_idx = self.line_of_byte(pos);
-        if matches!(self.blocks.get(line_idx), Block::Code | Block::Rule) || pos <= self.line_range(line_idx).start {
+        if self.has_code_or_rule_block()
+            && matches!(self.block_at_byte(pos), Block::Code | Block::Rule)
+        {
             return Vec::new();
         }
-        let mut out = Vec::new();
-        for m in &self.marks {
-            if m.start < pos && pos <= m.end && !m.mark.is_pill() && !out.iter().any(|existing: &Mark| existing.same_kind(&m.mark)) {
-                out.push(m.mark.clone());
-            }
-        }
-        out
+        self.collect_inherited_marks_at(pos)
     }
 
     fn mark_matches(present: &Mark, query: &Mark) -> bool {
@@ -205,27 +282,21 @@ impl TextEdit {
     pub fn active_marks(&self) -> Vec<Mark> {
         let (a, b) = self.range();
         if a == b {
-            let line_idx = self.line_of_byte(a);
-            let blk = self.blocks.get(line_idx);
-            if matches!(blk, Block::Code | Block::Rule) {
-                return Vec::new();
-            }
-            let heading_bold = blk.is_heading() && self.allows_mark(&Mark::Bold);
-            if let Some(p) = self.typing.at((self.anchor, self.focus)) {
-                if heading_bold && !p.contains(&Mark::Bold) {
-                    let mut out = Vec::with_capacity(p.len() + 1);
-                    out.push(Mark::Bold);
-                    out.extend_from_slice(p);
-                    return out;
+            let pending = self.typing.at((self.anchor, self.focus));
+            let heading_bold_possible =
+                self.allows_mark(&Mark::Bold) && self.blocks.any(Block::is_heading);
+            let blk = if self.has_code_or_rule_block() || heading_bold_possible {
+                if pending.is_none()
+                    && !heading_bold_possible
+                    && (self.marks.is_empty() || self.is_line_start(a))
+                {
+                    return Vec::new();
                 }
-                return p.to_vec();
-            }
-            let mut out = self.inherited_marks_at(a);
-            if heading_bold && !out.contains(&Mark::Bold) {
-                out.push(Mark::Bold);
-                out.rotate_right(1);
-            }
-            return out;
+                self.block_at_byte(a)
+            } else {
+                Block::Paragraph
+            };
+            return self.active_marks_for_caret(a, blk);
         }
         let has_heading_bold = self.allows_mark(&Mark::Bold)
             && self.blocks.any(Block::is_heading)
@@ -245,16 +316,82 @@ impl TextEdit {
         out
     }
 
+    fn active_marks_for_caret(&self, a: usize, blk: Block) -> Vec<Mark> {
+        if matches!(blk, Block::Code | Block::Rule) {
+            return Vec::new();
+        }
+        let heading_bold = blk.is_heading() && self.allows_mark(&Mark::Bold);
+        if let Some(p) = self.typing.at((self.anchor, self.focus)) {
+            if heading_bold && !p.contains(&Mark::Bold) {
+                let mut out = Vec::with_capacity(p.len() + 1);
+                out.push(Mark::Bold);
+                out.extend_from_slice(p);
+                return out;
+            }
+            return p.to_vec();
+        }
+        let mut out = if self.marks.is_empty() || self.is_line_start(a) {
+            Vec::new()
+        } else {
+            self.collect_inherited_marks_at(a)
+        };
+        if heading_bold && !out.contains(&Mark::Bold) {
+            out.push(Mark::Bold);
+            out.rotate_right(1);
+        }
+        out
+    }
+
+    fn has_mark_collapsed(&self, a: usize, mark: &Mark) -> bool {
+        let pending = self.typing.at((self.anchor, self.focus));
+        let heading_bold_possible = *mark == Mark::Bold
+            && self.allows_mark(&Mark::Bold)
+            && self.blocks.any(Block::is_heading);
+        let no_inherited = self.marks.is_empty() || self.is_line_start(a);
+        if pending.is_none() && !heading_bold_possible && no_inherited {
+            return false;
+        }
+        let blk = if self.has_code_or_rule_block() || heading_bold_possible {
+            self.block_at_byte(a)
+        } else {
+            Block::Paragraph
+        };
+        if matches!(blk, Block::Code | Block::Rule) {
+            return false;
+        }
+        if heading_bold_possible && blk.is_heading() {
+            return true;
+        }
+        if let Some(p) = pending {
+            return p.iter().any(|m| Self::mark_matches(m, mark));
+        }
+        if no_inherited {
+            return false;
+        }
+        let marks = self.marks.as_slice();
+        let end = marks.partition_point(|m| m.start < a);
+        let mut seen = 0u16;
+        for m in &marks[..end] {
+            if a <= m.end && !m.mark.is_pill() {
+                let bit = 1u16 << m.mark.kind_order();
+                if seen & bit == 0 {
+                    seen |= bit;
+                    if Self::mark_matches(&m.mark, mark) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// Whether `mark` is active at the caret or covers the whole selection.
     /// Passing `Mark::Link(String::new())` checks whether *any* link is active, and passing
     /// `Mark::Color(String::new())` checks whether *any* colour is active.
     pub fn has_mark(&self, mark: &Mark) -> bool {
         let (a, b) = self.range();
         if a == b {
-            return self
-                .active_marks()
-                .iter()
-                .any(|m| Self::mark_matches(m, mark));
+            return self.has_mark_collapsed(a, mark);
         }
         self.range_has_mark(a, b, mark)
     }
@@ -262,19 +399,33 @@ impl TextEdit {
     fn active_mark_str(&self, extract: fn(&Mark) -> Option<&str>) -> Option<&str> {
         let (a, b) = self.range();
         if a == b {
-            let line_idx = self.line_of_byte(a);
-            if matches!(self.blocks.get(line_idx), Block::Code | Block::Rule) {
+            let pending = self.typing.at((self.anchor, self.focus));
+            let no_inherited = self.marks.is_empty() || self.is_line_start(a);
+            if pending.is_none() && no_inherited {
                 return None;
             }
-            if let Some(p) = self.typing.at((self.anchor, self.focus)) {
+            if self.has_code_or_rule_block()
+                && matches!(self.block_at_byte(a), Block::Code | Block::Rule)
+            {
+                return None;
+            }
+            if let Some(p) = pending {
                 return p.iter().find_map(extract);
             }
-            if a <= self.line_range(line_idx).start {
+            if no_inherited {
                 return None;
             }
-            return self.marks.iter().find_map(|m| if m.start < a && a <= m.end { extract(&m.mark) } else { None });
+            let marks = self.marks.as_slice();
+            let end = marks.partition_point(|m| m.start < a);
+            return marks[..end]
+                .iter()
+                .find_map(|m| if a <= m.end { extract(&m.mark) } else { None });
         }
-        self.marks.iter().find_map(|m| if m.start <= a && b <= m.end { extract(&m.mark) } else { None })
+        let marks = self.marks.as_slice();
+        let end = marks.partition_point(|m| m.start <= a);
+        marks[..end]
+            .iter()
+            .find_map(|m| if b <= m.end { extract(&m.mark) } else { None })
     }
 
     /// The URL of the active [`Mark::Link`] at the caret or covering the selection, if any.
@@ -297,11 +448,15 @@ impl TextEdit {
     }
 
     fn edit_typing_style(&mut self, pos: usize, f: impl FnOnce(&mut Vec<Mark>)) {
-        let blk = self.blocks.get(self.line_of_byte(pos));
+        let blk = if self.has_code_or_rule_block() || self.blocks.any(Block::is_heading) {
+            self.block_at_byte(pos)
+        } else {
+            Block::Paragraph
+        };
         if matches!(blk, Block::Code | Block::Rule) {
             return;
         }
-        let mut active = self.active_marks();
+        let mut active = self.active_marks_for_caret(pos, blk);
         f(&mut active);
         if blk.is_heading() {
             active.retain(|m| *m != Mark::Bold);
