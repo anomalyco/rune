@@ -447,7 +447,7 @@ impl El {
         /// )
         /// # ;
         /// ```
-        [focus(selected_row)] virtual_selected_row(key: Option<&str>) => Some(key.map(Rc::from));
+        [el(e)] virtual_selected_row(key: Option<&str>) => if e.cold.focus.selected_row.as_ref().map(Option::as_deref) != Some(key) { e.cold_mut().focus.selected_row = Some(key.map(Rc::from)); };
         /// A press on this element or its unfocusable descendants leaves the current field
         /// focused instead of blurring it. Works on any element, not only popups: a list row, a
         /// button, a toolbar. The press still reaches `on_press` and the other handlers, and a
@@ -617,7 +617,7 @@ impl El {
         /// Per-element override for [`El::press_on_space_release`] and
         /// [`Cx::press_on_space_release`](crate::Cx::press_on_space_release): `true` activates on
         /// Space key-up, `false` keeps Space-down activation even when enabled window-wide.
-        [focus(press_on_space_release)] space_activates_on_release(on: bool) => Some(on);
+        [el(e)] space_activates_on_release(on: bool) => if e.cold.focus.press_on_space_release != Some(on) { e.cold_mut().focus.press_on_space_release = Some(on); };
         /// A slider's Home and End (see [`El::on_step`]): `f` gets `false` for Home, which goes to
         /// the minimum, and `true` for End, the maximum. Without it they scroll, as elsewhere.
         [focus_cb1(step_limit)] on_step_limit<S>(f: impl Fn(&mut S, bool, &mut Tx) + 'static);
@@ -654,7 +654,7 @@ impl El {
         /// Off by default. Ignored on elements without a press handler, on zero-delta or momentum
         /// wheels, and when a higher-painted anchored overlay covers the pointer. If the dismissal
         /// callback leaves this layer mounted or opens a new modal, the reposted wheel is dropped.
-        [focus(wheel_dismiss)] wheel_dismiss_below(enabled: bool) => enabled;
+        [focus_bool(wheel_dismiss)] wheel_dismiss_below(enabled: bool);
         /// The control a [`El::modal`] focuses when it opens, as HTML's `autofocus` attribute in a
         /// dialog: a Cancel button, say. Without one the modal focuses its first text field, else
         /// its first Tab stop, or itself under [`Cx::web_focus`](crate::Cx::web_focus).
@@ -745,9 +745,14 @@ impl El {
     pub fn focusable(mut self, enabled: bool) -> Self {
         // Recorded even on a bare element: under `Cx::web_focus` it keeps a pressable control
         // out of the Tab order.
-        let focus = &mut self.cold_mut().focus;
-        focus.enabled = enabled && !focus.disabled;
-        focus.opt_out = !enabled || focus.disabled;
+        let focus = &*self.cold.focus;
+        let next_enabled = enabled && !focus.disabled;
+        let next_opt_out = !enabled || focus.disabled;
+        if focus.enabled != next_enabled || focus.opt_out != next_opt_out {
+            let focus = &mut self.cold_mut().focus;
+            focus.enabled = next_enabled;
+            focus.opt_out = next_opt_out;
+        }
         self
     }
 
