@@ -303,3 +303,81 @@ fn clear_preserves_rtl_and_collapse_all_hoists_in_one_pass() {
     assert!(st.is_selected("r") && !st.is_selected("c"));
     assert_eq!(st.anchor, Some(0));
 }
+
+#[test]
+fn visible_version_tracks_order_changes_and_stays_unique_across_replacements() {
+    let populate = |st: &mut TreeState| {
+        assert!(st.insert(None, "a".into(), true));
+        assert!(st.insert(Some("a"), "a/1".into(), false));
+        assert!(st.insert(None, "b".into(), true));
+        assert!(st.insert(Some("b"), "b/1".into(), false));
+    };
+
+    let mut st = TreeState::new();
+    populate(&mut st);
+    let v0 = st.visible_version();
+    assert_ne!(v0, 0);
+    assert_eq!(st.visible_version(), v0);
+
+    // Selection, cursor, and inline edit on an already-visible row keep the same version.
+    st.select("a");
+    st.set_multi(true);
+    st.set_selected("b", true);
+    assert!(st.begin_edit("a", "a"));
+    assert_eq!(st.cancel_edit().as_deref(), Some("a"));
+    st.clear_selection();
+    assert_eq!(st.visible_version(), v0);
+
+    // No-op collapse_all when all branches are closed and cursor/anchor are already roots.
+    st.select("a");
+    st.collapse_all();
+    assert_eq!(st.visible_version(), v0);
+
+    // Expanding and equal-count swap between expanded folders both produce fresh versions.
+    st.set_expanded("a", true);
+    assert_eq!(st.visible_len(), 3);
+    let v_open_a = st.visible_version();
+    assert_ne!(v_open_a, v0);
+
+    st.set_expanded("a", false);
+    st.set_expanded("b", true);
+    assert_eq!(st.visible_len(), 3);
+    let v_open_b = st.visible_version();
+    assert_ne!(v_open_b, v_open_a);
+
+    // Reordering without changing visible count produces a fresh version.
+    st.sort_by(&mut |x, y| y.cmp(&x));
+    assert_eq!(st.visible_len(), 3);
+    let v_sorted = st.visible_version();
+    assert_ne!(v_sorted, v_open_b);
+
+    // Equal-count filter swaps and clearing the filter each produce fresh versions.
+    st.filter(&|i| i == 1);
+    assert_eq!(st.visible_len(), 2);
+    let v_filter_a = st.visible_version();
+    assert_ne!(v_filter_a, v_sorted);
+
+    st.filter(&|i| i == 3);
+    assert_eq!(st.visible_len(), 2);
+    let v_filter_b = st.visible_version();
+    assert_ne!(v_filter_b, v_filter_a);
+
+    st.clear_filter();
+    let v_unfiltered = st.visible_version();
+    assert_ne!(v_unfiltered, v_filter_b);
+
+    // Clearing and replacing with a fresh TreeState of identical nodes produce fresh versions.
+    st.clear();
+    let v_cleared = st.visible_version();
+    assert_ne!(v_cleared, v_unfiltered);
+    populate(&mut st);
+    let v_rebuilt = st.visible_version();
+    assert_ne!(v_rebuilt, v_cleared);
+    assert_ne!(v_rebuilt, v0);
+
+    let mut fresh = TreeState::new();
+    populate(&mut fresh);
+    let v_fresh = fresh.visible_version();
+    assert_ne!(v_fresh, v_rebuilt);
+    assert_ne!(v_fresh, v0);
+}
