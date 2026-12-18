@@ -1,0 +1,1 @@
+- Match shaped line-box vertical bounds (`AsciiLine::box_bounds`) and contextual LTR advances (via `AsciiLine::shaped_ltr_advances`, shaped once per logical source row across wrapped visual lines and reused for aligned unwrapped rows) for deferred waiting rows in `rune_runtime_a11y::a11y::text::runs::lines` without draining deferred `ParagraphLayout`s.
