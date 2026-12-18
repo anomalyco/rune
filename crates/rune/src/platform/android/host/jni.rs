@@ -65,6 +65,7 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
             jni_method(c"nativeTextScale", c"(F)V", native_text_scale as *const () as *mut c_void),
             jni_method(c"nativeSetLocales", c"(Ljava/lang/String;)V", native_set_locales as *const () as *mut c_void),
             jni_method(c"nativeNetworkStatus", c"(ZZZI)V", super::emit::native_network_status as *const () as *mut c_void),
+            jni_method(c"nativeNetworkPathChanged", c"()V", super::emit::native_network_path_changed as *const () as *mut c_void),
             jni_method(c"nativeSetHourCycle", c"(Z)V", native_set_hour_cycle as *const () as *mut c_void),
             jni_method(c"nativeStart", c"()V", native_start as *const () as *mut c_void),
             jni_method(c"nativeResume", c"()V", native_resume as *const () as *mut c_void),

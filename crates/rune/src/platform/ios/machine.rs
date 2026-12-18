@@ -474,6 +474,10 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 if matches!(state.surface, Surface::Attached { .. }) { ensure_link_running(state, &mut effects); }
             }
         }
+        Event::NetworkPathChanged => {
+            effects.push(Effect::NetworkPathChanged);
+            if matches!(state.surface, Surface::Attached { .. }) { ensure_link_running(state, &mut effects); }
+        }
         Event::TraitDarkChanged(v) => if replace_ne(&mut state.prefs.dark, v) { state.emit_pref(&mut effects, Effect::SetDark(v)); }
         Event::TintChanged(v) => if replace_ne(&mut state.prefs.accent, v) { state.emit_pref(&mut effects, Effect::SetAccent(v)); }
         Event::ReduceMotionChanged(v) => if replace_ne(&mut state.prefs.reduced_motion, v) { state.emit_pref(&mut effects, Effect::SetReduceMotion(v)); }

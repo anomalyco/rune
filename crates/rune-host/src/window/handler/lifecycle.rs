@@ -206,8 +206,8 @@ impl Windows {
             for host in this.hosts.iter_mut().flatten() { host.turn_ends(event_loop, now); }
             if !event_loop.exiting() {
                 this.network_watch.sync(&this.hosts, &this.proxy);
-                if let Some(status) = this.network_watch.latest() {
-                    this.network_status(event_loop, status);
+                if let Some((status, watch_gen)) = this.network_watch.latest_snapshot() {
+                    this.network_status(event_loop, status, watch_gen);
                 }
                 this.clock_watch.sync(&mut this.hosts, &this.proxy);
             }

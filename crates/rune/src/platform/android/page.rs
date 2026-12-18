@@ -90,6 +90,8 @@ pub(super) trait AndroidPage {
         action: super::memory::TrimMemoryAction,
     ) -> bool;
     #[cfg(target_os = "android")]
+    fn notify_network_path_change(&mut self);
+    #[cfg(target_os = "android")]
     fn notify_clock_change(&mut self, kind: crate::ClockChangeKind);
     #[allow(clippy::too_many_arguments)]
     fn touch(
@@ -383,6 +385,11 @@ impl AndroidPage for TypedPage {
             gpu,
             action,
         )
+    }
+
+    #[cfg(target_os = "android")]
+    fn notify_network_path_change(&mut self) {
+        self.notify_network_path_change_inner();
     }
 
     #[cfg(target_os = "android")]

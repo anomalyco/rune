@@ -98,6 +98,7 @@ use crate::states::{States, StatesRef};
     fn sync_primary_focus(self: Box<Self>, rt: &mut Runtime<S>, focused: bool);
     fn drain_shared_windows(self: Box<Self>, rt: &mut Runtime<S>);
     fn set_network_status_all(self: Box<Self>, rt: &mut Runtime<S>, status: NetworkStatus) -> bool;
+    fn notify_network_path_change_all(self: Box<Self>, rt: &mut Runtime<S>);
     fn notify_clock_change_all(self: Box<Self>, rt: &mut Runtime<S>, kind: ClockChangeKind);
     fn set_wall_time_all(self: Box<Self>, rt: &mut Runtime<S>, at: SystemTime);
     fn advance_wall_time_all(self: Box<Self>, rt: &mut Runtime<S>, by: Duration);

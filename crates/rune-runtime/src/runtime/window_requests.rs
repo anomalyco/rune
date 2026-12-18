@@ -238,6 +238,13 @@ use presentation::FitHold;
     #[doc(hidden)] pub shader_status_reads: Vec<u64>,
     /// Host network reachability snapshot (`Cx::network_status`, `Runtime::network_status`).
     #[doc(hidden)] pub network_status: Rc<std::cell::Cell<crate::NetworkStatus>>,
+    /// Monotonic counter incremented on every network status or same-kind path transition
+    /// (`Runtime::network_path_generation`). Not subscribed by `Cx::network_status` so views
+    /// and memos do not rebuild on silent same-kind path switches.
+    #[doc(hidden)] pub network_path_generation: u64,
+    /// Last desktop `NetworkWatch` generation applied to this runtime, preventing duplicate
+    /// per-turn delivery when `NetworkWatch::latest_snapshot` is polled.
+    #[doc(hidden)] pub last_network_watch_gen: u64,
     /// Whether the last committed view (or a reused `memo` / `region`) read `Cx::network_status`.
     #[doc(hidden)] pub network_status_read: bool,
     /// Live platform status of per-window system shortcut inhibition (`Cx::shortcuts_inhibit_status`).
@@ -484,6 +491,8 @@ impl HostState {
             shader_statuses: Default::default(),
             shader_status_reads: Vec::new(),
             network_status: Rc::new(std::cell::Cell::new(crate::NetworkStatus::UNKNOWN)),
+            network_path_generation: 0,
+            last_network_watch_gen: 0,
             network_status_read: false,
             shortcuts_inhibit_status: Rc::new(std::cell::Cell::new(crate::ShortcutsInhibitStatus::Inactive)),
             shortcuts_inhibit_status_read: false,

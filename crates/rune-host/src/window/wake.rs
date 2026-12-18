@@ -120,7 +120,7 @@ use super::*;
     /// live host's `Cx::network_status` and `App::on_network_change`.
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(any(target_os = "macos", target_os = "windows", target_os = "linux")), allow(dead_code))]
-    NetworkStatus(crate::NetworkStatus),
+    NetworkStatus(crate::NetworkStatus, u64),
     /// System wall-clock, time-zone, or sleep/wake change (`crate::clock`); updates
     /// `Cx::clock_generation`, invalidates views/memos, re-evaluates wall-clock deadlines, and
     /// runs `App::on_clock_change` on every live host.
@@ -314,7 +314,7 @@ use super::*;
     /// Whether this live host watches network status (`App::on_network_change` or `Cx::network_status`).
     fn wants_network_watch(&self) -> bool { false }
     /// Delivers a host network reachability update to `Cx::network_status` and `App::on_network_change`.
-    fn network_status_changed(&mut self, _event_loop: &ActiveEventLoop, _status: crate::NetworkStatus) {}
+    fn network_status_changed(&mut self, _event_loop: &ActiveEventLoop, _status: crate::NetworkStatus, _watch_gen: u64) {}
     /// Whether this live host watches wall-clock or time-zone changes (`App::on_clock_change`,
     /// `Cx::clock_generation`, or an armed wall-clock wake).
     fn wants_clock_watch(&self) -> bool { false }

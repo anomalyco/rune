@@ -4,14 +4,19 @@
 
 #![allow(unsafe_code)]
 
+use std::ffi::CStr;
 use std::fs::File;
 use std::io::Read as _;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
+use std::ptr;
 use std::thread::JoinHandle;
 
 use crate::NetworkStatus;
 
-use super::{LinuxIfaceInfo, NetworkEmit, NetworkGate, classify_linux_snapshot};
+use super::{
+    LinuxIfaceInfo, NetworkEmit, NetworkGate, classify_linux_active_path, fingerprint_active_path,
+};
 
 /// Upper bound on bytes read from any procfs or sysfs file.
 const MAX_SYSFS_READ_BYTES: u64 = 64 * 1024;
@@ -40,7 +45,55 @@ fn read_uevent_devtype(path: &Path) -> Option<String> {
     None
 }
 
-fn probe_linux_network() -> NetworkStatus {
+fn collect_iface_addrs(iface_name: &str) -> Vec<IpAddr> {
+    struct IfAddrsGuard(*mut libc::ifaddrs);
+    impl Drop for IfAddrsGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` came from a successful `getifaddrs` call and is freed once.
+                unsafe { libc::freeifaddrs(self.0) };
+            }
+        }
+    }
+    let mut head: *mut libc::ifaddrs = ptr::null_mut();
+    // SAFETY: `head` is a valid writable out pointer for `getifaddrs`.
+    if unsafe { libc::getifaddrs(&mut head) } != 0 || head.is_null() {
+        return Vec::new();
+    }
+    let _guard = IfAddrsGuard(head);
+    let target = iface_name.as_bytes();
+    let mut addrs = Vec::new();
+    let mut cur = head;
+    while !cur.is_null() {
+        // SAFETY: `cur` walks the valid linked list returned by `getifaddrs`.
+        let ifa = unsafe { &*cur };
+        cur = ifa.ifa_next;
+        if ifa.ifa_name.is_null() || ifa.ifa_addr.is_null() {
+            continue;
+        }
+        // SAFETY: `ifa_name` is a non-null NUL-terminated interface name owned by `getifaddrs`.
+        if unsafe { CStr::from_ptr(ifa.ifa_name) }.to_bytes() != target {
+            continue;
+        }
+        // SAFETY: `ifa_addr` is a non-null `sockaddr` pointer owned by `getifaddrs`.
+        match i32::from(unsafe { (*ifa.ifa_addr).sa_family }) {
+            libc::AF_INET => {
+                // SAFETY: `sa_family == AF_INET` selects `sockaddr_in`; `read_unaligned` avoids alignment assumptions.
+                let sin = unsafe { ptr::read_unaligned(ifa.ifa_addr.cast::<libc::sockaddr_in>()) };
+                addrs.push(IpAddr::V4(Ipv4Addr::from(sin.sin_addr.s_addr.to_ne_bytes())));
+            }
+            libc::AF_INET6 => {
+                // SAFETY: `sa_family == AF_INET6` selects `sockaddr_in6`; `read_unaligned` avoids alignment assumptions.
+                let sin6 = unsafe { ptr::read_unaligned(ifa.ifa_addr.cast::<libc::sockaddr_in6>()) };
+                addrs.push(IpAddr::V6(Ipv6Addr::from(sin6.sin6_addr.s6_addr)));
+            }
+            _ => {}
+        }
+    }
+    addrs
+}
+
+fn probe_linux_network() -> (NetworkStatus, u64) {
     let routes_v4 = read_capped(Path::new("/proc/net/route")).unwrap_or_default();
     let routes_v6 = read_capped(Path::new("/proc/net/ipv6_route")).unwrap_or_default();
     let mut ifaces = Vec::new();
@@ -70,7 +123,18 @@ fn probe_linux_network() -> NetworkStatus {
             });
         }
     }
-    classify_linux_snapshot(&routes_v4, &routes_v6, &ifaces)
+    let (status, active_iface, gateways) =
+        classify_linux_active_path(&routes_v4, &routes_v6, &ifaces);
+    if !status.is_online() {
+        return (status, 0);
+    }
+    let Some(iface) = active_iface else {
+        return (status, 0);
+    };
+    let addrs = collect_iface_addrs(&iface);
+    let gw_refs: Vec<&[u8]> = gateways.iter().map(String::as_bytes).collect();
+    let fp = fingerprint_active_path(iface.as_bytes(), &gw_refs, &addrs);
+    (status, fp)
 }
 
 #[doc(hidden)] pub struct OwnedFd(libc::c_int);
@@ -147,7 +211,8 @@ fn drain_netlink(fd: libc::c_int) {
 
 fn watch_loop(netlink: OwnedFd, shutdown_read: OwnedFd, emit: NetworkEmit) {
     let mut gate = NetworkGate::new();
-    if let Some(initial) = gate.observe(probe_linux_network()) {
+    let (initial_status, initial_fp) = probe_linux_network();
+    if let Some(initial) = gate.observe_path(initial_status, initial_fp) {
         emit(initial);
     }
 
@@ -183,7 +248,8 @@ fn watch_loop(netlink: OwnedFd, shutdown_read: OwnedFd, emit: NetworkEmit) {
         }
         if pfds[0].revents & libc::POLLIN != 0 {
             drain_netlink(netlink.0);
-            if let Some(changed) = gate.observe(probe_linux_network()) {
+            let (next_status, next_fp) = probe_linux_network();
+            if let Some(changed) = gate.observe_path(next_status, next_fp) {
                 emit(changed);
             }
         }

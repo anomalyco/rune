@@ -380,7 +380,7 @@ impl Host {
             | WakeEvent::ClipboardChange
             | WakeEvent::DesktopPointer
             | WakeEvent::MemoryWarning
-            | WakeEvent::NetworkStatus(_)
+            | WakeEvent::NetworkStatus(..)
             | WakeEvent::ClockChange(_) => {}
         }
     }

@@ -359,10 +359,10 @@ impl Windows {
 
     /// Delivers an OS network reachability update to every live host (`Cx::network_status` and
     /// `App::on_network_change`).
-    #[doc(hidden)] pub fn network_status(&mut self, event_loop: &ActiveEventLoop, status: crate::NetworkStatus) {
+    #[doc(hidden)] pub fn network_status(&mut self, event_loop: &ActiveEventLoop, status: crate::NetworkStatus, watch_gen: u64) {
         for host in self.hosts.iter_mut().flatten() {
             if !host.finished() {
-                host.network_status_changed(event_loop, status);
+                host.network_status_changed(event_loop, status, watch_gen);
             }
         }
     }

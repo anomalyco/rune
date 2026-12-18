@@ -11,6 +11,7 @@ use crate::{CloseResponse, SharedWindowSpec};
 /// `crate::runtime::api::host_ext`.
 #[doc(hidden)] pub trait HeadlessSecondaryExt<S: 'static> {
     fn set_network_status_all(&mut self, status: crate::NetworkStatus) -> bool;
+    fn notify_network_path_change_all(&mut self);
     fn notify_clock_change_all(&mut self, kind: crate::ClockChangeKind);
     fn set_wall_time_all(&mut self, at: crate::time::SystemTime);
     fn advance_wall_time_all(&mut self, by: std::time::Duration);
@@ -48,6 +49,25 @@ impl<S: 'static> HeadlessSecondaryExt<S> for Runtime<S> {
         }
         self.drain_headless_shared_windows();
         changed
+    }
+
+    /// Broadcasts [`Runtime::notify_network_path_change`] across the primary runtime and every
+    /// attached headless secondary window.
+    fn notify_network_path_change_all(&mut self) {
+        self.drain_headless_shared_windows();
+        if !self.window_closed() {
+            self.with_scoped_driver(|core, app| core.notify_network_path_change_with_driver(app));
+        }
+        let len = self.headless_host().map_or(0, |h| h.windows.len());
+        for i in 0..len {
+            if self.headless_host().is_none_or(|h| i >= h.windows.len()) {
+                break;
+            }
+            self.with_secondary_index(i, true, |w| {
+                w.with_scoped_driver(|core, app| core.notify_network_path_change_with_driver(app));
+            });
+        }
+        self.drain_headless_shared_windows();
     }
 
     /// Broadcasts [`Runtime::notify_clock_change`] across the primary runtime and every attached

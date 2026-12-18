@@ -67,6 +67,7 @@ pub(in crate::platform::ios) trait IosApp {
     fn take_keyboard_dismiss_request(&mut self) -> bool;
     fn set_display_features(&mut self, features: Vec<crate::DisplayFeature>);
     fn set_network_status(&mut self, status: crate::NetworkStatus) -> bool;
+    fn notify_network_path_change(&mut self);
     fn sync_edr_headroom(&mut self, headroom: crate::EdrHeadroom);
     fn set_visible(&mut self, visible: bool);
     fn set_active(&mut self, active: bool);

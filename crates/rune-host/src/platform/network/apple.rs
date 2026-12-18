@@ -31,9 +31,11 @@ unsafe extern "C" {
     fn nw_path_monitor_set_update_handler(monitor: *mut c_void, handler: *const c_void);
     fn nw_path_monitor_start(monitor: *mut c_void);
     fn nw_path_monitor_cancel(monitor: *mut c_void);
+    fn nw_retain(object: *mut c_void) -> *mut c_void;
     fn nw_release(object: *mut c_void);
 
     fn nw_path_get_status(path: *mut c_void) -> i32;
+    fn nw_path_is_equal(path: *mut c_void, other_path: *mut c_void) -> bool;
     fn nw_path_is_expensive(path: *mut c_void) -> bool;
     fn nw_path_is_constrained(path: *mut c_void) -> bool;
     fn nw_path_uses_interface_type(path: *mut c_void, interface_type: i32) -> bool;
@@ -69,7 +71,18 @@ impl AppleNetworkWatch {
 
         let alive = Arc::new(AtomicBool::new(true));
         let cb_alive = Arc::clone(&alive);
-        let gate = Mutex::new(NetworkGate::new());
+        struct RetainedPath(*mut c_void);
+        // SAFETY: `nw_path_t` is an immutable Network.framework object with atomic refcounting.
+        unsafe impl Send for RetainedPath {}
+        impl Drop for RetainedPath {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: `self.0` was retained with `nw_retain` and is released once here.
+                    unsafe { nw_release(self.0) };
+                }
+            }
+        }
+        let state = Mutex::new((NetworkGate::new(), Option::<RetainedPath>::None));
         let block = RcBlock::new(move |path: *mut c_void| {
             if path.is_null() || !cb_alive.load(Ordering::Acquire) {
                 return;
@@ -98,8 +111,18 @@ impl AppleNetworkWatch {
                     other,
                 );
                 let transition = {
-                    let mut guard = gate.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.observe(next)
+                    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                    let (ref mut gate, ref mut prev_path) = *guard;
+                    // SAFETY: `path` and `p.0` are live non-null `nw_path_t` objects.
+                    let path_changed = prev_path
+                        .as_ref()
+                        .is_none_or(|p| !unsafe { nw_path_is_equal(path, p.0) });
+                    let out = gate.observe_with_changed(next, path_changed);
+                    if out.is_some() {
+                        // SAFETY: `path` is a live `nw_path_t`; `nw_retain` yields an owned +1 ref.
+                        *prev_path = Some(RetainedPath(unsafe { nw_retain(path) }));
+                    }
+                    out
                 };
                 if let Some(changed) = transition
                     && cb_alive.load(Ordering::Acquire)

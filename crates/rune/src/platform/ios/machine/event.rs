@@ -56,6 +56,8 @@ pub(crate) enum Event {
     DisplayFeaturesChanged(Vec<crate::DisplayFeature>),
     /// `Network.framework` `nw_path_monitor` reported a path reachability transition.
     NetworkStatusChanged(crate::NetworkStatus),
+    /// `Network.framework` reported a path change with the same canonical `NetworkStatus`.
+    NetworkPathChanged,
     /// `traitCollectionDidChange:` reported a resolved light/dark style.
     TraitDarkChanged(bool),
     /// `tintColorDidChange` or `traitCollectionDidChange:` resolved light/dark UIKit tint color.
@@ -188,6 +190,7 @@ pub(crate) enum Effect {
     },
     SetDisplayFeatures(Vec<crate::DisplayFeature>),
     SetNetworkStatus(crate::NetworkStatus),
+    NetworkPathChanged,
     SetVisible(bool),
     SetActive(bool),
     TrimMemory {

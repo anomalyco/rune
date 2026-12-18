@@ -289,15 +289,28 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
     // SAFETY: main-thread UIKit setup on the freshly created `RuneView`.
     let mut observers = unsafe { lifecycle::register_observers(Arc::clone(&slot)) };
     let net_slot = Arc::clone(&slot);
+    let net_last = std::sync::Mutex::new(Option::<crate::NetworkStatus>::None);
     let network_monitor = crate::platform::network::apple::AppleNetworkWatch::new(Arc::new(move |status| {
         if !net_slot.is_alive() {
             return;
         }
+        let clean = status.sanitized();
+        let same_status = {
+            let mut guard = net_last.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let same = *guard == Some(clean);
+            *guard = Some(clean);
+            same
+        };
+        let event = if same_status {
+            Event::NetworkPathChanged
+        } else {
+            Event::NetworkStatusChanged(clean)
+        };
         let slot = Arc::clone(&net_slot);
         main_queue::on_main(move || {
             if let Some(view) = slot.upgrade() {
                 // SAFETY: running on main queue with a strongly retained live `RuneView`.
-                unsafe { step_view_retained(&view, Event::NetworkStatusChanged(status)) };
+                unsafe { step_view_retained(&view, event) };
             }
         });
     }));

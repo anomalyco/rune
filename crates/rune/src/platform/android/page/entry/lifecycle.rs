@@ -512,6 +512,13 @@ impl TypedPage {
     }
 
     #[cfg(target_os = "android")]
+    pub(in super::super) fn notify_network_path_change_inner(&mut self) {
+        self.state.with_driver(&mut |core, app| {
+            core.notify_network_path_change_with_driver(app);
+        });
+    }
+
+    #[cfg(target_os = "android")]
     pub(in super::super) fn notify_clock_change_inner(&mut self, kind: crate::ClockChangeKind) {
         self.state.with_driver(&mut |core, app| {
             core.notify_clock_change_with_driver(app, kind);

@@ -335,8 +335,8 @@ impl ApplicationHandler<WakeEvent> for Windows {
                     this.cleanup(event_loop);
                     return;
                 }
-                WakeEvent::NetworkStatus(status) => {
-                    this.network_status(event_loop, *status);
+                WakeEvent::NetworkStatus(status, watch_gen) => {
+                    this.network_status(event_loop, *status, *watch_gen);
                     this.cleanup(event_loop);
                     return;
                 }

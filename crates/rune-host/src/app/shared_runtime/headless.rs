@@ -145,6 +145,11 @@ impl<S: 'static> HeadlessSharedDriver<S> for HeadlessSharedState<S> {
         HeadlessSecondaryExt::set_network_status_all(rt, status)
     }
 
+    fn notify_network_path_change_all(self: Box<Self>, rt: &mut Runtime<S>) {
+        rt.hooks.shared_windows = Some(self);
+        HeadlessSecondaryExt::notify_network_path_change_all(rt);
+    }
+
     fn notify_clock_change_all(
         self: Box<Self>,
         rt: &mut Runtime<S>,

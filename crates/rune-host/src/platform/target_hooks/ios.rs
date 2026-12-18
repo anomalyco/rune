@@ -107,6 +107,7 @@ impl<S: 'static> IosRuntimeTarget for TypedIosRuntime<'_, S> {
     fn set_live_visible(&mut self, visible: bool);
     fn window_focus(&mut self, focused: bool);
     fn set_network_status(&mut self, status: NetworkStatus) -> bool;
+    fn notify_network_path_change(&mut self);
     fn notify_clock_change(&mut self, kind: ClockChangeKind);
     fn scroll_to_top(&mut self) -> bool;
     fn dispatch_window_platform_pointer(
@@ -308,6 +309,12 @@ impl<S: 'static> IosAppState for TypedIosAppState<S> {
         self.rt
             .as_deref_mut()
             .is_some_and(|rt| rt.set_network_status(status))
+    }
+
+    fn notify_network_path_change(&mut self) {
+        if let Some(rt) = self.rt.as_deref_mut() {
+            rt.notify_network_path_change();
+        }
     }
 
     fn notify_clock_change(&mut self, kind: ClockChangeKind) {

@@ -205,3 +205,60 @@ fn on_network_change_works_with_panic_recovery() {
     assert_eq!(rt.network_status(), NetworkStatus::OFFLINE);
     assert!(rt.state.seen.is_empty());
 }
+
+#[test]
+fn notify_network_path_change_bumps_generation_and_fires_hook_without_dirtying_view() {
+    #[derive(Default)]
+    struct State {
+        views: Cell<u32>,
+        seen: Vec<NetworkStatus>,
+    }
+    impl State {
+        fn view(&self, cx: &mut Cx<Self>) -> El {
+            self.views.set(self.views.get() + 1);
+            let _ = cx.network_status();
+            el().size(40.0, 20.0)
+        }
+    }
+
+    let spec = AppSpec::new("NetPath", (120.0, 80.0), State::default, State::view);
+    let mut rt = App::new(spec)
+        .on_network_change(|s, status, tx| {
+            s.seen.push(status);
+            tx.live_only();
+        })
+        .headless_runtime((120.0, 80.0), Env::default());
+    rt.frame(0.0);
+    assert_eq!(rt.network_path_generation(), 0);
+    assert_eq!(rt.state.views.get(), 1);
+
+    let wifi = NetworkStatus::online_with(NetworkKind::Wifi);
+    assert!(rt.set_network_status(wifi));
+    assert_eq!(rt.network_path_generation(), 1);
+    assert_eq!(rt.state.seen, [wifi]);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.views.get(), 2);
+
+    // Duplicate set_network_status is still a no-op.
+    assert!(!rt.set_network_status(wifi));
+    assert_eq!(rt.network_path_generation(), 1);
+    assert_eq!(rt.state.seen.len(), 1);
+
+    // Same-kind path change bumps generation and fires on_network_change without rebuilding the view.
+    rt.notify_network_path_change();
+    assert_eq!(rt.network_path_generation(), 2);
+    assert_eq!(rt.network_status(), wifi);
+    assert_eq!(rt.state.seen, [wifi, wifi]);
+    rt.frame(2.0 / 60.0);
+    assert_eq!(rt.state.views.get(), 2);
+
+    // Watch-snapshot delivery deduplicates equal/stale generations and accepts same-kind advances.
+    assert!(!rt.with_scoped_driver(|core, app| core.apply_network_watch_snapshot(app, wifi, 1)));
+    assert_eq!(rt.state.seen.len(), 2);
+    assert!(!rt.with_scoped_driver(|core, app| core.apply_network_watch_snapshot(app, wifi, 1)));
+    assert!(rt.with_scoped_driver(|core, app| core.apply_network_watch_snapshot(app, wifi, 2)));
+    assert_eq!(rt.network_path_generation(), 3);
+    assert_eq!(rt.state.seen, [wifi, wifi, wifi]);
+    assert!(!rt.with_scoped_driver(|core, app| core.apply_network_watch_snapshot(app, wifi, 1)));
+    assert_eq!(rt.state.seen.len(), 3);
+}

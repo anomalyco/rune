@@ -19,6 +19,7 @@ import android.database.ContentObserver
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.Uri
@@ -143,6 +144,8 @@ open class RuneView @JvmOverloads constructor(
     private var crossWindowBlurListener: Consumer<Boolean>? = null
     private var accessibilitySettingsObserver: ContentObserver? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var lastNetworkStatusKey: Int = -1
+    private var lastNetworkPathKey: String? = null
     private var contrastChangeListener: Any? = null
     private val activeImeAnimations: MutableSet<Any> =
         Collections.newSetFromMap(IdentityHashMap())
@@ -1149,6 +1152,10 @@ open class RuneView @JvmOverloads constructor(
             override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
                 postNetworkStatus(cm, capabilities)
             }
+
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                postNetworkStatus(cm, linkPropertiesOverride = linkProperties)
+            }
         }
         try {
             cm.registerDefaultNetworkCallback(callback)
@@ -1161,6 +1168,8 @@ open class RuneView @JvmOverloads constructor(
     private fun unregisterNetworkCallback() {
         val callback = networkCallback ?: return
         networkCallback = null
+        lastNetworkStatusKey = -1
+        lastNetworkPathKey = null
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
         try {
             cm.unregisterNetworkCallback(callback)
@@ -1169,20 +1178,31 @@ open class RuneView @JvmOverloads constructor(
         }
     }
 
-    private fun postNetworkStatus(cm: ConnectivityManager, capabilitiesOverride: NetworkCapabilities? = null) {
+    private fun postNetworkStatus(
+        cm: ConnectivityManager,
+        capabilitiesOverride: NetworkCapabilities? = null,
+        linkPropertiesOverride: LinkProperties? = null,
+    ) {
         mainHandler.post {
             if (!detached && !destroyed) {
-                syncNetworkStatus(cm, capabilitiesOverride)
+                syncNetworkStatus(cm, capabilitiesOverride, linkPropertiesOverride)
             }
         }
     }
 
-    private fun syncNetworkStatus(cm: ConnectivityManager, capabilitiesOverride: NetworkCapabilities? = null) {
+    private fun syncNetworkStatus(
+        cm: ConnectivityManager,
+        capabilitiesOverride: NetworkCapabilities? = null,
+        linkPropertiesOverride: LinkProperties? = null,
+    ) {
         if (detached || destroyed) return
         try {
-            val caps = capabilitiesOverride ?: cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+            val active = cm.activeNetwork
+            val caps = capabilitiesOverride ?: active?.let { cm.getNetworkCapabilities(it) }
             val online = caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
             if (!online) {
+                lastNetworkStatusKey = NETWORK_KIND_OFFLINE shl 3
+                lastNetworkPathKey = null
                 nativeNetworkStatus(false, false, false, NETWORK_KIND_OFFLINE)
                 return
             }
@@ -1195,7 +1215,27 @@ open class RuneView @JvmOverloads constructor(
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> NETWORK_KIND_CELLULAR
                 else -> NETWORK_KIND_OTHER
             }
-            nativeNetworkStatus(true, expensive, constrained, kind)
+            val statusKey = (kind shl 3) or 4 or (if (expensive) 2 else 0) or (if (constrained) 1 else 0)
+            val lp = linkPropertiesOverride ?: active?.let { cm.getLinkProperties(it) }
+            val pathKey = if (active != null && lp != null) {
+                val gws = lp.routes.filter { it.isDefaultRoute }
+                    .mapNotNull { it.gateway?.hostAddress }.distinct().sorted().joinToString(",")
+                val ips = lp.linkAddresses.map { it.address }
+                    .filter { !it.isLoopbackAddress && !it.isLinkLocalAddress && !it.isAnyLocalAddress && !it.isMulticastAddress }
+                    .mapNotNull { it.hostAddress }.distinct().sorted().joinToString(",")
+                "${active.networkHandle}|${lp.interfaceName ?: ""}|$gws|$ips"
+            } else {
+                null
+            }
+            val prevStatus = lastNetworkStatusKey
+            val prevPath = lastNetworkPathKey
+            lastNetworkStatusKey = statusKey
+            lastNetworkPathKey = pathKey
+            if (prevStatus == statusKey && prevPath != null && pathKey != null && prevPath != pathKey) {
+                nativeNetworkPathChanged()
+            } else {
+                nativeNetworkStatus(true, expensive, constrained, kind)
+            }
         } catch (_: Throwable) {
             // Ignore missing ACCESS_NETWORK_STATE permission.
         }
@@ -2952,6 +2992,7 @@ open class RuneView @JvmOverloads constructor(
     private external fun nativeSelectionCaretTap()
     private external fun nativeSelectionToolbarAction(action: Int)
     private external fun nativeNetworkStatus(online: Boolean, expensive: Boolean, constrained: Boolean, kind: Int)
+    private external fun nativeNetworkPathChanged()
     private external fun nativeSpellCheckResult(
         requestId: Long,
         offsetsUtf16: IntArray,

@@ -406,6 +406,19 @@ impl<S: 'static> Runtime<S> {
         }
     }
 
+    /// Broadcasts [`Runtime::notify_network_path_change`] across the primary runtime and every
+    /// attached headless secondary window.
+    #[inline(always)]
+    #[doc(hidden)] pub fn notify_network_path_change_all(&mut self) {
+        if let Some(shared) = self.hooks.shared_windows.take() {
+            shared.notify_network_path_change_all(self);
+            return;
+        }
+        if !self.window_closed() {
+            self.with_scoped_driver(|core, app| core.notify_network_path_change_with_driver(app));
+        }
+    }
+
     /// Broadcasts [`Runtime::notify_clock_change`] across the primary runtime and every attached
     /// headless secondary window.
     #[inline(always)]
