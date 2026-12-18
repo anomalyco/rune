@@ -893,6 +893,8 @@ fn wrapper_overflows_unwraps_range_set_value_and_null_hwnd_client_top_left_are_g
         };
         assert_eq!((w(1).0, w(2).0, w(3).0), (None, None, Some(i32::MAX)));
         assert_eq!((w(4).1, w(5).1), (Some(HeadingLevel1 + 8), Some(HeadingLevel1 + 1)));
+        let (n4, mut b4) = (tree.node_by_id(NodeId(4)).unwrap(), Vec::new());
+        assert!(NodeWrapper { node: &n4, string_buffer: &mut b4 }.aria_properties().is_none());
         assert_eq!(w(6), (None, None, false, 0.0, 0.0, 0.0, 0.0, ToggleState_Off));
         assert_eq!(w(12).3, 0.0);
     }

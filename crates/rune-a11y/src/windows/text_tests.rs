@@ -266,6 +266,10 @@ fn text_runs_report_spelling_annotation_types_and_headings_landmarks_map() {
         let hl = test_client::get_property_value(&h1_el, UIA_HeadingLevelPropertyId).unwrap();
         assert_eq!(hl.vt(), VT_I4);
         assert_eq!(hl.as_raw().Anonymous.Anonymous.Anonymous.lVal, HeadingLevel1);
+        let hap = test_client::get_property_value(&h1_el, UIA_AriaPropertiesPropertyId).unwrap();
+        assert_eq!(hap.vt(), VT_BSTR);
+        let hbstr = ManuallyDrop::new(BStr::from_raw(hap.as_raw().Anonymous.Anonymous.Anonymous.bstrVal));
+        assert_eq!(hbstr.to_string_lossy(), "level=1");
 
         let nav_el = ctx.get_or_create_platform_node(NodeId(11)).unwrap().into_simple();
         let lm = test_client::get_property_value(&nav_el, UIA_LandmarkTypePropertyId).unwrap();

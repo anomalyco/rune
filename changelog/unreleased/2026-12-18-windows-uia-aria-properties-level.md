@@ -1,0 +1,1 @@
+- **Emit 1-based `level` in Windows UIA `AriaProperties` (`rune-a11y`):** Add `checked_add(1)` when serializing `node.level()` in `NodeWrapper::aria_properties` so `UIA_AriaPropertiesPropertyId` reports 1-based `level=1` (matching `UIA_LevelPropertyId`, `UIA_HeadingLevelPropertyId`, Linux AT-SPI2, and ARIA 1.2) instead of 0-based `level=0`, omitting overflow (`usize::MAX`).

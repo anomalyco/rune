@@ -255,7 +255,7 @@ impl NodeWrapper<'_> {
                 )
                 .unwrap();
         }
-        if let Some(level) = self.node.level() {
+        if let Some(level) = self.node.level().and_then(|l| l.checked_add(1)) {
             properties.write_usize_property("level", level).unwrap();
         }
         if self.node.is_multiline() {
