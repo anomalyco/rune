@@ -99,7 +99,7 @@ pub(super) fn load(id: &str) -> Result<TzifData, TimeZoneError> {
         if root.is_dir() {
             saw_root = true;
             if let Some(bytes) = read_zone_file(&root.join(id)) {
-                return parse_tzif(&bytes).ok_or(TimeZoneError::InvalidName);
+                return parse_tzif(&bytes);
             }
         }
     }
@@ -110,7 +110,7 @@ pub(super) fn load(id: &str) -> Result<TzifData, TimeZoneError> {
         }
         saw_root = true;
         if let Some(bytes) = read_zone_file(&root.join(id)) {
-            return parse_tzif(&bytes).ok_or(TimeZoneError::InvalidName);
+            return parse_tzif(&bytes);
         }
     }
     #[cfg(target_os = "android")]
@@ -121,7 +121,7 @@ pub(super) fn load(id: &str) -> Result<TzifData, TimeZoneError> {
         }
         saw_root = true;
         if let Some(bytes) = read_android_tzdata_file(path, id) {
-            return parse_tzif(&bytes).ok_or(TimeZoneError::InvalidName);
+            return parse_tzif(&bytes);
         }
     }
     Err(if saw_root {
@@ -245,51 +245,61 @@ fn body_len(h: Header, time_size: usize) -> Option<usize> {
     a.checked_add(b)?.checked_add(c)
 }
 
-pub(super) fn parse_tzif(bytes: &[u8]) -> Option<TzifData> {
+/// Parses an RFC 8536 TZif v1–v4 payload under POSIX UTC semantics (no leap seconds).
+///
+/// Leap-second-aware files (`leapcnt > 0`, such as `right/*` zoneinfo entries) are rejected with
+/// [`TimeZoneError::Unavailable`] rather than silently drifting transition timestamps. Malformed
+/// files—including duplicate or non-increasing transition timestamps—return
+/// [`TimeZoneError::InvalidName`].
+pub(super) fn parse_tzif(bytes: &[u8]) -> Result<TzifData, TimeZoneError> {
+    let invalid = TimeZoneError::InvalidName;
     if bytes.len() > MAX_TZIF_BYTES {
-        return None;
+        return Err(invalid);
     }
-    let h1 = parse_header(bytes)?;
-    let v1_body = body_len(h1, 4)?;
-    let v1_end = 44usize.checked_add(v1_body)?;
+    let h1 = parse_header(bytes).ok_or(invalid)?;
+    let v1_body = body_len(h1, 4).ok_or(invalid)?;
+    let v1_end = 44usize.checked_add(v1_body).ok_or(invalid)?;
     if v1_end > bytes.len() {
-        return None;
+        return Err(invalid);
     }
     let (h, body, time_size, footer_bytes) = if h1.version == 0 {
         (h1, &bytes[44..v1_end], 4usize, None)
     } else {
         let rest = &bytes[v1_end..];
-        let h2 = parse_header(rest)?;
+        let h2 = parse_header(rest).ok_or(invalid)?;
         if h2.version == 0 {
-            return None;
+            return Err(invalid);
         }
-        let v2_body = body_len(h2, 8)?;
-        let v2_end = 44usize.checked_add(v2_body)?;
+        let v2_body = body_len(h2, 8).ok_or(invalid)?;
+        let v2_end = 44usize.checked_add(v2_body).ok_or(invalid)?;
         if v2_end > rest.len() {
-            return None;
+            return Err(invalid);
         }
         (h2, &rest[44..v2_end], 8usize, Some(&rest[v2_end..]))
     };
+    if h.leap > 0 {
+        return Err(TimeZoneError::Unavailable);
+    }
 
     let times_len = h.time * time_size;
     let idxs_off = times_len;
     let tt_off = idxs_off + h.time;
     let mut offsets = Vec::with_capacity(h.ty);
     for i in 0..h.ty {
-        offsets.push(read_i32_be(body, tt_off + i * 6)?);
+        offsets.push(read_i32_be(body, tt_off + i * 6).ok_or(invalid)?);
     }
     let default_offset = offsets[0];
     let mut transitions = Vec::with_capacity(h.time);
     for i in 0..h.time {
         let t = if time_size == 8 {
-            read_i64_be(body, i * 8)?
+            read_i64_be(body, i * 8).ok_or(invalid)?
         } else {
-            i64::from(read_i32_be(body, i * 4)?)
+            i64::from(read_i32_be(body, i * 4).ok_or(invalid)?)
         };
         let ti = usize::from(body[idxs_off + i]);
-        let off = *offsets.get(ti)?;
-        if transitions.last().is_some_and(|&(prev, _)| t < prev) {
-            return None;
+        let off = *offsets.get(ti).ok_or(invalid)?;
+        if transitions.last().is_some_and(|&(prev, _)| t <= prev) {
+            return Err(invalid);
         }
         transitions.push((t, off));
     }
@@ -297,17 +307,17 @@ pub(super) fn parse_tzif(bytes: &[u8]) -> Option<TzifData> {
         None => None,
         Some(fb) => {
             if fb.len() < 2 || fb[0] != b'\n' || fb[fb.len() - 1] != b'\n' {
-                return None;
+                return Err(invalid);
             }
-            let inner = core::str::from_utf8(&fb[1..fb.len() - 1]).ok()?;
+            let inner = core::str::from_utf8(&fb[1..fb.len() - 1]).map_err(|_| invalid)?;
             if inner.is_empty() {
                 None
             } else {
-                Some(parse_posix_tz(inner)?)
+                Some(parse_posix_tz(inner).ok_or(invalid)?)
             }
         }
     };
-    Some(TzifData {
+    Ok(TzifData {
         default_offset,
         transitions: transitions.into_boxed_slice(),
         footer,

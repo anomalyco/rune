@@ -6,9 +6,9 @@
 use core::ffi::{CStr, c_char, c_void};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use super::{MAX_OS_DATE_SECS, OffsetSpan, SpanCache, TimeZoneError};
-
-const MAX_OS_DATE_MS: f64 = 8.64e15;
+use super::{
+    MAX_OS_DATE_SECS, OffsetSpan, SpanCache, TimeZoneError, decode_icu_transition, u_failure,
+};
 const UCAL_GREGORIAN: i32 = 1;
 const UCAL_ZONE_OFFSET: i32 = 15;
 const UCAL_DST_OFFSET: i32 = 16;
@@ -113,7 +113,7 @@ pub(super) fn open(id: &str) -> Result<WindowsTz, TimeZoneError> {
             &mut err,
         )
     };
-    if err > 0 || written <= 0 || is_sys == 0 {
+    if u_failure(err) || written <= 0 || is_sys == 0 {
         return Err(TimeZoneError::InvalidName);
     }
     Ok(WindowsTz {
@@ -149,7 +149,7 @@ impl WindowsTz {
                 &mut err,
             )
         };
-        if raw.is_null() || err > 0 {
+        if raw.is_null() || u_failure(err) {
             if !raw.is_null() {
                 // SAFETY: `raw` was returned by `ucal_open` and will not be wrapped in `CalGuard`.
                 unsafe { (icu.close)(raw) };
@@ -166,15 +166,15 @@ impl WindowsTz {
             let d = (icu.get)(cal.ptr, UCAL_DST_OFFSET, &mut err);
             (z, d)
         };
-        if err > 0 {
+        if u_failure(err) {
             return Err(TimeZoneError::OutOfRange);
         }
         let offset_secs = zone_ms
             .checked_add(dst_ms)
             .ok_or(TimeZoneError::OutOfRange)?
             / 1_000;
-        let prev = query_transition(&cal, UCAL_TZ_TRANSITION_PREVIOUS_INCLUSIVE);
-        let next = query_transition(&cal, UCAL_TZ_TRANSITION_NEXT);
+        let prev = query_transition(&cal, UCAL_TZ_TRANSITION_PREVIOUS_INCLUSIVE)?;
+        let next = query_transition(&cal, UCAL_TZ_TRANSITION_NEXT)?;
         if prev.is_some_and(|s| s > utc_secs) || next.is_some_and(|e| e <= utc_secs) {
             return Ok(OffsetSpan {
                 start: Some(utc_secs),
@@ -195,11 +195,10 @@ impl WindowsTz {
     }
 }
 
-fn query_transition(cal: &CalGuard<'_>, kind: i32) -> Option<i64> {
+fn query_transition(cal: &CalGuard<'_>, kind: i32) -> Result<Option<i64>, TimeZoneError> {
     let mut tr = 0.0_f64;
     let mut err = 0i32;
     // SAFETY: `cal.ptr` is a live `UCalendar`; `tr` and `err` are valid out-pointers.
     let ok = unsafe { (cal.icu.transition_date)(cal.ptr, kind, &mut tr, &mut err) };
-    (ok != 0 && err <= 0 && tr.is_finite() && tr.abs() <= MAX_OS_DATE_MS)
-        .then(|| (tr as i64).div_euclid(1_000))
+    decode_icu_transition(ok, err, tr)
 }

@@ -52,6 +52,37 @@ const MAX_PROBE_OFFSET: i64 = 90_000;
 ))]
 pub(super) const MAX_OS_DATE_SECS: i64 = 8_640_000_000_000;
 
+/// Returns `true` when an ICU4C `UErrorCode` represents a failure (`U_FAILURE(status)`).
+/// Non-positive codes are `U_ZERO_ERROR` (`0`) or non-fatal informational warnings (`< 0`).
+#[cfg(any(test, target_os = "windows"))]
+#[inline]
+pub(super) const fn u_failure(status: i32) -> bool {
+    status > 0
+}
+
+/// Decodes a `ucal_getTimeZoneTransitionDate` outcome without conflating ICU errors (or invalid /
+/// out-of-range timestamps) with an absent transition, so callers never cache an unbounded span
+/// across a failed query.
+#[cfg(any(test, target_os = "windows"))]
+#[inline]
+pub(super) fn decode_icu_transition(
+    found: i8,
+    status: i32,
+    tr_ms: f64,
+) -> Result<Option<i64>, TimeZoneError> {
+    const MAX_OS_DATE_MS: f64 = 8.64e15;
+    if u_failure(status) {
+        return Err(TimeZoneError::Unavailable);
+    }
+    if found == 0 {
+        return Ok(None);
+    }
+    if !tr_ms.is_finite() || tr_ms.abs() > MAX_OS_DATE_MS {
+        return Err(TimeZoneError::OutOfRange);
+    }
+    Ok(Some((tr_ms as i64).div_euclid(1_000)))
+}
+
 /// Half-open UTC epoch-second interval `[start, end)` during which a zone has a constant offset.
 /// `None` represents `-∞` for `start` and `+∞` for `end`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

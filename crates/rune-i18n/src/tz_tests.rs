@@ -3,7 +3,7 @@ use rune_time::CivilDateTime;
 use super::tzif::{find_android_entry, parse_posix_tz, parse_tzif};
 use super::{
     Disambiguation, IanaTimeZone, LocalMapping, OffsetSpan, SpanCache, TimeZoneError,
-    is_valid_iana_id, map_local_with_probe,
+    decode_icu_transition, is_valid_iana_id, map_local_with_probe, u_failure,
 };
 use crate::{DateSkeleton, LocaleFormats, TimeZone};
 
@@ -350,8 +350,11 @@ fn tzif_parser_posix_footer_and_android_index() {
     assert_eq!(ist.span_at(0).unwrap().offset_secs, 19_800);
 
     // Malformed TZif and POSIX strings fail closed.
-    assert!(parse_tzif(b"nope").is_none());
-    assert!(parse_tzif(&raw[..30]).is_none());
+    assert_eq!(parse_tzif(b"nope").err(), Some(TimeZoneError::InvalidName));
+    assert_eq!(
+        parse_tzif(&raw[..30]).err(),
+        Some(TimeZoneError::InvalidName)
+    );
     assert!(parse_posix_tz("BAD").is_none());
     assert!(parse_posix_tz("EST5EDT,M13.1.0,M11.1.0").is_none());
 
@@ -434,4 +437,91 @@ fn span_cache_merges_and_bounds_and_24h_gap() {
             ..
         }
     ));
+}
+
+#[test]
+fn tzif_rejects_leap_seconds_and_duplicate_transitions() {
+    let write_hdr = |out: &mut Vec<u8>, ver: u8, leapcnt: u32, tcnt: u32, tycnt: u32| {
+        out.extend_from_slice(b"TZif");
+        out.push(ver);
+        out.extend_from_slice(&[0u8; 15]);
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&leapcnt.to_be_bytes());
+        out.extend_from_slice(&tcnt.to_be_bytes());
+        out.extend_from_slice(&tycnt.to_be_bytes());
+        out.extend_from_slice(&1u32.to_be_bytes());
+    };
+
+    // Valid-sized TZif v1 payload with leapcnt = 1 (4-byte occur + 4-byte corr).
+    let mut v1_leap = Vec::new();
+    write_hdr(&mut v1_leap, 0, 1, 0, 1);
+    v1_leap.extend_from_slice(&0i32.to_be_bytes());
+    v1_leap.extend_from_slice(&[0, 0, 0]);
+    v1_leap.extend_from_slice(&78_796_800i32.to_be_bytes());
+    v1_leap.extend_from_slice(&1i32.to_be_bytes());
+    assert_eq!(parse_tzif(&v1_leap).err(), Some(TimeZoneError::Unavailable));
+
+    // Valid-sized TZif v2 payload with h2.leap = 1 (8-byte occur + 4-byte corr).
+    let mut v2_leap = Vec::new();
+    write_hdr(&mut v2_leap, b'2', 0, 0, 1);
+    v2_leap.extend_from_slice(&0i32.to_be_bytes());
+    v2_leap.extend_from_slice(&[0, 0, 0]);
+    write_hdr(&mut v2_leap, b'2', 1, 0, 1);
+    v2_leap.extend_from_slice(&0i32.to_be_bytes());
+    v2_leap.extend_from_slice(&[0, 0, 0]);
+    v2_leap.extend_from_slice(&78_796_800i64.to_be_bytes());
+    v2_leap.extend_from_slice(&1i32.to_be_bytes());
+    v2_leap.extend_from_slice(b"\nUTC0\n");
+    assert_eq!(parse_tzif(&v2_leap).err(), Some(TimeZoneError::Unavailable));
+
+    // Duplicate and decreasing transition timestamps are rejected; strictly ascending succeeds.
+    let dup = build_tzif_v2(0, &[(1_000, 3_600), (1_000, 7_200)], "UTC0");
+    assert_eq!(parse_tzif(&dup).err(), Some(TimeZoneError::InvalidName));
+    let dec = build_tzif_v2(0, &[(2_000, 3_600), (1_000, 7_200)], "UTC0");
+    assert_eq!(parse_tzif(&dec).err(), Some(TimeZoneError::InvalidName));
+    let asc = build_tzif_v2(0, &[(1_000, 3_600), (1_001, 7_200)], "UTC0");
+    assert!(parse_tzif(&asc).is_ok());
+}
+
+#[test]
+fn windows_icu_transition_query_propagates_errors_instead_of_none() {
+    assert!(!u_failure(0));
+    assert!(!u_failure(-128));
+    assert!(u_failure(1));
+
+    // ICU failure (status > 0) must return Err, never Ok(None) (which would cache unbounded spans).
+    assert_eq!(
+        decode_icu_transition(0, 1, 0.0),
+        Err(TimeZoneError::Unavailable)
+    );
+    assert_eq!(
+        decode_icu_transition(1, 1, 1_000.0),
+        Err(TimeZoneError::Unavailable)
+    );
+
+    // Only status <= 0 with found == 0 represents an absent transition.
+    assert_eq!(decode_icu_transition(0, 0, 0.0), Ok(None));
+    assert_eq!(decode_icu_transition(0, -128, 0.0), Ok(None));
+
+    // Valid transitions (including negative ICU warning codes and sub-second negative ms).
+    assert_eq!(
+        decode_icu_transition(1, 0, 1_772_953_200_000.0),
+        Ok(Some(1_772_953_200))
+    );
+    assert_eq!(decode_icu_transition(1, -128, -1.0), Ok(Some(-1)));
+
+    // Non-finite or out-of-range reported transitions must not be coerced to Ok(None).
+    assert_eq!(
+        decode_icu_transition(1, 0, f64::NAN),
+        Err(TimeZoneError::OutOfRange)
+    );
+    assert_eq!(
+        decode_icu_transition(1, 0, f64::INFINITY),
+        Err(TimeZoneError::OutOfRange)
+    );
+    assert_eq!(
+        decode_icu_transition(1, 0, 9.0e15),
+        Err(TimeZoneError::OutOfRange)
+    );
 }
