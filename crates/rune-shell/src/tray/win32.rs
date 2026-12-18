@@ -17,9 +17,10 @@ use super::{
     Handler, MAX_SUBMENU_DEPTH, TrayError, TrayEvent, TrayIcon, TrayItem, TraySpec,
     win32_state::{
         CallbackAction, FinishAction, IconState, MenuAnchor, MenuPhase, OpenAction, UpdateOp,
-        Win32MenuEntry, classify_callback, icon_state_after_add, icon_state_after_update,
-        is_taskbar_created, plan_theme_transition, plan_win32_menu, resolve_anchor_point,
-        retain_window_on_add_failure, system_uses_light_theme_is_dark, template_tint_rgb, update_op,
+        Win32MenuEntry, applied_dark_after_rebuild, applied_dark_after_taskbar_created,
+        classify_callback, icon_state_after_add, icon_state_after_update, is_taskbar_created,
+        plan_theme_transition, plan_win32_menu, resolve_anchor_point, retain_window_on_add_failure,
+        system_uses_light_theme_is_dark, template_tint_rgb, update_op,
     },
 };
 #[cfg(any(test, feature = "test-hooks"))]
@@ -60,6 +61,8 @@ use rune_win32::Win32::{
     #[doc(hidden)] pub menu_phase: Cell<MenuPhase>,
     #[doc(hidden)] pub template_icon: RefCell<Option<TrayIcon>>,
     #[doc(hidden)] pub taskbar_dark: Cell<bool>,
+    #[doc(hidden)]
+    pub applied_dark: Cell<Option<bool>>,
 }
 
 #[doc(hidden)] pub struct MenuPhaseGuard<'a>(#[doc(hidden)] pub &'a Cell<MenuPhase>);
@@ -317,10 +320,15 @@ impl Drop for OwnedPopup {
     destroy_icon: impl FnOnce(HICON),
 ) {
     let pending = context.model.lock().unwrap_or_else(|e| e.into_inner()).pending_icon.take();
+    let dark = context.taskbar_dark.get();
+    let mut new_template = None;
     let replaced = pending.and_then(|icon| {
         let next = make_icon(&icon);
         let old = swap_icon(&context.icon, next);
-        if !next.is_null() { *context.template_icon.borrow_mut() = icon.template.then_some(icon); }
+        if !next.is_null() {
+            new_template = Some(icon.template);
+            *context.template_icon.borrow_mut() = icon.template.then_some(icon);
+        }
         old
     });
     let state = context.icon_state.get();
@@ -329,6 +337,11 @@ impl Drop for OwnedPopup {
         UpdateOp::Modify => NIM_MODIFY,
     };
     let ok = send_notify(message);
+    if let Some(is_template) = new_template {
+        context
+            .applied_dark
+            .set((is_template && ok).then_some(dark));
+    }
     set_icon_state(context, icon_state_after_update(state, ok), true);
     if let Some(old) = replaced {
         destroy_icon(old);
@@ -340,14 +353,19 @@ impl Drop for OwnedPopup {
     send_modify: impl FnOnce() -> bool, destroy_icon: impl FnOnce(HICON),
 ) -> bool {
     let prev = context.taskbar_dark.replace(next_dark);
+    let prev_applied = context.applied_dark.get();
     let template = context.template_icon.borrow().clone();
-    let tr = plan_theme_transition(prev, next_dark, template.is_some());
+    let tr = plan_theme_transition(prev, prev_applied, next_dark, template.is_some());
     if tr.rebuild_icon && let Some(icon) = template.as_ref() {
         let next = make_icon(icon, next_dark);
-        if !next.is_null() {
-            let old = swap_icon(&context.icon, next);
-            if context.icon_state.get() == IconState::Registered { let _ = send_modify(); }
-            if let Some(old) = old { destroy_icon(old); }
+        let created = !next.is_null();
+        let old = swap_icon(&context.icon, next);
+        let delivered =
+            created && context.icon_state.get() == IconState::Registered && send_modify();
+        let updated = applied_dark_after_rebuild(prev_applied, next_dark, created, delivered);
+        context.applied_dark.set(updated);
+        if let Some(old) = old {
+            destroy_icon(old);
         }
     }
     if tr.changed { dispatch_event(&context.on_event, TrayEvent::ThemeChanged(next_dark)); }
@@ -568,6 +586,7 @@ impl Drop for OwnedPopup {
                     EndMenu();
                 }
                 Shell_NotifyIconW(NIM_DELETE, &data(hwnd, 0));
+                context.applied_dark.set(None);
                 set_icon_state(context, IconState::Pending, false);
                 PostQuitMessage(0);
                 0
@@ -579,10 +598,26 @@ impl Drop for OwnedPopup {
             m if is_taskbar_created(m, context.taskbar_created) => {
                 let next_dark = taskbar_dark();
                 let template = context.template_icon.borrow().clone();
-                let tr = plan_theme_transition(context.taskbar_dark.replace(next_dark), next_dark, template.is_some());
-                let old = template.as_ref().filter(|_| tr.rebuild_icon).and_then(|i| swap_icon(&context.icon, create_icon_for_theme(i, next_dark)));
+                let prev = context.taskbar_dark.replace(next_dark);
+                let prev_applied = context.applied_dark.get();
+                let tr = plan_theme_transition(prev, prev_applied, next_dark, template.is_some());
+                let next = template
+                    .as_ref()
+                    .filter(|_| tr.rebuild_icon)
+                    .map_or(ptr::null_mut(), |i| create_icon_for_theme(i, next_dark));
+                let old = swap_icon(&context.icon, next);
                 // SAFETY: `data` names this window's icon; deleting an unregistered one is a no-op.
                 handle_taskbar_created(context, || { Shell_NotifyIconW(NIM_DELETE, &data(hwnd, 0)); }, || notify(hwnd, context, NIM_ADD));
+                let added = context.icon_state.get() == IconState::Registered;
+                let updated = applied_dark_after_taskbar_created(
+                    prev_applied,
+                    next_dark,
+                    template.is_some(),
+                    tr.rebuild_icon,
+                    !next.is_null(),
+                    added,
+                );
+                context.applied_dark.set(updated);
                 // SAFETY: `old` was replaced out of `context.icon` and `NIM_ADD` used the new one.
                 if let Some(old) = old { DestroyIcon(old); }
                 if tr.changed { dispatch_event(&context.on_event, TrayEvent::ThemeChanged(next_dark)); }
@@ -640,6 +675,9 @@ impl Drop for OwnedPopup {
 #[doc(hidden)] pub fn create(context: &mut Context) -> Result<HWND, TrayError> {
     let hwnd = create_window(context)?;
     let added = notify(hwnd, context, NIM_ADD);
+    if added && context.template_icon.borrow().is_some() && !context.icon.get().is_null() {
+        context.applied_dark.set(Some(context.taskbar_dark.get()));
+    }
     set_icon_state(context, icon_state_after_add(added), false);
     if !added && !retain_window_on_add_failure(context.taskbar_created) {
         let err = last_error("Shell_NotifyIconW");
@@ -675,7 +713,9 @@ impl Native {
                 let mut context = Box::new(Context {
                     model: shared, on_event, icon: Cell::new(icon), taskbar_created,
                     icon_state: Cell::new(IconState::Pending), menu_phase: Cell::new(MenuPhase::Idle),
-                    template_icon: RefCell::new(template_icon), taskbar_dark: Cell::new(dark),
+                    template_icon: RefCell::new(template_icon),
+                    taskbar_dark: Cell::new(dark),
+                    applied_dark: Cell::new(None),
                 });
                 match create(&mut context) {
                     Ok(hwnd) => {

@@ -25,6 +25,7 @@ fn test_context(
         menu_phase: Cell::new(MenuPhase::Idle),
         template_icon: RefCell::new(None),
         taskbar_dark: Cell::new(true),
+        applied_dark: Cell::new(None),
     }
 }
 
@@ -121,6 +122,7 @@ fn nin_keyselect_opens_menu_when_menu_on_primary_click_enabled() {
         menu_phase: Cell::new(MenuPhase::Idle),
         template_icon: RefCell::new(None),
         taskbar_dark: Cell::new(true),
+        applied_dark: Cell::new(None),
     });
 
     let hwnd = create_window(&mut context).expect("create window");
@@ -361,6 +363,7 @@ fn menu_opened_refreshes_items_before_foreground_admission_and_skips_empty_or_de
         menu_phase: Cell::new(MenuPhase::Idle),
         template_icon: RefCell::new(None),
         taskbar_dark: Cell::new(true),
+        applied_dark: Cell::new(None),
     };
 
     // Starts empty, populated lazily during MenuOpened.
@@ -652,6 +655,7 @@ fn refresh_theme_rebuilds_template_icon_and_emits_theme_changed() {
     *context.template_icon.borrow_mut() =
         Some(TrayIcon::rgba(1, 1, vec![0, 0, 0, 255]).template(true));
     context.taskbar_dark.set(true);
+    context.applied_dark.set(Some(true));
 
     // Unchanged theme does nothing.
     let mut modifies = 0usize;
@@ -693,9 +697,13 @@ fn refresh_theme_rebuilds_template_icon_and_emits_theme_changed() {
     assert_eq!(modifies, 1);
     assert_eq!(destroyed, vec![h1, h2]);
 
+    // While Pending, applied_dark remains None until delivered to Explorer.
+    assert_eq!(context.applied_dark.get(), None);
+
     // Null replacement during a theme change keeps the current icon and skips NIM_MODIFY,
-    // while still updating taskbar_dark and emitting ThemeChanged.
+    // leaving applied_dark stale while updating taskbar_dark and emitting ThemeChanged once.
     context.icon_state.set(IconState::Registered);
+    context.applied_dark.set(Some(true));
     assert!(refresh_theme(
         &context,
         false,
@@ -708,16 +716,51 @@ fn refresh_theme_rebuilds_template_icon_and_emits_theme_changed() {
     ));
     assert_eq!(context.icon.get(), h3);
     assert!(!context.taskbar_dark.get());
+    assert_eq!(context.applied_dark.get(), Some(true));
     assert_eq!(modifies, 1);
 
-    // Failed handle_update preserves the retained template_icon; non-template update clears it.
+    // Same-theme retry after null creation rebuilds without emitting ThemeChanged; if NIM_MODIFY
+    // fails, applied_dark clears to None so the next same-theme refresh retries again.
+    let h3b = 0x3535usize as HICON;
+    let h3c = 0x3636usize as HICON;
+    assert!(!refresh_theme(
+        &context,
+        false,
+        |_, _| h3b,
+        || {
+            modifies += 1;
+            false
+        },
+        |old| destroyed.push(old),
+    ));
+    assert_eq!(context.icon.get(), h3b);
+    assert_eq!(context.applied_dark.get(), None);
+    assert_eq!(modifies, 2);
+
+    assert!(!refresh_theme(
+        &context,
+        false,
+        |_, _| h3c,
+        || {
+            modifies += 1;
+            true
+        },
+        |old| destroyed.push(old),
+    ));
+    assert_eq!(context.icon.get(), h3c);
+    assert_eq!(context.applied_dark.get(), Some(false));
+    assert_eq!(modifies, 3);
+
+    // Failed handle_update preserves template_icon and applied_dark; non-template clears both.
     context.model.lock().unwrap().pending_icon = Some(TrayIcon::rgba(1, 1, vec![1, 2, 3, 255]));
     handle_update(&context, |_| ptr::null_mut(), |_| true, |old| destroyed.push(old));
     assert!(context.template_icon.borrow().is_some());
+    assert_eq!(context.applied_dark.get(), Some(false));
 
     context.model.lock().unwrap().pending_icon = Some(TrayIcon::rgba(1, 1, vec![255, 0, 0, 255]));
     handle_update(&context, |_| h4, |_| true, |old| destroyed.push(old));
     assert!(context.template_icon.borrow().is_none());
+    assert_eq!(context.applied_dark.get(), None);
     assert!(refresh_theme(
         &context,
         true,
@@ -729,15 +772,23 @@ fn refresh_theme_rebuilds_template_icon_and_emits_theme_changed() {
         |old| destroyed.push(old),
     ));
     assert_eq!(context.icon.get(), h4);
-    assert_eq!(modifies, 1);
+    assert_eq!(modifies, 3);
 
-    // Switching back to a template icon via handle_update retains it again.
+    // Template handle_update sets applied_dark only when Shell_NotifyIconW succeeds.
     let h5 = 0x5050usize as HICON;
+    let h6 = 0x6060usize as HICON;
     context.model.lock().unwrap().pending_icon =
         Some(TrayIcon::rgba(1, 1, vec![0, 0, 0, 255]).template(true));
-    handle_update(&context, |_| h5, |_| true, |old| destroyed.push(old));
+    handle_update(&context, |_| h5, |_| false, |old| destroyed.push(old));
     assert!(context.template_icon.borrow().is_some());
-    assert_eq!(destroyed, vec![h1, h2, h3, h4]);
+    assert_eq!(context.applied_dark.get(), None);
+
+    context.model.lock().unwrap().pending_icon =
+        Some(TrayIcon::rgba(1, 1, vec![0, 0, 0, 255]).template(true));
+    handle_update(&context, |_| h6, |_| true, |old| destroyed.push(old));
+    assert!(context.template_icon.borrow().is_some());
+    assert_eq!(context.applied_dark.get(), Some(true));
+    assert_eq!(destroyed, vec![h1, h2, h3, h3b, h3c, h4, h5]);
 
     assert_eq!(
         *events.lock().unwrap(),
