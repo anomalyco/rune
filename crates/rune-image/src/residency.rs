@@ -5,9 +5,11 @@
 //! `pin_atlas_for_submit`, `unpin_atlas_after_submit`, `gpu_stats`, `on_source_dropped`) run in
 //! O(visible + evicted + dropped) time rather than scanning the full tracked library.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+use rune_core::FxHashMap;
 
 use crate::pixels::FrameInner;
 
@@ -131,35 +133,35 @@ enum DeferredAction {
 struct BudgetCoordinator {
     budget: Option<GpuBudget>,
     clock: u64,
-    heads: HashMap<HeadKey, HeadRecord>,
+    heads: FxHashMap<HeadKey, HeadRecord>,
     /// Resident heads ordered by `(last_touch, source_id, scope)` for O(log N) LRU eviction.
     resident_lru: BTreeMap<(u64, u64, u64), HeadKey>,
     /// Volatile heads ordered by `(last_touch, source_id, scope)` for O(log N) LRU eviction.
     volatile_lru: BTreeMap<(u64, u64, u64), HeadKey>,
     /// O(1) index from `source_id` -> tracked scopes (typically 1 scope).
-    scopes_by_source: HashMap<u64, Vec<u64>>,
+    scopes_by_source: FxHashMap<u64, Vec<u64>>,
     /// Running byte totals kept exact on every head mutation.
     resident_head_bytes: u64,
     volatile_head_bytes: u64,
     /// Running resident head bytes per scope for O(1) `resident_bytes_for_atlas`.
-    resident_bytes_by_scope: HashMap<u64, u64>,
+    resident_bytes_by_scope: FxHashMap<u64, u64>,
     /// Per-atlas active head lists so frame-end and submit pinning are strictly O(visible).
-    atlas_drawn: HashMap<u64, Vec<HeadKey>>,
-    atlas_shown: HashMap<u64, Vec<HeadKey>>,
-    atlas_pinned: HashMap<u64, Vec<HeadKey>>,
+    atlas_drawn: FxHashMap<u64, Vec<HeadKey>>,
+    atlas_shown: FxHashMap<u64, Vec<HeadKey>>,
+    atlas_pinned: FxHashMap<u64, Vec<HeadKey>>,
     /// Heads whose source handle dropped while still drawn/pinned; reaped in O(dead).
     dead_heads: Vec<HeadKey>,
     /// Bounded monotonic event log of head evictions and source drops so atlases stay O(changed).
     events: VecDeque<(u64, ResidencyEvent)>,
     next_event_seq: u64,
     /// Device-shared fixed-size tail pages keyed by `(device_key, tail_page_id)` -> logical bytes.
-    device_tail_pages: HashMap<(u64, u64), u64>,
+    device_tail_pages: FxHashMap<(u64, u64), u64>,
     device_tail_bytes: u64,
     /// Per-atlas fallback tail pages (CPU-only / `wasm32`) keyed by `(atlas_id, page_id)` -> bytes.
-    atlas_tail_pages: HashMap<(u64, u64), u64>,
+    atlas_tail_pages: FxHashMap<(u64, u64), u64>,
     atlas_tail_bytes: u64,
     /// Unmanaged `Pixels` / non-cache pages keyed by `(atlas_id, page_id)` -> logical GPU bytes.
-    unmanaged_pages: HashMap<(u64, u64), u64>,
+    unmanaged_pages: FxHashMap<(u64, u64), u64>,
     unmanaged_bytes: u64,
     #[cfg(any(test, feature = "test-hooks"))]
     mock_purgeable: bool,

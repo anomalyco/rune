@@ -1,8 +1,9 @@
 //! CPU/GPU page-backed RGBA atlas (`ImageAtlas`) placing `Pixels` slots across frames.
 
-use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+
+use rune_core::{FxHashMap, FxHashSet};
 
 use crate::animated::clock::AnimClock;
 use crate::pixels::{FrameData, Pixels};
@@ -115,7 +116,7 @@ pub struct ImageAtlas {
     pub(crate) slots: Slots,
     /// When each animated image drawn here started playing, on the effective animation clock: its
     /// first draw, kept while the atlas holds it.
-    starts: HashMap<u64, AnimTrack>,
+    starts: FxHashMap<u64, AnimTrack>,
     /// Window-level pause clock gate for animated images drawn through this atlas.
     anim_clock: AnimClock,
     /// Monotonic frame counter advanced by `end_frame`, used for LRU eviction.
@@ -158,18 +159,18 @@ pub struct ImageAtlas {
     /// Pages marked `shown = true` in the last completed frame.
     pub(super) shown_pages: Vec<usize>,
     /// O(1) index from `source_id` -> mip levels of standalone/block head slots in this atlas.
-    pub(super) head_slots_by_source: HashMap<u64, Vec<usize>>,
+    pub(super) head_slots_by_source: FxHashMap<u64, Vec<usize>>,
     /// O(1) index from `source_id` -> mip levels of tail slots in this atlas.
-    pub(super) tail_slots_by_source: HashMap<u64, Vec<usize>>,
+    pub(super) tail_slots_by_source: FxHashMap<u64, Vec<usize>>,
     /// O(1) map from `(device_key, tail_page_id)` -> atlas page index for device-shared tail pages.
-    pub(super) shared_tail_pages: HashMap<(u64, u64), usize>,
+    pub(super) shared_tail_pages: FxHashMap<(u64, u64), usize>,
     /// Per-atlas cursor into `residency`'s monotonic eviction/drop event ring.
     pub(super) residency_event_cursor: u64,
     /// Disjoint index of live unmanaged (`Pixels` / non-head / non-tail) slots so budgeted
     /// `end_frame` never scans budgeted slots even when unmanaged shelf images coexist (#6505).
-    pub(super) unmanaged_slots: HashSet<crate::slots::SlotKey>,
+    pub(super) unmanaged_slots: FxHashSet<crate::slots::SlotKey>,
     /// Disjoint index of active unmanaged page indices.
-    pub(super) unmanaged_pages: HashSet<usize>,
+    pub(super) unmanaged_pages: FxHashSet<usize>,
     /// Whether fallback per-atlas tail pages or unmanaged pages changed since last `sync_budget_pages`.
     pub(super) budget_pages_dirty: bool,
     /// True after non-budgeted mutations skip budget-only indices; triggers one rebuild on reactivation.

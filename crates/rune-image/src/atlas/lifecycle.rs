@@ -1,8 +1,9 @@
 //! [`ImageAtlas`] frame lifecycle: end-of-frame and at-rest eviction, the periodic soft trim,
 //! animation-start bookkeeping and the slot/byte/page bounds.
 
-use std::collections::HashSet;
 use std::sync::Arc;
+
+use rune_core::FxHashSet;
 
 use super::{
     IMAGE_PAGE_START_ROWS, ImageAtlas, ImagePage, RelocatedSlot, UNSHOWN_GRACE_FRAMES,
@@ -589,7 +590,7 @@ impl ImageAtlas {
         });
         if !self.starts.is_empty() {
             let starts = &self.starts;
-            let held: HashSet<u64> = self.slots.iter()
+            let held: FxHashSet<u64> = self.slots.iter()
                 .map(|(&(id, _), _)| id)
                 .filter(|id| starts.contains_key(id))
                 .collect();
@@ -644,9 +645,9 @@ impl ImageAtlas {
     pub(super) fn retain_starts(&mut self) {
         if self.starts.is_empty() { return; }
         let starts = &self.starts;
-        let held: HashSet<u64> = self.slots.iter().map(|(&(id, _), _)| id).filter(|id| starts.contains_key(id)).collect();
+        let held: FxHashSet<u64> = self.slots.iter().map(|(&(id, _), _)| id).filter(|id| starts.contains_key(id)).collect();
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        let live_streams: HashSet<u64> = self.starts.iter()
+        let live_streams: FxHashSet<u64> = self.starts.iter()
             .filter(|(id, _)| held.contains(id))
             .filter_map(|(_, t)| t.stream.as_ref().map(|(sid, _)| *sid))
             .collect();
