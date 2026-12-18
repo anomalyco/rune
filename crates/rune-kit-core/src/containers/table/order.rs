@@ -1,9 +1,10 @@
 //! Column order in [`TableState`], and dragging a header to move its column.
 
-use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasherDefault;
 
 use rune::{Drag, Phase};
 
+use super::state::{FxHashMap, FxHashSet};
 use super::{TableColumn, TableState};
 use crate::grip::Grip;
 
@@ -384,7 +385,7 @@ fn visible_index_in<T>(
     declared: &[T],
     id_of: impl Fn(&T) -> &str,
     order: &[String],
-    hidden: &HashSet<String>,
+    hidden: &FxHashSet<String>,
     target_id: &str,
 ) -> Option<usize> {
     if hidden.contains(target_id) {
@@ -404,7 +405,8 @@ fn visible_index_in<T>(
         return None;
     }
     let target_pos = declared.iter().position(|col| id_of(col) == target_id)?;
-    let mut first_pos: HashMap<&str, usize> = HashMap::with_capacity(declared.len());
+    let mut first_pos: FxHashMap<&str, usize> =
+        FxHashMap::with_capacity_and_hasher(declared.len(), BuildHasherDefault::default());
     for (idx, col) in declared.iter().enumerate() {
         first_pos.entry(id_of(col)).or_insert(idx);
     }

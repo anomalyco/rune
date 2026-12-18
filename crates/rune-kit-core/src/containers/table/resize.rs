@@ -1,7 +1,6 @@
 //! Header-divider column resize drag math, active drag queries, and commit reporting for
 //! [`TableState`].
 
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use rune::{Direction, Drag, El, Key, KeyEvent, Phase, Tx};
@@ -9,6 +8,7 @@ use rune_headless::split_drag::{DragDirection, SplitKeyConfig, SplitKeyOutcome, 
 use rune_headless::table::{self as htable, ColumnResizeDrag};
 
 use super::fit::ResizeEndFn;
+use super::state::FxHashMap;
 use super::view::GetMutFn;
 use super::{TableColumn, TableState};
 
@@ -109,7 +109,7 @@ pub(super) fn clamp_pair_resize(
     )
 }
 
-fn set_width_in_place(widths: &mut HashMap<String, f32>, id: &str, w: f32) {
+fn set_width_in_place(widths: &mut FxHashMap<String, f32>, id: &str, w: f32) {
     if let Some(slot) = widths.get_mut(id) {
         *slot = w;
     } else {
@@ -117,7 +117,7 @@ fn set_width_in_place(widths: &mut HashMap<String, f32>, id: &str, w: f32) {
     }
 }
 
-fn restore_width_in_place(widths: &mut HashMap<String, f32>, id: &str, restore: Option<f32>) {
+fn restore_width_in_place(widths: &mut FxHashMap<String, f32>, id: &str, restore: Option<f32>) {
     match restore {
         Some(w) => set_width_in_place(widths, id, w),
         None => {
@@ -127,7 +127,7 @@ fn restore_width_in_place(widths: &mut HashMap<String, f32>, id: &str, restore: 
 }
 
 fn apply_resize_step(
-    widths: &mut HashMap<String, f32>,
+    widths: &mut FxHashMap<String, f32>,
     drag: &ResizeDrag,
     left: &TableColumn,
     right: Option<&TableColumn>,
@@ -184,7 +184,7 @@ fn session_matches(
 }
 
 fn apply_resize_delta(
-    widths: &mut HashMap<String, f32>,
+    widths: &mut FxHashMap<String, f32>,
     left: &TableColumn,
     left_from: f32,
     left_restore: Option<f32>,
@@ -598,7 +598,7 @@ impl TableState {
         changed
     }
 
-    fn commit_session(widths: &HashMap<String, f32>, session: &mut KeyResizeSession) -> ResizeEnd {
+    fn commit_session(widths: &FxHashMap<String, f32>, session: &mut KeyResizeSession) -> ResizeEnd {
         if !session.dirty {
             return ResizeEnd::default();
         }
