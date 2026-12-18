@@ -364,7 +364,7 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
                         || inst.params[3] != 1.0
                         || (unpack_u64_f32(inst.radii), unpack_u64_f32(inst.uv)) != key
                         || inst.clip.map(f32::to_bits) != l.clip.map(f32::to_bits)
-                        || inst.fade.map(f32::to_bits) != l.fade.map(f32::to_bits)
+                        || inst.fade != l.fade
                         || policy::sanitize_layer_opacity(inst.fill[3]).to_bits()
                             != l.opacity.to_bits()
                         || inst.layer_blend() != l.blend
