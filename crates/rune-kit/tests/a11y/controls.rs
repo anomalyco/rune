@@ -322,7 +322,7 @@ fn status_and_progress_read_their_text_and_fraction() {
     let beta = node(&tree, "beta");
     assert_eq!(said(beta), ("status", "Beta"));
     assert!(has(beta, "live-polite"), "a status badge announces a change");
-    assert!(with_role(&tree, "splitter").is_empty(), "a divider is decoration");
+    assert_eq!(with_role(&tree, "splitter").len(), 1, "an explicit Divider exposes a static separator");
     assert_eq!(said(node(&tree, "keys")), ("group", "Ctrl K"));
     assert_eq!(said(node(&tree, "spinner")), ("progress-indicator", "Loading"));
     assert!(node(&tree, "spinner")["children"].is_null(), "the spinner's squares are decoration");

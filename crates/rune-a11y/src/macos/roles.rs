@@ -224,6 +224,7 @@ pub(crate) fn ns_sub_role(node: &NodeRef<'_>) -> Option<*const AnyObject> {
             Role::SearchInput => Some(NSAccessibilitySearchFieldSubrole),
             Role::SectionFooter => Some(ns_string!("AXSectionFooter")),
             Role::SectionHeader => Some(ns_string!("AXSectionHeader")),
+            Role::Splitter if !node.is_focusable(&filter) => Some(ns_string!("AXContentSeparator")),
             Role::Status => Some(ns_string!("AXApplicationStatus")),
             Role::Switch => Some(NSAccessibilitySwitchSubrole),
             Role::Tab => Some(NSAccessibilityTabButtonSubrole),

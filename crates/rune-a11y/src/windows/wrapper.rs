@@ -32,7 +32,9 @@ impl NodeWrapper<'_> {
             Role::Unknown | Role::TextRun => UIA_CustomControlTypeId,
             Role::Cell | Role::GridCell | Role::Row => UIA_DataItemControlTypeId,
             Role::RowHeader | Role::ColumnHeader => UIA_HeaderItemControlTypeId,
-            Role::Label | Role::Alert | Role::Code | Role::Heading => UIA_TextControlTypeId,
+            Role::Label | Role::Alert | Role::Code | Role::Heading | Role::ListMarker => {
+                UIA_TextControlTypeId
+            }
             Role::Image | Role::Canvas | Role::SvgRoot => UIA_ImageControlTypeId,
             Role::Link => UIA_HyperlinkControlTypeId,
             Role::ListItem | Role::ListBoxOption | Role::MenuListOption | Role::Term => {
@@ -71,7 +73,13 @@ impl NodeWrapper<'_> {
             Role::ScrollBar => UIA_ScrollBarControlTypeId,
             Role::Slider => UIA_SliderControlTypeId,
             Role::SpinButton => UIA_SpinnerControlTypeId,
-            Role::Splitter => UIA_SeparatorControlTypeId,
+            Role::Splitter => {
+                if self.is_focusable() {
+                    UIA_ThumbControlTypeId
+                } else {
+                    UIA_SeparatorControlTypeId
+                }
+            }
             Role::Status => UIA_StatusBarControlTypeId,
             Role::Tab => UIA_TabItemControlTypeId,
             Role::TabList => UIA_TabControlTypeId,
@@ -113,7 +121,7 @@ impl NodeWrapper<'_> {
             Role::GenericContainer => Some("generic"),
             Role::Grid => Some("grid"),
             Role::GridCell => Some("gridcell"),
-            Role::Group | Role::Details | Role::ListMarker => Some("group"),
+            Role::Group | Role::Details => Some("group"),
             Role::Heading => Some("heading"),
             Role::Image | Role::Canvas => Some("img"),
             Role::Link => Some("link"),
