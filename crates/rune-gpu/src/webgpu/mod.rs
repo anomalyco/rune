@@ -23,6 +23,7 @@ pub mod surface;
 #[path = "tests.rs"]
 mod tests;
 
+use core::cell::{Cell, RefCell};
 use core::num::NonZeroU64;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -62,6 +63,108 @@ pub fn next_encoder_identity() -> NonZeroU64 {
             return nz;
         }
     }
+}
+
+const MAX_RETAINED_SCRATCH_POOLED: usize = 8;
+const MAX_RETAINED_SCRATCH_CAP: usize = 256;
+
+/// Per-buffer encoder stamp and use-count hooks shared by `command.rs` and native unit tests.
+trait RetainableBuffer: Clone {
+    fn last_retained_encoder(&self) -> u64;
+    fn set_last_retained_encoder(&self, encoder_id: u64);
+    fn acquire_use(&self);
+    fn release_use(&self);
+}
+
+#[inline]
+fn retain_stamped<B: RetainableBuffer>(
+    encoder_id: NonZeroU64,
+    list: &RefCell<Option<Vec<B>>>,
+    buffer: &B,
+) {
+    let id = encoder_id.get();
+    if buffer.last_retained_encoder() == id {
+        return;
+    }
+    let mut guard = list.borrow_mut();
+    let Some(entries) = guard.as_mut() else {
+        return;
+    };
+    buffer.set_last_retained_encoder(id);
+    buffer.acquire_use();
+    entries.push(buffer.clone());
+}
+
+#[inline]
+fn retain_slice_stamped<B: RetainableBuffer>(
+    encoder_id: NonZeroU64,
+    list: &RefCell<Option<Vec<B>>>,
+    buffers: &[B],
+) {
+    let id = encoder_id.get();
+    let Some(first_miss) = buffers.iter().position(|b| b.last_retained_encoder() != id) else {
+        return;
+    };
+    let mut guard = list.borrow_mut();
+    let Some(entries) = guard.as_mut() else {
+        return;
+    };
+    for buffer in &buffers[first_miss..] {
+        if buffer.last_retained_encoder() != id {
+            buffer.set_last_retained_encoder(id);
+            buffer.acquire_use();
+            entries.push(buffer.clone());
+        }
+    }
+}
+
+#[inline]
+fn release_unsubmitted_retained<B: RetainableBuffer>(encoder_id: NonZeroU64, buffers: &mut Vec<B>) {
+    let id = encoder_id.get();
+    for buf in buffers.drain(..) {
+        if buf.last_retained_encoder() == id {
+            buf.set_last_retained_encoder(0);
+        }
+        buf.release_use();
+    }
+}
+
+#[inline]
+fn pop_retained_scratch<T>(pool: &RefCell<Vec<Vec<T>>>) -> Vec<T> {
+    pool.try_borrow_mut().ok().and_then(|mut p| p.pop()).unwrap_or_default()
+}
+
+#[inline]
+fn recycle_retained_scratch<T>(pool: &RefCell<Vec<Vec<T>>>, closed: &Cell<bool>, mut buffers: Vec<T>) {
+    let cap = buffers.capacity();
+    if closed.get() || cap == 0 || cap > MAX_RETAINED_SCRATCH_CAP {
+        return;
+    }
+    buffers.clear();
+    if let Ok(mut guard) = pool.try_borrow_mut() && guard.len() < MAX_RETAINED_SCRATCH_POOLED {
+        guard.push(buffers);
+    }
+}
+
+#[inline]
+fn merge_retained_scratch<T>(pool: &RefCell<Vec<Vec<T>>>, closed: &Cell<bool>, dst: &mut Vec<T>, mut src: Vec<T>) {
+    if src.is_empty() {
+        recycle_retained_scratch(pool, closed, src);
+    } else if dst.is_empty() {
+        recycle_retained_scratch(pool, closed, core::mem::replace(dst, src));
+    } else {
+        dst.extend(src.drain(..));
+        recycle_retained_scratch(pool, closed, src);
+    }
+}
+
+fn clear_retained_scratch<T>(pool: &RefCell<Vec<Vec<T>>>, closed: &Cell<bool>) {
+    closed.set(true);
+    let drained = match pool.try_borrow_mut() {
+        Ok(mut p) => core::mem::take(&mut *p),
+        Err(_) => Vec::new(),
+    };
+    drop(drained);
 }
 
 /// Computes the 4-byte-aligned size required for `create_buffer_init` `mappedAtCreation` buffers.

@@ -473,6 +473,7 @@ impl WebGpuDevice {
 
     pub fn destroy(&self) {
         self.inner.lost.set(true);
+        self.inner.queue.clear_retained_scratch_pool();
         self.inner.raw.destroy();
     }
 
