@@ -412,6 +412,32 @@ impl NSScreen {
         Some(unsafe { msg_send![obj, maximumFramesPerSecond] })
     }
 
+    /// Returns `minimumRefreshInterval` in seconds (`NSTimeInterval`, macOS 12+; `None` if
+    /// unavailable).
+    #[inline]
+    pub fn minimum_refresh_interval(&self) -> Option<f64> {
+        let obj = self.as_objc_ptr();
+        // SAFETY: `self` is a valid `NSScreen`.
+        if !unsafe { responds_to(obj, sel!(minimumRefreshInterval)) } {
+            return None;
+        }
+        // SAFETY: Verified above that `obj` responds to `minimumRefreshInterval`.
+        Some(unsafe { msg_send![obj, minimumRefreshInterval] })
+    }
+
+    /// Returns `maximumRefreshInterval` in seconds (`NSTimeInterval`, macOS 12+; `None` if
+    /// unavailable).
+    #[inline]
+    pub fn maximum_refresh_interval(&self) -> Option<f64> {
+        let obj = self.as_objc_ptr();
+        // SAFETY: `self` is a valid `NSScreen`.
+        if !unsafe { responds_to(obj, sel!(maximumRefreshInterval)) } {
+            return None;
+        }
+        // SAFETY: Verified above that `obj` responds to `maximumRefreshInterval`.
+        Some(unsafe { msg_send![obj, maximumRefreshInterval] })
+    }
+
     /// Returns `safeAreaInsets` in logical points (macOS 12+; `None` if unavailable).
     #[cfg(feature = "foundation")]
     #[inline]
