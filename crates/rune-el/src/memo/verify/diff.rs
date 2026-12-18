@@ -347,6 +347,7 @@ fn same_visual_rare_semantic(a: &crate::el::VisualRare, b: &crate::el::VisualRar
         paint_order,
         screen_units,
         screen_box,
+        no_occlude,
     } = b;
     ({
         #[cfg(feature = "media")]
@@ -499,6 +500,7 @@ fn same_visual_rare_semantic(a: &crate::el::VisualRare, b: &crate::el::VisualRar
         && a.paint_order == *paint_order
         && a.screen_units == *screen_units
         && a.screen_box == *screen_box
+        && a.no_occlude == *no_occlude
 }
 
 fn is_secure_el(a: &El, b: &El) -> bool {

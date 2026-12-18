@@ -493,6 +493,9 @@ impl RuntimeCore {
     /// its rounded rectangle.
     fn node_occluder(&self, i: usize, vp: [f32; 4]) -> Option<(Occluder, Option<[f32; 4]>)> {
         let n = self.tree.nodes.get(i)?;
+        if !n.vis.occludes() {
+            return None;
+        }
         let p = self.scene.presented(n.id)?;
         let h = *self.paint.inh_scratch.get(i)?;
         let o = (h.opacity * self.tree.effective_layer_opacity(i) * n.vis.paint_alpha).clamp(0.0, 1.0);
@@ -675,12 +678,24 @@ impl RuntimeCore {
             }
         }
 
-        if n.vis.pixels.is_some() {
+        if let Some(pixels) = n.vis.pixels.as_ref() {
             let tint_a = n.vis.pixels_tint.map_or(1.0, |t| t.a.clamp(0.0, 1.0));
             if tint_a * o > SURFACE_ALPHA_EPS {
                 has_non_uniform = true;
+                let px_opaque = pixels.is_opaque();
+                let px_min = if px_opaque { tint_a } else { 0.0 };
+                min_a = alpha_over(px_min, min_a);
                 max_a = alpha_over(tint_a, max_a);
-                min_a = max_a;
+                let covers_box = px_opaque
+                    && matches!(
+                        n.vis.pixels_fit,
+                        None | Some(rune_image::SurfaceFit::Fill | rune_image::SurfaceFit::Stretch)
+                    )
+                    && !n.vis.surface_place.unscaled
+                    && n.vis.pixels_wrap.is_none();
+                if covers_box && min_a * o >= OPAQUE_ALPHA {
+                    guaranteed_opaque = true;
+                }
             }
         }
         if n.vis.has_surface()

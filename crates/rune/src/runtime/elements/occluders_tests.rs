@@ -700,3 +700,163 @@ fn rounded_rect_contains_corner_math() {
     let semi = Occluder::from_parts([0.0; 4], [0.0; 4], 0.99, None);
     assert!(opaque.is_opaque() && !semi.is_opaque());
 }
+
+#[test]
+fn pixels_occluder_reflects_frame_opacity_and_el_occludes_opt_out() {
+    use std::sync::Arc;
+
+    use crate::runtime::same_visual;
+    use crate::{ImageCache, Pixels, SurfaceFit};
+
+    let plain = el();
+    let explicit_on = el().occludes(true);
+    assert!(plain.vis.occludes() && explicit_on.vis.occludes());
+    assert!(
+        explicit_on.vis.cold.get().is_none(),
+        "default occludes(true) must not allocate VisualCold",
+    );
+    let off = el().occludes(false);
+    let restored = el().occludes(false).occludes(true);
+    assert!(!off.vis.occludes() && restored.vis.occludes());
+    assert!(!same_visual(&plain.vis, &off.vis));
+    assert!(same_visual(&plain.vis, &explicit_on.vis));
+    assert!(same_visual(&plain.vis, &restored.vis));
+
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let opaque_img = cache.rgba(4, 4, vec![255u8; 4 * 4 * 4]);
+    opaque_img.wait().expect("opaque test image");
+    assert!(opaque_img.pixels().is_opaque());
+
+    let mut hole_rgba = vec![255u8; 4 * 4 * 4];
+    hole_rgba[3] = 0;
+    let alpha_img = cache.rgba(4, 4, hole_rgba);
+    alpha_img.wait().expect("transparent-pixel test image");
+    assert!(!alpha_img.pixels().is_opaque());
+
+    let raw_px = Pixels::from_rgba(4, 4, vec![255u8; 4 * 4 * 4]);
+    assert!(!raw_px.is_opaque());
+
+    struct ImgState {
+        opaque: Pixels,
+        alpha: Pixels,
+        raw: Pixels,
+    }
+
+    let mut rt = Runtime::new(
+        ImgState {
+            opaque: opaque_img.pixels().clone(),
+            alpha: alpha_img.pixels().clone(),
+            raw: raw_px,
+        },
+        |s, _| {
+            el().w_full()
+                .h_full()
+                .child(el().key("page").absolute(0.0, 0.0).size(700.0, 200.0))
+                // 0: decoded opaque pixels (is_opaque == true, culls inner child)
+                .child(
+                    el().absolute(10.0, 10.0)
+                        .size(80.0, 80.0)
+                        .pixels(&s.opaque)
+                        .child(
+                            el().absolute(10.0, 10.0)
+                                .size(20.0, 20.0)
+                                .fill(rgb(1.0, 1.0, 1.0)),
+                        ),
+                )
+                // 1: decoded non-opaque pixels (is_opaque == false, keeps inner child 2)
+                .child(
+                    el().absolute(110.0, 10.0)
+                        .size(80.0, 80.0)
+                        .pixels(&s.alpha)
+                        .child(
+                            el().absolute(10.0, 10.0)
+                                .size(20.0, 20.0)
+                                .fill(rgb(1.0, 1.0, 0.0)),
+                        ),
+                )
+                // 3: non-opaque pixels backed by an opaque fill (stays opaque)
+                .child(
+                    el().absolute(210.0, 10.0)
+                        .size(80.0, 80.0)
+                        .fill(rgb(0.2, 0.2, 0.2))
+                        .pixels(&s.alpha),
+                )
+                // 4: opaque pixels tinted at 0.5 alpha (becomes non-opaque)
+                .child(
+                    el().absolute(310.0, 10.0)
+                        .size(80.0, 80.0)
+                        .pixels(&s.opaque)
+                        .pixels_tint(rgba(1.0, 1.0, 1.0, 0.5)),
+                )
+                // 5: unscanned raw RGBA (FrameData::opaque() == false)
+                .child(el().absolute(410.0, 10.0).size(80.0, 80.0).pixels(&s.raw))
+                // 6: opaque pixels with SurfaceFit::Fit (is_opaque, keeps inner child 7)
+                .child(
+                    el().absolute(510.0, 10.0)
+                        .size(80.0, 80.0)
+                        .pixels_fit(&s.opaque, SurfaceFit::Fit)
+                        .child(
+                            el().absolute(10.0, 10.0)
+                                .size(20.0, 20.0)
+                                .fill(rgb(0.0, 1.0, 0.0)),
+                        ),
+                )
+                // opted-out opaque bezel (omitted; inner child 8 remains reported)
+                .child(
+                    el().absolute(610.0, 10.0)
+                        .size(80.0, 80.0)
+                        .pixels(&s.opaque)
+                        .occludes(false)
+                        .child(
+                            el().absolute(10.0, 10.0)
+                                .size(20.0, 20.0)
+                                .fill(rgb(0.0, 0.5, 1.0)),
+                        ),
+                )
+        },
+        (700.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let occs = rt.drawn_above("page");
+    assert_eq!(occs.len(), 9, "got {occs:?}");
+    assert!(
+        occs[0].is_opaque() && occs[0].color.is_none(),
+        "opaque decoded pixels"
+    );
+    assert!(
+        !occs[1].is_opaque() && occs[1].color.is_none() && approx(occs[1].alpha, 0.5),
+        "non-opaque decoded pixels",
+    );
+    assert_eq!(
+        occs[2].color,
+        Some(rgb(1.0, 1.0, 0.0)),
+        "child inside non-opaque pixels kept"
+    );
+    assert!(
+        occs[3].is_opaque() && occs[3].color.is_none(),
+        "opaque fill behind alpha pixels"
+    );
+    assert!(
+        !occs[4].is_opaque() && occs[4].color.is_none() && approx(occs[4].alpha, 0.5),
+        "tinted opaque pixels",
+    );
+    assert!(
+        !occs[5].is_opaque() && occs[5].color.is_none() && approx(occs[5].alpha, 0.5),
+        "raw unscanned RGBA pixels",
+    );
+    assert!(
+        occs[6].is_opaque() && occs[6].color.is_none(),
+        "opaque pixels with Fit"
+    );
+    assert_eq!(
+        occs[7].color,
+        Some(rgb(0.0, 1.0, 0.0)),
+        "child inside Fit pixels not culled"
+    );
+    assert_eq!(
+        occs[8].color,
+        Some(rgb(0.0, 0.5, 1.0)),
+        "child inside occludes(false) kept"
+    );
+}

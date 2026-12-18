@@ -709,6 +709,14 @@ impl Pixels {
         self.inner.frame.lock().unwrap_or_else(|e| e.into_inner()).data.gamut()
     }
 
+    /// Whether the current frame is known to be fully opaque (`alpha == 255` for every pixel),
+    /// delegating directly to `FrameData::opaque`. Returns `false` for empty handles, images with
+    /// transparency, and unscanned raw/shared RGBA streaming frames.
+    #[doc(hidden)]
+    pub fn is_opaque(&self) -> bool {
+        self.inner.frame.lock().unwrap_or_else(|e| e.into_inner()).data.opaque()
+    }
+
     #[doc(hidden)]
     pub fn signature(&self) -> (u64, u64) {
         let frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());

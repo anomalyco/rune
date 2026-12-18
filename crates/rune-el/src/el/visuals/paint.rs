@@ -635,4 +635,19 @@ impl El {
         }
         self
     }
+
+    /// Whether this element's own painted surface is reported as an `Occluder` by
+    /// `Runtime::drawn_above`, `NativeViewDraw::occluders`, and in-app drag previews (default
+    /// `true`). Pass `false` on decorative overlays with transparent interiors (such as a
+    /// transparent-center image frame over an `Above` native view) so they neither cut holes into
+    /// hosted views nor cull opaque surfaces behind them; descendants still occlude unless they
+    /// also opt out.
+    pub fn occludes(mut self, on: bool) -> Self {
+        if !on {
+            self.vis.cold_mut().no_occlude = true;
+        } else if let Some(r) = self.vis.cold.rare_get_mut_if_some() {
+            r.no_occlude = false;
+        }
+        self
+    }
 }
