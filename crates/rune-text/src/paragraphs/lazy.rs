@@ -288,6 +288,9 @@ impl TextSystem {
         let l = self.layout_input(&TextInput { content: &sample, ..base_in }, scale, None, Alignment::Start, Keep::Owned);
         let raw_table = self.engine_scratch.shaper.take_last_ascii_table()
             .filter(|(_, px_scale)| px_scale.is_finite() && *px_scale > 0.0);
+        let sample_features: Option<Box<[rune_font::Feature]>> = raw_table
+            .as_ref()
+            .map(|_| self.engine_scratch.shaper.last_features().into());
         let empty = self.layout_input(&base_in, scale, None, Alignment::Start, Keep::Owned);
         let measured = (|| {
             let line = l.lines().next().filter(|_| l.lines().count() == 1)?;
@@ -309,11 +312,15 @@ impl TextSystem {
             let kern = raw_table.as_ref()
                 .filter(|(table, _)| table.has_any_kerning())
                 .map(|(table, px_scale)| AsciiKern { table: std::sync::Arc::clone(table), px_scale: *px_scale });
+            let face = (!is_platform_face && run.font_size().is_finite() && run.font_size() > 0.0).then(|| {
+                let f = run.font();
+                Box::new(ascii::AsciiFallbackFace::new(f.blob.clone(), f.index, run.font_size(), sample_features.unwrap_or_default()))
+            });
             let mut plan = raw_table
                 .filter(|_| l.shaped.span_preserve_ws(0))
                 .and_then(|(table, px_scale)| {
                     let sm = l.shaped.span_metrics.first()?;
-                    AsciiShapePlan::new(table, px_scale, sm.letter_spacing, sm.word_spacing)
+                    AsciiShapePlan::new(table, px_scale, sm.letter_spacing, sm.word_spacing, face)
                 });
             let (mut advance, mut plan_ok, mut seen, sb) = ([f32::NAN; 95], plan.is_some(), 0usize, sample.as_bytes());
             for cluster in run.clusters() {

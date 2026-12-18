@@ -152,6 +152,11 @@ impl Shaper {
     }
 
     #[inline]
+    pub(crate) fn last_features(&self) -> &[FontFeature] {
+        &self.features_scratch
+    }
+
+    #[inline]
     pub(crate) fn clear_last_certified_ascii_table(&mut self) {
         self.last_certified_ascii_table = None;
     }

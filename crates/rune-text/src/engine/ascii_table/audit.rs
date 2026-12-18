@@ -26,6 +26,9 @@ pub(super) struct AuditState {
     pub max_back: u8,
     pub max_look: u8,
     pub max_input_tail: u8,
+    pub gsub_active: Vec<u16>,
+    pub gsub_nested: Vec<u16>,
+    pub gpos_active: Vec<u16>,
 }
 
 impl AuditState {
@@ -34,6 +37,7 @@ impl AuditState {
             eligible: 0, ctx_unsafe: 0, edge_unsafe: 0, fallback_next_mask: [0; ASCII_COUNT],
             context_rules: Vec::new(), pair_deltas: None, any_skip_non_marks: false,
             nested_unsafe: false, max_back: 0, max_look: 0, max_input_tail: 0,
+            gsub_active: Vec::new(), gsub_nested: Vec::new(), gpos_active: Vec::new(),
         }
     }
 }
@@ -455,8 +459,10 @@ pub(super) fn audit_gsub(
             let sf = sub_l.lookup_flag();
             if sf.contains(LookupFlag::IGNORE_BASE_GLYPHS) || sf.contains(LookupFlag::IGNORE_LIGATURES) { st.any_skip_non_marks = true; continue; }
             match sub_l.subtables().ok()? {
-                SubstitutionSubtables::EmptyExtension | SubstitutionSubtables::Single(_) => {}
+                SubstitutionSubtables::EmptyExtension => {}
+                SubstitutionSubtables::Single(_) => st.gsub_nested.push(rec.lookup_list_index()),
                 SubstitutionSubtables::Ligature(subs) => {
+                    st.gsub_nested.push(rec.lookup_list_index());
                     let seq_idx = usize::from(rec.sequence_index());
                     for sub in subs.iter() {
                         for lset in sub.ok()?.ligature_sets().iter() {
@@ -470,7 +476,7 @@ pub(super) fn audit_gsub(
         Some(())
     };
 
-    for idx in active {
+    for &idx in &active {
         let lookup = lookups.get(usize::from(idx)).ok()?;
         let skips = lookup.lookup_flag().contains(LookupFlag::IGNORE_BASE_GLYPHS) || lookup.lookup_flag().contains(LookupFlag::IGNORE_LIGATURES);
         if skips { st.any_skip_non_marks = true; }
@@ -557,6 +563,7 @@ pub(super) fn audit_gsub(
             }
         }
     }
+    st.gsub_active = active;
     Some(())
 }
 
@@ -628,7 +635,7 @@ pub(super) fn audit_gpos(
         Some(())
     };
 
-    for idx in active {
+    for &idx in &active {
         let lookup = lookups.get(usize::from(idx)).ok()?;
         let skips = lookup.lookup_flag().contains(LookupFlag::IGNORE_BASE_GLYPHS) || lookup.lookup_flag().contains(LookupFlag::IGNORE_LIGATURES);
         if skips { st.any_skip_non_marks = true; }
@@ -654,6 +661,7 @@ pub(super) fn audit_gpos(
             PositionSubtables::ChainContextual(subs) => { for sub in subs.iter() { audit_chained(&sub.ok()?, &sets, skips, &mut audit_nested, st)?; } }
         }
     }
+    st.gpos_active = active;
     Some((dflt.has_optional_kern, has_any_kern))
 }
 

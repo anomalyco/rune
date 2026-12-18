@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 mod audit;
+mod bounds;
 mod context;
 pub mod segment;
 #[cfg(test)]
@@ -22,6 +23,7 @@ use rune_font::{
     ShapePlan, Shaper, Tag, UnicodeBuffer, tags,
 };
 
+pub(crate) use bounds::UNBOUNDED_ADVANCE;
 pub(crate) use context::ContextRuleSet;
 pub use segment::SegmentPlan;
 
@@ -108,6 +110,7 @@ pub struct AsciiShapeTable {
     kern_second_mask: u128,
     glyph_id: [u16; ASCII_COUNT],
     base_x_advance: [i32; ASCII_COUNT],
+    max_x_advance: Option<[i32; ASCII_COUNT]>,
     kern_offsets: [u16; ASCII_COUNT + 1],
     kern_right: Box<[u8]>,
     kern_delta: Box<[i32]>,
@@ -186,6 +189,14 @@ impl AsciiShapeTable {
     #[inline]
     pub fn base_x_advance(&self, byte: u8) -> i32 {
         self.base_x_advance[usize::from(byte - ASCII_START)]
+    }
+
+    /// Sound per-byte upper bound in font units on the advance contributed by each printable ASCII
+    /// byte under active `GSUB`/`GPOS` shaping ([`UNBOUNDED_ADVANCE`] marks an unbounded byte), or
+    /// `None` when the face cannot be bounded statically.
+    #[inline]
+    pub(crate) fn max_x_advance(&self) -> Option<&[i32; ASCII_COUNT]> {
+        self.max_x_advance.as_ref()
     }
 
     #[inline]
@@ -305,6 +316,7 @@ impl AsciiShapeTable {
             kern_second_mask,
             glyph_id: self.glyph_id,
             base_x_advance,
+            max_x_advance: None,
             kern_offsets,
             kern_right: kern_right.into_boxed_slice(),
             kern_delta: kern_delta.into_boxed_slice(),
@@ -363,6 +375,7 @@ fn build_inner(
     let charmap = font.cmap().ok();
     let mut glyph_id = [0_u16; ASCII_COUNT];
     let mut base_x_advance = [0_i32; ASCII_COUNT];
+    let mut cmap_gids = [GlyphId::NOTDEF; ASCII_COUNT];
     let mut slot_gid = [GlyphId::NOTDEF; TOTAL_SLOTS];
     let mut reachable: Vec<Vec<GlyphId>> = vec![Vec::new(); TOTAL_SLOTS];
     let mut st = audit::AuditState::new();
@@ -373,6 +386,9 @@ fn build_inner(
             .as_ref()
             .and_then(|c| c.map(char::from(byte)))
             .unwrap_or(GlyphId::NOTDEF);
+        if slot < ASCII_COUNT {
+            cmap_gids[slot] = cmap_gid;
+        }
         slot_gid[slot] = cmap_gid;
         reachable[slot].push(cmap_gid);
 
@@ -419,9 +435,10 @@ fn build_inner(
     let coords = harf_shaper.coords();
     let has_nonzero_coords = coords.iter().any(|c| c.to_raw() != 0);
 
-    if let Some(gsub) = Gsub::from_font(&font).ok()? {
+    let gsub = Gsub::from_font(&font).ok()?;
+    if let Some(gsub_ref) = gsub.as_ref() {
         audit::audit_gsub(
-            &gsub,
+            gsub_ref,
             &active_tags,
             language.is_some(),
             &is_mark,
@@ -433,9 +450,10 @@ fn build_inner(
         return None;
     }
 
-    let (has_opt_gpos_kern, has_any_gpos_kern) = if let Some(gpos) = Gpos::from_font(&font).ok()? {
+    let gpos = Gpos::from_font(&font).ok()?;
+    let (has_opt_gpos_kern, has_any_gpos_kern) = if let Some(gpos_ref) = gpos.as_ref() {
         audit::audit_gpos(
-            &gpos,
+            gpos_ref,
             &active_tags,
             language.is_some(),
             has_nonzero_coords,
@@ -512,6 +530,23 @@ fn build_inner(
         if pad <= MAX_SEGMENT_PAD { (guard, pad) } else { (0_u8, 0_u8) }
     };
 
+    let max_x_advance = bounds::compute_max_x_advance(
+        &bounds::BoundsInput {
+            font: &font,
+            gsub: gsub.as_ref(),
+            gpos: gpos.as_ref(),
+            cmap_gids: &cmap_gids,
+            slot_gids: &slot_gid[..ASCII_COUNT],
+            base_x_advance: &base_x_advance,
+            eligible: st.eligible,
+            has_nonzero_coords,
+            has_language: language.is_some(),
+            has_legacy_kern_active: has_legacy_kern && active_tags.contains(&tags::KERN),
+            state: &st,
+        },
+        &is_mark,
+    );
+
     Some(Box::new(AsciiShapeTable {
         id: next_table_id(),
         eligible_mask: st.eligible,
@@ -527,6 +562,7 @@ fn build_inner(
         kern_second_mask,
         glyph_id,
         base_x_advance,
+        max_x_advance,
         kern_offsets,
         kern_right: kern_right.into_boxed_slice(),
         kern_delta: kern_delta.into_boxed_slice(),
