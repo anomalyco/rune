@@ -130,10 +130,14 @@ impl FixedWrapCache {
         if words.is_empty()
             || words.len() > FIXED_WRAP_ROW_MAX_BYTES
             || words.as_bytes().contains(&b'\n')
-            || !words.bytes().any(|b| b.is_ascii_alphabetic())
+            || words.as_bytes().contains(&b'\r')
         {
             return None;
         }
+        if !words.is_ascii() {
+            return FixedWrapRow::invalid(old_start, words.len(), crlf);
+        }
+        if !words.bytes().any(|b| b.is_ascii_alphabetic()) { return None; }
         let metrics = probe.fw.measure_line(probe.ascii, words, false)?;
         FixedWrapRow::new(old_start, words.len(), metrics, true, crlf)
     }
