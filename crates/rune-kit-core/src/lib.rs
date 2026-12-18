@@ -103,6 +103,7 @@ pub use containers::list_row::ListRow;
 pub use containers::rolling_text::{Cascade, RollingText};
 pub use containers::table::Cell;
 pub use containers::table::ColumnFit;
+pub use containers::table::ColumnResizeMode;
 pub use containers::table::SortDir;
 pub use containers::table::Table;
 pub use containers::table::TableColumn;

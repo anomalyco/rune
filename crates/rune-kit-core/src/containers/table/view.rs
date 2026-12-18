@@ -7,12 +7,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rune::{Anim, Color, Drag, El, GrowthSpec, KeyEvent, PointerEvent, PointerPress, ScrollSpec, Tx, col};
 
-use super::fit::{FitDoubleClick, FitTarget, FitWithFn, ResizeEndFn};
+use super::fit::{FitDoubleClick, FitMeasureFn, FitTarget, FitWithFn, ResizeEndFn};
 use super::render::{HeaderCellFn, RowHeightFn, build_row_el, header_row, resolve_row_height};
 use super::state::KeyOutcome;
 use super::tree::{self, NestingFn, RowTreeBind, ToggleFn, TreeKeyCtx, TreeVisuals};
 use super::window::{self, BandParams, ColumnPlan};
-use super::{Cell, SortDir, TableColumn, TableRole, TableState, TableStyle, ViewportScrollBar, Width};
+use super::{Cell, ColumnResizeMode, SortDir, TableColumn, TableRole, TableState, TableStyle, ViewportScrollBar, Width};
 use crate::Kit;
 
 pub(super) type CellFn<S> = Rc<dyn Fn(&S, usize, &str) -> Cell>;
@@ -79,6 +79,7 @@ pub(super) struct TableHandlers<S> {
     pub(super) len: LenFn<S>,
     pub(super) row_id: RowIdFn<S>,
     pub(super) cell: Option<CellFn<S>>,
+    pub(super) fit_measure: Option<FitMeasureFn<S>>,
     pub(super) header_cell: Option<HeaderCellFn<S>>,
     row: Option<RowFn<S>>,
     pub(super) row_heights: Option<RowHeightFn<S>>,
@@ -466,6 +467,7 @@ pub(super) struct TableCore {
     stick_bottom: bool,
     cursor_outline: bool,
     scroll_wide: bool,
+    resize_mode: ColumnResizeMode,
     scroll_bar: ViewportScrollBar,
     pub(super) scroll_fade: Option<rune::ScrollFade>,
     selectable_cells: bool,
@@ -543,12 +545,12 @@ impl TableCore {
         let tree = has_nesting.then(|| {
             tree::resolve_tree_visuals(k, &layout.columns, self.tree_column.as_deref(), self.tree_indent)
         });
-        header_row(k, state, &layout, &plan, &style, bind, tree.as_ref(), None, overscan, custom_header)
+        header_row(k, state, &layout, &plan, &style, self.resize_mode, bind, tree.as_ref(), None, overscan, custom_header)
     }
 
     fn build(self, state: &TableState, count: usize, k: &Kit, bind: &dyn TableBind, has_nesting: bool, custom_header: &mut dyn FnMut(&str) -> Option<El>) -> El {
         let TableCore {
-            columns, header_els: _, zebra, stick_bottom, cursor_outline, scroll_wide, scroll_bar,
+            columns, header_els: _, zebra, stick_bottom, cursor_outline, scroll_wide, resize_mode, scroll_bar,
             scroll_fade, selectable_cells, virtual_columns, frozen_columns, frozen_trailing_columns,
             virtual_overscan, auto_row_height, tree_column, tree_indent, style, name, role, key,
             fallback_state: _,
@@ -604,7 +606,7 @@ impl TableCore {
             Rc::from(p)
         });
         let overscan = virtual_overscan.map_or(super::fit::DEFAULT_OVERSCAN, |(o, _)| o);
-        let header = header_row(k, state, &layout, &plan, &style, bind, tree.as_ref(), rows_path.as_ref(), overscan, custom_header);
+        let header = header_row(k, state, &layout, &plan, &style, resize_mode, bind, tree.as_ref(), rows_path.as_ref(), overscan, custom_header);
         let Layout { columns, sizes, .. } = layout;
         let rows_base = col().key("rows").w_full().growth(GrowthSpec::default()).selection_group(selectable_cells);
         let built_gen = state.next_built_gen();

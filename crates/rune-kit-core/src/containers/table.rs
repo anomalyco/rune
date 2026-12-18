@@ -64,6 +64,7 @@ mod selection_tests;
 mod static_tests;
 
 pub use fit::ColumnFit;
+pub use resize::ColumnResizeMode;
 pub use rune_headless::table::{SortDir, TableRole};
 pub use state::TableState;
 pub use tree::TableRowNesting;
@@ -368,8 +369,9 @@ impl Cell {
     }
     /// Explicit inner width in points used by [`Table::measure_column_fit`] and
     /// [`Table::fit_on_double_click`] (excluding horizontal cell padding and tree disclosure
-    /// chrome). Useful for [`Cell::el`] cells whose element width cannot be inferred from text.
-    /// Non-finite values are ignored; negative values clamp to `0.0`.
+    /// chrome). Overrides automatic text and [`Cell::el`] intrinsic-width measurement (unless
+    /// [`Table::fit_measure`] returns a finite width for that row and column). Non-finite values
+    /// are ignored; negative values clamp to `0.0`.
     pub fn fit_width(mut self, w: f32) -> Self {
         if w.is_finite() {
             self.fit_width = Some(w.max(0.0));

@@ -7,11 +7,11 @@ use std::cell::Cell as StdCell;
 use std::rc::Rc;
 
 use rune::runtime::ElementInfo;
-use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, col, el};
+use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, col, el, row};
 
 use super::fit::{direct_sample_row_range, resolve_anchor_index, sample_row_range};
 use super::{Cell, ColumnFit, SortDir, Table, TableColumn, TableRowNesting, TableState, TableStyle};
-use crate::Kit;
+use crate::{Badge, Kit};
 
 fn find_all<S: 'static>(rt: &Runtime<S>, pred: impl Fn(&ElementInfo) -> bool) -> Vec<ElementInfo> {
     rt.elements().into_iter().filter(pred).collect()
@@ -756,4 +756,210 @@ fn asymmetric_large_overscan_fits_row_zero_and_scrolled_anchor_200_within_bounde
         assert_eq!(row_el.len(), 1, "anchor={target_anchor}: wide row mounted in viewport");
         assert!(!row_el[0].text_cut, "anchor={target_anchor}: wide row must not truncate after fit");
     }
+}
+
+#[test]
+fn element_cells_measure_intrinsic_width_and_fit_measure_override() {
+    const SHORT_BADGE: &str = "OK";
+    const WIDE_BADGE: &str = "Awaiting verification";
+
+    struct ElFitApp {
+        table: TableState,
+        cell_calls: Rc<StdCell<usize>>,
+        measure_calls: Rc<StdCell<usize>>,
+        fits: Vec<(String, ColumnFit)>,
+    }
+
+    let build_table = || {
+        Table::new(
+            |s: &ElFitApp| &s.table,
+            |s: &mut ElFitApp| &mut s.table,
+            |_: &ElFitApp| 3,
+            |_: &ElFitApp, i| Cow::Owned(format!("e-{i}")),
+        )
+        .scroll_wide(true)
+        .column(TableColumn::new("status", "S").label("Status").width(60.0).min(48.0).max(500.0))
+        .column(TableColumn::new("row_el", "R").width(60.0).min(48.0).max(500.0))
+        .column(TableColumn::new("composed", "C").width(60.0).min(48.0).max(500.0))
+        .column(TableColumn::new("clamped_w", "M").width(60.0).min(48.0).max(500.0))
+        .column(TableColumn::new("blank", "B").width(60.0).min(48.0).max(500.0))
+        .column(TableColumn::new("explicit", "E").width(60.0).min(48.0).max(500.0))
+        .column(TableColumn::new("custom", "X").width(60.0).min(48.0).max(500.0))
+        .column(TableColumn::new("clamped", "N").width(60.0).min(48.0).max(500.0))
+        .fit_measure(|s: &ElFitApp, i, col| {
+            s.measure_calls.set(s.measure_calls.get() + 1);
+            match col {
+                "custom" if i == 0 => Some(142.0),
+                "custom" if i == 1 => Some(f32::NAN),
+                "clamped" => Some(-10.0),
+                _ => None,
+            }
+        })
+        .cell(|s: &ElFitApp, i, col_id| {
+            s.cell_calls.set(s.cell_calls.get() + 1);
+            let k = Kit::neutral(true);
+            match col_id {
+                "status" => Cell::el(
+                    Badge::new(if i == 1 { WIDE_BADGE } else { SHORT_BADGE }).build(&k),
+                ),
+                // 12 pad + (12 + 4 gap + (30 + 4 mx)) = 62; pinned & hidden children excluded.
+                "row_el" => Cell::el(
+                    row()
+                        .w_full()
+                        .px(6.0)
+                        .gap(4.0)
+                        .child(el().w(12.0))
+                        .child(el().w(200.0).pin(Some(0.0), None, None, None))
+                        .child(el().w(200.0).hidden(true))
+                        .child(el().w(30.0).mx(2.0)),
+                ),
+                // 8 pad + max(90, 40) = 98.
+                "composed" => Cell::el(col().px(4.0).child(el().w(90.0)).child(el().w(40.0))),
+                // max_w clamps explicit width to 75.
+                "clamped_w" => Cell::el(el().w(200.0).max_w(75.0)),
+                "blank" => Cell::el(el()),
+                "explicit" => Cell::el(el().w(200.0)).fit_width(64.0),
+                "custom" => Cell::el(el().w(match i {
+                    0 => 300.0,
+                    1 => 88.0,
+                    _ => 50.0,
+                })),
+                _ => Cell::el(el().w(250.0)),
+            }
+        })
+        .fit_on_double_click(true)
+        .on_column_fit_with(|s: &mut ElFitApp, col, fit, _| {
+            s.fits.push((col.to_owned(), fit));
+        })
+    };
+
+    let k = Kit::neutral(true);
+    let pad = 2.0 * TableStyle::from_kit(&k).cell_pad;
+    let app = ElFitApp {
+        table: TableState::new(),
+        cell_calls: Rc::new(StdCell::new(0)),
+        measure_calls: Rc::new(StdCell::new(0)),
+        fits: Vec::new(),
+    };
+    let table = build_table();
+
+    let want_badge = pad + Badge::new(WIDE_BADGE).measure_width(&k).ceil();
+    let status_fit = table.measure_column_fit(&app, &k, "status").expect("status fit");
+    assert_close(status_fit.content, want_badge, "status badge intrinsic width");
+    assert_close(status_fit.suggested, want_badge, "status badge suggested width");
+
+    let row_fit = table.measure_column_fit(&app, &k, "row_el").expect("row_el fit");
+    assert_eq!(row_fit.content, pad + 62.0);
+
+    let composed_fit = table.measure_column_fit(&app, &k, "composed").expect("composed fit");
+    assert_eq!(composed_fit.content, pad + 98.0);
+
+    let clamped_w_fit = table.measure_column_fit(&app, &k, "clamped_w").expect("clamped_w fit");
+    assert_eq!(clamped_w_fit.content, pad + 75.0);
+
+    let blank_fit = table.measure_column_fit(&app, &k, "blank").expect("blank fit");
+    assert_eq!(blank_fit.content, 0.0);
+
+    let explicit_fit = table.measure_column_fit(&app, &k, "explicit").expect("explicit fit");
+    assert_eq!(explicit_fit.content, pad + 64.0);
+
+    // fit_measure returning Some(142.0) skips calling `cell` for row 0; NaN falls back to cell.
+    app.cell_calls.set(0);
+    let custom_fit = table.measure_column_fit(&app, &k, "custom").expect("custom fit");
+    assert_eq!(app.cell_calls.get(), 2, "row 0 skipped cell() via fit_measure");
+    assert_eq!(custom_fit.content, pad + 142.0);
+
+    app.cell_calls.set(0);
+    let clamped_fit = table.measure_column_fit(&app, &k, "clamped").expect("clamped fit");
+    assert_eq!(app.cell_calls.get(), 0, "clamped negative values still skip cell()");
+    assert_eq!(clamped_fit.content, pad);
+
+    // Missing TableState under new_opt skips fit_measure.
+    let missing_calls = Rc::new(StdCell::new(0usize));
+    let mc = missing_calls.clone();
+    let opt_table = Table::new_opt(
+        |_: &ElFitApp| None,
+        |_: &mut ElFitApp| None,
+        |_: &ElFitApp| 3,
+        |_: &ElFitApp, i| Cow::Owned(format!("e-{i}")),
+    )
+    .column(TableColumn::new("custom", "X").width(60.0))
+    .fit_measure(move |_, _, _| {
+        mc.set(mc.get() + 1);
+        100.0f32
+    });
+    assert_eq!(opt_table.measure_column_fit(&app, &k, "custom").unwrap().sampled_rows, 0);
+    assert_eq!(missing_calls.get(), 0);
+
+    // Double-click fit in headless Runtime widens the badge column without truncation.
+    fn view(s: &ElFitApp, _: &mut Cx<ElFitApp>) -> El {
+        let k = Kit::neutral(true);
+        col().size(900.0, 200.0).child(
+            Table::new(
+                |s: &ElFitApp| &s.table,
+                |s: &mut ElFitApp| &mut s.table,
+                |_: &ElFitApp| 3,
+                |_: &ElFitApp, i| Cow::Owned(format!("e-{i}")),
+            )
+            .scroll_wide(true)
+            .column(
+                TableColumn::new("status", "S").label("Status").width(60.0).min(48.0).max(500.0),
+            )
+            .cell(|_: &ElFitApp, i, _| {
+                let k = Kit::neutral(true);
+                Cell::el(Badge::new(if i == 1 { WIDE_BADGE } else { SHORT_BADGE }).build(&k))
+            })
+            .fit_on_double_click(true)
+            .on_column_fit_with(|s: &mut ElFitApp, col, fit, _| {
+                s.fits.push((col.to_owned(), fit));
+            })
+            .build(s, &k)
+            .h(200.0),
+        )
+    }
+    let mut rt = Runtime::new(app, view, (900.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    double_click_handle(&mut rt, "Resize Status");
+    assert_eq!(rt.state.fits.len(), 1);
+    assert_close(rt.state.fits[0].1.suggested, want_badge, "double-click badge fit");
+    assert_eq!(rt.state.table.column_width("status"), Some(rt.state.fits[0].1.suggested));
+    let badge_text = find_all(&rt, |e| e.text.as_deref() == Some(WIDE_BADGE));
+    assert_eq!(badge_text.len(), 1);
+    assert!(!badge_text[0].text_cut, "wide badge must not truncate after fit");
+}
+
+#[test]
+fn intrinsic_width_preserves_signed_negative_margins_in_row_and_column() {
+    let measure = |e: &El| rune::el::layout::intrinsic_width_with(e, &mut |_, _, _| 0.0);
+
+    // Overlapping avatar row: 8 pad + (24 + (24 - 8) + (24 - 8)) = 64.
+    let avatars = row().px(4.0).child(el().w(24.0)).child(el().w(24.0).ml(-8.0)).child(el().w(24.0).ml(-8.0));
+    assert_eq!(measure(&avatars), 64.0);
+
+    // Child whose negative margin exceeds its own width offsets the row sum rather than clamping to 0.
+    let offset_row = row().child(el().w(10.0).ml(-20.0)).child(el().w(30.0));
+    assert_eq!(measure(&offset_row), 20.0);
+
+    // Mixed negative left and positive right margin sum signed: 20 + (-4 + 10) = 26.
+    let mixed = row().child(el().w(20.0).ml(-4.0).mr(10.0));
+    assert_eq!(measure(&mixed), 26.0);
+
+    // Row with net-negative child width clamps final inner width to 0, preserving container chrome.
+    let neg_padded = row().px(6.0).child(el().w(10.0).ml(-20.0));
+    assert_eq!(measure(&neg_padded), 12.0);
+    let neg_bare = row().child(el().w(10.0).ml(-20.0));
+    assert_eq!(measure(&neg_bare), 0.0);
+
+    // Column / block takes max of signed child outer widths, floored at 0.
+    let neg_col = col().px(4.0).child(el().w(50.0).ml(-10.0)).child(el().w(30.0));
+    assert_eq!(measure(&neg_col), 48.0);
+    let all_neg_col = col().child(el().w(10.0).mx(-20.0));
+    assert_eq!(measure(&all_neg_col), 0.0);
+    let recovered_col = col().child(el().w(10.0).mx(-20.0)).child(el().w(25.0));
+    assert_eq!(measure(&recovered_col), 25.0);
+
+    // Non-finite margin sides are ignored (treated as 0).
+    let nan_margin = row().child(el().w(16.0).ml(f32::NAN).mr(f32::NEG_INFINITY));
+    assert_eq!(measure(&nan_margin), 16.0);
 }
