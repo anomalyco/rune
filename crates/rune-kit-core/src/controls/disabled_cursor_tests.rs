@@ -1,6 +1,8 @@
 use rune::{Cursor, Cx, El, Env, Runtime, TextEdit, col, row};
 
-use crate::{Button, Checkbox, IconButton, Kit, Link, Menu, MenuItem, RadioGroup, RadioItem, Select, Slider, Switch, TextInput};
+use crate::{Button, Checkbox, IconButton, Kit, Link, RadioGroup, RadioItem, Select, Slider, Switch, TextInput};
+#[cfg(feature = "menu")]
+use crate::{Menu, MenuItem};
 
 fn cursor_at<S: 'static>(rt: &mut Runtime<S>, key: &str) -> Cursor {
     let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
@@ -17,6 +19,7 @@ fn disabled_kit_controls_show_not_allowed_without_becoming_pressable() {
         control_presses: u32,
         edit: TextEdit,
         slider: f32,
+        #[cfg(feature = "menu")]
         menu_open: bool,
     }
 
@@ -32,6 +35,7 @@ fn disabled_kit_controls_show_not_allowed_without_becoming_pressable() {
             .disabled(true)
             .build(&k, &mut layer)
             .key("select");
+        #[cfg(feature = "menu")]
         let menu_el = Menu::new("ctx")
             .trigger(Button::new("Menu").build(&k).key("menu-trigger"))
             .open(s.menu_open)
@@ -126,8 +130,9 @@ fn disabled_kit_controls_show_not_allowed_without_becoming_pressable() {
                             .key("opt-out-cb")
                             .no_disabled_cursor(),
                     ),
-            )
-            .child(menu_el);
+            );
+        #[cfg(feature = "menu")]
+        let body = body.child(menu_el);
 
         col().w_full().h_full().child(body).children(layer)
     }
@@ -140,6 +145,7 @@ fn disabled_kit_controls_show_not_allowed_without_becoming_pressable() {
             control_presses: 0,
             edit: TextEdit::new("hello"),
             slider: 0.5,
+            #[cfg(feature = "menu")]
             menu_open: false,
         },
         view,
@@ -189,8 +195,11 @@ fn disabled_kit_controls_show_not_allowed_without_becoming_pressable() {
     assert_eq!(rt.state.control_presses, 0);
 
     // Open menu: disabled MenuItem shows NotAllowed, enabled MenuItem shows press_cursor (Pointer).
-    rt.update(|s, _| s.menu_open = true);
-    rt.frame(0.0);
-    assert_eq!(cursor_at(&mut rt, "menu-dis"), Cursor::NotAllowed, "disabled MenuItem");
-    assert_eq!(cursor_at(&mut rt, "menu-en"), Cursor::Pointer, "enabled MenuItem");
+    #[cfg(feature = "menu")]
+    {
+        rt.update(|s, _| s.menu_open = true);
+        rt.frame(0.0);
+        assert_eq!(cursor_at(&mut rt, "menu-dis"), Cursor::NotAllowed, "disabled MenuItem");
+        assert_eq!(cursor_at(&mut rt, "menu-en"), Cursor::Pointer, "enabled MenuItem");
+    }
 }

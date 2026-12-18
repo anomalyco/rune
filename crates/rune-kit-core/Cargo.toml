@@ -59,11 +59,15 @@ default = ["syntax"]
 ansi-log = []
 chart = []
 code-editor = []
+extra-widgets = []
 media-viewer = ["timeline", "zoom-pan"]
+menu = []
 node-graph = ["zoom-pan", "rune-headless/node-graph"]
 number-pad = []
+shell-layout = []
 sortable = []
-swipe-row = []
+swipe-row = ["menu"]
+table = []
 timeline = ["zoom-pan"]
 wheel-picker = []
 zoom-pan = []
@@ -72,11 +76,15 @@ studio = [
     "ansi-log",
     "chart",
     "code-editor",
+    "extra-widgets",
     "media-viewer",
+    "menu",
     "node-graph",
     "number-pad",
+    "shell-layout",
     "sortable",
     "swipe-row",
+    "table",
     "timeline",
     "wheel-picker",
     "zoom-pan",

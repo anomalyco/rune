@@ -1,13 +1,18 @@
 use rune::runtime::ElementInfo;
 use rune::{Cx, El, Env, Runtime, TextEdit, TextStyle, col, row};
 
-use crate::shell::{RowStatus, TOOLBAR_HEIGHT, TabItem, TabOrientation, toolbar_height};
+use crate::shell::{TabItem, TabOrientation};
+#[cfg(feature = "shell-layout")]
+use crate::shell::{RowStatus, TOOLBAR_HEIGHT, toolbar_height};
+#[cfg(feature = "menu")]
+use crate::{Menu, MenuItem};
+#[cfg(feature = "shell-layout")]
+use crate::{BySize, IconButtonMetrics, SidebarRow, Toolbar};
 use crate::{
-    Badge, Button, ButtonMetrics, BySize, Checkbox, Collapsible, ControlSize, Dialog,
-    DialogMetrics, Field, FieldMetrics, IconButton, IconButtonMetrics, Keybind, Kit, KitCx,
-    KitEnv, KitTheme, ListRow, Loader, Menu, MenuItem, Metrics, ProgressCircle, RadioGroup,
-    RadioItem, SegmentedControl, Select, SidebarRow, Spinner, Switch, TEXT_SCALES,
-    TabStrip, TableStyle, TextInput, Toolbar, TooltipAppearance, TooltipStyle, TreeStyle, root,
+    Badge, Button, ButtonMetrics, Checkbox, Collapsible, ControlSize, Dialog, DialogMetrics, Field,
+    FieldMetrics, IconButton, Keybind, Kit, KitCx, KitEnv, KitTheme, ListRow, Loader, Metrics,
+    ProgressCircle, RadioGroup, RadioItem, SegmentedControl, Select, Spinner, Switch, TEXT_SCALES,
+    TabStrip, TableStyle, TextInput, TooltipAppearance, TooltipStyle, TreeStyle, root,
 };
 
 fn all_type_numbers(k: &Kit) -> Vec<f32> {
@@ -301,6 +306,7 @@ struct Gallery {
     kit: Kit,
     edit: TextEdit,
     open_select: bool,
+    #[cfg_attr(not(feature = "menu"), allow(dead_code))]
     open_menu: bool,
     open_dialog: bool,
 }
@@ -319,6 +325,7 @@ fn gallery_view(s: &Gallery, _: &mut Cx<Gallery>) -> El {
         .label("Choice")
         .open(s.open_select)
         .build(k, &mut layer);
+    #[cfg(feature = "menu")]
     let menu = Menu::new("menu")
         .trigger(Button::new("Open").build(k))
         .item(MenuItem::new("Rename").key("menu-item"))
@@ -332,10 +339,10 @@ fn gallery_view(s: &Gallery, _: &mut Cx<Gallery>) -> El {
             .on_close(|_: &mut Gallery| {})
             .build(k, &mut layer);
     }
-    let body = col()
-        .w(900.0)
-        .items_start()
-        .child(Toolbar::new().title("Title").trailing(Button::new("Share").build(k).key("tool-btn")).build(k))
+    let body = col().w(900.0).items_start();
+    #[cfg(feature = "shell-layout")]
+    let body = body.child(Toolbar::new().title("Title").trailing(Button::new("Share").build(k).key("tool-btn")).build(k));
+    let body = body
         .child(Button::new("Save").icon(k.glyph.check_small).build(k).key("button"))
         .child(TextInput::new(&s.edit).leading_icon(k.glyph.search).build(k).key("input"))
         .child(TextInput::new(&s.edit).leading_icon(k.glyph.search).leading_icon_size(14.0).build(k).key("input-fixed"))
@@ -343,8 +350,11 @@ fn gallery_view(s: &Gallery, _: &mut Cx<Gallery>) -> El {
         .child(Checkbox::new(true).label("Agree").description("Terms apply").build(k).key("checkbox"))
         .child(Switch::new(true).label("Sync").description("Auto backup").build(k).key("switch"))
         .child(RadioGroup::new().label("Mode").item(RadioItem::new("Fast", true)).build(k).key("radio"))
-        .child(select)
-        .child(menu)
+        .child(select);
+    #[cfg(feature = "menu")]
+    let body = body.child(menu);
+    #[cfg(feature = "shell-layout")]
+    let body = body
         .child(row().w(260.0).child(SidebarRow::new("Inbox").icon(k.glyph.search).badge("3").build(k).key("sidebar-row")))
         .child(row().w(260.0).child(
             SidebarRow::new("Updates")
@@ -352,7 +362,8 @@ fn gallery_view(s: &Gallery, _: &mut Cx<Gallery>) -> El {
                 .on_close(|_: &mut Gallery, _| {})
                 .build(k)
                 .key("status-row"),
-        ))
+        ));
+    let body = body
         .child(row().w(260.0).child(ListRow::new("Row title").description("Subtitle").build(k).key("list-row")))
         .child(row().w(900.0).child(tabs))
         .child(SegmentedControl::new(&["Day", "Week", "Month"], Some(1)).build(k).key("segmented"))
@@ -383,6 +394,7 @@ fn run_gallery(kit: Kit, open_select: bool, open_menu: bool, open_dialog: bool) 
 fn component_heights_grow_with_scale_without_clipping() {
     let base = Kit::neutral(true);
     let one = run_gallery(base.clone(), false, false, false);
+    #[cfg(feature = "shell-layout")]
     assert_eq!(find(&one, "toolbar").rect[3], TOOLBAR_HEIGHT);
     assert_eq!(find(&one, "segmented").rect[2], 232.0);
     assert_eq!(find(&one, "spinner").rect[3], 18.0);
@@ -404,7 +416,16 @@ fn component_heights_grow_with_scale_without_clipping() {
         let els = run_gallery(k.clone(), false, false, false);
         let h = |list: &[ElementInfo], key: &str| find(list, key).rect[3];
 
-        for key in ["button", "sidebar-row", "standalone-badge", "standalone-badge-std", "spinner", "loader", "circle"] {
+        for key in [
+            "button",
+            #[cfg(feature = "shell-layout")]
+            "sidebar-row",
+            "standalone-badge",
+            "standalone-badge-std",
+            "spinner",
+            "loader",
+            "circle",
+        ] {
             assert!(
                 (h(&els, key) - h(&one, key) * s).abs() < 0.75,
                 "{key} at {s}: got {}, expected {}",
@@ -420,11 +441,15 @@ fn component_heights_grow_with_scale_without_clipping() {
             h(&els, "input")
         );
         // Toolbar band grows by delta of a 28 pt control.
-        assert!((h(&els, "toolbar") - toolbar_height(&k)).abs() < 0.5);
-        assert!(fits_vertically(find(&els, "tool-btn"), find(&els, "toolbar")), "toolbar btn at {s}");
+        #[cfg(feature = "shell-layout")]
+        {
+            assert!((h(&els, "toolbar") - toolbar_height(&k)).abs() < 0.5);
+            assert!(fits_vertically(find(&els, "tool-btn"), find(&els, "toolbar")), "toolbar btn at {s}");
+        }
 
         // Labels sit inside their control boxes (no vertical clipping).
         assert!(fits_vertically(under(&els, "button", "label"), find(&els, "button")), "button label at {s}");
+        #[cfg(feature = "shell-layout")]
         assert!(fits_vertically(under(&els, "sidebar-row", "label"), find(&els, "sidebar-row")), "sidebar label at {s}");
         assert!(fits_vertically(under(&els, "standalone-badge", "label"), find(&els, "standalone-badge")), "badge label at {s}");
         assert!(fits_vertically(under(&els, "checkbox", "label"), find(&els, "checkbox")), "checkbox label at {s}");
@@ -460,9 +485,12 @@ fn component_heights_grow_with_scale_without_clipping() {
     assert!(find(&sel_2, "sel-trigger").rect[3] > find(&sel_1, "sel-trigger").rect[3] * 1.9);
     assert!(find(&sel_2, "sel-content").rect[3] > find(&sel_1, "sel-content").rect[3] * 1.7);
 
-    let menu_1 = run_gallery(base.clone(), false, true, false);
-    let menu_2 = run_gallery(base.with_text_scale(2.0), false, true, false);
-    assert!((find(&menu_2, "menu-item").rect[3] - find(&menu_1, "menu-item").rect[3] * 2.0).abs() < 1.0);
+    #[cfg(feature = "menu")]
+    {
+        let menu_1 = run_gallery(base.clone(), false, true, false);
+        let menu_2 = run_gallery(base.with_text_scale(2.0), false, true, false);
+        assert!((find(&menu_2, "menu-item").rect[3] - find(&menu_1, "menu-item").rect[3] * 2.0).abs() < 1.0);
+    }
 
     let dlg_1 = run_gallery(base.clone(), false, false, true);
     let dlg_2 = run_gallery(base.with_text_scale(2.0), false, false, true);
@@ -487,6 +515,7 @@ fn segmented_default_width_fits_labels_and_bounds() {
     assert!(SegmentedControl::new(&["Day", "Week", "Month"], Some(1)).labels_fit(&base.with_text_scale(2.0)));
 }
 
+#[cfg(feature = "shell-layout")]
 #[test]
 fn custom_icon_button_table_keeps_sidebar_slot_invariance() {
     let base = Kit::neutral(true);

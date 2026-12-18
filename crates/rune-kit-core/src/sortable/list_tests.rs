@@ -1,6 +1,7 @@
 use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, col, el, text};
 
 use super::*;
+#[cfg(feature = "shell-layout")]
 use crate::shell::{Reorder, ReorderLanding, SidebarRow};
 use crate::Kit;
 
@@ -457,6 +458,7 @@ fn runtime_alt_arrows_only_mode_preserves_space_enter_and_exposes_a11y_actions()
     assert_eq!(rt.state.ids("g1"), vec!["b", "a"]);
 }
 
+#[cfg(feature = "shell-layout")]
 #[test]
 fn existing_reorder_and_sidebar_row_reorder_remain_compatible() {
     struct SidebarApp {

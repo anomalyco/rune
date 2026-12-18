@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use rune::{DragItem, DragPayload, El, GrowthSpec, Key, KeyEvent, PointerPress, ScrollSpec, Tx, col, el};
 
-use crate::containers::table::{ViewportScrollBar, scroll_bar_setters};
+use crate::containers::{ViewportScrollBar, scroll_bar_setters};
 use crate::list_nav::allows_list_mods;
 use crate::overlays::combobox::builder_setters;
 use crate::{Checkbox, Kit};
@@ -403,8 +403,8 @@ impl TreeCore {
 
 /// A virtualised tree over a [`TreeModel`] in the app's state `S`.
 ///
-/// Inside a [`crate::Sidebar`], pass the built tree to [`crate::Sidebar::body`] (or mount it
-/// directly in [`crate::shell::SplitView::sidebar`]) instead of [`crate::Sidebar::child`], whose
+/// Inside a `Sidebar`, pass the built tree to `Sidebar::body` (or mount it
+/// directly in `shell::SplitView::sidebar`) instead of `Sidebar::child`, whose
 /// outer scroll column collapses the tree's viewport.
 pub struct Tree<S, T> {
     core: TreeCore,
@@ -475,7 +475,7 @@ impl<S: 'static, T: 'static> Tree<S, T> {
         [rc] on_toggle(f: impl Fn(&mut S, &str, bool, &mut Tx) + 'static) => handlers.on_toggle;
         /// A row's context menu was asked for: a secondary press on it, the Menu key or Shift+F10
         /// on the cursor row, or an assistive `ShowContextMenu` action on it. `point` is in window
-        /// points; store it with the id and build a [`crate::context_menu`] there.
+        /// points; store it with the id and build a `context_menu` there.
         ///
         /// ```
         /// # use rune::PointerPress;
@@ -551,7 +551,7 @@ impl<S: 'static, T: 'static> Tree<S, T> {
     }
 
     /// The tree, filling the height its parent gives it (set one with `.h(..)`, `.grow(..)`,
-    /// or [`crate::Sidebar::body`]).
+    /// or `Sidebar::body`).
     pub fn build(self, s: &S, k: &Kit) -> El {
         let model = (self.handlers.get)(s);
         let (key, count, visible_version, cursor, editing_id) = (

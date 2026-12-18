@@ -756,9 +756,11 @@ fn segmented_control_guards_oob_indices_and_non_finite_widths() {
 fn controls_sanitize_non_finite_dimensions_and_preserve_fill() {
     use rune::TextEdit;
 
+    #[cfg(feature = "extra-widgets")]
+    use crate::{FindBar, FindBarAppearance, ShortcutRecorder, ShortcutRecorderState};
     use crate::{
-        DateField, DateFieldState, DateTimeField, DateTimeFieldState, FindBar, FindBarAppearance, NumberField,
-        NumberFieldState, ShortcutRecorder, ShortcutRecorderState, TextArea, TextInput, TimeField, TimeFieldState,
+        DateField, DateFieldState, DateTimeField, DateTimeFieldState, NumberField,
+        NumberFieldState, TextArea, TextInput, TimeField, TimeFieldState,
     };
 
     const BAD: [(&str, f32); 3] = [("nan", f32::NAN), ("inf", f32::INFINITY), ("neg-inf", f32::NEG_INFINITY)];
@@ -770,6 +772,7 @@ fn controls_sanitize_non_finite_dimensions_and_preserve_fill() {
         time: TimeFieldState,
         date: DateFieldState,
         dt: DateTimeFieldState,
+        #[cfg(feature = "extra-widgets")]
         shortcut: ShortcutRecorderState,
     }
 
@@ -804,11 +807,15 @@ fn controls_sanitize_non_finite_dimensions_and_preserve_fill() {
             .child(TextArea::new(&s.edit).build(&k).key("ta-default"))
             .child(TextArea::new(&s.edit).width(Some(1.0)).max_height(1.0).build(&k).key("ta-one"))
             .child(TextArea::new(&s.edit).width(Some(0.0)).max_height(-4.0).build(&k).key("ta-neg"))
-            .child(TextArea::new(&s.edit).width(None).build(&k).key("ta-fill"))
-            .child(FindBar::new(&s.edit).key("fb-float-one").width(Some(1.0)).build(&k))
-            .child(FindBar::new(&s.edit).key("fb-float-neg").width(Some(-10.0)).build(&k))
-            .child(FindBar::new(&s.edit).key("fb-float-fill").width(None).build(&k))
-            .child(ShortcutRecorder::new("sr-neg", &s.shortcut, |s: &mut Form| &mut s.shortcut).width(-5.0).build(&k));
+            .child(TextArea::new(&s.edit).width(None).build(&k).key("ta-fill"));
+        #[cfg(feature = "extra-widgets")]
+        {
+            body = body
+                .child(FindBar::new(&s.edit).key("fb-float-one").width(Some(1.0)).build(&k))
+                .child(FindBar::new(&s.edit).key("fb-float-neg").width(Some(-10.0)).build(&k))
+                .child(FindBar::new(&s.edit).key("fb-float-fill").width(None).build(&k))
+                .child(ShortcutRecorder::new("sr-neg", &s.shortcut, |s: &mut Form| &mut s.shortcut).width(-5.0).build(&k));
+        }
         for &(tag, bad) in &BAD {
             body = body
                 .child(TimeField::new(&s.time).width(Some(bad)).height(bad).key(format!("tf-{tag}")).build(&k))
@@ -818,10 +825,14 @@ fn controls_sanitize_non_finite_dimensions_and_preserve_fill() {
                 .child(TextInput::new(&s.edit).leading_icon(k.glyph.search).leading_icon_size(bad).width(Some(bad)).height(bad).build(&k).key(format!("ti-{tag}")))
                 .child(TextInput::new(&s.edit).width(Some(bad)).build(&kf).key(format!("ti-kf-{tag}")))
                 .child(TextArea::new(&s.edit).width(Some(bad)).max_height(bad).build(&k).key(format!("ta-{tag}")))
-                .child(TextArea::new(&s.edit).width(Some(bad)).build(&kf).key(format!("ta-kf-{tag}")))
-                .child(FindBar::new(&s.edit).key(format!("fb-float-{tag}")).width(Some(bad)).build(&k))
-                .child(FindBar::new(&s.edit).key(format!("fb-inline-{tag}")).appearance(FindBarAppearance::Inline).width(Some(bad)).build(&k))
-                .child(ShortcutRecorder::new(format!("sr-{tag}"), &s.shortcut, |s: &mut Form| &mut s.shortcut).width(bad).build(&k));
+                .child(TextArea::new(&s.edit).width(Some(bad)).build(&kf).key(format!("ta-kf-{tag}")));
+            #[cfg(feature = "extra-widgets")]
+            {
+                body = body
+                    .child(FindBar::new(&s.edit).key(format!("fb-float-{tag}")).width(Some(bad)).build(&k))
+                    .child(FindBar::new(&s.edit).key(format!("fb-inline-{tag}")).appearance(FindBarAppearance::Inline).width(Some(bad)).build(&k))
+                    .child(ShortcutRecorder::new(format!("sr-{tag}"), &s.shortcut, |s: &mut Form| &mut s.shortcut).width(bad).build(&k));
+            }
         }
         crate::root(col().w_full().h_full().items_start().child(body), layer)
     }
@@ -859,14 +870,20 @@ fn controls_sanitize_non_finite_dimensions_and_preserve_fill() {
     let ti_lead = leading_size("ti-default");
     assert_eq!(leading_size("ti-neg"), leading_size("ti-one"));
     assert!(leading_size("ti-neg").0 < ti_lead.0 && leading_size("ti-neg").1 < ti_lead.1);
-    assert_eq!((size("fb-float-neg").0, size("fb-float-fill").0), (size("fb-float-one").0, 500.0));
-    assert_eq!(size("sr-neg-field").0, 1.0);
+    #[cfg(feature = "extra-widgets")]
+    {
+        assert_eq!((size("fb-float-neg").0, size("fb-float-fill").0), (size("fb-float-one").0, 500.0));
+        assert_eq!(size("sr-neg-field").0, 1.0);
+    }
     for &(tag, _) in &BAD {
         assert_eq!(leading_size(&format!("ti-{tag}")), ti_lead);
         assert_eq!(size(&format!("ti-kf-{tag}")).0, 500.0);
         assert_eq!(size(&format!("ta-kf-{tag}")).0, 500.0);
-        assert_eq!(size(&format!("fb-float-{tag}")).0, 340.0);
-        assert_eq!(size(&format!("fb-inline-{tag}")).0, 500.0);
-        assert_eq!(size(&format!("sr-{tag}-field")).0, 240.0);
+        #[cfg(feature = "extra-widgets")]
+        {
+            assert_eq!(size(&format!("fb-float-{tag}")).0, 340.0);
+            assert_eq!(size(&format!("fb-inline-{tag}")).0, 500.0);
+            assert_eq!(size(&format!("sr-{tag}-field")).0, 240.0);
+        }
     }
 }

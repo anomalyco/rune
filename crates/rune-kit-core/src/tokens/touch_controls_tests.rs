@@ -7,14 +7,17 @@ use rune::{Cx, Direction, El, Env, Runtime, TextEdit, TouchPhase, col, el};
 use crate::tokens::metrics::TOUCH_TARGET_MIN;
 #[allow(deprecated)]
 use crate::ButtonSize;
+#[cfg(feature = "menu")]
+use crate::{Menu, MenuItem};
+#[cfg(feature = "shell-layout")]
+use crate::{NavigationPage, NavigationStack, NavigationStackState};
 use crate::{
     Button, ButtonMetrics, BySize, Checkbox, Combobox, ComboboxEvent, ComboboxOption,
     ComboboxState, ControlSize, DateField, DateFieldState, DateTimeField, DateTimeFieldState,
     DateTimeValue, DateValue, Dialog, DialogMetrics, FieldMetrics, IconButton, IconButtonMetrics,
-    IconButtonVariant, Kit, KitCx, KitEnv, KitTheme, List, ListItem, ListRow, Menu, MenuItem,
-    NavigationPage, NavigationStack, NavigationStackState, PopupItem, PopupList, PopupRowMetrics,
-    RadioGroup, RadioItem, Select, SelectAppearance, Switch, TextField, TextInput, TimeValue,
-    Toast, ToastRegion, root,
+    IconButtonVariant, Kit, KitCx, KitEnv, KitTheme, List, ListItem, ListRow, PopupItem, PopupList,
+    PopupRowMetrics, RadioGroup, RadioItem, Select, SelectAppearance, Switch, TextField, TextInput,
+    TimeValue, Toast, ToastRegion, root,
 };
 
 fn close(a: f32, b: f32) -> bool {
@@ -277,10 +280,11 @@ fn desktop_parity_and_row_box_controls_meet_touch_floor() {
         dt: DateTimeFieldState,
         combo_single: ComboboxState,
         combo_multi: ComboboxState,
+        #[cfg(feature = "shell-layout")]
         nav: NavigationStackState<&'static str>,
     }
 
-    fn view(s: &App, cx: &mut Cx<App>) -> El {
+    fn view(s: &App, #[cfg_attr(not(feature = "shell-layout"), allow(unused_variables))] cx: &mut Cx<App>) -> El {
         let k = Kit::neutral(true).with_text_scale(s.text_scale).with_touch_controls(s.touch);
         let mut layer = Vec::new();
         let opts = [
@@ -288,12 +292,16 @@ fn desktop_parity_and_row_box_controls_meet_touch_floor() {
             ComboboxOption::new("b", "Beta"),
         ];
 
-        let mut nav_s = NavigationStack::new("nav", &s.nav).with_cx(cx).page(|id| {
-            NavigationPage::new(*id, *id, el().h(20.0))
-        });
-        if s.nav.depth() > 1 {
-            nav_s = nav_s.on_back(|s: &mut App, _| { s.nav.pop(); });
-        }
+        #[cfg(feature = "shell-layout")]
+        let nav_s = {
+            let mut nav_s = NavigationStack::new("nav", &s.nav).with_cx(cx).page(|id| {
+                NavigationPage::new(*id, *id, el().h(20.0))
+            });
+            if s.nav.depth() > 1 {
+                nav_s = nav_s.on_back(|s: &mut App, _| { s.nav.pop(); });
+            }
+            nav_s
+        };
 
         let content = col()
             .w(500.0)
@@ -322,7 +330,9 @@ fn desktop_parity_and_row_box_controls_meet_touch_floor() {
                     .multiple(true)
                     .selected(["a"])
                     .build(&k, &mut layer),
-            )
+            );
+        #[cfg(feature = "menu")]
+        let content = content
             .child(
                 Menu::new("mc")
                     .open(true)
@@ -337,7 +347,8 @@ fn desktop_parity_and_row_box_controls_meet_touch_floor() {
                     .trigger(el().size(20.0, 20.0))
                     .item(MenuItem::new("Copy").key("ms-item"))
                     .build(&k, &mut layer),
-            )
+            );
+        let content = content
             .child(
                 PopupList::<App>::new("pl", "btn-reg")
                     .items([PopupItem::new("p0", "Row zero")])
@@ -352,15 +363,20 @@ fn desktop_parity_and_row_box_controls_meet_touch_floor() {
                     .item(ListItem::new("One").on_select(|_: &mut App, _| {}))
                     .build(&k)
                     .key("list"),
-            )
-            .child(el().w(360.0).h(120.0).child(nav_s.build(&k)));
+            );
+        #[cfg(feature = "shell-layout")]
+        let content = content.child(el().w(360.0).h(120.0).child(nav_s.build(&k)));
         root(content, layer)
     }
 
     let mut combo_single = ComboboxState::default();
     combo_single.step(ComboboxEvent::Toggle { current: None });
-    let mut nav = NavigationStackState::new("Home");
-    nav.push("Detail");
+    #[cfg(feature = "shell-layout")]
+    let nav = {
+        let mut nav = NavigationStackState::new("Home");
+        nav.push("Detail");
+        nav
+    };
     let date_val = DateValue::new(2026, 12, 16).unwrap();
     let time_val = TimeValue::hm(9, 30).unwrap();
 
@@ -375,6 +391,7 @@ fn desktop_parity_and_row_box_controls_meet_touch_floor() {
                 dt: DateTimeFieldState::new(Some(DateTimeValue::new(date_val, time_val))),
                 combo_single: combo_single.clone(),
                 combo_multi: ComboboxState::default(),
+                #[cfg(feature = "shell-layout")]
                 nav: nav.clone(),
             },
             view,
@@ -402,6 +419,7 @@ fn desktop_parity_and_row_box_controls_meet_touch_floor() {
     assert!(close(find_el(&desk, "cbm-chip-remove-a").rect[2], 16.0));
     assert!(close(find_el(&desk, "cbm-chip-remove-a").rect[3], 16.0));
     assert!(close(under_el(&desk, "list", "input").rect[3], 20.0));
+    #[cfg(feature = "menu")]
     assert!(close(find_el(&desk, "mc-item").rect[3], 28.0));
     assert!(close(find_el(&desk, "lr-mini").rect[3], 24.0));
     assert!(close(find_el(&desk, "lr-reg").rect[3], 36.0));
@@ -419,6 +437,7 @@ fn desktop_parity_and_row_box_controls_meet_touch_floor() {
         "sel-in-trigger",
         "df-picker",
         "dtf-picker",
+        #[cfg(feature = "shell-layout")]
         "nav-back",
     ] {
         let r = find_el(&touch, key).rect;
@@ -432,11 +451,14 @@ fn desktop_parity_and_row_box_controls_meet_touch_floor() {
         "sel-sz-trigger",
         "cbm-value-trigger",
         "cb1-option-a",
+        #[cfg(feature = "menu")]
         "mc-item",
+        #[cfg(feature = "menu")]
         "ms-item",
         "pl-option-p0",
         "lr-mini",
         "lr-reg",
+        #[cfg(feature = "shell-layout")]
         "nav-bar-row",
     ] {
         let r = find_el(&touch, key).rect;
@@ -458,8 +480,11 @@ fn desktop_parity_and_row_box_controls_meet_touch_floor() {
     assert!(under_el(&touch, "list", "item0").rect[3] >= TOUCH_TARGET_MIN - 0.5);
 
     // NavigationStack default bar_h stays >= 44 pt under touch even at 0.5x text scale.
-    let small_touch = make(true, 0.5);
-    assert!(find_el(&small_touch, "nav-bar-row").rect[3] >= TOUCH_TARGET_MIN - 0.5);
+    #[cfg(feature = "shell-layout")]
+    {
+        let small_touch = make(true, 0.5);
+        assert!(find_el(&small_touch, "nav-bar-row").rect[3] >= TOUCH_TARGET_MIN - 0.5);
+    }
 }
 
 #[test]

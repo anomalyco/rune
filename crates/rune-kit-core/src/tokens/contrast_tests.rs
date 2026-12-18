@@ -388,11 +388,14 @@ fn rendered_placeholders_preserve_authored_text_faint_normally_and_lift_under_in
     use rune::render::KIND_GLYPH;
     use rune::{Cx, El, Env, Runtime, TextEdit, col};
 
-    use crate::{Field, Select, ShortcutRecorder, ShortcutRecorderState, TextInput, root};
+    use crate::{Field, Select, TextInput, root};
+    #[cfg(feature = "extra-widgets")]
+    use crate::{ShortcutRecorder, ShortcutRecorderState};
 
     struct Form {
         kit: Kit,
         edit: TextEdit,
+        #[cfg(feature = "extra-widgets")]
         recorder: ShortcutRecorderState,
     }
 
@@ -402,6 +405,7 @@ fn rendered_placeholders_preserve_authored_text_faint_normally_and_lift_under_in
         let sel = Select::new("pick", &["Alpha", "Beta"])
             .placeholder("Choose option")
             .build(k, &mut layer);
+        #[cfg(feature = "extra-widgets")]
         let rec = ShortcutRecorder::new("rec", &s.recorder, |s: &mut Form| &mut s.recorder)
             .build(k);
         let field = Field::new()
@@ -417,7 +421,10 @@ fn rendered_placeholders_preserve_authored_text_faint_normally_and_lift_under_in
             )
             .suffix("Used for API requests")
             .build(k);
-        root(col().w(360.0).gap(8.0).child(field).child(sel).child(rec), layer)
+        let content = col().w(360.0).gap(8.0).child(field).child(sel);
+        #[cfg(feature = "extra-widgets")]
+        let content = content.child(rec);
+        root(content, layer)
     }
 
     let mut authored_light = Kit::neutral(false);
@@ -433,7 +440,12 @@ fn rendered_placeholders_preserve_authored_text_faint_normally_and_lift_under_in
         ("neutral-dark-hc", Kit::neutral(true).increased_contrast(), true),
     ] {
         let mut rt = Runtime::new(
-            Form { kit: k.clone(), edit: TextEdit::default(), recorder: ShortcutRecorderState::default() },
+            Form {
+                kit: k.clone(),
+                edit: TextEdit::default(),
+                #[cfg(feature = "extra-widgets")]
+                recorder: ShortcutRecorderState::default(),
+            },
             view,
             (400.0, 320.0),
             Env::new(dark, 1.0),
@@ -443,8 +455,10 @@ fn rendered_placeholders_preserve_authored_text_faint_normally_and_lift_under_in
 
         let expected = if k.is_increased_contrast() { k.field_placeholder_color() } else { k.c.text_faint };
 
+        #[cfg_attr(not(feature = "extra-widgets"), allow(clippy::single_element_loop))]
         for (label, needle) in [
             ("select placeholder", "Choose option"),
+            #[cfg(feature = "extra-widgets")]
             ("shortcut placeholder", crate::headless::shortcut::DEFAULT_PLACEHOLDER),
         ] {
             let color = els

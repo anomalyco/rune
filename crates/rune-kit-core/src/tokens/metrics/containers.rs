@@ -6,7 +6,7 @@ use rune::Color;
 use super::non_neg;
 use crate::Kit;
 
-/// Layout and chrome tokens for [`Accordion`](crate::Accordion) items and headers.
+/// Layout and chrome tokens for `Accordion` items and headers.
 ///
 /// ```
 /// # use rune_kit_core::{AccordionMetrics, Kit};
@@ -80,6 +80,7 @@ impl TabStripMetrics {
 }
 
 impl Kit {
+    #[cfg(feature = "extra-widgets")]
     pub(crate) fn accordion_metrics(&self) -> AccordionMetrics {
         let m = self.metrics.accordion.unwrap_or_else(|| AccordionMetrics::kit(self));
         AccordionMetrics {

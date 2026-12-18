@@ -18,7 +18,9 @@ use crate::Kit;
 #[cfg(test)]
 pub(crate) use rune_headless::{dismissal, dismissal_tx};
 pub use rune_headless::{Placement, scrim, scrim_tx};
-pub(crate) use rune_headless::{Modal, anchor_trigger, content_key, scrim_key, trigger_key};
+#[cfg(any(test, feature = "menu"))]
+pub(crate) use rune_headless::Modal;
+pub(crate) use rune_headless::{anchor_trigger, content_key, scrim_key, trigger_key};
 
 pub(crate) fn anchor_origin(side: Side, align: Align) -> Vec2 {
     let along = match align {
@@ -50,6 +52,7 @@ pub(crate) fn anchor_with(motion: Spring, content: El, anchor: &str, placement: 
 }
 
 /// Mounts a dismissal's scrim into `layer` and hands back its modal wrapper.
+#[cfg(any(test, feature = "menu"))]
 fn mount_dismiss(dismiss: Option<(El, Modal)>, layer: &mut Vec<El>) -> Option<Modal> {
     dismiss.map(|(scrim, modal)| {
         layer.push(scrim);
@@ -59,6 +62,7 @@ fn mount_dismiss(dismiss: Option<(El, Modal)>, layer: &mut Vec<El>) -> Option<Mo
 
 /// Mounts a modal dismissal's scrim, applies its modal trap to `surface`, and pushes the surface
 /// anchored with [`super::popover::anchored`] (instant open, fade close).
+#[cfg(any(test, feature = "menu"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn push_anchored_modal(
     k: &Kit,

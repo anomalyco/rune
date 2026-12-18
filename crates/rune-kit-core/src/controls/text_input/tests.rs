@@ -722,10 +722,12 @@ fn kit_text_controls_on_edit_opt_edits_some_and_drops_none() {
         ti: Option<TextEdit>,
         ta: Option<TextEdit>,
         tf: Option<TextEdit>,
+        #[cfg(feature = "extra-widgets")]
         fb: Option<TextEdit>,
         #[cfg(feature = "code-editor")]
         ce: Option<TextEdit>,
         snap: TextEdit,
+        #[cfg(feature = "extra-widgets")]
         steps: usize,
     }
     fn view(s: &State, _: &mut Cx<State>) -> El {
@@ -749,14 +751,15 @@ fn kit_text_controls_on_edit_opt_edits_some_and_drops_none() {
                     .on_edit_opt(|s: &mut State| s.tf.as_mut())
                     .build(&k)
                     .key("tf"),
-            )
-            .child(
-                crate::FindBar::new(s.fb.as_ref().unwrap_or(&s.snap))
-                    .on_edit_opt(|s: &mut State| s.fb.as_mut())
-                    .on_step(|s: &mut State, _, _| s.steps += 1)
-                    .build(&k)
-                    .key("fb"),
             );
+        #[cfg(feature = "extra-widgets")]
+        let root = root.child(
+            crate::FindBar::new(s.fb.as_ref().unwrap_or(&s.snap))
+                .on_edit_opt(|s: &mut State| s.fb.as_mut())
+                .on_step(|s: &mut State, _, _| s.steps += 1)
+                .build(&k)
+                .key("fb"),
+        );
         #[cfg(feature = "code-editor")]
         let root = root.child(
             crate::CodeEditor::new(s.ce.as_ref().unwrap_or(&s.snap))
@@ -774,10 +777,12 @@ fn kit_text_controls_on_edit_opt_edits_some_and_drops_none() {
             ti: Some(ti),
             ta: Some(TextEdit::new("a")),
             tf: Some(TextEdit::new("b")),
+            #[cfg(feature = "extra-widgets")]
             fb: Some(TextEdit::new("q")),
             #[cfg(feature = "code-editor")]
             ce: Some(TextEdit::new("fn main() {}")),
             snap: TextEdit::new("snap"),
+            #[cfg(feature = "extra-widgets")]
             steps: 0,
         },
         view,
@@ -792,7 +797,10 @@ fn kit_text_controls_on_edit_opt_edits_some_and_drops_none() {
     rt.state.ti = None;
     rt.state.ta = None;
     rt.state.tf = None;
-    rt.state.fb = None;
+    #[cfg(feature = "extra-widgets")]
+    {
+        rt.state.fb = None;
+    }
     #[cfg(feature = "code-editor")]
     {
         rt.state.ce = None;
@@ -802,6 +810,7 @@ fn kit_text_controls_on_edit_opt_edits_some_and_drops_none() {
     rt.frame(0.0);
     assert_eq!(rt.state.snap.text, "snap");
     assert!(!rt.state.snap.focused);
+    #[cfg(feature = "extra-widgets")]
     assert_eq!(rt.state.steps, 0);
 }
 

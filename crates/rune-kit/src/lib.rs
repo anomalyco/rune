@@ -19,16 +19,16 @@ mod tests {
     fn facade_core_and_theme_share_canonical_kit_and_studio_types() {
         assert_eq!(TypeId::of::<super::Kit>(), TypeId::of::<rune_kit_core::Kit>());
         assert_eq!(TypeId::of::<super::ButtonSkin>(), TypeId::of::<rune_kit_core::ButtonSkin>());
-        assert_eq!(TypeId::of::<super::MasterDetail>(), TypeId::of::<rune_kit_core::MasterDetail>());
-        assert_eq!(TypeId::of::<super::GridEditState>(), TypeId::of::<rune_kit_core::GridEditState>());
-        assert_eq!(TypeId::of::<super::GridCommitKind>(), TypeId::of::<rune_kit_core::GridCommitKind>());
-        assert_eq!(TypeId::of::<super::GridColumn>(), TypeId::of::<rune_kit_core::GridColumn>());
         assert_eq!(TypeId::of::<super::TreeSelectCause>(), TypeId::of::<rune_kit_core::TreeSelectCause>());
         let themed: &'static super::Kit = rune_theme_opencode::kit(true);
         let skin = super::ButtonSkin::for_variant(themed, super::ButtonVariant::Contrast);
         let _btn = super::Button::new("Save").skin(skin).build(themed);
         #[cfg(feature = "studio")]
         {
+            assert_eq!(TypeId::of::<super::MasterDetail>(), TypeId::of::<rune_kit_core::MasterDetail>());
+            assert_eq!(TypeId::of::<super::GridEditState>(), TypeId::of::<rune_kit_core::GridEditState>());
+            assert_eq!(TypeId::of::<super::GridCommitKind>(), TypeId::of::<rune_kit_core::GridCommitKind>());
+            assert_eq!(TypeId::of::<super::GridColumn>(), TypeId::of::<rune_kit_core::GridColumn>());
             assert_eq!(TypeId::of::<super::CodeEditor>(), TypeId::of::<rune_kit_core::CodeEditor>());
             assert_eq!(
                 TypeId::of::<super::SortableHitPolicy>(),

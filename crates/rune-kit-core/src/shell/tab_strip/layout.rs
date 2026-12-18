@@ -17,7 +17,7 @@ use super::widths::{
 };
 use super::band::{band, landing_slot, resolve_rtl_x, vertical_content_height, wrap_horizontal_scroll, wrap_vertical_scroll};
 use super::{BAND_PAST, TabDensity, TabItemStatus, TabOrientation, TabOverflow, TabSlot, TabWords, auto_scroll, group, tab};
-use crate::containers::table::ViewportScrollBar;
+use crate::containers::ViewportScrollBar;
 use crate::tokens::metrics::non_neg;
 use crate::{IconButton, Kit, Spinner};
 

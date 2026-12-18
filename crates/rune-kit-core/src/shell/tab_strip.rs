@@ -559,7 +559,7 @@ impl<'a, S: 'static> TabStrip<'a, S> {
         self.core.tab_radius = Some(crate::tokens::metrics::non_neg(radius));
         self
     }
-    crate::containers::table::scroll_bar_setters!(core.scroll_bar);
+    crate::containers::scroll_bar_setters!(core.scroll_bar);
     /// Pointer travel (points) before a tab or group drag starts (default `4.0`), also forwarded
     /// as [`El::click_slop`] on tabs and group headers and [`El::drag_threshold`] for orthogonal
     /// child-chip drag handoff. Negative and non-finite values clamp to `0.0`.
