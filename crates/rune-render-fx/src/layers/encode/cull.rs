@@ -1,5 +1,8 @@
 //! Partial-damage inline scissor clamping and offscreen layer damage-rect filtering.
 
+use rune_alloc::SmallVec;
+
+use super::super::blur_atlas::PageCaptureMode;
 use super::super::plan::Disposition;
 use super::super::*;
 
@@ -129,10 +132,122 @@ fn offscreen_composite_bounds(l: &Layer, rect: [f32; 4], parent_clip: [f32; 4]) 
     })
 }
 
-#[derive(Clone, Copy)]
+/// Returns `true` when an active blur-atlas page runs Pass 0 capture (including a delayed-only
+/// cohort clear with empty `tiles` and non-empty `cohort_layout`) or a Direct/Reduced blur pass.
+/// Mirrors `blur_atlas/encode.rs`.
+#[inline]
+fn blur_atlas_page_needs_encode(
+    has_tiles: bool,
+    has_cohorts: bool,
+    capture_mode: PageCaptureMode,
+    skip_blur: bool,
+    direct_count: u32,
+    reduced_count: u32,
+) -> bool {
+    (has_tiles || has_cohorts)
+        && (capture_mode != PageCaptureMode::Skip
+            || (!skip_blur && (direct_count > 0 || reduced_count > 0)))
+}
+
+/// Fast zero-allocation pre-check returning `true` only when at least one offscreen `Render`
+/// target, `Tiled` tile, `ScrollFadeBlur` strip, or active blur-atlas page requires encoding.
+fn has_dirty_offscreen_work(
+    dispositions: &[Disposition],
+    render_dirty: impl Fn(usize) -> bool,
+    tiled_dirty: impl Fn(usize) -> bool,
+    sfb_dirty: impl Fn(usize) -> bool,
+    blur_atlas_dirty: bool,
+) -> bool {
+    if blur_atlas_dirty {
+        return true;
+    }
+    for (i, &disposition) in dispositions.iter().enumerate() {
+        let dirty = match disposition {
+            Disposition::Skip
+            | Disposition::Inline
+            | Disposition::InlineCutout(_)
+            | Disposition::Cached { .. }
+            | Disposition::BlurAtlas { .. } => false,
+            Disposition::Render { .. } => render_dirty(i),
+            Disposition::Tiled { .. } => tiled_dirty(i),
+            Disposition::ScrollFadeBlur { .. } => sfb_dirty(i),
+        };
+        if dirty {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when `fx` has any offscreen target, tile, strip, or blur-atlas page to encode.
+pub(super) fn layers_have_dirty_offscreen_work(fx: &Layers) -> bool {
+    let blur_atlas_dirty = fx.blur_atlas.active_pages().iter().any(|page| {
+        blur_atlas_page_needs_encode(
+            !page.tiles.is_empty(),
+            !page.cohort_layout.is_empty(),
+            page.capture_mode,
+            page.skip_blur,
+            page.direct_count,
+            page.reduced_count,
+        )
+    });
+    let len = fx.plan.len().min(fx.planner.dispositions.len());
+    has_dirty_offscreen_work(
+        &fx.planner.dispositions[..len],
+        |i| fx.targets.get(i).and_then(Option::as_ref).is_some_and(|t| !t.skip_render),
+        |i| fx.tiled.get(i).is_some_and(|al| al.tiles.iter().any(|t| t.needs_render)),
+        |i| {
+            fx.scroll_fade_blur
+                .get(i)
+                .is_some_and(|a| a.strips.iter().flatten().any(|st| !st.skip_render))
+        },
+        blur_atlas_dirty,
+    )
+}
+
+/// Computes offscreen isolation depth across both `Render`/`Tiled`/`ScrollFadeBlur` targets and
+/// `BlurAtlas` pages so post-order encoding (`max_depth -> 0`) has zero dependency cycles.
+pub(super) fn compute_node_depths(fx: &Layers) -> (SmallVec<u16, 64>, u16) {
+    let mut node_depth: SmallVec<u16, 64> = SmallVec::with_capacity(fx.plan.len());
+    let mut max_depth = 0u16;
+    for (i, l) in fx.plan.iter().enumerate() {
+        let mut d = match l.parent {
+            Some(p) => {
+                let pd = node_depth[p];
+                let p_off = matches!(
+                    fx.planner.dispositions.get(p),
+                    Some(
+                        Disposition::Render { .. }
+                            | Disposition::Cached { .. }
+                            | Disposition::Tiled { .. }
+                            | Disposition::ScrollFadeBlur { .. }
+                            | Disposition::BlurAtlas { .. }
+                    )
+                );
+                pd.saturating_add(u16::from(p_off))
+            }
+            None => 0,
+        };
+        if matches!(fx.planner.dispositions.get(i), Some(Disposition::BlurAtlas { .. }))
+            && let Some((page_idx, _)) = fx.blur_atlas.lookup(i)
+            && let Some(page) = fx.blur_atlas.active_pages().get(page_idx)
+        {
+            d = d.max(page.depth);
+        }
+        node_depth.push(d);
+        max_depth = max_depth.max(d);
+    }
+    for page in fx.blur_atlas.active_pages() {
+        max_depth = max_depth.max(page.depth);
+    }
+    (node_depth, max_depth)
+}
+
+#[derive(Clone, Copy, Default)]
 enum EncodeAncestor {
     MainPass([f32; 4]),
     OffscreenEncoding,
+    #[default]
     OffscreenSkipped,
 }
 
@@ -145,32 +260,29 @@ pub(super) fn layer_encode_mask(
     target_will_encode: impl Fn(usize) -> bool,
     sfb_strips: impl Fn(usize) -> Option<([Option<[f32; 4]>; 4], bool)>,
     damage_rects: &[[u32; 4]],
-) -> Vec<bool> {
-    let (mut encode, mut ancestor_out) = (
-        vec![false; plan.len()],
-        vec![EncodeAncestor::OffscreenSkipped; plan.len()],
-    );
+) -> SmallVec<bool, 64> {
+    let mut encode: SmallVec<bool, 64> = SmallVec::with_capacity(plan.len());
+    let mut ancestor_out: SmallVec<EncodeAncestor, 64> = SmallVec::with_capacity(plan.len());
     let clip_pass = |state: EncodeAncestor, clip: [f32; 4]| match state {
         EncodeAncestor::MainPass(pc) => EncodeAncestor::MainPass(intersect_clip_f32(pc, clip)),
         other => other,
     };
     for (i, l) in plan.iter().enumerate() {
         let parent_state = l.parent.map_or(EncodeAncestor::MainPass(NO_CLIP), |p| ancestor_out[p]);
-        match dispositions.get(i).copied().unwrap_or(Disposition::Skip) {
-            Disposition::Skip | Disposition::Cached { .. } | Disposition::InlineCutout(_) => {}
-            Disposition::Inline => ancestor_out[i] = clip_pass(parent_state, l.clip),
-            Disposition::BlurAtlas { .. } => {
-                encode[i] = true;
-                ancestor_out[i] = EncodeAncestor::OffscreenEncoding;
+        let (enc, out) = match dispositions.get(i).copied().unwrap_or(Disposition::Skip) {
+            Disposition::Skip | Disposition::Cached { .. } | Disposition::InlineCutout(_) => {
+                (false, EncodeAncestor::OffscreenSkipped)
             }
-            Disposition::Tiled { .. } => {
-                encode[i] = true;
-                ancestor_out[i] = if target_will_encode(i) {
+            Disposition::Inline => (false, clip_pass(parent_state, l.clip)),
+            Disposition::BlurAtlas { .. } => (true, EncodeAncestor::OffscreenEncoding),
+            Disposition::Tiled { .. } => (
+                true,
+                if target_will_encode(i) {
                     EncodeAncestor::OffscreenEncoding
                 } else {
                     EncodeAncestor::OffscreenSkipped
-                };
-            }
+                },
+            ),
             Disposition::Render { rect, cache } => {
                 let needed = cache.is_some()
                     || match parent_state {
@@ -179,15 +291,15 @@ pub(super) fn layer_encode_mask(
                         EncodeAncestor::MainPass(pc) => offscreen_composite_bounds(l, rect, pc)
                             .is_none_or(|b| bounds_intersect_damage(b, damage_rects)),
                     };
-                encode[i] = needed;
-                ancestor_out[i] = if needed && target_will_encode(i) {
+                let out = if needed && target_will_encode(i) {
                     EncodeAncestor::OffscreenEncoding
                 } else {
                     EncodeAncestor::OffscreenSkipped
                 };
+                (needed, out)
             }
             Disposition::ScrollFadeBlur { .. } => match sfb_strips(i) {
-                None => ancestor_out[i] = clip_pass(parent_state, l.clip),
+                None => (false, clip_pass(parent_state, l.clip)),
                 Some((strips, any_non_skipped)) => {
                     let needed = match parent_state {
                         EncodeAncestor::OffscreenEncoding => any_non_skipped,
@@ -204,15 +316,21 @@ pub(super) fn layer_encode_mask(
                                 })
                         }
                     };
-                    encode[i] = needed;
-                    ancestor_out[i] = if needed {
+                    let out = if needed {
                         EncodeAncestor::OffscreenEncoding
                     } else {
                         clip_pass(parent_state, l.clip)
                     };
+                    (needed, out)
                 }
             },
-        }
+        };
+        encode.push(enc);
+        ancestor_out.push(out);
     }
     encode
 }
+
+#[cfg(test)]
+#[path = "cull_tests.rs"]
+mod tests;

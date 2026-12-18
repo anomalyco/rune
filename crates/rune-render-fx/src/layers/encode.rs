@@ -11,7 +11,7 @@ use super::plan::{Disposition, Planned};
 use super::*;
 
 mod cull;
-use cull::{inline_clip_scissor, layer_encode_mask};
+use cull::{compute_node_depths, inline_clip_scissor, layer_encode_mask, layers_have_dirty_offscreen_work};
 pub use crate::layers_core::encode_tracker::{EncodeTracker, EncoderKey, TargetEncodeSync};
 
 /// Returns the sorted indices of top-level `plan` entries whose `[begin, end]` scopes lie inside
@@ -227,14 +227,26 @@ impl LayersEncodeFxExt for crate::Renderer {
         #[cfg(any(test, feature = "test-hooks"))]
         fx.tiled.drawn_instances.store(0, std::sync::atomic::Ordering::Relaxed);
         self.flush_uploads(encoder);
+        #[cfg(any(test, feature = "test-hooks"))]
+        fx.blur_atlas.reset_encode_counters();
+        if !layers_have_dirty_offscreen_work(fx) {
+            // Keep cached-strip reader tracking registered before the main pass opens.
+            if damage_rects.is_none() && !fx.scroll_fade_blur.active.is_empty() {
+                let mut first = true;
+                for (i, &d) in fx.planner.dispositions.iter().take(fx.plan.len()).enumerate().rev() {
+                    if matches!(d, Disposition::ScrollFadeBlur { .. }) {
+                        self.encode_scroll_fade_blur_layer(encoder, i, &mut first, None);
+                    }
+                }
+            }
+            return false;
+        }
         // Layer passes only carry `beginning_of_pass_write_index`: never pass an empty
         // `RenderPassTimestampWrites { beginning: None, end: None }` on continuation draws.
         let begin_ts = timestamps.filter(|t| t.beginning_of_pass_write_index.is_some());
         let mut first = true;
         let mut recorded_targets: Vec<(Arc<TargetEncodeSync>, u64)> = Vec::new();
         let mut read_tiled = false;
-        #[cfg(any(test, feature = "test-hooks"))]
-        fx.blur_atlas.reset_encode_counters();
 
         let encode_mask = damage_rects.filter(|_| !fx.plan.is_empty()).map(|rects| {
             layer_encode_mask(
@@ -256,41 +268,7 @@ impl LayersEncodeFxExt for crate::Renderer {
             )
         });
 
-        // Compute offscreen isolation depth across BOTH Render/Tiled/ScrollFadeBlur targets and
-        // BlurAtlas pages so post-order encoding (max_depth -> 0) has zero dependency cycles.
-        let plan_len = fx.plan.len();
-        let mut node_depth = vec![0u16; plan_len];
-        let mut max_depth = 0u16;
-        for (i, l) in fx.plan.iter().enumerate() {
-            let mut d = match l.parent {
-                Some(p) => {
-                    let pd = node_depth[p];
-                    let p_off = matches!(
-                        fx.planner.dispositions.get(p),
-                        Some(
-                            Disposition::Render { .. }
-                                | Disposition::Cached { .. }
-                                | Disposition::Tiled { .. }
-                                | Disposition::ScrollFadeBlur { .. }
-                                | Disposition::BlurAtlas { .. }
-                        )
-                    );
-                    pd.saturating_add(u16::from(p_off))
-                }
-                None => 0,
-            };
-            if matches!(fx.planner.dispositions.get(i), Some(Disposition::BlurAtlas { .. }))
-                && let Some((page_idx, _)) = fx.blur_atlas.lookup(i)
-                && let Some(page) = fx.blur_atlas.active_pages().get(page_idx)
-            {
-                d = d.max(page.depth);
-            }
-            node_depth[i] = d;
-            max_depth = max_depth.max(d);
-        }
-        for page in fx.blur_atlas.active_pages() {
-            max_depth = max_depth.max(page.depth);
-        }
+        let (node_depth, max_depth) = compute_node_depths(fx);
 
         for depth in (0..=max_depth).rev() {
         for (index, l) in fx.plan.iter().enumerate().rev() {

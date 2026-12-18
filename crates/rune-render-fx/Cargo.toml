@@ -30,6 +30,7 @@ wgpu-metal-fallback = ["rune-render-core/wgpu-metal-fallback"]
 [dependencies]
 bytemuck = { workspace = true }
 procwatch = { workspace = true }
+rune-alloc = { workspace = true }
 rune-core = { workspace = true }
 rune-gpu = { workspace = true }
 rune-image = { workspace = true }
