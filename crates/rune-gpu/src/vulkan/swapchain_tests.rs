@@ -147,6 +147,7 @@ fn make_test_swapchain(generation: Arc<SwapchainGeneration>) -> VulkanSwapchain 
             next_acquire_index: 0,
             next_acquire_timeout: None,
             present_rects: PresentRects::new(false, extent),
+            present_timing: super::PresentTimingState::new(false),
         }),
     }
 }

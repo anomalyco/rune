@@ -753,6 +753,7 @@ pub(crate) fn collect_device_extensions(adapter: &VulkanAdapter) -> Vec<&'static
         push_if(vk::KHR_SWAPCHAIN_MUTABLE_FORMAT_NAME);
     }
     push_if(vk::KHR_INCREMENTAL_PRESENT_NAME);
+    push_if(vk::GOOGLE_DISPLAY_TIMING_NAME);
     push_if(vk::EXT_MEMORY_BUDGET_NAME);
 
     if dev_ver < vk::API_VERSION_1_1 {

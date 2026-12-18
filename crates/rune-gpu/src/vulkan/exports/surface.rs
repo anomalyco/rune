@@ -587,6 +587,10 @@ impl<'window> Surface<'window> {
         self.with_raw(|s| s.set_next_acquire_timeout(timeout))
             .unwrap_or(false)
     }
+    #[must_use] pub fn supports_display_timing(&self) -> bool { self.with_raw(VulkanSurface::supports_display_timing).unwrap_or(false) }
+    pub fn set_next_present_id(&self, id: u32) { self.with_raw(|s| s.set_next_present_id(id)); }
+    #[must_use] pub fn refresh_cycle_duration_ns(&self) -> Option<u64> { self.with_raw(VulkanSurface::refresh_cycle_duration_ns).flatten() }
+    pub fn take_past_presentation_timings(&self, out: &mut Vec<crate::types::PastPresentationTiming>) { self.with_raw(|s| s.take_past_presentation_timings(out)); }
 
     #[must_use]
     pub fn get_current_texture(&self) -> CurrentSurfaceTexture {
