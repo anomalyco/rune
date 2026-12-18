@@ -19,7 +19,7 @@ use crate::solver::{LayoutSolver, StepOutcome};
 use crate::types::{
     AlignContent, AlignItems, AlignItemsKeyword, Baselines,
     BoxGenerationMode, BoxSizing, Direction, FlexDirection, JustifyContent, Layout, LayoutInput,
-    LayoutOutput, OofCandidates, OofPositioningArea, RequestedAxis, RunMode,
+    LayoutOutput, OofCandidates, OofPositioningArea, Overflow, RequestedAxis, RunMode,
     SizingMode,
 };
 
@@ -56,6 +56,14 @@ pub(super) enum BaseWait {
     None,
     Basis,
     MinContent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum HypCrossWait {
+    None,
+    Cross,
+    ReMeasureMain,
+    ReMeasureMin(f32),
 }
 
 #[derive(Debug, Clone)]
@@ -95,7 +103,8 @@ enum FlexStep {
     HypCross {
         li: u32,
         i: u32,
-        waiting: bool,
+        wait: HypCrossWait,
+        any_main_changed: bool,
     },
     Baselines {
         li: u32,
@@ -123,6 +132,7 @@ pub(crate) struct FlexResumeState {
     pub(super) constants: AlgoConstants,
     pub(super) available_space: Size<AvailableSpace>,
     pub(super) in_whole_rows_col: bool,
+    pub(super) cross_remeasured: bool,
     pub(super) item_base: u32,
     pub(super) item_end: u32,
     pub(super) line_base: u32,
@@ -150,6 +160,7 @@ fn wrap_resume_step(
         constants,
         available_space,
         in_whole_rows_col,
+        cross_remeasured: false,
         item_base: item_len,
         item_end: item_len,
         line_base: line_len,
@@ -212,8 +223,38 @@ pub(crate) fn enter_flex(
         (Some(a), Some(b)) if b <= a => Some(a),
         _ => None,
     });
-    let styled_known = inputs.known_dimensions.or(mm_def.or(clamped_style).maybe_max(pb_sum));
+    let mut styled_known = inputs.known_dimensions.or(mm_def.or(clamped_style).maybe_max(pb_sum));
     if inputs.run_mode == RunMode::ComputeSize {
+        let overflow = st.overflow();
+        // Only `Overflow::Scroll` axes collapse on `MinContent` probes (`Overflow` has no `Auto`
+        // variant here); `Overflow::Hidden` and `Clip` keep their intrinsic `min-content` size,
+        // while zero automatic minimum size stays handled by `overflow_auto_min`.
+        let scroll_min_x = styled_known.width.is_none()
+            && inputs.available_space.width == AvailableSpace::MinContent
+            && overflow.x == Overflow::Scroll;
+        let scroll_min_y = styled_known.height.is_none()
+            && inputs.available_space.height == AvailableSpace::MinContent
+            && overflow.y == Overflow::Scroll;
+        if scroll_min_x || scroll_min_y {
+            let raw_sw = st.scrollbar_width();
+            let sw = if raw_sw.is_finite() { raw_sw.max(0.0) } else { 0.0 };
+            if scroll_min_x {
+                let gutter_x = if overflow.y == Overflow::Scroll { sw } else { 0.0 };
+                styled_known.width = Some(
+                    (pb_sum.width + gutter_x)
+                        .maybe_clamp(min_size.width, max_size.width)
+                        .max(pb_sum.width),
+                );
+            }
+            if scroll_min_y {
+                let gutter_y = if overflow.x == Overflow::Scroll { sw } else { 0.0 };
+                styled_known.height = Some(
+                    (pb_sum.height + gutter_y)
+                        .maybe_clamp(min_size.height, max_size.height)
+                        .max(pb_sum.height),
+                );
+            }
+        }
         if let Size { width: Some(w), height: Some(h) } = styled_known {
             return (None, StepOutcome::Done(LayoutOutput::from_outer_size(Size { width: w, height: h })));
         }
@@ -296,6 +337,7 @@ pub(crate) fn enter_flex(
         constants,
         available_space,
         in_whole_rows_col: whole_col,
+        cross_remeasured: false,
         item_base,
         item_end,
         line_base,
@@ -385,24 +427,58 @@ pub(crate) fn step_flex(
                 } else {
                     0
                 };
-                s.step = FlexStep::HypCross { li: s.line_base, i: first_i, waiting: false };
+                s.step = FlexStep::HypCross {
+                    li: s.line_base,
+                    i: first_i,
+                    wait: HypCrossWait::None,
+                    any_main_changed: false,
+                };
             }
             FlexStep::HypCross { .. } => {
                 if let Some(push) = flexible::step_hypothetical_cross_size(solver, s, &mut child_out) {
                     return push;
                 }
-                s.step = FlexStep::Baselines {
-                    li: s.line_base,
-                    i: 0,
-                    waiting: false,
-                    line_checked: false,
+                let any_main_changed = match &s.step {
+                    FlexStep::HypCross { any_main_changed, .. } => *any_main_changed,
+                    _ => unreachable!(),
                 };
+                if !s.cross_remeasured && any_main_changed {
+                    s.cross_remeasured = true;
+                    if s.input.known_dimensions.main_axis(s.constants.dir).is_none() {
+                        basis::recompute_container_main_after_remeasure(solver, s);
+                        finish_container_main_size(solver, s);
+                    }
+                    if let Some(early) = maybe_return_main_only(solver, s) {
+                        return early;
+                    }
+                    for it in &mut solver.store.scratch.flex_items[s.item_base as usize..s.item_end as usize] {
+                        it.frozen = false;
+                    }
+                    s.step = start_resolve_flex(solver, s.line_base);
+                } else {
+                    s.step = FlexStep::Baselines {
+                        li: s.line_base,
+                        i: 0,
+                        waiting: false,
+                        line_checked: false,
+                    };
+                }
             }
             FlexStep::Baselines { .. } => {
                 if let Some(push) = align::step_children_baselines(solver, s, &mut child_out) {
                     return push;
                 }
                 let (lb, le) = (s.line_base as usize, s.line_end as usize);
+                // Leave column horizontal `ContentSize` probes unclamped so `HypCross` clamps once
+                // and detects narrowing without losing main-axis or row cross-height clamping.
+                if s.constants.is_column
+                    && s.input.run_mode == RunMode::ComputeSize
+                    && s.input.sizing_mode == SizingMode::ContentSize
+                    && s.input.axis == RequestedAxis::Horizontal
+                {
+                    s.constants.min_size = Size::NONE;
+                    s.constants.max_size = Size::NONE;
+                }
                 let total_line_cross = {
                     let sc = &mut solver.store.scratch;
                     let (items, lines) = (&mut sc.flex_items, &mut sc.flex_lines[lb..le]);
@@ -496,6 +572,15 @@ fn maybe_return_main_only(solver: &mut LayoutSolver<'_, '_>, s: &FlexResumeState
         RequestedAxis::Both => false,
     };
     if !main_req {
+        return None;
+    }
+    if !s.cross_remeasured
+        && s.constants.is_column
+        && !s.constants.is_wrap
+        && solver.store.scratch.flex_items[s.item_base as usize..s.item_end as usize]
+            .iter()
+            .any(|it| flexible::can_remeasure_clamped_cross(&s.constants, it))
+    {
         return None;
     }
     let size = Size::ZERO.with_main_axis(s.constants.dir, s.constants.container_size.main_axis(s.constants.dir));

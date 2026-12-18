@@ -14,7 +14,7 @@ use crate::types::{AlignItemsKeyword, AlignSelf, BoxSizing, LayoutOutput, Sizing
 use super::{AlgoConstants, BaseWait, FlexResumeState, FlexStep, measure_input};
 
 #[cfg_attr(not(feature = "size-lean"), inline(always))]
-fn stretched_cross_size(
+pub(super) fn stretched_cross_size(
     c: &AlgoConstants,
     align_self: AlignSelf,
     cross_style: Dimension,
@@ -340,7 +340,15 @@ fn longest_line_basis(sc: &SolverScratch, lb: usize, le: usize, dir: crate::type
                 .iter()
                 .map(|c| {
                     let pb = (c.padding + c.border).main_axis_sum(dir);
-                    (c.flex_basis.maybe_max(c.min_size.main_axis(dir)) + c.margin.main_axis_sum(dir)).max(pb)
+                    let mm = c.margin.main_axis_sum(dir);
+                    if c.flex_basis_is_definite {
+                        (c.flex_basis.maybe_max(c.min_size.main_axis(dir)) + mm).max(pb)
+                    } else {
+                        c.flex_basis
+                            .maybe_clamp(c.min_size.main_axis(dir), c.max_size.main_axis(dir))
+                            .max(pb)
+                            + mm
+                    }
                 })
                 .sum();
             total + sum_axis_gaps(gap, slice.len())
@@ -360,6 +368,82 @@ fn commit_outer_main(c: &mut AlgoConstants, raw_outer: f32) {
     c.container_size.set_main_axis(dir, outer);
     c.inner_container_size.set_main_axis(dir, inner);
     c.node_inner_size.set_main_axis(dir, Some(inner));
+}
+
+#[inline]
+pub(super) fn compute_flex_fraction(
+    diff: f32,
+    flex_grow: f32,
+    flex_shrink: f32,
+    inner_flex_basis: f32,
+) -> f32 {
+    if diff > 0.0 {
+        diff / 1.0_f32.max(flex_grow)
+    } else if diff < 0.0 {
+        let d = 1.0_f32.max(flex_shrink) * inner_flex_basis;
+        if d == 0.0 { 0.0 } else { diff / d }
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn flex_fraction_delta(flex_grow: f32, flex_shrink: f32, inner_flex_basis: f32, ff: f32) -> f32 {
+    if ff > 0.0 {
+        1.0_f32.max(flex_grow) * ff
+    } else if ff < 0.0 {
+        1.0_f32.max(flex_shrink) * inner_flex_basis * ff
+    } else {
+        0.0
+    }
+}
+
+pub(super) fn recompute_container_main_after_remeasure(
+    solver: &mut LayoutSolver<'_, '_>,
+    s: &mut FlexResumeState,
+) {
+    let dir = s.constants.dir;
+    let main_inset = s.constants.content_box_inset.main_axis_sum(dir);
+    let (lb, le) = (s.line_base as usize, s.line_end as usize);
+    let base_gap = solver.store.styles[s.node.0 as usize]
+        .gap()
+        .main_axis(dir)
+        .maybe_resolve(0.0)
+        .unwrap_or(0.0);
+    let raw_outer = match s.available_space.main_axis(dir) {
+        AvailableSpace::Definite(avail_main) => {
+            let sz = longest_line_basis(&solver.store.scratch, lb, le, dir, base_gap) + main_inset;
+            if le - lb > 1 { sz.max(avail_main) } else { sz }
+        }
+        AvailableSpace::MinContent if s.constants.is_wrap => {
+            longest_line_basis(&solver.store.scratch, lb, le, dir, base_gap) + main_inset
+        }
+        _ => {
+            let sc = &mut solver.store.scratch;
+            let mut main_size = 0.0f32;
+            for line in &sc.flex_lines[lb..le] {
+                let (ls, line_end) = (line.start as usize, line.end as usize);
+                let sum: f32 = sc.flex_items[ls..line_end]
+                    .iter_mut()
+                    .map(|it| {
+                        let sz = it.flex_basis
+                            + flex_fraction_delta(
+                                it.flex_grow,
+                                it.flex_shrink,
+                                it.inner_flex_basis,
+                                it.content_flex_fraction,
+                            );
+                        it.outer_target_size.set_main_axis(dir, sz);
+                        it.target_size.set_main_axis(dir, sz);
+                        sz
+                    })
+                    .sum();
+                main_size = main_size.max(sum + sum_axis_gaps(base_gap, line_end - ls));
+            }
+            main_size + main_inset
+        }
+    };
+    commit_outer_main(&mut s.constants, raw_outer);
 }
 
 pub(super) fn step_container_main_size(
@@ -383,10 +467,10 @@ pub(super) fn step_container_main_size(
         let line = solver.store.scratch.flex_lines[*li as usize];
         if *i < line.end {
             let idx = *i as usize;
-            let (node, style_min, style_pref, style_max, fb, ifb, fg, fs, rmin, mm, pb, is_scroll, isz, isz_style, imin, imax, ar, aself, mc, m_auto) = {
+            let (node, style_min, style_pref, style_max, fb, fb_def, ifb, fg, fs, rmin, mm, pb, is_scroll, isz, isz_style, imin, imax, ar, aself, mc, m_auto) = {
                 let it = &solver.store.scratch.flex_items[idx];
                 (it.node, it.min_size.main_axis(dir), it.size.main_axis(dir), it.max_size.main_axis(dir),
-                 it.flex_basis, it.inner_flex_basis, it.flex_grow, it.flex_shrink, it.resolved_minimum_main_size,
+                 it.flex_basis, it.flex_basis_is_definite, it.inner_flex_basis, it.flex_grow, it.flex_shrink, it.resolved_minimum_main_size,
                  it.margin.main_axis_sum(dir), (it.padding + it.border).main_axis_sum(dir), it.is_scroll_container(),
                  it.size, it.size_style, it.min_size, it.max_size, it.aspect_ratio, it.align_self, it.margin.cross_axis_sum(dir),
                  it.margin_is_auto)
@@ -404,9 +488,28 @@ pub(super) fn step_container_main_size(
                 let min_m = style_min.maybe_max(fb_min).or(fb_min).unwrap_or(rmin).max(rmin);
                 let max_m = style_max.maybe_min(fb_max).or(fb_max).unwrap_or(f32::INFINITY);
                 match (min_m, style_pref, max_m) {
-                    (mn, Some(pref), mx) if mx <= mn || mx <= pref => pref.min(mx).max(mn) + mm,
-                    (mn, _, mx) if mx <= mn => mn + mm,
-                    _ if is_scroll => fb + mm,
+                    (mn, Some(pref), mx) if mx <= mn || mx <= pref => {
+                        let pref = pref.min(mx).max(mn);
+                        (if fb_def {
+                            pref
+                        } else {
+                            pref.maybe_clamp(style_min, style_max).max(pb)
+                        }) + mm
+                    }
+                    (mn, _, mx) if mx <= mn => {
+                        (if fb_def {
+                            mn
+                        } else {
+                            mn.maybe_clamp(style_min, style_max).max(pb)
+                        }) + mm
+                    }
+                    _ if is_scroll => {
+                        (if fb_def {
+                            fb
+                        } else {
+                            fb.maybe_clamp(style_min, style_max).max(pb)
+                        }) + mm
+                    }
                     (_, Some(pref), _) => {
                         let inner = pref.max(pb);
                         if c.is_row { (inner + mm).maybe_clamp(style_min, style_max) } else { (inner.max(fb) + mm).maybe_clamp(style_min, style_max) }
@@ -450,29 +553,20 @@ pub(super) fn step_container_main_size(
                     }
                 }
             };
-            let diff = contrib - fb;
-            solver.store.scratch.flex_items[idx].content_flex_fraction = if diff > 0.0 {
-                diff / 1.0_f32.max(fg)
-            } else if diff < 0.0 {
-                let d = 1.0_f32.max(fs) * ifb;
-                if d == 0.0 { 0.0 } else { diff / d }
-            } else {
-                0.0
-            };
+            solver.store.scratch.flex_items[idx].content_flex_fraction =
+                compute_flex_fraction(contrib - fb, fg, fs, ifb);
             *i += 1;
         } else {
             let (ls, le) = (line.start as usize, line.end as usize);
             let sum: f32 = solver.store.scratch.flex_items[ls..le]
                 .iter_mut()
                 .map(|it| {
-                    let ff = it.content_flex_fraction;
-                    let dc = if ff > 0.0 {
-                        1.0_f32.max(it.flex_grow) * ff
-                    } else if ff < 0.0 {
-                        1.0_f32.max(it.flex_shrink) * it.inner_flex_basis * ff
-                    } else {
-                        0.0
-                    };
+                    let dc = flex_fraction_delta(
+                        it.flex_grow,
+                        it.flex_shrink,
+                        it.inner_flex_basis,
+                        it.content_flex_fraction,
+                    );
                     let sz = it.flex_basis + dc;
                     it.outer_target_size.set_main_axis(dir, sz);
                     it.target_size.set_main_axis(dir, sz);
