@@ -18,7 +18,7 @@ thread_local! {
 use selection::line_stops;
 pub(crate) use selection::{
     RangeBoxCache, clamp_adjacent_line_overlaps_by, for_each_pill_box,
-    for_each_pill_box_with_lookup, range_boxes_unclamped,
+    for_each_pill_box_with_lookup, range_boxes_into, range_boxes_unclamped,
 };
 #[doc(hidden)]
 pub use selection::{range_boxes, space_ahead, visual_step};
@@ -776,3 +776,7 @@ mod stops_tests;
 #[cfg(test)]
 #[path = "cursor/fast_path_tests.rs"]
 mod fast_path_tests;
+
+#[cfg(test)]
+#[path = "cursor/range_boxes_tests.rs"]
+mod range_boxes_tests;

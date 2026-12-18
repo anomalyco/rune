@@ -129,16 +129,21 @@ impl TextFlow<'_> {
         let mut line_tops: Vec<f64> = Vec::new();
         if a >= b { return out; }
         let mut shape_budget = super::waiting::MAX_RANGE_SHAPED_LINES;
+        let (mut boxes_scratch, mut intervals_scratch) = (Vec::new(), Vec::new());
         for p in pl.paragraph_window(a, b) {
             if !p.shaped && !p.is_blank() {
                 super::waiting::push_range_boxes(pl, &p, a, b, &mut out, &mut line_tops, &mut shape_budget);
                 continue;
             }
             let (y, base_line) = (p.y as f64, pl.paragraph_line_offset(p.index));
-            let mut boxes = p.clip(a, b).map_or_else(Vec::new, |(sa, sb)| range_boxes(p.layout, sa, sb, pill_boxes));
-            self.push_newline_box(pl, &p, a, b, &mut boxes);
+            if let Some((sa, sb)) = p.clip(a, b) {
+                cursor::range_boxes_into(p.layout, sa, sb, pill_boxes, &mut boxes_scratch, &mut intervals_scratch);
+            } else {
+                boxes_scratch.clear();
+            }
+            self.push_newline_box(pl, &p, a, b, &mut boxes_scratch);
             let blank = p.is_blank();
-            for (mut bb, i) in boxes {
+            for (mut bb, i) in boxes_scratch.drain(..) {
                 bb.x0 += p.x; bb.x1 += p.x; bb.y0 += p.y; bb.y1 += p.y;
                 let (base, top) = if blank {
                     (pl.blank_box[0], y)
@@ -160,9 +165,19 @@ impl TextFlow<'_> {
     /// covering content bytes `a..b`, matching Blink's `Range::getBoundingClientRect()`. Falls
     /// back to the line box when no glyph run overlaps the range.
     pub fn inline_range_boxes(self, a: usize, b: usize) -> Vec<BoundingBox> {
-        let piece_boxes = |l: &BrokenParagraph, sa: usize, sb: usize, x_off: f64, y_off: f64, out: &mut Vec<BoundingBox>| {
+        fn piece_boxes(
+            l: &BrokenParagraph,
+            sa: usize,
+            sb: usize,
+            boxes: &mut Vec<(BoundingBox, usize)>,
+            intervals: &mut Vec<(f64, f64, f64, f64)>,
+            out: &mut Vec<BoundingBox>,
+            mut line_offset: impl FnMut(usize) -> Option<(f32, f32)>,
+        ) {
+            cursor::range_boxes_into(l, sa, sb, false, boxes, intervals);
             let mut pill_lookup = None;
-            for (bb, line_idx) in range_boxes(l, sa, sb, false) {
+            for (bb, line_idx) in boxes.drain(..) {
+                let Some((x_off, y_off)) = line_offset(line_idx) else { continue };
                 let (mut y0, mut y1) = (bb.y0, bb.y1);
                 if let Some(line) = l.get(line_idx) {
                     let (bx0, bx1) = (bb.x0, bb.x1);
@@ -200,29 +215,23 @@ impl TextFlow<'_> {
                         y1 = max_y;
                     }
                 }
-                out.push(BoundingBox::new(bb.x0 + x_off as f32, y0 + y_off as f32, bb.x1 + x_off as f32, y1 + y_off as f32));
+                out.push(BoundingBox::new(bb.x0 + x_off, y0 + y_off, bb.x1 + x_off, y1 + y_off));
             }
-        };
+        }
         let mut out = Vec::new();
         if a >= b {
             return out;
         }
+        let (mut boxes_scratch, mut intervals_scratch) = (Vec::new(), Vec::new());
         match self {
             TextFlow::Custom(c) => return c.inline_range_boxes(a, b),
-            TextFlow::Single(l) => piece_boxes(l, a, b, 0.0, 0.0, &mut out),
+            TextFlow::Single(l) => {
+                piece_boxes(l, a, b, &mut boxes_scratch, &mut intervals_scratch, &mut out, |_| Some((0.0, 0.0)));
+            }
             TextFlow::Columns(cl) => {
-                let mut raw = Vec::new();
-                piece_boxes(&cl.layout, a, b, 0.0, 0.0, &mut raw);
-                let line_indices: Vec<usize> = range_boxes(&cl.layout, a, b, false).into_iter().map(|(_, li)| li).collect();
-                for (mut bb, li) in raw.into_iter().zip(line_indices) {
-                    let Some(col) = cl.column_for_line(li) else { continue };
-                    let (x, y) = (col.x, col.y_offset);
-                    bb.x0 += x;
-                    bb.x1 += x;
-                    bb.y0 += y;
-                    bb.y1 += y;
-                    out.push(bb);
-                }
+                piece_boxes(&cl.layout, a, b, &mut boxes_scratch, &mut intervals_scratch, &mut out, |line_idx| {
+                    cl.column_for_line(line_idx).map(|c| (c.x, c.y_offset))
+                });
             }
             TextFlow::Paragraphs(pl) => {
                 let mut shape_budget = super::waiting::MAX_RANGE_SHAPED_LINES;
@@ -230,7 +239,7 @@ impl TextFlow<'_> {
                     if !p.shaped && !p.is_blank() {
                         super::waiting::push_inline_boxes(pl, &p, a, b, &mut out, &mut shape_budget);
                     } else if let Some((sa, sb)) = p.clip(a, b) {
-                        piece_boxes(p.layout, sa, sb, p.x as f64, p.y as f64, &mut out);
+                        piece_boxes(p.layout, sa, sb, &mut boxes_scratch, &mut intervals_scratch, &mut out, |_| Some((p.x, p.y)));
                     }
                 }
             }

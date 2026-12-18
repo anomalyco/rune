@@ -77,6 +77,8 @@ impl SpanResult {
 struct WaitingScratch {
     out: Vec<(BoundingBox, f32, usize)>,
     tops: Vec<f64>,
+    boxes: Vec<(BoundingBox, usize)>,
+    intervals: Vec<(f64, f64, f64, f64)>,
     budget: usize,
     budget_used: bool,
 }
@@ -87,6 +89,8 @@ impl WaitingScratch {
         Self {
             out: Vec::new(),
             tops: Vec::new(),
+            boxes: Vec::new(),
+            intervals: Vec::new(),
             budget,
             budget_used: false,
         }
@@ -128,13 +132,16 @@ fn para_boxes_fallback(
     a: usize,
     b: usize,
     pill_boxes: bool,
+    ws: &mut WaitingScratch,
 ) -> SpanResult {
     let flow = TextFlow::Paragraphs(pl);
-    let mut boxes = p.clip(a, b).map_or_else(Vec::new, |(sa, sb)| {
-        range_boxes(p.layout, sa, sb, pill_boxes)
-    });
-    flow.push_newline_box(pl, p, a, b, &mut boxes);
-    fold_line_boxes(boxes.into_iter().map(|(mut bb, li)| {
+    if let Some((sa, sb)) = p.clip(a, b) {
+        cursor::range_boxes_into(p.layout, sa, sb, pill_boxes, &mut ws.boxes, &mut ws.intervals);
+    } else {
+        ws.boxes.clear();
+    }
+    flow.push_newline_box(pl, p, a, b, &mut ws.boxes);
+    fold_line_boxes(ws.boxes.drain(..).map(|(mut bb, li)| {
         bb.x0 += p.x;
         bb.x1 += p.x;
         bb.y0 += p.y;
@@ -268,7 +275,7 @@ fn para_bounds(
     {
         return res;
     }
-    para_boxes_fallback(pl, &p, a, b, pill_boxes)
+    para_boxes_fallback(pl, &p, a, b, pill_boxes, ws)
 }
 
 #[inline]
