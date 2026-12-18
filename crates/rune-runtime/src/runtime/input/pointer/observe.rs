@@ -48,13 +48,13 @@ fn classify_action(action: &Action) -> (PointerHandled, bool, Option<&str>) {
         | Action::SecondaryPress(p, ..)
         | Action::LinkSecondary(p, ..)
         | Action::Drag(p, ..)
-        | Action::DragRepeat(p, ..)
         | Action::DragStart(p)
-        | Action::DragEnd(p, _)
-        | Action::EdgeDrag(p, _)
         | Action::LongPress(p, _)
         | Action::LongPressDrag(p, _) => (PointerHandled::Handler, false, Some(p.as_str())),
-        Action::PointerMove(p, _) => (PointerHandled::Handler, false, Some(p.as_str())),
+        Action::PointerMove(p, _)
+        | Action::DragRepeat(p, ..)
+        | Action::DragEnd(p, _)
+        | Action::EdgeDrag(p, _) => (PointerHandled::Handler, false, Some(p.as_str())),
         Action::GestureArena(ev) => (PointerHandled::Handler, false, Some(ev.path.as_str())),
         Action::AppDrag(..) => (PointerHandled::Handler, false, None),
         // Queued wheel actions can be declined by `on_wheel` handlers; classify them after dispatch.
@@ -71,8 +71,8 @@ fn classify_action(action: &Action) -> (PointerHandled, bool, Option<&str>) {
         | Action::FieldMenu(p, ..)
         | Action::SelectionChange(p, _)
         | Action::Dismiss(p)
-        | Action::ScrimWheelDismiss(p)
         | Action::A11y(p, _) => (PointerHandled::BuiltIn, false, Some(p.as_str())),
+        Action::ScrimWheelDismiss(p) => (PointerHandled::BuiltIn, false, Some(p.as_str())),
         Action::HandleDrag(..)
         | Action::TextDrag(..)
         | Action::SecondaryRepost { .. }

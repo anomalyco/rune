@@ -24,7 +24,6 @@ impl RuntimeCore {
                 true
             }};
         }
-        let repeat = matches!(action, Action::DragRepeat(..));
         match action {
             Action::WindowFocus(focused) => {
                 let mut cues_changed = false;
@@ -357,45 +356,9 @@ impl RuntimeCore {
                 }
             }
             Action::SecondaryRepost { inner } => self.run_secondary_repost(app, *inner, one),
-            Action::Drag(path, mut d, button) | Action::DragRepeat(path, mut d, button) => {
-                let gone = (d.phase == Phase::Up)
-                    .then(|| self.pointer.take_drag_gone(&path))
-                    .flatten();
-                let Some(f) = gone
-                    .or_else(|| self.node(&path).and_then(|n| n.handlers.on_drag.clone()))
-                    .or_else(|| {
-                        self.pointer
-                            .press_held()
-                            .filter(|h| h.path == path && self.virtual_drag_alive(&path))
-                            .and_then(|h| h.drag_handler.clone())
-                    })
-                    .or_else(|| {
-                        (d.phase == Phase::Move)
-                            .then(|| self.pointer.peek_drag_gone(&path))
-                            .flatten()
-                    })
-                else {
-                    return false;
-                };
-                one.button = button;
-                one.drag_repeat = repeat;
-                let saved = (
-                    self.pointer.drag_data(),
-                    self.pointer.drag_data_xy(),
-                    self.pointer.drag_data_rect(),
-                );
-                let (data, data_xy, data_rect) =
-                    invoke_drag(app, &mut d, saved, |s, d, tx| f(s, d, tx), one);
-                self.pointer.set_drag_data(data);
-                self.pointer.set_drag_data_xy(data_xy);
-                self.pointer.set_drag_data_rect(data_rect);
-                if let Some(after) = one.take_cold(|cold| &mut cold.drag_repeat_after) {
-                    self.arm_press_repeat(&path, after);
-                }
-                if d.phase != Phase::Move {
-                    log_event!(self, "drag {:?} {path}", d.phase);
-                }
-                true
+            Action::Drag(path, d, button) => self.dispatch_drag(app, &path, d, button, false, one),
+            Action::DragRepeat(path, d, button) => {
+                self.dispatch_drag(app, &path, d, button, true, one)
             }
             Action::EdgeDrag(path, mut d) => {
                 let gone = (d.phase == Phase::Up && d.cancelled)
@@ -616,5 +579,54 @@ impl RuntimeCore {
             Action::HostBlur(exit) => self.host_blur(app, exit, one),
             Action::A11y(path, act) => self.run_a11y(app, path, act, one),
         }
+    }
+
+    fn dispatch_drag(
+        &mut self,
+        app: &mut dyn AppDriver,
+        path: &str,
+        mut d: Drag,
+        button: crate::PointerButton,
+        repeat: bool,
+        one: &mut Tx,
+    ) -> bool {
+        let gone = (d.phase == Phase::Up)
+            .then(|| self.pointer.take_drag_gone(path))
+            .flatten();
+        let Some(f) = gone
+            .or_else(|| self.node(path).and_then(|n| n.handlers.on_drag.clone()))
+            .or_else(|| {
+                self.pointer
+                    .press_held()
+                    .filter(|h| h.path == path && self.virtual_drag_alive(path))
+                    .and_then(|h| h.drag_handler.clone())
+            })
+            .or_else(|| {
+                (d.phase == Phase::Move)
+                    .then(|| self.pointer.peek_drag_gone(path))
+                    .flatten()
+            })
+        else {
+            return false;
+        };
+        one.button = button;
+        one.drag_repeat = repeat;
+        let saved = (
+            self.pointer.drag_data(),
+            self.pointer.drag_data_xy(),
+            self.pointer.drag_data_rect(),
+        );
+        let (data, data_xy, data_rect) =
+            invoke_drag(app, &mut d, saved, |s, d, tx| f(s, d, tx), one);
+        self.pointer.set_drag_data(data);
+        self.pointer.set_drag_data_xy(data_xy);
+        self.pointer.set_drag_data_rect(data_rect);
+        if let Some(after) = one.take_cold(|cold| &mut cold.drag_repeat_after) {
+            self.arm_press_repeat(path, after);
+        }
+        if d.phase != Phase::Move {
+            log_event!(self, "drag {:?} {path}", d.phase);
+        }
+        true
     }
 }

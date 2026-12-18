@@ -646,7 +646,7 @@ fn drag_end_chains_flags_after_os_text_move() {
         let (core, mut app) = rt.split_mut();
         core.run_action(
             &mut app,
-            super::Action::DragEnd(start.path.clone(), crate::DragOutcome::Moved),
+            super::Action::DragEnd(start.path.clone().into(), crate::DragOutcome::Moved),
             None,
             None,
             &mut move_tx,
@@ -663,7 +663,7 @@ fn drag_end_chains_flags_after_os_text_move() {
         let (core, mut app) = rt.split_mut();
         core.run_action(
             &mut app,
-            super::Action::DragEnd(start.path, crate::DragOutcome::Copied),
+            super::Action::DragEnd(start.path.into(), crate::DragOutcome::Copied),
             None,
             None,
             &mut copy_tx,

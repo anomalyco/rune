@@ -27,7 +27,7 @@ impl Gesture {
     /// Prunes a queued phased gesture after a reentrant `cancel_pointer()`, preserving the first
     /// `Ended` for each channel still owning an unended `Began` (for example when both fingers
     /// lifted before frame dispatch) and redirecting it to that owner with `cancelled = true`.
-    #[doc(hidden)] pub fn retain_after_cancel(&mut self, chain: &mut Vec<String>, unended: Option<&mut capture::GestureOwners>) -> bool {
+    #[doc(hidden)] pub fn retain_after_cancel(&mut self, chain: &mut Vec<types::NodePath>, unended: Option<&mut capture::GestureOwners>) -> bool {
         let (channel, phase, cancelled) = match self {
             Self::TouchWheel(ev) => (PhasedChannel::TouchWheel, ev.phase, &mut ev.cancelled),
             Self::Rotate(ev) => (PhasedChannel::Rotate, ev.phase, &mut ev.cancelled),
@@ -176,14 +176,14 @@ impl RuntimeCore {
         if let Some(i) = self.modal_blocking_point(ev.x, ev.y)
             && self.tree.nodes[i].handlers.modal.as_ref().is_some_and(|m| m.wheel_outside && m.dismiss.is_some())
         {
-            Some(action::WheelRepostTarget::Modal { modal: self.tree.nodes[i].path.to_string(), outer: self.outer_modal_path(i) })
+            Some(action::WheelRepostTarget::Modal { modal: self.tree.nodes[i].path.clone(), outer: self.outer_modal_path(i).map(Into::into) })
         } else if let Some(i) = self.chain_start(ev.x, ev.y)
             && self.tree.nodes[i].focus.get().is_some_and(|f| f.wheel_dismiss)
             && self.tree.nodes[i].handlers.get().is_some_and(|h| h.on_press.is_some())
             && !self.covered_by_overlay_above(i, ev.x, ev.y)
         {
-            let outer = self.active_modal().map(|m| self.tree.nodes[m].path.to_string());
-            Some(action::WheelRepostTarget::Scrim { scrim: self.tree.nodes[i].path.to_string(), outer })
+            let outer = self.active_modal().map(|m| self.tree.nodes[m].path.clone());
+            Some(action::WheelRepostTarget::Scrim { scrim: self.tree.nodes[i].path.clone(), outer })
         } else {
             None
         }
@@ -204,7 +204,7 @@ impl RuntimeCore {
         match &target {
             action::WheelRepostTarget::Modal { modal, .. } => {
                 if !self.frame.queue.iter().any(|a| matches!(a, Action::Dismiss(p) if p == modal)) {
-                    self.frame.queue.push(Action::Dismiss(modal.clone()));
+                    self.frame.queue.push(Action::Dismiss(modal.as_str().to_owned()));
                 }
             }
             action::WheelRepostTarget::Scrim { scrim, .. } => {
@@ -406,7 +406,7 @@ impl RuntimeCore {
             None if dy != 0.0 => (dy / PINCH_WHEEL, None),
             None => return false,
         };
-        if !delta.is_finite() || self.gesture_chain(x, y, |g| g.magnify.is_some()).is_empty() {
+        if !delta.is_finite() || !self.has_gesture_in_chain(x, y, |g| g.magnify.is_some()) {
             return false;
         }
         self.magnify_event(MagnifyEvent::new(delta).at(x, y).wheel(true).ticks(ticks));
@@ -443,10 +443,10 @@ impl RuntimeCore {
     fn dispatch_phased_chain(
         &mut self,
         app: &mut dyn AppDriver,
-        chain: &[String],
+        chain: &[types::NodePath],
         tx: &mut Tx,
         call: &impl Fn(&mut Self, &mut dyn AppDriver, &str, &mut Tx) -> Option<bool>,
-    ) -> Option<String> {
+    ) -> Option<types::NodePath> {
         for path in chain {
             if call(self, app, path, tx) == Some(true) {
                 return Some(path.clone());
@@ -460,7 +460,7 @@ impl RuntimeCore {
         app: &mut dyn AppDriver,
         channel: PhasedChannel,
         phase: GesturePhase,
-        chain: &[String],
+        chain: &[types::NodePath],
         tx: &mut Tx,
         call: impl Fn(&mut Self, &mut dyn AppDriver, &str, &mut Tx) -> Option<bool>,
     ) -> bool {
@@ -494,7 +494,7 @@ impl RuntimeCore {
         }
     }
 
-    #[doc(hidden)] pub fn run_gesture(&mut self, app: &mut dyn AppDriver, chain: Vec<String>, gesture: Gesture, tx: &mut Tx) -> bool {
+    #[doc(hidden)] pub fn run_gesture(&mut self, app: &mut dyn AppDriver, chain: Vec<types::NodePath>, gesture: Gesture, tx: &mut Tx) -> bool {
         match gesture {
             Gesture::TouchWheel(ev) => {
                 let took = self.run_phased_gesture(app, PhasedChannel::TouchWheel, ev.phase, &chain, tx, |rt, app, path, tx| {
@@ -561,16 +561,15 @@ impl RuntimeCore {
     /// (`El::on_rotate`). Used on Safari/WebKit so `gesturestart` / `gesturechange` only
     /// prevents native browser pinch-zoom when a Rune element actually claims the gesture.
     #[cfg_attr(not(any(target_arch = "wasm32", any(test, feature = "test-helpers"))), allow(dead_code))]
-    #[doc(hidden)] pub fn has_magnify_or_rotate(&self, x: f32, y: f32) -> bool {
-        let mut at = self.chain_start(x, y);
+    #[doc(hidden)] pub fn has_magnify_or_rotate(&self, x: f32, y: f32) -> bool { self.has_gesture_in_chain(x, y, |g| g.magnify.is_some() || g.rotate.is_some()) }
+
+    /// Whether an allowed, non-exiting element under `(x, y)` has a handler `has` picks.
+    #[doc(hidden)] pub fn has_gesture_in_chain(&self, x: f32, y: f32, has: impl Fn(&CanvasInput) -> bool) -> bool { self.has_gesture_in_chain_from(self.chain_start(x, y), has) }
+
+    pub(super) fn has_gesture_in_chain_from(&self, mut at: Option<usize>, has: impl Fn(&CanvasInput) -> bool) -> bool {
         while let Some(i) = at {
             if self.subtree_exiting(i) || !self.allowed(i) { break; }
-            if !self.node_disabled(i)
-                && self.tree.nodes[i].handlers.gestures.as_deref()
-                    .is_some_and(|g| g.magnify.is_some() || g.rotate.is_some())
-            {
-                return true;
-            }
+            if !self.node_disabled(i) && self.tree.nodes[i].handlers.gestures.as_deref().is_some_and(&has) { return true; }
             at = self.tree.nodes[i].parent();
         }
         false
@@ -578,19 +577,19 @@ impl RuntimeCore {
 
     /// The elements under window point (x, y) with a handler `has` picks, innermost first,
     /// walking every ancestor up to the root (or open modal) past scroll views.
-    #[doc(hidden)] pub fn gesture_chain(&self, x: f32, y: f32, has: impl Fn(&CanvasInput) -> bool) -> Vec<String> {
+    #[doc(hidden)] pub fn gesture_chain(&self, x: f32, y: f32, has: impl Fn(&CanvasInput) -> bool) -> Vec<types::NodePath> {
         self.gesture_chain_from(self.chain_start(x, y), has)
     }
 
     /// [`Self::gesture_chain`] from a start already found.
-    #[doc(hidden)] pub fn gesture_chain_from(&self, start: Option<usize>, has: impl Fn(&CanvasInput) -> bool) -> Vec<String> {
+    #[doc(hidden)] pub fn gesture_chain_from(&self, start: Option<usize>, has: impl Fn(&CanvasInput) -> bool) -> Vec<types::NodePath> {
         let mut chain = Vec::new();
         let mut at = start;
         while let Some(i) = at {
             if self.subtree_exiting(i) || !self.allowed(i) { break; }
             let n = &self.tree.nodes[i];
             if !self.node_disabled(i) && n.handlers.gestures.as_deref().is_some_and(&has) {
-                chain.push(n.path.to_string());
+                chain.push(n.path.clone());
             }
             at = n.parent();
         }

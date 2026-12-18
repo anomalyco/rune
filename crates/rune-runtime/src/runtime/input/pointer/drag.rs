@@ -305,7 +305,7 @@ impl RuntimeCore {
     /// behind its start, so `on_drag_start` is always followed by `on_drag_end`.
     #[doc(hidden)] pub fn drop_drag_out_request(&mut self) {
         if let Some(start) = self.pointer.drag_out_request.take() {
-            self.frame.queue.push(Action::DragEnd(start.path, crate::DragOutcome::Cancelled));
+            self.frame.queue.push(Action::DragEnd(start.path.into(), crate::DragOutcome::Cancelled));
         }
     }
 

@@ -232,7 +232,7 @@ impl RuntimeCore {
             || matches!(self.scroll.wheel_owner(), WheelOwner::Handler(_))
             || self.scroll.wheel_forward_of(gesture).is_some()
             || self.wheel_queued(Some(gesture))
-            || !self.gesture_chain_from(start_node, |g| g.wheel.is_some()).is_empty()
+            || self.has_gesture_in_chain_from(start_node, |g| g.wheel.is_some())
         {
             return true;
         }
@@ -365,7 +365,7 @@ impl RuntimeCore {
         &mut self,
         app: &mut dyn AppDriver,
         gesture: Attempt,
-        chain: Option<Vec<String>>,
+        chain: Option<Vec<types::NodePath>>,
         ev: WheelEvent,
         phased: bool,
         tx: &mut Tx,
@@ -378,7 +378,7 @@ impl RuntimeCore {
         &mut self,
         app: &mut dyn AppDriver,
         gesture: Attempt,
-        chain: Option<Vec<String>>,
+        chain: Option<Vec<types::NodePath>>,
         ev: WheelEvent,
         phased: bool,
         tx: &mut Tx,
@@ -402,7 +402,7 @@ impl RuntimeCore {
             return false;
         }
         let mut commit = WheelCommit::default();
-        let mut visited: Vec<String> = Vec::new();
+        let mut visited: Vec<types::NodePath> = Vec::new();
         let outcome = match self.scroll.wheel_owner_of(gesture).cloned() {
             Some(WheelOwner::Handler(path)) => {
                 match self.call_wheel(app, &path, ev, tx, &mut commit) {
@@ -418,7 +418,7 @@ impl RuntimeCore {
                         self.forward_wheel_target(gesture, from, &path, &key, ev, event, phased)
                     }
                     WheelCall::Release => {
-                        visited.push(path);
+                        visited.push(path.into());
                         self.reset_released_wheel(gesture);
                         let live = self.gesture_chain(ev.x, ev.y, |g| g.wheel.is_some());
                         self.dispatch_wheel_chain(
@@ -433,7 +433,7 @@ impl RuntimeCore {
                         )
                     }
                     WheelCall::Declined => {
-                        visited.push(path.clone());
+                        visited.push(path.as_str().into());
                         self.scroll.set_wheel_owner(gesture, WheelOwner::default());
                         let parent = self
                             .live_index(&path)
@@ -529,12 +529,12 @@ impl RuntimeCore {
         &mut self,
         app: &mut dyn AppDriver,
         gesture: Attempt,
-        mut chain: Vec<String>,
+        mut chain: Vec<types::NodePath>,
         ev: WheelEvent,
         phased: bool,
         tx: &mut Tx,
         commit: &mut WheelCommit,
-        visited: &mut Vec<String>,
+        visited: &mut Vec<types::NodePath>,
     ) -> WheelOutcome {
         loop {
             let mut restarted = false;
@@ -549,7 +549,7 @@ impl RuntimeCore {
                             .then(|| self.live_index(&path))
                             .flatten();
                         self.scroll
-                            .set_wheel_owner(gesture, WheelOwner::Handler(path));
+                            .set_wheel_owner(gesture, WheelOwner::Handler(path.into()));
                         return WheelOutcome::Taken(target);
                     }
                     WheelCall::Forward { from, key, event } => {
