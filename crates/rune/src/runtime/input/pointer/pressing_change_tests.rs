@@ -599,3 +599,186 @@ fn clear_for_stage_teardown_balances_delivered_true_and_drops_undelivered_true()
     rt.frame(1.0 / 60.0);
     assert!(rt.state.events.is_empty());
 }
+
+#[test]
+fn pressing_tracks_bounds_emits_drag_out_reenter_and_still_fires_on_press_past_slop() {
+    #[derive(Default)]
+    struct State {
+        events: Vec<bool>,
+        presses: usize,
+    }
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        col().size(300.0, 200.0).child(
+            el().key("btn")
+                .size(100.0, 40.0)
+                .pressing_tracks_bounds()
+                .on_pressing_change(|s: &mut State, down, _| {
+                    s.events.push(down);
+                })
+                .on_press(|s: &mut State| {
+                    s.presses += 1;
+                }),
+        )
+    }
+    let mut rt = Runtime::new(State::default(), view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    rt.pointer_down(20.0, 20.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.events, [true]);
+
+    // Drag well past CLICK_SLOP outside the button bounds.
+    rt.pointer_move(200.0, 20.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.events, [true, false]);
+
+    // Re-enter and release inside: active turns true, then false, and on_press still fires.
+    rt.pointer_move(50.0, 20.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.events, [true, false, true]);
+
+    rt.pointer_up(50.0, 20.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.events, [true, false, true, false]);
+    assert_eq!(rt.state.presses, 1);
+
+    // Releasing outside does not emit a duplicate false.
+    rt.state.events.clear();
+    rt.pointer_down(20.0, 20.0);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(200.0, 20.0);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(200.0, 20.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.events, [true, false]);
+    assert_eq!(rt.state.presses, 1);
+}
+
+#[test]
+fn press_group_and_reduced_motion_snap_and_inset_scope_to_inner_face() {
+    use crate::runtime::motion::props::{P_PRESS_SCALE, P_PRESS_SCALE_Y};
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(300.0, 200.0).child(
+            row()
+                .key("outer")
+                .size(140.0, 40.0)
+                .press_group()
+                .on_press(|_: &mut ()| {})
+                .child(
+                    el().key("face")
+                        .size(100.0, 40.0)
+                        .group_press_inset(2.0, 1.0)
+                        .press_scale_snap_reduced_motion(true),
+                )
+                .child(el().key("label").size(40.0, 20.0)),
+        )
+    }
+    let mut rt = Runtime::new((), view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.0);
+
+    let id_of = |r: &Runtime<()>, k: &str| {
+        r.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap().id
+    };
+    let (outer, face, label) = (id_of(&rt, "outer"), id_of(&rt, "face"), id_of(&rt, "label"));
+
+    rt.pointer_move(10.0, 10.0);
+    rt.pointer_down(10.0, 10.0);
+    rt.frame(0.0);
+    let sx = rt.core().scene.get(face, P_PRESS_SCALE).unwrap_or(1.0);
+    let sy = rt.core().scene.get(face, P_PRESS_SCALE_Y).unwrap_or(1.0);
+    assert!((sx - 0.96).abs() < 1e-4, "expected sx=0.96 for 2pt inset on 100pt width, got {sx}");
+    assert!((sy - 0.95).abs() < 1e-4, "expected sy=0.95 for 1pt inset on 40pt height, got {sy}");
+    assert_eq!(rt.core().scene.get(outer, P_PRESS_SCALE).unwrap_or(1.0), 1.0);
+    assert_eq!(rt.core().scene.get(label, P_PRESS_SCALE).unwrap_or(1.0), 1.0);
+
+    rt.pointer_up(10.0, 10.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().scene.get(face, P_PRESS_SCALE).unwrap_or(1.0), 1.0);
+    assert_eq!(rt.core().scene.get(face, P_PRESS_SCALE_Y).unwrap_or(1.0), 1.0);
+}
+
+#[test]
+fn pressing_tracks_bounds_drains_same_frame_drag_out_reenter_release() {
+    #[derive(Default)]
+    struct State {
+        events: Vec<bool>,
+        presses: usize,
+    }
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        col().size(300.0, 200.0).child(
+            el().key("btn")
+                .size(100.0, 40.0)
+                .pressing_tracks_bounds()
+                .on_pressing_change(|s: &mut State, down, _| s.events.push(down))
+                .on_press(|s: &mut State| s.presses += 1),
+        )
+    }
+    let mut rt = Runtime::new(State::default(), view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    rt.pointer_down(20.0, 20.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.events, [true]);
+
+    // Queue false -> true -> false before the next frame drains.
+    rt.pointer_move(200.0, 20.0);
+    rt.pointer_move(50.0, 20.0);
+    rt.pointer_up(50.0, 20.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.events, [true, false, true, false]);
+    assert_eq!(rt.state.presses, 1);
+
+    // Queue drag-out + release outside within one frame: must not emit duplicate false.
+    rt.state.events.clear();
+    rt.pointer_down(20.0, 20.0);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(200.0, 20.0);
+    rt.pointer_up(200.0, 20.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.events, [true, false]);
+    assert_eq!(rt.state.presses, 1);
+}
+
+#[test]
+fn press_scale_inset_rejects_invalid_dims_and_clears_active_scale_track() {
+    use crate::runtime::motion::props::{P_PRESS_SCALE, P_PRESS_SCALE_Y};
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(300.0, 200.0).child(
+            el().key("btn")
+                .size(100.0, 40.0)
+                .press_scale_inset(2.0, 1.0)
+                .press_scale_snap_reduced_motion(true)
+                .on_press(|_: &mut ()| {}),
+        )
+    }
+    let mut rt = Runtime::new((), view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.0);
+
+    let idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("btn")).unwrap();
+    let id = rt.tree.nodes[idx].id;
+    rt.pointer_move(10.0, 10.0);
+    rt.pointer_down(10.0, 10.0);
+    rt.frame(0.0);
+    assert!(rt.core().scene.get(id, P_PRESS_SCALE).unwrap_or(1.0) < 1.0);
+    assert!(rt.core().scene.get(id, P_PRESS_SCALE_Y).unwrap_or(1.0) < 1.0);
+
+    for bad in [
+        [0.0, 0.0, f32::INFINITY, 40.0],
+        [0.0, 0.0, 100.0, f32::INFINITY],
+        [0.0, 0.0, f32::NAN, 40.0],
+        [0.0, 0.0, 0.0, 40.0],
+        [20.0, 0.0, 10.0, 40.0],
+    ] {
+        rt.core_mut().tree.nodes[idx].target = bad;
+        assert_eq!(rt.core().tree.nodes[idx].press_scale_opt(), None, "bad={bad:?}");
+    }
+    let mut active = vec![id];
+    rt.core_mut().tree.nodes[idx].target = [0.0, 0.0, f32::INFINITY, 40.0];
+    assert!(rt.core_mut().apply_node_press_tracks(idx, true, &mut active));
+    assert_eq!(rt.core().scene.get(id, P_PRESS_SCALE).unwrap_or(1.0), 1.0);
+    assert_eq!(rt.core().scene.get(id, P_PRESS_SCALE_Y).unwrap_or(1.0), 1.0);
+}

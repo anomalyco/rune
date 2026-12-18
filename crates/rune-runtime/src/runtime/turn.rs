@@ -40,7 +40,7 @@ use perspective::resolve_perspective_turn;
 /// is still settling back to `1.0`).
 #[inline]
 #[doc(hidden)] pub fn press_scale_is_non_uniform(scene: &Scene, n: &Node) -> bool {
-    let Some([sx, sy]) = n.handlers.get().and_then(crate::el::Handlers::press_scale_opt) else {
+    let Some([sx, sy]) = n.press_scale_opt() else {
         return false;
     };
     if sx != sy {
@@ -56,7 +56,7 @@ use perspective::resolve_perspective_turn;
 /// `interaction_scale` fast path (not non-uniform `El::press_scale_xy`).
 #[inline]
 #[doc(hidden)] pub fn has_uniform_press_scale(scene: &Scene, n: &Node) -> bool {
-    n.handlers.get().is_some_and(crate::el::Handlers::has_press_scale)
+    n.has_press_scale()
         && !press_scale_is_non_uniform(scene, n)
 }
 

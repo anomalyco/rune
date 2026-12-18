@@ -696,3 +696,21 @@ impl Default for VisibleRows {
 pub type VisibleRowsFn =
     Rc<dyn Fn(crate::states::States<'_>, std::ops::Range<usize>) -> bool>;
 #[doc(hidden)] pub type VisibleRowsDetailFn = Rc<dyn Fn(crate::states::States<'_>, VisibleRows) -> bool>;
+
+impl crate::input::canvas_input::WheelEvent {
+    /// Returns a copy with `dx` and `dy` rounded to the nearest physical pixel grid step for
+    /// `scale_factor` (for example `2.0` on a Retina display). Leaves non-finite or `<= 0.0`
+    /// `scale_factor` (and non-finite deltas) untouched.
+    #[inline]
+    pub fn snap_deltas(mut self, scale_factor: f32) -> Self {
+        if scale_factor.is_finite() && scale_factor > 0.0 {
+            if self.dx.is_finite() {
+                self.dx = (self.dx * scale_factor).round() / scale_factor;
+            }
+            if self.dy.is_finite() {
+                self.dy = (self.dy * scale_factor).round() / scale_factor;
+            }
+        }
+        self
+    }
+}

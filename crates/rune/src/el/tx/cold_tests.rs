@@ -51,6 +51,7 @@ fn hot_requests_and_reads_box_nothing() {
     assert!(tx.take_cold(|cold| &mut cold.scroll_to).is_empty());
     assert_eq!(tx.take_cold(|cold| &mut cold.drop_op_set), None);
     assert_eq!(tx.take_cold(|cold| &mut cold.wheel_route), None);
+    assert_eq!(tx.take_cold(|cold| &mut cold.wheel_forward_event), None);
     tx.clear_commit_asks();
     assert!(tx.cold.is_none(), "hot requests and reads must not box the cold requests");
 }
@@ -248,4 +249,53 @@ fn touch_handle_ops_box_merge_in_order_and_drain() {
     );
     assert!(base.take_cold(|cold| &mut cold.touch_handle_ops).is_empty());
     assert!(!base.frame_work());
+}
+
+#[test]
+fn wheel_forward_event_is_tx_owned_and_cleared_on_override_or_drop() {
+    use crate::WheelEvent;
+
+    // Dropped transactions must never leak pending events to subsequent allocations.
+    for _ in 0..8 {
+        let mut dropped = Tx::default();
+        dropped.forward_wheel_event_to("vp", WheelEvent::new(9.0, -4.0));
+        assert!(!dropped.is_clean_for_text_coalesce());
+    }
+    let mut fresh = Tx::default();
+    assert!(fresh.is_clean_for_text_coalesce());
+    assert_eq!(fresh.take_cold(|c| &mut c.wheel_forward_event), None);
+
+    // Concurrent/nested transactions keep independent pending events.
+    let mut outer = Tx::default();
+    let mut inner = Tx::default();
+    outer.forward_wheel_event_to("a", WheelEvent::new(1.0, 2.0));
+    inner.forward_wheel_event_to("b", WheelEvent::new(3.0, 4.0));
+    assert_eq!(
+        inner.take_cold(|c| &mut c.wheel_forward_event).map(|e| (e.dx, e.dy)),
+        Some((3.0, 4.0))
+    );
+    assert_eq!(
+        outer.take_cold(|c| &mut c.wheel_forward_event).map(|e| (e.dx, e.dy)),
+        Some((1.0, 2.0))
+    );
+    drop(outer.take_cold(|c| &mut c.wheel_route));
+    assert!(outer.is_clean_for_text_coalesce());
+
+    // forward_wheel_to and release_wheel_owner clear any pending transformed event.
+    let mut tx = Tx::default();
+    tx.forward_wheel_event_to("vp", WheelEvent::new(5.0, 6.0));
+    tx.forward_wheel_to("vp2");
+    assert_eq!(tx.take_cold(|c| &mut c.wheel_forward_event), None);
+
+    tx.forward_wheel_event_to("vp", WheelEvent::new(7.0, 8.0));
+    tx.release_wheel_owner();
+    assert_eq!(tx.take_cold(|c| &mut c.wheel_forward_event), None);
+
+    // Merging drops the local field without leaking into the target transaction.
+    let mut dst = Tx::default();
+    let mut src = Tx::default();
+    src.forward_wheel_event_to("vp", WheelEvent::new(11.0, 12.0));
+    crate::runtime::input::action::merge(&mut dst, src);
+    assert_eq!(dst.take_cold(|c| &mut c.wheel_forward_event), None);
+    assert!(dst.is_clean_for_text_coalesce());
 }

@@ -336,6 +336,18 @@ impl El {
         self
     }
 
+    /// Makes [`Self::on_pressing_change`] report `false` while a held pointer press drags outside
+    /// this element's bounds (or leaves the window) and `true` again if it re-enters before
+    /// release, without attaching a drag handler (so [`Self::on_press`] still fires on release
+    /// inside past `CLICK_SLOP`).
+    ///
+    /// Without this flag, [`Self::on_pressing_change`] tracks press ownership only (`true` on down,
+    /// `false` on release, cancellation, ownership loss, or unmount).
+    pub fn pressing_tracks_bounds(mut self) -> Self {
+        self.set_pressing_tracks_bounds();
+        self
+    }
+
     #[doc(hidden)]
     pub fn wrap_scroll_area(mut self, fallback_site: (&'static str, u32, u32)) -> (String, String, Self, Self) {
         let key = self.key.to_string_opt().unwrap_or_else(|| {

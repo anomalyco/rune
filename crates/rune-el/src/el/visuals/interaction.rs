@@ -225,6 +225,63 @@ impl El {
         self
     }
 
+    /// Track press ownership for descendants marked with [`Self::group_press`] (or
+    /// [`Self::group_press_scale`] / [`Self::group_press_scale_xy`] / [`Self::group_press_inset`]).
+    ///
+    /// Place this on the interactive outer element carrying `on_press` so an inner face child can
+    /// scale or tint on press without scaling sibling focus rings or labels.
+    pub fn press_group(mut self) -> Self {
+        self.update_press_visual_extra(|p| p.press_group = true);
+        self
+    }
+
+    /// Drive this element's press visuals (`press`, `press_fill`, `press_border`, `press_brightness`,
+    /// `press_scale`, `press_scale_xy`, `press_scale_inset`, `press_offset`) from the nearest
+    /// ancestor [`Self::press_group`] instead of only this element's own press ownership.
+    pub fn group_press(mut self) -> Self {
+        self.update_press_visual_extra(|p| p.group_press = true);
+        self
+    }
+
+    /// Uniform [`Self::press_scale`] driven by the nearest ancestor [`Self::press_group`].
+    pub fn group_press_scale(self, scale: f32) -> Self {
+        self.group_press().press_scale(scale)
+    }
+
+    /// Non-uniform [`Self::press_scale_xy`] driven by the nearest ancestor [`Self::press_group`].
+    pub fn group_press_scale_xy(self, sx: f32, sy: f32) -> Self {
+        self.group_press().press_scale_xy(sx, sy)
+    }
+
+    /// Compute dynamic X/Y press scale factors from this element's laid-out size so each side
+    /// shrinks inward by `(inset_x, inset_y)` points (or expands outward for negative insets)
+    /// while pressed. `(0.0, 0.0)` or non-finite values remove it.
+    pub fn press_scale_inset(mut self, inset_x: f32, inset_y: f32) -> Self {
+        let z = |v: f32| if v == 0.0 { 0.0 } else { v };
+        let inset = (inset_x.is_finite() && inset_y.is_finite() && (inset_x != 0.0 || inset_y != 0.0))
+            .then_some([z(inset_x), z(inset_y)]);
+        if inset.is_some() {
+            rune_core::render_used::mark_layer_effects();
+            rune_core::render_used::mark_effect_warm();
+        }
+        let bits = inset.map(|[x, y]| [x.to_bits(), y.to_bits()]);
+        self.update_press_visual_extra(|p| p.press_inset_bits = bits);
+        self
+    }
+
+    /// [`Self::press_scale_inset`] driven by the nearest ancestor [`Self::press_group`].
+    pub fn group_press_inset(self, inset_x: f32, inset_y: f32) -> Self {
+        self.group_press().press_scale_inset(inset_x, inset_y)
+    }
+
+    /// Under Reduce Motion, snap [`Self::press_scale`] / [`Self::press_scale_xy`] /
+    /// [`Self::press_scale_inset`] directly to the pressed target while held (and back to `1.0` on
+    /// release) instead of keeping it at `1.0`. Defaults to `false`.
+    pub fn press_scale_snap_reduced_motion(mut self, snap: bool) -> Self {
+        self.update_press_visual_extra(|p| p.press_snap_reduced = snap);
+        self
+    }
+
     /// [`Self::hover_group`], shared by every element on screen with the same `key`: the pointer
     /// over any of them hovers them all, so one group can span elements that don't nest, such as
     /// a reply's text and the footer under it in separate rows of a virtual list.

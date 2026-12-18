@@ -516,6 +516,8 @@ impl ArmedSpace {
     /// Monotonic counter bumped on every focus transition (`FocusEffect::Moved`), scoping
     /// platform soft-keyboard sessions to one focus instance even when the same path re-focuses.
     #[doc(hidden)] pub focus_gen: u64,
+    /// Last focused descendant path per `El::focus_group_memory(true)` container path.
+    #[doc(hidden)] pub group_memory: rune_core::fx::FxHashMap<String, String>,
     /// Type-select's typed prefix and when its last key arrived (`now_clock`).
     #[doc(hidden)] pub type_select: TypeSelect,
     /// The activation key (Enter, Escape, Space) held down and the focus it was first pressed
@@ -612,6 +614,7 @@ impl KeyboardState {
         Self {
             focus: Default::default(),
             focus_gen: 0,
+            group_memory: Default::default(),
             type_select: Default::default(),
             held: Default::default(),
             modifier_keys: Default::default(),

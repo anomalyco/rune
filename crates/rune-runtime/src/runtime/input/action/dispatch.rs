@@ -176,6 +176,7 @@ impl RuntimeCore {
                 true
             }
             Action::PressingChange(_, pressing, id) => {
+                let more_queued = self.pointer.consume_pressing_queued(id) > 0;
                 if pressing {
                     let Some(path) = self.pointer.pressing_path_for(id).map(str::to_owned) else {
                         return false;
@@ -194,19 +195,38 @@ impl RuntimeCore {
                     self.pointer.mark_pressing_delivered(id);
                     f(app.states(), true, one);
                     true
-                } else {
-                    let Some(gone) = self.pointer.take_pressing_gone(id) else {
+                } else if self.pointer.has_pressing_gone(id) {
+                    let Some((path, fallback, was_delivered)) = (if more_queued {
+                        self.pointer.peek_pressing_gone_mut(id).map(|g| {
+                            let was = g.delivered;
+                            g.delivered = false;
+                            (g.path.clone(), g.handler.clone(), was)
+                        })
+                    } else {
+                        self.pointer
+                            .take_pressing_gone(id)
+                            .map(|g| (g.path, g.handler, g.delivered))
+                    }) else {
                         return false;
                     };
-                    if !gone.delivered {
+                    if !was_delivered {
                         return false;
                     }
                     let f = self
-                        .node(&gone.path)
+                        .node(&path)
                         .and_then(|n| n.handlers.on_pressing_change.clone())
-                        .unwrap_or(gone.handler);
+                        .unwrap_or(fallback);
                     f(app.states(), false, one);
                     true
+                } else if let Some((path, fallback)) = self.pointer.take_active_pressing_drag_out(id) {
+                    let f = self
+                        .node(&path)
+                        .and_then(|n| n.handlers.on_pressing_change.clone())
+                        .unwrap_or(fallback);
+                    f(app.states(), false, one);
+                    true
+                } else {
+                    false
                 }
             }
             Action::SelectionChange(path, change) => {

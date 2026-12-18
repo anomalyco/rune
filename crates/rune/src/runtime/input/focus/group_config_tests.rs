@@ -851,3 +851,54 @@ fn chained_auto_press_and_on_focus_group_move_isolate_local_only_flags() {
     assert!(views_primary.get() > p1, "primary must rebuild on local_only chained move");
     assert_eq!(views_peer.get(), peer1, "peer must not rebuild when both handlers stay local");
 }
+
+#[test]
+fn focus_group_memory_and_active_control_tab_entry_without_changing_aria() {
+    #[derive(Default)]
+    struct State {
+        active: Option<&'static str>,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut grp = row()
+            .key("grp")
+            .role("toolbar")
+            .focus_group()
+            .focus_group_memory(true)
+            .child(el().key("a").role("button").label("A").focusable(true).size(30.0, 30.0))
+            .child(el().key("b").role("button").label("B").focusable(true).size(30.0, 30.0))
+            .child(el().key("c").role("button").label("C").focusable(true).size(30.0, 30.0));
+        if let Some(k) = s.active {
+            grp = grp.focus_group_active(k);
+        }
+        col().size(200.0, 100.0)
+            .child(el().key("before").role("button").label("Before").focusable(true).size(30.0, 30.0))
+            .child(grp)
+            .child(el().key("after").role("button").label("After").focusable(true).size(30.0, 30.0))
+    }
+    let mut rt = Runtime::new(State::default(), view, (200.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let tab = |r: &mut Runtime<State>, shift: bool| {
+        r.key(KeyEvent { key: Key::Tab, mods: Mods { shift, ..Mods::default() } });
+        r.frame(1.0 / 60.0);
+    };
+    tab(&mut rt, false);
+    assert_eq!(focused_key(&rt).as_deref(), Some("before"));
+    tab(&mut rt, false);
+    assert_eq!(focused_key(&rt).as_deref(), Some("a"));
+    press(&mut rt, Key::Right);
+    assert_eq!(focused_key(&rt).as_deref(), Some("b"));
+    // Tab out, then Shift+Tab back in: remembers "b".
+    tab(&mut rt, false);
+    assert_eq!(focused_key(&rt).as_deref(), Some("after"));
+    tab(&mut rt, true);
+    assert_eq!(focused_key(&rt).as_deref(), Some("b"));
+
+    // Explicit focus_group_active("c") overrides memory on entry without setting aria-selected.
+    tab(&mut rt, false);
+    rt.update(|s, _| s.active = Some("c"));
+    rt.frame(1.0 / 60.0);
+    let c_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("c")).unwrap();
+    assert!(!c_node.focus.selected);
+    tab(&mut rt, true);
+    assert_eq!(focused_key(&rt).as_deref(), Some("c"));
+}

@@ -18,8 +18,8 @@ enum WheelCall {
     Took,
     /// Handler returned `false` without setting a [`WheelRoute`] override.
     Declined,
-    /// Handler called [`Tx::forward_wheel_to`].
-    Forward { from: usize, key: String },
+    /// Handler called [`Tx::forward_wheel_to`] or [`Tx::forward_wheel_event_to`].
+    Forward { from: usize, key: String, event: Option<Box<WheelEvent>> },
     /// Handler called [`Tx::release_wheel_owner`].
     Release,
 }
@@ -30,7 +30,7 @@ enum WheelOutcome {
     Taken,
     /// Route to native scrolling starting at `WheelStart` (`Unknown` resolves under `(ev.x, ev.y)`,
     /// `At(Some(i))` starts from a resolved `Tx::forward_wheel_to` target).
-    Scroll(WheelStart),
+    Scroll(WheelStart, Option<(String, crate::NodeId, Box<WheelEvent>)>),
     /// A handler forwarded to a missing, exiting, or modal-blocked key: quiet no-op.
     Drop,
 }
@@ -381,9 +381,12 @@ impl RuntimeCore {
         let outcome = match self.scroll.wheel_owner_of(gesture).cloned() {
             Some(WheelOwner::Handler(path)) => {
                 match self.call_wheel(app, &path, ev, tx, &mut commit) {
-                    WheelCall::Took => WheelOutcome::Taken,
-                    WheelCall::Forward { from, key } => {
-                        self.forward_wheel_target(gesture, from, &key, ev, phased)
+                    WheelCall::Took => {
+                        self.scroll.wheel_lock.clear_policy_owner(gesture);
+                        WheelOutcome::Taken
+                    }
+                    WheelCall::Forward { from, key, event } => {
+                        self.forward_wheel_target(gesture, from, &path, &key, ev, event, phased)
                     }
                     WheelCall::Release => {
                         visited.push(path);
@@ -448,13 +451,20 @@ impl RuntimeCore {
                     &mut visited,
                 )
             }
-            _ => WheelOutcome::Scroll(WheelStart::Unknown),
+            _ => WheelOutcome::Scroll(WheelStart::Unknown, None),
         };
         match outcome {
-            WheelOutcome::Scroll(start) => {
+            WheelOutcome::Scroll(start, custom_ev) => {
                 self.apply_wheel_prefs(tx);
                 // Queued from an earlier frame: what lies under the pointer may have moved since.
-                self.wheel_scroll_for(gesture, ev, phased, start);
+                let (policy_handler, scroll_ev) = match custom_ev {
+                    Some((handler_path, target_id, cev)) => (Some((handler_path, target_id)), *cev),
+                    None => (None, ev),
+                };
+                self.wheel_scroll_for(gesture, scroll_ev, phased, start);
+                if let Some((handler_path, target_id)) = policy_handler {
+                    self.scroll.wheel_lock.park_policy_handler(gesture, target_id, handler_path);
+                }
             }
             WheelOutcome::Taken | WheelOutcome::Drop => {
                 if ev.phase == GesturePhase::Ended && self.scroll.trackpad_momentum() {
@@ -493,8 +503,8 @@ impl RuntimeCore {
                             .set_wheel_owner(gesture, WheelOwner::Handler(path));
                         return WheelOutcome::Taken;
                     }
-                    WheelCall::Forward { from, key } => {
-                        return self.forward_wheel_target(gesture, from, &key, ev, phased);
+                    WheelCall::Forward { from, key, event } => {
+                        return self.forward_wheel_target(gesture, from, &path, &key, ev, event, phased);
                     }
                     WheelCall::Release => {
                         visited.push(path);
@@ -507,7 +517,7 @@ impl RuntimeCore {
                 }
             }
             if !restarted {
-                return WheelOutcome::Scroll(WheelStart::Unknown);
+                return WheelOutcome::Scroll(WheelStart::Unknown, None);
             }
             chain = self.gesture_chain(ev.x, ev.y, |g| g.wheel.is_some());
         }
@@ -519,31 +529,54 @@ impl RuntimeCore {
         self.scroll.end_wheel_vertical();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn forward_wheel_target(
         &mut self,
         gesture: Attempt,
         from: usize,
+        handler_path: &str,
         key: &str,
         ev: WheelEvent,
+        custom: Option<Box<WheelEvent>>,
         phased: bool,
     ) -> WheelOutcome {
-        self.scroll.set_wheel_owner(gesture, WheelOwner::default());
         self.scroll.clear_wheel_forward(gesture);
         let Some(target) = self.wheel_scroll_viewport(from, key) else {
+            self.scroll.set_wheel_owner(gesture, WheelOwner::default());
             return WheelOutcome::Drop;
         };
         let target_id = self.tree.nodes[target].id;
-        let (_, dy) = crate::runtime::scroll_x::shift_scroll_delta(ev);
+        let prev_owner = self
+            .scroll
+            .wheel_lock
+            .take_policy_owner(gesture, target_id)
+            .unwrap_or_default();
+        self.scroll.set_wheel_owner(gesture, prev_owner);
+        let custom = custom.map(|mut c| {
+            c.x = ev.x;
+            c.y = ev.y;
+            c
+        });
+        let routed = custom.as_deref().copied().unwrap_or(ev);
+        let (_, dy) = crate::runtime::scroll_x::shift_scroll_delta(routed);
         let now = self.now_clock();
         if self
             .scroll
-            .wheel_vertical_run(now, ev.x, ev.y, dy, ev.mods, phased)
+            .wheel_vertical_run(now, routed.x, routed.y, dy, routed.mods, phased)
             != Some(target_id)
         {
             self.scroll.end_wheel_vertical();
         }
+        if let Some(cev) = custom {
+            // Keep handler ownership on the gesture so subsequent deltas also pass through the
+            // caller's transformation policy instead of short-circuiting via wheel_forward.
+            return WheelOutcome::Scroll(
+                WheelStart::At(Some(target)),
+                Some((handler_path.to_owned(), target_id, cev)),
+            );
+        }
         self.scroll.set_wheel_forward(gesture, target_id);
-        WheelOutcome::Scroll(WheelStart::At(Some(target)))
+        WheelOutcome::Scroll(WheelStart::At(Some(target)), None)
     }
 
     fn apply_wheel_prefs(&mut self, tx: &mut Tx) {
@@ -574,6 +607,7 @@ impl RuntimeCore {
         tx.local_only = false;
         let _ = tx.take_cold(|cold| &mut cold.retained_only);
         drop(tx.take_cold(|cold| &mut cold.wheel_route));
+        drop(tx.take_cold(|cold| &mut cold.wheel_forward_event));
         let prev = begin_gesture_motion(tx);
         let [x, y] = self.to_local(i, ev.x, ev.y);
         let changed = Tx::took(f(app.states(), { let mut _ev = ev; _ev.x = x; _ev.y = y; _ev }, tx), tx);
@@ -582,10 +616,11 @@ impl RuntimeCore {
             tx.local_only = true;
         }
         let route = tx.take_cold(|cold| &mut cold.wheel_route);
+        let custom_ev = tx.take_cold(|cold| &mut cold.wheel_forward_event);
         let retained_only = !tx.live_only && tx.cold().is_some_and(|cold| cold.retained_only);
         commit.note(changed, tx.live_only, tx.local_only, retained_only);
         match route {
-            Some(WheelRoute::ForwardTo(key)) => WheelCall::Forward { from: i, key },
+            Some(WheelRoute::ForwardTo(key)) => WheelCall::Forward { from: i, key, event: custom_ev },
             Some(WheelRoute::Release) => WheelCall::Release,
             None if changed => WheelCall::Took,
             None => WheelCall::Declined,
@@ -604,10 +639,12 @@ impl RuntimeCore {
         let cancelled_end = ev.phase == crate::GesturePhase::Ended && ev.cancelled;
         let (i, f) = self.gesture_handler_at(path, cancelled_end, |g| g.wheel.clone())?;
         drop(tx.take_cold(|cold| &mut cold.wheel_route));
+        drop(tx.take_cold(|cold| &mut cold.wheel_forward_event));
         let prev = begin_gesture_motion(tx);
         let [x, y] = self.to_local(i, ev.x, ev.y);
         let raw = f(app.states(), { let mut _ev = ev; _ev.x = x; _ev.y = y; _ev }, tx);
         let route = tx.take_cold(|cold| &mut cold.wheel_route);
+        drop(tx.take_cold(|cold| &mut cold.wheel_forward_event));
         let took = Tx::took(raw && !matches!(route, Some(WheelRoute::Release)), tx);
         finish_gesture_motion(tx, took, wheel_snaps(ev), prev);
         if took && self.is_node_local_only(i) {

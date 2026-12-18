@@ -541,8 +541,26 @@ impl Tx {
     /// tx.forward_wheel_to("transcript");
     /// ```
     pub fn forward_wheel_to(&mut self, key: impl Into<String>) {
-        self.cold_mut().wheel_route =
-            Some(crate::input::canvas_input::WheelRoute::ForwardTo(key.into()));
+        let cold = self.cold_mut();
+        cold.wheel_route = Some(crate::input::canvas_input::WheelRoute::ForwardTo(key.into()));
+        cold.wheel_forward_event = None;
+    }
+
+    /// Like [`Self::forward_wheel_to`], forwarding a caller-transformed [`WheelEvent`] (for example
+    /// after applying a custom `ticks`, `page`, `unrouted_dy`, or DPI-snapping delta policy inside
+    /// [`El::on_wheel`]) to the nearest-scope viewport keyed `key`.
+    ///
+    /// Subsequent deltas of the same gesture remain routed through the calling `on_wheel` handler
+    /// so the transformation policy applies to every forwarded delta. The runtime preserves the
+    /// original window-space pointer coordinates `(x, y)` for routing and vertical-run tracking.
+    pub fn forward_wheel_event_to(
+        &mut self,
+        key: impl Into<String>,
+        event: crate::input::canvas_input::WheelEvent,
+    ) {
+        let cold = self.cold_mut();
+        cold.wheel_route = Some(crate::input::canvas_input::WheelRoute::ForwardTo(key.into()));
+        cold.wheel_forward_event = Some(Box::new(event));
     }
     /// Releases [`El::on_wheel`] gesture ownership for the current wheel event and re-dispatches
     /// it against the live `on_wheel` and scroll hit chain currently under the pointer
@@ -566,6 +584,8 @@ impl Tx {
     /// tx.release_wheel_owner();
     /// ```
     pub fn release_wheel_owner(&mut self) {
-        self.cold_mut().wheel_route = Some(crate::input::canvas_input::WheelRoute::Release);
+        let cold = self.cold_mut();
+        cold.wheel_route = Some(crate::input::canvas_input::WheelRoute::Release);
+        cold.wheel_forward_event = None;
     }
 }

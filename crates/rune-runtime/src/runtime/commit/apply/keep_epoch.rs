@@ -116,8 +116,7 @@ fn same_node_rare(
         && a.help_delay.map(f64::to_bits) == help_delay.map(f64::to_bits)
         && a.help_anchor == *help_anchor
         && opt_box_eq(&a.large_content, large_content)
-        && a.data.len() == data.len()
-        && a.data.iter().zip(data).all(|(x, y)| std::sync::Arc::ptr_eq(x, y))
+        && crate::el::data::same_el_data(&a.data, data)
         && match (&a.retained_layer, retained_layer) {
             (Some(x), Some(y)) => x.same_bits(y),
             (None, None) => true,

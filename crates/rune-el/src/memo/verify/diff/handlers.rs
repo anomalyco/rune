@@ -309,7 +309,7 @@ fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
         stick_bottom_stop,
         scroll_snap,
         on_path,
-        data: _,
+        data,
         expanded_memo: _,
         memo_identity: _,
         virtual_flat: _,
@@ -381,6 +381,7 @@ fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
         && a.stick_bottom_stop == *stick_bottom_stop
         && a.scroll_snap == *scroll_snap
         && a.on_path.is_some() == on_path.is_some()
+        && crate::el::data::same_internal_el_data(&a.data, data)
 }
 
 #[doc(hidden)] pub fn diff_handlers(a: &Handlers, b: &Handlers, path: &str) -> Option<MemoDiff> {

@@ -45,7 +45,7 @@ impl SceneStamp {
             h.write_u32(hv.to_bits());
         }
         if n.vis.tracks_press()
-            || n.handlers.get().is_some_and(|hd| hd.has_press_scale() || hd.press_offset.is_some())
+            || n.has_press_scale() || n.handlers.get().is_some_and(|hd| hd.press_offset.is_some())
         {
             let pr = scene.get(n.id, crate::runtime::motion::props::P_PRESS).unwrap_or(0.0);
             let ox = scene.get(n.id, crate::runtime::motion::props::P_PRESS_OX).unwrap_or(0.0);

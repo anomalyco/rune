@@ -18,19 +18,18 @@ impl RuntimeCore {
                 if !self.allowed(i) || self.node_disabled(i) {
                     return None;
                 }
-                let handler = self.tree.nodes[i]
-                    .handlers
-                    .get()
-                    .and_then(|hd| hd.on_pressing_change.clone())?;
+                let hd = self.tree.nodes[i].handlers.get()?;
+                let handler = hd.on_pressing_change.clone()?;
                 Some((
                     self.tree.nodes[i].id,
                     h.link,
                     h.path.clone(),
                     h.activation,
                     handler,
+                    self.tree.nodes[i].pressing_tracks_bounds(),
                 ))
             });
-        let Some((node_id, link, path, activation, handler)) = target else {
+        let Some((node_id, link, path, activation, handler, tracks_bounds)) = target else {
             let _ = self.disarm_space_for_pointer(None);
             return;
         };
@@ -43,7 +42,11 @@ impl RuntimeCore {
             activation,
             delivered: adopted,
         }));
+        if tracks_bounds {
+            self.pointer.set_pressing_bounds(id, true);
+        }
         if !adopted {
+            self.pointer.note_pressing_queued(id);
             self.frame
                 .queue
                 .push_press(Action::PressingChange(path, true, id), activation);
@@ -54,6 +57,7 @@ impl RuntimeCore {
     fn end_pressing_observer(&mut self, observed: bool) {
         let Some(old) = self.pointer.pressing_observer.take() else { return };
         let capture::PressingObserver { id, path, handler, activation, delivered } = *old;
+        self.pointer.clear_pressing_bounds(id);
         self.pointer.push_pressing_gone(capture::PressingGone {
             id,
             path: path.clone(),
@@ -62,10 +66,19 @@ impl RuntimeCore {
         });
         let queued = self.frame.queue.len();
         let activation = (!observed).then_some(activation).flatten();
+        self.pointer.note_pressing_queued(id);
         self.frame.queue.push_press(Action::PressingChange(path, false, id), activation);
         if observed {
             self.frame.queue.observe_since(queued);
         }
+    }
+
+    /// Emits paired `Action::PressingChange` transitions when a held press whose element opted
+    /// into [`crate::El::pressing_tracks_bounds`] crosses in or out of its bounds.
+    #[doc(hidden)] pub fn sync_pressing_observer_bounds(&mut self, inside: bool) {
+        let Some((id, path)) = self.pointer.update_pressing_bounds(inside) else { return };
+        self.pointer.note_pressing_queued(id);
+        self.frame.queue.push_press(Action::PressingChange(path, inside, id), None);
     }
 
     /// Follows a held press whose path shifted across an unkeyed ancestor's sibling change,
@@ -92,12 +105,15 @@ impl RuntimeCore {
                 calls.push((f, local));
             }
         }
-        if let Some(obs) = self.pointer.pressing_observer.take() && obs.delivered {
-            let local = self.path_local_only(&obs.path);
+        if let Some(obs) = self.pointer.pressing_observer.take() {
+            self.pointer.clear_pressing_bounds(obs.id);
+            if obs.delivered {
+                let local = self.path_local_only(&obs.path);
             let f = self.node(&obs.path)
                 .and_then(|n| n.handlers.on_pressing_change.clone())
                 .unwrap_or(obs.handler);
-            calls.push((f, local));
+                calls.push((f, local));
+            }
         }
         if calls.is_empty() {
             return;
@@ -133,7 +149,7 @@ impl RuntimeCore {
             .filter(|g| g.delivered)
             .collect();
         if let Some(obs) = self.pointer.pressing_observer.take() && obs.delivered {
-            let capture::PressingObserver { id, path, handler, delivered, .. } = *obs;
+            let capture::PressingObserver { id, path, handler, delivered, activation: _ } = *obs;
             let gone = capture::PressingGone { id, path: path.clone(), handler, delivered };
             let queued = self.frame.queue.len();
             self.frame.queue.push_press(Action::PressingChange(path, false, id), None);
@@ -142,7 +158,17 @@ impl RuntimeCore {
         }
         self.pointer.clear_for_stage();
         for gone in pending_false {
+            let gid = gone.id;
             self.pointer.push_pressing_gone(gone);
+            let count = self
+                .frame
+                .queue
+                .iter()
+                .filter(|a| matches!(a, Action::PressingChange(_, _, qid) if *qid == gid))
+                .count();
+            for _ in 0..count {
+                self.pointer.note_pressing_queued(gid);
+            }
         }
     }
 

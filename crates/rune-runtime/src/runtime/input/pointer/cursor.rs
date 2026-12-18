@@ -313,6 +313,7 @@ impl RuntimeCore {
                     .path()
                     .is_some_and(|p| self.virtual_drag_alive(p))
             {
+                let mut hit_updated = false;
                 if (moved || was_left || claimed)
                     && let Some(held) = self
                         .pointer
@@ -321,6 +322,10 @@ impl RuntimeCore {
                         .filter(|h| h.hit != capture::Hit::Cancelled)
                 {
                     held.hit = held.hit.step(capture::HitEvent::Moved { inside: false });
+                    hit_updated = true;
+                }
+                if hit_updated {
+                    self.sync_pressing_observer_bounds(false);
                 }
                 if drag_move
                     && let Some(path) = self.pointer.press.path().map(str::to_owned)
@@ -372,6 +377,7 @@ impl RuntimeCore {
             if let Some(held) = self.pointer.press.held_mut() {
                 held.hit = held.hit.step(capture::HitEvent::Moved { inside });
             }
+            self.sync_pressing_observer_bounds(inside);
         }
         if has_drag
             && drag_move
@@ -601,6 +607,7 @@ impl RuntimeCore {
             self.pointer.pos = None;
         } else {
             self.pointer.set_left(true);
+            if self.pointer.pressing() { self.sync_pressing_observer_bounds(false); }
         }
         if self.pointer.app_drag.has_hover() || crate::app_drag::is_globally_active() {
             self.app_drag_pointer_leave();

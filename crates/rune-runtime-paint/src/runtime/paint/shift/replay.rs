@@ -533,7 +533,7 @@ fn shifted_child_inh_keys(
         if paint.inh_cold_of(&h).group_hidden { return None; }
         if for_hit
             && (has_scale_hover || n.text().is_some_and(|t| !t.cold.links.is_empty())
-                || n.handlers.get().is_some_and(|hd| hd.has_press_scale() || hd.press_offset.is_some()))
+                || n.has_press_scale() || n.handlers.get().is_some_and(|hd| hd.press_offset.is_some()))
         {
             return None;
         }

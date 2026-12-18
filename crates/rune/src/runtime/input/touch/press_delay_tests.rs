@@ -691,3 +691,45 @@ fn web_touch_press_delay_anchors_to_original_mapped_event_timestamp() {
         "queued web touch must promote right at event_time + TOUCH_PRESS_DELAY"
     );
 }
+
+#[test]
+fn touch_press_delay_and_flash_include_press_group_descendants() {
+    fn group_view(_: &DelayState, _: &mut Cx<DelayState>) -> El {
+        let list = col()
+            .key("list")
+            .w_full()
+            .h(320.0)
+            .scroll(ScrollSpec::default())
+            .children((0..20).map(|i| {
+                row()
+                    .key(format!("grp{i}"))
+                    .w_full()
+                    .h(40.0)
+                    .press_group()
+                    .on_press(move |s: &mut DelayState| s.taps.push(i))
+                    .child(el().key(format!("face{i}")).size(100.0, 32.0).group_press_scale(0.9))
+            }));
+        col().size(200.0, 440.0).child(list)
+    }
+    let mut rt = Runtime::new(DelayState::default(), group_view, (200.0, 440.0), Env::new(false, 1.0));
+    rt.frame.set_test_clock(crate::ManualClock::new(60.0));
+    rt.core_mut().host.primary_pointer = PrimaryPointer::Touch;
+    rt.frame(0.0);
+
+    // Touch down on press_group (no own press visual) arms delay because face4 scales on press.
+    rt.frame.test_clock_mut().unwrap().seek(0.10);
+    rt.frame(0.10);
+    rt.touch(1, TouchPhase::Started, 100.0, 180.0, 0.10);
+    assert!(rt.wake_deadline().is_some(), "press_group descendant must arm touch press delay");
+    rt.frame(DT);
+    let face = node_id(&rt, "face4");
+    assert_eq!(rt.core().scene.store().target(face, P_PRESS_SCALE).unwrap_or(1.0), 1.0);
+
+    // Quick tap before TOUCH_PRESS_DELAY flashes the group_press descendant.
+    rt.frame.test_clock_mut().unwrap().seek(0.14);
+    rt.touch(1, TouchPhase::Ended, 100.0, 180.0, 0.14);
+    assert!(
+        rt.core().scene.get(face, P_PRESS_SCALE).unwrap_or(1.0) < 1.0,
+        "quick tap must flash group_press descendant"
+    );
+}

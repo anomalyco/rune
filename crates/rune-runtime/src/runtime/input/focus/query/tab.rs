@@ -40,6 +40,8 @@ impl RuntimeCore {
             .and_then(|f| self.focus_group(f).map(|g| (g, f)));
         struct GroupPick {
             focused: Option<usize>,
+            active: Option<usize>,
+            remembered: Option<usize>,
             selected: Option<usize>,
             first: usize,
         }
@@ -50,17 +52,27 @@ impl RuntimeCore {
             match self.focus_group(i) {
                 None => order.push((i, tab_sort_key(&self.tree.nodes, i))),
                 Some(g) => {
-                    let is_focused = self.kbd.focus.is(&self.tree.nodes[i].path);
-                    let is_selected = self.tree.nodes[i].focus.selected;
+                    let node = &self.tree.nodes[i];
+                    let group = &self.tree.nodes[g];
+                    let is_focused = self.kbd.focus.is(&node.path);
+                    let gextra = group.focus_extra();
+                    let is_active = gextra
+                        .and_then(|f| f.group_active.as_deref())
+                        .is_some_and(|want| node.key.as_deref() == Some(want) || node.path == want);
+                    let is_remembered = gextra.is_some_and(|f| f.group_memory)
+                        && self
+                            .kbd
+                            .group_memory
+                            .get(group.path.as_str())
+                            .is_some_and(|want| want.as_str() == node.path.as_str());
+                    let is_selected = node.focus.selected;
                     let map = group_slots.get_or_insert_with(rune_core::fx::FxHashMap::default);
                     if let Some(&slot) = map.get(&g) {
                         let pick = &mut groups[slot].1;
-                        if pick.focused.is_none() && is_focused {
-                            pick.focused = Some(i);
-                        }
-                        if pick.selected.is_none() && is_selected {
-                            pick.selected = Some(i);
-                        }
+                        if pick.focused.is_none() && is_focused { pick.focused = Some(i); }
+                        if pick.active.is_none() && is_active { pick.active = Some(i); }
+                        if pick.remembered.is_none() && is_remembered { pick.remembered = Some(i); }
+                        if pick.selected.is_none() && is_selected { pick.selected = Some(i); }
                     } else {
                         let slot = groups.len();
                         map.insert(g, slot);
@@ -68,6 +80,8 @@ impl RuntimeCore {
                             g,
                             GroupPick {
                                 focused: is_focused.then_some(i),
+                                active: is_active.then_some(i),
+                                remembered: is_remembered.then_some(i),
                                 selected: is_selected.then_some(i),
                                 first: i,
                             },
@@ -77,7 +91,7 @@ impl RuntimeCore {
             }
         }
         for (g, pick) in groups {
-            let i = pick.focused.or(pick.selected).unwrap_or(pick.first);
+            let i = pick.focused.or(pick.active).or(pick.remembered).or(pick.selected).unwrap_or(pick.first);
             let entry = if let Some((fg, fi)) = focused_neg_member
                 && fg == g
             {

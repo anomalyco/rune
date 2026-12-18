@@ -135,19 +135,35 @@ impl RuntimeCore {
         {
             return;
         }
+        self.flash_node_press_visual(i);
+        if self.tree.nodes[i].is_press_group() {
+            let end = self.tree.nodes.len();
+            let mut j = i + 1;
+            while j < end && self.tree.nodes[j].parent() >= Some(i) {
+                if self.tree.nodes[j].is_group_press()
+                    && self.press_group_above(j) == Some(i)
+                    && self.node_own_press_visual(j)
+                {
+                    self.flash_node_press_visual(j);
+                }
+                j += 1;
+            }
+        }
+    }
+
+    fn flash_node_press_visual(&mut self, i: usize) {
         let n = &self.tree.nodes[i];
         let id = n.id;
         let tracks_press = n.vis.tracks_press();
-        let (press_scale, press_offset) = n
-            .handlers
-            .get()
-            .map_or((None, None), |h| (h.press_scale_opt(), h.press_offset));
+        let press_scale = n.press_scale_opt();
+        let press_offset = n.handlers.get().and_then(|h| h.press_offset);
+        let snap_reduced = n.press_snap_reduced();
         let mut flashed = false;
         if tracks_press {
             self.scene.set(id, P_PRESS, 1.0);
             flashed = true;
         }
-        if let Some([sx, sy]) = press_scale.filter(|_| !self.reduced_motion) {
+        if let Some([sx, sy]) = press_scale.filter(|_| !self.reduced_motion || snap_reduced) {
             self.scene.set(id, P_PRESS_SCALE, sx);
             if sx != sy {
                 self.scene.set(id, P_PRESS_SCALE_Y, sy);
@@ -168,10 +184,27 @@ impl RuntimeCore {
         }
     }
 
-    /// Immediately snaps visual press tracks of `id` back to rest when a scroll pan cancels a
-    /// touch press, so neither a continuing pan nor a same-frame pan-and-lift replays a release
-    /// spring while the viewport scrolls.
+    /// Immediately snaps visual press tracks of `id` (and any owned `group_press` descendants)
+    /// back to rest when a scroll pan cancels a touch press, so neither a continuing pan nor a
+    /// same-frame pan-and-lift replays a release spring while the viewport scrolls.
     #[doc(hidden)] pub fn snap_touch_press_tracks_to_rest(&mut self, id: NodeId) {
+        self.snap_one_touch_press_track(id);
+        if let Some(&i) = self.tree.node_index.get(&id)
+            && self.tree.nodes[i].is_press_group()
+        {
+            let end = self.tree.nodes.len();
+            let mut j = i + 1;
+            while j < end && self.tree.nodes[j].parent() >= Some(i) {
+                if self.tree.nodes[j].is_group_press() && self.press_group_above(j) == Some(i) {
+                    let cid = self.tree.nodes[j].id;
+                    self.snap_one_touch_press_track(cid);
+                }
+                j += 1;
+            }
+        }
+    }
+
+    fn snap_one_touch_press_track(&mut self, id: NodeId) {
         let mut snapped = false;
         for (prop, rest) in [
             (P_PRESS, 0.0),
@@ -193,17 +226,40 @@ impl RuntimeCore {
         }
     }
 
-    /// Whether live node `i` has any visual press feedback (`El::press`, `El::press_scale`, or
-    /// `El::press_offset`) that could flash during a touch pan.
-    fn node_has_press_visual(&self, i: usize) -> bool {
+    fn node_own_press_visual(&self, i: usize) -> bool {
         if !self.allowed(i) || self.node_disabled(i) || self.subtree_exiting(i) {
             return false;
         }
         let n = &self.tree.nodes[i];
         n.vis.tracks_press()
-            || n.handlers
-                .get()
-                .is_some_and(|h| h.has_press_scale() || h.press_offset.is_some())
+            || n.has_press_scale()
+            || n.handlers.get().is_some_and(|h| h.press_offset.is_some())
+    }
+
+    /// Whether live node `i` (or an owned `group_press` descendant when `i` is a `press_group`)
+    /// has any visual press feedback that could flash during a touch pan.
+    fn node_has_press_visual(&self, i: usize) -> bool {
+        if !self.allowed(i) || self.node_disabled(i) || self.subtree_exiting(i) {
+            return false;
+        }
+        if self.node_own_press_visual(i) {
+            return true;
+        }
+        if !self.tree.nodes[i].is_press_group() {
+            return false;
+        }
+        let end = self.tree.nodes.len();
+        let mut j = i + 1;
+        while j < end && self.tree.nodes[j].parent() >= Some(i) {
+            if self.tree.nodes[j].is_group_press()
+                && self.press_group_above(j) == Some(i)
+                && self.node_own_press_visual(j)
+            {
+                return true;
+            }
+            j += 1;
+        }
+        false
     }
 
     /// Whether node `i` has a strict ancestor scroll viewport that can actually scroll along at

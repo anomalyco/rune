@@ -480,11 +480,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         && a.stick_bottom_stop == *stick_bottom_stop
         && a.scroll_snap == *scroll_snap
         && opt_rc_eq(&a.on_path, on_path)
-        && a.data.len() == data.len()
-        && a.data
-            .iter()
-            .zip(data)
-            .all(|(x, y)| std::sync::Arc::ptr_eq(x, y))
+        && crate::el::data::same_el_data(&a.data, data)
 }
 
 fn same_gesture_arena(

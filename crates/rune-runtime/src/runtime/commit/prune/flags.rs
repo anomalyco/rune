@@ -436,6 +436,11 @@ impl FlagSummary {
             versioned_shape_nodes.push(node_idx);
         }
     }
+    if n.press_visual_extra()
+        .is_some_and(|p| p.press_group || p.group_press || p.press_inset_bits.is_some())
+    {
+        vc_press_paint = true;
+    }
     let hover_group = n.vis_flags.hover_group();
     if hover_group {
         bits |= F_HOVER_GROUP;
