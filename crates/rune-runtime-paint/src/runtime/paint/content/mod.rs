@@ -52,7 +52,10 @@ impl PaintContentCoreExt for RuntimeCore {
         // A terminal's cell grid paints its rows itself (`grid.rs`).
         if let Some(g) = self.tree.nodes[i].vis.grid.as_deref() {
             let grid_s = if b.sc == 1.0 { s } else { s * b.sc };
-            crate::runtime::hooks::paint_grid(&mut self.paint, node_id, self.tree.nodes[i].flow(), grid_s, g, b.r, b.r_exact, b.clip, b.fade, b.o, glyph_count, &mut self.text, &mut self.images, &mut self.instances);
+            let vis = &self.tree.nodes[i].vis;
+            let grid_color = vis.grid_color.or(self.commit.defaults.foreground).unwrap_or(Color::WHITE);
+            let caret_color = vis.grid_caret_color;
+            crate::runtime::hooks::paint_grid(&mut self.paint, node_id, self.tree.nodes[i].flow(), grid_s, g, grid_color, caret_color, b.r, b.r_exact, b.clip, b.fade, b.o, glyph_count, &mut self.text, &mut self.images, &mut self.instances);
         }
         self.fill_visible_by_line(
             i,

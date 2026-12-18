@@ -205,14 +205,104 @@ impl TextSystem {
     pub fn decorations(&self, _layout: &BrokenParagraph, _spans: &[Span], _scale: f32, _origin: [f32; 2], _out: &mut Vec<Deco>) {}
     #[allow(clippy::too_many_arguments)]
     pub fn decorations_with_rings(
-        &self, _layout: &BrokenParagraph, _spans: &[Span], _rings: &[(u32, u32, Color, f32)],
-        _radius: f32, _scale: f32, _origin: [f32; 2], _out: &mut Vec<PaintedDeco>,
-    ) {}
+        &self, layout: &BrokenParagraph, spans: &[Span], rings: &[(u32, u32, Color, f32)],
+        radius: f32, scale: f32, origin: [f32; 2], out: &mut Vec<PaintedDeco>,
+    ) {
+        self.decorations_with_rings_in_lines(layout, 0..layout.len(), spans, rings, radius, scale, origin, out);
+    }
     #[allow(clippy::too_many_arguments)]
     pub fn decorations_with_rings_in_lines(
-        &self, _layout: &BrokenParagraph, _lines: Range<usize>, _spans: &[Span], _rings: &[(u32, u32, Color, f32)],
-        _radius: f32, _scale: f32, _origin: [f32; 2], _out: &mut Vec<PaintedDeco>,
-    ) {}
+        &self, layout: &BrokenParagraph, lines: Range<usize>, spans: &[Span], rings: &[(u32, u32, Color, f32)],
+        radius: f32, scale: f32, origin: [f32; 2], out: &mut Vec<PaintedDeco>,
+    ) {
+        #[cfg(feature = "text-system-core")]
+        {
+            if lines.is_empty() || spans.iter().all(|s| s.bg.is_none() && s.underline.is_none()) {
+                return;
+            }
+            let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+            let end = lines.end.min(layout.sys_lines.len()).min(layout.lines.len());
+            let r_px = (radius * scale).max(0.0);
+            for li in lines.start.min(end)..end {
+                let rec = layout.lines[li];
+                let sl = &layout.sys_lines[li];
+                let offset_x = layout
+                    .line_extras
+                    .iter()
+                    .find(|e| e.line_index as usize == li)
+                    .map_or(0.0, |e| e.offset);
+                let line_x = origin[0] + offset_x;
+                let line_top = origin[1] + rec.top;
+                let line_h = (rec.bottom - rec.top).max(sl.shaped.line_height).max(0.0);
+                let ul_y = (origin[1] + rec.baseline + 1.5 * scale).round();
+                let ul_h = scale.max(1.0).round();
+                for sp in spans {
+                    if sp.start >= sp.end || (sp.bg.is_none() && sp.underline.is_none()) {
+                        continue;
+                    }
+                    let mut min_x = f32::INFINITY;
+                    let mut max_x = f32::NEG_INFINITY;
+                    for g in &sl.shaped.glyphs {
+                        if g.cluster >= sp.start && g.cluster < sp.end {
+                            let gx0 = line_x + g.x;
+                            let gx1 = gx0 + g.advance.max(0.0);
+                            min_x = min_x.min(gx0);
+                            max_x = max_x.max(gx1);
+                        }
+                    }
+                    if !(max_x > min_x && min_x.is_finite() && max_x.is_finite()) {
+                        continue;
+                    }
+                    let byte = sp.end.saturating_sub(1);
+                    if let Some(bg) = sp.bg && line_h > 0.0 {
+                        let pad = (sp.bg_pad * scale).max(0.0);
+                        let ring = rings
+                            .iter()
+                            .find(|&&(rs, re, _, _)| rs <= sp.start && sp.end <= re)
+                            .map(|&(_, _, c, w)| (c, (w * scale).max(0.0)));
+                        out.push(PaintedDeco {
+                            deco: Deco {
+                                rect: [min_x - pad, line_top, (max_x - min_x) + pad * 2.0, line_h],
+                                color: bg,
+                                radius: r_px,
+                            },
+                            ring,
+                            ring_sides: None,
+                            corners: None,
+                            pattern: None,
+                            byte,
+                            start_byte: sp.start,
+                            end_byte: sp.end,
+                            line_index: li as u32,
+                            kind: super::deco::PaintedDecoKind::SpanBackground,
+                        });
+                    }
+                    if let Some(ul) = sp.underline {
+                        out.push(PaintedDeco {
+                            deco: Deco {
+                                rect: [min_x, ul_y, max_x - min_x, ul_h],
+                                color: ul,
+                                radius: 0.0,
+                            },
+                            ring: None,
+                            ring_sides: None,
+                            corners: None,
+                            pattern: None,
+                            byte,
+                            start_byte: sp.start,
+                            end_byte: sp.end,
+                            line_index: li as u32,
+                            kind: super::deco::PaintedDecoKind::Line,
+                        });
+                    }
+                }
+            }
+        }
+        #[cfg(not(feature = "text-system-core"))]
+        {
+            let _ = (layout, lines, spans, rings, radius, scale, origin, out);
+        }
+    }
     #[allow(clippy::too_many_arguments)]
     pub fn styled_decorations(
         &self, _layout: &BrokenParagraph, _spans: &[Span], _decorations: &[TextDecoration],

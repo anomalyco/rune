@@ -91,6 +91,8 @@ pub mod paint_ext {
     #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
     #[doc(hidden)] pub use crate::runtime::paint::build::snapshot::PaintBuildSnapshotCoreExt;
     #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+    #[doc(hidden)] pub use crate::runtime::paint::build::snapshot::grid::PaintBuildSnapshotGridCoreExt;
+    #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
     #[doc(hidden)] pub use crate::runtime::paint::build::snapshot::headless_step::PaintBuildSnapshotHeadlessStepCoreExt;
     #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
     #[doc(hidden)] pub use crate::runtime::paint::build::snapshot::layers::PaintBuildSnapshotLayersCoreExt;

@@ -121,6 +121,10 @@ pub struct VisualRare {
     #[doc(hidden)] pub shape_builder: Option<Rc<ShapeBuilder>>,
     /// A terminal's cell grid (`grid`), painted over the fill.
     #[doc(hidden)] pub grid: Option<Rc<crate::el::grid::Grid>>,
+    /// Optional fill colour for opt-in rendering of `grid`'s caret (`El::grid_caret_color`).
+    #[doc(hidden)] pub grid_caret_color: Option<Color>,
+    /// Optional default ink colour set via `El::color` for `grid` rows without `GridRow::color`.
+    #[doc(hidden)] pub grid_color: Option<Color>,
     /// Single-element wall-clock dot-cycle grid (`El::dot_cycle`).
     #[doc(hidden)] pub dot_cycle: Option<Box<crate::el::DotCycle>>,
     /// An RGBA image scaled into the element's rect, over the fill and shape.
@@ -430,6 +434,8 @@ impl Empty for VisualRare {
         shape: None,
         shape_builder: None,
         grid: None,
+        grid_caret_color: None,
+        grid_color: None,
         dot_cycle: None,
         pixels: None,
         pixels_fit: None,

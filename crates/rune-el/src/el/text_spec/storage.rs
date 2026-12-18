@@ -126,6 +126,9 @@ impl std::ops::DerefMut for TextCold {
     #[doc(hidden)] pub text_gradient: Option<Box<crate::Gradient>>,
     pub text_path: Option<Box<super::TextPath>>,
     #[doc(hidden)] pub copy_edit: Option<Box<super::RichCopySpec>>,
+    /// Optional out-of-line spans and decorations for pinned [`crate::el::grid::GridCell`]s,
+    /// keyed by index into `GridRow::cells` and kept sorted by `cell_index`.
+    #[doc(hidden)] pub grid_cell_extras: Vec<crate::el::grid::GridCellExtra>,
 }
 
 impl TextCold {
@@ -183,7 +186,7 @@ impl Empty for TextRare {
         pills: Vec::new(), isolates: Vec::new(), pill_colors: None,
         rich_style: None, text_stroke: None, text_shadows: Vec::new(),
         code_block_style: crate::edit::CodeBlockStyle::DEFAULT, text_gradient: None,
-        text_path: None, copy_edit: None,
+        text_path: None, copy_edit: None, grid_cell_extras: Vec::new(),
     };
 }
 
@@ -207,7 +210,8 @@ impl TextRare {
             + opt_box_bytes(&self.text_path)
             + self.text_path.as_deref().map_or(0, super::TextPath::retained_bytes)
             + opt_box_bytes(&self.copy_edit)
-            + self.copy_edit.as_deref().map_or(0, super::RichCopySpec::retained_bytes);
+            + self.copy_edit.as_deref().map_or(0, super::RichCopySpec::retained_bytes)
+            + vec_cap_bytes(&self.grid_cell_extras);
         if let Some(src) = &self.source {
             bytes = bytes.saturating_add(std::mem::size_of_val(src.as_ref())).saturating_add(src.text.capacity());
         }
@@ -223,6 +227,11 @@ impl TextRare {
         }
         for p in &self.pills { bytes = bytes.saturating_add(opt_box_bytes(&p.bare)); }
         for s in &self.span_styles { bytes = bytes.saturating_add(s.heap_bytes()); }
+        for extra in &self.grid_cell_extras {
+            bytes = bytes
+                .saturating_add(vec_cap_bytes(&extra.spans))
+                .saturating_add(vec_cap_bytes(&extra.decorations));
+        }
         bytes
     }
 }

@@ -35,6 +35,8 @@ pub struct GridPaintHooks {
         crate::el::Flow,
         f32,
         &crate::el::grid::Grid,
+        crate::Color,
+        Option<crate::Color>,
         [f32; 4],
         [f32; 4],
         [f32; 4],
@@ -49,7 +51,7 @@ pub struct GridPaintHooks {
 
 #[doc(hidden)]
 pub const DEFAULT_GRID_PAINT_HOOKS: GridPaintHooks = GridPaintHooks {
-    paint_grid: |_, _, _, _, _, _, _, _, _, _, _, _, _, _| {},
+    paint_grid: |_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _| {},
 };
 
 /// Accessibility sub-table for terminal [`Grid`](crate::el::grid::Grid) tree walks.
@@ -206,6 +208,8 @@ pub fn paint_grid(
     flow: crate::el::Flow,
     s: f32,
     g: &crate::el::grid::Grid,
+    default_color: crate::Color,
+    caret_color: Option<crate::Color>,
     r: [f32; 4],
     r_exact: [f32; 4],
     clip: [f32; 4],
@@ -226,6 +230,8 @@ pub fn paint_grid(
         flow,
         s,
         g,
+        default_color,
+        caret_color,
         r,
         r_exact,
         clip,

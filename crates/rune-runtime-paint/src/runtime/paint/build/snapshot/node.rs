@@ -366,7 +366,8 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
         };
 
         if self.tree.nodes[i].vis.grid.is_some() {
-            self.paint.snapshot_warn("grid", key_arc.as_deref());
+            let grid_s = if sc == 1.0 { s } else { s * sc };
+            self.snapshot_grid(i, &key_arc, grid_s, inv_s, r, r_exact, content_clip, o);
         }
 
         let (pc_rigid_err, pc_phase, pc_phase_err, pc_still_0, pc_contain, pc_steady, pc_corr, pc_gliding) = {

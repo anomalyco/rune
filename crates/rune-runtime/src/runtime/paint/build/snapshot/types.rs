@@ -46,7 +46,7 @@ pub struct FrameSnapshot {
 #[non_exhaustive]
 pub struct UnsupportedPaint {
     /// Stable machine-readable feature identifier (e.g. `"shadow"`, `"gradient"`, `"shape"`,
-    /// `"grid"`, `"backdrop_blur"`, `"shader"`, `"soft_clip"`, `"text_flight"`).
+    /// `"backdrop_blur"`, `"shader"`, `"soft_clip"`, `"text_flight"`).
     pub feature: &'static str,
     /// Explicit `El::key` of the element that triggered this diagnostic, when present.
     pub element_key: Option<String>,
@@ -152,7 +152,7 @@ pub enum PaintCommand {
     Pop,
     /// Fills a rounded rectangle with a resolved straight-alpha linear sRGB colour.
     ///
-    /// `role` identifies semantic intent: `"surface"`, `"dot_cycle"`, `"selection"`, `"highlight"`,
+    /// `role` identifies semantic intent: `"surface"`, `"dot_cycle"`, `"grid_fill"`, `"selection"`, `"highlight"`,
     /// `"span_background"`, `"underline"`, `"strikethrough"`, `"overline"`, `"composition"`,
     /// `"spelling"`, `"block_background"`, `"line_fill"`, `"tooltip"`, or `"tooltip_keycap"`.
     #[non_exhaustive]

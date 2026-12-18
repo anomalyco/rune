@@ -457,6 +457,27 @@ impl RuntimeCore {
         self.ime_area().map(|a| self.to_window(a))
     }
 
+    /// Whether the active [`El::ime_cursor`](crate::El::ime_cursor) treats Option/Alt as Alt
+    /// (`OptionAsAlt::None` when none is active or focused IME is secure).
+    #[inline]
+    #[doc(hidden)] pub fn ime_option_as_alt(&self) -> crate::OptionAsAlt {
+        if self.focused_ime_is_secure() {
+            return crate::OptionAsAlt::None;
+        }
+        self.edit.ime_option_as_alt
+    }
+
+    /// The content purpose hint advertised by the active
+    /// [`El::ime_cursor`](crate::El::ime_cursor) (`ImePurpose::Normal` when none is active or
+    /// focused IME is secure).
+    #[inline]
+    #[doc(hidden)] pub fn ime_purpose(&self) -> crate::ImePurpose {
+        if self.focused_ime_is_secure() {
+            return crate::ImePurpose::Normal;
+        }
+        self.edit.ime_purpose
+    }
+
     /// The focused field's text around its selection, for the platform's input method.
     #[doc(hidden)] pub fn ime_text(&self) -> Option<crate::edit::ImeText> {
         if self.focused_ime_is_secure() {
