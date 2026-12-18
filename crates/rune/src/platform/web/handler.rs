@@ -354,6 +354,7 @@ impl ApplicationHandler<Wake> for Browser {
                 return;
             }
             Wake::HandoverBuilt => { self.on_handover_built(); return; }
+            Wake::HandoverBuiltTimeout(device_key) => { self.on_handover_built_timeout(device_key); return; }
             Wake::HandoverDone(attempt) => { self.on_handover_done(attempt); return; }
             Wake::HandoverTimeout(attempt) => { self.on_handover_timeout(attempt); return; }
             Wake::App => {

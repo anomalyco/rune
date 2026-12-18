@@ -453,7 +453,12 @@ impl Browser {
                         }
                         Some(WebDrawEffect::StartHandover { restored }) => {
                             side.gpu.queue.submit([]);
-                            let barrier = gpu::when_done(&side, &self.proxy, Wake::HandoverBuilt);
+                            let barrier = gpu::when_done_or_timeout(
+                                &side,
+                                &self.proxy,
+                                Wake::HandoverBuilt,
+                                Wake::HandoverBuiltTimeout(side.gpu.device_key().as_u64()),
+                            );
                             {
                                 let rt = r.app.rt_mut();
                                 rt.text.atlas.resident_caches.clear();
