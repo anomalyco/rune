@@ -3078,7 +3078,11 @@ open class RuneView @JvmOverloads constructor(
     /** Isolated API 30+ helper so ART on API 26–29 never verifies `WindowInsetsController`. */
     private object Api30SystemBars {
         fun apply(window: Window, lightBars: Boolean): Boolean {
-            val controller = window.insetsController ?: return false
+            // Ensure PhoneWindow.mDecor is installed before calling getInsetsController(); on
+            // API 30+ it dereferences mDecor directly and throws NPE before setContentView(),
+            // including when setColorScheme fires synchronously during nativeInit/nativeReattach.
+            val decor = window.decorView
+            val controller = window.insetsController ?: decor.windowInsetsController ?: return false
             val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
                 WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
             val appearance = if (lightBars) mask else 0
