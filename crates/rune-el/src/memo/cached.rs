@@ -502,7 +502,6 @@ fn write_scope_prefix(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn finish_build(
     el: El,
     id: EntryKey,
@@ -510,8 +509,7 @@ fn write_scope_prefix(
     store: bool,
     region: bool,
     named: bool,
-    states: Vec<(u64, u64)>,
-    deps: Vec<crate::tracked::RecordedDep>,
+    tracked_scope: Option<crate::tracked::ReadScope>,
 ) -> El {
     SCOPES.with_borrow_mut(|scopes| {
         let Some(s) = scopes.last_mut() else {
@@ -525,21 +523,10 @@ fn write_scope_prefix(
         };
         let nested = s.nested.pop().unwrap_or_default();
         let mut reads = s.reads.pop().unwrap_or_default();
-        if !states.is_empty() {
-            if reads.states.capacity() == 0 {
-                reads.states = states;
-            } else {
-                reads.states.extend(states);
-            }
+        if let Some(ts) = tracked_scope {
+            ts.finish_generational_into(&mut reads.states, &mut reads.deps);
         }
         dedup_states(&mut reads.states);
-        if !deps.is_empty() {
-            if reads.deps.capacity() == 0 {
-                reads.deps = deps;
-            } else {
-                reads.deps.extend(deps);
-            }
-        }
         dedup_deps(&mut reads.deps);
         if !reads.is_empty() {
             note_reads(
@@ -779,7 +766,7 @@ fn cached_inner((h1, h2): (u64, u64), build: &mut dyn FnMut() -> El) -> El {
         let _paused = crate::tracked::Paused::new();
         build()
     };
-    finish_build(el, id, version, true, false, false, Vec::new(), Vec::new())
+    finish_build(el, id, version, true, false, false, None)
 }
 
 #[cfg(test)]

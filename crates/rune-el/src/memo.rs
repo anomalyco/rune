@@ -682,17 +682,16 @@ pub fn memo_with_hash(id: impl IntoMemoKey, version: u64, build: impl FnOnce() -
     let key_rc = root_key.unwrap_or_else(|| key.take_rc());
     // A region's `Tracked` and `Selector` reads join its reads; a memo's closure records none of
     // its own (a region inside it still does, and they reach it as any nested read does).
-    let (el, states, deps) = if region {
+    let (el, tracked_scope) = if region {
         let scope = crate::tracked::ReadScope::new();
         let el = keyed(build(), key_rc);
-        let (states, deps) = scope.finish_generational_with_deps();
-        (el, states, deps)
+        (el, Some(scope))
     } else {
         let _paused = crate::tracked::Paused::new();
         let el = keyed(build(), key_rc);
-        (el, Vec::new(), Vec::new())
+        (el, None)
     };
-    finish_build(el, id, version, store, region, true, states, deps)
+    finish_build(el, id, version, store, region, true, tracked_scope)
 }
 
 /// Marks the memos built inside a reused one as used, so they survive to its next build.
