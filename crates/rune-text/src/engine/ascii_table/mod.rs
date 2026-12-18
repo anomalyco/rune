@@ -336,6 +336,24 @@ impl AsciiShapeTable {
         }
     }
 
+    /// Attaches synthetic static `max_x_advance` bounds to a test-only table (leaving all other
+    /// `AdvanceBounds` fields at conservative defaults).
+    #[cfg(test)]
+    pub(crate) fn with_test_max_x_advance(mut self, max: [i32; ASCII_COUNT]) -> Self {
+        self.advance_bounds = Some(Box::new(AdvanceBounds {
+            single_min: [0; ASCII_COUNT],
+            single_max: max,
+            lig2_min: [0; ASCII_COUNT],
+            lig2_max: max,
+            min: [0; ASCII_COUNT],
+            max,
+            gsub_mutable_mask: 0,
+            ligature_mask: 0,
+            has_pair_value2: false,
+        }));
+        self
+    }
+
     /// Probes all 97 ASCII slots through `rune-font` and audits OpenType tables fail-closed.
     pub fn build(
         font_data: &[u8],

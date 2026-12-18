@@ -1,0 +1,1 @@
+- Skip summing printable ASCII rows in large (`>= 1 MiB`) plain LTR non-wrapped waiting-run scans when a pass-local 256-entry font-unit upper-bound table (with `0.9996` `f64` headroom, `<= 256` byte row cap, `1e-8..=1e4` scale guard, and 24-consecutive-miss bail-out) proves the row cannot exceed the run's current equal maximum width.
