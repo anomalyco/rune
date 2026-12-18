@@ -2,22 +2,29 @@
 
 /// Largest finite magnitude representable in IEEE-754 binary16 (`(2 - 2^-10) × 2^15`).
 pub(in super::super) const F16_MAX: f32 = 65504.0;
+/// Smallest positive normal IEEE-754 binary16 value (`2^-14`, `0x3880_0000`).
+const MIN_NORMAL_F16: f32 = 6.103_515_6e-5;
+/// Subnormal half-float scale factor (`2^24`, `0x4b80_0000`).
+const SUBNORMAL_SCALE: f32 = 16_777_216.0;
 
 /// What an `Rgba16Float` texel keeps of `v`, rounded toward zero (as measured on Intel and
 /// NVIDIA GPUs). Finite magnitudes above [`F16_MAX`] saturate to `±F16_MAX`, matching F16C RTZ
 /// and [`f32_to_f16_bits_rtz`].
+#[cfg_attr(
+    all(target_arch = "wasm32", target_feature = "simd128"),
+    allow(dead_code)
+)]
 #[inline]
 pub(in super::super) fn f16(v: f32) -> f32 {
     if v.is_finite() && v.abs() > F16_MAX {
         return F16_MAX.copysign(v);
     }
-    if v.abs() >= 6.103_515_6e-5 {
+    if v.abs() >= MIN_NORMAL_F16 {
         // 10 of f32's 23 mantissa bits stay (truncated toward zero).
         return f32::from_bits(v.to_bits() & 0xffff_e000);
     }
     // Subnormal halves are whole multiples of 2^-24.
-    const M: f32 = 16_777_216.0;
-    (v * M).trunc() / M
+    (v * SUBNORMAL_SCALE).trunc() / SUBNORMAL_SCALE
 }
 
 #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
@@ -96,8 +103,8 @@ pub(in super::super) fn f16_bits_to_f32x4(h: [u16; 4]) -> [f32; 4] {
     h.map(rune_paint::f16_bits_to_f32)
 }
 
-/// `f16` on four values at once: F16C's conversion where the CPU has it.
-/// Disabled on Android `x86_64`, where emulators (`-qemu -cpu qemu64`) falsely advertise
+/// `f16` on four values at once: F16C where supported, branchless Wasm `simd128` when enabled.
+/// F16C is disabled on Android `x86_64`, where emulators (`-qemu -cpu qemu64`) falsely advertise
 /// `F16C` via CPUID and trap with `SIGILL` on `vcvtps2ph` / `vcvtph2ps` (Ref #4059).
 #[inline]
 #[allow(unsafe_code)]
@@ -107,7 +114,48 @@ pub(in super::super) fn f16x4(v: [f32; 4]) -> [f32; 4] {
         // SAFETY: the CPU has F16C (checked).
         return unsafe { f16x4_f16c(v) };
     }
-    v.map(f16)
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        f16x4_simd128(v)
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        v.map(f16)
+    }
+}
+
+/// Branchless RTZ [`f16`] across four lanes using safe WebAssembly `simd128` intrinsics.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn f16x4_simd128(v: [f32; 4]) -> [f32; 4] {
+    use core::arch::wasm32::*;
+    const INV_SCALE: f32 = 1.0 / SUBNORMAL_SCALE;
+
+    let x = f32x4(v[0], v[1], v[2], v[3]);
+    let abs_x = f32x4_abs(x);
+    // Exact power-of-two scaling handles subnormals (preserving `-0.0`) and keeps `NaN` as `NaN`.
+    let sub = f32x4_mul(
+        f32x4_trunc(f32x4_mul(x, f32x4_splat(SUBNORMAL_SCALE))),
+        f32x4_splat(INV_SCALE),
+    );
+    // Normal halves (and `±Inf`, whose low 13 mantissa bits are already 0).
+    let norm = v128_and(x, u32x4_splat(0xffff_e000));
+    let is_norm = f32x4_ge(abs_x, f32x4_splat(MIN_NORMAL_F16));
+    let res = v128_bitselect(norm, sub, is_norm);
+    // Saturate finite magnitudes above `F16_MAX` to `±F16_MAX`, leaving `±Inf` and `NaN` intact.
+    let is_ovf = v128_and(
+        f32x4_gt(abs_x, f32x4_splat(F16_MAX)),
+        f32x4_lt(abs_x, f32x4_splat(f32::INFINITY)),
+    );
+    let sign = v128_and(x, u32x4_splat(0x8000_0000));
+    let sat = v128_or(sign, f32x4_splat(F16_MAX));
+    let out = v128_bitselect(sat, res, is_ovf);
+    [
+        f32x4_extract_lane::<0>(out),
+        f32x4_extract_lane::<1>(out),
+        f32x4_extract_lane::<2>(out),
+        f32x4_extract_lane::<3>(out),
+    ]
 }
 
 #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]

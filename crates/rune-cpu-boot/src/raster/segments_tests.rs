@@ -102,6 +102,62 @@ fn f16_rounds_toward_zero_and_matches_f16x4() {
         assert_eq!(f16x4(lane), lane.map(f16), "f16x4 disagreed with scalar f16 on {lane:?}");
     }
 }
+#[test]
+fn f16x4_matches_scalar_rtz_across_boundaries_subnormals_and_specials() {
+    let assert_lane_parity = |lane: [f32; 4]| {
+        let got = f16x4(lane);
+        let want = lane.map(f16);
+        // Bit-exact parity for all finite, zero, signed-zero, and infinite values; NaN is
+        // checked via `is_nan()` because `simd128` arithmetic does not mandate identical payloads.
+        for ch in 0..4 {
+            if want[ch].is_nan() {
+                assert!(got[ch].is_nan(), "expected NaN for {:#010x}", lane[ch].to_bits());
+            } else {
+                assert_eq!(
+                    got[ch].to_bits(),
+                    want[ch].to_bits(),
+                    "f16x4 mismatch for {:#010x} ({}): got {:#010x}, want {:#010x}",
+                    lane[ch].to_bits(),
+                    lane[ch],
+                    got[ch].to_bits(),
+                    want[ch].to_bits(),
+                );
+            }
+        }
+    };
+
+    // Exhaustive binary16 values (including ±0, all subnormals, normals, ±Inf, NaNs).
+    for base in (0u32..65_536).step_by(4) {
+        assert_lane_parity([
+            rune_paint::f16_bits_to_f32(base as u16),
+            rune_paint::f16_bits_to_f32((base + 1) as u16),
+            rune_paint::f16_bits_to_f32((base + 2) as u16),
+            rune_paint::f16_bits_to_f32((base + 3) as u16),
+        ]);
+    }
+
+    // Rounding-tie / RTZ boundary values around 0, 2^-24, 2^-14, 1.0, F16_MAX, and non-finites.
+    let edges: [u32; 32] = [
+        0x0000_0000, 0x8000_0000, 0x0000_0001, 0x8000_0001,
+        0x3300_0000, 0xb300_0000, 0x337f_ffff, 0x3380_0000,
+        0xb380_0000, 0x3380_0001, 0x387f_ffff, 0x3880_0000,
+        0xb880_0000, 0x3880_0001, 0x3f80_0000, 0x3f80_1000,
+        0x3f80_1fff, 0x3f80_2000, 0xbf80_1000, 0x477f_dfff,
+        0x477f_e000, 0x477f_e001, 0x477f_ffff, 0x4780_0000,
+        0xc77f_e001, 0x7f7f_ffff, 0xff7f_ffff, 0x7f80_0000,
+        0xff80_0000, 0x7f80_0001, 0x7fc0_0000, 0xffff_ffff,
+    ];
+    for chunk in edges.chunks_exact(4) {
+        assert_lane_parity([
+            f32::from_bits(chunk[0]),
+            f32::from_bits(chunk[1]),
+            f32::from_bits(chunk[2]),
+            f32::from_bits(chunk[3]),
+        ]);
+    }
+    assert_eq!(f16x4([-0.0, f32::from_bits(0xb300_0000), 0.0, 1.0])[0].to_bits(), 0x8000_0000);
+    assert_eq!(f16x4([-0.0, f32::from_bits(0xb300_0000), 0.0, 1.0])[1].to_bits(), 0x8000_0000);
+}
 
 #[test]
 fn vertical_scroll_fade_spans_match_scalar_oracle_and_preserve_non_occlusion() {
