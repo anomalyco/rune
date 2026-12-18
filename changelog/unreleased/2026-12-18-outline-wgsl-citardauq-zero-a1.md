@@ -1,0 +1,1 @@
+- Fix malformed glyph fills on DX12 when a monotone quadratic has `p0 == p1` along x or y (`A1 = 0`, such as `Cascadia Code` `6`) by falling back from Citardauq's root formula to the cancellation-free direct quadratic root whenever `A1 * A1 <= abs(A2 * C)` in `outline_integrate` and `outline_roots2`, and regenerate precompiled shader archives.

@@ -55,8 +55,11 @@ fn outline_integrate(q1: vec2<f32>, q2: vec2<f32>, q3: vec2<f32>, lo: f32, hi: f
     let sq = sqrt(disc);
     let qq = -0.5 * (A1 + select(-sq, sq, A1 >= vec4<f32>(0.0)));
     let use_r1 = (A1 < vec4<f32>(0.0)) == R;
-    let num = select(C, qq, use_r1);
-    let den = select(qq, A2, use_r1);
+    // Avoid Citardauq's sign-branch discontinuity at A1 = 0: under DXBC `refactoringAllowed`,
+    // asymmetric FMA can split duplicated A1 lanes across zero and pick the negative twin root.
+    let use_direct = (A1 * A1) <= abs(A2 * C);
+    let num = select(select(C, qq, use_r1), -A1 + select(-sq, sq, R), use_direct);
+    let den = select(select(qq, A2, use_r1), 2.0 * A2, use_direct);
     let valid = den != vec4<f32>(0.0);
     let t_raw = clamp(select(vec4<f32>(0.0), num / select(vec4<f32>(1.0), den, valid), valid), vec4<f32>(0.0), vec4<f32>(1.0));
     let T = select(select(t_raw, vec4<f32>(1.0), sat1), vec4<f32>(0.0), sat0);
@@ -305,8 +308,10 @@ fn outline_roots2(a2: f32, a1: f32, q1: f32, q3: f32, v: vec2<f32>, rising: bool
     let sq = sqrt(disc);
     let qq = -0.5 * (A1 + select(-sq, sq, a1 >= 0.0));
     let use_r1 = (a1 < 0.0) == rising;
-    let num = select(C, qq, use_r1);
-    let den = select(qq, A2, use_r1);
+    // Same A1 = 0 discontinuity guard as `outline_integrate`; direct root is cancellation-free here.
+    let use_direct = (A1 * A1) <= abs(A2 * C);
+    let num = select(select(C, qq, use_r1), -A1 + select(-sq, sq, rising), use_direct);
+    let den = select(select(qq, A2, use_r1), 2.0 * A2, use_direct);
     let valid = den != vec2<f32>(0.0);
     let t_raw = clamp(select(vec2<f32>(0.0), num / select(vec2<f32>(1.0), den, valid), valid), vec2<f32>(0.0), vec2<f32>(1.0));
     return select(select(t_raw, vec2<f32>(1.0), sat1), vec2<f32>(0.0), sat0);

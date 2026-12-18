@@ -222,3 +222,110 @@ fn fill_drift_after_outline_release_reports_unavailable_regenerates_clean_and_ca
     );
     assert!(!tampered.is_exact());
 }
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn fill_drift_zero_a1_monotone_quad_matches_cpu_without_citardauq_sign_flip() {
+    let Some((device, queue)) = real_test_device_and_queue() else {
+        return;
+    };
+    let Ok(mut renderer) = crate::Renderer::try_create(&device, crate::OFFSCREEN_FORMAT, false)
+    else {
+        return;
+    };
+    if !matches!(renderer.uber, crate::variant::Uber::Windfoil { .. }) {
+        return;
+    }
+    renderer.set_software_adapter_for_test(false);
+    if !renderer.atlas.usage().contains(rune_gpu::TextureUsages::RENDER_ATTACHMENT) {
+        renderer.atlas =
+            crate::Renderer::atlas_texture(&device, true, crate::ATLAS_PAGE0_START_ROWS).into();
+        renderer.rebind_all(&device);
+    }
+
+    // Exact `CascadiaCode.ttf` `'6'` (`ppem = 22.0`) vertical-tangent quadratic (`p0.x == p1.x`,
+    // `0x43af45d1`) where `350.54544 * (22/2048)` is inexact in f32 (diff = 8.94e-8), plus its
+    // 90-degree transpose (`p0.y == p1.y`) and a straight closing edge for each closed contour.
+    let f = f32::to_bits;
+    let x_eq = f32::from_bits(0x43af_45d1);
+    let y0 = 661.8182_f32;
+    let y1 = 1184.0_f32;
+    let x2 = 984.7273_f32;
+    let y2 = 1210.1818_f32;
+    let texels = vec![
+        [0u32; 4], // sentinel at index 0
+        // Record 1: vertical initial tangent (`p0.x == p1.x`, `a1.x == 0`), 1 band (2 elements).
+        [2, 1, f(y0), 0],
+        [3, 2, 0, 0],
+        [f(x_eq), f(y0), f(x_eq), f(y1)],
+        [f(x2), f(y2), 0x22, f(x2)],
+        [f(x2), f(y2), f(x2), f(0.5 * (y0 + y2))],
+        [f(x2), f(y0), 0x44, f(x2)],
+        // Record 7: horizontal initial tangent (`p0.y == p1.y`, `a1.y == 0`), 1 band (2 elements).
+        [8, 1, f(x_eq), 0],
+        [9, 2, 0, 0],
+        [f(y0), f(x_eq), f(y1), f(x_eq)],
+        [f(y2), f(x2), 0x22, f(y2)],
+        [f(y2), f(x2), f(y2), f(0.5 * (x_eq + x2))],
+        [f(y2), f(x_eq), 0x44, f(y2)],
+    ];
+
+    let mut atlas = rune_text::Atlas::new();
+    atlas.outlines = rune_text::outline::OutlineStore::from_texels(texels);
+    renderer.attach_text(&mut atlas);
+
+    let scale = 22.0_f32 / 2048.0_f32;
+    let mut queued = Vec::with_capacity(16);
+    let mut expected = Vec::with_capacity(16);
+    let mut cursor_x = 1u32;
+    for &(record, pen_y, w, h) in &[(1u32, 16.0_f32, 13u32, 18u32), (7u32, 13.0_f32, 16u32, 15u32)] {
+        for &subpx in &[0u8, 15, 30, 45] {
+            let phase_x = f32::from(subpx) / 60.0;
+            for &radius in &[0.0_f32, 0.27_f32] {
+                let fill = rune_paint::atlas::Fill {
+                    record,
+                    hint: 0,
+                    scale,
+                    radius,
+                    pen: [phase_x, pen_y],
+                    coverage: 0,
+                };
+                let rect = [cursor_x, 1, w, h];
+                let mut cpu = Vec::with_capacity((w * h) as usize);
+                rune_text::outline::fill_mask(&atlas.outlines, &fill, [cursor_x, 1], w, h, &mut cpu);
+                queued.push(rune_paint::atlas::QueuedFill { rect, fill });
+                expected.push((0u16, rect, cpu));
+                cursor_x += w + 2;
+            }
+        }
+    }
+
+    let staging = renderer.uploads.staging(&device, &queue);
+    let _ = renderer.upload_outlines(&device, &staging, &mut atlas);
+    renderer.ensure_fill_pass(&device);
+    let ranges = {
+        let crate::variant::Uber::Windfoil { fill, .. } = &mut renderer.uber else {
+            return;
+        };
+        if !fill.is_ready() {
+            return;
+        }
+        fill.stage(&device, &staging, &[(0, queued)])
+    };
+    let mut encoder = device.create_command_encoder(&Default::default());
+    staging.flush(&mut encoder);
+    {
+        let crate::variant::Uber::Windfoil { fill, .. } = &renderer.uber else {
+            return;
+        };
+        fill.encode(&mut encoder, &[(0, renderer.atlas.as_ref(), ranges[0].1.clone())]);
+    }
+    queue.submit([encoder.finish()]);
+
+    let drift = renderer.compare_gpu_fills(&device, &queue, expected, 0);
+    assert!(drift.has_comparisons() && drift.is_complete(), "incomplete drift: {drift:?}");
+    assert_eq!(drift.masks, 16, "expected all 16 synthetic zero-a1 masks compared");
+    assert!(
+        drift.max <= 1 && drift.off_by[1] == 0 && drift.off_by[2] == 0,
+        "zero-a1 monotone quadratic drifted on GPU FillPass (Citardauq sign flip?): {drift:?}",
+    );
+}

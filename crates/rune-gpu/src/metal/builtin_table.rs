@@ -20,13 +20,13 @@ pub(crate) const MACOS_SOURCES: &[&str] = &[
 pub(crate) const IOS_SOURCES: &[&str] = &[
     "0db2cd3fcd505962ac3541b87738ce99",
     "4343fbf90cafa0aa851a1d93985def8f",
-    "5855895c923b9f2c1b91b24758f9cc6e",
     "591be0db217dfe18a0ef550ffd96ac60",
     "5a5c19095cfb20f0b1281ffe424e89fe",
     "8c7620603096b70327a202c8869448a3",
     "96c3d69b6fe6bfc026e7309d82e05b80",
     "974b1b252772c7c72398eb3559b45e68",
     "e3bfeb2fd0c9fa777694f5686c6903e1",
+    "e3e019c70ce03f7df37f5c7c2400b859",
     "f7a0aa1e99089f11f0fcd0a634ecbbf0",
 ];
 
@@ -74,10 +74,10 @@ pub(crate) const IOS_FUNCTIONS: &[Function] = &[
     ("k088c15f5b27b5e62e5765aa1267a09bc", "m01e9b3d0fb161b42fb5e828248162392::vs_glyph_compact_unfaded", &[], [1, 1, 1], &[]),
     ("k09f9572761723c174a1978e9747a6cd3", "mda5060a483b5fdc2a8af91cd0cec211b::fs", &[], [1, 1, 1], &[]),
     ("k0a573c159b9ebe364452f9e9a8374e36", "mf9b092bd2bd3402a7e9ee48f39730c38::fs", &[], [1, 1, 1], &[]),
-    ("k17b929187ba58f1c14facc35954e7c18", "m4347a3b6d502a8e895b994685dac24a5::fs", &[], [1, 1, 1], &[]),
     ("k2155de35c1a9ffc2a024c530c85f8c5e", "m561e70fd6e72f202cc050bd2357fa7d5::fs", &[], [1, 1, 1], &[]),
     ("k2730de3a6b65562ec29a1cedd92ecf65", "m3c5e38089713df19a33e96721330ce6e::vs", &[], [1, 1, 1], &[]),
     ("k4371694b3c6ed1cbdab6b50066e1ba26", "mf9b092bd2bd3402a7e9ee48f39730c38::fs", &[], [1, 1, 1], &[]),
+    ("k5367f4baed75940b116eca836e230a8d", "mf7fdb899a326fcf4518870601184fe49::vs", &[], [1, 1, 1], &[]),
     ("k5c29a098b4ec12079ea6993654316f8c", "m4a1b076281020519e764ff36016515f9::vs", &[], [1, 1, 1], &[]),
     ("k5d9a67f631e6ffd3c319b231e3d60e6a", "m7bc810a9075a1cbafa0e9776e33a06ab::vs_glyph_compact", &[], [1, 1, 1], &[]),
     ("k81773f3570f2637b0fe8276dce0e6a70", "mbf5c350444dd75892b0bba40ac5005ca::fs", &[], [1, 1, 1], &[]),
@@ -85,13 +85,13 @@ pub(crate) const IOS_FUNCTIONS: &[Function] = &[
     ("k8f471ffc5a2e1caa50e7c86d1ebcca1a", "m340fca9cccdda3b2670d6410da27f026::fs_glyph_compact", &[], [1, 1, 1], &[]),
     ("k99c88124614660f9a3cc92f07dc9043f", "ma18b41eca536da8cfbe8e518bc0f7e7b::fs", &[], [1, 1, 1], &[]),
     ("ka00940b90962b646bcf184354b7ed3ef", "m58b4c0d9cac57e7ad8a89a082b872bd1::fs_glyph_compact_lcd_gray", &[], [1, 1, 1], &[]),
-    ("kacc46256f5206502d762307000af89bb", "mf7fdb899a326fcf4518870601184fe49::vs", &[], [1, 1, 1], &[]),
     ("kb943fcfc04971020ced0555f7e0a3f75", "m63bc386b1211bca1b9737729a9e73384::vs", &[], [1, 1, 1], &[]),
     ("kbfb40b68240f2f41cde8c91772aff3d6", "ma57638834d3d627d3794745d2e7a03c5::vs", &[], [1, 1, 1], &[]),
     ("kdf716358669d7be83cdf88d6473688ec", "m4dd468b00ad1f0eaed345030ad63b2f6::fs", &[], [1, 1, 1], &[]),
     ("ke8bf78c1bac32fbe31306bd94031b309", "ma57638834d3d627d3794745d2e7a03c5::vs", &[], [1, 1, 1], &[]),
     ("keeab06d98160cbbf81e0334bc0c0ef0e", "m58b4c0d9cac57e7ad8a89a082b872bd1::fs_glyph_compact_lcd_gray", &[], [1, 1, 1], &[]),
     ("kf0e98559678e915f0884fb69d9e2c983", "m5555270e3727fb6eaf07864707dba623::fs_glyph_compact_unfaded", &[], [1, 1, 1], &[]),
+    ("kf12ebcc5bdfbc662dc0b786d07e88e46", "m7e8d56b0f91b2d8ef9ec1eeec5f251ae::fs", &[], [1, 1, 1], &[]),
     ("kf84d51b4344bab93ed2fbc3f5932c92c", "m340fca9cccdda3b2670d6410da27f026::fs_glyph_compact", &[], [1, 1, 1], &[]),
 ];
 
