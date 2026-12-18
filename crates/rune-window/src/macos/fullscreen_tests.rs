@@ -122,6 +122,10 @@ const MAIN_THREAD_TESTS: &[MainThreadTest] = &[
         concat!(module_path!(), "::exclusive_fullscreen_preserves_shield_level_and_restores_window_level"),
         exclusive_fullscreen_preserves_shield_level_and_restores_window_level_on_main,
     ),
+    (
+        concat!(module_path!(), "::initial_clamped_window_opens_at_clamped_size_with_frame_observer_armed"),
+        initial_clamped_window_opens_at_clamped_size_with_frame_observer_armed_on_main,
+    ),
 ];
 
 fn test_key_matches(key: &str, name: &str) -> bool {
@@ -500,4 +504,130 @@ fn exclusive_fullscreen_preserves_shield_level_and_restores_window_level_on_main
     assert!(delegate.state().fullscreen.borrow().is_none());
     assert!(delegate.state().pending_fullscreen.borrow().is_none());
     assert_eq!(delegate.window().level(), window_level_to_ns(WindowLevel::AlwaysOnBottom));
+}
+
+#[test]
+fn clamp_initial_content_size_matches_min_then_max_and_guards_bounds() {
+    use super::window::clamp_initial_content_size;
+    use crate::dpi::{LogicalSize, PhysicalSize, Size};
+
+    // Exact #9471 repro: 420x300 clamped up to default 420x400 min size.
+    assert_eq!(
+        clamp_initial_content_size(
+            NSSize::new(420.0, 300.0),
+            Some(Size::Logical(LogicalSize::new(420.0, 400.0))),
+            None,
+            2.0,
+            false,
+        ),
+        NSSize::new(420.0, 400.0),
+    );
+    // Above max on both axes.
+    assert_eq!(
+        clamp_initial_content_size(
+            NSSize::new(1200.0, 900.0),
+            None,
+            Some(Size::Logical(LogicalSize::new(800.0, 600.0))),
+            1.0,
+            false,
+        ),
+        NSSize::new(800.0, 600.0),
+    );
+    // Both min and max applied per axis.
+    assert_eq!(
+        clamp_initial_content_size(
+            NSSize::new(300.0, 900.0),
+            Some(Size::Logical(LogicalSize::new(420.0, 400.0))),
+            Some(Size::Logical(LogicalSize::new(800.0, 600.0))),
+            1.0,
+            false,
+        ),
+        NSSize::new(420.0, 600.0),
+    );
+    // `min > max` follows `set_min_inner_size` then `set_max_inner_size` (max wins).
+    assert_eq!(
+        clamp_initial_content_size(
+            NSSize::new(450.0, 450.0),
+            Some(Size::Logical(LogicalSize::new(600.0, 600.0))),
+            Some(Size::Logical(LogicalSize::new(500.0, 400.0))),
+            1.0,
+            false,
+        ),
+        NSSize::new(500.0, 400.0),
+    );
+    // PhysicalSize bounds convert at the given scale factor (2x Retina).
+    assert_eq!(
+        clamp_initial_content_size(
+            NSSize::new(420.0, 300.0),
+            Some(Size::Physical(PhysicalSize::new(840, 800))),
+            Some(Size::Physical(PhysicalSize::new(1600, 1200))),
+            2.0,
+            false,
+        ),
+        NSSize::new(420.0, 400.0),
+    );
+    // Maximized launch skips min/max clamping (matching `clamp_inner_size_if_restored`).
+    assert_eq!(
+        clamp_initial_content_size(
+            NSSize::new(420.0, 300.0),
+            Some(Size::Logical(LogicalSize::new(600.0, 500.0))),
+            Some(Size::Logical(LogicalSize::new(300.0, 200.0))),
+            2.0,
+            true,
+        ),
+        NSSize::new(420.0, 300.0),
+    );
+    // Non-finite / negative size axes become 0.0; non-finite / negative bounds are ignored.
+    assert_eq!(
+        clamp_initial_content_size(
+            NSSize::new(f64::NAN, -10.0),
+            Some(Size::Logical(LogicalSize::new(-5.0, f64::INFINITY))),
+            Some(Size::Logical(LogicalSize::new(f64::NAN, -1.0))),
+            0.0,
+            false,
+        ),
+        NSSize::new(0.0, 0.0),
+    );
+}
+
+#[test]
+fn initial_clamped_window_opens_at_clamped_size_with_frame_observer_armed() {
+    run_on_appkit_main();
+}
+
+fn initial_clamped_window_opens_at_clamped_size_with_frame_observer_armed_on_main(
+    mtm: super::MainThreadMarker,
+) {
+    use crate::dpi::{LogicalSize, Size};
+    use crate::window::WindowAttributes;
+
+    let mut min_attrs = WindowAttributes::default();
+    min_attrs.visible = false;
+    min_attrs.inner_size = Some(Size::Logical(LogicalSize::new(420.0, 300.0)));
+    min_attrs.min_inner_size = Some(Size::Logical(LogicalSize::new(420.0, 400.0)));
+    let min_guard = TestWindowGuard::new(mtm, min_attrs);
+    let min_content = min_guard
+        .delegate
+        .window()
+        .content_rect_for_frame_rect(min_guard.delegate.window().frame())
+        .size;
+    assert_eq!(min_content, NSSize::new(420.0, 400.0));
+    let view = min_guard.delegate.view();
+    assert!(view.view_state().observing_frame.get());
+    // Calling `begin_frame_observations` again is a safe no-op.
+    view.begin_frame_observations();
+    assert!(view.view_state().observing_frame.get());
+
+    let mut max_attrs = WindowAttributes::default();
+    max_attrs.visible = false;
+    max_attrs.inner_size = Some(Size::Logical(LogicalSize::new(900.0, 700.0)));
+    max_attrs.max_inner_size = Some(Size::Logical(LogicalSize::new(500.0, 450.0)));
+    let max_guard = TestWindowGuard::new(mtm, max_attrs);
+    let max_content = max_guard
+        .delegate
+        .window()
+        .content_rect_for_frame_rect(max_guard.delegate.window().frame())
+        .size;
+    assert_eq!(max_content, NSSize::new(500.0, 450.0));
+    assert!(max_guard.delegate.view().view_state().observing_frame.get());
 }

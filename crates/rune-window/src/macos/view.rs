@@ -78,6 +78,7 @@ pub(crate) struct ViewState {
     pub(crate) modifiers: Cell<Modifiers>,
     pub(crate) phys_modifiers: RefCell<HashMap<Key, ModLocationMask>>,
     tracking_rect: Cell<Option<NSTrackingRectTag>>,
+    pub(crate) observing_frame: Cell<bool>,
     pub(crate) ime: Cell<MacosIme>,
     pub(crate) input_source: RefCell<String>,
     pub(crate) ime_allowed: Cell<bool>,
@@ -674,6 +675,7 @@ impl RuneView {
             modifiers: Cell::default(),
             phys_modifiers: RefCell::default(),
             tracking_rect: Cell::new(None),
+            observing_frame: Cell::new(false),
             ime: Cell::default(),
             input_source: RefCell::default(),
             ime_allowed: Cell::new(false),
@@ -712,19 +714,10 @@ impl RuneView {
         let this = unsafe { Retained::from_retained(inited) }.expect("RuneView init failed");
         app_delegate.register_view(window.id(), &this);
 
-        this.set_posts_frame_changed_notifications(true);
-        let center = NSNotificationCenter::default_center();
-        // SAFETY: `NSViewFrameDidChangeNotification` is an immutable AppKit `NSString *` constant.
-        let notif_name = unsafe { retain_static_str(NSViewFrameDidChangeNotification) };
-        // SAFETY: `frameDidChange:` matches `NSViewFrameDidChangeNotification` observer signature.
-        unsafe {
-            center.add_observer_selector(
-                this.as_any_object(),
-                sel!(frameDidChange:),
-                Some(&notif_name),
-                Some(this.as_any_object()),
-            );
-        }
+        // AppKit defaults `postsFrameChangedNotifications` to `YES`; wait until
+        // `RuneWindowDelegate::new` finishes min/max clamping, maximize/fullscreen, and ordering
+        // so intermediate setup frames cannot queue stale `WindowEvent::Resized` events.
+        this.set_posts_frame_changed_notifications(false);
 
         // SAFETY: Valid `NSTrackingArea` owned by `this` using `InVisibleRect`.
         let tracking_area = unsafe {
@@ -736,6 +729,28 @@ impl RuneView {
         };
         this.add_tracking_area(&tracking_area);
         this
+    }
+
+    /// Enables `NSViewFrameDidChangeNotification` observation and syncs the tracking rect once
+    /// initial window setup has settled. Idempotent so duplicate observers are never registered.
+    pub(crate) fn begin_frame_observations(&self) {
+        if self.ivars().observing_frame.replace(true) {
+            return;
+        }
+        self.reset_tracking_rect();
+        self.set_posts_frame_changed_notifications(true);
+        let center = NSNotificationCenter::default_center();
+        // SAFETY: `NSViewFrameDidChangeNotification` is an immutable AppKit `NSString *` constant.
+        let notif_name = unsafe { retain_static_str(NSViewFrameDidChangeNotification) };
+        // SAFETY: `frameDidChange:` matches `NSViewFrameDidChangeNotification` observer signature.
+        unsafe {
+            center.add_observer_selector(
+                self.as_any_object(),
+                sel!(frameDidChange:),
+                Some(&notif_name),
+                Some(self.as_any_object()),
+            );
+        }
     }
 
     fn handle_reset_cursor_rects(&self) {

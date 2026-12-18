@@ -116,6 +116,36 @@ impl RuneWindow {
 }
 
 /// Allocates and configures a new [`RuneWindow`] and its [`RuneView`] content view.
+/// Clamps a requested initial logical content size against `min_inner_size` then
+/// `max_inner_size` (matching `RuneWindowDelegate::new`), skipping when `maximized` is set
+/// (matching `clamp_inner_size_if_restored`). Non-finite or negative size axes clamp to `0.0`,
+/// and non-finite or negative bound axes are ignored.
+pub(crate) fn clamp_initial_content_size(
+    size: NSSize,
+    min_inner_size: Option<Size>,
+    max_inner_size: Option<Size>,
+    scale: f64,
+    maximized: bool,
+) -> NSSize {
+    let mut w = if size.width.is_finite() { size.width.max(0.0) } else { 0.0 };
+    let mut h = if size.height.is_finite() { size.height.max(0.0) } else { 0.0 };
+    if maximized {
+        return NSSize::new(w, h);
+    }
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    if let Some(min) = min_inner_size {
+        let min = min.to_logical::<f64>(scale);
+        if min.width.is_finite() && min.width >= 0.0 { w = w.max(min.width); }
+        if min.height.is_finite() && min.height >= 0.0 { h = h.max(min.height); }
+    }
+    if let Some(max) = max_inner_size {
+        let max = max.to_logical::<f64>(scale);
+        if max.width.is_finite() && max.width >= 0.0 { w = w.min(max.width); }
+        if max.height.is_finite() && max.height >= 0.0 { h = h.min(max.height); }
+    }
+    NSSize::new(w, h)
+}
+
 pub(crate) fn new_ns_window(
     app_delegate: &RuneApplicationDelegate,
     attrs: &WindowAttributes,
@@ -147,13 +177,20 @@ pub(crate) fn new_ns_window(
             Some(screen) => screen.frame(),
             None => {
                 let scale = main_screen().map_or(1.0, |s| s.backing_scale_factor());
-                let size = match attrs.inner_size {
+                let requested = match attrs.inner_size {
                     Some(s) => {
                         let logical = s.to_logical::<f64>(scale);
                         NSSize::new(logical.width, logical.height)
                     }
                     None => NSSize::new(800.0, 600.0),
                 };
+                let size = clamp_initial_content_size(
+                    requested,
+                    attrs.min_inner_size,
+                    attrs.max_inner_size,
+                    scale,
+                    attrs.maximized,
+                );
                 let origin = match attrs.position {
                     Some(p) => {
                         let logical = p.to_logical::<f64>(scale);
