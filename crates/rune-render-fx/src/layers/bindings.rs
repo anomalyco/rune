@@ -3,8 +3,8 @@
 //! Each isolated layer target binds only the image pages and secondary glyph atlas pages
 //! (`page > 0`, indexed as `page - 1` into `Renderer::atlas_pages`) that its own rendered
 //! instances sample. A batch carrying a page a target did not record falls back to `Target::base`
-//! (`Renderer::draw_instances`), which already binds the main glyph atlas, outline texture, and
-//! target projection.
+//! (`Renderer::draw_instances`), which already binds the main glyph atlas, transparent stand-in
+//! image texture, outline texture, and target projection.
 //!
 //! Per-page monotonic texture versions let `refresh_layer_bindings` skip unaffected targets when
 //! an unrelated image or glyph page is added, replaced, or dropped, and guarantee that a reused
@@ -355,8 +355,29 @@ impl Layers {
     }
 }
 
-/// Binds `t` to the frame's atlas and outline texture, and to `generation`: its base bind group
-/// here, its composite and needed image/glyph pages at the next `refresh_layer_bindings`.
+/// Builds a fallback base group-0 bind group for an offscreen layer or blur-atlas capture slot,
+/// binding `stand_in` (the 1×1 transparent RGBA texture) at the image slot instead of `atlas`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(super) fn base_bind_group(
+    device: &rune_gpu::Device,
+    layout: &rune_gpu::BindGroupLayout,
+    globals: &rune_gpu::Buffer,
+    outlines: Option<&rune_gpu::Texture>,
+    atlas: &rune_gpu::Texture,
+    stand_in: &rune_gpu::Texture,
+    image_sampler: &rune_gpu::Sampler,
+    target: Option<(&rune_gpu::Buffer, u64)>,
+) -> rune_gpu::BindGroup {
+    debug_assert_ne!(stand_in.format(), rune_gpu::TextureFormat::R8Unorm, "layer base bind group must bind stand_in, not the R8 glyph atlas");
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    tests::record_base_bind(atlas, stand_in);
+    slab::bind_group(device, layout, globals, outlines, atlas, stand_in, image_sampler, target)
+}
+
+/// Binds `t` to the frame's atlas, stand-in image, and outline texture, and to `generation`: its
+/// base bind group here, its composite and needed image/glyph pages at the next
+/// `refresh_layer_bindings`.
 #[allow(clippy::too_many_arguments)]
 pub fn rebind_target(
     device: &rune_gpu::Device,
@@ -364,14 +385,15 @@ pub fn rebind_target(
     globals: &rune_gpu::Buffer,
     outlines: Option<&rune_gpu::Texture>,
     atlas: &rune_gpu::Texture,
+    stand_in: &rune_gpu::Texture,
     image_sampler: &rune_gpu::Sampler,
     slabs: &slab::LayerSlabs,
     t: &mut Target,
     generation: u64,
     slab_gen: u64,
 ) {
-    t.base = slab::bind_group(
-        device, layout, globals, outlines, atlas, atlas, image_sampler,
+    t.base = base_bind_group(
+        device, layout, globals, outlines, atlas, stand_in, image_sampler,
         slabs.projection_binding(t.slab_slot.index()),
     );
     // Rebuild `composite` against the current `atlas`/`outlines` so old texture views are
