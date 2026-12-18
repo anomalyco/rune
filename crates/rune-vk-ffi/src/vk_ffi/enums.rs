@@ -381,7 +381,7 @@ define_bitflags!(ImageCreateFlags {
 
 define_bitflags!(ImageUsageFlags {
     COLOR_ATTACHMENT = 0b1_0000, DEPTH_STENCIL_ATTACHMENT = 0b10_0000, SAMPLED = 0b100,
-    STORAGE = 0b1000, TRANSFER_DST = 0b10, TRANSFER_SRC = 0b1,
+    STORAGE = 0b1000, TRANSFER_DST = 0b10, TRANSFER_SRC = 0b1, TRANSIENT_ATTACHMENT = 0b100_0000,
 });
 
 define_bitflags!(MemoryMapFlags {
@@ -390,6 +390,7 @@ define_bitflags!(MemoryMapFlags {
 
 define_bitflags!(MemoryPropertyFlags {
     DEVICE_LOCAL = 0b1, HOST_CACHED = 0b1000, HOST_COHERENT = 0b100, HOST_VISIBLE = 0b10,
+    LAZILY_ALLOCATED = 0b1_0000,
 });
 
 define_bitflags!(PipelineStageFlags {

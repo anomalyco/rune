@@ -402,6 +402,7 @@ pub fn texture_usage_to_vk(usage: TextureUsages, format: TextureFormat) -> vk::I
             vk::ImageUsageFlags::COLOR_ATTACHMENT
         };
     }
+    if usage.contains(TextureUsages::TRANSIENT_ATTACHMENT) { flags |= vk::ImageUsageFlags::TRANSIENT_ATTACHMENT; }
     flags
 }
 

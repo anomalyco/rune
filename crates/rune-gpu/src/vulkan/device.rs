@@ -29,7 +29,7 @@ use crate::types::{
     AdapterInfo, BindGroupLayoutEntry, BufferDescriptor, DeviceDescriptor, DeviceLostReason,
     ErrorFilter, ExternalTextureDescriptor, Features, InternalCounters, Label, Limits,
     PollStatus, PollType, QuerySetDescriptor, SamplerDescriptor,
-    TextureDescriptor, TextureDimension, TextureFormat,
+    TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
 };
 
 /// Tracked layout, stage, and access mask for one `(mip, layer)` image subresource (P1-1, P1-2).
@@ -441,7 +441,7 @@ impl VulkanDevice {
             array_layers,
             samples: super::sample_count_to_vk(desc.sample_count),
             tiling: vk::ImageTiling::OPTIMAL,
-            usage: super::texture_usage_to_vk(desc.usage, desc.format) | vk::ImageUsageFlags::TRANSFER_DST,
+            usage: super::texture::owned_image_usage_to_vk(desc.usage, desc.format),
             sharing_mode: vk::SharingMode::EXCLUSIVE,
             initial_layout: vk::ImageLayout::UNDEFINED,
             ..Default::default()
@@ -461,8 +461,10 @@ impl VulkanDevice {
             .map_err(|e| VulkanError::from_vk("vkCreateImage", e))?;
         // SAFETY: `raw` is a live `VkImage` on `self.shared.raw`.
         let reqs = unsafe { self.shared.raw.get_image_memory_requirements(raw) };
+        let is_transient = desc.usage.contains(TextureUsages::TRANSIENT_ATTACHMENT);
+        let mem_class = if is_transient { MemoryClass::Transient } else { MemoryClass::GpuOnly };
         // SAFETY: `self.shared.raw` owns `self.shared.allocator` and `raw`.
-        let alloc = match unsafe { self.shared.allocator.allocate(&self.shared.raw, reqs, MemoryClass::GpuOnly, AllocationKind::Image(raw)) } {
+        let alloc = match unsafe { self.shared.allocator.allocate(&self.shared.raw, reqs, mem_class, AllocationKind::Image(raw)) } {
             Ok(a) => a,
             Err(err) => {
                 // SAFETY: destroy unbound image on allocation failure.
@@ -501,7 +503,9 @@ impl VulkanDevice {
                 _live: Some(super::query::VkLive::new(&self.shared.counters.textures)),
             }),
         };
-        lock_unpoison(&self.shared.pending_init_textures).push(Arc::downgrade(&tex.inner));
+        if !is_transient {
+            lock_unpoison(&self.shared.pending_init_textures).push(Arc::downgrade(&tex.inner));
+        }
         Ok(tex)
     }
 

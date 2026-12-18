@@ -25,15 +25,79 @@ pub enum TextureMemoryKind {
     Swapchain,
 }
 
-/// Returns the layout every newly created owned texture transitions to after lazy zero-init.
+/// Returns the layout every newly created owned texture transitions to after lazy zero-init
+/// (or `UNDEFINED` for `TRANSIENT_ATTACHMENT`, which skips lazy zero-init).
 #[must_use]
 pub(crate) fn initial_texture_layout(usage: TextureUsages) -> vk::ImageLayout {
-    if usage.contains(TextureUsages::TEXTURE_BINDING) {
+    if usage.contains(TextureUsages::TRANSIENT_ATTACHMENT) {
+        vk::ImageLayout::UNDEFINED
+    } else if usage.contains(TextureUsages::TEXTURE_BINDING) {
         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
     } else if usage.contains(TextureUsages::STORAGE_BINDING) {
         vk::ImageLayout::GENERAL
     } else {
         vk::ImageLayout::TRANSFER_DST_OPTIMAL
+    }
+}
+
+/// Computes `VkImageCreateInfo::usage` for an owned texture, omitting implicit `TRANSFER_DST` for
+/// `TRANSIENT_ATTACHMENT` images (`VUID-VkImageCreateInfo-usage-00963`).
+#[must_use]
+pub(crate) fn owned_image_usage_to_vk(
+    usage: TextureUsages,
+    format: TextureFormat,
+) -> vk::ImageUsageFlags {
+    let vk_usage = super::texture_usage_to_vk(usage, format);
+    if usage.contains(TextureUsages::TRANSIENT_ATTACHMENT) {
+        vk_usage
+    } else {
+        vk_usage | vk::ImageUsageFlags::TRANSFER_DST
+    }
+}
+
+/// Validates that `TRANSIENT_ATTACHMENT` is paired solely with `RENDER_ATTACHMENT`
+/// (`VUID-VkImageCreateInfo-usage-00963` and `VUID-VkImageCreateInfo-usage-00966`).
+pub(crate) fn validate_transient_texture_usage(usage: TextureUsages) -> Result<(), VulkanError> {
+    if !usage.contains(TextureUsages::TRANSIENT_ATTACHMENT) {
+        return Ok(());
+    }
+    if !usage.contains(TextureUsages::RENDER_ATTACHMENT) {
+        return Err(VulkanError::InvalidArgument(
+            "TRANSIENT_ATTACHMENT texture usage requires RENDER_ATTACHMENT",
+        ));
+    }
+    let allowed = TextureUsages::RENDER_ATTACHMENT | TextureUsages::TRANSIENT_ATTACHMENT;
+    if !(usage - allowed).is_empty() {
+        return Err(VulkanError::InvalidArgument(
+            "TRANSIENT_ATTACHMENT texture usage may only be combined with RENDER_ATTACHMENT",
+        ));
+    }
+    Ok(())
+}
+
+/// Returns `true` when `view` or its backing texture was created with `TRANSIENT_ATTACHMENT`.
+#[must_use]
+pub(crate) fn is_transient_view(view: &VulkanTextureView) -> bool {
+    view.inner.usage.contains(TextureUsages::TRANSIENT_ATTACHMENT)
+        || view
+            .inner
+            .texture
+            .as_ref()
+            .is_some_and(|t| t.usage.contains(TextureUsages::TRANSIENT_ATTACHMENT))
+}
+
+/// Returns `UNDEFINED` for transient attachments that do not load prior contents so tile-based
+/// GPUs can avoid loading or committing backing memory before the render pass.
+#[must_use]
+pub(crate) const fn attachment_initial_layout(
+    transient: bool,
+    loads_prior: bool,
+    active_layout: vk::ImageLayout,
+) -> vk::ImageLayout {
+    if transient && !loads_prior {
+        vk::ImageLayout::UNDEFINED
+    } else {
+        active_layout
     }
 }
 
@@ -82,6 +146,7 @@ pub(crate) fn validate_texture_desc(
     if !TextureUsages::all().contains(desc.usage) {
         return Err(VulkanError::InvalidArgument("texture usage contains unknown bits"));
     }
+    validate_transient_texture_usage(desc.usage)?;
     if desc.format.is_multi_planar_format() {
         return Err(VulkanError::Unsupported(
             "multi-planar texture formats are not supported for owned creation",
@@ -197,7 +262,7 @@ fn device_supports_sample_count(
         format: super::texture_format_to_vk(desc.format),
         ty: super::texture_dim_to_vk(desc.dimension),
         tiling: vk::ImageTiling::OPTIMAL,
-        usage: super::texture_usage_to_vk(desc.usage, desc.format) | vk::ImageUsageFlags::TRANSFER_DST,
+        usage: owned_image_usage_to_vk(desc.usage, desc.format),
         flags: vk::ImageCreateFlags::empty(),
         ..Default::default()
     };
@@ -342,6 +407,7 @@ impl VulkanTexture {
                 "texture view usage must be a non-empty subset of texture usage",
             ));
         }
+        validate_transient_texture_usage(view_usage)?;
         let default_format = self
             .inner
             .format
@@ -489,3 +555,7 @@ impl VulkanTexture {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "texture_tests.rs"]
+mod tests;

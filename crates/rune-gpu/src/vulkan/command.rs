@@ -537,11 +537,12 @@ impl VulkanCommandEncoder {
             let Some(att) = att_opt else { color_keys.push(None); continue; };
             validate::check_render_attachment(&self.shared, att.view, &mut expected_extent, &mut expected_samples)?;
             validate::stage_view_transition(att.view, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, &mut staged_transitions);
+            let load_op = load_op_code(&att.ops.load);
             color_keys.push(Some(ColorAttachmentKey {
                 format: att.view.format(), samples: att.view.sample_count(),
-                load_op: load_op_code(&att.ops.load), store_op: store_op_code(att.ops.store),
+                load_op, store_op: store_op_code(att.ops.store),
                 has_resolve: att.resolve_target.is_some(),
-                initial_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                initial_layout: super::texture::attachment_initial_layout(super::texture::is_transient_view(att.view), load_op == 0, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
                 final_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
             }));
             fb_views.push(att.view.raw());
@@ -565,12 +566,13 @@ impl VulkanCommandEncoder {
             let depth = match ds.depth_ops.as_ref().map(|o| o.load) { Some(LoadOp::Clear(v)) => v, _ => 1.0 };
             let stencil = match ds.stencil_ops.as_ref().map(|o| o.load) { Some(LoadOp::Clear(v)) => v, _ => 0 };
             clears.push(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth, stencil } });
+            let depth_load = ds.depth_ops.as_ref().map_or(2, |o| load_op_code(&o.load));
+            let stencil_load = ds.stencil_ops.as_ref().map_or(2, |o| load_op_code(&o.load));
             Some(DepthStencilAttachmentKey {
                 format: ds.view.format(), samples: ds.view.sample_count(),
-                depth_load: ds.depth_ops.as_ref().map_or(2, |o| load_op_code(&o.load)),
-                depth_store: ds.depth_ops.as_ref().map_or(1, |o| store_op_code(o.store)),
-                stencil_load: ds.stencil_ops.as_ref().map_or(2, |o| load_op_code(&o.load)),
-                stencil_store: ds.stencil_ops.as_ref().map_or(1, |o| store_op_code(o.store)),
+                depth_load, depth_store: ds.depth_ops.as_ref().map_or(1, |o| store_op_code(o.store)),
+                stencil_load, stencil_store: ds.stencil_ops.as_ref().map_or(1, |o| store_op_code(o.store)),
+                initial_layout: super::texture::attachment_initial_layout(super::texture::is_transient_view(ds.view), depth_load == 0 || stencil_load == 0, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
             })
         } else {
             None

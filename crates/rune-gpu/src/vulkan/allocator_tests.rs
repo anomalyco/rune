@@ -251,3 +251,44 @@ fn compute_non_coherent_range_keeps_offset_strictly_below_backing_size() {
         }
     }
 }
+
+#[test]
+fn find_memory_type_prefers_lazily_allocated_for_transient_and_falls_back() {
+    let dev = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+    let lazy = vk::MemoryPropertyFlags::LAZILY_ALLOCATED;
+    let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+
+    // Tile-based GPU: type 0 is lazy+device, type 1 is regular device, type 2 is host.
+    let mut mobile = vk::PhysicalDeviceMemoryProperties { memory_type_count: 3, ..Default::default() };
+    mobile.memory_types[0].property_flags = dev | lazy;
+    mobile.memory_types[1].property_flags = dev;
+    mobile.memory_types[2].property_flags = host;
+    let mobile_alloc = VulkanAllocator::new(mobile, 64, 4096, true);
+    assert_eq!(mobile_alloc.find_memory_type(0b111, MemoryClass::Transient), Some((0, false)));
+    assert_eq!(mobile_alloc.find_memory_type(0b111, MemoryClass::GpuOnly), Some((1, false)));
+    assert_eq!(mobile_alloc.find_memory_type(0b001, MemoryClass::GpuOnly), None);
+    // When image memory_type_bits excludes the lazy type, transient falls back to regular DEVICE_LOCAL.
+    assert_eq!(mobile_alloc.find_memory_type(0b110, MemoryClass::Transient), Some((1, false)));
+
+    // Standalone LAZILY_ALLOCATED (without DEVICE_LOCAL) is still preferred over regular DEVICE_LOCAL.
+    let mut split = vk::PhysicalDeviceMemoryProperties { memory_type_count: 2, ..Default::default() };
+    split.memory_types[0].property_flags = dev;
+    split.memory_types[1].property_flags = lazy;
+    let split_alloc = VulkanAllocator::new(split, 64, 4096, false);
+    assert_eq!(split_alloc.find_memory_type(0b11, MemoryClass::Transient), Some((1, false)));
+    assert_eq!(split_alloc.find_memory_type(0b11, MemoryClass::GpuOnly), Some((0, false)));
+
+    // Desktop GPU without LAZILY_ALLOCATED falls back cleanly to DEVICE_LOCAL.
+    let mut desktop = vk::PhysicalDeviceMemoryProperties { memory_type_count: 2, ..Default::default() };
+    desktop.memory_types[0].property_flags = dev;
+    desktop.memory_types[1].property_flags = host;
+    let desktop_alloc = VulkanAllocator::new(desktop, 64, 4096, true);
+    assert_eq!(desktop_alloc.find_memory_type(0b11, MemoryClass::Transient), Some((0, false)));
+
+    // Minimal software GPU with only host-visible memory still succeeds (and zero mask fails).
+    let mut minimal = vk::PhysicalDeviceMemoryProperties { memory_type_count: 1, ..Default::default() };
+    minimal.memory_types[0].property_flags = host;
+    let minimal_alloc = VulkanAllocator::new(minimal, 64, 4096, false);
+    assert_eq!(minimal_alloc.find_memory_type(0b1, MemoryClass::Transient), Some((0, true)));
+    assert_eq!(minimal_alloc.find_memory_type(0, MemoryClass::Transient), None);
+}

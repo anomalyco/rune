@@ -35,7 +35,7 @@ fn check_subresource_count(
 
 /// Validates `clear_texture` format, sample count, usage, aspect, and subresource bounds.
 ///
-/// Owned textures unconditionally include `TRANSFER_DST` at `vkCreateImage` time, whereas external
+/// Non-transient owned textures unconditionally include `TRANSFER_DST` at `vkCreateImage` time, whereas external
 /// and swapchain textures require explicit `TextureUsages::COPY_DST`. Returns `Ok(None)` when the
 /// validated mip or layer count is zero.
 #[allow(clippy::too_many_arguments)]
@@ -61,6 +61,11 @@ pub(crate) fn validate_clear_texture(
     if sample_count != 1 {
         return Err(VulkanError::InvalidArgument(
             "clear_texture requires a single-sampled texture",
+        ));
+    }
+    if usage.contains(TextureUsages::TRANSIENT_ATTACHMENT) {
+        return Err(VulkanError::InvalidArgument(
+            "clear_texture does not support TRANSIENT_ATTACHMENT textures",
         ));
     }
     if !is_owned && !usage.contains(TextureUsages::COPY_DST) {
