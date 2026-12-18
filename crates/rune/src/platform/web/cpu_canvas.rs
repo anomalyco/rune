@@ -1,7 +1,7 @@
 //! A page's frames painted on the CPU (`render::cpu_boot`), from the module's first frame until
 //! WebGPU takes over, and for good where it never does. The painter keeps a BGRA buffer of the
 //! frame it painted last and says which rectangles changed; those go to a 2D canvas under the
-//! GPU's, swizzled to RGBA into a bounded `<= 256`-row reusable JS-heap `ImageData` strip and
+//! GPU's, swizzled to RGBA into a bounded (`<= 256`-row mobile, `<= 512`-row desktop, `<= 4 MiB`) reusable JS-heap `ImageData` strip and
 //! uploaded in horizontal `putImageData(imageData, 0, dstY, x0, 0, rw, chunkH)` slices
 //! (`cpu_canvas.js`). The GPU's canvas lies over it, see-through until the GPU's first frame is
 //! done (`web.rs`), and takes the page's input all along.
@@ -11,16 +11,18 @@ use std::cell::Cell;
 use wasm_bindgen::{JsCast, JsValue, prelude::*};
 
 use super::web_math::cpu_canvas::{
-    CPU_IMAGE_STRIP_MAX_ROWS, CpuBackingCap, CpuBackingPrep, CpuGiveBackOutcome, NeedsGpuLogMask,
-    WebCpuNeedsGpuAction, check_in_place_2d_context, classify_cpu_needs_gpu,
-    cpu_backing_scale_for_size, cpu_effective_native_size, cpu_strip_height, dirty_rect_strip_slices,
-    plan_cpu_backing_prep_with_dom, plan_cpu_give_back, swizzle_bgra_strip_to_rgba,
+    CpuBackingCap, CpuBackingPrep, CpuGiveBackOutcome, NeedsGpuLogMask, WebCpuNeedsGpuAction,
+    check_in_place_2d_context, classify_cpu_needs_gpu, cpu_backing_scale_for_size,
+    cpu_effective_native_size, cpu_strip_height, dirty_rect_strip_slices,
+    plan_cpu_backing_prep_with_dom, plan_cpu_give_back, strip_max_rows, swizzle_bgra_strip_to_rgba,
 };
 use crate::render::cpu_boot::{CpuPainter, NeedsGpu, Scene, Target};
 use crate::runtime::RuntimeCore;
 
 #[wasm_bindgen(module = "/src/platform/web/cpu_canvas.js")]
 extern "C" {
+    #[wasm_bindgen(js_name = isMobileHost)]
+    fn is_mobile_host() -> bool;
     #[wasm_bindgen(catch, js_name = putRgbaStrip)]
     fn put_rgba_strip(
         ctx: &web_sys::CanvasRenderingContext2d,
@@ -49,14 +51,17 @@ pub(super) struct CpuCanvas {
     /// Backing resolution cap tier (`Boot` while `PendingGpu`, `Permanent` on `CpuOnly` or
     /// fallback/recovery, `Native` when scaled backing is disabled).
     cap: CpuBackingCap,
-    /// Reusable Wasm-side RGBA strip scratch (`<= w * min(h, 256) * 4` bytes), swizzled from
-    /// `self.buffer` before calling `put_rgba_strip` so Wasm memory growth never invalidates JS views.
+    /// Reusable Wasm-side RGBA strip scratch (`<= w * cpu_strip_height(w, h, is_mobile) * 4` bytes,
+    /// capped at 4 MiB), swizzled from `self.buffer` before calling `put_rgba_strip` so Wasm memory
+    /// growth never invalidates JS views. Kept at exact high-water length between strips and
+    /// released on `give_back(true)`, shrink, upload failure, or `Drop`.
     rgba_strip: Vec<u8>,
-    /// Reusable bounded `w x min(h, 256)` `ImageData` strip in the page's own memory: an
+    /// Reusable bounded `w x cpu_strip_height(w, h, is_mobile)` (`<= 256` rows on mobile/tablet,
+    /// `<= 512` rows on desktop, `<= 4 MiB`) `ImageData` strip in the page's own memory: an
     /// `ImageData` backed directly by WASM linear memory takes Chromium tens of milliseconds to
-    /// put, whereas uploading dirty rectangles in `<= 256`-row horizontal slices through a
-    /// bounded JS-heap strip avoids per-scanline WASM<->JS crossings and bounds JS heap to
-    /// `<= 1.26 MiB` at `1290 px` width instead of a `13.76 MiB` full-viewport `ImageData`.
+    /// put, whereas uploading dirty rectangles in bounded horizontal slices avoids per-scanline
+    /// WASM<->JS crossings while keeping JS heap bounded (`<= 1.26 MiB` on mobile at `1290 px`
+    /// width instead of a `13.76 MiB` full-viewport `ImageData`).
     image: Option<web_sys::ImageData>,
     /// Whether the last painted frame used `Scene::degraded(true)` fallback mode (so hand-over
     /// drift counting skips comparing deliberately degraded CPU pixels against the GPU frame).
@@ -88,6 +93,8 @@ pub(super) struct Cost {
 thread_local! {
     /// Whether the page asked for each frame's cost, read once.
     static STATS: Cell<Option<bool>> = const { Cell::new(None) };
+    /// Whether the host is mobile/tablet (retains the 256-row strip cap), read once.
+    static IS_MOBILE: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 fn create_2d_context(
@@ -277,9 +284,10 @@ impl CpuCanvas {
                 // Resizing resets the 2D context state back to defaults.
                 self.ctx.set_image_smoothing_enabled(false);
                 self.painter.forget();
+                let strip_h = cpu_strip_height(w, h, is_mobile());
                 self.image = self
                     .ctx
-                    .create_image_data_with_sw_and_sh(f64::from(w), f64::from(cpu_strip_height(h)))
+                    .create_image_data_with_sw_and_sh(f64::from(w), f64::from(strip_h))
                     .ok();
                 if self.image.is_none() {
                     self.buffer = Vec::new();
@@ -290,15 +298,22 @@ impl CpuCanvas {
                     self.canvas.set_height(0);
                     return Err(NeedsGpu::Target);
                 }
+                let max_strip_bytes = (w as usize)
+                    .saturating_mul(strip_h as usize)
+                    .saturating_mul(4);
+                if self.rgba_strip.capacity() > max_strip_bytes {
+                    self.rgba_strip = Vec::new();
+                }
                 self.buffer.clear();
                 self.buffer.resize(w as usize * h as usize * 4, 0);
                 self.size = (w, h);
             }
             CpuBackingPrep::ReallocStripAndForget => {
                 self.painter.forget();
+                let strip_h = cpu_strip_height(w, h, is_mobile());
                 self.image = self
                     .ctx
-                    .create_image_data_with_sw_and_sh(f64::from(w), f64::from(cpu_strip_height(h)))
+                    .create_image_data_with_sw_and_sh(f64::from(w), f64::from(strip_h))
                     .ok();
                 if self.image.is_none() {
                     self.rgba_strip = Vec::new();
@@ -568,7 +583,7 @@ impl CpuCanvas {
         Ok((cost, comp_animating))
     }
 
-    /// Swizzles and uploads `rects` from `self.buffer` in `<= 256`-row horizontal strips.
+    /// Swizzles and uploads `rects` from `self.buffer` in bounded horizontal strips.
     ///
     /// Runs Wasm BGRA->RGBA swizzle into `self.rgba_strip` BEFORE calling `put_rgba_strip` so
     /// any `Vec` growth happens before `wasm-bindgen` creates its transient `Uint8Array` view.
@@ -580,12 +595,13 @@ impl CpuCanvas {
         measure: bool,
     ) -> Option<(u64, f64)> {
         let image = self.image.as_ref()?;
+        let max_rows = strip_max_rows(w, is_mobile());
         let mut px = 0u64;
         let mut swizzle_us = 0.0f64;
         for &rect in rects {
-            for upload in dirty_rect_strip_slices(w, h, rect, CPU_IMAGE_STRIP_MAX_ROWS) {
+            for upload in dirty_rect_strip_slices(w, h, rect, max_rows) {
                 let began = measure.then(crate::time::now);
-                let ok = swizzle_bgra_strip_to_rgba(
+                let out_len = swizzle_bgra_strip_to_rgba(
                     &self.buffer[upload.byte_start..upload.byte_end],
                     w,
                     upload.x0,
@@ -597,13 +613,13 @@ impl CpuCanvas {
                 if let Some(t0) = began {
                     swizzle_us += crate::time::now().saturating_duration_since(t0).as_secs_f64() * 1e6;
                 }
-                if !ok {
+                let Some(out_len) = out_len else {
                     return None;
-                }
+                };
                 match put_rgba_strip(
                     &self.ctx,
                     image,
-                    &self.rgba_strip,
+                    &self.rgba_strip[..out_len],
                     upload.x0,
                     upload.y0,
                     upload.rw,
@@ -726,6 +742,15 @@ fn native_scene_for_attribution<'a>(
         scene = scene.lcd(false);
     }
     scene
+}
+
+/// Whether the host browser is mobile/tablet (or unknown), keeping the 256-row strip cap.
+fn is_mobile() -> bool {
+    IS_MOBILE.get().unwrap_or_else(|| {
+        let mobile = is_mobile_host();
+        IS_MOBILE.set(Some(mobile));
+        mobile
+    })
 }
 
 /// Whether the page attached `globalThis.__runeCpuFrames` to collect per-frame CPU timings.
