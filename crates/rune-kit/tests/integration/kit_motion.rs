@@ -244,7 +244,7 @@ fn kit_motion_hover_applies_independent_enter_and_exit_across_controls() {
         "/slider/vol/knob",
         "/select-inline",
         "/select-field",
-        "/acc/item0/trigger",
+        "/acc/item0/heading/trigger",
         "/input",
         "/toast/top/close",
         "/custom",

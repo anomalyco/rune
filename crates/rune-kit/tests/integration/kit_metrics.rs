@@ -343,7 +343,7 @@ fn default_metrics_match_explicit_kit_defaults_bit_for_bit() {
         assert_eq!((find("/seg-fixed").rect[3], find("/seg-fixed").radius), (28.0, 6.0), "{name}: SegmentedControl");
         assert_eq!(find("/seg-fixed/segment0").inset, [12.0, 0.0, 12.0, 0.0], "{name}: SegmentedControl padding_x");
         assert_eq!((find("/col-open/trigger").rect[3], find("/col-open/trigger").radius), (32.0, 4.0), "{name}: Collapsible");
-        assert_eq!(find("/acc/item0/trigger").rect[3], 32.0, "{name}: Accordion");
+        assert_eq!(find("/acc/item0/heading/trigger").rect[3], 32.0, "{name}: Accordion");
         assert_eq!(find("/prog/track").rect[3], 8.0, "{name}: Progress height");
         assert!(find("/prog/track").border_color.is_some(), "{name}: Progress 1pt rim");
         assert_eq!(find("/prog/track/fill").radius, 999.0, "{name}: Progress pill fill radius");
@@ -518,8 +518,8 @@ fn dense_and_roomy_metrics_drive_geometry_hit_areas_focus_rings_and_centering() 
     let col_title = els.iter().find(|e| e.path.contains("/col/trigger/") && e.key.as_deref() == Some("title")).unwrap();
     assert_eq!(col_trig.rect[3], 44.0);
     assert!(((col_trig.rect[1] + 22.0) - (col_title.rect[1] + col_title.rect[3] * 0.5)).abs() < 1.0);
-    let acc_trig = find("/acc/item0/trigger");
-    let acc_title = find("/acc/item0/trigger/title");
+    let acc_trig = find("/acc/item0/heading/trigger");
+    let acc_title = find("/acc/item0/heading/trigger/title");
     assert_eq!(acc_trig.rect[3], 44.0);
     assert!(((acc_trig.rect[1] + 22.0) - (acc_title.rect[1] + acc_title.rect[3] * 0.5)).abs() < 1.0);
 
@@ -584,7 +584,7 @@ fn dense_and_roomy_metrics_drive_geometry_hit_areas_focus_rings_and_centering() 
     assert!(rt.state.col_open, "clicking bottom of 44pt collapsible trigger must toggle it");
 
     // Re-read accordion rect after collapsible expanded.
-    let acc_r = rt.elements().into_iter().find(|e| e.path.ends_with("/acc/item0/trigger")).unwrap().rect;
+    let acc_r = rt.elements().into_iter().find(|e| e.path.ends_with("/acc/item0/heading/trigger")).unwrap().rect;
     let (ax, ay) = (acc_r[0] + 20.0, acc_r[1] + 41.0);
     rt.pointer_move(ax, ay);
     rt.pointer_down(ax, ay);
@@ -604,9 +604,9 @@ fn dense_and_roomy_metrics_drive_geometry_hit_areas_focus_rings_and_centering() 
     let find_d = |suffix: &str| els_d.iter().find(|e| e.path.ends_with(suffix)).unwrap_or_else(|| panic!("no {suffix}"));
     assert_eq!((find_d("/seg").rect[3], find_d("/seg").radius), (22.0, 3.0));
     assert_eq!(find_d("/col/trigger").rect[3], 24.0);
-    assert_eq!(find_d("/acc/item0/trigger").rect[3], 24.0);
-    let acc_d_trig = find_d("/acc/item0/trigger").rect;
-    let acc_d_title = find_d("/acc/item0/trigger/title").rect;
+    assert_eq!(find_d("/acc/item0/heading/trigger").rect[3], 24.0);
+    let acc_d_trig = find_d("/acc/item0/heading/trigger").rect;
+    let acc_d_title = find_d("/acc/item0/heading/trigger/title").rect;
     assert!(((acc_d_trig[1] + acc_d_trig[3] * 0.5) - (acc_d_title[1] + acc_d_title[3] * 0.5)).abs() < 1.0);
     assert_eq!(find_d("/prog/track").rect[3], 4.0);
     assert_eq!(find_d("/prog/track").border_color, None, "border_width 0.0 omits Progress border");

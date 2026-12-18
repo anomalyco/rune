@@ -682,6 +682,21 @@ fn ancestor_paths(mut path: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+/// Whether `path` matches `scope` under `ask`: `FocusAsk::FocusPath` matches only a canonical
+/// `/`-separated path prefix (never falling back to literal ancestor keys), while all other
+/// variants preserve `element_path::in_scope`'s literal ancestor-key matching.
+#[inline]
+pub(super) fn focus_scope_matches(path: &str, scope: &str, ask: crate::el::FocusAsk) -> bool {
+    if ask == crate::el::FocusAsk::FocusPath {
+        path == scope
+            || (path.len() > scope.len()
+                && path.starts_with(scope)
+                && path.as_bytes()[scope.len()] == b'/')
+    } else {
+        crate::runtime::element_path::in_scope(path, Some(scope))
+    }
+}
+
 /// The rescue's pick for [`RuntimeCore::focus_fallback`] and [`RuntimeCore::fallback_in_new`]:
 /// `scopes` are the containers that survived, nearest first, each with the end of its
 /// descendants' span (indices in document order; `at` lost focus). In each container, the next

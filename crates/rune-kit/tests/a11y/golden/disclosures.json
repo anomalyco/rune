@@ -5,17 +5,25 @@
         {
           "children": [
             {
-              "actions": [
-                "click",
-                "focus",
-                "expand"
+              "children": [
+                {
+                  "actions": [
+                    "click",
+                    "focus",
+                    "expand"
+                  ],
+                  "key": "trigger",
+                  "name": "General",
+                  "role": "button",
+                  "states": [
+                    "collapsed"
+                  ]
+                }
               ],
-              "key": "trigger",
+              "key": "heading",
+              "level": 3,
               "name": "General",
-              "role": "button",
-              "states": [
-                "collapsed"
-              ]
+              "role": "heading"
             }
           ],
           "key": "item0",
@@ -24,13 +32,21 @@
         {
           "children": [
             {
-              "key": "trigger",
+              "children": [
+                {
+                  "key": "trigger",
+                  "name": "Advanced",
+                  "role": "button",
+                  "states": [
+                    "disabled",
+                    "collapsed"
+                  ]
+                }
+              ],
+              "key": "heading",
+              "level": 3,
               "name": "Advanced",
-              "role": "button",
-              "states": [
-                "disabled",
-                "collapsed"
-              ]
+              "role": "heading"
             }
           ],
           "key": "item1",

@@ -135,7 +135,7 @@ fn accordion_inline_trailing_and_trailing_stay_siblings_of_trigger_button() {
     assert_eq!(rt.state.trailing_clicks, 1);
     assert_eq!(rt.state.toggles, 0);
 
-    let trig_rect = find_el(&rt, "/audio/header/trigger").rect;
+    let trig_rect = find_el(&rt, "/audio/header/heading/trigger").rect;
     click_rect(&mut rt, trig_rect);
     assert_eq!(rt.state.toggles, 1);
 }
@@ -188,8 +188,8 @@ fn accordion_chevron_metrics_gap_and_borderless_disable_overlap() {
     );
 
     // Item 0 has chevron, Item 1 opted out via `.chevron(false)`.
-    assert!(rt.elements().iter().any(|e| e.path.ends_with("/acc/item0/trigger/chevron")));
-    assert!(!rt.elements().iter().any(|e| e.path.ends_with("/acc/item1/trigger/chevron")));
+    assert!(rt.elements().iter().any(|e| e.path.ends_with("/acc/item0/heading/trigger/chevron")));
+    assert!(!rt.elements().iter().any(|e| e.path.ends_with("/acc/item1/heading/trigger/chevron")));
 
     // Expanding rotates the chevron icon to PI under reduced motion.
     rt.update(|s, _| s.open = true);
@@ -197,7 +197,7 @@ fn accordion_chevron_metrics_gap_and_borderless_disable_overlap() {
     let chev_idx = rt
         .elements()
         .iter()
-        .position(|e| e.path.ends_with("/acc/item0/trigger/chevron"))
+        .position(|e| e.path.ends_with("/acc/item0/heading/trigger/chevron"))
         .expect("chevron element");
     let rot = snap
         .snapshot
@@ -232,7 +232,7 @@ fn accordion_wrap_and_grow_header_expand_past_min_height() {
     let mut rt = Runtime::new((), view, (140.0, 200.0), Env::new(true, 1.0));
     settle(&mut rt);
 
-    let trig = find_el(&rt, "/acc/item0/trigger").rect;
+    let trig = find_el(&rt, "/acc/item0/heading/trigger").rect;
     assert!(trig[3] > 32.0, "wrapping header should grow past 32 pt minimum height: {trig:?}");
 }
 
@@ -248,4 +248,178 @@ fn accordion_metrics_kit_defaults_keep_chevron_false() {
     assert_eq!(m.gap, 0.0);
     assert!(m.header_fill.is_none());
     assert!(m.content_fill.is_none());
+}
+
+#[test]
+fn accordion_wraps_triggers_in_headings_and_navigates_enabled_headers_with_arrows() {
+    use rune::{Key, KeyEvent, Mods};
+
+    struct App {
+        level: u8,
+        outer_keys: usize,
+    }
+    fn focused_path(rt: &Runtime<App>) -> Option<String> {
+        rt.elements().into_iter().find(|e| e.focused).map(|e| e.path)
+    }
+    fn press(rt: &mut Runtime<App>, key: Key, mods: Mods) {
+        rt.key(KeyEvent { key, mods });
+        settle(rt);
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        col()
+            .on_key(|s: &mut App, _, _| {
+                s.outer_keys += 1;
+                true
+            })
+            .child(
+                Accordion::new()
+                    .heading_level(s.level)
+                    .item(
+                        AccordionItem::new("First")
+                            .key("s0")
+                            .expanded(true)
+                            .child(Button::new("Inside").build(&k).key("inside-btn")),
+                    )
+                    .item(AccordionItem::new("Disabled").key("s1").disabled(true))
+                    .item(AccordionItem::new("Third").key("s2").trailing(Button::new("Act").build(&k).key("act")))
+                    .item(AccordionItem::new("Fourth").key("s3"))
+                    .build(&k)
+                    .key("acc"),
+            )
+    }
+
+    let mut rt = Runtime::new(App { level: 2, outer_keys: 0 }, view, (360.0, 260.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    let tree = rt.accessibility_json();
+    let h0 = req_a11y(req_a11y(&tree, "s0"), "heading");
+    assert_eq!((h0["role"].as_str(), h0["level"].as_u64()), (Some("heading"), Some(2)));
+    assert!(find_a11y(h0, "trigger").is_some());
+    assert!(find_a11y(h0, "content").is_none());
+    let h2 = req_a11y(req_a11y(&tree, "s2"), "heading");
+    assert!(find_a11y(h2, "act").is_none(), "trailing button must stay outside heading");
+
+    // Out-of-range heading_level clamps to 1..=6.
+    rt.update(|s, _| s.level = 0);
+    settle(&mut rt);
+    assert_eq!(req_a11y(req_a11y(&rt.accessibility_json(), "s0"), "heading")["level"], 1);
+    rt.update(|s, _| s.level = 9);
+    settle(&mut rt);
+    assert_eq!(req_a11y(req_a11y(&rt.accessibility_json(), "s0"), "heading")["level"], 6);
+
+    // ArrowDown skips disabled s1, wraps s3 -> s0; ArrowUp wraps s0 -> s3; Home/End jump to ends.
+    let plain = Mods::default();
+    rt.update(|_, tx| tx.focus_in("s0", "trigger", true));
+    settle(&mut rt);
+    assert!(focused_path(&rt).is_some_and(|p| p.ends_with("/s0/heading/trigger")));
+
+    press(&mut rt, Key::Down, plain);
+    assert!(focused_path(&rt).is_some_and(|p| p.ends_with("/s2/header/heading/trigger")));
+    press(&mut rt, Key::Down, plain);
+    assert!(focused_path(&rt).is_some_and(|p| p.ends_with("/s3/heading/trigger")));
+    press(&mut rt, Key::Down, plain);
+    assert!(focused_path(&rt).is_some_and(|p| p.ends_with("/s0/heading/trigger")));
+    press(&mut rt, Key::Up, plain);
+    assert!(focused_path(&rt).is_some_and(|p| p.ends_with("/s3/heading/trigger")));
+    press(&mut rt, Key::Home, plain);
+    assert!(focused_path(&rt).is_some_and(|p| p.ends_with("/s0/heading/trigger")));
+    press(&mut rt, Key::End, plain);
+    assert!(focused_path(&rt).is_some_and(|p| p.ends_with("/s3/heading/trigger")));
+    assert_eq!(rt.state.outer_keys, 0);
+
+    // Unrelated and modified keys are not swallowed; keys inside panel content are not intercepted.
+    press(&mut rt, Key::Down, Mods { ctrl: true, ..plain });
+    assert_eq!(rt.state.outer_keys, 1);
+    rt.update(|_, tx| tx.focus("inside-btn", true));
+    settle(&mut rt);
+    press(&mut rt, Key::Down, plain);
+    assert_eq!(rt.state.outer_keys, 2);
+}
+
+#[test]
+fn accordion_arrow_navigation_stays_within_owning_default_keyed_instance() {
+    use rune::{Key, KeyEvent, Mods};
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        col()
+            .size(360.0, 260.0)
+            .child(Accordion::new().item(AccordionItem::new("A0")).item(AccordionItem::new("A1")).build(&k))
+            .child(
+                Accordion::new()
+                    .item(AccordionItem::new("B0"))
+                    .item(AccordionItem::new("B1").trailing(Button::new("X").build(&k).key("bx")))
+                    .item(AccordionItem::new("B2").key("sec/2"))
+                    .build(&k),
+            )
+    }
+    let focused_path = |rt: &Runtime<()>| rt.elements().into_iter().find(|e| e.focused).map(|e| e.path);
+    let press = |rt: &mut Runtime<()>, key: Key| {
+        rt.key(KeyEvent { key, mods: Mods::default() });
+        settle(rt);
+    };
+
+    let mut rt = Runtime::new((), view, (360.0, 260.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    // Tab past A0 and A1 into the second default-keyed accordion's first header (B0).
+    for _ in 0..3 {
+        press(&mut rt, Key::Tab);
+    }
+    let b0 = focused_path(&rt).expect("B0 focused");
+    assert!(b0.ends_with("/#1/item0/heading/trigger"), "expected B0, got {b0}");
+
+    press(&mut rt, Key::Down);
+    let b1 = focused_path(&rt).expect("B1 focused");
+    assert!(b1.ends_with("/#1/item1/header/heading/trigger"), "expected B1, got {b1}");
+
+    press(&mut rt, Key::Down);
+    let b2 = focused_path(&rt).expect("B2 focused");
+    assert!(b2.ends_with("/#1/#!sec%2F2/heading/trigger"), "expected B2, got {b2}");
+
+    press(&mut rt, Key::Down);
+    assert_eq!(focused_path(&rt).as_deref(), Some(b0.as_str()));
+
+    press(&mut rt, Key::End);
+    assert_eq!(focused_path(&rt).as_deref(), Some(b2.as_str()));
+
+    press(&mut rt, Key::Home);
+    assert_eq!(focused_path(&rt).as_deref(), Some(b0.as_str()));
+}
+
+#[test]
+fn focus_in_keeps_literal_slash_key_distinct_from_canonical_focus_in_path() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        col()
+            .key("page")
+            .size(320.0, 160.0)
+            .child(col().key("row").child(Button::new("Nested").build(&k).key("trigger")))
+            .child(col().key("page/row").child(Button::new("Literal").build(&k).key("trigger")))
+    }
+    let focused_path = |rt: &Runtime<()>| rt.elements().into_iter().find(|e| e.focused).map(|e| e.path);
+
+    let mut rt = Runtime::new((), view, (320.0, 160.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    let nested = find_el(&rt, "/row/trigger").path;
+    let literal = find_el(&rt, "/#!page%2Frow/trigger").path;
+    let nested_scope = nested.strip_suffix("/trigger").unwrap().to_owned();
+    assert_eq!(nested_scope, "page/row");
+
+    // `focus_in("page/row", ...)` must match the literal `"page/row"` ancestor, not canonical `page/row`.
+    rt.update(|_, tx| tx.focus_in("page/row", "trigger", true));
+    settle(&mut rt);
+    assert_eq!(focused_path(&rt).as_deref(), Some(literal.as_str()));
+
+    // `focus_in_path` matches only the canonical path prefix.
+    rt.update(|_, tx| tx.focus_in_path("page/row", "trigger", true));
+    settle(&mut rt);
+    assert_eq!(focused_path(&rt).as_deref(), Some(nested.as_str()));
+
+    let literal_scope = literal.strip_suffix("/trigger").unwrap().to_owned();
+    rt.update(move |_, tx| tx.focus_in_path(literal_scope, "trigger", true));
+    settle(&mut rt);
+    assert_eq!(focused_path(&rt).as_deref(), Some(literal.as_str()));
 }

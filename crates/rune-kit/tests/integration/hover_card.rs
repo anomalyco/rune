@@ -298,3 +298,130 @@ fn hover_card_on_hover_tx_keeps_card_open_and_receives_tx() {
     assert_eq!(rt.state.events, vec![true, false]);
     assert!(rt.elements().iter().all(|e| e.key.as_deref() != Some("stay-card")));
 }
+
+#[test]
+fn hover_card_focus_opens_escape_dismisses_and_described_by_links_when_open() {
+    use rune::{Key, KeyEvent, Mods};
+    use rune::rune_json::Value;
+
+    #[derive(Default)]
+    struct State {
+        open: bool,
+        focus_events: Vec<bool>,
+        escapes: usize,
+        link_desc: bool,
+    }
+    fn find_a11y<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+        if v["key"] == key {
+            return Some(v);
+        }
+        v["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let trigger = HoverCard::new("user")
+            .trigger(Button::new("Ada").build(&k).key("user-btn"))
+            .label("Ada Lovelace")
+            .described_by(s.link_desc)
+            .open(s.open)
+            .on_trigger_focus(|s: &mut State, focused| {
+                s.focus_events.push(focused);
+                s.open = focused;
+            })
+            .on_escape(|s: &mut State, _| {
+                s.escapes += 1;
+                s.open = false;
+            })
+            .child(text("Mathematician"))
+            .build(&k, &mut layer);
+        root(col().size(400.0, 240.0).padding(24.0).child(trigger), layer)
+    }
+
+    let mut rt = Runtime::new(State { link_desc: true, ..State::default() }, view, (400.0, 240.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    assert!(find_a11y(&rt.accessibility_json(), "user-btn").unwrap()["description"].is_null());
+
+    // Focusing the closed trigger fires on_trigger_focus(true) and links aria-describedby when open.
+    rt.update(|_, tx| tx.focus("user-btn", true));
+    settle(&mut rt);
+    assert!(rt.state.open);
+    assert_eq!(rt.state.focus_events, vec![true]);
+    let tree = rt.accessibility_json();
+    let card = find_a11y(&tree, "user-card").expect("open hover card");
+    assert_eq!(card["role"], "dialog");
+    assert_eq!(find_a11y(&tree, "user-btn").unwrap()["description"], "Ada Lovelace");
+
+    // Opting out of described_by removes the link.
+    rt.update(|s, _| s.link_desc = false);
+    settle(&mut rt);
+    assert!(find_a11y(&rt.accessibility_json(), "user-btn").unwrap()["description"].is_null());
+
+    // Escape dismisses without moving focus off the trigger.
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    settle(&mut rt);
+    assert!(!rt.state.open);
+    assert_eq!(rt.state.escapes, 1);
+    let focused = rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key);
+    assert_eq!(focused.as_deref(), Some("user-btn"));
+}
+
+#[test]
+fn hover_card_stays_open_when_focus_moves_into_card_and_closes_when_leaving_both() {
+    #[derive(Default)]
+    struct State {
+        open: bool,
+        focus_events: Vec<bool>,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let trigger = HoverCard::new("profile")
+            .trigger(Button::new("Ada").build(&k).key("profile-btn"))
+            .label("Ada Lovelace")
+            .open(s.open)
+            .on_trigger_focus(|s: &mut State, focused| {
+                s.focus_events.push(focused);
+                s.open = focused;
+            })
+            .child(Button::new("View profile").build(&k).key("card-action"))
+            .build(&k, &mut layer);
+        root(
+            col()
+                .size(400.0, 240.0)
+                .padding(24.0)
+                .gap(8.0)
+                .child(trigger)
+                .child(Button::new("Outside").build(&k).key("outside-btn")),
+            layer,
+        )
+    }
+
+    let mut rt = Runtime::new(State::default(), view, (400.0, 240.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    rt.update(|_, tx| tx.focus("profile-btn", true));
+    settle(&mut rt);
+    assert!(rt.state.open);
+    assert_eq!(rt.state.focus_events, vec![true]);
+
+    // Moving focus from the trigger into the open card must keep it open without spurious events.
+    rt.update(|_, tx| tx.focus("card-action", true));
+    settle(&mut rt);
+    assert!(rt.state.open);
+    assert_eq!(rt.state.focus_events, vec![true]);
+
+    // Moving focus back from the card to the trigger also stays open without duplicate `true`.
+    rt.update(|_, tx| tx.focus("profile-btn", true));
+    settle(&mut rt);
+    assert!(rt.state.open);
+    assert_eq!(rt.state.focus_events, vec![true]);
+
+    // Return into the card, then leave both subtrees -> fires `false` once and closes.
+    rt.update(|_, tx| tx.focus("card-action", true));
+    settle(&mut rt);
+    rt.update(|_, tx| tx.focus("outside-btn", true));
+    settle(&mut rt);
+    assert!(!rt.state.open);
+    assert_eq!(rt.state.focus_events, vec![true, false]);
+}
