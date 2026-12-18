@@ -199,6 +199,7 @@ impl Action {
             | Action::CopyImageDone(..)
             | Action::Shared(..)
             | Action::UrlOpened(..)
+            | Action::OpenWithDone(..)
             | Action::FrameCaptured(..)
             | Action::AfterPresented(..)
             | Action::FrameLanded(_)
@@ -656,6 +657,7 @@ impl IntoIterator for ActionQueue {
         Action::Shared(..) => "a `share` callback",
         Action::UserPresence(..) => "a `request_user_presence` callback",
         Action::UrlOpened(..) => "an `open_url_then` callback",
+        Action::OpenWithDone(..) => "an `open_paths_with` callback",
         Action::FrameCaptured(..) => "a `capture_frame` callback",
         Action::AfterPresented(..) => "an `after_presented` callback",
         Action::FrameLanded(_) => "an `on_frame_landed` callback",

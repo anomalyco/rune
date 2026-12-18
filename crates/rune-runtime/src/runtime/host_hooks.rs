@@ -21,7 +21,7 @@ use rune_core::system_prefs::SystemScrollBars;
 use rune_el::QuitReason;
 use rune_el::el::SharedWindowRequest;
 #[cfg(feature = "desktop-shell")]
-use rune_el::open_path::{OpenPathError, OpenWithRequest, PathRequest};
+use rune_el::open_path::{OpenPathError, OpenWithReply, OpenWithRequest, PathRequest};
 
 use crate::frame::profile::Phase;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
@@ -167,7 +167,7 @@ pub struct PlatformRuntimeHooks {
     pub open_path_native: fn(PathRequest) -> Result<(), OpenPathError>,
     #[cfg(feature = "desktop-shell")]
     #[doc(hidden)]
-    pub open_with_path_native: fn(OpenWithRequest) -> Result<(), OpenPathError>,
+    pub open_with_path_native: fn(OpenWithRequest, Option<OpenWithReply>) -> Result<(), OpenPathError>,
 }
 
 /// Window- and frame-level host hooks supplied by the host crate.
@@ -339,7 +339,7 @@ static DEFAULT_PLATFORM: PlatformRuntimeHooks = PlatformRuntimeHooks {
     #[cfg(feature = "desktop-shell")]
     open_path_native: |_| Err(OpenPathError::Unsupported),
     #[cfg(feature = "desktop-shell")]
-    open_with_path_native: |_| Err(OpenPathError::Unsupported),
+    open_with_path_native: |_, _| Err(OpenPathError::Unsupported),
 };
 
 static DEFAULT_WINDOW: WindowRuntimeHooks = WindowRuntimeHooks {
@@ -981,8 +981,11 @@ pub fn open_path_native(request: PathRequest) -> Result<(), OpenPathError> {
 #[cfg(feature = "desktop-shell")]
 #[inline]
 #[doc(hidden)]
-pub fn open_with_path_native(request: OpenWithRequest) -> Result<(), OpenPathError> {
-    (platform().open_with_path_native)(request)
+pub fn open_with_path_native(
+    request: OpenWithRequest,
+    on_done: Option<OpenWithReply>,
+) -> Result<(), OpenPathError> {
+    (platform().open_with_path_native)(request, on_done)
 }
 
 #[inline]

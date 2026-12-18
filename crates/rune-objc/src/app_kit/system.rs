@@ -304,6 +304,21 @@ impl NSWorkspaceOpenConfiguration {
             ];
         }
     }
+
+    /// Sets the command-line arguments passed when launching a new application instance
+    /// (`setArguments:`).
+    ///
+    /// # Safety
+    ///
+    /// Every element of `arguments` must be a valid `NSString`.
+    #[cfg(feature = "foundation")]
+    #[inline]
+    pub unsafe fn set_arguments(&self, arguments: &NSArray) {
+        // SAFETY: `self` is a valid `NSWorkspaceOpenConfiguration` and caller guarantees `arguments`.
+        unsafe {
+            let (): () = msg_send![self.as_objc_ptr(), setArguments: arguments.as_ptr()];
+        }
+    }
 }
 
 impl NSHapticFeedbackManager {

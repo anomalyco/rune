@@ -321,23 +321,14 @@ fn validates_open_paths_with_syntax_without_touching_filesystem() {
             &["/nonexistent/a.txt", "relative/b.txt", " ", "-flag.txt", "café/日本語.png"],
             true,
         ),
-        Ok(OpenWithRequest {
-            application: PathBuf::from("/nonexistent/editor"),
-            paths: vec![
-                PathBuf::from("/nonexistent/a.txt"),
-                PathBuf::from("relative/b.txt"),
-                PathBuf::from(" "),
-                PathBuf::from("-flag.txt"),
-                PathBuf::from("café/日本語.png"),
-            ],
-        }),
+        Ok(OpenWithRequest::new(
+            "/nonexistent/editor",
+            ["/nonexistent/a.txt", "relative/b.txt", " ", "-flag.txt", "café/日本語.png"],
+        )),
     );
     assert_eq!(
         check("/Applications/Visual Studio Code.app", &["/tmp/project"], true),
-        Ok(OpenWithRequest {
-            application: PathBuf::from("/Applications/Visual Studio Code.app"),
-            paths: vec![PathBuf::from("/tmp/project")],
-        }),
+        Ok(OpenWithRequest::new("/Applications/Visual Studio Code.app", ["/tmp/project"])),
     );
 
     // Empty application, empty path list, or any empty path element returns Empty.
@@ -479,18 +470,12 @@ fn headless_runtime_records_open_with_requests_fifo_and_keeps_path_requests_unch
         assert_eq!(
             rt.take_open_with_requests(),
             [
-                OpenWithRequest {
-                    application: PathBuf::from("/usr/bin/code"),
-                    paths: vec![PathBuf::from("/nonexistent/first.txt")],
-                },
-                OpenWithRequest {
-                    application: PathBuf::from("subl"),
-                    paths: vec![PathBuf::from("relative/one.txt"), PathBuf::from("relative/two.txt")],
-                },
-                OpenWithRequest {
-                    application: PathBuf::from("/Applications/Visual Studio Code.app"),
-                    paths: vec![PathBuf::from("/nonexistent/a.rs"), PathBuf::from("/nonexistent/b.rs")],
-                },
+                OpenWithRequest::new("/usr/bin/code", ["/nonexistent/first.txt"]),
+                OpenWithRequest::new("subl", ["relative/one.txt", "relative/two.txt"]),
+                OpenWithRequest::new(
+                    "/Applications/Visual Studio Code.app",
+                    ["/nonexistent/a.rs", "/nonexistent/b.rs"],
+                ),
             ],
         );
         assert!(rt.take_open_with_requests().is_empty());
@@ -534,16 +519,12 @@ fn native_open_with_dispatch_seam_routes_requests_to_launcher_without_recording(
 
     let mut launched = Vec::new();
     let requests = vec![
-        OpenWithRequest {
-            application: PathBuf::from("/usr/bin/code"),
-            paths: vec![PathBuf::from("/a/first.txt")],
-        },
-        OpenWithRequest {
-            application: PathBuf::from("/usr/bin/zed"),
-            paths: vec![PathBuf::from("/a/second.txt"), PathBuf::from("/a/third.txt")],
-        },
+        OpenWithRequest::new("/usr/bin/code", ["/a/first.txt"]),
+        OpenWithRequest::new("/usr/bin/zed", ["/a/second.txt", "/a/third.txt"]),
     ];
-    rt.host.dispatch_open_with(requests.clone(), |req| {
+    let calls: Vec<OpenWithCall> =
+        requests.iter().cloned().map(|request| OpenWithCall { request, on_result: None }).collect();
+    rt.core_mut().dispatch_open_with(calls, |req, _| {
         let fail = req.application == Path::new("/usr/bin/zed");
         launched.push(req);
         if fail { Err(OpenPathError::Failed("simulated failure".into())) } else { Ok(()) }
@@ -633,14 +614,210 @@ fn dispatch_open_with_for_platform_routes_live_and_suppresses_headless() {
     assert_eq!(
         launched,
         [
-            OpenWithRequest {
-                application: PathBuf::from("/usr/bin/code"),
-                paths: vec![PathBuf::from("/tmp/a.txt"), PathBuf::from("/tmp/b.txt")],
-            },
-            OpenWithRequest {
-                application: PathBuf::from("/usr/bin/zed"),
-                paths: vec![PathBuf::from("/tmp/c.txt")],
-            },
+            OpenWithRequest::new("/usr/bin/code", ["/tmp/a.txt", "/tmp/b.txt"]),
+            OpenWithRequest::new("/usr/bin/zed", ["/tmp/c.txt"]),
         ],
     );
+}
+
+#[test]
+fn open_with_request_args_validation_and_argv_order() {
+    let req = OpenWithRequest::new("/usr/bin/code", ["/nonexistent/a.txt", "/nonexistent/b.txt"])
+        .arg("--reuse-window")
+        .args_before(["--label", ""])
+        .arg_after("--")
+        .args_after(["--wait"]);
+    let validated = validate_open_with_request(req.clone(), true).expect("empty string arg is valid");
+    assert_eq!(validated, req);
+
+    // Embedded NUL in args_before or args_after returns Invalid.
+    let bad_before = OpenWithRequest::new("/usr/bin/code", ["/tmp/a.txt"]).arg_before("bad\0arg");
+    assert_eq!(validate_open_with_request(bad_before, true), Err(OpenPathError::Invalid));
+    let bad_after = OpenWithRequest::new("/usr/bin/code", ["/tmp/a.txt"]).arg_after("bad\0arg");
+    assert_eq!(validate_open_with_request(bad_after, true), Err(OpenPathError::Invalid));
+    assert_eq!(validate_open_with_request(req.clone(), false), Err(OpenPathError::Unsupported));
+
+    // Direct-executable argv preserves args_before, resolved paths, then args_after.
+    let argv = build_open_with_argv(&req);
+    assert_eq!(
+        argv,
+        vec![
+            OsString::from("--reuse-window"),
+            OsString::from("--label"),
+            OsString::from(""),
+            resolve_path(Path::new("/nonexistent/a.txt")).into_os_string(),
+            resolve_path(Path::new("/nonexistent/b.txt")).into_os_string(),
+            OsString::from("--"),
+            OsString::from("--wait"),
+        ],
+    );
+}
+
+#[test]
+fn open_paths_with_then_and_open_with_headless_callbacks_and_simulated_failure() {
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+    let mut rt = Runtime::new(
+        Vec::<Result<(), OpenPathError>>::new(),
+        |_, _| el().size(20.0, 20.0),
+        (40.0, 40.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Synchronous validation errors return Err immediately without invoking on_result.
+    let called = Arc::new(AtomicUsize::new(0));
+    let called_bad = Arc::clone(&called);
+    let mut bad_res = None;
+    rt.update(|_, tx| {
+        bad_res = Some(tx.open_paths_with_then(
+            "",
+            ["/tmp/a.txt"],
+            move |_: &mut Vec<Result<(), OpenPathError>>, _, _| {
+                called_bad.fetch_add(1, Ordering::SeqCst);
+            },
+        ));
+    });
+    rt.frame(1.0 / 60.0);
+    if SUPPORTED_PLATFORM {
+        assert_eq!(bad_res, Some(Err(OpenPathError::Empty)));
+    } else {
+        assert_eq!(bad_res, Some(Err(OpenPathError::Unsupported)));
+        assert_eq!(called.load(Ordering::SeqCst), 0);
+        return;
+    }
+    assert_eq!(called.load(Ordering::SeqCst), 0);
+    assert!(rt.take_open_with_requests().is_empty());
+
+    // Headless default records requests with args in FIFO order and delivers Ok(()) on next frame.
+    let req_with_args = OpenWithRequest::new("code", ["/tmp/b.txt"]).arg("--goto").arg_after("--wait");
+    let req_clone = req_with_args.clone();
+    rt.update(move |_, tx| {
+        tx.open_paths_with("subl", ["/tmp/a.txt"]).unwrap();
+        tx.open_paths_with_then(
+            "zed",
+            ["/tmp/z.txt"],
+            |s: &mut Vec<Result<(), OpenPathError>>, res, _| s.push(res),
+        )
+        .unwrap();
+        tx.open_with(req_clone, |s: &mut Vec<Result<(), OpenPathError>>, res, _| s.push(res))
+            .unwrap();
+    });
+    assert_eq!(
+        rt.take_open_with_requests(),
+        [
+            OpenWithRequest::new("subl", ["/tmp/a.txt"]),
+            OpenWithRequest::new("zed", ["/tmp/z.txt"]),
+            req_with_args,
+        ],
+    );
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state, vec![Ok(()), Ok(())]);
+
+    // Simulated headless failure records the request and delivers Err on the next frame.
+    rt.set_headless_open_with_error(Some(OpenPathError::Failed("not found".into())));
+    rt.update(|_, tx| {
+        tx.open_paths_with_then(
+            "missing-editor",
+            ["/tmp/c.txt"],
+            |s: &mut Vec<Result<(), OpenPathError>>, res, _| s.push(res),
+        )
+        .unwrap();
+    });
+    assert_eq!(rt.take_open_with_requests(), [OpenWithRequest::new("missing-editor", ["/tmp/c.txt"])]);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.last(), Some(&Err(OpenPathError::Failed("not found".into()))));
+
+    // Clearing the override restores Ok(()).
+    rt.set_headless_open_with_error(None);
+    rt.update(|_, tx| {
+        tx.open_paths_with_then(
+            "ok-editor",
+            ["/tmp/d.txt"],
+            |s: &mut Vec<Result<(), OpenPathError>>, res, _| s.push(res),
+        )
+        .unwrap();
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.last(), Some(&Ok(())));
+    assert_eq!(rt.take_open_with_requests().len(), 1);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn native_open_with_async_reply_wakes_and_delivers_and_sync_err_reports() {
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+    let mut rt = Runtime::new(
+        Vec::<(&'static str, Result<(), OpenPathError>)>::new(),
+        |_, _| el().size(20.0, 20.0),
+        (40.0, 40.0),
+        Env::new(true, 1.0),
+    );
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = Arc::clone(&wakes);
+    rt.host.open_urls_natively = true;
+    rt.host.set_open_with_waker(Arc::new(move || {
+        wakes_cb.fetch_add(1, Ordering::SeqCst);
+    }));
+    rt.frame(0.0);
+
+    let mut replies = Vec::new();
+    let calls = vec![
+        OpenWithCall {
+            request: OpenWithRequest::new("async-ok", ["/a.txt"]),
+            on_result: Some(open_with_callback(
+                |s: &mut Vec<(&'static str, Result<(), OpenPathError>)>, res, _| {
+                    s.push(("async-ok", res));
+                },
+            )),
+        },
+        OpenWithCall {
+            request: OpenWithRequest::new("async-err", ["/b.txt"]),
+            on_result: Some(open_with_callback(
+                |s: &mut Vec<(&'static str, Result<(), OpenPathError>)>, res, _| {
+                    s.push(("async-err", res));
+                },
+            )),
+        },
+        OpenWithCall {
+            request: OpenWithRequest::new("sync-err", ["/c.txt"]),
+            on_result: Some(open_with_callback(
+                |s: &mut Vec<(&'static str, Result<(), OpenPathError>)>, res, _| {
+                    s.push(("sync-err", res));
+                },
+            )),
+        },
+    ];
+    rt.core_mut().dispatch_open_with(calls, |req, on_done| {
+        if req.application == Path::new("sync-err") {
+            return Err(OpenPathError::Failed("worker stopped".into()));
+        }
+        replies.push((req.application, on_done.expect("callback registered")));
+        Ok(())
+    });
+
+    assert_eq!(replies.len(), 2);
+    assert!(rt.take_open_with_requests().is_empty());
+    assert!(!rt.core().has_open_with_results());
+
+    let handle = std::thread::spawn(move || {
+        for (app, reply) in replies {
+            if app == Path::new("async-ok") {
+                reply(Ok(()));
+            } else {
+                reply(Err(OpenPathError::Failed("spawn enoent".into())));
+            }
+        }
+    });
+    handle.join().unwrap();
+
+    assert_eq!(wakes.load(Ordering::SeqCst), 2);
+    assert!(rt.core().has_open_with_results());
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.core().has_open_with_results());
+    assert_eq!(rt.state.len(), 3);
+    assert!(rt.state.contains(&("sync-err", Err(OpenPathError::Failed("worker stopped".into())))));
+    assert!(rt.state.contains(&("async-ok", Ok(()))));
+    assert!(rt.state.contains(&("async-err", Err(OpenPathError::Failed("spawn enoent".into())))));
 }

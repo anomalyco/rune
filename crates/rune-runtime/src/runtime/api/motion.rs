@@ -409,19 +409,26 @@ impl<S: 'static> Runtime<S> {
     /// execute natively (all of them in headless runs and tests, none in a live desktop window).
     ///
     /// ```no_run
-    /// use std::path::PathBuf;
     /// use rune::{Env, OpenWithRequest, Runtime, el};
     ///
     /// let mut rt = Runtime::new((), |_, _| el(), (40.0, 40.0), Env::new(true, 1.0));
     /// rt.update(|_, tx| { tx.open_paths_with("/usr/bin/code", ["/tmp/notes.txt"]).unwrap(); });
     /// assert_eq!(
     ///     rt.take_open_with_requests(),
-    ///     [OpenWithRequest { application: PathBuf::from("/usr/bin/code"), paths: vec![PathBuf::from("/tmp/notes.txt")] }],
+    ///     [OpenWithRequest::new("/usr/bin/code", ["/tmp/notes.txt"])],
     /// );
     /// ```
     #[inline(always)]
     pub fn take_open_with_requests(&mut self) -> Vec<crate::OpenWithRequest> {
         self.core_mut().host.take_open_with_requests()
+    }
+
+    /// Configures a simulated launch failure for headless [`Tx::open_paths_with_then`] and
+    /// [`Tx::open_with`] calls (default `None`, which reports `Ok(())`). Requests are still
+    /// recorded in [`Self::take_open_with_requests`]; ignored on live native windows.
+    #[inline(always)]
+    pub fn set_headless_open_with_error(&mut self, error: Option<crate::OpenPathError>) {
+        self.core_mut().host.set_headless_open_with_error(error);
     }
 
     /// Takes and clears system Look Up requests queued by [`Tx::look_up`](crate::Tx::look_up)

@@ -195,6 +195,8 @@ use presentation::FitHold;
     path_requests: Vec<crate::open_path::PathRequest>,
     /// Local paths handlers asked to open in a chosen application that this runtime left unopened (`Runtime::take_open_with_requests`).
     open_with_requests: Vec<crate::open_path::OpenWithRequest>,
+    /// In-flight off-thread `Tx::open_paths_with_then` / `Tx::open_with` callbacks and headless override.
+    open_with_pending: crate::open_path::OpenWithPending,
     /// System Look Up requests queued by `Tx::look_up` (`Runtime::take_look_up_requests`).
     look_up_requests: Vec<crate::LookUpRequest>,
     /// Schemes `AppHandle::register_url_scheme` / `claim_url_scheme` asked to claim in headless runs (`Runtime::take_url_scheme_requests`).
@@ -461,6 +463,7 @@ impl HostState {
             history_back_requests: 0,
             path_requests: Vec::new(),
             open_with_requests: Vec::new(),
+            open_with_pending: Default::default(),
             look_up_requests: Vec::new(),
             url_scheme_requests: Vec::new(),
             url_scheme_restore_requests: Vec::new(),
@@ -689,6 +692,32 @@ impl HostState {
     #[inline]
     #[doc(hidden)] pub fn push_open_with_request(&mut self, request: crate::open_path::OpenWithRequest) {
         self.open_with_requests.push(request);
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn set_open_with_waker(&mut self, wake: rune_core::Waker) {
+        self.open_with_pending.set_waker(wake);
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn set_headless_open_with_error(&mut self, error: Option<crate::open_path::OpenPathError>) {
+        self.open_with_pending.set_headless_error(error);
+    }
+
+    #[cfg(feature = "desktop-shell")]
+    #[inline]
+    #[doc(hidden)] pub fn headless_open_with_result(&self) -> Result<(), crate::open_path::OpenPathError> {
+        self.open_with_pending.headless_result()
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn has_open_with_results(&self) -> bool {
+        self.open_with_pending.has_completed()
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn open_with_pending_mut(&mut self) -> &mut crate::open_path::OpenWithPending {
+        &mut self.open_with_pending
     }
 
     /// Takes queued system Look Up requests (`Tx::look_up`).

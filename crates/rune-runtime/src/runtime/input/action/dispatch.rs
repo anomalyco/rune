@@ -564,6 +564,10 @@ impl RuntimeCore {
                 f(app.states(), result, one);
                 true
             }
+            Action::OpenWithDone(f, result) => {
+                f(app.states(), result, one);
+                true
+            }
             Action::FrameCaptured(id, result) => self.run_frame_capture(app, id, result, one),
             Action::AfterPresented(id, outcome) => self.run_after_presented(app, id, outcome, one),
             Action::FrameLanded(landed) => {

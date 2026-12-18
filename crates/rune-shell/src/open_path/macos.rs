@@ -1,14 +1,14 @@
-use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, mpsc};
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 use super::{
-    OpenPathError, OpenWithRequest, PathAction, PathRequest, macos_app_bundle_dir,
+    OpenPathError, OpenWithReply, OpenWithRequest, PathAction, PathRequest, macos_app_bundle_dir,
     resolve_path, spawn_application,
 };
 
 enum MacosJob {
     Path(PathRequest),
-    OpenWith(OpenWithRequest),
+    OpenWith(OpenWithRequest, Option<OpenWithReply>),
 }
 
 fn worker() -> Result<&'static mpsc::Sender<MacosJob>, OpenPathError> {
@@ -28,11 +28,8 @@ fn worker() -> Result<&'static mpsc::Sender<MacosJob>, OpenPathError> {
                                     eprintln!("rune: {verb}({display}): {e}");
                                 }
                             }
-                            MacosJob::OpenWith(req) => {
-                                let app = req.application.display().to_string();
-                                if let Err(e) = run_macos_open_with(req) {
-                                    eprintln!("rune: open_paths_with({app}): {e}");
-                                }
+                            MacosJob::OpenWith(req, on_done) => {
+                                run_macos_open_with(req, on_done);
                             }
                         }
                     }
@@ -50,9 +47,12 @@ fn worker() -> Result<&'static mpsc::Sender<MacosJob>, OpenPathError> {
         .map_err(|_| OpenPathError::Failed("open_path worker stopped".into()))
 }
 
-#[doc(hidden)] pub fn dispatch_open_with_native(request: OpenWithRequest) -> Result<(), OpenPathError> {
+#[doc(hidden)] pub fn dispatch_open_with_native(
+    request: OpenWithRequest,
+    on_done: Option<OpenWithReply>,
+) -> Result<(), OpenPathError> {
     worker()?
-        .send(MacosJob::OpenWith(request))
+        .send(MacosJob::OpenWith(request, on_done))
         .map_err(|_| OpenPathError::Failed("open_path worker stopped".into()))
 }
 
@@ -136,28 +136,37 @@ fn run_macos(request: PathRequest) -> Result<(), OpenPathError> {
     Ok(())
 }
 
-fn run_macos_open_with(request: OpenWithRequest) -> Result<(), OpenPathError> {
-    if let Some(bundle_dir) = macos_app_bundle_dir(&request.application) {
-        return launch_macos_app_bundle(&bundle_dir, &request.paths);
+fn finish_reply(slot: &Arc<Mutex<Option<OpenWithReply>>>, result: Result<(), OpenPathError>) {
+    if let Some(reply) = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+        reply(result);
     }
-    spawn_application(&request)
 }
 
-#[allow(unsafe_code)]
-fn launch_macos_app_bundle(
-    resolved_app: &Path,
-    paths: &[PathBuf],
-) -> Result<(), OpenPathError> {
-    use rune_objc::app_kit::{NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
-    use rune_objc::foundation::{NSArray, NSError, NSOperationQueue};
-    use rune_objc::{AnyObject, RcBlock, autoreleasepool, lookup_class};
+fn run_macos_open_with(request: OpenWithRequest, on_done: Option<OpenWithReply>) {
+    if let Some(bundle_dir) = macos_app_bundle_dir(&request.application) {
+        launch_macos_app_bundle(&bundle_dir, &request, on_done);
+        return;
+    }
+    let app = request.application.display().to_string();
+    let res = spawn_application(&request);
+    if let Err(ref e) = res {
+        eprintln!("rune: open_paths_with({app}): {e}");
+    }
+    if let Some(done) = on_done {
+        done(res);
+    }
+}
 
+fn prepare_macos_bundle_args(
+    resolved_app: &Path,
+    request: &OpenWithRequest,
+) -> Result<(String, Vec<(String, bool)>, Vec<String>), OpenPathError> {
     let app_str = resolved_app
         .to_str()
         .ok_or_else(|| OpenPathError::Failed("application path is not valid UTF-8".into()))?
         .to_owned();
-    let mut targets = Vec::with_capacity(paths.len());
-    for path in paths {
+    let mut targets = Vec::with_capacity(request.paths.len());
+    for path in &request.paths {
         let resolved = resolve_path(path);
         let is_dir = std::fs::metadata(&resolved).map(|m| m.is_dir()).unwrap_or(false);
         let path_str = resolved
@@ -166,10 +175,43 @@ fn launch_macos_app_bundle(
             .to_owned();
         targets.push((path_str, is_dir));
     }
+    let mut args = Vec::with_capacity(request.args_before.len() + request.args_after.len());
+    for arg in request.args_before.iter().chain(request.args_after.iter()) {
+        let s = arg
+            .to_str()
+            .ok_or_else(|| OpenPathError::Failed("argument is not valid UTF-8".into()))?
+            .to_owned();
+        args.push(s);
+    }
+    Ok((app_str, targets, args))
+}
+
+#[allow(unsafe_code)]
+fn launch_macos_app_bundle(
+    resolved_app: &Path,
+    request: &OpenWithRequest,
+    on_done: Option<OpenWithReply>,
+) {
+    use rune_objc::app_kit::{NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
+    use rune_objc::foundation::{NSArray, NSError, NSOperationQueue};
+    use rune_objc::{AnyObject, NSString, RcBlock, autoreleasepool, lookup_class};
+
+    let (app_str, targets, args) = match prepare_macos_bundle_args(resolved_app, request) {
+        Ok(parts) => parts,
+        Err(err) => {
+            eprintln!("rune: open_paths_with({}): {err}", resolved_app.display());
+            if let Some(done) = on_done {
+                done(Err(err));
+            }
+            return;
+        }
+    };
+    let reply_slot = Arc::new(Mutex::new(on_done));
 
     // Hop to the main queue before calling AppKit's `NSWorkspace`
     // (`openURLs:withApplicationAtURL:configuration:completionHandler:` requires the main thread
-    // on recent macOS).
+    // on recent macOS). `NSWorkspace` delivers `paths` as Apple-event URLs and applies
+    // `configuration.arguments` only when launching a fresh instance.
     autoreleasepool(|| {
         let block = RcBlock::new(move || {
             autoreleasepool(|| {
@@ -185,34 +227,46 @@ fn launch_macos_app_bundle(
                 let workspace = NSWorkspace::shared_workspace();
                 if lookup_class(c"NSWorkspaceOpenConfiguration").is_some() {
                     let config = NSWorkspaceOpenConfiguration::configuration();
+                    if !args.is_empty() {
+                        let ns_args: Vec<NSString> =
+                            args.iter().map(|s| NSString::from_str(s)).collect();
+                        let arg_ptrs: Vec<*const AnyObject> =
+                            ns_args.iter().map(NSString::as_objc_ptr).collect();
+                        // SAFETY: `ns_args` keeps every `NSString` alive across `NSArray::from_ptrs`.
+                        let arg_array = unsafe { NSArray::from_ptrs(&arg_ptrs) };
+                        // SAFETY: `arg_array` holds only valid `NSString` elements.
+                        unsafe { config.set_arguments(&arg_array) };
+                    }
                     let label_app = app_str.clone();
+                    let done_slot = Arc::clone(&reply_slot);
                     let done = RcBlock::new(
                         move |_app: *mut NSRunningApplication, error: *mut NSError| {
                             // SAFETY: AppKit passes null or a live `NSError` valid for the completion callback.
-                            if let Some(err) = unsafe { error.as_ref() } {
-                                eprintln!(
-                                    "rune: open_paths_with({label_app}): {}",
-                                    err.localized_description().to_string_utf8(),
-                                );
-                            }
+                            let result = if let Some(err) = unsafe { error.as_ref() } {
+                                let msg = err.localized_description().to_string_utf8();
+                                eprintln!("rune: open_paths_with({label_app}): {msg}");
+                                Err(OpenPathError::Failed(msg))
+                            } else {
+                                Ok(())
+                            };
+                            finish_reply(&done_slot, result);
                         },
                     );
                     // SAFETY: `urls` holds only valid `NSURL` elements and `done` captures only
-                    // `String` (`Send + 'static`); AppKit copies `done` before invoking it.
+                    // `Clone + Send + 'static` values; AppKit copies `done` before invoking it.
                     unsafe {
                         workspace.open_urls_with_application(&urls, &app_url, &config, Some(&done));
                     }
                 } else {
-                    eprintln!(
-                        "rune: open_paths_with({app_str}): NSWorkspaceOpenConfiguration unavailable"
-                    );
+                    let msg = "NSWorkspaceOpenConfiguration unavailable";
+                    eprintln!("rune: open_paths_with({app_str}): {msg}");
+                    finish_reply(&reply_slot, Err(OpenPathError::Failed(msg.into())));
                 }
             });
         });
         let main = NSOperationQueue::main_queue();
-        // SAFETY: `block` captures only `Send` values (`String`, `Vec<(String, bool)>`) and
-        // dispatches `NSWorkspace`/`NSURL` calls onto `NSOperationQueue.mainQueue`.
+        // SAFETY: `block` captures only `Clone + Send + 'static` values and dispatches
+        // `NSWorkspace`/`NSURL` calls onto `NSOperationQueue.mainQueue`.
         unsafe { main.add_operation_with_block(&block) };
     });
-    Ok(())
 }

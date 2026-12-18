@@ -373,7 +373,8 @@ impl RuntimeCore {
     /// to the front can hide the window, and its result still has to reach the app.
     #[doc(hidden)] pub fn keys_queued(&self) -> bool {
         self.has_share_answers()
-            || self.frame.queue.iter().any(|a| matches!(a, Action::Physical(..) | Action::Key { .. } | Action::KeyUp(_) | Action::Keymap(_) | Action::FinishIme { .. } | Action::WindowFocus(_) | Action::Files(_) | Action::FileDialog(..) | Action::Shared(..) | Action::UserPresence(..) | Action::UrlOpened(..)))
+            || self.has_open_with_results()
+            || self.frame.queue.iter().any(|a| matches!(a, Action::Physical(..) | Action::Key { .. } | Action::KeyUp(_) | Action::Keymap(_) | Action::FinishIme { .. } | Action::WindowFocus(_) | Action::Files(_) | Action::FileDialog(..) | Action::Shared(..) | Action::UserPresence(..) | Action::UrlOpened(..) | Action::OpenWithDone(..)))
     }
 
     /// Host time on the logical clock.

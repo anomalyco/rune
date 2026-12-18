@@ -236,7 +236,7 @@ tx_cold_fields! {
             /// `Tx::haptic`, in order.
             haptics: Vec<crate::Haptic>,
             open_paths: Vec<crate::open_path::PathRequest>,
-            open_with_paths: Vec<crate::open_path::OpenWithRequest>,
+            open_with_paths: Vec<crate::open_path::OpenWithCall>,
             /// `Tx::look_up`, in call order.
             look_ups: Vec<crate::look_up::PendingLookUp>,
             /// `AppHandle::*_url_scheme`: URL scheme status, claim, register, and restore requests.
