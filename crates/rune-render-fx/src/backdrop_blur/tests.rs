@@ -3,11 +3,13 @@ use crate::RendererFxAccessExt as _;
 use std::cell::Cell;
 
 use bytemuck::Zeroable;
+use rune_alloc::SmallVec;
 
 use super::batches::{GAP_INLINE_CAP, indexed_gap_touches_region, summarize_indexed_gap};
 use super::{
-    BatchGroup, GapSummary, LayerStep, MAX_BATCH_MEMBERS, PackedBatch, PackedTile, Plan, PreparedInput, STEP,
-    gap_touches_region, pack_batch, padded_tile, plan_batches, plan_region, rects_overlap, summarize_gap,
+    BatchGroup, GapSummary, INLINE_BATCH_CAP, LayerStep, MAX_BATCH_MEMBERS, PackedBatch, PackedTile, Plan,
+    PreparedInput, STEP, gap_touches_region, pack_batch, padded_tile, plan_batches, plan_region, rects_overlap,
+    single_batch_item, summarize_gap,
 };
 use crate::layers::fx_ext::BackdropBlurDrawFxExt as _;
 use crate::{Instance, KIND_BACKDROP_BLUR, KIND_EFFECT, KIND_LAYER, KIND_LAYER_END, NO_CLIP};
@@ -86,7 +88,7 @@ fn ref_pack_batch(plans: &[Plan], frame_need: [u32; 2], max_dim: u32, max_area: 
     if plans.len() == 1 {
         let p = plans[0];
         return Some(PackedBatch {
-            tiles: vec![PackedTile { origin: p.origin, tile_origin: [0, 0], tile_size: p.size }],
+            tiles: single_batch_item(PackedTile { origin: p.origin, tile_origin: [0, 0], tile_size: p.size }),
             total_size: p.size,
         });
     }
@@ -115,7 +117,7 @@ fn ref_pack_batch(plans: &[Plan], frame_need: [u32; 2], max_dim: u32, max_area: 
         if candidates[..ci].contains(&tw) {
             continue;
         }
-        let mut tiles = Vec::with_capacity(plans.len());
+        let mut tiles = SmallVec::with_capacity(plans.len());
         let (mut cx, mut sy, mut sh, mut used_w) = (0u32, 0u32, 0u32, 0u32);
         let mut ok = true;
         for plan in plans {
@@ -233,8 +235,9 @@ fn plan_batches_matches_reference_packing_across_32_records_and_diagonal_gaps() 
     let want_single = ref_pack_batch(&[pill_inputs[0].plan], pill_inputs[0].plan.size, max_dim, max_area).unwrap();
     assert_groups_bit_eq(
         &single,
-        &[BatchGroup { members: vec![0], tiles: want_single.tiles, total_size: want_single.total_size }],
+        &[BatchGroup { members: single_batch_item(0), tiles: want_single.tiles, total_size: want_single.total_size }],
     );
+    assert!(!single[0].members.spilled() && !single[0].tiles.spilled());
 
     let plans: Vec<Plan> = pill_inputs.iter().map(|i| i.plan).collect();
     for len in 1..=MAX_BATCH_MEMBERS {
@@ -242,6 +245,7 @@ fn plan_batches_matches_reference_packing_across_32_records_and_diagonal_gaps() 
         let want = ref_pack_batch(&plans[..len], [STEP * 2, STEP], max_dim, max_area).unwrap();
         assert_eq!(got.total_size, want.total_size);
         assert_tiles_bit_eq(&got.tiles, &want.tiles);
+        assert_eq!(got.tiles.spilled(), len > INLINE_BATCH_CAP, "pack_batch len={len}");
     }
     let mut frame_need = [STEP; 2];
     for p in &plans {
@@ -254,9 +258,11 @@ fn plan_batches_matches_reference_packing_across_32_records_and_diagonal_gaps() 
         &got_many,
         &[
             BatchGroup { members: (0..MAX_BATCH_MEMBERS).collect(), tiles: want_first.tiles, total_size: want_first.total_size },
-            BatchGroup { members: vec![MAX_BATCH_MEMBERS], tiles: want_second.tiles, total_size: want_second.total_size },
+            BatchGroup { members: single_batch_item(MAX_BATCH_MEMBERS), tiles: want_second.tiles, total_size: want_second.total_size },
         ],
     );
+    assert!(got_many[0].members.spilled() && got_many[0].tiles.spilled());
+    assert!(!got_many[1].members.spilled() && !got_many[1].tiles.spilled());
 
     // 2. Inline-exact gap (<= 8 writes, including Skip/Inline/Composite layers) answers in O(1)
     // without touching `layer_at` during `gap_touches_region`.
@@ -370,6 +376,64 @@ fn plan_batches_matches_reference_packing_across_32_records_and_diagonal_gaps() 
     ];
     let split = plan_batches(&hit_inputs, &seq, &[], true, max_dim, max_area, shifted_layers);
     assert_eq!(split.len(), 2);
+}
+
+#[test]
+fn packed_batch_and_groups_inline_within_cap_and_spill_past_cap() {
+    let (vp, max_dim, max_area) = ((2048, 2048), 4096u32, 4096u64 * 4096);
+    let total = INLINE_BATCH_CAP + 2;
+    let mut insts = Vec::with_capacity(total);
+    let mut inputs = Vec::with_capacity(total);
+    for i in 0..total {
+        let col = (i % 5) as f32;
+        let row = (i / 5) as f32;
+        let inst = blur_inst([col * 360.0 + 10.0, row * 320.0 + 10.0, 64.0, 48.0], 6.0);
+        let plan = plan_region(&inst, vp).expect("blur plan");
+        insts.push(inst);
+        inputs.push(PreparedInput { at: i as u32, target: None, batchable: true, plan });
+    }
+    let plans: Vec<Plan> = inputs.iter().map(|i| i.plan).collect();
+    for len in [1, INLINE_BATCH_CAP, INLINE_BATCH_CAP + 1, total] {
+        let expect_spilled = len > INLINE_BATCH_CAP;
+        let mut frame_need = [STEP; 2];
+        for p in &plans[..len] {
+            frame_need = [frame_need[0].max(p.size[0]), frame_need[1].max(p.size[1])];
+        }
+        let want = ref_pack_batch(&plans[..len], frame_need, max_dim, max_area).unwrap();
+        let groups = plan_batches(&inputs[..len], &insts, &[], true, max_dim, max_area, |_| None);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].members.as_slice(), (0..len).collect::<Vec<_>>().as_slice());
+        assert_eq!(groups[0].total_size, want.total_size);
+        assert_tiles_bit_eq(&groups[0].tiles, &want.tiles);
+        assert_eq!(groups[0].members.spilled(), expect_spilled, "group members len={len}");
+        assert_eq!(groups[0].tiles.spilled(), expect_spilled, "group tiles len={len}");
+    }
+    let unbatched = plan_batches(&inputs[..3], &insts, &[], false, max_dim, max_area, |_| None);
+    assert_eq!(unbatched.len(), 3);
+    for (idx, g) in unbatched.iter().enumerate() {
+        assert_eq!(g.members.as_slice(), [idx].as_slice());
+        assert!(!g.members.spilled() && !g.tiles.spilled());
+    }
+    // More than 4 distinct targets spill `by_target` while keeping groups inline and sorted by `at`.
+    let multi_target: Vec<PreparedInput> = inputs[..7]
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(i, mut inp)| {
+            inp.target = if i == 6 { Some(1) } else { Some(i) };
+            inp
+        })
+        .collect();
+    let groups = plan_batches(&multi_target, &insts, &[], true, max_dim, max_area, |_| None);
+    assert_eq!(groups.len(), 6);
+    for (g_idx, g) in groups.iter().enumerate() {
+        assert!(!g.members.spilled() && !g.tiles.spilled());
+        if g_idx == 1 {
+            assert_eq!(g.members.as_slice(), [1, 6].as_slice());
+        } else {
+            assert_eq!(g.members.as_slice(), [g_idx].as_slice());
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

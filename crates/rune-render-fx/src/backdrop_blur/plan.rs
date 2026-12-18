@@ -10,6 +10,8 @@ mod batches;
 #[cfg(test)]
 pub(crate) use self::batches::{gap_touches_region, summarize_gap};
 pub use self::batches::{plan_batches, rects_overlap};
+use rune_alloc::SmallVec;
+
 use super::{MAX_BACKDROP_BLURS, SLOT, SLOTS, STEP};
 use crate::Instance;
 pub use rune_paint::backdrop_math::{
@@ -19,6 +21,10 @@ pub use rune_paint::backdrop_math::{
 /// Maximum records packed into one shared pyramid batch. Bounds shelf-packing work to O(1) per
 /// record while eliminating up to 96.9% of splits and pyramid passes on blur-heavy screens.
 pub const MAX_BATCH_MEMBERS: usize = 32;
+
+/// Inline element capacity for `PackedBatch::tiles` and `BatchGroup::{members, tiles}` before
+/// spilling to the heap.
+pub const INLINE_BATCH_CAP: usize = 8;
 
 /// Computes the next uniform-slot capacity for `count` blur records without exceeding
 /// `max_buffer_size` or the `u32` dynamic-offset range.
@@ -137,7 +143,7 @@ pub struct PreparedInput {
 }
 
 /// One record's placement inside its batch's packed pyramid atlas (level-0 half-res texels).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PackedTile {
     /// Window device-pixel origin aligned to `2 << levels`. Shifted left/up by `align` when
     /// `tile_origin` sits past `0` so bilinear taps at every mip stay strictly inside this tile.
@@ -151,7 +157,7 @@ pub struct PackedTile {
 /// Packed layout for a batch of one or more blur records.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PackedBatch {
-    pub tiles: Vec<PackedTile>,
+    pub tiles: SmallVec<PackedTile, INLINE_BATCH_CAP>,
     pub total_size: [u32; 2],
 }
 
@@ -159,11 +165,18 @@ pub struct PackedBatch {
 #[derive(Clone, Debug)]
 pub struct BatchGroup {
     /// Indices into the caller's `inputs` slice, in ascending `at` order.
-    pub members: Vec<usize>,
+    pub members: SmallVec<usize, INLINE_BATCH_CAP>,
     /// Tile placement parallel to `members`.
-    pub tiles: Vec<PackedTile>,
+    pub tiles: SmallVec<PackedTile, INLINE_BATCH_CAP>,
     /// Minimum level-0 pyramid dimensions required by this batch (multiples of `STEP`).
     pub total_size: [u32; 2],
+}
+
+#[inline]
+pub(super) fn single_batch_item<T: Default + Copy>(value: T) -> SmallVec<T, INLINE_BATCH_CAP> {
+    let mut out = SmallVec::new();
+    out.push(value);
+    out
 }
 
 /// Computes the shifted origin and padded `STEP`-aligned level-0 tile size for a record inside a
@@ -260,11 +273,11 @@ fn materialize_shelf_pack(plans: &[Plan], target_w: u32) -> PackedBatch {
     if plans.len() == 1 {
         let p = plans[0];
         return PackedBatch {
-            tiles: vec![PackedTile { origin: p.origin, tile_origin: [0, 0], tile_size: p.size }],
+            tiles: single_batch_item(PackedTile { origin: p.origin, tile_origin: [0, 0], tile_size: p.size }),
             total_size: p.size,
         };
     }
-    let mut tiles = Vec::with_capacity(plans.len());
+    let mut tiles = SmallVec::with_capacity(plans.len());
     let (mut cx, mut sy, mut sh, mut used_w) = (0u32, 0u32, 0u32, 0u32);
     for plan in plans {
         let (mut origin, mut size) = padded_tile(plan, cx > 0, sy > 0);
