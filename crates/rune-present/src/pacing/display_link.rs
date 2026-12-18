@@ -34,6 +34,9 @@ pub use rules::{
 #[doc(hidden)]
 pub use rules::{opportunity, permits};
 
+/// Maximum age of a recorded hardware vsync anchor used to defer rested wakes near a vsync.
+const VSYNC_ANCHOR_MAX_AGE: Duration = Duration::from_secs(10);
+
 /// Saved pre-claim pacing state returned by [`DisplayLinkCore::rollback_snapshot`] /
 /// [`DisplayLinkCore::claim_with_rollback`] so an unchanged quiet display tick can release its
 /// tentative vsync slot without presenting.
@@ -41,6 +44,7 @@ pub use rules::{opportunity, permits};
 pub struct ClaimRollback {
     last_target: Option<Instant>,
     last_tick: Option<(Instant, Instant)>,
+    vsync_anchor: Option<(Instant, Instant)>,
     urgent: UrgentAdmission,
     drain_phase: DrainPhase,
 }
@@ -56,6 +60,12 @@ pub struct DisplayLinkCore {
     /// drain skip, hard `stop`, or a frame whose own work (`at - claimed_at`) reached `period`,
     /// and preserved across slight target overruns from delayed callback delivery and `Coasting`.
     last_tick: Option<(Instant, Instant)>,
+    /// Most recent hardware display-link tick `(target, seen_now)` used to defer rested wakes
+    /// landing less than `period / 4` before the next projected vsync.
+    vsync_anchor: Option<(Instant, Instant)>,
+    /// Whether the current screen uses a fixed refresh rate (retaining `vsync_anchor` across stops
+    /// for up to 10 s); defaults to `false` (variable or unknown refresh).
+    fixed_refresh: bool,
     /// Active precise trackpad scroll window (`PixelDelta` direct/momentum deltas).
     precise_scroll_until: Option<Instant>,
     /// Short pacing-only grace hold after an unphased continuous (`PixelDelta`) wheel event.
@@ -83,6 +93,8 @@ impl DisplayLinkCore {
             last_present: None,
             last_target: None,
             last_tick: None,
+            vsync_anchor: None,
+            fixed_refresh: false,
             precise_scroll_until: None,
             unphased_scroll_hold_until: None,
             period,
@@ -161,8 +173,23 @@ impl DisplayLinkCore {
         if !period.is_zero() {
             if self.period.abs_diff(period) > Duration::from_millis(1) {
                 self.drain.reset_for_display();
+                self.vsync_anchor = None;
             }
             self.period = period;
+        }
+    }
+
+    /// Sets whether the window's current screen runs at a fixed refresh rate.
+    ///
+    /// Fixed-refresh screens retain the last hardware vsync anchor across `stop()`,
+    /// `coast_immediate()`, and expired coasting stops for up to 10 s so rested wakes just before
+    /// a vsync wait for that tick. Variable- or unknown-refresh screens (`false`, the default)
+    /// clear the anchor whenever the link stops.
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    pub fn set_fixed_refresh(&mut self, fixed: bool) {
+        self.fixed_refresh = fixed;
+        if !fixed && !self.state.hardware_running() {
+            self.vsync_anchor = None;
         }
     }
 
@@ -289,8 +316,12 @@ impl DisplayLinkCore {
     /// Pauses an active or coasting link immediately (`LinkEvent::CoastImmediate`) for backends
     /// whose hardware link pauses and resumes synchronously on the main run loop (macOS 14+
     /// `CADisplayLink`), preserving pacing history (`last_tick`, `precise_scroll_until`, `drain`,
-    /// `urgent`) without arming `KEEP_ALIVE` coasting ticks.
+    /// `urgent`) without arming `KEEP_ALIVE` coasting ticks. Clears `vsync_anchor` on
+    /// variable-refresh screens.
     pub fn coast_immediate(&mut self) -> Effects<LinkEffect> {
+        if !self.fixed_refresh {
+            self.vsync_anchor = None;
+        }
         step(&mut self.state, LinkEvent::CoastImmediate)
     }
 
@@ -303,7 +334,11 @@ impl DisplayLinkCore {
         if callback_expired && matches!(self.state, LinkState::Coasting { .. }) {
             self.state = LinkState::Coasting { ticks_left: 0 };
         }
-        step(&mut self.state, LinkEvent::StopIfExpired)
+        let effects = step(&mut self.state, LinkEvent::StopIfExpired);
+        if !self.fixed_refresh && !effects.is_empty() {
+            self.vsync_anchor = None;
+        }
+        effects
     }
 
     /// Arms one-shot urgent admission so the next `claim` may bypass `Opportunity::Wait`
@@ -326,6 +361,9 @@ impl DisplayLinkCore {
     pub fn stop(&mut self) -> Effects<LinkEffect> {
         let _ = self.take_urgent();
         self.last_tick = None;
+        if !self.fixed_refresh {
+            self.vsync_anchor = None;
+        }
         self.precise_scroll_until = None;
         self.unphased_scroll_hold_until = None;
         self.drain.reset_queue();
@@ -368,6 +406,7 @@ impl DisplayLinkCore {
 
     pub fn reset_display_drain(&mut self) {
         self.drain.reset_for_display();
+        self.vsync_anchor = None;
     }
 
     #[inline]
@@ -386,6 +425,7 @@ impl DisplayLinkCore {
         ClaimRollback {
             last_target: self.last_target,
             last_tick: self.last_tick,
+            vsync_anchor: self.vsync_anchor,
             urgent: self.urgent,
             drain_phase: self.drain.phase(),
         }
@@ -409,8 +449,28 @@ impl DisplayLinkCore {
     pub fn unclaim(&mut self, rollback: ClaimRollback) {
         self.last_target = rollback.last_target;
         self.last_tick = rollback.last_tick;
+        self.vsync_anchor = rollback.vsync_anchor;
         self.urgent = rollback.urgent;
         self.drain.restore_phase(rollback.drain_phase);
+    }
+
+    /// Whether the next projected hardware vsync (`anchor + k * period > now`) is less than
+    /// `period / 4` away from `now` using a non-expired (`<= 10 s`) recorded anchor.
+    fn near_vsync(&self, now: Instant) -> bool {
+        let Some((anchor, seen_now)) = self.vsync_anchor else {
+            return false;
+        };
+        let period_ns = self.period.as_nanos();
+        if period_ns == 0 || now.saturating_duration_since(seen_now) > VSYNC_ANCHOR_MAX_AGE {
+            return false;
+        }
+        let until_ns = if let Some(ahead) = anchor.checked_duration_since(now) {
+            let rem = ahead.as_nanos() % period_ns;
+            if rem == 0 { period_ns } else { rem }
+        } else {
+            period_ns - (now.saturating_duration_since(anchor).as_nanos() % period_ns)
+        };
+        until_ns < period_ns / 4
     }
 
     pub fn claim(&mut self, tick: Option<Instant>, now: Instant) -> Opportunity {
@@ -425,6 +485,9 @@ impl DisplayLinkCore {
         stale_tick: bool,
         now: Instant,
     ) -> (Opportunity, Option<PacingSkip>) {
+        if let Some(target) = tick {
+            self.vsync_anchor = Some((target, now));
+        }
         let period = self.frame_period_at(now);
         let urgent = self.take_urgent();
         let (candidate, rejected_reason) = match tick {
@@ -439,12 +502,22 @@ impl DisplayLinkCore {
             ) {
                 Ok(()) => (Opportunity::Tick(target), None),
                 Err(reason) if rested(self.last_present, self.last_target, now, period) => {
-                    (Opportunity::Now, Some(reason))
+                    let opp = if !urgent && self.near_vsync(now) {
+                        Opportunity::Wait
+                    } else {
+                        Opportunity::Now
+                    };
+                    (opp, Some(reason))
                 }
                 Err(reason) => (Opportunity::Wait, Some(reason)),
             },
             None if rested(self.last_present, self.last_target, now, period) => {
-                (Opportunity::Now, None)
+                let opp = if !urgent && self.near_vsync(now) {
+                    Opportunity::Wait
+                } else {
+                    Opportunity::Now
+                };
+                (opp, None)
             }
             None => (Opportunity::Wait, stale_tick.then_some(PacingSkip::Stale)),
         };
@@ -568,6 +641,10 @@ impl DisplayLinkCore {
         let _ = step_steering(&mut self.steering, SteeringEvent::Presented { at });
     }
 }
+
+#[cfg(test)]
+#[path = "display_link_tests.rs"]
+mod tests;
 
 #[cfg(test)]
 #[path = "display_link_urgent_tests.rs"]
