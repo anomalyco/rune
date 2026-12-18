@@ -71,6 +71,22 @@ bitflags! {
     }
 }
 
+/// Deferred client-area `HTCAPTION` drag awaiting pointer travel past `(SM_CXDRAG, SM_CYDRAG)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PendingOsDrag {
+    pub(crate) origin: (i32, i32),
+    pub(crate) threshold: (u32, u32),
+}
+
+impl PendingOsDrag {
+    /// Returns whether `pos` has reached or crossed `SM_CXDRAG` or `SM_CYDRAG` from `origin`.
+    #[inline]
+    pub(crate) const fn exceeded_by(self, pos: (i32, i32)) -> bool {
+        pos.0.abs_diff(self.origin.0) >= self.threshold.0
+            || pos.1.abs_diff(self.origin.1) >= self.threshold.1
+    }
+}
+
 /// Per-window pointer cursor, grab, and capture-count state.
 #[derive(Clone)]
 pub(crate) struct MouseProperties {
@@ -84,6 +100,8 @@ pub(crate) struct MouseProperties {
     pub(crate) os_cursor_gen: u64,
     pub(crate) os_cursor_destroyed: bool,
     pub(crate) last_position: Option<PhysicalPosition<f64>>,
+    pub(crate) left_down_position: Option<(i32, i32)>,
+    pub(crate) left_move_position: Option<(i32, i32)>,
 }
 
 impl MouseProperties {
@@ -102,6 +120,8 @@ impl MouseProperties {
     pub(crate) fn clear_capture_tracking(&mut self) {
         self.capture_count = 0;
         self.pressed_buttons = 0;
+        self.left_down_position = None;
+        self.left_move_position = None;
     }
 
     pub(crate) fn set_cursor_flags_unlocked<F>(
@@ -252,6 +272,7 @@ pub(crate) struct WindowState {
     pub(crate) is_focused: bool,
     pub(crate) redraw_requested: bool,
     pub(crate) dragging: bool,
+    pub(crate) pending_drag: Option<PendingOsDrag>,
     pub(crate) skip_taskbar: bool,
 }
 
@@ -261,12 +282,54 @@ impl WindowState {
     /// ahead of the balancing `WM_LBUTTONUP` posted by `WM_EXITSIZEMOVE`.
     #[inline]
     pub(crate) fn begin_os_drag_tracking(&mut self) -> bool {
+        self.pending_drag = None;
         if self.dragging {
             return false;
         }
         self.dragging = true;
         self.mouse.clear_capture_tracking();
         true
+    }
+
+    /// Starts an OS caption drag immediately (`true`) unless the primary mouse button is held
+    /// within `threshold` (`(SM_CXDRAG, SM_CYDRAG)`) of its press origin, in which case the drag
+    /// stays parked in `pending_drag` and returns `false` until `WM_MOUSEMOVE` crosses it.
+    pub(crate) fn begin_or_defer_caption_drag(
+        &mut self,
+        left_held: bool,
+        threshold: (u32, u32),
+    ) -> bool {
+        if self.dragging {
+            self.pending_drag = None;
+            return false;
+        }
+        if left_held && let Some(origin) = self.mouse.left_down_position {
+            let current = self.mouse.left_move_position.unwrap_or(origin);
+            let pending = self
+                .pending_drag
+                .unwrap_or(PendingOsDrag { origin, threshold });
+            if !pending.exceeded_by(current) {
+                self.pending_drag = Some(pending);
+                return false;
+            }
+        }
+        self.begin_os_drag_tracking()
+    }
+
+    /// Advances a deferred client-area caption drag on `WM_MOUSEMOVE`, returning `true` when
+    /// `pos` crosses `SM_CXDRAG` or `SM_CYDRAG` and active drag tracking has been claimed.
+    pub(crate) fn advance_pending_drag(&mut self, pos: (i32, i32), left_down: bool) -> bool {
+        let Some(pending) = self.pending_drag else {
+            return false;
+        };
+        if !left_down || self.dragging {
+            self.pending_drag = None;
+            return false;
+        }
+        if !pending.exceeded_by(pos) {
+            return false;
+        }
+        self.begin_os_drag_tracking()
     }
 
     pub(crate) fn new(
@@ -288,6 +351,8 @@ impl WindowState {
                 os_cursor_gen: 0,
                 os_cursor_destroyed: false,
                 last_position: None,
+                left_down_position: None,
+                left_move_position: None,
             },
             min_size: attributes.min_inner_size,
             max_size: attributes.max_inner_size,
@@ -308,6 +373,7 @@ impl WindowState {
             is_focused: false,
             redraw_requested: false,
             dragging: false,
+            pending_drag: None,
             skip_taskbar: false,
         }
     }

@@ -14,8 +14,9 @@ use super::*;
 /// [`DRAG_THRESHOLD`] before requesting [`TitlebarAction::Drag`]: true on Linux/desktop Unix
 /// (where `xdg_toplevel.move` / `_NET_WM_MOVERESIZE` grabs the pointer at once and would swallow
 /// the second press of a double-click), false on macOS (AppKit's `performWindowDragWithEvent:`
-/// runs inside mouse-down and handles click vs drag itself) and Windows (`WM_NCHITTEST`
-/// `HTCAPTION` handles both natively).
+/// runs inside mouse-down and handles click vs drag itself) and Windows (bare regions use native
+/// `WM_NCHITTEST` `HTCAPTION`, and `rune-window` gates the client-area `HTCAPTION` handoff behind
+/// `SM_CXDRAG` / `SM_CYDRAG` in physical pixels).
 #[doc(hidden)] pub const DEFER_MOUSE_DRAG: bool =
     cfg!(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")));
 

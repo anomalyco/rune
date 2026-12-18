@@ -21,7 +21,7 @@ use rune_win32::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, DefWindowProcW, DestroyWindow, GIDC_ARRIVAL, GIDC_REMOVAL, GWL_USERDATA,
     GetMenu, HTCAPTION, MNC_CLOSE, PostMessageW, SC_MAXIMIZE, SC_MINIMIZE,
     SC_RESTORE, SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, SWP_HIDEWINDOW, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, WINDOWPOS, WM_CHAR,
+    SWP_NOSIZE, SWP_SHOWWINDOW, WINDOWPOS, WM_CANCELMODE, WM_CHAR,
     WM_CLOSE, WM_COMMAND, WM_CREATE,
     WM_DEADCHAR, WM_DESTROY, WM_DPICHANGED, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_EXITMENULOOP,
     WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_NOTIFY,
@@ -298,14 +298,15 @@ pub(crate) unsafe fn public_window_callback_inner(
                 result = unsafe { handle_nccalcsize(window, wparam, lparam, userdata) };
             }
             WM_ENTERSIZEMOVE => {
-                userdata
-                    .window_state_lock()
-                    .set_window_flags_in_place(|f| f.insert(WindowFlags::MARKER_IN_SIZE_MOVE));
+                let mut state = userdata.window_state_lock();
+                state.pending_drag = None;
+                state.set_window_flags_in_place(|f| f.insert(WindowFlags::MARKER_IN_SIZE_MOVE));
                 result = ProcResult::Value(0);
             }
             WM_EXITSIZEMOVE => {
                 let was_dragging = {
                     let mut state = userdata.window_state_lock();
+                    state.pending_drag = None;
                     let d = mem::take(&mut state.dragging);
                     state.set_window_flags_in_place(|f| f.remove(WindowFlags::MARKER_IN_SIZE_MOVE));
                     d
@@ -317,7 +318,11 @@ pub(crate) unsafe fn public_window_callback_inner(
                 result = ProcResult::Value(0);
             }
             WM_NCLBUTTONDOWN => {
-                let is_dragging = userdata.window_state_lock().dragging;
+                let is_dragging = {
+                    let mut state = userdata.window_state_lock();
+                    state.pending_drag = None;
+                    state.dragging
+                };
                 if is_dragging {
                     // SAFETY: forwards programmatic drag/resize to Win32 modal move/size loop.
                     let res = unsafe { DefWindowProcW(window, msg, wparam, lparam) };
@@ -343,7 +348,12 @@ pub(crate) unsafe fn public_window_callback_inner(
                 userdata.send_window_event(window_id, WindowEvent::CloseRequested);
                 result = ProcResult::Value(0);
             }
+            WM_CANCELMODE => {
+                userdata.window_state_lock().pending_drag = None;
+                result = ProcResult::DefWindowProc(wparam);
+            }
             WM_DESTROY => {
+                userdata.window_state_lock().pending_drag = None;
                 MouseProperties::release_os_cursor_for_destroy(&userdata.window_state);
                 userdata.send_window_event(window_id, WindowEvent::Destroyed);
                 result = ProcResult::Value(0);
@@ -589,7 +599,11 @@ pub(crate) unsafe fn public_window_callback_inner(
             }
             WM_KILLFOCUS => {
                 userdata.hooks.clear_mouse_activate();
-                let changed = userdata.window_state_lock().set_focused(false);
+                let changed = {
+                    let mut state = userdata.window_state_lock();
+                    state.pending_drag = None;
+                    state.set_focused(false)
+                };
                 if changed {
                     lose_active_focus(window, window_id, userdata);
                 }
