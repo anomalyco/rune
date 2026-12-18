@@ -14,6 +14,8 @@ use core::future::{Ready, ready};
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use rune_alloc::SmallBuf;
+
 use super::vk_ffi as vk;
 
 pub use raw_window_handle as rwh;
@@ -414,8 +416,11 @@ impl Device {
         let Some(layout) = &desc.layout.raw else {
             return BindGroup { raw: None };
         };
-        let mut raw_entries = Vec::with_capacity(desc.entries.len());
+        // Declared before `raw_entries` so LIFO drops `raw_entries` (which borrows `view_arrays`)
+        // strictly before `view_arrays`, including on early `None` returns.
         let mut view_arrays: Vec<Vec<&super::descriptors::VulkanTextureView>> = Vec::new();
+        let mut raw_entries: SmallBuf<VulkanBindGroupEntry<'_>, INLINE_BIND_GROUP_ENTRIES> =
+            SmallBuf::with_capacity(desc.entries.len());
         for entry in desc.entries {
             if let BindingResource::TextureViewArray(arr) = entry.resource {
                 let mut v = Vec::with_capacity(arr.len());
@@ -464,7 +469,7 @@ impl Device {
             };
             raw_entries.push(VulkanBindGroupEntry { binding: entry.binding, resource });
         }
-        match self.0.create_bind_group(layout, &raw_entries) {
+        match with_small_buf_slice(raw_entries, |entries| self.0.create_bind_group(layout, entries)) {
             Ok(bg) => BindGroup { raw: Some(bg) },
             Err(err) => {
                 resources::report_vk_error(&self.0.shared.error_hub, &err);
@@ -480,25 +485,23 @@ impl Device {
             .iter()
             .map(|slot| slot.cloned())
             .collect();
-        let mut layouts = Vec::with_capacity(desc.bind_group_layouts.len());
+        let mut layouts =
+            SmallBuf::<_, INLINE_PIPELINE_LAYOUTS>::with_capacity(desc.bind_group_layouts.len());
         for l in desc.bind_group_layouts.iter().flatten() {
             let Some(raw) = &l.raw else {
                 return PipelineLayout { raw: None, layouts: saved_layouts };
             };
             layouts.push(raw);
         }
-        let push = if desc.immediate_size > 0 {
-            vec![vk::PushConstantRange {
-                stage_flags: vk::ShaderStageFlags::VERTEX
-                    | vk::ShaderStageFlags::FRAGMENT
-                    | vk::ShaderStageFlags::COMPUTE,
-                offset: 0,
-                size: desc.immediate_size,
-            }]
-        } else {
-            Vec::new()
-        };
-        match self.0.create_pipeline_layout(&layouts, &push) {
+        let push = [vk::PushConstantRange {
+            stage_flags: vk::ShaderStageFlags::VERTEX
+                | vk::ShaderStageFlags::FRAGMENT
+                | vk::ShaderStageFlags::COMPUTE,
+            offset: 0,
+            size: desc.immediate_size,
+        }];
+        let push_slice = &push[..usize::from(desc.immediate_size > 0)];
+        match with_small_buf_slice(layouts, |ls| self.0.create_pipeline_layout(ls, push_slice)) {
             Ok(pl) => PipelineLayout { raw: Some(pl), layouts: saved_layouts },
             Err(err) => {
                 resources::report_vk_error(&self.0.shared.error_hub, &err);
@@ -754,6 +757,55 @@ impl Device {
     pub unsafe fn stop_graphics_debugger_capture(&self) {}
 }
 
+
+const INLINE_BIND_GROUP_ENTRIES: usize = 12;
+const INLINE_PIPELINE_LAYOUTS: usize = 8;
+
+/// Passes a contiguous slice of `buf` to `f` without heap allocation when `buf` is inline
+/// (`len <= 12`), reusing the existing `Vec` without copying when already spilled.
+fn with_small_buf_slice<T, const N: usize, R>(
+    buf: SmallBuf<T, N>,
+    f: impl FnOnce(&[T]) -> R,
+) -> R {
+    if buf.spilled() || buf.len() > 12 {
+        return f(&buf.into_vec());
+    }
+    let len = buf.len();
+    let mut it = buf.into_iter();
+    let mut n = || it.next().expect("SmallBuf length checked");
+    match len {
+        0 => f(&[]),
+        1 => f(&[n()]),
+        2 => f(&[n(), n()]),
+        3 => f(&[n(), n(), n()]),
+        4 => f(&[n(), n(), n(), n()]),
+        5 => f(&[n(), n(), n(), n(), n()]),
+        6 => f(&[n(), n(), n(), n(), n(), n()]),
+        7 => f(&[n(), n(), n(), n(), n(), n(), n()]),
+        8 => f(&[n(), n(), n(), n(), n(), n(), n(), n()]),
+        9 => f(&[n(), n(), n(), n(), n(), n(), n(), n(), n()]),
+        10 => f(&[n(), n(), n(), n(), n(), n(), n(), n(), n(), n()]),
+        11 => f(&[n(), n(), n(), n(), n(), n(), n(), n(), n(), n(), n()]),
+        12 => f(&[n(), n(), n(), n(), n(), n(), n(), n(), n(), n(), n(), n()]),
+        _ => unreachable!("checked len <= 12 above"),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn with_small_buf_slice_preserves_order_inline_and_spilled() {
+    for count in 0..=13usize {
+        let mut buf: SmallBuf<String, INLINE_BIND_GROUP_ENTRIES> = SmallBuf::with_capacity(count);
+        for i in 0..count { buf.push(i.to_string()); }
+        assert_eq!(buf.spilled(), count > INLINE_BIND_GROUP_ENTRIES);
+        let expected: Vec<String> = (0..count).map(|i| i.to_string()).collect();
+        assert_eq!(with_small_buf_slice(buf, |s| s.to_vec()), expected);
+    }
+    let mut layouts: SmallBuf<u32, INLINE_PIPELINE_LAYOUTS> = SmallBuf::new();
+    for i in 0..10 { layouts.push(i); }
+    assert!(layouts.spilled());
+    assert_eq!(with_small_buf_slice(layouts, |s| s.to_vec()), (0..10).collect::<Vec<_>>());
+}
 
 #[cfg(test)]
 mod parity_tests;
