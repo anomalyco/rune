@@ -539,6 +539,30 @@ impl Renderer {
                     }
                 };
                 let mut scheduler = runs::DisjointHoistScheduler::new();
+                let has_lcd_atlas = lcd_atlas_pipeline.is_some();
+                let mut resolve_scheduled = |payload: runs::ScheduledDrawPayload| match payload {
+                    runs::ScheduledDrawPayload::Wide { start, end, slot } => {
+                        let key = runs::HoistKey::for_wide_run(
+                            slot,
+                            &self.kinds,
+                            start..end,
+                            has_lcd_atlas,
+                        );
+                        let bounds = key.and_then(|_| hoist_bounds.range_bounds(start..end));
+                        runs::ScheduledDraw::new(payload, key, bounds)
+                    }
+                    runs::ScheduledDrawPayload::Compact {
+                        wide_start,
+                        wide_end,
+                        is_lcd,
+                        unfaded,
+                        ..
+                    } => {
+                        let key = Some(runs::HoistKey::for_compact(is_lcd, is_lcd_pass, unfaded));
+                        let bounds = hoist_bounds.range_bounds(wide_start..wide_end);
+                        runs::ScheduledDraw::new(payload, key, bounds)
+                    }
+                };
                 compact_glyph::for_each_draw_segment(vis, compact_runs, |seg| match seg {
                     compact_glyph::DrawSegment::Wide(sub) => {
                         compact_glyph::for_each_excluding(sub.start as usize..sub.end as usize, wide_skipped_guard, |safe| {
@@ -549,9 +573,7 @@ impl Renderer {
                             let wide_split = emit_span_draws(&self.kinds, safe_sub, pinned_ready, is_lcd_pass, force_split, self.span_run_policy, |run, slot| {
                                 let payload = runs::ScheduledDrawPayload::Wide { start: run.start, end: run.end, slot };
                                 if hoist_active {
-                                    let key = runs::HoistKey::for_wide_run(slot, &self.kinds, run.clone(), lcd_atlas_pipeline.is_some());
-                                    let bounds = key.and_then(|_| hoist_bounds.range_bounds(run));
-                                    scheduler.push(runs::ScheduledDraw::new(payload, key, bounds), &mut emit_scheduled);
+                                    scheduler.push_lazy(payload, &mut resolve_scheduled, &mut emit_scheduled);
                                 } else {
                                     emit_scheduled(payload);
                                 }
@@ -572,16 +594,14 @@ impl Renderer {
                             unfaded,
                         };
                         if hoist_active {
-                            let key = Some(runs::HoistKey::for_compact(is_lcd, is_lcd_pass, unfaded));
-                            let bounds = hoist_bounds.range_bounds(wide);
-                            scheduler.push(runs::ScheduledDraw::new(payload, key, bounds), &mut emit_scheduled);
+                            scheduler.push_lazy(payload, &mut resolve_scheduled, &mut emit_scheduled);
                         } else {
                             emit_scheduled(payload);
                         }
                     }
                 });
                 if hoist_active {
-                    scheduler.finish(&mut emit_scheduled);
+                    scheduler.finish_lazy(&mut emit_scheduled);
                 }
                 if let Some(ready) = coalescer.finish() {
                     emit_gpu(ready, &mut local_glyph_pack);
