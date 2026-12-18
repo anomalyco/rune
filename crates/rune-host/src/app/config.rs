@@ -236,7 +236,7 @@ impl<S: 'static> crate::App<S> {
 
     /// Sets how many window points one mouse-wheel line/notch scrolls for this app's window and
     /// overlays, overriding the platform default (Windows `SPI_GETWHEELSCROLLLINES`, 120 pt on
-    /// Linux, 40 pt on macOS and web).
+    /// Linux, 40 pt on macOS, and the browser's default CSS line height—fallback 20 pt—on web).
     ///
     /// Positive finite values override the platform default; zero, negative, or non-finite values
     /// restore the platform default. Overlays added with [`Self::overlay`] (before or after this

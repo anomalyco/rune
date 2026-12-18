@@ -14,6 +14,8 @@ mod window;
 extern "C" {
     #[wasm_bindgen(js_name = isMac)]
     fn is_mac() -> bool;
+    #[wasm_bindgen(js_name = wheelLineHeight)]
+    fn wheel_line_height() -> f32;
     fn mount(canvas: &web_sys::HtmlCanvasElement, callback: &js_sys::Function, embedded: bool, fit_height: bool, document: bool, test_id_attr: &str, automation: bool, click_through_empty: bool, preserve_host_focus: bool, fast_callback: &js_sys::Function) -> JsValue;
     #[wasm_bindgen(js_name = syncClickThrough)]
     fn sync_click_through(handle: &JsValue, capture: bool, rects: &[f32]);
@@ -141,7 +143,7 @@ pub(super) struct Bridge {
     _callback: Closure<dyn FnMut(String) -> bool>,
     _fast_callback: Closure<dyn FnMut(u8, u32, f32, f32)>,
     dispose_viewport: js_sys::Function,
-    pub(super) mods: ModifiersState, pub(super) is_mac: bool,
+    pub(super) mods: ModifiersState, pub(super) is_mac: bool, pub(super) wheel_line_px: Option<f32>,
     pub(super) control_click: bool,
     pub(super) mirror: crate::runtime::web_runtime::Mirror,
     a11y: crate::runtime::web_a11y::A11yMirror,
@@ -293,7 +295,7 @@ impl Bridge {
             cleanup_viewport.call0(&JsValue::NULL).ok();
             destroy(&cleanup_handle);
         });
-        Self { handle, _panic_cleanup, _callback: callback, _fast_callback: fast_callback, dispose_viewport, mods: ModifiersState::empty(), is_mac: is_mac(), control_click: false,
+        Self { handle, _panic_cleanup, _callback: callback, _fast_callback: fast_callback, dispose_viewport, mods: ModifiersState::empty(), is_mac: is_mac(), wheel_line_px: None, control_click: false,
             mirror: Default::default(), a11y: Default::default(), copy_cache: String::new(), copy_stamp: CopyStamp::Unchecked, fit_height, document, page: None, scroll_x: Vec::new(), caret: None,
             visual_viewport: None, visual_viewport_sent: None, app_handles_keyboard_sent: false, embedded_viewport: embedded || document, viewport_kb: Default::default(),
             device_scale,
@@ -304,6 +306,12 @@ impl Bridge {
             touch_selection: Default::default(),
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
             warmup_waiter: None }
+    }
+
+    /// Resolves CSS pixels per `DOM_DELTA_LINE` unit, caching the measured browser default line
+    /// height lazily on the first `LineDelta` when no `App::wheel_line` override is set.
+    pub(super) fn wheel_line_points(&mut self, explicit: Option<f32>, is_line: bool) -> f32 {
+        web_math::resolve_web_wheel_line(explicit, is_line, &mut self.wheel_line_px, || wheel_line_height())
     }
 
     /// The first frame is on screen: a page swaps its static export for the live mirror, and

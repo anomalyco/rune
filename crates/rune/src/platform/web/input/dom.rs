@@ -586,7 +586,10 @@ impl Running {
             // The browser's `forced-colors` system colours and `prefers-contrast: more` preference.
             Some("contrast") => if !pe::apply_contrast(self.app.rt_mut(), event) { return false; },
             // The browser's default font size (root `font-size` / 16px), for `Cx::system_text_scale`.
-            Some("text_scale") => if !pe::apply_text_scale(self.app.rt_mut(), event) { return false; },
+            Some("text_scale") => {
+                if !pe::apply_text_scale(self.app.rt_mut(), event) { return false; }
+                self.input.wheel_line_px = None;
+            }
             Some("focus") => {
                 let focus = self.app.apply_focus(event);
                 let cap_wake = self.frame_cap.set_focused(focus.focused);

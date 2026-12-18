@@ -28,6 +28,44 @@ export function isMac(nav = globalThis.navigator) {
     return /^(?:mac|iphone|ipad|ipod|ios)/i.test(raw);
 }
 
+// Measures one browser-default CSS line (`font-size: medium; line-height: normal`) in CSS pixels
+// so `WheelEvent.DOM_DELTA_LINE` (e.g. Firefox's `deltaY = 3` per notch) matches a normal page's
+// scroll distance rather than 40 px/line. `all:initial` isolates the probe from author resets
+// (`font-size: 0`, `62.5%`, padding, zoom, writing-mode) while respecting the user's browser
+// default font size. Never throws: returns `NaN` when layout measurement is unavailable or fails
+// so Rust falls back to 20 CSS px instead of trapping across the wasm-bindgen boundary.
+export function wheelLineHeight(doc) {
+    let root = null;
+    let probe = null;
+    try {
+        const targetDoc = doc === undefined ? globalThis.document : doc;
+        root = targetDoc?.body ?? targetDoc?.documentElement ?? null;
+        if (!root || typeof targetDoc?.createElement !== 'function' || typeof root.appendChild !== 'function') {
+            return Number.NaN;
+        }
+        probe = targetDoc.createElement('div');
+        probe.setAttribute?.('aria-hidden', 'true');
+        probe.style.cssText = 'all:initial;display:block;position:fixed;left:-9999px;top:0;visibility:hidden;pointer-events:none;white-space:pre;font-size:medium;line-height:normal;';
+        probe.textContent = 'Hg';
+        root.appendChild(probe);
+        const rectH = probe.getBoundingClientRect?.()?.height;
+        if (typeof rectH === 'number' && Number.isFinite(rectH) && rectH > 0) return rectH;
+        const offH = probe.offsetHeight;
+        if (typeof offH === 'number' && Number.isFinite(offH) && offH > 0) return offH;
+        return Number.NaN;
+    } catch {
+        return Number.NaN;
+    } finally {
+        if (probe) {
+            try {
+                if (typeof probe.remove === 'function') probe.remove();
+                else if (probe.parentNode && typeof probe.parentNode.removeChild === 'function') probe.parentNode.removeChild(probe);
+                else if (root && typeof root.removeChild === 'function') root.removeChild(probe);
+            } catch {}
+        }
+    }
+}
+
 // Encodes `navigator.userAgentData.platform`, `navigator.platform`, `navigator.userAgent`, and
 // `navigator.userAgentData.mobile` separated by ASCII Unit Separator (`\x1f`) so Rust's
 // `web_math::web_autoscroll_enabled_from_hint` is the single classifier across JS and Rust.
