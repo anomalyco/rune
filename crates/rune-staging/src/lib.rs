@@ -412,7 +412,7 @@ impl Staging {
         }
         let prepared = self.with_locked(|s, atomics, returned, retired| {
             s.prepare_submit(atomics, returned, retired)
-                .or_else(|| s.submit_queue.back().map(|&(seq, _)| (s.queue.clone(), seq)))
+                .or_else(|| s.pending_submit_target())
         });
         if let Some((queue, seq)) = prepared {
             self.flush_submit_queue(&queue, seq);

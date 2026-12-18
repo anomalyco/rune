@@ -136,6 +136,24 @@ fn has_acyclic_blocker(state: &RetireState, me: ThreadId, target_serial: u64) ->
 }
 
 impl CallbackRetireTracker {
+    /// Returns `true` when any callback batch is currently executing on any thread.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn has_any_active(&self) -> bool {
+        !self.state.lock().unwrap_or_else(|e| e.into_inner()).active.is_empty()
+    }
+
+    /// Returns `true` when the calling thread currently owns an active callback batch.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn has_active_on_current_thread(&self) -> bool {
+        let me = std::thread::current().id();
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active
+            .iter()
+            .any(|e| e.owner == me)
+    }
+
     /// Returns `true` when any executing callback batch still has `min_serial <= target_serial`.
     #[cfg(target_os = "windows")]
     pub(crate) fn has_active_le(&self, target_serial: u64) -> bool {

@@ -294,11 +294,18 @@ impl Staging {
             } else {
                 (false, false)
             };
-            if has_pending && !has_copy_src && !recorded_active && self.busy() {
+            if has_pending
+                && !has_copy_src
+                && !recorded_active
+                && (self.busy() || self.shared.atomics.submit_queued.load(Ordering::Acquire))
+            {
                 let prepared = self.with_locked(|s, atomics, returned, retired| {
-                    (!s.recorded_active)
-                        .then(|| s.prepare_submit(atomics, returned, retired))
-                        .flatten()
+                    if s.recorded_active {
+                        None
+                    } else {
+                        s.prepare_submit(atomics, returned, retired)
+                            .or_else(|| s.pending_submit_target())
+                    }
                 });
                 if let Some((queue, seq)) = prepared {
                     self.flush_submit_queue(&queue, seq);

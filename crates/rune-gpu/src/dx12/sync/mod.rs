@@ -146,6 +146,11 @@ impl ReapedCallbacks<'_> {
     }
 }
 
+enum InlineWorkDone<'a, F> {
+    Run(F, CallbackRetireGuard<'a>),
+    Queued { drain_now: bool },
+}
+
 struct InFlightSubmission {
     serial: u64,
     buffers: Vec<Dx12CommandBuffer>,
@@ -283,7 +288,7 @@ impl Dx12SyncState {
         self.pending_callbacks.load(Ordering::Acquire) > 0
     }
 
-    pub(crate) fn has_pending_callbacks_le(&self, max_serial: u64) -> bool {
+    fn has_pending_callbacks_le(&self, max_serial: u64) -> bool {
         if !self.has_pending_callbacks() {
             return false;
         }
@@ -302,9 +307,14 @@ impl Dx12SyncState {
                 .any(|c| c.submission <= max_serial)
     }
 
-    #[inline]
-    pub(crate) fn has_active_callbacks_le(&self, max_serial: u64) -> bool {
+    /// Coherently checks under `reap_lock` whether any active callback batch or queued map/work
+    /// callback covers `<= max_serial`. Checks `callback_retires` BEFORE the queues so a
+    /// concurrent `PendingDrainGuard::drop` (which re-queues before releasing its retire guard)
+    /// cannot slip between the two observations.
+    pub(crate) fn has_pending_or_active_callbacks_le(&self, max_serial: u64) -> bool {
+        let _reap_guard = self.reap_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.callback_retires.has_active_le(max_serial)
+            || self.has_pending_callbacks_le(max_serial)
     }
 
     #[inline]
@@ -312,21 +322,19 @@ impl Dx12SyncState {
         self.published_serial.load(Ordering::Acquire)
     }
 
-    /// Returns `(Some(callback), false)` to run inline only when no callback batch with
-    /// `<= target` is currently executing and no map or work-done callback with `<= target` is
-    /// queued; otherwise queues `callback` at `target` and returns `(None, !active)` so the
-    /// caller drains immediately only when no earlier batch is currently executing.
+    /// Claims the single-dispatcher slot to run `callback` inline only when no callback batch is
+    /// active on any thread and no map or work-done callback with `<= target` is queued; otherwise
+    /// queues `callback` at `target` and indicates whether the caller may drain immediately.
     fn try_take_inline_work_done<F: FnOnce() + Send + 'static>(
         &self,
         target: u64,
         callback: F,
-    ) -> (Option<F>, bool) {
+    ) -> InlineWorkDone<'_, F> {
         // Hold `reap_lock` so a concurrent `reap_completed_inner` cannot sit between popping a
         // callback and calling `callback_retires.begin()`. Check `callback_retires` BEFORE the
-        // queues so a concurrent `PendingDrainGuard::drop` (which re-queues before releasing its
-        // retire guard) cannot slip between the two checks.
+        // queues so a concurrent `PendingDrainGuard::drop` cannot slip between the two checks.
         let _reap_guard = self.reap_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let active = self.callback_retires.has_active_le(target);
+        let active = self.callback_retires.has_any_active();
         let has_map = !active
             && self.has_pending_callbacks()
             && self
@@ -338,18 +346,19 @@ impl Dx12SyncState {
         if !active && !has_map {
             let mut wq = self.work_callbacks.lock().unwrap_or_else(|e| e.into_inner());
             if !wq.iter().any(|c| c.submission <= target) {
-                return (Some(callback), false);
+                let guard = self.callback_retires.begin(target);
+                return InlineWorkDone::Run(callback, guard);
             }
             wq.push(PendingWorkCallback { submission: target, callback: Box::new(callback) });
             self.pending_callbacks.fetch_add(1, Ordering::Release);
-            return (None, true);
+            return InlineWorkDone::Queued { drain_now: true };
         }
         drop(_reap_guard);
         self.push_work_callback(PendingWorkCallback {
             submission: target,
             callback: Box::new(callback),
         });
-        (None, !active)
+        InlineWorkDone::Queued { drain_now: !active }
     }
 
     pub(crate) fn push_work_callback(&self, cb: PendingWorkCallback) {
@@ -443,6 +452,12 @@ impl Dx12SyncState {
         // Lock order: never acquire `submit_lock` or run user callbacks while holding `reap_lock`.
         let reap_guard = self.reap_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.reap_completed_buffers_locked(&reap_guard, buffer_completed);
+        // Single-dispatcher serialization: at most one thread executes callbacks at a time,
+        // preventing cross-thread callback deadlocks and stopping a recursive submit/drain inside
+        // map 1 from executing a newly queued work callback ahead of map 2 in the same batch.
+        if self.callback_retires.has_any_active() {
+            return ReapedCallbacks { sync: None, work: Vec::new(), maps: Vec::new(), guard: None };
+        }
 
         let mut work = Vec::new();
         {
@@ -496,20 +511,82 @@ impl Dx12SyncState {
         self.reap_completed(completed).run();
     }
 
-    /// Reaps completed buffers through `completed` and runs callbacks only through
-    /// `completed.min(published_serial)` outside `reap_lock`. Returns the observed `published_serial`.
-    pub(crate) fn reap_and_run_published_callbacks(&self, completed: u64) -> u64 {
+    fn reap_and_run_published_once(&self, completed: u64) -> (u64, bool) {
         let published = self.published_serial();
-        self.reap_completed_inner(completed, completed.min(published)).run();
+        let reaped = self.reap_completed_inner(completed, completed.min(published));
+        let ran_any = !reaped.maps.is_empty() || !reaped.work.is_empty();
+        if ran_any {
+            reaped.run();
+        }
+        (published, ran_any)
+    }
+
+    /// Reaps completed buffers through `completed` and runs ready callbacks through
+    /// `completed.min(published_serial)` outside `reap_lock`, performing a bounded follow-up drain
+    /// so callbacks queued reentrantly during a batch run right after its retire guard drops.
+    pub(crate) fn reap_and_run_published_callbacks(&self, completed: u64) -> u64 {
+        let (mut published, mut ran_any) = self.reap_and_run_published_once(completed);
+        let mut done = completed;
+        for _ in 0..7 {
+            if !ran_any || self.removed.load(Ordering::Acquire) || !self.has_pending_callbacks() {
+                break;
+            }
+            let Some(now_done) = self.fence.reached(&self.device) else {
+                break;
+            };
+            done = done.max(now_done);
+            (published, ran_any) = self.reap_and_run_published_once(done);
+        }
         published
     }
 
-    pub(crate) fn wait_active_callbacks(
+    /// Drives `Dx12Device::poll`'s callback drain and optional `PollType::Wait` loop. Returns
+    /// `Ok(None)` on device removal (after failing pending map callbacks), `Ok(Some((completed,
+    /// published)))` once done, or `Err(Timeout)` if `deadline` expires.
+    pub(crate) fn drain_for_poll(
         &self,
-        target_serial: u64,
+        mut completed: u64,
+        wait_target: Option<u64>,
         deadline: Option<rune_core::time::Instant>,
-    ) -> bool {
-        self.callback_retires.wait(target_serial, deadline)
+    ) -> Result<Option<(u64, u64)>, types::PollError> {
+        loop {
+            if self.removed.load(Ordering::Acquire) {
+                self.fail_and_run_pending_maps_on_loss();
+                return Ok(None);
+            }
+            let published = self.reap_and_run_published_callbacks(completed);
+            let Some(target) = wait_target else {
+                return Ok(Some((completed, published)));
+            };
+            if target == 0 || self.callback_retires.has_active_on_current_thread() {
+                return Ok(Some((completed, published)));
+            }
+            // If callbacks `<= target` are pending while an active batch at any serial (even
+            // `> target`) holds the single-dispatcher slot, wait for that batch (`u64::MAX`).
+            let cb_cap_now = completed.min(published).min(target);
+            let wait_serial = if self.has_pending_callbacks_le(cb_cap_now)
+                && self.callback_retires.has_any_active()
+            {
+                u64::MAX
+            } else {
+                target
+            };
+            if !self.callback_retires.wait(wait_serial, deadline) {
+                return Err(types::PollError::Timeout);
+            }
+            let Some(now_done) = self.fence.reached(&self.device) else {
+                self.fail_and_run_pending_maps_on_loss();
+                return Ok(None);
+            };
+            completed = completed.max(now_done);
+            let cb_cap = completed.min(self.published_serial()).min(target);
+            if !self.has_pending_or_active_callbacks_le(cb_cap) {
+                return Ok(Some((completed, published)));
+            }
+            if deadline.is_some_and(|end| rune_core::time::now() >= end) {
+                return Err(types::PollError::Timeout);
+            }
+        }
     }
 
     /// Drains and fails all pending buffer-map callbacks on device loss outside internal locks.
@@ -851,15 +928,19 @@ impl Dx12Queue {
             && let Some(done) = self.sync.fence.reached(&self.sync.device)
             && done >= target
         {
-            if self.sync.has_pending_callbacks() && !self.sync.has_active_callbacks_le(target) {
+            if self.sync.has_pending_callbacks() {
                 self.sync.try_drain_completed_callbacks();
             }
             match self.sync.try_take_inline_work_done(target, callback) {
-                (Some(inline_cb), _) => inline_cb(),
-                (None, true) => {
+                InlineWorkDone::Run(inline_cb, retire_guard) => {
+                    inline_cb();
+                    drop(retire_guard);
                     self.sync.try_drain_completed_callbacks();
                 }
-                (None, false) => {}
+                InlineWorkDone::Queued { drain_now: true } => {
+                    self.sync.try_drain_completed_callbacks();
+                }
+                InlineWorkDone::Queued { drain_now: false } => {}
             }
             return;
         }

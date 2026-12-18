@@ -20,6 +20,9 @@ impl Drop for SubmitGuard<'_> {
             if let Some(seq) = self.in_flight_seq.take() {
                 s.completed_submit_seq = s.completed_submit_seq.max(seq);
             }
+            if s.submit_queue.is_empty() && s.completed_submit_seq >= s.next_submit_seq {
+                self.staging.shared.atomics.submit_queued.store(false, Ordering::Release);
+            }
             s.submitting_thread = None;
             self.staging.shared.submit_cv.notify_all();
         }
@@ -41,12 +44,22 @@ impl Drop for WasmSubmitGuard<'_> {
             if let Some(seq) = self.in_flight_seq.take() {
                 s.completed_submit_seq = s.completed_submit_seq.max(seq);
             }
+            if s.submit_queue.is_empty() && s.completed_submit_seq >= s.next_submit_seq {
+                self.staging.shared.atomics.submit_queued.store(false, Ordering::Release);
+            }
             s.submitting = false;
         }
     }
 }
 
 impl Inner {
+    /// Returns the latest queued or popped-but-unfinished submit sequence to wait for.
+    #[inline]
+    pub(crate) fn pending_submit_target(&self) -> Option<(rune_gpu::Queue, u64)> {
+        (self.completed_submit_seq < self.next_submit_seq)
+            .then(|| (self.queue.clone(), self.next_submit_seq))
+    }
+
     pub(crate) fn enqueue_submit_cmd(
         &mut self,
         atomics: &StagingAtomics,
@@ -133,7 +146,9 @@ impl Staging {
                 continue;
             }
             let Some((seq, cmd)) = s.submit_queue.pop_front() else {
-                self.shared.atomics.submit_queued.store(false, Ordering::Release);
+                if s.completed_submit_seq >= s.next_submit_seq {
+                    self.shared.atomics.submit_queued.store(false, Ordering::Release);
+                }
                 return;
             };
             s.submitting_thread = Some(me);
@@ -153,7 +168,9 @@ impl Staging {
                     guard.in_flight_seq = None;
                     s.completed_submit_seq = s.completed_submit_seq.max(next_seq);
                 } else {
-                    self.shared.atomics.submit_queued.store(false, Ordering::Release);
+                    if s.completed_submit_seq >= s.next_submit_seq {
+                        self.shared.atomics.submit_queued.store(false, Ordering::Release);
+                    }
                     s.submitting_thread = None;
                     guard.active = false;
                     self.shared.submit_cv.notify_all();
@@ -180,7 +197,9 @@ impl Staging {
             guard.in_flight_seq = None;
             s.completed_submit_seq = s.completed_submit_seq.max(seq);
         }
-        self.shared.atomics.submit_queued.store(false, Ordering::Release);
+        if s.completed_submit_seq >= s.next_submit_seq {
+            self.shared.atomics.submit_queued.store(false, Ordering::Release);
+        }
         s.submitting = false;
         guard.active = false;
     }

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use crate::dx12::{BufferMapState, Dx12Device, Dx12Instance, Dx12Queue};
 use crate::types::{
     BufferDescriptor, BufferUsages, CommandEncoderDescriptor, DeviceDescriptor, InstanceFlags,
-    MapMode, PollType, RequestAdapterOptions,
+    MapMode, PollStatus, PollType, RequestAdapterOptions, SubmissionIndex,
 };
 
 use super::{PendingMapCallback, PendingWorkCallback};
@@ -361,4 +361,67 @@ fn on_submitted_work_done_respects_pending_maps_and_active_retire_guards() {
         .expect("submit drains queued work-done callback");
     assert_eq!(*log2.lock().unwrap(), vec!["work_after_active"]);
     assert!(!sync.has_pending_callbacks());
+}
+
+#[test]
+fn recursive_drain_inside_map1_runs_work_after_map2_without_reentrant_poll_spin() {
+    let (_instance, device, queue) = open_warp_device();
+    let sync = &queue.sync;
+
+    let enc1 = device
+        .create_command_encoder(&CommandEncoderDescriptor::default())
+        .expect("create encoder 1");
+    let s1 = queue
+        .submit([enc1.finish().expect("finish encoder 1")])
+        .expect("submit 1")
+        .index;
+    let enc2 = device
+        .create_command_encoder(&CommandEncoderDescriptor::default())
+        .expect("create encoder 2");
+    let s2 = queue
+        .submit([enc2.finish().expect("finish encoder 2")])
+        .expect("submit 2")
+        .index;
+    assert!(sync.fence.wait(&sync.device, s2, None).expect("wait fence"));
+
+    let log = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let log_m1 = Arc::clone(&log);
+    let log_w = Arc::clone(&log);
+    let q_m1 = queue.clone();
+    let sync_m1 = Arc::clone(sync);
+    sync.push_map_callback(PendingMapCallback {
+        submission: s1,
+        callback: Box::new(move |res| {
+            assert!(res.is_ok());
+            log_m1.lock().unwrap().push("map1");
+            q_m1.on_submitted_work_done(move || log_w.lock().unwrap().push("work"));
+            // Recursive drain while this batch is active must NOT dispatch `work` ahead of `map2`.
+            sync_m1.try_drain_completed_callbacks();
+            assert_eq!(*log_m1.lock().unwrap(), vec!["map1"]);
+        }),
+    });
+
+    let log_m2 = Arc::clone(&log);
+    let dev_m2 = device.clone();
+    sync.push_map_callback(PendingMapCallback {
+        submission: s2,
+        callback: Box::new(move |res| {
+            assert!(res.is_ok());
+            // Reentrant Wait on the active dispatcher thread must exit immediately (not spin)
+            // while `work` remains queued for the post-batch follow-up drain.
+            let status = dev_m2
+                .poll(PollType::Wait {
+                    submission_index: Some(SubmissionIndex::new(s2)),
+                    timeout: Some(std::time::Duration::from_secs(2)),
+                })
+                .expect("reentrant poll must not time out");
+            assert_eq!(status, PollStatus::WaitSucceeded);
+            log_m2.lock().unwrap().push("map2");
+        }),
+    });
+
+    assert!(sync.try_drain_completed_callbacks());
+    assert_eq!(*log.lock().unwrap(), vec!["map1", "map2", "work"]);
+    assert!(!sync.has_pending_callbacks());
+    assert!(!sync.has_pending_or_active_callbacks_le(s2));
 }
