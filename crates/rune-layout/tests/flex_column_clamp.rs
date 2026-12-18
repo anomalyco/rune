@@ -722,3 +722,68 @@ fn auto_main_flex_clamps_non_shrinking_fast_path_child_max_main() {
         }
     }
 }
+
+#[test]
+fn auto_height_column_clamps_content_basis_preferred_height_and_margin_floor() {
+    let measure_tall = |inp: LayoutInput, ctx: Option<usize>, s: &LayoutStyle| {
+        compute_leaf_layout(inp, s, |known, _| {
+            if ctx != Some(1) {
+                return Size::ZERO;
+            }
+            Size::new(known.width.unwrap_or(100.0), known.height.unwrap_or(600.0))
+        })
+    };
+
+    let avails = [
+        Size::MAX_CONTENT,
+        Size::new(
+            AvailableSpace::Definite(300.0),
+            AvailableSpace::Definite(400.0),
+        ),
+    ];
+
+    for pref_h in [50.0, 200.0, 600.0] {
+        for avail in avails {
+            let mut st = LayoutStore::new();
+            st.begin_commit();
+            let mut child_s = LayoutStyle::rune_base(FlexDirection::Row);
+            child_s.set_flex_basis(Dimension::content());
+            child_s.set_flex_shrink(0.0);
+            child_s.set_height(length(pref_h));
+            child_s.set_max_height(length(100.0));
+            let child = add_node(&mut st, 2, 1, child_s, Some(1), &[]);
+            let mut parent_s = LayoutStyle::rune_base(FlexDirection::Column);
+            parent_s.set_width(length(300.0));
+            let parent = add_node(&mut st, 1, 0, parent_s, None, &[child]);
+            st.finish_flatten();
+
+            st.compute_layout(parent, avail, measure_tall);
+            approx(st.box_layout(child).h, 100.0);
+            approx(st.box_layout(parent).h, 100.0);
+        }
+    }
+
+    // Indefinite-basis padding+border floor applies before margins (pb=24 > max=10, margin=16 -> 40).
+    for avail in avails {
+        let mut st = LayoutStore::new();
+        st.begin_commit();
+        let mut child_s = LayoutStyle::rune_base(FlexDirection::Row);
+        child_s.set_flex_basis(Dimension::content());
+        child_s.set_flex_shrink(0.0);
+        child_s.set_height(length(200.0));
+        child_s.set_max_height(length(10.0));
+        child_s.set_pad_top(12.0);
+        child_s.set_pad_bottom(12.0);
+        child_s.set_margin_top(8.0);
+        child_s.set_margin_bottom(8.0);
+        let child = add_node(&mut st, 2, 1, child_s, Some(1), &[]);
+        let mut parent_s = LayoutStyle::rune_base(FlexDirection::Column);
+        parent_s.set_width(length(300.0));
+        let parent = add_node(&mut st, 1, 0, parent_s, None, &[child]);
+        st.finish_flatten();
+
+        st.compute_layout(parent, avail, measure_tall);
+        approx(st.box_layout(child).h, 24.0);
+        approx(st.box_layout(parent).h, 40.0);
+    }
+}

@@ -340,12 +340,15 @@ fn longest_line_basis(sc: &SolverScratch, lb: usize, le: usize, dir: crate::type
                 .iter()
                 .map(|c| {
                     let pb = (c.padding + c.border).main_axis_sum(dir);
-                    let base = if c.flex_basis_is_definite {
-                        c.flex_basis.maybe_max(c.min_size.main_axis(dir))
+                    let mm = c.margin.main_axis_sum(dir);
+                    if c.flex_basis_is_definite {
+                        (c.flex_basis.maybe_max(c.min_size.main_axis(dir)) + mm).max(pb)
                     } else {
-                        c.flex_basis.maybe_clamp(c.min_size.main_axis(dir), c.max_size.main_axis(dir))
-                    };
-                    (base + c.margin.main_axis_sum(dir)).max(pb)
+                        c.flex_basis
+                            .maybe_clamp(c.min_size.main_axis(dir), c.max_size.main_axis(dir))
+                            .max(pb)
+                            + mm
+                    }
                 })
                 .sum();
             total + sum_axis_gaps(gap, slice.len())
@@ -485,12 +488,27 @@ pub(super) fn step_container_main_size(
                 let min_m = style_min.maybe_max(fb_min).or(fb_min).unwrap_or(rmin).max(rmin);
                 let max_m = style_max.maybe_min(fb_max).or(fb_max).unwrap_or(f32::INFINITY);
                 match (min_m, style_pref, max_m) {
-                    (mn, Some(pref), mx) if mx <= mn || mx <= pref => pref.min(mx).max(mn) + mm,
+                    (mn, Some(pref), mx) if mx <= mn || mx <= pref => {
+                        let pref = pref.min(mx).max(mn);
+                        (if fb_def {
+                            pref
+                        } else {
+                            pref.maybe_clamp(style_min, style_max).max(pb)
+                        }) + mm
+                    }
                     (mn, _, mx) if mx <= mn => {
-                        if fb_def { mn } else { mn.maybe_clamp(style_min, style_max).max(pb) } + mm
+                        (if fb_def {
+                            mn
+                        } else {
+                            mn.maybe_clamp(style_min, style_max).max(pb)
+                        }) + mm
                     }
                     _ if is_scroll => {
-                        if fb_def { fb } else { fb.maybe_clamp(style_min, style_max).max(pb) } + mm
+                        (if fb_def {
+                            fb
+                        } else {
+                            fb.maybe_clamp(style_min, style_max).max(pb)
+                        }) + mm
                     }
                     (_, Some(pref), _) => {
                         let inner = pref.max(pb);
