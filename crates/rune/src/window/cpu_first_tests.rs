@@ -948,3 +948,21 @@ fn warn_missing_cpu_boot_emits_diagnostic_and_mark_once() {
     );
     assert!(crate::marks::notes().contains(&("cpu_first.feature_missing", "cpu-boot")));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn desktop_opens_on_cpu_with_pool_info_ignores_kepler_nvk_under_automatic() {
+    use crate::gpu::fallback::Policy;
+    use rune_gpu::{AdapterInfo, Backend, DeviceType, present_policy::NVIDIA_VENDOR_ID};
+
+    let kepler_nvk = AdapterInfo { name: "NVIDIA GeForce GTX 650 (NVK GK107)".into(), vendor: NVIDIA_VENDOR_ID, device: 0x0FC6, driver: "Vulkan".into(), ..AdapterInfo::new(DeviceType::DiscreteGpu, Backend::Vulkan) };
+    let kepler_prop = AdapterInfo { name: "NVIDIA GeForce GTX 650".into(), vendor: NVIDIA_VENDOR_ID, device: 0x0FC6, driver: "NVIDIA".into(), ..AdapterInfo::new(DeviceType::DiscreteGpu, Backend::Vulkan) };
+    let intel = AdapterInfo { name: "Intel Iris Xe".into(), vendor: 0x8086, device: 0x9A49, ..AdapterInfo::new(DeviceType::IntegratedGpu, Backend::Vulkan) };
+
+    assert!(CpuFirst::Auto.opens_on_cpu_with_pool_info(Policy::Automatic, false, false, Some(&kepler_nvk)));
+    assert!(CpuFirst::Gpu.opens_on_cpu_with_pool_info(Policy::Automatic, false, false, Some(&kepler_nvk)));
+    assert!(!CpuFirst::Auto.opens_on_cpu_with_pool_info(Policy::Pinned, false, false, Some(&kepler_nvk)));
+    assert!(!CpuFirst::Off.opens_on_cpu_with_pool_info(Policy::Automatic, false, false, Some(&kepler_nvk)));
+    assert!(!CpuFirst::Auto.opens_on_cpu_with_pool_info(Policy::Automatic, false, false, Some(&kepler_prop)));
+    assert!(!CpuFirst::Auto.opens_on_cpu_with_pool_info(Policy::Automatic, false, false, Some(&intel)));
+}

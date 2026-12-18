@@ -182,11 +182,13 @@ impl Gpu {
             _ => pick.adapter,
         };
         let first_info = adapter.get_info();
-        if effective_hardware_only && crate::gpu::pick::is_software_info(&first_info) {
-            return Err(DisplayDeviceError::NoHardwareAdapter(format!(
-                "only software GPU adapter available ({})",
-                first_info.name
-            )));
+        if effective_hardware_only && crate::gpu::pick::is_auto_deferred_info(&first_info) {
+            let msg = if crate::gpu::pick::is_software_info(&first_info) {
+                format!("only software GPU adapter available ({})", first_info.name)
+            } else {
+                format!("deferred NVIDIA Kepler NVK adapter ({})", first_info.name)
+            };
+            return Err(DisplayDeviceError::NoHardwareAdapter(msg));
         }
         crate::marks::mark("gpu.adapter");
         if !crate::marks::noted("adapter") {
@@ -210,12 +212,8 @@ impl Gpu {
             let list = rune_core::task::block_on(inst.enumerate_adapters(Self::default_backends()));
             let cands: Vec<_> = list.iter().enumerate().map(|(i, o)| Self::candidate_info(i, o, surface)).collect();
             let mut ordered = fallback::order_fallbacks(tried, &cands, &crate::gpu::pick::display_devices(), compositor.as_deref(), translucent);
-            if effective_hardware_only {
-                let before = ordered.len();
-                ordered.retain(|&idx| !crate::gpu::pick::is_software_info(&list[idx].get_info()));
-                if ordered.len() < before {
-                    *saw_sw = true;
-                }
+            if Self::filter_hardware_only_fallbacks(&mut ordered, hardware_only, policy, &list, |a| a.get_info()) {
+                *saw_sw = true;
             }
             (list, cands, ordered)
         };
@@ -278,6 +276,25 @@ impl Gpu {
             }
             event = next_event.expect("fallback state machine must emit an effect");
         }
+    }
+
+    /// Drops software and NVIDIA Kepler `NVK` fallback candidates during hardware-only automatic
+    /// selection (`hardware_only && policy == Policy::Automatic`), returning `true` if any were
+    /// removed so callers can report `NoHardwareAdapter` instead of `Failed`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)] pub fn filter_hardware_only_fallbacks<T>(
+        ordered: &mut Vec<usize>,
+        hardware_only: bool,
+        policy: crate::gpu::fallback::Policy,
+        list: &[T],
+        mut info_of: impl FnMut(&T) -> crate::gpu::AdapterInfo,
+    ) -> bool {
+        if !(hardware_only && policy == crate::gpu::fallback::Policy::Automatic) {
+            return false;
+        }
+        let before = ordered.len();
+        ordered.retain(|&idx| !crate::gpu::pick::is_auto_deferred_info(&info_of(&list[idx])));
+        ordered.len() < before
     }
 
     #[cfg(not(target_arch = "wasm32"))]

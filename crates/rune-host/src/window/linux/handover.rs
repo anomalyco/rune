@@ -201,11 +201,28 @@ impl Pick {
     }
 }
 
-/// Whether an idle hand-over leaves a software GPU (`wgpu::DeviceType::Cpu`) alone: under
-/// `CpuFirst::Auto` or `CpuFirst::Gpu` with the adapter Rune's own choice (`Policy::Automatic`).
-/// A named adapter (`Policy::Pinned`) is what was asked for, and `Only` starts no idle hand-over.
+/// Whether an idle hand-over leaves a software GPU (`wgpu::DeviceType::Cpu`) or deferred adapter
+/// alone: under `CpuFirst::Auto` or `CpuFirst::Gpu` with the adapter Rune's own choice
+/// (`Policy::Automatic`). A named adapter (`Policy::Pinned`) is what was asked for, and `Only`
+/// starts no idle hand-over.
 #[doc(hidden)] pub fn defers_software(mode: CpuFirst, policy: Policy) -> bool {
     matches!(mode, CpuFirst::Auto | CpuFirst::Gpu) && policy == Policy::Automatic
+}
+
+/// Whether `info` stays on the CPU renderer during an automatic Linux idle hand-over: software
+/// rasterizers (`lavapipe`/`llvmpipe`) and NVIDIA Kepler GPUs running on Mesa `NVK`.
+#[doc(hidden)] pub fn should_defer_adapter(info: &rune_gpu::AdapterInfo) -> bool {
+    crate::gpu::pick::is_auto_deferred_info(info)
+}
+
+/// Whether an automatic Linux idle hand-over with `(mode, policy)` defers `info` onto the CPU
+/// renderer instead of switching to it.
+#[doc(hidden)] pub fn should_defer_handover(
+    mode: CpuFirst,
+    policy: Policy,
+    info: &rune_gpu::AdapterInfo,
+) -> bool {
+    defers_software(mode, policy) && should_defer_adapter(info)
 }
 
 /// Past this, a GPU thread still making the GPU is logged as slow (it can't be stopped),
@@ -432,7 +449,7 @@ impl Host {
         let frame = move |gpu: &Gpu, renderer: &mut Renderer| {
             if gpu.is_lost() || gpu.sample_removal() { return; }
             let info = gpu.adapter.get_info();
-            let software = crate::gpu::pick::is_software_info(&info);
+            let software = should_defer_adapter(&info);
             let run_warm = found
                 .step(PickEvent::AdapterFound { software })
                 .into_iter()
@@ -494,7 +511,7 @@ impl Host {
                         w.request_redraw();
                     }
                     crate::marks::mark("gpu.window.software_deferred");
-                    if std::env::var_os("RUNE_GPU_LOG").is_some_and(|v| v != "0") { eprintln!("rune: the GPU is a software one: the window stays on the CPU renderer until a frame needs the GPU"); }
+                    if std::env::var_os("RUNE_GPU_LOG").is_some_and(|v| v != "0") { eprintln!("rune: the GPU is software or deferred: the window stays on the CPU renderer until a frame needs the GPU"); }
                     if !w.first_frame.ready() {
                         w.request_redraw();
                     }

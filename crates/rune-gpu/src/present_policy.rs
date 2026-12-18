@@ -21,6 +21,41 @@
 /// PCI vendor ID for Intel GPUs.
 pub const INTEL_VENDOR_ID: u32 = 0x8086;
 
+/// PCI vendor ID for NVIDIA GPUs.
+pub const NVIDIA_VENDOR_ID: u32 = 0x10DE;
+
+/// Whether `device_id` (paired with [`NVIDIA_VENDOR_ID`]) is an NVIDIA Kepler GPU (`GK104`,
+/// `GK106`, `GK107`, `GK110`/`GK110B`, `GK208`/`GK208B`, or `GK210`).
+///
+/// Excludes Fermi (`0x0F00..=0x0FBF`, `0x1040..=0x10FF`, `0x1140..=0x117F`, `0x1200..=0x127F`),
+/// Maxwell (`0x1340..`, e.g. `GM108`/`GM107`/`GM20x`), Pascal, Turing, Ampere, Ada, and Blackwell.
+pub const fn is_nvidia_kepler_device_id(device_id: u32) -> bool {
+    matches!(
+        device_id,
+        0x0FC0..=0x0FFF // GK107 / GK107M / GK107GLM (e.g. GTX 650 0x0FC6, GT 640/740, Quadro K600/K2000)
+            | 0x1000..=0x103F // GK110 / GK110B / GK210 (e.g. GTX 780/Titan, Quadro K6000, Tesla K20/K40/K80)
+            | 0x1180..=0x11BF // GK104 / GK104M / GK104GL (e.g. GTX 670/680/760/770, Quadro K4200/K5000)
+            | 0x11C0..=0x11FF // GK106 / GK106M / GK106GL (e.g. GTX 650 Ti/660, Quadro K4000)
+            | 0x1280..=0x12BF // GK208 / GK208B / GK208M (e.g. GT 630/710/720/730, 920M)
+    )
+}
+
+/// Whether `info` describes an NVIDIA Kepler GPU running on Mesa's `NVK` Vulkan driver.
+///
+/// Rune's native Vulkan backend currently populates `info.driver` as `"Vulkan"` and keeps
+/// `VkPhysicalDeviceProperties::deviceName` in `info.name` (where Mesa `NVK` appends
+/// `"(NVK ...)"`), while `VK_KHR_driver_properties` callers also report `driver = "NVK"` or an
+/// `NVK` token in `driver_info`. Matching `NVK` as an ASCII word keeps the proprietary NVIDIA
+/// Vulkan driver, non-Vulkan backends, and Maxwell+ `NVK` GPUs unaffected.
+pub fn is_nvidia_kepler_nvk(info: &crate::AdapterInfo) -> bool {
+    info.backend == crate::Backend::Vulkan
+        && info.vendor == NVIDIA_VENDOR_ID
+        && is_nvidia_kepler_device_id(info.device)
+        && (info.driver.eq_ignore_ascii_case("nvk")
+            || has_ascii_word_ignore_case(&info.name, "nvk")
+            || has_ascii_word_ignore_case(&info.driver_info, "nvk"))
+}
+
 /// PCI vendor ID for Microsoft's WARP software rasterizer (`Microsoft Basic Render Driver`).
 const WARP_VENDOR_ID: u32 = 0x1414;
 

@@ -896,3 +896,65 @@ fn app_adapter_selector_priority_policy_and_automatic_fallback() {
     ).unwrap();
     assert_eq!((picked.name.as_str(), reason), ("llvmpipe", Reason::AppAdapter));
 }
+
+#[test]
+fn hybrid_kepler_nvk_prefers_healthy_igpu_and_honors_pin_and_forced_gpu() {
+    use super::{PickError, Reason, is_auto_deferred_info, pick_with_requirement};
+    use crate::Backend::Vulkan;
+    use crate::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu};
+    use crate::PowerPreference::{HighPerformance, None as NoPref};
+    use crate::fallback::pick_best_adapter;
+
+    let kepler = crate::AdapterInfo {
+        vendor: 0x10DE, device: 0x0FC6, device_pci_bus_id: "0000:01:00.0".into(), driver: "Vulkan".into(),
+        ..info("NVIDIA GeForce GTX 650 (NVK GK107)", Vulkan, DiscreteGpu)
+    };
+    let intel = crate::AdapterInfo {
+        vendor: 0x8086, device: 0x9A49, device_pci_bus_id: "0000:00:02.0".into(), driver: "Vulkan".into(),
+        ..info("Intel Iris Xe", Vulkan, IntegratedGpu)
+    };
+    let sw = info("llvmpipe", Vulkan, Cpu);
+    let defer_label = |a: &crate::AdapterInfo| is_auto_deferred_info(a).then(|| a.name.clone());
+
+    // Ranking puts healthy Intel ahead of Kepler NVK even when Kepler is first or HighPerformance;
+    // when paired only with software, Kepler NVK still ranks ahead of llvmpipe.
+    let hybrid = [(kepler.clone(), true), (intel.clone(), true)];
+    assert_eq!(pick_best_adapter(HighPerformance, &hybrid), Some(1));
+    assert_eq!(pick_best_adapter(NoPref, &hybrid), Some(1));
+    assert_eq!(pick_best_adapter(NoPref, &[(sw.clone(), true), (kepler.clone(), true)]), Some(1));
+
+    let mk_hybrid = || (vec![kepler.clone(), intel.clone()], vec![(kepler.clone(), true), (intel.clone(), true)]);
+    // Compositor on Kepler, HighPerformance, or primary display on Kepler all select Intel under hardware_only.
+    let (picked, reason, _) = pick_with_requirement(
+        None, None, None, Some("0000:01:00.0"), Vec::new, true, true, true, mk_hybrid, |_| Ok(kepler.clone()), defer_label,
+    ).unwrap();
+    assert_eq!((picked.name.as_str(), reason), ("Intel Iris Xe", Reason::LowPower));
+    let (picked, reason, _) = pick_with_requirement(
+        None, Some(HighPerformance), None, None, Vec::new, false, true, true, mk_hybrid, |_| Ok(kepler.clone()), defer_label,
+    ).unwrap();
+    assert_eq!((picked.name.as_str(), reason), ("Intel Iris Xe", Reason::EnvPower));
+    let (picked, reason, _) = pick_with_requirement(
+        None, None, None, None, || vec![(0x10DE, 0x0FC6), (0x8086, 0x9A49)], true, true, true, mk_hybrid, |_| Err("display".into()), defer_label,
+    ).unwrap();
+    assert_eq!((picked.name.as_str(), reason), ("Intel Iris Xe", Reason::Display));
+
+    // Only Kepler NVK + software -> NoHardwareAdapter under hardware_only; allowed when !hardware_only or pinned.
+    let mk_kepler_only = || (vec![kepler.clone(), sw.clone()], vec![(kepler.clone(), true), (sw.clone(), true)]);
+    let err = pick_with_requirement(None, None, None, None, Vec::new, false, true, true, mk_kepler_only, |_| Ok(kepler.clone()), defer_label).unwrap_err();
+    assert!(matches!(err, PickError::NoHardwareAdapter(_)), "got {err:?}");
+    let (picked, reason, _) = pick_with_requirement(None, None, None, None, Vec::new, false, true, false, mk_kepler_only, |_| Ok(kepler.clone()), defer_label).unwrap();
+    assert_eq!((picked.name.as_str(), reason), (kepler.name.as_str(), Reason::LowPower));
+    let (picked, reason, _) = pick_with_requirement(Some("GTX 650"), None, None, None, Vec::new, false, true, true, mk_hybrid, |_| Err("pinned".into()), defer_label).unwrap();
+    assert_eq!((picked.name.as_str(), reason), (kepler.name.as_str(), Reason::EnvName));
+
+    // WGPU_POWER_PREF=none with a DeviceType::Other software adapter (e.g. misclassified lavapipe)
+    // listed first still selects healthy Intel hardware under hardware_only.
+    let other_sw = crate::AdapterInfo { driver: "lavapipe".into(), ..info("Mesa CPU", Vulkan, crate::DeviceType::Other) };
+    let mk_sw_intel = || (vec![other_sw.clone(), intel.clone()], vec![(other_sw.clone(), true), (intel.clone(), true)]);
+    assert_eq!(pick_best_adapter(NoPref, &[(other_sw.clone(), true), (intel.clone(), true)]), Some(1));
+    assert_eq!(pick_best_adapter(NoPref, &[(other_sw.clone(), true), (kepler.clone(), true)]), Some(1));
+    let (picked, reason, _) = pick_with_requirement(
+        None, Some(NoPref), None, None, Vec::new, false, true, true, mk_sw_intel, |_| Ok(other_sw.clone()), defer_label,
+    ).unwrap();
+    assert_eq!((picked.name.as_str(), reason), ("Intel Iris Xe", Reason::EnvPower));
+}

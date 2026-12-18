@@ -158,7 +158,7 @@ pub const fn backend_rank(backend: crate::Backend) -> u8 {
 
 /// Priority tuple for picking among usable adapters when multiple backends (such as Vulkan and
 /// OpenGL/GLES on Linux) coexist on one `wgpu::Instance`:
-/// 1. Hardware adapters strictly ahead of software/CPU rasterizers.
+/// 1. Healthy hardware adapters strictly ahead of auto-deferred NVIDIA Kepler `NVK` and software/CPU rasterizers.
 /// 2. Primary GPU backends (e.g. Vulkan) strictly ahead of OpenGL/GLES (`Gl`), and `Noop` last:
 ///    hardware Vulkan > hardware GL/GLES > software Vulkan (`lavapipe`) > software GL (`llvmpipe`).
 /// 3. Device type order matching `power`, then enumeration order.
@@ -167,7 +167,7 @@ pub fn adapter_rank_key(
     power: crate::PowerPreference,
     index: usize,
 ) -> (bool, u8, u8, usize) {
-    let is_software = is_software_adapter(info);
+    let is_software = adapter_tier(info) != 0;
     let backend = backend_rank(info.backend);
     let device = match power {
         crate::PowerPreference::LowPower => power_rank(info.device_type),
@@ -183,17 +183,45 @@ pub fn adapter_rank_key(
     (is_software, backend, device, index)
 }
 
-/// Picks the highest-ranked usable adapter in `adapters` according to [`adapter_rank_key`].
-pub fn pick_best_adapter(
+/// Coarse adapter tier: healthy hardware (`0`) < auto-deferred Kepler `NVK` (`1`) < software (`2`).
+fn adapter_tier(info: &crate::AdapterInfo) -> u8 {
+    #[cfg(not(target_arch = "wasm32"))]
+    let is_sw = crate::pick::is_software_info(info);
+    #[cfg(target_arch = "wasm32")]
+    let is_sw = is_software_adapter(info);
+    if is_sw {
+        2
+    } else if crate::present_policy::is_nvidia_kepler_nvk(info) {
+        1
+    } else {
+        0
+    }
+}
+
+/// Like [`pick_best_adapter`], dropping adapters where `allow(info)` is `false` before ranking.
+pub(crate) fn pick_best_adapter_filtered(
     power: crate::PowerPreference,
     adapters: &[(crate::AdapterInfo, bool)],
+    mut allow: impl FnMut(&crate::AdapterInfo) -> bool,
 ) -> Option<usize> {
     adapters
         .iter()
         .enumerate()
-        .filter(|(_, (_, usable))| *usable)
-        .min_by_key(|(index, (info, _))| adapter_rank_key(info, power, *index))
+        .filter(|(_, (info, usable))| *usable && allow(info))
+        .min_by_key(|(index, (info, _))| {
+            let (_, backend, device, idx) = adapter_rank_key(info, power, *index);
+            (adapter_tier(info), backend, device, idx)
+        })
         .map(|(index, _)| index)
+}
+
+/// Picks the highest-ranked usable adapter in `adapters`, keeping healthy hardware ahead of
+/// auto-deferred NVIDIA Kepler `NVK` and software adapters even under `PowerPreference::None`.
+pub fn pick_best_adapter(
+    power: crate::PowerPreference,
+    adapters: &[(crate::AdapterInfo, bool)],
+) -> Option<usize> {
+    pick_best_adapter_filtered(power, adapters, |_| true)
 }
 
 /// Result of a Vulkan-first adapter probe with lazy Linux GL/GLES fallback ([`pick_with_lazy_gl`]).

@@ -1,11 +1,12 @@
 use super::{
     ARM_VENDOR_ID, DX12_CPU_GLYPH_FILL_ENV, IMAGINATION_VENDOR_ID, INTEL_VENDOR_ID,
     MIN_INTEL_DX12_PARTIAL_PRESENT_MAJOR, MIN_WINDOWS_DX12_PARTIAL_PRESENT_BUILD,
-    OUTLINE_GLIDE_ENV, QUALCOMM_VENDOR_ID, dx12_disables_compact_glyphs,
+    NVIDIA_VENDOR_ID, OUTLINE_GLIDE_ENV, QUALCOMM_VENDOR_ID, dx12_disables_compact_glyphs,
     dx12_disables_sub4byte_t2t_copy, dx12_driver_version, dx12_handover_swapchain_kind,
     dx12_uses_cpu_glyph_atlas_fills_with, forces_whole_frames, is_dx12_warp,
     is_intel_haswell_device_id, is_legacy_intel_dx12, is_legacy_intel_dx12_driver,
-    is_low_fill_rate_intel_igpu, is_mobile_gpu, outline_gliding_for_adapter_with,
+    is_low_fill_rate_intel_igpu, is_mobile_gpu, is_nvidia_kepler_device_id, is_nvidia_kepler_nvk,
+    outline_gliding_for_adapter_with,
     parse_dx12_driver_version, parse_outline_glide_override, warp_handover_prefers_hwnd,
     whole_frames_reason, whole_frames_reason_for_build,
 };
@@ -595,4 +596,82 @@ fn whole_frames_reason_for_build_guards_win10_pre_2004_dx12() {
         whole_frames_reason_for_build(&legacy_intel, Some(18_363)),
         Some("legacy intel dx12")
     );
+}
+
+#[test]
+fn nvidia_kepler_nvk_matches_only_kepler_on_mesa_nvk_vulkan() {
+    use crate::{Backend, DeviceType};
+
+    // Kepler boundary IDs and representative cards across all five PCI ranges.
+    let kepler_ids = [
+        (0x0FC0, "NVIDIA GeForce GT 640 (NVK GK107)"),
+        (0x0FC6, "NVIDIA GeForce GTX 650 (NVK GK107)"),
+        (0x0FFF, "NVIDIA Quadro 410 (NVK GK107)"),
+        (0x1000, "NVIDIA GK110 (NVK GK110)"),
+        (0x1004, "NVIDIA GeForce GTX 780 (NVK GK110)"),
+        (0x102D, "NVIDIA Tesla K80 (NVK GK210)"),
+        (0x103F, "NVIDIA GK110GL (NVK GK110)"),
+        (0x1180, "NVIDIA GeForce GTX 680 (NVK GK104)"),
+        (0x11BF, "NVIDIA GRID K2 (NVK GK104)"),
+        (0x11C0, "NVIDIA GeForce GTX 660 (NVK GK106)"),
+        (0x11FF, "NVIDIA GK106GL (NVK GK106)"),
+        (0x1280, "NVIDIA GeForce GT 635 (NVK GK208)"),
+        (0x128B, "NVIDIA GeForce GT 710 (NVK GK208B)"),
+        (0x12BF, "NVIDIA GK208 (NVK GK208)"),
+    ];
+    for (device, name) in kepler_ids {
+        assert!(is_nvidia_kepler_device_id(device), "expected Kepler for {device:#06x}");
+        let native_vk = adapter(Backend::Vulkan, DeviceType::DiscreteGpu, NVIDIA_VENDOR_ID, device, name, "Vulkan");
+        assert!(is_nvidia_kepler_nvk(&native_vk), "expected Kepler NVK for {name} ({device:#06x})");
+    }
+
+    // Driver-property and driver_info variants (case-insensitive) plus whole-word guard.
+    let by_driver = adapter(Backend::Vulkan, DeviceType::DiscreteGpu, NVIDIA_VENDOR_ID, 0x0FC6, "NVIDIA GeForce GTX 650", "NVK");
+    assert!(is_nvidia_kepler_nvk(&by_driver));
+    let by_driver_lower = adapter(Backend::Vulkan, DeviceType::DiscreteGpu, NVIDIA_VENDOR_ID, 0x0FC6, "NVIDIA GeForce GTX 650", "nvk");
+    assert!(is_nvidia_kepler_nvk(&by_driver_lower));
+    let mut by_driver_info = adapter(Backend::Vulkan, DeviceType::DiscreteGpu, NVIDIA_VENDOR_ID, 0x0FC6, "NVIDIA GeForce GTX 650", "Vulkan");
+    by_driver_info.driver_info = "Mesa 26.0.1 (NVK)".into();
+    assert!(is_nvidia_kepler_nvk(&by_driver_info));
+    let substring_only = adapter(Backend::Vulkan, DeviceType::DiscreteGpu, NVIDIA_VENDOR_ID, 0x0FC6, "NVIDIA GeForce GTX 650 (NVK2)", "envk");
+    assert!(!is_nvidia_kepler_nvk(&substring_only));
+
+    // Proprietary NVIDIA driver (native or driver-properties) is never deferred.
+    let mut prop_470 = adapter(Backend::Vulkan, DeviceType::DiscreteGpu, NVIDIA_VENDOR_ID, 0x0FC6, "NVIDIA GeForce GTX 650", "NVIDIA");
+    prop_470.driver_info = "470.256.02".into();
+    assert!(!is_nvidia_kepler_nvk(&prop_470));
+    let prop_native = adapter(Backend::Vulkan, DeviceType::DiscreteGpu, NVIDIA_VENDOR_ID, 0x0FC6, "NVIDIA GeForce GTX 650", "Vulkan");
+    assert!(!is_nvidia_kepler_nvk(&prop_native));
+
+    // Non-Vulkan backends and non-NVIDIA vendors never match.
+    for backend in [Backend::Dx12, Backend::Gl, Backend::Metal, Backend::BrowserWebGpu, Backend::Noop] {
+        let other_backend = adapter(backend, DeviceType::DiscreteGpu, NVIDIA_VENDOR_ID, 0x0FC6, "NVIDIA GeForce GTX 650 (NVK GK107)", "NVK");
+        assert!(!is_nvidia_kepler_nvk(&other_backend), "must not match backend {backend:?}");
+    }
+    for vendor in [INTEL_VENDOR_ID, 0x1002, 0x10005] {
+        let other_vendor = adapter(Backend::Vulkan, DeviceType::DiscreteGpu, vendor, 0x0FC6, "GPU (NVK)", "NVK");
+        assert!(!is_nvidia_kepler_nvk(&other_vendor), "must not match vendor {vendor:#06x}");
+    }
+
+    // Fermi neighbors and Maxwell+ generations must never match.
+    for (device, name) in [
+        (0x0FBF, "NVIDIA GF119 (NVK)"),
+        (0x1040, "NVIDIA GeForce GT 520 (NVK)"),
+        (0x117F, "NVIDIA GF117 (NVK)"),
+        (0x1200, "NVIDIA GeForce GTX 560 Ti (NVK)"),
+        (0x127F, "NVIDIA GF116 (NVK)"),
+        (0x12C0, "NVIDIA Unassigned (NVK)"),
+        (0x1340, "NVIDIA GeForce 830M (NVK GM108)"),
+        (0x1380, "NVIDIA GeForce GTX 750 Ti (NVK GM107)"),
+        (0x13C0, "NVIDIA GeForce GTX 980 (NVK GM204)"),
+        (0x1B06, "NVIDIA GeForce GTX 1080 Ti (NVK GP102)"),
+        (0x1E04, "NVIDIA GeForce RTX 2080 Ti (NVK TU102)"),
+        (0x2206, "NVIDIA GeForce RTX 3080 (NVK GA102)"),
+        (0x2684, "NVIDIA GeForce RTX 4090 (NVK AD102)"),
+        (0x2C05, "NVIDIA GeForce RTX 5070 Ti (NVK GB203)"),
+    ] {
+        assert!(!is_nvidia_kepler_device_id(device), "must not treat {device:#06x} ({name}) as Kepler");
+        let newer = adapter(Backend::Vulkan, DeviceType::DiscreteGpu, NVIDIA_VENDOR_ID, device, name, "NVK");
+        assert!(!is_nvidia_kepler_nvk(&newer), "must not defer {name} ({device:#06x})");
+    }
 }

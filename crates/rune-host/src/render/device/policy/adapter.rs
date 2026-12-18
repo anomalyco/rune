@@ -112,7 +112,7 @@ impl Gpu {
                 allow_gl,
                 true,
                 |p| p.policy() == crate::gpu::fallback::Policy::Pinned,
-                |p| crate::gpu::pick::is_software_info(&p.adapter.get_info()),
+                |p| crate::gpu::pick::is_auto_deferred_info(&p.adapter.get_info()),
                 || {
                     let gl = Self::wgpu_instance_on(rune_gpu::Backends::GL, false);
                     // Pass `Some(None)` so the GL fallback never re-enters a user selector while
@@ -142,15 +142,19 @@ impl Gpu {
             };
             if hardware_only && pick.policy() == crate::gpu::fallback::Policy::Automatic {
                 let info = pick.adapter.get_info();
-                if crate::gpu::pick::is_software_info(&info) {
+                let is_software = crate::gpu::pick::is_software_info(&info);
+                if is_software || rune_gpu::present_policy::is_nvidia_kepler_nvk(&info) {
                     let label = if info.name.is_empty() {
                         format!("{:?}", info.device_type)
                     } else {
                         info.name
                     };
-                    return Err(crate::gpu::pick::PickError::NoHardwareAdapter(format!(
-                        "only software GPU adapter available ({label})"
-                    )));
+                    let reason = if is_software {
+                        format!("only software GPU adapter available ({label})")
+                    } else {
+                        format!("deferred NVIDIA Kepler NVK adapter ({label})")
+                    };
+                    return Err(crate::gpu::pick::PickError::NoHardwareAdapter(reason));
                 }
             }
             if let Some(gl) = chosen_gl {
