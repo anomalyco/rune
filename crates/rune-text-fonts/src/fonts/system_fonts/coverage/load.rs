@@ -123,7 +123,7 @@ impl FontState {
                 Some((si, s.range(), FamilyCoverage::from_ids(ids, attributes)))
             })
             .collect();
-        let mut span_cjk_covs: Vec<(usize, FamilyCoverage)> = Vec::new();
+        let mut span_explicit_covs: Vec<(usize, FamilyCoverage)> = Vec::new();
         let mut script_covs: rune_core::HashMap<[u8; 4], FamilyCoverage> = rune_core::HashMap::default();
 
         let (mut math, mut emoji, mut scripts) = (false, false, Vec::new());
@@ -145,18 +145,27 @@ impl FontState {
             let route = routes.get(route_cursor).filter(|(r, _)| r.start <= idx).map(|(_, r)| *r);
             let in_mono = !mono_spans.is_empty() && mono_spans.get(idx).is_some();
             let cjk_ch = is_cjk(ch);
+            let script_idx = if cjk_ch {
+                None
+            } else {
+                fallback::SCRIPT_FONTS
+                    .iter()
+                    .position(|fonts| fonts.covers(ch))
+            };
             let mut has_span_family = false;
             if !matches!(route, Some(fallback::Route::Emoji | fallback::Route::Keyboard)) {
                 if let Some((si, _, cov)) = span_covs.iter_mut().find(|(_, r, _)| r.start <= idx && idx < r.end) {
                     has_span_family = true;
-                    let covered = if cjk_ch {
+                    // Exclude symbol/math tails so e.g. `Apple Symbols` (CJK punctuation) or
+                    // `DejaVu Sans` (Hebrew/Arabic) does not suppress loading a script fallback.
+                    let covered = if cjk_ch || script_idx.is_some() {
                         let si = *si;
-                        if let Some(pos) = span_cjk_covs.iter().position(|(k, _)| *k == si) {
-                            span_cjk_covs[pos].1.covers(&self.fonts, ch)
+                        if let Some(pos) = span_explicit_covs.iter().position(|(k, _)| *k == si) {
+                            span_explicit_covs[pos].1.covers(&self.fonts, ch)
                         } else if let Some(sf) = span_styles[si].span_family() {
                             let mut c = FamilyCoverage::from_ids(self.span_explicit_family_ids(slot, sf), attributes);
                             let hit = c.covers(&self.fonts, ch);
-                            span_cjk_covs.push((si, c));
+                            span_explicit_covs.push((si, c));
                             hit
                         } else {
                             false
@@ -183,7 +192,7 @@ impl FontState {
                     }
                 }
             }
-            if let Some(i) = fallback::SCRIPT_FONTS.iter().position(|fonts| fonts.covers(ch)) {
+            if let Some(i) = script_idx {
                 if self.scripts & (1 << i) == 0
                     && !self.fallbacks.async_load.is_script_pending(i)
                     && !scripts.iter().any(|&(idx, _)| idx == i)

@@ -89,16 +89,33 @@ fn has_usable_coverage(best: &Option<(SelectedFace, Coverage)>) -> bool {
     best.as_ref().is_some_and(|(_, cov)| cov.covered > 0 || cov.total == 0)
 }
 
-/// Whether a non-emoji cluster inside a CJK-script segment carries a CJK character (including
-/// fullwidth/CJK punctuation) and should try CJK script fallbacks ahead of appended symbol/math
-/// tails while leaving non-CJK symbols (such as `→` or `⌘`) on the symbol stack.
+/// Whether a non-emoji cluster inside a CJK or `SCRIPT_FONTS` segment carries a character of that
+/// script (including CJK fullwidth punctuation) and should try registered script fallbacks ahead
+/// of appended symbol/math tails while leaving neutral symbols (such as `→` or `⌘`) and Latin runs
+/// on the symbol stack.
 #[inline]
-fn cluster_prefers_cjk_fallback(script: Script, is_emoji: bool, cluster: &GraphemeCluster) -> bool {
-    if is_emoji || !matches!(&script.to_bytes(), b"Hani" | b"Hira" | b"Kana" | b"Hang" | b"Bopo") {
+fn cluster_prefers_script_fallback(
+    script: Script,
+    is_emoji: bool,
+    cluster: &GraphemeCluster,
+) -> bool {
+    if is_emoji {
         return false;
     }
+    let bytes = script.to_bytes();
+    if matches!(&bytes, b"Hani" | b"Hira" | b"Kana" | b"Hang" | b"Bopo") {
+        return cluster.chars.iter().any(|&(ch, _, contrib)| {
+            contrib && (crate::fonts::system_fonts::is_cjk(ch) || rune_unicode::script(ch).is_cjk())
+        });
+    }
+    let Some(sf) = crate::fonts::fallback::SCRIPT_FONTS
+        .iter()
+        .find(|sf| *sf.script == bytes)
+    else {
+        return false;
+    };
     cluster.chars.iter().any(|&(ch, _, contrib)| {
-        contrib && (crate::fonts::system_fonts::is_cjk(ch) || rune_unicode::script(ch).is_cjk())
+        contrib && (sf.covers(ch) || rune_unicode::script(ch).iso15924_tag() == bytes)
     })
 }
 
@@ -166,9 +183,14 @@ pub(super) fn select_face_for_cluster_cached(
         cache.collection_epoch = Some(epoch);
     }
     let is_emoji = cluster.is_emoji();
-    let prefer_cjk = explicit_len < families.len() && cluster_prefers_cjk_fallback(script, is_emoji, cluster);
-    let split = if prefer_cjk { explicit_len } else { families.len() };
-    let query = (style_idx, is_emoji, prefer_cjk, script);
+    let prefer_script =
+        explicit_len < families.len() && cluster_prefers_script_fallback(script, is_emoji, cluster);
+    let split = if prefer_script {
+        explicit_len
+    } else {
+        families.len()
+    };
+    let query = (style_idx, is_emoji, prefer_script, script);
     if cache.last_query != Some(query) {
         collection.populate_cluster_buckets(
             families,

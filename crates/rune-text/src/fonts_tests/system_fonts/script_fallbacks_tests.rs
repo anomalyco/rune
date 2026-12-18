@@ -98,3 +98,238 @@ fn explicit_hani_script_fallback_covers_hanzi_and_fullwidth_punctuation_over_sym
         assert_ne!(*gid, 0);
     }
 }
+
+#[test]
+fn script_fallbacks_beat_symbol_tail_regardless_of_load_order() {
+    use std::rc::Rc;
+
+    use super::tests::{glyph_signature, register_test_font};
+    use crate::{
+        Alignment, BrokenParagraph, Flow, FontConfig, PositionedItem, TextDir, TextInput,
+        TextLayout, TextStyle,
+    };
+
+    const INTER: &[u8] = include_bytes!("../../../../rune/assets/Inter-Regular.ttf");
+    const PLEX: &[u8] = include_bytes!("../../../../rune/assets/IBMPlexMono-Regular.ttf");
+    let style = TextStyle::new(14.0, 400.0);
+
+    let new_ts = || {
+        let mut ts = TextSystem::with_config(
+            FontConfig::new()
+                .fonts(&[INTER, PLEX])
+                .families("Inter", "IBM Plex Mono")
+                .system_fonts(false),
+        );
+        ts.font_state.symbol_families.clear();
+        ts
+    };
+    let register_script = |ts: &mut TextSystem, tag: &[u8; 4], name: &str, cps: &[char]| {
+        let id = register_test_font(ts, make_test_font(name, cps, false));
+        ts.font_state.append_script_fallbacks(tag, &[id]);
+    };
+    let load_symbols = |ts: &mut TextSystem| {
+        register_test_font(
+            ts,
+            make_test_font(
+                "Mock Symbol Sans",
+                &['A', 'א', 'ב', 'ش', 'क', 'ক', 'ச', 'ก', '✦'],
+                false,
+            ),
+        );
+        ts.font_state
+            .push_symbol_family_for_test("Mock Symbol Sans", false);
+        register_test_font(ts, make_test_font("Mock Emoji", &['😀'], true));
+        ts.font_state
+            .push_symbol_family_for_test("Mock Emoji", true);
+    };
+    let layout_glyphs = |layout: &BrokenParagraph| -> Vec<(String, u32)> {
+        let mut out = Vec::new();
+        for line in layout.lines() {
+            for item in line.items() {
+                let PositionedItem::GlyphRun(run) = item else {
+                    continue;
+                };
+                let font = run.run().font();
+                let family = rune_font::FontRef::from_index(font.blob.as_ref(), font.index)
+                    .ok()
+                    .and_then(|f| f.name().ok())
+                    .and_then(|n| {
+                        n.localized_strings(rune_font::name_id::FAMILY)
+                            .english_or_first()
+                            .map(|s| s.to_string())
+                    })
+                    .unwrap_or_default();
+                out.extend(run.glyphs().map(|g| (family.clone(), g.id)));
+            }
+        }
+        out
+    };
+    let lay_editor = |ts: &mut TextSystem, content: &str, prev: Option<TextLayout>| {
+        let input = TextInput {
+            by_paragraph: true,
+            dir: TextDir::Plaintext(Some(Flow::Ltr)),
+            ..TextInput::plain(content, &[], style)
+        };
+        let TextLayout::Paragraphs(pl) =
+            ts.layout_text_owned(&input, true, 1.0, Some(500.0), Alignment::Start, prev)
+        else {
+            panic!("expected ParagraphLayout");
+        };
+        ts.end_commit();
+        pl
+    };
+
+    // Hebrew loaded before symbol+emoji tail: retained and newly shaped identical lines agree
+    // without invalidating the retained paragraph layout.
+    let mut hebr_first = new_ts();
+    register_script(&mut hebr_first, b"Hebr", "Mock Hebr", &['א', 'ב', '✦']);
+    let old = lay_editor(&mut hebr_first, "left\nא\nrow\nX\ntail", None);
+    let old_hebr = Rc::clone(&old.paragraphs[1].layout);
+    let epoch_before = hebr_first.text_epoch();
+    load_symbols(&mut hebr_first);
+    lay_editor(&mut hebr_first, "v\n😀\nr", None);
+    let now = lay_editor(
+        &mut hebr_first,
+        "left\nא\nrow\nא\ntail",
+        Some(TextLayout::Paragraphs(old)),
+    );
+    assert_eq!(hebr_first.text_epoch(), epoch_before);
+    assert!(Rc::ptr_eq(&now.paragraphs[1].layout, &old_hebr));
+    let first_glyphs = layout_glyphs(&now.paragraphs[1].layout);
+    let second_glyphs = layout_glyphs(&now.paragraphs[3].layout);
+    assert_eq!(first_glyphs, second_glyphs);
+    assert_eq!(first_glyphs, vec![("Mock Hebr".to_owned(), 1)]);
+    assert_eq!(
+        now.paragraphs[1].layout.full_width().to_bits(),
+        now.paragraphs[3].layout.full_width().to_bits(),
+    );
+
+    // Reverse order: symbol+emoji tail loaded before Hebrew resolves the same face and glyph.
+    let mut sym_first = new_ts();
+    load_symbols(&mut sym_first);
+    register_script(&mut sym_first, b"Hebr", "Mock Hebr", &['א', 'ב', '✦']);
+    let (rev_glyphs, _, _) = glyph_signature(&mut sym_first, "א", &[], style);
+    assert_eq!(rev_glyphs, first_glyphs);
+
+    // Neutral symbols stay on the symbol tail inside both Hebrew and Latin runs even though
+    // `Mock Hebr` covers `✦` and `append_script_fallbacks` also registers it on `Latn`.
+    let (mut mixed, _, _) = glyph_signature(&mut sym_first, "א✦ב", &[], style);
+    mixed.sort();
+    assert_eq!(
+        mixed,
+        vec![
+            ("Mock Hebr".to_owned(), 1),
+            ("Mock Hebr".to_owned(), 2),
+            ("Mock Symbol Sans".to_owned(), 9),
+        ],
+    );
+    let (latn_sym, _, _) = glyph_signature(&mut sym_first, "✦", &[], style);
+    assert_eq!(latn_sym, vec![("Mock Symbol Sans".to_owned(), 9)]);
+
+    // All other `SCRIPT_FONTS` scripts also prefer their registered fallback over the symbol tail.
+    for (tag, name, ch) in [
+        (b"Arab", "Mock Arab", 'ش'),
+        (b"Deva", "Mock Deva", 'क'),
+        (b"Beng", "Mock Beng", 'ক'),
+        (b"Taml", "Mock Taml", 'ச'),
+        (b"Thai", "Mock Thai", 'ก'),
+    ] {
+        register_script(&mut sym_first, tag, name, &[ch]);
+        let text = ch.to_string();
+        let (glyphs, _, _) = glyph_signature(&mut sym_first, &text, &[], style);
+        assert_eq!(glyphs, vec![(name.to_owned(), 1)], "script {tag:?}");
+    }
+
+    // Monospace `mono_scripts` stay ahead of `Mock Hebr` and the symbol tail.
+    register_test_font(
+        &mut sym_first,
+        make_test_font("Mock Mono Hebr", &['א'], false),
+    );
+    sym_first.font_state.mono_scripts = Some(vec!["Mock Mono Hebr"]);
+    let (mono_glyphs, _, _) = glyph_signature(&mut sym_first, "א", &[], style.mono());
+    assert_eq!(mono_glyphs, vec![("Mock Mono Hebr".to_owned(), 1)]);
+
+    // Explicit user-listed symbol font keeps priority over the registered script fallback.
+    sym_first.apply_families("Inter, \"Mock Symbol Sans\"", "IBM Plex Mono");
+    let (explicit_glyphs, _, _) = glyph_signature(&mut sym_first, "א", &[], style);
+    assert_eq!(explicit_glyphs, vec![("Mock Symbol Sans".to_owned(), 2)]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn span_family_symbol_tail_does_not_suppress_script_fallback_lookup() {
+    use std::sync::Arc;
+
+    use super::tests::register_test_font;
+    use crate::layout::span_map::SpanMap;
+    use crate::{FontConfig, SpanFamily, SpanStyle, TextStyle};
+
+    if !crate::system_fonts_enabled() {
+        return;
+    }
+    const INTER: &[u8] = include_bytes!("../../../../rune/assets/Inter-Regular.ttf");
+    let hebr_idx = fallback::SCRIPT_FONTS
+        .iter()
+        .position(|sf| sf.script == b"Hebr")
+        .expect("Hebr script entry");
+    let style = TextStyle::new(14.0, 400.0);
+    let text = "א";
+    let spans = [SpanStyle::new(0, text.len()).family(SpanFamily::Sans)];
+
+    let mut ts = TextSystem::with_config(
+        FontConfig::new()
+            .fonts(&[INTER])
+            .families("Inter", "Inter")
+            .system_fonts(true),
+    );
+    ts.font_state.symbol_families.clear();
+    register_test_font(
+        &mut ts,
+        make_test_font("Mock Symbol Sans", &['A', 'א'], false),
+    );
+    ts.font_state
+        .push_symbol_family_for_test("Mock Symbol Sans", false);
+    ts.set_async_fallback_waker(Some(Arc::new(|| {})));
+    ts.font_state.fallbacks.async_load.fail_enqueue = true;
+    ts.font_state.has_unresolved_fallback = false;
+    ts.font_state.mono_scripts = None;
+
+    ts.load_fallbacks(text, style, &[], &SpanMap::empty(), &spans, &[], None);
+    assert!(
+        ts.font_state.has_unresolved_fallback
+            || ts.font_state.mono_scripts.is_some()
+            || (ts.font_state.scripts & (1u64 << hebr_idx)) != 0,
+        "symbol tail covering Hebrew inside a SpanFamily span must not suppress script fallback lookup",
+    );
+
+    // An explicit span family covering Hebrew still suppresses unnecessary system lookup.
+    let mut explicit_ts = TextSystem::with_config(
+        FontConfig::new()
+            .fonts(&[INTER])
+            .families("Inter", "Inter")
+            .system_fonts(true),
+    );
+    explicit_ts.font_state.symbol_families.clear();
+    register_test_font(
+        &mut explicit_ts,
+        make_test_font("Mock Explicit Hebr", &['א'], false),
+    );
+    explicit_ts.set_async_fallback_waker(Some(Arc::new(|| {})));
+    explicit_ts.font_state.fallbacks.async_load.fail_enqueue = true;
+    explicit_ts.font_state.has_unresolved_fallback = false;
+    explicit_ts.font_state.mono_scripts = None;
+    let explicit_spans = [SpanStyle::new(0, text.len()).family("Mock Explicit Hebr")];
+
+    explicit_ts.load_fallbacks(
+        text,
+        style,
+        &[],
+        &SpanMap::empty(),
+        &explicit_spans,
+        &[],
+        None,
+    );
+    assert!(!explicit_ts.font_state.has_unresolved_fallback);
+    assert!(explicit_ts.font_state.mono_scripts.is_none());
+    assert_eq!(explicit_ts.font_state.scripts & (1u64 << hebr_idx), 0);
+}
