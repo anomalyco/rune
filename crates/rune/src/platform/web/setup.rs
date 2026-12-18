@@ -496,6 +496,7 @@ impl Browser {
             initial_overlays,
         );
         in_canvas.manager.set_wall_start(now);
+        in_canvas.set_cpu_render_tier(draw.cpu_render_tier());
         app.rt_mut().set_gpu_resources_hosted(true);
         let window_handle = crate::WindowHandle::new(&window_key);
         let _memory = super::memory::Registration::register(

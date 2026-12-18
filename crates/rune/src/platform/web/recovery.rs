@@ -72,7 +72,7 @@ impl Browser {
             CpuFallbackOutcome::NoCpuCanvas => return CpuCanvasFallback::NoCpuCanvas,
             CpuFallbackOutcome::UpdatedReason => {
                 let tier = r.draw.cpu_render_tier();
-                let tier_changed = r.app.rt_mut().set_render_tier(tier);
+                let tier_changed = r.app.rt_mut().set_render_tier(tier) | r.in_canvas.set_cpu_render_tier(tier);
                 let (native_scale, paint_native) = {
                     let rt = r.app.rt();
                     (rt.env.scale, web_math::cpu_canvas::cpu_effective_native_size(r.size, rt.viewport, rt.env.scale))
@@ -114,8 +114,8 @@ impl Browser {
         r.sync_gpu_panic_state();
         r.note_retained_present_device_lost();
         r.app.release_compositor_gpu();
-        r.in_canvas.release_gpu();
         let tier = r.draw.cpu_render_tier();
+        r.in_canvas.release_gpu(tier);
         let rt = r.app.rt_mut();
         rt.transparent = self.transparent;
         self.shared.set_gpu_adapter_info(None);
@@ -260,7 +260,7 @@ impl Browser {
                         r.mark_gpu_device_lost(Some(lost_epoch));
                         r.note_retained_present_device_lost();
                         r.app.release_compositor_gpu();
-                        r.in_canvas.release_gpu();
+                        r.in_canvas.release_gpu(None);
                         let rt = r.app.rt_mut();
                         rt.set_render_tier(None);
                         rt.images.invalidate();
@@ -522,7 +522,7 @@ impl Browser {
                 if r.draw.release_gpu_on_exhausted_fatal() {
                     r.note_retained_present_device_lost();
                     r.app.release_compositor_gpu();
-                    r.in_canvas.release_gpu();
+                    r.in_canvas.release_gpu(None);
                     let rt = r.app.rt_mut();
                     rt.set_render_tier(None);
                     rt.reset_shader_statuses();

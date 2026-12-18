@@ -116,6 +116,7 @@ pub(super) struct WebWindows {
     last_wants_redraw: bool,
     last_live_pending: bool,
     last_deadline: Option<f64>,
+    cpu_render_tier: Option<crate::RenderTier>,
     /// True for the primary canvas that drains global [`crate::open_window`] calls.
     pub(super) owns_global_opened: bool,
 }
@@ -150,6 +151,7 @@ impl WebWindows {
             last_wants_redraw: false,
             last_live_pending: false,
             last_deadline: None,
+            cpu_render_tier: None,
             owns_global_opened,
         }
     }
@@ -283,14 +285,20 @@ impl WebWindows {
         settled
     }
 
-    pub(super) fn release_gpu(&mut self) {
+    pub(super) fn release_gpu(&mut self, cpu_tier: Option<crate::RenderTier>) {
         self.gpu.clear();
+        self.cpu_render_tier = cpu_tier;
         self.manager.for_each_rt_mut(|rt| {
             crate::window::cpu_takes_atlases_back(rt);
-            super::draw::sync_rt_cpu(rt, None);
+            super::draw::sync_rt_cpu(rt, cpu_tier);
             rt.reset_shader_statuses();
         });
         self.manager.sync_window_gpu_adapter_info(None, |_| false);
+    }
+
+    pub(super) fn set_cpu_render_tier(&mut self, tier: Option<crate::RenderTier>) -> bool {
+        self.cpu_render_tier = tier;
+        super::draw::sync_cpu_children(&mut self.manager, tier)
     }
 
     /// Drops GPU & CPU resources and marks every live window/overlay permanently closed.
@@ -306,7 +314,7 @@ impl WebWindows {
     pub(super) fn earliest_deadline(&self) -> Option<f64> { self.last_deadline }
     pub(super) fn has_live_renderer(&self, idx: usize) -> bool { self.gpu.get(idx).is_some_and(Option::is_some) }
     pub(super) fn sync_handover_gpu(&mut self, adapter_info: Option<Arc<rune_gpu::AdapterInfo>>) {
-        if !self.manager.has_visible() { return; }
+        self.cpu_render_tier = None; if !self.manager.has_visible() { return; }
         let gpu = &self.gpu;
         self.manager.for_each_slot_rt_mut(|idx, child| {
             let live = gpu.get(idx).is_some_and(Option::is_some);
@@ -418,12 +426,9 @@ impl WebWindows {
         dirty_out: &mut Vec<[u32; 4]>,
     ) -> bool {
         dirty_out.clear();
-        if !self.manager.has_visible() || canvas_px.0 == 0 || canvas_px.1 == 0 {
-            return false;
-        }
-        let cpu_slots = &mut self.cpu;
-        let staged = &mut self.staged;
-        let mut any = false;
+        if !self.manager.has_visible() || canvas_px.0 == 0 || canvas_px.1 == 0 { return false; }
+        let (cpu_slots, staged, cpu_tier) = (&mut self.cpu, &mut self.staged, self.cpu_render_tier);
+        let (mut any, mut tier_changed) = (false, false);
         self.manager.for_each_visible_draw(true, |idx, mut style, rt| {
             let Some(bounds) = padded_shadow_bounds_px(style.outer, style.shadow, style.focused, style.scale, canvas_px) else {
                 return;
@@ -439,8 +444,8 @@ impl WebWindows {
             let slot_cpu = cpu_slots[idx].get_or_insert_with(SlotCpu::new);
             if rt.renderer_kind() != crate::RendererKind::Cpu {
                 crate::window::cpu_takes_atlases_back(rt);
-                super::draw::sync_rt_cpu(rt, None);
-            }
+                tier_changed |= super::draw::sync_rt_cpu(rt, cpu_tier);
+            } else { tier_changed |= rt.set_render_tier(cpu_tier); }
             if slot_cpu.size != (bw, bh) {
                 slot_cpu.buffer.clear();
                 slot_cpu.buffer.resize(bw as usize * bh as usize * 4, 0);
@@ -471,6 +476,7 @@ impl WebWindows {
             }
         });
         self.manager.sync_window_gpu_adapter_info(None, |_| false);
+        self.last_wants_redraw |= tier_changed;
         any
     }
 }

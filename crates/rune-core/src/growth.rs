@@ -646,8 +646,8 @@ impl GrowTrack {
             self.stage = Stage::Free;
         } else if !self.stage.is_set() && self.at_rest(rem) {
             self.set_exact_h(target64);
-            self.v = 0.0;
-            self.a = 0.0;
+            (self.v, self.a) = (0.0, 0.0);
+            if snap { self.mask = 0.0; }
             // Time still passes while a paced row rests, so a word after a pause can tell the
             // pause from a steady stream's next word and cool the arrival-rate filter.
             self.decay_rest_step(dt);

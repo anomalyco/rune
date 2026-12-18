@@ -31,6 +31,20 @@ fn spring_none_unfeathered_snaps_in_one_step() {
         (180.0, 180.0, 0.0, 0.0)
     );
     assert!(!mid.moving());
+
+    // Already at rest with a residual feather snaps mask to 0 so moving() clears immediately.
+    let mut rest = GrowTrack::settled(100.0);
+    rest.mask = 12.0;
+    assert!(rest.moving());
+    rest.step_by(SUBSTEP, Spring::NONE, &edge::NO_MASK, false, false);
+    assert_eq!((rest.h, rest.v, rest.mask), (100.0, 0.0, 0.0));
+    assert!(!rest.moving());
+
+    // Already at rest with a real spring or feathered edge keeps decaying the residual feather.
+    let mut rest_keep = GrowTrack::settled(100.0);
+    rest_keep.mask = 12.0;
+    rest_keep.step_by(SUBSTEP, GROWTH, &edge::NO_MASK, false, false);
+    assert!(rest_keep.mask > 0.0 && rest_keep.moving());
 }
 
 #[test]

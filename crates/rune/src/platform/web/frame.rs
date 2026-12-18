@@ -193,6 +193,7 @@ impl FrameHost for WebFrameHost<'_> {
         }
         let (_, quit) = self.r.drain_in_canvas();
         if quit { self.should_end = true; }
+        if let Draw::Cpu { reason, .. } = &self.r.draw { self.r.in_canvas.set_cpu_render_tier(reason.render_tier()); }
         if self.flip_synced_gpu && self.r.in_canvas.manager.has_visible() {
             self.r.in_canvas.manager.for_each_rt_mut(|child| {
                 if child.renderer_kind() != crate::RendererKind::Gpu {

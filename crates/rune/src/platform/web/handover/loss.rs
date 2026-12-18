@@ -146,7 +146,7 @@ impl Browser {
                 r.mark_gpu_device_lost(Some(lost_epoch));
                 r.note_retained_present_device_lost();
                 r.app.release_compositor_gpu();
-                r.in_canvas.release_gpu();
+                r.in_canvas.release_gpu(None);
                 let rt = r.app.rt_mut();
                 rt.set_render_tier(None);
                 rt.images.invalidate();
@@ -344,7 +344,7 @@ impl Browser {
             r.draw.enter_terminal_failed(destroy_device);
             r.mark_gpu_device_lost(lost_epoch);
             r.app.release_compositor_gpu();
-            r.in_canvas.release_gpu();
+            r.in_canvas.release_gpu(None);
             let rt = r.app.rt_mut();
             rt.set_render_tier(None);
             rt.reset_shader_statuses();

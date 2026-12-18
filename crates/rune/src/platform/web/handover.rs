@@ -70,7 +70,7 @@ impl Browser {
                         upgrade_redraw = web_math::cpu_canvas::cpu_needs_backing_resize(cpu.size(), paint_native, native_scale, cpu.cap().effective(allow_scaled));
                     }
                     let tier = r.draw.cpu_render_tier();
-                    upgrade_redraw |= r.app.rt_mut().set_render_tier(tier);
+                    upgrade_redraw |= r.app.rt_mut().set_render_tier(tier) | r.in_canvas.set_cpu_render_tier(tier);
                     fallback = Some((stage, why, r.window_key.clone()));
                     false
                 }

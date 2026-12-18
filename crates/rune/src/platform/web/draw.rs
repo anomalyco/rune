@@ -305,9 +305,28 @@ pub(super) fn sync_rt_gpu(
 }
 
 /// Synchronizes `rt`'s active backend and settled [`crate::RenderTier`], clearing GPU adapter
-/// metadata for `RendererKind::Cpu`.
-pub(super) fn sync_rt_cpu(rt: &mut crate::runtime::RuntimeCore, tier: Option<crate::RenderTier>) {
+/// metadata for `RendererKind::Cpu`. Returns whether the stored tier changed.
+pub(super) fn sync_rt_cpu(
+    rt: &mut crate::runtime::RuntimeCore,
+    tier: Option<crate::RenderTier>,
+) -> bool {
     rt.set_renderer_kind(crate::RendererKind::Cpu);
-    rt.set_render_tier(tier);
+    let changed = rt.set_render_tier(tier);
     rt.set_gpu_adapter_info(None);
+    changed
+}
+
+/// Propagates the parent canvas's CPU [`crate::RenderTier`] to all in-canvas children currently
+/// using `RendererKind::Cpu`, returning whether any child's tier changed.
+pub(super) fn sync_cpu_children(
+    manager: &mut super::web_math::in_canvas::InCanvasManager,
+    tier: Option<crate::RenderTier>,
+) -> bool {
+    let mut changed = false;
+    manager.for_each_rt_mut(|rt| {
+        if rt.renderer_kind() == crate::RendererKind::Cpu {
+            changed |= rt.set_render_tier(tier);
+        }
+    });
+    changed
 }
