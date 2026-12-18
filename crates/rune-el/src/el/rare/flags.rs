@@ -175,7 +175,9 @@ impl crate::El {
             Some(tag) => self.role = tag,
             None => {
                 self.role = RoleTag::CUSTOM;
-                self.cold_mut().role = role;
+                if self.cold.role != role {
+                    self.cold_mut().role = role;
+                }
             }
         }
     }

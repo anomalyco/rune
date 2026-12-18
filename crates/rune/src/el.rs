@@ -3,6 +3,8 @@ pub use rune_el::el::*;
 #[cfg(test)]
 mod chain_tests;
 #[cfg(test)]
+mod focus_tests;
+#[cfg(test)]
 mod key_tests;
 #[cfg(test)]
 mod pool_tests;

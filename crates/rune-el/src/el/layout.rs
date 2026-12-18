@@ -123,7 +123,13 @@ macro_rules! el_cold_setters {
     };
     (@one $(#[$m:meta])* [a11y_more($field:ident)] $f:ident ($($a:ident : $T:ty),*) => $val:expr) => {
         $(#[$m])* #[inline]
-        pub fn $f(mut self, $($a: $T),*) -> Self { self.cold_mut().a11y.more().$field = $val; self }
+        pub fn $f(mut self, $($a: $T),*) -> Self {
+            let v = $val;
+            if self.cold.a11y.more.as_deref().map_or(v.is_some(), |m| m.$field != v) {
+                self.cold_mut().a11y.more().$field = v;
+            }
+            self
+        }
     };
     (@one $(#[$m:meta])* [a11y_more_bool($field:ident)] $f:ident ($a:ident : $T:ty)) => {
         $(#[$m])* #[inline]
@@ -153,14 +159,14 @@ macro_rules! el_cold_setters {
     (@one $(#[$m:meta])* [focus_bool($($field:ident).+)] $f:ident ($a:ident : $T:ty)) => {
         $(#[$m])* #[inline]
         pub fn $f(mut self, $a: $T) -> Self {
-            if $a || !self.cold.focus.is_empty() { self.cold_mut().focus.$($field).+ = $a; }
+            if self.cold.focus.$($field).+ != $a { self.cold_mut().focus.$($field).+ = $a; }
             self
         }
     };
     (@one $(#[$m:meta])* [focus_default($($field:ident).+, $default:expr)] $f:ident ($a:ident : $T:ty)) => {
         $(#[$m])* #[inline]
         pub fn $f(mut self, $a: $T) -> Self {
-            if $a != $default || !self.cold.focus.is_empty() { self.cold_mut().focus.$($field).+ = $a; }
+            if self.cold.focus.$($field).+ != $a { self.cold_mut().focus.$($field).+ = $a; }
             self
         }
     };
