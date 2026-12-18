@@ -112,7 +112,7 @@ impl Gpu {
                 allow_gl,
                 true,
                 |p| p.policy() == crate::gpu::fallback::Policy::Pinned,
-                |p| crate::gpu::pick::is_software_info(&p.adapter.get_info()),
+                |p| crate::gpu::pick::is_auto_deferred_info(&p.adapter.get_info()),
                 || {
                     let gl = Self::wgpu_instance_on(rune_gpu::Backends::GL, false);
                     // Pass `Some(None)` so the GL fallback never re-enters a user selector while

@@ -245,6 +245,15 @@ impl CpuFirst {
         self.opens_on_cpu(transparent, has_gpu, live_pool_gpu)
     }
 
+    /// Like [`Self::opens_on_cpu_with_pool`], treating auto-deferred adapters (software and NVIDIA
+    /// Kepler `NVK`) as non-reusable under `Auto`/`Gpu` + `Policy::Automatic`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(any(target_os = "windows", target_os = "linux", test, feature = "test-hooks")), allow(dead_code))]
+    #[doc(hidden)] pub fn opens_on_cpu_with_pool_info(self, policy: crate::gpu::fallback::Policy, transparent: bool, has_gpu: bool, pool_gpu: Option<&rune_gpu::AdapterInfo>) -> bool {
+        let ty = pool_gpu.map(|info| if crate::gpu::pick::is_auto_deferred_info(info) { rune_gpu::DeviceType::Cpu } else { info.device_type });
+        self.opens_on_cpu_with_pool(policy, transparent, has_gpu, ty)
+    }
+
     /// Whether a CPU-opened desktop window should start background GPU handover on idle once its
     /// first frame is ready and any retry backoff has elapsed.
     #[cfg_attr(not(any(target_os = "windows", target_os = "linux", test, feature = "test-hooks")), allow(dead_code))]
@@ -628,17 +637,10 @@ impl WebStart {
 /// `WindowSpec::cpu_first`).
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 #[doc(hidden)] pub fn opens_on_cpu(host: &crate::window::host::Host) -> bool {
-    let pool_gpu = host
-        .gpu_pool
-        .borrow()
-        .upgrade()
-        .filter(|gpu| !gpu.is_lost())
-        .map(|gpu| gpu.adapter.get_info().device_type);
-    host.effective_cpu_first().opens_on_cpu_with_pool(
-        crate::gpu::pick::env_policy(),
-        host.options.transparent,
-        host.gpu.is_some() || host.has_parked_gpu() || host.initial_gpu.is_some(),
-        pool_gpu,
+    let pool_gpu = host.gpu_pool.borrow().upgrade().filter(|gpu| !gpu.is_lost()).map(|gpu| gpu.adapter.get_info());
+    host.effective_cpu_first().opens_on_cpu_with_pool_info(
+        crate::gpu::pick::env_policy(), host.options.transparent,
+        host.gpu.is_some() || host.has_parked_gpu() || host.initial_gpu.is_some(), pool_gpu.as_ref(),
     )
 }
 

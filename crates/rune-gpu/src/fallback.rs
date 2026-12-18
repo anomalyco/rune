@@ -158,7 +158,7 @@ pub const fn backend_rank(backend: crate::Backend) -> u8 {
 
 /// Priority tuple for picking among usable adapters when multiple backends (such as Vulkan and
 /// OpenGL/GLES on Linux) coexist on one `wgpu::Instance`:
-/// 1. Hardware adapters strictly ahead of software/CPU rasterizers.
+/// 1. Healthy hardware adapters strictly ahead of auto-deferred NVIDIA Kepler `NVK` and software/CPU rasterizers.
 /// 2. Primary GPU backends (e.g. Vulkan) strictly ahead of OpenGL/GLES (`Gl`), and `Noop` last:
 ///    hardware Vulkan > hardware GL/GLES > software Vulkan (`lavapipe`) > software GL (`llvmpipe`).
 /// 3. Device type order matching `power`, then enumeration order.
@@ -167,7 +167,7 @@ pub fn adapter_rank_key(
     power: crate::PowerPreference,
     index: usize,
 ) -> (bool, u8, u8, usize) {
-    let is_software = is_software_adapter(info);
+    let is_software = adapter_tier(info) != 0;
     let backend = backend_rank(info.backend);
     let device = match power {
         crate::PowerPreference::LowPower => power_rank(info.device_type),
@@ -183,7 +183,19 @@ pub fn adapter_rank_key(
     (is_software, backend, device, index)
 }
 
-/// Picks the highest-ranked usable adapter in `adapters` according to [`adapter_rank_key`].
+/// Coarse adapter tier: healthy hardware (`0`) < auto-deferred Kepler `NVK` (`1`) < software (`2`).
+fn adapter_tier(info: &crate::AdapterInfo) -> u8 {
+    if is_software_adapter(info) {
+        2
+    } else if crate::present_policy::is_nvidia_kepler_nvk(info) {
+        1
+    } else {
+        0
+    }
+}
+
+/// Picks the highest-ranked usable adapter in `adapters`, keeping healthy hardware ahead of
+/// auto-deferred NVIDIA Kepler `NVK` and software adapters even under `PowerPreference::None`.
 pub fn pick_best_adapter(
     power: crate::PowerPreference,
     adapters: &[(crate::AdapterInfo, bool)],
@@ -192,7 +204,10 @@ pub fn pick_best_adapter(
         .iter()
         .enumerate()
         .filter(|(_, (_, usable))| *usable)
-        .min_by_key(|(index, (info, _))| adapter_rank_key(info, power, *index))
+        .min_by_key(|(index, (info, _))| {
+            let (_, backend, device, idx) = adapter_rank_key(info, power, *index);
+            (adapter_tier(info), backend, device, idx)
+        })
         .map(|(index, _)| index)
 }
 

@@ -212,8 +212,7 @@ impl Pick {
 /// Whether `info` stays on the CPU renderer during an automatic Linux idle hand-over: software
 /// rasterizers (`lavapipe`/`llvmpipe`) and NVIDIA Kepler GPUs running on Mesa `NVK`.
 #[doc(hidden)] pub fn should_defer_adapter(info: &rune_gpu::AdapterInfo) -> bool {
-    crate::gpu::pick::is_software_info(info)
-        || rune_gpu::present_policy::is_nvidia_kepler_nvk(info)
+    crate::gpu::pick::is_auto_deferred_info(info)
 }
 
 /// Whether an automatic Linux idle hand-over with `(mode, policy)` defers `info` onto the CPU
