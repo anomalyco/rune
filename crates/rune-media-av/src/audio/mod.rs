@@ -46,7 +46,7 @@ mod worker;
 pub use clip::{AudioClip, AudioClipError, AudioClipPlayer, AudioLoopBounds, AudioTrim};
 pub use input::{
     AudioInputCallback, AudioInputConfig, AudioInputDevice, AudioInputError, AudioInputFeeder,
-    AudioInputState, AudioInputStream, list_audio_input_devices,
+    AudioInputState, AudioInputStream, list_audio_input_devices, list_audio_input_devices_async,
 };
 pub use mixer::{
     AudioMixerOutput, MixerConfig, MixerError, MixerEvent, MixerEventKind, MultiTrackMixer,

@@ -79,6 +79,7 @@ pub use audio::WaveformProgress;
 pub use audio::WaveformState;
 pub use audio::WindowStreamConfig;
 pub use audio::list_audio_input_devices;
+pub use audio::list_audio_input_devices_async;
 pub use audio::step_shuttle;
 pub use clock::BarrierFailure;
 pub use clock::BarrierStatus;

@@ -47,6 +47,12 @@ impl SampleRing {
         self.dropped
     }
 
+    #[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown", not(target_feature = "atomics"), feature = "web-audio")), allow(dead_code))]
+    pub(crate) fn record_dropped(&mut self, samples: u64) -> u64 {
+        self.dropped = self.dropped.saturating_add(samples);
+        self.dropped
+    }
+
     pub(crate) fn clear(&mut self) {
         self.head = 0;
         self.len = 0;

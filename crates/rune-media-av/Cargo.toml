@@ -33,7 +33,8 @@ metal-backend = ["rune-media-surface/metal-backend", "rune-gpu/metal-backend"]
 # clear message until enabled.
 ogg-audio = ["ios-media", "macos-media", "dep:rune-audio"]
 # Web (`wasm32`): play audio (`Player::audio`, `Player::audio_stream`) through hidden `<audio>`
-# elements without pulling in `rune-media-surface/web-video` (`SurfaceRenderer`, `video.wgsl`),
+# elements and capture live PCM microphone input (`AudioInputStream::open_async`,
+# `list_audio_input_devices_async`) via `AudioWorkletNode` without pulling in `rune-media-surface/web-video` (`SurfaceRenderer`, `video.wgsl`),
 # WebVTT text tracks, Picture-in-Picture, `requestVideoFrameCallback`, or web `Recorder`.
 # `Kind::Video` fails with a clear error unless `web-video` is also enabled. Implied by
 # `web-video`. No effect on native.
