@@ -22,7 +22,8 @@ use rune_win32::Win32::UI::WindowsAndMessaging::{
     SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SIZE_MAXHIDE, SIZE_MAXIMIZED, SIZE_MAXSHOW,
     SIZE_MINIMIZED, SIZE_RESTORED, SW_HIDE, SW_SHOWNOACTIVATE, SendMessageW, ShowWindow,
     TranslateMessage, WM_CANCELMODE, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_NCLBUTTONDOWN, WM_PAINT, WM_POINTERCAPTURECHANGED, WM_POINTERUPDATE, WM_SIZE, WM_SYSCOMMAND,
+    WM_NCACTIVATE, WM_NCLBUTTONDOWN, WM_PAINT, WM_POINTERCAPTURECHANGED, WM_POINTERUPDATE, WM_SIZE,
+    WM_SYSCOMMAND,
 };
 use rune_win32::core::BOOL;
 
@@ -561,9 +562,14 @@ fn live_win32_caption_drag_defers_until_system_threshold_and_cancels_cleanly() {
         assert_eq!(take_nc_down(), Some(HTCAPTION as usize));
         win.window_state_lock().dragging = false;
 
-        // `WM_CANCELMODE` and `WM_KILLFOCUS` discard pending drag without entering the move loop.
-        for cancel_msg in [WM_CANCELMODE, WM_KILLFOCUS] {
-            // SAFETY: synthetic press, cancellation, and release on a live test window.
+        // Cancel, deactivation, and non-modal resize discard pending drag before button release.
+        for (cancel_msg, wp, lparam) in [
+            (WM_CANCELMODE, 0usize, 0isize),
+            (WM_KILLFOCUS, 0, 0),
+            (WM_NCACTIVATE, 0, 0),
+            (WM_SIZE, SIZE_RESTORED as usize, pt(240, 100)),
+        ] {
+            // SAFETY: synthetic press on a live test window owned by this thread.
             unsafe {
                 super::ignore(SendMessageW(
                     hwnd,
@@ -574,14 +580,21 @@ fn live_win32_caption_drag_defers_until_system_threshold_and_cancels_cleanly() {
             }
             win.drag_window().unwrap();
             assert!(win.window_state_lock().pending_drag.is_some());
-            // SAFETY: synthetic cancel message on a live test window.
+            // SAFETY: synthetic cancellation/blur/resize message on a live test window.
             unsafe {
-                super::ignore(SendMessageW(hwnd, cancel_msg, 0, 0));
+                super::ignore(SendMessageW(hwnd, cancel_msg, wp, lparam));
+            }
+            assert_eq!(
+                win.window_state_lock().pending_drag,
+                None,
+                "msg={cancel_msg}"
+            );
+            assert!(!win.window_state_lock().dragging, "msg={cancel_msg}");
+            assert_eq!(take_nc_down(), None, "msg={cancel_msg}");
+            // SAFETY: clean up held-button tracking after verifying cancellation directly.
+            unsafe {
                 super::ignore(SendMessageW(hwnd, WM_LBUTTONUP, 0, pt(50, 20)));
             }
-            assert_eq!(win.window_state_lock().pending_drag, None);
-            assert!(!win.window_state_lock().dragging);
-            assert_eq!(take_nc_down(), None);
         }
     }
 

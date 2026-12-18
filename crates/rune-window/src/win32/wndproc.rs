@@ -439,6 +439,12 @@ pub(crate) unsafe fn public_window_callback_inner(
                 );
                 {
                     let mut state = userdata.window_state_lock();
+                    if !state
+                        .window_flags()
+                        .contains(WindowFlags::MARKER_IN_SIZE_MOVE)
+                    {
+                        state.pending_drag = None;
+                    }
                     if !state.window_flags().contains(WindowFlags::MARKER_RETAIN_STATE_ON_SIZE) {
                         match wparam as u32 {
                             SIZE_MAXIMIZED => state.set_window_flags_in_place(|f| {
@@ -572,6 +578,9 @@ pub(crate) unsafe fn public_window_callback_inner(
                 let is_active = wparam != 0;
                 let (changed, mut flags) = {
                     let mut state = userdata.window_state_lock();
+                    if !is_active {
+                        state.pending_drag = None;
+                    }
                     (state.set_active(is_active), state.window_flags)
                 };
                 if changed {
