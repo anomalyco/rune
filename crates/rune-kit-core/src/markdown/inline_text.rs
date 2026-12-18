@@ -132,7 +132,7 @@ impl<'a> InlineTextCtx<'a> {
         if excluded.is_empty() {
             return Vec::from([0..len]);
         }
-        excluded.sort_unstable_by_key(|&(a, _)| a);
+        rune_core::sort::small_sort_unstable_by(&mut excluded, |a, b| a.0 < b.0);
         let mut out = Vec::new();
         let mut cursor = 0usize;
         for (ex_a, ex_b) in excluded {
@@ -534,7 +534,7 @@ fn resolve_decorations(
         }
     }
 
-    replaces.sort_unstable_by_key(|item| (item.anchor_offset(), item.order));
+    rune_core::sort::small_sort_unstable_by(&mut replaces, |a, b| (a.anchor_offset(), a.order) < (b.anchor_offset(), b.order));
     let mut accepted_replaces: Vec<InlineBoxItem> = Vec::with_capacity(replaces.len());
     let mut accepted_ranges: Vec<Range<usize>> = Vec::with_capacity(replaces.len());
     let mut last_end = 0usize;
@@ -556,11 +556,10 @@ fn resolve_decorations(
         }
         boxes.push(item);
     }
-    boxes.sort_unstable_by_key(|item| (
-        item.anchor_offset(),
-        matches!(item.placement, InlineBoxPlacement::At(_)),
-        item.order,
-    ));
+    rune_core::sort::small_sort_unstable_by(&mut boxes, |a, b| {
+        (a.anchor_offset(), matches!(a.placement, InlineBoxPlacement::At(_)), a.order)
+            < (b.anchor_offset(), matches!(b.placement, InlineBoxPlacement::At(_)), b.order)
+    });
 
     if spans.is_empty() && highlights.is_empty() && boxes.is_empty() {
         return None;

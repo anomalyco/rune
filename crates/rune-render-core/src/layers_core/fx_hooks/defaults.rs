@@ -269,9 +269,9 @@ fn set_backdrop_filters(r: &mut Renderer, filters: &[BackdropFilterDraw]) {
         .pending_backdrop_filters
         .is_sorted_by_key(|f| f.instance)
     {
-        r.layers
-            .pending_backdrop_filters
-            .sort_unstable_by_key(|f| f.instance);
+        rune_core::sort::small_sort_unstable_by(&mut r.layers.pending_backdrop_filters, |a, b| {
+            a.instance < b.instance
+        });
     }
 }
 
@@ -282,10 +282,9 @@ fn set_effect_backdrops(r: &mut Renderer, draws: &[EffectBackdropDraw]) {
     r.layers.effect_backdrops.pending.clear();
     r.layers.effect_backdrops.pending.extend_from_slice(draws);
     if !r.layers.effect_backdrops.pending.is_sorted_by_key(|d| d.at) {
-        r.layers
-            .effect_backdrops
-            .pending
-            .sort_unstable_by_key(|d| d.at);
+        rune_core::sort::small_sort_unstable_by(&mut r.layers.effect_backdrops.pending, |a, b| {
+            a.at < b.at
+        });
     }
 }
 

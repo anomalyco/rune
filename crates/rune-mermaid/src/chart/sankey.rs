@@ -175,7 +175,7 @@ pub(crate) fn draw(s: &Sankey, paint: &DiagramStyle) -> Option<Scene> {
             };
             keyed.clear();
             keyed.extend(order[c].iter().enumerate().map(|(pos, &i)| (mid(i), pos, i)));
-            keyed.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            crate::sort::small_sort_unstable_by(&mut keyed, |a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)).is_lt());
             order[c].clear();
             order[c].extend(keyed.iter().map(|k| k.2));
             stack(&mut y, &order[c]);
@@ -193,7 +193,7 @@ pub(crate) fn draw(s: &Sankey, paint: &DiagramStyle) -> Option<Scene> {
     };
     let mut c = Canvas::default();
     let mut links: Vec<usize> = (0..s.links.len()).collect();
-    links.sort_unstable_by(|&p, &q| y[s.links[p].1].total_cmp(&y[s.links[q].1]).then_with(|| p.cmp(&q)));
+    crate::sort::small_sort_unstable_by(&mut links, |&p, &q| y[s.links[p].1].total_cmp(&y[s.links[q].1]).then_with(|| p.cmp(&q)).is_lt());
     let mut out_at: Vec<f32> = y.clone();
     let mut in_at: Vec<f32> = y.clone();
     let mut ends = vec![[0.0f32; 2]; s.links.len()];
@@ -202,11 +202,12 @@ pub(crate) fn draw(s: &Sankey, paint: &DiagramStyle) -> Option<Scene> {
         ends[k][0] = out_at[a];
         out_at[a] += (f64::from(v) * ky) as f32;
     }
-    links.sort_unstable_by(|&p, &q| {
+    crate::sort::small_sort_unstable_by(&mut links, |&p, &q| {
         y[s.links[p].0]
             .total_cmp(&y[s.links[q].0])
             .then_with(|| y[s.links[p].1].total_cmp(&y[s.links[q].1]))
             .then_with(|| p.cmp(&q))
+            .is_lt()
     });
     for &k in &links {
         let (_, b, v) = s.links[k];

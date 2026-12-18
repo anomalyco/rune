@@ -432,7 +432,7 @@ impl ColumnPlan {
             .copied()
             .filter(|&idx| idx >= lead && idx < trail_start && !(win_start..win_end).contains(&idx))
             .collect();
-        extra.sort_unstable();
+        rune_core::sort::sort_usize(&mut extra);
         extra.dedup();
 
         let mut items = Vec::with_capacity(lead + trail + (win_end - win_start) + extra.len() + 4);

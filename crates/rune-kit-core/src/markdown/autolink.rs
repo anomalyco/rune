@@ -24,7 +24,7 @@ pub(super) fn autolink_inline(
             .map(|&(a, b, _)| (a as usize, b as usize))
             .chain(image_ranges.iter().copied())
             .collect();
-        excluded.sort_unstable_by_key(|&(a, _)| a);
+        rune_core::sort::small_sort_unstable_by(&mut excluded, |a, b| a.0 < b.0);
 
         let mut cursor = 0;
         for (ex_a, ex_b) in excluded {
@@ -46,7 +46,7 @@ pub(super) fn autolink_inline(
             .map(|&(a, b, _)| (a as usize, b as usize))
             .chain(image_ranges.iter().copied())
             .collect();
-        hard_excluded.sort_unstable_by_key(|&(a, _)| a);
+        rune_core::sort::small_sort_unstable_by(&mut hard_excluded, |a, b| a.0 < b.0);
         let mut merged_ex: Vec<(usize, usize)> = Vec::with_capacity(hard_excluded.len());
         for (ea, eb) in hard_excluded {
             match merged_ex.last_mut() {
@@ -83,7 +83,7 @@ pub(super) fn autolink_inline(
         }
     }
     if need_sort {
-        inl.links.sort_unstable_by_key(|l| (l.0, l.1));
+        rune_core::sort::small_sort_unstable_by(&mut inl.links, |a, b| (a.0, a.1) < (b.0, b.1));
         // Keep `Style::Link` spans in `inl.spans` ordered by start byte to match `inl.links`.
         let mut k = 0;
         for sp in &mut inl.spans {

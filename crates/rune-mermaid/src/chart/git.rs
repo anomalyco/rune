@@ -199,9 +199,9 @@ pub(crate) fn draw(g: &GitGraph, paint: &DiagramStyle) -> Option<Scene> {
     let head = bold(note);
     // Lanes in `order`, then creation order.
     let mut lanes: Vec<usize> = (0..g.branches.len()).collect();
-    lanes.sort_unstable_by(|&a, &b| {
+    crate::sort::small_sort_unstable_by(&mut lanes, |&a, &b| {
         let key = |i: usize| g.branches[i].order.unwrap_or(if i == 0 { f32::MIN } else { i as f32 });
-        key(a).total_cmp(&key(b)).then(a.cmp(&b))
+        key(a).total_cmp(&key(b)).then(a.cmp(&b)).is_lt()
     });
     let mut lane_of = vec![0; g.branches.len()];
     for (pos, &b) in lanes.iter().enumerate() {

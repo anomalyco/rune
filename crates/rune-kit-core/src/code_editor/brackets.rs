@@ -451,7 +451,7 @@ fn handle_auto_close_backspace_multi(edit: &mut TextEdit) -> bool {
         }
         return false;
     }
-    deletions.sort_unstable_by_key(|&(_, start, end)| (start, end));
+    rune_core::sort::small_sort_unstable_by(&mut deletions, |a, b| (a.1, a.2) < (b.1, b.2));
     let mut plan: Vec<CaretEdit> = Vec::with_capacity(deletions.len());
     for (primary, start, end) in deletions {
         if let Some(prev) = plan.last_mut()

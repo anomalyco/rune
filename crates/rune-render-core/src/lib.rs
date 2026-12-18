@@ -104,10 +104,12 @@ pub mod effect_backdrop {
         _layer_at: impl Fn(u32) -> Option<LayerStep>,
     ) -> Vec<Vec<usize>> {
         let mut order: Vec<usize> = (0..inputs.len()).collect();
-        order.sort_by_key(|&i| inputs[i].at);
+        rune_core::sort::small_sort_unstable_by(&mut order, |&a, &b| (inputs[a].at, a) < (inputs[b].at, b));
         order.into_iter().map(|i| vec![i]).collect()
     }
 }
+#[cfg(test)]
+mod effect_backdrop_tests;
 #[doc(hidden)]
 pub mod effect_warm {
     pub use crate::layers_core::PrewarmEffects;

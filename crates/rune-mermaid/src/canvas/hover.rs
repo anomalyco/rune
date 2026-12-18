@@ -218,7 +218,7 @@ impl Canvas {
                         near.push(b);
                     }
                 }
-                near.sort_unstable();
+                crate::sort::sort_usize(&mut near);
                 near.dedup();
                 shape = near.into_iter().fold(shape, |s, u| paint(s, &outline(u)));
             }

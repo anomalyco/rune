@@ -214,8 +214,8 @@ impl PinnedHeaders {
     #[doc(hidden)] pub fn insert_row(&mut self, value: usize) {
         self.push(value);
         match &mut self.0 {
-            PinnedSlotInner::Two(rows) => rows.sort_unstable(),
-            PinnedSlotInner::Many(rows) => rows.sort_unstable(),
+            PinnedSlotInner::Two(rows) => rune_core::sort::sort_usize(rows),
+            PinnedSlotInner::Many(rows) => rune_core::sort::sort_usize(rows),
             _ => {}
         }
     }

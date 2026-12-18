@@ -569,7 +569,7 @@ pub(in crate::code_editor) fn resolve_gutter_number_colors(
         }
         seq += 1;
     }
-    entries.sort_unstable_by_key(|&(vis_idx, order, _)| (vis_idx, order));
+    rune_core::sort::small_sort_unstable_by(&mut entries, |a, b| (a.0, a.1) < (b.0, b.1));
     let mut out: Vec<(usize, Color)> = Vec::with_capacity(entries.len());
     for (vis_idx, _, color) in entries {
         if let Some(last) = out.last_mut()

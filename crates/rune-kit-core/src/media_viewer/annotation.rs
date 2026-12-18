@@ -107,7 +107,7 @@ pub fn visible_annotations_for_frame<'a>(
         })
         .collect();
 
-    visible.sort_unstable_by(|(ann_a, a), (ann_b, b)| {
+    rune_core::sort::small_sort_unstable_by(&mut visible, |(ann_a, a), (ann_b, b)| {
         let rank = |k: GhostKind| -> (u8, i64) {
             match k {
                 GhostKind::Before { distance } => (0, -i64::from(distance)),
@@ -119,6 +119,7 @@ pub fn visible_annotations_for_frame<'a>(
         rank(a.kind)
             .cmp(&rank(b.kind))
             .then_with(|| std::ptr::from_ref(*ann_a).addr().cmp(&std::ptr::from_ref(*ann_b).addr()))
+            .is_lt()
     });
 
     visible

@@ -10,7 +10,7 @@ fn normalize_ranges(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
     if ranges.len() <= 1 || ranges.windows(2).all(|w| w[0].end < w[1].start) {
         return ranges;
     }
-    ranges.sort_unstable_by_key(|r| (r.start, r.end));
+    rune_core::sort::small_sort_unstable_by(&mut ranges, |a, b| (a.start, a.end) < (b.start, b.end));
     let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
     for r in ranges {
         if let Some(prev) = merged.last_mut()

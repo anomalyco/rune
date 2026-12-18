@@ -117,7 +117,7 @@ fn file_max_width(file: &FileDiff, font: TextStyle, ascii: Option<&([f32; 95], f
     }
     if !candidates.is_empty() {
         candidates.retain(|&(ub, _)| ub > best_w);
-        candidates.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+        rune_core::sort::small_sort_unstable_by(&mut candidates, |a, b| b.0.total_cmp(&a.0).is_lt());
         for &(ub, line) in candidates.iter().take(MAX_EXACT_MEASURES) {
             if ub <= best_w {
                 break;
