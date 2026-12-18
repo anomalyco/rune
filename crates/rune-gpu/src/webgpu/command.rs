@@ -46,7 +46,7 @@ pub(crate) struct PendingBufferMap {
 }
 
 pub(crate) type WorkDoneCallback = Box<dyn FnOnce() + 'static>;
-type RetainedList = Rc<RefCell<Vec<WebGpuBuffer>>>;
+type RetainedList = Rc<RefCell<Option<Vec<WebGpuBuffer>>>>;
 
 #[inline]
 fn recycle_to_queue(queue: &Weak<QueueInner>, buffers: Vec<WebGpuBuffer>) {
@@ -160,7 +160,7 @@ impl fmt::Debug for WebGpuCommandEncoder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WebGpuCommandEncoder")
             .field("id", &self.id)
-            .field("retained_buffers", &self.retained_buffers.borrow().len())
+            .field("retained_buffers", &self.retained_buffers.borrow().as_ref().map_or(0, Vec::len))
             .finish()
     }
 }
@@ -173,11 +173,13 @@ impl Drop for WebGpuCommandEncoder {
     fn drop(&mut self) {
         // Move buffers and callbacks OUT of RefCells before invoking JS `.destroy()` or user code;
         // drop `work_done` callbacks WITHOUT calling them as successful GPU completions.
-        let mut buffers = core::mem::take(&mut *self.retained_buffers.borrow_mut());
+        let buffers = self.retained_buffers.borrow_mut().take();
         let maps = core::mem::take(&mut *self.pending_maps.borrow_mut());
         let _dropped_work_done = core::mem::take(&mut *self.work_done.borrow_mut());
-        release_unsubmitted_retained(self.id, &mut buffers);
-        recycle_to_queue(&self.queue, buffers);
+        if let Some(mut buffers) = buffers {
+            release_unsubmitted_retained(self.id, &mut buffers);
+            recycle_to_queue(&self.queue, buffers);
+        }
         for map in maps { (map.callback)(Err(BufferAsyncError)); }
     }
 }
@@ -395,7 +397,7 @@ impl WebGpuCommandEncoder {
         let raw = self.raw.finish();
         let pending_maps = core::mem::take(&mut *self.pending_maps.borrow_mut());
         let work_done = core::mem::take(&mut *self.work_done.borrow_mut());
-        let retained_buffers = core::mem::take(&mut *self.retained_buffers.borrow_mut());
+        let retained_buffers = self.retained_buffers.borrow_mut().take().unwrap_or_default();
         let queue = core::mem::take(&mut self.queue);
         WebGpuCommandBuffer { id: self.id, raw: Some(raw), pending_maps, work_done, retained_buffers, queue }
     }
@@ -562,7 +564,7 @@ impl WebGpuDevice {
             raw,
             pending_maps: RefCell::new(Vec::new()),
             work_done: RefCell::new(Vec::new()),
-            retained_buffers: Rc::new(RefCell::new(queue.pop_retained_scratch())),
+            retained_buffers: Rc::new(RefCell::new(Some(queue.pop_retained_scratch()))),
             queue: Rc::downgrade(queue),
         }
     }

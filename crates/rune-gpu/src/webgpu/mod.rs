@@ -77,29 +77,43 @@ trait RetainableBuffer: Clone {
 }
 
 #[inline]
-fn retain_stamped<B: RetainableBuffer>(encoder_id: NonZeroU64, list: &RefCell<Vec<B>>, buffer: &B) {
+fn retain_stamped<B: RetainableBuffer>(
+    encoder_id: NonZeroU64,
+    list: &RefCell<Option<Vec<B>>>,
+    buffer: &B,
+) {
     let id = encoder_id.get();
     if buffer.last_retained_encoder() == id {
         return;
     }
     let mut guard = list.borrow_mut();
+    let Some(entries) = guard.as_mut() else {
+        return;
+    };
     buffer.set_last_retained_encoder(id);
     buffer.acquire_use();
-    guard.push(buffer.clone());
+    entries.push(buffer.clone());
 }
 
 #[inline]
-fn retain_slice_stamped<B: RetainableBuffer>(encoder_id: NonZeroU64, list: &RefCell<Vec<B>>, buffers: &[B]) {
+fn retain_slice_stamped<B: RetainableBuffer>(
+    encoder_id: NonZeroU64,
+    list: &RefCell<Option<Vec<B>>>,
+    buffers: &[B],
+) {
     let id = encoder_id.get();
     let Some(first_miss) = buffers.iter().position(|b| b.last_retained_encoder() != id) else {
         return;
     };
     let mut guard = list.borrow_mut();
+    let Some(entries) = guard.as_mut() else {
+        return;
+    };
     for buffer in &buffers[first_miss..] {
         if buffer.last_retained_encoder() != id {
             buffer.set_last_retained_encoder(id);
             buffer.acquire_use();
-            guard.push(buffer.clone());
+            entries.push(buffer.clone());
         }
     }
 }

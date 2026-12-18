@@ -660,12 +660,12 @@ impl RetainableBuffer for FakeBuffer {
 #[test]
 fn retained_buffer_stamp_dedups_and_skips_refcell_borrow_on_hit() {
     let enc = core::num::NonZeroU64::new(7).unwrap();
-    let list = core::cell::RefCell::new(Vec::new());
+    let list = core::cell::RefCell::new(Some(Vec::new()));
     let buf_a = FakeBuffer::default();
     let buf_b = FakeBuffer::default();
 
     retain_stamped(enc, &list, &buf_a);
-    assert_eq!(list.borrow().len(), 1);
+    assert_eq!(list.borrow().as_ref().unwrap().len(), 1);
     assert_eq!(buf_a.state(), (1, 7, false, false));
 
     // Holding a shared borrow proves already-stamped and empty calls never invoke `borrow_mut`.
@@ -675,11 +675,11 @@ fn retained_buffer_stamp_dedups_and_skips_refcell_borrow_on_hit() {
         retain_slice_stamped(enc, &list, &[]);
         retain_slice_stamped(enc, &list, &[buf_a.clone(), buf_a.clone()]);
     }
-    assert_eq!(list.borrow().len(), 1);
+    assert_eq!(list.borrow().as_ref().unwrap().len(), 1);
     assert_eq!(buf_a.state(), (1, 7, false, false));
 
     retain_slice_stamped(enc, &list, &[buf_a.clone(), buf_b.clone(), buf_b.clone()]);
-    assert_eq!(list.borrow().len(), 2);
+    assert_eq!(list.borrow().as_ref().unwrap().len(), 2);
     assert_eq!(buf_a.state(), (1, 7, false, false));
     assert_eq!(buf_b.state(), (1, 7, false, false));
 }
@@ -688,26 +688,26 @@ fn retained_buffer_stamp_dedups_and_skips_refcell_borrow_on_hit() {
 fn retained_buffer_interleaved_encoders_keep_refcounts_and_destroy_balanced() {
     let enc_a = core::num::NonZeroU64::new(1).unwrap();
     let enc_b = core::num::NonZeroU64::new(2).unwrap();
-    let list_a = core::cell::RefCell::new(Vec::new());
-    let list_b = core::cell::RefCell::new(Vec::new());
+    let list_a = core::cell::RefCell::new(Some(Vec::new()));
+    let list_b = core::cell::RefCell::new(Some(Vec::new()));
     let buf = FakeBuffer::default();
 
     retain_stamped(enc_a, &list_a, &buf);
     retain_stamped(enc_b, &list_b, &buf);
     retain_stamped(enc_a, &list_a, &buf);
-    assert_eq!(list_a.borrow().len(), 2);
-    assert_eq!(list_b.borrow().len(), 1);
+    assert_eq!(list_a.borrow().as_ref().unwrap().len(), 2);
+    assert_eq!(list_b.borrow().as_ref().unwrap().len(), 1);
     assert_eq!(buf.state(), (3, 1, false, false));
 
     buf.destroy();
     assert_eq!(buf.state(), (3, 1, true, false));
 
-    for b in core::mem::take(&mut *list_a.borrow_mut()) {
+    for b in list_a.borrow_mut().take().unwrap() {
         b.release_use();
     }
     assert_eq!(buf.state(), (1, 1, true, false));
 
-    for b in core::mem::take(&mut *list_b.borrow_mut()) {
+    for b in list_b.borrow_mut().take().unwrap() {
         b.release_use();
     }
     assert_eq!(buf.state(), (0, 1, true, true));
@@ -719,9 +719,9 @@ fn retained_buffer_unsubmitted_drop_clears_only_matching_stamp_and_recycles() {
     let enc_b = core::num::NonZeroU64::new(11).unwrap();
     let pool = core::cell::RefCell::new(Vec::<Vec<FakeBuffer>>::new());
     let closed = core::cell::Cell::new(false);
-    let list_a = core::cell::RefCell::new(Vec::with_capacity(8));
-    let list_b = core::cell::RefCell::new(Vec::with_capacity(4));
-    let ptr_a = list_a.borrow().as_ptr();
+    let list_a = core::cell::RefCell::new(Some(Vec::with_capacity(8)));
+    let list_b = core::cell::RefCell::new(Some(Vec::with_capacity(4)));
+    let ptr_a = list_a.borrow().as_ref().unwrap().as_ptr();
     let buf_a = FakeBuffer::default();
     let buf_b = FakeBuffer::default();
 
@@ -730,7 +730,8 @@ fn retained_buffer_unsubmitted_drop_clears_only_matching_stamp_and_recycles() {
     retain_stamped(enc_b, &list_b, &buf_b);
     buf_a.destroy();
 
-    let mut dropped_a = core::mem::take(&mut *list_a.borrow_mut());
+    let mut dropped_a = list_a.borrow_mut().take().unwrap();
+    assert!(list_a.borrow().is_none());
     release_unsubmitted_retained(enc_a, &mut dropped_a);
     assert!(dropped_a.is_empty());
     recycle_retained_scratch(&pool, &closed, dropped_a);
@@ -742,9 +743,61 @@ fn retained_buffer_unsubmitted_drop_clears_only_matching_stamp_and_recycles() {
     assert_eq!(reused.as_ptr(), ptr_a);
     assert!(reused.is_empty());
 
-    let mut dropped_b = core::mem::take(&mut *list_b.borrow_mut());
+    let mut dropped_b = list_b.borrow_mut().take().unwrap();
     release_unsubmitted_retained(enc_b, &mut dropped_b);
     assert_eq!(buf_b.state(), (0, 0, false, false));
+}
+
+#[test]
+fn retained_buffer_closed_list_ignores_detached_pass_binds() {
+    let enc_a = core::num::NonZeroU64::new(20).unwrap();
+    let enc_b = core::num::NonZeroU64::new(21).unwrap();
+    let list_a = std::rc::Rc::new(core::cell::RefCell::new(Some(Vec::with_capacity(4))));
+    let list_b = core::cell::RefCell::new(Some(Vec::new()));
+    let detached = std::rc::Rc::clone(&list_a);
+    let buf_a = FakeBuffer::default();
+    let buf_new = FakeBuffer::default();
+    let buf_other = FakeBuffer::default();
+
+    retain_stamped(enc_a, &list_a, &buf_a);
+    retain_stamped(enc_b, &list_b, &buf_other);
+
+    // Simulate unsubmitted encoder drop closing the shared list before a detached pass binds.
+    let mut taken = list_a.borrow_mut().take().unwrap();
+    drop(list_a);
+    release_unsubmitted_retained(enc_a, &mut taken);
+    assert_eq!(buf_a.state(), (0, 0, false, false));
+
+    retain_stamped(enc_a, &detached, &buf_a);
+    retain_stamped(enc_a, &detached, &buf_new);
+    retain_stamped(enc_a, &detached, &buf_other);
+    retain_slice_stamped(enc_a, &detached, &[buf_a.clone(), buf_new.clone(), buf_other.clone()]);
+    assert!(detached.borrow().is_none());
+    assert_eq!(buf_a.state(), (0, 0, false, false));
+    assert_eq!(buf_new.state(), (0, 0, false, false));
+    assert_eq!(buf_other.state(), (1, 21, false, false));
+    assert_eq!(std::rc::Rc::strong_count(&buf_new.0), 1);
+
+    // Simulate `finish()` closing the list while a buffer still holds `enc_a`'s stamp: fast path
+    // stays a no-op without calling `borrow_mut`, and an unstamped buffer is ignored.
+    let finished_list = std::rc::Rc::new(core::cell::RefCell::new(Some(Vec::new())));
+    let detached_finished = std::rc::Rc::clone(&finished_list);
+    let buf_finished = FakeBuffer::default();
+    retain_stamped(enc_a, &finished_list, &buf_finished);
+    let moved = finished_list.borrow_mut().take().unwrap();
+    drop(finished_list);
+    {
+        let _held = detached_finished.borrow();
+        retain_stamped(enc_a, &detached_finished, &buf_finished);
+        retain_slice_stamped(enc_a, &detached_finished, &[buf_finished.clone()]);
+    }
+    retain_stamped(enc_a, &detached_finished, &buf_new);
+    assert_eq!(buf_finished.state(), (1, 20, false, false));
+    assert_eq!(buf_new.state(), (0, 0, false, false));
+    for b in moved {
+        b.release_use();
+    }
+    assert_eq!(buf_finished.state(), (0, 20, false, false));
 }
 
 #[test]
