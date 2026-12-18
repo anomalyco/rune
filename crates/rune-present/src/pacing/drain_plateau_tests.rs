@@ -221,3 +221,110 @@ fn interactive_resume_on_persistent_plateau_caps_next_cooldown_and_ignores_stale
         }
     );
 }
+
+#[test]
+fn delayed_pre_gap_completion_cannot_repopulate_steady_window() {
+    let t0 = rune_core::time::now();
+    let mut drain = PresentDrain::new();
+    let mut seq = 1u64;
+
+    // Submit two pre-gap frames; complete one now and leave `delayed` in flight across `on_gap`.
+    push_60(&mut drain, t0, &mut seq, STEADY_JITTER);
+    let delayed = seq;
+    let delayed_target = t0 + PERIOD_60 * (delayed as u32);
+    drain.record_submitted(delayed, delayed_target, Duration::from_millis(1), PERIOD_60);
+    seq += 1;
+    drain.on_gap();
+
+    // 1 delayed pre-gap completion + 2 post-gap completions must not confirm `min_seen_lag`.
+    drain.record_presented(delayed, Some(delayed_target + STEADY_JITTER), PERIOD_60);
+    push_60(&mut drain, t0, &mut seq, STEADY_JITTER);
+    push_60(&mut drain, t0, &mut seq, STEADY_JITTER);
+    assert_eq!(drain.min_seen_lag(), None);
+
+    // Same invariant across a natural gap signaled on `on_tick_opportunity_with_input`.
+    let delayed2 = seq;
+    let delayed2_target = t0 + PERIOD_60 * (delayed2 as u32);
+    drain.record_submitted(
+        delayed2,
+        delayed2_target,
+        Duration::from_millis(1),
+        PERIOD_60,
+    );
+    seq += 1;
+    let last = t0 + PERIOD_60 * (seq as u32 - 1);
+    assert_eq!(
+        drain.on_tick_opportunity_with_input(
+            Some(last),
+            last + PERIOD_60,
+            PERIOD_60,
+            true,
+            false,
+            false,
+        ),
+        TickDecision::Draw
+    );
+    drain.record_presented(delayed2, Some(delayed2_target + STEADY_JITTER), PERIOD_60);
+    push_60(&mut drain, t0, &mut seq, STEADY_JITTER);
+    push_60(&mut drain, t0, &mut seq, STEADY_JITTER);
+    assert_eq!(drain.min_seen_lag(), None);
+
+    // A third consecutive post-gap completion confirms `min_seen_lag`.
+    push_60(&mut drain, t0, &mut seq, STEADY_JITTER);
+    assert_eq!(drain.min_seen_lag(), Some(STEADY_JITTER));
+}
+
+#[test]
+fn deferred_ignores_stale_above_plateau_completions_before_first_interactive_tick() {
+    let t0 = rune_core::time::now();
+    let mut drain = PresentDrain::new();
+    let mut seq = 1u64;
+    let spike = PERIOD_60 * 3;
+
+    for _ in 0..FLOOR_LOWER_CONFIRM_FRAMES {
+        push_60(&mut drain, t0, &mut seq, STEADY_JITTER);
+    }
+    push_60(&mut drain, t0, &mut seq, PERIOD_60);
+    push_60(&mut drain, t0, &mut seq, PERIOD_60);
+    assert_eq!(tick_60(&mut drain, t0, seq, false), TickDecision::Skip);
+    push_60(&mut drain, t0, &mut seq, PERIOD_60);
+    while !matches!(drain.phase(), DrainPhase::PendingSkip { .. }) {
+        push_60(&mut drain, t0, &mut seq, PERIOD_60);
+    }
+
+    // Two frames submitted before entering `Deferred` stay in flight until after deferral.
+    let pre1 = seq;
+    let pre1_target = t0 + PERIOD_60 * (pre1 as u32);
+    drain.record_submitted(pre1, pre1_target, Duration::from_millis(1), PERIOD_60);
+    seq += 1;
+    let pre2 = seq;
+    let pre2_target = t0 + PERIOD_60 * (pre2 as u32);
+    drain.record_submitted(pre2, pre2_target, Duration::from_millis(1), PERIOD_60);
+    seq += 1;
+
+    assert_eq!(tick_60(&mut drain, t0, seq, false), TickDecision::Draw);
+    assert!(matches!(drain.phase(), DrainPhase::Deferred { .. }));
+
+    // Completing those pre-deferral frames above the plateau must keep `Deferred` intact even
+    // across a subsequent unsteered tick.
+    drain.record_presented(pre1, Some(pre1_target + spike), PERIOD_60);
+    drain.record_presented(pre2, Some(pre2_target + spike), PERIOD_60);
+    assert!(matches!(drain.phase(), DrainPhase::Deferred { .. }));
+    assert_eq!(tick_60(&mut drain, t0, seq, false), TickDecision::Draw);
+    assert!(matches!(drain.phase(), DrainPhase::Deferred { .. }));
+
+    // Two back-to-back above-plateau completions arriving before the first interactive tick must
+    // not promote `Deferred` into `PendingSkip`; the first interactive tick still draws.
+    push_60(&mut drain, t0, &mut seq, spike);
+    push_60(&mut drain, t0, &mut seq, spike);
+    assert!(matches!(drain.phase(), DrainPhase::Deferred { .. }));
+    assert_eq!(tick_60(&mut drain, t0, seq, true), TickDecision::Draw);
+    assert_eq!(
+        drain.phase(),
+        DrainPhase::Monitoring {
+            consecutive_late: 0,
+            cooldown_left: 0,
+            next_cooldown: MAX_COOLDOWN,
+        }
+    );
+}

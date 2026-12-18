@@ -290,6 +290,9 @@ pub struct PresentDrain {
     floor: Duration,
     steady_lags: [Duration; FLOOR_LOWER_CONFIRM_FRAMES as usize],
     steady_lag_len: u8,
+    confirm_after_seq: u64,
+    deferred_after_seq: u64,
+    deferred_spike: bool,
     failed_plateau: Option<Duration>,
     last_pre_skip_lag: Option<Duration>,
     last_post_skip_lag: Option<Duration>,
@@ -321,6 +324,9 @@ impl PresentDrain {
             floor: Duration::ZERO,
             steady_lags: [Duration::ZERO; FLOOR_LOWER_CONFIRM_FRAMES as usize],
             steady_lag_len: 0,
+            confirm_after_seq: 0,
+            deferred_after_seq: 0,
+            deferred_spike: false,
             failed_plateau: None,
             last_pre_skip_lag: None,
             last_post_skip_lag: None,
@@ -338,6 +344,7 @@ impl PresentDrain {
 
     pub(crate) fn restore_phase(&mut self, phase: DrainPhase) {
         self.phase = phase;
+        self.deferred_spike = false;
     }
 
     #[doc(hidden)]
@@ -383,6 +390,16 @@ impl PresentDrain {
         self.steady_lag_len = 0;
     }
 
+    #[inline]
+    fn reset_after_gap(&mut self) {
+        self.steady_lag_len = 0;
+        self.confirm_after_seq = self.confirm_after_seq.max(self.last_submitted_seq);
+        self.deferred_spike = false;
+        if matches!(self.phase, DrainPhase::Deferred { .. }) {
+            self.deferred_after_seq = self.deferred_after_seq.max(self.last_submitted_seq);
+        }
+    }
+
     fn push_steady_lag(&mut self, lag: Duration) -> Option<Duration> {
         let len = self.steady_lag_len as usize;
         if len < self.steady_lags.len() {
@@ -412,8 +429,10 @@ impl PresentDrain {
         self.head = 0;
         self.len = 0;
         self.reset_steady_lag_window();
-        let next_cooldown = self.phase.next_cooldown();
-        self.phase = DrainPhase::monitoring(0, next_cooldown);
+        self.confirm_after_seq = 0;
+        self.deferred_after_seq = 0;
+        self.deferred_spike = false;
+        self.phase = DrainPhase::monitoring(0, self.phase.next_cooldown());
     }
 
     /// Resets everything display-specific including `floor`, `min_seen_lag`, `failed_plateau`,
@@ -427,6 +446,9 @@ impl PresentDrain {
         self.min_seen_lag = None;
         self.floor = Duration::ZERO;
         self.reset_steady_lag_window();
+        self.confirm_after_seq = 0;
+        self.deferred_after_seq = 0;
+        self.deferred_spike = false;
         self.failed_plateau = None;
         self.last_pre_skip_lag = None;
         self.last_post_skip_lag = None;
@@ -544,7 +566,8 @@ impl PresentDrain {
                         self.drain_probes_inconclusive.saturating_add(1);
                     self.phase = DrainPhase::monitoring(0, next_cooldown);
                 }
-                DrainPhase::AwaitingProbe { .. } | DrainPhase::Deferred { .. } => {}
+                DrainPhase::Deferred { .. } => self.deferred_spike = false,
+                DrainPhase::AwaitingProbe { .. } => {}
             }
             return;
         };
@@ -555,6 +578,7 @@ impl PresentDrain {
 
         if entry.overran_cpu {
             self.reset_steady_lag_window();
+            self.deferred_spike = false;
             if let DrainPhase::AwaitingProbe {
                 after_seq,
                 next_cooldown,
@@ -569,13 +593,16 @@ impl PresentDrain {
             return;
         }
 
-        if let Some(confirmed) = self.push_steady_lag(lag) {
+        if entry.seq > self.confirm_after_seq
+            && let Some(confirmed) = self.push_steady_lag(lag)
+        {
             self.min_seen_lag = Some(self.min_seen_lag.map_or(confirmed, |m| m.min(confirmed)));
             self.floor = self.floor.min(confirmed);
         }
 
         let is_late = lag.saturating_sub(self.floor) > threshold;
         if !is_late && !matches!(self.phase, DrainPhase::AwaitingProbe { .. }) {
+            self.deferred_spike = false;
             self.failed_plateau = None;
             self.phase = DrainPhase::default();
             return;
@@ -607,13 +634,9 @@ impl PresentDrain {
                 };
             }
             DrainPhase::PendingSkip { .. } => {}
-            DrainPhase::Deferred { next_cooldown } => {
-                if self.above_plateau(lag, threshold) {
-                    self.phase = DrainPhase::Monitoring {
-                        consecutive_late: 1,
-                        cooldown_left: 0,
-                        next_cooldown,
-                    };
+            DrainPhase::Deferred { .. } => {
+                if entry.seq > self.deferred_after_seq {
+                    self.deferred_spike = self.above_plateau(lag, threshold);
                 }
             }
             DrainPhase::AwaitingProbe {
@@ -678,7 +701,7 @@ impl PresentDrain {
     /// Credits a rested gap (`Opportunity::Now`) as having already let the display drain at least
     /// one refresh.
     pub fn on_gap(&mut self) {
-        self.reset_steady_lag_window();
+        self.reset_after_gap();
         match self.phase {
             DrainPhase::PendingSkip {
                 lag_before,
@@ -742,7 +765,7 @@ impl PresentDrain {
                 target.saturating_duration_since(prev) >= natural_gap_threshold(hw_period)
             });
         if natural_gap {
-            self.reset_steady_lag_window();
+            self.reset_after_gap();
         }
         match self.phase {
             DrainPhase::PendingSkip {
@@ -757,6 +780,8 @@ impl PresentDrain {
                     && self.failed_plateau.is_some()
                     && !self.above_plateau(lag_before, late_threshold(hw_period))
                 {
+                    self.deferred_after_seq = self.last_submitted_seq;
+                    self.deferred_spike = false;
                     self.phase = DrainPhase::Deferred { next_cooldown };
                     return TickDecision::Draw;
                 }
@@ -781,9 +806,17 @@ impl PresentDrain {
                 }
                 TickDecision::Draw
             }
-            DrainPhase::Deferred { .. } => {
+            DrainPhase::Deferred { next_cooldown } => {
+                let spike = self.deferred_spike;
+                self.deferred_spike = false;
                 if interactive {
                     self.phase = DrainPhase::monitoring(0, MAX_COOLDOWN);
+                } else if spike {
+                    self.phase = DrainPhase::Monitoring {
+                        consecutive_late: 1,
+                        cooldown_left: 0,
+                        next_cooldown,
+                    };
                 }
                 TickDecision::Draw
             }
