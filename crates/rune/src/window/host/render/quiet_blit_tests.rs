@@ -674,3 +674,194 @@ fn partial_whole_present_drops_present_rect_without_kept_behind_telemetry() {
     assert!(present_unarmed.is_none());
     assert_eq!(why_unarmed, Some("many changed"));
 }
+
+#[test]
+fn unfocused_partial_cadence_probe_fails_closed_on_every_ineligible_input() {
+    use super::prepare::UnfocusedPartialCadenceProbe;
+
+    let valid = UnfocusedPartialCadenceProbe {
+        whole_none: true,
+        compositor_active: false,
+        visible: true,
+        not_rested: true,
+    };
+    assert!(valid.eligible());
+    assert!(!UnfocusedPartialCadenceProbe { whole_none: false, ..valid }.eligible());
+    assert!(!UnfocusedPartialCadenceProbe { compositor_active: true, ..valid }.eligible());
+    assert!(!UnfocusedPartialCadenceProbe { visible: false, ..valid }.eligible());
+    assert!(!UnfocusedPartialCadenceProbe { not_rested: false, ..valid }.eligible());
+}
+
+#[test]
+fn unfocused_partial_cadence_rearms_cold_renderer_and_preserves_quiet_blit_lease() {
+    use super::prepare::{
+        UnfocusedQuietArm, prepare_unfocused_partial_cadence,
+        prepare_unfocused_synthetic_quiet_blit,
+    };
+    use rune_render_core::damaged::retained::{
+        UNFOCUSED_RETAINED_RELEASE_AFTER, UnfocusedCadence,
+    };
+    use rune_render_core::damaged::{RetainedDamagePolicy, RetainedState};
+    use std::time::Duration;
+
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let size = (160u32, 96u32);
+    let mut rt = Runtime::new((), demo_view, (size.0 as f32, size.1 as f32), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let clear = rt.clear_color();
+    let t0 = crate::time::now();
+    let rect = [[0u32, 0, 32, 32]];
+
+    for copy_dst in [false, true] {
+        let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        renderer.set_fade_stops(rt.fade_stops());
+        renderer.core.set_window_focused_at(false, t0);
+        assert!(renderer.core.is_damage_suppressed_unfocused());
+
+        let make_target = |label: &'static str| {
+            let mut usage =
+                rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC;
+            if copy_dst {
+                usage |= rune_gpu::TextureUsages::COPY_DST;
+            }
+            let tex = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
+                label: Some(label),
+                size: rune_gpu::Extent3d {
+                    width: size.0,
+                    height: size.1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: rune_gpu::TextureDimension::D2,
+                format: OFFSCREEN_FORMAT,
+                usage,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&Default::default());
+            (tex, view)
+        };
+
+        // Empty damage and slow 500 ms caret-blink frames stay cold with zero allocation.
+        let t1 = t0 + Duration::from_secs(3);
+        assert_eq!(
+            prepare_unfocused_partial_cadence(
+                &renderer, &gpu.device, &[], clear, size, OFFSCREEN_FORMAT, copy_dst, t1,
+            ),
+            UnfocusedQuietArm::Rejected("unfocused"),
+        );
+        for t in [t1, t1 + Duration::from_millis(500)] {
+            assert_eq!(
+                prepare_unfocused_partial_cadence(
+                    &renderer, &gpu.device, &rect, clear, size, OFFSCREEN_FORMAT, copy_dst, t,
+                ),
+                UnfocusedQuietArm::Rejected("unfocused"),
+            );
+            assert_eq!(renderer.damage_drawn(), Err("unfocused"));
+            assert!(!renderer.core.has_retained_damage());
+        }
+        assert!(matches!(
+            renderer.core.lock_damage().retained,
+            RetainedState::UnfocusedCadence(UnfocusedCadence::Observed { since, .. }) if since == t0
+        ));
+
+        // Frame 2 (100 ms gap): primes directly without allocating.
+        let t2 = t1 + Duration::from_millis(600);
+        assert_eq!(
+            prepare_unfocused_partial_cadence(
+                &renderer, &gpu.device, &rect, clear, size, OFFSCREEN_FORMAT, copy_dst, t2,
+            ),
+            UnfocusedQuietArm::ArmedDirectly,
+        );
+        assert!(!renderer.core.has_retained_damage());
+        let (_, view2) = make_target("cadence-prime");
+        renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, size);
+        let mut enc2 = gpu.device.create_command_encoder(&Default::default());
+        assert!(renderer.draw_armed(&mut enc2, &view2));
+        assert_eq!(renderer.damage_drawn(), Ok(KeptDraw::Whole));
+        renderer.submit(&gpu.queue, enc2);
+
+        // Frame 3 (100 ms gap): allocates and installs `Behind` with `cadence_keep_until = t3 + 2 s`.
+        let t3 = t2 + Duration::from_millis(100);
+        assert_eq!(
+            prepare_unfocused_partial_cadence(
+                &renderer, &gpu.device, &rect, clear, size, OFFSCREEN_FORMAT, copy_dst, t3,
+            ),
+            UnfocusedQuietArm::ArmedDirectly,
+        );
+        assert!(renderer.core.has_retained_damage());
+        let (_, view3) = make_target("cadence-alloc");
+        let mut enc3 = gpu.device.create_command_encoder(&Default::default());
+        assert!(renderer.draw_armed(&mut enc3, &view3));
+        assert_eq!(renderer.damage_drawn(), Ok(KeptDraw::Whole));
+        renderer.submit(&gpu.queue, enc3);
+        assert!(renderer.core.lock_damage().retained.is_current());
+        assert!(!renderer.core.is_damage_suppressed_unfocused());
+        assert!(renderer.core.is_damage_sustained_unfocused_at(t3));
+
+        // Cadence lease keeps retained damage alive until 2 s idle, then drops to `ColdUnfocused`.
+        assert!(!renderer.core.trim_unfocused_resources(
+            t3 + UNFOCUSED_RETAINED_RELEASE_AFTER - Duration::from_millis(1),
+        ));
+        // Synthetic quiet-blit probe respects active `cadence_keep_until` past `t0 + 2 s` without
+        // evicting the live `Current` texture or resetting `unfocused_since`.
+        let quiet_at = t3 + Duration::from_millis(500);
+        assert_eq!(
+            prepare_unfocused_synthetic_quiet_blit(
+                &renderer,
+                &gpu.device,
+                &[[0, 0, 1, 1]],
+                clear,
+                size,
+                OFFSCREEN_FORMAT,
+                copy_dst,
+                quiet_at,
+            ),
+            UnfocusedQuietArm::NotApplicable,
+        );
+        assert!(matches!(
+            renderer.core.lock_damage().retained,
+            RetainedState::Current {
+                unfocused_since,
+                cadence_keep_until,
+                ..
+            } if unfocused_since == Some(t0)
+                && cadence_keep_until == Some(quiet_at + UNFOCUSED_RETAINED_RELEASE_AFTER)
+        ));
+        assert!(renderer.core.is_damage_sustained_unfocused_at(quiet_at));
+
+        // Subsequent partial frame now renders `KeptDraw::Partial`, and 2 s idle after `quiet_at`
+        // releases retained damage cleanly while preserving `unfocused_since == t0`.
+        renderer.arm_damage_culled_with_synthetic(
+            &gpu.device, &gpu.queue, &rt.instances, &rect, clear, size, OFFSCREEN_FORMAT, copy_dst, false,
+        );
+        let (_, view4) = make_target("cadence-partial");
+        let mut enc4 = gpu.device.create_command_encoder(&Default::default());
+        assert!(renderer.draw_armed(&mut enc4, &view4));
+        assert_eq!(renderer.damage_drawn(), Ok(KeptDraw::Partial));
+        renderer.submit(&gpu.queue, enc4);
+        assert!(renderer.core.trim_unfocused_resources(quiet_at + UNFOCUSED_RETAINED_RELEASE_AFTER));
+        assert!(!renderer.core.has_retained_damage());
+        assert!(matches!(
+            renderer.core.lock_damage().retained,
+            RetainedState::ColdUnfocused { since } if since == t0
+        ));
+
+        // Apple TBDR and Mobile TBDR > 8 MiB remain rejected with zero allocation.
+        renderer.core.lock_damage().policy = RetainedDamagePolicy::AppleTbdr;
+        assert_eq!(
+            prepare_unfocused_partial_cadence(
+                &renderer, &gpu.device, &rect, clear, (5120, 2696), OFFSCREEN_FORMAT, copy_dst, t3,
+            ),
+            UnfocusedQuietArm::Rejected("apple tbdr size"),
+        );
+        renderer.core.lock_damage().policy = RetainedDamagePolicy::MobileTbdr;
+        assert_eq!(
+            prepare_unfocused_partial_cadence(
+                &renderer, &gpu.device, &rect, clear, (2048, 1280), OFFSCREEN_FORMAT, copy_dst, t3,
+            ),
+            UnfocusedQuietArm::Rejected("unfocused"),
+        );
+        assert!(!renderer.core.has_retained_damage());
+    }
+}
