@@ -10,9 +10,9 @@ use crate::avif;
 use crate::header::{bmff, jxl_probe};
 use crate::heif;
 use crate::jxl;
-#[cfg(all(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "svg-raster"), feature = "gif"))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "gif"))]
 mod gif;
-#[cfg(all(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "svg-raster"), feature = "jpeg"))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "jpeg"))]
 pub(crate) mod jpeg;
 pub(crate) mod orient;
 #[cfg(feature = "png")]
@@ -20,7 +20,7 @@ mod png;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod queue;
 mod raster;
-#[cfg(all(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "svg-raster"), feature = "webp"))]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp"))]
 mod webp;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) use queue::{
@@ -30,7 +30,7 @@ pub(crate) use queue::{
 pub(crate) use png::decode_png_rgba;
 #[cfg(feature = "png")]
 pub(crate) use png::png_filter_overhead;
-#[cfg(feature = "svg-raster")]
+#[cfg(all(feature = "svg-raster", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 pub(crate) use raster::decode_svg_embedded_raster;
 #[cfg(any(
     feature = "png",

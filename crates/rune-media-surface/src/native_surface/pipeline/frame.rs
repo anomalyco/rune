@@ -682,7 +682,7 @@ fn bind_group(
     })
 }
 
-#[cfg(all(test, feature = "wgsl-compiler"))]
+#[cfg(all(test, feature = "wgsl-compiler", not(target_arch = "wasm32")))]
 mod abi_tests {
     use super::Uniforms;
 

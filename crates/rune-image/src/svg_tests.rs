@@ -258,7 +258,7 @@ fn svg_clamps_non_zero_raster_size_and_refuses_huge_patterns_and_embedded_raster
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><image width="8" height="8" href="data:image/png;base64,{b64}"/></svg>"#
     );
     assert!(svg_rgba(ok_doc.as_bytes(), 8).is_ok());
-    #[cfg(feature = "svg-raster")]
+    #[cfg(all(feature = "svg-raster", not(all(target_arch = "wasm32", target_os = "unknown"))))]
     {
         let cover = svg_rgba_cover(ok_doc.as_bytes(), 8).unwrap();
         assert_eq!(pixel_at(&cover, 8, 4, 4), [255, 0, 0, 255]);

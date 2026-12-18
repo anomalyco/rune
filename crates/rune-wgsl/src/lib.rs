@@ -11,21 +11,24 @@
 
 pub mod ast;
 pub mod check;
+#[cfg(feature = "hlsl")]
 pub mod hlsl;
 pub mod lexer;
+#[cfg(feature = "msl")]
 pub mod msl;
 pub mod parser;
+#[cfg(feature = "spv")]
 pub mod spv;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "hlsl", feature = "spv"))]
 mod compositor_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "hlsl"))]
 mod hlsl_interp_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "spv"))]
 mod lexer_ast_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "hlsl", feature = "msl", feature = "spv"))]
 mod matrix_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "hlsl", feature = "msl", feature = "spv"))]
 mod tests;
 
 use std::fmt;
@@ -34,9 +37,12 @@ pub use check::{
     ConstValue, EntryPointInfo, EntryPointIo, FieldBinding, FieldLayout, GlobalBindingInfo,
     InterpolationSampling, InterpolationType, Scalar, StructLayout, Type, ValidatedModule,
 };
+#[cfg(feature = "hlsl")]
 pub use hlsl::{HlslOptions, HlslOutput};
 pub use lexer::Span;
+#[cfg(feature = "msl")]
 pub use msl::{MslBindTarget, MslOptions, MslOutput};
+#[cfg(feature = "spv")]
 pub use spv::SpvOptions;
 
 /// WGSL shader stage.
@@ -127,18 +133,21 @@ pub fn struct_layout(module: &ValidatedModule, name: &str) -> Option<StructLayou
 }
 
 /// Translates WGSL `source` to MSL 2.3–3.1 source matching `metal/layout.rs` slot assignments.
+#[cfg(feature = "msl")]
 pub fn compile_to_msl(source: &str, options: &MslOptions) -> Result<MslOutput, WgslError> {
     let module = parse_and_validate_with_caps(source, WgslCapabilities::all())?;
     msl::emit_msl(&module, options)
 }
 
 /// Translates WGSL `source` to HLSL SM 5.1 source matching `Dx12PipelineLayout` register bindings.
+#[cfg(feature = "hlsl")]
 pub fn compile_to_hlsl(source: &str, options: &HlslOptions) -> Result<HlslOutput, WgslError> {
     let module = parse_and_validate_with_caps(source, WgslCapabilities::all())?;
     hlsl::emit_hlsl(&module, options)
 }
 
 /// Translates WGSL `source` to a Vulkan 1.1-conformant SPIR-V 1.3 binary word vector.
+#[cfg(feature = "spv")]
 pub fn compile_to_spv(source: &str, options: &SpvOptions) -> Result<Vec<u32>, WgslError> {
     let module = parse_and_validate_with_caps(source, WgslCapabilities::all())?;
     spv::emit_spv(&module, options)

@@ -12,12 +12,13 @@ mod io;
 mod matrix;
 mod ops;
 mod order;
-#[cfg(test)]
+#[cfg(all(test, feature = "hlsl", feature = "msl", feature = "spv"))]
 mod order_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "spv"))]
 mod soundness_tests;
 
 pub use io::{EntryPointIo, InterpolationSampling, InterpolationType};
+#[cfg(any(feature = "hlsl", feature = "msl"))]
 pub(crate) use io::is_integer_io_type;
 use super::{WgslCapabilities, WgslError, WgslStage};
 
@@ -186,6 +187,7 @@ pub struct ValidatedModule {
     pub(crate) overrides: BTreeMap<String, (Type, Option<ConstValue>)>,
     pub(crate) entry_points: Vec<EntryPointInfo>,
     pub(crate) globals: Vec<GlobalBindingInfo>,
+    #[cfg_attr(not(any(feature = "hlsl", feature = "msl", feature = "spv")), allow(dead_code))]
     pub(crate) aliases: HashMap<String, Type>,
 }
 
@@ -202,6 +204,7 @@ impl ValidatedModule {
         self.structs.get(name)
     }
 
+    #[cfg_attr(not(any(feature = "hlsl", feature = "msl", feature = "spv")), allow(dead_code))]
     pub(crate) fn struct_layout_for(&self, name: &str, is_uniform: bool) -> Option<&StructLayout> {
         if is_uniform {
             self.uniform_structs.get(name).or_else(|| self.structs.get(name))
@@ -230,6 +233,7 @@ impl ValidatedModule {
         self.const_value(name)?.as_u32()
     }
 
+    #[cfg_attr(not(any(feature = "msl", feature = "spv")), allow(dead_code))]
     pub(crate) fn eval_const_u32(&self, expr: &Expr) -> Option<u32> {
         eval::eval_const_in(&self.consts, expr, None, Span::default(), 0).ok()?.as_u32()
     }

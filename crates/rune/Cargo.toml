@@ -177,7 +177,7 @@ windows-system-material = ["desktop-shell", "rune-runtime/windows-system-materia
 # probing, or thumbnails). Implied by `media`. Enable with `default-features = false` when an app
 # pushes its own frames without media playback; `SurfaceFit`, `SurfacePlace`, and `ColorInfo` stay
 # available via `rune-image` even when both features are off.
-native-surface = ["full-runtime", "dep:rune-media-surface", "rune-media-surface/web-surface", "rune-render-core/media", "rune-render-fx?/media", "rune-el/media", "rune-runtime/media", "rune-runtime-paint/media", "rune-host/native-surface", "rune-devtools/native-surface"]
+native-surface = ["full-runtime", "dep:rune-media-surface", "rune-render-core/media", "rune-render-fx?/media", "rune-el/media", "rune-runtime/media", "rune-runtime-paint/media", "rune-host/native-surface", "rune-devtools/native-surface"]
 # Video and audio playback (`Player`, `AudioOutput`, `AudioClip`, `Recorder`), media probing and
 # thumbnails (`probe_media`, `Thumbnails`), plus `native-surface` (`El::video`) via `rune-media-av`
 # and `rune-media-surface`. On by default; disable with `default-features = false` when an app
@@ -231,12 +231,16 @@ web-browser = ["text-full", "icons", "rune-image/web-browser", "rune-text/web-br
 # WebVTT text tracks, Picture-in-Picture, `requestVideoFrameCallback`, or web `Recorder`.
 # Implied by `web-video`. No effect on native targets.
 web-audio = ["media", "rune-media-av?/web-audio"]
+# Web (`wasm32-unknown-unknown`): compile `SurfaceRenderer`, `SurfaceImporter`, `ExternalSurface`,
+# and `video.wgsl` so CPU `ByteFrame` native surfaces render on WebGPU without browser `<video>`
+# or DOM external-image bindings (`web-video`). Implied by `web-video`. No effect on native.
+web-surface = ["native-surface", "rune-media-surface?/web-surface", "rune-host/web-surface"]
 # Web (`wasm32`): play video and audio (`Player`) through hidden `<video>`/`<audio>` elements
 # and composite decoded video frames in Rune's GPU video pass (WebGPU and WebGL2). Off (for
 # example with `default-features = false`), `SurfaceRenderer`, `video.wgsl` and the web video
 # backend are omitted so size-constrained web builds pay zero bytes (enabling `web-audio` alone
 # keeps `<audio>` playback). No effect on native targets.
-web-video = ["web-audio", "media", "rune-media-surface?/web-video", "rune-media-av?/web-video", "rune-runtime/web-video", "rune-runtime-paint/web-video", "rune-host/web-video"]
+web-video = ["web-audio", "web-surface", "media", "rune-media-surface?/web-video", "rune-media-av?/web-video", "rune-runtime/web-video", "rune-runtime-paint/web-video", "rune-host/web-video"]
 # Multi-frame animated image decoding, frame timing, background streaming (`rune-anim`), WebCodecs
 # browser animation helpers, and attached `AnimationControl` playback for GIF, WebP, and APNG via
 # `rune-image/animated`. On by default and not implied by `png`, `gif`, `webp`, or `web-browser`;

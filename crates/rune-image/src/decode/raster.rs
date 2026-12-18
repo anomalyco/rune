@@ -302,9 +302,9 @@ pub(super) fn decode_still_raster_with_limits(
     )))
 }
 
-/// Cross-platform decoder for embedded `data:image/{png,jpeg,gif,webp}` rasters inside SVG
-/// documents (works identically on native and browser `wasm32` when `svg-raster` is enabled).
-#[cfg(feature = "svg-raster")]
+/// Decodes embedded `data:image/{png,jpeg,gif,webp}` rasters inside SVG documents when `svg-raster`
+/// is enabled (omitted on browser `wasm32`, matching the `jpeg`/`gif`/`webp` codec contract).
+#[cfg(all(feature = "svg-raster", not(all(target_arch = "wasm32", target_os = "unknown"))))]
 pub(crate) fn decode_svg_embedded_raster(
     bytes: &[u8],
     budget: ImageLimits,
