@@ -387,6 +387,34 @@ fn hebrew_digits_short_english_keeps_rtl_alignment_before_fill() {
     }
 }
 
+fn detach_sole_owned(ts: &mut TextSystem, pl: &Rc<ParagraphLayout>, label: &str) {
+    // Use `remove_for_inplace` rather than `paragraphs.clear()` so the memory-gauge tracker does
+    // not attach a detached `Weak` to `pl.paragraphs` while the caller still holds `pl`.
+    assert_eq!(ts.paragraphs.len(), 1, "{label}: expected sole cache entry");
+    let key = *ts.paragraphs.keys().next().expect("sole cache key");
+    let removed = ts
+        .paragraphs
+        .remove_for_inplace(&key)
+        .expect("cached entry");
+    assert!(
+        Rc::ptr_eq(&removed.value, pl),
+        "{label}: cached entry must match layout"
+    );
+    drop(removed);
+    ts.last_paragraphs = None;
+    ts.flush_retired_paragraphs();
+    assert_eq!(
+        (
+            Rc::strong_count(pl),
+            Rc::weak_count(pl),
+            Rc::strong_count(&pl.paragraphs),
+            Rc::weak_count(&pl.paragraphs),
+        ),
+        (1, 0, 1, 0),
+        "{label}: layout and paragraph vec must be uniquely owned with zero weak refs"
+    );
+}
+
 #[test]
 fn owned_rebreak_preserves_shaped_hint_at_threshold_and_when_partially_waiting() {
     let style = TextStyle::new(14.0, 400.0).lh(20.0);
@@ -404,10 +432,7 @@ fn owned_rebreak_preserves_shaped_hint_at_threshold_and_when_partially_waiting()
             &label,
         );
         settle_in_place(&mut ts_own, &mut p0, &label);
-        ts_own.paragraphs.clear();
-        ts_own.last_paragraphs = None;
-        ts_own.flush_retired_paragraphs();
-        assert_eq!(Rc::strong_count(&p0), 1, "{label}: must be uniquely owned");
+        detach_sole_owned(&mut ts_own, &p0, &label);
 
         let _ = layout::take_shaped_rebreaks();
         let p1 = expect_pl(
@@ -498,10 +523,7 @@ fn owned_rebreak_preserves_shaped_hint_at_threshold_and_when_partially_waiting()
     assert!(w0.paragraphs.len() >= min);
     assert!(w0.shaped_record_hint() < min);
     let waiting_before = w0.paragraphs.iter().filter(|p| !p.is_shaped()).count();
-    ts_w.paragraphs.clear();
-    ts_w.last_paragraphs = None;
-    ts_w.flush_retired_paragraphs();
-    assert_eq!(Rc::strong_count(&w0), 1);
+    detach_sole_owned(&mut ts_w, &w0, "partial-300");
     let w1 = expect_pl(
         ts_w.layout_text_owned(
             &spec_w,
