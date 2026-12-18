@@ -327,6 +327,34 @@ impl<S: 'static> crate::App<S> {
         self
     }
 
+    /// Sets the per-window `(max_bytes, max_entries)` cold memo retention cap for offscreen
+    /// `virtual_rows` entries (default `512 KiB` / `256` on desktop; `256 KiB` / `64` on
+    /// `wasm32`, `ios`, and `android`).
+    ///
+    /// Values clamp to the platform's general cold memo ceiling (`16 MiB` / `8,192` on desktop;
+    /// `2 MiB` / `256` on `wasm32`, `ios`, and `android`). Cold virtual-row memos stay isolated
+    /// from the tab/view SLRU pool and ghost ring, evict immediately when their row is removed
+    /// from its list, and still drain to zero on idle rest and [`Tx::request_cold_trim`]. Passing
+    /// `0` for either bound disables cold retention for virtual rows. Apps with nested memoized
+    /// rows across multiple warm tabs (such as Markdown transcripts) can raise this above the
+    /// compact default (for example, `(4 << 20, 2048)` on desktop) to avoid evicting unmounted
+    /// tab rows on every switch.
+    ///
+    /// ```
+    /// use rune::{App, AppSpec, Env, el};
+    ///
+    /// let spec = AppSpec::new("rows", (640.0, 480.0), || (), |_: &(), _| el());
+    /// let rt = App::new(spec)
+    ///     .virtual_row_cold_budget(128 << 10, 64)
+    ///     .headless_runtime((640.0, 480.0), Env::default());
+    /// assert_eq!(rt.virtual_row_cold_budget(), (128 << 10, 64));
+    /// ```
+    pub fn virtual_row_cold_budget(mut self, max_bytes: u64, max_entries: usize) -> Self {
+        self.runtime.virtual_row_cold_budget =
+            rune_el::memo::clamp_virtual_row_cold_budget(max_bytes, max_entries);
+        self
+    }
+
     /// Opts into capturing `file:line:col` source locations into [`crate::PanicReport::location`]
     /// when panic recovery ([`Self::recover_panics`], [`Self::recover_panics_with`], or
     /// [`Self::on_panic`]) catches a panic (default `false`).

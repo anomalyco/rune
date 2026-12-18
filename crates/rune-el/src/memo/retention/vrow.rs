@@ -5,7 +5,7 @@
 //! rows.
 
 use super::super::{ColdEvictItem, EntryKey, MemoCache};
-use super::entry_cold_bytes;
+use super::{COLD_MAX_BYTES, COLD_MAX_ENTRIES, entry_cold_bytes};
 
 /// Maximum number of offscreen `virtual_rows` (`e.virtual_row != 0`) cold memo entries retained
 /// outside the tab/view SLRU pool.
@@ -21,11 +21,93 @@ use super::entry_cold_bytes;
 #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 #[doc(hidden)] pub const VIRTUAL_ROW_COLD_MAX_BYTES: u64 = 256 << 10;
 
+/// Clamps a requested `(max_bytes, max_entries)` cold virtual-row memo budget to the platform's
+/// general cold memo ceiling (`0..=COLD_MAX_BYTES`, `0..=COLD_MAX_ENTRIES`).
+#[inline]
+#[doc(hidden)] pub fn clamp_virtual_row_cold_budget(max_bytes: u64, max_entries: usize) -> (u64, usize) {
+    (max_bytes.min(COLD_MAX_BYTES), max_entries.min(COLD_MAX_ENTRIES))
+}
+
+/// Per-[`MemoCache`] bounded cap for cold offscreen `virtual_rows` (`e.virtual_row != 0`) entries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)] pub struct VirtualRowColdBudget {
+    pub(super) max_bytes: u64,
+    pub(super) max_entries: usize,
+}
+
+impl Default for VirtualRowColdBudget {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            max_bytes: VIRTUAL_ROW_COLD_MAX_BYTES,
+            max_entries: VIRTUAL_ROW_COLD_MAX_ENTRIES,
+        }
+    }
+}
+
+impl VirtualRowColdBudget {
+    #[inline]
+    fn clamped(max_bytes: u64, max_entries: usize) -> Self {
+        let (max_bytes, max_entries) = clamp_virtual_row_cold_budget(max_bytes, max_entries);
+        Self { max_bytes, max_entries }
+    }
+}
+
 /// Cap on queued dropped virtual-row tags per commit so bulk clears stay O(1) memory while
 /// letting the compact virtual-row cold cap evict any remaining entries.
 const MAX_DROPPED_VIRTUAL_TAGS: usize = 1024;
 
 impl MemoCache {
+    /// Returns the active `(max_bytes, max_entries)` cold retention cap for offscreen
+    /// `virtual_rows` (`e.virtual_row != 0`) memo entries.
+    #[inline]
+    #[doc(hidden)] pub const fn virtual_row_cold_budget(&self) -> (u64, usize) {
+        (self.virtual_row_cold_budget.max_bytes, self.virtual_row_cold_budget.max_entries)
+    }
+
+    /// Updates the `(max_bytes, max_entries)` cold retention cap for offscreen `virtual_rows`
+    /// (`e.virtual_row != 0`) memo entries, clamping to `(COLD_MAX_BYTES, COLD_MAX_ENTRIES)`.
+    ///
+    /// When either limit shrinks below currently retained cold virtual-row entries, immediately
+    /// evicts oldest unpinned cold virtual-row entries down to the new cap, resyncs gauges, and
+    /// returns `true` so callers can prune matching `MemoReuseCache` spans.
+    #[doc(hidden)] pub fn set_virtual_row_cold_budget(
+        &mut self,
+        max_bytes: u64,
+        max_entries: usize,
+    ) -> bool {
+        let next = VirtualRowColdBudget::clamped(max_bytes, max_entries);
+        let prev = self.virtual_row_cold_budget;
+        self.virtual_row_cold_budget = next;
+        let shrank = next.max_bytes < prev.max_bytes || next.max_entries < prev.max_entries;
+        if !shrank || self.is_empty() {
+            return false;
+        }
+        let mut cold_count = 0usize;
+        let mut cold_bytes = 0u64;
+        for e in self.entries.values().chain(self.digest_entries.values()) {
+            if e.cold.cold_since != 0 && e.virtual_row != 0 {
+                cold_count += 1;
+                cold_bytes = cold_bytes.saturating_add(entry_cold_bytes(e));
+            }
+        }
+        if cold_count <= next.max_entries && cold_bytes <= next.max_bytes {
+            return false;
+        }
+        let before = cold_count;
+        self.evict_cold_virtual_rows(
+            &mut cold_count,
+            &mut cold_bytes,
+            next.max_entries,
+            next.max_bytes,
+        );
+        if cold_count == before {
+            return false;
+        }
+        self.sync_gauges();
+        true
+    }
+
     /// Marks `tag` (`virtual_row_tag(list_path, row_key)`) as dropped by its virtual list during
     /// the active commit so cold entries for that row evict immediately in `keep_since` (still
     /// keeping any entry that remained live on `e.pass >= since`).

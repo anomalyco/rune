@@ -158,6 +158,7 @@ pub use verify::{
     #[doc(hidden)] pub dropped_virtual_rows: rune_core::HashSet<u64>,
     #[doc(hidden)] pub cold_evict_scratch: Vec<ColdEvictItem>,
     #[doc(hidden)] pub ghost: retention::GhostRing,
+    #[doc(hidden)] pub virtual_row_cold_budget: retention::VirtualRowColdBudget,
     #[doc(hidden)] pub present_len: usize,
     #[doc(hidden)] pub pass: u64,
     #[doc(hidden)] pub last_since: u64,
@@ -231,6 +232,7 @@ impl MemoCache {
             keep_epoch: self.keep_epoch,
             hits: self.hits,
             misses: self.misses,
+            virtual_row_cold_budget: self.virtual_row_cold_budget,
             #[cfg(debug_assertions)]
             verify_mode: self.verify_mode,
             #[cfg(debug_assertions)]
@@ -739,6 +741,8 @@ fn keep_nested_rows(cache: &mut MemoCache, ids: &mut Vec<(EntryKey, u64)>, pass:
     });
 }
 
-#[doc(hidden)] pub use retention::vrow::{VIRTUAL_ROW_COLD_MAX_BYTES, VIRTUAL_ROW_COLD_MAX_ENTRIES};
+#[doc(hidden)] pub use retention::vrow::{
+    VIRTUAL_ROW_COLD_MAX_BYTES, VIRTUAL_ROW_COLD_MAX_ENTRIES, clamp_virtual_row_cold_budget,
+};
 
 #[doc(hidden)] pub use built::el_has_retained;

@@ -37,6 +37,7 @@ fn configured_app() -> App<Seen> {
         .font_smoothing(FontSmoothing::Off)
         .emoji_family("Twemoji")
         .max_native_materials(6)
+        .virtual_row_cold_budget(128 << 10, 128)
         .reveal_fps(30.0)
         .wheel_glide(false)
         .wheel_curve(crate::WheelCurve::FastStart)
@@ -75,6 +76,7 @@ fn headless_runtime_applies_every_runtime_config_field() {
     assert_eq!(rt.font_smoothing(), FontSmoothing::Off);
     assert_eq!(rt.emoji_family(), Some("Twemoji"));
     assert_eq!(rt.max_native_materials(), 6);
+    assert_eq!(rt.virtual_row_cold_budget(), (128 << 10, 128));
     assert_eq!(rt.reveal_fps(), 30.0);
     assert!(!rt.wheel_glide());
     assert_eq!(rt.wheel_curve(), crate::WheelCurve::FastStart);
@@ -121,6 +123,10 @@ fn runtime_config_defaults_match_app_and_overlay() {
     assert!(cfg.respect_user_font_smoothing);
     assert_eq!(cfg.emoji_family, None);
     assert_eq!(cfg.max_native_materials, rune_el::system_material::MAX_NATIVE_MATERIALS);
+    assert_eq!(
+        cfg.virtual_row_cold_budget,
+        (rune_el::memo::VIRTUAL_ROW_COLD_MAX_BYTES, rune_el::memo::VIRTUAL_ROW_COLD_MAX_ENTRIES),
+    );
     assert_eq!(cfg.reveal_fps, 0.0);
     assert!(cfg.wheel_glide);
     assert_eq!(cfg.wheel_curve, crate::WheelCurve::Chromium);

@@ -184,6 +184,7 @@ impl<S: 'static> Default for RuntimeConfig<S> {
     #[doc(hidden)] pub family_features: crate::text::FamilyFeatureMap,
     #[doc(hidden)] pub lazy_pua_fonts: Vec<&'static [&'static [u8]]>,
     #[doc(hidden)] pub max_native_materials: usize,
+    #[doc(hidden)] pub virtual_row_cold_budget: (u64, usize),
     #[doc(hidden)] pub wheel_glide: bool,
     #[doc(hidden)] pub wheel_curve: crate::WheelCurve,
     #[doc(hidden)] pub wheel_line: Option<f32>,
@@ -270,6 +271,10 @@ fn default_core_config() -> CoreConfig {
         family_features: crate::text::FamilyFeatureMap::new(),
         lazy_pua_fonts: Vec::new(),
         max_native_materials: crate::MAX_NATIVE_MATERIALS,
+        virtual_row_cold_budget: (
+            crate::memo::VIRTUAL_ROW_COLD_MAX_BYTES,
+            crate::memo::VIRTUAL_ROW_COLD_MAX_ENTRIES,
+        ),
         wheel_glide: true,
         wheel_curve: crate::WheelCurve::Chromium,
         wheel_line: None,

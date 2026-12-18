@@ -12,7 +12,10 @@ use super::{Built, MemoCache};
 mod slru;
 #[doc(hidden)] pub mod vrow;
 
-#[doc(hidden)] pub use vrow::{VIRTUAL_ROW_COLD_MAX_BYTES, VIRTUAL_ROW_COLD_MAX_ENTRIES, note_dropped_virtual_row_active};
+#[doc(hidden)] pub use vrow::{
+    VIRTUAL_ROW_COLD_MAX_BYTES, VIRTUAL_ROW_COLD_MAX_ENTRIES, VirtualRowColdBudget,
+    clamp_virtual_row_cold_budget, note_dropped_virtual_row_active,
+};
 
 #[doc(hidden)] pub static MEMO_LIVE_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.memo.live");
 pub static MEMO_COLD_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.memo.cold");
@@ -408,7 +411,8 @@ impl MemoCache {
     /// Keeps memos used since pass `since` (live) and retains eligible unmounted memos within the
     /// bounded `(COLD_GRACE_COMMITS, COLD_MAX_ENTRIES, COLD_MAX_BYTES)` grace window for fast warm
     /// tab switches while isolating offscreen `virtual_rows` memos (`e.virtual_row != 0`) into
-    /// `(VIRTUAL_ROW_COLD_MAX_ENTRIES, VIRTUAL_ROW_COLD_MAX_BYTES)`.
+    /// this cache's virtual-row cold budget (defaulting to
+    /// `(VIRTUAL_ROW_COLD_MAX_BYTES, VIRTUAL_ROW_COLD_MAX_ENTRIES)`).
     ///
     /// `now_s` is one `RuntimeCore::now_clock()` sample stamped on entries that go cold in this
     /// pass, for native age expiry on `TrimUnused` (`NaN` leaves them unstamped). Returns `true`
@@ -456,8 +460,8 @@ impl MemoCache {
         self.keep_epoch = self.keep_epoch.wrapping_add(1).max(1);
         let epoch = self.keep_epoch;
         let before = self.entries.len() + self.digest_entries.len();
-        let vrow_max_entries = VIRTUAL_ROW_COLD_MAX_ENTRIES.min(max_cold);
-        let vrow_max_bytes = VIRTUAL_ROW_COLD_MAX_BYTES.min(max_cold_bytes);
+        let vrow_max_entries = self.virtual_row_cold_budget.max_entries.min(max_cold);
+        let vrow_max_bytes = self.virtual_row_cold_budget.max_bytes.min(max_cold_bytes);
         let mut dropped_tags = std::mem::take(&mut self.dropped_virtual_rows);
         let mut live_bytes = 0u64;
         let mut view_cold_count = 0usize;
@@ -481,7 +485,11 @@ impl MemoCache {
                 return false;
             }
             let is_vrow = e.virtual_row != 0;
-            if is_vrow && !dropped_tags.is_empty() && dropped_tags.contains(&e.virtual_row) {
+            if is_vrow
+                && (vrow_max_entries == 0
+                    || vrow_max_bytes == 0
+                    || (!dropped_tags.is_empty() && dropped_tags.contains(&e.virtual_row)))
+            {
                 return false;
             }
             let cap_bytes = if is_vrow { vrow_max_bytes } else { max_cold_bytes };
