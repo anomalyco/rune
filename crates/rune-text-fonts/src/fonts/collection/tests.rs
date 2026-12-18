@@ -432,6 +432,54 @@ fn fontconfig_ffi_masks_fc_index_low_16_bits_and_has_all_161_sorted_script_sampl
     assert!(script_sample(Script::from_bytes(*b"Zanb")).is_some());
 }
 
+#[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+#[test]
+fn fontconfig_ffi_arab_hebr_samples_and_otlayout_candidate_selection() {
+    use crate::fonts::system_fonts::fontconfig_ffi::{
+        capability_has_otlayout, script_sample, select_fallback_candidate,
+    };
+
+    let arab = script_sample(Script::from_bytes(*b"Arab")).expect("Arab sample");
+    assert_eq!(arab, "ابتثجحخدذرزسشصضطظعغفقكلمنهوي");
+    assert!(arab.chars().all(|c| ('\u{0621}'..='\u{064A}').contains(&c)));
+    assert!(arab.chars().all(|c| !('\u{0600}'..='\u{061A}').contains(&c)));
+
+    let hebr = script_sample(Script::from_bytes(*b"Hebr")).expect("Hebr sample");
+    assert_eq!(hebr, "אבגדהוזחטיכלמנסעפצקרשת");
+    assert!(hebr.chars().all(|c| ('\u{05D0}'..='\u{05EA}').contains(&c)));
+    assert!(hebr.chars().all(|c| !('\u{0591}'..='\u{05C7}').contains(&c)));
+
+    assert!(capability_has_otlayout("otlayout:arab", "arab"));
+    assert!(capability_has_otlayout("otlayout:DFLT otlayout:arab otlayout:latn", "arab"));
+    assert!(capability_has_otlayout("  otlayout:latn\totlayout:arab\n", "arab"));
+    for bad in [
+        "",
+        "   ",
+        "arab",
+        "otlayout:",
+        "otlayout:arabic",
+        "otlayout:arab2",
+        "otlayout:xarab",
+        "otlayout:arab:ext",
+        "notlayout:arab",
+        "otlayout:latn otlayout:deva",
+    ] {
+        assert!(!capability_has_otlayout(bad, "arab"), "must reject: {bad:?}");
+    }
+    assert!(!capability_has_otlayout("otlayout:arab", ""));
+    assert!(!capability_has_otlayout("otlayout:", ""));
+
+    // Skip absent families, prefer first present with otlayout:arab over earlier Unifont.
+    assert_eq!(select_fallback_candidate([(None, true), (Some(0), false), (Some(1), true), (Some(2), true)], true), Some(1));
+    // Fall back to first present candidate when none advertise otlayout:arab.
+    assert_eq!(select_fallback_candidate([(None, false), (Some(3), false), (Some(4), false)], true), Some(3));
+    // Empty or all-absent candidates return None.
+    assert_eq!(select_fallback_candidate([], true), None);
+    assert_eq!(select_fallback_candidate([(None, true), (None, false)], true), None);
+    // Without otlayout preference, return the first present candidate in Fontconfig order.
+    assert_eq!(select_fallback_candidate([(None, true), (Some(0), false), (Some(1), true)], false), Some(0));
+}
+
 /// Builds a synthetic SFNT with configurable `OS/2.fsSelection`, `post.italicAngle`, and optional
 /// `fvar` `slnt` axis `(min, default, max)`.
 fn build_slant_sfnt(

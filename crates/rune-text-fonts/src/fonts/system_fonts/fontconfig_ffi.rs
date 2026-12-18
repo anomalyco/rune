@@ -50,6 +50,7 @@ const FC_SPACING: &CStr = c"spacing";
 const FC_CHARSET: &CStr = c"charset";
 const FC_LANG: &CStr = c"lang";
 const FC_FONTFORMAT: &CStr = c"fontformat";
+const FC_CAPABILITY: &CStr = c"capability";
 
 struct FcLib {
     init_load_config: unsafe extern "C" fn() -> *mut FcConfig,
@@ -57,10 +58,9 @@ struct FcLib {
     config_destroy: unsafe extern "C" fn(*mut FcConfig),
     config_get_fonts: unsafe extern "C" fn(*mut FcConfig, c_int) -> *mut FcFontSet,
     config_substitute: unsafe extern "C" fn(*mut FcConfig, *mut FcPattern, c_int) -> FcBool,
+    default_substitute: unsafe extern "C" fn(*mut FcPattern),
     font_render_prepare:
         unsafe extern "C" fn(*mut FcConfig, *mut FcPattern, *mut FcPattern) -> *mut FcPattern,
-    font_match:
-        unsafe extern "C" fn(*mut FcConfig, *mut FcPattern, *mut FcResult) -> *mut FcPattern,
     font_sort: unsafe extern "C" fn(
         *mut FcConfig,
         *mut FcPattern,
@@ -135,8 +135,8 @@ fn fc_lib() -> Option<&'static FcLib> {
                 config_destroy: load_sym(handle, c"FcConfigDestroy")?,
                 config_get_fonts: load_sym(handle, c"FcConfigGetFonts")?,
                 config_substitute: load_sym(handle, c"FcConfigSubstitute")?,
+                default_substitute: load_sym(handle, c"FcDefaultSubstitute")?,
                 font_render_prepare: load_sym(handle, c"FcFontRenderPrepare")?,
-                font_match: load_sym(handle, c"FcFontMatch")?,
                 font_sort: load_sym(handle, c"FcFontSort")?,
                 font_set_destroy: load_sym(handle, c"FcFontSetDestroy")?,
                 pattern_create: load_sym(handle, c"FcPatternCreate")?,
@@ -548,20 +548,21 @@ impl FontconfigSystem {
         out
     }
 
-    fn sort_generic_families(&self, generic_name: &CStr) -> Vec<usize> {
+    fn for_each_sorted_family(
+        &self,
+        pat: &mut PatternGuard,
+        mut visit: impl FnMut(&'static FcLib, *const FcPattern, Option<usize>) -> bool,
+    ) {
         let (Some(lib), Some(config)) = (self.lib, self.config) else {
-            return Vec::new();
+            return;
         };
-        let Some(mut pat) = PatternGuard::new(lib) else {
-            return Vec::new();
-        };
-        pat.add_string(FC_FAMILY, generic_name);
-        // SAFETY: Valid dlopened libfontconfig handle and live non-null Fc* pointers.
+        // SAFETY: `config` and `pat.ptr` are live non-null handles from `lib`.
         unsafe {
             (lib.config_substitute)(config.as_ptr(), pat.ptr.as_ptr(), FC_MATCH_PATTERN);
+            (lib.default_substitute)(pat.ptr.as_ptr());
         }
         let mut result: FcResult = 0;
-        // SAFETY: Valid dlopened libfontconfig handle and live non-null Fc* pointers.
+        // SAFETY: `config` and `pat.ptr` are live non-null handles; `csp` may be null per docs.
         let raw_set = unsafe {
             (lib.font_sort)(
                 config.as_ptr(),
@@ -572,45 +573,61 @@ impl FontconfigSystem {
             )
         };
         let Some(set_ptr) = NonNull::new(raw_set) else {
-            return Vec::new();
+            return;
         };
         let _set = FontSetGuard { lib, ptr: set_ptr };
         if result != FC_RESULT_MATCH {
-            return Vec::new();
+            return;
         }
-        // SAFETY: Valid dlopened libfontconfig handle and live non-null Fc* pointers.
-        let nfont = unsafe { (*set_ptr.as_ptr()).nfont }.max(0) as usize;
-        // SAFETY: Valid dlopened libfontconfig handle and live non-null Fc* pointers.
-        let fonts_ptr = unsafe { (*set_ptr.as_ptr()).fonts };
+        // SAFETY: `set_ptr` points to a live `FcFontSet` owned by `_set`.
+        let (nfont, fonts_ptr) = unsafe {
+            ((*set_ptr.as_ptr()).nfont.max(0) as usize, (*set_ptr.as_ptr()).fonts)
+        };
         if fonts_ptr.is_null() {
-            return Vec::new();
+            return;
         }
-        let mut out = Vec::new();
         for i in 0..nfont {
-            // SAFETY: Valid dlopened libfontconfig handle and live non-null Fc* pointers.
+            // SAFETY: `i < nfont` and `fonts_ptr` holds `nfont` pattern pointers owned by `_set`.
             let font_pat = unsafe { *fonts_ptr.add(i) };
             if font_pat.is_null() {
                 continue;
             }
-            // SAFETY: Valid dlopened libfontconfig handle and live non-null Fc* pointers.
+            // SAFETY: `config`, `pat.ptr`, and `font_pat` are live and non-null.
             let prepared = unsafe {
                 (lib.font_render_prepare)(config.as_ptr(), pat.ptr.as_ptr(), font_pat)
             };
             let Some(prep) = PatternGuard::from_owned(lib, prepared) else {
                 continue;
             };
-            // SAFETY: Valid dlopened libfontconfig handle and live non-null Fc* pointers.
+            // SAFETY: `prep.ptr` is a live `FcPattern` owned by `prep`.
             let Some(name_cstr) = (unsafe { pat_get_cstr(lib, prep.ptr.as_ptr(), FC_FAMILY, 0) })
             else {
                 continue;
             };
-            let name = name_cstr.to_string_lossy();
-            if let Some(idx) = self.lookup_family_idx(&name)
+            let idx = self.lookup_family_idx(&name_cstr.to_string_lossy());
+            if !visit(lib, prep.ptr.as_ptr(), idx) {
+                break;
+            }
+        }
+    }
+
+    fn sort_generic_families(&self, generic_name: &CStr) -> Vec<usize> {
+        let Some(lib) = self.lib else {
+            return Vec::new();
+        };
+        let Some(mut pat) = PatternGuard::new(lib) else {
+            return Vec::new();
+        };
+        pat.add_string(FC_FAMILY, generic_name);
+        let mut out = Vec::new();
+        self.for_each_sorted_family(&mut pat, |_, _, idx| {
+            if let Some(idx) = idx
                 && !out.contains(&idx)
             {
                 out.push(idx);
             }
-        }
+            true
+        });
         out
     }
 
@@ -636,7 +653,7 @@ impl FontconfigSystem {
     }
 
     pub fn fallback_family_files(&self, script: Script, locale: Option<Language>) -> Vec<PathBuf> {
-        let (Some(lib), Some(config)) = (self.lib, self.config) else {
+        let Some(lib) = self.lib else {
             return Vec::new();
         };
         let key = FallbackKey::new(script, locale.as_ref());
@@ -651,27 +668,72 @@ impl FontconfigSystem {
         if let Some(ref cs) = char_guard {
             pat.add_charset(cs);
         }
-        // SAFETY: Valid dlopened libfontconfig handle and live non-null Fc* pointers.
-        unsafe {
-            (lib.config_substitute)(config.as_ptr(), pat.ptr.as_ptr(), FC_MATCH_PATTERN);
-        }
-        let mut result: FcResult = 0;
-        // SAFETY: Valid dlopened libfontconfig handle and live non-null Fc* pointers.
-        let matched = unsafe { (lib.font_match)(config.as_ptr(), pat.ptr.as_ptr(), &raw mut result) };
-        let Some(matched) = PatternGuard::from_owned(lib, matched) else {
-            return Vec::new();
-        };
-        if result != FC_RESULT_MATCH {
-            return Vec::new();
-        }
-        // SAFETY: Valid dlopened libfontconfig handle and live non-null Fc* pointers.
-        let Some(name_cstr) = (unsafe { pat_get_cstr(lib, matched.ptr.as_ptr(), FC_FAMILY, 0) })
-        else {
-            return Vec::new();
-        };
-        let name = name_cstr.to_string_lossy();
-        self.family_files(&name)
+        let required_tag = preferred_otlayout_tag(script);
+        let mut candidates = Vec::new();
+        self.for_each_sorted_family(&mut pat, |lib, prep, idx| {
+            let has_otlayout = idx.is_some()
+                && required_tag.is_some_and(|tag| {
+                    // SAFETY: `prep` is a live `FcPattern` valid for the duration of this callback.
+                    unsafe { pat_has_otlayout(lib, prep, tag) }
+                });
+            candidates.push((idx, has_otlayout));
+            !(idx.is_some() && (required_tag.is_none() || has_otlayout))
+        });
+        select_fallback_candidate(candidates, required_tag.is_some())
+            .map_or_else(Vec::new, |idx| Self::unique_paths(&self.families[idx]))
     }
+}
+
+/// Returns the preferred OpenType layout script tag for `script` when picking a fallback font.
+#[inline]
+fn preferred_otlayout_tag(script: Script) -> Option<&'static str> {
+    match script.to_bytes() {
+        [b'A', b'r', b'a', b'b'] => Some("arab"),
+        _ => None,
+    }
+}
+
+/// Returns `true` if `cap` (an `FC_CAPABILITY` string) contains `otlayout:<tag>` as an exact
+/// whitespace-delimited token.
+pub(crate) fn capability_has_otlayout(cap: &str, tag: &str) -> bool {
+    !tag.is_empty() && cap.split_whitespace().any(|tok| tok.strip_prefix("otlayout:") == Some(tag))
+}
+
+/// Selects the best fallback family from Fontconfig-sorted `(family_idx, has_otlayout)` candidates
+/// (`None` marks a family absent from `self.families`). Prefers the first present candidate with
+/// `has_otlayout` when `prefer_otlayout` is `true`, falling back to the first present candidate.
+pub(crate) fn select_fallback_candidate(
+    candidates: impl IntoIterator<Item = (Option<usize>, bool)>,
+    prefer_otlayout: bool,
+) -> Option<usize> {
+    let mut first_present: Option<usize> = None;
+    for (family_idx, has_otlayout) in candidates {
+        let Some(idx) = family_idx else {
+            continue;
+        };
+        if !prefer_otlayout || has_otlayout {
+            return Some(idx);
+        }
+        first_present.get_or_insert(idx);
+    }
+    first_present
+}
+
+unsafe fn pat_has_otlayout(lib: &'static FcLib, pat: *const FcPattern, tag: &str) -> bool {
+    let mut idx: c_int = 0;
+    while let Some(cap) =
+        // SAFETY: Caller guarantees `pat` is a live non-null `FcPattern` and `lib` is live.
+        unsafe { pat_get_cstr(lib, pat, FC_CAPABILITY, idx) }
+    {
+        if capability_has_otlayout(&cap.to_string_lossy(), tag) {
+            return true;
+        }
+        let Some(next) = idx.checked_add(1) else {
+            break;
+        };
+        idx = next;
+    }
+    false
 }
 
 /// Extracts the TrueType Collection face index from a Fontconfig/FreeType `FC_INDEX` integer.
@@ -690,9 +752,10 @@ pub fn script_sample(script: Script) -> Option<&'static str> {
         .map(|i| SCRIPT_SAMPLES[i].1)
 }
 
-/// Complete 161-script ISO 15924 representative sample table matching `fontique::script::SCRIPT_SAMPLES`.
+/// Complete 161-script ISO 15924 representative sample table (using ordinary letters for `Arab`
+/// and `Hebr` instead of leading marks/cantillation so Fontconfig matches real text fonts).
 pub const SCRIPT_SAMPLES: &[([u8; 4], &str)] = &[
-    (*b"Adlm", "𞤀𞤁𞤂𞤃"), (*b"Aghb", "𐔰𐔱𐔲𐔳"), (*b"Ahom", "𑜀𑜁𑜂𑜃"), (*b"Arab", "\u{600}\u{601}\u{602}\u{603}\u{604}؆؇؈؉؊؋؍؎؏\u{610}\u{611}"),
+    (*b"Adlm", "𞤀𞤁𞤂𞤃"), (*b"Aghb", "𐔰𐔱𐔲𐔳"), (*b"Ahom", "𑜀𑜁𑜂𑜃"), (*b"Arab", "ابتثجحخدذرزسشصضطظعغفقكلمنهوي"),
     (*b"Armi", "𐡀𐡁𐡂𐡃"), (*b"Armn", "ԱԲԳԴ"), (*b"Avst", "𐬀𐬁𐬂𐬃"), (*b"Bali", "\u{1b00}\u{1b01}\u{1b02}\u{1b03}ᬄᬅ"),
     (*b"Bamu", "ꚠꚡꚢꚣ"), (*b"Bass", "𖫐𖫑𖫒𖫓"), (*b"Batk", "ᯀᯁᯂᯃ"), (*b"Beng", "ঀ\u{981}ংঃঅআইঈ"),
     (*b"Bhks", "𑰀𑰁𑰂𑰃"), (*b"Bopo", "˪˫ㄅㄆㄇㄈ"), (*b"Brah", "𑀀\u{11001}𑀂𑀃𑀄𑀅"), (*b"Brai", "⠀⠁⠂⠃"),
@@ -704,7 +767,7 @@ pub const SCRIPT_SAMPLES: &[([u8; 4], &str)] = &[
     (*b"Ethi", "ሀሁሂሃሄህሆሇ"), (*b"Geor", "ႠႡႢႣႤႥႦႧ"), (*b"Glag", "ⰀⰁⰂⰃ"), (*b"Gong", "𑵠𑵡𑵢𑵣"),
     (*b"Gonm", "𑴀𑴁𑴂𑴃"), (*b"Goth", "𐌰𐌱𐌲𐌳"), (*b"Gran", "\u{11300}\u{11301}𑌂𑌃𑌅"), (*b"Grek", "ͰͱͲͳ͵Ͷͷͺ"),
     (*b"Gujr", "\u{a81}\u{a82}ઃઅઆઇ"), (*b"Guru", "\u{a01}\u{a02}ਃਅਆਇ"), (*b"Hang", "가"), (*b"Hani", "今"),
-    (*b"Hano", "ᜠᜡᜢᜣ"), (*b"Hatr", "𐣠𐣡𐣢𐣣"), (*b"Hebr", "\u{591}\u{592}\u{593}\u{594}\u{595}\u{596}\u{597}\u{598}"), (*b"Hira", "ぁあぃいぅうぇえ"),
+    (*b"Hano", "ᜠᜡᜢᜣ"), (*b"Hatr", "𐣠𐣡𐣢𐣣"), (*b"Hebr", "אבגדהוזחטיכלמנסעפצקרשת"), (*b"Hira", "ぁあぃいぅうぇえ"),
     (*b"Hluw", "𔐀𔐁𔐂𔐃"), (*b"Hmng", "𖬀𖬁𖬂𖬃"), (*b"Hmnp", "𞄀𞄁𞄂𞄃"), (*b"Hung", "𐲀𐲁𐲂𐲃"),
     (*b"Ital", "𐌀𐌁𐌂𐌃"), (*b"Java", "\u{a980}\u{a981}\u{a982}ꦃꦄ"), (*b"Kali", "꤀꤁꤂꤃"), (*b"Kana", "ァアィイゥウェエ"),
     (*b"Kawi", "\u{11f00}\u{11f01}𑼂𑼃𑼄"), (*b"Khar", "𐨀\u{10a01}\u{10a02}𐨐"), (*b"Khmr", "កខគឃងចឆជ"), (*b"Khoj", "𑈀𑈁𑈂𑈃"),
