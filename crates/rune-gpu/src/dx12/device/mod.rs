@@ -8,7 +8,7 @@ mod loader;
 pub use loader::{CommandSignatures, D3d12Lib, DeviceKey, supports_d3d12_placed_suballocation};
 
 use std::ptr;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use rune_win32::Win32::Foundation::{HWND, LUID};
@@ -732,14 +732,41 @@ impl Dx12Device {
             return Ok(types::PollStatus::Poll);
         };
 
-        let published = self.sync.reap_and_run_published_callbacks(completed);
-        if let Some((target, _)) = wait_target
-            && target > 0
-            && !self.sync.wait_active_callbacks(target, deadline)
-        {
-            return Err(types::PollError::Timeout);
+        let mut completed = completed;
+        let mut published;
+        loop {
+            if self.sync.removed.load(Ordering::Acquire) {
+                self.sync.fail_and_run_pending_maps_on_loss();
+                return Ok(types::PollStatus::Poll);
+            }
+            published = self.sync.reap_and_run_published_callbacks(completed);
+            let Some((target, _)) = wait_target else {
+                break;
+            };
+            if target == 0 {
+                break;
+            }
+            if !self.sync.wait_active_callbacks(target, deadline) {
+                return Err(types::PollError::Timeout);
+            }
+            let Some(now_done) = self.sync.fence.reached(&self.raw) else {
+                self.sync.fail_and_run_pending_maps_on_loss();
+                return Ok(types::PollStatus::Poll);
+            };
+            completed = completed.max(now_done);
+            let cb_cap = completed.min(self.sync.published_serial()).min(target);
+            if !self.sync.has_pending_callbacks_le(cb_cap) {
+                break;
+            }
+            if deadline.is_some_and(|end| rune_core::time::now() >= end) {
+                return Err(types::PollError::Timeout);
+            }
         }
-        if completed >= last_submitted && published >= last_submitted {
+        if completed >= last_submitted
+            && published >= last_submitted
+            && !self.sync.has_pending_callbacks_le(last_submitted)
+            && !self.sync.has_active_callbacks_le(last_submitted)
+        {
             Ok(types::PollStatus::QueueEmpty)
         } else if wait_target.is_some() {
             Ok(types::PollStatus::WaitSucceeded)

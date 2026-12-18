@@ -283,9 +283,73 @@ impl Dx12SyncState {
         self.pending_callbacks.load(Ordering::Acquire) > 0
     }
 
+    pub(crate) fn has_pending_callbacks_le(&self, max_serial: u64) -> bool {
+        if !self.has_pending_callbacks() {
+            return false;
+        }
+        let has_map = self
+            .map_callbacks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|c| c.submission <= max_serial);
+        has_map
+            || self
+                .work_callbacks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|c| c.submission <= max_serial)
+    }
+
+    #[inline]
+    pub(crate) fn has_active_callbacks_le(&self, max_serial: u64) -> bool {
+        self.callback_retires.has_active_le(max_serial)
+    }
+
     #[inline]
     pub(crate) fn published_serial(&self) -> u64 {
         self.published_serial.load(Ordering::Acquire)
+    }
+
+    /// Returns `(Some(callback), false)` to run inline only when no callback batch with
+    /// `<= target` is currently executing and no map or work-done callback with `<= target` is
+    /// queued; otherwise queues `callback` at `target` and returns `(None, !active)` so the
+    /// caller drains immediately only when no earlier batch is currently executing.
+    fn try_take_inline_work_done<F: FnOnce() + Send + 'static>(
+        &self,
+        target: u64,
+        callback: F,
+    ) -> (Option<F>, bool) {
+        // Hold `reap_lock` so a concurrent `reap_completed_inner` cannot sit between popping a
+        // callback and calling `callback_retires.begin()`. Check `callback_retires` BEFORE the
+        // queues so a concurrent `PendingDrainGuard::drop` (which re-queues before releasing its
+        // retire guard) cannot slip between the two checks.
+        let _reap_guard = self.reap_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let active = self.callback_retires.has_active_le(target);
+        let has_map = !active
+            && self.has_pending_callbacks()
+            && self
+                .map_callbacks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|c| c.submission <= target);
+        if !active && !has_map {
+            let mut wq = self.work_callbacks.lock().unwrap_or_else(|e| e.into_inner());
+            if !wq.iter().any(|c| c.submission <= target) {
+                return (Some(callback), false);
+            }
+            wq.push(PendingWorkCallback { submission: target, callback: Box::new(callback) });
+            self.pending_callbacks.fetch_add(1, Ordering::Release);
+            return (None, true);
+        }
+        drop(_reap_guard);
+        self.push_work_callback(PendingWorkCallback {
+            submission: target,
+            callback: Box::new(callback),
+        });
+        (None, !active)
     }
 
     pub(crate) fn push_work_callback(&self, cb: PendingWorkCallback) {
@@ -787,7 +851,16 @@ impl Dx12Queue {
             && let Some(done) = self.sync.fence.reached(&self.sync.device)
             && done >= target
         {
-            callback();
+            if self.sync.has_pending_callbacks() && !self.sync.has_active_callbacks_le(target) {
+                self.sync.try_drain_completed_callbacks();
+            }
+            match self.sync.try_take_inline_work_done(target, callback) {
+                (Some(inline_cb), _) => inline_cb(),
+                (None, true) => {
+                    self.sync.try_drain_completed_callbacks();
+                }
+                (None, false) => {}
+            }
             return;
         }
         self.sync.push_work_callback(PendingWorkCallback {
@@ -796,9 +869,9 @@ impl Dx12Queue {
         });
     }
 
-    /// Drains already-completed callbacks strictly outside internal locks, then atomically flushes
-    /// staged uploads, reconciles per-subresource barrier preambles, executes each command list
-    /// strictly once, signals the fence, and registers retained resources.
+    /// Atomically flushes staged uploads, reconciles per-subresource barrier preambles, executes
+    /// each command list strictly once, signals the fence, registers retained resources, and then
+    /// drains already-completed callbacks strictly outside internal locks.
     pub fn submit(
         &self,
         command_buffers: impl IntoIterator<Item = Dx12CommandBuffer>,
@@ -808,13 +881,8 @@ impl Dx12Queue {
         let mut user_buffers: VecDeque<Dx12CommandBuffer> = command_buffers.into_iter().collect();
         let mut submitted_buffers = Vec::with_capacity(user_buffers.len() * 2 + 2);
         let mut dropped_list_refs: Vec<Option<SendCom<ID3D12CommandList>>> = Vec::new();
-        let mut had_immediate = false;
-        // Drain completed callbacks before acquiring `submit_lock` (also covering 0-buffer and
-        // early-`Err` submits, and preserving submission order ahead of this submission's callbacks).
-        if !self.sync.try_drain_completed_callbacks() {
-            self.sync.try_reap_idle_buffers();
-        }
-        let result = {
+        self.sync.try_reap_idle_buffers();
+        let result = (|| -> Result<types::SubmissionIndex, Dx12Error> {
             let _submit_guard = self.sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
             if self.sync.removal_fence.is_removed(&self.sync.device) {
                 return Err(Dx12Error::DeviceLost("submit on removed device".into()));
@@ -939,15 +1007,15 @@ impl Dx12Queue {
                     staged_work.append(&mut cb.pending_work_done);
                 }
                 for m in staged_maps {
-                    if let Some(cb) = m.buffer.schedule_map_deferred(m.mode, m.range, serial, m.callback) {
-                        // Queue even immediately-ready or early-error map callbacks in `map_callbacks`
-                        // so a concurrent drain cannot run `serial`'s work-done callbacks first.
-                        let cb_serial = if self.sync.fence.completed() >= serial { serial } else { 0 };
+                    // Pass `defer_ready = true` so even already-completed valid maps stay in
+                    // `PendingMap` until the end-of-submit drain (preserving `Err(BufferAsyncError)`
+                    // if the device is lost before drain, and keeping map-before-work ordering).
+                    // Any returned `Some(cb)` is strictly an early `Err(BufferAsyncError)` callback.
+                    if let Some(cb) = m.buffer.schedule_map_deferred(m.mode, m.range, serial, true, m.callback) {
                         self.sync.push_map_callback(PendingMapCallback {
-                            submission: cb_serial,
+                            submission: 0,
                             callback: Box::new(move |_| cb()),
                         });
-                        had_immediate = true;
                     }
                 }
                 if !staged_work.is_empty() {
@@ -968,13 +1036,16 @@ impl Dx12Queue {
                 self.sync.published_serial.fetch_max(serial, Ordering::AcqRel);
                 Ok(types::SubmissionIndex::new(serial))
             }
-        };
+        })();
         drop(dropped_list_refs);
-        // P1-3: drain immediately-ready map callbacks strictly OUTSIDE `submit_lock`, falling back
-        // to failing pending maps if the device was lost during `schedule_map_deferred`.
-        if had_immediate
-            && !self.sync.try_drain_completed_callbacks()
+        drop(submitted_buffers);
+        drop(user_buffers);
+        // P1-3: drain completed callbacks strictly outside `submit_lock` AFTER submitting (including
+        // 0-buffer and early-`Err` exits) so this submission is already queued ahead of any
+        // callback-triggered submission, matching Metal's end-of-submit `drain_callbacks()`.
+        if !self.sync.try_drain_completed_callbacks()
             && self.sync.removed.load(Ordering::Acquire)
+            && !matches!(&result, Err(err) if err.is_device_lost())
         {
             self.sync.fail_and_run_pending_maps_on_loss();
         }

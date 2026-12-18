@@ -300,8 +300,8 @@ impl Staging {
                         .then(|| s.prepare_submit(atomics, returned, retired))
                         .flatten()
                 });
-                if let Some((queue, cmd)) = prepared {
-                    queue.submit([cmd]);
+                if let Some((queue, seq)) = prepared {
+                    self.flush_submit_queue(&queue, seq);
                 }
             }
             let still_pending = self.busy() && {
@@ -316,8 +316,8 @@ impl Staging {
             return false;
         }
         if cfg!(target_arch = "wasm32") {
-            let (queue, cmd) = {
-                let s = self.lock();
+            let (queue, seq) = {
+                let mut s = self.lock();
                 let mut encoder = s.device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor {
                     label: Some("rune staging copy_texture_rows"),
                 });
@@ -326,9 +326,9 @@ impl Staging {
                     dst.as_image_copy(),
                     rune_gpu::Extent3d { width, height, depth_or_array_layers: 1 },
                 );
-                (s.queue.clone(), encoder.finish())
+                s.enqueue_submit_cmd(&self.shared.atomics, encoder.finish())
             };
-            queue.submit([cmd]);
+            self.flush_submit_queue(&queue, seq);
             return true;
         }
         let mut s = self.lock();

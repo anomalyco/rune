@@ -178,7 +178,7 @@ fn submit_completes_deferred_map_and_drains_before_validation_error() {
     assert!(mapped_ok.load(Ordering::Acquire));
     assert!(matches!(buf.map_state(), BufferMapState::Mapped { .. }));
 
-    // Rejected submits still drain prior completed callbacks before acquiring `submit_lock`.
+    // Rejected submits still drain prior completed callbacks after releasing `submit_lock`.
     let err_drained = Arc::new(AtomicBool::new(false));
     let err_drained_cb = Arc::clone(&err_drained);
     queue.sync.push_work_callback(PendingWorkCallback {
@@ -313,4 +313,52 @@ fn panic_in_callback_requeues_remaining_callbacks_without_stranding() {
     assert!(!sync.has_pending_callbacks());
     assert!(sync.map_callbacks.lock().unwrap().is_empty());
     assert!(sync.work_callbacks.lock().unwrap().is_empty());
+}
+
+#[test]
+fn on_submitted_work_done_respects_pending_maps_and_active_retire_guards() {
+    let (_instance, device, queue) = open_warp_device();
+    let sync = &queue.sync;
+
+    let enc = device
+        .create_command_encoder(&CommandEncoderDescriptor::default())
+        .expect("create encoder");
+    let serial = queue
+        .submit([enc.finish().expect("finish encoder")])
+        .expect("submit")
+        .index;
+    assert!(
+        sync.fence
+            .wait(&sync.device, serial, None)
+            .expect("wait fence")
+    );
+
+    // A queued map callback for `serial` must run before `on_submitted_work_done`.
+    let log = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let log_map = Arc::clone(&log);
+    sync.push_map_callback(PendingMapCallback {
+        submission: serial,
+        callback: Box::new(move |res| {
+            assert!(res.is_ok());
+            log_map.lock().unwrap().push("map");
+        }),
+    });
+    let log_work = Arc::clone(&log);
+    queue.on_submitted_work_done(move || log_work.lock().unwrap().push("work"));
+    assert_eq!(*log.lock().unwrap(), vec!["map", "work"]);
+
+    // While a retire guard is active for `serial`, `on_submitted_work_done` must queue instead of
+    // running inline ahead of the currently executing callback batch.
+    let active_guard = sync.callback_retires.begin(serial);
+    let log2 = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let log2_cb = Arc::clone(&log2);
+    queue.on_submitted_work_done(move || log2_cb.lock().unwrap().push("work_after_active"));
+    assert!(log2.lock().unwrap().is_empty());
+    drop(active_guard);
+
+    queue
+        .submit(std::iter::empty())
+        .expect("submit drains queued work-done callback");
+    assert_eq!(*log2.lock().unwrap(), vec!["work_after_active"]);
+    assert!(!sync.has_pending_callbacks());
 }

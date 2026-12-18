@@ -97,6 +97,7 @@ impl Default for ReturnedQueue {
 pub(crate) struct StagingAtomics {
     lost: AtomicU64,
     busy: AtomicBool,
+    pub(crate) submit_queued: AtomicBool,
     oversized_active: AtomicBool,
     oversized_in_flight: AtomicUsize,
     normal_active_gen: AtomicU64,
@@ -115,6 +116,8 @@ struct StagingShared {
     returned: Arc<ReturnedQueue>,
     #[cfg(target_arch = "wasm32")]
     wasm_queue: rune_gpu::Queue,
+    #[cfg(not(target_arch = "wasm32"))]
+    submit_cv: std::sync::Condvar,
     inner: Mutex<Inner>,
 }
 
@@ -225,6 +228,14 @@ struct Inner {
     /// Deduplicated textures touched by `record()` while `recorded_active` is true, so direct
     /// in-place writes/copies still observe the unsubmitted hazard until `encode()` / `flush()`.
     pub(crate) recorded_textures: Vec<rune_gpu::Texture>,
+    /// FIFO queue of encoded upload command buffers submitted outside `StagingShared::inner`.
+    pub(crate) submit_queue: VecDeque<(u64, rune_gpu::CommandBuffer)>,
+    pub(crate) next_submit_seq: u64,
+    pub(crate) completed_submit_seq: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) submitting_thread: Option<std::thread::ThreadId>,
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) submitting: bool,
     stats: Stats,
 }
 
@@ -299,12 +310,19 @@ impl Staging {
                 returned: Arc::default(),
                 #[cfg(target_arch = "wasm32")]
                 wasm_queue: queue.clone(),
+                #[cfg(not(target_arch = "wasm32"))]
+                submit_cv: std::sync::Condvar::new(),
                 inner: Mutex::new(Inner {
                     device: device.clone(), queue: queue.clone(), active: Vec::new(), free: Vec::new(),
                     normal: ring::State::Burst, oversized_free: VecDeque::new(),
                     oversized: oversized::State::Cold,
                     pending: Vec::new(), pending_bytes: 0, staged_bytes: 0,
                     recorded_active: false, recorded_textures: Vec::new(),
+                    submit_queue: VecDeque::new(), next_submit_seq: 0, completed_submit_seq: 0,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    submitting_thread: None,
+                    #[cfg(target_arch = "wasm32")]
+                    submitting: false,
                     stats: Stats::default(),
                 }),
             }),
@@ -389,13 +407,15 @@ impl Staging {
 
     /// Submits the pending writes now, ahead of anything submitted later.
     pub fn submit(&self) {
-        if self.busy() {
-            let prepared = self.with_locked(|s, atomics, returned, retired| {
-                s.prepare_submit(atomics, returned, retired)
-            });
-            if let Some((queue, cmd)) = prepared {
-                queue.submit([cmd]);
-            }
+        if !self.busy() && !self.shared.atomics.submit_queued.load(Ordering::Acquire) {
+            return;
+        }
+        let prepared = self.with_locked(|s, atomics, returned, retired| {
+            s.prepare_submit(atomics, returned, retired)
+                .or_else(|| s.submit_queue.back().map(|&(seq, _)| (s.queue.clone(), seq)))
+        });
+        if let Some((queue, seq)) = prepared {
+            self.flush_submit_queue(&queue, seq);
         }
     }
 
@@ -757,24 +777,5 @@ impl Inner {
     pub(crate) fn needs_auto_submit(&self, size: u64) -> bool {
         let aligned = size.next_multiple_of(rune_gpu::COPY_BUFFER_ALIGNMENT);
         !self.recorded_active && self.pending_bytes.saturating_add(aligned) > MAX_PENDING
-    }
-
-    /// Encodes all pending writes into a finished command buffer and increments `stats.submits`.
-    /// Callers must drop `StagingShared::inner` and `retired` before calling `queue.submit([cmd])`.
-    pub(crate) fn prepare_submit(
-        &mut self,
-        atomics: &Arc<StagingAtomics>,
-        returned: &Arc<ReturnedQueue>,
-        retired: &mut Vec<Chunk>,
-    ) -> Option<(rune_gpu::Queue, rune_gpu::CommandBuffer)> {
-        if self.pending.is_empty() {
-            return None;
-        }
-        let mut encoder = self.device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor {
-            label: Some("rune uploads"),
-        });
-        self.encode(&mut encoder, atomics, returned, retired);
-        self.stats.submits += 1;
-        Some((self.queue.clone(), encoder.finish()))
     }
 }

@@ -136,6 +136,17 @@ fn has_acyclic_blocker(state: &RetireState, me: ThreadId, target_serial: u64) ->
 }
 
 impl CallbackRetireTracker {
+    /// Returns `true` when any executing callback batch still has `min_serial <= target_serial`.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn has_active_le(&self, target_serial: u64) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active
+            .iter()
+            .any(|e| e.min_serial <= target_serial)
+    }
+
     /// Registers an executing callback batch whose lowest submission serial is `min_serial`.
     pub(crate) fn begin(&self, min_serial: u64) -> CallbackRetireGuard<'_> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
