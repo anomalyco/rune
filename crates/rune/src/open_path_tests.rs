@@ -1054,48 +1054,66 @@ fn trash_batch_dispatch_and_platform_helpers() {
         std::fs::remove_dir_all(&base).ok();
         let trash_dir = base.join("Trash");
         let f1 = base.join("note.txt");
-        let f2 = base.join("note.txt");
         std::fs::create_dir_all(&base).unwrap();
         std::fs::write(&f1, b"first").unwrap();
-        trash::freedesktop::trash_into_dir(&f1, &trash_dir, b"/note.txt", 1_700_000_000_000, Some(0)).unwrap();
-        assert!(!f1.exists());
-        assert_eq!(std::fs::read(trash_dir.join("files/note.txt")).unwrap(), b"first");
-        assert!(trash_dir.join("info/note.txt.trashinfo").is_file());
-        std::fs::write(&f2, b"second").unwrap();
-        trash::freedesktop::trash_into_dir(&f2, &trash_dir, b"/note.txt", 1_700_000_000_000, Some(0)).unwrap();
-        assert_eq!(std::fs::read(trash_dir.join("files/note.txt.2")).unwrap(), b"second");
-        assert!(trash_dir.join("info/note.txt.2.trashinfo").is_file());
-        // Pre-existing destination without .trashinfo is never overwritten; symlinks and dangling
-        // symlinks move without following their targets.
-        let orphan = trash_dir.join("files/collide.txt");
-        std::fs::write(&orphan, b"keep-me").unwrap();
-        let src_c = base.join("collide.txt");
-        std::fs::write(&src_c, b"incoming").unwrap();
-        trash::freedesktop::trash_into_dir(&src_c, &trash_dir, b"/collide.txt", 1_700_000_000_000, Some(0)).unwrap();
-        assert_eq!(std::fs::read(&orphan).unwrap(), b"keep-me");
-        assert_eq!(std::fs::read(trash_dir.join("files/collide.txt.2")).unwrap(), b"incoming");
+        #[cfg(target_os = "linux")]
+        {
+            let f2 = base.join("note.txt");
+            trash::freedesktop::trash_into_dir(&f1, &trash_dir, b"/note.txt", 1_700_000_000_000, Some(0)).unwrap();
+            assert!(!f1.exists());
+            assert_eq!(std::fs::read(trash_dir.join("files/note.txt")).unwrap(), b"first");
+            assert!(trash_dir.join("info/note.txt.trashinfo").is_file());
+            std::fs::write(&f2, b"second").unwrap();
+            trash::freedesktop::trash_into_dir(&f2, &trash_dir, b"/note.txt", 1_700_000_000_000, Some(0)).unwrap();
+            assert_eq!(std::fs::read(trash_dir.join("files/note.txt.2")).unwrap(), b"second");
+            assert!(trash_dir.join("info/note.txt.2.trashinfo").is_file());
+            // Pre-existing destination without .trashinfo is never overwritten; symlinks and dangling
+            // symlinks move without following their targets.
+            let orphan = trash_dir.join("files/collide.txt");
+            std::fs::write(&orphan, b"keep-me").unwrap();
+            let src_c = base.join("collide.txt");
+            std::fs::write(&src_c, b"incoming").unwrap();
+            trash::freedesktop::trash_into_dir(&src_c, &trash_dir, b"/collide.txt", 1_700_000_000_000, Some(0)).unwrap();
+            assert_eq!(std::fs::read(&orphan).unwrap(), b"keep-me");
+            assert_eq!(std::fs::read(trash_dir.join("files/collide.txt.2")).unwrap(), b"incoming");
 
-        let target = base.join("real.txt");
-        std::fs::write(&target, b"stay").unwrap();
-        let link = base.join("sym.txt");
-        std::os::unix::fs::symlink(&target, &link).unwrap();
-        trash::freedesktop::trash_into_dir(&link, &trash_dir, b"/sym.txt", 1_700_000_000_000, Some(0)).unwrap();
-        assert!(std::fs::symlink_metadata(&link).is_err());
-        assert_eq!(std::fs::read(&target).unwrap(), b"stay");
-        assert!(std::fs::symlink_metadata(trash_dir.join("files/sym.txt")).unwrap().file_type().is_symlink());
+            let target = base.join("real.txt");
+            std::fs::write(&target, b"stay").unwrap();
+            let link = base.join("sym.txt");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            trash::freedesktop::trash_into_dir(&link, &trash_dir, b"/sym.txt", 1_700_000_000_000, Some(0)).unwrap();
+            assert!(std::fs::symlink_metadata(&link).is_err());
+            assert_eq!(std::fs::read(&target).unwrap(), b"stay");
+            assert!(std::fs::symlink_metadata(trash_dir.join("files/sym.txt")).unwrap().file_type().is_symlink());
 
-        let dangling = base.join("dangling.txt");
-        std::os::unix::fs::symlink(base.join("missing.txt"), &dangling).unwrap();
-        trash::freedesktop::trash_into_dir(&dangling, &trash_dir, b"/dangling.txt", 1_700_000_000_000, Some(0)).unwrap();
-        assert!(std::fs::symlink_metadata(&dangling).is_err());
-        assert!(std::fs::symlink_metadata(trash_dir.join("files/dangling.txt")).unwrap().file_type().is_symlink());
+            let dangling = base.join("dangling.txt");
+            std::os::unix::fs::symlink(base.join("missing.txt"), &dangling).unwrap();
+            trash::freedesktop::trash_into_dir(&dangling, &trash_dir, b"/dangling.txt", 1_700_000_000_000, Some(0)).unwrap();
+            assert!(std::fs::symlink_metadata(&dangling).is_err());
+            assert!(std::fs::symlink_metadata(trash_dir.join("files/dangling.txt")).unwrap().file_type().is_symlink());
 
-        let dir_src = base.join("folder");
-        std::fs::create_dir(&dir_src).unwrap();
-        std::fs::write(dir_src.join("in.txt"), b"x").unwrap();
-        let dir_trailing = PathBuf::from(format!("{}/", dir_src.display()));
-        trash::freedesktop::trash_into_dir(&dir_trailing, &trash_dir, b"/folder/", 1_700_000_000_000, Some(0)).unwrap();
-        assert!(trash_dir.join("files/folder/in.txt").is_file());
+            let dir_src = base.join("folder");
+            std::fs::create_dir(&dir_src).unwrap();
+            std::fs::write(dir_src.join("in.txt"), b"x").unwrap();
+            let dir_trailing = PathBuf::from(format!("{}/", dir_src.display()));
+            trash::freedesktop::trash_into_dir(&dir_trailing, &trash_dir, b"/folder/", 1_700_000_000_000, Some(0)).unwrap();
+            assert!(trash_dir.join("files/folder/in.txt").is_file());
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(
+                trash::freedesktop::trash_into_dir(&f1, &trash_dir, b"/note.txt", 1_700_000_000_000, Some(0)).unwrap_err(),
+                "atomic non-replacing rename unavailable on this platform",
+            );
+            assert_eq!(std::fs::read(&f1).unwrap(), b"first");
+            assert!(!trash_dir.join("files/note.txt").exists());
+            assert!(!trash_dir.join("info/note.txt.trashinfo").exists());
+            let dir_src = base.join("folder");
+            std::fs::create_dir(&dir_src).unwrap();
+            let dir_trailing = PathBuf::from(format!("{}/", dir_src.display()));
+            assert!(trash::freedesktop::trash_into_dir(&dir_trailing, &trash_dir, b"/folder/", 1_700_000_000_000, Some(0)).is_err());
+            assert!(dir_src.is_dir());
+        }
 
         // Unsafe trash directories (symlink, wrong mode, non-dir, wrong uid) are rejected.
         use std::os::unix::fs::PermissionsExt;
