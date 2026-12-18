@@ -986,3 +986,140 @@ fn modal_open_and_close_masks_background_without_tearing_down_or_rebuilding() {
     assert!(model.masked.is_empty());
     assert!(!model.nodes.keys().any(|k| k.ends_with("/secret-btn")), "a11y_hidden node stays absent after close");
 }
+
+#[test]
+fn nested_modals_mask_outer_modal_and_restore_on_close() {
+    struct State {
+        outer: bool,
+        inner: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = col().key("root").size(400.0, 400.0).child(
+            el().key("bg-btn")
+                .role("button")
+                .label("Background")
+                .size(100.0, 24.0)
+                .on_press(|_: &mut State| {}),
+        );
+        if s.outer {
+            let mut dlg_a = col()
+                .key("dlg-a")
+                .role("dialog")
+                .label("Outer")
+                .size(240.0, 160.0)
+                .modal(true, |s: &mut State| s.outer = false)
+                .child(
+                    el().key("a-btn")
+                        .role("button")
+                        .label("Outer action")
+                        .size(100.0, 24.0)
+                        .on_press(|_: &mut State| {}),
+                );
+            if s.inner {
+                dlg_a = dlg_a.child(
+                    col()
+                        .key("dlg-b")
+                        .role("dialog")
+                        .label("Inner")
+                        .size(160.0, 90.0)
+                        .modal(true, |s: &mut State| s.inner = false)
+                        .child(
+                            el().key("b-btn")
+                                .role("button")
+                                .label("Inner action")
+                                .size(100.0, 24.0)
+                                .on_press(|_: &mut State| {}),
+                        ),
+                );
+            }
+            root = root.child(dlg_a);
+        }
+        root
+    }
+
+    let keys = |patch: &Value, field: &str| -> Vec<String> {
+        patch
+            .get(field)
+            .and_then(Value::as_array)
+            .map_or_else(Vec::new, |a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+    };
+
+    let mut rt = Runtime::new(
+        State {
+            outer: false,
+            inner: false,
+        },
+        view,
+        (400.0, 400.0),
+        Env::default(),
+    );
+    rt.frame(0.0);
+    let mut mirror = A11yMirror::default();
+    let mut model = MirrorModel::default();
+    let _ = sync_and_check(&rt, &mut mirror, &mut model, "init");
+
+    // Open modal A: page background is masked.
+    rt.update(|s, _| s.outer = true);
+    rt.frame(0.0);
+    let open_a = sync_and_check(&rt, &mut mirror, &mut model, "open-a").expect("open-a patch");
+    let open_a_m = keys(&open_a, "m");
+    assert!(open_a_m.iter().any(|k| k.ends_with("/bg-btn")));
+    assert!(!open_a_m.iter().any(|k| k.ends_with("/dlg-a")));
+
+    // Open modal B inside modal A: both page background and modal A are masked (not A's child).
+    rt.update(|s, _| s.inner = true);
+    rt.frame(0.0);
+    let open_b = sync_and_check(&rt, &mut mirror, &mut model, "open-b").expect("open-b patch");
+    let open_b_d = keys(&open_b, "d");
+    assert!(
+        !open_b_d
+            .iter()
+            .any(|k| k.ends_with("/bg-btn") || k.ends_with("/dlg-a") || k.ends_with("/a-btn")),
+        "page background and outer modal must stay alive: {open_b_d:?}"
+    );
+    let open_b_m = keys(&open_b, "m");
+    assert!(open_b_m.iter().any(|k| k.ends_with("/bg-btn")));
+    assert!(open_b_m.iter().any(|k| k.ends_with("/dlg-a")));
+    assert!(
+        !open_b_m
+            .iter()
+            .any(|k| k.ends_with("/a-btn") || k.ends_with("/dlg-b") || k.ends_with("/b-btn")),
+        "only top-most masked roots should be listed: {open_b_m:?}"
+    );
+
+    // Close modal B: modal A unmasks without teardown while page background stays masked.
+    rt.update(|s, _| s.inner = false);
+    rt.frame(0.0);
+    let close_b = sync_and_check(&rt, &mut mirror, &mut model, "close-b").expect("close-b patch");
+    let close_b_d = keys(&close_b, "d");
+    assert!(close_b_d.iter().any(|k| k.ends_with("/dlg-b")));
+    assert!(
+        !close_b_d
+            .iter()
+            .any(|k| k.ends_with("/bg-btn") || k.ends_with("/dlg-a") || k.ends_with("/a-btn")),
+        "page background and outer modal must stay alive on inner close: {close_b_d:?}"
+    );
+    let close_b_m = keys(&close_b, "m");
+    assert!(close_b_m.iter().any(|k| k.ends_with("/bg-btn")));
+    assert!(
+        !close_b_m
+            .iter()
+            .any(|k| k.ends_with("/dlg-a") || k.ends_with("/a-btn")),
+        "outer modal must be unmasked after inner close: {close_b_m:?}"
+    );
+
+    // Close modal A: page background is restored with empty masked set.
+    rt.update(|s, _| s.outer = false);
+    rt.frame(0.0);
+    let close_a = sync_and_check(&rt, &mut mirror, &mut model, "close-a").expect("close-a patch");
+    let close_a_d = keys(&close_a, "d");
+    assert!(close_a_d.iter().any(|k| k.ends_with("/dlg-a")));
+    assert!(!close_a_d.iter().any(|k| k.ends_with("/bg-btn")));
+    assert_eq!(close_a["m"], rune_json::json!([]));
+    assert!(model.masked.is_empty());
+}

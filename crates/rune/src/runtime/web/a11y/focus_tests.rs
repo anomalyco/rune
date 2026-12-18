@@ -857,3 +857,114 @@ fn web_focus_proxy_emits_explicit_text_owner_stable_id_and_updates_on_retained_p
     assert_eq!(ret1["r"], json!([10.0, 26.0, 120.0, 28.0]));
     assert!(pose_rt.core().web_a11y_focus(&mut pose_mirror).is_none());
 }
+
+#[test]
+fn web_focus_proxy_filters_modal_masked_active_descendant() {
+    use crate::{TextEdit, text_input};
+
+    struct State {
+        target: &'static str,
+        input: TextEdit,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        col()
+            .key("root")
+            .size(400.0, 300.0)
+            .child(
+                col()
+                    .key("bg-list")
+                    .role("listbox")
+                    .label("Background")
+                    .absolute(10.0, 10.0)
+                    .size(200.0, 60.0)
+                    .child(
+                        el().key("bg-opt")
+                            .role("option")
+                            .label("Secret Background Option")
+                            .size(160.0, 24.0),
+                    ),
+            )
+            .child(
+                col()
+                    .key("dlg")
+                    .role("dialog")
+                    .label("Modal")
+                    .absolute(20.0, 100.0)
+                    .size(260.0, 140.0)
+                    .modal(true, |_: &mut State| {})
+                    .child(
+                        text_input(&s.input, crate::tok::type_::BODY)
+                            .single_line()
+                            .key("dlg-input")
+                            .label("Search")
+                            .active_descendant(s.target)
+                            .size(200.0, 28.0)
+                            .on_edit(|s: &mut State| &mut s.input),
+                    )
+                    .child(
+                        col()
+                            .key("dlg-list")
+                            .role("listbox")
+                            .label("Results")
+                            .size(200.0, 40.0)
+                            .child(
+                                el().key("dlg-opt")
+                                    .role("option")
+                                    .label("Visible Modal Option")
+                                    .size(160.0, 24.0),
+                            ),
+                    ),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        State {
+            target: "bg-opt",
+            input: TextEdit::default(),
+        },
+        view,
+        (400.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_full_keyboard_access(true);
+    rt.frame(0.0);
+    let mut mirror = A11yMirror::default();
+
+    // Background option masked by the active modal must not leak through the focus proxy.
+    let masked = focus_of(&mut rt, &mut mirror, "dlg-input");
+    assert_eq!(masked["o"], json!("textbox"));
+    assert_eq!(masked["t"], json!("Search"));
+    assert!(
+        masked.get("f").is_none(),
+        "masked active_descendant must be filtered out: {masked}"
+    );
+    assert_eq!(masked["r"], json!([20.0, 100.0, 200.0, 28.0]));
+    assert!(!masked.to_string().contains("Secret Background Option"));
+
+    // Switching active_descendant to an option inside the modal still projects that option.
+    rt.update(|s, _| s.target = "dlg-opt");
+    rt.frame(0.0);
+    let visible = rune_json::parse_owned(
+        rt.core()
+            .web_a11y_focus(&mut mirror)
+            .expect("visible modal active_descendant must emit focus update"),
+    )
+    .expect("valid focus json");
+    assert_eq!(visible["o"], json!("option"));
+    assert_eq!(visible["t"], json!("Visible Modal Option"));
+    assert_eq!(visible["f"], json!("Search"));
+
+    // Pointing back at the masked background option falls back to the modal input again.
+    rt.update(|s, _| s.target = "bg-opt");
+    rt.frame(0.0);
+    let masked_again = rune_json::parse_owned(
+        rt.core()
+            .web_a11y_focus(&mut mirror)
+            .expect("returning to masked active_descendant must emit focus update"),
+    )
+    .expect("valid focus json");
+    assert_eq!(masked_again["o"], json!("textbox"));
+    assert_eq!(masked_again["t"], json!("Search"));
+    assert!(masked_again.get("f").is_none());
+}

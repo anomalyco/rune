@@ -114,9 +114,20 @@ impl WebA11yFocusCoreExt for RuntimeCore {
         // what a reader is told about, as the native trees hand it focus.
         let focused = self.focused_index().map(|i| {
             // Secure inputs stay on the password focus proxy and never announce suggestion rows.
+            // Targets masked behind an active modal are also dropped so the focus proxy cannot
+            // expose inert background nodes.
             let in_secure = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent())
                 .any(|j| self.tree.nodes[j].is_secure());
-            let active = (!in_secure).then(|| self.a11y_active_descendant(i)).flatten();
+            let active = (!in_secure)
+                .then(|| self.a11y_active_descendant(i))
+                .flatten()
+                .filter(|&j| {
+                    self.active_modal().is_none()
+                        || self.modal_member(j)
+                        || self
+                            .a11y_modal_mask()
+                            .is_some_and(|m| m.included.get(j).copied().unwrap_or(false))
+                });
             let target = active.unwrap_or(i);
             let inline_link = (active.is_none() && !self.tree.nodes[target].is_secure())
                 .then_some(link_focus)
