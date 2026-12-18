@@ -235,7 +235,7 @@ impl Staging {
         if cfg!(target_arch = "wasm32") {
             return self.write_texture_wasm(texture, x, y, width, height, layout.row_bytes, data);
         }
-        self.with_locked(|s, atomics, returned, retired| {
+        self.with_stage_lock(layout.staged_size, |s, atomics, returned, retired| {
             let (src, at) = s.stage(layout.staged_size, TEX_OFFSET_ALIGN, atomics, returned, retired, |view| {
                 if layout.padded_bytes_per_row == layout.row_bytes {
                     return view.copy_from_slice(data);
@@ -294,12 +294,22 @@ impl Staging {
             } else {
                 (false, false)
             };
-            if has_pending && !has_copy_src && !recorded_active && self.busy() {
-                self.with_locked(|s, atomics, returned, retired| {
-                    if !s.recorded_active {
-                        s.submit(atomics, returned, retired);
+            if has_pending
+                && !has_copy_src
+                && !recorded_active
+                && (self.busy() || self.shared.atomics.submit_queued.load(Ordering::Acquire))
+            {
+                let prepared = self.with_locked(|s, atomics, returned, retired| {
+                    if s.recorded_active {
+                        None
+                    } else {
+                        s.prepare_submit(atomics, returned, retired)
+                            .or_else(|| s.pending_submit_target())
                     }
                 });
+                if let Some((queue, seq)) = prepared {
+                    self.flush_submit_queue(&queue, seq);
+                }
             }
             let still_pending = self.busy() && {
                 let s = self.lock();
@@ -312,19 +322,23 @@ impl Staging {
         if !has_copy_src {
             return false;
         }
-        let mut s = self.lock();
         if cfg!(target_arch = "wasm32") {
-            let mut encoder = s.device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor {
-                label: Some("rune staging copy_texture_rows"),
-            });
-            encoder.copy_texture_to_texture(
-                src.as_image_copy(),
-                dst.as_image_copy(),
-                rune_gpu::Extent3d { width, height, depth_or_array_layers: 1 },
-            );
-            s.queue.submit([encoder.finish()]);
+            let (queue, seq) = {
+                let mut s = self.lock();
+                let mut encoder = s.device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor {
+                    label: Some("rune staging copy_texture_rows"),
+                });
+                encoder.copy_texture_to_texture(
+                    src.as_image_copy(),
+                    dst.as_image_copy(),
+                    rune_gpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                );
+                s.enqueue_submit_cmd(&self.shared.atomics, encoder.finish())
+            };
+            self.flush_submit_queue(&queue, seq);
             return true;
         }
+        let mut s = self.lock();
         s.pending.push(Pending::CopyTexture { src: src.clone(), dst: dst.clone(), width, height });
         self.shared.atomics.busy.store(true, Ordering::Release);
         true

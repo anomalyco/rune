@@ -22,6 +22,8 @@ pub mod health {
 }
 mod oversized;
 mod owned;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod reentrancy_tests;
 mod ring;
 #[cfg(test)]
 mod tests;
@@ -55,7 +57,7 @@ const KEEP_CHUNK_MAX: u64 = KEEP_BYTES;
 /// Warm normal chunk floor kept across `trim_oversized` calls (1 chunk, 128 KiB, smallest first):
 /// the first frame after trim reuses mapped memory with zero allocations while > 128 KiB burst
 /// chunks are released back to the OS/driver (active small frames retain up to `ACTIVE_SMALL_KEEP_BYTES`).
-const IDLE_KEEP_CHUNKS: usize = 1;
+pub const IDLE_KEEP_CHUNKS: usize = 1;
 const IDLE_KEEP_BYTES: u64 = CHUNK;
 const _: () = assert!(IDLE_KEEP_BYTES <= KEEP_CHUNK_MAX);
 /// Staged bytes past which a write first submits what is pending, so a caller that never
@@ -95,6 +97,7 @@ impl Default for ReturnedQueue {
 pub(crate) struct StagingAtomics {
     lost: AtomicU64,
     busy: AtomicBool,
+    pub(crate) submit_queued: AtomicBool,
     oversized_active: AtomicBool,
     oversized_in_flight: AtomicUsize,
     normal_active_gen: AtomicU64,
@@ -113,6 +116,8 @@ struct StagingShared {
     returned: Arc<ReturnedQueue>,
     #[cfg(target_arch = "wasm32")]
     wasm_queue: rune_gpu::Queue,
+    #[cfg(not(target_arch = "wasm32"))]
+    submit_cv: std::sync::Condvar,
     inner: Mutex<Inner>,
 }
 
@@ -223,6 +228,14 @@ struct Inner {
     /// Deduplicated textures touched by `record()` while `recorded_active` is true, so direct
     /// in-place writes/copies still observe the unsubmitted hazard until `encode()` / `flush()`.
     pub(crate) recorded_textures: Vec<rune_gpu::Texture>,
+    /// FIFO queue of encoded upload command buffers submitted outside `StagingShared::inner`.
+    pub(crate) submit_queue: VecDeque<(u64, rune_gpu::CommandBuffer)>,
+    pub(crate) next_submit_seq: u64,
+    pub(crate) completed_submit_seq: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) submitting_thread: Option<std::thread::ThreadId>,
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) submitting: bool,
     stats: Stats,
 }
 
@@ -297,12 +310,19 @@ impl Staging {
                 returned: Arc::default(),
                 #[cfg(target_arch = "wasm32")]
                 wasm_queue: queue.clone(),
+                #[cfg(not(target_arch = "wasm32"))]
+                submit_cv: std::sync::Condvar::new(),
                 inner: Mutex::new(Inner {
                     device: device.clone(), queue: queue.clone(), active: Vec::new(), free: Vec::new(),
                     normal: ring::State::Burst, oversized_free: VecDeque::new(),
                     oversized: oversized::State::Cold,
                     pending: Vec::new(), pending_bytes: 0, staged_bytes: 0,
                     recorded_active: false, recorded_textures: Vec::new(),
+                    submit_queue: VecDeque::new(), next_submit_seq: 0, completed_submit_seq: 0,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    submitting_thread: None,
+                    #[cfg(target_arch = "wasm32")]
+                    submitting: false,
                     stats: Stats::default(),
                 }),
             }),
@@ -341,7 +361,7 @@ impl Staging {
         if cfg!(target_arch = "wasm32") {
             return self.write_buffer_wasm(buffer, offset, data);
         }
-        self.with_locked(|s, atomics, returned, retired| {
+        self.with_stage_lock(data.len() as u64, |s, atomics, returned, retired| {
             s.stage_buffer_write(buffer, offset, data, atomics, returned, retired);
         });
     }
@@ -387,7 +407,16 @@ impl Staging {
 
     /// Submits the pending writes now, ahead of anything submitted later.
     pub fn submit(&self) {
-        if self.busy() { self.with_locked(|s, atomics, returned, retired| s.submit(atomics, returned, retired)); }
+        if !self.busy() && !self.shared.atomics.submit_queued.load(Ordering::Acquire) {
+            return;
+        }
+        let prepared = self.with_locked(|s, atomics, returned, retired| {
+            s.prepare_submit(atomics, returned, retired)
+                .or_else(|| s.pending_submit_target())
+        });
+        if let Some((queue, seq)) = prepared {
+            self.flush_submit_queue(&queue, seq);
+        }
     }
 
     /// Whether writes are pending or chunks still mapped since the last `flush` or `submit`.
@@ -400,6 +429,11 @@ impl Staging {
     /// flight on the GPU awaiting return via `map_buffer_on_submit`.
     pub fn has_oversized_in_flight(&self) -> bool {
         self.shared.atomics.oversized_in_flight.load(Ordering::Acquire) > 0
+    }
+
+    /// Number of staging chunks currently in flight on the GPU awaiting completion.
+    pub fn in_flight_chunks(&self) -> usize {
+        self.shared.atomics.counters.in_flight_chunks.load(Ordering::Relaxed)
     }
 
     /// Chunks whose writes may never have landed because their encoder was dropped unsubmitted.
@@ -507,9 +541,7 @@ impl Inner {
         fill: impl FnOnce(&mut rune_gpu::WriteOnly<'_, [u8]>),
     ) -> (rune_gpu::Buffer, u64) {
         let size = size.next_multiple_of(rune_gpu::COPY_BUFFER_ALIGNMENT);
-        if !self.recorded_active && self.pending_bytes.saturating_add(size) > MAX_PENDING {
-            self.submit(atomics, returned, retired);
-        }
+        debug_assert!(self.pending.is_empty() || !self.needs_auto_submit(size));
         let is_oversized = size > KEEP_CHUNK_MAX;
         if size > ring::ACTIVE_SMALL_FLUSH_BYTES {
             ring::step(&mut self.normal, ring::Event::LargeWrite);
@@ -741,11 +773,9 @@ impl Inner {
         self.pending_bytes = 0;
     }
 
-    fn submit(&mut self, atomics: &Arc<StagingAtomics>, returned: &Arc<ReturnedQueue>, retired: &mut Vec<Chunk>) {
-        if self.pending.is_empty() { return; }
-        let mut encoder = self.device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor { label: Some("rune uploads") });
-        self.encode(&mut encoder, atomics, returned, retired);
-        self.queue.submit([encoder.finish()]);
-        self.stats.submits += 1;
+    #[inline]
+    pub(crate) fn needs_auto_submit(&self, size: u64) -> bool {
+        let aligned = size.next_multiple_of(rune_gpu::COPY_BUFFER_ALIGNMENT);
+        !self.recorded_active && self.pending_bytes.saturating_add(aligned) > MAX_PENDING
     }
 }

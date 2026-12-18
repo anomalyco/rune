@@ -411,7 +411,7 @@ impl Dx12Buffer {
                 .fence
                 .last_submitted()
                 .max(self.last_used_serial.load(Ordering::Acquire));
-            self.schedule_map_deferred(mode, range, submission, callback)
+            self.schedule_map_deferred(mode, range, submission, false, callback)
         };
         drop(sync);
         if let Some(cb) = immediate {
@@ -433,7 +433,7 @@ impl Dx12Buffer {
         let immediate = {
             let _submit_guard = sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
             let next_submission = sync.fence.last_submitted().saturating_add(1);
-            self.schedule_map_deferred(mode, range, next_submission, callback)
+            self.schedule_map_deferred(mode, range, next_submission, false, callback)
         };
         drop(sync);
         if let Some(cb) = immediate {
@@ -449,6 +449,7 @@ impl Dx12Buffer {
         mode: types::MapMode,
         range: Range<u64>,
         submission: u64,
+        defer_ready: bool,
         callback: impl FnOnce(Result<(), types::BufferAsyncError>) + Send + 'static,
     ) -> Option<Box<dyn FnOnce() + Send>> {
         if self.mapped_ptr.is_none() || range.start > range.end || range.end > self.size() {
@@ -469,7 +470,7 @@ impl Dx12Buffer {
             Some(done) => done >= submission,
         };
         let generation = self.map_gen.fetch_add(1, Ordering::AcqRel) + 1;
-        let effective_sub = if already_done { 0 } else { submission };
+        let effective_sub = if already_done && !defer_ready { 0 } else { submission };
         let mut awaiting = None;
         let mut stale_cb = None;
         let immediate: Option<Box<dyn FnOnce() + Send>> = {
@@ -503,15 +504,12 @@ impl Dx12Buffer {
         if let Some((sub, expected_gen)) = awaiting {
             let map_state = Arc::clone(&self.map_state);
             let pending_map_cb = Arc::clone(&self.pending_map_cb);
-            sync.map_callbacks
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(PendingMapCallback {
-                    submission: sub,
-                    callback: Box::new(move |res| {
-                        complete_pending_map(&map_state, &pending_map_cb, expected_gen, res.is_ok());
-                    }),
-                });
+            sync.push_map_callback(PendingMapCallback {
+                submission: sub,
+                callback: Box::new(move |res| {
+                    complete_pending_map(&map_state, &pending_map_cb, expected_gen, res.is_ok());
+                }),
+            });
         }
         immediate
     }
