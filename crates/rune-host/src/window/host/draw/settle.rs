@@ -711,6 +711,7 @@ impl Host {
         if !self.life.shown() { return; }
         let (launcher, covered) = (self.launcher(), self.life.covered());
         let Some(l) = self.win.as_mut() else { return };
+        l.native.system_cover_shrink_at = None;
         let unseen = covered || l.minimized() || l.is_minimized_native() || (!l.native.prime.presumes() && l.natively_occluded());
         if !crate::window::surface::HiddenDrawable::should_shrink_unseen_window(
             launcher, l.surface_ok, (l.config.width, l.config.height), unseen,

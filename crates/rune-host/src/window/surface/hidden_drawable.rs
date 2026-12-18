@@ -150,6 +150,24 @@ pub(crate) fn should_shrink_macos_drawable_on_give_back(
     !is_system_cover_only(life, minimized) || rest_before == crate::window::Rest::Rested
 }
 
+/// Whether `Host::set_cover` on macOS should immediately shrink `CAMetalLayer` instead of arming
+/// (or keeping) the deferred `Cover::System` deadline.
+///
+/// Minimized windows always shrink immediately. A fresh cover transition (`!was_covered`) from
+/// `Rest::Rested` (for example uncover followed by re-cover before another draw) also shrinks
+/// immediately because `Rested + Unseen` emits no `RestEffect::GiveBackAll`. Fresh transitions
+/// from `Rest::Drawing` or `Rest::Idle` and duplicate `Occluded(true)` notifications
+/// (`was_covered == true`) defer so transient occlusion keeps its single armed deadline.
+#[cfg(any(target_os = "macos", test))]
+#[inline]
+pub(crate) fn should_shrink_on_system_cover(
+    was_covered: bool,
+    prev_rest: crate::window::Rest,
+    minimized: bool,
+) -> bool {
+    minimized || (!was_covered && prev_rest == crate::window::Rest::Rested)
+}
+
 /// Arms the deferred `Cover::System` shrink deadline, keeping any already-armed deadline so
 /// repeated `Occluded(true)` notifications do not postpone shrinking indefinitely. Returns `None`
 /// if `now + delay` overflows (for example `Duration::MAX`).
@@ -289,6 +307,7 @@ mod drain_tests {
         HiddenDrawableEffect, HiddenDrawableEvent, arm_system_cover_shrink, is_system_cover_only,
         poll_system_cover_shrink, should_restore_on_cover,
         should_shrink_macos_drawable_on_give_back, should_shrink_on_covered_frame,
+        should_shrink_on_system_cover,
     };
     use crate::window::Life;
     use crate::window::state::rest::{REST_AFTER, Rest, RestEffect, RestEvent, step_with_delay};
@@ -593,6 +612,88 @@ mod drain_tests {
 
         // Overflowing delay (Duration::MAX) stays unarmed without panicking.
         assert_eq!(arm_system_cover_shrink(None, t0, Duration::MAX), None);
+    }
+
+    #[test]
+    fn fresh_system_cover_from_rested_shrinks_while_duplicate_keeps_deadline() {
+        let t0 = crate::time::now();
+        let mut life = Life::Unopened;
+        life.show();
+        let mut rest = Rest::Rested;
+        let drew = RestEvent::Drew {
+            now: t0,
+            low: false,
+        };
+        assert!(
+            step_with_delay(&mut rest, drew, REST_AFTER)
+                .into_iter()
+                .next()
+                .is_none()
+        );
+
+        // Fresh Cover::System from Drawing enters Rest::Rested via GiveBackAll and defers shrink.
+        let was_covered = life.cover(Cover::System, true);
+        assert!(!was_covered);
+        let prev_rest = rest;
+        let fx = step_with_delay(&mut rest, RestEvent::Unseen, REST_AFTER)
+            .into_iter()
+            .collect::<Vec<_>>();
+        assert_eq!(fx, vec![RestEffect::GiveBackAll]);
+        assert_eq!(rest, Rest::Rested);
+        assert!(!should_shrink_on_system_cover(
+            was_covered,
+            prev_rest,
+            false
+        ));
+        let deadline = arm_system_cover_shrink(None, t0, REST_AFTER);
+        assert_eq!(deadline, Some(t0 + REST_AFTER));
+
+        // Duplicate Occluded(true) while already covered (now Rest::Rested) must neither shrink
+        // immediately nor postpone the existing deferred deadline.
+        let dup_was_covered = life.cover(Cover::System, true);
+        assert!(dup_was_covered);
+        let dup_prev_rest = rest;
+        assert!(
+            step_with_delay(&mut rest, RestEvent::Unseen, REST_AFTER)
+                .into_iter()
+                .next()
+                .is_none()
+        );
+        assert!(!should_shrink_on_system_cover(
+            dup_was_covered,
+            dup_prev_rest,
+            false,
+        ));
+        assert_eq!(
+            arm_system_cover_shrink(deadline, t0 + Duration::from_millis(250), REST_AFTER),
+            deadline,
+        );
+
+        // Minimizing even while already covered shrinks immediately.
+        assert!(should_shrink_on_system_cover(
+            dup_was_covered,
+            dup_prev_rest,
+            true,
+        ));
+
+        // Uncover clears the deadline, and re-covering before another draw (still Rest::Rested,
+        // was_covered == false) emits no RestEffect and must shrink immediately.
+        assert!(life.cover(Cover::System, false));
+        assert!(life.uncovered());
+        let recover_was_covered = life.cover(Cover::System, true);
+        assert!(!recover_was_covered);
+        assert!(
+            step_with_delay(&mut rest, RestEvent::Unseen, REST_AFTER)
+                .into_iter()
+                .next()
+                .is_none()
+        );
+        assert!(should_shrink_on_system_cover(
+            recover_was_covered,
+            Rest::Rested,
+            false,
+        ));
+        assert!(!should_shrink_on_system_cover(false, Rest::Idle, false));
     }
 
     #[test]

@@ -22,6 +22,8 @@ use crate::window::state::{
     Cover, Found, FrameHoldEffect, FrameHoldEvent, HoldFacts, Life, MinimizeEvent, RestEffect,
     RestEvent, Reveal, RevealEffect, found_for_window, hold, rest,
 };
+#[cfg(target_os = "macos")]
+use crate::window::surface::hidden_drawable::should_shrink_on_system_cover;
 use crate::window::surface::{BackoffEvent, Win};
 #[cfg(target_os = "windows")]
 use crate::window::win32::covered_draw::CoveredDrawEvent;
@@ -584,13 +586,14 @@ impl Host {
             self.app.rt_mut().cancel_timer_frame();
             self.edr_watch.reset_armed();
             #[cfg(target_os = "macos")]
-            {
+            let prev_rest = {
                 self.sync_metal_surface_host_occluded(true);
                 self.revoke_metal_pose_lease();
-            }
+                self.rest
+            };
             self.rest_step(RestEvent::Unseen);
             #[cfg(target_os = "macos")]
-            if self.is_minimized_now() {
+            if should_shrink_on_system_cover(was, prev_rest, self.is_minimized_now()) {
                 self.shrink_macos_unseen_drawable();
             } else if !self.launcher()
                 && crate::window::surface::hidden_drawable::is_system_cover_only(self.life, false)
