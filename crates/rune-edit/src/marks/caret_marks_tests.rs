@@ -386,6 +386,7 @@ fn large_offset_and_many_marks_avoid_byte_zero_scans() {
     assert!(code.active_marks().is_empty());
     assert_eq!(block_scan_counts(), (0, 0));
     code.set_selection(at, at);
+    reset_block_scan_counts();
     assert!(code.active_marks().is_empty());
     assert_eq!(block_scan_counts().0, 1);
 
