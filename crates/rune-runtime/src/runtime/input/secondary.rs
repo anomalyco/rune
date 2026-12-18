@@ -514,7 +514,7 @@ impl RuntimeCore {
         if !input.spellcheck || input.edit.is_secure() || self.tree.node_is_secure(i) || self.is_node_read_only(i) { return false; }
         let Some(caret) = self.input_hit_at(i, &input.edit, x, y, input.single_line).map(|h| h.caret) else { return false };
         hooks::spell_misspelled_at(&input.edit.text, caret)
-            .is_some_and(|(a, b)| !input.is_spellcheck_skipped(a, b))
+            .is_some_and(|(a, b)| !input.is_spellcheck_skipped(a, b) && self.field_point_in_range(i, &input.edit, x, y, (a, b)))
     }
 
     /// The secondary press went to the browser's own menu: its release opens none of Rune's.
