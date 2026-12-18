@@ -621,31 +621,5 @@ pub(crate) fn step_block(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::TinyBuf;
-
-    #[test]
-    fn tiny_buf_inline_and_spill_preserve_order_and_clone() {
-        let mut buf: TinyBuf<u32, 4> = TinyBuf::new();
-        assert!(buf.is_empty());
-        assert_eq!(buf.len(), 0);
-        assert!(!buf.spilled());
-        for i in 0..4 {
-            buf.push(i * 10);
-            assert!(!buf.spilled());
-        }
-        assert_eq!(buf.len(), 4);
-        assert_eq!(buf.as_slice(), &[0, 10, 20, 30]);
-        let inline_clone = buf.clone();
-        assert!(!inline_clone.spilled());
-        assert_eq!(inline_clone.as_slice(), &[0, 10, 20, 30]);
-
-        buf.push(40);
-        assert!(buf.spilled());
-        assert_eq!(buf.len(), 5);
-        assert_eq!(buf.as_slice(), &[0, 10, 20, 30, 40]);
-        let heap_clone = buf.clone();
-        assert!(heap_clone.spilled());
-        assert_eq!(heap_clone.as_slice(), &[0, 10, 20, 30, 40]);
-    }
-}
+#[path = "block_tests.rs"]
+mod tests;

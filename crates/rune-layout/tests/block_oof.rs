@@ -346,10 +346,17 @@ fn block_auto_width_deferred_align_and_direct_oof_inline_and_spill_parity() {
         }
 
         let mut nested_oof = None;
+        let mut end_nested_oof = None;
         for i in 0..align_count {
             let w = 40.0 + (i as f32) * 10.0;
             let mut cs = LayoutStyle::default();
-            cs.set_display(Display::Block);
+            if i == align_count - 1 {
+                cs.set_display(Display::Flex);
+                cs.set_flex_direction(FlexDirection::Row);
+                cs.set_justify_content(JustifyContent::FLEX_END);
+            } else {
+                cs.set_display(Display::Block);
+            }
             cs.set_size(Size::new(length(w), length(10.0)));
             if i % 2 == 0 {
                 cs.set_margin(Rect {
@@ -366,14 +373,18 @@ fn block_auto_width_deferred_align_and_direct_oof_inline_and_spill_parity() {
                     bottom: length(0.0),
                 });
             }
-            let nested = if i == 0 {
+            let nested = if i == 0 || i == align_count - 1 {
                 let nm = st.begin_children();
                 let nid = alloc_id();
                 let mut ns = LayoutStyle::default();
                 ns.set_position_absolute();
                 ns.set_size(Size::new(length(12.0), length(6.0)));
                 let (slot, _) = st.sync_node(u64::from(nid), nid, ns, None, false, nm, false);
-                nested_oof = Some(slot);
+                if i == 0 {
+                    nested_oof = Some(slot);
+                } else {
+                    end_nested_oof = Some(slot);
+                }
                 Some(slot)
             } else {
                 None
@@ -419,12 +430,15 @@ fn block_auto_width_deferred_align_and_direct_oof_inline_and_spill_parity() {
         let aligned_boxes: Vec<BoxLayout> = aligned.into_iter().map(|s| st.box_layout(s)).collect();
         let oof_boxes: Vec<BoxLayout> = direct_oof.into_iter().map(|s| st.box_layout(s)).collect();
         let nested_box = st.box_layout(nested_oof.expect("nested oof child"));
-        (root_box, aligned_boxes, oof_boxes, nested_box)
+        let end_nested_box = st.box_layout(end_nested_oof.expect("end-aligned nested oof child"));
+        (root_box, aligned_boxes, oof_boxes, nested_box, end_nested_box)
     };
 
     for (align_count, oof_count) in [(2, 4), (4, 8), (5, 9), (7, 11)] {
-        let (auto_root, auto_aligned, auto_oof, auto_nested) = run(align_count, oof_count, None);
-        let (ref_root, ref_aligned, ref_oof, ref_nested) = run(align_count, oof_count, Some(420.0));
+        let (auto_root, auto_aligned, auto_oof, auto_nested, auto_end_nested) =
+            run(align_count, oof_count, None);
+        let (ref_root, ref_aligned, ref_oof, ref_nested, ref_end_nested) =
+            run(align_count, oof_count, Some(420.0));
         let expected_h = 20.0 + (align_count as f32 + 1.0) * 10.0;
         approx(auto_root.w, 420.0);
         approx(auto_root.h, expected_h);
@@ -448,6 +462,21 @@ fn block_auto_width_deferred_align_and_direct_oof_inline_and_spill_parity() {
         approx(auto_nested.y, 10.0);
         approx(auto_nested.x, ref_nested.x);
         approx(auto_nested.y, ref_nested.y);
+
+        let last = align_count - 1;
+        let last_w = 40.0 + (last as f32) * 10.0;
+        let last_x = if last % 2 == 0 {
+            10.0 + (400.0 - last_w) * 0.5
+        } else {
+            10.0 + (400.0 - last_w)
+        };
+        // End-aligned static position reads `static_position.x.area.end` in `solver/oof.rs`;
+        // direct block OOF children emit `AxisStaticEdge::Start`, so their `area.end` patch is
+        // asserted directly on `OofCandidate` in `solver/block_tests.rs`.
+        approx(auto_end_nested.x, last_x + last_w - 12.0);
+        approx(auto_end_nested.y, 10.0 + (last as f32) * 10.0);
+        approx(auto_end_nested.x, ref_end_nested.x);
+        approx(auto_end_nested.y, ref_end_nested.y);
 
         let split = oof_count / 2;
         for j in 0..oof_count {
