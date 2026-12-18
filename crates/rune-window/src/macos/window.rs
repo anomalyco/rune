@@ -115,6 +115,60 @@ impl RuneWindow {
     }
 }
 
+/// Unbounded AppKit maximum content extent, matching `set_max_inner_size(None)`.
+pub(crate) const MAX_CONTENT_EXTENT: f64 = f32::MAX as f64;
+
+/// Converts an optional inner-size bound into logical AppKit points, replacing `None` or any
+/// non-finite / negative axis with `fallback` (`0.0` for min, [`MAX_CONTENT_EXTENT`] for max) so
+/// `clamp_initial_content_size`, `set_min_inner_size`, and `set_max_inner_size` stay consistent.
+pub(crate) fn sanitize_content_bound(
+    dimensions: Option<Size>,
+    scale: f64,
+    fallback: f64,
+) -> NSSize {
+    let axis = |v: f64| if v.is_finite() && v >= 0.0 { v } else { fallback };
+    match dimensions {
+        Some(dim) => {
+            let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+            let logical = dim.to_logical::<f64>(scale);
+            NSSize::new(axis(logical.width), axis(logical.height))
+        }
+        None => NSSize::new(fallback, fallback),
+    }
+}
+
+/// Clamps a requested initial logical content size against `min_inner_size` then
+/// `max_inner_size` (matching `RuneWindowDelegate::new`), skipping when `maximized` is set
+/// (matching `clamp_inner_size_if_restored`) or when either bound is `Size::Physical` (deferred to
+/// `RuneWindowDelegate::new` so it converts against the attached window's live
+/// `backing_scale_factor` rather than the main screen's scale).
+pub(crate) fn clamp_initial_content_size(
+    size: NSSize,
+    min_inner_size: Option<Size>,
+    max_inner_size: Option<Size>,
+    maximized: bool,
+) -> NSSize {
+    let mut w = if size.width.is_finite() { size.width.max(0.0) } else { 0.0 };
+    let mut h = if size.height.is_finite() { size.height.max(0.0) } else { 0.0 };
+    if maximized
+        || matches!(min_inner_size, Some(Size::Physical(_)))
+        || matches!(max_inner_size, Some(Size::Physical(_)))
+    {
+        return NSSize::new(w, h);
+    }
+    if min_inner_size.is_some() {
+        let min = sanitize_content_bound(min_inner_size, 1.0, 0.0);
+        w = w.max(min.width);
+        h = h.max(min.height);
+    }
+    if max_inner_size.is_some() {
+        let max = sanitize_content_bound(max_inner_size, 1.0, MAX_CONTENT_EXTENT);
+        w = w.min(max.width);
+        h = h.min(max.height);
+    }
+    NSSize::new(w, h)
+}
+
 /// Allocates and configures a new [`RuneWindow`] and its [`RuneView`] content view.
 pub(crate) fn new_ns_window(
     app_delegate: &RuneApplicationDelegate,
@@ -147,13 +201,19 @@ pub(crate) fn new_ns_window(
             Some(screen) => screen.frame(),
             None => {
                 let scale = main_screen().map_or(1.0, |s| s.backing_scale_factor());
-                let size = match attrs.inner_size {
+                let requested = match attrs.inner_size {
                     Some(s) => {
                         let logical = s.to_logical::<f64>(scale);
                         NSSize::new(logical.width, logical.height)
                     }
                     None => NSSize::new(800.0, 600.0),
                 };
+                let size = clamp_initial_content_size(
+                    requested,
+                    attrs.min_inner_size,
+                    attrs.max_inner_size,
+                    attrs.maximized,
+                );
                 let origin = match attrs.position {
                     Some(p) => {
                         let logical = p.to_logical::<f64>(scale);
