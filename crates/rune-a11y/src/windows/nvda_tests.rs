@@ -1,6 +1,6 @@
 //! Regression tests for Windows UIA properties and stale-range errors observed under NVDA 2026.3:
 //! `MultilineTextInput` `AriaProperties`, stale `ITextRangeProvider` COM error returns, and the
-//! opt-in `RUNE_UIA_CHROME_DOCUMENT` `UIA_FrameworkIdPropertyId` override.
+//! default-on `RUNE_UIA_CHROME_DOCUMENT` `UIA_FrameworkIdPropertyId` override (opt-out via `0`).
 
 #![allow(non_upper_case_globals)]
 
@@ -22,7 +22,9 @@ use crate::{
 use super::changes::AdapterChangeHandler;
 use super::com::{IRawElementProviderSimple, ITextProvider, test_client};
 use super::context::{ActionHandlerNoMut, Context, WindowHandle};
-use super::util::{element_not_available, framework_id_for, invalid_arg};
+use super::util::{
+    element_not_available, framework_id_for, invalid_arg, parse_chrome_document_env,
+};
 
 struct DummyActionHandler;
 
@@ -229,7 +231,7 @@ fn stale_range_returns_element_not_available_without_null_success() {
 }
 
 #[test]
-fn framework_id_defaults_to_toolkit_and_gates_chrome_to_document_subtrees() {
+fn framework_id_defaults_to_chrome_for_document_subtrees_and_honors_opt_out() {
     let ctx = make_context(
         vec![
             (
@@ -278,11 +280,34 @@ fn framework_id_defaults_to_toolkit_and_gates_chrome_to_document_subtrees() {
     drop(tree);
 
     if std::env::var_os("RUNE_UIA_CHROME_DOCUMENT").is_none() {
-        let doc_el = ctx
-            .get_or_create_platform_node(NodeId(2))
-            .unwrap()
-            .into_simple();
-        assert_eq!(prop_bstr(&doc_el, UIA_FrameworkIdPropertyId), "Rune");
+        let fw = |raw| {
+            let el = ctx
+                .get_or_create_platform_node(NodeId(raw))
+                .unwrap()
+                .into_simple();
+            prop_bstr(&el, UIA_FrameworkIdPropertyId)
+        };
+        assert_eq!(fw(0), "Rune");
+        assert_eq!(fw(4), "Rune");
+        assert_eq!(fw(5), "Rune");
+        assert_eq!(fw(2), "Chrome");
+        assert_eq!(fw(6), "Chrome");
+    }
+
+    assert!(parse_chrome_document_env(None));
+    for on in ["", "  ", "1", "true", "TRUE", " yes ", "on"] {
+        assert!(
+            parse_chrome_document_env(Some(on.as_ref())),
+            "expected on for {on:?}"
+        );
+    }
+    for off in [
+        "0", " 0 ", "false", "FALSE", "False", " false ", "no", "No", "off", " OFF ",
+    ] {
+        assert!(
+            !parse_chrome_document_env(Some(off.as_ref())),
+            "expected off for {off:?}"
+        );
     }
 }
 

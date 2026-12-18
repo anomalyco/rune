@@ -549,17 +549,30 @@ impl<W: Write> AriaProperties<W> {
     }
 }
 
-/// Experimental opt-in (`RUNE_UIA_CHROME_DOCUMENT`, default off) reporting `FrameworkId = "Chrome"`
-/// on `Role::Document` / `Role::RootWebArea` subtrees for NVDA `ChromiumUIADocument` browse-mode
-/// verification without changing default `"Rune"` reporting.
+/// Temporary compatibility bridge (`RUNE_UIA_CHROME_DOCUMENT`, default on) reporting
+/// `FrameworkId = "Chrome"` strictly on `Role::Document` / `Role::RootWebArea` subtrees (stopping
+/// at `Role::Terminal`) so stock NVDA attaches `UIAWebTreeInterceptor` Browse mode until upstream
+/// NVDA recognizes `"Rune"` natively. Outer controls (window, toolbar, composer, sidebar, menus,
+/// dialogs) and `Role::Terminal` subtrees remain on `"Rune"`.
+///
+/// Disable with `RUNE_UIA_CHROME_DOCUMENT=0` (or `false`, `no`, `off`, ASCII case-insensitive,
+/// trimmed).
 pub(crate) fn chrome_document_framework_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var_os("RUNE_UIA_CHROME_DOCUMENT").is_some_and(|v| {
-            v.to_str()
-                .is_some_and(|s| !s.is_empty() && s != "0" && !s.eq_ignore_ascii_case("false"))
-        })
+        parse_chrome_document_env(std::env::var_os("RUNE_UIA_CHROME_DOCUMENT").as_deref())
     })
+}
+
+pub(crate) fn parse_chrome_document_env(raw: Option<&std::ffi::OsStr>) -> bool {
+    let Some(s) = raw.and_then(std::ffi::OsStr::to_str) else {
+        return true;
+    };
+    let trimmed = s.trim();
+    !(trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("no")
+        || trimmed.eq_ignore_ascii_case("off"))
 }
 
 pub(crate) fn framework_id_for<'a>(
