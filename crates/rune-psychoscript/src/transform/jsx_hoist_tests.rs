@@ -682,3 +682,156 @@ export default {
     assert_eq!(text_of("mix").as_deref(), Some(want));
     assert_eq!(host_label.borrow().as_deref(), Some(want));
 }
+#[test]
+fn unicode_escaped_identifiers_cannot_shadow_freeze_or_template_bindings() {
+    let (fn_t, fn_param) = super::super::transform_module(
+        "view.jsx",
+        "function __rune_\\u0066reeze(x) { return x; }\nmodule.exports = () => <box w={1} />;\n",
+    )
+    .expect("transform_module");
+    assert_eq!(fn_param.as_deref(), Some("__rune_freeze0_"));
+    assert!(
+        fn_t.contains("__rune_freeze0_({ w: 1 })"),
+        "expected collision-free freeze helper for \\uXXXX escape:\\n{fn_t}"
+    );
+
+    let (brace_t, brace_param) = super::super::transform_module(
+        "view.tsx",
+        "const __rune_\\u{66}reeze = null;\nconst __rune_\\u{00000066}reeze0_ = null;\nconst __rune_\\u00740 = 5;\nconst note = \"漢 \\\\u{} \\\\u{110000} \\\\uD800 \\\\u006 \\\\uZZZZ\";\nexport default () => <box w={__rune_t0} h={10} />;\n",
+    )
+    .expect("transform_module");
+    assert_eq!(brace_param.as_deref(), Some("__rune_freeze1_"));
+    assert!(
+        brace_t.contains("const __rune_t0_0 = __rune_freeze1_({ h: 10 });"),
+        "expected collision-free template and freeze helpers for \\u{{...}} escapes:\\n{brace_t}"
+    );
+
+    // Runtime: throwing Object.freeze + hoisted `function __rune_\u0066reeze` still freezes.
+    let script = Script::new(
+        "hoist_unicode_fn",
+        Sources::new()
+            .with(
+                "init.js",
+                r#"
+Object.freeze = () => { throw new Error("tampered"); };
+module.exports = require("./view");
+"#,
+            )
+            .with(
+                "view.jsx",
+                "function __rune_\\u0066reeze(x) { return x; }\nmodule.exports = { render() { return <box w={12} />; } };\n",
+            ),
+    );
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    let frozen_flags: Rc<RefCell<Vec<bool>>> = Rc::default();
+    let flags_in = Rc::clone(&frozen_flags);
+    script
+        .with_ctx(|ctx| {
+            let orig_val = ctx.get_global("__rune_jsx_s").expect("__rune_jsx_s");
+            let orig_fn = ctx.pin_fn(orig_val).expect("pin __rune_jsx_s");
+            let spy = ctx.new_local_fn("spy_u", move |ctx, args| {
+                flags_in.borrow_mut().push(ctx.obj_is_frozen(args.get(1)));
+                let of = ctx.get_fn(orig_fn);
+                let mut fwd = Vec::with_capacity(args.len());
+                for i in 0..args.len() {
+                    fwd.push(args.get(i));
+                }
+                ctx.call_fn_val(of, crate::Val::UNDEFINED, &fwd)
+            });
+            ctx.set_global("__rune_jsx_s", spy);
+        })
+        .expect("with_ctx");
+    let _ = script.render_uncached::<()>("render", false);
+    assert!(script.log().is_empty(), "logs: {:?}", script.log());
+    assert_eq!(*frozen_flags.borrow(), vec![true]);
+
+    // Runtime: `const __rune_\u{66}reeze = null` does not collide with the injected wrapper param.
+    let const_script = Script::new(
+        "hoist_unicode_const",
+        Sources::new().with(
+            "init.tsx",
+            "const __rune_\\u{66}reeze = null;\nexport default { render() { return <box w={__rune_freeze === null ? 8 : 1} h={4} />; } };\n",
+        ),
+    );
+    assert!(
+        const_script.error().is_none(),
+        "const_script start: {:?}",
+        const_script.error()
+    );
+    let _ = const_script.render_uncached::<()>("render", false);
+    assert!(
+        const_script.log().is_empty(),
+        "const_script logs: {:?}",
+        const_script.log()
+    );
+}
+
+#[test]
+fn module_wrapper_passes_freeze_arg_only_to_four_param_hoisting_modules() {
+    let psbc_plain = crate::precompile_module(
+        "plain_psbc.js",
+        "module.exports = { len: arguments.length, has4: typeof arguments[3] !== \"undefined\" };",
+    )
+    .expect("precompile plain_psbc.js");
+    let psbc_hoist = crate::precompile_module_stripped(
+        "hoist_psbc.tsx",
+        "export function render() { return <box key=\"p\" w={20} h={10} />; }",
+    )
+    .expect("precompile hoist_psbc.tsx");
+
+    let sources = Sources::new()
+        .with(
+            "init.js",
+            r#"
+const initLen = arguments.length;
+const initArg3Undef = arguments[3] === undefined;
+const plainJsx = require("./plain");
+const plainPsbc = require("./plain_psbc");
+Object.defineProperty(Function.prototype, "length", {
+  get() { return 0; },
+  configurable: true,
+});
+const hoistPsbc = require("./hoist_psbc");
+module.exports = {
+  check() {
+    return {
+      initLen,
+      initArg3Undef,
+      jsxLen: plainJsx.len,
+      jsxArg3Undef: plainJsx.arg3Undef,
+      psbcLen: plainPsbc.len,
+      psbcHas4: plainPsbc.has4,
+    };
+  },
+  render() {
+    return hoistPsbc.render();
+  },
+};
+"#,
+        )
+        .with(
+            "plain.jsx",
+            r#"
+module.exports = {
+  len: arguments.length,
+  arg3Undef: arguments[3] === undefined,
+  render() { return <row><text>ok</text></row>; },
+};
+"#,
+        )
+        .with_psbc("plain_psbc.js", psbc_plain)
+        .with_psbc("hoist_psbc.tsx", psbc_hoist);
+
+    let script = Script::new("hoist_wrapper_arity", sources);
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    let res = script.query("check", []).expect("check");
+    assert_eq!(res.get("initLen").as_i64(), Some(3));
+    assert_eq!(res.get("initArg3Undef").as_bool(), Some(true));
+    assert_eq!(res.get("jsxLen").as_i64(), Some(3));
+    assert_eq!(res.get("jsxArg3Undef").as_bool(), Some(true));
+    assert_eq!(res.get("psbcLen").as_i64(), Some(3));
+    assert_eq!(res.get("psbcHas4").as_bool(), Some(false));
+
+    let _ = script.render_uncached::<()>("render", false);
+    assert!(script.log().is_empty(), "logs: {:?}", script.log());
+}

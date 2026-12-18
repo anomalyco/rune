@@ -124,14 +124,79 @@ pub(crate) fn transform_module<'a>(
 }
 
 fn pick_fresh_ident(source: &str, base: &str) -> String {
+    let unescaped = source.contains("\\u").then(|| unescape_js_unicode(source));
     let mut p = base.to_owned();
     let mut n = 0usize;
-    while source.contains(&p) {
+    while source.contains(&p) || unescaped.as_deref().is_some_and(|u| u.contains(&p)) {
         p.clear();
         write!(p, "{base}{n}_").ok();
         n += 1;
     }
     p
+}
+
+/// Decodes valid JS `\uXXXX` and `\u{X...}` Unicode escapes into a scratch copy so identifier
+/// collision checks catch escaped bindings like `__rune_\u0066reeze` or `__rune_\u{66}reeze`.
+fn unescape_js_unicode(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len());
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'\\'
+            && bytes[i + 1] == b'u'
+            && let Some((ch, next)) = decode_unicode_escape(bytes, i)
+        {
+            out.push_str(&source[last..i]);
+            out.push(ch);
+            i = next;
+            last = next;
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&source[last..]);
+    out
+}
+
+fn decode_unicode_escape(bytes: &[u8], start: usize) -> Option<(char, usize)> {
+    if bytes.get(start + 2) == Some(&b'{') {
+        let mut j = start + 3;
+        let mut val = 0u32;
+        let mut digits = 0usize;
+        while let Some(&b) = bytes.get(j) {
+            if b == b'}' {
+                if digits == 0 {
+                    return None;
+                }
+                return char::from_u32(val).map(|ch| (ch, j + 1));
+            }
+            let d = hex_digit(b)?;
+            digits += 1;
+            val = (val << 4) | d;
+            if val > 0x10_FFFF {
+                return None;
+            }
+            j += 1;
+        }
+        None
+    } else {
+        let slice = bytes.get(start + 2..start + 6)?;
+        let mut val = 0u32;
+        for &b in slice {
+            val = (val << 4) | hex_digit(b)?;
+        }
+        char::from_u32(val).map(|ch| (ch, start + 6))
+    }
+}
+
+fn hex_digit(b: u8) -> Option<u32> {
+    match b {
+        b'0'..=b'9' => Some(u32::from(b - b'0')),
+        b'a'..=b'f' => Some(u32::from(b - b'a' + 10)),
+        b'A'..=b'F' => Some(u32::from(b - b'A' + 10)),
+        _ => None,
+    }
 }
 
 fn esm_member(tmp: &str, name: &str) -> String {

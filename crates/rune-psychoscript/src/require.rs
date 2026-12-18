@@ -13,6 +13,7 @@ use rune_core::fx::FxHashMap;
 use crate::sources::Compiled;
 
 const KEY_EXPORTS: Key = Key::new("exports");
+const KEY_LENGTH: Key = Key::new("length");
 
 /// The `require` error for a specifier that resolves to no module.
 #[cold]
@@ -363,12 +364,22 @@ impl ModuleLoader {
             let req = self.make_require(ctx, path.to_owned());
             let exports_obj = ctx.new_object(4);
             let module_obj = ctx.new_object_with(&[(KEY_EXPORTS, exports_obj)]);
-            let freeze = self.get_freeze_fn(ctx);
-            let returned = ctx.call_fn_val(
-                factory,
-                Val::UNDEFINED,
-                &[req, module_obj, exports_obj, freeze],
-            )?;
+            // `eval_compiled` just returned `factory` with no user code run yet; its own virtual
+            // `length` reports `3` for standard and legacy 3-param `.psbc` wrappers and `4` for
+            // 4-param wrappers (source or precompiled `.psbc`) that hoist static JSX templates,
+            // read straight from the closure proto before walking `Function.prototype`.
+            let needs_freeze = ctx.is_fn(factory)
+                && ctx.obj_get(factory, KEY_LENGTH).and_then(|v| v.as_f64()) == Some(4.0);
+            let returned = if needs_freeze {
+                let freeze = self.get_freeze_fn(ctx);
+                ctx.call_fn_val(
+                    factory,
+                    Val::UNDEFINED,
+                    &[req, module_obj, exports_obj, freeze],
+                )?
+            } else {
+                ctx.call_fn_val(factory, Val::UNDEFINED, &[req, module_obj, exports_obj])?
+            };
             let result = if !returned.is_undefined() {
                 returned
             } else {
