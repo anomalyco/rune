@@ -735,11 +735,11 @@ fn is_absolute_cross_platform(path: &Path) -> bool {
     (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':') || s.starts_with("\\\\")
 }
 
-fn resolve_relative(base_dir: &Path, path: &Path) -> PathBuf {
+pub(crate) fn resolve_relative(base_dir: &Path, path: &Path) -> PathBuf {
     if is_absolute_cross_platform(path) { path.to_path_buf() } else { base_dir.join(path) }
 }
 
-fn read_optional_file(path: &Path) -> Result<Option<String>, CliError> {
+pub(crate) fn read_optional_file(path: &Path) -> Result<Option<String>, CliError> {
     match fs::read_to_string(path) {
         Ok(text) => Ok(Some(text)),
         Err(err)
@@ -755,11 +755,11 @@ fn read_optional_file(path: &Path) -> Result<Option<String>, CliError> {
 
 #[cold]
 #[inline(never)]
-fn invalid_field(path: &Path, key: &str, rule: &str) -> CliError {
+pub(crate) fn invalid_field(path: &Path, key: &str, rule: &str) -> CliError {
     error_fmt(format_args!("{}: `{key}` {rule}", path.display()))
 }
 
-fn expect_string(item: &Value, key: &str, path: &Path) -> Result<String, CliError> {
+pub(crate) fn expect_string(item: &Value, key: &str, path: &Path) -> Result<String, CliError> {
     item.as_str().map(ToString::to_string).ok_or_else(|| invalid_field(path, key, "must be a string"))
 }
 
@@ -779,10 +779,10 @@ pub(crate) fn expect_string_array(item: &Value, key: &str, path: &Path) -> Resul
     Ok(values)
 }
 
-fn env_str(key: &str) -> Option<String> {
+pub(crate) fn env_str(key: &str) -> Option<String> {
     env::var_os(key).and_then(|v| v.into_string().ok()).filter(|s| !s.is_empty())
 }
 
-fn env_path(key: &str) -> Option<PathBuf> {
+pub(crate) fn env_path(key: &str) -> Option<PathBuf> {
     env::var_os(key).filter(|v| !v.is_empty()).map(PathBuf::from)
 }

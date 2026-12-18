@@ -20,6 +20,8 @@ mod workspace;
 #[cfg(test)]
 mod archive_tests;
 #[cfg(test)]
+mod linux_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod windows_tests;
@@ -33,9 +35,9 @@ use crate::CliError;
 use crate::args::{error_fmt, usage_fmt};
 use crate::json::json;
 
-pub use cli::{BUNDLE_HELP, BundleArgs};
-pub(crate) use cli::parse_bundle;
-pub use pipeline::run;
+pub use cli::{AppImageArgs, BUNDLE_HELP, BundleArgs};
+pub(crate) use cli::parse_bundle_with_appimage;
+pub use pipeline::{run, run_with_appimage};
 
 /// Target desktop operating system for `rune bundle`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -297,6 +299,26 @@ impl BundleArtifact {
     }
 }
 
+/// Provenance record for an explicit AppImage runtime file (`--runtime-file`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppImageRuntimeReceipt {
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub sha256: Option<String>,
+    pub blake3: Option<String>,
+}
+
+impl AppImageRuntimeReceipt {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "path": self.path.to_string_lossy(),
+            "bytes": self.bytes,
+            "sha256": self.sha256,
+            "blake3": self.blake3,
+        })
+    }
+}
+
 /// Machine-readable packaging receipt emitted as `<stem>.bundle.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BundleReceipt {
@@ -314,8 +336,13 @@ pub struct BundleReceipt {
 
 impl BundleReceipt {
     pub fn to_json(&self) -> Value {
+        self.to_json_with_runtime(None)
+    }
+
+    /// Serializes this receipt to JSON, appending `appimage_runtime` when supplied.
+    pub fn to_json_with_runtime(&self, appimage_runtime: Option<&AppImageRuntimeReceipt>) -> Value {
         let artifacts: Vec<Value> = self.artifacts.iter().map(BundleArtifact::to_json).collect();
-        json!({
+        let mut val = json!({
             "schema": self.schema,
             "app_id": self.app_id,
             "name": self.name,
@@ -326,11 +353,43 @@ impl BundleReceipt {
             "signed": self.signed,
             "notarized": self.notarized,
             "artifacts": artifacts,
-        })
+        });
+        if let Some(runtime) = appimage_runtime
+            && let Some(entries) = val.as_object_mut()
+        {
+            entries.push(("appimage_runtime".to_string(), runtime.to_json()));
+        }
+        val
     }
 
     pub fn to_json_pretty(&self) -> Result<String, CliError> {
-        rune_json::to_string_pretty(&self.to_json())
+        self.to_json_pretty_with_runtime(None)
+    }
+
+    /// Pretty-prints this receipt to JSON, appending `appimage_runtime` when supplied.
+    pub fn to_json_pretty_with_runtime(
+        &self,
+        appimage_runtime: Option<&AppImageRuntimeReceipt>,
+    ) -> Result<String, CliError> {
+        rune_json::to_string_pretty(&self.to_json_with_runtime(appimage_runtime))
             .map_err(|err| error_fmt(format_args!("failed to serialize bundle receipt: {err}")))
+    }
+}
+
+/// Bundling result pairing [`BundleReceipt`] with optional AppImage runtime provenance without
+/// changing [`BundleReceipt`]'s public struct layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundleOutcome {
+    pub receipt: BundleReceipt,
+    pub appimage_runtime: Option<AppImageRuntimeReceipt>,
+}
+
+impl BundleOutcome {
+    pub fn to_json(&self) -> Value {
+        self.receipt.to_json_with_runtime(self.appimage_runtime.as_ref())
+    }
+
+    pub fn to_json_pretty(&self) -> Result<String, CliError> {
+        self.receipt.to_json_pretty_with_runtime(self.appimage_runtime.as_ref())
     }
 }

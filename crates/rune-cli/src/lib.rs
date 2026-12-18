@@ -109,15 +109,17 @@ pub fn exit_code_for_error(err: &CliError) -> i32 {
 
 /// Parses `argv` (including `argv[0]`) and executes the requested subcommand.
 pub fn run(argv: &[String]) -> Result<(), CliError> {
-    run_command(args::parse(argv)?)
+    let os: Vec<OsString> = argv.iter().map(OsString::from).collect();
+    run_os(&os)
 }
 
 /// Parses OS-native `argv` (including `argv[0]`) and executes the requested subcommand.
 pub fn run_os(argv: &[OsString]) -> Result<(), CliError> {
-    run_command(args::parse_os(argv)?)
+    let (cmd, appimage) = args::parse_os_with_appimage(argv)?;
+    run_command(cmd, &appimage)
 }
 
-fn run_command(command: args::Command) -> Result<(), CliError> {
+fn run_command(command: args::Command, appimage: &bundle::AppImageArgs) -> Result<(), CliError> {
     match command {
         args::Command::Help(topic) => match topic.as_deref() {
             None => {
@@ -171,7 +173,7 @@ fn run_command(command: args::Command) -> Result<(), CliError> {
         args::Command::Replay(opts) => replay::run(&opts),
         args::Command::Inspect(cmd) => inspect::run(&cmd),
         args::Command::Android(cmd) => android::run(&cmd),
-        args::Command::Bundle(opts) => bundle::run(&opts),
+        args::Command::Bundle(opts) => bundle::run_with_appimage(&opts, appimage),
         args::Command::Split(opts) => split::run(&opts),
         args::Command::External(opts) => external::run(&opts),
     }
