@@ -230,7 +230,7 @@ pub(crate) struct AsciiShapePlan {
     pub(crate) word_spacing: f32,
     pub(crate) has_kern: bool,
     pub(super) face: Option<Box<AsciiFallbackFace>>,
-    latin1: OnceCell<Option<Box<crate::engine::ascii_table::Latin1Table>>>,
+    pub(super) latin1: OnceCell<Option<Box<crate::engine::ascii_table::Latin1Table>>>,
 }
 
 impl AsciiShapePlan {

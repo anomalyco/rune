@@ -400,12 +400,16 @@ fn measure_with_plan(
     bytes: &[u8],
 ) -> Option<FixedWrapMetrics> {
     let (mut width, mut full_width, mut lines) = (0.0_f32, 0.0_f32, 0_u32);
-    let _ = for_each_visual_line_with_plan::<()>(cfg, plan, l1, bytes, |vl| {
+    if for_each_visual_line_with_plan::<()>(cfg, plan, l1, bytes, |vl| {
         width = width.max(vl.advance - vl.hanging);
         full_width = full_width.max(vl.advance);
         lines = lines.saturating_add(1);
         ControlFlow::Continue(())
-    });
+    })
+    .is_break()
+    {
+        return None;
+    }
     if lines == 0 {
         return None;
     }

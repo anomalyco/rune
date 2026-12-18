@@ -11,14 +11,14 @@
 
 use rune_font::audit::{
     ChainedSequenceContext, ClassDef, Coverage, Gdef, Gpos, Gsub, LookupFlag, PairPos,
-    PositionSubtables, SequenceContext, SubstitutionSubtables, ValueRecord,
+    PositionSubtables, SequenceContext, SubstitutionSubtables, ValueFormat, ValueRecord,
 };
 use rune_font::{
     BufferClusterLevel, Direction, Feature, FontRef, GlyphId, ShapeOptions, Shaper, UnicodeBuffer,
     tags,
 };
 
-use super::{ASCII_COUNT, ASCII_START, AsciiShapeTable, has_byte};
+use super::{ASCII_COUNT, ASCII_START, AsciiShapeTable, audit, has_byte};
 
 /// Slot count covering `U+00C0..=U+00FF` (indexed by `cp - 0xC0`, i.e. UTF-8 trail byte `b1 - 0x80`).
 pub(crate) const LATIN1_COUNT: usize = 64;
@@ -172,7 +172,7 @@ fn add_kern_delta(
         return;
     }
     matched[idx] = true;
-    if v1.x_placement != 0 || v1.y_placement != 0 {
+    if v1.x_placement != 0 || v1.y_placement != 0 || v1.y_advance != 0 {
         *lat_mask &= !(1_u64 << lat_slot);
         return;
     }
@@ -185,9 +185,9 @@ fn add_kern_delta(
 }
 
 impl Latin1Table {
-    /// Audits the 62 precomposed Latin-1 letters against `font_ref` and `ascii`, reusing the
-    /// already-verified `AdvanceBounds` lookup lists. Returns `None` if no Latin-1 letter is safe
-    /// or the face lacks static advance bounds.
+    /// Audits the 62 precomposed Latin-1 letters against `font_ref` and `ascii`, collecting active
+    /// `latn` lookups on demand so pure-ASCII tables pay zero overhead. Returns `None` if no
+    /// letter is safe or the face lacks static advance bounds.
     pub(crate) fn build(
         font_ref: &FontRef<'_>,
         ascii: &AsciiShapeTable,
@@ -195,7 +195,9 @@ impl Latin1Table {
         features: &[Feature],
         font_size: f32,
     ) -> Option<Self> {
-        let bounds = ascii.advance_bounds().filter(|b| !b.has_pair_value2)?;
+        // `advance_bounds()` guarantees `!has_language`, `!has_nonzero_coords`, `!has_legacy_kern_active`,
+        // `!any_skip_non_marks`, and `!nested_unsafe`.
+        ascii.advance_bounds().filter(|b| !b.has_pair_value2)?;
         if features.iter().any(|f| !f.is_global()) {
             return None;
         }
@@ -265,30 +267,27 @@ impl Latin1Table {
             safe_asc: asc_mask,
             safe_lat: lat_mask,
         };
+        let active_tags = audit::active_feature_tags(features);
         if let Some(gsub) = Gsub::from_font(font_ref).ok()? {
-            audit_gsub_latin1(&gsub, &bounds.gsub_active, &mut gs)?;
+            let (sl, fl) = (gsub.script_list().ok()?, gsub.feature_list().ok()?);
+            let active = (!gsub.has_feature_variations())
+                .then(|| audit::default_latin_lookups(&sl, &fl, &active_tags))??;
+            audit_gsub_latin1(&gsub, &active, &mut gs)?;
         }
         if gs.safe_lat == 0 || gs.safe_asc == 0 {
             return None;
         }
-
         let mut kern_al = vec![0_i16; ASCII_COUNT * LATIN1_COUNT];
         let mut kern_la = vec![0_i16; LATIN1_COUNT * ASCII_COUNT];
         let mut kern_ll = vec![0_i16; LATIN1_COUNT * LATIN1_COUNT];
         if let Some(gpos) = Gpos::from_font(font_ref).ok()? {
-            audit_gpos_latin1(
-                &gpos,
-                &bounds.gpos_active,
-                &gs.asc,
-                gs.safe_asc,
-                &gs.lat,
-                &mut gs.safe_lat,
-                &mut kern_al,
-                &mut kern_la,
-                &mut kern_ll,
-            )?;
+            let (sl, fl) = (gpos.script_list().ok()?, gpos.feature_list().ok()?);
+            let active = (!gpos.has_feature_variations())
+                .then(|| audit::default_latin_lookups(&sl, &fl, &active_tags))??;
+            let kerns = [&mut kern_al[..], &mut kern_la[..], &mut kern_ll[..]];
+            audit_gpos_latin1(&gpos, &active, &mut gs, kerns)?;
         }
-        if gs.safe_lat == 0 {
+        if gs.safe_lat == 0 || gs.safe_asc == 0 {
             return None;
         }
         Some(Self {
@@ -302,18 +301,21 @@ impl Latin1Table {
     }
 }
 
+fn skips_non_marks(flag: LookupFlag) -> bool {
+    flag.contains(LookupFlag::IGNORE_BASE_GLYPHS) || flag.contains(LookupFlag::IGNORE_LIGATURES)
+}
+
 fn audit_gsub_latin1(gsub: &Gsub<'_>, active: &[u16], gs: &mut GlyphSets) -> Option<()> {
     let lookups = gsub.lookup_list().ok()?;
     for &li in active {
         let lookup = lookups.get(usize::from(li)).ok()?;
-        let flag = lookup.lookup_flag();
-        if flag.contains(LookupFlag::IGNORE_BASE_GLYPHS)
-            || flag.contains(LookupFlag::IGNORE_LIGATURES)
-        {
+        if skips_non_marks(lookup.lookup_flag()) {
             return None;
         }
         match lookup.subtables().ok()? {
-            SubstitutionSubtables::EmptyExtension => {}
+            // `subtables()` strictly unwraps ExtensionSubst (type 7) and returns `Err` on
+            // invalid/nested/out-of-bounds/mixed/unknown inner types; also reject empty ones.
+            SubstitutionSubtables::EmptyExtension => return None,
             SubstitutionSubtables::Single(subs) => {
                 for sub in subs.iter() {
                     let sub = sub.ok()?;
@@ -546,54 +548,60 @@ fn all_covs_hit<'a>(
     Some(true)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[inline]
+const fn is_bad_pair_format(vf1: ValueFormat, vf2: ValueFormat) -> bool {
+    !vf2.is_empty() || vf1.contains(ValueFormat::Y_ADVANCE)
+}
+
 fn audit_gpos_latin1(
     gpos: &Gpos<'_>,
     active: &[u16],
-    asc_gids: &[GlyphId; ASCII_COUNT],
-    safe_asc: u128,
-    lat_gids: &[GlyphId; LATIN1_COUNT],
-    safe_lat: &mut u64,
-    kern_al: &mut [i16],
-    kern_la: &mut [i16],
-    kern_ll: &mut [i16],
+    gs: &mut GlyphSets,
+    [kern_al, kern_la, kern_ll]: [&mut [i16]; 3],
 ) -> Option<()> {
     let lookups = gpos.lookup_list().ok()?;
     for &li in active {
         let lookup = lookups.get(usize::from(li)).ok()?;
-        let flag = lookup.lookup_flag();
-        if flag.contains(LookupFlag::IGNORE_BASE_GLYPHS)
-            || flag.contains(LookupFlag::IGNORE_LIGATURES)
-        {
+        if skips_non_marks(lookup.lookup_flag()) {
             return None;
         }
         match lookup.subtables().ok()? {
-            PositionSubtables::EmptyExtension
-            | PositionSubtables::Single(_)
-            | PositionSubtables::MarkToBase(_)
-            | PositionSubtables::MarkToLig(_)
-            | PositionSubtables::MarkToMark(_) => {}
+            PositionSubtables::EmptyExtension => return None,
+            PositionSubtables::Single(_) => {}
             PositionSubtables::Cursive(subs) => {
                 for sub in subs.iter() {
-                    let cov = sub.ok()?.coverage();
-                    for s in 0..LATIN1_COUNT {
-                        if (*safe_lat & (1_u64 << s)) != 0 && cov.get(lat_gids[s]).is_some() {
-                            *safe_lat &= !(1_u64 << s);
-                        }
-                    }
+                    gs.drop_cov(&sub.ok()?.coverage());
+                }
+            }
+            PositionSubtables::MarkToBase(subs) => {
+                for sub in subs.iter() {
+                    gs.drop_cov(&sub.ok()?.mark_coverage());
+                }
+            }
+            PositionSubtables::MarkToLig(subs) => {
+                for sub in subs.iter() {
+                    gs.drop_cov(&sub.ok()?.mark_coverage());
+                }
+            }
+            PositionSubtables::MarkToMark(subs) => {
+                for sub in subs.iter() {
+                    gs.drop_cov(&sub.ok()?.mark1_coverage());
                 }
             }
             PositionSubtables::Contextual(_) | PositionSubtables::ChainContextual(_) => {
                 return None;
             }
             PositionSubtables::Pair(subs) => {
+                let (asc_gids, safe_asc, lat_gids, safe_lat) =
+                    (&gs.asc, gs.safe_asc, &gs.lat, &mut gs.safe_lat);
                 let mut m_al = vec![false; ASCII_COUNT * LATIN1_COUNT];
                 let mut m_la = vec![false; LATIN1_COUNT * ASCII_COUNT];
                 let mut m_ll = vec![false; LATIN1_COUNT * LATIN1_COUNT];
                 for sub in subs.iter() {
                     match sub.ok()? {
                         PairPos::Format1(f1) => {
-                            let (cov, bad) = (f1.coverage(), !f1.value_format2().is_empty());
+                            let cov = f1.coverage();
+                            let bad = is_bad_pair_format(f1.value_format1(), f1.value_format2());
                             for a in 0..ASCII_COUNT {
                                 if !has_byte(safe_asc, ASCII_START + a as u8) {
                                     continue;
@@ -666,7 +674,8 @@ fn audit_gpos_latin1(
                             }
                         }
                         PairPos::Format2(f2) => {
-                            let (cov, bad) = (f2.coverage(), !f2.value_format2().is_empty());
+                            let cov = f2.coverage();
+                            let bad = is_bad_pair_format(f2.value_format1(), f2.value_format2());
                             let (cd1, cd2) = (f2.class_def1(), f2.class_def2());
                             let (c1_cnt, c2_cnt) = (f2.class1_count(), f2.class2_count());
                             let mut asc_c2 = [0_u16; ASCII_COUNT];
@@ -768,4 +777,48 @@ fn audit_gpos_latin1(
         }
     }
     Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_pair_y_advance_and_value_format2() {
+        assert!(!is_bad_pair_format(ValueFormat::EMPTY, ValueFormat::EMPTY));
+        assert!(!is_bad_pair_format(
+            ValueFormat::X_ADVANCE,
+            ValueFormat::EMPTY
+        ));
+        assert!(is_bad_pair_format(
+            ValueFormat::Y_ADVANCE,
+            ValueFormat::EMPTY
+        ));
+        assert!(is_bad_pair_format(
+            ValueFormat(ValueFormat::X_ADVANCE.bits() | ValueFormat::Y_ADVANCE.bits()),
+            ValueFormat::EMPTY,
+        ));
+        assert!(is_bad_pair_format(
+            ValueFormat::X_ADVANCE,
+            ValueFormat::X_ADVANCE
+        ));
+
+        let mut kern = [0_i16; 1];
+        let mut matched = [false; 1];
+        let mut mask = 1_u64 << 3;
+        add_kern_delta(
+            &mut kern,
+            &mut matched,
+            0,
+            ValueRecord {
+                x_advance: -40,
+                y_advance: 12,
+                ..ValueRecord::default()
+            },
+            &mut mask,
+            3,
+        );
+        assert_eq!(mask, 0);
+        assert_eq!(kern[0], 0);
+    }
 }

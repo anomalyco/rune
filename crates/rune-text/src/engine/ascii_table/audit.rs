@@ -138,6 +138,21 @@ fn lang_sys_lookups(lang_sys: &LangSys<'_>, fl: &FeatureList<'_>, active_tags: &
     Some(LangSysResult { lookups, has_optional_kern, has_any_kern, has_rvrn_lookups })
 }
 
+/// Returns the sorted, deduplicated active `latn` default-`LangSys` lookup indices for a `GSUB` or
+/// `GPOS` table (used on demand by `Latin1Table::build` so pure-ASCII `AdvanceBounds` stores zero
+/// lookup lists). Returns `None` on malformed tables or when `rvrn`/`trak` lookups are present.
+pub(super) fn default_latin_lookups(
+    sl: &ScriptList<'_>,
+    fl: &FeatureList<'_>,
+    active_tags: &[Tag],
+) -> Option<Vec<u16>> {
+    let Some(script) = select_latin(sl)? else { return Some(Vec::new()) };
+    let Some(dflt) = select_default_lang_sys(&script)? else { return Some(Vec::new()) };
+    let res = lang_sys_lookups(&dflt, fl, active_tags)?;
+    if res.has_rvrn_lookups { return None; }
+    Some(res.lookups)
+}
+
 fn mask_where(sets: &[Vec<GlyphId>], eligible: u128, pred: impl Fn(GlyphId) -> bool) -> u128 {
     let mut mask = 0_u128;
     for (slot, gids) in sets.iter().enumerate() {

@@ -107,7 +107,10 @@ fn assert_row_parity(
                 );
                 if (wh.index, wh.side) != (dh.index, dh.side) {
                     // Allow half-ULP midpoint tie only when directly adjacent.
-                    panic!("{label} hit mismatch at x={x} y={ym}: {wh:?} vs {dh:?}");
+                    panic!(
+                        "{label} hit mismatch at x={x} y={ym}: ({}, {:?}, {:?}) vs ({}, {:?}, {:?})",
+                        wh.index, wh.side, wh.before, dh.index, dh.side, dh.before
+                    );
                 }
                 x += 3.5;
             }
