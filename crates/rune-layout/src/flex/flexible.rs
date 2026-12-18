@@ -279,9 +279,9 @@ fn apply_remeasured_main(
         let min_m = style_min.maybe_max(fb_min).or(fb_min).unwrap_or(resolved_min).max(resolved_min);
         let max_m = style_max.maybe_min(fb_max).or(fb_max).unwrap_or(f32::INFINITY);
         let contrib = if max_m <= min_m {
-            min_m + mm
+            min_m.maybe_clamp(style_min, style_max).max(pb_main) + mm
         } else if it.is_scroll_container() {
-            new_fb + mm
+            new_fb.maybe_clamp(style_min, style_max).max(pb_main) + mm
         } else {
             (new_fb + mm).maybe_clamp(style_min, style_max)
         };

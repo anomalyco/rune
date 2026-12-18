@@ -669,3 +669,56 @@ fn auto_height_column_clamps_non_shrinking_column_reverse_child_max_height() {
         approx(st.box_layout(parent).h, 100.0);
     }
 }
+
+#[test]
+fn auto_main_flex_clamps_non_shrinking_fast_path_child_max_main() {
+    for avail in [
+        Size::MAX_CONTENT,
+        Size::new(
+            AvailableSpace::Definite(300.0),
+            AvailableSpace::Definite(400.0),
+        ),
+    ] {
+        let mut st = LayoutStore::new();
+        st.begin_commit();
+        let content = add_node(&mut st, 3, 2, fixed_style(100.0, 600.0), None, &[]);
+        let mut child_s = LayoutStyle::rune_base(FlexDirection::Column);
+        child_s.set_flex_shrink(0.0);
+        child_s.set_max_height(length(100.0));
+        let child = add_node(&mut st, 2, 1, child_s, None, &[content]);
+        let mut parent_s = LayoutStyle::rune_base(FlexDirection::Column);
+        parent_s.set_width(length(300.0));
+        let parent = add_node(&mut st, 1, 0, parent_s, None, &[child]);
+        st.finish_flatten();
+
+        st.compute_layout(parent, avail, def_leaf);
+        approx(st.box_layout(child).h, 100.0);
+        approx(st.box_layout(parent).h, 100.0);
+    }
+
+    for child_dir in [FlexDirection::Row, FlexDirection::ColumnReverse] {
+        for avail in [
+            Size::MAX_CONTENT,
+            Size::new(
+                AvailableSpace::Definite(400.0),
+                AvailableSpace::Definite(300.0),
+            ),
+        ] {
+            let mut st = LayoutStore::new();
+            st.begin_commit();
+            let content = add_node(&mut st, 3, 2, fixed_style(600.0, 100.0), None, &[]);
+            let mut child_s = LayoutStyle::rune_base(child_dir);
+            child_s.set_flex_shrink(0.0);
+            child_s.set_max_width(length(100.0));
+            let child = add_node(&mut st, 2, 1, child_s, None, &[content]);
+            let mut parent_s = LayoutStyle::rune_base(FlexDirection::Row);
+            parent_s.set_height(length(300.0));
+            let parent = add_node(&mut st, 1, 0, parent_s, None, &[child]);
+            st.finish_flatten();
+
+            st.compute_layout(parent, avail, def_leaf);
+            approx(st.box_layout(child).w, 100.0);
+            approx(st.box_layout(parent).w, 100.0);
+        }
+    }
+}

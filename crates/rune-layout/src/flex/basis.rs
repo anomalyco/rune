@@ -340,7 +340,12 @@ fn longest_line_basis(sc: &SolverScratch, lb: usize, le: usize, dir: crate::type
                 .iter()
                 .map(|c| {
                     let pb = (c.padding + c.border).main_axis_sum(dir);
-                    (c.flex_basis.maybe_max(c.min_size.main_axis(dir)) + c.margin.main_axis_sum(dir)).max(pb)
+                    let base = if c.flex_basis_is_definite {
+                        c.flex_basis.maybe_max(c.min_size.main_axis(dir))
+                    } else {
+                        c.flex_basis.maybe_clamp(c.min_size.main_axis(dir), c.max_size.main_axis(dir))
+                    };
+                    (base + c.margin.main_axis_sum(dir)).max(pb)
                 })
                 .sum();
             total + sum_axis_gaps(gap, slice.len())
@@ -459,10 +464,10 @@ pub(super) fn step_container_main_size(
         let line = solver.store.scratch.flex_lines[*li as usize];
         if *i < line.end {
             let idx = *i as usize;
-            let (node, style_min, style_pref, style_max, fb, ifb, fg, fs, rmin, mm, pb, is_scroll, isz, isz_style, imin, imax, ar, aself, mc, m_auto) = {
+            let (node, style_min, style_pref, style_max, fb, fb_def, ifb, fg, fs, rmin, mm, pb, is_scroll, isz, isz_style, imin, imax, ar, aself, mc, m_auto) = {
                 let it = &solver.store.scratch.flex_items[idx];
                 (it.node, it.min_size.main_axis(dir), it.size.main_axis(dir), it.max_size.main_axis(dir),
-                 it.flex_basis, it.inner_flex_basis, it.flex_grow, it.flex_shrink, it.resolved_minimum_main_size,
+                 it.flex_basis, it.flex_basis_is_definite, it.inner_flex_basis, it.flex_grow, it.flex_shrink, it.resolved_minimum_main_size,
                  it.margin.main_axis_sum(dir), (it.padding + it.border).main_axis_sum(dir), it.is_scroll_container(),
                  it.size, it.size_style, it.min_size, it.max_size, it.aspect_ratio, it.align_self, it.margin.cross_axis_sum(dir),
                  it.margin_is_auto)
@@ -481,8 +486,12 @@ pub(super) fn step_container_main_size(
                 let max_m = style_max.maybe_min(fb_max).or(fb_max).unwrap_or(f32::INFINITY);
                 match (min_m, style_pref, max_m) {
                     (mn, Some(pref), mx) if mx <= mn || mx <= pref => pref.min(mx).max(mn) + mm,
-                    (mn, _, mx) if mx <= mn => mn + mm,
-                    _ if is_scroll => fb + mm,
+                    (mn, _, mx) if mx <= mn => {
+                        if fb_def { mn } else { mn.maybe_clamp(style_min, style_max).max(pb) } + mm
+                    }
+                    _ if is_scroll => {
+                        if fb_def { fb } else { fb.maybe_clamp(style_min, style_max).max(pb) } + mm
+                    }
                     (_, Some(pref), _) => {
                         let inner = pref.max(pb);
                         if c.is_row { (inner + mm).maybe_clamp(style_min, style_max) } else { (inner.max(fb) + mm).maybe_clamp(style_min, style_max) }
