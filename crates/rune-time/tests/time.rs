@@ -3,9 +3,11 @@
 use std::collections::HashSet;
 
 use rune_time::{
-    CivilDateTime, CivilError, Duration, Instant, MAX_RFC3339_LEN, MAX_RFC3339_UTC_LEN, SystemTime,
-    SystemTimeError, UNIX_EPOCH, civil_from_days, days_from_civil, days_in_month, format_rfc3339,
-    format_rfc3339_into, format_rfc3339_utc_into, is_leap_year, parse_rfc3339,
+    CivilDateTime, CivilError, Duration, Instant, MAX_RFC3339_LEN, MAX_RFC3339_UTC_LEN,
+    SecondsFormat, SystemTime, SystemTimeError, UNIX_EPOCH, civil_from_days, days_from_civil,
+    days_in_month, format_rfc3339, format_rfc3339_into, format_rfc3339_into_with,
+    format_rfc3339_utc_into, format_rfc3339_utc_into_with, format_rfc3339_with, is_leap_year,
+    parse_rfc3339,
 };
 
 #[test]
@@ -308,4 +310,133 @@ fn rfc3339_and_civil_validation_rejects_invalid_inputs() {
     invalid_lit.day = 32;
     assert!(!invalid_lit.is_valid());
     assert_eq!(format_rfc3339(invalid_lit), Err(CivilError::InvalidDate));
+}
+
+#[test]
+fn rfc3339_seconds_format_millis_truncation_and_buffers() {
+    assert_eq!(SecondsFormat::default(), SecondsFormat::Compact);
+
+    // Existing compact default stays unchanged for trailing zeros and whole seconds.
+    let trailing = parse_rfc3339("2024-01-02T03:04:05.120Z").unwrap();
+    let whole = parse_rfc3339("2024-01-02T03:04:05.000Z").unwrap();
+    assert_eq!(trailing.format_rfc3339().as_deref(), Ok("2024-01-02T03:04:05.12Z"));
+    assert_eq!(whole.format_rfc3339().as_deref(), Ok("2024-01-02T03:04:05Z"));
+    assert_eq!(
+        trailing.format_rfc3339_with(SecondsFormat::Compact).as_deref(),
+        Ok("2024-01-02T03:04:05.12Z"),
+    );
+    assert_eq!(
+        whole.format_rfc3339_with(SecondsFormat::Compact).as_deref(),
+        Ok("2024-01-02T03:04:05Z"),
+    );
+
+    // Millis emits exactly 3 fractional digits and truncates sub-millisecond nanoseconds.
+    let base = CivilDateTime::new(2024, 1, 2, 3, 4, 5).unwrap();
+    let millis_cases = [
+        (0_u32, "2024-01-02T03:04:05.000Z"),
+        (1, "2024-01-02T03:04:05.000Z"),
+        (999_999, "2024-01-02T03:04:05.000Z"),
+        (1_000_000, "2024-01-02T03:04:05.001Z"),
+        (120_000_000, "2024-01-02T03:04:05.120Z"),
+        (999_999_999, "2024-01-02T03:04:05.999Z"),
+    ];
+    for (ns, expected) in millis_cases {
+        let dt = base.with_nanosecond(ns).unwrap();
+        assert_eq!(format_rfc3339_with(dt, SecondsFormat::Millis).as_deref(), Ok(expected));
+        assert_eq!(dt.format_rfc3339_with(SecondsFormat::Millis).as_deref(), Ok(expected));
+
+        let mut buf = [0_u8; MAX_RFC3339_LEN];
+        let s = format_rfc3339_into_with(dt, &mut buf, SecondsFormat::Millis).unwrap();
+        assert_eq!(s, expected);
+        let mut method_buf = [0_u8; MAX_RFC3339_LEN];
+        assert_eq!(dt.format_rfc3339_into_with(&mut method_buf, SecondsFormat::Millis), Ok(expected));
+
+        let mut utc_buf = [0_u8; 32];
+        assert_eq!(format_rfc3339_utc_into_with(dt, &mut utc_buf, SecondsFormat::Millis), Ok(expected));
+
+        let reparsed = parse_rfc3339(expected).unwrap();
+        assert_eq!(reparsed.nanosecond, (ns / 1_000_000) * 1_000_000);
+        assert_eq!(reparsed.to_unix_secs(), dt.to_unix_secs());
+    }
+
+    // Truncation across a year/epoch boundary never rounds up.
+    let pre_epoch = parse_rfc3339("1969-12-31T23:59:59.999999999Z").unwrap();
+    assert_eq!(
+        pre_epoch.format_rfc3339_with(SecondsFormat::Millis).as_deref(),
+        Ok("1969-12-31T23:59:59.999Z"),
+    );
+    assert_eq!(
+        pre_epoch.format_rfc3339_with(SecondsFormat::Secs).as_deref(),
+        Ok("1969-12-31T23:59:59Z"),
+    );
+    assert_eq!(
+        pre_epoch.format_rfc3339_with(SecondsFormat::Micros).as_deref(),
+        Ok("1969-12-31T23:59:59.999999Z"),
+    );
+    assert_eq!(
+        pre_epoch.format_rfc3339_with(SecondsFormat::Nanos).as_deref(),
+        Ok("1969-12-31T23:59:59.999999999Z"),
+    );
+
+    // Explicit positive and negative offsets with both buffer and String formatters.
+    let plus = parse_rfc3339("2024-01-02T08:34:05.000+05:30").unwrap();
+    assert_eq!(
+        plus.format_rfc3339_with(SecondsFormat::Millis).as_deref(),
+        Ok("2024-01-02T08:34:05.000+05:30"),
+    );
+    let mut buf = [0_u8; MAX_RFC3339_LEN];
+    assert_eq!(
+        plus.format_rfc3339_into_with(&mut buf, SecondsFormat::Millis),
+        Ok("2024-01-02T08:34:05.000+05:30"),
+    );
+    let mut utc_buf = [0_u8; 32];
+    assert_eq!(
+        plus.format_rfc3339_utc_into_with(&mut utc_buf, SecondsFormat::Millis),
+        Ok("2024-01-02T03:04:05.000Z"),
+    );
+
+    let minus = parse_rfc3339("2024-01-01T22:04:05.120999-05:00").unwrap();
+    assert_eq!(
+        minus.format_rfc3339_with(SecondsFormat::Millis).as_deref(),
+        Ok("2024-01-01T22:04:05.120-05:00"),
+    );
+    assert_eq!(
+        minus.format_rfc3339_utc_into_with(&mut utc_buf, SecondsFormat::Millis),
+        Ok("2024-01-02T03:04:05.120Z"),
+    );
+
+    // Other precisions (Micros, Nanos, AutoSi) and zero-padding.
+    let zero = CivilDateTime::new(2024, 1, 2, 3, 4, 5).unwrap();
+    assert_eq!(zero.format_rfc3339_with(SecondsFormat::Secs).as_deref(), Ok("2024-01-02T03:04:05Z"));
+    assert_eq!(zero.format_rfc3339_with(SecondsFormat::Micros).as_deref(), Ok("2024-01-02T03:04:05.000000Z"));
+    assert_eq!(zero.format_rfc3339_with(SecondsFormat::Nanos).as_deref(), Ok("2024-01-02T03:04:05.000000000Z"));
+    assert_eq!(zero.format_rfc3339_with(SecondsFormat::AutoSi).as_deref(), Ok("2024-01-02T03:04:05Z"));
+
+    let ms_only = zero.with_nanosecond(120_000_000).unwrap();
+    assert_eq!(ms_only.format_rfc3339_with(SecondsFormat::AutoSi).as_deref(), Ok("2024-01-02T03:04:05.120Z"));
+    let us_only = zero.with_nanosecond(120_450_000).unwrap();
+    assert_eq!(us_only.format_rfc3339_with(SecondsFormat::AutoSi).as_deref(), Ok("2024-01-02T03:04:05.120450Z"));
+    let ns_only = zero.with_nanosecond(1).unwrap();
+    assert_eq!(ns_only.format_rfc3339_with(SecondsFormat::AutoSi).as_deref(), Ok("2024-01-02T03:04:05.000000001Z"));
+    assert_eq!(ns_only.format_rfc3339_with(SecondsFormat::Micros).as_deref(), Ok("2024-01-02T03:04:05.000000Z"));
+    assert_eq!(ns_only.format_rfc3339_with(SecondsFormat::Nanos).as_deref(), Ok("2024-01-02T03:04:05.000000001Z"));
+
+    // Maximum length with Nanos and explicit offset fits MAX_RFC3339_LEN and MAX_RFC3339_UTC_LEN.
+    let with_off = zero.with_offset_secs(9 * 3_600).unwrap();
+    let max_str = with_off.format_rfc3339_into_with(&mut buf, SecondsFormat::Nanos).unwrap();
+    assert_eq!(max_str, "2024-01-02T03:04:05.000000000+09:00");
+    assert_eq!(max_str.len(), MAX_RFC3339_LEN);
+    let max_utc = with_off.format_rfc3339_utc_into_with(&mut utc_buf, SecondsFormat::Nanos).unwrap();
+    assert_eq!(max_utc, "2024-01-01T18:04:05.000000000Z");
+    assert_eq!(max_utc.len(), MAX_RFC3339_UTC_LEN);
+
+    // Validation errors propagate identically for *_with formatters.
+    let sub_min = zero.with_offset_secs(90).unwrap();
+    assert_eq!(format_rfc3339_with(sub_min, SecondsFormat::Millis), Err(CivilError::InvalidOffset));
+    assert_eq!(
+        sub_min.format_rfc3339_utc_into_with(&mut utc_buf, SecondsFormat::Millis),
+        Ok("2024-01-02T03:02:35.000Z"),
+    );
+    let too_late = CivilDateTime::new(10_000, 1, 1, 0, 0, 0).unwrap();
+    assert_eq!(format_rfc3339_with(too_late, SecondsFormat::Millis), Err(CivilError::OutOfRange));
 }

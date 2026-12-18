@@ -21,6 +21,32 @@ pub const MAX_RFC3339_UTC_LEN: usize = 30;
 /// (`YYYY-MM-DDTHH:MM:SS.fffffffff+HH:MM`).
 pub const MAX_RFC3339_LEN: usize = 35;
 
+/// Fractional-second precision for RFC 3339 formatting.
+///
+/// Follows `chrono::SecondsFormat` while keeping [`SecondsFormat::Compact`] as the default to
+/// match [`format_rfc3339`]. Fixed-width precisions ([`Secs`](Self::Secs),
+/// [`Millis`](Self::Millis), [`Micros`](Self::Micros)) truncate finer nanosecond digits without
+/// rounding up to the next unit or second (for example, `1969-12-31T23:59:59.999999999Z` formats
+/// as `1969-12-31T23:59:59.999Z` with [`Millis`](Self::Millis)).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SecondsFormat {
+    /// Omit fractional digits when `nanosecond == 0`; otherwise trim trailing fractional zeros.
+    #[default]
+    Compact,
+    /// Emit whole seconds with no fractional part, truncating any sub-second nanoseconds.
+    Secs,
+    /// Emit exactly 3 fractional digits (`.sss`), truncating sub-millisecond nanoseconds.
+    Millis,
+    /// Emit exactly 6 fractional digits (`.ssssss`), truncating sub-microsecond nanoseconds.
+    Micros,
+    /// Emit all 9 fractional digits (`.sssssssss`).
+    Nanos,
+    /// Emit 0, 3, 6, or 9 fractional digits — the shortest multiple of 3 that preserves
+    /// `nanosecond` exactly.
+    AutoSi,
+}
+
 /// Error returned when parsing, validating, converting, or formatting a [`CivilDateTime`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CivilError {
@@ -259,14 +285,24 @@ impl CivilDateTime {
         parse_rfc3339(input)
     }
 
-    /// Formats this timestamp as an RFC 3339 `String` (`Z` for zero offset, else `±HH:MM`).
+    /// Formats this timestamp as an RFC 3339 `String` (`Z` for zero offset, else `±HH:MM`) using
+    /// compact fractional seconds ([`SecondsFormat::Compact`]).
     #[inline]
     pub fn format_rfc3339(&self) -> Result<String, CivilError> {
         format_rfc3339(*self)
     }
 
+    /// Formats this timestamp as an RFC 3339 `String` (`Z` for zero offset, else `±HH:MM`) using
+    /// the requested fractional-second precision.
+    ///
+    /// Excess fractional digits below `seconds` are truncated without rounding.
+    #[inline]
+    pub fn format_rfc3339_with(&self, seconds: SecondsFormat) -> Result<String, CivilError> {
+        format_rfc3339_with(*self, seconds)
+    }
+
     /// Formats this timestamp as RFC 3339 into a caller-supplied 35-byte stack buffer without
-    /// allocating.
+    /// allocating, using compact fractional seconds ([`SecondsFormat::Compact`]).
     #[inline]
     pub fn format_rfc3339_into<'a>(
         &self,
@@ -275,11 +311,38 @@ impl CivilDateTime {
         format_rfc3339_into(*self, buf)
     }
 
+    /// Formats this timestamp as RFC 3339 into a caller-supplied 35-byte stack buffer without
+    /// allocating, using the requested fractional-second precision.
+    ///
+    /// Excess fractional digits below `seconds` are truncated without rounding.
+    #[inline]
+    pub fn format_rfc3339_into_with<'a>(
+        &self,
+        buf: &'a mut [u8; MAX_RFC3339_LEN],
+        seconds: SecondsFormat,
+    ) -> Result<&'a str, CivilError> {
+        format_rfc3339_into_with(*self, buf, seconds)
+    }
+
     /// Normalizes this timestamp to UTC and formats it as RFC 3339 (`...Z`) into a caller-supplied
-    /// 32-byte stack buffer without allocating.
+    /// 32-byte stack buffer without allocating, using compact fractional seconds
+    /// ([`SecondsFormat::Compact`]).
     #[inline]
     pub fn format_rfc3339_utc_into<'a>(&self, buf: &'a mut [u8; 32]) -> Result<&'a str, CivilError> {
         format_rfc3339_utc_into(*self, buf)
+    }
+
+    /// Normalizes this timestamp to UTC and formats it as RFC 3339 (`...Z`) into a caller-supplied
+    /// 32-byte stack buffer without allocating, using the requested fractional-second precision.
+    ///
+    /// Excess fractional digits below `seconds` are truncated without rounding.
+    #[inline]
+    pub fn format_rfc3339_utc_into_with<'a>(
+        &self,
+        buf: &'a mut [u8; 32],
+        seconds: SecondsFormat,
+    ) -> Result<&'a str, CivilError> {
+        format_rfc3339_utc_into_with(*self, buf, seconds)
     }
 }
 
@@ -455,30 +518,70 @@ pub fn parse_rfc3339(input: &str) -> Result<CivilDateTime, CivilError> {
 }
 
 /// Formats `dt` as an RFC 3339 `String`, omitting fractional digits when `nanosecond == 0` and
-/// trimming trailing fractional zeros otherwise.
+/// trimming trailing fractional zeros otherwise ([`SecondsFormat::Compact`]).
 ///
 /// Zero offset formats as `Z`; non-zero offsets must be whole minutes and format as `±HH:MM`.
 pub fn format_rfc3339(dt: CivilDateTime) -> Result<String, CivilError> {
+    format_rfc3339_with(dt, SecondsFormat::Compact)
+}
+
+/// Formats `dt` as an RFC 3339 `String` using the requested fractional-second precision.
+///
+/// Zero offset formats as `Z`; non-zero offsets must be whole minutes and format as `±HH:MM`.
+/// Excess fractional digits below `seconds` are truncated without rounding (for example,
+/// `1969-12-31T23:59:59.999999999Z` formats as `1969-12-31T23:59:59.999Z` with
+/// [`SecondsFormat::Millis`]).
+pub fn format_rfc3339_with(
+    dt: CivilDateTime,
+    seconds: SecondsFormat,
+) -> Result<String, CivilError> {
     let mut buf = [0_u8; MAX_RFC3339_LEN];
-    let s = format_rfc3339_into(dt, &mut buf)?;
+    let s = format_rfc3339_into_with(dt, &mut buf, seconds)?;
     Ok(String::from(s))
 }
 
-/// Formats `dt` as RFC 3339 into `buf` without heap allocation, returning the written UTF-8 slice.
+/// Formats `dt` as RFC 3339 into `buf` without heap allocation using [`SecondsFormat::Compact`],
+/// returning the written UTF-8 slice.
 pub fn format_rfc3339_into(
     dt: CivilDateTime,
     buf: &mut [u8; MAX_RFC3339_LEN],
 ) -> Result<&str, CivilError> {
-    let len = write_rfc3339_bytes(dt, buf)?;
+    format_rfc3339_into_with(dt, buf, SecondsFormat::Compact)
+}
+
+/// Formats `dt` as RFC 3339 into `buf` without heap allocation using the requested
+/// fractional-second precision, returning the written UTF-8 slice.
+///
+/// Excess fractional digits below `seconds` are truncated without rounding.
+pub fn format_rfc3339_into_with(
+    dt: CivilDateTime,
+    buf: &mut [u8; MAX_RFC3339_LEN],
+    seconds: SecondsFormat,
+) -> Result<&str, CivilError> {
+    let len = write_rfc3339_bytes(dt, buf, seconds)?;
     core::str::from_utf8(&buf[..len]).map_err(|_| CivilError::InvalidFormat)
 }
 
 /// Normalizes `dt` to UTC and formats it as RFC 3339 (`...Z`) into a 32-byte stack buffer without
-/// heap allocation (at most [`MAX_RFC3339_UTC_LEN`] = 30 bytes are written).
+/// heap allocation using [`SecondsFormat::Compact`] (at most [`MAX_RFC3339_UTC_LEN`] = 30 bytes
+/// are written).
 pub fn format_rfc3339_utc_into(dt: CivilDateTime, buf: &mut [u8; 32]) -> Result<&str, CivilError> {
+    format_rfc3339_utc_into_with(dt, buf, SecondsFormat::Compact)
+}
+
+/// Normalizes `dt` to UTC and formats it as RFC 3339 (`...Z`) into a 32-byte stack buffer without
+/// heap allocation using the requested fractional-second precision (at most
+/// [`MAX_RFC3339_UTC_LEN`] = 30 bytes are written).
+///
+/// Excess fractional digits below `seconds` are truncated without rounding.
+pub fn format_rfc3339_utc_into_with(
+    dt: CivilDateTime,
+    buf: &mut [u8; 32],
+    seconds: SecondsFormat,
+) -> Result<&str, CivilError> {
     let utc = dt.to_utc()?;
     let mut tmp = [0_u8; MAX_RFC3339_LEN];
-    let len = write_rfc3339_bytes(utc, &mut tmp)?;
+    let len = write_rfc3339_bytes(utc, &mut tmp, seconds)?;
     buf[..len].copy_from_slice(&tmp[..len]);
     core::str::from_utf8(&buf[..len]).map_err(|_| CivilError::InvalidFormat)
 }
@@ -486,6 +589,7 @@ pub fn format_rfc3339_utc_into(dt: CivilDateTime, buf: &mut [u8; 32]) -> Result<
 fn write_rfc3339_bytes(
     dt: CivilDateTime,
     buf: &mut [u8; MAX_RFC3339_LEN],
+    seconds: SecondsFormat,
 ) -> Result<usize, CivilError> {
     dt.validate()?;
     if dt.year < 0 || dt.year > 9_999 {
@@ -508,23 +612,47 @@ fn write_rfc3339_bytes(
     write_2(buf, 17, dt.second);
 
     let mut pos = 19;
-    if dt.nanosecond > 0 {
-        buf[pos] = b'.';
-        pos += 1;
-        let mut rem = dt.nanosecond;
-        let mut digits = [0_u8; 9];
-        let mut idx = 9;
-        while idx > 0 {
-            idx -= 1;
-            digits[idx] = b'0' + ((rem % 10) as u8);
-            rem /= 10;
+    match seconds {
+        SecondsFormat::Compact => {
+            if dt.nanosecond > 0 {
+                buf[pos] = b'.';
+                pos += 1;
+                let mut rem = dt.nanosecond;
+                let mut digits = [0_u8; 9];
+                let mut idx = 9;
+                while idx > 0 {
+                    idx -= 1;
+                    digits[idx] = b'0' + ((rem % 10) as u8);
+                    rem /= 10;
+                }
+                let mut frac_len = 9;
+                while frac_len > 1 && digits[frac_len - 1] == b'0' {
+                    frac_len -= 1;
+                }
+                buf[pos..pos + frac_len].copy_from_slice(&digits[..frac_len]);
+                pos += frac_len;
+            }
         }
-        let mut frac_len = 9;
-        while frac_len > 1 && digits[frac_len - 1] == b'0' {
-            frac_len -= 1;
+        SecondsFormat::Secs => {}
+        SecondsFormat::Millis => {
+            pos = write_fixed_frac(buf, pos, dt.nanosecond, 3);
         }
-        buf[pos..pos + frac_len].copy_from_slice(&digits[..frac_len]);
-        pos += frac_len;
+        SecondsFormat::Micros => {
+            pos = write_fixed_frac(buf, pos, dt.nanosecond, 6);
+        }
+        SecondsFormat::Nanos => {
+            pos = write_fixed_frac(buf, pos, dt.nanosecond, 9);
+        }
+        SecondsFormat::AutoSi => {
+            if dt.nanosecond == 0 {
+            } else if dt.nanosecond % 1_000_000 == 0 {
+                pos = write_fixed_frac(buf, pos, dt.nanosecond, 3);
+            } else if dt.nanosecond % 1_000 == 0 {
+                pos = write_fixed_frac(buf, pos, dt.nanosecond, 6);
+            } else {
+                pos = write_fixed_frac(buf, pos, dt.nanosecond, 9);
+            }
+        }
     }
 
     if dt.offset_secs == 0 {
@@ -574,6 +702,31 @@ fn parse_4(b0: u8, b1: u8, b2: u8, b3: u8) -> Result<i32, CivilError> {
 fn write_2(buf: &mut [u8], pos: usize, val: u8) {
     buf[pos] = b'0' + (val / 10);
     buf[pos + 1] = b'0' + (val % 10);
+}
+
+#[inline]
+fn write_3(buf: &mut [u8], pos: usize, val: u32) {
+    buf[pos] = b'0' + ((val / 100) as u8);
+    buf[pos + 1] = b'0' + (((val / 10) % 10) as u8);
+    buf[pos + 2] = b'0' + ((val % 10) as u8);
+}
+
+#[inline]
+fn write_fixed_frac(
+    buf: &mut [u8; MAX_RFC3339_LEN],
+    pos: usize,
+    nanosecond: u32,
+    width: usize,
+) -> usize {
+    buf[pos] = b'.';
+    write_3(buf, pos + 1, nanosecond / 1_000_000);
+    if width >= 6 {
+        write_3(buf, pos + 4, (nanosecond / 1_000) % 1_000);
+    }
+    if width >= 9 {
+        write_3(buf, pos + 7, nanosecond % 1_000);
+    }
+    pos + 1 + width
 }
 
 #[inline]
