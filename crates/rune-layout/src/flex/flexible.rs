@@ -2,16 +2,21 @@
 
 use crate::geom::{AvailableSpace, Line, MaybeMath, Size};
 use crate::scratch::{
-    RectAxisExt, RectAxisSumExt, SizeAxisExt, SizingKeywordResolution, dir_cross_axis,
-    dir_main_axis, resolve_sizing_keyword, sum_axis_gaps,
+    FlexItem, RectAxisExt, RectAxisSumExt, SizeAxisExt, SizingKeywordResolution, dir_cross_axis,
+    dir_main_axis, overflow_auto_min, resolve_sizing_keyword, sum_axis_gaps,
 };
 use crate::solver::aspect::resolve_flex_child_sizing;
 use crate::solver::{LayoutSolver, StepOutcome};
 use crate::store::SlotId;
-use crate::types::{AlignItemsKeyword, LayoutInput, LayoutOutput, RunMode, SizingMode};
+use crate::types::{
+    AlignItemsKeyword, LayoutInput, LayoutOutput, RequestedAxis, RunMode, SizingMode,
+};
 
-use super::basis::child_cross_avail_and_known_dims;
-use super::{FlexResumeState, FlexStep, item_known_dimension_definiteness, measure_input};
+use super::basis::{child_cross_avail_and_known_dims, compute_flex_fraction, stretched_cross_size};
+use super::{
+    AlgoConstants, FlexResumeState, FlexStep, HypCrossWait, item_known_dimension_definiteness,
+    measure_input,
+};
 
 pub(super) fn step_resolve_flexible_lengths(
     solver: &mut LayoutSolver<'_, '_>,
@@ -199,6 +204,83 @@ pub(super) fn step_resolve_flexible_lengths(
     }
 }
 
+#[inline]
+pub(super) fn can_remeasure_clamped_cross(c: &AlgoConstants, it: &FlexItem) -> bool {
+    let dir = c.dir;
+    if !c.is_column
+        || c.is_wrap
+        || it.flex_basis_is_definite
+        || it.size.main_axis(dir).is_some()
+        || it.size.cross_axis(dir).is_some()
+        || it.size_style.main_axis(dir).is_sizing_keyword()
+    {
+        return false;
+    }
+    let t_min_c = it.min_size.maybe_apply_aspect_ratio(it.aspect_ratio).cross_axis(dir);
+    let t_max_c = it.max_size.maybe_apply_aspect_ratio(it.aspect_ratio).cross_axis(dir);
+    if !t_max_c.is_some_and(|mx| mx.is_finite() && t_min_c.is_none_or(|mn| mx > mn)) {
+        return false;
+    }
+    stretched_cross_size(
+        c,
+        it.align_self,
+        it.size_style.cross_axis(dir),
+        it.margin_is_auto,
+        it.margin.cross_axis_sum(dir),
+        t_min_c,
+        t_max_c,
+    )
+    .is_none()
+}
+
+#[inline]
+fn apply_remeasured_main(c: &AlgoConstants, it: &mut FlexItem, new_raw_main: f32) -> bool {
+    let dir = c.dir;
+    let pb_main = (it.padding + it.border).main_axis_sum(dir);
+    let mm = it.margin.main_axis_sum(dir);
+    let new_fb = new_raw_main.max(pb_main);
+    let new_ifb = new_fb - pb_main;
+    let style_min = it.min_size.main_axis(dir);
+    let style_max = it.max_size.main_axis(dir);
+    let style_min_main = it.min_size.or(it.overflow.map(overflow_auto_min).into()).main_axis(dir);
+    let resolved_min = match style_min_main {
+        Some(mn) => mn,
+        None if it.resolved_minimum_main_size.is_nan() => f32::NAN,
+        None => it.resolved_minimum_main_size.min(new_fb),
+    };
+    let t_min_m = it.min_size.maybe_apply_aspect_ratio(it.aspect_ratio).main_axis(dir);
+    let t_max_m = it.max_size.maybe_apply_aspect_ratio(it.aspect_ratio).main_axis(dir);
+    let hyp_min = if resolved_min.is_nan() {
+        pb_main.maybe_max(t_min_m)
+    } else {
+        resolved_min.maybe_max(t_min_m).max(pb_main)
+    };
+    let hyp_inner = new_fb.maybe_clamp(Some(hyp_min), t_max_m);
+    let changed = new_fb != it.flex_basis || hyp_inner != it.hypothetical_inner_size.main_axis(dir);
+    it.flex_basis = new_fb;
+    it.inner_flex_basis = new_ifb;
+    it.resolved_minimum_main_size = resolved_min;
+    it.hypothetical_inner_size.set_main_axis(dir, hyp_inner);
+    it.hypothetical_outer_size.set_main_axis(dir, hyp_inner + mm);
+    if !c.has_definite_main_size {
+        let rmin = if resolved_min.is_nan() { pb_main } else { resolved_min };
+        let fb_min = (it.flex_shrink == 0.0).then_some(new_fb);
+        let fb_max = (it.flex_grow == 0.0).then_some(new_fb);
+        let min_m = style_min.maybe_max(fb_min).or(fb_min).unwrap_or(rmin).max(rmin);
+        let max_m = style_max.maybe_min(fb_max).or(fb_max).unwrap_or(f32::INFINITY);
+        let contrib = if max_m <= min_m {
+            min_m + mm
+        } else if it.is_scroll_container() {
+            new_fb + mm
+        } else {
+            (new_fb + mm).maybe_clamp(style_min, style_max)
+        };
+        it.content_flex_fraction =
+            compute_flex_fraction(contrib - new_fb, it.flex_grow, it.flex_shrink, new_ifb);
+    }
+    changed
+}
+
 pub(super) fn step_hypothetical_cross_size(
     solver: &mut LayoutSolver<'_, '_>,
     s: &mut FlexResumeState,
@@ -206,11 +288,14 @@ pub(super) fn step_hypothetical_cross_size(
 ) -> Option<StepOutcome> {
     let c = s.constants;
     let dir = c.dir;
+    let main_axis = dir_main_axis(dir);
     let cross_axis = dir_cross_axis(dir);
     let line_end = s.line_end;
     let definite_single_line_cross = !c.is_wrap && s.input.known_dimensions.cross_axis(dir).is_some();
+    let want_main =
+        !(s.input.run_mode == RunMode::ComputeSize && s.input.axis == RequestedAxis::Horizontal);
     loop {
-        let FlexStep::HypCross { li, i, waiting } = &mut s.step else { unreachable!() };
+        let FlexStep::HypCross { li, i, wait, any_main_changed } = &mut s.step else { unreachable!() };
         if *li >= line_end {
             return None;
         }
@@ -223,26 +308,36 @@ pub(super) fn step_hypothetical_cross_size(
             continue;
         }
         let idx = *i as usize;
+        if *wait == HypCrossWait::ReMeasureMain {
+            *wait = HypCrossWait::None;
+            let new_raw_main = child_out.take().expect("clamped main output").size.get_abs(main_axis);
+            let it = &mut solver.store.scratch.flex_items[idx];
+            *any_main_changed |= apply_remeasured_main(&c, it, new_raw_main);
+            *i += 1;
+            continue;
+        }
         let (
             node, pb_cross, mm, mc, min_sz, max_sz, ar, sz, sz_style, target_sz, known_def,
-            no_auto_cross, align_kw, baseline_part,
+            no_auto_cross, align_kw, baseline_part, can_remeasure,
         ) = {
             let it = &solver.store.scratch.flex_items[idx];
             (it.node, (it.padding + it.border).cross_axis_sum(dir), it.margin.main_axis_sum(dir),
              it.margin.cross_axis_sum(dir), it.min_size, it.max_size, it.aspect_ratio, it.size,
              it.size_style, it.target_size, item_known_dimension_definiteness(&c, it),
              !it.margin_is_auto.cross_start(dir) && !it.margin_is_auto.cross_end(dir),
-             it.align_self.keyword, it.participates_in_baseline_alignment(dir))
+             it.align_self.keyword, it.participates_in_baseline_alignment(dir),
+             !s.cross_remeasured && want_main && can_remeasure_clamped_cross(&c, it))
         };
         let t_min_c = min_sz.maybe_apply_aspect_ratio(ar).cross_axis(dir);
         let t_max_c = max_sz.maybe_apply_aspect_ratio(ar).cross_axis(dir);
-        let inner_cross = if *waiting {
-            *waiting = false;
-            child_out.take().expect("hyp cross output").size.get_abs(cross_axis).maybe_clamp(t_min_c, t_max_c).max(pb_cross)
+        let (raw_cross, inner_cross, probed) = if *wait == HypCrossWait::Cross {
+            *wait = HypCrossWait::None;
+            let raw = child_out.take().expect("hyp cross output").size.get_abs(cross_axis);
+            (raw, raw.maybe_clamp(t_min_c, t_max_c).max(pb_cross), true)
         } else {
             let child_cross = sz.cross_axis(dir).maybe_clamp(t_min_c, t_max_c).maybe_max(pb_cross);
             if let Some(cc) = child_cross {
-                cc
+                (cc, cc, false)
             } else {
                 let slot = SlotId::from_node(node);
                 // When the container is single-line with a definite cross size (`align::calculate_cross_size`
@@ -265,7 +360,7 @@ pub(super) fn step_hypothetical_cross_size(
                                 .is_auto()
                         }));
                 if skip_dead_probe {
-                    pb_cross
+                    (pb_cross, pb_cross, false)
                 } else {
                     let avail_main: AvailableSpace = (c.container_size.main_axis(dir) - mm).max(0.0).into();
                     let mut avail_cross = s.available_space
@@ -296,17 +391,45 @@ pub(super) fn step_hypothetical_cross_size(
                         vertical_margins_are_collapsible: Line::FALSE,
                     };
                     if let Some(out) = solver.try_eval_immediate(slot, inp, s.in_whole_rows_col) {
-                        out.size.get_abs(cross_axis).maybe_clamp(t_min_c, t_max_c).max(pb_cross)
+                        let raw = out.size.get_abs(cross_axis);
+                        (raw, raw.maybe_clamp(t_min_c, t_max_c).max(pb_cross), true)
                     } else {
-                        *waiting = true;
+                        *wait = HypCrossWait::Cross;
                         return Some(StepOutcome::PushChild { slot, input: inp, round_for_parent: s.in_whole_rows_col });
                     }
                 }
             }
         };
-        let it = &mut solver.store.scratch.flex_items[idx];
-        it.hypothetical_inner_size.set_cross_axis(dir, inner_cross);
-        it.hypothetical_outer_size.set_cross_axis(dir, inner_cross + mc);
+        {
+            let it = &mut solver.store.scratch.flex_items[idx];
+            it.hypothetical_inner_size.set_cross_axis(dir, inner_cross);
+            it.hypothetical_outer_size.set_cross_axis(dir, inner_cross + mc);
+        }
+        if probed
+            && can_remeasure
+            && t_max_c.is_some_and(|mx| raw_cross > inner_cross || inner_cross >= mx.max(pb_cross))
+        {
+            let slot = SlotId::from_node(node);
+            let main_avail = if s.available_space.main_axis(dir) == AvailableSpace::MinContent {
+                AvailableSpace::MinContent
+            } else {
+                AvailableSpace::MaxContent
+            };
+            let child_parent = Size::from_cross(dir, c.node_inner_size.cross_axis(dir));
+            let ckd = Size::from_cross(dir, Some(inner_cross));
+            let c_avail = Size::MAX_CONTENT
+                .with_main_axis(dir, main_avail)
+                .with_cross_axis(dir, AvailableSpace::Definite(inner_cross));
+            let inp = measure_input(ckd, child_parent, c_avail, SizingMode::ContentSize, main_axis.into());
+            if let Some(out) = solver.try_eval_immediate(slot, inp, s.in_whole_rows_col) {
+                let new_raw_main = out.size.get_abs(main_axis);
+                let it = &mut solver.store.scratch.flex_items[idx];
+                *any_main_changed |= apply_remeasured_main(&c, it, new_raw_main);
+            } else {
+                *wait = HypCrossWait::ReMeasureMain;
+                return Some(StepOutcome::PushChild { slot, input: inp, round_for_parent: s.in_whole_rows_col });
+            }
+        }
         *i += 1;
     }
 }
