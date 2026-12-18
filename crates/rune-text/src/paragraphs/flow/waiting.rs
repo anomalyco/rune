@@ -48,9 +48,14 @@ pub(super) const MAX_RANGE_SHAPED_LINES: usize = 64;
 #[inline]
 fn ltr_span_x(pl: &ParagraphLayout, p: &Piece<'_>, ascii: &AsciiLine, bytes: &[u8], ra: usize, rb: usize, budget: &mut usize) -> (f32, f32) {
     // Keep 1 slot reserved so a huge multi-line selection still shapes its trailing partial-line endpoint.
+    // Skip the fallback cache when this line's slot is exhausted so intervening caret/hit queries
+    // cannot alter selection geometry by warming or evicting `adv_cache`.
     let partial = (ra > 0 || rb < bytes.len()) && ra < rb;
-    let mut zero = 0usize;
-    let shaped = ascii.shaped_ltr_advances(bytes, Some(if partial || *budget > 1 { budget } else { &mut zero }));
+    let shaped = if partial || *budget > 1 {
+        ascii.shaped_ltr_advances(bytes, Some(budget))
+    } else {
+        None
+    };
     let line_adv = shaped.as_ref().map_or_else(|| advance_range(ascii, bytes, 0, bytes.len()), |s| s.1);
     let x0 = line_x_offset(pl, p, bytes, ascii, line_adv);
     if ra >= rb { return trailing_newline_x(x0, line_adv, pl.newline); }

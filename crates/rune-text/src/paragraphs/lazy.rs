@@ -10,6 +10,7 @@ mod ascii;
 mod ascii_tests;
 mod content;
 mod evict;
+mod fallback;
 mod fixed_wrap;
 mod split;
 mod wrap_cache;

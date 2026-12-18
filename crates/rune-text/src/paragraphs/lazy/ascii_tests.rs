@@ -860,3 +860,61 @@ fn deferred_distinct_selection_is_bounded_and_cached_and_missing_table_rejects()
     let mono = ts.ascii_line_with(TextStyle::new(13.0, 400.0).mono(), scale, false, &[]).expect("mono ascii");
     assert!(mono.one_line("hello", Some(1_000.0), 0.0, false).is_some());
 }
+
+#[test]
+fn deferred_selection_geometry_is_invariant_across_cache_warming() {
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let scale = 2.0_f32;
+    let wide360 = Some(360.0 * scale);
+    let (doc, ranges) = build_doc(1_200, "\n", |i| format!("fn {i:04} => bar"));
+    let mut ts = local_text_system();
+    let pl = unwrap_pl(ts.layout_text_owned(&editor_input(&doc, style), true, scale, wide360, Alignment::Start, None));
+    assert!(pl.waiting() && !pl.piece_at(ranges[600].0).shaped);
+    let flow = TextFlow::Paragraphs(&pl);
+    let bits = |b: crate::BoundingBox| (b.x0.to_bits(), b.x1.to_bits(), b.y0.to_bits(), b.y1.to_bits());
+
+    let (ms, _) = ranges[600];
+    let _ = take_fallback_shape_calls();
+    let boxes_before = flow.range_boxes(0, doc.len(), false);
+    let inline_before = flow.inline_range_boxes(0, doc.len());
+    let _ = take_fallback_shape_calls();
+
+    // Warm an out-of-budget middle row via `caret`; zero-budget lookup must not leak the warm entry.
+    let _ = flow.caret(ms + 6, crate::Affinity::Downstream, 2.0);
+    assert_eq!(take_fallback_shape_calls(), 1);
+    let ascii = &pl.lazy.as_deref().expect("lazy").ascii;
+    let mut zero = 0usize;
+    assert!(ascii.shaped_ltr_advances(b"fn 0600 => bar", Some(&mut zero)).is_none());
+    assert!(ascii.shaped_ltr_advances(b"fn 0600 => bar", None).is_some());
+    assert_eq!(take_fallback_shape_calls(), 0);
+
+    let boxes_after_warm = flow.range_boxes(0, doc.len(), false);
+    let inline_after_warm = flow.inline_range_boxes(0, doc.len());
+    assert_eq!(take_fallback_shape_calls(), 0);
+    assert_eq!(boxes_before.len(), boxes_after_warm.len());
+    for (i, (a, b)) in boxes_before.iter().zip(&boxes_after_warm).enumerate() {
+        assert_eq!(bits(a.0), bits(b.0), "range_boxes[{i}] changed after cache warm");
+    }
+    for (i, (a, b)) in inline_before.iter().zip(&inline_after_warm).enumerate() {
+        assert_eq!(bits(*a), bits(*b), "inline_range_boxes[{i}] changed after cache warm");
+    }
+
+    // Evict all 64 cache entries with distinct middle-row caret queries; select-all and trailing
+    // partial-line selection stay bounded and bit-for-bit identical.
+    let partial_end = ranges[700].0 + 8;
+    let partial_before = flow.range_boxes(0, partial_end, false);
+    for &(rs, _) in &ranges[601..670] {
+        let _ = flow.caret(rs + 6, crate::Affinity::Downstream, 2.0);
+    }
+    let _ = take_fallback_shape_calls();
+    let boxes_after_evict = flow.range_boxes(0, doc.len(), false);
+    let reshapes = take_fallback_shape_calls();
+    assert!(reshapes > 0 && reshapes <= 64, "post-eviction select-all shaped {reshapes} rows");
+    for (i, (a, b)) in boxes_before.iter().zip(&boxes_after_evict).enumerate() {
+        assert_eq!(bits(a.0), bits(b.0), "range_boxes[{i}] changed after cache eviction");
+    }
+    let partial_after_evict = flow.range_boxes(0, partial_end, false);
+    for (i, (a, b)) in partial_before.iter().zip(&partial_after_evict).enumerate() {
+        assert_eq!(bits(a.0), bits(b.0), "partial range_boxes[{i}] changed after cache eviction");
+    }
+}
