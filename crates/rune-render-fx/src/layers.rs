@@ -935,7 +935,7 @@ impl LayersPrivFxExt for crate::Renderer {
         let slab_slot = fx.slabs.alloc_slot(device);
         let slab_gen = fx.slabs.generation();
         let proj_binding = fx.slabs.projection_binding(slab_slot.index());
-        let base = slab::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &self.atlas, &self.image_sampler, proj_binding);
+        let base = bindings::base_bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &self.stand_in, &self.image_sampler, proj_binding);
         let composite = Self::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &texture, &self.image_sampler, None);
         fx.allocations += 1;
         let identity = fx.allocations;
