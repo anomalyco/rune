@@ -77,19 +77,47 @@ fn lay(ts: &mut TextSystem, c: &Case, width: Option<f32>) -> Rc<BrokenParagraph>
     ts.layout_blocks_inner(&c.text, &c.spans, &c.blocks, &c.pills, c.style, 2.0, width, c.align, c.wrap_anywhere, true)
 }
 
-/// A text shaped once is re-broken, not reshaped, at every other width, and lands every
-/// line, glyph and box where laying it out from scratch at that width does.
+/// A text shaped once is re-broken, not reshaped, at every other width (or reuses the preceding
+/// single-line `Rc` untouched when it still fits with margin), and lands every line, glyph and box
+/// where laying it out from scratch at that width does.
 #[test]
 fn a_new_width_rebreaks_without_shaping_and_matches_a_fresh_layout() {
     let (mut ts, mut fresh) = (TextSystem::default(), TextSystem::default());
     let widths = [Some(1200.0), Some(601.0), Some(433.5), Some(210.0), Some(80.0), Some(0.0), None, Some(900.0)];
     for c in cases() {
+        let plain_single = c.align == Alignment::Start && c.blocks.is_empty() && c.pills.is_empty();
         let wide = lay(&mut ts, &c, Some(1800.0));
         let wide_geom = geometry(&wide);
+        // Tracks the entry currently referenced by `ts.shape_index` (the layout `try_rebreak_cached`
+        // consults for single-line reuse). Because `indexed` stays held within the same commit,
+        // `can_rebreak_in_place` and `spare_width` both stay false, so every rebreak here uses
+        // `Source::Pooled` and `shape.rs:725-727` updates `shape_index` only for positive widths.
+        let mut indexed = Rc::clone(&wide);
+        let mut total_rebreaks = 0usize;
         for width in widths {
             let (shaped, rebroken) = (ts.shaped, ts.rebroken);
+            // Mirrors `Entry::fits_single_line` (`SINGLE_LINE_MARGIN = 1/64`) in `layout/cache.rs`.
+            let indexed_adv = crate::layout::cache::single_line_advance(&indexed, &c.text, plain_single);
+            let indexed_fits_single_line = indexed_adv.is_finite() && width.is_none_or(|mw| mw >= indexed_adv + 1.0_f32 / 64.0);
             let l = lay(&mut ts, &c, width);
-            assert_eq!((ts.shaped, ts.rebroken), (shaped, rebroken + 1), "{} at {width:?}: re-broken, not shaped", c.name);
+            assert_eq!(ts.shaped, shaped, "{} at {width:?}: must not re-shape", c.name);
+            if Rc::ptr_eq(&l, &indexed) {
+                assert!(
+                    indexed_fits_single_line && indexed.len() == 1,
+                    "{} at {width:?}: reused indexed Rc when it did not fit as a single line (len={}, adv={indexed_adv})",
+                    c.name,
+                    indexed.len(),
+                );
+                assert_eq!(ts.rebroken, rebroken, "{} at {width:?}: single-line Rc reuse must not re-break", c.name);
+            } else {
+                assert!(
+                    !indexed_fits_single_line,
+                    "{} at {width:?}: expected single-line Rc reuse when indexed layout fit (adv={indexed_adv})",
+                    c.name,
+                );
+                assert_eq!(ts.rebroken, rebroken + 1, "{} at {width:?}: re-broken, not shaped", c.name);
+                total_rebreaks += 1;
+            }
             assert_eq!(geometry(&wide), wide_geom, "{}: re-breaking a new width must not mutate an earlier layout in place", c.name);
             // The same text shaped from scratch at this width, both in `ts` and in a separate TextSystem.
             let cached = (std::mem::take(&mut ts.layouts), std::mem::take(&mut ts.shape_index));
@@ -104,7 +132,11 @@ fn a_new_width_rebreaks_without_shaping_and_matches_a_fresh_layout() {
             assert!(a == b, "{} at {width:?}: row {first:?} of {}: {:?} vs {:?}", c.name, a.len(),
                 first.map(|i| &a[i]), first.map(|i| &b[i]));
             assert!(a == b_other, "{} at {width:?}: fresh TextSystem chose different fallback fonts", c.name);
+            if width.is_some_and(|w| w > 0.0) {
+                indexed = l;
+            }
         }
+        assert!(total_rebreaks > 0, "{}: expected at least one width change to re-break", c.name);
         // An earlier width from the same commit is still in `layouts` and hits without re-breaking.
         let (shaped, rebroken) = (ts.shaped, ts.rebroken);
         assert!(lay(&mut ts, &c, Some(210.0)).len() > 1, "{} wraps", c.name);
