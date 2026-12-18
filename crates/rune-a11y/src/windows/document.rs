@@ -36,7 +36,8 @@ pub(super) fn is_text_boundary(node: &NodeRef<'_>) -> bool {
 
 /// Returns the nearest strict ancestor text-range boundary supporting `TextPattern` (excluding
 /// `long_text` fields, which own no `TextRun` subtree), stopping at intermediate boundaries so
-/// descendants of an empty inner document or text input never leak into an outer container.
+/// descendants of an empty inner text input never leak into an outer container, and descendants
+/// of an empty inner document stay scoped to that inner document.
 pub(super) fn enclosing_text_container<'a>(node: &NodeRef<'a>) -> Option<NodeRef<'a>> {
     let mut cur = node.parent();
     while let Some(ancestor) = cur {
@@ -171,9 +172,13 @@ fn insertion_range<'a>(root: NodeRef<'a>, child: &NodeRef<'a>) -> Option<TextRan
         prev = Some(run);
     }
     prev.map(|run| degenerate_range(root, run, run.data().character_lengths().len()))
+        .or_else(|| (root.role() == Role::Document).then(|| root.document_range()))
 }
 
 fn included_ancestors_to_root(run: &NodeRef<'_>, root_id: NodeId) -> Vec<NodeId> {
+    if run.id() == root_id {
+        return vec![root_id];
+    }
     let mut out = Vec::new();
     let mut cur = run.parent();
     while let Some(node) = cur {

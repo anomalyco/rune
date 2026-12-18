@@ -256,3 +256,66 @@ fn style_builders_reject_or_clamp_non_finite_and_negative_floats() {
     assert_eq!(clamped_hi.diff_remove_text, tint(seed.text, seed.diff_hues[1], 1.0));
     assert_eq!(seed.table_header_weight(650.0).table_head_weight, Some(650.0));
 }
+
+#[test]
+fn heading_level_offset_shifts_only_a11y_level_and_keys_memo_caches() {
+    const DOC: &str = "# H1\n\n## H2\n\n#### H4\n\n##### H5\n\n###### H6";
+    struct State {
+        offset: u8,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let style = MarkdownStyle::neutral(true);
+        col().w(480.0).child(Markdown::new(DOC).heading_level_offset(s.offset).render(&style).key("md"))
+    }
+    let headings = |rt: &Runtime<State>| {
+        let els = rt.elements();
+        ["b0", "b1", "b2", "b3", "b4"]
+            .into_iter()
+            .map(|k| {
+                let suffix = format!("md/{k}");
+                let info = els.iter().find(|e| e.path.ends_with(&suffix)).unwrap_or_else(|| panic!("missing {k}"));
+                assert_eq!(info.role, "heading");
+                (info.level, info.text_style.clone(), info.text_color)
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let mut rt = Runtime::new(State { offset: 0 }, view, (640.0, 600.0), Env::new(true, 1.0));
+    RENDERS.with(|n| n.set(0));
+    rt.frame(0.0);
+    let base = headings(&rt);
+    let r0 = RENDERS.with(Cell::get);
+    assert_eq!(base.iter().map(|h| h.0).collect::<Vec<_>>(), vec![Some(1), Some(2), Some(4), Some(5), Some(6)]);
+
+    rt.update(|s, tx| {
+        tx.instant();
+        s.offset = 2;
+    });
+    rt.frame(1.0 / 60.0);
+    let shifted = headings(&rt);
+    assert!(RENDERS.with(Cell::get) > r0, "heading_level_offset change must miss whole-doc memo");
+    assert_eq!(shifted.iter().map(|h| h.0).collect::<Vec<_>>(), vec![Some(3), Some(4), Some(6), Some(6), Some(6)]);
+    for (b, s) in base.iter().zip(&shifted) {
+        assert_eq!((&b.1, b.2), (&s.1, s.2), "visual heading typography and colour must stay unchanged");
+    }
+
+    rt.update(|s, tx| {
+        tx.instant();
+        s.offset = u8::MAX;
+    });
+    rt.frame(2.0 / 60.0);
+    assert_eq!(headings(&rt).iter().map(|h| h.0).collect::<Vec<_>>(), vec![Some(6); 5]);
+
+    let style = MarkdownStyle::neutral(true);
+    let (_, sources, tasks, _, _) = doc_cached(DOC);
+    let cfg0 = Markdown::new(DOC);
+    let cfg2 = Markdown::new(DOC).heading_level_offset(2);
+    let rend0 = test_renderer(&cfg0, &style, sources.clone(), tasks.clone());
+    let rend2 = test_renderer(&cfg2, &style, sources, tasks);
+    assert_ne!(
+        memo::with_renderer(&rend0, || rend0.base_hash()),
+        memo::with_renderer(&rend2, || rend2.base_hash()),
+        "heading_level_offset must separate per-block memo base hashes",
+    );
+    assert_eq!(cfg2.clone_for_virtual().heading_level_offset, 2);
+}

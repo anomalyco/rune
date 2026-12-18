@@ -216,7 +216,7 @@ impl Renderer<'_> {
                     super::inline::ParaJustify::Ragged,
                 )
                 .role("heading")
-                .level(u32::from(*l)),
+                .level(u32::from(l.saturating_add(self.heading_level_offset).min(6))),
             Block::Code(code) => {
                 let n = self.next_source.get();
                 self.next_source.set(n + 1);

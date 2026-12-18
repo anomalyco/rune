@@ -97,7 +97,10 @@ impl<'a> NodeRef<'a> {
         root_node: &NodeRef<'_>,
     ) -> impl DoubleEndedIterator<Item = NodeRef<'a>> + use<'a> {
         let id = root_node.id();
-        self.following_filtered_siblings(move |node| text_node_filter(id, node))
+        (self.id() != id)
+            .then(|| self.following_filtered_siblings(move |node| text_node_filter(id, node)))
+            .into_iter()
+            .flatten()
     }
 
     pub(crate) fn preceding_text_runs(
@@ -105,18 +108,27 @@ impl<'a> NodeRef<'a> {
         root_node: &NodeRef<'_>,
     ) -> impl DoubleEndedIterator<Item = NodeRef<'a>> + use<'a> {
         let id = root_node.id();
-        self.preceding_filtered_siblings(move |node| text_node_filter(id, node))
+        (self.id() != id)
+            .then(|| self.preceding_filtered_siblings(move |node| text_node_filter(id, node)))
+            .into_iter()
+            .flatten()
     }
 
     pub fn supports_text_ranges(&self) -> bool {
-        (self.is_text_input()
-            || matches!(self.role(), Role::Label | Role::Document | Role::RootWebArea | Role::Terminal))
-            && self.text_runs().next().is_some()
+        self.role() == Role::Document
+            || ((self.is_text_input()
+                || matches!(self.role(), Role::Label | Role::RootWebArea | Role::Terminal))
+                && self.text_runs().next().is_some())
     }
 
     fn document_start_inner(&self) -> InnerPosition<'a> {
-        let node = self.text_runs().next().expect("text_runs must be non-empty");
-        InnerPosition { node, character_index: 0 }
+        match self.text_runs().next() {
+            Some(node) => InnerPosition { node, character_index: 0 },
+            None if self.role() == Role::Document => {
+                InnerPosition { node: *self, character_index: 0 }
+            }
+            None => panic!("text_runs must be non-empty"),
+        }
     }
 
     pub fn document_start(&self) -> TextPosition<'a> {
@@ -127,13 +139,15 @@ impl<'a> NodeRef<'a> {
     }
 
     fn document_end_inner(&self) -> InnerPosition<'a> {
-        let node = self
-            .text_runs()
-            .next_back()
-            .expect("text_runs must be non-empty");
-        InnerPosition {
-            node,
-            character_index: node.data().character_lengths().len(),
+        match self.text_runs().next_back() {
+            Some(node) => InnerPosition {
+                node,
+                character_index: node.data().character_lengths().len(),
+            },
+            None if self.role() == Role::Document => {
+                InnerPosition { node: *self, character_index: 0 }
+            }
+            None => panic!("text_runs must be non-empty"),
         }
     }
 

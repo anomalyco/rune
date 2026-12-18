@@ -276,6 +276,7 @@ pub struct Markdown {
     trailing_last_line: Option<(f32, El)>,
     justify: bool,
     reveal_lines: Option<f32>,
+    heading_level_offset: u8,
 }
 
 #[cfg(test)]
@@ -384,6 +385,7 @@ impl Markdown {
                     self.reveal_lines.map(f32::to_bits),
                     self.missing_image,
                     self.tentative,
+                    self.heading_level_offset,
                 ),
             ));
             rune::memo::cached(h, || self.render_uncached(style, borrowed_src, doc_id, fence_doc, settled_greedy_tail))

@@ -979,3 +979,53 @@ fn word_starts_filter_unsorted_and_oob_indices_and_clamp_stale_positions() {
     range.set_end(in_b.document_end());
     assert_eq!((range.start(), range.end()), (orig_start, orig_end));
 }
+
+#[test]
+fn empty_document_supports_text_ranges_without_leaking_siblings() {
+    let mk = |nodes| {
+        A11yTree::new(
+            TreeUpdate {
+                nodes,
+                tree: Some(TreeInfo::new(NodeId(0))),
+                tree_id: TreeId::ROOT,
+                focus: NodeId(0),
+                kind: UpdateKind::Full,
+            },
+            true,
+        )
+    };
+    let mut root = Node::new(Role::Window);
+    root.set_children([NodeId(1), NodeId(2), NodeId(3), NodeId(4)]);
+    let mut doc = Node::new(Role::Document);
+    doc.set_bounds(Rect::new(0.0, 0.0, 100.0, 20.0));
+    doc.set_text_direction(TextDirection::LeftToRight);
+    let mut sib = Node::new(Role::Label);
+    sib.set_children([NodeId(5)]);
+    let tree = mk(vec![
+        (NodeId(0), root),
+        (NodeId(1), doc),
+        (NodeId(2), Node::new(Role::TextInput)),
+        (NodeId(3), Node::new(Role::Label)),
+        (NodeId(4), sib),
+        (NodeId(5), text_run("out")),
+    ]);
+    let d = tree.node_by_id(NodeId(1)).unwrap();
+    assert!(d.supports_text_ranges());
+    assert!(!tree.node_by_id(NodeId(2)).unwrap().supports_text_ranges());
+    assert!(!tree.node_by_id(NodeId(3)).unwrap().supports_text_ranges());
+    let r = d.document_range();
+    assert!(r.is_degenerate() && r.text().is_empty() && r.bounding_boxes().is_empty());
+    assert!(d.document_start().is_document_start() && d.document_start().is_document_end());
+    assert_eq!(d.document_start().forward_to_character_start(), d.document_end());
+    assert_eq!(d.document_start().backward_to_character_start(), d.document_start());
+    assert_eq!(d.text_position_at_point(Point::new(50.0, 10.0)), d.document_end());
+    assert!(d.line_range_from_index(0).unwrap().is_degenerate() && d.line_range_from_index(1).is_none());
+    let weak = r.downgrade();
+    assert!(weak.upgrade(&tree).is_some());
+    let mut root2 = Node::new(Role::Window);
+    root2.set_children([NodeId(1)]);
+    let mut doc2 = Node::new(Role::Document);
+    doc2.set_children([NodeId(6)]);
+    let populated = mk(vec![(NodeId(0), root2), (NodeId(1), doc2), (NodeId(6), text_run("hi"))]);
+    assert!(weak.upgrade(&populated).is_none());
+}
