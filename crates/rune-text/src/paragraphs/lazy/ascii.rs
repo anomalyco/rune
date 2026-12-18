@@ -2,7 +2,8 @@
 
 #![forbid(unsafe_code)]
 
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::engine::ascii_table::{AsciiShapeTable, UNBOUNDED_ADVANCE};
@@ -11,6 +12,9 @@ use crate::fonts::blob::FontBlob;
 /// Maximum byte length accepted by the static `!can_shape` upper-bound check so cumulative `f32`
 /// rounding in `line_break` stays orders of magnitude below `fits_one_line`'s 3% headroom.
 const MAX_FALLBACK_BOUND_BYTES: usize = 65_536;
+const MAX_FALLBACK_CACHE_ENTRIES: usize = 64;
+const MAX_FALLBACK_CACHE_BYTES: usize = 16 * 1024;
+const MAX_FALLBACK_CACHE_LINE_BYTES: usize = 512;
 
 use super::super::*;
 
@@ -22,6 +26,7 @@ pub(in crate::paragraphs) const PAIR_TABLE_MIN_BYTES: usize = 32 * 1024;
 thread_local! {
     static PAIR_TABLE_BUILDS: Cell<usize> = const { Cell::new(0) };
     static UNIT_PAIR_TABLE_BUILDS: Cell<usize> = const { Cell::new(0) };
+    static FALLBACK_SHAPE_CALLS: Cell<usize> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -32,6 +37,11 @@ pub(in crate::paragraphs) fn take_pair_table_builds() -> usize {
 #[cfg(test)]
 pub(crate) fn take_unit_pair_table_builds() -> usize {
     UNIT_PAIR_TABLE_BUILDS.with(|c| c.replace(0))
+}
+
+#[cfg(test)]
+pub(super) fn take_fallback_shape_calls() -> usize {
+    FALLBACK_SHAPE_CALLS.with(|c| c.replace(0))
 }
 
 /// Dense `95 x 95` table of `char_advance(0x20 + s1, Some(0x20 + s2))` values (plus the
@@ -217,26 +227,61 @@ pub(crate) struct AsciiKern {
     pub(crate) px_scale: f32,
 }
 
-/// Face and feature snapshot retained behind `OnceCell<ShaperData>` so offscreen horizontal
-/// queries (hit-test, caret, selection) on a deferred single-line `!can_shape` row resolve exact
-/// shaped cluster advances on demand without shaping during layout.
+#[derive(Default)]
+struct FallbackAdvanceCache {
+    entries: VecDeque<(Box<[u8]>, Rc<[f32]>, f32)>,
+    bytes: usize,
+}
+
+impl FallbackAdvanceCache {
+    fn get(&self, key: &[u8]) -> Option<(Rc<[f32]>, f32)> {
+        self.entries.iter().find(|(k, _, _)| k.as_ref() == key).map(|(_, a, w)| (Rc::clone(a), *w))
+    }
+
+    fn insert(&mut self, key: &[u8], advs: &Rc<[f32]>, line_adv: f32) {
+        if key.len() > MAX_FALLBACK_CACHE_LINE_BYTES { return; }
+        let cost = key.len() + advs.len() * std::mem::size_of::<f32>();
+        while self.entries.len() >= MAX_FALLBACK_CACHE_ENTRIES || self.bytes + cost > MAX_FALLBACK_CACHE_BYTES {
+            let Some((k, a, _)) = self.entries.pop_front() else { break };
+            self.bytes -= k.len() + a.len() * std::mem::size_of::<f32>();
+        }
+        self.bytes += cost;
+        self.entries.push_back((Box::from(key), Rc::clone(advs), line_adv));
+    }
+}
+
+/// Face and feature snapshot retained behind `OnceCell<ShaperData>` with a bounded advance
+/// cache so offscreen horizontal queries (hit-test, caret, selection) on deferred single-line
+/// `!can_shape` rows resolve exact shaped cluster advances without shaping during layout.
 pub(super) struct AsciiFallbackFace {
     blob: FontBlob,
     index: u32,
     font_size: f32,
     features: Box<[rune_font::Feature]>,
     shaper_data: OnceCell<rune_font::ShaperData>,
+    adv_cache: RefCell<FallbackAdvanceCache>,
 }
 
 impl AsciiFallbackFace {
     #[inline]
     pub(super) fn new(blob: FontBlob, index: u32, font_size: f32, features: Box<[rune_font::Feature]>) -> Self {
-        Self { blob, index, font_size, features, shaper_data: OnceCell::new() }
+        Self { blob, index, font_size, features, shaper_data: OnceCell::new(), adv_cache: RefCell::new(FallbackAdvanceCache::default()) }
     }
 
-    fn shape_ltr_advances(&self, bytes: &[u8], plan: &AsciiShapePlan) -> Option<(Vec<f32>, f32)> {
+    fn shape_ltr_advances(&self, bytes: &[u8], plan: &AsciiShapePlan, budget: Option<&mut usize>) -> Option<(Rc<[f32]>, f32)> {
         let n = bytes.len();
         if n == 0 || u32::try_from(n).is_err() { return None; }
+        let hit = self.adv_cache.borrow().get(bytes);
+        if let Some(hit) = hit {
+            if let Some(rem) = budget { *rem = rem.saturating_sub(1); }
+            return Some(hit);
+        }
+        if let Some(rem) = budget {
+            if *rem == 0 { return None; }
+            *rem -= 1;
+        }
+        #[cfg(test)]
+        FALLBACK_SHAPE_CALLS.with(|c| c.set(c.get() + 1));
         let font_ref = rune_font::FontRef::from_index(self.blob.data(), self.index).ok()?;
         let data = self.shaper_data.get_or_init(|| rune_font::ShaperData::new(&font_ref));
         let inst = rune_font::ShaperInstance::from_coords(&font_ref, plan.table.normalized_coords());
@@ -272,6 +317,8 @@ impl AsciiFallbackFace {
             }
             emit(cur_start, n, cur_adv);
         }
+        let advs: Rc<[f32]> = Rc::from(advs);
+        self.adv_cache.borrow_mut().insert(bytes, &advs, line_adv);
         Some((advs, line_adv))
     }
 }
@@ -284,7 +331,7 @@ pub(crate) struct AsciiShapePlan {
     pub(crate) letter_spacing: f32,
     pub(crate) word_spacing: f32,
     pub(crate) has_kern: bool,
-    pub(in crate::paragraphs) face: Option<Box<AsciiFallbackFace>>,
+    pub(super) face: Option<Box<AsciiFallbackFace>>,
 }
 
 impl AsciiShapePlan {
@@ -646,12 +693,13 @@ impl AsciiLine {
     }
 
     /// Exact shaped per-byte advances and line advance for a printable ASCII LTR line rejected by
-    /// `shape_plan.table.can_shape`; returns `None` when the fast table already matches `rune-font`.
-    pub(in crate::paragraphs) fn shaped_ltr_advances(&self, bytes: &[u8]) -> Option<(Vec<f32>, f32)> {
+    /// `shape_plan.table.can_shape`; returns `None` when the fast table already matches `rune-font`
+    /// or when `budget` reaches zero on a cache miss.
+    pub(in crate::paragraphs) fn shaped_ltr_advances(&self, bytes: &[u8], budget: Option<&mut usize>) -> Option<(Rc<[f32]>, f32)> {
         let plan = self.shape_plan.as_ref().filter(|_| !bytes.is_empty())?;
         let face = plan.face.as_deref()?;
         let mask = printable_ascii_mask(bytes)?;
-        (!plan.table.can_shape(bytes, mask, true, true)).then(|| face.shape_ltr_advances(bytes, plan))?
+        (!plan.table.can_shape(bytes, mask, true, true)).then(|| face.shape_ltr_advances(bytes, plan, budget))?
     }
 
     /// Like [`Self::one_line`], reusing a pass-scoped `95 x 95` ASCII pair-advance table from
@@ -667,6 +715,9 @@ impl AsciiLine {
     ) -> Option<(f32, f32)> {
         let bytes = words.as_bytes();
         let table = self.shape_table();
+        if table.is_none() && !matches!(self.fast_break, AsciiFastBreak::Unconditional) {
+            return None;
+        }
         let bound = words.len() as f32 * self.widest;
         if bound <= floor && Self::fits_one_line(bound, max_width) {
             if let Some(table) = table {

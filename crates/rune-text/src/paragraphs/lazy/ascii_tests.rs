@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use crate::engine::ascii_table::take_pair_delta_lookups;
 
-use super::ascii::PAIR_TABLE_MIN_BYTES;
+use super::ascii::{PAIR_TABLE_MIN_BYTES, take_fallback_shape_calls};
 use super::super::*;
 use super::{AsciiFastBreak, AsciiKern, AsciiPairCache, AsciiShapePlan, take_pair_table_builds};
 
@@ -792,4 +792,71 @@ fn deferred_contextual_ascii_wrap_resize_hit_and_distinct_control() {
     let pl_dist = unwrap_pl(ts_dist.layout_text_owned(&editor_input(&dist_doc, style), true, scale, wide360, Alignment::Start, None));
     assert!(pl_dist.waiting() && !pl_dist.piece_at(dist_ranges[600].0).shaped);
     assert!(ts_dist.shaped - shaped_before <= (EAGER_START + EAGER_END + 2) as u32, "distinct wide arrow rows must stay deferred, shaped {}", ts_dist.shaped - shaped_before);
+}
+#[test]
+fn deferred_distinct_selection_is_bounded_and_cached_and_missing_table_rejects() {
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let scale = 2.0_f32;
+    let wide360 = Some(360.0 * scale);
+    let (dist_doc, dist_ranges) = build_doc(1_200, "\n", |i| format!("fn {i:04} => bar"));
+    let mut ts = local_text_system();
+    let pl = unwrap_pl(ts.layout_text_owned(&editor_input(&dist_doc, style), true, scale, wide360, Alignment::Start, None));
+    assert!(pl.waiting() && !pl.piece_at(dist_ranges[600].0).shaped);
+    let flow = TextFlow::Paragraphs(&pl);
+
+    // Full-document select-all must stay bounded instead of shaping all 1,200 deferred rows.
+    let _ = take_fallback_shape_calls();
+    let boxes = flow.range_boxes(0, dist_doc.len(), false);
+    let shaped_first = take_fallback_shape_calls();
+    assert_eq!(boxes.len(), 1_200);
+    assert!(shaped_first > 0 && shaped_first <= 64, "full-doc range_boxes shaped {shaped_first} deferred rows");
+    assert!(!pl.piece_at(dist_ranges[600].0).shaped);
+
+    // Repeat select-all hits the bounded advance cache with zero extra shapes and identical boxes.
+    let boxes_again = flow.range_boxes(0, dist_doc.len(), false);
+    assert_eq!(take_fallback_shape_calls(), 0, "repeat select-all must reuse cached advances");
+    assert_eq!(boxes_again.len(), boxes.len());
+    for (a, b) in boxes.iter().zip(&boxes_again) {
+        assert_eq!(
+            (a.0.x0.to_bits(), a.0.x1.to_bits(), a.0.y0.to_bits(), a.0.y1.to_bits()),
+            (b.0.x0.to_bits(), b.0.x1.to_bits(), b.0.y0.to_bits(), b.0.y1.to_bits()),
+        );
+    }
+
+    // Full-document inline_range_boxes is likewise bounded and reuses the cache.
+    let inline = flow.inline_range_boxes(0, dist_doc.len());
+    assert_eq!(inline.len(), 1_200);
+    assert_eq!(take_fallback_shape_calls(), 0);
+
+    // Repeated single-line caret queries on a deferred middle line shape once and hit cache.
+    let (ms, _) = dist_ranges[600];
+    let _ = flow.caret(ms + 6, crate::Affinity::Downstream, 2.0);
+    assert_eq!(take_fallback_shape_calls(), 1);
+    let _ = flow.caret(ms + 8, crate::Affinity::Downstream, 2.0);
+    assert_eq!(take_fallback_shape_calls(), 0);
+
+    // Missing shape table (neither shape_plan/kern/Guarded nor Unconditional) rejects deferral.
+    let base = ts.ascii_line_with(style, scale, false, &[]).expect("inter ascii");
+    let no_table = AsciiLine {
+        advance: base.advance,
+        widest: base.widest,
+        height: base.height,
+        line_height: base.line_height,
+        over: base.over,
+        empty_line_height: base.empty_line_height,
+        box_bounds: base.box_bounds,
+        caret_bounds: base.caret_bounds,
+        kern: None,
+        shape_plan: None,
+        fast_break: AsciiFastBreak::Ineligible,
+        fixed_pitch: false,
+        all_positive: true,
+        has_letter_spacing: false,
+        empty: Rc::clone(&base.empty),
+    };
+    assert!(no_table.one_line("hello", Some(1_000.0), 0.0, false).is_none());
+    assert!(no_table.one_line("hello", Some(1_000.0), 500.0, true).is_none());
+    assert!(no_table.one_line("hello", None, 0.0, false).is_none());
+    let mono = ts.ascii_line_with(TextStyle::new(13.0, 400.0).mono(), scale, false, &[]).expect("mono ascii");
+    assert!(mono.one_line("hello", Some(1_000.0), 0.0, false).is_some());
 }

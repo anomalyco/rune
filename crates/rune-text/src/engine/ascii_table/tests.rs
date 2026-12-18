@@ -812,6 +812,7 @@ fn plan_segments_single_span_and_multi_span_clean_byte_thresholds() {
             kern_second_mask: 0,
             glyph_id: [1; ASCII_COUNT],
             base_x_advance: [1; ASCII_COUNT],
+            max_x_advance: None,
             kern_offsets: [0; ASCII_COUNT + 1],
             kern_right: Box::default(),
             kern_delta: Box::default(),
