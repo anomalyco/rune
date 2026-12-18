@@ -9,6 +9,8 @@
 
 use std::sync::Arc;
 
+use rune_alloc::SmallVec;
+
 use super::vk_ffi as vk;
 
 use crate::types::{TextureSelector, TextureUsages, TextureUses};
@@ -21,6 +23,12 @@ use super::{VulkanError, check_same_device, state_for_layout};
 type SeenViewLayout = (usize, u32, u32, u32, u32, vk::ImageLayout);
 
 pub(crate) const MAX_BIND_GROUPS: usize = 8;
+
+/// Inline dynamic-offset capacity per bind group slot before spilling to a heap `Vec<u32>`.
+pub(crate) const INLINE_DYNAMIC_OFFSETS: usize = 4;
+
+/// Inline capacity for per-draw/dispatch bound texture-view layout-conflict checks.
+const INLINE_SEEN_VIEW_LAYOUTS: usize = 8;
 
 /// Metadata for one dynamic uniform/storage buffer binding inside a `VulkanBindGroup`,
 /// sorted by ascending `binding` number to match Vulkan 1.3 §14.2.7 `pDynamicOffsets` order.
@@ -138,14 +146,14 @@ impl PipelineLayoutRef for Arc<VulkanPipelineLayout> {
 pub(crate) enum SlotState<G> {
     Empty,
     Invalid,
-    Bound { group: G, dynamic_offsets: Vec<u32> },
+    Bound { group: G, dynamic_offsets: SmallVec<u32, INLINE_DYNAMIC_OFFSETS> },
 }
 
 #[derive(Clone)]
 struct HwBoundGroup<L, Id> {
     layout: L,
     set_id: Id,
-    dynamic_offsets: Vec<u32>,
+    dynamic_offsets: SmallVec<u32, INLINE_DYNAMIC_OFFSETS>,
 }
 
 /// Staged and hardware-bound descriptor set state for the active render or compute pass.
@@ -232,7 +240,7 @@ impl<L, G: BindGroupRef<Layout = L>> PassBindState<L, G> {
                 group.validate_dynamic_offsets(dynamic_offsets)?;
                 self.staged[slot] = SlotState::Bound {
                     group: group.clone(),
-                    dynamic_offsets: dynamic_offsets.to_vec(),
+                    dynamic_offsets: SmallVec::from(dynamic_offsets),
                 };
             }
         }
@@ -324,6 +332,19 @@ impl<L, G: BindGroupRef<Layout = L>> PassBindState<L, G> {
         }
         Ok(())
     }
+
+    #[cfg(test)]
+    pub(crate) fn staged_dynamic_offsets_spilled(&self, slot: usize) -> Option<bool> {
+        match &self.staged[slot] {
+            SlotState::Bound { dynamic_offsets, .. } => Some(dynamic_offsets.spilled()),
+            SlotState::Empty | SlotState::Invalid => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hw_bound_dynamic_offsets_spilled(&self, slot: usize) -> Option<bool> {
+        self.hw_bound[slot].as_ref().map(|bound| bound.dynamic_offsets.spilled())
+    }
 }
 
 impl VkPassBindState {
@@ -353,7 +374,7 @@ fn view_subresource_range(view: &VulkanTextureView) -> (u32, u32, u32, u32) {
 
 fn check_view_layout_conflicts(
     group: &VulkanBindGroup,
-    seen: &mut Vec<SeenViewLayout>,
+    seen: &mut SmallVec<SeenViewLayout, INLINE_SEEN_VIEW_LAYOUTS>,
 ) -> Result<(), VulkanError> {
     for (view, req_layout) in &group.inner.bound_view_layouts {
         let Some(tex) = view.texture() else { continue };
@@ -412,7 +433,7 @@ fn queue_general_post_pass_transition(
 
 pub(crate) fn flush_graphics(encoder: &mut VulkanCommandEncoder) -> Result<(), VulkanError> {
     let mut binds = core::mem::take(&mut encoder.pass_binds);
-    let mut seen = Vec::new();
+    let mut seen: SmallVec<SeenViewLayout, INLINE_SEEN_VIEW_LAYOUTS> = SmallVec::new();
     let res = binds
         .validate_active_with(|group| {
             check_view_layout_conflicts(group, &mut seen)?;
@@ -475,7 +496,7 @@ pub(crate) fn flush_graphics(encoder: &mut VulkanCommandEncoder) -> Result<(), V
 
 pub(crate) fn flush_compute(encoder: &mut VulkanCommandEncoder) -> Result<(), VulkanError> {
     let mut binds = core::mem::take(&mut encoder.pass_binds);
-    let mut seen = Vec::new();
+    let mut seen: SmallVec<SeenViewLayout, INLINE_SEEN_VIEW_LAYOUTS> = SmallVec::new();
     let res = binds
         .validate_active_with(|group| check_view_layout_conflicts(group, &mut seen))
         .and_then(|()| {

@@ -6,6 +6,8 @@
 use std::collections::hash_map::Entry;
 use std::sync::{Arc, Mutex};
 
+use rune_alloc::{SmallBuf, SmallVec};
+
 use super::vk_ffi as vk;
 use super::{VulkanError, check_same_device, copy_check::{BufferSpan, CopyTextureMeta, PendingTransferBatch, build_buf_img_copy_checked}, lock_unpoison, query::validate, state_for_layout, validate_buffer_span};
 use super::buffer::{UploadRef, VulkanBuffer};
@@ -559,12 +561,16 @@ impl VulkanCommandEncoder {
 
     pub(crate) fn begin_render_pass_with_pre<'a>(&'a mut self, desc: &RenderPassDesc<'_>, before_begin: impl FnOnce(&mut Self) -> Result<(), VulkanError>) -> Result<VulkanRenderPass<'a>, VulkanError> {
         if desc.color_attachments.len() > self.shared.limits.max_color_attachments as usize { return Err(VulkanError::InvalidArgument("color attachments exceed max_color_attachments")); }
-        let mut color_keys = Vec::with_capacity(desc.color_attachments.len());
-        let mut fb_views = Vec::with_capacity(desc.color_attachments.len() + 1);
-        let mut clears = Vec::with_capacity(desc.color_attachments.len() + 1);
-        let mut staged_transitions = Vec::new();
-        let mut staged_transient = Vec::new();
-        let mut staged_views = Vec::with_capacity(desc.color_attachments.len() + 1);
+        const INLINE_PASS: usize = validate::INLINE_PASS_ATTACHMENTS;
+        let mut color_keys = self.scratch.as_mut().map_or_else(Vec::new, |s| core::mem::take(&mut s.pass_color_keys));
+        color_keys.clear();
+        color_keys.reserve(desc.color_attachments.len());
+        let view_cap = desc.color_attachments.len() + 1;
+        let mut fb_views: SmallVec<vk::ImageView, INLINE_PASS> = SmallVec::with_capacity(view_cap);
+        let mut clears: SmallVec<vk::ClearValue, INLINE_PASS> = SmallVec::with_capacity(view_cap);
+        let mut staged_transitions: SmallBuf<validate::StagedViewTransition, INLINE_PASS> = SmallBuf::new();
+        let mut staged_transient: SmallBuf<validate::StagedTransient, INLINE_PASS> = SmallBuf::new();
+        let mut staged_views: SmallBuf<&VulkanTextureView, INLINE_PASS> = SmallBuf::with_capacity(view_cap);
         let (mut expected_extent, mut expected_samples) = (None, None);
 
         for att_opt in desc.color_attachments {
@@ -635,7 +641,13 @@ impl VulkanCommandEncoder {
             .ok_or(VulkanError::InvalidArgument("render pass requires at least one attachment"))?;
         let vp = super::pass_state::flipped_viewport(0.0, 0.0, width as f32, height as f32, 0.0, 1.0)?;
         let sc = validate::validate_scissor_rect(0, 0, width, height, (width, height))?;
-        let render_pass = get_or_create_render_pass(&self.shared, &RenderPassKey { color_attachments: color_keys, depth_stencil: ds_key })?;
+        let key = RenderPassKey { color_attachments: color_keys, depth_stencil: ds_key };
+        let rp_res = get_or_create_render_pass(&self.shared, &key);
+        if let Some(s) = self.scratch.as_mut() {
+            s.pass_color_keys = key.color_attachments;
+            scratch::clear_and_cap_vec(&mut s.pass_color_keys);
+        }
+        let render_pass = rp_res?;
         let fb_info = vk::FramebufferCreateInfo { render_pass, attachment_count: fb_views.len() as u32, p_attachments: fb_views.as_ptr(), width, height, layers: 1, ..Default::default() };
         // SAFETY: `render_pass` and `fb_views` are verified on `self.shared.raw`.
         let framebuffer = unsafe { self.shared.raw.create_framebuffer(&fb_info) }
@@ -923,3 +935,7 @@ impl VulkanComputePass<'_> {
         self.encoder.record_cmd(2);
     }
 }
+
+#[cfg(test)]
+#[path = "pass_scratch_tests.rs"]
+mod pass_scratch_tests;
