@@ -114,27 +114,27 @@ module.exports = {
         c.complete(i as i64);
     }
 
-    // Poll 1: c0, c1, c2; c3 stays buffered and rooted, immediate wake armed.
+    // Poll 1 (start=0): c0, c1, c2; budget exhausted -> cursor rotates to timers (1).
     rt.frame(0.2);
     assert_eq!(*ran.borrow(), vec!["c0", "c1", "c2"]);
     assert_eq!(sched_counts(&rt.state), (1, 1, 3, 0));
     assert!(rt.wake_deadline().is_some());
     rt.state.collect_garbage();
 
-    // Poll 2: c3, t0, t1; t2 stays parked and rooted.
+    // Poll 2 (start=1): t0, t1, t2 (enqueues d0..d2); budget exhausted -> cursor rotates to defers (2).
     rt.frame(0.016);
-    assert_eq!(*ran.borrow(), vec!["c0", "c1", "c2", "c3", "t0", "t1"]);
-    assert_eq!(sched_counts(&rt.state), (0, 0, 1, 0));
+    assert_eq!(*ran.borrow(), vec!["c0", "c1", "c2", "t0", "t1", "t2"]);
+    assert_eq!(sched_counts(&rt.state), (1, 1, 0, 3));
     assert!(rt.wake_deadline().is_some());
     rt.state.collect_garbage();
 
-    // Poll 3: t2 (enqueues d0..d2), d0, d1; d2 stays queued with no overflow error logged.
+    // Poll 3 (start=2): d0, d1, d2 (no overflow error logged); c3 remains -> cursor rotates to 0.
     rt.frame(0.016);
     assert_eq!(
         *ran.borrow(),
-        vec!["c0", "c1", "c2", "c3", "t0", "t1", "t2", "d0", "d1"]
+        vec!["c0", "c1", "c2", "t0", "t1", "t2", "d0", "d1", "d2"]
     );
-    assert_eq!(sched_counts(&rt.state), (0, 0, 0, 1));
+    assert_eq!(sched_counts(&rt.state), (1, 1, 0, 0));
     assert!(rt.wake_deadline().is_some());
     assert!(
         rt.state.log().is_empty(),
@@ -143,17 +143,16 @@ module.exports = {
     );
     rt.state.collect_garbage();
 
-    // Poll 4: d2 completes everything cleanly.
+    // Poll 4 (start=0): c3 completes everything cleanly and resets cursor to 0.
     rt.frame(0.016);
     assert_eq!(
         *ran.borrow(),
-        vec!["c0", "c1", "c2", "c3", "t0", "t1", "t2", "d0", "d1", "d2"]
+        vec!["c0", "c1", "c2", "t0", "t1", "t2", "d0", "d1", "d2", "c3"]
     );
     assert_eq!(sched_counts(&rt.state), (0, 0, 0, 0));
     assert!(rt.wake_deadline().is_none());
     assert!(rt.state.log().is_empty());
 }
-
 #[test]
 fn shared_poll_budget_respects_cancellation_without_charging_and_makes_progress() {
     let ran = Rc::new(RefCell::new(Vec::new()));
@@ -235,4 +234,64 @@ module.exports = {
     assert_eq!(*ran_z.borrow(), vec!["a"]);
     rt_z.frame(0.016);
     assert_eq!(*ran_z.borrow(), vec!["a", "b"]);
+}
+
+#[test]
+fn sustained_completions_cannot_starve_due_timers_or_defers() {
+    let ran = Rc::new(RefCell::new(Vec::new()));
+    let completers = Rc::new(RefCell::new(Vec::new()));
+    let src = r#"
+module.exports = {
+    arm() {
+        for (let i = 0; i < 24; i += 1) {
+            pend().then((v) => rec("c" + v));
+        }
+        task.delay(0.05, () => {
+            rec("t0");
+            task.defer(() => rec("d0"));
+        });
+        task.delay(0.05, () => rec("t1"));
+    },
+};
+"#;
+    let script = Script::with_options(
+        "poll_budget_fair",
+        Sources::single(src),
+        recorder_options(PollBudget::callbacks(2), ran.clone(), completers.clone()),
+    );
+    let mut rt = Runtime::new(
+        script,
+        |_: &Script, _: &mut Cx<Script>| rune::el(),
+        (100.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.poll = Some(|s, now, tx| s.poll(now, tx));
+    rt.frame(0.0);
+    rt.state.call("arm", []).expect("arm");
+    let mut seq = 0i64;
+    let mut flush = |n: usize| {
+        let mut q = completers.borrow_mut();
+        let take = n.min(q.len());
+        for c in q.drain(..take) {
+            c.complete(seq);
+            seq += 1;
+        }
+    };
+
+    // Poll 1: 2 completions; keep completing 4 more before every poll (without calling `Script::call`,
+    // which would trigger an entry-boundary `drain_defers`).
+    flush(6);
+    rt.frame(0.2);
+    assert_eq!(*ran.borrow(), vec!["c0", "c1"]);
+
+    // Poll 2: cursor rotated to timers -> both due timers run despite the backlog of completions.
+    flush(4);
+    rt.frame(0.016);
+    assert_eq!(*ran.borrow(), vec!["c0", "c1", "t0", "t1"]);
+    assert_eq!(sched_counts(&rt.state).3, 1);
+
+    // Poll 3: cursor rotated to defers -> d0 runs immediately, plus c2 with the remaining slot.
+    flush(4);
+    rt.frame(0.016);
+    assert_eq!(*ran.borrow(), vec!["c0", "c1", "t0", "t1", "d0", "c2"]);
 }

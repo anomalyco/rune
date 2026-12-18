@@ -55,6 +55,7 @@ pub(crate) struct Sched {
     ready_completions: VecDeque<QueuedCompletion>,
     prelude_async: Option<FnHandle>,
     next: u64,
+    poll_cursor: u8,
     changed: bool,
     #[cfg(test)]
     #[cfg(feature = "compiler")]
@@ -76,6 +77,7 @@ impl Sched {
             ready_completions: VecDeque::new(),
             prelude_async: None,
             next: 0,
+            poll_cursor: 0,
             changed: false,
             #[cfg(test)]
             #[cfg(feature = "compiler")]
@@ -531,32 +533,8 @@ impl PollTracker {
     }
 }
 
-/// Delivers completed host async Promises, due timers, and deferred tasks within a shared
-/// [`PollBudget`], running each callback in its own session entry so slice limits reset per
-/// callback. Undispatched items stay queued and rooted in per-queue order for the next poll.
-pub(crate) fn poll(session: &mut Session, now: f64, budget: PollBudget) -> usize {
-    let vm_id = session.vm_id();
-    if session
-        .with_user_data_mut::<Sched, _>(|s| {
-            s.set_clock(now);
-            for item in s.shared.take_completions_for(vm_id) {
-                if s.jobs.contains_key(&item.id) {
-                    s.ready_completions.push_back(item);
-                }
-            }
-        })
-        .is_none()
-    {
-        return 0;
-    }
-    if session.is_fatal() {
-        clear_defers(session);
-        return 0;
-    }
-
-    let mut tracker = PollTracker::new(budget);
-    let mut resumed = 0;
-
+fn drain_completions(session: &mut Session, tracker: &mut PollTracker) -> usize {
+    let mut ran = 0;
     while tracker.can_run() {
         let next = session.with_user_data_mut::<Sched, _>(|s| {
             while let Some(item) = s.ready_completions.pop_front() {
@@ -582,10 +560,14 @@ pub(crate) fn poll(session: &mut Session, now: f64, budget: PollBudget) -> usize
         });
         if !unpinned { session.unpin_fn(settle); }
         tracker.record();
-        resumed += 1;
-        if session.is_fatal() { clear_defers(session); return resumed; }
+        ran += 1;
+        if session.is_fatal() { clear_defers(session); break; }
     }
+    ran
+}
 
+fn drain_timers(session: &mut Session, now: f64, tracker: &mut PollTracker) -> usize {
+    let mut ran = 0;
     while tracker.can_run() {
         let next = session.with_user_data_mut::<Sched, _>(|s| {
             while let Some(Reverse(Due(at, id))) = s.timers.peek().copied() {
@@ -612,35 +594,78 @@ pub(crate) fn poll(session: &mut Session, now: f64, budget: PollBudget) -> usize
         });
         if !unpinned { session.unpin_fn(p.func); }
         tracker.record();
-        resumed += 1;
-        if session.is_fatal() { clear_defers(session); return resumed; }
+        ran += 1;
+        if session.is_fatal() { clear_defers(session); break; }
+    }
+    ran
+}
+
+/// Delivers completed host async Promises, due timers, and deferred tasks within a shared
+/// [`PollBudget`], running each callback in its own session entry so slice limits reset per
+/// callback. When a poll exhausts its budget with remaining work, the starting queue rotates
+/// round-robin (`completions -> timers -> defers`) so sustained load in one queue cannot starve
+/// the others, while preserving strict per-queue ordering and resetting to `0` once caught up.
+pub(crate) fn poll(session: &mut Session, now: f64, budget: PollBudget) -> usize {
+    let vm_id = session.vm_id();
+    let Some(start) = session.with_user_data_mut::<Sched, _>(|s| {
+        s.set_clock(now);
+        for item in s.shared.take_completions_for(vm_id) {
+            if s.jobs.contains_key(&item.id) {
+                s.ready_completions.push_back(item);
+            }
+        }
+        s.poll_cursor % 3
+    }) else {
+        return 0;
+    };
+    if session.is_fatal() {
+        clear_defers(session);
+        return 0;
     }
 
-    if tracker.can_run() {
-        resumed += drain_defers_inner(session, Some(&mut tracker));
-    } else {
-        session.with_user_data_mut::<Sched, _>(|s| {
-            s.maybe_compact_timers();
-            if s.has_ready_completions() || s.has_defers() || s.next_deadline().is_some_and(|at| at <= now) {
-                s.changed = true;
-            }
-        });
+    let mut tracker = PollTracker::new(budget);
+    let mut resumed = 0;
+    for offset in 0..3u8 {
+        if !tracker.can_run() { break; }
+        resumed += match (start + offset) % 3 {
+            0 => drain_completions(session, &mut tracker),
+            1 => drain_timers(session, now, &mut tracker),
+            _ => drain_defers_inner(session, Some(&mut tracker)),
+        };
+        if session.is_fatal() { return resumed; }
     }
+
+    session.with_user_data_mut::<Sched, _>(|s| {
+        s.maybe_compact_timers();
+        let remaining = s.has_ready_completions() || s.has_defers() || s.next_deadline().is_some_and(|at| at <= now);
+        if !tracker.can_run() && remaining {
+            s.poll_cursor = (start + 1) % 3;
+            s.changed = true;
+        } else if !remaining {
+            s.poll_cursor = 0;
+        }
+    });
     resumed
 }
 
-/// Removes all queued deferred tasks (and buffered ready completions) from [`Sched`] and releases
-/// their pinned roots.
+/// Removes all queued deferred tasks, buffered ready completions, pending async job handles, and
+/// parked timers from [`Sched`] (called strictly on fatal error or VM teardown), dropping
+/// completion payloads and unpinning every root outside the scheduler borrow.
 pub(crate) fn clear_defers(session: &mut Session) {
     let (roots, dropped) = session
         .with_user_data_mut::<Sched, _>(|s| {
-            (s.take_all_defers(), std::mem::take(&mut s.ready_completions))
+            let mut roots = s.take_all_defers();
+            let dropped = std::mem::take(&mut s.ready_completions);
+            roots.extend(s.jobs.drain().map(|(_, func)| func.root()));
+            s.timers.clear();
+            roots.extend(s.parked.drain().map(|(_, p)| p.func.root()));
+            s.poll_cursor = 0;
+            (roots, dropped)
         })
         .unwrap_or_default();
     drop(dropped);
     session.unpin_roots(&roots);
 }
-
 /// Runs up to the batch limit of queued deferred tasks (with a fresh slice per callback) and
 /// drains pending Promise microtasks.
 pub(crate) fn drain_defers(session: &mut Session) -> usize {
@@ -667,6 +692,12 @@ fn drain_defers_with_limit(
     }
     let mut n = 0;
     loop {
+        if budget.as_deref().is_some_and(|b| !b.can_run()) {
+            session.with_user_data_mut::<Sched, _>(|s| {
+                if s.has_defers() { s.changed = true; }
+            });
+            break;
+        }
         if n >= batch_limit {
             let cancelled = session.with_user_data_mut::<Sched, _>(|s| {
                 let cancelled = s.take_cancelled_defers();
@@ -677,12 +708,6 @@ fn drain_defers_with_limit(
                 cancelled
             });
             if let Some(roots) = cancelled { session.unpin_roots(&roots); }
-            break;
-        }
-        if budget.as_deref().is_some_and(|b| !b.can_run()) {
-            session.with_user_data_mut::<Sched, _>(|s| {
-                if s.has_defers() { s.changed = true; }
-            });
             break;
         }
         let next = session.with_user_data_mut::<Sched, _>(|s| {
