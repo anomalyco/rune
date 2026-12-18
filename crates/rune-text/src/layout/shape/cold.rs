@@ -8,7 +8,7 @@ use crate::engine::{
 };
 use crate::fonts::locale::{FontStyle, FontWeight};
 use super::compose::{
-    Prop, SpanArena, push_inline_boxes, push_no_wrap_props,
+    ComposeScratch, Prop, SpanArena, push_inline_boxes, push_no_wrap_props,
     push_span_line_height_modes, push_span_props, resolve_default_features,
     resolve_engine_variations, resolve_family_stack, resolve_family_stack_split,
 };
@@ -309,15 +309,34 @@ impl TextSystem {
             && self.font_state.script_fallbacks.is_empty()
             && !(mono_style && !scan.is_ascii)
             && pua_routed.is_empty();
+        let system = cfg!(target_os = "windows") && !self.font_state.font_files.is_empty();
+        let weight_map = if system {
+            SpanMap::new(spans.iter().filter_map(|s| s.weight.map(|w| (span_range(s), w))))
+        } else {
+            SpanMap::empty()
+        };
+        let wanted = |at: usize| weight_map.get(at).unwrap_or(style.weight);
+        let (mut weights, pre_bold) = if system {
+            scratch.dirty |= crate::layout::shape_styles::DIRTY_CUTS;
+            predict_windows_weights_and_bold(
+                &self.font_state.fonts, &self.font_state.font_files, text, spans, &weight_map,
+                &scratch.resolved_styles.families, &scratch.resolved_styles.scripts,
+                &scratch.routed, &pua_routed, style, sans, mono, &mut scratch.cuts,
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let mut final_default_span: Option<incremental::OwnedDefaultSpan> = None;
         let mut final_certified_ascii = None;
-        let mut arena = SpanArena::default();
-        let mut engine_boxes = Vec::new();
+        let mut arena = std::mem::take(&mut scratch.arena);
+        let mut compose = std::mem::take(&mut scratch.compose);
+        let mut engine_boxes = std::mem::take(&mut scratch.engine_boxes);
         let mut build_into = |target: &mut BrokenParagraph,
                               engine_scratch: &mut crate::engine::EngineScratch,
                               fonts: &Collection,
                               aliases: &crate::fonts::aliases::FamilyAliases,
                               arena: &mut SpanArena,
+                              compose: &mut ComposeScratch,
                               engine_boxes: &mut Vec<crate::engine::InlineBox>,
                               recycled_shaped: Option<std::sync::Arc<crate::ShapedParagraph>>,
                               p: BuildPass<'_>| {
@@ -457,7 +476,7 @@ impl TextSystem {
                 }
             }
             push_inline_boxes(arena, scratch, engine_boxes);
-            let override_spans = arena.compose(text, &default_span);
+            let override_spans = arena.compose_with_scratch(compose, text, &default_span);
             if can_record_incr {
                 final_default_span = if override_spans.is_empty() {
                     Some(incremental::OwnedDefaultSpan::from_span_input(&default_span, 0, None))
@@ -520,22 +539,6 @@ impl TextSystem {
         if keep != Keep::Secret && text.len() > crate::layout::shaper_gauge::OVERSIZED_SCRATCH_TEXT_BYTES {
             self.engine_scratch.note_oversized_shape();
         }
-        let system = cfg!(target_os = "windows") && !self.font_state.font_files.is_empty();
-        let weight_map = if system {
-            SpanMap::new(spans.iter().filter_map(|s| s.weight.map(|w| (span_range(s), w))))
-        } else {
-            SpanMap::empty()
-        };
-        let wanted = |at: usize| weight_map.get(at).unwrap_or(style.weight);
-        let (mut weights, pre_bold) = if system {
-            predict_windows_weights_and_bold(
-                &self.font_state.fonts, &self.font_state.font_files, text, spans, &weight_map,
-                &scratch.resolved_styles.families, &scratch.resolved_styles.scripts,
-                &scratch.routed, &pua_routed, style, sans, mono,
-            )
-        } else {
-            (Vec::new(), Vec::new())
-        };
         let pre_fits = if line_height_mode == LineHeightMode::Relative {
             strut.map_or_else(Vec::new, |strut| {
                 predict_mono_fits(text, spans, &flat_styles, &scratch.pills, style, scale, strut)
@@ -571,7 +574,7 @@ impl TextSystem {
         let mut applied_pre_exact = !pre_exact.is_empty();
         build_into(
             layout, &mut self.engine_scratch, &self.font_state.fonts, &self.font_state.family_aliases,
-            &mut arena, &mut engine_boxes, recycled_shaped,
+            &mut arena, &mut compose, &mut engine_boxes, recycled_shaped,
             BuildPass { exact: &pre_exact, weights: &weights, fits: &pre_fits, font_scales: &[], bold: &pre_bold, family_overrides: &[], mono_quant: &no_quant },
         );
         let plain_ascii_clean = scan.is_ascii
@@ -590,7 +593,7 @@ impl TextSystem {
                 weights.extend(weight_corr);
                 build_into(
                     layout, &mut self.engine_scratch, &self.font_state.fonts, &self.font_state.family_aliases,
-                    &mut arena, &mut engine_boxes, None,
+                    &mut arena, &mut compose, &mut engine_boxes, None,
                     BuildPass { exact: &[], weights: &weights, fits: &pre_fits, font_scales: &font_scales, bold: &pre_bold, family_overrides: &family_overrides, mono_quant: &no_quant },
                 );
             }
@@ -616,7 +619,7 @@ impl TextSystem {
                 applied_pre_exact = false;
                 build_into(
                     layout, &mut self.engine_scratch, &self.font_state.fonts, &self.font_state.family_aliases,
-                    &mut arena, &mut engine_boxes, None,
+                    &mut arena, &mut compose, &mut engine_boxes, None,
                     BuildPass { exact: &[], weights: &weights, fits: &fits, font_scales: &font_scales, bold: &bold, family_overrides: &family_overrides, mono_quant: &no_quant },
                 );
             }
@@ -671,7 +674,7 @@ impl TextSystem {
             if !exact.is_empty() || rebuild_exact {
                 build_into(
                     layout, &mut self.engine_scratch, &self.font_state.fonts, &self.font_state.family_aliases,
-                    &mut arena, &mut engine_boxes, None,
+                    &mut arena, &mut compose, &mut engine_boxes, None,
                     BuildPass { exact: &exact, weights: &weights, fits: &fits, font_scales: &font_scales, bold: &bold, family_overrides: &family_overrides, mono_quant: &no_quant },
                 );
             }
@@ -684,7 +687,7 @@ impl TextSystem {
                 if !mono_quant.is_empty() {
                     build_into(
                         layout, &mut self.engine_scratch, &self.font_state.fonts, &self.font_state.family_aliases,
-                        &mut arena, &mut engine_boxes, None,
+                        &mut arena, &mut compose, &mut engine_boxes, None,
                         BuildPass { exact: &exact, weights: &weights, fits: &fits, font_scales: &font_scales, bold: &bold, family_overrides: &family_overrides, mono_quant: &mono_quant },
                     );
                 }
@@ -702,6 +705,10 @@ impl TextSystem {
             self.font_state.has_unresolved_fallback = true;
         }
         drop(build_into);
+        scratch.arena = arena;
+        scratch.compose = compose;
+        scratch.engine_boxes = engine_boxes;
+        scratch.dirty |= crate::layout::shape_styles::DIRTY_ARENA;
         let finished = self.finish_cold_layout(
             layout_rc, recycled_cap, text, max_width, keep, stamp_id,
             plain_single && !scan.has_newline, cache, shape_key, key, g,

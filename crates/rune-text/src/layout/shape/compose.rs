@@ -99,9 +99,52 @@ pub(super) enum Prop {
     TextWrap(bool),
 }
 
+#[inline]
+fn clear_vec_bounded<T>(v: &mut Vec<T>, cap_limit: usize) {
+    v.clear();
+    if v.capacity() > cap_limit {
+        v.shrink_to(cap_limit);
+    }
+}
+
+#[inline]
+fn vec_heap_bytes<T>(v: &Vec<T>) -> usize {
+    v.capacity().saturating_mul(std::mem::size_of::<T>())
+}
+
+/// Reusable sweep-line buffers for [`SpanArena::compose_with_scratch`], kept separate from
+/// [`SpanArena`] so `SpanInput<'a>` outputs borrow only the arena.
+#[derive(Default)]
+pub(in crate::layout) struct ComposeScratch {
+    pub(super) cuts: Vec<usize>,
+    pub(super) events: Vec<(usize, usize, usize)>,
+    pub(super) active: Vec<(usize, usize)>,
+}
+
+impl ComposeScratch {
+    /// Clears all sweep-line vectors and caps retained capacities to `cap_limit`.
+    #[inline]
+    pub(in crate::layout) fn clear_bounded(&mut self, cap_limit: usize) {
+        clear_vec_bounded(&mut self.cuts, cap_limit);
+        clear_vec_bounded(&mut self.events, cap_limit);
+        clear_vec_bounded(&mut self.active, cap_limit);
+    }
+
+    pub(in crate::layout) fn heap_bytes(&self) -> usize {
+        vec_heap_bytes(&self.cuts)
+            .saturating_add(vec_heap_bytes(&self.events))
+            .saturating_add(vec_heap_bytes(&self.active))
+    }
+
+    #[cfg(test)]
+    pub(in crate::layout) fn total_capacity(&self) -> usize {
+        self.cuts.capacity() + self.events.capacity() + self.active.capacity()
+    }
+}
+
 /// Sweep-line property compositor backing owned feature/variation/family arenas for one shape pass.
 #[derive(Default)]
-pub(super) struct SpanArena {
+pub(in crate::layout) struct SpanArena {
     pub(super) families: Vec<FamilyStack>,
     pub(super) features: Vec<Vec<Feature>>,
     pub(super) variations: Vec<Vec<Variation>>,
@@ -114,6 +157,44 @@ impl SpanArena {
         self.features.clear();
         self.variations.clear();
         self.props.clear();
+    }
+
+    /// Clears all arena vectors (dropping interned inner vectors and heap family stacks) and caps
+    /// retained outer capacities to `cap_limit`.
+    #[inline]
+    pub(in crate::layout) fn clear_bounded(&mut self, cap_limit: usize) {
+        clear_vec_bounded(&mut self.families, cap_limit);
+        clear_vec_bounded(&mut self.features, cap_limit);
+        clear_vec_bounded(&mut self.variations, cap_limit);
+        clear_vec_bounded(&mut self.props, cap_limit);
+    }
+
+    pub(in crate::layout) fn heap_bytes(&self) -> usize {
+        let family_heap: usize = self
+            .families
+            .iter()
+            .map(|f| match f {
+                FamilyStack::Inline { .. } => 0,
+                FamilyStack::Heap { items, .. } => vec_heap_bytes(items),
+            })
+            .sum();
+        let feature_heap: usize = self.features.iter().map(vec_heap_bytes).sum();
+        let variation_heap: usize = self.variations.iter().map(vec_heap_bytes).sum();
+        vec_heap_bytes(&self.families)
+            .saturating_add(family_heap)
+            .saturating_add(vec_heap_bytes(&self.features))
+            .saturating_add(feature_heap)
+            .saturating_add(vec_heap_bytes(&self.variations))
+            .saturating_add(variation_heap)
+            .saturating_add(vec_heap_bytes(&self.props))
+    }
+
+    #[cfg(test)]
+    pub(in crate::layout) fn total_capacity(&self) -> usize {
+        self.families.capacity()
+            + self.features.capacity()
+            + self.variations.capacity()
+            + self.props.capacity()
     }
 
     #[inline]
@@ -147,15 +228,32 @@ impl SpanArena {
     /// Composes all pushed property overlays onto `default_span` into sorted non-overlapping
     /// [`SpanInput`]s (zero allocations when `self.props` is empty).
     pub(super) fn compose<'a>(&'a self, text: &str, default_span: &SpanInput<'a>) -> Vec<SpanInput<'a>> {
+        self.compose_with_scratch(&mut ComposeScratch::default(), text, default_span)
+    }
+
+    /// Like [`Self::compose`], reusing caller-supplied `scratch` sweep-line buffers across passes
+    /// without tying the scratch borrow to the returned `SpanInput<'a>` slices.
+    pub(super) fn compose_with_scratch<'a>(
+        &'a self,
+        scratch: &mut ComposeScratch,
+        text: &str,
+        default_span: &SpanInput<'a>,
+    ) -> Vec<SpanInput<'a>> {
+        scratch.cuts.clear();
+        scratch.events.clear();
+        scratch.active.clear();
         if self.props.is_empty() || text.is_empty() {
             return Vec::new();
         }
         let len = text.len();
-        let mut cuts = Vec::with_capacity(2 + self.props.len() * 2);
+        let cuts = &mut scratch.cuts;
+        let events = &mut scratch.events;
+        let active = &mut scratch.active;
+        cuts.reserve(2 + self.props.len() * 2);
         cuts.push(0);
         cuts.push(len);
         // Pre-snap and sort `(start, end, prop_idx)` by `start` so the sweep advances linearly.
-        let mut events: Vec<(usize, usize, usize)> = Vec::with_capacity(self.props.len());
+        events.reserve(self.props.len());
         for (idx, (r, _)) in self.props.iter().enumerate() {
             let s = snap_boundary(text, r.start.min(len));
             let e = snap_boundary(text, r.end.min(len));
@@ -168,11 +266,10 @@ impl SpanArena {
         if events.is_empty() {
             return Vec::new();
         }
-        rune_core::sort::sort_usize(&mut cuts);
+        rune_core::sort::sort_usize(cuts);
         cuts.dedup();
-        rune_core::sort::small_sort_unstable_by(&mut events, |&(sa, _, ia), &(sb, _, ib)| (sa, ia) < (sb, ib));
+        rune_core::sort::small_sort_unstable_by(events, |&(sa, _, ia), &(sb, _, ib)| (sa, ia) < (sb, ib));
 
-        let mut active: Vec<(usize, usize)> = Vec::new();
         let mut ev_cursor = 0usize;
         let mut out: Vec<SpanInput<'a>> = Vec::with_capacity(cuts.len().saturating_sub(1));
         for w in cuts.windows(2) {
@@ -194,7 +291,7 @@ impl SpanArena {
             }
             let mut cur = default_span.clone();
             cur.range = a..b;
-            for &(idx, _) in &active {
+            for &(idx, _) in active.iter() {
                 match self.props[idx].1 {
                     Prop::SpanId(id) => cur.span_id = id,
                     Prop::Families(i) => cur.families = self.families[i].clone(),
@@ -570,3 +667,7 @@ pub(super) fn push_span_props(
         arena.push(range.clone(), Prop::Locale(Some(lang)));
     }
 }
+
+#[cfg(test)]
+#[path = "compose_tests.rs"]
+mod tests;

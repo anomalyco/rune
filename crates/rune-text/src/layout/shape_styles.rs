@@ -11,6 +11,7 @@ use rune_core::HashMap as FxHashMap;
 use rune_core::tok::Family;
 
 use crate::fonts::fallback::Route;
+use super::shape::compose::{ComposeScratch, SpanArena};
 use crate::{PillChip, PillMetrics, SpanBoxRun, TextSystem, family_list, named_list};
 
 mod letter_spacing;
@@ -111,6 +112,8 @@ pub(super) const DIRTY_SPAN_AXES: u32 = 1 << 5;
 pub(super) const DIRTY_RESOLVED: u32 = 1 << 6;
 pub(super) const DIRTY_STACKS: u32 = 1 << 7;
 pub(super) const DIRTY_LANG_OVERRIDES: u32 = 1 << 8;
+pub(super) const DIRTY_ARENA: u32 = 1 << 9;
+pub(super) const DIRTY_CUTS: u32 = 1 << 10;
 
 #[derive(Default)]
 pub(super) struct ShapeScratch {
@@ -131,6 +134,9 @@ pub(super) struct ShapeScratch {
     pub(super) mono_ranges: Vec<Range<usize>>,
     pub(super) cuts: Vec<usize>,
     pub(super) lang_overrides: Vec<(Range<usize>, Option<crate::fonts::locale::Language>)>,
+    pub(super) arena: SpanArena,
+    pub(super) compose: ComposeScratch,
+    pub(super) engine_boxes: Vec<crate::engine::InlineBox>,
 }
 
 impl ShapeScratch {
@@ -166,6 +172,8 @@ impl ShapeScratch {
             self.resolved_styles.clear();
             clear_vec(&mut self.mono_ranges);
             clear_vec(&mut self.cuts);
+        } else if (d & DIRTY_CUTS) != 0 {
+            clear_vec(&mut self.cuts);
         }
         if (d & DIRTY_STACKS) != 0 {
             for stack in &mut self.stacks {
@@ -176,6 +184,11 @@ impl ShapeScratch {
         }
         if (d & DIRTY_LANG_OVERRIDES) != 0 {
             clear_vec(&mut self.lang_overrides);
+        }
+        if (d & DIRTY_ARENA) != 0 {
+            self.arena.clear_bounded(SCRATCH_CAP_LIMIT);
+            self.compose.clear_bounded(SCRATCH_CAP_LIMIT);
+            clear_vec(&mut self.engine_boxes);
         }
     }
 
@@ -247,59 +260,33 @@ impl ShapeScratch {
         fn vec_bytes<T>(v: &Vec<T>) -> usize {
             v.capacity().saturating_mul(std::mem::size_of::<T>())
         }
-        let stacks_bytes: usize = self
-            .stacks
-            .iter()
-            .map(|s| {
-                vec_bytes(s)
-                    .saturating_add(s.iter().map(family_name_heap_bytes).sum::<usize>())
-            })
-            .sum();
+        fn fam_bytes(v: &Vec<FontFamilyName<'static>>) -> usize {
+            vec_bytes(v).saturating_add(v.iter().map(family_name_heap_bytes).sum::<usize>())
+        }
+        let stacks_bytes: usize = self.stacks.iter().map(fam_bytes).sum();
         let r = &self.resolved_styles;
         let resolved_bytes = vec_bytes(&r.families)
-            .saturating_add(
-                r.families
-                    .iter()
-                    .map(|(_, v)| {
-                        vec_bytes(v)
-                            .saturating_add(v.iter().map(family_name_heap_bytes).sum::<usize>())
-                    })
-                    .sum::<usize>(),
-            )
+            .saturating_add(r.families.iter().map(|(_, v)| fam_bytes(v)).sum::<usize>())
             .saturating_add(vec_bytes(&r.features))
             .saturating_add(r.features.iter().map(|(_, v)| vec_bytes(v)).sum::<usize>())
             .saturating_add(vec_bytes(&r.baselines))
             .saturating_add(vec_bytes(&r.letter_spacings))
             .saturating_add(vec_bytes(&r.scripts))
-            .saturating_add(
-                r.scripts
-                    .iter()
-                    .map(|(_, v)| {
-                        vec_bytes(v)
-                            .saturating_add(v.iter().map(family_name_heap_bytes).sum::<usize>())
-                    })
-                    .sum::<usize>(),
-            )
+            .saturating_add(r.scripts.iter().map(|(_, v)| fam_bytes(v)).sum::<usize>())
             .saturating_add(vec_bytes(&r.family_primary_lens))
             .saturating_add(vec_bytes(&r.script_primary_lens))
-            .saturating_add(vec_bytes(&r.math_script))
-            .saturating_add(r.math_script.iter().map(family_name_heap_bytes).sum::<usize>());
-        std::mem::size_of::<Self>()
-            .saturating_add(vec_bytes(&self.pills))
-            .saturating_add(vec_bytes(&self.padded_boxes))
-            .saturating_add(vec_bytes(&self.no_wrap))
-            .saturating_add(vec_bytes(&self.zero_spacing))
-            .saturating_add(vec_bytes(&self.routes))
-            .saturating_add(vec_bytes(&self.named_excluded))
-            .saturating_add(vec_bytes(&self.span_spacing))
-            .saturating_add(vec_bytes(&self.placed_boxes))
-            .saturating_add(vec_bytes(&self.span_axes))
-            .saturating_add(resolved_bytes)
-            .saturating_add(stacks_bytes)
-            .saturating_add(vec_bytes(&self.routed))
-            .saturating_add(vec_bytes(&self.mono_ranges))
-            .saturating_add(vec_bytes(&self.cuts))
-            .saturating_add(vec_bytes(&self.lang_overrides))
+            .saturating_add(fam_bytes(&r.math_script));
+        [
+            std::mem::size_of::<Self>(), vec_bytes(&self.pills), vec_bytes(&self.padded_boxes),
+            vec_bytes(&self.no_wrap), vec_bytes(&self.zero_spacing), vec_bytes(&self.routes),
+            vec_bytes(&self.named_excluded), vec_bytes(&self.span_spacing),
+            vec_bytes(&self.placed_boxes), vec_bytes(&self.span_axes), resolved_bytes,
+            stacks_bytes, vec_bytes(&self.routed), vec_bytes(&self.mono_ranges),
+            vec_bytes(&self.cuts), vec_bytes(&self.lang_overrides), self.arena.heap_bytes(),
+            self.compose.heap_bytes(), vec_bytes(&self.engine_boxes),
+        ]
+        .into_iter()
+        .fold(0usize, usize::saturating_add)
     }
 
     #[cfg(test)]
@@ -311,6 +298,9 @@ impl ShapeScratch {
             + self.stacks.iter().map(Vec::capacity).sum::<usize>()
             + self.routed.capacity() + self.mono_ranges.capacity() + self.cuts.capacity()
             + self.lang_overrides.capacity()
+            + self.arena.total_capacity()
+            + self.compose.total_capacity()
+            + self.engine_boxes.capacity()
     }
 }
 
