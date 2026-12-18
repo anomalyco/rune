@@ -129,6 +129,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn tell_scroll_offsets(&mut self, instant: bool) -> bool {
         let now = self.clock;
         let mut expired_hold = false;
+        let mut noted_tx = false;
         let mut calls: Vec<PendingTell> = Vec::new();
         let coast_id = match self.pointer.touch_scroll() {
             Some(super::touch::TouchScroll::Coasting { id, .. }) => Some(id),
@@ -173,6 +174,13 @@ impl RuntimeCore {
                 Some(scroll_mode::Effect::Tell { by_hand, source }) => (by_hand, source),
                 None => (false, crate::ScrollSource::None),
             };
+            if n.handlers
+                .get()
+                .is_some_and(|h| h.on_scroll_offset_tx.is_some())
+            {
+                st.tx_watch.note_frame_source(source);
+                noted_tx |= st.tx_watch.is_active();
+            }
             let offset = [st.x.offset as f32, st.offset as f32 + st.slack.height()];
             let max = [st.x.max as f32, st.max as f32];
             let at = viewport_scroll_pos(n, &self.scene, offset, max, source);
@@ -220,6 +228,9 @@ impl RuntimeCore {
                 }
             }
         }
+        if noted_tx {
+            self.scroll.has_tx_watch = true;
+        }
         for call in &calls {
             match call {
                 PendingTell::Observer(f, at, scrolled) => {
@@ -241,6 +252,190 @@ impl RuntimeCore {
         }
         !calls.is_empty() || expired_hold
     }
+
+    /// Invokes each viewport's `El::on_scroll_offset_state` / `El::on_scroll_offset_handler`
+    /// whose scroll geometry changed since it was last reported, passing `States` and `&mut Tx`.
+    ///
+    /// Returns `true` when any callback triggered a follow-up frame (state mutation commit,
+    /// pending `Tx` work, or `Live` wake). When a callback calls `Tx::live_only`, view commits
+    /// are skipped while non-view transaction requests (such as `Tx::set_title`) still latch.
+    #[doc(hidden)]
+    pub fn report_scroll_offset_tx(&mut self, app: &mut dyn AppDriver) -> bool {
+        let lists = self.node_lists();
+        if lists.on_scroll_offset_tx.is_empty() && !self.scroll.has_tx_watch {
+            return false;
+        }
+        if self.scroll.has_tx_watch {
+            // Reset cached delivery state when a viewport detaches its `on_scroll_offset_tx`
+            // observer (without resetting ordinary same-viewport closure rebuilds), so later
+            // reattachment at an unchanged scroll geometry delivers cleanly.
+            let mut still_armed = false;
+            for (&id, st) in &mut self.scroll.scrolls {
+                if !st.tx_watch.is_active() {
+                    continue;
+                }
+                let attached = self
+                    .tree
+                    .index_of_id(id)
+                    .and_then(|idx| self.tree.nodes.get(idx))
+                    .is_some_and(|n| {
+                        n.handlers
+                            .get()
+                            .is_some_and(|h| h.on_scroll_offset_tx.is_some())
+                    });
+                if attached {
+                    still_armed = true;
+                } else {
+                    st.tx_watch.clear();
+                }
+            }
+            self.scroll.has_tx_watch = still_armed;
+        }
+        if lists.on_scroll_offset_tx.is_empty() {
+            return false;
+        }
+        let mut calls: Vec<(crate::el::ScrollOffsetTxFn, crate::ScrollPos, bool, NodeId)> =
+            Vec::new();
+        let mut any_tx_active = false;
+        for &i in &lists.on_scroll_offset_tx {
+            if self.subtree_exiting(i) {
+                continue;
+            }
+            let node_local = self.is_node_local_only(i);
+            let n = &self.tree.nodes[i];
+            if n.hidden() {
+                continue;
+            }
+            let Some(f) = n
+                .handlers
+                .get()
+                .and_then(|h| h.on_scroll_offset_tx.as_ref())
+            else {
+                continue;
+            };
+            let has_sync_watch = n
+                .handlers
+                .get()
+                .is_some_and(|h| h.on_scroll_offset.is_some())
+                || n.cold
+                    .get()
+                    .and_then(|c| c.rare.get())
+                    .is_some_and(|r| r.scroll_chrome.is_some());
+            let node_id = n.id;
+            let Some(st) = self.scroll.scrolls.get_mut(&node_id) else {
+                continue;
+            };
+            let frame_source = st.tx_watch.take_frame_source();
+            let source = if has_sync_watch {
+                // `tell_scroll_offsets` already consumed the pre-keep `ScrollMode` source into
+                // `frame_source`. Peek `st.mode.hand().source` non-destructively so a post-`build`
+                // `follow_keeps()` adjustment still reports its real source alongside post-keep
+                // geometry without stealing `st.mode` from coexisting `on_scroll_offset`.
+                scroll_mode::merge_source(frame_source, st.mode.hand().source)
+            } else {
+                let mode_source = match scroll_mode::step(&mut st.mode, ModeEvent::Take)
+                    .into_iter()
+                    .next()
+                {
+                    Some(scroll_mode::Effect::Tell { source, .. }) => source,
+                    None => crate::ScrollSource::None,
+                };
+                scroll_mode::merge_source(frame_source, mode_source)
+            };
+            let offset = [st.x.offset as f32, st.offset as f32 + st.slack.height()];
+            let max = [st.x.max as f32, st.max as f32];
+            let at = viewport_scroll_pos(n, &self.scene, offset, max, source);
+            if let Some(at) = step_tx(&mut st.tx_watch, at, f) {
+                calls.push((f.clone(), at, node_local, node_id));
+            }
+            any_tx_active |= st.tx_watch.is_active();
+        }
+        if any_tx_active {
+            self.scroll.has_tx_watch = true;
+        }
+        if calls.is_empty() {
+            return false;
+        }
+        let mut any_shared = false;
+        let mut any_followup = false;
+        for (f, at, node_local, node_id) in calls {
+            let mut one = self.transaction(app);
+            if self.panic_recovery_enabled() {
+                let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(
+                    self.panic_location_capture_enabled(),
+                );
+                if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    f(app.states(), at, &mut one);
+                })) {
+                    drop(one);
+                    let el_ctx = self
+                        .tree
+                        .index_of_id(node_id)
+                        .and_then(|idx| self.tree.nodes.get(idx))
+                        .map(|n| n.key.as_deref().unwrap_or(n.path.as_str()).to_owned());
+                    self.handle_caught_panic_in(
+                        app,
+                        crate::runtime::panic_recovery::PanicPhase::Handler,
+                        el_ctx.as_deref(),
+                        payload,
+                    );
+                    self.commit.dirty = true;
+                    any_shared = true;
+                    any_followup = true;
+                    break;
+                }
+            } else {
+                f(app.states(), at, &mut one);
+            }
+            let local_only = std::mem::take(&mut one.local_only) || node_local;
+            let live_only = std::mem::take(&mut one.live_only);
+            let retained_only = one.take_cold(|cold| &mut cold.retained_only);
+            if live_only {
+                one.strip_live_only_motion();
+                let dirty_before = self.commit.dirty;
+                self.latch_requests(app, &mut one);
+                self.schedule_tx_wakes(&mut one);
+                self.frame.live_only_skips += 1;
+                if self.frame.has_live_subscriptions() {
+                    self.frame.live.set();
+                }
+                let had_work =
+                    one.frame_work() || one.request_poll || (!dirty_before && self.commit.dirty);
+                crate::runtime::input::action::merge(&mut self.frame.pending, one);
+                any_followup |= had_work || self.live_pending();
+            } else if retained_only {
+                let all_owned_here = one.cold().is_some_and(|c| {
+                    !c.retained_invalidations.is_empty()
+                        && c.retained_invalidations
+                            .iter()
+                            .all(|t| self.commit.retained.owns_token(t))
+                });
+                self.latch_requests(app, &mut one);
+                self.schedule_tx_wakes(&mut one);
+                if !local_only {
+                    any_shared = true;
+                }
+                crate::runtime::input::action::merge(&mut self.frame.pending, one);
+                if !all_owned_here {
+                    self.commit.dirty = true;
+                }
+                any_followup = true;
+            } else {
+                self.latch_requests(app, &mut one);
+                self.schedule_tx_wakes(&mut one);
+                if !local_only {
+                    any_shared = true;
+                }
+                crate::runtime::input::action::merge(&mut self.frame.pending, one);
+                self.commit.dirty = true;
+                any_followup = true;
+            }
+        }
+        if any_shared {
+            app.notify_state_changed();
+        }
+        any_followup
+    }
 }
 
 /// What a viewport's `El::on_scroll_offset` has been told, and which of its handlers heard it.
@@ -252,6 +447,62 @@ impl RuntimeCore {
     /// viewport stands, though it didn't move. A weak reference keeps the old handler's
     /// allocation alive, so a later handler can't be built at its address and pass for it.
     #[doc(hidden)] pub handler: Option<std::rc::Weak<dyn Fn(crate::ScrollPos)>>,
+}
+
+/// Delivery state for a viewport's stateful `El::on_scroll_offset_state` /
+/// `El::on_scroll_offset_handler` observer.
+#[derive(Clone, Default)]
+#[doc(hidden)]
+pub struct TxWatch {
+    /// Where the viewport stood when the stateful handler was last told.
+    told: Option<crate::ScrollPos>,
+    /// Weak pointer to the last handler that was told (tracked alongside `told` without re-firing
+    /// on commit-rebuilt closures at an unchanged scroll geometry).
+    handler:
+        Option<std::rc::Weak<dyn Fn(crate::states::States<'_>, crate::ScrollPos, &mut crate::Tx)>>,
+    /// Highest-priority scroll source consumed by `tell_scroll_offsets` earlier in this frame,
+    /// preserved when a viewport carries both `on_scroll_offset` / `scroll_chrome` and
+    /// `on_scroll_offset_tx`.
+    frame_source: crate::ScrollSource,
+}
+
+impl std::fmt::Debug for TxWatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TxWatch")
+            .field("told", &self.told)
+            .field("frame_source", &self.frame_source)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TxWatch {
+    #[inline]
+    #[doc(hidden)]
+    pub fn is_active(&self) -> bool {
+        self.told.is_some()
+            || self.handler.is_some()
+            || self.frame_source != crate::ScrollSource::None
+    }
+
+    #[inline]
+    #[doc(hidden)]
+    pub fn clear(&mut self) {
+        self.told = None;
+        self.handler = None;
+        self.frame_source = crate::ScrollSource::None;
+    }
+
+    #[inline]
+    #[doc(hidden)]
+    pub fn note_frame_source(&mut self, source: crate::ScrollSource) {
+        self.frame_source = scroll_mode::merge_source(self.frame_source, source);
+    }
+
+    #[inline]
+    #[doc(hidden)]
+    pub fn take_frame_source(&mut self) -> crate::ScrollSource {
+        std::mem::take(&mut self.frame_source)
+    }
 }
 
 /// Independent delivery state for a viewport's declarative [`crate::present::ScrollChromeDriver`].
@@ -368,4 +619,24 @@ fn step_chrome(
                 || (old.offset[1] - at.offset[1]).abs() > 0.01
         });
     Effects::one(Effect::Tell { at, scrolled })
+}
+
+fn step_tx(
+    watch: &mut TxWatch,
+    at: crate::ScrollPos,
+    handler: &crate::el::ScrollOffsetTxFn,
+) -> Option<crate::ScrollPos> {
+    let changed = !watch.told.is_some_and(|old| same_geometry(old, at));
+    let same_handler = watch
+        .handler
+        .as_ref()
+        .is_some_and(|by| std::ptr::addr_eq(by.as_ptr(), std::rc::Rc::as_ptr(handler)));
+    if !same_handler {
+        watch.handler = Some(std::rc::Rc::downgrade(handler));
+    }
+    if !changed {
+        return None;
+    }
+    watch.told = Some(at);
+    Some(at)
 }

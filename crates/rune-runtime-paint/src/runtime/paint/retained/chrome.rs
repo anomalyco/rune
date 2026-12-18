@@ -214,7 +214,7 @@ impl PaintRetainedChromeCoreExt for RuntimeCore {
             || vp_node
                 .handlers
                 .get()
-                .is_some_and(|h| h.on_scroll_offset.is_some())
+                .is_some_and(|h| h.on_scroll_offset.is_some() || h.on_scroll_offset_tx.is_some())
         {
             return None;
         }

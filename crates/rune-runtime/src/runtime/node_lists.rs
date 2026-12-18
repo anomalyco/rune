@@ -23,6 +23,7 @@ use super::*;
     #[doc(hidden)] pub on_visible: Vec<usize>,
     #[doc(hidden)] pub on_visible_rows: Vec<usize>,
     #[doc(hidden)] pub on_scroll_offset: Vec<usize>,
+    #[doc(hidden)] pub on_scroll_offset_tx: Vec<usize>,
     /// `El::on_at_bottom` or `El::on_far_from_bottom`.
     #[doc(hidden)] pub at_bottom: Vec<usize>,
     /// Live text or live bindings: what `latch_live` reads.
@@ -47,7 +48,7 @@ impl NodeLists {
         lists
     }
 
-    #[doc(hidden)] pub fn lists(&self) -> [&Vec<usize>; 15] {
+    #[doc(hidden)] pub fn lists(&self) -> [&Vec<usize>; 16] {
         let Self {
             scrolls,
             on_layout,
@@ -58,6 +59,7 @@ impl NodeLists {
             on_visible,
             on_visible_rows,
             on_scroll_offset,
+            on_scroll_offset_tx,
             at_bottom,
             live,
             scroll_snaps,
@@ -81,10 +83,11 @@ impl NodeLists {
             hover_group_members,
             live_sources,
             rewind_targets,
+            on_scroll_offset_tx,
         ]
     }
 
-    fn lists_mut(&mut self) -> [&mut Vec<usize>; 15] {
+    fn lists_mut(&mut self) -> [&mut Vec<usize>; 16] {
         let Self {
             scrolls,
             on_layout,
@@ -95,6 +98,7 @@ impl NodeLists {
             on_visible,
             on_visible_rows,
             on_scroll_offset,
+            on_scroll_offset_tx,
             at_bottom,
             live,
             scroll_snaps,
@@ -118,6 +122,7 @@ impl NodeLists {
             hover_group_members,
             live_sources,
             rewind_targets,
+            on_scroll_offset_tx,
         ]
     }
 
@@ -177,6 +182,9 @@ impl NodeLists {
             if h.on_scroll_offset.is_some() {
                 put(6, i);
                 put_scroll_offset = true;
+            }
+            if h.on_scroll_offset_tx.is_some() {
+                put(15, i);
             }
             if h.on_at_bottom.is_some() || h.on_far_from_bottom.is_some() || h.on_near_top.is_some()
             {
@@ -295,7 +303,7 @@ impl NodeLists {
     #[cfg(any(test, feature = "test-helpers"))]
     fn describe(&self, nodes: &[Node]) -> bool {
         let lists = self.lists();
-        let mut next = [0usize; 15];
+        let mut next = [0usize; 16];
         let mut same = true;
         Self::sort(nodes, |k, i| {
             same &= lists[k].get(next[k]) == Some(&i);

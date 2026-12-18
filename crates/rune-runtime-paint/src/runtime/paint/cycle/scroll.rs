@@ -273,7 +273,7 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
             }
             if k.cycles.track_slots.iter().any(|ts| ts.node >= v && ts.node < end) { continue; }
             let range_hit = |slice: &[usize]| slice.iter().any(|&idx| idx >= v && idx < end);
-            if lists.on_scroll_offset.contains(&v) || lists.at_bottom.contains(&v)
+            if lists.on_scroll_offset.contains(&v) || lists.on_scroll_offset_tx.contains(&v) || lists.at_bottom.contains(&v)
                 || range_hit(&lists.on_visible) || range_hit(&lists.on_drawn_layout) || range_hit(&lists.on_visible_rows)
             {
                 continue;

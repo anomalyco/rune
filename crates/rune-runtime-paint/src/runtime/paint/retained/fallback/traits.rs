@@ -218,6 +218,7 @@ impl PaintRetainedFallbackTraitsCoreExt for RuntimeCore {
                             .is_some_and(|l| l.source.has_active_subscribers())
                         || h.reveal_caret.is_some()
                         || h.on_scroll_offset.is_some()
+                        || h.on_scroll_offset_tx.is_some()
                         || h.on_at_bottom.is_some()
                         || h.on_far_from_bottom.is_some()
                         || h.on_near_top.is_some()

@@ -44,6 +44,7 @@ const VISIBLE_BOUND_GUARD_PT: f64 = 1e-7;
             .is_some_and(|l| l.source.has_active_subscribers())
         || h.reveal_caret.is_some()
         || h.on_scroll_offset.is_some()
+        || h.on_scroll_offset_tx.is_some()
         || h.on_at_bottom.is_some()
         || h.on_far_from_bottom.is_some()
         || h.on_near_top.is_some()
@@ -57,6 +58,7 @@ const VISIBLE_BOUND_GUARD_PT: f64 = 1e-7;
 #[inline]
 #[doc(hidden)] pub fn has_blocking_viewport_root_observer(h: &crate::el::Handlers) -> bool {
     h.on_scroll_offset.is_some()
+        || h.on_scroll_offset_tx.is_some()
         || h.on_visible_rows.is_some()
         || h.on_fully_visible_rows.is_some()
         || h.on_visible_rows_detail.is_some()
