@@ -304,6 +304,14 @@ impl RuntimeCore {
     #[doc(hidden)] pub continues_line: bool,
 }
 
+/// Reuses `vec`'s buffer when it holds exactly `n` elements with no spare capacity; otherwise
+/// copies only the first `n` elements into a tight `Vec` so retained snapshots keep no slack.
+#[cfg_attr(not(any(target_os = "ios", any(test, feature = "test-helpers"))), allow(dead_code))]
+#[inline]
+fn take_exact_prefix<T: Copy>(vec: Vec<T>, n: usize) -> Vec<T> {
+    if vec.len() == n && vec.capacity() == n { vec } else { vec[..n].to_vec() }
+}
+
 #[cfg_attr(not(any(target_os = "ios", any(test, feature = "test-helpers"))), allow(dead_code))]
 fn field_line_from_run(run: crate::runtime::semantic::Line, zoom: f32) -> FieldLine {
     let rect = [
@@ -377,16 +385,19 @@ fn field_line_from_run(run: crate::runtime::semantic::Line, zoom: f32) -> FieldL
     }
 
     let n = run.lengths.len().min(run.positions.len()).min(run.widths.len());
-    let mut positions = Vec::with_capacity(n);
-    let mut widths = Vec::with_capacity(n);
-    for k in 0..n {
-        positions.push(to_vis_left(run.positions[k], run.widths[k]));
-        widths.push((run.widths[k] * zoom).max(0.0));
+    let lengths = take_exact_prefix(run.lengths, n);
+    let mut positions = take_exact_prefix(run.positions, n);
+    let mut widths = take_exact_prefix(run.widths, n);
+    for (pos, w) in positions.iter_mut().zip(widths.iter_mut()) {
+        // Mirror RTL using the original unscaled, unclamped width before scaling and clamping `w`.
+        let orig_w = *w;
+        *pos = to_vis_left(*pos, orig_w);
+        *w = (orig_w * zoom).max(0.0);
     }
     FieldLine {
         range: run.range,
         rect,
-        lengths: run.lengths[..n].to_vec(),
+        lengths,
         positions,
         widths,
         rtl: run.rtl,
@@ -680,4 +691,133 @@ impl RuntimeCore {
     }
     let (l, [tx, ty]) = layout_pt?;
     Some(super::click::hit(e, l.view(), tx, ty, s, single))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_run(
+        range: std::ops::Range<usize>,
+        rect: [f32; 4],
+        lengths: Vec<u8>,
+        positions: Vec<f32>,
+        widths: Vec<f32>,
+        raw_offsets: Option<Vec<usize>>,
+        rtl: bool,
+    ) -> crate::runtime::semantic::Line {
+        crate::runtime::semantic::Line {
+            range,
+            text: None,
+            raw_offsets,
+            rect,
+            lengths,
+            positions,
+            widths,
+            word_starts: Vec::new(),
+            rtl,
+            continues_line: false,
+            spelling_error: false,
+            lang: None,
+        }
+    }
+
+    fn bits(xs: &[f32]) -> Vec<u32> {
+        xs.iter().map(|v| v.to_bits()).collect()
+    }
+
+    #[test]
+    fn field_line_from_run_reuses_exact_capacity_and_trims_excess() {
+        let lengths = [1u8, 2, 1, 3].to_vec();
+        let positions = [0.0f32, 6.5, 19.25, 25.0].to_vec();
+        let widths = [6.5f32, 12.75, 5.75, 14.0].to_vec();
+        assert_eq!((lengths.capacity(), positions.capacity(), widths.capacity()), (4, 4, 4));
+        let ptrs = (lengths.as_ptr(), positions.as_ptr(), widths.as_ptr());
+        let out = field_line_from_run(
+            make_run(0..7, [1.0, 2.0, 80.0, 14.0], lengths, positions, widths, None, false),
+            1.333,
+        );
+        assert_eq!((out.lengths.as_ptr(), out.positions.as_ptr(), out.widths.as_ptr()), ptrs);
+        assert_eq!((out.lengths.len(), out.positions.len(), out.widths.len()), (4, 4, 4));
+        assert_eq!((out.lengths.capacity(), out.positions.capacity(), out.widths.capacity()), (4, 4, 4));
+
+        // Mixed: exact `lengths` reuses; spare `positions` (len == n < cap) and longer `widths` copy tightly.
+        let l_exact = [1u8, 1, 1].to_vec();
+        let l_ptr = l_exact.as_ptr();
+        let mut p_spare = Vec::with_capacity(10);
+        p_spare.extend_from_slice(&[0.0, 5.0, 10.0]);
+        let w_long = [5.0f32, 5.0, 5.0, 5.0, 5.0].to_vec();
+        let out = field_line_from_run(
+            make_run(0..3, [0.0, 0.0, 50.0, 12.0], l_exact, p_spare, w_long, None, false),
+            1.0,
+        );
+        assert_eq!(out.lengths.as_ptr(), l_ptr);
+        assert_eq!((out.lengths.len(), out.positions.len(), out.widths.len()), (3, 3, 3));
+        assert_eq!((out.lengths.capacity(), out.positions.capacity(), out.widths.capacity()), (3, 3, 3));
+
+        // Empty and unequal-to-empty runs return empty zero-capacity vectors without retaining slack.
+        for (l, p, w) in [
+            (Vec::new(), Vec::new(), Vec::new()),
+            (Vec::with_capacity(8), Vec::with_capacity(8), Vec::with_capacity(8)),
+            (vec![1u8], Vec::new(), vec![4.0f32]),
+        ] {
+            let empty = field_line_from_run(make_run(0..0, [0.0; 4], l, p, w, None, false), 1.25);
+            assert_eq!((empty.lengths.len(), empty.positions.len(), empty.widths.len()), (0, 0, 0));
+            assert_eq!((empty.lengths.capacity(), empty.positions.capacity(), empty.widths.capacity()), (0, 0, 0));
+        }
+    }
+
+    #[test]
+    fn field_line_from_run_rtl_uses_original_width_and_matches_float_bits() {
+        let rect = [3.1f32, 7.2, 42.3, 15.4];
+        let src_l = [1u8, 2, 1, 1, 3];
+        let src_p = [0.1f32, 7.3, 19.2, 35.0, 41.5];
+        let src_w = [7.2f32, 11.9, -2.5, 4.0, 3.0]; // includes negative width and past-right-edge cluster
+        for zoom in [1.0f32, 1.25, 1.333, 2.0] {
+            for rtl in [false, true] {
+                let want_rect = [rect[0] * zoom, rect[1] * zoom, rect[2] * zoom, rect[3] * zoom];
+                let want_p: Vec<f32> = src_p.iter().zip(&src_w).map(|(&p, &w)| {
+                    (if rtl { (rect[2] - p - w).max(0.0) } else { p }) * zoom
+                }).collect();
+                let want_w: Vec<f32> = src_w.iter().map(|&w| (w * zoom).max(0.0)).collect();
+                for spare in [0usize, 6] {
+                    let (mut l, mut p, mut w) = (Vec::with_capacity(5 + spare), Vec::with_capacity(5 + spare), Vec::with_capacity(5 + spare));
+                    l.extend_from_slice(&src_l);
+                    p.extend_from_slice(&src_p);
+                    w.extend_from_slice(&src_w);
+                    let got = field_line_from_run(make_run(0..8, rect, l, p, w, None, rtl), zoom);
+                    assert_eq!(got.lengths, src_l);
+                    assert_eq!(bits(&got.rect), bits(&want_rect));
+                    assert_eq!(bits(&got.positions), bits(&want_p), "zoom={zoom} rtl={rtl} spare={spare}");
+                    assert_eq!(bits(&got.widths), bits(&want_w), "zoom={zoom} rtl={rtl} spare={spare}");
+                    assert_eq!((got.lengths.capacity(), got.positions.capacity(), got.widths.capacity()), (5, 5, 5));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn field_line_from_run_raw_offsets_path_is_unchanged() {
+        let run = |rtl| make_run(
+            0..5, [10.0, 20.0, 100.0, 16.0], vec![1, 1, 3], vec![0.0, 6.0, 12.0],
+            vec![6.0, 4.0, 8.0], Some(vec![0, 0, 2, 5]), rtl,
+        );
+        let ltr = field_line_from_run(run(false), 1.25);
+        assert_eq!(ltr.lengths, vec![2, 3]);
+        assert_eq!(bits(&ltr.positions), bits(&[0.0, 15.0]));
+        assert_eq!(bits(&ltr.widths), bits(&[12.5, 10.0]));
+
+        let rtl = field_line_from_run(run(true), 1.25);
+        assert_eq!(rtl.lengths, vec![2, 3]);
+        assert_eq!(bits(&rtl.positions), bits(&[112.5, 100.0]));
+        assert_eq!(bits(&rtl.widths), bits(&[12.5, 10.0]));
+
+        let long = field_line_from_run(
+            make_run(0..265, [0.0, 0.0, 40.0, 12.0], vec![1], vec![2.0], vec![8.0], Some(vec![0, 265]), false),
+            1.0,
+        );
+        assert_eq!(long.lengths, vec![255, 10]);
+        assert_eq!(bits(&long.positions), bits(&[2.0, 10.0]));
+        assert_eq!(bits(&long.widths), bits(&[8.0, 0.0]));
+    }
 }
