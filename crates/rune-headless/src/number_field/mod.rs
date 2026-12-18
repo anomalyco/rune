@@ -25,7 +25,7 @@ pub use self::codec::{
     CodecCommitOutcome, CodecDraft, NumberFieldCodec, apply_codec_input_change, apply_codec_scrub,
     commit_codec, restore_codec_scrub, set_codec_numeric, step_codec_by,
 };
-pub use self::decimal::FixedDecimalCodec;
+pub use self::decimal::{FixedDecimalCodec, FixedDecimalError};
 pub use rune::DecimalSymbols;
 pub use self::draft::{DraftEffect, DraftEvent, DraftState, step as step_draft};
 pub use self::handles::{
@@ -233,6 +233,22 @@ impl NumberFieldState {
         let canonical = text.and_then(|t| codec.commit(t, None));
         let approx = codec::project_f64(codec, canonical.as_deref());
         self.set_committed_text(canonical.as_deref(), approx);
+    }
+
+    /// Like [`Self::set_with_codec`], but keeps invalid, disallowed-empty, out-of-bounds,
+    /// excess-precision, or non-committable drafts untouched with [`DraftState::Invalid`] without
+    /// altering [`Self::committed_text`] or [`Self::value`]. Returns `true` when accepted.
+    pub fn set_with_codec_preserving_invalid(
+        &mut self,
+        text: Option<&str>,
+        codec: &dyn NumberFieldCodec,
+    ) -> bool {
+        let display = text.unwrap_or("");
+        if self.edit.text != display {
+            self.edit.replace_text(display.to_owned());
+        }
+        draft::step(&mut self.draft, DraftEvent::Edited { invalid: false });
+        codec::commit_codec_with_options(codec, self, true, true).committed_text.is_some()
     }
 }
 
@@ -776,3 +792,7 @@ mod opt_tests;
 #[cfg(test)]
 #[path = "locale_tests.rs"]
 mod locale_tests;
+
+#[cfg(test)]
+#[path = "decimal_tests.rs"]
+mod decimal_tests;

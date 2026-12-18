@@ -91,18 +91,39 @@ pub(super) fn trim_for_draft(raw: &str, group: Option<char>) -> &str {
         && is_space_grouping(g)
     {
         let no_ctrl = start.trim_end_matches(['\r', '\n', '\t']);
-        if no_ctrl.chars().last().is_some_and(|c| matches_grouping(c, g)) {
+        if no_ctrl
+            .chars()
+            .last()
+            .is_some_and(|c| matches_grouping(c, g))
+        {
             return no_ctrl;
         }
     }
     start.trim_end()
 }
 
-/// Validates and strips grouping characters from `int_part`.
+/// Validates and strips grouping characters from `int_part` using permissive group widths.
 pub(super) fn strip_grouping_int(
     int_part: &str,
     group: Option<char>,
     allow_empty: bool,
+) -> GroupedInt {
+    strip_grouping_int_opt(int_part, group, allow_empty, false, false)
+}
+
+/// Validates and strips grouping characters from `int_part`.
+///
+/// When `strict` is `true` and at least one grouping separator appears, enforces 3-digit thousands
+/// grouping (leading group `1..=3` digits, interior groups exactly `3` digits, and trailing group
+/// exactly `3` digits). When `allow_incomplete_last` is also `true` (live typing before a decimal
+/// separator), a `1..=2` digit final group after a valid separator returns
+/// [`GroupedInt::TrailingGroup`] so the draft stays intermediate until finalized.
+pub(super) fn strip_grouping_int_opt(
+    int_part: &str,
+    group: Option<char>,
+    allow_empty: bool,
+    strict: bool,
+    allow_incomplete_last: bool,
 ) -> GroupedInt {
     if int_part.is_empty() {
         return if allow_empty {
@@ -121,14 +142,25 @@ pub(super) fn strip_grouping_int(
 
     let mut digits = String::with_capacity(int_part.len());
     let mut prev_group = false;
+    let mut group_seps: usize = 0;
+    let mut cur_len: usize = 0;
     for ch in int_part.chars() {
         if ch.is_ascii_digit() {
             digits.push(ch);
+            cur_len += 1;
             prev_group = false;
+            if strict && group_seps > 0 && cur_len > 3 {
+                return GroupedInt::Invalid;
+            }
         } else if matches_grouping(ch, g) {
             if digits.is_empty() || prev_group {
                 return GroupedInt::Invalid;
             }
+            if strict && ((group_seps == 0 && cur_len > 3) || (group_seps > 0 && cur_len != 3)) {
+                return GroupedInt::Invalid;
+            }
+            group_seps += 1;
+            cur_len = 0;
             prev_group = true;
         } else {
             return GroupedInt::Invalid;
@@ -136,6 +168,12 @@ pub(super) fn strip_grouping_int(
     }
     if prev_group {
         GroupedInt::TrailingGroup
+    } else if strict && group_seps > 0 && cur_len != 3 {
+        if allow_incomplete_last && cur_len < 3 {
+            GroupedInt::TrailingGroup
+        } else {
+            GroupedInt::Invalid
+        }
     } else {
         GroupedInt::Digits(digits)
     }
@@ -173,7 +211,11 @@ pub(super) fn format_grouped_digits(signed_digits: &str, group: Option<char>) ->
 
 /// Formats a plain ASCII decimal string (using `'.'` as decimal separator) with localized decimal
 /// and optional thousands-grouping separators.
-pub(super) fn format_grouped_number(plain_ascii: &str, decimal: char, group: Option<char>) -> String {
+pub(super) fn format_grouped_number(
+    plain_ascii: &str,
+    decimal: char,
+    group: Option<char>,
+) -> String {
     let eff_group = effective_grouping(group, decimal);
     if plain_ascii.contains(['e', 'E']) {
         if decimal != '.' && plain_ascii.contains('.') {

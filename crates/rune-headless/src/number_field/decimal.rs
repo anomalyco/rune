@@ -7,7 +7,7 @@ use rune::DecimalSymbols;
 use super::codec::{CodecDraft, NumberFieldCodec};
 use super::grouping::{
     GroupedInt, effective_grouping, format_grouped_digits, is_decimal_sep, is_single_decimal_sep,
-    sanitize_grouping_separator, strip_grouping_int, trim_for_draft,
+    matches_grouping, sanitize_grouping_separator, strip_grouping_int_opt, trim_for_draft,
 };
 use super::spec::{
     normalize_zero, sanitize_alternate_decimal_separator, sanitize_decimal_separator,
@@ -18,6 +18,62 @@ use super::spec::{
 /// alongside ~20 integer digits).
 const MAX_FIXED_SCALE: u8 = 18;
 
+/// Typed failure reason returned by [`FixedDecimalCodec`] parsing, validation, and fallible
+/// constructors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum FixedDecimalError {
+    /// Input was empty or whitespace-only.
+    Empty,
+    /// Input was syntactically invalid or an incomplete non-grouped prefix (such as `"-"` or `"1."`).
+    InvalidSyntax,
+    /// Grouping separators were misplaced or had uneven widths (for example leading, consecutive,
+    /// trailing, or non-3-digit groups under [`FixedDecimalCodec::strict_grouping`]).
+    InvalidGrouping,
+    /// Input contained at least one non-zero fractional digit beyond [`FixedDecimalCodec::scale`].
+    ExcessPrecision,
+    /// Input exceeded the representable `i128` range (positive or negative overflow).
+    Overflow,
+    /// Parsed value was strictly below the configured inclusive minimum bound.
+    BelowMin {
+        /// Inclusive minimum allowed scaled value (`min / 10^scale`).
+        min: i128,
+    },
+    /// Parsed value was strictly above the configured inclusive maximum bound.
+    AboveMax {
+        /// Inclusive maximum allowed scaled value (`max / 10^scale`).
+        max: i128,
+    },
+    /// Requested `scale` exceeded `18` (the largest scale supported by `i128`).
+    ScaleOutOfRange {
+        /// Maximum supported scale (`18`).
+        max: u8,
+    },
+    /// Configured minimum bound exceeded the maximum bound.
+    InvertedRange,
+    /// Configured `step` or `page_steps` was zero or negative.
+    NonPositiveStep,
+}
+
+impl std::fmt::Display for FixedDecimalError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => f.write_str("value is empty"),
+            Self::InvalidSyntax => f.write_str("invalid decimal syntax"),
+            Self::InvalidGrouping => f.write_str("invalid thousands grouping"),
+            Self::ExcessPrecision => f.write_str("too many fractional digits"),
+            Self::Overflow => f.write_str("value overflows fixed decimal range"),
+            Self::BelowMin { min } => write!(f, "value is below minimum scaled bound {min}"),
+            Self::AboveMax { max } => write!(f, "value exceeds maximum scaled bound {max}"),
+            Self::ScaleOutOfRange { max } => write!(f, "decimal scale exceeds maximum {max}"),
+            Self::InvertedRange => f.write_str("minimum bound exceeds maximum bound"),
+            Self::NonPositiveStep => f.write_str("step increment must be greater than zero"),
+        }
+    }
+}
+
+impl std::error::Error for FixedDecimalError {}
+
 enum AsciiDecimal {
     Empty,
     SignOrDot,
@@ -27,7 +83,22 @@ enum AsciiDecimal {
     Rounded(i128),
     OverflowPos,
     OverflowNeg,
+    InvalidGrouping,
     Invalid,
+}
+
+fn classify_invalid_int(int_part: &str, group: Option<char>) -> AsciiDecimal {
+    let grouping_only = group.is_some_and(|g| {
+        int_part.chars().any(|c| matches_grouping(c, g))
+            && int_part
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches_grouping(c, g))
+    });
+    if grouping_only {
+        AsciiDecimal::InvalidGrouping
+    } else {
+        AsciiDecimal::Invalid
+    }
 }
 
 fn parse_ascii_decimal(
@@ -36,20 +107,24 @@ fn parse_ascii_decimal(
     sep: char,
     alt: Option<char>,
     group: Option<char>,
-    preserve_trailing_space_group: bool,
+    strict_grouping: bool,
+    draft_mode: bool,
 ) -> AsciiDecimal {
     let sep = sanitize_decimal_separator(sep);
     let alt = sanitize_opt_separator(alt);
     let group = effective_grouping(group, sep);
     let is_sep = |c: char| is_decimal_sep(c, sep, alt, group);
-    if preserve_trailing_space_group {
+    if draft_mode {
         let draft_s = trim_for_draft(raw, group);
         let draft_body = draft_s.strip_prefix(['+', '-']).unwrap_or(draft_s);
-        if !draft_body.is_empty()
-            && !draft_body.contains(is_sep)
-            && matches!(strip_grouping_int(draft_body, group, false), GroupedInt::TrailingGroup)
-        {
-            return AsciiDecimal::TrailingGroup;
+        if !draft_body.is_empty() && !draft_body.contains(is_sep) {
+            match strip_grouping_int_opt(draft_body, group, false, strict_grouping, true) {
+                GroupedInt::TrailingGroup => return AsciiDecimal::TrailingGroup,
+                GroupedInt::Invalid if strict_grouping => {
+                    return classify_invalid_int(draft_body, group);
+                }
+                _ => {}
+            }
         }
     }
     let s = raw.trim();
@@ -73,17 +148,26 @@ fn parse_ascii_decimal(
     if !frac.bytes().all(|b| b.is_ascii_digit()) {
         return AsciiDecimal::Invalid;
     }
-    let int_digits = match strip_grouping_int(int_part, group, !frac.is_empty()) {
+    let allow_incomplete_last = draft_mode && frac_opt.is_none();
+    let int_digits = match strip_grouping_int_opt(
+        int_part,
+        group,
+        !frac.is_empty(),
+        strict_grouping,
+        allow_incomplete_last,
+    ) {
         GroupedInt::Digits(d) => d,
         GroupedInt::TrailingGroup if frac_opt.is_none() => return AsciiDecimal::TrailingGroup,
-        GroupedInt::TrailingGroup | GroupedInt::Invalid => return AsciiDecimal::Invalid,
+        GroupedInt::TrailingGroup => return AsciiDecimal::InvalidGrouping,
+        GroupedInt::Invalid => return classify_invalid_int(int_part, group),
     };
     if int_digits.is_empty() && frac.is_empty() {
         return AsciiDecimal::Invalid;
     }
     let scale_usize = usize::from(scale);
-    let needs_rounding = frac.len() > scale_usize;
-    let round_up = needs_rounding && frac.as_bytes()[scale_usize] >= b'5';
+    let excess = frac.as_bytes().get(scale_usize..).unwrap_or(&[]);
+    let needs_rounding = excess.iter().any(|&b| b != b'0');
+    let round_up = needs_rounding && excess[0] >= b'5';
     // Every prefix of the scaled digits is at most the full value, so a checked digit fold
     // overflows exactly when `whole * 10^scale + frac` does.
     let padded = (0..scale_usize).map(|i| frac.as_bytes().get(i).copied().unwrap_or(b'0'));
@@ -125,6 +209,8 @@ pub struct FixedDecimalCodec {
     decimal_separator: char,
     alternate_decimal_separator: Option<char>,
     grouping_separator: Option<char>,
+    format_grouping: bool,
+    strict_grouping: bool,
 }
 
 impl FixedDecimalCodec {
@@ -148,12 +234,113 @@ impl FixedDecimalCodec {
             decimal_separator: '.',
             alternate_decimal_separator: None,
             grouping_separator: None,
+            format_grouping: true,
+            strict_grouping: false,
         }
+    }
+
+    /// Fallible counterpart to [`Self::new`], returning [`FixedDecimalError::ScaleOutOfRange`]
+    /// when `scale > 18` instead of silently clamping.
+    pub const fn try_new(scale: u8) -> Result<Self, FixedDecimalError> {
+        if scale > MAX_FIXED_SCALE {
+            return Err(FixedDecimalError::ScaleOutOfRange {
+                max: MAX_FIXED_SCALE,
+            });
+        }
+        Ok(Self::new(scale))
+    }
+
+    /// Fallible counterpart to [`Self::range_scaled`], rejecting inverted ranges (`start > end`).
+    pub const fn try_range_scaled(
+        mut self,
+        range: RangeInclusive<i128>,
+    ) -> Result<Self, FixedDecimalError> {
+        let lo = *range.start();
+        let hi = *range.end();
+        if lo > hi {
+            return Err(FixedDecimalError::InvertedRange);
+        }
+        self.min = Some(lo);
+        self.max = Some(hi);
+        Ok(self)
+    }
+
+    /// Fallible counterpart to [`Self::step_scaled`], rejecting `step <= 0`.
+    pub const fn try_step_scaled(mut self, step: i128) -> Result<Self, FixedDecimalError> {
+        if step <= 0 {
+            return Err(FixedDecimalError::NonPositiveStep);
+        }
+        self.step = step;
+        Ok(self)
+    }
+
+    /// Fallible counterpart to [`Self::page_steps`], rejecting `steps <= 0`.
+    pub const fn try_page_steps(mut self, steps: i64) -> Result<Self, FixedDecimalError> {
+        if steps <= 0 {
+            return Err(FixedDecimalError::NonPositiveStep);
+        }
+        self.page_steps = steps;
+        Ok(self)
     }
 
     /// Fractional decimal places (`0..=18`).
     pub const fn scale(&self) -> u8 {
         self.scale
+    }
+
+    /// Configured inclusive minimum scaled value (`min / 10^scale`), or `None` when unbounded.
+    pub const fn min(&self) -> Option<i128> {
+        self.min
+    }
+
+    /// Configured inclusive maximum scaled value (`max / 10^scale`), or `None` when unbounded.
+    pub const fn max(&self) -> Option<i128> {
+        self.max
+    }
+
+    /// Configured single-step increment in scaled units (`step / 10^scale`).
+    pub const fn step_value(&self) -> i128 {
+        self.step
+    }
+
+    /// Configured number of discrete steps moved by `PageUp` / `PageDown`.
+    pub const fn page_step_count(&self) -> i64 {
+        self.page_steps
+    }
+
+    /// Whether [`Self::format_scaled`] pads trailing fractional zeros up to [`Self::scale`].
+    pub const fn is_fixed_decimals(&self) -> bool {
+        self.fixed_decimals
+    }
+
+    /// Whether clearing the field yields `None`.
+    pub const fn allows_empty(&self) -> bool {
+        self.allow_empty
+    }
+
+    /// Configured primary decimal separator character.
+    pub const fn decimal_sep(&self) -> char {
+        self.decimal_separator
+    }
+
+    /// Configured optional alternate decimal separator accepted while parsing.
+    pub const fn alternate_decimal_sep(&self) -> Option<char> {
+        self.alternate_decimal_separator
+    }
+
+    /// Configured optional thousands-grouping separator.
+    pub const fn grouping_sep(&self) -> Option<char> {
+        self.grouping_separator
+    }
+
+    /// Whether [`Self::format_scaled`] emits the configured grouping separator (default `true`).
+    pub const fn formats_grouping(&self) -> bool {
+        self.format_grouping
+    }
+
+    /// Whether strict 3-digit thousands-grouping widths are enforced on parse (default `false`).
+    pub const fn is_strict_grouping(&self) -> bool {
+        self.strict_grouping
     }
 
     /// Sets the inclusive minimum scaled value (`min / 10^scale`).
@@ -239,6 +426,24 @@ impl FixedDecimalCodec {
         self
     }
 
+    /// Controls whether [`Self::format_scaled`] inserts the configured grouping separator
+    /// (default `true`). Set to `false` to accept optional grouping on parse while formatting
+    /// ungrouped output.
+    pub const fn format_grouping(mut self, format: bool) -> Self {
+        self.format_grouping = format;
+        self
+    }
+
+    /// Enables opt-in strict 3-digit thousands-grouping validation when a grouping separator is
+    /// configured (default `false` to preserve permissive legacy/locale parsing). While enabled,
+    /// in-progress live drafts such as `"1,2"` or `"1,23"` (before a decimal separator) remain
+    /// [`CodecDraft::Intermediate`], while finalized parses/commits and malformed groups
+    /// (`"12,34.00"`, `"1,2345"`, `"1234,5"`, `",123"`, `"1,,234"`) are rejected.
+    pub const fn strict_grouping(mut self, strict: bool) -> Self {
+        self.strict_grouping = strict;
+        self
+    }
+
     /// Applies both decimal and grouping separators from `symbols`.
     pub const fn decimal_symbols(mut self, symbols: DecimalSymbols) -> Self {
         self.decimal_separator = sanitize_decimal_separator(symbols.decimal);
@@ -259,6 +464,7 @@ impl FixedDecimalCodec {
             self.decimal_separator,
             self.alternate_decimal_separator,
             self.grouping_separator,
+            self.strict_grouping,
             false,
         )
     }
@@ -270,17 +476,52 @@ impl FixedDecimalCodec {
             self.decimal_separator,
             self.alternate_decimal_separator,
             self.grouping_separator,
+            self.strict_grouping,
             true,
         )
     }
 
     /// Parses exact decimal text (accepting the configured separator, any alternate separator, or
-    /// `'.'`) with at most [`Self::scale`] fractional digits into its scaled `i128` value.
+    /// `'.'`, plus exact all-zero trailing fractional digits beyond [`Self::scale`]) into its
+    /// scaled `i128` value without applying [`Self::min`] / [`Self::max`] bounds.
     pub fn parse_scaled(&self, text: &str) -> Option<i128> {
+        self.try_parse_scaled(text).ok()
+    }
+
+    /// Like [`Self::parse_scaled`], returning a typed [`FixedDecimalError`] instead of `None`
+    /// (without applying [`Self::min`] / [`Self::max`] bounds).
+    pub fn try_parse_scaled(&self, text: &str) -> Result<i128, FixedDecimalError> {
         match self.parse(text) {
-            AsciiDecimal::Exact(v) => Some(v),
-            _ => None,
+            AsciiDecimal::Exact(v) => Ok(v),
+            AsciiDecimal::Empty => Err(FixedDecimalError::Empty),
+            AsciiDecimal::Rounded(_) => Err(FixedDecimalError::ExcessPrecision),
+            AsciiDecimal::OverflowPos | AsciiDecimal::OverflowNeg => {
+                Err(FixedDecimalError::Overflow)
+            }
+            AsciiDecimal::TrailingGroup | AsciiDecimal::InvalidGrouping => {
+                Err(FixedDecimalError::InvalidGrouping)
+            }
+            AsciiDecimal::SignOrDot | AsciiDecimal::TrailingDot(_) | AsciiDecimal::Invalid => {
+                Err(FixedDecimalError::InvalidSyntax)
+            }
         }
+    }
+
+    /// Like [`Self::try_parse_scaled`], and also checks configured [`Self::min`] / [`Self::max`]
+    /// bounds (returning [`FixedDecimalError::BelowMin`] or [`FixedDecimalError::AboveMax`]).
+    pub fn parse_detailed(&self, text: &str) -> Result<i128, FixedDecimalError> {
+        let value = self.try_parse_scaled(text)?;
+        if let Some(min) = self.min
+            && value < min
+        {
+            return Err(FixedDecimalError::BelowMin { min });
+        }
+        if let Some(max) = self.max
+            && value > max
+        {
+            return Err(FixedDecimalError::AboveMax { max });
+        }
+        Ok(value)
     }
 
     /// Parses decimal text (accepting the configured separator, any alternate separator, or
@@ -297,7 +538,11 @@ impl FixedDecimalCodec {
     /// Formats a scaled `i128` value into its canonical decimal string using the configured
     /// decimal and grouping separators.
     pub fn format_scaled(&self, raw: i128) -> String {
-        let group = effective_grouping(self.grouping_separator, self.decimal_separator);
+        let group = if self.format_grouping {
+            effective_grouping(self.grouping_separator, self.decimal_separator)
+        } else {
+            None
+        };
         self.format_scaled_with_sep(raw, self.decimal_separator, group)
     }
 
@@ -375,6 +620,7 @@ impl NumberFieldCodec for FixedDecimalCodec {
             AsciiDecimal::Empty
             | AsciiDecimal::SignOrDot
             | AsciiDecimal::TrailingGroup
+            | AsciiDecimal::InvalidGrouping
             | AsciiDecimal::Invalid => self.revert(previous),
         }
     }
@@ -424,7 +670,7 @@ impl NumberFieldCodec for FixedDecimalCodec {
         }
         let prec = usize::from(self.scale);
         let raw_ascii = format!("{value:.prec$}");
-        match parse_ascii_decimal(&raw_ascii, self.scale, '.', None, None, false) {
+        match parse_ascii_decimal(&raw_ascii, self.scale, '.', None, None, false, false) {
             AsciiDecimal::Exact(v) | AsciiDecimal::Rounded(v) | AsciiDecimal::TrailingDot(v) => {
                 Some(self.format_scaled(self.clamp(v)))
             }
