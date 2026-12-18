@@ -300,7 +300,7 @@ impl MarkdownStyle {
                 border_off: c.border_weak,
                 fill_off: Color::TRANSPARENT,
                 hover: c.surface_hover,
-                focus_ring: c.border_active,
+                focus_ring: c.border_focus,
                 mark: c.std_icon,
                 check: k.glyph.check,
                 radius: k.radius.sm,

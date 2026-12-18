@@ -383,3 +383,51 @@ fn task_row_text_toggles_once_links_and_subtasks_stay_isolated_and_bare_tasks_ge
     let names: Vec<_> = cbs.iter().map(|c| c["name"].as_str().unwrap_or("")).collect();
     assert_eq!(names, ["Plain task", "Read the guide", "Subtask", "Task", "Task"]);
 }
+
+/// Every [`TaskActiveMark`] lands on whole-point insets in both odd and even task boxes so `Dash`
+/// stays sharp at 1x and 2x (1 pt tall in a 13 pt box, 2 pt tall in a 16 pt box).
+#[test]
+fn active_marks_sit_on_whole_point_insets_in_odd_and_even_boxes() {
+    struct Single {
+        style: MarkdownStyle,
+    }
+    fn single_view(s: &Single, _: &mut Cx<Single>) -> El {
+        col().w(320.0).child(Markdown::new("- [~] Active\n").render(&s.style).key("md"))
+    }
+
+    let on = Color { r: 0.45, g: 0.45, b: 0.45, a: 1.0 };
+    let off = Color { r: 0.25, g: 0.25, b: 0.25, a: 1.0 };
+    for scale in [1.0f32, 2.0] {
+        for (size, want_dash_h) in [(12.0f32, 2.0f32), (13.0, 1.0), (15.0, 1.0), (16.0, 2.0)] {
+            for mark_kind in [TaskActiveMark::Dot, TaskActiveMark::Dash, TaskActiveMark::Ring] {
+                let style = MarkdownStyle::neutral(false)
+                    .list(32.0, 8.0)
+                    .task_checkbox(size, 2.0, 12.0, Some(4.0), on, Color::WHITE, off, on)
+                    .task_active(mark_kind, Color::BLACK, Color::TRANSPARENT, off);
+                let mut rt = Runtime::new(Single { style }, single_view, (320.0, 120.0), Env::new(false, scale));
+                rt.frame(0.0);
+                let els = rt.elements();
+                let ctrl = els.iter().find(|e| e.path.ends_with("md/b0/i0/control")).expect("task box").rect;
+                let mark = els.iter().find(|e| e.path.ends_with("md/b0/i0/control/active")).expect("active mark").rect;
+                assert_eq!(ctrl[2], size);
+                assert_eq!(ctrl[3], size);
+                for axis in [0, 1] {
+                    let inset = mark[axis] - ctrl[axis];
+                    let far = ctrl[axis] + ctrl[axis + 2] - (mark[axis] + mark[axis + 2]);
+                    assert!(
+                        (inset - far).abs() < 0.01,
+                        "scale={scale} size={size} {mark_kind:?}: mark centred on axis {axis}: {mark:?} in {ctrl:?}",
+                    );
+                    assert_eq!(
+                        inset.fract(),
+                        0.0,
+                        "scale={scale} size={size} {mark_kind:?}: inset {inset} must be a whole point",
+                    );
+                }
+                if mark_kind == TaskActiveMark::Dash {
+                    assert_eq!(mark[3], want_dash_h, "scale={scale} size={size}: dash height");
+                }
+            }
+        }
+    }
+}

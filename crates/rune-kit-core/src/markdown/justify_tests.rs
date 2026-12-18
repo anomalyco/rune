@@ -814,3 +814,84 @@ fn same_runtime_unrelated_static_markdown_never_inherits_greedy_wrapping() {
         "replacing a settled document's text must clear its stale greedy record",
     );
 }
+
+#[test]
+fn atoms_keep_touching_links_separate_while_joining_code_padding() {
+    let parse_para = |src: &str| {
+        let blocks = parse_doc_with(src, Dialect::default()).0;
+        let [Block::Para(inl)] = blocks.as_slice() else { panic!("{src:?}: {blocks:?}") };
+        inl.clone()
+    };
+
+    let cjk = parse_para("[中文](https://a.example)[日本](https://b.example)");
+    assert_eq!(cjk.text, "中文日本");
+    let cjk_atoms = super::render::atoms_of(&cjk);
+    assert_eq!(cjk_atoms, vec![0..6, 6..12], "{cjk_atoms:?} in {:?}", cjk.text);
+
+    // Adjacent links containing inline code exercise the out-of-order span path.
+    let linked_code = parse_para("[`a`](https://a.example)[`b`](https://b.example)");
+    let lc_atoms = super::render::atoms_of(&linked_code);
+    assert_eq!(lc_atoms, vec![0..7, 7..14], "{lc_atoms:?} in {:?}", linked_code.text);
+    assert_eq!(lc_atoms.iter().map(|r| unpadded(&linked_code.text[r.clone()])).collect::<Vec<_>>(), vec!["a", "b"]);
+
+    // Inline code immediately adjacent to a link stays a separate atom in both orders.
+    let code_then_link = parse_para("`src/net.rs`[文档](https://example.com)");
+    let ctl_atoms = super::render::atoms_of(&code_then_link);
+    assert_eq!(ctl_atoms, vec![0..31, 31..37], "{ctl_atoms:?} in {:?}", code_then_link.text);
+    let link_then_code = parse_para("[文档](https://example.com)`src/net.rs`");
+    let ltc_atoms = super::render::atoms_of(&link_then_code);
+    assert_eq!(ltc_atoms, vec![0..6, 9..37], "{ltc_atoms:?} in {:?}", link_then_code.text);
+
+    // Two touching padded code spans do not merge across adjacent closing/opening CodePads.
+    let two_codes = Inline {
+        text: "abcdef".into(),
+        spans: vec![
+            (0, 1, Style::CodePad),
+            (1, 2, Style::Code),
+            (2, 3, Style::CodePad),
+            (3, 4, Style::CodePad),
+            (4, 5, Style::Code),
+            (5, 6, Style::CodePad),
+        ],
+        links: vec![],
+    };
+    assert_eq!(super::render::atoms_of(&two_codes), vec![0..3, 3..6]);
+}
+
+#[test]
+fn atoms_exclude_leading_zwsp_break_before_inline_code() {
+    let parse_para = |src: &str| {
+        let blocks = parse_doc_with(src, Dialect::default()).0;
+        let [Block::Para(inl)] = blocks.as_slice() else { panic!("{src:?}: {blocks:?}") };
+        inl.clone()
+    };
+
+    for (src, want_zwsp, want_range) in [
+        ("入口：`code`", 9usize, 12usize..34usize),
+        ("查看`code`", 6, 9..31),
+        ("入口：`code`和", 9, 12..37),
+        ("入口：`code` and more", 9, 12..34),
+    ] {
+        let inl = parse_para(src);
+        let zwsp = inl.text.find('\u{200b}').unwrap_or_else(|| panic!("{src:?}: missing U+200B in {:?}", inl.text));
+        assert_eq!(zwsp, want_zwsp, "{src:?}: {:?}", inl.text);
+        let atoms = super::render::atoms_of(&inl);
+        assert_eq!(atoms, vec![want_range.clone()], "{src:?}: {atoms:?} in {:?}", inl.text);
+        let slice = &inl.text[atoms[0].clone()];
+        assert!(!slice.starts_with('\u{200b}'), "{src:?}: atom must not include leading U+200B: {slice:?}");
+        assert!(slice.starts_with(super::parser::OPEN), "{src:?}: {slice:?}");
+        assert_eq!(unpadded(slice), "code", "{src:?}");
+        // Every U+200B break opportunity (which sits *after* U+200B per UAX #14) stays outside.
+        for (idx, _) in inl.text.match_indices('\u{200b}') {
+            let br = idx + '\u{200b}'.len_utf8();
+            assert!(!(atoms[0].start < br && br < atoms[0].end), "{src:?}: break {br} trapped inside {:?}", atoms[0]);
+        }
+    }
+
+    let only_zwsp = Inline {
+        text: "\u{200b}x".into(),
+        spans: vec![(0, 3, Style::CodePad), (3, 4, Style::Code)],
+        links: vec![],
+    };
+    assert_eq!(super::render::atoms_of(&only_zwsp), vec![3..4]);
+}

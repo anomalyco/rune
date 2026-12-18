@@ -301,40 +301,72 @@ pub(in crate::markdown) fn doc_tail_para_closed(src: &str, blocks: &[Block], map
 }
 
 /// What a justified paragraph keeps whole: each inline code span with its padding, and each
-/// link's label.
+/// link's label. Strictly overlapping spans merge, and touching `Code`/`CodePad` pieces of the
+/// same code span stay joined, while touching distinct atoms (such as adjacent links) stay
+/// separate so a wrap opportunity at their boundary stays open. Any leading `U+200B` inside an
+/// opening `CodePad` is excluded because UAX #14 breaks *after* `U+200B`.
 pub(in crate::markdown) fn atoms(inl: &Inline) -> Vec<std::ops::Range<usize>> {
-    let mut out: Vec<std::ops::Range<usize>> = Vec::new();
-    let mut prev_start = 0usize;
-    let mut sorted = true;
-    for &(a, b, style) in &inl.spans {
-        if !matches!(style, Style::Code | Style::CodePad | Style::Link) {
-            continue;
+    const LINK: u8 = 0;
+    const CODE: u8 = 1;
+    const CODE_PAD: u8 = 2;
+
+    fn atom_span(text: &str, (a, b, style): (u32, u32, Style)) -> Option<(usize, usize, u8)> {
+        let kind = match style {
+            Style::Link => LINK,
+            Style::Code => CODE,
+            Style::CodePad => CODE_PAD,
+            _ => return None,
+        };
+        let (mut a, b) = (a as usize, b as usize);
+        if kind == CODE_PAD && text.get(a..b).is_some_and(|s| s.starts_with('\u{200b}')) {
+            a += '\u{200b}'.len_utf8();
         }
-        let (a, b) = (a as usize, b as usize);
-        if !sorted || a < prev_start {
-            sorted = false;
-            out.push(a..b);
-            continue;
-        }
-        prev_start = a;
-        match out.last_mut() {
-            Some(last) if a <= last.end => last.end = last.end.max(b),
-            _ => out.push(a..b),
-        }
+        (a < b).then_some((a, b, kind))
     }
-    if !sorted {
-        out.sort_unstable_by_key(|r| (r.start, r.end));
-        let mut w = 0usize;
-        for r in 1..out.len() {
-            let (a, b) = (out[r].start, out[r].end);
-            if a <= out[w].end {
-                out[w].end = out[w].end.max(b);
-            } else {
-                w += 1;
-                out[w] = a..b;
+
+    fn push_atom(out: &mut Vec<std::ops::Range<usize>>, end_mask: &mut u8, a: usize, b: usize, kind: u8) {
+        let joins = (kind == CODE && *end_mask & CODE_PAD != 0) || (kind == CODE_PAD && *end_mask & CODE != 0);
+        match out.last_mut() {
+            Some(last) if a < last.end || (a == last.end && joins) => {
+                if b > last.end {
+                    last.end = b;
+                    *end_mask = kind;
+                } else if b == last.end {
+                    *end_mask |= kind;
+                }
+            }
+            _ => {
+                out.push(a..b);
+                *end_mask = kind;
             }
         }
-        out.truncate(w + 1);
+    }
+
+    let mut out: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut prev_key = (0usize, false);
+    let mut end_mask = 0u8;
+    let mut sorted = true;
+    for &span in &inl.spans {
+        let Some((a, b, kind)) = atom_span(&inl.text, span) else {
+            continue;
+        };
+        let key = (a, kind == LINK);
+        if key < prev_key {
+            sorted = false;
+            break;
+        }
+        prev_key = key;
+        push_atom(&mut out, &mut end_mask, a, b, kind);
+    }
+    if !sorted {
+        out.clear();
+        let mut spans: Vec<(usize, usize, u8)> =
+            inl.spans.iter().copied().filter_map(|span| atom_span(&inl.text, span)).collect();
+        spans.sort_unstable_by_key(|&(a, b, kind)| (a, kind == LINK, b));
+        end_mask = 0;
+        for (a, b, kind) in spans {
+            push_atom(&mut out, &mut end_mask, a, b, kind);
+        }
     }
     out
 }

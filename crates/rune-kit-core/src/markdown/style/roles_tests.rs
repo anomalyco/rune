@@ -319,3 +319,32 @@ fn heading_level_offset_shifts_only_a11y_level_and_keys_memo_caches() {
     );
     assert_eq!(cfg2.clone_for_virtual().heading_level_offset, 2);
 }
+
+#[test]
+fn markdown_style_task_focus_ring_uses_border_focus_and_hashes_hover_anim_fields() {
+    use rune::{AnimExt as _, Curve, Easing};
+
+    let seed = crate::PaletteSeed { bg: Color::BLACK, fg: Color::WHITE, accent: Color::WHITE };
+    let kit = Kit::from_palette(seed);
+    assert_ne!(kit.c.border_focus, kit.c.border_active);
+    assert_eq!(MarkdownStyle::from_kit(&kit).task.focus_ring, kit.c.border_focus);
+
+    let custom = hex("#3b82f6").unwrap();
+    let custom_kit = Kit::from_palette_focus(seed, crate::PaletteFocus::Custom(custom));
+    assert_eq!(MarkdownStyle::from_kit(&custom_kit).task.focus_ring, custom);
+
+    let base_anim = Curve::tween(0.18, Easing::EASE_OUT);
+    let mut k_base = Kit::neutral(true);
+    k_base.motion = k_base.motion.hover_motion(base_anim, base_anim);
+    let mut k_reduced = k_base.clone();
+    k_reduced.motion = k_reduced.motion.hover_motion(base_anim.preserve_reduced_easing(), base_anim);
+    let mut k_rest = k_base.clone();
+    k_rest.motion = k_rest.motion.hover_motion(base_anim, base_anim.rest_within(0.25));
+
+    let hasher = RandomState::new();
+    let s_base = MarkdownStyle::from_kit(&k_base);
+    let s_reduced = MarkdownStyle::from_kit(&k_reduced);
+    let s_rest = MarkdownStyle::from_kit(&k_rest);
+    assert_ne!(hasher.hash_one(&s_base), hasher.hash_one(&s_reduced));
+    assert_ne!(hasher.hash_one(&s_base), hasher.hash_one(&s_rest));
+}
