@@ -17,7 +17,7 @@ use super::shader::{
 };
 
 use crate::lazy_init::SubresourceRange;
-use super::exports::resources::Buffer;
+use super::exports::resources::MetalMapState;
 use super::resource::{Live, TextureRaw, ViewRaw};
 use super::store::Store;
 use super::{Obj, Shared, send_sync};
@@ -120,8 +120,9 @@ pub(crate) struct GroupRaw {
     /// Lazy-initialized texture views (Private render targets and uninitialized Shared textures)
     /// bound by this group.
     pub(super) lazy_views: SmallBuf<(Arc<TextureRaw>, SubresourceRange), 2>,
-    /// Export buffer handles referenced by this group, for mapped-buffer submission checks.
-    pub(crate) bound_buffers: SmallBuf<Buffer, 4>,
+    /// Device-independent buffer map trackers referenced by this group, for mapped-buffer
+    /// submission checks (never `Buffer`, which would close a `Keep -> GroupRaw -> MetalBuffer -> Shared` cycle).
+    pub(crate) bound_buffers: SmallBuf<Arc<MetalMapState>, 4>,
     /// Owners of the textures it binds that this backend didn't make.
     #[allow(dead_code, reason = "held, never read")]
     owners: Vec<super::Owner>,

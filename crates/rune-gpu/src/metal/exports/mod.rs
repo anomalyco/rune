@@ -60,6 +60,7 @@ pub use command::{
     RenderPassColorAttachment, RenderPassDepthStencilAttachment, RenderPassDescriptor,
     RenderPassTimestampWrites, RenderPipelineDescriptor, VertexState,
 };
+use resources::MetalMapState;
 pub use resources::{
     BindGroup, BindGroupLayout, Buffer, BufferSlice, BufferView, BufferViewMut, ComputePipeline,
     ExternalTexture, PipelineCache, PipelineLayout, QuerySet, QueueWriteBufferView,
@@ -274,7 +275,7 @@ impl Adapter {
 const EXPORTS_SCRATCH_POOL_CAP: usize = 8;
 const USED_BUFFERS_RETAIN_CAP: usize = 256;
 
-fn clear_and_cap_used_buffers(used: &mut Vec<Buffer>) {
+fn clear_and_cap_used_buffers(used: &mut Vec<Arc<MetalMapState>>) {
     used.clear();
     if used.capacity() > USED_BUFFERS_RETAIN_CAP {
         used.shrink_to(USED_BUFFERS_RETAIN_CAP);
@@ -285,7 +286,7 @@ fn clear_and_cap_used_buffers(used: &mut Vec<Buffer>) {
 #[derive(Default)]
 pub(super) struct ExportsEncoderScratch {
     pub(super) active_pass: AtomicBool,
-    pub(super) used_buffers: Mutex<Vec<Buffer>>,
+    pub(super) used_buffers: Mutex<Vec<Arc<MetalMapState>>>,
 }
 
 /// Bounded LIFO pool of exclusively owned [`ExportsEncoderScratch`] allocations (strict leaf lock).
@@ -303,7 +304,7 @@ impl ExportsScratchPool {
 
     /// Clears `used` and any retained `scratch.used_buffers` outside every mutex, then returns
     /// `scratch` to the pool only when exclusively owned (no live `forget_lifetime()` pass).
-    pub(super) fn release(&self, mut scratch: Arc<ExportsEncoderScratch>, mut used: Vec<Buffer>) {
+    pub(super) fn release(&self, mut scratch: Arc<ExportsEncoderScratch>, mut used: Vec<Arc<MetalMapState>>) {
         clear_and_cap_used_buffers(&mut used);
         let Some(inner) = Arc::get_mut(&mut scratch) else {
             return;
@@ -687,6 +688,8 @@ impl Device {
     pub unsafe fn stop_graphics_debugger_capture(&self) {}
 }
 
+#[cfg(test)]
+mod bind_group_tests;
 #[cfg(test)]
 mod tests;
 

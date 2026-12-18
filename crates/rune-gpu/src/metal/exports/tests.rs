@@ -983,18 +983,3 @@ fn is_color_renderable_rejects_non_renderable_and_non_color_formats() {
         assert!(is_color_renderable(fmt, Features::empty()), "{fmt:?} must be color-renderable");
     }
 }
-
-#[test]
-fn bind_group_identity_smallbuf_spill_and_mapped_submit_reject() {
-    use crate::types::{BindGroupLayoutEntry as E, BindingType as B, BufferBindingType as BB, ShaderStages as S, TextureSampleType as TS, TextureViewDimension as D};
-    let Some((dev, q)) = open_metal() else { return };
-    let bufs: Vec<_> = (0..5).map(|i| dev.create_buffer(&BufferDescriptor { label: None, size: 16, usage: BufferUsages::STORAGE | BufferUsages::COPY_DST, mapped_at_creation: i == 4 })).collect();
-    let (tv, rv) = { let t = |u| dev.create_texture(&exports::TextureDescriptor { label: None, size: Extent3d { width: 2, height: 2, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: TextureDimension::D2, format: TextureFormat::Rgba8Unorm, usage: u, view_formats: &[] }); (t(TextureUsages::TEXTURE_BINDING).create_view(&TextureViewDescriptor::default()), t(TextureUsages::RENDER_ATTACHMENT).create_view(&TextureViewDescriptor::default())) };
-    let le: Vec<_> = (0..5).map(|i| E { binding: i, visibility: S::COMPUTE, ty: B::Buffer { ty: BB::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None }, count: None }).chain((5..10).map(|i| E { binding: i, visibility: S::COMPUTE, ty: B::Texture { sample_type: TS::Float { filterable: true }, view_dimension: D::D2, multisampled: false }, count: None })).collect();
-    let bgl = dev.create_bind_group_layout(&exports::BindGroupLayoutDescriptor { label: None, entries: &le }); let ents: Vec<_> = bufs.iter().enumerate().map(|(i, b)| exports::BindGroupEntry { binding: i as u32, resource: b.as_entire_binding() }).chain((5..10).map(|i| exports::BindGroupEntry { binding: i, resource: exports::BindingResource::TextureView(&tv) })).collect();
-    let mk = |n| dev.create_bind_group(&exports::BindGroupDescriptor { label: None, layout: &bgl, entries: &ents[..n] }); let (bg, bg2) = (mk(10), mk(10)); let (bg_c, g) = (bg.clone(), bg.raw.as_ref().expect("group"));
-    assert!(bg == bg_c && bg != bg2 && Arc::ptr_eq(g, bg_c.raw.as_ref().expect("clone")) && core::mem::size_of::<exports::BindGroup>() == core::mem::size_of::<Option<Arc<()>>>() && !g.invalid && g.bound_buffers.spilled() && g.bound_buffers.len() == 5 && g.sizes.spilled() && g.sizes.len() == 5 && g.stages[2].buffers.spilled() && g.stages[2].buffers.len() == 5 && g.stages[2].textures.spilled() && g.stages[2].textures.len() == 5);
-    let sc = dev.push_error_scope(ErrorFilter::Validation); let bad = mk(9); assert!(rune_core::task::block_on(sc.pop()).is_some() && bad.raw.as_ref().is_some_and(|r| r.invalid && r.bound_buffers.is_empty() && !r.bound_buffers.spilled()));
-    let (mut e1, s1) = (dev.create_command_encoder(&CommandEncoderDescriptor::default()), dev.push_error_scope(ErrorFilter::Validation)); e1.begin_compute_pass(&exports::ComputePassDescriptor::default()).set_bind_group(0, &bg, &[]); assert!(q.submit([e1.finish()]).index == 0 && rune_core::task::block_on(s1.pop()).is_some());
-    let (mut e2, s2) = (dev.create_command_encoder(&CommandEncoderDescriptor::default()), dev.push_error_scope(ErrorFilter::Validation)); e2.begin_render_pass(&exports::RenderPassDescriptor { color_attachments: &[Some(exports::RenderPassColorAttachment { view: &rv, depth_slice: None, resolve_target: None, ops: Operations { load: LoadOp::Clear(Color::TRANSPARENT), store: StoreOp::Store } })], ..Default::default() }).set_bind_group(0, &bg, &[]); assert!(q.submit([e2.finish()]).index == 0 && rune_core::task::block_on(s2.pop()).is_some());
-}

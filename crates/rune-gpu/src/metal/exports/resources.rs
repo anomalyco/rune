@@ -80,7 +80,7 @@ impl MetalMapState {
     }
 
     #[inline]
-    fn is_mapped_or_pending(&self) -> bool {
+    pub(crate) fn is_mapped_or_pending(&self) -> bool {
         self.mapped_or_pending.load(Ordering::Acquire)
     }
 

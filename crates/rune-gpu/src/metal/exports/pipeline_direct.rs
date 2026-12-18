@@ -67,7 +67,7 @@ pub(super) fn create_bind_group_direct(
             _ => None,
         };
         if let BindingResource::Buffer(b) = &given.resource {
-            group.bound_buffers.push(b.buffer.clone());
+            group.bound_buffers.push(Arc::clone(&b.buffer.map_tracker));
         }
         if let (
             crate::types::BindingType::Buffer { ty: crate::types::BufferBindingType::Storage { .. }, .. },

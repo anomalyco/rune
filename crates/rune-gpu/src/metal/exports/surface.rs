@@ -83,7 +83,7 @@ impl Queue {
             return SubmissionIndex::new(0);
         };
         let Some(second) = iter.next() else {
-            if first.used_buffers.iter().any(Buffer::is_mapped_or_pending) {
+            if first.used_buffers.iter().any(|m| m.is_mapped_or_pending()) {
                 // Drop `work_done` (rejected batch never executed) and fail deferred maps BEFORE
                 // `report()`, because an uncaptured validation error panics.
                 first.work_done.clear();
@@ -116,7 +116,7 @@ impl Queue {
         batch.extend(iter);
         if batch
             .iter()
-            .any(|cb| cb.used_buffers.iter().any(Buffer::is_mapped_or_pending))
+            .any(|cb| cb.used_buffers.iter().any(|m| m.is_mapped_or_pending()))
         {
             // Drop `work_done` (rejected batch never executed) and fail all deferred maps BEFORE
             // `report()`, because an uncaptured validation error panics.
