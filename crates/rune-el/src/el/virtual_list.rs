@@ -154,6 +154,8 @@ pub enum VirtualFill {
     /// Opt-in `(overscan, edge)` in viewports (`El::virtual_overscan`), already clamped;
     /// `None` keeps `OVERSCAN` and `INDEXED_EDGE` (or `EAGER_EDGE` for `virtualize`).
     #[doc(hidden)] pub overscan_override: Option<(f32, f32)>,
+    /// Opt-in item count cap (`El::virtual_keep_mounted_up_to`); `0` disables keep-mounted.
+    #[doc(hidden)] pub keep_mounted_up_to: u32,
     /// Offscreen overscan fill policy (`El::virtual_fill`); defaults to [`VirtualFill::Budgeted`].
     #[doc(hidden)] pub fill_mode: VirtualFill,
     /// App-supplied accessibility set position callback (`El::virtual_row_set_pos`), invoked
@@ -428,6 +430,33 @@ impl VirtualList {
         changed
     }
 
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn set_keep_mounted_up_to(&mut self, cap: u32) -> bool {
+        if self.keep_mounted_up_to == cap {
+            return false;
+        }
+        self.keep_mounted_up_to = cap;
+        self.layout_gen = self.layout_gen.wrapping_add(1);
+        true
+    }
+
+    /// Whether `keep_mounted_up_to` is active for this list (`cap > 0 && logical_items <= cap`).
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn keeps_all_mounted(&self) -> bool {
+        let cap = self.keep_mounted_up_to;
+        cap != 0 && self.logical_item_count() <= cap as usize
+    }
+
+    /// Whether `keep_mounted_up_to` applies to `total_items` (`cap > 0 && total_items <= cap`).
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn keeps_all_mounted_for(&self, total_items: usize) -> bool {
+        let cap = self.keep_mounted_up_to;
+        cap != 0 && total_items <= cap as usize
+    }
+
     #[doc(hidden)] pub fn set_fill_mode(&mut self, mode: VirtualFill) -> bool {
         let changed = self.fill_mode != mode;
         self.fill_mode = mode;
@@ -652,6 +681,8 @@ mod extent_index_tests;
 
 #[cfg(test)]
 mod heights_tests;
+#[cfg(test)]
+mod keep_mounted_tests;
 
 
 

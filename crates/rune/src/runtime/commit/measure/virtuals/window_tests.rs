@@ -851,3 +851,63 @@ fn target_settled_row_range_matches_eager_undershoot_and_restores_state() {
     assert_eq!(probed, v.mounted_row_range());
     assert_ne!(v.layout_gen(), before.3);
 }
+
+#[test]
+fn frame0_prefix_bootstrap_above_keep_mounted_cap_mounts_only_visible_rows() {
+    const COUNT: usize = 300;
+    const CAP: usize = 200;
+    const VIEW_H: f32 = 800.0;
+    const ROW_H: f32 = 80.0;
+
+    assert_eq!(
+        frame0_prefix_cap(COUNT, VIEW_H, 0.0, ROW_H, 0.0, 0),
+        Some(12)
+    );
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let list = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                COUNT,
+                ROW_H,
+                |_: &(), i| Cow::Owned(format!("r-{i}")),
+                |_: &(), _| el().w_full().h(ROW_H).fill(Color::WHITE),
+            )
+            .virtual_overscan(0.0, 0.0)
+            .virtual_keep_mounted_up_to(CAP);
+        col()
+            .key("vp")
+            .size(320.0, VIEW_H)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(list)
+    }
+
+    let mut rt = Runtime::new((), view, (320.0, VIEW_H), Env::new(true, 1.0));
+    let anim_f0 = rt.frame(0.0);
+    assert!(anim_f0, "Frame 0 prefix bootstrap must wake virtual_fill");
+    let v0 = &rt.core().commit.virtuals["vp/rows"];
+    assert!(v0.has_unhydrated_prefix());
+    assert_eq!(v0.keys.len(), 12);
+    assert_eq!(v0.logical_item_count(), COUNT);
+    assert_eq!(v0.keep_mounted_up_to, CAP as u32);
+    assert!(!v0.keeps_all_mounted());
+    assert_eq!(
+        v0.range,
+        0..10,
+        "Frame 0 must mount only the 10 visible rows, not all 12 hydrated prefix rows"
+    );
+
+    let mut fill_frames = 0;
+    while rt.frame(1.0 / 120.0) {
+        fill_frames += 1;
+        assert!(fill_frames <= 12, "virtual_fill must settle promptly");
+    }
+    let v = &rt.core().commit.virtuals["vp/rows"];
+    assert!(!v.has_unhydrated_prefix());
+    assert_eq!(v.keys.len(), COUNT);
+    assert_eq!(v.range, 0..10);
+}

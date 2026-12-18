@@ -1,3 +1,4 @@
+mod virtual_keep_mounted;
 mod virtual_rows_overscan;
 mod virtual_rows_reveal;
 mod focus_no_rescue;
