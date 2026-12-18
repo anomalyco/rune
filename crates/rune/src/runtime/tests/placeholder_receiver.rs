@@ -6,6 +6,8 @@ use crate::runtime::motion::flights::VisibleRect;
 use crate::runtime::paint::cache_layer::RasterPhase;
 use crate::{Color, Cx, El, Env, Ime, ScrollSpec, TextEdit, TextStyle, col, el, text, text_input};
 
+mod caret;
+
 /// A draft editor whose card is matched to the docked card it becomes, plus an unrelated card
 /// with an empty editor of its own (the same leaf key) to catch a guard that leaks across the window.
 struct App {

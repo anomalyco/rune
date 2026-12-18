@@ -224,6 +224,14 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
                 }
             }
         };
+        // A launched message can pass through its empty editor. Fade the
+        // caret back with the hint, without delaying typing, IME or a drop.
+        let n = &self.tree.nodes[i];
+        let c = if n.input.as_ref().is_some_and(|inp| inp.edit.text.is_empty() && !inp.edit.is_composing()) {
+            c.alpha(c.a * self.motion.launches().placeholder_alpha(n.id, self.t, self.reduced_motion))
+        } else {
+            c
+        };
         let blink_alpha = self.caret_blink_alpha(target, allow_blink, style.and_then(|st| st.pulse));
         Some((c, blink_alpha, style))
     }

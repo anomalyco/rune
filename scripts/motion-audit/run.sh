@@ -21,6 +21,7 @@ scenario() {
 
 scenario live-tail
 scenario rising-launch
+scenario launch-caret
 scenario matched-crop
 scenario matched-offset
 scenario matched-rotation
