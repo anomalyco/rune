@@ -446,3 +446,34 @@ fn segmented_aria_disabled_and_no_focus_follows_across_modes() {
     click_key(&mut rt, "sg-item-1");
     assert!(rt.state.toggle.is_empty());
 }
+
+#[test]
+fn segmented_tabs_forwards_axis_and_press_on_return() {
+    struct App {
+        selected: Option<usize>,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        Segmented::new("st-ax")
+            .as_tabs()
+            .axis(RovingAxis::Both)
+            .activation(TabActivation::Manual)
+            .press_on_return(false)
+            .selected_opt(s.selected)
+            .item(SegmentedItem::new("a", "A"))
+            .item(SegmentedItem::new("b", "B"))
+            .render_item(|st| row().size(48.0, 20.0).child(text(st.label).a11y_hidden()))
+            .on_select(|a: &mut App, i, _| a.selected = Some(i))
+            .build()
+    }
+
+    let mut rt = Runtime::new(App { selected: Some(0) }, view, (200.0, 60.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    rt.update(|_, tx| tx.focus("st-ax-item-0", true));
+    settle(&mut rt);
+    press_key(&mut rt, Key::Down);
+    assert_eq!(focused_key(&rt).as_deref(), Some("st-ax-item-1"));
+    press_key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.selected, Some(0), "Enter ignored when press_on_return(false)");
+    press_text(&mut rt, " ");
+    assert_eq!(rt.state.selected, Some(1), "Space still selects");
+}

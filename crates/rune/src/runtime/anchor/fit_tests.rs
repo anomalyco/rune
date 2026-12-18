@@ -23,6 +23,9 @@ fn test_anchor(side: Side, gap: f32) -> Anchor {
         unscaled: false,
         round: false,
         backdrop: false,
+        flip: true,
+        flip_align: true,
+        shift: true,
     }
 }
 

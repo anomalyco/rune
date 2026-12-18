@@ -119,13 +119,14 @@ pub(crate) fn step_tab_roving(
     ev: &KeyEvent,
     tx: &mut Tx,
 ) -> bool {
-    step_tab_roving_aria(meta, &[], focused_idx, cfg, on_select, s, ev, tx)
+    step_tab_roving_aria(meta, &[], &[], focused_idx, cfg, on_select, s, ev, tx)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn step_tab_roving_aria(
     meta: &[NavMeta],
     aria_disabled: &[bool],
+    return_activates: &[bool],
     focused_idx: Option<usize>,
     cfg: TabRovingConfig,
     on_select: Option<&ItemHandler>,
@@ -134,6 +135,7 @@ fn step_tab_roving_aria(
     tx: &mut Tx,
 ) -> bool {
     let is_aria_disabled = |idx: usize| aria_disabled.get(idx).copied().unwrap_or(false);
+    let allows_return = |idx: usize| return_activates.get(idx).copied().unwrap_or(true);
     match run_roving_key(meta, focused_idx, cfg.axis, cfg.wrap, true, false, ev, tx) {
         RovingOutcome::Moved(idx) => {
             tx.focus(meta[idx].key.clone(), true);
@@ -146,7 +148,9 @@ fn step_tab_roving_aria(
             true
         }
         RovingOutcome::Activate(idx) => {
-            if is_aria_disabled(idx) {
+            if ev.key == Key::Enter && !allows_return(idx) {
+                false
+            } else if is_aria_disabled(idx) {
                 tx.live_only();
                 true
             } else if let Some(cb) = on_select {
@@ -201,6 +205,7 @@ pub struct TabItem {
     label: String,
     disabled: bool,
     aria_disabled: bool,
+    return_activates: bool,
     controls: Option<String>,
     trigger: Option<El>,
     panel: Option<El>,
@@ -219,6 +224,7 @@ impl TabItem {
             label,
             disabled: false,
             aria_disabled: false,
+            return_activates: true,
             controls: None,
             trigger: None,
             panel: None,
@@ -226,6 +232,12 @@ impl TabItem {
     }
 
     builder_setters!((set(bool): disabled, aria_disabled) (some_into(String): controls) (some(El): trigger, panel));
+
+    /// Whether pressing `Enter` activates this tab (default `true`).
+    pub fn press_on_return(mut self, enabled: bool) -> Self {
+        self.return_activates = enabled;
+        self
+    }
 }
 
 /// Composable headless tabs builder (`role="tablist"`, `role="tab"`, `role="tabpanel"`) with zero
@@ -234,6 +246,7 @@ pub struct Tabs {
     key: String,
     label: Option<String>,
     orientation: Orientation,
+    axis: Option<RovingAxis>,
     activation: TabActivation,
     selected: TabSelection,
     wrap: bool,
@@ -255,6 +268,7 @@ impl Tabs {
             key,
             label: None,
             orientation: Orientation::Horizontal,
+            axis: None,
             activation: TabActivation::Automatic,
             selected: TabSelection::Index(0),
             wrap: true,
@@ -272,6 +286,12 @@ impl Tabs {
         (boxed: render_tab: impl Fn(TabState<'_>) -> El + 'static)
         (push: tab, tabs => tabs: TabItem)
     );
+
+    /// Overrides the arrow-key roving focus axis (defaults to matching [`Self::orientation`]).
+    pub fn axis(mut self, axis: RovingAxis) -> Self {
+        self.axis = Some(axis);
+        self
+    }
 
     /// Zero-based index of the currently selected tab.
     pub fn selected(mut self, index: usize) -> Self {
@@ -315,6 +335,7 @@ impl Tabs {
             prepare_tablist(self.tablist, &self.key, self.orientation, self.activation, self.label);
         let mut meta = Vec::with_capacity(if self.on_select.is_some() { count } else { 0 });
         let mut aria_dis = Vec::with_capacity(if self.on_select.is_some() { count } else { 0 });
+        let mut return_acts = Vec::with_capacity(if self.on_select.is_some() { count } else { 0 });
         let mut active_panel = None;
 
         for (i, mut tab) in self.tabs.into_iter().enumerate() {
@@ -343,6 +364,7 @@ impl Tabs {
                     pinned: false,
                 });
                 aria_dis.push(is_aria_disabled);
+                return_acts.push(tab.return_activates);
             }
 
             let panel_key = emit_panels.then(|| format!("{}-panel-{i}", self.key));
@@ -350,14 +372,19 @@ impl Tabs {
             trigger = if tab.disabled {
                 trigger.disabled(true)
             } else if is_aria_disabled {
-                swallow_aria_disabled_activate(trigger.aria_disabled(true), true)
+                let t = swallow_aria_disabled_activate(trigger.aria_disabled(true), tab.return_activates);
+                if tab.return_activates { t } else { t.no_press_on_return() }
             } else {
                 trigger.disabled(false)
             };
             let controls_key = tab.controls.map_or_else(|| panel_key.clone(), nonblank);
             apply_opt!(trigger; (!tab.label.is_empty()).then(|| tab.label.clone()) => label, controls_key => controls);
             if interactive {
-                trigger = trigger.press_on_return();
+                trigger = if tab.return_activates {
+                    trigger.press_on_return()
+                } else {
+                    trigger.no_press_on_return()
+                };
                 if let Some(on_select) = &self.on_select {
                     let cb = on_select.clone();
                     let id = tab.id;
@@ -383,15 +410,16 @@ impl Tabs {
         if let Some(on_select) = self.on_select {
             let meta: Rc<[NavMeta]> = meta.into();
             let aria_dis: Rc<[bool]> = aria_dis.into();
+            let return_acts: Rc<[bool]> = return_acts.into();
             let cfg = TabRovingConfig {
-                axis: orientation_to_axis(self.orientation),
+                axis: self.axis.unwrap_or_else(|| orientation_to_axis(self.orientation)),
                 wrap: self.wrap,
                 activation: self.activation,
                 consume_cross_axis: true,
             };
             list = list.on_key_handler(KeyHandler::from_erased(move |s, ev, tx| {
                 let focused = focused_nav_index(&meta, tx).or(selected);
-                step_tab_roving_aria(&meta, &aria_dis, focused, cfg, Some(&on_select), s, ev, tx)
+                step_tab_roving_aria(&meta, &aria_dis, &return_acts, focused, cfg, Some(&on_select), s, ev, tx)
             }));
         }
 

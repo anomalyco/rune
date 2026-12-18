@@ -188,6 +188,7 @@ impl Segmented {
     }
 
     fn build_tabs(self) -> El {
+        let axis = self.effective_axis();
         let orientation = self.group.orientation.unwrap_or(Orientation::Horizontal);
         let selected = self.group.resolve_selection();
 
@@ -237,6 +238,7 @@ impl Segmented {
                 let mut tab = TabItem::new(item.id, label)
                     .disabled(is_disabled)
                     .aria_disabled(is_aria_disabled)
+                    .press_on_return(self.group.return_activates && item.return_activates)
                     .trigger(visual);
                 if let Some(ctrl) = item.controls {
                     tab = tab.controls(ctrl);
@@ -252,6 +254,7 @@ impl Segmented {
         };
         let mut tabs = Tabs::new(self.group.key)
             .orientation(orientation)
+            .axis(axis)
             .activation(activation)
             .selected_opt(selected)
             .wrap(self.group.wrap)

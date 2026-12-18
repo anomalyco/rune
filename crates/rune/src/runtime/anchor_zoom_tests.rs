@@ -277,6 +277,7 @@ fn non_finite_anchor_gaps_sanitize_to_zero_across_layout_fit_and_paint() {
     let a = Anchor {
         key: String::new(), rect: None, side: Side::Bottom, align: Align::Start, gap: 4.0,
         margin: Anchor::DEFAULT_MARGIN, fit: true, unscaled: false, round: false, backdrop: false,
+        flip: true, flip_align: true, shift: true,
     };
     assert_eq!(fit::fit_bound(&a, [f32::NAN, 0.0, 10.0, 10.0], 50.0, win), None);
     assert_eq!(fit::fit_bound(&a, [0.0, 0.0, 10.0, 10.0], f32::NAN, win), None);

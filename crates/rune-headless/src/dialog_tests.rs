@@ -763,3 +763,38 @@ fn non_modal_dialog_chains_caller_on_escape_on_content() {
     assert!(!rt.state.open);
     assert_eq!(rt.state.log, ["caller-escape", "builder-close"]);
 }
+
+#[test]
+fn dialog_and_alert_dialog_omit_blank_description() {
+    fn view_dlg(_: &(), _: &mut Cx<()>) -> El {
+        let mut layer = Vec::new();
+        Dialog::new("d-blank")
+            .open(true)
+            .label("Info")
+            .description("   ")
+            .described_by("d-hint")
+            .content(col().size(200.0, 80.0).child(text("Fallback").key("d-hint")))
+            .build(&mut layer);
+        crate::root(col(), layer)
+    }
+    fn view_alert(_: &(), _: &mut Cx<()>) -> El {
+        let mut layer = Vec::new();
+        AlertDialog::new("a-blank")
+            .open(true)
+            .label("Warn")
+            .description("")
+            .content(col().size(200.0, 80.0))
+            .build(&mut layer);
+        crate::root(col(), layer)
+    }
+
+    let mut rt_d = Runtime::new((), view_dlg, (300.0, 200.0), Env::new(true, 1.0));
+    settle(&mut rt_d);
+    let d_node = find_a11y(&rt_d.accessibility_json(), "d-blank-dialog").unwrap().clone();
+    assert_eq!(d_node["description"], "Fallback");
+
+    let mut rt_a = Runtime::new((), view_alert, (300.0, 200.0), Env::new(true, 1.0));
+    settle(&mut rt_a);
+    let a_node = find_a11y(&rt_a.accessibility_json(), "a-blank-dialog").unwrap().clone();
+    assert!(a_node["description"].is_null());
+}

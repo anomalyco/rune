@@ -416,6 +416,9 @@ fn anchored_margin_sanitizes_negative_non_finite_and_extreme_values() {
         unscaled: false,
         round: false,
         backdrop: false,
+        flip: true,
+        flip_align: true,
+        shift: true,
     };
     let (x, y, _, _) = anchor::anchor_position(&raw, [0.0, 0.0, 40.0, 0.0], (100.0, 40.0), [0.0, 0.0, 300.0, 200.0]);
     assert_eq!((x, y), (8.0, 8.0));

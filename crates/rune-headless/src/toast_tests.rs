@@ -481,3 +481,27 @@ fn toast_event_derives_and_non_finite_shown_pauses_until_finite_clock() {
         );
     }
 }
+
+#[test]
+fn toast_omits_blank_description_and_preserves_described_by() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let t_ws = Toast::new("t-ws")
+            .label("Saved")
+            .description("   ")
+            .described_by("t-hint")
+            .content(col().size(200.0, 40.0).child(text("Details").key("t-hint")))
+            .build();
+        let t_empty = Toast::new("t-empty")
+            .label("Done")
+            .description("")
+            .content(col().size(200.0, 40.0))
+            .build();
+        col().child(t_ws).child(t_empty)
+    }
+
+    let mut rt = Runtime::new((), view, (300.0, 160.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    let tree = rt.accessibility_json();
+    assert_eq!(find_a11y(&tree, "t-ws").unwrap()["description"], "Details");
+    assert!(find_a11y(&tree, "t-empty").unwrap()["description"].is_null());
+}

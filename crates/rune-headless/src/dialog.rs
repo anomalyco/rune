@@ -211,9 +211,10 @@ impl Dialog {
         self
     }
 
-    /// Accessible description (`aria-description`) on the dialog surface.
+    /// Accessible description (`aria-description`) on the dialog surface (blank values leave it
+    /// unset so [`Self::described_by`] can take effect).
     pub fn description(mut self, description: impl Into<String>) -> Self {
-        self.description = Some(description.into());
+        self.description = nonblank(description);
         self
     }
 

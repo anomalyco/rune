@@ -318,3 +318,76 @@ fn tabs_aria_disabled_lands_without_selecting_and_manual_no_focus_follows() {
     assert_eq!(rt.state.manual_picks, vec![1]);
     assert_eq!(rt.state.default_hits, 0, "Enter on aria_disabled tab without group on_select must not fire default_button");
 }
+
+#[test]
+fn tabs_press_on_return_false_blocks_enter_and_keeps_space_in_manual_mode() {
+    #[derive(Default)]
+    struct App {
+        selected: Option<usize>,
+        manual_hits: Vec<usize>,
+        default_hits: usize,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let with_cb = Tabs::new("rcb")
+            .activation(TabActivation::Manual)
+            .selected_opt(s.selected)
+            .tab(TabItem::new("a", "A").press_on_return(false))
+            .tab(TabItem::new("b", "B").press_on_return(false))
+            .tab(TabItem::new("c", "C").press_on_return(true))
+            .render_tab(|st| row().size(48.0, 24.0).child(text(st.label).a11y_hidden()))
+            .on_select(|a: &mut App, i, _| a.selected = Some(i))
+            .build_tablist();
+        let per_item = Tabs::new("rpi")
+            .activation(TabActivation::Manual)
+            .selected(0)
+            .tab(
+                TabItem::new("m0", "M0")
+                    .press_on_return(false)
+                    .trigger(row().size(48.0, 24.0).on_press(|a: &mut App| a.manual_hits.push(0))),
+            )
+            .tab(
+                TabItem::new("m1", "M1")
+                    .press_on_return(false)
+                    .trigger(row().size(48.0, 24.0).on_press(|a: &mut App| a.manual_hits.push(1))),
+            )
+            .build_tablist();
+        col()
+            .child(
+                el().key("ok")
+                    .role("button")
+                    .size(40.0, 20.0)
+                    .default_button()
+                    .on_press(|a: &mut App| a.default_hits += 1),
+            )
+            .child(with_cb)
+            .child(per_item)
+    }
+
+    let mut rt = Runtime::new(App { selected: Some(0), ..Default::default() }, view, (240.0, 120.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    // Group on_select: Enter on press_on_return(false) tab falls through to default_button; Space activates.
+    rt.update(|_, tx| tx.focus("rcb-tab-1", true));
+    settle(&mut rt);
+    press_key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.selected, Some(0));
+    assert_eq!(rt.state.default_hits, 1);
+    press_key(&mut rt, Key::Text(" ".into()));
+    assert_eq!(rt.state.selected, Some(1));
+
+    // Per-item press_on_return(true) sibling still activates on Enter without hitting default_button.
+    rt.update(|_, tx| tx.focus("rcb-tab-2", true));
+    settle(&mut rt);
+    press_key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.selected, Some(2));
+    assert_eq!(rt.state.default_hits, 1);
+
+    // Per-item on_press (no group on_select): Enter does not activate tab; Space still does.
+    rt.update(|_, tx| tx.focus("rpi-tab-1", true));
+    settle(&mut rt);
+    press_key(&mut rt, Key::Enter);
+    assert!(rt.state.manual_hits.is_empty());
+    assert_eq!(rt.state.default_hits, 2);
+    press_key(&mut rt, Key::Text(" ".into()));
+    assert_eq!(rt.state.manual_hits, vec![1]);
+}

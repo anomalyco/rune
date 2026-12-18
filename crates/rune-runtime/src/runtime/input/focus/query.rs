@@ -418,12 +418,16 @@ impl RuntimeCore {
     /// link, a `focus_highlight` row, an element opted in with [`El::press_on_return`], a manual-
     /// activation `tab` item (opted out via [`El::no_focus_follows`]), or an item of a menu,
     /// list, tree or grid group. Under [`Cx::press_on_return`] or [`Cx::web_focus`], any focused
-    /// focusable control with `on_press` activates on Return too.
+    /// focusable control with `on_press` activates on Return too, unless opted out via
+    /// [`El::no_press_on_return`].
     #[doc(hidden)] pub fn takes_return(&self, i: usize) -> bool {
         let n = &self.tree.nodes[i];
+        if n.focus.press_on_return == Some(false) {
+            return false;
+        }
         self.edit.link_focused(n)
             || n.focus.highlight.is_some()
-            || ((n.focus.press_on_return
+            || ((n.focus.press_on_return == Some(true)
                 || self.commit.defaults.press_on_return
                 || self.commit.defaults.web_focus)
                 && n.handlers.on_press.is_some()

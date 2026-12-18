@@ -94,8 +94,9 @@ use crate::states::downcast;
     pub ring_except: Vec<Rc<str>>,
     /// `default_button`: Return presses it.
     pub default: bool,
-    /// [`crate::El::press_on_return`]: Return presses this element while it has focus.
-    pub press_on_return: bool,
+    /// [`crate::El::press_on_return`] / [`crate::El::no_press_on_return`]: `Some(true)` opts into
+    /// Return activation; `Some(false)` opts out even when role/context defaults accept Return.
+    pub press_on_return: Option<bool>,
     /// [`crate::El::press_on_space_release`] / [`crate::El::space_activates_on_release`]:
     /// `Some(true)` activates on Space key-up; `Some(false)` forces Space-down; `None` inherits.
     pub press_on_space_release: Option<bool>,
@@ -170,7 +171,7 @@ impl crate::cold::Empty for FocusSpec {
         ring_always: false,
         ring_except: Vec::new(),
         default: false,
-        press_on_return: false,
+        press_on_return: None,
         press_on_space_release: None,
         highlight: None,
         fill: None,
@@ -605,7 +606,11 @@ impl El {
         ///     .press_on_return()
         ///     .on_press(|s: &mut App| s.count += 1);
         /// ```
-        [focus(press_on_return)] press_on_return() => true;
+        [focus(press_on_return)] press_on_return() => Some(true);
+        /// Opt out of Return-key activation even when a role or context default would accept it
+        /// (such as a manual-activation `tab`, [`Cx::press_on_return`](crate::Cx::press_on_return),
+        /// or [`Cx::web_focus`](crate::Cx::web_focus)). `Space` activation is unaffected.
+        [focus(press_on_return)] no_press_on_return() => Some(false);
         /// Hold press state on unmodified Space key-down and activate on Space key-up instead of
         /// Rune's default Space-down activation.
         ///
