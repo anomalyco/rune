@@ -14,6 +14,7 @@ mod fallback;
 mod fixed_wrap;
 mod fixed_wrap_bounds;
 mod latin1;
+mod row_bound;
 mod split;
 pub(super) use split::split_waiting_run_in_layout;
 mod wrap_cache;
@@ -23,8 +24,15 @@ pub use ascii::AsciiLine;
 pub(crate) use ascii::{AsciiFastBreak, scan_printable_or_tab, scan_printable_or_tab_mask};
 use ascii::{AsciiKern, AsciiShapePlan};
 pub(super) use ascii::{AsciiPairCache, advance_paragraph_y, advance_waiting_y, printable, printable_or_tab, tab_advance};
+pub(super) use row_bound::{AsciiRowBound, ROW_BOUND_MIN_SCAN_BYTES};
 #[cfg(test)]
 pub(super) use ascii::{PAIR_TABLE_MIN_BYTES, take_pair_table_builds, take_unit_pair_table_builds};
+#[cfg(test)]
+pub(super) use row_bound::{
+    ROW_BOUND_MARGIN, ROW_BOUND_MAX_BYTES, ROW_BOUND_MAX_MISSES, ROW_BOUND_MAX_SCALE,
+    ROW_BOUND_MIN_SCALE, UNSUPPORTED_BOUND, take_row_bound_builds, take_row_bound_hits,
+    take_row_bound_misses, with_row_bound_disabled,
+};
 #[cfg(test)]
 pub(super) use content::take_compaction_stats;
 pub(super) use content::{LazyContent, MAX_SPLICE_INSERT};

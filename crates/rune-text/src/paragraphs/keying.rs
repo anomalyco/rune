@@ -10,6 +10,8 @@ use super::*;
 mod group_first_tests;
 pub(crate) mod hints;
 #[cfg(test)]
+mod row_bound_tests;
+#[cfg(test)]
 mod same_rev_diff_tests;
 mod settled;
 pub(super) use hints::*;
@@ -176,6 +178,11 @@ pub(super) fn key_paragraphs_with_bounded(spec: &TextInput<'_>, layout_spans: &[
                 && r.ascii.shape_plan.as_ref().is_some_and(|sp| sp.has_kern && sp.letter_spacing == 0.0 && sp.word_spacing == 0.0)
                 && r.fixed_wrap.is_some_and(|fw| fw.proportional && !fw.wrap_anywhere && r.max_width.is_some_and(|w| w.to_bits() == fw.max_width.to_bits()))
         });
+    let mut row_bound = (z.saturating_sub(a) >= lazy::ROW_BOUND_MIN_SCAN_BYTES
+        && allow_bounded && !require_exact_width && !is_narrow && wrap_lookup.is_none()
+        && !spec.redacted && !spec.by_line && layout_spans.is_empty() && spec.spans.is_empty() && spec.span_styles.is_empty())
+        .then(|| runs.as_ref().filter(|r| r.edit).and_then(|r| lazy::AsciiRowBound::from_ascii(r.ascii, r.max_width)))
+        .flatten();
     let (mut group_buf, mut mono_sums) = (Vec::new(), lazy::MonoCellSums::default());
     let mut run_all_cached = false;
     let close = |run: &mut Option<(usize, usize, f32, [f32; 2], u32, u32, Flow, bool)>, all_cached: bool, found: &mut Vec<Found>, wrap_stage: &mut Option<&mut lazy::WrapStage>| {
@@ -278,6 +285,13 @@ pub(super) fn key_paragraphs_with_bounded(spec: &TextInput<'_>, layout_spans: &[
                 } else {
                     grouped_row_fits(r.ascii, words.len(), floor, r.max_width, m.lines, m.widths, line_h)
                 })
+            } else if row_bound.is_some()
+                && printable != Some(false)
+                && let Some(g) = run.filter(|g| !g.7 && g.6 == Flow::Ltr && flow == Flow::Ltr)
+                && !(words.len() >= lazy::GROUP_MIN_BYTES && r.fixed_wrap.is_some_and(|fw| !fw.wrap_anywhere) && group_plan.is_some() && wrap_stage.as_deref().is_some_and(lazy::WrapStage::can_stage_groups))
+                && lazy::AsciiRowBound::try_skip_slot(&mut row_bound, words.as_bytes(), g.3, r.max_width)
+            {
+                Some((r.ascii.height, [g.3[0], g.3[0]], 1u32, false))
             } else if printable != Some(false) && let Some((h, w)) = if require_exact_width { r.ascii.one_line_with_pairs_exact(words, r.max_width, floor, printable == Some(true), active_pairs) } else { r.ascii.one_line_with_pairs(words, r.max_width, floor, printable == Some(true), active_pairs) } {
                 if !groups_failed && flow == Flow::Ltr && words.len() >= lazy::GROUP_MIN_BYTES
                     && let Some(fw) = r.fixed_wrap
