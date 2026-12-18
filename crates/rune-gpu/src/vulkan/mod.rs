@@ -27,6 +27,9 @@ mod command_query_tests;
 #[cfg(test)]
 mod pass_state_tests;
 pub mod pipeline;
+pub(crate) mod spv_entry;
+#[cfg(test)]
+mod spv_entry_tests;
 pub mod query;
 pub mod readback;
 pub mod surface;
