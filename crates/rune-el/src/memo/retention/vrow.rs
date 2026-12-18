@@ -53,9 +53,89 @@ impl VirtualRowColdBudget {
     }
 }
 
-/// Cap on queued dropped virtual-row tags per commit so bulk clears stay O(1) memory while
-/// letting the compact virtual-row cold cap evict any remaining entries.
-const MAX_DROPPED_VIRTUAL_TAGS: usize = 1024;
+/// Cap on queued distinct dropped virtual-row tags per commit before overflowing to
+/// [`DroppedVirtualRows::All`], keeping bulk clears O(1) memory without dropping eviction
+/// guarantees on raised cold virtual-row budgets.
+#[doc(hidden)] pub const MAX_DROPPED_VIRTUAL_TAGS: usize = 1024;
+
+/// Queued dropped `virtual_rows` tags for the active commit.
+///
+/// Tracks exact distinct tags up to [`MAX_DROPPED_VIRTUAL_TAGS`], then transitions to
+/// [`Self::All`] so bulk removals still evict every cold (non-live) virtual-row memo in
+/// `keep_since` while keeping rows that stayed live (`e.pass >= since`) and tab/view
+/// (`e.virtual_row == 0`) memos intact.
+#[doc(hidden)] pub enum DroppedVirtualRows {
+    Tags(rune_core::HashSet<u64>),
+    All,
+}
+
+impl Default for DroppedVirtualRows {
+    #[inline]
+    fn default() -> Self {
+        Self::Tags(rune_core::HashSet::default())
+    }
+}
+
+impl DroppedVirtualRows {
+    #[inline]
+    pub(super) fn insert(&mut self, tag: u64) {
+        if tag == 0 {
+            return;
+        }
+        if let Self::Tags(tags) = self {
+            if tags.contains(&tag) {
+                return;
+            }
+            if tags.len() < MAX_DROPPED_VIRTUAL_TAGS {
+                tags.insert(tag);
+            } else {
+                *self = Self::All;
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn mark_overflow(&mut self) {
+        *self = Self::All;
+    }
+
+    #[inline]
+    pub(super) fn contains(&self, tag: u64) -> bool {
+        match self {
+            Self::Tags(tags) => !tags.is_empty() && tags.contains(&tag),
+            Self::All => true,
+        }
+    }
+
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        match self {
+            Self::Tags(tags) => tags.clear(),
+            Self::All => *self = Self::default(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn clear_and_shrink(&mut self) {
+        match self {
+            Self::Tags(tags) => {
+                tags.clear();
+                if tags.capacity() > 64 {
+                    tags.shrink_to(64);
+                }
+            }
+            Self::All => *self = Self::default(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Tags(tags) => super::set_cap_bytes(tags),
+            Self::All => 0,
+        }
+    }
+}
 
 impl MemoCache {
     /// Returns the active `(max_bytes, max_entries)` cold retention cap for offscreen
@@ -113,9 +193,15 @@ impl MemoCache {
     /// keeping any entry that remained live on `e.pass >= since`).
     #[inline]
     #[doc(hidden)] pub fn note_dropped_virtual_row(&mut self, tag: u64) {
-        if tag != 0 && self.dropped_virtual_rows.len() < MAX_DROPPED_VIRTUAL_TAGS {
-            self.dropped_virtual_rows.insert(tag);
-        }
+        self.dropped_virtual_rows.insert(tag);
+    }
+
+    /// Marks queued dropped virtual-row notifications overflowed for the active commit so the next
+    /// `keep_since` evicts every cold (non-live) virtual-row entry while preserving live rows
+    /// (`e.pass >= since`) and tab/view (`e.virtual_row == 0`) entries.
+    #[inline]
+    #[doc(hidden)] pub fn note_dropped_virtual_rows_overflow(&mut self) {
+        self.dropped_virtual_rows.mark_overflow();
     }
 
     /// Evicts oldest cold `virtual_rows` (`e.virtual_row != 0`) entries down to
@@ -244,5 +330,20 @@ impl MemoCache {
     });
     if !routed {
         fallback.note_dropped_virtual_row(tag);
+    }
+}
+
+/// Marks queued dropped virtual-row notifications overflowed on the live active [`MemoCache`]
+/// inside the thread-local memo scope, falling back to `fallback` when no memo scope is active.
+#[doc(hidden)] pub fn note_dropped_virtual_rows_overflow_active(fallback: &mut MemoCache) {
+    let routed = super::super::SCOPES.with_borrow_mut(|scopes| {
+        let Some(s) = scopes.last_mut().filter(|s| !s.verifying) else {
+            return false;
+        };
+        s.cache.note_dropped_virtual_rows_overflow();
+        true
+    });
+    if !routed {
+        fallback.note_dropped_virtual_rows_overflow();
     }
 }

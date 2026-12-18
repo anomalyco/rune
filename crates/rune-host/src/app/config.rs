@@ -334,7 +334,9 @@ impl<S: 'static> crate::App<S> {
     /// Values clamp to the platform's general cold memo ceiling (`16 MiB` / `8,192` on desktop;
     /// `2 MiB` / `256` on `wasm32`, `ios`, and `android`). Cold virtual-row memos stay isolated
     /// from the tab/view SLRU pool and ghost ring, evict immediately when their row is removed
-    /// from its list, and still drain to zero on idle rest and [`Tx::request_cold_trim`]. Passing
+    /// from its list (removals exceeding 1,024 distinct rows in a single commit flush all cold
+    /// virtual rows while keeping live rows and tab/view memos intact), and still drain to zero on
+    /// idle rest and [`Tx::request_cold_trim`]. Passing
     /// `0` for either bound disables cold retention for virtual rows. Apps with nested memoized
     /// rows across multiple warm tabs (such as Markdown transcripts) can raise this above the
     /// compact default (for example, `(4 << 20, 2048)` on desktop) to avoid evicting unmounted

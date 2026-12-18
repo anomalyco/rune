@@ -30,6 +30,9 @@ impl VirtualList {
         self.set_keys_deduping_notifying(keys, commit, offset, skip_anchor_on_reorder, |_| {})
     }
 
+    /// Like [`Self::set_keys_deduping`], calling `on_dropped(Some(key))` for each removed key up
+    /// to [`crate::memo::retention::vrow::MAX_DROPPED_VIRTUAL_TAGS`], or `on_dropped(None)` once
+    /// and stopping early if more than that many keys are removed in one rekey.
     #[allow(clippy::type_complexity)]
     #[doc(hidden)] pub fn set_keys_deduping_notifying(
         &mut self,
@@ -37,7 +40,7 @@ impl VirtualList {
         commit: u64,
         offset: Option<f64>,
         skip_anchor_on_reorder: bool,
-        mut on_dropped: impl FnMut(&str),
+        mut on_dropped: impl FnMut(Option<&str>),
     ) -> (Option<(RowKey, f64)>, Vec<(usize, String)>) {
         let n = keys.len();
         let grid_cols = self.grid_cols;
@@ -113,11 +116,12 @@ impl VirtualList {
             let mut dropped = 0usize;
             for old_key in &self.keys {
                 if places.get(&keys, old_key.as_str()).is_none() {
-                    on_dropped(old_key.as_str());
-                    dropped += 1;
-                    if dropped >= 1024 {
+                    if dropped >= crate::memo::retention::vrow::MAX_DROPPED_VIRTUAL_TAGS {
+                        on_dropped(None);
                         break;
                     }
+                    on_dropped(Some(old_key.as_str()));
+                    dropped += 1;
                 }
             }
         }

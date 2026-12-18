@@ -94,7 +94,9 @@ use reads::Seen;
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub use reads::dedup_states;
 
-#[doc(hidden)] pub use retention::note_dropped_virtual_row_active;
+#[doc(hidden)] pub use retention::{
+    note_dropped_virtual_row_active, note_dropped_virtual_rows_overflow_active,
+};
 
 /// Shared `rune.runtime.memo.live` gauge leased by live memo entries and cache/reuse tables.
 #[inline]
@@ -155,7 +157,7 @@ pub use verify::{
     #[doc(hidden)] pub pure_counts: HashMap<(u64, u64, u64, u64), u32>,
     #[doc(hidden)] pub nested_scratch: Vec<(EntryKey, u64)>,
     #[doc(hidden)] pub dead_built_ids: rune_core::HashSet<u64>,
-    #[doc(hidden)] pub dropped_virtual_rows: rune_core::HashSet<u64>,
+    #[doc(hidden)] pub dropped_virtual_rows: retention::DroppedVirtualRows,
     #[doc(hidden)] pub cold_evict_scratch: Vec<ColdEvictItem>,
     #[doc(hidden)] pub ghost: retention::GhostRing,
     #[doc(hidden)] pub virtual_row_cold_budget: retention::VirtualRowColdBudget,
@@ -186,7 +188,7 @@ impl MemoCache {
         self.id_scratch = String::new();
         self.nested_scratch = Vec::new();
         self.dead_built_ids = rune_core::HashSet::default();
-        self.dropped_virtual_rows = rune_core::HashSet::default();
+        self.dropped_virtual_rows = retention::DroppedVirtualRows::default();
         self.cold_evict_scratch = Vec::new();
         self.ghost.clear();
         self.present_len = 0;

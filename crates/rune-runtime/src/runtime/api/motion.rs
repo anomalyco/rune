@@ -333,7 +333,9 @@ impl<S: 'static> Runtime<S> {
     /// [`App::virtual_row_cold_budget`](crate::App::virtual_row_cold_budget).
     ///
     /// Cold virtual-row memos remain isolated from the tab/view SLRU pool and ghost ring, evict
-    /// immediately when their row is removed from its list, and are still drained to zero on idle
+    /// immediately when their row is removed from its list (removals exceeding 1,024 distinct rows
+    /// in a single commit flush all cold virtual rows while keeping live rows and tab/view memos
+    /// intact), and are still drained to zero on idle
     /// rest and `Tx::request_cold_trim`. Passing `0` for either bound disables cold retention for
     /// virtual rows. Shrinking below currently retained cold virtual rows evicts oldest unpinned
     /// entries immediately and prunes matching reuse spans.

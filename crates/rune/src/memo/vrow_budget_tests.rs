@@ -263,3 +263,171 @@ fn virtual_row_cold_budget_flows_through_app_window_spec_shared_and_runtime() {
     );
     assert_eq!(shared_rt.core.virtual_row_cold_budget(), custom);
 }
+
+#[test]
+fn bulk_dropped_virtual_rows_overflow_evicts_all_cold_virtual_rows_only() {
+    use super::retention::vrow::MAX_DROPPED_VIRTUAL_TAGS;
+    use crate::el::virtual_list::{RowKey, VirtualList};
+
+    let commit_with = |mut cache: MemoCache,
+                       now_s: f64,
+                       view: &dyn Fn(),
+                       before_keep: &dyn Fn(&mut MemoCache)|
+     -> MemoCache {
+        let since = cache.next_pass();
+        let g = enter(
+            cache,
+            Env::new(true, 1.0),
+            crate::SystemAccent::DEFAULT,
+            false,
+            false,
+            false,
+            0,
+            true,
+            [0; 6],
+            (200.0, 200.0),
+            crate::runtime::ViewportMetrics::from_window_size((200.0, 200.0)),
+            false,
+            false,
+            None,
+            LayoutRects::default(),
+        );
+        view();
+        cache = g.finish().0;
+        before_keep(&mut cache);
+        cache.keep_since(since, now_s);
+        cache
+    };
+
+    const HIGH_TAG: u64 = 1u64 << 63;
+    const LIVE_TAG: u64 = HIGH_TAG + 100;
+
+    let mut cache = MemoCache::default();
+    cache.set_virtual_row_cold_budget(COLD_MAX_BYTES, COLD_MAX_ENTRIES);
+
+    cache = commit_at(cache, 1.0, || {
+        for t in 0..2u32 {
+            drop(memo(format!("tab-{t}"), 0u32, || text("tab")));
+        }
+        for i in 0..4u64 {
+            drop(in_virtual_row(HIGH_TAG + i, || {
+                memo(format!("r-{i}"), 0u32, || text("row"))
+            }));
+        }
+        drop(in_virtual_row(LIVE_TAG, || {
+            memo("live-row", 0u32, || text("live"))
+        }));
+        drop(memo("shell", 0u32, el));
+    });
+
+    // Exactly MAX_DROPPED_VIRTUAL_TAGS distinct unrelated tags (plus a duplicate of the last)
+    // stays exact and must not evict unrelated cold virtual rows.
+    cache = commit_with(
+        cache,
+        2.0,
+        &|| {
+            drop(in_virtual_row(LIVE_TAG, || {
+                memo("live-row", 0u32, || text("live"))
+            }));
+            drop(memo("shell", 0u32, el));
+        },
+        &|c| {
+            for i in 1..=(MAX_DROPPED_VIRTUAL_TAGS as u64) {
+                c.note_dropped_virtual_row(i);
+            }
+            c.note_dropped_virtual_row(MAX_DROPPED_VIRTUAL_TAGS as u64);
+        },
+    );
+    assert_eq!(cache.cold_virtual_row_len(), 4);
+    assert_eq!(cache.cold_view_len(), 2);
+    assert_eq!(cache.live_len(), 2);
+    assert_eq!(cache.ghost.len(), 0);
+    assert_cold_gauge_exact(&cache);
+
+    // One additional distinct tag overflows to DroppedVirtualRows::All and evicts every cold
+    // virtual row while preserving the live virtual row and both cold tab memos.
+    cache = commit_with(
+        cache,
+        3.0,
+        &|| {
+            drop(in_virtual_row(LIVE_TAG, || {
+                memo("live-row", 0u32, || text("live"))
+            }));
+            drop(memo("shell", 0u32, el));
+        },
+        &|c| {
+            for i in 1..=((MAX_DROPPED_VIRTUAL_TAGS + 1) as u64) {
+                c.note_dropped_virtual_row(i);
+            }
+        },
+    );
+    assert_eq!(cache.cold_virtual_row_len(), 0);
+    assert!(cache.entries.contains_key("live-row"));
+    assert_eq!(cache.cold_view_len(), 2);
+    assert_eq!(cache.ghost.len(), 0);
+    assert_cold_gauge_exact(&cache);
+
+    // Overflow resets after keep_since so a subsequent scrolled-out row stays warm.
+    cache = commit_at(cache, 4.0, || {
+        drop(in_virtual_row(HIGH_TAG + 200, || {
+            memo("fresh", 0u32, || text("row"))
+        }));
+        drop(in_virtual_row(LIVE_TAG, || {
+            memo("live-row", 0u32, || text("live"))
+        }));
+        drop(memo("shell", 0u32, el));
+    });
+    cache = commit_at(cache, 5.0, || {
+        drop(in_virtual_row(LIVE_TAG, || {
+            memo("live-row", 0u32, || text("live"))
+        }));
+        drop(memo("shell", 0u32, el));
+    });
+    assert_eq!(cache.cold_virtual_row_len(), 1);
+
+    // Explicit overflow notification (from rekey truncation) also flushes only cold virtual rows.
+    cache = commit_with(
+        cache,
+        6.0,
+        &|| {
+            drop(in_virtual_row(LIVE_TAG, || {
+                memo("live-row", 0u32, || text("live"))
+            }));
+            drop(memo("shell", 0u32, el));
+        },
+        &|c| c.note_dropped_virtual_rows_overflow(),
+    );
+    assert_eq!(cache.cold_virtual_row_len(), 0);
+    assert!(cache.entries.contains_key("live-row"));
+    assert_eq!(cache.cold_view_len(), 2);
+    assert_cold_gauge_exact(&cache);
+
+    // VirtualList::set_keys_deduping_notifying reports exact drops up to MAX_DROPPED_VIRTUAL_TAGS
+    // and signals None once (stopping early) when more than MAX_DROPPED_VIRTUAL_TAGS are removed.
+    let make_keys = |range: std::ops::Range<usize>| -> Vec<RowKey> {
+        range.map(|i| RowKey::from(format!("k-{i}"))).collect()
+    };
+    let total = MAX_DROPPED_VIRTUAL_TAGS + 5;
+    let mut list = VirtualList::default();
+    let _ = list.set_keys_deduping_notifying(make_keys(0..total), 1, None, false, |_| {});
+    let (mut exact, mut overflows) = (0usize, 0usize);
+    let _ = list.set_keys_deduping_notifying(
+        make_keys(MAX_DROPPED_VIRTUAL_TAGS..total),
+        2,
+        None,
+        false,
+        |k| match k {
+            Some(_) => exact += 1,
+            None => overflows += 1,
+        },
+    );
+    assert_eq!((exact, overflows), (MAX_DROPPED_VIRTUAL_TAGS, 0));
+
+    let _ = list.set_keys_deduping_notifying(make_keys(0..total), 3, None, false, |_| {});
+    let (mut exact, mut overflows) = (0usize, 0usize);
+    let _ = list.set_keys_deduping_notifying(Vec::new(), 4, None, false, |k| match k {
+        Some(_) => exact += 1,
+        None => overflows += 1,
+    });
+    assert_eq!((exact, overflows), (MAX_DROPPED_VIRTUAL_TAGS, 1));
+}
