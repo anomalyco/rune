@@ -179,6 +179,7 @@ fn next_u64(seed: &mut u64) -> u64 {
 
 #[test]
 fn typing_in_1000_row_thread_rebuilds_zero_messages_and_skips_patch_diff() {
+    let _labels = crate::labels::test_lock();
     struct State { draft: TextEdit }
     fn view(s: &State, _: &mut Cx<State>) -> El {
         let mut list = col().key("list").w_full();
@@ -253,6 +254,7 @@ fn typing_in_1000_row_thread_rebuilds_zero_messages_and_skips_patch_diff() {
 
 #[test]
 fn touch_and_wheel_scroll_settle_on_long_thread_rebuilds_only_scroller_and_sticky_headers() {
+    let _labels = crate::labels::test_lock();
     fn view_plain(_: &(), _: &mut Cx<()>) -> El {
         let mut list = col().key("list").w_full();
         for i in 0..1_000usize {
@@ -353,6 +355,7 @@ fn touch_and_wheel_scroll_settle_on_long_thread_rebuilds_only_scroller_and_stick
 
 #[test]
 fn streaming_tokens_in_1000_row_thread_rebuilds_only_active_message() {
+    let _labels = crate::labels::test_lock();
     struct State { rev: u64, active: String }
     fn view(s: &State, _: &mut Cx<State>) -> El {
         let mut list = col().key("list").w_full();
@@ -418,6 +421,7 @@ fn streaming_tokens_in_1000_row_thread_rebuilds_only_active_message() {
 
 #[test]
 fn inline_joins_flow_paragraphs_focus_handoff_and_cross_subtree_relations_match_full_oracle() {
+    let _labels = crate::labels::test_lock();
     struct State {
         split_inline: bool,
         mid: String,
@@ -523,6 +527,7 @@ fn inline_joins_flow_paragraphs_focus_handoff_and_cross_subtree_relations_match_
 
 #[test]
 fn differential_multi_commit_ui_fuzz_matches_fresh_full_walk_and_patch() {
+    let _labels = crate::labels::test_lock();
     #[derive(Clone)]
     struct Card {
         id: u64,
@@ -690,6 +695,7 @@ fn differential_multi_commit_ui_fuzz_matches_fresh_full_walk_and_patch() {
 
 #[test]
 fn tier3_custom_action_container_preserves_order_on_sibling_insert_and_remove() {
+    let _labels = crate::labels::test_lock();
     struct State {
         items: Vec<&'static str>,
     }
@@ -751,6 +757,7 @@ fn tier3_custom_action_container_preserves_order_on_sibling_insert_and_remove() 
 
 #[test]
 fn interleaved_web_a11y_snapshot_and_patch_on_same_mirror_stay_synced() {
+    let _labels = crate::labels::test_lock();
     struct State {
         label: &'static str,
         draft: TextEdit,
@@ -817,6 +824,7 @@ fn interleaved_web_a11y_snapshot_and_patch_on_same_mirror_stay_synced() {
 
 #[test]
 fn duplicate_keys_bypass_tier1_and_use_full_fallback() {
+    let _labels = crate::labels::test_lock();
     fn view(_: &(), _: &mut Cx<()>) -> El {
         col().size(200.0, 100.0).child(text("Only").key("dup").h(20.0))
     }

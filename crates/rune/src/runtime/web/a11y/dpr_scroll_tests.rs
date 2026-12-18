@@ -194,6 +194,7 @@ fn node_idx<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
 
 #[test]
 fn dpr_1_5_2_and_3_chat_flings_emit_only_scroller_sc_and_reuse_all_rows() {
+    let _labels = crate::labels::test_lock();
     struct State {
         zoom: f32,
     }
@@ -267,6 +268,7 @@ fn dpr_1_5_2_and_3_chat_flings_emit_only_scroller_sc_and_reuse_all_rows() {
 
 #[test]
 fn dpr_3_virtual_rows_and_sticky_header_scroll_preserve_cache_and_screen_bounds() {
+    let _labels = crate::labels::test_lock();
     // 1. Sticky header at @3x: unstuck scroll emits only the scroller (1); stuck scroll emits
     //    only the scroller + sticky header (2) and keeps the header pinned at viewport top.
     fn view_sticky(_: &(), _: &mut Cx<()>) -> El {
@@ -406,6 +408,7 @@ fn dpr_3_virtual_rows_and_sticky_header_scroll_preserve_cache_and_screen_bounds(
 
 #[test]
 fn dpr_3_anchored_overlay_live_offset_offset_spring_and_scale_stay_exact() {
+    let _labels = crate::labels::test_lock();
     struct State {
         live_off: Live<[f32; 2]>,
         live_sc: Live<f32>,
@@ -613,6 +616,7 @@ fn dpr_3_anchored_overlay_live_offset_offset_spring_and_scale_stay_exact() {
 
 #[test]
 fn presenter_only_scroll_and_translation_mark_mirror_dirty_without_commit_or_scroll_state() {
+    let _labels = crate::labels::test_lock();
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let spec = RetainedLayerSpec::new(RetainedLayerId(71)).with_scroll(
             ScrollConfig::vertical(PopulatedRange::vertical(0.0, 600.0), 0.0),
@@ -713,6 +717,7 @@ fn presenter_only_scroll_and_translation_mark_mirror_dirty_without_commit_or_scr
 
 #[test]
 fn retained_scroll_layer_without_el_scroll_applies_presenter_scroll_delta() {
+    let _labels = crate::labels::test_lock();
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let spec = RetainedLayerSpec::new(RetainedLayerId(72)).with_scroll(
             ScrollConfig::vertical(PopulatedRange::vertical(0.0, 600.0), 0.0),
