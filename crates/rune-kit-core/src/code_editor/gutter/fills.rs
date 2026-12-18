@@ -461,7 +461,26 @@ pub(in crate::code_editor) fn build_gutter_fills(
     if row_fills.is_empty() && gutter_fills.is_empty() {
         return Vec::new();
     }
-    let mut out = Vec::new();
+    let mut cap = 0usize;
+    for row in row_fills {
+        cap += usize::from(row.bg.is_some()) + usize::from(row.left_bar.is_some());
+    }
+    for fill in gutter_fills {
+        if !fill.is_visible() || (fill.bg.is_none() && fill.left_bar.is_none() && fill.dot.is_none()) {
+            continue;
+        }
+        let Some((vis_lo, vis_hi)) = plan.visible_range_for_source_lines(fill.start_line, fill.end_line) else {
+            continue;
+        };
+        cap += usize::from(fill.bg.is_some()) + usize::from(fill.left_bar.is_some());
+        if fill.dot.is_some() {
+            cap = cap.saturating_add(vis_hi - vis_lo + 1);
+        }
+    }
+    if cap == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(cap);
     let mut bg_idx = 0usize;
     for row in row_fills {
         if let Some(bg) = row.bg {
@@ -543,16 +562,26 @@ pub(in crate::code_editor) fn resolve_gutter_number_colors(
     gutter_fills: &[GutterLineFill],
 ) -> Vec<(usize, Color)> {
     let vis_count = plan.visible_line_count();
-    let has_fill_colors = gutter_fills.iter().any(|f| f.is_visible() && f.number_color.is_some());
-    if !has_fill_colors {
-        return match active_vis.filter(|&v| v < vis_count) {
+    let active_vis = active_vis.filter(|&v| v < vis_count);
+    let mut fill_entries = 0usize;
+    for fill in gutter_fills {
+        if fill.is_visible()
+            && fill.number_color.is_some()
+            && let Some((vis_lo, vis_hi)) = plan.visible_range_for_source_lines(fill.start_line, fill.end_line)
+        {
+            fill_entries = fill_entries.saturating_add(vis_hi - vis_lo + 1);
+        }
+    }
+    if fill_entries == 0 {
+        return match active_vis {
             Some(v) => vec![(v, active_color)],
             None => Vec::new(),
         };
     }
-    let mut entries: Vec<(usize, usize, Color)> = Vec::new();
+    let mut entries: Vec<(usize, usize, Color)> =
+        Vec::with_capacity(fill_entries.saturating_add(usize::from(active_vis.is_some())));
     let mut seq = 0usize;
-    if let Some(av) = active_vis.filter(|&v| v < vis_count) {
+    if let Some(av) = active_vis {
         entries.push((av, seq, active_color));
         seq += 1;
     }
