@@ -83,7 +83,7 @@ mod virtual_plan;
     all(target_os = "windows", feature = "windows-media"),
     target_os = "linux",
     target_os = "android",
-    all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")
+    all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio")
 )))]
 mod unsupported;
 #[cfg(not(any(
@@ -92,14 +92,14 @@ mod unsupported;
     all(target_os = "windows", feature = "windows-media"),
     target_os = "linux",
     target_os = "android",
-    all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")
+    all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio")
 )))]
 use unsupported as backend;
 mod waker;
-#[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"), test))]
-#[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")), allow(dead_code))]
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio"), test))]
+#[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio")), allow(dead_code))]
 mod web;
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio"))]
 use self::web as backend;
 #[cfg(all(target_os = "windows", feature = "windows-media"))]
 mod windows;

@@ -11,6 +11,38 @@ use std::time::Duration;
 /// while this keeps `time()` and timeouts advancing without spinning 120 Hz rAF.
 const HEARTBEAT: Duration = Duration::from_millis(250);
 
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-video")))]
+const WEB_VIDEO_SUPPORTED: bool = false;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-video"))))]
+const WEB_VIDEO_SUPPORTED: bool = true;
+
+/// Returns the `crossOrigin` attribute to assign before `src` on a web media element.
+///
+/// Only `<video>` sets `"anonymous"` so cross-origin frames can be uploaded to WebGPU/WebGL2
+/// without tainting the texture. `<audio>` omits `crossOrigin` so cross-origin audio served
+/// without `Access-Control-Allow-Origin` plays like a plain HTML `<audio>` element.
+pub(in crate::video::web) const fn element_cross_origin(kind: Kind) -> Option<&'static str> {
+    match kind {
+        Kind::Video => Some("anonymous"),
+        Kind::Audio => None,
+    }
+}
+
+/// Rejects `Kind::Video` with a clear error when only `web-audio` is enabled on `wasm32`.
+pub(in crate::video::web) fn check_kind_supported(
+    kind: Kind,
+    video_supported: bool,
+) -> Result<(), String> {
+    if kind == Kind::Video && !video_supported {
+        Err(
+            "video playback on web requires the `web-video` feature (only `web-audio` is enabled)"
+                .into(),
+        )
+    } else {
+        Ok(())
+    }
+}
+
 /// Validates a clip's source and headers for web playback, returning the URL string to assign to
 /// `HTMLMediaElement.src`.
 ///
@@ -22,8 +54,9 @@ const HEARTBEAT: Duration = Duration::from_millis(250);
 pub(in crate::video::web) fn validate_source(
     source: &MediaSource,
     headers: &[(String, String)],
-    _kind: Kind,
+    kind: Kind,
 ) -> Result<String, String> {
+    check_kind_supported(kind, WEB_VIDEO_SUPPORTED)?;
     if !headers.is_empty() {
         return Err(
             "HTTP request headers aren't supported for web media playback (HTML media elements cannot send custom headers)"
@@ -227,6 +260,10 @@ pub(in crate::video::web) fn run_web_turn(
     }
 
     if !c.stage.has_player() || !host.has_element() {
+        if let Err(err) = check_kind_supported(c.kind, WEB_VIDEO_SUPPORTED) {
+            c.fail(err);
+            return false;
+        }
         let url = match source {
             MediaSource::Stream(stream) => match host.stream_url(stream) {
                 Ok(url) => url,
@@ -331,7 +368,10 @@ pub(in crate::video::web) fn next_due(c: &Control, rvfc_supported: bool, now: In
 }
 
 /// Applies a rejected `play()` promise outcome to `Control`, guarded by `playing`.
-/// Returns `true` if state changed and callers should settle/wake listeners.
+/// On `Pause`, sets `Run::Paused` (so a pre-metadata rejection cancels primed playback, stays
+/// `PlayerState::Loading` with `autoplay_blocked == true`, and lands paused in `PlayerState::Ready`
+/// once metadata arrives without retrying). Returns `true` if state changed and callers should
+/// settle/wake listeners.
 pub(in crate::video::web) fn apply_play_error(c: &mut Control, action: PlayErrorAction) -> bool {
     match action {
         PlayErrorAction::Ignore => false,
@@ -341,6 +381,7 @@ pub(in crate::video::web) fn apply_play_error(c: &mut Control, action: PlayError
                 if let Stage::Ready { rate, .. } = &mut c.stage {
                     *rate = 0.0;
                 }
+                c.autoplay_blocked = true;
                 c.generation += 1;
                 true
             } else {

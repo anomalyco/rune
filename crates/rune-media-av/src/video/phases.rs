@@ -27,10 +27,19 @@ fn finite_positive_duration(d: f64) -> Option<f64> {
     (d.is_finite() && d > 0.0).then_some(d)
 }
 
+#[inline]
+fn clear_autoplay_blocked(c: &mut Control) {
+    if c.autoplay_blocked {
+        c.autoplay_blocked = false;
+        c.generation += 1;
+    }
+}
+
 /// The one place a clip's phases change.
 pub(super) fn step(c: &mut Control, event: Event) -> Effects<Effect> {
     match event {
         Event::Play => {
+            clear_autoplay_blocked(c);
             match c.run {
                 Run::Failed { .. } => return Effects::none(),
                 Run::Ended => {
@@ -53,11 +62,13 @@ pub(super) fn step(c: &mut Control, event: Event) -> Effects<Effect> {
             c.run = Run::Playing { anchor: None };
         }
         Event::Pause => {
+            clear_autoplay_blocked(c);
             if let Run::Playing { .. } = c.run {
                 c.run = Run::Paused;
             }
         }
         Event::Seek { to: seconds, exact } => {
+            clear_autoplay_blocked(c);
             let seconds = sanitize_non_neg(seconds);
             let seconds = c.duration.filter(|d| d.is_finite() && *d > 0.0).map_or(seconds, |d| seconds.min(d));
             c.pending = Some(Pending::Seek(Seek { at: seconds, exact }));
@@ -233,7 +244,7 @@ pub(super) fn step(c: &mut Control, event: Event) -> Effects<Effect> {
             }
         }
         Event::Follow { current, stopped, frame_time, now } => return follow(c, current, stopped, frame_time, now),
-        #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
+        #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio")))]
         Event::WebFollow { current, ended, now } => {
             if let Stage::Ready { settle, .. } = &mut c.stage {
                 if c.kind == Kind::Audio || matches!(*settle, Settle::Holding { .. }) {
@@ -310,6 +321,7 @@ fn opened(c: &mut Control, mut meta: Meta) {
 fn failed(c: &mut Control, error: String) {
     if !c.failed() {
         c.run = Run::Failed { error, drawn: false };
+        c.autoplay_blocked = false;
         c.poster_seeking = None;
         c.presented = None;
         c.generation += 1;

@@ -38,6 +38,7 @@ pub(super) struct FakeMediaHost {
     pub(super) commands: Vec<Command>,
 }
 
+#[allow(dead_code)]
 impl FakeMediaHost {
     pub(super) fn new(kind: Kind, rvfc_supported: bool) -> Self {
         Self {
@@ -199,6 +200,7 @@ impl WebMediaHost for FakeMediaHost {
     }
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-video"))))]
 #[test]
 fn validate_source_accepts_urls_and_relative_assets_and_rejects_headers_and_local_paths() {
     assert_eq!(
@@ -285,12 +287,81 @@ fn classify_and_apply_play_errors() {
     // AbortError leaves playback untouched.
     assert!(!apply_play_error(&mut c, PlayErrorAction::Ignore));
     assert_eq!(c.state(), PlayerState::Playing);
-    // NotAllowedError cleanly pauses so a later user gesture can retry.
+    // NotAllowedError cleanly pauses so a later user gesture can retry, sets autoplay_blocked,
+    // and bumps generation so wakers fire.
+    let gen_before = c.generation;
     assert!(apply_play_error(&mut c, PlayErrorAction::Pause));
     assert_eq!(c.state(), PlayerState::Ready);
-    // NotSupportedError transitions to Failed.
+    assert!(c.autoplay_blocked);
+    assert_eq!(c.generation, gen_before + 1);
+    // Repeated NotAllowedError while already paused is a no-op.
+    assert!(!apply_play_error(&mut c, PlayErrorAction::Pause));
+    assert_eq!(c.generation, gen_before + 1);
+    // NotSupportedError transitions to Failed and clears autoplay_blocked.
     assert!(apply_play_error(&mut c, PlayErrorAction::Fail("unsupported".into())));
     assert_eq!(c.state(), PlayerState::Failed("unsupported".into()));
+    assert!(!c.autoplay_blocked);
+}
+
+#[test]
+fn audio_cross_origin_kind_support_and_autoplay_blocked_clear_on_controls() {
+    assert_eq!(element_cross_origin(Kind::Video), Some("anonymous"));
+    assert_eq!(element_cross_origin(Kind::Audio), None);
+
+    assert!(check_kind_supported(Kind::Audio, false).is_ok());
+    assert!(check_kind_supported(Kind::Audio, true).is_ok());
+    assert!(check_kind_supported(Kind::Video, true).is_ok());
+    let err = check_kind_supported(Kind::Video, false).unwrap_err();
+    assert!(
+        err.contains("web-video") && err.contains("web-audio"),
+        "{err}"
+    );
+
+    let trigger_block = |c: &mut Control| {
+        step(c, Event::Play);
+        assert!(apply_play_error(c, PlayErrorAction::Pause));
+        assert!(c.autoplay_blocked);
+        assert_eq!(c.state(), PlayerState::Ready);
+    };
+
+    let mut c = Control {
+        kind: Kind::Audio,
+        muted: false,
+        ..Control::default()
+    };
+    c.open(Ok(Meta {
+        duration: 10.0,
+        size: None,
+        frame: None,
+        sound: true,
+    }));
+
+    // play() clears autoplay_blocked and bumps generation.
+    trigger_block(&mut c);
+    let g = c.generation;
+    step(&mut c, Event::Play);
+    assert!(!c.autoplay_blocked);
+    assert_eq!(c.generation, g + 1);
+    assert_eq!(c.state(), PlayerState::Playing);
+
+    // pause() clears autoplay_blocked even while already paused, and a second pause does not bump.
+    assert!(apply_play_error(&mut c, PlayErrorAction::Pause));
+    assert!(c.autoplay_blocked);
+    let g = c.generation;
+    step(&mut c, Event::Pause);
+    assert!(!c.autoplay_blocked);
+    assert_eq!(c.generation, g + 1);
+    step(&mut c, Event::Pause);
+    assert_eq!(c.generation, g + 1);
+
+    // seek() and seek_fast() clear autoplay_blocked.
+    for exact in [true, false] {
+        trigger_block(&mut c);
+        let g = c.generation;
+        step(&mut c, Event::Seek { to: 2.0, exact });
+        assert!(!c.autoplay_blocked);
+        assert_eq!(c.generation, g + 1);
+    }
 }
 
 #[test]
@@ -332,6 +403,7 @@ fn frame_upload_tracker_skips_redundant_uploads_when_paused_or_unchanged() {
     assert_eq!(fallback.should_upload(sample(HAVE_CURRENT_DATA, 0, None, 0, 0.05)), Some(0.05));
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-video"))))]
 #[test]
 fn video_lifecycle_play_pause_seek_loop_end_and_zero_paused_uploads() {
     let source = MediaSource::Url("https://cdn.example.com/demo.mp4".into());
@@ -473,6 +545,7 @@ fn audio_lifecycle_primes_play_while_loading_and_handles_errors() {
     assert!(host.commands.contains(&Command::Drop));
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-video"))))]
 #[test]
 fn js_element_access_classification_and_lazy_creation() {
     assert_eq!(classify_element_access(false, false, false), ElementAccess::Unavailable);
@@ -783,8 +856,10 @@ fn non_web_player_text_tracks_and_pip_are_clean_no_ops() {
     assert!(!player.pip_native_captions());
     player.set_pip_native_captions(true);
     assert!(!player.pip_native_captions());
+    assert!(!player.autoplay_blocked());
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-video"))))]
 #[test]
 fn video_played_before_surface_loads_and_attaches_cleanly() {
     let source = MediaSource::Url("https://cdn.example.com/deferred.mp4".into());
@@ -843,6 +918,7 @@ fn video_played_before_surface_loads_and_attaches_cleanly() {
     assert_eq!(c.time, 0.5);
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-video"))))]
 #[test]
 fn video_paused_before_metadata_transitions_to_ready_and_attaches_idle() {
     let source = MediaSource::Url("https://cdn.example.com/paused-deferred.mp4".into());
@@ -876,4 +952,45 @@ fn video_paused_before_metadata_transitions_to_ready_and_attaches_idle() {
     assert_eq!(host.upload_count(), 1);
     assert_eq!(c.presented, Some(0.0));
     assert_eq!(c.state(), PlayerState::Ready);
+}
+
+#[test]
+fn autoplay_blocked_before_metadata_stays_loading_then_lands_in_ready() {
+    let source = MediaSource::Url("https://cdn.example.com/song.mp3".into());
+    let mut c = Control { kind: Kind::Audio, muted: false, ..Control::default() };
+    let mut host = FakeMediaHost::new(Kind::Audio, false);
+    let t0 = rune_core::time::now();
+    step(&mut c, Event::Play);
+    assert!(run_web_turn(&mut c, &source, &[], &mut host, t0, false));
+    assert!(host.commands.contains(&Command::PrimePlay(1.0)));
+    let g = c.generation;
+    assert!(apply_play_error(&mut c, PlayErrorAction::Pause));
+    assert_eq!((c.state(), c.playing(), c.autoplay_blocked, c.generation), (PlayerState::Loading, false, true, g + 1));
+    host.commands.clear();
+    assert!(run_web_turn(&mut c, &source, &[], &mut host, t0 + Duration::from_millis(20), false));
+    assert!(host.commands.contains(&Command::CancelPrimePlay) && !host.commands.iter().any(|k| matches!(k, Command::PrimePlay(_))));
+    assert_eq!((c.state(), c.autoplay_blocked), (PlayerState::Loading, true));
+    host.load_metadata(10.0, (0, 0));
+    host.commands.clear();
+    assert!(!run_web_turn(&mut c, &source, &[], &mut host, t0 + Duration::from_millis(40), false));
+    assert_eq!((c.state(), c.playing(), c.autoplay_blocked, c.duration), (PlayerState::Ready, false, true, Some(10.0)));
+    assert!(!host.commands.iter().any(|k| matches!(k, Command::PrimePlay(_)) || matches!(k, Command::SetRate(r) if *r > 0.0)));
+    step(&mut c, Event::Play);
+    host.commands.clear();
+    assert!(!c.autoplay_blocked && run_web_turn(&mut c, &source, &[], &mut host, t0 + Duration::from_millis(60), false));
+    assert_eq!(c.state(), PlayerState::Playing);
+    assert!(host.commands.contains(&Command::SetRate(1.0)));
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-video")))]
+#[test]
+fn web_audio_only_rejects_video_source_and_playback() {
+    let vid = MediaSource::Url("https://cdn.example.com/clip.mp4".into());
+    assert!(validate_source(&vid, &[], Kind::Video).unwrap_err().contains("web-video"));
+    assert!(validate_source(&MediaSource::File(PathBuf::from("sounds/tap.m4a")), &[], Kind::Audio).is_ok());
+    let mut c = Control { kind: Kind::Video, ..Control::default() };
+    let mut host = FakeMediaHost::new(Kind::Video, false);
+    assert!(!run_web_turn(&mut c, &vid, &[], &mut host, rune_core::time::now(), false));
+    assert!(matches!(c.state(), PlayerState::Failed(ref s) if s.contains("web-video")));
+    assert!(!host.has_element());
 }

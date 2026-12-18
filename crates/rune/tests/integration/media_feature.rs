@@ -71,8 +71,28 @@ fn media_feature_is_default_on_and_opt_out_drops_rune_media() {
         "macos-media must imply media and use weak rune-media-av?/macos-media"
     );
     assert!(
-        rune_manifest.contains(r#"web-video = ["media", "rune-media-surface?/web-video", "rune-media-av?/web-video", "rune-runtime/web-video", "rune-runtime-paint/web-video", "rune-host/web-video"]"#),
-        "web-video must imply media and use weak rune-media-surface?/web-video and rune-media-av?/web-video"
+        rune_manifest.contains(r#"web-audio = ["media", "rune-media-av?/web-audio"]"#),
+        "web-audio must imply media and use weak rune-media-av?/web-audio without rune-media-surface/web-video"
+    );
+    assert!(
+        rune_manifest.contains(r#"web-video = ["web-audio", "media", "rune-media-surface?/web-video", "rune-media-av?/web-video", "rune-runtime/web-video", "rune-runtime-paint/web-video", "rune-host/web-video"]"#),
+        "web-video must imply web-audio and media and use weak rune-media-surface?/web-video and rune-media-av?/web-video"
+    );
+    let media_av_manifest = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../rune-media-av/Cargo.toml"
+    ))
+    .expect("read crates/rune-media-av/Cargo.toml");
+    assert!(
+        media_av_manifest
+            .contains(r#"web-audio = ["dep:js-sys", "dep:wasm-bindgen", "dep:web-sys"]"#),
+        "rune-media-av web-audio must not enable rune-media-surface/web-video"
+    );
+    assert!(
+        media_av_manifest.contains(
+            r#"web-video = ["web-audio", "rune-media-surface/web-video", "web-sys?/HtmlVideoElement"]"#
+        ),
+        "rune-media-av web-video must imply web-audio, rune-media-surface/web-video, and web-sys?/HtmlVideoElement"
     );
     assert!(
         rune_manifest.contains(r#"windows-media = ["media", "rune-media-av?/windows-media"]"#),

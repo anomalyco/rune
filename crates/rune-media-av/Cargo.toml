@@ -32,12 +32,20 @@ metal-backend = ["rune-media-surface/metal-backend", "rune-gpu/metal-backend"]
 # Off by default so minimal builds avoid compiling `rune-audio`; those clips fail at once with a
 # clear message until enabled.
 ogg-audio = ["ios-media", "macos-media", "dep:rune-audio"]
+# Web (`wasm32`): play audio (`Player::audio`, `Player::audio_stream`) through hidden `<audio>`
+# elements without pulling in `rune-media-surface/web-video` (`SurfaceRenderer`, `video.wgsl`),
+# WebVTT text tracks, Picture-in-Picture, `requestVideoFrameCallback`, or web `Recorder`.
+# `Kind::Video` fails with a clear error unless `web-video` is also enabled. Implied by
+# `web-video`. No effect on native.
+web-audio = ["dep:js-sys", "dep:wasm-bindgen", "dep:web-sys"]
 # Web (`wasm32`): play video and audio (`Player`) through hidden `<video>`/`<audio>` elements
 # and upload decoded video frames into a pooled `Rgba8Unorm` GPU texture via
 # `Queue::copy_external_image_to_texture` (WebGPU and WebGL2). Off (for example with
 # `default-features = false`), `SurfaceRenderer` stays uninhabited, `video.wgsl` and the
-# `web-sys` media bindings are omitted, and `Player` fails as unsupported. No effect on native.
-web-video = ["rune-media-surface/web-video", "dep:js-sys", "dep:wasm-bindgen", "dep:web-sys"]
+# `rune-media-av`'s direct `web-sys/HtmlVideoElement` feature is omitted (`rune-gpu` still enables
+# `HtmlVideoElement` transitively on `wasm32-unknown-unknown`), and `Kind::Video` fails as unsupported (enabling
+# `web-audio` alone keeps `<audio>` playback). No effect on native.
+web-video = ["web-audio", "rune-media-surface/web-video", "web-sys?/HtmlVideoElement"]
 # Enable runtime WGSL compilation/validation via `rune-wgsl` and `rune-gpu/wgsl-compiler` (implied by `default`).
 wgsl-compiler = ["rune-media-surface/wgsl-compiler", "rune-gpu/wgsl-compiler"]
 # Deprecated no-op alias (Apple uses direct Metal).
@@ -66,7 +74,7 @@ rune-media-surface = { workspace = true, features = ["test-hooks"] }
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 js-sys = { workspace = true, optional = true }
 wasm-bindgen = { workspace = true, optional = true }
-web-sys = { workspace = true, optional = true, features = ["Blob", "BlobPropertyBag", "Document", "Element", "Event", "EventTarget", "HtmlElement", "HtmlMediaElement", "HtmlVideoElement", "MediaError", "Url", "Window"] }
+web-sys = { workspace = true, optional = true, features = ["Blob", "BlobPropertyBag", "Document", "Element", "Event", "EventTarget", "HtmlElement", "HtmlMediaElement", "MediaError", "Url", "Window"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 # Video playback (`Player`), duplex voice audio (`voice`), and macOS recording (`Recorder`):
