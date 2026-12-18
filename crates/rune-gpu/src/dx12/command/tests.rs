@@ -638,9 +638,9 @@ fn raw_transitions_reject_combined_exclusive_write_states() {
         assert_rejected(&device, || enc.queue_buffer_transition(&buf, state));
     }
     assert_rejected(&device, || enc.queue_buffer_transition(&upload, bad_buf[0]));
-    assert!(enc.local_tex_states.is_empty());
-    assert!(enc.local_buf_states.is_empty());
-    assert!(enc.pending_barriers.is_empty());
+    assert!(enc.scratch().local_tex_states.is_empty());
+    assert!(enc.scratch().local_buf_states.is_empty());
+    assert!(enc.scratch().pending_barriers.is_empty());
     assert_eq!(enc.encoding_state(), EncodingState::Lazy);
 
     // Valid transitions succeed, and a subsequent invalid transition leaves recorded state intact.
@@ -652,9 +652,9 @@ fn raw_transitions_reject_combined_exclusive_write_states() {
     assert_eq!(device.error_gen(), before);
     assert_rejected(&device, || enc.queue_texture_subresource(&tex, 0, bad_tex[0]));
     assert_rejected(&device, || enc.queue_buffer_transition(&buf, bad_buf[0]));
-    assert!(enc.pending_barriers.is_empty());
-    assert_eq!(enc.local_tex_states[&tex.identity()].subs[0], Some((rt, rt)));
-    assert_eq!(enc.local_buf_states[&buf.identity()].final_state, copy_dst);
+    assert!(enc.scratch().pending_barriers.is_empty());
+    assert_eq!(enc.scratch().local_tex_states[&tex.identity()].subs.get(0), Some(Some((rt, rt))));
+    assert_eq!(enc.scratch().local_buf_states[&buf.identity()].final_state, copy_dst);
 
     let before = device.error_gen();
     enc.queue_texture_subresource(
@@ -667,7 +667,7 @@ fn raw_transitions_reject_combined_exclusive_write_states() {
         D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_COPY_SOURCE,
     );
     assert_eq!(device.error_gen(), before);
-    assert_eq!(enc.pending_barriers.len(), 2);
+    assert_eq!(enc.scratch().pending_barriers.len(), 2);
 }
 
 #[test]
@@ -812,4 +812,72 @@ fn rtv_1d_and_uav_1d_3d_srgb_skip_on_warp() {
         .create_view(&TextureViewDescriptor { format: Some(Tf::Rgba8Unorm), ..Default::default() })
         .expect("create linear view");
     assert!(linear.rtv().is_some() && linear.srv().is_some() && linear.uav().is_some());
+}
+
+#[test]
+fn sub_states_stores_single_subresource_inline_and_handles_empty_and_many() {
+    use super::scratch::SubStates;
+
+    let rt = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    let srv = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+
+    let mut empty = SubStates::new(0);
+    assert_eq!(empty.len(), 0);
+    assert_eq!(empty.get(0), None);
+    assert_eq!(empty.get_mut(0), None);
+    assert_eq!(empty.iter().count(), 0);
+    let SubStates::Many(v) = &empty else {
+        panic!("expected empty Many for 0 subresources");
+    };
+    assert_eq!(v.capacity(), 0);
+
+    let mut one = SubStates::new(1);
+    assert!(matches!(one, SubStates::One(None)));
+    assert_eq!(one.len(), 1);
+    assert_eq!(one.get(0), Some(None));
+    assert_eq!(one.get(1), None);
+    assert_eq!(one.get_mut(1), None);
+    *one.get_mut(0).expect("slot 0") = Some((rt, srv));
+    assert_eq!(one.get(0), Some(Some((rt, srv))));
+    assert_eq!(
+        one.iter().copied().collect::<Vec<_>>(),
+        vec![Some((rt, srv))]
+    );
+
+    let mut many = SubStates::new(3);
+    assert!(matches!(many, SubStates::Many(_)));
+    assert_eq!(many.len(), 3);
+    assert_eq!(many.get(3), None);
+    *many.get_mut(1).expect("slot 1") = Some((rt, rt));
+    assert_eq!(many.get(0), Some(None));
+    assert_eq!(many.get(1), Some(Some((rt, rt))));
+    assert_eq!(many.get(2), Some(None));
+}
+
+#[test]
+fn encoder_scratch_clear_preserves_bounded_capacity_and_is_send() {
+    use super::Dx12EncoderScratch;
+    use super::scratch::{SCRATCH_MAP_RETAIN_CAP, SCRATCH_VEC_RETAIN_CAP};
+
+    fn assert_send<T: Send>() {}
+    assert_send::<Dx12EncoderScratch>();
+    assert_send::<Box<Dx12EncoderScratch>>();
+
+    let mut scratch = Dx12EncoderScratch::default();
+    assert!(scratch.is_empty());
+    scratch.retained.buffers.reserve(16);
+    scratch
+        .retained
+        .textures
+        .reserve(SCRATCH_VEC_RETAIN_CAP * 4);
+    scratch.local_tex_states.reserve(8);
+    scratch.local_buf_states.reserve(SCRATCH_MAP_RETAIN_CAP * 4);
+    scratch.clear();
+    assert!(scratch.is_empty());
+    assert!(scratch.retained.buffers.capacity() >= 16);
+    assert!(scratch.retained.buffers.capacity() <= SCRATCH_VEC_RETAIN_CAP);
+    assert!(scratch.retained.textures.capacity() <= SCRATCH_VEC_RETAIN_CAP);
+    assert!(scratch.local_tex_states.capacity() >= 8);
+    assert!(scratch.local_tex_states.capacity() <= SCRATCH_MAP_RETAIN_CAP);
+    assert_eq!(scratch.local_buf_states.capacity(), 0);
 }

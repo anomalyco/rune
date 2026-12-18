@@ -19,7 +19,8 @@ use crate::win_com::{HResult, SendCom};
 
 use crate::dx12::Dx12Error;
 use crate::dx12::command::{
-    AllocatorTrimEffect, AllocatorTrimEvent, AllocatorTrimState, SubmissionStats,
+    AllocatorTrimEffect, AllocatorTrimEvent, AllocatorTrimState, Dx12EncoderScratch,
+    SubmissionStats,
 };
 
 /// Maximum idle `ID3D12CommandAllocator` instances retained per device (covers user encoders plus
@@ -138,12 +139,14 @@ impl<T> BoundedPool<T> {
     }
 }
 
-/// Shared pool of idle direct-queue command allocators and closed command lists.
+/// Shared pool of idle direct-queue command allocators, closed command lists, and cleared
+/// encoder scratch allocations.
 pub(crate) struct CommandPool {
     vendor_id: u32,
     removed: Arc<AtomicBool>,
     allocators: Mutex<BoundedPool<(SendCom<ID3D12CommandAllocator>, AllocatorTrimState)>>,
     lists: Mutex<BoundedPool<SendCom<ID3D12GraphicsCommandList>>>,
+    scratches: Mutex<BoundedPool<Box<Dx12EncoderScratch>>>,
     #[cfg(test)]
     allocators_created: AtomicU64,
     #[cfg(test)]
@@ -159,6 +162,7 @@ impl CommandPool {
             removed,
             allocators: Mutex::new(BoundedPool::new(ALLOCATOR_POOL_CAP)),
             lists: Mutex::new(BoundedPool::new(LIST_POOL_CAP)),
+            scratches: Mutex::new(BoundedPool::new(ALLOCATOR_POOL_CAP)),
             #[cfg(test)]
             allocators_created: AtomicU64::new(0),
             #[cfg(test)]
@@ -188,7 +192,8 @@ impl CommandPool {
         mapped
     }
 
-    /// Drops all idle pooled command allocators and closed command lists (and their backing
+    /// Drops all idle pooled command allocators, closed command lists, and encoder scratch
+    /// allocations (and their backing
     /// buffers) strictly outside the pool mutexes. Never touches in-flight entries (which remain
     /// pinned in `Dx12SyncState::in_flight` until their GPU fence completes).
     pub(crate) fn trim(&self) {
@@ -198,20 +203,69 @@ impl CommandPool {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .trim();
+        let scratches = self
+            .scratches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .trim();
         drop(lists);
         drop(allocs);
+        drop(scratches);
     }
 
-    /// Returns `true` when either idle pool is empty, so callers can opportunistically reap
+    /// Returns a pooled, cleared encoder scratch allocation or allocates a fresh one on miss.
+    pub(crate) fn acquire_scratch(&self) -> Box<Dx12EncoderScratch> {
+        if self.is_removed() {
+            self.trim();
+            return Box::default();
+        }
+        self.scratches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .unwrap_or_default()
+    }
+
+    /// Clears every retained GPU/COM and tracking reference from `scratch` strictly outside the
+    /// pool mutex and returns the cleared allocation to the bounded idle pool.
+    pub(crate) fn release_scratch(&self, mut scratch: Box<Dx12EncoderScratch>) {
+        scratch.clear();
+        if self.is_removed() {
+            drop(scratch);
+            self.trim();
+            return;
+        }
+        let overflow = self
+            .scratches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(scratch);
+        drop(overflow);
+        if self.is_removed() {
+            self.trim();
+        }
+    }
+
+    /// Returns `true` when any idle pool is empty, so callers can opportunistically reap
     /// completed submissions without querying the fence on already-warm hits.
     #[inline]
     pub(crate) fn needs_reap(&self) -> bool {
-        self.allocators
+        let allocs_empty = self
+            .allocators
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .is_empty()
+            .is_empty();
+        if allocs_empty {
+            return true;
+        }
+        let lists_empty = self
+            .lists
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
+        lists_empty
             || self
-                .lists
+                .scratches
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .is_empty()
@@ -439,5 +493,13 @@ impl CommandPool {
                 .len(),
             self.lists.lock().unwrap_or_else(|e| e.into_inner()).len(),
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scratch_pool_len(&self) -> usize {
+        self.scratches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 }

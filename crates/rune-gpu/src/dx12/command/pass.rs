@@ -211,7 +211,7 @@ impl RootCommandSink<Dx12RenderPipeline, Dx12BindGroup> for Dx12GraphicsSink<'_>
     }
 
     fn set_pipeline_state(&mut self, pipeline: &Dx12RenderPipeline) {
-        self.encoder.retained.render_pipelines.push(pipeline.clone());
+        self.encoder.retained_mut().render_pipelines.push(pipeline.clone());
         // SAFETY: binding live graphics PSO on open command list.
         unsafe { self.list().SetPipelineState(&pipeline.raw) };
         self.encoder.stats.commands += 1;
@@ -228,7 +228,7 @@ impl RootCommandSink<Dx12RenderPipeline, Dx12BindGroup> for Dx12GraphicsSink<'_>
         for (tv, _) in group.views_to_bind.iter() {
             self.encoder.record_view_use(tv)?;
         }
-        self.encoder.retained.bind_groups.push(group.clone());
+        self.encoder.retained_mut().bind_groups.push(group.clone());
         for (buf, state) in group.buffers_to_bind.iter() {
             self.encoder.queue_buffer_transition(buf, *state);
         }
@@ -308,7 +308,7 @@ impl RootCommandSink<Dx12ComputePipeline, Dx12BindGroup> for Dx12ComputeSink<'_>
     }
 
     fn set_pipeline_state(&mut self, pipeline: &Dx12ComputePipeline) {
-        self.encoder.retained.compute_pipelines.push(pipeline.clone());
+        self.encoder.retained_mut().compute_pipelines.push(pipeline.clone());
         // SAFETY: binding live compute PSO on open command list.
         unsafe { self.list().SetPipelineState(&pipeline.raw) };
         self.encoder.stats.commands += 1;
@@ -325,7 +325,7 @@ impl RootCommandSink<Dx12ComputePipeline, Dx12BindGroup> for Dx12ComputeSink<'_>
         for (tv, _) in group.views_to_bind.iter() {
             self.encoder.record_view_use(tv)?;
         }
-        self.encoder.retained.bind_groups.push(group.clone());
+        self.encoder.retained_mut().bind_groups.push(group.clone());
         for (buf, state) in group.buffers_to_bind.iter() {
             self.encoder.queue_buffer_transition(buf, *state);
             if *state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS
@@ -454,7 +454,7 @@ impl<'a> Dx12RenderPass<'a> {
         }
         self.encoder
             .queue_buffer_transition(buffer, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
-        self.encoder.retained.buffers.push(buffer.clone());
+        self.encoder.retained_mut().buffers.push(buffer.clone());
     }
 
     pub fn set_index_buffer(
@@ -475,7 +475,7 @@ impl<'a> Dx12RenderPass<'a> {
         self.encoder
             .queue_buffer_transition(buffer, D3D12_RESOURCE_STATE_INDEX_BUFFER);
         self.encoder.flush_pending_barriers();
-        self.encoder.retained.buffers.push(buffer.clone());
+        self.encoder.retained_mut().buffers.push(buffer.clone());
         let view = D3D12_INDEX_BUFFER_VIEW {
             BufferLocation: gpu_va,
             SizeInBytes: size_u32,
@@ -560,7 +560,7 @@ impl<'a> Dx12RenderPass<'a> {
         self.encoder
             .queue_buffer_transition(buffer, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
         self.encoder.flush_pending_barriers();
-        self.encoder.retained.buffers.push(buffer.clone());
+        self.encoder.retained_mut().buffers.push(buffer.clone());
         let sig = self.encoder.device.command_signatures()?.draw.clone();
         // SAFETY: `sig` is a live `D3D12_INDIRECT_ARGUMENT_TYPE_DRAW` command signature (16 B).
         unsafe { self.list().ExecuteIndirect(&sig, 1, &buffer.resource, offset, None, 0) };
@@ -578,7 +578,7 @@ impl<'a> Dx12RenderPass<'a> {
         self.encoder
             .queue_buffer_transition(buffer, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
         self.encoder.flush_pending_barriers();
-        self.encoder.retained.buffers.push(buffer.clone());
+        self.encoder.retained_mut().buffers.push(buffer.clone());
         let sig = self.encoder.device.command_signatures()?.draw_indexed.clone();
         // SAFETY: `sig` is a live `D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED` signature (20 B).
         unsafe { self.list().ExecuteIndirect(&sig, 1, &buffer.resource, offset, None, 0) };
@@ -739,7 +739,7 @@ impl<'a> Dx12ComputePass<'a> {
         self.encoder
             .queue_buffer_transition(buffer, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
         self.encoder.flush_pending_barriers();
-        self.encoder.retained.buffers.push(buffer.clone());
+        self.encoder.retained_mut().buffers.push(buffer.clone());
         let sig = self.encoder.device.command_signatures()?.dispatch.clone();
         // SAFETY: `sig` is a live 12-byte `D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH` signature.
         unsafe { self.list().ExecuteIndirect(&sig, 1, &buffer.resource, offset, None, 0) };

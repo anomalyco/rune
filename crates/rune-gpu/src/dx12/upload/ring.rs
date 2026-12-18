@@ -580,7 +580,7 @@ impl UploadRing {
             "CreateCommandList(upload)",
         )?;
 
-        let mut retained = RetainedResources::default();
+        let mut scratch = sync.cmd_pool.acquire_scratch();
         let record_res = (|| -> Result<(), Dx12Error> {
         for copy in &staged_guard.copies {
             match copy {
@@ -589,13 +589,13 @@ impl UploadRing {
                     lazy_shadow.save_buf_state(dst);
                     dst.transition_on(&list, D3D12_RESOURCE_STATE_COPY_DEST);
                     if lazy_shadow.buffer_needs_zero(dst) {
-                        zero_buffer_uncovered(device, self, &list, dst, dst_offset, size, &mut retained)?;
+                        zero_buffer_uncovered(device, self, &list, dst, dst_offset, size, &mut scratch.retained)?;
                         lazy_shadow.mark_buffer_zeroed(dst);
                     }
                     let (src, src_offset) = (&slice.upload_ref.resource, slice.upload_ref.offset);
                     // SAFETY: valid buffer copy region; `slice` stays pinned in `staged_guard`.
                     unsafe { list.CopyBufferRegion(&dst.resource, dst_offset, src, src_offset, size) };
-                    retained.buffers.push(dst.clone());
+                    scratch.retained.buffers.push(dst.clone());
                 }
                 StagedCopy::Texture { slice, dst, mip_level, plane, origin, size, row_pitch, slice_bytes, format } => {
                     let (mip_level, plane, origin, size, row_pitch, slice_bytes, format) =
@@ -605,7 +605,7 @@ impl UploadRing {
                         dst, false, dst.size.mip_level_size(mip_level, dst.dimension), origin, size,
                     );
                     if dst.dimension == types::TextureDimension::D3 {
-                        ensure_subresource_initialized_direct(device, self, &list, dst, mip_level, 0, skip_clear, lazy_shadow, &mut retained)?;
+                        ensure_subresource_initialized_direct(device, self, &list, dst, mip_level, 0, skip_clear, lazy_shadow, &mut scratch.retained)?;
                         lazy_shadow.save_tex_state(dst);
                         let sub = dst.calc_subresource_plane(mip_level, 0, plane);
                         dst.transition_subresource_on(&list, sub, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -643,7 +643,7 @@ impl UploadRing {
                             .min(dst.array_layer_count);
                         for layer in origin.z..end_layer {
                             let layer_idx = layer - origin.z;
-                            ensure_subresource_initialized_direct(device, self, &list, dst, mip_level, layer, skip_clear, lazy_shadow, &mut retained)?;
+                            ensure_subresource_initialized_direct(device, self, &list, dst, mip_level, layer, skip_clear, lazy_shadow, &mut scratch.retained)?;
                             lazy_shadow.save_tex_state(dst);
                             let sub = dst.calc_subresource_plane(mip_level, layer, plane);
                             dst.transition_subresource_on(&list, sub, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -676,7 +676,7 @@ impl UploadRing {
                             }
                         }
                     }
-                    retained.textures.push(dst.clone());
+                    scratch.retained.textures.push(dst.clone());
                 }
             }
         }
@@ -684,6 +684,7 @@ impl UploadRing {
         })();
         if let Err(err) = record_res {
             sync.release_abandoned_open(list, allocator, trim_state);
+            sync.cmd_pool.release_scratch(scratch);
             return Err(err);
         }
         let drain_marker = drain.record(&list);
@@ -691,6 +692,7 @@ impl UploadRing {
         if let Err(e) = unsafe { list.Close() } {
             drop(list);
             sync.release_allocator(allocator, trim_state, SubmissionStats::default());
+            sync.cmd_pool.release_scratch(scratch);
             return Err(Dx12Error::from_win("Close(upload)", &e));
         }
         let commands = staged_guard.copies.len() as u32;
@@ -700,10 +702,7 @@ impl UploadRing {
             stats: SubmissionStats { lists: 1, commands },
             list: Some(list),
             drain_marker,
-            initial_tex_states: Vec::new(),
-            initial_buf_states: Vec::new(),
-            lazy_init_ops: Vec::new(),
-            retained,
+            scratch,
             pending_maps: Vec::new(),
             pending_work_done: Vec::new(),
         }, staged_guard)))
@@ -718,8 +717,9 @@ impl UploadRing {
     ) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         for cb in submitted {
-            for slice in cb.retained.upload_slices.drain(..) {
-                cb.retained.upload_slab_pins.push(slice.into_slab_pin());
+            let retained = &mut cb.scratch.retained;
+            for slice in retained.upload_slices.drain(..) {
+                retained.upload_slab_pins.push(slice.into_slab_pin());
             }
         }
         Self::seal_active_locked(&mut guard, serial);

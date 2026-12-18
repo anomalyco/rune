@@ -637,9 +637,9 @@ impl Dx12CommandEncoder {
         let src_res = slice.upload_ref.resource.clone();
         let src_offset = slice.upload_ref.offset;
         // Retain `slice` (keeping its upload slab lease pinned) until GPU fence completion.
-        self.retained.upload_slices.push(slice);
+        self.retained_mut().upload_slices.push(slice);
         self.queue_buffer_transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST);
-        self.retained.buffers.push(buffer.clone());
+        self.retained_mut().buffers.push(buffer.clone());
         let list = self.ensure_list()?;
         // SAFETY: validated zero-filled upload slice retained through submit completion.
         unsafe {
@@ -678,9 +678,10 @@ impl Dx12CommandEncoder {
                     if !prepared.is_empty() {
                         let _ = self.ensure_list()?;
                         let list = self.list.as_deref().expect("list opened before texture zero");
+                        let retained = &mut self.scratch.as_deref_mut().expect("scratch live before finish").retained;
                         let count = prepared.len() as u32;
                         for item in prepared {
-                            copy_prepared_zero_subresource(list, texture, item, &mut self.retained);
+                            copy_prepared_zero_subresource(list, texture, item, retained);
                         }
                         self.stats.commands += count;
                         if texture.format.has_depth_aspect() || texture.format.has_stencil_aspect() {
@@ -698,8 +699,8 @@ impl Dx12CommandEncoder {
                 };
                 if let Some(rtv) = view.rtv() {
                     self.queue_texture_view(&view, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                    self.retained.views.push(view);
-                    self.retained.textures.push(texture.clone());
+                    self.retained_mut().views.push(view);
+                    self.retained_mut().textures.push(texture.clone());
                     let list = self.ensure_list()?;
                     // SAFETY: valid RTV handle in `RENDER_TARGET` state.
                     unsafe { list.ClearRenderTargetView(rtv, &[0.0; 4], None) };
@@ -713,8 +714,8 @@ impl Dx12CommandEncoder {
                             let sub = texture.calc_subresource_plane(mip, layer, plane);
                             self.queue_texture_subresource(texture, sub, D3D12_RESOURCE_STATE_DEPTH_WRITE);
                         }
-                        self.retained.views.push(view);
-                        self.retained.textures.push(texture.clone());
+                        self.retained_mut().views.push(view);
+                        self.retained_mut().textures.push(texture.clone());
                         let list = self.ensure_list()?;
                         // SAFETY: valid DSV handle with cleared plane(s) in `DEPTH_WRITE` state.
                         unsafe { list.ClearDepthStencilView(dsv, flags, 0.0, 0, None) };

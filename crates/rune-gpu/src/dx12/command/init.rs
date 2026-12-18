@@ -19,7 +19,7 @@
 
 #![allow(unsafe_code)]
 
-use std::collections::HashMap;
+use rune_core::FxHashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -141,10 +141,10 @@ type SavedBufState = (Arc<Mutex<D3D12_RESOURCE_STATES>>, D3D12_RESOURCE_STATES);
 /// and buffer states are restored so future barrier preambles match actual GPU state.
 #[derive(Default)]
 pub(crate) struct LazyInitShadow {
-    entries: HashMap<usize, ShadowEntry>,
-    buf_zeroed: HashMap<usize, Arc<AtomicBool>>,
-    saved_tex_states: HashMap<usize, SavedTexStates>,
-    saved_buf_states: HashMap<usize, SavedBufState>,
+    entries: FxHashMap<usize, ShadowEntry>,
+    buf_zeroed: FxHashMap<usize, Arc<AtomicBool>>,
+    saved_tex_states: FxHashMap<usize, SavedTexStates>,
+    saved_buf_states: FxHashMap<usize, SavedBufState>,
     committed: bool,
 }
 
@@ -219,10 +219,10 @@ impl LazyInitShadow {
 
     /// Snapshots every texture and buffer state that `build_state_preamble(cb)` will advance.
     pub(crate) fn save_cb_states(&mut self, cb: &Dx12CommandBuffer) {
-        for rec in &cb.initial_tex_states {
+        for rec in &cb.scratch.initial_tex_states {
             self.save_tex_state(&rec.texture);
         }
-        for rec in &cb.initial_buf_states {
+        for rec in &cb.scratch.initial_buf_states {
             self.save_buf_state(&rec.buffer);
         }
     }
@@ -338,9 +338,9 @@ pub(crate) fn build_lazy_init_preamble(
     sync: &Dx12SyncState,
     cb: &Dx12CommandBuffer, shadow: &mut LazyInitShadow,
 ) -> Result<Option<Dx12CommandBuffer>, Dx12Error> {
-    let recorded = &cb.lazy_init_ops;
+    let recorded = &cb.scratch.lazy_init_ops;
     let bufs: Vec<&Dx12Buffer> =
-        cb.initial_buf_states.iter().map(|r| &r.buffer).filter(|b| shadow.buffer_needs_zero(b)).collect();
+        cb.scratch.initial_buf_states.iter().map(|r| &r.buffer).filter(|b| shadow.buffer_needs_zero(b)).collect();
     if recorded.is_empty() && bufs.is_empty() { return Ok(None); }
     let mut tasks: Vec<ClearTask<'_>> = Vec::new();
     let mut updates: Vec<(usize, u32, u32, u32, bool)> = Vec::new();
@@ -374,22 +374,23 @@ pub(crate) fn build_lazy_init_preamble(
             "CreateCommandAllocator(lazy_init_preamble)",
             "CreateCommandList(lazy_init_preamble)",
         )?;
-        let mut retained = RetainedResources::default();
+        let mut scratch = sync.cmd_pool.acquire_scratch();
         let record_res = (|| -> Result<(), Dx12Error> {
-            zero_buffers_direct(device, ring, &list, &bufs, shadow, &mut retained)?;
+            zero_buffers_direct(device, ring, &list, &bufs, shadow, &mut scratch.retained)?;
             for task in tasks {
                 if let Some(view) = task.view {
                     emit_clear_direct(&list, task.texture, &view, task.mip, task.layer, task.dsv_flags, shadow);
-                    retained.views.push(view);
-                    retained.textures.push(task.texture.clone());
+                    scratch.retained.views.push(view);
+                    scratch.retained.textures.push(task.texture.clone());
                 } else {
-                    emit_non_rtds_zero_subresource(device, ring, &list, task.texture, task.mip, task.layer, task.dsv_flags, shadow, &mut retained)?;
+                    emit_non_rtds_zero_subresource(device, ring, &list, task.texture, task.mip, task.layer, task.dsv_flags, shadow, &mut scratch.retained)?;
                 }
             }
             Ok(())
         })();
         if let Err(err) = record_res {
             sync.release_abandoned_open(list, allocator, trim_state);
+            sync.cmd_pool.release_scratch(scratch);
             return Err(err);
         }
         let drain_marker = drain.record(&list);
@@ -397,6 +398,7 @@ pub(crate) fn build_lazy_init_preamble(
         if let Err(e) = unsafe { list.Close() } {
             drop(list);
             sync.release_allocator(allocator, trim_state, SubmissionStats::default());
+            sync.cmd_pool.release_scratch(scratch);
             return Err(Dx12Error::from_win("Close(lazy_init_preamble)", &e));
         }
         Some(Dx12CommandBuffer {
@@ -404,8 +406,7 @@ pub(crate) fn build_lazy_init_preamble(
             trim_state: Some(trim_state),
             stats: SubmissionStats { lists: 1, commands },
             list: Some(list),
-            drain_marker, retained,
-            initial_tex_states: Vec::new(), initial_buf_states: Vec::new(), lazy_init_ops: Vec::new(),
+            drain_marker, scratch,
             pending_maps: Vec::new(), pending_work_done: Vec::new(),
         })
     };
@@ -575,8 +576,9 @@ impl Dx12CommandEncoder {
         if let Some(rtv) = view.rtv() {
             let sub = texture.calc_subresource(mip, layer);
             self.queue_texture_subresource(texture, sub, D3D12_RESOURCE_STATE_RENDER_TARGET);
-            self.retained.views.push(view);
-            self.retained.textures.push(texture.clone());
+            let retained = self.retained_mut();
+            retained.views.push(view);
+            retained.textures.push(texture.clone());
             self.flush_pending_barriers();
             let list = self.list.as_deref().expect("list opened before inline clear");
             // SAFETY: `rtv` is retained through fence completion and transitioned to `RENDER_TARGET`.
@@ -588,8 +590,9 @@ impl Dx12CommandEncoder {
                 let sub = texture.calc_subresource_plane(mip, layer, plane);
                 self.queue_texture_subresource(texture, sub, D3D12_RESOURCE_STATE_DEPTH_WRITE);
             }
-            self.retained.views.push(view);
-            self.retained.textures.push(texture.clone());
+            let retained = self.retained_mut();
+            retained.views.push(view);
+            retained.textures.push(texture.clone());
             self.flush_pending_barriers();
             let list = self.list.as_deref().expect("list opened before inline clear");
             // SAFETY: `dsv` is retained through fence completion with cleared plane(s) in `DEPTH_WRITE`.
@@ -610,7 +613,7 @@ impl Dx12CommandEncoder {
                 continue;
             }
             let id = Arc::as_ptr(lazy).addr();
-            let Some(entry) = self.local_lazy_init.get(&id) else { continue };
+            let Some(entry) = self.scratch().local_lazy_init.get(&id) else { continue };
             let is_ds = is_depth_stencil_format(op.texture.format);
             let (mut need_color, mut dsv_flags) = (false, D3D12_CLEAR_FLAGS(0));
             for &(plane, needs_clear, _) in &op.planes[..op.len] {
@@ -669,6 +672,7 @@ impl Dx12CommandEncoder {
         let id = Arc::as_ptr(lazy).addr();
         let planes = lazy_init_plane_count(texture.format);
         let entry = self
+            .scratch_mut()
             .local_lazy_init
             .entry(id)
             .or_insert_with(|| RecordedLazyInit::new(texture, lazy, planes));
