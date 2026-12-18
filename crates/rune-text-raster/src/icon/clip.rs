@@ -16,8 +16,7 @@
 
 mod bounds;
 
-use std::collections::HashMap;
-
+use rune_core::fx::FxHashMap;
 use rune_svg::{Fill, Point, Transform};
 
 use super::area;
@@ -65,7 +64,8 @@ struct ClipPathDef<'a> {
 
 /// All `<clipPath id="...">` definitions found in an icon body.
 pub struct ClipDefs<'a> {
-    defs: HashMap<&'a str, ClipPathDef<'a>>,
+    // Capped at `MAX_CLIP_PATHS` (64) per icon, bounding worst-case collisions.
+    defs: FxHashMap<&'a str, ClipPathDef<'a>>,
 }
 
 /// Yields the next XML element start, self-closing, or end tag from `rest` (starting with `<`
@@ -259,9 +259,9 @@ impl<'a> ClipDefs<'a> {
     /// Zero allocations when `body` does not contain `clipPath`.
     pub fn parse(body: &'a str) -> Self {
         if !body.contains("clipPath") {
-            return Self { defs: HashMap::new() };
+            return Self { defs: FxHashMap::default() };
         }
-        let mut defs: HashMap<&'a str, ClipPathDef<'a>> = HashMap::new();
+        let mut defs: FxHashMap<&'a str, ClipPathDef<'a>> = FxHashMap::default();
         let mut rule_stack: Vec<Fill> = Vec::new();
         let mut active: Option<(&'a str, ClipPathDef<'a>, Fill)> = None;
         // Nesting depth inside an open `<clipPath>` (0 = direct child of `<clipPath>`).

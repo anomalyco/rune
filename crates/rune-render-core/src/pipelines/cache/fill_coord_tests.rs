@@ -628,3 +628,53 @@ fn glyph_fallback_prefers_specialized_and_honors_cancel() {
     assert!(!spec_ran);
     assert!(!general_ran);
 }
+
+#[test]
+fn distinct_uber_keys_deduplicate_and_join_independently() {
+    let coord = FillPipelineCoordinator::<usize>::new();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+
+    let keys = [
+        (UberKey::Windfoil { precompiled: false }, 10usize),
+        (UberKey::Windfoil { precompiled: true }, 20usize),
+        (UberKey::Classic { precompiled: false }, 30usize),
+        (UberKey::Classic { precompiled: true }, 40usize),
+    ];
+
+    assert!(coord.submit(
+        keys[0].0,
+        || None,
+        move || FillWork {
+            build: Box::new(move |_cancel| {
+                entered_tx.send(()).expect("entered first build");
+                release_rx.recv().expect("released first build");
+                Some(10)
+            }),
+            publish: Box::new(|_| FillPublishOutcome::Published(None)),
+            post_publish: Box::new(|| {}),
+        },
+    ));
+    entered_rx.recv().expect("worker started first build");
+
+    assert!(!coord.submit(keys[0].0, || None, || panic!("duplicate active key")));
+    for &(key, val) in &keys[1..] {
+        assert!(coord.submit(
+            key,
+            || None,
+            move || FillWork {
+                build: Box::new(move |_cancel| Some(val)),
+                publish: Box::new(|_| FillPublishOutcome::Published(None)),
+                post_publish: Box::new(|| {}),
+            },
+        ));
+        assert!(!coord.submit(key, || None, || panic!("duplicate queued key")));
+    }
+
+    release_tx.send(()).expect("release first build");
+    for &(key, val) in &keys {
+        assert_eq!(coord.join_or_take(key), Some(val));
+        assert_eq!(coord.join_or_take(key), None);
+    }
+    coord.shutdown_and_join();
+}

@@ -457,3 +457,44 @@ fn plan_per_mip_block_levels_handles_diverging_oversized_astc_and_compression_ov
     super::set_disabled_compression_features(k1, rune_gpu::Features::empty());
     assert_eq!(super::worker_disabled_compression_features(k1), rune_gpu::Features::empty());
 }
+
+#[test]
+fn lifo_queue_separates_tail_levels_shrinks_after_burst_and_clears_on_take_all() {
+    let mut q = UploadJobQueue::default();
+    q.push(FakeJob::head("head_g1", 7, 1));
+    q.push(FakeJob { tail_level: Some(1), ..FakeJob::head("tail1_g1", 7, 1) });
+    q.push(FakeJob { tail_level: Some(1), ..FakeJob::head("tail1_g2", 7, 2) });
+    q.push(FakeJob { tail_level: Some(2), ..FakeJob::head("tail2_g1", 7, 1) });
+    assert_eq!(q.tracked_len(), 3);
+
+    let mut batch = Vec::new();
+    let mut skipped = Vec::new();
+    q.pop_lifo_batch(0, 16, &mut batch, &mut skipped);
+    assert_eq!(batch.iter().map(|j| j.label).collect::<Vec<_>>(), vec!["tail2_g1", "tail1_g2", "head_g1"]);
+    assert_eq!(skipped.iter().map(|j| j.label).collect::<Vec<_>>(), vec!["tail1_g1"]);
+    assert_eq!(q.tracked_len(), 3);
+
+    // Releasing one key leaves sibling `(source_id, tail_level)` entries tracked.
+    q.finish_keys([(7, Some(1))]);
+    assert_eq!(q.tracked_len(), 2);
+    q.finish_keys([(7, None), (7, Some(2))]);
+    assert_eq!(q.tracked_len(), 0);
+
+    // Exceed the 64-entry hysteresis threshold, finish all keys, then confirm `take_all` clears.
+    for id in 0..200u64 {
+        q.push(FakeJob::head("burst", id, 1));
+    }
+    assert_eq!(q.tracked_len(), 200);
+    batch.clear();
+    skipped.clear();
+    q.pop_lifo_batch(0, 200, &mut batch, &mut skipped);
+    assert_eq!(batch.len(), 200);
+    q.finish_keys(batch.iter().map(UploadJob::dedup_key));
+    assert_eq!(q.tracked_len(), 0);
+
+    q.push(FakeJob::head("pending", 99, 1));
+    q.push(FakeJob { tail_level: Some(0), ..FakeJob::head("pending_tail", 99, 1) });
+    assert_eq!(q.take_all().len(), 2);
+    assert!(q.is_empty());
+    assert_eq!(q.tracked_len(), 0);
+}

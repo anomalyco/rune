@@ -12,9 +12,11 @@
 //! (colour), so the CPU and GPU renderers draw it as they draw any.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::OnceLock;
+
+use rune_core::fx::FxHashMap;
 
 use crate::fonts::blob::FontBlob;
 use crate::fonts::collection::FontCollection as Collection;
@@ -129,7 +131,7 @@ pub fn shape_engine_run(
 }
 
 /// What a glyph id draws: a unit of text in a style and browser CSS family stack.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq)]
 struct Unit {
     text: String,
     family: String,
@@ -140,16 +142,212 @@ struct Unit {
     generation: u32,
 }
 
+/// Inline index bucket for hash-indexed tables (zero heap allocation without collisions).
+enum Bucket {
+    One(u32),
+    Many(Vec<u32>),
+}
+
+impl Bucket {
+    #[inline]
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::One(idx) => std::slice::from_ref(idx),
+            Self::Many(idxs) => idxs,
+        }
+    }
+
+    fn push(&mut self, idx: u32) {
+        match self {
+            Self::One(first) => *self = Self::Many(vec![*first, idx]),
+            Self::Many(idxs) => idxs.push(idx),
+        }
+    }
+}
+
+/// Borrowed lookup key matching [`Unit`] without allocating owned strings on warm hits.
+#[derive(Clone, Copy)]
+pub(super) struct UnitKey<'a> {
+    pub(super) text: &'a str,
+    pub(super) family: &'a str,
+    pub(super) weight: u16,
+    pub(super) italic: bool,
+    pub(super) rtl: bool,
+    pub(super) lang: &'a str,
+    pub(super) generation: u32,
+}
+
+impl UnitKey<'_> {
+    #[inline]
+    fn matches(self, unit: &Unit) -> bool {
+        unit.weight == self.weight
+            && unit.italic == self.italic
+            && unit.rtl == self.rtl
+            && unit.generation == self.generation
+            && unit.text == self.text
+            && unit.family == self.family
+            && unit.lang == self.lang
+    }
+
+    fn owned(self) -> Unit {
+        Unit {
+            text: self.text.to_owned(),
+            family: self.family.to_owned(),
+            weight: self.weight,
+            italic: self.italic,
+            rtl: self.rtl,
+            lang: self.lang.to_owned(),
+            generation: self.generation,
+        }
+    }
+}
+
 #[derive(Default)]
-struct Units {
-    ids: HashMap<Unit, u32>,
+pub(super) struct Units {
+    // Unbounded table keyed by rendered text: keep `RandomState` digests against HashDoS,
+    // then index the already-keyed `u64` digest in `FxHashMap` without double SipHash.
+    hasher: RandomState,
+    ids: FxHashMap<u64, Bucket>,
     units: Vec<Unit>,
+}
+
+impl Units {
+    pub(super) fn id_of_borrowed(&mut self, key: UnitKey<'_>) -> u32 {
+        let digest = self.hasher.hash_one((
+            key.text, key.family, key.weight, key.italic, key.rtl, key.lang, key.generation,
+        ));
+        self.id_of_with_digest(digest, key)
+    }
+
+    pub(super) fn id_of_with_digest(&mut self, digest: u64, key: UnitKey<'_>) -> u32 {
+        let Self { ids, units, .. } = self;
+        match ids.entry(digest) {
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                for &idx in slot.get().as_slice() {
+                    if key.matches(&units[idx as usize]) {
+                        return idx + BLANK + 1;
+                    }
+                }
+                let idx = units.len() as u32;
+                units.push(key.owned());
+                slot.get_mut().push(idx);
+                idx + BLANK + 1
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                let idx = units.len() as u32;
+                units.push(key.owned());
+                slot.insert(Bucket::One(idx));
+                idx + BLANK + 1
+            }
+        }
+    }
+}
+
+const SCRATCH_CAP: usize = 64;
+
+#[inline]
+fn trim_vec<T>(v: &mut Vec<T>) {
+    v.clear();
+    if v.capacity() > SCRATCH_CAP {
+        v.shrink_to(SCRATCH_CAP);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WidthSource { Cached(usize), Measured(usize) }
+
+struct UnitPlan { start: usize, end: usize, word_end: usize, first: usize, last: usize, inked: usize, word_widths: Option<WidthSource> }
+
+#[derive(Default)]
+struct RunUnits {
+    // Keyed by arbitrary run text: use `RandomState` digests so crafted collisions stay bounded.
+    hasher: RandomState,
+    index: FxHashMap<u64, Bucket>,
+    entries: Vec<(usize, usize, usize, WidthSource)>,
+}
+
+impl RunUnits {
+    fn get(&self, run_text: &str, text: &str, count: usize) -> Option<WidthSource> {
+        let bucket = self.index.get(&self.hasher.hash_one((text, count)))?;
+        bucket.as_slice().iter().find_map(|&idx| {
+            let (start, end, n, src) = self.entries[idx as usize];
+            (n == count && &run_text[start..end] == text).then_some(src)
+        })
+    }
+
+    fn insert(&mut self, run_text: &str, start: usize, end: usize, count: usize, src: WidthSource) {
+        let text = &run_text[start..end];
+        let digest = self.hasher.hash_one((text, count));
+        let Self { index, entries, .. } = self;
+        match index.entry(digest) {
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                for &idx in slot.get().as_slice() {
+                    let e = &mut entries[idx as usize];
+                    if e.2 == count && &run_text[e.0..e.1] == text {
+                        *e = (start, end, count, src);
+                        return;
+                    }
+                }
+                let idx = entries.len() as u32;
+                entries.push((start, end, count, src));
+                slot.get_mut().push(idx);
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                let idx = entries.len() as u32;
+                entries.push((start, end, count, src));
+                slot.insert(Bucket::One(idx));
+            }
+        }
+    }
+
+    fn clear_and_trim(&mut self) {
+        self.index.clear();
+        if self.index.capacity() > SCRATCH_CAP {
+            self.index.shrink_to(SCRATCH_CAP);
+        }
+        trim_vec(&mut self.entries);
+    }
+
+    fn take(&mut self) -> Self {
+        Self { hasher: self.hasher.clone(), index: std::mem::take(&mut self.index), entries: std::mem::take(&mut self.entries) }
+    }
+}
+
+#[derive(Default)]
+struct ShapeScratch {
+    plans: Vec<UnitPlan>, spans: Vec<u32>, prefix_ends: Vec<u32>,
+    cached_widths: Vec<CachedWidths>, run_units: RunUnits,
+    // `(start, end, prefix_base, prefix_count)` byte ranges into `run.text`.
+    uncached: Vec<(usize, usize, usize, usize)>,
+}
+
+struct ShapeScratchGuard(Option<ShapeScratch>);
+
+impl ShapeScratchGuard {
+    fn take() -> Self {
+        Self(Some(SHAPE_SCRATCH.with_borrow_mut(|s| ShapeScratch {
+            plans: std::mem::take(&mut s.plans), spans: std::mem::take(&mut s.spans),
+            prefix_ends: std::mem::take(&mut s.prefix_ends), cached_widths: std::mem::take(&mut s.cached_widths),
+            run_units: s.run_units.take(), uncached: std::mem::take(&mut s.uncached),
+        })))
+    }
+}
+
+impl Drop for ShapeScratchGuard {
+    fn drop(&mut self) {
+        if let Some(mut s) = self.0.take() {
+            trim_vec(&mut s.plans); trim_vec(&mut s.spans); trim_vec(&mut s.prefix_ends);
+            trim_vec(&mut s.cached_widths); s.run_units.clear_and_trim(); trim_vec(&mut s.uncached);
+            SHAPE_SCRATCH.with_borrow_mut(|slot| *slot = s);
+        }
+    }
 }
 
 thread_local! {
     static UNITS: RefCell<Units> = RefCell::default();
     static WIDTH_CACHE: RefCell<WidthCache> = RefCell::default();
     static FAMILY_SCOPE: RefCell<Option<PlatformFamilyScope>> = const { RefCell::new(None) };
+    static SHAPE_SCRATCH: RefCell<ShapeScratch> = RefCell::default();
 }
 
 struct ScopeGuard(Option<PlatformFamilyScope>);
@@ -171,19 +369,8 @@ pub fn with_family_scope<R>(scope: PlatformFamilyScope, f: impl FnOnce() -> R) -
     f()
 }
 
-fn id_of(unit: Unit) -> u32 {
-    UNITS.with_borrow_mut(|u| {
-        // One hash probe for a hit or a miss: the vacant entry inserts without hashing again.
-        let Units { ids, units } = u;
-        match ids.entry(unit) {
-            std::collections::hash_map::Entry::Occupied(slot) => *slot.get(),
-            std::collections::hash_map::Entry::Vacant(slot) => {
-                let id = units.len() as u32 + BLANK + 1;
-                units.push(slot.key().clone());
-                *slot.insert(id)
-            }
-        }
-    })
+fn id_of_borrowed(key: UnitKey<'_>) -> u32 {
+    UNITS.with_borrow_mut(|u| u.id_of_borrowed(key))
 }
 
 /// Parley's shaper for the face: one glyph per grapheme. Each unit's trailing white space is
@@ -204,30 +391,12 @@ fn shape(run: &PlatformText<'_>, out: &mut Vec<PlatformGlyph>) {
     let font_key = FontKey { font: font.clone(), rtl: run.rtl, lang: lang.to_owned() };
     let end_of = |i: usize, ends: &[u32]| ends.get(i).map_or(run.text.len(), |&e| e as usize);
 
-    #[derive(Clone, Copy)]
-    enum WidthSource {
-        Cached(usize),
-        Measured(usize),
-    }
-
-    struct UnitPlan {
-        start: usize,
-        end: usize,
-        word_end: usize,
-        first: usize,
-        last: usize,
-        inked: usize,
-        word_widths: Option<WidthSource>,
-    }
-
-    let mut plans: Vec<UnitPlan> = Vec::with_capacity(run.units.len());
-    let mut spans: Vec<u32> = Vec::new();
-    let mut prefix_ends: Vec<u32> = Vec::new();
+    let mut scratch_guard = ShapeScratchGuard::take();
     // Run-local storage of cached hits so clearing `WIDTH_CACHE` at capacity during insertion
     // can never drop widths needed by this run, plus within-run deduplication of uncached units.
-    let mut cached_widths: Vec<CachedWidths> = Vec::new();
-    let mut run_units: HashMap<(&str, usize), WidthSource> = HashMap::new();
-    let mut uncached: Vec<(&str, usize, usize)> = Vec::new();
+    let ShapeScratch { plans, spans, prefix_ends, cached_widths, run_units, uncached } =
+        scratch_guard.0.as_mut().expect("ShapeScratchGuard active");
+    plans.reserve(run.units.len());
 
     // Track monotonic UTF-16 offset into `run.text` in O(run.text.len()).
     let mut byte_cursor = 0usize;
@@ -259,13 +428,13 @@ fn shape(run: &PlatformText<'_>, out: &mut Vec<PlatformGlyph>) {
             let word_end = end_of(first + inked, run.graphemes).min(end);
             let word_widths = if word_end > start && inked > 0 {
                 let word = &run.text[start..word_end];
-                if let Some(&src) = run_units.get(&(word, inked)) {
+                if let Some(src) = run_units.get(run.text, word, inked) {
                     Some(src)
                 } else if let Some(hit) = bucket.and_then(|b| b.get(word)).filter(|w| w.len() == inked) {
                     let idx = cached_widths.len();
                     cached_widths.push(hit.clone());
                     let src = WidthSource::Cached(idx);
-                    run_units.insert((word, inked), src);
+                    run_units.insert(run.text, start, word_end, inked, src);
                     Some(src)
                 } else {
                     let base = prefix_ends.len();
@@ -279,9 +448,9 @@ fn shape(run: &PlatformText<'_>, out: &mut Vec<PlatformGlyph>) {
                     }
                     let u16_end = utf16_at(word_end, &mut byte_cursor, &mut utf16_cursor);
                     spans.extend_from_slice(&[u16_start, u16_end, inked as u32]);
-                    uncached.push((word, base, inked));
+                    uncached.push((start, word_end, base, inked));
                     let src = WidthSource::Measured(base);
-                    run_units.insert((word, inked), src);
+                    run_units.insert(run.text, start, word_end, inked, src);
                     Some(src)
                 }
             } else {
@@ -291,13 +460,13 @@ fn shape(run: &PlatformText<'_>, out: &mut Vec<PlatformGlyph>) {
                 let s_from = graphemes[i] as usize;
                 let s_to = end_of(first + i + 1, run.graphemes).min(end);
                 let space = &run.text[s_from..s_to];
-                if run_units.contains_key(&(space, 1)) {
+                if run_units.get(run.text, space, 1).is_some() {
                     continue;
                 }
                 if let Some(hit) = bucket.and_then(|b| b.get(space)).filter(|w| w.len() == 1) {
                     let idx = cached_widths.len();
                     cached_widths.push(hit.clone());
-                    run_units.insert((space, 1), WidthSource::Cached(idx));
+                    run_units.insert(run.text, s_from, s_to, 1, WidthSource::Cached(idx));
                     continue;
                 }
                 let base = prefix_ends.len();
@@ -306,8 +475,8 @@ fn shape(run: &PlatformText<'_>, out: &mut Vec<PlatformGlyph>) {
                 let u16_len = u16_end.saturating_sub(u16_start);
                 spans.extend_from_slice(&[u16_start, u16_end, 1]);
                 prefix_ends.push(u16_len);
-                uncached.push((space, base, 1));
-                run_units.insert((space, 1), WidthSource::Measured(base));
+                uncached.push((s_from, s_to, base, 1));
+                run_units.insert(run.text, s_from, s_to, 1, WidthSource::Measured(base));
             }
             plans.push(UnitPlan { start, end, word_end, first, last, inked, word_widths });
         }
@@ -316,17 +485,18 @@ fn shape(run: &PlatformText<'_>, out: &mut Vec<PlatformGlyph>) {
     let measured = if prefix_ends.is_empty() {
         Vec::new()
     } else {
-        measure_run(&font, run.text, run.rtl, lang, &spans, &prefix_ends)
+        measure_run(&font, run.text, run.rtl, lang, spans, prefix_ends)
     };
 
     if !uncached.is_empty() {
         let mut scratch: Vec<f32> = Vec::new();
         WIDTH_CACHE.with_borrow_mut(|cache| {
             cache.sync_generation(current_gen);
-            for &(text, base, count) in &uncached {
+            for &(start, end, base, count) in uncached.iter() {
                 if count > MAX_SINGLE_CACHED_PREFIXES {
                     continue;
                 }
+                let text = &run.text[start..end];
                 if count == 1 {
                     if let Some(&raw) = measured.get(base) {
                         let w = raw as f32;
@@ -353,18 +523,18 @@ fn shape(run: &PlatformText<'_>, out: &mut Vec<PlatformGlyph>) {
     };
 
     let unit = |text: &str| {
-        id_of(Unit {
-            text: text.to_owned(),
-            family: family.clone(),
+        id_of_borrowed(UnitKey {
+            text,
+            family: &family,
             weight,
             italic: run.italic,
             rtl: run.rtl,
-            lang: lang.to_owned(),
+            lang,
             generation: current_gen,
         })
     };
 
-    for plan in plans {
+    for plan in plans.iter() {
         let graphemes = &run.graphemes[plan.first..plan.last];
         let word = &run.text[plan.start..plan.word_end];
         let whole = word.chars().any(joins);
@@ -387,7 +557,7 @@ fn shape(run: &PlatformText<'_>, out: &mut Vec<PlatformGlyph>) {
         for i in plan.inked..graphemes.len() {
             let space = &run.text
                 [graphemes[i] as usize..end_of(plan.first + i + 1, run.graphemes).min(plan.end)];
-            let width = run_units.get(&(space, 1)).map_or(0.0, |&src| width_at(src, 0, 0.0));
+            let width = run_units.get(run.text, space, 1).map_or(0.0, |src| width_at(src, 0, 0.0));
             out.push(PlatformGlyph { id: BLANK, advance: width, x_offset: 0.0 });
         }
     }
@@ -610,4 +780,85 @@ fn font() -> Vec<u8> {
         out.resize(out.len().div_ceil(4) * 4, 0);
     }
     out
+}
+
+#[cfg(test)]
+impl Units {
+    pub(super) fn len(&self) -> usize {
+        self.units.len()
+    }
+
+    pub(super) fn bucket_len(&self, digest: u64) -> usize {
+        self.ids.get(&digest).map_or(0, |b| b.as_slice().len())
+    }
+
+    pub(super) fn text_of(&self, id: u32) -> Option<&str> {
+        self.units.get(id.checked_sub(BLANK + 1)? as usize).map(|u| u.text.as_str())
+    }
+}
+
+#[cfg(test)]
+pub(super) fn assert_shape_scratch_reuse_and_trim() {
+    let mut text = String::new();
+    let mut ranges = Vec::with_capacity(128);
+    for i in 0..128usize {
+        let start = text.len();
+        text.push_str(&i.to_string());
+        ranges.push((start, text.len()));
+        text.push(' ');
+    }
+    let dup_start = text.len();
+    text.push('0');
+    let dup_end = text.len();
+
+    let before_idx_cap = {
+        let mut outer = ShapeScratchGuard::take();
+        let s = outer.0.as_mut().expect("outer scratch active");
+        for (i, &(start, end)) in ranges.iter().enumerate() {
+            s.plans.push(UnitPlan {
+                start,
+                end,
+                word_end: end,
+                first: 0,
+                last: 0,
+                inked: 1,
+                word_widths: Some(WidthSource::Measured(i)),
+            });
+            s.spans.push(i as u32);
+            s.prefix_ends.push(i as u32);
+            s.cached_widths.push(CachedWidths::Single(i as f32));
+            s.run_units.insert(&text, start, end, 1, WidthSource::Measured(i));
+            s.uncached.push((start, end, i, 1));
+        }
+        assert_eq!(s.run_units.get(&text, &text[dup_start..dup_end], 1), Some(WidthSource::Measured(0)));
+        assert_eq!(s.run_units.get(&text, &text[dup_start..dup_end], 2), None);
+        assert!(s.plans.capacity() >= 128);
+        assert!(s.run_units.index.capacity() >= 128);
+
+        let inner = ShapeScratchGuard::take();
+        let inner_s = inner.0.as_ref().expect("inner scratch active");
+        assert!(inner_s.plans.is_empty());
+        assert!(inner_s.run_units.entries.is_empty());
+        drop(inner);
+
+        s.run_units.index.capacity()
+    };
+
+    let reused = ShapeScratchGuard::take();
+    let s = reused.0.as_ref().expect("reused scratch active");
+    assert!(s.plans.is_empty() && s.plans.capacity() >= SCRATCH_CAP && s.plans.capacity() < 128);
+    assert!(s.spans.is_empty() && s.spans.capacity() >= SCRATCH_CAP && s.spans.capacity() < 128);
+    assert!(s.prefix_ends.is_empty() && s.prefix_ends.capacity() >= SCRATCH_CAP && s.prefix_ends.capacity() < 128);
+    assert!(s.cached_widths.is_empty() && s.cached_widths.capacity() >= SCRATCH_CAP && s.cached_widths.capacity() < 128);
+    assert!(s.uncached.is_empty() && s.uncached.capacity() >= SCRATCH_CAP && s.uncached.capacity() < 128);
+    assert!(
+        s.run_units.entries.is_empty()
+            && s.run_units.entries.capacity() >= SCRATCH_CAP
+            && s.run_units.entries.capacity() < 128
+    );
+    assert!(
+        s.run_units.index.is_empty()
+            && s.run_units.index.capacity() > 0
+            && s.run_units.index.capacity() < before_idx_cap
+    );
 }

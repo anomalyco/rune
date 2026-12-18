@@ -83,13 +83,14 @@ struct SplitPlan<'r, 'c> {
 #[cold]
 #[inline(never)]
 fn claim_missing_copy_console_warning(fingerprint: u64) -> bool {
-    use std::collections::HashSet;
     use std::sync::{Mutex, OnceLock};
 
-    const MAX_WARNED_KEYS: usize = 256;
-    static WARNED: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
+    use rune_core::fx::FxHashSet;
 
-    let warned = WARNED.get_or_init(|| Mutex::new(HashSet::new()));
+    const MAX_WARNED_KEYS: usize = 256;
+    static WARNED: OnceLock<Mutex<FxHashSet<u64>>> = OnceLock::new();
+
+    let warned = WARNED.get_or_init(|| Mutex::new(FxHashSet::default()));
     let mut guard = warned.lock().unwrap_or_else(|e| e.into_inner());
     guard.len() < MAX_WARNED_KEYS && guard.insert(fingerprint)
 }
@@ -145,10 +146,11 @@ pub fn report_missing_backdrop_copy_usage(
         return;
     }
     let fingerprint = {
-        use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
 
-        let mut hasher = DefaultHasher::new();
+        use rune_core::fx::FxHasher;
+
+        let mut hasher = FxHasher::default();
         (what, err, format, in_layer).hash(&mut hasher);
         hasher.finish()
     };

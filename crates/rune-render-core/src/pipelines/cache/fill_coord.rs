@@ -36,12 +36,14 @@ mod approval;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::VecDeque;
     use std::sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
     };
     use std::thread::JoinHandle;
+
+    use rune_core::fx::FxHashMap;
 
     use super::super::DevicePipelineCache;
     use super::super::types::UberKey;
@@ -149,7 +151,7 @@ mod native {
     }
 
     struct CoordState<T> {
-        entries: HashMap<UberKey, Arc<InFlightFill<T>>>,
+        entries: FxHashMap<UberKey, Arc<InFlightFill<T>>>,
         queue: VecDeque<QueuedFill<T>>,
         active: Option<(UberKey, Arc<InFlightFill<T>>)>,
         worker_active: bool,
@@ -168,7 +170,7 @@ mod native {
     impl<T> Default for CoordState<T> {
         fn default() -> Self {
             Self {
-                entries: HashMap::new(),
+                entries: FxHashMap::default(),
                 queue: VecDeque::new(),
                 active: None,
                 worker_active: false,
