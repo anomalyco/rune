@@ -35,13 +35,13 @@ pub use rune_present::timing::gpu::{
     damage_area_pct,
 };
 pub use rune_present::timing::stage::{
-    FrameGate, FrameObservation, FrameStage, FrameStageEvent, StageBoundary, WindowFocusEvent,
-    WindowKeyEvent,
+    FrameGate, FrameObservation, FrameStage, FrameStageEvent, PointerHandled, StageBoundary,
+    WindowFocusEvent, WindowKeyEvent, WindowPointerEvent, WindowPointerKind,
 };
 #[allow(unused_imports)]
 #[doc(hidden)] pub use rune_present::timing::stage::{
     FrameStageScope, HostObservability, ObservationRegistration, ObservationSlot,
-    OnFrameObservation, OnFrameStage, OnWindowFocus, OnWindowKey, StageGuard, StageRegistration,
+    OnFrameObservation, OnFrameStage, OnWindowFocus, OnWindowKey, OnWindowPointer, SharedWindowPointer, StageGuard, StageRegistration,
     StageScopeGuard, WindowObservability, active, emit, mask_outer_scope, obs_active,
 };
 

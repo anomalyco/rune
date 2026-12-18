@@ -505,6 +505,7 @@ impl Backing {
     #[cfg(target_os = "windows")]
     #[doc(hidden)] pub slot_wake: Option<SlotWake>,
     #[doc(hidden)] pub meter: crate::frame::surface_stats::SurfaceMeter,
+    #[doc(hidden)] pub frame_reports: crate::frame::encoded::FrameReports,
     /// The display `refollow_pointer` last found the pointer on, away from the overlay's.
     #[doc(hidden)] pub refollow_away: Option<winit::monitor::MonitorHandle>,
     /// Originally resolved monitor pinned while shown under `follow_pointer == false` so

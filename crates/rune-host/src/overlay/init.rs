@@ -124,6 +124,7 @@ impl OverlayCore {
             #[cfg(target_os = "windows")]
             slot_wake: None,
             meter,
+            frame_reports: crate::frame::encoded::FrameReports::new(None, Some(name)),
             refollow_away: None,
             #[cfg(not(target_os = "macos"))]
             pinned_monitor: None,

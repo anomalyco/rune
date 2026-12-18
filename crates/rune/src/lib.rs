@@ -442,9 +442,9 @@ pub use frame::stage::UploadFastPathSnapshot;
 #[cfg(feature = "full-runtime")]
 pub use frame::stage::UploadRejectCounts;
 #[cfg(feature = "full-runtime")]
-pub use frame::stage::WindowFocusEvent;
-#[cfg(feature = "full-runtime")]
-pub use frame::stage::WindowKeyEvent;
+pub use frame::stage::{
+    PointerHandled, WindowFocusEvent, WindowKeyEvent, WindowPointerEvent, WindowPointerKind,
+};
 #[cfg(feature = "full-runtime")]
 pub use frame::stage::damage_area_pct;
 #[cfg(feature = "full-runtime")]
@@ -935,7 +935,7 @@ pub use runtime::{
     DisplayFeatureKind, DisplayFeatureOcclusion, DisplayFeatureOrientation, DisplayFeatureState,
     DuplicateKey, EdrHeadroom, ElementDetails, ElementInfo, Env, FrameSnapshot, HelpLook, HighlightAnchor,
     HighlightLayout, HighlightLayoutBatch, HighlightLayoutQuery, ImageMenu, KeyboardCurve,
-    LargeContentItem, LayoutSeed, MatchedHandover, MotionElement, Occluder, OverflowKind,
+    LargeContentItem, LayoutNode, LayoutSeed, MatchedHandover, MotionElement, Occluder, OverflowKind,
     OverflowWarning, PaintCluster,
     PaintCommand, PaintTextRun, PanicPhase, PanicReport, PasteCompletion, PasteRequest, Pick, Picked, Pose,
     Provided, ResolvedTextStyle, RoundedBox, Runtime, SceneClock, SelectedText, SelectionChange,

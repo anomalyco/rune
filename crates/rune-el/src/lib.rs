@@ -302,7 +302,7 @@ pub use runtime::{
     Cx, DEFAULT_STATIC_HTML_MAX_BYTES, DisplayFeature, DisplayFeatureKind,
     DisplayFeatureOcclusion, DisplayFeatureOrientation, DisplayFeatureState, EdrHeadroom,
     ElementInfo, Env, HelpLook, HighlightAnchor, HighlightLayout, HighlightLayoutBatch,
-    HighlightLayoutQuery, ImageMenu, KeyboardCurve, Pick, Picked, Provided, RawPointerInput,
+    HighlightLayoutQuery, ImageMenu, KeyboardCurve, LayoutNode, Pick, Picked, Provided, RawPointerInput,
     ResolvedTextStyle, SelectedText, SelectionChange, StaticHtmlError, StaticHtmlOptions,
     StaticHtmlSnapshot, TextHit, TextLine, TextMark, TextSelection, TouchHandleAnchor, TouchPhase,
     TouchSelectionHandle, TouchSelectionKind, TouchSelectionSnapshot, VirtualDocumentCopyRange,

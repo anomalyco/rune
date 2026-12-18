@@ -376,6 +376,7 @@ use presentation::FitHold;
     app_hide: fit::AppHideSlot,
     /// RAII lease arming thread-local foreground capture while a standalone/headless runtime lives.
     #[doc(hidden)] pub foreground_lease: crate::platform::foreground::HeadlessForegroundLease,
+    #[doc(hidden)] pub pointer_obs: Option<Box<crate::runtime::input::pointer::observe::PointerObservability>>,
 }
 
 impl HostState {
@@ -557,6 +558,7 @@ impl HostState {
             pending_focus_window: None,
             app_hide: Default::default(),
             foreground_lease: crate::platform::foreground::HeadlessForegroundLease::unarmed(),
+            pointer_obs: None,
         }
     }
 

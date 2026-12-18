@@ -208,6 +208,8 @@ impl Drop for OverlayHost {
         on_outside_press,
         on_displays,
         on_active_space,
+        on_frame_encoded,
+        on_frame_drawn,
         wayland_layer,
         wayland_surface,
         prewarm_shaders,
@@ -237,6 +239,7 @@ impl Drop for OverlayHost {
     let text = TextSystem::for_window(defaults.fonts, defaults.families);
     let mut rt = Runtime::with_text_hosted(state, view, size, Env::default(), text);
     rt.configure(runtime);
+    rt.core_mut().set_window_key(Some(name));
     rt.core_mut().set_host_trackpad_momentum(cfg!(target_os = "macos"));
     rt.track_marks = compositor.is_some();
     rt.on_key = on_key;
@@ -276,6 +279,9 @@ impl Drop for OverlayHost {
         suspend_during_file_dialog,
         release_after,
     );
+    if on_frame_encoded.is_some() {
+        core.frame_reports = crate::frame::encoded::FrameReports::new(on_frame_encoded, Some(name));
+    }
     core.rest_after = rest_after;
     core.frame_latency = frame_latency;
     core.wide_color = wide_color;
@@ -317,6 +323,7 @@ impl Drop for OverlayHost {
         on_outside_press,
         on_displays,
         on_active_space,
+        on_frame_drawn,
         shared,
         after_hidden_slot,
         after_presented_slot,

@@ -122,6 +122,9 @@ fn build_shared_window_core(p: SharedWindowCoreParams<'_>) -> RuntimeCore {
     hooks.on_ime = spec.on_ime;
     hooks.on_back_gesture = spec.on_back_gesture;
     hooks.turn_scope = turn_scope;
+    if let Some(hook) = spec.options.window_pointer_hook() {
+        core.set_window_pointer_hook(Some(hook.to_shared()));
+    }
 
     (core, hooks)
 }

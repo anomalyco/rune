@@ -536,6 +536,11 @@ use crate::frame::host_step::{
     overlay.core.dirty = false;
 
     let gpu_live = overlay.core.gpu.as_ref().is_some_and(|g| !g.is_lost());
+    if !overlay.prewarm && gpu_live {
+        let started = overlay.now.unwrap_or(submitted);
+        let _seq = overlay.core.frame_reports.drawn(Some(submitted), None, started, info.update_ms);
+        overlay.app.run_on_frame_drawn();
+    }
     #[cfg(target_os = "macos")]
     if gpu_live { overlay.settle_copy_src(); }
     let Some(live) = overlay.core.surface.live_mut() else {

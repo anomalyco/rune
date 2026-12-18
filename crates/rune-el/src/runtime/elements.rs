@@ -174,3 +174,100 @@ pub struct ElementInfo {
     /// [`Runtime::frame_snapshot`](crate::Runtime::frame_snapshot).
     pub material_fallback: bool,
 }
+/// Privacy-safe, copyable wireframe snapshot of one presented element visited by
+/// `Runtime::visit_layout`.
+///
+/// Enforces the static-label privacy boundary at the type level: exposes only compile-time
+/// `&'static str` identifiers ([`Self::role`] and [`Self::trace_name`]) and never dynamic text,
+/// labels, keys, test IDs, accessible names, tooltips, or user input content.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct LayoutNode {
+    /// Stable internal node identifier (matching Rune's retained `NodeId(u64)`).
+    pub id: u64,
+    /// Nearest presented ancestor's stable identifier, or `None` for the root.
+    pub parent_id: Option<u64>,
+    /// Presented bounding box `[x, y, w, h]` in logical window points.
+    pub rect: [f32; 4],
+    /// Portion of [`Self::rect`] left visible after applying ancestor clips `[x, y, w, h]`.
+    pub visible: [f32; 4],
+    /// Static element role name (same as [`ElementInfo::role`]).
+    pub role: &'static str,
+    /// Optional compile-time [`El::trace_name`](crate::El::trace_name) label.
+    pub trace_name: Option<&'static str>,
+    /// Effective resolved surface fill prior to element opacity (same as [`ElementInfo::effective_fill`]).
+    pub effective_fill: Option<Color>,
+    /// Presented border colour when border width is non-zero (same as [`ElementInfo::border_color`]).
+    pub border_color: Option<Color>,
+    /// Primary corner radius in logical points (same as [`ElementInfo::radius`]).
+    pub radius: f32,
+    /// Effective opacity including ancestors (same as [`ElementInfo::opacity`]).
+    pub opacity: f32,
+    /// Whether this element clips its descendants (same as [`ElementInfo::clips`]).
+    pub clips: bool,
+    /// Axes this element scrolls along (`[x, y]`).
+    pub scroll_axes: [bool; 2],
+    /// This scroll container's own drawn scroll offset `[x, y]` in content points (`[0.0, 0.0]` when not scrollable).
+    pub scroll_offset: [f32; 2],
+    /// Cumulative scroll offset carried from enclosing scroll viewports in window points (same as [`ElementInfo::scrolled`]).
+    pub scrolled: [f32; 2],
+    /// Whether this element is a secure input/container or lies inside a secure ancestor.
+    pub is_secure: bool,
+    /// Whether this element or an ancestor is disabled.
+    pub disabled: bool,
+    /// Whether this element currently holds keyboard focus.
+    pub focused: bool,
+    /// Whether the pointer currently hovers this element.
+    pub hovered: bool,
+    /// Whether a pointer press is currently active on this element.
+    pub pressed: bool,
+}
+
+impl LayoutNode {
+    /// Internal constructor used by `rune-runtime` to build a `#[non_exhaustive]` `LayoutNode`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    #[doc(hidden)] pub const fn new(
+        id: u64,
+        parent_id: Option<u64>,
+        rect: [f32; 4],
+        visible: [f32; 4],
+        role: &'static str,
+        trace_name: Option<&'static str>,
+        effective_fill: Option<Color>,
+        border_color: Option<Color>,
+        radius: f32,
+        opacity: f32,
+        clips: bool,
+        scroll_axes: [bool; 2],
+        scroll_offset: [f32; 2],
+        scrolled: [f32; 2],
+        is_secure: bool,
+        disabled: bool,
+        focused: bool,
+        hovered: bool,
+        pressed: bool,
+    ) -> Self {
+        Self {
+            id,
+            parent_id,
+            rect,
+            visible,
+            role,
+            trace_name,
+            effective_fill,
+            border_color,
+            radius,
+            opacity,
+            clips,
+            scroll_axes,
+            scroll_offset,
+            scrolled,
+            is_secure,
+            disabled,
+            focused,
+            hovered,
+            pressed,
+        }
+    }
+}

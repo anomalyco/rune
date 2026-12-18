@@ -348,8 +348,8 @@ impl RuntimeCore {
     /// Wheel or trackpad delta in points (positive `dy` moves content down, like a browser's
     /// negative deltaY). Applied 1:1: the platform supplies its own momentum phases. A run of
     /// deltas keeps to the viewport it began on (`WheelLock::vertical_run`), even at its end.
-    pub fn wheel(&mut self, x: f32, y: f32, dy: f32) {
-        if !x.is_finite() || !y.is_finite() || !dy.is_finite() { return; }
+    pub fn wheel(&mut self, x: f32, y: f32, dy: f32) { if x.is_finite() && y.is_finite() && dy.is_finite() { self.observe_pointer_scroll(x, y, |rt| rt.wheel_inner(x, y, dy)); } }
+    fn wheel_inner(&mut self, x: f32, y: f32, dy: f32) {
         if !self.pointer.is_touch_input() { self.sync_primary_pointer(cx::PrimaryPointer::Hover); }
         let (x, y) = self.locked_point(x, y);
         let phased = self.scroll.wheel_phased();

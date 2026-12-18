@@ -39,7 +39,7 @@ impl<T: 'static> OverlaySpec<T> {
             on_materials: None, animate_reveal: false, suspend_during_file_dialog: false, release_after: None, rest_after: crate::window::rest::REST_AFTER,
             renderer: crate::RendererKind::Gpu, pointer_edge: PointerEdgePolicy::default(), sizing: crate::ContentSizing::Fixed, min_size: None, max_size: None,
             outside_namespace: None, outside_all_outputs: false, outside_layer: None,
-            outside_hole_frame: crate::OutsideHoleFrame::Catcher, on_outside_press: None, on_displays: None, on_active_space: None,
+            outside_hole_frame: crate::OutsideHoleFrame::Catcher, on_outside_press: None, on_displays: None, on_active_space: None, on_frame_encoded: None, on_frame_drawn: None,
             wayland_layer: crate::overlay::wayland_layer::WaylandLayerConfig::default(),
             wayland_surface: WaylandSurface::Layer,
             prewarm_shaders: None,
@@ -309,6 +309,31 @@ impl<T: 'static> OverlaySpec<T> {
         /// macOS: runs inside an update transaction when the active Space changes, like
         /// [`App::on_active_space`](crate::App::on_active_space).
         on_active_space(f: fn(&mut T, &mut crate::Tx)) => on_active_space;
+    }
+    /// Runs on the UI thread after each frame of this overlay (`Drawn`, `Unchanged`, or
+    /// `Skipped`), with `FrameEncoded::window` set to this overlay's name, like
+    /// [`App::on_frame_encoded`](crate::App::on_frame_encoded). Zero-cost when unset.
+    #[inline]
+    pub fn on_frame_encoded(mut self, f: impl FnMut(&crate::FrameEncoded) + 'static) -> Self {
+        self.on_frame_encoded = Some(Box::new(f));
+        self
+    }
+
+    /// Runs on the UI thread after each `Drawn` frame of this overlay with its runtime, like
+    /// [`App::on_frame_drawn`](crate::App::on_frame_drawn). Zero-cost when unset.
+    #[inline]
+    pub fn on_frame_drawn(mut self, f: impl FnMut(&crate::Runtime<T>) + 'static) -> Self {
+        self.on_frame_drawn = Some(Box::new(f));
+        self
+    }
+
+    /// Runs on the UI thread after Rune dispatches a pointer or scroll interaction on this
+    /// overlay, with `WindowPointerEvent::window` set to this overlay's name, like
+    /// [`App::on_window_pointer`](crate::App::on_window_pointer). Zero-cost when unset.
+    #[inline]
+    pub fn on_window_pointer(mut self, f: impl FnMut(&crate::WindowPointerEvent) + 'static) -> Self {
+        self.runtime.core.on_window_pointer = Some(std::rc::Rc::new(std::cell::RefCell::new(f)) as crate::frame::stage::SharedWindowPointer);
+        self
     }
 
     /// Fallback handler for text-field menus when native pop-ups are unavailable, like

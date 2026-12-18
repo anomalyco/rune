@@ -45,6 +45,8 @@ use crate::window::DriverBridge;
     fn notify_displays(&mut self, event: &crate::DisplayEvent, displays: &[crate::Display]) -> bool;
     fn has_on_active_space(&self) -> bool;
     fn notify_active_space(&mut self) -> bool;
+    /// Runs the configured `OverlaySpec::on_frame_drawn` hook after a drawn frame.
+    fn run_on_frame_drawn(&mut self) {}
     /// Drains queued typed updates into `rt`, returning `(queued, updated)`.
     fn drain_updates(&mut self) -> (bool, bool);
     /// Closes the typed `updates` queue and drops all pending updates unrun outside the mutex.
@@ -429,6 +431,12 @@ macro_rules! impl_overlay_app {
                 $crate::overlay::app::notify_active_space(&mut $($deref)? self.rt, self.on_active_space)
             }
 
+            fn run_on_frame_drawn(&mut self) {
+                if let Some(hook) = self.on_frame_drawn.as_mut() {
+                    hook(&$($deref)? self.rt);
+                }
+            }
+
             fn drain_updates(&mut self) -> (bool, bool) {
                 drain_shared_updates(&mut $($deref)? self.rt, &self.shared)
             }
@@ -575,6 +583,7 @@ pub use crate::impl_overlay_app;
     #[doc(hidden)] pub on_outside_press: Option<fn(&mut T, crate::PointerButton, &mut Tx)>,
     #[doc(hidden)] pub on_displays: Option<fn(&mut T, &crate::DisplayEvent, &[crate::Display], &mut Tx)>,
     #[doc(hidden)] pub on_active_space: Option<fn(&mut T, &mut Tx)>,
+    #[doc(hidden)] pub on_frame_drawn: Option<crate::frame::encoded::OnFrameDrawn<T>>,
     #[doc(hidden)] pub shared: Arc<Shared<T>>,
     #[doc(hidden)] pub after_hidden_slot: AfterHiddenSlot<T>,
     #[doc(hidden)] pub after_presented_slot: AfterPresentedSlot<T>,

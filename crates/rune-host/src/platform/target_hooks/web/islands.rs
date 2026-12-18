@@ -138,6 +138,9 @@ impl<S: 'static> SharedIslandRuntime<S> {
         let (mut core, _, _, _, _) = rt.into_parts();
         core.enable_view_reads();
         core.set_window_key(Some(&island.canvas_id));
+        if let Some(cb) = island.window_pointer_hook() {
+            core.set_window_pointer_hook(Some(crate::window::spec::options::wrap_send_window_pointer(cb)));
+        }
         core.set_srgb_blend(defaults.srgb_blend);
         core.host.test_id_attribute = defaults.test_id_attribute.clone();
         core.set_subtree_capture_hosted(true);
@@ -185,15 +188,19 @@ impl<S: 'static> SharedIslandRuntime<S> {
         state: Rc<SharedStateCell<S>>, defaults: SharedIslandDefaults, island: &mut WebIsland<S>,
         viewport: (f32, f32), env: Env, live_wake: Waker, redraw_key: Option<RedrawKey<S>>,
     ) -> (Self, crate::frame::stage::HostObservability) {
+        let on_window_pointer = island.window_pointer_hook();
         let observability = crate::frame::stage::new_host_observability(
             island.take_window_observability(),
             Some(&island.canvas_id),
         );
-        let sibling = {
+        let mut sibling = {
             let _startup = observability.scope_stages(None);
             Self::new_sibling(state, defaults, island, viewport, env, live_wake)
                 .with_redraw_key(redraw_key)
         };
+        if let Some(cb) = on_window_pointer {
+            sibling.rt_mut().set_window_pointer_hook(Some(crate::window::spec::options::wrap_send_window_pointer(cb)));
+        }
         (sibling, observability)
     }
 

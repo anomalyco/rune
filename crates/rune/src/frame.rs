@@ -189,6 +189,9 @@ pub mod stage {
     #[path = "fast_paths_tests.rs"]
     mod fast_paths_tests;
     #[cfg(test)]
+    #[path = "observability_tests.rs"]
+    mod observability_tests;
+    #[cfg(test)]
     #[path = "stage_tests.rs"]
     mod tests;
 }

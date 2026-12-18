@@ -177,8 +177,8 @@ pub use timing::gpu::{
 };
 pub use timing::presented::{FramePresented, PresentedOutcome};
 pub use timing::stage::{
-    FrameGate, FrameObservation, FrameStage, FrameStageEvent, StageBoundary, WindowFocusEvent,
-    WindowKeyEvent,
+    FrameGate, FrameObservation, FrameStage, FrameStageEvent, PointerHandled, StageBoundary,
+    WindowFocusEvent, WindowKeyEvent, WindowPointerEvent, WindowPointerKind,
 };
 pub use timing::stall::ArmSummary;
 pub use timing::stall::EncodedAttempt;

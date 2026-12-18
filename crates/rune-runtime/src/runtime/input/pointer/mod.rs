@@ -8,6 +8,7 @@ use super::*;
 #[doc(hidden)] pub use telemetry::PointerTarget;
 #[doc(hidden)] pub mod drag;
 #[doc(hidden)] pub mod map;
+#[doc(hidden)] pub mod observe;
 #[doc(hidden)] pub mod press;
 #[doc(hidden)] pub mod pressing;
 #[doc(hidden)] pub mod scroll_drag;

@@ -105,7 +105,8 @@ impl RuntimeCore {
     /// A wheel or trackpad scroll at window point (`ev.x`, `ev.y`), with its modifiers and
     /// phase. The innermost [`El::on_wheel`] handler there hears it first, bubbling through
     /// every ancestor past scroll views; what none takes scrolls as [`Self::wheel_xy`] does.
-    pub fn wheel_event(&mut self, ev: WheelEvent) {
+    pub fn wheel_event(&mut self, ev: WheelEvent) { self.observe_pointer_scroll(ev.x, ev.y, |rt| rt.wheel_event_inner(ev)); }
+    fn wheel_event_inner(&mut self, ev: WheelEvent) {
         let (x, y) = self.locked_point(ev.x, ev.y);
         let time = ev.time.filter(|t| t.is_finite()).unwrap_or_else(|| self.event_time_for(ev.touch));
         let ev = { let mut _ev = ev; _ev.x = x; _ev.y = y; _ev.time = Some(time); _ev };
@@ -233,7 +234,7 @@ impl RuntimeCore {
             self.build();
             self.end_exit_mask();
         }
-        self.run_wheel(app, repost.gesture, None, repost.ev, repost.phased, one)
+        self.run_wheel_inner(app, repost.gesture, None, repost.ev, repost.phased, one, false)
     }
 
     /// Handler-only two-finger touchscreen pan (`WheelEvent::touch == true`): locked to its
@@ -496,9 +497,12 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn run_gesture(&mut self, app: &mut dyn AppDriver, chain: Vec<String>, gesture: Gesture, tx: &mut Tx) -> bool {
         match gesture {
             Gesture::TouchWheel(ev) => {
-                return self.run_phased_gesture(app, PhasedChannel::TouchWheel, ev.phase, &chain, tx, |rt, app, path, tx| {
+                let took = self.run_phased_gesture(app, PhasedChannel::TouchWheel, ev.phase, &chain, tx, |rt, app, path, tx| {
                     rt.call_touch_wheel(app, path, ev, tx)
                 });
+                let handled = if took { rune_present::timing::stage::PointerHandled::Handler } else { rune_present::timing::stage::PointerHandled::None };
+                self.emit_observed_scroll(ev.x, ev.y, None, handled);
+                return took;
             }
             Gesture::Magnify(ev) if ev.wheel => {
                 return self.dispatch_phased_chain(app, &chain, tx, &|rt, app, path, tx| {

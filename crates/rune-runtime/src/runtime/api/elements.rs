@@ -10,6 +10,15 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn elements(&self) -> Vec<ElementInfo> { self.core().elements() }
 
+    /// Visits every presented element in the last frame without allocating strings or vectors.
+    ///
+    /// Callable directly (including inside [`App::on_frame_drawn`](crate::App::on_frame_drawn)).
+    /// Each [`LayoutNode`] carries stable internal `u64` node IDs, geometry, visual styling,
+    /// per-container and cumulative scroll offsets, interaction/privacy flags, and static-only
+    /// labels (`role` and `trace_name`) — never dynamic text, labels, keys, or input content.
+    #[inline(always)]
+    pub fn visit_layout(&self, f: impl FnMut(&LayoutNode)) { self.core().visit_layout(f); }
+
     /// Snapshot of the element paths rebuilt/repainted by the last commit and the damage
     /// rectangles redrawn by the last presented window frame (in logical window points).
     ///

@@ -501,6 +501,15 @@ impl<S: 'static> SharedWindowSpec<S> {
         self
     }
 
+    /// Runs on the UI thread after Rune dispatches a pointer or scroll interaction on this shared
+    /// window, like [`App::on_window_pointer`](crate::App::on_window_pointer).
+    pub fn on_window_pointer(mut self, f: impl FnMut(&crate::WindowPointerEvent) + Send + 'static) -> Self {
+        self.options.extra_mut().on_window_pointer = Some(super::options::WindowPointerHook::new(f));
+        self
+    }
+
+    #[doc(hidden)] pub fn has_window_pointer_hook(&self) -> bool { self.options.window_pointer_hook().is_some() }
+
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[doc(hidden)] pub fn take_compositor(&mut self) -> Option<Box<dyn crate::compose::Compositor<S>>> {
         let comp: Box<dyn crate::compose::Compositor<S>> = self.compositor.take()?;
