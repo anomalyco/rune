@@ -52,6 +52,8 @@ mod piece_tests;
 #[cfg(test)]
 mod prop_wrap_evict_tests;
 #[cfg(test)]
+mod rebreak_defer_tests;
+#[cfg(test)]
 mod rebreak_transfer_tests;
 #[cfg(test)]
 mod rebreak_waiting_tests;

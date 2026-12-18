@@ -138,6 +138,14 @@ pub(super) fn count_newlines(s: &[u8]) -> usize {
 /// its bytes, its height the sum of its lines'.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_key: u64, disjoint_spans: bool, a: usize, z: usize, start_flow: Flow, forced: Option<Flow>, runs: Option<Runs<'_>>, scan: &mut Option<LineScan>, found: &mut Vec<Found>) {
+    let allow_bounded = runs.as_ref().is_some_and(|r| r.edit);
+    key_paragraphs_with_bounded(spec, layout_spans, style_key, disjoint_spans, a, z, start_flow, forced, runs, allow_bounded, scan, found);
+}
+
+/// Like [`key_paragraphs`], letting callers allow interval-certified `!can_shape` wrapped-row
+/// deferral (`FixedWrapCfg::measure_bounded_line`) independently of `Runs::edit`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn key_paragraphs_with_bounded(spec: &TextInput<'_>, layout_spans: &[Span], style_key: u64, disjoint_spans: bool, a: usize, z: usize, start_flow: Flow, forced: Option<Flow>, runs: Option<Runs<'_>>, allow_bounded: bool, scan: &mut Option<LineScan>, found: &mut Vec<Found>) {
     // The other width's keying of these bytes, this layout pass, read them already.
     let key = [spec.content.as_ptr().addr(), spec.content.len(), a, z];
     let cache = scan.take_if(|s| runs.is_some() && s.key == key);
@@ -282,7 +290,7 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
                 }
                 Some((h, [w, w], 1u32, false))
             } else if flow == Flow::Ltr && tab_ok != Some(false) && let Some(fw) = r.fixed_wrap && (!fw.proportional || printable != Some(false))
-                && let Some((m, has_g, exact)) = fw.measure_for_keying(r.ascii, words, tab_ok == Some(true), r.edit, active_pairs, group_plan.filter(|_| !groups_failed && wrap_stage.as_deref().is_some_and(lazy::WrapStage::can_stage_groups)), &mut group_buf, &mut mono_sums)
+                && let Some((m, has_g, exact)) = fw.measure_for_keying(r.ascii, words, tab_ok == Some(true), allow_bounded, active_pairs, group_plan.filter(|_| !groups_failed && wrap_stage.as_deref().is_some_and(lazy::WrapStage::can_stage_groups)), &mut group_buf, &mut mono_sums)
             {
                 has_tab = m.has_tab;
                 if exact && let Some(ws) = wrap_stage.as_deref_mut() {
