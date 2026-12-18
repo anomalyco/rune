@@ -5,10 +5,10 @@ use crate::tables::scripts::{SCRIPT_EXT_META, SCRIPT_EXT_OFF, SCRIPT_EXT_POOL};
 
 /// Identity slice backing `script_extensions(ch)` when `ch` has no explicit
 /// override in `ScriptExtensions.txt` (UAX #24 defines `scx(ch) = { sc(ch) }`).
-pub(crate) static SINGLE_SCRIPT: [Script; 213] = {
-    let mut arr = [Script::Common; 213];
+pub(crate) static SINGLE_SCRIPT: [Script; Script::COUNT] = {
+    let mut arr = [Script::Common; Script::COUNT];
     let mut i = 0usize;
-    while i < 213 {
+    while i < Script::COUNT {
         arr[i] = Script::from_u8(i as u8);
         i += 1;
     }

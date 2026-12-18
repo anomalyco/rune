@@ -2,8 +2,14 @@
 // SPDX-License-Identifier: Unicode-3.0
 //
 // UNICODE LICENSE V3 -- COPYRIGHT AND PERMISSION NOTICE
-// Copyright © 1991-2025 Unicode, Inc. All rights reserved.
-// Derived from Unicode Character Database (UCD) 17.0.0 (https://www.unicode.org/license.txt).
+// Copyright © 1991-2026 Unicode, Inc.
+// Derived from Unicode Character Database (UCD) 18.0.0 (https://www.unicode.org/license.txt).
+//
+// NOTICE TO USER: Carefully read the following legal agreement. BY
+// DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR
+// SOFTWARE, YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE
+// TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT
+// DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.
 //
 // Permission is hereby granted, free of charge, to any person obtaining a copy
 // of data files and any associated documentation (the "Data Files") or software
@@ -24,12 +30,17 @@
 // DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
 // TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE
 // OF THE DATA FILES OR SOFTWARE.
+//
+// Except as contained in this notice, the name of a copyright holder shall not
+// be used in advertising or otherwise to promote the sale, use or other
+// dealings in these Data Files or Software without prior written authorization
+// of the copyright holder.
 
 /// 49x49 2-bit-per-cell base UAX #14 pair table (`0=Break, 1=Keep, 2=Context`).
 pub static LB_PAIR_TABLE: [u128; 49] = [
     0x1001801001550801545551100, 0x1001801001550801545551100,
     0x1A89811001550965545551110, 0x1001801001550801545551140,
-    0x1001801001550801544551100, 0x1555555555555955555551555,
+    0x1001801001550801545551100, 0x1555555555555955555551555,
     0x0000000000000000000000000, 0x0001001001550800501551000,
     0x1001801001550A89545551100, 0x2AAAAAAAAA59AAAA6AA9A9AAA,
     0x0000000000000000400000000, 0x1001801001550801545551100,

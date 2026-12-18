@@ -1,4 +1,4 @@
-//! Unicode 17.0.0 / ISO 15924 `Script` enumeration (`0..=212`).
+//! Unicode 18.0.0 / ISO 15924 `Script` enumeration (`0..=214`).
 
 use crate::tables::scripts::SCRIPT_ISO15924;
 
@@ -221,11 +221,13 @@ pub enum Script {
     TaiYo = 210,
     TolongSiki = 211,
     TraditionalHanWithLatin = 212,
+    ProtoCuneiform = 213,
+    Seal = 214,
 }
 
 impl Script {
     /// Total number of defined `Script` discriminants.
-    pub const COUNT: usize = 213;
+    pub const COUNT: usize = 215;
 
     /// Converts a raw `u8` discriminant to `Script`, returning `Unknown` when out of range.
     #[inline(always)]
@@ -302,6 +304,7 @@ impl Script {
             204 => Self::OlOnal, 205 => Self::Sunuwar, 206 => Self::Todhri,
             207 => Self::TuluTigalari, 208 => Self::BeriaErfe, 209 => Self::Sidetic,
             210 => Self::TaiYo, 211 => Self::TolongSiki, 212 => Self::TraditionalHanWithLatin,
+            213 => Self::ProtoCuneiform, 214 => Self::Seal,
             _ => Self::Unknown,
         }
     }

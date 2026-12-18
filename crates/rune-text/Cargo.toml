@@ -147,7 +147,7 @@ rune-svg = { workspace = true, optional = true }
 rune-text-fonts = { workspace = true, optional = true }
 rune-text-raster = { workspace = true, optional = true }
 rune-text-types = { workspace = true, optional = true }
-# Unified Unicode 17.0.0 properties, canonical normalization, and UAX #29 / UAX #14 segmentation.
+# Unified Unicode 18.0.0 properties, canonical normalization, and UAX #29 / UAX #14 segmentation.
 rune-unicode = { workspace = true, optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]

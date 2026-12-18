@@ -91,7 +91,11 @@ fn scripts_iso15924_and_extensions() {
         (Script::TaiYo, *b"Tayo"),
         (Script::TolongSiki, *b"Tols"),
         (Script::TraditionalHanWithLatin, *b"Hntl"),
+        (Script::Jurchen, *b"Jurc"),
+        (Script::ProtoCuneiform, *b"Pcun"),
+        (Script::Seal, *b"Seal"),
     ];
+    assert_eq!(Script::COUNT, 215);
     for (s, tag) in cases {
         assert_eq!(s.iso15924_tag(), tag, "{s:?}");
     }
@@ -447,12 +451,113 @@ fn run_break_suite(
 }
 
 #[test]
+fn unicode_18_grapheme_properties_normalization_and_linebreak() {
+    // UAX #29 18.0.0: newly assigned combining marks and revised GB9c
+    // (`\p{InCB=Linker} \p{InCB=Extend}* × \p{InCB=Consonant}`).
+    assert_eq!(grapheme_boundaries("\u{05D0}\u{05C8}").collect::<Vec<_>>(), vec![0, 4]);
+    assert_eq!(grapheme_boundaries("\u{094D}\u{0915}").collect::<Vec<_>>(), vec![0, 6]);
+    assert_eq!(grapheme_boundaries("\u{1CF5}\u{0915}").collect::<Vec<_>>(), vec![0, 6]);
+    assert_eq!(grapheme_boundaries("\u{1CF5}\u{0308}\u{0915}").collect::<Vec<_>>(), vec![0, 8]);
+    assert_eq!(grapheme_boundaries("\u{1CF6}\u{09AA}").collect::<Vec<_>>(), vec![0, 6]);
+    assert_eq!(grapheme_boundaries("\u{11A3A}\u{11A0B}").collect::<Vec<_>>(), vec![0, 8]);
+
+    let samples = [
+        "\u{05D0}\u{05C8}",
+        "a\u{05D0}\u{05C8}b",
+        "\u{094D}\u{0915}",
+        "a\u{094D}\u{0915}b",
+        "\u{1CF5}\u{0915}",
+        "a\u{1CF5}\u{0915}b",
+        "\u{1CF5}\u{0308}\u{0915}",
+        "a\u{1CF5}\u{0308}\u{0915}b",
+        "\u{1CF6}\u{09AA}",
+        "\u{11A3A}\u{11A0B}",
+        "क\u{094D}ष!",
+        "👨‍👩‍👧‍👦!",
+        "🇺🇸🇯🇵🇺",
+        "a\r\nb\nc",
+    ];
+    for s in samples {
+        let bounds: Vec<usize> = grapheme_boundaries(s).collect();
+        for at in 0..=s.len() {
+            let expected_floor = *bounds.iter().rev().find(|&&b| b <= at).unwrap();
+            let expected_ceil = *bounds.iter().find(|&&b| b >= at).unwrap();
+            let expected_prev = *bounds.iter().rev().find(|&&b| b < at).unwrap_or(&0);
+            let expected_next = *bounds.iter().find(|&&b| b > at).unwrap_or(&s.len());
+            assert_eq!(floor_grapheme_boundary(s, at), expected_floor, "floor({s:?}, {at})");
+            assert_eq!(ceil_grapheme_boundary(s, at), expected_ceil, "ceil({s:?}, {at})");
+            assert_eq!(prev_grapheme_boundary(s, at), expected_prev, "prev({s:?}, {at})");
+            assert_eq!(next_grapheme_boundary(s, at), expected_next, "next({s:?}, {at})");
+        }
+    }
+
+    // Unicode 18.0.0 character properties & scripts.
+    assert_eq!(general_category('\u{0558}'), GeneralCategory::ModifierLetter);
+    assert_eq!(script('\u{0558}'), Script::Armenian);
+    assert_eq!(general_category('\u{05C8}'), GeneralCategory::NonspacingMark);
+    assert_eq!(script('\u{05C8}'), Script::Hebrew);
+    assert_eq!(grapheme_cluster_break('\u{05C8}'), GraphemeClusterBreak::Extend);
+    assert_eq!(canonical_combining_class('\u{05C8}'), 10);
+    assert_eq!(general_category('\u{3D000}'), GeneralCategory::OtherLetter);
+    assert_eq!(script('\u{3D000}'), Script::Seal);
+    assert_eq!(general_category('\u{125A8}'), GeneralCategory::LetterNumber);
+    assert_eq!(script('\u{125A8}'), Script::ProtoCuneiform);
+    assert_eq!(general_category('\u{18E00}'), GeneralCategory::OtherLetter);
+    assert_eq!(script('\u{18E00}'), Script::Jurchen);
+
+    // Canonical ordering for U+05C8 (CCC=10) in both NFD and NFC.
+    assert_eq!(to_nfd("\u{0315}\u{05C8}\u{0327}\u{0061}").as_ref(), "\u{05C8}\u{0327}\u{0315}\u{0061}");
+    assert_eq!(to_nfc("\u{0315}\u{05C8}\u{0327}\u{0061}").as_ref(), "\u{05C8}\u{0327}\u{0315}\u{0061}");
+    assert_eq!(to_nfd("a\u{05B1}\u{05B0}\u{094D}\u{05C8}b").as_ref(), "a\u{094D}\u{05B0}\u{05C8}\u{05B1}b");
+    assert_eq!(to_nfc("a\u{05B1}\u{05B0}\u{094D}\u{05C8}b").as_ref(), "a\u{094D}\u{05B0}\u{05C8}\u{05B1}b");
+
+    // UAX #14 18.0.0: U+00AD -> HH, U+2012/U+2013 -> BA, LB12a (`[^SP HY HH] × GL`),
+    // while CSS Text 3 Loose still breaks before U+2013 after ID without violating LB12a.
+    assert_eq!(line_break_class('\u{00AD}'), LineBreakClass::UnambiguousHyphen);
+    assert_eq!(line_break_class('\u{2012}'), LineBreakClass::BreakAfter);
+    assert_eq!(line_break_class('\u{2013}'), LineBreakClass::BreakAfter);
+    assert_eq!(
+        line_break_boundaries("\u{2013}\u{00A0}", LineBreakOptions::default()).collect::<Vec<_>>(),
+        vec![0, 5]
+    );
+    assert_eq!(
+        line_break_boundaries("\u{3000}\u{00A0}", LineBreakOptions::default()).collect::<Vec<_>>(),
+        vec![0, 5]
+    );
+    fn seg_loose(s: &str) -> Vec<&str> {
+        let loose_ja = LineBreakOptions {
+            strictness: LineBreakStrictness::Loose,
+            word_option: LineBreakWordOption::Normal,
+            ja_zh: true,
+        };
+        let bs: Vec<usize> = line_break_boundaries(s, loose_ja).collect();
+        bs.windows(2).map(|w| &s[w[0]..w[1]]).collect()
+    }
+    assert_eq!(seg_loose("文\u{2013}文"), vec!["文", "\u{2013}", "文"]);
+    assert_eq!(seg_loose("€\u{2013}"), vec!["€\u{2013}"]);
+    assert_eq!(seg_loose("文\u{2013}\u{00A0}文"), vec!["文", "\u{2013}\u{00A0}文"]);
+}
+
+#[test]
 fn official_grapheme_break_conformance() {
     run_break_suite(
         "GraphemeBreakTest.txt",
         &["GraphemeBreakExtraTest.txt", "GraphemeBreakRandomTest.txt"],
         false,
-        |s| grapheme_boundaries(s).collect(),
+        |s| {
+            let bounds: Vec<usize> = grapheme_boundaries(s).collect();
+            for at in 0..=s.len() {
+                let expected_floor = *bounds.iter().rev().find(|&&b| b <= at).unwrap();
+                let expected_ceil = *bounds.iter().find(|&&b| b >= at).unwrap();
+                let expected_prev = *bounds.iter().rev().find(|&&b| b < at).unwrap_or(&0);
+                let expected_next = *bounds.iter().find(|&&b| b > at).unwrap_or(&s.len());
+                assert_eq!(floor_grapheme_boundary(s, at), expected_floor, "floor({s:?}, {at})");
+                assert_eq!(ceil_grapheme_boundary(s, at), expected_ceil, "ceil({s:?}, {at})");
+                assert_eq!(prev_grapheme_boundary(s, at), expected_prev, "prev({s:?}, {at})");
+                assert_eq!(next_grapheme_boundary(s, at), expected_next, "next({s:?}, {at})");
+            }
+            bounds
+        },
     );
 }
 
@@ -610,6 +715,59 @@ fn official_property_parity_all_scalars() {
             _ => BidiPairedBracketType::None,
         };
     }
+    let mut expected_gc = vec![GeneralCategory::Unassigned; 0x110000];
+    if let Some(dgc_path) = resolve_ucd_path(&dir, &["extracted/DerivedGeneralCategory.txt", "DerivedGeneralCategory.txt"]) {
+        let dgc = fs::read_to_string(dgc_path).unwrap();
+        for line in dgc.lines() {
+            let body = line.split('#').next().unwrap().trim();
+            if body.is_empty() {
+                continue;
+            }
+            let mut it = body.split(';').map(str::trim);
+            let cp_spec = it.next().unwrap();
+            let (lo, hi) = if let Some((a, b)) = cp_spec.split_once("..") {
+                (usize::from_str_radix(a, 16).unwrap(), usize::from_str_radix(b, 16).unwrap())
+            } else {
+                let v = usize::from_str_radix(cp_spec, 16).unwrap();
+                (v, v)
+            };
+            let gc = match it.next().unwrap() {
+                "Cn" => GeneralCategory::Unassigned,
+                "Lu" => GeneralCategory::UppercaseLetter,
+                "Ll" => GeneralCategory::LowercaseLetter,
+                "Lt" => GeneralCategory::TitlecaseLetter,
+                "Lm" => GeneralCategory::ModifierLetter,
+                "Lo" => GeneralCategory::OtherLetter,
+                "Mn" => GeneralCategory::NonspacingMark,
+                "Me" => GeneralCategory::EnclosingMark,
+                "Mc" => GeneralCategory::SpacingMark,
+                "Nd" => GeneralCategory::DecimalNumber,
+                "Nl" => GeneralCategory::LetterNumber,
+                "No" => GeneralCategory::OtherNumber,
+                "Zs" => GeneralCategory::SpaceSeparator,
+                "Zl" => GeneralCategory::LineSeparator,
+                "Zp" => GeneralCategory::ParagraphSeparator,
+                "Cc" => GeneralCategory::Control,
+                "Cf" => GeneralCategory::Format,
+                "Co" => GeneralCategory::PrivateUse,
+                "Cs" => GeneralCategory::Surrogate,
+                "Pd" => GeneralCategory::DashPunctuation,
+                "Ps" => GeneralCategory::OpenPunctuation,
+                "Pe" => GeneralCategory::ClosePunctuation,
+                "Pc" => GeneralCategory::ConnectorPunctuation,
+                "Po" => GeneralCategory::OtherPunctuation,
+                "Sm" => GeneralCategory::MathSymbol,
+                "Sc" => GeneralCategory::CurrencySymbol,
+                "Sk" => GeneralCategory::ModifierSymbol,
+                "So" => GeneralCategory::OtherSymbol,
+                "Pi" => GeneralCategory::InitialPunctuation,
+                "Pf" => GeneralCategory::FinalPunctuation,
+                other => panic!("unknown General_Category {other}"),
+            };
+            expected_gc[lo..=hi].fill(gc);
+        }
+    }
+    let has_dgc = resolve_ucd_path(&dir, &["extracted/DerivedGeneralCategory.txt", "DerivedGeneralCategory.txt"]).is_some();
     let mut checked = 0usize;
     for cp in 0u32..=0x10FFFF {
         let Some(ch) = char::from_u32(cp) else { continue; };
@@ -621,6 +779,9 @@ fn official_property_parity_all_scalars() {
             expected_gc_assigned[i],
             "GC assigned U+{cp:04X}"
         );
+        if has_dgc {
+            assert_eq!(general_category(ch), expected_gc[i], "DerivedGeneralCategory U+{cp:04X}");
+        }
         let g = bidi_mirroring_glyph(ch);
         assert_eq!(g.mirrored, expected_mir[i], "BMG mirrored U+{cp:04X}");
         assert_eq!(g.mirroring_glyph.map_or(0, |c| c as u32), expected_bmg[i], "BMG glyph U+{cp:04X}");

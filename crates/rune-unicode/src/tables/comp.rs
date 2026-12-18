@@ -2,8 +2,14 @@
 // SPDX-License-Identifier: Unicode-3.0
 //
 // UNICODE LICENSE V3 -- COPYRIGHT AND PERMISSION NOTICE
-// Copyright © 1991-2025 Unicode, Inc. All rights reserved.
-// Derived from Unicode Character Database (UCD) 17.0.0 (https://www.unicode.org/license.txt).
+// Copyright © 1991-2026 Unicode, Inc.
+// Derived from Unicode Character Database (UCD) 18.0.0 (https://www.unicode.org/license.txt).
+//
+// NOTICE TO USER: Carefully read the following legal agreement. BY
+// DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR
+// SOFTWARE, YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE
+// TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT
+// DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.
 //
 // Permission is hereby granted, free of charge, to any person obtaining a copy
 // of data files and any associated documentation (the "Data Files") or software
@@ -24,6 +30,11 @@
 // DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
 // TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE
 // OF THE DATA FILES OR SOFTWARE.
+//
+// Except as contained in this notice, the name of a copyright holder shall not
+// be used in advertising or otherwise to promote the sale, use or other
+// dealings in these Data Files or Software without prior written authorization
+// of the copyright holder.
 
 pub static COMP_BMP_KEYS: [u32; 928] = [
     0x003C0338, 0x003D0338, 0x003E0338, 0x00410300, 0x00410301, 0x00410302, 0x00410303, 0x00410304,

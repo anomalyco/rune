@@ -1,12 +1,23 @@
-//! Zero-dependency, `#![forbid(unsafe_code)]` Unicode 17.0.0 property lookup,
+//! Zero-dependency, `#![forbid(unsafe_code)]` Unicode 18.0.0 property lookup,
 //! UAX #24 `Script_Extensions`, UAX #9 bidi mirroring/brackets, UAX #15 canonical
 //! normalization (NFD/NFC), UAX #29 extended grapheme cluster & word segmentation,
 //! and UAX #14 + CSS Text 3 line breaking.
 //!
+//! # Unicode 18.0.0 Migration Notes
+//!
+//! Upgrading from Unicode 17.0.0 updates assigned character properties, canonical
+//! combining classes, UAX #29 `GB9c` (`\p{InCB=Linker} \p{InCB=Extend}* × \p{InCB=Consonant}`),
+//! and UAX #14 `LB12a` (`[^SP HY HH] × GL`, plus `U+00AD` -> `HH` and `U+2012`/`U+2013` -> `BA`).
+//! Downstream consumers that cache derived normalization keys, search tokens, or user-perceived
+//! grapheme counts should note that affected sequences (such as newly assigned combining marks
+//! like `U+05C8`, standalone Indic linkers before consonants, or newly assigned scalars such as
+//! `U+0558` and `U+3D000..=U+3FC3F`) can produce different normalized strings, boundary offsets,
+//! and cluster counts than under Unicode 17.0.0.
+//!
 //! # Unicode Data Attribution
 //!
 //! The generated static tables under `src/tables/` are derived from the Unicode Character
-//! Database (UCD) 17.0.0 (`Copyright © 1991-2025 Unicode, Inc.`) and are distributed under
+//! Database (UCD) 18.0.0 (`Copyright © 1991-2026 Unicode, Inc.`) and are distributed under
 //! the Unicode License v3 (`SPDX-License-Identifier: Unicode-3.0`,
 //! <https://www.unicode.org/license.txt>); each generated file carries the full notice.
 
