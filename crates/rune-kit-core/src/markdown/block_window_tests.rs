@@ -888,7 +888,9 @@ fn windowed_copy_parses_chunked_streaming_list_endpoints() {
         .find(|e| e.key.as_deref() == Some("vblocks"))
         .expect("vblocks path")
         .path;
-    let start = VirtualSelectionEndpoint::new(&vblocks_path, "b1", "#0/g0/c1/i33/#1/b0", "Item ".len());
+    // `b1` is a settled list (not an open streaming tail), so its items render directly under `#0`
+    // without `g/c` chunk wrappers; `b38` below remains the chunked streaming tail endpoint.
+    let start = VirtualSelectionEndpoint::new(&vblocks_path, "b1", "#0/i33/#1/b0", "Item ".len());
     let end = VirtualSelectionEndpoint::new(&vblocks_path, "b38", "#0/g0/c1/i34/#1/b0", "Tail 3".len());
     assert!(rt.set_virtual_selection(start, end));
     let partial = copy_cmd(&mut rt);
