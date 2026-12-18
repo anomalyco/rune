@@ -139,20 +139,53 @@ impl IslandSlot {
     }
 }
 
+fn pending_key(pending: &PendingIsland) -> Option<&str> {
+    Some(pending.registry_key.as_str())
+}
+
+fn pending_canvas(pending: &PendingIsland) -> Option<&web_sys::HtmlCanvasElement> {
+    pending.canvas.as_ref()
+}
+
+fn pending_extras(pending: &PendingIsland) -> &[PendingIsland] {
+    pending.extra_windows.as_slice()
+}
+
+fn shared_target_conflicts(
+    raw: &str,
+    registry_key: Option<&str>,
+    canvas: Option<&web_sys::HtmlCanvasElement>,
+) -> bool {
+    if crate::app::web_island::is_direct_canvas(raw) {
+        let peeked = canvas.and_then(|_| crate::app::web_island::peek_direct_canvas(raw));
+        web_math::canvas::targets_conflict(None, peeked.as_ref(), registry_key, canvas)
+    } else {
+        if web_math::canvas::targets_conflict(Some(raw), None, registry_key, canvas) {
+            return true;
+        }
+        let resolved = canvas.and_then(|_| super::canvas::resolve_by_id(raw).ok());
+        web_math::canvas::targets_conflict(None, resolved.as_ref(), None, canvas)
+    }
+}
+
 fn pending_tree_conflicts(
     pending: &PendingIsland,
     registry_key: Option<&str>,
     canvas: Option<&web_sys::HtmlCanvasElement>,
 ) -> bool {
-    if registry_key.is_some_and(|key| pending.registry_key == key)
-        || canvas.is_some_and(|el| pending.canvas.as_ref().is_some_and(|c| c == el))
-    {
-        return true;
-    }
-    pending
-        .extra_windows
-        .iter()
-        .any(|extra| pending_tree_conflicts(extra, registry_key, canvas))
+    web_math::canvas::pending_targets_conflict(
+        pending,
+        registry_key,
+        canvas,
+        &pending_key,
+        &pending_canvas,
+        &|p: &PendingIsland| {
+            p.shared_targets
+                .iter()
+                .any(|raw| shared_target_conflicts(raw, registry_key, canvas))
+        },
+        &pending_extras,
+    )
 }
 
 fn has_canvas_conflict(
@@ -672,6 +705,31 @@ fn check_enqueue_tree(
         node.canvas.as_ref(),
     ) {
         return Err(super::canvas::already_mounted(&node.canvas_id));
+    }
+    for raw in &node.shared_targets {
+        let (display, key_opt, resolved) = if crate::app::web_island::is_direct_canvas(raw) {
+            (
+                crate::app::web_island::display_canvas_id(raw),
+                None,
+                crate::app::web_island::peek_direct_canvas(raw),
+            )
+        } else {
+            (
+                raw.as_str(),
+                Some(raw.as_str()),
+                super::canvas::resolve_by_id(raw).ok(),
+            )
+        };
+        if has_canvas_conflict(
+            registry,
+            queued,
+            primary,
+            active,
+            key_opt,
+            resolved.as_ref(),
+        ) {
+            return Err(super::canvas::already_mounted(display));
+        }
     }
     for extra in &node.extra_windows {
         check_enqueue_tree(registry, queued, primary, active, extra)?;

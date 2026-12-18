@@ -125,6 +125,8 @@ impl IslandControl {
             self.mounted.store(false, Ordering::Release);
             self.closed.store(true, Ordering::Release);
             self.release_surface_buffers.store(false, Ordering::Release);
+            #[cfg(target_arch = "wasm32")]
+            canvas_slot::release_direct_canvases_for_island(self.id);
             self.run_purge();
         }
     }
@@ -136,6 +138,8 @@ impl IslandControl {
         self.mounted.store(false, Ordering::Release);
         self.closed.store(true, Ordering::Release);
         self.release_surface_buffers.store(false, Ordering::Release);
+        #[cfg(target_arch = "wasm32")]
+        canvas_slot::release_direct_canvases_for_island(self.id);
         self.run_purge();
     }
 
@@ -298,6 +302,10 @@ mod canvas_slot {
 
     const PREFIX: &str = "\0rune-canvas:";
     const ISLAND_OWNER_BIT: u64 = 1 << 63;
+    /// Upper bound on unattached `WebIsland::from_canvas` entries (`owner == 0`) retained before
+    /// pruning disconnected canvases and evicting the oldest unowned slot (since `WebIsland` omits
+    /// `Drop` to preserve partial-move destructuring).
+    const MAX_UNOWNED_CANVAS_SLOTS: usize = 64;
 
     static NEXT_CANVAS_SLOT: AtomicU64 = AtomicU64::new(1);
 
@@ -323,7 +331,25 @@ mod canvas_slot {
     #[doc(hidden)] pub fn encode_direct_canvas(canvas: web_sys::HtmlCanvasElement, owner: u64) -> String {
         let id = NEXT_CANVAS_SLOT.fetch_add(1, Ordering::Relaxed);
         let display = canvas.id();
-        CANVAS_SLOTS.with_borrow_mut(|slots| slots.push((id, owner, canvas)));
+        CANVAS_SLOTS.with_borrow_mut(|slots| {
+            if owner == 0
+                && slots.iter().filter(|(_, o, _)| *o == 0).count() >= MAX_UNOWNED_CANVAS_SLOTS
+            {
+                slots.retain(|(_, o, c)| *o != 0 || c.is_connected());
+                while slots.iter().filter(|(_, o, _)| *o == 0).count() >= MAX_UNOWNED_CANVAS_SLOTS {
+                    let Some((pos, _)) = slots
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (_, o, _))| *o == 0)
+                        .min_by_key(|(_, (slot_id, _, _))| *slot_id)
+                    else {
+                        break;
+                    };
+                    slots.swap_remove(pos);
+                }
+            }
+            slots.push((id, owner, canvas));
+        });
         format!("{PREFIX}{id}:{display}")
     }
 
@@ -353,7 +379,7 @@ mod canvas_slot {
     #[doc(hidden)] pub fn rebind_direct_canvas_to_island(raw: &str, island_id: u64) {
         let Some((id, _)) = parse(raw) else { return };
         let new_owner = island_id | ISLAND_OWNER_BIT;
-        let _ = CANVAS_SLOTS.try_with(|cell| {
+        let _res = CANVAS_SLOTS.try_with(|cell| {
             if let Ok(mut slots) = cell.try_borrow_mut()
                 && let Some(entry) = slots.iter_mut().find(|(k, _, _)| *k == id)
             {
@@ -370,7 +396,7 @@ mod canvas_slot {
         if owner == 0 {
             return;
         }
-        let _ = CANVAS_SLOTS.try_with(|cell| {
+        let _res = CANVAS_SLOTS.try_with(|cell| {
             if let Ok(mut slots) = cell.try_borrow_mut() {
                 slots.retain(|(_, o, _)| *o != owner);
             }
@@ -416,13 +442,6 @@ pub struct WebIsland<S: 'static> {
     #[doc(hidden)] pub on_frame_stage: Option<OnIslandFrameStage>,
     #[doc(hidden)] pub on_frame_observation: Option<OnIslandFrameObservation>,
     #[doc(hidden)] pub redraw_key: Option<RedrawKey<S>>,
-}
-
-#[cfg(target_arch = "wasm32")]
-impl<S: 'static> Drop for WebIsland<S> {
-    fn drop(&mut self) {
-        canvas_slot::release_direct_canvas(&self.canvas_id);
-    }
 }
 
 impl<S: 'static> WebIsland<S> {

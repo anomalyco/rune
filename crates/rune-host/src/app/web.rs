@@ -193,6 +193,8 @@ impl<S: 'static> App<S> {
     /// Ignored on native.
     pub fn web_island_with(&mut self, island: WebIsland<S>) -> IslandHandle {
         let handle = self.shared.new_web_island_handle(island.canvas_id());
+        #[cfg(target_arch = "wasm32")]
+        super::web_island::rebind_direct_canvas_to_island(&island.canvas_id, handle.inner.id());
         self.web_islands.push((island, handle.clone()));
         handle
     }

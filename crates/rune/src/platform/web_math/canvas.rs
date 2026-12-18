@@ -180,6 +180,55 @@ pub(crate) fn find_in_open_shadow_roots<R, E>(
     (None, budget.truncated)
 }
 
+/// Whether a queued target `(queued_key, queued_canvas)` collides with an incoming mount
+/// `(incoming_key, incoming_canvas)` by ID registry key or DOM node identity.
+#[inline]
+pub(crate) fn targets_conflict<C: PartialEq>(
+    queued_key: Option<&str>,
+    queued_canvas: Option<&C>,
+    incoming_key: Option<&str>,
+    incoming_canvas: Option<&C>,
+) -> bool {
+    incoming_key.is_some_and(|key| queued_key == Some(key))
+        || incoming_canvas.is_some_and(|el| queued_canvas.is_some_and(|c| c == el))
+}
+
+/// Recursively checks whether an incoming `(incoming_key, incoming_canvas)` collides with a queued
+/// pending island node, any of its queued `shared_targets`, or any nested `extra_windows`.
+pub(crate) fn pending_targets_conflict<N, C, FKey, FCanvas, FShared, FExtras>(
+    node: &N,
+    incoming_key: Option<&str>,
+    incoming_canvas: Option<&C>,
+    node_key: &FKey,
+    node_canvas: &FCanvas,
+    shared_conflicts: &FShared,
+    extras: &FExtras,
+) -> bool
+where
+    C: PartialEq,
+    FKey: Fn(&N) -> Option<&str>,
+    FCanvas: Fn(&N) -> Option<&C>,
+    FShared: Fn(&N) -> bool,
+    FExtras: Fn(&N) -> &[N],
+{
+    targets_conflict(
+        node_key(node),
+        node_canvas(node),
+        incoming_key,
+        incoming_canvas,
+    ) || shared_conflicts(node)
+        || extras(node).iter().any(|extra| {
+            pending_targets_conflict(
+                extra,
+                incoming_key,
+                incoming_canvas,
+                node_key,
+                node_canvas,
+                shared_conflicts,
+                extras,
+            )
+        })
+}
 #[cfg(test)]
 #[path = "canvas_tests.rs"]
 mod tests;

@@ -244,12 +244,18 @@ impl<S: 'static> Shared<S> {
 
     /// Queues a dynamically mounted shared-state web island and wakes the event loop.
     #[doc(hidden)] pub fn push_web_island(self: &Arc<Self>, island: WebIsland<S>, handle: IslandHandle) {
-        if self.core.is_closed() { return; }
+        if self.core.is_closed() {
+            #[cfg(target_arch = "wasm32")]
+            super::super::web_island::release_direct_canvas(&island.canvas_id);
+            return;
+        }
         self.bind_web_island(&handle);
         {
             let mut islands = crate::sync::lock_unpoisoned(&self.web_islands);
             if self.core.is_closed() {
                 drop(islands);
+                #[cfg(target_arch = "wasm32")]
+                super::super::web_island::release_direct_canvas(&island.canvas_id);
                 drop((island, handle));
                 return;
             }

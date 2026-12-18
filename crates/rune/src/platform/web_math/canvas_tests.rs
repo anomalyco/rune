@@ -199,3 +199,85 @@ fn find_in_open_shadow_roots_respects_root_and_node_caps() {
     // Just enough budget finds target cleanly.
     assert_eq!(search(3, 4), (Some("found"), false));
 }
+#[test]
+fn pending_targets_conflict_checks_queued_shared_targets_and_nested_extra_windows() {
+    use super::{pending_targets_conflict, targets_conflict};
+
+    struct FakePending {
+        key: &'static str,
+        canvas: Option<u32>,
+        // `(registry_key, resolved_dom_node_id)`: `registry_key == None` models a direct-canvas
+        // token (so distinct shadow-root canvases sharing an HTML `id` do not collide by key).
+        shared: Vec<(Option<&'static str>, Option<u32>)>,
+        extras: Vec<FakePending>,
+    }
+
+    let queued = FakePending {
+        key: "root",
+        canvas: Some(1),
+        shared: vec![
+            (Some("sidebar"), Some(2)),
+            (None, Some(3)), // direct canvas in closed shadow root (e.g. id="dup")
+        ],
+        extras: vec![FakePending {
+            key: "extra",
+            canvas: Some(4),
+            shared: vec![(Some("nested-shared"), Some(5))],
+            extras: Vec::new(),
+        }],
+    };
+
+    let key_of = |p: &FakePending| Some(p.key);
+    let canvas_of = |p: &FakePending| p.canvas.as_ref();
+    let extras_of = |p: &FakePending| p.extras.as_slice();
+    let conflicts = |in_key: Option<&str>, in_canvas: Option<u32>| {
+        pending_targets_conflict(
+            &queued,
+            in_key,
+            in_canvas.as_ref(),
+            &key_of,
+            &canvas_of,
+            &|p: &FakePending| {
+                p.shared
+                    .iter()
+                    .any(|(sk, sc)| targets_conflict(*sk, sc.as_ref(), in_key, in_canvas.as_ref()))
+            },
+            &extras_of,
+        )
+    };
+
+    // Queued ID-based shared target blocks both ID mount and direct mount of the same DOM node.
+    assert!(conflicts(Some("sidebar"), Some(2)));
+    assert!(conflicts(Some("sidebar"), None));
+    assert!(conflicts(Some("__rune-canvas-99"), Some(2)));
+
+    // Queued direct shared target blocks same DOM node (whether direct or ID-resolved), while
+    // allowing a distinct document canvas that happens to share the same HTML `id`.
+    assert!(conflicts(Some("__rune-canvas-100"), Some(3)));
+    assert!(conflicts(Some("dup"), Some(3)));
+    assert!(!conflicts(Some("dup"), Some(77)));
+
+    // Nested `extra_windows` shared targets are also checked recursively.
+    assert!(conflicts(Some("nested-shared"), Some(5)));
+    assert!(conflicts(Some("__rune-canvas-101"), Some(5)));
+
+    // Unrelated ID and DOM node do not conflict.
+    assert!(!conflicts(Some("other"), Some(88)));
+}
+
+#[test]
+fn web_island_allows_partial_move_destructuring() {
+    fn view(_: &(), _: &mut crate::Cx<()>) -> crate::El {
+        crate::el()
+    }
+    let island = crate::WebIsland::new("panel", view).size((120.0, 40.0));
+    let crate::WebIsland {
+        canvas_id,
+        view: moved_view,
+        size,
+        ..
+    } = island;
+    assert_eq!(canvas_id, "panel");
+    assert_eq!(size, (120.0, 40.0));
+    let _fn_ptr: fn(&(), &mut crate::Cx<()>) -> crate::El = moved_view;
+}
