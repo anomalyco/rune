@@ -100,7 +100,7 @@ pub use handlers::{
     DropTextHandler, EditLens, FieldMenuBuildHandler, FieldMenuPickHandler, GestureArenaHandler,
     HoverOffsetHandler, InputCopyHandler, InputPasteHandler, InputPressHandler, IntoPressHandler,
     KeyHandler, LayoutHandler, LinkFocusHandler, LinkHandler, LinkHoverHandler,
-    LinkSecondaryHandler, MagnifyHandler, PasteContentHandler, PasteHandler,
+    LinkSecondaryHandler, MagicTapHandler, MagnifyHandler, PasteContentHandler, PasteHandler,
     PayloadDragEndHandler, PayloadDragStartHandler, PayloadDropHandler, PayloadHoverHandler, Phase,
     PhysicalInputHandler, PillPressHandler, PointerEvent, PointerHandler, PointerKind,
     PointerLockHandler, PointerMetrics, PointerPress, RotateHandler, ScrollBoolHandler,

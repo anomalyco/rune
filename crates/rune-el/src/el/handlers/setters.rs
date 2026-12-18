@@ -4,8 +4,8 @@
 use std::rc::Rc;
 
 use crate::el::{
-    A11yActionFn, CustomA11yAction, DragFn, El, InputKeyFn, LayoutTxFn, ModalSpec, PointerFn,
-    PressFn, RoleTag, SwipeEdge, Tx, WindowFocusFn,
+    A11yActionFn, CustomA11yAction, DragFn, El, InputKeyFn, LayoutTxFn, MagicTapFn, ModalSpec,
+    PointerFn, PressFn, RoleTag, SwipeEdge, Tx, WindowFocusFn,
 };
 use crate::input::canvas_input::{MagnifyFn, TouchFn, WheelFn};
 use crate::input::physical_input::Handler as PhysicalInputFn;
@@ -13,9 +13,9 @@ use crate::states::StateAccess;
 
 use super::{
     A11yActionHandler, AnimCompleteFn, BackGestureHandler, BoolHandler, DragHandler, EditLens,
-    KeyHandler, LayoutHandler, MagnifyHandler, PhysicalInputHandler, PointerHandler,
-    PointerLockHandler, SecretEditLens, StepHandler, TxHandler, ValueHandler, WheelHandler,
-    merge_chain_flags, take_chain_flags,
+    KeyHandler, LayoutHandler, MagicTapHandler, MagnifyHandler, PhysicalInputHandler,
+    PointerHandler, PointerLockHandler, SecretEditLens, StepHandler, TxHandler, ValueHandler,
+    WheelHandler, merge_chain_flags, take_chain_flags,
 };
 
 #[doc(hidden)] pub fn chain_press_fn(slot: &mut Option<PressFn>, next: PressFn) -> bool {
@@ -55,13 +55,13 @@ macro_rules! define_void_chain_fns {
 }
 
 macro_rules! define_took_chain_fns {
-    ($($(#[$m:meta])* $vis:vis fn $fn_name:ident($FnTy:ty; $($arg:ident),+);)*) => {
+    ($($(#[$m:meta])* $vis:vis fn $fn_name:ident($FnTy:ty; $($arg:ident),*);)*) => {
         $(
             $(#[$m])* $vis fn $fn_name(slot: &mut Option<$FnTy>, next: $FnTy) {
                 *slot = Some(match slot.take() {
-                    Some(prev) => Rc::new(move |mut s, $($arg,)+ tx| {
-                        Tx::took(prev(s.reborrow(), $($arg,)+ tx), tx)
-                            || Tx::took(next(s, $($arg,)+ tx), tx)
+                    Some(prev) => Rc::new(move |mut s, $($arg,)* tx| {
+                        Tx::took(prev(s.reborrow(), $($arg,)* tx), tx)
+                            || Tx::took(next(s, $($arg,)* tx), tx)
                     }),
                     None => next,
                 });
@@ -82,6 +82,8 @@ define_took_chain_fns! {
     fn chain_wheel_fn(WheelFn; ev);
     fn chain_magnify_fn(MagnifyFn; ev);
     fn chain_a11y_action_fn(A11yActionFn; key, action);
+    fn chain_magic_tap_fn(MagicTapFn;);
+    pub(super) fn chain_menu_bar_key_fn(InputKeyFn; ev);
     #[doc(hidden)] pub fn chain_touch_fn(TouchFn; ev);
 }
 
@@ -246,6 +248,11 @@ impl El {
         /// the handler should silently skip when a playground stage has been dropped or during a
         /// state switch (matching [`El::on_focus_lost`]).
         [focus] on_focus_lost_handler(handler: TxHandler) => focus_lost;
+        /// Like [`El::on_focus_lost_handler`], preserving any previously installed focus-lost
+        /// handler. Moves `handler`'s `Rc` directly into the slot with zero allocation when empty;
+        /// otherwise runs the previously installed handler first and `handler` second, reborrowing
+        /// state and meeting [`Tx::live_only`] / [`Tx::local_only`] flags.
+        [chain_focus(chain_press_fn)] chain_on_focus_lost_handler(handler: TxHandler) => focus_lost;
         /// [`El::on_submit`] accepting a pre-erased [`TxHandler`] without an extra `Rc`.
         [@iso input] on_submit_handler(handler: TxHandler) => submit;
         /// [`El::chain_on_submit`] accepting a pre-erased [`TxHandler`].
@@ -437,6 +444,12 @@ impl El {
         /// Composable [`El::on_a11y_action_handler`]: zero-allocation move when empty; otherwise runs
         /// the previous handler first, short-circuiting on `true` (retracting declined flags).
         [@iso chain_handlers(chain_a11y_action_fn)] chain_on_a11y_action_handler(handler: A11yActionHandler) => on_a11y_action;
+        /// [`El::on_magic_tap`] accepting a pre-erased [`MagicTapHandler`] without an extra `Rc`
+        /// allocation.
+        [@iso handlers] on_magic_tap_handler(handler: MagicTapHandler) => on_magic_tap;
+        /// Composable [`El::on_magic_tap_handler`]: zero-allocation move when empty; otherwise runs
+        /// the previous handler first, short-circuiting on `true` (retracting declined flags).
+        [@iso chain_handlers(chain_magic_tap_fn)] chain_on_magic_tap_handler(handler: MagicTapHandler) => on_magic_tap;
         /// [`El::on_back_gesture`] accepting a pre-erased [`BackGestureHandler`] without an extra
         /// `Rc` allocation.
         [handlers] on_back_gesture_handler(handler: BackGestureHandler) => on_back_gesture;

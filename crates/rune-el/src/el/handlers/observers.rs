@@ -22,7 +22,7 @@ use crate::{
 };
 
 use super::handles::define_erased_handler;
-use super::setters::{chain_touch_fn, el_handler_setters};
+use super::setters::{chain_menu_bar_key_fn, chain_touch_fn, el_handler_setters};
 
 define_erased_handler! {
     // ── Scroll & viewport observation handles ────────────────────────────────────────────────────
@@ -185,6 +185,9 @@ impl El {
         /// [`El::on_menu_bar_key`] accepting a pre-erased [`KeyHandler`] without an extra `Rc`
         /// allocation.
         [handlers] on_menu_bar_key_handler(handler: KeyHandler) => menu_bar_key;
+        /// Composable [`El::on_menu_bar_key_handler`]: zero-allocation move when empty; otherwise
+        /// runs the previous handler first, short-circuiting on `true` (retracting declined flags).
+        [chain_handlers(chain_menu_bar_key_fn)] chain_on_menu_bar_key_handler(handler: KeyHandler) => menu_bar_key;
 
         /// [`El::on_menu_shortcut`] accepting a pre-erased [`KeyHandler`] without an extra `Rc`
         /// allocation.

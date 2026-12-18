@@ -33,6 +33,7 @@ fn raw_pointer() -> PointerHandler { PointerHandler(Rc::new(|_, _, _| {})) }
 fn raw_wheel() -> WheelHandler { WheelHandler(Rc::new(|_, _, _| false)) }
 fn raw_magnify() -> MagnifyHandler { MagnifyHandler(Rc::new(|_, _, _| false)) }
 fn raw_a11y() -> A11yActionHandler { A11yActionHandler(Rc::new(|_, _, _, _| false)) }
+fn raw_magic_tap() -> MagicTapHandler { MagicTapHandler(Rc::new(|_, _| false)) }
 fn raw_drop_files() -> DropFilesHandler { DropFilesHandler(Rc::new(|_, _, _| {})) }
 fn raw_drop_handles() -> DropFileHandlesHandler { DropFileHandlesHandler(Rc::new(|_, _, _| {})) }
 fn raw_drop_text() -> DropTextHandler { DropTextHandler(Rc::new(|_, _, _| {})) }
@@ -91,6 +92,8 @@ const SETTER_CASES: &[(&str, fn(), bool)] = &[
     ("chain_on_magnify_handler", || drop(el().chain_on_magnify_handler(raw_magnify())), true),
     ("on_a11y_action_handler", || drop(el().on_a11y_action_handler(raw_a11y())), true),
     ("chain_on_a11y_action_handler", || drop(el().chain_on_a11y_action_handler(raw_a11y())), true),
+    ("on_magic_tap_handler", || drop(el().on_magic_tap_handler(raw_magic_tap())), true),
+    ("chain_on_magic_tap_handler", || drop(el().chain_on_magic_tap_handler(raw_magic_tap())), true),
     ("modal_handler", || drop(el().modal_handler(true, raw_tx())), true),
     ("on_spellcheck_handler", || drop(el().on_spellcheck_handler(true, raw_bool())), true),
     ("on_step_handler", || drop(el().on_step_handler(raw_step())), true),
@@ -99,6 +102,7 @@ const SETTER_CASES: &[(&str, fn(), bool)] = &[
     ("on_unmount_handler_unmarked", || drop(el().on_unmount_handler(raw_tx())), false),
     ("on_visible_handler_unmarked", || drop(el().on_visible_handler(raw_bool())), false),
     ("on_focus_lost_handler_unmarked", || drop(el().on_focus_lost_handler(raw_tx())), false),
+    ("chain_on_focus_lost_handler_unmarked", || drop(el().chain_on_focus_lost_handler(raw_tx())), false),
 ];
 
 const SIBLING_CASES: &[(&str, fn(), bool)] = &[
@@ -134,6 +138,7 @@ const SIBLING_CASES: &[(&str, fn(), bool)] = &[
     ("on_long_press_drag_handler", || drop(el().on_long_press_drag_handler(raw_drag())), true),
     // Negative control in `drag_drop.rs`
     ("on_drop_rejected_handler_unmarked", || drop(el().on_drop_rejected_handler(raw_drop_files())), false),
+    ("chain_on_menu_bar_key_handler_unmarked", || drop(el().chain_on_menu_bar_key_handler(raw_key())), false),
 ];
 
 fn run_isolated_matrix(test_name: &str, cases: &[(&str, fn(), bool)]) {
