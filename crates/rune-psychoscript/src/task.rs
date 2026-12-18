@@ -8,13 +8,14 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 use std::sync::Arc;
+use std::time::Duration;
 
 use rune::time::Instant;
 use rune_core::fx::{FxHashMap, FxHashSet};
 
 use crate::bridge::{FnHandle, HostCtx, Session, Val};
-use crate::workers::Shared;
-use crate::{ErrorKind, ScriptError};
+use crate::workers::{QueuedCompletion, Shared};
+use crate::{ErrorKind, PollBudget, ScriptError};
 
 #[derive(Clone, Copy, PartialEq)]
 struct Due(f64, u64);
@@ -51,8 +52,10 @@ pub(crate) struct Sched {
     defers: VecDeque<(u64, FnHandle)>,
     pending_defers: FxHashSet<u64>,
     jobs: FxHashMap<u64, FnHandle>,
+    ready_completions: VecDeque<QueuedCompletion>,
     prelude_async: Option<FnHandle>,
     next: u64,
+    poll_cursor: u8,
     changed: bool,
     #[cfg(test)]
     #[cfg(feature = "compiler")]
@@ -71,8 +74,10 @@ impl Sched {
             defers: VecDeque::new(),
             pending_defers: FxHashSet::default(),
             jobs: FxHashMap::default(),
+            ready_completions: VecDeque::new(),
             prelude_async: None,
             next: 0,
+            poll_cursor: 0,
             changed: false,
             #[cfg(test)]
             #[cfg(feature = "compiler")]
@@ -219,6 +224,14 @@ impl Sched {
                 self.pending_defers.shrink_to(pdcap);
             }
         }
+        let jobs = &self.jobs;
+        self.ready_completions.retain(|item| jobs.contains_key(&item.id));
+        if self.ready_completions.is_empty() {
+            if self.ready_completions.capacity() > 0 { self.ready_completions.shrink_to_fit(); }
+        } else {
+            let rcap = self.ready_completions.len().saturating_mul(2).max(8);
+            if self.ready_completions.capacity() > rcap { self.ready_completions.shrink_to(rcap); }
+        }
         if self.jobs.is_empty() {
             if self.jobs.capacity() > 0 {
                 self.jobs.shrink_to_fit();
@@ -271,6 +284,11 @@ impl Sched {
                     .saturating_mul(std::mem::size_of::<(u64, FnHandle)>() + 1),
             )
             .saturating_add(
+                self.ready_completions
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<QueuedCompletion>()),
+            )
+            .saturating_add(
                 self.errors
                     .capacity()
                     .saturating_mul(std::mem::size_of::<ScriptError>()),
@@ -299,6 +317,16 @@ impl Sched {
 
     pub(crate) fn has_live_defers(&self) -> bool {
         !self.pending_defers.is_empty()
+    }
+
+    pub(crate) fn has_ready_completions(&mut self) -> bool {
+        while let Some(front) = self.ready_completions.front() {
+            if self.jobs.contains_key(&front.id) {
+                return true;
+            }
+            self.ready_completions.pop_front();
+        }
+        false
     }
 
     pub(crate) fn take_changed(&mut self) -> bool {
@@ -355,6 +383,12 @@ impl Sched {
     #[cfg(feature = "compiler")]
     pub(crate) fn jobs_len(&self) -> usize {
         self.jobs.len()
+    }
+
+    #[cfg(test)]
+    #[cfg(feature = "compiler")]
+    pub(crate) fn ready_completions_len(&self) -> usize {
+        self.ready_completions.len()
     }
 
     #[cfg(test)]
@@ -459,42 +493,59 @@ pub(crate) fn build_host_bridge(
     })
 }
 
-/// Delivers completed host async Promises, due timers, deferred tasks, and JS microtask jobs,
-/// running each callback in its own session entry so slice limits reset per callback.
-pub(crate) fn poll(session: &mut Session, now: f64) -> usize {
-    let vm_id = session.vm_id();
-    let Some((done, due)) = session.with_user_data_mut::<Sched, _>(|s| {
-        s.set_clock(now);
-        let completions = s.shared.take_completions_for(vm_id);
-        let mut done = Vec::with_capacity(completions.len());
-        for item in completions {
-            if let Some(settle) = s.jobs.remove(&item.id) {
-                done.push((settle, item));
-            }
-        }
-        let mut due = Vec::new();
-        while let Some(Reverse(Due(at, id))) = s.timers.peek().copied() {
-            if at > now {
-                break;
-            }
-            s.timers.pop();
-            if let Some(p) = s.parked.remove(&id) {
-                due.push(p);
-            }
-        }
-        s.maybe_compact_timers();
-        (done, due)
-    }) else {
-        return 0;
-    };
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PollTracker {
+    max_callbacks: Option<usize>,
+    max_duration: Option<Duration>,
+    started_at: Option<Instant>,
+    ran: usize,
+}
 
-    let mut resumed = done.len() + due.len();
-    for (settle, item) in done {
-        if session.is_fatal() {
-            drop(item);
-            session.unpin_fn(settle);
-            continue;
+impl PollTracker {
+    pub(crate) fn new(budget: PollBudget) -> Self {
+        Self {
+            max_callbacks: budget.max_callbacks.map(|n| n.max(1)),
+            max_duration: budget.max_duration,
+            started_at: budget.max_duration.map(|_| rune::time::now()),
+            ran: 0,
         }
+    }
+
+    pub(crate) fn can_run(&self) -> bool {
+        if self.ran == 0 {
+            return true;
+        }
+        if let Some(max) = self.max_callbacks
+            && self.ran >= max
+        {
+            return false;
+        }
+        if let (Some(limit), Some(start)) = (self.max_duration, self.started_at)
+            && start.elapsed() >= limit
+        {
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn record(&mut self) {
+        self.ran = self.ran.saturating_add(1);
+    }
+}
+
+fn drain_completions(session: &mut Session, tracker: &mut PollTracker) -> usize {
+    let mut ran = 0;
+    while tracker.can_run() {
+        let next = session.with_user_data_mut::<Sched, _>(|s| {
+            while let Some(item) = s.ready_completions.pop_front() {
+                if let Some(settle) = s.jobs.remove(&item.id) {
+                    return Some((settle, item));
+                }
+            }
+            None
+        });
+        let Some(Some((settle, item))) = next else { break };
+        let mut unpinned = false;
         run_entry(session, |ctx| {
             let (ok, val) = match &item.outcome {
                 Ok(data) => (true, data.to_val(ctx)),
@@ -504,16 +555,32 @@ pub(crate) fn poll(session: &mut Session, now: f64) -> usize {
             let f = ctx.get_fn(settle);
             let res = ctx.call_fn_val(f, Val::UNDEFINED, &[Val::bool(ok), val]);
             ctx.unpin_fn(settle);
+            unpinned = true;
             res
         });
+        if !unpinned { session.unpin_fn(settle); }
+        tracker.record();
+        ran += 1;
+        if session.is_fatal() { clear_defers(session); break; }
     }
+    ran
+}
 
-    for p in due {
-        if session.is_fatal() {
-            session.unpin_fn(p.func);
-            continue;
-        }
+fn drain_timers(session: &mut Session, now: f64, tracker: &mut PollTracker) -> usize {
+    let mut ran = 0;
+    while tracker.can_run() {
+        let next = session.with_user_data_mut::<Sched, _>(|s| {
+            while let Some(Reverse(Due(at, id))) = s.timers.peek().copied() {
+                if at > now { break; }
+                s.timers.pop();
+                if let Some(p) = s.parked.remove(&id) { return Some(p); }
+            }
+            s.maybe_compact_timers();
+            None
+        });
+        let Some(Some(p)) = next else { break };
         let elapsed = (now - p.since).max(0.0);
+        let mut unpinned = false;
         run_entry(session, |ctx| {
             let f = ctx.get_fn(p.func);
             let res = if p.is_wait {
@@ -522,38 +589,102 @@ pub(crate) fn poll(session: &mut Session, now: f64) -> usize {
                 ctx.call_fn_val(f, Val::UNDEFINED, &[])
             };
             ctx.unpin_fn(p.func);
+            unpinned = true;
             res
         });
+        if !unpinned { session.unpin_fn(p.func); }
+        tracker.record();
+        ran += 1;
+        if session.is_fatal() { clear_defers(session); break; }
+    }
+    ran
+}
+
+/// Delivers completed host async Promises, due timers, and deferred tasks within a shared
+/// [`PollBudget`], running each callback in its own session entry so slice limits reset per
+/// callback. When a poll exhausts its budget with remaining work, the starting queue rotates
+/// round-robin (`completions -> timers -> defers`) so sustained load in one queue cannot starve
+/// the others, while preserving strict per-queue ordering and resetting to `0` once caught up.
+pub(crate) fn poll(session: &mut Session, now: f64, budget: PollBudget) -> usize {
+    let vm_id = session.vm_id();
+    let Some(start) = session.with_user_data_mut::<Sched, _>(|s| {
+        s.set_clock(now);
+        for item in s.shared.take_completions_for(vm_id) {
+            if s.jobs.contains_key(&item.id) {
+                s.ready_completions.push_back(item);
+            }
+        }
+        s.poll_cursor % 3
+    }) else {
+        return 0;
+    };
+    if session.is_fatal() {
+        clear_defers(session);
+        return 0;
     }
 
-    resumed += drain_defers(session);
+    let mut tracker = PollTracker::new(budget);
+    let mut resumed = 0;
+    for offset in 0..3u8 {
+        if !tracker.can_run() { break; }
+        resumed += match (start + offset) % 3 {
+            0 => drain_completions(session, &mut tracker),
+            1 => drain_timers(session, now, &mut tracker),
+            _ => drain_defers_inner(session, Some(&mut tracker)),
+        };
+        if session.is_fatal() { return resumed; }
+    }
+
+    session.with_user_data_mut::<Sched, _>(|s| {
+        s.maybe_compact_timers();
+        let remaining = s.has_ready_completions() || s.has_defers() || s.next_deadline().is_some_and(|at| at <= now);
+        if !tracker.can_run() && remaining {
+            s.poll_cursor = (start + 1) % 3;
+            s.changed = true;
+        } else if !remaining {
+            s.poll_cursor = 0;
+        }
+    });
     resumed
 }
 
-/// Removes all queued deferred tasks from [`Sched`] and releases their pinned roots.
+/// Removes all queued deferred tasks, buffered ready completions, pending async job handles, and
+/// parked timers from [`Sched`] (called strictly on fatal error or VM teardown), dropping
+/// completion payloads and unpinning every root outside the scheduler borrow.
 pub(crate) fn clear_defers(session: &mut Session) {
-    let roots = session
-        .with_user_data_mut::<Sched, _>(Sched::take_all_defers)
+    let (roots, dropped) = session
+        .with_user_data_mut::<Sched, _>(|s| {
+            let mut roots = s.take_all_defers();
+            let dropped = std::mem::take(&mut s.ready_completions);
+            roots.extend(s.jobs.drain().map(|(_, func)| func.root()));
+            s.timers.clear();
+            roots.extend(s.parked.drain().map(|(_, p)| p.func.root()));
+            s.poll_cursor = 0;
+            (roots, dropped)
+        })
         .unwrap_or_default();
+    drop(dropped);
     session.unpin_roots(&roots);
 }
-
 /// Runs up to the batch limit of queued deferred tasks (with a fresh slice per callback) and
 /// drains pending Promise microtasks.
-///
-/// Active callbacks beyond the batch limit stay queued in FIFO order for subsequent polls so
-/// their pinned roots remain valid until executed or cleared on fatal error / teardown.
 pub(crate) fn drain_defers(session: &mut Session) -> usize {
-    #[cfg(all(test, feature = "compiler"))]
-    let limit = session
-        .with_user_data::<Sched, _>(Sched::defer_batch_limit)
-        .unwrap_or(DEFER_BATCH_LIMIT);
-    #[cfg(not(all(test, feature = "compiler")))]
-    let limit = DEFER_BATCH_LIMIT;
-    drain_defers_with_limit(session, limit)
+    drain_defers_inner(session, None)
 }
 
-fn drain_defers_with_limit(session: &mut Session, batch_limit: usize) -> usize {
+fn drain_defers_inner(session: &mut Session, budget: Option<&mut PollTracker>) -> usize {
+    #[cfg(all(test, feature = "compiler"))]
+    let limit = session.with_user_data::<Sched, _>(Sched::defer_batch_limit).unwrap_or(DEFER_BATCH_LIMIT);
+    #[cfg(not(all(test, feature = "compiler")))]
+    let limit = DEFER_BATCH_LIMIT;
+    drain_defers_with_limit(session, limit, budget)
+}
+
+fn drain_defers_with_limit(
+    session: &mut Session,
+    batch_limit: usize,
+    mut budget: Option<&mut PollTracker>,
+) -> usize {
     collect_unhandled_rejections(session);
     if session.is_fatal() {
         clear_defers(session);
@@ -561,6 +692,12 @@ fn drain_defers_with_limit(session: &mut Session, batch_limit: usize) -> usize {
     }
     let mut n = 0;
     loop {
+        if budget.as_deref().is_some_and(|b| !b.can_run()) {
+            session.with_user_data_mut::<Sched, _>(|s| {
+                if s.has_defers() { s.changed = true; }
+            });
+            break;
+        }
         if n >= batch_limit {
             let cancelled = session.with_user_data_mut::<Sched, _>(|s| {
                 let cancelled = s.take_cancelled_defers();
@@ -570,19 +707,13 @@ fn drain_defers_with_limit(session: &mut Session, batch_limit: usize) -> usize {
                 }
                 cancelled
             });
-            if let Some(roots) = cancelled {
-                session.unpin_roots(&roots);
-            }
+            if let Some(roots) = cancelled { session.unpin_roots(&roots); }
             break;
         }
         let next = session.with_user_data_mut::<Sched, _>(|s| {
-            s.defers
-                .pop_front()
-                .map(|(id, func)| (func, s.pending_defers.remove(&id)))
+            s.defers.pop_front().map(|(id, func)| (func, s.pending_defers.remove(&id)))
         });
-        let Some(Some((func, active))) = next else {
-            break;
-        };
+        let Some(Some((func, active))) = next else { break };
         if !active {
             session.unpin_fn(func);
             continue;
@@ -595,10 +726,9 @@ fn drain_defers_with_limit(session: &mut Session, batch_limit: usize) -> usize {
             unpinned = true;
             res
         });
-        if !unpinned {
-            session.unpin_fn(func);
-        }
+        if !unpinned { session.unpin_fn(func); }
         n += 1;
+        if let Some(b) = budget.as_deref_mut() { b.record(); }
         if session.is_fatal() {
             clear_defers(session);
             break;
@@ -656,3 +786,8 @@ fn record_err(session: &mut Session, err: ScriptError) {
 #[cfg(feature = "compiler")]
 #[path = "task_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[cfg(feature = "compiler")]
+#[path = "task_budget_tests.rs"]
+mod budget_tests;

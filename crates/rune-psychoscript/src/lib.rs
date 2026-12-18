@@ -118,6 +118,8 @@ pub use options::EventRouter;
 #[cfg(feature = "runtime")]
 pub use options::RoutedEvent;
 #[cfg(feature = "runtime")]
+pub use options::PollBudget;
+#[cfg(feature = "runtime")]
 pub use options::ScriptOptions;
 #[cfg(feature = "runtime")]
 pub use options::Shadows;
