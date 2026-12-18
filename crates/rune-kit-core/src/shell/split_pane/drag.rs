@@ -1,9 +1,9 @@
 //! Per-instance drag tracking for [`SplitPane`](super::SplitPane), kept across rebuilds.
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::HashMap;
 use std::rc::Rc;
 
+use rune_core::FxHashMap;
 use rune_headless::split_drag::{
     self, DragDirection, SplitDragConfig, SplitDragEffects, SplitDragEvent, SplitDragState, ratio_bounds,
 };
@@ -69,7 +69,7 @@ impl SplitDrag {
 }
 
 #[derive(Default)]
-pub(super) struct SplitMap(HashMap<String, Rc<SplitDrag>>);
+pub(super) struct SplitMap(FxHashMap<String, Rc<SplitDrag>>);
 
 pub(super) fn split_map() -> Rc<RefCell<SplitMap>> {
     rune::runtime_slot(SplitMap::default, None)

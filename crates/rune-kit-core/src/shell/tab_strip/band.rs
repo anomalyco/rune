@@ -1,11 +1,11 @@
 //! Virtualization band intersection, drag landing slot, and stationary opaque edge scrims for
 //! [`TabStrip`](super::TabStrip).
 
-use std::collections::HashMap;
 use std::f32::consts::PI;
 use std::rc::Rc;
 
 use rune::{Color, El, Live, ScrollFade, ScrollPos, col, el};
+use rune_core::FxHashMap;
 
 use super::auto_scroll;
 
@@ -13,7 +13,7 @@ use super::auto_scroll;
 const KEPT_SCRIMS: usize = 64;
 
 #[derive(Default)]
-struct ScrimMap(HashMap<String, Rc<[Live<f32>; 2]>>);
+struct ScrimMap(FxHashMap<String, Rc<[Live<f32>; 2]>>);
 
 fn scrim_fracs(scroll_key: &str) -> Rc<[Live<f32>; 2]> {
     let slot = rune::runtime_slot(ScrimMap::default, None);

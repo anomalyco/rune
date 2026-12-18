@@ -370,7 +370,7 @@ impl Look {
             scale: k.text_scale(),
             version: 0,
         };
-        let mut h = std::hash::DefaultHasher::new();
+        let mut h = rune_motion::Fx::default();
         colors.hash(&mut h);
         look.focus.hash(&mut h);
         look.font.hash(&mut h);

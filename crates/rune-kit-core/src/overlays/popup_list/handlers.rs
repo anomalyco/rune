@@ -3,10 +3,10 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
 use rune::{El, PointerButton, PointerEvent, ScrollPos, Tx, TxHandler, el};
+use rune_core::FxHashMap;
 
 use super::row::{PopupItemKind, PopupRows, default_item_height};
 use crate::overlays::overlay::scrim;
@@ -28,13 +28,13 @@ const MAX_TRACKED_HOVER_SLOTS: usize = 64;
 type HoveredSlot = Rc<Cell<Option<usize>>>;
 
 struct HoverStore {
-    slots: HashMap<String, Weak<Cell<Option<usize>>>>,
+    slots: FxHashMap<String, Weak<Cell<Option<usize>>>>,
     prune_at: usize,
 }
 
 impl Default for HoverStore {
     fn default() -> Self {
-        Self { slots: HashMap::new(), prune_at: MAX_TRACKED_HOVER_SLOTS }
+        Self { slots: FxHashMap::default(), prune_at: MAX_TRACKED_HOVER_SLOTS }
     }
 }
 

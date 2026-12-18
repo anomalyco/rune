@@ -1,9 +1,9 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use rune::machine::{Attempt, Effects};
 use rune::{Anim, Drag, El, Live, SwipeEdge, Tx, el};
+use rune_core::FxHashMap;
 use rune_headless::navigation_stack::{
     NavigationEffect, NavigationOffsets, NavigationStackState, NavigationSwipeConfig, page_offsets,
 };
@@ -26,7 +26,7 @@ struct TrackedSlot {
 }
 
 pub(super) struct LiveSlide {
-    pub(super) pages: RefCell<HashMap<String, Live<[f32; 2]>>>,
+    pub(super) pages: RefCell<FxHashMap<String, Live<[f32; 2]>>>,
     slot_stack: RefCell<Vec<TrackedSlot>>,
     departing_slot: RefCell<Option<TrackedSlot>>,
     next_dup_seq: Cell<u64>,
@@ -58,7 +58,7 @@ pub(super) struct UnmanagedSwipe {
 impl LiveSlide {
     fn new() -> Self {
         Self {
-            pages: RefCell::new(HashMap::new()),
+            pages: RefCell::new(FxHashMap::default()),
             slot_stack: RefCell::new(Vec::new()),
             departing_slot: RefCell::new(None),
             next_dup_seq: Cell::new(0),
@@ -293,7 +293,7 @@ impl LiveSlide {
 }
 
 #[derive(Default)]
-struct StackMap(HashMap<String, Rc<LiveSlide>>);
+struct StackMap(FxHashMap<String, Rc<LiveSlide>>);
 
 pub(super) fn live_slot(key: &str) -> Rc<LiveSlide> {
     let slot = rune::runtime_slot(StackMap::default, None);

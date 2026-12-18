@@ -4,12 +4,12 @@
 //! strip scrolls every frame by up to 8 points, faster the nearer the pointer is to the end.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
 
 use rune::{Anim, Direction, Drag, El, Live, ScrollPos, Transition, Tx, el};
+use rune_core::FxHashMap;
 
 use super::TabSlot;
 
@@ -72,7 +72,7 @@ pub(super) struct View {
 }
 
 #[derive(Default)]
-struct ViewMap(HashMap<String, Rc<View>>);
+struct ViewMap(FxHashMap<String, Rc<View>>);
 
 fn view_map() -> Rc<RefCell<ViewMap>> {
     rune::runtime_slot(ViewMap::default, None)

@@ -129,7 +129,7 @@ pub(super) fn resolve(namer: Option<&LabelsFn>, label: DiffLabel<'_>) -> String 
 /// row so locale or label changes invalidate cached rows while steady frames hit the memo cache.
 pub(super) fn fingerprint(namer: Option<&LabelsFn>) -> u64 {
     let Some(f) = namer else { return 0 };
-    let mut h = std::hash::DefaultHasher::new();
+    let mut h = rune_motion::Fx::default();
     1u8.hash(&mut h);
     let samples = [
         DiffLabel::Line { kind: LineKind::Added, number: 1, text: "" },

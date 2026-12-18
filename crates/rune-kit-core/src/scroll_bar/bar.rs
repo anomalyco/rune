@@ -2,10 +2,10 @@
 //! viewport and its style move them.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use rune::{Color, Live, PointerEvent, ScrollPos};
+use rune_core::FxHashMap;
 
 #[cfg(doc)]
 use super::ScrollBar;
@@ -111,7 +111,7 @@ pub(super) struct Bar {
 }
 
 #[derive(Default)]
-pub(super) struct BarMap(pub(super) HashMap<String, Rc<Bar>>);
+pub(super) struct BarMap(pub(super) FxHashMap<String, Rc<Bar>>);
 
 pub(super) fn bar_map() -> Rc<RefCell<BarMap>> {
     rune::runtime_slot(BarMap::default, None)
