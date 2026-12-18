@@ -14,22 +14,38 @@ use super::fixed_wrap::{PROP_WRAP_MAX_BYTES, is_soft_wrap_before, printable_asci
 use super::{AsciiLine, AsciiPairCache, FixedWrapCfg, FixedWrapMetrics, advance_waiting_y};
 
 #[inline]
-fn f32_px_down(units: i64, px_scale: f32, extra: f64) -> f32 {
-    let exact = (units as f64) * f64::from(px_scale) + extra;
-    let v = exact as f32;
-    (if f64::from(v) > exact {
-        v.next_down()
-    } else {
-        v
-    })
-    .next_down()
+fn f64_to_f32_down(x: f64) -> f32 {
+    let v = x as f32;
+    if f64::from(v) > x { v.next_down() } else { v }
 }
 
 #[inline]
-fn f32_px_up(units: i64, px_scale: f32, extra: f64) -> f32 {
-    let exact = (units as f64) * f64::from(px_scale) + extra;
-    let v = exact as f32;
-    (if f64::from(v) < exact { v.next_up() } else { v }).next_up()
+fn f64_to_f32_up(x: f64) -> f32 {
+    let v = x as f32;
+    if f64::from(v) < x { v.next_up() } else { v }
+}
+
+/// Bounds `(units as f32) * px_scale + extra` from below by rounding the multiplication and the
+/// spacing addition separately in `f32`, so negative tracking cancellation cannot mask pre-add
+/// multiplication rounding. `mul_ulps` supplies extra ULP slack on the product (`1` for a single
+/// glyph, `run_len` for a multi-glyph ligature run).
+#[inline]
+fn f32_px_down(units: i64, px_scale: f32, extra: f64, mul_ulps: usize) -> f32 {
+    let mut mul = f64_to_f32_down((units as f64) * f64::from(px_scale));
+    for _ in 0..mul_ulps {
+        mul = mul.next_down();
+    }
+    f64_to_f32_down(f64::from(mul) + extra).next_down()
+}
+
+/// Upper-bound counterpart to [`f32_px_down`].
+#[inline]
+fn f32_px_up(units: i64, px_scale: f32, extra: f64, mul_ulps: usize) -> f32 {
+    let mut mul = f64_to_f32_up((units as f64) * f64::from(px_scale));
+    for _ in 0..mul_ulps {
+        mul = mul.next_up();
+    }
+    f64_to_f32_up(f64::from(mul) + extra).next_up()
 }
 
 #[inline]
@@ -168,8 +184,8 @@ impl FixedWrapCfg {
                     }
                     let ex = f64::from(plan.extra_for(bytes[j]));
                     (
-                        f32_px_down(i64::from(lu), plan.px_scale, ex),
-                        f32_px_up(i64::from(hu), plan.px_scale, ex),
+                        f32_px_down(i64::from(lu), plan.px_scale, ex, 1),
+                        f32_px_up(i64::from(hu), plan.px_scale, ex, 1),
                         2,
                     )
                 } else {
@@ -200,8 +216,8 @@ impl FixedWrapCfg {
                         (a.min(b), a.max(b))
                     };
                     (
-                        f32_px_down(u_lo, plan.px_scale, ex_lo),
-                        f32_px_up(u_hi, plan.px_scale, ex_hi),
+                        f32_px_down(u_lo, plan.px_scale, ex_lo, rl),
+                        f32_px_up(u_hi, plan.px_scale, ex_hi, rl),
                         2 * rl + 1,
                     )
                 };
@@ -259,5 +275,51 @@ impl FixedWrapCfg {
             w_lo: f32::INFINITY,
             w_hi: 0.0,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{f32_px_down, f32_px_up, step_hi, step_lo};
+
+    #[test]
+    fn f32_px_bounds_cover_negative_tracking_cancellation() {
+        let u = 411_i64;
+        let scale = 0.02_f32;
+        let spacing = -7.82_f32;
+        let width = 2.0_f32;
+
+        // Actual shaping rounds the multiplication to `f32` before adding negative tracking.
+        let actual_adv = (u as f32) * scale + spacing;
+        let mut actual_sum = 0.0_f32;
+        for _ in 0..5 {
+            actual_sum += actual_adv;
+        }
+        assert!(
+            actual_sum > width,
+            "expected 5 actual advances ({actual_sum}) to exceed {width}"
+        );
+
+        let lo = f32_px_down(u, scale, f64::from(spacing), 1);
+        let hi = f32_px_up(u, scale, f64::from(spacing), 1);
+        assert!(lo > 0.0 && lo <= actual_adv && actual_adv <= hi);
+
+        let (mut sum_lo, mut sum_hi, mut raw_hi) = (0.0_f32, 0.0_f32, 0.0_f32);
+        for _ in 0..5 {
+            sum_lo = step_lo(sum_lo, lo, 2);
+            sum_hi = step_hi(sum_hi, hi, 2);
+            raw_hi += hi;
+        }
+        assert!(sum_lo <= actual_sum && actual_sum <= raw_hi && raw_hi <= sum_hi);
+        assert!(
+            sum_hi > width,
+            "upper bound ({sum_hi}) must exceed {width} so wrap does not certify"
+        );
+
+        // Multi-glyph ligature runs scale multiplication slack with `run_len`.
+        let actual_3 = (actual_adv + actual_adv) + actual_adv;
+        let lo3 = f32_px_down(3 * u, scale, f64::from(spacing) * 3.0, 3);
+        let hi3 = f32_px_up(3 * u, scale, f64::from(spacing) * 3.0, 3);
+        assert!(lo3 <= actual_3 && actual_3 <= hi3);
     }
 }

@@ -953,3 +953,45 @@ fn deferred_wrapped_contextual_selection_is_bounded_and_cache_invariant() {
         assert_eq!(bits(a.0), bits(b.0), "wrapped range_boxes[{i}] changed after cache warm");
     }
 }
+
+#[test]
+fn sixty_third_wrapped_row_reuses_shaped_cache_on_second_visual_line() {
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let scale = 2.0_f32;
+    let mw = Some(435.0_f32);
+    let (doc, ranges) = build_doc(300, "\n", |i| {
+        format!("x {i:04} -> y words words more plain words -> z")
+    });
+    let mut ts = local_text_system();
+    let pl = unwrap_pl(ts.layout_text_owned(
+        &editor_input(&doc, style),
+        true,
+        scale,
+        mw,
+        Alignment::Start,
+        None,
+    ));
+    let (row63_idx, &(s63, e63)) = ranges
+        .iter()
+        .enumerate()
+        .filter(|&(_, &(s, _))| !pl.piece_at(s).shaped)
+        .nth(62)
+        .expect("63rd deferred wrapped row");
+    let flow = TextFlow::Paragraphs(&pl);
+    let bits = |b: crate::BoundingBox| (b.x0.to_bits(), b.x1.to_bits(), b.y0.to_bits(), b.y1.to_bits());
+
+    let _ = take_fallback_shape_calls();
+    let all_boxes = flow.range_boxes(0, doc.len(), false);
+    assert_eq!(all_boxes.len(), 600);
+    // 63 non-partial deferred rows consume slots 64 -> 1; slot 1 stays reserved and row 63's
+    // second visual line must hit ShapedRowCache without spending an extra slot.
+    assert_eq!(take_fallback_shape_calls(), 63);
+
+    // Compare row 63's two visual lines against an unbudgeted single-row selection (including
+    // trailing newline at `e63`), which must also hit the warm cache with 0 new shapes.
+    let single = flow.range_boxes(s63, e63 + 1, false);
+    assert_eq!(single.len(), 2);
+    assert_eq!(take_fallback_shape_calls(), 0);
+    assert_eq!(bits(all_boxes[row63_idx * 2].0), bits(single[0].0));
+    assert_eq!(bits(all_boxes[row63_idx * 2 + 1].0), bits(single[1].0));
+}

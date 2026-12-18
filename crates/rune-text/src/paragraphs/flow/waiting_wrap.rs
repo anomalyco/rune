@@ -78,17 +78,17 @@ fn shaped_row_advances(
     if !cfg.proportional || wl.src_end <= wl.src_start {
         return None;
     }
-    if let Some(rem) = &budget
-        && !partial
-        && **rem <= 1
-    {
-        return None;
-    }
     let key = (wl.src_start, wl.src_end);
     if let Some(Some((cs, ce, advs))) = cache.as_deref()
         && (*cs, *ce) == key
     {
         return advs.clone();
+    }
+    if let Some(rem) = &budget
+        && !partial
+        && **rem <= 1
+    {
+        return None;
     }
     let src = lazy.content.slice(wl.src_start..wl.src_end);
     let res = lazy
