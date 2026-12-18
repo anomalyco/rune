@@ -216,6 +216,10 @@ fn break_groups_match_full_uncached_layout_0_ulp_across_styles_scales_and_edge_t
             let pl0 = unwrap_pl(inc_ts.layout_text_owned(&spec, true, scale, Some(760.0 * scale), Alignment::Start, None));
             let pl1 = unwrap_pl(inc_ts.layout_text_owned(&spec, true, scale, Some(311.0 * scale), Alignment::Start, Some(TextLayout::Paragraphs(pl0))));
             let cold = unwrap_pl(cold_ts.layout_text(&spec, true, scale, Some(311.0 * scale), Alignment::Start, None));
+            let shaped_inc = pl1.paragraphs.iter().filter(|p| p.is_shaped()).count();
+            let shaped_cold = cold.paragraphs.iter().filter(|p| p.is_shaped()).count();
+            assert_eq!(shaped_inc, shaped_cold, "e2e-{name}@{scale}: resize shaped {shaped_inc} vs cold {shaped_cold}");
+            if name == "inter14" && scale == 1.0 { assert_eq!(shaped_inc, EAGER_START + EAGER_END); }
             assert_layout_bits_eq(&pl1, &cold, &format!("e2e-{name}@{scale}"));
             let (d_inc, d_cold) = (drain_clone(&pl1), drain_clone(&cold));
             assert_layout_bits_eq(&d_inc, &d_cold, &format!("e2e-drain-{name}@{scale}"));

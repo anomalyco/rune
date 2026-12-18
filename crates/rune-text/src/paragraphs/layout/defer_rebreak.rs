@@ -261,7 +261,8 @@ fn resolve_fw_cfg(
 
 /// Re-keys a contiguous batch of previously-shaped interior rows into packed waiting runs,
 /// reusing any matching prior [`FixedWrapCache`] entries, staging fresh exact break intervals,
-/// and allowing interval-certified `!can_shape` wrapping rows to defer (`allow_bounded = true`).
+/// and allowing interval-certified `!can_shape` wrapping rows to defer only with exact widths
+/// (`allow_bounded = true, require_exact_width = true`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn key_deferred_shaped_batch(
     spec: &TextInput<'_>,
@@ -321,6 +322,7 @@ pub(super) fn key_deferred_shaped_batch(
         from,
         forced,
         Some(runs),
+        true,
         true,
         &mut no_scan,
         out,
@@ -479,6 +481,7 @@ pub(super) fn rebreak_waiting_run(
             forced,
             rebreak_runs,
             input,
+            false,
             &mut ts.line_scan,
             out,
         );

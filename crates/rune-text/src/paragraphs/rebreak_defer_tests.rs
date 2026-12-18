@@ -501,12 +501,26 @@ fn contextual_arrow_rows_defer_at_certified_width_and_fail_closed_at_ambiguous_w
     assert!(pl_360.piece_at(mid).shaped);
     check_dims(&pl_360, &cold_360, "narrow-360-settled");
 
-    // Isolate waiting-to-waiting 1600 -> 360 in a fresh TextSystem so it cannot hit `ts`'s cache.
+    // Waiting-to-waiting 1600 -> 360 (never shaped yet) stays deferred to match an isolated fresh
+    // cold layout at 360 px (#9630), then matches settled `cold_360` bit-for-bit after fill.
     let mut ts_w = local_text_system();
     let pl_1600_w = owned(&mut ts_w, &spec, scale, 1_600.0, None, "init-1600-w");
     assert!(pl_1600_w.waiting() && !pl_1600_w.piece_at(mid).shaped);
-    let pl_360_w = owned(&mut ts_w, &spec, scale, 360.0, Some(pl_1600_w), "n-360-w");
-    assert!(pl_360_w.piece_at(mid).shaped);
+    let mut pl_360_w = owned(&mut ts_w, &spec, scale, 360.0, Some(pl_1600_w), "n-360-w");
+    assert!(pl_360_w.waiting() && !pl_360_w.piece_at(mid).shaped);
+    let mut cold_w_ts = local_text_system();
+    let cold_360_w = owned(&mut cold_w_ts, &spec, scale, 360.0, None, "cold-360-w");
+    assert_eq!(
+        pl_360_w.paragraphs.iter().filter(|p| p.is_shaped()).count(),
+        cold_360_w
+            .paragraphs
+            .iter()
+            .filter(|p| p.is_shaped())
+            .count(),
+        "narrow-360-waiting: shaped count"
+    );
+    check_dims(&pl_360_w, &cold_360_w, "narrow-360-waiting-cold");
+    settle_in_place(&mut ts_w, &mut pl_360_w, "settle-360-w");
     check_dims(&pl_360_w, &cold_360, "narrow-360-waiting");
 
     // 2. Ambiguous widths (331 px, 400 px) fail closed and reuse existing shaped layouts.
