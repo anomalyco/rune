@@ -42,6 +42,14 @@ pub(crate) struct PresentWaitRecord {
     pub(crate) origin: Option<PresentWorkerOrigin>,
 }
 
+/// Result of one `AndroidSurface::acquire` call paired with its optional measured wait spans.
+#[cfg(target_os = "android")]
+pub(crate) type AcquireSample = (
+    crate::frame::host_step::Acquire<rune_gpu::SurfaceTexture>,
+    Option<PresentWaitRecord>,
+    Option<crate::ObservationSpan>,
+);
+
 /// Resolves `waited_on_seq` for a frame in `current_session` waiting on `origin`, returning `None`
 /// when the prior job was unobserved or belonged to another observer session or gate epoch.
 #[inline]
@@ -135,6 +143,17 @@ impl ImageAcquireTimer {
     pub(crate) fn finish(self) -> Option<crate::ObservationSpan> {
         self.span
     }
+}
+
+/// Stores the clamped `[t0, t1]` worker submit duration (nanoseconds) for ADPF reporting.
+#[cfg(target_os = "android")]
+#[inline]
+pub(crate) fn store_submit_nanos(slot: &AtomicU64, t0: Instant, t1: Instant) {
+    let ns = t1
+        .saturating_duration_since(t0)
+        .as_nanos()
+        .min(u64::MAX as u128) as u64;
+    slot.store(ns, Ordering::Release);
 }
 
 /// Constructs an [`crate::ObservationSpan`] from `start` to `end`.

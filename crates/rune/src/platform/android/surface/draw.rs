@@ -24,17 +24,11 @@ use crate::time::Instant;
 use crate::window::{Missed, Presented, PresentedSurface};
 
 use super::telemetry::{
-    AndroidGpuTelemetry, ImageAcquireTimer, PresentWaitRecord, can_record_android_presented,
-    can_time_android_gpu, capture_worker_origin, compositor_state_blocks_unchanged_skip,
-    compute_report_started, deliver_acquire_timing, record_offloaded_present_timing,
-    use_encoder_gpu_timer,
+    AcquireSample, AndroidGpuTelemetry, ImageAcquireTimer, PresentWaitRecord,
+    can_record_android_presented, can_time_android_gpu, capture_worker_origin,
+    compositor_state_blocks_unchanged_skip, compute_report_started, deliver_acquire_timing,
+    record_offloaded_present_timing, store_submit_nanos, use_encoder_gpu_timer,
 };
-
-type AcquireSample = (
-    Acquire<rune_gpu::SurfaceTexture>,
-    Option<PresentWaitRecord>,
-    Option<crate::ObservationSpan>,
-);
 use super::{
     AcquireOutcome, AndroidSurface, acquire_guarded, android_frame_is_unchanged,
     can_offload_surface_present, can_skip_unchanged_before_acquire,
@@ -330,11 +324,7 @@ impl AndroidSurface {
                     encoder.submit_on(&queue);
                     drop(submit_pins);
                     let t1 = crate::time::now();
-                    let dur = t1.saturating_duration_since(t0);
-                    submit_nanos.store(
-                        dur.as_nanos().min(u64::MAX as u128) as u64,
-                        Ordering::Release,
-                    );
+                    store_submit_nanos(&submit_nanos, t0, t1);
                     queue.present(frame);
                     record_offloaded_present_timing(worker_origin, t0, t1);
                 });
@@ -524,14 +514,12 @@ impl FrameHost for PageDraw<'_> {
         let observe = self.frame_reports.obs_session().is_some();
         let (got, worker_wait, image_wait) = {
             let _acquire = StageGuard::enter(FrameStage::Acquire);
-            if self.t0.is_some() {
-                let acquire_start = crate::time::now();
-                let res = self.surface.acquire(observe);
-                self.acquire_dur = self.acquire_dur.saturating_add(acquire_start.elapsed());
-                res
-            } else {
-                self.surface.acquire(observe)
+            let start = self.t0.map(|_| crate::time::now());
+            let res = self.surface.acquire(observe);
+            if let Some(start) = start {
+                self.acquire_dur = self.acquire_dur.saturating_add(start.elapsed());
             }
+            res
         };
         if observe {
             deliver_acquire_timing(self.frame_reports, worker_wait, image_wait);
