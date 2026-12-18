@@ -430,7 +430,7 @@ fn apply_x11_keymap_pair_replaces_atomically_and_preserves_previous_on_failure()
     assert!(!ctx.apply_x11_keymap_pair(Some(km2.clone()), None));
     let st_only = XkbState::new(&km2).expect("create temp state");
     assert!(!ctx.apply_x11_keymap_pair(None, Some(st_only)));
-    assert_eq!(press(&mut ctx, 255).text.as_deref(), Some("a"));
+    assert_eq!(press(&mut ctx, 255).text.as_deref(), Some("A"));
     assert_eq!(press(&mut ctx, 254).text, None);
     assert_eq!(ctx.state_mut().expect("xkb state").modifiers(), ModifiersState::CAPS_LOCK);
 
