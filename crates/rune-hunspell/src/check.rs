@@ -392,15 +392,25 @@ impl Dictionary {
         CheckHit::Miss
     }
 
-    /// Probes uppercase-folded stems matching `key` during `ALLCAPS` fallback: first the direct
-    /// folded uppercase form (for flagged all-caps stems such as `OD/S`), then indexed mixed-case
-    /// and fold-expanding stems. Any valid sibling wins; otherwise a forbidden hit is preserved so
-    /// a forbidden entry blocks affix stripping, compounds, and `BREAK` splitting while still
-    /// allowing an independently valid lowercase form (already checked earlier) to pass.
-    fn check_onlyupcase(&self, key: &str, mut probe: impl FnMut(&str) -> CheckHit) -> CheckHit {
+    /// Probes uppercase-folded stems matching `key` during `ALLCAPS` fallback: when
+    /// `allow_direct_upper` is set (affixed stems and compound parts, which require a matching
+    /// flag), first probes the direct folded uppercase form (for flagged all-caps stems such as
+    /// `OD/S`), then scans indexed mixed-case and flagged fold-expanding stems. Any valid sibling
+    /// wins; otherwise a forbidden hit is preserved so a forbidden entry blocks affix stripping,
+    /// compounds, and `BREAK` splitting while an independently valid lowercase form (already
+    /// checked earlier) still passes.
+    fn check_onlyupcase(
+        &self,
+        key: &str,
+        allow_direct_upper: bool,
+        mut probe: impl FnMut(&str) -> CheckHit,
+    ) -> CheckHit {
+        if !allow_direct_upper && !self.words.has_onlyupcase_stems() {
+            return CheckHit::Miss;
+        }
         let upper = to_upper_key(key);
         let mut forbidden = false;
-        if upper.as_str() != key {
+        if allow_direct_upper && upper.as_str() != key {
             match probe(&upper) {
                 CheckHit::Valid => return CheckHit::Valid,
                 CheckHit::Forbidden => forbidden = true,
@@ -431,7 +441,14 @@ impl Dictionary {
     fn check_bare_stem(&self, word: &str, opts: CheckOpts) -> CheckHit {
         match self.check_bare_stem_exact(word, opts) {
             CheckHit::Miss if opts.allow_onlyupcase => {
-                self.check_onlyupcase(word, |stem| self.check_bare_stem_exact(stem, opts))
+                // Standalone exact `ALLCAPS` stems were already checked before folding; keep the
+                // direct folded-uppercase probe limited to compound parts (and affixed stems in
+                // `match_stem`), which require a flag so unflagged stems like `STRASSE` never
+                // change eligibility when an unrelated entry enables the `onlyupcase` pass.
+                let allow_direct_upper = opts.compound != CompoundPos::Standalone;
+                self.check_onlyupcase(word, allow_direct_upper, |stem| {
+                    self.check_bare_stem_exact(stem, opts)
+                })
             }
             hit => hit,
         }
@@ -650,7 +667,7 @@ impl Dictionary {
         linked: impl Fn(&[Flag]) -> bool,
     ) -> CheckHit {
         match self.match_stem_exact(stem, cont_a, cont_b, opts, &linked) {
-            CheckHit::Miss if opts.allow_onlyupcase => self.check_onlyupcase(stem, |orig| {
+            CheckHit::Miss if opts.allow_onlyupcase => self.check_onlyupcase(stem, true, |orig| {
                 self.match_stem_exact(orig, cont_a, cont_b, opts, &linked)
             }),
             hit => hit,

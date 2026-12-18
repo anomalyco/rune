@@ -196,8 +196,8 @@ impl WordList {
         }
     }
 
-    /// Returns `true` if the `onlyupcase` table holds any indexed mixed-case or fold-expanding
-    /// all-caps stems.
+    /// Returns `true` if the `onlyupcase` table holds any indexed mixed-case or flagged
+    /// fold-expanding all-caps stems.
     #[inline]
     pub(crate) fn has_onlyupcase_stems(&self) -> bool {
         !self.onlyupcase.is_empty() || !self.added_onlyupcase.is_empty()
@@ -210,7 +210,7 @@ impl WordList {
         self.has_flagged_allcap || self.has_onlyupcase_stems()
     }
 
-    /// Calls `visit` for every original mixed-case or fold-expanding all-caps stem whose canonical
+    /// Calls `visit` for every original mixed-case or flagged fold-expanding all-caps stem whose canonical
     /// uppercase fold equals `upper_key` (runtime additions first), stopping early if `visit`
     /// returns `true`.
     #[inline]
@@ -323,13 +323,14 @@ impl WordList {
             append_stem(&mut self.added_arena, word)?
         };
         let case_kind = classify_case(word);
-        if matches!(case_kind, CaseKind::Mixed | CaseKind::AllCap) {
+        let flagged_allcap = case_kind == CaseKind::AllCap && flag_idx != EMPTY_FLAG_SET;
+        if case_kind == CaseKind::Mixed || flagged_allcap {
             let key = to_upper_key(word);
             if key.as_str() != word && key.len() <= u16::MAX as usize {
                 self.insert_added_onlyupcase(&key, word, offset, len)?;
             }
         }
-        if case_kind == CaseKind::AllCap && flag_idx != EMPTY_FLAG_SET {
+        if flagged_allcap {
             self.has_flagged_allcap = true;
         }
         self.added_entries.insert(
@@ -408,7 +409,7 @@ impl WordList {
     }
 }
 
-/// Builds the sorted canonical-uppercase-key -> original-stem index for mixed-case and
+/// Builds the sorted canonical-uppercase-key -> original-stem index for mixed-case and flagged
 /// fold-expanding all-caps stems, and reports whether any base all-caps stem carries flags.
 fn build_onlyupcase(
     arena: &str,
@@ -431,7 +432,12 @@ fn build_onlyupcase(
         i = j;
         match classify_case(stem) {
             CaseKind::Mixed => {}
-            CaseKind::AllCap => has_flagged_allcap |= has_flags,
+            CaseKind::AllCap => {
+                if !has_flags {
+                    continue;
+                }
+                has_flagged_allcap = true;
+            }
             CaseKind::Lower | CaseKind::InitCap => continue,
         }
         key_buf.clear();

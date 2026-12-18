@@ -690,3 +690,33 @@ fn allcaps_compounds_unicode_folding_and_multiword_suggest_guards() {
     assert!(!sj.iter().any(|s| s == "San Jose" || s == "SAN JOSE"), "got {sj:?}");
     assert_eq!(suggest(&mw, "los angeles").first().map(String::as_str), Some("Los Angeles"));
 }
+
+#[test]
+fn allcaps_probe_is_independent_of_unrelated_entries() {
+    let aff = "SET UTF-8\nSFX S Y 1\nSFX S 0 s .\n";
+    let mut base = Dictionary::new(aff, "1\nSTRASSE\n").expect("parse STRASSE");
+    let with_mixed = Dictionary::new(aff, "2\nSTRASSE\niPhone\n").expect("parse STRASSE+iPhone");
+    let with_flagged = Dictionary::new(aff, "2\nSTRASSE\nOD/S\n").expect("parse STRASSE+OD/S");
+    let flagged_only = Dictionary::new(aff, "1\nSTRASSE/S\n").expect("parse STRASSE/S");
+
+    for d in [&base, &with_mixed, &with_flagged, &flagged_only] {
+        assert!(d.check("STRASSE"));
+        assert!(!d.check("STRA\u{1E9E}E"), "unflagged/standalone STRASSE must not match STRAẞE");
+    }
+    base.add("iPhone").expect("add unrelated mixed-case");
+    assert!(!base.check("STRA\u{1E9E}E"));
+    base.add("OD/S").expect("add unrelated flagged all-caps");
+    assert!(!base.check("STRA\u{1E9E}E"));
+    assert!(base.check("ODS") && !base.check("Ods"));
+
+    // Unflagged fold-expanding all-caps stems stay inactive regardless of unrelated entries.
+    let mut sharp = Dictionary::new(aff, "1\nI\u{1E9E}\n").expect("parse Iẞ");
+    assert!(sharp.check("I\u{1E9E}") && !sharp.check("ISS"));
+    sharp.add("iPhone").expect("add unrelated mixed-case");
+    assert!(!sharp.check("ISS"));
+
+    // Standalone flagged all-caps stem works without any mixed-case entries in the dictionary.
+    let od = Dictionary::new(aff, "1\nOD/S\n").expect("parse OD/S");
+    assert!(od.check("OD") && od.check("ODs") && od.check("ODS"));
+    assert!(!od.check("Od") && !od.check("Ods") && !od.check("od") && !od.check("ods"));
+}
