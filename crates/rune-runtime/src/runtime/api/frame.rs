@@ -25,7 +25,7 @@ impl<S: 'static> Runtime<S> {
     /// Advances animation time by `dt` real seconds, runs queued handlers, re-runs the view only
     /// if state changed, steps `Scene`, growth, scroll and reveals, and builds this frame's
     /// instances.
-    #[inline(always)]
+    #[inline]
     pub fn frame(&mut self, dt: f64) -> bool {
         self.with_outer_frame(|rt| {
             rt.drain_headless_handle_updates();
@@ -43,7 +43,7 @@ impl<S: 'static> Runtime<S> {
     ///
     /// GPU instance and atlas suppression is strictly scoped to this call; retained paint caches
     /// are invalidated so a subsequent [`Self::frame`] rebuilds GPU instances cleanly.
-    #[inline(always)]
+    #[inline]
     pub fn frame_snapshot(&mut self, dt: f64) -> crate::SnapshotFrame {
         self.with_outer_frame(|rt| {
             rt.drain_headless_handle_updates();
@@ -63,7 +63,7 @@ impl<S: 'static> Runtime<S> {
     /// motion, scroll, hit-testing, hover, `ime_area`, `keep_on_screen`, `on_drawn_layout`,
     /// and `on_visible`—so headless and TUI hosts can step cheaply and only call
     /// [`Self::frame_snapshot`] when `step_headless` returns `true`.
-    #[inline(always)]
+    #[inline]
     pub fn step_headless(&mut self, dt: f64) -> bool {
         self.with_outer_frame(|rt| {
             rt.drain_headless_handle_updates();
@@ -80,7 +80,7 @@ impl<S: 'static> Runtime<S> {
     /// covered gaps: the logical app clock advances by the full `gap`, while animation time
     /// advances by at most `250 ms` (charging `catch_up` to running motion before commits and
     /// `dt` to all motion after).
-    #[inline(always)]
+    #[inline]
     pub fn frame_after_gap(&mut self, gap: f64) -> bool {
         self.with_outer_frame(|rt| {
             rt.drain_headless_handle_updates();
@@ -92,7 +92,7 @@ impl<S: 'static> Runtime<S> {
         })
     }
 
-    #[inline(always)]
+    #[inline]
     #[doc(hidden)] pub fn frame_split(&mut self, catch_up: f64, dt: f64) -> bool {
         self.with_outer_frame(|rt| {
             rt.drain_headless_handle_updates();

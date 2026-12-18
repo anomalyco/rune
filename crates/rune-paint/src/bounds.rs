@@ -310,7 +310,7 @@ fn turned_glyph_bounds(rect: [f32; 4], angle: f32) -> [f32; 4] {
 
 /// Band window clamp for a big shadow or border ring (`runtime/bands.rs`, `uv[2] < 0`).
 /// Kept inline: it makes no calls (no extra XMM spills) and fires on banded rects/shadows.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn clamp_band(rect: [f32; 4], uv: [f32; 4], lo0: f32, lo1: f32, hi0: f32, hi1: f32) -> (f32, f32, f32, f32) {
     let bx0 = rect[0] + uv[0];
     let by0 = rect[1] + uv[1];
@@ -380,7 +380,7 @@ impl Instance {
 
     /// Fast path for the two dominant kinds (`Rect` and `Glyph`): pure integer tests, no LUT
     /// load, no `uv` load for glyphs, and zero extra kind checks.
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn fast_rect_or_glyph_bounds<const DIRECT_HI: bool, const GLYPH_FIRST: bool>(
         &self,
         bits: u32,
@@ -404,7 +404,7 @@ impl Instance {
         None
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn bounds_core<const DAMAGE: bool>(&self, glyph_rot_pad: f32) -> Option<(f32, f32, f32, f32)> {
         let bits = self.params[1].to_bits();
         if let Some(fast) = self.fast_rect_or_glyph_bounds::<DAMAGE, false>(bits, glyph_rot_pad) {
@@ -561,7 +561,7 @@ impl Instance {
     /// [`Self::layer_bounds`] when the caller has already ruled out `Kind::Layer` and
     /// `Kind::LayerEnd` (`render/layers.rs`, `render/cpu_boot/bin.rs`). Fast-paths the two
     /// dominant kinds (`Glyph` and `Rect`) without LUT loads or `uv` reads on glyphs.
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     #[doc(hidden)]
     pub fn layer_bounds_non_scope(&self) -> (f32, f32, f32, f32) {
         let bits = self.params[1].to_bits();

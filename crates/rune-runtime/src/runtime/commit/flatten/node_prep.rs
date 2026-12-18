@@ -119,7 +119,7 @@ fn inherit_hover_within_slow(
 /// The `El::lang` tag a node resolves to: its own (`Some(None)` clears, `Some(Some(lang))`
 /// overrides), else its portal owner's when set, else its parent's, returned as
 /// `(idx, overflow, resolved_lang)`.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[doc(hidden)] pub fn inherit_lang(
     el: &El,
     portal_meta: Option<&crate::el::PortalMeta>,

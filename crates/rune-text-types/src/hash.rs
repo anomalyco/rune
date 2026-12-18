@@ -65,7 +65,7 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> u32 {
 }
 
 impl Hasher for KeyHasher {
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn write(&mut self, bytes: &[u8]) {
         let len = bytes.len();
         if len <= 16 {
@@ -181,7 +181,7 @@ pub fn text_hash_certified(
     text_hash_with_proof(text, spans.as_slice(), spans.proof(), style, scale, width)
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[doc(hidden)]
 pub fn text_hash_with_proof(
     text: &str,
@@ -255,7 +255,7 @@ pub fn text_hash_with_proof(
 
 /// Computes `(raw_shape_key, shape_key, break_key)` for a plain (`spans.is_empty()`,
 /// `Alignment::Start`, `BaseDirection::Auto`) `layout_rich` call without constructing `TextInput`.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[doc(hidden)]
 pub fn plain_layout_keys(
     text: &str,
@@ -561,7 +561,7 @@ pub fn byte_ordered(key: u64, byte_order: bool) -> u64 {
 
 /// A shaping broken at `max_width`, aligned and block-, first-line-, or hanging-indented: the
 /// shape key itself when the layout is unwrapped, start-aligned and unindented.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[doc(hidden)]
 pub fn break_key(
     shape: u64,

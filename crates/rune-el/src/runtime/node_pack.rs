@@ -150,7 +150,7 @@ impl NodeKey {
         self.tag() != NODE_KEY_TAG_NONE
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     #[allow(unsafe_code)]
     #[doc(hidden)] pub fn as_deref(&self) -> Option<&str> {
         let tag = self.tag();

@@ -224,7 +224,7 @@ impl Phase {
 /// The `stepped` flag carried by `PreReblending` and `Acquiring` guarantees that a frame missed
 /// after a quiet pre-step or after a post-step reconfiguration never runs the runtime a second
 /// time. `PostStepChecking` caps re-acquisition to `MAX_POST_STEP_REACQUIRES` passes.
-#[inline(always)]
+#[inline]
 #[doc(hidden)] pub fn step(phase: &mut Phase, event: Event) -> Effects<Effect> {
     match (*phase, event) {
         (Phase::Start, Event::Begin) => {

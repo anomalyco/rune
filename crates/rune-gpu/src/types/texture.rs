@@ -281,7 +281,7 @@ pub enum BufferTextureCopyInfoError {
 }
 
 impl TexelCopyBufferLayout {
-    #[inline(always)]
+    #[inline]
     pub fn get_buffer_texture_copy_info(
         &self,
         format: TextureFormat,

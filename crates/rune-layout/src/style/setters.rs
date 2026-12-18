@@ -299,7 +299,7 @@ impl LayoutStyle {
         self.modify_bm(|bm| bm.set_flex_basis(basis));
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     pub fn set_display(&mut self, display: Display) {
         crate::solver::mark_display(display);
         let code = match display {
