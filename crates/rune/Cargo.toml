@@ -177,7 +177,7 @@ windows-system-material = ["desktop-shell", "rune-runtime/windows-system-materia
 # probing, or thumbnails). Implied by `media`. Enable with `default-features = false` when an app
 # pushes its own frames without media playback; `SurfaceFit`, `SurfacePlace`, and `ColorInfo` stay
 # available via `rune-image` even when both features are off.
-native-surface = ["full-runtime", "dep:rune-media-surface", "rune-render-core/media", "rune-render-fx?/media", "rune-el/media", "rune-runtime/media", "rune-runtime-paint/media", "rune-host/native-surface", "rune-devtools/native-surface"]
+native-surface = ["full-runtime", "dep:rune-media-surface", "rune-media-surface/web-surface", "rune-render-core/media", "rune-render-fx?/media", "rune-el/media", "rune-runtime/media", "rune-runtime-paint/media", "rune-host/native-surface", "rune-devtools/native-surface"]
 # Video and audio playback (`Player`, `AudioOutput`, `AudioClip`, `Recorder`), media probing and
 # thumbnails (`probe_media`, `Thumbnails`), plus `native-surface` (`El::video`) via `rune-media-av`
 # and `rune-media-surface`. On by default; disable with `default-features = false` when an app
@@ -227,7 +227,7 @@ woff2 = ["text-full", "rune-text/woff2"]
 web-browser = ["text-full", "icons", "rune-image/web-browser", "rune-text/web-browser"]
 # Web (`wasm32`): play audio (`Player::audio`, `Player::audio_stream`) through hidden `<audio>`
 # elements and capture live PCM microphone input (`AudioInputStream::open_async`,
-# `list_audio_input_devices_async`) via `AudioWorkletNode` without enabling `rune-media-surface/web-video` (`SurfaceRenderer`, `video.wgsl`),
+# `list_audio_input_devices_async`) via `AudioWorkletNode` without enabling `rune-media-surface/web-video` (browser `<video>` and DOM external-image bindings),
 # WebVTT text tracks, Picture-in-Picture, `requestVideoFrameCallback`, or web `Recorder`.
 # Implied by `web-video`. No effect on native targets.
 web-audio = ["media", "rune-media-av?/web-audio"]

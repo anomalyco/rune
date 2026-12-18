@@ -409,7 +409,7 @@ pub(super) fn prepare_gpu_frame(
     let size = (side.config.width, side.config.height);
     let images_changed = rt.images.pages.iter().any(|p| p.dirty.is_some());
     side.renderer.upload_images(&side.gpu.device, &side.gpu.queue, &mut rt.images);
-    #[cfg(feature = "web-video")]
+    #[cfg(feature = "native-surface")]
     crate::render::runtime_hooks::prepare_gpu_surfaces(
         &mut side.renderer,
         &side.gpu.device,

@@ -22,7 +22,7 @@ pub(in crate::native_surface::pipeline) fn byte_plane_formats(
 ) -> ([rune_gpu::TextureFormat; 2], bool, bool) {
     match format {
         Format::Bgra => {
-            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-surface"))]
             {
                 (
                     [
@@ -33,7 +33,7 @@ pub(in crate::native_surface::pipeline) fn byte_plane_formats(
                     true,
                 )
             }
-            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")))]
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-surface")))]
             {
                 (
                     [

@@ -302,7 +302,7 @@ impl SurfaceImporter {
         }
     }
 
-    #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
+    #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-surface"))]
     pub(super) fn prepare_retain(&mut self, draws: &[SurfaceDraw]) {
         let current_gen = *self.frame_gen.get_mut();
         self.last_prune_gen = current_gen;
@@ -318,7 +318,7 @@ impl SurfaceImporter {
         });
     }
 
-    #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
+    #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-surface"))]
     pub(super) fn import_for_draw(&mut self, queue: &rune_gpu::Queue, surface: &NativeSurface, frame: Arc<Frame>) -> Result<Option<Arc<Imported>>, String> {
         let key = surface.key();
         if let Some(entry) = self.cache.get(&key) && Arc::ptr_eq(&entry.imported.frame, &frame) {
@@ -358,7 +358,7 @@ impl SurfaceImporter {
         }
     }
 
-    #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
+    #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-surface"))]
     pub(super) fn remove_for_draw(&mut self, key: usize) {
         #[cfg(all(not(target_arch = "wasm32"), any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android", target_os = "windows", test)))]
         self.deferred.cancel(key);
@@ -531,7 +531,7 @@ impl SurfaceImporter {
         drop(old);
     }
 
-    #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
+    #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-surface"))]
     fn retain_cached(&mut self, mut keep: impl FnMut(usize, &mut CachedImport) -> bool) {
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         let macos = &mut self.macos;

@@ -325,6 +325,15 @@ impl Frame {
     }
 }
 
+/// Invokes `recycler.recycle(planes)` without allowing a panic to unwind across callers,
+/// GPU completion callbacks, mailbox lock drops, or active unwinds.
+pub(crate) fn recycle_planes_guarded(recycler: Arc<dyn PlaneRecycler>, planes: [Vec<u8>; 2]) {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        recycler.recycle(planes);
+    }))
+    .ok();
+}
+
 impl Drop for Frame {
     fn drop(&mut self) {
         let Some(recycler) = self.recycler.take() else {
@@ -335,11 +344,7 @@ impl Drop for Frame {
             return;
         };
         let planes = std::mem::take(&mut bytes.planes);
-        // Never unwind across a GPU completion callback, mailbox lock drop, or active unwind.
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            recycler.recycle(planes);
-        }))
-        .ok();
+        recycle_planes_guarded(recycler, planes);
     }
 }
 

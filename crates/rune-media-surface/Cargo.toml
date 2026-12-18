@@ -9,11 +9,15 @@ description = "Zero-copy native video surfaces (IOSurface, D3D shared textures, 
 default = ["metal-backend", "web-video", "wgsl-compiler", "rune-gpu/default"]
 # macOS and iOS: interoperate with Rune's native Metal backend (zero-copy CVPixelBuffer import).
 metal-backend = ["rune-gpu/metal-backend"]
+# Web (`wasm32-unknown-unknown`): compile `SurfaceRenderer`, `SurfaceImporter`, `ExternalSurface`,
+# and `video.wgsl` so CPU `ByteFrame` native surfaces render on WebGPU/WebGL2 without browser
+# `<video>` or DOM external-image bindings (`web-video`). No effect on native.
+web-surface = []
 # Web (`wasm32`): upload browser video and external image frames into a pooled `Rgba8Unorm` GPU
-# texture via `Queue::copy_external_image_to_texture` (WebGPU and WebGL2). Off (for example with
-# `default-features = false`), `SurfaceRenderer` stays uninhabited, `video.wgsl` and the
-# `web-sys` media bindings are omitted. No effect on native.
-web-video = ["dep:js-sys", "dep:wasm-bindgen", "dep:web-sys"]
+# texture via `Queue::copy_external_image_to_texture` (WebGPU and WebGL2). Implies `web-surface`.
+# Off (for example with `default-features = false`), `web-sys` media bindings are omitted (and
+# without `web-surface`, `SurfaceRenderer` stays uninhabited and `video.wgsl` is omitted).
+web-video = ["web-surface", "dep:js-sys", "dep:wasm-bindgen", "dep:web-sys"]
 # Enable runtime WGSL compilation/validation via `rune-wgsl` and `rune-gpu/wgsl-compiler` (implied by `default`).
 wgsl-compiler = ["dep:rune-wgsl", "rune-gpu/wgsl-compiler"]
 # Deprecated no-op alias (Apple uses direct Metal).

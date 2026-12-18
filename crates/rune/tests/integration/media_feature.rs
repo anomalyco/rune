@@ -32,7 +32,7 @@ fn media_feature_is_default_on_and_opt_out_drops_rune_media() {
         .expect("crates/rune/Cargo.toml must define native-surface feature");
     assert_eq!(
         native_surface_line.trim(),
-        r#"native-surface = ["full-runtime", "dep:rune-media-surface", "rune-render-core/media", "rune-render-fx?/media", "rune-el/media", "rune-runtime/media", "rune-runtime-paint/media", "rune-host/native-surface", "rune-devtools/native-surface"]"#,
+        r#"native-surface = ["full-runtime", "dep:rune-media-surface", "rune-media-surface/web-surface", "rune-render-core/media", "rune-render-fx?/media", "rune-el/media", "rune-runtime/media", "rune-runtime-paint/media", "rune-host/native-surface", "rune-devtools/native-surface"]"#,
     );
     assert!(
         !native_surface_line.contains("rune-media-av"),
@@ -58,6 +58,23 @@ fn media_feature_is_default_on_and_opt_out_drops_rune_media() {
             "{name} native-surface must not pull in rune-media-av: {block}"
         );
     }
+    let ms_manifest = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../rune-media-surface/Cargo.toml"
+    ))
+    .expect("read crates/rune-media-surface/Cargo.toml");
+    assert!(
+        ms_manifest
+            .lines()
+            .any(|line| line.trim() == "web-surface = []"),
+        "rune-media-surface web-surface must enable SurfaceRenderer without web-sys or rune-media-av"
+    );
+    assert!(
+        ms_manifest.contains(
+            r#"web-video = ["web-surface", "dep:js-sys", "dep:wasm-bindgen", "dep:web-sys"]"#
+        ),
+        "rune-media-surface web-video must imply web-surface"
+    );
 
     let rune_default = rune_manifest
         .lines()

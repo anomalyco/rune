@@ -2,11 +2,7 @@
 //! primitives for Rune. Apps normally reach these types through `rune`, which re-exports them.
 
 pub mod clock;
-#[cfg(any(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    feature = "web-video",
-    test
-))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-surface", test))]
 mod dxbc_archive;
 #[cfg(test)]
 mod dxbc_archive_tests;

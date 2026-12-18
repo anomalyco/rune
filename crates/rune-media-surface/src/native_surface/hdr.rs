@@ -151,7 +151,7 @@ fn clamp_unit_clean(x: f32) -> f32 {
 }
 
 /// Packs `Uniforms.hdr = [content_edr, target_edr, src_max_pq, dst_max_pq]` for `video.wgsl`.
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-surface"))]
 #[inline]
 pub(crate) fn hdr_uniform(transfer: Transfer, peak_nits: Option<f32>, effective_headroom: f32) -> [f32; 4] {
     if !matches!(transfer, Transfer::Pq | Transfer::Hlg) {

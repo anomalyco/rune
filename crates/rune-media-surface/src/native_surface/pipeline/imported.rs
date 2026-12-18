@@ -11,7 +11,7 @@ pub(crate) struct OwnedPlanes {
 
 #[cfg(target_arch = "wasm32")]
 impl OwnedPlanes {
-    #[cfg_attr(all(target_os = "unknown", not(feature = "web-video")), allow(dead_code))]
+    #[cfg_attr(all(target_os = "unknown", not(feature = "web-surface")), allow(dead_code))]
     pub(crate) fn new(textures: [rune_gpu::Texture; 2], exported: bool) -> Arc<Self> {
         Arc::new(Self {
             textures,
@@ -19,7 +19,7 @@ impl OwnedPlanes {
         })
     }
 
-    #[cfg_attr(all(target_os = "unknown", not(feature = "web-video")), allow(dead_code))]
+    #[cfg_attr(all(target_os = "unknown", not(feature = "web-surface")), allow(dead_code))]
     pub(crate) fn mark_exported(&self) {
         self.exported.store(true, std::sync::atomic::Ordering::Release);
     }
@@ -46,7 +46,7 @@ pub(crate) struct Imported {
     /// Whether `textures` come from a bounded pool or decoder ring that may be returned again,
     /// so caching their bind group in `Prepared::binds` avoids per-frame reallocation without
     /// retaining one-shot textures.
-    #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-video")), allow(dead_code))]
+    #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-surface")), allow(dead_code))]
     pub(super) reusable: bool,
     /// Keeps a pooled copy target reserved while this `Imported` is live (in `cache`,
     /// `Prepared`, `ImportedSurface`, or an in-flight submission callback).
@@ -59,7 +59,7 @@ pub(crate) struct Imported {
 
 #[cfg(target_arch = "wasm32")]
 impl Imported {
-    #[cfg_attr(all(target_os = "unknown", not(feature = "web-video")), allow(dead_code))]
+    #[cfg_attr(all(target_os = "unknown", not(feature = "web-surface")), allow(dead_code))]
     pub(super) fn mark_exported(&self) {
         if let Some(owned) = &self.owned {
             owned.mark_exported();

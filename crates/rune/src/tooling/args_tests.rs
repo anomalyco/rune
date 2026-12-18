@@ -776,7 +776,7 @@ fn default_features_keep_heavy_audio_and_woff2_codecs_opt_in() {
             "crates/rune/Cargo.toml default must keep `{opt_in}` opt-in: {rune_default}"
         );
     }
-    assert!(rune.contains("native-surface = [\"full-runtime\", \"dep:rune-media-surface\", \"rune-render-core/media\", \"rune-render-fx?/media\", \"rune-el/media\", \"rune-runtime/media\", \"rune-runtime-paint/media\", \"rune-host/native-surface\", \"rune-devtools/native-surface\"]"));
+    assert!(rune.contains("native-surface = [\"full-runtime\", \"dep:rune-media-surface\", \"rune-media-surface/web-surface\", \"rune-render-core/media\", \"rune-render-fx?/media\", \"rune-el/media\", \"rune-runtime/media\", \"rune-runtime-paint/media\", \"rune-host/native-surface\", \"rune-devtools/native-surface\"]"));
     assert!(rune.contains("media = [\"native-surface\", \"dep:rune-media-av\", \"rune-host/media\", \"rune-devtools/media\"]"));
     assert!(rune.contains("audio-decode = [\"media\", \"rune-media-av?/audio-decode\"]"));
     assert!(rune.contains("ogg-audio = [\"macos-media\", \"rune-media-av?/ogg-audio\"]"));

@@ -315,9 +315,9 @@ fn require_external_texture_support(device: &rune_gpu::Device) -> Result<(), Str
     }
 }
 
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-video")))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-surface")))]
 impl SurfaceRenderer {
-    /// Uninhabited on `wasm32` without the `web-video` feature.
+    /// Uninhabited on `wasm32` without the `web-surface` feature.
     pub fn surface_external_texture(
         &mut self,
         _: &rune_gpu::Queue,
@@ -326,7 +326,7 @@ impl SurfaceRenderer {
         match self.0 {}
     }
 
-    /// Uninhabited on `wasm32` without the `web-video` feature.
+    /// Uninhabited on `wasm32` without the `web-surface` feature.
     pub fn surface_external_texture_with(
         &mut self,
         _: &rune_gpu::Queue,
@@ -337,7 +337,7 @@ impl SurfaceRenderer {
     }
 }
 
-#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-video"))]
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-surface"))]
 impl SurfaceRenderer {
     /// Imports `surface`'s current frame through this renderer's shared per-device cache and
     /// wraps it as an [`ExternalSurface`] (`rune_gpu::ExternalTexture`) using default options

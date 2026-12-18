@@ -60,6 +60,7 @@ macos-background-cursor = ["desktop-shell"]
 macos-standard-menus = ["desktop-shell"]
 native-surface = [
     "dep:rune-media-surface",
+    "rune-media-surface/web-surface",
     "rune-el/media",
     "rune-render-core/media", "rune-render-fx?/media",
     "rune-runtime/media",

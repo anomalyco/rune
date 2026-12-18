@@ -85,14 +85,7 @@ pub(in crate::native_surface::pipeline) struct ByteRingPool {
     pub(crate) uploaded_luma_texels: u64,
 }
 
-#[cfg_attr(
-    all(
-        target_arch = "wasm32",
-        target_os = "unknown",
-        not(feature = "web-video")
-    ),
-    allow(dead_code)
-)]
+#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(feature = "web-surface")), allow(dead_code))]
 impl ByteRingPool {
     pub(in crate::native_surface::pipeline) fn retain(
         &mut self,

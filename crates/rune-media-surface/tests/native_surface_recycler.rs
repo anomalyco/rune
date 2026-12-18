@@ -176,3 +176,29 @@ fn panicking_recycler_does_not_unwind_through_drop() {
         .expect("push frame");
     surface.clear();
 }
+
+#[cfg(panic = "unwind")]
+#[test]
+fn panicking_recycler_does_not_unwind_on_validation_error() {
+    struct PanickingRecycler;
+
+    impl PlaneRecycler for PanickingRecycler {
+        fn recycle(&self, _planes: [Vec<u8>; 2]) {
+            panic!("recycler panic must be caught on validation rejection");
+        }
+    }
+
+    let surface = NativeSurface::new();
+    let bad = ByteFrame {
+        width: 8,
+        height: 8,
+        format: Format::Bgra,
+        color: ColorInfo::default(),
+        planes: [vec![0_u8; 4], Vec::new()],
+    };
+    assert!(
+        surface
+            .push_bytes_with_recycler(bad, 10, Arc::new(PanickingRecycler))
+            .is_err()
+    );
+}
