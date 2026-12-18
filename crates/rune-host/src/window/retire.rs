@@ -60,13 +60,15 @@ use crate::time::Instant;
 
 /// Whether `trim_unused` should issue a single post-trim non-blocking `PollType::Poll`.
 ///
-/// Coalesces the macOS / oversized-upload poll, backend-specific renderer-drop polling
-/// (DX12/Vulkan), and explicit compositor drops (`extra_dropped`, including on GL and Metal) into
-/// one decision so `PollType::Poll` runs at most once per call.
+/// Coalesces the macOS / oversized-upload poll, in-flight staging chunks above the idle floor
+/// (`rune_staging::IDLE_KEEP_CHUNKS`), backend-specific renderer-drop polling (DX12/Vulkan), and
+/// explicit compositor drops (`extra_dropped`, including on GL and Metal) into one decision so
+/// `PollType::Poll` runs at most once per call.
 #[doc(hidden)] pub const fn should_poll_trim_unused(
     gpu_lost: bool,
     is_macos: bool,
     oversized_in_flight: bool,
+    staging_in_flight_above_idle: bool,
     backend: rune_gpu::Backend,
     vendor: u32,
     renderer_dropped: bool,
@@ -74,12 +76,26 @@ use crate::time::Instant;
 ) -> bool {
     !gpu_lost
         && (extra_dropped
+            || staging_in_flight_above_idle
             || crate::window::rest::should_poll_on_idle_rest(is_macos, oversized_in_flight)
             || crate::window::rest::should_poll_after_resource_drop(
                 backend,
                 vendor,
                 renderer_dropped,
             ))
+}
+
+/// Returns `true` when either staging ring holds more in-flight chunks than `IDLE_KEEP_CHUNKS`.
+#[doc(hidden)] pub fn has_staging_in_flight_above_idle(renderer: &Renderer) -> bool {
+    let uploads = &renderer.core.uploads;
+    uploads
+        .staging
+        .as_ref()
+        .is_some_and(|s| s.in_flight_chunks() > rune_staging::IDLE_KEEP_CHUNKS)
+        || uploads
+            .frame_writes
+            .as_ref()
+            .is_some_and(|s| s.in_flight_chunks() > rune_staging::IDLE_KEEP_CHUNKS)
 }
 
 /// Returns `true` when any GPU texture or buffer kind shrank in bytes or allocation count.
@@ -226,11 +242,11 @@ impl<G> Retire<G> {
     }
 
     /// Executes `plan` via injected `poll` / `on_work_done` hooks (at most one `PollType::Poll`,
-    /// preserving `ClearLost` clearing) and returns whether oversized uploads should be trimmed.
+    /// preserving `ClearLost` clearing) and returns `true` whenever `PollType::Poll` ran so the
+    /// caller trims any staging chunks returned during the poll (including `<= 128 KiB` chunks).
     #[doc(hidden)] pub fn run_visible_rest_poll(
         &mut self,
         plan: VisibleRestPoll,
-        oversized_in_flight: bool,
         gpu_ref: impl FnOnce() -> G,
         now: Instant,
         mut poll: impl FnMut(rune_gpu::PollType) -> Option<rune_gpu::PollStatus>,
@@ -244,11 +260,11 @@ impl<G> Retire<G> {
             }
             VisibleRestPoll::PollOnce => {
                 poll(rune_gpu::PollType::Poll);
-                oversized_in_flight
+                true
             }
             VisibleRestPoll::RetireNow => {
                 self.retire_now_with(false, gpu_ref, now, poll, on_work_done);
-                oversized_in_flight
+                true
             }
         }
     }
@@ -321,7 +337,7 @@ impl Retire<Weak<Gpu>> {
         self.give_back_with_drop(gpu, renderer, rt, all, now, detail, false)
     }
 
-    pub(crate) fn give_back_with_drop(
+    #[doc(hidden)] pub fn give_back_with_drop(
         &mut self,
         gpu: &Arc<Gpu>,
         renderer: &mut Renderer,
@@ -362,7 +378,6 @@ impl Retire<Weak<Gpu>> {
             );
             if self.run_visible_rest_poll(
                 plan,
-                oversized_in_flight,
                 || Arc::downgrade(gpu),
                 now,
                 |kind| rune_gpu::health::poll(&gpu.device, kind).ok(),
@@ -413,6 +428,7 @@ impl Retire<Weak<Gpu>> {
             );
         let before = watch_resource_drop.then(|| renderer.gpu_resource_usage_for(wid));
         let oversized_in_flight = !lost_before && renderer.has_oversized_uploads_in_flight();
+        let staging_in_flight_above_idle = !lost_before && has_staging_in_flight_above_idle(renderer);
         renderer.core.sync_outline_used_rows(rt.text.atlas.outlines.rows());
         renderer.core.sync_atlas_used_rows(&rt.text.atlas);
         renderer.trim_unused(&mut rt.text.atlas.resident_caches, &rt.images);
@@ -425,17 +441,16 @@ impl Retire<Weak<Gpu>> {
             gpu.is_lost(),
             cfg!(target_os = "macos"),
             oversized_in_flight,
+            staging_in_flight_above_idle,
             gpu.backend(),
             gpu.vendor(),
             renderer_dropped,
             extra_dropped,
         ) {
             rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll).ok();
-            if oversized_in_flight {
-                renderer.core.uploads.trim_oversized();
-                renderer.sync_staging_cpu_gauge();
-                usage = None;
-            }
+            renderer.core.uploads.trim_oversized();
+            renderer.sync_staging_cpu_gauge();
+            usage = None;
         }
         republish_residency(renderer, rt, detail, usage)
     }

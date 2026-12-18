@@ -1,0 +1,202 @@
+//! WARP integration tests for DX12 callback draining on [`super::Dx12Queue::submit`].
+
+#![cfg(not(feature = "test-gpu-noop"))]
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use crate::dx12::{BufferMapState, Dx12Device, Dx12Instance, Dx12Queue};
+use crate::types::{
+    BufferDescriptor, BufferUsages, CommandEncoderDescriptor, DeviceDescriptor, InstanceFlags,
+    MapMode, RequestAdapterOptions,
+};
+
+use super::{PendingMapCallback, PendingWorkCallback};
+
+fn open_warp_device() -> (Dx12Instance, Dx12Device, Dx12Queue) {
+    let instance = Dx12Instance::new(InstanceFlags::empty()).expect("create Dx12Instance");
+    let adapter = instance
+        .request_adapter(&RequestAdapterOptions {
+            force_fallback_adapter: true,
+            ..Default::default()
+        })
+        .expect("select WARP adapter");
+    let (device, queue) = adapter
+        .request_device(&DeviceDescriptor {
+            label: Some("dx12_callback_test"),
+            ..Default::default()
+        })
+        .expect("create WARP D3D12 device");
+    (instance, device, queue)
+}
+
+#[test]
+fn submit_drains_ready_callbacks_outside_locks_and_skips_locks_when_empty() {
+    let (_instance, device, queue) = open_warp_device();
+    let sync = &queue.sync;
+
+    // With no pending callbacks, draining must skip `reap_lock` and both callback mutexes.
+    assert!(!sync.has_pending_callbacks());
+    {
+        let _reap = sync.reap_lock.lock().unwrap();
+        let _work = sync.work_callbacks.lock().unwrap();
+        let _map = sync.map_callbacks.lock().unwrap();
+        assert!(!sync.try_drain_completed_callbacks());
+    }
+
+    let enc = device
+        .create_command_encoder(&CommandEncoderDescriptor::default())
+        .expect("create encoder");
+    let done_serial = queue
+        .submit([enc.finish().expect("finish encoder")])
+        .expect("submit")
+        .index;
+    assert!(
+        sync.fence
+            .wait(&sync.device, done_serial, None)
+            .expect("wait fence")
+    );
+    let future_serial = done_serial + 100;
+
+    let log = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let sync_map = Arc::clone(sync);
+    let log_map = Arc::clone(&log);
+    let reentrant_queue = queue.clone();
+    sync.push_map_callback(PendingMapCallback {
+        submission: done_serial,
+        callback: Box::new(move |res| {
+            assert!(res.is_ok());
+            assert!(sync_map.submit_lock.try_lock().is_ok());
+            assert!(sync_map.reap_lock.try_lock().is_ok());
+            assert!(sync_map.work_callbacks.try_lock().is_ok());
+            assert!(sync_map.map_callbacks.try_lock().is_ok());
+            log_map.lock().unwrap().push("map");
+            reentrant_queue
+                .submit(std::iter::empty())
+                .expect("reentrant submit inside map callback");
+        }),
+    });
+
+    let sync_work = Arc::clone(sync);
+    let log_work = Arc::clone(&log);
+    sync.push_work_callback(PendingWorkCallback {
+        submission: done_serial,
+        callback: Box::new(move || {
+            assert!(sync_work.submit_lock.try_lock().is_ok());
+            assert!(sync_work.reap_lock.try_lock().is_ok());
+            assert!(sync_work.work_callbacks.try_lock().is_ok());
+            assert!(sync_work.map_callbacks.try_lock().is_ok());
+            log_work.lock().unwrap().push("work");
+        }),
+    });
+
+    let log_future_map = Arc::clone(&log);
+    sync.push_map_callback(PendingMapCallback {
+        submission: future_serial,
+        callback: Box::new(move |res| {
+            assert!(res.is_ok());
+            log_future_map.lock().unwrap().push("future_map");
+        }),
+    });
+
+    let log_future_work = Arc::clone(&log);
+    sync.push_work_callback(PendingWorkCallback {
+        submission: future_serial,
+        callback: Box::new(move || {
+            log_future_work.lock().unwrap().push("future_work");
+        }),
+    });
+
+    assert!(sync.has_pending_callbacks());
+    queue
+        .submit(std::iter::empty())
+        .expect("empty submit drains completed callbacks");
+    assert_eq!(*log.lock().unwrap(), vec!["map", "work"]);
+    assert!(sync.has_pending_callbacks());
+    assert_eq!(sync.map_callbacks.lock().unwrap().len(), 1);
+    assert_eq!(sync.work_callbacks.lock().unwrap().len(), 1);
+
+    sync.reap_and_run_callbacks(future_serial - 1);
+    assert_eq!(*log.lock().unwrap(), vec!["map", "work"]);
+    sync.reap_and_run_callbacks(future_serial);
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec!["map", "work", "future_map", "future_work"]
+    );
+    assert!(!sync.has_pending_callbacks());
+    assert!(sync.map_callbacks.lock().unwrap().is_empty());
+    assert!(sync.work_callbacks.lock().unwrap().is_empty());
+}
+
+#[test]
+fn submit_completes_deferred_map_and_drains_before_validation_error() {
+    let (_instance, device, queue) = open_warp_device();
+    let buf = device
+        .create_buffer(&BufferDescriptor {
+            label: Some("dx12_staging_chunk"),
+            size: 64,
+            usage: BufferUsages::MAP_WRITE | BufferUsages::COPY_SRC,
+            mapped_at_creation: true,
+        })
+        .expect("create staging buffer");
+    let dst = device
+        .create_buffer(&BufferDescriptor {
+            label: Some("dx12_staging_dst"),
+            size: 64,
+            usage: BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+        .expect("create dst buffer");
+    buf.unmap().expect("unmap staging buffer");
+
+    let mapped_ok = Arc::new(AtomicBool::new(false));
+    let mapped_cb = Arc::clone(&mapped_ok);
+    let mut enc = device
+        .create_command_encoder(&CommandEncoderDescriptor::default())
+        .expect("create encoder");
+    enc.copy_buffer_to_buffer(&buf, 0, &dst, 0, 64)
+        .expect("record copy");
+    enc.map_buffer_on_submit(&buf, MapMode::Write, 0..64, move |res| {
+        mapped_cb.store(res.is_ok(), Ordering::Release);
+    });
+    let serial = queue
+        .submit([enc.finish().expect("finish encoder")])
+        .expect("submit")
+        .index;
+    assert!(
+        queue
+            .sync
+            .fence
+            .wait(&queue.sync.device, serial, None)
+            .expect("wait fence")
+    );
+
+    // Follow-up submit must complete the deferred map without calling `Dx12Device::poll`.
+    queue
+        .submit(std::iter::empty())
+        .expect("follow-up submit drains map callback");
+    assert!(mapped_ok.load(Ordering::Acquire));
+    assert!(matches!(buf.map_state(), BufferMapState::Mapped { .. }));
+
+    // Rejected submits still drain prior completed callbacks before acquiring `submit_lock`.
+    let err_drained = Arc::new(AtomicBool::new(false));
+    let err_drained_cb = Arc::clone(&err_drained);
+    queue.sync.push_work_callback(PendingWorkCallback {
+        submission: serial,
+        callback: Box::new(move || err_drained_cb.store(true, Ordering::Release)),
+    });
+    let mut bad_enc = device
+        .create_command_encoder(&CommandEncoderDescriptor::default())
+        .expect("create bad encoder");
+    bad_enc
+        .copy_buffer_to_buffer(&buf, 0, &dst, 0, 64)
+        .expect("record mapped-buffer copy");
+    assert!(
+        queue
+            .submit([bad_enc.finish().expect("finish bad encoder")])
+            .is_err()
+    );
+    assert!(err_drained.load(Ordering::Acquire));
+
+    buf.unmap().expect("unmap remapped buffer");
+}

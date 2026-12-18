@@ -6,6 +6,8 @@
 mod drain;
 mod pool;
 #[cfg(test)]
+mod callback_tests;
+#[cfg(test)]
 mod pool_tests;
 
 pub use drain::{DRAIN_MARKER_SLOTS, DrainTracker, Dx12Fence, RemovalFence};
@@ -13,7 +15,7 @@ use crate::retire::{CallbackRetireGuard, CallbackRetireTracker};
 
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::win_com::d3d12::*;
@@ -116,8 +118,11 @@ pub struct Dx12SyncState {
     pub(crate) cmd_pool: CommandPool,
     temp_lists: Mutex<Vec<Option<SendCom<ID3D12CommandList>>>>,
     in_flight: Mutex<VecDeque<InFlightSubmission>>,
-    pub(crate) work_callbacks: Mutex<Vec<PendingWorkCallback>>,
-    pub(crate) map_callbacks: Mutex<Vec<PendingMapCallback>>,
+    work_callbacks: Mutex<Vec<PendingWorkCallback>>,
+    map_callbacks: Mutex<Vec<PendingMapCallback>>,
+    /// Exact count of queued entries across `work_callbacks` and `map_callbacks` so
+    /// `try_drain_completed_callbacks` skips all mutexes when no callbacks are pending.
+    pending_callbacks: AtomicUsize,
     callback_retires: CallbackRetireTracker,
 }
 
@@ -152,6 +157,7 @@ impl Dx12SyncState {
             in_flight: Mutex::new(VecDeque::new()),
             work_callbacks: Mutex::new(Vec::new()),
             map_callbacks: Mutex::new(Vec::new()),
+            pending_callbacks: AtomicUsize::new(0),
             callback_retires: CallbackRetireTracker::default(),
         })
     }
@@ -216,6 +222,38 @@ impl Dx12SyncState {
     ) {
         self.cmd_pool
             .release_abandoned_open(&self.device, list, allocator, trim_state);
+    }
+
+    #[inline]
+    pub(crate) fn has_pending_callbacks(&self) -> bool {
+        self.pending_callbacks.load(Ordering::Acquire) > 0
+    }
+
+    pub(crate) fn push_work_callback(&self, cb: PendingWorkCallback) {
+        let mut q = self.work_callbacks.lock().unwrap_or_else(|e| e.into_inner());
+        q.push(cb);
+        self.pending_callbacks.fetch_add(1, Ordering::Release);
+    }
+
+    pub(crate) fn push_map_callback(&self, cb: PendingMapCallback) {
+        let mut q = self.map_callbacks.lock().unwrap_or_else(|e| e.into_inner());
+        q.push(cb);
+        self.pending_callbacks.fetch_add(1, Ordering::Release);
+    }
+
+    /// Reaps completed submissions and dispatches ready map and work-done callbacks strictly
+    /// outside internal locks whenever at least one callback is pending. Returns `true` when it
+    /// polled the fence and reaped (covering command buffers and upload slabs as well), or
+    /// `false` without locking `reap_lock` or either callback queue when empty or removed.
+    pub(crate) fn try_drain_completed_callbacks(&self) -> bool {
+        if !self.has_pending_callbacks() || self.removed.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(done) = self.fence.reached(&self.device) else {
+            return false;
+        };
+        self.reap_and_run_callbacks(done);
+        true
     }
 
     /// Opportunistically recycles completed command buffers and upload slabs when either idle pool
@@ -288,6 +326,9 @@ impl Dx12SyncState {
             while i < cbs.len() {
                 if cbs[i].submission <= completed { work.push(cbs.swap_remove(i)); } else { i += 1; }
             }
+            if !work.is_empty() {
+                self.pending_callbacks.fetch_sub(work.len(), Ordering::AcqRel);
+            }
         }
         let mut maps = Vec::new();
         {
@@ -295,6 +336,9 @@ impl Dx12SyncState {
             let mut i = 0;
             while i < cbs.len() {
                 if cbs[i].submission <= completed { maps.push(cbs.swap_remove(i)); } else { i += 1; }
+            }
+            if !maps.is_empty() {
+                self.pending_callbacks.fetch_sub(maps.len(), Ordering::AcqRel);
             }
         }
         rune_core::sort::sort_by_u64_key_stable(&mut maps, |c| c.submission);
@@ -309,6 +353,9 @@ impl Dx12SyncState {
     ) -> Vec<Box<dyn FnOnce(Result<(), types::BufferAsyncError>) + Send>> {
         self.cmd_pool.trim();
         let mut cbs = self.map_callbacks.lock().unwrap_or_else(|e| e.into_inner());
+        if !cbs.is_empty() {
+            self.pending_callbacks.fetch_sub(cbs.len(), Ordering::AcqRel);
+        }
         cbs.drain(..).map(|p| p.callback).collect()
     }
 
@@ -552,12 +599,16 @@ impl Drop for Dx12SyncState {
                     }
                     std::mem::forget(remaining);
                     drop((staged_work, staged_maps));
-                    let work: Vec<_> = self
-                        .work_callbacks
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .drain(..)
-                        .collect();
+                    let work: Vec<_> = {
+                        let mut cbs = self
+                            .work_callbacks
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if !cbs.is_empty() {
+                            self.pending_callbacks.fetch_sub(cbs.len(), Ordering::AcqRel);
+                        }
+                        cbs.drain(..).collect()
+                    };
                     drop(work);
                     reaped.run();
                     self.fail_and_run_pending_maps_on_loss();
@@ -662,15 +713,15 @@ impl Dx12Queue {
                 return;
             }
         }
-        self.sync
-            .work_callbacks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(PendingWorkCallback { submission: target, callback: Box::new(callback) });
+        self.sync.push_work_callback(PendingWorkCallback {
+            submission: target,
+            callback: Box::new(callback),
+        });
     }
 
-    /// Atomically flushes staged uploads, reconciles per-subresource barrier preambles, executes
-    /// each command list strictly once, signals the fence, and registers retained resources.
+    /// Drains already-completed callbacks strictly outside internal locks, then atomically flushes
+    /// staged uploads, reconciles per-subresource barrier preambles, executes each command list
+    /// strictly once, signals the fence, and registers retained resources.
     pub fn submit(
         &self,
         command_buffers: impl IntoIterator<Item = Dx12CommandBuffer>,
@@ -681,7 +732,11 @@ impl Dx12Queue {
         let mut submitted_buffers = Vec::with_capacity(user_buffers.len() * 2 + 2);
         let mut dropped_list_refs: Vec<Option<SendCom<ID3D12CommandList>>> = Vec::new();
         let mut immediate_callbacks: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
-        self.sync.try_reap_idle_buffers();
+        // Drain completed callbacks before acquiring `submit_lock` (also covering 0-buffer and
+        // early-`Err` submits, and preserving submission order ahead of `immediate_callbacks`).
+        if !self.sync.try_drain_completed_callbacks() {
+            self.sync.try_reap_idle_buffers();
+        }
         let result = {
             let _submit_guard = self.sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
             if self.sync.removal_fence.is_removed(&self.sync.device) {
@@ -808,9 +863,11 @@ impl Dx12Queue {
                 }
                 if !staged_work.is_empty() {
                     let mut wq = self.sync.work_callbacks.lock().unwrap_or_else(|e| e.into_inner());
+                    let added = staged_work.len();
                     for cb in staged_work {
                         wq.push(PendingWorkCallback { submission: serial, callback: cb });
                     }
+                    self.sync.pending_callbacks.fetch_add(added, Ordering::Release);
                 }
                 if !submitted_buffers.is_empty() {
                     self.sync

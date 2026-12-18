@@ -1641,6 +1641,9 @@ pub mod retire {
     #[cfg(test)]
     #[path = "retire_tests.rs"]
     pub(crate) mod tests;
+    #[cfg(test)]
+    #[path = "retire_staging_tests.rs"]
+    mod staging_tests;
 }
 #[cfg(test)]
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]

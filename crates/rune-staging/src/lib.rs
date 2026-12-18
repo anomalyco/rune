@@ -55,7 +55,7 @@ const KEEP_CHUNK_MAX: u64 = KEEP_BYTES;
 /// Warm normal chunk floor kept across `trim_oversized` calls (1 chunk, 128 KiB, smallest first):
 /// the first frame after trim reuses mapped memory with zero allocations while > 128 KiB burst
 /// chunks are released back to the OS/driver (active small frames retain up to `ACTIVE_SMALL_KEEP_BYTES`).
-const IDLE_KEEP_CHUNKS: usize = 1;
+pub const IDLE_KEEP_CHUNKS: usize = 1;
 const IDLE_KEEP_BYTES: u64 = CHUNK;
 const _: () = assert!(IDLE_KEEP_BYTES <= KEEP_CHUNK_MAX);
 /// Staged bytes past which a write first submits what is pending, so a caller that never
@@ -400,6 +400,11 @@ impl Staging {
     /// flight on the GPU awaiting return via `map_buffer_on_submit`.
     pub fn has_oversized_in_flight(&self) -> bool {
         self.shared.atomics.oversized_in_flight.load(Ordering::Acquire) > 0
+    }
+
+    /// Number of staging chunks currently in flight on the GPU awaiting completion.
+    pub fn in_flight_chunks(&self) -> usize {
+        self.shared.atomics.counters.in_flight_chunks.load(Ordering::Relaxed)
     }
 
     /// Chunks whose writes may never have landed because their encoder was dropped unsubmitted.

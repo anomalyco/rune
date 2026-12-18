@@ -967,12 +967,12 @@ fn visible_rest_poll_plan_coalesces_to_at_most_one_poll() {
         for case in 0u8..4 {
             let (mut retire, mut polls, mut armed) = (busy_retire(), 0u8, 0u8);
             let trim = retire.run_visible_rest_poll(
-                plan, oversized, || (), now,
+                plan, || (), now,
                 |k| { assert!(matches!(k, PollType::Poll)); polls += 1; match case { 0 => Some(PollStatus::QueueEmpty), 1 | 2 => Some(PollStatus::Poll), _ => None } },
                 |flag| { armed += 1; if case == 2 { flag.store(true, Ordering::Release); } },
             );
             let expected = u8::from(matches!(plan, VisibleRestPoll::PollOnce | VisibleRestPoll::RetireNow));
-            assert_eq!((polls, trim), (expected, oversized && expected == 1), "bits={bits:#07b} case={case}");
+            assert_eq!((polls, trim), (expected, expected == 1), "bits={bits:#07b} case={case}");
             assert!(polls <= 1);
             assert_eq!(armed, u8::from(plan == VisibleRestPoll::RetireNow && matches!(case, 1 | 2)));
             assert_eq!(retire.deadline().is_some(), matches!(plan, VisibleRestPoll::None | VisibleRestPoll::PollOnce) || (plan == VisibleRestPoll::RetireNow && case == 1));
@@ -987,14 +987,14 @@ fn visible_rest_poll_plan_coalesces_to_at_most_one_poll() {
 fn trim_unused_poll_triggers_on_gl_compositor_drop_and_coalesces() {
     use rune_gpu::Backend;
     // GL skips renderer-only active drop polls, but always polls when compositor dropped caches.
-    assert!(!should_poll_trim_unused(false, false, false, Backend::Gl, 0, true, false));
-    assert!(should_poll_trim_unused(false, false, false, Backend::Gl, 0, false, true));
+    assert!(!should_poll_trim_unused(false, false, false, false, Backend::Gl, 0, true, false));
+    assert!(should_poll_trim_unused(false, false, false, false, Backend::Gl, 0, false, true));
     // Oversized upload + DX12/Vulkan renderer drop + compositor drop collapse into one poll.
     for backend in [Backend::Dx12, Backend::Vulkan, Backend::Metal, Backend::Gl] {
-        assert!(should_poll_trim_unused(false, false, false, backend, 0, false, true));
-        assert!(should_poll_trim_unused(false, true, true, backend, 0, true, true));
-        assert!(!should_poll_trim_unused(true, true, true, backend, 0, true, true));
+        assert!(should_poll_trim_unused(false, false, false, false, backend, 0, false, true));
+        assert!(should_poll_trim_unused(false, true, true, true, backend, 0, true, true));
+        assert!(!should_poll_trim_unused(true, true, true, true, backend, 0, true, true));
     }
-    assert!(should_poll_trim_unused(false, false, true, Backend::Vulkan, 0, true, false));
-    assert!(!should_poll_trim_unused(false, false, false, Backend::Dx12, 0, false, false));
+    assert!(should_poll_trim_unused(false, false, true, false, Backend::Vulkan, 0, true, false));
+    assert!(!should_poll_trim_unused(false, false, false, false, Backend::Dx12, 0, false, false));
 }

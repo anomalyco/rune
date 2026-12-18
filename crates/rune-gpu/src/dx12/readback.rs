@@ -503,15 +503,12 @@ impl Dx12Buffer {
         if let Some((sub, expected_gen)) = awaiting {
             let map_state = Arc::clone(&self.map_state);
             let pending_map_cb = Arc::clone(&self.pending_map_cb);
-            sync.map_callbacks
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(PendingMapCallback {
-                    submission: sub,
-                    callback: Box::new(move |res| {
-                        complete_pending_map(&map_state, &pending_map_cb, expected_gen, res.is_ok());
-                    }),
-                });
+            sync.push_map_callback(PendingMapCallback {
+                submission: sub,
+                callback: Box::new(move |res| {
+                    complete_pending_map(&map_state, &pending_map_cb, expected_gen, res.is_ok());
+                }),
+            });
         }
         immediate
     }

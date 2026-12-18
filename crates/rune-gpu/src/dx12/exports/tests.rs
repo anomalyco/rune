@@ -739,13 +739,13 @@ fn dx12_surface_unconfigure_dispatches_pending_work_done_callback() {
 
     let work_fired = Arc::new(AtomicBool::new(false));
     let work_cb = Arc::clone(&work_fired);
-    device.sync.work_callbacks.lock().unwrap().push(PendingWorkCallback {
+    device.sync.push_work_callback(PendingWorkCallback {
         submission: serial,
         callback: Box::new(move || work_cb.store(true, Ordering::Release)),
     });
     let map_fired = Arc::new(AtomicBool::new(false));
     let map_cb = Arc::clone(&map_fired);
-    device.sync.map_callbacks.lock().unwrap().push(PendingMapCallback {
+    device.sync.push_map_callback(PendingMapCallback {
         submission: serial,
         callback: Box::new(move |res| {
             assert!(res.is_ok());
@@ -850,7 +850,7 @@ fn dx12_exports_queue_submit_reports_errors_and_device_loss_to_error_hub() {
     }));
     let map_failed = Arc::new(AtomicBool::new(false));
     let mf2 = Arc::clone(&map_failed);
-    lost_dev.0.sync.map_callbacks.lock().unwrap().push(PendingMapCallback {
+    lost_dev.0.sync.push_map_callback(PendingMapCallback {
         submission: 1,
         callback: Box::new(move |res| {
             if res.is_err() {
