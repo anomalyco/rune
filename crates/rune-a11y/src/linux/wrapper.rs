@@ -10,6 +10,7 @@ use crate::roles::{Action, AriaCurrent, CustomAction, Live, Orientation, Role, T
 use crate::tree::NodeRef;
 
 use super::adapter::TreeAdapter;
+use super::hypertext::has_links as has_hypertext_links;
 use super::table::{is_table_cell, is_table_role};
 use super::wire::{
     AtspiRole, CacheNode, CoordType, DocumentEvent, Interface, InterfaceSet, NodeIdOrRoot,
@@ -347,8 +348,14 @@ impl NodeWrapper<'_> {
         self.0.is_text_input() && self.supports_text()
     }
 
+    /// Expose `Hyperlink` on all `Role::Link` nodes (including href-less action links) so every
+    /// target returned by `Hypertext::GetLink` serves `org.a11y.atspi.Hyperlink`.
     pub(crate) fn supports_hyperlink(&self) -> bool {
-        self.0.supports_url()
+        self.0.role() == Role::Link
+    }
+
+    pub(crate) fn supports_hypertext(&self) -> bool {
+        self.supports_text() && has_hypertext_links(self.0)
     }
 
     pub(crate) fn supports_image(&self) -> bool {
@@ -384,13 +391,17 @@ impl NodeWrapper<'_> {
         if self.supports_hyperlink() {
             interfaces.insert(Interface::Hyperlink);
         }
+        let supports_text = self.supports_text();
+        if supports_text && has_hypertext_links(self.0) {
+            interfaces.insert(Interface::Hypertext);
+        }
         if self.supports_image() {
             interfaces.insert(Interface::Image);
         }
         if self.supports_selection() {
             interfaces.insert(Interface::Selection);
         }
-        if self.supports_text() {
+        if supports_text {
             interfaces.insert(Interface::Text);
         }
         if self.supports_value() {

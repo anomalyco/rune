@@ -152,6 +152,7 @@ struct AdapterChangeHandler<'a> {
     deferred_removals: Vec<(NodeId, InterfaceSet, Option<NodeId>)>,
     checked_text_change: HashSet<NodeId>,
     selection_changed: HashSet<NodeId>,
+    hypertext: super::hypertext::HypertextTracker,
 }
 
 impl<'a> AdapterChangeHandler<'a> {
@@ -163,6 +164,7 @@ impl<'a> AdapterChangeHandler<'a> {
             deferred_removals: Vec::new(),
             checked_text_change: HashSet::new(),
             selection_changed: HashSet::new(),
+            hypertext: super::hypertext::HypertextTracker::default(),
         }
     }
 
@@ -320,6 +322,12 @@ impl<'a> AdapterChangeHandler<'a> {
                 self.selection_changed.insert(c);
             }
         }
+        self.hypertext.reconcile(
+            &self.added_nodes,
+            &self.removed_nodes,
+            |id, iface| self.adapter.register_interfaces(id, iface),
+            |id, iface| self.adapter.unregister_interfaces(id, iface),
+        );
         for &id in &self.selection_changed {
             if !self.removed_nodes.contains(&id) {
                 self.adapter.emit_object_event(id, ObjectEvent::SelectionChanged);
@@ -330,10 +338,13 @@ impl<'a> AdapterChangeHandler<'a> {
 
 impl BridgeChangeHandler for AdapterChangeHandler<'_> {
     fn node_added(&mut self, node: &NodeRef<'_>) {
+        self.hypertext.record_new(node);
         if filter(node) == FilterResult::Include { self.add_node(node); }
     }
 
     fn node_updated(&mut self, old_node: &NodeRef<'_>, new_node: &NodeRef<'_>, _flags: ChangeFlags) {
+        self.hypertext.record_old(old_node);
+        self.hypertext.record_new(new_node);
         self.emit_text_change_if_needed(old_node, new_node);
         match (filter(old_node), filter(new_node)) {
             (FilterResult::ExcludeSubtree, FilterResult::Include) => self.add_subtree(new_node),
@@ -356,6 +367,7 @@ impl BridgeChangeHandler for AdapterChangeHandler<'_> {
                 let kept = old_ifaces & new_ifaces;
                 self.adapter.unregister_interfaces(new_wrap.id(), old_ifaces ^ kept);
                 self.adapter.register_interfaces(new_node.id(), new_ifaces ^ kept);
+                self.hypertext.mark_handled(new_node.id());
                 let clips = old_node.clips_children() || new_node.clips_children();
                 if clips {
                     for new_child in new_node.filtered_children(&filter) {
@@ -411,6 +423,7 @@ impl BridgeChangeHandler for AdapterChangeHandler<'_> {
     }
 
     fn node_removed(&mut self, node: &NodeRef<'_>) {
+        self.hypertext.record_old(node);
         if filter(node) == FilterResult::Include { self.remove_node(node); }
     }
 }
@@ -527,14 +540,14 @@ impl TreeAdapter {
     fn emit_cache_removed(&self, target: NodeId) { self.sink.emit_event(self, Event::Cache(CacheEvent::Removed(target))); }
     pub(crate) fn set_root_window_bounds(&mut self, new_bounds: WindowBounds) { *self.context.root_window_bounds.write().unwrap() = new_bounds; }
 
-    pub(crate) fn update(&mut self, update: TreeUpdate) {
+    fn run_update(&mut self, apply: impl FnOnce(&mut A11yTree, &mut AdapterChangeHandler<'_>)) {
         let mut handler = AdapterChangeHandler::new(self);
-        let mut tree = self.context.write_tree();
-        tree.apply_update(update, &mut handler);
-        drop(tree);
+        apply(&mut self.context.write_tree(), &mut handler);
         handler.finish();
     }
-
+    pub(crate) fn update(&mut self, update: TreeUpdate) {
+        self.run_update(|t, h| t.apply_update(update, h));
+    }
     pub(crate) fn commit_shared_with(
         &mut self,
         shared: &mut SharedA11yTree,
@@ -543,20 +556,10 @@ impl TreeAdapter {
         if !self.context.tree.ptr_eq(shared) {
             *shared = self.context.tree.clone();
         }
-        let mut handler = AdapterChangeHandler::new(self);
-        {
-            let mut tree = self.context.write_tree();
-            apply(&mut tree, &mut handler);
-        }
-        handler.finish();
+        self.run_update(|t, h| apply(t, h));
     }
-
     pub(crate) fn update_window_focus_state(&mut self, is_focused: bool) {
-        let mut handler = AdapterChangeHandler::new(self);
-        let mut tree = self.context.write_tree();
-        tree.update_host_focus(is_focused, &mut handler);
-        drop(tree);
-        handler.finish();
+        self.run_update(|t, h| t.update_host_focus(is_focused, h));
     }
 
     fn window_created(&self, adapter_index: usize, window: NodeId) {
