@@ -15,6 +15,7 @@ default = ["runtime"]
 runtime = [
     "dep:rune-json",
     "dep:rune-core",
+    "dep:rune-time",
     "dep:rune-win32",
     "dep:rune-objc",
     "dep:js-sys",
@@ -29,6 +30,8 @@ codegen = ["dep:rune-json"]
 rune-json = { workspace = true, optional = true }
 # The BCP 47 tag rules and OS language-list shapes the runtime reads too.
 rune-core = { workspace = true, optional = true }
+# Proleptic Gregorian civil date/time conversions for `IanaTimeZone`.
+rune-time = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 rune-win32 = { workspace = true, optional = true }

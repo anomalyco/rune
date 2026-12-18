@@ -33,9 +33,9 @@ const MAX_SAFE_INT_U64: u64 = (1u64 << 53) - 1;
 const MAX_SAFE_INT_I64: i64 = (1i64 << 53) - 1;
 
 #[derive(Clone)]
-pub(super) struct CachedMethod {
-    pub(super) instance: JsValue,
-    pub(super) method: Function,
+pub(crate) struct CachedMethod {
+    pub(crate) instance: JsValue,
+    pub(crate) method: Function,
 }
 
 impl CachedMethod {
@@ -47,22 +47,22 @@ impl CachedMethod {
     }
 }
 
-pub(super) struct SmallCache<K, V> {
+pub(crate) struct SmallCache<K, V> {
     entries: VecDeque<(K, V)>,
 }
 
 impl<K, V> SmallCache<K, V> {
-    pub(super) const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             entries: VecDeque::new(),
         }
     }
 
-    pub(super) fn get_by(&self, mut pred: impl FnMut(&K) -> bool) -> Option<&V> {
+    pub(crate) fn get_by(&self, mut pred: impl FnMut(&K) -> bool) -> Option<&V> {
         self.entries.iter().find(|(k, _)| pred(k)).map(|(_, v)| v)
     }
 
-    pub(super) fn insert(&mut self, key: K, value: V) {
+    pub(crate) fn insert(&mut self, key: K, value: V) {
         if self.entries.len() >= MAX_CACHE_ENTRIES {
             self.entries.pop_front();
         }
@@ -110,7 +110,7 @@ fn cached_method<K: Copy + Eq + 'static>(
     created
 }
 
-fn intl_constructor(name: &str) -> Option<Function> {
+pub(crate) fn intl_constructor(name: &str) -> Option<Function> {
     let intl = Reflect::get(&js_sys::global(), &JsValue::from_str("Intl")).ok()?;
     if !intl.is_object() {
         return None;
@@ -150,12 +150,12 @@ pub(super) fn intl_ctor_for(name: &str, tag: &str) -> Option<Function> {
     supports_locale(&ctor, tag).then_some(ctor)
 }
 
-pub(super) fn construct_intl(ctor: &Function, tag: &str, options: &Object) -> Option<JsValue> {
+pub(crate) fn construct_intl(ctor: &Function, tag: &str, options: &Object) -> Option<JsValue> {
     let args = Array::of2(&JsValue::from_str(tag), options.as_ref());
     Reflect::construct(ctor, &args).ok()
 }
 
-pub(super) fn extract_method(instance: JsValue, name: &str) -> Option<CachedMethod> {
+pub(crate) fn extract_method(instance: JsValue, name: &str) -> Option<CachedMethod> {
     let method = Reflect::get(&instance, &JsValue::from_str(name))
         .ok()?
         .dyn_into::<Function>()
@@ -163,7 +163,7 @@ pub(super) fn extract_method(instance: JsValue, name: &str) -> Option<CachedMeth
     Some(CachedMethod { instance, method })
 }
 
-pub(super) fn set_str_opt(options: &Object, key: &str, value: &str) -> Option<()> {
+pub(crate) fn set_str_opt(options: &Object, key: &str, value: &str) -> Option<()> {
     Reflect::set(
         options.as_ref(),
         &JsValue::from_str(key),

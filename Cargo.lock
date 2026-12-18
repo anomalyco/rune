@@ -1755,6 +1755,7 @@ dependencies = [
  "rune-core",
  "rune-json",
  "rune-objc",
+ "rune-time",
  "rune-win32",
  "wasm-bindgen",
  "web-sys",
