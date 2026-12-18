@@ -1,7 +1,8 @@
 //! Resident CPU buffer storage and `rune.image.caches` lease deduplication for GPU-only [`super::Pixels`].
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+use rune_core::FxHashMap;
 
 use super::FrameInner;
 
@@ -21,9 +22,9 @@ struct SharedRgbaLease {
 }
 
 impl SharedRgbaLease {
-    fn table() -> &'static Mutex<HashMap<usize, SharedLeaseEntry>> {
-        static TABLE: OnceLock<Mutex<HashMap<usize, SharedLeaseEntry>>> = OnceLock::new();
-        TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+    fn table() -> &'static Mutex<FxHashMap<usize, SharedLeaseEntry>> {
+        static TABLE: OnceLock<Mutex<FxHashMap<usize, SharedLeaseEntry>>> = OnceLock::new();
+        TABLE.get_or_init(|| Mutex::new(FxHashMap::default()))
     }
 
     fn acquire(rgba: &Arc<[u8]>) -> Self {
