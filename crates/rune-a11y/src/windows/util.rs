@@ -548,3 +548,31 @@ impl<W: Write> AriaProperties<W> {
         self.need_separator
     }
 }
+
+/// Experimental opt-in (`RUNE_UIA_CHROME_DOCUMENT`, default off) reporting `FrameworkId = "Chrome"`
+/// on `Role::Document` / `Role::RootWebArea` subtrees for NVDA `ChromiumUIADocument` browse-mode
+/// verification without changing default `"Rune"` reporting.
+pub(crate) fn chrome_document_framework_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("RUNE_UIA_CHROME_DOCUMENT").is_some_and(|v| {
+            v.to_str()
+                .is_some_and(|s| !s.is_empty() && s != "0" && !s.eq_ignore_ascii_case("false"))
+        })
+    })
+}
+
+pub(crate) fn framework_id_for<'a>(
+    node: &crate::NodeRef<'_>,
+    toolkit: &'a str,
+    chrome_doc: bool,
+) -> &'a str {
+    if chrome_doc
+        && core::iter::successors(Some(*node), crate::NodeRef::parent)
+            .any(|n| matches!(n.role(), crate::Role::Document | crate::Role::RootWebArea))
+    {
+        "Chrome"
+    } else {
+        toolkit
+    }
+}

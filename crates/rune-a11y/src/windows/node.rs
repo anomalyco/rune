@@ -29,7 +29,8 @@ use super::context::Context;
 use super::patterns;
 use super::util::{
     StrWrapper, StringBuffer, element_not_available, element_not_enabled, invalid_operation,
-    not_implemented, safe_array_from_i32_slice, toolkit_description, window_title,
+    chrome_document_framework_enabled, framework_id_for, not_implemented,
+    safe_array_from_i32_slice, toolkit_description, window_title,
 };
 use super::wrapper::NodeWrapper;
 
@@ -544,7 +545,9 @@ unsafe extern "system" fn simple_get_property_value(
                 match property_id {
                     UIA_FrameworkIdPropertyId => {
                         let toolkit = tree.tree_info().toolkit_name.unwrap_or("");
-                        result = StrWrapper::new(toolkit, &mut buffer).into();
+                        let fw =
+                            framework_id_for(&node, toolkit, chrome_document_framework_enabled());
+                        result = StrWrapper::new(fw, &mut buffer).into();
                     }
                     UIA_ProviderDescriptionPropertyId => {
                         result = toolkit_description(tree, &mut buffer).into();
