@@ -1,11 +1,10 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::{FontBlob as Blob, Language, PositionedItem};
-
 use super::*;
 use crate::fonts::full_faces::TestFaceRegistry;
 use crate::fonts_tests::system_fonts::tests::make_test_font;
+use crate::{FontBlob as Blob, Language, PositionedItem};
 
 const INTER: &[u8] = include_bytes!("../../../rune/assets/Inter-Regular.ttf");
 const INTER_SEMI: &[u8] = include_bytes!("../../../rune/assets/Inter-SemiBold.ttf");
@@ -336,8 +335,7 @@ fn mixed_note_reshapes_only_unclean_lines_matching_cold_layout_bit_for_bit() {
         None,
     );
     let base_pl = settle_pl(&mut ts2, base_tl);
-    let base_ptrs = layout_ptrs(&base_pl);
-    let base_weaks = layout_weaks(&base_pl);
+    let (base_ptrs, base_weaks) = (layout_ptrs(&base_pl), layout_weaks(&base_pl));
     register_synthetic_cjk(&mut ts2);
     register_synthetic_emoji(&mut ts2);
 
