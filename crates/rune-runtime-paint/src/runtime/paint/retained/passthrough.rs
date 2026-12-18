@@ -697,12 +697,24 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
 
     #[inline]
     fn note_lazy_pose_arm_viewport(&self, viewport: Option<rune_motion::NodeId>) {
-        self.update_retained_hints(|h| h.lazy_arm_viewport = viewport);
+        self.update_retained_hints(|h| {
+            h.lazy_arm = viewport.map_or(LazyArmViewport::Idle, |viewport| {
+                LazyArmViewport::Requested { viewport }
+            });
+        });
     }
 
     #[inline]
     fn lazy_pose_arm_viewport(&self) -> Option<rune_motion::NodeId> {
-        rune_core::render_used::retained_layer_used().then(|| self.paint.present.as_ref().and_then(|_| self.retained_hints().lazy_arm_viewport)).flatten()
+        rune_core::render_used::retained_layer_used()
+            .then(|| {
+                self.paint.present.as_ref().and_then(|_| match self.retained_hints().lazy_arm {
+                    LazyArmViewport::Requested { viewport }
+                    | LazyArmViewport::Captured { viewport } => Some(viewport),
+                    LazyArmViewport::Idle => None,
+                })
+            })
+            .flatten()
     }
 
     #[inline]
@@ -817,9 +829,18 @@ impl PaintRetainedPassthroughCoreExt for RuntimeCore {
     fn classify_unarmed_pose_subreason(&self, viewport_id: rune_motion::NodeId, can_lazy_arm: bool) -> rune_present::PoseNoArmedReason;
 }
 
+/// Explicit lifecycle state for the singleton viewport targeting a lazy GPU pose arm.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum LazyArmViewport {
+    #[default]
+    Idle,
+    Requested { viewport: rune_motion::NodeId },
+    Captured { viewport: rune_motion::NodeId },
+}
+
 #[derive(Clone, Copy, Default)]
 #[doc(hidden)] pub struct RuntimeRetainedHints {
-    #[doc(hidden)] pub lazy_arm_viewport: Option<rune_motion::NodeId>,
+    pub(crate) lazy_arm: LazyArmViewport,
     #[doc(hidden)] pub auto_pose_viewport: Option<rune_motion::NodeId>,
     #[doc(hidden)] pub auto_pose_set_tree_flag: bool,
     #[doc(hidden)] pub auto_pose_commit_gen: u64,

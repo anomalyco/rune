@@ -5,7 +5,9 @@
 use crate::runtime::paint::paint_ext::*;
 use rune_motion::{NodeId, Vec2};
 use rune_paint::Kind;
+use rune_present::bridge::ArmAttemptState;
 
+use super::super::passthrough::LazyArmViewport;
 use crate::present::{
     FallbackReason, LayerTraits, PopulatedRange, PresentBridge, RetainedLayerSpec, ScrollConfig,
 };
@@ -231,7 +233,7 @@ impl PaintRetainedVirtualWindowAutoPoseCoreExt for RuntimeCore {
                 x.auto_pose_commit_gen = cg;
                 x.auto_pose_nodes_gen = ng;
                 if clear_lazy {
-                    x.lazy_arm_viewport = None;
+                    x.lazy_arm = LazyArmViewport::Idle;
                 }
             });
         };
@@ -266,12 +268,17 @@ impl PaintRetainedVirtualWindowAutoPoseCoreExt for RuntimeCore {
                 && self.paint.present.as_deref().is_some_and(|b| {
                     b.armed_pose_layer().is_some_and(|a| a.root_node == vp_id)
                 });
-            let lazy_arm = h.lazy_arm_viewport == Some(vp_id)
-                && self
-                    .paint
-                    .present
-                    .as_deref()
-                    .is_some_and(PresentBridge::wants_lazy_pose_arm);
+            let lazy_arm = self.paint.present.as_deref().is_some_and(|b| {
+                b.wants_lazy_pose_arm()
+                    && matches!(
+                        (h.lazy_arm, b.arm_attempt_state()),
+                        (LazyArmViewport::Requested { viewport }, _)
+                            | (
+                                LazyArmViewport::Captured { viewport },
+                                ArmAttemptState::Deferred { .. },
+                            ) if viewport == vp_id
+                    )
+            });
             let rank = if st_active {
                 RANK_ACTIVE
             } else if keep {
@@ -288,7 +295,7 @@ impl PaintRetainedVirtualWindowAutoPoseCoreExt for RuntimeCore {
                 None => chosen = Some((vp_id, rank)),
                 Some((_, prev_rank)) if rank > prev_rank => chosen = Some((vp_id, rank)),
                 // Fail closed on equal-rank ties (only possible for multiple active viewports,
-                // since `auto_pose_viewport` and `lazy_arm_viewport` are singletons).
+                // since `auto_pose_viewport` and `lazy_arm` are singletons).
                 Some((_, prev_rank)) if rank == prev_rank => {
                     chosen = None;
                     break;
@@ -297,7 +304,12 @@ impl PaintRetainedVirtualWindowAutoPoseCoreExt for RuntimeCore {
             }
         }
         let Some((vp_id, rank)) = chosen else {
-            if h.auto_pose_viewport.is_some() || h.auto_pose_set_tree_flag { clear(self, true); }
+            if h.auto_pose_viewport.is_some()
+                || h.auto_pose_set_tree_flag
+                || !matches!(h.lazy_arm, LazyArmViewport::Idle)
+            {
+                clear(self, true);
+            }
             return;
         };
         self.tree.has_retained_layer = true;
@@ -306,9 +318,9 @@ impl PaintRetainedVirtualWindowAutoPoseCoreExt for RuntimeCore {
             x.auto_pose_set_tree_flag = true;
             x.auto_pose_commit_gen = cg;
             x.auto_pose_nodes_gen = ng;
+            x.lazy_arm = LazyArmViewport::Captured { viewport: vp_id };
         });
         if rank == RANK_ACTIVE {
-            self.note_lazy_pose_arm_viewport(Some(vp_id));
             let bridge = self.ensure_present_bridge_inner(false);
             if bridge.armed_pose_layer().is_none()
                 && !bridge.wants_lazy_pose_arm()

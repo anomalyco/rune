@@ -6,6 +6,7 @@ use crate::runtime::paint::paint_ext::*;
 use rune_motion::{NodeId, Vec2};
 
 use super::fallback::apply_composite_shifts;
+use super::passthrough::LazyArmViewport;
 use super::virtual_window::coverage_allows_refill_arm;
 use crate::present::{
     PosePlan, PoseRejectReason, PoseTelemetry, PresentBridge, PresentRect, PropertyUpdate,
@@ -149,15 +150,25 @@ impl PaintRetainedPoseCoreExt for RuntimeCore {
         residual_delta: Vec2,
         rearm: bool,
     ) {
-        if let Some(bridge) = self.paint.present.as_deref_mut() {
-            bridge.record_pose_wheel_frame();
-            if rearm {
-                bridge.request_same_gesture_rearm();
-            } else {
-                bridge.clear_lazy_pose_arm();
-            }
-            let _ = bridge.invalidate_pose(reason, authoritative_offset, residual_delta);
+        let Some(bridge) = self.paint.present.as_deref_mut() else {
+            return;
+        };
+        bridge.record_pose_wheel_frame();
+        if rearm {
+            bridge.request_same_gesture_rearm();
+        } else {
+            bridge.clear_lazy_pose_arm();
         }
+        let _ = bridge.invalidate_pose(reason, authoritative_offset, residual_delta);
+        self.update_retained_hints(|h| {
+            h.lazy_arm = match (rearm, h.lazy_arm) {
+                (true, LazyArmViewport::Captured { viewport }) => {
+                    LazyArmViewport::Requested { viewport }
+                }
+                (true, other) => other,
+                (false, _) => LazyArmViewport::Idle,
+            };
+        });
     }
 
     /// Records a wheel-handler, modifier, cancellation, or notched-glide rejection when an armed
