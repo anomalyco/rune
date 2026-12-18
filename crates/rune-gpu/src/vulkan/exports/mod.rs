@@ -4,6 +4,7 @@
 pub mod command;
 pub mod descriptors;
 pub mod resources;
+pub(crate) mod scratch;
 pub mod surface;
 
 pub use surface::{CurrentSurfaceTexture, Queue, Surface, SurfaceTexture, util};
@@ -33,6 +34,7 @@ use super::device::VulkanDevice;
 use super::instance::{VulkanAdapter, VulkanInstance};
 use super::pipeline::{ColorTargetDesc, ComputePipelineDesc, RenderPipelineDesc, VertexBufferDesc};
 use super::VulkanError;
+use self::scratch::ExportsScratchPool;
 
 pub use command::{
     BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor, BindingResource, BufferBinding,
@@ -247,14 +249,14 @@ impl Adapter {
         desc: &DeviceDescriptor<Label<'_>>,
     ) -> Ready<Result<(Device, Queue), RequestDeviceError>> {
         match self.0.open(desc) {
-            Ok((dev, queue)) => ready(Ok((Device(dev), Queue(queue)))),
+            Ok((dev, queue)) => ready(Ok((Device(dev, Arc::default()), Queue(queue)))),
             Err(err) => ready(Err(RequestDeviceError::from_message(err.to_string()))),
         }
     }
 }
 
 #[derive(Clone)]
-pub struct Device(pub(crate) VulkanDevice);
+pub struct Device(pub(crate) VulkanDevice, Arc<ExportsScratchPool>);
 
 impl fmt::Debug for Device {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -303,7 +305,7 @@ impl Device {
     ) {
         self.0.set_device_lost_callback(Box::new(cb));
     }
-    pub fn destroy(&self) { self.0.destroy(); }
+    pub fn destroy(&self) { self.0.destroy(); self.1.clear(); }
     #[must_use] pub fn get_internal_counters(&self) -> InternalCounters { self.0.get_internal_counters() }
     #[must_use] pub fn generate_allocator_report(&self) -> Option<AllocatorReport> { None }
 
@@ -734,11 +736,12 @@ impl Device {
     pub fn create_command_encoder(&self, _desc: &CommandEncoderDescriptor<'_>) -> CommandEncoder {
         let hub = Arc::clone(&self.0.shared.error_hub);
         let id = NEXT_ENCODER_ID.fetch_add(1, Ordering::Relaxed);
+        let pool = Arc::clone(&self.1);
         match self.0.create_command_encoder() {
-            Ok(enc) => CommandEncoder::new(id, Some(enc), hub),
+            Ok(enc) => CommandEncoder::new(id, Some(enc), pool, hub),
             Err(err) => {
                 resources::report_vk_error(&hub, &err);
-                CommandEncoder::new(id, None, hub)
+                CommandEncoder::new(id, None, pool, hub)
             }
         }
     }

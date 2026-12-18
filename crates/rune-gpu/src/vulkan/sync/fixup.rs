@@ -8,8 +8,9 @@
 //!   reconciling against `cb_{i-1}`'s final state without mutating global texture state before
 //!   `vkQueueSubmit` succeeds.
 
-use std::collections::HashMap;
 use std::sync::Arc;
+
+use rune_core::FxHashMap;
 
 use crate::vulkan::vk_ffi as vk;
 
@@ -99,8 +100,8 @@ pub(crate) fn plan_batch_layout_fixups_checked<F>(
 where
     F: FnMut(usize, usize, &FixupTransition) -> (ImageAccessState, vk::ImageAspectFlags),
 {
-    let mut working: HashMap<(usize, u32, u32), (ImageAccessState, vk::ImageAspectFlags)> =
-        HashMap::new();
+    let mut working: FxHashMap<(usize, u32, u32), (ImageAccessState, vk::ImageAspectFlags)> =
+        FxHashMap::default();
     let mut plans = Vec::with_capacity(batches.len());
 
     for (cb_idx, transitions) in batches.iter().enumerate() {

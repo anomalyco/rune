@@ -51,7 +51,7 @@ const fn ext(width: u32, height: u32, depth_or_array_layers: u32) -> Extent3d {
 }
 
 fn assert_enc_no_queries(enc: &exports::CommandEncoder, label: &str) {
-    let guard = enc.enc.lock().unwrap_or_else(|e| e.into_inner());
+    let guard = enc.slot().enc.lock().unwrap_or_else(|e| e.into_inner());
     let raw = guard.as_ref().expect("raw encoder");
     assert!(raw.uses.query_ops.is_empty(), "{label}: unexpected query_ops");
     assert!(raw.uses.query_sets.is_empty(), "{label}: unexpected query_sets");
@@ -248,7 +248,7 @@ fn live_cross_device_occlusion_rejected_and_not_retained() {
     })];
 
     let mut enc = dev_a.create_command_encoder(&CommandEncoderDescriptor::default());
-    let active_flag = Arc::clone(&enc.active_pass);
+    let active_slot = Arc::clone(enc.slot());
     assert_validation(&dev_a, "foreign occlusion_query_set rejected", || {
         let mut rp = enc.begin_render_pass(&exports::RenderPassDescriptor {
             color_attachments: &color,
@@ -257,7 +257,7 @@ fn live_cross_device_occlusion_rejected_and_not_retained() {
         });
         assert!(!rp.active);
         assert!(rp.occlusion_query_set.is_none());
-        assert!(!active_flag.load(Ordering::Acquire));
+        assert!(!active_slot.active_pass.load(Ordering::Acquire));
         rp.begin_occlusion_query(0);
     });
     assert_enc_no_queries(&enc, "foreign occlusion");
@@ -457,7 +457,7 @@ fn live_pass_timestamps_validated_before_recording_and_end_errors_reported() {
         assert!(!cp.active);
         assert!(cp.end_timestamp.is_none());
     });
-    assert!(!enc.active_pass.load(Ordering::Acquire));
+    assert!(!enc.slot().active_pass.load(Ordering::Acquire));
     assert_enc_no_queries(&enc, "compute pass OOB end");
 
     if let Some((dev_b, _qb)) = open_test_device() {
@@ -492,14 +492,14 @@ fn live_pass_timestamps_validated_before_recording_and_end_errors_reported() {
         rp.end_timestamp = Some((raw_ts_a.clone(), 99));
         assert_validation(&dev_a, "exports::RenderPass::drop reports invalid end timestamp", || drop(rp));
     }
-    assert!(!enc.active_pass.load(Ordering::Acquire));
+    assert!(!enc.slot().active_pass.load(Ordering::Acquire));
     {
         let mut cp = enc.begin_compute_pass(&exports::ComputePassDescriptor::default());
         assert!(cp.active);
         cp.end_timestamp = Some((raw_ts_a.clone(), 99));
         assert_validation(&dev_a, "exports::ComputePass::drop reports invalid end timestamp", || drop(cp));
     }
-    assert!(!enc.active_pass.load(Ordering::Acquire));
+    assert!(!enc.slot().active_pass.load(Ordering::Acquire));
     assert_enc_no_queries(&enc, "dropped invalid end timestamps");
     drop(enc);
 
@@ -550,7 +550,7 @@ fn live_pass_timestamps_validated_before_recording_and_end_errors_reported() {
             assert!(cp.active);
         }
     });
-    assert_eq!(ok_enc.enc.lock().unwrap_or_else(|e| e.into_inner()).as_ref().unwrap().uses.query_ops.len(), 5);
+    assert_eq!(ok_enc.slot().enc.lock().unwrap_or_else(|e| e.into_inner()).as_ref().unwrap().uses.query_ops.len(), 5);
     queue_a.submit([ok_enc.finish()]);
     dev_a.poll(PollType::wait_indefinitely()).expect("poll timestamps");
 }

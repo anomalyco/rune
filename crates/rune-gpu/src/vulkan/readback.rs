@@ -168,7 +168,10 @@ impl VulkanBuffer {
         if alloc.mapped_ptr().is_none() {
             return Err(VulkanError::InvalidArgument("buffer is not host-visible"));
         }
-        lock_unpoison(&self.inner.map_state).begin_map(mode, range, self.inner.size, wait_serial)
+        let mut state = lock_unpoison(&self.inner.map_state);
+        let res = state.begin_map(mode, range, self.inner.size, wait_serial);
+        self.inner.sync_mapped_or_pending(&state);
+        res
     }
 
     pub fn begin_map(&self, mode: MapMode, range: Range<u64>) -> Result<MapGeneration, VulkanError> {
@@ -182,6 +185,7 @@ impl VulkanBuffer {
         let mut state = lock_unpoison(&self.inner.map_state);
         if matches!(*state, BufferMapState::Pending { generation, .. } if generation == map_gen.0) {
             state.unmap().ok();
+            self.inner.sync_mapped_or_pending(&state);
         }
     }
 
@@ -208,7 +212,13 @@ impl VulkanBuffer {
             }
         }
         let completed = self.inner.shared.sync.last_completed_serial();
-        match lock_unpoison(&self.inner.map_state).try_complete(map_gen, completed)? {
+        let completed_res = {
+            let mut state = lock_unpoison(&self.inner.map_state);
+            let res = state.try_complete(map_gen, completed);
+            self.inner.sync_mapped_or_pending(&state);
+            res
+        }?;
+        match completed_res {
             Some((MapMode::Read, mapped_range)) => {
                 if let Some(ref alloc) = self.inner.allocation {
                     // SAFETY: `self.inner.shared.raw` owns the mapped allocation `alloc`.
@@ -249,7 +259,12 @@ impl VulkanBuffer {
         })
     }
 
-    pub fn unmap(&self) -> Result<MapGeneration, VulkanError> { lock_unpoison(&self.inner.map_state).unmap() }
+    pub fn unmap(&self) -> Result<MapGeneration, VulkanError> {
+        let mut state = lock_unpoison(&self.inner.map_state);
+        let res = state.unmap();
+        self.inner.sync_mapped_or_pending(&state);
+        res
+    }
 
     /// Schedules a map targeting exact `serial` while the caller already holds `submit_lock`.
     pub(crate) fn schedule_map_at_locked(
@@ -268,7 +283,7 @@ impl VulkanBuffer {
             let completed = inner.shared.sync.last_completed_serial();
             let res = {
                 let mut state = lock_unpoison(&inner.map_state);
-                if completed >= serial {
+                let out = if completed >= serial {
                     let invalid_ok = match (&*state, inner.allocation.as_ref()) {
                         (BufferMapState::Pending { generation, mode: MapMode::Read, range, wait_serial }, Some(alloc))
                             if *generation == map_gen.0 && completed >= *wait_serial =>
@@ -293,7 +308,9 @@ impl VulkanBuffer {
                         state.unmap().ok();
                     }
                     Err(BufferAsyncError)
-                }
+                };
+                inner.sync_mapped_or_pending(&state);
+                out
             };
             callback(res);
         })))
@@ -393,3 +410,141 @@ impl Drop for MappedLeaseMut {
 #[cfg(test)]
 #[path = "readback_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod atomic_map_flag_tests {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use core::time::Duration;
+    use std::sync::{Arc, Mutex};
+
+    use crate::types::{
+        BufferAsyncError, BufferDescriptor, BufferUsages, DeviceDescriptor, InstanceFlags, MapMode,
+        PowerPreference,
+    };
+    use crate::vulkan::buffer::sync_map_flag;
+    use crate::vulkan::sync::RetainedObject;
+    use crate::vulkan::{VulkanInstance, lock_unpoison};
+
+    use super::BufferMapState;
+
+    #[test]
+    fn sync_map_flag_mirrors_all_state_machine_transitions() {
+        let mut state = BufferMapState::default();
+        let flag = AtomicBool::new(state.is_mapped_or_pending());
+        assert!(!flag.load(Ordering::Acquire));
+
+        let g1 = state.begin_map(MapMode::Read, 0..16, 16, 2).expect("begin_map");
+        sync_map_flag(&flag, &state);
+        assert!(flag.load(Ordering::Acquire));
+
+        assert!(state.begin_map(MapMode::Read, 0..16, 16, 2).is_err());
+        sync_map_flag(&flag, &state);
+        assert!(flag.load(Ordering::Acquire));
+
+        assert!(state.try_complete(g1, 1).expect("not ready").is_none());
+        sync_map_flag(&flag, &state);
+        assert!(flag.load(Ordering::Acquire));
+
+        assert!(state.try_complete(g1, 2).expect("complete").is_some());
+        sync_map_flag(&flag, &state);
+        assert!(flag.load(Ordering::Acquire));
+
+        state.acquire_read_lease(0..16).expect("lease");
+        assert!(state.unmap().is_err());
+        sync_map_flag(&flag, &state);
+        assert!(flag.load(Ordering::Acquire));
+
+        state.release_read_lease();
+        state.unmap().expect("unmap");
+        sync_map_flag(&flag, &state);
+        assert!(!flag.load(Ordering::Acquire));
+
+        let _g2 = state.begin_map(MapMode::Write, 0..16, 16, 5).expect("begin cancel");
+        sync_map_flag(&flag, &state);
+        assert!(flag.load(Ordering::Acquire));
+        state.unmap().expect("cancel pending");
+        sync_map_flag(&flag, &state);
+        assert!(!flag.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn live_buffer_mapped_or_pending_tracks_creation_map_cancel_and_destroy() {
+        let Ok(inst) = VulkanInstance::new(InstanceFlags::empty()) else { return };
+        let Ok(Some(adapter)) = inst.request_adapter(PowerPreference::None, None) else { return };
+        let Ok((device, _queue)) = adapter.open(&DeviceDescriptor::default()) else { return };
+
+        let mapped = device
+            .create_buffer(&BufferDescriptor {
+                label: Some("mapped_at_creation_flag"),
+                size: 64,
+                usage: BufferUsages::COPY_SRC,
+                mapped_at_creation: true,
+            })
+            .expect("create mapped_at_creation");
+        assert!(mapped.inner.is_mapped_or_pending());
+        mapped.unmap().expect("unmap mapped_at_creation");
+        assert!(!mapped.inner.is_mapped_or_pending());
+
+        let rb = device
+            .create_buffer(&BufferDescriptor {
+                label: Some("readback_flag"),
+                size: 64,
+                usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            })
+            .expect("create readback buffer");
+        assert!(!rb.inner.is_mapped_or_pending());
+
+        let g1 = rb.begin_map(MapMode::Read, 0..64).expect("begin_map");
+        assert!(rb.inner.is_mapped_or_pending());
+        assert!(rb.begin_map(MapMode::Read, 0..64).is_err());
+        assert!(rb.inner.is_mapped_or_pending());
+        rb.rollback_pending_map(g1);
+        assert!(!rb.inner.is_mapped_or_pending());
+
+        let _g2 = rb.begin_map(MapMode::Read, 0..64).expect("begin_map cancel");
+        assert!(rb.inner.is_mapped_or_pending());
+        rb.unmap().expect("cancel pending");
+        assert!(!rb.inner.is_mapped_or_pending());
+
+        rb.map_sync(MapMode::Read, 0..64, Some(Duration::from_secs(5))).expect("map_sync");
+        assert!(rb.inner.is_mapped_or_pending());
+        let lease = rb.get_mapped_range(0..64).expect("lease");
+        assert!(rb.unmap().is_err());
+        assert!(rb.inner.is_mapped_or_pending());
+        drop(lease);
+        rb.unmap().expect("unmap after lease");
+        assert!(!rb.inner.is_mapped_or_pending());
+
+        let failed_res: Arc<Mutex<Option<Result<(), BufferAsyncError>>>> = Arc::new(Mutex::new(None));
+        let failed_res_c = Arc::clone(&failed_res);
+        let scheduled = {
+            let _submit = lock_unpoison(&device.shared.submit_lock);
+            rb.schedule_map_at_locked(
+                u64::MAX,
+                MapMode::Read,
+                0..64,
+                Box::new(move |res| *lock_unpoison(&failed_res_c) = Some(res)),
+            )
+        };
+        let Ok(RetainedObject::Callback(run_cb)) = scheduled else {
+            panic!("expected scheduled map callback");
+        };
+        assert!(rb.inner.is_mapped_or_pending());
+        run_cb();
+        assert!(matches!(*lock_unpoison(&failed_res), Some(Err(BufferAsyncError))));
+        assert!(!rb.inner.is_mapped_or_pending());
+
+        let ok_flag = Arc::new(AtomicBool::new(false));
+        let ok_flag_c = Arc::clone(&ok_flag);
+        rb.map_async_range(
+            MapMode::Read,
+            0..64,
+            Box::new(move |res| ok_flag_c.store(res.is_ok(), Ordering::Release)),
+        );
+        assert!(ok_flag.load(Ordering::Acquire));
+        assert!(rb.inner.is_mapped_or_pending());
+        rb.destroy();
+        assert!(!rb.inner.is_mapped_or_pending());
+    }
+}

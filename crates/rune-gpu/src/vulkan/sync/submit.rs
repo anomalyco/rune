@@ -164,9 +164,9 @@ impl VulkanQueue {
 
         // P0-2: reject submission if ANY referenced buffer (direct or via bind group) is mapped/pending.
         let has_mapped = command_buffers.iter().any(|cb| {
-            cb.uses.buffers.iter().any(|b| lock_unpoison(&b.inner.map_state).is_mapped_or_pending())
+            cb.uses.buffers.iter().any(|b| b.inner.is_mapped_or_pending())
                 || cb.uses.bind_groups.iter().any(|bg| {
-                    bg.inner.bound_buffers.iter().any(|b| lock_unpoison(&b.inner.map_state).is_mapped_or_pending())
+                    bg.inner.bound_buffers.iter().any(|b| b.inner.is_mapped_or_pending())
                 })
         });
         if has_mapped {
@@ -234,7 +234,7 @@ impl VulkanQueue {
             }
         }
         for (pre_slot, cb) in preambles.iter_mut().zip(command_buffers.iter_mut()) {
-            if let Some(mut pre) = pre_slot.take() {
+            if let Some(pre) = pre_slot.as_mut() {
                 raw_cbs.push(pre.raw);
                 if let Some(pool) = pre.pool.take() { retained.push(RetainedObject::CommandPool(pool)); }
             }
@@ -349,7 +349,9 @@ impl VulkanQueue {
                 }
                 self.shared.sync.commit_submit(signal, retained);
                 drop(submit_guard);
-                // Drop `command_buffers` and `EncoderUses` Arcs strictly outside `submit_lock`.
+                // Drop `preambles`, `init_cb`, and `command_buffers` strictly outside `submit_lock`
+                // so `VulkanCommandBuffer::drop` clears retained `EncoderUses` Arcs and returns
+                // scratch boxes outside both `submit_lock` and the scratch-pool mutex.
                 drop(preambles);
                 drop(init_cb);
                 drop(pending_inits);

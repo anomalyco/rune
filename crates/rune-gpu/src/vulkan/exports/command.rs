@@ -5,10 +5,10 @@ use core::fmt;
 use core::hash::{Hash, Hasher};
 use core::marker::PhantomData;
 use core::ops::{Range, RangeBounds};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
-use super::super::vk_ffi as vk;
+use super::super::{lock_unpoison, vk_ffi as vk};
 
 use crate::error_hub::ErrorHub;
 use crate::types::{
@@ -27,6 +27,9 @@ use super::resources::{
     BindGroup, Buffer, BufferSlice, ComputePipeline, QuerySet, RenderPipeline, Texture,
     report_vk_error, resolve_bounds,
 };
+use super::scratch::{ExportsEncoderSlot, ExportsScratchPool};
+
+const MAX_INLINE_COLOR_ATTACHMENTS: usize = 8;
 
 pub struct CommandBuffer {
     pub(crate) raw: Option<VulkanCommandBuffer>,
@@ -38,18 +41,24 @@ impl fmt::Debug for CommandBuffer {
     }
 }
 
-pub(crate) type SharedEncoder = Arc<Mutex<Option<VulkanCommandEncoder>>>;
+pub(crate) type SharedEncoder = Arc<ExportsEncoderSlot>;
 
 pub struct CommandEncoder {
     id: u64,
-    pub(crate) enc: SharedEncoder,
-    pub(crate) active_pass: Arc<AtomicBool>,
+    slot: Option<SharedEncoder>,
+    pool: Option<Arc<ExportsScratchPool>>,
     hub: Arc<ErrorHub>,
+}
+
+impl Drop for CommandEncoder {
+    fn drop(&mut self) {
+        if let (Some(slot), Some(pool)) = (self.slot.take(), self.pool.take()) { pool.release(slot); }
+    }
 }
 
 impl fmt::Debug for CommandEncoder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let valid = self.enc.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        let valid = lock_unpoison(&self.slot().enc).is_some();
         f.debug_struct("VulkanExportCommandEncoder")
             .field("id", &self.id)
             .field("valid", &valid)
@@ -66,23 +75,23 @@ impl Hash for CommandEncoder {
 }
 
 impl CommandEncoder {
-    pub(super) fn new(id: u64, raw: Option<VulkanCommandEncoder>, hub: Arc<ErrorHub>) -> Self {
-        Self {
-            id,
-            enc: Arc::new(Mutex::new(raw)),
-            active_pass: Arc::new(AtomicBool::new(false)),
-            hub,
-        }
+    pub(super) fn new(id: u64, raw: Option<VulkanCommandEncoder>, pool: Arc<ExportsScratchPool>, hub: Arc<ErrorHub>) -> Self {
+        let slot = pool.acquire(raw);
+        Self { id, slot: Some(slot), pool: Some(pool), hub }
     }
 
+    #[inline]
+    pub(crate) fn slot(&self) -> &SharedEncoder { self.slot.as_ref().expect("CommandEncoder not dropped") }
+
     fn with_enc(&self, f: impl FnOnce(&mut VulkanCommandEncoder)) {
-        if self.active_pass.load(Ordering::Acquire) {
+        let slot = self.slot();
+        if slot.active_pass.load(Ordering::Acquire) {
             self.hub.report_validation(
                 "CommandEncoder: cannot record commands while a render or compute pass is active",
             );
             return;
         }
-        let mut guard = self.enc.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock_unpoison(&slot.enc);
         if let Some(enc) = guard.as_mut() { f(enc); }
     }
 
@@ -94,13 +103,14 @@ impl CommandEncoder {
         &mut self,
         f: impl FnOnce(&vk::Device, vk::CommandBuffer) -> R,
     ) -> Option<R> {
-        if self.active_pass.load(Ordering::Acquire) {
+        let slot = self.slot();
+        if slot.active_pass.load(Ordering::Acquire) {
             self.hub.report_validation(
                 "CommandEncoder::with_raw_vk_cmd: cannot record commands while a pass is active",
             );
             return None;
         }
-        let mut guard = self.enc.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock_unpoison(&slot.enc);
         let enc = guard.as_mut()?;
         // SAFETY: caller upholds handle validity and lifetime through GPU completion.
         Some(unsafe { enc.with_raw_vk_cmd(f) })
@@ -274,7 +284,7 @@ impl CommandEncoder {
 
     pub fn on_submitted_work_done(&self, callback: impl FnOnce() + Send + 'static) {
         let cell = Mutex::new(Some(callback));
-        let mut guard = self.enc.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock_unpoison(&self.slot().enc);
         if let Some(enc) = guard.as_mut() {
             enc.on_submitted_work_done(move || {
                 if let Some(cb) = cell.lock().unwrap_or_else(|e| e.into_inner()).take() { cb(); }
@@ -307,7 +317,8 @@ impl CommandEncoder {
 
     pub fn begin_render_pass<'a>(&'a mut self, desc: &RenderPassDescriptor<'_>) -> RenderPass<'a> {
         let hub = Arc::clone(&self.hub);
-        if self
+        let slot = self.slot();
+        if slot
             .active_pass
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
@@ -315,31 +326,33 @@ impl CommandEncoder {
             hub.report_validation(
                 "CommandEncoder::begin_render_pass: another pass is already active on this encoder",
             );
-            return RenderPass::invalid(Arc::clone(&self.enc), hub);
+            return RenderPass::invalid(hub);
         }
-        let mut guard = self.enc.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock_unpoison(&slot.enc);
         let Some(enc) = guard.as_mut() else {
-            self.active_pass.store(false, Ordering::Release);
-            return RenderPass::invalid(Arc::clone(&self.enc), hub);
+            slot.active_pass.store(false, Ordering::Release);
+            return RenderPass::invalid(hub);
         };
-        let mut color_atts = Vec::with_capacity(desc.color_attachments.len());
-        for slot in desc.color_attachments {
-            let Some(att) = slot else { color_atts.push(None); continue; };
+        let color_len = desc.color_attachments.len();
+        if color_len > MAX_INLINE_COLOR_ATTACHMENTS {
+            slot.active_pass.store(false, Ordering::Release);
+            hub.report_validation("color attachments exceed max_color_attachments");
+            return RenderPass::invalid(hub);
+        }
+        let mut color_atts: [Option<ColorAttachment<'_>>; MAX_INLINE_COLOR_ATTACHMENTS] = [const { None }; MAX_INLINE_COLOR_ATTACHMENTS];
+        for (dst, att_slot) in color_atts[..color_len].iter_mut().zip(desc.color_attachments) {
+            let Some(att) = att_slot else { continue; };
             let Some(view) = &att.view.raw else {
-                self.active_pass.store(false, Ordering::Release);
-                return RenderPass::invalid(Arc::clone(&self.enc), hub);
+                slot.active_pass.store(false, Ordering::Release); return RenderPass::invalid(hub);
             };
             let resolve_target = match att.resolve_target {
                 Some(r) => match &r.raw {
                     Some(v) => Some(v),
-                    None => {
-                        self.active_pass.store(false, Ordering::Release);
-                        return RenderPass::invalid(Arc::clone(&self.enc), hub);
-                    }
+                    None => { slot.active_pass.store(false, Ordering::Release); return RenderPass::invalid(hub); }
                 },
                 None => None,
             };
-            color_atts.push(Some(ColorAttachment { view, resolve_target, ops: att.ops }));
+            *dst = Some(ColorAttachment { view, resolve_target, ops: att.ops });
         }
         let ds_att = match &desc.depth_stencil_attachment {
             Some(ds) => match &ds.view.raw {
@@ -349,14 +362,14 @@ impl CommandEncoder {
                     stencil_ops: ds.stencil_ops,
                 }),
                 None => {
-                    self.active_pass.store(false, Ordering::Release);
-                    return RenderPass::invalid(Arc::clone(&self.enc), hub);
+                    slot.active_pass.store(false, Ordering::Release);
+                    return RenderPass::invalid(hub);
                 }
             },
             None => None,
         };
         let raw_desc = RenderPassDesc {
-            color_attachments: &color_atts,
+            color_attachments: &color_atts[..color_len],
             depth_stencil_attachment: ds_att,
         };
         let ts_in = desc.timestamp_writes.as_ref().map(|t| {
@@ -378,8 +391,7 @@ impl CommandEncoder {
         });
         match began {
             Ok((occlusion_query_set, end_timestamp)) => RenderPass {
-                enc: Arc::clone(&self.enc),
-                active_pass: Some(Arc::clone(&self.active_pass)),
+                slot: Some(Arc::clone(slot)),
                 hub,
                 active: true,
                 occlusion_query_set,
@@ -388,9 +400,9 @@ impl CommandEncoder {
                 _marker: PhantomData,
             },
             Err(err) => {
-                self.active_pass.store(false, Ordering::Release);
+                slot.active_pass.store(false, Ordering::Release);
                 report_vk_error(&hub, &err);
-                RenderPass::invalid(Arc::clone(&self.enc), hub)
+                RenderPass::invalid(hub)
             }
         }
     }
@@ -398,7 +410,8 @@ impl CommandEncoder {
     #[must_use]
     pub fn begin_compute_pass<'a>(&'a mut self, desc: &ComputePassDescriptor<'_>) -> ComputePass<'a> {
         let hub = Arc::clone(&self.hub);
-        if self
+        let slot = self.slot();
+        if slot
             .active_pass
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
@@ -406,12 +419,12 @@ impl CommandEncoder {
             hub.report_validation(
                 "CommandEncoder::begin_compute_pass: another pass is already active on this encoder",
             );
-            return ComputePass::invalid(Arc::clone(&self.enc), hub);
+            return ComputePass::invalid(hub);
         }
-        let mut guard = self.enc.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock_unpoison(&slot.enc);
         let Some(enc) = guard.as_mut() else {
-            self.active_pass.store(false, Ordering::Release);
-            return ComputePass::invalid(Arc::clone(&self.enc), hub);
+            slot.active_pass.store(false, Ordering::Release);
+            return ComputePass::invalid(hub);
         };
         let ts_in = desc.timestamp_writes.as_ref().map(|t| {
             (t.query_set.raw.as_ref(), t.beginning_of_pass_write_index, t.end_of_pass_write_index)
@@ -423,35 +436,30 @@ impl CommandEncoder {
         }) {
             Ok(end_ts) => end_ts,
             Err(err) => {
-                self.active_pass.store(false, Ordering::Release);
+                slot.active_pass.store(false, Ordering::Release);
                 report_vk_error(&hub, &err);
-                return ComputePass::invalid(Arc::clone(&self.enc), hub);
+                return ComputePass::invalid(hub);
             }
         };
         enc.flush_pending_transfer_barrier();
         enc.pass_binds.reset();
-        ComputePass {
-            enc: Arc::clone(&self.enc),
-            active_pass: Some(Arc::clone(&self.active_pass)),
-            hub,
-            active: true,
-            end_timestamp,
-            _marker: PhantomData,
-        }
+        ComputePass { slot: Some(Arc::clone(slot)), hub, active: true, end_timestamp, _marker: PhantomData }
     }
 
     #[must_use]
-    pub fn finish(self) -> CommandBuffer {
-        if self.active_pass.load(Ordering::Acquire) {
+    pub fn finish(mut self) -> CommandBuffer {
+        if self.slot().active_pass.load(Ordering::Acquire) {
             self.hub.report_validation(
                 "CommandEncoder::finish: cannot finish encoder while a render or compute pass is still active",
             );
             return CommandBuffer { raw: None };
         }
-        let enc = self.enc.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let Some(enc) = enc else {
-            return CommandBuffer { raw: None };
+        let slot = self.slot.take().expect("CommandEncoder not dropped");
+        let enc = match self.pool.take() {
+            Some(pool) => pool.take_and_release(slot),
+            None => lock_unpoison(&slot.enc).take(),
         };
+        let Some(enc) = enc else { return CommandBuffer { raw: None }; };
         match enc.finish() {
             Ok(cb) => CommandBuffer { raw: Some(cb) },
             Err(err) => {
@@ -463,8 +471,7 @@ impl CommandEncoder {
 }
 
 pub struct RenderPass<'a> {
-    enc: SharedEncoder,
-    active_pass: Option<Arc<AtomicBool>>,
+    slot: Option<SharedEncoder>,
     hub: Arc<ErrorHub>,
     pub(crate) active: bool,
     pub(crate) occlusion_query_set: Option<VulkanQuerySet>,
@@ -474,10 +481,9 @@ pub struct RenderPass<'a> {
 }
 
 impl RenderPass<'_> {
-    fn invalid(enc: SharedEncoder, hub: Arc<ErrorHub>) -> Self {
+    fn invalid(hub: Arc<ErrorHub>) -> Self {
         Self {
-            enc,
-            active_pass: None,
+            slot: None,
             hub,
             active: false,
             occlusion_query_set: None,
@@ -492,8 +498,7 @@ impl RenderPass<'_> {
     pub fn forget_lifetime(mut self) -> RenderPass<'static> {
         let active = core::mem::replace(&mut self.active, false);
         RenderPass {
-            enc: Arc::clone(&self.enc),
-            active_pass: self.active_pass.take(),
+            slot: self.slot.take(),
             hub: Arc::clone(&self.hub),
             active,
             occlusion_query_set: self.occlusion_query_set.take(),
@@ -505,7 +510,8 @@ impl RenderPass<'_> {
 
     fn with_raw_pass(&mut self, f: impl FnOnce(&mut super::super::command::VulkanRenderPass<'_>)) {
         if !self.active { return; }
-        let mut guard = self.enc.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(slot) = self.slot.as_ref() else { return };
+        let mut guard = lock_unpoison(&slot.enc);
         let Some(enc) = guard.as_mut() else { return };
         let mut temp = super::super::command::VulkanRenderPass {
             encoder: enc,
@@ -640,29 +646,33 @@ impl Drop for RenderPass<'_> {
     fn drop(&mut self) {
         if !self.active { return; }
         self.active = false;
-        let mut guard = self.enc.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(enc) = guard.as_mut() else { return };
-        if let (Some(qs), Some(index)) = (self.occlusion_query_set.as_ref(), self.active_occlusion_query.take()) {
-            // SAFETY: closes an unclosed occlusion query before ending the render pass (VUID-07004).
-            unsafe { enc.shared.raw.cmd_end_query(enc.active, qs.raw(), index) };
-            enc.record_cmd(1);
-            self.hub.report_validation("RenderPass ended with an active occlusion query (missing end_occlusion_query)");
-        }
-        // SAFETY: closes the render pass opened by `CommandEncoder::begin_render_pass`.
-        unsafe { enc.shared.raw.cmd_end_render_pass(enc.active) };
-        enc.record_cmd(1);
-        enc.pass_binds.reset();
-        enc.flush_post_pass_transitions();
-        if let Some((qs, idx)) = self.end_timestamp.take() {
-            if let Err(err) = enc.write_timestamp(&qs, idx) { report_vk_error(&self.hub, &err); }
-        }
-        if let Some(flag) = self.active_pass.take() { flag.store(false, Ordering::Release); }
+        let Some(slot) = self.slot.take() else { return };
+        let had_enc = {
+            let mut guard = lock_unpoison(&slot.enc);
+            if let Some(enc) = guard.as_mut() {
+                if let (Some(qs), Some(index)) = (self.occlusion_query_set.as_ref(), self.active_occlusion_query.take()) {
+                    // SAFETY: closes an unclosed occlusion query before ending the render pass (VUID-07004).
+                    unsafe { enc.shared.raw.cmd_end_query(enc.active, qs.raw(), index) };
+                    enc.record_cmd(1);
+                    self.hub.report_validation("RenderPass ended with an active occlusion query (missing end_occlusion_query)");
+                }
+                // SAFETY: closes the render pass opened by `CommandEncoder::begin_render_pass`.
+                unsafe { enc.shared.raw.cmd_end_render_pass(enc.active) };
+                enc.record_cmd(1);
+                enc.pass_binds.reset();
+                enc.flush_post_pass_transitions();
+                if let Some((qs, idx)) = self.end_timestamp.take() {
+                    if let Err(err) = enc.write_timestamp(&qs, idx) { report_vk_error(&self.hub, &err); }
+                }
+                true
+            } else { false }
+        };
+        if had_enc { slot.active_pass.store(false, Ordering::Release); }
     }
 }
 
 pub struct ComputePass<'a> {
-    enc: SharedEncoder,
-    active_pass: Option<Arc<AtomicBool>>,
+    slot: Option<SharedEncoder>,
     hub: Arc<ErrorHub>,
     pub(crate) active: bool,
     pub(crate) end_timestamp: Option<(VulkanQuerySet, u32)>,
@@ -670,8 +680,8 @@ pub struct ComputePass<'a> {
 }
 
 impl ComputePass<'_> {
-    fn invalid(enc: SharedEncoder, hub: Arc<ErrorHub>) -> Self {
-        Self { enc, active_pass: None, hub, active: false, end_timestamp: None, _marker: PhantomData }
+    fn invalid(hub: Arc<ErrorHub>) -> Self {
+        Self { slot: None, hub, active: false, end_timestamp: None, _marker: PhantomData }
     }
 
     /// Erases the borrow on [`CommandEncoder`], matching `wgpu::ComputePass::forget_lifetime`.
@@ -679,8 +689,7 @@ impl ComputePass<'_> {
     pub fn forget_lifetime(mut self) -> ComputePass<'static> {
         let active = core::mem::replace(&mut self.active, false);
         ComputePass {
-            enc: Arc::clone(&self.enc),
-            active_pass: self.active_pass.take(),
+            slot: self.slot.take(),
             hub: Arc::clone(&self.hub),
             active,
             end_timestamp: self.end_timestamp.take(),
@@ -690,7 +699,8 @@ impl ComputePass<'_> {
 
     fn with_raw_pass(&mut self, f: impl FnOnce(&mut super::super::command::VulkanComputePass<'_>)) {
         if !self.active { return; }
-        let mut guard = self.enc.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(slot) = self.slot.as_ref() else { return };
+        let mut guard = lock_unpoison(&slot.enc);
         let Some(enc) = guard.as_mut() else { return };
         let mut temp = super::super::command::VulkanComputePass {
             encoder: enc,
@@ -758,13 +768,18 @@ impl Drop for ComputePass<'_> {
     fn drop(&mut self) {
         if !self.active { return; }
         self.active = false;
-        let mut guard = self.enc.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(enc) = guard.as_mut() else { return };
-        enc.pass_binds.reset();
-        enc.flush_post_pass_transitions();
-        if let Some((qs, idx)) = self.end_timestamp.take() {
-            if let Err(err) = enc.write_timestamp(&qs, idx) { report_vk_error(&self.hub, &err); }
-        }
-        if let Some(flag) = self.active_pass.take() { flag.store(false, Ordering::Release); }
+        let Some(slot) = self.slot.take() else { return };
+        let had_enc = {
+            let mut guard = lock_unpoison(&slot.enc);
+            if let Some(enc) = guard.as_mut() {
+                enc.pass_binds.reset();
+                enc.flush_post_pass_transitions();
+                if let Some((qs, idx)) = self.end_timestamp.take() {
+                    if let Err(err) = enc.write_timestamp(&qs, idx) { report_vk_error(&self.hub, &err); }
+                }
+                true
+            } else { false }
+        };
+        if had_enc { slot.active_pass.store(false, Ordering::Release); }
     }
 }
