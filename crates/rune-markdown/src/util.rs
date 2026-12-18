@@ -78,6 +78,67 @@ pub(crate) fn is_unicode_punctuation(c: char) -> bool {
         .is_ok()
 }
 
+/// Returns `true` if `c` is CJK or fullwidth closing/separating punctuation after which
+/// `*` and `~` emphasis runs may close directly before non-whitespace text without a space.
+#[inline]
+pub(crate) const fn is_cjk_close_punctuation(c: char) -> bool {
+    matches!(
+        c,
+        '\u{3001}' // 、
+            | '\u{3002}' // 。
+            | '\u{3009}' // 〉
+            | '\u{300B}' // 》
+            | '\u{300D}' // 」
+            | '\u{300F}' // 』
+            | '\u{3011}' // 】
+            | '\u{3015}' // 〕
+            | '\u{3017}' // 〗
+            | '\u{3019}' // 〙
+            | '\u{301B}' // 〛
+            | '\u{301C}' // 〜
+            | '\u{301E}' // 〞
+            | '\u{301F}' // 〟
+            | '\u{3030}' // 〰
+            | '\u{30FB}' // ・
+            | '\u{FF01}' // ！
+            | '\u{FF05}' // ％
+            | '\u{FF09}' // ）
+            | '\u{FF0C}' // ，
+            | '\u{FF0E}' // ．
+            | '\u{FF1A}' // ：
+            | '\u{FF1B}' // ；
+            | '\u{FF1E}' // ＞
+            | '\u{FF1F}' // ？
+            | '\u{FF3D}' // ］
+            | '\u{FF5D}' // ｝
+            | '\u{FF5E}' // ～
+            | '\u{FF60}' // ｠
+            | '\u{FF61}' // ｡
+            | '\u{FF63}'..='\u{FF65}' // ｣､･
+    )
+}
+
+/// Returns `true` if `c` is a CJK ideograph, Kana, Hangul, or Bopomofo character.
+#[inline]
+pub(crate) const fn is_cjk_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x1100..=0x11FF
+            | 0x3005..=0x3007
+            | 0x3040..=0x309F
+            | 0x30A0..=0x30FF
+            | 0x3100..=0x312F
+            | 0x3130..=0x318F
+            | 0x31A0..=0x31BF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0xFF66..=0xFF9F
+            | 0x20000..=0x323AF
+    )
+}
+
 /// Normalizes a CommonMark §4.7 link label: trims ASCII whitespace, collapses internal
 /// whitespace runs to a single `' '`, checks the 999-character bound and non-emptiness,
 /// and applies Unicode case folding.
