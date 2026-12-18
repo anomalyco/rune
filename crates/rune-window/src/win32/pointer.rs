@@ -42,8 +42,9 @@ use crate::platform::windows::{
 };
 use super::dll;
 use super::hooks::{ButtonDownKind, PressPointScope};
+use super::keyboard::layout::LayoutCache;
 use super::state::{CursorFlags, MouseProperties};
-use super::wndproc::{ProcResult, WindowData, update_modifiers};
+use super::wndproc::{ProcResult, WindowData, apply_modifiers, update_modifiers};
 use super::{
     DEVICE_ID, get_x_lparam, get_xbutton_wparam, get_y_lparam, hwnd_to_window_id, loword,
 };
@@ -140,15 +141,22 @@ pub(crate) unsafe fn handle_pointer_message(
                 }
                 PointerMoveKind::None => {}
             }
-            let cursor_moved = {
+            let modifiers = LayoutCache::current_mods();
+            let (cursor_moved, modifiers_changed) = {
                 let mut w = userdata.window_state_lock();
                 let moved = w.mouse.last_position != Some(position);
                 w.mouse.last_position = Some(position);
-                moved
+                let mods_changed = moved && apply_modifiers(&mut w, modifiers);
+                (moved, mods_changed)
             };
 
             if cursor_moved {
-                update_modifiers(window, userdata);
+                if modifiers_changed {
+                    userdata.send_window_event(
+                        window_id,
+                        WindowEvent::ModifiersChanged(modifiers.into()),
+                    );
+                }
                 userdata.send_window_event(
                     window_id,
                     WindowEvent::CursorMoved { device_id: DEVICE_ID, position },

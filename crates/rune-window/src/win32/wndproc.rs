@@ -99,18 +99,20 @@ pub(crate) struct ThreadMsgTargetData {
     pub(crate) recurse_depth: Cell<u32>,
 }
 
+/// Stores `modifiers` on `state` and returns whether `modifiers_state` changed.
+#[inline]
+pub(crate) fn apply_modifiers(state: &mut WindowState, modifiers: ModifiersState) -> bool {
+    if state.modifiers_state == modifiers {
+        return false;
+    }
+    state.modifiers_state = modifiers;
+    true
+}
+
 /// Refreshes and emits `WindowEvent::ModifiersChanged` if the active modifier state changed.
 pub(crate) fn update_modifiers(window: HWND, userdata: &WindowData) {
     let modifiers = LayoutCache::current_mods();
-    let changed = {
-        let mut state = userdata.window_state_lock();
-        if state.modifiers_state != modifiers {
-            state.modifiers_state = modifiers;
-            true
-        } else {
-            false
-        }
-    };
+    let changed = apply_modifiers(&mut userdata.window_state_lock(), modifiers);
     if changed {
         userdata.send_window_event(
             hwnd_to_window_id(window),
