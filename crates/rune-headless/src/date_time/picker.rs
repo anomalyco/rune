@@ -226,7 +226,10 @@ impl DatePicker {
 
     /// Controls whether a selected or previewed range may span across interior dates rejected by
     /// [`Self::is_disabled`]. Defaults to `true` (only endpoints are checked). Set to `false` to
-    /// reject ranges containing any disabled day strictly between `start` and `end`.
+    /// reject ranges containing any disabled day strictly between `start` and `end`. Without a
+    /// custom [`Self::is_disabled`] predicate (only `min`/`max` bounds), validation is `O(1)` for
+    /// any span; with a custom predicate, `min_span`/`max_span` are checked first and interior
+    /// scanning is capped at 3,660 days (~10 years), failing closed for wider spans.
     pub fn allow_disabled_in_range(mut self, allow: bool) -> Self {
         self.allow_disabled_in_range = allow;
         self

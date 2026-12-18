@@ -197,6 +197,12 @@ pub const fn end_of_week(date: DateValue, first_day_of_week: Weekday) -> DateVal
     }
 }
 
+/// Maximum inclusive span (in days, ~10 years) scanned synchronously when
+/// `allow_disabled_in_range(false)` is paired with a custom [`DisabledDateFn`] predicate.
+/// Wider spans fail closed so hover and keyboard previews cannot stall the UI thread; when no
+/// custom predicate is set (only `min`/`max` bounds), spans of any length validate in `O(1)`.
+pub(crate) const MAX_DISABLED_SCAN_DAYS: u32 = 3_660;
+
 /// Normalized inclusive `min`/`max` bounds and optional custom disabled-date predicate.
 #[derive(Clone, Default)]
 pub(crate) struct DateConstraints {
@@ -245,7 +251,7 @@ impl DateConstraints {
     }
 
     pub(crate) fn is_valid_range_end(&self, anchor: DateValue, end: DateValue) -> bool {
-        if self.is_disabled(anchor) || self.is_disabled(end) {
+        if !self.in_bounds(anchor) || !self.in_bounds(end) {
             return false;
         }
         let range = DateRange::new(anchor, end);
@@ -253,16 +259,24 @@ impl DateConstraints {
         if self.min_span.is_some_and(|lo| span < lo) || self.max_span.is_some_and(|hi| span > hi) {
             return false;
         }
-        if self.disallow_disabled_in_range
-            && let Some(f) = &self.disabled
-        {
+        let Some(f) = &self.disabled else {
+            return true;
+        };
+        if self.disallow_disabled_in_range && span > MAX_DISABLED_SCAN_DAYS {
+            return false;
+        }
+        if f(anchor) || (end != anchor && f(end)) {
+            return false;
+        }
+        if self.disallow_disabled_in_range && span > 2 {
             let mut cur = range.start;
-            while cur < range.end {
-                let Some(next) = cur.add_days(1) else { break };
-                cur = next;
-                if cur < range.end && f(cur) {
+            while let Some(next) = cur.add_days(1)
+                && next < range.end
+            {
+                if f(next) {
                     return false;
                 }
+                cur = next;
             }
         }
         true

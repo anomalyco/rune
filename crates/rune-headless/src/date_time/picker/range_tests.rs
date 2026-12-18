@@ -272,6 +272,7 @@ fn on_range_cancel_localized_labels_and_dual_month_view() {
         roving.borrow_mut().clear();
         let labels = DateLabels::new()
             .range_start("Inicio")
+            .range_single_preview("Inicio")
             .range_cancelled("Rango cancelado")
             .range_anchor_status_pattern("Inicio {start}");
         col().padding(8.0).child(
@@ -363,4 +364,74 @@ fn on_range_cancel_localized_labels_and_dual_month_view() {
     click_key(&mut rt, &day_key("dp", d(2026, 5, 3)));
     assert_eq!(rt.state.picker.view_month(), CalendarMonth { year: 2026, month: 4 });
     assert_eq!(rt.state.committed, vec![DateRange::new(d(2026, 4, 28), d(2026, 5, 3))]);
+    assert_eq!(
+        find_el(&rt, &day_key("dp", d(2026, 4, 28)))
+            .description
+            .as_deref(),
+        Some("Inicio")
+    );
+}
+
+#[test]
+fn range_disabled_scan_is_o1_without_predicate_and_bounded_with_predicate() {
+    use std::cell::Cell;
+
+    use super::calendar::MAX_DISABLED_SCAN_DAYS;
+
+    // Without a custom predicate (only min/max), interior validation is O(1) for any span.
+    let bounded = DateConstraints::normalized(Some(d(2000, 1, 1)), Some(d(2100, 12, 31)), None)
+        .with_range_rules(None, None, false);
+    assert!(bounded.is_valid_range_end(d(2000, 1, 1), d(2100, 12, 31)));
+    assert!(!bounded.is_valid_range_end(d(2000, 1, 1), d(2101, 1, 1)));
+
+    let unbounded =
+        DateConstraints::normalized(None, None, None).with_range_rules(None, None, false);
+    assert!(unbounded.is_valid_range_end(d(1, 1, 1), d(9999, 12, 31)));
+
+    // With a custom predicate, max_span and MAX_DISABLED_SCAN_DAYS short-circuit in O(1) with 0 calls.
+    let calls = Rc::new(Cell::new(0u32));
+    let calls_ref = Rc::clone(&calls);
+    let pred: Rc<dyn Fn(DateValue) -> bool> = Rc::new(move |date| {
+        calls_ref.set(calls_ref.get() + 1);
+        date == d(2026, 4, 11)
+    });
+
+    let capped_max = DateConstraints::normalized(None, None, Some(Rc::clone(&pred)))
+        .with_range_rules(None, Some(10), false);
+    assert!(!capped_max.is_valid_range_end(d(2000, 1, 1), d(2100, 12, 31)));
+    assert_eq!(calls.get(), 0);
+
+    let strict = DateConstraints::normalized(None, None, Some(Rc::clone(&pred)))
+        .with_range_rules(None, None, false);
+    let start = d(2026, 4, 10);
+    let at_cap = start
+        .add_days((MAX_DISABLED_SCAN_DAYS - 1) as i32)
+        .expect("at cap");
+    let over_cap = start
+        .add_days(MAX_DISABLED_SCAN_DAYS as i32)
+        .expect("over cap");
+    assert!(!strict.is_valid_range_end(start, over_cap));
+    assert_eq!(calls.get(), 0);
+
+    // Same-day (1 call), adjacent (2 calls), and 3-day crossing disabled Apr 11 (3 calls).
+    assert!(strict.is_valid_range_end(d(2026, 4, 10), d(2026, 4, 10)));
+    assert_eq!(calls.get(), 1);
+    calls.set(0);
+    assert!(strict.is_valid_range_end(d(2026, 4, 12), d(2026, 4, 13)));
+    assert_eq!(calls.get(), 2);
+    calls.set(0);
+    assert!(!strict.is_valid_range_end(d(2026, 4, 10), d(2026, 4, 12)));
+    assert_eq!(calls.get(), 3);
+
+    // Exact cap still scans and rejects when Apr 11 is inside, without failing on over-cap.
+    calls.set(0);
+    assert!(!strict.is_valid_range_end(start, at_cap));
+    assert_eq!(calls.get(), 3);
+
+    // With allow_disabled_in_range(true), a 100-year span checks only the two endpoints.
+    let relaxed =
+        DateConstraints::normalized(None, None, Some(pred)).with_range_rules(None, None, true);
+    calls.set(0);
+    assert!(relaxed.is_valid_range_end(d(2000, 1, 1), d(2100, 12, 31)));
+    assert_eq!(calls.get(), 2);
 }
