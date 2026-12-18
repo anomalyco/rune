@@ -1,0 +1,1 @@
+- **Renderer (`rune-render-core`):** Defer `HoistKey::for_wide_run` and `BoundsSource::range_bounds` resolution in `DisjointHoistScheduler` (`push_lazy` / `finish_lazy`) until a third draw arrives in a visible interval, avoiding whole-range key and instance-bounds scans on 1- and 2-draw intervals where painter order cannot change (#9756).

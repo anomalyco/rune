@@ -369,6 +369,16 @@ impl<'a> BoundsSource<'a> {
     }
 }
 
+/// Deferred-resolution state for [`DisjointHoistScheduler::push_lazy`] /
+/// [`DisjointHoistScheduler::finish_lazy`].
+#[derive(Clone, Copy, Debug)]
+enum LazyBuffer {
+    Empty,
+    One(ScheduledDrawPayload),
+    Two(ScheduledDrawPayload, ScheduledDrawPayload),
+    Materialized,
+}
+
 /// Fixed-size stack lookahead scheduler that reorders strictly pairwise-disjoint same-pipeline
 /// `Rect`/`Glyph` runs consecutively within [`HOIST_LOOKAHEAD`] runs, failing closed on any
 /// overlap or barrier.
@@ -377,6 +387,7 @@ pub struct DisjointHoistScheduler {
     len: usize,
     last_key: Option<HoistKey>,
     last_style_block: Option<u32>,
+    lazy: LazyBuffer,
 }
 
 impl Default for DisjointHoistScheduler {
@@ -393,6 +404,7 @@ impl DisjointHoistScheduler {
             len: 0,
             last_key: None,
             last_style_block: None,
+            lazy: LazyBuffer::Empty,
         }
     }
 
@@ -420,6 +432,70 @@ impl DisjointHoistScheduler {
         while self.len > 0 {
             self.emit_one(emit);
         }
+    }
+
+    /// Feeds one painter-order draw into the scheduler while deferring `resolve` (key and bounds
+    /// scanning) until a third draw arrives in the current interval.
+    ///
+    /// Starting from an empty window with `last_key == None`, any 1- or 2-draw sequence emits in
+    /// exact painter order regardless of barrier/hoist pairing, overlap, or `style_block`. On the
+    /// third draw, all three payloads resolve in painter order and replay through [`Self::push`],
+    /// and subsequent draws resolve immediately until [`Self::finish_lazy`].
+    ///
+    /// Do not interleave eager [`Self::push`] or [`Self::finish`] before [`Self::finish_lazy`].
+    /// If the scheduler already holds buffered items or a carried `last_key` from an earlier eager
+    /// call, `push_lazy` materializes and resolves immediately instead of deferring.
+    #[inline]
+    pub fn push_lazy(
+        &mut self,
+        payload: ScheduledDrawPayload,
+        resolve: &mut impl FnMut(ScheduledDrawPayload) -> ScheduledDraw,
+        emit: &mut impl FnMut(ScheduledDrawPayload),
+    ) {
+        match self.lazy {
+            LazyBuffer::Empty if self.len == 0 && self.last_key.is_none() => {
+                self.lazy = LazyBuffer::One(payload);
+            }
+            LazyBuffer::One(first) => {
+                debug_assert!(self.len == 0 && self.last_key.is_none());
+                self.lazy = LazyBuffer::Two(first, payload);
+            }
+            LazyBuffer::Two(first, second) => {
+                debug_assert!(self.len == 0 && self.last_key.is_none());
+                self.lazy = LazyBuffer::Materialized;
+                self.push(resolve(first), emit);
+                self.push(resolve(second), emit);
+                self.push(resolve(payload), emit);
+            }
+            LazyBuffer::Empty | LazyBuffer::Materialized => {
+                self.lazy = LazyBuffer::Materialized;
+                self.push(resolve(payload), emit);
+            }
+        }
+    }
+
+    /// Emits all remaining draws from a [`Self::push_lazy`] interval and resets the deferred
+    /// buffer and `last_key`/`last_style_block` carry-over for clean scheduler reuse.
+    #[inline]
+    pub fn finish_lazy(&mut self, emit: &mut impl FnMut(ScheduledDrawPayload)) {
+        let lazy = self.lazy;
+        self.lazy = LazyBuffer::Empty;
+        match lazy {
+            LazyBuffer::One(first) => {
+                debug_assert!(self.len == 0 && self.last_key.is_none());
+                emit(first);
+            }
+            LazyBuffer::Two(first, second) => {
+                debug_assert!(self.len == 0 && self.last_key.is_none());
+                emit(first);
+                emit(second);
+            }
+            LazyBuffer::Empty | LazyBuffer::Materialized => {
+                self.finish(emit);
+            }
+        }
+        self.last_key = None;
+        self.last_style_block = None;
     }
 
     fn emit_one(&mut self, emit: &mut impl FnMut(ScheduledDrawPayload)) {

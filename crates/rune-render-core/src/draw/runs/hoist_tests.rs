@@ -860,3 +860,122 @@ fn disjoint_lcd_compact_lcd_atlas_and_real_outline_glyphs_hoist_and_coalesce() {
     }
     assert_eq!(ov_coalesced, vec![ov_draws[0].payload, ov_draws[1].payload, ov_draws[2].payload]);
 }
+
+fn lazy_fixture(idx: u32, kind: u8) -> ScheduledDraw {
+    let (x, w) = ((idx * 20) as f32, |slot| ScheduledDrawPayload::Wide { start: idx, end: idx + 1, slot });
+    let b = Some([x, 0.0, x + 10.0, 10.0]);
+    match kind {
+        0 => ScheduledDraw::new(w(RunPipeline::PinnedRectOpaque), Some(HoistKey::RectOpaque), b),
+        1 => ScheduledDraw::new(w(RunPipeline::PinnedGlyphAtlas), Some(HoistKey::GlyphAtlas), b),
+        2 => ScheduledDraw::new(w(RunPipeline::PinnedRectOpaque), Some(HoistKey::RectOpaque), Some([0.0, 0.0, 1000.0, 10.0])),
+        3 => ScheduledDraw::new(w(RunPipeline::PinnedShadow), None, None),
+        _ => ScheduledDraw::new(
+            ScheduledDrawPayload::Compact {
+                wide_start: idx, wide_end: idx + 1, compact_start: idx, compact_end: idx + 1,
+                style_block: u32::from(kind - 4), is_lcd: false, unfaded: true,
+            },
+            Some(HoistKey::CompactGrayUnfaded),
+            b,
+        ),
+    }
+}
+
+fn run_lazy_on(sched: &mut DisjointHoistScheduler, draws: &[ScheduledDraw], resolves: &std::cell::Cell<usize>) -> Vec<ScheduledDrawPayload> {
+    let mut out = Vec::new();
+    let mut resolve = |payload| {
+        resolves.set(resolves.get() + 1);
+        draws.iter().copied().find(|d| d.payload == payload).unwrap()
+    };
+    for &d in draws {
+        sched.push_lazy(d.payload, &mut resolve, &mut |p| out.push(p));
+    }
+    sched.finish_lazy(&mut |p| out.push(p));
+    out
+}
+
+#[test]
+fn lazy_scheduler_defers_first_two_draws_and_matches_eager_for_three_plus() {
+    let run_pair = |draws: &[ScheduledDraw]| {
+        let (mut es, mut eo, mut ls, mut lo) = (DisjointHoistScheduler::new(), Vec::new(), DisjointHoistScheduler::new(), Vec::new());
+        for &d in draws { es.push(d, &mut |p| eo.push(p)); }
+        es.finish(&mut |p| eo.push(p));
+        let resolves = std::cell::Cell::new(0usize);
+        let mut resolve = |payload: ScheduledDrawPayload| {
+            resolves.set(resolves.get() + 1);
+            draws.iter().copied().find(|d| d.payload == payload).unwrap()
+        };
+        for (i, &d) in draws.iter().enumerate() {
+            ls.push_lazy(d.payload, &mut resolve, &mut |p| lo.push(p));
+            assert_eq!(resolves.get(), if i < 2 { 0 } else { i + 1 });
+        }
+        ls.finish_lazy(&mut |p| lo.push(p));
+        (eo, lo, resolves.get())
+    };
+
+    assert_eq!(run_pair(&[]), (Vec::new(), Vec::new(), 0));
+    for a in 0..4u8 {
+        let d1 = [lazy_fixture(0, a)];
+        let (e, l, n) = run_pair(&d1);
+        assert_eq!((l.as_slice(), e.as_slice(), n), (&[d1[0].payload][..], &[d1[0].payload][..], 0));
+        for b in 0..4u8 {
+            let d2 = [lazy_fixture(0, a), lazy_fixture(1, b)];
+            let (e, l, n) = run_pair(&d2);
+            assert_eq!((l.as_slice(), e.as_slice(), n), (&[d2[0].payload, d2[1].payload][..], &[d2[0].payload, d2[1].payload][..], 0));
+            for c in 0..4u8 {
+                let d3 = [lazy_fixture(0, a), lazy_fixture(1, b), lazy_fixture(2, c)];
+                let (e, l, n) = run_pair(&d3);
+                assert_eq!((l, n), (e, 3));
+                for d in 0..4u8 {
+                    let d4 = [lazy_fixture(0, a), lazy_fixture(1, b), lazy_fixture(2, c), lazy_fixture(3, d)];
+                    let (e, l, n) = run_pair(&d4);
+                    assert_eq!((l, n), (e, 4));
+                }
+            }
+        }
+    }
+
+    let hoists = [lazy_fixture(0, 0), lazy_fixture(1, 1), lazy_fixture(2, 0)];
+    let (e, l, n) = run_pair(&hoists);
+    assert_eq!(l, vec![hoists[0].payload, hoists[2].payload, hoists[1].payload]);
+    assert_eq!((l, n), (e, 3));
+
+    let long: Vec<ScheduledDraw> = [0, 4, 5, 4, 1, 0, 3, 2, 0, 1, 0, 5]
+        .into_iter()
+        .enumerate()
+        .map(|(i, k)| lazy_fixture(i as u32, k))
+        .collect();
+    let (e, l, n) = run_pair(&long);
+    assert_eq!((l, n), (e, long.len()));
+}
+
+#[test]
+fn lazy_scheduler_reuse_resets_state_and_respects_carried_last_key() {
+    let (rect, glyph) = (|i| lazy_fixture(i, 0), |i| lazy_fixture(i, 1));
+    let resolves = std::cell::Cell::new(0usize);
+    let mut sched = DisjointHoistScheduler::new();
+
+    // Materialize a 3-draw interval whose last emitted draw has key `GlyphAtlas`.
+    let first = [rect(0), glyph(1), rect(2)];
+    assert_eq!(run_lazy_on(&mut sched, &first, &resolves), vec![first[0].payload, first[2].payload, first[1].payload]);
+    assert_eq!(resolves.get(), 3);
+
+    // Reusing after `finish_lazy` resets both deferred state and `last_key`.
+    resolves.set(0);
+    let second = [rect(3), glyph(4)];
+    assert_eq!(run_lazy_on(&mut sched, &second, &resolves), vec![second[0].payload, second[1].payload]);
+    assert_eq!(run_lazy_on(&mut sched, &[glyph(5)], &resolves), vec![glyph(5).payload]);
+    assert!(run_lazy_on(&mut sched, &[], &resolves).is_empty());
+    assert_eq!(resolves.get(), 0);
+
+    // An eager `push`+`finish` leaves `last_key = Some(RectOpaque)`, preventing deferral until reset.
+    let mut eager_out = Vec::new();
+    sched.push(rect(6), &mut |p| eager_out.push(p));
+    sched.finish(&mut |p| eager_out.push(p));
+    let pair = [glyph(7), rect(8)];
+    assert_eq!(run_lazy_on(&mut sched, &pair, &resolves), vec![pair[1].payload, pair[0].payload]);
+    assert_eq!(resolves.get(), 2);
+
+    resolves.set(0);
+    assert_eq!(run_lazy_on(&mut sched, &pair, &resolves), vec![pair[0].payload, pair[1].payload]);
+    assert_eq!(resolves.get(), 0);
+}
