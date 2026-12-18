@@ -11,7 +11,6 @@ use super::{
 };
 use crate::code_editor::fold::{FoldByteMap, FoldMap, FoldRange, line_content_end, resolve_line_starts};
 
-#[derive(Clone)]
 struct MeasuredRow {
     range: Range<usize>,
     block_min: f32,
@@ -56,7 +55,8 @@ impl CodeLayoutSnapshot {
 
         let display = byte_map.display_text(source);
         let measurer = SnapshotMeasurer(rune::text::active_measurer());
-        let mut per_line_rows: Vec<Vec<MeasuredRow>> = Vec::new();
+        let mut measured_rows: Vec<MeasuredRow> = Vec::new();
+        let mut line_row_spans: Vec<(u32, u32)> = Vec::new();
         if measure_rows && !display.is_empty() && vis_count > 0 {
             let mut layout_opts = RichLayoutOptions::new().direction(Direction::Ltr);
             if wrap_width.is_some() && opts.wrap_anywhere {
@@ -67,7 +67,8 @@ impl CodeLayoutSnapshot {
                 .iter()
                 .map(|&src_line| byte_map.source_to_display_byte(starts[src_line]))
                 .collect();
-            per_line_rows = vec![Vec::new(); vis_count];
+            measured_rows = Vec::with_capacity(vis_count);
+            line_row_spans = vec![(0, 0); vis_count];
             let trailing_nl = disp_bytes.last() == Some(&b'\n');
             let last_disp = disp_starts[disp_starts.len() - 1];
             let mut vis_idx = 0usize;
@@ -95,7 +96,16 @@ impl CodeLayoutSnapshot {
                     let src_end = source
                         .floor_char_boundary(byte_map.display_to_source_byte(end))
                         .max(src_start);
-                    per_line_rows[vis_idx].push(MeasuredRow {
+                    // `vis_idx` only advances forward, so each line's rows stay contiguous.
+                    let row_idx = u32::try_from(measured_rows.len())
+                        .expect("measured visual row count exceeds u32::MAX");
+                    let span = &mut line_row_spans[vis_idx];
+                    if span.1 == 0 {
+                        span.0 = row_idx;
+                    }
+                    debug_assert_eq!(span.0.checked_add(span.1), Some(row_idx));
+                    span.1 = span.1.checked_add(1).expect("measured rows per line exceed u32::MAX");
+                    measured_rows.push(MeasuredRow {
                         range: src_start..src_end,
                         block_min: line.block_min,
                         block_max: line.block_max,
@@ -108,7 +118,10 @@ impl CodeLayoutSnapshot {
         let mut cursor_y = 0.0f32;
         for (vis_idx, &src_line) in vis_sources.iter().enumerate() {
             let first_vr = visual_rows.len();
-            let rows_for_line = per_line_rows.get(vis_idx).map_or(&[][..], Vec::as_slice);
+            let rows_for_line = line_row_spans.get(vis_idx).map_or(&[][..], |&(start, len)| {
+                let start = start as usize;
+                &measured_rows[start..start + len as usize]
+            });
             if rows_for_line.is_empty() {
                 let y = cursor_y.max(prev_row_y);
                 visual_rows.push(VisualRow {
@@ -504,3 +517,7 @@ impl CodeLayoutSnapshot {
         (row.y - clamped_off).max(0.0)
     }
 }
+
+#[cfg(test)]
+#[path = "snapshot_tests.rs"]
+mod snapshot_tests;
