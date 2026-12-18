@@ -708,31 +708,49 @@ fn cpu_pre_present_fatal_never_emits_gpu_fallback_notification() {
 }
 
 #[test]
-fn canvas_live_box_collapsed_suppresses_pre_present_cpu_fatal_despite_cached_size() {
+fn canvas_live_box_collapsed_matches_physical_pixels_and_ignores_scale_zero() {
     use super::cpu_canvas::{canvas_live_box_collapsed, should_fail_cpu_pre_present};
     use super::draw_mode::CpuReason;
 
-    assert!(canvas_live_box_collapsed(true, (400, 800), (400.0, 800.0)));
-    assert!(canvas_live_box_collapsed(false, (0, 800), (400.0, 800.0)));
-    assert!(canvas_live_box_collapsed(false, (400, 0), (400.0, 800.0)));
-    assert!(canvas_live_box_collapsed(false, (-1, 800), (400.0, 800.0)));
-    assert!(canvas_live_box_collapsed(false, (400, 800), (0.0, 800.0)));
-    assert!(canvas_live_box_collapsed(false, (400, 800), (400.0, 0.0)));
-    assert!(canvas_live_box_collapsed(false, (400, 800), (f64::NAN, 800.0)));
-    assert!(canvas_live_box_collapsed(false, (400, 800), (400.0, f64::INFINITY)));
-    assert!(!canvas_live_box_collapsed(false, (400, 800), (400.0, 800.0)));
+    // (a) Fractional 0.4px at DPR 3 rounds to 1 physical pixel even though clientWidth == 0.
+    assert!(!canvas_live_box_collapsed(false, (0, 200), (0.4, 200.0), 3.0));
+    assert!(!canvas_live_box_collapsed(false, (200, 0), (200.0, 0.4), 3.0));
+    // At DPR 1, 0.4px rounds to 0 physical pixels -> collapsed.
+    assert!(canvas_live_box_collapsed(false, (0, 200), (0.4, 200.0), 1.0));
+    assert!(canvas_live_box_collapsed(false, (0, 200), (0.1, 200.0), 3.0));
 
-    let collapsed = canvas_live_box_collapsed(false, (0, 0), (0.0, 0.0));
+    // (b) True 0.0px layout collapse, hidden/detached, or non-finite rect with zero client.
+    assert!(canvas_live_box_collapsed(true, (400, 800), (400.0, 800.0), 2.0));
+    assert!(canvas_live_box_collapsed(false, (0, 800), (0.0, 800.0), 3.0));
+    assert!(canvas_live_box_collapsed(false, (400, 0), (400.0, 0.0), 3.0));
+    assert!(canvas_live_box_collapsed(false, (-1, 800), (0.0, 800.0), 1.0));
+    assert!(canvas_live_box_collapsed(false, (0, 800), (f64::NAN, 800.0), 2.0));
+    assert!(canvas_live_box_collapsed(false, (400, 0), (400.0, f64::INFINITY), 2.0));
+    let collapsed = canvas_live_box_collapsed(false, (0, 0), (0.0, 0.0), 3.0);
+    assert!(collapsed);
     assert!(!should_fail_cpu_pre_present(false, false, collapsed, (1080, 2400), CpuReason::InitFailed));
-    let visible = canvas_live_box_collapsed(false, (412, 915), (412.0, 915.0));
-    assert!(should_fail_cpu_pre_present(false, false, visible, (1080, 2400), CpuReason::InitFailed));
+    // Transitioning !suspended -> suspended resets cached size once; subsequent checks do not.
+    let mut suspended = false;
+    let mut resets = 0u32;
+    for _ in 0..2 {
+        if collapsed {
+            let was_suspended = suspended;
+            suspended = true;
+            if !was_suspended {
+                resets += 1;
+            }
+        }
+    }
+    assert!(suspended);
+    assert_eq!(resets, 1);
 
-    use super::cpu_canvas::{LiveCollapseAction, live_collapse_action};
-    assert_eq!(live_collapse_action(true, true, (0, 0)), LiveCollapseAction::KeepSuspended);
-    assert_eq!(live_collapse_action(false, true, (400, 800)), LiveCollapseAction::SuspendAndResetCachedSize);
-    assert_eq!(live_collapse_action(false, false, (0, 800)), LiveCollapseAction::SuspendAndResetCachedSize);
-    assert_eq!(live_collapse_action(false, false, (400, 0)), LiveCollapseAction::SuspendAndResetCachedSize);
-    assert_eq!(live_collapse_action(false, false, (400, 800)), LiveCollapseAction::SuspendOnly);
+    // (c) transform: scale(0) with a non-zero client box is NOT collapsed (must not suspend forever).
+    assert!(!canvas_live_box_collapsed(false, (300, 200), (0.0, 0.0), 2.0));
+    assert!(!canvas_live_box_collapsed(false, (300, 200), (f64::NAN, 0.0), 2.0));
+
+    let visible = canvas_live_box_collapsed(false, (412, 915), (412.0, 915.0), 2.625);
+    assert!(!visible);
+    assert!(should_fail_cpu_pre_present(false, false, visible, (1080, 2400), CpuReason::InitFailed));
 }
 
 #[test]

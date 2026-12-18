@@ -705,52 +705,32 @@ pub(crate) const fn cpu_fatal_notifies_gpu_fallback(reason: super::draw_mode::Cp
     }
 }
 
-/// Whether a canvas's live DOM layout box is detached, hidden, or zero-sized (including CSS
-/// `transform: scale(0)` or zero `clientWidth`/`clientHeight` before `ResizeObserver` delivers
-/// `Resized(0, 0)`).
+/// Whether a canvas's live DOM layout box has collapsed to zero physical pixels before Frame 0.
+///
+/// Matches `surface.rs::resize_surface_changed` (`resolve_web_surface_geometry`) and
+/// `ResizeObserver`'s rounded physical-pixel threshold: a fractional CSS box whose rounded
+/// `rect * dpr` is `>= 1` physical pixel (for example `0.4px` at DPR `3`, even when integer
+/// `clientWidth` rounds to `0`) clears `suspended` in `surface.rs` and is therefore NOT collapsed.
+///
+/// Pure visual transforms such as `transform: scale(0)` with `clientWidth > 0 && clientHeight > 0`
+/// are also NOT treated as collapsed: `CpuCanvas::paint` targets the untransformed backing store,
+/// and neither `ResizeObserver` nor `IntersectionObserver` is guaranteed to fire when returning to
+/// `scale(1)`.
 #[inline]
 pub(crate) fn canvas_live_box_collapsed(
     hidden_or_detached: bool,
     client: (i32, i32),
     bounding: (f64, f64),
+    dpr: f64,
 ) -> bool {
-    hidden_or_detached
-        || client.0 <= 0
-        || client.1 <= 0
-        || !bounding.0.is_finite()
-        || !bounding.1.is_finite()
-        || bounding.0 <= 0.0
-        || bounding.1 <= 0.0
-}
-
-/// Action taken when pre-Frame-0 `CpuCanvas::paint` fails on a live collapsed canvas box.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LiveCollapseAction {
-    /// Already suspended: stay idle without re-arming `ResizeObserver`.
-    KeepSuspended,
-    /// Transitioned `!suspended -> suspended` with a detached, hidden, or zero-client layout box:
-    /// reset cached `old_size` to `0x0` and re-arm `ResizeObserver` once.
-    SuspendAndResetCachedSize,
-    /// Transitioned `!suspended -> suspended` while the untransformed layout box is still
-    /// non-zero (for example `transform: scale(0)`): suspend without re-arming `ResizeObserver`,
-    /// which would immediately re-report the untransformed non-zero size.
-    SuspendOnly,
-}
-
-/// Chooses how to suspend a canvas whose live DOM box collapsed before Frame 0.
-#[inline]
-pub(crate) const fn live_collapse_action(
-    was_suspended: bool,
-    hidden_or_detached: bool,
-    client: (i32, i32),
-) -> LiveCollapseAction {
-    if was_suspended {
-        LiveCollapseAction::KeepSuspended
-    } else if hidden_or_detached || client.0 <= 0 || client.1 <= 0 {
-        LiveCollapseAction::SuspendAndResetCachedSize
-    } else {
-        LiveCollapseAction::SuspendOnly
+    if hidden_or_detached {
+        return true;
     }
+    let scale = if dpr.is_finite() && dpr > 0.0 { dpr } else { 1.0 };
+    let axis_collapsed = |client_px: i32, rect_css: f64| {
+        client_px <= 0 && (!rect_css.is_finite() || (rect_css * scale).round() < 1.0)
+    };
+    axis_collapsed(client.0, bounding.0) || axis_collapsed(client.1, bounding.1)
 }
 
 #[cfg(test)]

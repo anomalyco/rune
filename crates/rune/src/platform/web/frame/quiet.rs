@@ -42,30 +42,28 @@ impl WebFrameHost<'_> {
     ) {
         self.drawn = false;
         if !self.r.presented {
-            let collapse = match self.window.html_canvas().as_ref() {
-                None => Some((true, (0, 0))),
-                Some(c) => {
-                    let hidden = super::super::health::canvas_hidden_or_detached(c);
-                    let client = (c.client_width(), c.client_height());
-                    let rect = c.get_bounding_client_rect();
-                    web_math::cpu_canvas::canvas_live_box_collapsed(
-                        hidden,
-                        client,
-                        (rect.width(), rect.height()),
-                    )
-                    .then_some((hidden, client))
-                }
-            };
-            if let Some((hidden, client)) = collapse {
-                let action =
-                    web_math::cpu_canvas::live_collapse_action(self.r.suspended, hidden, client);
+            let dpr = f64::from(self.r.current_device_scale(self.window));
+            // Matches surface.rs::resize_surface_changed: suspend only when the layout/backing
+            // box actually collapses to 0 physical pixels (not on fractional sub-pixel boxes with
+            // >= 1 physical px or pure transform: scale(0) with a live client box).
+            let live_collapsed = self.window.html_canvas().as_ref().is_none_or(|c| {
+                let rect = c.get_bounding_client_rect();
+                web_math::cpu_canvas::canvas_live_box_collapsed(
+                    super::super::health::canvas_hidden_or_detached(c),
+                    (c.client_width(), c.client_height()),
+                    (rect.width(), rect.height()),
+                    dpr,
+                )
+            });
+            if live_collapsed {
+                let was_suspended = self.r.suspended;
                 self.r.suspended = true;
                 self.r.last_presented = None;
                 self.r.reset_idle_surface();
                 if let Some(cpu) = self.r.draw.cpu_mut() {
                     cpu.on_host_resized();
                 }
-                if action == web_math::cpu_canvas::LiveCollapseAction::SuspendAndResetCachedSize {
+                if !was_suspended {
                     self.window.reset_cached_size();
                 }
                 return;
