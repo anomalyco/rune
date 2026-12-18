@@ -4,7 +4,7 @@ use crate::geom::{Line, MaybeMath, MaybeResolve, Point, Size};
 use crate::scratch::{
     FlexItem, FlexLineRange, PointAxisExt, RectAxisExt, RectAxisSumExt, SizeAxisExt,
     apply_alignment_fallback, compute_alignment_offset, compute_scrollable_overflow_contribution,
-    resolve_self_alignment_safety, sum_axis_gaps,
+    resolve_self_alignment_safety, sort_by_order_keys, sum_axis_gaps,
 };
 use crate::solver::aspect::{ContainerCtx, resolve_flex_child_sizing};
 use crate::solver::{LayoutSolver, StepOutcome};
@@ -509,14 +509,16 @@ pub(super) fn collect_oof_candidates(
     };
     // Restore DOM order only when CSS `order` reordered items, then advance a linear O(N) cursor.
     {
-        let items = &mut solver.store.scratch.flex_items[item_base..item_end];
+        let sc = &mut solver.store.scratch;
+        let items = &mut sc.flex_items[item_base..item_end];
         if !items.is_sorted_by_key(|it| it.order) {
-            let mut keys: Vec<(u64, u32)> = items
-                .iter()
-                .enumerate()
-                .map(|(i, it)| (u64::from(it.order), i as u32))
-                .collect();
-            super::sort_flex_items_by_keys(items, &mut keys);
+            sort_by_order_keys(
+                items,
+                &mut sc.order_keys,
+                &mut sc.peak_order_keys,
+                |it| u64::from(it.order),
+                super::sort_flex_items_by_keys,
+            );
         }
     }
     let mut item_cursor = item_base;

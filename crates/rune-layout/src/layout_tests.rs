@@ -331,3 +331,400 @@ fn css_grid_reuses_scratch_arenas_and_preserves_geometry() {
     assert_eq!(store.scratch.grid_cursors.capacity(), 0);
     assert_eq!(store.scratch.heap_bytes(), 0);
 }
+
+fn approx_eq(a: f32, b: f32) {
+    assert!((a - b).abs() <= 1e-2, "expected {b}, got {a}");
+}
+
+fn push_leaf(st: &mut LayoutStore, key: u64, idx: u32, s: LayoutStyle) -> SlotId {
+    let m = st.begin_children();
+    st.sync_node(key, idx, s, None, false, m, false).0
+}
+
+fn push_box(st: &mut LayoutStore, key: u64, idx: u32, s: LayoutStyle, kids: &[SlotId]) -> SlotId {
+    let m = st.begin_children();
+    for &c in kids {
+        st.push_child(c);
+    }
+    st.sync_node(key, idx, s, None, false, m, false).0
+}
+
+fn zero_measure(inp: LayoutInput, _ctx: Option<usize>, st: &LayoutStyle) -> LayoutOutput {
+    crate::compute_leaf_layout(inp, st, |_, _| Size::ZERO)
+}
+
+fn sample_orders(n: usize) -> Vec<i32> {
+    const PATTERN: [i32; 8] = [3, i32::MIN, 0, -5, 0, i32::MAX, -1, 3];
+    (0..n).map(|i| PATTERN[(i * 3 + 1) % PATTERN.len()]).collect()
+}
+
+fn expected_stable_order(orders: &[i32]) -> Vec<usize> {
+    let mut idxs: Vec<usize> = (0..orders.len()).collect();
+    idxs.sort_by_key(|&i| orders[i]);
+    idxs
+}
+
+#[test]
+fn flex_order_keys_stack_and_scratch_reuse_and_stability() {
+    let run_flex = |orders: &[i32]| -> (LayoutStore, SlotId, Vec<SlotId>) {
+        let mut store = LayoutStore::new();
+        store.begin_commit();
+        let mut kids = Vec::with_capacity(orders.len());
+        for (i, &ord) in orders.iter().enumerate() {
+            let mut s = LayoutStyle::rune_base(FlexDirection::Row);
+            s.set_size(Size::new(length(10.0), length(20.0)));
+            s.set_order(ord);
+            kids.push(push_leaf(&mut store, i as u64 + 2, i as u32 + 1, s));
+        }
+        let mut rs = LayoutStyle::rune_base(FlexDirection::Row);
+        rs.set_size(Size::new(length(orders.len() as f32 * 10.0), length(20.0)));
+        let root = push_box(&mut store, 1, 0, rs, &kids);
+        store.finish_flatten();
+        store.compute_layout(root, Size::MAX_CONTENT, zero_measure);
+        let expected = expected_stable_order(orders);
+        for (pos, &orig) in expected.iter().enumerate() {
+            let b = store.box_layout(kids[orig]);
+            approx_eq(b.x, pos as f32 * 10.0);
+            approx_eq(b.y, 0.0);
+            approx_eq(b.w, 10.0);
+        }
+        (store, root, kids)
+    };
+
+    // Up to 32 unsorted items stay strictly on the stack.
+    for n in [16usize, 32] {
+        let orders = sample_orders(n);
+        let (store, _, _) = run_flex(&orders);
+        assert_eq!(store.scratch.order_keys.capacity(), 0);
+        assert_eq!(store.scratch.peak_order_keys, 0);
+        assert!(store.scratch.order_keys.is_empty());
+    }
+
+    // More than 32 already-sorted non-zero orders skip sorting entirely.
+    let sorted_orders: Vec<i32> = (-20..20).collect();
+    let (sorted_store, _, _) = run_flex(&sorted_orders);
+    assert_eq!(sorted_store.scratch.order_keys.capacity(), 0);
+    assert_eq!(sorted_store.scratch.peak_order_keys, 0);
+
+    // 40 unsorted items spill into `SolverScratch::order_keys`, reuse it, and honor trim hysteresis.
+    let orders = sample_orders(40);
+    let (mut store, root, kids) = run_flex(&orders);
+    let baseline: Vec<BoxLayout> = kids.iter().map(|&id| store.box_layout(id)).collect();
+    let ptr = store.scratch.order_keys.as_ptr();
+    let cap = store.scratch.order_keys.capacity();
+    assert!(cap >= 40);
+    assert_eq!(store.scratch.peak_order_keys, 40);
+    assert!(store.scratch.order_keys.is_empty());
+    assert!(store.scratch.heap_bytes() >= cap * size_of::<(u64, u32)>());
+
+    for _ in 0..3 {
+        store.mark_all_dirty();
+        store.compute_layout(root, Size::MAX_CONTENT, zero_measure);
+        assert!(store.last_computed_nodes() > 0);
+        for (&id, exp) in kids.iter().zip(baseline.iter()) {
+            assert!(store.box_layout(id).bit_eq(exp));
+        }
+        assert_eq!(store.scratch.order_keys.as_ptr(), ptr);
+        assert_eq!(store.scratch.order_keys.capacity(), cap);
+        assert!(store.scratch.order_keys.is_empty());
+    }
+
+    store.trim_in_place(false);
+    assert_eq!(store.scratch.order_keys.capacity(), cap);
+    assert_eq!(store.scratch.peak_order_keys, 0);
+    store.trim_in_place(false);
+    assert_eq!(store.scratch.order_keys.capacity(), 0);
+
+    store.mark_all_dirty();
+    store.compute_layout(root, Size::MAX_CONTENT, zero_measure);
+    for (&id, exp) in kids.iter().zip(baseline.iter()) {
+        assert!(store.box_layout(id).bit_eq(exp));
+    }
+    assert!(store.scratch.order_keys.capacity() >= 40);
+    store.trim_in_place(true);
+    assert_eq!(store.scratch.order_keys.capacity(), 0);
+    assert_eq!(store.scratch.heap_bytes(), 0);
+}
+
+#[cfg(feature = "css-grid")]
+#[test]
+fn grid_order_keys_stack_and_scratch_reuse_and_stability() {
+    const COL_X: [f32; 4] = [0.0, 10.0, 30.0, 60.0];
+    const COL_W: [f32; 4] = [10.0, 20.0, 30.0, 40.0];
+
+    let run_grid = |orders: &[i32]| -> (LayoutStore, SlotId, Vec<SlotId>) {
+        let mut store = LayoutStore::new();
+        store.begin_commit();
+        let mut kids = Vec::with_capacity(orders.len());
+        for (i, &ord) in orders.iter().enumerate() {
+            let mut s = LayoutStyle::rune_base(FlexDirection::Row);
+            s.set_order(ord);
+            kids.push(push_leaf(&mut store, i as u64 + 2, i as u32 + 1, s));
+        }
+        let mut gs = LayoutStyle::rune_base(FlexDirection::Row);
+        gs.set_width(length(100.0));
+        // Unequal fixed columns keep the grid on the general auto-placement solver.
+        gs.set_grid_columns(&[(10.0, 0.0), (20.0, 0.0), (30.0, 0.0), (40.0, 0.0)]);
+        gs.set_grid_auto_rows(&[GridTrack::fixed(15.0)]);
+        let root = push_box(&mut store, 1, 0, gs, &kids);
+        store.finish_flatten();
+        store.compute_layout(root, Size::MAX_CONTENT, zero_measure);
+        let expected = expected_stable_order(orders);
+        for (pos, &orig) in expected.iter().enumerate() {
+            let b = store.box_layout(kids[orig]);
+            approx_eq(b.x, COL_X[pos % 4]);
+            approx_eq(b.y, (pos / 4) as f32 * 15.0);
+            approx_eq(b.w, COL_W[pos % 4]);
+            approx_eq(b.h, 15.0);
+        }
+        (store, root, kids)
+    };
+
+    let (small_store, _, _) = run_grid(&sample_orders(32));
+    assert_eq!(small_store.scratch.order_keys.capacity(), 0);
+    assert_eq!(small_store.scratch.peak_order_keys, 0);
+
+    let (mut store, root, kids) = run_grid(&sample_orders(40));
+    let baseline: Vec<BoxLayout> = kids.iter().map(|&id| store.box_layout(id)).collect();
+    let ptr = store.scratch.order_keys.as_ptr();
+    let cap = store.scratch.order_keys.capacity();
+    assert!(cap >= 40);
+    assert_eq!(store.scratch.peak_order_keys, 40);
+    assert!(store.scratch.order_keys.is_empty());
+
+    for _ in 0..3 {
+        store.mark_all_dirty();
+        store.compute_layout(root, Size::MAX_CONTENT, zero_measure);
+        for (&id, exp) in kids.iter().zip(baseline.iter()) {
+            assert!(store.box_layout(id).bit_eq(exp));
+        }
+        assert_eq!(store.scratch.order_keys.as_ptr(), ptr);
+        assert_eq!(store.scratch.order_keys.capacity(), cap);
+        assert!(store.scratch.order_keys.is_empty());
+    }
+
+    store.trim_in_place(false);
+    assert_eq!(store.scratch.order_keys.capacity(), cap);
+    store.trim_in_place(false);
+    assert_eq!(store.scratch.order_keys.capacity(), 0);
+
+    store.mark_all_dirty();
+    store.compute_layout(root, Size::MAX_CONTENT, zero_measure);
+    assert!(store.scratch.order_keys.capacity() >= 40);
+    store.trim_in_place(true);
+    assert_eq!(store.scratch.order_keys.capacity(), 0);
+    assert_eq!(store.scratch.heap_bytes(), 0);
+}
+
+#[test]
+fn occupancy_ensure_widens_in_place_across_word_boundaries() {
+    fn verify(occ: &crate::grid::Occupancy<'_>, expected: &HashSet<(usize, usize)>, stride: usize, rows: usize) {
+        assert_eq!(occ.stride(), stride);
+        assert_eq!(occ.rows(), rows);
+        let total_bits = stride * rows;
+        let expected_words = total_bits.div_ceil(64);
+        assert_eq!(occ.bits().len(), expected_words);
+        for r in 0..rows {
+            for c in 0..stride {
+                let idx = r * stride + c;
+                let bit = (occ.bits()[idx >> 6] & (1u64 << (idx & 63))) != 0;
+                let want = expected.contains(&(r, c));
+                assert_eq!(bit, want, "bit mismatch at ({r}, {c}) for stride={stride}");
+                assert_eq!(!occ.is_free(c, c + 1, r, r + 1), want);
+            }
+        }
+        for idx in total_bits..(expected_words * 64) {
+            assert_eq!(
+                occ.bits()[idx >> 6] & (1u64 << (idx & 63)),
+                0,
+                "stale padding bit {idx} for stride={stride}"
+            );
+        }
+    }
+
+    // Pre-sized backing buffer: widening 8 -> 16 -> 64 -> 128 across rows 0..20 never reallocates.
+    let mut bits = Vec::with_capacity((128 * 20usize).div_ceil(64));
+    let ptr = bits.as_ptr();
+    let cap = bits.capacity();
+    {
+        let mut occ = crate::grid::Occupancy::new(&mut bits, 8, 20);
+        let mut expected = HashSet::new();
+        for r in 0..20 {
+            for c in 0..8 {
+                if (r * 7 + c * 3) % 5 == 0 || (r == 0 && c == 7) || (c == 0 && r % 2 == 1) {
+                    occ.mark(c, c + 1, r, r + 1);
+                    expected.insert((r, c));
+                }
+            }
+        }
+        verify(&occ, &expected, 8, 20);
+        assert_eq!(occ.bits().as_ptr(), ptr);
+
+        for (prev, next) in [(8usize, 16usize), (16, 64), (64, 128)] {
+            occ.ensure(next, 20);
+            assert_eq!(occ.bits().as_ptr(), ptr);
+            verify(&occ, &expected, next, 20);
+            for r in [0usize, 1, 7, 13, 19] {
+                for c in [prev, (prev + next) / 2, next - 1, 63, 64] {
+                    if c < next && (r + c) % 2 == 0 {
+                        occ.mark(c, c + 1, r, r + 1);
+                        expected.insert((r, c));
+                    }
+                }
+            }
+            verify(&occ, &expected, next, 20);
+        }
+
+        // Smaller or equal requests are no-ops.
+        occ.ensure(64, 10);
+        occ.ensure(128, 20);
+        assert_eq!(occ.bits().as_ptr(), ptr);
+        verify(&occ, &expected, 128, 20);
+    }
+    assert_eq!(bits.as_ptr(), ptr);
+    assert_eq!(bits.capacity(), cap);
+
+    // Non-power-of-two strides growing from empty, including simultaneous stride + row growth.
+    let mut grown = Vec::new();
+    let mut occ = crate::grid::Occupancy::new(&mut grown, 3, 20);
+    let mut expected = HashSet::new();
+    for r in 0..20 {
+        for c in 0..3 {
+            if (r + c * 2) % 3 != 1 {
+                occ.mark(c, c + 1, r, r + 1);
+                expected.insert((r, c));
+            }
+        }
+    }
+    for (need_c, need_r, want_c, want_r) in [(4usize, 20usize, 6usize, 20usize), (13, 20, 13, 20), (65, 20, 65, 20), (130, 25, 130, 25)] {
+        occ.ensure(need_c, need_r);
+        verify(&occ, &expected, want_c, want_r);
+        occ.mark(want_c - 1, want_c, want_r - 1, want_r);
+        expected.insert((want_r - 1, want_c - 1));
+    }
+    verify(&occ, &expected, 130, 25);
+
+    // Same-word widening (1 word -> 1 word) and zero-row widening.
+    let mut small = Vec::new();
+    let mut occ = crate::grid::Occupancy::new(&mut small, 2, 4);
+    occ.mark(0, 2, 0, 4);
+    let all_eight: HashSet<(usize, usize)> = (0..4).flat_map(|r| (0..2).map(move |c| (r, c))).collect();
+    occ.ensure(4, 4);
+    verify(&occ, &all_eight, 4, 4);
+
+    let mut empty = Vec::new();
+    let mut occ = crate::grid::Occupancy::new(&mut empty, 2, 0);
+    occ.ensure(8, 3);
+    verify(&occ, &HashSet::new(), 8, 3);
+}
+
+#[cfg(feature = "css-grid")]
+#[test]
+fn detailed_grid_info_reuses_allocations_and_clears_stale_fields() {
+    let mut store = LayoutStore::new();
+    store.set_retain_grid_info(true);
+
+    // Pass 1: negative + explicit (auto-fit with collapsed tracks) + positive implicit tracks.
+    store.begin_commit();
+    let mut s0 = LayoutStyle::rune_base(FlexDirection::Row);
+    s0.set_grid_column(Line::new(span(1), line(1)));
+    s0.set_grid_row(Line::new(span(1), line(1)));
+    let c0 = push_leaf(&mut store, 10, 1, s0);
+
+    let mut s1 = LayoutStyle::rune_base(FlexDirection::Row);
+    s1.set_grid_column(Line::new(line(1), GridPlacement::Auto));
+    s1.set_grid_row(Line::new(line(1), GridPlacement::Auto));
+    let c1 = push_leaf(&mut store, 11, 2, s1);
+
+    let mut s2 = LayoutStyle::rune_base(FlexDirection::Row);
+    s2.set_grid_column(Line::new(line(8), GridPlacement::Auto));
+    s2.set_grid_row(Line::new(line(7), GridPlacement::Auto));
+    let c2 = push_leaf(&mut store, 12, 3, s2);
+
+    let mut s3 = LayoutStyle::rune_base(FlexDirection::Row);
+    s3.set_grid_column(Line::new(line(2), GridPlacement::Auto));
+    s3.set_grid_row(Line::new(line(2), GridPlacement::Auto));
+    let c3 = push_leaf(&mut store, 13, 4, s3);
+
+    let mut gs1 = LayoutStyle::rune_base(FlexDirection::Row);
+    gs1.set_size(Size::new(length(600.0), length(500.0)));
+    gs1.set_auto_fit_columns(100.0);
+    gs1.set_auto_fit_rows(100.0);
+    gs1.set_grid_auto_columns(&[GridTrack::fixed(50.0)]);
+    gs1.set_grid_auto_rows(&[GridTrack::fixed(25.0)]);
+    let root = push_box(&mut store, 1, 0, gs1, &[c0, c1, c2, c3]);
+    store.finish_flatten();
+    store.compute_layout(root, Size::MAX_CONTENT, zero_measure);
+
+    let first = store.detailed_grid_info(root).expect("pass 1 grid info");
+    assert_eq!(first.columns.negative_implicit_tracks, 1);
+    assert_eq!(first.columns.explicit_tracks, 6);
+    assert_eq!(first.columns.positive_implicit_tracks, 2);
+    assert_eq!(first.columns.positions.len(), 9);
+    assert_eq!(first.columns.collapsed_tracks, [3..4, 4..5, 5..6, 6..7]);
+    assert_eq!(first.rows.negative_implicit_tracks, 1);
+    assert_eq!(first.rows.explicit_tracks, 5);
+    assert_eq!(first.rows.positive_implicit_tracks, 2);
+    assert_eq!(first.rows.positions.len(), 8);
+    assert_eq!(first.rows.collapsed_tracks, [3..4, 4..5, 5..6]);
+    assert_eq!(first.items.len(), 4);
+
+    let box_ptr = core::ptr::from_ref(first);
+    let col_pos_ptr = first.columns.positions.as_ptr();
+    let col_col_ptr = first.columns.collapsed_tracks.as_ptr();
+    let row_pos_ptr = first.rows.positions.as_ptr();
+    let row_col_ptr = first.rows.collapsed_tracks.as_ptr();
+    let items_ptr = first.items.as_ptr();
+    let first_snapshot = first.clone();
+
+    // Pass 2: dirty re-solve with identical shape reuses every buffer and matches output.
+    store.mark_all_dirty();
+    store.compute_layout(root, Size::MAX_CONTENT, zero_measure);
+    let second = store.detailed_grid_info(root).expect("pass 2 grid info");
+    assert_eq!(core::ptr::from_ref(second), box_ptr);
+    assert_eq!(second.columns.positions.as_ptr(), col_pos_ptr);
+    assert_eq!(second.columns.collapsed_tracks.as_ptr(), col_col_ptr);
+    assert_eq!(second.rows.positions.as_ptr(), row_pos_ptr);
+    assert_eq!(second.rows.collapsed_tracks.as_ptr(), row_col_ptr);
+    assert_eq!(second.items.as_ptr(), items_ptr);
+    assert_eq!(*second, first_snapshot);
+
+    // Pass 3: shrink grid; all existing allocations stay in place and zero stale fields remain.
+    store.begin_commit();
+    let c_small = push_leaf(&mut store, 10, 1, LayoutStyle::rune_base(FlexDirection::Row));
+    let mut gs2 = LayoutStyle::rune_base(FlexDirection::Row);
+    gs2.set_width(length(100.0));
+    gs2.set_grid_columns(&[(40.0, 0.0), (60.0, 0.0)]);
+    gs2.set_grid_rows(&[(30.0, 0.0)]);
+    let root2 = push_box(&mut store, 1, 0, gs2, &[c_small]);
+    assert_eq!(root2, root);
+    store.finish_flatten();
+    store.compute_layout(root, Size::MAX_CONTENT, zero_measure);
+
+    let shrunk = store.detailed_grid_info(root).expect("pass 3 grid info");
+    assert_eq!(core::ptr::from_ref(shrunk), box_ptr);
+    assert_eq!(shrunk.columns.positions.as_ptr(), col_pos_ptr);
+    assert_eq!(shrunk.columns.collapsed_tracks.as_ptr(), col_col_ptr);
+    assert_eq!(shrunk.rows.positions.as_ptr(), row_pos_ptr);
+    assert_eq!(shrunk.rows.collapsed_tracks.as_ptr(), row_col_ptr);
+    assert_eq!(shrunk.items.as_ptr(), items_ptr);
+    assert_eq!(shrunk.columns.negative_implicit_tracks, 0);
+    assert_eq!(shrunk.columns.explicit_tracks, 2);
+    assert_eq!(shrunk.columns.positive_implicit_tracks, 0);
+    assert_eq!(shrunk.columns.positions, [Line { start: 0.0, end: 40.0 }, Line { start: 40.0, end: 100.0 }]);
+    assert!(shrunk.columns.collapsed_tracks.is_empty());
+    assert_eq!(shrunk.rows.negative_implicit_tracks, 0);
+    assert_eq!(shrunk.rows.explicit_tracks, 1);
+    assert_eq!(shrunk.rows.positive_implicit_tracks, 0);
+    assert_eq!(shrunk.rows.positions, [Line { start: 0.0, end: 30.0 }]);
+    assert!(shrunk.rows.collapsed_tracks.is_empty());
+    assert_eq!(shrunk.items, [DetailedGridItemsInfo { row_start: 1, row_end: 2, column_start: 1, column_end: 2 }]);
+
+    // Pass 4: an existing `DetailedLayoutInfo::None` slot is upgraded cleanly to `Grid`.
+    store.grid_infos.insert(root.0 as u64, DetailedLayoutInfo::None);
+    store.mark_all_dirty();
+    store.compute_layout(root, Size::MAX_CONTENT, zero_measure);
+    let upgraded = store.detailed_grid_info(root).expect("pass 4 grid info");
+    assert_eq!(upgraded.columns.explicit_tracks, 2);
+    assert_eq!(upgraded.items.len(), 1);
+}
