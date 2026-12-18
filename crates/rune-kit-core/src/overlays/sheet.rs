@@ -60,14 +60,12 @@ impl LiveSheet {
         self.offset.snap([0.0, 0.0]);
         self.scrim_opacity.snap(1.0);
     }
-    fn set_rest(&self, reduced: bool) {
-        if reduced {
-            self.snap_rest();
-        } else {
-            self.offset.set([0.0, 0.0]);
-            self.scrim_opacity.set(1.0);
-        }
+    fn set_rest_with_velocity(&self, reduced: bool, vy: f32) {
+        if reduced { self.snap_rest(); return; }
+        if vy.is_finite() && vy.abs() > 1e-2 { self.offset.set_with_velocity([0.0, 0.0], [0.0, vy]); } else { self.offset.set([0.0, 0.0]); }
+        self.scrim_opacity.set(1.0);
     }
+    fn set_rest(&self, reduced: bool) { self.set_rest_with_velocity(reduced, 0.0); }
 }
 
 #[derive(Default)]
@@ -393,7 +391,7 @@ impl<'a> Sheet<'a> {
                 }
                 Phase::Up => {
                     let (mut dismissed, mut detent_changed) = (false, None);
-                    {
+                    let release_vy = {
                         let Some(sheet) = lens(state.reborrow()) else { return };
                         for eff in sheet.step(SheetEvent::DragEnd { dy: d.dy, metrics, now }) {
                             match eff {
@@ -402,7 +400,8 @@ impl<'a> Sheet<'a> {
                                 SheetEffect::Snapped(_) | SheetEffect::Opened(_) => {}
                             }
                         }
-                    }
+                        sheet.last_release_velocity()
+                    };
                     slot.drag_active.set(false);
                     if dismissed {
                         slot.snap_rest();
@@ -412,7 +411,7 @@ impl<'a> Sheet<'a> {
                         tx.haptic(Haptic::Impact(ImpactStrength::Light));
                         if let Some(cb) = &on_detent { cb(state, det, tx); }
                     } else {
-                        slot.set_rest(reduced);
+                        slot.set_rest_with_velocity(reduced, release_vy);
                     }
                 }
             }
@@ -442,8 +441,9 @@ impl<'a> Sheet<'a> {
         let anim: Anim = if reduced { Anim::INSTANT } else { self.motion.unwrap_or(k.motion.disclosure).into() };
         let radius = k.radius.xl.max(MIN_SHEET_CORNER_RADIUS);
 
-        if !self.state.is_dragging() {
-            slot.drag_active.set(false);
+        if !self.state.is_dragging()
+            && (slot.drag_active.replace(false) || reduced || slot.offset.get() != [0.0, 0.0] || slot.scrim_opacity.get() != 1.0)
+        {
             slot.set_rest(reduced);
         }
 

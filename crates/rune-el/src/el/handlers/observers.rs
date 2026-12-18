@@ -360,7 +360,31 @@ impl El {
         rune_core::render_used::mark_layer_isolation();
         self.handlers.gestures.get_or_insert_default().gesture_arena =
             Some(Box::new(GestureArenaSpec {
-                setup: Rc::new(setup),
+                setup: Rc::new(move |arena, _, _| setup(arena)),
+                handler: handler.0,
+            }));
+        self
+    }
+
+    /// Like [`El::on_gesture_arena_handler`], invoking `setup` only when `allow(window_pos, touch)`
+    /// returns `true` for the initiating `Down` contact so ineligible recognizers never enter the
+    /// arena or trigger sole-survivor promotion via `ArenaDecision::Reject`.
+    #[doc(hidden)]
+    #[inline]
+    pub fn on_gesture_arena_handler_when(
+        mut self,
+        allow: impl Fn((f32, f32), bool) -> bool + 'static,
+        setup: impl Fn(&mut GestureArena) + 'static,
+        handler: GestureArenaHandler,
+    ) -> Self {
+        rune_core::render_used::mark_layer_isolation();
+        self.handlers.gestures.get_or_insert_default().gesture_arena =
+            Some(Box::new(GestureArenaSpec {
+                setup: Rc::new(move |arena, pos, touch| {
+                    if allow(pos, touch) {
+                        setup(arena);
+                    }
+                }),
                 handler: handler.0,
             }));
         self

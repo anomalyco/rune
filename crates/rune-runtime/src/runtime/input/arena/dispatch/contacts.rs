@@ -123,7 +123,7 @@ impl RuntimeCore {
         let mut participants = Vec::with_capacity(chain.len());
         for (i, path, spec) in chain {
             let start = arena.member_count() as u32;
-            (spec.setup)(&mut arena);
+            (spec.setup)(&mut arena, pos, touch);
             let end = arena.member_count() as u32;
             if end > start {
                 let local = self.to_local(i, pos.0, pos.1);

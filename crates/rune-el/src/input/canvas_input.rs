@@ -425,7 +425,7 @@ pub type MagnifyFn = Rc<dyn Fn(crate::states::States<'_>, MagnifyEvent, &mut Tx)
 pub type SmartMagnifyFn = Rc<dyn Fn(crate::states::States<'_>, f32, f32, &mut Tx) -> bool>;
 #[doc(hidden)] pub type ButtonFn = Rc<dyn Fn(crate::states::States<'_>, PointerButton, &mut Tx) -> bool>;
 pub type TouchFn = Rc<dyn Fn(crate::states::States<'_>, TouchEvent, &mut Tx) -> bool>;
-#[doc(hidden)] pub type GestureArenaSetupFn = Rc<dyn Fn(&mut crate::GestureArena)>;
+#[doc(hidden)] pub type GestureArenaSetupFn = Rc<dyn Fn(&mut crate::GestureArena, (f32, f32), bool)>;
 pub type GestureArenaFn = Rc<dyn Fn(crate::states::States<'_>, crate::ArenaOutput, &mut Tx)>;
 
 /// Opt-in [`crate::GestureArena`] recognizer setup and output callback attached via
@@ -474,7 +474,7 @@ impl El {
     fn canvas_input(&mut self) -> &mut CanvasInput { rune_core::render_used::mark_layer_isolation(); self.handlers.gestures.get_or_insert_with(Default::default) }
 
     fn set_gesture_arena(mut self, setup: impl Fn(&mut crate::GestureArena) + 'static, handler: GestureArenaFn) -> Self {
-        self.canvas_input().gesture_arena = Some(Box::new(GestureArenaSpec { setup: Rc::new(setup), handler }));
+        self.canvas_input().gesture_arena = Some(Box::new(GestureArenaSpec { setup: Rc::new(move |arena, _, _| setup(arena)), handler }));
         self
     }
 
