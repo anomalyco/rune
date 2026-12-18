@@ -537,6 +537,8 @@ impl Backing {
     #[doc(hidden)] pub vsync: bool,
     /// `OverlaySpec::present_mode`, read when the surface is made.
     #[doc(hidden)] pub present_mode: Option<rune_gpu::PresentMode>,
+    /// `OverlaySpec::retain_large_damage`, read when the surface is made.
+    #[doc(hidden)] pub retain_large_damage: bool,
     /// `OverlaySpec::keyboard_dispatch`.
     #[doc(hidden)] pub keyboard_dispatch: crate::KeyboardDispatch,
     /// `OverlaySpec::pointer_dispatch`.

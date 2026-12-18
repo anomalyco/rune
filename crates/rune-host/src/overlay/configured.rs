@@ -34,7 +34,7 @@ impl<T: 'static> OverlaySpec<T> {
             setup: None, runtime: crate::app::RuntimeConfig::default(), font_smoothing: None, wheel_glide: None,
             wheel_curve: None, wheel_line: None, trackpad_momentum: None, in_window_popup_menus: None, macos_level: None,
             macos_color_space: crate::MacColorSpace::Srgb, window_backdrop: crate::WindowBackdrop::None,
-            frame_latency: None, wide_color: false, wide_color_blend: crate::WideColorBlend::Linear, wide_color_depth: crate::WideColorDepth::Float16, vsync: true, present_mode: None,
+            frame_latency: None, wide_color: false, wide_color_blend: crate::WideColorBlend::Linear, wide_color_depth: crate::WideColorDepth::Float16, vsync: true, present_mode: None, retain_large_damage: false,
             keyboard_dispatch: crate::KeyboardDispatch::Batched, pointer_dispatch: crate::PointerDispatch::Batched,
             on_materials: None, animate_reveal: false, suspend_during_file_dialog: false, release_after: None, rest_after: crate::window::rest::REST_AFTER,
             renderer: crate::RendererKind::Gpu, pointer_edge: PointerEdgePolicy::default(), sizing: crate::ContentSizing::Fixed, min_size: None, max_size: None,
@@ -703,6 +703,13 @@ impl<T: 'static> OverlaySpec<T> {
             mode,
             rune_gpu::PresentMode::AutoNoVsync | rune_gpu::PresentMode::Immediate
         );
+        self
+    }
+
+    /// Opts this overlay into retaining partial-damage backing above Apple Silicon's `8 MiB` cap
+    /// (default `false`), like [`App::retain_large_damage`](crate::App::retain_large_damage).
+    pub fn retain_large_damage(mut self, enabled: bool) -> Self {
+        self.retain_large_damage = enabled;
         self
     }
 }

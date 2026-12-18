@@ -143,6 +143,7 @@ impl OverlayCore {
             wide_color_depth: crate::WideColorDepth::Float16,
             vsync: true,
             present_mode: None,
+            retain_large_damage: false,
             keyboard_dispatch: crate::KeyboardDispatch::Batched,
             pointer_dispatch: crate::PointerDispatch::Batched,
             frame_hold: Default::default(),

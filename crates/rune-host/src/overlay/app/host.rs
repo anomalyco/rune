@@ -188,6 +188,7 @@ impl Drop for OverlayHost {
         wide_color_depth,
         vsync,
         present_mode,
+        retain_large_damage,
         keyboard_dispatch,
         pointer_dispatch,
         on_materials,
@@ -281,6 +282,7 @@ impl Drop for OverlayHost {
     rt.core_mut().set_wide_color_depth(wide_color_depth);
     core.vsync = vsync;
     core.present_mode = present_mode;
+    core.retain_large_damage = retain_large_damage;
     core.keyboard_dispatch = keyboard_dispatch;
     core.pointer_dispatch = pointer_dispatch;
     core.on_materials = on_materials;

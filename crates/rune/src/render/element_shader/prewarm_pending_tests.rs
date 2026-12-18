@@ -470,6 +470,7 @@ fn gpu_build_renderer_and_overlay_prewarm_shaders_warm_shared_cache_for_first_fr
         wide_color_depth: crate::WideColorDepth::Float16,
         vsync: true,
         present_mode: None,
+        retain_large_damage: false,
         frame_latency: 2,
         prewarm_effects: crate::PrewarmEffects::NONE,
         prewarm_shaders: &specs,

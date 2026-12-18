@@ -421,6 +421,13 @@ impl RetainedDamagePolicy {
             Self::Standard
         }
     }
+    pub const fn with_large_damage_opt_in(self, opt_in: bool) -> Self {
+        if opt_in && matches!(self, Self::AppleTbdr) {
+            Self::Standard
+        } else {
+            self
+        }
+    }
     pub fn exceeds_cap_for(self, _: (u32, u32), _: TextureFormat) -> bool {
         false
     }
