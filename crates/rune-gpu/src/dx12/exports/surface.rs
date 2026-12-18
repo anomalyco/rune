@@ -51,7 +51,7 @@ impl Queue {
     }
 
     pub fn write_buffer(&self, buffer: &Buffer, offset: BufferAddress, data: &[u8]) {
-        let Some(raw) = &buffer.raw else { return };
+        let Some(raw) = buffer.raw_dx12() else { return };
         if let Err(err) = self.0.write_buffer(raw, offset, data) {
             self.report_error("Queue::write_buffer", &err);
         }
@@ -78,7 +78,7 @@ impl Queue {
         layout: TexelCopyBufferLayout,
         size: Extent3d,
     ) {
-        let Some(tex) = &texture.texture.raw else { return };
+        let Some(tex) = texture.texture.raw_dx12() else { return };
         if let Err(err) = self.0.write_texture_aspect(
             tex, texture.mip_level, texture.origin, texture.aspect, data, layout, size,
         ) {
@@ -303,8 +303,8 @@ impl<'window> Surface<'window> {
             Ok(st) => {
                 let tex = Texture::valid(
                     st.texture.clone(),
-                    Arc::clone(&device.error_hub),
-                    Arc::clone(&device.counters),
+                    &device.error_hub,
+                    &device.counters,
                     false,
                 );
                 CurrentSurfaceTexture::Success(SurfaceTexture {

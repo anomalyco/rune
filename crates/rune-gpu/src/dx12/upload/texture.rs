@@ -17,10 +17,12 @@ use crate::dx12::command::{
     infer_view_dimension, lazy_init_plane_count, srv_plane_slice,
 };
 use crate::dx12::descriptor_heap::{CpuHandle, DescriptorHeaps, SamplerDescKey};
+use crate::dx12::device::{Dx12Counters, Dx12Live};
 use crate::dx12::{
     Dx12Error, borrow_interface_temporarily, map_texture_format, map_texture_format_typeless,
     set_debug_name,
 };
+use crate::error_hub::ErrorHub;
 use crate::lazy_init::LazyInit;
 use crate::types;
 
@@ -53,7 +55,10 @@ pub struct Dx12TextureInner {
     pub(crate) copy_subrects: Mutex<Vec<[u32; 4]>>,
     pub(crate) device: ID3D12Device,
     pub(crate) heaps: Arc<DescriptorHeaps>,
+    pub(crate) hub: OnceLock<Arc<ErrorHub>>,
+    pub(crate) counters: OnceLock<Arc<Dx12Counters>>,
     _placed: Option<PlacedAllocation>,
+    _live: Option<Dx12Live>,
 }
 
 /// Concrete zero-vtable DX12 GPU texture with per-subresource state tracking.
@@ -209,7 +214,10 @@ impl Dx12Texture {
                 copy_subrects: Mutex::new(Vec::new()),
                 device: device.clone(),
                 heaps: Arc::clone(heaps),
+                hub: OnceLock::new(),
+                counters: OnceLock::new(),
                 _placed: placed,
+                _live: None,
             }),
         })
     }
@@ -257,7 +265,10 @@ impl Dx12Texture {
                 copy_subrects: Mutex::new(Vec::new()),
                 device,
                 heaps,
+                hub: OnceLock::new(),
+                counters: OnceLock::new(),
                 _placed: None,
+                _live: None,
             }),
         }
     }
@@ -283,6 +294,27 @@ impl Dx12Texture {
     }
 
     pub fn destroy(&self) {}
+
+    pub(crate) fn attach_export(
+        &mut self,
+        hub: &Arc<ErrorHub>,
+        counters: &Arc<Dx12Counters>,
+        track_live: bool,
+    ) {
+        if track_live {
+            let inner =
+                Arc::get_mut(&mut self.inner).expect("newly created Dx12Texture is uniquely owned");
+            inner.hub = OnceLock::from(Arc::clone(hub));
+            inner.counters = OnceLock::from(Arc::clone(counters));
+            inner._live = Some(Dx12Live::new(&counters.textures));
+        } else {
+            // Swapchain backbuffers stay shared with `Dx12Surface` (`strong_count >= 2`) and remain
+            // bound to one device (switching devices allocates fresh buffers), so populate
+            // `hub`/`counters` once and skip cloning on later acquires.
+            self.inner.hub.get_or_init(|| Arc::clone(hub));
+            self.inner.counters.get_or_init(|| Arc::clone(counters));
+        }
+    }
 
     #[inline]
     pub(crate) fn identity(&self) -> usize {
@@ -373,7 +405,10 @@ impl Dx12Texture {
         )?;
         let is_depth = format.has_depth_aspect() || format.has_stencil_aspect();
         let mut inner = Dx12TextureViewInner {
-            rtv: None, dsv: None, ro_dsvs: Default::default(), srv: None, uav: None, heaps: Arc::clone(&self.heaps),
+            texture: self.clone(), format, dimension: view_dim,
+            base_mip, mip_count, base_layer, layer_count, aspect: desc.aspect,
+            rtv: None, dsv: None, ro_dsvs: Default::default(), srv: None, uav: None,
+            heaps: Arc::clone(&self.heaps), _live: None,
         };
         if !is_depth && self.usage.contains(types::TextureUsages::RENDER_ATTACHMENT) {
             let h = self.heaps.rtv.alloc(&self.device)?;
@@ -413,11 +448,7 @@ impl Dx12Texture {
             // SAFETY: `self.resource` and `h.raw` are valid for creating a UAV.
             unsafe { self.device.CreateUnorderedAccessView(&self.resource, None, Some(&uav_desc), h.raw) };
         }
-        Ok(Dx12TextureView {
-            texture: self.clone(), format, dimension: view_dim,
-            base_mip, mip_count, base_layer, layer_count, aspect: desc.aspect,
-            inner: Arc::new(inner),
-        })
+        Ok(Dx12TextureView { inner: Arc::new(inner) })
     }
 
     /// Allocates a single RTV- or DSV-only view for clearing `(mip, layer)` without consuming SRV/UAV slots.
@@ -450,22 +481,32 @@ impl Dx12Texture {
             (Some(h), None)
         };
         Ok(Some(Dx12TextureView {
-            texture: self.clone(),
-            format: self.format,
-            dimension: view_dim,
-            base_mip: mip,
-            mip_count: 1,
-            base_layer: layer,
-            layer_count: 1,
-            aspect: types::TextureAspect::All,
             inner: Arc::new(Dx12TextureViewInner {
-                rtv, dsv, ro_dsvs: Default::default(), srv: None, uav: None, heaps: Arc::clone(&self.heaps),
+                texture: self.clone(),
+                format: self.format,
+                dimension: view_dim,
+                base_mip: mip,
+                mip_count: 1,
+                base_layer: layer,
+                layer_count: 1,
+                aspect: types::TextureAspect::All,
+                rtv, dsv, ro_dsvs: Default::default(), srv: None, uav: None,
+                heaps: Arc::clone(&self.heaps), _live: None,
             }),
         }))
     }
 }
 
-struct Dx12TextureViewInner {
+#[doc(hidden)]
+pub struct Dx12TextureViewInner {
+    pub texture: Dx12Texture,
+    pub format: types::TextureFormat,
+    pub dimension: types::TextureViewDimension,
+    pub base_mip: u32,
+    pub mip_count: u32,
+    pub base_layer: u32,
+    pub layer_count: u32,
+    pub aspect: types::TextureAspect,
     rtv: Option<CpuHandle>,
     dsv: Option<CpuHandle>,
     /// Lazily created read-only DSV variants indexed by `(flags.0 - 1) as usize` (`1..=3`).
@@ -473,6 +514,7 @@ struct Dx12TextureViewInner {
     srv: Option<CpuHandle>,
     uav: Option<CpuHandle>,
     heaps: Arc<DescriptorHeaps>,
+    _live: Option<Dx12Live>,
 }
 
 impl Drop for Dx12TextureViewInner {
@@ -494,18 +536,29 @@ impl Drop for Dx12TextureViewInner {
 /// Concrete zero-vtable DX12 texture view.
 #[derive(Clone)]
 pub struct Dx12TextureView {
-    pub texture: Dx12Texture,
-    pub format: types::TextureFormat,
-    pub dimension: types::TextureViewDimension,
-    pub base_mip: u32,
-    pub mip_count: u32,
-    pub base_layer: u32,
-    pub layer_count: u32,
-    pub aspect: types::TextureAspect,
-    inner: Arc<Dx12TextureViewInner>,
+    pub(crate) inner: Arc<Dx12TextureViewInner>,
+}
+
+impl Deref for Dx12TextureView {
+    type Target = Dx12TextureViewInner;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
 }
 
 impl Dx12TextureView {
+    pub(crate) fn attach_live(&mut self, live: Dx12Live) {
+        Arc::get_mut(&mut self.inner)
+            .expect("newly created Dx12TextureView is uniquely owned")
+            ._live = Some(live);
+    }
+
+    #[inline]
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
     #[inline]
     pub(crate) fn rtv(&self) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
         self.inner.rtv.map(|h| h.raw)
