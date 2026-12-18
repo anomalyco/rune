@@ -120,6 +120,7 @@ impl DndState {
         for effect in effects {
             self.apply_source_effect(effect);
         }
+        self.sync_muted();
     }
 }
 
@@ -160,7 +161,7 @@ impl LayerSurface {
             report_done(done, DragOutcome::Cancelled);
             return;
         };
-        let Some(device) = self.state.dnd.device.clone() else {
+        let Some(device) = self.state.dnd.device() else {
             report_done(done, DragOutcome::Cancelled);
             return;
         };
@@ -188,6 +189,7 @@ impl LayerSurface {
             actions_mask,
             with_icon,
         });
+        self.state.dnd.sync_muted();
         let qh = self.queue.handle();
         for effect in effects {
             match effect {

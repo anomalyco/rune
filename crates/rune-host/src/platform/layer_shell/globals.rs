@@ -77,6 +77,7 @@ fn mark_display_dead_pool(display: usize) {
     #[doc(hidden)] pub fatal: AtomicBool,
     #[doc(hidden)] pub released_outputs: Arc<ReleasedOutputs>,
     #[doc(hidden)] pub session_lock: Arc<crate::platform::session_lock::SharedSessionLock>,
+    #[doc(hidden)] pub dnd: super::dnd::SharedDnd,
     #[doc(hidden)] pub inner: Mutex<GlobalsInner>,
 }
 
@@ -189,6 +190,7 @@ impl SharedGlobals {
             fatal: AtomicBool::new(false),
             released_outputs,
             session_lock,
+            dnd: super::dnd::SharedDnd::default(),
             inner: Mutex::new(GlobalsInner {
                 globals: Some(globals),
                 queue,
@@ -553,6 +555,9 @@ impl Drop for SharedGlobals {
     fn drop(&mut self) {
         pool().release(self.display, self);
         let dead = self.is_dead();
+        if dead {
+            self.dnd.abandon_dead_display();
+        }
         let inner = self.inner.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
         if dead {
             forget_dead_proxies(&self.conn, inner);
@@ -563,9 +568,11 @@ impl Drop for SharedGlobals {
             || is_connection_dead(&self.fatal, &self.conn)
         {
             self.fatal.store(true, Ordering::Release);
+            self.dnd.abandon_dead_display();
             forget_dead_proxies(&self.conn, inner);
             return;
         }
+        self.dnd.teardown();
         let backend = self.conn.backend();
         if let Some((_, ext)) = inner.state.ext_blur.take() {
             ext.destroy();

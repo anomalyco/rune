@@ -151,7 +151,7 @@ impl LayerSurface {
     /// stall watchdog (`layer_shell_machine::key_watchdog`). Pass the same `hold_keys` given to
     /// [`LayerSurface::new`]: a recreated surface already holding exclusive keys is armed at once.
     #[doc(hidden)] pub fn watch_exclusive_keys(&mut self, wake: Waker, hold_keys: bool) {
-        self.state.dnd.set_wake(wake.clone());
+        self.set_dnd_wake(wake.clone());
         self.wake = Some(wake);
         if !self.options.release_keys_on_stall { return; }
         let Some(layer) = self.role.layer() else { return };
@@ -673,6 +673,7 @@ impl Drop for LayerSurface {
         self.state.reset_text_input_gone();
         if self.globals.is_dead() {
             self.state.dnd.abandon_dead_display();
+            self.globals.dnd.abandon_dead_display();
             std::mem::forget(self.state.frame_callback.take());
             std::mem::forget(std::mem::take(&mut self.state.close_sync));
             return;
