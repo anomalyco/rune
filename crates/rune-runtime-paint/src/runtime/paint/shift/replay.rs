@@ -119,7 +119,7 @@ fn remap_kept_inh_cold_with_parent(
     *glyph_count += r.glyphs(&k.prev_rec_extras) as usize;
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[allow(clippy::too_many_arguments)]
 fn shifted_child_inh_keys(
     nodes: &[Node],
@@ -556,7 +556,7 @@ fn shifted_child_inh_keys(
 
 /// Advances a descendant's inherited vertical `(dy, scroll_dy_err)` and
 /// `(rigid[1], scroll_rigid_err)` across a scroll shift, matching `build()` bit-for-bit.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[doc(hidden)] pub fn shift_scroll_y(
     h: &mut Inh,
     scroll_dy_err: &mut f64,
@@ -599,7 +599,7 @@ fn presented_y_edges(scene: &rune_motion::Scene, n: &Node, dy: f32, row_h: f32, 
     Some([raw_edges[1], raw_edges[3]])
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[doc(hidden)] pub fn shift_drawn(
     old: [f32; 4],
     h: &Inh,

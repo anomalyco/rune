@@ -69,7 +69,7 @@ use super::*;
 /// Screen-space edges of a lifted matched flight, blending straight from its take-off rect at
 /// `travel = 0` to its resting rect under `dest` at `travel = 1`. When `rests` is `Some`,
 /// records the flight's resting landing edges in screen points.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[doc(hidden)] pub fn flight_frame(
     scene: &Scene,
     n: &Node,

@@ -13,7 +13,7 @@ impl timer_wake::FrameState {
 
     /// After a frame built its instances.
     #[cfg(debug_assertions)]
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)] pub fn idle_frame_ends(
         &mut self,

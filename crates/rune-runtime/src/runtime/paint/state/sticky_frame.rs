@@ -305,7 +305,7 @@ impl StickyFrameTable {
     /// Replays a scroll-shifted sticky frame for node `dst` from `prev[src]` using a local
     /// `(last_old_id, last_new_id)` cache, fast-pathing `UNBOUNDED` (`0`) and pure-viewport
     /// bands (`±INFINITY` content bounds) so shifted subtrees avoid redundant `intern_frame` scans.
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     #[doc(hidden)] pub fn copy_shifted_one(
         &mut self,
         dst: usize,
@@ -390,7 +390,7 @@ impl StickyFrameTable {
 
     /// Fast path for non-scroll, non-sticky-ancestor nodes: inherits only the enclosing viewport
     /// band `[up[0], up[1], -inf, +inf, up[4], up[5], -inf, +inf]` in O(1).
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     #[doc(hidden)] pub fn set_from_parent_band(&mut self, i: usize, parent: Option<usize>) {
         let Some(pr) = parent else {
             self.idx[i] = 0;

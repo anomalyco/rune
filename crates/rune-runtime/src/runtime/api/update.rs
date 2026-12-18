@@ -96,7 +96,7 @@ impl<S: 'static> Runtime<S> {
     /// [`Tx::invalidate_region`](crate::Tx::invalidate_region) inside `f` so the next frame
     /// splices only the targeted retained region(s) (or automatically falls back to a full rebuild
     /// if bounds, focus/IME, or environment changed). Returns whether the window became stale.
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     pub fn update_retained(&mut self, f: impl FnOnce(&mut S, &mut Tx)) -> bool {
         let mut ran_ok = false;
         let mut local_only = false;
@@ -140,7 +140,7 @@ impl<S: 'static> Runtime<S> {
         self.update_inner(f, true)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn update_inner(&mut self, f: impl FnOnce(&mut S, &mut Tx) -> bool, ordered: bool) -> (bool, Option<std::num::NonZeroU64>) {
         let out = self.with_scoped_driver(|core, app| {
             let (mut one, stall) = core.begin_update(app);

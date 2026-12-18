@@ -76,7 +76,7 @@ use crate::runtime::rect::intersect;
 /// `origin[e]`, so an orthogonal fade stays reusable, and a moving faded edge stays bit-exact when
 /// the subtree has no inner clip or layer and `clip[e] == origin[e]` on both frames (`distance == 0`)
 /// while `shift::plan` keeps `sr.bounds` strictly clear of both old and new fade bands.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[doc(hidden)] pub fn blocked_by_mask_or_fade(
     pcold: &InhCold,
     (old_c, new_c): ([f32; 4], [f32; 4]),
@@ -148,7 +148,7 @@ use crate::runtime::rect::intersect;
 
 /// Updates a visible descendant's stored `clip` / `paint_clip` edges when the outer clip changed.
 #[allow(clippy::too_many_arguments)]
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[doc(hidden)] pub fn patch_inh_clips(
     clip: &mut [f32; 4],
     paint_clip: &mut [f32; 4],
@@ -511,7 +511,7 @@ impl super::PaintRec {
 
     /// Rebases this record using precomputed subtree [`RebaseDeltas`], preserving `RANGE_GLYPHS`
     /// glyph counts verbatim and rebasing spilled `inst_end` when `inst_len == INST_LEN_OVERFLOW`.
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     #[doc(hidden)] pub fn rebase_with_deltas(
         self,
         deltas: &RebaseDeltas,

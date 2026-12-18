@@ -1,0 +1,516 @@
+//! Element-source-independent entry prefix and node-push suffix for [`super::enter_node`].
+//!
+//! Outlined out of generic `enter_node<E: FlattenEl>` so both `El` and `&El` monomorphizations
+//! share one compiled copy of memo and virtual-list reuse, portal path resolution, inherited flag
+//! resolution, `NodeFlags` packing, and `Node` / `NodeExit` construction.
+
+#![forbid(unsafe_code)]
+
+use crate::el::ElFlags;
+
+use super::node_prep::{inherit_lang, resolve_path_and_id};
+use super::*;
+
+/// Inherited and path-resolution state computed before touching `FlattenEl` scratch storage and
+/// forwarded unchanged into [`push_flattened_node`].
+pub(super) struct NodeHeader {
+    pub(super) prev_len: usize,
+    pub(super) saved_path: Option<String>,
+    pub(super) me: usize,
+    pub(super) path: types::NodePath,
+    pub(super) id: NodeId,
+    pub(super) old_taffy: Option<SlotId>,
+    pub(super) motion: Spring,
+    pub(super) parent_is_stack: bool,
+    pub(super) flags: ElFlags,
+    pub(super) animate_layout: bool,
+    pub(super) in_row: RowLayout,
+    pub(super) animated_changes: bool,
+    pub(super) width_leads: bool,
+    pub(super) instant_changes: bool,
+    pub(super) instant_entrances: bool,
+    pub(super) flow: crate::el::Flow,
+    pub(super) directed: bool,
+    pub(super) hidden: bool,
+    pub(super) inert: bool,
+    pub(super) selection_off: bool,
+    pub(super) in_secure: bool,
+    pub(super) lang_idx: u8,
+    pub(super) freeze_while_selected: bool,
+    pub(super) inherited_whole_rows: bool,
+    pub(super) pin: crate::el::Pin,
+    pub(super) frozen_before: usize,
+}
+
+/// Output of [`enter_node_prefix`] when the node did not hit memo or virtual-list reuse.
+pub(super) struct PrefixState {
+    pub(super) memo_record: Option<MemoRecord>,
+    pub(super) old_idx: Option<usize>,
+    pub(super) trace_namespace: Option<(&'static str, &'static str)>,
+    pub(super) memo: Option<(Rc<str>, u64)>,
+    pub(super) lang_overflow: Option<crate::text::Language>,
+    pub(super) lang: Option<crate::text::Language>,
+    pub(super) mirror: bool,
+    pub(super) mirror_shadows: bool,
+    pub(super) header: NodeHeader,
+}
+
+/// Finished, source-independent node payload consumed by [`push_flattened_node`].
+pub(super) struct PushNode {
+    pub(super) header: NodeHeader,
+    pub(super) parent: Option<usize>,
+    pub(super) key: types::NodeKey,
+    pub(super) handlers: crate::cold::Cold<crate::el::Handlers>,
+    pub(super) text: Option<crate::cold::SharedBox<TextSpec>>,
+    pub(super) vis: Visual,
+    pub(super) cold: crate::cold::Cold<NodeCold>,
+    pub(super) style: CompactStyle,
+    pub(super) role_tag: crate::el::RoleTag,
+    pub(super) vis_flags: crate::el::VisualFlags,
+    pub(super) option_as_alt: crate::el::OptionAsAlt,
+    pub(super) virtual_list: bool,
+    pub(super) virtual_items: bool,
+    pub(super) hover_within_idx: u8,
+    pub(super) motion_idx: u8,
+    pub(super) measure: Option<u64>,
+    pub(super) secure_measure: bool,
+    pub(super) frozen_live_state: Option<(Option<Box<types::LivePlaceholder>>, Option<u128>)>,
+    pub(super) child_sx: Option<ScrollXChild>,
+    pub(super) child_count: usize,
+    pub(super) extra_children: Vec<El>,
+}
+
+/// Runs memo/virtual-list reuse, portal/path resolution, and inherited-flag derivation for
+/// [`super::enter_node`]. Returns `Err((slot, dirty))` when an existing span was reused.
+#[inline(never)]
+pub(super) fn enter_node_prefix(
+    el_ref: &El,
+    at: Place,
+    t: &mut FlattenTarget<'_, '_>,
+) -> Result<PrefixState, (SlotId, bool)> {
+    let Place {
+        parent,
+        index,
+        motion,
+        in_row,
+        parent_row: _,
+        parent_sx,
+    } = at;
+    let scale = t.scale;
+    let sx_eligible = el_ref.cold.list_disc.is_none()
+        && el_ref.vis.pixels.is_none()
+        && el_ref.cold.live.is_empty();
+    let can_memo_sx = parent_sx.is_none() || sx_eligible;
+    let sx_expect = sx_eligible.then(|| match parent_sx {
+        None => memo_reuse::ScrollXRootExpect::from_style(&el_ref.style),
+        Some(sx) => {
+            let mut st = el_ref.style.clone();
+            apply_scroll_x_child(&mut st, sx);
+            memo_reuse::ScrollXRootExpect::from_style(&st)
+        }
+    });
+    if can_memo_sx
+        && let Some((slot, dirty)) = memo_reuse::try_reuse_memo(
+            el_ref,
+            parent,
+            t.path_buf,
+            index,
+            motion,
+            in_row,
+            scale,
+            sx_expect,
+            t.taffy,
+            t.nodes,
+            t.memo_ctx,
+        )
+    {
+        return Err((slot, dirty));
+    }
+    if let crate::el::VirtualFlat::Reuse(list_id) = el_ref.cold.virtual_flat {
+        if can_memo_sx
+            && let Some((slot, dirty)) = memo_reuse::try_reuse_virtual_list(
+                el_ref,
+                list_id.get(),
+                parent,
+                t.path_buf,
+                index,
+                motion,
+                in_row,
+                scale,
+                sx_expect,
+                t.taffy,
+                t.nodes,
+                t.memo_ctx,
+            )
+        {
+            return Err((slot, dirty));
+        }
+        t.memo_ctx.missed_virtual_memo = true;
+    }
+    if el_ref.flags.has(ElFlags::HAS_VIRTUAL) && el_ref.cold.has_memo() {
+        t.memo_ctx.missed_virtual_memo = true;
+    }
+    let memo_record = if can_memo_sx {
+        let built_pair = el_ref
+            .memo_built()
+            .filter(|b| b.reusable && memo_reuse::same_root_el(el_ref, b, false))
+            .map(|b| (b.id, false))
+            .or_else(|| {
+                el_ref
+                    .cold
+                    .expanded_memo
+                    .as_ref()
+                    .filter(|b| b.reusable && memo_reuse::same_root_el(el_ref, b, true))
+                    .map(|b| (b.id, true))
+            });
+        let list_id = match el_ref.cold.virtual_flat {
+            crate::el::VirtualFlat::Record(id) => Some(id.get()),
+            _ => None,
+        };
+        (built_pair.is_some() || list_id.is_some()).then(|| {
+            let (inherited, hover_within) = memo_reuse::inherited_for(
+                parent,
+                t.nodes,
+                t.memo_ctx.tables,
+                motion,
+                in_row,
+                scale,
+                t.memo_ctx.foreground,
+            );
+            MemoRecord { built: built_pair, list: list_id, inherited, hover_within }
+        })
+    } else {
+        None
+    };
+    let portal_meta = el_ref
+        .cold
+        .get()
+        .and_then(|c| c.portal.as_deref())
+        .and_then(|p| p.meta.as_ref());
+    let prev_len = t.path_buf.len();
+    let saved_path = if let Some(meta) = portal_meta {
+        let saved = std::mem::take(t.path_buf);
+        super::super::path::push_portal_root(
+            t.path_buf,
+            &meta.owner_path,
+            meta.slot,
+            el_ref.key.as_deref(),
+        );
+        Some(saved)
+    } else {
+        push_segment(t.path_buf, el_ref.key.as_deref(), index);
+        None
+    };
+    let me = t.nodes.len();
+    let (path, id, old_idx) = resolve_path_and_id(t.path_buf, t.memo_ctx);
+    let old_taffy = old_idx.map(|oi| t.memo_ctx.old_nodes[oi].taffy);
+    let motion = el_ref
+        .cold
+        .motion
+        .or_else(|| portal_meta.and_then(|m| m.owner_motion))
+        .unwrap_or(motion);
+    let parent_is_stack = parent.is_some_and(|p| t.nodes[p].growth.is_some());
+    let flags = el_ref.flags;
+    let animate_layout = flags.has(ElFlags::ANIMATE_LAYOUT);
+    let in_row = if (el_ref.cold.above.is_some() || portal_meta.is_some())
+        && (animate_layout || in_row == RowLayout::Horizontal)
+    {
+        RowLayout::Free
+    } else if animate_layout && in_row == RowLayout::Snaps {
+        RowLayout::Horizontal
+    } else {
+        in_row
+    };
+    let animated_changes = el_ref.cold.animated_changes;
+    let width_leads = el_ref.cold.width_leads;
+    let instant_changes = flags.has(ElFlags::INSTANT_CHANGES)
+        || ((portal_meta.is_some_and(crate::el::PortalMeta::owner_instant_changes)
+            || parent.is_some_and(|p| t.nodes[p].instant_changes()))
+            && !animated_changes);
+    let instant_entrances = el_ref.cold.instant_entrances
+        || portal_meta.is_some_and(crate::el::PortalMeta::owner_instant_entrances)
+        || parent.is_some_and(|p| t.nodes[p].instant_entrances());
+    let trace_namespace = el_ref
+        .cold
+        .trace_namespace
+        .or_else(|| portal_meta.and_then(|m| m.owner_trace_namespace.as_deref().copied()))
+        .or_else(|| parent.and_then(|p| t.nodes[p].trace_namespace));
+    let memo = el_ref
+        .cold
+        .memo_ref()
+        .and_then(|b| b.identity.clone())
+        .or_else(|| {
+            el_ref.cold.get().and_then(|c| {
+                c.expanded_memo
+                    .as_ref()
+                    .and_then(|b| b.identity.clone())
+                    .or_else(|| c.memo_identity.clone())
+            })
+        });
+    let parent_flow = match portal_meta {
+        Some(m) if m.owner_directed() => m.owner_flow,
+        _ => parent.map_or(crate::el::Flow::Ltr, |p| t.nodes[p].flow()),
+    };
+    let (flow, dir_effect) =
+        crate::el::step_direction(parent_flow, crate::el::DirEvent::of(el_ref));
+    let directed = flags.dir().is_some()
+        || portal_meta.is_some_and(crate::el::PortalMeta::owner_directed)
+        || parent.is_some_and(|p| t.nodes[p].directed());
+    let hidden = el_ref.style.is_hidden()
+        || portal_meta.is_some_and(crate::el::PortalMeta::owner_hidden)
+        || parent.is_some_and(|p| t.nodes[p].hidden());
+    let inert = hidden
+        || flags.has(ElFlags::INERT)
+        || portal_meta.is_some_and(crate::el::PortalMeta::owner_inert)
+        || parent.is_some_and(|p| t.nodes[p].inert());
+    let selection_off = crate::el::selection_off(
+        el_ref.cold.selection_enabled,
+        portal_meta.is_some_and(crate::el::PortalMeta::owner_selection_off)
+            || parent.is_some_and(|p| t.nodes[p].selection_off()),
+    );
+    let el_is_secure =
+        el_ref.cold.get().is_some_and(|c| {
+            c.a11y.secure || c.input.as_deref().is_some_and(|i| i.edit.is_secure())
+        }) || el_ref.text.as_deref().is_some_and(|t| t.redacted);
+    let in_secure = el_is_secure
+        || portal_meta.is_some_and(crate::el::PortalMeta::owner_in_secure)
+        || parent.is_some_and(|p| t.nodes[p].in_secure() || t.nodes[p].is_secure());
+    let (lang_idx, lang_overflow, lang) = if in_secure {
+        (types::NodeTables::NO_LANG, None, None)
+    } else {
+        inherit_lang(el_ref, portal_meta, parent, t.nodes, t.memo_ctx.tables)
+    };
+    let freeze_while_selected = !in_secure
+        && crate::el::freeze_selected(
+            el_ref.cold.freeze_while_selected,
+            portal_meta.is_some_and(crate::el::PortalMeta::owner_freeze_while_selected)
+                || parent.is_some_and(|p| t.nodes[p].freeze_while_selected()),
+        );
+    let inherited_whole_rows = el_ref.cold.above.is_none()
+        && portal_meta.is_none()
+        && el_ref.cold.scroll.is_none()
+        && parent.is_some_and(|p| t.nodes[p].in_whole_rows());
+    let mirror = dir_effect == crate::el::DirEffect::Mirror;
+    let pin = crate::el::Pin::of(el_ref);
+    let mirror_shadows = mirror && pin == crate::el::Pin::Flowing;
+    let frozen_before = t.memo_ctx.frozen_applied;
+    Ok(PrefixState {
+        memo_record,
+        old_idx,
+        trace_namespace,
+        memo,
+        lang_overflow,
+        lang,
+        mirror,
+        mirror_shadows,
+        header: NodeHeader {
+            prev_len,
+            saved_path,
+            me,
+            path,
+            id,
+            old_taffy,
+            motion,
+            parent_is_stack,
+            flags,
+            animate_layout,
+            in_row,
+            animated_changes,
+            width_leads,
+            instant_changes,
+            instant_entrances,
+            flow,
+            directed,
+            hidden,
+            inert,
+            selection_off,
+            in_secure,
+            lang_idx,
+            freeze_while_selected,
+            inherited_whole_rows,
+            pin,
+            frozen_before,
+        },
+    })
+}
+
+/// Packs `NodeFlags`, appends the flattened [`Node`], applies frozen live-text state and caret
+/// browsing focus activation, opens its Taffy child span, and returns its [`NodeExit`].
+#[inline(never)]
+pub(super) fn push_flattened_node(push: PushNode, t: &mut FlattenTarget<'_, '_>) -> NodeExit {
+    let PushNode {
+        header,
+        parent,
+        key,
+        handlers,
+        text,
+        vis,
+        cold,
+        style,
+        role_tag,
+        vis_flags,
+        option_as_alt,
+        virtual_list,
+        virtual_items,
+        hover_within_idx,
+        motion_idx,
+        measure,
+        secure_measure,
+        frozen_live_state,
+        child_sx,
+        child_count,
+        extra_children,
+    } = push;
+    let NodeHeader {
+        prev_len,
+        saved_path,
+        me,
+        path,
+        id,
+        old_taffy,
+        motion,
+        parent_is_stack,
+        flags,
+        animate_layout,
+        in_row,
+        animated_changes,
+        width_leads,
+        instant_changes,
+        instant_entrances,
+        flow,
+        directed,
+        hidden,
+        inert,
+        selection_off,
+        in_secure,
+        lang_idx,
+        freeze_while_selected,
+        inherited_whole_rows,
+        pin,
+        frozen_before,
+    } = header;
+    let in_flow = !matches!(style.position(), Position::Absolute | Position::Fixed)
+        && style.display() != Display::None;
+    let in_whole_rows = inherited_whole_rows || style.whole_rows_column();
+    let layout_flags = types::NodeLayoutFlags::from_style(&style);
+    let mut node_flags = types::NodeFlags::default();
+    node_flags.set_in_row(in_row);
+    node_flags.set(types::NodeFlags::WIDTH_LEADS, width_leads);
+    node_flags.set(types::NodeFlags::INSTANT_CHANGES, instant_changes);
+    node_flags.set(types::NodeFlags::ANIMATED_CHANGES, animated_changes);
+    node_flags.set(types::NodeFlags::INSTANT_ENTRANCES, instant_entrances);
+    node_flags.set(types::NodeFlags::STREAMING, flags.has(ElFlags::STREAMING));
+    node_flags.set(types::NodeFlags::WHOLE, flags.has(ElFlags::WHOLE));
+    node_flags.set(types::NodeFlags::DIRECTED, directed);
+    node_flags.set_pin(pin);
+    node_flags.set(
+        types::NodeFlags::VIRTUAL_MOUNT,
+        flags.has(ElFlags::VIRTUAL_MOUNT),
+    );
+    node_flags.set(types::NodeFlags::VIRTUAL_LIST, virtual_list);
+    node_flags.set(types::NodeFlags::VIRTUAL_ITEMS, virtual_items);
+    node_flags.set(
+        types::NodeFlags::SELECTION_GROUP,
+        flags.has(ElFlags::SELECTION_GROUP),
+    );
+    node_flags.set(types::NodeFlags::HIDDEN, hidden);
+    node_flags.set(types::NodeFlags::INERT, inert);
+    node_flags.set_flow(flow);
+    node_flags.set(types::NodeFlags::IN_WHOLE_ROWS, in_whole_rows);
+    node_flags.set(types::NodeFlags::IME_CURSOR, flags.has(ElFlags::IME_CURSOR));
+    node_flags.set_ime_option_as_alt(option_as_alt);
+    node_flags.set(types::NodeFlags::SELECTION_OFF, selection_off);
+    node_flags.set(types::NodeFlags::IN_FLOW, in_flow);
+    node_flags.set(types::NodeFlags::REBUILT, true);
+    node_flags.set(types::NodeFlags::REPAINTED, true);
+    node_flags.set(
+        types::NodeFlags::FREEZE_WHILE_SELECTED,
+        freeze_while_selected,
+    );
+    node_flags.set(types::NodeFlags::IN_SECURE, in_secure);
+    types::reserve_quarter_octave(t.nodes, 1);
+    t.nodes.push(Node {
+        id,
+        path,
+        key,
+        handlers,
+        cold: types::NodeColdSlot::from_parts(text.map(types::NodeText::new), cold),
+        vis,
+        target: [0.0; 4],
+        local: MRect::ZERO,
+        taffy: SlotId(0),
+        epoch: crate::runtime::paint::state::next_epoch(),
+        flags: node_flags,
+        parent_idx: types::ParentIdx::from_option(parent),
+        role_tag,
+        vis_flags,
+        hover_within_idx,
+        motion_idx,
+        inset_idx: types::NodeTables::ZERO_INSET,
+        layout_flags,
+        lang_idx,
+    });
+    if let Some((live_placeholder, live_text_seen)) = frozen_live_state
+        && (live_placeholder.is_some() || live_text_seen.is_some())
+    {
+        let rare = t.nodes[me].cold_mut().rare_mut();
+        rare.live_placeholder = live_placeholder;
+        rare.live_text_seen = live_text_seen;
+    }
+    if t.nodes[me].focus.caret_browsing
+        && !t.nodes[me].focus.opt_out
+        && !selection_off
+        && t.nodes[me].input.is_none()
+        && (t.nodes[me].selection_group()
+            || t.nodes[me]
+                .text()
+                .is_some_and(|t| t.selectable && !t.redacted))
+    {
+        t.nodes[me].cold_mut().focus.enabled = true;
+    }
+    let child_in_row = match in_row {
+        RowLayout::Free if parent_is_stack => {
+            if animate_layout {
+                RowLayout::Horizontal
+            } else {
+                RowLayout::Snaps
+            }
+        }
+        r => r,
+    };
+    let row = matches!(
+        style.flex_direction(),
+        FlexDirection::Row | FlexDirection::RowReverse
+    );
+    let attach_taffy = t.nodes[me].text().is_none_or(|t| {
+        t.cold.inline_boxes.is_empty()
+            && t.cold.trailing_last_line.is_none()
+            && t.cold.line_widgets.is_empty()
+    });
+    let child_mark = t.taffy.begin_children();
+    let env = ChildEnv {
+        me,
+        motion,
+        in_row: child_in_row,
+        row,
+        sx: child_sx,
+        attach_taffy,
+    };
+    NodeExit {
+        id,
+        old_taffy,
+        me,
+        style,
+        measure,
+        secure_measure,
+        has_memo_record: false,
+        children_dirty: false,
+        child_mark,
+        saved_path,
+        prev_len,
+        frozen_before,
+        env,
+        child_count,
+        extra_children,
+    }
+}
