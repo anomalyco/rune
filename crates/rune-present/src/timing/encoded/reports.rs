@@ -13,6 +13,7 @@ use super::{
     CompletedPresentTime, FrameCacheCounts, FrameEncoded, FrameExecPath, FrameOutcome,
     FramePacingCode, OnFrameEncoded,
 };
+use crate::timing::build::{FrameAcquireTiming, ObserverSession, PresentWorkerTiming};
 use crate::timing::fast_paths::FrameFastPaths;
 use crate::timing::gpu::{CompletedGpuTime, FrameGpuStats, GpuMeta};
 use crate::timing::stage::ObservationSlot;
@@ -278,6 +279,22 @@ impl FrameReports {
         Some((epoch, r.seq))
     }
 
+    /// Returns `Some((session, next_seq))` strictly when a gated `FrameObservation` consumer is
+    /// registered and active for the current frame attempt.
+    #[inline]
+    pub fn obs_session(&self) -> Option<(ObserverSession, u64)> {
+        let r = self.0.as_ref()?;
+        let obs = r.obs.as_ref()?;
+        let epoch = r.obs_active_epoch()?;
+        Some((
+            ObserverSession {
+                observer_id: obs.observer_id(),
+                epoch,
+            },
+            r.seq,
+        ))
+    }
+
     /// Delivers `FrameObservation::FastPaths(snapshot)` to the active gated observation consumer
     /// immediately before the corresponding `FrameObservation::Encoded` report.
     #[inline]
@@ -334,6 +351,30 @@ impl FrameReports {
             && let Some(obs) = &r.obs
         {
             obs.deliver_gate_skip(code);
+        }
+    }
+
+    /// Delivers a UI-thread surface-acquisition wait breakdown to the active gated observation
+    /// consumer.
+    #[inline]
+    pub fn deliver_frame_acquire(&self, timing: &FrameAcquireTiming) {
+        if let Some(r) = self.0.as_ref()
+            && r.obs_wanted()
+            && let Some(obs) = &r.obs
+        {
+            obs.deliver_frame_acquire(timing);
+        }
+    }
+
+    /// Delivers an asynchronously completed off-thread present-worker timing sample to the active
+    /// gated observation consumer.
+    #[inline]
+    pub fn deliver_present_worker(&self, timing: &PresentWorkerTiming) {
+        if let Some(r) = self.0.as_ref()
+            && r.obs_wanted()
+            && let Some(obs) = &r.obs
+        {
+            obs.deliver_present_worker(timing);
         }
     }
 

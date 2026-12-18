@@ -124,6 +124,8 @@ mod gpu_export_tests;
 #[cfg(test)]
 mod layer_pools_tests;
 #[cfg(test)]
+mod present_wait_trace_tests;
+#[cfg(test)]
 mod span_tests;
 #[cfg(test)]
 mod tests;

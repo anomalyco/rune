@@ -669,3 +669,156 @@ fn android_display_timing_correlates_present_ids_and_rejects_invalid_samples() {
     assert_eq!(delivered[15].seq, 115);
     assert_eq!(delivered[15].present_dt_us, Some(8_000));
 }
+
+#[test]
+fn android_acquire_and_present_worker_attribution_checks_session_and_preserves_none() {
+    use super::surface::telemetry::{
+        PresentWaitRecord, PresentWorkerOrigin, build_frame_acquire_timing, deliver_acquire_timing,
+        resolve_waited_on_seq,
+    };
+    use crate::frame::stage::ObserverSession;
+    use crate::{FrameAcquireTiming, FrameGate, FrameObservation, ObservationSpan};
+
+    let session_a0 = ObserverSession {
+        observer_id: 1,
+        epoch: 0,
+    };
+    let session_a1 = ObserverSession {
+        observer_id: 1,
+        epoch: 1,
+    };
+    let session_b0 = ObserverSession {
+        observer_id: 2,
+        epoch: 0,
+    };
+    let origin = PresentWorkerOrigin {
+        session: session_a0,
+        seq: 4,
+    };
+
+    assert_eq!(resolve_waited_on_seq(Some(origin), session_a0), Some(4));
+    assert_eq!(resolve_waited_on_seq(Some(origin), session_a1), None);
+    assert_eq!(resolve_waited_on_seq(Some(origin), session_b0), None);
+    assert_eq!(resolve_waited_on_seq(None, session_a0), None);
+
+    let now = crate::time::now();
+    let w_span = ObservationSpan {
+        completed_at: now,
+        duration: Duration::from_millis(3),
+    };
+    let i_span = ObservationSpan {
+        completed_at: now + Duration::from_millis(1),
+        duration: Duration::from_millis(1),
+    };
+
+    assert_eq!(build_frame_acquire_timing(session_a0, 5, None, None), None);
+    assert_eq!(
+        build_frame_acquire_timing(
+            session_a0,
+            5,
+            Some(PresentWaitRecord {
+                span: w_span,
+                origin: Some(origin),
+            }),
+            Some(i_span),
+        ),
+        Some(FrameAcquireTiming {
+            seq: 5,
+            waited_on_seq: Some(4),
+            prev_worker_wait: Some(w_span),
+            image_wait: Some(i_span),
+        })
+    );
+    // Cross-page wait preserves measured prev_worker_wait while clearing waited_on_seq.
+    assert_eq!(
+        build_frame_acquire_timing(
+            session_b0,
+            0,
+            Some(PresentWaitRecord {
+                span: w_span,
+                origin: Some(origin),
+            }),
+            None,
+        ),
+        Some(FrameAcquireTiming {
+            seq: 0,
+            waited_on_seq: None,
+            prev_worker_wait: Some(w_span),
+            image_wait: None,
+        })
+    );
+
+    // Disabled gate skips acquire delivery; enabled gate delivers while scope is open.
+    let gate = FrameGate::new(false);
+    let acqs = Rc::new(RefCell::new(Vec::<FrameAcquireTiming>::new()));
+    let workers = Rc::new(RefCell::new(Vec::<crate::PresentWorkerTiming>::new()));
+    let (asink, wsink) = (Rc::clone(&acqs), Rc::clone(&workers));
+    let obs = crate::frame::stage::HostObservability::new(
+        crate::frame::stage::WindowObservability {
+            on_frame_observation: Some(crate::frame::stage::ObservationRegistration {
+                gate: gate.clone(),
+                hook: Box::new(move |ev| match ev {
+                    FrameObservation::Acquire(a) => asink.borrow_mut().push(*a),
+                    FrameObservation::PresentWorker(w) => wsink.borrow_mut().push(*w),
+                    _ => {}
+                }),
+            }),
+            ..Default::default()
+        },
+        Some("main"),
+    );
+    let mut reports = crate::frame::encoded::FrameReports::with_observability(
+        None,
+        true,
+        obs.observation_slot(),
+        Some("main"),
+    );
+    {
+        let mut scope = obs.enter_frame(&mut reports);
+        assert_eq!(reports.obs_session(), None);
+        deliver_acquire_timing(&reports, None, Some(i_span));
+        scope.end();
+        reports.end_attempt(scope.saved_attempt());
+    }
+    assert!(acqs.borrow().is_empty());
+
+    gate.set_enabled(true);
+    let _session = {
+        let mut scope = obs.enter_frame(&mut reports);
+        let (session, seq) = reports.obs_session().expect("enabled session");
+        assert_eq!(seq, 0);
+        deliver_acquire_timing(&reports, None, Some(i_span));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use super::surface::telemetry::{
+                capture_worker_origin, record_offloaded_present_timing,
+            };
+            assert_eq!(capture_worker_origin(true, &reports), None);
+            let (origin, ui_tid) = capture_worker_origin(false, &reports).expect("worker origin");
+            assert_eq!(origin, PresentWorkerOrigin { session, seq });
+            // Same-thread (inline fallback) call must NOT emit a PresentWorkerTiming event.
+            record_offloaded_present_timing(Some((origin, ui_tid)), now, now);
+            let t0 = crate::time::now();
+            let mut worker = crate::frame::present_worker::PresentWorker::spawn().expect("worker");
+            assert!(!worker.is_busy() && !worker.is_inline());
+            worker.run(move || {
+                let t1 = crate::time::now();
+                record_offloaded_present_timing(Some((origin, ui_tid)), t0, t1);
+            });
+            assert!(worker.is_busy());
+            worker.wait();
+            assert!(!worker.is_busy());
+        }
+        scope.end();
+        reports.end_attempt(scope.saved_attempt());
+        session
+    };
+    assert_eq!(acqs.borrow().len(), 1);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let w = workers.borrow();
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].seq, 0);
+        assert!(w[0].submit.is_some() && w[0].present.is_some());
+    }
+}

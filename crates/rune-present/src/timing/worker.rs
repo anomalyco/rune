@@ -104,6 +104,20 @@ impl PresentWorker {
         }
     }
 
+    /// Returns `true` while an off-thread job is in flight and has not yet been awaited with
+    /// [`Self::wait`].
+    #[inline]
+    pub fn is_busy(&self) -> bool {
+        matches!(self.state, State::Busy(_))
+    }
+
+    /// Returns `true` when the worker has fallen back to running jobs inline on the caller's
+    /// thread (after a prior panic or while closing).
+    #[inline]
+    pub fn is_inline(&self) -> bool {
+        matches!(self.state, State::Inline)
+    }
+
     /// Blocks until the job in flight, if any, has finished. A job that panicked panics here,
     /// on the owner's thread, as it would have without the worker.
     pub fn wait(&mut self) {

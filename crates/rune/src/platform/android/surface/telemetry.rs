@@ -23,6 +23,130 @@ const ARMED_OBS_CAP: usize = 8;
 /// Deduplication key for `FrameObservation::GpuMeta` on an Android page.
 pub(crate) type GpuMetaKey = (u64, rune_gpu::TextureFormat, rune_gpu::PresentMode, u32, bool);
 
+/// Identifies the originating observed frame currently in flight on [`super::AndroidSurface`]'s
+/// shared off-thread `PresentWorker`.
+///
+/// Pairing [`crate::frame::stage::ObserverSession`] with per-page `seq` prevents a frame on a
+/// different page (or after a `FrameGate` disable/re-enable cycle) from attributing a wait to an
+/// unrelated sequence number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PresentWorkerOrigin {
+    pub(crate) session: crate::frame::stage::ObserverSession,
+    pub(crate) seq: u64,
+}
+
+/// Raw UI-thread measurement of one `wait_present()` call while an off-thread job was in flight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PresentWaitRecord {
+    pub(crate) span: crate::ObservationSpan,
+    pub(crate) origin: Option<PresentWorkerOrigin>,
+}
+
+/// Resolves `waited_on_seq` for a frame in `current_session` waiting on `origin`, returning `None`
+/// when the prior job was unobserved or belonged to another observer session or gate epoch.
+#[inline]
+pub(crate) fn resolve_waited_on_seq(
+    origin: Option<PresentWorkerOrigin>,
+    current_session: crate::frame::stage::ObserverSession,
+) -> Option<u64> {
+    origin
+        .filter(|o| o.session == current_session)
+        .map(|o| o.seq)
+}
+
+/// Builds a [`crate::FrameAcquireTiming`] for `(current_session, seq)` when at least one wait ran;
+/// returns `None` when neither wait executed or was measured.
+#[inline]
+pub(crate) fn build_frame_acquire_timing(
+    current_session: crate::frame::stage::ObserverSession,
+    seq: u64,
+    worker_wait: Option<PresentWaitRecord>,
+    image_wait: Option<crate::ObservationSpan>,
+) -> Option<crate::FrameAcquireTiming> {
+    let (waited_on_seq, prev_worker_wait) = match worker_wait {
+        Some(rec) => (
+            resolve_waited_on_seq(rec.origin, current_session),
+            Some(rec.span),
+        ),
+        None => (None, None),
+    };
+    if prev_worker_wait.is_none() && image_wait.is_none() {
+        return None;
+    }
+    Some(crate::FrameAcquireTiming {
+        seq,
+        waited_on_seq,
+        prev_worker_wait,
+        image_wait,
+    })
+}
+
+/// Delivers a [`crate::FrameAcquireTiming`] to `reports` when an observer session is active and at
+/// least one wait was measured.
+#[inline]
+pub(crate) fn deliver_acquire_timing(
+    reports: &crate::frame::encoded::FrameReports,
+    worker_wait: Option<PresentWaitRecord>,
+    image_wait: Option<crate::ObservationSpan>,
+) {
+    if let Some((session, seq)) = reports.obs_session()
+        && let Some(ev) = build_frame_acquire_timing(session, seq, worker_wait, image_wait)
+    {
+        reports.deliver_frame_acquire(&ev);
+    }
+}
+
+/// Constructs an [`crate::ObservationSpan`] from `start` to `end`.
+#[inline]
+pub(crate) fn span_between(start: Instant, end: Instant) -> crate::ObservationSpan {
+    crate::ObservationSpan {
+        completed_at: end,
+        duration: end.saturating_duration_since(start),
+    }
+}
+
+/// Captures the active observer session, frame sequence, and UI thread ID before offloading a
+/// frame to `PresentWorker`. Returns `None` when `is_inline` or observation is inactive.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+pub(crate) fn capture_worker_origin(
+    is_inline: bool,
+    reports: &crate::frame::encoded::FrameReports,
+) -> Option<(PresentWorkerOrigin, std::thread::ThreadId)> {
+    if is_inline {
+        return None;
+    }
+    let (session, seq) = reports.obs_session()?;
+    Some((
+        PresentWorkerOrigin { session, seq },
+        std::thread::current().id(),
+    ))
+}
+
+/// Queues a session-tagged [`crate::PresentWorkerTiming`] for submit (`[t0, t1]`) and present
+/// (`[t1, t2]`) only when `origin` is `Some` and execution occurred off `ui_thread`.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+pub(crate) fn record_offloaded_present_timing(
+    origin: Option<(PresentWorkerOrigin, std::thread::ThreadId)>,
+    t0: Instant,
+    t1: Instant,
+) {
+    if let Some((origin, ui_thread)) = origin
+        && std::thread::current().id() != ui_thread
+    {
+        let t2 = crate::time::now();
+        crate::frame::stage::push_background_present_worker(
+            origin.session,
+            crate::PresentWorkerTiming {
+                seq: origin.seq,
+                submit: Some(span_between(t0, t1)),
+                present: Some(span_between(t1, t2)),
+            },
+        );
+    }
+}
+
 /// Returns whether Android should arm asynchronous GPU timestamp queries for this frame:
 /// enabled whenever API 35+ ADPF `reportActualWorkDuration2` OR a gated `FrameObservation`
 /// consumer is active.

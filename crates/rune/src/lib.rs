@@ -409,6 +409,8 @@ pub use frame::stage::DamageFastPathSnapshot;
 #[cfg(feature = "full-runtime")]
 pub use frame::stage::DamageWholeReasons;
 #[cfg(feature = "full-runtime")]
+pub use frame::stage::FrameAcquireTiming;
+#[cfg(feature = "full-runtime")]
 pub use frame::stage::FrameFastPaths;
 #[cfg(feature = "full-runtime")]
 pub use frame::stage::FrameGate;
@@ -425,7 +427,11 @@ pub use frame::stage::GpuMeta;
 #[cfg(feature = "full-runtime")]
 pub use frame::stage::LayerTargetAllocEvent;
 #[cfg(feature = "full-runtime")]
+pub use frame::stage::ObservationSpan;
+#[cfg(feature = "full-runtime")]
 pub use frame::stage::PipelineBuildEvent;
+#[cfg(feature = "full-runtime")]
+pub use frame::stage::PresentWorkerTiming;
 #[cfg(feature = "full-runtime")]
 pub use frame::stage::RemountBlockerCounts;
 #[cfg(feature = "full-runtime")]

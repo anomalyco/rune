@@ -227,10 +227,10 @@ pub(crate) use frame::presented::FramePresented;
 #[allow(unused_imports)]
 pub(crate) use frame::stage::{
     CompletedGpuTime, CrossBoundaryCounts, DamageFastPathSnapshot, DamageWholeReasons,
-    FrameFastPaths, FrameGate, FrameGpuStats, FrameObservation, FrameStage, FrameStageEvent,
-    GpuMeta, LayerTargetAllocEvent, PipelineBuildEvent, RemountBlockerCounts,
-    RemountFastPathSnapshot, StageBoundary, UploadFastPathSnapshot, UploadRejectCounts,
-    WindowFocusEvent, WindowKeyEvent, damage_area_pct,
+    FrameAcquireTiming, FrameFastPaths, FrameGate, FrameGpuStats, FrameObservation, FrameStage,
+    FrameStageEvent, GpuMeta, LayerTargetAllocEvent, ObservationSpan, PipelineBuildEvent,
+    PresentWorkerTiming, RemountBlockerCounts, RemountFastPathSnapshot, StageBoundary,
+    UploadFastPathSnapshot, UploadRejectCounts, WindowFocusEvent, WindowKeyEvent, damage_area_pct,
 };
 #[doc(hidden)]
 #[allow(unused_imports)]

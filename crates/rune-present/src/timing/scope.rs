@@ -5,9 +5,10 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::timing::build::{
-    LayerTargetAllocEvent, ObserverSession, PipelineBuildEvent,
-    drain_background_pipeline_builds_for, has_pending_background_pipeline_builds,
-    register_observer, unregister_observer,
+    FrameAcquireTiming, LayerTargetAllocEvent, ObserverSession, PipelineBuildEvent,
+    PresentWorkerTiming, drain_background_events_for, drain_background_pipeline_builds_for,
+    has_pending_background_events, has_pending_background_pipeline_builds, register_observer,
+    unregister_observer,
 };
 use crate::timing::encoded::{CompletedPresentTime, FrameEncoded, FramePacingCode, SavedAttempt};
 use crate::timing::fast_paths::FrameFastPaths;
@@ -155,6 +156,16 @@ impl ObservationSlot {
     /// including when invoked while this window's own `FrameStageScope` is open.
     pub fn deliver_layer_target_allocated(&self, event: &LayerTargetAllocEvent) {
         self.deliver_with(FrameObservation::LayerTargetAllocated(event), true);
+    }
+
+    /// Delivers `FrameObservation::Acquire(event)` outside any `RefCell` borrow.
+    pub fn deliver_frame_acquire(&self, event: &FrameAcquireTiming) {
+        self.deliver_with(FrameObservation::Acquire(event), true);
+    }
+
+    /// Delivers `FrameObservation::PresentWorker(event)` outside any `RefCell` borrow.
+    pub fn deliver_present_worker(&self, event: &PresentWorkerTiming) {
+        self.deliver_with(FrameObservation::PresentWorker(event), true);
     }
 
     /// Drains any pending off-UI-thread `PipelineBuildEvent`s belonging to this observer's active
@@ -595,19 +606,13 @@ impl Drop for StageScopeGuard {
             sink: current,
         };
         if !std::thread::panicking()
-            && has_pending_background_pipeline_builds()
+            && has_pending_background_events()
             && let Some(sink) = restore.sink.as_mut()
             && sink.seq.is_some()
             && let Some(epoch) = sink.obs_epoch
             && let Some(obs) = sink.obs_hook.as_mut()
         {
-            let session = ObserverSession {
-                observer_id: sink.instance_id,
-                epoch,
-            };
-            drain_background_pipeline_builds_for(session, |ev| {
-                obs(FrameObservation::PipelineBuilt(&ev));
-            });
+            drain_background_events_for(sink.instance_id, epoch, |ev| obs(ev));
         }
     }
 }

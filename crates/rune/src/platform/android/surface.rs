@@ -420,6 +420,7 @@ pub(crate) struct AndroidSurface {
     surface_health: EmbedSurfaceHealth,
     last_submit_nanos: Arc<AtomicU64>,
     last_wait_present_nanos: u64,
+    in_flight_present: Option<telemetry::PresentWorkerOrigin>,
 }
 
 #[cfg(target_os = "android")]
@@ -475,6 +476,7 @@ impl AndroidSurface {
             surface_health: EmbedSurfaceHealth::default(),
             last_submit_nanos: Arc::new(AtomicU64::new(0)),
             last_wait_present_nanos: 0,
+            in_flight_present: None,
         };
         Ok((surface, size, scale))
     }
@@ -511,13 +513,19 @@ impl AndroidSurface {
         Ok((config, alpha_surface, alpha.transparent, size, scale))
     }
 
-    fn wait_present(&mut self) {
-        if let Some(worker) = &mut self.present {
-            let t0 = crate::time::now();
-            worker.wait();
-            let elapsed = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-            self.last_wait_present_nanos = self.last_wait_present_nanos.saturating_add(elapsed);
-        }
+    fn wait_present(&mut self) -> Option<telemetry::PresentWaitRecord> {
+        let origin = self.in_flight_present.take();
+        let worker = self.present.as_mut().filter(|w| w.is_busy())?;
+        let t0 = crate::time::now();
+        worker.wait();
+        let t1 = crate::time::now();
+        let dur = t1.saturating_duration_since(t0);
+        let elapsed = dur.as_nanos().min(u64::MAX as u128) as u64;
+        self.last_wait_present_nanos = self.last_wait_present_nanos.saturating_add(elapsed);
+        Some(telemetry::PresentWaitRecord {
+            span: telemetry::span_between(t0, t1),
+            origin,
+        })
     }
 
     /// Returns the Vulkan `PresentWorker` thread's Linux TID once spawned, for ADPF session registration.

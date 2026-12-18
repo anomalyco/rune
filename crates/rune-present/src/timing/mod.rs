@@ -7,7 +7,10 @@ mod build_tests;
 pub mod encoded;
 pub mod fast_paths;
 
-pub use build::{LayerTargetAllocEvent, ObserverSession, PipelineBuildEvent};
+pub use build::{
+    FrameAcquireTiming, LayerTargetAllocEvent, ObservationSpan, ObserverSession,
+    PipelineBuildEvent, PresentWorkerTiming,
+};
 pub mod gpu;
 #[cfg(test)]
 mod gpu_tests;

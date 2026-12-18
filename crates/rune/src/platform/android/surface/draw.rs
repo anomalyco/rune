@@ -24,9 +24,16 @@ use crate::time::Instant;
 use crate::window::{Missed, Presented, PresentedSurface};
 
 use super::telemetry::{
-    AndroidGpuTelemetry, can_record_android_presented, can_time_android_gpu,
-    compositor_state_blocks_unchanged_skip, compute_report_started, use_encoder_gpu_timer,
+    AndroidGpuTelemetry, PresentWaitRecord, can_record_android_presented, can_time_android_gpu,
+    capture_worker_origin, compositor_state_blocks_unchanged_skip, compute_report_started,
+    deliver_acquire_timing, record_offloaded_present_timing, span_between, use_encoder_gpu_timer,
 };
+
+type AcquireSample = (
+    Acquire<rune_gpu::SurfaceTexture>,
+    Option<PresentWaitRecord>,
+    Option<crate::ObservationSpan>,
+);
 use super::{
     AcquireOutcome, AndroidSurface, acquire_guarded, android_frame_is_unchanged,
     can_offload_surface_present, can_skip_unchanged_before_acquire,
@@ -101,19 +108,21 @@ impl AndroidSurface {
         summary.into()
     }
 
-    fn acquire(&mut self) -> Acquire<rune_gpu::SurfaceTexture> {
-        self.wait_present();
+    fn acquire(&mut self, measure_image: bool) -> AcquireSample {
+        let worker_wait = self.wait_present();
         if self.gpu.is_lost() {
-            return Acquire::Missed(Missed::Unconfigured);
+            return (Acquire::Missed(Missed::Unconfigured), worker_wait, None);
         }
         let Some(attached) = &self.surface else {
-            return Acquire::Missed(Missed::Unconfigured);
+            return (Acquire::Missed(Missed::Unconfigured), worker_wait, None);
         };
         if attached.config.width == 0 || attached.config.height == 0 {
-            return Acquire::Missed(Missed::Occluded);
+            return (Acquire::Missed(Missed::Occluded), worker_wait, None);
         }
+        let img_start = measure_image
+            .then(|| worker_wait.map_or_else(crate::time::now, |w| w.span.completed_at));
         let gpu = &self.gpu;
-        acquire_guarded(
+        let got = acquire_guarded(
             || gpu.is_lost(),
             true,
             || match attached.surface.get_current_texture() {
@@ -126,13 +135,19 @@ impl AndroidSurface {
                 _ => AcquireOutcome::Other,
             },
             || crate::window::configure(&attached.surface, gpu, &attached.config),
-        )
+        );
+        let image_wait = img_start.map(|t0| span_between(t0, crate::time::now()));
+        (got, worker_wait, image_wait)
     }
 
-    fn reblend(&mut self, renderer: &mut Renderer, rt: &mut RuntimeCore) -> bool {
-        self.wait_present();
+    fn reblend(
+        &mut self,
+        renderer: &mut Renderer,
+        rt: &mut RuntimeCore,
+    ) -> (bool, Option<PresentWaitRecord>) {
+        let worker_wait = self.wait_present();
         let Some(attached) = &mut self.surface else {
-            return false;
+            return (false, worker_wait);
         };
         let mut depth = rt.wide_color_depth();
         let ok = crate::window::reblend_core(
@@ -149,7 +164,7 @@ impl AndroidSurface {
             self.surface_srgb_blend = rt.srgb_blend();
             Presented::invalidate(&mut self.presented);
         }
-        ok
+        (ok, worker_wait)
     }
 
     /// Drains queued runtime `Tx::prewarm_shader` / `Tx::prewarm_shaders` requests from `rt`,
@@ -310,16 +325,21 @@ impl AndroidSurface {
                 let queue = self.gpu.queue.clone();
                 let frame = prepared.frame;
                 let submit_nanos = Arc::clone(&self.last_submit_nanos);
+                let worker_origin = capture_worker_origin(worker.is_inline(), frame_reports);
                 worker.run(move || {
                     let t0 = crate::time::now();
                     encoder.submit_on(&queue);
                     drop(submit_pins);
+                    let t1 = crate::time::now();
+                    let dur = t1.saturating_duration_since(t0);
                     submit_nanos.store(
-                        t0.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                        dur.as_nanos().min(u64::MAX as u128) as u64,
                         Ordering::Release,
                     );
                     queue.present(frame);
+                    record_offloaded_present_timing(worker_origin, t0, t1);
                 });
+                self.in_flight_present = worker_origin.filter(|_| worker.is_busy()).map(|o| o.0);
             }
             // `queue.present(frame)` runs asynchronously on `PresentWorker`, so only `encoded`
             // is stamped on handoff; `present_returned` stays `None` rather than fabricating a
@@ -327,6 +347,7 @@ impl AndroidSurface {
             *encoded = frame_reports.stamp();
             *present_returned = None;
         } else {
+            self.in_flight_present = None;
             self.last_submit_nanos.store(0, Ordering::Release);
             {
                 let _submit = StageGuard::enter(FrameStage::Submit);
@@ -489,7 +510,10 @@ impl FrameHost for PageDraw<'_> {
 
     #[inline]
     fn reblend(&mut self) -> bool {
-        let ok = self.surface.reblend(self.renderer, self.page.core_mut());
+        let (ok, worker_wait) = self.surface.reblend(self.renderer, self.page.core_mut());
+        if worker_wait.is_some() {
+            deliver_acquire_timing(self.frame_reports, worker_wait, None);
+        }
         if ok {
             self.damage.reset();
         }
@@ -498,15 +522,22 @@ impl FrameHost for PageDraw<'_> {
 
     #[inline]
     fn acquire(&mut self) -> Acquire<rune_gpu::SurfaceTexture> {
-        let _acquire = StageGuard::enter(FrameStage::Acquire);
-        if self.t0.is_some() {
-            let acquire_start = crate::time::now();
-            let got = self.surface.acquire();
-            self.acquire_dur = self.acquire_dur.saturating_add(acquire_start.elapsed());
-            got
-        } else {
-            self.surface.acquire()
+        let observe = self.frame_reports.obs_session().is_some();
+        let (got, worker_wait, image_wait) = {
+            let _acquire = StageGuard::enter(FrameStage::Acquire);
+            if self.t0.is_some() {
+                let acquire_start = crate::time::now();
+                let res = self.surface.acquire(observe);
+                self.acquire_dur = self.acquire_dur.saturating_add(acquire_start.elapsed());
+                res
+            } else {
+                self.surface.acquire(observe)
+            }
+        };
+        if observe {
+            deliver_acquire_timing(self.frame_reports, worker_wait, image_wait);
         }
+        got
     }
 
     #[inline]
