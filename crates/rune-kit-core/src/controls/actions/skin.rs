@@ -177,10 +177,15 @@ impl ButtonSkin {
     pub fn ink(mut self, ink: Color) -> Self { self.ink = ink; self }
     /// Sets the icon and slot colour.
     pub fn icon(mut self, icon: Color) -> Self { self.icon = icon; self }
-    /// Sets the icon colour while hovered, keeping [`Self::icon`] as the resting colour.
+    /// Sets the icon colour while hovered, keeping [`Self::icon`] as the resting colour (applies
+    /// to forced `State::Hover` and live hover on `Button` icons and `IconButton`, including
+    /// `IconButton::from_el_with`).
     pub fn icon_hover(mut self, icon_hover: Color) -> Self { self.icon_hover = Some(icon_hover); self }
     /// Sets the icon colour while pressed (falls back to [`Self::icon_hover`] when unset).
-    /// Applies to forced `State::Pressed` on `Button`/`IconButton` and live presses on `IconButton`.
+    /// Applies to forced `State::Pressed` on `Button` and `IconButton` (including
+    /// `IconButton::from_el_with`) and to live pointer presses on built-in `Icon` glyphs in
+    /// `IconButton`; `Button` leaves label text untinted and `from_el_with` uses its hover (or
+    /// resting) layer during live presses.
     pub fn icon_pressed(mut self, icon_pressed: Color) -> Self { self.icon_pressed = Some(icon_pressed); self }
     /// Sets the layer opacity applied when disabled.
     pub fn disabled_opacity(mut self, disabled_opacity: f32) -> Self {

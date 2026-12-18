@@ -86,15 +86,19 @@ impl IconButton {
     /// colour (e.g. an [`El::pixels`] alpha mask with [`El::pixels_tint`], a colour-keyed cached
     /// SVG raster, or a custom vector shape).
     ///
-    /// For live (`State::Rest`, inactive) [`IconButtonVariant::GhostDanger`] when the rest ink
-    /// (`c.icon_muted`) differs from `c.danger.fg`, `f` is invoked twice — first with the rest ink
-    /// and then with `c.danger.fg` — and both layers are centred and cross-faded inside the
-    /// button's own pointer hover group so hovering an enclosing `.hover_group()` row or moving
-    /// keyboard focus onto the button does not tint it prematurely. For every other variant,
-    /// forced state (`Hover`, `Pressed`, `Focus`, `Disabled`), active (`expanded(true)` /
-    /// `pressed(true)`) toggle, or theme where both inks match, `f` is invoked once with that
-    /// state's resolved ink. The returned element(s) are hidden from assistive technology; name
-    /// the button with [`Self::label`] or [`Self::help`].
+    /// Invokes `f` once with the state's resolved ink, except on live (`State::Rest`, inactive)
+    /// buttons that perform a hover ink swap — [`IconButtonVariant::GhostDanger`] (when the rest
+    /// ink differs from `c.danger.fg`) or a skin with an explicit
+    /// [`ButtonSkin::icon_hover`](crate::ButtonSkin::icon_hover) differing from the rest ink —
+    /// where `f` is invoked twice (first with the rest ink, then with the hover ink) and both
+    /// layers are centred and cross-faded inside the button's own pointer hover group so hovering
+    /// an enclosing `.hover_group()` row or moving keyboard focus onto the button does not tint it
+    /// prematurely. During a live pointer press, `from_el_with` keeps that hover layer
+    /// (`icon_hover`, falling back to the rest `icon`) without invoking `f` a third time;
+    /// [`ButtonSkin::icon_pressed`](crate::ButtonSkin::icon_pressed) applies to `from_el_with` on
+    /// forced `State::Pressed` (live press ink applies to built-in `Icon` glyphs). The returned
+    /// element(s) are hidden from assistive technology; name the button with [`Self::label`] or
+    /// [`Self::help`].
     ///
     /// ```
     /// # use rune::{Pixels, el};

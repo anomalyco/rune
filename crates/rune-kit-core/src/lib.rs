@@ -314,6 +314,7 @@ pub use overlays::toast::stack::ToastPlacement;
 pub use overlays::toast::stack::ToastStack;
 pub use overlays::toast::stack::ToastStackState;
 pub use overlays::toast::stack::ToastTimer;
+pub use rune::Autofill;
 pub use rune_headless as headless;
 pub use rune_headless::Acts;
 pub use rune_headless::Grip;
