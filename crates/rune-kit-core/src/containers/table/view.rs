@@ -2,6 +2,7 @@ mod builder;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -451,7 +452,7 @@ impl<S: 'static> TableBind for TableHandlers<S> {
 
 pub(super) struct TableCore {
     columns: Vec<TableColumn>,
-    pub(super) header_els: HashMap<String, El>,
+    pub(super) header_els: HashMap<String, El, BuildHasherDefault<rune_motion::Fx>>,
     zebra: bool,
     stick_bottom: bool,
     cursor_outline: bool,

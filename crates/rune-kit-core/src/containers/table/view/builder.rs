@@ -29,7 +29,7 @@ impl<S: 'static> Table<S> {
     ) -> Self {
         Table {
             core: TableCore {
-                columns: Vec::new(), header_els: HashMap::new(), zebra: false, stick_bottom: false,
+                columns: Vec::new(), header_els: HashMap::default(), zebra: false, stick_bottom: false,
                 cursor_outline: true, scroll_wide: false, resize_mode: ColumnResizeMode::Pair, keyboard_resize: false, scroll_bar: ViewportScrollBar::None,
                 scroll_fade: None, selectable_cells: false, virtual_columns: false, frozen_columns: 0,
                 frozen_trailing_columns: 0, virtual_overscan: None, auto_row_height: false,

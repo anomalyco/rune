@@ -701,7 +701,8 @@ impl View {
         match st.mode() {
             DiffMode::Unified => {
                 // An unchanged line's annotations from either side, once.
-                let mut seen = std::collections::HashSet::new();
+                let mut seen: std::collections::HashSet<String, std::hash::BuildHasherDefault<rune_motion::Fx>> =
+                    std::collections::HashSet::default();
                 let all = side_anns(Side::Old).chain(side_anns(Side::New)).filter(|a| seen.insert(a.id.clone()));
                 out = out.child(pin(col().key("notes").w_full()).children(all.filter_map(render)));
             }

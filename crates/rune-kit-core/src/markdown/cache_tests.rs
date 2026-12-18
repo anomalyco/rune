@@ -168,9 +168,9 @@ fn cache_recent_ring_trims_oversized_capacity_on_trim_and_rest() {
     for i in 0..8 {
         let s = format!("recent ring probe {i}");
         let parsed = parse_full(&s, super::parser::parse_doc_with_refs, false, dialect, None);
-        let mut h = cache.hash_builder.build_hasher();
+        let mut h = FxStreamHasher::new();
         write_src_bytes(&mut h, s.as_bytes());
-        let hash = finish_key_hash(h.clone(), dialect, None);
+        let hash = finish_key_hash(&h, dialect, None);
         let key = CacheKey::new(copy_src_rc(&s), dialect, None, hash);
         let b = bytes::parsed_heap_bytes(&key, &parsed);
         cache.docs.insert(key.clone(), parsed, b);

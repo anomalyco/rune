@@ -2,8 +2,7 @@
 
 #[cfg(test)]
 use std::cell::Cell;
-use std::collections::hash_map::{DefaultHasher, RandomState};
-use std::hash::{BuildHasher, Hash, Hasher};
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use super::super::Dialect;
@@ -15,7 +14,7 @@ pub(super) const RECENT: usize = 4;
 
 #[cfg(test)]
 thread_local! {
-    /// Total source bytes fed into `DefaultHasher` for cache keys (for stream-cost tests).
+    /// Total source bytes fed into `FxStreamHasher` for cache keys (for stream-cost tests).
     pub(super) static HASHED_SRC_BYTES: Cell<usize> = const { Cell::new(0) };
     /// Total prefix/source bytes compared during cache prefix `starts_with` and key equality checks.
     pub(super) static PREFIX_COMPARED_BYTES: Cell<usize> = const { Cell::new(0) };
@@ -65,14 +64,13 @@ pub(super) struct LookupKey<'a> {
 impl<'a> LookupKey<'a> {
     #[inline]
     pub(super) fn build(
-        builder: &RandomState,
         src: &'a str,
         dialect: Dialect,
         transform_id: Option<(u64, u64)>,
     ) -> Self {
-        let mut h = builder.build_hasher();
+        let mut h = FxStreamHasher::new();
         write_src_bytes(&mut h, src.as_bytes());
-        let hash = finish_key_hash(h, dialect, transform_id);
+        let hash = finish_key_hash(&h, dialect, transform_id);
         Self { src, dialect, transform_id, hash }
     }
 }
@@ -137,27 +135,123 @@ impl<'a> std::borrow::Borrow<dyn CacheLookup + 'a> for CacheKey {
     }
 }
 
-/// Feeds raw source bytes into `DefaultHasher` without a length prefix; `LookupKey::build` and
-/// incremental `RecentEntry` extension rely on `DefaultHasher::write` (SipHash-1-3) being
+/// Multiplicative mixing constant matching `rune_motion::Fx`.
+const FX_K: u64 = 0x517c_c1b7_2722_0a95;
+
+#[inline]
+const fn fx_mix_word(state: u64, word: u64) -> u64 {
+    (state.rotate_left(5) ^ word).wrapping_mul(FX_K)
+}
+
+#[inline]
+const fn fx_finalize(mut state: u64) -> u64 {
+    state ^= state >> 30;
+    state = state.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    state ^= state >> 27;
+    state = state.wrapping_mul(0x94d0_49bb_1331_11eb);
+    state ^ (state >> 31)
+}
+
+/// Deterministic, chunk-invariant 64-bit streaming Fx hasher (16 bytes on native and `wasm32`).
+///
+/// Buffers fewer than 8 trailing bytes between calls and folds every complete 8-byte little-endian
+/// word with `rune_motion::Fx`'s multiply-xor step, so `write_bytes(a); write_bytes(b)` yields the
+/// exact same state as `write_bytes(a + b)` across arbitrary byte splits.
+#[derive(Clone, Copy)]
+pub(super) struct FxStreamHasher {
+    state: u64,
+    tail: [u8; 7],
+    tail_len: u8,
+}
+
+impl Default for FxStreamHasher {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FxStreamHasher {
+    #[inline]
+    pub(super) const fn new() -> Self {
+        Self { state: FX_K, tail: [0; 7], tail_len: 0 }
+    }
+
+    #[inline]
+    pub(super) fn write_bytes(&mut self, mut bytes: &[u8]) {
+        let len = self.tail_len as usize;
+        if len > 0 {
+            let need = 8 - len;
+            if bytes.len() < need {
+                self.tail[len..len + bytes.len()].copy_from_slice(bytes);
+                self.tail_len = (len + bytes.len()) as u8;
+                return;
+            }
+            let mut block = [0u8; 8];
+            block[..len].copy_from_slice(&self.tail[..len]);
+            block[len..].copy_from_slice(&bytes[..need]);
+            self.state = fx_mix_word(self.state, u64::from_le_bytes(block));
+            self.tail_len = 0;
+            bytes = &bytes[need..];
+        }
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let word = u64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            self.state = fx_mix_word(self.state, word);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            self.tail[..rem.len()].copy_from_slice(rem);
+            self.tail_len = rem.len() as u8;
+        }
+    }
+
+    /// Finalizes the key hash without mutating `self` so a remembered `RecentEntry::src_hasher`
+    /// stays valid for subsequent suffix appends.
+    #[inline]
+    pub(super) fn finish_key_hash(&self, dialect: Dialect, transform_id: Option<(u64, u64)>) -> u64 {
+        let mut state = self.state;
+        // 0xff cannot occur in valid UTF-8, matching std's str::hash delimiter.
+        let tail_len = self.tail_len as usize;
+        let mut tail_block = [0u8; 8];
+        tail_block[..tail_len].copy_from_slice(&self.tail[..tail_len]);
+        tail_block[tail_len] = 0xff;
+        state = fx_mix_word(state, u64::from_le_bytes(tail_block));
+        let Dialect { autolink, autolink_code, hard_breaks, html_as_text, math_allow_suffix } = dialect;
+        let dialect_bits = u64::from(autolink)
+            | (u64::from(autolink_code) << 1)
+            | (u64::from(hard_breaks) << 2)
+            | (u64::from(html_as_text) << 3)
+            | (u64::from(math_allow_suffix) << 4);
+        let meta = u64::from(self.tail_len) | (dialect_bits << 8) | (u64::from(transform_id.is_some()) << 16);
+        state = fx_mix_word(state, meta);
+        if let Some((lo, hi)) = transform_id {
+            state = fx_mix_word(state, lo);
+            state = fx_mix_word(state, hi);
+        }
+        fx_finalize(state)
+    }
+}
+
+/// Feeds raw source bytes into `FxStreamHasher` without a length prefix; `LookupKey::build` and
+/// incremental `RecentEntry` extension rely on `FxStreamHasher::write_bytes` being
 /// chunk-invariant across arbitrary split boundaries.
 #[inline]
-pub(super) fn write_src_bytes(hasher: &mut DefaultHasher, bytes: &[u8]) {
+pub(super) fn write_src_bytes(hasher: &mut FxStreamHasher, bytes: &[u8]) {
     #[cfg(test)]
     HASHED_SRC_BYTES.with(|n| n.set(n.get() + bytes.len()));
-    hasher.write(bytes);
+    hasher.write_bytes(bytes);
 }
 
 #[inline]
 pub(super) fn finish_key_hash(
-    mut src_hasher: DefaultHasher,
+    src_hasher: &FxStreamHasher,
     dialect: Dialect,
     transform_id: Option<(u64, u64)>,
 ) -> u64 {
-    // 0xff cannot occur in valid UTF-8, matching std's str::hash delimiter.
-    src_hasher.write_u8(0xff);
-    dialect.hash(&mut src_hasher);
-    transform_id.hash(&mut src_hasher);
-    src_hasher.finish()
+    src_hasher.finish_key_hash(dialect, transform_id)
 }
 
 /// `src.starts_with(prefix)` with test-only byte accounting for streaming prefix-compare cost.
@@ -197,11 +291,11 @@ pub(super) fn prefix_spot_match(src: &[u8], prefix: &[u8]) -> bool {
     n == 0 || (src.len() >= n && src[n - 1] == prefix[n - 1] && src[0] == prefix[0] && src[n / 2] == prefix[n / 2])
 }
 
-/// Recent cache key paired with its mid-stream `DefaultHasher` over `key.src` bytes so append-only
+/// Recent cache key paired with its mid-stream `FxStreamHasher` over `key.src` bytes so append-only
 /// growth hashes only the newly appended suffix in `O(delta)`.
 pub(super) struct RecentEntry {
     pub(super) key: CacheKey,
-    pub(super) src_hasher: DefaultHasher,
+    pub(super) src_hasher: FxStreamHasher,
 }
 
 /// Explicit slot state so prefixes already removed before extension are skipped post-parse.
@@ -229,5 +323,70 @@ impl Candidates {
             self.slots[self.len] = CandidateSlot::Pending(key);
             self.len += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Dialect, FxStreamHasher, HASHED_SRC_BYTES, finish_key_hash, write_src_bytes};
+    use std::cell::Cell;
+
+    #[test]
+    fn fx_stream_hasher_is_chunk_invariant_and_non_mutating() {
+        assert_eq!(std::mem::size_of::<FxStreamHasher>(), 16);
+        let data: Vec<u8> = (0usize..257).map(|i| ((i.wrapping_mul(73).wrapping_add(19)) & 0xff) as u8).collect();
+        let dialect = Dialect::default();
+        let alt_dialect = Dialect::new().hard_breaks(true).html_as_text(true);
+        let transform_id = Some((0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210));
+        let pattern = [0usize, 1, 2, 0, 3, 7, 8, 9, 1, 13, 16, 4];
+
+        for len in 0..=257 {
+            let slice = &data[..len];
+            let mut whole = FxStreamHasher::new();
+            whole.write_bytes(slice);
+            let want = whole.finish_key_hash(dialect, transform_id);
+            assert_eq!(finish_key_hash(&whole, dialect, transform_id), want);
+
+            for step in [1usize, 2, 3, 7, 8, 9] {
+                let mut h = FxStreamHasher::new();
+                for chunk in slice.chunks(step) {
+                    h.write_bytes(chunk);
+                }
+                assert_eq!(h.finish_key_hash(dialect, transform_id), want, "len={len} step={step}");
+            }
+
+            let mut mixed = FxStreamHasher::new();
+            let mut pos = 0usize;
+            let mut pi = 0usize;
+            while pos < slice.len() {
+                let take = pattern[pi % pattern.len()].min(slice.len() - pos);
+                mixed.write_bytes(&slice[pos..pos + take]);
+                if pi == 3 {
+                    // Finishing mid-stream must not perturb state for the remaining suffix.
+                    let _ = mixed.finish_key_hash(alt_dialect, None);
+                    let _ = mixed.finish_key_hash(dialect, Some((1, 2)));
+                }
+                pos += take;
+                pi += 1;
+            }
+            assert_eq!(mixed.finish_key_hash(dialect, transform_id), want, "len={len} mixed");
+        }
+
+        let empty = FxStreamHasher::default().finish_key_hash(dialect, None);
+        let mut zeros = FxStreamHasher::new();
+        zeros.write_bytes(&[0u8; 8]);
+        assert_ne!(empty, zeros.finish_key_hash(dialect, None));
+        assert_ne!(empty, FxStreamHasher::new().finish_key_hash(alt_dialect, None));
+        assert_ne!(empty, FxStreamHasher::new().finish_key_hash(dialect, Some((0, 0))));
+        assert_ne!(
+            FxStreamHasher::new().finish_key_hash(dialect, Some((0, 0))),
+            FxStreamHasher::new().finish_key_hash(dialect, Some((1, 0))),
+        );
+
+        let before = HASHED_SRC_BYTES.with(Cell::get);
+        let mut counted = FxStreamHasher::new();
+        write_src_bytes(&mut counted, b"hello ");
+        write_src_bytes(&mut counted, b"world!");
+        assert_eq!(HASHED_SRC_BYTES.with(Cell::get) - before, 12);
     }
 }

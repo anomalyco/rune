@@ -3,6 +3,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::rc::Rc;
 
 use super::copy::CopySide;
@@ -188,7 +189,7 @@ pub struct DiffState {
     wrap: bool,
     only: Option<usize>,
     annotations: Vec<Annotation>,
-    by_line: HashMap<(u32, Side, u32), Vec<u32>>,
+    by_line: HashMap<(u32, Side, u32), Vec<u32>, BuildHasherDefault<rune_motion::Fx>>,
     lines: LineSelection<DiffLine>,
     cursor: Option<DiffLine>,
     cursor_side: Side,
@@ -198,7 +199,7 @@ pub struct DiffState {
     highlighter: Highlighter,
     highlight_provider: Option<Rc<dyn DiffHighlightProvider>>,
     chunks: RefCell<ChunkCache>,
-    attached_texts: HashMap<usize, AttachedText>,
+    attached_texts: HashMap<usize, AttachedText, BuildHasherDefault<rune_motion::Fx>>,
     side_lines: Vec<Vec<[Vec<u32>; 2]>>,
     hunks_ordered: Vec<[bool; 2]>,
     monotonic: Vec<bool>,
@@ -259,7 +260,7 @@ impl DiffState {
             wrap: false,
             only: None,
             annotations: Vec::new(),
-            by_line: HashMap::new(),
+            by_line: HashMap::default(),
             lines: LineSelection::default(),
             cursor: None,
             cursor_side: Side::New,
@@ -269,7 +270,7 @@ impl DiffState {
             highlighter: Highlighter::builtin(),
             highlight_provider: None,
             chunks: RefCell::new(ChunkCache::default()),
-            attached_texts: HashMap::new(),
+            attached_texts: HashMap::default(),
             side_lines: Vec::new(),
             hunks_ordered: Vec::new(),
             monotonic: Vec::new(),

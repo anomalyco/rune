@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::rc::Rc;
 
 use rune::{Align, Color, Cursor, El, el, icon, row, text};
@@ -50,7 +50,7 @@ pub(super) fn resolve_row_height(
 /// Builds a lazy per-column custom header resolver giving `header_el` precedence over
 /// `header_cell`, invoked only for mounted columns.
 pub(super) fn resolve_header_fn<'a, S>(
-    header_els: &'a mut HashMap<String, El>,
+    header_els: &'a mut HashMap<String, El, BuildHasherDefault<rune_motion::Fx>>,
     header_cell: Option<&'a HeaderCellFn<S>>,
     s: &'a S,
     k: &'a Kit,

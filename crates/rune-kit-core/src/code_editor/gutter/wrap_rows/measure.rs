@@ -1,6 +1,7 @@
 //! Parley measurement helpers, incremental metric splicing, modal height rebasing, and full fallback.
 
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::ops::Range;
 
 use rune::text::RichLayoutOptions;
@@ -81,7 +82,7 @@ fn push_override_if_needed(
     }
 }
 
-fn pick_modal_bits(counts: HashMap<u32, usize>, fallback: f32) -> f32 {
+fn pick_modal_bits(counts: HashMap<u32, usize, BuildHasherDefault<rune_motion::Fx>>, fallback: f32) -> f32 {
     let fb = height_bits(fallback);
     counts
         .into_iter()
@@ -107,7 +108,7 @@ fn rebase_overrides(
     if overrides.is_empty() || is_strict_majority_default(line_count, overrides.len(), old_default) {
         return;
     }
-    let mut counts: HashMap<u32, usize> = HashMap::new();
+    let mut counts: HashMap<u32, usize, BuildHasherDefault<rune_motion::Fx>> = HashMap::default();
     let non_overridden = line_count.saturating_sub(overrides.len());
     if non_overridden > 0 && old_default.is_finite() && old_default > 0.0 {
         counts.insert(height_bits(old_default), non_overridden);
@@ -188,7 +189,7 @@ struct StreamingMetricsBuilder {
     overflow: Vec<(u32, u32)>,
     base_h: Option<f32>,
     base_count: usize,
-    extra_counts: Option<HashMap<u32, usize>>,
+    extra_counts: Option<HashMap<u32, usize, BuildHasherDefault<rune_motion::Fx>>>,
     /// Sorted exact-bit deviations from `((vis * base_h) as f32, base_h)`.
     deviations: Vec<(u32, f32, f32)>,
 }
@@ -270,7 +271,7 @@ impl StreamingMetricsBuilder {
             if height_bits(fh) == height_bits(base) {
                 self.base_count += 1;
             } else {
-                *self.extra_counts.get_or_insert_with(HashMap::new).entry(height_bits(fh)).or_insert(0) += 1;
+                *self.extra_counts.get_or_insert_default().entry(height_bits(fh)).or_insert(0) += 1;
             }
         }
 
