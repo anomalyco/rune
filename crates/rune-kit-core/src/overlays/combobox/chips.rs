@@ -19,6 +19,8 @@ pub(super) struct MultiTriggerSpec<'a> {
     pub(super) disabled: bool,
     pub(super) invalid: bool,
     pub(super) read_only: bool,
+    pub(super) plain: bool,
+    pub(super) chip_tab_stops: bool,
     pub(super) fill: bool,
     pub(super) width: f32,
     pub(super) label: Option<&'a str>,
@@ -163,7 +165,8 @@ pub(super) fn build_multi_trigger(
                 .label(label)
                 .disabled(spec.disabled)
                 .focusable(!spec.disabled)
-                .tab_index(-1)
+                .tab_index(if !spec.disabled && spec.chip_tab_stops { 0 } else { -1 })
+                .tab_always(!spec.disabled && spec.chip_tab_stops)
                 .keyboard_focus_only();
             if !spec.disabled {
                 chip = chip.focus_ring(1.5, 0.0, c.border_focus).focus_ring_always();
@@ -211,7 +214,7 @@ pub(super) fn build_multi_trigger(
         t = t.read_only(true);
     }
     if !spec.disabled && !spec.selected.is_empty() {
-        t = bind.bind_trigger_chip_key(t, spec.key.to_owned(), selected_rc, read_only);
+        t = bind.bind_trigger_chip_key(t, spec.key.to_owned(), selected_rc, trigger_value.clone(), read_only);
     }
     if let Some(val) = trigger_value {
         t = t.a11y_value(val);
@@ -220,7 +223,7 @@ pub(super) fn build_multi_trigger(
         t.no_focus_ring()
     } else if let Some(highlight) = k.forced {
         t.focus_within_ring(2.0, 2.0, highlight)
-    } else if show_invalid {
+    } else if show_invalid || spec.plain {
         t.no_focus_ring()
     } else {
         t.focus_within_ring(m.focus_width, m.focus_offset, c.border_focus).focus_within_flat()
@@ -232,5 +235,5 @@ pub(super) fn build_multi_trigger(
     } else {
         State::Rest
     };
-    crate::controls::text_input::shell(k, t, shell_state, show_invalid, false)
+    crate::controls::text_input::field_shell(k, t, spec.plain, shell_state, show_invalid, false)
 }
