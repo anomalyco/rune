@@ -631,16 +631,22 @@ pub(crate) fn get_matches_from(
 /// Returns matching descendants strictly before `current` within `collection` (or within
 /// `current`'s filtered parent when `limit_scope` is `true`).
 ///
-/// Matches `Collection.xml` and `atk-adaptor`'s `collection-adaptor.c`, where `GetMatchesTo`
-/// scopes by `limit_scope` (`parent` vs `collection`) and `traverse` across all three
-/// `TreeTraversalType` values.
+/// Matches GNOME `at-spi2-core`'s `atk-adaptor/adaptors/collection-adaptor.c`:
+/// - `TreeTraversalType::InOrder` (`GetMatchesInBackOrder`) walks backward from `current` toward
+///   the scope root, stopping after `count` matches when `count > 0`, and reverses only for
+///   `ReverseCanonical` / `ReverseFlow` (so `Canonical` / `Flow` returns matches nearest-first).
+/// - `RestrictChildren` and `RestrictSibling` (`GetMatchesTo`) walk forward from the scope root
+///   up to `current`, stopping after `count` matches when `count > 0`, and reverse for
+///   `Canonical` / `Flow` (matching `return_and_free_array(..., sortby != REVERSE_CANONICAL)`).
+/// - Honors `limit_scope` and `traverse` across all three traversal modes so `InOrder` queries
+///   never escape the requested parent scope or descend when `traverse == false`.
 pub(crate) fn get_matches_to(
     collection: NodeRef<'_>,
     current: NodeRef<'_>,
     is_window_focused: bool,
     rule: &MatchRule,
     sortby: SortOrder,
-    _tree_limit: TreeTraversalType,
+    tree_limit: TreeTraversalType,
     limit_scope: bool,
     count: i32,
     traverse: bool,
@@ -666,34 +672,41 @@ pub(crate) fn get_matches_to(
             .map(|(c, _)| c.id())
             .collect::<HashSet<_>>()
     };
-    match direction {
-        Direction::Forward => {
-            let anc = ancestors();
-            walk.push_forward(children_of(scope), traverse, Some(current.id()), Some(&anc));
-        }
-        Direction::Reverse if !traverse => {
-            let anc = ancestors();
-            let mut direct = Vec::new();
-            for child in scope.filtered_children(&filter) {
-                if child.id() == current.id() {
-                    break;
+    match tree_limit {
+        TreeTraversalType::InOrder => {
+            if !traverse {
+                let anc = ancestors();
+                let mut direct = Vec::new();
+                for child in scope.filtered_children(&filter) {
+                    if child.id() == current.id() {
+                        break;
+                    }
+                    direct.push(child);
+                    if anc.contains(&child.id()) {
+                        break;
+                    }
                 }
-                direct.push(child);
-                if anc.contains(&child.id()) {
-                    break;
+                walk.push_reverse(direct, false);
+            } else {
+                for &(child, par) in scoped {
+                    if walk.is_full() {
+                        break;
+                    }
+                    walk.push_reverse(preceding_siblings(child, par), true);
+                    if par.id() != scope.id() {
+                        walk.try_visit(&par);
+                    }
                 }
             }
-            walk.push_reverse(direct, false);
+            if direction == Direction::Reverse {
+                walk.out.reverse();
+            }
         }
-        Direction::Reverse => {
-            for &(child, par) in scoped {
-                if walk.is_full() {
-                    break;
-                }
-                walk.push_reverse(preceding_siblings(child, par), true);
-                if par.id() != scope.id() {
-                    walk.try_visit(&par);
-                }
+        TreeTraversalType::RestrictChildren | TreeTraversalType::RestrictSibling => {
+            let anc = ancestors();
+            walk.push_forward(children_of(scope), traverse, Some(current.id()), Some(&anc));
+            if direction == Direction::Forward {
+                walk.out.reverse();
             }
         }
     }

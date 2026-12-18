@@ -208,6 +208,13 @@ fn call_active(iface: &CollectionInterface) -> fdo::Result<EncodedBody> {
     iface.dispatch("GetActiveDescendant", &mut Decoder::new(&[], false, &[]))
 }
 
+fn err_name<T>(res: fdo::Result<T>) -> String {
+    match res {
+        Err(err) => err.name.into_owned(),
+        Ok(_) => panic!("expected Err"),
+    }
+}
+
 fn raw_get_matches(state_mt: i32, attrs: &[(&str, &str)], attr_mt: i32) -> Vec<u8> {
     let map: BTreeMap<&str, &str> = attrs.iter().copied().collect();
     let empty_i: &[i32] = &[];
@@ -326,14 +333,18 @@ fn collection_interface_advertised_on_container_roles_only() {
 
     let btn = CollectionInterface::new(":1.1".to_owned(), adapter.platform_node(NodeId(leaf0)));
     assert_eq!(
-        call_matches(&btn, &MatchRule::default(), S::Canonical as u32, 0, true)
-            .unwrap_err()
-            .name,
+        err_name(call_matches(
+            &btn,
+            &MatchRule::default(),
+            S::Canonical as u32,
+            0,
+            true
+        )),
         fdo::ERR_UNKNOWN_OBJECT
     );
-    assert_eq!(call_active(&btn).unwrap_err().name, fdo::ERR_UNKNOWN_OBJECT);
+    assert_eq!(err_name(call_active(&btn)), fdo::ERR_UNKNOWN_OBJECT);
     assert_eq!(
-        btn.get_property("version").unwrap().unwrap_err().name,
+        err_name(btn.get_property("version").unwrap()),
         fdo::ERR_UNKNOWN_OBJECT
     );
 }
@@ -392,32 +403,43 @@ fn collection_wire_signatures_introspection_and_validation() {
 
     let mut empty = Decoder::new(&[], false, &[]);
     assert_eq!(
-        iface.dispatch("Unknown", &mut empty).unwrap_err().name,
+        err_name(iface.dispatch("Unknown", &mut empty)),
         fdo::ERR_UNKNOWN_METHOD
     );
 
     let bad_mt = raw_get_matches(99, &[], 1);
-    let err = iface
-        .dispatch("GetMatches", &mut Decoder::new(&bad_mt, false, &[]))
-        .unwrap_err();
-    assert_eq!(err.name, fdo::ERR_INVALID_ARGS);
     assert_eq!(
-        call_matches(&iface, &MatchRule::default(), 99, 0, true)
-            .unwrap_err()
-            .name,
+        err_name(iface.dispatch("GetMatches", &mut Decoder::new(&bad_mt, false, &[]))),
+        fdo::ERR_INVALID_ARGS
+    );
+    assert_eq!(
+        err_name(call_matches(&iface, &MatchRule::default(), 99, 0, true)),
         fdo::ERR_INVALID_ARGS
     );
     let p4 = node_path(&adapter, 4);
     assert_eq!(
-        call_from(&iface, &p4, &MatchRule::default(), 1, 99, 0, true)
-            .unwrap_err()
-            .name,
+        err_name(call_from(
+            &iface,
+            &p4,
+            &MatchRule::default(),
+            1,
+            99,
+            0,
+            true
+        )),
         fdo::ERR_INVALID_ARGS
     );
     assert_eq!(
-        call_to(&iface, &p4, &MatchRule::default(), 1, 99, false, 0, true)
-            .unwrap_err()
-            .name,
+        err_name(call_to(
+            &iface,
+            &p4,
+            &MatchRule::default(),
+            1,
+            99,
+            false,
+            0,
+            true
+        )),
         fdo::ERR_INVALID_ARGS
     );
 
@@ -651,23 +673,75 @@ fn collection_get_matches_from_and_to_and_bounds() {
     assert_eq!(from(3, S::Canonical, T::InOrder, 0, false), [6, 9]);
     assert_eq!(from(2, S::Canonical, T::InOrder, 0, false), [3, 6, 9]);
 
-    assert_eq!(to(8, S::Canonical, T::InOrder, true, 0, true), [7]);
-    assert_eq!(to(8, S::Canonical, T::RestrictChildren, true, 0, true), [7]);
-    assert_eq!(to(8, S::Canonical, T::RestrictSibling, true, 0, true), [7]);
+    // `InOrder` walks backward from `current` (matching `atk-adaptor`'s `GetMatchesInBackOrder`):
+    // `count = 1` returns the immediately preceding node `[7]` (not `[3]`), `Canonical` / `Flow`
+    // stays nearest-first, and `ReverseCanonical` / `ReverseFlow` reverses the collected slice.
+    assert_eq!(to(8, S::Canonical, T::InOrder, false, 1, true), [7]);
+    assert_eq!(to(8, S::Canonical, T::InOrder, false, 2, true), [7, 6]);
     assert_eq!(
         to(8, S::Canonical, T::InOrder, false, 0, true),
-        [3, 4, 5, 6, 7]
+        [7, 6, 5, 4, 3]
     );
+    assert_eq!(to(8, S::Flow, T::InOrder, false, 2, true), [7, 6]);
+    assert_eq!(to(8, S::ReverseCanonical, T::InOrder, false, 1, true), [7]);
     assert_eq!(
         to(8, S::ReverseCanonical, T::InOrder, false, 2, true),
-        [7, 6]
+        [6, 7]
     );
+    assert_eq!(
+        to(8, S::ReverseCanonical, T::InOrder, false, 0, true),
+        [3, 4, 5, 6, 7]
+    );
+    assert_eq!(to(8, S::ReverseFlow, T::InOrder, false, 2, true), [6, 7]);
+    assert_eq!(to(8, S::Canonical, T::InOrder, true, 0, true), [7]);
+    assert_eq!(to(8, S::Canonical, T::InOrder, true, 2, true), [7]);
+    assert_eq!(to(9, S::Canonical, T::InOrder, true, 2, true), [8, 7]);
+
+    // `RestrictChildren` and `RestrictSibling` collect forward from the scope root up to
+    // `current` and reverse only for `Canonical` / `Flow` (matching `atk-adaptor`'s `GetMatchesTo`).
+    assert_eq!(
+        to(8, S::Canonical, T::RestrictChildren, false, 1, true),
+        [3]
+    );
+    assert_eq!(
+        to(8, S::Canonical, T::RestrictChildren, false, 2, true),
+        [4, 3]
+    );
+    assert_eq!(
+        to(8, S::Canonical, T::RestrictChildren, false, 0, true),
+        [7, 6, 5, 4, 3]
+    );
+    assert_eq!(
+        to(8, S::ReverseCanonical, T::RestrictSibling, false, 2, true),
+        [3, 4]
+    );
+    assert_eq!(
+        to(8, S::ReverseCanonical, T::RestrictSibling, false, 0, true),
+        [3, 4, 5, 6, 7]
+    );
+    assert_eq!(to(8, S::Canonical, T::RestrictChildren, true, 0, true), [7]);
+    assert_eq!(to(8, S::Canonical, T::RestrictSibling, true, 0, true), [7]);
+
     // Shallow `GetMatchesTo` includes ancestor `SecB(6)` and stops before later sibling `SecC(9)`.
-    assert_eq!(to(8, S::Canonical, T::InOrder, false, 0, false), [3, 6]);
+    assert_eq!(to(8, S::Canonical, T::InOrder, false, 1, false), [6]);
+    assert_eq!(to(8, S::Canonical, T::InOrder, false, 0, false), [6, 3]);
     assert_eq!(
         to(8, S::ReverseCanonical, T::InOrder, false, 0, false),
+        [3, 6]
+    );
+    assert_eq!(
+        to(8, S::Canonical, T::RestrictChildren, false, 1, false),
+        [3]
+    );
+    assert_eq!(
+        to(8, S::Canonical, T::RestrictChildren, false, 0, false),
         [6, 3]
     );
+    assert_eq!(
+        to(8, S::ReverseCanonical, T::RestrictSibling, false, 0, false),
+        [3, 6]
+    );
+    assert!(to(3, S::Canonical, T::InOrder, false, 0, true).is_empty());
     assert!(to(2, S::Canonical, T::InOrder, false, 0, true).is_empty());
     // Node outside `Doc(2)` returns empty rather than leaking siblings.
     assert!(from(1, S::Canonical, T::InOrder, 0, true).is_empty());
@@ -685,15 +759,11 @@ fn collection_get_matches_from_and_to_and_bounds() {
         ObjectPath::from_static("/org/a11y/atspi/null"),
     ] {
         assert_eq!(
-            call_from(&iface, &bad, &all, 1, 2, 0, true)
-                .unwrap_err()
-                .name,
+            err_name(call_from(&iface, &bad, &all, 1, 2, 0, true)),
             fdo::ERR_UNKNOWN_OBJECT
         );
         assert_eq!(
-            call_to(&iface, &bad, &all, 1, 2, false, 0, true)
-                .unwrap_err()
-                .name,
+            err_name(call_to(&iface, &bad, &all, 1, 2, false, 0, true)),
             fdo::ERR_UNKNOWN_OBJECT
         );
     }
@@ -746,19 +816,20 @@ fn collection_get_active_descendant_and_defunct() {
     let stale = node_path(&adapter, 4);
     drop(adapter);
     assert_eq!(
-        call_matches(&tree_if, &MatchRule::default(), 1, 0, true)
-            .unwrap_err()
-            .name,
+        err_name(call_matches(&tree_if, &MatchRule::default(), 1, 0, true)),
         fdo::ERR_UNKNOWN_OBJECT
     );
+    assert_eq!(err_name(call_active(&tree_if)), fdo::ERR_UNKNOWN_OBJECT);
     assert_eq!(
-        call_active(&tree_if).unwrap_err().name,
-        fdo::ERR_UNKNOWN_OBJECT
-    );
-    assert_eq!(
-        call_from(&tree_if, &stale, &MatchRule::default(), 1, 2, 0, true)
-            .unwrap_err()
-            .name,
+        err_name(call_from(
+            &tree_if,
+            &stale,
+            &MatchRule::default(),
+            1,
+            2,
+            0,
+            true
+        )),
         fdo::ERR_UNKNOWN_OBJECT
     );
 }
