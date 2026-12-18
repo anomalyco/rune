@@ -459,6 +459,10 @@ impl Markdown {
             .selection_group(self.selectable)
         });
         let root = if self.streaming && !self.streaming_motion { root.instant_changes() } else { root };
+        let copy_html = self.copy_html;
+        let plain_fallback = move |sel: &rune::TextSelection| {
+            (!copy_html && (!sel.text().is_empty() || sel.truncated())).then(|| sel.text().to_owned())
+        };
         let root = if let Some(copy_src) = copy_src {
             let names = if chunked || (windowed_blocks && keys.is_empty()) {
                 Vec::new()
@@ -469,13 +473,19 @@ impl Markdown {
                 // Detach from `Parsed`'s `Rc<Vec<usize>>` so streaming appends keep strong count 1.
                 let starts_copy: Box<[usize]> = starts.as_slice().into();
                 root.selection_copy(move |sel| {
-                    copy_src.with_str(|s| source_copy(s, &starts_copy, &names, false, true, sel))
+                    copy_src
+                        .with_str(|s| source_copy(s, &starts_copy, &names, false, true, sel))
+                        .or_else(|| plain_fallback(sel))
                 })
             } else {
-                root.selection_copy(move |sel| copy_src.with_str(|s| source_copy(s, &starts, &names, chunked, false, sel)))
+                root.selection_copy(move |sel| {
+                    copy_src
+                        .with_str(|s| source_copy(s, &starts, &names, chunked, false, sel))
+                        .or_else(|| plain_fallback(sel))
+                })
             }
-        } else if self.selectable && !self.copy_html {
-            root.selection_copy(|sel| Some(sel.text().to_owned()))
+        } else if self.selectable && !copy_html {
+            root.selection_copy(plain_fallback)
         } else {
             root
         };

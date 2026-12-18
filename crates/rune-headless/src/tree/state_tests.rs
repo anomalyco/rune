@@ -605,3 +605,49 @@ fn disabled_nodes_are_skipped_by_click_selection_navigation_and_typeahead() {
     let _el = ext.apply(row());
     let _from_row = TreeItemAriaExt::from_row(&st.row(1).unwrap().1).apply(row());
 }
+
+#[test]
+fn right_and_left_arrow_navigation_stays_within_branch_when_children_or_parent_disabled() {
+    let mut st = TreeState::new();
+    assert!(st.insert(None, "before".into(), false));
+    assert!(st.insert(None, "parent".into(), true));
+    assert!(st.insert(Some("parent"), "only_child".into(), false));
+    assert!(st.insert(None, "after".into(), false));
+    assert!(st.set_disabled("only_child", true));
+
+    let mut tx = Tx::default();
+    let key = |k: Key| KeyEvent { key: k, mods: Mods::NONE };
+    assert!(st.click("parent", Mods::NONE));
+    // Right expands "parent"; pressing Right again must stay on "parent" instead of jumping to "after".
+    assert_eq!(st.handle_key_with_default_labels(&key(Key::Right), &mut tx), TreeKey::Handled);
+    assert!(st.is_expanded("parent"));
+    assert_eq!(st.cursor(), Some("parent"));
+    assert_eq!(st.handle_key_with_default_labels(&key(Key::Right), &mut tx), TreeKey::Handled);
+    assert_eq!(st.cursor(), Some("parent"));
+
+    // Adding an enabled second child lets Right skip the disabled first child inside the branch.
+    assert!(st.insert(Some("parent"), "enabled_child".into(), false));
+    assert_eq!(st.handle_key_with_default_labels(&key(Key::Right), &mut tx), TreeKey::Handled);
+    assert_eq!(st.cursor(), Some("enabled_child"));
+
+    // Disabling "parent" makes Left stay on "enabled_child" instead of jumping to sibling "before".
+    assert!(st.set_disabled("parent", true));
+    assert_eq!(st.handle_key_with_default_labels(&key(Key::Left), &mut tx), TreeKey::Handled);
+    assert_eq!(st.cursor(), Some("enabled_child"));
+
+    // When an enabled grandparent exists, Left skips the disabled parent directly to the grandparent.
+    let mut nested = TreeState::new();
+    assert!(nested.insert(None, "prev_root".into(), false));
+    assert!(nested.insert(None, "gp".into(), true));
+    assert!(nested.insert(Some("gp"), "mid".into(), true));
+    assert!(nested.insert(Some("mid"), "leaf".into(), false));
+    assert!(nested.click("gp", Mods::NONE));
+    assert_eq!(nested.handle_key_with_default_labels(&key(Key::Right), &mut tx), TreeKey::Handled);
+    assert_eq!(nested.handle_key_with_default_labels(&key(Key::Right), &mut tx), TreeKey::Handled);
+    assert_eq!(nested.handle_key_with_default_labels(&key(Key::Right), &mut tx), TreeKey::Handled);
+    assert_eq!(nested.handle_key_with_default_labels(&key(Key::Right), &mut tx), TreeKey::Handled);
+    assert_eq!(nested.cursor(), Some("leaf"));
+    assert!(nested.set_disabled("mid", true));
+    assert_eq!(nested.handle_key_with_default_labels(&key(Key::Left), &mut tx), TreeKey::Handled);
+    assert_eq!(nested.cursor(), Some("gp"));
+}

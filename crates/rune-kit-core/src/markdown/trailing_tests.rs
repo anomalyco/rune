@@ -252,6 +252,7 @@ fn windowed_markdown_attaches_trailing_and_copy_html_toggle() {
     fn win_view(s: &WinState, _: &mut Cx<WinState>) -> El {
         col().w(360.0).h(400.0).child(
             Markdown::new(s.src.clone())
+                .windowed(true)
                 .mono_tab_columns(NonZeroU8::new(2).expect("non-zero"))
                 .trailing_on_last_line(8.0, text("12:34").key("win-ts").font(meta_style()))
                 .render(&s.style)
@@ -265,26 +266,32 @@ fn windowed_markdown_attaches_trailing_and_copy_html_toggle() {
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
+    assert!(
+        rt.elements().iter().any(|e| e.key.as_deref() == Some("vblocks")),
+        "windowed markdown should mount vblocks",
+    );
     let ts_rect = find_rect(&rt, "win-ts").expect("windowed trailing element mounted");
     let md_rect = find_rect(&rt, "win-md").expect("windowed markdown rect");
     assert!(ts_rect[0] >= md_rect[0] && ts_rect[2] > 0.0, "ts={ts_rect:?} md={md_rect:?}");
 
     struct CopyState {
         style: MarkdownStyle,
+        source: bool,
         html: bool,
     }
     fn copy_view(s: &CopyState, _: &mut Cx<CopyState>) -> El {
         col().w(300.0).h(120.0).child(
             Markdown::new("Hello **world**")
                 .selectable(true)
+                .copy_source(s.source)
                 .copy_html(s.html)
                 .render(&s.style)
                 .key("doc"),
         )
     }
-    let run_copy = |html: bool| {
+    let run_copy = |source: bool, html: bool, partial: bool| {
         let mut r = Runtime::new(
-            CopyState { style: MarkdownStyle::neutral(true), html },
+            CopyState { style: MarkdownStyle::neutral(true), source, html },
             copy_view,
             (320.0, 140.0),
             Env::new(true, 1.0),
@@ -292,7 +299,17 @@ fn windowed_markdown_attaches_trailing_and_copy_html_toggle() {
         let clipboard = rune::clipboard::memory();
         r.use_clipboard(&clipboard);
         r.frame(0.0);
-        r.update(|_, tx| tx.select_all_text("doc"));
+        if partial {
+            let path = r
+                .elements()
+                .into_iter()
+                .find(|e| e.path.ends_with("/b0"))
+                .expect("b0 paragraph")
+                .path;
+            r.update(|_, tx| tx.select_text(path, 6..11));
+        } else {
+            r.update(|_, tx| tx.select_all_text("doc"));
+        }
         r.frame(1.0 / 60.0);
         r.key(rune::KeyEvent { key: rune::Key::Command('c'), mods: rune::Mods::CMD });
         r.frame(1.0 / 60.0);
@@ -300,10 +317,20 @@ fn windowed_markdown_attaches_trailing_and_copy_html_toggle() {
         let html_out = clipboard.content().and_then(|c| c.html().map(str::to_owned));
         (plain, html_out)
     };
-    let (plain_off, html_off) = run_copy(false);
+    let (plain_off, html_off) = run_copy(false, false, false);
     assert_eq!(plain_off, "Hello world");
     assert_eq!(html_off, None);
-    let (plain_on, html_on) = run_copy(true);
+    let (plain_on, html_on) = run_copy(false, true, false);
     assert_eq!(plain_on, "Hello world");
     assert!(html_on.is_some_and(|h| h.contains("<strong>world</strong>")));
+    let (src_off, src_html_off) = run_copy(true, false, false);
+    assert_eq!(src_off, "Hello **world**");
+    assert_eq!(src_html_off, None);
+    // Partial selection inside one block declines source_copy; copy_html(false) must still stay plain-text-only.
+    let (part_off, part_html_off) = run_copy(true, false, true);
+    assert_eq!(part_off, "world");
+    assert_eq!(part_html_off, None);
+    let (part_on, part_html_on) = run_copy(true, true, true);
+    assert_eq!(part_on, "world");
+    assert!(part_html_on.is_some_and(|h| h.contains("<strong>world</strong>")));
 }

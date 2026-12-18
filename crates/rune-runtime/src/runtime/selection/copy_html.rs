@@ -9,6 +9,19 @@ use super::*;
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[doc(hidden)] pub enum Block {
     Heading(usize, u8),
+    Item { list: usize, item: usize, ordered: bool },
+    Cell { table: usize, row: usize, cell: usize, head: bool },
+    Code(usize),
+    Paragraph(usize),
+    /// Pre-serialized block-level HTML emitted from a demoted rich `TextEdit` (`copy_edit`).
+    Raw(usize),
+}
+
+/// Internal block classification carrying task-list checkbox state, table header-row state, and
+/// blockquotes without changing the exported exhaustive [`Block`] enum.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HtmlBlock {
+    Heading(usize, u8),
     Item { list: usize, item: usize, ordered: bool, checked: Option<crate::el::Checked> },
     Cell { table: usize, row: usize, cell: usize, head: bool, head_row: bool },
     Code(usize),
@@ -16,6 +29,19 @@ use super::*;
     Paragraph(usize),
     /// Pre-serialized block-level HTML emitted from a demoted rich `TextEdit` (`copy_edit`).
     Raw(usize),
+}
+
+impl From<Block> for HtmlBlock {
+    fn from(block: Block) -> Self {
+        match block {
+            Block::Heading(i, level) => Self::Heading(i, level),
+            Block::Item { list, item, ordered } => Self::Item { list, item, ordered, checked: None },
+            Block::Cell { table, row, cell, head } => Self::Cell { table, row, cell, head, head_row: head },
+            Block::Code(i) => Self::Code(i),
+            Block::Paragraph(i) => Self::Paragraph(i),
+            Block::Raw(i) => Self::Raw(i),
+        }
+    }
 }
 
 impl RuntimeCore {
@@ -27,7 +53,7 @@ impl RuntimeCore {
         let ranges = self.selection_ranges();
         if ranges.is_empty() { return None; }
         let mut out = String::new();
-        let mut prev: Option<(Block, usize)> = None;
+        let mut prev: Option<(HtmlBlock, usize)> = None;
         // The lists open around the last item, outermost first: (list, item, ordered).
         let mut lists: Vec<(usize, usize, bool)> = Vec::new();
         // Open table section inside the current table (`Some(true)` = thead, `Some(false)` = tbody).
@@ -43,41 +69,41 @@ impl RuntimeCore {
             let mut block = self.block_of(i);
             // A list's markers are the list's own: `<ol>` and `<ul>` draw them.
             if (self.tree.nodes[i].a11y.hidden || self.tree.nodes[i].role() == "list-marker")
-                && matches!(block, Block::Item { .. })
+                && matches!(block, HtmlBlock::Item { .. })
             {
                 continue;
             }
             // A partial slice inside one list item copies as a plain fragment rather than a
             // list item, keeping HTML in agreement with plain text and `Markdown::copy_source`.
             if ranges.len() == 1
-                && matches!(block, Block::Item { .. })
+                && matches!(block, HtmlBlock::Item { .. })
                 && !super::copy_join::is_whole_copied(spec, &(a..b))
             {
-                block = Block::Paragraph(i);
+                block = HtmlBlock::Paragraph(i);
             }
-            if matches!(block, Block::Paragraph(_) | Block::Code(_))
+            if matches!(block, HtmlBlock::Paragraph(_) | HtmlBlock::Code(_))
                 && let Some((rich, model_range)) = spec.copy_edit_model_range(a, b)
             {
                 let rich_html = rich.edit.selected_html_range(model_range);
                 if rich_html.is_empty() {
                     continue;
                 }
-                if let Some((p, _)) = prev.filter(|(p, _)| !matches!(p, Block::Item { .. })) {
+                if let Some((p, _)) = prev.filter(|(p, _)| !matches!(p, HtmlBlock::Item { .. })) {
                     close(&mut out, p, None, &mut table_head);
                 }
                 close_lists(&mut out, &mut lists, 0);
                 append_rich_html(&mut out, &rich_html);
-                prev = Some((Block::Raw(i), i));
+                prev = Some((HtmlBlock::Raw(i), i));
                 continue;
             }
             let inline = inline_html(spec, a, b);
             if inline.trim().is_empty() { continue; }
             if let Some((p, last)) = prev
                 && last + 1 < i
-                && !matches!((p, block), (Block::Cell { table: t1, .. }, Block::Cell { table: t2, .. }) if t1 == t2)
+                && !matches!((p, block), (HtmlBlock::Cell { table: t1, .. }, HtmlBlock::Cell { table: t2, .. }) if t1 == t2)
                 && (last + 1..i).any(|k| self.is_horizontal_rule(k, i))
             {
-                if !matches!(p, Block::Item { .. }) { close(&mut out, p, None, &mut table_head); }
+                if !matches!(p, HtmlBlock::Item { .. }) { close(&mut out, p, None, &mut table_head); }
                 close_lists(&mut out, &mut lists, 0);
                 out.push_str("<hr>");
                 prev = None;
@@ -87,11 +113,11 @@ impl RuntimeCore {
                     if self.beside(last, i) && !out.ends_with(' ') && !inline.starts_with(' ') { out.push(' '); } else if !self.beside(last, i) { out.push_str("<br>"); }
                 }
                 _ => {
-                    if let Some((p, _)) = prev.filter(|(p, _)| !matches!(p, Block::Item { .. })) { close(&mut out, p, Some(block), &mut table_head); }
+                    if let Some((p, _)) = prev.filter(|(p, _)| !matches!(p, HtmlBlock::Item { .. })) { close(&mut out, p, Some(block), &mut table_head); }
                     match block {
                         // A list nested in an item opens inside it; a later item of an outer
                         // list closes the lists inside first.
-                        Block::Item { list, item, ordered, checked } => {
+                        HtmlBlock::Item { list, item, ordered, checked } => {
                             let keep = lists.iter().rposition(|&(l, it, _)| l == list || self.within(list, it)).map_or(0, |k| k + 1);
                             close_lists(&mut out, &mut lists, keep);
                             match lists.last_mut() {
@@ -128,7 +154,7 @@ impl RuntimeCore {
             prev = Some((block, i));
         }
         let (p, _) = prev?;
-        if !matches!(p, Block::Item { .. }) { close(&mut out, p, None, &mut table_head); }
+        if !matches!(p, HtmlBlock::Item { .. }) { close(&mut out, p, None, &mut table_head); }
         close_lists(&mut out, &mut lists, 0);
         Some(out)
     }
@@ -152,7 +178,7 @@ impl RuntimeCore {
         std::iter::successors(self.tree.nodes[j].parent(), |&p| self.tree.nodes[p].parent()).any(|p| p == a)
     }
 
-    fn block_of(&self, i: usize) -> Block {
+    fn block_of(&self, i: usize) -> HtmlBlock {
         let mono = self.tree.nodes[i].text().is_some_and(|t| matches!(t.style.family, crate::tok::Family::Mono | crate::tok::Family::SystemMono));
         let up = || std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent());
         let role = |j: usize| self.tree.nodes[j].role();
@@ -160,10 +186,10 @@ impl RuntimeCore {
         let mut code_node = None;
         for j in up() {
             match role(j) {
-                "heading" => return Block::Heading(j, self.tree.nodes[j].a11y.level.unwrap_or(2).clamp(1, 6) as u8),
+                "heading" => return HtmlBlock::Heading(j, self.tree.nodes[j].a11y.level.unwrap_or(2).clamp(1, 6) as u8),
                 "checkbox" => {
                     if let Some(list) = std::iter::successors(self.tree.nodes[j].parent(), |&p| self.tree.nodes[p].parent()).find(|&p| role(p) == "list") {
-                        return Block::Item { list, item: j, ordered: false, checked: self.tree.nodes[j].a11y.checked };
+                        return HtmlBlock::Item { list, item: j, ordered: false, checked: self.tree.nodes[j].a11y.checked };
                     }
                 }
                 "listitem" => {
@@ -171,14 +197,14 @@ impl RuntimeCore {
                     // Ordered when the list sets `list_start`, or its first item's marker is a number.
                     let ordered = self.tree.nodes[list].a11y.more.as_deref().is_some_and(|m| m.list_start.is_some())
                         || self.tree.nodes.get(j + 1).filter(|n| n.input.is_none()).and_then(|n| n.text()).is_some_and(|t| { let c = t.content_str(); c.trim_end_matches('.').chars().all(|ch| ch.is_ascii_digit()) && !c.is_empty() });
-                    return Block::Item { list, item: j, ordered, checked: self.tree.nodes[j].a11y.checked };
+                    return HtmlBlock::Item { list, item: j, ordered, checked: self.tree.nodes[j].a11y.checked };
                 }
                 "cell" | "gridcell" | "columnheader" | "rowheader" => {
                     let ancestors = || std::iter::successors(self.tree.nodes[j].parent(), |&p| self.tree.nodes[p].parent());
                     let row = ancestors().find(|&p| role(p) == "row").unwrap_or(j);
                     let table = ancestors().find(|&p| matches!(role(p), "table" | "grid")).unwrap_or(row);
                     let r = role(j);
-                    return Block::Cell { table, row, cell: j, head: !matches!(r, "cell" | "gridcell"), head_row: r == "columnheader" };
+                    return HtmlBlock::Cell { table, row, cell: j, head: !matches!(r, "cell" | "gridcell"), head_row: r == "columnheader" };
                 }
                 "code" => { code_node.get_or_insert(j); }
                 "blockquote" => { quote.get_or_insert(j); }
@@ -186,26 +212,26 @@ impl RuntimeCore {
             }
         }
         if let Some(c) = code_node {
-            Block::Code(c)
+            HtmlBlock::Code(c)
         } else if mono {
-            Block::Code(self.tree.nodes[i].parent().unwrap_or(i))
+            HtmlBlock::Code(self.tree.nodes[i].parent().unwrap_or(i))
         } else if let Some(q) = quote {
-            Block::Quote(q)
+            HtmlBlock::Quote(q)
         } else {
-            Block::Paragraph(i)
+            HtmlBlock::Paragraph(i)
         }
     }
 }
 
 /// Opens `block`'s elements after `prev`'s closed: a list or table already open stays open.
-fn open(out: &mut String, prev: Option<Block>, block: Block, table_head: &mut Option<bool>) {
+fn open(out: &mut String, prev: Option<HtmlBlock>, block: HtmlBlock, table_head: &mut Option<bool>) {
     match block {
-        Block::Heading(_, level) => { write!(out, "<h{level}>").ok(); }
+        HtmlBlock::Heading(_, level) => { write!(out, "<h{level}>").ok(); }
         // Lists open and close in `copy_html`, which nests them.
-        Block::Item { .. } => {}
-        Block::Cell { table, row, head, head_row, .. } => {
+        HtmlBlock::Item { .. } => {}
+        HtmlBlock::Cell { table, row, head, head_row, .. } => {
             let (same_table, same_row) = match prev {
-                Some(Block::Cell { table: t, row: r, .. }) => (t == table, t == table && r == row),
+                Some(HtmlBlock::Cell { table: t, row: r, .. }) => (t == table, t == table && r == row),
                 _ => (false, false),
             };
             if !same_table { out.push_str("<table>"); }
@@ -220,22 +246,22 @@ fn open(out: &mut String, prev: Option<Block>, block: Block, table_head: &mut Op
             }
             out.push_str(if head { "<th>" } else { "<td>" });
         }
-        Block::Code(_) => out.push_str("<pre><code>"),
-        Block::Quote(_) => out.push_str("<blockquote>"),
-        Block::Paragraph(_) => out.push_str("<p>"),
-        Block::Raw(_) => {}
+        HtmlBlock::Code(_) => out.push_str("<pre><code>"),
+        HtmlBlock::Quote(_) => out.push_str("<blockquote>"),
+        HtmlBlock::Paragraph(_) => out.push_str("<p>"),
+        HtmlBlock::Raw(_) => {}
     }
 }
 
 /// Closes `block`'s elements before `next`'s open: a list or table `next` continues stays open.
-fn close(out: &mut String, block: Block, next: Option<Block>, table_head: &mut Option<bool>) {
+fn close(out: &mut String, block: HtmlBlock, next: Option<HtmlBlock>, table_head: &mut Option<bool>) {
     match block {
-        Block::Heading(_, level) => { write!(out, "</h{level}>").ok(); }
-        Block::Item { .. } => {}
-        Block::Cell { table, row, head, .. } => {
+        HtmlBlock::Heading(_, level) => { write!(out, "</h{level}>").ok(); }
+        HtmlBlock::Item { .. } => {}
+        HtmlBlock::Cell { table, row, head, .. } => {
             out.push_str(if head { "</th>" } else { "</td>" });
             let (same_table, same_row) = match next {
-                Some(Block::Cell { table: t, row: r, .. }) => (t == table, t == table && r == row),
+                Some(HtmlBlock::Cell { table: t, row: r, .. }) => (t == table, t == table && r == row),
                 _ => (false, false),
             };
             if !same_row { out.push_str("</tr>"); }
@@ -246,10 +272,10 @@ fn close(out: &mut String, block: Block, next: Option<Block>, table_head: &mut O
                 out.push_str("</table>");
             }
         }
-        Block::Code(_) => out.push_str("</code></pre>"),
-        Block::Quote(_) => out.push_str("</blockquote>"),
-        Block::Paragraph(_) => out.push_str("</p>"),
-        Block::Raw(_) => {}
+        HtmlBlock::Code(_) => out.push_str("</code></pre>"),
+        HtmlBlock::Quote(_) => out.push_str("</blockquote>"),
+        HtmlBlock::Paragraph(_) => out.push_str("</p>"),
+        HtmlBlock::Raw(_) => {}
     }
 }
 

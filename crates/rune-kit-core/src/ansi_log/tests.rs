@@ -867,4 +867,17 @@ fn osc8_links_levels_timestamps_paths_and_matching_lines() {
     assert_eq!(structured.matching_lines(Some(LogLevel::Warn), None, false), vec![1, 2]);
     assert_eq!(structured.matching_lines(Some(LogLevel::Warn), Some("QUERY"), false), vec![1]);
     assert_eq!(structured.matching_lines(Some(LogLevel::Warn), Some("QUERY"), true), Vec::<usize>::new());
+    assert_eq!(detect_file_paths(")]}>"), Vec::<FilePathSpan>::new());
+    assert_eq!(
+        detect_file_paths("(src/a.rs:1) [src/b.rs] {src/c.rs} <src/d.rs>")
+            .into_iter()
+            .map(|s| (s.path, s.line))
+            .collect::<Vec<_>>(),
+        vec![
+            ("src/a.rs".to_owned(), Some(1)),
+            ("src/b.rs".to_owned(), None),
+            ("src/c.rs".to_owned(), None),
+            ("src/d.rs".to_owned(), None),
+        ]
+    );
 }

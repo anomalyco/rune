@@ -192,7 +192,10 @@ pub fn detect_file_paths(text: &str) -> Vec<FilePathSpan> {
     while i < bytes.len() {
         while i < bytes.len()
             && (bytes[i].is_ascii_whitespace()
-                || matches!(bytes[i], b'(' | b'[' | b'{' | b'"' | b'\'' | b'`' | b'<' | b',' | b';'))
+                || matches!(
+                    bytes[i],
+                    b'(' | b'[' | b'{' | b')' | b']' | b'}' | b'"' | b'\'' | b'`' | b'<' | b'>' | b',' | b';'
+                ))
         {
             i += 1;
         }
@@ -202,6 +205,9 @@ pub fn detect_file_paths(text: &str) -> Vec<FilePathSpan> {
             && !matches!(bytes[i], b')' | b']' | b'}' | b'"' | b'\'' | b'`' | b'>' | b',' | b';')
         {
             i += 1;
+        }
+        if i == start {
+            break;
         }
         let mut end = i;
         while end > start && matches!(bytes[end - 1], b':' | b'.') {

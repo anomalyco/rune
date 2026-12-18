@@ -540,6 +540,24 @@ impl TreeState {
 
     fn shown(&self, i: usize) -> bool { self.filter.as_ref().is_none_or(|f| f.shown[i] != Shown::Hidden) }
     fn has_shown_child(&self, i: usize) -> bool { self.nodes[i].children.iter().any(|&c| self.shown(c)) }
+    fn has_enabled_visible_descendant(&self, vis: &Visible, row: usize) -> bool {
+        let depth = self.nodes[vis.rows[row]].depth;
+        for &idx in &vis.rows[row + 1..] {
+            if self.nodes[idx].depth <= depth { break; }
+            if !self.nodes[idx].disabled { return true; }
+        }
+        false
+    }
+    fn enabled_ancestor_row(&self, vis: &Visible, mut i: usize) -> Option<usize> {
+        while let Some(p) = self.nodes[i].parent {
+            if !self.nodes[p].disabled {
+                let pr = vis.row_of[p];
+                if pr != usize::MAX { return Some(pr); }
+            }
+            i = p;
+        }
+        None
+    }
     fn openable(&self, i: usize) -> bool {
         match &self.filter {
             Some(_) => self.has_shown_child(i),
@@ -626,12 +644,11 @@ impl TreeState {
         let action = decode_tree_key(ev, len, at, page, self.multi, self.rtl, |r| {
             let vis = self.rows();
             let i = vis.rows[r];
-            let parent_row = self.nodes[i].parent.map(|p| vis.row_of[p]).filter(|&pr| pr != usize::MAX);
             TreeNodeState {
                 is_branch: self.openable(i),
                 expanded: self.open(i),
-                has_visible_children: self.has_shown_child(i),
-                parent_row,
+                has_visible_children: self.has_enabled_visible_descendant(&vis, r),
+                parent_row: self.enabled_ancestor_row(&vis, i),
             }
         });
         match action {

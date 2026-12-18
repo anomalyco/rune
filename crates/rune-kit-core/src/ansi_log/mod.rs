@@ -709,7 +709,6 @@ impl From<String> for AnsiLog {
     }
 }
 
-#[inline]
 impl AnsiLog {
     /// Returns retained 0-based line indices matching `min_level` (if `Some`) and `substring`
     /// (if `Some` and non-empty).
