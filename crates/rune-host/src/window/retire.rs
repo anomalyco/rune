@@ -22,6 +22,66 @@ use crate::time::Instant;
 /// Upper bound on the backoff while waiting for a busy or stalled GPU.
 #[doc(hidden)] pub const MAX_RETRY: Duration = Duration::from_millis(250);
 
+/// Post-trim polling action for visible idle rest (`give_back(false)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)] pub enum VisibleRestPoll {
+    /// Skip polling and leave any existing `Retire` state untouched.
+    None,
+    /// Clear any pending `Retire` state because the device is lost after a drop.
+    ClearLost,
+    /// Issue one non-blocking `PollType::Poll` without arming deferred retry (empty visible rest
+    /// on macOS or when recyclable oversized uploads are in flight).
+    PollOnce,
+    /// Issue one non-blocking `PollType::Poll` via `Retire::retire_now`, arming deferred retry if
+    /// GPU work is still in flight.
+    RetireNow,
+}
+
+/// Plans the single post-trim poll action for visible idle rest (`give_back(false)`), coalescing
+/// the macOS / oversized-upload idle poll with drop-triggered retirement so `PollType::Poll` runs
+/// at most once per call.
+#[doc(hidden)] pub const fn plan_visible_rest_poll(
+    gpu_lost: bool,
+    is_macos: bool,
+    oversized_in_flight: bool,
+    released_damage: bool,
+    dropped_resources: bool,
+) -> VisibleRestPoll {
+    if released_damage || dropped_resources {
+        if gpu_lost { VisibleRestPoll::ClearLost } else { VisibleRestPoll::RetireNow }
+    } else if !gpu_lost
+        && crate::window::rest::should_poll_on_idle_rest(is_macos, oversized_in_flight)
+    {
+        VisibleRestPoll::PollOnce
+    } else {
+        VisibleRestPoll::None
+    }
+}
+
+/// Whether `trim_unused` should issue a single post-trim non-blocking `PollType::Poll`.
+///
+/// Coalesces the macOS / oversized-upload poll, backend-specific renderer-drop polling
+/// (DX12/Vulkan), and explicit compositor drops (`extra_dropped`, including on GL and Metal) into
+/// one decision so `PollType::Poll` runs at most once per call.
+#[doc(hidden)] pub const fn should_poll_trim_unused(
+    gpu_lost: bool,
+    is_macos: bool,
+    oversized_in_flight: bool,
+    backend: rune_gpu::Backend,
+    vendor: u32,
+    renderer_dropped: bool,
+    extra_dropped: bool,
+) -> bool {
+    !gpu_lost
+        && (extra_dropped
+            || crate::window::rest::should_poll_on_idle_rest(is_macos, oversized_in_flight)
+            || crate::window::rest::should_poll_after_resource_drop(
+                backend,
+                vendor,
+                renderer_dropped,
+            ))
+}
+
 /// Returns `true` when any GPU texture or buffer kind shrank in bytes or allocation count.
 #[doc(hidden)] pub fn gpu_resources_dropped(
     before: &crate::render::GpuResourceUsage,
@@ -226,34 +286,49 @@ impl Retire<Weak<Gpu>> {
         extra_dropped: bool,
     ) -> Option<LayerSurfacePools> {
         let wid = rt.residency_window_id();
-        let before = (!all && !gpu.is_lost()).then(|| renderer.gpu_resource_usage_for(wid));
-        // Poll once (non-blocking) at idle rest on macOS (retiring completed Metal command
-        // buffers, drawables, and `Keep` texture/buffer references at zero GPU-wait cost) or
-        // when recyclable oversized chunks are in flight; ordinary Windows/Linux surfaces skip
-        // pre-trim polling to avoid the 4-9 ms Iris Xe post-poll penalty.
-        if !all && crate::window::rest::should_poll_on_idle_rest(cfg!(target_os = "macos"), renderer.has_oversized_uploads_in_flight()) {
-            rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll).ok();
-        }
+        let lost_before = gpu.is_lost();
+        let before = (!all && !lost_before && !extra_dropped).then(|| renderer.gpu_resource_usage_for(wid));
+        let oversized_in_flight = !all && !lost_before && renderer.has_oversized_uploads_in_flight();
         renderer.core.sync_outline_used_rows(rt.text.atlas.outlines.rows());
         renderer.core.sync_atlas_used_rows(&rt.text.atlas);
         let released_damage = renderer.give_back(all, &mut rt.text.atlas.resident_caches, &rt.images);
-        let after = (!all).then(|| renderer.gpu_resource_usage_for(wid));
-        let dropped_resources = extra_dropped
-            || before
-                .as_ref()
-                .zip(after.as_ref())
-                .is_some_and(|(b, a)| gpu_resources_dropped(b, a));
+        let mut after = (!all).then(|| renderer.gpu_resource_usage_for(wid));
         if all {
             // Poll once so completed submissions retire and hand back staging chunks before
             // trimming; what is still in flight retires on a later turn.
             self.retire_now(gpu, now);
             renderer.trim_uploads();
-        } else if released_damage || dropped_resources {
-            // Dropping retained damage, backdrop copies, blur pyramids, spare layers, or atlas
-            // textures at visible idle rest schedules one non-blocking poll (and deferred retry if
-            // still in flight) across all backends/vendors so DX12/Vulkan/Metal triage deferred
-            // destructions and return GPU memory to the OS while idle without polling empty rests.
-            self.retire_now(gpu, now);
+        } else {
+            let dropped_resources = extra_dropped
+                || before
+                    .as_ref()
+                    .zip(after.as_ref())
+                    .is_some_and(|(b, a)| gpu_resources_dropped(b, a));
+            // Coalesce the macOS / oversized-upload idle poll with drop-triggered retirement into
+            // at most one post-trim non-blocking poll (avoiding both double-polling on macOS /
+            // oversized uploads and the 4-9 ms Iris Xe post-poll penalty on empty rests).
+            let plan = plan_visible_rest_poll(
+                gpu.is_lost(),
+                cfg!(target_os = "macos"),
+                oversized_in_flight,
+                released_damage,
+                dropped_resources,
+            );
+            match plan {
+                VisibleRestPoll::None => {}
+                VisibleRestPoll::ClearLost => self.clear(),
+                VisibleRestPoll::PollOnce => {
+                    rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll).ok();
+                }
+                VisibleRestPoll::RetireNow => self.retire_now(gpu, now),
+            }
+            if oversized_in_flight
+                && matches!(plan, VisibleRestPoll::PollOnce | VisibleRestPoll::RetireNow)
+            {
+                renderer.core.uploads.trim_oversized();
+                renderer.sync_staging_cpu_gauge();
+                after = None;
+            }
         }
         republish_residency(renderer, rt, detail, after)
     }
@@ -261,9 +336,11 @@ impl Retire<Weak<Gpu>> {
     /// Periodic soft give-back during sustained active drawing (`RestEffect::TrimUnused`): uses
     /// the same non-blocking poll guard as visible idle rest and keeps the warm 1 MiB SDR / 2 MiB HDR (4-target) spare layer
     /// pool and recently-closed `El::cache` targets resident without blocking the UI thread.
-    /// On DX12 and Vulkan, issues one post-trim non-blocking `PollType::Poll` when GPU resources
-    /// or buffers were actually dropped so deferred destructions enter triage promptly.
-    /// Returns the `LayerSurfaces` breakdown at `detail`, as [`Self::give_back`] does.
+    /// Coalesces the macOS / oversized-upload poll, DX12/Vulkan renderer-drop polling, and explicit
+    /// compositor cache drops (across all live backends, including GL) into at most one post-trim
+    /// non-blocking `PollType::Poll` so deferred destructions enter triage promptly without
+    /// double-polling. Returns the `LayerSurfaces` breakdown at `detail`, as [`Self::give_back`]
+    /// does.
     #[doc(hidden)] pub fn trim_unused(
         &mut self,
         gpu: &Arc<Gpu>,
@@ -283,36 +360,41 @@ impl Retire<Weak<Gpu>> {
         extra_dropped: bool,
     ) -> Option<LayerSurfacePools> {
         let wid = rt.residency_window_id();
-        let watch_resource_drop = !gpu.is_lost()
+        let lost_before = gpu.is_lost();
+        let watch_resource_drop = !lost_before
+            && !extra_dropped
             && crate::window::rest::should_poll_after_resource_drop(
                 gpu.backend(),
                 gpu.vendor(),
                 true,
             );
         let before = watch_resource_drop.then(|| renderer.gpu_resource_usage_for(wid));
-        if !gpu.is_lost()
-            && crate::window::rest::should_poll_on_idle_rest(cfg!(target_os = "macos"), renderer.has_oversized_uploads_in_flight())
-        {
-            rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll).ok();
-        }
+        let oversized_in_flight = !lost_before && renderer.has_oversized_uploads_in_flight();
         renderer.core.sync_outline_used_rows(rt.text.atlas.outlines.rows());
         renderer.core.sync_atlas_used_rows(&rt.text.atlas);
         renderer.trim_unused(&mut rt.text.atlas.resident_caches, &rt.images);
         let after = renderer.gpu_resource_usage_for(wid);
-        let dropped_resources = extra_dropped
-            || before
-                .as_ref()
-                .is_some_and(|b| gpu_resources_dropped(b, &after));
-        if !gpu.is_lost()
-            && crate::window::rest::should_poll_after_resource_drop(
-                gpu.backend(),
-                gpu.vendor(),
-                dropped_resources,
-            )
-        {
+        let renderer_dropped = before
+            .as_ref()
+            .is_some_and(|b| gpu_resources_dropped(b, &after));
+        let mut usage = Some(after);
+        if should_poll_trim_unused(
+            gpu.is_lost(),
+            cfg!(target_os = "macos"),
+            oversized_in_flight,
+            gpu.backend(),
+            gpu.vendor(),
+            renderer_dropped,
+            extra_dropped,
+        ) {
             rune_gpu::health::poll(&gpu.device, rune_gpu::PollType::Poll).ok();
+            if oversized_in_flight {
+                renderer.core.uploads.trim_oversized();
+                renderer.sync_staging_cpu_gauge();
+                usage = None;
+            }
         }
-        republish_residency(renderer, rt, detail, Some(after))
+        republish_residency(renderer, rt, detail, usage)
     }
 
     /// Post-close spare layer trim (`Tx::request_cold_trim`): trims `Layers::spare` down to the
