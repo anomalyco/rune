@@ -320,3 +320,209 @@ fn keyboard_resize_mirrors_arrow_direction_under_rtl() {
     assert_eq!(rt.state.table.column_width("name"), None);
     assert_eq!(rt.state.table.column_width("size"), None);
 }
+
+#[test]
+fn keyboard_resize_escape_bubbles_after_returning_to_original_widths() {
+    struct EscApp {
+        table: TableState,
+        parent_escapes: usize,
+        resize_ends: Vec<Vec<(String, f32)>>,
+    }
+
+    fn view(s: &EscApp, _: &mut Cx<EscApp>) -> El {
+        let k = Kit::neutral(true);
+        col()
+            .size(480.0, 240.0)
+            .on_key(|s: &mut EscApp, ev: &KeyEvent, _| {
+                if ev.key == Key::Escape {
+                    s.parent_escapes += 1;
+                    true
+                } else {
+                    false
+                }
+            })
+            .child(
+                Table::new(
+                    |s: &EscApp| &s.table,
+                    |s: &mut EscApp| &mut s.table,
+                    |_| 2,
+                    |_, i| Cow::Owned(format!("r{i}")),
+                )
+                .keyboard_resize(true)
+                .column(TableColumn::new("name", "Name").width(160.0))
+                .column(TableColumn::new("size", "Size").width(120.0))
+                .cell(|_, i, c| Cell::text(format!("{c}-{i}")))
+                .on_column_resize_end(|s: &mut EscApp, cols, _| {
+                    s.resize_ends.push(cols.iter().map(|&(id, w)| (id.to_owned(), w)).collect());
+                })
+                .build(s, &k)
+                .h(240.0),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        EscApp { table: TableState::new(), parent_escapes: 0, resize_ends: Vec::new() },
+        view,
+        (480.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+
+    assert!(rt.accessibility_action_by_role("separator", "Resize Name", Action::Focus, None).expect("focus"));
+    settle(&mut rt);
+
+    // Escape before any resize bubbles to the parent.
+    press(&mut rt, Key::Escape, false);
+    assert_eq!(rt.state.parent_escapes, 1);
+
+    // Right then Escape restores and consumes Escape without firing on_column_resize_end.
+    press(&mut rt, Key::Right, false);
+    assert_close(rt.state.table.column_width("name").unwrap(), 176.0, "+16");
+    press(&mut rt, Key::Escape, false);
+    assert_eq!(rt.state.parent_escapes, 1);
+    assert_eq!(rt.state.table.column_width("name"), None);
+    assert_eq!(rt.state.table.column_width("size"), None);
+    assert!(rt.state.resize_ends.is_empty());
+
+    // Right then Left back to original widths: Escape bubbles with no spurious restore or commit.
+    press(&mut rt, Key::Right, false);
+    press(&mut rt, Key::Left, false);
+    assert_eq!(rt.state.table.column_width("name"), None);
+    assert_eq!(rt.state.table.column_width("size"), None);
+    press(&mut rt, Key::Escape, false);
+    assert_eq!(rt.state.parent_escapes, 2);
+    release(&mut rt, Key::Left);
+    assert!(rt.state.resize_ends.is_empty());
+
+    // Committed Right then committed Left back to original widths: Escape still bubbles.
+    press(&mut rt, Key::Right, false);
+    release(&mut rt, Key::Right);
+    assert_eq!(rt.state.resize_ends.len(), 1);
+    press(&mut rt, Key::Left, false);
+    release(&mut rt, Key::Left);
+    assert_eq!(rt.state.resize_ends.len(), 2);
+    assert_eq!(rt.state.table.column_width("name"), None);
+    assert_eq!(rt.state.table.column_width("size"), None);
+    press(&mut rt, Key::Escape, false);
+    assert_eq!(rt.state.parent_escapes, 3);
+    assert_eq!(rt.state.resize_ends.len(), 2);
+}
+
+#[test]
+fn keyboard_resize_pair_flex_uses_current_widths_after_viewport_reflow() {
+    struct ReflowApp {
+        table: TableState,
+        width: f32,
+    }
+
+    fn view(s: &ReflowApp, _: &mut Cx<ReflowApp>) -> El {
+        let k = Kit::neutral(true);
+        col().size(s.width, 240.0).child(
+            Table::new(
+                |s: &ReflowApp| &s.table,
+                |s: &mut ReflowApp| &mut s.table,
+                |_| 2,
+                |_, i| Cow::Owned(format!("r{i}")),
+            )
+            .keyboard_resize(true)
+            .column(TableColumn::new("name", "Name").flex(1.0))
+            .column(TableColumn::new("size", "Size").flex(1.0))
+            .cell(|_, i, c| Cell::text(format!("{c}-{i}")))
+            .build(s, &k)
+            .h(240.0),
+        )
+    }
+
+    let mut rt =
+        Runtime::new(ReflowApp { table: TableState::new(), width: 400.0 }, view, (600.0, 240.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    let col_w = |rt: &Runtime<ReflowApp>, id: &str| {
+        find_el(rt, |e| e.role == "columnheader" && e.key.as_deref() == Some(id)).expect(id).rect[2]
+    };
+    assert_close(col_w(&rt, "name"), 200.0, "initial name");
+    assert_close(col_w(&rt, "size"), 200.0, "initial size");
+
+    assert!(rt.accessibility_action_by_role("separator", "Resize Name", Action::Focus, None).expect("focus"));
+    settle(&mut rt);
+
+    // Reflow both flex columns from 200/200 to 250/250 while the divider stays focused.
+    rt.update(|s, _| s.width = 500.0);
+    settle(&mut rt);
+    assert_close(col_w(&rt, "name"), 250.0, "reflowed name");
+    assert_close(col_w(&rt, "size"), 250.0, "reflowed size");
+    assert_eq!(rt.state.table.column_width("name"), None);
+    assert_eq!(rt.state.table.column_width("size"), None);
+
+    // ArrowRight (+16) steps from current 250/250 -> 266/234, not stale 266/134.
+    press(&mut rt, Key::Right, false);
+    assert_close(rt.state.table.column_width("name").unwrap(), 266.0, "name 266");
+    assert_close(rt.state.table.column_width("size").unwrap(), 234.0, "size 234");
+
+    // ArrowLeft (-16) returns to the reflowed unoverridden flex policy.
+    press(&mut rt, Key::Left, false);
+    assert_eq!(rt.state.table.column_width("name"), None);
+    assert_eq!(rt.state.table.column_width("size"), None);
+}
+
+#[test]
+fn keyboard_resize_virtual_columns_pins_focused_divider_on_horizontal_scroll() {
+    struct VirtApp {
+        table: TableState,
+    }
+
+    fn view(s: &VirtApp, _: &mut Cx<VirtApp>) -> El {
+        let k = Kit::neutral(true);
+        let mut t = Table::new(
+            |s: &VirtApp| &s.table,
+            |s: &mut VirtApp| &mut s.table,
+            |_| 3,
+            |_, i| Cow::Owned(format!("r{i}")),
+        )
+        .scroll_wide(true)
+        .virtual_columns(true)
+        .virtual_overscan(0.25, 0.1)
+        .keyboard_resize(true);
+        for c in 0..30 {
+            t = t.column(TableColumn::new(format!("c{c}"), format!("Col {c}")).width(120.0));
+        }
+        col().size(480.0, 240.0).child(t.cell(|_, i, c| Cell::text(format!("{c}-{i}"))).build(s, &k).h(240.0))
+    }
+
+    let mut rt =
+        Runtime::new(VirtApp { table: TableState::new().key("virt") }, view, (480.0, 240.0), Env::new(true, 1.0));
+    for _ in 0..6 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    assert!(
+        rt.accessibility_action_by_role("separator", "Resize Col 0", Action::Focus, None).expect("focus c0 divider")
+    );
+    settle(&mut rt);
+    assert!(
+        find_el(&rt, |e| e.role == "separator" && e.label.as_deref() == Some("Resize Col 0") && e.focused).is_some()
+    );
+
+    // Scroll far past c0..c1; unpinned c5 unmounts while c0's divider and Pair neighbour c1 stay mounted.
+    rt.update(|_, tx| tx.scroll_to_x("virt/viewport", 2000.0));
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        find_el(&rt, |e| e.role == "columnheader" && e.key.as_deref() == Some("c5")).is_none(),
+        "unpinned off-screen column c5 should unmount"
+    );
+    assert!(
+        find_el(&rt, |e| e.role == "separator" && e.label.as_deref() == Some("Resize Col 0") && e.focused).is_some(),
+        "focused resize divider must stay mounted and focused across horizontal scroll"
+    );
+    assert!(
+        find_el(&rt, |e| e.role == "columnheader" && e.key.as_deref() == Some("c1")).is_some(),
+        "paired right neighbour c1 must stay mounted while c0 divider is focused"
+    );
+
+    press(&mut rt, Key::Right, false);
+    assert_close(rt.state.table.column_width("c0").unwrap(), 136.0, "c0 +16");
+    assert_close(rt.state.table.column_width("c1").unwrap(), 104.0, "c1 -16");
+    assert!(rt.live_only_warnings().is_empty(), "live_only warnings: {:?}", rt.live_only_warnings());
+}
