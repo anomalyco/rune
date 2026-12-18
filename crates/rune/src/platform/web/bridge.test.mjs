@@ -10686,8 +10686,35 @@ test('wheelLineHeight measures default CSS line height, falls back safely, and c
     assert.ok(Number.isNaN(bridge.wheelLineHeight({})));
 
     const boom = makeDoc({ throwRect: true });
-    assert.throws(() => bridge.wheelLineHeight(boom.doc), /boom/);
+    assert.ok(Number.isNaN(bridge.wheelLineHeight(boom.doc)), 'throwing getBoundingClientRect must return NaN');
     assert.equal(boom.container.children.length, 0, 'probe must be removed even on throw');
+
+    const badDoc = {
+        body: { appendChild() { throw new Error('append'); } },
+        createElement() { throw new Error('create'); },
+    };
+    assert.ok(Number.isNaN(bridge.wheelLineHeight(badDoc)), 'throwing createElement must return NaN');
+
+    const throwingGetterDoc = {
+        get body() { throw new Error('getter'); },
+    };
+    assert.ok(Number.isNaN(bridge.wheelLineHeight(throwingGetterDoc)), 'throwing doc.body getter must return NaN');
+
+    const badAppendDoc = {
+        body: { appendChild() { throw new Error('append'); } },
+        createElement() { return { style: {}, remove() { throw new Error('remove'); } }; },
+    };
+    assert.ok(Number.isNaN(bridge.wheelLineHeight(badAppendDoc)), 'throwing appendChild/remove must return NaN');
+
+    const badRemove = makeDoc({ rectH: 19 });
+    const origCreate = badRemove.doc.createElement.bind(badRemove.doc);
+    badRemove.doc.createElement = tag => {
+        const el = origCreate(tag);
+        el.remove = () => { throw new Error('remove'); };
+        return el;
+    };
+    badRemove.container.removeChild = () => { throw new Error('removeChild'); };
+    assert.equal(bridge.wheelLineHeight(badRemove.doc), 19, 'throwing cleanup must not mask measured height');
 });
 
 test('isMac matches KeyPlatform::from_browser_platform with userAgentData.platform precedence', () => {
