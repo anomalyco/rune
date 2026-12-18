@@ -5,7 +5,7 @@ use super::*;
 const INTER: &[u8] = include_bytes!("../../../rune/assets/Inter-Regular.ttf");
 const INTER_SEMI: &[u8] = include_bytes!("../../../rune/assets/Inter-SemiBold.ttf");
 const PLEX: &[u8] = include_bytes!("../../../rune/assets/IBMPlexMono-Regular.ttf");
-const WRAP_PAD: &str = "amber lantern orchard harbor copper meadow signal drift café";
+const WRAP_PAD: &str = "amber lantern orchard harbor copper meadow signal drift café Ω";
 
 fn local_text_system() -> TextSystem {
     TextSystem::new_local(&[INTER, INTER_SEMI, PLEX], ("Inter", "IBM Plex Mono"))
@@ -229,7 +229,7 @@ fn classified_splice_fallback_controls_short_ascii_limits_and_bidi_crlf() {
 
     // 1. Short unwrapped ASCII pastes (28 and 32 breaks) splice in place and produce `waiting() == true`.
     for breaks in [28usize, 32] {
-        let (doc0, ranges) = build_doc(80, "\n", |i| format!("café settled line {i:02}"));
+        let (doc0, ranges) = build_doc(80, "\n", |i| format!("café settled Ω line {i:02}"));
         let mut ts = local_text_system();
         let (model, h0) = (76370 + breaks as u64, keying::fx_hash_bytes(doc0.as_bytes()));
         ParagraphLayout::note_edit_hint(doc0.as_ptr().addr(), doc0.len(), model, 1, h0, None);
@@ -251,7 +251,7 @@ fn classified_splice_fallback_controls_short_ascii_limits_and_bidi_crlf() {
     }
 
     // 2. 65-break wrapped paste (<= 16 KiB) and 40-break >16 KiB wrapped paste must fall back.
-    let big_pad = "amber lantern orchard café ".repeat(15);
+    let big_pad = "amber lantern orchard café Ω ".repeat(15);
     for (label, paste, model) in [
         ("over-64-breaks", wrapped_paste(splice::CLASSIFIED_SPLICE_MAX_NEWLINES + 1, "\n", WRAP_PAD), 76380u64),
         ("over-16kib-bytes", wrapped_paste(40, "\n", &big_pad), 76381u64),
@@ -261,7 +261,7 @@ fn classified_splice_fallback_controls_short_ascii_limits_and_bidi_crlf() {
         } else {
             assert!(paste.len() > splice::CLASSIFIED_SPLICE_MAX_BYTES);
         }
-        let (doc0, ranges) = build_doc(80, "\n", |i| format!("café settled line {i:02}"));
+        let (doc0, ranges) = build_doc(80, "\n", |i| format!("café settled Ω line {i:02}"));
         let mut ts = local_text_system();
         let h0 = keying::fx_hash_bytes(doc0.as_bytes());
         ParagraphLayout::note_edit_hint(doc0.as_ptr().addr(), doc0.len(), model, 1, h0, None);
@@ -311,7 +311,7 @@ fn classified_splice_fallback_controls_short_ascii_limits_and_bidi_crlf() {
         ("ctrl-width-none", false, style, None, 76384u64),
         ("ctrl-width-zero", false, style, Some(0.0), 76385u64),
     ] {
-        let (doc0, ranges) = build_doc(60, "\n", |i| format!("café settled row {i:02}"));
+        let (doc0, ranges) = build_doc(60, "\n", |i| format!("café settled Ω row {i:02}"));
         let mut ts_c = local_text_system();
         let h0 = keying::fx_hash_bytes(doc0.as_bytes());
         ParagraphLayout::note_edit_hint(doc0.as_ptr().addr(), doc0.len(), model, 1, h0, None);
@@ -358,7 +358,7 @@ fn classified_splice_borrowed_spans_and_fractional_scales() {
 
     // 2. Paint-only vs layout-affecting `Span`s on both wrapped and short ASCII 32-break pastes.
     {
-        let (doc0, ranges) = build_doc(80, "\n", |i| format!("café span line {i:02}"));
+        let (doc0, ranges) = build_doc(80, "\n", |i| format!("café span Ω line {i:02}"));
         let spans0 = vec![
             Span::new(ranges[1].0, ranges[1].1).color(Color::WHITE),
             Span::new(ranges[2].0, ranges[2].1).bold(),

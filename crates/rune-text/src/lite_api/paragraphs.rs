@@ -28,6 +28,16 @@ impl AsciiLine {
     pub fn exact_char_advance(&self, b: u8, _next: Option<u8>) -> f32 {
         if (32..=126).contains(&b) { self.advance[(b - 32) as usize] } else { 0.0 }
     }
+
+    #[doc(hidden)]
+    pub fn for_each_waiting_char_advance(
+        &self,
+        _words: &str,
+        _after: Option<&str>,
+        _f: impl FnMut(usize, usize, f32) -> bool,
+    ) -> bool {
+        false
+    }
 }
 
 #[doc(hidden)]

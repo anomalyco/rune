@@ -87,6 +87,26 @@ impl AsciiFallbackFace {
         }
     }
 
+    pub(super) fn build_latin1(
+        &self,
+        plan: &AsciiShapePlan,
+    ) -> Option<crate::engine::ascii_table::Latin1Table> {
+        let font_ref = rune_font::FontRef::from_index(self.blob.data(), self.index).ok()?;
+        let data = self
+            .shaper_data
+            .get_or_init(|| rune_font::ShaperData::new(&font_ref));
+        let inst =
+            rune_font::ShaperInstance::from_coords(&font_ref, plan.table.normalized_coords());
+        let shaper = data.shaper(&font_ref).instance(Some(&inst)).build();
+        crate::engine::ascii_table::Latin1Table::build(
+            &font_ref,
+            &plan.table,
+            &shaper,
+            &self.features,
+            self.font_size,
+        )
+    }
+
     pub(super) fn shape_ltr_advances(
         &self,
         bytes: &[u8],

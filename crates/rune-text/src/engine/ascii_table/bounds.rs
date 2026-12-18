@@ -37,6 +37,8 @@ pub(crate) struct AdvanceBounds {
     /// `true` when any active GPOS `PairPos` subtable covering a reachable glyph has a non-empty
     /// `value_format2` (so shaping could advance by two glyphs and affect a following clean byte).
     pub(crate) has_pair_value2: bool,
+    pub(crate) gsub_active: Box<[u16]>,
+    pub(crate) gpos_active: Box<[u16]>,
 }
 
 const MAX_REACHABLE_GLYPHS: usize = 512;
@@ -180,6 +182,8 @@ pub(super) fn compute_advance_bounds(
         gsub_mutable_mask,
         ligature_mask,
         has_pair_value2,
+        gsub_active: inp.state.gsub_active.as_slice().into(),
+        gpos_active: inp.state.gpos_active.as_slice().into(),
     })
 }
 

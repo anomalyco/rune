@@ -6,7 +6,7 @@
 use std::ops::ControlFlow;
 use std::rc::Rc;
 
-use super::super::lazy::{FixedWrapCfg, Lazy};
+use super::super::lazy::{self, FixedWrapCfg, Lazy};
 use super::super::{Affinity, Alignment, Flow, Paragraph, ParagraphLayout, Piece};
 use super::waiting::{WaitingLine, advance_range, line_x_offset as waiting_line_x, make_waiting_line, waiting_base_y};
 
@@ -173,8 +173,10 @@ pub(super) fn line_at(
     let run_end = p.end.min(len).max(run_start);
     let mut target = at.clamp(run_start, run_end);
     if target > run_start && target < run_end {
-        let pair = lazy.content.slice(target - 1..target + 1);
-        if pair.as_bytes() == b"\r\n" {
+        let run = lazy.content.slice(run_start..run_end);
+        let rb = run.as_bytes();
+        let rel = target - run_start;
+        if rb.get(rel - 1) == Some(&b'\r') && rb.get(rel) == Some(&b'\n') {
             target += 1;
         }
     }
@@ -228,11 +230,15 @@ pub(super) fn line_x_at(
     let lazy = pl.lazy.as_deref()?;
     let cfg = FixedWrapCfg::from_lazy(lazy, pl.max_width, pl.align)?;
     let line_len = wl.end.saturating_sub(wl.start);
-    let end_plus = (wl.end + usize::from(wl.soft_wrap_end)).min(lazy.content.len());
+    let end_plus = if wl.soft_wrap_end && wl.src_end >= wl.end { wl.src_end } else { wl.end }.min(lazy.content.len());
     let slice = lazy.content.slice(wl.start..end_plus);
     let bytes = slice.as_bytes();
     let n = line_len.min(bytes.len());
     let rel = (at.clamp(wl.start, wl.end) - wl.start).min(n);
+    let after = (wl.soft_wrap_end && n < bytes.len()).then(|| &bytes[n..]);
+    if cfg.proportional && (!bytes[..n].is_ascii() || after.is_some_and(|a| !a.is_ascii())) {
+        return Some(lazy::latin1_line_x_at(&lazy.ascii, &bytes[..n], after, rel, |_| line_x_offset(pl, p, cfg, wl)));
+    }
     let (rs, re) = (
         wl.start.saturating_sub(wl.src_start),
         wl.end.saturating_sub(wl.src_start),
@@ -264,10 +270,14 @@ pub(super) fn hit_on_line(
     let lazy = pl.lazy.as_deref()?;
     let cfg = FixedWrapCfg::from_lazy(lazy, pl.max_width, pl.align)?;
     let line_len = wl.end.saturating_sub(wl.start);
-    let end_plus = (wl.end + usize::from(wl.soft_wrap_end)).min(lazy.content.len());
+    let end_plus = if wl.soft_wrap_end && wl.src_end >= wl.end { wl.src_end } else { wl.end }.min(lazy.content.len());
     let slice = lazy.content.slice(wl.start..end_plus);
     let bytes = slice.as_bytes();
     let n = line_len.min(bytes.len());
+    let after = (wl.soft_wrap_end && n < bytes.len()).then(|| &bytes[n..]);
+    if cfg.proportional && (!bytes[..n].is_ascii() || after.is_some_and(|a| !a.is_ascii())) {
+        return Some(lazy::latin1_hit_on_line(&lazy.ascii, &bytes[..n], after, wl.start, wl.end, x, |_| line_x_offset(pl, p, cfg, wl)));
+    }
     let (rs, re) = (
         wl.start.saturating_sub(wl.src_start),
         wl.end.saturating_sub(wl.src_start),
@@ -341,6 +351,12 @@ pub(super) fn range_x(
     let cfg = FixedWrapCfg::from_lazy(lazy, pl.max_width, pl.align)?;
     let ra = sa.saturating_sub(wl.start).min(line_bytes.len());
     let rb = sb.saturating_sub(wl.start).min(line_bytes.len());
+    let tail = (wl.soft_wrap_end && wl.end < wl.src_end && wl.src_end <= lazy.content.len())
+        .then(|| lazy.content.slice(wl.end..wl.src_end));
+    let tail_bytes = tail.as_deref().map(str::as_bytes);
+    if cfg.proportional && (!line_bytes.is_ascii() || tail_bytes.is_some_and(|a| !a.is_ascii())) {
+        return Some(lazy::latin1_range_x(&lazy.ascii, line_bytes, tail_bytes, ra, rb, |_| line_x_offset(pl, p, cfg, wl)));
+    }
     let partial = (ra > 0 || rb < line_bytes.len()) && ra < rb;
     let (rs, re) = (
         wl.start.saturating_sub(wl.src_start),
@@ -372,8 +388,8 @@ pub(super) fn range_x(
     if ra == 0 && rb == line_bytes.len() {
         return Some((x0, wl.line_adv, x0, (f64::from(x0) + f64::from(wl.line_adv)) as f32));
     }
-    let after = if wl.soft_wrap_end && rb > 0 && rb == line_bytes.len() && wl.end < lazy.content.len() {
-        lazy.content.slice(wl.end..wl.end + 1).as_bytes().first().copied()
+    let after = if rb > 0 && rb == line_bytes.len() {
+        tail_bytes.and_then(|b| b.first().copied())
     } else {
         None
     };
