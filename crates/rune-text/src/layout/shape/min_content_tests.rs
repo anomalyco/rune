@@ -165,11 +165,13 @@ fn incremental_width_only_probe_skips_width_zero_layout_and_tracks_edits_zero_ul
     let model = next_model_id();
     let mut rev = 1u64;
 
-    let make_spec = |s: &str| TextInput {
-        by_paragraph: true,
-        dir: TextDir::Plaintext(Some(crate::Flow::Ltr)),
-        ..TextInput::plain(s, &[], style)
-    };
+    fn make_spec(s: &str) -> TextInput<'_> {
+        TextInput {
+            by_paragraph: true,
+            dir: TextDir::Plaintext(Some(crate::Flow::Ltr)),
+            ..TextInput::plain(s, &[], TextStyle::new(14.0, 400.0).lh(20.0))
+        }
+    }
 
     // 1. Opening probe shapes once at None (no width-0 BrokenParagraph), then Definite moves in place.
     note_hint(&text, model, rev);
