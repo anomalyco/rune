@@ -827,24 +827,29 @@ fn cx_a11y_active_inside_memo_and_retained_region_rebuilds_on_toggle() {
     fn view(s: &S, cx: &mut Cx<S>) -> El {
         let outer = memo("a11y-outer", 0u32, || {
             s.outer_builds.fetch_add(1, Ordering::Relaxed);
-            memo("a11y-inner", 0u32, || {
+            el().size(40.0, 20.0).child(memo("a11y-inner", 0u32, || {
                 s.inner_builds.fetch_add(1, Ordering::Relaxed);
-                if cx.a11y_active() {
+                let child = if cx.a11y_active() {
                     el().key("proxy").role("button").label("Proxy").size(40.0, 20.0)
                 } else {
                     el().key("plain").size(40.0, 20.0)
-                }
-            })
+                };
+                el().size(40.0, 20.0).child(child)
+            }))
         });
-        let reg = el().key("rhost").size(40.0, 20.0).retained(&s.region, |_: &S, rcx| {
-            memo("a11y-reg-memo", 0u32, || {
-                if rcx.a11y_active() {
-                    el().key("rproxy").size(40.0, 20.0)
-                } else {
-                    el().key("rplain").size(40.0, 20.0)
-                }
-            })
-        });
+        let reg = el()
+            .key("rhost")
+            .size(40.0, 20.0)
+            .retained(&s.region, |_: &S, rcx| {
+                memo("a11y-reg-memo", 0u32, || {
+                    let child = if rcx.a11y_active() {
+                        el().key("rproxy").size(40.0, 20.0)
+                    } else {
+                        el().key("rplain").size(40.0, 20.0)
+                    };
+                    el().size(40.0, 20.0).child(child)
+                })
+            });
         col()
             .key("root")
             .size(200.0, 120.0)
@@ -887,11 +892,28 @@ fn cx_a11y_active_inside_memo_and_retained_region_rebuilds_on_toggle() {
     assert!(rt.find("proxy").is_some() && rt.find("plain").is_none());
     assert!(rt.find("rproxy").is_some() && rt.find("rplain").is_none());
 
+    // Wait for exit transitions from replacing keyed nodes to prune before testing an isolated
+    // retained splice, which intentionally falls back while exiting nodes remain active.
+    let settled = (0..120).any(|_| !rt.frame(1.0 / 60.0));
+    assert!(
+        settled,
+        "activation exit transitions did not settle within 120 frames"
+    );
+
     // Isolated retained splice reusing `a11y-reg-memo` keeps `a11y_view` at `Some(true)`.
-    rt.update_retained(|s, _| { s.region.invalidate(); });
+    rt.update_retained(|s, _| {
+        s.region.invalidate();
+    });
     rt.frame(3.0 / 60.0);
-    assert_eq!(rt.retained_stats().splices, 1);
+    let stats = rt.retained_stats();
+    assert_eq!(
+        (stats.splices, stats.fallbacks),
+        (1, 0),
+        "unexpected retained fallback: {:?}",
+        stats.last_fallback,
+    );
     assert_eq!(rt.core().commit.a11y_view(), Some(true));
+    assert!(rt.find("rproxy").is_some() && rt.find("rplain").is_none());
 
     // Deactivating a11y (`true -> false`) invalidates and rebuilds memos back to plain output.
     rt.core_mut().a11y_deactivate();
