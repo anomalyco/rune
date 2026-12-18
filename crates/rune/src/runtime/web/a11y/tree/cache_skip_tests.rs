@@ -733,6 +733,7 @@ fn web_a11y_snapshot_preserves_non_virtual_commit_signal_tier_deltas_and_zero_co
 
 #[test]
 fn settled_active_siblings_skip_on_tail_append_and_invalidate_on_new_motion() {
+    let _labels = crate::labels::test_lock();
     struct State { count: usize, rev: u64, dx: f32, bumped: bool }
     fn view(s: &State, _: &mut Cx<State>) -> El {
         let mut list = col().key("list").w_full();
