@@ -306,10 +306,9 @@ impl OverlayCore {
         self.poll_activation_tokens(now);
         self.tick_frame_hold(now);
         self.rest_step(app, crate::window::RestEvent::Woke { now }, now);
-        let retired = self.retire.poll_due(now);
-        #[cfg(target_os = "macos")]
-        self.poll_hidden_drawable_drain(now, retired);
-        if retired && self.rest == crate::window::Rest::Rested && let Some(renderer) = &self.renderer {
+        if self.retire.poll_due(now) && self.rest == crate::window::Rest::Rested
+            && let Some(renderer) = &self.renderer
+        {
             renderer.trim_uploads();
         }
         // Paced to a frame interval: a hidden or covered overlay's poll that keeps asking for

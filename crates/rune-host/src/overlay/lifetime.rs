@@ -140,9 +140,7 @@ impl OverlayCore {
             if let Some(gpu) = self.gpu.clone() { self.rescale(app, &gpu, crate::window::backing_scale(&window)); }
             if self.surface.live().is_none() { return; }
             #[cfg(target_os = "macos")]
-            if self.restore_hidden_drawable_internal() {
-                app.rt_mut().invalidate();
-            }
+            self.restore_hidden_drawable();
             // Retained alpha-zero hosts already have pixels. A hidden update must reach
             // the surface before exposing it, rather than flashing the old frame.
             if !fading { self.refresh_for_reveal_at(app, crate::time::now()); }
