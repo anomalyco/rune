@@ -669,3 +669,83 @@ fn inline_only_parser_and_reference_definitions_insert() {
     assert_eq!(Parser::new_inline("hi\r\n", Options::empty()).count(), 1);
     assert_eq!(Parser::new_inline("", Options::empty()).count(), 0);
 }
+
+#[test]
+fn cjk_punctuation_allows_closing_emphasis_without_breaking_ascii_flanking() {
+    assert_eq!(
+        events_only("**这是重点。**后面接文字", Options::empty()),
+        [
+            Event::Start(Tag::Paragraph),
+            Event::Start(Tag::Strong),
+            Event::Text(Cow::Borrowed("这是重点。")),
+            Event::End(TagEnd::Strong),
+            Event::Text(Cow::Borrowed("后面接文字")),
+            Event::End(TagEnd::Paragraph),
+        ],
+    );
+    assert_eq!(
+        events_only("**（测试）**文字", Options::empty()),
+        [
+            Event::Start(Tag::Paragraph),
+            Event::Start(Tag::Strong),
+            Event::Text(Cow::Borrowed("（测试）")),
+            Event::End(TagEnd::Strong),
+            Event::Text(Cow::Borrowed("文字")),
+            Event::End(TagEnd::Paragraph),
+        ],
+    );
+    assert_eq!(
+        events_only("**a！**b", Options::empty()),
+        [
+            Event::Start(Tag::Paragraph),
+            Event::Start(Tag::Strong),
+            Event::Text(Cow::Borrowed("a！")),
+            Event::End(TagEnd::Strong),
+            Event::Text(Cow::Borrowed("b")),
+            Event::End(TagEnd::Paragraph),
+        ],
+    );
+    assert_eq!(
+        events_only("*斜体，*继续", Options::empty()),
+        [
+            Event::Start(Tag::Paragraph),
+            Event::Start(Tag::Emphasis),
+            Event::Text(Cow::Borrowed("斜体，")),
+            Event::End(TagEnd::Emphasis),
+            Event::Text(Cow::Borrowed("继续")),
+            Event::End(TagEnd::Paragraph),
+        ],
+    );
+
+    // Common CJK/fullwidth closing and separating punctuation, plus typographic quotes before CJK.
+    for src in [
+        "**注意：**后面",
+        "**问？**答",
+        "**甲；**乙",
+        "**一、**二",
+        "**《书名》**说明",
+        "**「引用」**说明",
+        "**他说“好”**然后",
+        "前面**这是重点。**后面",
+        "**这是重点。** 后面接文字",
+    ] {
+        assert!(has_strong(src), "expected strong emphasis for {src:?}");
+    }
+
+    // GFM strikethrough also closes after CJK punctuation.
+    let strike = events_only("~~删除。~~继续", Options::ENABLE_STRIKETHROUGH);
+    assert!(
+        strike
+            .iter()
+            .any(|e| matches!(e, Event::Start(Tag::Strikethrough))),
+        "expected strikethrough for CJK punctuation close: {strike:?}",
+    );
+
+    // ASCII CommonMark 0.31.2 flanking, non-CJK smart quotes, and underscore rules stay intact.
+    assert!(!has_strong("**foo.**bar"));
+    assert!(!has_strong("**foo!**bar"));
+    assert!(!has_emphasis("*foo,*bar"));
+    assert!(!has_strong("**foo”**bar"));
+    assert!(!has_strong("__这是重点。__后面"));
+    assert!(!has_strong("a**。**b"));
+}

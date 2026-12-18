@@ -3,7 +3,9 @@
 use alloc::vec::Vec;
 
 use crate::event::TagEnd;
-use crate::util::{is_unicode_punctuation, is_unicode_whitespace};
+use crate::util::{
+    is_cjk_char, is_cjk_close_punctuation, is_unicode_punctuation, is_unicode_whitespace,
+};
 
 use super::Tok;
 
@@ -46,7 +48,16 @@ pub(super) fn flanking_flags(buf: &str, ch: u8, start: usize, end: usize) -> (bo
     let before_punct = !before_ws && is_unicode_punctuation(before);
     let after_punct = !after_ws && is_unicode_punctuation(after);
     let left = !after_ws && (!after_punct || before_ws || before_punct);
-    let right = !before_ws && (!before_punct || after_ws || after_punct);
+    // CJK writing omits spaces after closing/separating punctuation, so allow `*` and `~`
+    // runs to close directly after CJK/fullwidth punctuation (and typographic closing
+    // quotes/dashes/ellipsis when followed by a CJK character) without altering ASCII rules.
+    let cjk_close = before_punct
+        && !before.is_ascii()
+        && ch != b'_'
+        && (is_cjk_close_punctuation(before)
+            || (matches!(before, '\u{2014}' | '\u{2019}' | '\u{201D}' | '\u{2026}')
+                && is_cjk_char(after)));
+    let right = !before_ws && (!before_punct || after_ws || after_punct || cjk_close);
     match ch {
         b'_' => (left && (!right || before_punct), right && (!left || after_punct)),
         _ => (left, right),
