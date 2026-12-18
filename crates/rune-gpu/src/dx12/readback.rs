@@ -346,6 +346,65 @@ type PendingMapCb = Mutex<Option<(u64, MapAsyncCb)>>;
 #[cfg(test)]
 type PendingMapSlot = Arc<PendingMapCb>;
 
+struct PendingMapState {
+    state: Mutex<BufferMapState>,
+    pending_cb: PendingMapCb,
+}
+
+enum BufferMapSlotRepr {
+    Inline(Mutex<BufferMapState>),
+    Shared(Arc<PendingMapState>),
+}
+
+/// Stores a buffer's [`BufferMapState`] inline for `DEFAULT` buffers (which cannot schedule
+/// `map_async`) and inside a decoupled `Arc` for host-visible (`UPLOAD`/`READBACK`) buffers so
+/// queued [`PendingMapCallback`] entries never retain `ID3D12Resource` or placed heap allocations.
+pub(crate) struct BufferMapSlot(BufferMapSlotRepr);
+
+impl BufferMapSlot {
+    pub(crate) fn new(initial: BufferMapState, host_visible: bool) -> Self {
+        if host_visible {
+            Self(BufferMapSlotRepr::Shared(Arc::new(PendingMapState {
+                state: Mutex::new(initial),
+                pending_cb: Mutex::new(None),
+            })))
+        } else {
+            Self(BufferMapSlotRepr::Inline(Mutex::new(initial)))
+        }
+    }
+
+    #[inline]
+    pub(crate) fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, BufferMapState>> {
+        match &self.0 {
+            BufferMapSlotRepr::Inline(m) => m.lock(),
+            BufferMapSlotRepr::Shared(s) => s.state.lock(),
+        }
+    }
+
+    #[inline]
+    fn as_shared(&self) -> Option<&Arc<PendingMapState>> {
+        match &self.0 {
+            BufferMapSlotRepr::Inline(_) => None,
+            BufferMapSlotRepr::Shared(s) => Some(s),
+        }
+    }
+
+    fn cancel(&self, st: &mut BufferMapState, event: BufferMapEvent) -> Option<MapAsyncCb> {
+        match &self.0 {
+            BufferMapSlotRepr::Inline(_) => {
+                let _ = st.step(event);
+                None
+            }
+            BufferMapSlotRepr::Shared(s) => cancel_pending_map(st, &s.pending_cb, event),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_shared(&self) -> bool {
+        matches!(self.0, BufferMapSlotRepr::Shared(_))
+    }
+}
+
 fn take_pending_map_cb(slot: &PendingMapCb, expected_gen: u64) -> Option<MapAsyncCb> {
     let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
     if guard.as_ref().is_some_and(|(stored_gen, _)| *stored_gen == expected_gen) {
@@ -457,6 +516,9 @@ impl Dx12Buffer {
         if self.mapped_ptr.is_none() || range.start > range.end || range.end > self.size() {
             return Some(Box::new(move || callback(Err(types::BufferAsyncError))));
         }
+        let Some(map_slot) = self.map_state.as_shared() else {
+            return Some(Box::new(move || callback(Err(types::BufferAsyncError))));
+        };
         let valid_usage = match mode {
             types::MapMode::Read => self.usage.contains(types::BufferUsages::MAP_READ),
             types::MapMode::Write => self.usage.contains(types::BufferUsages::MAP_WRITE),
@@ -476,7 +538,7 @@ impl Dx12Buffer {
         let mut awaiting = None;
         let mut stale_cb = None;
         let immediate: Option<Box<dyn FnOnce() + Send>> = {
-            let mut st = self.map_state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = map_slot.state.lock().unwrap_or_else(|e| e.into_inner());
             match st.step(BufferMapEvent::RequestMap {
                 mode,
                 range,
@@ -491,8 +553,8 @@ impl Dx12Buffer {
                     submission: sub,
                     generation: expected_gen,
                 } => {
-                    stale_cb = self
-                        .pending_map_cb
+                    stale_cb = map_slot
+                        .pending_cb
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .replace((expected_gen, Box::new(callback)));
@@ -504,17 +566,17 @@ impl Dx12Buffer {
         };
         drop(stale_cb);
         if let Some((sub, expected_gen)) = awaiting {
-            let inner = Arc::clone(&self.inner);
+            let map_slot = Arc::clone(map_slot);
             sync.push_map_callback(PendingMapCallback {
                 submission: sub,
                 callback: Box::new(move |res| {
                     complete_pending_map(
-                        &inner.map_state,
-                        &inner.pending_map_cb,
+                        &map_slot.state,
+                        &map_slot.pending_cb,
                         expected_gen,
                         res.is_ok(),
                     );
-                    drop(inner);
+                    drop(map_slot);
                 }),
             });
         }
@@ -619,7 +681,7 @@ impl Dx12Buffer {
                     "cannot unmap buffer while mapped range views are still alive".into(),
                 ));
             }
-            let cancelled = cancel_pending_map(&mut st, &self.pending_map_cb, BufferMapEvent::Unmap);
+            let cancelled = self.map_state.cancel(&mut st, BufferMapEvent::Unmap);
             let staged = self
                 .creation_staging
                 .lock()
@@ -662,8 +724,7 @@ impl Dx12Buffer {
                 .is_empty()
                 .then(|| self.creation_staging.lock().unwrap_or_else(|e| e.into_inner()).take())
                 .flatten();
-            let cancelled =
-                cancel_pending_map(&mut st, &self.pending_map_cb, BufferMapEvent::Destroy);
+            let cancelled = self.map_state.cancel(&mut st, BufferMapEvent::Destroy);
             (cancelled, staged)
         };
         drop(staged);

@@ -12,7 +12,7 @@ use crate::win_com::d3d12::*;
 use crate::win_com::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 
 use super::{Dx12MemoryAllocator, HeapClass, PlacedAllocation};
-use crate::dx12::readback::{ActiveMapLeases, BufferMapState};
+use crate::dx12::readback::{ActiveMapLeases, BufferMapSlot, BufferMapState};
 use crate::dx12::sync::Dx12SyncState;
 use crate::dx12::{Dx12Error, borrow_interface_temporarily, set_debug_name};
 use crate::types;
@@ -29,11 +29,9 @@ pub struct Dx12BufferInner {
     pub(crate) creation_staging: Mutex<Option<super::UploadSlice>>,
     pub(crate) last_used_serial: AtomicU64,
     pub(crate) state: Mutex<D3D12_RESOURCE_STATES>,
-    pub(crate) map_state: Mutex<BufferMapState>,
+    pub(crate) map_state: BufferMapSlot,
     pub(crate) map_leases: Mutex<ActiveMapLeases>,
     pub(crate) map_gen: AtomicU64,
-    pub(crate) pending_map_cb:
-        Mutex<Option<(u64, Box<dyn FnOnce(Result<(), types::BufferAsyncError>) + Send>)>>,
     pub(crate) host_write_lock: Mutex<()>,
     pub(crate) sync: Weak<Dx12SyncState>,
     _placed: Option<PlacedAllocation>,
@@ -57,8 +55,10 @@ impl Drop for Dx12BufferInner {
 
 /// Concrete zero-vtable DX12 GPU buffer.
 ///
-/// Shares all synchronization and COM state inside a single `Arc<Dx12BufferInner>` while keeping
-/// `aligned_size` inline (16 bytes total) so cloned handles can override it independently in tests.
+/// Shares synchronization and COM state inside `Arc<Dx12BufferInner>` (1 `Arc` for `DEFAULT`
+/// buffers; host-visible buffers also allocate a decoupled `Arc` for map state so queued map
+/// callbacks never retain `ID3D12Resource`), keeping `aligned_size` inline (16 bytes total) so
+/// cloned handles can override it independently in tests.
 #[derive(Clone)]
 pub struct Dx12Buffer {
     pub(crate) aligned_size: u64,
@@ -171,10 +171,9 @@ impl Dx12Buffer {
             creation_staging: Mutex::new(creation_staging),
             last_used_serial: AtomicU64::new(0),
             state: Mutex::new(initial_state),
-            map_state: Mutex::new(initial_map_state),
+            map_state: BufferMapSlot::new(initial_map_state, mapped_ptr.is_some()),
             map_leases: Mutex::new(ActiveMapLeases::default()),
             map_gen: AtomicU64::new(0),
-            pending_map_cb: Mutex::new(None),
             host_write_lock: Mutex::new(()),
             sync: Arc::downgrade(sync),
             _placed: placed,

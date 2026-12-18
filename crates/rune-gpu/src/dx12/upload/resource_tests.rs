@@ -1,11 +1,11 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use super::super::texture::{Dx12Texture, Dx12TextureInner, init_subresource_states};
 use super::Dx12Buffer;
 use crate::dx12::Dx12Instance;
 use crate::types::{
-    BufferDescriptor, BufferUsages, DeviceDescriptor, Extent3d, InstanceFlags,
-    RequestAdapterOptions, TextureDimension, TextureFormat, TextureUsages,
+    BufferAsyncError, BufferDescriptor, BufferUsages, DeviceDescriptor, Extent3d, InstanceFlags,
+    MapMode, RequestAdapterOptions, TextureDimension, TextureFormat, TextureUsages,
 };
 use crate::win_com::d3d12::{D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET};
 
@@ -116,4 +116,89 @@ fn clones_share_single_arc_identity_and_single_subresource_stays_inline() {
     drop((tex, mip_tex, queue, device));
     assert!(buf.sync.upgrade().is_none());
     drop((buf, instance));
+}
+
+#[test]
+fn pending_or_cancelled_map_does_not_retain_buffer_inner() {
+    let instance = Dx12Instance::new(InstanceFlags::empty()).expect("create Dx12Instance");
+    let adapter = instance
+        .request_adapter(&RequestAdapterOptions {
+            force_fallback_adapter: true,
+            ..Default::default()
+        })
+        .expect("select WARP adapter");
+    let (device, queue) = adapter
+        .request_device(&DeviceDescriptor {
+            label: Some("dx12_map_slot_retention"),
+            ..Default::default()
+        })
+        .expect("create WARP D3D12 device");
+
+    let default_buf = device
+        .create_buffer(&BufferDescriptor {
+            label: None,
+            size: 64,
+            usage: BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+        .expect("create default buffer");
+    assert!(!default_buf.map_state.is_shared());
+
+    let mk_rb = || {
+        device
+            .create_buffer(&BufferDescriptor {
+                label: None,
+                size: 64,
+                usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            })
+            .expect("create readback buffer")
+    };
+
+    // Cancelled via unmap(): inner (and its ID3D12Resource) drops immediately on drop(rb).
+    let rb_unmap = mk_rb();
+    assert!(rb_unmap.map_state.is_shared());
+    let weak_unmap = Arc::downgrade(&rb_unmap.inner);
+    let res_unmap = Arc::new(Mutex::new(None));
+    let res_unmap_cb = Arc::clone(&res_unmap);
+    rb_unmap.map_buffer_on_submit(MapMode::Read, 0..64, move |res| {
+        *res_unmap_cb.lock().unwrap() = Some(res);
+    });
+    assert_eq!(Arc::strong_count(&rb_unmap.inner), 1);
+    rb_unmap.unmap().expect("cancel pending map via unmap");
+    assert_eq!(*res_unmap.lock().unwrap(), Some(Err(BufferAsyncError)));
+    drop(rb_unmap);
+    assert!(weak_unmap.upgrade().is_none());
+
+    // Cancelled via destroy(): inner drops immediately on drop(rb).
+    let rb_destroy = mk_rb();
+    let weak_destroy = Arc::downgrade(&rb_destroy.inner);
+    let res_destroy = Arc::new(Mutex::new(None));
+    let res_destroy_cb = Arc::clone(&res_destroy);
+    rb_destroy.map_buffer_on_submit(MapMode::Read, 0..64, move |res| {
+        *res_destroy_cb.lock().unwrap() = Some(res);
+    });
+    assert_eq!(Arc::strong_count(&rb_destroy.inner), 1);
+    rb_destroy.destroy();
+    assert_eq!(*res_destroy.lock().unwrap(), Some(Err(BufferAsyncError)));
+    drop(rb_destroy);
+    assert!(weak_destroy.upgrade().is_none());
+
+    // Dropped while pending without cancelling: inner drops immediately, and the decoupled map
+    // slot still delivers the teardown error callback without invoking user code inside Drop.
+    let rb_drop = mk_rb();
+    let weak_drop = Arc::downgrade(&rb_drop.inner);
+    let res_drop = Arc::new(Mutex::new(None));
+    let res_drop_cb = Arc::clone(&res_drop);
+    rb_drop.map_buffer_on_submit(MapMode::Read, 0..64, move |res| {
+        *res_drop_cb.lock().unwrap() = Some(res);
+    });
+    assert_eq!(Arc::strong_count(&rb_drop.inner), 1);
+    drop(rb_drop);
+    assert!(weak_drop.upgrade().is_none());
+    assert!(res_drop.lock().unwrap().is_none());
+
+    drop((default_buf, queue, device));
+    assert_eq!(*res_drop.lock().unwrap(), Some(Err(BufferAsyncError)));
+    drop(instance);
 }
