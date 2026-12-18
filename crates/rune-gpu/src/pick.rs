@@ -238,7 +238,7 @@ where
         if hardware_only && let Some(label) = software_label(&adapter) {
             let (adapters, infos) = cached.get_or_insert_with(enumerate);
             let count = Some(infos.iter().filter(|(info, _)| !is_software_info(info)).count());
-            if let Some(index) = crate::fallback::pick_best_adapter(power, infos).filter(|&i| !is_auto_deferred_info(&infos[i].0)) {
+            if let Some(index) = crate::fallback::pick_best_adapter_filtered(power, infos, |info| !is_auto_deferred_info(info)) {
                 return Ok((adapters.swap_remove(index), reason, count));
             }
             let msg = if infos.iter().any(|(info, usable)| *usable && crate::present_policy::is_nvidia_kepler_nvk(info)) {

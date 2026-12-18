@@ -185,7 +185,11 @@ pub fn adapter_rank_key(
 
 /// Coarse adapter tier: healthy hardware (`0`) < auto-deferred Kepler `NVK` (`1`) < software (`2`).
 fn adapter_tier(info: &crate::AdapterInfo) -> u8 {
-    if is_software_adapter(info) {
+    #[cfg(not(target_arch = "wasm32"))]
+    let is_sw = crate::pick::is_software_info(info);
+    #[cfg(target_arch = "wasm32")]
+    let is_sw = is_software_adapter(info);
+    if is_sw {
         2
     } else if crate::present_policy::is_nvidia_kepler_nvk(info) {
         1
@@ -194,21 +198,30 @@ fn adapter_tier(info: &crate::AdapterInfo) -> u8 {
     }
 }
 
+/// Like [`pick_best_adapter`], dropping adapters where `allow(info)` is `false` before ranking.
+pub(crate) fn pick_best_adapter_filtered(
+    power: crate::PowerPreference,
+    adapters: &[(crate::AdapterInfo, bool)],
+    mut allow: impl FnMut(&crate::AdapterInfo) -> bool,
+) -> Option<usize> {
+    adapters
+        .iter()
+        .enumerate()
+        .filter(|(_, (info, usable))| *usable && allow(info))
+        .min_by_key(|(index, (info, _))| {
+            let (_, backend, device, idx) = adapter_rank_key(info, power, *index);
+            (adapter_tier(info), backend, device, idx)
+        })
+        .map(|(index, _)| index)
+}
+
 /// Picks the highest-ranked usable adapter in `adapters`, keeping healthy hardware ahead of
 /// auto-deferred NVIDIA Kepler `NVK` and software adapters even under `PowerPreference::None`.
 pub fn pick_best_adapter(
     power: crate::PowerPreference,
     adapters: &[(crate::AdapterInfo, bool)],
 ) -> Option<usize> {
-    adapters
-        .iter()
-        .enumerate()
-        .filter(|(_, (_, usable))| *usable)
-        .min_by_key(|(index, (info, _))| {
-            let (_, backend, device, idx) = adapter_rank_key(info, power, *index);
-            (adapter_tier(info), backend, device, idx)
-        })
-        .map(|(index, _)| index)
+    pick_best_adapter_filtered(power, adapters, |_| true)
 }
 
 /// Result of a Vulkan-first adapter probe with lazy Linux GL/GLES fallback ([`pick_with_lazy_gl`]).

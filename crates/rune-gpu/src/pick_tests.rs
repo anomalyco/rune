@@ -946,4 +946,15 @@ fn hybrid_kepler_nvk_prefers_healthy_igpu_and_honors_pin_and_forced_gpu() {
     assert_eq!((picked.name.as_str(), reason), (kepler.name.as_str(), Reason::LowPower));
     let (picked, reason, _) = pick_with_requirement(Some("GTX 650"), None, None, None, Vec::new, false, true, true, mk_hybrid, |_| Err("pinned".into()), defer_label).unwrap();
     assert_eq!((picked.name.as_str(), reason), (kepler.name.as_str(), Reason::EnvName));
+
+    // WGPU_POWER_PREF=none with a DeviceType::Other software adapter (e.g. misclassified lavapipe)
+    // listed first still selects healthy Intel hardware under hardware_only.
+    let other_sw = crate::AdapterInfo { driver: "lavapipe".into(), ..info("Mesa CPU", Vulkan, crate::DeviceType::Other) };
+    let mk_sw_intel = || (vec![other_sw.clone(), intel.clone()], vec![(other_sw.clone(), true), (intel.clone(), true)]);
+    assert_eq!(pick_best_adapter(NoPref, &[(other_sw.clone(), true), (intel.clone(), true)]), Some(1));
+    assert_eq!(pick_best_adapter(NoPref, &[(other_sw.clone(), true), (kepler.clone(), true)]), Some(1));
+    let (picked, reason, _) = pick_with_requirement(
+        None, Some(NoPref), None, None, Vec::new, false, true, true, mk_sw_intel, |_| Ok(other_sw.clone()), defer_label,
+    ).unwrap();
+    assert_eq!((picked.name.as_str(), reason), ("Intel Iris Xe", Reason::EnvPower));
 }
