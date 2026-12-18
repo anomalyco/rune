@@ -770,13 +770,13 @@ fn waiting_row_field_lines_match_shaped_bounds_and_contextual_advances() {
 
     // Pick a narrow width (starting at 140 pt = 156 pt viewport minus TextArea's 2 * 8 pt padding)
     // where bounded proportional wrapping proves break positions and stays deferred across scales.
-    let wrap_w = [140.0_f32, 138.0, 160.0, 180.0, 200.0, 220.0, 250.0, 280.0, 310.0]
+    let wrap_w = [140.0_f32, 138.0, 160.0, 180.0, 200.0, 220.0, 250.0, 280.0]
         .into_iter()
         .find(|&w| {
             [1.333_f32, 1.25].iter().all(|&sc| {
                 let probe = make_rt(&wrap_doc, w, None, sc);
-                editor_layout(&probe, "editor").waiting()
-                    && editor_layout(&probe, "editor").total_visual_lines() > 2_000
+                let pl = editor_layout(&probe, "editor");
+                pl.waiting() && pl.paragraphs.iter().map(|p| p.lines as usize).sum::<usize>() > 2_000
             })
         })
         .expect("expected a narrow width where wrap_doc both wraps and stays deferred");
