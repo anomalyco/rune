@@ -50,6 +50,7 @@ struct AuditCx<'a> {
     active_descendants: HashSet<u64>,
     controlled_composite: HashSet<u64>,
     checked_rt_targets: HashSet<usize>,
+    relations: super::key_index::Relations<'a>,
     #[doc(hidden)] pub issues: Vec<A11yIssue>,
 }
 
@@ -96,6 +97,7 @@ fn audit_inner(
         active_descendants,
         controlled_composite,
         checked_rt_targets: HashSet::default(),
+        relations: super::key_index::Relations::lazy(),
         issues: Vec::new(),
     };
     cx.walk_ak(root, false, false);
@@ -313,6 +315,32 @@ impl AuditCx<'_> {
                     in_secure,
                 );
             }
+        }
+
+        // 4b. DanglingControls (opt-in) — checks El::controls across disclosures, comboboxes, tabs, etc.
+        if self.options.is_enabled(A11yAuditRule::DanglingControls)
+            && !inline_link
+            && let Some(i) = rt_own
+            && let Some(target_key) = self.view.nodes()[i]
+                .a11y
+                .more
+                .as_deref()
+                .and_then(|m| m.controls.as_deref())
+                .filter(|s| !s.trim().is_empty())
+            && self.relations.related_target(self.view, i, target_key).is_none()
+        {
+            let state = match n.is_expanded() {
+                Some(false) => " (collapsed)",
+                Some(true) => " (expanded)",
+                None => "",
+            };
+            self.push_issue(
+                key.clone(),
+                role_name.clone(),
+                A11yAuditRule::DanglingControls,
+                format!("controls target {target_key:?} is not mounted{state}"),
+                in_secure,
+            );
         }
 
         // 5. LabelInNameMismatch (WCAG 2.5.3) — interactive controls only, never containers.

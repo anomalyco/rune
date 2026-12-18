@@ -284,6 +284,8 @@ pub enum A11yAuditRule {
     DuplicateSiblingName,
     /// Text contrast below threshold against the composited solid fill behind it (WCAG 1.4.3, opt-in).
     LowTextContrast,
+    /// Control or disclosure whose `El::controls` (`aria-controls`) key does not resolve to a mounted node (opt-in).
+    DanglingControls,
 }
 
 impl A11yAuditRule {
@@ -296,6 +298,7 @@ impl A11yAuditRule {
             Self::LabelInNameMismatch => 1 << 4,
             Self::DuplicateSiblingName => 1 << 5,
             Self::LowTextContrast => 1 << 6,
+            Self::DanglingControls => 1 << 7,
         }
     }
 
@@ -309,6 +312,7 @@ impl A11yAuditRule {
             Self::LabelInNameMismatch => "label-in-name-mismatch",
             Self::DuplicateSiblingName => "duplicate-sibling-name",
             Self::LowTextContrast => "low-text-contrast",
+            Self::DanglingControls => "dangling-controls",
         }
     }
 
@@ -322,6 +326,7 @@ impl A11yAuditRule {
             "label-in-name-mismatch" => Some(Self::LabelInNameMismatch),
             "duplicate-sibling-name" => Some(Self::DuplicateSiblingName),
             "low-text-contrast" => Some(Self::LowTextContrast),
+            "dangling-controls" => Some(Self::DanglingControls),
             _ => None,
         }
     }
@@ -338,7 +343,7 @@ const DEFAULT_AUDIT_RULES: u8 = A11yAuditRule::UnnamedControl.bit()
     | A11yAuditRule::LabelInNameMismatch.bit()
     | A11yAuditRule::DuplicateSiblingName.bit();
 
-const ALL_AUDIT_RULES: u8 = DEFAULT_AUDIT_RULES | A11yAuditRule::LowTextContrast.bit();
+const ALL_AUDIT_RULES: u8 = DEFAULT_AUDIT_RULES | A11yAuditRule::LowTextContrast.bit() | A11yAuditRule::DanglingControls.bit();
 
 /// One accessibility problem reported by [`Runtime::a11y_audit`](crate::Runtime::a11y_audit).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -413,6 +418,12 @@ impl A11yAuditOptions {
     /// Enables or disables [`A11yAuditRule::LowTextContrast`].
     #[inline] pub fn with_contrast(self, enabled: bool) -> Self {
         if enabled { self.enable(A11yAuditRule::LowTextContrast) } else { self.disable(A11yAuditRule::LowTextContrast) }
+    }
+
+    /// Enables or disables [`A11yAuditRule::DanglingControls`].
+    #[cfg(any(feature = "a11y-tree", test))]
+    #[inline] pub fn with_dangling_controls(self, enabled: bool) -> Self {
+        if enabled { self.enable(A11yAuditRule::DanglingControls) } else { self.disable(A11yAuditRule::DanglingControls) }
     }
 
     #[cfg(any(feature = "a11y-tree", test))]

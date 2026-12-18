@@ -3,9 +3,12 @@
 //! (`ArrowRight` expand or move to first child, `ArrowLeft` collapse or move to parent,
 //! `Home`/`End`/`PageUp`/`PageDown`), and WAI-ARIA `tree` / `treeitem` wiring.
 
+mod aria;
 mod builder;
 mod edit;
 mod nav;
+
+pub use aria::{TreeItemAria, TreeItemAriaExt, aria_tree, aria_tree_item, aria_tree_item_extra};
 
 #[cfg(test)]
 #[path = "tree/tests.rs"]
@@ -24,10 +27,9 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
-use rune::{El, KeyEvent, Mods, Tx};
+use rune::{KeyEvent, Mods, Tx};
 
 use crate::list_nav::{self, TypeAhead, page_size};
-use crate::nonblank;
 
 /// What a key did to a [`TreeState`] (or `rune_kit::TreeModel`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,12 +58,13 @@ pub struct TreeRow<'a> {
     pub matched: bool,
     multi: bool,
     editing: bool,
+    disabled: bool,
 }
 
 impl<'a> TreeRow<'a> {
     /// Creates a row state snapshot for drawing a tree item outside a [`TreeState`].
     pub fn new(id: &'a str, depth: u32) -> TreeRow<'a> {
-        TreeRow { id, depth, expanded: None, selected: false, cursor: false, matched: false, multi: false, editing: false }
+        TreeRow { id, depth, expanded: None, selected: false, cursor: false, matched: false, multi: false, editing: false, disabled: false }
     }
     /// Sets the branch disclosure state (`Some(open)` for a branch, `None` for a leaf).
     pub fn expanded(mut self, open: Option<bool>) -> Self { self.expanded = open; self }
@@ -75,6 +78,10 @@ impl<'a> TreeRow<'a> {
     pub fn editing(mut self, on: bool) -> Self { self.editing = on; self }
     /// Whether this row is currently being renamed inline.
     pub const fn is_editing(&self) -> bool { self.editing }
+    /// Sets whether this row is disabled.
+    pub fn disabled(mut self, on: bool) -> Self { self.disabled = on; self }
+    /// Whether this row is disabled.
+    pub const fn is_disabled(&self) -> bool { self.disabled }
 }
 
 struct NodeMeta {
@@ -85,6 +92,7 @@ struct NodeMeta {
     branch: bool,
     open: bool,
     selected: bool,
+    disabled: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -148,6 +156,39 @@ impl TreeState {
     pub fn is_selected(&self, id: &str) -> bool { self.index.get(id).is_some_and(|&i| self.nodes[i].selected) }
     pub fn cursor(&self) -> Option<&str> { self.cursor.map(|c| self.nodes[c].id.as_str()) }
     pub fn clear_selection(&mut self) { self.nodes.iter_mut().for_each(|n| n.selected = false); }
+    /// Marks `id` disabled or enabled, returning `true` when the node exists and changed.
+    /// Disabling a selected node clears its selection.
+    pub fn set_disabled(&mut self, id: &str, disabled: bool) -> bool {
+        let Some(&i) = self.index.get(id) else { return false };
+        if self.nodes[i].disabled == disabled { return false; }
+        self.nodes[i].disabled = disabled;
+        if disabled { self.nodes[i].selected = false; }
+        true
+    }
+
+    /// Whether `id` is currently marked disabled.
+    pub fn is_disabled(&self, id: &str) -> bool {
+        self.index.get(id).is_some_and(|&i| self.nodes[i].disabled)
+    }
+
+    fn skip_disabled_row(&self, from: Option<usize>, target: usize) -> Option<usize> {
+        let vis = self.rows();
+        let len = vis.rows.len();
+        if target >= len { return None; }
+        if !self.nodes[vis.rows[target]].disabled { return Some(target); }
+        let forward = if target == 0 {
+            true
+        } else if target + 1 == len {
+            false
+        } else {
+            from.is_none_or(|at| target >= at)
+        };
+        if forward {
+            (target + 1..len).find(|&r| !self.nodes[vis.rows[r]].disabled)
+        } else {
+            (0..target).rev().find(|&r| !self.nodes[vis.rows[r]].disabled)
+        }
+    }
     pub fn is_filtering(&self) -> bool { self.filter.is_some() }
     pub fn visible_len(&self) -> usize { self.rows().rows.len() }
 
@@ -185,7 +226,7 @@ impl TreeState {
         slot.insert(i);
         let depth = parent.map_or(0, |p| self.nodes[p].depth + 1);
         match parent { Some(p) => self.nodes[p].children.push(i), None => self.roots.push(i) }
-        self.nodes.push(NodeMeta { id, parent, children: Vec::new(), depth, branch, open: false, selected: false });
+        self.nodes.push(NodeMeta { id, parent, children: Vec::new(), depth, branch, open: false, selected: false, disabled: false });
         if let Some(f) = &mut self.filter {
             f.shown.push(Shown::Hidden);
             f.closed.push(false);
@@ -369,6 +410,7 @@ impl TreeState {
     pub fn select(&mut self, id: &str) { if let Some(&i) = self.index.get(id) { self.select_only(i); } }
 
     fn select_only(&mut self, i: usize) {
+        if self.nodes[i].disabled { return; }
         self.clear_selection();
         self.nodes[i].selected = true;
         self.cursor = Some(i);
@@ -377,6 +419,7 @@ impl TreeState {
 
     pub fn set_selected(&mut self, id: &str, on: bool) {
         let Some(&i) = self.index.get(id) else { return };
+        if on && self.nodes[i].disabled { return; }
         if !self.multi { self.clear_selection(); }
         self.nodes[i].selected = on;
         self.cursor = Some(i);
@@ -391,12 +434,13 @@ impl TreeState {
         if a == usize::MAX || b == usize::MAX { return self.select_only(i); }
         let range: Vec<usize> = self.rows().rows[a.min(b)..=a.max(b)].to_vec();
         self.clear_selection();
-        for j in range { self.nodes[j].selected = true; }
+        for j in range { if !self.nodes[j].disabled { self.nodes[j].selected = true; } }
         self.cursor = Some(i);
     }
 
     pub fn click(&mut self, id: &str, mods: Mods) -> bool {
         let Some(&i) = self.index.get(id) else { return false };
+        if self.nodes[i].disabled { return false; }
         if self.multi && mods.shift { self.select_range(id); return false; }
         if self.multi && mods.cmd {
             self.nodes[i].selected = !self.nodes[i].selected;
@@ -542,6 +586,7 @@ impl TreeState {
             matched: self.filter.as_ref().is_some_and(|f| f.shown[i] == Shown::Match),
             multi: self.multi,
             editing: self.is_editing(&n.id),
+            disabled: n.disabled,
         }))
     }
 
@@ -594,13 +639,16 @@ impl TreeState {
             TreeNavAction::Consume => TreeKey::Handled,
             TreeNavAction::SelectAll => {
                 let rows = self.rows().rows.clone();
-                for i in rows { self.nodes[i].selected = true; }
+                for i in rows { if !self.nodes[i].disabled { self.nodes[i].selected = true; } }
                 TreeKey::Handled
             }
             TreeNavAction::Activate { row } => self.activate(row, tx),
-            TreeNavAction::Move { row, extend } => self.go(row, extend, tx),
-            TreeNavAction::Expand { row } => { let i = self.rows().rows[row]; self.set_open(i, true); TreeKey::Handled }
-            TreeNavAction::Collapse { row } => { let i = self.rows().rows[row]; self.set_open(i, false); TreeKey::Handled }
+            TreeNavAction::Move { row, extend } => match self.skip_disabled_row(at, row) {
+                Some(r) => self.go(r, extend, tx),
+                None => TreeKey::Handled,
+            },
+            TreeNavAction::Expand { row } => { let i = self.rows().rows[row]; if !self.nodes[i].disabled { self.set_open(i, true); } TreeKey::Handled }
+            TreeNavAction::Collapse { row } => { let i = self.rows().rows[row]; if !self.nodes[i].disabled { self.set_open(i, false); } TreeKey::Handled }
             TreeNavAction::TypeAhead(t) => {
                 let prefix = self.type_ahead.step(&t, tx.clock());
                 let matched = match label {
@@ -618,6 +666,7 @@ impl TreeState {
     fn activate(&mut self, row: usize, tx: &Tx) -> TreeKey {
         if tx.key_repeat() { return TreeKey::Handled; }
         let i = self.rows().rows[row];
+        if self.nodes[i].disabled { return TreeKey::Handled; }
         if self.openable(i) {
             self.set_open(i, !self.open(i));
             return TreeKey::Handled;
@@ -638,55 +687,8 @@ impl TreeState {
     pub fn type_select<'a>(&self, prefix: &str, label: &dyn Fn(usize) -> &'a str) -> Option<usize> {
         let v = self.rows();
         let at = self.cursor.map(|c| v.row_of[c]).filter(|&r| r != usize::MAX);
-        list_nav::type_select(prefix, at, v.rows.len(), |r| label(v.rows[r]))
+        list_nav::type_select(prefix, at, v.rows.len(), |r| { let i = v.rows[r]; if self.nodes[i].disabled { "" } else { label(i) } })
     }
-}
-
-/// WAI-ARIA `treeitem` attribute descriptor (`level`, `expanded`, `selected`, `set_size`, `pos_in_set`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TreeItemAria<'a> {
-    pub label: Option<&'a str>,
-    /// 1-based ARIA `aria-level` (`depth + 1`).
-    pub level: u32,
-    /// `Some(open)` for a branch (`aria-expanded`), `None` for a leaf.
-    pub expanded: Option<bool>,
-    pub selected: bool,
-    /// Optional explicit 1-based `(pos_in_set, set_size)`.
-    pub pos_in_set: Option<(usize, usize)>,
-}
-
-impl<'a> TreeItemAria<'a> {
-    /// Builds an ARIA descriptor from a [`TreeRow`] snapshot (`level = row.depth + 1`).
-    pub fn from_row(row: &TreeRow<'_>) -> Self {
-        Self { label: None, level: row.depth.saturating_add(1), expanded: row.expanded, selected: row.selected, pos_in_set: None }
-    }
-    /// Sets `aria-label`.
-    pub fn label(mut self, label: &'a str) -> Self { self.label = Some(label); self }
-    /// Sets explicit 1-based `aria-posinset` and `aria-setsize`.
-    pub fn position(mut self, pos_in_set: usize, set_size: usize) -> Self { self.pos_in_set = Some((pos_in_set, set_size)); self }
-    /// Applies these WAI-ARIA attributes onto `el`.
-    pub fn apply(self, el: El) -> El { aria_tree_item(el, self) }
-}
-
-/// Decorates `el` as a focusable WAI-ARIA `tree` container with optional `label`,
-/// `multiselectable`, and `aria-activedescendant`.
-pub fn aria_tree(el: El, label: Option<&str>, multiselectable: bool, active_descendant: Option<&str>) -> El {
-    let mut e = el.role("tree").focusable(true);
-    if let Some(lbl) = label.and_then(nonblank) { e = e.label(lbl); }
-    if multiselectable { e = e.multiselectable(true); }
-    if let Some(id) = active_descendant.filter(|s| !s.is_empty()) { e = e.active_descendant(id); }
-    e
-}
-
-/// Decorates `el` as a WAI-ARIA `treeitem` with `level`, `focus_selected`, optional `label`,
-/// optional `expanded`, and optional `(pos_in_set, set_size)`.
-pub fn aria_tree_item(el: El, item: TreeItemAria<'_>) -> El {
-    let mut e = el.role("treeitem");
-    if let Some(lbl) = item.label { e = e.label(lbl); }
-    e = e.level(item.level).focus_selected(item.selected);
-    if let Some(open) = item.expanded { e = e.expanded(open); }
-    if let Some((pos, size)) = item.pos_in_set { e = e.position_in_set(pos, size); }
-    e
 }
 
 fn sort_indices_stable(

@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::hash::Hash;
 use std::rc::Rc;
 
-use rune::{El, GrowthSpec, ScrollSpec, TextHighlight, col, memo, row};
+use rune::{El, GrowthSpec, ScrollSpec, StateRef, TextHighlight, col, memo, row};
 
 use super::view::{AnsiViewOpts, impl_ansi_view_builders};
 use super::{AnsiLine, AnsiLog, format_row_key};
@@ -118,14 +118,17 @@ impl<S: 'static> LogView<S> {
             .py(self.opts.pad_y)
             .selection_group(self.opts.selectable)
             .growth(GrowthSpec::default())
-            .virtual_rows(
+            .virtual_rows_erased(
                 count,
                 r.line_px,
-                move |st: &S, i| {
-                    let seq = key_get(st).line(i).map_or(i as u64, AnsiLine::seq);
+                move |st: StateRef<'_>, i| {
+                    let seq = st.cast::<S>().and_then(|s| key_get(s).line(i)).map_or(i as u64, AnsiLine::seq);
                     Cow::Owned(format_row_key(seq))
                 },
-                move |st: &S, i| {
+                move |st: StateRef<'_>, i| {
+                    let Some(st) = st.cast::<S>() else {
+                        return row().w_full().min_h(row_look.line_px);
+                    };
                     let Some(line) = row_get(st).line(i) else {
                         return row().w_full().min_h(row_look.line_px);
                     };

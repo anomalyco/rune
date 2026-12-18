@@ -460,7 +460,9 @@ impl TreeRows {
         if item.key_ref().is_none() {
             item = item.key(item_key);
         }
-        if let Some(lens) = &self.state_mut {
+        if row.is_disabled() {
+            item = item.disabled(true);
+        } else if let Some(lens) = &self.state_mut {
             let (lens, on_select, on_toggle) =
                 (lens.clone(), self.on_select.clone(), self.on_toggle.clone());
             let focus_tree = self.tree_key.clone();

@@ -58,6 +58,7 @@ fn rule_slug_round_trip_and_default_options() {
         (A11yAuditRule::LabelInNameMismatch, "label-in-name-mismatch"),
         (A11yAuditRule::DuplicateSiblingName, "duplicate-sibling-name"),
         (A11yAuditRule::LowTextContrast, "low-text-contrast"),
+        (A11yAuditRule::DanglingControls, "dangling-controls"),
     ];
     let defaults = A11yAuditOptions::new();
     let all = A11yAuditOptions::all();
@@ -66,7 +67,7 @@ fn rule_slug_round_trip_and_default_options() {
         assert_eq!(rule.to_string(), slug);
         assert_eq!(A11yAuditRule::parse(slug), Some(rule));
         assert!(all.is_enabled(rule));
-        if rule == A11yAuditRule::LowTextContrast {
+        if matches!(rule, A11yAuditRule::LowTextContrast | A11yAuditRule::DanglingControls) {
             assert!(!defaults.is_enabled(rule));
         } else {
             assert!(defaults.is_enabled(rule));
@@ -589,4 +590,54 @@ fn strict_redaction_never_leaks_secure_child_image_label_into_public_ancestor_de
             "secure child label leaked into public ancestor issue detail: {issue:#?}"
         );
     }
+}
+
+#[test]
+fn dangling_controls_is_opt_in_and_reports_unmounted_disclosure_targets() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().w_full().gap(8.0)
+            .child(
+                el().key("disc-missing")
+                    .role("button")
+                    .label("Collapsed section")
+                    .expanded(false)
+                    .controls("missing-panel")
+                    .size(48.0, 48.0)
+                    .on_press(|_: &mut ()| {}),
+            )
+            .child(
+                el().key("disc-ok")
+                    .role("button")
+                    .label("Open section")
+                    .expanded(true)
+                    .controls("ok-panel")
+                    .size(48.0, 48.0)
+                    .on_press(|_: &mut ()| {}),
+            )
+            .child(el().key("ok-panel").role("group").label("Panel").size(48.0, 48.0))
+    }
+
+    let rt = run_frame(view);
+    assert!(
+        find_issue(&rt.a11y_audit(), Some("disc-missing"), A11yAuditRule::DanglingControls).is_none(),
+        "DanglingControls must remain opt-in so collapsed disclosures stay clean by default"
+    );
+
+    let opts = A11yAuditOptions::new().with_dangling_controls(true);
+    let issues = rt.a11y_audit_with(&opts);
+    let hit = find_issue(&issues, Some("disc-missing"), A11yAuditRule::DanglingControls)
+        .expect("expected DanglingControls on collapsed disclosure");
+    assert!(hit.detail.contains("missing-panel") && hit.detail.contains("collapsed"), "{hit:?}");
+    assert!(
+        find_issue(&issues, Some("disc-ok"), A11yAuditRule::DanglingControls).is_none(),
+        "mounted controls target must not fire"
+    );
+    assert!(
+        find_issue(
+            &rt.a11y_audit_with(&A11yAuditOptions::all().with_dangling_controls(false)),
+            Some("disc-missing"),
+            A11yAuditRule::DanglingControls,
+        )
+        .is_none()
+    );
 }

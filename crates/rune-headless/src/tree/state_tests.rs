@@ -549,3 +549,59 @@ fn handle_key_with_default_labels_matches_live_node_ids() {
         TreeKey::Ignored
     );
 }
+
+#[test]
+fn disabled_nodes_are_skipped_by_click_selection_navigation_and_typeahead() {
+    let mut st = TreeState::new();
+    st.set_multi(true);
+    assert!(st.insert(None, "alpha".into(), false));
+    assert!(st.insert(None, "beta".into(), true));
+    assert!(st.insert(Some("beta"), "beta_child".into(), false));
+    assert!(st.insert(None, "gamma".into(), false));
+
+    // Disabling a selected node clears its selection and reflects on TreeRow.
+    st.select("beta");
+    assert!(st.is_selected("beta"));
+    assert!(st.set_disabled("beta", true));
+    assert!(!st.set_disabled("beta", true));
+    assert!(!st.set_disabled("missing", true));
+    assert!(st.is_disabled("beta"));
+    assert!(!st.is_selected("beta"));
+    assert!(st.row(1).expect("beta row").1.is_disabled());
+
+    // Click and range selection skip disabled nodes.
+    assert!(!st.click("beta", Mods::default()));
+    assert!(!st.is_selected("beta"));
+    assert!(st.click("alpha", Mods::default()));
+    st.select_range("gamma");
+    assert!(st.is_selected("alpha"));
+    assert!(!st.is_selected("beta"));
+    assert!(st.is_selected("gamma"));
+
+    // Down and Up hop over disabled rows; SelectAll skips disabled rows; typeahead skips.
+    let mut tx = Tx::default();
+    let key = |k: Key| KeyEvent { key: k, mods: Mods::NONE };
+    assert!(st.click("alpha", Mods::NONE));
+    assert_eq!(st.handle_key_with_default_labels(&key(Key::Down), &mut tx), TreeKey::Handled);
+    assert_eq!(st.cursor(), Some("gamma"));
+    assert_eq!(st.handle_key_with_default_labels(&key(Key::Up), &mut tx), TreeKey::Handled);
+    assert_eq!(st.cursor(), Some("alpha"));
+
+    st.type_ahead_mut().reset();
+    assert_eq!(st.type_select("b", &|i| st.id_of(i)), None);
+
+    let cmd = Mods { cmd: true, ..Mods::NONE };
+    st.clear_selection();
+    assert_eq!(
+        st.handle_key_with_default_labels(&KeyEvent { key: Key::Command('a'), mods: cmd }, &mut tx),
+        TreeKey::Handled
+    );
+    assert!(st.is_selected("alpha") && !st.is_selected("beta") && st.is_selected("gamma"));
+
+    // TreeItemAria preserves its 5 fields; TreeItemAriaExt adds checked, controls, disabled.
+    let base = TreeItemAria { label: Some("Beta"), level: 1, expanded: Some(false), selected: false, pos_in_set: Some((2, 3)) };
+    let ext = base.checked(Some(true)).controls("beta-group").disabled(true);
+    assert_eq!(ext.base, base);
+    let _el = ext.apply(row());
+    let _from_row = TreeItemAriaExt::from_row(&st.row(1).unwrap().1).apply(row());
+}

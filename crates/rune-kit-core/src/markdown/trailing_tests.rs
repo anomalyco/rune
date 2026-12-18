@@ -234,3 +234,76 @@ fn markdown_trailing_element_receives_pointer_press() {
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.clicks, 1, "trailing element inside selectable Markdown handles clicks");
 }
+
+#[test]
+fn windowed_markdown_attaches_trailing_and_copy_html_toggle() {
+    use std::fmt::Write as _;
+    use std::num::NonZeroU8;
+
+    let mut big = String::new();
+    for i in 0..40 {
+        writeln!(big, "Paragraph number {i}.").ok();
+        big.push('\n');
+    }
+    struct WinState {
+        style: MarkdownStyle,
+        src: String,
+    }
+    fn win_view(s: &WinState, _: &mut Cx<WinState>) -> El {
+        col().w(360.0).h(400.0).child(
+            Markdown::new(s.src.clone())
+                .mono_tab_columns(NonZeroU8::new(2).expect("non-zero"))
+                .trailing_on_last_line(8.0, text("12:34").key("win-ts").font(meta_style()))
+                .render(&s.style)
+                .key("win-md"),
+        )
+    }
+    let mut rt = Runtime::new(
+        WinState { style: MarkdownStyle::neutral(true), src: big },
+        win_view,
+        (380.0, 420.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let ts_rect = find_rect(&rt, "win-ts").expect("windowed trailing element mounted");
+    let md_rect = find_rect(&rt, "win-md").expect("windowed markdown rect");
+    assert!(ts_rect[0] >= md_rect[0] && ts_rect[2] > 0.0, "ts={ts_rect:?} md={md_rect:?}");
+
+    struct CopyState {
+        style: MarkdownStyle,
+        html: bool,
+    }
+    fn copy_view(s: &CopyState, _: &mut Cx<CopyState>) -> El {
+        col().w(300.0).h(120.0).child(
+            Markdown::new("Hello **world**")
+                .selectable(true)
+                .copy_html(s.html)
+                .render(&s.style)
+                .key("doc"),
+        )
+    }
+    let run_copy = |html: bool| {
+        let mut r = Runtime::new(
+            CopyState { style: MarkdownStyle::neutral(true), html },
+            copy_view,
+            (320.0, 140.0),
+            Env::new(true, 1.0),
+        );
+        let clipboard = rune::clipboard::memory();
+        r.use_clipboard(&clipboard);
+        r.frame(0.0);
+        r.update(|_, tx| tx.select_all_text("doc"));
+        r.frame(1.0 / 60.0);
+        r.key(rune::KeyEvent { key: rune::Key::Command('c'), mods: rune::Mods::CMD });
+        r.frame(1.0 / 60.0);
+        let plain = clipboard.text().expect("clipboard text").to_string();
+        let html_out = clipboard.content().and_then(|c| c.html().map(str::to_owned));
+        (plain, html_out)
+    };
+    let (plain_off, html_off) = run_copy(false);
+    assert_eq!(plain_off, "Hello world");
+    assert_eq!(html_off, None);
+    let (plain_on, html_on) = run_copy(true);
+    assert_eq!(plain_on, "Hello world");
+    assert!(html_on.is_some_and(|h| h.contains("<strong>world</strong>")));
+}

@@ -110,6 +110,16 @@ impl<T> TreeModel<T> {
         self.meta.set_right_to_left(rtl);
     }
 
+    /// Marks `id` disabled or enabled, clearing its selection when disabled.
+    pub fn set_disabled(&mut self, id: &str, disabled: bool) -> bool {
+        self.meta.set_disabled(id, disabled)
+    }
+
+    /// Whether `id` is currently marked disabled.
+    pub fn is_disabled(&self, id: &str) -> bool {
+        self.meta.is_disabled(id)
+    }
+
     /// Adds `id` under `parent` (`None` for the top level), after its siblings. Returns false
     /// and adds nothing when `id` is already in the tree or `parent` isn't.
     pub fn insert(&mut self, parent: Option<&str>, id: impl Into<String>, data: T) -> bool {

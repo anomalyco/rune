@@ -169,6 +169,7 @@ impl Renderer<'_> {
         }
         .font(s.code_block)
         .color(ink)
+        .mono_tab_columns(self.mono_tab_columns)
         .by_line();
         // Under `scroll_wide`, unwrapped code sits inside `scroll_x()` with unconstrained width
         // (`max_width = None`), so `wrap_anywhere().wrap_greedy()` has zero effect while unwrapped

@@ -818,3 +818,53 @@ fn colon_sgr_truecolor_handles_nine_parts_and_rejects_omitted_channels() {
     let plain = AnsiLog::parse("\x1b[38:2::::mplain");
     assert!(plain.line(0).expect("line 0").is_plain());
 }
+
+#[test]
+fn osc8_links_levels_timestamps_paths_and_matching_lines() {
+    let mut log = AnsiLog::new();
+    log.push("see \x1b]8;id=1;https://example.com\x07\x1b[1mfi");
+    log.push("rst\x1b[0m\x1b]8;;\x07 and \x1b]8;;https://example.org\x1b\\sec\x1b]8;;\x1b\\ ");
+    log.push("\x1b]8;;javascript:alert(1)\x07bad\x1b]8;;\x07\n");
+    log.push("\x1b]8;;https://old.example\x07wip\x1b]8;;\x07\rplain\n");
+    let l0 = log.line(0).expect("line 0");
+    assert_eq!(l0.text(), "see first and sec bad");
+    assert!(!l0.is_plain());
+    assert_eq!(
+        l0.links(),
+        &[
+            AnsiLink { start: 4, end: 9, uri: "https://example.com".to_owned() },
+            AnsiLink { start: 14, end: 17, uri: "https://example.org".to_owned() },
+        ]
+    );
+    let l1 = log.line(1).expect("line 1");
+    assert_eq!(l1.text(), "plain");
+    assert!(l1.links().is_empty());
+    assert!(l1.is_plain());
+
+    // Unsafe schemes close any previously open link without attaching the rejected URI.
+    let spoof = AnsiLog::parse("\x1b]8;;https://ok.example\x07ok\x1b]8;;data:text/html,x\x07nope\x1b]8;;\x07");
+    assert_eq!(spoof.line(0).unwrap().links().len(), 1);
+
+    let structured = AnsiLog::parse(concat!(
+        "2026-12-18T12:34:56.789Z INFO started\n",
+        "[12:34:57.001] WARN slow query\n",
+        "ERROR failed at src/main.rs:42:7 (see https://example.com/a.rs)\n",
+        "error_count=0 ok\n",
+    ));
+    let s0 = structured.line(0).unwrap();
+    assert_eq!(s0.level(), Some(LogLevel::Info));
+    assert_eq!(s0.timestamp().map(|r| &s0.text()[r]), Some("2026-12-18T12:34:56.789Z"));
+    let s1 = structured.line(1).unwrap();
+    assert_eq!(s1.level(), Some(LogLevel::Warn));
+    assert_eq!(s1.timestamp().map(|r| &s1.text()[r]), Some("12:34:57.001"));
+    assert_eq!(structured.line(2).unwrap().level(), Some(LogLevel::Error));
+    assert_eq!(structured.line(3).unwrap().level(), None);
+
+    assert_eq!(
+        detect_file_paths(structured.line(2).unwrap().text()),
+        vec![FilePathSpan { range: 16..32, path: "src/main.rs".to_owned(), line: Some(42), column: Some(7) }]
+    );
+    assert_eq!(structured.matching_lines(Some(LogLevel::Warn), None, false), vec![1, 2]);
+    assert_eq!(structured.matching_lines(Some(LogLevel::Warn), Some("QUERY"), false), vec![1]);
+    assert_eq!(structured.matching_lines(Some(LogLevel::Warn), Some("QUERY"), true), Vec::<usize>::new());
+}

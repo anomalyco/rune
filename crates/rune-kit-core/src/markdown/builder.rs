@@ -60,6 +60,8 @@ impl Markdown {
             tasks_read_only: false,
             selectable: false,
             copy_source: false,
+            copy_html: true,
+            mono_tab_columns: rune::text::DEFAULT_MONO_TAB_COLUMNS,
             scroll_wide: false,
             wrap_code: false,
             wrap_anywhere: false,
@@ -216,6 +218,12 @@ impl Markdown {
         /// selection inside one block that leaves part of it out (a word, a line, one list item)
         /// still copies the text as drawn.
         [set] copy_source(on: bool) => copy_source;
+        /// With [`Self::selectable`], whether copying also writes a `text/html` clipboard flavor
+        /// alongside plain text (`true` by default). Pass `false` for plain-text-only copy.
+        [set] copy_html(on: bool) => copy_html;
+        /// Width of each monospace tab stop in space columns inside code blocks (defaults to `4`,
+        /// [`rune::text::DEFAULT_MONO_TAB_COLUMNS`]).
+        [set] mono_tab_columns(columns: std::num::NonZeroU8) => mono_tab_columns;
         /// The direction the document reads in until its first strong character arrives (and a block
         /// with none in it, before any block has one): a reply's, the direction of the prompt it
         /// answers. Each block then reads the way its own words do, a block with none the way the
@@ -398,6 +406,8 @@ impl Markdown {
             inline_text_key,
             selectable,
             copy_source,
+            copy_html,
+            mono_tab_columns,
             scroll_wide,
             wrap_code,
             wrap_anywhere,
@@ -454,6 +464,8 @@ impl Markdown {
             inline_text_key: *inline_text_key,
             selectable: *selectable,
             copy_source: *copy_source,
+            copy_html: *copy_html,
+            mono_tab_columns: *mono_tab_columns,
             scroll_wide: *scroll_wide,
             wrap_code: *wrap_code,
             wrap_anywhere: *wrap_anywhere,
