@@ -590,7 +590,9 @@ impl Host {
             }
             self.rest_step(RestEvent::Unseen);
             #[cfg(target_os = "macos")]
-            self.shrink_macos_unseen_drawable();
+            if self.is_minimized_now() {
+                self.shrink_macos_unseen_drawable();
+            }
             if close::should_drop_images_on_unseen(self.launcher(), rune_image::gpu_budget_active())
             {
                 self.app.rt_mut().drop_images();
@@ -714,5 +716,36 @@ impl Host {
         #[cfg(target_os = "macos")]
         if !memory_warning { self.on_macos_drawable_rest(all); crate::platform::macos::launch::on_window_rest(self.slot as u64); }
         crate::window::rest::maybe_trim_heap();
+    }
+
+    /// Clears a stale `Cover::System` on macOS (for example after a missed or delayed
+    /// `windowDidChangeOcclusionState:` on Space return or lid wake) when AppKit reports the
+    /// window is neither occluded nor minimized, restores hidden `CAMetalLayer` drawables, and
+    /// schedules a full redraw with a fresh swap generation.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn recover_stale_macos_system_cover(&mut self) -> bool {
+        if self.launcher() {
+            return false;
+        }
+        let Some(l) = self.win.as_ref() else { return false };
+        if !super::events::window::geometry::should_clear_stale_system_cover(
+            self.life,
+            l.natively_occluded(),
+            l.is_minimized_native(),
+        ) {
+            return false;
+        }
+        self.life.cover(Cover::Surface, false);
+        self.set_cover(Cover::System, false);
+        if self.life.uncovered()
+            && let Some(l) = self.win.as_mut()
+        {
+            let _ = l.restore_hidden_drawable_internal();
+            l.damage.reset();
+            l.bump_swap_generation();
+            l.request_redraw();
+            let _ = hold::step(&mut self.frame_hold, FrameHoldEvent::Reset);
+        }
+        true
     }
 }

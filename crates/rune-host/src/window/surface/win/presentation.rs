@@ -50,6 +50,7 @@ impl Win {
         let busy = crate::platform::macos::surface::release_hidden_drawable(surface);
         self.swap_generation = surface::configure::next_generation();
         self.damage.reset();
+        self.presented = None;
         if !busy {
             self.native.hidden_drawable_drain.clear();
         }
@@ -89,8 +90,23 @@ impl Win {
                 );
                 self.swap_generation = surface::configure::next_generation();
                 self.damage.reset();
+                self.presented = None;
                 restored = true;
             }
+        }
+        if !restored
+            && let Some(surface) = &self.surface
+            && crate::platform::macos::surface::is_hidden_drawable_suppressed(surface)
+        {
+            crate::platform::macos::surface::restore_hidden_drawable(
+                surface,
+                self.config.width,
+                self.config.height,
+            );
+            self.swap_generation = surface::configure::next_generation();
+            self.damage.reset();
+            self.presented = None;
+            restored = true;
         }
         restored
     }

@@ -510,6 +510,10 @@ impl Host {
                 return false;
             }
             if crate::window::surface::hidden_drawable::should_restore_on_cover(life, l.is_minimized_native()) {
+                l.native.hidden_drawable_drain.clear();
+                if l.restore_hidden_drawable_internal() {
+                    l.request_redraw();
+                }
                 return false;
             }
             l.retry_hidden_drawable_shrink_internal()

@@ -374,6 +374,9 @@ impl OverlayCore {
     #[cfg(target_os = "macos")]
     pub(crate) fn poll_hidden_drawable_drain(&mut self, now: crate::time::Instant, retired: bool) {
         if self.presence.drawing() {
+            if let Some(live) = self.surface.live_mut() {
+                live.hidden_drawable_drain.clear();
+            }
             return;
         }
         let retry_needed = self.surface.live_mut().is_some_and(|live| {

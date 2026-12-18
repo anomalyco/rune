@@ -21,6 +21,20 @@ use super::*;
     }
 }
 
+/// Returns whether a stale `Cover::System` on macOS (for example after a missed or delayed
+/// `windowDidChangeOcclusionState:` on Space return or lid wake) should be cleared because the OS
+/// reports the window is neither occluded nor minimized. Leaves non-`Shown` life states and other
+/// cover bits untouched.
+#[cfg_attr(not(any(target_os = "macos", test, feature = "test-hooks")), allow(dead_code))]
+#[inline]
+pub(crate) fn should_clear_stale_system_cover(
+    life: crate::window::state::Life,
+    natively_occluded: bool,
+    minimized: bool,
+) -> bool {
+    life.shown() && life.covered_by(Cover::System) && !natively_occluded && !minimized
+}
+
 /// Action to take at the end of macOS [`Host::on_resized`] once the surface and runtime viewport
 /// have been updated for a non-zero resize.
 #[cfg_attr(not(any(target_os = "macos", test, feature = "test-hooks")), allow(dead_code))]
@@ -350,6 +364,16 @@ impl Host {
             recorded_minimized.unwrap_or_else(|| l.minimized())
         };
         clear_surface_cover_on_resize(&mut self.life, &mut l.backoff, (size.width, size.height), minimized);
+        #[cfg(target_os = "macos")]
+        let stale_system_cover_cleared = if size.width > 0 && size.height > 0 {
+            self.recover_stale_macos_system_cover()
+        } else {
+            false
+        };
+        #[cfg(not(target_os = "macos"))]
+        let stale_system_cover_cleared = false;
+        let Some(l) = self.win.as_mut() else { return };
+        let app = &mut *self.app;
         let was_live = app.rt().live_visible();
         let now_live = self.life.uncovered() && size.width > 0 && size.height > 0 && !minimized;
         app.set_live_visible(now_live);
@@ -440,7 +464,7 @@ impl Host {
         }
         let viewport = (target_w as f32 / scale, target_h as f32 / scale);
         if !resized && viewport == app.rt().window_viewport() && scale == app.rt().window_scale() {
-            if restored || origin_moved || kb_inset_changed || app.rt().stale() || self.frame_hold.is_holding() {
+            if restored || stale_system_cover_cleared || origin_moved || kb_inset_changed || app.rt().stale() || self.frame_hold.is_holding() {
                 l.request_redraw();
                 let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);
             }
@@ -613,5 +637,45 @@ impl Host {
         true
     } else {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_clear_stale_system_cover;
+    use crate::window::state::{Cover, Life};
+
+    #[test]
+    fn stale_system_cover_clears_only_when_shown_visible_and_not_minimized() {
+        assert!(!should_clear_stale_system_cover(Life::Unopened, false, false));
+
+        let mut life = Life::Unopened;
+        life.show();
+        assert!(!should_clear_stale_system_cover(life, false, false));
+
+        // Cover::Surface alone does not match stale Cover::System recovery.
+        life.cover(Cover::Surface, true);
+        assert!(!should_clear_stale_system_cover(life, false, false));
+
+        // Stale Cover::System (with or without Cover::Surface) clears only when OS says visible and unminimized.
+        life.cover(Cover::System, true);
+        assert!(!should_clear_stale_system_cover(life, true, false));
+        assert!(!should_clear_stale_system_cover(life, false, true));
+        assert!(!should_clear_stale_system_cover(life, true, true));
+        assert!(should_clear_stale_system_cover(life, false, false));
+
+        // Clearing mirrors recover_stale_macos_system_cover on non-zero resize / Focused(true).
+        life.cover(Cover::Surface, false);
+        assert!(life.cover(Cover::System, false));
+        assert!(life.uncovered());
+
+        // Hidden and finished states never trigger recovery.
+        let mut hidden = Life::Unopened;
+        hidden.show();
+        hidden.hide(|| 1);
+        assert!(!should_clear_stale_system_cover(hidden, false, false));
+        let mut finished = life;
+        finished.finish();
+        assert!(!should_clear_stale_system_cover(finished, false, false));
     }
 }

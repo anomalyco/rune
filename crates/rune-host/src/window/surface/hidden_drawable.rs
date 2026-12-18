@@ -287,4 +287,15 @@ mod drain_tests {
             assert_eq!(drain.deadline(), Some(now + DRAIN_INITIAL_RETRY));
         }
     }
+
+    #[test]
+    fn metal_hidden_drawable_release_never_clears_layer_contents_or_flushes_under_lock() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for rel in ["../rune-gpu/src/metal/surface.rs", "src/platform/macos/surface.rs"] {
+            let src = std::fs::read_to_string(manifest.join(rel)).expect(rel);
+            assert!(!src.contains("set_contents("), "{rel} must not clear CAMetalLayer contents");
+            assert!(!src.contains("setContents:"), "{rel} must not send setContents: to CAMetalLayer");
+            assert!(!src.contains("CATransaction::flush("), "{rel} must not flush CATransaction under lock");
+        }
+    }
 }
