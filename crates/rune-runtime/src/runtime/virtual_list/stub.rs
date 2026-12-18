@@ -80,6 +80,23 @@ type VL = VirtualList;
     }
 }
 
+#[doc(hidden)]
+pub mod window {
+    use super::{MotionState, Node, NodeIndex, VL};
+
+    #[inline]
+    pub(crate) fn extend_for_active_growth(
+        _: &mut VL,
+        _: Option<usize>,
+        _: &[Node],
+        _: &NodeIndex,
+        _: Option<&MotionState>,
+        _: f64,
+        _: bool,
+    ) {
+    }
+}
+
 #[doc(hidden)] pub mod fill {
     #[derive(Clone, Copy, Debug, Default, PartialEq)]
     #[doc(hidden)] pub struct Fill;

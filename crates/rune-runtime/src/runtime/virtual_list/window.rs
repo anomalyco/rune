@@ -3,6 +3,104 @@
 use super::*;
 use super::fill::{FillEffect, FillEvent};
 
+/// Extends `v`'s trailing mounted window when actively expanding `.growth(...)` / `El::fold_glide`
+/// rows inside `v.range` still leave following rows inside the presented viewport plus overscan,
+/// even though settled target layout heights pushed them past `overscan(offset)`.
+///
+/// Returns immediately with zero allocations when pinned, non-growth (horizontal or grid), empty,
+/// already mounted through `row_count()`, or when no growth stack is actively moving or growing.
+#[inline]
+pub(crate) fn extend_for_active_growth(
+    v: &mut crate::el::virtual_list::VirtualList,
+    list: Option<usize>,
+    nodes: &[Node],
+    node_index: &NodeIndex,
+    motion: Option<&tracks::MotionState>,
+    offset: f64,
+    pinned: bool,
+) {
+    let rows = v.row_count();
+    let (start, end) = (v.range.start, v.range.end);
+    if pinned || !v.uses_growth_rows() || v.viewport <= 0.0 || start >= end || end >= rows {
+        return;
+    }
+    let Some(motion) = motion.filter(|m| !m.stacks.is_empty() && !m.grows.is_empty()) else {
+        return;
+    };
+    let Some(stack) = list
+        .and_then(|li| nodes.get(li))
+        .and_then(|n| motion.stacks.get(&n.id))
+        .filter(|s| s.moving || s.growing || !s.nested_deficits.is_empty())
+    else {
+        return;
+    };
+    let presented_h = |id: &NodeId| {
+        let g = motion.grows.get(id)?;
+        let nested = if stack.nested_deficits.is_empty() {
+            0.0
+        } else {
+            stack.nested_deficits.get(id).copied().unwrap_or(0.0)
+        };
+        Some((f64::from(g.h) - nested).max(0.0))
+    };
+    let mut deficit = 0.0_f64;
+    for id in &stack.order {
+        if stack.closing.contains_key(id) {
+            continue;
+        }
+        let Some(key) = node_index
+            .get(id)
+            .and_then(|&ri| nodes.get(ri))
+            .filter(|n| n.id == *id)
+            .and_then(|n| n.key.as_deref())
+        else {
+            continue;
+        };
+        let Some(idx) = v.index_of(key).filter(|&idx| idx >= start && idx < end) else {
+            continue;
+        };
+        if let Some(ph) = presented_h(id) {
+            deficit += v.item_extent_f64(idx) - ph;
+        }
+    }
+    if deficit <= 0.5 || !deficit.is_finite() {
+        return;
+    }
+    let clamped = if v.nested && v.passed() {
+        offset
+    } else {
+        offset.min(v.camera_max_offset())
+    };
+    let limit = clamped + f64::from(v.viewport) * (1.0 + f64::from(v.overscan_vp()));
+    let gap = f64::from(v.gap_val());
+    let mut y = f64::from(v.pad_start()) + v.prefix(end) - deficit;
+    let mut hi = end;
+    while hi < rows && y < limit {
+        let row_h = v
+            .keys
+            .get(hi)
+            .and_then(|key| {
+                stack.order.iter().find_map(|id| {
+                    if stack.closing.contains_key(id) {
+                        return None;
+                    }
+                    let node = node_index.get(id).and_then(|&ri| nodes.get(ri))?;
+                    if node.id == *id && node.key.as_deref() == Some(key.as_str()) {
+                        presented_h(id)
+                    } else {
+                        None
+                    }
+                })
+            })
+            .unwrap_or_else(|| v.item_extent_f64(hi));
+        y += row_h + gap;
+        hi += 1;
+    }
+    if hi > end {
+        v.place(start..hi);
+    }
+}
+
 impl types::TreeState {
     /// Notes each list's rows drawn inside its viewport on the last frame, so the next window
     /// keeps them mounted while they're still on screen.

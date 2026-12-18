@@ -630,3 +630,131 @@ fn ride_bottom_ignores_nested_scrollport_growth_rows() {
         "unrevealed growth inside a scrollport growth row must not shift enclosing ride_bottom siblings: before={tail_before} after={tail_after}"
     );
 }
+
+/// Invalidating between animation frames while a `virtual_rows` `fold_glide` row expands must keep
+/// the next sibling mounted while its animated top stays inside the viewport (even when the
+/// sibling is taller than `overscan * viewport`), then unmount it cleanly once the expanding row
+/// pushes it past `viewport + overscan` or the viewport scrolls away.
+#[test]
+fn virtual_rows_keeps_visible_sibling_below_expanding_fold_glide_after_invalidate() {
+    struct ListState {
+        expanding_h: f32,
+        sibling_h: f32,
+    }
+    fn build_view(_: &ListState, _: &mut Cx<ListState>) -> El {
+        let list = col()
+            .w_full()
+            .key("items")
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                40,
+                40.0,
+                |_: &ListState, i| format!("item-{i}").into(),
+                |s: &ListState, i| {
+                    let h = match i {
+                        16 => s.expanding_h,
+                        17 => s.sibling_h,
+                        _ => 40.0,
+                    };
+                    col()
+                        .w_full()
+                        .h(h)
+                        .fold_glide(rune_motion::Spring::new(0.30, 0.0))
+                        .child(el().key(format!("hdr-{i}")).w_full().h(40.0))
+                },
+            )
+            .virtual_rows_version(())
+            .virtual_overscan(0.5, 0.25);
+        col()
+            .key("vp")
+            .size(400.0, 400.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(list)
+    }
+
+    let dt = 1.0 / 60.0;
+    let run_pair = |invalidate_mid_glide: bool| {
+        let mut rt = Runtime::new(
+            ListState {
+                expanding_h: 40.0,
+                sibling_h: 201.0,
+            },
+            build_view,
+            (400.0, 400.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.update(|_, tx| tx.scroll_to_instant("vp", 0.0, 480.0));
+        for _ in 0..40 {
+            rt.frame(dt);
+        }
+        rt.update(|s, tx| {
+            s.expanding_h = 2400.0;
+            tx.animated();
+            tx.keep_on_screen("hdr-16");
+        });
+        rt.frame(dt);
+        if invalidate_mid_glide {
+            rt.invalidate();
+        }
+        rt.frame(dt);
+        rt
+    };
+
+    let baseline = run_pair(false);
+    let mut invalidated = run_pair(true);
+
+    let (base_exp, _) = baseline
+        .presented("item-16")
+        .expect("baseline expanding row");
+    let (base_sib, _) = baseline.presented("item-17").expect("baseline sibling row");
+    let (inv_exp, _) = invalidated
+        .presented("item-16")
+        .expect("invalidated expanding row");
+    let (inv_sib, _) = invalidated
+        .presented("item-17")
+        .expect("sibling taller than overscan (201 > 200) must stay mounted while visible");
+    let (inv_hdr, _) = invalidated
+        .presented("hdr-17")
+        .expect("sibling header must stay mounted while visible");
+
+    let exp_bottom = inv_exp[1] + inv_exp[3];
+    assert!(
+        exp_bottom < 400.0,
+        "expanding row bottom should still be inside 400 pt viewport on frame 2, got {exp_bottom}"
+    );
+    assert!(
+        (inv_sib[1] - exp_bottom).abs() < 1.0 && (inv_hdr[1] - exp_bottom).abs() < 1.0,
+        "sibling and header must track expanding bottom edge ({exp_bottom}): sib={} hdr={}",
+        inv_sib[1],
+        inv_hdr[1]
+    );
+    assert!(
+        ((base_exp[1] + base_exp[3]) - exp_bottom).abs() < 1.0
+            && (base_sib[1] - inv_sib[1]).abs() < 1.0,
+        "invalidated frame 2 must match non-invalidated baseline"
+    );
+
+    // Once the expanding row settles past viewport + overscan (600 pt), the sibling unmounts cleanly.
+    for _ in 0..180 {
+        invalidated.frame(dt);
+    }
+    let (settled_exp, _) = invalidated
+        .presented("item-16")
+        .expect("settled expanding row");
+    assert!(settled_exp[1] + settled_exp[3] > 600.0);
+    invalidated.invalidate();
+    invalidated.frame(dt);
+    assert!(
+        invalidated.presented("item-17").is_none(),
+        "sibling must unmount once expanded past viewport + overscan"
+    );
+    assert!(
+        invalidated
+            .elements()
+            .iter()
+            .all(|e| e.key.as_deref() != Some("item-17") || e.exiting)
+    );
+}
