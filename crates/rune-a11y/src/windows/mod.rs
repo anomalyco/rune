@@ -17,6 +17,7 @@ mod table_scroll;
 mod text;
 mod document;
 mod document_search;
+mod embedded;
 mod text_move;
 mod util;
 mod wrapper;

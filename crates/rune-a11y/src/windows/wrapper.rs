@@ -376,6 +376,15 @@ impl NodeWrapper<'_> {
     }
 
     pub(crate) fn is_value_pattern_supported(&self) -> bool {
+        // Documents, web areas, and terminals expose content via `TextPattern`; synthesizing
+        // `ValuePattern` from `document_range().write_text()` dumps the entire document inline
+        // when screen readers focus the container or query `NVDA+Tab`.
+        if matches!(
+            self.node.role(),
+            Role::Document | Role::RootWebArea | Role::Terminal
+        ) {
+            return false;
+        }
         self.node.supports_url() || (self.node.has_value() && !self.node.label_comes_from_value())
     }
 

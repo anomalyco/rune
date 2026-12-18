@@ -21,7 +21,7 @@ use super::com::{
 use super::node::{PlatformNode, PlatformNodeCom, VTBL_SIMPLE, com_out_ptr};
 use super::table_scroll::providers_safe_array;
 use super::text::PlatformRange;
-use super::text_move::uia_catch;
+use super::text_move::{State, uia_catch};
 use super::util::{element_not_available, invalid_arg, safe_array_from_com_slice};
 
 const _: () = assert!(offset_of!(PlatformNodeCom, vtbl_simple) == 0);
@@ -50,19 +50,24 @@ pub(super) fn enclosing_text_container<'a>(node: &NodeRef<'a>) -> Option<NodeRef
     None
 }
 
-fn range_from_child_node<'a>(root: NodeRef<'a>, child: &NodeRef<'a>) -> ComResult<TextRange<'a>> {
+fn range_state_from_child(root: NodeRef<'_>, child: &NodeRef<'_>) -> ComResult<State> {
     if long_text(&root).is_some() || !is_strict_descendant_in_text_scope(child, root.id()) {
         return Err(invalid_arg());
     }
     if !root.supports_text_ranges() {
         return Err(element_not_available());
     }
-    // Per UIA `ITextProvider::RangeFromChild`, return a spanning range over the child's text runs,
-    // or a degenerate range at its insertion point when it owns no text runs inside this provider.
+    // Per UIA `ITextProvider::RangeFromChild`, span the child's text runs when present; for a
+    // textless embedded control inside a document, return a non-collapsed 1-cell `U+FFFC` range so
+    // browse-mode readers do not treat it as collapsed/blank; otherwise return a degenerate
+    // insertion range.
     if let Some((first, last)) = child_text_run_span(root.id(), child) {
-        Ok(span_range(root, first, last))
+        Ok(State::Runs(span_range(root, first, last).downgrade()))
+    } else if super::embedded::is_embedded_object(&root, child) {
+        Ok(State::Embedded { root: root.id(), child: child.id(), start: 0, end: 1 })
     } else {
-        insertion_range(root, child).ok_or_else(element_not_available)
+        let range = insertion_range(root, child).ok_or_else(element_not_available)?;
+        Ok(State::Runs(range.downgrade()))
     }
 }
 
@@ -118,7 +123,7 @@ fn degenerate_range<'a>(
     TextRange { node: root, start: pos, end: pos }
 }
 
-fn is_strict_descendant_in_text_scope(node: &NodeRef<'_>, root_id: NodeId) -> bool {
+pub(super) fn is_strict_descendant_in_text_scope(node: &NodeRef<'_>, root_id: NodeId) -> bool {
     if node.id() == root_id {
         return false;
     }
@@ -161,7 +166,7 @@ fn container_text_run_span<'a>(
     Some((first, last))
 }
 
-fn insertion_range<'a>(root: NodeRef<'a>, child: &NodeRef<'a>) -> Option<TextRange<'a>> {
+pub(super) fn insertion_range<'a>(root: NodeRef<'a>, child: &NodeRef<'a>) -> Option<TextRange<'a>> {
     let root_id = root.id();
     let child_path = child.relative_index_path(root_id);
     let mut prev: Option<NodeRef<'a>> = None;
@@ -365,8 +370,8 @@ impl PlatformNode {
             }
             let root = self.node(tree)?;
             let child_ref = child_node.node(tree).map_err(|_| invalid_arg())?;
-            let range = range_from_child_node(root, &child_ref)?;
-            Ok(PlatformRange::new(&self.context, range).into_com())
+            let state = range_state_from_child(root, &child_ref)?;
+            Ok(PlatformRange::new_state(&self.context, state).into_com())
         })
     }
 }
@@ -388,8 +393,8 @@ impl PlatformNode {
             let Some(container) = enclosing_text_container(&node) else {
                 return Ok(ptr::null_mut());
             };
-            let range = range_from_child_node(container, &node)?;
-            Ok(PlatformRange::new(&self.context, range).into_com().into_raw())
+            let state = range_state_from_child(container, &node)?;
+            Ok(PlatformRange::new_state(&self.context, state).into_com().into_raw())
         })
     }
 }
@@ -427,6 +432,9 @@ unsafe extern "system" fn text_child_get_range(
 
 impl PlatformRange {
     pub(super) fn get_enclosing_element(&self) -> ComResult<ComPtr<IRawElementProviderSimple>> {
+        if let Some(res) = self.embedded_enclosing() {
+            return res;
+        }
         if self.is_long() {
             return self.long_read(|_, node, context, _, _| {
                 Ok(context.get_or_create_platform_node(node.id())?.into_simple())
@@ -442,6 +450,9 @@ impl PlatformRange {
     }
 
     pub(super) fn get_children(&self) -> ComResult<*mut SAFEARRAY> {
+        if let Some(res) = self.embedded_children() {
+            return res;
+        }
         if self.is_long() {
             return safe_array_from_com_slice(&[]);
         }

@@ -240,6 +240,24 @@ impl PlatformRange {
         value: &VARIANT,
         backward: bool,
     ) -> ComResult<*mut c_void> {
+        if let Some(res) = self.read_embedded(|root, child, _, start, end| {
+            if start >= end {
+                return Ok(ptr::null_mut());
+            }
+            let matched = match id {
+                UIA_IsReadOnlyAttributeId => variant_bool(value) == Some(root.is_read_only()),
+                UIA_StyleIdAttributeId => {
+                    variant_i32(value) == Some(style_id_for_node(&child, root.id()))
+                }
+                UIA_CultureAttributeId => {
+                    variant_i32(value).is_some_and(|want| locale_lcid(child.language()) == Some(want))
+                }
+                _ => false,
+            };
+            Ok(if matched { self.clone().into_com().into_raw() } else { ptr::null_mut() })
+        }) {
+            return res;
+        }
         if self.is_long() {
             return self.long_read(|_, node, _, start, end| {
                 if start >= end {
@@ -322,6 +340,15 @@ impl PlatformRange {
         let needle = ManuallyDrop::new(unsafe { BStr::from_raw(raw_text) }).to_string_lossy();
         if needle.is_empty() {
             return Ok(ptr::null_mut());
+        }
+        if let Some(res) = self.read_embedded(|_, _, _, start, end| {
+            Ok(if start < end && needle == super::embedded::OBJ_REPLACEMENT_STR {
+                self.clone().into_com().into_raw()
+            } else {
+                ptr::null_mut()
+            })
+        }) {
+            return res;
         }
         if self.is_long() {
             return self.long_read(|text, node, _, start, end| {

@@ -170,7 +170,7 @@ fn text_child_pattern_and_root_web_area_parity() {
     assert_eq!(automation_id(&ic), "empty-inner");
     // SAFETY: in-process COM provider call in unit test.
     let ir = unsafe { test_client::text_child_range(&inner_child) }.unwrap().unwrap();
-    assert_eq!(range_text(&ir), "");
+    assert_eq!(range_text(&ir), "\u{FFFC}");
 
     // QueryInterface directly on canonical slot-0 succeeds for ITextChildProvider.
     let p1_simple = simple_of(&ctx, NodeId(2));
