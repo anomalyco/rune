@@ -637,3 +637,36 @@ fn editing_capacity_preserves_ownership_and_bounds_large_non_secure_growth() {
     sec.insert("!");
     assert_eq!(sec.text.capacity(), len + 1);
 }
+
+#[test]
+fn prev_edit_chains_two_consecutive_splices_and_clears_on_bump_or_reset() {
+    let mut e = TextEdit::new("0\nmiddle\n");
+    assert_eq!(e.prev_edit(), None);
+    assert_eq!(e.last_edit(), None);
+
+    e.set_caret(2);
+    e.insert("Q");
+    let e1 = e.last_edit().expect("first splice recorded");
+    assert_eq!(e.prev_edit(), None);
+
+    e.set_selection(0, 1);
+    e.insert("X");
+    let e2 = e.last_edit().expect("second splice recorded");
+    assert_eq!(e.prev_edit(), Some(e1));
+    assert_eq!(e1.new_rev, e2.prev_rev);
+    assert_eq!(e1.new_hash, e2.prev_hash);
+
+    let snap = e.view_snapshot();
+    assert_eq!(snap.prev_edit(), Some(e1));
+    assert_eq!(snap.last_edit(), Some(e2));
+
+    e.set_caret(e.text.len());
+    e.insert("!");
+    let e3 = e.last_edit().expect("third splice recorded");
+    assert_eq!(e.prev_edit(), Some(e2));
+    assert_ne!(e3, e2);
+
+    e.set_secure(true);
+    assert_eq!(e.prev_edit(), None);
+    assert_eq!(e.last_edit(), None);
+}

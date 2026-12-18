@@ -25,7 +25,9 @@ mod stage;
 pub(in crate::paragraphs) use groups::{
     BreakGroupPlan, GROUP_MIN_BYTES, MonoCellSums, encode_break_groups, measure_break_groups,
 };
-pub(in crate::paragraphs) use mutate::{finish_layout_wrap_cache, finish_spliced_wrap_cache};
+pub(in crate::paragraphs) use mutate::{finish_layout_wrap_cache, finish_spliced_wrap_cache_with_len};
+#[cfg(test)]
+pub(in crate::paragraphs) use mutate::finish_spliced_wrap_cache;
 pub(in crate::paragraphs) use rebreak::{WrapCacheLookup, try_rebreak_fixed_wrap_run};
 #[cfg(test)]
 pub(in crate::paragraphs) use rebreak::{

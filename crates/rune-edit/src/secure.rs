@@ -111,6 +111,7 @@ pub struct LastEdit {
 #[derive(Clone, Copy, Default)]
 pub(super) struct EditRevision {
     rev: u64,
+    prev_edit: Option<LastEdit>,
     last_edit: Option<LastEdit>,
     /// Last computed `(byte_len, hash)` for `TextEdit::text` at `rev`.
     cached_hash: Option<(usize, u64)>,
@@ -127,6 +128,11 @@ impl EditRevision {
     #[inline]
     pub(super) fn get(self) -> u64 {
         self.rev
+    }
+
+    #[inline]
+    pub(super) fn prev_edit(self) -> Option<LastEdit> {
+        self.prev_edit
     }
 
     #[inline]
@@ -174,6 +180,7 @@ impl EditRevision {
     #[inline]
     pub(super) fn bump(&mut self) {
         self.rev = self.rev.saturating_add(1);
+        self.prev_edit = None;
         self.last_edit = None;
         self.cached_hash = None;
         self.certified_buf = None;
@@ -196,12 +203,16 @@ impl EditRevision {
         self.rev = new_rev;
         self.cached_hash = Some((new_len, new_hash));
         self.certified_buf = None;
-        self.last_edit = match (u32::try_from(at), u32::try_from(removed), u32::try_from(inserted)) {
+        let next = match (u32::try_from(at), u32::try_from(removed), u32::try_from(inserted)) {
             (Ok(at), Ok(removed), Ok(inserted)) if new_rev != prev_rev => {
                 Some(LastEdit { prev_rev, new_rev, prev_hash, new_hash, at, removed, inserted })
             }
             _ => None,
         };
+        self.prev_edit = next.and_then(|_| {
+            self.last_edit.filter(|p| p.new_rev == prev_rev && p.new_hash == prev_hash)
+        });
+        self.last_edit = next;
         self.reserve_slack = reserve_slack && self.last_edit.is_some();
     }
 
@@ -234,6 +245,7 @@ impl EditRevision {
     #[inline]
     pub(super) fn reset(&mut self) {
         self.rev = 0;
+        self.prev_edit = None;
         self.last_edit = None;
         self.cached_hash = None;
         self.certified_buf = None;
@@ -284,6 +296,14 @@ impl TextEdit {
     #[inline]
     pub fn last_edit(&self) -> Option<LastEdit> {
         self.content_rev.last_edit()
+    }
+
+    /// Byte-level splice coordinates of the edit immediately preceding [`Self::last_edit`], when
+    /// two chained single-range edits occurred consecutively.
+    #[doc(hidden)]
+    #[inline]
+    pub fn prev_edit(&self) -> Option<LastEdit> {
+        self.content_rev.prev_edit()
     }
 
     /// Stable per-model identifier preserved across `clone()` and `view_snapshot()`.

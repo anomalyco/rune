@@ -4,6 +4,10 @@
 use super::*;
 
 mod classify;
+mod two;
+pub(super) use two::{SpliceLazyOverride, verified_edit_bounds};
+#[cfg(test)]
+pub(super) use two::take_two_splice_hits;
 #[cfg(test)]
 pub(super) use classify::{CLASSIFIED_SPLICE_MAX_BYTES, CLASSIFIED_SPLICE_MAX_NEWLINES};
 pub(super) use classify::eager_edit_newline_cap;
@@ -86,11 +90,14 @@ impl TextSystem {
         forced: Option<Flow>,
         start_flow: Flow,
         can_defer: bool,
+        lazy_override: SpliceLazyOverride,
     ) -> SpliceOutcome {
         let Some(prev_ref) = prev.as_deref() else {
             return SpliceOutcome::Fallback;
         };
         let (content, style) = (spec.content, spec.style);
+        let doc_new_len = match &lazy_override { SpliceLazyOverride::Intermediate(n) => *n, _ => content.len() };
+        let allow_converge = matches!(lazy_override, SpliceLazyOverride::Check);
         let (bytes, ps) = (content.as_bytes(), &prev_ref.paragraphs);
         let (head_len, mut tail_start, delta) = (bounds.head_len, bounds.tail_start, bounds.byte_delta);
         let mut entering = bounds.entering;
@@ -115,7 +122,7 @@ impl TextSystem {
             };
             tn
         } else {
-            content.len()
+            doc_new_len
         };
         let dirty_end = if tail_start < ps.len() {
             let sep = if t_new >= 2 && bytes.get(t_new - 2) == Some(&b'\r') { 2 } else { 1 };
@@ -124,7 +131,7 @@ impl TextSystem {
             };
             de
         } else {
-            content.len()
+            doc_new_len
         };
         if dirty_end < at {
             return SpliceOutcome::Fallback;
@@ -151,17 +158,19 @@ impl TextSystem {
         };
         let (old_len, prev_lazy_meta) = (prev_keyed_ref.doc_len, prev_keyed_ref.lazy_meta.clone());
         let mut t_old = if tail_start < ps.len() { prev_ref.paragraph_start_byte(tail_start).expect("tail") } else { old_len };
-        let mut verified_lazy_content = match prev_ref.lazy.as_deref() {
-            Some(pl) => {
-                if at > t_old || at > t_new {
-                    return SpliceOutcome::RejectBounds;
+        let mut verified_lazy_content = match lazy_override {
+            SpliceLazyOverride::Check => match prev_ref.lazy.as_deref() {
+                Some(pl) => {
+                    if at > t_old || at > t_new { return SpliceOutcome::RejectBounds; }
+                    match pl.content.splice_checked(old_len, at, t_old, &content[at..t_new], content, bounds.certified) {
+                        Some(c) => Some(c),
+                        None => return SpliceOutcome::RejectBounds,
+                    }
                 }
-                match pl.content.splice_checked(old_len, at, t_old, &content[at..t_new], content, bounds.certified) {
-                    Some(c) => Some(c),
-                    None => return SpliceOutcome::RejectBounds,
-                }
-            }
-            None => None,
+                None => None,
+            },
+            SpliceLazyOverride::Intermediate(_) => prev_ref.lazy.as_deref().map(|pl| pl.content.clone()),
+            SpliceLazyOverride::Preverified(c) => c,
         };
         let epoch_start = self.shaped_epoch;
         let probe_ascii = if classify_defer {
@@ -202,7 +211,7 @@ impl TextSystem {
         // `lay_out_paragraphs` can defer the remaining neutral tail via `tail_runs`.
         let mut converged_steps = 0usize;
         while tail_start < ps.len() && dirty_found.last().map_or(head_flow, |f| f.2) != entering {
-            if converged_steps >= LAZY_MIN || !ps[tail_start].is_shaped() {
+            if !allow_converge || converged_steps >= LAZY_MIN || !ps[tail_start].is_shaped() {
                 return_dirty_found(dirty_found);
                 return SpliceOutcome::Fallback;
             }
@@ -214,7 +223,7 @@ impl TextSystem {
                 return_dirty_found(dirty_found);
                 return SpliceOutcome::RejectBounds;
             };
-            if p_start > p_end || p_end > content.len() || !content.is_char_boundary(p_start) || !content.is_char_boundary(p_end) {
+            if p_start > p_end || p_end > doc_new_len || !content.is_char_boundary(p_start) || !content.is_char_boundary(p_end) {
                 return_dirty_found(dirty_found);
                 return SpliceOutcome::RejectBounds;
             }
@@ -231,7 +240,7 @@ impl TextSystem {
                 };
                 tn
             } else {
-                content.len()
+                doc_new_len
             };
         }
         if converged_steps > 0
@@ -589,7 +598,7 @@ impl TextSystem {
             };
             (next_shifts, y as f32)
         } else {
-            let delta_i32 = (old_len <= i32::MAX as usize && content.len() <= i32::MAX as usize)
+            let delta_i32 = (old_len <= i32::MAX as usize && doc_new_len <= i32::MAX as usize)
                 .then(|| i32::try_from(delta).ok())
                 .flatten();
             let lazy_shift: Option<(types::ShiftDelta, f32)> = delta_i32.and_then(|d_byte| {
@@ -724,6 +733,7 @@ impl TextSystem {
             debug_assert_eq!(unclean_shaped, actual);
         }
         let mut keyed = Keyed::new(self.last_paragraphs.as_deref(), content, hint, layout_spans, layout_disjoint, style_key, start_flow, forced, width_top2, full_width_top2, exact_int_y);
+        keyed.doc_len = doc_new_len;
         if input && can_defer { keyed.set_evict_meta(prev_lazy_meta.as_ref(), cache_key, spec, forced, allow_fw); }
         keyed.set_shifts(next_shifts);
         keyed.set_fallback_summary(final_primary, unclean_shaped);
@@ -738,7 +748,7 @@ impl TextSystem {
             SplicedLazyCtx {
                 spec, scale, max_width, whole, cache_key, style_key, forced, start_flow,
                 layout_spans, layout_disjoint, last_paragraphs: self.last_paragraphs.as_deref(),
-                prev_id, new_id, prev_para_len, new_para_len: paragraphs.len(), old_len,
+                prev_id, new_id, prev_para_len, new_para_len: paragraphs.len(), old_len, new_len: doc_new_len,
                 prev_was_settled, prev_has_shaped, old_mid_all_shaped, prev_cost_units,
                 prev_cost_shaped, old_mid_shaped_bytes, old_mid_shaped_count, new_mid_shaped_bytes,
                 new_mid_shaped_count, mid_has_blank, any_tail_rebroken, still_waiting, next_waiting,

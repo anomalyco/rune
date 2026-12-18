@@ -225,6 +225,7 @@ pub struct EditHint {
     /// Optional `TextInput::shape_key` bound to this exact certified `(ptr, len, content_hash)`
     /// snapshot in the same commit; when matched, `reuse_bounds` skips re-hashing `content`.
     pub certified_shape_key: Option<u64>,
+    pub prev_edit: Option<EditSplice>,
     pub last_edit: Option<EditSplice>,
 }
 
@@ -266,6 +267,14 @@ fn insert_edit_hint(hint: EditHint) {
         .ok();
 }
 
+fn splice_from_tuple(
+    (prev_rev, new_rev, prev_hash, new_hash, at, removed, inserted): (
+        u64, u64, u64, u64, u32, u32, u32,
+    ),
+) -> EditSplice {
+    EditSplice { prev_rev, new_rev, prev_hash, new_hash, at, removed, inserted }
+}
+
 #[doc(hidden)]
 pub fn note_edit_hint(
     ptr: usize,
@@ -283,15 +292,8 @@ pub fn note_edit_hint(
         text_hash,
         preedit: None,
         certified_shape_key: None,
-        last_edit: last_edit.map(|(prev_rev, new_rev, prev_hash, new_hash, at, removed, inserted)| EditSplice {
-            prev_rev,
-            new_rev,
-            prev_hash,
-            new_hash,
-            at,
-            removed,
-            inserted,
-        }),
+        prev_edit: None,
+        last_edit: last_edit.map(splice_from_tuple),
     };
     insert_edit_hint(hint);
 }
@@ -315,17 +317,38 @@ pub fn note_preedit_hint(
         text_hash,
         preedit: Some(DisplaySplice { display_hash, at, removed, inserted }),
         certified_shape_key: None,
-        last_edit: last_edit.map(|(prev_rev, new_rev, prev_hash, new_hash, at, removed, inserted)| EditSplice {
-            prev_rev,
-            new_rev,
-            prev_hash,
-            new_hash,
-            at,
-            removed,
-            inserted,
-        }),
+        prev_edit: None,
+        last_edit: last_edit.map(splice_from_tuple),
     };
     insert_edit_hint(hint);
+}
+
+/// Attaches the immediately preceding single-range edit splice to an existing [`EditHint`] for
+/// `(ptr, len, model_id, rev)` so layout can keep the untouched middle between two edits.
+#[doc(hidden)]
+pub fn note_prev_edit_hint(
+    ptr: usize,
+    len: usize,
+    model_id: u64,
+    rev: u64,
+    prev_edit: Option<(u64, u64, u64, u64, u32, u32, u32)>,
+) {
+    EDIT_HINTS
+        .try_with(|cell| {
+            let Ok(mut state) = cell.try_borrow_mut() else {
+                return;
+            };
+            if let Some(slot) = state
+                .0
+                .iter_mut()
+                .flatten()
+                .find(|h| h.ptr == ptr && h.len == len && h.model_id == model_id && h.rev == rev)
+            {
+                slot.prev_edit = prev_edit.map(splice_from_tuple);
+                slot.certified_shape_key = None;
+            }
+        })
+        .ok();
 }
 
 #[doc(hidden)]

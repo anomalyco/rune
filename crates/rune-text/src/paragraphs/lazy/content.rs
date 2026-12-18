@@ -407,6 +407,140 @@ impl LazyContent {
         Some(Self { pieces: out.into_boxed_slice(), len: new_len })
     }
 
+    fn window_pair_matches(&self, old_lo: usize, old_hi: usize, new_lo: usize, new_bytes: &[u8]) -> bool {
+        let len = old_hi - old_lo;
+        let w = len.min(BOUNDARY_CHECK_BYTES);
+        self.bytes_eq(old_lo..old_lo + w, &new_bytes[new_lo..new_lo + w])
+            && self.bytes_eq(old_hi - w..old_hi, &new_bytes[new_lo + len - w..new_lo + len])
+    }
+
+    fn push_piece_range(&self, out: &mut Vec<LazyPiece>, lo: usize, hi: usize) {
+        if lo >= hi {
+            return;
+        }
+        let start_idx = self.pieces.partition_point(|p| (p.doc_end as usize) <= lo);
+        for p in &self.pieces[start_idx..] {
+            let p_doc_start = p.doc_end as usize - p.len();
+            if p_doc_start >= hi {
+                break;
+            }
+            let skip = lo.saturating_sub(p_doc_start) as u32;
+            let s = p.start + skip;
+            let take = (hi - p_doc_start).min(p.len()) as u32;
+            let e = p.start + take;
+            if s >= e {
+                continue;
+            }
+            if let Some(last) = out.last_mut() {
+                if Rc::ptr_eq(&last.src, &p.src) && last.end == s {
+                    last.end = e;
+                    continue;
+                }
+                let next_len = (e - s) as usize;
+                if last.len() + next_len <= COALESCE_MAX {
+                    let mut merged = String::with_capacity(last.len() + next_len);
+                    merged.push_str(last.as_str());
+                    merged.push_str(&p.src[s as usize..e as usize]);
+                    let end = merged.len() as u32;
+                    *last = LazyPiece { src: Rc::from(merged), start: 0, end, doc_end: 0 };
+                    continue;
+                }
+            }
+            out.push(LazyPiece { src: p.src.clone(), start: s, end: e, doc_end: 0 });
+        }
+    }
+
+    fn push_piece_str(out: &mut Vec<LazyPiece>, mid: &str) {
+        if mid.is_empty() {
+            return;
+        }
+        if let Some(last) = out.last_mut()
+            && last.len() + mid.len() <= COALESCE_MAX
+        {
+            let mut merged = String::with_capacity(last.len() + mid.len());
+            merged.push_str(last.as_str());
+            merged.push_str(mid);
+            let end = merged.len() as u32;
+            *last = LazyPiece { src: Rc::from(merged), start: 0, end, doc_end: 0 };
+            return;
+        }
+        out.push(LazyPiece { src: Rc::from(mid), start: 0, end: mid.len() as u32, doc_end: 0 });
+    }
+
+    /// Produces the updated [`LazyContent`] after applying two strictly ordered disjoint splices
+    /// `first = (at1, t_old1, mid1)` and `second = (at2, t_old2, mid2)` inside `full_new`.
+    /// Mirrors [`Self::splice_checked`]: when `certified` is `true` (same-commit
+    /// `certified_shape_key` match with hash-verified edit chain), checks the six O(1) 64-byte
+    /// boundary windows; when `!certified`, verifies every retained byte across all three regions.
+    pub(in crate::paragraphs) fn splice_checked_two(
+        &self,
+        old_len: usize,
+        (at1, t_old1, mid1): (usize, usize, &str),
+        (at2, t_old2, mid2): (usize, usize, &str),
+        full_new: &str,
+        certified: bool,
+    ) -> Option<Self> {
+        let new_bytes = full_new.as_bytes();
+        let new_len = new_bytes.len();
+        if self.len != old_len || at1 > t_old1 || t_old1 > at2 || at2 > t_old2 || t_old2 > old_len {
+            return None;
+        }
+        let t_new1 = at1.checked_add(mid1.len())?;
+        let at2_new = t_new1.checked_add(at2 - t_old1)?;
+        let t_new2 = at2_new.checked_add(mid2.len())?;
+        if t_new2.checked_add(old_len - t_old2)? != new_len
+            || u32::try_from(new_len).is_err()
+            || !full_new.is_char_boundary(at1)
+            || !full_new.is_char_boundary(t_new1)
+            || !full_new.is_char_boundary(at2_new)
+            || !full_new.is_char_boundary(t_new2)
+            || !self.is_char_boundary(at1)
+            || !self.is_char_boundary(t_old1)
+            || !self.is_char_boundary(at2)
+            || !self.is_char_boundary(t_old2)
+            || &new_bytes[at1..t_new1] != mid1.as_bytes()
+            || &new_bytes[at2_new..t_new2] != mid2.as_bytes()
+        {
+            return None;
+        }
+        if !self.window_pair_matches(0, at1, 0, new_bytes)
+            || !self.window_pair_matches(t_old1, at2, t_new1, new_bytes)
+            || !self.window_pair_matches(t_old2, old_len, t_new2, new_bytes)
+        {
+            return None;
+        }
+        if !certified
+            && (!self.bytes_eq(0..at1, &new_bytes[..at1])
+                || !self.bytes_eq(t_old1..at2, &new_bytes[t_new1..at2_new])
+                || !self.bytes_eq(t_old2..old_len, &new_bytes[t_new2..new_len]))
+        {
+            return None;
+        }
+        if mid1.len().saturating_add(mid2.len()) > MAX_SPLICE_INSERT {
+            return Some(Self::whole(Rc::from(full_new)));
+        }
+        let mut out = Vec::with_capacity((self.pieces.len() + 4).min(MAX_PIECES + 4));
+        self.push_piece_range(&mut out, 0, at1);
+        Self::push_piece_str(&mut out, mid1);
+        self.push_piece_range(&mut out, t_old1, at2);
+        Self::push_piece_str(&mut out, mid2);
+        self.push_piece_range(&mut out, t_old2, old_len);
+        if out.len() > MAX_PIECES {
+            return Some(Self::whole(Rc::from(full_new)));
+        }
+        let backing_bytes = unique_backing_bytes(&out);
+        if backing_bytes > 0 && new_len.saturating_mul(2) < backing_bytes {
+            return Some(Self::whole(Rc::from(full_new)));
+        }
+        let mut doc_end = 0u32;
+        for p in &mut out {
+            doc_end += p.end - p.start;
+            p.doc_end = doc_end;
+        }
+        debug_assert_eq!(doc_end as usize, new_len);
+        Some(Self { pieces: out.into_boxed_slice(), len: new_len })
+    }
+
     #[cfg(test)]
     pub(in crate::paragraphs) fn as_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.len);
