@@ -180,6 +180,9 @@ impl ActiveSession {
     pub(crate) fn is_lazy_lines(&self) -> bool { self.lines_lazy.is_some() }
 
     #[cfg(test)]
+    pub(crate) fn lazy_lines(&self) -> Option<&LazyFieldLines> { self.lines_lazy.as_ref() }
+
+    #[cfg(test)]
     pub(crate) fn has_no_lines(&self) -> bool { self.lines.is_empty() && self.lines_lazy.is_none() }
 
     #[cfg(test)]

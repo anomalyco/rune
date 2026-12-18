@@ -353,27 +353,55 @@ fn lazy_lines_cover_multiline_selection_wrap_blanks_cache_eviction_and_raw_word_
     let mut mgr = SessionManager::default();
     assert!(sync(&mut rt, &mut mgr).1);
     let eager = rt.core().focused_field_lines().expect("eager");
+    let full_ime = crate::edit::ImeText { text: text.clone(), start: 0, selection: 0..0 };
+    let full_doc = super::doc::TextDoc::new(super::doc::DocKind::PlainField, false, true, Some(&full_ime), None, false);
     let active = mgr.active().expect("active");
-    let doc = &active.doc;
-    let sel_got = active.selection_rects_for_range(10, 340);
-    let sel_want = selection_rects_for_range(doc, &eager, 10, 340);
-    assert!(sel_got.len() >= 5, "expected >= 5 selection rects, got {}", sel_got.len());
+    let lazy = active.lazy_lines().expect("lazy");
+    let fb = active.caret_rect;
+
+    // Multi-paragraph selection spanning 6 rows deep inside a waiting run (far beyond row 0 IME window).
+    let (sel_a, sel_b) = (500 * 64 + 10, 505 * 64 + 20);
+    let sel_got = lazy.selection_rects_for_range(&full_doc, sel_a, sel_b);
+    let sel_want = selection_rects_for_range(&full_doc, &eager, sel_a, sel_b);
+    assert_eq!(sel_got.len(), 6, "expected 6 selection rects across rows 500..=505");
+    assert!(sel_got[0].contains_start && sel_got[5].contains_end);
     assert_eq!(sel_got, sel_want);
 
-    // Query 40 distinct rows past the 32-slice cache capacity (rows 100..140 in the waiting run).
-    let row0_pt = (20.0_f32, eager[100].rect[1] + eager[100].rect[3] * 0.5);
-    for r in 100..140usize {
-        let pt = (20.0_f32, eager[r].rect[1] + eager[r].rect[3] * 0.5);
+    // Distant offscreen caret, trailing blank line, and point queries (unclamped via full_doc).
+    for pos in [0, 500 * 64 + 7, 1199 * 64 + 3, text.len() - 1, text.len()] {
         assert_eq!(
-            active.closest_position_to_point(pt, None),
-            closest_position_to_point(doc, &eager, pt, None),
+            lazy.caret_rect_for_position(&full_doc, fb, pos).map(f32::to_bits),
+            caret_rect_for_position(&full_doc, &eager, fb, pos).map(f32::to_bits),
+            "full_doc caret({pos})",
         );
     }
-    assert!(active.cached_slice_count() <= 32, "cache must stay bounded at 32, got {}", active.cached_slice_count());
+    let far_pt = (24.0_f32, eager[800].rect[1] + eager[800].rect[3] * 0.5);
+    let far_pos = lazy.closest_position_to_point(&full_doc, far_pt, None);
+    assert!(far_pos >= 800 * 64 && far_pos < 801 * 64, "far offscreen point must land on row 800, got {far_pos}");
+    assert_eq!(far_pos, closest_position_to_point(&full_doc, &eager, far_pt, None));
+    assert_eq!(
+        lazy.character_range_at_point(&full_doc, far_pt),
+        character_range_at_point(&full_doc, &eager, far_pt),
+    );
+    let below_pt = (24.0_f32, eager.last().expect("last").rect[1] + 5000.0);
+    assert_eq!(
+        lazy.closest_position_to_point(&full_doc, below_pt, None),
+        closest_position_to_point(&full_doc, &eager, below_pt, None),
+    );
+
+    // Query 40 distinct rows past the 32-slice cache capacity (rows 100..140 in the waiting run).
+    for r in 100..140usize {
+        let pos = r * 64 + 5;
+        assert_eq!(
+            lazy.caret_rect_for_position(&full_doc, fb, pos).map(f32::to_bits),
+            caret_rect_for_position(&full_doc, &eager, fb, pos).map(f32::to_bits),
+        );
+    }
+    assert_eq!(active.cached_slice_count(), 32, "cache must stay bounded at 32");
     let built_before = active.materialized_line_count();
     assert_eq!(
-        active.closest_position_to_point(row0_pt, None),
-        closest_position_to_point(doc, &eager, row0_pt, None),
+        lazy.caret_rect_for_position(&full_doc, fb, 100 * 64 + 5).map(f32::to_bits),
+        caret_rect_for_position(&full_doc, &eager, fb, 100 * 64 + 5).map(f32::to_bits),
     );
     assert!(active.materialized_line_count() > built_before, "evicted slice must rebuild on re-query");
 
@@ -394,6 +422,18 @@ fn lazy_lines_cover_multiline_selection_wrap_blanks_cache_eviction_and_raw_word_
         }
         assert_eq!(cursor, full.len());
     }
+
+    // Also verify ActiveSession's own TextDoc handles a multi-line selection after set_selection.
+    rt.update(|s, _| s.doc.set_selection(10, 340));
+    settle(&mut rt);
+    let _ = sync(&mut rt, &mut mgr);
+    let eager_sel = rt.core().focused_field_lines().expect("eager_sel");
+    let active_sel = mgr.active().expect("active_sel");
+    let (sa, sb) = active_sel.doc.selected_range_utf16();
+    assert_eq!(
+        active_sel.selection_rects_for_range(sa, sb),
+        selection_rects_for_range(&active_sel.doc, &eager_sel, sa, sb),
+    );
 
     // 2. Wrapped narrow rows + blank rows match eager geometry.
     let mut mixed = String::new();
