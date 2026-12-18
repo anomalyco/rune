@@ -957,3 +957,36 @@ fn wheel_and_touch_wheel_fold_and_retract_retained_only() {
         );
     }
 }
+
+#[test]
+fn forward_wheel_event_to_applies_transformed_deltas_and_snaps_pixels() {
+    assert_eq!((WheelEvent::new(1.3, -2.7).snap_deltas(2.0).dx, WheelEvent::new(1.3, -2.7).snap_deltas(2.0).dy), (1.5, -2.5));
+    assert_eq!(WheelEvent::new(1.3, -2.7).snap_deltas(0.0).dx, 1.3);
+    fn view(_: &usize, _: &mut crate::Cx<usize>) -> El {
+        row().size(200.0, 100.0)
+            .child(el().key("proxy").size(50.0, 100.0).on_wheel(|n: &mut usize, mut ev, tx| {
+                *n += 1;
+                ev.dy = ev.ticks.map_or(ev.dy * 2.0, |t| t * -40.0);
+                ev.precise = true;
+                tx.forward_wheel_event_to("vp", ev.snap_deltas(2.0));
+                false
+            }))
+            .child(col().key("vp").size(150.0, 100.0).scroll(ScrollSpec { stick_bottom: false }).child(el().size(150.0, 600.0)))
+    }
+    let mut rt = Runtime::new(0usize, view, (200.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.wheel_event(WheelEvent::new(0.0, -5.0).at(25.0, 50.0).ticks(Some(1.0)));
+    rt.frame(DT);
+    let y0 = rt.scroll_offset_f64("vp").map_or(0.0, |o| o.1);
+    assert!(y0 >= 39.0, "expected forwarded 40pt scroll delta, got {y0}");
+    // Consecutive phased deltas must all pass through the handler's snapping/scale policy.
+    rt.state = 0;
+    for (phase, dy) in [(GesturePhase::Began, -1.3), (GesturePhase::Moved, -2.7), (GesturePhase::Moved, -3.3), (GesturePhase::Ended, 0.0)] {
+        rt.wheel_event(WheelEvent::new(0.0, dy).at(25.0, 50.0).phase(phase).precise(true));
+        rt.frame(DT);
+    }
+    let y1 = rt.scroll_offset_f64("vp").map_or(0.0, |o| o.1);
+    assert_eq!(rt.state, 4, "every delta of the forwarded gesture must invoke on_wheel");
+    // (-2.6 -> -2.5), (-5.4 -> -5.5), (-6.6 -> -6.5) => total +14.5.
+    assert!((y1 - y0 - 14.5).abs() < 0.05, "expected +14.5 snapped scroll, got {}", y1 - y0);
+}

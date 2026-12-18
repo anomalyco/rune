@@ -293,10 +293,8 @@ fn scroll_carries(s: &ScrollState, now: f64) -> bool {
 }
 
 #[doc(hidden)] pub fn retain_active_track(scene: &mut Scene, n: &Node, exiting: bool, id: NodeId, changed: &mut bool) -> bool {
-    let (ps, ps_y, po) = n.handlers.get().map_or((false, false, false), |h| {
-        let p = h.press_scale_opt();
-        (p.is_some(), p.is_some_and(|[x, y]| x != y), h.press_offset.is_some())
-    });
+    let p = n.press_scale_opt();
+    let (ps, ps_y, po) = (p.is_some(), p.is_some_and(|[x, y]| x != y), n.handlers.get().is_some_and(|h| h.press_offset.is_some()));
     let (gm, hs, gs) = n.vis.cold.get().map_or((false, false, false), |c| {
         (c.group_motion.is_some(), c.hover_scale.is_some(), c.group_scale.is_some())
     });

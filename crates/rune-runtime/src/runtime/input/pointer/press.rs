@@ -535,6 +535,7 @@ impl RuntimeCore {
             _ => None,
         }).collect();
         self.frame.queue.retain(|_| false);
+        self.pointer.clear_pressing_pending();
         heard
     }
 

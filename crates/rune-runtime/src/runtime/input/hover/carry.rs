@@ -262,7 +262,20 @@ impl RuntimeCore {
         {
             return false;
         }
-        let n = &self.tree.nodes[i];
+        let target = if self.tree.nodes[i].is_group_press()
+            && let Some(g) = self.press_group_above(i)
+        {
+            if self.subtree_exiting(g)
+                || !self.allowed(g)
+                || (self.tree.has_disabled && self.node_disabled(g))
+            {
+                return false;
+            }
+            g
+        } else {
+            i
+        };
+        let n = &self.tree.nodes[target];
         let path = n.path.as_str();
         let captured = self.pointer.captured_path() == Some(path);
         let capture_inside = if !captured {
@@ -272,13 +285,13 @@ impl RuntimeCore {
                 && !self.pointer.press_held().is_some_and(|h| h.modified_press.is_some())
         } else if self.pointer.secondary_held() {
             !self.pointer.left()
-                && self.carried_press_contains(i, self.pointer.hover_hold.carried.secondary_check)
+                && self.carried_press_contains(target, self.pointer.hover_hold.carried.secondary_check)
         } else {
             false
         };
         let tinted = !self.pointer.left()
             && self.pointer.tint_path() == Some(path)
-            && self.carried_press_contains(i, self.pointer.hover_hold.carried.tint_check);
+            && self.carried_press_contains(target, self.pointer.hover_hold.carried.tint_check);
         capture_inside || tinted
     }
 
@@ -312,6 +325,19 @@ impl RuntimeCore {
             }
             let down = self.carried_press_down(i);
             self.apply_node_press_tracks(i, down, &mut active_tracks);
+            if self.tree.nodes[i].is_press_group() {
+                let end = self.tree.nodes.len();
+                let mut j = i + 1;
+                while j < end && self.tree.nodes[j].parent() >= Some(i) {
+                    let cid = self.tree.nodes[j].id;
+                    let is_member = self.tree.nodes[j].is_group_press();
+                    if is_member && !active_tracks[..prev_len].contains(&cid) && !self.subtree_exiting(j) {
+                        let cdown = self.carried_press_down(j);
+                        self.apply_node_press_tracks(j, cdown, &mut active_tracks);
+                    }
+                    j += 1;
+                }
+            }
         }
         let mut changed = false;
         active_tracks.retain(|&id| {

@@ -167,6 +167,43 @@ impl RuntimeCore {
         best.map(|(j, _)| j)
     }
 
+    /// Opposite-edge wrap candidate inside `scope` when `directional_candidate` finds none and
+    /// `scope` opted into `El::directional_focus_wrap(true)`.
+    fn directional_wrap_candidate(&self, scope: usize, origin: usize, dir: FocusDir) -> Option<usize> {
+        let origin_box = self.directional_box(origin)?;
+        let (_, [oc0, oc1]) = project(origin_box, dir);
+        let oc_mid = 0.5 * (oc0 + oc1);
+        let nodes = &self.tree.nodes;
+        let mut best: Option<(usize, (f32, f32, f32))> = None;
+        for j in (scope + 1..nodes.len()).take_while(|&j| nodes[j].parent() >= Some(scope)) {
+            if j == origin || !self.can_focus(j) {
+                continue;
+            }
+            if is_descendant(nodes, origin, j) || is_descendant(nodes, j, origin) {
+                continue;
+            }
+            let Some(cand_box) = self.directional_box(j) else { continue };
+            let ([cm0, cm1], [cc0, cc1]) = project(cand_box, dir);
+            if !(cm1 > cm0 && cc1 > cc0) {
+                continue;
+            }
+            let cross_gap = if cc1 < oc0 { oc0 - cc1 } else if cc0 > oc1 { cc0 - oc1 } else { 0.0 };
+            let cross_center = (0.5 * (cc0 + cc1) - oc_mid).abs();
+            let key = (cross_gap, cm0, cross_center);
+            let better = match best {
+                None => true,
+                Some((_, b)) => {
+                    key.0.total_cmp(&b.0).then_with(|| key.1.total_cmp(&b.1)).then_with(|| key.2.total_cmp(&b.2))
+                        == std::cmp::Ordering::Less
+                }
+            };
+            if better {
+                best = Some((j, key));
+            }
+        }
+        best.map(|(j, _)| j)
+    }
+
     /// First (for Down/Right) or last (for Up/Left) reachable focusable descendant of a focused
     /// `directional_focus` container itself.
     fn directional_enter(&self, container: usize, dir: FocusDir) -> Option<usize> {
@@ -203,7 +240,13 @@ impl RuntimeCore {
                 break;
             }
             if self.tree.nodes[scope].focus.directional
-                && let Some(found) = self.directional_candidate(scope, focused, dir)
+                && let Some(found) = self.directional_candidate(scope, focused, dir).or_else(|| {
+                    self.tree.nodes[scope]
+                        .focus_extra()
+                        .is_some_and(|f| f.directional_wrap)
+                        .then(|| self.directional_wrap_candidate(scope, focused, dir))
+                        .flatten()
+                })
             {
                 target = Some(found);
                 break;

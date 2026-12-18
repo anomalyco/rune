@@ -391,6 +391,65 @@ impl Node {
     #[doc(hidden)] pub fn has_primary_handler(&self) -> bool {
         self.handlers.get().is_some_and(crate::el::Handlers::has_primary)
     }
+    #[inline]
+    fn cold_data(&self) -> &[crate::el::data::ElData] {
+        self.cold.get().map_or(&[], |c| c.data.as_slice())
+    }
+    #[inline]
+    #[doc(hidden)] pub fn focus_extra(&self) -> Option<&crate::el::data::FocusExtra> {
+        crate::el::data::focus_extra(self.cold_data())
+    }
+    #[inline]
+    #[doc(hidden)] pub fn press_visual_extra(&self) -> Option<crate::el::data::PressVisualExtra> {
+        crate::el::data::press_visual_extra(self.cold_data())
+    }
+    #[inline]
+    #[doc(hidden)] pub fn is_press_group(&self) -> bool {
+        self.press_visual_extra().is_some_and(|p| p.press_group)
+    }
+    #[inline]
+    #[doc(hidden)] pub fn is_group_press(&self) -> bool {
+        self.press_visual_extra().is_some_and(|p| p.group_press)
+    }
+    #[inline]
+    #[doc(hidden)] pub fn pressing_tracks_bounds(&self) -> bool {
+        crate::el::data::has_pressing_tracks_bounds(self.cold_data())
+    }
+    /// Effective `[sx, sy]` press scale for this node, preferring dynamic `El::press_scale_inset`
+    /// computed against the node's laid-out target box over static `El::press_scale_xy`.
+    /// Rejects non-finite or non-positive dimensions (including `NaN` and `+INFINITY`).
+    #[inline]
+    #[doc(hidden)] pub fn press_scale_opt(&self) -> Option<[f32; 2]> {
+        if let Some([dx, dy]) = self.press_visual_extra().and_then(|p| p.press_inset()) {
+            let w = self.target[2] - self.target[0];
+            let h = self.target[3] - self.target[1];
+            if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 && dx.is_finite() && dy.is_finite() {
+                let rx = 1.0 - (2.0 * dx) / w;
+                let ry = 1.0 - (2.0 * dy) / h;
+                if rx.is_finite() && ry.is_finite() {
+                    let sx = rx.clamp(0.01, 4.0);
+                    let sy = ry.clamp(0.01, 4.0);
+                    if sx != 1.0 || sy != 1.0 {
+                        return Some([sx, sy]);
+                    }
+                }
+            }
+            return None;
+        }
+        self.handlers.get().and_then(crate::el::Handlers::press_scale_opt)
+    }
+    /// Whether this node has either static `El::press_scale` / `press_scale_xy` or dynamic
+    /// `El::press_scale_inset`.
+    #[inline]
+    #[doc(hidden)] pub fn has_press_scale(&self) -> bool {
+        self.handlers.get().is_some_and(crate::el::Handlers::has_press_scale)
+            || self.press_visual_extra().is_some_and(|p| p.press_inset_bits.is_some())
+    }
+    /// Whether `El::press_scale_snap_reduced_motion(true)` is active on this node.
+    #[inline]
+    #[doc(hidden)] pub fn press_snap_reduced(&self) -> bool {
+        self.press_visual_extra().is_some_and(|p| p.press_snap_reduced)
+    }
     /// Whether `selector` names this node, as `Cx::layout` reads it: its key, its full path, or
     /// a key path such as `msg-42/body` (see `flight::selects`).
     #[doc(hidden)] pub fn named(&self, selector: &str) -> bool {

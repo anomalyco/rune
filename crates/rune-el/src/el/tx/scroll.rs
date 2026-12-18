@@ -541,8 +541,27 @@ impl Tx {
     /// tx.forward_wheel_to("transcript");
     /// ```
     pub fn forward_wheel_to(&mut self, key: impl Into<String>) {
+        drop(take_wheel_forward_event(self));
         self.cold_mut().wheel_route =
             Some(crate::input::canvas_input::WheelRoute::ForwardTo(key.into()));
+    }
+
+    /// Like [`Self::forward_wheel_to`], forwarding a caller-transformed [`WheelEvent`] (for example
+    /// after applying a custom `ticks`, `page`, `unrouted_dy`, or DPI-snapping delta policy inside
+    /// [`El::on_wheel`]) to the nearest-scope viewport keyed `key`.
+    ///
+    /// Subsequent deltas of the same gesture remain routed through the calling `on_wheel` handler
+    /// so the transformation policy applies to every forwarded delta. The runtime preserves the
+    /// original window-space pointer coordinates `(x, y)` for routing and vertical-run tracking.
+    pub fn forward_wheel_event_to(
+        &mut self,
+        key: impl Into<String>,
+        event: crate::input::canvas_input::WheelEvent,
+    ) {
+        let cold = self.cold_mut();
+        cold.wheel_route = Some(crate::input::canvas_input::WheelRoute::ForwardTo(key.into()));
+        let addr = std::ptr::from_ref(&*cold) as usize;
+        WHEEL_FORWARD_EVENT.with(|cell| cell.set(Some((addr, Box::new(event)))));
     }
     /// Releases [`El::on_wheel`] gesture ownership for the current wheel event and re-dispatches
     /// it against the live `on_wheel` and scroll hit chain currently under the pointer
@@ -566,6 +585,32 @@ impl Tx {
     /// tx.release_wheel_owner();
     /// ```
     pub fn release_wheel_owner(&mut self) {
+        drop(take_wheel_forward_event(self));
         self.cold_mut().wheel_route = Some(crate::input::canvas_input::WheelRoute::Release);
     }
+}
+
+thread_local! {
+    static WHEEL_FORWARD_EVENT:
+        std::cell::Cell<Option<(usize, Box<crate::input::canvas_input::WheelEvent>)>> =
+            const { std::cell::Cell::new(None) };
+}
+
+/// Takes any pending transformed [`WheelEvent`] set via [`Tx::forward_wheel_event_to`] for `tx`.
+#[doc(hidden)] pub fn take_wheel_forward_event(
+    tx: &Tx,
+) -> Option<Box<crate::input::canvas_input::WheelEvent>> {
+    let addr = tx.cold.as_deref().map_or(0, |c| std::ptr::from_ref(c) as usize);
+    if addr == 0 {
+        return None;
+    }
+    WHEEL_FORWARD_EVENT.with(|cell| {
+        let cur = cell.take()?;
+        if cur.0 == addr {
+            Some(cur.1)
+        } else {
+            cell.set(Some(cur));
+            None
+        }
+    })
 }

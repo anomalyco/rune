@@ -154,6 +154,7 @@ impl RuntimeCore {
                 handler,
                 delivered: true,
             });
+            self.pointer.note_pressing_queued(id);
             self.frame
                 .queue
                 .push_press(Action::PressingChange(path, false, id), None);

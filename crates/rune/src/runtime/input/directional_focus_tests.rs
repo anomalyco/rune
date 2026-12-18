@@ -659,3 +659,36 @@ fn tie_breaks_favor_better_centered_neighbor_at_equal_main_distance() {
     let s_shift = candidate_score(origin, shifted, FocusDir::Down).expect("shifted score");
     assert!(s_center.0 < s_shift.0, "centered {s_center:?} should beat shifted {s_shift:?}");
 }
+
+#[test]
+fn directional_focus_wrap_wraps_at_edges_when_enabled() {
+    fn view(wrap: &bool, _: &mut crate::Cx<bool>) -> crate::El {
+        col().size(200.0, 200.0).child(
+            col().key("grid")
+                .directional_focus()
+                .directional_focus_wrap(*wrap)
+                .child(
+                    row()
+                        .child(el().key("a").size(50.0, 50.0).focusable(true))
+                        .child(el().key("b").size(50.0, 50.0).focusable(true)),
+                )
+                .child(
+                    row()
+                        .child(el().key("c").size(50.0, 50.0).focusable(true))
+                        .child(el().key("d").size(50.0, 50.0).focusable(true)),
+                ),
+        )
+    }
+    let mut rt = Runtime::new(true, view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("b", true));
+    rt.frame(0.016);
+    press(&mut rt, Key::Right);
+    assert_eq!(focused_key(&rt).as_deref(), Some("a"));
+    press(&mut rt, Key::Left);
+    assert_eq!(focused_key(&rt).as_deref(), Some("b"));
+    press(&mut rt, Key::Up);
+    assert_eq!(focused_key(&rt).as_deref(), Some("d"));
+    press(&mut rt, Key::Down);
+    assert_eq!(focused_key(&rt).as_deref(), Some("b"));
+}

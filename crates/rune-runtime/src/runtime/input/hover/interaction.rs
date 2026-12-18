@@ -15,15 +15,19 @@ impl RuntimeCore {
     ) -> bool {
         let n = &self.tree.nodes[i];
         let tracks_press = n.vis.tracks_press();
-        let (press_scale, press_offset) =
-            n.handlers.get().map_or((None, None), |h| (h.press_scale_opt(), h.press_offset));
-        if (!tracks_press && press_scale.is_none() && press_offset.is_none())
+        let press_scale = n.press_scale_opt();
+        let press_offset = n.handlers.get().and_then(|h| h.press_offset);
+        let snap_reduced = self.reduced_motion && n.press_snap_reduced();
+        let id = n.id;
+        let has_stale_scale = press_scale.is_none()
+            && (self.scene.store().has(id, P_PRESS_SCALE)
+                || self.scene.store().has(id, P_PRESS_SCALE_Y));
+        if (!tracks_press && press_scale.is_none() && !has_stale_scale && press_offset.is_none())
             || self.subtree_exiting(i)
         {
             return false;
         }
         let press_motion = n.vis.cold.get().and_then(|c| c.press_motion.as_deref()).copied();
-        let id = n.id;
         // A touch press cancelled by a scroll pan drops its visual pressed state immediately
         // instead of playing a release spring while the list scrolls.
         if !down && self.is_cancelled_touch_press(n.path.as_str()) {
@@ -61,7 +65,7 @@ impl RuntimeCore {
             }
         }
         if let Some([sx, sy]) = press_scale {
-            let active = down && !self.reduced_motion;
+            let active = down && (!self.reduced_motion || snap_reduced);
             let non_uniform = sx != sy;
             let want_x = if active { sx } else { 1.0 };
             let want_y = if active && non_uniform { sy } else { 1.0 };
@@ -82,14 +86,26 @@ impl RuntimeCore {
             }
             if self.scene.store().target(id, P_PRESS_SCALE).unwrap_or(1.0) != want_x {
                 changed = true;
-                if paint_tracks::ready_from_rest(&mut self.scene, id, P_PRESS_SCALE, 1.0, want_x) {
+                if snap_reduced {
+                    self.scene.set(id, P_PRESS_SCALE, want_x);
+                } else if paint_tracks::ready_from_rest(&mut self.scene, id, P_PRESS_SCALE, 1.0, want_x) {
                     self.scene.animate(id, P_PRESS_SCALE, want_x, anim);
                 }
             }
             if y_active && self.scene.store().target(id, P_PRESS_SCALE_Y).unwrap_or(1.0) != want_y {
                 changed = true;
-                if paint_tracks::ready_from_rest(&mut self.scene, id, P_PRESS_SCALE_Y, 1.0, want_y) {
+                if snap_reduced {
+                    self.scene.set(id, P_PRESS_SCALE_Y, want_y);
+                } else if paint_tracks::ready_from_rest(&mut self.scene, id, P_PRESS_SCALE_Y, 1.0, want_y) {
                     self.scene.animate(id, P_PRESS_SCALE_Y, want_y, anim);
+                }
+            }
+        } else if has_stale_scale {
+            for prop in [P_PRESS_SCALE, P_PRESS_SCALE_Y] {
+                if self.scene.store().has(id, prop) {
+                    self.scene.set(id, prop, 1.0);
+                    self.scene.store_mut().remove(id, prop);
+                    changed = true;
                 }
             }
         }
@@ -118,11 +134,26 @@ impl RuntimeCore {
         })
     }
 
+    #[doc(hidden)] pub fn press_group_above(&self, i: usize) -> Option<usize> {
+        std::iter::successors(self.tree.nodes[i].parent(), |&p| self.tree.nodes[p].parent())
+            .find(|&p| self.tree.nodes[p].is_press_group())
+    }
+
     fn press_down_node(&self, i: usize, captured: Option<&str>) -> bool {
         if !self.allowed(i) || (self.tree.has_disabled && self.node_disabled(i)) {
             return false;
         }
-        let n = &self.tree.nodes[i];
+        let target = if self.tree.nodes[i].is_group_press()
+            && let Some(g) = self.press_group_above(i)
+        {
+            if !self.allowed(g) || (self.tree.has_disabled && self.node_disabled(g)) {
+                return false;
+            }
+            g
+        } else {
+            i
+        };
+        let n = &self.tree.nodes[target];
         if self.kbd.armed_space.node() == Some(n.id) {
             return true;
         }
@@ -130,11 +161,11 @@ impl RuntimeCore {
             self.pointer.press_visual_active()
                 && !self.pointer.press_held().is_some_and(|h| h.modified_press.is_some())
         } else if self.pointer.secondary_held() {
-            !self.pointer.left() && self.pointer.pos.is_some_and(|(x, y)| self.node_contains(i, x, y))
+            !self.pointer.left() && self.pointer.pos.is_some_and(|(x, y)| self.node_contains(target, x, y))
         } else {
             false
         };
-        let tinted = !self.pointer.left() && self.pointer.tint_path() == Some(n.path.as_str()) && self.pointer.pos.is_some_and(|(x, y)| self.node_contains(i, x, y));
+        let tinted = !self.pointer.left() && self.pointer.tint_path() == Some(n.path.as_str()) && self.pointer.pos.is_some_and(|(x, y)| self.node_contains(target, x, y));
         (captured == Some(n.path.as_str()) && capture_inside) || tinted
     }
 
@@ -192,7 +223,7 @@ impl RuntimeCore {
             let i = idx as usize;
             let n = &self.tree.nodes[i];
             let (press_scale, press_offset) =
-                n.handlers.get().map_or((None, None), |h| (h.press_scale_opt(), h.press_offset));
+                (n.press_scale_opt(), n.handlers.get().and_then(|h| h.press_offset));
             if self.tree.has_group_motion
                 && n.vis.cold.get().is_some_and(|c| c.group_motion.is_some())
                 && self.member_flip(i, top, hover_cap, alone, shared).is_some_and(|f| f.changed)
@@ -218,18 +249,26 @@ impl RuntimeCore {
             if self.hover_flip(i, top, hover_cap, alone, shared).is_some_and(|f| f.changed) {
                 return true;
             }
+            let id = n.id;
+            if press_scale.is_none()
+                && (self.scene.store().target(id, P_PRESS_SCALE).unwrap_or(1.0) != 1.0
+                    || self.scene.store().target(id, P_PRESS_SCALE_Y).unwrap_or(1.0) != 1.0
+                    || self.scene.get(id, P_PRESS_SCALE).unwrap_or(1.0) != 1.0
+                    || self.scene.get(id, P_PRESS_SCALE_Y).unwrap_or(1.0) != 1.0)
+            {
+                return true;
+            }
             if !n.vis.tracks_press() && press_scale.is_none() && press_offset.is_none() {
                 continue;
             }
             let down = self.press_down_node(i, captured);
-            let id = n.id;
             if n.vis.tracks_press()
                 && self.scene.store().target(id, P_PRESS).unwrap_or(0.0) != down as u8 as f32
             {
                 return true;
             }
             if let Some([sx, sy]) = press_scale {
-                let active = down && !self.reduced_motion;
+                let active = down && (!self.reduced_motion || n.press_snap_reduced());
                 let non_uniform = sx != sy;
                 let want_x = if active { sx } else { 1.0 };
                 if self.scene.store().target(id, P_PRESS_SCALE).unwrap_or(1.0) != want_x {
@@ -299,7 +338,8 @@ impl RuntimeCore {
                 let i = idx as usize;
                 let n = &self.tree.nodes[i];
                 let has_press_visual = n.vis.tracks_press()
-                    || n.handlers.get().is_some_and(|h| h.has_press_scale() || h.press_offset.is_some());
+                    || n.has_press_scale()
+                    || n.handlers.get().is_some_and(|h| h.press_offset.is_some());
                 if !has_press_visual || self.subtree_exiting(i) {
                     continue;
                 }

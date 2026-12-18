@@ -665,6 +665,17 @@ impl RuntimeCore {
                 focus_machine::FocusEffect::Moved => {
                     self.kbd.focus_gen = self.kbd.focus_gen.wrapping_add(1);
                     self.on_focus_moved_keymap();
+                    if let Some(fi) = self.focused_index()
+                        && let Some(gi) = self.focus_group(fi)
+                        && self.tree.nodes[gi].focus_extra().is_some_and(|f| f.group_memory)
+                    {
+                        let gp = self.tree.nodes[gi].path.as_str().to_owned();
+                        let fp = self.tree.nodes[fi].path.as_str().to_owned();
+                        self.kbd.group_memory.insert(gp, fp);
+                        if self.kbd.group_memory.len() > 256 {
+                            self.kbd.group_memory.retain(|p, _| self.tree.index_of_path(p).is_some());
+                        }
+                    }
                     self.cancel_pending_pastes();
                     self.ime_area = None;
                     // Only ask the host to cancel/restart IME when leaving an active composition
