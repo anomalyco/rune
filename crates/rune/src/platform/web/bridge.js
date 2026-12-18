@@ -4689,8 +4689,13 @@ function itemTag(item) {
     return (item.k === 'group' || item.k === 'textbox') ? (item.g || 'div') : item.k === 'heading' ? `h${item.l || 2}` : TAGS[item.k] ?? 'p';
 }
 
+function isScrollList(item) {
+    return item.k === 'group' && (item.g === 'ul' || item.g === 'ol') && !!item.sc;
+}
+
 function itemDomTag(h, item) {
     if (item.k === 'textbox' && h.automation) return item.g || (item.ml ? 'textarea' : 'input');
+    if (isScrollList(item)) return 'div';
     return itemTag(item);
 }
 
@@ -4737,16 +4742,22 @@ function itemStyle(h, item, origin) {
 
 // Wraps an app-mode scroll container's children in a translated content layer so scroll settle
 // updates one transform instead of rewriting `style.cssText` on every staying child.
-function syncScrollContent(el, sc) {
+function syncScrollContent(el, sc, listTag = null) {
     if (sc) {
+        const wantTag = listTag || 'div';
         let wrap = el._scrollContent;
-        if (!wrap) {
-            wrap = document.createElement('div');
-            wrap.setAttribute('role', 'none');
+        if (!wrap || wrap.tagName !== wantTag.toUpperCase()) {
+            const prev = wrap;
+            wrap = document.createElement(wantTag);
+            if (!listTag) wrap.setAttribute('role', 'none');
             wrap.setAttribute('data-rune-scroll-content', '');
-            wrap.style.cssText = 'position:absolute;left:0;top:0;width:0;height:0;overflow:visible;pointer-events:none;';
-            while (el.firstElementChild) wrap.insertBefore(el.firstElementChild, null);
-            el.insertBefore(wrap, null);
+            const listCss = listTag === 'ul' ? 'margin:0;padding:0;border:0;list-style:none;'
+                : listTag === 'ol' ? 'margin:0;padding:0;border:0;' : '';
+            wrap.style.cssText = `position:absolute;left:0;top:0;width:0;height:0;overflow:visible;pointer-events:none;${listCss}`;
+            const src = prev ?? el;
+            while (src.firstElementChild) wrap.insertBefore(src.firstElementChild, null);
+            if (prev) { el.insertBefore(wrap, prev); prev.remove(); }
+            else el.insertBefore(wrap, null);
             el._scrollContent = wrap;
         }
         const sx = sc[0] ? -sc[0] : 0;
@@ -4761,6 +4772,72 @@ function syncScrollContent(el, sc) {
         el._scrollContent = null;
         while (wrap.firstElementChild) el.insertBefore(wrap.firstElementChild, wrap);
         wrap.remove();
+    }
+}
+
+function needsListSeparatorWrap(parentEl, el) {
+    return (parentEl.tagName === 'UL' || parentEl.tagName === 'OL')
+        && el.tagName !== 'LI'
+        && el.getAttribute('role') === 'separator';
+}
+
+function placeA11yChild(h, parentEl, el, cursor, cursors) {
+    let node = el;
+    let oldWrap = null;
+    if (needsListSeparatorWrap(parentEl, el)) {
+        let wrap = el._listWrap;
+        if (!wrap) {
+            wrap = document.createElement('li');
+            wrap.setAttribute('role', 'none');
+            wrap.setAttribute('data-rune-list-separator', '');
+            wrap.style.cssText = 'display:block;list-style:none;counter-increment:none;margin:0;padding:0;border:0;pointer-events:none;';
+            wrap.insertBefore(el, null);
+            el._listWrap = wrap;
+        } else if (el.parentNode !== wrap && el.parentElement !== wrap) {
+            wrap.insertBefore(el, null);
+        }
+        node = wrap;
+    } else if (el._listWrap) {
+        oldWrap = el._listWrap;
+        el._listWrap = null;
+        const wrapParent = oldWrap.parentNode ?? oldWrap.parentElement ?? null;
+        if (cursors && wrapParent && cursors.get(wrapParent) === oldWrap) {
+            cursors.set(wrapParent, oldWrap.nextElementSibling);
+        }
+        if (cursor === oldWrap) cursor = oldWrap.nextElementSibling;
+    }
+    if (cursor && (cursor.parentNode ?? cursor.parentElement ?? null) !== parentEl) {
+        cursor = null;
+        if (cursors) cursors.set(parentEl, null);
+    }
+    if (cursor !== node) {
+        const oldParent = node.parentNode ?? node.parentElement ?? null;
+        if (cursors && oldParent && oldParent !== parentEl && cursors.get(oldParent) === node) {
+            cursors.set(oldParent, node.nextElementSibling);
+        }
+        if (activeElementIn(h) === el || activeElementIn(h) === node) {
+            const prevSync = h.syncing;
+            h.syncing = true;
+            try { parentEl.insertBefore(node, cursor); }
+            finally { h.syncing = prevSync; }
+        } else {
+            parentEl.insertBefore(node, cursor);
+        }
+    } else {
+        cursor = cursor.nextElementSibling;
+        if (cursors) cursors.set(parentEl, cursor);
+    }
+    if (oldWrap) oldWrap.remove();
+    return cursor;
+}
+
+function removeA11yNode(el) {
+    if (el._listWrap) {
+        const wrap = el._listWrap;
+        el._listWrap = null;
+        wrap.remove();
+    } else {
+        el.remove();
     }
 }
 
@@ -4856,13 +4933,19 @@ function ensureA11yNode(h, item, tag, key, opts = null) {
             const prevSync = h.syncing;
             h.syncing = true;
             try {
-                const parent = replaced.parentNode ?? replaced.parentElement ?? null;
+                if (item.k === 'group' && replaced._a11yKey === key) {
+                    const src = contentParent(replaced);
+                    while (src.firstElementChild) el.insertBefore(src.firstElementChild, null);
+                }
+                const oldSlot = replaced._listWrap ?? replaced;
+                if (replaced._listWrap) replaced._listWrap = null;
+                const parent = oldSlot.parentNode ?? oldSlot.parentElement ?? null;
                 if (parent) {
-                    if (typeof parent.replaceChild === 'function') parent.replaceChild(el, replaced);
-                    else { parent.insertBefore(el, replaced); replaced.remove(); }
-                    if (cursors && cursors.get(parent) === replaced) cursors.set(parent, el);
+                    if (typeof parent.replaceChild === 'function') parent.replaceChild(el, oldSlot);
+                    else { parent.insertBefore(el, oldSlot); oldSlot.remove(); }
+                    if (cursors && cursors.get(parent) === oldSlot) cursors.set(parent, el);
                 } else {
-                    replaced.remove();
+                    oldSlot.remove();
                 }
             } finally {
                 h.syncing = prevSync;
@@ -5008,8 +5091,20 @@ function applyA11yItem(h, el, item, tag, origin) {
     // mirror's item actually moved or changed.
     const css = itemStyle(h, item, origin);
     if (el._css !== css) { el._css = css; el.style.cssText = css; }
-    if (item.i) el.id = item.i; else el.removeAttribute('id');
-    if (tag === 'main' || item.o === 'main') {
+    const container = item.k === 'group' || item.k === 'scroll_x';
+    const noContent = container || item.k === 'image' || item.k === 'progressbar' || !!el._autoTextbox;
+    if (noContent && el._sig !== undefined) {
+        delete el._sig;
+        el.replaceChildren();
+        el.textContent = '';
+    }
+    const listTag = isScrollList(item) ? item.g : null;
+    syncScrollContent(el, item.k === 'group' ? item.sc : null, listTag);
+    const semEl = listTag ? el._scrollContent : el;
+    const semTag = listTag || tag;
+    if (item.i) semEl.id = item.i; else semEl.removeAttribute('id');
+    if (listTag && el.getAttribute('id') !== null) el.removeAttribute('id');
+    if (semTag === 'main' || item.o === 'main') {
         if (item.i) {
             el._mainTabIndex = true;
             el.tabIndex = -1;
@@ -5027,16 +5122,20 @@ function applyA11yItem(h, el, item, tag, origin) {
     } else if (el.getAttribute(h.testIdAttr) !== null) {
         el.removeAttribute(h.testIdAttr);
     }
-    if (tag === 'ol' && item.st !== undefined) {
+    if (semTag === 'ol' && item.st !== undefined) {
         const v = String(item.st);
-        if (el.getAttribute('start') !== v) el.setAttribute('start', v);
-    } else if (el.getAttribute('start') !== null) {
-        el.removeAttribute('start');
+        if (semEl.getAttribute('start') !== v) semEl.setAttribute('start', v);
+    } else if (semEl.getAttribute('start') !== null) {
+        semEl.removeAttribute('start');
     }
     // `El::description` and `El::described_by`'s words: what a reader says after the name.
-    if (item.d) el.setAttribute('aria-description', item.d); else el.removeAttribute('aria-description');
+    if (item.d) semEl.setAttribute('aria-description', item.d); else semEl.removeAttribute('aria-description');
     // Role-carrying containers, live text (`status`, `alert`, `log`), images and progressbars.
-    if (item.k === 'image') {
+    if (listTag) {
+        setAttrIfChanged(el, 'role', 'none');
+        if (item.o === undefined) removeAttrIfPresent(semEl, 'role');
+        else setAttrIfChanged(semEl, 'role', item.o);
+    } else if (item.k === 'image') {
         if (el.getAttribute('role') !== 'img') el.setAttribute('role', 'img');
     } else if (tag !== 'button') {
         const role = item.o ?? (item.k === 'progressbar' ? 'progressbar' : null);
@@ -5047,9 +5146,9 @@ function applyA11yItem(h, el, item, tag, origin) {
         }
     }
     if (item.lv === undefined) {
-        if (el.getAttribute('aria-live') !== null) el.removeAttribute('aria-live');
-    } else if (el.getAttribute('aria-live') !== item.lv) {
-        el.setAttribute('aria-live', item.lv);
+        if (semEl.getAttribute('aria-live') !== null) semEl.removeAttribute('aria-live');
+    } else if (semEl.getAttribute('aria-live') !== item.lv) {
+        semEl.setAttribute('aria-live', item.lv);
     }
     const rangeAttrs = [
         ['aria-valuemin', item.rg ? String(item.rg[0]) : undefined],
@@ -5086,43 +5185,43 @@ function applyA11yItem(h, el, item, tag, origin) {
     ];
     for (const [name, value] of rangeAttrs) {
         if (value === undefined) {
-            if (el.getAttribute(name) !== null) el.removeAttribute(name);
-        } else if (el.getAttribute(name) !== value) {
-            el.setAttribute(name, value);
+            if (semEl.getAttribute(name) !== null) semEl.removeAttribute(name);
+        } else if (semEl.getAttribute(name) !== value) {
+            semEl.setAttribute(name, value);
         }
     }
     if (item.dis) {
-        if (el.getAttribute('aria-disabled') !== 'true') el.setAttribute('aria-disabled', 'true');
-    } else if (el.getAttribute('aria-disabled') !== null) {
-        el.removeAttribute('aria-disabled');
+        if (semEl.getAttribute('aria-disabled') !== 'true') semEl.setAttribute('aria-disabled', 'true');
+    } else if (semEl.getAttribute('aria-disabled') !== null) {
+        semEl.removeAttribute('aria-disabled');
     }
     if (item.b) {
-        if (el.getAttribute('aria-busy') !== 'true') el.setAttribute('aria-busy', 'true');
-    } else if (el.getAttribute('aria-busy') !== null) {
-        el.removeAttribute('aria-busy');
+        if (semEl.getAttribute('aria-busy') !== 'true') semEl.setAttribute('aria-busy', 'true');
+    } else if (semEl.getAttribute('aria-busy') !== null) {
+        semEl.removeAttribute('aria-busy');
     }
     if (item.dir) {
-        if (el.getAttribute('dir') !== item.dir) el.setAttribute('dir', item.dir);
-    } else if (item.k !== 'scroll_x' && el.getAttribute('dir') !== null) {
-        el.removeAttribute('dir');
+        if (semEl.getAttribute('dir') !== item.dir) semEl.setAttribute('dir', item.dir);
+    } else if (item.k !== 'scroll_x' && semEl.getAttribute('dir') !== null) {
+        semEl.removeAttribute('dir');
     }
     if (item.lg !== undefined) {
-        if (el.getAttribute('lang') !== item.lg) el.setAttribute('lang', item.lg);
-    } else if (el.getAttribute('lang') !== null) {
-        el.removeAttribute('lang');
+        if (semEl.getAttribute('lang') !== item.lg) semEl.setAttribute('lang', item.lg);
+    } else if (semEl.getAttribute('lang') !== null) {
+        semEl.removeAttribute('lang');
     }
     if (item.x === true || item.x === false) {
         const v = String(item.x);
-        if (el.getAttribute('aria-expanded') !== v) el.setAttribute('aria-expanded', v);
-    } else if (el.getAttribute('aria-expanded') !== null) {
-        el.removeAttribute('aria-expanded');
+        if (semEl.getAttribute('aria-expanded') !== v) semEl.setAttribute('aria-expanded', v);
+    } else if (semEl.getAttribute('aria-expanded') !== null) {
+        semEl.removeAttribute('aria-expanded');
     }
     if (item.k !== 'heading') {
         if (item.l) {
             const v = String(item.l);
-            if (el.getAttribute('aria-level') !== v) el.setAttribute('aria-level', v);
-        } else if (el.getAttribute('aria-level') !== null) {
-            el.removeAttribute('aria-level');
+            if (semEl.getAttribute('aria-level') !== v) semEl.setAttribute('aria-level', v);
+        } else if (semEl.getAttribute('aria-level') !== null) {
+            semEl.removeAttribute('aria-level');
         }
     }
     if (tag === 'button') {
@@ -5142,9 +5241,9 @@ function applyA11yItem(h, el, item, tag, origin) {
     const rangeControl = item.k === 'button' && (item.o === 'slider' || item.o === 'spinbutton' || item.o === 'scrollbar');
     if (item.k === 'group' || item.k === 'image' || item.k === 'progressbar' || combobox || textbox || rangeControl) {
         if (item.t) {
-            if (el.getAttribute('aria-label') !== item.t) el.setAttribute('aria-label', item.t);
-        } else if (el.getAttribute('aria-label') !== null) {
-            el.removeAttribute('aria-label');
+            if (semEl.getAttribute('aria-label') !== item.t) semEl.setAttribute('aria-label', item.t);
+        } else if (semEl.getAttribute('aria-label') !== null) {
+            semEl.removeAttribute('aria-label');
         }
     } else if (item.k === 'button') {
         if (el.getAttribute('aria-label') !== null) el.removeAttribute('aria-label');
@@ -5182,14 +5281,7 @@ function applyA11yItem(h, el, item, tag, origin) {
         if (el.getAttribute('data-rune-scroll-x') !== null) el.removeAttribute('data-rune-scroll-x');
         if (el._path && h.scrollEls.get(el._path) === el) { h.scrollEls.delete(el._path); el._path = undefined; }
     }
-    const container = item.k === 'group' || item.k === 'scroll_x';
-    const noContent = container || item.k === 'image' || item.k === 'progressbar' || !!el._autoTextbox;
-    if (noContent && el._sig !== undefined) {
-        delete el._sig;
-        el.replaceChildren();
-        el.textContent = '';
-    }
-    syncScrollContent(el, item.k === 'group' ? item.sc : null);
+
     if (el._autoTextbox) {
         el._secure = !!item.sec;
         if (el.tagName === 'INPUT') {
@@ -5340,10 +5432,10 @@ function syncA11yPatch(h, patch) {
                 pendingReplace.set(path, el);
             } else if (suppressBlur && (el === activeEl || el.contains?.(activeEl))) {
                 h.syncing = true;
-                try { el.remove(); }
+                try { removeA11yNode(el); }
                 finally { h.syncing = prevSync; }
             } else {
-                el.remove();
+                removeA11yNode(el);
             }
         }
     }
@@ -5358,7 +5450,7 @@ function syncA11yPatch(h, patch) {
         }
     }
     if (pendingReplace) {
-        for (const oldEl of pendingReplace.values()) oldEl.remove();
+        for (const oldEl of pendingReplace.values()) removeA11yNode(oldEl);
     }
     if (patch.o) {
         for (const [parentKey, childKeys] of Object.entries(patch.o)) {
@@ -5369,19 +5461,7 @@ function syncA11yPatch(h, patch) {
             for (const childKey of childKeys) {
                 const childEl = h.a11yNodes.get(childKey);
                 if (!childEl) continue;
-                if (cursor && (cursor.parentNode ?? cursor.parentElement ?? null) !== container) cursor = null;
-                if (cursor !== childEl) {
-                    if (activeElementIn(h) === childEl) {
-                        const prevSync = h.syncing;
-                        h.syncing = true;
-                        try { container.insertBefore(childEl, cursor); }
-                        finally { h.syncing = prevSync; }
-                    } else {
-                        container.insertBefore(childEl, cursor);
-                    }
-                } else {
-                    cursor = cursor.nextElementSibling;
-                }
+                cursor = placeA11yChild(h, container, childEl, cursor, null);
             }
         }
     }
@@ -5451,33 +5531,13 @@ export function syncA11y(h, json) {
             const target = contentParent(el);
             if (!cursors.has(target)) cursors.set(target, target.firstElementChild);
         }
-        let cursor = cursors.get(parentEl) ?? null;
-        if (cursor && (cursor.parentNode ?? cursor.parentElement ?? null) !== parentEl) {
-            cursor = null;
-            cursors.set(parentEl, null);
-        }
-        if (cursor !== el) {
-            const oldParent = el.parentNode ?? el.parentElement ?? null;
-            if (oldParent && oldParent !== parentEl && cursors.get(oldParent) === el) {
-                cursors.set(oldParent, el.nextElementSibling);
-            }
-            if (activeElementIn(h) === el) {
-                const prevSync = h.syncing;
-                h.syncing = true;
-                try { parentEl.insertBefore(el, cursor); }
-                finally { h.syncing = prevSync; }
-            } else {
-                parentEl.insertBefore(el, cursor);
-            }
-        } else {
-            cursors.set(parentEl, cursor.nextElementSibling);
-        }
+        placeA11yChild(h, parentEl, el, cursors.get(parentEl) ?? null, cursors);
     }
     for (const [key, el] of h.a11yNodes) {
         if (!seen.has(key)) {
             if (el._path && h.scrollEls.get(el._path) === el) h.scrollEls.delete(el._path);
             if (el._a11yPath && h.a11yByPath.get(el._a11yPath) === el) h.a11yByPath.delete(el._a11yPath);
-            el.remove();
+            removeA11yNode(el);
             h.a11yNodes.delete(key);
             h.a11yMasked.delete(key);
         }

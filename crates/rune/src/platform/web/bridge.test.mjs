@@ -15803,3 +15803,223 @@ test('applyA11yItem mirrors and clears aria-selected, aria-checked, and aria-pre
         bridge.destroy(h);
     }
 });
+test('syncA11y renders semantic container roles with expected tags, roles, and non-void nesting', () => {
+    const { h } = setup();
+    try {
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'group', p: '#0/doc', r: [0, 0, 320, 400], g: 'div', o: 'document' },
+            { k: 'group', p: '#0/code', a: 0, r: [0, 0, 300, 40], g: 'div', o: 'code' },
+            { k: 'text', p: '#0/code-line', a: 1, r: [0, 0, 300, 20], t: 'let x = 1;' },
+            { k: 'text', p: '#0/code-leaf', a: 0, r: [0, 44, 120, 20], o: 'code', t: 'fn()' },
+            { k: 'group', p: '#0/quote', a: 0, r: [0, 70, 300, 30], g: 'blockquote' },
+            { k: 'text', p: '#0/quote-line', a: 4, r: [0, 70, 300, 20], t: 'Quoted' },
+            { k: 'group', p: '#0/sep', a: 0, r: [0, 108, 300, 1], g: 'div', o: 'separator', t: 'Break', or: 'horizontal' },
+            { k: 'text', p: '#0/sep-child', a: 6, r: [0, 108, 40, 1], t: '' },
+            { k: 'group', p: '#0/note', a: 0, r: [0, 120, 300, 24], g: 'div', o: 'note', t: 'Heads up' },
+            { k: 'group', p: '#0/list', a: 0, r: [0, 150, 200, 40], g: 'ul', t: 'Sections' },
+            { k: 'group', p: '#0/item', a: 9, r: [0, 150, 200, 20], g: 'li' },
+        ]));
+
+        const docEl = h.a11yNodes.get('div:#0/doc');
+        const codeEl = h.a11yNodes.get('div:#0/code');
+        const codeLine = h.a11yNodes.get('p:#0/code-line');
+        const codeLeaf = h.a11yNodes.get('p:#0/code-leaf');
+        const quoteEl = h.a11yNodes.get('blockquote:#0/quote');
+        const quoteLine = h.a11yNodes.get('p:#0/quote-line');
+        const sepEl = h.a11yNodes.get('div:#0/sep');
+        const sepChild = h.a11yNodes.get('p:#0/sep-child');
+        const noteEl = h.a11yNodes.get('div:#0/note');
+        const listEl = h.a11yNodes.get('ul:#0/list');
+        const itemEl = h.a11yNodes.get('li:#0/item');
+
+        assert.equal(docEl.tagName, 'DIV');
+        assert.equal(docEl.getAttribute('role'), 'document');
+        assert.equal(codeEl.tagName, 'DIV');
+        assert.equal(codeEl.getAttribute('role'), 'code');
+        assert.equal(codeLine.parentElement, codeEl);
+        assert.equal(codeLeaf.tagName, 'P');
+        assert.equal(codeLeaf.getAttribute('role'), 'code');
+        assert.equal(quoteEl.tagName, 'BLOCKQUOTE');
+        assert.equal(quoteEl.getAttribute('role'), null);
+        assert.equal(quoteLine.parentElement, quoteEl);
+        assert.equal(sepEl.tagName, 'DIV');
+        assert.equal(sepEl.getAttribute('role'), 'separator');
+        assert.equal(sepEl.getAttribute('aria-label'), 'Break');
+        assert.equal(sepEl.getAttribute('aria-orientation'), 'horizontal');
+        assert.equal(sepChild.parentElement, sepEl);
+        assert.equal(noteEl.tagName, 'DIV');
+        assert.equal(noteEl.getAttribute('role'), 'note');
+        assert.equal(noteEl.getAttribute('aria-label'), 'Heads up');
+        assert.equal(listEl.tagName, 'UL');
+        assert.equal(listEl.getAttribute('role'), null);
+        assert.equal(listEl.getAttribute('aria-label'), 'Sections');
+        assert.equal(itemEl.parentElement, listEl);
+
+        // Incremental patch clears orientation on separator and updates quote child text cleanly.
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [
+                { k: 'group', p: '#0/sep', r: [0, 108, 300, 1], g: 'div', o: 'separator' },
+                { k: 'text', p: '#0/quote-line', r: [0, 70, 300, 20], t: 'Updated' },
+            ],
+        }));
+        assert.equal(sepEl.getAttribute('role'), 'separator');
+        assert.equal(sepEl.getAttribute('aria-orientation'), null);
+        assert.equal(sepEl.getAttribute('aria-label'), null);
+        assert.equal(quoteLine.textContent, 'Updated');
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('syncA11y puts ul/ol on _scrollContent inside a role=none viewport for scrollable lists and toggles cleanly', () => {
+    const { h } = setup();
+    try {
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'group', g: 'ul', p: '#0/list', r: [0, 0, 220, 120], sc: [0, 24], t: 'Sections', i: 'nav-list', ti: 'sidebar' },
+            { k: 'group', g: 'li', p: '#0/list/i0', a: 0, r: [0, 0, 220, 24] },
+            { k: 'text', p: '#0/list/i0/t', a: 1, r: [0, 0, 220, 24], t: 'First' },
+            { k: 'group', g: 'ol', p: '#0/ord', r: [0, 140, 220, 80], sc: [0, 10], st: 3, t: 'Steps' },
+            { k: 'group', g: 'li', p: '#0/ord/i0', a: 3, r: [0, 140, 220, 24] },
+            { k: 'text', p: '#0/qleaf', r: [0, 240, 120, 20], o: 'blockquote', t: 'Quoted' },
+        ]));
+
+        const outer = h.a11yNodes.get('ul:#0/list');
+        assert.equal(outer.tagName, 'DIV');
+        assert.equal(outer.getAttribute('role'), 'none');
+        assert.equal(outer.getAttribute('aria-label'), null);
+        assert.equal(outer.getAttribute('id'), null);
+        assert.equal(outer.getAttribute('data-testid'), 'sidebar');
+
+        const inner = outer._scrollContent;
+        assert.ok(inner);
+        assert.equal(inner.tagName, 'UL');
+        assert.equal(inner.getAttribute('role'), null);
+        assert.equal(inner.getAttribute('aria-label'), 'Sections');
+        assert.equal(inner.id, 'nav-list');
+        assert.equal(inner.getAttribute('data-rune-scroll-content'), '');
+        assert.equal(inner.style.transform, 'translate3d(0px,-24px,0)');
+        assert.ok(inner.style.cssText.includes('list-style:none'));
+        const li0 = h.a11yNodes.get('li:#0/list/i0');
+        assert.equal(li0.parentElement, inner);
+        assert.ok(inner.children.every(c => c.tagName === 'LI'));
+
+        const ordOuter = h.a11yNodes.get('ol:#0/ord');
+        assert.equal(ordOuter.tagName, 'DIV');
+        assert.equal(ordOuter.getAttribute('role'), 'none');
+        assert.equal(ordOuter._scrollContent.tagName, 'OL');
+        assert.equal(ordOuter._scrollContent.getAttribute('start'), '3');
+        assert.equal(ordOuter._scrollContent.getAttribute('aria-label'), 'Steps');
+        assert.ok(!ordOuter._scrollContent.style.cssText.includes('list-style:none'));
+
+        const qleaf = h.a11yNodes.get('p:#0/qleaf');
+        assert.equal(qleaf.tagName, 'P');
+        assert.equal(qleaf.getAttribute('role'), 'blockquote');
+        assert.equal(qleaf.textContent, 'Quoted');
+
+        // Incremental scroll + label update keeps outer/inner nodes and updates transform/label only.
+        let liCssWrites = 0;
+        let liCss = li0.style.cssText;
+        Object.defineProperty(li0.style, 'cssText', { get() { return liCss; }, set(v) { liCssWrites++; liCss = v; }, configurable: true });
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [{ k: 'group', g: 'ul', p: '#0/list', r: [0, 0, 220, 120], sc: [0, 60], t: 'Topics', i: 'nav-list' }],
+        }));
+        assert.equal(h.a11yNodes.get('ul:#0/list'), outer);
+        assert.equal(outer._scrollContent, inner);
+        assert.equal(inner.style.transform, 'translate3d(0px,-60px,0)');
+        assert.equal(inner.getAttribute('aria-label'), 'Topics');
+        assert.equal(liCssWrites, 0);
+
+        // Toggling scroll off via patch (without patch.o) replaces div->ul and preserves li children.
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [{ k: 'group', g: 'ul', p: '#0/list', r: [0, 0, 220, 120], t: 'Topics', i: 'nav-list' }],
+        }));
+        const plainUl = h.a11yNodes.get('ul:#0/list');
+        assert.equal(plainUl.tagName, 'UL');
+        assert.equal(plainUl.getAttribute('role'), null);
+        assert.equal(plainUl.getAttribute('aria-label'), 'Topics');
+        assert.equal(plainUl.id, 'nav-list');
+        assert.equal(li0.parentElement, plainUl);
+
+        // Toggling scroll back on via patch (without patch.o) restores div[role=none]>ul and keeps li children.
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [{ k: 'group', g: 'ul', p: '#0/list', r: [0, 0, 220, 120], sc: [0, 12], t: 'Topics' }],
+        }));
+        const backOuter = h.a11yNodes.get('ul:#0/list');
+        assert.equal(backOuter.tagName, 'DIV');
+        assert.equal(backOuter.getAttribute('role'), 'none');
+        assert.equal(backOuter._scrollContent.tagName, 'UL');
+        assert.equal(li0.parentElement, backOuter._scrollContent);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('syncA11y wraps role=separator inside ul/ol in presentational li, unwraps on reparent, and removes cleanly', () => {
+    const { h } = setup();
+    try {
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'group', g: 'ul', p: '#0/list', r: [0, 0, 240, 100], sc: [0, 0], t: 'Messages' },
+            { k: 'group', g: 'li', p: '#0/list/m1', a: 0, r: [0, 0, 240, 24] },
+            { k: 'group', g: 'div', p: '#0/list/sep', a: 0, r: [0, 28, 240, 1], o: 'separator', t: 'Today', or: 'horizontal' },
+            { k: 'group', g: 'li', p: '#0/list/m2', a: 0, r: [0, 34, 240, 24] },
+            { k: 'group', g: 'ol', p: '#0/ord', r: [0, 110, 240, 60] },
+            { k: 'group', g: 'div', p: '#0/ord/sep', a: 4, r: [0, 130, 240, 1], o: 'separator' },
+            { k: 'group', g: 'div', p: '#0/box', r: [0, 180, 240, 40], o: 'document' },
+        ]));
+
+        const ul = h.a11yNodes.get('ul:#0/list')._scrollContent;
+        const m1 = h.a11yNodes.get('li:#0/list/m1');
+        const sep = h.a11yNodes.get('div:#0/list/sep');
+        const m2 = h.a11yNodes.get('li:#0/list/m2');
+        const ol = h.a11yNodes.get('ol:#0/ord');
+        const ordSep = h.a11yNodes.get('div:#0/ord/sep');
+        const box = h.a11yNodes.get('div:#0/box');
+
+        assert.ok(ul.children.every(c => c.tagName === 'LI'), 'ul must only contain direct li children');
+        const wrap = ul.children[1];
+        assert.equal(wrap.tagName, 'LI');
+        assert.equal(wrap.getAttribute('role'), 'none');
+        assert.ok(wrap.style.cssText.includes('counter-increment:none'));
+        assert.deepEqual(wrap.children, [sep]);
+        assert.equal(sep.tagName, 'DIV');
+        assert.equal(sep.getAttribute('role'), 'separator');
+        assert.equal(sep.getAttribute('aria-label'), 'Today');
+        assert.equal(sep.getAttribute('aria-orientation'), 'horizontal');
+        assert.deepEqual(ul.children, [m1, wrap, m2]);
+
+        assert.ok(ol.children.every(c => c.tagName === 'LI'), 'ol must only contain direct li children');
+        assert.equal(ol.children[0].getAttribute('role'), 'none');
+        assert.deepEqual(ol.children[0].children, [ordSep]);
+
+        // Reordering via patch keeps the same wrapper in the new slot.
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            o: { 'ul:#0/list': ['li:#0/list/m2', 'div:#0/list/sep', 'li:#0/list/m1'] },
+        }));
+        assert.deepEqual(ul.children, [m2, wrap, m1]);
+
+        // Reparenting separator out of ul into a div removes the wrapper li.
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            o: {
+                'ul:#0/list': ['li:#0/list/m2', 'li:#0/list/m1'],
+                'div:#0/box': ['div:#0/list/sep'],
+            },
+        }));
+        assert.deepEqual(ul.children, [m2, m1]);
+        assert.deepEqual(box.children, [sep]);
+        assert.equal(sep._listWrap, null);
+        assert.equal(wrap.parentElement, null);
+
+        // Deleting separator inside ol via patch removes its wrapper li too.
+        bridge.syncA11y(h, JSON.stringify({ p: 1, d: ['div:#0/ord/sep'] }));
+        assert.deepEqual(ol.children, []);
+        assert.equal(h.a11yNodes.get('div:#0/ord/sep'), undefined);
+    } finally {
+        bridge.destroy(h);
+    }
+});

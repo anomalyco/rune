@@ -4,6 +4,8 @@ use super::*;
 use super::super::test_fixtures::{inline_bad, inline_good, link_rows};
 use rune_json::json;
 
+#[path = "a11y/containers_tests.rs"]
+mod containers;
 #[path = "a11y_roles_tests.rs"]
 mod roles;
 

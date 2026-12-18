@@ -351,7 +351,12 @@ impl WebA11yTreeHelpers for RuntimeCore {
         let presentational = matches!(n.role(), "none" | "presentation");
         let live = effective_live(n);
         let live_role = roles::default_live(n.role()).and_then(|_| roles::container_aria(n.role()));
-        let text_aria = (n.text().is_some() && end == i + 1).then(|| roles::container_aria(n.role())).flatten();
+        let text_aria = (n.text().is_some() && end == i + 1)
+            .then(|| {
+                roles::container_aria(n.role())
+                    .or_else(|| (n.role() == "blockquote").then_some("blockquote"))
+            })
+            .flatten();
         let raw_href = n.a11y.more.as_ref().and_then(|m| m.href.as_deref());
         // A labelled `group` (a game's surface naming its keys, a set of controls), an
         // explicit `role("group")` with a role description, or a group carrying custom actions
