@@ -434,3 +434,19 @@ fn simulated_swapchain_ring_matches_kept_framebuffer_pixel_for_pixel() {
         );
     }
 }
+
+#[test]
+fn kept_draw_escalates_preserving_whole_copy_only() {
+    use super::super::KeptDraw;
+    let pres = preserving(1, 3);
+    let mut list = RectList::new();
+    assert!(list.try_push([0, 0, 8, 8]));
+    let sub = CopyPlan::SubRects(list);
+
+    assert_eq!(kept_draw_for(true, true, pres, &CopyPlan::Whole), KeptDraw::Whole);
+    assert_eq!(kept_draw_for(true, true, pres, &sub), KeptDraw::Partial);
+    assert_eq!(kept_draw_for(true, true, CopyRingTarget::NonPreserving, &CopyPlan::Whole), KeptDraw::Partial);
+    assert_eq!(kept_draw_for(true, false, pres, &CopyPlan::Whole), KeptDraw::Partial);
+    assert_eq!(kept_draw_for(false, true, pres, &CopyPlan::Whole), KeptDraw::Whole);
+    assert_eq!(kept_draw_for(false, true, CopyRingTarget::NonPreserving, &CopyPlan::Whole), KeptDraw::Whole);
+}

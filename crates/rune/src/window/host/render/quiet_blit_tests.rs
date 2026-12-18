@@ -606,3 +606,21 @@ fn unchanged_present_blit_matches_retained_pixels_and_fails_closed_when_armed_or
         ));
     }
 }
+
+#[test]
+fn unchanged_present_blit_fallback_clears_synthetic_part_and_presents_whole() {
+    let mut part = Some(super::damage::RectList::single([0, 0, 1, 1]));
+    let mut synthetic_present = true;
+    super::quiet_blit::reset_unchanged_blit_fallback_present(&mut part, &mut synthetic_present);
+    assert!(part.is_none());
+    assert!(!synthetic_present);
+    let mut present_rect = None;
+    for drawn in [Ok(KeptDraw::Partial), Ok(KeptDraw::Whole), Err("effect")] {
+        match (drawn, part.take()) {
+            (Ok(KeptDraw::Partial), p) => present_rect = p,
+            (Err(_), Some(p)) => present_rect = Some(p),
+            (Ok(KeptDraw::Whole) | Err(_), _) => {}
+        }
+        assert!(present_rect.is_none(), "stale {drawn:?} must not populate present_rect after fallback");
+    }
+}

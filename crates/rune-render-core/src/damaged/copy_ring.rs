@@ -63,6 +63,29 @@ pub enum CopyPlan {
     SubRects(RectList<[u32; 4]>),
 }
 
+/// Classifies `d.drawn` after an armed draw completes. On [`CopyRingTarget::Preserving`] targets
+/// (such as DX12 `FLIP_SEQUENTIAL`), a [`CopyPlan::Whole`] copy during initial ring seeding,
+/// after resize/reset, or when merged history reaches the area threshold copies the entire kept
+/// texture into a potentially uninitialized back buffer, so reporting [`super::KeptDraw::Whole`]
+/// ensures `Present1` presents the full frame instead of only the local dirty rect. `NonPreserving`
+/// and non-copy blit paths keep [`super::KeptDraw::Partial`] whenever `partial` is true.
+#[inline]
+pub(super) const fn kept_draw_for(
+    partial: bool,
+    can_copy: bool,
+    copy_target: CopyRingTarget,
+    copy_plan: &CopyPlan,
+) -> super::KeptDraw {
+    let whole_present_needed = can_copy
+        && matches!(copy_target, CopyRingTarget::Preserving { .. })
+        && matches!(copy_plan, CopyPlan::Whole);
+    if partial && !whole_present_needed {
+        super::KeptDraw::Partial
+    } else {
+        super::KeptDraw::Whole
+    }
+}
+
 /// Zero-sized in non-test builds; records the last [`CopyPlan`] executed by `draw_armed_with`.
 #[derive(Default)]
 pub struct CopyPlanRecord(#[cfg(any(test, feature = "test-hooks"))] Option<CopyPlan>);
