@@ -310,8 +310,10 @@ impl TextEdit {
     /// bytes of text.
     ///
     /// Below `64 KiB`, returns exact-fit `len`. At or above `64 KiB`, adds `max(len / 8, 16 KiB)`
-    /// and rounds up to a `4 KiB` page boundary using checked arithmetic (saturating at
-    /// `usize::MAX` without wrapping or panicking).
+    /// and rounds up to a `4 KiB` page boundary using checked arithmetic. Whenever `len` fits in
+    /// `isize::MAX` (`String::with_capacity`'s allocation ceiling), the result is clamped to
+    /// `isize::MAX as usize` so spare headroom never recommends an unallocatable capacity; inputs
+    /// above `isize::MAX as usize` saturate at `usize::MAX` without wrapping or panicking.
     ///
     /// Callers loading a large document of known length can pre-size their `String` **before**
     /// reading and pass it to [`TextEdit::new`] or [`TextEdit::replace_text`] with zero-copy
@@ -341,22 +343,22 @@ impl TextEdit {
             LARGE_SNAPSHOT_SLACK_MIN_BYTES
         };
         let target = len.saturating_add(slack);
-        match target.checked_next_multiple_of(LARGE_SNAPSHOT_CAP_ALIGN) {
+        let cap = match target.checked_next_multiple_of(LARGE_SNAPSHOT_CAP_ALIGN) {
             Some(aligned) => aligned,
             None => target,
-        }
-    }
-
-    /// Returns [`Self::editing_capacity`] clamped to `isize::MAX` whenever `len` itself fits so
-    /// spare headroom never triggers a spurious `String` capacity overflow.
-    #[inline]
-    pub(crate) const fn bounded_editing_capacity(len: usize) -> usize {
-        let cap = Self::editing_capacity(len);
+        };
         if len <= isize::MAX as usize && cap > isize::MAX as usize {
             isize::MAX as usize
         } else {
             cap
         }
+    }
+
+    /// Internal alias for [`Self::editing_capacity`], which already clamps headroom to
+    /// `isize::MAX as usize` whenever `len` fits.
+    #[inline]
+    pub(crate) const fn bounded_editing_capacity(len: usize) -> usize {
+        Self::editing_capacity(len)
     }
 
     /// Target allocation capacity for a freshly allocated `self.text` buffer of `len` bytes:

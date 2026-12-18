@@ -88,6 +88,9 @@ impl TextEdit {
 
     /// Recommended `String` capacity (in bytes) for a non-secure `TextEdit` holding `len` UTF-8
     /// bytes, mirroring `rune_edit::TextEdit::editing_capacity` when `text-edit` is disabled.
+    ///
+    /// Clamps headroom to `isize::MAX as usize` whenever `len <= isize::MAX as usize` (matching
+    /// `String::with_capacity`'s ceiling) and saturates at `usize::MAX` otherwise.
     #[inline]
     pub const fn editing_capacity(len: usize) -> usize {
         const MIN_LEN: usize = 64 * 1024;
@@ -103,9 +106,14 @@ impl TextEdit {
             MIN_SLACK
         };
         let target = len.saturating_add(slack);
-        match target.checked_next_multiple_of(ALIGN) {
+        let cap = match target.checked_next_multiple_of(ALIGN) {
             Some(aligned) => aligned,
             None => target,
+        };
+        if len <= isize::MAX as usize && cap > isize::MAX as usize {
+            isize::MAX as usize
+        } else {
+            cap
         }
     }
 

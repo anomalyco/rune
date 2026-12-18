@@ -471,25 +471,37 @@ fn editing_capacity_formula_boundaries_and_overflow() {
         10 * 1024 * 1024 + 1284 * 1024,
     );
 
-    // Checked arithmetic near usize::MAX never wraps or panics and stays >= len.
+    // Headroom clamps to isize::MAX whenever len fits; inputs past isize::MAX saturate safely.
+    let imax = isize::MAX as usize;
+    let near_imax = (imax / 9) * 8;
+    let mut prev_cap = 0usize;
     for len in [
-        isize::MAX as usize,
+        near_imax - 4096,
+        near_imax,
+        imax - 4096,
+        imax - 1,
+        imax,
+        imax + 1,
         (usize::MAX / 9) * 8,
         usize::MAX - 4096,
         usize::MAX - 4095,
         usize::MAX - 1,
         usize::MAX,
     ] {
-        assert!(
-            TextEdit::editing_capacity(len) >= len,
-            "len={len} must not wrap"
-        );
+        let cap = TextEdit::editing_capacity(len);
+        assert!(cap >= len, "len={len} must not wrap");
+        assert!(cap >= prev_cap, "len={len} must stay monotonic");
+        if len <= imax {
+            assert!(cap <= imax, "len={len} must stay <= isize::MAX, got {cap}");
+        }
+        prev_cap = cap;
     }
+    assert_eq!(TextEdit::editing_capacity(near_imax), imax);
+    assert_eq!(TextEdit::editing_capacity(imax - 1), imax);
+    assert_eq!(TextEdit::editing_capacity(imax), imax);
+    assert!(TextEdit::editing_capacity(imax + 1) >= imax + 1);
     assert_eq!(TextEdit::editing_capacity(usize::MAX), usize::MAX);
-    assert_eq!(
-        TextEdit::bounded_editing_capacity(isize::MAX as usize),
-        isize::MAX as usize
-    );
+    assert_eq!(TextEdit::bounded_editing_capacity(imax), imax);
     assert_eq!(TextEdit::bounded_editing_capacity(usize::MAX), usize::MAX);
 }
 
@@ -574,19 +586,51 @@ fn editing_capacity_preserves_ownership_and_bounds_large_non_secure_growth() {
     hist.undo();
     assert_eq!((hist.text.as_ptr(), hist.text.capacity()), (h_ptr, h_cap));
 
-    // Multi-caret insert and multi-hunk undo/redo rebuilds share `editing_capacity`.
+    // Multi-caret insert rebuilds via `apply_multi_replace_batch` using `editing_capacity`;
+    // history records it as a single hunk (`history.rs:317`), so undo/redo reuse the allocation.
     let mut multi = TextEdit::new("m".repeat(len));
     multi.set_caret(0);
     assert!(multi.add_caret(len / 2));
     multi.insert("Z");
-    assert_eq!(multi.text.len(), len + 2);
-    assert_eq!(multi.text.capacity(), TextEdit::editing_capacity(len + 2));
+    let multi_cap = TextEdit::editing_capacity(len + 2);
+    assert_eq!(
+        (multi.text.len(), multi.text.capacity()),
+        (len + 2, multi_cap)
+    );
+    let multi_ptr = multi.text.as_ptr();
     multi.undo();
     assert_eq!(multi.text.len(), len);
-    assert_eq!(multi.text.capacity(), TextEdit::editing_capacity(len));
+    assert_eq!(
+        (multi.text.as_ptr(), multi.text.capacity()),
+        (multi_ptr, multi_cap)
+    );
     multi.redo();
     assert_eq!(multi.text.len(), len + 2);
-    assert_eq!(multi.text.capacity(), TextEdit::editing_capacity(len + 2));
+    assert_eq!(
+        (multi.text.as_ptr(), multi.text.capacity()),
+        (multi_ptr, multi_cap)
+    );
+
+    // Genuine multi-hunk undo/redo (disjoint `amend_text` edits) rebuilds with `editing_capacity`.
+    let mut bytes = vec![b'a'; len];
+    bytes[16] = b'b';
+    let orig = String::from_utf8(bytes).expect("ascii");
+    let mut mh = TextEdit::new(orig.clone());
+    mh.set_selection(0, 1);
+    mh.insert("");
+    let mut amended = mh.text.clone();
+    amended.push_str("XYZ");
+    mh.amend_text(amended);
+    let edited = mh.text.clone();
+    assert_eq!(edited.len(), len + 2);
+    assert_eq!(mh.history_len(), (1, 0));
+    assert_eq!(mh.history.undo.back().expect("step").extra.len(), 1);
+    mh.undo();
+    assert_eq!(mh.text, orig);
+    assert_eq!(mh.text.capacity(), TextEdit::editing_capacity(len));
+    mh.redo();
+    assert_eq!(mh.text, edited);
+    assert_eq!(mh.text.capacity(), TextEdit::editing_capacity(len + 2));
 
     // Secure models remain exact-fit on edit.
     let mut sec = TextEdit::new("s".repeat(len)).secure();
