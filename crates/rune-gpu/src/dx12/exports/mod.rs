@@ -358,7 +358,7 @@ impl Device {
         plane_slice: u32,
     ) -> Texture {
         let raw = self.0.texture_from_raw_plane(resource, desc, initial_state, plane_slice);
-        Texture::valid(raw, Arc::clone(&self.0.error_hub), Arc::clone(&self.0.counters), true)
+        Texture::valid(raw, &self.0.heaps, &self.0.error_hub, &self.0.counters, true)
     }
 
     pub fn poll(&self, poll_type: PollType) -> Result<PollStatus, PollError> {
@@ -367,25 +367,22 @@ impl Device {
 
     #[must_use]
     pub fn create_buffer(&self, desc: &BufferDescriptor<Label<'_>>) -> Buffer {
-        let hub = Arc::clone(&self.0.error_hub);
         match self.0.create_buffer(desc) {
-            Ok(b) => Buffer::valid(b, hub, &self.0.counters),
+            Ok(b) => Buffer::valid(b, &self.0.error_hub, &self.0.counters),
             Err(err) => {
-                resources::report_dx12_error(&hub, &err);
-                Buffer::invalid(hub, desc.size, desc.usage)
+                resources::report_dx12_error(&self.0.error_hub, &err);
+                Buffer::invalid(Arc::clone(&self.0.error_hub), desc.size, desc.usage)
             }
         }
     }
 
     #[must_use]
     pub fn create_texture(&self, desc: &TextureDescriptor<'_>) -> Texture {
-        let hub = Arc::clone(&self.0.error_hub);
-        let counters = Arc::clone(&self.0.counters);
         match self.0.create_texture(desc) {
-            Ok(t) => Texture::valid(t, hub, counters, true),
+            Ok(t) => Texture::valid(t, &self.0.heaps, &self.0.error_hub, &self.0.counters, true),
             Err(err) => {
-                resources::report_dx12_error(&hub, &err);
-                Texture::invalid(hub, counters, desc)
+                resources::report_dx12_error(&self.0.error_hub, &err);
+                Texture::invalid(Arc::clone(&self.0.error_hub), desc)
             }
         }
     }
@@ -419,7 +416,7 @@ impl Device {
                 BindingResource::BufferArray(arr) => {
                     let mut v = Vec::with_capacity(arr.len());
                     for b in arr {
-                        let Some(rb) = &b.buffer.raw else { return BindGroup { raw: None, _live: None }; };
+                        let Some(rb) = b.buffer.raw_dx12() else { return BindGroup { raw: None, _live: None }; };
                         v.push(Dx12BufferBinding { buffer: rb, offset: b.offset, size: b.size.map(BufferSize::get) });
                     }
                     buf_arrays.push(v);
@@ -448,7 +445,7 @@ impl Device {
             SmallBuf::with_capacity(desc.entries.len());
         for entry in desc.entries {
             let resource = match &entry.resource {
-                BindingResource::Buffer(b) => match &b.buffer.raw {
+                BindingResource::Buffer(b) => match b.buffer.raw_dx12() {
                     Some(rb) => Dx12BindingResource::Buffer(Dx12BufferBinding {
                         buffer: rb,
                         offset: b.offset,
@@ -518,7 +515,7 @@ impl Device {
             bind_group_layouts: &layouts,
             immediate_size: desc.immediate_size,
         };
-        let saved_layouts: Vec<Option<BindGroupLayout>> = desc
+        let saved_layouts: Arc<[Option<BindGroupLayout>]> = desc
             .bind_group_layouts
             .iter()
             .map(|slot| slot.cloned())
@@ -560,7 +557,7 @@ impl Device {
 
     #[must_use]
     pub fn create_render_pipeline(&self, desc: &RenderPipelineDescriptor<'_>) -> RenderPipeline {
-        let saved_layouts = desc.layout.map(|l| l.layouts.clone()).unwrap_or_default();
+        let saved_layouts = desc.layout.map(|l| Arc::clone(&l.layouts)).unwrap_or_default();
         let (Some(layout), Some(vs)) = (
             desc.layout.and_then(|l| l.raw.as_ref()),
             desc.vertex.module.raw.as_deref(),
@@ -608,7 +605,7 @@ impl Device {
 
     #[must_use]
     pub fn create_compute_pipeline(&self, desc: &ComputePipelineDescriptor<'_>) -> ComputePipeline {
-        let saved_layouts = desc.layout.map(|l| l.layouts.clone()).unwrap_or_default();
+        let saved_layouts = desc.layout.map(|l| Arc::clone(&l.layouts)).unwrap_or_default();
         let (Some(layout), Some(module)) = (
             desc.layout.and_then(|l| l.raw.as_ref()),
             desc.module.raw.as_deref(),
@@ -616,7 +613,7 @@ impl Device {
             self.0
                 .error_hub
                 .report_validation("ComputePipeline requires explicit layout and valid compute module");
-            return ComputePipeline { raw: None, layouts: saved_layouts };
+            return ComputePipeline::new(None, saved_layouts);
         };
         let raw_desc = Dx12ComputePipelineDescriptor {
             label: desc.label,
@@ -626,10 +623,10 @@ impl Device {
             constants: desc.compilation_options.constants,
         };
         match self.0.create_compute_pipeline(&raw_desc) {
-            Ok(p) => ComputePipeline { raw: Some(p), layouts: saved_layouts },
+            Ok(p) => ComputePipeline::new(Some(p), saved_layouts),
             Err(err) => {
                 resources::report_dx12_error(&self.0.error_hub, &err);
-                ComputePipeline { raw: None, layouts: saved_layouts }
+                ComputePipeline::new(None, saved_layouts)
             }
         }
     }
@@ -720,5 +717,7 @@ impl Device {
 }
 
 
+#[cfg(test)]
+mod resources_tests;
 #[cfg(test)]
 mod tests;

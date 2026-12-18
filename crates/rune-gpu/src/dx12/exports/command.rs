@@ -125,7 +125,7 @@ impl CommandEncoder {
         destination_offset: BufferAddress,
         copy_size: impl Into<Option<BufferAddress>>,
     ) {
-        let (Some(src), Some(dst)) = (&source.raw, &destination.raw) else { return };
+        let (Some(src), Some(dst)) = (source.raw_dx12(), destination.raw_dx12()) else { return };
         let size = copy_size
             .into()
             .unwrap_or_else(|| src.size().saturating_sub(source_offset));
@@ -143,7 +143,7 @@ impl CommandEncoder {
         destination: TexelCopyTextureInfo<&Texture>,
         copy_size: Extent3d,
     ) {
-        let (Some(src), Some(dst)) = (&source.buffer.raw, &destination.texture.raw) else { return };
+        let (Some(src), Some(dst)) = (source.buffer.raw_dx12(), destination.texture.raw_dx12()) else { return };
         let hub = &self.hub;
         self.with_enc(|enc| {
             if let Err(err) = enc.copy_buffer_to_texture_aspect(
@@ -160,7 +160,7 @@ impl CommandEncoder {
         destination: TexelCopyBufferInfo<&Buffer>,
         copy_size: Extent3d,
     ) {
-        let (Some(src), Some(dst)) = (&source.texture.raw, &destination.buffer.raw) else { return };
+        let (Some(src), Some(dst)) = (source.texture.raw_dx12(), destination.buffer.raw_dx12()) else { return };
         let hub = &self.hub;
         self.with_enc(|enc| {
             if let Err(err) = enc.copy_texture_to_buffer_aspect(
@@ -177,7 +177,7 @@ impl CommandEncoder {
         destination: TexelCopyTextureInfo<&Texture>,
         copy_size: Extent3d,
     ) {
-        let (Some(src), Some(dst)) = (&source.texture.raw, &destination.texture.raw) else { return };
+        let (Some(src), Some(dst)) = (source.texture.raw_dx12(), destination.texture.raw_dx12()) else { return };
         let hub = &self.hub;
         self.with_enc(|enc| {
             if let Err(err) = enc.copy_texture_to_texture_aspect(
@@ -190,7 +190,7 @@ impl CommandEncoder {
     }
 
     pub fn clear_buffer(&mut self, buffer: &Buffer, offset: BufferAddress, size: Option<BufferAddress>) {
-        let Some(buf) = &buffer.raw else { return };
+        let Some(buf) = buffer.raw_dx12() else { return };
         let hub = &self.hub;
         self.with_enc(|enc| {
             if let Err(err) = enc.clear_buffer(buf, offset, size) {
@@ -200,7 +200,7 @@ impl CommandEncoder {
     }
 
     pub fn clear_texture(&mut self, texture: &Texture, range: &ImageSubresourceRange) {
-        let Some(tex) = &texture.raw else { return };
+        let Some(tex) = texture.raw_dx12() else { return };
         let hub = &self.hub;
         self.with_enc(|enc| {
             if let Err(err) = enc.clear_texture(tex, range) {
@@ -226,7 +226,7 @@ impl CommandEncoder {
         destination: &Buffer,
         destination_offset: BufferAddress,
     ) {
-        let (Some(qs), Some(dst)) = (&query_set.raw, &destination.raw) else { return };
+        let (Some(qs), Some(dst)) = (&query_set.raw, destination.raw_dx12()) else { return };
         let hub = &self.hub;
         self.with_enc(|enc| {
             if let Err(err) = enc.resolve_query_set(qs, query_range, dst, destination_offset) {
@@ -280,7 +280,7 @@ impl CommandEncoder {
         bounds: S,
         callback: impl FnOnce(Result<(), BufferAsyncError>) + Send + 'static,
     ) {
-        let Some(buf) = &buffer.raw else {
+        let Some(buf) = buffer.raw_dx12() else {
             callback(Err(BufferAsyncError));
             return;
         };
@@ -306,12 +306,12 @@ impl CommandEncoder {
         let hub = &self.hub;
         self.with_enc(|enc| {
             let Ok(buf_targets) = bufs.iter()
-                .filter_map(|bt| bt.buffer.raw.as_ref().map(|r| map_buffer_uses(bt.state).map(|s| (r, s))))
+                .filter_map(|bt| bt.buffer.raw_dx12().map(|r| map_buffer_uses(bt.state).map(|s| (r, s))))
                 .collect::<Result<Vec<_>, _>>()
                 .inspect_err(|err| report_dx12_error(hub, err))
             else { return };
             let Ok(tex_targets) = texs.iter()
-                .filter_map(|tt| tt.texture.raw.as_ref().map(|r| map_texture_uses(tt.state).map(|s| (r, &tt.selector, s))))
+                .filter_map(|tt| tt.texture.raw_dx12().map(|r| map_texture_uses(tt.state).map(|s| (r, &tt.selector, s))))
                 .collect::<Result<Vec<_>, _>>()
                 .inspect_err(|err| report_dx12_error(hub, err))
             else { return };
@@ -599,13 +599,13 @@ impl RenderPass<'_> {
     }
 
     pub fn set_vertex_buffer(&mut self, slot: u32, buffer_slice: BufferSlice<'_>) {
-        let Some(buf) = &buffer_slice.buffer.raw else { return };
+        let Some(buf) = buffer_slice.buffer.raw_dx12() else { return };
         let (offset, size) = (buffer_slice.offset, buffer_slice.size);
         self.with_raw_pass(|p| p.set_vertex_buffer(slot, buf, offset, size));
     }
 
     pub fn set_index_buffer(&mut self, buffer_slice: BufferSlice<'_>, index_format: IndexFormat) {
-        let Some(buf) = &buffer_slice.buffer.raw else { return };
+        let Some(buf) = buffer_slice.buffer.raw_dx12() else { return };
         let (offset, size) = (buffer_slice.offset, buffer_slice.size);
         self.with_raw_pass(|p| p.set_index_buffer(buf, index_format, offset, size));
     }
@@ -632,7 +632,7 @@ impl RenderPass<'_> {
         self.with_raw_pass(|p| p.draw_indexed(indices, base_vertex, instances));
     }
     pub fn draw_indirect(&mut self, indirect_buffer: &Buffer, indirect_offset: BufferAddress) {
-        let Some(buf) = &indirect_buffer.raw else { return };
+        let Some(buf) = indirect_buffer.raw_dx12() else { return };
         let hub = Arc::clone(&self.hub);
         self.with_raw_pass(|p| {
             if let Err(err) = p.draw_indirect(buf, indirect_offset) {
@@ -641,7 +641,7 @@ impl RenderPass<'_> {
         });
     }
     pub fn draw_indexed_indirect(&mut self, indirect_buffer: &Buffer, indirect_offset: BufferAddress) {
-        let Some(buf) = &indirect_buffer.raw else { return };
+        let Some(buf) = indirect_buffer.raw_dx12() else { return };
         let hub = Arc::clone(&self.hub);
         self.with_raw_pass(|p| {
             if let Err(err) = p.draw_indexed_indirect(buf, indirect_offset) {
@@ -733,7 +733,7 @@ impl ComputePass<'_> {
     }
 
     pub fn set_pipeline(&mut self, pipeline: &ComputePipeline) {
-        match &pipeline.raw {
+        match pipeline.raw() {
             Some(pl) => self.with_raw_pass(|p| p.set_pipeline(pl)),
             None => self.with_raw_pass(|p| p.clear_pipeline()),
         }
@@ -768,7 +768,7 @@ impl ComputePass<'_> {
         self.with_raw_pass(|p| p.dispatch_workgroups(x, y, z));
     }
     pub fn dispatch_workgroups_indirect(&mut self, indirect_buffer: &Buffer, indirect_offset: BufferAddress) {
-        let Some(buf) = &indirect_buffer.raw else { return };
+        let Some(buf) = indirect_buffer.raw_dx12() else { return };
         let hub = Arc::clone(&self.hub);
         self.with_raw_pass(|p| {
             if let Err(err) = p.dispatch_workgroups_indirect(buf, indirect_offset) {

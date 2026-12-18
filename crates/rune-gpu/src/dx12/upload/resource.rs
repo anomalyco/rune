@@ -12,9 +12,11 @@ use crate::win_com::d3d12::*;
 use crate::win_com::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 
 use super::{Dx12MemoryAllocator, HeapClass, PlacedAllocation};
+use crate::dx12::device::Dx12Live;
 use crate::dx12::readback::{ActiveMapLeases, BufferMapSlot, BufferMapState};
 use crate::dx12::sync::Dx12SyncState;
 use crate::dx12::{Dx12Error, borrow_interface_temporarily, set_debug_name};
+use crate::error_hub::ErrorHub;
 use crate::types;
 
 #[doc(hidden)]
@@ -34,7 +36,10 @@ pub struct Dx12BufferInner {
     pub(crate) map_gen: AtomicU64,
     pub(crate) host_write_lock: Mutex<()>,
     pub(crate) sync: Weak<Dx12SyncState>,
+    /// Weak so `ErrorHub` callbacks capturing buffers or bind groups cannot form a cycle.
+    pub(crate) hub: Weak<ErrorHub>,
     _placed: Option<PlacedAllocation>,
+    _live: Option<Dx12Live>,
 }
 
 // SAFETY: `mapped_ptr` points into `resource`'s persistently mapped host memory (unmapped in
@@ -176,7 +181,9 @@ impl Dx12Buffer {
             map_gen: AtomicU64::new(0),
             host_write_lock: Mutex::new(()),
             sync: Arc::downgrade(sync),
+            hub: Weak::new(),
             _placed: placed,
+            _live: None,
         });
         Ok(Self { aligned_size, inner })
     }
@@ -205,6 +212,13 @@ impl Dx12Buffer {
         self.sync
             .upgrade()
             .ok_or_else(|| Dx12Error::DeviceLost("DX12 device already dropped".into()))
+    }
+
+    pub(crate) fn attach_export(&mut self, hub: &Arc<ErrorHub>, live: Dx12Live) {
+        let inner =
+            Arc::get_mut(&mut self.inner).expect("newly created Dx12Buffer is uniquely owned");
+        inner.hub = Arc::downgrade(hub);
+        inner._live = Some(live);
     }
 
     #[inline]
