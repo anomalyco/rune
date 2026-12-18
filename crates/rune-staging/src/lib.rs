@@ -22,6 +22,8 @@ pub mod health {
 }
 mod oversized;
 mod owned;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod reentrancy_tests;
 mod ring;
 #[cfg(test)]
 mod tests;
@@ -341,7 +343,7 @@ impl Staging {
         if cfg!(target_arch = "wasm32") {
             return self.write_buffer_wasm(buffer, offset, data);
         }
-        self.with_locked(|s, atomics, returned, retired| {
+        self.with_stage_lock(data.len() as u64, |s, atomics, returned, retired| {
             s.stage_buffer_write(buffer, offset, data, atomics, returned, retired);
         });
     }
@@ -387,7 +389,14 @@ impl Staging {
 
     /// Submits the pending writes now, ahead of anything submitted later.
     pub fn submit(&self) {
-        if self.busy() { self.with_locked(|s, atomics, returned, retired| s.submit(atomics, returned, retired)); }
+        if self.busy() {
+            let prepared = self.with_locked(|s, atomics, returned, retired| {
+                s.prepare_submit(atomics, returned, retired)
+            });
+            if let Some((queue, cmd)) = prepared {
+                queue.submit([cmd]);
+            }
+        }
     }
 
     /// Whether writes are pending or chunks still mapped since the last `flush` or `submit`.
@@ -512,9 +521,7 @@ impl Inner {
         fill: impl FnOnce(&mut rune_gpu::WriteOnly<'_, [u8]>),
     ) -> (rune_gpu::Buffer, u64) {
         let size = size.next_multiple_of(rune_gpu::COPY_BUFFER_ALIGNMENT);
-        if !self.recorded_active && self.pending_bytes.saturating_add(size) > MAX_PENDING {
-            self.submit(atomics, returned, retired);
-        }
+        debug_assert!(self.pending.is_empty() || !self.needs_auto_submit(size));
         let is_oversized = size > KEEP_CHUNK_MAX;
         if size > ring::ACTIVE_SMALL_FLUSH_BYTES {
             ring::step(&mut self.normal, ring::Event::LargeWrite);
@@ -746,11 +753,28 @@ impl Inner {
         self.pending_bytes = 0;
     }
 
-    fn submit(&mut self, atomics: &Arc<StagingAtomics>, returned: &Arc<ReturnedQueue>, retired: &mut Vec<Chunk>) {
-        if self.pending.is_empty() { return; }
-        let mut encoder = self.device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor { label: Some("rune uploads") });
+    #[inline]
+    pub(crate) fn needs_auto_submit(&self, size: u64) -> bool {
+        let aligned = size.next_multiple_of(rune_gpu::COPY_BUFFER_ALIGNMENT);
+        !self.recorded_active && self.pending_bytes.saturating_add(aligned) > MAX_PENDING
+    }
+
+    /// Encodes all pending writes into a finished command buffer and increments `stats.submits`.
+    /// Callers must drop `StagingShared::inner` and `retired` before calling `queue.submit([cmd])`.
+    pub(crate) fn prepare_submit(
+        &mut self,
+        atomics: &Arc<StagingAtomics>,
+        returned: &Arc<ReturnedQueue>,
+        retired: &mut Vec<Chunk>,
+    ) -> Option<(rune_gpu::Queue, rune_gpu::CommandBuffer)> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let mut encoder = self.device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor {
+            label: Some("rune uploads"),
+        });
         self.encode(&mut encoder, atomics, returned, retired);
-        self.queue.submit([encoder.finish()]);
         self.stats.submits += 1;
+        Some((self.queue.clone(), encoder.finish()))
     }
 }

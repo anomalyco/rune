@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use crate::dx12::{BufferMapState, Dx12Device, Dx12Instance, Dx12Queue};
 use crate::types::{
     BufferDescriptor, BufferUsages, CommandEncoderDescriptor, DeviceDescriptor, InstanceFlags,
-    MapMode, RequestAdapterOptions,
+    MapMode, PollType, RequestAdapterOptions,
 };
 
 use super::{PendingMapCallback, PendingWorkCallback};
@@ -199,4 +199,118 @@ fn submit_completes_deferred_map_and_drains_before_validation_error() {
     assert!(err_drained.load(Ordering::Acquire));
 
     buf.unmap().expect("unmap remapped buffer");
+}
+
+#[test]
+fn published_serial_gates_concurrent_callback_dispatch() {
+    let (_instance, device, queue) = open_warp_device();
+    let sync = &queue.sync;
+
+    let enc1 = device
+        .create_command_encoder(&CommandEncoderDescriptor::default())
+        .expect("create encoder 1");
+    let s1 = queue
+        .submit([enc1.finish().expect("finish encoder 1")])
+        .expect("submit 1")
+        .index;
+    let enc2 = device
+        .create_command_encoder(&CommandEncoderDescriptor::default())
+        .expect("create encoder 2");
+    let s2 = queue
+        .submit([enc2.finish().expect("finish encoder 2")])
+        .expect("submit 2")
+        .index;
+    assert!(sync.fence.wait(&sync.device, s2, None).expect("wait fence"));
+
+    // Simulate a concurrent submit whose fence reached `s2` before `s2` published its callbacks.
+    sync.published_serial.store(s1, Ordering::Release);
+    let log = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let log_w1 = Arc::clone(&log);
+    sync.push_work_callback(PendingWorkCallback {
+        submission: s1,
+        callback: Box::new(move || log_w1.lock().unwrap().push("w1")),
+    });
+    let log_w2 = Arc::clone(&log);
+    sync.push_work_callback(PendingWorkCallback {
+        submission: s2,
+        callback: Box::new(move || log_w2.lock().unwrap().push("w2")),
+    });
+    let log_m2 = Arc::clone(&log);
+    sync.push_map_callback(PendingMapCallback {
+        submission: s2,
+        callback: Box::new(move |res| {
+            assert!(res.is_ok());
+            log_m2.lock().unwrap().push("m2");
+        }),
+    });
+
+    assert!(sync.try_drain_completed_callbacks());
+    assert_eq!(*log.lock().unwrap(), vec!["w1"]);
+    device.poll(PollType::Poll).expect("poll while unpublished");
+    assert_eq!(*log.lock().unwrap(), vec!["w1"]);
+
+    // Once `s2` is published, draining runs `m2` before `w2` even though `w2` was pushed first.
+    sync.published_serial.fetch_max(s2, Ordering::AcqRel);
+    queue
+        .submit(std::iter::empty())
+        .expect("submit after publish");
+    assert_eq!(*log.lock().unwrap(), vec!["w1", "m2", "w2"]);
+    assert!(!sync.has_pending_callbacks());
+}
+
+#[test]
+fn panic_in_callback_requeues_remaining_callbacks_without_stranding() {
+    let (_instance, device, queue) = open_warp_device();
+    let sync = &queue.sync;
+
+    let enc1 = device
+        .create_command_encoder(&CommandEncoderDescriptor::default())
+        .expect("create encoder 1");
+    let s1 = queue
+        .submit([enc1.finish().expect("finish encoder 1")])
+        .expect("submit 1")
+        .index;
+    let enc2 = device
+        .create_command_encoder(&CommandEncoderDescriptor::default())
+        .expect("create encoder 2");
+    let s2 = queue
+        .submit([enc2.finish().expect("finish encoder 2")])
+        .expect("submit 2")
+        .index;
+    assert!(sync.fence.wait(&sync.device, s2, None).expect("wait fence"));
+
+    sync.push_map_callback(PendingMapCallback {
+        submission: s1,
+        callback: Box::new(|_| panic!("boom in first map callback")),
+    });
+    let log = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let log_m2 = Arc::clone(&log);
+    sync.push_map_callback(PendingMapCallback {
+        submission: s2,
+        callback: Box::new(move |res| {
+            assert!(res.is_ok());
+            log_m2.lock().unwrap().push("m2");
+        }),
+    });
+    let log_w2 = Arc::clone(&log);
+    sync.push_work_callback(PendingWorkCallback {
+        submission: s2,
+        callback: Box::new(move || log_w2.lock().unwrap().push("w2")),
+    });
+
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        queue.submit(std::iter::empty()).expect("submit");
+    }));
+    assert!(caught.is_err());
+    assert!(sync.has_pending_callbacks());
+    assert!(log.lock().unwrap().is_empty());
+
+    // A subsequent drain completes the re-queued callbacks in order without stranding them.
+    queue
+        .submit(std::iter::empty())
+        .expect("recovery submit drains requeued callbacks");
+    assert_eq!(*log.lock().unwrap(), vec!["m2", "w2"]);
+    assert!(!sync.has_pending_callbacks());
+    assert!(sync.map_callbacks.lock().unwrap().is_empty());
+    assert!(sync.work_callbacks.lock().unwrap().is_empty());
 }

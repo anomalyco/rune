@@ -101,29 +101,38 @@ fn give_back_with_drop_trims_normal_staging_chunks_returned_by_rest_poll() {
     assert!(has_staging_in_flight_above_idle(&renderer));
 
     gpu.queue.submit(encoders);
-    std::thread::sleep(Duration::from_millis(10));
 
+    // Drive retirement solely through `give_back_with_drop(false)` so the chunks are returned by
+    // the visible rest poll itself, asserting the post-poll trim on every turn until drained.
     let mut retire = Retire::default();
-    retire.give_back_with_drop(
-        &gpu,
-        &mut renderer,
-        rt.core_mut(),
-        false,
-        crate::time::now(),
-        ResidencyDetail::Owners,
-        true,
-    );
-    let res = staging.residency();
-    if staging.in_flight_chunks() == 0 {
-        assert!(
-            res.allocations <= rune_staging::IDLE_KEEP_CHUNKS as u32,
-            "rest poll must trim returned <=128 KiB chunks to IDLE_KEEP_CHUNKS: {res:?}",
+    let wait_start = crate::time::now();
+    loop {
+        retire.give_back_with_drop(
+            &gpu,
+            &mut renderer,
+            rt.core_mut(),
+            false,
+            crate::time::now(),
+            ResidencyDetail::Owners,
+            true,
         );
-    } else {
+        let res = staging.residency();
         assert!(
             res.evictable_bytes <= (rune_staging::IDLE_KEEP_CHUNKS as u64) * 128 * 1024,
-            "retained evictable staging bytes exceeded idle floor: {res:?}",
+            "rest poll must trim returned <=128 KiB chunks immediately: {res:?}",
         );
+        if staging.in_flight_chunks() == 0 {
+            assert!(
+                res.allocations <= rune_staging::IDLE_KEEP_CHUNKS as u32,
+                "rest poll must trim all returned <=128 KiB chunks to IDLE_KEEP_CHUNKS: {res:?}",
+            );
+            break;
+        }
+        assert!(
+            wait_start.elapsed() < Duration::from_secs(5),
+            "in-flight staging chunks did not retire within 5s: {res:?}",
+        );
+        std::thread::sleep(Duration::from_millis(1));
     }
-    rune_gpu::health::poll(&gpu.device, PollType::wait_indefinitely()).ok();
+    assert!(!has_staging_in_flight_above_idle(&renderer));
 }

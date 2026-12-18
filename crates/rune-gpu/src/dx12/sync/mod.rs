@@ -15,7 +15,7 @@ use crate::retire::{CallbackRetireGuard, CallbackRetireTracker};
 
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::win_com::d3d12::*;
@@ -65,35 +65,84 @@ pub(crate) struct PendingMapCallback {
     pub callback: Box<dyn FnOnce(Result<(), types::BufferAsyncError>) + Send>,
 }
 
+/// Re-queues any un-invoked callbacks back into `sync` if a user callback unwinds mid-batch,
+/// preventing deferred map completions (and the staging buffers they own) from being stranded.
+/// On normal completion both queues are empty and `Drop` acquires zero callback mutexes.
+struct PendingDrainGuard<'a> {
+    sync: Option<&'a Dx12SyncState>,
+    maps: VecDeque<PendingMapCallback>,
+    work: VecDeque<PendingWorkCallback>,
+    guard: Option<CallbackRetireGuard<'a>>,
+}
+
+impl Drop for PendingDrainGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(sync) = self.sync {
+            if !self.maps.is_empty() {
+                let mut mq = sync.map_callbacks.lock().unwrap_or_else(|e| e.into_inner());
+                let count = self.maps.len();
+                mq.extend(self.maps.drain(..));
+                sync.pending_callbacks.fetch_add(count, Ordering::Release);
+            }
+            if !self.work.is_empty() {
+                let mut wq = sync.work_callbacks.lock().unwrap_or_else(|e| e.into_inner());
+                let count = self.work.len();
+                wq.extend(self.work.drain(..));
+                sync.pending_callbacks.fetch_add(count, Ordering::Release);
+            }
+        }
+        drop(self.guard.take());
+    }
+}
+
 pub(crate) struct ReapedCallbacks<'a> {
+    sync: Option<&'a Dx12SyncState>,
     work: Vec<PendingWorkCallback>,
     maps: Vec<PendingMapCallback>,
     guard: Option<CallbackRetireGuard<'a>>,
 }
 
 impl ReapedCallbacks<'_> {
-    /// Drops the retirement guard while preserving the sorted callbacks; only valid under
-    /// exclusive `&mut Dx12SyncState` ownership in `Drop`.
+    /// Drops the retirement guard and `sync` back-reference while preserving the sorted callbacks;
+    /// only valid under exclusive `&mut Dx12SyncState` ownership in `Drop`.
     fn into_untracked(self) -> ReapedCallbacks<'static> {
-        ReapedCallbacks { work: self.work, maps: self.maps, guard: None }
+        ReapedCallbacks { sync: None, work: self.work, maps: self.maps, guard: None }
     }
 
     /// Runs callbacks in ascending submission order (map callbacks before work-done callbacks per
-    /// submission), advancing the retirement tracker as each earlier submission drains.
+    /// submission), advancing the retirement tracker as each earlier submission drains. If a
+    /// callback unwinds while `sync` is live, remaining callbacks are re-queued on drop.
     pub(crate) fn run(self) {
-        let mut maps = self.maps.into_iter().peekable();
-        let mut work = self.work.into_iter().peekable();
+        let mut drain = PendingDrainGuard {
+            sync: self.sync,
+            maps: VecDeque::from(self.maps),
+            work: VecDeque::from(self.work),
+            guard: self.guard,
+        };
         loop {
-            let next = match (maps.peek().map(|c| c.submission), work.peek().map(|c| c.submission)) {
+            let next = match (
+                drain.maps.front().map(|c| c.submission),
+                drain.work.front().map(|c| c.submission),
+            ) {
                 (Some(a), Some(b)) => a.min(b),
                 (Some(a), None) | (None, Some(a)) => a,
                 (None, None) => break,
             };
-            if let Some(guard) = self.guard.as_ref() { guard.advance_min_serial(next); }
-            while let Some(cb) = maps.next_if(|c| c.submission == next) { (cb.callback)(Ok(())); }
-            while let Some(cb) = work.next_if(|c| c.submission == next) { (cb.callback)(); }
+            if let Some(guard) = drain.guard.as_ref() {
+                guard.advance_min_serial(next);
+            }
+            while drain.maps.front().is_some_and(|c| c.submission == next) {
+                if let Some(cb) = drain.maps.pop_front() {
+                    (cb.callback)(Ok(()));
+                }
+            }
+            while drain.work.front().is_some_and(|c| c.submission == next) {
+                if let Some(cb) = drain.work.pop_front() {
+                    (cb.callback)();
+                }
+            }
         }
-        drop(self.guard);
+        drop(drain);
     }
 }
 
@@ -123,6 +172,10 @@ pub struct Dx12SyncState {
     /// Exact count of queued entries across `work_callbacks` and `map_callbacks` so
     /// `try_drain_completed_callbacks` skips all mutexes when no callbacks are pending.
     pending_callbacks: AtomicUsize,
+    /// Highest fence serial whose staged map and work-done callbacks have both been registered
+    /// under `submit_lock`. Normal draining caps callback dispatch here so concurrent submits or
+    /// polls cannot fire a serial's work-done callback before its staged map callbacks exist.
+    published_serial: AtomicU64,
     callback_retires: CallbackRetireTracker,
 }
 
@@ -158,6 +211,7 @@ impl Dx12SyncState {
             work_callbacks: Mutex::new(Vec::new()),
             map_callbacks: Mutex::new(Vec::new()),
             pending_callbacks: AtomicUsize::new(0),
+            published_serial: AtomicU64::new(0),
             callback_retires: CallbackRetireTracker::default(),
         })
     }
@@ -229,6 +283,11 @@ impl Dx12SyncState {
         self.pending_callbacks.load(Ordering::Acquire) > 0
     }
 
+    #[inline]
+    pub(crate) fn published_serial(&self) -> u64 {
+        self.published_serial.load(Ordering::Acquire)
+    }
+
     pub(crate) fn push_work_callback(&self, cb: PendingWorkCallback) {
         let mut q = self.work_callbacks.lock().unwrap_or_else(|e| e.into_inner());
         q.push(cb);
@@ -252,7 +311,7 @@ impl Dx12SyncState {
         let Some(done) = self.fence.reached(&self.device) else {
             return false;
         };
-        self.reap_and_run_callbacks(done);
+        self.reap_and_run_published_callbacks(done);
         true
     }
 
@@ -312,19 +371,21 @@ impl Dx12SyncState {
         self.upload_ring.retire_up_to(completed);
     }
 
-    /// Reaps completed submissions, recycles lists and allocators via `CommandPool`, retires
-    /// upload slabs, and returns callbacks ready to run strictly OUTSIDE all internal locks.
-    pub(crate) fn reap_completed(&self, completed: u64) -> ReapedCallbacks<'_> {
+    fn reap_completed_inner(
+        &self,
+        buffer_completed: u64,
+        callback_completed: u64,
+    ) -> ReapedCallbacks<'_> {
         // Lock order: never acquire `submit_lock` or run user callbacks while holding `reap_lock`.
         let reap_guard = self.reap_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.reap_completed_buffers_locked(&reap_guard, completed);
+        self.reap_completed_buffers_locked(&reap_guard, buffer_completed);
 
         let mut work = Vec::new();
         {
             let mut cbs = self.work_callbacks.lock().unwrap_or_else(|e| e.into_inner());
             let mut i = 0;
             while i < cbs.len() {
-                if cbs[i].submission <= completed { work.push(cbs.swap_remove(i)); } else { i += 1; }
+                if cbs[i].submission <= callback_completed { work.push(cbs.swap_remove(i)); } else { i += 1; }
             }
             if !work.is_empty() {
                 self.pending_callbacks.fetch_sub(work.len(), Ordering::AcqRel);
@@ -335,7 +396,7 @@ impl Dx12SyncState {
             let mut cbs = self.map_callbacks.lock().unwrap_or_else(|e| e.into_inner());
             let mut i = 0;
             while i < cbs.len() {
-                if cbs[i].submission <= completed { maps.push(cbs.swap_remove(i)); } else { i += 1; }
+                if cbs[i].submission <= callback_completed { maps.push(cbs.swap_remove(i)); } else { i += 1; }
             }
             if !maps.is_empty() {
                 self.pending_callbacks.fetch_sub(maps.len(), Ordering::AcqRel);
@@ -345,7 +406,13 @@ impl Dx12SyncState {
         rune_core::sort::sort_by_u64_key_stable(&mut work, |c| c.submission);
         let min_serial = maps.first().map(|c| c.submission).into_iter().chain(work.first().map(|c| c.submission)).min();
         let guard = min_serial.map(|s| self.callback_retires.begin(s));
-        ReapedCallbacks { work, maps, guard }
+        ReapedCallbacks { sync: Some(self), work, maps, guard }
+    }
+
+    /// Reaps completed submissions, recycles lists and allocators via `CommandPool`, retires
+    /// upload slabs, and returns callbacks ready to run strictly OUTSIDE all internal locks.
+    pub(crate) fn reap_completed(&self, completed: u64) -> ReapedCallbacks<'_> {
+        self.reap_completed_inner(completed, completed)
     }
 
     pub(crate) fn fail_pending_maps_on_loss(
@@ -359,9 +426,18 @@ impl Dx12SyncState {
         cbs.drain(..).map(|p| p.callback).collect()
     }
 
-    /// Reaps completed submissions through `completed` and runs their callbacks outside `reap_lock`.
+    /// Reaps completed submissions through `completed` and runs their callbacks outside `reap_lock`
+    /// (unbounded by `published_serial`, for teardown, device-loss, and unproven-drain paths).
     pub(crate) fn reap_and_run_callbacks(&self, completed: u64) {
         self.reap_completed(completed).run();
+    }
+
+    /// Reaps completed buffers through `completed` and runs callbacks only through
+    /// `completed.min(published_serial)` outside `reap_lock`. Returns the observed `published_serial`.
+    pub(crate) fn reap_and_run_published_callbacks(&self, completed: u64) -> u64 {
+        let published = self.published_serial();
+        self.reap_completed_inner(completed, completed.min(published)).run();
+        published
     }
 
     pub(crate) fn wait_active_callbacks(
@@ -429,7 +505,7 @@ impl Dx12SyncState {
         match self.wait_for_queue_idle() {
             Ok(_) => match self.fence.reached(&self.device) {
                 Some(done) => {
-                    self.reap_and_run_callbacks(done);
+                    self.reap_and_run_published_callbacks(done);
                     Ok(())
                 }
                 None => {
@@ -707,11 +783,12 @@ impl Dx12Queue {
 
     pub fn on_submitted_work_done(&self, callback: impl FnOnce() + Send + 'static) {
         let target = self.sync.fence.last_submitted();
-        if let Some(done) = self.sync.fence.reached(&self.sync.device) {
-            if done >= target {
-                callback();
-                return;
-            }
+        if target <= self.sync.published_serial()
+            && let Some(done) = self.sync.fence.reached(&self.sync.device)
+            && done >= target
+        {
+            callback();
+            return;
         }
         self.sync.push_work_callback(PendingWorkCallback {
             submission: target,
@@ -731,9 +808,9 @@ impl Dx12Queue {
         let mut user_buffers: VecDeque<Dx12CommandBuffer> = command_buffers.into_iter().collect();
         let mut submitted_buffers = Vec::with_capacity(user_buffers.len() * 2 + 2);
         let mut dropped_list_refs: Vec<Option<SendCom<ID3D12CommandList>>> = Vec::new();
-        let mut immediate_callbacks: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
+        let mut had_immediate = false;
         // Drain completed callbacks before acquiring `submit_lock` (also covering 0-buffer and
-        // early-`Err` submits, and preserving submission order ahead of `immediate_callbacks`).
+        // early-`Err` submits, and preserving submission order ahead of this submission's callbacks).
         if !self.sync.try_drain_completed_callbacks() {
             self.sync.try_reap_idle_buffers();
         }
@@ -861,6 +938,18 @@ impl Dx12Queue {
                     staged_maps.append(&mut cb.pending_maps);
                     staged_work.append(&mut cb.pending_work_done);
                 }
+                for m in staged_maps {
+                    if let Some(cb) = m.buffer.schedule_map_deferred(m.mode, m.range, serial, m.callback) {
+                        // Queue even immediately-ready or early-error map callbacks in `map_callbacks`
+                        // so a concurrent drain cannot run `serial`'s work-done callbacks first.
+                        let cb_serial = if self.sync.fence.completed() >= serial { serial } else { 0 };
+                        self.sync.push_map_callback(PendingMapCallback {
+                            submission: cb_serial,
+                            callback: Box::new(move |_| cb()),
+                        });
+                        had_immediate = true;
+                    }
+                }
                 if !staged_work.is_empty() {
                     let mut wq = self.sync.work_callbacks.lock().unwrap_or_else(|e| e.into_inner());
                     let added = staged_work.len();
@@ -876,18 +965,18 @@ impl Dx12Queue {
                         .unwrap_or_else(|e| e.into_inner())
                         .push_back(InFlightSubmission { serial, buffers: std::mem::take(&mut submitted_buffers) });
                 }
-                for m in staged_maps {
-                    if let Some(cb) = m.buffer.schedule_map_deferred(m.mode, m.range, serial, m.callback) {
-                        immediate_callbacks.push(cb);
-                    }
-                }
+                self.sync.published_serial.fetch_max(serial, Ordering::AcqRel);
                 Ok(types::SubmissionIndex::new(serial))
             }
         };
         drop(dropped_list_refs);
-        // P1-3: invoke any immediately-ready map callbacks strictly OUTSIDE submit_lock!
-        for cb in immediate_callbacks {
-            cb();
+        // P1-3: drain immediately-ready map callbacks strictly OUTSIDE `submit_lock`, falling back
+        // to failing pending maps if the device was lost during `schedule_map_deferred`.
+        if had_immediate
+            && !self.sync.try_drain_completed_callbacks()
+            && self.sync.removed.load(Ordering::Acquire)
+        {
+            self.sync.fail_and_run_pending_maps_on_loss();
         }
         result
     }

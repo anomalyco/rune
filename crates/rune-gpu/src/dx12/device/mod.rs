@@ -692,6 +692,7 @@ impl Dx12Device {
     /// completed buffer-map and work-done callbacks strictly OUTSIDE all internal locks.
     pub fn poll(&self, poll_type: types::PollType) -> Result<types::PollStatus, types::PollError> {
         self.error_hub.fire_pending_destroy_on_poll();
+        let published_before = self.sync.published_serial();
         let last_submitted = self.sync.fence.last_submitted();
         let wait_target = match &poll_type {
             types::PollType::Poll => None,
@@ -701,7 +702,7 @@ impl Dx12Device {
             } => {
                 let target = submission_index
                     .as_ref()
-                    .map_or(last_submitted, |s| s.index);
+                    .map_or(published_before, |s| s.index);
                 if target > last_submitted {
                     return Err(types::PollError::WrongSubmissionIndex(target, last_submitted));
                 }
@@ -731,14 +732,14 @@ impl Dx12Device {
             return Ok(types::PollStatus::Poll);
         };
 
-        self.sync.reap_and_run_callbacks(completed);
+        let published = self.sync.reap_and_run_published_callbacks(completed);
         if let Some((target, _)) = wait_target
             && target > 0
             && !self.sync.wait_active_callbacks(target, deadline)
         {
             return Err(types::PollError::Timeout);
         }
-        if completed >= last_submitted {
+        if completed >= last_submitted && published >= last_submitted {
             Ok(types::PollStatus::QueueEmpty)
         } else if wait_target.is_some() {
             Ok(types::PollStatus::WaitSucceeded)
