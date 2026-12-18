@@ -13,6 +13,13 @@ use super::machine::{DateSegment, DateTimeSegment, TimeSegment};
 use super::picker::CalendarNavAction;
 use super::value::{DateValue, Weekday};
 
+mod range;
+pub use range::{
+    RangeAnchorAnnouncementFormatter, RangeCellDescriptionFormatter,
+    RangeCommitAnnouncementFormatter, RangeGridStatusFormatter,
+};
+pub(crate) use range::{DEFAULT_RANGE_CANCELLED, default_range_cell_description};
+
 /// Formatter producing a localized month-and-year heading (e.g. `"April 2026"` or `"2026年4月"`).
 pub type MonthTitleFormatter = Rc<dyn Fn(CalendarMonth, &DateLabels) -> String>;
 
@@ -70,6 +77,7 @@ pub struct DateLabels {
     format_month_title: Option<MonthTitleFormatter>,
     format_day_label: Option<DayLabelFormatter>,
     format_grid_label: Option<GridLabelFormatter>,
+    range: Option<Box<range::RangeLabels>>,
 }
 
 impl Default for DateLabels {
@@ -144,6 +152,7 @@ impl Default for DateLabels {
             format_month_title: None,
             format_day_label: None,
             format_grid_label: None,
+            range: None,
         }
     }
 }
@@ -178,6 +187,7 @@ impl fmt::Debug for DateLabels {
             .field("format_month_title", &self.format_month_title.as_ref().map(|_| ".."))
             .field("format_day_label", &self.format_day_label.as_ref().map(|_| ".."))
             .field("format_grid_label", &self.format_grid_label.as_ref().map(|_| ".."))
+            .field("range", &self.range)
             .finish()
     }
 }

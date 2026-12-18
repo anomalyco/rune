@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use super::labels::DateLabels;
 use super::picker_state::DatePickerEvent;
-use super::range::RangeRole;
+use super::range::{DateRange, RangeRole};
 use super::value::{DateValue, MAX_YEAR, MIN_YEAR, Weekday};
 
 /// Predicate for disabling individual dates (for example weekends or holidays).
@@ -203,6 +203,9 @@ pub(crate) struct DateConstraints {
     pub min: Option<DateValue>,
     pub max: Option<DateValue>,
     pub disabled: Option<DisabledDateFn>,
+    pub min_span: Option<u32>,
+    pub max_span: Option<u32>,
+    pub disallow_disabled_in_range: bool,
 }
 
 impl DateConstraints {
@@ -215,7 +218,54 @@ impl DateConstraints {
             (Some(lo), Some(hi)) if lo > hi => (Some(lo), Some(lo)),
             other => other,
         };
-        DateConstraints { min, max, disabled }
+        DateConstraints {
+            min,
+            max,
+            disabled,
+            min_span: None,
+            max_span: None,
+            disallow_disabled_in_range: false,
+        }
+    }
+
+    pub(crate) fn with_range_rules(
+        mut self,
+        min_span: Option<u32>,
+        max_span: Option<u32>,
+        allow_disabled_in_range: bool,
+    ) -> DateConstraints {
+        let (min_span, max_span) = match (min_span.map(|n| n.max(1)), max_span.map(|n| n.max(1))) {
+            (Some(lo), Some(hi)) if lo > hi => (Some(lo), Some(lo)),
+            other => other,
+        };
+        self.min_span = min_span;
+        self.max_span = max_span;
+        self.disallow_disabled_in_range = !allow_disabled_in_range;
+        self
+    }
+
+    pub(crate) fn is_valid_range_end(&self, anchor: DateValue, end: DateValue) -> bool {
+        if self.is_disabled(anchor) || self.is_disabled(end) {
+            return false;
+        }
+        let range = DateRange::new(anchor, end);
+        let span = range.len_days();
+        if self.min_span.is_some_and(|lo| span < lo) || self.max_span.is_some_and(|hi| span > hi) {
+            return false;
+        }
+        if self.disallow_disabled_in_range
+            && let Some(f) = &self.disabled
+        {
+            let mut cur = range.start;
+            while cur < range.end {
+                let Some(next) = cur.add_days(1) else { break };
+                cur = next;
+                if cur < range.end && f(cur) {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     pub(crate) fn is_bounded(&self) -> bool {
