@@ -214,7 +214,12 @@ pub(super) fn build_multi_trigger(
         t = t.read_only(true);
     }
     if !spec.disabled && !spec.selected.is_empty() {
-        t = bind.bind_trigger_chip_key(t, spec.key.to_owned(), selected_rc, trigger_value.clone(), read_only);
+        let copy_value = if spec.current_label.is_some() {
+            resolve_combobox_multi_trigger_value(spec.options, spec.selected, spec.selected_labels, None)
+        } else {
+            trigger_value.clone()
+        };
+        t = bind.bind_trigger_chip_key(t, spec.key.to_owned(), selected_rc, copy_value, read_only);
     }
     if let Some(val) = trigger_value {
         t = t.a11y_value(val);

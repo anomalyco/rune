@@ -133,6 +133,7 @@ struct KitChipApp {
     read_only: bool,
     plain: bool,
     chip_tab_stops: bool,
+    current_label: Option<&'static str>,
     invalid_text: bool,
     forced: Option<Color>,
     custom_field_metrics: bool,
@@ -163,6 +164,7 @@ impl Default for KitChipApp {
             read_only: false,
             plain: false,
             chip_tab_stops: false,
+            current_label: None,
             invalid_text: false,
             forced: None,
             custom_field_metrics: false,
@@ -205,6 +207,7 @@ fn kit_chip_view(s: &KitChipApp, cx: &mut Cx<KitChipApp>) -> El {
         .read_only(s.read_only)
         .plain(s.plain)
         .chip_tab_stops(s.chip_tab_stops)
+        .current_label(s.current_label)
         .selected(&s.selected)
         .labels(s.labels.clone())
         .backspace_focuses_chip(s.backspace_focuses_chip)
@@ -975,4 +978,18 @@ fn multi_combobox_plain_trigger_copy_and_chip_tab_stops() {
     assert_eq!(focused_key(&tab_rt).as_deref(), Some("before"));
     press(&mut tab_rt, Key::Tab, Mods::default());
     assert_eq!(focused_key(&tab_rt).as_deref(), Some("after"));
+}
+
+#[test]
+fn multi_combobox_trigger_copy_ignores_current_label() {
+    let app = KitChipApp { current_label: Some("3 selected"), ..KitChipApp::default() };
+    let mut rt = Runtime::new(app, kit_chip_view, (480.0, 360.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let tree = rt.accessibility_json();
+    let node = find_a11y(&tree, "tags-value-trigger").expect("trigger a11y");
+    assert_eq!(node.get("value").and_then(|v| v.as_str()), Some("3 selected"));
+    rt.update(|_, tx| { tx.focus("tags-value-trigger", true); tx.instant(); });
+    rt.frame(0.0);
+    press(&mut rt, Key::Command('c'), Mods::default());
+    assert_eq!(rt.take_copy_request().expect("trigger copy").content().text(), "Alpha, Beta, Gamma");
 }
