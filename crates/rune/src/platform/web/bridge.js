@@ -592,7 +592,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         a11y.style.cssText = 'position:fixed;inset:0;overflow:hidden;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;';
         document.body.append(a11y);
     }
-    const h = { instanceId, canvas, form, textarea, input, password, textInputLabel: DEFAULT_TEXT_INPUT_LABEL, passwordInputLabel: DEFAULT_PASSWORD_INPUT_LABEL, textareaUsesFallback: true, inputUsesFallback: true, passwordUsesFallback: true, a11y, focusContainer: null, focusRow: null, focusProxies: null, focusTurn: 0, focusActive: false, focusSemSig: '', focusOwner: null, canvasObserver: null, addedRole: false, addedAriaLabel: false, docLangSaved: false, docLangBefore: null, docLangFallback: null, pickStyle: null, automation: auto, testIdAttr: safeTestIdAttr(testIdAttr), a11yNodes: new Map(), a11yByPath: new Map(), a11yPointers: new Map(), forwardedClick: null, webImages: null, webImageNodes: new Map(), nativeViews: null, nativeViewStyle: null, nativeViewSlots: new Map(), nativeViewFocusedId: null, nvEntering: null, nvReclaiming: false, nvFocusGen: 0, nvListeners: [], pageHeight: 0, mirrorSel: false, field: textarea, key: '', base: 0, value: '', domValue: '', crlfs: null,
+    const h = { instanceId, canvas, form, textarea, input, password, textInputLabel: DEFAULT_TEXT_INPUT_LABEL, passwordInputLabel: DEFAULT_PASSWORD_INPUT_LABEL, textareaUsesFallback: true, inputUsesFallback: true, passwordUsesFallback: true, a11y, focusContainer: null, focusRow: null, focusProxies: null, focusTurn: 0, focusActive: false, focusSemSig: '', focusOwner: null, canvasObserver: null, addedRole: false, addedAriaLabel: false, docLangSaved: false, docLangBefore: null, docLangFallback: null, pickStyle: null, automation: auto, testIdAttr: safeTestIdAttr(testIdAttr), a11yNodes: new Map(), a11yMasked: new Set(), a11yByPath: new Map(), a11yPointers: new Map(), forwardedClick: null, webImages: null, webImageNodes: new Map(), nativeViews: null, nativeViewStyle: null, nativeViewSlots: new Map(), nativeViewFocusedId: null, nvEntering: null, nvReclaiming: false, nvFocusGen: 0, nvListeners: [], pageHeight: 0, mirrorSel: false, field: textarea, key: '', base: 0, value: '', domValue: '', crlfs: null,
         inputMode: 'text', enterKeyHint: '', autofill: '', autocapitalize: '', autocorrect: '', peerKey: '', peerSecure: false,
         appIme: false, appImeEnabled: false, appImePending: false, appImePreedit: null, appImeJustEnded: false,
         selection: null, copyText: '', composing: false, imeSoftReset: false, composition: '', compositionPending: false, compositionGen: 0, compositionJustEnded: false, shift: false, modBits: 0, listeners: [], syncing: false, syncGen: 0, disposed: false,
@@ -2689,7 +2689,7 @@ function reselect(h) {
 function activeAutoTextbox(h, key = h.key) {
     if (!h.automation || !key) return null;
     const el = h.a11yByPath.get(key);
-    return el && el._autoTextbox ? el : null;
+    return el && el._autoTextbox && !isA11yMasked(h, el) ? el : null;
 }
 
 function isFieldFocused(h) {
@@ -4256,7 +4256,7 @@ function forwardPointerToCanvas(h, type, src) {
 }
 
 function linkContains(h, a, x, y) {
-    if (!a || !h.a11y.contains(a)) return false;
+    if (!a || !h.a11y.contains(a) || isA11yMasked(h, a)) return false;
     let hit = false;
     for (const r of a.getClientRects()) {
         if (x >= r.left && x < r.right && y >= r.top && y < r.bottom) { hit = true; break; }
@@ -4343,7 +4343,7 @@ function syncHoverLink(h) {
     if (h.page || !h.hoverLink) return;
     if (Number.isFinite(h.hoverClientX) && Number.isFinite(h.hoverClientY)) {
         if (!linkContains(h, h.hoverLink, h.hoverClientX, h.hoverClientY)) disarmLink(h);
-    } else if (!h.a11y.contains(h.hoverLink)) {
+    } else if (!h.a11y.contains(h.hoverLink) || isA11yMasked(h, h.hoverLink)) {
         disarmLink(h);
     }
 }
@@ -4653,7 +4653,7 @@ function ensureA11yNode(h, item, tag, key) {
             el.tabIndex = (h.page && !item.ca) ? 0 : -1;
             el.addEventListener('click', ev => {
                 ev.preventDefault();
-                if (consumeForwardedClick(h, el)) return;
+                if (isA11yMasked(h, el) || consumeForwardedClick(h, el)) return;
                 if (el.getAttribute('aria-disabled') === 'true' && (!el._disabledPressable || el._a11yAction)) return;
                 if (el._a11yAction) h.send({ kind: 'a11y_custom', path: el._a11yPath, id: el._a11yAction });
                 else h.send({ kind: 'a11y_press', path: el._a11yPath });
@@ -4662,6 +4662,7 @@ function ensureA11yNode(h, item, tag, key) {
             el._blockLink = true;
             if (h.preserveHostFocus && !h.page) el.tabIndex = -1;
             el.addEventListener('click', ev => {
+                if (isA11yMasked(h, el)) { ev.preventDefault(); return; }
                 if (consumeSuppressedClick(h, ev)) return;
                 if (el.getAttribute('aria-disabled') === 'true') { ev.preventDefault(); return; }
                 if (ev.defaultPrevented || (ev.button ?? 0) !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
@@ -5031,6 +5032,53 @@ function applyFieldLabelDefaults(h, fl) {
     }
 }
 
+function isA11yMasked(h, el) {
+    for (let cur = el; cur && cur !== h.a11y; cur = cur.parentElement) {
+        if (cur._modalMasked) return true;
+    }
+    return false;
+}
+
+function setA11yNodeMasked(el, masked) {
+    if (!el) return;
+    if (masked) {
+        if (!el._modalMasked) {
+            el._modalPrevInert = !!el.inert;
+            el._modalPrevAriaHidden = el.getAttribute('aria-hidden');
+            el._modalMasked = true;
+        }
+        if (!el.inert) el.inert = true;
+        setAttrIfChanged(el, 'aria-hidden', 'true');
+    } else if (el._modalMasked) {
+        const prevInert = !!el._modalPrevInert;
+        const prevAriaHidden = el._modalPrevAriaHidden;
+        delete el._modalMasked;
+        delete el._modalPrevInert;
+        delete el._modalPrevAriaHidden;
+        if (el.inert !== prevInert) el.inert = prevInert;
+        if (prevAriaHidden === null || prevAriaHidden === undefined) removeAttrIfPresent(el, 'aria-hidden');
+        else setAttrIfChanged(el, 'aria-hidden', prevAriaHidden);
+    }
+}
+
+function syncA11yMasked(h, keys) {
+    const next = keys.length ? new Set(keys) : null;
+    for (const key of h.a11yMasked) {
+        if (!next || !next.has(key)) {
+            setA11yNodeMasked(h.a11yNodes.get(key), false);
+            h.a11yMasked.delete(key);
+        }
+    }
+    if (next) {
+        for (const key of next) {
+            const el = h.a11yNodes.get(key);
+            if (!el) continue;
+            setA11yNodeMasked(el, true);
+            h.a11yMasked.add(key);
+        }
+    }
+}
+
 function syncA11yPatch(h, patch) {
     if (Array.isArray(patch.fl)) applyFieldLabelDefaults(h, patch.fl);
     if (patch.dir !== undefined) {
@@ -5056,6 +5104,7 @@ function syncA11yPatch(h, patch) {
             if (el._a11yPath && h.a11yByPath.get(el._a11yPath) === el) h.a11yByPath.delete(el._a11yPath);
             el.remove();
             h.a11yNodes.delete(key);
+            h.a11yMasked.delete(key);
         }
     }
     if (patch.u) {
@@ -5079,6 +5128,14 @@ function syncA11yPatch(h, patch) {
                 if (cursor !== childEl) container.insertBefore(childEl, cursor);
                 else cursor = cursor.nextElementSibling;
             }
+        }
+    }
+    if (Array.isArray(patch.m)) {
+        syncA11yMasked(h, patch.m);
+    } else if (h.a11yMasked.size) {
+        for (const key of h.a11yMasked) {
+            const el = h.a11yNodes.get(key);
+            if (el && !el._modalMasked) setA11yNodeMasked(el, true);
         }
     }
     syncHoverLink(h);
@@ -5144,8 +5201,10 @@ export function syncA11y(h, json) {
             if (el._a11yPath && h.a11yByPath.get(el._a11yPath) === el) h.a11yByPath.delete(el._a11yPath);
             el.remove();
             h.a11yNodes.delete(key);
+            h.a11yMasked.delete(key);
         }
     }
+    if (h.a11yMasked.size) syncA11yMasked(h, []);
     syncHoverLink(h);
     syncAutoTextboxHandoff(h);
 }
@@ -7307,6 +7366,7 @@ export function destroy(h) {
     for (const remove of h.listeners) remove();
     h.password.value = ''; h.input.value = ''; h.textarea.value = ''; h.value = ''; h.domValue = ''; h.crlfs = null; h.copyText = ''; h.selection = null; h.enterKeyHint = ''; h.autocapitalize = ''; h.autocorrect = ''; h.compositionPending = false; h.compositionJustEnded = false; h.peerKey = ''; h.peerSecure = false;
     h.a11yNodes.clear();
+    h.a11yMasked.clear();
     h.a11yByPath.clear();
     h.mirrorSel = false;
     h.scrollEls.clear();

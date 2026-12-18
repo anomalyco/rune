@@ -3,7 +3,7 @@
 #[allow(unused_imports)]
 use crate::runtime::web_ext::*;
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rune_json::Value;
 
@@ -19,6 +19,7 @@ struct MirrorModel {
     nodes: BTreeMap<String, Value>,
     children: BTreeMap<String, Vec<String>>,
     dir: Option<String>,
+    masked: BTreeSet<String>,
 }
 
 impl MirrorModel {
@@ -43,6 +44,7 @@ impl MirrorModel {
                 let key = k.as_str().expect("removed key");
                 self.nodes.remove(key);
                 self.children.remove(key);
+                self.masked.remove(key);
                 for list in self.children.values_mut() {
                     list.retain(|c| c != key);
                 }
@@ -72,6 +74,34 @@ impl MirrorModel {
             }
         }
         self.children.retain(|_, list| !list.is_empty());
+        if let Some(masked) = patch.get("m").and_then(Value::as_array) {
+            self.masked = masked.iter().map(|v| v.as_str().expect("masked key").to_owned()).collect();
+        }
+    }
+
+    fn unmasked_view(&self) -> Self {
+        if self.masked.is_empty() {
+            return self.clone();
+        }
+        let mut hidden = BTreeSet::new();
+        let mut stack: Vec<&str> = self.masked.iter().map(String::as_str).collect();
+        while let Some(k) = stack.pop() {
+            if hidden.insert(k.to_owned()) && let Some(kids) = self.children.get(k) {
+                stack.extend(kids.iter().map(String::as_str));
+            }
+        }
+        let nodes = self.nodes.iter().filter(|(k, _)| !hidden.contains(k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
+        let mut children = BTreeMap::new();
+        for (pk, kids) in &self.children {
+            if !pk.is_empty() && hidden.contains(pk.as_str()) {
+                continue;
+            }
+            let kept: Vec<String> = kids.iter().filter(|k| !hidden.contains(k.as_str())).cloned().collect();
+            if !kept.is_empty() {
+                children.insert(pk.clone(), kept);
+            }
+        }
+        Self { nodes, children, dir: self.dir.clone(), masked: BTreeSet::new() }
     }
 
     fn assert_canonical_eq(&self, other: &Self, label: &str) {
@@ -156,7 +186,10 @@ fn sync_and_check<S: 'static>(
     }
     let full = rt.web_a11y_items();
     assert_eq!(materialized(mirror), full, "{label}: cached items diverge from full walk");
-    model.assert_canonical_eq(&MirrorModel::from_full(&full, rt.core().web_a11y_root_dir()), label);
+    model.unmasked_view().assert_canonical_eq(&MirrorModel::from_full(&full, rt.core().web_a11y_root_dir()), label);
+    if rt.core().a11y_modal_mask().is_none() {
+        assert!(model.masked.is_empty(), "{label}: masked set must clear when modal closes");
+    }
     patch
 }
 
@@ -857,4 +890,99 @@ fn duplicate_keys_bypass_tier1_and_use_full_fallback() {
     assert!(cache.cur.has_dup_keys);
     assert!(patch.diff_cached(&cache, "ltr", None, ("Text input", "Password input")).is_none());
     assert_eq!(patch.last_stats().tier, 0);
+}
+#[test]
+fn modal_open_and_close_masks_background_without_tearing_down_or_rebuilding() {
+    struct State {
+        modal: bool,
+        secret_hidden: bool,
+        dlg_label: &'static str,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let st = TextStyle::new(14.0, 400.0);
+        let mut list = col().key("list").w_full();
+        for i in 0..40 {
+            list = list.child(text(format!("Row {i}")).key(format!("r{i}")).font(st).h(20.0));
+        }
+        let mut secret = el()
+            .key("secret-btn")
+            .role("button")
+            .label("Secret")
+            .size(100.0, 24.0)
+            .on_press(|_: &mut State| {});
+        if s.secret_hidden {
+            secret = secret.a11y_hidden();
+        }
+        let mut root = col()
+            .key("root")
+            .size(400.0, 500.0)
+            .child(col().key("pane").w_full().h(200.0).scroll(ScrollSpec { stick_bottom: false }).child(list))
+            .child(el().key("bg-btn").role("button").label("Background").size(100.0, 24.0).on_press(|_: &mut State| {}))
+            .child(secret);
+        if s.modal {
+            root = root.child(
+                col()
+                    .key("dlg")
+                    .role("dialog")
+                    .label(s.dlg_label)
+                    .size(200.0, 120.0)
+                    .modal(true, |s: &mut State| s.modal = false)
+                    .child(text("Inside modal").key("dlg-t").font(st).h(20.0)),
+            );
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(
+        State { modal: false, secret_hidden: false, dlg_label: "Confirm" },
+        view,
+        (400.0, 500.0),
+        Env::default(),
+    );
+    rt.frame(0.0);
+    let mut mirror = A11yMirror::default();
+    let mut model = MirrorModel::default();
+    let _ = sync_and_check(&rt, &mut mirror, &mut model, "init");
+    assert!(model.masked.is_empty());
+
+    // Open modal and legitimately hide `secret-btn` on the same frame.
+    rt.update(|s, _| {
+        s.modal = true;
+        s.secret_hidden = true;
+    });
+    rt.frame(0.0);
+    let open = sync_and_check(&rt, &mut mirror, &mut model, "open").expect("open patch");
+    let open_d: Vec<&str> = open.get("d").and_then(Value::as_array).map_or_else(Vec::new, |a| {
+        a.iter().filter_map(Value::as_str).collect()
+    });
+    assert!(open_d.iter().any(|k| k.ends_with("/secret-btn")), "a11y_hidden node must be deleted: {open_d:?}");
+    assert!(!open_d.iter().any(|k| k.ends_with("/pane") || k.ends_with("/bg-btn") || k.contains("/list/r")), "background must stay alive: {open_d:?}");
+    let open_m: Vec<&str> = open["m"].as_array().expect("open masked roots").iter().filter_map(Value::as_str).collect();
+    assert!(open_m.iter().any(|k| k.ends_with("/pane")), "pane root masked: {open_m:?}");
+    assert!(open_m.iter().any(|k| k.ends_with("/bg-btn")), "bg-btn root masked: {open_m:?}");
+    assert!(!open_m.iter().any(|k| k.contains("/list/r")), "descendant rows must not be listed in m: {open_m:?}");
+    assert!(!open_m.iter().any(|k| k.ends_with("/secret-btn")), "deleted node must not be masked: {open_m:?}");
+    let open_u = open["u"].as_array().expect("open upserts");
+    assert!(open_u.iter().any(|it| it["p"].as_str().is_some_and(|p| p.ends_with("/dlg")) && it["mo"] == true), "aria-modal preserved: {open_u:?}");
+    assert!(!open_u.iter().any(|it| it["p"].as_str().is_some_and(|p| p.ends_with("/pane") || p.contains("/list/r"))), "background not upserted on open: {open_u:?}");
+    assert!(!open.get("o").and_then(Value::as_object).is_some_and(|o| o.iter().any(|(k, _)| k.ends_with("/pane"))), "masked pane order untouched on open: {open}");
+
+    // Updating only the modal while open omits `m` (unchanged masked set).
+    rt.update(|s, _| s.dlg_label = "Confirm action");
+    rt.frame(0.0);
+    let stay = sync_and_check(&rt, &mut mirror, &mut model, "stay-open").expect("stay-open patch");
+    assert!(stay.get("m").is_none(), "unchanged masked set must be omitted: {stay}");
+
+    // Closing the modal clears `m` without deleting/upserting background rows or reviving `secret-btn`.
+    rt.update(|s, _| s.modal = false);
+    rt.frame(0.0);
+    let close = sync_and_check(&rt, &mut mirror, &mut model, "close").expect("close patch");
+    let close_d: Vec<&str> = close["d"].as_array().expect("close deletes").iter().filter_map(Value::as_str).collect();
+    assert!(close_d.iter().any(|k| k.ends_with("/dlg")), "modal removed: {close_d:?}");
+    assert!(!close_d.iter().any(|k| k.ends_with("/pane") || k.ends_with("/bg-btn")), "background kept: {close_d:?}");
+    assert!(close.get("u").and_then(Value::as_array).is_none_or(|a| a.is_empty()), "no background upserts on close: {close}");
+    assert_eq!(close["m"], rune_json::json!([]), "close clears masked roots: {close}");
+    assert!(!close.get("o").and_then(Value::as_object).is_some_and(|o| o.iter().any(|(k, _)| k.ends_with("/pane"))), "pane order untouched on close: {close}");
+    assert!(model.masked.is_empty());
+    assert!(!model.nodes.keys().any(|k| k.ends_with("/secret-btn")), "a11y_hidden node stays absent after close");
 }
