@@ -118,24 +118,44 @@ fn current_mac_platform() -> TargetPlatform {
     }
 }
 
-/// Constructs the default macOS platform updater for `exe` and `config`.
-pub fn platform(exe: &Path, config: &UpdaterConfig) -> Option<Arc<dyn Platform>> {
-    let updates_dir = config
-        .updates_dir
-        .clone()
-        .unwrap_or_else(|| receipt::default_updates_dir(&config.bundle_id));
-    let store: Arc<dyn UpdateStore> =
-        Arc::new(FileUpdateStore::new(updates_dir.join("updater-store.json")));
-    let hooks: Arc<dyn UpdateHooks> = Arc::new(DefaultHooks);
-    MacPlatform::from_bundle(
-        exe,
-        config.clone(),
-        MacUpdateConfig::default(),
-        None,
-        store,
-        hooks,
-    )
-    .map(|p| Arc::new(p) as Arc<dyn Platform>)
+/// Constructs the default macOS [`Platform`] backend for [`crate::platform::make_platform`].
+///
+/// Requires a configured feed/transport via [`crate::platform::make_platform_with`],
+/// [`crate::platform::PlatformBuilder`], or [`MacPlatform::with_engine`]; returns `None` when
+/// called without a feed.
+pub fn platform(_exe: &Path, _config: &UpdaterConfig) -> Option<Arc<dyn Platform>> {
+    None
+}
+
+pub(crate) fn platform_with(
+    exe: &Path,
+    config: UpdaterConfig,
+    mac_config: Option<MacUpdateConfig>,
+    feed: Arc<dyn crate::feed::Feed>,
+    transport: Arc<dyn crate::transport::Transport>,
+    store: Option<Arc<dyn UpdateStore>>,
+    hooks: Option<Arc<dyn UpdateHooks>>,
+) -> Option<Arc<dyn Platform>> {
+    let mac_config = mac_config.unwrap_or_default();
+    let store: Arc<dyn UpdateStore> = match store {
+        Some(store) => store,
+        None => {
+            let updates_dir = match config.updates_dir.clone() {
+                Some(dir) => dir,
+                None => {
+                    let exe_canon = exe.canonicalize().ok()?;
+                    let app = bundle_root_from_exe(&exe_canon)?;
+                    let bundle = bundle_info_with_key(&app, &mac_config.version_key).ok()?;
+                    receipt::default_updates_dir(&bundle.id)
+                }
+            };
+            Arc::new(FileUpdateStore::new(updates_dir.join("updater-store.json")))
+        }
+    };
+    let hooks: Arc<dyn UpdateHooks> = hooks.unwrap_or_else(|| Arc::new(DefaultHooks));
+    let engine = Arc::new(UpdateEngine::new(config.clone(), feed, transport, store));
+    MacPlatform::with_engine(exe, config, mac_config, engine, hooks)
+        .map(|p| Arc::new(p) as Arc<dyn Platform>)
 }
 
 /// macOS `.app` self-updater implementing [`Platform`].

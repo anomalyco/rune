@@ -277,12 +277,14 @@ fn linux_overlapped_mgr_unpacked_swap_zero_leaks() {
         receipt::read_installed_receipt(&r.updates).unwrap().version,
         "2.0.0"
     );
-    // Blocker 2: default platform() never silently lies UpToDate when no feed is configured.
+    // Default `platform()` / `make_platform()` without a feed returns `None` consistently across
+    // OSes instead of returning a half-wired backend that errors or silently lies UpToDate.
     let pcfg = test_cfg("rune-app", "2.0.0")
         .updater
         .with_updates_dir(&r.updates);
-    let plat = rune_update::linux::platform(&r.dest.join("bin/rune-app"), &pcfg).unwrap();
-    assert!(plat.check().is_err());
+    let installed_exe = r.dest.join("bin/rune-app");
+    assert!(rune_update::linux::platform(&installed_exe, &pcfg).is_none());
+    assert!(rune_update::platform::make_platform(&installed_exe, &pcfg).is_none());
     fs::remove_dir_all(&sb).ok();
 }
 

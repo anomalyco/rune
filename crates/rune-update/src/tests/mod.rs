@@ -10,6 +10,8 @@ mod machine_torture;
 #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
 mod plist_version_key_tests;
 #[cfg(feature = "in-app")]
+mod platform_builder_tests;
+#[cfg(feature = "in-app")]
 mod schedule_torture;
 
 #[cfg(all(

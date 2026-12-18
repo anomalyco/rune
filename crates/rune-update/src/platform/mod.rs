@@ -3,11 +3,16 @@
 
 #![forbid(unsafe_code)]
 
-use std::path::Path;
+use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::config::UpdaterConfig;
+use crate::feed::Feed;
+use crate::hooks::UpdateHooks;
 use crate::machine::Target;
+use crate::store::UpdateStore;
+use crate::transport::Transport;
 
 /// Coarse staging step reported from [`Platform::stage`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,8 +215,226 @@ pub fn open_external_with_hooks(
     }
 }
 
-/// Constructs the active OS platform updater backend, or `None` on non-desktop targets or when
-/// the running build is not self-updatable.
+/// Cross-platform builder for constructing the running OS's [`Platform`] updater backend with
+/// each OS's default [`crate::store::FileUpdateStore`], [`crate::hooks::DefaultHooks`],
+/// per-OS constructor checks, and optional OS-specific overrides.
+///
+/// Per-OS checks applied during [`Self::build`]:
+/// - **Linux:** rejects `BuildChannel::Local` (unless `LinuxUpdateConfig::allow_local_channel` is
+///   set) and delegates install detection to [`crate::linux::detect_install`] (rejecting Snap,
+///   Flatpak, Nix store, and unmanaged binaries), using `<updates_dir>/store.json` by default.
+/// - **macOS:** verifies `.app` bundle identity (`bundle_id` / `allowed_bundle_ids` /
+///   `allow_any_bundle_id`) and `updates_disabled_by_policy`, using
+///   `<updates_dir>/updater-store.json` by default.
+/// - **Windows:** runs [`crate::windows::WindowsPlatform::build`] checks (`UpdaterConfig::validate`,
+///   `WindowsOptions::policy_key` `DisableUpdates`, publisher policy / Authenticode + `Local` gate
+///   when a non-disabled publisher policy is active, and redirecting any `updates_dir` inside the
+///   install root outside it), using `<updates_dir>/updater-store.json` by default.
+///
+/// [`Self::build`] always returns `None` when no [`Feed`] is configured, when no [`Transport`] is
+/// available (neither explicitly supplied nor provided by the `net` feature on desktop), on
+/// non-desktop targets, or when the active OS backend declines construction.
+pub struct PlatformBuilder {
+    exe: PathBuf,
+    config: UpdaterConfig,
+    feed: Option<Arc<dyn Feed>>,
+    transport: Option<Arc<dyn Transport>>,
+    store: Option<Arc<dyn UpdateStore>>,
+    hooks: Option<Arc<dyn UpdateHooks>>,
+    #[cfg(target_os = "linux")]
+    linux: Option<crate::linux::LinuxUpdateConfig>,
+    #[cfg(target_os = "macos")]
+    macos: Option<crate::macos::MacUpdateConfig>,
+    #[cfg(windows)]
+    windows: Option<crate::windows::WindowsOptions>,
+}
+
+impl fmt::Debug for PlatformBuilder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PlatformBuilder")
+            .field("exe", &self.exe)
+            .field("config", &self.config)
+            .field("has_feed", &self.feed.is_some())
+            .field("has_transport", &self.transport.is_some())
+            .field("has_store", &self.store.is_some())
+            .field("has_hooks", &self.hooks.is_some())
+            .finish()
+    }
+}
+
+impl PlatformBuilder {
+    /// Creates a new platform updater builder for `exe` and `config`.
+    pub fn new(exe: impl Into<PathBuf>, config: UpdaterConfig) -> Self {
+        Self::new_inner(exe.into(), config)
+    }
+
+    fn new_inner(exe: PathBuf, config: UpdaterConfig) -> Self {
+        Self {
+            exe,
+            config,
+            feed: None,
+            transport: None,
+            store: None,
+            hooks: None,
+            #[cfg(target_os = "linux")]
+            linux: None,
+            #[cfg(target_os = "macos")]
+            macos: None,
+            #[cfg(windows)]
+            windows: None,
+        }
+    }
+
+    /// Configures the release [`Feed`] queried by the updater backend.
+    pub fn feed(mut self, feed: Arc<dyn Feed>) -> Self {
+        self.feed = Some(feed);
+        self
+    }
+
+    /// Configures the HTTP [`Transport`] used for manifest checks and payload downloads.
+    ///
+    /// When omitted on desktop builds with the `net` feature enabled, defaults to
+    /// [`crate::transport::UreqTransport::new`]. Without `net`, omitting a transport causes
+    /// [`Self::build`] to return `None`.
+    pub fn transport(mut self, transport: Arc<dyn Transport>) -> Self {
+        self.transport = Some(transport);
+        self
+    }
+
+    /// Overrides the [`UpdateStore`] used by the backend (defaults to a per-OS
+    /// [`crate::store::FileUpdateStore`] inside the resolved updates directory).
+    pub fn store(mut self, store: Arc<dyn UpdateStore>) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    /// Overrides the host [`UpdateHooks`] (defaults to [`crate::hooks::DefaultHooks`]).
+    pub fn hooks(mut self, hooks: Arc<dyn UpdateHooks>) -> Self {
+        self.hooks = Some(hooks);
+        self
+    }
+
+    /// Supplies Linux-specific updater tuning alongside `config`.
+    ///
+    /// [`crate::linux::LinuxUpdateConfig::updater`] is ignored; the [`UpdaterConfig`] passed to
+    /// [`Self::new`] is authoritative (matching [`crate::linux::Linux::with_engine`]).
+    #[cfg(target_os = "linux")]
+    pub fn linux(mut self, config: crate::linux::LinuxUpdateConfig) -> Self {
+        self.linux = Some(config);
+        self
+    }
+
+    /// Supplies macOS-specific updater tuning layered on top of `config`.
+    #[cfg(target_os = "macos")]
+    pub fn macos(mut self, config: crate::macos::MacUpdateConfig) -> Self {
+        self.macos = Some(config);
+        self
+    }
+
+    /// Supplies Windows-specific updater tuning layered on top of `config`.
+    #[cfg(windows)]
+    pub fn windows(mut self, options: crate::windows::WindowsOptions) -> Self {
+        self.windows = Some(options);
+        self
+    }
+
+    /// Builds the active OS [`Platform`] backend, or returns `None` when no feed/transport is
+    /// configured, on non-desktop targets, or when the running build is not self-updatable.
+    pub fn build(self) -> Option<Arc<dyn Platform>> {
+        let feed = self.feed?;
+        let transport: Arc<dyn Transport> = match self.transport {
+            Some(transport) => transport,
+            None => {
+                #[cfg(all(
+                    feature = "net",
+                    any(target_os = "linux", target_os = "macos", windows)
+                ))]
+                {
+                    Arc::new(crate::transport::UreqTransport::new())
+                }
+                #[cfg(not(all(
+                    feature = "net",
+                    any(target_os = "linux", target_os = "macos", windows)
+                )))]
+                {
+                    return None;
+                }
+            }
+        };
+
+        #[cfg(target_os = "linux")]
+        {
+            crate::linux::detect::platform_with(
+                &self.exe,
+                self.config,
+                self.linux,
+                feed,
+                transport,
+                self.store,
+                self.hooks,
+            )
+        }
+        #[cfg(target_os = "macos")]
+        {
+            crate::macos::platform_with(
+                &self.exe,
+                self.config,
+                self.macos,
+                feed,
+                transport,
+                self.store,
+                self.hooks,
+            )
+        }
+        #[cfg(windows)]
+        {
+            crate::windows::platform_with(
+                &self.exe,
+                self.config,
+                self.windows,
+                feed,
+                transport,
+                self.store,
+                self.hooks,
+            )
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+        {
+            let _ = (
+                self.exe,
+                self.config,
+                feed,
+                transport,
+                self.store,
+                self.hooks,
+            );
+            None
+        }
+    }
+}
+
+/// Constructs the active OS platform updater backend wired to `feed` and `transport` with each
+/// OS's default [`crate::store::FileUpdateStore`] location, [`crate::hooks::DefaultHooks`], and
+/// backend construction checks (see [`PlatformBuilder`] for per-OS behavior).
+///
+/// Returns `None` on non-desktop targets or when the active OS backend declines construction.
+pub fn make_platform_with(
+    exe: &Path,
+    config: &UpdaterConfig,
+    feed: Arc<dyn Feed>,
+    transport: Arc<dyn Transport>,
+) -> Option<Arc<dyn Platform>> {
+    PlatformBuilder::new_inner(exe.to_path_buf(), config.clone())
+        .feed(feed)
+        .transport(transport)
+        .build()
+}
+
+/// Constructs the active OS platform updater backend without a feed or transport.
+///
+/// Always returns `None` on every OS because [`UpdaterConfig`] carries no [`Feed`] or
+/// [`Transport`]. Use [`make_platform_with`] or [`PlatformBuilder`] to construct a configured
+/// platform backend.
 pub fn make_platform(exe: &Path, config: &UpdaterConfig) -> Option<Arc<dyn Platform>> {
     #[cfg(target_os = "linux")]
     {

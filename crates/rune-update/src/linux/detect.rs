@@ -736,28 +736,50 @@ pub(super) fn startup_housekeeping(
     }
 }
 
-/// Constructs a default Linux [`Platform`] backend for `exe` and `config`, or `None` when the
-/// running build is not self-updatable (local channel, Snap, Flatpak, Nix store, or unmanaged
-/// binary).
+/// Constructs the default Linux [`Platform`] backend for [`crate::platform::make_platform`].
+///
+/// Requires a configured feed/transport via [`crate::platform::make_platform_with`],
+/// [`crate::platform::PlatformBuilder`], [`super::Linux::new`], or [`super::Linux::with_engine`];
+/// returns `None` when called without a feed.
 pub fn platform(
-    exe: &Path,
-    config: &UpdaterConfig,
+    _exe: &Path,
+    _config: &UpdaterConfig,
 ) -> Option<std::sync::Arc<dyn crate::platform::Platform>> {
-    if config.build_channel == crate::model::BuildChannel::Local {
+    None
+}
+
+pub(crate) fn platform_with(
+    exe: &Path,
+    config: UpdaterConfig,
+    linux_cfg: Option<LinuxUpdateConfig>,
+    feed: Arc<dyn crate::feed::Feed>,
+    transport: Arc<dyn crate::transport::Transport>,
+    store: Option<Arc<dyn crate::store::UpdateStore>>,
+    hooks: Option<Arc<dyn crate::hooks::UpdateHooks>>,
+) -> Option<Arc<dyn crate::platform::Platform>> {
+    let mut linux_cfg = linux_cfg.unwrap_or_else(|| LinuxUpdateConfig::from_updater(&config));
+    linux_cfg.updater = config;
+    // Short-circuit before constructing the default `FileUpdateStore` and `UpdateEngine`
+    // (mirrors `Linux::with_engine`).
+    if linux_cfg.updater.build_channel == crate::model::BuildChannel::Local
+        && !linux_cfg.allow_local_channel
+    {
         return None;
     }
-    let linux_cfg = LinuxUpdateConfig::from_updater(config);
-    let updates = default_updates_dir(config)?;
-    let store: std::sync::Arc<dyn crate::store::UpdateStore> = Arc::new(
-        crate::store::FileUpdateStore::new(updates.join("store.json")),
-    );
-    let backend = super::Linux::new(
-        exe,
-        linux_cfg,
-        Arc::new(super::env::UnconfiguredFeed),
-        Arc::new(super::env::UnconfiguredTransport),
+    let updates = default_updates_dir(&linux_cfg.updater)?;
+    let store: Arc<dyn crate::store::UpdateStore> = store.unwrap_or_else(|| {
+        Arc::new(crate::store::FileUpdateStore::new(
+            updates.join("store.json"),
+        ))
+    });
+    let hooks: Arc<dyn crate::hooks::UpdateHooks> =
+        hooks.unwrap_or_else(|| Arc::new(crate::hooks::DefaultHooks));
+    let engine = Arc::new(crate::engine::UpdateEngine::new(
+        linux_cfg.updater.clone(),
+        feed,
+        transport,
         store,
-        Arc::new(crate::hooks::DefaultHooks),
-    )?;
+    ));
+    let backend = super::Linux::with_engine(exe, linux_cfg, engine, hooks)?;
     Some(Arc::new(backend))
 }
