@@ -472,6 +472,7 @@ impl SessionManager {
         };
 
         cur.caret_rect = snapshot.caret_rect;
+        let had_reused_from = snapshot.lines_reused_from.is_some();
         if let Some((from_id, stamp, weak_pl)) = snapshot.lines_reused_from
             && from_id == cur.id
             && !next_traits.secure_text_entry
@@ -482,7 +483,7 @@ impl SessionManager {
             }
         } else {
             cur.lines = snapshot.lines;
-            if next_traits.secure_text_entry || snapshot.lines_reused_from.is_some() {
+            if next_traits.secure_text_entry || had_reused_from {
                 cur.lines_lazy = None;
                 cur.lines_reuse = None;
             } else {
