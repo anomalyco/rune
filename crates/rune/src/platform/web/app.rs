@@ -313,6 +313,7 @@ pub(super) trait WebAppExt {
         event: &rune_json::Value,
     ) -> super::web_math::platform_events::VisibilityAction;
     fn apply_url_change(&mut self, url: &str) -> bool;
+    fn apply_popstate(&mut self, url: &str) -> bool;
     fn apply_clock_change(&mut self, event: &rune_json::Value) -> bool;
     fn resolve_popup(&mut self, picked: Option<&str>) -> Result<(), crate::PopupMenuError>;
     fn pointer_move(&mut self, x: f32, y: f32);
@@ -457,6 +458,10 @@ impl WebAppExt for dyn WebApp + '_ {
 
     fn apply_url_change(&mut self, url: &str) -> bool {
         driver(self, |rt, app| rt.notify_url_change(app, url))
+    }
+
+    fn apply_popstate(&mut self, url: &str) -> bool {
+        driver(self, |rt, app| rt.notify_popstate(app, url))
     }
 
     fn apply_clock_change(&mut self, event: &rune_json::Value) -> bool {

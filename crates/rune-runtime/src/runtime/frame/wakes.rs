@@ -235,7 +235,21 @@ impl RuntimeCore {
     /// from the current URL. Consecutive identical URLs (such as a `popstate` + `hashchange`
     /// double-fire for the same navigation) are deduplicated and return `false`.
     #[doc(hidden)] pub fn notify_url_change(&mut self, app: &mut dyn AppDriver, url: &str) -> bool {
-        if url.is_empty() || !self.host.set_current_url(Some(url)) {
+        self.deliver_url_event(app, url, false)
+    }
+
+    /// Delivers a browser `popstate` event even when `url` matches the current URL (for same-URL
+    /// history entries such as modal Back-guards). Empty URLs are ignored and return `false`.
+    #[doc(hidden)] pub fn notify_popstate(&mut self, app: &mut dyn AppDriver, url: &str) -> bool {
+        self.deliver_url_event(app, url, true)
+    }
+
+    fn deliver_url_event(&mut self, app: &mut dyn AppDriver, url: &str, allow_same: bool) -> bool {
+        if url.is_empty() {
+            return false;
+        }
+        let changed = self.host.set_current_url(Some(url));
+        if !changed && !allow_same {
             return false;
         }
         if self.host.syncs_live_page_url
@@ -243,7 +257,9 @@ impl RuntimeCore {
         {
             self.host.live_url_gen = crate::runtime::host_hooks::live_page_url_gen();
         }
-        self.commit.dirty = true;
+        if changed {
+            self.commit.dirty = true;
+        }
         if app.has_on_url_change() {
             let (mut one, stall) = self.begin_update(app);
             if self.panic_recovery_enabled() {
@@ -264,8 +280,10 @@ impl RuntimeCore {
                 app.on_url_change(url, &mut one);
                 self.finish_update(app, stall, one, true, false);
             }
+            true
+        } else {
+            changed
         }
-        true
     }
 
     /// Whether stale held modifiers, keys, or queued keyboard/physical events remain that a

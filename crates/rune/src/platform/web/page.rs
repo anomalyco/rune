@@ -167,7 +167,7 @@ pub(super) fn wake_app() {
 /// Registers a live web host's (primary app or sibling island) URL sync hook so programmatic
 /// `rune::web::push_url` / `rune::web::replace_url` calls synchronize every mounted view.
 pub(super) fn register_url_sync(
-    sync: impl Fn(&str) -> crate::platform::web_history::UrlSyncOutcome + 'static,
+    sync: impl Fn(&str, bool) -> crate::platform::web_history::UrlSyncOutcome + 'static,
 ) -> u64 {
     URL_SYNC.with_borrow_mut(|hub| hub.register(sync))
 }
@@ -189,11 +189,30 @@ pub(super) fn sync_url(href: &str) {
     }
 }
 
-/// Latches `href` for deferred synchronization when a location event arrived while a host's
-/// `Running` cell was already borrowed.
+/// Latches `href` for deferred synchronization when a non-`popstate` location event arrived while
+/// a host's `Running` cell was already borrowed.
 pub(super) fn defer_url_sync(href: &str) {
     let deferred = URL_SYNC.with(|hub| {
         crate::platform::web_history::UrlSyncHub::defer_cell(hub, href)
+    });
+    if deferred {
+        wake_url_sync();
+    }
+}
+
+/// Delivers an arriving `popstate` `href` immediately via `deliver` only when `sync_id` has no
+/// queued deferred `popstate` events and `deliver` returns `true`; otherwise appends `href` behind
+/// `sync_id`'s pending queue in FIFO order (without double-firing unborrowed sibling hosts) and
+/// schedules a flush wake.
+pub(super) fn deliver_or_defer_popstate(
+    sync_id: u64,
+    href: &str,
+    deliver: impl FnOnce() -> bool,
+) {
+    let deferred = URL_SYNC.with(|hub| {
+        crate::platform::web_history::UrlSyncHub::deliver_or_defer_popstate_cell(
+            hub, sync_id, href, deliver,
+        )
     });
     if deferred {
         wake_url_sync();

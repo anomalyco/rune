@@ -157,6 +157,8 @@ pub(crate) fn ensure_platform() -> &'static PlatformRuntimeHooks {
         web_push_url_resolved: crate::platform::web::push_url_resolved,
         #[cfg(target_arch = "wasm32")]
         web_replace_url_resolved: crate::platform::web::replace_url_resolved,
+        #[cfg(target_arch = "wasm32")]
+        web_history_back: crate::platform::web::history_back,
 
         ensure_el_hooks: crate::ensure_el_hooks,
         clipboard_flush_memory: crate::clipboard::flush_memory,

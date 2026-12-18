@@ -677,6 +677,17 @@ export function replaceUrl(url) {
     return updateHistory(url, true);
 }
 
+// Steps back one entry in browser history via `history.back()`.
+export function historyBack() {
+    const hist = globalThis.window?.history ?? globalThis.history;
+    if (!hist || typeof hist.back !== 'function') return;
+    try {
+        hist.back();
+    } catch {
+        // Ignore sandboxed or unavailable history rejections cleanly.
+    }
+}
+
 // Synchronizes active `watchLocation` deduplication state with the current `window.location.href`
 // (e.g. after `App::same_tab_router` mutated `history` directly) and returns it.
 export function syncLocation() {
@@ -685,30 +696,38 @@ export function syncLocation() {
     return href;
 }
 
-// Subscribes to `popstate` and `hashchange` on `window`, deduplicating consecutive identical URLs
-// (such as a browser firing both `popstate` and `hashchange` for one hash navigation). Returns a
-// dispose callback that removes both listeners.
+// Subscribes to `popstate` and `hashchange` on `window`. Every non-empty `popstate` is forwarded
+// with `isPopstate = true` even when the URL string is unchanged (for same-URL modal Back-guards),
+// while `hashchange` is deduplicated against `lastHref` (so a `popstate` + `hashchange` pair for
+// one hash navigation delivers once). Returns a dispose callback that removes both listeners.
 export function watchLocation(callback) {
     let disposed = false;
     let lastHref = currentUrl();
     const sync = href => { lastHref = href; };
     locationWatchers.add(sync);
-    const notify = () => {
+    const onPopstate = () => {
+        if (disposed) return;
+        const href = currentUrl();
+        if (!href) return;
+        lastHref = href;
+        callback(href, true);
+    };
+    const onHashchange = () => {
         if (disposed) return;
         const href = currentUrl();
         if (!href || href === lastHref) return;
         lastHref = href;
-        callback(href);
+        callback(href, false);
     };
     const target = globalThis.window ?? globalThis;
-    target.addEventListener('popstate', notify);
-    target.addEventListener('hashchange', notify);
+    target.addEventListener('popstate', onPopstate);
+    target.addEventListener('hashchange', onHashchange);
     return () => {
         if (disposed) return;
         disposed = true;
         locationWatchers.delete(sync);
-        target.removeEventListener('popstate', notify);
-        target.removeEventListener('hashchange', notify);
+        target.removeEventListener('popstate', onPopstate);
+        target.removeEventListener('hashchange', onHashchange);
     };
 }
 

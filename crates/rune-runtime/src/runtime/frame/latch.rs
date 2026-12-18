@@ -316,6 +316,8 @@ impl RuntimeCore {
         if !open_urls.is_empty() { self.open_urls(open_urls); }
         let history_urls = tx.take_cold(|cold| &mut cold.history_urls);
         if !history_urls.is_empty() { self.apply_history_urls(history_urls); }
+        let history_backs = tx.take_cold(|cold| &mut cold.history_backs);
+        if history_backs > 0 { self.apply_history_backs(history_backs); }
         let open_paths = tx.take_cold(|cold| &mut cold.open_paths);
         if !open_paths.is_empty() { self.open_paths(open_paths); }
         let open_with_paths = tx.take_cold(|cold| &mut cold.open_with_paths);

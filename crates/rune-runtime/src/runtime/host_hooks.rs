@@ -128,6 +128,9 @@ pub struct PlatformRuntimeHooks {
     #[cfg(target_arch = "wasm32")]
     #[doc(hidden)]
     pub web_replace_url_resolved: fn(&str) -> Result<String, String>,
+    #[cfg(target_arch = "wasm32")]
+    #[doc(hidden)]
+    pub web_history_back: fn(),
 
     // Lazy service triggers & URL dispatch.
     #[doc(hidden)]
@@ -314,6 +317,8 @@ static DEFAULT_PLATFORM: PlatformRuntimeHooks = PlatformRuntimeHooks {
     web_push_url_resolved: |_| Err("host web history is not registered".to_owned()),
     #[cfg(target_arch = "wasm32")]
     web_replace_url_resolved: |_| Err("host web history is not registered".to_owned()),
+    #[cfg(target_arch = "wasm32")]
+    web_history_back: || {},
     ensure_el_hooks: default_ensure_el_hooks,
     clipboard_flush_memory: |_| {},
     register_clipboard: || {},
@@ -879,6 +884,13 @@ pub fn web_push_url_resolved(url: &str) -> Result<String, String> {
 #[doc(hidden)]
 pub fn web_replace_url_resolved(url: &str) -> Result<String, String> {
     (platform().web_replace_url_resolved)(url)
+}
+
+#[cfg(target_arch = "wasm32")]
+#[inline]
+#[doc(hidden)]
+pub fn web_history_back() {
+    (platform().web_history_back)();
 }
 
 #[inline]

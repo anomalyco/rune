@@ -189,6 +189,8 @@ use presentation::FitHold;
     url_requests: Vec<String>,
     /// History updates (`Tx::push_url` / `Tx::replace_url`) recorded in headless runs (`Runtime::take_history_requests`).
     history_requests: Vec<crate::open_url::HistoryRequest>,
+    /// Count of `Tx::history_back` calls recorded in headless runs (`Runtime::take_history_back_requests`).
+    history_back_requests: usize,
     /// Local paths handlers asked to open or reveal that this runtime left unopened (`Runtime::take_path_requests`).
     path_requests: Vec<crate::open_path::PathRequest>,
     /// Local paths handlers asked to open in a chosen application that this runtime left unopened (`Runtime::take_open_with_requests`).
@@ -456,6 +458,7 @@ impl HostState {
             minimize: Default::default(),
             url_requests: Vec::new(),
             history_requests: Vec::new(),
+            history_back_requests: 0,
             path_requests: Vec::new(),
             open_with_requests: Vec::new(),
             look_up_requests: Vec::new(),
@@ -580,6 +583,17 @@ impl HostState {
     #[inline]
     #[doc(hidden)] pub fn push_history_request(&mut self, req: crate::open_url::HistoryRequest) {
         self.history_requests.push(req);
+    }
+
+    /// Takes the number of `Tx::history_back` calls recorded in headless runs and tests.
+    #[inline]
+    #[doc(hidden)] pub fn take_history_back_requests(&mut self) -> usize {
+        std::mem::take(&mut self.history_back_requests)
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn add_history_back_requests(&mut self, count: u32) {
+        self.history_back_requests = self.history_back_requests.saturating_add(count as usize);
     }
 
     #[inline]

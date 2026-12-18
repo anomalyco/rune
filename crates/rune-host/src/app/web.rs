@@ -423,14 +423,17 @@ impl<S: 'static> App<S> {
     /// fragment (`hashchange`), delivering the new absolute URL (`window.location.href`) so a
     /// single-page app stays synchronized with Back and Forward navigation.
     ///
-    /// Consecutive identical URLs (such as a browser firing both `popstate` and `hashchange` for
-    /// one hash navigation) are deduplicated and delivered once. Programmatic updates via
+    /// Genuine `popstate` events are forwarded even when the URL matches the current
+    /// `window.location.href` (for example, same-URL history entries used as Back-guards), while
+    /// `hashchange` stays deduplicated against the last seen URL (so a browser firing both
+    /// `popstate` and `hashchange` for one hash navigation delivers once). Programmatic updates via
     /// [`Tx::push_url`](crate::Tx::push_url) and [`Tx::replace_url`](crate::Tx::replace_url)
     /// update [`Cx::current_url`](crate::Cx::current_url) without re-firing this hook, matching
     /// the browser History API. Read the initial deep-link URL before frame 1 with
     /// [`Cx::current_url`](crate::Cx::current_url) or `rune::web::current_url()`. Ignored on
     /// live native windows; testable in headless runs with
-    /// [`Runtime::notify_url_change`](crate::Runtime::notify_url_change).
+    /// [`Runtime::notify_url_change`](crate::Runtime::notify_url_change) and
+    /// [`Runtime::notify_popstate`](crate::Runtime::notify_popstate).
     pub fn on_url_change(mut self, f: fn(&mut S, &str, &mut Tx)) -> Self {
         self.runtime.on_url_change = Some(f);
         self
