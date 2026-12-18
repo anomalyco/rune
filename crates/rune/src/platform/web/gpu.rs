@@ -386,6 +386,7 @@ pub(super) fn prepare_gpu_frame(
     readback: bool,
     looped: Option<Vec<u32>>,
     compositor_draws_own: bool,
+    whole_frames: bool,
     encoded_present_frame_id: Option<crate::present::FrameId>,
     stage_pose_arm: impl FnOnce(&mut GpuSide, &mut RuntimeCore, (u32, u32), bool, bool) -> bool,
 ) -> PreparedGpu {
@@ -417,13 +418,17 @@ pub(super) fn prepare_gpu_frame(
     let fade_stops = rt.fade_stops();
     let clear = rt.clear_color_for([size.0 as f32, size.1 as f32]);
     let pose_arming = stage_pose_arm(side, rt, size, images_changed, is_loop);
+    let force_whole_frames = crate::window::damage::resolve_whole_frames(
+        crate::window::damage::web_whole_frames_override(),
+        whole_frames,
+    );
     let whole_reason = super::web_math::present::web_gpu_whole_damage_reason(
         super::web_math::present::WebGpuDamageGate {
             images_changed,
             has_surfaces,
             compositor_draws_own,
             gpu_whole_reason: side.gpu.whole_frames_reason(),
-            force_whole_frames: crate::window::damage::whole_frames(),
+            force_whole_frames,
             supports_clear: crate::render::supports_clear(clear),
             size_cap_reason: side.renderer.core.damage_size_cap_reason(size, side.config.format),
             scroll_active: rt.web_scroll_damage_active(),
@@ -433,6 +438,9 @@ pub(super) fn prepare_gpu_frame(
         side.damage.reset();
         (false, None, Some("retained pose arm"))
     } else if let Some(why) = whole_reason {
+        if force_whole_frames && side.renderer.core.retained_damage_residency().is_some() {
+            side.renderer.core.release_damage_copy();
+        }
         if compositor_draws_own {
             side.damage.reset();
         } else {

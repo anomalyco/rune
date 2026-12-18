@@ -311,7 +311,6 @@ impl Renderer {
     /// Drops the retained full-window damage texture at hidden/parked rest (`give_back(true)`,
     /// `clear_for_park`), returning `true` if an allocated texture was released. Keeps blit/clear
     /// pipelines so the next armed frame recreates only the texture (`KeptDraw::Whole`).
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub fn release_damage_retained(&mut self) -> bool {
         let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
         let retired = d.clear_retained_with(RetainedEvent::Release);
@@ -323,7 +322,6 @@ impl Renderer {
     /// Drops the retained full-window damage texture at visible idle rest (`give_back(false)`)
     /// across all platforms without blocking on GPU work, returning `true` if an allocated
     /// texture was released. Keeps blit/clear pipelines warm.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub fn trim_damage_idle(&mut self) -> bool {
         let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
         let retired = d.clear_retained_with(RetainedEvent::IdleTrim);

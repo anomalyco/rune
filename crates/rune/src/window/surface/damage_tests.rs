@@ -572,6 +572,19 @@ fn whole_frames_env_escape_hatch_disables_window_and_overlay_damage() {
     assert!(!parse_whole_frames(Some(OsStr::new("0"))));
     assert!(!parse_whole_frames(Some(OsStr::new(""))));
     assert!(!parse_whole_frames(None));
+    for raw in ["1", "true", "TRUE", " on ", "yes", "Yes"] {
+        assert_eq!(parse_web_whole_frames_str(raw), Some(true), "expected true for {raw:?}");
+    }
+    for raw in ["0", "false", "FALSE", " off ", "no", "No"] {
+        assert_eq!(parse_web_whole_frames_str(raw), Some(false), "expected false for {raw:?}");
+    }
+    for raw in ["", "   ", "2", "maybe"] {
+        assert_eq!(parse_web_whole_frames_str(raw), None, "expected None for {raw:?}");
+    }
+    assert!(!resolve_whole_frames(None, false));
+    assert!(resolve_whole_frames(None, true));
+    assert!(resolve_whole_frames(Some(true), false));
+    assert!(!resolve_whole_frames(Some(false), true));
 
     let size = (200, 80);
     let clear = [0.0, 0.0, 0.0, 1.0];

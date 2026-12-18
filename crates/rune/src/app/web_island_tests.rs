@@ -261,3 +261,19 @@ fn idle_surface_builder_defaults_normalization_and_handle_release_queues() {
     failing.inner.fail("failed");
     assert!(!failing.inner.take_release_surface_buffers());
 }
+
+#[test]
+fn app_and_web_island_whole_frames_default_and_override() {
+    let app_default = crate::App::new(crate::AppSpec::new("A", (100.0, 100.0), || (), |_, _| crate::el()));
+    assert!(!app_default.whole_frames);
+    let app_enabled = crate::App::new(crate::AppSpec::new("A", (100.0, 100.0), || (), |_, _| crate::el())).whole_frames(true);
+    assert!(app_enabled.whole_frames);
+    assert!(!app_enabled.whole_frames(false).whole_frames);
+
+    let inherit = crate::WebIsland::<()>::new("a", |_, _| crate::el());
+    assert_eq!(inherit.whole_frames, None);
+    let enable = crate::WebIsland::<()>::new("b", |_, _| crate::el()).whole_frames(true);
+    assert_eq!(enable.whole_frames, Some(true));
+    let disable = crate::WebIsland::<()>::new("c", |_, _| crate::el()).whole_frames(false);
+    assert_eq!(disable.whole_frames, Some(false));
+}

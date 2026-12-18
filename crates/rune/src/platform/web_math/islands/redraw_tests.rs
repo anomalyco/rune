@@ -217,7 +217,7 @@ fn make_two_islands<S: Default + 'static>(
         web_automation: false,
         keep_awake: false, inhibit_shortcuts: false,
         cpu_first: crate::CpuFirst::Auto,
-        web_idle_surface_reconfigure: None,
+        web_idle_surface_reconfigure: None, whole_frames: false,
         prewarm_effects: crate::PrewarmEffects::NONE,
     };
     let primary = SharedIslandRuntime::from_primary(

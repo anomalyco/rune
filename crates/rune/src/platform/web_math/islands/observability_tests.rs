@@ -219,7 +219,7 @@ fn web_island_observability_builders_stay_send_and_wire_startup_stage_and_encode
         web_automation: false,
         keep_awake: false, inhibit_shortcuts: false,
         cpu_first: crate::CpuFirst::Auto,
-        web_idle_surface_reconfigure: None,
+        web_idle_surface_reconfigure: None, whole_frames: false,
         prewarm_effects: crate::PrewarmEffects::NONE,
     };
     let primary = SharedIslandRuntime::from_primary(
@@ -344,7 +344,7 @@ fn web_island_gated_stage_and_observation_hooks_respect_gate_and_keep_encoded_in
         web_automation: false,
         keep_awake: false, inhibit_shortcuts: false,
         cpu_first: crate::CpuFirst::Auto,
-        web_idle_surface_reconfigure: None,
+        web_idle_surface_reconfigure: None, whole_frames: false,
         prewarm_effects: crate::PrewarmEffects::NONE,
     };
     let primary = SharedIslandRuntime::from_primary(
@@ -437,7 +437,7 @@ fn primary_app_on_frame_stage_stays_isolated_from_sibling_islands() {
         web_automation: false,
         keep_awake: false, inhibit_shortcuts: false,
         cpu_first: crate::CpuFirst::Auto,
-        web_idle_surface_reconfigure: None,
+        web_idle_surface_reconfigure: None, whole_frames: false,
         prewarm_effects: crate::PrewarmEffects::NONE,
     };
     let mut primary = SharedIslandRuntime::from_primary(

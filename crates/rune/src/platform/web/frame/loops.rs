@@ -506,9 +506,7 @@ impl Running {
             side.renderer
                 .core
                 .sync_outline_used_rows(rt.text.atlas.outlines.rows());
-            let _ = side
-                .renderer
-                .give_back(all, &mut rt.text.atlas.resident_caches, &rt.images);
+            if side.renderer.give_back(all, &mut rt.text.atlas.resident_caches, &rt.images) { side.damage.reset(); }
             let _ = side.renderer.core.shrink_empty_glyph_atlas(&rt.text.atlas);
             side.renderer.trim_uploads();
             let atlas = &mut rt.text.atlas;
