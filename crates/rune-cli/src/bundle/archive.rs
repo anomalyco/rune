@@ -553,7 +553,7 @@ pub fn collect_dir_entries(
 ) -> Result<Vec<ArchiveEntry>, CliError> {
     let mut entries = Vec::new();
     collect_dir_recursive(root, root, archive_prefix, exec_rel_paths, &mut entries)?;
-    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    rune_core::sort::small_sort_unstable_by(&mut entries, |a, b| a.path < b.path);
     Ok(entries)
 }
 

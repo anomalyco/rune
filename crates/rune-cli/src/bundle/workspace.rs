@@ -150,7 +150,7 @@ fn collect_workspace_members(
             out.push((name.to_string(), path));
         }
     }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
+    rune_core::sort::small_sort_unstable_by(&mut out, |a, b| (&a.0, &a.1) < (&b.0, &b.1));
     Ok(out)
 }
 

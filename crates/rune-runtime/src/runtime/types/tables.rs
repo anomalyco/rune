@@ -243,7 +243,7 @@ impl NodeTables {
     }
 
     /// Resolves `n`'s inherited `El::hover_motion_within` curves, if any.
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     #[doc(hidden)] pub fn node_hover_within(&self, n: &Node) -> Option<(Anim, Anim)> {
         match n.hover_within_idx {
             Self::NO_HOVER_WITHIN => None,

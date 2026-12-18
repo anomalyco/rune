@@ -123,7 +123,7 @@ impl Inh {
         if on { self.flags |= bit; } else { self.flags &= !bit; }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)] pub fn pack_flags(
         held_moving: bool,

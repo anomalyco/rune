@@ -533,7 +533,7 @@ impl<S: 'static> Runtime<S> {
     ///
     /// As with [`Self::core_mut`], mutate fields on the returned `&mut RuntimeCore` rather than
     /// replacing the whole value.
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     #[allow(unsafe_code)]
     #[doc(hidden)] pub fn split_mut(&mut self) -> (&mut RuntimeCore, AppRefMut<'_, S>) {
         assert_prefix_layout::<S>();

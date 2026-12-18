@@ -422,7 +422,7 @@ impl<K: Hash + Eq, V> Budget<K, V> {
         let kept = |s: &Slot<V>| now > 0 && s.commit + 1 >= now;
         let mut old: Vec<(u64, usize, usize)> =
             self.map.values().filter(|s| !kept(s)).map(|s| (s.used, s.bytes, s.gauge_bytes)).collect();
-        old.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(&mut old, |a, b| a < b);
         let target = self.limit / 4 * 3;
         let mut bytes = self.bytes;
         let mut gauge_payload = self.gauge_payload_bytes;
@@ -466,7 +466,7 @@ impl<K: Hash + Eq, V> Budget<K, V> {
             .filter(|&(k, _)| k != keep)
             .map(|(_, s)| (s.used, s.bytes))
             .collect();
-        candidates.sort_unstable();
+        rune_core::sort::small_sort_unstable_by(&mut candidates, |a, b| a < b);
         let mut bytes = self.bytes;
         let mut last = None;
         for (used, b) in candidates {
