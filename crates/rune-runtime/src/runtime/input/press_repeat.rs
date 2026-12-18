@@ -185,14 +185,14 @@ impl RuntimeCore {
         let (d, at, button, activation, velocity, time) = (held.drag, held.at, held.button, held.activation, self.sample_drag_velocity(&held.vel), self.sample_drag_time(&held.vel));
         let (x, y) = self.pointer.pos.unwrap_or(at);
         let (dx, dy) = (x - at.0, y - at.1);
-        let [lx, ly] = if let Some(i) = self.live_index(path) {
+        let (node_path, [lx, ly]) = if let Some(i) = self.live_index(path) {
             if !self.allowed(i) || self.node_disabled(i) { return; }
-            self.to_local(i, x, y)
+            (self.tree.nodes[i].path.clone(), self.to_local(i, x, y))
         } else if held.drag_handler.is_some() && self.virtual_drag_alive(path) {
-            [d.start_x + dx, d.start_y + dy]
+            (types::NodePath::from(path), [d.start_x + dx, d.start_y + dy])
         } else {
             return;
         };
-        self.frame.queue.push_press(Action::DragRepeat(path.to_owned(), Drag { phase: Phase::Move, x: lx, y: ly, dx, dy, window: [x, y], screen: self.screen_at(x, y), velocity, time, frame_id: self.frame.active_frame_id(), ..d }, button), activation);
+        self.frame.queue.push_press(Action::DragRepeat(node_path, Drag { phase: Phase::Move, x: lx, y: ly, dx, dy, window: [x, y], screen: self.screen_at(x, y), velocity, time, frame_id: self.frame.active_frame_id(), ..d }, button), activation);
     }
 }

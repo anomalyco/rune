@@ -146,18 +146,24 @@ impl RuntimeCore {
             let handler = live_idx
                 .and_then(|i| self.tree.nodes[i].handlers.get()?.on_pressing_change.clone())
                 .unwrap_or(fallback);
-            let path = live_idx.map_or_else(String::new, |i| self.tree.nodes[i].path.to_string());
+            let (gone_path, action_path) = live_idx.map_or_else(
+                || (String::new(), types::NodePath::empty()),
+                |i| {
+                    let p = self.tree.nodes[i].path.clone();
+                    (p.as_str().to_owned(), p)
+                },
+            );
             let id = self.pointer.next_pressing_id();
             self.pointer.push_pressing_gone(capture::PressingGone {
                 id,
-                path: path.clone(),
+                path: gone_path,
                 handler,
                 delivered: true,
             });
             self.pointer.note_pressing_queued(id);
             self.frame
                 .queue
-                .push_press(Action::PressingChange(path, false, id), None);
+                .push_press(Action::PressingChange(action_path, false, id), None);
         }
         false
     }

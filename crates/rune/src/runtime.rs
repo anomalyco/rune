@@ -1495,6 +1495,8 @@ pub mod input {
         pub use rune_runtime::runtime::input::action::*;
         #[path = "input/action_merge_tests.rs"]
         mod merge_tests;
+        #[path = "input/action_drag_wheel_tests.rs"]
+        mod drag_wheel_tests;
         #[path = "input/action_tests.rs"]
         mod tests;
     }

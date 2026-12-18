@@ -33,7 +33,7 @@ use crate::runtime::types::{NodePath, TreeState};
     Idle,
     /// Handler at `path` accepted `Began` and receives `Moved` and `Ended` in its own local
     /// coordinates even if the midpoint or cursor leaves its bounds.
-    Owned(String),
+    Owned(NodePath),
     /// `Began` had no accepting handler (or the owning handler disappeared or declined); later
     /// `Moved` and `Ended` of this gesture are ignored until `Ended` returns to `Idle`.
     Declined,

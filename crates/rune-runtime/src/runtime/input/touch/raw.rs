@@ -33,7 +33,7 @@ use crate::input::canvas_input::TouchFn;
     #[doc(hidden)] pub time: f64,
     pointer: cx::PrimaryPointer,
     telemetry: Option<PointerTelemetry>,
-    chain: Box<[String]>,
+    chain: Box<[types::NodePath]>,
 }
 
 /// Synthetic raw-touch cancellation payload boxed behind [`RawTouchAction::Cancel`].
@@ -61,7 +61,7 @@ impl RawTouchAction {
     #[inline]
     #[doc(hidden)] pub fn path(&self) -> Option<&str> {
         match self {
-            Self::Event(ev) => ev.chain.first().map(String::as_str),
+            Self::Event(ev) => ev.chain.first().map(types::NodePath::as_str),
             Self::Cancel(cancel) => Some(&cancel.path),
         }
     }
@@ -221,7 +221,7 @@ impl RuntimeCore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn push_raw_event(&mut self, token: u64, id: u64, phase: TouchPhase, pos: (f32, f32), time: f64, pointer: cx::PrimaryPointer, telemetry: Option<PointerTelemetry>, chain: Vec<String>) {
+    fn push_raw_event(&mut self, token: u64, id: u64, phase: TouchPhase, pos: (f32, f32), time: f64, pointer: cx::PrimaryPointer, telemetry: Option<PointerTelemetry>, chain: Vec<types::NodePath>) {
         let epoch = self.pointer.touch.raw.epoch;
         self.pointer.touch.raw.maybe_queued = true;
         self.frame.queue.push(Action::Touch(RawTouchAction::Event(Box::new(RawTouchEvent {
@@ -413,7 +413,7 @@ impl RuntimeCore {
                             if Tx::took(f(app.states(), ev, one), one) {
                                 if self.is_node_local_only(i) { one.local_only = true; }
                                 self.pointer.touch.raw.insert_route(token, ContactRoute::Claimed(Box::new(ClaimedContact {
-                                    id, path: path.into_boxed_str(), start_local: local, last_local: local, last_size: size,
+                                    id, path: path.as_str().into(), start_local: local, last_local: local, last_size: size,
                                     last_window: (x, y), last_telemetry: ev_telemetry, handler: f,
                                 })));
                                 if self.kbd.armed_space.is_held() {

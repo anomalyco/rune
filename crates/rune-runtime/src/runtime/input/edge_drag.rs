@@ -15,7 +15,7 @@ use super::*;
 /// with `Mode::Edge` so cancellation always delivers a cancelled `Phase::Up`.
 #[doc(hidden)] pub struct ActiveEdge {
     #[doc(hidden)] pub node: NodeId,
-    #[doc(hidden)] pub path: String,
+    #[doc(hidden)] pub path: types::NodePath,
     #[doc(hidden)] pub edge: SwipeEdge,
     #[doc(hidden)] pub origin: (f32, f32),
     #[doc(hidden)] pub pos: (f32, f32),
@@ -170,7 +170,7 @@ impl RuntimeCore {
                 let d = self.build_edge_drag(i, edge, Phase::Down, origin, pos, false, false, press_mods, [0.0; 2], down_time);
                 self.pointer.touch.active_edge = Some(ActiveEdge {
                     node: id,
-                    path: path.to_string(),
+                    path: path.clone(),
                     edge,
                     origin,
                     pos,
@@ -178,7 +178,7 @@ impl RuntimeCore {
                     vel,
                     handler,
                 });
-                self.frame.queue.push(Action::EdgeDrag(path.to_string(), d));
+                self.frame.queue.push(Action::EdgeDrag(path, d));
             }
             Phase::Move => {
                 let Some((path, press_mods)) = self.pointer.touch.active_edge.as_ref().map(|a| (a.path.clone(), a.last_drag.press_mods)) else { return };
@@ -241,7 +241,7 @@ impl RuntimeCore {
                     let handler = live
                         .and_then(|i| self.tree.nodes[i].handlers.edge_drags.as_deref()?.get(active.edge).map(|(_, f)| f.clone()))
                         .unwrap_or(active.handler);
-                    self.pointer.touch.push_edge_gone(active.path.clone(), handler);
+                    self.pointer.touch.push_edge_gone(active.path.as_str().to_owned(), handler);
                 }
                 self.frame.queue.push(Action::EdgeDrag(active.path, d));
             }
@@ -289,7 +289,7 @@ impl RuntimeCore {
                 }
             }
         };
-        self.pointer.touch.push_edge_gone(active.path.clone(), handler);
+        self.pointer.touch.push_edge_gone(active.path.as_str().to_owned(), handler);
         self.frame.queue.push(Action::EdgeDrag(active.path, d));
         true
     }

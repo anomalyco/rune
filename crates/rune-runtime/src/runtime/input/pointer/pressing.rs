@@ -3,6 +3,14 @@
 use super::*;
 
 impl RuntimeCore {
+    #[inline]
+    fn share_pressing_path(&self, path: &str) -> types::NodePath {
+        self.tree
+            .path_ids
+            .get_key_value(path)
+            .map_or_else(|| types::NodePath::from(path), |(k, _)| k.clone())
+    }
+
     /// Starts passive `El::on_pressing_change` observation for the newly held press, ending any
     /// previously observed press first (for example on ancestor drag claim) and either adopting or
     /// disarming any overlapping Space-release hold.
@@ -24,12 +32,13 @@ impl RuntimeCore {
                     self.tree.nodes[i].id,
                     h.link,
                     h.path.clone(),
+                    self.tree.nodes[i].path.clone(),
                     h.activation,
                     handler,
                     self.tree.nodes[i].pressing_tracks_bounds(),
                 ))
             });
-        let Some((node_id, link, path, activation, handler, tracks_bounds)) = target else {
+        let Some((node_id, link, path, node_path, activation, handler, tracks_bounds)) = target else {
             let _ = self.disarm_space_for_pointer(None);
             return;
         };
@@ -37,7 +46,7 @@ impl RuntimeCore {
         let id = self.pointer.next_pressing_id();
         self.pointer.pressing_observer = Some(Box::new(capture::PressingObserver {
             id,
-            path: path.clone(),
+            path,
             handler,
             activation,
             delivered: adopted,
@@ -49,7 +58,7 @@ impl RuntimeCore {
             self.pointer.note_pressing_queued(id);
             self.frame
                 .queue
-                .push_press(Action::PressingChange(path, true, id), activation);
+                .push_press(Action::PressingChange(node_path, true, id), activation);
         }
     }
 
@@ -58,16 +67,17 @@ impl RuntimeCore {
         let Some(old) = self.pointer.pressing_observer.take() else { return };
         let capture::PressingObserver { id, path, handler, activation, delivered } = *old;
         self.pointer.clear_pressing_bounds(id);
+        let node_path = self.share_pressing_path(&path);
         self.pointer.push_pressing_gone(capture::PressingGone {
             id,
-            path: path.clone(),
+            path,
             handler,
             delivered,
         });
         let queued = self.frame.queue.len();
         let activation = (!observed).then_some(activation).flatten();
         self.pointer.note_pressing_queued(id);
-        self.frame.queue.push_press(Action::PressingChange(path, false, id), activation);
+        self.frame.queue.push_press(Action::PressingChange(node_path, false, id), activation);
         if observed {
             self.frame.queue.observe_since(queued);
         }
@@ -77,15 +87,17 @@ impl RuntimeCore {
     /// into [`crate::El::pressing_tracks_bounds`] crosses in or out of its bounds.
     #[doc(hidden)] pub fn sync_pressing_observer_bounds(&mut self, inside: bool) {
         let Some((id, path)) = self.pointer.update_pressing_bounds(inside) else { return };
+        let node_path = self.share_pressing_path(&path);
         self.pointer.note_pressing_queued(id);
-        self.frame.queue.push_press(Action::PressingChange(path, inside, id), None);
+        self.frame.queue.push_press(Action::PressingChange(node_path, inside, id), None);
     }
 
     /// Follows a held press whose path shifted across an unkeyed ancestor's sibling change,
     /// rebinding any pending `Action::PressingChange` queued for that press as well.
     #[doc(hidden)] pub fn rebind_press_path(&mut self, next: &str) {
         if let Some(id) = self.pointer.rebind_press_path(next) {
-            self.frame.queue.rebind_pressing_change(id, next);
+            let shared = self.share_pressing_path(next);
+            self.frame.queue.rebind_pressing_change(id, &shared);
         }
     }
 
@@ -150,9 +162,10 @@ impl RuntimeCore {
             .collect();
         if let Some(obs) = self.pointer.pressing_observer.take() && obs.delivered {
             let capture::PressingObserver { id, path, handler, delivered, activation: _ } = *obs;
-            let gone = capture::PressingGone { id, path: path.clone(), handler, delivered };
+            let node_path = types::NodePath::from(path.as_str());
+            let gone = capture::PressingGone { id, path, handler, delivered };
             let queued = self.frame.queue.len();
-            self.frame.queue.push_press(Action::PressingChange(path, false, id), None);
+            self.frame.queue.push_press(Action::PressingChange(node_path, false, id), None);
             self.frame.queue.observe_since(queued);
             pending_false.push(gone);
         }

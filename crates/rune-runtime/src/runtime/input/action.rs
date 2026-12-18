@@ -47,7 +47,7 @@ use queue::{handler_name_for, stall_path};
     Hover(types::NodePath),
     HoverChange(types::NodePath, bool),
     /// `El::on_pressing_change`: passive press-ownership observer (path, pressing, press id).
-    PressingChange(String, bool, u64),
+    PressingChange(types::NodePath, bool, u64),
     /// `El::on_selection_change`.
     SelectionChange(String, crate::SelectionChange),
     AtBottom(types::NodePath, bool),
@@ -97,11 +97,11 @@ use queue::{handler_name_for, stall_path};
     },
     Drag(String, Drag, crate::PointerButton),
     /// A held press's drag hearing the pointer again (`Tx::drag_repeat_after`).
-    DragRepeat(String, Drag, crate::PointerButton),
+    DragRepeat(types::NodePath, Drag, crate::PointerButton),
     DragStart(String),
-    DragEnd(String, crate::DragOutcome),
+    DragEnd(types::NodePath, crate::DragOutcome),
     /// A phase of an `El::on_edge_drag` swipe (`runtime/input/edge_drag.rs`).
-    EdgeDrag(String, Drag),
+    EdgeDrag(types::NodePath, Drag),
     LongPress(String, PointerEvent),
     LongPressDrag(String, Drag),
     /// A file drag from another app moved, left, or dropped (`drop_dispatch`).
@@ -123,12 +123,12 @@ use queue::{handler_name_for, stall_path};
     /// phases (`runtime/input/gesture.rs`).
     Wheel(Box<WheelAction>),
     /// A non-modal scrim's `El::wheel_dismiss_below` dismissal on an outside wheel.
-    ScrimWheelDismiss(String),
+    ScrimWheelDismiss(types::NodePath),
     /// An outside wheel that dismissed a modal (`El::modal_wheel_outside`) or non-modal scrim
     /// (`El::wheel_dismiss_below`) and waits for the dismissal to commit and rebuild hit-testing
     /// before routing to what lies under it.
     WheelRepost(Box<WheelRepost>),
-    Gesture(Vec<String>, gesture_dispatch::Gesture),
+    Gesture(Vec<types::NodePath>, gesture_dispatch::Gesture),
     Touch(touch_input::RawTouchAction),
     GestureArena(super::arena::GestureArenaAction),
     Ime(Ime),
@@ -219,12 +219,12 @@ use queue::{handler_name_for, stall_path};
 /// Boxed payload for [`Action::Wheel`].
 #[doc(hidden)] pub struct WheelAction {
     #[doc(hidden)] pub gesture: crate::machine::Attempt,
-    #[doc(hidden)] pub chain: Option<Vec<String>>,
+    #[doc(hidden)] pub chain: Option<Vec<types::NodePath>>,
     #[doc(hidden)] pub ev: crate::WheelEvent,
     #[doc(hidden)] pub phased: bool,
 }
 
-// `Drag` / `DragRepeat` still sit inline (200 B); `Files`, `AppDrag`, `Wheel`, `WheelRepost`,
+// `Drag` still sits inline (200 B; `DragRepeat` uses `NodePath`); `Files`, `AppDrag`, `Wheel`, `WheelRepost`,
 // and `SecondaryRepost` are boxed/packed so `Action` never regresses above 208 B.
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<Action>() <= 208);
@@ -232,12 +232,12 @@ const _: () = assert!(std::mem::size_of::<Action>() <= 208);
 /// What an outside wheel dismissed before [`WheelRepost`] routes to what lies beneath.
 #[doc(hidden)] pub enum WheelRepostTarget {
     Modal {
-        modal: String,
-        outer: Option<String>,
+        modal: types::NodePath,
+        outer: Option<types::NodePath>,
     },
     Scrim {
-        scrim: String,
-        outer: Option<String>,
+        scrim: types::NodePath,
+        outer: Option<types::NodePath>,
     },
 }
 

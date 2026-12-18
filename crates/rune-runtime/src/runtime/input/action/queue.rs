@@ -83,9 +83,12 @@ impl RuntimeCore {
             | Action::Hover(p)
             | Action::HoverChange(p, _)
             | Action::LinkHover(p, ..)
-            | Action::TextHoverOffset(p, ..) => self.path_local_only(p.as_str()),
-            Action::Dismiss(p)
+            | Action::TextHoverOffset(p, ..)
             | Action::ScrimWheelDismiss(p)
+            | Action::DragRepeat(p, ..)
+            | Action::DragEnd(p, _)
+            | Action::EdgeDrag(p, _) => self.path_local_only(p.as_str()),
+            Action::Dismiss(p)
             | Action::ScrollSnap(p, _)
             | Action::GrowthSettled(p)
             | Action::AnimComplete { path: Some(p), .. }
@@ -99,17 +102,14 @@ impl RuntimeCore {
             | Action::LinkSecondary(p, ..)
             | Action::SecondaryPress(p, ..)
             | Action::Drag(p, ..)
-            | Action::DragRepeat(p, ..)
             | Action::DragStart(p)
-            | Action::DragEnd(p, _)
             | Action::LongPress(p, _)
             | Action::LongPressDrag(p, _)
-            | Action::EdgeDrag(p, _)
             | Action::Focus(p, ..)
             | Action::FieldMenu(p, ..)
             | Action::A11y(p, _) => self.path_local_only(p),
             Action::PressingChange(p, _, id) => {
-                self.path_local_only(self.pointer.pressing_path_for(*id).unwrap_or(p))
+                self.path_local_only(self.pointer.pressing_path_for(*id).unwrap_or(p.as_str()))
             }
             Action::GestureArena(ev) => self.path_local_only(&ev.path),
             Action::HandleDrag(..) => self.focused_input_local_only(),
@@ -435,12 +435,12 @@ impl ActionQueue {
     }
 
     /// Updates pending `Action::PressingChange` entries whose held press shifted paths during a commit.
-    #[doc(hidden)] pub fn rebind_pressing_change(&mut self, id: u64, next: &str) {
+    #[doc(hidden)] pub fn rebind_pressing_change(&mut self, id: u64, next: &types::NodePath) {
         for q in &mut self.items {
             if let Action::PressingChange(path, _, qid) = &mut q.action
                 && *qid == id
             {
-                *path = next.to_owned();
+                *path = next.clone();
             }
         }
     }
@@ -585,9 +585,12 @@ impl IntoIterator for ActionQueue {
         | Action::LinkHover(path, ..)
         | Action::TextHoverOffset(path, ..)
         | Action::Visible(path, _)
-        | Action::Intersection(path, _) => Some(path.as_str()),
-        Action::PressingChange(path, ..)
-        | Action::SelectionChange(path, _)
+        | Action::Intersection(path, _)
+        | Action::PressingChange(path, ..)
+        | Action::DragRepeat(path, ..)
+        | Action::DragEnd(path, _)
+        | Action::EdgeDrag(path, _) => Some(path.as_str()),
+        Action::SelectionChange(path, _)
         | Action::Press(path, ..)
         | Action::DoublePress(path, ..)
         | Action::MiddlePress(path, ..)
@@ -597,18 +600,15 @@ impl IntoIterator for ActionQueue {
         | Action::LinkSecondary(path, ..)
         | Action::SecondaryPress(path, ..)
         | Action::Drag(path, ..)
-        | Action::DragRepeat(path, ..)
         | Action::DragStart(path)
-        | Action::DragEnd(path, _)
         | Action::LongPress(path, _)
-        | Action::LongPressDrag(path, _)
-        | Action::EdgeDrag(path, _) => Some(path),
+        | Action::LongPressDrag(path, _) => Some(path),
         Action::Wheel(w) => w
             .chain
             .as_deref()
             .and_then(|c| c.first())
-            .map(String::as_str),
-        Action::Gesture(chain, _) => chain.first().map(String::as_str),
+            .map(types::NodePath::as_str),
+        Action::Gesture(chain, _) => chain.first().map(types::NodePath::as_str),
         Action::AnimComplete { path, .. } => path.as_deref(),
         Action::Touch(ev) => ev.path(),
         Action::GestureArena(ev) => Some(&ev.path),
@@ -719,9 +719,9 @@ impl IntoIterator for ActionQueue {
         | Action::FullyVisibleRows(path, _)
         | Action::VisibleRowsDetail(path, _)
         | Action::Layout(path, _)
-        | Action::ScreenLayout(path, _) => Some(path.as_str()),
+        | Action::ScreenLayout(path, _)
+        | Action::ScrimWheelDismiss(path) => Some(path.as_str()),
         Action::Dismiss(path)
-        | Action::ScrimWheelDismiss(path)
         | Action::ScrollSnap(path, _)
         | Action::GrowthSettled(path)
         | Action::Focus(path, ..)
@@ -756,7 +756,7 @@ impl IntoIterator for ActionQueue {
     open: &mut usize,
 ) -> ActionQueue {
     let mut ended = ended.into_iter().map(|(path, outcome)| Queued {
-        action: Action::DragEnd(path, outcome),
+        action: Action::DragEnd(path.into(), outcome),
         at: None,
         input: true,
         space_suppressed: false,
