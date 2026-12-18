@@ -111,6 +111,101 @@ pub(crate) fn should_restore_on_cover(
     matches!(life, crate::window::Life::Shown { .. }) && life.uncovered() && !minimized_native
 }
 
+/// Whether `life` is a shown, non-minimized window covered solely by `Cover::System` (not
+/// `Cover::Surface`).
+#[cfg(any(target_os = "macos", test))]
+#[inline]
+pub(crate) fn is_system_cover_only(life: crate::window::Life, minimized: bool) -> bool {
+    use crate::window::state::sight::Cover;
+    life.shown() && !minimized && life.covered_by(Cover::System) && !life.covered_by(Cover::Surface)
+}
+
+/// Whether a macOS `RestEffect::GiveBackAll` should immediately shrink `CAMetalLayer` to `1×1`.
+///
+/// Minimized windows, hidden windows (which also shrink via [`HiddenDrawableEvent::Hide`]),
+/// non-`Cover::System` occlusion (such as `Cover::Surface` from `Missed::Occluded`), and
+/// already-rested windows (`Rest::Rested`) shrink immediately. A shown, non-minimized window
+/// transitioning out of `Rest::Drawing` or `Rest::Idle` on `Cover::System` alone defers shrinking
+/// so transient window swaps do not tear down active drawables while runtime/renderer `GiveBackAll`
+/// cleanup and `Three -> Two` demotion still run.
+#[cfg(any(target_os = "macos", test))]
+#[inline]
+pub(crate) fn should_shrink_macos_drawable_on_give_back(
+    life: crate::window::Life,
+    minimized: bool,
+    rest_before: crate::window::Rest,
+) -> bool {
+    if matches!(
+        life,
+        crate::window::Life::Unopened | crate::window::Life::Finished
+    ) {
+        return false;
+    }
+    if minimized || matches!(life, crate::window::Life::Hidden { .. }) {
+        return true;
+    }
+    if !life.shown() || !life.covered() {
+        return false;
+    }
+    !is_system_cover_only(life, minimized) || rest_before == crate::window::Rest::Rested
+}
+
+/// Arms the deferred `Cover::System` shrink deadline, keeping any already-armed deadline so
+/// repeated `Occluded(true)` notifications do not postpone shrinking indefinitely. Returns `None`
+/// if `now + delay` overflows (for example `Duration::MAX`).
+#[cfg(any(target_os = "macos", test))]
+#[inline]
+pub(crate) fn arm_system_cover_shrink(
+    existing: Option<crate::time::Instant>,
+    now: crate::time::Instant,
+    delay: std::time::Duration,
+) -> Option<crate::time::Instant> {
+    existing.or_else(|| now.checked_add(delay))
+}
+
+/// Whether a macOS `covered_frame` tick may shrink `CAMetalLayer` now. Minimized windows and
+/// non-`Cover::System` covers shrink immediately; a shown, non-minimized window covered solely by
+/// `Cover::System` waits until its armed deadline expires so a single queued redraw or wake during
+/// a transient occlusion does not undo the deferred shrink.
+#[cfg(any(target_os = "macos", test))]
+#[inline]
+pub(crate) fn should_shrink_on_covered_frame(
+    life: crate::window::Life,
+    minimized: bool,
+    shrink_at: Option<crate::time::Instant>,
+    now: crate::time::Instant,
+) -> bool {
+    if !is_system_cover_only(life, minimized) {
+        return true;
+    }
+    shrink_at.is_some_and(|due| now >= due)
+}
+
+/// Advances and clears an armed deferred `Cover::System` shrink deadline. Returns `true` once when
+/// the window is still shown, non-minimized, covered solely by `Cover::System`, still `Full`, and
+/// `now >= due`, clearing `shrink_at` either way once no longer pending so callers never spin.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn poll_system_cover_shrink(
+    life: crate::window::Life,
+    minimized: bool,
+    hidden_drawable: HiddenDrawable,
+    shrink_at: &mut Option<crate::time::Instant>,
+    now: crate::time::Instant,
+) -> bool {
+    let Some(due) = *shrink_at else {
+        return false;
+    };
+    if !is_system_cover_only(life, minimized) || hidden_drawable == HiddenDrawable::Shrunk {
+        *shrink_at = None;
+        return false;
+    }
+    if now < due {
+        return false;
+    }
+    *shrink_at = None;
+    true
+}
+
 /// Internal bounded-backoff retry tracker for a pending hidden/minimised `CAMetalLayer` purge.
 ///
 /// Kept separate from the public exhaustive [`HiddenDrawable`] enum. When a checked-out drawable
@@ -191,9 +286,12 @@ mod drain_tests {
 
     use super::{
         DRAIN_INITIAL_RETRY, DRAIN_MAX_RETRY, HiddenDrawable, HiddenDrawableDrain,
-        HiddenDrawableEffect, HiddenDrawableEvent, should_restore_on_cover,
+        HiddenDrawableEffect, HiddenDrawableEvent, arm_system_cover_shrink, is_system_cover_only,
+        poll_system_cover_shrink, should_restore_on_cover,
+        should_shrink_macos_drawable_on_give_back, should_shrink_on_covered_frame,
     };
     use crate::window::Life;
+    use crate::window::state::rest::{REST_AFTER, Rest, RestEffect, RestEvent, step_with_delay};
     use crate::window::state::sight::Cover;
 
     #[test]
@@ -286,6 +384,215 @@ mod drain_tests {
             drain.record_busy_if_idle(now);
             assert_eq!(drain.deadline(), Some(now + DRAIN_INITIAL_RETRY));
         }
+    }
+
+    #[test]
+    fn transient_system_cover_defers_macos_shrink_for_active_and_idle_windows() {
+        let t0 = crate::time::now();
+        let mut system_covered = Life::Unopened;
+        system_covered.show();
+        system_covered.cover(Cover::System, true);
+        let mut surface_covered = Life::Unopened;
+        surface_covered.show();
+        surface_covered.cover(Cover::Surface, true);
+        assert!(is_system_cover_only(system_covered, false));
+        assert!(!is_system_cover_only(system_covered, true));
+        assert!(!is_system_cover_only(surface_covered, false));
+
+        // Active (Drawing) and Idle shown, non-minimized windows transitioning to Cover::System
+        // still emit RestEffect::GiveBackAll and enter Rest::Rested, but must not immediately
+        // shrink the macOS CAMetalLayer drawable.
+        for start_idle in [false, true] {
+            let mut rest = Rest::Rested;
+            let drew = RestEvent::Drew {
+                now: t0,
+                low: false,
+            };
+            assert!(
+                step_with_delay(&mut rest, drew, REST_AFTER)
+                    .into_iter()
+                    .next()
+                    .is_none()
+            );
+            if start_idle {
+                let woke = RestEvent::Woke {
+                    now: t0 + REST_AFTER,
+                };
+                assert_eq!(
+                    step_with_delay(&mut rest, woke, REST_AFTER)
+                        .into_iter()
+                        .collect::<Vec<_>>(),
+                    vec![RestEffect::GiveBackUnused],
+                );
+                assert_eq!(rest, Rest::Idle);
+            } else {
+                assert!(matches!(rest, Rest::Drawing { .. }));
+            }
+            let rest_before = rest;
+            let unseen = step_with_delay(&mut rest, RestEvent::Unseen, REST_AFTER)
+                .into_iter()
+                .collect::<Vec<_>>();
+            assert_eq!(unseen, vec![RestEffect::GiveBackAll]);
+            assert_eq!(rest, Rest::Rested);
+            assert!(!should_shrink_macos_drawable_on_give_back(
+                system_covered,
+                false,
+                rest_before,
+            ));
+
+            // Minimized, Cover::Surface, and Hide still shrink immediately.
+            assert!(should_shrink_macos_drawable_on_give_back(
+                system_covered,
+                true,
+                rest_before,
+            ));
+            assert!(should_shrink_macos_drawable_on_give_back(
+                surface_covered,
+                false,
+                rest_before,
+            ));
+            let mut hidden = Life::Unopened;
+            hidden.show();
+            hidden.hide(|| 1);
+            let hide_shrink = should_shrink_macos_drawable_on_give_back(hidden, false, rest_before);
+            assert!(hide_shrink);
+            let mut hd = HiddenDrawable::Full;
+            let hide_fx = hd
+                .step(HiddenDrawableEvent::Hide)
+                .into_iter()
+                .collect::<Vec<_>>();
+            assert_eq!(hide_fx, vec![HiddenDrawableEffect::Shrink]);
+        }
+
+        // Already-rested GiveBackAll on a shown, covered window still shrinks immediately.
+        let rested_ok =
+            should_shrink_macos_drawable_on_give_back(system_covered, false, Rest::Rested);
+        assert!(rested_ok);
+
+        // Unopened, Finished, and uncovered shown windows never shrink on GiveBackAll.
+        assert!(!should_shrink_macos_drawable_on_give_back(
+            Life::Unopened,
+            false,
+            Rest::Rested
+        ));
+        assert!(!should_shrink_macos_drawable_on_give_back(
+            Life::Unopened,
+            true,
+            Rest::Rested
+        ));
+        let mut shown = Life::Unopened;
+        shown.show();
+        assert!(!should_shrink_macos_drawable_on_give_back(
+            shown,
+            false,
+            Rest::Rested
+        ));
+        assert!(should_shrink_macos_drawable_on_give_back(
+            shown,
+            true,
+            Rest::Rested
+        ));
+        let mut finished = shown;
+        finished.finish();
+        assert!(!should_shrink_macos_drawable_on_give_back(
+            finished,
+            false,
+            Rest::Rested
+        ));
+        assert!(!should_shrink_macos_drawable_on_give_back(
+            finished,
+            true,
+            Rest::Rested
+        ));
+
+        // Single covered_frame tick during transient Cover::System must not shrink before due;
+        // repeated arm calls preserve the original deadline; once due, both covered_frame and
+        // poll_system_cover_shrink shrink once and clear the deadline (no spin).
+        let due = arm_system_cover_shrink(None, t0, REST_AFTER).expect("finite deadline");
+        assert_eq!(due, t0 + REST_AFTER);
+        assert_eq!(
+            arm_system_cover_shrink(Some(due), t0 + Duration::from_millis(500), REST_AFTER),
+            Some(due),
+        );
+        let before_due = t0 + REST_AFTER - Duration::from_millis(1);
+        assert!(!should_shrink_on_covered_frame(
+            system_covered,
+            false,
+            Some(due),
+            before_due
+        ));
+        assert!(!should_shrink_on_covered_frame(
+            system_covered,
+            false,
+            None,
+            before_due
+        ));
+        assert!(should_shrink_on_covered_frame(
+            system_covered,
+            true,
+            Some(due),
+            before_due
+        ));
+        assert!(should_shrink_on_covered_frame(
+            surface_covered,
+            false,
+            Some(due),
+            before_due
+        ));
+        assert!(should_shrink_on_covered_frame(
+            system_covered,
+            false,
+            Some(due),
+            due
+        ));
+
+        let mut shrink_at = Some(due);
+        assert!(!poll_system_cover_shrink(
+            system_covered,
+            false,
+            HiddenDrawable::Full,
+            &mut shrink_at,
+            before_due,
+        ));
+        assert_eq!(shrink_at, Some(due));
+        assert!(poll_system_cover_shrink(
+            system_covered,
+            false,
+            HiddenDrawable::Full,
+            &mut shrink_at,
+            due,
+        ));
+        assert_eq!(shrink_at, None);
+        assert!(!poll_system_cover_shrink(
+            system_covered,
+            false,
+            HiddenDrawable::Full,
+            &mut shrink_at,
+            due,
+        ));
+
+        // Uncovering or already-shrunk state clears the armed deadline without shrinking again.
+        let mut shrink_at = Some(due);
+        assert!(!poll_system_cover_shrink(
+            shown,
+            false,
+            HiddenDrawable::Full,
+            &mut shrink_at,
+            due
+        ));
+        assert_eq!(shrink_at, None);
+        let mut shrink_at = Some(due);
+        assert!(!poll_system_cover_shrink(
+            system_covered,
+            false,
+            HiddenDrawable::Shrunk,
+            &mut shrink_at,
+            due,
+        ));
+        assert_eq!(shrink_at, None);
+
+        // Overflowing delay (Duration::MAX) stays unarmed without panicking.
+        assert_eq!(arm_system_cover_shrink(None, t0, Duration::MAX), None);
     }
 
     #[test]

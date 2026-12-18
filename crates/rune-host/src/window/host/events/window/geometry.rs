@@ -25,7 +25,7 @@ use super::*;
 /// `windowDidChangeOcclusionState:` on Space return or lid wake) should be cleared because the OS
 /// reports the window is neither occluded nor minimized. Leaves non-`Shown` life states and other
 /// cover bits untouched.
-#[cfg_attr(not(any(target_os = "macos", test, feature = "test-hooks")), allow(dead_code))]
+#[cfg(any(target_os = "macos", test))]
 #[inline]
 pub(crate) fn should_clear_stale_system_cover(
     life: crate::window::state::Life,

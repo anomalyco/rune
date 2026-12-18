@@ -43,6 +43,7 @@ impl Win {
 
     #[cfg(target_os = "macos")]
     fn run_hidden_drawable_release(&mut self) -> bool {
+        self.native.system_cover_shrink_at = None;
         let Some(surface) = &self.surface else {
             self.native.hidden_drawable_drain.clear();
             return false;
@@ -74,6 +75,7 @@ impl Win {
     #[cfg(target_os = "macos")]
     pub(crate) fn restore_hidden_drawable_internal(&mut self) -> bool {
         self.native.hidden_drawable_drain.clear();
+        self.native.system_cover_shrink_at = None;
         let mut restored = false;
         for effect in self
             .native

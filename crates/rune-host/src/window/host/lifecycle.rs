@@ -592,6 +592,17 @@ impl Host {
             #[cfg(target_os = "macos")]
             if self.is_minimized_now() {
                 self.shrink_macos_unseen_drawable();
+            } else if !self.launcher()
+                && crate::window::surface::hidden_drawable::is_system_cover_only(self.life, false)
+                && let Some(l) = self.win.as_mut()
+                && l.native.hidden_drawable == crate::window::surface::HiddenDrawable::Full
+            {
+                l.native.system_cover_shrink_at =
+                    crate::window::surface::hidden_drawable::arm_system_cover_shrink(
+                        l.native.system_cover_shrink_at,
+                        crate::time::now(),
+                        self.rest_after,
+                    );
             }
             if close::should_drop_images_on_unseen(self.launcher(), rune_image::gpu_budget_active())
             {
@@ -606,6 +617,10 @@ impl Host {
         self.sync_metal_surface_host_occluded(!live);
         self.app.set_live_visible(live);
         let Some(l) = self.win.as_mut() else { return };
+        #[cfg(target_os = "macos")]
+        {
+            l.native.system_cover_shrink_at = None;
+        }
         sync_chrome_core(self.app.rt_mut(), l, self.chrome, self.titlebar);
         // Rebuild on uncover even when CGDirectDisplayID/NSView* are unchanged; create if missing.
         #[cfg(target_os = "macos")]
@@ -632,11 +647,12 @@ impl Host {
 
     #[doc(hidden)] pub fn rest_step(&mut self, event: RestEvent) {
         #[cfg(target_os = "macos")] if matches!(event, RestEvent::Unseen) { crate::platform::macos::launch::on_window_rest(self.slot as u64); }
+        let rest_before = self.rest;
         for effect in rest::step_with_delay(&mut self.rest, event, self.rest_after) {
             match effect {
                 RestEffect::TrimUnused => self.trim_unused(),
                 RestEffect::GiveBackUnused => self.give_back(false),
-                RestEffect::GiveBackAll => self.give_back(true),
+                RestEffect::GiveBackAll => self.give_back_core(true, false, rest_before),
             }
         }
     }
@@ -683,6 +699,15 @@ impl Host {
     fn give_back(&mut self, all: bool) { self.give_back_with_warning(all, false); }
 
     #[doc(hidden)] pub fn give_back_with_warning(&mut self, all: bool, memory_warning: bool) {
+        self.give_back_core(all, memory_warning, self.rest);
+    }
+
+    fn give_back_core(
+        &mut self,
+        all: bool,
+        memory_warning: bool,
+        rest_before: crate::window::Rest,
+    ) {
         #[cfg(target_os = "macos")]
         self.revoke_metal_pose_lease();
         if let Some(w) = self.win.as_mut() && (all || !crate::window::Presented::is_valid(&w.presented)) {
@@ -714,7 +739,12 @@ impl Host {
                 && p.give_back(all, &mut self.app.rt_mut().text.atlas.resident_caches) { self.app.rt_mut().invalidate(); }
         }
         #[cfg(target_os = "macos")]
-        if !memory_warning { self.on_macos_drawable_rest(all); crate::platform::macos::launch::on_window_rest(self.slot as u64); }
+        if !memory_warning {
+            self.on_macos_drawable_rest_from(all, rest_before);
+            crate::platform::macos::launch::on_window_rest(self.slot as u64);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = rest_before;
         crate::window::rest::maybe_trim_heap();
     }
 

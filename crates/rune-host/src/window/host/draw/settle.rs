@@ -663,9 +663,13 @@ impl Host {
     }
 
     /// Demotes `Three -> Two` on actual `GiveBackUnused`/`GiveBackAll` rest once GPU completion
-    /// drains, and shrinks `CAMetalLayer.drawableSize` to `1×1` on `GiveBackAll` when minimized or
-    /// occluded. Never demotes during active drawing on OS memory-pressure warnings.
+    /// drains, and shrinks `CAMetalLayer.drawableSize` to `1×1` on `GiveBackAll` except transient
+    /// `Cover::System` transitions. Never demotes during active drawing on OS memory warnings.
     #[doc(hidden)] pub fn on_macos_drawable_rest(&mut self, all: bool) {
+        self.on_macos_drawable_rest_from(all, self.rest);
+    }
+    pub(crate) fn on_macos_drawable_rest_from(&mut self, all: bool, prev: crate::window::Rest) {
+        use crate::window::surface::hidden_drawable::should_shrink_macos_drawable_on_give_back as can_shrink;
         use crate::window::surface::launch_drawables::DrawableCountPolicy;
         if can_demote_on_rest(self.rest, false) {
             let wants_demote = self.win.as_ref().is_some_and(|l| l.native.launch_drawables.wants_idle_demote());
@@ -684,7 +688,9 @@ impl Host {
             };
             self.finish_macos_demote(demote_to, pending, can_demote);
         }
-        if all { self.shrink_macos_unseen_drawable(); }
+        if all && can_shrink(self.life, self.is_minimized_now(), prev) {
+            self.shrink_macos_unseen_drawable();
+        }
     }
 
     /// Completes deferred hidden-drawable purge and `Three -> Two` demotion after `Retire::poll_due`.
