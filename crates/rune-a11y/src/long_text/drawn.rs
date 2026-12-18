@@ -270,6 +270,45 @@ pub(crate) fn page_prev_at(text: Text<'_>, state: &DrawnState<'_>, at: usize, pa
     if prev < at { prev } else { text.prev(at, Unit::Character) }
 }
 
+/// Moves `start..end` by `count` pages of `page` lines, clearing `state.upstream_caret` when
+/// normalizing a non-degenerate range so a start already at a page boundary stays on that page.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn move_page_range(
+    text: Text<'_>,
+    state: &mut DrawnState<'_>,
+    start: &mut usize,
+    end: &mut usize,
+    page: usize,
+    count: i32,
+) -> i32 {
+    let degenerate = start == end;
+    let mut cur = if degenerate {
+        text.clamp(*start)
+    } else {
+        state.upstream_caret = false;
+        page_start_at(text, state, *start, page)
+    };
+    let forward = count > 0;
+    let mut moved = 0i32;
+    for _ in 0..count.unsigned_abs() {
+        let next = if forward {
+            page_next_at(text, state, cur, page)
+        } else {
+            page_prev_at(text, state, cur, page)
+        };
+        if next == cur {
+            break;
+        }
+        cur = next;
+        moved = moved.saturating_add(1);
+    }
+    if moved != 0 {
+        *start = cur;
+        *end = if degenerate || cur >= text.len() { cur } else { page_next_at(text, state, cur, page) };
+    }
+    if forward { moved } else { -moved }
+}
+
 /// Spelling state across byte range `a..b`: `Some(true)` = all misspelled, `Some(false)` = all
 /// clean, `None` = mixed.
 pub fn spelling_in_range(

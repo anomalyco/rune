@@ -386,7 +386,7 @@ fn format_run_at_splits_language_spelling_and_direction_and_merges_matching_draw
 
 #[test]
 fn virtualized_long_text_page_navigation_crosses_undrawn_gap_without_stalling() {
-    use super::{page_next_at, page_prev_at, page_start_at};
+    use super::{move_page_range, page_next_at, page_prev_at, page_start_at};
 
     let content = "abcdefghi";
     for upstream in ["0", "1"] {
@@ -493,4 +493,21 @@ fn virtualized_long_text_page_navigation_crosses_undrawn_gap_without_stalling() 
     assert_eq!(page_prev_at(text, &state, 12, 2), 10);
     assert_eq!(page_prev_at(text, &state, 10, 2), 4);
     assert_eq!(page_prev_at(text, &state, 4, 2), 0);
+
+    // Non-degenerate range normalization must use downstream start affinity so repeated
+    // Move(Page, 1) advances [0, 4) -> [4, 10) -> [10, 12) even when upstream_caret stays true.
+    let mut state = state;
+    let (mut s, mut e) = (0usize, 4usize);
+    for (count, want_moved, want_range) in [
+        (0, 0, (0, 4)),
+        (1, 1, (4, 10)),
+        (1, 1, (10, 12)),
+        (-1, -1, (4, 10)),
+        (-1, -1, (0, 4)),
+        (-1, 0, (0, 4)),
+    ] {
+        state.upstream_caret = true;
+        let moved = move_page_range(text, &mut state, &mut s, &mut e, 2, count);
+        assert_eq!((moved, (s, e)), (want_moved, want_range), "count={count}");
+    }
 }

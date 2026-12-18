@@ -649,7 +649,10 @@ impl PlatformRange {
                     }
                     LongNav::Page | LongNav::Format => {
                         let is_page = unit == TextUnit_Page;
-                        let state = crate::long_text::drawn_state(&node, text);
+                        let mut state = crate::long_text::drawn_state(&node, text);
+                        if is_page && start != end {
+                            state.upstream_caret = false;
+                        }
                         *start = long_special_start(text, &node, &state, is_page, *start);
                         *end = long_special_next(text, &node, &state, is_page, *start);
                     }
@@ -702,14 +705,18 @@ impl PlatformRange {
                         }
                         Ok(moved)
                     }
-                    LongNav::Page | LongNav::Format => {
-                        let is_page = unit == TextUnit_Page;
+                    LongNav::Page => {
+                        let mut state = crate::long_text::drawn_state(&node, text);
+                        let page = long_page_size(&node, &state);
+                        Ok(crate::long_text::move_page_range(text, &mut state, start, end, page, count))
+                    }
+                    LongNav::Format => {
                         let state = crate::long_text::drawn_state(&node, text);
-                        let from = if degenerate { *start } else { long_special_start(text, &node, &state, is_page, *start) };
-                        let (at, moved) = long_special_step(text, &node, &state, is_page, from, count);
+                        let from = if degenerate { *start } else { long_special_start(text, &node, &state, false, *start) };
+                        let (at, moved) = long_special_step(text, &node, &state, false, from, count);
                         if moved != 0 {
                             *start = at;
-                            *end = if degenerate || at == text.len() { at } else { long_special_next(text, &node, &state, is_page, at) };
+                            *end = if degenerate || at == text.len() { at } else { long_special_next(text, &node, &state, false, at) };
                         }
                         Ok(moved)
                     }
