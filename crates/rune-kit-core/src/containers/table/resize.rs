@@ -2,10 +2,14 @@
 //! [`TableState`].
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
-use rune::{Drag, Phase};
+use rune::{Direction, Drag, El, Key, KeyEvent, Phase, Tx};
+use rune_headless::split_drag::{DragDirection, SplitKeyConfig, SplitKeyOutcome, step_key};
 use rune_headless::table::{self as htable, ColumnResizeDrag};
 
+use super::fit::ResizeEndFn;
+use super::view::GetMutFn;
 use super::{TableColumn, TableState};
 
 /// How dragging a resizable column header divider distributes width changes in [`super::Table`].
@@ -40,6 +44,12 @@ pub(super) struct ResizeDrag {
 pub(super) struct ResizeEnd {
     pub(super) left: Option<(String, f32)>,
     pub(super) right: Option<(String, f32)>,
+}
+
+impl ResizeEnd {
+    pub(super) fn is_empty(&self) -> bool {
+        self.left.is_none() && self.right.is_none()
+    }
 }
 
 fn drag_matches_columns(
@@ -123,49 +133,302 @@ fn apply_resize_step(
     right: Option<&TableColumn>,
     dx: f32,
 ) {
-    match (&drag.right, right) {
+    let r_info = match (&drag.right, right) {
         (Some(r_drag), Some(r_col)) if r_drag.id == r_col.id => {
+            Some((r_col, r_drag.from, r_drag.restore))
+        }
+        _ => None,
+    };
+    apply_resize_delta(widths, left, drag.left.from, drag.left.restore, r_info, dx);
+}
+
+/// Default fine step in points for keyboard and assistive-technology column resizing.
+pub(super) const KEYBOARD_RESIZE_STEP: f32 = 16.0;
+/// Default coarse (`Shift+Arrow`) step in points for keyboard column resizing.
+pub(super) const KEYBOARD_RESIZE_COARSE_STEP: f32 = 64.0;
+
+#[derive(Clone, Debug, PartialEq)]
+struct KeyResizeCol {
+    id: String,
+    focus_restore: Option<f32>,
+    committed_restore: Option<f32>,
+    from: f32,
+}
+
+/// Active keyboard column-resize session tracked while a focused divider is being adjusted.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct KeyResizeSession {
+    left: KeyResizeCol,
+    right: Option<KeyResizeCol>,
+    dirty: bool,
+    changed_since_focus: bool,
+}
+
+fn session_matches(
+    session: &KeyResizeSession,
+    left: &TableColumn,
+    right: Option<&TableColumn>,
+) -> bool {
+    if session.left.id != left.id || !left.resizable {
+        return false;
+    }
+    match (&session.right, right) {
+        (Some(r_s), Some(r_c)) => r_s.id == r_c.id && r_c.resizable,
+        (None, None) => true,
+        (Some(_), None) | (None, Some(_)) => false,
+    }
+}
+
+fn apply_resize_delta(
+    widths: &mut HashMap<String, f32>,
+    left: &TableColumn,
+    left_from: f32,
+    left_restore: Option<f32>,
+    right: Option<(&TableColumn, f32, Option<f32>)>,
+    dx: f32,
+) {
+    match right {
+        Some((r_col, right_from, right_restore)) => {
             let delta = pair_resize_delta(
-                drag.left.from,
-                left.min,
-                left.max,
-                r_drag.from,
-                r_col.min,
-                r_col.max,
-                dx,
+                left_from, left.min, left.max, right_from, r_col.min, r_col.max, dx,
             );
             if delta == 0.0 {
-                restore_width_in_place(widths, &drag.left.id, drag.left.restore);
-                restore_width_in_place(widths, &r_drag.id, r_drag.restore);
+                restore_width_in_place(widths, &left.id, left_restore);
+                restore_width_in_place(widths, &r_col.id, right_restore);
                 return;
             }
             let (lw, rw) = clamp_pair_resize(
-                drag.left.from,
-                left.min,
-                left.max,
-                r_drag.from,
-                r_col.min,
-                r_col.max,
-                delta,
+                left_from, left.min, left.max, right_from, r_col.min, r_col.max, delta,
             );
-            if lw == drag.left.from && rw == r_drag.from {
-                restore_width_in_place(widths, &drag.left.id, drag.left.restore);
-                restore_width_in_place(widths, &r_drag.id, r_drag.restore);
+            if lw == left_from && rw == right_from {
+                restore_width_in_place(widths, &left.id, left_restore);
+                restore_width_in_place(widths, &r_col.id, right_restore);
                 return;
             }
-            set_width_in_place(widths, &drag.left.id, lw);
-            set_width_in_place(widths, &r_drag.id, rw);
+            set_width_in_place(widths, &left.id, lw);
+            set_width_in_place(widths, &r_col.id, rw);
         }
-        _ => {
+        None => {
             let dx = if dx.is_finite() { dx } else { 0.0 };
-            let lw = htable::clamp_column_width(drag.left.from + dx, left.min, left.max);
-            if lw == drag.left.from {
-                restore_width_in_place(widths, &drag.left.id, drag.left.restore);
+            let lw = htable::clamp_column_width(left_from + dx, left.min, left.max);
+            if lw == left_from {
+                restore_width_in_place(widths, &left.id, left_restore);
             } else {
-                set_width_in_place(widths, &drag.left.id, lw);
+                set_width_in_place(widths, &left.id, lw);
             }
         }
     }
+}
+
+fn emit_resize_end<S>(
+    on_resize_end: &Option<ResizeEndFn<S>>,
+    s: &mut S,
+    end: &ResizeEnd,
+    tx: &mut Tx,
+) {
+    let Some(f) = on_resize_end else { return };
+    let mut buf: [(&str, f32); 2] = [("", 0.0); 2];
+    let mut n = 0;
+    if let Some((ref id, w)) = end.left {
+        buf[n] = (id.as_str(), w);
+        n += 1;
+    }
+    if let Some((ref id, w)) = end.right {
+        buf[n] = (id.as_str(), w);
+        n += 1;
+    }
+    if n > 0 {
+        f(s, &buf[..n], tx);
+    }
+}
+
+/// Attaches drag, double-click fit/reset, assistive-technology range actions, and (when
+/// `keyboard_resize` is enabled) focusable keyboard resize handlers to a header divider.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn bind_resize_handle<S: 'static>(
+    handle: El,
+    columns: Rc<[TableColumn]>,
+    left_idx: usize,
+    right_idx: Option<usize>,
+    keyboard_resize: bool,
+    get_mut: GetMutFn<S>,
+    on_resize_end: Option<ResizeEndFn<S>>,
+    run_fit: Rc<dyn Fn(&mut S, &mut Tx)>,
+) -> El {
+    let mut handle = handle.on_drag({
+        let cols = Rc::clone(&columns);
+        let get_mut = get_mut.clone();
+        let on_resize_end = on_resize_end.clone();
+        move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
+            let left = &cols[left_idx];
+            let right = right_idx.map(|ri| &cols[ri]);
+            let end = {
+                let Some(st) = get_mut(s) else { return };
+                st.resize_drag(left, right, d)
+            };
+            emit_resize_end(&on_resize_end, s, &end, tx);
+        }
+    });
+    handle = handle.on_double_press({
+        let run_fit = Rc::clone(&run_fit);
+        move |s: &mut S, tx: &mut Tx| run_fit(s, tx)
+    });
+    handle = handle.on_step({
+        let cols = Rc::clone(&columns);
+        let get_mut = get_mut.clone();
+        let on_resize_end = on_resize_end.clone();
+        move |s: &mut S, steps: i32, tx: &mut Tx| {
+            let left = &cols[left_idx];
+            let right = right_idx.map(|ri| &cols[ri]);
+            let end = {
+                let Some(st) = get_mut(s) else { return };
+                let (current, _, _) = st.resize_range(left, right);
+                st.apply_assistive_resize(
+                    left,
+                    right,
+                    current + steps as f32 * KEYBOARD_RESIZE_STEP,
+                )
+            };
+            if end.is_empty() {
+                tx.live_only();
+            } else {
+                emit_resize_end(&on_resize_end, s, &end, tx);
+            }
+        }
+    });
+    handle = handle.on_step_limit({
+        let cols = Rc::clone(&columns);
+        let get_mut = get_mut.clone();
+        let on_resize_end = on_resize_end.clone();
+        move |s: &mut S, to_max: bool, tx: &mut Tx| {
+            let left = &cols[left_idx];
+            let right = right_idx.map(|ri| &cols[ri]);
+            let end = {
+                let Some(st) = get_mut(s) else { return };
+                let (_, lo, hi) = st.resize_range(left, right);
+                let target = if to_max { hi } else { lo };
+                if target.is_finite() {
+                    st.apply_assistive_resize(left, right, target)
+                } else {
+                    ResizeEnd::default()
+                }
+            };
+            if end.is_empty() {
+                tx.live_only();
+            } else {
+                emit_resize_end(&on_resize_end, s, &end, tx);
+            }
+        }
+    });
+    handle = handle.on_set_value({
+        let cols = Rc::clone(&columns);
+        let get_mut = get_mut.clone();
+        let on_resize_end = on_resize_end.clone();
+        move |s: &mut S, value: f64, tx: &mut Tx| {
+            let left = &cols[left_idx];
+            let right = right_idx.map(|ri| &cols[ri]);
+            let end = if value.is_finite() {
+                let Some(st) = get_mut(s) else { return };
+                st.apply_assistive_resize(left, right, value as f32)
+            } else {
+                ResizeEnd::default()
+            };
+            if end.is_empty() {
+                tx.live_only();
+            } else {
+                emit_resize_end(&on_resize_end, s, &end, tx);
+            }
+        }
+    });
+    if !keyboard_resize {
+        return handle;
+    }
+    handle = handle.on_key({
+        let cols = Rc::clone(&columns);
+        let get_mut = get_mut.clone();
+        move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
+            let left = &cols[left_idx];
+            let right = right_idx.map(|ri| &cols[ri]);
+            let no_mods =
+                !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.logo && !ev.mods.shift;
+            if no_mods && (ev.key == Key::Enter || matches!(&ev.key, Key::Text(t) if t == " ")) {
+                if tx.key_repeat() {
+                    tx.live_only();
+                } else {
+                    if let Some(st) = get_mut(s) {
+                        st.clear_key_resize(&left.id, right.map(|r| r.id.as_str()));
+                    }
+                    run_fit(s, tx);
+                }
+                return true;
+            }
+            if no_mods && ev.key == Key::Escape {
+                let Some(st) = get_mut(s) else { return false };
+                return st.cancel_key_resize(left, right);
+            }
+            let Some(st) = get_mut(s) else { return false };
+            let (current, lo, hi) = st.resize_range(left, right);
+            let dir = DragDirection::from_reversed(tx.key_direction() == Direction::Rtl);
+            let cfg = SplitKeyConfig::horizontal(
+                dir,
+                KEYBOARD_RESIZE_STEP,
+                KEYBOARD_RESIZE_COARSE_STEP,
+                lo,
+                hi,
+            )
+            .home(lo)
+            .end(hi);
+            match step_key(current, ev, &cfg) {
+                SplitKeyOutcome::Unhandled => false,
+                SplitKeyOutcome::Set { value, changed } => {
+                    if !changed || !st.step_key_resize(left, right, value) {
+                        tx.live_only();
+                    }
+                    true
+                }
+            }
+        }
+    });
+    handle = handle.on_key_up({
+        let cols = Rc::clone(&columns);
+        let get_mut = get_mut.clone();
+        let on_resize_end = on_resize_end.clone();
+        move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
+            if !matches!(ev.key, Key::Left | Key::Right | Key::Home | Key::End) {
+                return false;
+            }
+            let left = &cols[left_idx];
+            let right = right_idx.map(|ri| &cols[ri]);
+            let end = {
+                let Some(st) = get_mut(s) else { return false };
+                st.commit_key_resize(left, right)
+            };
+            if end.is_empty() {
+                tx.live_only();
+                return false;
+            }
+            emit_resize_end(&on_resize_end, s, &end, tx);
+            true
+        }
+    });
+    handle.on_focus_change(move |s: &mut S, focused: bool, tx: &mut Tx| {
+        let left = &columns[left_idx];
+        let right = right_idx.map(|ri| &columns[ri]);
+        let end = {
+            let Some(st) = get_mut(s) else { return };
+            if focused {
+                st.begin_key_resize(left, right);
+                tx.live_only();
+                return;
+            }
+            st.end_key_resize(left, right)
+        };
+        if end.is_empty() {
+            tx.live_only();
+        } else {
+            emit_resize_end(&on_resize_end, s, &end, tx);
+        }
+    })
 }
 
 impl TableState {
@@ -229,6 +492,213 @@ impl TableState {
         }
     }
 
+    /// Current width and effective achievable `(min, max)` bounds in points for `left` (accounting
+    /// for `right`'s bounds in [`ColumnResizeMode::Pair`]).
+    pub(super) fn resize_range(
+        &self,
+        left: &TableColumn,
+        right: Option<&TableColumn>,
+    ) -> (f32, f32, f32) {
+        let current = self.resize_start_width(left);
+        let l_max = left.max.max(left.min);
+        let Some(r) = right else {
+            return (current, left.min, l_max);
+        };
+        let r_cur = self.resize_start_width(r);
+        let r_max = r.max.max(r.min);
+        let min_delta = (left.min - current).max(r_cur - r_max);
+        let max_delta = (l_max - current).min(r_cur - r.min);
+        if min_delta <= max_delta {
+            let lo = htable::clamp_column_width(current + min_delta, left.min, l_max);
+            let hi = htable::clamp_column_width(current + max_delta, left.min, l_max);
+            (current.clamp(lo, hi), lo, hi)
+        } else {
+            (current, current, current)
+        }
+    }
+
+    pub(super) fn begin_key_resize(&mut self, left: &TableColumn, right: Option<&TableColumn>) {
+        if self.resize.is_held() || !left.resizable {
+            return;
+        }
+        let make = |c: &TableColumn| {
+            let restore = self.column_width(&c.id);
+            KeyResizeCol {
+                id: c.id.clone(),
+                focus_restore: restore,
+                committed_restore: restore,
+                from: self.resize_start_width(c),
+            }
+        };
+        self.key_resize = Some(KeyResizeSession {
+            left: make(left),
+            right: right.map(make),
+            dirty: false,
+            changed_since_focus: false,
+        });
+    }
+
+    pub(super) fn step_key_resize(
+        &mut self,
+        left: &TableColumn,
+        right: Option<&TableColumn>,
+        target_left: f32,
+    ) -> bool {
+        if self.resize.is_held() || !left.resizable || !target_left.is_finite() {
+            return false;
+        }
+        if !self
+            .key_resize
+            .as_ref()
+            .is_some_and(|s| session_matches(s, left, right))
+        {
+            self.begin_key_resize(left, right);
+        }
+        let before_l = self.column_width(&left.id);
+        let before_r = right.and_then(|r| self.column_width(&r.id));
+        let Some(session) = self.key_resize.as_ref() else {
+            return false;
+        };
+        let (l_from, l_restore) = (session.left.from, session.left.focus_restore);
+        let r_info = session.right.as_ref().map(|r| (r.from, r.focus_restore));
+        apply_resize_delta(
+            &mut self.widths,
+            left,
+            l_from,
+            l_restore,
+            right.zip(r_info).map(|(rc, (rf, rr))| (rc, rf, rr)),
+            target_left - l_from,
+        );
+        let changed = self.column_width(&left.id) != before_l
+            || right.and_then(|r| self.column_width(&r.id)) != before_r;
+        if changed && let Some(session) = self.key_resize.as_mut() {
+            session.dirty = true;
+            session.changed_since_focus = true;
+        }
+        changed
+    }
+
+    pub(super) fn commit_key_resize(
+        &mut self,
+        left: &TableColumn,
+        right: Option<&TableColumn>,
+    ) -> ResizeEnd {
+        let Some(session) = self.key_resize.as_mut() else {
+            return ResizeEnd::default();
+        };
+        if !session.dirty || !session_matches(session, left, right) {
+            return ResizeEnd::default();
+        }
+        session.dirty = false;
+        let diff = |widths: &HashMap<String, f32>, col: &mut KeyResizeCol| {
+            let after = widths.get(&col.id).copied();
+            if after != col.committed_restore {
+                col.committed_restore = after;
+                Some((col.id.clone(), after.unwrap_or(col.from)))
+            } else {
+                None
+            }
+        };
+        let left_end = diff(&self.widths, &mut session.left);
+        let right_end = session.right.as_mut().and_then(|r| diff(&self.widths, r));
+        ResizeEnd {
+            left: left_end,
+            right: right_end,
+        }
+    }
+
+    pub(super) fn end_key_resize(
+        &mut self,
+        left: &TableColumn,
+        right: Option<&TableColumn>,
+    ) -> ResizeEnd {
+        if !self
+            .key_resize
+            .as_ref()
+            .is_some_and(|s| session_matches(s, left, right))
+        {
+            return ResizeEnd::default();
+        }
+        let end = self.commit_key_resize(left, right);
+        self.key_resize = None;
+        end
+    }
+
+    pub(super) fn cancel_key_resize(
+        &mut self,
+        left: &TableColumn,
+        right: Option<&TableColumn>,
+    ) -> bool {
+        let Some(session) = self.key_resize.as_mut() else {
+            return false;
+        };
+        if !session.changed_since_focus || !session_matches(session, left, right) {
+            return false;
+        }
+        restore_width_in_place(
+            &mut self.widths,
+            &session.left.id,
+            session.left.focus_restore,
+        );
+        session.left.committed_restore = session.left.focus_restore;
+        if let Some(r) = &mut session.right {
+            restore_width_in_place(&mut self.widths, &r.id, r.focus_restore);
+            r.committed_restore = r.focus_restore;
+        }
+        session.dirty = false;
+        session.changed_since_focus = false;
+        true
+    }
+
+    pub(super) fn clear_key_resize(&mut self, left_id: &str, right_id: Option<&str>) {
+        if self.key_resize.as_ref().is_some_and(|s| {
+            s.left.id == left_id && s.right.as_ref().map(|r| r.id.as_str()) == right_id
+        }) {
+            self.key_resize = None;
+        }
+    }
+
+    pub(super) fn apply_assistive_resize(
+        &mut self,
+        left: &TableColumn,
+        right: Option<&TableColumn>,
+        target_left: f32,
+    ) -> ResizeEnd {
+        if self.resize.is_held() || !left.resizable || !target_left.is_finite() {
+            return ResizeEnd::default();
+        }
+        let l_from = self.resize_start_width(left);
+        let l_restore = self.column_width(&left.id);
+        let r_info = right.map(|r| (r, self.resize_start_width(r), self.column_width(&r.id)));
+        apply_resize_delta(
+            &mut self.widths,
+            left,
+            l_from,
+            l_restore,
+            r_info,
+            target_left - l_from,
+        );
+        let changed = |id: &str, restore: Option<f32>, from: f32| {
+            let after = self.column_width(id);
+            if after != restore {
+                Some(after.unwrap_or(from))
+            } else {
+                None
+            }
+        };
+        let left_end = changed(&left.id, l_restore, l_from).map(|w| (left.id.clone(), w));
+        let right_end =
+            r_info.and_then(|(r, rf, rr)| changed(&r.id, rr, rf).map(|w| (r.id.clone(), w)));
+        let end = ResizeEnd {
+            left: left_end,
+            right: right_end,
+        };
+        if !end.is_empty() {
+            self.clear_key_resize(&left.id, right.map(|r| r.id.as_str()));
+        }
+        end
+    }
+
     pub(super) fn resize_drag(
         &mut self,
         left: &TableColumn,
@@ -247,6 +717,7 @@ impl TableState {
                     restore: self.column_width(&r.id),
                     from: self.resize_start_width(r),
                 });
+                self.key_resize = None;
                 self.resize.press(
                     ResizeDrag { left: left_drag, right: right_drag, moved: false },
                     Some(d.window_point()),

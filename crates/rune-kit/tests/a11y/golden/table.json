@@ -14,8 +14,19 @@
               ],
               "children": [
                 {
+                  "actions": [
+                    "increment",
+                    "decrement"
+                  ],
                   "key": "resize",
                   "name": "Resize Name",
+                  "orientation": "vertical",
+                  "range": [
+                    410.0,
+                    48.0,
+                    null,
+                    16.0
+                  ],
                   "role": "splitter"
                 }
               ],

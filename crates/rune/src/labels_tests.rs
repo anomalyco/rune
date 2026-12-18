@@ -31,6 +31,11 @@ fn kit_label_defaults_and_overrides() {
     assert_eq!(label(Label::CollapseFold(12)), "Collapse fold at line 12");
     assert_eq!(label(Label::TextInput), "Text input");
     assert_eq!(label(Label::PasswordInput), "Password input");
+    assert_eq!(label(Label::ResizeColumn("Name")), "Resize Name");
+    assert_eq!(
+        label(Label::ResizeColumnHint),
+        "Drag, or use Left and Right arrow keys; Enter fits or resets"
+    );
     assert_eq!(label(Label::Key("Ctrl")), "Ctrl");
     assert_eq!(label(Label::SpellingAndGrammar), "Spelling and Grammar");
     assert_eq!(label(Label::CheckSpellingWhileTyping), "Check Spelling While Typing");
@@ -64,6 +69,8 @@ fn kit_label_defaults_and_overrides() {
         Label::CollapseFold(line) => Some(format!("Zeile {line} einklappen")),
         Label::TextInput => Some("Texteingabe".into()),
         Label::PasswordInput => Some("Passworteingabe".into()),
+        Label::ResizeColumn(col) => Some(format!("Spalte {col} ändern")),
+        Label::ResizeColumnHint => Some("Ziehen oder Pfeiltasten verwenden".into()),
         _ => None,
     });
 
@@ -91,6 +98,11 @@ fn kit_label_defaults_and_overrides() {
     assert_eq!(label(Label::CollapseFold(12)), "Zeile 12 einklappen");
     assert_eq!(label(Label::TextInput), "Texteingabe");
     assert_eq!(label(Label::PasswordInput), "Passworteingabe");
+    assert_eq!(label(Label::ResizeColumn("Name")), "Spalte Name ändern");
+    assert_eq!(
+        label(Label::ResizeColumnHint),
+        "Ziehen oder Pfeiltasten verwenden"
+    );
 }
 
 #[test]

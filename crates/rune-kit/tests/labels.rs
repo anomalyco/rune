@@ -1,14 +1,16 @@
 //! Tests that rune-kit's default accessible names and `TabWords` resolve through
 //! `rune::set_labels`, while names set explicitly on a component still win.
 
+use std::borrow::Cow;
 use std::sync::{Mutex, MutexGuard};
 
 use rune::{Cx, El, Env, Label, Runtime, TextEdit, col, el};
 use rune_kit::shell::{RowStatus, TabItem, TabItemStatus, TabOrientation, TabWords};
 use rune_kit::{
-    CodeEditor, CodeView, Combobox, ComboboxEvent, ComboboxOption, ComboboxState, Dialog, FindBar,
-    FoldLabel, FoldRange, ImageZoom, Kit, LineNumberGutter, Loader, Popover, Preview, SidebarRow,
-    Spinner, Stage, StageZoom, TabStrip, TextField, TextInput, Toast, root,
+    Cell, CodeEditor, CodeView, Combobox, ComboboxEvent, ComboboxOption, ComboboxState, Dialog,
+    FindBar, FoldLabel, FoldRange, ImageZoom, Kit, LineNumberGutter, Loader, Popover, Preview,
+    SidebarRow, Spinner, Stage, StageZoom, TabStrip, Table, TableColumn, TableState, TextField,
+    TextInput, Toast, root,
 };
 
 struct LabelsReset(#[allow(dead_code)] MutexGuard<'static, ()>);
@@ -469,4 +471,83 @@ fn code_editor_fold_labels_follow_set_labels_and_respect_overrides() {
     assert_eq!(in_host("cv-cus", "fold-2").as_deref(), Some("Eigener Ausklapp 22"));
     assert_eq!(in_host("lng-def", "fold-0").as_deref(), Some("Zeile 30 einklappen"));
     assert_eq!(in_host("lng-def", "fold-2").as_deref(), Some("Zeile 32 ausklappen"));
+}
+
+#[test]
+fn table_resize_handle_follows_set_labels_and_column_label() {
+    let _lock = lock_labels();
+
+    struct S {
+        table: TableState,
+        keyboard_resize: bool,
+    }
+
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let k = Kit::neutral(false);
+        col().size(480.0, 240.0).child(
+            Table::new(
+                |s: &S| &s.table,
+                |s: &mut S| &mut s.table,
+                |_| 2,
+                |_, i| Cow::Owned(format!("r{i}")),
+            )
+            .keyboard_resize(s.keyboard_resize)
+            .column(TableColumn::new("name", "Název").width(160.0))
+            .column(TableColumn::new("num", "#").label("Row").width(80.0))
+            .cell(|_, i, c| Cell::text(format!("{c}-{i}")))
+            .build(s, &k)
+            .h(240.0),
+        )
+    }
+
+    fn find_splitter<'a>(
+        v: &'a rune::rune_json::Value,
+        name: &str,
+    ) -> Option<&'a rune::rune_json::Value> {
+        if v["role"] == "splitter" && v["name"] == name {
+            return Some(v);
+        }
+        v["children"]
+            .as_array()?
+            .iter()
+            .find_map(|c| find_splitter(c, name))
+    }
+
+    let mut rt = Runtime::new(
+        S {
+            table: TableState::new(),
+            keyboard_resize: true,
+        },
+        view,
+        (480.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let tree = rt.accessibility_json();
+    let en = find_splitter(&tree, "Resize Název").expect("default English label");
+    assert_eq!(en["orientation"], "vertical");
+    assert_eq!(
+        en["description"],
+        "Drag, or use Left and Right arrow keys; Enter fits or resets"
+    );
+    assert!(find_splitter(&tree, "Resize Row").is_some());
+
+    rune::set_labels(|l| match l {
+        Label::ResizeColumn(col) => Some(format!("Změnit šířku sloupce {col}")),
+        Label::ResizeColumnHint => Some("Táhněte nebo použijte šipky".into()),
+        _ => None,
+    });
+    rt.update(|_, _| {});
+    rt.frame(1.0 / 60.0);
+    let tree = rt.accessibility_json();
+    let cs = find_splitter(&tree, "Změnit šířku sloupce Název").expect("localized label");
+    assert_eq!(cs["description"], "Táhněte nebo použijte šipky");
+    assert!(find_splitter(&tree, "Změnit šířku sloupce Row").is_some());
+
+    // Hint description is omitted when keyboard_resize is false.
+    rt.update(|s, _| s.keyboard_resize = false);
+    rt.frame(2.0 / 60.0);
+    let tree = rt.accessibility_json();
+    let no_hint = find_splitter(&tree, "Změnit šířku sloupce Název").expect("localized no-hint");
+    assert!(no_hint.get("description").is_none());
 }

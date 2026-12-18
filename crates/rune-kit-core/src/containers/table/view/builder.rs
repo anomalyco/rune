@@ -30,7 +30,7 @@ impl<S: 'static> Table<S> {
         Table {
             core: TableCore {
                 columns: Vec::new(), header_els: HashMap::new(), zebra: false, stick_bottom: false,
-                cursor_outline: true, scroll_wide: false, resize_mode: ColumnResizeMode::Pair, scroll_bar: ViewportScrollBar::None,
+                cursor_outline: true, scroll_wide: false, resize_mode: ColumnResizeMode::Pair, keyboard_resize: false, scroll_bar: ViewportScrollBar::None,
                 scroll_fade: None, selectable_cells: false, virtual_columns: false, frozen_columns: 0,
                 frozen_trailing_columns: 0, virtual_overscan: None, auto_row_height: false,
                 tree_column: None, tree_indent: DEFAULT_TREE_INDENT, style: None, name: None,
@@ -273,6 +273,16 @@ impl<S: 'static> Table<S> {
         /// divider should widen or narrow only its own column and shift subsequent columns rather
         /// than trading width with the right neighbour.
         [set] resize_mode(mode: ColumnResizeMode) => core.resize_mode;
+        /// Makes resizable column header dividers keyboard Tab stops with a visible focus ring
+        /// (default `false`, matching `SplitPane::tab_stop` and `SplitView::grip_tab_stop`;
+        /// assistive technology can still inspect and step column widths via range actions).
+        ///
+        /// While a divider is focused, `Left`/`Right` resize by 16 points (`Shift` + arrow by 64
+        /// points), mirroring under RTL; `Home`/`End` jump to the clamped minimum and finite
+        /// maximum width; `Enter`/`Space` fit to content or reset (matching double-click); and
+        /// `Escape` restores the widths from when the divider gained focus. Committed keyboard
+        /// changes invoke [`Self::on_column_resize_end`] once on key release or blur.
+        [set] keyboard_resize(on: bool) => core.keyboard_resize;
         /// Fades the table's internal scroll viewport edges where content is hidden under them,
         /// forwarding `fade` to [`El::scroll_fade`](rune::El::scroll_fade) before any scroll bars
         /// wrap it (off by default).

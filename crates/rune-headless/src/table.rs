@@ -39,7 +39,7 @@ pub use tsv::{format_tsv, format_tsv_range, parse_tsv, plan_tsv_paste, plan_tsv_
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
-use rune::{Direction, Drag, El, Key, KeyEvent, Mods, Phase};
+use rune::{Direction, Drag, El, Key, KeyEvent, Mods, Orientation, Phase};
 
 use crate::Grip;
 use crate::nonblank;
@@ -571,9 +571,13 @@ pub fn aria_cell_selected(
     e
 }
 
-/// Decorates a column-edge resize handle with `role="separator"` and `"Resize {column_label}"`.
+/// Decorates a column-edge resize handle with `role="separator"`, vertical orientation, and the
+/// localized [`rune::Label::ResizeColumn`] name for `column_label` (English:
+/// `"Resize {column_label}"`).
 pub fn aria_resize_handle(el: El, column_label: &str) -> El {
-    el.role("separator").label(["Resize ", column_label].concat())
+    el.role("separator")
+        .orientation(Orientation::Vertical)
+        .label(rune::labels::label(rune::Label::ResizeColumn(column_label)))
 }
 
 #[cfg(test)]
