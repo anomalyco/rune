@@ -663,10 +663,17 @@ macro_rules! stub_voids {
         #[doc(hidden)] pub boxes: Rc<[[f32; 4]]>,
     }
 
+    #[derive(Debug)]
+    #[doc(hidden)] pub struct FieldSelectionBoundsCache;
+
     impl crate::runtime::layout_read::LayoutSeen {
         #[inline]
         #[doc(hidden)] pub fn clear_field_selection_cache(&self) {
             *self.field_selection_cache.borrow_mut() = None;
+        }
+        #[inline]
+        #[doc(hidden)] pub fn clear_field_selection_bounds_cache(&self) {
+            *self.field_selection_bounds_cache.borrow_mut() = None;
         }
         #[inline]
         #[doc(hidden)] pub fn note_field_selection_seen_updated(&mut self) {}
@@ -675,9 +682,25 @@ macro_rules! stub_voids {
             *self.field_selection_cache.get_mut() = None;
         }
         #[inline]
+        #[doc(hidden)] pub fn drop_field_selection_bounds_cache(&mut self) {
+            *self.field_selection_bounds_cache.get_mut() = None;
+        }
+        #[inline]
+        #[doc(hidden)] pub fn field_selection_bounds_cache_bytes(&self) -> usize {
+            0
+        }
+        #[inline]
         #[doc(hidden)] pub fn field_selection_changed_for_keys<'a>(
             &self,
             _now: &FieldSelection,
+            _keys: impl Iterator<Item = &'a str>,
+        ) -> bool {
+            false
+        }
+        #[inline]
+        #[doc(hidden)] pub fn field_selection_bounds_changed_for_keys<'a>(
+            &self,
+            _now: &FieldSelectionBounds,
             _keys: impl Iterator<Item = &'a str>,
         ) -> bool {
             false

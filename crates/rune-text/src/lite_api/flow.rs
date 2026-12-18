@@ -20,6 +20,22 @@ use super::paragraphs::{BlockLine, Hit, Paragraph, ParagraphLayout};
 use super::span::{PillChip, Span, SpanProof};
 use super::styles::{LineHeightMode, SpanBoxRun, TextDecoration};
 
+#[derive(Clone, Debug, Default)]
+#[doc(hidden)]
+pub struct RangeBoundsCache;
+#[derive(Clone, Copy, Debug)]
+#[doc(hidden)] pub struct RangeEdgeBounds { #[doc(hidden)] pub bounds: BoundingBox }
+impl RangeEdgeBounds {
+    #[inline] #[doc(hidden)] pub fn union_disjoint(self, _other: Self) -> Self { self }
+    #[inline] #[doc(hidden)] pub fn project_exact(&self, _ox: f32, _oy: f32, _s: f32) -> Option<[f32; 4]> { None }
+}
+
+impl RangeBoundsCache {
+    #[inline]
+    #[doc(hidden)]
+    pub fn heap_bytes(&self) -> usize { 0 }
+}
+
 fn empty_broken() -> &'static BrokenParagraph {
     static EMPTY: OnceLock<BrokenParagraph> = OnceLock::new();
     EMPTY.get_or_init(BrokenParagraph::empty)
@@ -315,6 +331,11 @@ impl<'a> TextFlow<'a> {
         }
     }
     pub fn range_boxes(self, _a: usize, _b: usize, _pill_boxes: bool) -> Vec<(BoundingBox, f32)> { Vec::new() }
+    pub fn range_bounds(self, _a: usize, _b: usize, _pill_boxes: bool) -> Option<BoundingBox> { None }
+    #[doc(hidden)]
+    pub fn range_bounds_with_cache(self, _a: usize, _b: usize, _pill_boxes: bool, _cache: Option<&mut Option<Box<RangeBoundsCache>>>) -> Option<BoundingBox> { None }
+    #[doc(hidden)]
+    pub fn range_edge_bounds_with_cache(self, _a: usize, _b: usize, _pill_boxes: bool, _cache: Option<&mut Option<Box<RangeBoundsCache>>>) -> Option<RangeEdgeBounds> { None }
     pub fn range_boxes_with_lines(self, _a: usize, _b: usize, _pill_boxes: bool) -> Vec<(BoundingBox, f32, usize)> { Vec::new() }
     pub fn inline_range_boxes(self, _a: usize, _b: usize) -> Vec<BoundingBox> { Vec::new() }
     pub fn extent(self) -> Option<(f32, f32)> { Some((0.0, self.height())) }

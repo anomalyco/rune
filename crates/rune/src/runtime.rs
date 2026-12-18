@@ -2242,6 +2242,9 @@ pub mod layout_read {
     #[allow(unused_imports)]
     pub use rune_runtime::runtime::layout_read::*;
     #[cfg(all(feature = "text-edit", feature = "text-full"))]
+    #[path = "layout_read/field_selection_bounds_tests.rs"]
+    mod field_selection_bounds_tests;
+    #[cfg(all(feature = "text-edit", feature = "text-full"))]
     #[path = "layout_read/field_selection_cache_tests.rs"]
     mod field_selection_cache_tests;
     #[path = "layout_read/tests.rs"]

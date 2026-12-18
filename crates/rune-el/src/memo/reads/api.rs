@@ -2,7 +2,7 @@
 //! view without a `Cx`.
 
 use super::*;
-use crate::runtime::layout_read::{scoped_key, size, window_key};
+use crate::runtime::layout_read::{encode_user_key, scoped_key, size, window_key};
 
 /// Records a `Cx::window_size` read for the memo building, if any.
 #[doc(hidden)] pub fn read_window_size(size: (f32, f32)) {
@@ -138,12 +138,16 @@ use crate::runtime::layout_read::{scoped_key, size, window_key};
 /// [`Cx::layout`](crate::Cx::layout) for a component that builds inside a view without taking
 /// [`Cx`](crate::Cx); `None` outside a view build.
 pub fn layout(key: &str) -> Option<[f32; 4]> {
+    let key = encode_user_key(key);
+    let key = key.as_ref();
     read_outside_cx(key, |rect| Read::Layout(Rc::from(key), rect)).flatten()
 }
 
 /// [`Cx::layout_with`](crate::Cx::layout_with) for a component that builds inside a view
 /// without taking [`Cx`](crate::Cx); `None` outside a view build.
 pub fn layout_with<T: PartialEq + 'static>(key: &str, f: impl Fn([f32; 4]) -> T + 'static) -> Option<T> {
+    let key = encode_user_key(key);
+    let key = key.as_ref();
     let mut value = None;
     let found = read_outside_cx(key, |rect| {
         value = rect.map(&f);

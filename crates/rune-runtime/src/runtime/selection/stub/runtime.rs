@@ -37,7 +37,7 @@ use crate::el::{Cursor, InputVisualSnapshot, Tx};
 use crate::runtime::capture::SecondaryLink;
 use crate::runtime::input::focus::FocusKeyOutcome;
 use crate::runtime::key_index::KeyIndex;
-use crate::runtime::layout_read::{FieldSelection, SelectedRange};
+use crate::runtime::layout_read::{FieldSelection, FieldSelectionBounds, SelectedRange};
 use crate::runtime::paint::state::LeafBox;
 use crate::runtime::{
     AppDriver, ElementInfo, Node, PointerEvent, RuntimeCore, ScrollReveal, ViewDriver,
@@ -251,6 +251,7 @@ impl RuntimeCore {
         #[doc(hidden)] pub fn default_link_at(&self, _i: usize, _x: f32, _y: f32) -> Option<usize> = None;
         #[doc(hidden)] pub fn dispatch_link_hover(&mut self, _a: &mut dyn AppDriver, _p: &str, _u: Option<&str>, _r: Option<[f32; 4]>, _tx: &mut Tx) -> bool = false;
         #[doc(hidden)] pub fn field_selection_boxes_in(&self, _nodes: &[Node]) -> FieldSelection = None;
+        #[doc(hidden)] pub fn field_selection_bounds_in(&self, _nodes: &[Node]) -> FieldSelectionBounds = None;
         #[doc(hidden)] pub fn field_selection_read_moved(&self) -> bool = false;
         #[doc(hidden)] pub fn find_highlight(&self, _key: &str) -> Option<(f32, f32)> = None;
         #[doc(hidden)] pub fn find_highlight_box(&self, _key: &str) -> Option<(usize, [f32; 4])> = None;
