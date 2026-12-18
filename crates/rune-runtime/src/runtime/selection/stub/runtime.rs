@@ -258,6 +258,8 @@ impl RuntimeCore {
         #[doc(hidden)] pub fn find_link(&self, _id: &str) -> Option<(f32, f32)> = None;
         #[doc(hidden)] pub fn focused_field_lines(&self) -> Option<Vec<FieldLine>> = None;
         #[doc(hidden)] pub fn focused_field_lines_with_reuse(&self, _prev: Option<(FieldLinesStamp, &[u8])>) -> FocusedFieldLines = FocusedFieldLines::None;
+        #[doc(hidden)] pub fn focused_field_lines_with_reuse_or_lazy(&self, _prev: Option<(FieldLinesStamp, &[u8], bool)>) -> super::field_lines_lazy::FocusedFieldLinesOrLazy = super::field_lines_lazy::FocusedFieldLinesOrLazy::None;
+        #[doc(hidden)] pub fn focused_field_lines_weak_for(&self, _stamp: FieldLinesStamp, _bytes: &[u8]) -> Option<std::rc::Weak<crate::text::ParagraphLayout>> = None;
         #[doc(hidden)] pub fn focused_input_visual_for(&self, _live: Option<&crate::edit::TextEdit>) -> Option<Rc<InputVisualSnapshot>> = None;
         #[doc(hidden)] pub fn focused_link_default_menu(&mut self, _a: &mut dyn AppDriver, _i: usize) -> bool = false;
         #[doc(hidden)] pub fn focused_link_menu(&mut self, _a: &mut dyn AppDriver, _i: usize, _tx: &mut Tx) -> bool = false;

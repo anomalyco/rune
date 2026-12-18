@@ -10,9 +10,6 @@ use crate::runtime::selection::field_lines::FieldLinesStamp;
 use crate::text::{Affinity, TextFlow, TextLayout};
 use crate::{Cx, El, Env, Runtime, ScrollSpec, TextStyle, col, text_input};
 
-use super::geometry::{
-    caret_rect_for_position, closest_position_to_point, selection_rects_for_range,
-};
 use super::session::{
     SessionEffect, SessionManager, SyncOutput, sample_runtime, sample_runtime_for,
 };
@@ -101,7 +98,7 @@ fn sync_reusing<S: 'static>(rt: &mut Runtime<S>, mgr: &mut SessionManager) -> (b
 fn assert_lines_match_fresh<S: 'static>(rt: &mut Runtime<S>, mgr: &SessionManager, label: &str) {
     let fresh = rt.core_mut().focused_field_lines().unwrap_or_default();
     let active = mgr.active().expect("active session");
-    assert_eq!(active.lines, fresh, "{label}: session lines diverged from fresh focused_field_lines");
+    assert_eq!(active.all_lines().as_ref(), fresh.as_slice(), "{label}: session lines diverged from fresh focused_field_lines");
 }
 
 #[test]
@@ -155,7 +152,7 @@ fn selection_and_unchanged_resample_reuse_lines_in_place_with_exact_effects() {
     assert!(reused_snap.reused_lines());
     let mut other_mgr = SessionManager::default();
     let _ = other_mgr.sync(reused_snap.clone());
-    assert!(other_mgr.active().expect("opened").lines.is_empty());
+    assert!(other_mgr.active().expect("opened").has_no_lines());
     let (reused_after_mismatch, _) = sync_reusing(&mut rt, &mut other_mgr);
     assert!(!reused_after_mismatch, "mismatched session must rebuild instead of reusing empty lines");
     assert_lines_match_fresh(&mut rt, &other_mgr, "recovered mismatched manager");
@@ -313,7 +310,7 @@ fn edits_geometry_changes_focus_and_composition_invalidate_reuse() {
     rt.update(|s, _| s.note.set_secure(true));
     settle(&mut rt);
     assert!(!sync_reusing(&mut rt, &mut mgr).0, "secure transition must not reuse");
-    assert!(mgr.active().expect("secure session").lines.is_empty());
+    assert!(mgr.active().expect("secure session").has_no_lines());
     assert!(!sync_reusing(&mut rt, &mut mgr).0, "secure field must never stamp for reuse");
 }
 
@@ -351,7 +348,7 @@ fn unsupported_field_kinds_never_stamp_for_reuse() {
         if label != "secure_el" {
             assert_lines_match_fresh(&mut rt, &mgr, label);
         } else {
-            assert!(mgr.active().expect("secure").lines.is_empty());
+            assert!(mgr.active().expect("secure").has_no_lines());
         }
     }
 }
@@ -415,31 +412,31 @@ fn scroll_and_deferred_waiting_multiline_field_reuse_and_invalidate() {
     assert_lines_match_fresh(&mut rt, &mgr, "deferred initial");
 
     // Selection within row 0 reuses all 1,201 lines in place, preserving geometry queries.
-    let ptr0 = mgr.active().expect("active").lines.as_ptr();
+    let ptr0 = mgr.active().expect("active").lines_ptr();
     rt.update(|s, _| s.doc.set_selection(2, 6));
     settle(&mut rt);
     let (reused, out) = sync_reusing(&mut rt, &mut mgr);
     assert!(reused, "selection on unchanged deferred layout must reuse lines");
     assert_eq!(out.effects.len(), 1);
-    assert_eq!(mgr.active().expect("active").lines.as_ptr(), ptr0);
+    assert_eq!(mgr.active().expect("active").lines_ptr(), ptr0);
     assert_lines_match_fresh(&mut rt, &mgr, "deferred selection");
     let active = mgr.active().expect("active");
-    let c2 = caret_rect_for_position(&active.doc, &active.lines, active.caret_rect, 2);
-    let sel = selection_rects_for_range(&active.doc, &active.lines, 2, 6);
+    let c2 = active.caret_rect_for_position(2);
+    let sel = active.selection_rects_for_range(2, 6);
     assert!(!sel.is_empty());
-    let _ = closest_position_to_point(&active.doc, &active.lines, (c2[0] + 1.0, c2[1] + c2[3] * 0.5), None);
+    let _ = active.closest_position_to_point((c2[0] + 1.0, c2[1] + c2[3] * 0.5), None);
 
-    // Unchanged resample emits 0 effects and keeps the exact same buffer.
+    // Unchanged resample emits 0 effects and keeps the exact same buffer/snapshot.
     let (reused2, out2) = sync_reusing(&mut rt, &mut mgr);
     assert!(reused2 && out2.effects.is_empty());
-    assert_eq!(mgr.active().expect("active").lines.as_ptr(), ptr0);
+    assert_eq!(mgr.active().expect("active").lines_ptr(), ptr0);
 
     // Scrolling the ancestor viewport unconditionally shifts `origin` and forces a rebuild.
-    let y_before = mgr.active().expect("active").lines[0].rect[1];
+    let y_before = mgr.active().expect("active").all_lines()[0].rect[1];
     rt.update(|_, tx| tx.scroll_to("scroller", 0.0, 200.0));
     settle(&mut rt);
     let (reused_scroll, _) = sync_reusing(&mut rt, &mut mgr);
-    let y_after = mgr.active().expect("active").lines[0].rect[1];
+    let y_after = mgr.active().expect("active").all_lines()[0].rect[1];
     assert_ne!(y_after.to_bits(), y_before.to_bits(), "scroll must change line 0 origin");
     assert!(!reused_scroll, "scroll changing origin must rebuild lines");
     assert_lines_match_fresh(&mut rt, &mgr, "after scroll");
@@ -447,7 +444,7 @@ fn scroll_and_deferred_waiting_multiline_field_reuse_and_invalidate() {
     // Filling a deferred row (with identical scroll origin) unconditionally bumps `ParagraphLayout::id`
     // and invalidates reuse.
     assert!(sync_reusing(&mut rt, &mut mgr).0, "re-primed after scroll");
-    let y_fill_before = mgr.active().expect("active").lines[0].rect[1];
+    let y_fill_before = mgr.active().expect("active").all_lines()[0].rect[1];
     let (id_before, id_after) = {
         let core = rt.core_mut();
         let idx = core.focused_index().expect("focused");
@@ -472,6 +469,6 @@ fn scroll_and_deferred_waiting_multiline_field_reuse_and_invalidate() {
     assert_ne!(id_after, id_before, "filling a deferred row must bump ParagraphLayout::id");
     let (reused_fill, _) = sync_reusing(&mut rt, &mut mgr);
     assert!(!reused_fill, "deferred fill must invalidate reuse even at identical scroll origin");
-    assert_eq!(mgr.active().expect("active").lines[0].rect[1].to_bits(), y_fill_before.to_bits());
+    assert_eq!(mgr.active().expect("active").all_lines()[0].rect[1].to_bits(), y_fill_before.to_bits());
     assert_lines_match_fresh(&mut rt, &mgr, "after deferred fill");
 }

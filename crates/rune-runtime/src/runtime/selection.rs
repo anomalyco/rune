@@ -7,6 +7,7 @@ use super::*;
 #[doc(hidden)] pub mod click;
 #[doc(hidden)] pub mod drag;
 #[doc(hidden)] pub mod field_lines;
+#[doc(hidden)] pub mod field_lines_lazy;
 #[doc(hidden)] pub mod highlight_reads;
 #[doc(hidden)] pub mod highlights;
 #[doc(hidden)] pub mod host;

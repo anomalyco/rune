@@ -313,7 +313,7 @@ fn take_exact_prefix<T: Copy>(vec: Vec<T>, n: usize) -> Vec<T> {
 }
 
 #[cfg_attr(not(any(target_os = "ios", any(test, feature = "test-helpers"))), allow(dead_code))]
-fn field_line_from_run(run: crate::runtime::semantic::Line, zoom: f32) -> FieldLine {
+#[doc(hidden)] pub fn field_line_from_run(run: crate::runtime::semantic::Line, zoom: f32) -> FieldLine {
     let rect = [
         run.rect[0] * zoom,
         run.rect[1] * zoom,
@@ -717,6 +717,9 @@ impl RuntimeCore {
     composition_gen: u64,
 }
 
+impl FieldLinesStamp {
+    #[doc(hidden)] #[inline] pub fn matches_layout(self, pl: &crate::text::ParagraphLayout) -> bool { pl.unredacted_geometry_stamp() == Some(self.layout_stamp) }
+}
 /// Result of [`RuntimeCore::focused_field_lines_with_reuse`].
 #[derive(Clone, Debug, PartialEq)]
 #[doc(hidden)] pub enum FocusedFieldLines {
@@ -729,7 +732,7 @@ impl RuntimeCore {
 }
 
 impl RuntimeCore {
-    fn focused_field_lines_candidate(&self) -> Option<(FieldLinesStamp, &str)> {
+    pub(super) fn focused_field_lines_candidate(&self) -> Option<super::field_lines_lazy::Candidate<'_>> {
         let i = self.focused_index()?;
         if self.subtree_exiting(i) || self.node_disabled(i) { return None; }
         let n = self.tree.nodes.get(i)?;
@@ -763,7 +766,7 @@ impl RuntimeCore {
             line_px_bits: line_px.to_bits(), ends_with_newline: content.ends_with('\n'),
             focus_gen: self.kbd.focus_gen, composition_gen: self.edit.composition_gen,
         };
-        Some((stamp, content))
+        Some(super::field_lines_lazy::Candidate { stamp, content, layout: pl, origin: [ox, oy], scale: s, drawn_scale: z, zoom, line_px })
     }
 
     /// Like [`Self::focused_field_lines`], returning [`FocusedFieldLines::Reused`] without
@@ -777,15 +780,15 @@ impl RuntimeCore {
         previous: Option<(FieldLinesStamp, &[u8])>,
     ) -> FocusedFieldLines {
         let candidate = self.focused_field_lines_candidate();
-        if let (Some((prev_stamp, prev_bytes)), Some((cur_stamp, content))) = (previous, candidate)
-            && prev_stamp == cur_stamp
-            && prev_bytes == content.as_bytes()
+        if let (Some((prev_stamp, prev_bytes)), Some(c)) = (previous, candidate.as_ref())
+            && prev_stamp == c.stamp
+            && prev_bytes == c.content.as_bytes()
         {
-            return FocusedFieldLines::Reused(cur_stamp);
+            return FocusedFieldLines::Reused(c.stamp);
         }
         match self.focused_field_lines() {
             Some(lines) => {
-                let reuse = candidate.map(|(stamp, content)| (stamp, Box::<[u8]>::from(content.as_bytes())));
+                let reuse = candidate.map(|c| (c.stamp, Box::<[u8]>::from(c.content.as_bytes())));
                 FocusedFieldLines::Fresh { lines, reuse }
             }
             None => FocusedFieldLines::None,

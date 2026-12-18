@@ -331,6 +331,20 @@ impl ParagraphLayout {
 
     #[doc(hidden)]
     #[inline]
+    pub fn is_piece_fixed_wrap(&self, _index: usize) -> bool { false }
+
+    #[doc(hidden)]
+    pub fn has_at_least_visual_lines(&self, min: usize) -> bool {
+        let mut total = 0usize;
+        for para in self.paragraphs.iter() {
+            total = total.saturating_add(if para.shaped { para.layout.len().max(1) } else { (para.lines as usize).max(1) });
+            if total >= min { return true; }
+        }
+        total >= min
+    }
+
+    #[doc(hidden)]
+    #[inline]
     pub fn waiting_piece_base_y(&self, p: &Piece<'_>) -> f64 { f64::from(p.y) }
 
     pub fn waiting_line_x_offset(&self, _p: &Piece<'_>, _words: &str) -> f32 { 0.0 }

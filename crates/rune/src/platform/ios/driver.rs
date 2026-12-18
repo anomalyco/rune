@@ -587,6 +587,7 @@ impl IosApp for BoxedApp {
     fn open_selection_text_menu(&mut self) -> bool { let mut opened = false; self.state.with_driver(&mut |c, a| opened = c.open_selection_text_menu(a)); opened }
     fn resolve_text_menu(&mut self, picked: Option<&str>) { if self.state.core().is_some() { let _ = self.state.resolve_popup(picked); self.flush_clipboard(); } }
     fn sample_text_session(&mut self, previous: Option<&ActiveSession>) -> Option<SessionSnapshot> { Some(text_session::sample_runtime_for(self.state.core_mut()?, previous)) }
+    fn rebind_text_session(&self, sessions: &text_session::SessionManager, id: text_session::SessionId) { if let Some(rt) = self.state.core() { sessions.rebind_active_from(id, rt); } }
     fn queue_keyboard_edit(&mut self, target: KeyboardTarget, edit: KeyboardEdit) { if let Some(rt) = self.state.core_mut() { rt.queue_keyboard_edit(target, edit); } }
     fn queue_keyboard_closed(&mut self, target: KeyboardTarget) { if let Some(rt) = self.state.core_mut() { rt.queue_keyboard_closed(target); } }
 

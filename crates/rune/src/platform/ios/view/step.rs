@@ -541,13 +541,11 @@ unsafe fn run_event(
                 }
                 Effect::SetVisible(visible) => inner.app.set_visible(visible),
                 Effect::SetActive(active) => inner.app.set_active(active),
-                Effect::TrimMemory {
-                    all,
-                    memory_warning,
-                } => {
-                    if inner.app.trim_memory(all, memory_warning) && inner.state.can_draw() {
-                        queue.push_back(Event::Wake);
-                    }
+                Effect::TrimMemory { all, memory_warning } => {
+                    inner.text_sessions.detach_layout_refs();
+                    let wake = inner.app.trim_memory(all, memory_warning) && inner.state.can_draw();
+                    if let Some(id) = inner.text_sessions.active().map(|s| s.id) { inner.app.rebind_text_session(&inner.text_sessions, id); }
+                    if wake { queue.push_back(Event::Wake); }
                 }
                 Effect::ClockChanged(kind) => {
                     inner.app.notify_clock_change(kind);
@@ -660,7 +658,7 @@ unsafe fn run_event(
                     if !nv_events.is_empty() {
                         let _ = inner.app.apply_native_view_focus_events(nv_events);
                     }
-                    if let Some(frame) = inner.app.frame_at(paced.target) {
+                    inner.text_sessions.detach_layout_refs(); if let Some(frame) = inner.app.frame_at(paced.target) {
                         inner.state.option_as_alt = frame.ime_option_as_alt;
                         let frame_done_at = crate::time::now();
                         wake_deadline = frame

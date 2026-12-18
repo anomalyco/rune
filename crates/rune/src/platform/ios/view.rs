@@ -167,7 +167,11 @@ pub(super) unsafe fn query_text_session<R>(
     // SAFETY: `cell` stays alive while `view` is retained on the main thread.
     let guard = unsafe { (*cell).inner.try_borrow().ok()? };
     let inner = guard.as_ref()?;
-    inner.text_sessions.active_for(id).map(f)
+    let session = inner.text_sessions.active_for(id)?;
+    if session.needs_layout_rebind() {
+        inner.app.rebind_text_session(&inner.text_sessions, id);
+    }
+    Some(f(session))
 }
 
 pub(super) unsafe fn mutate_text_session(

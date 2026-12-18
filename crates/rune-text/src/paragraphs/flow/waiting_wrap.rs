@@ -475,6 +475,24 @@ impl ParagraphLayout {
         true
     }
 
+    /// Whether paragraph `index` uses fixed/bounded proportional wrapping (`Paragraph::is_fixed_wrap`).
+    #[doc(hidden)]
+    #[inline]
+    pub fn is_piece_fixed_wrap(&self, index: usize) -> bool {
+        self.paragraphs.get(index).is_some_and(Paragraph::is_fixed_wrap)
+    }
+
+    /// Whether total visual lines across `self.paragraphs` reach at least `min`, stopping early.
+    #[doc(hidden)]
+    pub fn has_at_least_visual_lines(&self, min: usize) -> bool {
+        let mut total = 0usize;
+        for para in self.paragraphs.iter() {
+            total = total.saturating_add(para.visual_lines());
+            if total >= min { return true; }
+        }
+        total >= min
+    }
+
     /// Exact unrounded `f64` starting vertical offset (device px) of waiting piece `p`.
     #[doc(hidden)]
     #[inline]
