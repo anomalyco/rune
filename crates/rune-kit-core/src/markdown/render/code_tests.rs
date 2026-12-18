@@ -232,11 +232,32 @@ fn unweighted_theme_uses_compact_color_spans_and_weighted_falls_back_to_certifie
         assert_eq!(c.to_span(), *s);
     }
 
-    // Weighted theme returns `None` for `color_syntax_spans`, falling back to `CertifiedSpans`.
+    // A theme that only weights `Syntax::Heading` still uses compact `ColorSpan`s for Rust
+    // (no heading tokens), and returns `None` only when a weighted kind actually appears.
     let style_weighted = MarkdownStyle::neutral(true).syntax_theme(weighted);
     let md_weighted = Markdown::new(rust_doc);
-    let r_weighted = test_renderer(&md_weighted, &style_weighted, Rc::new(sources.clone()), Rc::new(tasks));
-    assert!(r_weighted.color_syntax_spans(rust_code, Some(&sources[0])).is_none());
+    let r_weighted = test_renderer(&md_weighted, &style_weighted, Rc::new(sources.clone()), Rc::new(tasks.clone()));
+    let w_cspans = r_weighted
+        .color_syntax_spans(rust_code, Some(&sources[0]))
+        .expect("unused Heading weight still uses ColorSpan");
+    assert_eq!(w_cspans.as_ref(), cspans.as_ref());
+
+    let style_kw = MarkdownStyle::neutral(true).syntax_theme(unweighted.with_weight(Syntax::Keyword, 700.0));
+    let md_kw = Markdown::new(rust_doc);
+    let r_kw = test_renderer(&md_kw, &style_kw, Rc::new(sources.clone()), Rc::new(tasks));
+    assert!(r_kw.color_syntax_spans(rust_code, Some(&sources[0])).is_none());
+
+    let md_fence = "```markdown\n# Heading Title\nbody text\n```\n";
+    let (md_blocks, md_sources, md_tasks, _, _, _) = parse_doc(md_fence, true);
+    let crate::markdown::Block::Code(ref inner_md) = md_blocks[0] else {
+        panic!("expected markdown code block");
+    };
+    let md_plain_cfg = Markdown::new(md_fence);
+    let r_md_plain = test_renderer(&md_plain_cfg, &style_plain, Rc::new(md_sources.clone()), Rc::new(md_tasks.clone()));
+    assert!(r_md_plain.color_syntax_spans(inner_md, Some(&md_sources[0])).is_some());
+    let md_weighted_cfg = Markdown::new(md_fence);
+    let r_md_weighted = test_renderer(&md_weighted_cfg, &style_weighted, Rc::new(md_sources.clone()), Rc::new(md_tasks));
+    assert!(r_md_weighted.color_syntax_spans(inner_md, Some(&md_sources[0])).is_none());
 
     // End-to-end through `Renderer::code`: settled rebuilds hit `Rc::ptr_eq` with 0 conversions.
     let _ = r_plain.code(rust_code, Some(&sources[0]), None, false);
@@ -295,6 +316,46 @@ fn unweighted_theme_uses_compact_color_spans_and_weighted_falls_back_to_certifie
         s3_rc.len() - s1_len,
         "settling a new streaming line must convert only the delta tokens, never the settled prefix"
     );
+
+    // Settled and streaming `Renderer::code` also take the `ColorSpan` path under `style_weighted`
+    // for Rust, while falling through cleanly when a Markdown fence introduces `# Heading`.
+    crate::syntax::rest_syntax_cache();
+    let _ = r_weighted.code(rust_code, Some(&sources[0]), None, false);
+    rune::text::reset_span_proof_stats();
+    let w_rc = r_weighted.color_syntax_spans(rust_code, Some(&sources[0])).unwrap();
+    assert_eq!(rune::text::reset_span_proof_stats().converted, 0);
+    assert_eq!(w_rc.as_ref(), cspans.as_ref());
+
+    let _ = r_md_weighted.code(inner_md, Some(&md_sources[0]), None, false);
+    rune::text::reset_span_proof_stats();
+    let _ = r_md_weighted.code(inner_md, Some(&md_sources[0]), None, false);
+    assert_eq!(rune::text::reset_span_proof_stats().converted, 0);
+
+    let ws1_src = "```rust\nlet w_a = 1;\nlet w_b = 2;\nlet w_cur";
+    let (wb1, ws1, wt1, _, _, _) = parse_doc(ws1_src, true);
+    let wmd1 = Markdown::new(ws1_src).streaming(true);
+    let wr1 = test_renderer(&wmd1, &style_weighted, Rc::new(ws1.clone()), Rc::new(wt1));
+    let crate::markdown::Block::Code(ref wc1) = wb1[0] else { panic!("expected open code block") };
+    let _ = wr1.code(wc1, Some(&ws1[0]), None, false);
+    rune::text::reset_span_proof_stats();
+    let w1_rc = wr1.color_syntax_spans(wc1, Some(&ws1[0])).unwrap();
+    assert_eq!(rune::text::reset_span_proof_stats().converted, 0);
+    assert!(!w1_rc.is_empty());
+
+    let wm1_src = "```markdown\nplain paragraph\ntail";
+    let (wmb1, wms1, wmt1, _, _, _) = parse_doc(wm1_src, true);
+    let wmmd1 = Markdown::new(wm1_src).streaming(true);
+    let wmr1 = test_renderer(&wmmd1, &style_weighted, Rc::new(wms1.clone()), Rc::new(wmt1));
+    let crate::markdown::Block::Code(ref wmc1) = wmb1[0] else { panic!("expected open markdown code block") };
+    assert!(wmr1.color_syntax_spans(wmc1, Some(&wms1[0])).is_some());
+
+    let wm2_src = "```markdown\nplain paragraph\n# Heading\ntail";
+    let (wmb2, wms2, wmt2, _, _, _) = parse_doc(wm2_src, true);
+    let wmmd2 = Markdown::new(wm2_src).streaming(true);
+    let wmr2 = test_renderer(&wmmd2, &style_weighted, Rc::new(wms2.clone()), Rc::new(wmt2));
+    let crate::markdown::Block::Code(ref wmc2) = wmb2[0] else { panic!("expected open markdown code block") };
+    assert!(wmr2.color_syntax_spans(wmc2, Some(&wms2[0])).is_none());
+    let _ = wmr2.code(wmc2, Some(&wms2[0]), None, false);
 }
 
 #[test]

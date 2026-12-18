@@ -405,3 +405,150 @@ fn uncached_and_builtin_early_returns_clear_stale_provisional_flag() {
 
     LEXERS.with_borrow_mut(Lexers::rest);
 }
+
+#[test]
+fn syntax_theme_has_weights_in_and_shared_color_spans_check_used_kinds() {
+    rest_syntax_cache();
+    let unweighted = SyntaxTheme::neutral(true);
+    let heading = unweighted.with_weight(Syntax::Heading, 700.0);
+    let var = unweighted.with_weight(Syntax::Variable, 600.0);
+
+    assert_eq!(unweighted.weight_mask(), 0);
+    assert_eq!(unweighted.with_weight(Syntax::Heading, f32::NAN).weight_mask(), 0);
+    assert_eq!(heading.weight_mask(), 1u32 << (Syntax::Heading as usize));
+    assert_eq!(var.weight_mask(), 1u32 << (Syntax::Variable as usize));
+
+    let code_hl = [(0..2, Paint::Kind(Syntax::Keyword)), (3..6, Paint::Color(Color::WHITE))];
+    assert!(!unweighted.has_weights_in(&code_hl));
+    assert!(!heading.has_weights_in(&code_hl));
+    assert!(var.has_weights_in(&[(0..1, Paint::Kind(Syntax::Variable))]));
+
+    let shared = heading.color_spans_shared(&code_hl, 4).expect("unused Heading weight keeps ColorSpan");
+    let expected = heading.spans(&code_hl, 4);
+    assert_eq!(shared.len(), expected.len());
+    for (c, s) in shared.iter().zip(expected.iter()) {
+        assert_eq!(c.to_span(), *s);
+    }
+
+    let md_hl = [(0..5, Paint::Kind(Syntax::Heading))];
+    assert!(heading.has_weights_in(&md_hl));
+    assert!(heading.color_spans_shared(&md_hl, 0).is_none());
+
+    // Custom highlighters also cache ColorSpans only when no tidied token is weighted, and
+    // distinct theme hashes keep weighted callers isolated from cached unweighted entries.
+    let custom = Highlighter::new(|lang, code| match lang {
+        Some("md") => vec![(0..code.len(), Paint::Kind(Syntax::Heading))],
+        Some("overlap") => vec![(0..5, Paint::Kind(Syntax::Keyword)), (1..3, Paint::Kind(Syntax::Heading))],
+        _ => vec![(0..3, Paint::Kind(Syntax::Keyword)), (4..5, Paint::Color(Color::WHITE))],
+    });
+    assert!(custom.shared_color_spans(Some("md"), "# hdr", &unweighted, 0).is_some());
+    assert!(
+        custom.shared_color_spans(Some("md"), "# hdr", &heading, 0).is_none(),
+        "weighted Heading theme must not hit unweighted ColorSpan cache entry",
+    );
+    let c1 = custom
+        .shared_color_spans(Some("code"), "let x", &heading, 0)
+        .expect("custom highlighter without weighted kind uses ColorSpan");
+    reset_span_proof_stats();
+    let c2 = custom.shared_color_spans(Some("code"), "let x", &heading, 0).unwrap();
+    assert_eq!(reset_span_proof_stats().converted, 0);
+    assert!(Rc::ptr_eq(&c1, &c2));
+    assert!(custom.color_spans_streaming(Some("code"), "let x", &heading, 0).is_some());
+    assert!(custom.color_spans_streaming(Some("md"), "# hdr", &heading, 0).is_none());
+    assert!(custom.shared_color_spans(Some("overlap"), "let x = 1;", &heading, 0).is_some());
+
+    assert!(Highlighter::builtin().shared_color_spans(Some("plain"), "let x = 1;", &heading, 0).unwrap().is_empty());
+    assert!(Highlighter::builtin().shared_color_spans(Some("rust"), "", &heading, 0).unwrap().is_empty());
+    rest_syntax_cache();
+}
+
+#[cfg(feature = "syntax")]
+#[test]
+fn color_spans_streaming_and_shared_respect_used_weights_and_tail_truncation() {
+    rest_syntax_cache();
+    let hl = Highlighter::builtin();
+    let plain = SyntaxTheme::neutral(true);
+    let heading = plain.with_weight(Syntax::Heading, 700.0);
+    let kw = plain.with_weight(Syntax::Keyword, 700.0);
+
+    // Settled `shared_color_spans` isolation between unweighted and weighted themes.
+    let md_src = "# Heading Title\nbody\n";
+    let md_plain = hl.shared_color_spans(Some("markdown"), md_src, &plain, 0).expect("unweighted markdown uses ColorSpan");
+    assert!(!md_plain.is_empty());
+    assert!(
+        hl.shared_color_spans(Some("markdown"), md_src, &heading, 0).is_none(),
+        "weighted Heading must not reuse unweighted cache entry",
+    );
+
+    let rust_src = "fn add(a: i32, b: i32) -> i32 { a + b }\n";
+    let r_plain = hl.shared_color_spans(Some("rust"), rust_src, &plain, 0).unwrap();
+    let r_head_1 = hl
+        .shared_color_spans(Some("rust"), rust_src, &heading, 0)
+        .expect("Rust with unused Heading weight uses ColorSpan");
+    assert_eq!(r_head_1.as_ref(), r_plain.as_ref());
+    assert!(!Rc::ptr_eq(&r_plain, &r_head_1));
+    reset_span_proof_stats();
+    let r_head_2 = hl.shared_color_spans(Some("rust"), rust_src, &heading, 0).unwrap();
+    assert_eq!(reset_span_proof_stats().converted, 0);
+    assert!(Rc::ptr_eq(&r_head_1, &r_head_2));
+
+    // Single-line streaming uses `has_weights_in` on the one-shot result.
+    assert!(hl.color_spans_streaming(Some("rust"), "let x = 1;", &heading, 0).is_some());
+    assert!(hl.color_spans_streaming(Some("rust"), "42", &kw, 0).is_some());
+    assert!(hl.color_spans_streaming(Some("rust"), "fn f() {}", &kw, 0).is_none());
+
+    // Plain early return with a weighted theme still clears a stale provisional flag.
+    LEXERS.with_borrow_mut(|l| l.set_last_provisional_for_test(true));
+    assert!(hl.shared_color_spans(Some("plain"), "let x = 1;", &heading, 0).unwrap().is_empty());
+    assert!(!Highlighter::last_builtin_provisional());
+
+    // Multiline stream: weighted unfinished tail drops to `None`, and truncating it back to the
+    // unweighted settled prefix restores `ColorSpan` in O(1) across `Color -> Full -> Color`.
+    let c0 = hl.color_spans_streaming(Some("rust"), "// plain comment\n", &kw, 0).expect("comment has no keyword");
+    assert!(!c0.is_empty());
+    assert!(hl.color_spans_streaming(Some("rust"), "// plain comment\nfn f() {}", &kw, 0).is_none());
+    let full = hl.certified_spans_streaming(Some("rust"), "// plain comment\nfn f() {}", &kw, 0);
+    assert!(full.iter().any(|sp| sp.weight == Some(700.0)));
+    let c1 = hl
+        .color_spans_streaming(Some("rust"), "// plain comment\n42", &kw, 0)
+        .expect("truncating weighted tail restores ColorSpan");
+    let ref1 = kw.certified_spans(&builtin_rc(Some("rust"), "// plain comment\n42"), 0);
+    assert_eq!(c1.len(), ref1.len());
+    for (c, s) in c1.iter().zip(ref1.iter()) {
+        assert_eq!(c.to_span(), *s);
+    }
+
+    // A weighted token in a settled line keeps `color_spans_streaming` at `None` after tail change.
+    assert!(hl.color_spans_streaming(Some("rust"), "fn keep() {}\nfn drop_me() {}", &kw, 0).is_none());
+    assert!(hl.color_spans_streaming(Some("rust"), "fn keep() {}\n42", &kw, 0).is_none());
+
+    // Markdown stream: plain -> heading -> switching to an unweighted theme.
+    assert!(hl.color_spans_streaming(Some("markdown"), "plain paragraph text\n", &heading, 0).is_some());
+    assert!(
+        hl.color_spans_streaming(Some("markdown"), "plain paragraph text\n# Weighted Heading\n", &heading, 0).is_none()
+    );
+    assert!(
+        hl.color_spans_streaming(Some("markdown"), "plain paragraph text\n# Weighted Heading\n", &plain, 0).is_some()
+    );
+
+    // Gauge stays exact after switching stream span buffers between `Color` and `Full`.
+    LEXERS.with_borrow(|l| {
+        if procwatch::gauges_enabled() {
+            let expected: usize = l.whole.heap_bytes()
+                + l.streams.iter().map(CachedStream::extra_bytes).sum::<usize>()
+                + l.last.iter().map(|(_, s)| s.capacity()).sum::<usize>()
+                + l.single_line_bytes();
+            assert_eq!(l.gauge.bytes(), expected);
+        }
+    });
+
+    // Recycling a stream slot whose previous code held a weighted token clears the syntax mask.
+    LEXERS.with_borrow_mut(Lexers::rest);
+    for i in 0..MAX_STREAMS {
+        let src = format!("fn slot_{i}() {{}}\n");
+        assert!(hl.color_spans_streaming(Some("rust"), &src, &kw, 0).is_none());
+    }
+    assert!(hl.color_spans_streaming(Some("rust"), "// recycled without keyword\n42\n", &kw, 0).is_some());
+
+    rest_syntax_cache();
+}
