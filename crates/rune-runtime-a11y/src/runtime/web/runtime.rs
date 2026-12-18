@@ -726,36 +726,39 @@ impl WebRuntimeCoreExt for RuntimeCore {
                     return EditOutcome::default();
                 };
                 edit.ime(&Ime::Preedit(String::new(), None, Vec::new()));
-                let raw = (base + a, base + b);
-                edit.anchor = raw.0; edit.focus = raw.1;
-                edit.snap_to_pills();
-                let snapped = (edit.anchor, edit.focus) != raw;
                 let text = event["text"].as_str().unwrap_or_default();
-                if kind == "preedit" {
-                    if text.is_empty() && a == b {
-                        // Empty no-op preedit (cancel/backspace without `compositionend`): soft reset.
-                        invalidate_mirror = true; reset_ime = Some(true); empty_reset = Some(true);
-                    } else if text.is_empty() {
-                        // Recomposition range deleted to empty: await `compositionend` intact.
-                        if soft_reset { reset_ime = Some(false); empty_reset = Some(false); }
-                        mirror_composing = Some(false);
-                    } else {
-                        if soft_reset { reset_ime = Some(false); empty_reset = Some(false); }
-                        edit.ime(&Ime::Preedit(text.to_owned(), Some((text.len(), text.len())), Vec::new()));
-                        mirror_composing = Some(true);
+                if kind == "preedit" && text.is_empty() && a == b {
+                    // Empty no-op preedit (cancel/backspace without `compositionend`): soft reset;
+                    // apply the reported `anchor`/`focus` below instead of overwriting with `start..end`.
+                    invalidate_mirror = true; reset_ime = Some(true); empty_reset = Some(true);
+                } else {
+                    let raw = (base + a, base + b);
+                    edit.anchor = raw.0; edit.focus = raw.1;
+                    edit.snap_to_pills();
+                    let snapped = (edit.anchor, edit.focus) != raw;
+                    if kind == "preedit" {
+                        if text.is_empty() {
+                            // Recomposition range deleted to empty: await `compositionend` intact.
+                            if soft_reset { reset_ime = Some(false); empty_reset = Some(false); }
+                            mirror_composing = Some(false);
+                        } else {
+                            if soft_reset { reset_ime = Some(false); empty_reset = Some(false); }
+                            edit.ime(&Ime::Preedit(text.to_owned(), Some((text.len(), text.len())), Vec::new()));
+                            mirror_composing = Some(true);
+                        }
+                        return EditOutcome::default();
                     }
-                    return EditOutcome::default();
-                }
-                let from = base + a;
-                let expected_len = edit.text.len().saturating_sub(b - a).saturating_add(text.len());
-                edit.insert_user(text);
-                // Keep `insert_user`'s caret when pill snapping, `max_len`/`input_budget`
-                // clamping or rejection (including equal-UTF-8-byte replacements), single-line
-                // stripping, or multi-caret editing diverged from the browser's optimistic edit.
-                let applied = edit.text.len() == expected_len
-                    && edit.text.get(from..from.saturating_add(text.len())) == Some(text);
-                if snapped || !applied {
-                    return EditOutcome::default();
+                    let from = base + a;
+                    let expected_len = edit.text.len().saturating_sub(b - a).saturating_add(text.len());
+                    edit.insert_user(text);
+                    // Keep `insert_user`'s caret when pill snapping, `max_len`/`input_budget`
+                    // clamping or rejection (including equal-UTF-8-byte replacements), single-line
+                    // stripping, or multi-caret editing diverged from the browser's optimistic edit.
+                    let applied = edit.text.len() == expected_len
+                        && edit.text.get(from..from.saturating_add(text.len())) == Some(text);
+                    if snapped || !applied {
+                        return EditOutcome::default();
+                    }
                 }
             }
             if let Some((anchor, focus)) = number("anchor").zip(number("focus"))

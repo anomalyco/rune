@@ -84,6 +84,11 @@ function replacement(old, next, composition, caret) {
             else { start = Math.min(start, from); end = Math.max(end, to); nextEnd = end + next.length - old.length; }
         }
     }
+    // Anchor no-op diffs at the caret rather than old.length so empty mid-field preedits do not
+    // report EOF before the browser writes composing text or after clearing it.
+    if (old === next && start === end && start === old.length) {
+        start = end = nextEnd = boundary(old, Math.max(0, Math.min(old.length, caret)), false);
+    }
     return { start, end, text: next.slice(start, nextEnd) };
 }
 
