@@ -287,8 +287,7 @@ impl WebWindows {
         self.gpu.clear();
         self.manager.for_each_rt_mut(|rt| {
             crate::window::cpu_takes_atlases_back(rt);
-            rt.set_renderer_kind(crate::RendererKind::Cpu);
-            rt.set_gpu_adapter_info(None);
+            super::draw::sync_rt_cpu(rt, None);
             rt.reset_shader_statuses();
         });
         self.manager.sync_window_gpu_adapter_info(None, |_| false);
@@ -314,7 +313,7 @@ impl WebWindows {
             if child.renderer_kind() != crate::RendererKind::Gpu {
                 child.invalidate_text_atlas(); child.set_renderer_kind(crate::RendererKind::Gpu);
             }
-            child.set_gpu_adapter_info(live.then(|| adapter_info.clone()).flatten());
+            super::draw::sync_rt_gpu(child, live.then(|| adapter_info.clone()).flatten());
         });
         self.manager.sync_window_gpu_adapter_info(adapter_info.as_ref(), |idx| self.has_live_renderer(idx));
     }
@@ -362,12 +361,11 @@ impl WebWindows {
                         renderer.attach_text(&mut rt.text.atlas);
                         rt.set_outline_gliding(side.gpu.outline_gliding());
                         rt.invalidate_text_atlas();
-                        rt.set_renderer_kind(crate::RendererKind::Gpu);
-                        rt.set_gpu_adapter_info(Some(adapter_info.clone()));
+                        super::draw::sync_rt_gpu(rt, Some(adapter_info.clone()));
                         gpu_slots[idx] = Some(SlotGpu { renderer, format, srgb_blend });
                     }
                     Err(err) => {
-                        gpu_slots[idx] = None; rt.set_gpu_adapter_info(None);
+                        gpu_slots[idx] = None; rt.set_render_tier(None); rt.set_gpu_adapter_info(None);
                         let msg = format!("failed to build renderer for in-canvas window: {err}");
                         web_sys::console::warn_1(&format!("rune: {msg}").into());
                         rune_core::diagnostic::emit(
@@ -386,8 +384,7 @@ impl WebWindows {
                 slot_gpu.renderer.attach_text(&mut rt.text.atlas);
                 rt.set_outline_gliding(side.gpu.outline_gliding());
                 rt.invalidate_text_atlas();
-                rt.set_renderer_kind(crate::RendererKind::Gpu);
-                rt.set_gpu_adapter_info(Some(adapter_info.clone()));
+                super::draw::sync_rt_gpu(rt, Some(adapter_info.clone()));
             }
             slot_gpu.renderer.upload_images(&side.gpu.device, &side.gpu.queue, &mut rt.images);
             slot_gpu.renderer.set_frame_wake(rt.live_wake());
@@ -442,8 +439,7 @@ impl WebWindows {
             let slot_cpu = cpu_slots[idx].get_or_insert_with(SlotCpu::new);
             if rt.renderer_kind() != crate::RendererKind::Cpu {
                 crate::window::cpu_takes_atlases_back(rt);
-                rt.set_renderer_kind(crate::RendererKind::Cpu);
-                rt.set_gpu_adapter_info(None);
+                super::draw::sync_rt_cpu(rt, None);
             }
             if slot_cpu.size != (bw, bh) {
                 slot_cpu.buffer.clear();

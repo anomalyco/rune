@@ -121,6 +121,15 @@ impl Draw {
         self.mode().kind()
     }
 
+    /// Settled CPU [`crate::RenderTier`] when currently drawing on `Draw::Cpu` (`None` while
+    /// `PendingGpu`, `WebGpuRecovering`, or outside `Draw::Cpu`).
+    pub(super) const fn cpu_render_tier(&self) -> Option<crate::RenderTier> {
+        match self {
+            Draw::Cpu { reason, .. } => reason.render_tier(),
+            _ => None,
+        }
+    }
+
     /// Transitions `Draw::Gpu` -> `Draw::ContextLost` via `WebDrawMode::step`, returning the
     /// detached `GpuSide` for cleanup when the transition applies.
     pub(super) fn pause_for_restore(&mut self, event: WebDrawEvent) -> Option<GpuSide> {
@@ -281,4 +290,24 @@ impl Draw {
         *self = Draw::Gpu(side);
         Some(cpu)
     }
+}
+
+/// Synchronizes `rt`'s active backend, settled [`crate::RenderTier`], and GPU adapter metadata
+/// for `RendererKind::Gpu`.
+pub(super) fn sync_rt_gpu(
+    rt: &mut crate::runtime::RuntimeCore,
+    adapter_info: Option<std::sync::Arc<rune_gpu::AdapterInfo>>,
+) {
+    let tier = adapter_info.as_deref().map(super::web_math::gpu_recovery::render_tier_for_adapter);
+    rt.set_renderer_kind(crate::RendererKind::Gpu);
+    rt.set_render_tier(tier);
+    rt.set_gpu_adapter_info(adapter_info);
+}
+
+/// Synchronizes `rt`'s active backend and settled [`crate::RenderTier`], clearing GPU adapter
+/// metadata for `RendererKind::Cpu`.
+pub(super) fn sync_rt_cpu(rt: &mut crate::runtime::RuntimeCore, tier: Option<crate::RenderTier>) {
+    rt.set_renderer_kind(crate::RendererKind::Cpu);
+    rt.set_render_tier(tier);
+    rt.set_gpu_adapter_info(None);
 }

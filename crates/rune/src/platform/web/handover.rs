@@ -69,6 +69,8 @@ impl Browser {
                         cpu.set_cap(web_math::cpu_canvas::CpuBackingCap::Permanent);
                         upgrade_redraw = web_math::cpu_canvas::cpu_needs_backing_resize(cpu.size(), paint_native, native_scale, cpu.cap().effective(allow_scaled));
                     }
+                    let tier = r.draw.cpu_render_tier();
+                    upgrade_redraw |= r.app.rt_mut().set_render_tier(tier);
                     fallback = Some((stage, why, r.window_key.clone()));
                     false
                 }
@@ -90,8 +92,7 @@ impl Browser {
                             r.sync_gpu_panic_state();
                             self.shared.set_gpu_adapter_info(Some(adapter_info.clone()));
                             let rt = r.app.rt_mut();
-                            rt.set_renderer_kind(crate::RendererKind::Gpu);
-                            rt.set_gpu_adapter_info(Some(adapter_info));
+                            super::draw::sync_rt_gpu(rt, Some(adapter_info));
                             rt.text.atlas.resident_caches.clear();
                             rt.invalidate();
                             if let Some(window) = &self.window {
@@ -314,8 +315,7 @@ impl Browser {
             r.last_presented = None;
             let adapter_info = r.draw.gpu().map(|s| std::sync::Arc::new(s.gpu.adapter.get_info()));
             self.shared.set_gpu_adapter_info(adapter_info.clone());
-            r.app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
-            r.app.rt_mut().set_gpu_adapter_info(adapter_info.clone());
+            super::draw::sync_rt_gpu(r.app.rt_mut(), adapter_info.clone());
             r.in_canvas.sync_handover_gpu(adapter_info);
             if let Some(window) = &self.window {
                 let _ = r.sync_surface_scale(window);

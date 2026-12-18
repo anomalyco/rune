@@ -59,6 +59,25 @@ fn software_and_fallback_adapters_are_detected_and_rejected_when_enabled() {
 }
 
 #[test]
+fn web_adapter_render_tier_classifies_fallback_software_and_hardware() {
+    use crate::RenderTier;
+    for sw in [
+        adapter_info("", rune_gpu::DeviceType::Cpu, rune_gpu::Backend::BrowserWebGpu),
+        adapter_info("Google SwiftShader", rune_gpu::DeviceType::Other, rune_gpu::Backend::BrowserWebGpu),
+        adapter_info("softpipe", rune_gpu::DeviceType::Other, rune_gpu::Backend::Gl),
+    ] {
+        assert_eq!(render_tier_for_adapter(&sw), RenderTier::SoftwareGpu, "{sw:?}");
+    }
+    for hw in [
+        adapter_info("Apple M3 Pro", rune_gpu::DeviceType::Other, rune_gpu::Backend::BrowserWebGpu),
+        adapter_info("", rune_gpu::DeviceType::Other, rune_gpu::Backend::BrowserWebGpu),
+        adapter_info("ANGLE (Apple, ANGLE Metal Renderer: Apple M3)", rune_gpu::DeviceType::Other, rune_gpu::Backend::Gl),
+    ] {
+        assert_eq!(render_tier_for_adapter(&hw), RenderTier::HardwareGpu, "{hw:?}");
+    }
+}
+
+#[test]
 fn webgpu_recovery_retries_twice_with_backoff_then_gives_up_on_third_loss() {
     let mut seq = Seq::default();
     let mut state = WebGpuRecovery::default();

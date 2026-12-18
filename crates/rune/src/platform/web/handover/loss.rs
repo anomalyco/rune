@@ -148,6 +148,7 @@ impl Browser {
                 r.app.release_compositor_gpu();
                 r.in_canvas.release_gpu();
                 let rt = r.app.rt_mut();
+                rt.set_render_tier(None);
                 rt.images.invalidate();
                 rt.reset_shader_statuses();
                 return false;
@@ -344,7 +345,9 @@ impl Browser {
             r.mark_gpu_device_lost(lost_epoch);
             r.app.release_compositor_gpu();
             r.in_canvas.release_gpu();
-            r.app.rt_mut().reset_shader_statuses();
+            let rt = r.app.rt_mut();
+            rt.set_render_tier(None);
+            rt.reset_shader_statuses();
             r.app.cancel_frame_captures(crate::CaptureError::DeviceLost);
             r.app.cancel_after_presented();
             r.teardown_terminal_input(window.as_ref());

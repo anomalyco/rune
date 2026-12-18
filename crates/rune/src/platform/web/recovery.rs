@@ -71,6 +71,8 @@ impl Browser {
             }
             CpuFallbackOutcome::NoCpuCanvas => return CpuCanvasFallback::NoCpuCanvas,
             CpuFallbackOutcome::UpdatedReason => {
+                let tier = r.draw.cpu_render_tier();
+                let tier_changed = r.app.rt_mut().set_render_tier(tier);
                 let (native_scale, paint_native) = {
                     let rt = r.app.rt();
                     (rt.env.scale, web_math::cpu_canvas::cpu_effective_native_size(r.size, rt.viewport, rt.env.scale))
@@ -80,7 +82,7 @@ impl Browser {
                     cpu.set_cap(web_math::cpu_canvas::CpuBackingCap::Permanent);
                     web_math::cpu_canvas::cpu_needs_backing_resize(cpu.size(), paint_native, native_scale, cpu.cap().effective(allow_scaled))
                 });
-                if upgrade && let Some(w) = window {
+                if (upgrade || tier_changed) && let Some(w) = window {
                     r.request_redraw(w);
                 }
                 return CpuCanvasFallback::UpdatedReason;
@@ -113,12 +115,12 @@ impl Browser {
         r.note_retained_present_device_lost();
         r.app.release_compositor_gpu();
         r.in_canvas.release_gpu();
+        let tier = r.draw.cpu_render_tier();
         let rt = r.app.rt_mut();
         rt.transparent = self.transparent;
         self.shared.set_gpu_adapter_info(None);
         crate::window::cpu_takes_atlases_back(rt);
-        rt.set_renderer_kind(crate::RendererKind::Cpu);
-        rt.set_gpu_adapter_info(None);
+        super::draw::sync_rt_cpu(rt, tier);
         rt.reset_shader_statuses();
         if let Some(w) = window.or(self.window.as_ref()) {
             let _ = r.sync_surface_scale(w);
@@ -260,6 +262,7 @@ impl Browser {
                         r.app.release_compositor_gpu();
                         r.in_canvas.release_gpu();
                         let rt = r.app.rt_mut();
+                        rt.set_render_tier(None);
                         rt.images.invalidate();
                         rt.reset_shader_statuses();
                     }
@@ -436,8 +439,7 @@ impl Browser {
                             r.sync_gpu_panic_state();
                             self.shared.set_gpu_adapter_info(Some(adapter_info.clone()));
                             let rt = r.app.rt_mut();
-                            rt.set_renderer_kind(crate::RendererKind::Gpu);
-                            rt.set_gpu_adapter_info(Some(adapter_info));
+                            super::draw::sync_rt_gpu(rt, Some(adapter_info));
                             rt.text.atlas.resident_caches.clear();
                             rt.invalidate();
                             if let Some(window) = &self.window {
@@ -521,7 +523,9 @@ impl Browser {
                     r.note_retained_present_device_lost();
                     r.app.release_compositor_gpu();
                     r.in_canvas.release_gpu();
-                    r.app.rt_mut().reset_shader_statuses();
+                    let rt = r.app.rt_mut();
+                    rt.set_render_tier(None);
+                    rt.reset_shader_statuses();
                 }
             }
             rune_core::diagnostic::emit(

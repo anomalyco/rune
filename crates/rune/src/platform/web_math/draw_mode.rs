@@ -68,6 +68,22 @@ impl CpuReason {
     pub(crate) const fn allows_webgl_restore(self) -> bool {
         !self.awaits_initial_gpu()
     }
+
+    /// Settled window-scoped [`crate::RenderTier`] for a page drawing on `CpuCanvas` for this
+    /// reason: `None` while awaiting initial GPU startup (`PendingGpu`) or bounded WebGPU
+    /// device-loss recovery (`WebGpuRecovering`), matching `rune-host`, and
+    /// `Some(RenderTier::SoftwareCpu)` once settled on the CPU canvas.
+    pub(crate) const fn render_tier(self) -> Option<crate::RenderTier> {
+        match self {
+            Self::PendingGpu | Self::WebGpuRecovering => None,
+            Self::CpuOnly
+            | Self::InitFailed
+            | Self::ShaderFailed
+            | Self::HandoverTimedOut
+            | Self::WebGlLost
+            | Self::WebGpuExhausted => Some(crate::RenderTier::SoftwareCpu),
+        }
+    }
 }
 
 /// Payload-free mirror of `platform::web::gpu::Draw`, carrying [`CpuReason`] when drawing on

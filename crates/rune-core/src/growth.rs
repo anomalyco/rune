@@ -611,6 +611,7 @@ impl GrowTrack {
         }
         let prev_h = self.h;
         self.set_superseded(superseded);
+        let snap = spring == Spring::NONE && edge.mask_max == 0.0 && !self.streaming;
         let base_dur = if self.duration.is_finite() { spring.duration.max(self.duration) } else { spring.duration };
         let dur_mul = if edge.duration.is_finite() { edge.duration.max(0.05) } else { 1.0 };
         let spring = with_safe_duration(spring, base_dur * dur_mul);
@@ -671,6 +672,11 @@ impl GrowTrack {
             self.rest_age = 0.0;
             self.set_exact_h(if landed { aim64 } else { next64 });
             self.v = if landed { 0.0 } else { v };
+            self.age += dt;
+        } else if snap {
+            // `Spring::NONE` + unfeathered edge lands in one step instead of ramping from `caps::START`.
+            self.set_exact_h(target64);
+            (self.v, self.mask, self.rest_age) = (0.0, 0.0, 0.0);
             self.age += dt;
         } else if self.whole {
             // Content that arrived complete has nothing to read as it opens: one critically
@@ -775,7 +781,6 @@ impl GrowTrack {
                 self.pace = Pace::Rest;
                 self.rate = 0.0;
                 self.raw_rate = 0.0;
-                self.a = 0.0;
                 self.rest_age = 0.0;
                 self.rested_at = None;
             }
@@ -788,7 +793,8 @@ mod cadence_tests;
 #[cfg(test)]
 mod nested_tests;
 #[cfg(test)]
+mod snap_tests;
+#[cfg(test)]
 mod tests;
-
 #[cfg(test)]
 mod walk;
