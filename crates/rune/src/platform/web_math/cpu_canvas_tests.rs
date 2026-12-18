@@ -45,70 +45,55 @@ fn dirty_rect_row_slice_clamps_bounds_and_computes_tight_row_range() {
 }
 
 #[test]
-fn cpu_strip_height_caps_at_256_rows_and_strip_slices_cover_rects_exactly() {
-    assert_eq!(CPU_IMAGE_STRIP_MAX_ROWS, 256);
-    assert_eq!(cpu_strip_height(1), 1);
-    assert_eq!(cpu_strip_height(120), 120);
-    assert_eq!(cpu_strip_height(256), 256);
-    assert_eq!(cpu_strip_height(2796), 256);
+fn cpu_strip_height_caps_rows_and_bytes_and_strip_slices_cover_rects_exactly() {
+    assert_eq!(CPU_IMAGE_STRIP_MAX_ROWS, 512);
+    assert_eq!(CPU_IMAGE_STRIP_MAX_BYTES, 4 * 1024 * 1024);
+    assert_eq!(cpu_strip_height(1290, 1), 1);
+    assert_eq!(cpu_strip_height(1290, 120), 120);
+    assert_eq!(cpu_strip_height(1290, 512), 512);
+    assert_eq!(cpu_strip_height(1290, 2796), 512);
+    for (w, expected_rows) in [
+        (0u32, 512u32), (880, 512), (1290, 512), (2048, 512),
+        (2160, 485), (2732, 383), (3840, 273), (1_048_577, 1), (u32::MAX, 1),
+    ] {
+        assert_eq!(strip_max_rows(w), expected_rows, "strip_max_rows({w})");
+    }
+    let desktop: Vec<_> = dirty_rect_strip_slices(2160, 1290, [0, 0, 2160, 1290], strip_max_rows(2160)).collect();
+    assert_eq!(desktop.iter().map(|s| s.rh).collect::<Vec<_>>(), vec![485, 485, 320]);
+    assert!((2160usize * 485 * 4) <= CPU_IMAGE_STRIP_MAX_BYTES);
 
-    // Full 3x iPhone viewport (1290 x 2796): 10 strips of 256 rows + final 236-row strip = 11 chunks.
-    let full: Vec<_> = dirty_rect_strip_slices(1290, 2796, [0, 0, 1290, 2796], CPU_IMAGE_STRIP_MAX_ROWS).collect();
-    assert_eq!(full.len(), 11);
+    // Full 3x iPhone viewport (1290 x 2796): 5 strips of 512 rows + final 236-row strip = 6 chunks.
+    let full: Vec<_> = dirty_rect_strip_slices(1290, 2796, [0, 0, 1290, 2796], strip_max_rows(1290)).collect();
+    assert_eq!(full.len(), 6);
     let mut expected_y = 0u32;
     for (idx, strip) in full.iter().enumerate() {
-        let expected_h = if idx < 10 { 256 } else { 236 };
-        assert_eq!(strip.x0, 0);
-        assert_eq!(strip.rw, 1290);
-        assert_eq!(strip.y0, expected_y);
-        assert_eq!(strip.rh, expected_h);
-        assert!(strip.rh <= CPU_IMAGE_STRIP_MAX_ROWS);
+        let expected_h = if idx < 5 { 512 } else { 236 };
+        assert_eq!((strip.x0, strip.rw, strip.y0, strip.rh), (0, 1290, expected_y, expected_h));
         assert_eq!(strip.byte_start, expected_y as usize * 1290 * 4);
         assert_eq!(strip.byte_end, (expected_y + expected_h) as usize * 1290 * 4);
         expected_y += expected_h;
     }
     assert_eq!(expected_y, 2796);
 
-    // Partial dirty rect with non-zero x0 and y0 spanning 3 strips: [100, 300, 500, 900) on 1290 x 2796.
-    let partial: Vec<_> = dirty_rect_strip_slices(1290, 2796, [100, 300, 500, 900], CPU_IMAGE_STRIP_MAX_ROWS).collect();
+    // Partial dirty rect with non-zero x0 and y0 spanning 3 strips: [100, 300, 500, 1412) on 1290 x 2796.
+    let partial: Vec<_> = dirty_rect_strip_slices(1290, 2796, [100, 300, 500, 1412], CPU_IMAGE_STRIP_MAX_ROWS).collect();
     assert_eq!(
         partial,
         vec![
-            DirtyRectUpload {
-                x0: 100,
-                y0: 300,
-                rw: 400,
-                rh: 256,
-                byte_start: 300 * 1290 * 4,
-                byte_end: 556 * 1290 * 4,
-            },
-            DirtyRectUpload {
-                x0: 100,
-                y0: 556,
-                rw: 400,
-                rh: 256,
-                byte_start: 556 * 1290 * 4,
-                byte_end: 812 * 1290 * 4,
-            },
-            DirtyRectUpload {
-                x0: 100,
-                y0: 812,
-                rw: 400,
-                rh: 88,
-                byte_start: 812 * 1290 * 4,
-                byte_end: 900 * 1290 * 4,
-            },
+            DirtyRectUpload { x0: 100, y0: 300, rw: 400, rh: 512, byte_start: 300 * 1290 * 4, byte_end: 812 * 1290 * 4 },
+            DirtyRectUpload { x0: 100, y0: 812, rw: 400, rh: 512, byte_start: 812 * 1290 * 4, byte_end: 1324 * 1290 * 4 },
+            DirtyRectUpload { x0: 100, y0: 1324, rw: 400, rh: 88, byte_start: 1324 * 1290 * 4, byte_end: 1412 * 1290 * 4 },
         ],
     );
 
-    // Exact multiple of 256 rows and out-of-bounds clamping produce exact non-empty strips.
-    let exact: Vec<_> = dirty_rect_strip_slices(64, 600, [8, 12, 80, 524], CPU_IMAGE_STRIP_MAX_ROWS).collect();
+    // Exact multiple of 512 rows and out-of-bounds clamping produce exact non-empty strips.
+    let exact: Vec<_> = dirty_rect_strip_slices(64, 1200, [8, 12, 80, 1036], CPU_IMAGE_STRIP_MAX_ROWS).collect();
     assert_eq!(exact.len(), 2);
-    assert_eq!((exact[0].x0, exact[0].y0, exact[0].rw, exact[0].rh), (8, 12, 56, 256));
-    assert_eq!((exact[1].x0, exact[1].y0, exact[1].rw, exact[1].rh), (8, 268, 56, 256));
+    assert_eq!((exact[0].x0, exact[0].y0, exact[0].rw, exact[0].rh), (8, 12, 56, 512));
+    assert_eq!((exact[1].x0, exact[1].y0, exact[1].rw, exact[1].rh), (8, 524, 56, 512));
 
     // Empty, inverted, out-of-bounds, or zero-height strip cap yield zero slices.
-    assert!(dirty_rect_strip_slices(64, 64, [10, 10, 10, 20], 256).next().is_none());
+    assert!(dirty_rect_strip_slices(64, 64, [10, 10, 10, 20], 512).next().is_none());
     assert!(dirty_rect_strip_slices(64, 64, [0, 0, 64, 64], 0).next().is_none());
 }
 
@@ -496,7 +481,7 @@ fn cpu_canvas_hide_releases_backing_and_next_paint_reallocates_cleanly() {
         if resized {
             buffer.clear();
             buffer.resize(w as usize * h as usize * 4, 0);
-            *strip_h = cpu_strip_height(h);
+            *strip_h = cpu_strip_height(w, h);
             painter.forget();
             *size = (w, h);
         }
@@ -561,7 +546,7 @@ fn cpu_canvas_hide_releases_backing_and_next_paint_reallocates_cleanly() {
     assert!(resized_resume, "resumed paint must detect size == (0, 0) != (w, h)");
     assert!(!blit_resume, "resumed paint must not self-blit from a cleared 0x0 canvas");
     assert_eq!(size, NATIVE_SIZE);
-    assert_eq!(strip_h, cpu_strip_height(NATIVE_SIZE.1));
+    assert_eq!(strip_h, cpu_strip_height(NATIVE_SIZE.0, NATIVE_SIZE.1));
     let strips: Vec<_> = rects_resume
         .iter()
         .flat_map(|&r| dirty_rect_strip_slices(NATIVE_SIZE.0, NATIVE_SIZE.1, r, CPU_IMAGE_STRIP_MAX_ROWS))
@@ -755,13 +740,13 @@ fn swizzle_bgra_strip_to_rgba_matches_oracle_across_prime_widths_multi_strip_and
     let mut out = Vec::new();
     // 1. Invalid / empty / out-of-bounds / short inputs fail and clear out_rgba.
     out.extend_from_slice(&[1, 2, 3, 4]);
-    assert!(!swizzle_bgra_strip_to_rgba(&[0; 16], 0, 0, 1, 1, false, &mut out));
+    assert_eq!(swizzle_bgra_strip_to_rgba(&[0; 16], 0, 0, 1, 1, false, &mut out), None);
     assert!(out.is_empty());
-    assert!(!swizzle_bgra_strip_to_rgba(&[0; 16], 4, 0, 0, 1, false, &mut out));
-    assert!(!swizzle_bgra_strip_to_rgba(&[0; 16], 4, 0, 1, 0, false, &mut out));
-    assert!(!swizzle_bgra_strip_to_rgba(&[0; 16], 4, 3, 2, 1, false, &mut out));
-    assert!(!swizzle_bgra_strip_to_rgba(&[0; 12], 4, 0, 4, 1, false, &mut out));
-    assert!(!swizzle_bgra_strip_to_rgba(&[0; 16], 4, u32::MAX, 1, 1, false, &mut out));
+    assert_eq!(swizzle_bgra_strip_to_rgba(&[0; 16], 4, 0, 0, 1, false, &mut out), None);
+    assert_eq!(swizzle_bgra_strip_to_rgba(&[0; 16], 4, 0, 1, 0, false, &mut out), None);
+    assert_eq!(swizzle_bgra_strip_to_rgba(&[0; 16], 4, 3, 2, 1, false, &mut out), None);
+    assert_eq!(swizzle_bgra_strip_to_rgba(&[0; 12], 4, 0, 4, 1, false, &mut out), None);
+    assert_eq!(swizzle_bgra_strip_to_rgba(&[0; 16], 4, u32::MAX, 1, 1, false, &mut out), None);
 
     // 2. Prime widths (1, 3, 7, 17, 65) exercise 16B SIMD, 8B SWAR, and 4B tail in full & sub-width modes.
     for transparent in [false, true] {
@@ -780,14 +765,16 @@ fn swizzle_bgra_strip_to_rgba_matches_oracle_across_prime_widths_multi_strip_and
                 px[3] = a;
             }
             // Full-width swizzle.
-            assert!(swizzle_bgra_strip_to_rgba(&buf, w, 0, w, h, transparent, &mut out));
-            assert_eq!(out, scalar_swizzle_oracle(&buf, w, 0, w, h, transparent), "full w={w} t={transparent}");
+            let full_n = (w * h * 4) as usize;
+            assert_eq!(swizzle_bgra_strip_to_rgba(&buf, w, 0, w, h, transparent, &mut out), Some(full_n));
+            assert_eq!(&out[..full_n], scalar_swizzle_oracle(&buf, w, 0, w, h, transparent).as_slice(), "full w={w} t={transparent}");
             // Sub-width slices covering odd/even offsets and widths.
             if w >= 3 {
                 let x0 = 1;
                 let rw = w - 2;
-                assert!(swizzle_bgra_strip_to_rgba(&buf, w, x0, rw, h, transparent, &mut out));
-                assert_eq!(out, scalar_swizzle_oracle(&buf, w, x0, rw, h, transparent), "sub w={w} t={transparent}");
+                let sub_n = (rw * h * 4) as usize;
+                assert_eq!(swizzle_bgra_strip_to_rgba(&buf, w, x0, rw, h, transparent, &mut out), Some(sub_n));
+                assert_eq!(&out[..sub_n], scalar_swizzle_oracle(&buf, w, x0, rw, h, transparent).as_slice(), "sub w={w} t={transparent}");
             }
         }
     }
@@ -811,8 +798,9 @@ fn swizzle_bgra_strip_to_rgba_matches_oracle_across_prime_widths_multi_strip_and
         let r3 = (768 + a) * 4;
         ramp[r3..r3 + 4].copy_from_slice(&[240, 200, 180, if a % 3 == 0 { 0 } else { a as u8 }]);
     }
-    assert!(swizzle_bgra_strip_to_rgba(&ramp, w, 0, w, h, true, &mut out));
-    assert_eq!(out, scalar_swizzle_oracle(&ramp, w, 0, w, h, true));
+    let ramp_n = (w * h * 4) as usize;
+    assert_eq!(swizzle_bgra_strip_to_rgba(&ramp, w, 0, w, h, true, &mut out), Some(ramp_n));
+    assert_eq!(&out[..ramp_n], scalar_swizzle_oracle(&ramp, w, 0, w, h, true).as_slice());
     // Verify white glow unpremultiplies cleanly to [255, 255, 255, a] and alpha=0 clears junk RGB.
     assert_eq!(&out[0..4], &[0, 0, 0, 0]);
     for a in 1..256usize {
@@ -820,17 +808,20 @@ fn swizzle_bgra_strip_to_rgba_matches_oracle_across_prime_widths_multi_strip_and
     }
     assert_eq!(&out[768 * 4..768 * 4 + 4], &[0, 0, 0, 0], "alpha=0 clears non-zero premul junk");
 
-    // 4. Multi-strip (> 256 rows) upload matches full-frame oracle pixel-for-pixel.
-    let (mw, mh) = (19u32, 300u32);
+    // 4. Multi-strip (> 512 rows) upload matches full-frame oracle pixel-for-pixel.
+    let (mw, mh) = (19u32, 560u32);
     let mut tall = vec![0u8; (mw * mh * 4) as usize];
     for (i, b) in tall.iter_mut().enumerate() {
         *b = ((i * 17 + 3) & 0xff) as u8;
     }
     let mut canvas = vec![0x33u8; (mw * mh * 4) as usize];
-    let strips: Vec<_> = dirty_rect_strip_slices(mw, mh, [3, 10, 16, 290], CPU_IMAGE_STRIP_MAX_ROWS).collect();
+    let strips: Vec<_> = dirty_rect_strip_slices(mw, mh, [3, 10, 16, 550], CPU_IMAGE_STRIP_MAX_ROWS).collect();
     assert_eq!(strips.len(), 2);
     for s in strips {
-        assert!(swizzle_bgra_strip_to_rgba(&tall[s.byte_start..s.byte_end], mw, s.x0, s.rw, s.rh, false, &mut out));
+        assert_eq!(
+            swizzle_bgra_strip_to_rgba(&tall[s.byte_start..s.byte_end], mw, s.x0, s.rw, s.rh, false, &mut out),
+            Some((s.rw * s.rh * 4) as usize),
+        );
         for row in 0..s.rh as usize {
             let dst = ((s.y0 as usize + row) * mw as usize + s.x0 as usize) * 4;
             let src = row * s.rw as usize * 4;
@@ -841,7 +832,7 @@ fn swizzle_bgra_strip_to_rgba_matches_oracle_across_prime_widths_multi_strip_and
     for y in 0..mh as usize {
         for x in 0..mw as usize {
             let p = (y * mw as usize + x) * 4;
-            if (3..16).contains(&x) && (10..290).contains(&y) {
+            if (3..16).contains(&x) && (10..550).contains(&y) {
                 assert_eq!(&canvas[p..p + 4], &full_expected[p..p + 4], "strip ({x},{y})");
             } else {
                 assert_eq!(&canvas[p..p + 4], &[0x33; 4], "untouched ({x},{y})");
@@ -907,7 +898,7 @@ fn scroll_frame_direct_rect_upload_matches_full_framebuffer_without_self_blit() 
         // Replay ONLY `&painted.rects` via strip swizzle (ZERO drawImage self-blit!).
         for &rect in &painted.rects {
             for u in dirty_rect_strip_slices(w, h, rect, CPU_IMAGE_STRIP_MAX_ROWS) {
-                assert!(swizzle_bgra_strip_to_rgba(&bgra[u.byte_start..u.byte_end], w, u.x0, u.rw, u.rh, false, &mut strip));
+                assert_eq!(swizzle_bgra_strip_to_rgba(&bgra[u.byte_start..u.byte_end], w, u.x0, u.rw, u.rh, false, &mut strip), Some((u.rw * u.rh * 4) as usize));
                 for row in 0..u.rh as usize {
                     let dst = ((u.y0 as usize + row) * w as usize + u.x0 as usize) * 4;
                     let src = row * u.rw as usize * 4;

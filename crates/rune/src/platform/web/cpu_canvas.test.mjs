@@ -264,3 +264,35 @@ test('putRgbaStrip ignores hidden/released ImageData and uploads cleanly into a 
     const lastRowInSrc = 9 * w * 4;
     assert.deepEqual([...reallocated.data.slice(lastRowInStrip, lastRowInStrip + 4)], [...rgba.slice(lastRowInSrc, lastRowInSrc + 4)]);
 });
+
+test('putRgbaStrip copies directly into Uint8ClampedArray without reading data.buffer or dropping byteOffset', () => {
+    const w = 4;
+    const h = 3;
+    const backing = new ArrayBuffer(w * h * 4 + 12);
+    const sentinel = new Uint8Array(backing);
+    sentinel.fill(0xee);
+    const data = new Uint8ClampedArray(backing, 8, w * h * 4);
+    data.fill(0x11);
+    Object.defineProperty(data, 'buffer', {
+        get() {
+            throw new Error('putRgbaStrip should not wrap or materialize data.buffer');
+        },
+    });
+    const image = { width: w, height: h, data };
+    const ctx = makeCtx();
+
+    // Full-width write.
+    const full = new Uint8Array(w * 2 * 4);
+    for (let i = 0; i < full.length; i++) full[i] = i;
+    assert.equal(putRgbaStrip(ctx, image, full, 0, 0, w, 2), true);
+    assert.deepEqual([...data.slice(0, full.length)], [...full]);
+
+    // Sub-width write on row 0 at x0 = 1, rw = 2.
+    const sub = new Uint8Array([9, 8, 7, 6, 5, 4, 3, 2]);
+    assert.equal(putRgbaStrip(ctx, image, sub, 1, 5, 2, 1), true);
+    assert.deepEqual([...data.slice(4, 12)], [...sub]);
+
+    // Guard bytes outside the offset slice stay untouched.
+    assert.deepEqual([...sentinel.slice(0, 8)], Array(8).fill(0xee));
+    assert.deepEqual([...sentinel.slice(8 + w * h * 4)], Array(4).fill(0xee));
+});
