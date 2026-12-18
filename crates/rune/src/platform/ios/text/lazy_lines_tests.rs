@@ -479,8 +479,9 @@ fn lazy_lines_cover_multiline_selection_wrap_blanks_cache_eviction_and_raw_word_
         );
     }
 
-    // 3. Single shaped paragraph wrapping to >= 256 visual lines activates lazy mode via visual_lines.
-    let single_long = "word ".repeat(6_000);
+    // 3. A shaped paragraph wrapping to >= 256 visual lines (only 2 logical paragraphs so
+    //    `TextLayout::Paragraphs` is used and summing `para.lines` would be 2) activates lazy mode.
+    let single_long = format!("{}\nx", "word ".repeat(2_000));
     let mut rt_s = Runtime::with_text(
         App { doc: TextEdit::new(&single_long), other: TextEdit::new("o"), width: 140.0 },
         view,
@@ -492,7 +493,15 @@ fn lazy_lines_cover_multiline_selection_wrap_blanks_cache_eviction_and_raw_word_
     rt_s.frame(0.0);
     rt_s.update(|s, tx| { s.doc.set_caret(0); tx.focus("input", false); });
     settle(&mut rt_s);
+    {
+        let idx = rt_s.core().focused_index().expect("focused");
+        let Some(TextLayout::Paragraphs(pl)) = rt_s.core().tree.nodes[idx].text_layout() else {
+            panic!("expected ParagraphLayout for 2-paragraph input");
+        };
+        assert_eq!(pl.paragraphs.len(), 2);
+        assert!(pl.paragraphs[0].is_shaped() && pl.paragraphs[0].lines == 1);
+    }
     let mut mgr_s = SessionManager::default();
-    assert!(sync(&mut rt_s, &mut mgr_s).1, "single long wrapped paragraph (>= 256 visual lines) must be lazy");
+    assert!(sync(&mut rt_s, &mut mgr_s).1, "long wrapped shaped paragraph (>= 256 visual lines) must be lazy");
     assert_eq!(mgr_s.active().expect("active_s").materialized_line_count(), 0);
 }
