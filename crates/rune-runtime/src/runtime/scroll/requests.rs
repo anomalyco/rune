@@ -68,18 +68,17 @@ use crate::machine::{Attempt, Effects};
     web_wheel_claim: Option<(Attempt, WebWheelClaim)>,
     /// Reusable scratch buffers for `SnapPhase` sampling and pinned-reflow row matching.
     #[doc(hidden)] pub snap_scratch: super::drawn::SnapScratch,
-    /// Viewports whose `El::stick_bottom_stop_at` fired this step while virtual lists exist,
-    /// storing `(viewport_id, stop_offset)` for pre-paint virtual mount & re-anchoring.
+    /// `(viewport_id, stop_offset)` pairs for `El::stick_bottom_stop_at` pre-paint re-anchoring.
     #[doc(hidden)] pub stop_reanchor: Vec<(NodeId, f64)>,
     /// Outer-frame ID (`FrameState::last_outer_frame_id`) stamped on any scroll motion or landing.
     #[doc(hidden)] pub scroll_motion_frame: u64,
     #[doc(hidden)] pub clamp_pending: bool,
+    #[doc(hidden)] pub has_tx_watch: bool,
     #[doc(hidden)] pub tell_followups: u8,
 }
 
 impl ScrollTables {
-    // Single-caller constructor for `RuntimeCore::new`; inlined so it stays in its caller's
-    // codegen unit instead of shifting partitioning and dropping inlining in the paint walk.
+    // Single-caller constructor for `RuntimeCore::new`; inlined to preserve paint-walk CGU layout.
     #[inline]
     #[doc(hidden)] pub fn new() -> Self {
         Self {
@@ -103,6 +102,7 @@ impl ScrollTables {
             stop_reanchor: Vec::new(),
             scroll_motion_frame: 0,
             clamp_pending: false,
+            has_tx_watch: false,
             tell_followups: 0,
         }
     }

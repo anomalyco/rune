@@ -513,6 +513,7 @@ impl RuntimeCore {
         self.report_at_bottom();
         self.report_near_top();
         post_anim |= self.report_scroll_snap();
+        post_anim |= self.report_scroll_offset_tx(app);
         post_anim |= self.report_visible_rows();
         self.report_layout();
         let lock_changed = self.sync_pointer_lock();

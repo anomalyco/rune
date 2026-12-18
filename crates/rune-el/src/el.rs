@@ -394,6 +394,7 @@ pub type FieldMenuBuildFn = Rc<dyn Fn(crate::states::States<'_>, &crate::FieldMe
 
 #[doc(hidden)] pub type LayoutTxFn = Rc<dyn Fn(crate::states::States<'_>, [f32; 4], &mut Tx)>;
 pub type ScrollOffsetFn = Rc<dyn Fn(crate::ScrollPos)>;
+#[doc(hidden)] pub type ScrollOffsetTxFn = Rc<dyn Fn(crate::states::States<'_>, crate::ScrollPos, &mut Tx)>;
 #[doc(hidden)] pub type WindowFocusFn = Rc<dyn Fn(crate::states::States<'_>, bool, &mut Tx)>;
 pub type LanguagesFn = Rc<dyn Fn(crate::states::States<'_>, Vec<String>, &mut Tx)>;
 
