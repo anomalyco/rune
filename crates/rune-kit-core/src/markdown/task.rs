@@ -143,7 +143,10 @@ pub(super) fn active_mark(look: TaskActive, size: f32) -> El {
             let d = side(size * 0.4);
             el().size(d, d).radius(d * 0.5).fill(look.ink)
         }
-        TaskActiveMark::Dash => el().size(side(size * 0.55), 2.0).radius(1.0).fill(look.ink),
+        TaskActiveMark::Dash => {
+            let h = side(2.0);
+            el().size(side(size * 0.55), h).radius(h * 0.5).fill(look.ink)
+        }
         TaskActiveMark::Ring => {
             let d = side(size * 0.55);
             el().size(d, d).radius(d * 0.5).border(1.5, look.ink)
