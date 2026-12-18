@@ -204,8 +204,9 @@ fn wrap_anywhere_keeps_wide_open_lazy_hits_groups_across_word_breaks_and_falls_b
         ));
         assert_layout_bits_eq(&pl1, &cold_240, &format!("s={scale}-240"));
 
-        // 3. Subsequent narrow across word breaks (240 -> 180) answers all 128 misses via groups
-        //    while keeping a held snapshot untouched.
+        // 3. Subsequent narrow across word breaks (240 -> 128) changes visual line count so
+        //    `flush_subrun` exercises the run-digest hit path instead of direct key reuse, and
+        //    answers all 128 misses via groups while keeping a held snapshot untouched.
         let snap = Rc::clone(&pl1);
         let snap_h = snap.height.to_bits();
         let snap_lines = snap.total_visual_lines();
@@ -220,7 +221,7 @@ fn wrap_anywhere_keeps_wide_open_lazy_hits_groups_across_word_breaks_and_falls_b
             &spec,
             true,
             scale,
-            Some(180.0 * scale),
+            Some(128.0 * scale),
             Alignment::Start,
             Some(TextLayout::Paragraphs(pl1)),
         ));
@@ -231,30 +232,30 @@ fn wrap_anywhere_keeps_wide_open_lazy_hits_groups_across_word_breaks_and_falls_b
                 take_wrap_cache_run_digest_hits(),
             ),
             (0, 0, 1),
-            "s={scale}: 240->180 must avoid rescans and rehashes"
+            "s={scale}: 240->128 must avoid rescans and rehashes"
         );
         assert_eq!(
             (take_wrap_cache_row_misses(), take_wrap_cache_group_hits()),
             (deferred, deferred),
-            "s={scale}: 240->180 must answer every interval miss via break groups"
+            "s={scale}: 240->128 must answer every interval miss via break groups"
         );
         assert_eq!(
             (snap.height.to_bits(), snap.total_visual_lines()),
             (snap_h, snap_lines)
         );
-        let cold_180 = unwrap_pl(cold_ts.layout_text(
+        let cold_128 = unwrap_pl(cold_ts.layout_text(
             &spec,
             true,
             scale,
-            Some(180.0 * scale),
+            Some(128.0 * scale),
             Alignment::Start,
             None,
         ));
-        assert_layout_bits_eq(&pl2, &cold_180, &format!("s={scale}-180"));
+        assert_layout_bits_eq(&pl2, &cold_128, &format!("s={scale}-128"));
         assert_layout_bits_eq(
             &drain_clone(&pl2),
-            &drain_clone(&cold_180),
-            &format!("s={scale}-180-drain"),
+            &drain_clone(&cold_128),
+            &format!("s={scale}-128-drain"),
         );
 
         // 4. Narrowing to 46 matches cold; narrowing to 30 (below widest word) falls back cleanly
