@@ -236,6 +236,9 @@ impl SharedSpans {
         match self {
             Self::Empty => Self::Empty,
             Self::ColorShared(rc, _) => {
+                if a == 0 && !rc.is_empty() && rc.iter().all(|s| s.start < s.end && s.end <= b) {
+                    return self.clone();
+                }
                 let first = rc.partition_point(|s| s.end <= a);
                 let mut out: Vec<ColorSpan> = Vec::new();
                 for &s in &rc[first..] {
@@ -251,8 +254,11 @@ impl SharedSpans {
                 Self::from_color_shared(out.into())
             }
             _ => {
-                let out: Vec<Span> = self
-                    .as_slice()
+                let spans = self.as_slice();
+                if a == 0 && !spans.is_empty() && spans.iter().all(|s| s.start < s.end && s.end <= b) {
+                    return self.clone();
+                }
+                let out: Vec<Span> = spans
                     .iter()
                     .filter_map(|s| {
                         let start = s.start.max(a);
@@ -368,7 +374,10 @@ impl SharedSpans {
                 let owned: Box<[Span]> = rc.iter().copied().map(ColorSpan::to_span).collect();
                 Self::Owned(owned)
             }
-            Self::SharedCertifiedVec(rc, _) => Self::Owned(rc.as_slice().to_vec().into_boxed_slice()),
+            Self::SharedCertifiedVec(rc, _) => Self::from_vec(match Rc::try_unwrap(rc) {
+                Ok(cert) => cert.into_vec(),
+                Err(rc) => rc.as_slice().to_vec(),
+            }),
         };
         *self = next;
         match self {
@@ -385,6 +394,13 @@ impl SharedSpans {
     /// Remaps every span's `(start, end)` byte offsets in place, preserving compact `ColorSpan`
     /// storage and re-verifying its proof, or resetting regular span proofs to `UNCERTIFIED`.
     #[doc(hidden)] pub fn remap_byte_ranges(&mut self, mut map_range: impl FnMut(u32, u32) -> (u32, u32)) {
+        if self.try_edit_color_in_place(|slice| {
+            for sp in slice {
+                (sp.start, sp.end) = map_range(sp.start, sp.end);
+            }
+        }) {
+            return;
+        }
         if let Self::ColorShared(rc, _) = self {
             let mut mapped: Vec<ColorSpan> = Vec::with_capacity(rc.len());
             for &sp in rc.iter() {

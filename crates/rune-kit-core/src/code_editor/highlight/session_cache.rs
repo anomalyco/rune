@@ -81,7 +81,7 @@ impl EditorSyntaxMeta {
             step_seq: 0,
             current: None,
             prev: None,
-            splice_buf: SpliceBuf::Empty,
+            splice_buf: SpliceBuf::default(),
         }
     }
 
@@ -124,7 +124,7 @@ impl EditorSyntaxMeta {
             self.rotate_current_to_prev();
         }
         if !keep_buf {
-            self.splice_buf.clear_and_shrink();
+            self.splice_buf.drop_doc_color();
         }
         self.session_rev = ctx.rev;
         self.session_hash = ctx.text_hash;
@@ -435,7 +435,7 @@ impl EditorSyntaxCache {
         };
         let m = &mut self.meta[mi].1;
         if !keep_buf {
-            m.splice_buf.clear_and_shrink();
+            m.splice_buf.drop_doc_color();
         }
         m.pending_line = next_pending;
         m.pending_byte = next_byte;
