@@ -12,9 +12,6 @@ mod ranking;
 
 use super::order::{order_layers, positions};
 use super::steady::{self, Memo};
-#[cfg(test)]
-use along::isotonic;
-use along::isotonic_above;
 use ranking::Ranked;
 
 /// The most ranks one edge asks to span (`minlen`); longer links draw this long.
@@ -140,7 +137,8 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
         held.filter(|_| v < n)
             .and_then(|m| m.along.get(v).copied().flatten())
     };
-    let (mut x, seps) = along::positions(g, sp, &nodes, &layers, &node_chains, floor);
+    let mut solver = along::Solver::default();
+    let (mut x, seps) = along::positions(g, sp, &nodes, &layers, &node_chains, floor, &mut solver);
 
     // 6. Layer depths, with room at each cluster's top and bottom.
     let mut first = vec![usize::MAX; g.clusters.len()];
@@ -433,14 +431,9 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
                 *xv += s;
             }
             for (layer, sep) in layers.iter().zip(&seps) {
-                let want: Vec<f32> = layer.iter().map(|&v| x[v]).collect();
-                let placed = isotonic_above(
-                    want,
-                    vec![1.0; layer.len()],
-                    sep,
-                    layer.iter().map(|&v| floor(v)),
-                );
-                for (&v, p) in layer.iter().zip(placed) {
+                let targets = layer.iter().map(|&v| (x[v], 1.0, floor(v)));
+                let placed = solver.solve(targets, sep);
+                for (&v, &p) in layer.iter().zip(placed) {
                     x[v] = p;
                 }
             }

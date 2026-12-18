@@ -85,9 +85,25 @@ fn interleaved_subgraphs_keep_one_order_and_never_overlap() {
 
 #[test]
 fn isotonic_keeps_separation_and_hits_free_targets() {
-    assert_eq!(isotonic(&[0.0, 100.0], &[1.0, 1.0], &[10.0]), vec![0.0, 100.0]);
-    let x = isotonic(&[50.0, 50.0], &[1.0, 1.0], &[20.0]);
-    assert_eq!(x, vec![40.0, 60.0]);
+    let mut solver = along::Solver::default();
+    let free = [(0.0, 1.0, None), (100.0, 1.0, None)];
+    assert_eq!(solver.solve(free.into_iter(), &[10.0]), &[0.0, 100.0]);
+    let tied = [(50.0, 1.0, None); 2];
+    assert_eq!(solver.solve(tied.into_iter(), &[20.0]), &[40.0, 60.0]);
+}
+
+#[test]
+fn consecutive_ranks_reset_streaming_floors_and_weights() {
+    let mut solver = along::Solver::default();
+    let pinned = [(0.0, 1.0, Some(25.0)), (0.0, 1.0, None), (31.0, 2.0, None)];
+    let free = [(50.0, 1.0, None), (10.0, 3.0, None)];
+    for _ in 0..2 {
+        let a = solver.solve(pinned.into_iter(), &[10.0, 15.0]);
+        assert_eq!(a, &[25.0, 35.0, 50.0]);
+        assert!(solver.solve(std::iter::empty(), &[]).is_empty());
+        let b = solver.solve(free.into_iter(), &[8.0]);
+        assert_eq!(b, &[14.0, 22.0]);
+    }
 }
 
 #[test]
