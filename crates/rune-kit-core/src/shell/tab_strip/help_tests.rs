@@ -445,9 +445,9 @@ fn strip_toggle_and_inline_editor_suppress_auto_help_and_lazy_tabs_match() {
             .tab_max_width(120.0)
             .lazy_tabs(
                 vec![
-                    TabSlot { id: "lz-pin".into(), pinned: true, two_line: false, keep: false },
-                    TabSlot { id: "lz-long".into(), pinned: false, two_line: false, keep: false },
-                    TabSlot { id: "lz-muted".into(), pinned: false, two_line: false, keep: false },
+                    TabSlot::new("lz-pin").pinned(true),
+                    TabSlot::new("lz-long"),
+                    TabSlot::new("lz-muted"),
                 ],
                 |i| match i {
                     0 => TabItem::new("lz-pin", "Lazy Pinned").pinned(true),

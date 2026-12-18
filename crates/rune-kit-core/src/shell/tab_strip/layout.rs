@@ -18,6 +18,7 @@ use super::widths::{
 use super::band::{band, landing_slot, resolve_rtl_x, vertical_content_height, wrap_horizontal_scroll, wrap_vertical_scroll};
 use super::{BAND_PAST, TabDensity, TabItemStatus, TabOrientation, TabOverflow, TabSlot, TabWords, auto_scroll, group, tab};
 use crate::containers::table::ViewportScrollBar;
+use crate::tokens::metrics::non_neg;
 use crate::{IconButton, Kit, Spinner};
 
 pub(super) type Wrap<'a> = Box<dyn FnOnce(El, TabDensity) -> El + 'a>;
@@ -76,6 +77,7 @@ pub(super) struct TabItemCore<'a> {
     pub window_drag: bool,
     pub drag_out: bool,
     pub allow_drop_onto: Option<bool>,
+    pub width: Option<f32>,
     pub wrap: Option<Wrap<'a>>,
 }
 
@@ -98,6 +100,7 @@ impl<'a> TabItemCore<'a> {
             window_drag: false,
             drag_out: false,
             allow_drop_onto: None,
+            width: None,
             wrap: None,
         }
     }
@@ -296,14 +299,15 @@ impl<'a> TabStripCore<'a> {
         let font = tab::title_font(k);
         let has_close = bind.has_close();
         let hover_none = self.hover_none;
-        let raw_measure_item = |item: &TabItemCore<'_>| -> f32 {
+        let raw_measure_item = |item: &TabItemCore<'_>, slot_width: Option<f32>| -> f32 {
+            if let Some(w) = item.width.or(slot_width) { return non_neg(w); }
             let closable_slot = item.closable && has_close;
             let has_slot = closable_slot || item.status.is_some();
             let touch_status = hover_none && closable_slot && item.status.is_some();
             tab::intrinsic_width(&item.title, has_slot, touch_status, font, k)
         };
-        let measure_item = |item: &TabItemCore<'_>| -> f32 {
-            if item.pinned { bound_pinned_w } else { clamp_tab_width(raw_measure_item(item), bound_min_w, bound_max_w) }
+        let measure_item = |item: &TabItemCore<'_>, slot_width: Option<f32>| -> f32 {
+            if item.pinned { bound_pinned_w } else { clamp_tab_width(raw_measure_item(item, slot_width), bound_min_w, bound_max_w) }
         };
         let mut nat_cache: Option<StripNaturalCache> = None;
         let strip_drop_onto = self.allow_drop_onto;
@@ -311,7 +315,7 @@ impl<'a> TabStripCore<'a> {
         let (slots, mut build, natural_widths, lazy_banded, lazy_banded_content, mut snap_allow): (Vec<TabSlot<'a>>, Build<'a>, Option<Vec<f32>>, bool, bool, Vec<bool>) = match self.lazy.take() {
             Some((slots, mut build_fn)) if slots.len() <= BAND_PAST => {
                 let mut items: Vec<Option<TabItemCore<'a>>> = (0..slots.len()).map(|i| Some(build_fn(i))).collect();
-                let widths = content_width.then(|| items.iter().map(|it| it.as_ref().map_or(fallback_w, &measure_item)).collect());
+                let widths = content_width.then(|| items.iter().zip(&slots).map(|(it, s)| it.as_ref().map_or(fallback_w, |t| measure_item(t, s.width))).collect());
                 let flags = items.iter().map(|it| it.as_ref().and_then(|t| t.allow_drop_onto).unwrap_or(strip_drop_onto)).collect();
                 let take = Box::new(move |i: usize| {
                     items.get_mut(i).and_then(Option::take).unwrap_or_else(|| TabItemCore::new(Cow::Borrowed(""), Cow::Borrowed("")))
@@ -326,12 +330,14 @@ impl<'a> TabStripCore<'a> {
                         if t.pinned {
                             bound_pinned_w
                         } else {
-                            let cached = cache.get(&t.id).or_else(|| {
-                                scroll_content
-                                    .then(|| rune::memo::layout_with(&format!("t-{}", t.id), |r| r[2]).filter(|w| w.is_finite() && *w > 0.0))
-                                    .flatten()
+                            let raw = t.width.map(non_neg).unwrap_or_else(|| {
+                                cache.get(&t.id).or_else(|| {
+                                    scroll_content
+                                        .then(|| rune::memo::layout_with(&format!("t-{}", t.id), |r| r[2]).filter(|w| w.is_finite() && *w > 0.0))
+                                        .flatten()
+                                }).unwrap_or(FALLBACK_CONTENT_WIDTH)
                             });
-                            clamp_tab_width(cached.unwrap_or(FALLBACK_CONTENT_WIDTH), bound_min_w, bound_max_w)
+                            clamp_tab_width(raw, bound_min_w, bound_max_w)
                         }
                     })
                     .collect();
@@ -344,8 +350,8 @@ impl<'a> TabStripCore<'a> {
                 (slots, build_fn, None, true, false, flags)
             }
             None => {
-                let slots = self.items.iter().map(|t| TabSlot { id: t.id.clone(), pinned: t.pinned, two_line: t.subtitle.is_some(), keep: t.marked || t.editor.is_some() }).collect();
-                let widths = content_width.then(|| self.items.iter().map(&measure_item).collect());
+                let slots = self.items.iter().map(|t| TabSlot { id: t.id.clone(), pinned: t.pinned, two_line: t.subtitle.is_some(), keep: t.marked || t.editor.is_some(), width: t.width }).collect();
+                let widths = content_width.then(|| self.items.iter().map(|t| measure_item(t, None)).collect());
                 let flags = self.items.iter().map(|t| t.allow_drop_onto.unwrap_or(strip_drop_onto)).collect();
                 let mut items: Vec<Option<TabItemCore<'a>>> = std::mem::take(&mut self.items).into_iter().map(Some).collect();
                 (slots, Box::new(move |i| items[i].take().expect("a tab builds once")), widths, false, false, flags)
@@ -670,7 +676,7 @@ impl<'a> TabStripCore<'a> {
                     let nat = if pin {
                         bound_pinned_w
                     } else {
-                        let raw = raw_measure_item(&item);
+                        let raw = raw_measure_item(&item, slots[i].width);
                         if let Some(cache) = &nat_cache {
                             cache.record(&item.id, raw);
                         }

@@ -162,8 +162,10 @@ pub struct TabTearMove {
 }
 
 /// What a strip knows of a tab it may not build ([`TabStrip::lazy_tabs`](super::TabStrip::lazy_tabs)):
-/// its id, and what sets its length along the strip and keeps it built.
-#[derive(Clone, Debug)]
+/// its id, and what sets its length along the strip and keeps it built. Construct via
+/// [`TabSlot::new`] and chainable builder methods; fields remain `pub` for reads and mutation.
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct TabSlot<'a> {
     pub id: Cow<'a, str>,
     pub pinned: bool,
@@ -171,6 +173,34 @@ pub struct TabSlot<'a> {
     pub two_line: bool,
     /// Built wherever the strip has scrolled: its menu is open, or it's being renamed.
     pub keep: bool,
+    /// Explicit unshrunk horizontal width in points in place of measuring the tab's title in
+    /// content-width modes ([`TabOverflow::Scroll`] and [`TabOverflow::ShrinkThenScroll`] with
+    /// [`TabStrip::intrinsic_widths`](super::TabStrip::intrinsic_widths)), clamped to the strip's
+    /// min and max bounds. Negative and non-finite values clamp to `0.0` before bound clamping.
+    /// Ignored on pinned tabs, vertical strips, and equal-width `ShrinkThenScroll`. When `Some`,
+    /// overrides any cached natural width for unbuilt tabs past [`BAND_PAST`](super::BAND_PAST).
+    pub width: Option<f32>,
+}
+
+impl<'a> TabSlot<'a> {
+    /// Creates a slot descriptor for `id` (`pinned`, `two_line`, and `keep` default to `false`;
+    /// `width` defaults to `None`).
+    pub fn new(id: impl Into<Cow<'a, str>>) -> Self {
+        Self { id: id.into(), pinned: false, two_line: false, keep: false, width: None }
+    }
+    /// Marks the tab as pinned at the start of the strip.
+    pub fn pinned(mut self, pinned: bool) -> Self { self.pinned = pinned; self }
+    /// Marks the tab as having a subtitle (45-point vertical row).
+    pub fn two_line(mut self, two_line: bool) -> Self { self.two_line = two_line; self }
+    /// Keeps the tab built regardless of scroll position (e.g. open menu or inline rename).
+    pub fn keep(mut self, keep: bool) -> Self { self.keep = keep; self }
+    /// Sets the tab's explicit unshrunk horizontal width in points so unbuilt tabs in lazy strips
+    /// reserve matching space. Negative and non-finite values clamp to `0.0` before clamping to
+    /// the strip's min and max bounds.
+    pub fn width(mut self, points: f32) -> Self {
+        self.width = Some(crate::tokens::metrics::non_neg(points));
+        self
+    }
 }
 
 /// A tab strip's words for assistive technology ([`TabStrip::words`](super::TabStrip::words)):

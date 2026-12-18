@@ -626,7 +626,7 @@ fn sub_slop_tab_and_group_pointer_moves_skip_view_rebuilds_and_rest_prunes_natur
         let mut root = col().size(600.0, 80.0);
         if s.show {
             let slots: Vec<TabSlot<'static>> = (0..BAND_PAST + 10)
-                .map(|i| TabSlot { id: format!("lt{i}").into(), pinned: false, two_line: false, keep: false })
+                .map(|i| TabSlot::new(format!("lt{i}")))
                 .collect();
             let strip = TabStrip::<LazyState>::new("lazy-rest", TabOrientation::Horizontal)
                 .intrinsic_widths(true)
