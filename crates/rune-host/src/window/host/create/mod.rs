@@ -613,7 +613,6 @@ impl Host {
             launch_drawables,
             demote_expose: crate::window::surface::launch_drawables::DemoteExpose::Idle,
             hidden_drawable: crate::window::HiddenDrawable::Full,
-            hidden_drawable_drain: Default::default(),
             copy_src: crate::window::MetalCopySrc::FramebufferOnly,
             metal_alpha: crate::window::MetalAlpha::Opaque,
             slot_wake,

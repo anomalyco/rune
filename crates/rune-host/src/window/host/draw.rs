@@ -389,11 +389,8 @@ impl WindowFrame<'_> {
 
     #[cfg(target_os = "macos")]
     fn prepare_macos_acquire(&mut self) -> bool {
-        let may_restore = self.host.life.shown() && self.host.life.uncovered() || self.host.launcher();
         if let Some(l) = self.host.win.as_mut() {
-            if may_restore {
-                let _ = l.restore_hidden_drawable_internal();
-            }
+            l.restore_hidden_drawable();
             if !self.state.hidden
                 && (self.host.app.rt().has_pending_after_presented()
                     || self.host.app.rt().wants_present_feedback())
