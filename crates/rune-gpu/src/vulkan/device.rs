@@ -7,6 +7,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 
+use rune_core::FxHashMap;
+
 use super::vk_ffi as vk;
 
 use super::{VulkanError, check_same_device, lock_unpoison};
@@ -113,7 +115,7 @@ pub struct VulkanDeviceShared {
     pub(crate) queue_lock: Mutex<()>,
     pub(crate) submit_lock: Mutex<()>,
     pub(crate) allocator: VulkanAllocator,
-    pub(crate) render_pass_cache: Mutex<HashMap<RenderPassKey, vk::RenderPass>>,
+    pub(crate) render_pass_cache: Mutex<FxHashMap<RenderPassKey, vk::RenderPass>>,
     pub(crate) command_pools: CommandPoolRecycler,
     pub(crate) encoder_scratch: EncoderScratchPool,
     pub(crate) descriptor_arena: DescriptorArena,
@@ -350,7 +352,7 @@ impl VulkanDevice {
             queue_lock: Mutex::new(()),
             submit_lock: Mutex::new(()),
             allocator,
-            render_pass_cache: Mutex::new(HashMap::new()),
+            render_pass_cache: Mutex::new(FxHashMap::default()),
             command_pools: CommandPoolRecycler::default(),
             encoder_scratch: EncoderScratchPool::default(),
             descriptor_arena: DescriptorArena::new(),

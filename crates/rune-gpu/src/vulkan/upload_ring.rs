@@ -6,6 +6,8 @@ use core::ptr::NonNull;
 use core::sync::atomic::{Ordering, fence};
 use std::sync::{Arc, Mutex};
 
+use rune_alloc::SmallBuf;
+
 use crate::vulkan::allocator::{
     AllocationKind, MemoryClass, VulkanAllocation, VulkanAllocator, align_up,
 };
@@ -14,6 +16,8 @@ use crate::vulkan::{VulkanError, lock_unpoison};
 
 pub(crate) const UPLOAD_SLAB_SIZE: u64 = 2 * 1024 * 1024;
 const MAX_IDLE_UPLOAD_SLABS: usize = 3;
+/// Stack-inline capacity for unique upload slabs pinned by a single `vkQueueSubmit`.
+pub(crate) const INLINE_PIN_SLABS: usize = 8;
 
 #[derive(Default)]
 struct UploadSlabMeta {
@@ -358,7 +362,19 @@ impl UploadRing {
     /// Unrelated slabs with unsubmitted uploads are left untouched so another submission cannot
     /// steal, reset, or destroy them when that unrelated submission finishes.
     pub(crate) fn seal_pending_pins(&self, extra_slabs: &[Arc<UploadSlab>]) -> Vec<Arc<UploadSlab>> {
-        let mut pinned: Vec<Arc<UploadSlab>> = Vec::with_capacity(extra_slabs.len());
+        self.seal_pending_pins_iter(extra_slabs).into_vec()
+    }
+
+    /// Iterator-fed inline-buffered variant of [`Self::seal_pending_pins`] avoiding heap
+    /// allocation when `<= INLINE_PIN_SLABS` unique slabs are referenced.
+    pub(crate) fn seal_pending_pins_iter<'a, I>(
+        &self,
+        extra_slabs: I,
+    ) -> SmallBuf<Arc<UploadSlab>, INLINE_PIN_SLABS>
+    where
+        I: IntoIterator<Item = &'a Arc<UploadSlab>>,
+    {
+        let mut pinned: SmallBuf<Arc<UploadSlab>, INLINE_PIN_SLABS> = SmallBuf::new();
         for slab in extra_slabs {
             if !pinned.iter().any(|p| Arc::ptr_eq(p, slab)) {
                 slab.pin_for_submit();
@@ -448,4 +464,58 @@ pub(crate) fn validate_upload_slice_request(
         .checked_next_power_of_two()
         .ok_or(VulkanError::InvalidArgument("upload slice alignment overflow"))?;
     Ok((slice_len, align))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_slab(id: u64) -> Arc<UploadSlab> {
+        Arc::new(UploadSlab {
+            id,
+            buffer: vk::Buffer::from_raw(id),
+            allocation: Mutex::new(None),
+            size: UPLOAD_SLAB_SIZE,
+            oversized: false,
+            meta: Mutex::new(UploadSlabMeta::default()),
+        })
+    }
+
+    #[test]
+    fn seal_pending_pins_dedups_and_spills_past_inline_cap() {
+        let ring = UploadRing::new();
+        assert!(ring.seal_pending_pins_iter(core::iter::empty()).is_empty());
+
+        let slabs: Vec<Arc<UploadSlab>> = (1..=10).map(fake_slab).collect();
+        let mut inline_in: SmallBuf<Arc<UploadSlab>, INLINE_PIN_SLABS> = SmallBuf::new();
+        for slab in &slabs[..8] {
+            inline_in.push(Arc::clone(slab));
+        }
+        assert!(!inline_in.spilled());
+        // Duplicates spill the input buffer while the 8 unique pinned slabs stay inline.
+        inline_in.extend([Arc::clone(&slabs[0]), Arc::clone(&slabs[7])]);
+        assert!(inline_in.spilled());
+        let inline_out = ring.seal_pending_pins_iter(&inline_in);
+        assert!(!inline_out.spilled());
+        assert_eq!(inline_out.len(), 8);
+        for (i, slab) in inline_out.iter().enumerate() {
+            assert_eq!(slab.id, (i + 1) as u64);
+            assert_eq!(lock_unpoison(&slab.meta).pinned_submissions, 1);
+        }
+
+        let spill_in: Vec<Arc<UploadSlab>> = slabs
+            .iter()
+            .cloned()
+            .chain([Arc::clone(&slabs[2]), Arc::clone(&slabs[9])])
+            .collect();
+        let spill_out = ring.seal_pending_pins_iter(&spill_in);
+        assert!(spill_out.spilled());
+        let spill_ids: Vec<u64> = spill_out.iter().map(|s| s.id).collect();
+        let slice_ids: Vec<u64> =
+            ring.seal_pending_pins(&spill_in).into_iter().map(|s| s.id).collect();
+        assert_eq!(spill_ids, (1..=10).collect::<Vec<_>>());
+        assert_eq!(slice_ids, spill_ids);
+        assert_eq!(lock_unpoison(&slabs[2].meta).pinned_submissions, 3);
+        assert_eq!(lock_unpoison(&slabs[9].meta).pinned_submissions, 2);
+    }
 }

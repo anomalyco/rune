@@ -3,6 +3,8 @@
 
 use std::sync::{Arc, Mutex};
 
+use rune_alloc::{SmallBuf, SmallVec};
+
 use crate::types::{
     BufferAsyncError, COPY_BYTES_PER_ROW_ALIGNMENT, Extent3d, Origin3d, TextureAspect,
     TextureDimension,
@@ -23,6 +25,7 @@ use crate::vulkan::{
 use super::{RetainedObject, SubmitSignal, fixup, release_retained};
 
 const ZERO_INIT_STRIP_BYTES: u64 = 256 * 1024;
+const INLINE_SUBMIT_SCRATCH: usize = 8;
 
 pub(crate) type DeferredCallbacks = Vec<Box<dyn FnOnce()>>;
 
@@ -161,12 +164,14 @@ impl VulkanQueue {
         }
 
         // Declared before `submit_guard` so Rust's LIFO drop order releases `submit_lock` strictly
-        // before dropping any encoder, preamble, `init_cb`, or `pending_inits` (including on early
-        // `Err` returns and panic unwinds).
+        // before dropping any encoder, preamble, `init_cb`, `pending_inits`, `retained`, or
+        // `extra_slabs` (including on early `Err` returns and panic unwinds).
         let mut pending_inits: Vec<Arc<VulkanTextureInner>> = Vec::new();
         let mut init_cb: Option<VulkanCommandBuffer> = None;
         let mut preambles: Vec<Option<VulkanCommandBuffer>> = Vec::new();
         let mut deferred_encoders: Vec<VulkanCommandEncoder> = Vec::new();
+        let mut retained: SmallBuf<RetainedObject, INLINE_SUBMIT_SCRATCH> = SmallBuf::new();
+        let mut extra_slabs: SmallBuf<Arc<UploadSlab>, INLINE_SUBMIT_SCRATCH> = SmallBuf::new();
         let submit_guard = lock_unpoison(&self.shared.submit_lock);
 
         // P0-2: reject submission if ANY referenced buffer (direct or via bind group) is mapped/pending.
@@ -199,16 +204,19 @@ impl VulkanQueue {
         }
 
         // P1-1: build per-CB interleaved preamble fixups reconciling both pre-submit global state
-        // and intra-batch transitions across command buffers.
-        if let Err(err) = fixup::build_interleaved_layout_fixups(
-            &self.shared,
-            &command_buffers,
-            &mut preambles,
-            &mut deferred_encoders,
-        ) {
-            restore_pending_inits(&self.shared, &pending_inits);
-            drop(submit_guard);
-            return (Err(err), fail_and_drop_cbs(command_buffers));
+        // and intra-batch transitions across command buffers. Skip when no command buffer records
+        // transitions so `preambles` stays empty without allocating in `build_interleaved_layout_fixups`.
+        if command_buffers.iter().any(|cb| !cb.uses.image_transitions.is_empty()) {
+            if let Err(err) = fixup::build_interleaved_layout_fixups(
+                &self.shared,
+                &command_buffers,
+                &mut preambles,
+                &mut deferred_encoders,
+            ) {
+                restore_pending_inits(&self.shared, &pending_inits);
+                drop(submit_guard);
+                return (Err(err), fail_and_drop_cbs(command_buffers));
+            }
         }
         let (serial, signal) = match self.shared.sync.prepare_submit(&self.shared.raw) {
             Ok(pair) => pair,
@@ -220,11 +228,10 @@ impl VulkanQueue {
         };
 
         let preamble_count = preambles.iter().filter(|p| p.is_some()).count();
-        let mut raw_cbs = Vec::with_capacity(
-            command_buffers.len() + preamble_count + usize::from(init_cb.is_some()),
-        );
-        let mut retained: Vec<RetainedObject> = Vec::new();
-        let mut extra_slabs: Vec<Arc<UploadSlab>> = Vec::new();
+        let mut raw_cbs: SmallVec<vk::CommandBuffer, INLINE_SUBMIT_SCRATCH> =
+            SmallVec::with_capacity(
+                command_buffers.len() + preamble_count + usize::from(init_cb.is_some()),
+            );
         if let Some(ref mut icb) = init_cb {
             raw_cbs.push(icb.raw);
             extra_slabs.extend(icb.uses.upload_slabs.iter().cloned());
@@ -232,8 +239,8 @@ impl VulkanQueue {
                 retained.push(RetainedObject::CommandPool(pool));
             }
         }
-        for (pre_slot, cb) in preambles.iter_mut().zip(command_buffers.iter_mut()) {
-            if let Some(pre) = pre_slot.as_mut() {
+        for (idx, cb) in command_buffers.iter_mut().enumerate() {
+            if let Some(pre) = preambles.get_mut(idx).and_then(Option::as_mut) {
                 raw_cbs.push(pre.raw);
                 if let Some(pool) = pre.pool.take() { retained.push(RetainedObject::CommandPool(pool)); }
             }
@@ -241,15 +248,17 @@ impl VulkanQueue {
             extra_slabs.extend(cb.uses.upload_slabs.iter().cloned());
             if let Some(pool) = cb.pool.take() { retained.push(RetainedObject::CommandPool(pool)); }
         }
-        for slab in self.shared.upload_ring.seal_pending_pins(&extra_slabs) {
+        for slab in self.shared.upload_ring.seal_pending_pins_iter(&extra_slabs) {
             retained.push(RetainedObject::UploadSlabPin(slab));
         }
 
         let staged_waits = core::mem::take(&mut *lock_unpoison(&self.pending_waits));
         let wait_cap = staged_waits.len() + surface_targets.len().saturating_mul(2);
-        let mut wait_sems = Vec::with_capacity(wait_cap);
-        let mut wait_stages = Vec::with_capacity(wait_cap);
-        let mut wait_vals = Vec::with_capacity(wait_cap);
+        let mut wait_sems: SmallVec<vk::Semaphore, INLINE_SUBMIT_SCRATCH> =
+            SmallVec::with_capacity(wait_cap);
+        let mut wait_stages: SmallVec<vk::PipelineStageFlags, INLINE_SUBMIT_SCRATCH> =
+            SmallVec::with_capacity(wait_cap);
+        let mut wait_vals: SmallVec<u64, INLINE_SUBMIT_SCRATCH> = SmallVec::with_capacity(wait_cap);
         let mut has_timeline_wait = false;
         for w in &staged_waits {
             wait_sems.push(w.semaphore);
@@ -258,8 +267,9 @@ impl VulkanQueue {
             has_timeline_wait |= w.value.is_some();
         }
         let sig_cap = if signal_present { surface_targets.len() } else { 0 } + 1;
-        let mut sig_sems = Vec::with_capacity(sig_cap);
-        let mut sig_vals = Vec::with_capacity(sig_cap);
+        let mut sig_sems: SmallVec<vk::Semaphore, INLINE_SUBMIT_SCRATCH> =
+            SmallVec::with_capacity(sig_cap);
+        let mut sig_vals: SmallVec<u64, INLINE_SUBMIT_SCRATCH> = SmallVec::with_capacity(sig_cap);
         for target in surface_targets.iter() {
             if !target.acquire_consumed {
                 wait_sems.push(target.acquire_semaphore());
@@ -346,11 +356,13 @@ impl VulkanQueue {
                 for target in surface_targets.iter_mut() {
                     target.record_submit_consumption(serial, signal_present);
                 }
-                self.shared.sync.commit_submit(signal, retained);
+                self.shared.sync.commit_submit(signal, retained.into_vec());
                 drop(submit_guard);
-                // Drop `deferred_encoders`, `preambles`, `init_cb`, and `command_buffers` strictly
-                // outside `submit_lock` so their `Drop` impls clear retained `EncoderUses` Arcs and
-                // return scratch boxes outside both `submit_lock` and the scratch-pool mutex.
+                // Drop `extra_slabs`, `deferred_encoders`, `preambles`, `init_cb`,
+                // `pending_inits`, and `command_buffers` strictly outside `submit_lock` so their
+                // `Drop` impls clear retained `EncoderUses` Arcs and return scratch boxes outside
+                // both `submit_lock` and the scratch-pool mutex.
+                drop(extra_slabs);
                 drop(deferred_encoders);
                 drop(preambles);
                 drop(init_cb);
@@ -366,7 +378,8 @@ impl VulkanQueue {
                 if is_lost { self.shared.mark_hardware_lost_locked(); } else { self.shared.record_error(); }
                 // P1-5 & P1-6: release `submit_lock` BEFORE dropping failed resources or running callbacks.
                 drop(submit_guard);
-                release_retained(&self.shared, retained);
+                release_retained(&self.shared, retained.into_vec());
+                drop(extra_slabs);
                 drop(deferred_encoders);
                 drop(preambles);
                 drop(init_cb);

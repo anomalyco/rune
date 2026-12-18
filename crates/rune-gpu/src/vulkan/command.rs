@@ -45,10 +45,11 @@ impl VulkanCommandPool {
     pub(crate) fn allocate_one(&mut self, raw_device: &vk::Device) -> Result<vk::CommandBuffer, VulkanError> {
         if let Some(buf) = self.free.pop() { return Ok(buf); }
         let info = vk::CommandBufferAllocateInfo { command_pool: self.raw, level: vk::CommandBufferLevel::PRIMARY, command_buffer_count: 1, ..Default::default() };
-        // SAFETY: `self.raw` is a live `VkCommandPool` on `raw_device`.
-        let mut bufs = unsafe { raw_device.allocate_command_buffers(&info) }
+        let mut cbs = [vk::CommandBuffer::null(); 1];
+        // SAFETY: `self.raw` is a live `VkCommandPool` on `raw_device` and `cbs.len() == info.command_buffer_count`.
+        unsafe { raw_device.allocate_command_buffers_into(&info, &mut cbs) }
             .map_err(|e| VulkanError::from_vk("vkAllocateCommandBuffers", e))?;
-        Ok(bufs.pop().unwrap())
+        Ok(cbs[0])
     }
 
     pub(crate) fn reset_after_completion(&mut self, raw_device: &vk::Device) {
