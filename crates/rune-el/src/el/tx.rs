@@ -26,7 +26,6 @@ mod press;
 mod quit;
 #[doc(hidden)] pub mod rects;
 mod scroll;
-#[doc(hidden)] pub use scroll::take_wheel_forward_event;
 #[cfg(any(test, feature = "test-support"))]
 mod test_support;
 mod wake;

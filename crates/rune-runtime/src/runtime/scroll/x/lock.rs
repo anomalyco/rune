@@ -49,6 +49,9 @@ const RUN_SLOP: f32 = 10.0;
     /// the detached `pending_actions` deque of an active `run_action_queue_active` pass, in FIFO
     /// order. Cleared when that pass exits (including early break or unwind).
     draining_wheels: std::collections::VecDeque<(Attempt, u32)>,
+    /// Parked scroll-axis state (`Unpicked` subpixel delta, `Vertical`, or `Horizontal`) for
+    /// active gestures whose `WheelOwner::Handler` is retained by `Tx::forward_wheel_event_to`.
+    policy_owners: [Option<(Attempt, NodeId, WheelOwner)>; 2],
 }
 
 /// What a run of wheel deltas is while its deltas keep coming (within `RUN_IDLE`): a notched
@@ -332,7 +335,61 @@ impl WheelLock {
 
     /// Who has `gesture`'s deltas becomes `owner`, giving a gesture the lock doesn't hold a
     /// fresh start of its own beside the arriving one's.
+    fn policy_owner_of(&self, gesture: Attempt) -> Option<&WheelOwner> {
+        self.policy_owners.iter().flatten().find(|(g, _, _)| *g == gesture).map(|(_, _, o)| o)
+    }
+
+    fn arriving_scroll_owner(&self) -> &WheelOwner {
+        let owner = self.run.arriving();
+        if matches!(owner, WheelOwner::Handler(_)) && let Some(s) = self.policy_owner_of(self.gesture) {
+            s
+        } else {
+            owner
+        }
+    }
+
+    /// Clears any parked scroll-axis state for `gesture` saved by `Tx::forward_wheel_event_to`.
+    #[doc(hidden)] pub fn clear_policy_owner(&mut self, gesture: Attempt) {
+        for slot in &mut self.policy_owners {
+            if slot.as_ref().is_some_and(|(g, _, _)| *g == gesture) { *slot = None; }
+        }
+    }
+
+    /// Takes parked scroll-axis state for `gesture`, returning it only when its target matches.
+    #[doc(hidden)] pub fn take_policy_owner(&mut self, gesture: Attempt, target: NodeId) -> Option<WheelOwner> {
+        let mut found = None;
+        for slot in &mut self.policy_owners {
+            if slot.as_ref().is_some_and(|(g, _, _)| *g == gesture)
+                && let Some((_, saved_target, owner)) = slot.take()
+                && saved_target == target
+            {
+                found = Some(owner);
+            }
+        }
+        found
+    }
+
+    /// Restores `WheelOwner::Handler(handler)` while preserving `gesture`'s axis lock or subpixel delta.
+    #[doc(hidden)] pub fn park_policy_handler(&mut self, gesture: Attempt, target: NodeId, handler: String) {
+        let saved = self.owner_of(gesture).filter(|o| !matches!(o, WheelOwner::Handler(_))).cloned();
+        self.set_owner(gesture, WheelOwner::Handler(handler));
+        let Some(owner) = saved else { return };
+        let waiting = match &self.run {
+            WheelRun::Waiting { gesture: g, .. } => Some(*g),
+            WheelRun::Arriving(_) => None,
+        };
+        for slot in &mut self.policy_owners {
+            if slot.as_ref().is_some_and(|(g, _, _)| *g != self.gesture && Some(*g) != waiting) {
+                *slot = None;
+            }
+        }
+        if let Some(slot) = self.policy_owners.iter_mut().find(|s| s.is_none()) {
+            *slot = Some((gesture, target, owner));
+        }
+    }
+
     #[doc(hidden)] pub fn set_owner(&mut self, gesture: Attempt, owner: WheelOwner) {
+        self.clear_policy_owner(gesture);
         if gesture == self.gesture {
             *self.run.arriving_mut() = owner;
         } else {
@@ -360,6 +417,9 @@ impl WheelLock {
             owner: WheelOwner::default(),
             arriving,
         };
+        for slot in &mut self.policy_owners {
+            if slot.as_ref().is_some_and(|(g, _, _)| *g != self.gesture && *g != gesture) { *slot = None; }
+        }
     }
 
     /// The gesture is the momentum of one that ended (`WheelEvent::momentum`).
@@ -402,7 +462,7 @@ impl WheelLock {
             return false;
         }
         self.vertical.is_some_and(|v| v.phased && v.id == id)
-            || matches!(self.run.arriving(), WheelOwner::Horizontal(h) if *h == id)
+            || matches!(self.arriving_scroll_owner(), WheelOwner::Horizontal(h) if *h == id)
     }
 
     /// Whether any latched viewport is carried by an active phased trackpad/momentum gesture at `now`.
@@ -417,7 +477,7 @@ impl WheelLock {
         let due = self.phased_hold_deadline()?;
         (now + PHASED_HOLD_SLACK < due
             && (self.vertical.is_some_and(|v| v.phased)
-                || matches!(self.run.arriving(), WheelOwner::Horizontal(_))))
+                || matches!(self.arriving_scroll_owner(), WheelOwner::Horizontal(_))))
             .then_some(due)
     }
 
@@ -446,6 +506,9 @@ impl WheelLock {
                 arriving: WheelOwner::default(),
             },
         };
+        for slot in &mut self.policy_owners {
+            if slot.as_ref().is_some_and(|(g, _, _)| Some(*g) != pending) { *slot = None; }
+        }
     }
 
     /// The axis `gesture`'s owner keeps for a delta (dx, dy): horizontal (`true`) or vertical, or

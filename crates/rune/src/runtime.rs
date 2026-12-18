@@ -1751,6 +1751,8 @@ pub mod input {
             pub use rune_runtime::runtime::input::gesture::wheel::*;
             #[path = "input/gesture/wheel_tests.rs"]
             mod tests;
+            #[path = "input/gesture/wheel_forward_tests.rs"]
+            mod forward_tests;
         }
     }
     #[doc(hidden)]
