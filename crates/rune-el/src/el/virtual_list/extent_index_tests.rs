@@ -2,6 +2,7 @@
 //! [`RowExtentIndex`].
 
 use super::RowExtentIndex;
+use super::extent_index::ExtentBuilder;
 
 /// Deterministic xorshift64 PRNG so randomized tests need zero external dependencies and remain
 /// reproducible across platforms (including `wasm32`).
@@ -496,4 +497,416 @@ fn ten_million_row_precision_and_sparse_memory() {
 fn row_extent_index_append_overflow_panics_instead_of_wrapping() {
     let mut idx = RowExtentIndex::new(usize::MAX - 4, 32.0);
     idx.append_default(8);
+}
+
+#[test]
+fn single_run_same_gen_edge_and_mid_splices_coalesce_and_split() {
+    let mut idx = RowExtentIndex::with_gap(0, 24.0, 2.0);
+    let mut oracle = Oracle::new(0, 24.0, 2.0);
+    let g0 = idx.extents_gen();
+    idx.append_default(0);
+    idx.append_stale(0);
+    idx.prepend_default(0);
+    idx.splice_default(0..0, 0);
+    idx.replace_range_fresh(0..0, std::iter::empty());
+    assert_eq!(idx.extents_gen(), g0);
+    assert!(idx.is_empty());
+    assert_eq!(idx.run_count(), 0);
+    assert_eq!(idx.heap_bytes(), 0);
+    assert_matches_oracle(&idx, &oracle, "empty no-ops");
+
+    // Uniform default edits coalesce into a single inline run with zero retained heap.
+    idx.append_default(4);
+    oracle.rows.extend(std::iter::repeat_n(None, 4));
+    idx.prepend_default(3);
+    oracle.rows.splice(0..0, std::iter::repeat_n(None, 3));
+    idx.append_default(5);
+    oracle.rows.extend(std::iter::repeat_n(None, 5));
+    idx.splice_default(2..2, 6);
+    oracle.rows.splice(2..2, std::iter::repeat_n(None, 6));
+    idx.splice_default(3..8, 2);
+    oracle.rows.splice(3..8, std::iter::repeat_n(None, 2));
+    idx.splice_default(4..9, 0);
+    oracle.rows.splice(4..9, std::iter::empty());
+    idx.splice_default(0..2, 0);
+    oracle.rows.splice(0..2, std::iter::empty());
+    idx.splice_default(6..8, 0);
+    oracle.rows.splice(6..8, std::iter::empty());
+    assert_eq!(idx.len(), 6);
+    assert_eq!(idx.run_count(), 1);
+    assert_eq!(idx.heap_bytes(), 0);
+    assert_matches_oracle(&idx, &oracle, "coalesced default single");
+
+    let g1 = idx.extents_gen();
+    idx.splice_default(3..3, 0);
+    assert_eq!(idx.extents_gen(), g1);
+
+    idx.splice_default(0..6, 0);
+    assert!(idx.is_empty());
+    assert_eq!(idx.run_count(), 0);
+    assert_eq!(idx.heap_bytes(), 0);
+    idx.assert_invariants();
+
+    // At generation 0, append_stale tags rows with saturating gen 0 (not stale).
+    idx.append_stale(4);
+    assert_eq!(idx.len(), 4);
+    assert!(!idx.has_stale());
+    assert_eq!(idx.run_count(), 1);
+    assert_eq!(idx.heap_bytes(), 0);
+    idx.assert_invariants();
+
+    // Prefix replace, prepend, and append of default rows onto an explicit single run split to 2.
+    let mut prefix = RowExtentIndex::from_extents(24.0, 2.0, std::iter::repeat_n(Some(40.0), 10));
+    let mut prefix_oracle = Oracle {
+        default_extent: 24.0,
+        gap: 2.0,
+        rows: vec![Some(40.0); 10],
+    };
+    assert_eq!(prefix.run_count(), 1);
+    assert_eq!(prefix.heap_bytes(), 0);
+    prefix.splice_default(0..3, 2);
+    prefix_oracle
+        .rows
+        .splice(0..3, std::iter::repeat_n(None, 2));
+    assert_eq!(prefix.run_count(), 2);
+    assert_matches_oracle(&prefix, &prefix_oracle, "explicit single prefix split");
+
+    let mut pre = RowExtentIndex::from_extents(24.0, 2.0, std::iter::repeat_n(Some(40.0), 10));
+    let mut pre_oracle = Oracle {
+        default_extent: 24.0,
+        gap: 2.0,
+        rows: vec![Some(40.0); 10],
+    };
+    pre.prepend_default(4);
+    pre_oracle.rows.splice(0..0, std::iter::repeat_n(None, 4));
+    assert_eq!(pre.run_count(), 2);
+    assert_matches_oracle(&pre, &pre_oracle, "explicit single prepend split");
+
+    let mut app = RowExtentIndex::from_extents(24.0, 2.0, std::iter::repeat_n(Some(40.0), 10));
+    let mut app_oracle = Oracle {
+        default_extent: 24.0,
+        gap: 2.0,
+        rows: vec![Some(40.0); 10],
+    };
+    app.append_default(3);
+    app_oracle.rows.extend(std::iter::repeat_n(None, 3));
+    assert_eq!(app.run_count(), 2);
+    assert_matches_oracle(&app, &app_oracle, "explicit single append split");
+
+    // Mid-list default splice splits an explicit single run into 3; whole-list splices collapse.
+    let mut mid = RowExtentIndex::from_extents(24.0, 2.0, std::iter::repeat_n(Some(40.0), 10));
+    let mut mid_oracle = Oracle {
+        default_extent: 24.0,
+        gap: 2.0,
+        rows: vec![Some(40.0); 10],
+    };
+    mid.splice_default(2..6, 5);
+    mid_oracle.rows.splice(2..6, std::iter::repeat_n(None, 5));
+    assert_eq!(mid.run_count(), 3);
+    assert_matches_oracle(&mid, &mid_oracle, "explicit single mid split");
+
+    mid.splice_default(0..11, 5);
+    assert_eq!(mid.len(), 5);
+    assert_eq!(mid.default_count(), 5);
+    assert_eq!(mid.run_count(), 1);
+    assert_eq!(mid.heap_bytes(), 0);
+    mid.assert_invariants();
+
+    mid.set_extent(2, 60.0);
+    assert_eq!(mid.run_count(), 3);
+    mid.splice_default(0..5, 0);
+    assert!(mid.is_empty());
+    assert_eq!(mid.run_count(), 0);
+    assert_eq!(mid.heap_bytes(), 0);
+    mid.assert_invariants();
+
+    // Mid-list delete and same-extent replacement on an explicit single run stay at 1 inline run.
+    let mut same = RowExtentIndex::from_extents(24.0, 2.0, std::iter::repeat_n(Some(40.0), 10));
+    same.splice_default(2..6, 0);
+    assert_eq!(same.len(), 6);
+    assert_eq!(same.run_count(), 1);
+    assert_eq!(same.heap_bytes(), 0);
+    same.replace_range_fresh(1..4, std::iter::repeat_n(Some(40.0), 5));
+    assert_eq!(same.len(), 8);
+    assert_eq!(same.run_count(), 1);
+    assert_eq!(same.heap_bytes(), 0);
+    same.assert_invariants();
+
+    // Multi-run same-gen replacement coalesces at both seams of a single-run root.
+    let mut multi = RowExtentIndex::from_extents(24.0, 2.0, std::iter::repeat_n(Some(40.0), 10));
+    let mut multi_oracle = Oracle {
+        default_extent: 24.0,
+        gap: 2.0,
+        rows: vec![Some(40.0); 10],
+    };
+    let rep = [Some(40.0), Some(12.0), Some(12.0), Some(40.0)];
+    multi.replace_range_fresh(3..6, rep);
+    multi_oracle.rows.splice(3..6, rep);
+    assert_eq!(multi.len(), 11);
+    assert_eq!(multi.run_count(), 3);
+    assert_matches_oracle(
+        &multi,
+        &multi_oracle,
+        "explicit single multi-run seam coalesce",
+    );
+}
+
+#[test]
+fn single_run_cross_gen_splices_and_append_stale_preserve_generations() {
+    let mut idx = RowExtentIndex::with_gap(10, 24.0, 2.0);
+    assert_eq!(idx.invalidate_generation(), 1);
+
+    // Deleting from a stale single run stays a single inline run at the original generation.
+    idx.splice_default(2..6, 0);
+    assert_eq!(idx.len(), 6);
+    assert_eq!(idx.run_count(), 1);
+    assert_eq!(idx.heap_bytes(), 0);
+    assert!(idx.has_stale());
+    assert_eq!(idx.first_stale_with_gen(0..6), Some((0..6, 0)));
+    idx.assert_invariants();
+
+    // append_stale matches gen 0 and coalesces into the stale single run without allocating.
+    idx.append_stale(4);
+    assert_eq!(idx.len(), 10);
+    assert_eq!(idx.run_count(), 1);
+    assert_eq!(idx.heap_bytes(), 0);
+    assert_eq!(idx.first_stale_with_gen(0..10), Some((0..10, 0)));
+    idx.assert_invariants();
+
+    // append_default tags gen 1, splitting into [stale(10), fresh(3)].
+    idx.append_default(3);
+    assert_eq!(idx.len(), 13);
+    assert_eq!(idx.run_count(), 2);
+    assert_eq!(idx.first_stale_with_gen(0..13), Some((0..10, 0)));
+    assert!(idx.is_row_stale(9));
+    assert!(!idx.is_row_stale(10));
+    assert!(!idx.is_row_stale(12));
+    idx.assert_invariants();
+
+    // append_stale after a fresh trailing run starts a stale tail run, then coalesces into it.
+    idx.append_stale(2);
+    assert_eq!(idx.len(), 15);
+    assert_eq!(idx.run_count(), 3);
+    assert!(!idx.is_row_stale(12));
+    assert!(idx.is_row_stale(13));
+    idx.append_stale(5);
+    assert_eq!(idx.len(), 20);
+    assert_eq!(idx.run_count(), 3);
+    assert_eq!(idx.first_stale_with_gen(10..20), Some((13..20, 0)));
+    idx.assert_invariants();
+
+    // prepend_default on a stale single run yields [fresh(3), stale(8)].
+    let mut pre = RowExtentIndex::new(8, 30.0);
+    pre.invalidate_generation();
+    pre.prepend_default(3);
+    assert_eq!(pre.len(), 11);
+    assert_eq!(pre.run_count(), 2);
+    assert!(!pre.is_row_stale(2));
+    assert!(pre.is_row_stale(3));
+    assert_eq!(pre.first_stale_with_gen(0..11), Some((3..11, 0)));
+    pre.assert_invariants();
+
+    // Mid-list splice_default on a stale single run yields [stale(3), fresh(2), stale(3)].
+    let mut mid = RowExtentIndex::new(10, 30.0);
+    mid.invalidate_generation();
+    mid.splice_default(3..7, 2);
+    assert_eq!(mid.len(), 8);
+    assert_eq!(mid.run_count(), 3);
+    assert!(mid.is_row_stale(2));
+    assert!(!mid.is_row_stale(3));
+    assert!(!mid.is_row_stale(4));
+    assert!(mid.is_row_stale(5));
+    assert_eq!(mid.first_stale_with_gen(0..8), Some((0..3, 0)));
+    assert_eq!(mid.first_stale_with_gen(3..8), Some((5..8, 0)));
+    mid.assert_invariants();
+
+    // Whole-list splice_default replaces a stale root with a fresh single inline run.
+    let mut whole = RowExtentIndex::new(10, 30.0);
+    whole.invalidate_generation();
+    whole.splice_default(0..10, 4);
+    assert_eq!(whole.len(), 4);
+    assert!(!whole.has_stale());
+    assert_eq!(whole.run_count(), 1);
+    assert_eq!(whole.heap_bytes(), 0);
+    whole.assert_invariants();
+
+    // Cross-gen single-run split across the MAX_LEAF (64) boundary (left + k + right).
+    for k in [62usize, 63, 64, 130] {
+        let mut boundary = RowExtentIndex::with_gap(10, 20.0, 1.0);
+        boundary.invalidate_generation();
+        let rep: Vec<Option<f64>> = (0..k).map(|i| Some(10.0 + (i % 97) as f64)).collect();
+        boundary.replace_range_fresh(4..6, rep.iter().copied());
+        boundary.assert_invariants();
+        assert_eq!(boundary.len(), 8 + k, "k={k}");
+        assert_eq!(
+            boundary.first_stale_with_gen(0..8 + k),
+            Some((0..4, 0)),
+            "k={k}"
+        );
+        assert_eq!(
+            boundary.first_stale_with_gen(4..8 + k),
+            Some((4 + k..8 + k, 0)),
+            "k={k}"
+        );
+        assert_eq!(boundary.extent_of(3), Some(20.0), "k={k}");
+        assert_eq!(boundary.extent_of(4), rep[0], "k={k}");
+        assert_eq!(boundary.extent_of(4 + k - 1), rep[k - 1], "k={k}");
+        assert_eq!(boundary.extent_of(4 + k), Some(20.0), "k={k}");
+        if k == 62 {
+            assert_eq!(boundary.tree_height(), 0, "k={k} fits in a single leaf");
+        } else {
+            assert!(boundary.tree_height() >= 1, "k={k} splits past MAX_LEAF");
+        }
+    }
+}
+
+#[test]
+fn replace_range_fresh_matches_extent_builder_and_deep_tree_default_splices() {
+    for n in [0usize, 1, 2, 3, 63, 64, 65, 128, 129] {
+        let extents: Vec<Option<f64>> = (0..n)
+            .map(|i| {
+                if i % 5 == 0 {
+                    None
+                } else {
+                    Some(12.0 + (i % 89) as f64)
+                }
+            })
+            .collect();
+        let mut builder = ExtentBuilder::new();
+        for &ext in &extents {
+            builder.push(ext);
+        }
+        let via_builder = builder.finish(24.0, 2.0);
+
+        let mut via_empty = RowExtentIndex::with_gap(0, 24.0, 2.0);
+        via_empty.replace_range_fresh(0..0, extents.iter().copied());
+
+        let mut via_replace = RowExtentIndex::with_gap(17, 24.0, 2.0);
+        via_replace.invalidate_generation();
+        via_replace.replace_range_fresh(0..17, extents.iter().copied());
+
+        let oracle = Oracle {
+            default_extent: 24.0,
+            gap: 2.0,
+            rows: extents,
+        };
+        let ctx = format!("n={n}");
+        assert_matches_oracle(&via_builder, &oracle, &ctx);
+        assert_matches_oracle(&via_empty, &oracle, &ctx);
+        assert_matches_oracle(&via_replace, &oracle, &ctx);
+        assert_eq!(via_builder.run_count(), n, "{ctx}: builder run_count");
+        assert_eq!(via_empty.run_count(), n, "{ctx}: empty run_count");
+        assert_eq!(via_replace.run_count(), n, "{ctx}: replace run_count");
+        assert_eq!(
+            via_empty.tree_height(),
+            via_builder.tree_height(),
+            "{ctx}: height"
+        );
+        assert_eq!(
+            via_replace.tree_height(),
+            via_builder.tree_height(),
+            "{ctx}: height"
+        );
+        assert_eq!(via_replace.generation(), 1, "{ctx}: generation");
+        assert!(
+            !via_replace.has_stale(),
+            "{ctx}: fresh after whole-list replace"
+        );
+        assert_eq!(via_builder.heap_bytes() == 0, n <= 1, "{ctx}: builder heap");
+        assert_eq!(via_empty.heap_bytes() == 0, n <= 1, "{ctx}: empty heap");
+        assert_eq!(via_replace.heap_bytes() == 0, n <= 1, "{ctx}: replace heap");
+    }
+
+    let mut reused = ExtentBuilder::new();
+    reused.push(Some(42.0));
+    reused.clear();
+    for _ in 0..8 {
+        reused.push(None);
+    }
+    let uniform = reused.finish(24.0, 2.0);
+    assert_eq!(uniform.len(), 8);
+    assert_eq!(uniform.run_count(), 1);
+    assert_eq!(uniform.heap_bytes(), 0);
+    uniform.assert_invariants();
+
+    // Multi-level tree (height >= 2) edge extends, coalescing, mid splices, and append_stale.
+    let initial: Vec<Option<f64>> = (0..3_000)
+        .map(|i| Some(10.0 + ((i * 7) % 113) as f64))
+        .collect();
+    let mut deep = RowExtentIndex::from_extents(20.0, 4.0, initial.iter().copied());
+    let mut oracle = Oracle {
+        default_extent: 20.0,
+        gap: 4.0,
+        rows: initial,
+    };
+    assert!(deep.tree_height() >= 2);
+
+    deep.prepend_default(50);
+    oracle.rows.splice(0..0, std::iter::repeat_n(None, 50));
+    let runs_after_pre = deep.run_count();
+    deep.prepend_default(25);
+    oracle.rows.splice(0..0, std::iter::repeat_n(None, 25));
+    assert_eq!(deep.run_count(), runs_after_pre);
+
+    deep.append_default(40);
+    oracle.rows.extend(std::iter::repeat_n(None, 40));
+    let runs_after_app = deep.run_count();
+    deep.append_default(15);
+    oracle.rows.extend(std::iter::repeat_n(None, 15));
+    assert_eq!(deep.run_count(), runs_after_app);
+
+    deep.splice_default(1_500..1_550, 30);
+    oracle
+        .rows
+        .splice(1_500..1_550, std::iter::repeat_n(None, 30));
+    deep.splice_default(500..600, 0);
+    oracle.rows.splice(500..600, std::iter::empty());
+    assert_eq!(deep.len(), 3_010);
+
+    deep.invalidate_generation();
+    let runs_before_stale = deep.run_count();
+    deep.append_stale(20);
+    oracle.rows.extend(std::iter::repeat_n(None, 20));
+    assert_eq!(deep.run_count(), runs_before_stale);
+
+    deep.append_default(10);
+    oracle.rows.extend(std::iter::repeat_n(None, 10));
+    let runs_after_fresh = deep.run_count();
+    assert_eq!(runs_after_fresh, runs_before_stale + 1);
+    deep.append_default(5);
+    oracle.rows.extend(std::iter::repeat_n(None, 5));
+    assert_eq!(deep.run_count(), runs_after_fresh);
+
+    deep.append_stale(12);
+    oracle.rows.extend(std::iter::repeat_n(None, 12));
+    assert_eq!(deep.run_count(), runs_after_fresh + 1);
+
+    deep.assert_invariants();
+    assert_eq!(deep.len(), 3_057);
+    assert_eq!(deep.len(), oracle.rows.len());
+    assert_eq!(deep.default_count(), oracle.default_count());
+    assert_eq!(deep.total_extent(), oracle.total_extent());
+    for probe in [
+        0, 74, 75, 500, 1_400, 2_954, 2_955, 3_029, 3_030, 3_044, 3_045, 3_056,
+    ] {
+        assert_eq!(
+            deep.offset_of(probe),
+            oracle.offset_of(probe),
+            "offset({probe})"
+        );
+        assert_eq!(
+            deep.extent_of(probe),
+            Some(oracle.resolved(probe)),
+            "extent({probe})"
+        );
+    }
+    assert!(deep.is_row_stale(3_029));
+    assert!(!deep.is_row_stale(3_030));
+    assert!(!deep.is_row_stale(3_044));
+    assert!(deep.is_row_stale(3_045));
+    assert!(deep.is_row_stale(3_056));
+    assert_eq!(
+        deep.first_stale_with_gen(3_030..3_057),
+        Some((3_045..3_057, 0))
+    );
 }

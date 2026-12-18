@@ -313,10 +313,19 @@ impl Node {
     }
 }
 
-#[doc(hidden)] pub fn root_from_coalesced(runs: Vec<Run>, generation: u32) -> Root {
+#[doc(hidden)] pub fn root_from_coalesced(runs: &[Run], generation: u32) -> Root {
     match runs.len() {
         0 => Root::Empty,
         1 => Root::Single(runs[0], generation),
+        _ => root_from_opt_node(build_tree_coalesced(runs, generation)),
+    }
+}
+
+#[doc(hidden)] pub fn root_from_coalesced_vec(runs: Vec<Run>, generation: u32) -> Root {
+    match runs.len() {
+        0 => Root::Empty,
+        1 => Root::Single(runs[0], generation),
+        2..=MAX_LEAF => Root::Tree(Box::new(Node::leaf_uniform(runs, generation))),
         _ => root_from_opt_node(build_tree_coalesced(&runs, generation)),
     }
 }
