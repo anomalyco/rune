@@ -677,25 +677,79 @@ fn narrow_pill_and_span_box_widths_never_force_oversized_cap_or_loop() {
         );
     }
 
-    // 3. Boxed pill at tiny widths (smaller than `lead + first_glyph + trail`) terminates with
-    // forward progress and does not widen to swallow the entire word.
+    let max_single_atom_w = |laid: &crate::BrokenParagraph| -> f32 {
+        let mut max_atom = 0.0f32;
+        for line in laid.lines() {
+            for it in line.items() {
+                match it {
+                    PositionedItem::InlineBox(b)
+                        if b.kind == crate::engine::InlineBoxKind::InFlow =>
+                    {
+                        max_atom = max_atom.max(b.width);
+                    }
+                    PositionedItem::GlyphRun(gr) => {
+                        for c in gr.run().clusters() {
+                            max_atom = max_atom.max(c.advance());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        max_atom
+    };
+
+    // 3. Boxed pill at tiny widths (smaller than `lead + first_glyph + trail`) splits glued edge
+    // boxes on emergency break, keeping `layout.width() <= room.max(max_single_atom_w)`.
     let long = "@packagesdesktopcratessessionview ";
     let mut pill = plain_pill(0, long.len() - 1);
     pill.icon = Some(&ICON);
     let boxed_pills = [pill];
     let boxed_in = pill_input(long, &boxed_pills, &[], style, true);
-    let full_w = measure(long, &[], style, None).0;
-    for room in [12.0f32, 20.0, 30.0, 40.0] {
+    for room in [10.0f32, 12.0, 15.0, 20.0, 30.0, 40.0] {
         let _ = super::take_line_break_passes();
         let laid = ts.layout_for_spec(&boxed_in, 1.0, Some(room), Alignment::Start);
         let passes = super::take_line_break_passes();
+        let max_atom = max_single_atom_w(&laid);
         assert!(passes <= 10, "boxed pill tiny width {room} looped: {passes}");
         assert!(laid.len() >= 2, "boxed pill tiny width {room} must still wrap");
         assert!(
-            laid.width() < full_w,
-            "boxed pill tiny width {room} swallowed whole word: {} >= {full_w}",
+            laid.width() <= room.max(max_atom) + 0.01,
+            "boxed pill tiny width {room} overflowed single atom: width={} max_atom={max_atom}",
             laid.width(),
         );
+    }
+
+    // 4. Single-glyph boxed pill at tiny widths (10..=15 px, plus custom wide trail) splits glued
+    // `lead`/`glyph`/`trail` and still clamps the trailing caret strictly inside `[0, room)`.
+    let single = "X ";
+    let mut wide_trail = plain_pill(0, 1);
+    wide_trail.icon = Some(&ICON);
+    wide_trail.pad_x = Some(10.0);
+    wide_trail.margin_x = Some(4.0);
+    let single_pills = [wide_trail];
+    let single_in = pill_input(single, &single_pills, &[], style, true);
+    for room in [10.0f32, 12.0, 15.0, 24.0] {
+        let _ = super::take_line_break_passes();
+        let laid = ts.layout_for_spec(&single_in, 1.0, Some(room), Alignment::Start);
+        let passes = super::take_line_break_passes();
+        let max_atom = max_single_atom_w(&laid);
+        assert!(passes <= 10, "single-glyph pill w={room} looped: {passes}");
+        assert!(
+            laid.width() <= room.max(max_atom) + 0.01,
+            "single-glyph pill w={room} overflowed single atom: width={} max_atom={max_atom}",
+            laid.width(),
+        );
+        for caret_w in [0.0f32, 1.5] {
+            let c = crate::Cursor::from_byte_index(&laid, single.len(), crate::Affinity::Downstream);
+            let bb = crate::layout::cursor::cursor_geometry(&c, &laid, caret_w);
+            let max_x = (room - caret_w.max(1.0)).max(0.0);
+            assert!(
+                bb.x0 >= 0.0 && bb.x0 <= max_x + 0.001 && bb.x0 < room && bb.x0.round() < room,
+                "single-glyph pill w={room} cw={caret_w}: caret x0={} outside 0..={max_x}",
+                bb.x0,
+            );
+        }
     }
 }
 

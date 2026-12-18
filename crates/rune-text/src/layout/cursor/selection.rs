@@ -715,11 +715,14 @@ pub(super) fn clamp_post_pill_caret_x(
     {
         return x;
     }
+    let wrap_anywhere = layout.shaped.span_overflow_wrap(0);
     if line_is_rtl(layout, line) {
-        if m.min_coord + m.hanging_advance >= m.inline_min_coord - 0.5 && x < m.inline_min_coord {
+        if (wrap_anywhere || m.min_coord + m.hanging_advance >= m.inline_min_coord - 0.5)
+            && x < m.inline_min_coord
+        {
             return m.inline_min_coord;
         }
-    } else if m.min_coord + m.advance - m.hanging_advance <= m.inline_max_coord + 0.5 {
+    } else if wrap_anywhere || m.min_coord + m.advance - m.hanging_advance <= m.inline_max_coord + 0.5 {
         // Reserve at least 1 px (or `caret_w` when wider) so `caret_pixel_rect`'s `.round()` at
         // scale 1.0 stays strictly `< clip[2]`, satisfying `caret_rect_in_clip`.
         let max_x = (m.inline_max_coord - caret_w.max(1.0)).max(m.inline_min_coord);

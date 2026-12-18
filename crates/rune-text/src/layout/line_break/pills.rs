@@ -155,6 +155,57 @@ fn line_anchor(line: LineView<'_>, box_meta: &BoxMetaMap) -> Anchor {
     }
 }
 
+/// When a line containing a non-bare `PILL_BOX` still overflows `room` under `wrap_anywhere = true`
+/// (because `lead`/`trail` `keep_with_next`/`keep_with_prev` kept an edge box glued to an adjacent
+/// glyph in a container too narrow for `lead + glyph + trail`), returns `LineCap::Chars(n)` that
+/// breaks before the first overflowing item after a positive-width prefix while always keeping at
+/// least 1 logical item for forward progress.
+fn split_overflowing_pill_line(
+    box_meta: &BoxMetaMap,
+    line: LineView<'_>,
+    room: f32,
+) -> Option<LineCap> {
+    let m = line.metrics();
+    if m.advance - m.hanging_advance <= room + 0.01 {
+        return None;
+    }
+    let mut atoms: Vec<(usize, usize, f32, bool, bool)> = Vec::new();
+    for it in line.items() {
+        if let PositionedItem::InlineBox(b) = it
+            && b.kind == InlineBoxKind::InFlow
+            && let Some(&(idx, ord)) = box_meta.get(&b.id)
+        {
+            atoms.push((idx, ord, b.width, false, false));
+        }
+    }
+    for run in line.runs() {
+        for c in run.clusters() {
+            let r = c.text_range();
+            atoms.push((r.start, usize::MAX, c.advance(), c.is_space_or_nbsp(), c.is_hard_line_break()));
+        }
+    }
+    rune_core::sort::small_sort_unstable_by(&mut atoms, |a, b| (a.0, a.1) < (b.0, b.1));
+    let mut non_hang = atoms.len();
+    let mut rem_hang = m.hanging_advance;
+    while non_hang > 0 && (atoms[non_hang - 1].4 || (rem_hang > 0.01 && atoms[non_hang - 1].3)) {
+        rem_hang -= atoms[non_hang - 1].2;
+        non_hang -= 1;
+    }
+    if non_hang <= 1 {
+        return None;
+    }
+    let mut used = 0.0f32;
+    let mut fit = 0usize;
+    for &(_, _, adv, _, _) in &atoms[..non_hang] {
+        if used > 0.0 && used + adv > room {
+            break;
+        }
+        used += adv;
+        fit += 1;
+    }
+    (fit >= 1 && fit < non_hang).then_some(LineCap::Chars(fit as u32))
+}
+
 fn shrink_before_box(logical_x: f32, prefix_w: f32, box_w: f32, zero_width_backstep: bool) -> LineCap {
     if prefix_w > 0.0 {
         LineCap::Width(logical_x - (prefix_w * 0.5).min(0.5))
@@ -258,6 +309,15 @@ pub(super) fn collect_misplaced_pills(
             }
         }
         if adjusted { continue; }
+        if wrap_anywhere
+            && boxes.iter().any(|b| b.id & PILL_BARE == 0)
+            && let Some(cap_val) = split_overflowing_pill_line(box_meta, line, room)
+            && caps.insert_anchored(key, anchor, cap_val)
+        {
+            changed = true;
+            skip_line = Some((key.0, key.1 + 1));
+            continue;
+        }
         let lr = line.text_range();
         let orphaned_lead = line.items().find_map(|it| match it {
             PositionedItem::InlineBox(b) if b.id & SPAN_BOX != 0 && b.id & 1 == 0 => {
