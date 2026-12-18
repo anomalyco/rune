@@ -222,6 +222,13 @@ impl crate::app::headless_stepper::HdrEncoder for hdr_encode::HdrEncodePass {
 #[doc(hidden)] pub fn enter_headless_scope(scope: RunScope) -> Option<HeadlessScopeGuard> {
     match scope {
         RunScope::Scoped => Some(HeadlessScopeGuard::enter()),
+        // Cargo examples inherit the package's test-hooks dev-dependency.
+        // Give them a report slot for the run. An explicit test turn already
+        // owns one and can inspect it after the run returns.
+        #[cfg(any(test, feature = "test-hooks"))]
+        RunScope::Process if !headless_run::TEST_TURN_HELD.with(std::cell::Cell::get) => {
+            Some(HeadlessScopeGuard::enter())
+        }
         RunScope::Process => {
             #[cfg(not(any(test, feature = "test-hooks")))]
             rune_core::headless::set_headless(true);

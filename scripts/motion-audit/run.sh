@@ -8,13 +8,24 @@ O=${1:-target/motion-audit}
 mkdir -p "$O"
 # Absolute: the gate scenarios run inside `cargo test`, whose working directory is the package's.
 O=$(CDPATH= cd -P -- "$O" && pwd)
-MOTION_GATE_OUT="$O/live-tail.gate.txt" sh scripts/motion-audit/scenarios/live-tail.sh
-MOTION_GATE_OUT="$O/rising-launch.gate.txt" sh scripts/motion-audit/scenarios/rising-launch.sh
-MOTION_GATE_OUT="$O/matched-crop.gate.txt" sh scripts/motion-audit/scenarios/matched-crop.sh
-MOTION_GATE_OUT="$O/matched-offset.gate.txt" sh scripts/motion-audit/scenarios/matched-offset.sh
-MOTION_GATE_OUT="$O/matched-rotation.gate.txt" sh scripts/motion-audit/scenarios/matched-rotation.sh
-MOTION_GATE_OUT="$O/essential-loops.gate.txt" sh scripts/motion-audit/scenarios/essential-loops.sh
-MOTION_GATE_OUT="$O/zero-reveal.gate.txt" sh scripts/motion-audit/scenarios/zero-reveal.sh
+# Test scenarios write a summary even on success and exit nonzero for
+# findings. A filter that matched no recording is not a passing scenario.
+scenario() {
+  report="$O/$1.gate.txt"
+  MOTION_GATE_OUT="$report" sh "scripts/motion-audit/scenarios/$1.sh"
+  if ! grep -Eq '^motion gate: [1-9][0-9]* cells, [1-9][0-9]* frames, 0 findings ' "$report"; then
+    echo "motion gate: no passing recording in $report" >&2
+    exit 1
+  fi
+}
+
+scenario live-tail
+scenario rising-launch
+scenario matched-crop
+scenario matched-offset
+scenario matched-rotation
+scenario essential-loops
+scenario zero-reveal
 cargo build --release -p todo -p settings -p kit-gallery -p odometer -p matched -p playground
 cargo build --release -p rune-kit --features rune/tooling --example shell --example tab_strip
 cargo build --release -p rune --features tooling --example growth_reorder --example keep_stuck --example sticky --example scroll_keys --example scroll_anchor --example text_glide --example one_snap --example matched_zoom --example hold_layout
@@ -25,12 +36,32 @@ KS=$B/examples/keep_stuck
 S=scripts/motion-audit/scenarios
 FPS=120
 
+gate_failed=0
+recordings=
 # name | seconds | command (trace args appended)
 run() {
   name=$1; secs=$2; shift 2
   frames=$(python3 -c "print(int($secs * $FPS))")
   echo "== $name ($frames frames)"
-  RUNE_MOTION_GATE="$O/$name.gate.txt" "$@" --fps $FPS --frames "$frames" --trace-all --trace "$O/$name.jsonl" --tree "$O/$name-end.json"
+  # Headless reports contain findings only. Check this recording, since
+  # the directory also holds test summaries and may contain older runs.
+  gate="$O/$name.gate.txt"
+  trace="$O/$name.jsonl"
+  rm -f "$gate" "$trace"
+  RUNE_MOTION_GATE="$gate" "$@" --fps $FPS --frames "$frames" --trace-all --trace "$trace" --tree "$O/$name-end.json"
+  if [ ! -s "$trace" ]; then
+    echo "motion gate: missing trace $trace" >&2
+    gate_failed=1
+  fi
+  recordings="$recordings $name"
+  if [ ! -f "$gate" ]; then
+    echo "motion gate: missing report $gate" >&2
+    gate_failed=1
+  elif [ -s "$gate" ]; then
+    echo "motion_gate findings in $gate:" >&2
+    cat "$gate" >&2
+    gate_failed=1
+  fi
 }
 
 run todo-add-remove   4.4 $B/todo --script $S/todo-add-remove.json
@@ -81,18 +112,13 @@ run playground-loops-press 4.6 $B/playground --size 960x560 --playground "Contro
 run playground-live-tail 1.2 $B/playground --size 1100x560 --playground "Lists/Live tail growth"
 run hold-layout       3.5 $B/examples/hold_layout --script $S/hold-layout.json
 ls "$O"
-
-gate_failed=0
-for gate in "$O"/*.gate.txt; do
-  [ -f "$gate" ] || continue
-  if [ -s "$gate" ]; then
-    echo "motion_gate findings in $gate:" >&2
-    cat "$gate" >&2
-    gate_failed=1
-  fi
-done
 if [ "$gate_failed" -ne 0 ]; then
   exit 1
 fi
 
-python3 scripts/motion-audit/analyze.py "$O"/*.jsonl --fail
+# Scenario names are single words; the output directory may contain spaces.
+set --
+for name in $recordings; do
+  set -- "$@" "$O/$name.jsonl"
+done
+python3 scripts/motion-audit/analyze.py "$@" --fail

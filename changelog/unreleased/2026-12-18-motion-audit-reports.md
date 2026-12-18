@@ -1,0 +1,1 @@
+- Motion audits now run the release playground and Cargo examples, accept clean test summaries and check only the recordings from the current run.

@@ -33,6 +33,7 @@ jobs:
         run: |
           python3 scripts/motion-audit/test_analyze.py
           python3 scripts/motion-audit/test_retargets.py
+          python3 scripts/motion-audit/test_run.py
           for s in scripts/app-audit scripts/motion-audit/gate scripts/motion-audit/run.sh; do
             bash -n "$s"
           done

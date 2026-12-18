@@ -34,6 +34,29 @@ fn publish_without_test_turn_panics() {
     publish(sample_run(1.0, 60.0, (100.0, 100.0)));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn process_examples_can_publish_with_dev_dependencies() {
+    use crate::app::RunScope;
+    use rune_devtools::tooling::enter_headless_scope;
+
+    assert!(!TEST_TURN_HELD.with(std::cell::Cell::get));
+    let before = headless_run().map(std::ptr::from_ref);
+    {
+        let _scope = enter_headless_scope(RunScope::Process);
+        publish(sample_run(1.0, 120.0, (420.0, 360.0)));
+        assert_eq!(headless_run().unwrap().fps(), 120.0);
+    }
+    assert_eq!(headless_run().map(std::ptr::from_ref), before);
+
+    let _turn = test_turn();
+    {
+        let _scope = enter_headless_scope(RunScope::Process);
+        publish(sample_run(1.0, 60.0, (420.0, 360.0)));
+    }
+    assert_eq!(headless_run().unwrap().fps(), 60.0);
+}
+
 #[test]
 fn test_turn_restores_previous_run_and_releases_on_drop() {
     let before = {
