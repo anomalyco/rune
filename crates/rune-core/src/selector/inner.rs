@@ -261,15 +261,21 @@ impl<T> SelectorInner<T> {
         let epoch_at_start = current_epoch();
         let scope = ReadScope::new();
         let value = pending_value.insert(compute());
-        let reads = scope.finish_reads();
         self.evaluations.set(self.evaluations.get().wrapping_add(1));
 
+        // Evaluate `eq` under `Paused` before popping `scope` or taking `guard.prev.reads`, so an
+        // unwinding comparator discards `scope` and restores `prev` with its prior reads intact.
         let same = eq.is_some_and(|eq_fn| {
             guard.prev.as_ref().is_some_and(|prev| {
                 let _paused = Paused::new();
                 eq_fn(&prev.value, value)
             })
         });
+        let mut reads = guard
+            .prev
+            .as_mut()
+            .map_or_else(Reads::default, |prev| std::mem::take(&mut prev.reads));
+        scope.finish_reads_into(&mut reads);
 
         if same && let Some(mut prev) = guard.prev.take() {
             let key_changed = prev.key != key;
@@ -478,3 +484,7 @@ impl<T> InvalidateTarget for SelectorInner<T> {
         bump_epoch();
     }
 }
+
+#[cfg(test)]
+#[path = "reads_reuse_tests.rs"]
+mod reads_reuse_tests;

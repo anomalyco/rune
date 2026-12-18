@@ -278,6 +278,13 @@ impl crate::cold::Empty for Reads {
         deps: Vec::new(),
         deferred: Vec::new(),
     };
+    const RECYCLES: bool = true;
+
+    #[inline]
+    fn alloc_cold_rc() -> Rc<Self> { pop_reads_pool(|p| p.rcs.pop()).unwrap_or_default() }
+
+    #[inline]
+    fn recycle_cold_rc(rc: Rc<Self>) { recycle_reads_rc(rc); }
 }
 
 impl std::fmt::Debug for Reads {
@@ -288,33 +295,39 @@ impl std::fmt::Debug for Reads {
 
 const MAX_POOLED_READS: usize = 8;
 const MAX_POOLED_READ_CAP: usize = 64;
+const READS_RC_BYTES: usize = std::mem::size_of::<Reads>() + 2 * std::mem::size_of::<usize>();
 
 static READS_POOL_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.runtime.memo.reads_pool");
 
 struct ReadsPool {
     bufs: Vec<Reads>,
+    rcs: Vec<Rc<Reads>>,
     lease: procwatch::Lease,
 }
 
 impl ReadsPool {
-    fn sync_gauge(&mut self) {
-        if !procwatch::gauges_enabled() {
-            return;
-        }
-        let mut bytes = self
+    fn retained_bytes(&self) -> usize {
+        let meta = self
             .bufs
             .capacity()
-            .saturating_mul(std::mem::size_of::<Reads>());
-        for r in &self.bufs {
-            bytes = bytes.saturating_add(reads_vec_bytes(r));
+            .saturating_mul(std::mem::size_of::<Reads>())
+            .saturating_add(self.rcs.capacity().saturating_mul(std::mem::size_of::<Rc<Reads>>()))
+            .saturating_add(self.rcs.len().saturating_mul(READS_RC_BYTES));
+        self.bufs.iter().fold(meta, |acc, r| acc.saturating_add(reads_vec_bytes(r)))
+    }
+
+    fn sync_gauge(&mut self) {
+        if procwatch::gauges_enabled() {
+            let bytes = self.retained_bytes();
+            self.lease.set(bytes);
         }
-        self.lease.set(bytes);
     }
 }
 
 thread_local! {
     static READS_POOL: std::cell::RefCell<ReadsPool> = std::cell::RefCell::new(ReadsPool {
         bufs: Vec::new(),
+        rcs: Vec::new(),
         lease: procwatch::Lease::empty(&READS_POOL_GAUGE),
     });
 }
@@ -342,74 +355,97 @@ fn reads_vec_bytes(r: &Reads) -> usize {
 
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub fn reads_pool_bytes() -> usize {
-    READS_POOL
-        .try_with(|pool| {
-            pool.try_borrow().map_or(0, |p| {
-                p.bufs
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<Reads>())
-                    .saturating_add(p.bufs.iter().map(reads_vec_bytes).sum::<usize>())
-            })
-        })
-        .unwrap_or(0)
+    READS_POOL.try_with(|p| p.try_borrow().map_or(0, |p| p.retained_bytes())).unwrap_or(0)
 }
 
-/// Drops pooled `Reads` scratch buffers when a window enters rest or active trim.
+#[cfg(test)]
+pub(super) fn reads_pool_lease_bytes() -> usize {
+    READS_POOL.try_with(|p| p.try_borrow().map_or(0, |p| p.lease.bytes())).unwrap_or(0)
+}
+
+#[cfg(test)]
+pub(super) fn reads_pool_counts() -> (usize, usize) {
+    READS_POOL
+        .try_with(|p| p.try_borrow().map_or((0, 0), |p| (p.bufs.len(), p.rcs.len())))
+        .unwrap_or((0, 0))
+}
+
+/// Drops pooled `Reads` scratch buffers and empty `Rc<Reads>` shells on rest or active trim.
 #[doc(hidden)] pub fn trim_reads_pool() {
+    let drained = READS_POOL
+        .try_with(|pool| {
+            let mut p = pool.try_borrow_mut().ok()?;
+            let bufs = std::mem::take(&mut p.bufs);
+            let rcs = std::mem::take(&mut p.rcs);
+            p.lease.set(0);
+            Some((bufs, rcs))
+        })
+        .ok()
+        .flatten();
+    drop(drained);
+}
+
+#[inline]
+fn pop_reads_pool<T>(pop: impl FnOnce(&mut ReadsPool) -> Option<T>) -> Option<T> {
     READS_POOL
         .try_with(|pool| {
-            if let Ok(mut pool) = pool.try_borrow_mut() {
-                pool.bufs.clear();
-                pool.bufs.shrink_to_fit();
-                pool.lease.set(0);
-            }
+            let mut p = pool.try_borrow_mut().ok()?;
+            let item = pop(&mut p)?;
+            p.sync_gauge();
+            Some(item)
         })
-        .ok();
+        .ok()
+        .flatten()
 }
 
 /// Pops a recycled `Reads` buffer from the thread-local pool, or returns an empty `Reads`.
 #[doc(hidden)] pub fn take_pooled_reads() -> Reads {
+    pop_reads_pool(|p| p.bufs.pop()).unwrap_or_default()
+}
+
+#[inline]
+fn poolable_reads(r: &Reads) -> bool {
+    let caps = [r.cx.capacity(), r.states.capacity(), r.deps.capacity(), r.deferred.capacity()];
+    caps.into_iter().any(|c| c > 0) && caps.into_iter().all(|c| c <= MAX_POOLED_READ_CAP)
+}
+
+fn park_reads(mut buf: Option<Reads>, mut rc: Option<Rc<Reads>>) {
     READS_POOL
         .try_with(|pool| {
-            pool.try_borrow_mut().ok().and_then(|mut p| {
-                let popped = p.bufs.pop();
-                if popped.is_some() {
+            if let Ok(mut p) = pool.try_borrow_mut() {
+                let mut changed = false;
+                if p.bufs.len() < MAX_POOLED_READS && let Some(b) = buf.take() {
+                    p.bufs.push(b);
+                    changed = true;
+                }
+                if p.rcs.len() < MAX_POOLED_READS && let Some(r) = rc.take() {
+                    p.rcs.push(r);
+                    changed = true;
+                }
+                if changed {
                     p.sync_gauge();
                 }
-                popped
-            })
+            }
         })
-        .ok()
-        .flatten()
-        .unwrap_or_default()
+        .ok();
+    drop((buf, rc));
 }
 
 /// Clears and returns a `Reads` buffer to the bounded thread-local pool if it holds reusable
 /// capacity within `MAX_POOLED_READ_CAP`, avoiding per-memo / per-row vec allocations.
 #[doc(hidden)] pub fn recycle_reads(mut reads: Reads) {
     reads.clear();
-    let has_cap = reads.cx.capacity() > 0
-        || reads.states.capacity() > 0
-        || reads.deps.capacity() > 0
-        || reads.deferred.capacity() > 0;
-    if !has_cap
-        || reads.cx.capacity() > MAX_POOLED_READ_CAP
-        || reads.states.capacity() > MAX_POOLED_READ_CAP
-        || reads.deps.capacity() > MAX_POOLED_READ_CAP
-        || reads.deferred.capacity() > MAX_POOLED_READ_CAP
-    {
-        return;
+    if poolable_reads(&reads) {
+        park_reads(Some(reads), None);
     }
-    READS_POOL
-        .try_with(|pool| {
-            if let Ok(mut pool) = pool.try_borrow_mut()
-                && pool.bufs.len() < MAX_POOLED_READS
-            {
-                pool.bufs.push(reads);
-                pool.sync_gauge();
-            }
-        })
-        .ok();
+}
+
+fn recycle_reads_rc(mut rc: Rc<Reads>) {
+    let Some(slot) = Rc::get_mut(&mut rc) else { return };
+    // Clear payloads strictly outside `READS_POOL`'s borrow so nested drops cannot re-enter it.
+    let mut inner = std::mem::take(slot);
+    inner.clear();
+    park_reads(poolable_reads(&inner).then_some(inner), Some(rc));
 }
 
 /// Approximate Rust-heap bytes owned by `r`'s vectors and recorded `Cx` read payloads.

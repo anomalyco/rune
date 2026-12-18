@@ -49,6 +49,14 @@ const MAX_POOLED_FRAMES: usize = 16;
 /// Maximum `keys` or `deps` capacity retained per pooled [`ReadFrame`] after pop.
 const MAX_POOLED_FRAME_CAP: usize = 64;
 
+#[inline]
+fn clear_capped<T>(v: &mut Vec<T>) {
+    v.clear();
+    if v.capacity() > MAX_POOLED_FRAME_CAP {
+        v.shrink_to(MAX_POOLED_FRAME_CAP);
+    }
+}
+
 #[derive(Default)]
 struct ReadFrame {
     keys: Vec<CellKey>,
@@ -58,14 +66,8 @@ struct ReadFrame {
 impl ReadFrame {
     #[inline]
     fn clear_retained(&mut self) {
-        self.keys.clear();
-        if self.keys.capacity() > MAX_POOLED_FRAME_CAP {
-            self.keys.shrink_to(MAX_POOLED_FRAME_CAP);
-        }
-        self.deps.clear();
-        if self.deps.capacity() > MAX_POOLED_FRAME_CAP {
-            self.deps.shrink_to(MAX_POOLED_FRAME_CAP);
-        }
+        clear_capped(&mut self.keys);
+        clear_capped(&mut self.deps);
     }
 
     #[inline]
@@ -587,22 +589,38 @@ fn pop_frame_with<R>(f: impl FnOnce(&mut ReadFrame) -> R) -> Option<R> {
         .flatten()
 }
 
-fn end_frame() -> (Vec<(CellKey, u64)>, Vec<RecordedDep>) {
+#[inline]
+fn drain_frame_into<K>(
+    out_keys: &mut Vec<K>,
+    out_deps: &mut Vec<RecordedDep>,
+    map_key: impl Fn(CellKey, u64) -> K,
+) {
     pop_frame_with(|frame| {
         prepare_frame(frame);
-        let keys = frame
-            .keys
-            .iter()
-            .map(|&key| (key, snapshot_version(key)))
-            .collect();
-        let deps = if frame.deps.is_empty() {
-            Vec::new()
-        } else {
-            frame.deps.drain(..).collect()
-        };
-        (keys, deps)
-    })
-    .unwrap_or_default()
+        if !frame.keys.is_empty() {
+            if out_keys.capacity() == 0 {
+                out_keys.reserve_exact(frame.keys.len());
+            }
+            out_keys.extend(
+                frame
+                    .keys
+                    .iter()
+                    .map(|&key| map_key(key, snapshot_version(key))),
+            );
+        }
+        if !frame.deps.is_empty() {
+            if out_deps.capacity() == 0 {
+                out_deps.reserve_exact(frame.deps.len());
+            }
+            out_deps.append(&mut frame.deps);
+        }
+    });
+}
+
+fn end_frame_into(out: &mut Reads) {
+    clear_capped(&mut out.keys);
+    clear_capped(&mut out.deps);
+    drain_frame_into(&mut out.keys, &mut out.deps, |key, ver| (key, ver));
 }
 
 /// The region that `begin` started finished: the cells it read, each once, keyed by packed
@@ -622,26 +640,7 @@ pub fn end_generational() -> Vec<(u64, u64)> {
 }
 
 fn end_generational_into(states: &mut Vec<(u64, u64)>, deps: &mut Vec<RecordedDep>) {
-    pop_frame_with(|frame| {
-        prepare_frame(frame);
-        if !frame.keys.is_empty() {
-            if states.capacity() == 0 {
-                states.reserve_exact(frame.keys.len());
-            }
-            states.extend(
-                frame
-                    .keys
-                    .iter()
-                    .map(|&key| (key.pack(), snapshot_version(key))),
-            );
-        }
-        if !frame.deps.is_empty() {
-            if deps.capacity() == 0 {
-                deps.reserve_exact(frame.deps.len());
-            }
-            deps.extend(frame.deps.drain(..));
-        }
-    });
+    drain_frame_into(states, deps, |key, ver| (key.pack(), ver));
 }
 
 /// Like [`end_generational`], also returning deduplicated pull-validated
@@ -711,6 +710,16 @@ impl Reads {
     pub(crate) fn len(&self) -> usize {
         self.keys.len() + self.deps.len()
     }
+
+    #[cfg(test)]
+    pub(crate) fn buf_stats(&self) -> (usize, usize, usize, usize) {
+        (
+            self.keys.as_ptr().addr(),
+            self.keys.capacity(),
+            self.deps.as_ptr().addr(),
+            self.deps.capacity(),
+        )
+    }
 }
 
 /// Runs `f`, recording which [`Tracked`] values and [`Selector`](crate::Selector) outputs it reads.
@@ -733,10 +742,15 @@ impl ReadScope {
         Self(true)
     }
 
-    pub(crate) fn finish_reads(mut self) -> Reads {
+    pub(crate) fn finish_reads(self) -> Reads {
+        let mut out = Reads::default();
+        self.finish_reads_into(&mut out);
+        out
+    }
+
+    pub(crate) fn finish_reads_into(mut self, out: &mut Reads) {
         self.0 = false;
-        let (keys, deps) = end_frame();
-        Reads { keys, deps }
+        end_frame_into(out);
     }
 
     pub fn finish_generational(mut self) -> Vec<(u64, u64)> {
