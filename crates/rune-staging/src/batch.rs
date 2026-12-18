@@ -84,6 +84,10 @@ impl Inner {
         if self.pending.is_empty() {
             return None;
         }
+        // Publish `submit_queued = true` BEFORE `encode` clears `busy = false` (both `Release`);
+        // readers load `busy` (`Acquire`) first and `submit_queued` (`Acquire`) second, so they
+        // cannot observe both `false` during the handoff on x86_64 or ARM64.
+        atomics.submit_queued.store(true, Ordering::Release);
         let mut encoder = self.device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor {
             label: Some("rune uploads"),
         });

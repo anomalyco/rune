@@ -148,7 +148,7 @@ impl ReapedCallbacks<'_> {
 
 enum InlineWorkDone<'a, F> {
     Run(F, CallbackRetireGuard<'a>),
-    Queued { drain_now: bool },
+    Queued,
 }
 
 struct InFlightSubmission {
@@ -324,7 +324,7 @@ impl Dx12SyncState {
 
     /// Claims the single-dispatcher slot to run `callback` inline only when no callback batch is
     /// active on any thread and no map or work-done callback with `<= target` is queued; otherwise
-    /// queues `callback` at `target` and indicates whether the caller may drain immediately.
+    /// queues `callback` at `target` while still holding `reap_lock`.
     fn try_take_inline_work_done<F: FnOnce() + Send + 'static>(
         &self,
         target: u64,
@@ -351,14 +351,16 @@ impl Dx12SyncState {
             }
             wq.push(PendingWorkCallback { submission: target, callback: Box::new(callback) });
             self.pending_callbacks.fetch_add(1, Ordering::Release);
-            return InlineWorkDone::Queued { drain_now: true };
+            return InlineWorkDone::Queued;
         }
-        drop(_reap_guard);
+        // Enqueue while still holding `_reap_guard` (lock order: `reap_lock` -> `work_callbacks`)
+        // so a finishing dispatcher cannot complete its check under `reap_lock` in the gap.
         self.push_work_callback(PendingWorkCallback {
             submission: target,
             callback: Box::new(callback),
         });
-        InlineWorkDone::Queued { drain_now: !active }
+        drop(_reap_guard);
+        InlineWorkDone::Queued
     }
 
     pub(crate) fn push_work_callback(&self, cb: PendingWorkCallback) {
@@ -937,10 +939,13 @@ impl Dx12Queue {
                     drop(retire_guard);
                     self.sync.try_drain_completed_callbacks();
                 }
-                InlineWorkDone::Queued { drain_now: true } => {
+                InlineWorkDone::Queued => {
+                    // Always re-check after queuing: if the prior dispatcher is still active,
+                    // `reap_completed_inner` returns without running (and its `has_any_active()`
+                    // check synchronizes-with `CallbackRetireGuard::drop` so the dispatcher sees
+                    // `pending_callbacks >= 1`); if it already exited, we drain it here.
                     self.sync.try_drain_completed_callbacks();
                 }
-                InlineWorkDone::Queued { drain_now: false } => {}
             }
             return;
         }
