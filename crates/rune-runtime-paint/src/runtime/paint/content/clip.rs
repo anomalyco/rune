@@ -393,7 +393,7 @@ fn radii_pack_exact(rect: [f32; 4], radii: [f32; 4]) -> bool {
 /// a plain rectangle (`*round = None`, `*clip = cut`). When only a subset of corners are cleared
 /// on integer-aligned trimmed edges, drops those corners to `0.0` in place; `narrow_on_trim` also
 /// tightens `*clip` to `cut`.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[doc(hidden)] pub fn trim_round_mask(
     clip: &mut [f32; 4],
     round: &mut Option<([f32; 4], [f32; 4])>,

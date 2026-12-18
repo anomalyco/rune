@@ -547,7 +547,7 @@ impl RuntimeCore {
         (get().a11y_json)(self)
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     #[doc(hidden)]
     pub fn subtree_end(&self, root: usize) -> usize {
         #[cfg(any(

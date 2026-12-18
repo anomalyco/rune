@@ -25,7 +25,7 @@ use super::{INNER_HOVER, SELF_LAYER, ShiftMode, ShiftRec, shift_hit};
 /// Shifts a single instance while tracking nested isolated `KIND_LAYER` / `KIND_LAYER_END` scope
 /// depth so sentinel `KIND_LAYER_END` records stay zeroed, `NO_CLIP` edges inside inner layers
 /// remain open, and finite inner clips shift alongside geometry.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[doc(hidden)] pub fn shift_instance_at_depth(q: &mut Instance, plan: &ShiftPlan, layer_depth: &mut u32) {
     let kind = q.params[1];
     if kind == KIND_LAYER_END {
@@ -146,7 +146,7 @@ fn shift_outer_or_inner_clip(clip: &mut [f32; 4], outer: [f32; 4], shift_x: f32,
 /// (at or inside a node that opened an isolated `KIND_LAYER` within this shifted subtree),
 /// `paint_clip` was reset to `NO_CLIP` on layer open and never references the outer paint clip,
 /// so every finite edge shifts unconditionally via `shift_open_clip`.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[doc(hidden)] pub fn patch_visible_inh_clips(
     clip: &mut [f32; 4],
     paint_clip: &mut [f32; 4],

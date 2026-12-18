@@ -5,7 +5,7 @@
 use crate::runtime::paint::paint_ext::*;
 use super::*;
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[doc(hidden)] pub fn offscreen_node_rect_px(
     p: &rune_motion::Presented,
     n: &Node,
@@ -107,7 +107,7 @@ fn inh_bits_eq(a: &Inh, b: &Inh) -> bool {
         && a.flags == b.flags
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn inh_cold_allows_offscreen_skip(pcold: &InhCold) -> bool {
     pcold.first_fade == 1.0
         && pcold.fade == [0.0; 4]

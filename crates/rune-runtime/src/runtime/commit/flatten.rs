@@ -1,9 +1,8 @@
-use crate::el::ElFlags;
-
 use super::*;
 
 #[doc(hidden)] pub mod cold;
 #[doc(hidden)] pub mod demote_input;
+mod enter;
 #[doc(hidden)] pub mod iter;
 #[doc(hidden)] pub mod node_prep;
 #[doc(hidden)] pub mod plain_reuse;
@@ -11,7 +10,7 @@ use super::*;
 #[doc(hidden)] pub mod text_prep;
 
 use cold::{pack_cold_owned, pack_cold_ref};
-use node_prep::{inherit_hover_within, inherit_lang, resolve_path_and_id, take_foreground};
+use node_prep::{inherit_hover_within, take_foreground};
 use source::{
     ChildEnv, ColdMeta, FlattenEl, Picture, ScrollXChild, StyleBuf, apply_scroll_x_child,
     merge_path_handlers, picture_key, picture_side,
@@ -91,213 +90,31 @@ fn enter_node<E: FlattenEl>(
 ) -> NodeOutcome<E::Children> {
     let Place {
         parent,
-        index,
-        motion,
-        in_row,
         parent_row,
         parent_sx,
+        ..
     } = at;
     let scale = t.scale;
-    let el_ref = el.as_el();
-    let sx_eligible = el_ref.cold.list_disc.is_none()
-        && el_ref.vis.pixels.is_none()
-        && el_ref.cold.live.is_empty();
-    let can_memo_sx = parent_sx.is_none() || sx_eligible;
-    let sx_expect = sx_eligible.then(|| match parent_sx {
-        None => memo_reuse::ScrollXRootExpect::from_style(&el_ref.style),
-        Some(sx) => {
-            let mut st = el_ref.style.clone();
-            apply_scroll_x_child(&mut st, sx);
-            memo_reuse::ScrollXRootExpect::from_style(&st)
-        }
-    });
-    if can_memo_sx
-        && let Some((slot, dirty)) = memo_reuse::try_reuse_memo(
-            el_ref,
-            parent,
-            t.path_buf,
-            index,
-            motion,
-            in_row,
-            scale,
-            sx_expect,
-            t.taffy,
-            t.nodes,
-            t.memo_ctx,
-        )
-    {
-        return NodeOutcome::Done((slot, dirty));
-    }
-    if let crate::el::VirtualFlat::Reuse(list_id) = el_ref.cold.virtual_flat {
-        if can_memo_sx
-            && let Some((slot, dirty)) = memo_reuse::try_reuse_virtual_list(
-                el_ref,
-                list_id.get(),
-                parent,
-                t.path_buf,
-                index,
-                motion,
-                in_row,
-                scale,
-                sx_expect,
-                t.taffy,
-                t.nodes,
-                t.memo_ctx,
-            )
-        {
-            return NodeOutcome::Done((slot, dirty));
-        }
-        t.memo_ctx.missed_virtual_memo = true;
-    }
-    if el_ref.flags.has(ElFlags::HAS_VIRTUAL) && el_ref.cold.has_memo() {
-        t.memo_ctx.missed_virtual_memo = true;
-    }
-    let memo_record = if can_memo_sx {
-        let built_pair = el_ref
-            .memo_built()
-            .filter(|b| b.reusable && memo_reuse::same_root_el(el_ref, b, false))
-            .map(|b| (b.id, false))
-            .or_else(|| {
-                el_ref
-                    .cold
-                    .expanded_memo
-                    .as_ref()
-                    .filter(|b| b.reusable && memo_reuse::same_root_el(el_ref, b, true))
-                    .map(|b| (b.id, true))
-            });
-        let list_id = match el_ref.cold.virtual_flat {
-            crate::el::VirtualFlat::Record(id) => Some(id.get()),
-            _ => None,
-        };
-        (built_pair.is_some() || list_id.is_some()).then(|| {
-            let (inherited, hover_within) = memo_reuse::inherited_for(
-                parent,
-                t.nodes,
-                t.memo_ctx.tables,
-                motion,
-                in_row,
-                scale,
-                t.memo_ctx.foreground,
-            );
-            MemoRecord { built: built_pair, list: list_id, inherited, hover_within }
-        })
-    } else {
-        None
+    let enter::PrefixState {
+        memo_record,
+        old_idx,
+        trace_namespace,
+        memo,
+        lang_overflow,
+        lang,
+        mirror,
+        mirror_shadows,
+        header,
+    } = match enter::enter_node_prefix(el.as_el(), at, t) {
+        Ok(state) => state,
+        Err(done) => return NodeOutcome::Done(done),
     };
-    let portal_meta = el_ref
-        .cold
-        .get()
-        .and_then(|c| c.portal.as_deref())
-        .and_then(|p| p.meta.as_ref());
-    let prev_len = t.path_buf.len();
-    let saved_path = if let Some(meta) = portal_meta {
-        let saved = std::mem::take(t.path_buf);
-        super::path::push_portal_root(
-            t.path_buf,
-            &meta.owner_path,
-            meta.slot,
-            el_ref.key.as_deref(),
-        );
-        Some(saved)
-    } else {
-        push_segment(t.path_buf, el_ref.key.as_deref(), index);
-        None
-    };
-    let me = t.nodes.len();
-    let (path, id, old_idx) = resolve_path_and_id(t.path_buf, t.memo_ctx);
-    let old_taffy = old_idx.map(|oi| t.memo_ctx.old_nodes[oi].taffy);
-    let motion = el_ref
-        .cold
-        .motion
-        .or_else(|| portal_meta.and_then(|m| m.owner_motion))
-        .unwrap_or(motion);
-    let parent_is_stack = parent.is_some_and(|p| t.nodes[p].growth.is_some());
-    let flags = el_ref.flags;
-    let animate_layout = flags.has(ElFlags::ANIMATE_LAYOUT);
-    let in_row = if (el_ref.cold.above.is_some() || portal_meta.is_some())
-        && (animate_layout || in_row == RowLayout::Horizontal)
-    {
-        RowLayout::Free
-    } else if animate_layout && in_row == RowLayout::Snaps {
-        RowLayout::Horizontal
-    } else {
-        in_row
-    };
-    let animated_changes = el_ref.cold.animated_changes;
-    let width_leads = el_ref.cold.width_leads;
-    let instant_changes = flags.has(ElFlags::INSTANT_CHANGES)
-        || ((portal_meta.is_some_and(crate::el::PortalMeta::owner_instant_changes)
-            || parent.is_some_and(|p| t.nodes[p].instant_changes()))
-            && !animated_changes);
-    let instant_entrances = el_ref.cold.instant_entrances
-        || portal_meta.is_some_and(crate::el::PortalMeta::owner_instant_entrances)
-        || parent.is_some_and(|p| t.nodes[p].instant_entrances());
-    let trace_namespace = el_ref
-        .cold
-        .trace_namespace
-        .or_else(|| portal_meta.and_then(|m| m.owner_trace_namespace.as_deref().copied()))
-        .or_else(|| parent.and_then(|p| t.nodes[p].trace_namespace));
-    let memo = el_ref
-        .cold
-        .memo_ref()
-        .and_then(|b| b.identity.clone())
-        .or_else(|| {
-            el_ref.cold.get().and_then(|c| {
-                c.expanded_memo
-                    .as_ref()
-                    .and_then(|b| b.identity.clone())
-                    .or_else(|| c.memo_identity.clone())
-            })
-        });
-    let parent_flow = match portal_meta {
-        Some(m) if m.owner_directed() => m.owner_flow,
-        _ => parent.map_or(crate::el::Flow::Ltr, |p| t.nodes[p].flow()),
-    };
-    let (flow, dir_effect) =
-        crate::el::step_direction(parent_flow, crate::el::DirEvent::of(el_ref));
-    let directed = flags.dir().is_some()
-        || portal_meta.is_some_and(crate::el::PortalMeta::owner_directed)
-        || parent.is_some_and(|p| t.nodes[p].directed());
-    let hidden = el_ref.style.is_hidden()
-        || portal_meta.is_some_and(crate::el::PortalMeta::owner_hidden)
-        || parent.is_some_and(|p| t.nodes[p].hidden());
-    let inert = hidden
-        || flags.has(ElFlags::INERT)
-        || portal_meta.is_some_and(crate::el::PortalMeta::owner_inert)
-        || parent.is_some_and(|p| t.nodes[p].inert());
-    let selection_off = crate::el::selection_off(
-        el_ref.cold.selection_enabled,
-        portal_meta.is_some_and(crate::el::PortalMeta::owner_selection_off)
-            || parent.is_some_and(|p| t.nodes[p].selection_off()),
-    );
-    let el_is_secure =
-        el_ref.cold.get().is_some_and(|c| {
-            c.a11y.secure || c.input.as_deref().is_some_and(|i| i.edit.is_secure())
-        }) || el_ref.text.as_deref().is_some_and(|t| t.redacted);
-    let in_secure = el_is_secure
-        || portal_meta.is_some_and(crate::el::PortalMeta::owner_in_secure)
-        || parent.is_some_and(|p| t.nodes[p].in_secure() || t.nodes[p].is_secure());
-    let (lang_idx, lang_overflow, lang) = if in_secure { (types::NodeTables::NO_LANG, None, None) } else { inherit_lang(el_ref, portal_meta, parent, t.nodes, t.memo_ctx.tables) };
-    let freeze_while_selected = !in_secure
-        && crate::el::freeze_selected(
-            el_ref.cold.freeze_while_selected,
-            portal_meta.is_some_and(crate::el::PortalMeta::owner_freeze_while_selected)
-                || parent.is_some_and(|p| t.nodes[p].freeze_while_selected()),
-        );
-    let inherited_whole_rows = el_ref.cold.above.is_none()
-        && portal_meta.is_none()
-        && el_ref.cold.scroll.is_none()
-        && parent.is_some_and(|p| t.nodes[p].in_whole_rows());
-    let mirror = dir_effect == crate::el::DirEffect::Mirror;
-    let pin = crate::el::Pin::of(el_ref);
-    let mirror_shadows = mirror && pin == crate::el::Pin::Flowing;
-    let frozen_before = t.memo_ctx.frozen_applied;
     let mut frozen_live_state: Option<(Option<Box<types::LivePlaceholder>>, Option<u128>)> = None;
     let (mut s, mut input) = el.new_scratch();
     if let Some(sx) = parent_sx {
         apply_scroll_x_child(el.style_mut(&mut s), sx);
     }
-    if inherited_whole_rows && el.as_el().cold.growth.is_some() {
+    if header.inherited_whole_rows && el.as_el().cold.growth.is_some() {
         let st = el.style(&s);
         if !st.whole_rows()
             && st.display() == Display::Flex
@@ -307,7 +124,7 @@ fn enter_node<E: FlattenEl>(
             el.style_mut(&mut s).set_whole_rows();
         }
     }
-    let demoted = input.is_some() && { let nc = el.as_el().handlers.cursor.is_none(); demote_input::try_demote(&mut input, el.text_mut(&mut s), nc, in_secure) };
+    let demoted = input.is_some() && { let nc = el.as_el().handlers.cursor.is_none(); demote_input::try_demote(&mut input, el.text_mut(&mut s), nc, header.in_secure) };
     let (measure, secure_measure) = {
         let text = el.text_mut(&mut s);
         if text.is_some() {
@@ -323,17 +140,17 @@ fn enter_node<E: FlattenEl>(
                 input.as_deref(),
                 old_text,
                 scale,
-                directed.then_some(flow), lang, in_secure, defer_shape,
+                header.directed.then_some(header.flow), lang, header.in_secure, defer_shape,
             );
             if let Some(frozen_map) = t.memo_ctx.frozen_texts
                 && let Some(live_state) =
                     crate::runtime::hooks::apply_frozen_in_flatten(
                         frozen_map,
-                        path.as_str(),
-                        freeze_while_selected,
-                        in_secure,
-                        selection_off,
-                        inert,
+                        header.path.as_str(),
+                        header.freeze_while_selected,
+                        header.in_secure,
+                        header.selection_off,
+                        header.inert,
                         input.is_some(),
                         t.memo_ctx.committing,
                         scale,
@@ -364,7 +181,7 @@ fn enter_node<E: FlattenEl>(
         device::disc(el.style_mut(&mut s), metrics, scale);
     }
     if mirror {
-        crate::el::mirror_visual(el.vis_mut(&mut s), pin);
+        crate::el::mirror_visual(el.vis_mut(&mut s), header.pin);
         if el
             .as_el()
             .text
@@ -540,12 +357,12 @@ fn enter_node<E: FlattenEl>(
     })
     .flatten();
     let (key, mut handlers, mut text, vis, cold, style, children) = el.finish(s);
-    if selection_off {
+    if header.selection_off {
         crate::el::apply_selection_off(&mut text, &mut handlers);
     }
     let (mut extra_children, scroll_chrome) = if let Some(bind) = on_path {
         let mut patch = crate::el::PathBind::default();
-        bind(&path, &mut patch);
+        bind(&header.path, &mut patch);
         merge_path_handlers(&mut handlers, &mut patch);
         (patch.children, patch.scroll_chrome)
     } else {
@@ -554,14 +371,7 @@ fn enter_node<E: FlattenEl>(
     if extra_children.len() > 1 {
         extra_children.reverse();
     }
-    let in_flow = {
-        let st = style.as_ref();
-        !matches!(st.position(), Position::Absolute | Position::Fixed)
-            && st.display() != Display::None
-    };
-    let in_whole_rows = inherited_whole_rows || style.as_ref().whole_rows_column();
-    let layout_flags = types::NodeLayoutFlags::from_style(style.as_ref());
-    let (motion_idx, motion_overflow) = t.memo_ctx.tables.intern_motion(motion);
+    let (motion_idx, motion_overflow) = t.memo_ctx.tables.intern_motion(header.motion);
     let mut cold = if E::cold_is_empty(&cold)
         && custom_role.is_none()
         && trace_namespace.is_none()
@@ -601,122 +411,32 @@ fn enter_node<E: FlattenEl>(
         )
     };
     if clear_ro { demote_input::clear_cold_read_only(&mut cold); }
-    let mut node_flags = types::NodeFlags::default();
-    node_flags.set_in_row(in_row);
-    node_flags.set(types::NodeFlags::WIDTH_LEADS, width_leads);
-    node_flags.set(types::NodeFlags::INSTANT_CHANGES, instant_changes);
-    node_flags.set(types::NodeFlags::ANIMATED_CHANGES, animated_changes);
-    node_flags.set(types::NodeFlags::INSTANT_ENTRANCES, instant_entrances);
-    node_flags.set(types::NodeFlags::STREAMING, flags.has(ElFlags::STREAMING));
-    node_flags.set(types::NodeFlags::WHOLE, flags.has(ElFlags::WHOLE));
-    node_flags.set(types::NodeFlags::DIRECTED, directed);
-    node_flags.set_pin(pin);
-    node_flags.set(
-        types::NodeFlags::VIRTUAL_MOUNT,
-        flags.has(ElFlags::VIRTUAL_MOUNT),
+    let exit = enter::push_flattened_node(
+        enter::PushNode {
+            header,
+            parent,
+            key,
+            handlers,
+            text,
+            vis,
+            cold,
+            style: style.into_owned(),
+            role_tag,
+            vis_flags,
+            option_as_alt,
+            virtual_list,
+            virtual_items,
+            hover_within_idx,
+            motion_idx,
+            measure,
+            secure_measure,
+            frozen_live_state,
+            child_sx,
+            child_count,
+            extra_children,
+        },
+        t,
     );
-    node_flags.set(types::NodeFlags::VIRTUAL_LIST, virtual_list);
-    node_flags.set(types::NodeFlags::VIRTUAL_ITEMS, virtual_items);
-    node_flags.set(
-        types::NodeFlags::SELECTION_GROUP,
-        flags.has(ElFlags::SELECTION_GROUP),
-    );
-    node_flags.set(types::NodeFlags::HIDDEN, hidden);
-    node_flags.set(types::NodeFlags::INERT, inert);
-    node_flags.set_flow(flow);
-    node_flags.set(types::NodeFlags::IN_WHOLE_ROWS, in_whole_rows);
-    node_flags.set(types::NodeFlags::IME_CURSOR, flags.has(ElFlags::IME_CURSOR));
-    node_flags.set_ime_option_as_alt(option_as_alt);
-    node_flags.set(types::NodeFlags::SELECTION_OFF, selection_off);
-    node_flags.set(types::NodeFlags::IN_FLOW, in_flow);
-    node_flags.set(types::NodeFlags::REBUILT, true);
-    node_flags.set(types::NodeFlags::REPAINTED, true);
-    node_flags.set(
-        types::NodeFlags::FREEZE_WHILE_SELECTED,
-        freeze_while_selected,
-    );
-    node_flags.set(types::NodeFlags::IN_SECURE, in_secure);
-    types::reserve_quarter_octave(t.nodes, 1);
-    t.nodes.push(Node {
-        id,
-        path,
-        key,
-        handlers,
-        cold: types::NodeColdSlot::from_parts(text.map(types::NodeText::new), cold),
-        vis,
-        target: [0.0; 4],
-        local: MRect::ZERO,
-        taffy: SlotId(0),
-        epoch: crate::runtime::paint::state::next_epoch(),
-        flags: node_flags,
-        parent_idx: types::ParentIdx::from_option(parent),
-        role_tag,
-        vis_flags,
-        hover_within_idx, motion_idx, inset_idx: types::NodeTables::ZERO_INSET, layout_flags, lang_idx,
-    });
-    if let Some((live_placeholder, live_text_seen)) = frozen_live_state
-        && (live_placeholder.is_some() || live_text_seen.is_some())
-    {
-        let rare = t.nodes[me].cold_mut().rare_mut();
-        rare.live_placeholder = live_placeholder;
-        rare.live_text_seen = live_text_seen;
-    }
-    if t.nodes[me].focus.caret_browsing
-        && !t.nodes[me].focus.opt_out
-        && !selection_off
-        && t.nodes[me].input.is_none()
-        && (t.nodes[me].selection_group()
-            || t.nodes[me]
-                .text()
-                .is_some_and(|t| t.selectable && !t.redacted))
-    {
-        t.nodes[me].cold_mut().focus.enabled = true;
-    }
-    let child_in_row = match in_row {
-        RowLayout::Free if parent_is_stack => {
-            if animate_layout {
-                RowLayout::Horizontal
-            } else {
-                RowLayout::Snaps
-            }
-        }
-        r => r,
-    };
-    let row = matches!(
-        style.as_ref().flex_direction(),
-        FlexDirection::Row | FlexDirection::RowReverse
-    );
-    let attach_taffy = t.nodes[me].text().is_none_or(|t| {
-        t.cold.inline_boxes.is_empty()
-            && t.cold.trailing_last_line.is_none()
-            && t.cold.line_widgets.is_empty()
-    });
-    let child_mark = t.taffy.begin_children();
-    let env = ChildEnv {
-        me,
-        motion,
-        in_row: child_in_row,
-        row,
-        sx: child_sx,
-        attach_taffy,
-    };
-    let exit = NodeExit {
-        id,
-        old_taffy,
-        me,
-        style: style.into_owned(),
-        measure,
-        secure_measure,
-        has_memo_record: false,
-        children_dirty: false,
-        child_mark,
-        saved_path,
-        prev_len,
-        frozen_before,
-        env,
-        child_count,
-        extra_children,
-    };
     if E::children_is_empty(&children) && exit.extra_children.is_empty() {
         E::recycle_empty_children(children);
         return NodeOutcome::Done(finish_node(exit, memo_record, t));

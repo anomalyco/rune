@@ -34,7 +34,7 @@ fn hash_f32s(h: &mut rune_motion::Fx, v: &[f32]) {
 }
 
 #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn inh_key_from_base(
     base: u64,

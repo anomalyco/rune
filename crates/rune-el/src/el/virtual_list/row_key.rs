@@ -179,7 +179,7 @@ impl Borrow<str> for RowKey {
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn eq_bytes_fast(a: &[u8], b: &[u8]) -> bool {
     let len = a.len();
     if len != b.len() {
