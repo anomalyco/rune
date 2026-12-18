@@ -202,11 +202,14 @@ fn table_queries_spans_headers_nested_scoping_and_selection() {
     assert_eq!(pn.table_accessible_at(-1, 0).unwrap(), None);
     assert_eq!(pn.table_accessible_at(0, 99).unwrap(), None);
 
-    // Flat index <-> row/col and extents for merged cell.
-    let idx = pn.table_index_at(2, 2).unwrap();
-    assert_eq!(idx, pn.table_index_at(1, 1).unwrap());
-    assert_eq!(pn.table_row_at_index(idx).unwrap(), 1);
-    assert_eq!(pn.table_column_at_index(idx).unwrap(), 1);
+    // Cells are nested under Row children (not direct children of the table), so GetIndexAt
+    // and index-based lookups return AT-SPI2 sentinels while GetAccessibleAt and extent queries
+    // still resolve the merged cell.
+    assert_eq!(pn.table_index_at(2, 2).unwrap(), -1);
+    assert_eq!(pn.table_index_at(1, 1).unwrap(), -1);
+    assert_eq!(pn.table_index_at(0, 0).unwrap(), -1);
+    assert_eq!(pn.table_row_at_index(0).unwrap(), -1);
+    assert_eq!(pn.table_column_at_index(0).unwrap(), -1);
     assert_eq!(pn.table_row_extent_at(2, 2).unwrap(), 2);
     assert_eq!(pn.table_column_extent_at(2, 2).unwrap(), 2);
     assert_eq!(pn.table_index_at(-1, 0).unwrap(), -1);
@@ -215,8 +218,8 @@ fn table_queries_spans_headers_nested_scoping_and_selection() {
     assert_eq!(pn.table_row_extent_at(9, 9).unwrap(), 0);
     assert_eq!(pn.table_column_extent_at(-1, -1).unwrap(), 0);
     assert_eq!(
-        pn.table_row_column_extents_at_index(idx).unwrap(),
-        (true, 1, 1, 2, 2, false)
+        pn.table_row_column_extents_at_index(0).unwrap(),
+        (false, -1, -1, 0, 0, false)
     );
     assert_eq!(
         pn.table_row_column_extents_at_index(999).unwrap(),
@@ -300,10 +303,253 @@ fn table_queries_spans_headers_nested_scoping_and_selection() {
     );
     assert_eq!(iface.expected_method_signature("GetSelectedRows"), Some(""));
 
-    let ext_body = call_i32(&iface, "GetRowColumnExtentsAtIndex", idx);
+    let ext_body = call_i32(&iface, "GetRowColumnExtentsAtIndex", 0);
     assert_eq!(ext_body.signature.as_str(), "biiiib");
     let acc_body = call_i32_pair(&iface, "GetAccessibleAt", 0, 0);
     assert_eq!(acc_body.signature.as_str(), "(so)");
     let rows_body = call_empty(&iface, "GetSelectedRows");
     assert_eq!(rows_body.signature.as_str(), "ai");
+}
+#[test]
+fn table_direct_child_index_matches_get_child_at_index() {
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![NodeId(1)]);
+
+    let mut note = Node::new(Role::Label);
+    note.set_label("Header note");
+
+    let mut row = Node::new(Role::Row);
+    row.set_row_index(0);
+    row.set_children(vec![NodeId(11)]);
+    let nested_cell = make_cell(Role::Cell, "Nested", 0, 0, None, None);
+
+    let direct_cell = make_cell(Role::Cell, "Direct", 0, 1, None, None);
+    let mut merged_direct = make_cell(Role::GridCell, "MergedDirect", 1, 1, Some(2), Some(2));
+    merged_direct.set_selected(true);
+    let unpositioned = Node::new(Role::Cell);
+
+    let mut table = Node::new(Role::Grid);
+    table.set_row_count(3);
+    table.set_column_count(3);
+    table.set_children(vec![
+        NodeId(10),
+        NodeId(12),
+        NodeId(20),
+        NodeId(21),
+        NodeId(22),
+    ]);
+
+    let (adapter, _) = build_adapter(vec![
+        (NodeId(0), root),
+        (NodeId(1), table),
+        (NodeId(10), note),
+        (NodeId(12), row),
+        (NodeId(11), nested_cell),
+        (NodeId(20), direct_cell),
+        (NodeId(21), merged_direct),
+        (NodeId(22), unpositioned),
+    ]);
+
+    let pn = adapter.platform_node(NodeId(1));
+
+    // Cell nested inside a Row is returned by GetAccessibleAt, not GetIndexAt.
+    assert_eq!(pn.table_accessible_at(0, 0).unwrap(), Some(NodeId(11)));
+    assert_eq!(pn.table_index_at(0, 0).unwrap(), -1);
+
+    // Non-cell direct children (Label at 0, Row at 1) do not map to table coordinates.
+    for idx in [0, 1] {
+        assert_eq!(pn.table_row_at_index(idx).unwrap(), -1);
+        assert_eq!(pn.table_column_at_index(idx).unwrap(), -1);
+        assert_eq!(
+            pn.table_row_column_extents_at_index(idx).unwrap(),
+            (false, -1, -1, 0, 0, false)
+        );
+    }
+
+    // Direct cell at child index 2 matches Accessible.GetChildAtIndex(2).
+    assert_eq!(pn.table_index_at(0, 1).unwrap(), 2);
+    assert_eq!(pn.child_at_index(2).unwrap(), Some(NodeId(20)));
+    assert_eq!(pn.table_accessible_at(0, 1).unwrap(), Some(NodeId(20)));
+    assert_eq!(pn.table_row_at_index(2).unwrap(), 0);
+    assert_eq!(pn.table_column_at_index(2).unwrap(), 1);
+    assert_eq!(
+        pn.table_row_column_extents_at_index(2).unwrap(),
+        (true, 0, 1, 1, 1, false)
+    );
+
+    // Spanning direct cell at child index 3 matches every covered coordinate.
+    assert_eq!(pn.table_index_at(1, 1).unwrap(), 3);
+    assert_eq!(pn.table_index_at(2, 2).unwrap(), 3);
+    assert_eq!(pn.child_at_index(3).unwrap(), Some(NodeId(21)));
+    assert_eq!(pn.table_row_at_index(3).unwrap(), 1);
+    assert_eq!(pn.table_column_at_index(3).unwrap(), 1);
+    assert_eq!(
+        pn.table_row_column_extents_at_index(3).unwrap(),
+        (true, 1, 1, 2, 2, true)
+    );
+
+    // Direct cell lacking row/column indices is rejected consistently.
+    assert_eq!(pn.table_row_at_index(4).unwrap(), -1);
+    assert_eq!(pn.table_column_at_index(4).unwrap(), -1);
+    assert_eq!(
+        pn.table_row_column_extents_at_index(4).unwrap(),
+        (false, -1, -1, 0, 0, false)
+    );
+
+    // Wire dispatch for direct-child GetIndexAt and GetRowColumnExtentsAtIndex.
+    let iface = TableInterface::new(":1.42".to_string(), pn);
+    let idx_body = call_i32_pair(&iface, "GetIndexAt", 2, 2);
+    assert_eq!(idx_body.signature.as_str(), "i");
+    let mut idx_dec = Decoder::new(&idx_body.bytes, false, &[]);
+    assert_eq!(idx_dec.read_i32().unwrap(), 3);
+
+    let ext_body = call_i32(&iface, "GetRowColumnExtentsAtIndex", 3);
+    assert_eq!(ext_body.signature.as_str(), "biiiib");
+    let mut ext_dec = Decoder::new(&ext_body.bytes, false, &[]);
+    assert!(ext_dec.read_bool().unwrap());
+    assert_eq!(ext_dec.read_i32().unwrap(), 1);
+    assert_eq!(ext_dec.read_i32().unwrap(), 1);
+    assert_eq!(ext_dec.read_i32().unwrap(), 2);
+    assert_eq!(ext_dec.read_i32().unwrap(), 2);
+    assert!(ext_dec.read_bool().unwrap());
+}
+
+#[test]
+fn table_enforces_explicit_bounds_and_rejects_overflowing_coords() {
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![NodeId(1), NodeId(2)]);
+
+    // Part A: explicit 2x2 counts clamp spanning cells and exclude out-of-bounds nodes.
+    let spanning = make_cell(Role::Cell, "Spanning", 0, 1, Some(5), Some(4));
+    let mut oob_cell = make_cell(Role::Cell, "OobCell", 3, 0, None, None);
+    oob_cell.set_selected(true);
+    let oob_col_hdr = make_cell(Role::ColumnHeader, "Extra", 0, 4, None, None);
+    let mut oob_row = Node::new(Role::Row);
+    oob_row.set_row_index(4);
+    oob_row.set_selected(true);
+    oob_row.add_action(Action::Click);
+    oob_row.set_children(vec![NodeId(14)]);
+    let oob_row_hdr = make_cell(Role::RowHeader, "OobRow", 4, 0, None, None);
+
+    let mut bounded = Node::new(Role::Table);
+    bounded.set_row_count(2);
+    bounded.set_column_count(2);
+    bounded.set_children(vec![NodeId(10), NodeId(11), NodeId(12), NodeId(13)]);
+
+    // Part B: oversized indices and spans must never overflow or yield ok=true with -1.
+    let mut at_i32_max = make_cell(Role::Cell, "AtMax", i32::MAX as usize, 0, None, None);
+    at_i32_max.set_selected(true);
+    let mut past_i32_max = make_cell(Role::Cell, "PastMax", i32::MAX as usize + 1, 0, None, None);
+    past_i32_max.set_selected(true);
+    let mut at_usize_max = make_cell(Role::Cell, "UsizeMax", usize::MAX, usize::MAX, None, None);
+    at_usize_max.set_selected(true);
+    let clamped_span = make_cell(
+        Role::Cell,
+        "ClampedSpan",
+        (i32::MAX - 1) as usize,
+        0,
+        Some(usize::MAX),
+        Some(usize::MAX),
+    );
+
+    let mut huge = Node::new(Role::Table);
+    huge.set_children(vec![NodeId(20), NodeId(21), NodeId(22), NodeId(23)]);
+
+    let (adapter, actions) = build_adapter(vec![
+        (NodeId(0), root),
+        (NodeId(1), bounded),
+        (NodeId(10), spanning),
+        (NodeId(11), oob_cell),
+        (NodeId(12), oob_col_hdr),
+        (NodeId(13), oob_row),
+        (NodeId(14), oob_row_hdr),
+        (NodeId(2), huge),
+        (NodeId(20), at_i32_max),
+        (NodeId(21), past_i32_max),
+        (NodeId(22), at_usize_max),
+        (NodeId(23), clamped_span),
+    ]);
+
+    let bp = adapter.platform_node(NodeId(1));
+    assert_eq!(bp.table_n_rows().unwrap(), 2);
+    assert_eq!(bp.table_n_columns().unwrap(), 2);
+
+    assert_eq!(bp.table_accessible_at(0, 1).unwrap(), Some(NodeId(10)));
+    assert_eq!(bp.table_accessible_at(1, 1).unwrap(), Some(NodeId(10)));
+    assert_eq!(bp.table_accessible_at(2, 1).unwrap(), None);
+    assert_eq!(bp.table_accessible_at(0, 2).unwrap(), None);
+    assert_eq!(bp.table_index_at(0, 1).unwrap(), 0);
+    assert_eq!(bp.table_index_at(2, 1).unwrap(), -1);
+    assert_eq!(bp.table_row_extent_at(0, 1).unwrap(), 2);
+    assert_eq!(bp.table_column_extent_at(0, 1).unwrap(), 1);
+    assert_eq!(
+        bp.table_row_column_extents_at_index(0).unwrap(),
+        (true, 0, 1, 2, 1, false)
+    );
+
+    assert_eq!(bp.table_accessible_at(3, 0).unwrap(), None);
+    assert_eq!(bp.table_index_at(3, 0).unwrap(), -1);
+    assert_eq!(bp.table_row_extent_at(3, 0).unwrap(), 0);
+    assert_eq!(bp.table_column_extent_at(3, 0).unwrap(), 0);
+    assert!(!bp.table_is_selected(3, 0).unwrap());
+    assert_eq!(bp.table_row_at_index(1).unwrap(), -1);
+    assert_eq!(bp.table_column_at_index(1).unwrap(), -1);
+    assert_eq!(
+        bp.table_row_column_extents_at_index(1).unwrap(),
+        (false, -1, -1, 0, 0, false)
+    );
+
+    assert_eq!(bp.table_column_header(4).unwrap(), None);
+    assert_eq!(bp.table_column_description(4).unwrap(), "");
+    assert_eq!(bp.table_row_header(4).unwrap(), None);
+    assert_eq!(bp.table_row_description(4).unwrap(), "");
+    assert!(!bp.table_is_row_selected(4).unwrap());
+    assert!(bp.table_selected_rows().unwrap().is_empty());
+    assert!(!bp.table_add_row_selection(4).unwrap());
+    assert!(!bp.table_remove_row_selection(4).unwrap());
+    assert!(actions.lock().unwrap().is_empty());
+
+    for bad in [i32::MIN, -1, i32::MAX] {
+        assert_eq!(bp.table_accessible_at(bad, 0).unwrap(), None);
+        assert_eq!(bp.table_index_at(0, bad).unwrap(), -1);
+        assert_eq!(bp.table_row_at_index(bad).unwrap(), -1);
+        assert_eq!(bp.table_column_at_index(bad).unwrap(), -1);
+        assert_eq!(bp.table_row_extent_at(bad, bad).unwrap(), 0);
+        assert_eq!(bp.table_column_extent_at(bad, bad).unwrap(), 0);
+        assert!(!bp.table_is_selected(bad, 0).unwrap());
+        assert_eq!(
+            bp.table_row_column_extents_at_index(bad).unwrap(),
+            (false, -1, -1, 0, 0, false)
+        );
+    }
+
+    let hp = adapter.platform_node(NodeId(2));
+    assert_eq!(hp.table_n_rows().unwrap(), i32::MAX);
+    assert_eq!(hp.table_n_columns().unwrap(), i32::MAX);
+    for idx in [0, 1, 2] {
+        assert_eq!(hp.table_row_at_index(idx).unwrap(), -1);
+        assert_eq!(hp.table_column_at_index(idx).unwrap(), -1);
+        assert_eq!(
+            hp.table_row_column_extents_at_index(idx).unwrap(),
+            (false, -1, -1, 0, 0, false)
+        );
+    }
+    assert_eq!(hp.table_accessible_at(i32::MAX, 0).unwrap(), None);
+    assert_eq!(hp.table_index_at(i32::MAX, 0).unwrap(), -1);
+    assert!(!hp.table_is_selected(i32::MAX, 0).unwrap());
+
+    assert_eq!(
+        hp.table_accessible_at(i32::MAX - 1, 0).unwrap(),
+        Some(NodeId(23))
+    );
+    assert_eq!(hp.table_index_at(i32::MAX - 1, 0).unwrap(), 3);
+    assert_eq!(hp.table_row_extent_at(i32::MAX - 1, 0).unwrap(), 1);
+    assert_eq!(
+        hp.table_column_extent_at(i32::MAX - 1, 0).unwrap(),
+        i32::MAX
+    );
+    assert_eq!(
+        hp.table_row_column_extents_at_index(3).unwrap(),
+        (true, i32::MAX - 1, 0, 1, i32::MAX, false)
+    );
 }

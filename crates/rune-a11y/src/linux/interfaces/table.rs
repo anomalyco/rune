@@ -1,5 +1,5 @@
 //! `org.a11y.atspi.Table` interface exposing table dimensions, caption/summary, cell coordinate
-//! and flat-index lookups, spans, row/column headers, descriptions, and selection queries/actions
+//! and direct-child-index lookups, spans, row/column headers, descriptions, and selection queries/actions
 //! (matching `at-spi2-core`'s `Table.xml`).
 
 use rune_dbus::{CallContext, Decoder, EncodedBody, Interface, MethodError, dbus_properties, fdo};
