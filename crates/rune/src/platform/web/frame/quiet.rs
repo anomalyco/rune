@@ -51,7 +51,8 @@ impl WebFrameHost<'_> {
                     in_canvas_dirty: self.r.in_canvas.manager.needs_composite_redraw(),
                     in_canvas_visible: self.r.in_canvas.manager.has_visible(),
                     has_pending_native_view_focus: self.r.native_views.has_pending_focus_events(),
-                    srgb_matches: side.renderer.srgb_blend() == rt.srgb_blend(),
+                    srgb_matches: side.renderer.srgb_blend() == rt.srgb_blend()
+                        && super::super::draw::under_alpha_matches(&self.r.draw, rt),
                     has_busy_retained: rt.has_busy_retained_layers(),
                     wants_pending_pose_arm: rt.wants_pending_pose_arm(),
                     has_pending_input: rt.has_pending_input(),
@@ -97,7 +98,8 @@ impl WebFrameHost<'_> {
                 checking_gpu: side.renderer.checking_gpu(),
                 compositor_draws_own: self.r.app.compositor_draws_own(),
                 compositor_animating: self.r.app.compositor_animating(),
-                srgb_matches: side.renderer.srgb_blend() == rt.srgb_blend(),
+                srgb_matches: side.renderer.srgb_blend() == rt.srgb_blend()
+                    && super::super::draw::under_alpha_matches(&self.r.draw, rt),
                 urgent_frame: self.urgent_frame,
                 has_pending_native_view_focus: self.r.native_views.has_pending_focus_events(),
             },

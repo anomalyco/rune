@@ -9418,6 +9418,153 @@ function syncNv(h, items, { scale = 1, prune = false } = {}) {
     const [nums, clips] = packNvUpdates(items);
     bridge.syncNativeViews(h, scale, prune, nums, clips);
 }
+test('syncNativeViews mounts under-layer with isolated stacking context, routes pointer/wheel via clip-path hit-shield, and supports embedded/page/degrade modes (#8628)', () => {
+    const makeSlot = (doc, id) => {
+        const clipEl = doc.createElement('div');
+        clipEl.setAttribute('data-rune-native-view-id', String(id));
+        const containerEl = doc.createElement('div');
+        containerEl.setAttribute('data-rune-native-view-container', '');
+        clipEl.insertBefore(containerEl, null);
+        return { clipEl, containerEl };
+    };
+
+    // 1. Viewport mode: under-layer before canvas (z-index -1), isolation: isolate on body,
+    //    hit-shield before a11y, canvas pointer-events: none, pointer/wheel forwarding, and cleanup.
+    {
+        const { h, doc, body, canvas } = setup();
+        try {
+            canvas.style.pointerEvents = 'auto';
+            canvas.style.cursor = 'pointer';
+            const slot = makeSlot(doc, 1);
+            bridge.attachNativeView(h, '1', slot.clipEl, slot.containerEl, true);
+            assert.ok(h.nativeViewsUnder, 'under-layer must be created');
+            assert.equal(h.nativeViews, null, 'above-layer must stay lazy');
+            assert.equal(slot.clipEl.parentElement, h.nativeViewsUnder);
+            assert.equal(body.style.isolation, 'isolate');
+            assert.ok(body.children.indexOf(h.nativeViewsUnder) < body.children.indexOf(canvas));
+            assert.ok(h.nativeViewsUnder.style.cssText.includes('z-index:-1'));
+
+            const shieldCp = "path(evenodd, 'M0 0H800V844H0Z M20 40H320V240H20Z M20 40H320V76H20Z')";
+            const [nums, clips] = packNvUpdates([
+                { id: '1', c: [20, 40, 300, 200], i: [0, 0, 300, 200], z: 1 },
+            ]);
+            nums[12] |= 32; // NV_FLAG_UNDER
+            bridge.syncNativeViews(h, 1, false, nums, clips, true, shieldCp);
+
+            assert.ok(h.nativeViewsShield, 'hit-shield must be created');
+            assert.ok(body.children.indexOf(h.nativeViewsShield) < body.children.indexOf(h.a11y));
+            assert.equal(h.nativeViewsShield.style.display, 'block');
+            assert.equal(h.nativeViewsShield.style.pointerEvents, 'auto');
+            assert.equal(h.nativeViewsShield.style.clipPath, shieldCp);
+            assert.equal(h.nativeViewsShield.style.cursor, 'pointer');
+            assert.equal(canvas.style.pointerEvents, 'none');
+            assert.equal(slot.clipEl.style.visibility, 'visible');
+            assert.equal(slot.clipEl.style.clipPath ?? '', '');
+
+            // Pointer and wheel events on the shield forward to the canvas.
+            const seen = [];
+            canvas.addEventListener('pointerdown', e => seen.push(`down:${e.clientX},${e.clientY}`));
+            canvas.addEventListener('pointermove', e => seen.push(`move:${e.clientX},${e.clientY}`));
+            canvas.addEventListener('pointerup', e => seen.push(`up:${e.clientX},${e.clientY}`));
+            canvas.addEventListener('wheel', e => {
+                seen.push(`wheel:${e.deltaY}`);
+                e.preventDefault();
+            });
+            h.nativeViewsShield.dispatchEvent({ type: 'pointerdown', clientX: 50, clientY: 50, pointerId: 3, pointerType: 'mouse', button: 0, buttons: 1, preventDefault() {} });
+            h.nativeViewsShield.dispatchEvent({ type: 'pointermove', clientX: 60, clientY: 55, pointerId: 3, pointerType: 'mouse', button: -1, buttons: 1 });
+            h.nativeViewsShield.dispatchEvent({ type: 'pointerup', clientX: 60, clientY: 55, pointerId: 3, pointerType: 'mouse', button: 0, buttons: 0 });
+            let wheelPrevented = false;
+            h.nativeViewsShield.dispatchEvent({ type: 'wheel', deltaX: 0, deltaY: 24, clientX: 50, clientY: 50, preventDefault() { wheelPrevented = true; } });
+            assert.deepEqual(seen, ['down:50,50', 'move:60,55', 'up:60,55', 'wheel:24']);
+            assert.equal(wheelPrevented, true);
+
+            // Shield-only update (empty slot updates) updates clip-path without touching slot.
+            const movedCp = "path(evenodd, 'M0 0H800V844H0Z M20 40H320V240H20Z M20 80H320V116H20Z')";
+            bridge.syncNativeViews(h, 1, false, new Float64Array(0), '', true, movedCp);
+            assert.equal(h.nativeViewsShield.style.clipPath, movedCp);
+
+            // Fully occluded under-slot stays visible (so translucent scrims show it) and disables
+            // interactivity; clearing shield restores canvas pointer-events.
+            const [occNums, occClips] = packNvUpdates([
+                { id: '1', c: [20, 40, 300, 200], i: [0, 0, 300, 200], occ: true, z: 1 },
+            ]);
+            occNums[12] |= 32;
+            bridge.syncNativeViews(h, 1, false, occNums, occClips, true, '');
+            assert.equal(slot.clipEl.style.visibility, 'visible');
+            assert.equal(slot.clipEl.style.pointerEvents, 'none');
+            assert.equal(slot.clipEl.inert, true);
+            assert.equal(h.nativeViewsShield.style.display, 'none');
+            assert.equal(h.nativeViewsShield.style.pointerEvents, 'none');
+            assert.equal(canvas.style.pointerEvents, 'auto');
+
+            // Transitioning from Under -> Above moves the slot to nativeViews and applies clip-path.
+            const aboveCp = "path(evenodd, 'M0 0H300V200H0Z M0 0H300V36H0Z')";
+            const [abNums, abClips] = packNvUpdates([
+                { id: '1', c: [20, 40, 300, 200], i: [0, 0, 300, 200], cp: aboveCp, z: 1 },
+            ]);
+            bridge.syncNativeViews(h, 1, false, abNums, abClips, false, '');
+            assert.equal(slot.clipEl.parentElement, h.nativeViews);
+            assert.equal(slot.clipEl.style.clipPath, aboveCp);
+
+            // Detach removes under/above/shield layers and restores container isolation & pointerEvents.
+            bridge.detachNativeViews(h);
+            assert.equal(h.nativeViewsUnder, null);
+            assert.equal(h.nativeViewsShield, null);
+            assert.equal(body.style.isolation, '');
+            assert.equal(canvas.style.pointerEvents, 'auto');
+        } finally {
+            bridge.destroy(h);
+        }
+    }
+
+    // 2. Embedded mode: preserves underlay CpuCanvas as canvas.previousElementSibling and isolates wrapper.
+    {
+        const { h: outerH, doc, body } = setup();
+        bridge.destroy(outerH);
+        const host = doc.createElement('div');
+        const cpu = doc.createElement('canvas');
+        cpu.setAttribute('data-rune-cpu', '');
+        const canvas = doc.createElement('canvas');
+        canvas.offsetWidth = 320;
+        canvas.offsetHeight = 180;
+        canvas.offsetLeft = 4;
+        canvas.offsetTop = 6;
+        host.append(cpu, canvas);
+        body.append(host);
+        const h = bridge.mount(canvas, () => {}, true, false, false);
+        try {
+            const slot = makeSlot(doc, 2);
+            bridge.attachNativeView(h, '2', slot.clipEl, slot.containerEl, true);
+            assert.equal(host.style.isolation, 'isolate');
+            assert.equal(canvas.previousElementSibling, cpu);
+            assert.ok(host.children.indexOf(h.nativeViewsUnder) < host.children.indexOf(cpu));
+            assert.equal(h.nativeViewsUnder.style.width, '320px');
+            assert.equal(h.nativeViewsUnder.style.height, '180px');
+        } finally {
+            bridge.destroy(h);
+        }
+    }
+
+    // 3. Page (web_document) mode: under-layer inserts before band and syncPage updates both heights.
+    {
+        const { h, doc, body } = setup({ page: true });
+        try {
+            const slot = makeSlot(doc, 3);
+            bridge.attachNativeView(h, '3', slot.clipEl, slot.containerEl, true);
+            const [nums, clips] = packNvUpdates([
+                { id: '3', c: [0, 120, 300, 160], i: [0, 0, 300, 160], z: 1 },
+            ]);
+            nums[12] |= 32;
+            bridge.syncNativeViews(h, 1, false, nums, clips, true, "path(evenodd, 'M0 0H800V2400H0Z M0 120H300V280H0Z')");
+            assert.ok(body.children.indexOf(h.nativeViewsUnder) < body.children.indexOf(h.band));
+            bridge.syncPage(h, 2400, false);
+            assert.equal(h.nativeViewsUnder.style.height, '2400px');
+            assert.equal(h.nativeViewsShield.style.height, '2400px');
+        } finally {
+            bridge.destroy(h);
+        }
+    }
+});
 
 test('syncNativeViews mounts overlay layer, syncs geometry/clip-path/occlusion/z-index without reparenting iframes, and hides on unmount', () => {
     const { h, doc } = setup();

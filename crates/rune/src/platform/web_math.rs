@@ -162,6 +162,25 @@ pub(crate) fn select_surface_alpha(
     SurfaceAlpha { mode: default_mode, transparent: false }
 }
 
+/// Target `CompositeAlphaMode` for an opaque WebGPU canvas while `El::native_view_under` is
+/// active, returning `None` when no change is needed or dynamic alpha switching is unsupported.
+pub(crate) fn web_under_alpha_target(
+    backend: rune_gpu::Backend,
+    rt_transparent: bool,
+    current: rune_gpu::CompositeAlphaMode,
+    want_under: bool,
+) -> Option<rune_gpu::CompositeAlphaMode> {
+    if rt_transparent || backend != rune_gpu::Backend::BrowserWebGpu {
+        return None;
+    }
+    let target = if want_under {
+        rune_gpu::CompositeAlphaMode::PreMultiplied
+    } else {
+        rune_gpu::CompositeAlphaMode::Opaque
+    };
+    (current != target).then_some(target)
+}
+
 pub(crate) use crate::platform::target_hooks::WebGpuCanvasProfile;
 
 /// Resolves the base surface format for `backend`, honoring `profile.format_override` on

@@ -121,6 +121,43 @@ impl Draw {
         self.mode().kind()
     }
 
+    pub(super) fn supports_under_alpha(&self, rt_transparent: bool) -> bool {
+        match self {
+            Draw::Gpu(side) => rt_transparent || side.backend == rune_gpu::Backend::BrowserWebGpu,
+            Draw::Cpu { cpu, .. } => cpu.is_transparent(),
+            Draw::HandingOver(h) => h.cpu.is_transparent(),
+            Draw::ContextLost | Draw::TerminalFailed | Draw::Moving => false,
+        }
+    }
+
+    pub(super) fn under_alpha_active(&self, rt_transparent: bool) -> bool {
+        match self {
+            Draw::Gpu(side) => {
+                rt_transparent
+                    || side.config.alpha_mode == rune_gpu::CompositeAlphaMode::PreMultiplied
+            }
+            Draw::Cpu { cpu, .. } => cpu.is_transparent(),
+            Draw::HandingOver(h) => h.cpu.is_transparent(),
+            Draw::ContextLost | Draw::TerminalFailed | Draw::Moving => false,
+        }
+    }
+
+    pub(super) fn needs_under_alpha_reconfigure(
+        &self,
+        rt_transparent: bool,
+        want_under: bool,
+    ) -> bool {
+        matches!(
+            self,
+            Draw::Gpu(side) if super::web_math::web_under_alpha_target(
+                side.backend,
+                rt_transparent,
+                side.config.alpha_mode,
+                want_under,
+            ).is_some()
+        )
+    }
+
     /// Settled CPU [`crate::RenderTier`] when currently drawing on `Draw::Cpu` (`None` while
     /// `PendingGpu`, `WebGpuRecovering`, or outside `Draw::Cpu`).
     pub(super) const fn cpu_render_tier(&self) -> Option<crate::RenderTier> {
@@ -332,4 +369,36 @@ pub(super) fn sync_cpu_children(
         }
     });
     changed
+}
+
+pub(super) fn draws_need_under_alpha(draws: &[crate::NativeViewDraw]) -> bool {
+    draws
+        .iter()
+        .any(|d| d.placement == crate::NativeViewPlacement::Under)
+}
+
+pub(super) fn under_alpha_matches(draw: &Draw, rt: &crate::runtime::RuntimeCore) -> bool {
+    !draw.needs_under_alpha_reconfigure(rt.transparent, draws_need_under_alpha(rt.native_views()))
+        && rt.paint.suppress_under_punch() == !draw.supports_under_alpha(rt.transparent)
+}
+
+pub(super) fn web_native_view_sync_args<'a>(
+    rt: &'a crate::runtime::RuntimeCore,
+    draw: &Draw,
+    size: (u32, u32),
+    document: bool,
+) -> (&'a [crate::NativeViewDraw], f32, f64, bool, [f64; 2]) {
+    let (draws, scale) = crate::native_view::present_draws(rt);
+    let s = f64::from(scale.max(1e-3));
+    let w = (f64::from(size.0) / s).max(f64::from(rt.viewport.0)).ceil();
+    let (doc_y, h) = if document {
+        let dy = f64::from(rt.page_offset()) * f64::from(rt.zoom());
+        let ph = f64::from(rt.page_height())
+            .max(dy + f64::from(size.1) / s)
+            .ceil();
+        (dy, ph)
+    } else {
+        (0.0, (f64::from(size.1) / s).max(f64::from(rt.viewport.1)).ceil())
+    };
+    (draws, scale, doc_y, draw.under_alpha_active(rt.transparent), [w, h])
 }

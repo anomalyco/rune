@@ -164,9 +164,9 @@ impl Default for WebGpuCanvasProfile {
     #[cfg(target_arch = "wasm32")]
     #[doc(hidden)] pub web_claim_picked_file: fn(u32) -> bool,
     #[cfg(target_arch = "wasm32")]
-    #[doc(hidden)] pub web_attach_native_view: fn(&JsValue, &str, &JsValue, &JsValue),
+    #[doc(hidden)] pub web_attach_native_view: fn(&JsValue, &str, &JsValue, &JsValue, bool),
     #[cfg(target_arch = "wasm32")]
-    #[doc(hidden)] pub web_sync_native_views: fn(&JsValue, f64, bool, &[f64], &str),
+    #[doc(hidden)] pub web_sync_native_views: fn(&JsValue, f64, bool, &[f64], &str, bool, &str),
     #[cfg(target_arch = "wasm32")]
     #[doc(hidden)] pub web_focus_native_view: fn(&JsValue, &str),
     #[cfg(target_arch = "wasm32")]
@@ -476,9 +476,10 @@ fn unregistered_web_promise() -> js_sys::Promise {
     id: &str,
     clip_el: &JsValue,
     container_el: &JsValue,
+    under: bool,
 ) {
     if let Some(hooks) = get() {
-        (hooks.web_attach_native_view)(handle, id, clip_el, container_el);
+        (hooks.web_attach_native_view)(handle, id, clip_el, container_el, under);
     }
 }
 
@@ -490,9 +491,19 @@ fn unregistered_web_promise() -> js_sys::Promise {
     prune: bool,
     updates: &[f64],
     clip_paths: &str,
+    shield_changed: bool,
+    shield_clip_path: &str,
 ) {
     if let Some(hooks) = get() {
-        (hooks.web_sync_native_views)(handle, scale, prune, updates, clip_paths);
+        (hooks.web_sync_native_views)(
+            handle,
+            scale,
+            prune,
+            updates,
+            clip_paths,
+            shield_changed,
+            shield_clip_path,
+        );
     }
 }
 

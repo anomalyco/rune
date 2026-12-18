@@ -10,9 +10,13 @@
 
 use rune_json::{Value, json};
 
-use super::super::cutout::{ClipCutout, MaskPlan, clip_cutouts_from_draw, plan_mask};
+use super::super::cutout::{
+    ClipCutout, MaskPlan, any_cutouts_overlap, clip_cutouts_from_draw, plan_mask, subtract_rects,
+};
 use super::super::focus::{FocusDir, PlatformFocusEvent, ResponderCommand};
-use super::super::{NativeViewDraw, NativeViewId, clip_and_inner_frames, dedup_last_indices};
+use super::super::{
+    NativeViewDraw, NativeViewId, NativeViewPlacement, clip_and_inner_frames, dedup_last_indices,
+};
 
 /// Planned CSS-pixel state for one visible hosted [`NativeView`](super::super::NativeView) slot on web.
 #[derive(Clone, Debug, PartialEq)]
@@ -34,6 +38,8 @@ use super::super::{NativeViewDraw, NativeViewId, clip_and_inner_frames, dedup_la
     #[doc(hidden)] pub clip_path: Option<String>,
     /// 1-based CSS `z-index` matching back-to-front painter's order.
     #[doc(hidden)] pub z_index: u32,
+    /// True when hosted beneath Rune's canvas in `[data-rune-native-views-under]`.
+    #[doc(hidden)] pub under: bool,
 }
 
 /// Inbound focus notification sent from `bridge.js` for a hosted DOM native view.
@@ -250,6 +256,18 @@ impl WebSlotPlan {
         doc_y_offset: f64,
         z_index: u32,
     ) -> Option<Self> {
+        Self::from_draw_with_under(draw, scale, doc_y_offset, z_index, true)
+    }
+
+    /// Like [`Self::from_draw`], degrading [`NativeViewPlacement::Under`] to `Above` when
+    /// `allow_under` is `false` (for example on an opaque 2D/WebGL2 fallback canvas).
+    #[doc(hidden)] pub fn from_draw_with_under(
+        draw: &NativeViewDraw,
+        scale: f32,
+        doc_y_offset: f64,
+        z_index: u32,
+        allow_under: bool,
+    ) -> Option<Self> {
         if !draw.rect.iter().all(|v| v.is_finite()) || draw.rect[2] <= 0.0 || draw.rect[3] <= 0.0 {
             return None;
         }
@@ -258,10 +276,17 @@ impl WebSlotPlan {
         if unshifted_clip[2] <= 0.0 || unshifted_clip[3] <= 0.0 {
             return None;
         }
+        let under = allow_under && draw.placement == NativeViewPlacement::Under;
         let cutouts = clip_cutouts_from_draw(unshifted_clip, &draw.occluders, scale);
         let mask_plan = plan_mask(unshifted_clip[2], unshifted_clip[3], &cutouts);
         let fully_occluded = matches!(mask_plan, MaskPlan::FullyOccluded);
-        let clip_path = css_clip_path(unshifted_clip[2], unshifted_clip[3], &cutouts, &mask_plan);
+        // Under-hosted views rely on Rune's canvas compositing above them and the hit-shield
+        // for pointer routing, so leave the slot wrapper unmasked by occluders.
+        let clip_path = if under {
+            None
+        } else {
+            css_clip_path(unshifted_clip[2], unshifted_clip[3], &cutouts, &mask_plan)
+        };
         let half_inner = inner_frame[2].min(inner_frame[3]) * 0.5;
         let radius = round2(raw_radius.clamp(0.0, half_inner.max(0.0)));
         let radius = if radius < 0.05 { 0.0 } else { radius };
@@ -287,6 +312,7 @@ impl WebSlotPlan {
             fully_occluded,
             clip_path,
             z_index,
+            under,
         })
     }
 }
@@ -298,15 +324,206 @@ impl WebSlotPlan {
     scale: f32,
     doc_y_offset: f64,
 ) -> Vec<WebSlotPlan> {
+    build_frame_plan_with_under(draws, scale, doc_y_offset, true)
+}
+
+/// Like [`build_frame_plan`], degrading [`NativeViewPlacement::Under`] slots to `Above` when
+/// `allow_under` is `false`.
+#[doc(hidden)] pub fn build_frame_plan_with_under(
+    draws: &[NativeViewDraw],
+    scale: f32,
+    doc_y_offset: f64,
+    allow_under: bool,
+) -> Vec<WebSlotPlan> {
     let winners = dedup_last_indices(draws);
     let mut out = Vec::with_capacity(winners.len());
     for idx in winners {
         let z_index = u32::try_from(out.len() + 1).unwrap_or(u32::MAX);
-        if let Some(plan) = WebSlotPlan::from_draw(&draws[idx], scale, doc_y_offset, z_index) {
+        if let Some(plan) =
+            WebSlotPlan::from_draw_with_under(&draws[idx], scale, doc_y_offset, z_index, allow_under)
+        {
             out.push(plan);
         }
     }
     out
+}
+
+struct UnderRegion {
+    rect: [f64; 4],
+    radii: [f64; 4],
+    cutouts: Vec<ClipCutout>,
+    mask: MaskPlan,
+}
+
+fn clip_cutout_to_bounds(
+    c: &ClipCutout,
+    dx: f64,
+    dy: f64,
+    bx0: f64,
+    by0: f64,
+    bx1: f64,
+    by1: f64,
+) -> Option<ClipCutout> {
+    const EPS: f64 = 0.01;
+    let rx0 = c.rect[0] + dx;
+    let ry0 = c.rect[1] + dy;
+    let rx1 = rx0 + c.rect[2];
+    let ry1 = ry0 + c.rect[3];
+    let x0 = rx0.max(bx0);
+    let y0 = ry0.max(by0);
+    let x1 = rx1.min(bx1);
+    let y1 = ry1.min(by1);
+    let w = x1 - x0;
+    let h = y1 - y0;
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let trim_l = x0 > rx0 + EPS;
+    let trim_t = y0 > ry0 + EPS;
+    let trim_r = x1 < rx1 - EPS;
+    let trim_b = y1 < ry1 - EPS;
+    let cap = (w.min(h) * 0.5).max(0.0);
+    let radii = [
+        if trim_t || trim_l { 0.0 } else { c.radii[0].min(cap) },
+        if trim_t || trim_r { 0.0 } else { c.radii[1].min(cap) },
+        if trim_b || trim_r { 0.0 } else { c.radii[2].min(cap) },
+        if trim_b || trim_l { 0.0 } else { c.radii[3].min(cap) },
+    ];
+    Some(ClipCutout { rect: [x0, y0, w, h], radii })
+}
+
+/// Builds the CSS `clip-path` for `[data-rune-native-views-shield]` above Rune's canvas, covering
+/// `[0, 0, layer_size[0], layer_size[1]]` while punching holes over the uncovered regions of every
+/// interactive `Under` slot (`!inert && !fully_occluded`).
+///
+/// Returns `None` when no interactive `Under` slot is visible (the shield stays hidden and the
+/// canvas handles pointer events directly), and `Some("inset(50%)")` when uncovered `Under` slots
+/// span the entire layer.
+#[doc(hidden)] pub fn build_shield_clip_path(
+    draws: &[NativeViewDraw],
+    plans: &[WebSlotPlan],
+    scale: f32,
+    doc_y_offset: f64,
+    layer_size: [f64; 2],
+) -> Option<String> {
+    if !layer_size[0].is_finite()
+        || !layer_size[1].is_finite()
+        || layer_size[0] <= 0.0
+        || layer_size[1] <= 0.0
+    {
+        return None;
+    }
+    let lw = round2(layer_size[0]);
+    let lh = round2(layer_size[1]);
+    if lw <= 0.0 || lh <= 0.0 {
+        return None;
+    }
+    let dy = if doc_y_offset.is_finite() { doc_y_offset } else { 0.0 };
+    let mut regions = Vec::new();
+    for plan in plans {
+        if !plan.under || plan.inert || plan.fully_occluded {
+            continue;
+        }
+        let Some(draw) = draws.iter().rev().find(|d| d.view_id == plan.view_id) else {
+            continue;
+        };
+        let (rect, clip, raw_radius) = draw.points(scale);
+        let (unshifted_clip, inner_frame) = clip_and_inner_frames(rect, clip);
+        let sx = unshifted_clip[0];
+        let sy = unshifted_clip[1] + dy;
+        let x0 = sx.max(0.0);
+        let y0 = sy.max(0.0);
+        let x1 = (sx + unshifted_clip[2]).min(lw);
+        let y1 = (sy + unshifted_clip[3]).min(lh);
+        let rw = x1 - x0;
+        let rh = y1 - y0;
+        if rw <= 0.0 || rh <= 0.0 {
+            continue;
+        }
+        let raw_cutouts = clip_cutouts_from_draw(unshifted_clip, &draw.occluders, scale);
+        let cutouts: Vec<ClipCutout> = raw_cutouts
+            .iter()
+            .filter_map(|c| clip_cutout_to_bounds(c, sx, sy, x0, y0, x1, y1))
+            .collect();
+        let local_cutouts: Vec<ClipCutout> = cutouts
+            .iter()
+            .map(|c| ClipCutout {
+                rect: [c.rect[0] - x0, c.rect[1] - y0, c.rect[2], c.rect[3]],
+                radii: c.radii,
+            })
+            .collect();
+        let mask = plan_mask(rw, rh, &local_cutouts);
+        if matches!(mask, MaskPlan::FullyOccluded) {
+            continue;
+        }
+        // Keep the outer hole square when occluders are present so a square/differently-rounded
+        // occluder touching a rounded corner can never invert `evenodd` parity outside the arc.
+        let radii = if cutouts.is_empty() && raw_radius >= 0.05 {
+            let half = (inner_frame[2].min(inner_frame[3]) * 0.5).max(0.0);
+            let r = round2(raw_radius.clamp(0.0, half));
+            let inner = ClipCutout {
+                rect: [sx + inner_frame[0], sy + inner_frame[1], inner_frame[2], inner_frame[3]],
+                radii: [r; 4],
+            };
+            clip_cutout_to_bounds(&inner, 0.0, 0.0, x0, y0, x1, y1).map_or([0.0; 4], |c| c.radii)
+        } else {
+            [0.0; 4]
+        };
+        regions.push(UnderRegion { rect: [x0, y0, rw, rh], radii, cutouts, mask });
+    }
+    if regions.is_empty() {
+        return None;
+    }
+    let outers: Vec<ClipCutout> = regions
+        .iter()
+        .map(|r| ClipCutout { rect: r.rect, radii: r.radii })
+        .collect();
+    let all_disjoint = !any_cutouts_overlap(&outers)
+        && regions
+            .iter()
+            .all(|r| matches!(r.mask, MaskPlan::None | MaskPlan::EvenOddCutouts));
+    if all_disjoint {
+        if regions.len() == 1 {
+            let r = &regions[0];
+            if r.cutouts.is_empty()
+                && r.radii == [0.0; 4]
+                && r.rect[0] <= 0.01
+                && r.rect[1] <= 0.01
+                && r.rect[2] >= lw - 0.01
+                && r.rect[3] >= lh - 0.01
+            {
+                return Some("inset(50%)".into());
+            }
+        }
+        let subpaths: usize = 1 + regions.iter().map(|r| 1 + r.cutouts.len()).sum::<usize>();
+        let mut path = String::with_capacity(subpaths * 56);
+        push_rect_subpath(&mut path, [0.0, 0.0, lw, lh]);
+        for r in &regions {
+            push_cutout_subpath(&mut path, &ClipCutout { rect: r.rect, radii: r.radii });
+            for c in &r.cutouts {
+                push_cutout_subpath(&mut path, c);
+            }
+        }
+        return Some(format!("path(evenodd, '{path}')"));
+    }
+    let mut holes = Vec::new();
+    for r in &regions {
+        for rect in subtract_rects(r.rect, &r.cutouts) {
+            holes.push(ClipCutout { rect, radii: [0.0; 4] });
+        }
+    }
+    if holes.is_empty() {
+        return None;
+    }
+    let shield_rects = subtract_rects([0.0, 0.0, lw, lh], &holes);
+    if shield_rects.is_empty() {
+        return Some("inset(50%)".into());
+    }
+    let mut path = String::with_capacity(shield_rects.len() * 48);
+    for rect in shield_rects {
+        push_rect_subpath(&mut path, rect);
+    }
+    Some(format!("path(nonzero, '{path}')"))
 }
 
 /// Number of `f64` lanes emitted per changed or hidden slot by [`encode_slot_updates`]:
@@ -323,6 +540,8 @@ impl WebSlotPlan {
 #[doc(hidden)] pub const SLOT_FLAG_CLIP_PATH_CHANGED: u32 = 1 << 3;
 /// Slot flag: hide a slot present in `prev` and absent from `next`.
 #[doc(hidden)] pub const SLOT_FLAG_HIDE: u32 = 1 << 4;
+/// Slot flag: mount slot in `[data-rune-native-views-under]` beneath Rune's canvas.
+#[doc(hidden)] pub const SLOT_FLAG_UNDER: u32 = 1 << 5;
 
 /// Encodes only changed, newly attached, forced, and newly hidden slots into reusable `nums`
 /// (stride [`SLOT_UPDATE_STRIDE`]) and NUL-delimited `clip_paths` buffers for
@@ -349,7 +568,9 @@ impl WebSlotPlan {
         let clip_changed = force_all
             || is_new
             || prev_plan.is_none_or(|old| {
-                old.clip_path != plan.clip_path || old.fully_occluded != plan.fully_occluded
+                old.clip_path != plan.clip_path
+                    || old.fully_occluded != plan.fully_occluded
+                    || old.under != plan.under
             });
         let mut flags = 0u32;
         if plan.inert {
@@ -357,6 +578,9 @@ impl WebSlotPlan {
         }
         if plan.fully_occluded {
             flags |= SLOT_FLAG_OCCLUDED;
+        }
+        if plan.under {
+            flags |= SLOT_FLAG_UNDER;
         }
         if clip_changed {
             flags |= SLOT_FLAG_CLIP_PATH_CHANGED;

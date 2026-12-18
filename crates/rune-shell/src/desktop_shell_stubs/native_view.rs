@@ -366,7 +366,14 @@
         #[doc(hidden)] pub fn schedule_reclaim_on_rune_press(&self) {}
 
         #[inline(always)]
-        #[doc(hidden)] pub fn sync(&mut self, _draws: &[NativeViewDraw], _scale: f32, _doc_y_offset: f64) {}
+        #[doc(hidden)] pub fn sync(
+            &mut self,
+            _draws: &[NativeViewDraw],
+            _scale: f32,
+            _doc_y_offset: f64,
+            _allow_under: bool,
+            _layer_size: [f64; 2],
+        ) {}
 
         #[inline(always)]
         #[doc(hidden)] pub fn detach_all(&mut self) {}

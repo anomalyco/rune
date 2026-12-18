@@ -676,17 +676,15 @@ impl Running {
     }
 
     pub(in crate::platform::web) fn sync_native_views(&mut self) {
-        let (draws, scale, doc_y) = {
-            let rt = self.app.rt();
-            let (draws, scale) = crate::native_view::present_draws(rt);
-            let doc_y = if self.document {
-                f64::from(rt.page_offset()) * f64::from(rt.zoom())
-            } else {
-                0.0
-            };
-            (draws, scale, doc_y)
-        };
-        self.native_views.sync(draws, scale, doc_y);
+        let (draws, scale, doc_y, allow_under, layer_size) =
+            super::super::draw::web_native_view_sync_args(
+                self.app.rt(),
+                &self.draw,
+                self.size,
+                self.document,
+            );
+        self.native_views
+            .sync(draws, scale, doc_y, allow_under, layer_size);
         if let Some(cmd) = self.app.rt_mut().take_native_view_focus_command() {
             self.native_views.schedule_focus(cmd);
         }

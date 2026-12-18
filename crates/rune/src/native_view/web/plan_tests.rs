@@ -382,3 +382,190 @@ fn focus_command_and_event_json_contract_round_trips() {
     assert_eq!(parse_focus_event(&json!({ "event": "unknown", "id": "42" })), None);
     assert_eq!(parse_focus_event(&json!({ "event": "clicked_in", "id": "abc" })), None);
 }
+
+#[test]
+fn under_placement_omits_slot_clip_path_builds_shield_and_degrades_when_disallowed() {
+    use super::plan::{SLOT_FLAG_UNDER, build_frame_plan_with_under, build_shield_clip_path};
+    use crate::NativeViewPlacement;
+
+    let slot_a = NativeView::new();
+    let slot_b = NativeView::new();
+    let make_under = |v: &NativeView, rect: [f32; 4], r: f32, inert: bool, occs: Vec<Occluder>| {
+        NativeViewDraw::from_parts(
+            rune_motion::NodeId(2),
+            v.id(),
+            rect,
+            None,
+            r,
+            false,
+            1.0,
+            NativeViewPlacement::Under,
+            inert,
+            true,
+            occs,
+            v.downgrade(),
+            None,
+        )
+    };
+
+    let toolbar = Occluder::from_parts([20.0, 40.0, 300.0, 36.0], [0.0; 4], false, 0.9, None);
+    let draw = make_under(
+        &slot_a,
+        [20.0, 40.0, 300.0, 200.0],
+        12.0,
+        false,
+        vec![toolbar],
+    );
+    let draws = [draw.clone()];
+
+    // When under-hosting is active, the slot sets `under = true` and leaves its own `clip_path`
+    // empty (the canvas composites above it), while the shield punches `[20,40,300,200]` and keeps
+    // the toolbar `[20,40,300,36]` clickable.
+    let plans = build_frame_plan_with_under(&draws, 1.0, 0.0, true);
+    assert_eq!(plans.len(), 1);
+    assert!(plans[0].under);
+    assert_eq!(plans[0].clip_path, None);
+    assert!(!plans[0].fully_occluded);
+
+    let mut nums = Vec::new();
+    let mut clips = String::new();
+    encode_slot_updates(&[], &plans, &[], false, &mut nums, &mut clips);
+    assert_ne!(nums[12] as u32 & SLOT_FLAG_UNDER, 0);
+
+    let shield = build_shield_clip_path(&draws, &plans, 1.0, 0.0, [800.0, 600.0])
+        .expect("interactive under slot must emit shield clip-path");
+    assert_eq!(
+        shield,
+        "path(evenodd, 'M0 0H800V600H0Z M20 40H320V240H20Z M20 40H320V76H20Z')"
+    );
+
+    // Unoccluded rounded under-slot preserves rounded corners on its shield hole.
+    let unocc = [make_under(
+        &slot_a,
+        [10.0, 20.0, 100.0, 80.0],
+        8.0,
+        false,
+        Vec::new(),
+    )];
+    let unocc_plans = build_frame_plan_with_under(&unocc, 1.0, 0.0, true);
+    let unocc_shield =
+        build_shield_clip_path(&unocc, &unocc_plans, 1.0, 0.0, [400.0, 300.0]).expect("shield");
+    assert!(unocc_shield.starts_with("path(evenodd, 'M0 0H400V300H0Z "));
+    assert!(unocc_shield.contains("A8 8 0 0 1"));
+
+    // Inert (e.g. behind a modal) or fully occluded under-slot produces no shield hole.
+    let inert = [make_under(
+        &slot_a,
+        [20.0, 40.0, 300.0, 200.0],
+        0.0,
+        true,
+        Vec::new(),
+    )];
+    let inert_plans = build_frame_plan_with_under(&inert, 1.0, 0.0, true);
+    assert_eq!(
+        build_shield_clip_path(&inert, &inert_plans, 1.0, 0.0, [800.0, 600.0]),
+        None
+    );
+
+    let full_scrim = Occluder::from_parts([20.0, 40.0, 300.0, 200.0], [0.0; 4], false, 0.5, None);
+    let covered = [make_under(
+        &slot_a,
+        [20.0, 40.0, 300.0, 200.0],
+        0.0,
+        false,
+        vec![full_scrim],
+    )];
+    let covered_plans = build_frame_plan_with_under(&covered, 1.0, 0.0, true);
+    assert!(covered_plans[0].fully_occluded);
+    assert_eq!(
+        build_shield_clip_path(&covered, &covered_plans, 1.0, 0.0, [800.0, 600.0]),
+        None
+    );
+
+    // Fullscreen unoccluded under-slot collapses the shield to `inset(50%)`.
+    let fs = [make_under(
+        &slot_a,
+        [0.0, 0.0, 800.0, 600.0],
+        0.0,
+        false,
+        Vec::new(),
+    )];
+    let fs_plans = build_frame_plan_with_under(&fs, 1.0, 0.0, true);
+    assert_eq!(
+        build_shield_clip_path(&fs, &fs_plans, 1.0, 0.0, [800.0, 600.0]).as_deref(),
+        Some("inset(50%)")
+    );
+
+    // Overlapping under-slots fall back to disjoint `nonzero` shield rectangles (no parity flip).
+    let overlap = [
+        make_under(&slot_a, [0.0, 0.0, 120.0, 100.0], 0.0, false, Vec::new()),
+        make_under(&slot_b, [80.0, 0.0, 120.0, 100.0], 0.0, false, Vec::new()),
+    ];
+    let ov_plans = build_frame_plan_with_under(&overlap, 1.0, 0.0, true);
+    let ov_shield =
+        build_shield_clip_path(&overlap, &ov_plans, 1.0, 0.0, [400.0, 100.0]).expect("ov shield");
+    assert_eq!(ov_shield, "path(nonzero, 'M200 0H400V100H200Z')");
+
+    // Disallowing under-hosting (opaque 2D/WebGL2 fallback) degrades to `Above` with clip-path.
+    let degraded = build_frame_plan_with_under(&draws, 1.0, 0.0, false);
+    assert!(!degraded[0].under);
+    assert!(
+        degraded[0]
+            .clip_path
+            .as_deref()
+            .is_some_and(|c| c.starts_with("path(evenodd,"))
+    );
+    assert_eq!(
+        build_shield_clip_path(&draws, &degraded, 1.0, 0.0, [800.0, 600.0]),
+        None
+    );
+    encode_slot_updates(&plans, &degraded, &[], false, &mut nums, &mut clips);
+    let flags = nums[12] as u32;
+    assert_eq!(flags & SLOT_FLAG_UNDER, 0);
+    assert_ne!(flags & SLOT_FLAG_CLIP_PATH_CHANGED, 0);
+    assert_ne!(flags & SLOT_FLAG_HAS_CLIP_PATH, 0);
+
+    // Dynamic WebGPU alpha target truth table.
+    use crate::platform::web_math::web_under_alpha_target;
+    use rune_gpu::{Backend, CompositeAlphaMode};
+    assert_eq!(
+        web_under_alpha_target(
+            Backend::BrowserWebGpu,
+            false,
+            CompositeAlphaMode::Opaque,
+            true
+        ),
+        Some(CompositeAlphaMode::PreMultiplied)
+    );
+    assert_eq!(
+        web_under_alpha_target(
+            Backend::BrowserWebGpu,
+            false,
+            CompositeAlphaMode::PreMultiplied,
+            true
+        ),
+        None
+    );
+    assert_eq!(
+        web_under_alpha_target(
+            Backend::BrowserWebGpu,
+            false,
+            CompositeAlphaMode::PreMultiplied,
+            false
+        ),
+        Some(CompositeAlphaMode::Opaque)
+    );
+    assert_eq!(
+        web_under_alpha_target(
+            Backend::BrowserWebGpu,
+            true,
+            CompositeAlphaMode::PreMultiplied,
+            false
+        ),
+        None
+    );
+    assert_eq!(
+        web_under_alpha_target(Backend::Gl, false, CompositeAlphaMode::Opaque, true),
+        None
+    );
+}
