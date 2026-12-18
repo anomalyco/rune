@@ -585,7 +585,9 @@ impl TxCold {
         let TxColdCustomRef {
             keyed_wakes, live_growth, trace, hold_frame, field_menu_opened,
             field_menu_resolution, popup_menu_opened, popup_menu_resolution, window_frame,
-            paste, clear_secret, copy, copy_image_callback, shell, quit_consent,
+            paste,
+            history_backs,
+            clear_secret, copy, copy_image_callback, shell, quit_consent,
             minimize_order, script_fallbacks, script_fallback_updates,
             family_feature_updates, select, select_from_change,
         } = custom;
@@ -599,6 +601,7 @@ impl TxCold {
             && popup_menu_resolution.is_none()
             && window_frame.is_none()
             && *paste == 0
+            && *history_backs == 0
             && !*clear_secret
             && copy.is_none()
             && copy_image_callback.is_none()

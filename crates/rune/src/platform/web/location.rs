@@ -59,20 +59,23 @@ impl LocationWatch {
             crate::platform::web_history::set_live_page_url(Some(&href));
             let Some(running) = cb_running.upgrade() else { return };
             let _web_turn = rune_window::platform::web::enter_web_external_turn();
-            let Ok(mut running) = running.try_borrow_mut() else {
-                if is_popstate {
-                    page::defer_popstate(sync_id, &href);
-                } else {
-                    page::defer_url_sync(&href);
+            let deliver = || -> bool {
+                let Ok(mut running) = running.try_borrow_mut() else {
+                    return false;
+                };
+                if let Some(r) = &mut *running {
+                    let _island = r.panic_target.enter();
+                    let _phase = super::panic_hook::enter_phase(crate::PanicPhase::Handler);
+                    if r.on_location_change(&href, is_popstate) {
+                        r.request_redraw(&cb_window);
+                    }
                 }
-                return;
+                true
             };
-            if let Some(r) = &mut *running {
-                let _island = r.panic_target.enter();
-                let _phase = super::panic_hook::enter_phase(crate::PanicPhase::Handler);
-                if r.on_location_change(&href, is_popstate) {
-                    r.request_redraw(&cb_window);
-                }
+            if is_popstate {
+                page::deliver_or_defer_popstate(sync_id, &href, deliver);
+            } else if !deliver() {
+                page::defer_url_sync(&href);
             }
         });
         let dispose = platform::watch_location(cb.as_ref().unchecked_ref());

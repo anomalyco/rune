@@ -200,11 +200,19 @@ pub(super) fn defer_url_sync(href: &str) {
     }
 }
 
-/// Queues a deferred `popstate` `href` for the borrowed host `sync_id` so multiple events are
-/// preserved in order without double-firing unborrowed sibling hosts.
-pub(super) fn defer_popstate(sync_id: u64, href: &str) {
+/// Delivers an arriving `popstate` `href` immediately via `deliver` only when `sync_id` has no
+/// queued deferred `popstate` events and `deliver` returns `true`; otherwise appends `href` behind
+/// `sync_id`'s pending queue in FIFO order (without double-firing unborrowed sibling hosts) and
+/// schedules a flush wake.
+pub(super) fn deliver_or_defer_popstate(
+    sync_id: u64,
+    href: &str,
+    deliver: impl FnOnce() -> bool,
+) {
     let deferred = URL_SYNC.with(|hub| {
-        crate::platform::web_history::UrlSyncHub::defer_popstate_cell(hub, sync_id, href)
+        crate::platform::web_history::UrlSyncHub::deliver_or_defer_popstate_cell(
+            hub, sync_id, href, deliver,
+        )
     });
     if deferred {
         wake_url_sync();

@@ -752,3 +752,122 @@ fn deferred_popstate_preserves_multiplicity_order_and_isolates_siblings() {
     assert!(!UrlSyncHub::flush_cell(&hub2));
     assert_eq!(seen.borrow().len(), 3);
 }
+
+#[test]
+fn deferred_popstate_blocks_later_immediate_popstate_until_flushed() {
+    clear_live_page_url();
+    let _guard = LiveUrlGuard;
+
+    let hub = Rc::new(RefCell::new(UrlSyncHub::default()));
+    let make_host = || {
+        let mut rt = router_app(false, false);
+        rt.core_mut().enable_live_page_url();
+        rt.set_current_url(Some("https://app.example/home"));
+        rt.frame(0.0);
+        Rc::new(RefCell::new(Some(rt)))
+    };
+    let primary = make_host();
+    let sibling = make_host();
+    let register = |host: &Rc<RefCell<Option<Runtime<RouterState>>>>| {
+        let weak = Rc::downgrade(host);
+        hub.borrow_mut().register(move |href, is_popstate| {
+            let Some(rc) = weak.upgrade() else {
+                return UrlSyncOutcome::Gone;
+            };
+            let Ok(mut guard) = rc.try_borrow_mut() else {
+                return UrlSyncOutcome::Deferred;
+            };
+            let Some(rt) = &mut *guard else {
+                return UrlSyncOutcome::Deferred;
+            };
+            if is_popstate {
+                let _ = rt.notify_popstate(href);
+            } else {
+                let _ = rt.core_mut().sync_programmatic_url(href);
+            }
+            UrlSyncOutcome::Synced
+        })
+    };
+    let pid = register(&primary);
+    let sid = register(&sibling);
+
+    let dispatch = |host: &Rc<RefCell<Option<Runtime<RouterState>>>>, id: u64, url: &str| {
+        set_live_page_url(Some(url));
+        UrlSyncHub::deliver_or_defer_popstate_cell(&hub, id, url, || {
+            let Ok(mut guard) = host.try_borrow_mut() else {
+                return false;
+            };
+            if let Some(rt) = &mut *guard {
+                let _ = rt.notify_popstate(url);
+            }
+            true
+        })
+    };
+
+    // Popstate A arrives while primary is borrowed and is deferred; sibling delivers immediately.
+    {
+        let _borrow = primary.borrow_mut();
+        assert!(dispatch(&primary, pid, "https://app.example/a"));
+        assert!(!dispatch(&sibling, sid, "https://app.example/a"));
+    }
+    assert!(UrlSyncHub::has_pending_popstate_cell(&hub, pid));
+    assert!(!UrlSyncHub::has_pending_popstate_cell(&hub, sid));
+    assert!(
+        primary
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .state
+            .seen_changes
+            .is_empty()
+    );
+
+    // After the borrow clears (before flush), popstate B must queue behind A instead of overtaking
+    // it; sibling still has an empty queue and receives B immediately.
+    assert!(dispatch(&primary, pid, "https://app.example/b"));
+    assert!(!dispatch(&sibling, sid, "https://app.example/b"));
+    assert!(
+        primary
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .state
+            .seen_changes
+            .is_empty()
+    );
+
+    // Empty URL while pending is ignored without scheduling a wake.
+    assert!(!dispatch(&primary, pid, ""));
+
+    // Flushing delivers [A, B] in FIFO order without double-firing sibling.
+    assert!(!UrlSyncHub::flush_cell(&hub));
+    assert!(!UrlSyncHub::has_pending_popstate_cell(&hub, pid));
+    assert_eq!(
+        primary.borrow().as_ref().unwrap().state.seen_changes,
+        vec!["https://app.example/a", "https://app.example/b"]
+    );
+    assert_eq!(
+        sibling.borrow().as_ref().unwrap().state.seen_changes,
+        vec!["https://app.example/a", "https://app.example/b"]
+    );
+
+    // Once flushed, a subsequent popstate C delivers synchronously again.
+    assert!(!dispatch(&primary, pid, "https://app.example/c"));
+    assert_eq!(
+        primary.borrow().as_ref().unwrap().state.seen_changes,
+        vec![
+            "https://app.example/a",
+            "https://app.example/b",
+            "https://app.example/c",
+        ]
+    );
+    assert_eq!(
+        primary.borrow().as_ref().unwrap().current_url(),
+        Some("https://app.example/c")
+    );
+
+    // Pending Tx::history_back disqualifies text-edit coalescing.
+    let mut back = crate::Tx::default();
+    back.history_back();
+    assert!(!back.is_clean_for_text_coalesce());
+}

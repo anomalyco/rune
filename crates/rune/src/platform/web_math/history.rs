@@ -322,6 +322,36 @@ impl UrlSyncHub {
         true
     }
 
+    /// Returns whether `host_id` currently has queued deferred `popstate` URLs waiting to flush.
+    pub(crate) fn has_pending_popstate(&self, host_id: u64) -> bool {
+        self.hosts
+            .iter()
+            .any(|entry| entry.id == host_id && !entry.pending_popstates.is_empty())
+    }
+
+    /// Returns whether `host_id` currently has queued deferred `popstate` URLs waiting to flush.
+    pub(crate) fn has_pending_popstate_cell(hub: &std::cell::RefCell<Self>, host_id: u64) -> bool {
+        hub.borrow().has_pending_popstate(host_id)
+    }
+
+    /// Delivers an arriving `popstate` `url` via `deliver` only when `host_id` has no queued
+    /// deferred `popstate` entries; otherwise appends `url` behind the queue to preserve FIFO
+    /// order. Also appends `url` when `deliver` returns `false` (for example when the host is
+    /// currently borrowed). Never holds `hub` borrowed across `deliver`. Returns `true` when `url`
+    /// was queued and the caller should schedule a flush wake.
+    pub(crate) fn deliver_or_defer_popstate_cell(
+        hub: &std::cell::RefCell<Self>,
+        host_id: u64,
+        url: &str,
+        deliver: impl FnOnce() -> bool,
+    ) -> bool {
+        if Self::has_pending_popstate_cell(hub, host_id) || !deliver() {
+            Self::defer_popstate_cell(hub, host_id, url)
+        } else {
+            false
+        }
+    }
+
     /// Updates the shared live page URL cell and appends `url` to `host_id`'s deferred `popstate`
     /// queue (preserving multiplicity and order while bounded to the newest entries).
     pub(crate) fn defer_popstate_cell(
