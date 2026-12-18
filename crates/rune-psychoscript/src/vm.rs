@@ -720,6 +720,7 @@ impl Vm {
                 ctx.call_fn_val(f, Val::UNDEFINED, &js_args)
             };
             res.map_err(|e| ScriptError::new(ErrorKind::Runtime, ctx.format_val(e)))?;
+            signal.clear_waiting();
             Ok(())
         }) {
             Ok(inner) => inner,

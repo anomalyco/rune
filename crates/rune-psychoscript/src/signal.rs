@@ -54,8 +54,10 @@ impl HostSignal {
     }
 
     /// Advances `fire_gen` and clears pre-fire `once` and `waiting` counts before entering the
-    /// prelude `fire` closure (which snapshots `list` and drains `waiting` for all prior entries,
-    /// leaving any `Once` or `Wait` added during dispatch in the new generation).
+    /// prelude `fire` closure (which snapshots `list` before dispatching listeners and drains
+    /// `waiting` afterward). `Once` listeners added during dispatch remain in the new generation,
+    /// while `Wait` calls queued synchronously during dispatch are drained by the same `fire` and
+    /// cleared via [`Self::clear_waiting`] once the JS call returns `Ok`.
     #[inline]
     pub(crate) fn begin_fire(&self) -> (usize, usize) {
         let mut st = self.state.get();
@@ -65,6 +67,19 @@ impl HostSignal {
         st.waiting = 0;
         self.state.set(st);
         prev
+    }
+
+    /// Clears `waiting` immediately after prelude `fire` returns `Ok`, before microtasks drain.
+    ///
+    /// In `prelude.js`, listener callbacks execute synchronously inside `task.spawn` before
+    /// `fire` swaps `waiting = []`, so any `Wait()` registered during dispatch was already drained;
+    /// waiters added later in microtask continuations (such as `Wait().then(() => ev.Wait())`) run
+    /// after this call and increment `waiting` normally.
+    #[inline]
+    pub(crate) fn clear_waiting(&self) {
+        let mut st = self.state.get();
+        st.waiting = 0;
+        self.state.set(st);
     }
 
     /// Restores pre-fire `once` and `waiting` counts conservatively if entering `fire` fails.

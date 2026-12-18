@@ -89,6 +89,25 @@ module.exports = {
         });
         task.cancel(h);
     },
+    onceRegistersWait() {
+        ev.Once(() => {
+            ev.Wait().then((v) => { seen.push("ow:" + v); });
+        });
+    },
+    onceRegistersBareWait() {
+        ev.Once(() => ev.Wait());
+    },
+    onceRegistersWaitChain() {
+        ev.Once(() => {
+            ev.Wait().then((v1) => {
+                seen.push("ow1:" + v1);
+                ev.Wait().then((v2) => { seen.push("ow2:" + v2); });
+            });
+        });
+    },
+    connectRegistersWait() {
+        conns.push(ev.Connect(() => ev.Wait()));
+    },
     drain() {
         const out = seen.join(",");
         seen.length = 0;
@@ -224,6 +243,58 @@ module.exports = {
     script.call("waitCancelled", []).expect("waitCancelled");
     let _ = script.fire("ev", [Data::from("drain")]);
     assert_eq!(script.query("drain", []).expect("drain"), Data::from(""));
+    assert_skipped("ev");
+
+    // `Once(() => ev.Wait())` is drained during the same fire and must not leave a stale waiter.
+    script
+        .call("onceRegistersBareWait", [])
+        .expect("onceRegistersBareWait");
+    assert!(script.fire("ev", [Data::from("bare")]));
+    assert_skipped("ev");
+    {
+        let vm = script.inner.vm().expect("live vm");
+        let mut session = vm.session.borrow_mut();
+        let before = session.allocated_bytes().total();
+        let payload = Data::Bytes(vec![0u8; 1 << 20]);
+        assert!(
+            !vm.fire(&mut session, "ev", &[payload])
+                .expect("quiet fire after once+wait")
+        );
+        assert_eq!(session.allocated_bytes().total(), before);
+    }
+
+    script
+        .call("onceRegistersWait", [])
+        .expect("onceRegistersWait");
+    assert!(script.fire("ev", [Data::from("once-w")]));
+    assert_eq!(
+        script.query("drain", []).expect("drain"),
+        Data::from("ow:once-w")
+    );
+    assert_skipped("ev");
+
+    // A `Wait()` registered in a microtask continuation after drain remains tracked for the next fire.
+    script
+        .call("onceRegistersWaitChain", [])
+        .expect("onceRegistersWaitChain");
+    assert!(script.fire("ev", [Data::from("a")]));
+    assert_eq!(
+        script.query("drain", []).expect("drain"),
+        Data::from("ow1:a")
+    );
+    assert!(script.fire("ev", [Data::from("b")]));
+    assert_eq!(
+        script.query("drain", []).expect("drain"),
+        Data::from("ow2:b")
+    );
+    assert_skipped("ev");
+
+    // `Connect(() => ev.Wait())` followed by disconnect also returns cleanly to quiet.
+    script
+        .call("connectRegistersWait", [])
+        .expect("connectRegistersWait");
+    assert!(script.fire("ev", [Data::from("cw")]));
+    script.call("disconnectAll", []).expect("disconnectAll");
     assert_skipped("ev");
 }
 
