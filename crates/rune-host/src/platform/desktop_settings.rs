@@ -134,9 +134,9 @@ impl Watch {
 
 #[cfg(all(target_os = "linux", feature = "dbus"))]
 #[doc(hidden)] pub mod dbus {
-    use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock, atomic::{AtomicU64, Ordering}, mpsc};
 
+    use rune_core::fx::FxHashMap;
     use rune_dbus::{Value, WakeReceiver, WakeSender, wake_channel};
 
     use super::{DesktopSetting, Watch};
@@ -197,7 +197,7 @@ impl Watch {
 
     fn run(receive: &mpsc::Receiver<Dispatch>) {
         const MAX_BATCH: usize = 64;
-        let mut watches: HashMap<u64, Watch> = HashMap::new();
+        let mut watches: FxHashMap<u64, Watch> = FxHashMap::default();
         let mut batch: Vec<Dispatch> = Vec::new();
         while let Ok(first) = receive.recv() {
             batch.clear();

@@ -12,7 +12,8 @@ use engine::Engine;
 use machine::{AttachEffect, AttachEvent, Attachment, Bindings, step_attachment};
 #[cfg(any(test, feature = "test-hooks"))]
 #[allow(unused_imports)] use machine::{BindEffect, BindEvent, step_bindings};
-use std::{collections::HashMap, rc::Rc, sync::{Arc, Mutex, PoisonError, Weak, atomic::{AtomicU64, Ordering}}};
+use rune_core::fx::FxHashMap;
+use std::{rc::Rc, sync::{Arc, Mutex, PoisonError, Weak, atomic::{AtomicU64, Ordering}}};
 #[cfg(all(any(test, feature = "test-hooks"), not(target_os = "linux")))]
 #[allow(unused_imports)] use std::sync::atomic::AtomicBool;
 #[cfg(any(test, feature = "test-hooks"))]
@@ -133,7 +134,7 @@ use std::cell::RefCell;
 #[cfg(not(target_os = "linux"))]
 thread_local! {
     // Native handles never cross threads, even though AppHandle can.
-    #[doc(hidden)] pub static ENGINES: RefCell<HashMap<usize, Installed>> = RefCell::default();
+    #[doc(hidden)] pub static ENGINES: RefCell<FxHashMap<usize, Installed>> = RefCell::default();
 }
 
 thread_local! {
@@ -398,7 +399,7 @@ impl Guard {
     ) -> Attaching {
         let control = core.control.clone();
         let title = core.title.get().cloned().unwrap_or_default();
-        let bindings = if headless { Bindings::Virtual(HashMap::new()) } else { Bindings::Disconnected };
+        let bindings = if headless { Bindings::Virtual(FxHashMap::default()) } else { Bindings::Disconnected };
         let live = Arc::new(());
         // Everything below wakes the host through this, so its close ends them all.
         let (wake, closes_wake) = HostWake::new(wake);

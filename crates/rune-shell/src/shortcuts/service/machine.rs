@@ -7,9 +7,10 @@ use super::super::{Shortcut, ShortcutError, ShortcutId, Trigger};
 #[cfg(any(test, feature = "test-hooks"))]
 #[allow(unused_imports)] use super::super::ShortcutModifier;
 use crate::{machine::Effects, runtime::Waker};
-use std::{collections::HashMap, mem, thread::ThreadId};
+use rune_core::fx::FxHashMap;
+use std::{mem, thread::ThreadId};
 
-#[doc(hidden)] pub type Registrations = HashMap<ShortcutId, Trigger>;
+#[doc(hidden)] pub type Registrations = FxHashMap<ShortcutId, Trigger>;
 
 /// Whether an App has a host. `J` is a call waiting for the owner thread.
 #[doc(hidden)] pub enum Attachment<J> {
@@ -167,7 +168,7 @@ fn has_conflict(registrations: &Registrations, trigger: &Trigger) -> bool {
             }
         },
         BindEvent::Opened { native, id, trigger } => {
-            *state = Bindings::Connected { native, registrations: HashMap::new() };
+            *state = Bindings::Connected { native, registrations: FxHashMap::default() };
             Effects::one(BindEffect::Bind { id, trigger })
         }
         BindEvent::Bound { id, trigger } => {

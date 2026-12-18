@@ -12,6 +12,9 @@
 #[cfg(any(test, feature = "test-hooks", all(target_os = "linux", feature = "dbus")))]
 #[allow(unused_imports)] use std::collections::{BTreeSet, HashMap};
 
+#[cfg(any(test, feature = "test-hooks", all(target_os = "linux", feature = "dbus")))]
+use rune_core::fx::FxHashMap;
+
 use crate::taskbar::Taskbar;
 #[cfg(any(test, feature = "test-hooks", all(target_os = "linux", feature = "dbus")))]
 #[allow(unused_imports)] use crate::taskbar::TaskbarProgress;
@@ -314,7 +317,7 @@ impl LauncherEntryState {
 #[derive(Default)]
 #[doc(hidden)] pub struct WindowAggregator {
     #[doc(hidden)] pub desktop_override: Option<String>,
-    #[doc(hidden)] pub windows: HashMap<u64, WindowRecord>,
+    #[doc(hidden)] pub windows: FxHashMap<u64, WindowRecord>,
     #[doc(hidden)] pub last_emitted: HashMap<String, LauncherEntryState>,
 }
 

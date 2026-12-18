@@ -1,9 +1,8 @@
 //! X11 keyboard, XInput2 pointer/scroll/focus/touch, and raw device event handlers.
 
-use std::collections::HashMap;
 use std::sync::Weak;
 
-use rune_core::FxHashSet;
+use rune_core::{FxHashMap, FxHashSet};
 use rune_x11::{xinput, xproto};
 
 use crate::dpi::PhysicalPosition;
@@ -28,7 +27,7 @@ impl X11EventProcessor {
         &mut self,
         ev: &xproto::KeyPressEvent,
         pressed: bool,
-        windows: &HashMap<u32, Weak<X11WindowInner>>,
+        windows: &FxHashMap<u32, Weak<X11WindowInner>>,
     ) {
         self.xconn.set_timestamp(ev.time);
         if !windows.contains_key(&ev.event) {
@@ -55,7 +54,7 @@ impl X11EventProcessor {
         &mut self,
         ev: &xinput::ButtonPressEvent,
         pressed: bool,
-        windows: &HashMap<u32, Weak<X11WindowInner>>,
+        windows: &FxHashMap<u32, Weak<X11WindowInner>>,
     ) {
         self.xconn.set_timestamp(ev.time);
         if ev.flags.contains(xinput::PointerEventFlags::POINTER_EMULATED)
@@ -94,7 +93,7 @@ impl X11EventProcessor {
     pub(super) fn on_xi_motion(
         &mut self,
         ev: &xinput::MotionEvent,
-        windows: &HashMap<u32, Weak<X11WindowInner>>,
+        windows: &FxHashMap<u32, Weak<X11WindowInner>>,
     ) {
         self.xconn.set_timestamp(ev.time);
         if ev.flags.contains(xinput::PointerEventFlags::POINTER_EMULATED)
@@ -153,7 +152,7 @@ impl X11EventProcessor {
     pub(super) fn on_xi_focus_in(
         &mut self,
         ev: &xinput::FocusInEvent,
-        windows: &HashMap<u32, Weak<X11WindowInner>>,
+        windows: &FxHashMap<u32, Weak<X11WindowInner>>,
     ) {
         self.xconn.set_timestamp(ev.time);
         if ignores_xinput2_focus(ev.mode, ev.detail) {
@@ -194,7 +193,7 @@ impl X11EventProcessor {
     pub(super) fn on_xi_focus_out(
         &mut self,
         ev: &xinput::FocusOutEvent,
-        windows: &HashMap<u32, Weak<X11WindowInner>>,
+        windows: &FxHashMap<u32, Weak<X11WindowInner>>,
     ) {
         self.xconn.set_timestamp(ev.time);
         if ignores_xinput2_focus(ev.mode, ev.detail) || !windows.contains_key(&ev.event) {
@@ -217,7 +216,7 @@ impl X11EventProcessor {
         &mut self,
         ev: &xinput::TouchBeginEvent,
         phase: TouchPhase,
-        windows: &HashMap<u32, Weak<X11WindowInner>>,
+        windows: &FxHashMap<u32, Weak<X11WindowInner>>,
     ) {
         self.xconn.set_timestamp(ev.time);
         if !windows.contains_key(&ev.event) {

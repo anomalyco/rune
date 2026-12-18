@@ -11,13 +11,13 @@ use super::{
     x11_repeat,
 };
 use std::{
-    collections::HashMap,
     io::{Read, Write},
     os::{fd::AsRawFd, unix::net::UnixStream},
     sync::{Arc, Mutex},
     thread::JoinHandle,
 };
 use winit::platform::scancode::PhysicalKeyExtScancode;
+use rune_core::fx::FxHashMap;
 use rune_x11::{
     self as x11, ErrorKind, Event, ReplyError, XcbConn,
     xinput::{Device, EventMask, KeyEventFlags, XIEventMask},
@@ -30,11 +30,11 @@ const REPEAT_FLUSH_MS: libc::c_int = 5;
 
 #[derive(Clone, Copy)]
 struct Grab { root: u32, code: u8, mods: u16 }
-type Registrations = Arc<Mutex<HashMap<ShortcutId, Vec<Grab>>>>;
+type Registrations = Arc<Mutex<FxHashMap<ShortcutId, Vec<Grab>>>>;
 
 struct DoubleTapShared {
     bank: DoubleTapBank,
-    mod_keys: HashMap<u8, ShortcutModifier>,
+    mod_keys: FxHashMap<u8, ShortcutModifier>,
 }
 
 #[doc(hidden)] pub struct Native {
@@ -60,7 +60,7 @@ fn reply_error(e: ReplyError) -> ShortcutError {
 
 fn emit_repeat_effects(
     effects: impl IntoIterator<Item = x11_repeat::Effect>,
-    active_grabs: &mut HashMap<u8, ShortcutId>,
+    active_grabs: &mut FxHashMap<u8, ShortcutId>,
     keys: &Registrations,
     press_ctx: Option<(u32, u16)>,
     sink: &Sink,
@@ -95,7 +95,7 @@ impl Native {
         let registrations: Registrations = Arc::default();
         let double_taps = Arc::new(Mutex::new(DoubleTapShared {
             bank: DoubleTapBank::default(),
-            mod_keys: HashMap::new(),
+            mod_keys: FxHashMap::default(),
         }));
         let (stop, mut wake) = UnixStream::pair().map_err(error)?;
         let conn = connection.clone();
@@ -107,7 +107,7 @@ impl Native {
                 libc::pollfd { fd: wake.as_raw_fd(), events: libc::POLLIN, revents: 0 },
             ];
             let mut repeats = x11_repeat::Held::default();
-            let mut active_grabs: HashMap<u8, ShortcutId> = HashMap::new();
+            let mut active_grabs: FxHashMap<u8, ShortcutId> = FxHashMap::default();
             let mut raw_repeats = x11_repeat::Held::default();
             let mut last_raw_release_time: u32 = 0;
             loop {
@@ -177,10 +177,10 @@ impl Native {
         result
     }
 
-    fn load_modifier_map(&self) -> Result<HashMap<u8, ShortcutModifier>, ShortcutError> {
+    fn load_modifier_map(&self) -> Result<FxHashMap<u8, ShortcutModifier>, ShortcutError> {
         let setup = self.connection.setup();
         let count = super::x11_keyboard_mapping_count(setup.min_keycode, setup.max_keycode);
-        if count == 0 { return Ok(HashMap::new()); }
+        if count == 0 { return Ok(FxHashMap::default()); }
         let mapping = self.connection.get_keyboard_mapping(setup.min_keycode, count)
             .map_err(error)?.reply().map_err(reply_error)?;
         Ok(x11_modifier_keycodes(setup.min_keycode, mapping.keysyms_per_keycode, &mapping.keysyms).into_iter().collect())

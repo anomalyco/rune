@@ -4,11 +4,11 @@
 #![allow(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use rune_core::fx::FxHashMap;
 use rune_objc::foundation::NSThread;
 use rune_objc::{
     AnyObject, BOOL, Retained, Sel, from_objc_bool, lookup_class, msg_send, msg_send_super,
@@ -28,8 +28,10 @@ static NEXT_IOS_HOST_ID: AtomicU64 = AtomicU64::new(1);
 type ContainerSlot = (NativeViewId, Rc<RefCell<Option<Weak<FocusInbox>>>>);
 
 thread_local! {
-    static CONTAINERS: RefCell<HashMap<usize, ContainerSlot>> = RefCell::new(HashMap::new());
-    static DISPATCHERS: RefCell<HashMap<u64, Weak<IosDispatch>>> = RefCell::new(HashMap::new());
+    static CONTAINERS: RefCell<FxHashMap<usize, ContainerSlot>> =
+        RefCell::new(FxHashMap::default());
+    static DISPATCHERS: RefCell<FxHashMap<u64, Weak<IosDispatch>>> =
+        RefCell::new(FxHashMap::default());
 }
 
 #[doc(hidden)] pub fn register_container(

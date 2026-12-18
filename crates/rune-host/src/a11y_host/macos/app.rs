@@ -15,12 +15,12 @@
 
 #![allow(unsafe_code)]
 
-use std::collections::HashSet;
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use rune_core::fx::FxHashSet;
 use rune_objc::app_kit::NSApplication;
 use rune_objc::foundation::{NSArray, NSNumber, NSThread};
 use rune_objc::runtime::{class_addMethod, class_getName, class_getSuperclass, object_getClass};
@@ -75,7 +75,7 @@ unsafe extern "C" {
 #[doc(hidden)] pub const IS_SETTABLE_TYPES: &CStr = c"c@:@";
 
 /// Classes whose `NSAccessibility` informal-protocol methods Rune has already hooked.
-static HOOKED: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
+static HOOKED: Mutex<Option<FxHashSet<usize>>> = Mutex::new(None);
 
 /// Process-wide `NSApplication` accessibility activation registry.
 static REGISTRY: OnceLock<Arc<AppAxRegistry>> = OnceLock::new();
@@ -486,7 +486,7 @@ unsafe fn seed_existing_attributes(
     let key = ptr::from_ref(class) as usize;
     let seeded_slots = {
         let mut guard = HOOKED.lock().unwrap_or_else(|e| e.into_inner());
-        let hooked = guard.get_or_insert_with(HashSet::new);
+        let hooked = guard.get_or_insert_with(FxHashSet::default);
         if hooked.contains(&key) {
             return;
         }
