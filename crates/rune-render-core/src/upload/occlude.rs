@@ -12,6 +12,7 @@ mod geometry;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use geometry::occluder_opaque_box;
 pub use geometry::{candidate_bounds, occluder_opaque_box_max_area};
+pub(super) use geometry::patched_slot_preserves_unoccluded_empty;
 use geometry::{collect_slot0_occluders, find_occluder, insert_occluder, record_backdrop_blur};
 
 /// Sentinel stored in `Occlusion::occluded_by` when an instance is visible (not occluded).
@@ -106,8 +107,7 @@ pub struct Occlusion {
     /// Conservative flag: `false` proves zero `Kind::Layer` records in the last valid build had
     /// occlusion-disabling flags (`PlusLighter`, non-normal blend mode, shader/mask/blur/shadow).
     any_disable_layer: bool,
-    /// Conservative flag: `false` proves zero qualifying opaque occluders existed in the last
-    /// valid build.
+    /// `false` proves zero qualifying opaque occluders (`i > 0`) existed in the last valid build.
     any_occluder: bool,
     #[cfg(any(test, feature = "test-hooks"))]
     pub rebuilds: u64,
@@ -130,8 +130,7 @@ impl Occlusion {
         matches!(self.state, OcclusionState::Valid)
     }
 
-    /// Returns `true` when the cached occlusion map is valid for `prev_len` and has zero culled
-    /// instances (`occluded_by` empty).
+    /// Returns `true` when the cached map is valid for `prev_len` with zero culled instances.
     #[inline]
     pub fn is_valid_empty_for(&self, prev_len: usize) -> bool {
         matches!(self.state, OcclusionState::Valid)
@@ -141,22 +140,21 @@ impl Occlusion {
             && prev_len < VISIBLE as usize
     }
 
-    /// Updates `built_len` after the caller proved that `[0..first_changed)` is unchanged and
-    /// neither `prev[first_changed..]` nor `instances[first_changed..]` breaks empty occlusion.
+    /// Returns `true` when valid, empty for `len`, and free of occluders or disabling layers.
+    #[inline]
+    pub(super) fn can_keep_unoccluded_empty(&self, len: usize) -> bool {
+        self.is_valid_empty_for(len) && !self.any_occluder && !self.any_disable_layer
+    }
+
+    /// Updates `built_len` after proving `[0..first_changed)` unchanged and the tail stays empty.
     #[inline]
     pub fn keep_empty_for(&mut self, new_len: usize) {
-        debug_assert!(
-            matches!(self.state, OcclusionState::Valid)
-                && self.culled_count == 0
-                && self.occluded_by.is_empty()
-        );
+        debug_assert!(self.is_valid() && self.culled_count == 0 && self.occluded_by.is_empty());
         self.built_len = new_len;
     }
 
-    /// Fast-path for streaming tail changes when `self` is a valid empty occlusion map for
-    /// `prev.len()`: keeps `occluded_by` empty in `O(|tail|)` if no removed, modified, or
-    /// appended instance in `prev[first_changed..]` or `new_instances[first_changed..]` can
-    /// introduce an opaque occluder or alter layer-scope closing. Returns `true` when kept.
+    /// Keeps a valid empty map in `O(|tail|)` when `[0..first_changed)` is unchanged and neither
+    /// `prev[first_changed..]` nor `new_instances[first_changed..]` can break empty occlusion.
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn try_keep_empty_tail(
         &mut self,
@@ -172,9 +170,7 @@ impl Occlusion {
         }
         debug_assert!(super::same(&prev[..first_changed], &new_instances[..first_changed]));
         if prev[first_changed..].iter().any(tail_breaks_empty_occlusion)
-            || new_instances[first_changed..]
-                .iter()
-                .any(tail_breaks_empty_occlusion)
+            || new_instances[first_changed..].iter().any(tail_breaks_empty_occlusion)
         {
             return false;
         }
