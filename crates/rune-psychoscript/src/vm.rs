@@ -18,6 +18,7 @@ use crate::signal::{HostSignal, create_host_signal, signals_retained_bytes};
 use crate::sources::Compiled;
 use crate::task::{self, Sched};
 use crate::ui::host::HostNode;
+use crate::ui::jsx::install_styled_jsx;
 use crate::ui::nodes::{install_builtins, install_host_nodes};
 use crate::ui::view::{view_handler, view_memo};
 use crate::workers::Shared;
@@ -437,6 +438,14 @@ impl Base {
                         ctx.obj_set_str(ui_live, "Fragment", frag_val);
                         ctx.set_global("__rune_jsx", jsx_fn);
                         ctx.set_global("__rune_frag", frag_val);
+                        let jsx_s = install_styled_jsx(
+                            ctx,
+                            jsx_fn,
+                            state_arg,
+                            same_ui && !touched_ui,
+                            &nodes,
+                        );
+                        ctx.set_global("__rune_jsx_s", jsx_s);
                     }
 
                     Ok((view, run_task_fn, dispose_abort_fn))

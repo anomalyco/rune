@@ -5,6 +5,7 @@
 //! directly to the author's `.ts` / `.tsx` / `.jsx` / `.js` source lines.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use oxc_allocator::Allocator;
@@ -71,13 +72,37 @@ pub(crate) fn transform<'a>(path: &str, source: &'a str) -> Result<Cow<'a, str>,
         error: None,
         next_mod: 0,
         has_esm: false,
+        templates: Vec::new(),
+        template_ids: BTreeMap::new(),
+        template_prefix: None,
     };
     c.visit_program(&ret.program);
     if let Some(err) = c.error {
         return Err(err);
     }
-    if c.has_esm {
-        c.insert(0, "\"use strict\"; ".to_owned());
+    if c.has_esm || !c.templates.is_empty() {
+        let mut preamble = String::new();
+        if c.has_esm {
+            preamble.push_str("\"use strict\"; ");
+        }
+        let pos = if c.has_esm {
+            0
+        } else {
+            ret.program
+                .directives
+                .last()
+                .map_or(0, |d| d.span.end as usize)
+        };
+        if !c.templates.is_empty() {
+            if pos > 0 && source.as_bytes().get(pos - 1) != Some(&b';') {
+                preamble.push(';');
+            }
+            let prefix = c.template_prefix.as_deref().unwrap_or("__rune_t");
+            for (id, body) in c.templates.iter().enumerate() {
+                write!(preamble, "const {prefix}{id} = Object.freeze({body}); ").ok();
+            }
+        }
+        c.insert(pos, preamble);
     }
     if c.edits.is_empty() {
         return Ok(Cow::Borrowed(source));
@@ -100,6 +125,9 @@ struct Collector<'s> {
     error: Option<ScriptError>,
     next_mod: usize,
     has_esm: bool,
+    templates: Vec<String>,
+    template_ids: BTreeMap<String, usize>,
+    template_prefix: Option<String>,
 }
 
 impl<'s> Collector<'s> {
@@ -174,6 +202,29 @@ impl<'s> Collector<'s> {
         let id = self.next_mod;
         self.next_mod += 1;
         format!("__m{id}")
+    }
+
+    pub(super) fn intern_template(&mut self, body: String) -> String {
+        let id = if let Some(&id) = self.template_ids.get(&body) {
+            id
+        } else {
+            let id = self.templates.len();
+            self.template_ids.insert(body.clone(), id);
+            self.templates.push(body);
+            id
+        };
+        let source = self.source;
+        let prefix = self.template_prefix.get_or_insert_with(|| {
+            let mut p = String::from("__rune_t");
+            let mut n = 0usize;
+            while source.contains(&p) {
+                p.clear();
+                write!(p, "__rune_t{n}_").ok();
+                n += 1;
+            }
+            p
+        });
+        format!("{prefix}{id}")
     }
 
     fn handle_ts_decl(&mut self, outer: Span, decl: &Declaration<'_>) -> bool {

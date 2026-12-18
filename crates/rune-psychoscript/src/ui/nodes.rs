@@ -110,19 +110,19 @@ fn ui_hex(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val, Val> {
     Ok(v)
 }
 
-fn ui_row(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val, Val> {
+pub(super) fn ui_row(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val, Val> {
     container(ctx, args, row, 0)
 }
 
-fn ui_col(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val, Val> {
+pub(super) fn ui_col(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val, Val> {
     container(ctx, args, col, 1)
 }
 
-fn ui_box(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val, Val> {
+pub(super) fn ui_box(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val, Val> {
     container(ctx, args, el, 2)
 }
 
-fn ui_spacer(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val, Val> {
+pub(super) fn ui_spacer(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val, Val> {
     container(ctx, args, spacer, 3)
 }
 
@@ -168,7 +168,7 @@ fn container(
 }
 
 /// `ui.text(content, props?, ...values)` or `ui.text(content, style, props?, ...values)`.
-fn ui_text(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val, Val> {
+pub(super) fn ui_text(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val, Val> {
     let a1 = args.get(1);
     let a2 = args.get(2);
     let (layers, values_start) = match (is_props_obj(ctx, a1), is_props_obj(ctx, a2)) {
@@ -271,8 +271,8 @@ pub(crate) fn is_props_obj(ctx: &HostCtx<'_>, v: Val) -> bool {
     ctx.is_plain_object(v)
 }
 
-const MAX_CHILDREN: usize = 1_000_000;
-const MAX_CHILD_NEST_DEPTH: usize = 32;
+pub(super) const MAX_CHILDREN: usize = 1_000_000;
+pub(super) const MAX_CHILD_NEST_DEPTH: usize = 32;
 
 /// Takes a rendered root result, keeping `null`/`undefined` distinct (`Ok(None)`) from an
 /// explicitly rendered empty fragment array (`Ok(Some(rune::el()))`).
