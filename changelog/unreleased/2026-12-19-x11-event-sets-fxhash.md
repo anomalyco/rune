@@ -1,0 +1,1 @@
+- Switch `X11EventProcessor::{composing_windows, pressed_keys}` (`u32` window IDs and keycodes) and their internal `x11::events` helper signatures in `rune-window` from `std::collections::HashSet` to `rune_core::FxHashSet` (Refs #9759).

@@ -1,8 +1,9 @@
 //! X11 keyboard, XInput2 pointer/scroll/focus/touch, and raw device event handlers.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Weak;
 
+use rune_core::FxHashSet;
 use rune_x11::{xinput, xproto};
 
 use crate::dpi::PhysicalPosition;
@@ -252,7 +253,7 @@ impl X11EventProcessor {
 
 fn build_xkb_key_event_inner(
     xkb: &mut KeyboardContext,
-    pressed_keys: &mut HashSet<u32>,
+    pressed_keys: &mut FxHashSet<u32>,
     keycode: u32,
     pressed: bool,
 ) -> Option<WindowEvent> {
@@ -276,7 +277,7 @@ fn build_xkb_key_event_inner(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_xkb_key_event_with_state(
     xkb: &mut KeyboardContext,
-    pressed_keys: &mut HashSet<u32>,
+    pressed_keys: &mut FxHashSet<u32>,
     active_window: Option<u32>,
     window: u32,
     keycode: u32,
@@ -314,7 +315,7 @@ pub(super) fn emit_xkb_key_event_with_state(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn push_xkb_key_event_with_state(
     xkb: &mut KeyboardContext,
-    pressed_keys: &mut HashSet<u32>,
+    pressed_keys: &mut FxHashSet<u32>,
     active_window: Option<u32>,
     events_sink: &mut EventSink,
     window: u32,
@@ -360,8 +361,8 @@ pub(super) struct FocusHandoff {
 /// `WindowEvent::Focused(true)`.
 pub(super) fn apply_focus_in(
     active_window: &mut Option<u32>,
-    pressed_keys: &mut HashSet<u32>,
-    composing_windows: &mut HashSet<u32>,
+    pressed_keys: &mut FxHashSet<u32>,
+    composing_windows: &mut FxHashSet<u32>,
     events_sink: &mut EventSink,
     new_win: u32,
 ) -> FocusHandoff {
@@ -382,7 +383,7 @@ pub(super) fn apply_focus_in(
 /// `WindowEvent::Focused(false)` when `window` is currently active.
 pub(super) fn apply_focus_out(
     active_window: &mut Option<u32>,
-    pressed_keys: &mut HashSet<u32>,
+    pressed_keys: &mut FxHashSet<u32>,
     events_sink: &mut EventSink,
     window: u32,
 ) -> bool {
@@ -401,8 +402,8 @@ pub(super) fn apply_focus_out(
 /// `xwin` is currently focused.
 pub(super) fn clear_destroyed_window_focus(
     active_window: &mut Option<u32>,
-    pressed_keys: &mut HashSet<u32>,
-    composing_windows: &mut HashSet<u32>,
+    pressed_keys: &mut FxHashSet<u32>,
+    composing_windows: &mut FxHashSet<u32>,
     xwin: u32,
 ) -> bool {
     composing_windows.remove(&xwin);

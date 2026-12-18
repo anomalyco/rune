@@ -2,11 +2,11 @@
 
 pub(crate) mod input;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, Weak};
 
-use rune_core::FxHashMap;
+use rune_core::{FxHashMap, FxHashSet};
 use rune_x11::{
     self as x11, Event as XrbEvent, sync,
     xproto::{self, EventMask},
@@ -51,9 +51,9 @@ pub(crate) struct X11EventProcessor {
     pub(crate) ime_rx: Receiver<ImeRequest>,
     pub(crate) pending_ime_events: VecDeque<(u32, ImeEvent, u64)>,
     pub(crate) pending_xim_drained: VecDeque<(XimDrainedEvent, u64)>,
-    pub(crate) composing_windows: HashSet<u32>,
+    pub(crate) composing_windows: FxHashSet<u32>,
     pub(crate) ime_generations: FxHashMap<u32, u64>,
-    pub(crate) pressed_keys: HashSet<u32>,
+    pub(crate) pressed_keys: FxHashSet<u32>,
     pub(crate) active_window: Option<u32>,
     pub(crate) device_events: DeviceEvents,
     pub(crate) events_sink: EventSink,
@@ -79,9 +79,9 @@ impl X11EventProcessor {
             ime_rx,
             pending_ime_events: VecDeque::new(),
             pending_xim_drained: VecDeque::new(),
-            composing_windows: HashSet::new(),
+            composing_windows: FxHashSet::default(),
             ime_generations: FxHashMap::default(),
-            pressed_keys: HashSet::new(),
+            pressed_keys: FxHashSet::default(),
             active_window: None,
             device_events: DeviceEvents::default(),
             events_sink: EventSink::new(),
@@ -773,8 +773,8 @@ pub(crate) fn is_keymap_reload_event(event: &XrbEvent) -> bool {
 /// retain their original modifiers and restore XKB state immediately afterward.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_xim_replayed_key(
-    xkb: &mut xkb::KeyboardContext, pressed_keys: &mut HashSet<u32>,
-    composing_windows: &HashSet<u32>, active_window: Option<u32>, has_window: bool,
+    xkb: &mut xkb::KeyboardContext, pressed_keys: &mut FxHashSet<u32>,
+    composing_windows: &FxHashSet<u32>, active_window: Option<u32>, has_window: bool,
     window: u32, keycode: u32, pressed: bool, state: u16,
     emit: impl FnMut(WindowId, WindowEvent),
 ) {

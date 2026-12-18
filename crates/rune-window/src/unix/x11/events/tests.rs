@@ -1,5 +1,6 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 
+use rune_core::FxHashSet;
 use rune_x11::{CURRENT_TIME, Event as XrbEvent, xinput::Fp3232, xkb, xproto};
 
 use crate::dpi::{LogicalSize, PhysicalSize, Size};
@@ -222,8 +223,8 @@ fn focus_handoff_defocuses_previous_window_and_clears_destroyed_active_window() 
     let wid_b = make_window_id(WIN_B);
 
     let mut active = None;
-    let mut pressed = HashSet::new();
-    let mut composing = HashSet::new();
+    let mut pressed = FxHashSet::default();
+    let mut composing = FxHashSet::default();
     let mut sink = EventSink::new();
 
     // FocusIn(A) activates A; duplicate FocusIn(A) is a no-op.
@@ -356,7 +357,7 @@ fn x11_key_event_reconciles_ev_state_and_inactive_window_without_clobbering_xkb(
     }
     let mut xkb = KeyboardContext::from_in_memory(KEYMAP, COMPOSE, "en_US.UTF-8")
         .expect("compile in-memory keymap");
-    let mut pressed = HashSet::new();
+    let mut pressed = FxHashSet::default();
     let mut sink = EventSink::new();
     let wid_a = make_window_id(WIN_A);
 
@@ -516,7 +517,7 @@ fn x11_key_reconcile_preserves_unknown_initial_group_and_keymap_reload_syncs_mod
     }
     let mut xkb = KeyboardContext::from_in_memory(TWO_GROUP_KEYMAP, COMPOSE, "en_US.UTF-8")
         .expect("compile two-group in-memory keymap");
-    let mut pressed = HashSet::new();
+    let mut pressed = FxHashSet::default();
     let mut sink = EventSink::new();
     let wid_a = make_window_id(WIN_A);
 
@@ -711,8 +712,8 @@ fn xim_replayed_key_preserves_event_modifier_state_after_xkb_clears() {
     }
     let mut xkb = KeyboardContext::from_in_memory(KEYMAP, COMPOSE, "en_US.UTF-8")
         .expect("compile in-memory keymap");
-    let mut pressed = HashSet::new();
-    let mut composing = HashSet::new();
+    let mut pressed = FxHashSet::default();
+    let mut composing = FxHashSet::default();
     let wid = make_window_id(WIN);
     // Simulate XTest Ctrl+Shift+V (state = 0x15 with NumLock) replayed by IBus after Shift↑/Ctrl↑
     // already cleared live XKB state back to locked Mod2 (NumLock) only.
