@@ -1948,7 +1948,7 @@ pub mod input {
         #[allow(unused_imports)]
         pub use rune_runtime::runtime::input::paste::MAX_PENDING_PASTES;
         #[allow(unused_imports)]
-        pub use rune_runtime::runtime::input::paste::PasteRequest;
+        pub use rune_runtime::runtime::input::paste::{PasteCompletion, PasteRequest};
         #[allow(unused_imports)]
         pub use rune_runtime::runtime::input::paste::*;
         #[allow(unused_imports)]

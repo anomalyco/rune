@@ -95,7 +95,7 @@ pub use input::arena as gesture_arena;
 pub use input::LargeContentItem;
 #[cfg(target_os = "windows")]
 #[doc(hidden)] pub use input::paste::MAX_PENDING_PASTES;
-pub use input::paste::PasteRequest;
+pub use input::paste::{PasteCompletion, PasteRequest};
 pub use input::system_context_menu::SystemContextMenuTarget;
 #[cfg(any(target_os = "ios", any(test, feature = "test-helpers")))]
 #[doc(hidden)] pub use input::PointerTarget;

@@ -108,10 +108,26 @@ impl<S: 'static> Runtime<S> {
     /// timeout. Any HTML in `content` is sanitised as external clipboard data, matching
     /// [`Self::paste_content`]. Unknown, cancelled, evicted, or duplicate `id`s are safely
     /// ignored. Returns `true` when any paste or buffered input was queued for the next
-    /// [`Self::frame`].
+    /// [`Self::frame`]. Use [`Self::try_complete_paste`] to distinguish an unmatched `id` from a
+    /// matched empty reply or a reply waiting behind an earlier pending paste.
     #[inline(always)]
     pub fn complete_paste(&mut self, id: u64, content: Option<crate::ClipboardContent>) -> bool {
         self.core_mut().complete_paste(id, content)
+    }
+
+    /// Like [`Self::complete_paste`], returning a [`PasteCompletion`] that distinguishes an
+    /// unknown, duplicate, cancelled, or evicted `id` ([`PasteCompletion::Unmatched`]) from a
+    /// matched reply that queued no frame work ([`PasteCompletion::ResolvedIdle`]), a reply held
+    /// behind an earlier unresolved paste ([`PasteCompletion::BufferedBehindBarrier`]), and a
+    /// reply that queued paste or buffered input for the next [`Self::frame`]
+    /// ([`PasteCompletion::Queued`]).
+    #[inline(always)]
+    pub fn try_complete_paste(
+        &mut self,
+        id: u64,
+        content: Option<crate::ClipboardContent>,
+    ) -> PasteCompletion {
+        self.core_mut().try_complete_paste(id, content)
     }
 
     /// Whether any interactive paste request is still waiting for a clipboard reply behind the

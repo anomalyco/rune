@@ -31,15 +31,55 @@ use super::*;
 /// `Shift+Insert` off macOS, platform edit-menu paste, or [`crate::Tx::request_paste`]).
 ///
 /// Custom and headless hosts drain queued requests with [`crate::Runtime::take_paste_requests`]
-/// and resolve each one with [`crate::Runtime::complete_paste`].
+/// and resolve each one with [`crate::Runtime::complete_paste`] or
+/// [`crate::Runtime::try_complete_paste`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PasteRequest {
-    /// Monotonic identifier passed back to [`crate::Runtime::complete_paste`].
+    /// Monotonic identifier passed back to [`crate::Runtime::complete_paste`] or
+    /// [`crate::Runtime::try_complete_paste`].
     pub id: u64,
     /// Focused text-input path when a field owns the paste, or `None` for a root `on_paste`
     /// handler.
     pub target: Option<String>,
+}
+
+/// Outcome of resolving an interactive [`PasteRequest`] via
+/// [`crate::Runtime::try_complete_paste`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PasteCompletion {
+    /// `id` was unknown, already resolved, cancelled (for example by focus change, blur, or
+    /// close), or evicted from the late-reply queue after timing out.
+    Unmatched,
+    /// `id` matched a tracked request and resolved without queueing any action for the next frame
+    /// (for example `content` was `None` with no buffered keyboard/IME input or resolved paste
+    /// behind it).
+    ResolvedIdle,
+    /// `id` matched an in-flight request, and its reply is stored behind an earlier unresolved
+    /// paste in the FIFO ordering barrier until that earlier request completes, times out, or
+    /// overflows.
+    BufferedBehindBarrier,
+    /// `id` matched and at least one paste or buffered keyboard/IME action was queued for the next
+    /// frame.
+    Queued,
+}
+
+impl PasteCompletion {
+    /// Returns `true` when `id` matched a tracked paste request (any outcome other than
+    /// [`Self::Unmatched`]).
+    #[inline]
+    pub const fn is_matched(self) -> bool {
+        !matches!(self, Self::Unmatched)
+    }
+
+    /// Returns `true` when at least one paste or buffered keyboard/IME action was queued for the
+    /// next frame ([`Self::Queued`]), matching the `bool` returned by
+    /// [`crate::Runtime::complete_paste`].
+    #[inline]
+    pub const fn queued_actions(self) -> bool {
+        matches!(self, Self::Queued)
+    }
 }
 
 struct PendingPaste {
@@ -290,39 +330,56 @@ impl PasteQueue {
     }
 
     /// Records the clipboard backend's answer (`Some(content)` or `None` on empty/error) for
-    /// paste request `id`. Returns `None` if `id` is unknown, already cancelled, evicted, or
-    /// already resolved; otherwise drains all newly ready front entries in FIFO order (or emits
-    /// the late paste if `id` previously released its keystroke barrier via timeout or overflow).
+    /// paste request `id`, returning its [`PasteCompletion`] status together with all newly ready
+    /// front entries in FIFO order (or the late paste if `id` previously released its keystroke
+    /// barrier via timeout or overflow).
     #[doc(hidden)] pub fn resolve(
         &mut self,
         id: u64,
         content: Option<crate::ClipboardContent>,
-    ) -> Option<Vec<Queued>> {
+    ) -> (PasteCompletion, Vec<Queued>) {
         if let Some(entry) = self.pending.iter_mut().find(|p| p.id == id) {
             if entry.resolved.is_some() {
-                return None;
+                return (PasteCompletion::Unmatched, Vec::new());
             }
             entry.resolved = Some(content);
             self.outbound.retain(|r| r.id != id);
             let mut out = Vec::new();
+            let mut drained_target = false;
             while self.pending.front().is_some_and(|p| p.resolved.is_some()) {
                 let Some(front) = self.pending.pop_front() else { break };
+                if front.id == id {
+                    drained_target = true;
+                }
                 self.buffered_count = self.buffered_count.saturating_sub(front.buffered.len());
                 if let Some(Some(content)) = front.resolved {
                     out.push(Queued::new(Action::Paste(content, PasteTarget::Targeted(front.target))));
                 }
                 out.extend(front.buffered);
             }
-            return Some(out);
+            let outcome = if !out.is_empty() {
+                PasteCompletion::Queued
+            } else if drained_target {
+                PasteCompletion::ResolvedIdle
+            } else {
+                PasteCompletion::BufferedBehindBarrier
+            };
+            return (outcome, out);
         }
-        let pos = self.expired.iter().position(|e| e.id == id)?;
-        let expired = self.expired.remove(pos)?;
-        self.outbound.retain(|r| r.id != id);
-        let out = match content {
-            Some(content) => vec![Queued::new(Action::Paste(content, PasteTarget::Targeted(expired.target)))],
-            None => Vec::new(),
+        let Some(pos) = self.expired.iter().position(|e| e.id == id) else {
+            return (PasteCompletion::Unmatched, Vec::new());
         };
-        Some(out)
+        let Some(expired) = self.expired.remove(pos) else {
+            return (PasteCompletion::Unmatched, Vec::new());
+        };
+        self.outbound.retain(|r| r.id != id);
+        match content {
+            Some(content) => (
+                PasteCompletion::Queued,
+                vec![Queued::new(Action::Paste(content, PasteTarget::Targeted(expired.target)))],
+            ),
+            None => (PasteCompletion::ResolvedIdle, Vec::new()),
+        }
     }
 
     /// Releases all front pending pastes whose deadline is `<= clock` (and any already-resolved
@@ -407,7 +464,18 @@ impl RuntimeCore {
         id: u64,
         content: Option<crate::ClipboardContent>,
     ) -> bool {
-        self.paste_result_queued(id, content.map(crate::ClipboardContent::untrusted))
+        self.try_complete_paste(id, content).queued_actions()
+    }
+
+    /// Like [`Self::complete_paste`], returning a [`PasteCompletion`] that distinguishes an
+    /// unknown, duplicate, cancelled, or evicted `id` from a matched empty reply or a reply held
+    /// behind an earlier unresolved paste.
+    #[doc(hidden)] pub fn try_complete_paste(
+        &mut self,
+        id: u64,
+        content: Option<crate::ClipboardContent>,
+    ) -> PasteCompletion {
+        self.paste_result_queued_outcome(id, content.map(crate::ClipboardContent::untrusted))
     }
 
     /// Resolves a queued interactive paste read (`Purpose::PasteQueued`) by id. Delivers any
@@ -418,14 +486,19 @@ impl RuntimeCore {
         id: u64,
         content: Option<crate::ClipboardContent>,
     ) -> bool {
-        let Some(ready) = self.edit.paste_queue.resolve(id, content) else {
-            return false;
-        };
-        if ready.is_empty() {
-            return false;
+        self.paste_result_queued_outcome(id, content).queued_actions()
+    }
+
+    fn paste_result_queued_outcome(
+        &mut self,
+        id: u64,
+        content: Option<crate::ClipboardContent>,
+    ) -> PasteCompletion {
+        let (outcome, ready) = self.edit.paste_queue.resolve(id, content);
+        if !ready.is_empty() {
+            self.frame.queue.insert_paste_resolved(ready);
         }
-        self.frame.queue.insert_paste_resolved(ready);
-        true
+        outcome
     }
 
     /// Expires any in-flight paste reads whose logical-clock deadline has elapsed, flushing their

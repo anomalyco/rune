@@ -1,12 +1,12 @@
 //! Public-API tests for custom/headless clipboard paste-request draining and completion
-//! (`Runtime::take_paste_requests`, `Runtime::complete_paste`, `Runtime::has_pending_paste`,
-//! and `PasteRequest`).
+//! (`Runtime::take_paste_requests`, `Runtime::complete_paste`, `Runtime::try_complete_paste`,
+//! `Runtime::has_pending_paste`, `PasteRequest`, and `PasteCompletion`).
 
 use std::time::Duration;
 
 use rune::{
-    ClipboardContent, Cx, El, Env, Ime, Key, KeyEvent, Mods, PasteRequest, Runtime, TextEdit,
-    TextStyle, col, el, text_input,
+    ClipboardContent, Cx, El, Env, Ime, Key, KeyEvent, Mods, PasteCompletion, PasteRequest,
+    Runtime, TextEdit, TextStyle, col, el, text_input,
 };
 
 #[derive(Default)]
@@ -337,4 +337,128 @@ fn root_on_paste_with_el_works_with_out_of_order_completions() {
 
     rt.frame(0.0);
     assert_eq!(rt.state, ["first", "second"]);
+}
+
+#[test]
+fn try_complete_paste_distinguishes_unmatched_idle_buffered_and_queued() {
+    let mut rt = focused_first();
+
+    // Unknown IDs return Unmatched (and PasteCompletion is also re-exported under rune::runtime).
+    let unknown: rune::runtime::PasteCompletion = rt.try_complete_paste(0, None);
+    assert_eq!(unknown, PasteCompletion::Unmatched);
+    assert!(!unknown.is_matched());
+    assert!(!unknown.queued_actions());
+    assert_eq!(
+        rt.try_complete_paste(999_999, Some(ClipboardContent::new("nope"))),
+        PasteCompletion::Unmatched,
+    );
+
+    // Matched empty paste without buffered keys returns ResolvedIdle; repeat returns Unmatched.
+    rt.key(cmd_v());
+    rt.frame(0.0);
+    let empty_req = rt.take_paste_requests().pop().expect("paste request queued");
+    let idle = rt.try_complete_paste(empty_req.id, None);
+    assert_eq!(idle, PasteCompletion::ResolvedIdle);
+    assert!(idle.is_matched());
+    assert!(!idle.queued_actions());
+    assert!(!rt.has_pending_paste());
+    assert_eq!(rt.try_complete_paste(empty_req.id, None), PasteCompletion::Unmatched);
+
+    // Matched empty paste with buffered keys flushes them and returns Queued.
+    rt.key(cmd_v());
+    rt.key(text_key("k"));
+    rt.frame(0.0);
+    let with_key = rt.take_paste_requests().pop().expect("paste request queued");
+    let queued = rt.try_complete_paste(with_key.id, None);
+    assert_eq!(queued, PasteCompletion::Queued);
+    assert!(queued.is_matched());
+    assert!(queued.queued_actions());
+    rt.frame(0.0);
+    assert_eq!(rt.state.first.text, "k");
+
+    // Matched content paste on a focused field returns Queued and inserts text.
+    rt.update(|_, tx| tx.request_paste());
+    let text_req = rt.take_paste_requests().pop().expect("paste request queued");
+    assert_eq!(
+        rt.try_complete_paste(text_req.id, Some(ClipboardContent::new("ok"))),
+        PasteCompletion::Queued,
+    );
+    rt.frame(0.0);
+    assert_eq!(rt.state.first.text, "kok");
+
+    // Root paste handler receives sanitized HTML via try_complete_paste.
+    let mut root_rt = Runtime::new(State::default(), view, (300.0, 200.0), Env::new(true, 1.0));
+    root_rt.set_system_caret_blink(None);
+    root_rt.frame(0.0);
+    root_rt.update(|_, tx| tx.request_paste());
+    let html_req = root_rt.take_paste_requests().pop().expect("paste request queued");
+    let dirty = ClipboardContent::new("hi").with_html("<script>x()</script><b>hi</b>");
+    assert_eq!(root_rt.try_complete_paste(html_req.id, Some(dirty)), PasteCompletion::Queued);
+    root_rt.frame(0.0);
+    assert_eq!(root_rt.state.root_html, [Some("<b>hi</b>".to_owned())]);
+
+    // Out-of-order completion returns BufferedBehindBarrier; duplicate while buffered is Unmatched.
+    rt.update(|_, tx| {
+        tx.request_paste();
+        tx.request_paste();
+    });
+    let reqs = rt.take_paste_requests();
+    let buffered = rt.try_complete_paste(reqs[1].id, Some(ClipboardContent::new("!")));
+    assert_eq!(buffered, PasteCompletion::BufferedBehindBarrier);
+    assert!(buffered.is_matched());
+    assert!(!buffered.queued_actions());
+    assert_eq!(
+        rt.try_complete_paste(reqs[1].id, Some(ClipboardContent::new("dup"))),
+        PasteCompletion::Unmatched,
+    );
+    // Completing the front with None flushes the buffered paste behind it -> Queued.
+    assert_eq!(rt.try_complete_paste(reqs[0].id, None), PasteCompletion::Queued);
+    assert!(!rt.has_pending_paste());
+    rt.frame(0.0);
+    assert_eq!(rt.state.first.text, "kok!");
+
+    // Empty completion behind another empty completion resolves idle when the barrier drains.
+    rt.update(|_, tx| {
+        tx.request_paste();
+        tx.request_paste();
+    });
+    let empty_pair = rt.take_paste_requests();
+    assert_eq!(
+        rt.try_complete_paste(empty_pair[1].id, None),
+        PasteCompletion::BufferedBehindBarrier,
+    );
+    assert_eq!(rt.try_complete_paste(empty_pair[0].id, None), PasteCompletion::ResolvedIdle);
+    assert!(!rt.has_pending_paste());
+    assert_eq!(rt.try_complete_paste(empty_pair[1].id, None), PasteCompletion::Unmatched);
+
+    // Focus change cancels pending paste -> Unmatched.
+    rt.key(cmd_v());
+    rt.frame(0.0);
+    let cancelled = rt.take_paste_requests().pop().expect("paste request queued");
+    click(&mut rt, "second");
+    rt.frame(0.0);
+    assert_eq!(rt.try_complete_paste(cancelled.id, None), PasteCompletion::Unmatched);
+
+    // Timed-out pastes stay tracked up to MAX_PENDING_PASTES (16); evicted IDs return Unmatched.
+    let mut expired_ids = Vec::new();
+    for _ in 0..17 {
+        rt.key(cmd_v());
+        rt.frame(0.0);
+        let req = rt.take_paste_requests().pop().expect("paste request queued");
+        expired_ids.push(req.id);
+        rt.frame(0.6);
+        assert!(!rt.has_pending_paste());
+    }
+    assert_eq!(
+        rt.try_complete_paste(expired_ids[0], Some(ClipboardContent::new("evicted"))),
+        PasteCompletion::Unmatched,
+    );
+    assert_eq!(rt.try_complete_paste(expired_ids[1], None), PasteCompletion::ResolvedIdle);
+    assert_eq!(rt.try_complete_paste(expired_ids[1], None), PasteCompletion::Unmatched);
+    assert_eq!(
+        rt.try_complete_paste(expired_ids[2], Some(ClipboardContent::new("late"))),
+        PasteCompletion::Queued,
+    );
+    rt.frame(0.0);
+    assert_eq!(rt.state.second.text, "late");
 }
