@@ -6,11 +6,13 @@
 //! `OnceLock`, and caches parsed cursor bitmaps within a bounded entry/byte budget so frame-loop
 //! cursor switches perform zero environment lookups and zero filesystem I/O after first load.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+
+use rune_core::FxHashMap;
 
 use crate::cursor::CursorIcon;
 
@@ -43,7 +45,7 @@ struct XCursorConfig {
 }
 
 pub(crate) struct BoundedXCursorCache {
-    entries: HashMap<(CursorIcon, u32), Option<Arc<XCursorImage>>>,
+    entries: FxHashMap<(CursorIcon, u32), Option<Arc<XCursorImage>>>,
     order: VecDeque<(CursorIcon, u32)>,
     total_bytes: usize,
     max_entries: usize,
@@ -53,7 +55,7 @@ pub(crate) struct BoundedXCursorCache {
 impl BoundedXCursorCache {
     pub(crate) fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self {
-            entries: HashMap::new(),
+            entries: FxHashMap::default(),
             order: VecDeque::new(),
             total_bytes: 0,
             max_entries: max_entries.max(1),
@@ -750,5 +752,37 @@ Inherits=AlsoWrong
 
         let bad_env = resolve_config_with(None, Some("../evil"), None, Some(h), Some(dh), Some(dd), Some(ch));
         assert_eq!(bad_env.cursor_dirs[0], gtk_theme);
+    }
+
+    #[test]
+    fn bounded_cache_hits_distinct_keys_negative_entries_and_overwrites() {
+        let mut cache = BoundedXCursorCache::new(4, 128);
+        let arrow_24 = Arc::new(XCursorImage { width: 1, height: 1, xhot: 0, yhot: 0, argb: vec![1; 4] });
+        let arrow_48 = Arc::new(XCursorImage { width: 2, height: 2, xhot: 0, yhot: 0, argb: vec![2; 16] });
+        let arrow_24_v2 = Arc::new(XCursorImage { width: 1, height: 1, xhot: 0, yhot: 0, argb: vec![3; 8] });
+
+        assert!(cache.get(&(CursorIcon::Default, 24)).is_none());
+        cache.insert((CursorIcon::Default, 24), Some(Arc::clone(&arrow_24)));
+        cache.insert((CursorIcon::Default, 48), Some(Arc::clone(&arrow_48)));
+        cache.insert((CursorIcon::Pointer, 24), None);
+        assert_eq!((cache.len(), cache.total_bytes()), (3, 20));
+
+        assert!(cache
+            .get(&(CursorIcon::Default, 24))
+            .and_then(Option::as_ref)
+            .is_some_and(|img| Arc::ptr_eq(img, &arrow_24)));
+        assert!(cache
+            .get(&(CursorIcon::Default, 48))
+            .and_then(Option::as_ref)
+            .is_some_and(|img| Arc::ptr_eq(img, &arrow_48)));
+        assert!(matches!(cache.get(&(CursorIcon::Pointer, 24)), Some(None)));
+
+        // Overwriting an existing key replaces its Arc and updates total_bytes without duplicating.
+        cache.insert((CursorIcon::Default, 24), Some(Arc::clone(&arrow_24_v2)));
+        assert_eq!((cache.len(), cache.total_bytes()), (3, 24));
+        assert!(cache
+            .get(&(CursorIcon::Default, 24))
+            .and_then(Option::as_ref)
+            .is_some_and(|img| Arc::ptr_eq(img, &arrow_24_v2)));
     }
 }
