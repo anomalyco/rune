@@ -224,7 +224,8 @@ export async function cropAndEncode(
     }
 }
 
-// Canvas 2D fallback used only on wasm32 when the pure-Rust `png` feature is disabled.
+// Encodes straight-alpha RGBA8 asynchronously via Canvas 2D convertToBlob/toBlob so browser
+// encodes stay off the UI thread without linking a Rust PNG encoder.
 // Note: 2D canvas backing stores premultiply straight RGBA, so RGB channels where alpha == 0
 // can be cleared and low-alpha RGB precision can be quantized.
 export async function encodeRgbaPng(rgba, width, height) {

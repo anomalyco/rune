@@ -59,10 +59,10 @@ impl CropRect {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum EncodeFormat {
-    /// Lossless straight-alpha sRGB PNG on native targets (and in [`to_png`] on `wasm32` when the
-    /// `png` feature is enabled). When `crop_and_encode` runs through a browser 2D canvas on
-    /// `wasm32` (`web-browser`), the canvas backing store premultiplies alpha, which can zero RGB
-    /// channels of fully transparent pixels and quantize low-alpha RGB precision.
+    /// Lossless straight-alpha sRGB PNG on native targets. On browser `wasm32` (`web-browser`),
+    /// encoding runs asynchronously through a 2D canvas whose backing store premultiplies alpha,
+    /// which can zero RGB channels of fully transparent pixels and quantize low-alpha RGB
+    /// precision.
     Png,
     /// Lossy sRGB JPEG with `quality` in `1..=100`; transparent pixels are flattened over opaque
     /// RGB `matte` before encoding (default white `[255, 255, 255]` via [`Self::jpeg`]).
@@ -639,10 +639,12 @@ pub async fn crop_and_encode(
 /// Encodes straight-alpha sRGB RGBA8 pixels (`width * height * 4` bytes, rows top first) into a
 /// lossless PNG off the UI thread.
 ///
-/// On browser `wasm32` (`web-browser`), this uses pure-Rust `encode_png_rgba8` when the `png`
-/// feature is enabled so transparent RGB channels and low-alpha precision round-trip bit-exactly.
-/// When `png` is disabled, it falls back to Canvas 2D encoding, which premultiplies alpha and can
-/// clear RGB values where `alpha == 0` or quantize low-alpha pixels.
+/// On browser `wasm32` (`web-browser`), this delegates asynchronously to Canvas 2D
+/// `convertToBlob`/`toBlob` so encoding stays off the UI thread without pulling a Rust PNG encoder
+/// into the WASM bundle. Because 2D canvas backing stores premultiply alpha, RGB values where
+/// `alpha == 0` can be cleared and low-alpha RGB precision can be quantized; callers that need
+/// bit-exact straight-alpha PNG output on `wasm32` can call the synchronous
+/// [`crate::encode_png_rgba8`] helper (requires `feature = "png"`).
 pub async fn to_png(
     width: u32,
     height: u32,

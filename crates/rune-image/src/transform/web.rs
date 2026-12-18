@@ -55,7 +55,6 @@ extern "C" {
         matte_b: u8,
     ) -> js_sys::Promise;
 
-    #[allow(dead_code)]
     #[wasm_bindgen(js_name = encodeRgbaPng)]
     fn js_encode_rgba_png(rgba: &[u8], width: u32, height: u32) -> js_sys::Promise;
 }
@@ -160,19 +159,18 @@ pub(super) async fn crop_and_encode(
     Ok(out.unchecked_into::<js_sys::Uint8Array>().to_vec())
 }
 
+/// Delegates asynchronously to Canvas 2D `convertToBlob`/`toBlob` so large encodes stay off the
+/// browser UI thread and do not pull `rune-codecs`'s PNG encoder into the WASM bundle.
+///
+/// Note: 2D canvas backing stores premultiply straight RGBA (clearing RGB where `alpha == 0` and
+/// quantizing low-alpha RGB precision); callers needing bit-exact straight-alpha PNG encoding on
+/// `wasm32` should call synchronous `crate::encode_png_rgba8` (requires `feature = "png"`).
 pub(super) async fn to_png(
     width: u32,
     height: u32,
     rgba: Arc<[u8]>,
 ) -> Result<Vec<u8>, ImageError> {
     validate_rgba_buffer(width, height, rgba.len())?;
-    #[cfg(feature = "png")]
-    {
-        crate::encode_png_rgba8(width, height, &rgba)
-    }
-    #[cfg(not(feature = "png"))]
-    {
-        let out = js_await("to_png", js_encode_rgba_png(&rgba, width, height)).await?;
-        Ok(out.unchecked_into::<js_sys::Uint8Array>().to_vec())
-    }
+    let out = js_await("to_png", js_encode_rgba_png(&rgba, width, height)).await?;
+    Ok(out.unchecked_into::<js_sys::Uint8Array>().to_vec())
 }

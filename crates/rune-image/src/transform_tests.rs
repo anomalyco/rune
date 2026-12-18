@@ -460,3 +460,87 @@ fn native_pool_bounds_concurrency_and_cancels_queued_and_running_futures() {
     let (_, _, back) = block_on(decode_rgba_scaled(png, 8, ImageLimits::new())).expect("decode");
     assert_eq!(back, transparent_rgb);
 }
+
+#[test]
+fn spawn_failure_fails_and_wakes_all_concurrently_queued_futures() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Barrier, Mutex, OnceLock};
+
+    struct CountingWaker(AtomicUsize);
+
+    impl Wake for CountingWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    static FAIL_POOL: Mutex<super::pool::TransformQueue> =
+        Mutex::new(super::pool::TransformQueue::new());
+    static ENTER_SPAWN: OnceLock<Barrier> = OnceLock::new();
+    static RELEASE_SPAWN: OnceLock<Barrier> = OnceLock::new();
+    static SPAWN_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    fn slow_failing_spawn(
+        _name: &'static str,
+        _f: Box<dyn FnOnce() + Send>,
+    ) -> std::io::Result<()> {
+        SPAWN_CALLS.fetch_add(1, Ordering::AcqRel);
+        ENTER_SPAWN.get().unwrap().wait();
+        RELEASE_SPAWN.get().unwrap().wait();
+        Err(std::io::Error::other("simulated EAGAIN"))
+    }
+
+    let enter = ENTER_SPAWN.get_or_init(|| Barrier::new(2));
+    let release = RELEASE_SPAWN.get_or_init(|| Barrier::new(2));
+
+    let t1 = thread::spawn(|| {
+        block_on(super::pool::run_in_with_spawner(
+            &FAIL_POOL,
+            1,
+            slow_failing_spawn,
+            |_| Ok(1usize),
+        ))
+    });
+    enter.wait();
+
+    let wakes = Arc::new(CountingWaker(AtomicUsize::new(0)));
+    let waker = Waker::from(Arc::clone(&wakes));
+    let mut cx = Context::from_waker(&waker);
+    let mut f2 = Box::pin(super::pool::run_in_with_spawner(
+        &FAIL_POOL,
+        1,
+        slow_failing_spawn,
+        |_| Ok(2usize),
+    ));
+    let mut f3 = Box::pin(super::pool::run_in_with_spawner(
+        &FAIL_POOL,
+        1,
+        slow_failing_spawn,
+        |_| Ok(3usize),
+    ));
+    assert!(matches!(f2.as_mut().poll(&mut cx), Poll::Pending));
+    assert!(matches!(f3.as_mut().poll(&mut cx), Poll::Pending));
+
+    release.wait();
+
+    let r1 = t1.join().expect("spawner thread finished");
+    assert!(r1.unwrap_err().0.contains("simulated EAGAIN"));
+    assert_eq!(wakes.0.load(Ordering::Acquire), 2);
+    assert!(matches!(
+        f2.as_mut().poll(&mut cx),
+        Poll::Ready(Err(ref e)) if e.0.contains("simulated EAGAIN")
+    ));
+    assert!(matches!(
+        f3.as_mut().poll(&mut cx),
+        Poll::Ready(Err(ref e)) if e.0.contains("simulated EAGAIN")
+    ));
+    assert_eq!(SPAWN_CALLS.load(Ordering::Acquire), 1);
+
+    // Queue remains usable once a working spawner runs again.
+    let recovered = block_on(super::pool::run_in(&FAIL_POOL, 1, |_| Ok(99usize))).unwrap();
+    assert_eq!(recovered, 99);
+}
