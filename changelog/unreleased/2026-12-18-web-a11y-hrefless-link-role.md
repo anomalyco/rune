@@ -1,0 +1,1 @@
+- **Preserve `role="link"` for href-less links in the web DOM mirror (`rune-el`):** Switch `RoleSpec` for `"link"` from `.warn_nameless().pointer()` to `.control()` so pressable `El::role("link")` elements without an `href` emit `role="link"` on their mirrored `<button>` (matching `focus_role(Role::Link)`), while `href` links continue emitting `<a>`.
