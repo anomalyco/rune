@@ -640,7 +640,7 @@ impl ErasedCombobox {
                     let (choose_access, choose, id) =
                         (Rc::clone(&self.access), self.choose.clone(), opt.id.clone());
                     row_el = row_el
-                        .on_hover_handler(TxHandler::from_erased(move |s, _tx| {
+                        .chain_on_hover_handler(TxHandler::from_erased(move |s, _tx| {
                             on_combobox_option_hover(
                                 hover_access(s),
                                 &hover_options,

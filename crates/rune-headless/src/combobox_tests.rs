@@ -638,3 +638,54 @@ fn combobox_chains_caller_trigger_search_and_option_handlers() {
     assert_eq!(rt.state.current.as_deref(), Some("mini"));
     assert_eq!(rt.state.log, ["caller-option", "builder-choose"]);
 }
+
+#[test]
+fn combobox_chains_caller_option_hover_with_active_highlight() {
+    struct App {
+        combo: ComboboxState,
+        options: Vec<ComboboxOption>,
+        log: Vec<(String, Option<String>)>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut layer = Vec::new();
+        let cb = Combobox::new("cb", &s.combo, &s.options, |a: &mut App| &mut a.combo)
+            .label("Model")
+            .current(Some("fast"))
+            .trigger(row().key("cb-trigger").size(160.0, 28.0))
+            .render_option(|st| {
+                let id = st.option.id.clone();
+                row()
+                    .size(160.0, 24.0)
+                    .on_hover(move |a: &mut App| {
+                        a.log
+                            .push((id.clone(), a.combo.active().map(str::to_owned)));
+                    })
+                    .child(text(&st.option.label).a11y_hidden())
+            });
+        root(cb.build(&mut layer), layer)
+    }
+
+    let app = App {
+        combo: ComboboxState::default(),
+        options: vec![
+            ComboboxOption::new("fast", "Fast"),
+            ComboboxOption::new("smart", "Smart"),
+            ComboboxOption::new("mini", "Mini"),
+        ],
+        log: Vec::new(),
+    };
+    let mut rt = Runtime::new(app, view, (400.0, 320.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    click_el(&mut rt, "cb-trigger");
+    assert!(rt.state.combo.is_open());
+    assert_eq!(rt.state.combo.active(), Some("fast"));
+
+    rt.state.log.clear();
+    let mini_rect = find_el(&rt, "cb-option-mini").rect;
+    rt.pointer_move(mini_rect[0] + 10.0, mini_rect[1] + 10.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.log, [("mini".to_owned(), Some("fast".to_owned()))]);
+    assert_eq!(rt.state.combo.active(), Some("mini"));
+}
