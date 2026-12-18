@@ -250,6 +250,7 @@ impl SentItem {
     if aria.multiline() { obj.push(("ml".into(), json!(true))); }
     if aria.read_only() { obj.push(("ro".into(), json!(true))); }
     if aria.invalid() { obj.push(("inv".into(), json!(true))); }
+    if aria.modal() { obj.push(("mo".into(), json!(true))); }
     if let Some(so) = aria.sorted_aria() { obj.push(("so".into(), json!(so))); }
     if let Some(rd) = aria.role_description.as_deref() { obj.push(("rd".into(), json!(rd))); }
     if let Some(ph) = aria.placeholder.as_deref() { obj.push(("ph".into(), json!(ph))); }

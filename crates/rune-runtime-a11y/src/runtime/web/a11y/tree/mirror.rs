@@ -566,6 +566,17 @@ impl WebA11yTreeMirrorCoreExt for RuntimeCore {
         let n = &self.tree.nodes[i];
         let secure = self.mirror_in_secure_subtree(i);
         let mut aria = MirrorAria::default();
+        // Match `a11y/node.rs`: only unscoped modal `dialog` / `alertdialog` containers (or an
+        // explicit `El::a11y_modal`) emit `aria-modal="true"`; popup widgets (`menu`, `listbox`, ...) do not.
+        let has_modal = n.handlers.get().is_some_and(|h| h.modal.is_some());
+        let proxy_modal = n.a11y.more.as_deref().is_some_and(|m| m.proxy.modal);
+        if proxy_modal
+            || (has_modal
+                && !self.is_scoped_modal(i)
+                && matches!(self.a11y_role(i), Some(crate::a11y::Role::Dialog | crate::a11y::Role::AlertDialog)))
+        {
+            aria.set_modal(true);
+        }
         if let Some(m) = n.a11y.more.as_deref() {
             aria.set_multiselectable(m.multiselectable());
             aria.set_required(m.required());

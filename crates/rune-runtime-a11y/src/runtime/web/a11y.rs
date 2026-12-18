@@ -191,6 +191,7 @@ impl MirrorAriaFlags {
     #[doc(hidden)] pub const MULTILINE: u8 = 1 << 2;
     #[doc(hidden)] pub const READ_ONLY: u8 = 1 << 3;
     #[doc(hidden)] pub const INVALID: u8 = 1 << 4;
+    #[doc(hidden)] pub const MODAL: u8 = 1 << 5;
 
     #[inline]
     #[doc(hidden)] pub const fn has(self, bit: u8) -> bool {
@@ -282,6 +283,16 @@ impl MirrorAria {
     #[inline]
     #[doc(hidden)] pub fn set_invalid(&mut self, on: bool) {
         self.flags.set(MirrorAriaFlags::INVALID, on);
+    }
+
+    #[inline]
+    #[doc(hidden)] pub const fn modal(&self) -> bool {
+        self.flags.has(MirrorAriaFlags::MODAL)
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn set_modal(&mut self, on: bool) {
+        self.flags.set(MirrorAriaFlags::MODAL, on);
     }
 
     #[inline]
