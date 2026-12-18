@@ -651,6 +651,17 @@ impl Running {
                     let _ = rt.frame(app, 0.0);
                 });
             }
+            "field_copy" | "field_cut" => {
+                let cut = kind == "field_cut";
+                let key = event["key"].as_str().unwrap_or_default();
+                let mirror = &mut self.input.mirror;
+                let text = self.in_canvas.manager.with_focused_driver(|rt, app, _| {
+                    let text = rt.web_field_clipboard(app, key, cut, mirror);
+                    let _ = rt.frame(app, 0.0);
+                    text
+                }).flatten();
+                if let Some(text) = text { input::sync_field_copy(&self.input.handle, &text); }
+            }
             "paste" => if !self.in_canvas_paste(event) { return Some(false); },
             "secondary_browser" => {
                 if let Some((rt, _)) = self.in_canvas.manager.focused_rt_mut() { rt.secondary_abandon(); }

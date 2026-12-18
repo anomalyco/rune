@@ -27,17 +27,24 @@ fn utf16_replacement_preserves_callbacks_and_rejects_stale_context() {
 }
 
 #[test]
-fn context_is_bounded_at_unicode_boundaries_and_keeps_the_selection() {
+fn context_is_bounded_at_unicode_boundaries_and_keeps_or_clamps_selection() {
     let mut edit = crate::TextEdit::new("é🦀a".repeat(800));
     let boundaries: Vec<_> = edit.text.char_indices().map(|(i, _)| i).chain([edit.text.len()]).collect();
     for &a in boundaries.iter().step_by(157) {
         for &f in boundaries.iter().step_by(271) {
             edit.anchor = a; edit.focus = f;
             let (base, text, anchor, focus) = context_window(&edit);
-            assert_eq!(base + byte_at(text, anchor as usize).unwrap(), a);
+            let sel_u16 = edit.text[a.min(f)..a.max(f)].encode_utf16().count();
             assert_eq!(base + byte_at(text, focus as usize).unwrap(), f);
-            let before = edit.text[base..a.min(f)].encode_utf16().count();
-            let after = edit.text[a.max(f)..base + text.len()].encode_utf16().count();
+            let (lo, hi) = if sel_u16 > MAX_MIRROR_SELECTION_UTF16 {
+                assert_eq!(anchor, if a < f { 0 } else { text.encode_utf16().count() as u32 });
+                (f, f)
+            } else {
+                assert_eq!(base + byte_at(text, anchor as usize).unwrap(), a);
+                (a.min(f), a.max(f))
+            };
+            let before = edit.text[base..lo].encode_utf16().count();
+            let after = edit.text[hi..base + text.len()].encode_utf16().count();
             assert!(before <= 512 && after <= 512);
             if base > 0 { assert!(before + edit.text[..base].chars().next_back().unwrap().len_utf16() > 512); }
             if base + text.len() < edit.text.len() {
@@ -922,4 +929,66 @@ fn web_key_reports_consumed_for_editing_and_app_handled_chords_but_not_unhandled
         rt.core_mut().take_key_consumed(),
         "app-consumed Cmd/Ctrl+F outside a text field must report consumed = true",
     );
+}
+
+#[test]
+fn clamped_mirror_bounds_large_selection_and_preserves_edit_ime_copy_cut() {
+    fn view(edit: &crate::TextEdit, _: &mut Cx<crate::TextEdit>) -> El {
+        crate::text_input(edit, crate::tok::type_::BODY).key("input").on_edit(|s: &mut crate::TextEdit| s)
+    }
+    let body = "a🦀".repeat(5_000); // 15,000 UTF-16 units, 25,000 UTF-8 bytes
+    let mut rt = Runtime::new(crate::TextEdit::new(body.clone()), view, (300.0, 100.0), Env::default());
+    rt.frame(0.0);
+    let key = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("input")).unwrap().path.clone();
+    rt.set_focus(Some(key.to_string()), true);
+    let mut mirror = Mirror::default();
+
+    // Forward select-all: mirror stays bounded around focus and marks clamped.
+    rt.state.set_selection(0, rt.state.text.len());
+    rt.frame(0.0);
+    assert!(rt.web_context(&mut mirror));
+    assert!(mirror.is_clamped() && mirror.anchor == 0 && mirror.text.encode_utf16().count() <= 512);
+    assert_eq!(mirror.base + byte_at(&mirror.text, mirror.focus as usize).unwrap(), body.len());
+
+    // Redundant browser `selection` matching the clamped edge must not shrink the model selection.
+    let sel_ev = json!({"kind":"selection", "key":key.as_str(), "base":mirror.base, "expected":mirror.text.as_str(), "anchor":0, "focus":mirror.focus});
+    rt.web_edit(&sel_ev, &mut mirror);
+    assert_eq!(rt.state.range(), (0, body.len()));
+
+    // On-demand `web_field_clipboard` returns the full selection without mutating on copy.
+    assert_eq!(rt.web_field_clipboard(&key, false, &mut mirror).as_deref(), Some(body.as_str()));
+    assert_eq!(&*rt.state.text, body);
+
+    // Preedit + commit over clamped selection replaces the entire 25 KB selection, not just the slice.
+    let pre = json!({"kind":"preedit", "key":key.as_str(), "base":mirror.base, "expected":mirror.text.as_str(), "start":0, "end":mirror.focus, "text":"か", "anchor":1, "focus":1});
+    rt.web_edit(&pre, &mut mirror);
+    assert_eq!(rt.state.range(), (0, body.len()));
+    let commit = json!({"kind":"edit", "key":key.as_str(), "base":mirror.base, "expected":mirror.text.as_str(), "start":0, "end":mirror.focus, "text":"か", "anchor":1, "focus":1});
+    rt.web_edit(&commit, &mut mirror);
+    assert_eq!((&*rt.state.text, rt.state.anchor, rt.state.focus), ("か", 3, 3));
+
+    // Backward selection (`anchor > focus` with focus in the middle) expands trailing clamped edge on cut.
+    rt.state = crate::TextEdit::new(format!("HEAD{}TAIL", "b".repeat(8_000)));
+    let total = rt.state.text.len();
+    rt.state.set_selection(total, 4);
+    rt.frame(0.0);
+    assert!(rt.web_context(&mut mirror));
+    let m_u16 = mirror.text.encode_utf16().count() as u32;
+    assert!(mirror.is_clamped() && mirror.anchor == m_u16 && mirror.focus == 4);
+    let expected_cut = rt.state.text[4..total].to_owned();
+    assert_eq!(rt.web_field_clipboard(&key, true, &mut mirror), Some(expected_cut));
+    assert_eq!((&*rt.state.text, rt.state.anchor, rt.state.focus), ("HEAD", 4, 4));
+    rt.frame(0.0);
+    assert!(rt.web_context(&mut mirror));
+    assert!(!mirror.is_clamped());
+
+    // Typing over a backward clamped selection replaces `focus..anchor` and leaves caret at `focus + len`.
+    rt.state = crate::TextEdit::new(format!("HEAD{}TAIL", "c".repeat(8_000)));
+    rt.state.set_selection(rt.state.text.len() - 4, 4);
+    rt.frame(0.0);
+    assert!(rt.web_context(&mut mirror));
+    assert!(mirror.is_clamped());
+    let rep = json!({"kind":"edit", "key":key.as_str(), "base":mirror.base, "expected":mirror.text.as_str(), "start":mirror.focus, "end":mirror.anchor, "text":"!", "anchor":mirror.focus + 1, "focus":mirror.focus + 1});
+    rt.web_edit(&rep, &mut mirror);
+    assert_eq!((&*rt.state.text, rt.state.anchor, rt.state.focus), ("HEAD!TAIL", 5, 5));
 }

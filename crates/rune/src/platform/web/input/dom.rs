@@ -8,7 +8,7 @@ use std::sync::Arc;
 use rune_window::keyboard::ModifiersState;
 use rune_window::window::Window;
 
-use super::{hide_menu, sync_gesture, sync_key, sync_tab_exit, sync_visual_viewport, sync_wheel};
+use super::{hide_menu, sync_field_copy, sync_gesture, sync_key, sync_tab_exit, sync_visual_viewport, sync_wheel};
 use crate::platform::web::{Draw, INSETS, LARGE_VIEWPORT, PRIMARY_POINTER, Running, file_dialog, hover_none};
 use crate::platform::web_math::{self, platform_events::PrimaryPointer};
 
@@ -650,6 +650,11 @@ impl Running {
                 // A typed edit is in the model and the page's field: the display's next frame
                 // draws it, one frame for every key and press that came before it.
                 if kind == "edit" && self.sync_live_edit() { return true; }
+            }
+            Some(kind @ ("field_copy" | "field_cut")) => {
+                if let Some(text) = self.app.web_field_clipboard(event["key"].as_str().unwrap_or_default(), kind == "field_cut", &mut self.input.mirror) {
+                    sync_field_copy(&self.input.handle, &text);
+                }
             }
             Some("sync") => self.input.mirror.invalidate(), // Composition's final sync was deferred by the DOM.
             Some("field_blur") => {

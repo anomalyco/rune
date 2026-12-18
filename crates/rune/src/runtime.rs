@@ -4446,6 +4446,8 @@ pub mod web {
         mod ime_tests;
         #[path = "web/mobile_input_tests.rs"]
         mod mobile_input_tests;
+        #[path = "web/runtime_mirror_tests.rs"]
+        mod mirror_tests;
         #[path = "web/runtime_tests.rs"]
         mod tests;
     }

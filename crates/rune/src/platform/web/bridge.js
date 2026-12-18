@@ -68,19 +68,34 @@ function boundary(text, at, forward) {
     return at;
 }
 
-function replacement(old, next, composition, caret) {
+function replacement(old, next, composition, caret, clampSel, allowEqual = false) {
+    // Do not trim common prefix/suffix inside a replaced clamped selection (e.g. selecting all of
+    // `"a".repeat(20_000)` and typing `"a"`, or genuinely committing/inserting the exact mirrored
+    // slice when `allowEqual` is set), which would otherwise shrink past the clamped edge.
+    let maxStart = old.length, minEnd = 0;
+    if (clampSel && (old !== next || allowEqual)) {
+        const cs = boundary(old, Math.max(0, Math.min(old.length, clampSel[0])), false);
+        const ce = boundary(old, Math.max(cs, Math.min(old.length, clampSel[1])), true);
+        const tail = old.length - ce;
+        if (cs < ce && next.length >= cs + tail
+            && next.slice(0, cs) === old.slice(0, cs)
+            && (tail === 0 || next.slice(next.length - tail) === old.slice(ce))) {
+            maxStart = cs;
+            minEnd = ce;
+        }
+    }
     let start = 0;
-    while (start < old.length && start < next.length && old[start] === next[start]) start++;
+    while (start < maxStart && start < next.length && old[start] === next[start]) start++;
     start = boundary(old, start, false);
     let end = old.length, nextEnd = next.length;
-    while (end > start && nextEnd > start && old[end - 1] === next[nextEnd - 1]) { end--; nextEnd--; }
+    while (end > Math.max(start, minEnd) && nextEnd > start && old[end - 1] === next[nextEnd - 1]) { end--; nextEnd--; }
     const adjusted = boundary(old, end, true) - end;
     end += adjusted; nextEnd += adjusted;
     if (composition && caret >= composition.length && next.slice(caret - composition.length, caret) === composition) {
         const from = caret - composition.length;
         const to = caret + old.length - next.length;
         if (from <= to && to <= old.length) {
-            if (old === next) { start = from; end = to; nextEnd = caret; }
+            if (old === next && !allowEqual) { start = from; end = to; nextEnd = caret; }
             else { start = Math.min(start, from); end = Math.max(end, to); nextEnd = end + next.length - old.length; }
         }
     }
@@ -595,7 +610,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     const h = { instanceId, canvas, form, textarea, input, password, textInputLabel: DEFAULT_TEXT_INPUT_LABEL, passwordInputLabel: DEFAULT_PASSWORD_INPUT_LABEL, textareaUsesFallback: true, inputUsesFallback: true, passwordUsesFallback: true, a11y, focusContainer: null, focusRow: null, focusProxies: null, focusTurn: 0, focusActive: false, focusSemSig: '', focusOwner: null, canvasObserver: null, addedRole: false, addedAriaLabel: false, docLangSaved: false, docLangBefore: null, docLangFallback: null, pickStyle: null, automation: auto, testIdAttr: safeTestIdAttr(testIdAttr), a11yNodes: new Map(), a11yMasked: new Set(), a11yByPath: new Map(), a11yPointers: new Map(), forwardedClick: null, webImages: null, webImageNodes: new Map(), nativeViews: null, nativeViewStyle: null, nativeViewSlots: new Map(), nativeViewFocusedId: null, nvEntering: null, nvReclaiming: false, nvFocusGen: 0, nvListeners: [], pageHeight: 0, mirrorSel: false, field: textarea, key: '', base: 0, value: '', domValue: '', crlfs: null,
         inputMode: 'text', enterKeyHint: '', autofill: '', autocapitalize: '', autocorrect: '', peerKey: '', peerSecure: false,
         appIme: false, appImeEnabled: false, appImePending: false, appImePreedit: null, appImeJustEnded: false,
-        selection: null, copyText: '', composing: false, imeSoftReset: false, composition: '', compositionPending: false, compositionGen: 0, compositionJustEnded: false, shift: false, modBits: 0, listeners: [], syncing: false, syncGen: 0, disposed: false,
+        selection: null, clamped: false, copyText: '', fieldCopyText: null, composing: false, imeSoftReset: false, composition: '', compositionPending: false, compositionGen: 0, compositionJustEnded: false, shift: false, modBits: 0, listeners: [], syncing: false, syncGen: 0, disposed: false,
         embedded, fitHeight, page, focused: false, presented: false, swapped: false, touchDown: false,
         keepAwakeWanted: false, wakeLockSentinel: null, wakeLockPending: false, wakeLockGen: 0,
         inhibitShortcutsWanted: false, shortcutsLocked: false, shortcutsLockPending: false, shortcutsLockGen: 0, shortcutsInhibitStatus: 'inactive',
@@ -1262,13 +1277,18 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         if (sendFast) sendFast(FAST_POINTER_MOTION, 0, dx, dy);
         else send({ kind: 'pointer_motion', dx, dy });
     }, { capture: true, passive: true });
-    function changed(field, preedit = false) {
+    function changed(field, preedit = false, replaceEqual = false, cancel = false) {
         const val = field.value;
         const rawStart = typeof field.selectionStart === 'number' ? field.selectionStart : val.length;
         const rawEnd = typeof field.selectionEnd === 'number' ? field.selectionEnd : val.length;
         const backward = field.selectionDirection === 'backward';
         const expected = h.value;
-        const edit = replacement(h.domValue, val, preedit ? h.composition : '', rawEnd);
+        const prevSel = h.selection;
+        const clampSel = h.clamped && prevSel && prevSel[0] < prevSel[1]
+            && (prevSel[0] === 0 || prevSel[1] === h.domValue.length)
+            ? prevSel
+            : null;
+        const edit = replacement(h.domValue, val, preedit ? h.composition : '', rawEnd, clampSel, replaceEqual);
         const start = domToRaw(edit.start, h.crlfs);
         const end = domToRaw(edit.end, h.crlfs);
         const mapNext = pos => {
@@ -1277,8 +1297,13 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             if (pos <= insertedEnd) return start + (pos - edit.start);
             return start + edit.text.length + (domToRaw(edit.end + (pos - insertedEnd), h.crlfs) - end);
         };
-        const selStart = mapNext(rawStart);
-        const selEnd = mapNext(rawEnd);
+        const [rStart, rEnd, rBack] = cancel && prevSel
+            && prevSel[0] < prevSel[1] && rawStart === rawEnd
+            && (rawEnd === prevSel[0] || rawEnd === prevSel[1] || rawEnd === 0 || rawEnd === val.length)
+            ? [prevSel[0], prevSel[1], prevSel[2] === 'backward']
+            : [rawStart, rawEnd, backward];
+        const selStart = mapNext(rStart);
+        const selEnd = mapNext(rEnd);
         if (!preedit) {
             // Advance the mirrored snapshot optimistically before `send(...)` so back-to-back
             // QuickType / swipe-to-type / dictation `input` events within a single frame diff
@@ -1290,12 +1315,18 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             h.value = nextValue;
             h.domValue = dom;
             h.crlfs = crlfs;
-            h.selection = [Math.min(rawStart, rawEnd), Math.max(rawStart, rawEnd), backward ? 'backward' : 'forward'];
+            const noopClamp = h.clamped && (cancel || (nextValue === expected && start === end && edit.text.length === 0));
+            if (!noopClamp) {
+                h.selection = [Math.min(rawStart, rawEnd), Math.max(rawStart, rawEnd), backward ? 'backward' : 'forward'];
+                if (h.clamped && (start === 0 || end === expected.length)) h.clamped = false;
+            }
         }
-        send({ kind: preedit ? 'preedit' : 'edit', key: h.key, base: h.base, expected,
+        const msg = { kind: preedit ? 'preedit' : 'edit', key: h.key, base: h.base, expected,
             start, end, text: edit.text,
-            anchor: backward ? selEnd : selStart,
-            focus: backward ? selStart : selEnd });
+            anchor: rBack ? selEnd : selStart,
+            focus: rBack ? selStart : selEnd };
+        if (cancel && !preedit) msg.cancel = true;
+        send(msg);
     }
     const isAppImeField = field => !h.key && h.appIme && field === textarea && h.field === textarea;
     const setAppImeEnabled = enabled => {
@@ -1374,7 +1405,13 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             else if (h.imeSoftReset && textField.value !== h.domValue) { h.composing = true; h.imeSoftReset = false; }
             const isPreedit = h.composing || event.isComposing;
             if (!isPreedit && h.compositionJustEnded && event.inputType === 'insertFromComposition' && textField.value === h.domValue) return;
-            changed(textField, isPreedit);
+            const inputType = event.inputType ?? '';
+            const hasData = typeof event.data === 'string' && event.data.length > 0;
+            const isInsert = inputType === 'insertText' || inputType === 'insertFromPaste'
+                || inputType === 'insertFromPasteAsQuotation' || inputType === 'insertReplacementText'
+                || inputType === 'insertFromComposition' || inputType === 'insertFromDrop'
+                || inputType === 'insertFromYank';
+            changed(textField, isPreedit, isPreedit ? hasData : (isInsert || hasData));
         });
         listen(textField, 'compositionstart', () => {
             if ((h.key && h.field === textField) || isAppImeField(textField)) {
@@ -1445,8 +1482,14 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             h.compositionPending = false;
             h.compositionGen += 1;
             const syncBefore = h.syncGen;
-            changed(textField);
+            const committed = typeof event?.data === 'string' ? normalizeTextarea(event.data).dom : '';
+            const prevSel = h.selection;
+            const committedMatchesMirror = committed.length > 0 && !!prevSel && prevSel[0] < prevSel[1]
+                && committed === h.domValue.slice(prevSel[0], prevSel[1]);
+            const cancel = h.clamped && textField.value === h.domValue && !committedMatchesMirror;
+            changed(textField, false, committedMatchesMirror, cancel);
             h.composing = false; h.imeSoftReset = false; h.composition = '';
+            if (cancel && h.clamped && textField.value === h.domValue) reselect(h);
             if (!h.disposed && h.syncGen === syncBefore) send({ kind: 'sync' });
             if (!h.disposed && h.key && h.field === textField) {
                 const endGen = ++h.compositionGen;
@@ -1701,8 +1744,12 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
                 // At either boundary with nothing selected, the browser deletes nothing and fires
                 // no `input` event, so forward Backspace or Delete as a key as native platforms
                 // and password fields do.
-                if (field.selectionStart === 0 && field.selectionEnd === 0) editing.push('Backspace');
-                if (field.selectionStart === field.value.length && field.selectionEnd === field.value.length) editing.push('Delete');
+                if (h.clamped) {
+                    editing.push('Backspace', 'Delete');
+                } else {
+                    if (field.selectionStart === 0 && field.selectionEnd === 0) editing.push('Backspace');
+                    if (field.selectionStart === field.value.length && field.selectionEnd === field.value.length) editing.push('Delete');
+                }
             }
             // Forward function keys other than F5/F12 (which stay browser-reserved on fields) so
             // focused fields receive them as canvas focus does; outside fields, browserShortcut
@@ -1803,8 +1850,23 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     });
     listen(a11y, 'paste', handleBridgePaste);
     listen(document, 'paste', handleBridgePaste);
-    // Synchronous copy support for read-only `El::selectable` selections (`Edit › Copy` / ⌘C).
+    const handleFieldClipboard = (event, cut) => {
+        if (!h.clamped || !h.key || h.field === h.password || !event.clipboardData) return false;
+        if (event.target?.hasAttribute?.('data-rune-clipboard')) return false;
+        if (activeElementIn(h) !== h.field) return false;
+        h.fieldCopyText = null;
+        send({ kind: cut ? 'field_cut' : 'field_copy', key: h.key });
+        const text = h.fieldCopyText;
+        h.fieldCopyText = null;
+        if (typeof text !== 'string' || text.length === 0) return false;
+        event.preventDefault();
+        event.clipboardData.setData('text/plain', text);
+        return true;
+    };
+    // Synchronous copy support for read-only `El::selectable` selections (`Edit › Copy` / ⌘C),
+    // and clamped focused-field mirrors (`Edit › Copy` / `Edit › Cut` / `execCommand`).
     listen(document, 'copy', event => {
+        if (handleFieldClipboard(event, false)) return;
         if (event.target?.hasAttribute?.('data-rune-clipboard')) return;
         const active = document.activeElement;
         const ownsCopy = active === canvas
@@ -1815,6 +1877,9 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             event.preventDefault();
             event.clipboardData.setData('text/plain', h.copyText);
         }
+    });
+    listen(document, 'cut', event => {
+        handleFieldClipboard(event, true);
     });
     // File drags and drops over the canvas (or mirrored a11y layer) route first to hit-tested
     // Rune `El::on_drop_file_handles` targets (with hover/move/feedback), falling back to
@@ -2738,6 +2803,7 @@ export function sync(
     singleLine = false, inputMode = 'text', autofill = '',
     peerKey = '', peerSecure = false, peerAutofill = '', peerType = '', testId = '',
     appIme = false, enterKeyHint = '', autocapitalize = '', autocorrect = '',
+    clamped = false,
 ) {
     const wantAppIme = !key && !!appIme;
     if (h.composing && ((key && key === h.key) || (wantAppIme && h.appIme))) return;
@@ -2764,11 +2830,11 @@ export function sync(
     if (!key || wantAppIme || key !== h.key || nextField !== h.field || text !== h.value || base !== h.base || mode !== h.inputMode || af !== h.autofill) {
         h.imeSoftReset = false;
     }
-    h.key = key; h.appIme = wantAppIme; h.base = base; h.value = text; h.domValue = dom; h.crlfs = crlfs;
+    h.key = key; h.appIme = wantAppIme; h.base = base; h.value = text; h.domValue = dom; h.crlfs = crlfs; h.clamped = !!(key && !secure && !wantAppIme && clamped);
     h.inputMode = mode; h.enterKeyHint = hint; h.autofill = af; h.autocapitalize = autoCap; h.autocorrect = autoCorr;
     h.peerKey = key ? (peerKey || '') : '';
     h.peerSecure = key ? !!peerSecure : false;
-    h.password.value = '';
+    if (h.password.value !== '') h.password.value = '';
     h.field = nextField;
     if (!key && !wantAppIme) {
         h.focusGen += 1;
@@ -2789,12 +2855,13 @@ export function sync(
                 if (activeElementIn(h) === active) active.blur?.();
             }
         }
+        const idleMode = coarse() ? 'none' : 'text';
         for (const f of [h.textarea, h.input, h.password]) {
-            f.inert = true;
-            f.removeAttribute('aria-hidden');
-            f.removeAttribute(h.testIdAttr);
-            f.removeAttribute('enterkeyhint');
-            f.inputMode = coarse() ? 'none' : 'text';
+            if (!f.inert) f.inert = true;
+            removeAttrIfPresent(f, 'aria-hidden');
+            removeAttrIfPresent(f, h.testIdAttr);
+            removeAttrIfPresent(f, 'enterkeyhint');
+            if (f.inputMode !== idleMode) f.inputMode = idleMode;
         }
     } else if (wantAppIme) {
         h.selection = null;
@@ -2848,13 +2915,13 @@ export function sync(
         h.inputMode = h.field.inputMode;
         if (h.field === h.textarea) {
             if (h.textarea.value !== dom) h.textarea.value = dom;
-            h.input.value = '';
+            if (h.input.value !== '') h.input.value = '';
         } else if (h.field === h.input) {
             if (h.input.value !== dom) h.input.value = dom;
-            h.textarea.value = '';
+            if (h.textarea.value !== '') h.textarea.value = '';
         } else {
-            h.textarea.value = '';
-            h.input.value = '';
+            if (h.textarea.value !== '') h.textarea.value = '';
+            if (h.input.value !== '') h.input.value = '';
         }
         if (secure) {
             h.selection = null;
@@ -2880,27 +2947,29 @@ export function sync(
             if (f.getAttribute(h.testIdAttr) !== null) f.removeAttribute(h.testIdAttr);
             if (f.getAttribute('enterkeyhint') !== null) f.removeAttribute('enterkeyhint');
             if (f === peerField) {
-                f.inert = false;
-                f.setAttribute('aria-hidden', 'true');
+                if (f.inert) f.inert = false;
+                setAttrIfChanged(f, 'aria-hidden', 'true');
                 if (h.peerSecure) {
                     const pAf = peerAutofill || 'current-password';
-                    f.autocomplete = pAf;
-                    f.setAttribute('autocomplete', pAf);
-                    f.name = pAf === 'new-password' ? 'new-password' : 'password';
-                    f.setAttribute('name', f.name);
+                    if (f.autocomplete !== pAf) f.autocomplete = pAf;
+                    setAttrIfChanged(f, 'autocomplete', pAf);
+                    const pName = pAf === 'new-password' ? 'new-password' : 'password';
+                    if (f.name !== pName) f.name = pName;
+                    setAttrIfChanged(f, 'name', pName);
                 } else {
                     const pType = peerType === 'email' ? 'email' : 'text';
                     if (f.type !== pType) f.type = pType;
                     const pAf = peerAutofill || 'username';
-                    f.autocomplete = pAf;
-                    f.setAttribute('autocomplete', pAf);
-                    f.name = pAf === 'email' ? 'email' : 'username';
-                    f.setAttribute('name', f.name);
+                    if (f.autocomplete !== pAf) f.autocomplete = pAf;
+                    setAttrIfChanged(f, 'autocomplete', pAf);
+                    const pName = pAf === 'email' ? 'email' : 'username';
+                    if (f.name !== pName) f.name = pName;
+                    setAttrIfChanged(f, 'name', pName);
                 }
-                f.value = '';
+                if (f.value !== '') f.value = '';
             } else {
-                f.inert = true;
-                f.removeAttribute('aria-hidden');
+                if (!f.inert) f.inert = true;
+                removeAttrIfPresent(f, 'aria-hidden');
             }
         }
     }
@@ -2924,6 +2993,10 @@ export function cancelIme(h) {
 
 export function syncCopy(h, text) {
     h.copyText = text;
+}
+
+export function syncFieldCopy(h, text) {
+    if (!h.disposed) h.fieldCopyText = String(text ?? '');
 }
 
 // What the right-click Rune just heard is on: 'app' (an element's menu, which Rune draws),
@@ -7364,7 +7437,7 @@ export function destroy(h) {
     h.syntheticGestureWheel = false;
     cancelA11y(h);
     for (const remove of h.listeners) remove();
-    h.password.value = ''; h.input.value = ''; h.textarea.value = ''; h.value = ''; h.domValue = ''; h.crlfs = null; h.copyText = ''; h.selection = null; h.enterKeyHint = ''; h.autocapitalize = ''; h.autocorrect = ''; h.compositionPending = false; h.compositionJustEnded = false; h.peerKey = ''; h.peerSecure = false;
+    h.password.value = ''; h.input.value = ''; h.textarea.value = ''; h.value = ''; h.domValue = ''; h.crlfs = null; h.copyText = ''; h.fieldCopyText = null; h.clamped = false; h.selection = null; h.enterKeyHint = ''; h.autocapitalize = ''; h.autocorrect = ''; h.compositionPending = false; h.compositionJustEnded = false; h.peerKey = ''; h.peerSecure = false;
     h.a11yNodes.clear();
     h.a11yMasked.clear();
     h.a11yByPath.clear();

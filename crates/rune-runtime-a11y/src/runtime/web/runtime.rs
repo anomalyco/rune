@@ -158,40 +158,73 @@ impl WebSyncStep {
     /// True when `ime_reset` came solely from an empty preedit, or `text` reaches `edit.text.len()`.
     empty_preedit_reset: bool,
     at_end: bool,
+    /// True when the model selection extends before `base` or past `base + text.len()`.
+    clamped_start: bool,
+    clamped_end: bool,
 }
 
-/// Read at most 512 UTF-16 units on each side, without scanning the document prefix.
-#[doc(hidden)] pub fn context_window(edit: &crate::TextEdit) -> (usize, &str, u32, u32) {
+/// UTF-16 units of surrounding context mirrored on each side of the target range.
+const CONTEXT_UNITS: usize = 512;
+/// Maximum selected span (in UTF-16 units) mirrored in full. Longer selections mirror only a
+/// bounded window around `edit.focus` with `anchor` clamped to the window edge so DOM mirror
+/// updates and `setSelectionRange` stay bounded regardless of selection length.
+#[doc(hidden)] pub const MAX_MIRROR_SELECTION_UTF16: usize = CONTEXT_UNITS * 4;
+/// UTF-16 units a window may grow by at each end to take in the rest of a line it cuts.
+const LINE_MORE: usize = 2048;
+
+fn exceeds_utf16(s: &str, limit: usize) -> bool {
+    if s.len() <= limit { return false; }
+    let mut units = 0;
+    for ch in s.chars() {
+        units += ch.len_utf16();
+        if units > limit { return true; }
+    }
+    false
+}
+
+fn context_bounds(edit: &crate::TextEdit) -> (usize, usize, usize, usize) {
     let (a, b) = edit.range();
     let (raw_anchor, raw_focus) = if edit.anchor <= edit.focus { (a, b) } else { (b, a) };
-    let mut start = a;
+    let (win_a, win_b) = if exceeds_utf16(&edit.text[a..b], MAX_MIRROR_SELECTION_UTF16) {
+        (raw_focus, raw_focus)
+    } else {
+        (a, b)
+    };
+    let mut start = win_a;
     let mut units = 0;
-    for (i, ch) in edit.text[..a].char_indices().rev() {
-        if units + ch.len_utf16() > 512 { break; }
+    for (i, ch) in edit.text[..win_a].char_indices().rev() {
+        if units + ch.len_utf16() > CONTEXT_UNITS { break; }
         units += ch.len_utf16();
         start = i;
     }
-    let mut end = b;
+    let mut end = win_b;
     let mut units = 0;
-    for ch in edit.text[b..].chars() {
-        if units + ch.len_utf16() > 512 { break; }
+    for ch in edit.text[win_b..].chars() {
+        if units + ch.len_utf16() > CONTEXT_UNITS { break; }
         units += ch.len_utf16();
         end += ch.len_utf8();
     }
-    let anchor = edit.text[start..raw_anchor].encode_utf16().count() as u32;
+    (start, end, raw_anchor, raw_focus)
+}
+
+/// Read at most 512 UTF-16 units on each side, without scanning the document prefix.
+/// When the selection exceeds [`MAX_MIRROR_SELECTION_UTF16`], mirrors only around `edit.focus`
+/// and clamps the returned `anchor` UTF-16 offset to `0` or `text`'s UTF-16 length.
+#[doc(hidden)] pub fn context_window(edit: &crate::TextEdit) -> (usize, &str, u32, u32) {
+    let (start, end, raw_anchor, raw_focus) = context_bounds(edit);
+    let clamped_anchor = raw_anchor.clamp(start, end);
+    let anchor = edit.text[start..clamped_anchor].encode_utf16().count() as u32;
     let focus = edit.text[start..raw_focus].encode_utf16().count() as u32;
     (start, &edit.text[start..end], anchor, focus)
 }
 
-/// UTF-16 units a window may grow by at each end to take in the rest of a line it cuts.
-const LINE_MORE: usize = 2048;
-
-/// `window` grown to whole lines at either end, where the line it cuts ends within
-/// [`LINE_MORE`] more units: a screen reader reads the page's field a line at a time, so the
-/// caret's lines are whole however long the draft. A longer line stays cut.
-fn whole_lines<'a>(edit: &'a crate::TextEdit, (start, text, anchor, focus): (usize, &'a str, u32, u32)) -> (usize, &'a str, u32, u32) {
+/// Expands [`context_bounds`] to whole lines at either end where the line it cuts ends within
+/// [`LINE_MORE`] more units, then clamps `raw_anchor` into the resulting window so a clamped
+/// selection stays pinned to the window's edge (and clears the clamp flag if line expansion
+/// reached `raw_anchor`).
+fn mirror_window(edit: &crate::TextEdit) -> (usize, &str, u32, u32, bool, bool) {
+    let (start, end, raw_anchor, raw_focus) = context_bounds(edit);
     let s = edit.text.as_str();
-    let end = start + text.len();
     // Only as far back and on as could be taken in (4 bytes a unit at most).
     let from = s.floor_char_boundary(start.saturating_sub(LINE_MORE * 4));
     let head = match s[from..start].rfind('\n') {
@@ -208,14 +241,20 @@ fn whole_lines<'a>(edit: &'a crate::TextEdit, (start, text, anchor, focus): (usi
     let units = |a: usize, b: usize| s[a..b].encode_utf16().count();
     let head = if units(head, start) <= LINE_MORE { head } else { start };
     let tail = if units(end, tail) <= LINE_MORE { tail } else { end };
-    let shift = units(head, start) as u32;
-    (head, &s[head..tail], anchor + shift, focus + shift)
+    let clamped_start = raw_anchor < head;
+    let clamped_end = raw_anchor > tail;
+    let clamped_anchor = raw_anchor.clamp(head, tail);
+    (head, &s[head..tail], units(head, clamped_anchor) as u32, units(head, raw_focus) as u32, clamped_start, clamped_end)
 }
 
 impl Mirror {
     #[doc(hidden)] pub fn invalidate(&mut self) { self.stale = true; }
 
     #[doc(hidden)] pub fn take_cancel_ime(&mut self) -> bool { std::mem::take(&mut self.pending_cancel_ime) }
+
+    /// True when the active selection extends beyond the mirrored text window on either side.
+    #[inline]
+    #[doc(hidden)] pub const fn is_clamped(&self) -> bool { self.clamped_start || self.clamped_end }
 
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub fn update(&mut self, key: &str, edit: Option<&crate::TextEdit>) -> bool {
@@ -236,8 +275,8 @@ impl Mirror {
         let was_composing = self.composing;
         let same_target = (!key.is_empty() && self.key == key && !self.app_ime && !app_ime)
             || (key.is_empty() && self.key.is_empty() && self.app_ime && app_ime);
-        let (base, text, anchor, focus, at_end) = edit.filter(|_| !secure).map(|e| { let (b, t, a, f) = whole_lines(e, context_window(e)); (b, t, a, f, b + t.len() == e.text.len()) }).unwrap_or((0, "", 0, 0, false));
-        let text_same = self.base == base && self.text == text && self.at_end == at_end && self.secure == secure
+        let (base, text, anchor, focus, at_end, clamped_start, clamped_end) = edit.filter(|_| !secure).map(|e| { let (b, t, a, f, cs, ce) = mirror_window(e); (b, t, a, f, b + t.len() == e.text.len(), cs, ce) }).unwrap_or((0, "", 0, 0, false, false, false));
+        let text_same = self.base == base && self.text == text && self.at_end == at_end && self.clamped_start == clamped_start && self.clamped_end == clamped_end && self.secure == secure
             && self.single_line == single_line && self.input_mode == input_mode && self.autofill == autofill;
         let meta_same = self.enter_key_hint == enter_key_hint && self.autocapitalize == autocapitalize
             && self.autocorrect == autocorrect && self.peer == peer && self.test_id == test_id;
@@ -256,7 +295,7 @@ impl Mirror {
         }
         self.stale = false; self.composing = false;
         self.key.clear(); self.key.push_str(key); self.app_ime = app_ime;
-        self.text.clear(); self.text.push_str(text); self.at_end = at_end;
+        self.text.clear(); self.text.push_str(text); self.at_end = at_end; self.clamped_start = clamped_start; self.clamped_end = clamped_end;
         self.base = base; self.anchor = anchor; self.focus = focus; self.secure = secure;
         self.single_line = single_line; self.input_mode = input_mode; self.enter_key_hint = enter_key_hint;
         self.autofill = autofill; self.autocapitalize = autocapitalize; self.autocorrect = autocorrect;
@@ -300,6 +339,7 @@ pub trait WebRuntimeCoreExt {
     fn web_secure_replace(&mut self, app: &mut dyn AppDriver, key: &str, text: String);
     fn web_autofill(&mut self, app: &mut dyn AppDriver, key: &str, text: String, secure: bool);
     fn web_edit(&mut self, app: &mut dyn AppDriver, event: &rune_json::Value, mirror: &mut Mirror);
+    fn web_field_clipboard(&mut self, app: &mut dyn AppDriver, key: &str, cut: bool, mirror: &mut Mirror) -> Option<String>;
 }
 
 impl WebRuntimeCoreExt for RuntimeCore {
@@ -716,6 +756,9 @@ impl WebRuntimeCoreExt for RuntimeCore {
                 }
                 return EditOutcome::default();
             }
+            let (orig_anchor, orig_focus, orig_sel) = (edit.anchor, edit.focus, edit.range());
+            let mirror_matches = mirror.key == key && !mirror.app_ime && mirror.base == base && mirror.text == expected;
+            let mut preserve_noop_clamp = false;
             if kind == "edit" || kind == "preedit" {
                 let Some((a, b)) = number("start").zip(number("end"))
                     .and_then(|(s, e)| byte_at(expected, s).zip(byte_at(expected, e))).filter(|&(a, b)| a <= b)
@@ -731,11 +774,29 @@ impl WebRuntimeCoreExt for RuntimeCore {
                     // Empty no-op preedit (cancel/backspace without `compositionend`): soft reset;
                     // apply the reported `anchor`/`focus` below instead of overwriting with `start..end`.
                     invalidate_mirror = true; reset_ime = Some(true); empty_reset = Some(true);
+                    preserve_noop_clamp = mirror_matches && mirror.is_clamped();
+                } else if kind == "edit" && mirror_matches && mirror.is_clamped()
+                    && (event["cancel"].as_bool().unwrap_or(false) || (a == b && text.is_empty()))
+                {
+                    // Explicit cancelled `compositionend` (or empty zero-width no-op) on a clamped
+                    // mirror: leave text untouched and keep the clamped selection. A genuine
+                    // replacement whose `text` happens to equal `expected[a..b]` falls through so
+                    // clamped-edge expansion still replaces the full model selection.
+                    preserve_noop_clamp = true;
+                    if mirror_was_composing || composing_before { mirror_composing = Some(false); }
                 } else {
-                    let raw = (base + a, base + b);
-                    edit.anchor = raw.0; edit.focus = raw.1;
+                    let (sel_a, sel_b) = orig_sel;
+                    let expand_start = mirror_matches && mirror.clamped_start && a == 0 && sel_a < base && base + b == sel_b;
+                    let expand_end = mirror_matches && mirror.clamped_end && b == expected.len() && sel_b > base + expected.len() && base + a == sel_a;
+                    let expanded = expand_start || expand_end;
+                    let raw = (if expand_start { sel_a } else { base + a }, if expand_end { sel_b } else { base + b });
+                    if expand_end && !expand_start && edit.anchor > edit.focus {
+                        edit.anchor = raw.1; edit.focus = raw.0;
+                    } else {
+                        edit.anchor = raw.0; edit.focus = raw.1;
+                    }
                     edit.snap_to_pills();
-                    let snapped = (edit.anchor, edit.focus) != raw;
+                    let snapped = edit.range() != raw;
                     if kind == "preedit" {
                         if text.is_empty() {
                             // Recomposition range deleted to empty: await `compositionend` intact.
@@ -748,22 +809,37 @@ impl WebRuntimeCoreExt for RuntimeCore {
                         }
                         return EditOutcome::default();
                     }
-                    let from = base + a;
-                    let expected_len = edit.text.len().saturating_sub(b - a).saturating_add(text.len());
+                    let from = raw.0;
+                    let expected_len = edit.text.len().saturating_sub(raw.1 - raw.0).saturating_add(text.len());
                     edit.insert_user(text);
-                    // Keep `insert_user`'s caret when pill snapping, `max_len`/`input_budget`
-                    // clamping or rejection (including equal-UTF-8-byte replacements), single-line
-                    // stripping, or multi-caret editing diverged from the browser's optimistic edit.
+                    // Keep `insert_user`'s caret when pill snapping, clamped-selection expansion,
+                    // `max_len`/`input_budget` clamping or rejection (including equal-UTF-8-byte
+                    // replacements), single-line stripping, or multi-caret editing diverged from
+                    // the browser's optimistic edit.
                     let applied = edit.text.len() == expected_len
                         && edit.text.get(from..from.saturating_add(text.len())) == Some(text);
-                    if snapped || !applied {
+                    if expanded { invalidate_mirror = true; }
+                    if snapped || expanded || !applied {
                         return EditOutcome::default();
                     }
                 }
             }
             if let Some((anchor, focus)) = number("anchor").zip(number("focus"))
                 && let Some((a, f)) = byte_at(&edit.text[base..], anchor).zip(byte_at(&edit.text[base..], focus)) {
-                edit.anchor = base + a; edit.focus = base + f;
+                let (sel_a, sel_b) = orig_sel;
+                let at_clamp_edge = (mirror.clamped_start && sel_a < base && (a == 0 || base + a == sel_b))
+                    || (mirror.clamped_end && sel_b > base + expected.len() && (a == expected.len() || base + a == sel_a));
+                if preserve_noop_clamp && a == f && at_clamp_edge {
+                    edit.anchor = orig_anchor; edit.focus = orig_focus;
+                } else {
+                    let preserve_clamp = mirror_matches && a != f && (kind == "selection" || preserve_noop_clamp);
+                    let map_sel = |off: usize| {
+                        if preserve_clamp && mirror.clamped_start && off == 0 && sel_a < base { sel_a }
+                        else if preserve_clamp && mirror.clamped_end && off == expected.len() && sel_b > base + expected.len() { sel_b }
+                        else { base + off }
+                    };
+                    edit.anchor = map_sel(a); edit.focus = map_sel(f);
+                }
                 edit.snap_to_pills();
             }
             EditOutcome::default()
@@ -777,6 +853,39 @@ impl WebRuntimeCoreExt for RuntimeCore {
         if composing_before || kind == "preedit" { self.kbd.ime_took_key(); }
         if changed { self.commit.dirty = true; }
         merge(&mut self.frame.pending, tx);
+    }
+
+    fn web_field_clipboard(&mut self, app: &mut dyn AppDriver, key: &str, cut: bool, mirror: &mut Mirror) -> Option<String> {
+        if key.is_empty() || self.kbd.focus.path() != Some(key) || self.has_secure_focus() {
+            return None;
+        }
+        if cut && (self.focused_input_read_only() || self.focused_input_disabled()) {
+            return None;
+        }
+        let mut tx = self.transaction(app);
+        let changed = self.copy_or_cut_focused(app, cut, &mut tx);
+        let (text, should_take, pending_copy) = match tx.cold() {
+            Some(c) => match c.copy.as_ref() {
+                Some(w) if !w.is_secret() && !w.is_empty() => {
+                    // `w.id()` is assigned later in `frame::latch`; check `copy_image_callback`
+                    // directly so `copy_then` (and `*_then`) writes stay queued for latching.
+                    let has_cb = w.id().is_some() || c.copy_image_callback.is_some();
+                    (Some((**w).to_owned()), !has_cb, has_cb)
+                }
+                Some(_) => (None, false, true),
+                None => (None, false, false),
+            },
+            None => (None, false, false),
+        };
+        if should_take {
+            let _ = tx.cold_mut().copy.take();
+        }
+        if changed || (cut && text.is_some()) || pending_copy {
+            if cut { mirror.invalidate(); }
+            self.commit.dirty = true;
+        }
+        merge(&mut self.frame.pending, tx);
+        text
     }
 }
 

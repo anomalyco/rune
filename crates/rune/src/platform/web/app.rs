@@ -351,6 +351,7 @@ pub(super) trait WebAppExt {
     fn web_tab_enter(&mut self, backward: bool) -> bool;
     fn web_ime(&mut self, event: &rune_json::Value, mirror: &mut crate::runtime::web_runtime::Mirror) -> bool;
     fn web_edit(&mut self, event: &rune_json::Value, mirror: &mut crate::runtime::web_runtime::Mirror);
+    fn web_field_clipboard(&mut self, key: &str, cut: bool, mirror: &mut crate::runtime::web_runtime::Mirror) -> Option<String>;
     fn web_secure_replace(&mut self, key: &str, text: String);
     fn web_autofill(&mut self, key: &str, text: String, secure: bool);
     fn paste_event(
@@ -575,6 +576,10 @@ impl WebAppExt for dyn WebApp + '_ {
 
     fn web_edit(&mut self, event: &rune_json::Value, mirror: &mut crate::runtime::web_runtime::Mirror) {
         driver(self, |rt, app| rt.web_edit(app, event, mirror));
+    }
+
+    fn web_field_clipboard(&mut self, key: &str, cut: bool, mirror: &mut crate::runtime::web_runtime::Mirror) -> Option<String> {
+        driver(self, |rt, app| rt.web_field_clipboard(app, key, cut, mirror))
     }
 
     fn web_secure_replace(&mut self, key: &str, text: String) {
