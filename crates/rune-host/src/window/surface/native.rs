@@ -74,30 +74,66 @@ use std::sync::Arc;
     #[doc(hidden)] pub _miniaturize: Option<crate::platform::macos::MiniaturizeObserver>,
 }
 
-/// Whether a frame may presume the window on screen before AppKit says so: `Host::try_create`'s
-/// frame, a panel ordered in (`Win::show`, an overlay's show), and one follow-up do, since the
-/// window reaches the screen with that turn's Core Animation commit. Once AppKit answers, or the
-/// window leaves the screen, none does.
-#[cfg(target_os = "macos")]
+/// Upper bound on how long a revealed standard macOS window presumes itself shown while awaiting
+/// AppKit's first occlusion callback after order-in (#9708).
+#[cfg(any(target_os = "macos", test))]
+#[doc(hidden)] pub const REVEAL_PRIME_LIMIT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Whether a frame may presume the window on screen before AppKit says so:
+/// - `PanelFrames`: two drawn frames for panels/launchers (which drop native AppKit occlusion
+///   events) and newly created windows, spent per drawn frame via [`Self::spend`].
+/// - `AwaitingOcclusion`: standard non-panel windows revealed via `Win::show`, held across any
+///   number of frames until AppKit answers (`stop`) or `REVEAL_PRIME_LIMIT` (250 ms) elapses.
+/// - `Steady`: AppKit's occlusion state is authoritative.
+#[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)] pub enum Prime {
-    Launching { left: u8 },
+    PanelFrames { left: u8 },
+    AwaitingOcclusion { until: crate::time::Instant },
     Steady,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 impl Prime {
-    #[doc(hidden)] pub fn launching() -> Self { Prime::Launching { left: 2 } }
+    #[doc(hidden)] pub fn launching() -> Self { Self::panel() }
+
+    /// Presumes a panel/launcher shown for the next two drawn frames.
+    #[doc(hidden)] pub fn panel() -> Self { Prime::PanelFrames { left: 2 } }
 
     /// Presumes the window shown for the next two frames (used when ordering a panel in).
-    #[doc(hidden)] pub fn arm(&mut self) { *self = Self::launching(); }
+    #[doc(hidden)] pub fn arm(&mut self) { self.arm_panel(); }
 
-    #[doc(hidden)] pub fn presumes(self) -> bool { matches!(self, Prime::Launching { .. }) }
+    /// Presumes a panel/launcher shown for the next two drawn frames.
+    #[doc(hidden)] pub fn arm_panel(&mut self) { *self = Self::panel(); }
+
+    /// Presumes a standard non-panel window shown until AppKit reports occlusion or
+    /// `REVEAL_PRIME_LIMIT` elapses.
+    #[doc(hidden)] pub fn arm_window(&mut self, now: crate::time::Instant) {
+        *self = Prime::AwaitingOcclusion { until: now + REVEAL_PRIME_LIMIT };
+    }
+
+    /// Whether the window is presumed shown against `crate::time::now()`.
+    #[doc(hidden)] pub fn presumes(self) -> bool {
+        match self {
+            Prime::PanelFrames { left } => left > 0,
+            Prime::AwaitingOcclusion { until } => crate::time::now() < until,
+            Prime::Steady => false,
+        }
+    }
+
+    /// Whether the window is presumed shown at `now`.
+    #[doc(hidden)] pub fn presumes_at(self, now: crate::time::Instant) -> bool {
+        match self {
+            Prime::PanelFrames { left } => left > 0,
+            Prime::AwaitingOcclusion { until } => now < until,
+            Prime::Steady => false,
+        }
+    }
 
     /// A frame drew presuming it shown.
     #[doc(hidden)] pub fn spend(&mut self) {
-        if let Prime::Launching { left } = *self {
-            *self = if left > 1 { Prime::Launching { left: left - 1 } } else { Prime::Steady };
+        if let Prime::PanelFrames { left } = *self {
+            *self = if left > 1 { Prime::PanelFrames { left: left - 1 } } else { Prime::Steady };
         }
     }
 
@@ -275,3 +311,59 @@ impl A11yStart {
 #[cfg(not(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))))]
 #[derive(Default)]
 #[doc(hidden)] pub struct Native;
+
+#[cfg(test)]
+mod prime_tests {
+    use std::time::Duration;
+
+    use super::{Prime, REVEAL_PRIME_LIMIT};
+
+    #[test]
+    fn awaiting_occlusion_survives_spend_until_stopped_or_expired() {
+        let t0 = crate::time::now();
+        let mut prime = Prime::Steady;
+        assert!(!prime.presumes_at(t0));
+
+        prime.arm_window(t0);
+        assert!(prime.presumes_at(t0));
+        for _ in 0..10 {
+            prime.spend();
+        }
+        assert!(prime.presumes_at(t0 + (REVEAL_PRIME_LIMIT - Duration::from_millis(1))));
+        assert!(!prime.presumes_at(t0 + REVEAL_PRIME_LIMIT));
+        assert!(!prime.presumes_at(t0 + REVEAL_PRIME_LIMIT + Duration::from_millis(1)));
+
+        let mut stopped = Prime::Steady;
+        stopped.arm_window(t0);
+        stopped.stop();
+        assert_eq!(stopped, Prime::Steady);
+        assert!(!stopped.presumes_at(t0));
+    }
+
+    #[test]
+    fn panel_frames_expires_after_two_spends_or_stop() {
+        let t0 = crate::time::now();
+        let mut prime = Prime::Steady;
+        prime.arm_panel();
+        assert_eq!(prime, Prime::PanelFrames { left: 2 });
+        assert!(prime.presumes_at(t0));
+        assert!(prime.presumes());
+        prime.spend();
+        assert_eq!(prime, Prime::PanelFrames { left: 1 });
+        assert!(prime.presumes_at(t0 + Duration::from_secs(60)));
+        prime.spend();
+        assert_eq!(prime, Prime::Steady);
+        assert!(!prime.presumes_at(t0));
+        prime.spend();
+        assert_eq!(prime, Prime::Steady);
+
+        let mut panel = Prime::launching();
+        assert_eq!(panel, Prime::PanelFrames { left: 2 });
+        panel.stop();
+        assert_eq!(panel, Prime::Steady);
+        panel.arm();
+        assert_eq!(panel, Prime::PanelFrames { left: 2 });
+        panel.stop();
+        assert_eq!(panel, Prime::Steady);
+    }
+}

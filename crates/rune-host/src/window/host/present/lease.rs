@@ -405,7 +405,6 @@ impl<R: Send> PoseLeaseCore<R> {
             return false;
         }
 
-        let started_at = now();
         let acquired = match inner.resources.as_ref() {
             Some(res) => acquire(res),
             None => {
@@ -438,6 +437,7 @@ impl<R: Send> PoseLeaseCore<R> {
             }
         };
 
+        let started_at = now();
         if !inner.resources.as_ref().is_some_and(|res| encode(res, &drawable, &plan)) {
             drop(drawable);
             return inner.fail_revoke(&self.revoked, frame.frame_id, prev_state, prev_telemetry);

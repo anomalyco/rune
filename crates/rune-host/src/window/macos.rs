@@ -274,14 +274,15 @@ mod live {
             let hidden = launcher && !host.life.shown();
             let covered = (!launcher && !host.life.uncovered()) || l.minimized();
             if covered { return state.skip_covered(host); }
-            if !state.resizing && l.backing_off(crate::time::now()) { return Gate::Skip; }
+            let now = crate::time::now();
+            if !state.resizing && l.backing_off(now) { return Gate::Skip; }
             let Some(l) = host.win.as_mut() else { return Gate::Skip };
             l.timer_frame.drawn();
             let mut presumed_shown = false;
             if !hidden {
                 if !l.natively_occluded() {
                     l.native.prime.stop();
-                } else if !l.native.prime.presumes() {
+                } else if !l.native.prime.presumes_at(now) {
                     host.meter.skipped();
                     state.frame_scope.end();
                     host.missed_frame(Missed::Occluded, false);

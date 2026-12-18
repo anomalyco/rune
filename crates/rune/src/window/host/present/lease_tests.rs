@@ -985,3 +985,46 @@ fn mixed_drain_preserves_latched_input_post_latch_arrival_and_pending_metadata()
     assert_eq!(frames[5].input_to_frame(), Some(Duration::from_millis(12)));
     assert_eq!(*obs_seqs.borrow(), vec![2, 3, 4]);
 }
+
+#[test]
+fn pose_only_encode_ms_excludes_drawable_acquire_wait() {
+    let base = crate::time::now();
+    let ms = |n| base + Duration::from_millis(n);
+    let clock = AtomicU64::new(0);
+    let lease = new_lease(available_lease_permits(0));
+    let frame = make_frame(2, 0.1, 37.0, true);
+    let _ = lease.on_frame(
+        &frame,
+        || ms(clock.load(Ordering::Relaxed)),
+        |()| {
+            clock.fetch_add(11, Ordering::Relaxed);
+            LeaseAcquireResult::Ready(((), Some(11)))
+        },
+        |(), &(), _| {
+            clock.fetch_add(2, Ordering::Relaxed);
+            true
+        },
+        |(), ()| {
+            clock.fetch_add(3, Ordering::Relaxed);
+        },
+    );
+    let frames: Rc<RefCell<Vec<FrameEncoded>>> = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&frames);
+    let mut reports = FrameReports::with_presented_seq(
+        Some(Box::new(move |f| sink.borrow_mut().push(f.clone()))),
+        true,
+        Some("main"),
+    );
+    let mut presented = FramePresentReports::new(None, Some("main"));
+    let mut batch = LeaseDrainBatch::default();
+    lease.drain_into(&mut batch);
+    apply_lease_drain_records(&mut batch, &mut reports, &mut presented, None);
+    let frames = frames.borrow();
+    assert_eq!(frames.len(), 1);
+    let f = &frames[0];
+    assert_eq!(f.started(), Some(ms(11)));
+    assert_eq!(f.at(), ms(13));
+    assert_eq!(f.present_returned(), Some(ms(16)));
+    assert_eq!(f.update_ms(), Some(0.0));
+    assert_eq!(f.encode_ms(), Some(2.0));
+}

@@ -224,7 +224,7 @@ impl FrameHost for WindowFrame<'_> {
         if !hidden {
             if !l.natively_occluded() {
                 l.native.prime.stop();
-            } else if !l.native.prime.presumes() {
+            } else if !l.native.prime.presumes_at(gate_now) {
                 self.host.meter.skipped();
                 self.state.frame_scope.end();
                 self.host.missed_frame(Missed::Occluded, false);
@@ -245,7 +245,7 @@ impl FrameHost for WindowFrame<'_> {
         let deferred = l.timer_frame.quiet()
             && !hidden
             && !self.resizing
-            && !l.native.prime.presumes()
+            && !l.native.prime.presumes_at(gate_now)
             && l.native
                 .pacing
                 .as_ref()
@@ -263,7 +263,7 @@ impl FrameHost for WindowFrame<'_> {
             }
             (None, false)
         } else if l.native.pacing.is_some() {
-            if l.native.prime.presumes() && l.native.pacing.as_ref().is_some_and(|p| !p.paced()) {
+            if l.native.prime.presumes_at(gate_now) && !l.paced() {
                 if let Some(pacing) = &mut l.native.pacing {
                     pacing.consume_urgent();
                 }
@@ -312,7 +312,7 @@ impl FrameHost for WindowFrame<'_> {
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let urgent_admitted = false;
         #[cfg(target_os = "macos")]
-        let shown = if !hidden && l.native.prime.presumes() {
+        let shown = if !hidden && l.native.prime.presumes_at(gate_now) {
             // A frame drawn while AppKit still launches the app isn't counted: AppKit says
             // nothing of the window until its own launch work is done, and the frames right
             // after it presume as those of a window made after the launch do.
