@@ -35,6 +35,36 @@ pub(crate) fn should_clear_stale_system_cover(
     life.shown() && life.covered_by(Cover::System) && !natively_occluded && !minimized
 }
 
+/// Reconciles a delivered macOS `WindowEvent::Occluded` against live AppKit state so a stale
+/// re-entrantly deferred `Occluded(true)` cannot re-cover a window that is already visible and
+/// unminimized, while still honoring `Occluded(true)` during `windowDidMiniaturize:` before
+/// `occlusionState` clears.
+#[cfg(any(target_os = "macos", test))]
+#[inline]
+pub(crate) const fn resolve_macos_occluded(
+    reported_occluded: bool,
+    natively_occluded: bool,
+    minimized: bool,
+) -> bool {
+    reported_occluded && (natively_occluded || minimized)
+}
+
+/// Whether `Host::on_focus_prologue` on macOS should arm one bounded `OCCLUDED_RETRY` probe after
+/// `Focused(true)` could not immediately clear `Cover::System` (for example while
+/// `NSWindow.isMiniaturized` stays true mid-deminiaturize or before `occlusionState` updates).
+/// `Host::draw_inner` probes once without re-arming when still covered, so a genuinely occluded
+/// window never spins an idle timer.
+#[cfg(any(target_os = "macos", test))]
+#[inline]
+pub(crate) fn should_arm_macos_focus_cover_probe(
+    recovered: bool,
+    launcher: bool,
+    life: crate::window::state::Life,
+    has_backoff: bool,
+) -> bool {
+    !recovered && !launcher && life.covered_by(Cover::System) && !has_backoff
+}
+
 /// Action to take at the end of macOS [`Host::on_resized`] once the surface and runtime viewport
 /// have been updated for a non-zero resize.
 #[cfg_attr(not(any(target_os = "macos", test, feature = "test-hooks")), allow(dead_code))]
@@ -642,7 +672,9 @@ impl Host {
 
 #[cfg(test)]
 mod tests {
-    use super::should_clear_stale_system_cover;
+    use super::{
+        resolve_macos_occluded, should_arm_macos_focus_cover_probe, should_clear_stale_system_cover,
+    };
     use crate::window::state::{Cover, Life};
 
     #[test]
@@ -677,5 +709,44 @@ mod tests {
         let mut finished = life;
         finished.finish();
         assert!(!should_clear_stale_system_cover(finished, false, false));
+    }
+
+    #[test]
+    fn resolve_macos_occluded_rejects_stale_true_when_visible_and_unminimized() {
+        // Stale deferred Occluded(true) after restore completed must not re-cover the window.
+        assert!(!resolve_macos_occluded(true, false, false));
+        // Genuine occlusion or windowDidMiniaturize: (even before occlusionState drops) stays true.
+        assert!(resolve_macos_occluded(true, true, false));
+        assert!(resolve_macos_occluded(true, false, true));
+        assert!(resolve_macos_occluded(true, true, true));
+        // Uncover always passes through, including while isMiniaturized lingers on deminiaturize.
+        for occluded in [false, true] {
+            for minimized in [false, true] {
+                assert!(!resolve_macos_occluded(false, occluded, minimized));
+            }
+        }
+    }
+
+    #[test]
+    fn macos_focus_cover_probe_arms_once_for_unrecovered_system_cover() {
+        let mut life = Life::Unopened;
+        life.show();
+        assert!(!should_arm_macos_focus_cover_probe(false, false, life, false));
+
+        life.cover(Cover::Surface, true);
+        assert!(!should_arm_macos_focus_cover_probe(false, false, life, false));
+
+        life.cover(Cover::System, true);
+        assert!(should_arm_macos_focus_cover_probe(false, false, life, false));
+        assert!(!should_arm_macos_focus_cover_probe(true, false, life, false));
+        assert!(!should_arm_macos_focus_cover_probe(false, true, life, false));
+        assert!(!should_arm_macos_focus_cover_probe(false, false, life, true));
+
+        let mut hidden = life;
+        hidden.hide(|| 1);
+        assert!(!should_arm_macos_focus_cover_probe(false, false, hidden, false));
+        let mut finished = life;
+        finished.finish();
+        assert!(!should_arm_macos_focus_cover_probe(false, false, finished, false));
     }
 }

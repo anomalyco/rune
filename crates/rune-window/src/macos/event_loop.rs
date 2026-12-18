@@ -180,6 +180,7 @@ impl RunLoop {
                 block.as_raw(),
             );
         }
+        self.wakeup();
     }
 }
 

@@ -109,7 +109,12 @@ impl Host {
             #[cfg(target_os = "windows")]
             h.sighted();
             #[cfg(target_os = "macos")]
-            h.drain_macos_quick_look();
+            {
+                if h.life.covered_by(crate::window::state::Cover::System) && !h.life.finished() {
+                    let _ = h.recover_stale_macos_system_cover();
+                }
+                h.drain_macos_quick_look();
+            }
             h.on_cursor_moved_inner(position, true);
             h.publish();
             #[cfg(target_os = "windows")]
