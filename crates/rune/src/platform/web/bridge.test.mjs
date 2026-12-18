@@ -15226,3 +15226,148 @@ test('shadow DOM activeElement resolves across select, copy, sync mirror focus, 
         bridge.destroy(h);
     }
 });
+
+test('focusA11y clears all stale syncFieldA11y ARIA attributes from activeText when moving to proxy controls', () => {
+    const { h } = setup();
+    try {
+        const staleAttrs = [
+            'aria-description',
+            'aria-roledescription',
+            'aria-disabled',
+            'aria-readonly',
+            'aria-invalid',
+            'aria-required',
+            'aria-placeholder',
+            'aria-current',
+            'aria-keyshortcuts',
+            'aria-multiline',
+            'data-testid',
+        ];
+        const richTextbox = {
+            o: 'textbox',
+            t: 'Email',
+            d: 'Enter a valid email address',
+            rd: 'email input',
+            dis: true,
+            ro: true,
+            inv: true,
+            rq: true,
+            ph: 'ada@example.com',
+            ac: 'both',
+            cu: 'true',
+            ks: 'Control+E',
+            ml: true,
+            ti: 'email-field',
+        };
+
+        // 1. Textarea -> editable combobox option (activeText stays focused and owns aria-activedescendant).
+        bridge.focusA11y(h, JSON.stringify(richTextbox));
+        for (const attr of staleAttrs) {
+            assert.notEqual(h.textarea.getAttribute(attr), null, `expected ${attr} on focused textarea`);
+        }
+        assert.equal(h.textarea.getAttribute('aria-autocomplete'), 'both');
+
+        bridge.focusA11y(h, JSON.stringify({ o: 'option', t: 'Apple', f: 'Search fruit', fac: 'list', te: true }));
+        assert.equal(h.textarea.getAttribute('aria-label'), 'Search fruit');
+        assert.equal(h.textarea.getAttribute('aria-autocomplete'), 'list');
+        for (const attr of staleAttrs) {
+            assert.equal(h.textarea.getAttribute(attr), null, `stale ${attr} leaked onto textarea`);
+        }
+
+        // 2. Textarea -> plain canvas button (also clears f.fti and aria-autocomplete, resets label).
+        bridge.focusA11y(h, JSON.stringify(richTextbox));
+        bridge.focusA11y(h, JSON.stringify({ o: 'button', t: 'Submit' }));
+        assert.equal(h.textarea.getAttribute('aria-label'), 'Text input');
+        assert.equal(h.textarea.getAttribute('aria-autocomplete'), null);
+        for (const attr of staleAttrs) {
+            assert.equal(h.textarea.getAttribute(attr), null, `stale ${attr} leaked onto textarea on button focus`);
+        }
+
+        // 3. Single-line <input> -> editable searchbox proxy (preserves fti/fac overrides when supplied).
+        h.field = h.input;
+        bridge.focusA11y(h, JSON.stringify({ ...richTextbox, ml: false }));
+        assert.equal(h.input.getAttribute('aria-invalid'), 'true');
+        assert.equal(h.input.getAttribute('aria-required'), 'true');
+        bridge.focusA11y(h, JSON.stringify({ o: 'searchbox', t: 'Filter', f: 'Filter', te: true, fti: 'filter-box' }));
+        assert.equal(h.input.getAttribute('aria-label'), 'Filter');
+        assert.equal(h.input.getAttribute('data-testid'), 'filter-box');
+        assert.equal(h.input.getAttribute('aria-autocomplete'), null);
+        for (const attr of staleAttrs) {
+            if (attr === 'data-testid') continue;
+            assert.equal(h.input.getAttribute(attr), null, `stale ${attr} leaked onto input`);
+        }
+
+        // 4. Unchanged arrow-key navigation across combobox options keeps fti/aria-autocomplete without churning.
+        h.field = h.textarea;
+        bridge.focusA11y(h, JSON.stringify({ o: 'option', t: 'Alpha', f: 'Commands', fac: 'list', fti: 'cmd', te: true }));
+        let acWrites = 0;
+        let tiWrites = 0;
+        const origSet = h.textarea.setAttribute.bind(h.textarea);
+        const origRemove = h.textarea.removeAttribute.bind(h.textarea);
+        h.textarea.setAttribute = (k, v) => { if (k === 'aria-autocomplete') acWrites++; if (k === 'data-testid') tiWrites++; return origSet(k, v); };
+        h.textarea.removeAttribute = k => { if (k === 'aria-autocomplete') acWrites++; if (k === 'data-testid') tiWrites++; return origRemove(k); };
+        bridge.focusA11y(h, JSON.stringify({ o: 'option', t: 'Beta', f: 'Commands', fac: 'list', fti: 'cmd', te: true }));
+        assert.equal(acWrites, 0, 'unchanged aria-autocomplete must not churn DOM');
+        assert.equal(tiWrites, 0, 'unchanged data-testid must not churn DOM');
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('applyA11yItem clears stale textContent/_sig on noContent transitions and stale main tabindex', () => {
+    const { h } = setup();
+    try {
+        // 1. Reused div transitioning from non-automation textbox to image/group clears old text and _sig.
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'textbox', p: '#0/slot', r: [0, 0, 120, 24], o: 'textbox', t: 'Note', v: 'draft value' },
+        ]));
+        const slot = h.a11yNodes.get('div:#0/slot');
+        assert.equal(slot.textContent, 'draft value');
+
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [{ k: 'image', p: '#0/slot', r: [0, 0, 120, 24], t: 'Preview' }],
+        }));
+        assert.equal(h.a11yNodes.get('div:#0/slot'), slot);
+        assert.equal(slot.getAttribute('role'), 'img');
+        assert.equal(slot.getAttribute('aria-label'), 'Preview');
+        assert.equal(slot.textContent, '', 'stale textbox text must be cleared on image transition');
+
+        // Reverting back to textbox with the identical value must repopulate textContent.
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [{ k: 'textbox', p: '#0/slot', r: [0, 0, 120, 24], o: 'textbox', t: 'Note', v: 'draft value' }],
+        }));
+        assert.equal(slot.textContent, 'draft value');
+
+        // Transitioning from textbox to a scrolled group clears stale text without dropping _scrollContent.
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [
+                { k: 'group', p: '#0/slot', r: [0, 0, 120, 80], sc: [0, 12] },
+                { k: 'text', p: '#0/slot/0', r: [0, 0, 100, 20], t: 'Child' },
+            ],
+            o: { 'div:#0/slot': ['p:#0/slot/0'] },
+        }));
+        assert.ok(slot._scrollContent, 'scroll content wrapper must survive textbox -> group transition');
+        assert.equal(slot.textContent, '', 'group host must not keep stale textbox textContent');
+        assert.equal(slot._scrollContent.firstElementChild?.textContent, 'Child');
+
+        // 2. Div losing role="main" while keeping its id clears the tabindex="-1" added for skip links.
+        bridge.syncA11y(h, JSON.stringify([
+            { k: 'group', p: '#0/pane', r: [0, 0, 300, 200], o: 'main', i: 'primary' },
+        ]));
+        const pane = h.a11yNodes.get('div:#0/pane');
+        assert.equal(pane.getAttribute('tabindex'), '-1');
+
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [{ k: 'group', p: '#0/pane', r: [0, 0, 300, 200], o: 'region', i: 'primary' }],
+        }));
+        assert.equal(pane.getAttribute('role'), 'region');
+        assert.equal(pane.getAttribute('id'), 'primary');
+        assert.equal(pane.getAttribute('tabindex'), null, 'stale tabindex="-1" must clear when leaving role=main');
+    } finally {
+        bridge.destroy(h);
+    }
+});

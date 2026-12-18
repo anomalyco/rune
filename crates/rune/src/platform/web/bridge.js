@@ -4930,11 +4930,16 @@ function applyA11yItem(h, el, item, tag, origin) {
     if (item.i) el.id = item.i; else el.removeAttribute('id');
     if (tag === 'main' || item.o === 'main') {
         if (item.i) {
+            el._mainTabIndex = true;
             el.tabIndex = -1;
-            if (el.getAttribute('tabindex') !== '-1') el.setAttribute('tabindex', '-1');
-        } else if (el.getAttribute('tabindex') === '-1') {
-            el.removeAttribute('tabindex');
+            setAttrIfChanged(el, 'tabindex', '-1');
+        } else {
+            delete el._mainTabIndex;
+            if (el.getAttribute('tabindex') === '-1') el.removeAttribute('tabindex');
         }
+    } else if (el._mainTabIndex) {
+        delete el._mainTabIndex;
+        if (item.k !== 'textbox' && el.getAttribute('tabindex') === '-1') el.removeAttribute('tabindex');
     }
     if (item.ti) {
         if (el.getAttribute(h.testIdAttr) !== item.ti) el.setAttribute(h.testIdAttr, item.ti);
@@ -5097,6 +5102,13 @@ function applyA11yItem(h, el, item, tag, origin) {
         if (el.getAttribute('data-rune-scroll-x') !== null) el.removeAttribute('data-rune-scroll-x');
         if (el._path && h.scrollEls.get(el._path) === el) { h.scrollEls.delete(el._path); el._path = undefined; }
     }
+    const container = item.k === 'group' || item.k === 'scroll_x';
+    const noContent = container || item.k === 'image' || item.k === 'progressbar' || !!el._autoTextbox;
+    if (noContent && el._sig !== undefined) {
+        delete el._sig;
+        el.replaceChildren();
+        el.textContent = '';
+    }
     syncScrollContent(el, item.k === 'group' ? item.sc : null);
     if (el._autoTextbox) {
         el._secure = !!item.sec;
@@ -5119,8 +5131,6 @@ function applyA11yItem(h, el, item, tag, origin) {
             finally { h.syncing = prevSync; }
         }
     }
-    const container = item.k === 'group' || item.k === 'scroll_x';
-    const noContent = container || item.k === 'image' || item.k === 'progressbar' || !!el._autoTextbox;
     const content = (combobox || textbox) ? (item.v ?? '') : rangeControl ? '' : (item.t ?? '');
     const sig = noContent ? '' : item.u?.length ? `${item.dis ? '1' : '0'}:${JSON.stringify(item.u)}` : content;
     if (!noContent && el._sig !== sig) {
@@ -5138,7 +5148,7 @@ function applyA11yItem(h, el, item, tag, origin) {
 
 function setFieldLabel(h, field, explicitLabel, fallbackLabel) {
     const usesFallback = !explicitLabel;
-    field.setAttribute('aria-label', usesFallback ? fallbackLabel : explicitLabel);
+    setAttrIfChanged(field, 'aria-label', usesFallback ? fallbackLabel : explicitLabel);
     if (field === h.textarea) h.textareaUsesFallback = usesFallback;
     else if (field === h.input) h.inputUsesFallback = usesFallback;
     else if (field === h.password) h.passwordUsesFallback = usesFallback;
@@ -5499,8 +5509,8 @@ function syncFocusWrappers(h, f) {
     }
 }
 
-function syncFieldA11y(h, field, f, defaultLabel) {
-    setFieldLabel(h, field, f && f.t ? f.t : '', defaultLabel);
+function syncFieldA11y(h, field, f, defaultLabel, { label = f?.t || '', ac = f?.ac || undefined, testId = f?.ti || undefined } = {}) {
+    setFieldLabel(h, field, label, defaultLabel);
     const attrs = [
         ['aria-description', f?.d || undefined],
         ['aria-roledescription', f?.rd || undefined],
@@ -5509,15 +5519,15 @@ function syncFieldA11y(h, field, f, defaultLabel) {
         ['aria-invalid', f?.inv ? 'true' : undefined],
         ['aria-required', f?.rq ? 'true' : undefined],
         ['aria-placeholder', f?.ph || undefined],
-        ['aria-autocomplete', f?.ac || undefined],
+        ['aria-autocomplete', ac],
         ['aria-current', f?.cu || undefined],
         ['aria-keyshortcuts', f?.ks || undefined],
         ['aria-multiline', field.tagName === 'TEXTAREA' && f ? (f.ml ? 'true' : 'false') : undefined],
-        [h.testIdAttr, f?.ti || undefined],
+        [h.testIdAttr, testId],
     ];
     for (const [name, value] of attrs) {
-        if (value === undefined) field.removeAttribute(name);
-        else field.setAttribute(name, value);
+        if (value === undefined) removeAttrIfPresent(field, name);
+        else setAttrIfChanged(field, name, value);
     }
 }
 
@@ -5632,15 +5642,15 @@ export function focusA11y(h, json) {
         setFocusProxyRect(h.focusProxies[h.focusTurn], f.r);
         return;
     }
+    const inactiveText = activeText === h.input ? h.textarea : h.input;
+    const taAc = (f.fac ?? (f.o === 'combobox' ? f.ac : undefined)) || undefined;
     syncFieldA11y(h, h.password, null, h.passwordInputLabel);
-    syncFieldA11y(h, activeText === h.input ? h.textarea : h.input, null, h.textInputLabel);
-    activeText.removeAttribute('aria-keyshortcuts');
-    setFieldLabel(h, activeText, fieldOwns && f.f ? f.f : '', h.textInputLabel);
-    if (f.fti) {
-        if (activeText.getAttribute(h.testIdAttr) !== f.fti) activeText.setAttribute(h.testIdAttr, f.fti);
-    } else if (activeText.getAttribute(h.testIdAttr) !== null) {
-        activeText.removeAttribute(h.testIdAttr);
-    }
+    syncFieldA11y(h, inactiveText, null, h.textInputLabel);
+    syncFieldA11y(h, activeText, null, h.textInputLabel, {
+        label: fieldOwns && f.f ? f.f : '',
+        ac: taAc,
+        testId: f.fti || undefined,
+    });
     syncFocusWrappers(h, f);
     clearFocusProxy(h.focusProxies[h.focusTurn]);
     h.focusTurn ^= 1;
@@ -5698,9 +5708,7 @@ export function focusA11y(h, json) {
         if (RANGE_ROLES.has(f.o)) el.setAttribute('aria-valuetext', f.v);
         else el.textContent = f.v;
     }
-    const inactiveText = activeText === h.input ? h.textarea : h.input;
     inactiveText.removeAttribute('aria-activedescendant');
-    inactiveText.removeAttribute('aria-autocomplete');
     syncFocusOwnership(h, owner);
     if (fieldOwns) {
         // Typing in a field whose highlighted row this is (combobox/palette): only the owning text
@@ -5711,9 +5719,6 @@ export function focusA11y(h, json) {
         activeText.removeAttribute('aria-activedescendant');
         h.canvas.setAttribute('aria-activedescendant', el.id);
     }
-    const taAc = f.fac ?? (f.o === 'combobox' ? f.ac : undefined);
-    if (taAc) activeText.setAttribute('aria-autocomplete', taAc);
-    else activeText.removeAttribute('aria-autocomplete');
     h.focusActive = true;
     h.focusSemSig = nextSemSig;
     h.focusOwner = owner;
