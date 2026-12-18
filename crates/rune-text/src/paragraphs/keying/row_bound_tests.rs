@@ -13,12 +13,12 @@ use super::super::lazy::{
     AsciiPairCache, AsciiRowBound, BreakGroupPlan, FixedWrapCfg, GROUP_MIN_BYTES,
     PAIR_TABLE_MIN_BYTES, ROW_BOUND_MARGIN, ROW_BOUND_MAX_BYTES, ROW_BOUND_MAX_MISSES,
     ROW_BOUND_MAX_SCALE, ROW_BOUND_MIN_SCALE, ROW_BOUND_MIN_SCAN_BYTES, UNSUPPORTED_BOUND,
-    WrapCacheCursor, WrapCacheLookup, WrapStage, take_group_first_hits, take_row_bound_builds,
-    take_row_bound_hits, take_row_bound_misses, with_row_bound_disabled,
+    WrapCacheCursor, WrapCacheLookup, WrapStage, take_row_bound_builds, take_row_bound_hits,
+    take_row_bound_misses, with_row_bound_disabled,
 };
 use super::super::*;
 use super::{
-    Found, LineScan, Runs, key_paragraphs, key_paragraphs_with_bounded,
+    Found, LineScan, Runs, key_paragraphs, key_paragraphs_with_bounded, take_group_first_hits,
 };
 
 const INTER: &[u8] = include_bytes!("../../../../rune/assets/Inter-Regular.ttf");
