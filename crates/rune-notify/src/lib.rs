@@ -486,6 +486,10 @@ pub fn serve_activations(clsid: &str) -> Result<(), String> {
 /// Windows: for a process COM started to take a toast's activation (`-ToastActivated` or
 /// `-Embedding` on its command line, from the registered `LocalServer32`): serves `clsid` and
 /// waits up to `timeout` for the activation, which it returns. Elsewhere None.
+///
+/// Apps using protocol-activated toasts ([`Identity::activation`]) should call [`adopt`] or
+/// [`register`] before calling `wait_activation`; protocol URLs arriving before a scheme is
+/// adopted (or with a mismatched/disallowed scheme) are rejected.
 pub fn wait_activation(clsid: &str, timeout: std::time::Duration) -> Option<Click> {
     #[cfg(target_os = "windows")]
     {

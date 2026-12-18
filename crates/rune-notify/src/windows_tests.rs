@@ -904,14 +904,24 @@ fn toast_key_and_group_enforce_64_utf16_code_unit_winrt_hstring_limit() {
 #[test]
 fn parse_activation_args_handles_protocol_urls_and_button_queries() {
     let url = "OpenCode://Notification/run-ses_1?session=ses_1&server=sidecar&window=w1";
-    let click = parse_activation_args(url, vec![("input.reply".into(), "ok".into())]);
+    let click = parse_activation_args(
+        url,
+        Some("opencode"),
+        vec![("input.reply".into(), "ok".into())],
+    )
+    .expect("matching adopted scheme parses protocol link");
     assert_eq!(click.id, "run-ses_1");
     assert_eq!(click.get("session"), Some("ses_1"));
     assert_eq!(click.get("server"), Some("sidecar"));
     assert_eq!(click.get("input.reply"), Some("ok"));
-    assert!(parse_protocol_click(url, Some("opencode")).is_some());
-    assert!(parse_protocol_click(url, Some("other")).is_none());
-    let btn = parse_activation_args("rune.action=once&rune.id=req-9&session=ses_9", Vec::new());
+    assert!(parse_protocol_click(url, "opencode").is_some());
+    assert!(parse_protocol_click(url, "other").is_none());
+    let btn = parse_activation_args(
+        "rune.action=once&rune.id=req-9&session=ses_9",
+        None,
+        Vec::new(),
+    )
+    .expect("query-encoded button args parse without scheme");
     assert_eq!(btn.id, "req-9");
     assert_eq!(btn.action(), Some("once"));
     assert_eq!(btn.get("session"), Some("ses_9"));

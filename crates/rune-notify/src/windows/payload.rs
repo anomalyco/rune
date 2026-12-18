@@ -1,12 +1,12 @@
 //! Toast XML, protocol links, and their percent-encoded activation arguments.
 
-use super::{SCHEME, activator};
+use super::activator;
 use crate::windows_format;
 use crate::{Click, Notification};
 
 pub(crate) fn click_from_url(url: &str) -> Option<Click> {
-    let scheme = SCHEME.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
-    windows_format::parse_protocol_click(url, Some(&scheme))
+    let scheme = super::scheme()?;
+    windows_format::parse_protocol_click(url, &scheme)
 }
 
 /// The toast's XML without per-notification image overrides.

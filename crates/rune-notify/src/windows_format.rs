@@ -582,46 +582,94 @@ fn unpercent(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Standard web, script, file, and messaging schemes that are never accepted as Windows toast
+/// protocol-activation schemes, even if supplied as `expected_scheme`.
+const DISALLOWED_ACTIVATION_SCHEMES: &[&str] = &[
+    "about",
+    "blob",
+    "data",
+    "file",
+    "ftp",
+    "http",
+    "https",
+    "javascript",
+    "mailto",
+    "vbscript",
+    "ws",
+    "wss",
+];
+
+/// Returns whether `scheme` is a valid custom URL scheme allowed for toast protocol activation.
+pub(crate) fn is_valid_activation_scheme(scheme: &str) -> bool {
+    is_valid_scheme(scheme)
+        && !DISALLOWED_ACTIVATION_SCHEMES
+            .iter()
+            .any(|blocked| scheme.eq_ignore_ascii_case(blocked))
+}
+
 /// Parses a protocol-activated notification link (`<scheme>://notification/<id>?<info>`).
 ///
-/// When `expected_scheme` is `Some`, the URL's scheme must match ASCII case-insensitively.
+/// Requires `expected_scheme` to be a valid custom activation scheme (never a standard web,
+/// script, file, or messaging scheme) and matches the URL's scheme ASCII case-insensitively.
 /// The `notification` host is matched ASCII case-insensitively to tolerate shell normalization.
-pub(crate) fn parse_protocol_click(url: &str, expected_scheme: Option<&str>) -> Option<Click> {
+/// Rejects empty notification IDs, extra path segments, raw or percent-encoded path separators
+/// (`/` and `\`), fragment markers (`#`), NUL bytes, and `.` / `..` traversal components.
+pub(crate) fn parse_protocol_click(url: &str, expected_scheme: &str) -> Option<Click> {
+    if !is_valid_activation_scheme(expected_scheme) {
+        return None;
+    }
     let (head, rest) = url.trim().split_once("://")?;
-    if !is_valid_scheme(head) || expected_scheme.is_some_and(|s| !head.eq_ignore_ascii_case(s)) {
+    if !head.eq_ignore_ascii_case(expected_scheme) {
         return None;
     }
     let rest = rest
         .get(..LINK_HOST.len())
         .filter(|h| h.eq_ignore_ascii_case(LINK_HOST))
         .and_then(|_| rest[LINK_HOST.len()..].strip_prefix('/'))?;
-    let (id, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let (raw_path, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let raw_id = raw_path.strip_suffix('/').unwrap_or(raw_path);
+    if raw_id.is_empty() || raw_id.contains(['/', '\\', '#']) {
+        return None;
+    }
+    let id = unpercent(raw_id);
+    if id.is_empty() || matches!(id.as_str(), "." | "..") || id.contains(['/', '\\', '\0']) {
+        return None;
+    }
     Some(Click {
-        id: unpercent(id.trim_end_matches('/')),
+        id,
         info: decode_args(query),
     })
 }
 
 /// Parses `INotificationActivationCallback::Activate` arguments and appends user-input values.
 ///
-/// Checks protocol-link form first so a toast carrying `<scheme>://notification/<id>?...` is
-/// not mangled into a bogus `<scheme>://notification/<id>?<first-key>` pair (encoded query
-/// arguments percent-encode `:` and `/`, so they never match `://notification/`).
-pub(crate) fn parse_activation_args(args: &str, inputs: Vec<(String, String)>) -> Click {
-    let mut click = match parse_protocol_click(args, None) {
-        Some(click) => click,
-        None => {
-            let info = decode_args(args);
-            let id = info
-                .iter()
-                .find(|(k, _)| k == ARG_ID)
-                .map(|(_, v)| v.clone())
-                .unwrap_or_default();
-            Click { id, info }
-        }
+/// Any `args` in `<scheme>://...` URL form (no `=` or `&` before `"://"`) is parsed strictly via
+/// [`parse_protocol_click`] against the caller's adopted `expected_scheme` (encoded query
+/// arguments produced by [`encode_args_into`] percent-encode `:` and `/`, so they never match).
+/// Returns `None` when a protocol link arrives without an adopted `expected_scheme`, with a
+/// mismatched or disallowed scheme, or with an invalid notification path.
+pub(crate) fn parse_activation_args(
+    args: &str,
+    expected_scheme: Option<&str>,
+    inputs: Vec<(String, String)>,
+) -> Option<Click> {
+    let mut click = if args
+        .trim()
+        .split_once("://")
+        .is_some_and(|(head, _)| !head.contains(['=', '&']))
+    {
+        parse_protocol_click(args, expected_scheme?)?
+    } else {
+        let info = decode_args(args);
+        let id = info
+            .iter()
+            .find(|(k, _)| k == ARG_ID)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        Click { id, info }
     };
     click.info.extend(inputs);
-    click
+    Some(click)
 }
 
 /// Win32 foreground-activation primitives exercised by [`raise_window`].
@@ -673,6 +721,8 @@ pub(crate) fn raise_window<O: ForegroundOps>(ops: &mut O) -> bool {
     ops.set_foreground()
 }
 
+#[cfg(test)]
+mod activation_tests;
 #[cfg(test)]
 #[path = "windows_tests.rs"]
 mod tests;

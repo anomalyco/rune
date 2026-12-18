@@ -76,6 +76,10 @@ fn app_id() -> Option<String> {
     APP_ID.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+pub(super) fn scheme() -> Option<String> {
+    SCHEME.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 pub(super) fn registered() -> bool {
     app_id().is_some()
 }
@@ -312,7 +316,12 @@ fn handle_activate(
             };
             (args, inputs)
         };
-        let click = windows_format::parse_activation_args(&args, inputs);
+        let expected_scheme = scheme();
+        let Some(click) =
+            windows_format::parse_activation_args(&args, expected_scheme.as_deref(), inputs)
+        else {
+            return;
+        };
         match once.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             Some(tx) => {
                 tx.send(click).ok();
