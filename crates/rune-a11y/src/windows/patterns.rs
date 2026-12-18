@@ -23,7 +23,7 @@ use super::util::{
     QueuedEvent, StringBuffer, element_not_available, element_not_enabled, invalid_operation,
     not_supported, safe_array_from_com_slice,
 };
-use super::wrapper::{NodeWrapper, enqueue_property_change, long_value_unchanged};
+use super::wrapper::{NodeWrapper, enqueue_property_change, long_value_unchanged, value_pattern_forbidden};
 
 /// # Safety
 /// `*this` must be a non-null slot-`SLOT` interface pointer inside a live `PlatformNodeCom` that
@@ -123,6 +123,9 @@ impl PlatformNode {
 
     pub(super) fn set_value(&self, text: String) -> ComResult<()> {
         self.do_complex_action(move |node, target_node, target_tree| {
+            if value_pattern_forbidden(node.role()) {
+                return Err(not_supported());
+            }
             if node.is_disabled() || node.is_read_only() {
                 return Err(element_not_enabled());
             }
@@ -296,13 +299,26 @@ unsafe extern "system" fn value_get_value(this: *mut c_void, ret_val: *mut BSTR)
             }
             let mut buffer = StringBuffer::acquire();
             let mut wrapper = NodeWrapper { node: &node, string_buffer: &mut buffer };
+            if !wrapper.is_value_pattern_supported() {
+                return Err(not_supported());
+            }
             Ok(wrapper.value().to_bstr()?.into_raw())
         })
     };
     // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
     unsafe { com_out_ptr(this, ret_val, ptr::null(), body) }
 }
-prop_getter!(value_is_read_only, 5, UIA_ValuePatternId, is_read_only, bool);
+unsafe extern "system" fn value_is_read_only(this: *mut c_void, ret_val: *mut BOOL) -> HResult {
+    let body = || {
+        // SAFETY: `this` is non-null slot 5 of a live `PlatformNodeCom`.
+        read_pattern_prop(unsafe { node_at_slot::<5>(&this) }, UIA_ValuePatternId, |w| {
+            w.is_value_pattern_supported().then(|| i32::from(w.is_read_only()))
+        })?
+        .ok_or_else(not_supported)
+    };
+    // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
+    unsafe { com_out_ptr(this, ret_val, 0, body) }
+}
 
 // Slot 6: IRangeValueProvider
 pub(crate) static VTBL_RANGE_VALUE: IRangeValueProviderVtbl = IRangeValueProviderVtbl {

@@ -21,6 +21,7 @@ use super::com::{
 use super::node::{PlatformNode, PlatformNodeCom, VTBL_SIMPLE, com_out_ptr};
 use super::table_scroll::providers_safe_array;
 use super::text::PlatformRange;
+use super::embedded::DocEndpoint;
 use super::text_move::{State, uia_catch};
 use super::util::{element_not_available, invalid_arg, safe_array_from_com_slice};
 
@@ -64,7 +65,12 @@ fn range_state_from_child(root: NodeRef<'_>, child: &NodeRef<'_>) -> ComResult<S
     if let Some((first, last)) = child_text_run_span(root.id(), child) {
         Ok(State::Runs(span_range(root, first, last).downgrade()))
     } else if super::embedded::is_embedded_object(&root, child) {
-        Ok(State::Embedded { root: root.id(), child: child.id(), start: 0, end: 1 })
+        Ok(State::Mixed {
+            root: root.id(),
+            start: DocEndpoint::Embedded { child: child.id(), offset: 0 },
+            end: DocEndpoint::Embedded { child: child.id(), offset: 1 },
+            empty_runs: false,
+        })
     } else {
         let range = insertion_range(root, child).ok_or_else(element_not_available)?;
         Ok(State::Runs(range.downgrade()))
@@ -140,7 +146,7 @@ pub(super) fn is_strict_descendant_in_text_scope(node: &NodeRef<'_>, root_id: No
     false
 }
 
-fn child_text_run_span<'a>(
+pub(super) fn child_text_run_span<'a>(
     root_id: NodeId,
     child: &NodeRef<'a>,
 ) -> Option<(NodeRef<'a>, NodeRef<'a>)> {
@@ -180,7 +186,7 @@ pub(super) fn insertion_range<'a>(root: NodeRef<'a>, child: &NodeRef<'a>) -> Opt
         .or_else(|| (root.role() == Role::Document).then(|| root.document_range()))
 }
 
-fn included_ancestors_to_root(run: &NodeRef<'_>, root_id: NodeId) -> Vec<NodeId> {
+pub(super) fn included_ancestors_to_root(run: &NodeRef<'_>, root_id: NodeId) -> Vec<NodeId> {
     if run.id() == root_id {
         return vec![root_id];
     }
@@ -432,7 +438,7 @@ unsafe extern "system" fn text_child_get_range(
 
 impl PlatformRange {
     pub(super) fn get_enclosing_element(&self) -> ComResult<ComPtr<IRawElementProviderSimple>> {
-        if let Some(res) = self.embedded_enclosing() {
+        if let Some(res) = self.mixed_enclosing() {
             return res;
         }
         if self.is_long() {
@@ -450,7 +456,7 @@ impl PlatformRange {
     }
 
     pub(super) fn get_children(&self) -> ComResult<*mut SAFEARRAY> {
-        if let Some(res) = self.embedded_children() {
+        if let Some(res) = self.mixed_children() {
             return res;
         }
         if self.is_long() {
@@ -460,61 +466,64 @@ impl PlatformRange {
             let context = self.upgrade_context()?;
             let tree = context.read_tree();
             let range = self.upgrade_for_read(&tree)?;
-            if range.is_degenerate() {
-                return safe_array_from_com_slice(&[]);
-            }
-            let root = *range.node();
-            let root_id = root.id();
-            let enclosing_id = enclosing_element_id(&range);
-            let enclosing = tree.node_by_id(enclosing_id).unwrap_or(root);
-            let start_pos = range.start().biased_to_start();
-            let end_pos = range.end().biased_to_end();
-            let start_run = *start_pos.inner_node();
-            let end_run = *end_pos.inner_node();
-            let start_idx = start_pos.inner.character_index;
-            let end_idx = end_pos.inner.character_index;
-            let start_key = (start_run.relative_index_path(root_id), start_idx);
-            let end_key = (end_run.relative_index_path(root_id), end_idx);
-            if start_key >= end_key {
-                return safe_array_from_com_slice(&[]);
-            }
-            let (at_start, at_end) =
-                container_text_run_span(root_id, &enclosing).map_or((false, false), |(f, l)| {
-                    (
-                        start_run.id() == f.id() && start_idx == 0,
-                        end_run.id() == l.id() && end_idx == l.data().character_lengths().len(),
-                    )
-                });
-            let mut ids = Vec::new();
-            for child in enclosing.filtered_children(&filter) {
-                let cid = child.id();
-                if cid == root_id || cid == enclosing_id || child.role() == Role::TextRun {
-                    continue;
-                }
-                let included = if let Some((first, last)) = child_text_run_span(root_id, &child) {
-                    let c_start = (first.relative_index_path(root_id), 0);
-                    let c_end = (
-                        last.relative_index_path(root_id),
-                        last.data().character_lengths().len(),
-                    );
-                    if c_start < c_end {
-                        // Per Win32 `ITextRangeProvider::GetChildren`, include child elements of
-                        // the enclosing element partially or completely contained in the range.
-                        start_key < end_key && c_start < end_key && c_end > start_key
-                    } else {
-                        start_key < end_key
-                            && (at_start || start_key.0 <= c_start.0)
-                            && (at_end || c_start.0 <= end_key.0)
-                    }
-                } else {
-                    let c_path = child.relative_index_path(root_id);
-                    (at_start || start_key.0 <= c_path) && (at_end || c_path <= end_key.0)
-                };
-                if included {
-                    ids.push(cid);
-                }
-            }
-            providers_safe_array(&context, ids)
+            get_children_for_range(&tree, &range, &context)
         })
     }
+}
+
+pub(super) fn get_children_for_range(
+    tree: &crate::A11yTree,
+    range: &TextRange<'_>,
+    context: &Arc<super::context::Context>,
+) -> ComResult<*mut SAFEARRAY> {
+    if range.is_degenerate() {
+        return safe_array_from_com_slice(&[]);
+    }
+    let root = *range.node();
+    let root_id = root.id();
+    let enclosing_id = enclosing_element_id(range);
+    let enclosing = tree.node_by_id(enclosing_id).unwrap_or(root);
+    let start_pos = range.start().biased_to_start();
+    let end_pos = range.end().biased_to_end();
+    let start_run = *start_pos.inner_node();
+    let end_run = *end_pos.inner_node();
+    let start_idx = start_pos.inner.character_index;
+    let end_idx = end_pos.inner.character_index;
+    let start_key = (start_run.relative_index_path(root_id), start_idx);
+    let end_key = (end_run.relative_index_path(root_id), end_idx);
+    if start_key >= end_key {
+        return safe_array_from_com_slice(&[]);
+    }
+    let (at_start, at_end) =
+        container_text_run_span(root_id, &enclosing).map_or((false, false), |(f, l)| {
+            (
+                start_run.id() == f.id() && start_idx == 0,
+                end_run.id() == l.id() && end_idx == l.data().character_lengths().len(),
+            )
+        });
+    let mut ids = Vec::new();
+    for child in enclosing.filtered_children(&filter) {
+        let cid = child.id();
+        if cid == root_id || cid == enclosing_id || child.role() == Role::TextRun {
+            continue;
+        }
+        let included = if let Some((first, last)) = child_text_run_span(root_id, &child) {
+            let c_start = (first.relative_index_path(root_id), 0);
+            let c_end = (last.relative_index_path(root_id), last.data().character_lengths().len());
+            if c_start < c_end {
+                start_key < end_key && c_start < end_key && c_end > start_key
+            } else {
+                start_key < end_key
+                    && (at_start || start_key.0 <= c_start.0)
+                    && (at_end || c_start.0 <= end_key.0)
+            }
+        } else {
+            let c_path = child.relative_index_path(root_id);
+            (at_start || start_key.0 <= c_path) && (at_end || c_path <= end_key.0)
+        };
+        if included {
+            ids.push(cid);
+        }
+    }
+    providers_safe_array(context, ids)
 }

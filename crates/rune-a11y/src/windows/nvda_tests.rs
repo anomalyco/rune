@@ -622,6 +622,26 @@ fn document_and_terminal_omit_value_pattern_while_single_line_input_and_link_kee
         // SAFETY: in-process COM provider call in unit test.
         let vp = unsafe { test_client::get_pattern_provider(&el, UIA_ValuePatternId) }.unwrap();
         assert!(vp.is_none(), "{label} must not expose ValuePattern");
+        let direct: ComPtr<super::com::IValueProvider> = el.cast().unwrap();
+        let (mut bstr_out, mut ro_out, ok_w) = (ptr::null(), 0i32, [b'x' as u16, 0]);
+        // SAFETY: in-process COM provider calls in unit test.
+        unsafe {
+            assert_eq!(
+                (direct.vtbl().Value)(direct.as_raw(), &mut bstr_out),
+                super::util::not_supported(),
+                "{label} direct Value"
+            );
+            assert_eq!(
+                (direct.vtbl().IsReadOnly)(direct.as_raw(), &mut ro_out),
+                super::util::not_supported(),
+                "{label} direct IsReadOnly"
+            );
+            assert_eq!(
+                test_client::value_set_value(&direct, ok_w.as_ptr()),
+                Err(super::util::not_supported()),
+                "{label} direct SetValue"
+            );
+        }
         // SAFETY: in-process COM provider call in unit test.
         let tp = unsafe { test_client::get_pattern_provider(&el, UIA_TextPatternId) }.unwrap();
         assert!(tp.is_some(), "{label} must keep TextPattern");

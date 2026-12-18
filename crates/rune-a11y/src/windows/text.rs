@@ -174,7 +174,7 @@ impl PlatformRange {
             let tree = context.read_tree();
             let (node_id, start, end) = match *self.read_state() {
                 State::Long { node, start, end } => (node, start, end),
-                State::Runs(_) | State::Embedded { .. } => return Err(invalid_arg()),
+                State::Runs(_) | State::Mixed { .. } => return Err(invalid_arg()),
             };
             let node = tree.node_by_id(node_id).ok_or_else(element_not_available)?;
             let (text, _) = long_text(&node).ok_or_else(element_not_available)?;
@@ -208,7 +208,7 @@ impl PlatformRange {
     fn long_endpoints(&self) -> Option<(NodeId, usize, usize)> {
         match *self.read_state() {
             State::Long { node, start, end } => Some((node, start, end)),
-            State::Runs(_) | State::Embedded { .. } => None,
+            State::Runs(_) | State::Mixed { .. } => None,
         }
     }
 
@@ -311,7 +311,7 @@ impl PlatformRange {
     }
 
     fn get_attribute_value(&self, id: UIA_TEXTATTRIBUTE_ID) -> ComResult<VARIANT> {
-        if let Some(res) = self.embedded_attribute_value(id) { return res; }
+        if let Some(res) = self.mixed_attribute_value(id) { return res; }
         if self.is_long() {
             return self.long_read(|text, node, _, start, end| {
                 let val: Variant = match id {
@@ -350,7 +350,12 @@ impl PlatformRange {
                 Ok(val.into_raw())
             });
         }
-        self.read(|range| {
+        self.read(|range| attribute_value_for_range(&range, id))
+    }
+}
+
+pub(super) fn attribute_value_for_range(range: &Range<'_>, id: UIA_TEXTATTRIBUTE_ID) -> ComResult<VARIANT> {
+    {
             let val: Variant = match id {
                 UIA_IsReadOnlyAttributeId => range.node().is_read_only().into(),
                 UIA_StyleIdAttributeId => Variant::from(style_id_for_range(&range)),
@@ -394,11 +399,12 @@ impl PlatformRange {
                 _ => reserved_not_supported_value()?.into(),
             };
             Ok(val.into_raw())
-        })
     }
+}
 
+impl PlatformRange {
     fn get_bounding_rectangles(&self) -> ComResult<*mut SAFEARRAY> {
-        if let Some(res) = self.embedded_bounding_rects() { return res; }
+        if let Some(res) = self.mixed_bounding_rects() { return res; }
         if self.is_long() {
             return self.long_read(|text, node, context, start, end| {
                 super::embedded::pack_bounding_rects(bounding_boxes(&node, text, start, end), context)
@@ -411,7 +417,7 @@ impl PlatformRange {
 
     fn get_text(&self, max_length: i32) -> ComResult<BStr> {
         if max_length < -1 { return Err(invalid_arg()); }
-        if let Some(res) = self.embedded_get_text(max_length) { return res; }
+        if let Some(res) = self.mixed_get_text(max_length) { return res; }
         let mask_to_bstr = |count: usize| -> ComResult<BStr> {
             let cap = if max_length == -1 { count } else { count.min(max_length as usize) };
             let mut buffer = StringBuffer::acquire();
@@ -461,7 +467,7 @@ impl PlatformRange {
         other_endpoint: TextPatternRangeEndpoint,
     ) -> ComResult<()> {
         self.require_same_context(other)?;
-        if let Some(res) = self.embedded_move_endpoint_by_range(endpoint, other, other_endpoint) { return res; }
+        if let Some(res) = self.mixed_move_endpoint_by_range(endpoint, other, other_endpoint) { return res; }
         if self.is_long() || other.is_long() {
             let mine_ctx = self.upgrade_context()?;
             let their_ctx = other.upgrade_context()?;
@@ -509,7 +515,7 @@ impl PlatformRange {
     }
 
     fn select(&self) -> ComResult<()> {
-        if let Some(res) = self.embedded_select() { return res; }
+        if let Some(res) = self.mixed_select() { return res; }
         if self.is_long() {
             return self.long_action(Action::SetTextSelection, |node, start, end| {
                 let (id, _) = node.locate();
@@ -532,7 +538,7 @@ impl PlatformRange {
     }
 
     fn scroll_into_view(&self, align_to_top: bool) -> ComResult<()> {
-        if let Some(res) = self.embedded_scroll_into_view(align_to_top) { return res; }
+        if let Some(res) = self.mixed_scroll_into_view(align_to_top) { return res; }
         if self.is_long() {
             return self.long_action(Action::ScrollIntoView, |_, _, _| None);
         }
@@ -698,7 +704,7 @@ unsafe extern "system" fn range_get_enclosing_element(
     unsafe { range_out(this, ret_val, ptr::null_mut(), |me| Ok(me.get_enclosing_element()?.into_raw())) }
 }
 
-fn write_range_text(range: &Range<'_>, result: &mut WideString<'_>) {
+pub(super) fn write_range_text(range: &Range<'_>, result: &mut WideString<'_>) {
     let root_id = range.node().id();
     let owner_of = |run: &NodeRef<'_>| {
         use Role::*;

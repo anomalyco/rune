@@ -802,8 +802,8 @@ fn empty_document_exposes_text_pattern_and_single_selection() {
     // SAFETY: in-process COM provider call in unit test.
     unsafe { test_client::range_expand_to_enclosing_unit(&r, TextUnit_Character) }.unwrap();
     let r_btn = range_from_child_raw(&tp, simple_of(&ctx, NodeId(2)).as_raw()).unwrap();
-    assert_eq!(range_text(&r_btn), "");
-    assert_eq!(enclosing_id(&r_btn), "empty");
+    assert_eq!(range_text(&r_btn), "\u{FFFC}");
+    assert_eq!(enclosing_id(&r_btn), "btn");
 
     let mut sel_sa = ptr::null_mut();
     // SAFETY: in-process COM call in unit test.

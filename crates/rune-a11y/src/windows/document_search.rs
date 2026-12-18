@@ -240,23 +240,32 @@ impl PlatformRange {
         value: &VARIANT,
         backward: bool,
     ) -> ComResult<*mut c_void> {
-        if let Some(res) = self.read_embedded(|root, child, _, start, end| {
-            if start >= end {
-                return Ok(ptr::null_mut());
+        if let Some(res) = self.read_mixed(|tree, root, start, end, empty_runs, _| {
+            if let Some((cid, s, e)) = super::embedded::single_embedded(start, end) {
+                let child = super::embedded::resolve_child(tree, root.id(), cid)?;
+                let matched = s < e
+                    && match id {
+                        UIA_IsReadOnlyAttributeId => variant_bool(value) == Some(root.is_read_only()),
+                        UIA_StyleIdAttributeId => {
+                            variant_i32(value) == Some(style_id_for_node(&child, root.id()))
+                        }
+                        UIA_CultureAttributeId => variant_i32(value)
+                            .is_some_and(|want| locale_lcid(child.language()) == Some(want)),
+                        _ => false,
+                    };
+                let out = if matched { self.clone().into_com().into_raw() } else { ptr::null_mut() };
+                return Ok(Ok(out));
             }
-            let matched = match id {
-                UIA_IsReadOnlyAttributeId => variant_bool(value) == Some(root.is_read_only()),
-                UIA_StyleIdAttributeId => {
-                    variant_i32(value) == Some(style_id_for_node(&child, root.id()))
-                }
-                UIA_CultureAttributeId => {
-                    variant_i32(value).is_some_and(|want| locale_lcid(child.language()) == Some(want))
-                }
-                _ => false,
-            };
-            Ok(if matched { self.clone().into_com().into_raw() } else { ptr::null_mut() })
+            if empty_runs {
+                return Ok(Ok(ptr::null_mut()));
+            }
+            Ok(Err(super::embedded::inner_run_range(tree, root, start, end)?.downgrade()))
         }) {
-            return res;
+            return match res? {
+                Ok(out) => Ok(out),
+                Err(weak) => PlatformRange::new_state(&self.context, super::text_move::State::Runs(weak))
+                    .find_attribute(id, value, backward),
+            };
         }
         if self.is_long() {
             return self.long_read(|_, node, _, start, end| {
@@ -341,14 +350,29 @@ impl PlatformRange {
         if needle.is_empty() {
             return Ok(ptr::null_mut());
         }
-        if let Some(res) = self.read_embedded(|_, _, _, start, end| {
-            Ok(if start < end && needle == super::embedded::OBJ_REPLACEMENT_STR {
-                self.clone().into_com().into_raw()
-            } else {
-                ptr::null_mut()
-            })
+        if let Some(res) = self.read_mixed(|tree, root, start, end, empty_runs, _| {
+            if let Some((cid, s, e)) = super::embedded::single_embedded(start, end) {
+                super::embedded::resolve_child(tree, root.id(), cid)?;
+                let out = if s < e && needle == super::embedded::OBJ_REPLACEMENT_STR {
+                    self.clone().into_com().into_raw()
+                } else {
+                    ptr::null_mut()
+                };
+                return Ok(Ok(out));
+            }
+            if empty_runs {
+                return Ok(Ok(ptr::null_mut()));
+            }
+            Ok(Err(super::embedded::inner_run_range(tree, root, start, end)?.downgrade()))
         }) {
-            return res;
+            return match res? {
+                Ok(out) => Ok(out),
+                // SAFETY: `raw_text` is valid for the duration of `find_text`.
+                Err(weak) => unsafe {
+                    PlatformRange::new_state(&self.context, super::text_move::State::Runs(weak))
+                        .find_text(raw_text, backward, ignore_case)
+                },
+            };
         }
         if self.is_long() {
             return self.long_read(|text, node, _, start, end| {
