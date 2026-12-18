@@ -15,8 +15,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::Duration;
 
 use rune::present::{
-    ArmSummary, EncodedAttempt, FeedbackAvailability, FrameId, PresentFeedback, RetainedLayerId,
-    StallTrialWindow, WorkerSample, analyze_stall_trial, summarize_arm,
+    ArmSummary, EncodedAttempt, FeedbackAvailability, FrameId, PresentBridge, PresentFeedback,
+    RetainedLayerId, StallTrialWindow, WorkerSample, analyze_stall_trial, summarize_arm,
 };
 use rune::time::Instant;
 use rune::{App, AppHandle, FrameOutcome, Runtime};
@@ -356,10 +356,67 @@ fn print_arm(label: &str, a: &ArmSummary, moved: usize, missed: u64) {
     }
 }
 
+const MISSING_BRIDGE_ERROR: &str = "stall-check: --stall-check requires the retained presentation bridge (`PresentBridge::ENABLED` is false); rebuild with `--features layer-effects` (or omit `--no-default-features`). Use `--summary` without `layer-effects`.";
+
+fn check_bridge_enabled(bridge_enabled: bool) -> Result<(), &'static str> {
+    if bridge_enabled {
+        Ok(())
+    } else {
+        Err(MISSING_BRIDGE_ERROR)
+    }
+}
+
+#[inline]
+fn initial_threaded(bridge_enabled: bool, single_layer: bool) -> bool {
+    bridge_enabled && single_layer
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MotionStatus {
+    /// At least one trial moved before the pause in both arms.
+    Observed,
+    /// Pre-pause motion occurred in only one of the two arms.
+    Partial,
+    /// Zero trials moved before the pause in either arm.
+    None,
+}
+
+#[inline]
+fn classify_motion(helper_moving: usize, ui_moving: usize) -> MotionStatus {
+    match (helper_moving > 0, ui_moving > 0) {
+        (true, true) => MotionStatus::Observed,
+        (false, false) => MotionStatus::None,
+        _ => MotionStatus::Partial,
+    }
+}
+
+fn format_motion_summary(
+    helper_moving: usize,
+    helper_trials: usize,
+    ui_moving: usize,
+    ui_trials: usize,
+) -> String {
+    match classify_motion(helper_moving, ui_moving) {
+        MotionStatus::Observed => format!(
+            "pre-pause motion: observed (helper_moving={helper_moving}/{helper_trials}, ui_moving={ui_moving}/{ui_trials})"
+        ),
+        MotionStatus::Partial => format!(
+            "pre-pause motion: inconclusive: motion observed in only one arm (helper_moving={helper_moving}/{helper_trials}, ui_moving={ui_moving}/{ui_trials})"
+        ),
+        MotionStatus::None => format!(
+            "pre-pause motion: inconclusive: no pre-pause motion observed (helper_moving={helper_moving}/{helper_trials}, ui_moving={ui_moving}/{ui_trials})"
+        ),
+    }
+}
+
 pub fn run(single_layer: bool) -> ExitCode {
+    if let Err(msg) = check_bridge_enabled(PresentBridge::ENABLED) {
+        eprintln!("{msg}");
+        return ExitCode::FAILURE;
+    }
     rune::orderly_exit();
     let rec = Arc::new(Mutex::new(Recorder {
-        threaded: single_layer,
+        threaded: initial_threaded(PresentBridge::ENABLED, single_layer),
         ..Recorder::default()
     }));
     let cv = Arc::new(Condvar::new());
@@ -539,5 +596,51 @@ pub fn run(single_layer: bool) -> ExitCode {
     }
     print_arm("helper-sleep", &summarize_arm(&ctrl), cm, c_miss);
     print_arm("ui-sleep    ", &summarize_arm(&stall), sm, s_miss);
+    println!("{}", format_motion_summary(cm, helper_n, sm, ui_n));
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        MotionStatus, check_bridge_enabled, classify_motion, format_motion_summary,
+        initial_threaded,
+    };
+
+    #[test]
+    fn bridge_guard_reports_disabled_bridge_with_rebuild_hint() {
+        assert!(check_bridge_enabled(true).is_ok());
+        let err = check_bridge_enabled(false).expect_err("disabled bridge must fail");
+        assert!(err.contains("layer-effects"), "missing feature hint: {err}");
+        assert!(err.contains("--no-default-features"), "missing default-features hint: {err}");
+    }
+
+    #[test]
+    fn initial_threaded_requires_enabled_bridge_and_single_layer() {
+        assert!(!initial_threaded(false, false));
+        assert!(!initial_threaded(false, true));
+        assert!(!initial_threaded(true, false));
+        assert!(initial_threaded(true, true));
+    }
+
+    #[test]
+    fn motion_summary_distinguishes_observed_partial_and_inert_runs() {
+        assert_eq!(classify_motion(6, 6), MotionStatus::Observed);
+        assert_eq!(classify_motion(1, 3), MotionStatus::Observed);
+        assert_eq!(classify_motion(6, 0), MotionStatus::Partial);
+        assert_eq!(classify_motion(0, 2), MotionStatus::Partial);
+        assert_eq!(classify_motion(0, 0), MotionStatus::None);
+
+        let ok = format_motion_summary(6, 6, 6, 6);
+        assert!(ok.contains("observed") && !ok.contains("inconclusive"), "{ok}");
+        assert!(ok.contains("helper_moving=6/6") && ok.contains("ui_moving=6/6"), "{ok}");
+
+        let partial = format_motion_summary(4, 6, 0, 6);
+        assert!(partial.contains("inconclusive"), "{partial}");
+        assert!(partial.contains("helper_moving=4/6") && partial.contains("ui_moving=0/6"), "{partial}");
+
+        let none = format_motion_summary(0, 6, 0, 6);
+        assert!(none.contains("inconclusive: no pre-pause motion observed"), "{none}");
+        assert!(none.contains("helper_moving=0/6") && none.contains("ui_moving=0/6"), "{none}");
+    }
 }

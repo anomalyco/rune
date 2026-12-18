@@ -5,8 +5,10 @@
 //! - A toggleable popover overlay painted ABOVE the retained layers proving z-order hit blocking.
 //! - A "Stall 50 ms" button that flips motion and defers a 50 ms UI sleep by 95 ms via
 //!   `Tx::wake_at_key` + `AppSpec::poll` so the stall fires after retained motion has started.
-//! - Optional `--summary` CLI flag running the deterministic inline + native 50 ms stall readout.
-//! - Optional `--stall-check` native CLI flag running 3 ABBA blocks (12 trials) and reporting
+//! - Optional `--summary` CLI flag running the deterministic inline + native 50 ms stall readout
+//!   (works without `layer-effects`).
+//! - Optional `--stall-check` native CLI flag (requires `layer-effects` / `PresentBridge::ENABLED`)
+//!   running 3 ABBA blocks (12 trials) and reporting
 //!   worker samples, host `Drawn`/`Skipped`/`Unchanged` attempts, and `on_frame_presented` gaps.
 //! - Optional `--single-layer` CLI flag rendering only the opaque `card_back` retained layer
 //!   opted into `with_independent_present(s.threaded)` (omitting `on_frame_drawn` during
