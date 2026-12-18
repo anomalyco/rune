@@ -1,9 +1,9 @@
 //! X11 `XCBConnection` wrapper, extension probes (RandR, XSync >= 3.0, XI2, XKB), and helpers.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, RwLock, RwLockReadGuard};
 
-use rune_core::FxHashSet;
 use rune_x11::{
     self as x11, XcbConn, randr, resource_manager, shape, sync, xinput, xkb,
     xproto::{self, ClientMessageData, ClientMessageEvent},
@@ -61,7 +61,7 @@ pub(crate) struct XConnection {
     xi2_opcode: Option<u8>,
     xkb_supported: bool,
     xsettings_screen: Option<xproto::Atom>,
-    supported_hints: RwLock<FxHashSet<xproto::Atom>>,
+    supported_hints: RwLock<HashSet<xproto::Atom>>,
     pub(crate) monitor_cache: Mutex<Option<Vec<MonitorHandle>>>,
 }
 
@@ -152,7 +152,7 @@ impl XConnection {
             xi2_opcode,
             xkb_supported,
             xsettings_screen,
-            supported_hints: RwLock::new(FxHashSet::default()),
+            supported_hints: RwLock::new(HashSet::new()),
             monitor_cache: Mutex::new(None),
         };
         conn.refresh_supported_hints();
