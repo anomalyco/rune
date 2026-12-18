@@ -10,6 +10,7 @@ fn rows() -> El {
 
 #[test]
 fn virtual_list_late_reads_invalidate_region_and_all_ancestors() {
+    let _verify = crate::memo::verify::guard_region_verify(crate::memo::MemoVerifyMode::WARN);
     let mut input = Tracked::<f32>::new(30.0);
     let guard = scope(MemoCache::default());
     let mut tree = region("lazy-outer", || col().child(region("lazy-inner", rows)));
@@ -84,6 +85,7 @@ fn view(_: &State, _: &mut Cx<State>) -> El {
 
 #[test]
 fn virtual_list_runtime_keeps_rows_and_tracks_scroll_only_builds() {
+    let _verify = crate::memo::verify::guard_region_verify(crate::memo::MemoVerifyMode::WARN);
     let mut rt = Runtime::new(State { value: 30.0.into(), late: 70.0.into(), ..State::default() },
         view, (200.0, 120.0), Env::default());
     rt.frame(0.0);

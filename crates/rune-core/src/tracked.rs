@@ -25,8 +25,10 @@
 //! ```
 //!
 //! A region goes stale only by reading state that isn't `Tracked` (a plain field, a global, a
-//! `Cell`): debug builds build every reused region again and print the first element that
-//! differs (`region_warnings`). Versions are stored globally per slot with atomic operations,
+//! `Cell`): when debug verification is enabled (`RUNE_VERIFY_REGION`, `RUNE_VERIFY_MEMO`,
+//! `RUNE_MEMO_AUDIT`, `set_verify_mode`, or `Runtime::verify_memos`), debug builds rebuild reused
+//! regions and print the first element that differs (`region_warnings`). Versions are stored
+//! globally per slot with atomic operations,
 //! so writes and drops on any thread invalidate reading scopes on every thread.
 
 use std::cell::{Cell, RefCell};

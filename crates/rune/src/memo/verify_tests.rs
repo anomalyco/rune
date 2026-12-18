@@ -734,6 +734,8 @@ fn region_with_and_retained_region_verification_are_gated_by_opt_in() {
         "region_with verification off by default must not re-run closure on cache hit",
     );
     assert!(!region_warnings().iter().any(|w| w.contains("\"region-gate-off\"")));
+    rt_off.state.label = "stale-retained-off";
+    rt_off.frame(2.0 / 60.0);
     assert!(
         rt_off.verify_retained_regions().is_empty(),
         "un-snapshotted RetainedRegion must not emit false-positive warnings when verify is off",
@@ -766,6 +768,12 @@ fn region_with_and_retained_region_verification_are_gated_by_opt_in() {
         s.tick += 1;
     });
     rt_on.frame(1.0 / 60.0);
+    let ret_builds_after_update = on_ret_calls.get();
+    // Mutate state directly without `update()` / `invalidate()` so the committed retained snapshot
+    // is not refreshed before `verify_retained_regions()` checks it.
+    rt_on.state.label = "stale-retained-on";
+    rt_on.frame(2.0 / 60.0);
+    assert_eq!(on_ret_calls.get(), ret_builds_after_update);
     let ret_warnings = rt_on.verify_retained_regions();
     #[cfg(debug_assertions)]
     {

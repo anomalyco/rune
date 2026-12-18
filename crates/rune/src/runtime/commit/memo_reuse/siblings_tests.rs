@@ -422,6 +422,7 @@ fn make_sibling_pair() -> (Runtime<SiblingReuseState>, Runtime<SiblingReuseState
 
 #[test]
 fn unchanged_siblings_around_fixed_retained_child_reuse_flattened_nodes_with_full_parity() {
+    let _verify = crate::memo::verify::guard_region_verify(crate::memo::MemoVerifyMode::WARN);
     let (mut memo_rt, mut fresh_rt) = make_sibling_pair();
     memo_rt.frame(0.0);
     fresh_rt.frame(0.0);
@@ -766,6 +767,7 @@ fn virtual_sibling_view(s: &VirtualSiblingState, _: &mut Cx<VirtualSiblingState>
 
 #[test]
 fn virtual_scrolling_sibling_stays_unaffected_and_keeps_list_reuse_with_retained_sibling() {
+    let _verify = crate::memo::verify::guard_region_verify(crate::memo::MemoVerifyMode::WARN);
     let make = |use_memo: bool| {
         Runtime::new(
             VirtualSiblingState {

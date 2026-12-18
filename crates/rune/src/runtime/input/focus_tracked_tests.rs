@@ -4,6 +4,7 @@ use crate::memo::region_warnings;
 
 #[test]
 fn focused_tracked_text_field_does_not_write_or_rebuild_region_on_unrelated_commits() {
+    let _verify = crate::memo::verify::guard_region_verify(crate::memo::MemoVerifyMode::WARN);
     struct App {
         edit: Tracked<TextEdit>,
         counter: Tracked<u32>,
@@ -71,6 +72,7 @@ fn focused_tracked_text_field_does_not_write_or_rebuild_region_on_unrelated_comm
 
 #[test]
 fn focused_and_unfocused_overrides_settle_without_bumping_tracked_edit() {
+    let _verify = crate::memo::verify::guard_region_verify(crate::memo::MemoVerifyMode::WARN);
     struct App {
         single: Tracked<TextEdit>,
         secure_focused: Tracked<TextEdit>,

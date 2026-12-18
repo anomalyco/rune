@@ -74,6 +74,7 @@ fn virtual_list_plain_memo_and_cached_pause_raw_reads_but_keep_nested_regions_an
 #[cfg(debug_assertions)]
 #[test]
 fn region_verification_cannot_pollute_parent_paths_reads_or_late_handles() {
+    let _verify = crate::memo::verify::guard_region_verify(crate::memo::MemoVerifyMode::WARN);
     let raw = Tracked::new(1u32);
     let mut cache = MemoCache::default();
     for version in 0..4 {
@@ -203,6 +204,7 @@ impl<T, D: HasDensity> HasDensity for Composed<T, D> {
 
 #[test]
 fn tracked_token_reuses_region_and_rebuilds_on_mutate_and_touch() {
+    let _verify = crate::memo::verify::guard_region_verify(crate::memo::MemoVerifyMode::WARN);
     use std::cell::Cell;
     use crate::{Cx, Env, Runtime, text};
 
@@ -262,6 +264,7 @@ fn tracked_token_reuses_region_and_rebuilds_on_mutate_and_touch() {
 
 #[test]
 fn tracked_token_composed_context_invalidates_per_capability() {
+    let _verify = crate::memo::verify::guard_region_verify(crate::memo::MemoVerifyMode::WARN);
     use std::cell::Cell;
     use crate::{Cx, Env, Runtime, text};
 
@@ -354,6 +357,7 @@ fn tracked_token_composed_context_invalidates_per_capability() {
 
 #[test]
 fn tracked_token_drop_invalidates_region_and_post_drop_record_stays_dirty() {
+    let _verify = crate::memo::verify::guard_region_verify(crate::memo::MemoVerifyMode::WARN);
     use std::cell::Cell;
     use crate::{Cx, Env, Runtime, TrackedToken, text};
 

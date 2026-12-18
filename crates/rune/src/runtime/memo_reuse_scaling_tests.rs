@@ -200,6 +200,7 @@ fn commit_flattened_scales_near_linearly_for_large_span_counts() {
 
 #[test]
 fn nested_row_regions_reuse_unchanged_rows_and_shift_flattened_spans_on_growth() {
+    let _verify = crate::memo::verify::guard_region_verify(crate::memo::MemoVerifyMode::WARN);
     struct App {
         rows: Vec<Tracked<u32>>,
     }

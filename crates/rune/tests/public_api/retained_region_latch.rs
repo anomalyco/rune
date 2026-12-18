@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use rune::{Cx, El, Env, GrowthSpec, RetainedRegion, RetainedStats, Runtime, ScrollSpec, col, memo, text};
 
 fn run_unlatched_then_late_latch_scenario() {
+    let _verify = rune::memo::verify::guard_region_verify(rune::memo::MemoVerifyMode::WARN);
     assert!(
         !rune::el::used::retained_region_used(),
         "USED_RETAINED_REGION latch must start false before any RetainedRegion is created",

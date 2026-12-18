@@ -309,6 +309,7 @@ fn runtime_tx_cx_and_handle_track_system_chrome_state_and_deduplicate() {
 
 #[test]
 fn memo_and_region_rebuild_when_system_chrome_changes_leaving_unrelated_memos_cached() {
+    let _verify = crate::memo::verify::guard_region_verify(crate::memo::MemoVerifyMode::WARN);
     struct S {
         tick: u32,
         memo_builds: Cell<u32>,

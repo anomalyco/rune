@@ -234,6 +234,7 @@ fn unread_view_skips_rebuilds_on_viewport_metric_changes() {
 
 #[test]
 fn memo_and_region_selectively_invalidate_and_replay_reads_across_unrelated_frames() {
+    let _verify = crate::memo::verify::guard_region_verify(crate::memo::MemoVerifyMode::WARN);
     struct S {
         tick: u32,
         vis_builds: Cell<u32>,

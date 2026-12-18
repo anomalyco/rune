@@ -277,6 +277,7 @@ fn chunk_memos_invalidate_on_options_prefix_edit_truncation_and_late_ref_def() {
 
 #[test]
 fn two_identical_streaming_markdown_widgets_do_not_collide_or_warn() {
+    let _verify = rune::memo::verify::guard_region_verify(rune::memo::MemoVerifyMode::WARN);
     let base = numbered_paragraphs(70);
     let mut rt = Runtime::new(
         (base.clone(), base),

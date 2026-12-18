@@ -35,7 +35,9 @@ pub fn region(id: impl IntoMemoKey, build: impl FnOnce() -> El) -> El {
 
 /// [`region`] that also rebuilds when `inputs` change: values the closure uses that aren't
 /// [`Tracked`](crate::Tracked) or read inside it, such as a palette or a size computed by the
-/// caller. Debug builds check its reuse as `region`'s.
+/// caller. Debug reuse verification is opt-in, matching [`region`] (`RUNE_VERIFY_REGION`,
+/// `RUNE_VERIFY_MEMO`, `RUNE_MEMO_AUDIT`, [`set_verify_mode`](super::set_verify_mode), or
+/// `Runtime::verify_memos`).
 #[inline]
 #[cfg_attr(debug_assertions, track_caller)]
 pub fn region_with(id: impl IntoMemoKey, inputs: impl Hash, build: impl FnOnce() -> El) -> El {
@@ -93,8 +95,9 @@ thread_local! {
     static REGION_WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
-/// The stale-region warnings debug builds printed when verification is enabled (`region`);
-/// always empty in release builds or when verification is off.
+/// The stale-region warnings previously recorded on this thread while debug verification was
+/// enabled (`region` / `region_with`); disabling verification stops recording new warnings without
+/// clearing earlier ones. Always empty in release builds (without `debug_assertions`).
 pub fn region_warnings() -> Vec<String> {
     #[cfg(debug_assertions)]
     { REGION_WARNINGS.with_borrow(Clone::clone) }

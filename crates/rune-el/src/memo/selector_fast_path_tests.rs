@@ -9,6 +9,7 @@ use super::*;
 
 #[test]
 fn region_and_nested_outer_region_stay_on_single_lookup_fast_path_for_clean_selectors() {
+    let _verify = crate::memo::verify::guard_region_verify(crate::memo::MemoVerifyMode::WARN);
     let src = Rc::new(Tracked::new(Cell::new(10u32)));
     let mut unrelated = Tracked::new(0u32);
     let s = Rc::clone(&src);

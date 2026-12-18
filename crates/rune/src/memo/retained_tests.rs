@@ -67,6 +67,7 @@ fn mount_phase_state_machine_is_explicit_and_idempotent() {
 
 #[test]
 fn selector_inside_rune_region_cuts_off_and_refreshes_dynamic_edges() {
+    let _verify = crate::memo::verify::guard_region_verify(crate::memo::MemoVerifyMode::WARN);
     let flag = Rc::new(Tracked::new(Cell::new(true)));
     let left = Rc::new(Tracked::new(Cell::new(10u32)));
     let right = Rc::new(Tracked::new(Cell::new(10u32)));

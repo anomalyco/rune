@@ -83,6 +83,7 @@ impl MemoVerifyMode {
 #[cfg(debug_assertions)]
 thread_local! {
     static VERIFY_OVERRIDE: Cell<Option<MemoVerifyMode>> = const { Cell::new(None) };
+    static REGION_VERIFY_OVERRIDE: Cell<Option<MemoVerifyMode>> = const { Cell::new(None) };
     static STALE_WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -212,10 +213,43 @@ fn region_env_mode() -> MemoVerifyMode {
     })
 }
 
+/// RAII guard returned by [`guard_region_verify`] that restores the previous thread-local
+/// `region` / `RetainedRegion` debug verification override on drop. No-op in release builds.
+#[doc(hidden)]
+pub struct RegionVerifyGuard {
+    #[cfg(debug_assertions)]
+    prev: Option<MemoVerifyMode>,
+}
+
+#[cfg(debug_assertions)]
+impl Drop for RegionVerifyGuard {
+    fn drop(&mut self) {
+        REGION_VERIFY_OVERRIDE.set(self.prev);
+    }
+}
+
+/// Overrides debug `region` / `RetainedRegion` verification on the current thread until the
+/// returned guard is dropped, leaving `memo` / `cached` verification untouched. Safe for parallel
+/// tests (thread-local, no process env mutation) and a no-op in release builds.
+#[doc(hidden)]
+pub fn guard_region_verify(mode: MemoVerifyMode) -> RegionVerifyGuard {
+    #[cfg(debug_assertions)]
+    {
+        let prev = REGION_VERIFY_OVERRIDE.replace(Some(mode));
+        RegionVerifyGuard { prev }
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = mode;
+        RegionVerifyGuard {}
+    }
+}
+
 #[cfg(debug_assertions)]
 #[inline]
 fn active_region_mode(scope_mode: Option<MemoVerifyMode>) -> MemoVerifyMode {
     scope_mode
+        .or_else(|| REGION_VERIFY_OVERRIDE.get())
         .or_else(|| VERIFY_OVERRIDE.get())
         .unwrap_or_else(region_env_mode)
 }
