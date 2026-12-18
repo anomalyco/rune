@@ -557,3 +557,99 @@ fn pointer_drag_gesture_active_tracks_down_move_stationary_expiry_resume_up_and_
     rt.frame(0.0);
     assert!(!rt.core().pointer_drag_gesture_active());
 }
+
+#[test]
+fn touch_drag_brief_lift_pullback_preserves_forward_velocity() {
+    let run = |steps: &[(TouchPhase, f32, f64)]| -> (Phase, [f32; 2], bool, bool) {
+        let mut rt = Runtime::new(Log::default(), drag_view, (300.0, 300.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        for &(phase, x, t) in steps {
+            rt.touch(1, phase, x, 150.0, t);
+            rt.frame(0.016);
+        }
+        *rt.state.events.last().expect("expected final Phase::Up event")
+    };
+
+    // Clean fast rightward swipe: +90 pt over 60 ms => +1500 pt/s.
+    let clean = run(&[
+        (TouchPhase::Started, 100.0, 0.0),
+        (TouchPhase::Moved, 130.0, 0.020),
+        (TouchPhase::Moved, 160.0, 0.040),
+        (TouchPhase::Moved, 190.0, 0.060),
+        (TouchPhase::Moved, 190.0, 0.064),
+        (TouchPhase::Ended, 190.0, 0.068),
+    ]);
+    assert_eq!(clean.0, Phase::Up);
+    assert!(!clean.2 && !clean.3);
+    assert_vel_near(clean.1, [1500.0, 0.0], 2.0, "clean rightward swipe");
+
+    // Brief 8 pt pullback in 4 ms right before lift stays positive and is not amplified.
+    let pullback = run(&[
+        (TouchPhase::Started, 100.0, 0.0),
+        (TouchPhase::Moved, 130.0, 0.020),
+        (TouchPhase::Moved, 160.0, 0.040),
+        (TouchPhase::Moved, 190.0, 0.060),
+        (TouchPhase::Moved, 182.0, 0.064),
+        (TouchPhase::Ended, 182.0, 0.068),
+    ]);
+    assert_eq!(pullback.0, Phase::Up);
+    assert!(!pullback.2 && !pullback.3);
+    assert!(
+        pullback.1[0] > 1000.0 && pullback.1[0] < 1500.0 && pullback.1[1] == 0.0,
+        "brief lift pullback must stay forward and unamplified, got {:?}",
+        pullback.1,
+    );
+
+    // Symmetric leftward swipe with brief +8 pt pullback in 4 ms stays negative and unamplified.
+    let pullback_left = run(&[
+        (TouchPhase::Started, 200.0, 0.0),
+        (TouchPhase::Moved, 170.0, 0.020),
+        (TouchPhase::Moved, 140.0, 0.040),
+        (TouchPhase::Moved, 110.0, 0.060),
+        (TouchPhase::Moved, 118.0, 0.064),
+        (TouchPhase::Ended, 118.0, 0.068),
+    ]);
+    assert_eq!(pullback_left.0, Phase::Up);
+    assert!(!pullback_left.2 && !pullback_left.3);
+    assert!(
+        pullback_left.1[0] < -1000.0 && pullback_left.1[0] > -1500.0 && pullback_left.1[1] == 0.0,
+        "brief leftward lift pullback must stay negative and unamplified, got {:?}",
+        pullback_left.1,
+    );
+
+    // Intentional sustained reversal (-24 pt over 16 ms) reports the reversed velocity cleanly.
+    let reversed = run(&[
+        (TouchPhase::Started, 100.0, 0.0),
+        (TouchPhase::Moved, 130.0, 0.020),
+        (TouchPhase::Moved, 160.0, 0.040),
+        (TouchPhase::Moved, 190.0, 0.060),
+        (TouchPhase::Moved, 178.0, 0.068),
+        (TouchPhase::Moved, 166.0, 0.076),
+        (TouchPhase::Ended, 166.0, 0.080),
+    ]);
+    assert_eq!(reversed.0, Phase::Up);
+    assert!(!reversed.2 && !reversed.3);
+    assert_vel_near(reversed.1, [-1500.0, 0.0], 2.0, "sustained reversal");
+
+    // Holding still past FLING_HOLD after a pullback decays release velocity to zero.
+    let paused = run(&[
+        (TouchPhase::Started, 100.0, 0.0),
+        (TouchPhase::Moved, 130.0, 0.020),
+        (TouchPhase::Moved, 160.0, 0.040),
+        (TouchPhase::Moved, 190.0, 0.060),
+        (TouchPhase::Moved, 182.0, 0.064),
+        (TouchPhase::Ended, 182.0, 0.200),
+    ]);
+    assert_eq!(paused, (Phase::Up, [0.0, 0.0], false, false));
+
+    // Cancelling after a pullback emits zero velocity with cancelled set.
+    let cancelled = run(&[
+        (TouchPhase::Started, 100.0, 0.0),
+        (TouchPhase::Moved, 130.0, 0.020),
+        (TouchPhase::Moved, 160.0, 0.040),
+        (TouchPhase::Moved, 190.0, 0.060),
+        (TouchPhase::Moved, 182.0, 0.064),
+        (TouchPhase::Cancelled, 182.0, 0.068),
+    ]);
+    assert_eq!(cancelled, (Phase::Up, [0.0, 0.0], true, false));
+}

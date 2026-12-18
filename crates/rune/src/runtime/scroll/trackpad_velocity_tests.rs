@@ -346,3 +346,94 @@ fn non_finite_duplicate_and_out_of_order_inputs_never_divide_by_zero() {
     assert_eq!(huge_t.release_velocity(1e308), 0.0);
     assert!(huge_t.release_velocity(-1e308).is_finite());
 }
+
+#[test]
+fn brief_pullback_above_distance_hysteresis_waits_for_reversal_span() {
+    let base_swipe = || {
+        let mut vt = VelocityTrack::new(0.0, 0.0);
+        vt.record(0.020, 30.0, 30.0);
+        vt.record(0.040, 30.0, 60.0);
+        vt.record(0.060, 30.0, 90.0);
+        vt
+    };
+
+    // Single 8 pt pullback in 4 ms (< REVERSAL_MIN_SPAN) stays forward and unamplified.
+    let mut brief_4ms = base_swipe();
+    brief_4ms.record(0.064, -8.0, 82.0);
+    let v_4ms = brief_4ms.release_velocity(0.068);
+    assert!(v_4ms > 1000.0 && v_4ms < 1500.0, "expected smoothed forward velocity, got {v_4ms}");
+
+    // Two sub-frame pullback samples totaling 8 pt in 4 ms (e.g. 240–500 Hz) also stay forward.
+    let mut split_4ms = base_swipe();
+    split_4ms.record(0.062, -4.0, 86.0);
+    split_4ms.record(0.064, -4.0, 82.0);
+    let v_split = split_4ms.release_velocity(0.068);
+    assert!(v_split > 1000.0 && v_split < 1500.0, "split 4 ms pullback flipped: {v_split}");
+
+    // Single 120 Hz-class 8 pt pullback in 8 ms (< REVERSAL_MIN_SPAN = 12 ms) stays forward.
+    let mut brief_8ms = base_swipe();
+    brief_8ms.record(0.068, -8.0, 82.0);
+    let v_8ms = brief_8ms.release_velocity(0.072);
+    assert!(v_8ms > 1000.0 && v_8ms < 1500.0, "8 ms pullback flipped: {v_8ms}");
+
+    // Same-timestamp 8 pt pullback coalesces without trimming history to a single sample.
+    let mut same_ts = base_swipe();
+    same_ts.record(0.060, -8.0, 82.0);
+    let v_same = same_ts.release_velocity(0.064);
+    assert!(v_same > 1000.0 && v_same < 1500.0, "same-ts pullback dropped momentum: {v_same}");
+
+    // A stationary (delta == 0) or forward-rebound sample past REVERSAL_MIN_SPAN must not commit
+    // a spurious reversal trim (e.g. when only the orthogonal axis moves in 2D DragVelocity).
+    let mut hold_after = brief_4ms;
+    hold_after.record(0.076, 0.0, 82.0);
+    let v_hold = hold_after.release_velocity(0.080);
+    assert!(v_hold > 800.0, "stationary sample after brief pullback flipped velocity: {v_hold}");
+
+    let mut rebound = brief_4ms;
+    rebound.record(0.076, 2.0, 84.0);
+    let v_rebound = rebound.release_velocity(0.080);
+    assert!(v_rebound > 800.0, "forward rebound after brief pullback flipped velocity: {v_rebound}");
+
+    // A continuing opposite-direction sample once elapsed time reaches REVERSAL_MIN_SPAN trims to
+    // the turning point and flips cleanly negative.
+    assert!(0.076 - 0.060 >= REVERSAL_MIN_SPAN);
+    let mut continued = brief_4ms;
+    continued.record(0.076, -2.0, 80.0);
+    let v_cont = continued.release_velocity(0.080);
+    assert!(v_cont < -300.0 && v_cont > -700.0, "sustained pullback should reverse cleanly: {v_cont}");
+
+    // Exact 12 ms reversals must trim consistently across timestamp origins whose f64 difference
+    // rounds slightly below REVERSAL_MIN_SPAN (e.g. 0.072 - 0.060, 1e6 + 0.072 - (1e6 + 0.060))
+    // as well as above (0.064 - 0.052), while 11 ms stays unconfirmed.
+    assert!(0.072_f64 - 0.060_f64 < REVERSAL_MIN_SPAN);
+    assert!(0.064_f64 - 0.052_f64 >= REVERSAL_MIN_SPAN);
+    for (label, epoch, t_peak) in [
+        ("52->64 ms", 0.0_f64, 0.052_f64),
+        ("60->72 ms", 0.0_f64, 0.060_f64),
+        ("epoch 1e6 52->64 ms", 1e6_f64, 0.052_f64),
+        ("epoch 1e6 60->72 ms", 1e6_f64, 0.060_f64),
+    ] {
+        let mut vt = VelocityTrack::new(epoch + (t_peak - 0.040), 30.0);
+        vt.record(epoch + (t_peak - 0.020), 30.0, 60.0);
+        vt.record(epoch + t_peak, 30.0, 90.0);
+        vt.record(epoch + (t_peak + 0.004), -6.0, 84.0);
+        vt.record(epoch + (t_peak + 0.008), -6.0, 78.0);
+        let mut at_11ms = vt;
+        at_11ms.record(epoch + (t_peak + 0.011), -6.0, 72.0);
+        let v_11 = at_11ms.release_velocity(epoch + (t_peak + 0.011));
+        assert!(v_11 > 0.0, "{label}: 11 ms reversal should remain unconfirmed, got {v_11}");
+
+        vt.record(epoch + (t_peak + 0.012), -6.0, 72.0);
+        assert_near(vt.release_velocity(epoch + (t_peak + 0.012)), -1500.0, 1.0, label);
+    }
+
+    // Explicit decimal-literal 60 -> 72 ms and 60 -> 71 ms after the +90 pt swipe.
+    let mut lit_12 = base_swipe();
+    lit_12.record(0.064, -6.0, 84.0);
+    lit_12.record(0.068, -6.0, 78.0);
+    let mut lit_11 = lit_12;
+    lit_11.record(0.071, -6.0, 72.0);
+    assert!(lit_11.release_velocity(0.071) > 0.0, "60->71 ms must stay unconfirmed");
+    lit_12.record(0.072, -6.0, 72.0);
+    assert_near(lit_12.release_velocity(0.072), -1500.0, 1.0, "literal 60->72 ms");
+}

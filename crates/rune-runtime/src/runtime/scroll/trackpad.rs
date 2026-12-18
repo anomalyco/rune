@@ -31,6 +31,10 @@ const MIN_COAST_VELOCITY: f32 = 40.0;
 /// Minimum opposite-sign travel (points) from the running extremum required to trim prior
 /// history as a genuine reversal rather than finger-lift micro-jitter.
 #[doc(hidden)] pub const REVERSAL_HYSTERESIS: f32 = 6.0;
+/// Minimum elapsed time (seconds) from the turning point before opposite-sign travel trims prior
+/// history as a genuine reversal, so a brief finger-lift pullback (e.g. a few-millisecond centroid
+/// shift on release) stays inside the rolling OLS window instead of flipping release velocity.
+#[doc(hidden)] pub const REVERSAL_MIN_SPAN: f64 = 0.012;
 /// Timestamps within this tolerance (seconds) coalesce into the latest sample slot.
 #[doc(hidden)] pub const TIME_EPS: f64 = 1e-9;
 /// Minimum sample time span (seconds) required to compute a finite release velocity.
@@ -56,8 +60,8 @@ use super::scroll_touch::{RUBBER_COEFF, RUBBER_DIM};
 /// Fixed-capacity `Copy` ring buffer of `(time, cumulative_travel)` samples for touch,
 /// trackpad, and drag velocity tracking. Estimates release velocity with shifted-time ordinary
 /// least squares (OLS) linear regression and trims history to the turning point only once
-/// opposite-direction travel reaches `REVERSAL_HYSTERESIS`, so 1 px finger-lift jitter cannot
-/// cancel momentum.
+/// opposite-direction travel reaches `REVERSAL_HYSTERESIS` over at least `REVERSAL_MIN_SPAN`, so
+/// brief finger-lift pullbacks cannot cancel, reverse, or amplify momentum.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[doc(hidden)] pub struct VelocityTrack {
     #[doc(hidden)] pub t: [f64; SAMPLES],
@@ -166,14 +170,21 @@ impl VelocityTrack {
             if shift >= 0.0 {
                 self.peak = pos;
                 self.peak_age = 1;
-            } else if -shift >= f64::from(REVERSAL_HYSTERESIS) {
-                // O(1) ring trim: retain only samples from the turning point onwards.
-                self.len = self.peak_age.clamp(1, self.len);
-                self.dir = -self.dir;
-                self.peak = pos;
-                self.peak_age = 1;
             } else {
-                pullback = true;
+                let keep = self.peak_age.clamp(1, self.len);
+                let peak_t = self.t[self.back_idx(keep as usize - 1)];
+                if -shift >= f64::from(REVERSAL_HYSTERESIS)
+                    && at - peak_t + TIME_EPS >= REVERSAL_MIN_SPAN
+                    && delta_sign(delta) == -self.dir
+                {
+                    // O(1) ring trim: retain only samples from the turning point onwards.
+                    self.len = keep;
+                    self.dir = -self.dir;
+                    self.peak = pos;
+                    self.peak_age = 1;
+                } else {
+                    pullback = true;
+                }
             }
         }
         if same_ts {
