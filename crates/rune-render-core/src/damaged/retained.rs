@@ -16,8 +16,8 @@ mod policy;
 pub mod purge;
 pub use self::blit::{Blit, Clear, OffsetBlit};
 pub use self::policy::{
-    LOW_FILL_RATE_UMA_GATE_MIN_BYTES, RetainedDamagePolicy, is_intel_pre_xe_integrated_device_id,
-    is_low_fill_rate_uma,
+    LOW_FILL_RATE_UMA_GATE_MIN_BYTES, RetainedDamagePolicy, UNFOCUSED_ACTIVE_PARTIAL_MAX_INTERVAL,
+    is_intel_pre_xe_integrated_device_id, is_low_fill_rate_uma,
 };
 pub use self::purge::{PromoteResult, classify_promotion};
 
@@ -636,15 +636,20 @@ impl RetainedState {
                     }
                     | Self::Current {
                         retained, frames_since_partial, last_partial_at, unfocused_since,
+                    } if partial => {
+                        let t = now();
+                        let unfocused_since = policy::refresh_unfocused_on_partial(
+                            unfocused_since, frames_since_partial, last_partial_at, t, UNFOCUSED_RETAINED_RELEASE_AFTER,
+                        );
+                        Self::Current { retained, frames_since_partial: 0, last_partial_at: t, unfocused_since }
+                    }
+                    Self::Behind {
+                        retained, frames_since_partial, last_partial_at, unfocused_since, ..
+                    }
+                    | Self::Current {
+                        retained, frames_since_partial, last_partial_at, unfocused_since,
                     } => Self::Current {
-                        retained,
-                        frames_since_partial: if partial {
-                            0
-                        } else {
-                            frames_since_partial.saturating_add(1)
-                        },
-                        last_partial_at: if partial { now() } else { last_partial_at },
-                        unfocused_since,
+                        retained, frames_since_partial: frames_since_partial.saturating_add(1), last_partial_at, unfocused_since,
                     },
                     state => state,
                 };

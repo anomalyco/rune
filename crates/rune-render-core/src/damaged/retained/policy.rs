@@ -297,3 +297,35 @@ impl RetainedDamagePolicy {
         }
     }
 }
+
+/// Maximum interval between consecutive partial draws (`>= 4 Hz`) that refreshes an active
+/// unfocused window's [`super::UNFOCUSED_RETAINED_RELEASE_AFTER`] timer, so slow 1–2 Hz carets
+/// still release retained VRAM while continuous animations stay warm until 2 s of idle.
+pub const UNFOCUSED_ACTIVE_PARTIAL_MAX_INTERVAL: std::time::Duration =
+    std::time::Duration::from_millis(250);
+
+const _: () = assert!(
+    UNFOCUSED_ACTIVE_PARTIAL_MAX_INTERVAL.as_millis()
+        < super::UNFOCUSED_RETAINED_RELEASE_AFTER.as_millis()
+);
+
+/// Refreshes an unexpired `unfocused_since` timestamp when two consecutive partial draws arrive
+/// within [`UNFOCUSED_ACTIVE_PARTIAL_MAX_INTERVAL`].
+#[inline]
+pub(super) fn refresh_unfocused_on_partial(
+    unfocused_since: Option<rune_core::time::Instant>,
+    frames_since_partial: u32,
+    last_partial_at: rune_core::time::Instant,
+    now: rune_core::time::Instant,
+    release_after: std::time::Duration,
+) -> Option<rune_core::time::Instant> {
+    let since = unfocused_since?;
+    if frames_since_partial == 0
+        && now.saturating_duration_since(since) < release_after
+        && now.saturating_duration_since(last_partial_at) <= UNFOCUSED_ACTIVE_PARTIAL_MAX_INTERVAL
+    {
+        Some(now)
+    } else {
+        Some(since)
+    }
+}

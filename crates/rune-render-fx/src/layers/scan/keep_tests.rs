@@ -451,3 +451,128 @@ fn try_keep_inline_only_layers_across_viewport_resize_and_offscreen_fail_closed(
     assert_eq!(renderer.layers_fx().plan[0].vis, [200.0, 0.0, 500.0, 662.0]);
     assert_inline_plan_parity(&renderer, &reference, "viewport grow after child move");
 }
+
+#[test]
+fn translated_cached_layer_reuses_layer_plan_and_fails_closed_on_changes() {
+    crate::install_fx_bootstrap();
+    let Some((device, queue)) = test_device_and_queue() else {
+        return;
+    };
+    crate::layers::register_layer_effects();
+    let Ok(mut renderer) = Renderer::try_new(&device, OFFSCREEN_FORMAT) else {
+        return;
+    };
+    let Ok(mut reference) = Renderer::try_new(&device, OFFSCREEN_FORMAT) else {
+        return;
+    };
+    renderer.set_cache_budget(16 * 1024 * 1024);
+    reference.set_cache_budget(16 * 1024 * 1024);
+    let mut atlas = rune_text::Atlas::new();
+    let viewport = (800, 600);
+    let stage_rect = [100.0, 100.0, 400.0, 152.0];
+    let stage_clip = [100.0, 100.0, 500.0, 252.0];
+    let key = (42u64, 7u64);
+    let cached_marker = |rect: [f32; 4]| {
+        let mut b = Instance::begin_layer(rect, stage_clip, LayerSpec::default());
+        b.params[3] = 1.0;
+        b.radii = crate::pack_u64_f32(key.0);
+        b.uv = crate::pack_u64_f32(key.1);
+        b
+    };
+
+    // Frame 1: seed and confirm cached layer via submitted offscreen draw.
+    let seed = vec![
+        rect_inst([0.0, 0.0, 800.0, 600.0], [0.1, 0.1, 0.12, 1.0]),
+        inline_layer(stage_rect, stage_clip),
+        cached_marker([100.0, 100.0, 100.0, 40.0]),
+        rect_inst([104.0, 104.0, 20.0, 20.0], [0.2, 0.6, 0.9, 1.0]),
+        Instance::end_layer(),
+        Instance::end_layer(),
+    ];
+    let target = Offscreen::new(&device, viewport.0, viewport.1);
+    renderer.next_instances(1, None, &seed);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &seed, viewport);
+    let mut enc = device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc, &target.view, [0.0, 0.0, 0.0, 1.0]);
+    renderer.submit(&queue, enc);
+    rune_gpu::health::poll(&device, rune_gpu::PollType::wait_indefinitely()).unwrap();
+
+    reference.prepare_ui(&device, &queue, &mut atlas, &seed, viewport);
+    let mut ref_enc = device.create_command_encoder(&Default::default());
+    reference.draw(&mut ref_enc, &target.view, [0.0, 0.0, 0.0, 1.0]);
+    reference.submit(&queue, ref_enc);
+    rune_gpu::health::poll(&device, rune_gpu::PollType::wait_indefinitely()).unwrap();
+
+    // Frame 2: elided cache hit establishes `Disposition::Cached`.
+    let mut elided = vec![
+        rect_inst([0.0, 0.0, 800.0, 600.0], [0.1, 0.1, 0.12, 1.0]),
+        inline_layer(stage_rect, stage_clip),
+        cached_marker([100.0, 100.0, 100.0, 40.0]),
+        Instance::end_layer(),
+        Instance::end_layer(),
+    ];
+    renderer.next_instances(2, None, &elided);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &elided, viewport);
+    reference.prepare_layers(&device, &queue, &elided, viewport);
+    assert_eq!(
+        renderer.layers_fx().planner.dispositions[1],
+        Disposition::Cached {
+            rect: [100.0, 100.0, 100.0, 40.0],
+            cache: Some(key),
+        }
+    );
+    assert_inline_plan_parity(&renderer, &reference, "initial elided cached hit");
+    let prepares0 = renderer.layers_fx().prepares;
+
+    // Frame 3: fractional translation causing +1 px floor/ceil width jitter stays in same 64 px bucket.
+    elided[2].rect[0] = 99.4;
+    renderer.next_instances(3, None, &elided);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &elided, viewport);
+    reference.prepare_layers(&device, &queue, &elided, viewport);
+    assert_eq!(
+        renderer.layers_fx().prepares,
+        prepares0,
+        "fractional translation must skip full prepare"
+    );
+    assert_inline_plan_parity(&renderer, &reference, "fractional cached translation");
+
+    // Frame 4: integral translation back to exact width 100 also skips full prepare.
+    elided[2].rect[0] = 95.0;
+    renderer.next_instances(4, None, &elided);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &elided, viewport);
+    reference.prepare_layers(&device, &queue, &elided, viewport);
+    assert_eq!(
+        renderer.layers_fx().prepares,
+        prepares0,
+        "integral translation must skip full prepare"
+    );
+    assert_inline_plan_parity(&renderer, &reference, "integral cached translation");
+
+    // Frame 5: opacity change fails closed to full prepare.
+    elided[2].fill[3] = 0.5;
+    renderer.next_instances(5, None, &elided);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &elided, viewport);
+    reference.prepare_layers(&device, &queue, &elided, viewport);
+    assert_eq!(renderer.layers_fx().prepares, prepares0 + 1);
+    assert_inline_plan_parity(&renderer, &reference, "opacity change fails closed");
+
+    // Frame 6: width change crossing the 64 px bucket boundary fails closed.
+    elided[2].rect[2] = 140.0;
+    renderer.next_instances(6, None, &elided);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &elided, viewport);
+    reference.prepare_layers(&device, &queue, &elided, viewport);
+    assert_eq!(renderer.layers_fx().prepares, prepares0 + 2);
+    assert_inline_plan_parity(&renderer, &reference, "bucket crossing fails closed");
+
+    // Frame 7: translation completely outside stage clip fails closed to `Disposition::Skip`.
+    elided[2].rect[0] = 600.0;
+    renderer.next_instances(7, None, &elided);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &elided, viewport);
+    reference.prepare_layers(&device, &queue, &elided, viewport);
+    assert_eq!(renderer.layers_fx().prepares, prepares0 + 3);
+    assert_eq!(
+        renderer.layers_fx().planner.dispositions[1],
+        Disposition::Skip
+    );
+    assert_inline_plan_parity(&renderer, &reference, "offscreen translation fails closed");
+}

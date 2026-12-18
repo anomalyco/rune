@@ -296,3 +296,169 @@ fn finish_draw_on_current_updates_partial_frame_counter_and_timestamp() {
         RetainedState::Current { frames_since_partial: 1, last_partial_at, .. } if last_partial_at == at(400)
     ));
 }
+
+#[test]
+fn unfocused_partial_refresh_helper_enforces_cadence_streak_and_ttl() {
+    let start = rune_core::time::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let ttl = UNFOCUSED_RETAINED_RELEASE_AFTER;
+
+    // Focused state stays `None`.
+    assert_eq!(
+        policy::refresh_unfocused_on_partial(None, 0, at(0), at(16), ttl),
+        None
+    );
+    // Consecutive partial draws at 60 Hz and exact 250 ms boundary refresh `unfocused_since`.
+    assert_eq!(
+        policy::refresh_unfocused_on_partial(Some(at(0)), 0, at(100), at(116), ttl),
+        Some(at(116))
+    );
+    assert_eq!(
+        policy::refresh_unfocused_on_partial(Some(at(0)), 0, at(100), at(350), ttl),
+        Some(at(350))
+    );
+    // Slow draws (> 250 ms, e.g. 251 ms / 500 ms / 1000 ms carets) do not refresh.
+    assert_eq!(
+        policy::refresh_unfocused_on_partial(Some(at(0)), 0, at(100), at(351), ttl),
+        Some(at(0))
+    );
+    assert_eq!(
+        policy::refresh_unfocused_on_partial(Some(at(0)), 0, at(100), at(600), ttl),
+        Some(at(0))
+    );
+    // First partial draw after a whole frame (`frames_since_partial > 0`) does not refresh.
+    assert_eq!(
+        policy::refresh_unfocused_on_partial(Some(at(0)), 1, at(100), at(116), ttl),
+        Some(at(0))
+    );
+    // Already expired (`>= 2 s` since `unfocused_since`) never revives.
+    assert_eq!(
+        policy::refresh_unfocused_on_partial(Some(at(0)), 0, at(1_990), at(2_000), ttl),
+        Some(at(0))
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn unfocused_high_cadence_partial_stays_warm_and_reclaims_after_idle_or_slow_cadence() {
+    let instance =
+        rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = rune_core::task::block_on(
+        instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()),
+    )
+    .ok();
+    let Some(device) = adapter.and_then(|a| {
+        rune_core::task::block_on(a.request_device(&rune_gpu::DeviceDescriptor::default()))
+            .ok()
+            .map(|(d, _)| d)
+    }) else {
+        return;
+    };
+
+    let make_retained = |label| {
+        let texture = device.create_texture(&rune_gpu::TextureDescriptor {
+            label: Some(label),
+            size: rune_gpu::Extent3d {
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: rune_gpu::TextureDimension::D2,
+            format: rune_gpu::TextureFormat::Rgba8Unorm,
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        Retained {
+            texture: texture.into(),
+            view,
+            view_format: rune_gpu::TextureFormat::Rgba8Unorm,
+            blit_bind: None,
+            hazards: RetainedHazards::default(),
+            scroll_back: None,
+        }
+    };
+
+    let policy = RetainedDamagePolicy::Standard;
+    let start = rune_core::time::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let s = make_spec((64, 64));
+
+    // 60 Hz partial animation stays allocated across > 3 s unfocused, then reclaims after 2 s idle.
+    let mut st = RetainedState::Current {
+        last_partial_at: at(0),
+        unfocused_since: None,
+        retained: make_retained("unfocused-60hz"),
+        frames_since_partial: 0,
+    };
+    st.step_with_clock(
+        RetainedEvent::WindowFocus { focused: false },
+        policy,
+        || at(0),
+    );
+    let mut now_ms = 16u64;
+    for _ in 0..200 {
+        let (eff, retired) = st.step_with_clock(
+            RetainedEvent::Arm {
+                spec: s,
+                armed_pixels: 4096,
+                synthetic_present: false,
+            },
+            policy,
+            || at(now_ms),
+        );
+        assert_eq!(eff, RetainedEffect::Reuse);
+        assert!(retired.is_none());
+        st.step_with_clock(RetainedEvent::BeginDraw, policy, || at(now_ms));
+        st.step_with_clock(RetainedEvent::FinishDraw { partial: true }, policy, || {
+            at(now_ms)
+        });
+        assert!(
+            st.step_with_clock(RetainedEvent::ActiveTrim, policy, || at(now_ms))
+                .1
+                .is_none()
+        );
+        now_ms += 16;
+    }
+    let last_ms = now_ms - 16;
+    assert!(
+        st.step_with_clock(RetainedEvent::ActiveTrim, policy, || at(last_ms + 1_999))
+            .1
+            .is_none()
+    );
+    assert!(
+        st.step_with_clock(RetainedEvent::ActiveTrim, policy, || at(last_ms + 2_000))
+            .1
+            .is_some()
+    );
+    assert!(matches!(st, RetainedState::ColdUnfocused { .. }));
+
+    // Slow 1 Hz caret blink does not refresh the timer and still reclaims at 2 s.
+    let mut slow = RetainedState::Current {
+        last_partial_at: at(0),
+        unfocused_since: None,
+        retained: make_retained("unfocused-1hz"),
+        frames_since_partial: 0,
+    };
+    slow.step_with_clock(
+        RetainedEvent::WindowFocus { focused: false },
+        policy,
+        || at(0),
+    );
+    slow.step_with_clock(RetainedEvent::FinishDraw { partial: true }, policy, || {
+        at(1_000)
+    });
+    assert!(
+        slow.step_with_clock(RetainedEvent::ActiveTrim, policy, || at(1_999))
+            .1
+            .is_none()
+    );
+    assert!(
+        slow.step_with_clock(RetainedEvent::ActiveTrim, policy, || at(2_000))
+            .1
+            .is_some()
+    );
+    assert!(matches!(slow, RetainedState::ColdUnfocused { .. }));
+}

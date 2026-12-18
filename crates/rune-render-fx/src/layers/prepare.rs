@@ -81,12 +81,17 @@ impl LayersPrepareFxExt for crate::Renderer {
                             && self.try_keep_inline_only_layers(instances, viewport, staging, instances.len()))
                 } else {
                     same_layer_structure
-                        && self.try_keep_inline_only_layers(
+                        && (self.try_keep_inline_only_layers(
                             instances,
                             viewport,
                             staging,
                             first_changed.unwrap_or(0),
-                        )
+                        ) || self.try_keep_translated_cached_layers(
+                            instances,
+                            viewport,
+                            staging,
+                            first_changed.unwrap_or(0),
+                        ))
                 });
         if !layers_kept {
             let scoped = has_layers && same_layer_structure;

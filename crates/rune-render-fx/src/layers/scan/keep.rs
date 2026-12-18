@@ -1,7 +1,8 @@
 //! Unchanged layer-plan reuse validation (`Renderer::can_keep_unchanged_layers`).
 
 use super::LayersScanSuperFxExt as _;
-use super::super::fx_ext::LayersBlurAtlasPlanFxExt as _;
+use super::super::fx_ext::{LayersBlurAtlasPlanFxExt as _, LayersDescriptorFxExt as _};
+use super::super::plan::{bucket_of, rect_of};
 use super::*;
 
 #[inline]
@@ -241,12 +242,193 @@ impl LayersScanKeepFxExt for crate::Renderer {
         }
         true
     }
+
+    /// Reuses the cached layer plan in `O(#layers)` when `same_layer_structure` holds, the
+    /// viewport is unchanged, and every layer overlapping `first_changed..` is either an unchanged
+    /// pure `Disposition::Inline` scissor scope covering its effective clip or a plain elided
+    /// `Disposition::Cached` layer translating within the same allocation bucket (tolerating
+    /// `±1 px` `floor`/`ceil` width jitter from fractional offsets).
+    fn try_keep_translated_cached_layers(
+        &mut self,
+        instances: &[Instance],
+        viewport: (u32, u32),
+        staging: &rune_staging::Staging,
+        first_changed: usize,
+    ) -> bool {
+        if self.layers.viewport != viewport
+            || !self.can_keep_unchanged_layers_inner(instances.len(), viewport, staging, false)
+        {
+            return false;
+        }
+        let Some(layers) = self.layers.fx.layers_ref() else {
+            return false;
+        };
+        let vp_clip = [-0.0_f32, -0.0_f32, viewport.0 as f32, viewport.1 as f32];
+        const MOVED_STACK: usize = 16;
+        type MovedCached = (usize, (u64, u64), [f32; 4], [f32; 4], [f32; 4]);
+        let mut moved_stack = [(0usize, (0u64, 0u64), [0.0; 4], [0.0; 4], [0.0; 4]); MOVED_STACK];
+        let mut moved_len = 0usize;
+        let mut moved_overflow: Vec<MovedCached> = Vec::new();
+        let mut any_cached = false;
+        for (i, l) in layers.plan.iter().enumerate() {
+            if (l.end as usize) < first_changed {
+                continue;
+            }
+            if l.begin >= l.end
+                || (l.end as usize) >= instances.len()
+                || l.planned != Planned::Inline
+            {
+                return false;
+            }
+            let inst = &instances[l.begin as usize];
+            let end_inst = &instances[l.end as usize];
+            if inst.kind() != Some(Kind::Layer) || end_inst.kind() != Some(Kind::LayerEnd) {
+                return false;
+            }
+            match layers.planner.dispositions[i] {
+                Disposition::Inline => {
+                    if !crate::upload::occlude::is_pure_inline_layer_marker(inst)
+                        || l.free
+                        || l.cache.is_some()
+                        || l.support != 0.0
+                        || inst.clip.map(f32::to_bits) != l.clip.map(f32::to_bits)
+                        || !clip_non_empty(inst.clip)
+                        || !is_scissor_clip(inst.clip, inst.fade)
+                    {
+                        return false;
+                    }
+                    let eff = intersect_clip(intersect_clip(l.clip, l.limit), vp_clip);
+                    if !clip_non_empty(eff) {
+                        return false;
+                    }
+                    let r = inst.rect;
+                    let r_box = [r[0], r[1], r[0] + r[2], r[1] + r[3]];
+                    if !r.iter().all(|v| v.is_finite())
+                        || !r_box[2].is_finite()
+                        || !r_box[3].is_finite()
+                        || !(r[2] > 0.0 && r[3] > 0.0)
+                        || !rect_covers(r_box, eff)
+                    {
+                        return false;
+                    }
+                    let v = floor_ceil_rect(eff);
+                    if !clip_non_empty(v)
+                        || v.map(f32::to_bits) != l.vis.map(f32::to_bits)
+                        || v.map(f32::to_bits) != l.edges.map(f32::to_bits)
+                    {
+                        return false;
+                    }
+                }
+                Disposition::Cached {
+                    rect: old_rect,
+                    cache: Some(key),
+                } => {
+                    if l.begin + 1 != l.end
+                        || l.cache != Some(key)
+                        || l.free
+                        || l.turn.is_some()
+                        || l.blur != 0.0
+                        || l.support != 0.0
+                        || l.hole != [0.0; 4]
+                        || l.shader.is_some()
+                        || l.mask.is_some()
+                        || l.motion_blur.is_some()
+                        || l.scroll_fade_blur.is_some()
+                        || l.drop_shadow.is_some()
+                        || l.fade_stops.is_some()
+                        || !l.parent.is_none_or(|p| {
+                            p < i && layers.planner.dispositions[p] == Disposition::Inline
+                        })
+                        || inst.params[3] != 1.0
+                        || (unpack_u64_f32(inst.radii), unpack_u64_f32(inst.uv)) != key
+                        || inst.clip.map(f32::to_bits) != l.clip.map(f32::to_bits)
+                        || inst.fade != l.fade
+                        || policy::sanitize_layer_opacity(inst.fill[3]).to_bits()
+                            != l.opacity.to_bits()
+                        || inst.layer_blend() != l.blend
+                        || inst.layer_blend_mode() != l.blend_mode
+                        || inst.layer_isolated() != l.isolated
+                        || layer_blur::sigma(inst.params[2]) != 0.0
+                        || inst.layer_transform().is_some()
+                        || inst.layer_fade_stops().is_some()
+                    {
+                        return false;
+                    }
+                    let r = inst.rect;
+                    if !r.iter().all(|v| v.is_finite()) {
+                        return false;
+                    }
+                    let e = [r[0], r[1], r[0] + r[2], r[1] + r[3]];
+                    if !e[2].is_finite() || !e[3].is_finite() || !(e[2] > e[0] && e[3] > e[1]) {
+                        return false;
+                    }
+                    let new_edges = floor_ceil_rect(e);
+                    let new_rect = rect_of(new_edges);
+                    if !(new_rect[2] > 0.0 && new_rect[3] > 0.0)
+                        || bucket_of(new_rect).0 != bucket_of(old_rect).0
+                    {
+                        return false;
+                    }
+                    let c = intersect_clip(l.clip, l.limit);
+                    if !clip_non_empty(c) {
+                        return false;
+                    }
+                    let raw_vis = intersect_clip(intersect_clip(e, c), vp_clip);
+                    if !clip_non_empty(raw_vis) {
+                        return false;
+                    }
+                    let new_vis = floor_ceil_rect(raw_vis);
+                    if !clip_non_empty(new_vis) {
+                        return false;
+                    }
+                    any_cached = true;
+                    if new_rect.map(f32::to_bits) != old_rect.map(f32::to_bits)
+                        || new_edges.map(f32::to_bits) != l.edges.map(f32::to_bits)
+                        || new_vis.map(f32::to_bits) != l.vis.map(f32::to_bits)
+                    {
+                        let entry = (i, key, new_rect, new_edges, new_vis);
+                        if moved_len < MOVED_STACK {
+                            moved_stack[moved_len] = entry;
+                            moved_len += 1;
+                        } else {
+                            moved_overflow.push(entry);
+                        }
+                    }
+                }
+                _ => return false,
+            }
+        }
+        if !any_cached {
+            return false;
+        }
+        let ctx = self.descriptor_ctx(staging);
+        let stamp = self.layers.fx.layers_ref().unwrap().frame_stamp;
+        for &(i, key, new_rect, new_edges, new_vis) in
+            moved_stack[..moved_len].iter().chain(&moved_overflow)
+        {
+            {
+                let fx = self.layers.fx.layers_mut().unwrap();
+                fx.plan[i].edges = new_edges;
+                fx.plan[i].vis = new_vis;
+                fx.planner.dispositions[i] = Disposition::Cached {
+                    rect: new_rect,
+                    cache: Some(key),
+                };
+                if let Some(t) = fx.targets[i].as_mut() {
+                    t.last_used = stamp;
+                }
+            }
+            self.write_layer_quad(i, new_rect, true, ctx);
+        }
+        true
+    }
 }
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) trait LayersScanKeepFxExt {
     fn can_keep_unchanged_layers(&self, p0: usize, p1: (u32, u32), p2: &rune_staging::Staging) -> bool;
     fn try_keep_inline_only_layers(&mut self, p0: &[Instance], p1: (u32, u32), p2: &rune_staging::Staging, p3: usize) -> bool;
+    fn try_keep_translated_cached_layers(&mut self, p0: &[Instance], p1: (u32, u32), p2: &rune_staging::Staging, p3: usize) -> bool;
 }
 
 impl LayersScanKeepPrivFxExt for crate::Renderer {
