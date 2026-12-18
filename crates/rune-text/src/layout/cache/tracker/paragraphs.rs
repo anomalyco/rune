@@ -133,13 +133,14 @@ impl Cache<Rc<ParagraphLayout>> {
     ///
     /// Filtering on `entry.shape() == whole` skips dereferencing unrelated `Rc<ParagraphLayout>`
     /// payloads. Ties break deterministically without touching SLRU recency: non-zero widths beat
-    /// `Some(0.0)` probes, then promoted entries, then smallest commit-generation age from `g`.
+    /// `Some(0.0)` probes, then promoted entries, smallest commit-generation age from `g`, width
+    /// bits, paragraph count, and finally the unique `u64` cache key.
     pub(crate) fn find_paragraph_by_whole(
         &self,
         whole: u64,
         g: u32,
         max_entries: usize,
-        mut accept: impl FnMut(&ParagraphLayout) -> bool,
+        mut accept: impl FnMut(u64, &ParagraphLayout) -> bool,
     ) -> Option<Rc<ParagraphLayout>> {
         if self.map.is_empty()
             || self.map.len() > max_entries
@@ -147,13 +148,14 @@ impl Cache<Rc<ParagraphLayout>> {
         {
             return None;
         }
-        let mut best: Option<((bool, bool, u32, Option<u32>, usize), &Rc<ParagraphLayout>)> = None;
-        for entry in self.map.values() {
+        let mut best: Option<((bool, bool, u32, Option<u32>, usize, u64), &Rc<ParagraphLayout>)> =
+            None;
+        for (&cache_key, entry) in self.map.iter() {
             if entry.shape() != whole {
                 continue;
             }
             let pl = &entry.value;
-            if !accept(pl) {
+            if !accept(cache_key, pl) {
                 continue;
             }
             let rank = (
@@ -162,6 +164,7 @@ impl Cache<Rc<ParagraphLayout>> {
                 u32::MAX - g.wrapping_sub(entry.used),
                 pl.max_width.map(f32::to_bits),
                 pl.paragraphs.len(),
+                cache_key,
             );
             if best.is_none_or(|(best_rank, _)| rank > best_rank) {
                 best = Some((rank, pl));

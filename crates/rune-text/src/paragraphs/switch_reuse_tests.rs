@@ -467,6 +467,49 @@ fn same_length_edit_and_mismatched_metadata_do_not_reuse_stale_cached_other() {
         let _b2 = ts.layout_text(&sb, true, scale, narrow, Alignment::Start, None);
         assert!(ts.shaped - shaped_before >= rows as u32, "scan above MAX_CACHED_OTHER_SCAN must bail out");
     }
+
+    // 8. A cached layout whose second paragraph is redacted (first unredacted) is rejected.
+    {
+        let mut ts = local_text_system();
+        let sb = make_spec(&doc_b, style, false);
+        let b1 = expect_paragraphs(ts.layout_text(&sb, true, scale, wide, Alignment::Start, None));
+        assert!(!b1.paragraphs[0].layout.redacted.get());
+        b1.paragraphs[1].layout.redacted.set(true);
+        let _a = ts.layout_text(&make_spec(&doc_a, style, false), true, scale, narrow, Alignment::Start, None);
+        let shaped_before = ts.shaped;
+        let _b2 = ts.layout_text(&sb, true, scale, narrow, Alignment::Start, None);
+        assert!(ts.shaped - shaped_before >= rows as u32, "partially redacted cached layout must not reuse");
+    }
+
+    // 9. A cached layout built with `pretty = true` is rejected by a non-pretty request.
+    {
+        let mut ts = local_text_system();
+        let mut sb_pretty = make_spec(&doc_b, style, false);
+        sb_pretty.by_line = true;
+        sb_pretty.pretty = true;
+        let _b1 = ts.layout_text(&sb_pretty, false, scale, wide, Alignment::Start, None);
+        let _a = ts.layout_text(&make_spec(&doc_a, style, false), false, scale, narrow, Alignment::Start, None);
+        let mut sb_plain = make_spec(&doc_b, style, false);
+        sb_plain.by_line = true;
+        let shaped_before = ts.shaped;
+        let _b2 = ts.layout_text(&sb_plain, false, scale, narrow, Alignment::Start, None);
+        assert!(ts.shaped - shaped_before >= rows as u32, "cached pretty layout must not be reused");
+    }
+
+    // 10. Equal-ranked candidates (same width/gen, different alignment) tie-break on cache key.
+    {
+        let mut ts = local_text_system();
+        let sb = make_spec(&doc_b, style, false);
+        let b_start = expect_paragraphs(ts.layout_text(&sb, true, scale, wide, Alignment::Start, None));
+        let b_center = expect_paragraphs(ts.layout_text(&sb, true, scale, wide, Alignment::Center, None));
+        let max_key = *ts.paragraphs.keys().max().expect("two cached keys");
+        let expected = Rc::clone(&ts.paragraphs.get(&max_key).expect("entry").value);
+        let picked = ts.paragraphs
+            .find_paragraph_by_whole(b_start.whole, ts.generation, layout::MAX_CACHED_OTHER_SCAN, |_, _| true)
+            .expect("picked candidate");
+        assert_eq!(ts.paragraphs.len(), 2);
+        assert!(Rc::ptr_eq(&picked, &expected) && (Rc::ptr_eq(&picked, &b_start) || Rc::ptr_eq(&picked, &b_center)));
+    }
 }
 
 #[test]

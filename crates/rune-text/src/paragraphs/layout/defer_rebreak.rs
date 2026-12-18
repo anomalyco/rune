@@ -65,7 +65,8 @@ pub(super) struct CachedOtherQuery<'a, 'b> {
 ///
 /// Skips when `q.prev` already carries `q.whole` (or `q.take_rebreak` is armed) so ordinary
 /// same-document resizes never scan the cache or bump `prev`'s `Rc::strong_count`. Also skips
-/// pending (`waiting()`) layouts, redacted inputs or candidates, and `pretty` line-breaking.
+/// pending (`waiting()`) layouts, redacted requests, cached layouts with any redacted paragraph,
+/// and both incoming and cached `pretty` line-breaking.
 pub(super) fn find_cached_other(q: CachedOtherQuery<'_, '_>) -> Option<Rc<ParagraphLayout>> {
     let pretty_active = q.spec.by_line
         && q.spec.pretty
@@ -81,7 +82,7 @@ pub(super) fn find_cached_other(q: CachedOtherQuery<'_, '_>) -> Option<Rc<Paragr
     {
         return None;
     }
-    q.paragraphs.find_paragraph_by_whole(q.whole, q.generation, MAX_CACHED_OTHER_SCAN, |o| {
+    q.paragraphs.find_paragraph_by_whole(q.whole, q.generation, MAX_CACHED_OTHER_SCAN, |cache_key, o| {
         if o.shaped_epoch.get() != q.shaped_epoch
             || o.whole != q.whole
             || o.waiting()
@@ -107,8 +108,28 @@ pub(super) fn find_cached_other(q: CachedOtherQuery<'_, '_>) -> Option<Rc<Paragr
             || k.forced != q.forced
             || k.doc_len != q.spec.content.len()
             || k.lazy_meta.as_deref().is_some_and(|m| m.redacted)
-            || o.paragraphs.first().is_some_and(|p| p.is_shaped() && p.layout.redacted.get())
         {
+            return false;
+        }
+        // `ParagraphLayout` encodes `pretty` in the XORed cache key bit (`0x7072_6574_7479_0001`).
+        // Since `k.is_some()` implies plain non-indented blocks, requiring the un-XORed key
+        // rejects cached entries built with `pretty` active (and any mismatched key shape).
+        let non_pretty_key = crate::layout::hash::mix_line_layouts(
+            crate::layout::hash::mix_code_block(
+                crate::layout::hash::break_key(
+                    o.whole ^ super::super::PARAGRAPHS,
+                    o.max_width,
+                    o.align,
+                    None,
+                    o.text_indent,
+                    o.hanging_indent,
+                ),
+                o.code_block,
+                None,
+            ),
+            &o.line_layouts,
+        );
+        if cache_key != non_pretty_key {
             return false;
         }
         let old_spans = k.spans.as_deref().unwrap_or(&[]);
@@ -118,7 +139,7 @@ pub(super) fn find_cached_other(q: CachedOtherQuery<'_, '_>) -> Option<Rc<Paragr
         {
             return false;
         }
-        match k.model_id {
+        let same_doc = match k.model_id {
             Some(prev_model) => {
                 k.rev.get().is_some()
                     && q.keyed_hint.is_some_and(|h| {
@@ -132,7 +153,8 @@ pub(super) fn find_cached_other(q: CachedOtherQuery<'_, '_>) -> Option<Rc<Paragr
                     && (std::ptr::eq(old.as_ptr(), q.spec.content.as_ptr())
                         || old == q.spec.content)
             }),
-        }
+        };
+        same_doc && o.paragraphs.iter().all(|p| !p.is_shaped() || !p.layout.redacted.get())
     })
 }
 
