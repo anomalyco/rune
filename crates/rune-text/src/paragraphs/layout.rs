@@ -481,6 +481,11 @@ impl TextSystem {
             let prev_doc_len = source.prev().and_then(|p| p.keyed.as_ref()).map_or(0, |k| k.doc_len);
             let mut wrap_cursor = lazy::WrapCacheCursor::default();
             let prev_shifts = source.shifts_cloned();
+            let mut spans_scratch: Vec<Span> = Vec::new();
+            let mut pills_scratch: Vec<PillChip> = Vec::new();
+            let mut span_boxes_scratch: Vec<SpanBoxRun> = Vec::new();
+            let mut no_wrap_scratch: Vec<(u32, u32)> = Vec::new();
+            let mut span_styles_scratch: Vec<SpanStyle> = Vec::new();
             let mut place_one = |ts: &mut TextSystem, ascii: &mut Option<Option<Rc<AsciiLine>>>, source: &mut rebreak_reuse::RebreakSource<'_>, f: Found, kept_idx: Option<usize>| {
                 let (a, b, flow, key, isolates, run) = f;
                 let k = paragraphs.len();
@@ -607,13 +612,18 @@ impl TextSystem {
                     cached_base_clean = Some(hit.3); (hit.0, hit.1, hit.2)
                 } else {
                     let text = para_text(&isolates);
-                    let spans: Vec<Span> = spans_in(&layout_spans, a, b, &isolates, layout_disjoint).collect();
-                    let pills: Vec<PillChip> = pills_in(spec.pills, a, b, &isolates).collect();
-                    let span_boxes: Vec<SpanBoxRun> = span_boxes_in(spec.span_boxes, a, b, &isolates).collect();
-                    let no_wrap_ranges: Vec<(u32, u32)> = no_wrap_ranges_in(spec.no_wrap_ranges, a, b, &isolates).collect();
-                    let span_styles: Vec<SpanStyle> = span_styles_in(spec.span_styles, a, b, &isolates).collect();
+                    spans_scratch.clear();
+                    if !layout_spans.is_empty() { spans_scratch.extend(spans_in(&layout_spans, a, b, &isolates, layout_disjoint)); }
+                    pills_scratch.clear();
+                    if !spec.pills.is_empty() { pills_scratch.extend(pills_in(spec.pills, a, b, &isolates)); }
+                    span_boxes_scratch.clear();
+                    if !spec.span_boxes.is_empty() { span_boxes_scratch.extend(span_boxes_in(spec.span_boxes, a, b, &isolates)); }
+                    no_wrap_scratch.clear();
+                    if !spec.no_wrap_ranges.is_empty() { no_wrap_scratch.extend(no_wrap_ranges_in(spec.no_wrap_ranges, a, b, &isolates)); }
+                    span_styles_scratch.clear();
+                    if !spec.span_styles.is_empty() { span_styles_scratch.extend(span_styles_in(spec.span_styles, a, b, &isolates)); }
                     let para_dir = if spec.is_byte_order() { TextDir::ByteOrder } else { TextDir::Fixed(flow) };
-                    let para_in = TextInput { shape_key: Some(key), blocks, code_block: para_code, text_indent: para_indent, hanging_indent: spec.hanging_indent, line_layouts: para_ll, pills: &pills, span_boxes: &span_boxes, no_wrap_ranges: &no_wrap_ranges, span_styles: &span_styles, element_features: spec.element_features, mono_tab_columns: spec.mono_tab_columns, line_height_mode: spec.line_height_mode, wrap_anywhere: spec.wrap_anywhere, pretty, dir: para_dir, language: spec.language, redacted: spec.redacted, ..TextInput::plain(&text, &spans, style) };
+                    let para_in = TextInput { shape_key: Some(key), blocks, code_block: para_code, text_indent: para_indent, hanging_indent: spec.hanging_indent, line_layouts: para_ll, pills: &pills_scratch, span_boxes: &span_boxes_scratch, no_wrap_ranges: &no_wrap_scratch, span_styles: &span_styles_scratch, element_features: spec.element_features, mono_tab_columns: spec.mono_tab_columns, line_height_mode: spec.line_height_mode, wrap_anywhere: spec.wrap_anywhere, pretty, dir: para_dir, language: spec.language, redacted: spec.redacted, ..TextInput::plain(&text, &spans_scratch, style) };
                     let prev_hint = if old_len == n && before + 1 + after == n && k == before { source.old_slice().get(k).filter(|p| p.is_shaped()).map(|p| &*p.layout) } else { None };
                     let l = ts.layout_input_with_prev(&para_in, scale, max_width, align, Keep::Owned, prev_hint);
                     let (h, w) = (if a == b { l.height().max(line) } else { l.height() }, [l.width(), l.full_width()]);
