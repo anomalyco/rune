@@ -223,36 +223,37 @@ pub(crate) fn all_mip_block_grids_match(
     true
 }
 
+/// Returns whether `device` supports `format` after subtracting `disabled` (test-hook mask).
+#[inline]
+pub(crate) fn supports_block_format_with(device: &rune_gpu::Device, disabled: rune_gpu::Features, format: BlockFormat) -> bool {
+    let feats = device.features() - disabled;
+    match format {
+        BlockFormat::Bc7 => feats.contains(rune_gpu::Features::TEXTURE_COMPRESSION_BC),
+        BlockFormat::Astc { .. } => feats.contains(rune_gpu::Features::TEXTURE_COMPRESSION_ASTC),
+    }
+}
+
 impl Renderer {
     /// Returns the device's compression features minus any test-hook mask.
     #[inline]
     pub(crate) fn effective_compression_features(&self, device: &rune_gpu::Device) -> rune_gpu::Features {
         let feats = device.features();
-        #[cfg(any(test, feature = "test-hooks"))]
-        let feats = feats - self.uploads.block_images.disabled_compression_features;
+        #[cfg(any(test, feature = "test-hooks"))] let feats = feats - self.uploads.block_images.disabled_compression_features;
         feats
     }
-
-    #[inline]
-    pub(crate) fn supports_block_format_pub(&self, device: &rune_gpu::Device, format: BlockFormat) -> bool {
-        self.supports_block_format(device, format)
-    }
-
+    #[inline] pub(crate) fn supports_block_format_pub(&self, device: &rune_gpu::Device, format: BlockFormat) -> bool { self.supports_block_format(device, format) }
     #[inline]
     fn supports_block_format(&self, device: &rune_gpu::Device, format: BlockFormat) -> bool {
-        let feats = self.effective_compression_features(device);
-        match format {
-            BlockFormat::Bc7 => feats.contains(rune_gpu::Features::TEXTURE_COMPRESSION_BC),
-            BlockFormat::Astc { .. } => feats.contains(rune_gpu::Features::TEXTURE_COMPRESSION_ASTC),
-        }
+        #[cfg(any(test, feature = "test-hooks"))] let disabled = self.uploads.block_images.disabled_compression_features;
+        #[cfg(not(any(test, feature = "test-hooks")))] let disabled = rune_gpu::Features::empty();
+        supports_block_format_with(device, disabled, format)
     }
-
-    /// Test hook: hides the listed compression features from [`Renderer::upload_images`] so
-    /// software ASTC/BC7 fallback can be exercised deterministically on hardware that supports
-    /// them.
+    /// Test hook: hides the listed compression features from [`Renderer::upload_images`] and the
+    /// matching device's off-thread upload worker so software ASTC/BC7 fallback can be exercised.
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn set_disabled_compression_features(&mut self, features: rune_gpu::Features) {
         self.uploads.block_images.disabled_compression_features = features;
+        #[cfg(not(target_arch = "wasm32"))] crate::upload::worker::set_disabled_compression_features(self.device_key.as_u64(), features);
     }
 
     /// Releases the binding at `self.images[index]` and decrements its shared texture refcount
@@ -469,7 +470,9 @@ impl Renderer {
             meta.base_size[1],
             self.max_texture_dim,
         );
-        let native_ok = phys_page.is_some() && self.supports_block_format(device, meta.format);
+        let format_ok = self.supports_block_format(device, meta.format);
+        let native_ok = phys_page.is_some() && format_ok;
+        #[cfg(not(target_arch = "wasm32"))] let base_native_ok = phys_base.is_some() && format_ok;
         if native_ok
             && phys_base.is_some_and(|(pbw, pbh)| meta.mip_count > max_mip_level_count(pbw, pbh))
         {
@@ -492,7 +495,7 @@ impl Renderer {
             && let Ok(uploaded) = handle.downcast::<crate::upload::worker::UploadedImageTexture>()
             && uploaded.device_key == dev_key
             && uploaded.generation == meta.generation
-            && uploaded.is_block_native == native_ok
+            && uploaded.is_block_native == base_native_ok
             && mip_covers(uploaded.base_mip, uploaded.mip_count, meta.mip_level)
         {
             if uploaded.is_per_mip() {

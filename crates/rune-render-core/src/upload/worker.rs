@@ -45,7 +45,8 @@ pub(crate) use counters::{
     note_texture_write, note_upload_page_visited,
 };
 #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
-pub(crate) use counters::{note_texture_adopted, note_upload_encoder_submitted};
+pub(crate) use counters::{note_texture_adopted, note_upload_encoder_submitted, set_disabled_compression_features};
+#[cfg(not(target_arch = "wasm32"))] pub(super) use counters::worker_disabled_compression_features;
 #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
 use counters::lookup_half_write_hook;
 
@@ -546,6 +547,7 @@ impl ImageUploadWorker {
 impl Drop for ImageUploadWorker {
     fn drop(&mut self) {
         self.alive.store(false, Ordering::Release);
+        #[cfg(any(test, feature = "test-hooks"))] set_disabled_compression_features(self.device_key, rune_gpu::Features::empty());
     }
 }
 

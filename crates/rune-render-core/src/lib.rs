@@ -709,7 +709,9 @@ impl Renderer {
     #[doc(hidden)]
     #[inline]
     pub fn set_device_key(&mut self, key: DeviceKey) {
+        #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))] let old = self.device_key.as_u64();
         self.device_key = key;
+        #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))] self.move_disabled_compression_key(old, key.as_u64());
     }
 
     /// Whether this renderer runs on a software GPU adapter (`wgpu::DeviceType::Cpu`, e.g. WARP).

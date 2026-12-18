@@ -167,3 +167,30 @@ pub(super) fn lookup_half_write_hook(
         .find(|&&(k, _)| k == (device_key, image_id))
         .map(|(_, h)| Arc::clone(h))
 }
+
+#[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
+static DISABLED_COMPRESSION: Mutex<Vec<(u64, rune_gpu::Features)>> = Mutex::new(Vec::new());
+
+#[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
+pub(crate) fn set_disabled_compression_features(device_key: u64, features: rune_gpu::Features) {
+    let mut list = DISABLED_COMPRESSION.lock().unwrap_or_else(|e| e.into_inner());
+    list.retain(|&(k, _)| k != device_key);
+    if !features.is_empty() {
+        list.push((device_key, features));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[inline]
+pub(super) fn worker_disabled_compression_features(device_key: u64) -> rune_gpu::Features {
+    #[cfg(any(test, feature = "test-hooks"))]
+    {
+        let list = DISABLED_COMPRESSION.lock().unwrap_or_else(|e| e.into_inner());
+        list.iter().find(|&&(k, _)| k == device_key).map_or(rune_gpu::Features::empty(), |&(_, f)| f)
+    }
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    {
+        let _unused = device_key;
+        rune_gpu::Features::empty()
+    }
+}

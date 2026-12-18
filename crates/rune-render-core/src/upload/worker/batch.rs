@@ -510,13 +510,11 @@ fn prepare_staged_head<'a>(
             return StagedHeadPlan::Invalid;
         }
         let (bw, bh) = info.format.block_dimensions();
-        let feats = device.features();
-        let native_ok = match info.format {
-            rune_image::BlockFormat::Bc7 => feats.contains(rune_gpu::Features::TEXTURE_COMPRESSION_BC),
-            rune_image::BlockFormat::Astc { .. } => {
-                feats.contains(rune_gpu::Features::TEXTURE_COMPRESSION_ASTC)
-            }
-        };
+        let native_ok = crate::upload::compressed::supports_block_format_with(
+            device,
+            super::worker_disabled_compression_features(device_key),
+            info.format,
+        );
         let target_format = block_wgpu_format(info.format, info.srgb);
         let effective_mips = if budgeted {
             rune_image::head_mip_count(info.base_size, info.mip_count as usize) as u32
@@ -592,7 +590,7 @@ fn prepare_staged_head<'a>(
             );
         }
 
-        if native_ok { return StagedHeadPlan::Oversized; }
+        if super::encode::should_use_per_mip_block(native_ok, multi_mip_ok, phys_base_w, phys_base_h, max_dim) { return StagedHeadPlan::Oversized; }
 
         let mut base_mip = 0usize;
         let mut base_dims = None;

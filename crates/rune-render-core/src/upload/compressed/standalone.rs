@@ -261,6 +261,15 @@ impl Renderer {
         true
     }
 
+    #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
+    pub(crate) fn move_disabled_compression_key(&self, old_key: u64, new_key: u64) {
+        let disabled = self.uploads.block_images.disabled_compression_features;
+        if old_key != new_key && !disabled.is_empty() {
+            crate::upload::worker::set_disabled_compression_features(old_key, rune_gpu::Features::empty());
+            crate::upload::worker::set_disabled_compression_features(new_key, disabled);
+        }
+    }
+
     /// Binds one per-mip native block texture published by `ImageUploadWorker` (view mip 0) as a
     /// non-owning `ImageSlotTexture::Shared` handle without inserting into `block_images.textures`
     /// or re-attaching `GpuBudget` head control.

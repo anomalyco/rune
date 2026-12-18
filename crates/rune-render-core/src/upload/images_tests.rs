@@ -884,3 +884,98 @@ fn budgeted_non_grid_matching_astc_multi_mip_pages_keep_all_sibling_textures_ali
     assert!(renderer.uploads.block_images.owned_head_groups.is_empty());
     assert_eq!(renderer.image_texture_count(), 0);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn worker_per_mip_block_adoption_sharing_and_disabled_feature_fallback() {
+    use crate::upload::worker::{ImageUploadGuard, UploadedImageTexture, take_image_upload_thread_counters};
+
+    let (feat, fmt, block) = if test_device_and_queue_with(rune_gpu::Features::TEXTURE_COMPRESSION_ASTC).is_some() {
+        (rune_gpu::Features::TEXTURE_COMPRESSION_ASTC, rune_image::BlockFormat::Astc { w: 4, h: 4 },
+            [0xFC, 0xFD, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0xFF, 0xFF])
+    } else {
+        (rune_gpu::Features::TEXTURE_COMPRESSION_BC, rune_image::BlockFormat::Bc7,
+            [0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+    };
+    let Some((device, queue)) = test_device_and_queue_with(feat) else { return };
+    let make_levels = || vec![
+        Arc::from(block.into_iter().cycle().take(128 * 93 * 16).collect::<Vec<u8>>()),
+        Arc::from(block.into_iter().cycle().take(64 * 46 * 16).collect::<Vec<u8>>()),
+        Arc::from(block.into_iter().cycle().take(32 * 23 * 16).collect::<Vec<u8>>()),
+    ];
+    let _budget = GpuBudgetGuard::activate(64 << 20);
+    let cache = rune_image::ImageCache::new(Arc::new(|| {}));
+    {
+        let key = crate::DeviceKey::next();
+        let dev_key = key.as_u64();
+        let (mut r1, mut r2) = (Renderer::new(&device, OFFSCREEN_FORMAT), Renderer::new(&device, OFFSCREEN_FORMAT));
+        r1.set_device_key(key);
+        r2.set_device_key(key);
+        let _guard = ImageUploadGuard::register(&device, &queue, key, Arc::new(AtomicBool::new(false)));
+        let img = cache.blocks([0xB1; 32], rune_image::Blocks {
+            format: fmt, size: [512, 369], levels: make_levels(),
+            gamut: rune_image::ColorGamut::Srgb, srgb: true, premultiplied: true,
+        });
+        assert_eq!(img.wait(), Ok([512, 369]));
+        img.warm();
+        let deadline = rune_core::time::now() + std::time::Duration::from_secs(5);
+        while !img.is_resident_on(dev_key) {
+            assert!(rune_core::time::now() < deadline, "worker did not publish 512x369 per-mip head");
+            std::thread::yield_now();
+        }
+        let mut images = ImageAtlas::default();
+        let p0 = images.place(img.pixels(), [512.0, 369.0]).expect("mip 0");
+        let p1 = images.place(img.pixels(), [256.0, 184.0]).expect("mip 1");
+        let p2 = images.place(img.pixels(), [128.0, 92.0]).expect("mip 2");
+        let uploaded = images.page_gpu_handle(p0.page, dev_key).expect("handle")
+            .downcast::<UploadedImageTexture>().map_err(|_| "type").expect("UploadedImageTexture");
+        assert!(uploaded.is_block_native && uploaded.is_per_mip() && uploaded.base_mip == 0 && uploaded.mip_count == 3);
+        let (m0, m1, m2) = (images.pages[p0.page].block_meta().unwrap(), images.pages[p1.page].block_meta().unwrap(), images.pages[p2.page].block_meta().unwrap());
+        super::super::hooks::sync_image_page_vectors(&mut r1, images.pages.len());
+        super::super::hooks::sync_image_page_vectors(&mut r2, images.pages.len());
+        let _reset = take_image_upload_thread_counters();
+        let mut dropped = false;
+        assert!(!r1.upload_block_page(&device, &queue, &mut images, p0.page, m0, Some(dev_key), true, &mut dropped));
+        assert!(!r1.upload_block_page(&device, &queue, &mut images, p1.page, m1, Some(dev_key), true, &mut dropped));
+        assert!(!r1.upload_block_page(&device, &queue, &mut images, p2.page, m2, Some(dev_key), true, &mut dropped));
+        assert!(!r2.upload_block_page(&device, &queue, &mut images, p0.page, m0, Some(dev_key), true, &mut dropped));
+        let c = take_image_upload_thread_counters();
+        assert_eq!((c.textures_adopted, c.texture_writes, c.textures_created), (4, 0, 0));
+        assert!(r1.images[p0.page].as_ref().unwrap().0.as_ref() == r2.images[p0.page].as_ref().unwrap().0.as_ref());
+        let native_bytes = [p0.page, p1.page, p2.page].into_iter()
+            .map(|p| crate::residency::texture_logical_bytes(&r1.images[p].as_ref().unwrap().0)).sum::<u64>();
+        assert_eq!(images.resident_bytes(), native_bytes);
+        assert!(r1.unbind_image_page(p0.page, &images));
+        assert_eq!(images.resident_bytes(), native_bytes);
+    }
+    // Disabled compression feature override forces RGBA8 multi-mip fallback on worker & UI adopts it.
+    let key_fb = crate::DeviceKey::next();
+    let dev_fb = key_fb.as_u64();
+    let mut ren_fb = Renderer::new(&device, OFFSCREEN_FORMAT);
+    ren_fb.set_disabled_compression_features(feat);
+    ren_fb.set_device_key(key_fb);
+    let _guard_fb = ImageUploadGuard::register(&device, &queue, key_fb, Arc::new(AtomicBool::new(false)));
+    let img_fb = cache.blocks([0xB2; 32], rune_image::Blocks {
+        format: fmt, size: [512, 369], levels: make_levels(),
+        gamut: rune_image::ColorGamut::Srgb, srgb: true, premultiplied: true,
+    });
+    assert_eq!(img_fb.wait(), Ok([512, 369]));
+    img_fb.warm();
+    let deadline = rune_core::time::now() + std::time::Duration::from_secs(5);
+    while !img_fb.is_resident_on(dev_fb) {
+        assert!(rune_core::time::now() < deadline, "worker did not publish fallback RGBA8 head");
+        std::thread::yield_now();
+    }
+    let mut images_fb = ImageAtlas::default();
+    let p0 = images_fb.place(img_fb.pixels(), [512.0, 369.0]).expect("fb mip 0");
+    let up_fb = images_fb.page_gpu_handle(p0.page, dev_fb).expect("fb handle")
+        .downcast::<UploadedImageTexture>().map_err(|_| "type").expect("UploadedImageTexture");
+    assert!(!up_fb.is_block_native && !up_fb.is_per_mip());
+    let m0 = images_fb.pages[p0.page].block_meta().unwrap();
+    super::super::hooks::sync_image_page_vectors(&mut ren_fb, images_fb.pages.len());
+    let _reset = take_image_upload_thread_counters();
+    let mut dropped = false;
+    assert!(!ren_fb.upload_block_page(&device, &queue, &mut images_fb, p0.page, m0, Some(dev_fb), true, &mut dropped));
+    let c = take_image_upload_thread_counters();
+    assert_eq!((c.textures_adopted, c.texture_writes, c.textures_created), (1, 0, 0));
+}
