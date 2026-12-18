@@ -1,19 +1,23 @@
 //! Cross-OS unit tests for Linux `appimagetool` path override, `--runtime-file`,
 //! `APPIMAGETOOL_ARGS`, and `.bundle.json` `appimage_runtime` provenance (#9640).
 
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::args::{Command, help_text, parse};
+use crate::args::{Command, help_text, parse, parse_os_with_appimage};
 use crate::bundle::archive::hash_file;
+use crate::bundle::cli::parse_bundle_with_appimage;
 use crate::bundle::config::{BundleEnv, resolve_bundle_config_with_env};
 use crate::bundle::linux::{
-    AppImageOptions, build_appimagetool_command, build_appimagetool_command_with_options,
-    resolve_appimage_options,
+    AppImageEnv, AppImageOptions, build_appimagetool_command,
+    build_appimagetool_command_with_options, resolve_appimage_options, validate_appimage_options,
 };
-use crate::bundle::pipeline::{execute_bundle_for_host, receipt_path};
-use crate::bundle::{AppImageRuntimeReceipt, BundleArgs, BundleFormat, BundleTargetOs};
+use crate::bundle::pipeline::{execute_bundle_for_host_with_options, receipt_path};
+use crate::bundle::{
+    AppImageArgs, AppImageRuntimeReceipt, BundleArgs, BundleFormat, BundleTargetOs,
+};
 use rune_update::packaging::bundle_receipt::load_bundle_receipt;
 
 static LINUX_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -45,6 +49,10 @@ impl Drop for TempDir {
 
 fn svec(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| (*s).to_string()).collect()
+}
+
+fn osvec(items: &[&str]) -> Vec<OsString> {
+    items.iter().map(OsString::from).collect()
 }
 
 fn write_minimal_crate(dir: &Path) {
@@ -94,7 +102,8 @@ fn cli_parses_appimage_flags_and_help_documents_env() {
         assert!(help.contains(needle), "help missing {needle}");
     }
 
-    match parse(&svec(&[
+    match parse_os_with_appimage(&osvec(&[
+        "rune",
         "bundle",
         "--appimagetool",
         "/opt/tools/appimagetool",
@@ -103,35 +112,43 @@ fn cli_parses_appimage_flags_and_help_documents_env() {
     ]))
     .expect("parse separated flags")
     {
-        Command::Bundle(a) => {
+        (Command::Bundle(_), ai) => {
             assert_eq!(
-                a.appimagetool,
-                Some(PathBuf::from("/opt/tools/appimagetool"))
-            );
-            assert_eq!(
-                a.appimage_runtime_file,
-                Some(PathBuf::from("runtime-x86_64"))
+                ai,
+                AppImageArgs {
+                    appimagetool: Some(PathBuf::from("/opt/tools/appimagetool")),
+                    appimage_runtime_file: Some(PathBuf::from("runtime-x86_64")),
+                }
             );
         }
         other => panic!("expected Command::Bundle, got {other:?}"),
     }
 
-    match parse(&svec(&[
-        "bundle",
+    match parse_bundle_with_appimage(&svec(&[
         "--appimagetool=/opt/at",
         "--appimage-runtime-file=/opt/rt",
     ]))
     .expect("parse inline flags")
     {
-        Command::Bundle(a) => {
-            assert_eq!(a.appimagetool, Some(PathBuf::from("/opt/at")));
-            assert_eq!(a.appimage_runtime_file, Some(PathBuf::from("/opt/rt")));
+        (Command::Bundle(_), ai) => {
+            assert_eq!(ai.appimagetool, Some(PathBuf::from("/opt/at")));
+            assert_eq!(ai.appimage_runtime_file, Some(PathBuf::from("/opt/rt")));
         }
         other => panic!("expected Command::Bundle, got {other:?}"),
     }
 
-    assert!(parse(&svec(&["bundle", "--appimagetool", ""])).is_err());
-    assert!(parse(&svec(&["bundle", "--appimage-runtime-file", "   "])).is_err());
+    assert!(matches!(
+        parse(&svec(&[
+            "rune",
+            "bundle",
+            "--appimagetool=/opt/at",
+            "--appimage-runtime-file=/opt/rt",
+        ]))
+        .expect("parse compat"),
+        Command::Bundle(_)
+    ));
+    assert!(parse(&svec(&["rune", "bundle", "--appimagetool", ""])).is_err());
+    assert!(parse(&svec(&["rune", "bundle", "--appimage-runtime-file", "   "])).is_err());
 }
 
 #[test]
@@ -150,10 +167,17 @@ fn appimage_config_precedence_and_path_resolution() {
         formats: vec![BundleFormat::AppImage],
         ..BundleArgs::default()
     };
-    let c0 = resolve_bundle_config_with_env(&base_args, td.path(), &BundleEnv::default())
+    let cfg = resolve_bundle_config_with_env(&base_args, td.path(), &BundleEnv::default())
         .expect("cargo metadata");
-    assert_eq!(c0.appimagetool, None);
-    assert_eq!(c0.appimage_runtime_file, Some(td.path().join("cargo-rt")));
+    let c0 = resolve_appimage_options(
+        &cfg,
+        td.path(),
+        &AppImageArgs::default(),
+        &AppImageEnv::default(),
+    )
+    .expect("cargo opts");
+    assert_eq!(c0.tool, None);
+    assert_eq!(c0.runtime_file, Some(td.path().join("cargo-rt")));
 
     // rune.toml overrides Cargo.toml; repo-committed TOML `appimagetool` is intentionally ignored.
     fs::write(
@@ -161,33 +185,35 @@ fn appimage_config_precedence_and_path_resolution() {
         "[bundle]\nappimagetool = \"/evil/tool\"\nappimage_runtime_file = \"toml-rt\"\n",
     )
     .expect("write rune.toml");
-    let c1 = resolve_bundle_config_with_env(&base_args, td.path(), &BundleEnv::default())
-        .expect("rune.toml");
-    assert_eq!(c1.appimagetool, None);
-    assert_eq!(c1.appimage_runtime_file, Some(td.path().join("toml-rt")));
+    let c1 = resolve_appimage_options(
+        &cfg,
+        td.path(),
+        &AppImageArgs::default(),
+        &AppImageEnv::default(),
+    )
+    .expect("rune.toml opts");
+    assert_eq!(c1.tool, None);
+    assert_eq!(c1.runtime_file, Some(td.path().join("toml-rt")));
 
     // Env overrides rune.toml; bare tool names stay bare for PATH lookup.
-    let env_bare = BundleEnv {
+    let env_bare = AppImageEnv {
         appimagetool: Some(PathBuf::from("appimagetool-x86_64.AppImage")),
         appimage_runtime_file: Some(PathBuf::from("env-rt")),
-        ..BundleEnv::default()
+        ..AppImageEnv::default()
     };
-    let c2 = resolve_bundle_config_with_env(&base_args, td.path(), &env_bare).expect("env");
-    assert_eq!(
-        c2.appimagetool,
-        Some(PathBuf::from("appimagetool-x86_64.AppImage"))
-    );
-    assert_eq!(c2.appimage_runtime_file, Some(td.path().join("env-rt")));
+    let c2 = resolve_appimage_options(&cfg, td.path(), &AppImageArgs::default(), &env_bare)
+        .expect("env opts");
+    assert_eq!(c2.tool, Some(PathBuf::from("appimagetool-x86_64.AppImage")));
+    assert_eq!(c2.runtime_file, Some(td.path().join("env-rt")));
 
     // CLI overrides env; relative tool path containing separator resolves against cwd.
-    let cli_args = BundleArgs {
+    let cli_ai = AppImageArgs {
         appimagetool: Some(PathBuf::from("tools/appimagetool")),
         appimage_runtime_file: Some(PathBuf::from("cli-rt")),
-        ..base_args.clone()
     };
-    let c3 = resolve_bundle_config_with_env(&cli_args, td.path(), &env_bare).expect("cli");
-    assert_eq!(c3.appimagetool, Some(td.path().join("tools/appimagetool")));
-    assert_eq!(c3.appimage_runtime_file, Some(td.path().join("cli-rt")));
+    let c3 = resolve_appimage_options(&cfg, td.path(), &cli_ai, &env_bare).expect("cli opts");
+    assert_eq!(c3.tool, Some(td.path().join("tools/appimagetool")));
+    assert_eq!(c3.runtime_file, Some(td.path().join("cli-rt")));
 
     // Empty `appimage_runtime_file` in TOML is rejected rather than silently resolving to cwd.
     fs::write(
@@ -195,7 +221,15 @@ fn appimage_config_precedence_and_path_resolution() {
         "[bundle]\nappimage_runtime_file = \"\"\n",
     )
     .expect("write empty rune.toml");
-    assert!(resolve_bundle_config_with_env(&base_args, td.path(), &BundleEnv::default()).is_err());
+    assert!(
+        resolve_appimage_options(
+            &cfg,
+            td.path(),
+            &AppImageArgs::default(),
+            &AppImageEnv::default(),
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -209,22 +243,23 @@ fn appimagetool_command_builder_and_args_validation() {
 
     let tool_path = td.path().join("opt/appimagetool-x86_64.AppImage");
     let rt_path = td.path().join("opt/runtime-x86_64");
-    let env = BundleEnv {
+    let env = AppImageEnv {
         appimagetool: Some(tool_path.clone()),
         appimage_runtime_file: Some(rt_path.clone()),
         appimagetool_args: Some(
             "--comp zstd --updateinformation \"gh-releases-zsync|acme|demo|latest|demo-*x86_64.AppImage.zsync\" --sign"
                 .to_string(),
         ),
-        ..BundleEnv::default()
     };
     let args = BundleArgs {
         target: Some("x86_64-unknown-linux-gnu".to_string()),
         formats: vec![BundleFormat::AppImage],
         ..BundleArgs::default()
     };
-    let cfg = resolve_bundle_config_with_env(&args, td.path(), &env).expect("resolve");
-    let opts = resolve_appimage_options(&cfg).expect("opts");
+    let cfg =
+        resolve_bundle_config_with_env(&args, td.path(), &BundleEnv::default()).expect("resolve");
+    let opts =
+        resolve_appimage_options(&cfg, td.path(), &AppImageArgs::default(), &env).expect("opts");
     assert_eq!(
         opts,
         AppImageOptions {
@@ -263,64 +298,114 @@ fn appimagetool_command_builder_and_args_validation() {
     );
 
     // Whitespace-only APPIMAGETOOL_ARGS produces empty extra_args.
-    let ws_env = BundleEnv {
+    let ws_env = AppImageEnv {
         appimagetool_args: Some("   \t  ".to_string()),
-        ..BundleEnv::default()
+        ..AppImageEnv::default()
     };
-    let ws_cfg = resolve_bundle_config_with_env(&args, td.path(), &ws_env).expect("ws resolve");
     assert!(
-        resolve_appimage_options(&ws_cfg)
+        resolve_appimage_options(&cfg, td.path(), &AppImageArgs::default(), &ws_env)
             .expect("ws opts")
             .extra_args
             .is_empty()
     );
 
-    // Unterminated quote fails in dry-run for AppImage, but is ignored for deb-only builds.
-    let bad_quote_env = BundleEnv {
+    // Unterminated quote is rejected for AppImage resolution.
+    let bad_quote_env = AppImageEnv {
         appimagetool_args: Some("--comp \"zstd".to_string()),
-        ..BundleEnv::default()
+        ..AppImageEnv::default()
     };
-    let dry_ai = BundleArgs {
-        dry_run: true,
-        ..args.clone()
-    };
-    let bad_cfg = resolve_bundle_config_with_env(&dry_ai, td.path(), &bad_quote_env).expect("cfg");
-    let err = execute_bundle_for_host(&bad_cfg, BundleTargetOs::MacOs).unwrap_err();
+    let err = resolve_appimage_options(&cfg, td.path(), &AppImageArgs::default(), &bad_quote_env)
+        .unwrap_err();
     assert!(
         err.message.contains("APPIMAGETOOL_ARGS"),
         "got: {}",
         err.message
     );
 
+    // Invalid AppImage extra_args fail on AppImage dry-run, but are ignored for deb-only builds.
+    let smuggled = AppImageOptions {
+        extra_args: vec!["--runtime-file".to_string(), "/other/rt".to_string()],
+        ..AppImageOptions::default()
+    };
+    let dry_ai = BundleArgs {
+        dry_run: true,
+        ..args.clone()
+    };
+    let dry_ai_cfg = resolve_bundle_config_with_env(&dry_ai, td.path(), &BundleEnv::default())
+        .expect("dry ai cfg");
+    assert!(
+        execute_bundle_for_host_with_options(&dry_ai_cfg, BundleTargetOs::MacOs, &smuggled)
+            .is_err()
+    );
+
     let dry_deb = BundleArgs {
         formats: vec![BundleFormat::Deb],
         ..dry_ai
     };
-    let deb_cfg = resolve_bundle_config_with_env(&dry_deb, td.path(), &bad_quote_env).expect("cfg");
-    let deb_receipt =
-        execute_bundle_for_host(&deb_cfg, BundleTargetOs::MacOs).expect("deb dry-run");
-    assert!(deb_receipt.appimage_runtime.is_none());
+    let deb_cfg = resolve_bundle_config_with_env(&dry_deb, td.path(), &BundleEnv::default())
+        .expect("deb cfg");
+    let deb_out = execute_bundle_for_host_with_options(&deb_cfg, BundleTargetOs::MacOs, &smuggled)
+        .expect("deb dry-run");
+    assert!(deb_out.appimage_runtime.is_none());
     assert!(
-        !deb_receipt
+        !deb_out
             .to_json_pretty()
             .unwrap()
             .contains("appimage_runtime")
     );
+}
 
-    // Duplicate --runtime-file in APPIMAGETOOL_ARGS when runtime_file is configured is rejected.
-    for dup in ["--runtime-file /other/rt", "--runtime-file=/other/rt"] {
-        let dup_env = BundleEnv {
-            appimage_runtime_file: Some(PathBuf::from("/opt/rt")),
-            appimagetool_args: Some(dup.to_string()),
-            ..BundleEnv::default()
+#[test]
+fn appimagetool_args_unconditionally_rejects_runtime_file() {
+    let td = TempDir::new("reject-rt");
+    write_minimal_crate(td.path());
+    let args = BundleArgs {
+        target: Some("x86_64-unknown-linux-gnu".to_string()),
+        formats: vec![BundleFormat::AppImage],
+        ..BundleArgs::default()
+    };
+    let cfg =
+        resolve_bundle_config_with_env(&args, td.path(), &BundleEnv::default()).expect("resolve");
+
+    for raw in [
+        "--runtime-file foo",
+        "--runtime-file=foo",
+        "--comp zstd --runtime-file /other/rt",
+        "--comp zstd --runtime-file=/other/rt",
+    ] {
+        for configured in [None, Some(PathBuf::from("/opt/rt"))] {
+            let env = AppImageEnv {
+                appimage_runtime_file: configured,
+                appimagetool_args: Some(raw.to_string()),
+                ..AppImageEnv::default()
+            };
+            let err = resolve_appimage_options(&cfg, td.path(), &AppImageArgs::default(), &env)
+                .unwrap_err();
+            for needle in [
+                "--runtime-file",
+                "--appimage-runtime-file",
+                "APPIMAGE_RUNTIME_FILE",
+                "rune.toml",
+            ] {
+                assert!(
+                    err.message.contains(needle),
+                    "expected {needle:?} in error for {raw:?}, got: {}",
+                    err.message
+                );
+            }
+        }
+    }
+
+    // Direct `validate_appimage_options` also rejects both forms when constructed directly.
+    for extra in [
+        vec!["--runtime-file".to_string(), "foo".to_string()],
+        vec!["--runtime-file=foo".to_string()],
+    ] {
+        let opts = AppImageOptions {
+            extra_args: extra,
+            ..AppImageOptions::default()
         };
-        let dup_cfg = resolve_bundle_config_with_env(&args, td.path(), &dup_env).expect("dup cfg");
-        let dup_err = resolve_appimage_options(&dup_cfg).unwrap_err();
-        assert!(
-            dup_err.message.contains("--runtime-file"),
-            "got: {}",
-            dup_err.message
-        );
+        assert!(validate_appimage_options(&opts).is_err());
     }
 }
 
@@ -337,11 +422,10 @@ fn appimage_mock_tool_records_runtime_hashes_and_ingests_in_rune_update() {
     let (want_bytes, want_sha256, want_blake3) = hash_file(&runtime_path).expect("hash runtime");
     let out_dir = td.path().join("out");
 
-    let env = BundleEnv {
+    let env = AppImageEnv {
         appimagetool: Some(mock_tool.clone()),
         appimage_runtime_file: Some(runtime_path.clone()),
         appimagetool_args: Some("--comp zstd --no-appstream".to_string()),
-        ..BundleEnv::default()
     };
     let args = BundleArgs {
         target: Some("x86_64-unknown-linux-gnu".to_string()),
@@ -350,10 +434,14 @@ fn appimage_mock_tool_records_runtime_hashes_and_ingests_in_rune_update() {
         formats: vec![BundleFormat::AppImage],
         ..BundleArgs::default()
     };
-    let cfg = resolve_bundle_config_with_env(&args, td.path(), &env).expect("resolve");
+    let cfg =
+        resolve_bundle_config_with_env(&args, td.path(), &BundleEnv::default()).expect("resolve");
+    let opts =
+        resolve_appimage_options(&cfg, td.path(), &AppImageArgs::default(), &env).expect("opts");
 
     // Non-Linux host still fails with the Linux-host diagnostic.
-    let host_err = execute_bundle_for_host(&cfg, BundleTargetOs::MacOs).unwrap_err();
+    let host_err =
+        execute_bundle_for_host_with_options(&cfg, BundleTargetOs::MacOs, &opts).unwrap_err();
     assert!(
         host_err.message.contains("Linux host"),
         "got: {}",
@@ -361,9 +449,10 @@ fn appimage_mock_tool_records_runtime_hashes_and_ingests_in_rune_update() {
     );
 
     // Simulated Linux host executes mock appimagetool and records runtime provenance.
-    let receipt = execute_bundle_for_host(&cfg, BundleTargetOs::Linux).expect("bundle appimage");
+    let outcome = execute_bundle_for_host_with_options(&cfg, BundleTargetOs::Linux, &opts)
+        .expect("bundle appimage");
     assert_eq!(
-        receipt.appimage_runtime,
+        outcome.appimage_runtime,
         Some(AppImageRuntimeReceipt {
             path: runtime_path.clone(),
             bytes: want_bytes,
@@ -402,17 +491,19 @@ fn appimage_mock_tool_records_runtime_hashes_and_ingests_in_rune_update() {
     let ingested = load_bundle_receipt(&rpath, Some("https://releases.acme.test/stable"))
         .expect("rune-update must ingest emitted bundle.json");
     assert_eq!(ingested.targets.len(), 1);
-    assert_eq!(ingested.targets[0].target, "linux-x64-appimage");
+    assert_eq!(ingested.targets[0].target_key, "linux-x64-appimage");
 
     // Missing runtime file fails on real execution, while dry-run records path with None hashes.
     let missing = td.path().join("does-not-exist-runtime");
-    let miss_env = BundleEnv {
+    let miss_env = AppImageEnv {
         appimagetool: Some(mock_tool),
         appimage_runtime_file: Some(missing.clone()),
-        ..BundleEnv::default()
+        ..AppImageEnv::default()
     };
-    let miss_cfg = resolve_bundle_config_with_env(&args, td.path(), &miss_env).expect("miss cfg");
-    let miss_err = execute_bundle_for_host(&miss_cfg, BundleTargetOs::Linux).unwrap_err();
+    let miss_opts = resolve_appimage_options(&cfg, td.path(), &AppImageArgs::default(), &miss_env)
+        .expect("miss opts");
+    let miss_err =
+        execute_bundle_for_host_with_options(&cfg, BundleTargetOs::Linux, &miss_opts).unwrap_err();
     assert!(
         miss_err.message.contains("AppImage runtime file not found"),
         "got: {}",
@@ -423,10 +514,13 @@ fn appimage_mock_tool_records_runtime_hashes_and_ingests_in_rune_update() {
         dry_run: true,
         ..args
     };
-    let dry_cfg = resolve_bundle_config_with_env(&dry_args, td.path(), &miss_env).expect("dry cfg");
-    let dry_receipt = execute_bundle_for_host(&dry_cfg, BundleTargetOs::Linux).expect("dry-run");
+    let dry_cfg = resolve_bundle_config_with_env(&dry_args, td.path(), &BundleEnv::default())
+        .expect("dry cfg");
+    let dry_outcome =
+        execute_bundle_for_host_with_options(&dry_cfg, BundleTargetOs::Linux, &miss_opts)
+            .expect("dry-run");
     assert_eq!(
-        dry_receipt.appimage_runtime,
+        dry_outcome.appimage_runtime,
         Some(AppImageRuntimeReceipt {
             path: missing,
             bytes: 0,

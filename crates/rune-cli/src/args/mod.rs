@@ -223,6 +223,12 @@ pub fn parse_os_with_dirs(argv: &[OsString], dirs: &[PathBuf]) -> Result<Command
     parse_os_impl(argv, Some(dirs))
 }
 
+pub(crate) fn parse_os_with_appimage(
+    argv: &[OsString],
+) -> Result<(Command, crate::bundle::AppImageArgs), CliError> {
+    parse_os_impl_with_appimage(argv, None)
+}
+
 fn os_args_to_utf8(cmd: &str, args: &[OsString]) -> Result<Vec<String>, CliError> {
     let mut out = Vec::with_capacity(args.len());
     for arg in args {
@@ -241,6 +247,13 @@ fn parse_os_impl(
     argv: &[OsString],
     explicit_dirs: Option<&[PathBuf]>,
 ) -> Result<Command, CliError> {
+    parse_os_impl_with_appimage(argv, explicit_dirs).map(|(cmd, _)| cmd)
+}
+
+fn parse_os_impl_with_appimage(
+    argv: &[OsString],
+    explicit_dirs: Option<&[PathBuf]>,
+) -> Result<(Command, crate::bundle::AppImageArgs), CliError> {
     let mut slice = argv.get(1..).unwrap_or(&[]);
     if let Some(exe) = argv.first() {
         let stem = std::path::Path::new(exe).file_stem();
@@ -252,7 +265,7 @@ fn parse_os_impl(
     }
 
     let Some(first_os) = slice.first() else {
-        return Ok(Command::Help(None));
+        return Ok((Command::Help(None), crate::bundle::AppImageArgs::default()));
     };
     let Some(first) = first_os.to_str() else {
         return Err(usage_fmt(format_args!(
@@ -261,7 +274,7 @@ fn parse_os_impl(
         )));
     };
 
-    match first {
+    let cmd = match first {
         "-h" | "--help" => Ok(Command::Help(None)),
         "help" => Ok(Command::Help(
             slice.get(1).and_then(|s| s.to_str()).map(ToString::to_string),
@@ -290,7 +303,12 @@ fn parse_os_impl(
         "replay" => parse_replay(&os_args_to_utf8("replay", &slice[1..])?),
         "inspect" => crate::inspect::parse_inspect(&os_args_to_utf8("inspect", &slice[1..])?),
         "android" => crate::android::parse_android(&os_args_to_utf8("android", &slice[1..])?),
-        "bundle" => crate::bundle::parse_bundle(&os_args_to_utf8("bundle", &slice[1..])?),
+        "bundle" => {
+            return crate::bundle::parse_bundle_with_appimage(&os_args_to_utf8(
+                "bundle",
+                &slice[1..],
+            )?);
+        }
         "split" => parse_split(&os_args_to_utf8("split", &slice[1..])?),
         other => {
             if crate::external::is_valid_external_name(other) {
@@ -302,16 +320,20 @@ fn parse_os_impl(
                     }
                 };
                 if let Some(program) = program {
-                    return Ok(Command::External(ExternalArgs {
-                        name: other.to_string(),
-                        program,
-                        args: slice[1..].to_vec(),
-                    }));
+                    return Ok((
+                        Command::External(ExternalArgs {
+                            name: other.to_string(),
+                            program,
+                            args: slice[1..].to_vec(),
+                        }),
+                        crate::bundle::AppImageArgs::default(),
+                    ));
                 }
             }
             Err(usage_fmt(format_args!(
                 "unknown command '{other}'. Run `rune --help` to see available commands."
             )))
         }
-    }
+    }?;
+    Ok((cmd, crate::bundle::AppImageArgs::default()))
 }

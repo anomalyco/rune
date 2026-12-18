@@ -12,20 +12,42 @@ use crate::args::error_fmt;
 use crate::bundle::archive::{hash_file, non_symlink_metadata};
 use crate::bundle::config::{ResolvedBundleConfig, resolve_bundle_config};
 use crate::bundle::{
-    AppImageRuntimeReceipt, BundleArch, BundleArgs, BundleArtifact, BundleFormat, BundleReceipt,
-    BundleTargetOs, CommandSpec, linux, macos, windows,
+    AppImageArgs, AppImageRuntimeReceipt, BundleArch, BundleArgs, BundleArtifact, BundleFormat,
+    BundleOutcome, BundleReceipt, BundleTargetOs, CommandSpec, linux, macos, windows,
 };
 use crate::cargo_program;
 
 /// CLI entry point for `rune bundle`.
 pub fn run(args: &BundleArgs) -> Result<(), CliError> {
+    run_with_appimage(args, &AppImageArgs::default())
+}
+
+/// CLI entry point for `rune bundle` with optional sidecar [`AppImageArgs`].
+pub fn run_with_appimage(
+    args: &BundleArgs,
+    appimage_args: &AppImageArgs,
+) -> Result<(), CliError> {
     let cwd = env::current_dir()
         .map_err(|err| error_fmt(format_args!("failed to read current directory: {err}")))?;
     let cfg = resolve_bundle_config(args, &cwd)?;
-    let receipt = execute_bundle(&cfg)?;
+    let appimage_opts = if cfg.target_os == BundleTargetOs::Linux
+        && cfg.formats.contains(&BundleFormat::AppImage)
+    {
+        linux::resolve_appimage_options(
+            &cfg,
+            &cwd,
+            appimage_args,
+            &linux::AppImageEnv::from_env(),
+        )?
+    } else {
+        linux::AppImageOptions::default()
+    };
+    let host_os = BundleTargetOs::current().unwrap_or(BundleTargetOs::Linux);
+    let outcome = execute_bundle_for_host_with_options(&cfg, host_os, &appimage_opts)?;
+    let receipt = &outcome.receipt;
 
     if cfg.json {
-        println!("{}", receipt.to_json_pretty()?);
+        println!("{}", outcome.to_json_pretty()?);
     } else {
         let mode = if cfg.dry_run { " (dry-run)" } else { "" };
         println!(
@@ -39,7 +61,7 @@ pub fn run(args: &BundleArgs) -> Result<(), CliError> {
             };
             println!("  [{:<9}] {}{hash_info}", art.format.as_str(), art.path.display());
         }
-        if let Some(rt) = &receipt.appimage_runtime {
+        if let Some(rt) = &outcome.appimage_runtime {
             let info = match &rt.sha256 {
                 Some(sha) => format!(" ({} bytes, sha256:{})", rt.bytes, short_sha_prefix(sha)),
                 None => String::new(),
@@ -114,8 +136,18 @@ pub fn execute_bundle_for_host(
     cfg: &ResolvedBundleConfig,
     host_os: BundleTargetOs,
 ) -> Result<BundleReceipt, CliError> {
+    execute_bundle_for_host_with_options(cfg, host_os, &linux::AppImageOptions::default())
+        .map(|outcome| outcome.receipt)
+}
+
+/// Executes packaging with an explicit `host_os` and sidecar [`linux::AppImageOptions`].
+pub fn execute_bundle_for_host_with_options(
+    cfg: &ResolvedBundleConfig,
+    host_os: BundleTargetOs,
+    appimage_opts: &linux::AppImageOptions,
+) -> Result<BundleOutcome, CliError> {
     if cfg.dry_run {
-        return build_dry_run_receipt(cfg, host_os);
+        return build_dry_run_receipt(cfg, host_os, appimage_opts);
     }
 
     let binary = resolve_or_build_binary(cfg)?;
@@ -136,7 +168,7 @@ pub fn execute_bundle_for_host(
             (res.artifacts, res.signed, false)
         }
         BundleTargetOs::Linux => {
-            let res = linux::package_linux(cfg, &binary, host_os)?;
+            let res = linux::package_linux_with_options(cfg, &binary, host_os, appimage_opts)?;
             (res.artifacts, false, false)
         }
     };
@@ -148,7 +180,7 @@ pub fn execute_bundle_for_host(
 
     let appimage_runtime = if cfg.target_os == BundleTargetOs::Linux
         && cfg.formats.contains(&BundleFormat::AppImage)
-        && let Some(runtime_path) = &cfg.appimage_runtime_file
+        && let Some(runtime_path) = &appimage_opts.runtime_file
     {
         let (bytes, sha256, blake3) = hash_file(runtime_path)?;
         Some(AppImageRuntimeReceipt {
@@ -172,10 +204,13 @@ pub fn execute_bundle_for_host(
         signed,
         notarized,
         artifacts,
+    };
+    let outcome = BundleOutcome {
+        receipt,
         appimage_runtime,
     };
 
-    let mut json = receipt.to_json_pretty()?;
+    let mut json = outcome.to_json_pretty()?;
     json.push('\n');
     let rpath = receipt_path(cfg);
     fs::write(&rpath, json.as_bytes()).map_err(|err| {
@@ -185,13 +220,14 @@ pub fn execute_bundle_for_host(
         ))
     })?;
 
-    Ok(receipt)
+    Ok(outcome)
 }
 
 fn build_dry_run_receipt(
     cfg: &ResolvedBundleConfig,
     host_os: BundleTargetOs,
-) -> Result<BundleReceipt, CliError> {
+    appimage_opts: &linux::AppImageOptions,
+) -> Result<BundleOutcome, CliError> {
     let mut appimage_runtime = None;
     let (signed, notarized) = match cfg.target_os {
         BundleTargetOs::MacOs => {
@@ -207,12 +243,14 @@ fn build_dry_run_receipt(
         }
         BundleTargetOs::Linux => {
             if cfg.formats.contains(&BundleFormat::AppImage) {
-                let opts = linux::resolve_appimage_options(cfg)?;
-                appimage_runtime = opts.runtime_file.map(|path| AppImageRuntimeReceipt {
-                    path,
-                    bytes: 0,
-                    sha256: None,
-                    blake3: None,
+                linux::validate_appimage_options(appimage_opts)?;
+                appimage_runtime = appimage_opts.runtime_file.clone().map(|path| {
+                    AppImageRuntimeReceipt {
+                        path,
+                        bytes: 0,
+                        sha256: None,
+                        blake3: None,
+                    }
                 });
             }
             (false, false)
@@ -239,17 +277,19 @@ fn build_dry_run_receipt(
         })
         .collect();
 
-    Ok(BundleReceipt {
-        schema: 1,
-        app_id: cfg.app_id.clone(),
-        name: cfg.name.clone(),
-        executable: cfg.bin.clone(),
-        version: cfg.version.clone(),
-        build_version: cfg.build_version.clone(),
-        target: cfg.target_label(),
-        signed,
-        notarized,
-        artifacts,
+    Ok(BundleOutcome {
+        receipt: BundleReceipt {
+            schema: 1,
+            app_id: cfg.app_id.clone(),
+            name: cfg.name.clone(),
+            executable: cfg.bin.clone(),
+            version: cfg.version.clone(),
+            build_version: cfg.build_version.clone(),
+            target: cfg.target_label(),
+            signed,
+            notarized,
+            artifacts,
+        },
         appimage_runtime,
     })
 }

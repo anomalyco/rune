@@ -110,10 +110,17 @@ pub struct BundleArgs {
     pub sign: bool,
     pub publisher: Option<String>,
     pub shortcut_basename: Option<String>,
-    pub appimagetool: Option<PathBuf>,
-    pub appimage_runtime_file: Option<PathBuf>,
     pub dry_run: bool,
     pub json: bool,
+}
+
+/// Sidecar CLI flags for Linux AppImage packaging (`--appimagetool`,
+/// `--appimage-runtime-file`), kept outside [`BundleArgs`] to preserve struct-literal
+/// compatibility for library callers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AppImageArgs {
+    pub appimagetool: Option<PathBuf>,
+    pub appimage_runtime_file: Option<PathBuf>,
 }
 
 fn reject_inline(flag: &str, inline: Option<&str>) -> Result<(), CliError> {
@@ -147,15 +154,19 @@ fn parse_usage_pair(raw: &str) -> Result<(String, String), CliError> {
     Ok((key.to_string(), desc.to_string()))
 }
 
-pub(crate) fn parse_bundle(args: &[String]) -> Result<Command, CliError> {
+/// Parses `rune bundle` flags, returning [`AppImageArgs`] alongside the parsed [`Command`].
+pub fn parse_bundle_with_appimage(args: &[String]) -> Result<(Command, AppImageArgs), CliError> {
     let mut opts = BundleArgs::default();
+    let mut appimage = AppImageArgs::default();
     let mut i = 0;
 
     while i < args.len() {
         let raw = args[i].as_str();
         let (flag, inline) = split_flag(raw);
         match flag {
-            "-h" | "--help" => return Ok(Command::Help(Some("bundle".to_string()))),
+            "-h" | "--help" => {
+                return Ok((Command::Help(Some("bundle".to_string())), AppImageArgs::default()));
+            }
             "--manifest-path" => {
                 let v = value_or_next(args, &mut i, "--manifest-path", inline)?;
                 opts.manifest_path = Some(PathBuf::from(v));
@@ -293,14 +304,14 @@ pub(crate) fn parse_bundle(args: &[String]) -> Result<Command, CliError> {
                 if v.trim().is_empty() {
                     return Err(CliError::usage("--appimagetool must not be empty"));
                 }
-                opts.appimagetool = Some(PathBuf::from(v));
+                appimage.appimagetool = Some(PathBuf::from(v));
             }
             "--appimage-runtime-file" => {
                 let v = value_or_next(args, &mut i, "--appimage-runtime-file", inline)?;
                 if v.trim().is_empty() {
                     return Err(CliError::usage("--appimage-runtime-file must not be empty"));
                 }
-                opts.appimage_runtime_file = Some(PathBuf::from(v));
+                appimage.appimage_runtime_file = Some(PathBuf::from(v));
             }
             "--dry-run" => {
                 reject_inline("--dry-run", inline)?;
@@ -319,5 +330,5 @@ pub(crate) fn parse_bundle(args: &[String]) -> Result<Command, CliError> {
         i += 1;
     }
 
-    Ok(Command::Bundle(opts))
+    Ok((Command::Bundle(opts), appimage))
 }
