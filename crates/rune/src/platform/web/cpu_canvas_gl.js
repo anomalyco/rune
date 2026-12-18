@@ -31,13 +31,36 @@ void main() {
 }
 `;
 
-function glFlagDisabled() {
+const GECKO_UA_RE = /\b(?:firefox|gecko)\//i;
+const LIKE_GECKO_RE = /\blike\s+gecko\b/gi;
+
+function readGlFlag() {
     try {
-        const flag = globalThis.RUNE_CPU_GL;
-        return flag === false || flag === 'off' || flag === '0';
+        return globalThis.RUNE_CPU_GL;
     } catch {
-        return false;
+        return undefined;
     }
+}
+
+function readUserAgent() {
+    try {
+        const ua = globalThis.navigator?.userAgent;
+        return typeof ua === 'string' ? ua : '';
+    } catch {
+        return '';
+    }
+}
+
+// Whether `CpuCanvas::under` should promote to the WebGL2 `texSubImage2D` uploader.
+// Honors `globalThis.RUNE_CPU_GL` overrides (`false`/`'off'`/`'0'` force 2D; `true`/`'on'`/`'1'`
+// force WebGL2). Otherwise skips Gecko/Firefox — where large-rect WebGL2 uploads on ANGLE D3D11
+// regressed 2.4-2.8x and added ~146 MB PrivateBytes over the SIMD 2D path — while keeping Chromium
+// and WebKit (including `like Gecko` tokens and iOS `FxiOS`) on WebGL2.
+export function allowWebgl2(userAgent = readUserAgent(), flag = readGlFlag()) {
+    if (flag === false || flag === 'off' || flag === '0') return false;
+    if (flag === true || flag === 'on' || flag === '1') return true;
+    if (typeof userAgent !== 'string' || userAgent.length === 0) return true;
+    return !GECKO_UA_RE.test(userAgent.replace(LIKE_GECKO_RE, ''));
 }
 
 function drainGlError(gl) {
@@ -71,8 +94,8 @@ function compileShader(gl, type, source) {
     return shader;
 }
 
-export function createGlUploader(canvas, transparent, onLostCallback = null) {
-    if (glFlagDisabled()) return null;
+export function createGlUploader(canvas, transparent, onLostCallback = null, userAgent = readUserAgent()) {
+    if (!allowWebgl2(userAgent)) return null;
     if (!canvas || typeof canvas.getContext !== 'function') return null;
     const isTransparent = !!transparent;
     let gl = null;

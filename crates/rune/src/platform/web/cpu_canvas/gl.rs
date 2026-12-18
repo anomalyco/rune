@@ -18,6 +18,9 @@ const BOOT_FRAMES_BEFORE_GL: u8 = 3;
 
 #[wasm_bindgen(module = "/src/platform/web/cpu_canvas_gl.js")]
 extern "C" {
+    #[wasm_bindgen(js_name = allowWebgl2)]
+    fn allow_webgl2_js() -> bool;
+
     #[wasm_bindgen(catch, js_name = createGlUploader)]
     fn create_gl_uploader_js(
         canvas: &web_sys::HtmlCanvasElement,
@@ -198,6 +201,10 @@ impl CpuCanvas {
 
     fn try_promote_to_gl(&mut self, w: u32, h: u32) -> Option<u64> {
         let over = self.over.as_ref()?;
+        if !allow_webgl2_js() {
+            self.gl_disabled = true;
+            return None;
+        }
         let next = create_underlay_canvas(&self.canvas, over, w, h)?;
         let Some(mut gl) = GlUploader::try_new(&next, self.transparent, self.wake.as_ref()) else {
             self.gl_disabled = true;

@@ -4,6 +4,7 @@ import test from 'node:test';
 import {
     FRAGMENT_SHADER,
     VERTEX_SHADER,
+    allowWebgl2,
     createGlUploader,
     disposeGlUploader,
     isGlLost,
@@ -458,4 +459,65 @@ test('uploadGlRects checks non-throwing getError() on alloc/resize only, drainin
     const upErrState = createGlUploader(makeMockCanvas(upErrGl), false);
     assert.equal(uploadGlRects(upErrState, buf, 4, 4, new Uint32Array(0), true), false);
     assert.equal(upErrGl._inspect().draws.length, 0);
+});
+
+test('allowWebgl2 skips Gecko/Firefox, allows Chromium/WebKit/empty UA, and honors RUNE_CPU_GL overrides', () => {
+    const geckoUas = [
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:162.0) Gecko/20100101 Firefox/162.0',
+        'Mozilla/5.0 (X11; Linux x86_64; rv:162.0) Gecko/20100101 Firefox/162.0',
+        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:162.0) Gecko/20100101 Firefox/162.0',
+        'Mozilla/5.0 (Android 15; Mobile; rv:162.0) Gecko/162.0 Firefox/162.0',
+        'Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Thunderbird/128.0',
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) (KHTML, like Gecko) Firefox/162.0',
+    ];
+    for (const ua of geckoUas) {
+        assert.equal(allowWebgl2(ua, undefined), false, `expected Gecko UA rejected: ${ua}`);
+        assert.equal(allowWebgl2(ua, true), true, `expected RUNE_CPU_GL=true override: ${ua}`);
+        assert.equal(allowWebgl2(ua, 'on'), true, `expected RUNE_CPU_GL="on" override: ${ua}`);
+        assert.equal(allowWebgl2(ua, '1'), true, `expected RUNE_CPU_GL="1" override: ${ua}`);
+    }
+
+    const allowedUas = [
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36',
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36 Edg/148.0.0.0',
+        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15',
+        'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1',
+        'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) FxiOS/132.0 Mobile/15E148 Safari/605.1.15',
+        'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Electron/33.0.0 Safari/537.36',
+        '',
+        null,
+        undefined,
+    ];
+    for (const ua of allowedUas) {
+        assert.equal(allowWebgl2(ua, undefined), true, `expected UA allowed: ${String(ua)}`);
+        assert.equal(allowWebgl2(ua, false), false, `expected RUNE_CPU_GL=false override: ${String(ua)}`);
+        assert.equal(allowWebgl2(ua, 'off'), false, `expected RUNE_CPU_GL="off" override: ${String(ua)}`);
+        assert.equal(allowWebgl2(ua, '0'), false, `expected RUNE_CPU_GL="0" override: ${String(ua)}`);
+    }
+
+    // createGlUploader returns null on Firefox without ever calling getContext('webgl2').
+    const prev = globalThis.RUNE_CPU_GL;
+    try {
+        delete globalThis.RUNE_CPU_GL;
+        const ffCanvas = makeMockCanvas(makeMockGl());
+        assert.equal(createGlUploader(ffCanvas, false, null, geckoUas[0]), null);
+        assert.equal(ffCanvas._contextCalls.length, 0, 'Gecko must never allocate a WebGL2 context');
+
+        const chromeCanvas = makeMockCanvas(makeMockGl());
+        assert.ok(createGlUploader(chromeCanvas, false, null, allowedUas[0]));
+        assert.equal(chromeCanvas._contextCalls.length, 1);
+
+        const safariCanvas = makeMockCanvas(makeMockGl());
+        assert.ok(createGlUploader(safariCanvas, false, null, allowedUas[2]));
+        assert.equal(safariCanvas._contextCalls.length, 1);
+
+        // Explicit opt-in override still allows forcing WebGL2 on Firefox (for benchmarking/tests).
+        globalThis.RUNE_CPU_GL = true;
+        const forcedCanvas = makeMockCanvas(makeMockGl());
+        assert.ok(createGlUploader(forcedCanvas, false, null, geckoUas[0]));
+        assert.equal(forcedCanvas._contextCalls.length, 1);
+    } finally {
+        if (prev === undefined) delete globalThis.RUNE_CPU_GL;
+        else globalThis.RUNE_CPU_GL = prev;
+    }
 });
