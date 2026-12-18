@@ -78,6 +78,8 @@ pub mod power;
 #[doc(hidden)]
 pub mod power;
 #[cfg(feature = "desktop-shell")]
+pub mod privacy;
+#[cfg(feature = "desktop-shell")]
 pub mod print;
 #[cfg(not(feature = "desktop-shell"))]
 #[path = "desktop_shell_stubs/print.rs"]

@@ -172,6 +172,9 @@ pub(crate) use rune_shell::power;
 pub mod present;
 #[cfg(feature = "full-runtime")]
 #[cfg(feature = "desktop-shell")]
+pub use rune_shell::privacy;
+#[cfg(feature = "full-runtime")]
+#[cfg(feature = "desktop-shell")]
 pub mod print;
 #[cfg(feature = "full-runtime")]
 #[cfg(not(feature = "desktop-shell"))]
