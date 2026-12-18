@@ -44,6 +44,7 @@ pub(crate) const ENC_BOOL_OBJ_OBJ_BLK: &CStr = c"c@:@@@?";
 
 pub(crate) const ENC_VOID_0: &CStr = c"v@:";
 pub(crate) const ENC_VOID_1: &CStr = c"v@:@";
+pub(crate) const ENC_VOID_2: &CStr = c"v@:@@";
 pub(crate) const ENC_VOID_4_KVO: &CStr = c"v@:@@@^v";
 pub(crate) const ENC_VOID_SEL: &CStr = c"v@::";
 pub(crate) const ENC_VOID_RECT: &CStr = c"v@:{CGRect={CGPoint=dd}{CGSize=dd}}";

@@ -450,3 +450,97 @@ fn non_ios_noop_parity_and_el_tx_size_invariants() {
     assert!(a.take_cold(|cold| &mut cold.register_remote_notifications));
     assert!(!a.take_cold(|cold| &mut cold.register_remote_notifications));
 }
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+#[test]
+fn desktop_typed_window_app_drains_buffered_and_live_remote_notifications() {
+    use crate::window::host::app::{TypedWindowApp, WindowApp};
+    use crate::window::shell_hooks::ShortcutsGuard;
+
+    static TOKENS: Channel<Result<Vec<u8>, String>> = Channel::new();
+    static NOTES: Channel<IncomingRemoteNotification> = Channel::new();
+
+    TOKENS.prepare();
+    NOTES.prepare();
+    assert!(TOKENS.try_receive(Ok(vec![0xDE, 0xAD, 0xBE, 0xEF])));
+    assert!(TOKENS.try_receive(Err("missing entitlement".to_owned())));
+    assert!(NOTES.try_receive(IncomingRemoteNotification {
+        user_info_json: r#"{"aps":{"content-available":1}}"#.to_owned(),
+        completion: RemoteNotificationCompletion::noop(),
+    }));
+
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = Arc::clone(&wakes);
+    let waker: crate::runtime::Waker = Arc::new(move || {
+        wakes_cb.fetch_add(1, Ordering::SeqCst);
+    });
+
+    let mut app = App::new(push_spec())
+        .on_remote_notification_token(|s, res, tx| {
+            if res.is_err() {
+                s.requested_register = true;
+                tx.register_remote_notifications();
+            }
+            s.tokens.push(res);
+        })
+        .on_remote_notification(|s, json, done, _| {
+            s.payloads.push(json);
+            done.finish(RemoteNotificationFetchResult::NewData);
+        });
+    app.shared.core.connect(Arc::clone(&waker));
+    let rn_host = RemoteNotificationHost::from_app_with_channels(&mut app, &TOKENS, &NOTES);
+    let mut win = TypedWindowApp::from_app(app, Arc::clone(&waker));
+    assert!(win.remote_notifications.is_none());
+    win.remote_notifications = Some(rn_host);
+
+    let shortcuts = ShortcutsGuard::attach(&win.shared, Arc::clone(&waker), false, false);
+    let mut menus =
+        crate::overlay::runtime_hooks::shell_presenters::native_menu_attach(&win.shared, false);
+
+    assert!(win.has_updates());
+    assert!(wakes.load(Ordering::SeqCst) >= 3);
+
+    win.drain_startup(&shortcuts, &mut menus);
+    assert!(!win.has_updates());
+    let crate::app::shared_runtime::HostRuntime::Owned(ref rt) = win.rt else {
+        panic!("expected owned runtime");
+    };
+    assert_eq!(
+        rt.state.tokens,
+        vec![
+            Ok(vec![0xDE, 0xAD, 0xBE, 0xEF]),
+            Err("missing entitlement".to_owned()),
+        ]
+    );
+    assert_eq!(
+        rt.state.payloads,
+        vec![r#"{"aps":{"content-available":1}}"#]
+    );
+    assert!(rt.state.requested_register);
+
+    let wakes_before = wakes.load(Ordering::SeqCst);
+    assert!(TOKENS.try_receive(Ok(vec![0x42])));
+    assert!(NOTES.try_receive(IncomingRemoteNotification {
+        user_info_json: r#"{"aps":{"alert":"hi"}}"#.to_owned(),
+        completion: RemoteNotificationCompletion::noop(),
+    }));
+    assert!(win.has_updates());
+    assert!(wakes.load(Ordering::SeqCst) > wakes_before);
+
+    let (_reqs, had_updates, updated) = win.drain_window(&shortcuts, &mut menus);
+    assert!(had_updates);
+    assert!(updated);
+    assert!(!win.has_updates());
+    let crate::app::shared_runtime::HostRuntime::Owned(ref rt) = win.rt else {
+        panic!("expected owned runtime");
+    };
+    assert_eq!(rt.state.tokens.last(), Some(&Ok(vec![0x42])));
+    assert_eq!(
+        rt.state.payloads.last().map(String::as_str),
+        Some(r#"{"aps":{"alert":"hi"}}"#)
+    );
+
+    // Closing the host unsubscribes immediately so subsequent deliveries are rejected cleanly.
+    win.close_shared();
+    assert!(!TOKENS.try_receive(Ok(vec![0x99])));
+}

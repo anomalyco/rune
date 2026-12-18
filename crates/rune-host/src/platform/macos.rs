@@ -43,6 +43,7 @@ pub mod appearance;
 #[doc(hidden)] pub mod pointer;
 #[doc(hidden)] pub mod presence;
 mod presentation;
+#[doc(hidden)] pub mod remote_notification;
 #[doc(hidden)] pub mod restorable_state;
 #[doc(hidden)] pub mod services;
 #[doc(hidden)] pub mod surface;

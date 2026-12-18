@@ -246,6 +246,10 @@ impl Host {
         let on_spotlight_open = app.on_spotlight_open.take();
         let on_share = app.on_share.take();
         let on_services = std::mem::take(&mut app.on_services);
+        #[cfg(target_os = "macos")]
+        let remote_notifications = (app.on_remote_notification_token.is_some() || app.on_remote_notification.is_some()).then(|| crate::app::remote_notification::RemoteNotificationHost::from_app(&mut app));
+        #[cfg(not(target_os = "macos"))]
+        let remote_notifications = None;
         let on_window_event = app.on_window_event;
         let on_geometry = app.on_window_geometry;
         let on_edr = app.on_edr_headroom;
@@ -351,6 +355,7 @@ impl Host {
         let typed = Box::new(TypedWindowApp {
             rt, shared, shared_waker: prepared.waker.clone(), shared_defaults: Some(shared_defaults), comp, on_frame_drawn, on_close_request, on_quit_request, on_quit_key, on_open_failed, on_close, on_rest, on_memory_warning, on_active_trim, on_quit, on_quit_cleanup, keep_visible_during_quit_cleanup, on_reopen, on_power, on_clipboard_change, on_active_space, on_open_args, on_spotlight_open, on_share, on_services, on_window_event, on_geometry, on_placement, on_edr, turn_scope, turn_scope_key: None,
             keep_layout, kept_layout: layout_seed,
+            remote_notifications,
             #[cfg(all(debug_assertions, not(target_os = "android")))]
             dev_state,
         });

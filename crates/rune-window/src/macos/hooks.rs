@@ -42,6 +42,7 @@ pub(crate) type DockMenuProvider = Box<dyn Fn() -> Option<Retained<NSMenu>>>;
 pub(crate) type ReopenHandler = Box<dyn Fn(bool) -> bool>;
 pub(crate) type ShouldTerminateHandler = fn() -> usize;
 pub(crate) type ContinueUserActivityHandler = fn(&AnyObject) -> bool;
+pub(crate) type RemoteNotificationHandler = fn(Option<&AnyObject>);
 pub(crate) type StandardMenuActionHandler = fn(&NSView, Sel);
 
 thread_local! {
@@ -50,6 +51,12 @@ thread_local! {
     static REOPEN_HANDLER: RefCell<Option<ReopenHandler>> = const { RefCell::new(None) };
     static SHOULD_TERMINATE_HANDLER: Cell<Option<ShouldTerminateHandler>> = const { Cell::new(None) };
     static CONTINUE_USER_ACTIVITY_HANDLER: Cell<Option<ContinueUserActivityHandler>> =
+        const { Cell::new(None) };
+    static DID_REGISTER_REMOTE_NOTIFICATIONS: Cell<Option<RemoteNotificationHandler>> =
+        const { Cell::new(None) };
+    static DID_FAIL_REMOTE_NOTIFICATIONS: Cell<Option<RemoteNotificationHandler>> =
+        const { Cell::new(None) };
+    static DID_RECEIVE_REMOTE_NOTIFICATION: Cell<Option<RemoteNotificationHandler>> =
         const { Cell::new(None) };
 }
 
@@ -221,6 +228,46 @@ pub(crate) fn invoke_continue_user_activity_handler(activity: &AnyObject) -> boo
             .is_some_and(|handler| handler(activity))
     }))
     .unwrap_or(false)
+}
+
+pub(crate) fn set_remote_notification_handlers(
+    did_register: Option<RemoteNotificationHandler>,
+    did_fail: Option<RemoteNotificationHandler>,
+    did_receive: Option<RemoteNotificationHandler>,
+) -> bool {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    if (did_register.is_some() || did_fail.is_some() || did_receive.is_some())
+        && has_foreign_delegate(mtm)
+    {
+        return false;
+    }
+    DID_REGISTER_REMOTE_NOTIFICATIONS.set(did_register);
+    DID_FAIL_REMOTE_NOTIFICATIONS.set(did_fail);
+    DID_RECEIVE_REMOTE_NOTIFICATION.set(did_receive);
+    true
+}
+
+fn invoke_remote_notification(
+    slot: &'static std::thread::LocalKey<Cell<Option<RemoteNotificationHandler>>>,
+    arg: Option<&AnyObject>,
+) {
+    if let Some(handler) = slot.try_with(Cell::get).ok().flatten() {
+        let _caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(arg)));
+    }
+}
+
+pub(crate) fn invoke_did_register_remote_notifications(device_token: Option<&AnyObject>) {
+    invoke_remote_notification(&DID_REGISTER_REMOTE_NOTIFICATIONS, device_token);
+}
+
+pub(crate) fn invoke_did_fail_remote_notifications(error: Option<&AnyObject>) {
+    invoke_remote_notification(&DID_FAIL_REMOTE_NOTIFICATIONS, error);
+}
+
+pub(crate) fn invoke_did_receive_remote_notification(user_info: Option<&AnyObject>) {
+    invoke_remote_notification(&DID_RECEIVE_REMOTE_NOTIFICATION, user_info);
 }
 
 /// Detaches any adopted panel registered on `source`'s [`RuneWindowDelegate`].

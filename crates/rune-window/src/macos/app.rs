@@ -28,10 +28,13 @@ use super::event_loop::{
 };
 use super::hooks::{
     KeyEventMetadata, RestorationHandlerBlock, invoke_continue_user_activity_handler,
-    invoke_dock_menu_provider, invoke_reopen_handler, invoke_should_terminate_handler,
+    invoke_did_fail_remote_notifications, invoke_did_receive_remote_notification,
+    invoke_did_register_remote_notifications, invoke_dock_menu_provider, invoke_reopen_handler,
+    invoke_should_terminate_handler,
 };
 use super::objc::{
     ENC_BOOL_OBJ_BOOL, ENC_BOOL_OBJ_OBJ_BLK, ENC_OBJ_1, ENC_USIZE_OBJ, ENC_VOID_0, ENC_VOID_1,
+    ENC_VOID_2,
     IVAR_NAME, add_ivars_slot, add_m, add_protocol, drop_ivars_on_main, impl_objc_subclass,
     read_ivars, take_ivars, write_ivars,
 };
@@ -159,6 +162,27 @@ unsafe extern "C-unwind" fn imp_continue_user_activity(
     objc_bool(activity.is_some_and(invoke_continue_user_activity_handler))
 }
 
+unsafe extern "C-unwind" fn imp_did_register_remote_notifications(
+    _this: *mut AnyObject, _cmd: Sel, _app: *mut NSApplication, device_token: *mut AnyObject,
+) {
+    // SAFETY: `device_token` is null or a live `NSData *` passed by AppKit on the main thread.
+    invoke_did_register_remote_notifications(unsafe { device_token.as_ref() });
+}
+
+unsafe extern "C-unwind" fn imp_did_fail_remote_notifications(
+    _this: *mut AnyObject, _cmd: Sel, _app: *mut NSApplication, error: *mut AnyObject,
+) {
+    // SAFETY: `error` is null or a live `NSError *` passed by AppKit on the main thread.
+    invoke_did_fail_remote_notifications(unsafe { error.as_ref() });
+}
+
+unsafe extern "C-unwind" fn imp_did_receive_remote_notification(
+    _this: *mut AnyObject, _cmd: Sel, _app: *mut NSApplication, user_info: *mut AnyObject,
+) {
+    // SAFETY: `user_info` is null or a live `NSDictionary *` passed by AppKit on the main thread.
+    invoke_did_receive_remote_notification(unsafe { user_info.as_ref() });
+}
+
 unsafe extern "C-unwind" fn imp_dealloc(this: *mut AnyObject, _cmd: Sel) {
     if this.is_null() {
         return;
@@ -248,6 +272,11 @@ impl RuneApplicationDelegate {
                             ) -> BOOL,
                             ENC_BOOL_OBJ_OBJ_BLK
                         );
+                        type RemoteNotificationImp =
+                            unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut NSApplication, *mut AnyObject);
+                        add_m!(b, sel!(application:didRegisterForRemoteNotificationsWithDeviceToken:), imp_did_register_remote_notifications, RemoteNotificationImp, ENC_VOID_2);
+                        add_m!(b, sel!(application:didFailToRegisterForRemoteNotificationsWithError:), imp_did_fail_remote_notifications, RemoteNotificationImp, ENC_VOID_2);
+                        add_m!(b, sel!(application:didReceiveRemoteNotification:), imp_did_receive_remote_notification, RemoteNotificationImp, ENC_VOID_2);
                         add_m!(
                             b,
                             sel!(dealloc),
