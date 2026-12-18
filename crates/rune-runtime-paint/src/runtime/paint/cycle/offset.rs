@@ -598,7 +598,7 @@ impl PaintCycleOffsetCoreExt for RuntimeCore {
                 if q.params[1] != KIND_LAYER_END { patched.push((inst.start + off) as u32); }
             }
         }
-        if let (Some(r), Some(ref b)) = (hit_ranges, &hit_base) {
+        if let (Some(r), Some(b)) = (hit_ranges, &hit_base) {
             let [h, w, o, hl, dr] = r;
             let (dx, dy) = (step.total_ddx, step.total_ddy);
             for ((_, dst), &br) in self.hit.hits[h].iter_mut().zip(&b.hits) { *dst = shift_rect(br, dx, dy); }
