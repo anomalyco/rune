@@ -266,6 +266,7 @@ const LARGE_SNAPSHOT_SLACK_MIN_LEN: usize = 64 * 1024;
 const LARGE_SNAPSHOT_SLACK_MIN_BYTES: usize = 16 * 1024;
 const LARGE_SNAPSHOT_SLACK_MAX_BYTES: usize = 256 * 1024;
 const LARGE_SNAPSHOT_CAP_ALIGN: usize = 4096;
+const LARGE_SNAPSHOT_IN_PLACE_GROW_MIN_CAP: usize = 1024 * 1024;
 
 /// Target `String` capacity for an edited non-secure view snapshot of `len` bytes.
 ///
@@ -527,10 +528,15 @@ impl TextEdit {
             quote_style,
             drag_anchor: _,
         } = self;
+        let old_cap = dst.text.capacity();
         let should_shrink =
-            dst.text.capacity() > 65_536 && dst.text.capacity() > text.len().saturating_mul(4);
-        let should_grow = dst.text.capacity() < text.len();
-        let certified_hash = if should_shrink || should_grow {
+            old_cap > LARGE_SNAPSHOT_SLACK_MIN_LEN && old_cap > text.len().saturating_mul(4);
+        let should_grow = old_cap < text.len();
+        let grow_empty_in_place = should_grow
+            && dst.text.is_empty()
+            && old_cap >= LARGE_SNAPSHOT_IN_PLACE_GROW_MIN_CAP
+            && text.len() - old_cap <= LARGE_SNAPSHOT_SLACK_MAX_BYTES;
+        if should_shrink || should_grow {
             wipe(&mut dst.text);
             let next_cap = if text.is_empty() {
                 0
@@ -541,23 +547,19 @@ impl TextEdit {
             } else {
                 text.len().saturating_mul(2).max(64)
             };
-            let mut next = String::with_capacity(next_cap);
-            let hash = if should_certify {
-                Some(copy_and_hash_str(text, &mut next))
+            if grow_empty_in_place {
+                dst.text.reserve_exact(next_cap);
             } else {
-                next.push_str(text);
-                None
-            };
-            dst.text = next;
-            hash
+                dst.text = String::with_capacity(next_cap);
+            }
         } else {
             dst.text.clear();
-            if should_certify {
-                Some(copy_and_hash_str(text, &mut dst.text))
-            } else {
-                dst.text.push_str(text);
-                None
-            }
+        }
+        let certified_hash = if should_certify {
+            Some(copy_and_hash_str(text, &mut dst.text))
+        } else {
+            dst.text.push_str(text);
+            None
         };
         dst.anchor = *anchor;
         dst.focus = *focus;

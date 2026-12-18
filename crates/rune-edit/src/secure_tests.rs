@@ -786,3 +786,46 @@ fn edit_burst_combines_adjacent_splices_into_one_fingerprint_pair_and_last_edit(
     let mut sec = TextEdit::new("secret").secure();
     assert!(sec.begin_edit_burst().is_none());
 }
+
+#[test]
+fn refresh_empty_large_pooled_snapshot_preserves_capacity_and_certification() {
+    let one_mib = 1024 * 1024;
+    let max_shortfall = 256 * 1024;
+
+    // Exact 1 MiB pooled buffer growing by 1 byte (uncertified) and by 256 KiB (certified).
+    for (shortfall, certify) in [(1usize, false), (6_149, false), (max_shortfall, true), (max_shortfall + 1, true)] {
+        let mut model = TextEdit::new("a".repeat(one_mib));
+        let mut dst = model.view_snapshot();
+        assert_eq!(dst.text.capacity(), one_mib, "unedited mount must stay exact-fit");
+        assert!(dst.reset_for_non_secure_pool());
+        assert!(dst.text.is_empty());
+        assert_eq!(dst.text.capacity(), one_mib);
+
+        model.insert(&"b".repeat(shortfall));
+        if certify {
+            model.refresh_view_snapshot_certified_into(&mut dst);
+            assert_eq!(
+                dst.certified_text_hash(),
+                Some(TextEdit::hash_bytes(model.text.as_bytes())),
+                "shortfall={shortfall}: certified hash must match post-growth buffer",
+            );
+        } else {
+            model.refresh_view_snapshot_into(&mut dst);
+            assert!(dst.certified_text_hash().is_none());
+        }
+        assert_eq!(dst.text.len(), one_mib + shortfall);
+        assert_eq!(dst.text.capacity(), non_secure_snapshot_capacity(model.text.len()));
+        assert_eq!(dst.text.as_bytes(), model.text.as_bytes());
+    }
+
+    // Secure transition on a large cleared buffer still replaces with exact-fit capacity.
+    let mut plain = TextEdit::new("p".repeat(one_mib));
+    let mut dst = plain.view_snapshot();
+    assert!(dst.reset_for_non_secure_pool());
+    plain.set_secure(true);
+    plain.insert("!");
+    plain.refresh_view_snapshot_into(&mut dst);
+    assert!(dst.is_secure());
+    assert_eq!(dst.text.capacity(), plain.text.len());
+    assert!(dst.certified_text_hash().is_none());
+}

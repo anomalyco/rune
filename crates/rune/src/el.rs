@@ -93,6 +93,8 @@ mod t_el_input {
     #[allow(unused_imports)] use std::fmt;
     #[allow(unused_imports)] use rune_core::HashSet;
     #[cfg(test)]
+    mod pool_grow_tests;
+    #[cfg(test)]
     mod pool_tests;
 }
 #[cfg(test)]
