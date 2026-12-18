@@ -83,7 +83,7 @@ fn handlers_for_b() -> ErasedHandlers {
     }
 }
 
-fn enter(rt: &mut Runtime<impl 'static>) {
+fn enter<S: 'static>(rt: &mut Runtime<S>) {
     rt.key(KeyEvent {
         key: Key::Enter,
         mods: Mods::default(),
