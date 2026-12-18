@@ -619,3 +619,115 @@ fn escape_without_context_menu_rest_pruning_and_action_width_sanitization() {
     rest_swipe_slots(&mut standalone, 0);
     assert!(standalone.0.is_empty() && standalone.0.capacity() == 0, "empty slot map must shrink_to_fit");
 }
+
+#[test]
+fn context_menu_opens_without_swipe_actions_and_swiping_is_noop() {
+    struct PostApp {
+        swipe: SwipeState<u8>,
+        copied: usize,
+        allow_menu: bool,
+    }
+
+    fn post_menu_actions(id: u8) -> SwipeActions {
+        if id == 0 {
+            SwipeActions::new().leading(
+                SwipeAction::new("copy", "Copy").on_trigger(|s: &mut PostApp| s.copied += 1),
+            )
+        } else {
+            SwipeActions::new()
+        }
+    }
+
+    fn post_view(s: &PostApp, _: &mut Cx<PostApp>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let inner = ListRow::new("Thread opener")
+            .on_press(|_: &mut PostApp| {})
+            .build(&k)
+            .h(48.0);
+        let row_el = SwipeRow::new("post-0", 0u8, &s.swipe, inner)
+            .role("listitem")
+            .label("Thread opener")
+            .reduced_motion(true)
+            .context_menu(s.allow_menu)
+            .bind(|st: &mut PostApp| &mut st.swipe)
+            .build(&k);
+        swipe_context_menu(
+            "thread",
+            &s.swipe,
+            |st: &mut PostApp| &mut st.swipe,
+            |id| post_menu_actions(*id),
+            &k,
+            &mut layer,
+        );
+        root(col().w_full().h_full().child(row_el), layer)
+    }
+
+    fn settle_post(rt: &mut Runtime<PostApp>) {
+        rt.frame(0.0);
+        rt.settle_all();
+        for _ in 0..30 {
+            if !rt.frame(1.0 / 60.0) {
+                break;
+            }
+        }
+    }
+
+    let mut rt = Runtime::new(
+        PostApp { swipe: SwipeState::new(), copied: 0, allow_menu: true },
+        post_view,
+        (360.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    settle_post(&mut rt);
+
+    // Zero swipe actions -> no bogus accessibility custom actions and no swipe tray/offset.
+    let tree = rt.accessibility_json();
+    let row0 = find_a11y(&tree, "post-0").expect("post-0 in accessibility tree");
+    assert!(row0["customActions"].as_array().is_none_or(Vec::is_empty));
+    for (start_x, end_x) in [(20.0, 260.0), (300.0, 40.0)] {
+        rt.touch(1, TouchPhase::Started, start_x, 24.0, 0.0);
+        rt.touch(1, TouchPhase::Moved, end_x, 24.0, 0.15);
+        rt.touch(1, TouchPhase::Ended, end_x, 24.0, 0.25);
+        settle_post(&mut rt);
+        assert_eq!(rt.state.swipe.open_row(), None);
+        assert_eq!(rt.state.swipe.physical_offset_for(&0, false), 0.0);
+    }
+
+    // Right-click opens the companion context menu and invoking Copy fires its callback.
+    rt.secondary_down(120.0, 24.0);
+    rt.secondary_up(120.0, 24.0);
+    settle_post(&mut rt);
+    assert!(rt.state.swipe.context_menu_for(&0).is_some());
+    assert!(find_a11y(&rt.accessibility_json(), "copy").is_some());
+    rt.click("copy");
+    settle_post(&mut rt);
+    assert_eq!(rt.state.copied, 1);
+    assert!(rt.state.swipe.context_menu().is_none());
+
+    // Shift+F10 and ContextMenu key also open the menu when focus is inside the row.
+    rt.pointer_down(120.0, 24.0);
+    rt.pointer_up(120.0, 24.0);
+    rt.frame(1.0 / 60.0);
+    rt.key(KeyEvent { key: Key::Function(10), mods: Mods { shift: true, ..Mods::NONE } });
+    settle_post(&mut rt);
+    assert!(rt.state.swipe.context_menu_for(&0).is_some());
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::NONE });
+    settle_post(&mut rt);
+    assert!(rt.state.swipe.context_menu().is_none());
+
+    rt.key(KeyEvent { key: Key::ContextMenu, mods: Mods::NONE });
+    settle_post(&mut rt);
+    assert!(rt.state.swipe.context_menu_for(&0).is_some());
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::NONE });
+    settle_post(&mut rt);
+
+    // Explicit `context_menu(false)` keeps triggers suppressed.
+    rt.update(|s, _| s.allow_menu = false);
+    settle_post(&mut rt);
+    rt.secondary_down(120.0, 24.0);
+    rt.secondary_up(120.0, 24.0);
+    rt.key(KeyEvent { key: Key::ContextMenu, mods: Mods::NONE });
+    settle_post(&mut rt);
+    assert!(rt.state.swipe.context_menu().is_none());
+}
