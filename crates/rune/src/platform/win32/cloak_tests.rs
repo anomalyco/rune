@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use super::{Cloak, CloakEvent, CloakSeam};
+use super::{Cloak, CloakEvent, CloakSeam, set_concealed_cloaked_with};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Call {
@@ -13,18 +13,20 @@ enum Call {
 
 struct FakeSeam {
     allow_cloak: bool,
+    allow_uncloak: bool,
     calls: Vec<Call>,
 }
 
 impl FakeSeam {
-    fn ok() -> Self { Self { allow_cloak: true, calls: Vec::new() } }
-    fn deny_cloak() -> Self { Self { allow_cloak: false, calls: Vec::new() } }
+    fn ok() -> Self { Self { allow_cloak: true, allow_uncloak: true, calls: Vec::new() } }
+    fn deny_cloak() -> Self { Self { allow_cloak: false, allow_uncloak: true, calls: Vec::new() } }
+    fn deny_uncloak() -> Self { Self { allow_cloak: true, allow_uncloak: false, calls: Vec::new() } }
 }
 
 impl CloakSeam for FakeSeam {
     fn set_cloaked(&mut self, cloaked: bool) -> bool {
         self.calls.push(Call::Cloak(cloaked));
-        !cloaked || self.allow_cloak
+        if cloaked { self.allow_cloak } else { self.allow_uncloak }
     }
     fn set_transitions_disabled(&mut self, disabled: bool) {
         self.calls.push(Call::TransitionsDisabled(disabled));
@@ -244,4 +246,94 @@ fn fullscreen_cloak_syncs_taskbar_after_uncloak_flush_and_optional_activation() 
     seam.calls.clear();
     cloak.apply_with_concealed(CloakEvent::Lift, true, &mut seam);
     assert_eq!(seam.calls, vec![Call::DwmFlush, Call::TransitionsDisabled(false)]);
+}
+
+#[test]
+fn reshowing_fullscreen_window_after_early_hide_syncs_taskbar_on_lift() {
+    let t0 = crate::time::now();
+    let d1 = t0 + Duration::from_millis(250);
+    let d2 = t0 + Duration::from_millis(500);
+
+    // Entering fullscreen then hiding before the first fullscreen frame lands skips sync while hidden.
+    let cloak = Cloak::default();
+    let mut seam = FakeSeam::ok();
+    cloak.apply_with(
+        CloakEvent::Hold { until: d1, activate: false, suppress_transitions: true, sync_fullscreen: true },
+        &mut seam,
+    );
+    seam.calls.clear();
+    cloak.apply_with(CloakEvent::Hidden, &mut seam);
+    assert_eq!(seam.calls, vec![Call::Cloak(false), Call::DwmFlush, Call::TransitionsDisabled(false)]);
+
+    // Re-showing the still-fullscreen window via `hold_fullscreen` restores the pending taskbar sync.
+    seam.calls.clear();
+    cloak.apply_with(
+        CloakEvent::Hold { until: d2, activate: false, suppress_transitions: true, sync_fullscreen: true },
+        &mut seam,
+    );
+    seam.calls.clear();
+    cloak.apply_with(CloakEvent::Lift, &mut seam);
+    assert_eq!(
+        seam.calls,
+        vec![Call::Cloak(false), Call::DwmFlush, Call::TransitionsDisabled(false), Call::SyncFullscreen],
+    );
+
+    // Re-showing a non-fullscreen window keeps `sync_fullscreen` off.
+    seam.calls.clear();
+    cloak.apply_with(
+        CloakEvent::Hold { until: d2, activate: false, suppress_transitions: false, sync_fullscreen: false },
+        &mut seam,
+    );
+    seam.calls.clear();
+    cloak.apply_with(CloakEvent::Lift, &mut seam);
+    assert_eq!(seam.calls, vec![Call::Cloak(false)]);
+
+    // Guard the `Win::show` wiring in `presentation.rs` against regressing back to `cloak.hold`.
+    let pres_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../rune-host/src/window/surface/win/presentation.rs");
+    let pres_src = std::fs::read_to_string(pres_path).expect("read presentation.rs");
+    let win_show = pres_src
+        .split("pub fn show(&mut self, focus: bool)")
+        .nth(1)
+        .and_then(|s| s.split("pub fn reveal_x11_pending").next())
+        .expect("locate Win::show");
+    let fs_pos = win_show.find("if self.is_full_screen()").expect("Win::show checks is_full_screen");
+    let hold_fs_pos = win_show.find(".hold_fullscreen(").expect("Win::show calls hold_fullscreen");
+    let hold_pos = win_show.find(".hold(").expect("Win::show keeps hold for non-fullscreen");
+    assert!(fs_pos < hold_fs_pos && hold_fs_pos < hold_pos, "unexpected Win::show cloak order: {win_show}");
+}
+
+#[test]
+fn unconcealing_always_flushes_and_resyncs_taskbar_including_after_concealed_exit() {
+    let t0 = crate::time::now();
+    let deadline = t0 + Duration::from_millis(250);
+
+    // Concealing does not flush or resync the taskbar.
+    let mut seam = FakeSeam::ok();
+    assert!(set_concealed_cloaked_with(true, &mut seam));
+    assert_eq!(seam.calls, vec![Call::Cloak(true)]);
+
+    // Failed cloak or uncloak returns false without flushing or resyncing.
+    let mut deny_hide = FakeSeam::deny_cloak();
+    assert!(!set_concealed_cloaked_with(true, &mut deny_hide));
+    assert_eq!(deny_hide.calls, vec![Call::Cloak(true)]);
+
+    let mut deny_reveal = FakeSeam::deny_uncloak();
+    assert!(!set_concealed_cloaked_with(false, &mut deny_reveal));
+    assert_eq!(deny_reveal.calls, vec![Call::Cloak(false)]);
+
+    // Exiting fullscreen while concealed suppresses `SyncFullscreen` during `Lift`; revealing must
+    // still uncloak, flush DWM, and call `SyncFullscreen` (so `MarkFullscreenWindow(FALSE)` runs).
+    let cloak = Cloak::default();
+    let mut seam = FakeSeam::ok();
+    cloak.apply_with(
+        CloakEvent::Hold { until: deadline, activate: false, suppress_transitions: true, sync_fullscreen: true },
+        &mut seam,
+    );
+    cloak.apply_with_concealed(CloakEvent::Lift, true, &mut seam);
+    assert!(!seam.calls.contains(&Call::SyncFullscreen));
+
+    seam.calls.clear();
+    assert!(set_concealed_cloaked_with(false, &mut seam));
+    assert_eq!(seam.calls, vec![Call::Cloak(false), Call::DwmFlush, Call::SyncFullscreen]);
 }

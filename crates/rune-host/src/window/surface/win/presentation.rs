@@ -134,9 +134,12 @@ impl Win {
         #[cfg(target_os = "windows")]
         {
             self.reset_cpu_pacing();
-            self.native
-                .cloak
-                .hold(&self.window, crate::time::now() + READY_FALLBACK, false);
+            let until = crate::time::now() + READY_FALLBACK;
+            if self.is_full_screen() {
+                self.native.cloak.hold_fullscreen(&self.window, until, false);
+            } else {
+                self.native.cloak.hold(&self.window, until, false);
+            }
             self.request_redraw();
         }
         self.window.set_visible(true);

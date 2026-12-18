@@ -289,13 +289,18 @@ impl Cloak {
 }
 
 /// Applies `DWMWA_CLOAK` for `WindowHandle::set_concealed`, flushing DWM and re-syncing
-/// Explorer's fullscreen taskbar mark when unconcealing a fullscreen window.
+/// Explorer's fullscreen taskbar mark whenever unconcealing so both entering and exiting
+/// fullscreen while concealed propagate cleanly on reveal.
 #[doc(hidden)] pub fn set_concealed_cloaked(window: &winit::window::Window, cloaked: bool) -> bool {
-    if !set_cloaked(window, cloaked) { return false; }
-    if !cloaked && window.fullscreen().is_some() {
-        // SAFETY: `DwmFlush` takes no arguments and waits for DWM to commit the uncloak.
-        unsafe { let _ = DwmFlush(); }
-        let _ = sync_fullscreen_taskbar(window);
+    set_concealed_cloaked_with(cloaked, &mut RealCloakSeam { window })
+}
+
+/// Seam-driven implementation of [`set_concealed_cloaked`] for unit tests without native windows.
+#[doc(hidden)] pub fn set_concealed_cloaked_with(cloaked: bool, seam: &mut impl CloakSeam) -> bool {
+    if !seam.set_cloaked(cloaked) { return false; }
+    if !cloaked {
+        seam.dwm_flush();
+        seam.sync_fullscreen();
     }
     true
 }
