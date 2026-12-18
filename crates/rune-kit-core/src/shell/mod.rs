@@ -1,7 +1,7 @@
-//! A desktop app's shell: [`SplitView`] (sidebar, main pane, inspector, title bar band) with
-//! its [`SidebarToggle`], [`PaneMotion`] and [`SidebarPeek`] settings, [`Toolbar`], [`Sidebar`]
-//! with [`SidebarSection`], [`SidebarHeader`] and [`SidebarRow`], and the app-owned
-//! [`PaneState`] behind each resizable pane and [`Reorder`] behind a list's drag to reorder;
+//! A desktop app's shell: `SplitView` (sidebar, main pane, inspector, title bar band) with
+//! its `SidebarToggle`, `PaneMotion` and `SidebarPeek` settings, `Toolbar`, `Sidebar`
+//! with `SidebarSection`, `SidebarHeader` and `SidebarRow`, and the app-owned
+//! `PaneState` behind each resizable pane and `Reorder` behind a list's drag to reorder;
 //! a [`TabStrip`] with the app-owned [`TabDragState`] behind its gestures, and the
 //! [`WindowTitlebar`] band it sits in.
 //!

@@ -28,7 +28,7 @@ fn listbox_max_height(row_height: f32) -> f32 {
     4.0 + 6.0 * (row_height + 2.0) + (row_height - 6.0).max(0.0)
 }
 
-/// Default size of a leading [`Select::icon`] glyph in points (matches [`crate::MenuItem::icon`]).
+/// Default size of a leading [`Select::icon`] glyph in points (matches `MenuItem::icon`).
 const TRIGGER_ICON: f32 = 14.0;
 
 struct TriggerMetrics {
@@ -281,7 +281,7 @@ impl Select {
         [call] label(l: impl Into<String>) => headless;
         /// An icon placed before the trigger label (14 pt by default, scaled with
         /// [`Self::control_size`] and [`Kit::with_text_scale`]; after [`Self::leading`] when both are
-        /// set), hidden from assistive technology. Matches [`crate::MenuItem::icon`].
+        /// set), hidden from assistive technology. Matches `MenuItem::icon`.
         [some] icon(i: &'static Icon) => icon;
         /// A custom element (such as a colour swatch, logo, or glyph) placed before the trigger label,
         /// vertically centred and hidden from assistive technology.
@@ -336,7 +336,7 @@ impl Select {
         /// for example a pane or safe area left free by system bars and an on-screen keyboard.
         ///
         /// Passing an empty string clears any previously configured boundary and returns to
-        /// clamping against the full window (matching [`crate::Menu::boundary`]). Falls back to
+        /// clamping against the full window (matching `Menu::boundary`). Falls back to
         /// the window when no element with `key` is mounted.
         [call] boundary(key: impl Into<String>) => headless;
         /// The trigger's press (open or close the listbox).
@@ -408,7 +408,7 @@ impl Select {
 
     /// Tooltip text shown after the hover delay while the pointer rests on the trigger
     /// ([`El::help`](rune::El::help)). Blank values clear any prior help text and leave no
-    /// tooltip (matching [`crate::MenuItem::help`]).
+    /// tooltip (matching `MenuItem::help`).
     pub fn help(mut self, text: impl Into<String>) -> Self {
         self.help = crate::nonblank(text);
         self

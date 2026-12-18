@@ -78,6 +78,22 @@ required-features = ["mermaid"]
 name = "markdown_large_bench"
 required-features = ["markdown"]
 
+[[example]]
+name = "shell"
+required-features = ["shell-layout"]
+
+[[example]]
+name = "shortcut_recorder"
+required-features = ["extra-widgets"]
+
+[[example]]
+name = "table"
+required-features = ["table"]
+
+[[example]]
+name = "tree"
+required-features = ["menu"]
+
 [dev-dependencies]
 rune-codecs = { workspace = true, default-features = false }
 procwatch = { workspace = true }

@@ -6,7 +6,7 @@ use rune::Color;
 use super::non_neg;
 use crate::Kit;
 
-/// Layout and chrome tokens for [`Accordion`](crate::Accordion) items and headers.
+/// Layout and chrome tokens for `Accordion` items and headers.
 ///
 /// ```
 /// # use rune_kit_core::{AccordionMetrics, Kit};
