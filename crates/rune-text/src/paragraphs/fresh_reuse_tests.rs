@@ -638,3 +638,227 @@ fn incremental_paste_latin1_defers_and_matches_oracle_after_fill() {
         "paste-latin1-deferred",
     );
 }
+
+fn tight_symbol_font() -> std::sync::Arc<[u8]> {
+    // Sorted unique codepoints map to 1-based glyph IDs in `make_test_font`: glyphs 1..=3 keep
+    // IBM Plex Mono's empty control/space outlines, and glyphs 9..=14 (the guarded symbols) get
+    // narrowed advances so `merge_symbol_spacing` must add clearance without host fallback fonts.
+    let mut bytes = crate::fonts_tests::system_fonts::tests::make_test_font(
+        "TightSymResizeTest",
+        &['\u{0001}', '\u{0002}', ' ', 'a', 'b', 'c', 'ם', 'ש', '→', '∏', '∑', '✂', '✈', '✉'],
+        false,
+    );
+    let num_tables = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
+    let narrow = 300u16.to_be_bytes();
+    for i in 0..num_tables {
+        let rec = 12 + i * 16;
+        if &bytes[rec..rec + 4] == b"hmtx" {
+            let off = u32::from_be_bytes([
+                bytes[rec + 8],
+                bytes[rec + 9],
+                bytes[rec + 10],
+                bytes[rec + 11],
+            ]) as usize;
+            for gid in 9..=14 {
+                bytes[off + gid * 4] = narrow[0];
+                bytes[off + gid * 4 + 1] = narrow[1];
+            }
+            break;
+        }
+    }
+    std::sync::Arc::from(bytes)
+}
+
+fn assert_single_parity(actual: &BrokenParagraph, expected: &BrokenParagraph, label: &str) {
+    let lines = |p: &BrokenParagraph| p.lines().map(|l| l.text_range()).collect::<Vec<_>>();
+    assert_eq!(lines(actual), lines(expected), "{label}: line ranges");
+    assert_eq!(actual.height.to_bits(), expected.height.to_bits(), "{label}: height");
+    assert_eq!(actual.width.to_bits(), expected.width.to_bits(), "{label}: width");
+    assert_eq!(actual.full_width.to_bits(), expected.full_width.to_bits(), "{label}: full_width");
+    assert_eq!(glyph_bits(actual), glyph_bits(expected), "{label}: glyphs");
+}
+
+#[test]
+fn symbol_wrap_after_resize_matches_fresh_deterministic() {
+    let font = tight_symbol_font();
+    let make_ts = || {
+        TextSystem::with_config(
+            crate::FontConfig::new()
+                .with_font(std::sync::Arc::clone(&font))
+                .families("TightSymResizeTest", "TightSymResizeTest")
+                .system_fonts(false),
+        )
+    };
+    let style = editor_style();
+    let dir = TextDir::Plaintext(Some(Flow::Ltr));
+
+    // Confirm the narrowed test font actually activates adjacent-symbol spacing clearance.
+    let mut probe = make_ts();
+    let isolated_sum: f32 = ["✂", "✈", "✉"]
+        .into_iter()
+        .map(|s| probe.layout_rich(s, &[], style, 1.0, None).width())
+        .sum();
+    let joined = probe.layout_rich("✂✈✉", &[], style, 1.0, None).width();
+    assert!(
+        joined > isolated_sum + 2.0,
+        "expected adjacent symbols to gain spacing clearance: joined={joined}, isolated_sum={isolated_sum}"
+    );
+
+    let check_case = |row: &str,
+                      anywhere: bool,
+                      scale: f32,
+                      from: f32,
+                      from_align: Alignment,
+                      to: f32,
+                      to_align: Alignment| {
+        let mut single_spec = make_spec(row, &[], style, false, dir, false);
+        single_spec.by_paragraph = false;
+        single_spec.wrap_anywhere = anywhere;
+        let doc = format!("abc\n{row}\ncba");
+        let mut multi_spec = make_spec(&doc, &[], style, false, dir, false);
+        multi_spec.wrap_anywhere = anywhere;
+
+        let mut cold_single_ts = make_ts();
+        let cold_single = Rc::clone(
+            cold_single_ts
+                .layout_text(&single_spec, false, scale, Some(to), to_align, None)
+                .single()
+                .expect("single layout"),
+        );
+        let mut ts = make_ts();
+        let old = Rc::clone(
+            ts.layout_text(&single_spec, false, scale, Some(from), from_align, None)
+                .single()
+                .expect("single layout"),
+        );
+        let warm = Rc::clone(
+            ts.layout_text(&single_spec, false, scale, Some(to), to_align, None)
+                .single()
+                .expect("single layout"),
+        );
+        let label = format!(
+            "single row={row:?} anywhere={anywhere} scale={scale} {from}({from_align:?})->{to}({to_align:?})"
+        );
+        assert_single_parity(&warm, &cold_single, &label);
+        assert!(
+            std::sync::Arc::ptr_eq(&old.shaped, &warm.shaped),
+            "{label}: Stage-1 shaped paragraph must stay shared across resize"
+        );
+
+        let cold_multi = expect_paragraphs(make_ts().layout_text(
+            &multi_spec,
+            true,
+            scale,
+            Some(to),
+            to_align,
+            None,
+        ));
+        // Exercise both the kept path (`Some(&prev)`) and the twin path (`None`, backed by
+        // `last_paragraphs` from the prior layout).
+        for use_prior in [true, false] {
+            let mut mts = make_ts();
+            let prev = mts.layout_text(&multi_spec, true, scale, Some(from), from_align, None);
+            let warm_multi = expect_paragraphs(mts.layout_text(
+                &multi_spec,
+                true,
+                scale,
+                Some(to),
+                to_align,
+                use_prior.then_some(&prev),
+            ));
+            let mlabel = format!(
+                "multi prior={use_prior} row={row:?} anywhere={anywhere} scale={scale} {from}({from_align:?})->{to}({to_align:?})"
+            );
+            assert_full_parity(&warm_multi, &cold_multi, &[], &mlabel);
+            assert_single_parity(
+                &warm_multi.paragraphs[1].layout,
+                &cold_multi.paragraphs[1].layout,
+                &mlabel,
+            );
+        }
+    };
+
+    // Target widths straddle both unspaced and spaced line-break thresholds at 1x and 1.25x.
+    for row in ["abc ✂✈✉ ∏∑", "abc→→ שם∑∏"] {
+        for anywhere in [false, true] {
+            for to in [10.0_f32, 14.0, 27.0, 35.0, 66.0, 70.0] {
+                check_case(row, anywhere, 1.0, 1.0, Alignment::Start, to, Alignment::Start);
+                check_case(row, anywhere, 1.0, 120.0, Alignment::Start, to, Alignment::Start);
+            }
+            for to in [14.0_f32, 18.0, 22.0, 84.0] {
+                check_case(row, anywhere, 1.25, 1.0, Alignment::Start, to, Alignment::Start);
+                check_case(row, anywhere, 1.25, 120.0, Alignment::Start, to, Alignment::Start);
+            }
+            check_case(row, anywhere, 1.0, 120.0, Alignment::Center, 14.0, Alignment::Start);
+            check_case(row, anywhere, 1.0, 120.0, Alignment::Start, 14.0, Alignment::Center);
+            check_case(row, anywhere, 1.0, 1.0, Alignment::Center, 70.0, Alignment::Start);
+        }
+    }
+}
+
+#[test]
+fn symbol_wrap_after_resize_matches_fresh_local_fonts() {
+    let dir = TextDir::Plaintext(Some(Flow::Ltr));
+    let style = editor_style();
+    for (row, scale, from, to, anywhere) in [
+        ("Symbols ✂✈✉ and ⌫⏎⇥⎋", 1.25_f32, 80.0_f32, 28.0_f32, false),
+        ("abc→→ שלום∑∏", 1.0_f32, 1.0_f32, 108.0_f32, true),
+    ] {
+        let mut single_spec = make_spec(row, &[], style, false, dir, false);
+        single_spec.by_paragraph = false;
+        single_spec.wrap_anywhere = anywhere;
+        let mut cold_ts = local_text_system();
+        let cold_single = Rc::clone(
+            cold_ts
+                .layout_text(&single_spec, false, scale, Some(to), Alignment::Start, None)
+                .single()
+                .expect("single layout"),
+        );
+        let mut warm_ts = local_text_system();
+        let _old = warm_ts.layout_text(&single_spec, false, scale, Some(from), Alignment::Start, None);
+        let warm_single = Rc::clone(
+            warm_ts
+                .layout_text(&single_spec, false, scale, Some(to), Alignment::Start, None)
+                .single()
+                .expect("single layout"),
+        );
+        assert_single_parity(
+            &warm_single,
+            &cold_single,
+            &format!("local single row={row:?} {from}->{to} anywhere={anywhere}"),
+        );
+
+        let doc = format!("prefix\n{row}\nend");
+        let mut multi_spec = make_spec(&doc, &[], style, false, dir, false);
+        multi_spec.wrap_anywhere = anywhere;
+        let cold_multi = expect_paragraphs(local_text_system().layout_text(
+            &multi_spec,
+            true,
+            scale,
+            Some(to),
+            Alignment::Start,
+            None,
+        ));
+        for use_prior in [true, false] {
+            let mut mts = local_text_system();
+            let prev = mts.layout_text(&multi_spec, true, scale, Some(from), Alignment::Start, None);
+            let warm_multi = expect_paragraphs(mts.layout_text(
+                &multi_spec,
+                true,
+                scale,
+                Some(to),
+                Alignment::Start,
+                use_prior.then_some(&prev),
+            ));
+            let label = format!(
+                "local multi prior={use_prior} row={row:?} {from}->{to} anywhere={anywhere}"
+            );
+            assert_full_parity(&warm_multi, &cold_multi, &[], &label);
+            assert_single_parity(
+                &warm_multi.paragraphs[1].layout,
+                &cold_multi.paragraphs[1].layout,
+                &label,
+            );
+        }
+    }
+}
