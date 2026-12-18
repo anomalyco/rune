@@ -46,13 +46,11 @@ pub(crate) fn view_memo(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<V
         return Err(ctx.error("view.Memo can only be called while rendering"));
     };
 
-    let memo_key = prefixed_val_id(ctx, key_val, &prefix, event_tag)
+    let memo_key = prefixed_val_key(ctx, key_val, &prefix, event_tag)
         .map_err(|what| memo_key_err(ctx, what))?;
     let mut failed: Option<String> = None;
-    let el = rune::memo::memo_with_hash(memo_key, mix(version, salt), || {
-        // `key_val` is `args.get(0)` (rooted on the JS call stack) and read before invoking JS.
-        let id = prefixed_val_id(ctx, key_val, &prefix, event_tag).unwrap_or_default();
-        build_el(ctx, build_fn, &[], &mut failed, "view.Memo build").key(id)
+    let el = rune::memo::memo_with_hash(memo_key.as_str(), mix(version, salt), || {
+        build_el(ctx, build_fn, &[], &mut failed, "view.Memo build").key(memo_key.as_str())
     });
     if let Some(message) = failed {
         top(|f| f.env.memo_failed.set(true));
@@ -443,11 +441,87 @@ pub(crate) fn mix_salt(salt: u64, dark: bool, reduced_motion: bool, event_tag: O
     h.finish()
 }
 
+/// Inline stack capacity for formatted memo keys before spilling to a heap `String`.
+const INLINE_KEY_BYTES: usize = 128;
+/// Maximum formatted byte length of an optional event tag (`'@'` + up to 20 digits for `u64::MAX`).
+const MAX_EVENT_TAG_BYTES: usize = 21;
+
+/// Stack-backed UTF-8 buffer for `<prefix><key>[@<tag>]` memo keys, spilling to `String` only
+/// past [`INLINE_KEY_BYTES`]. Owned on the caller's stack (never in thread-local storage), so
+/// nested memo builds can format keys concurrently without reentrancy conflicts.
+pub(crate) enum MemoKeyBuf {
+    Inline {
+        buf: [u8; INLINE_KEY_BYTES],
+        len: usize,
+    },
+    Heap(String),
+}
+
+impl MemoKeyBuf {
+    #[inline]
+    const fn new() -> Self {
+        Self::Inline {
+            buf: [0; INLINE_KEY_BYTES],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push_str(&mut self, s: &str) {
+        let bytes = s.as_bytes();
+        match self {
+            Self::Inline { buf, len } if bytes.len() <= INLINE_KEY_BYTES - *len => {
+                let end = *len + bytes.len();
+                buf[*len..end].copy_from_slice(bytes);
+                *len = end;
+            }
+            Self::Inline { .. } => self.spill_and_push(s),
+            Self::Heap(owned) => owned.push_str(s),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn spill_and_push(&mut self, extra: &str) {
+        let Self::Inline { buf, len } = self else {
+            return;
+        };
+        let existing =
+            std::str::from_utf8(&buf[..*len]).expect("MemoKeyBuf only appends valid UTF-8");
+        let mut owned = String::with_capacity(existing.len().saturating_add(extra.len()));
+        owned.push_str(existing);
+        owned.push_str(extra);
+        *self = Self::Heap(owned);
+    }
+
+    #[inline]
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            Self::Inline { buf, len } => {
+                std::str::from_utf8(&buf[..*len]).expect("MemoKeyBuf only appends valid UTF-8")
+            }
+            Self::Heap(owned) => owned.as_str(),
+        }
+    }
+}
+
+impl std::fmt::Write for MemoKeyBuf {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.push_str(s);
+        Ok(())
+    }
+}
+
 /// Builds `<prefix><name>` (plus `@<tag>` when `event_tag` is active) in a single allocation
 /// without `format!` overhead, so rendering the same surface or memo key under two different tags
 /// in the same frame never collides in `rune::memo`.
 pub(crate) fn prefixed_id(prefix: &str, name: &str, event_tag: Option<u64>) -> String {
-    let extra = if event_tag.is_some() { 21 } else { 0 };
+    let extra = if event_tag.is_some() {
+        MAX_EVENT_TAG_BYTES
+    } else {
+        0
+    };
     let mut out = String::with_capacity(prefix.len() + name.len() + extra);
     out.push_str(prefix);
     out.push_str(name);
@@ -455,22 +529,55 @@ pub(crate) fn prefixed_id(prefix: &str, name: &str, event_tag: Option<u64>) -> S
     out
 }
 
+/// Builds `<prefix><name>` (plus `@<tag>` when `event_tag` is active) in a stack-backed
+/// [`MemoKeyBuf`], allocating only when the formatted key exceeds [`INLINE_KEY_BYTES`].
+pub(crate) fn prefixed_key(prefix: &str, name: &str, event_tag: Option<u64>) -> MemoKeyBuf {
+    let mut tag_buf = [0u8; MAX_EVENT_TAG_BYTES];
+    let tag = format_event_tag(&mut tag_buf, event_tag);
+    if let Some(total) = prefix
+        .len()
+        .checked_add(name.len())
+        .and_then(|n| n.checked_add(tag.len()))
+        && total <= INLINE_KEY_BYTES
+    {
+        let mut buf = [0u8; INLINE_KEY_BYTES];
+        let p = prefix.len();
+        let n = name.len();
+        buf[..p].copy_from_slice(prefix.as_bytes());
+        buf[p..p + n].copy_from_slice(name.as_bytes());
+        buf[p + n..total].copy_from_slice(tag.as_bytes());
+        MemoKeyBuf::Inline { buf, len: total }
+    } else {
+        MemoKeyBuf::Heap(prefixed_id(prefix, name, event_tag))
+    }
+}
+
 /// Builds `<prefix><key>` (plus optional `@<tag>`) directly from a borrowed JS string or number
-/// in a single allocation, without intermediate `String` copies.
-fn prefixed_val_id(
+/// into a stack-backed [`MemoKeyBuf`], spilling to the heap only past [`INLINE_KEY_BYTES`].
+fn prefixed_val_key(
     ctx: &HostCtx<'_>,
     key_val: Val,
     prefix: &str,
     event_tag: Option<u64>,
-) -> Result<String, &'static str> {
+) -> Result<MemoKeyBuf, &'static str> {
     props::with_value(ctx, key_val, |val| match val {
-        Value::Str(s) => Ok(prefixed_id(prefix, s, event_tag)),
+        Value::Str(s) => Ok(prefixed_key(prefix, s, event_tag)),
         Value::Num(n) => {
-            let extra = if event_tag.is_some() { 21 } else { 0 };
-            let mut out = String::with_capacity(prefix.len() + 24 + extra);
-            out.push_str(prefix);
-            props::push_num(&mut out, n);
-            append_event_tag(&mut out, event_tag);
+            let mut tag_buf = [0u8; MAX_EVENT_TAG_BYTES];
+            let tag = format_event_tag(&mut tag_buf, event_tag);
+            let mut out = if prefix.len().saturating_add(tag.len()) < INLINE_KEY_BYTES {
+                let mut buf = MemoKeyBuf::new();
+                buf.push_str(prefix);
+                buf
+            } else {
+                let mut s = String::with_capacity(
+                    prefix.len().saturating_add(24).saturating_add(tag.len()),
+                );
+                s.push_str(prefix);
+                MemoKeyBuf::Heap(s)
+            };
+            super::values::write_num(&mut out, n);
+            out.push_str(tag);
             Ok(out)
         }
         other => Err(props::name(other)),
@@ -506,11 +613,29 @@ fn write_prefixed_val_id(
 }
 
 #[inline]
+fn format_event_tag(buf: &mut [u8; MAX_EVENT_TAG_BYTES], event_tag: Option<u64>) -> &str {
+    let Some(mut tag) = event_tag else {
+        return "";
+    };
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (tag % 10) as u8;
+        tag /= 10;
+        if tag == 0 {
+            break;
+        }
+    }
+    i -= 1;
+    buf[i] = b'@';
+    std::str::from_utf8(&buf[i..]).expect("ASCII event tag")
+}
+
+#[inline]
 fn append_event_tag(out: &mut String, event_tag: Option<u64>) {
-    use std::fmt::Write as _;
-    if let Some(tag) = event_tag {
-        out.push('@');
-        write!(out, "{tag}").ok();
+    if event_tag.is_some() {
+        let mut buf = [0u8; MAX_EVENT_TAG_BYTES];
+        out.push_str(format_event_tag(&mut buf, event_tag));
     }
 }
 

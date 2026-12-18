@@ -917,3 +917,80 @@ module.exports = {
         "trim_idle must release cached Rc<Env>"
     );
 }
+
+#[test]
+fn data_args_inline_overflow_and_array_fn_with() {
+    use super::args::{DataArgs, INLINE_DATA_ARGS};
+    use crate::{HostCtx, Val};
+
+    fn read_data(ctx: &mut HostCtx<'_>, val: Val) -> Data {
+        Data::from_val(ctx, val)
+    }
+
+    for n in [
+        0,
+        1,
+        INLINE_DATA_ARGS - 1,
+        INLINE_DATA_ARGS,
+        INLINE_DATA_ARGS + 1,
+        16,
+    ] {
+        let expected: Vec<Data> = (0..n).map(|i| Data::String(format!("v{i}"))).collect();
+        let collected: DataArgs = expected.iter().cloned().collect();
+        assert_eq!(collected.as_slice(), expected.as_slice(), "n={n}");
+        assert_eq!(
+            matches!(collected, DataArgs::Inline { .. }),
+            n <= INLINE_DATA_ARGS,
+            "n={n}"
+        );
+    }
+
+    let src = r#"
+let seen = 0;
+module.exports = {
+    count(...args) { return args.length; },
+    sum(a, b) { return (a || 0) + (b || 0); },
+    record(v) { seen += v; },
+    seen() { return seen; },
+};
+"#;
+    let script = Script::new("inline_args", Sources::single(src));
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    for n in [0_i64, 8, 9] {
+        let args = (0..n).map(Data::from);
+        assert_eq!(
+            script.query("count", args).expect("count").as_i64(),
+            Some(n)
+        );
+    }
+    let sum = export(&script, "sum");
+    assert_eq!(
+        script
+            .eval_fn_with(&sum, |_| Vec::new(), read_data)
+            .expect("vec")
+            .as_i64(),
+        Some(0)
+    );
+    assert_eq!(
+        script
+            .eval_fn_with(&sum, |_| [], read_data)
+            .expect("empty array")
+            .as_i64(),
+        Some(0)
+    );
+    assert_eq!(
+        script
+            .eval_fn_with(&sum, |_| [Val::num(10.0), Val::num(20.0)], read_data)
+            .expect("array")
+            .as_i64(),
+        Some(30)
+    );
+    let record = export(&script, "record");
+    script
+        .call("record", [Data::from(3_i64)])
+        .expect("call inline");
+    script
+        .spawn_fn_with(&record, |_| [Val::num(7.0)], None)
+        .expect("spawn array");
+    assert_eq!(script.query("seen", []).expect("seen").as_i64(), Some(10));
+}

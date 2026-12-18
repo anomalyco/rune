@@ -13,7 +13,7 @@ use crate::options::RoutedEvent;
 use crate::script::{Inner, LogLevel};
 use crate::ui::props;
 use crate::ui::rows::Spec;
-use crate::ui::view::{mix_salt, mix_version, prefixed_id};
+use crate::ui::view::{mix_salt, mix_version, prefixed_key};
 use crate::ui::{Callback, Event, attach, with_frame};
 use crate::vm::{Vm, export_fn_in_ctx};
 use crate::{ErrorKind, ScriptError};
@@ -158,7 +158,7 @@ impl Inner {
         let generation = self.absent_renders.borrow().generation(id);
         let salt = mix_salt(salt_before, dark, self.effective_reduced_motion(), tag);
         let combined = mix_version(version, salt, generation);
-        let memo_id = prefixed_id(&self.prefix, id, tag);
+        let memo_id = prefixed_key(&self.prefix, id, tag);
         enum Outcome {
             Hit,
             Present,
@@ -166,11 +166,11 @@ impl Inner {
             Failed(ScriptError),
         }
         let mut outcome = Outcome::Hit;
-        let built =
-            rune::memo::memo_with_hash(memo_id, combined, || match run(self, Rc::from(id)) {
+        let built = rune::memo::memo_with_hash(memo_id.as_str(), combined, || {
+            match run(self, Rc::from(id)) {
                 Ok(Some(el)) => {
                     outcome = Outcome::Present;
-                    el.key(prefixed_id(&self.prefix, id, tag))
+                    el.key(memo_id.as_str())
                 }
                 Ok(None) => {
                     outcome = Outcome::Absent;
@@ -180,7 +180,8 @@ impl Inner {
                     outcome = Outcome::Failed(err);
                     rune::el()
                 }
-            });
+            }
+        });
         match outcome {
             Outcome::Hit => {
                 if self.absent_renders.borrow().contains(id, combined) {
