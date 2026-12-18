@@ -105,6 +105,16 @@ macro_rules! tx_cold_fields {
             $( $(#[$custom_meta])* $custom: $custom_ty, )*
         }
 
+        /// Borrowed `custom` fields for exhaustive inspection in [`TxCold::is_clean_for_text_coalesce`].
+        struct TxColdCustomRef<'a> {
+            $( $(#[$custom_meta])* $custom: &'a $custom_ty, )*
+        }
+
+        /// Borrowed `local` fields for exhaustive inspection in [`TxCold::is_clean_for_text_coalesce`].
+        struct TxColdLocalRef<'a> {
+            $( $(#[$local_meta])* $local: &'a $local_ty, )*
+        }
+
         impl $name {
             /// Folds a later handler's requests into this one's, as `merge` folds a whole `Tx`:
             /// lists keep their order, flags add up, and the later handler's single requests win.
@@ -123,6 +133,27 @@ macro_rules! tx_cold_fields {
                 $( self.$later = $later.or(self.$later.take()); )*
                 $( if $replace.is_some() { self.$replace = $replace; } )*
                 self.merge_custom(TxColdCustom { $( $custom, )* });
+            }
+
+            /// Whether `self` carries no queued requests or local output mutations (ignoring
+            /// read-only context snapshots and an empty `trace` shell). Exhaustively covers every
+            /// field declared in [`tx_cold_fields!`].
+            #[doc(hidden)] pub fn is_clean_for_text_coalesce(&self) -> bool {
+                let $name {
+                    $( $extend, )*
+                    $( $or, )*
+                    $( $later, )*
+                    $( $replace, )*
+                    $( $custom, )*
+                    $( $local, )*
+                } = self;
+                true
+                    $( && $extend.is_empty() )*
+                    $( && !*$or )*
+                    $( && $later.is_none() )*
+                    $( && $replace.is_none() )*
+                    && Self::custom_clean(TxColdCustomRef { $( $custom, )* })
+                    && Self::local_clean(TxColdLocalRef { $( $local, )* })
             }
 
             /// Takes what a mount round's follow-up commit carries (live growth and flights),
@@ -544,5 +575,55 @@ impl TxCold {
             || !self.drop_finishes.is_empty()
             || self.recover_panic
             || !self.retained_invalidations.is_empty()
+    }
+
+    fn custom_clean(custom: TxColdCustomRef<'_>) -> bool {
+        let TxColdCustomRef {
+            keyed_wakes, live_growth, trace, hold_frame, field_menu_opened,
+            field_menu_resolution, popup_menu_opened, popup_menu_resolution, window_frame,
+            paste, clear_secret, copy, copy_image_callback, shell, quit_consent,
+            minimize_order, script_fallbacks, script_fallback_updates,
+            family_feature_updates, select, select_from_change,
+        } = custom;
+        keyed_wakes.is_empty()
+            && live_growth.is_empty()
+            && trace.as_ref().is_none_or(|t| t.events.is_empty() && t.channels.is_empty())
+            && hold_frame.is_none()
+            && !*field_menu_opened
+            && field_menu_resolution.is_none()
+            && !*popup_menu_opened
+            && popup_menu_resolution.is_none()
+            && window_frame.is_none()
+            && *paste == 0
+            && !*clear_secret
+            && copy.is_none()
+            && copy_image_callback.is_none()
+            && shell.is_none()
+            && quit_consent.is_none()
+            && minimize_order.is_none()
+            && script_fallbacks.is_none()
+            && script_fallback_updates.is_empty()
+            && family_feature_updates.is_empty()
+            && select.is_none()
+            && !*select_from_change
+    }
+
+    fn local_clean(local: TxColdLocalRef<'_>) -> bool {
+        let TxColdLocalRef {
+            drop_op_set, drop_desc_set, drag_repeat_after, defer_hover_enter, wheel_route,
+            link_rect, shortcut_activation_token,
+            // Read-only context snapshots populated by dispatch / transaction construction.
+            app_drag_pointer: _, input_visual: _, virtual_selection: _, keymap_snapshot: _,
+            retained_only, copy_writes,
+        } = local;
+        drop_op_set.is_none()
+            && drop_desc_set.is_none()
+            && drag_repeat_after.is_none()
+            && defer_hover_enter.is_none()
+            && wheel_route.is_none()
+            && link_rect.is_none()
+            && shortcut_activation_token.is_none()
+            && !*retained_only
+            && *copy_writes == 0
     }
 }

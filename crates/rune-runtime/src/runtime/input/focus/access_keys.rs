@@ -270,7 +270,7 @@ impl RuntimeCore {
     /// The active reachable element with [`El::on_menu_shortcut`] (`fallback == false`) or
     /// [`El::on_menu_shortcut_fallback`] (`fallback == true`), preferring one that contains
     /// keyboard focus, else the last in tree order. Blocked behind active modals or `El::inert`.
-    fn find_menu_shortcut(&self, fallback: bool) -> Option<usize> {
+    pub(crate) fn find_menu_shortcut(&self, fallback: bool) -> Option<usize> {
         let mut found = None;
         for i in (0..self.tree.nodes.len()).rev() {
             let has = self.tree.nodes[i].handlers.get().is_some_and(|h| {

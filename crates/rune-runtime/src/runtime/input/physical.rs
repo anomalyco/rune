@@ -2,6 +2,23 @@ use super::*;
 use crate::runtime::motion::live_check::fold_retained;
 use crate::{PhysicalInput, PhysicalKeyCode};
 
+pub(crate) fn is_modifier_key(code: PhysicalKeyCode) -> bool {
+    matches!(
+        code,
+        PhysicalKeyCode::ShiftLeft
+            | PhysicalKeyCode::ShiftRight
+            | PhysicalKeyCode::ControlLeft
+            | PhysicalKeyCode::ControlRight
+            | PhysicalKeyCode::AltLeft
+            | PhysicalKeyCode::AltRight
+            | PhysicalKeyCode::SuperLeft
+            | PhysicalKeyCode::SuperRight
+            | PhysicalKeyCode::Hyper
+            | PhysicalKeyCode::CapsLock
+            | PhysicalKeyCode::Fn
+    )
+}
+
 /// Gives a key press the host queued without `text` its logical `Key::Text` (a script's or a
 /// headless host's key), leaving `consumed_mods` as the host set it.
 #[doc(hidden)] pub fn pair_text(event: &mut PhysicalInput, key: Option<&KeyEvent>) {
@@ -345,9 +362,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn dispatch_physical(&mut self, app: &mut dyn AppDriver, event: PhysicalInput, fallback: Option<Fallback>, logical_modifier: Option<crate::Modifier>, tx: &mut Tx) -> bool {
         tx.by_keys = true;
         use crate::PhysicalKeyCode as Code;
-        let is_mod = |c: Code| logical_modifier.is_some() || matches!(c, Code::ShiftLeft | Code::ShiftRight | Code::ControlLeft
-            | Code::ControlRight | Code::AltLeft | Code::AltRight | Code::SuperLeft | Code::SuperRight
-            | Code::Hyper | Code::CapsLock | Code::Fn);
+        let is_mod = |c: Code| logical_modifier.is_some() || is_modifier_key(c);
         match event {
             PhysicalInput::Key { key, pressed: true, repeat, .. } => {
                 let logical_key = fallback.as_ref().and_then(|f| f.key.as_ref()).map(|k| &k.key);

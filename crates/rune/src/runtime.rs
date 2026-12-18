@@ -1299,6 +1299,9 @@ pub mod frame {
     pub use rune_runtime::runtime::frame::*;
     #[path = "frame/cold_outline_guard_tests.rs"]
     mod cold_outline_guard_tests;
+    #[cfg(feature = "text-edit")]
+    #[path = "frame/drain_text_coalesce_tests.rs"]
+    mod drain_text_coalesce_tests;
     #[doc(hidden)]
     #[path = "."]
     pub mod hidden {

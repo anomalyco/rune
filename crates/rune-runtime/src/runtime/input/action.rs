@@ -380,6 +380,7 @@ impl RuntimeCore {
         let _panic_loc = self
             .panic_recovery_enabled()
             .then(|| panic_recovery::LocationScopeGuard::enter(self.panic_location_capture_enabled()));
+        self.kbd.pure_focused_edit = false;
         let caught = if self.panic_recovery_enabled() {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.dispatch_action_inner(app, action, &mut one)
@@ -391,6 +392,7 @@ impl RuntimeCore {
             self.kbd.held_mods = held_mods;
             self.kbd.key_modifier_state = key_modifier_state;
         }
+        let pure_edit = std::mem::take(&mut self.kbd.pure_focused_edit);
         let ran = match caught {
             Ok(ran) => ran,
             Err(payload) => {
@@ -405,6 +407,7 @@ impl RuntimeCore {
                     ran: true,
                     shared: true,
                     retained_only: false,
+                    pure_focused_edit: false,
                 };
             }
         };
@@ -423,14 +426,17 @@ impl RuntimeCore {
                     ran: false,
                     shared: !local_only,
                     retained_only: true,
+                    pure_focused_edit: false,
                 };
             }
             return ActionResult {
                 ran: true,
                 shared: !local_only,
                 retained_only: false,
+                pure_focused_edit: false,
             };
         }
+        let pure_focused_edit = ran && !live_only && pure_edit && one.is_clean_for_text_coalesce();
         if is_physical {
             if live_only {
                 // A handler that asks for no commit cannot change another handler's animation.
@@ -442,12 +448,14 @@ impl RuntimeCore {
                     ran: self.skip_view("a key handler"),
                     shared: false,
                     retained_only: false,
+                    pure_focused_edit: false,
                 };
             }
             return ActionResult {
                 ran,
                 shared: ran && !local_only,
                 retained_only: false,
+                pure_focused_edit,
             };
         }
         if live_only && live_label.is_some() {
@@ -463,12 +471,14 @@ impl RuntimeCore {
                 ran: self.skip_view(label),
                 shared: false,
                 retained_only: false,
+                pure_focused_edit: false,
             };
         }
         ActionResult {
             ran,
             shared: ran && !local_only,
             retained_only: false,
+            pure_focused_edit,
         }
     }
 }
@@ -511,5 +521,201 @@ fn reads_text_layout(action: &Action) -> bool {
         | Action::DragStart(..)
         | Action::TextDrag(..) => true,
         _ => false,
+    }
+}
+
+/// Classification of a queued action for coalescing pre-route commits across consecutive pure
+/// focused-field text edits. Physical events are distinct so they can be excluded whenever
+/// `App::on_modifiers` is mounted.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TextActionKind {
+    None,
+    TextKey,
+    PhysicalTextKey,
+    ImeCommit,
+    KeyUp,
+    PhysicalKeyUp,
+}
+
+fn is_plain_text_key(ev: &KeyEvent, ext_mod: bool) -> bool {
+    !ext_mod
+        && !ev.mods.cmd
+        && !ev.mods.ctrl
+        && !ev.mods.alt
+        && !ev.mods.logo
+        && matches!(&ev.key, crate::Key::Text(s) if !s.is_empty() && !s.contains(['\r', '\n']))
+}
+
+pub(crate) fn classify_text_action(action: &Action, ext_mod: bool) -> TextActionKind {
+    match action {
+        Action::Key { ev, stage: false, .. } if is_plain_text_key(ev, ext_mod) => {
+            TextActionKind::TextKey
+        }
+        Action::Ime(crate::Ime::Commit(s)) if !s.is_empty() && !s.contains(['\r', '\n']) => {
+            TextActionKind::ImeCommit
+        }
+        Action::Physical(
+            crate::PhysicalInput::Key { key, mods, pressed: true, .. },
+            Some(fb),
+            None,
+        ) if !physical::is_modifier_key(*key)
+            && !mods.cmd
+            && !mods.ctrl
+            && !mods.alt
+            && !mods.logo
+            && !fb.has_commands()
+            && fb.key().is_some_and(|ev| is_plain_text_key(ev, ext_mod)) =>
+        {
+            TextActionKind::PhysicalTextKey
+        }
+        Action::KeyUp(ev) if !matches!(ev.key, crate::Key::Modifier { .. }) => {
+            TextActionKind::KeyUp
+        }
+        Action::Physical(crate::PhysicalInput::Key { key, pressed: false, .. }, fb, None)
+            if !physical::is_modifier_key(*key)
+                && fb
+                    .as_ref()
+                    .and_then(physical::Fallback::key)
+                    .is_none_or(|ev| !matches!(ev.key, crate::Key::Modifier { .. })) =>
+        {
+            TextActionKind::PhysicalKeyUp
+        }
+        _ => TextActionKind::None,
+    }
+}
+
+/// Snapshot proving that the committed tree and focus target have remained unchanged since the
+/// start of a deferred pure focused-field text-edit burst on an [`El::coalesce_edits`] field.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DeferredTextEdit {
+    commits: u64,
+    commit_gen: u64,
+    focus_gen: u64,
+    composition_gen: u64,
+    key_route_stable: bool,
+    physical_key_stable: bool,
+    key_up_quiet: bool,
+    physical_key_up_quiet: bool,
+}
+
+impl DeferredTextEdit {
+    #[inline]
+    pub(crate) fn matches(self, rt: &RuntimeCore) -> bool {
+        self.commits == rt.commit.commits
+            && self.commit_gen == rt.commit.commit_gen
+            && self.focus_gen == rt.kbd.focus_gen
+            && self.composition_gen == rt.edit.composition_gen
+    }
+
+    #[inline]
+    pub(crate) fn allows(self, kind: TextActionKind) -> bool {
+        match kind {
+            TextActionKind::TextKey => self.key_route_stable,
+            TextActionKind::PhysicalTextKey => self.physical_key_stable,
+            TextActionKind::ImeCommit => true,
+            TextActionKind::KeyUp => self.key_up_quiet,
+            TextActionKind::PhysicalKeyUp => self.physical_key_up_quiet,
+            TextActionKind::None => false,
+        }
+    }
+}
+
+impl RuntimeCore {
+    #[cfg(feature = "text-edit")]
+    fn deferred_text_edit_token(&self, app: &dyn AppDriver) -> Option<DeferredTextEdit> {
+        if self.edit.caret_watch
+            || self.edit.ime_empty_preedit
+            || self.kbd.focus_request.is_some()
+            || self.kbd.pending_focus_step.is_some()
+            || self.kbd.armed_space.is_held()
+            || self.app_ime_composing(app)
+            || app.playground_typing()
+        {
+            return None;
+        }
+        let i = self.focused_index()?;
+        if self.is_node_read_only(i) || self.node_disabled(i) {
+            return None;
+        }
+        let input = self.tree.nodes[i].input.as_deref()?;
+        if !input.coalesce_edits || input.access.is_none() || input.edit.is_composing() {
+            return None;
+        }
+        let len = self.tree.nodes.len();
+        let has_preview = std::iter::successors(Some(i).filter(|&k| k < len), |&j| {
+            crate::runtime::commit::portal::portal_owner_index(&self.tree, j)
+                .or_else(|| self.tree.nodes.get(j)?.parent())
+                .filter(|&p| p < len)
+        })
+        .take(len)
+        .any(|j| self.tree.nodes[j].focus.key_preview.is_some());
+        let key_route_stable = !has_preview
+            && input.key.is_none()
+            && self.tree.nodes[i].focus.physical.is_none()
+            && !app.has_on_key_capture()
+            && !self.kbd.keymap.is_routing_active()
+            && self.active_key_layer().is_none()
+            && self.find_menu_shortcut(false).is_none()
+            && !self.has_menu_bar_key()
+            && !self.kbd.access_keys.show_cues();
+        let no_on_mods = !app.has_on_mods();
+        let key_up_quiet = key_route_stable
+            && !self.tree.has_key_up
+            && !self.kbd.has_on_key_up_capture
+            && !app.has_on_key_up_capture();
+        Some(DeferredTextEdit {
+            commits: self.commit.commits,
+            commit_gen: self.commit.commit_gen,
+            focus_gen: self.kbd.focus_gen,
+            composition_gen: self.edit.composition_gen,
+            key_route_stable,
+            physical_key_stable: key_route_stable && no_on_mods,
+            key_up_quiet,
+            physical_key_up_quiet: key_up_quiet && no_on_mods,
+        })
+    }
+
+    #[cfg(not(feature = "text-edit"))]
+    fn deferred_text_edit_token(&self, _app: &dyn AppDriver) -> Option<DeferredTextEdit> {
+        None
+    }
+
+    pub(crate) fn next_deferred_text_edit(
+        &self,
+        app: &dyn AppDriver,
+        prev: Option<DeferredTextEdit>,
+        kind: TextActionKind,
+        had_non_deferred_ran: bool,
+        res: ActionResult,
+        tx: &Tx,
+    ) -> Option<DeferredTextEdit> {
+        if had_non_deferred_ran
+            || res.retained_only
+            || self.commit.dirty
+            || tx.cold().is_some_and(|c| c.select.is_some())
+            || self.kbd.armed_space.is_held()
+            || self.kbd.focus_request.is_some()
+            || self.kbd.pending_focus_step.is_some()
+        {
+            return None;
+        }
+        if matches!(kind, TextActionKind::KeyUp | TextActionKind::PhysicalKeyUp) {
+            return (!res.ran)
+                .then_some(prev)
+                .flatten()
+                .filter(|t| t.matches(self) && t.allows(kind));
+        }
+        if !res.pure_focused_edit
+            || !matches!(
+                kind,
+                TextActionKind::TextKey | TextActionKind::PhysicalTextKey | TextActionKind::ImeCommit
+            )
+        {
+            return None;
+        }
+        let token = prev
+            .filter(|t| t.matches(self))
+            .or_else(|| self.deferred_text_edit_token(app))?;
+        token.allows(kind).then_some(token)
     }
 }

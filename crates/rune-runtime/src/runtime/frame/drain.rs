@@ -197,6 +197,7 @@ impl RuntimeCore {
         self.scroll
             .begin_wheel_drain(pending_actions.iter().map(|q| &q.action));
         let mut cancel_seq = self.pointer.cancel_pointer_seq;
+        let mut deferred_text_edit: Option<input::action::DeferredTextEdit> = None;
         let _input_stage =
             crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Input);
         while let Some(queued) = pending_actions.pop_front() {
@@ -317,9 +318,25 @@ impl RuntimeCore {
             let split = self.motion.motion_needs_cause()
                 && *why & CommitWhy::POLL != 0
                 && (input || routed);
-            if split
-                || (*ran || dirty || retained_routed || !tx.reveals_asked().is_empty())
-                    && routed
+            let text_kind =
+                input::action::classify_text_action(&action, ext.hyper() || ext.xkb_meta());
+            let defer_route_commit = deferred_text_edit.is_some_and(|t| {
+                !split
+                    && !dirty
+                    && !retained_routed
+                    && tx.reveals_asked().is_empty()
+                    && tx.cold().is_none_or(|c| c.select.is_none())
+                    && !self.commit.is_settling()
+                    && !self.kbd.armed_space.is_held()
+                    && self.kbd.focus_request.is_none()
+                    && self.kbd.pending_focus_step.is_none()
+                    && t.matches(self)
+                    && t.allows(text_kind)
+            });
+            if !defer_route_commit
+                && (split
+                    || (*ran || dirty || retained_routed || !tx.reveals_asked().is_empty())
+                        && routed)
             {
                 if split {
                     let deferred = EndOfFrameRequests::take_from(tx);
@@ -432,6 +449,7 @@ impl RuntimeCore {
                         self.reveal_row(app, &r, tx.commit.snaps(), &released);
                     }
                 }
+                deferred_text_edit = None;
             }
             if let Some(fence) = a11y_fence
                 && !self.verify_queued_a11y_fence(fence)
@@ -464,6 +482,7 @@ impl RuntimeCore {
                 *ran_layout |= self
                     .run_action(app, action, press_activation, mods_snapshot, tx)
                     .ran;
+                deferred_text_edit = None;
             } else {
                 let observer = matches!(
                     action,
@@ -488,6 +507,7 @@ impl RuntimeCore {
                         ),
                     );
                 }
+                let had_non_deferred_ran = *ran && deferred_text_edit.is_none();
                 self.kbd.space_arm_suppressed = space_suppressed;
                 let res = self.run_action(app, action, press_activation, mods_snapshot, tx);
                 self.kbd.space_arm_suppressed = false;
@@ -513,11 +533,20 @@ impl RuntimeCore {
                 } else if res.retained_only && input {
                     *why |= CommitWhy::INPUT;
                 }
+                deferred_text_edit = self.next_deferred_text_edit(
+                    app,
+                    deferred_text_edit,
+                    text_kind,
+                    had_non_deferred_ran,
+                    res,
+                    tx,
+                );
             }
             if self.commit.panic.caught_in_frame() {
                 break;
             }
             if self.has_raw_touch_replay() {
+                deferred_text_edit = None;
                 self.flush_raw_touch_replay(
                     app,
                     tx,
@@ -541,9 +570,17 @@ impl RuntimeCore {
                     });
                 }
             }
-            self.run_pick_reads(app, tx);
+            if self.run_pick_reads(app, tx) {
+                deferred_text_edit = None;
+            }
             if self.commit.panic.caught_in_frame() {
                 break;
+            }
+            if tx
+                .cold()
+                .is_some_and(|c| c.cancel_pointer || c.handoff_drag_out.is_some())
+            {
+                deferred_text_edit = None;
             }
             *drag_cancelled |= self.flush_cancel_pointer(
                 app,

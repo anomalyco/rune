@@ -14,6 +14,8 @@ use crate::time::Instant;
     /// Whether the handler called [`Tx::retained_only`](crate::Tx::retained_only), skipping a
     /// full root `view()` commit while preserving input cause for retained-region transitions.
     #[doc(hidden)] pub retained_only: bool,
+    /// Whether `ran` came solely from a built-in focused-field edit with no callbacks or side-effecting `Tx` requests.
+    #[doc(hidden)] pub pure_focused_edit: bool,
 }
 
 /// Whether node `i` in `nodes` (or its nearest ancestor setting `El::local_only`) is marked
