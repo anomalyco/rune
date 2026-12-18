@@ -7,9 +7,11 @@ const ENCODE_SUBMITTED: u8 = 1;
 const ENCODE_COMPLETED: u8 = 2;
 const ENCODE_DROPPED: u8 = 3;
 
-/// Collision-free identity of a `rune_gpu::CommandEncoder`, capturing a single `u64` ID directly
-/// across all direct backends (Metal, DX12, Vulkan, WebGPU, and Noop) and falling back to the
-/// exact length-prefixed byte stream fed to `Hash` for multi-write encoders.
+/// Lossless capture of a `rune_gpu::CommandEncoder`'s `Hash` stream, collision-free within the
+/// active backend's encoder-ID scope: captures a single `u64` directly as [`Self::Id`] across all
+/// direct backends (process-wide monotonic on Metal, DX12, Vulkan, and WebGPU; per-device starting
+/// at `1` on `Noop`), and falls back to the exact length-prefixed byte stream for multi-write
+/// encoders.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum EncoderKey {
     Id(u64),
@@ -504,18 +506,45 @@ mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn from_encoder_returns_stable_distinct_id_keys() {
+    fn test_device() -> Option<rune_gpu::Device> {
         let instance =
             rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
-        let Ok(adapter) = rune_core::task::block_on(
+        if let Ok(adapter) = rune_core::task::block_on(
             instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()),
-        ) else {
-            return;
-        };
-        let Ok((device, _queue)) =
-            rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default()))
-        else {
+        ) && let Ok((device, _queue)) = rune_core::task::block_on(
+            adapter.request_device(&rune_gpu::DeviceDescriptor::default()),
+        ) {
+            return Some(device);
+        }
+        #[cfg(feature = "test-gpu-noop")]
+        {
+            let mut descriptor = rune_gpu::InstanceDescriptor::new_without_display_handle();
+            descriptor.backends = rune_gpu::Backends::NOOP;
+            descriptor.backend_options.noop.enable = true;
+            let instance = rune_gpu::Instance::new(descriptor);
+            let adapter = rune_core::task::block_on(
+                instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()),
+            )
+            .expect("request noop adapter");
+            let (device, _queue) = rune_core::task::block_on(
+                adapter.request_device(&rune_gpu::DeviceDescriptor::default()),
+            )
+            .expect("request noop device");
+            Some(device)
+        }
+        #[cfg(not(feature = "test-gpu-noop"))]
+        {
+            None
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn from_encoder_returns_stable_distinct_id_keys() {
+        #[cfg(feature = "test-gpu-noop")]
+        let device = test_device().expect("noop test device");
+        #[cfg(not(feature = "test-gpu-noop"))]
+        let Some(device) = test_device() else {
             return;
         };
         let enc_a = device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor::default());
