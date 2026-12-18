@@ -67,14 +67,9 @@ impl RuntimeCore {
                 let root = self.app_root();
                 self.tree.nodes.get(root).is_some() && self.is_node_local_only(root)
             }
-            Action::Dismiss(p)
-            | Action::ScrimWheelDismiss(p)
-            | Action::PointerMove(p, _)
+            Action::PointerMove(p, _)
             | Action::PointerLockMotion(p, _)
             | Action::AtBottom(p, _)
-            | Action::ScrollSnap(p, _)
-            | Action::GrowthSettled(p)
-            | Action::AnimComplete { path: Some(p), .. }
             | Action::FarFromBottom(p, _)
             | Action::NearTop(p, _)
             | Action::VisibleRows(p, _)
@@ -87,6 +82,13 @@ impl RuntimeCore {
             | Action::Intersection(p, _)
             | Action::Hover(p)
             | Action::HoverChange(p, _)
+            | Action::LinkHover(p, ..)
+            | Action::TextHoverOffset(p, ..) => self.path_local_only(p.as_str()),
+            Action::Dismiss(p)
+            | Action::ScrimWheelDismiss(p)
+            | Action::ScrollSnap(p, _)
+            | Action::GrowthSettled(p)
+            | Action::AnimComplete { path: Some(p), .. }
             | Action::SelectionChange(p, _)
             | Action::Press(p, ..)
             | Action::DoublePress(p, ..)
@@ -95,8 +97,6 @@ impl RuntimeCore {
             | Action::AnyPress(p, ..)
             | Action::Link(p, ..)
             | Action::LinkSecondary(p, ..)
-            | Action::LinkHover(p, ..)
-            | Action::TextHoverOffset(p, ..)
             | Action::SecondaryPress(p, ..)
             | Action::Drag(p, ..)
             | Action::DragRepeat(p, ..)
@@ -582,7 +582,11 @@ impl IntoIterator for ActionQueue {
         | Action::ScreenLayout(path, _)
         | Action::Hover(path)
         | Action::HoverChange(path, _)
-        | Action::PressingChange(path, ..)
+        | Action::LinkHover(path, ..)
+        | Action::TextHoverOffset(path, ..)
+        | Action::Visible(path, _)
+        | Action::Intersection(path, _) => Some(path.as_str()),
+        Action::PressingChange(path, ..)
         | Action::SelectionChange(path, _)
         | Action::Press(path, ..)
         | Action::DoublePress(path, ..)
@@ -591,8 +595,6 @@ impl IntoIterator for ActionQueue {
         | Action::AnyPress(path, ..)
         | Action::Link(path, ..)
         | Action::LinkSecondary(path, ..)
-        | Action::LinkHover(path, ..)
-        | Action::TextHoverOffset(path, ..)
         | Action::SecondaryPress(path, ..)
         | Action::Drag(path, ..)
         | Action::DragRepeat(path, ..)
@@ -600,9 +602,7 @@ impl IntoIterator for ActionQueue {
         | Action::DragEnd(path, _)
         | Action::LongPress(path, _)
         | Action::LongPressDrag(path, _)
-        | Action::EdgeDrag(path, _)
-        | Action::Visible(path, _)
-        | Action::Intersection(path, _) => Some(path),
+        | Action::EdgeDrag(path, _) => Some(path),
         Action::Wheel(w) => w
             .chain
             .as_deref()
@@ -712,18 +712,18 @@ impl IntoIterator for ActionQueue {
 #[cfg(debug_assertions)]
 #[doc(hidden)] pub fn stall_path(action: &Action) -> Option<&str> {
     match action {
-        Action::Dismiss(path)
-        | Action::ScrimWheelDismiss(path)
-        | Action::AtBottom(path, _)
-        | Action::ScrollSnap(path, _)
-        | Action::GrowthSettled(path)
+        Action::AtBottom(path, _)
         | Action::FarFromBottom(path, _)
         | Action::NearTop(path, _)
         | Action::VisibleRows(path, _)
         | Action::FullyVisibleRows(path, _)
         | Action::VisibleRowsDetail(path, _)
         | Action::Layout(path, _)
-        | Action::ScreenLayout(path, _)
+        | Action::ScreenLayout(path, _) => Some(path.as_str()),
+        Action::Dismiss(path)
+        | Action::ScrimWheelDismiss(path)
+        | Action::ScrollSnap(path, _)
+        | Action::GrowthSettled(path)
         | Action::Focus(path, ..)
         | Action::FocusControl(path) => Some(path),
         _ => action_path(action),

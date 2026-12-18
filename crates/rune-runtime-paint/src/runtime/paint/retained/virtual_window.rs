@@ -373,7 +373,7 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
             .get()
             .is_some_and(|h| h.on_visible_rows.is_some())
         {
-            let lp = list_node.path.as_str();
+            let lp = &list_node.path;
             if v.reported_visible.is_none()
                 || self
                     .frame

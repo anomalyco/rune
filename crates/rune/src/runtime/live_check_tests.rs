@@ -90,8 +90,8 @@ fn a_leave_and_an_enter_in_one_frame_blame_neither_when_the_enter_changes_state(
         .find(|n| n.key.as_deref() == Some("code") && n.parent().is_some_and(|p| rt.tree.nodes[p].key.as_deref() == Some(row)))
         .unwrap().path.clone();
     let (enter, leave) = (code(&rt, "r4"), code(&rt, "r3"));
-    rt.frame.queue.push(Action::HoverChange(enter.to_string(), true));
-    rt.frame.queue.push(Action::HoverChange(leave.to_string(), false));
+    rt.frame.queue.push(Action::HoverChange(enter, true));
+    rt.frame.queue.push(Action::HoverChange(leave, false));
     rt.frame(1.0 / 60.0);
     assert_eq!((rt.state.copy, rt.state.changes), (Side::New, 2));
     assert!(rt.frame.live_only_warnings().is_empty(), "{:#?}", rt.frame.live_only_warnings());
@@ -133,7 +133,7 @@ fn dragging_a_text_selection_across_hover_rows_blames_no_hover_handler() {
     for i in [1, 2, 4, 5] {
         rt.frame(0.3);
         let enter = code(&rt, &format!("r{i}"));
-        rt.frame.queue.push(Action::HoverChange(enter.to_string(), true));
+        rt.frame.queue.push(Action::HoverChange(enter, true));
         rt.pointer_move(200.0, row_y(i));
         rt.frame(1.0 / 60.0);
         assert!(rt.state.selections > prev_sel, "row {i} drag mutated selection");

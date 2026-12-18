@@ -62,7 +62,7 @@ impl RuntimeCore {
             }
             Action::HoverFocus(path) => match path {
                 Some(path) => {
-                    self.set_focus(app, Some(path), false);
+                    self.set_focus(app, Some(path.into()), false);
                     self.kbd.focus.step(focus_machine::FocusEvent::Hover(true));
                     one.commit = one.commit.instant();
                     one.local_only = true;

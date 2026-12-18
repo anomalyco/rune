@@ -39,18 +39,18 @@ use queue::{handler_name_for, stall_path};
     ),
     FocusControl(String),
     /// The pointer entered a `focus_highlight` row (`Some`) or left every such row.
-    HoverFocus(Option<String>),
+    HoverFocus(Option<types::NodePath>),
     Dismiss(String),
-    PointerMove(String, PointerEvent),
+    PointerMove(types::NodePath, PointerEvent),
     /// `El::pointer_lock`: coalesced relative mouse delta `[dx, dy]` in points.
-    PointerLockMotion(String, [f32; 2]),
-    Hover(String),
-    HoverChange(String, bool),
+    PointerLockMotion(types::NodePath, [f32; 2]),
+    Hover(types::NodePath),
+    HoverChange(types::NodePath, bool),
     /// `El::on_pressing_change`: passive press-ownership observer (path, pressing, press id).
     PressingChange(String, bool, u64),
     /// `El::on_selection_change`.
     SelectionChange(String, crate::SelectionChange),
-    AtBottom(String, bool),
+    AtBottom(types::NodePath, bool),
     ScrollSnap(String, Option<std::rc::Rc<str>>),
     GrowthSettled(String),
     AnimComplete {
@@ -58,19 +58,19 @@ use queue::{handler_name_for, stall_path};
         token: u64,
         finished: bool,
     },
-    FarFromBottom(String, bool),
-    NearTop(String, bool),
-    VisibleRows(String, std::ops::Range<usize>),
-    FullyVisibleRows(String, std::ops::Range<usize>),
-    VisibleRowsDetail(String, crate::el::VisibleRows),
-    Layout(String, [f32; 4]),
-    ScreenLayout(String, [f32; 4]),
+    FarFromBottom(types::NodePath, bool),
+    NearTop(types::NodePath, bool),
+    VisibleRows(types::NodePath, std::ops::Range<usize>),
+    FullyVisibleRows(types::NodePath, std::ops::Range<usize>),
+    VisibleRowsDetail(types::NodePath, crate::el::VisibleRows),
+    Layout(types::NodePath, [f32; 4]),
+    ScreenLayout(types::NodePath, [f32; 4]),
     /// `El::on_drawn_layout`; true when only a live value, scroll or animation moved it.
-    DrawnLayout(String, [f32; 4], bool),
+    DrawnLayout(types::NodePath, [f32; 4], bool),
     /// `El::on_visible`: the element came on screen or left it.
-    Visible(String, bool),
+    Visible(types::NodePath, bool),
     /// `El::on_intersection`: the element crossed a configured ratio threshold.
-    Intersection(String, crate::IntersectionEntry),
+    Intersection(types::NodePath, crate::IntersectionEntry),
     Press(String, crate::PointerButton, bool, Option<PointerEvent>, u32), // true for a touch tap, consecutive press count
     DoublePress(String, bool, Option<PointerEvent>, u32),                 // true for a touch double tap, consecutive press count
     /// `El::on_middle_press`.
@@ -85,10 +85,10 @@ use queue::{handler_name_for, stall_path};
     LinkSecondary(String, usize, PointerEvent, bool, u32),
     /// `El::on_link_hover`: the text, hovered link id (or `None` on leave), hit line box
     /// `[left, top, width, height]` in window points, and whether any mouse button was held.
-    LinkHover(String, Option<String>, Option<[f32; 4]>, bool),
+    LinkHover(types::NodePath, Option<String>, Option<[f32; 4]>, bool),
     /// `El::on_hover_offset`: the text, hovered source byte offset (or `None` on leave), and
     /// whether any mouse button was held.
-    TextHoverOffset(String, Option<usize>, bool),
+    TextHoverOffset(types::NodePath, Option<usize>, bool),
     SecondaryPress(String, PointerEvent, u32),
     /// A same-frame outside secondary press that dismissed a menu modal on Windows and waits for
     /// the dismissal to commit and rebuild hit-testing before resolving what lies under it.

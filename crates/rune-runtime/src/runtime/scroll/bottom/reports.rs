@@ -77,7 +77,7 @@ impl RuntimeCore {
                     st.at_bottom = Some(at);
                     self.frame
                         .queue
-                        .push(Action::AtBottom(n.path.to_string(), at));
+                        .push(Action::AtBottom(n.path.clone(), at));
                 }
             }
             if let Some(threshold) = threshold {
@@ -87,7 +87,7 @@ impl RuntimeCore {
                     st.far_from_bottom = Some(far);
                     self.frame
                         .queue
-                        .push(Action::FarFromBottom(n.path.to_string(), far));
+                        .push(Action::FarFromBottom(n.path.clone(), far));
                 }
             }
         }
@@ -122,7 +122,7 @@ impl RuntimeCore {
                 st.near_top = Some(near);
                 self.frame
                     .queue
-                    .push(Action::NearTop(n.path.to_string(), near));
+                    .push(Action::NearTop(n.path.clone(), near));
             }
         }
     }

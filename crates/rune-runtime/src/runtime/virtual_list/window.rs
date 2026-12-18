@@ -275,15 +275,15 @@ impl RuntimeCore {
                 let mut cancelled_full = false;
                 let mut cancelled_detail = false;
                 self.frame.queue.retain(|a| match a {
-                    Action::VisibleRows(q, _) if q.as_str() == path.as_str() => {
+                    Action::VisibleRows(q, _) if *q == path => {
                         cancelled_ov = true;
                         false
                     }
-                    Action::FullyVisibleRows(q, _) if q.as_str() == path.as_str() => {
+                    Action::FullyVisibleRows(q, _) if *q == path => {
                         cancelled_full = true;
                         false
                     }
-                    Action::VisibleRowsDetail(q, _) if q.as_str() == path.as_str() => {
+                    Action::VisibleRowsDetail(q, _) if *q == path => {
                         cancelled_detail = true;
                         false
                     }
@@ -299,10 +299,9 @@ impl RuntimeCore {
                 let range = v.visible_range(offset, pinned);
                 if v.reported_visible.as_ref() != Some(&range) {
                     v.reported_visible = Some(range.clone());
-                    let p = path.to_string();
-                    self.frame.queue.retain(|a| !matches!(a, Action::VisibleRows(q, _) if *q == p));
+                    self.frame.queue.retain(|a| !matches!(a, Action::VisibleRows(q, _) if *q == path));
                     if !quiet {
-                        reports.push(Action::VisibleRows(p, range));
+                        reports.push(Action::VisibleRows(path.clone(), range));
                     }
                 }
             }
@@ -312,18 +311,16 @@ impl RuntimeCore {
                 let detail = v.visible_rows_with_inset(raw_scroll, raw_pinned, lead, trail);
                 if want_full && v.reported_fully_visible.as_ref() != Some(&detail.fully_visible) {
                     v.reported_fully_visible = Some(detail.fully_visible.clone());
-                    let p = path.to_string();
-                    self.frame.queue.retain(|a| !matches!(a, Action::FullyVisibleRows(q, _) if *q == p));
+                    self.frame.queue.retain(|a| !matches!(a, Action::FullyVisibleRows(q, _) if *q == path));
                     if !quiet {
-                        reports.push(Action::FullyVisibleRows(p, detail.fully_visible.clone()));
+                        reports.push(Action::FullyVisibleRows(path.clone(), detail.fully_visible.clone()));
                     }
                 }
                 if want_detail && v.reported_visible_detail.as_ref() != Some(&detail) {
                     v.reported_visible_detail = Some(detail.clone());
-                    let p = path.to_string();
-                    self.frame.queue.retain(|a| !matches!(a, Action::VisibleRowsDetail(q, _) if *q == p));
+                    self.frame.queue.retain(|a| !matches!(a, Action::VisibleRowsDetail(q, _) if *q == path));
                     if !quiet {
-                        reports.push(Action::VisibleRowsDetail(p, detail));
+                        reports.push(Action::VisibleRowsDetail(path, detail));
                     }
                 }
             }

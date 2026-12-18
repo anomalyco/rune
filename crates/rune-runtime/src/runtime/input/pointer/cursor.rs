@@ -86,7 +86,7 @@ impl RuntimeCore {
         {
             let point = self.pointer_event(top, x, y);
             self.frame.queue.push(Action::PointerMove(
-                self.tree.nodes[top].path.to_string(),
+                self.tree.nodes[top].path.clone(),
                 point,
             ));
             return;
@@ -108,7 +108,7 @@ impl RuntimeCore {
         for i in matched {
             let point = self.pointer_event(i, x, y);
             self.frame.queue.push(Action::PointerMove(
-                self.tree.nodes[i].path.to_string(),
+                self.tree.nodes[i].path.clone(),
                 point,
             ));
         }
