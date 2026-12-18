@@ -888,6 +888,7 @@ fn provided_scope_explicit_debug_verify_and_hot_struct_sizes() {
         (240.0, 60.0),
         Env::new(true, 1.0),
     );
+    rt.verify_memos(crate::memo::MemoVerifyMode::WARN);
     rt.frame(0.0);
     assert_eq!(
         find_el(&rt.elements(), "themed-label").and_then(|e| e.text.as_deref()),

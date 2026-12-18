@@ -104,7 +104,9 @@ fn region_verification_cannot_pollute_parent_paths_reads_or_late_handles() {
 #[cfg(debug_assertions)]
 #[test]
 fn region_verification_panic_restores_cache_and_tracked_recording() {
-    let guard = scope(MemoCache::default());
+    let mut cache = MemoCache::default();
+    cache.set_verify_mode(MemoVerifyMode::WARN);
+    let guard = scope(cache);
     region("checked", el);
     let cache = guard.finish().0;
     let guard = scope(cache);

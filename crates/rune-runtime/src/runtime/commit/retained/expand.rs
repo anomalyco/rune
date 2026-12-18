@@ -170,7 +170,9 @@ impl Measurement<'_> {
             #[cfg(debug_assertions)]
             let snapshot = {
                 let mut out = Vec::new();
-                crate::memo::print_el(&child, "", &mut out);
+                if crate::memo::verify::region_verify_enabled() {
+                    crate::memo::print_el(&child, "", &mut out);
+                }
                 out
             };
             if child_cx.caption_color.is_some() {

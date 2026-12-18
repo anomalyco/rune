@@ -227,7 +227,9 @@ impl Measurement<'_> {
                     #[cfg(debug_assertions)]
                     {
                         plan.snapshot.clear();
-                        crate::memo::print_el(&child, "", &mut plan.snapshot);
+                        if crate::memo::verify::region_verify_enabled() {
+                            crate::memo::print_el(&child, "", &mut plan.snapshot);
+                        }
                     }
                     plan.child = Some(child);
                 }

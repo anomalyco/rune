@@ -201,6 +201,53 @@ fn env_mode() -> MemoVerifyMode {
     })
 }
 
+#[cfg(debug_assertions)]
+fn region_env_mode() -> MemoVerifyMode {
+    static MODE: OnceLock<MemoVerifyMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let raw = crate::env::var("RUNE_VERIFY_REGION")
+            .or_else(|| crate::env::var("RUNE_VERIFY_MEMO"))
+            .or_else(|| crate::env::var("RUNE_MEMO_AUDIT"));
+        raw.as_deref().map_or(MemoVerifyMode::Off, parse_env_mode)
+    })
+}
+
+#[cfg(debug_assertions)]
+#[inline]
+fn active_region_mode(scope_mode: Option<MemoVerifyMode>) -> MemoVerifyMode {
+    scope_mode
+        .or_else(|| VERIFY_OVERRIDE.get())
+        .unwrap_or_else(region_env_mode)
+}
+
+/// Whether debug stale-region verification (and [`RetainedRegion`](super::RetainedRegion) debug
+/// `print_el` snapshot capture) is enabled for the active memo scope or thread, without advancing
+/// the hit-sampling counter.
+#[cfg(debug_assertions)]
+#[inline]
+#[doc(hidden)] pub fn region_verify_enabled() -> bool {
+    SCOPES.with_borrow(|scopes| {
+        let scope_mode = scopes.last().and_then(|s| s.cache.verify_mode);
+        active_region_mode(scope_mode).sample_every().is_some()
+    })
+}
+
+/// Decides whether the current [`region`](super::region) cache hit should run its debug rebuild
+/// and `print_el` check, advancing the cache's sample counter when verification is enabled.
+/// Returns `Some(strict)` when the hit should be verified, or `None` to skip immediately with
+/// zero extra work (always `None` while already inside a [`Verification`] probe).
+#[cfg(debug_assertions)]
+#[inline]
+#[doc(hidden)] pub fn should_verify_region_hit() -> Option<bool> {
+    SCOPES.with_borrow_mut(|scopes| {
+        let s = scopes.last_mut().filter(|s| !s.verifying)?;
+        let (every, strict) = active_region_mode(s.cache.verify_mode).sample_every()?;
+        let hit = s.cache.verify_hits;
+        s.cache.verify_hits = hit.wrapping_add(1);
+        (hit % u64::from(every) == 0).then_some(strict)
+    })
+}
+
 /// Evaluates `build` in an isolated verification probe and compares the rebuilt tree against
 /// `reused`, reporting any semantic mismatch.
 #[cfg(debug_assertions)]

@@ -461,9 +461,10 @@ impl RuntimeCore {
             .mounted
             .values()
             .filter(|e| {
-                e.hub
-                    .upgrade()
-                    .is_some_and(|h| h.generation_matches(e.generation))
+                !e.snapshot.is_empty()
+                    && e.hub
+                        .upgrade()
+                        .is_some_and(|h| h.generation_matches(e.generation))
             })
             .map(|e| (e.path.clone(), e.provided.clone(), e.builder.clone(), e.snapshot.clone()))
             .collect();

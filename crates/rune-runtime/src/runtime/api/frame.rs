@@ -228,7 +228,10 @@ impl<S: 'static> Runtime<S> {
     ///
     /// Re-runs each mounted region's builder under paused tracked reads without committing or
     /// incrementing `stats.commits` / `stats.rebuilds`, returning one warning per region whose
-    /// freshly built subtree differs from its last committed snapshot. Always empty in release.
+    /// freshly built subtree differs from its last committed snapshot. Snapshots are captured only
+    /// when debug verification is enabled (`Runtime::verify_memos`, `set_verify_mode`, or
+    /// `RUNE_VERIFY_REGION` / `RUNE_VERIFY_MEMO` / `RUNE_MEMO_AUDIT`); regions without a captured
+    /// snapshot (and all regions in release builds) are skipped cleanly.
     pub fn verify_retained_regions(&mut self) -> Vec<String> {
         self.with_scoped_driver(|core, app| core.verify_retained_regions(app))
     }
