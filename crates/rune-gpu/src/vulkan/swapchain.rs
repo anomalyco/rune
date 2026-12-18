@@ -2,7 +2,7 @@
 //! one-shot acquire timeouts, Android `VK_SUBOPTIMAL_KHR` pass-through, frame-bound semaphore
 //! pairing, discard semaphore consumption, and device-lost-safe RAII teardown (P0-6, P0-7, P1-3, P1-10).
 
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use core::time::Duration;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -23,7 +23,10 @@ pub use self::policy::{
     select_pre_transform, select_present_mode,
 };
 pub(crate) use self::policy::{compute_swapchain_extent, resolve_swapchain_view_formats};
-use self::policy::{normalize_suboptimal, plan_swapchain_create};
+use self::policy::{
+    acquired_image_layout, mark_presented_image, normalize_suboptimal, plan_swapchain_create,
+    take_presented_image,
+};
 
 pub(crate) struct BinarySemSlot {
     pub(crate) raw: vk::Semaphore,
@@ -86,6 +89,7 @@ pub(crate) struct SwapchainGeneration {
     pub(crate) image_layouts: Mutex<Vec<vk::ImageLayout>>,
     pub(crate) last_used_serial: AtomicU64,
     pub(crate) has_presented: AtomicBool,
+    pub(crate) presented_images_mask: AtomicU32,
     pub(crate) needs_recreate: AtomicBool,
     pub(crate) defer_retire: AtomicBool,
     pub(crate) surface_handle: Arc<VulkanSurfaceHandle>,
@@ -174,6 +178,7 @@ pub struct VulkanSurfaceTexture {
     pub(crate) index: u32,
     pub(crate) acquire_sem_idx: usize,
     pub(crate) suboptimal: bool,
+    pub(crate) image_preserved: bool,
     pub(crate) acquire_consumed: bool,
     pub(crate) present_signaled: bool,
     pub(crate) presented: bool,
@@ -183,6 +188,7 @@ impl VulkanSurfaceTexture {
     #[must_use] pub fn raw_image(&self) -> vk::Image { self.generation.images[self.index as usize] }
     #[must_use] pub fn raw_view(&self) -> vk::ImageView { self.generation.views[self.index as usize] }
     #[must_use] pub const fn image_index(&self) -> u32 { self.index }
+    #[must_use] pub const fn image_preserved(&self) -> bool { self.image_preserved }
     #[must_use] pub fn format(&self) -> TextureFormat { self.generation.format }
     #[must_use] pub fn extent(&self) -> Extent3d {
         Extent3d { width: self.generation.extent.width, height: self.generation.extent.height, depth_or_array_layers: 1 }
@@ -450,6 +456,7 @@ impl VulkanSwapchain {
                 image_layouts,
                 last_used_serial: AtomicU64::new(0),
                 has_presented: AtomicBool::new(false),
+                presented_images_mask: AtomicU32::new(0),
                 needs_recreate: AtomicBool::new(false),
                 defer_retire: AtomicBool::new(false),
                 surface_handle: Arc::clone(surface_handle),
@@ -512,7 +519,7 @@ impl VulkanSwapchain {
         let deadline = effective.and_then(|d| rune_core::time::now().checked_add(d));
         let remaining = || deadline.map(|dl| dl.saturating_duration_since(rune_core::time::now()));
 
-        let (sem_idx, index, raw_suboptimal) = loop {
+        let (sem_idx, index, raw_suboptimal, image_preserved) = loop {
             if let Some(status) = self.precheck_acquire() {
                 return Ok(AcquireOutcome::Status(status));
             }
@@ -564,8 +571,12 @@ impl VulkanSwapchain {
                     Ok(pair) => {
                         let len = self.generation.acquire_semaphores.len();
                         lock_unpoison(&self.state).next_acquire_index = (sem_idx + 1) % len;
-                        self.generation.set_image_layout(pair.0, vk::ImageLayout::UNDEFINED);
-                        Ok(pair)
+                        let preserved = take_presented_image(
+                            &self.generation.presented_images_mask,
+                            pair.0,
+                        );
+                        self.generation.set_image_layout(pair.0, acquired_image_layout(preserved));
+                        Ok((pair.0, pair.1, preserved))
                     }
                     Err(vk::Result::ERROR_DEVICE_LOST) => {
                         self.generation.device.mark_hardware_lost_locked();
@@ -575,7 +586,7 @@ impl VulkanSwapchain {
                 }
             };
             match acquire_res {
-                Ok((idx, subopt)) => break (sem_idx, idx, subopt),
+                Ok((idx, subopt, preserved)) => break (sem_idx, idx, subopt, preserved),
                 Err(vk::Result::TIMEOUT) => return Ok(AcquireOutcome::Status(SurfaceStatus::Timeout)),
                 Err(vk::Result::NOT_READY) if timeout_ns == 0 => return Ok(AcquireOutcome::Status(SurfaceStatus::Timeout)),
                 Err(vk::Result::NOT_READY | vk::Result::ERROR_OUT_OF_DATE_KHR) => return Ok(AcquireOutcome::Status(SurfaceStatus::Outdated)),
@@ -593,6 +604,7 @@ impl VulkanSwapchain {
             index,
             acquire_sem_idx: sem_idx,
             suboptimal: normalize_suboptimal(raw_suboptimal),
+            image_preserved,
             acquire_consumed: false,
             present_signaled: false,
             presented: false,
@@ -725,6 +737,7 @@ impl VulkanSwapchain {
                 Ok(_) => {
                     // Only `VK_SUCCESS` and `VK_SUBOPTIMAL_KHR` enqueue the present on the queue.
                     self.generation.has_presented.store(true, Ordering::Release);
+                    mark_presented_image(&self.generation.presented_images_mask, texture.index);
                     texture.presented = true;
                 }
                 Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY) => {}

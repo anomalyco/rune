@@ -24,6 +24,13 @@ use super::{MAX_RECTS, RectList};
 /// Maximum swap-chain ring depth supported without heap allocation (`2..=4` back buffers).
 pub const MAX_RING_BUFFERS: usize = 4;
 
+/// Maximum distinct swap-chain image indices tracked individually by
+/// [`CopyRingTarget::PreservingIndexed`].
+pub const MAX_INDEXED_IMAGES: usize = 8;
+
+/// Maximum number of prior partial-frame damage lists retained for indexed buffer-age catch-up.
+pub const MAX_RING_HISTORY: usize = 8;
+
 /// Numerator of the strict sub-rect copy area threshold (`< 3 / 5` = `< 60%` of viewport area).
 pub const SUBRECT_AREA_LIMIT_NUM: u64 = 3;
 
@@ -31,6 +38,9 @@ pub const SUBRECT_AREA_LIMIT_NUM: u64 = 3;
 pub const SUBRECT_AREA_LIMIT_DEN: u64 = 5;
 
 const MAX_COMBINED_RECTS: usize = MAX_RING_BUFFERS * MAX_RECTS;
+const MAX_COMBINED_INDEXED_RECTS: usize = (MAX_RING_HISTORY + 1) * MAX_RECTS;
+
+const _: () = assert!(MAX_RING_BUFFERS <= MAX_RING_HISTORY);
 
 /// Whether the current frame's presentation target preserves back-buffer contents across
 /// sequential swap-chain flips.
@@ -50,6 +60,20 @@ pub enum CopyRingTarget {
         generation: u64,
         /// Exact number of back buffers in the swap-chain ring (`2..=MAX_RING_BUFFERS`).
         buffer_count: u8,
+    },
+    /// Swap chain preserves each acquired back buffer's contents across arbitrary (including
+    /// out-of-order) acquisition order when `image_preserved` is `true` (e.g. Linux Wayland
+    /// Vulkan swapchains retaining `PRESENT_SRC_KHR` per image index).
+    PreservingIndexed {
+        /// Monotonic swap-chain configuration generation (must be non-zero; changes on every
+        /// configure, resize, or surface rebind).
+        generation: u64,
+        /// Acquired swap-chain image index (`0..MAX_INDEXED_IMAGES`; larger indices fail closed to
+        /// [`CopyPlan::Whole`]).
+        image_index: u8,
+        /// Whether this exact image completed a prior successful present on `generation` and kept
+        /// `PRESENT_SRC_KHR` contents across acquire.
+        image_preserved: bool,
     },
 }
 
@@ -83,7 +107,10 @@ pub(super) const fn kept_draw_for(
         return super::KeptDraw::Whole;
     }
     let whole_present_needed = can_copy
-        && matches!(copy_target, CopyRingTarget::Preserving { .. })
+        && matches!(
+            copy_target,
+            CopyRingTarget::Preserving { .. } | CopyRingTarget::PreservingIndexed { .. }
+        )
         && matches!(copy_plan, CopyPlan::Whole);
     if whole_present_needed {
         super::KeptDraw::PartialWholePresent
@@ -113,26 +140,43 @@ impl CopyPlanRecord {
     }
 }
 
-/// Pure, allocation-free ring-age state machine tracking back-buffer seeding and the last `N`
-/// frames' clamped damage rectangles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RingKey {
+    Sequential {
+        generation: u64,
+        buffer_count: u8,
+        size: (u32, u32),
+    },
+    Indexed {
+        generation: u64,
+        size: (u32, u32),
+    },
+}
+
+/// Pure, allocation-free ring-age state machine tracking back-buffer seeding, per-image sequence
+/// numbers, and recent clamped damage rectangles.
 #[derive(Clone, Debug, Default)]
 pub struct CopyRing {
-    key: Option<(u64, u8, (u32, u32))>,
+    key: Option<RingKey>,
     seeded: u8,
-    history: [RectList<[u32; 4]>; MAX_RING_BUFFERS],
+    history: [RectList<[u32; 4]>; MAX_RING_HISTORY],
     history_len: u8,
     history_head: u8,
+    frame_seq: u64,
+    image_seq: [u64; MAX_INDEXED_IMAGES],
 }
 
 impl CopyRing {
     /// Clears all seeding and history state so subsequent frames fail closed to [`CopyPlan::Whole`]
-    /// until every back buffer in the ring has been re-seeded.
+    /// until each back buffer has been re-seeded.
     #[inline]
     pub fn reset(&mut self) {
         self.key = None;
         self.seeded = 0;
         self.history_len = 0;
         self.history_head = 0;
+        self.frame_seq = 0;
+        self.image_seq = [0; MAX_INDEXED_IMAGES];
     }
 
     /// Number of consecutive back buffers currently seeded since the last reset or whole frame.
@@ -142,26 +186,53 @@ impl CopyRing {
         self.seeded
     }
 
-    /// Whether every back buffer in the active preserving ring has been seeded.
+    /// Whether every back buffer in the active sequential preserving ring has been seeded.
     #[cfg(any(test, feature = "test-hooks"))]
     #[inline]
     pub fn is_seeded(&self) -> bool {
-        self.key
-            .is_some_and(|(_, buffers, _)| self.seeded >= buffers)
+        matches!(self.key, Some(RingKey::Sequential { buffer_count, .. }) if self.seeded >= buffer_count)
     }
 
     /// Records a whole-frame draw directly to the presentation target (such as priming):
     /// resets prior damage history because every pixel may have changed, and marks this back
-    /// buffer as seeded (`1` of `buffer_count`) when `target` is preserving and valid.
+    /// buffer as current (`1` of `buffer_count` for sequential rings, or only `image_index` for
+    /// indexed rings) when `target` is preserving and valid.
     pub fn note_whole(&mut self, target: CopyRingTarget, size: (u32, u32)) {
-        let Some(key) = validated_key(target, size) else {
+        if size.0 == 0 || size.1 == 0 {
             self.reset();
             return;
-        };
-        self.key = Some(key);
-        self.seeded = 1;
-        self.history_len = 0;
-        self.history_head = 0;
+        }
+        match target {
+            CopyRingTarget::NonPreserving => self.reset(),
+            CopyRingTarget::Preserving {
+                generation,
+                buffer_count,
+            } => {
+                let Some(key) = validated_sequential_key(generation, buffer_count, size) else {
+                    self.reset();
+                    return;
+                };
+                self.reset();
+                self.key = Some(key);
+                self.seeded = 1;
+            }
+            CopyRingTarget::PreservingIndexed {
+                generation,
+                image_index,
+                ..
+            } => {
+                if generation == 0 {
+                    self.reset();
+                    return;
+                }
+                let key = RingKey::Indexed { generation, size };
+                if self.key != Some(key) {
+                    self.reset();
+                    self.key = Some(key);
+                }
+                self.record_indexed_whole(image_index);
+            }
+        }
     }
 
     /// Plans the copy from `kept_texture` to `dst` for one frame and advances the ring state.
@@ -172,16 +243,42 @@ impl CopyRing {
         partial: bool,
         rects: &[[u32; 4]],
     ) -> CopyPlan {
-        let Some(key) = validated_key(target, size) else {
+        if size.0 == 0 || size.1 == 0 {
+            self.reset();
+            return CopyPlan::Whole;
+        }
+        match target {
+            CopyRingTarget::NonPreserving => {
+                self.reset();
+                CopyPlan::Whole
+            }
+            CopyRingTarget::Preserving {
+                generation,
+                buffer_count,
+            } => self.plan_copy_sequential(generation, buffer_count, size, partial, rects),
+            CopyRingTarget::PreservingIndexed {
+                generation,
+                image_index,
+                image_preserved,
+            } => self.plan_copy_indexed(generation, image_index, image_preserved, size, partial, rects),
+        }
+    }
+
+    fn plan_copy_sequential(
+        &mut self,
+        generation: u64,
+        buffer_count: u8,
+        size: (u32, u32),
+        partial: bool,
+        rects: &[[u32; 4]],
+    ) -> CopyPlan {
+        let Some(key) = validated_sequential_key(generation, buffer_count, size) else {
             self.reset();
             return CopyPlan::Whole;
         };
-        let (_, buffer_count, _) = key;
         if self.key != Some(key) {
+            self.reset();
             self.key = Some(key);
-            self.seeded = 0;
-            self.history_len = 0;
-            self.history_head = 0;
         }
         if !partial {
             // Whole catch-up overwrites the entire current back buffer, while every other buffer
@@ -214,26 +311,98 @@ impl CopyRing {
             return CopyPlan::Whole;
         }
 
-        coalesce_history(&self.history[..usize::from(self.history_len)], size)
+        coalesce_frames::<MAX_COMBINED_RECTS>(&self.history[..usize::from(self.history_len)], size)
+    }
+
+    fn record_indexed_whole(&mut self, image_index: u8) {
+        let next_seq = self.frame_seq.checked_add(1).unwrap_or(1);
+        self.frame_seq = next_seq;
+        // Every other swap-chain image now lags behind an arbitrary full-frame change.
+        self.image_seq = [0; MAX_INDEXED_IMAGES];
+        if let Some(slot) = self.image_seq.get_mut(usize::from(image_index)) {
+            *slot = next_seq;
+        }
+    }
+
+    fn plan_copy_indexed(
+        &mut self,
+        generation: u64,
+        image_index: u8,
+        image_preserved: bool,
+        size: (u32, u32),
+        partial: bool,
+        rects: &[[u32; 4]],
+    ) -> CopyPlan {
+        if generation == 0 {
+            self.reset();
+            return CopyPlan::Whole;
+        }
+        let key = RingKey::Indexed { generation, size };
+        if self.key != Some(key) {
+            self.reset();
+            self.key = Some(key);
+        }
+        if !partial {
+            self.record_indexed_whole(image_index);
+            return CopyPlan::Whole;
+        }
+
+        let clamped = clamp_rect_list(rects, size);
+        if clamped.is_empty() {
+            // Fail closed on empty or fully out-of-bounds damage input.
+            self.record_indexed_whole(image_index);
+            return CopyPlan::Whole;
+        }
+
+        let idx = usize::from(image_index);
+        let Some(next_seq) = self.frame_seq.checked_add(1) else {
+            self.image_seq = [0; MAX_INDEXED_IMAGES];
+            self.frame_seq = 1;
+            self.history[1 % MAX_RING_HISTORY] = clamped;
+            if let Some(slot) = self.image_seq.get_mut(idx) {
+                *slot = 1;
+            }
+            return CopyPlan::Whole;
+        };
+
+        // Read prior history strictly before overwriting `next_seq % MAX_RING_HISTORY` so an exact
+        // `MAX_RING_HISTORY`-frame gap retains all `MAX_RING_HISTORY` prior frames plus `clamped`.
+        let prev_seq = self.frame_seq;
+        let plan = match self.image_seq.get(idx).copied() {
+            Some(last_seq)
+                if image_preserved
+                    && last_seq != 0
+                    && prev_seq >= last_seq
+                    && prev_seq - last_seq <= MAX_RING_HISTORY as u64 =>
+            {
+                let start = last_seq + 1;
+                let prior =
+                    (start..=prev_seq).map(|seq| &self.history[(seq as usize) % MAX_RING_HISTORY]);
+                coalesce_frames::<MAX_COMBINED_INDEXED_RECTS>(
+                    prior.chain(core::iter::once(&clamped)),
+                    size,
+                )
+            }
+            _ => CopyPlan::Whole,
+        };
+
+        self.frame_seq = next_seq;
+        self.history[(next_seq as usize) % MAX_RING_HISTORY] = clamped;
+        if let Some(slot) = self.image_seq.get_mut(idx) {
+            *slot = next_seq;
+        }
+        plan
     }
 }
 
 #[inline]
-fn validated_key(target: CopyRingTarget, size: (u32, u32)) -> Option<(u64, u8, (u32, u32))> {
-    if size.0 == 0 || size.1 == 0 {
-        return None;
-    }
-    match target {
-        CopyRingTarget::NonPreserving => None,
-        CopyRingTarget::Preserving {
-            generation,
-            buffer_count,
-        } => {
-            let buffers = usize::from(buffer_count);
-            (generation != 0 && (2..=MAX_RING_BUFFERS).contains(&buffers))
-                .then_some((generation, buffer_count, size))
-        }
-    }
+fn validated_sequential_key(generation: u64, buffer_count: u8, size: (u32, u32)) -> Option<RingKey> {
+    let buffers = usize::from(buffer_count);
+    (generation != 0 && (2..=MAX_RING_BUFFERS).contains(&buffers)).then_some(RingKey::Sequential {
+        generation,
+        buffer_count,
+        size,
+    })
 }
 
 /// Clamps `[x, y, w, h]` to `(width, height)`, returning `[x0, y0, x1, y1]` or `None` if empty.
@@ -333,14 +502,20 @@ fn clamp_rect_list(rects: &[[u32; 4]], size: (u32, u32)) -> RectList<[u32; 4]> {
     to_sorted_xywh(&buf[..len])
 }
 
-fn coalesce_history(history: &[RectList<[u32; 4]>], size: (u32, u32)) -> CopyPlan {
-    let mut buf = [[0u32; 4]; MAX_COMBINED_RECTS];
+fn coalesce_frames<'a, const CAP: usize>(
+    frames: impl IntoIterator<Item = &'a RectList<[u32; 4]>>,
+    size: (u32, u32),
+) -> CopyPlan {
+    let mut buf = [[0u32; 4]; CAP];
     let mut len = 0usize;
-    for frame_rects in history {
+    for frame_rects in frames {
         for &rect in frame_rects.as_slice() {
             let Some(r) = clamp_to_x0y0x1y1(rect, size) else {
                 continue;
             };
+            if len == CAP {
+                return CopyPlan::Whole;
+            }
             insert_disjoint(&mut buf, &mut len, r);
         }
     }
@@ -382,3 +557,175 @@ fn to_sorted_xywh(rects: &[[u32; 4]]) -> RectList<[u32; 4]> {
 #[cfg(test)]
 #[path = "copy_ring_tests.rs"]
 mod copy_ring_tests;
+
+#[cfg(test)]
+mod indexed_tests {
+    use super::super::KeptDraw;
+    use super::*;
+
+    fn indexed(generation: u64, image_index: u8, image_preserved: bool) -> CopyRingTarget {
+        CopyRingTarget::PreservingIndexed {
+            generation,
+            image_index,
+            image_preserved,
+        }
+    }
+
+    fn rects_of(plan: CopyPlan) -> Vec<[u32; 4]> {
+        match plan {
+            CopyPlan::Whole => panic!("expected CopyPlan::SubRects, got CopyPlan::Whole"),
+            CopyPlan::SubRects(list) => list.to_vec(),
+        }
+    }
+
+    #[test]
+    fn out_of_order_sequence_unions_exact_age_and_escalates_unseen_image() {
+        let mut ring = CopyRing::default();
+        let size = (1000, 1000);
+        let r1 = [10, 10, 20, 20];
+        let r2 = [10, 100, 20, 20];
+        let r3 = [10, 200, 20, 20];
+        let r4 = [10, 300, 20, 20];
+        let r5 = [10, 400, 20, 20];
+        let r6 = [10, 500, 20, 20];
+
+        // Sequence: 0, 1, 0, 1, 2, 0
+        let t1 = indexed(1, 0, false);
+        let p1 = ring.plan_copy(t1, size, true, &[r1]);
+        assert_eq!(p1, CopyPlan::Whole);
+        assert_eq!(kept_draw_for(true, true, t1, &p1), KeptDraw::PartialWholePresent);
+
+        let t2 = indexed(1, 1, false);
+        let p2 = ring.plan_copy(t2, size, true, &[r2]);
+        assert_eq!(p2, CopyPlan::Whole);
+        assert_eq!(kept_draw_for(true, true, t2, &p2), KeptDraw::PartialWholePresent);
+
+        let t3 = indexed(1, 0, true);
+        let p3 = ring.plan_copy(t3, size, true, &[r3]);
+        assert_eq!(rects_of(p3), vec![r2, r3]);
+        assert_eq!(kept_draw_for(true, true, t3, &p3), KeptDraw::Partial);
+
+        let t4 = indexed(1, 1, true);
+        let p4 = ring.plan_copy(t4, size, true, &[r4]);
+        assert_eq!(rects_of(p4), vec![r3, r4]);
+        assert_eq!(kept_draw_for(true, true, t4, &p4), KeptDraw::Partial);
+
+        // First visit to image 2 copies whole and reports `PartialWholePresent`.
+        let t5 = indexed(1, 2, false);
+        let p5 = ring.plan_copy(t5, size, true, &[r5]);
+        assert_eq!(p5, CopyPlan::Whole);
+        assert_eq!(kept_draw_for(true, true, t5, &p5), KeptDraw::PartialWholePresent);
+
+        // Returning to image 0 catches up across frames 4, 5, and 6 (including unseen image 2's r5).
+        let t6 = indexed(1, 0, true);
+        let p6 = ring.plan_copy(t6, size, true, &[r6]);
+        assert_eq!(rects_of(p6), vec![r4, r5, r6]);
+        assert_eq!(kept_draw_for(true, true, t6, &p6), KeptDraw::Partial);
+        assert_eq!(kept_draw_for(false, true, t6, &CopyPlan::Whole), KeptDraw::Whole);
+        assert_eq!(kept_draw_for(true, false, t5, &CopyPlan::Whole), KeptDraw::Partial);
+    }
+
+    #[test]
+    fn unpreserved_whole_sibling_invalidation_and_generation_resets() {
+        let mut ring = CopyRing::default();
+        let size = (1000, 1000);
+        let r1 = [10, 10, 10, 10];
+        let r2 = [10, 50, 10, 10];
+        let r3 = [10, 90, 10, 10];
+        let r4 = [10, 130, 10, 10];
+
+        assert_eq!(ring.plan_copy(indexed(1, 0, false), size, true, &[r1]), CopyPlan::Whole);
+        assert_eq!(ring.plan_copy(indexed(1, 1, false), size, true, &[r2]), CopyPlan::Whole);
+
+        // `image_preserved == false` forces `Whole` on image 0 while keeping sibling image 1 valid
+        // and recording `r3` in history for image 1's catch-up.
+        assert_eq!(ring.plan_copy(indexed(1, 0, false), size, true, &[r3]), CopyPlan::Whole);
+        assert_eq!(rects_of(ring.plan_copy(indexed(1, 1, true), size, true, &[r4])), vec![r3, r4]);
+
+        // Whole redraw (`partial == false`) invalidates sibling image 0, leaving image 1 current.
+        assert_eq!(ring.plan_copy(indexed(1, 1, true), size, false, &[r1]), CopyPlan::Whole);
+        assert_eq!(ring.plan_copy(indexed(1, 0, true), size, true, &[r2]), CopyPlan::Whole);
+        assert_eq!(rects_of(ring.plan_copy(indexed(1, 1, true), size, true, &[r3])), vec![r2, r3]);
+
+        // `note_whole` invalidates sibling image 1 while keeping image 0 current.
+        ring.note_whole(indexed(1, 0, false), size);
+        assert_eq!(ring.plan_copy(indexed(1, 1, true), size, true, &[r1]), CopyPlan::Whole);
+        assert_eq!(rects_of(ring.plan_copy(indexed(1, 0, true), size, true, &[r2])), vec![r1, r2]);
+
+        // Generation change resets every tracked slot.
+        assert_eq!(ring.plan_copy(indexed(2, 0, true), size, true, &[r1]), CopyPlan::Whole);
+        assert_eq!(ring.plan_copy(indexed(2, 1, true), size, true, &[r2]), CopyPlan::Whole);
+
+        // Invalid generation `0` or zero viewport fails closed and resets.
+        assert_eq!(ring.plan_copy(indexed(0, 0, true), size, true, &[r1]), CopyPlan::Whole);
+        assert_eq!(ring.plan_copy(indexed(2, 0, true), size, true, &[r1]), CopyPlan::Whole);
+        assert_eq!(ring.plan_copy(indexed(2, 0, true), (0, 100), true, &[r1]), CopyPlan::Whole);
+        assert_eq!(ring.plan_copy(indexed(2, 0, true), size, true, &[r1]), CopyPlan::Whole);
+    }
+
+    #[test]
+    fn indexed_bounds_history_window_area_cap_and_seq_rollover() {
+        let mut ring = CopyRing::default();
+        let size = (1000, 1000);
+        let r0 = [0, 0, 10, 10];
+        let r_oob = [10, 40, 10, 10];
+        let r_after = [10, 80, 10, 10];
+
+        assert_eq!(ring.plan_copy(indexed(1, 0, false), size, true, &[r0]), CopyPlan::Whole);
+        // `>= MAX_INDEXED_IMAGES` fails closed to `Whole` yet records its rect for siblings.
+        for oob in [MAX_INDEXED_IMAGES as u8, u8::MAX] {
+            assert_eq!(
+                ring.plan_copy(indexed(1, oob, true), size, true, &[r_oob]),
+                CopyPlan::Whole,
+            );
+        }
+        assert_eq!(
+            rects_of(ring.plan_copy(indexed(1, 0, true), size, true, &[r_after])),
+            vec![r_oob, r_after],
+        );
+
+        // Exact `MAX_RING_HISTORY` gap retains the oldest prior entry before overwriting its slot.
+        let mut hist = CopyRing::default();
+        let oldest = [0, 100, 10, 10];
+        let mid = [50, 100, 10, 10];
+        let cur = [100, 100, 10, 10];
+        assert_eq!(hist.plan_copy(indexed(1, 0, false), size, true, &[r0]), CopyPlan::Whole);
+        assert_eq!(hist.plan_copy(indexed(1, 1, false), size, true, &[oldest]), CopyPlan::Whole);
+        for _ in 1..MAX_RING_HISTORY {
+            assert!(matches!(
+                hist.plan_copy(indexed(1, 1, true), size, true, &[mid]),
+                CopyPlan::SubRects(_),
+            ));
+        }
+        assert_eq!(
+            rects_of(hist.plan_copy(indexed(1, 0, true), size, true, &[cur])),
+            vec![oldest, mid, cur],
+        );
+
+        // Gap of `MAX_RING_HISTORY + 1` fails closed to `Whole`.
+        for _ in 0..=MAX_RING_HISTORY {
+            let _ = hist.plan_copy(indexed(1, 1, true), size, true, &[mid]);
+        }
+        assert_eq!(hist.plan_copy(indexed(1, 0, true), size, true, &[cur]), CopyPlan::Whole);
+
+        // `>= 60%` viewport area collapses to `Whole` for affected images.
+        let mut area = CopyRing::default();
+        assert_eq!(area.plan_copy(indexed(1, 0, false), (100, 100), true, &[r0]), CopyPlan::Whole);
+        assert_eq!(area.plan_copy(indexed(1, 1, false), (100, 100), true, &[r0]), CopyPlan::Whole);
+        assert_eq!(
+            area.plan_copy(indexed(1, 0, true), (100, 100), true, &[[0, 0, 100, 60]]),
+            CopyPlan::Whole,
+        );
+        assert_eq!(area.plan_copy(indexed(1, 1, true), (100, 100), true, &[r0]), CopyPlan::Whole);
+
+        // `frame_seq == u64::MAX` rolls over cleanly without panicking.
+        let mut wrap = CopyRing {
+            key: Some(RingKey::Indexed { generation: 1, size: (100, 100) }),
+            frame_seq: u64::MAX,
+            image_seq: [u64::MAX; MAX_INDEXED_IMAGES],
+            ..CopyRing::default()
+        };
+        assert_eq!(wrap.plan_copy(indexed(1, 0, true), (100, 100), true, &[r0]), CopyPlan::Whole);
+        assert_eq!((wrap.frame_seq, wrap.image_seq[0], wrap.image_seq[1]), (1, 1, 0));
+    }
+}

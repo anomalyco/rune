@@ -576,7 +576,7 @@ mod dx12_copy_ring {
 /// queued back buffers out of ring order, so partial-damage copy-ring restores must fail closed to
 /// [`crate::render::CopyRingTarget::NonPreserving`].
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(test, feature = "test-hooks", target_os = "windows")), allow(dead_code))]
+#[cfg_attr(not(any(test, feature = "test-hooks", target_os = "windows", target_os = "linux")), allow(dead_code))]
 #[inline]
 #[doc(hidden)] pub const fn copy_ring_present_mode_eligible(present_mode: rune_gpu::PresentMode) -> bool {
     matches!(
@@ -616,6 +616,43 @@ mod dx12_copy_ring {
             buffer_count,
         },
         _ => crate::render::CopyRingTarget::NonPreserving,
+    }
+}
+
+/// Pure core of Linux Wayland Vulkan per-image preserving copy-ring targeting.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(
+    not(any(
+        test,
+        feature = "test-hooks",
+        all(target_os = "linux", not(feature = "test-gpu-noop"))
+    )),
+    allow(dead_code)
+)]
+#[inline]
+#[doc(hidden)] pub const fn copy_ring_target_with_image(
+    image_info: Option<(u8, bool)>,
+    swap_generation: u64,
+    present_mode: rune_gpu::PresentMode,
+    eligible: bool,
+    wayland: bool,
+    surface_presents_rects: bool,
+) -> crate::render::CopyRingTarget {
+    if !eligible
+        || !wayland
+        || !surface_presents_rects
+        || !copy_ring_present_mode_eligible(present_mode)
+        || swap_generation == 0
+    {
+        return crate::render::CopyRingTarget::NonPreserving;
+    }
+    match image_info {
+        Some((image_index, image_preserved)) => crate::render::CopyRingTarget::PreservingIndexed {
+            generation: swap_generation,
+            image_index,
+            image_preserved,
+        },
+        None => crate::render::CopyRingTarget::NonPreserving,
     }
 }
 
@@ -753,4 +790,60 @@ mod dx12_copy_ring {
         return if n == 1.0 { Some(true) } else if n == 0.0 { Some(false) } else { None };
     }
     val.as_string().as_deref().and_then(parse_web_whole_frames_str)
+}
+
+#[cfg(test)]
+mod copy_ring_wayland_tests {
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn wayland_copy_ring_target_gates_fail_closed() {
+        use super::copy_ring_target_with_image;
+        use crate::render::CopyRingTarget;
+        use rune_gpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, FifoRelaxed, Immediate, Mailbox};
+
+        for mode in [AutoVsync, Fifo] {
+            assert_eq!(
+                copy_ring_target_with_image(Some((2, true)), 7, mode, true, true, true),
+                CopyRingTarget::PreservingIndexed {
+                    generation: 7,
+                    image_index: 2,
+                    image_preserved: true,
+                },
+            );
+            assert_eq!(
+                copy_ring_target_with_image(Some((0, false)), 7, mode, true, true, true),
+                CopyRingTarget::PreservingIndexed {
+                    generation: 7,
+                    image_index: 0,
+                    image_preserved: false,
+                },
+            );
+        }
+        assert_eq!(
+            copy_ring_target_with_image(Some((0, true)), 7, Fifo, true, false, true),
+            CopyRingTarget::NonPreserving,
+        );
+        assert_eq!(
+            copy_ring_target_with_image(Some((0, true)), 7, Fifo, true, true, false),
+            CopyRingTarget::NonPreserving,
+        );
+        assert_eq!(
+            copy_ring_target_with_image(Some((0, true)), 7, Fifo, false, true, true),
+            CopyRingTarget::NonPreserving,
+        );
+        assert_eq!(
+            copy_ring_target_with_image(Some((0, true)), 0, Fifo, true, true, true),
+            CopyRingTarget::NonPreserving,
+        );
+        assert_eq!(
+            copy_ring_target_with_image(None, 7, Fifo, true, true, true),
+            CopyRingTarget::NonPreserving,
+        );
+        for mode in [Mailbox, Immediate, AutoNoVsync, FifoRelaxed] {
+            assert_eq!(
+                copy_ring_target_with_image(Some((0, true)), 7, mode, true, true, true),
+                CopyRingTarget::NonPreserving,
+            );
+        }
+    }
 }

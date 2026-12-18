@@ -1,6 +1,8 @@
 //! Pure Vulkan swapchain policy helpers: extent validation/clamping, incremental-present rectangle
 //! clamping and state machine, mutable alias view-format resolution, and surface mode selectors.
 
+use core::sync::atomic::{AtomicU32, Ordering};
+
 use super::super::vk_ffi as vk;
 use super::super::{VulkanError, texture_format_to_vk, texture_usage_to_vk};
 use crate::types::{
@@ -391,4 +393,88 @@ pub(super) fn plan_swapchain_create(
         ..Default::default()
     };
     Ok(Some(SwapchainCreatePlan { create_info, view_formats }))
+}
+
+/// Returns the bit for swapchain image `index` in a `u32` presented-image mask, or `None` for
+/// indices `>= 32` (which fail closed to unpreserved).
+#[inline]
+#[must_use]
+pub(super) const fn presented_image_bit(index: u32) -> Option<u32> {
+    if (index as usize) < 32 { Some(1u32 << index) } else { None }
+}
+
+/// Atomically reads and clears the presented bit for swapchain image `index` on acquire.
+///
+/// Clearing on acquire guarantees an image dropped, discarded, or invalidated before
+/// `vkQueuePresentKHR` succeeds is never assumed to remain in `PRESENT_SRC_KHR` later.
+#[inline]
+#[must_use]
+pub(super) fn take_presented_image(mask: &AtomicU32, index: u32) -> bool {
+    let Some(bit) = presented_image_bit(index) else {
+        return false;
+    };
+    (mask.fetch_and(!bit, Ordering::AcqRel) & bit) != 0
+}
+
+/// Records that swapchain image `index` completed `vkQueuePresentKHR` (`Ok(_)`) on this
+/// generation so a subsequent acquire may preserve `PRESENT_SRC_KHR`. Indices `>= 32` are ignored.
+#[inline]
+pub(super) fn mark_presented_image(mask: &AtomicU32, index: u32) {
+    if let Some(bit) = presented_image_bit(index) {
+        mask.fetch_or(bit, Ordering::Release);
+    }
+}
+
+/// Returns `PRESENT_SRC_KHR` when `image_preserved` is `true`, or `UNDEFINED` otherwise.
+#[inline]
+#[must_use]
+pub(super) const fn acquired_image_layout(image_preserved: bool) -> vk::ImageLayout {
+    if image_preserved { vk::ImageLayout::PRESENT_SRC_KHR } else { vk::ImageLayout::UNDEFINED }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presented_image_mask_transitions_and_bounds() {
+        let mask = AtomicU32::new(0);
+
+        // First acquire before any present is unpreserved (`UNDEFINED`).
+        assert!(!take_presented_image(&mask, 0));
+        assert_eq!(acquired_image_layout(false), vk::ImageLayout::UNDEFINED);
+
+        // Simulated `Err` present (bit not set) leaves the image unpreserved.
+        assert!(!take_presented_image(&mask, 0));
+        assert_eq!(mask.load(Ordering::Acquire), 0);
+
+        // Successful present sets only that image's bit; siblings stay unpreserved.
+        mark_presented_image(&mask, 1);
+        assert!(!take_presented_image(&mask, 0));
+        assert!(!take_presented_image(&mask, 2));
+        assert!(take_presented_image(&mask, 1));
+        assert_eq!(acquired_image_layout(true), vk::ImageLayout::PRESENT_SRC_KHR);
+
+        // Second acquire without an intervening present (e.g. drop/discard) fails closed.
+        assert!(!take_presented_image(&mask, 1));
+        assert_eq!(mask.load(Ordering::Acquire), 0);
+
+        // Independent slots and upper bound index 31 round-trip cleanly.
+        mark_presented_image(&mask, 0);
+        mark_presented_image(&mask, 7);
+        mark_presented_image(&mask, 31);
+        assert!(take_presented_image(&mask, 7));
+        assert!(!take_presented_image(&mask, 7));
+        assert!(take_presented_image(&mask, 31));
+        assert!(take_presented_image(&mask, 0));
+        assert_eq!(mask.load(Ordering::Acquire), 0);
+
+        // Indices `>= 32` never shift-overflow, never mutate the mask, and fail closed.
+        for oob in [32u32, 33, 64, u32::MAX] {
+            assert_eq!(presented_image_bit(oob), None);
+            mark_presented_image(&mask, oob);
+            assert!(!take_presented_image(&mask, oob));
+        }
+        assert_eq!(mask.load(Ordering::Acquire), 0);
+    }
 }
