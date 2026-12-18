@@ -868,6 +868,7 @@ pub use rune_media_av::{
     VoiceMic, VoicePushError, VoiceSpeaker, VoiceSpec, VoiceState, WarmupPlan, WaveformBin,
     WaveformBuilder, WaveformConfig, WaveformError, WaveformJob, WaveformLevel, WaveformMipmap,
     WaveformProgress, WaveformState, WindowStreamConfig, list_audio_input_devices,
+    list_audio_input_devices_async,
     plan_gop_batches, probe_media, resolve_thumbnail_layout, step_shuttle,
 };
 #[cfg(feature = "full-runtime")]

@@ -24,9 +24,13 @@ mod ring;
 #[cfg(not(any(
     target_os = "macos",
     all(target_os = "windows", feature = "windows-media"),
-    target_os = "linux"
+    target_os = "linux",
+    all(target_arch = "wasm32", target_os = "unknown", not(target_feature = "atomics"), feature = "web-audio")
 )))]
 mod unsupported;
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown", not(target_feature = "atomics"), feature = "web-audio"), test))]
+#[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown", not(target_feature = "atomics"), feature = "web-audio")), allow(dead_code))]
+mod web;
 #[cfg(all(target_os = "windows", feature = "windows-media"))]
 mod windows;
 
@@ -37,9 +41,12 @@ use macos as platform;
 #[cfg(not(any(
     target_os = "macos",
     all(target_os = "windows", feature = "windows-media"),
-    target_os = "linux"
+    target_os = "linux",
+    all(target_arch = "wasm32", target_os = "unknown", not(target_feature = "atomics"), feature = "web-audio")
 )))]
 use unsupported as platform;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(target_feature = "atomics"), feature = "web-audio"))]
+use web as platform;
 #[cfg(all(target_os = "windows", feature = "windows-media"))]
 use windows as platform;
 
@@ -52,7 +59,7 @@ pub use config::AudioInputConfig;
 use config::ValidatedInputConfig;
 #[cfg(test)]
 use devices::normalize_input_devices;
-pub use devices::{AudioInputDevice, list_audio_input_devices};
+pub use devices::{AudioInputDevice, list_audio_input_devices, list_audio_input_devices_async};
 pub use error::{AudioInputError, AudioInputState};
 pub use feeder::AudioInputFeeder;
 use ring::{SampleRing, chunk_rms_peak};
@@ -125,7 +132,8 @@ impl SharedInput {
         not(any(
             all(target_os = "windows", feature = "windows-media"),
             target_os = "macos",
-            target_os = "linux"
+            target_os = "linux",
+            all(target_arch = "wasm32", target_os = "unknown", not(target_feature = "atomics"), feature = "web-audio")
         )),
         allow(dead_code)
     )]
@@ -287,6 +295,38 @@ impl AudioInputStream {
         Ok(Self { shared })
     }
 
+    /// Asynchronously opens a live audio capture stream for `config`, invoking `callback` with
+    /// the opened stream or a typed [`AudioInputError`].
+    ///
+    /// On web (`wasm32-unknown-unknown` with `web-audio`), acquires the microphone via
+    /// `navigator.mediaDevices.getUserMedia`, loads an inline `AudioWorklet` processor via a
+    /// `blob:` URL, and resamples/remixes captured `f32` frames to match `config`. On other
+    /// platforms, delegates directly to [`open`](Self::open).
+    pub fn open_async(
+        config: AudioInputConfig,
+        callback: impl FnOnce(Result<Self, AudioInputError>) + Send + 'static,
+    ) {
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(target_feature = "atomics"), feature = "web-audio"))]
+        {
+            let validated = match config.validate() {
+                Ok(v) => v,
+                Err(err) => {
+                    callback(Err(err));
+                    return;
+                }
+            };
+            let device_id = validated.device_id.clone();
+            let sample_rate = validated.sample_rate;
+            let channels = validated.channels;
+            let shared = SharedInput::new(validated);
+            web::open_stream_async(shared, device_id, sample_rate, channels, Box::new(callback));
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(target_feature = "atomics"), feature = "web-audio")))]
+        {
+            callback(Self::open(config));
+        }
+    }
+
     /// Opens a silent virtual input stream that works on every platform (including `wasm32`)
     /// without touching OS microphone hardware.
     pub fn open_silent(config: AudioInputConfig) -> Result<Self, AudioInputError> {
@@ -405,3 +445,5 @@ mod linux_tests;
 mod ring_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod web_tests;

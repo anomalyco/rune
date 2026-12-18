@@ -221,7 +221,8 @@ woff2 = ["text-full", "rune-text/woff2"]
 # effect on native or WASI targets.
 web-browser = ["text-full", "icons", "rune-image/web-browser", "rune-text/web-browser"]
 # Web (`wasm32`): play audio (`Player::audio`, `Player::audio_stream`) through hidden `<audio>`
-# elements without enabling `rune-media-surface/web-video` (`SurfaceRenderer`, `video.wgsl`),
+# elements and capture live PCM microphone input (`AudioInputStream::open_async`,
+# `list_audio_input_devices_async`) via `AudioWorkletNode` without enabling `rune-media-surface/web-video` (`SurfaceRenderer`, `video.wgsl`),
 # WebVTT text tracks, Picture-in-Picture, `requestVideoFrameCallback`, or web `Recorder`.
 # Implied by `web-video`. No effect on native targets.
 web-audio = ["media", "rune-media-av?/web-audio"]
