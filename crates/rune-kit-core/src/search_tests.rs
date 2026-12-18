@@ -1,7 +1,9 @@
 //! Unit tests for [`crate::search::Fold`]: canonical NFD/NFC equivalence, grapheme boundary
 //! integrity, compatibility ligatures, Unicode full case folding, and Markdown integration.
 
-use super::Fold;
+use rune::text::segmenter::grapheme_indices;
+
+use super::{Fold, FoldScratch, FoldSearcher, MID_GRAPHEME};
 
 #[test]
 fn issue_7769_nfd_and_ligature_reproductions() {
@@ -218,4 +220,197 @@ fn markdown_find_folded_round_trips_nfd_and_ligatures() {
     let effect = Markdown::find(src, "effect", fold);
     assert_eq!(effect.len(), 1);
     assert_eq!(&src[effect[0][0].clone()], "e\u{FB00}ect");
+}
+
+fn slow_fold_ref(turkic: bool, s: &str, strip: bool) -> (String, Vec<usize>) {
+    let mut scratch = FoldScratch::default();
+    scratch.hay.reserve(s.len());
+    scratch.map.reserve(s.len() + 1);
+    for (at, g) in grapheme_indices(s) {
+        if g.len() == 1 {
+            let b = g.as_bytes()[0];
+            scratch.map.push(at);
+            if b == b'I' && turkic {
+                scratch.hay.push('ı');
+                scratch.map.resize(scratch.hay.len(), MID_GRAPHEME);
+            } else {
+                scratch.hay.push(b.to_ascii_lowercase() as char);
+            }
+        } else if g == "\r\n" {
+            scratch.hay.push('\r');
+            scratch.map.push(at);
+            scratch.hay.push('\n');
+            scratch.map.push(at + 1);
+        } else {
+            scratch.fold_grapheme(turkic, at, g, strip);
+        }
+    }
+    scratch.map.push(s.len());
+    (scratch.hay, scratch.map)
+}
+
+#[test]
+fn ascii_run_fast_forward_matches_grapheme_reference() {
+    let samples = [
+        "",
+        "a",
+        "A",
+        "I",
+        "II",
+        "AI",
+        "IA",
+        "AIBC",
+        "AI\u{0307}BC",
+        "I\u{0307}",
+        "e\u{0301}",
+        "ae\u{0301}",
+        "abce\u{0301}",
+        "e\u{0301}a",
+        "e\u{0301}ab",
+        "e\u{0301}ab\u{0301}",
+        "XYe\u{0301}éZ",
+        "\r",
+        "\n",
+        "\r\n",
+        "a\r",
+        "a\n",
+        "a\r\n",
+        "a\r\nb",
+        "abc\r\r\ndef",
+        "\r\r\n",
+        "a\u{0301}\r\nb",
+        "café\nworld",
+        "café\r\nb",
+        "a\n\u{0301}",
+        "\u{202f}",
+        "a\u{202f}code\u{202f}b",
+        "Use \u{202f}\u{202f}CODE\u{202f}\u{202f} and Café!",
+        "\u{200b}\u{202f}\u{202f}\u{2066}foo\u{2069}\u{202f}\u{202f}\u{200b}",
+        "\u{0600}12",
+        "\u{1F1E6}a\u{1F1E7}\u{1F1E8}",
+        "\u{1F1E6}\u{1F1E7}ab",
+        "#\u{FE0F}\u{20E3}x",
+        "İ",
+        "İstanbul",
+        "Istanbul",
+        "ıstanbul",
+        "éée",
+        "e\u{0301}e\u{0301}e",
+        "tiếng",
+        "o\u{FB03}ce",
+        "Straße",
+    ];
+    let mut scratch = FoldScratch::default();
+    for turkic in [false, true] {
+        for strip in [false, true] {
+            for s in samples {
+                let (want_hay, want_map) = slow_fold_ref(turkic, s, strip);
+                scratch.fold_into(turkic, s, strip);
+                assert_eq!(
+                    (&scratch.hay, &scratch.map),
+                    (&want_hay, &want_map),
+                    "turkic={turkic} strip={strip} input={s:?}",
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn fold_scratch_reuses_buffers_and_isolates_calls() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<FoldSearcher>();
+    assert_send_sync::<FoldScratch>();
+
+    let mut scratch = FoldScratch::new();
+    let searcher = FoldSearcher::new(Fold::default(), "cafe");
+    assert_eq!(searcher.fold(), Fold::default());
+    assert!(!searcher.is_empty());
+    assert!(FoldSearcher::new(Fold::default(), "").is_empty());
+
+    let long = format!("{} \u{202f}cafe\u{0301}\u{202f} {}", "prefix ".repeat(32), "suffix ".repeat(32));
+    let first = searcher.find(&long, &mut scratch);
+    assert_eq!(first.len(), 1);
+    assert_eq!(&long[first[0].clone()], "cafe\u{0301}");
+
+    let hay_cap = scratch.hay.capacity();
+    let hay_ptr = scratch.hay.as_ptr();
+    let map_cap = scratch.map.capacity();
+    let map_ptr = scratch.map.as_ptr();
+    assert!(hay_cap >= long.len());
+    assert!(map_cap >= long.len() + 1);
+
+    let short_miss = "only \u{202f}plain\u{202f} text";
+    assert!(searcher.find(short_miss, &mut scratch).is_empty());
+    assert!(!searcher.contains(short_miss, &mut scratch));
+    assert_eq!(scratch.hay.capacity(), hay_cap);
+    assert_eq!(scratch.hay.as_ptr(), hay_ptr);
+    assert_eq!(scratch.map.capacity(), map_cap);
+    assert_eq!(scratch.map.as_ptr(), map_ptr);
+
+    let short_hit = "a \u{202f}Café\u{202f} and cafe\u{0301}";
+    let mut into = Vec::new();
+    searcher.find_into(short_hit, &mut scratch, &mut into);
+    assert_eq!(into.len(), 2);
+    assert_eq!(&short_hit[into[0].clone()], "Café");
+    assert_eq!(&short_hit[into[1].clone()], "cafe\u{0301}");
+    assert_eq!(scratch.hay.capacity(), hay_cap);
+    assert_eq!(scratch.hay.as_ptr(), hay_ptr);
+    assert_eq!(scratch.map.capacity(), map_cap);
+    assert_eq!(scratch.map.as_ptr(), map_ptr);
+    assert_eq!(scratch.pi.capacity(), 0, "KMP table stays unallocated until a mid-grapheme rejection");
+
+    // Rejected mid-grapheme matches enter KMP and reuse `scratch.pi` without reallocating.
+    let kmp = FoldSearcher::new(Fold::default(), "ée");
+    assert_eq!(kmp.find("éée", &mut scratch), vec![2..5]);
+    let pi_cap = scratch.pi.capacity();
+    let pi_ptr = scratch.pi.as_ptr();
+    assert!(pi_cap >= 4);
+    assert_eq!(kmp.find("éée", &mut scratch), vec![2..5]);
+    assert!(kmp.contains("éée", &mut scratch));
+    assert!(!kmp.contains("éé", &mut scratch));
+    assert_eq!(scratch.pi.capacity(), pi_cap);
+    assert_eq!(scratch.pi.as_ptr(), pi_ptr);
+}
+
+#[test]
+fn contains_short_circuit_matches_find_parity() {
+    let mut scratch = FoldScratch::default();
+    let cases = [
+        (Fold::default(), "café café café", "cafe"),
+        (Fold::default(), "café", "cafe\u{0301}"),
+        (Fold::default(), "tiếng", "tiê"),
+        (Fold::default(), "éée", "ée"),
+        (Fold::default(), "e\u{0301}e\u{0301}e", "ée"),
+        (Fold::default(), "a\u{202f}code\u{202f}b", "CODE"),
+        (Fold::default(), "café\r\nb", "cafe\r\nb"),
+        (Fold::default(), "café\r\nb", "\r"),
+        (Fold::default(), "café\r\nb", "\n"),
+        (Fold::default(), "", "café"),
+        (Fold::default(), "Hello World", "world"),
+        (Fold::default(), "Hello World", "missing"),
+        (Fold::for_language("tr"), "Istanbul", "ıstanbul"),
+        (Fold::for_language("tr"), "Istanbul", "istanbul"),
+        (Fold::for_language("tr"), "İstanbul", "istanbul"),
+        (Fold::for_language("tr"), "I\u{0307}stanbul", "istanbul"),
+        (Fold::for_language("tr"), "AI\u{0307}BC", "aibc"),
+        (Fold::for_language("tr"), "AIBC", "aıbc"),
+        (Fold::for_language("tr"), "AIBC", "aibc"),
+    ];
+    for (fold, text, query) in cases {
+        let searcher = FoldSearcher::new(fold, query);
+        let found = fold.find(text, query);
+        assert_eq!(searcher.find(text, &mut scratch), found, "{fold:?} {text:?} {query:?}");
+        assert_eq!(searcher.contains(text, &mut scratch), !found.is_empty(), "{fold:?} {text:?} {query:?}");
+        if !query.trim().is_empty() {
+            assert_eq!(fold.contains(text, query), !found.is_empty(), "{fold:?} {text:?} {query:?}");
+        }
+    }
+    let f = Fold::default();
+    assert!(f.contains("", ""));
+    assert!(f.contains("", "   "));
+    assert!(f.contains("café", "  cafe  "));
+    assert!(!FoldSearcher::new(f, "").contains("café", &mut scratch));
+    assert!(!FoldSearcher::new(f, " ").contains("café", &mut scratch));
+    assert!(FoldSearcher::new(f, " ").contains("café bar", &mut scratch));
 }

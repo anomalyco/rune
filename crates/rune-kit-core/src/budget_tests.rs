@@ -369,3 +369,106 @@ fn wall_clock_trim_unused_evicts_abandoned_at_zero_commit_delta_and_protects_liv
     .join()
     .unwrap();
 }
+
+#[test]
+fn get_skips_wall_clock_on_miss_and_reads_on_every_hit() {
+    let mut rt = rune::Runtime::new((), |_: &(), _: &mut rune::Cx<()>| rune::el(), (10.0, 10.0), rune::Env::default());
+    let mut commit = || {
+        rt.invalidate();
+        rt.frame(0.01);
+    };
+    commit();
+
+    let mut b = Budget::new(1024);
+    b.insert("a", 1u32, 64);
+    b.insert("b", 2u32, 64);
+
+    let mut wall_calls = 0usize;
+    assert_eq!(
+        b.get_inner("missing", || {
+            wall_calls += 1;
+            now_wall()
+        }),
+        None
+    );
+    assert_eq!(wall_calls, 0, "miss must not invoke wall clock");
+
+    let used_before = b.map.get("a").unwrap().used;
+    assert_eq!(
+        b.get_inner("a", || {
+            wall_calls += 1;
+            now_wall()
+        }),
+        Some(&1)
+    );
+    assert_eq!(wall_calls, 1, "same-commit hit must refresh wall clock");
+    assert!(b.map.get("a").unwrap().used > used_before, "same-commit hit must advance LRU clock");
+
+    assert_eq!(
+        b.get_inner("a", || {
+            wall_calls += 1;
+            now_wall()
+        }),
+        Some(&1)
+    );
+    assert_eq!(wall_calls, 2, "repeat same-commit hit must refresh wall clock");
+
+    commit();
+    assert_eq!(
+        b.get_inner("a", || {
+            wall_calls += 1;
+            now_wall()
+        }),
+        Some(&1)
+    );
+    assert_eq!(wall_calls, 3, "cross-commit hit must refresh wall clock");
+    assert_eq!(
+        b.get_inner("missing", || {
+            wall_calls += 1;
+            now_wall()
+        }),
+        None
+    );
+    assert_eq!(wall_calls, 3, "miss after commit advance must not invoke wall clock");
+    assert_eq!(b.get("missing"), None);
+    assert_eq!(b.get("b"), Some(&2));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn get_at_wall_refreshes_same_commit_hit_and_prevents_premature_eviction() {
+    std::thread::spawn(|| {
+        let mut rt = rune::Runtime::new(
+            (),
+            |_: &(), _: &mut rune::Cx<()>| rune::el(),
+            (10.0, 10.0),
+            rune::Env::default(),
+        );
+        rt.invalidate();
+        rt.frame(0.01);
+
+        let t0 = rune::time::now();
+        // Equivalent to insert@0s -> same-commit hit@55s -> sweep@61s on desktop (60s TTL).
+        let hit_wall = t0 + STALE_WALL_AGE - Duration::from_secs(5);
+        let sweep_wall = t0 + STALE_WALL_AGE + Duration::from_secs(1);
+
+        let mut b = Budget::new(1024);
+        b.insert_at_wall("hit", 1u32, 64, t0);
+        b.insert_at_wall("untouched", 2u32, 64, t0);
+        assert_eq!(b.get_at_wall("missing", hit_wall), None);
+        assert_eq!(b.get_at_wall("hit", hit_wall), Some(&1));
+        assert_eq!(b.map.get("hit").unwrap().touched_at.0, hit_wall);
+
+        // Advance commit so the insert commit is no longer live, then sweep past t0 + STALE_WALL_AGE.
+        rt.invalidate();
+        rt.frame(0.01);
+        b.trim_unused_at_wall(sweep_wall);
+        assert!(b.peek("untouched").is_none(), "untouched entry evicts past STALE_WALL_AGE from insert");
+        assert!(b.peek("hit").is_some(), "same-commit hit 6 s earlier must not evict prematurely");
+
+        b.trim_unused_at_wall(hit_wall + STALE_WALL_AGE);
+        assert!(b.peek("hit").is_none(), "hit entry evicts once STALE_WALL_AGE passes since its hit");
+    })
+    .join()
+    .unwrap();
+}
