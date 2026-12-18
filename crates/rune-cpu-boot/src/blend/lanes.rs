@@ -1,4 +1,4 @@
-//! 4- and 8-pixel SIMD row blend dispatch (`x86_64` SSE2/AVX2 and `aarch64` NEON) and bit-exact
+//! 4- and 8-pixel SIMD row blend dispatch (`x86_64` SSE2/AVX2, `aarch64` NEON, and `wasm32` `simd128`) and bit-exact
 //! scalar oracle.
 //!
 //! Every kernel computes the GPU-matching `Bgra8Unorm` premultiplied source-over blend in 8-bit
@@ -16,8 +16,19 @@ use rune_paint::LCD_MEAN_EPSILON;
 use super::super::raster::{LCD_MEAN_ENTRIES, f16x4, sanitize_layer_rgba, unit_opacity};
 use super::{Src, opaque, q, steps};
 
-#[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
+#[cfg(any(
+    all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"),
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
 pub(super) const INV_255: f32 = 1.0 / 255.0;
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn run_quads(n: usize, f: impl FnOnce(usize)) -> usize {
+    let q = n & !3;
+    if q > 0 { f(q); }
+    q
+}
 
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
@@ -68,7 +79,8 @@ fn detect_avx2_f16c(slot: &AtomicU8) -> bool {
 
 #[cfg(any(
     target_arch = "x86_64",
-    all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
+    all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"),
+    all(target_arch = "wasm32", target_feature = "simd128")
 ))]
 #[inline(always)]
 pub(super) fn gather_mask<const N: usize>(m: &[u8; N], lut: &[f32; 256]) -> ([f32; N], u64) {
@@ -85,7 +97,8 @@ pub(super) fn gather_mask<const N: usize>(m: &[u8; N], lut: &[f32; 256]) -> ([f3
 
 #[cfg(any(
     target_arch = "x86_64",
-    all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
+    all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"),
+    all(target_arch = "wasm32", target_feature = "simd128")
 ))]
 #[inline(always)]
 pub(super) fn gather_lcd<const N: usize>(
@@ -199,6 +212,9 @@ pub(super) mod scalar {
             return;
         }
         for (p, s) in row.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+            if *s == [0.0; 4] {
+                continue;
+            }
             over_rgba_px(p, [s[0] * opacity, s[1] * opacity, s[2] * opacity, s[3] * opacity]);
         }
     }
@@ -330,9 +346,12 @@ pub(super) fn over_row(row: &mut [u8], s: &Src) {
         }
         quads * 4
     };
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let done = run_quads(n, |q| super::wasm::over_row_wasm(&mut row[..q * 4], s.bgra_u8()));
     #[cfg(not(any(
         target_arch = "x86_64",
-        all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
+        all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"),
+        all(target_arch = "wasm32", target_feature = "simd128")
     )))]
     let done = 0usize;
     if done < n {
@@ -370,9 +389,12 @@ pub(super) fn over_bgra8_row(dst: &mut [u8], src: &[u8]) {
         }
         quads * 4
     };
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let done = run_quads(n, |q| super::wasm::over_bgra8_row_wasm(&mut dst[..q * 4], &src[..q * 4]));
     #[cfg(not(any(
         target_arch = "x86_64",
-        all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
+        all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"),
+        all(target_arch = "wasm32", target_feature = "simd128")
     )))]
     let done = 0usize;
     if done < n {
@@ -414,9 +436,12 @@ pub(super) fn over_bgra8_row_by(dst: &mut [u8], src: &[u8], opacity: f32) {
         }
         quads * 4
     };
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let done = run_quads(n, |q| super::wasm::over_bgra8_row_by_wasm(&mut dst[..q * 4], &src[..q * 4], opacity));
     #[cfg(not(any(
         target_arch = "x86_64",
-        all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
+        all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"),
+        all(target_arch = "wasm32", target_feature = "simd128")
     )))]
     let done = 0usize;
     if done < n {
@@ -457,9 +482,12 @@ pub(super) fn composite_row_by(row: &mut [u8], src: &[[f32; 4]], opacity: f32) {
         }
         quads * 4
     };
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let done = run_quads(n, |q| super::wasm::composite_row_by_wasm(&mut row[..q * 4], &src[..q], opacity));
     #[cfg(not(any(
         target_arch = "x86_64",
-        all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
+        all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"),
+        all(target_arch = "wasm32", target_feature = "simd128")
     )))]
     let done = 0usize;
     if done < n {
@@ -498,9 +526,12 @@ pub(super) fn over_mask_row(dst: &mut [u8], mask: &[u8], fill: [f32; 4], lut: &[
         }
         quads * 4
     };
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let done = run_quads(n, |q| drawn += super::wasm::over_mask_row_wasm(&mut dst[..q * 4], &mask[..q], fill, lut));
     #[cfg(not(any(
         target_arch = "x86_64",
-        all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
+        all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"),
+        all(target_arch = "wasm32", target_feature = "simd128")
     )))]
     let done = 0usize;
     if done < n {
@@ -531,6 +562,10 @@ pub(super) fn over_mask_layer_row(
         return unsafe {
             super::x86::over_mask_layer_row_avx2_f16c(&mut dst[..n], &mask[..n], fill, lut, additive)
         };
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if n >= 1 && fill.iter().all(|v| v.is_finite()) {
+        return super::wasm::over_mask_layer_row_wasm(&mut dst[..n], &mask[..n], fill, lut, additive);
     }
     scalar::over_mask_layer_row(&mut dst[..n], &mask[..n], fill, lut, additive)
 }
@@ -580,9 +615,12 @@ pub(super) fn over_lcd_row(
         }
         quads * 4
     };
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let done = run_quads(n, |q| drawn += super::wasm::over_lcd_row_wasm(&mut dst[..q * 4], &mask_rgb[..q * 3], fill, channel, lcd_mean));
     #[cfg(not(any(
         target_arch = "x86_64",
-        all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
+        all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"),
+        all(target_arch = "wasm32", target_feature = "simd128")
     )))]
     let done = 0usize;
     if done < n {
@@ -620,9 +658,12 @@ pub(super) fn write_opaque_slice(dst: &mut [u8], src: &[[f32; 4]]) {
     } else {
         0
     };
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let done = run_quads(n, |q| super::wasm::write_opaque_row_wasm(&mut dst[..q * 4], &src[..q]));
     #[cfg(not(any(
         target_arch = "x86_64",
-        all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
+        all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"),
+        all(target_arch = "wasm32", target_feature = "simd128")
     )))]
     let done = 0usize;
     if done < n {
@@ -660,9 +701,12 @@ pub(super) fn lerp_slice_const_cov(dst: &mut [u8], src: &[[f32; 4]], cov: f32, k
     } else {
         0
     };
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let done = run_quads(n, |q| super::wasm::lerp_row_const_cov_wasm(&mut dst[..q * 4], &src[..q], cov, keep));
     #[cfg(not(any(
         target_arch = "x86_64",
-        all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
+        all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"),
+        all(target_arch = "wasm32", target_feature = "simd128")
     )))]
     let done = 0usize;
     if done < n {
@@ -677,7 +721,8 @@ pub(super) fn write_opaque_row(dst: &mut [u8], mut sample: impl FnMut(usize) -> 
     let n = dst.len() / 4;
     #[cfg(any(
         target_arch = "x86_64",
-        all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
+        all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"),
+        all(target_arch = "wasm32", target_feature = "simd128")
     ))]
     let done = if n >= 4 {
         let mut buf = [[0.0f32; 4]; 32];
@@ -696,7 +741,8 @@ pub(super) fn write_opaque_row(dst: &mut [u8], mut sample: impl FnMut(usize) -> 
     };
     #[cfg(not(any(
         target_arch = "x86_64",
-        all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
+        all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"),
+        all(target_arch = "wasm32", target_feature = "simd128")
     )))]
     let done = 0usize;
     if done < n {
@@ -717,7 +763,8 @@ pub(super) fn lerp_row_const_cov(
     let n = dst.len() / 4;
     #[cfg(any(
         target_arch = "x86_64",
-        all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
+        all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"),
+        all(target_arch = "wasm32", target_feature = "simd128")
     ))]
     let done = if n >= 4 {
         let mut buf = [[0.0f32; 4]; 32];
@@ -736,7 +783,8 @@ pub(super) fn lerp_row_const_cov(
     };
     #[cfg(not(any(
         target_arch = "x86_64",
-        all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
+        all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"),
+        all(target_arch = "wasm32", target_feature = "simd128")
     )))]
     let done = 0usize;
     if done < n {
