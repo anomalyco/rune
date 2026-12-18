@@ -17,6 +17,7 @@ use crate::time::Instant;
 static NEXT_ANDROID_DAMAGE_PRODUCER_ID: AtomicU64 = AtomicU64::new(1);
 
 const PENDING_GPU_TIMES_CAP: usize = 8;
+const PENDING_PRESENT_TIMES_CAP: usize = 64;
 const ARMED_OBS_CAP: usize = 8;
 
 /// Deduplication key for `FrameObservation::GpuMeta` on an Android page.
@@ -180,7 +181,7 @@ pub(crate) struct AndroidGpuTelemetry {
     pending_gpu_times_len: usize,
     last_swap_gen: Option<u64>,
     display_timing: DisplayTimingTracker,
-    pending_present_times: [Option<CompletedPresentTime>; PENDING_GPU_TIMES_CAP],
+    pending_present_times: [Option<CompletedPresentTime>; PENDING_PRESENT_TIMES_CAP],
     pending_present_times_len: usize,
     #[cfg(target_os = "android")]
     timing_scratch: Vec<rune_gpu::PastPresentationTiming>,
@@ -201,7 +202,7 @@ impl AndroidGpuTelemetry {
             pending_gpu_times_len: 0,
             last_swap_gen: None,
             display_timing: DisplayTimingTracker::new(),
-            pending_present_times: [None; PENDING_GPU_TIMES_CAP],
+            pending_present_times: [None; PENDING_PRESENT_TIMES_CAP],
             pending_present_times_len: 0,
             #[cfg(target_os = "android")]
             timing_scratch: Vec::new(),
@@ -237,7 +238,7 @@ impl AndroidGpuTelemetry {
     fn clear_display_timing(&mut self) {
         self.last_swap_gen = None;
         self.display_timing.clear();
-        self.pending_present_times = [None; PENDING_GPU_TIMES_CAP];
+        self.pending_present_times = [None; PENDING_PRESENT_TIMES_CAP];
         self.pending_present_times_len = 0;
     }
 
@@ -249,12 +250,12 @@ impl AndroidGpuTelemetry {
     }
 
     fn push_present_time(&mut self, sample: CompletedPresentTime) {
-        if self.pending_present_times_len < PENDING_GPU_TIMES_CAP {
+        if self.pending_present_times_len < PENDING_PRESENT_TIMES_CAP {
             self.pending_present_times[self.pending_present_times_len] = Some(sample);
             self.pending_present_times_len += 1;
         } else {
             self.pending_present_times.rotate_left(1);
-            self.pending_present_times[PENDING_GPU_TIMES_CAP - 1] = Some(sample);
+            self.pending_present_times[PENDING_PRESENT_TIMES_CAP - 1] = Some(sample);
         }
     }
 
@@ -312,15 +313,15 @@ impl AndroidGpuTelemetry {
         samples: &[rune_gpu::PastPresentationTiming],
         now_ns: u64,
     ) {
-        let mut buf = [CompletedPresentTime::default(); PENDING_GPU_TIMES_CAP];
+        let mut buf = [CompletedPresentTime::default(); PENDING_PRESENT_TIMES_CAP];
         let mut len = 0usize;
         self.display_timing.ingest(samples, now_ns, |sample| {
-            if len < PENDING_GPU_TIMES_CAP {
+            if len < PENDING_PRESENT_TIMES_CAP {
                 buf[len] = sample;
                 len += 1;
             } else {
                 buf.rotate_left(1);
-                buf[PENDING_GPU_TIMES_CAP - 1] = sample;
+                buf[PENDING_PRESENT_TIMES_CAP - 1] = sample;
             }
         });
         for sample in buf[..len].iter().copied() {
@@ -332,7 +333,7 @@ impl AndroidGpuTelemetry {
     pub(crate) fn deliver_pending_present_times(&mut self, reports: &crate::frame::encoded::FrameReports) {
         let items = self.pending_present_times;
         let len = self.pending_present_times_len;
-        self.pending_present_times = [None; PENDING_GPU_TIMES_CAP];
+        self.pending_present_times = [None; PENDING_PRESENT_TIMES_CAP];
         self.pending_present_times_len = 0;
         for sample in items[..len].iter().copied().flatten() {
             reports.deliver_presented_time(sample);

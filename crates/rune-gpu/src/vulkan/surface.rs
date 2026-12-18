@@ -626,7 +626,7 @@ impl VulkanSurface {
     }
 
     #[must_use] pub fn supports_display_timing(&self) -> bool {
-        lock_unpoison(&self.state).as_active().is_some_and(VulkanSwapchain::supports_display_timing)
+        lock_unpoison(&self.state).as_active().is_some_and(|sc| sc.supports_display_timing())
     }
 
     pub fn set_next_present_id(&self, id: u32) {
@@ -634,11 +634,15 @@ impl VulkanSurface {
     }
 
     #[must_use] pub fn refresh_cycle_duration_ns(&self) -> Option<u64> {
-        lock_unpoison(&self.state).as_active().and_then(VulkanSwapchain::refresh_cycle_duration_ns)
+        let sc = lock_unpoison(&self.state).as_active().cloned()?;
+        sc.refresh_cycle_duration_ns()
     }
 
     pub fn take_past_presentation_timings(&self, out: &mut Vec<PastPresentationTiming>) {
-        if let Some(sc) = lock_unpoison(&self.state).as_active() { sc.take_past_presentation_timings(out); }
+        // Clone and drop `self.state` before draining so a synchronous device-loss callback can
+        // never re-enter `self.state` while it is held.
+        let sc = lock_unpoison(&self.state).as_active().cloned();
+        if let Some(sc) = sc { sc.take_past_presentation_timings(out); }
     }
 }
 

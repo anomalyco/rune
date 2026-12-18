@@ -132,8 +132,9 @@ impl DisplayTimingTracker {
     /// actual presentation timestamp.
     ///
     /// Samples with `present_id == 0` or no matching pending frame are ignored. Samples with
-    /// `actual_present_time_ns == 0` break the cadence interval (`prev_actual_ns = None`) and are
-    /// skipped so callers observe the frame's timing as unavailable rather than synthesized.
+    /// `actual_present_time_ns == 0` or skewed more than 60 s from `now_ns` are rejected as
+    /// invalid/unavailable before updating cadence history (breaking the interval with
+    /// `prev_actual_ns = None` so a bogus timestamp never poisons subsequent valid cadence).
     #[doc(hidden)]
     pub fn ingest(
         &mut self,
@@ -149,7 +150,7 @@ impl DisplayTimingTracker {
                 continue;
             };
             let actual = sample.actual_present_time_ns;
-            if actual == 0 {
+            if actual == 0 || actual.abs_diff(now_ns) > MAX_CLOCK_SKEW_NS {
                 self.prev_actual_ns = None;
                 continue;
             }
@@ -161,14 +162,10 @@ impl DisplayTimingTracker {
             if self.prev_actual_ns.is_none_or(|prev| actual >= prev) {
                 self.prev_actual_ns = Some(actual);
             }
-            let target_lag_us = if actual.abs_diff(now_ns) <= MAX_CLOCK_SKEW_NS {
-                entry.target_ns.map(|t_ns| {
-                    let diff_us = (i128::from(actual) - i128::from(t_ns)) / 1_000;
-                    diff_us.clamp(i128::from(i32::MIN), i128::from(i32::MAX)) as i32
-                })
-            } else {
-                None
-            };
+            let target_lag_us = entry.target_ns.map(|t_ns| {
+                let diff_us = (i128::from(actual) - i128::from(t_ns)) / 1_000;
+                diff_us.clamp(i128::from(i32::MIN), i128::from(i32::MAX)) as i32
+            });
             deliver(CompletedPresentTime {
                 seq: entry.frame_seq,
                 present_dt_us,

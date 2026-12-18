@@ -571,13 +571,27 @@ fn android_display_timing_correlates_present_ids_and_rejects_invalid_samples() {
         ]
     );
 
-    // Bogus clock domain (> 60 s skew from now_ns) suppresses target_lag_us rather than fabricating lag.
+    // Skewed timestamp (> 60 s from now_ns) is discarded before updating cadence history so it
+    // neither emits a bogus sample nor poisons subsequent valid frame cadence.
     let id5 = tracker.alloc_and_record(14, Some(now), now, now_ns);
+    let id5a = tracker.alloc_and_record(140, Some(now + Duration::from_millis(41)), now, now_ns);
+    let id5b = tracker.alloc_and_record(141, Some(now + Duration::from_millis(49)), now, now_ns);
     out.clear();
-    tracker.ingest(&[sample(id5, now_ns + 120_000_000_000)], now_ns, |pt| out.push(pt));
+    tracker.ingest(
+        &[
+            sample(id5, now_ns + 120_000_000_000),
+            sample(id5a, now_ns + 41_000_000),
+            sample(id5b, now_ns + 49_000_000),
+        ],
+        now_ns + 50_000_000,
+        |pt| out.push(pt),
+    );
     assert_eq!(
         out,
-        vec![CompletedPresentTime { seq: 14, present_dt_us: None, target_lag_us: None }]
+        vec![
+            CompletedPresentTime { seq: 140, present_dt_us: None, target_lag_us: Some(0) },
+            CompletedPresentTime { seq: 141, present_dt_us: Some(8_000), target_lag_us: Some(0) },
+        ]
     );
 
     // Clear drops pending entries and cadence while advancing next_id so old tags cannot alias.
@@ -634,4 +648,24 @@ fn android_display_timing_correlates_present_ids_and_rejects_invalid_samples() {
         *seen.borrow(),
         vec![CompletedPresentTime { seq: 21, present_dt_us: None, target_lag_us: Some(1_000) }]
     );
+
+    // Draining a full 16-frame burst (exceeding the 8-entry GPU timer ring) retains all 16 samples.
+    seen.borrow_mut().clear();
+    let mut batch = Vec::with_capacity(16);
+    for i in 0u64..16 {
+        let target = now + Duration::from_millis((i + 1) * 8);
+        let id = telemetry.record_present_submitted(2, 100 + i, Some(target), now, now_ns);
+        batch.push(sample(id, now_ns + (i + 1) * 8_000_000));
+    }
+    telemetry.ingest_display_timings(&batch, now_ns + 16 * 8_000_000);
+    let mut scope2 = obs.enter_frame(&mut reports);
+    let saved2 = scope2.saved_attempt();
+    scope2.end();
+    telemetry.deliver_pending_present_times(&reports);
+    reports.end_attempt(saved2);
+    let delivered = seen.borrow();
+    assert_eq!(delivered.len(), 16, "all 16 completed present-time samples must be retained");
+    assert_eq!(delivered[0].seq, 100);
+    assert_eq!(delivered[15].seq, 115);
+    assert_eq!(delivered[15].present_dt_us, Some(8_000));
 }

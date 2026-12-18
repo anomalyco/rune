@@ -285,6 +285,8 @@ impl VulkanDevice {
 
         let has_dedicated = supports_dedicated_allocation(&enabled_extensions, inst_ver, dev_ver);
         let use_timeline = has_timeline && raw.has_timeline_semaphore();
+        let has_display_timing =
+            enabled_extensions.contains(&vk::GOOGLE_DISPLAY_TIMING_NAME) && raw.has_display_timing();
         // SAFETY: `raw` is stored alongside `sync` in `VulkanDeviceShared`, and `Drop` runs
         // `sync.shutdown` before `raw.destroy_device()`.
         let sync = match unsafe { VulkanSync::new(&raw, use_timeline) } {
@@ -312,7 +314,7 @@ impl VulkanDevice {
             physical_properties: adapter.physical_properties,
             has_dedicated_allocation: has_dedicated,
             has_incremental_present: enabled_extensions.contains(&vk::KHR_INCREMENTAL_PRESENT_NAME),
-            has_display_timing: enabled_extensions.contains(&vk::GOOGLE_DISPLAY_TIMING_NAME) && raw.has_display_timing(),
+            has_display_timing,
             has_sampler_ycbcr_conversion: has_ycbcr,
             has_queue_family_foreign: enabled_extensions.contains(&vk::EXT_QUEUE_FAMILY_FOREIGN_NAME),
             has_external_semaphore_fd: enabled_extensions.contains(&vk::KHR_EXTERNAL_SEMAPHORE_FD_NAME),
