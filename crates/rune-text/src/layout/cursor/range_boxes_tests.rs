@@ -161,7 +161,11 @@ fn columns_inline_range_boxes_matches_reference_and_skips_unmapped_lines() {
         assert_eq!(got, want, "columns inline_range_boxes {a}..{b}");
     }
     // Lines where `column_for_line` returns `None` are skipped rather than offset by (0, 0).
-    let dropped = cl.columns.pop().expect("second column");
+    let dropped = std::rc::Rc::get_mut(&mut cl)
+        .expect("unique layout")
+        .columns
+        .pop()
+        .expect("second column");
     let (ds, de) = (dropped.byte_range.start, dropped.byte_range.end);
     let got_full = to_bits(TextFlow::Columns(&cl).inline_range_boxes(0, n));
     assert_eq!(got_full, to_bits(reference_column_inline_boxes(&cl, 0, n)));
