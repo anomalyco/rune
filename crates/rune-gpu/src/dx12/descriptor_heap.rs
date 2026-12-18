@@ -8,10 +8,11 @@
 
 #![allow(unsafe_code)]
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, Weak};
+
+use rune_core::FxHashMap;
 
 use crate::win_com::d3d12::*;
 use crate::win_com::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
@@ -268,7 +269,7 @@ impl SamplerDescKey {
 }
 
 struct SamplerHeapState {
-    by_key: HashMap<SamplerDescKey, (u32, u32)>,
+    by_key: FxHashMap<SamplerDescKey, (u32, u32)>,
     free_slots: Vec<u32>,
     next_fresh: u32,
 }
@@ -305,7 +306,7 @@ impl SamplerHeap {
             cpu_start,
             gpu_start,
             state: Mutex::new(SamplerHeapState {
-                by_key: HashMap::new(),
+                by_key: FxHashMap::default(),
                 free_slots: Vec::new(),
                 next_fresh: 0,
             }),
@@ -387,7 +388,7 @@ impl Drop for SamplerIndexBuffer {
 /// `Weak` deduplication cache of shared [`SamplerIndexBuffer`]s.
 #[derive(Default)]
 pub struct SamplerIndexCache {
-    entries: Mutex<HashMap<Box<[u32]>, Weak<SamplerIndexBuffer>>>,
+    entries: Mutex<FxHashMap<Box<[u32]>, Weak<SamplerIndexBuffer>>>,
 }
 
 impl SamplerIndexCache {

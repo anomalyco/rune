@@ -7,56 +7,69 @@ const ENCODE_SUBMITTED: u8 = 1;
 const ENCODE_COMPLETED: u8 = 2;
 const ENCODE_DROPPED: u8 = 3;
 
-/// Collision-free identity of a `wgpu::CommandEncoder`, using a monotonic non-reusable ID on
-/// Rune's native Metal backend and the exact generational backend handle ID fed to
-/// `wgpu::CommandEncoder::hash` on `wgpu-core` and WebGPU backends (zero heap allocation).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Collision-free identity of a `rune_gpu::CommandEncoder`, capturing a single `u64` ID directly
+/// across all direct backends (Metal, DX12, Vulkan, WebGPU, and Noop) and falling back to the
+/// exact length-prefixed byte stream fed to `Hash` for multi-write encoders.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum EncoderKey {
-    Metal(u64),
+    Id(u64),
     Inline { len: u8, bytes: [u8; 32] },
     Heap(Box<[u8]>),
 }
 
-struct ExactHashCapture {
-    len: usize,
-    inline: [u8; 32],
-    heap: Vec<u8>,
+enum ExactHashCapture {
+    Empty,
+    OneU64(u64),
+    Inline { len: u8, bytes: [u8; 32] },
+    Heap(Vec<u8>),
 }
 
 impl ExactHashCapture {
     #[inline]
-    fn new() -> Self {
-        Self {
-            len: 0,
-            inline: [0u8; 32],
-            heap: Vec::new(),
-        }
-    }
-
-    #[inline]
     fn push_raw(&mut self, slice: &[u8]) {
-        if self.heap.is_empty() && self.len.saturating_add(slice.len()) <= self.inline.len() {
-            self.inline[self.len..self.len + slice.len()].copy_from_slice(slice);
-            self.len += slice.len();
-        } else {
-            if self.heap.is_empty() {
-                self.heap.reserve(self.len.saturating_add(slice.len()));
-                self.heap.extend_from_slice(&self.inline[..self.len]);
+        match self {
+            Self::Empty => {
+                if slice.len() <= 32 {
+                    let mut bytes = [0u8; 32];
+                    bytes[..slice.len()].copy_from_slice(slice);
+                    *self = Self::Inline { len: slice.len() as u8, bytes };
+                } else {
+                    *self = Self::Heap(slice.to_vec());
+                }
             }
-            self.heap.extend_from_slice(slice);
-            self.len += slice.len();
+            Self::OneU64(first) => {
+                let first = *first;
+                let mut bytes = [0u8; 32];
+                bytes[..8].copy_from_slice(&8u64.to_le_bytes());
+                bytes[8..16].copy_from_slice(&first.to_ne_bytes());
+                *self = Self::Inline { len: 16, bytes };
+                self.push_raw(slice);
+            }
+            Self::Inline { len, bytes } => {
+                let cur = usize::from(*len);
+                if cur.saturating_add(slice.len()) <= bytes.len() {
+                    bytes[cur..cur + slice.len()].copy_from_slice(slice);
+                    *len = (cur + slice.len()) as u8;
+                } else {
+                    let mut heap = Vec::with_capacity(cur.saturating_add(slice.len()));
+                    heap.extend_from_slice(&bytes[..cur]);
+                    heap.extend_from_slice(slice);
+                    *self = Self::Heap(heap);
+                }
+            }
+            Self::Heap(heap) => {
+                heap.extend_from_slice(slice);
+            }
         }
     }
 
     #[inline]
     fn into_key(self) -> EncoderKey {
-        if self.heap.is_empty() {
-            EncoderKey::Inline {
-                len: self.len as u8,
-                bytes: self.inline,
-            }
-        } else {
-            EncoderKey::Heap(self.heap.into_boxed_slice())
+        match self {
+            Self::Empty => EncoderKey::Inline { len: 0, bytes: [0u8; 32] },
+            Self::OneU64(id) => EncoderKey::Id(id),
+            Self::Inline { len, bytes } => EncoderKey::Inline { len, bytes },
+            Self::Heap(heap) => EncoderKey::Heap(heap.into_boxed_slice()),
         }
     }
 }
@@ -73,15 +86,24 @@ impl Hasher for ExactHashCapture {
         self.push_raw(&len);
         self.push_raw(bytes);
     }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        if matches!(self, Self::Empty) {
+            *self = Self::OneU64(i);
+        } else {
+            self.write(&i.to_ne_bytes());
+        }
+    }
 }
 
 impl EncoderKey {
     #[inline]
     pub fn from_encoder(encoder: &rune_gpu::CommandEncoder) -> Self {
         if let Some(id) = rune_gpu::metal_encoder_id(encoder) {
-            return Self::Metal(id);
+            return Self::Id(id);
         }
-        let mut capture = ExactHashCapture::new();
+        let mut capture = ExactHashCapture::Empty;
         encoder.hash(&mut capture);
         capture.into_key()
     }
@@ -416,5 +438,94 @@ impl EncodeTracker {
             pending.retain(|tok| tok.state.load(Ordering::Acquire) == ENCODE_PENDING);
             self.has_pending.store(!pending.is_empty(), Ordering::Release);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    use super::{EncoderKey, ExactHashCapture};
+
+    fn capture_key<T: Hash>(value: &T) -> EncoderKey {
+        let mut capture = ExactHashCapture::Empty;
+        value.hash(&mut capture);
+        capture.into_key()
+    }
+
+    fn hash_of(key: &EncoderKey) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        key.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    #[test]
+    fn exact_hash_capture_single_u64_and_lossless_transitions() {
+        // Single u64 writes capture directly as EncoderKey::Id.
+        assert_eq!(capture_key(&0u64), EncoderKey::Id(0));
+        assert_eq!(capture_key(&42u64), EncoderKey::Id(42));
+        assert_eq!(capture_key(&u64::MAX), EncoderKey::Id(u64::MAX));
+        assert_ne!(capture_key(&1u64), capture_key(&2u64));
+        assert_eq!(hash_of(&capture_key(&42u64)), hash_of(&EncoderKey::Id(42)));
+
+        // Second write transitions OneU64 into the exact length-prefixed inline byte buffer.
+        let one = capture_key(&1u64);
+        let pair = capture_key(&(1u64, 2u64));
+        let swapped = capture_key(&(2u64, 1u64));
+        assert!(matches!(pair, EncoderKey::Inline { len: 32, .. }));
+        assert_ne!(pair, one);
+        assert_ne!(pair, swapped);
+        assert_eq!(pair.clone(), pair);
+
+        // Matches raw framed writes of the same two u64 values.
+        let mut raw = ExactHashCapture::Empty;
+        raw.write(&1u64.to_ne_bytes());
+        raw.write(&2u64.to_ne_bytes());
+        assert_eq!(pair, raw.into_key());
+
+        // Single u64 followed by an empty slice stays distinct from the bare u64.
+        let mut with_empty = ExactHashCapture::Empty;
+        with_empty.write_u64(1);
+        with_empty.write(&[]);
+        let with_empty_key = with_empty.into_key();
+        assert!(matches!(with_empty_key, EncoderKey::Inline { len: 24, .. }));
+        assert_ne!(with_empty_key, one);
+
+        // Overflowing past 32 bytes spills cleanly to Heap (48 bytes for three u64s).
+        let triple = capture_key(&(1u64, 2u64, 3u64));
+        assert!(matches!(&triple, EncoderKey::Heap(bytes) if bytes.len() == 48));
+        assert_ne!(triple, pair);
+
+        // Empty capture stays distinct from Id(0).
+        let empty = ExactHashCapture::Empty.into_key();
+        assert_eq!(empty, EncoderKey::Inline { len: 0, bytes: [0u8; 32] });
+        assert_ne!(empty, EncoderKey::Id(0));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn from_encoder_returns_stable_distinct_id_keys() {
+        let instance =
+            rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = rune_core::task::block_on(
+            instance.request_adapter(&rune_gpu::RequestAdapterOptions::default()),
+        ) else {
+            return;
+        };
+        let Ok((device, _queue)) =
+            rune_core::task::block_on(adapter.request_device(&rune_gpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
+        let enc_a = device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor::default());
+        let enc_b = device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor::default());
+        let key_a1 = EncoderKey::from_encoder(&enc_a);
+        let key_a2 = EncoderKey::from_encoder(&enc_a);
+        let key_b = EncoderKey::from_encoder(&enc_b);
+        assert!(matches!(key_a1, EncoderKey::Id(_)), "expected Id key, got {key_a1:?}");
+        assert!(matches!(key_b, EncoderKey::Id(_)), "expected Id key, got {key_b:?}");
+        assert_eq!(key_a1, key_a2);
+        assert_ne!(key_a1, key_b);
     }
 }
