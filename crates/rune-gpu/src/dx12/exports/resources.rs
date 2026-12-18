@@ -2,7 +2,7 @@
 
 use core::fmt;
 use core::ops::{Bound, Deref, DerefMut, Range, RangeBounds};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use crate::types::DeviceKey;
 
 use crate::error_hub::ErrorHub;
@@ -15,6 +15,7 @@ use crate::types::{
 
 use super::super::Dx12Error;
 use super::super::command::Dx12QuerySet;
+use super::super::descriptor_heap::DescriptorHeaps;
 use super::super::device::{Dx12Counters, Dx12Live};
 use super::super::pipeline::{
     Dx12BindGroup, Dx12BindGroupLayout, Dx12ComputePipeline, Dx12PipelineLayout,
@@ -55,7 +56,7 @@ pub(super) fn resolve_bounds<S: RangeBounds<BufferAddress>>(bounds: S, total: u6
 #[derive(Clone)]
 enum BufferKind {
     Valid(Dx12Buffer),
-    Invalid { hub: Arc<ErrorHub>, size: u64, usage: BufferUsages },
+    Invalid { hub: Weak<ErrorHub>, size: u64, usage: BufferUsages },
 }
 
 #[derive(Clone)]
@@ -76,7 +77,7 @@ impl PartialEq for Buffer {
             (
                 BufferKind::Invalid { hub: ha, size: sa, .. },
                 BufferKind::Invalid { hub: hb, size: sb, .. },
-            ) => Arc::ptr_eq(ha, hb) && sa == sb,
+            ) => Weak::ptr_eq(ha, hb) && sa == sb,
             _ => false,
         }
     }
@@ -84,13 +85,13 @@ impl PartialEq for Buffer {
 impl Eq for Buffer {}
 
 impl Buffer {
-    pub(super) fn valid(mut raw: Dx12Buffer, hub: Arc<ErrorHub>, counters: &Dx12Counters) -> Self {
+    pub(super) fn valid(mut raw: Dx12Buffer, hub: &Arc<ErrorHub>, counters: &Dx12Counters) -> Self {
         raw.attach_export(hub, Dx12Live::new(&counters.buffers));
         Self(BufferKind::Valid(raw))
     }
 
     pub(super) fn invalid(hub: Arc<ErrorHub>, size: u64, usage: BufferUsages) -> Self {
-        Self(BufferKind::Invalid { hub, size, usage })
+        Self(BufferKind::Invalid { hub: Arc::downgrade(&hub), size, usage })
     }
 
     #[inline] #[must_use] pub fn size(&self) -> BufferAddress {
@@ -153,8 +154,8 @@ impl Buffer {
     pub fn unmap(&self) {
         if let BufferKind::Valid(raw) = &self.0 {
             if let Err(err) = raw.unmap() {
-                if let Some(hub) = &raw.hub {
-                    report_dx12_error(hub, &err);
+                if let Some(hub) = raw.hub.upgrade() {
+                    report_dx12_error(&hub, &err);
                 }
             }
         }
@@ -292,7 +293,7 @@ impl Drop for QueueWriteBufferView<'_> {
 }
 
 struct InvalidDx12Texture {
-    hub: Arc<ErrorHub>,
+    hub: Weak<ErrorHub>,
     size: Extent3d,
     mip_level_count: u32,
     sample_count: u32,
@@ -324,7 +325,7 @@ impl PartialEq for Texture {
         match (&self.0, &other.0) {
             (TextureKind::Valid(a), TextureKind::Valid(b)) => a.identity() == b.identity(),
             (TextureKind::Invalid(a), TextureKind::Invalid(b)) => {
-                Arc::ptr_eq(&a.hub, &b.hub) && a.size == b.size
+                Weak::ptr_eq(&a.hub, &b.hub) && a.size == b.size
             }
             _ => false,
         }
@@ -334,13 +335,28 @@ impl Eq for Texture {}
 
 impl Texture {
     pub(super) fn valid(
-        mut raw: Dx12Texture,
+        raw: Dx12Texture,
+        heaps: &Arc<DescriptorHeaps>,
         hub: &Arc<ErrorHub>,
         counters: &Arc<Dx12Counters>,
         track_live: bool,
     ) -> Self {
-        raw.attach_export(hub, counters, track_live);
-        Self(TextureKind::Valid(raw))
+        Self::try_valid(raw, heaps, hub, counters, track_live)
+            .expect("Dx12Texture belongs to the calling device")
+    }
+
+    pub(super) fn try_valid(
+        mut raw: Dx12Texture,
+        heaps: &Arc<DescriptorHeaps>,
+        hub: &Arc<ErrorHub>,
+        counters: &Arc<Dx12Counters>,
+        track_live: bool,
+    ) -> Option<Self> {
+        if raw.attach_export(heaps, hub, counters, track_live) {
+            Some(Self(TextureKind::Valid(raw)))
+        } else {
+            None
+        }
     }
 
     pub(super) fn invalid(
@@ -348,7 +364,7 @@ impl Texture {
         desc: &crate::types::TextureDescriptor<Label<'_>, &[TextureFormat]>,
     ) -> Self {
         Self(TextureKind::Invalid(Arc::new(InvalidDx12Texture {
-            hub,
+            hub: Arc::downgrade(&hub),
             size: desc.size,
             mip_level_count: desc.mip_level_count.max(1),
             sample_count: desc.sample_count.max(1),
@@ -411,8 +427,8 @@ impl Texture {
                 TextureView { raw: Some(v), texture: self.clone() }
             }
             Err(err) => {
-                if let Some(hub) = raw.hub.get() {
-                    report_dx12_error(hub, &err);
+                if let Some(hub) = raw.hub.get().and_then(Weak::upgrade) {
+                    report_dx12_error(&hub, &err);
                 }
                 TextureView { raw: None, texture: self.clone() }
             }

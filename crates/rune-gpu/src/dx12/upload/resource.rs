@@ -36,7 +36,8 @@ pub struct Dx12BufferInner {
     pub(crate) map_gen: AtomicU64,
     pub(crate) host_write_lock: Mutex<()>,
     pub(crate) sync: Weak<Dx12SyncState>,
-    pub(crate) hub: Option<Arc<ErrorHub>>,
+    /// Weak so `ErrorHub` callbacks capturing buffers or bind groups cannot form a cycle.
+    pub(crate) hub: Weak<ErrorHub>,
     _placed: Option<PlacedAllocation>,
     _live: Option<Dx12Live>,
 }
@@ -180,7 +181,7 @@ impl Dx12Buffer {
             map_gen: AtomicU64::new(0),
             host_write_lock: Mutex::new(()),
             sync: Arc::downgrade(sync),
-            hub: None,
+            hub: Weak::new(),
             _placed: placed,
             _live: None,
         });
@@ -213,10 +214,10 @@ impl Dx12Buffer {
             .ok_or_else(|| Dx12Error::DeviceLost("DX12 device already dropped".into()))
     }
 
-    pub(crate) fn attach_export(&mut self, hub: Arc<ErrorHub>, live: Dx12Live) {
+    pub(crate) fn attach_export(&mut self, hub: &Arc<ErrorHub>, live: Dx12Live) {
         let inner =
             Arc::get_mut(&mut self.inner).expect("newly created Dx12Buffer is uniquely owned");
-        inner.hub = Some(hub);
+        inner.hub = Arc::downgrade(hub);
         inner._live = Some(live);
     }
 

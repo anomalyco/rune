@@ -1,18 +1,21 @@
 use core::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use crate::error_hub::ErrorHub;
 use crate::types::{
-    BufferDescriptor, BufferUsages, DeviceDescriptor, ErrorFilter, Extent3d, InstanceDescriptor,
-    MultisampleState, PipelineCompilationOptions, PrimitiveState, RequestAdapterOptions,
-    TextureDimension, TextureFormat, TextureUsages, TextureViewDescriptor,
+    BindGroupLayoutEntry, BindingType, BufferBindingType, BufferDescriptor, BufferUsages,
+    DeviceDescriptor, ErrorFilter, Extent3d, InstanceDescriptor, MultisampleState,
+    PipelineCompilationOptions, PrimitiveState, RequestAdapterOptions, ShaderStages,
+    TextureDimension, TextureFormat, TextureSampleType, TextureUsages, TextureViewDescriptor,
+    TextureViewDimension,
 };
 
 use super::super::upload::Dx12TextureView;
 use super::{
-    BindGroupLayoutDescriptor, Buffer, ComputePipeline, ComputePipelineDescriptor, Device,
-    Instance, PipelineLayout, PipelineLayoutDescriptor, Queue, RenderPipeline,
-    RenderPipelineDescriptor, ShaderModule, Texture, TextureDescriptor, TextureView, VertexState,
+    BindGroupDescriptor, BindGroupEntry, BindGroupLayoutDescriptor, BindingResource, Buffer,
+    ComputePipeline, ComputePipelineDescriptor, Device, Instance, PipelineLayout,
+    PipelineLayoutDescriptor, Queue, RenderPipeline, RenderPipelineDescriptor, ShaderModule,
+    Texture, TextureDescriptor, TextureView, VertexState,
 };
 
 fn open_warp_device() -> (Device, Queue) {
@@ -115,6 +118,16 @@ fn invalid_handles_preserve_metadata_and_equality() {
     assert_eq!(v1.texture(), &t1);
     assert_eq!(v2.texture(), &t4);
     assert_eq!(v1, v2);
+
+    // Weak hub pointers stay distinct/equal after the owning ErrorHubs drop (no strong cycle).
+    let weak_a = Arc::downgrade(&hub_a);
+    let weak_b = Arc::downgrade(&hub_b);
+    drop((hub_a, hub_b));
+    assert!(weak_a.upgrade().is_none() && weak_b.upgrade().is_none());
+    assert_eq!(b1, b2);
+    assert_ne!(b1, b4);
+    assert_eq!(t1, t2);
+    assert_ne!(t1, t4);
 }
 
 #[test]
@@ -142,10 +155,12 @@ fn counters_swapchain_tracking_equality_and_shared_pipeline_layouts() {
         (64, BufferUsages::COPY_DST | BufferUsages::UNIFORM)
     );
     assert_eq!(counts(), (base.0 + 1, base.1, base.2));
-    let hub_refs = Arc::strong_count(&device.0.error_hub);
+    let hub_strong = Arc::strong_count(&device.0.error_hub);
+    let hub_weak = Arc::weak_count(&device.0.error_hub);
     let buf_refs = Arc::strong_count(&buf.raw_dx12().expect("valid buffer").inner);
     let buf_clone = buf.clone();
-    assert_eq!(Arc::strong_count(&device.0.error_hub), hub_refs);
+    assert_eq!(Arc::strong_count(&device.0.error_hub), hub_strong);
+    assert_eq!(Arc::weak_count(&device.0.error_hub), hub_weak);
     assert_eq!(
         Arc::strong_count(&buf.raw_dx12().expect("valid buffer").inner),
         buf_refs + 1
@@ -162,10 +177,12 @@ fn counters_swapchain_tracking_equality_and_shared_pipeline_layouts() {
     let tex = device.create_texture(&valid_desc);
     assert_eq!((tex.width(), tex.height()), (8, 8));
     assert_eq!(counts(), (base.0, base.1 + 1, base.2));
-    let hub_refs = Arc::strong_count(&device.0.error_hub);
+    let hub_strong = Arc::strong_count(&device.0.error_hub);
+    let hub_weak = Arc::weak_count(&device.0.error_hub);
     let ctr_refs = Arc::strong_count(&device.0.counters);
     let tex_clone = tex.clone();
-    assert_eq!(Arc::strong_count(&device.0.error_hub), hub_refs);
+    assert_eq!(Arc::strong_count(&device.0.error_hub), hub_strong);
+    assert_eq!(Arc::weak_count(&device.0.error_hub), hub_weak);
     assert_eq!(Arc::strong_count(&device.0.counters), ctr_refs);
     assert_eq!(tex, tex_clone);
     drop(tex_clone);
@@ -273,7 +290,38 @@ fn counters_swapchain_tracking_equality_and_shared_pipeline_layouts() {
         .expect("create swapchain-like texture");
     let backing = raw_swap.clone();
     assert_eq!(Arc::strong_count(&backing.inner), 2);
-    let swap_tex = Texture::valid(raw_swap, &device.0.error_hub, &device.0.counters, false);
+    // A mismatched device (e.g. racing Surface::configure) must be rejected without poisoning OnceLocks.
+    assert!(
+        Texture::try_valid(
+            raw_swap.clone(),
+            &device2.0.heaps,
+            &device2.0.error_hub,
+            &device2.0.counters,
+            false,
+        )
+        .is_none()
+    );
+    assert!(backing.hub.get().is_none() && backing.counters.get().is_none());
+    let swap_tex = Texture::try_valid(
+        raw_swap,
+        &device.0.heaps,
+        &device.0.error_hub,
+        &device.0.counters,
+        false,
+    )
+    .expect("matching device attaches swapchain texture");
+    assert!(Arc::ptr_eq(
+        &backing
+            .hub
+            .get()
+            .and_then(Weak::upgrade)
+            .expect("cached hub"),
+        &device.0.error_hub,
+    ));
+    assert!(Arc::ptr_eq(
+        backing.counters.get().expect("cached counters"),
+        &device.0.counters
+    ));
     assert_eq!(counts(), base);
     let swap_view = swap_tex.create_view(&TextureViewDescriptor::default());
     assert!(swap_view.raw.is_some());
@@ -288,17 +336,29 @@ fn counters_swapchain_tracking_equality_and_shared_pipeline_layouts() {
     drop((bad_swap_view, swap_view));
     assert_eq!(counts(), base);
 
-    let hub_refs = Arc::strong_count(&device.0.error_hub);
+    let hub_weak = Arc::weak_count(&device.0.error_hub);
     let ctr_refs = Arc::strong_count(&device.0.counters);
-    let swap_tex_2 = Texture::valid(
+    let swap_tex_2 = Texture::try_valid(
         backing.clone(),
+        &device.0.heaps,
         &device.0.error_hub,
         &device.0.counters,
         false,
-    );
+    )
+    .expect("re-acquire on matching device");
     assert_eq!(swap_tex, swap_tex_2);
-    assert_eq!(Arc::strong_count(&device.0.error_hub), hub_refs);
+    assert_eq!(Arc::weak_count(&device.0.error_hub), hub_weak);
     assert_eq!(Arc::strong_count(&device.0.counters), ctr_refs);
+    assert!(
+        Texture::try_valid(
+            backing.clone(),
+            &device2.0.heaps,
+            &device2.0.error_hub,
+            &device2.0.counters,
+            false,
+        )
+        .is_none()
+    );
     drop((swap_tex, swap_tex_2, backing));
     assert_eq!(counts(), base);
 
@@ -367,4 +427,95 @@ fn counters_swapchain_tracking_equality_and_shared_pipeline_layouts() {
     });
     assert!(rune_core::task::block_on(scope.pop()).is_some());
     assert_eq!(cp, cp_none);
+}
+
+#[test]
+fn error_hub_callback_capturing_bind_group_does_not_leak() {
+    let (device, queue) = open_warp_device();
+    let buf = device.create_buffer(&BufferDescriptor {
+        label: Some("cycle_buf"),
+        size: 256,
+        usage: BufferUsages::UNIFORM,
+        mapped_at_creation: false,
+    });
+    let tex = device.create_texture(&tex_desc(4, 4, 1, 1));
+    let view = tex.create_view(&TextureViewDescriptor::default());
+    let bgl = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[
+            BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::FRAGMENT,
+                ty: BindingType::Buffer {
+                    ty: BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            BindGroupLayoutEntry {
+                binding: 1,
+                visibility: ShaderStages::FRAGMENT,
+                ty: BindingType::Texture {
+                    sample_type: TextureSampleType::Float { filterable: true },
+                    view_dimension: TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+        ],
+    });
+    let bg = device.create_bind_group(&BindGroupDescriptor {
+        label: None,
+        layout: &bgl,
+        entries: &[
+            BindGroupEntry {
+                binding: 0,
+                resource: buf.as_entire_binding(),
+            },
+            BindGroupEntry {
+                binding: 1,
+                resource: BindingResource::TextureView(&view),
+            },
+        ],
+    });
+    assert!(bg.raw.is_some());
+    let scope = device.push_error_scope(ErrorFilter::Validation);
+    let inv_buf = device.create_buffer(&BufferDescriptor {
+        label: None,
+        size: u64::MAX,
+        usage: BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    assert!(rune_core::task::block_on(scope.pop()).is_some());
+    let scope = device.push_error_scope(ErrorFilter::Validation);
+    let inv_tex = device.create_texture(&tex_desc(0, 4, 1, 1));
+    assert!(rune_core::task::block_on(scope.pop()).is_some());
+
+    let weak_hub = Arc::downgrade(&device.0.error_hub);
+    let weak_buf = Arc::downgrade(&buf.raw_dx12().expect("valid buffer").inner);
+    let weak_tex = Arc::downgrade(&tex.raw_dx12().expect("valid texture").inner);
+    let counters = Arc::clone(&device.0.counters);
+    device.on_uncaptured_error(Arc::new(move |_| {
+        let _ = (&bg, &inv_buf, &inv_tex);
+    }));
+    drop((bgl, view, tex, buf));
+    drop((queue, device));
+
+    assert!(
+        weak_hub.upgrade().is_none(),
+        "ErrorHub callback must not form a cycle"
+    );
+    assert!(
+        weak_buf.upgrade().is_none(),
+        "captured BindGroup buffer must drop with ErrorHub"
+    );
+    assert!(
+        weak_tex.upgrade().is_none(),
+        "captured BindGroup texture must drop with ErrorHub"
+    );
+    assert_eq!(counters.buffers.load(Ordering::Relaxed), 0);
+    assert_eq!(counters.textures.load(Ordering::Relaxed), 0);
+    assert_eq!(counters.texture_views.load(Ordering::Relaxed), 0);
+    assert_eq!(counters.bind_groups.load(Ordering::Relaxed), 0);
 }

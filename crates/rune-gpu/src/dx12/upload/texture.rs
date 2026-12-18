@@ -4,7 +4,7 @@
 #![allow(unsafe_code)]
 
 use std::ops::Deref;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use rune_alloc::SmallVec;
 
@@ -55,7 +55,8 @@ pub struct Dx12TextureInner {
     pub(crate) copy_subrects: Mutex<Vec<[u32; 4]>>,
     pub(crate) device: ID3D12Device,
     pub(crate) heaps: Arc<DescriptorHeaps>,
-    pub(crate) hub: OnceLock<Arc<ErrorHub>>,
+    /// Weak so `ErrorHub` callbacks capturing textures, views, or bind groups cannot form a cycle.
+    pub(crate) hub: OnceLock<Weak<ErrorHub>>,
     pub(crate) counters: OnceLock<Arc<Dx12Counters>>,
     _placed: Option<PlacedAllocation>,
     _live: Option<Dx12Live>,
@@ -295,25 +296,33 @@ impl Dx12Texture {
 
     pub fn destroy(&self) {}
 
+    /// Attaches export `hub`/`counters` metadata (and a live counter guard when `track_live` is
+    /// `true`). Returns `false` without mutating either `OnceLock` if `expected_heaps` does not
+    /// match this texture's owning device heaps (e.g. a concurrent swapchain `configure`).
     pub(crate) fn attach_export(
         &mut self,
+        expected_heaps: &Arc<DescriptorHeaps>,
         hub: &Arc<ErrorHub>,
         counters: &Arc<Dx12Counters>,
         track_live: bool,
-    ) {
+    ) -> bool {
+        if !Arc::ptr_eq(&self.inner.heaps, expected_heaps) {
+            return false;
+        }
         if track_live {
             let inner =
                 Arc::get_mut(&mut self.inner).expect("newly created Dx12Texture is uniquely owned");
-            inner.hub = OnceLock::from(Arc::clone(hub));
+            inner.hub = OnceLock::from(Arc::downgrade(hub));
             inner.counters = OnceLock::from(Arc::clone(counters));
             inner._live = Some(Dx12Live::new(&counters.textures));
         } else {
             // Swapchain backbuffers stay shared with `Dx12Surface` (`strong_count >= 2`) and remain
-            // bound to one device (switching devices allocates fresh buffers), so populate
-            // `hub`/`counters` once and skip cloning on later acquires.
-            self.inner.hub.get_or_init(|| Arc::clone(hub));
+            // bound to one device (switching devices allocates fresh buffers). `expected_heaps` is
+            // unique per `Dx12Device` and verified above, so cache `hub`/`counters` once.
+            self.inner.hub.get_or_init(|| Arc::downgrade(hub));
             self.inner.counters.get_or_init(|| Arc::clone(counters));
         }
+        true
     }
 
     #[inline]

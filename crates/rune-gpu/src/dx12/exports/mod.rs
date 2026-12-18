@@ -358,7 +358,7 @@ impl Device {
         plane_slice: u32,
     ) -> Texture {
         let raw = self.0.texture_from_raw_plane(resource, desc, initial_state, plane_slice);
-        Texture::valid(raw, &self.0.error_hub, &self.0.counters, true)
+        Texture::valid(raw, &self.0.heaps, &self.0.error_hub, &self.0.counters, true)
     }
 
     pub fn poll(&self, poll_type: PollType) -> Result<PollStatus, PollError> {
@@ -367,12 +367,11 @@ impl Device {
 
     #[must_use]
     pub fn create_buffer(&self, desc: &BufferDescriptor<Label<'_>>) -> Buffer {
-        let hub = Arc::clone(&self.0.error_hub);
         match self.0.create_buffer(desc) {
-            Ok(b) => Buffer::valid(b, hub, &self.0.counters),
+            Ok(b) => Buffer::valid(b, &self.0.error_hub, &self.0.counters),
             Err(err) => {
-                resources::report_dx12_error(&hub, &err);
-                Buffer::invalid(hub, desc.size, desc.usage)
+                resources::report_dx12_error(&self.0.error_hub, &err);
+                Buffer::invalid(Arc::clone(&self.0.error_hub), desc.size, desc.usage)
             }
         }
     }
@@ -380,7 +379,7 @@ impl Device {
     #[must_use]
     pub fn create_texture(&self, desc: &TextureDescriptor<'_>) -> Texture {
         match self.0.create_texture(desc) {
-            Ok(t) => Texture::valid(t, &self.0.error_hub, &self.0.counters, true),
+            Ok(t) => Texture::valid(t, &self.0.heaps, &self.0.error_hub, &self.0.counters, true),
             Err(err) => {
                 resources::report_dx12_error(&self.0.error_hub, &err);
                 Texture::invalid(Arc::clone(&self.0.error_hub), desc)
