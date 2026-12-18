@@ -1,0 +1,1 @@
+- Keep GPU `ScrollBlit` active inside stationary enclosing translucent bordered `Kind::Rect` panels by trimming the blit destination inward to the panel's largest `stationary_invariant` interior instead of falling back to a full-frame diff (#9740).
