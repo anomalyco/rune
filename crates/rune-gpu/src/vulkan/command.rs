@@ -3,18 +3,23 @@
 //! copy/barrier retention (P0-3), frame-bound swapchain transitions (P1-3), compressed texel
 //! pitch & copy bounds validation (P1-8), and attachment extent validation (P2-2).
 
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::hash_map::Entry;
 use std::sync::{Arc, Mutex};
 
 use super::vk_ffi as vk;
 use super::{VulkanError, check_same_device, copy_check::{BufferSpan, CopyTextureMeta, PendingTransferBatch, build_buf_img_copy_checked}, lock_unpoison, query::validate, state_for_layout, validate_buffer_span};
-use super::buffer::{UploadRef, UploadSlab, VulkanBuffer};
+use super::buffer::{UploadRef, VulkanBuffer};
 use super::descriptors::{VulkanBindGroup, VulkanTextureView};
 use super::device::{ImageAccessState, VulkanDeviceShared, VulkanTexture};
 use super::pipeline::{ColorAttachmentKey, DepthStencilAttachmentKey, PoolTrimEffect, PoolTrimEvent, PoolTrimState,
     RenderPassKey, VulkanComputePipeline, VulkanRenderPipeline, get_or_create_render_pass, load_op_code, store_op_code};
 use super::swapchain::VulkanSurfaceTexture;
 use crate::types::{BufferUsages, Color, Extent3d, IndexFormat, LoadOp, Operations, Origin3d, TextureAspect, TextureUsages};
+
+#[path = "scratch.rs"]
+pub(crate) mod scratch;
+pub(crate) use self::scratch::SubresourceTransition;
+use self::scratch::{EncoderUses, LocalImagesMap, LocalQueriesMap, LocalTransientMap, PostPassTransition, VulkanEncoderScratch};
 
 const MAX_IDLE_COMMAND_POOLS: usize = 4;
 
@@ -137,52 +142,6 @@ impl CommandPoolRecycler {
     }
 }
 
-/// Per-subresource layout transition recorded locally inside an encoder and reconciled at submit
-/// time (P1-1).
-pub(crate) struct SubresourceTransition {
-    pub(crate) texture: VulkanTexture,
-    pub(crate) mip: u32,
-    pub(crate) layer: u32,
-    pub(crate) assumed_initial: ImageAccessState,
-    pub(crate) final_state: ImageAccessState,
-    pub(crate) first_use_barrier: bool,
-    pub(crate) required_aspects: vk::ImageAspectFlags,
-    pub(crate) final_valid_aspects: Option<vk::ImageAspectFlags>,
-}
-
-/// Resources touched by a recorded command buffer; kept alive until `submit()` finishes stamping
-/// `last_used_serial` (and then dropped outside `submit_lock`, zero `Arc` cycle!).
-pub(crate) type DeferredMapEntry = (VulkanBuffer, crate::types::MapMode, core::ops::Range<u64>, Box<dyn FnOnce(Result<(), crate::types::BufferAsyncError>) + Send + Sync + 'static>);
-
-#[derive(Default)]
-pub(crate) struct EncoderUses {
-    pub(crate) buffers: Vec<VulkanBuffer>,
-    pub(crate) textures: Vec<VulkanTexture>,
-    pub(crate) views: Vec<VulkanTextureView>,
-    pub(crate) bind_groups: Vec<VulkanBindGroup>,
-    pub(crate) render_pipelines: Vec<VulkanRenderPipeline>,
-    pub(crate) compute_pipelines: Vec<VulkanComputePipeline>,
-    pub(crate) query_sets: Vec<super::query::VulkanQuerySet>,
-    pub(crate) query_ops: Vec<super::query::QueryStateOp>,
-    pub(crate) upload_slabs: Vec<Arc<UploadSlab>>,
-    pub(crate) image_transitions: Vec<SubresourceTransition>,
-    pub(crate) touched_images: Vec<vk::Image>,
-    pub(crate) deferred_maps: Vec<DeferredMapEntry>,
-    pub(crate) work_done: Vec<Box<dyn FnOnce() + Send + Sync + 'static>>,
-}
-
-impl EncoderUses {
-    pub(crate) fn mark_all_used(&self, serial: u64) {
-        for b in &self.buffers { b.inner.mark_used(serial); }
-        for t in &self.textures { t.inner.mark_used(serial); }
-        for v in &self.views { v.inner.mark_used(serial); }
-        for g in &self.bind_groups { g.inner.mark_used(serial); }
-        for p in &self.render_pipelines { p.inner.mark_used(serial); }
-        for p in &self.compute_pipelines { p.inner.mark_used(serial); }
-        for q in &self.query_sets { q.inner.mark_used(serial); }
-    }
-}
-
 pub struct ColorAttachment<'a> {
     pub view: &'a VulkanTextureView,
     pub resolve_target: Option<&'a VulkanTextureView>,
@@ -205,10 +164,18 @@ pub struct VulkanCommandBuffer {
     pub(crate) raw: vk::CommandBuffer,
     pub(crate) pool: Option<VulkanCommandPool>,
     pub(crate) uses: EncoderUses,
+    pub(crate) scratch: Option<Box<VulkanEncoderScratch>>,
 }
 
 impl VulkanCommandBuffer {
     #[must_use] pub const fn raw(&self) -> vk::CommandBuffer { self.raw }
+
+    fn recycle_scratch(&mut self) {
+        if let Some(mut scratch) = self.scratch.take() {
+            scratch.uses = core::mem::take(&mut self.uses);
+            self.shared.encoder_scratch.release(scratch);
+        }
+    }
 }
 
 impl Drop for VulkanCommandBuffer {
@@ -217,6 +184,7 @@ impl Drop for VulkanCommandBuffer {
             pool.discarded.push(self.raw);
             self.shared.recycle_command_pool(pool);
         }
+        self.recycle_scratch();
     }
 }
 
@@ -227,13 +195,15 @@ pub struct VulkanCommandEncoder {
     pub(crate) recording: bool,
     pub(crate) uses: EncoderUses,
     /// Local per-`(tex_ptr, mip, layer)` tracker so abandoned encoders never touch global state (P1-1).
-    pub(crate) local_images: HashMap<(usize, u32, u32), (VulkanTexture, ImageAccessState, ImageAccessState, bool)>,
+    pub(crate) local_images: LocalImagesMap,
     /// Local per-`(tex_ptr, mip, layer)` `(required_on_entry, current_valid)` aspects for transient attachments.
-    pub(crate) local_transient: HashMap<(usize, u32, u32), (vk::ImageAspectFlags, vk::ImageAspectFlags)>,
+    pub(crate) local_transient: LocalTransientMap,
     /// Local per-`query_set` written tracker committed ONLY on successful `Queue::submit` (P1-2).
-    local_queries: HashMap<usize, Vec<bool>>,
+    local_queries: LocalQueriesMap,
     /// Subresources written by the active pass that must transition to shader-read layout on pass end.
-    pub(crate) pending_post_pass_transitions: Vec<(VulkanTexture, u32, u32, u32, u32)>,
+    pub(crate) pending_post_pass_transitions: Vec<PostPassTransition>,
+    /// Pooled scratch box shell (also holding `flush_scratch`) handed off on `finish()` or recycled on `Drop`.
+    scratch: Option<Box<VulkanEncoderScratch>>,
     /// Per-pass staged and hardware-bound descriptor set state (reset on pass begin & end).
     pub(crate) pass_binds: super::pass_state::VkPassBindState,
     /// Active render pass attachment extent `(width, height)` (cleared on pass end / `finish()`).
@@ -263,16 +233,19 @@ impl VulkanCommandEncoder {
             return Err(VulkanError::from_vk("vkBeginCommandBuffer", err));
         }
         pool.current_submission_commands = 1;
+        let mut scratch = shared.encoder_scratch.acquire();
+        let (uses, local_images, local_transient, local_queries, pending_post_pass_transitions) = scratch.take_fields();
         Ok(Self {
             shared: Arc::clone(shared),
             pool: Some(pool),
             active,
             recording: true,
-            uses: EncoderUses::default(),
-            local_images: HashMap::new(),
-            local_transient: HashMap::new(),
-            local_queries: HashMap::new(),
-            pending_post_pass_transitions: Vec::new(),
+            uses,
+            local_images,
+            local_transient,
+            local_queries,
+            pending_post_pass_transitions,
+            scratch: Some(scratch),
             pass_binds: super::pass_state::PassBindState::new(),
             active_render_extent: None,
             pending_transfer: PendingTransferBatch::new(),
@@ -283,10 +256,19 @@ impl VulkanCommandEncoder {
 
     pub(crate) fn flush_post_pass_transitions(&mut self) {
         self.active_render_extent = None;
-        let pending = core::mem::take(&mut self.pending_post_pass_transitions);
-        for (tex, bm, mc, bl, lc) in pending {
+        if self.pending_post_pass_transitions.is_empty() { return; }
+        let mut pending = self.scratch.as_mut().map_or_else(Vec::new, |s| core::mem::take(&mut s.flush_scratch));
+        core::mem::swap(&mut self.pending_post_pass_transitions, &mut pending);
+        for (tex, bm, mc, bl, lc) in pending.drain(..) {
             if let Some(layout) = tex.post_write_shader_layout() {
                 self.transition_subresources(&tex, bm, mc, bl, lc, state_for_layout(layout));
+            }
+        }
+        scratch::clear_and_cap_vec(&mut pending);
+        if let Some(s) = self.scratch.as_mut() {
+            s.flush_scratch = pending;
+            if self.pending_post_pass_transitions.is_empty() {
+                core::mem::swap(&mut self.pending_post_pass_transitions, &mut s.flush_scratch);
             }
         }
     }
@@ -690,8 +672,14 @@ impl VulkanCommandEncoder {
         VulkanComputePass { encoder: self, end_timestamp: None }
     }
 
-    pub fn finish(self) -> Result<VulkanCommandBuffer, VulkanError> {
-        self.finish_with(|raw, cb| {
+    pub fn finish(mut self) -> Result<VulkanCommandBuffer, VulkanError> {
+        self.finish_in_place()
+    }
+
+    /// Finishes recording without taking ownership so callers holding `submit_lock` can retain a
+    /// failed encoder in an outer scope and drop it strictly after `submit_lock` unlocks.
+    pub(crate) fn finish_in_place(&mut self) -> Result<VulkanCommandBuffer, VulkanError> {
+        self.try_finish_with(|raw, cb| {
             // SAFETY: `cb` is in recording state; `end_recording_with` clears `recording` first.
             unsafe { raw.end_command_buffer(cb) }
         })
@@ -703,6 +691,10 @@ impl VulkanCommandEncoder {
     }
 
     pub(crate) fn finish_with(mut self, end: impl FnOnce(&vk::Device, vk::CommandBuffer) -> vk::VkResult<()>) -> Result<VulkanCommandBuffer, VulkanError> {
+        self.try_finish_with(end)
+    }
+
+    fn try_finish_with(&mut self, end: impl FnOnce(&vk::Device, vk::CommandBuffer) -> vk::VkResult<()>) -> Result<VulkanCommandBuffer, VulkanError> {
         self.active_render_extent = None;
         self.pass_binds.reset();
         if self.recording { self.flush_pending_transfer_barrier(); }
@@ -720,7 +712,19 @@ impl VulkanCommandEncoder {
             });
         }
         self.local_transient.clear();
-        Ok(VulkanCommandBuffer { shared: Arc::clone(&self.shared), raw: self.active, pool, uses })
+        let mut scratch = self.scratch.take();
+        if let Some(s) = scratch.as_mut() {
+            s.return_locals(core::mem::take(&mut self.local_images), core::mem::take(&mut self.local_transient), core::mem::take(&mut self.local_queries), core::mem::take(&mut self.pending_post_pass_transitions));
+        }
+        Ok(VulkanCommandBuffer { shared: Arc::clone(&self.shared), raw: self.active, pool, uses, scratch })
+    }
+
+    fn recycle_scratch(&mut self) {
+        if let Some(mut scratch) = self.scratch.take() {
+            scratch.uses = core::mem::take(&mut self.uses);
+            scratch.return_locals(core::mem::take(&mut self.local_images), core::mem::take(&mut self.local_transient), core::mem::take(&mut self.local_queries), core::mem::take(&mut self.pending_post_pass_transitions));
+            self.shared.encoder_scratch.release(scratch);
+        }
     }
 
     pub(crate) fn discard_with(&mut self, end: impl FnOnce(&vk::Device, vk::CommandBuffer) -> vk::VkResult<()>) {
@@ -742,6 +746,7 @@ impl Drop for VulkanCommandEncoder {
             // SAFETY: close abandoned recording buffer once before discarding; global layouts stay untouched (P1-1).
             unsafe { raw.end_command_buffer(cb) }
         });
+        self.recycle_scratch();
     }
 }
 

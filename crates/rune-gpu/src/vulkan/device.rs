@@ -12,7 +12,7 @@ use super::vk_ffi as vk;
 use super::{VulkanError, check_same_device, lock_unpoison};
 use super::allocator::{AllocationKind, AllocatorStats, MemoryClass, VulkanAllocator};
 use super::buffer::{UploadRing, VulkanBuffer};
-use super::command::{CommandPoolRecycler, VulkanCommandEncoder, VulkanCommandPool};
+use super::command::{CommandPoolRecycler, VulkanCommandEncoder, VulkanCommandPool, scratch::EncoderScratchPool};
 use super::descriptors::{
     DescriptorArena, VulkanBindGroup, VulkanBindGroupEntry, VulkanBindGroupLayout,
     VulkanPipelineLayout, VulkanSampler, VulkanTextureView,
@@ -115,6 +115,7 @@ pub struct VulkanDeviceShared {
     pub(crate) allocator: VulkanAllocator,
     pub(crate) render_pass_cache: Mutex<HashMap<RenderPassKey, vk::RenderPass>>,
     pub(crate) command_pools: CommandPoolRecycler,
+    pub(crate) encoder_scratch: EncoderScratchPool,
     pub(crate) descriptor_arena: DescriptorArena,
     pub(crate) upload_ring: UploadRing,
     pub(crate) pending_init_textures: Mutex<Vec<Weak<VulkanTextureInner>>>,
@@ -161,6 +162,7 @@ impl VulkanDeviceShared {
 impl Drop for VulkanDeviceShared {
     fn drop(&mut self) {
         lock_unpoison(&self.pending_init_textures).clear();
+        self.encoder_scratch.clear();
         if !self.sync.shutdown(self) {
             // Non-device-loss idle wait failure: conservatively leak the parent `VkInstance` ref
             // and skip destroying child pools/allocations/`VkDevice` while live children may run.
@@ -350,6 +352,7 @@ impl VulkanDevice {
             allocator,
             render_pass_cache: Mutex::new(HashMap::new()),
             command_pools: CommandPoolRecycler::default(),
+            encoder_scratch: EncoderScratchPool::default(),
             descriptor_arena: DescriptorArena::new(),
             upload_ring: UploadRing::new(),
             pending_init_textures: Mutex::new(Vec::new()),
@@ -383,6 +386,7 @@ impl VulkanDevice {
     }
     pub fn destroy(&self) {
         self.shared.error_hub.destroy();
+        self.shared.encoder_scratch.clear();
     }
     #[must_use] pub fn get_internal_counters(&self) -> InternalCounters {
         self.shared.counters.snapshot()

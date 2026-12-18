@@ -570,12 +570,12 @@ mod tests {
         eenc.copy_buffer_to_buffer(&esrc, 0, &edst, 0, Some(64));
         let ecp = eenc.begin_compute_pass(&exports::ComputePassDescriptor::default());
         drop(ecp);
-        assert_eq!(eenc.enc.lock().unwrap().as_ref().unwrap().transfer_write_barriers, 1);
+        assert_eq!(eenc.slot().enc.lock().unwrap().as_ref().unwrap().transfer_write_barriers, 1);
         eenc.copy_buffer_to_buffer(&esrc, 64, &edst, 64, Some(64));
         eenc.transition_resources(
             [BufferTransition { buffer: &edst, state: BufferUses::UNIFORM }].into_iter(),
             core::iter::empty(),
         );
-        assert_eq!(eenc.enc.lock().unwrap().as_ref().unwrap().transfer_write_barriers, 2);
+        assert_eq!(eenc.slot().enc.lock().unwrap().as_ref().unwrap().transfer_write_barriers, 2);
     }
 }
