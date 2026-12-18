@@ -70,6 +70,7 @@ impl Image {
     pub fn size(&self) -> Option<[u32; 2]> {
         match self.decoded_slot()?.ok()? {
             DecodedSlot::Retained(d) => d.size(),
+            DecodedSlot::Swappable(s) => s.current().size(),
             DecodedSlot::GpuOnly(h) => Some(h.meta.size),
         }
     }
@@ -98,10 +99,13 @@ impl Image {
     /// # }
     /// ```
     pub fn intrinsic_size(&self) -> Option<[f32; 2]> {
+        let intrinsic_of = |d: &Decoded| {
+            d.intrinsic
+                .or_else(|| d.size().map(|[w, h]| [w as f32, h as f32]))
+        };
         match self.decoded_slot()?.ok()? {
-            DecodedSlot::Retained(d) => {
-                d.intrinsic.or_else(|| d.size().map(|[w, h]| [w as f32, h as f32]))
-            }
+            DecodedSlot::Retained(d) => intrinsic_of(d),
+            DecodedSlot::Swappable(s) => intrinsic_of(&s.current()),
             DecodedSlot::GpuOnly(h) => {
                 Some(h.meta.intrinsic.unwrap_or([h.meta.size[0] as f32, h.meta.size[1] as f32]))
             }
@@ -138,6 +142,7 @@ impl Image {
     pub fn decoded_bytes(&self) -> usize {
         match self.decoded_slot().and_then(Result::ok) {
             Some(DecodedSlot::Retained(d)) => d.decoded_bytes(),
+            Some(DecodedSlot::Swappable(s)) => s.current().decoded_bytes(),
             Some(DecodedSlot::GpuOnly(h)) => h.decoded_bytes(),
             None => 0,
         }
@@ -152,6 +157,7 @@ impl Image {
     pub fn is_animated(&self) -> bool {
         match self.decoded_slot().and_then(Result::ok) {
             Some(DecodedSlot::Retained(d)) => d.motion.is_some(),
+            Some(DecodedSlot::Swappable(s)) => s.current().motion.is_some(),
             Some(DecodedSlot::GpuOnly(_)) | None => false,
         }
     }
@@ -159,13 +165,17 @@ impl Image {
     /// still images (including single-frame containers, `first_frame_only`, and fallback stills),
     /// and `N >= 2` for multi-frame animations.
     pub fn frame_count(&self) -> usize {
-        let Some(Ok(slot)) = self.decoded_slot() else { return 0; };
+        let Some(Ok(slot)) = self.decoded_slot() else {
+            return 0;
+        };
+        let count_of = |d: &Decoded| match &d.motion {
+            Some(motion) => motion.effective_ends().len(),
+            None if d.is_non_empty() => 1,
+            None => 0,
+        };
         match slot {
-            DecodedSlot::Retained(d) => match &d.motion {
-                Some(motion) => motion.effective_ends().len(),
-                None if d.is_non_empty() => 1,
-                None => 0,
-            },
+            DecodedSlot::Retained(d) => count_of(d),
+            DecodedSlot::Swappable(s) => count_of(&s.current()),
             DecodedSlot::GpuOnly(h) => usize::from(h.meta.size[0] > 0 && h.meta.size[1] > 0),
         }
     }
@@ -179,7 +189,11 @@ impl Image {
     /// errors.
     pub fn frame_ends(&self) -> Option<&[f64]> {
         match self.decoded_slot()?.ok()? {
-            DecodedSlot::Retained(d) => d.motion.as_deref().map(crate::animated::Motion::effective_ends),
+            DecodedSlot::Retained(d) => d
+                .motion
+                .as_deref()
+                .map(crate::animated::Motion::effective_ends),
+            DecodedSlot::Swappable(s) => s.frame_ends(),
             DecodedSlot::GpuOnly(_) => None,
         }
     }
@@ -192,6 +206,7 @@ impl Image {
     pub fn gamut(&self) -> crate::ColorGamut {
         match self.decoded_slot().and_then(Result::ok) {
             Some(DecodedSlot::Retained(d)) => d.gamut,
+            Some(DecodedSlot::Swappable(s)) => s.current().gamut,
             Some(DecodedSlot::GpuOnly(h)) => h.meta.gamut,
             None => crate::ColorGamut::Srgb,
         }
@@ -274,9 +289,42 @@ impl Image {
         };
         match decoded.as_ref().map_err(|f| &f.error)? {
             DecodedSlot::Retained(d) => Ok(d.size().unwrap_or([0, 0])),
+            DecodedSlot::Swappable(s) => Ok(s.current().size().unwrap_or([0, 0])),
             DecodedSlot::GpuOnly(h) => Ok(h.meta.size),
         }
     }
+    /// Hot-swaps decoded pixels in place after background stale-while-revalidate succeeds,
+    /// replacing and dropping the prior [`Decoded`] allocation inside [`DecodedSlot::Swappable`],
+    /// bumping pixel generation, and dropping stale GPU handles.
+    #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-browser"))]
+    pub(crate) fn replace_decoded(self, decoded: Arc<Decoded>, waker: &rune_core::Waker) {
+        match self.0.decoded.get() {
+            Some(Ok(DecodedSlot::Swappable(slot))) => slot.replace(Arc::clone(&decoded)),
+            _ => debug_assert!(
+                false,
+                "replace_decoded requires a swappable persistent image"
+            ),
+        }
+        self.0.pixels.store_mips(decoded);
+        self.0.gpu.clear_all();
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        if self.0.gpu.warm_requested() {
+            let _queued = crate::gpu_upload::dispatch_gpu_upload(&self.0, None);
+        }
+        let pending = finish::PendingPixels::from_state(&self.0);
+        drop(self);
+        pending.notify();
+        waker();
+    }
+
+    pub(crate) fn current_decoded_arc(&self) -> Option<Arc<Decoded>> {
+        match self.decoded_slot()?.ok()? {
+            DecodedSlot::Retained(d) => Some(Arc::clone(d)),
+            DecodedSlot::Swappable(s) => Some(s.current()),
+            DecodedSlot::GpuOnly(h) => h.snapshot(),
+        }
+    }
+
     pub(crate) fn decoded_slot(&self) -> Option<Result<&DecodedSlot, &ImageError>> {
         self.0.decoded.get().map(|r| r.as_ref().map_err(|f| &f.error))
     }
@@ -284,11 +332,88 @@ impl Image {
     pub(crate) fn decoded(&self) -> Option<Result<&Decoded, &ImageError>> {
         self.0.decoded.get().map(|r| match r {
             Ok(DecodedSlot::Retained(d)) => Ok(d.as_ref()),
+            Ok(DecodedSlot::Swappable(_)) => {
+                panic!("Image::decoded() called on swappable image; use public readbacks instead")
+            }
             Ok(DecodedSlot::GpuOnly(_)) => {
                 panic!("Image::decoded() called on gpu_only image; use public readbacks instead")
             }
             Err(f) => Err(&f.error),
         })
+    }
+}
+
+/// Replaceable decoded-frame slot used by stale-while-revalidate persistent fetches so
+/// [`Image::replace_decoded`] drops the previous [`Decoded`] allocation immediately and updates
+/// [`Image::frame_ends`] without returning stale animation metadata.
+pub(crate) struct SwappableSlot {
+    current: std::sync::Mutex<Arc<Decoded>>,
+    initial_frame_ends: Option<Box<[f64]>>,
+    replaced_frame_ends: std::sync::OnceLock<Option<Box<[f64]>>>,
+    replace_count: std::sync::atomic::AtomicU32,
+}
+
+impl SwappableSlot {
+    pub(crate) fn new(decoded: Arc<Decoded>) -> Self {
+        let initial_frame_ends = decoded.motion.as_deref().map(|m| m.effective_ends().into());
+        Self {
+            current: std::sync::Mutex::new(decoded),
+            initial_frame_ends,
+            replaced_frame_ends: std::sync::OnceLock::new(),
+            replace_count: std::sync::atomic::AtomicU32::new(0),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn current(&self) -> Arc<Decoded> {
+        Arc::clone(&self.current.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-browser"))]
+    pub(crate) fn replace(&self, decoded: Arc<Decoded>) {
+        let ends = decoded.motion.as_deref().map(|m| m.effective_ends().into());
+        let old = {
+            let mut guard = self.current.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *guard, decoded)
+        };
+        self.replaced_frame_ends.set(ends).ok();
+        self.replace_count
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        drop(old);
+    }
+
+    pub(crate) fn frame_ends(&self) -> Option<&[f64]> {
+        match self
+            .replace_count
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            0 => self.initial_frame_ends.as_deref(),
+            1 => self.replaced_frame_ends.get().and_then(Option::as_deref),
+            _ => None,
+        }
+    }
+}
+
+impl crate::State {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn set_following(&self, canonical: Option<Arc<crate::State>>) {
+        let old = std::mem::replace(
+            &mut *self.following.lock().unwrap_or_else(|e| e.into_inner()),
+            canonical,
+        );
+        drop(old);
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+impl Drop for crate::State {
+    fn drop(&mut self) {
+        let cancel_id = self
+            .fetch_cancel
+            .swap(0, std::sync::atomic::Ordering::AcqRel);
+        if cancel_id != 0 {
+            crate::from_url::cancel_fetch(cancel_id);
+        }
     }
 }
 

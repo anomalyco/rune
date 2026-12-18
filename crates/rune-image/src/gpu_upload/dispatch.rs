@@ -424,6 +424,10 @@ pub(crate) fn run_publish_tail_job(state: Arc<State>) {
         Some(Ok(DecodedSlot::Retained(d))) if d.motion.is_none() && d.is_non_empty() => {
             Some((Arc::clone(d), None))
         }
+        Some(Ok(DecodedSlot::Swappable(s))) => {
+            let d = s.current();
+            (d.motion.is_none() && d.is_non_empty()).then_some((d, None))
+        }
         Some(Ok(DecodedSlot::GpuOnly(h))) => h
             .snapshot()
             .filter(|d| d.motion.is_none() && d.is_non_empty())
@@ -644,6 +648,13 @@ fn dispatch_gpu_upload_inner(
             }
             (Arc::clone(decoded), None)
         }
+        DecodedSlot::Swappable(swappable) => {
+            let decoded = swappable.current();
+            if decoded.motion.is_some() || !decoded.is_non_empty() {
+                return any_active;
+            }
+            (decoded, None)
+        }
         DecodedSlot::GpuOnly(handle) => match handle.snapshot() {
             Some(decoded) if decoded.motion.is_none() && decoded.is_non_empty() => {
                 (decoded, Some(Arc::clone(handle)))
@@ -715,6 +726,13 @@ pub(crate) fn dispatch_gpu_tail_level_for_pixels(
                 return false;
             }
             (Arc::clone(decoded), None)
+        }
+        DecodedSlot::Swappable(swappable) => {
+            let decoded = swappable.current();
+            if decoded.motion.is_some() || !decoded.is_non_empty() {
+                return false;
+            }
+            (decoded, None)
         }
         DecodedSlot::GpuOnly(handle) => match handle.snapshot() {
             Some(decoded) if decoded.motion.is_none() && decoded.is_non_empty() => {

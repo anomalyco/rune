@@ -22,7 +22,7 @@ impl PendingPixels {
         }
     }
 
-    fn notify(&self) {
+    pub(super) fn notify(&self) {
         self.source.notify();
         self.inner.derived.notify();
     }
@@ -263,7 +263,16 @@ impl Image {
     // before `ready` flips true so `is_ready` (and `wait` when a GPU uploader is live) never
     // observes an undrawable image, and windows wake once when ready.
     pub(crate) fn finish(&self, decoded: Result<Decoded, impl Into<DecodeFailure>>) {
-        if let FinishPending::Ready(pending) = self.finish_inner(decoded, false, false) {
+        if let FinishPending::Ready(pending) = self.finish_inner(decoded, false, false, false) {
+            pending.complete(None);
+        }
+    }
+
+    /// Publishes an initial stale persistent decode into [`DecodedSlot::Swappable`] so a follow-up
+    /// [`Image::replace_decoded`] drops it cleanly without retaining the stale allocation.
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+    pub(crate) fn finish_swappable(&self, decoded: Result<Decoded, impl Into<DecodeFailure>>) {
+        if let FinishPending::Ready(pending) = self.finish_inner(decoded, false, false, true) {
             pending.complete(None);
         }
     }
@@ -278,7 +287,7 @@ impl Image {
         let defer = self.0.gpu_budget_active();
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         let defer = false;
-        match self.finish_inner(decoded, false, defer) {
+        match self.finish_inner(decoded, false, defer, false) {
             FinishPending::Ready(pending) => {
                 pending.complete(None);
                 false
@@ -298,7 +307,28 @@ impl Image {
         decoded: Result<Decoded, impl Into<DecodeFailure>>,
         waker: &rune_core::Waker,
     ) {
-        let pending = self.finish_inner(decoded, true, false);
+        self.finish_from_worker_inner(decoded, waker, false);
+    }
+
+    /// Like [`Self::finish_from_worker`], storing the initial decode in
+    /// [`DecodedSlot::Swappable`] so stale-while-revalidate drops it cleanly on replacement.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub(crate) fn finish_swappable_from_worker(
+        self,
+        decoded: Result<Decoded, impl Into<DecodeFailure>>,
+        waker: &rune_core::Waker,
+    ) {
+        self.finish_from_worker_inner(decoded, waker, true);
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    fn finish_from_worker_inner(
+        self,
+        decoded: Result<Decoded, impl Into<DecodeFailure>>,
+        waker: &rune_core::Waker,
+        swappable: bool,
+    ) {
+        let pending = self.finish_inner(decoded, true, false, swappable);
         drop(self);
         match pending {
             FinishPending::None => {}
@@ -313,11 +343,14 @@ impl Image {
         decoded: Result<Decoded, impl Into<DecodeFailure>>,
         on_worker: bool,
         defer_sync_tail: bool,
+        swappable: bool,
     ) -> FinishPending {
         let reload = self.0.reload.lock().unwrap_or_else(|e| e.into_inner()).take();
         use crate::gpu_upload::BudgetTailPublish;
         let (slot, has_mips, still_non_empty, budget_outcome) = match (decoded, reload) {
-            (Ok(decoded), Some(reload)) if decoded.motion.is_none() && decoded.is_non_empty() => {
+            (Ok(decoded), Some(reload))
+                if !swappable && decoded.motion.is_none() && decoded.is_non_empty() =>
+            {
                 let decoded = Arc::new(decoded);
                 let handle = crate::GpuOnlyImage::new(
                     Arc::clone(&decoded),
@@ -342,7 +375,12 @@ impl Image {
                 } else {
                     BudgetTailPublish::NotBudgeted
                 };
-                (Ok(DecodedSlot::Retained(decoded)), true, still, outcome)
+                let slot = if swappable {
+                    DecodedSlot::Swappable(Arc::new(super::SwappableSlot::new(decoded)))
+                } else {
+                    DecodedSlot::Retained(decoded)
+                };
+                (Ok(slot), true, still, outcome)
             }
             (Err(err), reload) => {
                 drop(reload);
@@ -481,13 +519,30 @@ impl Image {
                 self.0.pixels.store_mips(Arc::clone(decoded));
                 (Ok(DecodedSlot::Retained(Arc::clone(decoded))), true)
             }
+            Some(Ok(DecodedSlot::Swappable(swappable))) => {
+                self.0.pixels.store_mips(swappable.current());
+                (Ok(DecodedSlot::Swappable(Arc::clone(swappable))), true)
+            }
             Some(Ok(DecodedSlot::GpuOnly(handle))) => {
                 handle.attach_follower_state(Arc::downgrade(&self.0));
-                self.0.pixels.store_gpu_only_opt(Arc::clone(handle), handle.snapshot());
+                self.0
+                    .pixels
+                    .store_gpu_only_opt(Arc::clone(handle), handle.snapshot());
                 (Ok(DecodedSlot::GpuOnly(Arc::clone(handle))), true)
             }
-            Some(Err(f)) => (Err(DecodeFailure { error: f.error.clone(), not_found: f.not_found }), false),
-            None => (Err(DecodeFailure::from(crate::ImageError("canonical decode cancelled".into()))), false),
+            Some(Err(f)) => (
+                Err(DecodeFailure {
+                    error: f.error.clone(),
+                    not_found: f.not_found,
+                }),
+                false,
+            ),
+            None => (
+                Err(DecodeFailure::from(crate::ImageError(
+                    "canonical decode cancelled".into(),
+                ))),
+                false,
+            ),
         };
         let set_ok = self.0.decoded.set(slot).is_ok();
         (set_ok && has_mips, matches!(self.0.decoded.get(), Some(Ok(_))))

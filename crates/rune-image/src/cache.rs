@@ -3,6 +3,7 @@
 
 mod fetch;
 mod load;
+mod persistent;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
@@ -276,6 +277,7 @@ pub struct ImageCache {
     pub(crate) entries: Arc<Mutex<CacheEntries>>,
     waker: rune_core::Waker,
     default_limits: ImageLimits,
+    persistent: Option<crate::PersistentCache>,
     #[cfg(all(any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
     test_gpu_epoch: u64,
 }
@@ -287,6 +289,7 @@ impl ImageCache {
             entries: Arc::new(Mutex::new(CacheEntries::new())),
             waker,
             default_limits: ImageLimits::new(),
+            persistent: None,
             #[cfg(all(any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
             test_gpu_epoch: crate::gpu_upload::test_scope::current_thread_epoch(),
         }
@@ -318,6 +321,17 @@ impl ImageCache {
     /// per-load limits are passed.
     pub fn default_limits(&self) -> ImageLimits {
         self.default_limits
+    }
+
+    /// Attaches an opt-in persistent cache used by [`Self::fetch_persistent`] and its variants.
+    pub fn with_persistent_cache(mut self, cache: crate::PersistentCache) -> Self {
+        self.persistent = Some(cache);
+        self
+    }
+
+    /// Returns the attached persistent cache, if configured.
+    pub fn persistent_cache(&self) -> Option<&crate::PersistentCache> {
+        self.persistent.as_ref()
     }
 
     /// Removes the cached entry for `id` (as returned by [`Image::id`]) so a subsequent request

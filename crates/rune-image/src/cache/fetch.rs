@@ -36,11 +36,19 @@ const FETCHERS: usize = 4;
 const FETCH_AGING_INTERVAL: u64 = 8;
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+enum FetchWork {
+    Bytes {
+        fetcher: FetchFn,
+        max_px: Option<u32>,
+        limits: ImageLimits,
+    },
+    Custom(Box<dyn FnOnce() + Send + 'static>),
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 struct FetchJob {
     state: Weak<State>,
-    fetcher: FetchFn,
-    max_px: Option<u32>,
-    limits: ImageLimits,
+    work: FetchWork,
     waker: rune_core::Waker,
     /// Immutable enqueue sequence assigned when queued; drives every-8th-pop anti-starvation so
     /// repeated cache-hit touches on `State::request_seq` cannot starve long-waiting requests.
@@ -117,7 +125,7 @@ static FETCHING: Mutex<FetchQueue> = Mutex::new(FetchQueue::new());
 /// Drops a caller-supplied fetcher value inside `catch_unwind` so a panicking `Drop` on a
 /// cancelled or stranded closure cannot abort queue cleanup or strand live handles.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn drop_caught<T>(value: T) {
+pub(super) fn drop_caught<T>(value: T) {
     if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(value))) {
         let why = panic
             .downcast_ref::<&str>()
@@ -138,8 +146,8 @@ fn drop_caught<T>(value: T) {
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn fail_stranded_jobs(jobs: Vec<FetchJob>, skip_seq: Option<u64>, reason: &str) {
     for job in jobs {
-        let FetchJob { state, fetcher, waker, enqueued_seq, .. } = job;
-        drop_caught(fetcher);
+        let FetchJob { state, work, waker, enqueued_seq } = job;
+        drop_caught(work);
         if skip_seq == Some(enqueued_seq) {
             continue;
         }
@@ -178,6 +186,21 @@ impl Drop for LiveFetchGuard {
             );
         }
     }
+}
+
+/// Queues a custom persistent-cache/fetch task onto the dedicated [`FETCHERS`] worker pool.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(super) fn fetch_custom_later(
+    state: Weak<State>,
+    waker: rune_core::Waker,
+    work: impl FnOnce() + Send + 'static,
+) -> bool {
+    fetch_later(FetchJob {
+        state,
+        work: FetchWork::Custom(Box::new(work)),
+        waker,
+        enqueued_seq: 0,
+    })
 }
 
 /// Queues `job` onto the dedicated background fetch pool, starting up to [`FETCHERS`] shared-task
@@ -289,7 +312,19 @@ fn fetch_jobs() {
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn run_fetch_job(job: FetchJob, live_guard: &mut LiveFetchGuard) {
-    let FetchJob { state, fetcher, max_px, limits, waker, .. } = job;
+    let FetchJob { state, work, waker, .. } = job;
+    let (fetcher, max_px, limits) = match work {
+        FetchWork::Bytes { fetcher, max_px, limits } => (fetcher, max_px, limits),
+        FetchWork::Custom(run) => {
+            if wanted(&state) {
+                run();
+            } else {
+                drop_caught(run);
+            }
+            live_guard.disarm();
+            return;
+        }
+    };
     if !wanted(&state) {
         live_guard.disarm();
         drop_caught(fetcher);
@@ -359,7 +394,7 @@ where
     )
 }
 
-fn build_fetched_input(bytes: Arc<[u8]>, max_px: Option<u32>, limits: ImageLimits) -> Input {
+pub(super) fn build_fetched_input(bytes: Arc<[u8]>, max_px: Option<u32>, limits: ImageLimits) -> Input {
     match (max_px, limits.is_default()) {
         (None, true) => Input::Encoded(bytes),
         (None, false) => Input::EncodedLimited(bytes, Box::new(limits)),
@@ -384,7 +419,7 @@ fn validate_fetched(
     Ok(build_fetched_input(bytes, max_px, limits))
 }
 
-fn keyed_id(key: ImageId, limits: ImageLimits) -> ImageId {
+pub(super) fn keyed_id(key: ImageId, limits: ImageLimits) -> ImageId {
     let mut hash = rune_core::blake3::Hasher::new();
     if limits.is_default() {
         hash.update(b"rune-keyed\0");
@@ -396,7 +431,7 @@ fn keyed_id(key: ImageId, limits: ImageLimits) -> ImageId {
     *hash.finalize().as_bytes()
 }
 
-fn keyed_scaled_id(key: ImageId, max_px: u32, limits: ImageLimits) -> ImageId {
+pub(super) fn keyed_scaled_id(key: ImageId, max_px: u32, limits: ImageLimits) -> ImageId {
     let mut hash = rune_core::blake3::Hasher::new();
     if limits.is_default() {
         hash.update(b"rune-keyed-scaled\0");
@@ -493,9 +528,11 @@ impl ImageCache {
         {
             if !fetch_later(FetchJob {
                 state: Arc::downgrade(image.state()),
-                fetcher: Box::new(fetcher),
-                max_px,
-                limits,
+                work: FetchWork::Bytes {
+                    fetcher: Box::new(fetcher),
+                    max_px,
+                    limits,
+                },
                 waker: self.waker.clone(),
                 enqueued_seq: 0,
             }) {
