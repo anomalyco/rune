@@ -1,0 +1,1 @@
+- **Reap finished retired Linux SSIP workers on worker-driven reconnects (`rune-speech`, #9468):** Update `take_joinable` so worker threads still defer live peers and themselves, while draining already-finished handles belonging to other threads via `Vec::extract_if` to keep `ConnSlot::retired` bounded.

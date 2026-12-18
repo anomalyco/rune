@@ -4,6 +4,9 @@
 
 pub(crate) mod ssip;
 #[cfg(test)]
+#[cfg(target_os = "linux")]
+mod client_tests;
+#[cfg(test)]
 mod ssip_tests;
 
 #[cfg(target_os = "linux")]
@@ -125,10 +128,13 @@ mod client {
 
     fn retire_handles(dead: &mut Connection, retired: &mut Vec<JoinHandle<()>>) { retired.extend(dead.writer.take().into_iter().chain(dead.reader.take())); }
 
-    /// Drains `slot.retired` for external callers; defers all handles on any worker thread to
-    /// prevent self-joins and mutual `writer`/`reader` deadlocks.
+    /// Drains `slot.retired` for external callers; on worker threads, drains only already-finished
+    /// handles of other threads so live peers stay deferred (preventing self-joins and mutual
+    /// `writer`/`reader` deadlocks) while keeping `slot.retired` bounded across worker reconnects.
     pub(super) fn take_joinable(slot: &mut ConnSlot) -> Vec<JoinHandle<()>> {
-        if slot.on_worker(thread::current().id()) { Vec::new() } else { std::mem::take(&mut slot.retired) }
+        let me = thread::current().id();
+        if !slot.on_worker(me) { return std::mem::take(&mut slot.retired); }
+        slot.retired.extract_if(.., |h| h.thread().id() != me && h.is_finished()).collect()
     }
 
     /// Marks `disconnected`, removes the matching active `Connection` (`Arc::ptr_eq`), and stashes
