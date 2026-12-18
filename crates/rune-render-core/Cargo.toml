@@ -67,19 +67,23 @@ rune-image = { workspace = true }
 rune-paint = { workspace = true }
 rune-present = { workspace = true, default-features = false }
 rune-staging = { workspace = true }
-rune-wgsl = { workspace = true, optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 web-sys = { workspace = true, features = ["console"] }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 rune-objc = { workspace = true }
+rune-wgsl = { workspace = true, default-features = false, features = ["msl"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+rune-wgsl = { workspace = true, default-features = false, features = ["hlsl"], optional = true }
 rune-win32 = { workspace = true }
+
+[target.'cfg(not(any(target_vendor = "apple", target_os = "windows", target_arch = "wasm32")))'.dependencies]
+rune-wgsl = { workspace = true, default-features = false, features = ["spv"], optional = true }
 
 [dev-dependencies]
 rune-shape = { workspace = true }

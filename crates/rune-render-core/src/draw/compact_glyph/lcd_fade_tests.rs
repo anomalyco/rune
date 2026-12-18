@@ -432,7 +432,7 @@ fn unfaded_run_tracking_and_standalone_wgsl_validation() {
     // Standalone unfaded WGSL shaders must omit clip_alpha_stops and fade varying, and validate via rune_wgsl.
     let gray_src = crate::uber_wgsl::glyph_compact_unfaded();
     assert!(!gray_src.contains("fn clip_alpha_stops"), "unfaded gray shader must omit clip.wgsl");
-    #[cfg(feature = "wgsl-compiler")]
+    #[cfg(all(feature = "wgsl-compiler", not(target_arch = "wasm32")))]
     {
         let gray_mod = rune_wgsl::parse_and_validate(gray_src).expect("validate glyph_compact_unfaded");
         assert!(!gray_mod.has_function("clip_alpha_stops"));
@@ -440,7 +440,7 @@ fn unfaded_run_tracking_and_standalone_wgsl_validation() {
 
     let lcd_src = crate::uber_wgsl::glyph_compact_lcd_unfaded();
     assert!(!lcd_src.contains("fn clip_alpha_stops"), "unfaded LCD shader must omit clip.wgsl");
-    #[cfg(feature = "wgsl-compiler")]
+    #[cfg(all(feature = "wgsl-compiler", not(target_arch = "wasm32")))]
     {
         let lcd_mod = rune_wgsl::parse_and_validate_with_caps(
             lcd_src,

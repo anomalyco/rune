@@ -60,7 +60,6 @@ macos-background-cursor = ["desktop-shell"]
 macos-standard-menus = ["desktop-shell"]
 native-surface = [
     "dep:rune-media-surface",
-    "rune-media-surface/web-surface",
     "rune-el/media",
     "rune-render-core/media", "rune-render-fx?/media",
     "rune-runtime/media",
@@ -99,7 +98,8 @@ virtual-list = ["rune-runtime/virtual-list"]
 # `rune_runtime::runtime::host_hooks::ensure_el_hooks()`. Never enable on standalone
 # `rune-host` WASM binaries that do not link `rune` (the extern symbol would fail to link).
 wasm-facade-bootstrap = []
-web-video = ["media", "rune-media-surface?/web-video", "rune-media-av?/web-video", "rune-runtime/web-video"]
+web-surface = ["native-surface", "rune-media-surface?/web-surface"]
+web-video = ["media", "web-surface", "rune-media-surface?/web-video", "rune-media-av?/web-video", "rune-runtime/web-video"]
 wgpu-metal-fallback = []
 windows-system-material = ["desktop-shell", "rune-runtime/windows-system-material"]
 x11 = ["dep:rune-x11", "rune-window/x11", "rune-transfer/x11"]

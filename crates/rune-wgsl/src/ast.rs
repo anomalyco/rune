@@ -428,6 +428,7 @@ where
 
 /// Returns `true` if any expression in `module` (including template and attribute arguments)
 /// invokes a function named `callee`.
+#[cfg_attr(not(any(feature = "hlsl", feature = "msl")), allow(dead_code))]
 pub(crate) fn module_calls_builtin(module: &Module, callee: &str) -> bool {
     let mut stack = Vec::new();
     for f in module.functions.iter().rev() {
@@ -484,6 +485,7 @@ pub(crate) fn is_entry_point_fn(f: &FnDecl) -> bool {
 }
 
 /// Appends every callee identifier appearing inside `stmts` in left-to-right pre-order.
+#[cfg_attr(not(any(feature = "hlsl", feature = "msl", feature = "spv")), allow(dead_code))]
 pub(crate) fn collect_fn_calls<'a>(stmts: &'a [Stmt], out: &mut Vec<&'a str>) {
     let mut stack: Vec<AstWork<'a>> = stmts.iter().rev().map(AstWork::Stmt).collect();
     visit_ast_calls(&mut stack, |name| {
@@ -494,6 +496,7 @@ pub(crate) fn collect_fn_calls<'a>(stmts: &'a [Stmt], out: &mut Vec<&'a str>) {
 
 /// Returns non-entry helper functions ordered so every callee precedes every caller,
 /// preserving deterministic declaration order for independent functions (and terminating on cycles).
+#[cfg_attr(not(any(feature = "msl", feature = "spv")), allow(dead_code))]
 pub(crate) fn topo_sorted_helpers(functions: &[FnDecl]) -> Vec<&FnDecl> {
     let by_name: HashMap<&str, &FnDecl> = functions
         .iter()

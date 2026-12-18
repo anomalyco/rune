@@ -17,7 +17,7 @@ use crate::{WgslError, WgslStage};
 
 #[path = "tex_builtins.rs"]
 mod tex_builtins;
-#[cfg(test)]
+#[cfg(all(test, feature = "hlsl", feature = "msl", feature = "spv"))]
 #[path = "texture_type_tests.rs"]
 mod texture_type_tests;
 

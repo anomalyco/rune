@@ -32,7 +32,7 @@ fn media_feature_is_default_on_and_opt_out_drops_rune_media() {
         .expect("crates/rune/Cargo.toml must define native-surface feature");
     assert_eq!(
         native_surface_line.trim(),
-        r#"native-surface = ["full-runtime", "dep:rune-media-surface", "rune-media-surface/web-surface", "rune-render-core/media", "rune-render-fx?/media", "rune-el/media", "rune-runtime/media", "rune-runtime-paint/media", "rune-host/native-surface", "rune-devtools/native-surface"]"#,
+        r#"native-surface = ["full-runtime", "dep:rune-media-surface", "rune-render-core/media", "rune-render-fx?/media", "rune-el/media", "rune-runtime/media", "rune-runtime-paint/media", "rune-host/native-surface", "rune-devtools/native-surface"]"#,
     );
     assert!(
         !native_surface_line.contains("rune-media-av"),
@@ -57,7 +57,27 @@ fn media_feature_is_default_on_and_opt_out_drops_rune_media() {
             !block.contains("rune-media-av"),
             "{name} native-surface must not pull in rune-media-av: {block}"
         );
+        assert!(
+            !block.contains("web-surface"),
+            "{name} native-surface must not pull in rune-media-surface/web-surface: {block}"
+        );
     }
+    let host_manifest = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../rune-host/Cargo.toml"
+    ))
+    .expect("read crates/rune-host/Cargo.toml");
+    assert!(
+        host_manifest
+            .contains(r#"web-surface = ["native-surface", "rune-media-surface?/web-surface"]"#),
+        "rune-host web-surface must imply native-surface and forward rune-media-surface?/web-surface"
+    );
+    assert!(
+        host_manifest.contains(
+            r#"web-video = ["media", "web-surface", "rune-media-surface?/web-video", "rune-media-av?/web-video", "rune-runtime/web-video"]"#
+        ),
+        "rune-host web-video must imply media and web-surface"
+    );
     let ms_manifest = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../rune-media-surface/Cargo.toml"
@@ -120,8 +140,12 @@ fn media_feature_is_default_on_and_opt_out_drops_rune_media() {
         "web-audio must imply media and use weak rune-media-av?/web-audio without rune-media-surface/web-video"
     );
     assert!(
-        rune_manifest.contains(r#"web-video = ["web-audio", "media", "rune-media-surface?/web-video", "rune-media-av?/web-video", "rune-runtime/web-video", "rune-runtime-paint/web-video", "rune-host/web-video"]"#),
-        "web-video must imply web-audio and media and use weak rune-media-surface?/web-video and rune-media-av?/web-video"
+        rune_manifest.contains(r#"web-surface = ["native-surface", "rune-media-surface?/web-surface", "rune-host/web-surface"]"#),
+        "web-surface must imply native-surface and forward rune-media-surface?/web-surface and rune-host/web-surface"
+    );
+    assert!(
+        rune_manifest.contains(r#"web-video = ["web-audio", "web-surface", "media", "rune-media-surface?/web-video", "rune-media-av?/web-video", "rune-runtime/web-video", "rune-runtime-paint/web-video", "rune-host/web-video"]"#),
+        "web-video must imply web-audio, web-surface, and media and use weak rune-media-surface?/web-video and rune-media-av?/web-video"
     );
     let media_av_manifest = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
