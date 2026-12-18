@@ -788,3 +788,68 @@ fn menu_exposes_separators_and_groups_labeled_items() {
     let rows = find(&tree, "rows").expect("rows");
     assert!(rows["children"].as_array().unwrap().iter().all(|c| c["role"] != "label"));
 }
+
+#[test]
+fn menu_omits_empty_accessible_groups_and_keeps_hidden_labels() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let trigger = Menu::new("m")
+            .trigger(text("Open"))
+            .group_label("EmptyBeforeLabel")
+            .group_label("Populated")
+            .item(MenuItem::new("Copy").key("copy"))
+            .group_label("EmptyBeforeSep")
+            .separator()
+            .group_label("EmptyBeforeCustom")
+            .custom(text("Syncing").key("custom-row").h(20.0))
+            .item(MenuItem::new("AfterCustom").key("after-custom"))
+            .group_label("TrailingEmpty")
+            .open(true)
+            .build(&k, &mut layer);
+        root(col().w_full().h_full().child(trigger), layer)
+    }
+    fn find<'a>(v: &'a rune::rune_json::Value, key: &str) -> Option<&'a rune::rune_json::Value> {
+        if v.get("key").and_then(|k| k.as_str()) == Some(key) {
+            return Some(v);
+        }
+        v.get("children")?.as_array()?.iter().find_map(|c| find(c, key))
+    }
+    let rt = settled((), view, (320.0, 480.0));
+    let els = rt.elements();
+    for empty in ["group0", "group3", "group5", "group8"] {
+        assert!(els.iter().all(|e| e.key.as_deref() != Some(empty)), "unexpected {empty}");
+    }
+    let ys: Vec<f32> = [
+        "label0",
+        "label1",
+        "copy",
+        "label3",
+        "sep4",
+        "label5",
+        "custom-row",
+        "after-custom",
+        "label8",
+    ]
+    .into_iter()
+    .map(|k| find_key(&rt, k).rect[1])
+    .collect();
+    assert!(ys.windows(2).all(|w| w[0] < w[1]), "visual row order preserved: {ys:?}");
+
+    let tree = rt.accessibility_json();
+    for key in ["label0", "label1", "label3", "label5", "label8"] {
+        assert!(find_key(&rt, key).rect[3] > 0.0, "visual {key} row stays mounted");
+        assert!(find(&tree, key).is_none(), "{key} stays hidden from a11y tree");
+    }
+    let rows = find(&tree, "rows").expect("rows");
+    let child_keys: Vec<_> =
+        rows["children"].as_array().unwrap().iter().map(|c| c["key"].as_str()).collect();
+    assert_eq!(child_keys, [Some("group1"), Some("sep4"), Some("custom-row"), Some("after-custom")]);
+    let group1 = find(&tree, "group1").expect("group1");
+    assert_eq!(
+        (group1["role"].as_str(), group1["name"].as_str()),
+        (Some("group"), Some("Populated")),
+    );
+    assert_eq!(group1["children"].as_array().unwrap().len(), 1);
+    assert!(find(group1, "copy").is_some());
+}

@@ -354,13 +354,13 @@ fn a_combobox_reads_its_choice_search_and_results() {
     let field = node(&tree, "model-value-trigger");
     assert_eq!((said(field), field["value"].as_str()), (("combo-box", "Model"), Some("Fast")));
     assert!(has(field, "collapsed"));
-    assert_eq!(field["hasPopup"], "listbox");
+    assert_eq!(field["hasPopup"], "dialog");
     assert!(field["controls"].is_null());
     assert!(act(&mut rt, "model-value-trigger", Action::Expand));
     let tree = rt.accessibility_json();
     let open_field = node(&tree, "model-value-trigger");
     assert!(has(open_field, "expanded"));
-    assert_eq!(open_field["hasPopup"], "listbox");
+    assert_eq!(open_field["hasPopup"], "dialog");
     assert_eq!(open_field["controls"], rune::rune_json::json!(["model-content"]));
     let search = node(node(&tree, "search"), "input");
     assert_eq!(said(search), ("editable-combo-box", "Search Model"));

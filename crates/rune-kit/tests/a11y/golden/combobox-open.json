@@ -13,7 +13,7 @@
               "controls": [
                 "model-content"
               ],
-              "hasPopup": "listbox",
+              "hasPopup": "dialog",
               "key": "model-value-trigger",
               "name": "Model",
               "role": "combo-box",

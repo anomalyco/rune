@@ -715,7 +715,7 @@ fn combobox_trigger_and_search_expose_aria_popup_and_controls_including_empty() 
         rt.frame(0.0);
         let closed = rt.accessibility_json();
         let trig = find_a11y(&closed, "model-value-trigger").expect("closed trigger");
-        assert_eq!(trig["hasPopup"], "listbox");
+        assert_eq!(trig["hasPopup"], "dialog");
         assert!(trig["controls"].is_null());
 
         let (tx, ty) = rt.find("model-value-trigger").expect("trigger");
@@ -726,8 +726,9 @@ fn combobox_trigger_and_search_expose_aria_popup_and_controls_including_empty() 
         assert!(rt.state.combo.is_open());
         let open = rt.accessibility_json();
         let trig = find_a11y(&open, "model-value-trigger").expect("open trigger");
-        assert_eq!(trig["hasPopup"], "listbox");
+        assert_eq!(trig["hasPopup"], "dialog");
         assert_eq!(trig["controls"], rune::rune_json::json!(["model-content"]));
+        assert_eq!(find_a11y(&open, "model-content").expect("dialog")["role"], "dialog");
         let search = find_a11y(find_a11y(&open, "search").expect("search"), "input").expect("input");
         assert_eq!(search["role"], "editable-combo-box");
         assert!(has_state(search, "expanded"));

@@ -318,7 +318,7 @@ impl ComboboxCore {
         };
         let mut popover = Popover::new(&self.key)
             .label(name.clone())
-            .has_popup(Some(HasPopup::Listbox))
+            .has_popup(Some(HasPopup::Dialog))
             .placement(self.placement)
             .padding(0.0)
             .width(menu_w)
@@ -439,7 +439,7 @@ impl ComboboxCore {
     fn build_trigger(mut self, k: &Kit, bind: &dyn ComboboxBind) -> El {
         let open = self.state.is_open() && !self.disabled && !self.read_only;
         let fill = self.fills_trigger(k);
-        let mut trigger = self.make_trigger(k, bind).expanded(open).has_popup(HasPopup::Listbox);
+        let mut trigger = self.make_trigger(k, bind).expanded(open).has_popup(HasPopup::Dialog);
         if open {
             trigger = trigger.controls(content_key(&self.key));
         }
@@ -460,7 +460,10 @@ impl ComboboxCore {
         let fill = self.fills_trigger(k);
         let trigger = self.make_trigger(k, bind);
         let anchor = if !self.state.is_open() || self.disabled || self.read_only {
-            anchor_trigger(trigger_key(&self.key), Some(trigger.expanded(false).has_popup(HasPopup::Listbox)))
+            anchor_trigger(
+                trigger_key(&self.key),
+                Some(trigger.expanded(false).has_popup(HasPopup::Dialog)),
+            )
         } else {
             self.build_open_popover(k, Some(trigger), has_custom_trigger, bind).build(k, layer)
         };
