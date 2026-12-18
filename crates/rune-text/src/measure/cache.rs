@@ -118,6 +118,10 @@ pub(super) enum MeasureScope {
     Shared {
         shared_ptr: usize,
         mutation_epoch: u64,
+        collection_epoch: u64,
+        aliases_len: usize,
+        files_len: usize,
+        lazy_pua_materialized: u64,
         config_hash: u64,
         pretty_wrap: bool,
     },
@@ -139,25 +143,54 @@ impl MeasureScope {
         const LOCAL_LO: u64 = 0xa409_3822_299f_31d0;
         const LOCAL_HI: u64 = 0x082e_fa98_ec4e_6c89;
         #[inline]
-        fn mix(seed: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
+        fn mix(seed: u64, words: &[u64]) -> u64 {
             let mut h = KeyHasher::from_state(seed);
-            h.write_u64(a);
-            h.write_u64(b);
-            h.write_u64(c);
-            h.write_u64(d);
+            for &word in words {
+                h.write_u64(word);
+            }
             h.finish()
         }
         match self {
             Self::Shared {
                 shared_ptr,
                 mutation_epoch,
+                collection_epoch,
+                aliases_len,
+                files_len,
+                lazy_pua_materialized,
                 config_hash,
                 pretty_wrap,
             } => {
                 let ptr = shared_ptr as u64;
+                let aliases = aliases_len as u64;
+                let files = files_len as u64;
                 let flags = u64::from(pretty_wrap);
-                let lo = mix(SHARED_LO, ptr, mutation_epoch, config_hash, flags) & !(1u64 << 63);
-                let hi = mix(SHARED_HI, config_hash, flags, ptr, mutation_epoch);
+                let lo = mix(
+                    SHARED_LO,
+                    &[
+                        ptr,
+                        mutation_epoch,
+                        collection_epoch,
+                        aliases,
+                        files,
+                        lazy_pua_materialized,
+                        config_hash,
+                        flags,
+                    ],
+                ) & !(1u64 << 63);
+                let hi = mix(
+                    SHARED_HI,
+                    &[
+                        flags,
+                        config_hash,
+                        lazy_pua_materialized,
+                        files,
+                        aliases,
+                        collection_epoch,
+                        mutation_epoch,
+                        ptr,
+                    ],
+                );
                 (lo, hi)
             }
             Self::Local {
@@ -166,8 +199,8 @@ impl MeasureScope {
                 pretty_wrap,
             } => {
                 let flags = u64::from(pretty_wrap);
-                let lo = mix(LOCAL_LO, instance_id, text_epoch, flags, 0) | (1u64 << 63);
-                let hi = mix(LOCAL_HI, text_epoch, flags, instance_id, 0);
+                let lo = mix(LOCAL_LO, &[instance_id, text_epoch, flags]) | (1u64 << 63);
+                let hi = mix(LOCAL_HI, &[flags, text_epoch, instance_id]);
                 (lo, hi)
             }
         }
@@ -260,6 +293,10 @@ pub(super) fn scope_of(t: &TextSystem) -> MeasureScope {
         return MeasureScope::Shared {
             shared_ptr: Arc::as_ptr(shared).addr(),
             mutation_epoch: shared.mutation_epoch(),
+            collection_epoch: t.font_state.fonts.mutation_epoch(),
+            aliases_len: t.font_state.family_aliases.len(),
+            files_len: t.font_state.font_files.len(),
+            lazy_pua_materialized: crate::fonts::lazy_pua::materialized_epoch(),
             config_hash: t.measure_config_hash(),
             pretty_wrap,
         };

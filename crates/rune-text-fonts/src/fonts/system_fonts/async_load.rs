@@ -685,6 +685,9 @@ impl FontState {
             changed |= self.apply_async_fallback(slot, result);
         }
         if changed {
+            if let Some(shared) = self.shared_fonts.as_ref() {
+                shared.bump_mutation_epoch();
+            }
             self.invalidate_for_system_fallback();
             self.sync_fonts_gauge();
         }

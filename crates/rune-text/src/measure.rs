@@ -186,21 +186,123 @@ pub fn font_epoch() -> u64 {
 }
 
 /// Returns a 128-bit stamp identifying this thread's active, synced measurement environment, or
-/// `None` while the active [`TextSystem`] has an unresolved font fallback so callers never cache
-/// placeholder (tofu) metrics.
+/// `None` while the active [`TextSystem`] has an unresolved font fallback (so callers never cache
+/// placeholder/tofu metrics), when called re-entrantly while the active text system is borrowed
+/// (for example inside a streaming measurement callback), or during thread-local teardown.
 ///
 /// Sibling non-isolated windows sharing a font collection and shaping configuration produce the
-/// same stamp. It changes whenever the shared collection mutates, per-instance shaping config
-/// changes (families, emoji family, script fallbacks, family features, language, runtime faces,
-/// system-font policy, lazy PUA or on-demand epochs, and browser `document.fonts` generation on
-/// `wasm32`), `pretty_wrap` flips, or an isolated or custom-measurer [`TextSystem`] advances.
+/// same stamp. It changes whenever the shared collection or fallback tables mutate (including
+/// async fallback arrival, shared aliases/loaded files, and lazy PUA materialization), per-instance
+/// shaping config changes (families, emoji family, script fallbacks, family features, language,
+/// runtime faces, system-font policy, lazy PUA or on-demand epochs, and browser `document.fonts`
+/// generation on `wasm32`), `pretty_wrap` flips, or an isolated or custom-measurer [`TextSystem`]
+/// advances.
 pub fn metrics_stamp() -> Option<(u64, u64)> {
-    with_text(|t| {
+    try_with_text(|t| {
         if t.font_state.has_unresolved_fallback {
             return None;
         }
         Some(cache::scope_of(t).stamp())
     })
+    .flatten()
+}
+
+fn run_with_measurer<R>(m: &mut Option<Measurer>, f: impl FnOnce(&mut TextSystem) -> R) -> R {
+    let current = font_epoch();
+    if m.as_ref().is_none_or(|m| m.generation != current) {
+        let measure_scope::MeasurerSnapshot {
+            epoch,
+            fonts_generation,
+            fonts,
+            families: (sans, mono),
+            emoji_family,
+            script_fallbacks,
+            family_features,
+        } = measure_scope::measurer_snapshot();
+        match m.as_mut() {
+            // Only the families, emoji family, script fallbacks, family features, or runtime-added faces changed: the loaded fonts stay.
+            Some(m) if m.fonts_generation == fonts_generation => {
+                m.text.follow_full_faces();
+                m.text.apply_families(&sans, &mono);
+                m.text.apply_emoji_family(emoji_family.as_deref());
+                m.text.apply_script_fallbacks(&script_fallbacks);
+                m.text.apply_family_features(&family_features);
+                m.generation = epoch;
+            }
+            _ => {
+                let mut text = TextSystem::new_local(&fonts, (&sans, &mono));
+                text.apply_emoji_family(emoji_family.as_deref());
+                text.apply_script_fallbacks(&script_fallbacks);
+                text.apply_family_features(&family_features);
+                *m = Some(Measurer {
+                    generation: epoch,
+                    fonts_generation,
+                    text,
+                    calls: 0,
+                });
+            }
+        }
+    } else if let Some(m) = m.as_mut() {
+        m.text.follow_full_faces();
+    }
+    let m = m.as_mut().expect("set above");
+    m.text.follow_global_epochs();
+    m.calls = m.calls.wrapping_add(1);
+    if m.calls.is_multiple_of(EVICT_EVERY) {
+        m.text.end_commit();
+    }
+    if m.calls.is_multiple_of(TRIM_EVERY) {
+        m.text.trim_unused_local();
+    }
+    f(&mut m.text)
+}
+
+/// Non-panicking counterpart to [`with_text`] for callers (like [`metrics_stamp`]) that return
+/// `None` instead of aliasing or falling back to a different scope when the active text system or
+/// its scope TLS is already borrowed or undergoing thread teardown.
+fn try_with_text<R, F: FnOnce(&mut TextSystem) -> R>(f: F) -> Option<R> {
+    let has_override = measure_scope::OVERRIDE
+        .try_with(|cell| cell.try_borrow().ok().map(|slot| slot.is_some()))
+        .ok()
+        .flatten()?;
+    let f = if !has_override {
+        match LENT.try_with(|cell| match cell.try_borrow_mut() {
+            Ok(mut slot) => match slot.as_mut() {
+                Some(text) => {
+                    text.follow_full_faces();
+                    text.follow_global_epochs();
+                    Ok(Some(f(text)))
+                }
+                None => Err(f),
+            },
+            Err(_) => Ok(None),
+        }) {
+            Ok(Ok(result)) => return result,
+            Ok(Err(f)) => f,
+            Err(_) => return None,
+        }
+    } else {
+        f
+    };
+    let scope_writable = if has_override {
+        measure_scope::OVERRIDE
+            .try_with(|cell| cell.try_borrow_mut().is_ok())
+            .unwrap_or(false)
+    } else {
+        measure_scope::THREAD_FONTS
+            .try_with(|cell| cell.try_borrow_mut().is_ok())
+            .unwrap_or(false)
+    };
+    if !scope_writable {
+        return None;
+    }
+    MEASURER
+        .try_with(|cell| {
+            let mut m = cell.try_borrow_mut().ok()?;
+            Some(run_with_measurer(&mut m, f))
+        })
+        .ok()
+        .flatten()
 }
 
 /// Runs `f` on this thread's text system, built from the fonts the app was given.
@@ -226,55 +328,7 @@ pub(super) fn with_text<R>(f: impl FnOnce(&mut TextSystem) -> R) -> R {
     } else {
         f
     };
-    MEASURER.with_borrow_mut(|m| {
-        let current = font_epoch();
-        if m.as_ref().is_none_or(|m| m.generation != current) {
-            let measure_scope::MeasurerSnapshot {
-                epoch,
-                fonts_generation,
-                fonts,
-                families: (sans, mono),
-                emoji_family,
-                script_fallbacks,
-                family_features,
-            } = measure_scope::measurer_snapshot();
-            match m.as_mut() {
-                // Only the families, emoji family, script fallbacks, family features, or runtime-added faces changed: the loaded fonts stay.
-                Some(m) if m.fonts_generation == fonts_generation => {
-                    m.text.follow_full_faces();
-                    m.text.apply_families(&sans, &mono);
-                    m.text.apply_emoji_family(emoji_family.as_deref());
-                    m.text.apply_script_fallbacks(&script_fallbacks);
-                    m.text.apply_family_features(&family_features);
-                    m.generation = epoch;
-                }
-                _ => {
-                    let mut text = TextSystem::new_local(&fonts, (&sans, &mono));
-                    text.apply_emoji_family(emoji_family.as_deref());
-                    text.apply_script_fallbacks(&script_fallbacks);
-                    text.apply_family_features(&family_features);
-                    *m = Some(Measurer {
-                        generation: epoch,
-                        fonts_generation,
-                        text,
-                        calls: 0,
-                    });
-                }
-            }
-        } else if let Some(m) = m.as_mut() {
-            m.text.follow_full_faces();
-        }
-        let m = m.as_mut().expect("set above");
-        m.text.follow_global_epochs();
-        m.calls = m.calls.wrapping_add(1);
-        if m.calls.is_multiple_of(EVICT_EVERY) {
-            m.text.end_commit();
-        }
-        if m.calls.is_multiple_of(TRIM_EVERY) {
-            m.text.trim_unused_local();
-        }
-        f(&mut m.text)
-    })
+    MEASURER.with_borrow_mut(|m| run_with_measurer(m, f))
 }
 
 #[cfg(test)]

@@ -158,3 +158,99 @@ fn ink_shares_cache_across_siblings_skips_unresolved_and_clears_on_rest() {
     rest();
     assert_eq!(cache_len_for_test(), 0, "measure::rest must clear ink cache");
 }
+
+#[test]
+fn ink_and_metrics_stamp_invalidate_on_shared_fallback_and_collection_mutations() {
+    use super::super::{lend, metrics_stamp};
+
+    const PLEX: &[u8] = include_bytes!("../../../rune/assets/IBMPlexMono-Regular.ttf");
+
+    let style = TextStyle::new(14.0, 400.0);
+    let shared = crate::system::shared_fonts::SharedDefaultFonts::new();
+    let mut w1 = crate::TextSystem::new_with_shared_default(&shared, ("Inter", "Inter"));
+    let mut w2 = crate::TextSystem::new_with_shared_default(&shared, ("Inter", "Inter"));
+    let _ = lend(&mut w1, || ink("A", style));
+    clear_cache();
+
+    let (s0, _) = lend(&mut w1, || (metrics_stamp(), ink("H", style)));
+    assert!(s0.is_some());
+    let shaped_w2 = w2.shaped;
+    assert_eq!(lend(&mut w2, metrics_stamp), s0);
+    assert!(lend(&mut w2, || ink("H", style)).is_some());
+    assert_eq!(w2.shaped, shaped_w2, "sibling must hit warm ink cache before fallback arrival");
+
+    // 1. Async fallback arrival on `w1` invalidates `w2` even without calling `follow_async_fallbacks` on `w2`.
+    let blob = crate::fonts::blob::FontBlob::from_static(PLEX);
+    w1.push_installed_family_for_test(
+        "AsyncInkProbe".to_owned(),
+        vec![(std::path::PathBuf::from("async-ink-probe.ttf"), blob)],
+    );
+    assert!(w1.follow_async_fallbacks(), "w1 must apply async fallback");
+    let shaped_w2 = w2.shaped;
+    let (s1, _) = lend(&mut w2, || (metrics_stamp(), ink("H", style)));
+    assert!(s1.is_some());
+    assert_ne!(s1, s0, "async fallback arrival on shared sibling must advance metrics_stamp");
+    assert!(w2.shaped > shaped_w2, "async fallback arrival on shared sibling must invalidate cached ink");
+
+    // 2. Direct `FontCollection` fallback mutation invalidates even when `SharedCollectionState::mutation_epoch` stays flat.
+    let shared_ep_before = shared.state.mutation_epoch();
+    let inter_id = w1.font_state.fonts.family_id("Inter").expect("Inter family present");
+    let key = crate::fonts::locale::FallbackKey::new(
+        crate::fonts::locale::Script::from_bytes(*b"Zyyy"),
+        None,
+    );
+    let _ = w1.font_state.fonts.append_fallbacks(key, [inter_id]);
+    assert_eq!(shared.state.mutation_epoch(), shared_ep_before);
+    let shaped_w2 = w2.shaped;
+    let (s2, _) = lend(&mut w2, || (metrics_stamp(), ink("H", style)));
+    assert!(s2.is_some());
+    assert_ne!(s2, s1, "FontCollection::mutation_epoch alone must advance metrics_stamp");
+    assert!(w2.shaped > shaped_w2, "FontCollection::mutation_epoch alone must invalidate cached ink");
+
+    // 3. Shared `FamilyAliases` insertion alone invalidates both stamp and cached ink.
+    assert!(w1.font_state.family_aliases.record_requested(
+        &w1.font_state.fonts,
+        "RuneInkAliasProbe",
+        &[inter_id],
+    ));
+    let shaped_w2 = w2.shaped;
+    let (s3, _) = lend(&mut w2, || (metrics_stamp(), ink("H", style)));
+    assert!(s3.is_some());
+    assert_ne!(s3, s2, "shared FamilyAliases insertion must advance metrics_stamp");
+    assert!(w2.shaped > shaped_w2, "shared FamilyAliases insertion must invalidate cached ink");
+}
+
+#[test]
+fn metrics_stamp_returns_none_when_called_reentrantly() {
+    use super::super::{lend, metrics_stamp, stream_line_metrics_with};
+
+    let style = TextStyle::new(14.0, 400.0);
+    // Fallback `MEASURER` borrowed directly and via a streaming callback.
+    with_text(|_| {
+        assert_eq!(metrics_stamp(), None, "re-entrant metrics_stamp on MEASURER must return None");
+    });
+    let mut saw_line = false;
+    stream_line_metrics_with(
+        "hello",
+        style,
+        None,
+        crate::RichLayoutOptions::default(),
+        false,
+        |_| {
+            saw_line = true;
+            assert_eq!(metrics_stamp(), None, "metrics_stamp inside stream callback must return None");
+        },
+    );
+    assert!(saw_line);
+
+    // Lent `TextSystem` borrowed.
+    let mut ts = crate::TextSystem::with_config(
+        crate::FontConfig::new().families("Inter", "Inter").system_fonts(false),
+    );
+    lend(&mut ts, || {
+        assert!(metrics_stamp().is_some());
+        with_text(|_| {
+            assert_eq!(metrics_stamp(), None, "re-entrant metrics_stamp on LENT must return None");
+        });
+    });
+}
