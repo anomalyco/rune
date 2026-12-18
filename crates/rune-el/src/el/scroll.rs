@@ -536,8 +536,10 @@ impl ScrollSpec {
     #[doc(hidden)] pub overscroll_y: OverscrollBehavior,
     /// Soft-keyboard dismissal policy on touch drags (`El::keyboard_dismiss_mode`).
     #[doc(hidden)] pub keyboard_dismiss: KeyboardDismissMode,
-    /// Axis bitmask (`bit 0 = X`, `bit 1 = Y`) allowing touch bounce when content fits
-    /// (`El::always_bounce`, `El::always_bounce_x`, `El::always_bounce_y`).
+    /// Packed bitmask: bits `0..=1` allow bounce when content fits (`bit 0 = X`, `bit 1 = Y`,
+    /// `El::always_bounce*`); bits `4..=6` store the allowed drag-to-scroll `PointerKind` mask
+    /// XOR'd with `DRAG_KINDS_DEFAULT` (`Touch`) so `0` remains the default
+    /// (`El::scroll_drag_pointer_kinds`, `El::scroll_mouse_drag`).
     #[doc(hidden)] pub always_bounce: u8,
 }
 
@@ -552,6 +554,17 @@ impl ScrollEdges {
     #[doc(hidden)] pub const ALWAYS_BOUNCE_Y: u8 = 1 << 1;
     /// Both axes bitmask for `always_bounce`.
     #[doc(hidden)] pub const ALWAYS_BOUNCE_BOTH: u8 = Self::ALWAYS_BOUNCE_X | Self::ALWAYS_BOUNCE_Y;
+    /// Mouse bit for scroll-drag pointer kinds (`El::scroll_drag_pointer_kinds`, `El::scroll_mouse_drag`).
+    #[doc(hidden)] pub const DRAG_KIND_MOUSE: u8 = 1 << 0;
+    /// Touch bit for scroll-drag pointer kinds (enabled by default).
+    #[doc(hidden)] pub const DRAG_KIND_TOUCH: u8 = 1 << 1;
+    /// Pen bit for scroll-drag pointer kinds.
+    #[doc(hidden)] pub const DRAG_KIND_PEN: u8 = 1 << 2;
+    const DRAG_KINDS_ALL: u8 = Self::DRAG_KIND_MOUSE | Self::DRAG_KIND_TOUCH | Self::DRAG_KIND_PEN;
+    /// Default scroll-drag pointer kinds (`[PointerKind::Touch]`).
+    #[doc(hidden)] pub const DRAG_KINDS_DEFAULT: u8 = Self::DRAG_KIND_TOUCH;
+    const DRAG_KINDS_SHIFT: u8 = 4;
+    const DRAG_KINDS_BITS: u8 = Self::DRAG_KINDS_ALL << Self::DRAG_KINDS_SHIFT;
 
     /// Whether viewport-level scroll anchoring (`El::scroll_anchor`) is enabled.
     #[inline]
@@ -582,6 +595,38 @@ impl ScrollEdges {
         let bit = if horizontal { Self::ALWAYS_BOUNCE_X } else { Self::ALWAYS_BOUNCE_Y };
         (self.always_bounce & bit) != 0
     }
+
+    #[inline]
+    #[doc(hidden)] pub const fn drag_pointer_kind_bit(kind: crate::PointerKind) -> u8 {
+        match kind {
+            crate::PointerKind::Mouse => Self::DRAG_KIND_MOUSE,
+            crate::PointerKind::Touch => Self::DRAG_KIND_TOUCH,
+            crate::PointerKind::Pen => Self::DRAG_KIND_PEN,
+        }
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn drag_pointer_kinds_mask_from(
+        kinds: impl IntoIterator<Item = crate::PointerKind>,
+    ) -> u8 {
+        kinds.into_iter().fold(0u8, |mask, kind| mask | Self::drag_pointer_kind_bit(kind))
+    }
+
+    #[inline]
+    #[doc(hidden)] pub const fn drag_pointer_kinds_mask(&self) -> u8 {
+        ((self.always_bounce & Self::DRAG_KINDS_BITS) >> Self::DRAG_KINDS_SHIFT) ^ Self::DRAG_KINDS_DEFAULT
+    }
+
+    #[inline]
+    #[doc(hidden)] pub const fn with_drag_pointer_kinds_mask(cur_always_bounce: u8, mask: u8) -> u8 {
+        let encoded = ((mask & Self::DRAG_KINDS_ALL) ^ Self::DRAG_KINDS_DEFAULT) << Self::DRAG_KINDS_SHIFT;
+        (cur_always_bounce & !Self::DRAG_KINDS_BITS) | encoded
+    }
+
+    #[inline]
+    #[doc(hidden)] pub const fn allows_drag_pointer_kind(&self, kind: crate::PointerKind) -> bool {
+        (self.drag_pointer_kinds_mask() & Self::drag_pointer_kind_bit(kind)) != 0
+    }
 }
 
 /// The axes a scroll viewport moves on: `El::scroll` (vertical), `El::scroll_x`, `El::scroll_xy`.
@@ -608,6 +653,8 @@ impl ScrollAxes {
 
 mod drag_auto_scroll;
 pub use drag_auto_scroll::DragAutoScroll;
+
+mod drag_pointer_kinds;
 
 mod keyboard_dismiss;
 pub use keyboard_dismiss::KeyboardDismissMode;

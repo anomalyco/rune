@@ -376,6 +376,7 @@ impl RuntimeCore {
                     self.cancel_touch_contacts(true);
                     self.cancel_touch_hold();
                     self.cancel_long_press();
+                    let _ = self.cancel_mouse_scroll_drag();
                     self.pointer.autoscroll_cancel();
                     let _ = self.cancel_drag();
                     self.drop_press();

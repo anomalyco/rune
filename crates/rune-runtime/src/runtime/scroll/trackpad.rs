@@ -532,6 +532,7 @@ impl RuntimeCore {
                 }
             }
             Some((id, horizontal)) => {
+                self.pointer.scroll_drag.cancel_for(id, horizontal);
                 let mut interrupted = false;
                 if let Some(current) = self.pointer.touch_scroll()
                     && current.id() == id

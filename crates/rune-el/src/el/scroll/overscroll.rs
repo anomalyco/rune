@@ -109,8 +109,10 @@ impl El {
         /// # drop(feed);
         /// ```
         [fn(e)] always_bounce / set_always_bounce(on: bool) => {
-            let next = if on { ScrollEdges::ALWAYS_BOUNCE_BOTH } else { 0 };
-            if e.cold.scroll_edges.always_bounce != next {
+            let cur = e.cold.scroll_edges.always_bounce;
+            let next = (cur & !ScrollEdges::ALWAYS_BOUNCE_BOTH)
+                | if on { ScrollEdges::ALWAYS_BOUNCE_BOTH } else { 0 };
+            if cur != next {
                 e.cold_mut().scroll_edges.always_bounce = next;
             }
         };

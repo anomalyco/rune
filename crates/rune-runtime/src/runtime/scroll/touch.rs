@@ -383,7 +383,7 @@ impl TouchScroll {
 impl RuntimeCore {
     /// Returns `Some(CaughtScroll)` when viewport `id` on axis `horizontal` is actively coasting
     /// (`|v| >= CATCH_MOMENTUM_VEL`) or overscrolled/rebounding past `[0.0, max]`.
-    fn caught_scroll_on(&self, id: NodeId, horizontal: bool) -> Option<CaughtScroll> {
+    pub(crate) fn caught_scroll_on(&self, id: NodeId, horizontal: bool) -> Option<CaughtScroll> {
         let st = self.scroll.scrolls.get(&id)?;
         let (v, offset, max) = if horizontal {
             let v = match st.x.motion {
@@ -421,7 +421,7 @@ impl RuntimeCore {
 
     /// Unbanded pan origin for viewport `id` on axis `horizontal`, inverting `rubber_band` when
     /// overscrolled so resuming a caught rebound continues monotonically with zero backward snap.
-    fn touch_pan_origin(&self, id: NodeId, horizontal: bool) -> Option<f64> {
+    pub(crate) fn touch_pan_origin(&self, id: NodeId, horizontal: bool) -> Option<f64> {
         let rubber = self.allows_rubber_band(id, horizontal);
         self.scroll.scrolls.get(&id).map(|st| {
             let (offset, max) = if horizontal { (st.x.offset, st.x.max) } else { (st.offset, st.max) };
@@ -438,15 +438,7 @@ impl RuntimeCore {
         y: f32,
         horizontal: bool,
     ) -> Option<NodeId> {
-        let at = self.chain_start(x, y);
-        self.scroll_in_chain(at, horizontal, |i, st| {
-            let max = if horizontal { st.x.max } else { st.max };
-            if max > 0.0 {
-                return true;
-            }
-            let edges = &self.tree.nodes[i].scroll_edges;
-            edges.always_bounce(horizontal) && edges.overscroll(horizontal).allows_rubber_band()
-        })
+        self.drag_scroll_at_axis(x, y, horizontal, crate::PointerKind::Touch)
     }
 
     /// A touch went down: it stops the momentum of the viewports under it and holds the
@@ -503,7 +495,7 @@ impl RuntimeCore {
 
     /// Clamps and halts a previously owned `TouchScroll` axis when a newer touch or axis lock
     /// replaces it so it is never left stranded overscrolled or coasting unmanaged.
-    fn release_superseded_touch_scroll(&mut self, prev: Option<TouchScroll>) {
+    pub(crate) fn release_superseded_touch_scroll(&mut self, prev: Option<TouchScroll>) {
         let Some(p) = prev else { return };
         if self.pointer.touch_scroll().is_some_and(|c| c.id() == p.id() && c.horizontal() == p.horizontal()) {
             return;
@@ -567,7 +559,7 @@ impl RuntimeCore {
     }
 
     /// Step the pan and carry out what the transition asked for.
-    fn step_touch(&mut self, event: TouchEvent) {
+    pub(crate) fn step_touch(&mut self, event: TouchEvent) {
         let effects = step(self.pointer.touch_scroll_mut(), event);
         let _ = self.apply_touch(effects);
     }

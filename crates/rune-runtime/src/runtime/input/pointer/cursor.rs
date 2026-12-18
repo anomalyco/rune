@@ -209,8 +209,15 @@ impl RuntimeCore {
             }
         }
         if self.pointer.long_press.has_active_drag() {
+            self.pointer.scroll_drag.clear_pending();
             if drag_move {
                 self.step_long_press_drag_move(x, y);
+            }
+            return known_hover_top;
+        }
+        if self.pointer.scroll_drag.is_panning_or_caught() {
+            if drag_move {
+                self.step_mouse_scroll_drag_move(x, y);
             }
             return known_hover_top;
         }
@@ -219,19 +226,24 @@ impl RuntimeCore {
         }
         let Some(held) = self.pointer.press.held() else {
             if self.edit.selectable.phase.drag_active() {
+                self.pointer.scroll_drag.clear_pending();
                 self.selection_drag(x, y);
                 self.edge_scroll_moved(x, y);
+            } else if drag_move && self.step_mouse_scroll_drag_move(x, y) {
+                self.pointer.long_press.disarm_mouse();
             }
             return known_hover_top;
         };
         let (at, drag_out) = (held.at, held.drag_out);
         if self.step_pending_app_drag(app, (x, y)) {
+            self.pointer.scroll_drag.clear_pending();
             return known_hover_top;
         }
         if drag_out.is_some_and(|threshold| crate::drag_out::past_threshold(at, (x, y), threshold))
             && let Some(path) = self.pointer.press.path().map(str::to_owned)
             && self.start_drag_out(app, path)
         {
+            self.pointer.scroll_drag.clear_pending();
             return known_hover_top;
         }
         if self.edit.text_drag.is_engaged() {
@@ -242,11 +254,19 @@ impl RuntimeCore {
         }
         let claimed = drag_move && self.try_claim_mouse_drag(x, y);
         if claimed {
+            self.pointer.scroll_drag.clear_pending();
             self.pointer.long_press.disarm_mouse();
             let claim_top = (!self.paint.has_active_retained_layers())
                 .then_some(known_top)
                 .flatten();
             self.refresh_hover_with_top(x, y, claim_top);
+        } else if drag_move && self.step_mouse_scroll_drag_move(x, y) {
+            self.pointer.long_press.disarm_mouse();
+            let claim_top = (!self.paint.has_active_retained_layers())
+                .then_some(known_top)
+                .flatten();
+            self.refresh_hover_with_top(x, y, claim_top);
+            return known_hover_top;
         }
         let runtime_now = self.input_clock();
         let event_time = self.pointer.touch.event_time;
@@ -433,6 +453,7 @@ impl RuntimeCore {
             || (!prev_edge && self.edit.selectable.edge.running())
             || (!prev_drag_edge && self.scroll.drag_edge.running())
             || (!prev_autoscroll && self.pointer.autoscroll_armed())
+            || self.pointer.scroll_drag.is_panning()
             || self.has_due_scroll_snap()
             || crate::app_drag::is_globally_active()
         {

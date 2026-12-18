@@ -119,7 +119,10 @@ impl RuntimeCore {
         }
         self.sync_pointer_lock();
         let (x, y) = self.locked_point(x, y);
-        if !touch { self.interrupt_scroll_coast(None); }
+        let can_catch_scroll_drag = !touch && self.can_start_mouse_scroll_catch(x, y);
+        if !touch && !can_catch_scroll_drag {
+            self.interrupt_scroll_coast(None);
+        }
         let starts_gesture = !self.pointer.any_button_down() && !self.pointer.captured();
         self.pointer.note_primary_down(touch);
         // A press ends a middle-click autoscroll, and does nothing else.
@@ -128,6 +131,9 @@ impl RuntimeCore {
             if !touch { self.queue_press_finish_ime(); }
             self.pointer.clear_press_clicks();
             self.pointer.pos = Some((x, y));
+            if can_catch_scroll_drag {
+                self.interrupt_scroll_coast(None);
+            }
             return false;
         }
         if self.pointer.press.held().is_some_and(|h| h.button != crate::PointerButton::Primary) {
@@ -135,6 +141,9 @@ impl RuntimeCore {
             if !touch { self.queue_press_finish_ime(); }
             self.pointer.clear_press_clicks();
             self.pointer.pos = Some((x, y));
+            if can_catch_scroll_drag {
+                self.interrupt_scroll_coast(None);
+            }
             return false;
         }
         let activation = (!touch).then(|| self.classify_mouse_press());
@@ -143,6 +152,7 @@ impl RuntimeCore {
         // cleanly before targeting the new one.
         self.cancel_edge_drag();
         self.cancel_long_press();
+        let _ = self.cancel_mouse_scroll_drag();
         if self.pointer.press.is_held() || self.edit.selectable.phase.drag_active() {
             if self.edit.input_click.captured() {
                 self.edit.clear_input_click();
@@ -204,6 +214,9 @@ impl RuntimeCore {
             if self.tree.nodes[i].handlers.modal.as_ref().is_some_and(|m| m.outside && m.dismiss.is_some()) {
                 self.frame.queue.push_press(Action::Dismiss(self.tree.nodes[i].path.to_string()), activation);
             }
+            if can_catch_scroll_drag {
+                self.interrupt_scroll_coast(None);
+            }
             return false;
         }
         if modified_target.is_none() && target.is_none() && self.point_in_any_modal(x, y) {
@@ -211,6 +224,9 @@ impl RuntimeCore {
             if !touch { self.cancel_gesture_arena(); }
             self.pointer.clear_press_clicks();
             self.host.titlebar.other_press();
+            if can_catch_scroll_drag {
+                self.interrupt_scroll_coast(None);
+            }
             return false;
         }
         if let Some(mi) = modified_target {
@@ -240,6 +256,9 @@ impl RuntimeCore {
             if !touch && prev_pos.is_some_and(|p| p != (x, y)) {
                 self.refresh_hover(x, y);
             }
+            if can_catch_scroll_drag {
+                self.interrupt_scroll_coast(None);
+            }
             return true;
         }
         if !touch && !target.is_some_and(|ti| self.bare_resize_edge(ti).is_some()) {
@@ -252,9 +271,18 @@ impl RuntimeCore {
                 false,
                 activation,
             ) {
+                if can_catch_scroll_drag {
+                    self.interrupt_scroll_coast(None);
+                }
                 let _ = self.disarm_space_for_pointer(None);
                 return true;
             }
+        }
+        if can_catch_scroll_drag {
+            if self.try_catch_mouse_scroll_drag(x, y, target) {
+                return true;
+            }
+            self.interrupt_scroll_coast(None);
         }
         self.playground_pointer_down(app, x);
         if !touch {
@@ -271,6 +299,9 @@ impl RuntimeCore {
             self.host.titlebar.press_empty(now, x, y, self.double_click_interval, touch);
             if !touch && self.kbd.focus.path().is_some() && !self.armed_marker_in_focused_caret_host() {
                 self.frame.queue.push(Action::Blur);
+            }
+            if !touch {
+                self.arm_mouse_scroll_drag(x, y, None);
             }
             return true;
         };
@@ -290,6 +321,9 @@ impl RuntimeCore {
                     self.apply_press_focus(ti, x, y, false);
                 }
                 if prev_pos.is_some_and(|p| p != (x, y)) { self.refresh_hover(x, y); }
+                if self.textbox_input(ti).is_none() {
+                    self.arm_mouse_scroll_drag(x, y, Some(ti));
+                }
             }
             return true;
         }
@@ -368,6 +402,7 @@ impl RuntimeCore {
         }
         if !touch {
             self.arm_mouse_long_press((x, y), now, activation);
+            self.arm_mouse_scroll_drag(x, y, Some(ti));
         }
         true
     }
@@ -416,6 +451,18 @@ impl RuntimeCore {
             self.leave_after_release(false);
             return;
         }
+        if let Some(left) = self.finish_mouse_scroll_drag_on_up(x, y) {
+            self.pointer.pos = Some((x, y));
+            self.pointer.telemetry.last_metrics = self.pointer.telemetry.active.and_then(|t| t.metrics);
+            if self.in_viewport(x, y) {
+                self.pointer.set_left(false);
+            }
+            if !left && !self.pointer.is_touch_input() {
+                self.refresh_hover(x, y);
+            }
+            self.leave_after_release(left);
+            return;
+        }
         if let Some(left) = self.finish_long_press_drag_on_up(x, y) {
             self.pointer.pos = Some((x, y));
             self.pointer.telemetry.last_metrics = self.pointer.telemetry.active.and_then(|t| t.metrics);
@@ -456,6 +503,11 @@ impl RuntimeCore {
             }
         }
         self.pointer.long_press.disarm_mouse();
+        if let Some(left) = self.cancel_mouse_scroll_drag() {
+            self.pointer.pos = Some((x, y));
+            self.leave_after_release(left);
+            return;
+        }
         if self.cancel_app_drag_with(false) || self.cancel_long_press_drag_with(false) {
             self.pointer.pos = Some((x, y));
             self.leave_after_release(false);

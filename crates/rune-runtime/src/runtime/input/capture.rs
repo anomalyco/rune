@@ -167,6 +167,8 @@ impl GestureOwners {
     drag_data_rect: [f32; 4],
     /// The middle button's autoscroll (`runtime/input/autoscroll.rs`).
     #[doc(hidden)] pub autoscroll: crate::runtime::autoscroll::Autoscroll,
+    /// Mouse/pen drag-to-scroll gesture state (`runtime/input/pointer/scroll_drag.rs`).
+    #[doc(hidden)] pub scroll_drag: super::pointer::scroll_drag::MouseScrollDragState,
     /// The finger that is down and the viewport a touch holds (`runtime/input/touch.rs`).
     #[doc(hidden)] pub touch: crate::runtime::touch_input::Touch,
     #[doc(hidden)] pub long_press: super::long_press::LongPressState,
@@ -234,6 +236,7 @@ impl PointerState {
             drag_data_xy: [0.0; 2],
             drag_data_rect: [0.0; 4],
             autoscroll: Default::default(),
+            scroll_drag: Default::default(),
             touch: Default::default(),
             long_press: Default::default(),
             hovered: None,
@@ -369,6 +372,7 @@ impl PointerState {
             || self.tint.path().is_some()
             || self.app_drag.owns_active()
             || self.long_press.has_active_drag()
+            || self.scroll_drag.is_active()
             || self.gesture_arena.has_mouse_contact()
     }
 
@@ -429,6 +433,7 @@ impl PointerState {
                 Secondary::Held { left: true, .. } | Secondary::DismissRepost { left: true, .. }
             )
             || self.long_press.active_left()
+            || self.scroll_drag.left()
     }
 
     /// The pointer left the window (`true`) or came back (`false`) while a press holds it.
@@ -438,6 +443,7 @@ impl PointerState {
             held.left = out;
         }
         self.long_press.set_active_left(out);
+        self.scroll_drag.set_left(out);
         match &mut self.secondary {
             Secondary::Held { left, .. } | Secondary::DismissRepost { left, .. } => *left = out,
             Secondary::Up | Secondary::Dismissed => {}
@@ -455,6 +461,7 @@ impl PointerState {
             held.at = (held.at.0 - dx, held.at.1 - dy);
         }
         self.long_press.window_moved(dx, dy);
+        self.scroll_drag.window_moved(dx, dy);
         self.gesture_arena.window_moved(dx, dy);
         if let Secondary::DismissRepost { down, .. } = &mut self.secondary {
             *down = (down.0 - dx, down.1 - dy);
