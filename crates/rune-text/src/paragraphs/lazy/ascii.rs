@@ -505,6 +505,16 @@ impl AsciiLine {
         self.char_advance(b, next)
     }
 
+    #[doc(hidden)]
+    #[inline]
+    pub fn box_bounds(&self) -> [f32; 2] { self.box_bounds }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn waiting_ltr_advances(&self, words: &str) -> Option<(Rc<[f32]>, f32)> {
+        self.shaped_ltr_advances(words.as_bytes(), None)
+    }
+
     /// Streams `(byte_start, byte_len, advance_px)` for each character of a deferred UTF-8 waiting
     /// line slice (ASCII or verified precomposed Latin-1), returning `false` if any character cannot
     /// be measured without shaping.

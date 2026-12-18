@@ -30,6 +30,14 @@ impl AsciiLine {
     }
 
     #[doc(hidden)]
+    #[inline]
+    pub fn box_bounds(&self) -> [f32; 2] { [0.0, self.height] }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn waiting_ltr_advances(&self, _words: &str) -> Option<(Rc<[f32]>, f32)> { None }
+
+    #[doc(hidden)]
     pub fn for_each_waiting_char_advance(
         &self,
         _words: &str,
@@ -312,7 +320,24 @@ impl ParagraphLayout {
         false
     }
 
+    #[doc(hidden)]
+    pub fn for_each_waiting_a11y_line_with_advances(
+        &self,
+        _p: &Piece<'_>,
+        _f: impl FnMut(usize, usize, [f32; 2], bool, u32, u8, bool, f32, Option<&[f32]>) -> bool,
+    ) -> bool {
+        false
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn waiting_piece_base_y(&self, p: &Piece<'_>) -> f64 { f64::from(p.y) }
+
     pub fn waiting_line_x_offset(&self, _p: &Piece<'_>, _words: &str) -> f32 { 0.0 }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn waiting_line_x_offset_with(&self, _p: &Piece<'_>, _words: &str, _shaped_line_adv: Option<f32>) -> f32 { 0.0 }
 }
 
 #[doc(hidden)]

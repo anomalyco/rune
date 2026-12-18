@@ -610,17 +610,16 @@ fn mixed_proportional_note_repeat_narrow_eviction_a11y_and_rest_lifecycle() {
         for (wl, dl) in wait_lines.iter().zip(&drain_lines) {
             assert_eq!(wl.range, dl.range, "a11y line byte range mismatch");
             assert_eq!(wl.lengths, dl.lengths, "a11y line lengths mismatch for {:?}", wl.range);
+            assert_eq!(wl.rect.map(f32::to_bits), dl.rect.map(f32::to_bits), "a11y rect mismatch for {:?}", wl.range);
+            let wp: Vec<u32> = wl.positions.iter().map(|v| v.to_bits()).collect();
+            let dp: Vec<u32> = dl.positions.iter().map(|v| v.to_bits()).collect();
+            let ww: Vec<u32> = wl.widths.iter().map(|v| v.to_bits()).collect();
+            let dw: Vec<u32> = dl.widths.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(wp, dp, "a11y positions 0-ULP mismatch for {:?}", wl.range);
+            assert_eq!(ww, dw, "a11y widths 0-ULP mismatch for {:?}", wl.range);
             let slice = &doc[wl.range.clone()];
-            if !slice.contains("->") {
-                let wp: Vec<u32> = wl.positions.iter().map(|v| v.to_bits()).collect();
-                let dp: Vec<u32> = dl.positions.iter().map(|v| v.to_bits()).collect();
-                let ww: Vec<u32> = wl.widths.iter().map(|v| v.to_bits()).collect();
-                let dw: Vec<u32> = dl.widths.iter().map(|v| v.to_bits()).collect();
-                assert_eq!(wp, dp, "a11y positions 0-ULP mismatch for {:?}", wl.range);
-                assert_eq!(ww, dw, "a11y widths 0-ULP mismatch for {:?}", wl.range);
-                if slice.contains("AVAV") && !slice.ends_with('\n') && wl.range.end < doc.len() {
-                    checked_soft_wrap = true;
-                }
+            if slice.contains("AVAV") && !slice.ends_with('\n') && wl.range.end < doc.len() {
+                checked_soft_wrap = true;
             }
         }
         assert!(checked_soft_wrap, "expected soft-wrapped AVAV line in a11y parity check");
@@ -678,6 +677,166 @@ fn mixed_proportional_note_repeat_narrow_eviction_a11y_and_rest_lifecycle() {
             let dw: Vec<u32> = dl.widths.iter().map(|v| v.to_bits()).collect();
             assert_eq!(wp, dp, "{align:?}: positions mismatch for {:?}", wl.range);
             assert_eq!(ww, dw, "{align:?}: widths mismatch for {:?}", wl.range);
+        }
+    }
+}
+
+#[test]
+fn waiting_row_field_lines_match_shaped_bounds_and_contextual_advances() {
+    use crate::runtime::selection::field_lines::FocusedFieldLines;
+
+    let _fonts = crate::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+
+    struct FillApp {
+        edit: TextEdit,
+        width: f32,
+        fill: Option<bool>,
+    }
+
+    fn fill_view(s: &FillApp, _: &mut Cx<FillApp>) -> El {
+        let mut field = text_input(&s.edit, TextStyle::new(14.0, 400.0))
+            .key("editor")
+            .w(s.width)
+            .wrap_anywhere()
+            .caret_blink(false)
+            .on_edit(|st: &mut FillApp| &mut st.edit);
+        if let Some(enabled) = s.fill {
+            field = field.viewport_text_fill(enabled);
+        }
+        col()
+            .key("scroll")
+            .w_full()
+            .h_full()
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(field)
+    }
+
+    let make_padded = |body: &str| -> String {
+        let mut out = String::with_capacity(1_024 * 64);
+        for i in 0..1_024usize {
+            let row = format!("{i:06} {body}");
+            out.push_str(&row);
+            if row.len() < 63 {
+                out.push_str(&" ".repeat(63 - row.len()));
+            }
+            out.push('\n');
+        }
+        out
+    };
+
+    let make_rt = |doc: &str, width: f32, fill: Option<bool>, scale: f32| {
+        let mut edit = TextEdit::new(doc);
+        edit.focused = true;
+        let mut rt = Runtime::with_text(
+            FillApp { edit, width, fill },
+            fill_view,
+            (width.max(200.0), 300.0),
+            Env::new(true, scale),
+            embedded_text(),
+        );
+        rt.frame(0.0);
+        rt.update(|_, tx| tx.focus("editor", false));
+        rt.frame(1.0 / 60.0);
+        step_until_fill_idle(&mut rt, 512);
+        rt
+    };
+
+    let assert_lines_eq = |a: &[crate::runtime::selection::field_lines::FieldLine],
+                           b: &[crate::runtime::selection::field_lines::FieldLine],
+                           label: &str| {
+        assert_eq!(a.len(), b.len(), "{label}: line count mismatch");
+        for (i, (la, lb)) in a.iter().zip(b).enumerate() {
+            assert_eq!(la.range, lb.range, "{label}[{i}]: range");
+            assert_eq!(la.lengths, lb.lengths, "{label}[{i}]: lengths");
+            assert_eq!(la.rect.map(f32::to_bits), lb.rect.map(f32::to_bits), "{label}[{i}]: rect {:?} vs {:?}", la.rect, lb.rect);
+            assert_eq!(
+                la.positions.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                lb.positions.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "{label}[{i}]: positions",
+            );
+            assert_eq!(
+                la.widths.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                lb.widths.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "{label}[{i}]: widths",
+            );
+            assert_eq!((la.rtl, la.continues_line), (lb.rtl, lb.continues_line), "{label}[{i}]: flags");
+        }
+    };
+
+    let draft_doc = make_padded("draft today");
+    let arrow_doc = make_padded("x=>x");
+    let wrap_doc = make_padded("hello world x=>x arrow x->x is a test of wrap");
+    assert!(draft_doc.len() >= 64 * 1024 && arrow_doc.len() >= 64 * 1024 && wrap_doc.len() >= 64 * 1024);
+
+    for (name, doc, width, scales) in [
+        ("draft", &draft_doc, 1_100.0_f32, &[1.333_f32, 1.25, 1.0][..]),
+        ("arrow", &arrow_doc, 1_100.0_f32, &[1.333_f32, 1.25][..]),
+        ("wrap", &wrap_doc, 156.0_f32, &[1.333_f32, 1.25][..]),
+    ] {
+        let mut rt_def = make_rt(doc, width, None, scales[0]);
+        let mut rt_full = make_rt(doc, width, Some(false), scales[0]);
+        for &scale in scales {
+            rt_def.set_viewport((width.max(200.0), 300.0), scale);
+            rt_full.set_viewport((width.max(200.0), 300.0), scale);
+            rt_def.frame(1.0 / 60.0);
+            rt_full.frame(1.0 / 60.0);
+            step_until_fill_idle(&mut rt_def, 512);
+            step_until_fill_idle(&mut rt_full, 512);
+            assert!(editor_layout(&rt_def, "editor").waiting(), "{name}@{scale}: default fill must stay deferred");
+            assert!(!editor_layout(&rt_full, "editor").waiting(), "{name}@{scale}: full fill must finish");
+            let shaped_before = shaped_count(&rt_def, "editor");
+            let def_lines = rt_def.core().focused_field_lines().expect("def lines");
+            let full_lines = rt_full.core().focused_field_lines().expect("full lines");
+            assert_eq!(shaped_count(&rt_def, "editor"), shaped_before, "{name}@{scale}: query must not drain waiting rows");
+            assert!(editor_layout(&rt_def, "editor").waiting(), "{name}@{scale}: offscreen rows must stay deferred after query");
+            if name == "wrap" {
+                assert!(def_lines.len() > 2_000, "{name}@{scale}: expected wrapped lines, got {}", def_lines.len());
+            }
+            assert_lines_eq(&def_lines, &full_lines, &format!("{name}@{scale}"));
+        }
+        // `focused_field_lines_with_reuse` stays consistent on deferred layouts.
+        let FocusedFieldLines::Fresh { reuse: Some((stamp, bytes)), .. } =
+            rt_def.core().focused_field_lines_with_reuse(None)
+        else {
+            panic!("{name}: expected Fresh reuse token");
+        };
+        assert!(matches!(
+            rt_def.core().focused_field_lines_with_reuse(Some((stamp, &bytes))),
+            FocusedFieldLines::Reused(s) if s == stamp,
+        ));
+    }
+
+    // Center and End aligned unwrapped `x=>x` rows match drained `rect[0]`, positions, and widths.
+    let align_arrow: String = (0..120).map(|i| format!("{i:04} x=>x")).collect::<Vec<_>>().join("\n");
+    for align in [crate::Align::Center, crate::Align::End] {
+        let mut rt = Runtime::with_text(
+            PropEditorApp { edit: TextEdit::new(&align_arrow), editor_w: 350.0, align },
+            prop_editor_view,
+            (389.0, 200.0),
+            Env::new(true, 1.333),
+            embedded_text(),
+        );
+        rt.frame(0.0);
+        let pl = editor_layout(&rt, "editor");
+        assert!(pl.waiting(), "{align:?}: arrow rows must defer");
+        let mut drained = Rc::clone(&pl);
+        let mut ts = embedded_text();
+        let _ = ts.fill_paragraphs_in_place(&mut drained, Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY);
+        let wl = crate::a11y::text::runs::lines(TextFlow::Paragraphs(&pl), &align_arrow, &[], 1.333, [0.0, 0.0]);
+        let dl = crate::a11y::text::runs::lines(TextFlow::Paragraphs(&drained), &align_arrow, &[], 1.333, [0.0, 0.0]);
+        assert_eq!(wl.len(), dl.len());
+        for (i, (a, b)) in wl.iter().zip(&dl).enumerate() {
+            assert_eq!(a.rect.map(f32::to_bits), b.rect.map(f32::to_bits), "{align:?}[{i}] rect");
+            assert_eq!(
+                a.positions.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                b.positions.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "{align:?}[{i}] positions",
+            );
+            assert_eq!(
+                a.widths.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                b.widths.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "{align:?}[{i}] widths",
+            );
         }
     }
 }

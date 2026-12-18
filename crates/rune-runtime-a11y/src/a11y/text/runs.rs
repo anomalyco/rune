@@ -30,31 +30,33 @@ pub use crate::runtime::semantic::hooks::Line;
         TextFlow::Paragraphs(pl) => pl.waiting_ascii(),
         TextFlow::Single(_) | TextFlow::Columns(_) | TextFlow::Custom(_) => None,
     };
-    let mut y_acc = 0.0f64;
     for p in layout.pieces() {
         if !p.shaped {
             let (TextFlow::Paragraphs(pl), Some(ascii)) = (layout, waiting) else { break };
             let mut ok = true;
-            let handled = pl.for_each_waiting_a11y_line(&p, |ls, le, pos, sw, col, tc, ms, ts| {
-                y_acc += f64::from(ascii.height);
-                ok = push_waiting_ascii_line(content.get(ls..le).unwrap_or_default(), (ls, le), pos, ascii, Some((col, tc, ms, ts)), sw, content, s, origin, &mut out);
+            let handled = pl.for_each_waiting_a11y_line_with_advances(&p, |ls, le, pos, sw, col, tc, ms, ts, advs| {
+                ok = push_waiting_ascii_line(content.get(ls..le).unwrap_or_default(), (ls, le), pos, ascii, Some((col, tc, ms, ts)), sw, advs, content, s, origin, &mut out);
                 ok
             });
             if !handled {
+                let mut y_acc = pl.waiting_piece_base_y(&p);
                 let mut at = p.start;
                 for raw in content.get(p.start..p.end).unwrap_or_default().split('\n') {
                     let words = if at + raw.len() < p.end { raw.strip_suffix('\r').unwrap_or(raw) } else { raw };
-                    let (ls, le, pos) = (at, at + words.len(), [pl.waiting_line_x_offset(&p, words), y_acc.round() as f32]);
+                    let shaped = (p.flow != crate::el::Flow::Rtl && words.is_ascii())
+                        .then(|| ascii.waiting_ltr_advances(words))
+                        .flatten();
+                    let x = pl.waiting_line_x_offset_with(&p, words, shaped.as_ref().map(|v| v.1));
+                    let (ls, le, pos) = (at, at + words.len(), [x, y_acc.round() as f32]);
                     at += raw.len() + 1;
                     y_acc += f64::from(ascii.height);
-                    if !push_waiting_ascii_line(words, (ls, le), pos, ascii, None, false, content, s, origin, &mut out) { ok = false; break; }
+                    if !push_waiting_ascii_line(words, (ls, le), pos, ascii, None, false, shaped.as_ref().map(|v| &*v.0), content, s, origin, &mut out) { ok = false; break; }
                 }
             }
             if !ok { break; }
         } else {
             let blank_dx = layout.blank_line_layout_x(&p) / s;
             push_piece_runs(p, content, pills, s, origin, blank_dx, &mut raw_clusters, &mut out);
-            y_acc += f64::from(p.height);
         }
     }
     out
@@ -88,7 +90,8 @@ pub use crate::runtime::semantic::hooks::Line;
 #[allow(clippy::too_many_arguments)]
 fn push_waiting_ascii_line(
     words: &str, (line_start, line_end): (usize, usize), [px, py]: [f32; 2], ascii: &crate::text::AsciiLine,
-    mut tab: Option<(u32, u8, bool, f32)>, soft_wrap: bool, content: &str, s: f32, origin: [f32; 2], out: &mut Vec<Line>,
+    mut tab: Option<(u32, u8, bool, f32)>, soft_wrap: bool, shaped_advs: Option<&[f32]>,
+    content: &str, s: f32, origin: [f32; 2], out: &mut Vec<Line>,
 ) -> bool {
     let n = words.len();
     let (mut lengths, mut positions, mut widths) = (Vec::with_capacity(n + 1), Vec::with_capacity(n + 1), Vec::with_capacity(n + 1));
@@ -97,6 +100,7 @@ fn push_waiting_ascii_line(
     let after = after_str.and_then(|t| t.as_bytes().first().copied());
     let is_ascii_line = words.is_ascii() && after.is_none_or(|b| b < 0x80);
     if is_ascii_line {
+        let shaped_slice = shaped_advs.filter(|a| a.len() == n);
         for (i, &b) in wb.iter().enumerate() {
             let adv = if b == b'\t' {
                 let Some((col, tc, ms, ts)) = tab.as_mut() else { return false };
@@ -106,7 +110,7 @@ fn push_waiting_ascii_line(
                 if fill <= 1 || cell <= 0.0 || !ts.is_finite() || *ts <= 0.0 { cell } else { cell + ((fill - 1) as f32 * (cell / *ts)) * *ts }
             } else if (0x20..0x7f).contains(&b) {
                 if let Some((col, ..)) = tab.as_mut() { *col = col.saturating_add(1); }
-                ascii.exact_char_advance(b, wb.get(i + 1).copied().or(after))
+                shaped_slice.map_or_else(|| ascii.exact_char_advance(b, wb.get(i + 1).copied().or(after)), |a| a[i])
             } else { return false };
             let (vis_left, vis_w) = ((cx - px) / s, adv / s);
             max_x = max_x.max(vis_left + vis_w.max(0.0));
@@ -135,9 +139,15 @@ fn push_waiting_ascii_line(
         positions.push(max_x);
         widths.push(0.0);
     }
+    let [min_y, max_y] = ascii.box_bounds();
+    let (top, height) = if min_y.is_finite() && max_y.is_finite() && max_y >= min_y {
+        ((py + min_y) / s, (max_y - min_y) / s)
+    } else {
+        (py / s, ascii.height / s)
+    };
     out.push(Line {
         range: line_start..(line_end + br), text: None, raw_offsets: None,
-        rect: [origin[0] + px / s, origin[1] + py / s, max_x, ascii.height / s],
+        rect: [origin[0] + px / s, origin[1] + top, max_x, height],
         lengths, positions, widths, word_starts, rtl: false, continues_line: false, spelling_error: false, lang: None,
     });
     true

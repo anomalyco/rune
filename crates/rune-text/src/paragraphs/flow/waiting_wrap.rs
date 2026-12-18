@@ -420,28 +420,53 @@ impl ParagraphLayout {
         p: &Piece<'_>,
         mut f: impl FnMut(usize, usize, [f32; 2], bool, u32, u8, bool, f32) -> bool,
     ) -> bool {
+        self.for_each_waiting_a11y_line_inner(p, false, |ls, le, pos, sw, col, tc, ms, ts, _| {
+            f(ls, le, pos, sw, col, tc, ms, ts)
+        })
+    }
+
+    /// Like [`Self::for_each_waiting_a11y_line`], also passing the borrowed per-byte shaped
+    /// advances for proportional LTR `!can_shape` logical rows (shaped once per logical row and
+    /// reused across its wrapped visual lines; `None` for clean `can_shape` rows).
+    #[doc(hidden)]
+    pub fn for_each_waiting_a11y_line_with_advances(
+        &self,
+        p: &Piece<'_>,
+        f: impl FnMut(usize, usize, [f32; 2], bool, u32, u8, bool, f32, Option<&[f32]>) -> bool,
+    ) -> bool {
+        self.for_each_waiting_a11y_line_inner(p, true, f)
+    }
+
+    fn for_each_waiting_a11y_line_inner(
+        &self,
+        p: &Piece<'_>,
+        resolve_advances: bool,
+        mut f: impl FnMut(usize, usize, [f32; 2], bool, u32, u8, bool, f32, Option<&[f32]>) -> bool,
+    ) -> bool {
         if p.shaped || !self.paragraphs.get(p.index).is_some_and(Paragraph::is_fixed_wrap) {
             return false;
         }
         let Some(lazy) = self.lazy.as_deref() else { return false };
         let Some(cfg) = FixedWrapCfg::from_lazy(lazy, self.max_width, self.align) else { return false };
         let needs_align = !matches!(self.align, Alignment::Left | Alignment::Start | Alignment::Justify);
+        let want_shaped = (resolve_advances || needs_align) && p.flow != Flow::Rtl;
         let mut cache = None;
         if let ControlFlow::Break(()) = for_each_line_inner(self, p, lazy, cfg, |wl, vis| {
             let (rs, re) = (
-        wl.start.saturating_sub(wl.src_start),
-        wl.end.saturating_sub(wl.src_start),
-    );
-            let x = if needs_align
-                && let Some(row) = shaped_row_advances(lazy, cfg, wl, true, None, Some(&mut cache))
-                && let Some(advs) = row.get(rs..re).filter(|s| s.len() == vis.len())
-            {
+                wl.start.saturating_sub(wl.src_start),
+                wl.end.saturating_sub(wl.src_start),
+            );
+            let row = want_shaped
+                .then(|| shaped_row_advances(lazy, cfg, wl, true, None, Some(&mut cache)))
+                .flatten();
+            let advs = row.as_deref().and_then(|r| r.get(rs..re).filter(|s| s.len() == vis.len()));
+            let x = if needs_align && let Some(advs) = advs {
                 let (la, hg) = shaped_visual_metrics(advs, vis, wl.soft_wrap_end, cfg.max_width);
                 line_x_offset_with(self, p, cfg, la, hg)
             } else {
                 line_x_offset(self, p, cfg, wl)
             };
-            if f(wl.start, wl.end, [x, wl.y], wl.soft_wrap_end, wl.start_col, cfg.tab_columns, cfg.mono_style, cfg.scale) {
+            if f(wl.start, wl.end, [x, wl.y], wl.soft_wrap_end, wl.start_col, cfg.tab_columns, cfg.mono_style, cfg.scale, advs) {
                 ControlFlow::Continue(())
             } else {
                 ControlFlow::Break(())
@@ -450,17 +475,37 @@ impl ParagraphLayout {
         true
     }
 
+    /// Exact unrounded `f64` starting vertical offset (device px) of waiting piece `p`.
+    #[doc(hidden)]
+    #[inline]
+    pub fn waiting_piece_base_y(&self, p: &Piece<'_>) -> f64 {
+        waiting_base_y(self, p)
+    }
+
     /// Aligned horizontal start coordinate (device px) of a single-line waiting ASCII line,
     /// matching `flow::waiting::line_x_offset` across all alignments.
     #[doc(hidden)]
     #[inline]
     pub fn waiting_line_x_offset(&self, p: &Piece<'_>, words: &str) -> f32 {
+        self.waiting_line_x_offset_with(p, words, None)
+    }
+
+    /// Like [`Self::waiting_line_x_offset`], using a precomputed contextual `shaped_line_adv` when
+    /// available so `!can_shape` aligned rows match shaped layout without reshaping twice.
+    #[doc(hidden)]
+    #[inline]
+    pub fn waiting_line_x_offset_with(
+        &self,
+        p: &Piece<'_>,
+        words: &str,
+        shaped_line_adv: Option<f32>,
+    ) -> f32 {
         if self.align == Alignment::Start && p.flow != Flow::Rtl {
             return p.x + p.pad[0];
         }
         let Some(lazy) = self.lazy.as_deref() else { return p.x + p.pad[0] };
         let bytes = words.as_bytes();
-        let line_adv = advance_range(&lazy.ascii, bytes, 0, bytes.len());
+        let line_adv = shaped_line_adv.unwrap_or_else(|| advance_range(&lazy.ascii, bytes, 0, bytes.len()));
         waiting_line_x(self, p, bytes, &lazy.ascii, line_adv)
     }
 }
