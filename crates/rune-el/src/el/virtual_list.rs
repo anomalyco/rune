@@ -155,7 +155,7 @@ pub enum VirtualFill {
     /// `None` keeps `OVERSCAN` and `INDEXED_EDGE` (or `EAGER_EDGE` for `virtualize`).
     #[doc(hidden)] pub overscan_override: Option<(f32, f32)>,
     /// Opt-in item count cap (`El::virtual_keep_mounted_up_to`); `0` disables keep-mounted.
-    #[doc(hidden)] pub keep_mounted_up_to: usize,
+    #[doc(hidden)] pub keep_mounted_up_to: u32,
     /// Offscreen overscan fill policy (`El::virtual_fill`); defaults to [`VirtualFill::Budgeted`].
     #[doc(hidden)] pub fill_mode: VirtualFill,
     /// App-supplied accessibility set position callback (`El::virtual_row_set_pos`), invoked
@@ -430,25 +430,31 @@ impl VirtualList {
         changed
     }
 
-    #[doc(hidden)] pub fn set_keep_mounted_up_to(&mut self, cap: usize) -> bool {
-        let changed = self.keep_mounted_up_to != cap;
-        self.keep_mounted_up_to = cap;
-        if changed {
-            self.layout_gen = self.layout_gen.wrapping_add(1);
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn set_keep_mounted_up_to(&mut self, cap: u32) -> bool {
+        if self.keep_mounted_up_to == cap {
+            return false;
         }
-        changed
+        self.keep_mounted_up_to = cap;
+        self.layout_gen = self.layout_gen.wrapping_add(1);
+        true
     }
 
     /// Whether `keep_mounted_up_to` is active for this list (`cap > 0 && logical_items <= cap`).
-    #[inline]
-    #[doc(hidden)] pub fn keeps_all_mounted(&self) -> bool {
-        self.keeps_all_mounted_for(self.logical_item_count())
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn keeps_all_mounted(&self) -> bool {
+        let cap = self.keep_mounted_up_to;
+        cap != 0 && self.logical_item_count() <= cap as usize
     }
 
     /// Whether `keep_mounted_up_to` applies to `total_items` (`cap > 0 && total_items <= cap`).
-    #[inline]
-    #[doc(hidden)] pub fn keeps_all_mounted_for(&self, total_items: usize) -> bool {
-        self.keep_mounted_up_to > 0 && total_items <= self.keep_mounted_up_to
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn keeps_all_mounted_for(&self, total_items: usize) -> bool {
+        let cap = self.keep_mounted_up_to;
+        cap != 0 && total_items <= cap as usize
     }
 
     #[doc(hidden)] pub fn set_fill_mode(&mut self, mode: VirtualFill) -> bool {

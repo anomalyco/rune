@@ -111,7 +111,7 @@ impl VirtualListUndo {
     grid_full_rows: Option<Rc<[GridFullRow]>>,
     grid_avail_w: f32,
     overscan_override: Option<(f32, f32)>,
-    keep_mounted_up_to: usize,
+    keep_mounted_up_to: u32,
     fill_mode: VirtualFill,
     set_pos: Option<RowSetPos>,
     row_labels: Option<RowLabels>,

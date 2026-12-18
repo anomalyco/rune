@@ -165,3 +165,72 @@ fn virtualize_keep_mounted_up_to_matches_cap_contract() {
     assert_eq!(count_mounted_rows(&rt), 10);
     assert_eq!(rt.state.visible, Some(0..10));
 }
+
+#[test]
+fn virtual_keep_mounted_up_to_toggles_zero_to_cap_and_back() {
+    struct S {
+        cap: usize,
+        visible: Option<Range<usize>>,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let list = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                200,
+                ROW_H,
+                |_: &S, i| Cow::Owned(format!("km-{i}")),
+                |_: &S, i| el().w_full().h(ROW_H).child(text(format!("row {i}"))),
+            )
+            .virtual_row_heights(|_: &S, _| ROW_H)
+            .virtual_overscan(0.0, 0.0)
+            .virtual_keep_mounted_up_to(s.cap)
+            .on_visible_rows(|s: &mut S, r| {
+                s.visible = Some(r);
+                false
+            });
+        col().w_full().h_full().child(
+            col()
+                .key("vp")
+                .w_full()
+                .h(VIEW_H)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(list),
+        )
+    }
+
+    let mut rt = Runtime::new(
+        S {
+            cap: 0,
+            visible: None,
+        },
+        view,
+        (600.0, VIEW_H),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+    assert_eq!(count_mounted_rows(&rt), 10);
+    assert_eq!(rt.state.visible, Some(0..10));
+
+    rt.update(|_, tx| {
+        tx.scroll_to_instant("vp", 0.0, 50.0 * ROW_H);
+    });
+    settle(&mut rt);
+    assert_eq!(count_mounted_rows(&rt), 10);
+    assert_eq!(rt.state.visible, Some(50..60));
+
+    // 0 -> 200 expands to all 200 mounted rows while keeping on_visible_rows strictly viewport-only.
+    rt.update(|s, _| s.cap = 200);
+    settle(&mut rt);
+    assert_eq!(count_mounted_rows(&rt), 200);
+    assert_eq!(rt.state.visible, Some(50..60));
+
+    // 200 -> 0 shrinks cleanly back to the normal 10-row overscan window.
+    rt.update(|s, _| s.cap = 0);
+    settle(&mut rt);
+    assert_eq!(count_mounted_rows(&rt), 10);
+    assert_eq!(rt.state.visible, Some(50..60));
+}

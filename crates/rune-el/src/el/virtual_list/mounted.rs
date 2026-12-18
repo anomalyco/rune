@@ -237,7 +237,7 @@ impl VirtualList {
     #[doc(hidden)] pub fn select_with(&mut self, offset: f64, pinned: bool, budget: SelectBudget<'_>, committing: bool) {
         let max = self.camera_max_offset();
         let offset = if pinned { max } else if self.nested && self.passed { offset } else { offset.min(max) };
-        if self.keeps_all_mounted() {
+        if self.keep_mounted_up_to != 0 && self.keeps_all_mounted() {
             let disable = pinned || self.passed || !self.anchors_at(offset);
             self.anchor_offset = (!disable).then_some(offset);
             self.anchor = if disable { None } else { self.anchor_at(offset) };

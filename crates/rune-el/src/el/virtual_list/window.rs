@@ -140,7 +140,7 @@ impl VirtualList {
     /// The rows within the overscan around `offset`: rows ending at or before its start go,
     /// rows starting before its end stay.
     #[doc(hidden)] pub fn overscan(&self, offset: f64) -> (usize, usize) {
-        if self.keeps_all_mounted() {
+        if self.keep_mounted_up_to != 0 && self.keeps_all_mounted() {
             return (0, self.row_count());
         }
         let (pad, vp) = (self.pad_start_f64(), f64::from(self.viewport));
@@ -186,7 +186,10 @@ impl VirtualList {
         let rows = self.row_count();
         if rows == 0 { return false; }
         let cur = self.mounted_row_range();
-        if self.keeps_all_mounted() && (cur.start > 0 || cur.end < rows) {
+        if self.keep_mounted_up_to != 0
+            && self.keeps_all_mounted()
+            && (cur.start > 0 || cur.end < rows)
+        {
             return true;
         }
         if pinned {

@@ -155,7 +155,7 @@ impl std::ops::DerefMut for ElCold {
     /// [`El::virtual_overscan`](crate::El::virtual_overscan), clamped `(overscan, edge)` in viewports.
     #[doc(hidden)] pub virtual_overscan: Option<(f32, f32)>,
     /// [`El::virtual_keep_mounted_up_to`](crate::El::virtual_keep_mounted_up_to); `0` disables.
-    #[doc(hidden)] pub virtual_keep_mounted_up_to: usize,
+    #[doc(hidden)] pub virtual_keep_mounted_up_to: u32,
     /// [`El::virtual_fill`](crate::El::virtual_fill), offscreen overscan fill policy.
     #[doc(hidden)] pub virtual_fill: crate::el::VirtualFill,
     /// [`El::virtual_row_heights`](crate::El::virtual_row_heights).

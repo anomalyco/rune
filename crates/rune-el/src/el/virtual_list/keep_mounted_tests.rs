@@ -1,6 +1,6 @@
 use super::*;
 
-fn make_list(count: usize, cap: usize, overscan: Option<(f32, f32)>) -> VirtualList {
+fn make_list(count: usize, cap: u32, overscan: Option<(f32, f32)>) -> VirtualList {
     let mut v = VirtualList {
         viewport: 800.0,
         indexed: true,
@@ -123,4 +123,27 @@ fn keep_mounted_up_to_falls_back_above_cap_and_updates_on_cap_toggle() {
     empty.select_with(0.0, false, SelectBudget::None, true);
     assert_eq!(empty.range, 0..0);
     assert_eq!(empty.overscan_fill(), OverscanFill::Settled);
+}
+
+#[test]
+fn keep_mounted_up_to_uses_logical_count_during_prefix_bootstrap_and_clamps_u32() {
+    let mut v = make_list(12, 200, clamp_virtual_overscan(0.0, 0.0));
+    v.prefix_bootstrap = Some(PrefixBootstrap {
+        total_items: 300,
+        tail_extent: 0.0,
+        append_probes: None,
+    });
+    assert_eq!(v.logical_item_count(), 300);
+    assert!(!v.keeps_all_mounted());
+    let shown = HashSet::default();
+    v.select_with(0.0, false, SelectBudget::UnpinnedFirst(&shown), true);
+    assert_eq!(
+        v.range,
+        0..10,
+        "prefix-bootstrapped 12/300 list above cap 200 must mount only the 10 visible rows"
+    );
+    assert!(!v.needs_mounted_window(0.0, false));
+
+    let clamped = crate::el::col().virtual_keep_mounted_up_to(usize::MAX);
+    assert_eq!(clamped.cold.virtual_keep_mounted_up_to, u32::MAX);
 }

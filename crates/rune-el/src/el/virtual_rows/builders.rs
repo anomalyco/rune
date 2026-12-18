@@ -314,7 +314,7 @@ impl El {
     /// count exceeds `cap`, the list reverts to its normal overscan window. When active, all
     /// `0..count` items mount in one pass regardless of [`El::virtual_fill`]; mounted offscreen
     /// rows behave like overscanned rows in layout and accessibility (including any `rune-a11y`
-    /// scroll-clipping filter and offscreen state).
+    /// scroll-clipping filter and offscreen state). Values above `u32::MAX` clamp to `u32::MAX`.
     ///
     /// ```
     /// # use rune::{GrowthSpec, ScrollSpec, col, text};
@@ -334,7 +334,7 @@ impl El {
     /// # ;
     /// ```
     pub fn virtual_keep_mounted_up_to(mut self, cap: usize) -> Self {
-        self.cold_mut().virtual_keep_mounted_up_to = cap;
+        self.cold_mut().virtual_keep_mounted_up_to = u32::try_from(cap).unwrap_or(u32::MAX);
         self
     }
 

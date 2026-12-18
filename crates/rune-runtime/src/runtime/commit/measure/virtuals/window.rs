@@ -237,7 +237,7 @@ impl Measurement<'_> {
                 && raw_scroll_offset == 0.0
                 && !force_all
                 && !eager_fill
-                && !v.keeps_all_mounted_for(rows.count)
+                && (v.keep_mounted_up_to == 0 || !v.keeps_all_mounted_for(rows.count))
                 && !is_rtl
                 && !scroll_ctx.resize_proportion
                 && !has_pending_scroll_request
@@ -280,7 +280,7 @@ impl Measurement<'_> {
                 && !held
                 && !force_all
                 && !eager_fill
-                && !v.keeps_all_mounted_for(rows.count)
+                && (v.keep_mounted_up_to == 0 || !v.keeps_all_mounted_for(rows.count))
                 && !is_rtl
                 && !scroll_ctx.resize_proportion
                 && !has_pending_scroll_request
@@ -640,11 +640,25 @@ impl Measurement<'_> {
         // A live-only check's commit keeps the rows mounted now while they still cover the
         // viewport, as skipping the commit would: re-picking the overscan for a viewport that
         // changed since would build rows the handler had nothing to do with.
-        v.prefix_bootstrap = None;
+        // Preserve the true logical item count while `needs_window` / `select_with` evaluate
+        // `keeps_all_mounted()` during prefix bootstrap, keeping `tail_extent == 0.0` until
+        // `after_f64` accounting runs below so `camera_max_offset()` stays unchanged.
+        v.prefix_bootstrap = if v.keep_mounted_up_to != 0 && prefix_bootstrapped && !force_all {
+            source.map(|rows| crate::el::virtual_list::PrefixBootstrap {
+                total_items: rows.count,
+                tail_extent: 0.0,
+                append_probes: None,
+            })
+        } else {
+            None
+        };
         if self.hold_windows && !restored && same && !sole_changed && !overscan_changed && !keep_changed && !fill_changed && !sticky_changed && !grid_cols_changed && !heights_changed && !estimates_changed && self.pass.spreads_rows() && !force_all && !v.needs_window(offset, pinned) {
             v.hold(offset, pinned);
         } else {
             v.select_with(offset, pinned, budget, self.committing);
+        }
+        if v.keep_mounted_up_to != 0 {
+            v.prefix_bootstrap = None;
         }
         if prefix_bootstrapped && !force_all && let Some(rows) = source {
             let full_rows = if v.grid_cols > 0 {
