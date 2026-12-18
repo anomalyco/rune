@@ -3,7 +3,6 @@
 //! tracking/hidden-axis caches, deferred PUA/on-demand font tracking, and pending invalidation
 //! effects consumed by [`crate::TextSystem`].
 
-use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -146,7 +145,7 @@ pub struct FontState {
     /// Localized and alternate family-name aliases mapping into `self.fonts`.
     pub family_aliases: FamilyAliases,
     /// Installed families looked up by name (`load_installed`), lowercase.
-    pub installed: HashSet<String>,
+    pub installed: FxHashSet<String>,
     /// Raw CSS family lists already resolved by `load_installed` (non-emoji mode).
     pub installed_lists: FxHashSet<String>,
     #[cfg(any(test, feature = "test-hooks"))]

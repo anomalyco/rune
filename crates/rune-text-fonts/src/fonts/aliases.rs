@@ -12,9 +12,10 @@
 //! names in `Collection` always take precedence over aliases.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
+
+use rune_core::fx::FxHashMap;
 
 use crate::fonts::css::FontFamilyName;
 
@@ -59,14 +60,15 @@ pub fn eq_ignore_case_with_lower(s: &str, raw: &str, non_ascii_lower: Option<&st
 }
 
 struct SharedAliasTable {
-    map: HashMap<String, String>,
+    map: FxHashMap<Box<str>, Arc<str>>,
     gauge: procwatch::Lease,
 }
 
-fn alias_map_heap_bytes(map: &HashMap<String, String>) -> usize {
-    let table = map.capacity() * (std::mem::size_of::<(String, String)>() + 1);
-    let strings: usize = map.iter().map(|(k, v)| k.capacity() + v.capacity()).sum();
-    table + strings
+fn alias_map_heap_bytes(map: &FxHashMap<Box<str>, Arc<str>>) -> usize {
+    let table = map.capacity() * (std::mem::size_of::<(Box<str>, Arc<str>)>() + 1);
+    // Canonical `Arc<str>` values are cloned from `FontCollection` and already counted there.
+    let keys: usize = map.keys().map(|k| k.len()).sum();
+    table + keys
 }
 
 struct SharedAliases {
@@ -84,13 +86,15 @@ pub struct FamilyAliases {
 
 #[derive(Clone)]
 enum FamilyAliasesInner {
-    Private(HashMap<String, String>),
+    Private(FxHashMap<Box<str>, Arc<str>>),
     Shared(Arc<SharedAliases>),
 }
 
 impl Default for FamilyAliases {
     fn default() -> Self {
-        Self { inner: FamilyAliasesInner::Private(HashMap::new()) }
+        Self {
+            inner: FamilyAliasesInner::Private(FxHashMap::default()),
+        }
     }
 }
 
@@ -103,7 +107,7 @@ impl FamilyAliases {
             inner: FamilyAliasesInner::Shared(Arc::new(SharedAliases {
                 count: AtomicUsize::new(0),
                 by_lower: RwLock::new(SharedAliasTable {
-                    map: HashMap::new(),
+                    map: FxHashMap::default(),
                     gauge: procwatch::Lease::empty(&crate::fonts::FONTS_GAUGE),
                 }),
             })),
@@ -179,7 +183,7 @@ impl FamilyAliases {
         &mut self,
         data: &[u8],
         index: u32,
-        canonical: &str,
+        canonical: &Arc<str>,
         canonical_lower: &str,
         scratch: &mut String,
     ) {
@@ -250,7 +254,7 @@ impl FamilyAliases {
         })
     }
 
-    fn insert(&mut self, alias: &str, canonical: &str, canonical_lower: &str) -> bool {
+    fn insert(&mut self, alias: &str, canonical: &Arc<str>, canonical_lower: &str) -> bool {
         with_lowercase(alias, |key| {
             if key.is_empty() || key == canonical_lower {
                 return false;
@@ -260,7 +264,7 @@ impl FamilyAliases {
                     if map.contains_key(key) {
                         return false;
                     }
-                    map.insert(key.to_owned(), canonical.to_owned());
+                    map.insert(Box::from(key), Arc::clone(canonical));
                     true
                 }
                 FamilyAliasesInner::Shared(shared) => {
@@ -268,7 +272,7 @@ impl FamilyAliases {
                     if table.map.contains_key(key) {
                         return false;
                     }
-                    table.map.insert(key.to_owned(), canonical.to_owned());
+                    table.map.insert(Box::from(key), Arc::clone(canonical));
                     shared.count.store(table.map.len(), Ordering::Release);
                     if procwatch::gauges_enabled() {
                         let bytes = alias_map_heap_bytes(&table.map);
@@ -314,19 +318,23 @@ impl FamilyAliases {
             return Cow::Borrowed(name);
         }
         with_lowercase(name, |lower| match &self.inner {
-            FamilyAliasesInner::Private(map) => map
-                .get(lower)
-                .map(|s| Cow::Borrowed(s.as_str()))
-                .unwrap_or(Cow::Borrowed(name)),
-            FamilyAliasesInner::Shared(shared) => shared
-                .by_lower
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .map
-                .get(lower)
-                .cloned()
-                .map(Cow::Owned)
-                .unwrap_or(Cow::Borrowed(name)),
+            FamilyAliasesInner::Private(map) => {
+                Cow::Borrowed(map.get(lower).map_or(name, AsRef::as_ref))
+            }
+            FamilyAliasesInner::Shared(shared) => {
+                // Drop the read lock before allocating the owned `String`.
+                let canonical = shared
+                    .by_lower
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .map
+                    .get(lower)
+                    .cloned();
+                match canonical {
+                    Some(s) => Cow::Owned(String::from(&*s)),
+                    None => Cow::Borrowed(name),
+                }
+            }
         })
     }
 
@@ -345,9 +353,10 @@ impl FamilyAliases {
                 for entry in &mut families {
                     if let FontFamilyName::Named(name) = entry
                         && collection.family_id(name.as_ref()).is_none()
-                        && let Some(canonical) = with_lowercase(name.as_ref(), |lower| map.get(lower))
+                        && let Some(canonical) =
+                            with_lowercase(name.as_ref(), |lower| map.get(lower).map(AsRef::as_ref))
                     {
-                        *name = Cow::Borrowed(canonical.as_str());
+                        *name = Cow::Borrowed(canonical);
                     }
                 }
             }
@@ -365,7 +374,7 @@ impl FamilyAliases {
                                 .cloned()
                         })
                     {
-                        *name = Cow::Owned(canonical);
+                        *name = Cow::Owned(String::from(&*canonical));
                     }
                 }
             }
