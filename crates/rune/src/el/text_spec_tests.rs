@@ -813,3 +813,83 @@ fn settled_multiline_text_input_ime_lifecycle_retains_shaped_paragraphs_and_secu
         );
     }
 }
+
+#[test]
+fn acquire_snapshot_is_uncertified_and_inplace_mutation_does_not_reuse_stale_hash() {
+    use crate::el::InputSpec;
+    use crate::text::ParagraphLayout;
+    use crate::{El, TextEdit, TextStyle};
+
+    std::thread::spawn(|| {
+        InputSpec::clear_pool();
+        let style = TextStyle::new(14.0, 400.0);
+        let model = TextEdit::new("alpha beta gamma\nsecond line");
+        let orig_hash = TextEdit::hash_bytes(model.text.as_bytes());
+        let want_hash = TextEdit::hash_bytes(b"Zlpha beta gamma\nsecond line");
+        assert_ne!(want_hash, orig_hash);
+
+        let check_snapshot = |mut snap: Box<InputSpec>, label: &str| {
+            assert_eq!(
+                snap.edit.certified_text_hash(),
+                None,
+                "{label}: acquire_snapshot must return an uncertified snapshot"
+            );
+            let before = (
+                snap.edit.text.as_ptr(),
+                snap.edit.text.capacity(),
+                snap.edit.text.len(),
+                snap.edit.content_revision(),
+            );
+            snap.edit.text.replace_range(0..1, "Z");
+            assert_eq!(
+                (
+                    snap.edit.text.as_ptr(),
+                    snap.edit.text.capacity(),
+                    snap.edit.text.len(),
+                    snap.edit.content_revision(),
+                ),
+                before,
+                "{label}: same-length replace_range must stay in place"
+            );
+            assert_eq!(snap.edit.certified_text_hash(), None);
+
+            let el = snap.into_text_input(style);
+            let inp = el.cold.input.as_deref().expect("input spec");
+            assert_eq!(
+                inp.edit.certified_text_hash(),
+                Some(want_hash),
+                "{label}: into_text_input must hash mutated bytes live"
+            );
+            assert_eq!(
+                ParagraphLayout::hint_content_hash(inp.edit.text.as_str()),
+                Some(want_hash),
+                "{label}: paragraph hint must record mutated hash, not stale hash"
+            );
+        };
+
+        // Fresh snapshot path.
+        check_snapshot(InputSpec::acquire_snapshot(&model), "fresh");
+
+        // Pooled snapshot path (seed a recycled certified snapshot first).
+        let mut seed = InputSpec::acquire_snapshot(&model);
+        assert_eq!(seed.edit.certify_text_hash(), orig_hash);
+        InputSpec::recycle_box(model.model_id(), seed);
+        assert_eq!(InputSpec::pool_len(), 1);
+        check_snapshot(InputSpec::acquire_snapshot(&model), "pooled");
+
+        // Owned path still clears a stale certified tag after in-place same-length mutation.
+        let mut owned = model.view_snapshot_certified();
+        assert_eq!(owned.certified_text_hash(), Some(orig_hash));
+        owned.text.replace_range(0..1, "Z");
+        let owned_el = El::text_input_owned(owned, style);
+        let owned_inp = owned_el.cold.input.as_deref().expect("owned input spec");
+        assert_eq!(owned_inp.edit.certified_text_hash(), Some(want_hash));
+        assert_eq!(
+            ParagraphLayout::hint_content_hash(owned_inp.edit.text.as_str()),
+            Some(want_hash)
+        );
+        InputSpec::clear_pool();
+    })
+    .join()
+    .unwrap();
+}

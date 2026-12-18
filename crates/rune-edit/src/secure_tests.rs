@@ -281,3 +281,164 @@ fn wipe_zeroes_full_capacity_including_spare_tail() {
     let raw = unsafe { std::slice::from_raw_parts(ptr, cap) };
     assert!(raw.iter().all(|&b| b == 0), "wipe must zero 100% of allocated capacity");
 }
+
+#[test]
+fn certified_snapshot_hashes_match_xxh64_and_invalidate_on_mutation_or_reallocation() {
+    // Known RFC 8878 seed-0 XXH64 test vectors.
+    assert_eq!(TextEdit::hash_bytes(b""), 0xEF46_DB37_51D8_E999);
+    assert_eq!(TextEdit::hash_bytes(b"abc"), 0x44BC_2CF5_AD77_0999);
+    assert_eq!(TextEdit::hash_bytes(b"hello"), 0x26C7_827D_889F_6DA3);
+
+    // Streaming split across every 0..=96 byte length matches one-shot hash.
+    let sample: Vec<u8> = (0u8..96)
+        .map(|i| i.wrapping_mul(41).wrapping_add(13))
+        .collect();
+    for len in 0..=sample.len() {
+        let slice = &sample[..len];
+        let want = TextEdit::hash_bytes(slice);
+        for split in 0..=len {
+            let mut h = TextHasher::new();
+            h.update(&slice[..split]);
+            h.update(&slice[split..]);
+            assert_eq!(h.finish(), want, "len={len} split={split}");
+        }
+    }
+
+    // Small (<= 32 KiB) unedited snapshot certifies on the one-shot path with exact-fit capacity.
+    let small = TextEdit::new("small plain text");
+    let small_snap = small.view_snapshot_certified();
+    assert_eq!(small_snap.text.capacity(), small_snap.text.len());
+    assert_eq!(
+        small_snap.certified_text_hash(),
+        Some(TextEdit::hash_bytes(b"small plain text"))
+    );
+
+    // Large chunked (> 32 KiB) snapshot with multibyte UTF-8 straddling the 16 KiB boundary.
+    let mut initial = String::from("A");
+    initial.push_str(&"日本語🙂abcde\n".repeat(4000));
+    assert!(initial.len() > 64 * 1024);
+    let mut model = TextEdit::new(initial);
+    let snap = model.view_snapshot_certified();
+    assert_eq!(
+        snap.text.capacity(),
+        snap.text.len(),
+        "unedited snapshot stays exact-fit"
+    );
+    let h0 = TextEdit::hash_bytes(model.text.as_bytes());
+    assert_eq!(snap.certified_text_hash(), Some(h0));
+    assert!(model.view_snapshot().certified_text_hash().is_none());
+
+    // Cloning, reassigning same-length buffer, reserving capacity, pushing, editing, clearing, or
+    // resetting for pool reuse must all invalidate the certified tag.
+    let cloned = snap.clone();
+    assert!(
+        cloned.certified_text_hash().is_none(),
+        "clone gets a new ptr and drops certified tag"
+    );
+
+    let mut reassigned = model.view_snapshot_certified();
+    let replacement = "x".repeat(reassigned.text.len());
+    reassigned.text = replacement;
+    assert!(
+        reassigned.certified_text_hash().is_none(),
+        "same-length reassignment changes ptr"
+    );
+
+    let mut grown = model.view_snapshot_certified();
+    grown.text.reserve(4096);
+    assert!(
+        grown.certified_text_hash().is_none(),
+        "capacity change invalidates certified tag"
+    );
+
+    let mut pushed = model.view_snapshot_certified();
+    pushed.text.push('!');
+    assert!(
+        pushed.certified_text_hash().is_none(),
+        "length change invalidates certified tag"
+    );
+
+    let mut cleared = model.view_snapshot_certified();
+    cleared.clear_certified_text_hash();
+    assert!(cleared.certified_text_hash().is_none());
+
+    let mut edited = model.view_snapshot_certified();
+    edited.insert("!");
+    assert!(edited.certified_text_hash().is_none());
+
+    // Controlled splice preserves bounded large slack on view_snapshot_certified and matches
+    // last_edit.new_hash on both fresh and pooled refreshes.
+    model.set_selection(0, 1);
+    model.insert("Z");
+    let h1 = model.last_edit().expect("last_edit after insert").new_hash;
+    assert_eq!(h1, TextEdit::hash_bytes(model.text.as_bytes()));
+    let edited_snap = model.view_snapshot_certified();
+    assert_eq!(
+        edited_snap.text.capacity(),
+        non_secure_snapshot_capacity(model.text.len())
+    );
+    assert_eq!(edited_snap.certified_text_hash(), Some(h1));
+
+    let mut pooled = model.view_snapshot();
+    assert!(pooled.reset_for_non_secure_pool());
+    assert!(pooled.certified_text_hash().is_none());
+    model.refresh_view_snapshot_certified_into(&mut pooled);
+    assert_eq!(pooled.certified_text_hash(), Some(h1));
+
+    // In-place same-length direct write leaves revision/ptr/len intact; certified refresh must
+    // still hash live bytes and never return the stale last_edit hash.
+    let rev = model.content_revision();
+    let ptr = model.text.as_ptr();
+    let len = model.text.len();
+    model.text.replace_range(0..1, "Q");
+    assert_eq!(
+        (
+            model.content_revision(),
+            model.text.as_ptr(),
+            model.text.len()
+        ),
+        (rev, ptr, len)
+    );
+    model.refresh_view_snapshot_certified_into(&mut pooled);
+    let h2 = pooled
+        .certified_text_hash()
+        .expect("certified after direct overwrite");
+    assert_eq!(h2, TextEdit::hash_bytes(model.text.as_bytes()));
+    assert_ne!(h2, h1);
+
+    // Empty, secure, and secure-destination snapshots stay uncertified.
+    assert!(
+        TextEdit::new("")
+            .view_snapshot_certified()
+            .certified_text_hash()
+            .is_none()
+    );
+    let sec = TextEdit::new("secret").secure();
+    assert!(
+        sec.view_snapshot_certified()
+            .certified_text_hash()
+            .is_none()
+    );
+    let mut sec_dst = TextEdit::new("old-secret").secure();
+    model.refresh_view_snapshot_certified_into(&mut sec_dst);
+    assert!(sec_dst.certified_text_hash().is_none());
+    assert!(!sec_dst.is_secure());
+
+    // Active IME preedit and display transforms stay uncertified (not direct-display).
+    let mut composing = TextEdit::new("hello");
+    let _ = composing.ime(&Ime::Preedit("n".into(), Some((0, 1)), Vec::new()));
+    assert!(
+        composing
+            .view_snapshot_certified()
+            .certified_text_hash()
+            .is_none()
+    );
+    let mut concealed = TextEdit::new("hello");
+    concealed.set_concealed(vec![0..2]);
+    assert!(
+        concealed
+            .view_snapshot_certified()
+            .certified_text_hash()
+            .is_none()
+    );
+}

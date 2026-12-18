@@ -663,7 +663,12 @@ impl TextEdit {
             );
             (base_len, base_hash, display_hash, at, removed, inserted, s.into_boxed_str())
         };
-        self.content_rev.set_certified_hash(base_len, base_hash);
+        self.content_rev.set_certified_hash(
+            self.text.as_ptr().addr(),
+            self.text.capacity(),
+            base_len,
+            base_hash,
+        );
         Some(PreeditDisplay {
             text,
             base_hash,

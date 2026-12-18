@@ -399,114 +399,19 @@ impl TextEdit {
     }
 }
 
-const SPLICE_FX_K: u64 = 0x517c_c1b7_2722_0a95;
-
-#[inline]
-fn splice_fx_step(h: u64, word: u64) -> u64 {
-    (h.rotate_left(5) ^ word).wrapping_mul(SPLICE_FX_K)
-}
-
-#[derive(Clone, Copy)]
-struct FxPartial {
-    h: u64,
-    rem: [u8; 8],
-    rem_len: usize,
-}
-
-impl FxPartial {
-    #[inline]
-    fn from_aligned(h: u64) -> Self {
-        Self { h, rem: [0; 8], rem_len: 0 }
-    }
-
-    #[inline]
-    fn push(&mut self, mut src: &[u8]) {
-        if self.rem_len > 0 {
-            let take = (8 - self.rem_len).min(src.len());
-            self.rem[self.rem_len..self.rem_len + take].copy_from_slice(&src[..take]);
-            self.rem_len += take;
-            src = &src[take..];
-            if self.rem_len == 8 {
-                self.h = splice_fx_step(self.h, u64::from_le_bytes(self.rem));
-                self.rem_len = 0;
-            }
-        }
-        let (chunks, tail) = src.as_chunks::<8>();
-        for &c in chunks {
-            self.h = splice_fx_step(self.h, u64::from_le_bytes(c));
-        }
-        if !tail.is_empty() {
-            self.rem[..tail.len()].copy_from_slice(tail);
-            self.rem_len = tail.len();
-        }
-    }
-
-    /// Consumes at most `(8 - self.rem_len) & 7` leading bytes from `suffix` so `self.rem_len == 0`
-    /// unless `suffix` is exhausted first, returning the remaining suffix bytes.
-    #[inline]
-    fn align_with<'a>(&mut self, suffix: &'a [u8]) -> &'a [u8] {
-        if self.rem_len == 0 {
-            return suffix;
-        }
-        let take = (8 - self.rem_len).min(suffix.len());
-        self.rem[self.rem_len..self.rem_len + take].copy_from_slice(&suffix[..take]);
-        self.rem_len += take;
-        if self.rem_len == 8 {
-            self.h = splice_fx_step(self.h, u64::from_le_bytes(self.rem));
-            self.rem_len = 0;
-        }
-        &suffix[take..]
-    }
-
-    #[inline]
-    fn finish(mut self, total_len: usize) -> u64 {
-        if self.rem_len > 0 {
-            self.rem[self.rem_len..].fill(0);
-            self.h = splice_fx_step(self.h, u64::from_le_bytes(self.rem));
-        }
-        splice_fx_step(self.h, total_len as u64)
-    }
-}
-
-/// Computes `(fx_hash(bytes), fx_hash(bytes[..a] ++ s ++ bytes[b..]))` in one shared-prefix pass
-/// plus one ILP-interleaved pass over the shared suffix `bytes[b..]`, avoiding two sequential
-/// passes over the suffix while still hashing live bytes (detecting out-of-band writes to
-/// `pub TextEdit.text`). Bit-for-bit identical to independent [`secure::fx_hash_bytes`] calls.
+/// Computes `(hash(bytes), hash(bytes[..a] ++ s ++ bytes[b..]))` in one shared-prefix pass by
+/// cloning the streaming 4-lane `XXH64` state at `a`, while still hashing live bytes (detecting
+/// out-of-band writes to `pub TextEdit.text`). Bit-for-bit identical to independent
+/// [`secure::fx_hash_bytes`] calls.
 #[inline]
 pub(crate) fn fx_hash_splice_pair(bytes: &[u8], a: usize, b: usize, s: &[u8]) -> (u64, u64) {
-    let prefix_aligned = a & !7;
-    let h_prefix = secure::fx_hash_aligned_prefix(&bytes[..prefix_aligned]);
-    let old_len = bytes.len();
-    let new_len = old_len - (b - a) + s.len();
-    let suffix = &bytes[b..];
-
-    let mut pa = FxPartial::from_aligned(h_prefix);
-    pa.push(&bytes[prefix_aligned..b]);
-    let suf_a = pa.align_with(suffix);
-
-    let mut pb = FxPartial::from_aligned(h_prefix);
-    pb.push(&bytes[prefix_aligned..a]);
-    pb.push(s);
-    let suf_b = pb.align_with(suffix);
-
-    if pa.rem_len == 0 && pb.rem_len == 0 {
-        let (chunks_a, _) = suf_a.as_chunks::<8>();
-        let (chunks_b, _) = suf_b.as_chunks::<8>();
-        let (mut ha, mut hb) = (pa.h, pb.h);
-        for (&ca, &cb) in chunks_a.iter().zip(chunks_b) {
-            ha = splice_fx_step(ha, u64::from_le_bytes(ca));
-            hb = splice_fx_step(hb, u64::from_le_bytes(cb));
-        }
-        let done = chunks_a.len().min(chunks_b.len()) * 8;
-        return (
-            secure::fx_hash_from_prefix(ha, &suf_a[done..], old_len),
-            secure::fx_hash_from_prefix(hb, &suf_b[done..], new_len),
-        );
-    }
-
-    pa.push(suf_a);
-    pb.push(suf_b);
-    (pa.finish(old_len), pb.finish(new_len))
+    let mut h_old = secure::TextHasher::new();
+    h_old.update(&bytes[..a]);
+    let mut h_new = h_old;
+    h_old.update(&bytes[a..]);
+    h_new.update(s);
+    h_new.update(&bytes[b..]);
+    (h_old.finish(), h_new.finish())
 }
 
 #[cfg(test)]
@@ -580,14 +485,28 @@ mod fast_path_tests {
 
     #[test]
     fn fx_hash_splice_pair_matches_independent_full_hashes_across_all_alignments() {
-        let base: Vec<u8> = (0u8..96).map(|i| i.wrapping_mul(37).wrapping_add(11)).collect();
-        let rep: Vec<u8> = (0u8..25).map(|i| i.wrapping_mul(53).wrapping_add(7)).collect();
-        for &len in &[0usize, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 96] {
+        let base: Vec<u8> = (0u8..128)
+            .map(|i| i.wrapping_mul(37).wrapping_add(11))
+            .collect();
+        let rep: Vec<u8> = (0u8..33)
+            .map(|i| i.wrapping_mul(53).wrapping_add(7))
+            .collect();
+        for &len in &[
+            0usize, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 96, 128,
+        ] {
             let src = &base[..len];
             let expected_old = secure::fx_hash_bytes(src);
-            for a in (0..=len).step_by(if len > 20 { 5 } else { 1 }) {
-                for b in [a, (a + 1).min(len), (a + 7).min(len), (a + 8).min(len), len] {
-                    for &rlen in &[0usize, 1, 3, 7, 8, 9, 16, 25] {
+            for a in (0..=len).step_by(if len > 40 { 7 } else { 1 }) {
+                for b in [
+                    a,
+                    (a + 1).min(len),
+                    (a + 7).min(len),
+                    (a + 8).min(len),
+                    (a + 31).min(len),
+                    (a + 32).min(len),
+                    len,
+                ] {
+                    for &rlen in &[0usize, 1, 3, 7, 8, 9, 16, 25, 31, 32, 33] {
                         let s = &rep[..rlen];
                         let mut spliced = Vec::with_capacity(len - (b - a) + rlen);
                         spliced.extend_from_slice(&src[..a]);

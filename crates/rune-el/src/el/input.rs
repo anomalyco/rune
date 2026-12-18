@@ -100,11 +100,11 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         crate::text::edit::hints::evict_model_edit_hints(model_id);
         Box::new(InputSpec::new(edit.view_snapshot(), model_flags))
     } else if let Some(mut pooled) = InputSpec::take_pooled(edit.model_id()) {
-        edit.refresh_view_snapshot_into(&mut pooled.edit);
+        edit.refresh_view_snapshot_certified_into(&mut pooled.edit);
         pooled.model_flags = model_flags; pooled.selectable = false;
         pooled
     } else {
-        Box::new(InputSpec::new(edit.view_snapshot(), model_flags))
+        Box::new(InputSpec::new(edit.view_snapshot_certified(), model_flags))
     };
     // An app may have assigned `edit.text` directly: clamp stale marks, blocks and caret to it.
     spec.edit.set_single_line(false);
@@ -643,6 +643,7 @@ impl El {
             t.wrap = true;
             t.set_wrap_anywhere(edit.is_secure());
             t.redacted = edit.is_secure();
+            edit.clear_certified_text_hash();
             t.sync_input_content(&mut edit);
             if edit.is_byte_order() {
                 t.set_dir(TextDir::ByteOrder);
@@ -671,6 +672,10 @@ impl InputSpec {
     /// Acquires a pooled [`InputSpec`] view snapshot for `edit` (non-secure) or allocates a fresh
     /// unpooled snapshot (secure or pool miss), capturing [`InputModelFlags`] before any view
     /// mutation and matching [`text_input`]'s exact pool and eviction invariants.
+    ///
+    /// Leaves the returned snapshot uncertified because `edit.text` is publicly mutable before
+    /// [`Self::into_text_input`]; in-place same-length writes would otherwise keep the previous
+    /// `(ptr, capacity, len)` and revision and feed a stale hash into paragraph layout.
     #[doc(hidden)]
     pub fn acquire_snapshot(edit: &TextEdit) -> Box<Self> {
         crate::el::used::mark_edit();
