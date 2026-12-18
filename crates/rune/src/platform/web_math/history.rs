@@ -242,15 +242,34 @@ pub(crate) enum UrlSyncOutcome {
 #[cfg(any(target_arch = "wasm32", test))]
 type UrlSyncFn = std::rc::Rc<dyn Fn(&str, bool) -> UrlSyncOutcome>;
 
+#[cfg(any(target_arch = "wasm32", test))]
+const MAX_DEFERRED_POPSTATES: usize = 64;
+
+#[cfg(any(target_arch = "wasm32", test))]
+struct UrlSyncHost {
+    id: u64,
+    sync: UrlSyncFn,
+    pending_popstates: Vec<std::rc::Rc<str>>,
+}
+
 /// Multi-host URL sync registry shared across the primary web app and every mounted sibling
-/// island. Tracks `(url, is_popstate)` on the pending deferred entry so a deferred browser
-/// `popstate` is not downgraded into a silent programmatic URL sync on flush.
+/// island. Programmatic and `hashchange` deferrals collapse into `pending_url`, while each host
+/// queues its own deferred `popstate` URLs in FIFO order so repeated or distinct `popstate` events
+/// are preserved without double-firing unborrowed sibling islands.
 #[cfg(any(target_arch = "wasm32", test))]
 #[derive(Default)]
 pub(crate) struct UrlSyncHub {
     next_id: u64,
-    hosts: Vec<(u64, UrlSyncFn)>,
-    pending_url: Option<(std::rc::Rc<str>, bool)>,
+    hosts: Vec<UrlSyncHost>,
+    pending_url: Option<std::rc::Rc<str>>,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn cap_popstates(queue: &mut Vec<std::rc::Rc<str>>) {
+    if queue.len() > MAX_DEFERRED_POPSTATES {
+        let drop_n = queue.len() - MAX_DEFERRED_POPSTATES;
+        queue.drain(..drop_n);
+    }
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -263,16 +282,21 @@ impl UrlSyncHub {
     ) -> u64 {
         self.next_id = self.next_id.wrapping_add(1).max(1);
         let id = self.next_id;
-        self.hosts.push((id, std::rc::Rc::new(sync)));
+        self.hosts.push(UrlSyncHost {
+            id,
+            sync: std::rc::Rc::new(sync),
+            pending_popstates: Vec::new(),
+        });
         id
     }
 
-    /// Removes a host sync hook when its `LocationWatch` drops.
+    /// Removes a host sync hook and any queued deferred `popstate` URLs when its
+    /// `LocationWatch` drops.
     pub(crate) fn unregister(&mut self, id: u64) {
-        self.hosts.retain(|(entry_id, _)| *entry_id != id);
+        self.hosts.retain(|entry| entry.id != id);
     }
 
-    /// Clears all host registrations and any pending deferred URL on event-loop teardown.
+    /// Clears all host registrations and any pending deferred URLs on event-loop teardown.
     pub(crate) fn clear(&mut self) {
         self.hosts.clear();
         self.pending_url = None;
@@ -285,42 +309,108 @@ impl UrlSyncHub {
         let Some(url_rc) = set_live_page_url(Some(url)) else {
             return false;
         };
-        Self::notify_cell(hub, url_rc, false)
+        Self::notify_programmatic_cell(hub, url_rc)
     }
 
-    /// Updates the shared live page URL cell and latches a deferred sync wake when a location
-    /// callback arrived while its `Running` cell was already borrowed, promoting/preserving
-    /// `is_popstate` across coalesced pending entries so `popstate` is never dropped.
-    pub(crate) fn defer_cell(hub: &std::cell::RefCell<Self>, url: &str, is_popstate: bool) -> bool {
+    /// Updates the shared live page URL cell and latches a deferred sync wake when a
+    /// non-`popstate` location callback arrived while its `Running` cell was already borrowed.
+    pub(crate) fn defer_cell(hub: &std::cell::RefCell<Self>, url: &str) -> bool {
+        let Some(url_rc) = set_live_page_url(Some(url)) else {
+            return false;
+        };
+        hub.borrow_mut().pending_url = Some(url_rc);
+        true
+    }
+
+    /// Updates the shared live page URL cell and appends `url` to `host_id`'s deferred `popstate`
+    /// queue (preserving multiplicity and order while bounded to the newest entries).
+    pub(crate) fn defer_popstate_cell(
+        hub: &std::cell::RefCell<Self>,
+        host_id: u64,
+        url: &str,
+    ) -> bool {
         let Some(url_rc) = set_live_page_url(Some(url)) else {
             return false;
         };
         let mut h = hub.borrow_mut();
-        let popstate = is_popstate || h.pending_url.as_ref().is_some_and(|(_, p)| *p);
-        h.pending_url = Some((url_rc, popstate));
+        let Some(host) = h.hosts.iter_mut().find(|entry| entry.id == host_id) else {
+            return false;
+        };
+        host.pending_popstates.push(url_rc);
+        cap_popstates(&mut host.pending_popstates);
         true
     }
 
-    /// Flushes any deferred URL synchronization using the latest live URL so an older deferred
-    /// wake can never regress a newer navigation. Returns `true` if a host is still borrowed.
+    /// Flushes queued per-host `popstate` events in FIFO order, then any deferred programmatic URL
+    /// synchronization using the latest live URL. Returns `true` if a host is still borrowed.
     pub(crate) fn flush_cell(hub: &std::cell::RefCell<Self>) -> bool {
-        let Some((pending, is_popstate)) = hub.borrow_mut().pending_url.take() else {
-            return false;
+        let (pending_url, popstate_batch) = {
+            let mut h = hub.borrow_mut();
+            let pending_url = h.pending_url.take();
+            let mut batch = Vec::new();
+            for host in &mut h.hosts {
+                if !host.pending_popstates.is_empty() {
+                    batch.push((
+                        host.id,
+                        host.sync.clone(),
+                        std::mem::take(&mut host.pending_popstates),
+                    ));
+                }
+            }
+            (pending_url, batch)
         };
-        let target = live_page_url().unwrap_or(pending);
-        Self::notify_cell(hub, target, is_popstate)
+        if pending_url.is_none() && popstate_batch.is_empty() {
+            return false;
+        }
+        let mut gone = Vec::new();
+        let mut restore: Vec<(u64, Vec<std::rc::Rc<str>>)> = Vec::new();
+        let mut deferred = false;
+        for (id, sync, popstates) in popstate_batch {
+            let mut iter = popstates.into_iter();
+            while let Some(url_rc) = iter.next() {
+                match sync(url_rc.as_ref(), true) {
+                    UrlSyncOutcome::Synced => {}
+                    UrlSyncOutcome::Deferred => {
+                        deferred = true;
+                        let mut rem = Vec::with_capacity(1 + iter.len());
+                        rem.push(url_rc);
+                        rem.extend(iter);
+                        restore.push((id, rem));
+                        break;
+                    }
+                    UrlSyncOutcome::Gone => {
+                        gone.push(id);
+                        break;
+                    }
+                }
+            }
+        }
+        if !gone.is_empty() || !restore.is_empty() {
+            let mut h = hub.borrow_mut();
+            if !gone.is_empty() {
+                h.hosts.retain(|entry| !gone.contains(&entry.id));
+            }
+            for (id, rem) in restore {
+                if let Some(host) = h.hosts.iter_mut().find(|entry| entry.id == id) {
+                    host.pending_popstates.splice(0..0, rem);
+                    cap_popstates(&mut host.pending_popstates);
+                }
+            }
+        }
+        if let Some(pending) = pending_url {
+            let target = live_page_url().unwrap_or(pending);
+            deferred |= Self::notify_programmatic_cell(hub, target);
+        }
+        deferred
     }
 
-    fn notify_cell(
-        hub: &std::cell::RefCell<Self>,
-        url_rc: std::rc::Rc<str>,
-        is_popstate: bool,
-    ) -> bool {
-        let snapshot = hub.borrow().hosts.clone();
+    fn notify_programmatic_cell(hub: &std::cell::RefCell<Self>, url_rc: std::rc::Rc<str>) -> bool {
+        let snapshot: Vec<(u64, UrlSyncFn)> =
+            hub.borrow().hosts.iter().map(|entry| (entry.id, entry.sync.clone())).collect();
         let mut gone = Vec::new();
         let mut deferred = false;
         for (id, sync) in snapshot {
-            match sync(url_rc.as_ref(), is_popstate) {
+            match sync(url_rc.as_ref(), false) {
                 UrlSyncOutcome::Deferred => deferred = true,
                 UrlSyncOutcome::Synced => {}
                 UrlSyncOutcome::Gone => gone.push(id),
@@ -328,14 +418,11 @@ impl UrlSyncHub {
         }
         let mut h = hub.borrow_mut();
         if !gone.is_empty() {
-            h.hosts.retain(|(id, _)| !gone.contains(id));
+            h.hosts.retain(|entry| !gone.contains(&entry.id));
         }
         if deferred {
-            let popstate = is_popstate || h.pending_url.as_ref().is_some_and(|(_, p)| *p);
-            h.pending_url = Some((live_page_url().unwrap_or(url_rc), popstate));
-        } else if live_page_url().as_deref() == Some(url_rc.as_ref())
-            && !h.pending_url.as_ref().is_some_and(|(_, p)| *p)
-        {
+            h.pending_url = Some(live_page_url().unwrap_or(url_rc));
+        } else if live_page_url().as_deref() == Some(url_rc.as_ref()) {
             h.pending_url = None;
         }
         deferred

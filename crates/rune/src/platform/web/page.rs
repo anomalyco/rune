@@ -189,11 +189,22 @@ pub(super) fn sync_url(href: &str) {
     }
 }
 
-/// Latches `href` for deferred synchronization when a location event arrived while a host's
-/// `Running` cell was already borrowed.
-pub(super) fn defer_url_sync(href: &str, is_popstate: bool) {
+/// Latches `href` for deferred synchronization when a non-`popstate` location event arrived while
+/// a host's `Running` cell was already borrowed.
+pub(super) fn defer_url_sync(href: &str) {
     let deferred = URL_SYNC.with(|hub| {
-        crate::platform::web_history::UrlSyncHub::defer_cell(hub, href, is_popstate)
+        crate::platform::web_history::UrlSyncHub::defer_cell(hub, href)
+    });
+    if deferred {
+        wake_url_sync();
+    }
+}
+
+/// Queues a deferred `popstate` `href` for the borrowed host `sync_id` so multiple events are
+/// preserved in order without double-firing unborrowed sibling hosts.
+pub(super) fn defer_popstate(sync_id: u64, href: &str) {
+    let deferred = URL_SYNC.with(|hub| {
+        crate::platform::web_history::UrlSyncHub::defer_popstate_cell(hub, sync_id, href)
     });
     if deferred {
         wake_url_sync();

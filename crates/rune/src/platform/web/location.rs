@@ -2,11 +2,7 @@
 //! [`Running`].
 
 use crate::platform::web::app::WebAppExt as _;
-use std::{
-    cell::{Cell, RefCell},
-    rc::{Rc, Weak},
-    sync::Arc,
-};
+use std::{cell::RefCell, rc::Weak, sync::Arc};
 
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use rune_window::window::Window;
@@ -27,29 +23,6 @@ pub(super) struct LocationWatch {
 impl LocationWatch {
     pub(super) fn start(running: Weak<RefCell<Option<Running>>>, window: Arc<Window>) -> Self {
         let (cb_running, cb_window) = (running.clone(), window.clone());
-        let deferred_popstate = Rc::new(Cell::new(false));
-        let cb_deferred_popstate = deferred_popstate.clone();
-        let cb = Closure::<dyn FnMut(String, bool)>::new(move |href: String, is_popstate: bool| {
-            if super::panic_hook::is_panicked() { return; }
-            crate::platform::web_history::set_live_page_url(Some(&href));
-            let Some(running) = cb_running.upgrade() else { return };
-            let _web_turn = rune_window::platform::web::enter_web_external_turn();
-            let Ok(mut running) = running.try_borrow_mut() else {
-                if is_popstate && !href.is_empty() {
-                    cb_deferred_popstate.set(true);
-                }
-                page::defer_url_sync(&href, is_popstate);
-                return;
-            };
-            if let Some(r) = &mut *running {
-                let _island = r.panic_target.enter();
-                let _phase = super::panic_hook::enter_phase(crate::PanicPhase::Handler);
-                if r.on_location_change(&href, is_popstate) {
-                    r.request_redraw(&cb_window);
-                }
-            }
-        });
-        let dispose = platform::watch_location(cb.as_ref().unchecked_ref());
         let sync_id = page::register_url_sync(move |href, is_popstate| {
             if super::panic_hook::is_panicked() {
                 return UrlSyncOutcome::Gone;
@@ -65,14 +38,13 @@ impl LocationWatch {
                 return UrlSyncOutcome::Deferred;
             };
             let _island = r.panic_target.enter();
-            let deliver_popstate = is_popstate && deferred_popstate.replace(false);
-            let phase = if deliver_popstate {
+            let phase = if is_popstate {
                 crate::PanicPhase::Handler
             } else {
                 crate::PanicPhase::Update
             };
             let _phase = super::panic_hook::enter_phase(phase);
-            let redraw = if deliver_popstate {
+            let redraw = if is_popstate {
                 r.on_location_change(href, true)
             } else {
                 r.sync_programmatic_url(href)
@@ -82,6 +54,28 @@ impl LocationWatch {
             }
             UrlSyncOutcome::Synced
         });
+        let cb = Closure::<dyn FnMut(String, bool)>::new(move |href: String, is_popstate: bool| {
+            if super::panic_hook::is_panicked() { return; }
+            crate::platform::web_history::set_live_page_url(Some(&href));
+            let Some(running) = cb_running.upgrade() else { return };
+            let _web_turn = rune_window::platform::web::enter_web_external_turn();
+            let Ok(mut running) = running.try_borrow_mut() else {
+                if is_popstate {
+                    page::defer_popstate(sync_id, &href);
+                } else {
+                    page::defer_url_sync(&href);
+                }
+                return;
+            };
+            if let Some(r) = &mut *running {
+                let _island = r.panic_target.enter();
+                let _phase = super::panic_hook::enter_phase(crate::PanicPhase::Handler);
+                if r.on_location_change(&href, is_popstate) {
+                    r.request_redraw(&cb_window);
+                }
+            }
+        });
+        let dispose = platform::watch_location(cb.as_ref().unchecked_ref());
         let cleanup_dispose = dispose.clone();
         let _panic_cleanup = super::panic_hook::register_cleanup(move || {
             page::unregister_url_sync(sync_id);
