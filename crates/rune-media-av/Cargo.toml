@@ -42,7 +42,8 @@ web-audio = ["dep:js-sys", "dep:wasm-bindgen", "dep:web-sys"]
 # and upload decoded video frames into a pooled `Rgba8Unorm` GPU texture via
 # `Queue::copy_external_image_to_texture` (WebGPU and WebGL2). Off (for example with
 # `default-features = false`), `SurfaceRenderer` stays uninhabited, `video.wgsl` and the
-# video-only `web-sys` bindings are omitted, and `Kind::Video` fails as unsupported (enabling
+# `rune-media-av`'s direct `web-sys/HtmlVideoElement` feature is omitted (`rune-gpu` still enables
+# `HtmlVideoElement` transitively on `wasm32-unknown-unknown`), and `Kind::Video` fails as unsupported (enabling
 # `web-audio` alone keeps `<audio>` playback). No effect on native.
 web-video = ["web-audio", "rune-media-surface/web-video", "web-sys?/HtmlVideoElement"]
 # Enable runtime WGSL compilation/validation via `rune-wgsl` and `rune-gpu/wgsl-compiler` (implied by `default`).

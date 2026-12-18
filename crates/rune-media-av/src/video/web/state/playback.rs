@@ -368,7 +368,10 @@ pub(in crate::video::web) fn next_due(c: &Control, rvfc_supported: bool, now: In
 }
 
 /// Applies a rejected `play()` promise outcome to `Control`, guarded by `playing`.
-/// Returns `true` if state changed and callers should settle/wake listeners.
+/// On `Pause`, sets `Run::Paused` (so a pre-metadata rejection cancels primed playback, stays
+/// `PlayerState::Loading` with `autoplay_blocked == true`, and lands paused in `PlayerState::Ready`
+/// once metadata arrives without retrying). Returns `true` if state changed and callers should
+/// settle/wake listeners.
 pub(in crate::video::web) fn apply_play_error(c: &mut Control, action: PlayErrorAction) -> bool {
     match action {
         PlayErrorAction::Ignore => false,

@@ -293,9 +293,12 @@ impl Player {
     /// Whether the browser rejected the most recent [`play`](Self::play) attempt due to autoplay
     /// policy (`NotAllowedError`).
     ///
-    /// On web, playback pauses back into [`PlayerState::Ready`] (keeping the media element alive)
+    /// On web, playback pauses (keeping the media element alive) without retrying automatically
     /// so a later [`play`](Self::play) inside a user gesture can retry without recreating the
-    /// player. Cleared on [`play`](Self::play), [`pause`](Self::pause), [`seek`](Self::seek),
+    /// player: when metadata is loaded the state is [`PlayerState::Ready`]; when rejected before
+    /// metadata arrives the state remains [`PlayerState::Loading`] with `autoplay_blocked() == true`
+    /// and transitions to [`PlayerState::Ready`] (still paused and blocked) once metadata lands.
+    /// Cleared on [`play`](Self::play), [`pause`](Self::pause), [`seek`](Self::seek),
     /// [`seek_fast`](Self::seek_fast), or failure. Always `false` off web.
     pub fn autoplay_blocked(&self) -> bool {
         #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio"))]
