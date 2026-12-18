@@ -164,6 +164,7 @@ pub(super) fn run_with_cache(
                     if at >= phase_tiles.len() { break; }
                     for &t in &phase_tiles[at..(at + chunk).min(phase_tiles.len())] {
                         let t = t as usize;
+                        #[cfg(not(target_arch = "wasm32"))]
                         let began = rune_core::time::now();
                         painter.tile = painter.tile_rect(t as u32 % bins.cols, t as u32 / bins.cols);
                         if phase == 0 && !bins.covered[t] {
@@ -192,7 +193,10 @@ pub(super) fn run_with_cache(
                             }
                             painter.depth = 0;
                         }
-                        painter.stats.slowest_tile_ns = painter.stats.slowest_tile_ns.max(super::ns(began.elapsed()));
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            painter.stats.slowest_tile_ns = painter.stats.slowest_tile_ns.max(super::ns(began.elapsed()));
+                        }
                     }
                 }
                 let Painter { occ_row_mask, active_occ, breaks, segs, .. } = painter;
@@ -459,7 +463,7 @@ impl Painter<'_, '_> {
                 {
                     self.inset_blurred(i, r, &clip);
                 } else {
-                    self.shaded(i, Kind::Inset, r, &clip, None);
+                    self.inset_sharp(i, r, &clip);
                 }
             }
             Some(Kind::Dashed) => {
@@ -487,22 +491,26 @@ impl Painter<'_, '_> {
         let gradient_row = kind == Kind::Gradient && i.params[0] <= 0.0;
         let (dither, srgb_blend) = (self.dither_on(), self.scene.srgb_blend);
         let dither_grad_span = gradient_row && dither && i.fill != i.uv;
+        let radial_row = kind == Kind::Radial && !dither && i.uv[2] == 0.0 && i.uv[0] == 0.0 && (i.rect[0] + i.rect[2] * 0.5).is_finite();
         let segs = self.segments(r, solid, clip);
         for (y, seg) in row_segments(&segs, r[1]..r[3]) {
             if seg.vis.is_empty() { continue; }
             let py = y as f32 + 0.5;
             let row_alpha = seg.row_alpha(clip, py);
             if row_alpha <= 0.0 { continue; }
+            if kind == Kind::Radial && shade::linear_row_outside(i, py, r[0] as f32 + 0.5, r[2] as f32 - 0.5) { continue; }
             let (whole, (ia, ib)) = (seg.whole, seg.solid);
+            let radial_span = radial_row && ib > ia;
             let c = if gradient_row {
                 let t = ((py - i.rect[1]) / i.rect[3].max(1.0)).clamp(0.0, 1.0);
                 std::array::from_fn(|ch| i.fill[ch] * (1.0 - t) + i.uv[ch] * t)
+            } else if radial_span {
+                shade::radial(i, [ia as f32 + 0.5, py], true, false, srgb_blend)
             } else { i.fill };
             let span_c = if row_alpha == 1.0 { c } else { c.map(|v| v * row_alpha) };
-            if kind == Kind::Radial && shade::linear_row_outside(i, py, r[0] as f32 + 0.5, r[2] as f32 - 0.5) { continue; }
             for (va, vb) in seg.vis.iter() {
                 for x in va..ia.clamp(va, vb) { self.pixel(i, kind, clip, whole, row_alpha, x, y); }
-                if kind == Kind::Radial {
+                if kind == Kind::Radial && !radial_row {
                     // A gradient's colour moves along the span; only its coverage is whole there.
                     for x in ia.max(va)..ib.min(vb) {
                         let c = shade::radial(i, [x as f32 + 0.5, py], true, dither, srgb_blend);
@@ -510,6 +518,8 @@ impl Painter<'_, '_> {
                             self.put(x, y, if row_alpha == 1.0 { c } else { c.map(|v| v * row_alpha) });
                         }
                     }
+                } else if radial_span {
+                    if c != [0.0; 4] { self.put_span(ia.max(va), ib.min(vb), y, span_c); }
                 } else if dither_grad_span {
                     let (sa, sb) = (ia.max(va), ib.min(vb));
                     if sb > sa {

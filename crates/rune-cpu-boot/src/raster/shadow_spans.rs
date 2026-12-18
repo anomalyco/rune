@@ -1,5 +1,7 @@
 //! Span-accelerated CPU rasterization for `Kind::Shadow` (with cutout-hole skipping and flat
-//! exterior rows) and blurred `Kind::Inset` (`params[2] >= INSET_SHARP_SIGMA`).
+//! exterior rows), blurred `Kind::Inset` (`params[2] >= INSET_SHARP_SIGMA`), and sharp
+//! `Kind::Inset` (`params[2] < INSET_SHARP_SIGMA`, skipping hollow lit interiors and span-filling
+//! collapsed boxes).
 //!
 //! Every skip and flat span is gated by an exact pixel-centre proof so output bytes match
 //! per-pixel `shade::boxes` evaluation bit for bit.
@@ -10,7 +12,15 @@ use super::Painter;
 use super::segments::{centres, row_segments};
 use super::super::bin::{Solid, TILE_W, intersect};
 use super::super::shade::{self, Clip};
-use rune_paint::{Instance, corner_extent, shader_consts};
+use rune_paint::{Instance, Kind, corner_extent, shader_consts};
+
+/// Whether `v` is an exact multiple of `1/16` small enough that subtractions against pixel centres
+/// (`x + 0.5`) and the `p ± 0.5` bounds in `shade::box_cov`'s `r == 0.0` branch stay exact in
+/// `f32`, avoiding 1-ULP rounding below `1.0` near `2^k - 0.5`.
+#[inline]
+fn dyadic_16(v: f32) -> bool {
+    v.abs() <= 131_072.0 && (v * 16.0).fract() == 0.0
+}
 
 /// Conservative ULP margin so float rounding in `p - center` never admits a boundary pixel of an
 /// AA ring into a skipped or fast-filled interior span.
@@ -264,6 +274,104 @@ impl Painter<'_, '_> {
                     if a > 0.0 {
                         self.put(x, y, c.map(|v| v * a));
                     }
+                }
+            }
+        }
+        self.segs = segs;
+    }
+
+    /// A sharp `KIND_INSET` (`i.params[2] < INSET_SHARP_SIGMA`): when the inner box collapses
+    /// (`spread >= half` with zeroed inner radii so `lit == 0.0` everywhere), delegates the provable
+    /// outer interior to `shaded`'s constant-fill span fast path; otherwise skips the provably lit
+    /// hollow interior (`lit == 1.0`, so `1.0 - clamp01(lit) == 0.0`), leaving only the perimeter
+    /// ring for `shade::boxes`. Falls back to unskipped `shaded` on non-finite or non-exact inputs.
+    pub(super) fn inset_sharp(&mut self, i: &Instance, r: [u32; 4], clip: &Clip) {
+        let spread = i.params[0];
+        let [ox, oy, _, _] = i.uv;
+        let [rx, ry, rw, rh] = i.rect;
+        let half = [rw * 0.5, rh * 0.5];
+        let center = [rx + half[0], ry + half[1]];
+        let edges = [rx, ry, rx + rw, ry + rh];
+        let ih = [(half[0] - spread).max(0.0), (half[1] - spread).max(0.0)];
+        let inner_center = [center[0] + ox, center[1] + oy];
+        let inner_edges = [
+            inner_center[0] - ih[0],
+            inner_center[1] - ih[1],
+            inner_center[0] + ih[0],
+            inner_center[1] + ih[1],
+        ];
+        if !(i.params[2] < shader_consts::INSET_SHARP_SIGMA
+            && rw > 0.0
+            && rh > 0.0
+            && spread.is_finite()
+            && ox.is_finite()
+            && oy.is_finite()
+            && i.rect.iter().all(|v| v.is_finite())
+            && i.radii.iter().all(|v| v.is_finite())
+            && i.fill.iter().all(|v| v.is_finite())
+            && edges.iter().all(|v| v.is_finite())
+            && center.iter().all(|v| v.is_finite())
+            && inner_edges.iter().all(|v| v.is_finite())
+            && inner_center.iter().all(|v| v.is_finite()))
+        {
+            return self.shaded(i, Kind::Inset, r, clip, None);
+        }
+        if i.fill == [0.0; 4] {
+            return;
+        }
+        let inner_radii = i.radii.map(|rad| (rad.abs() - spread).max(0.0).copysign(rad));
+        let outer_max = edges.into_iter().fold(0.0f32, |a, v| a.max(v.abs()));
+        if ih[0] == 0.0 || ih[1] == 0.0 {
+            let outer_exact = inner_radii == [0.0; 4]
+                && (i.radii.iter().all(|&rad| rad != 0.0)
+                    || (dyadic_16(center[0]) && dyadic_16(center[1]) && outer_max <= 131_072.0));
+            let solid = outer_exact.then(|| Solid {
+                edges,
+                radii: safe_solid_radii(i.radii, edges),
+                inset: 0.5 + ulp_pad(edges),
+            });
+            return self.shaded(i, Kind::Inset, r, clip, solid);
+        }
+        let max_c = inner_edges.into_iter().fold(outer_max, |a, v| a.max(v.abs()));
+        let allow_hole = inner_radii.iter().all(|&rad| rad != 0.0)
+            || (dyadic_16(center[0])
+                && dyadic_16(center[1])
+                && dyadic_16(ox)
+                && dyadic_16(oy)
+                && max_c <= 131_072.0)
+            // At depth 0, `box_cov`'s `r == 0.0` 1-ULP rounding below `1.0` stays `<= 2^-10` for
+            // `|qs| <= 8192`, so `fill * (1 - lit) * 255 <= 0.25 <= 0.5` is a no-op in `put`.
+            || (self.depth == 0
+                && ih[0].max(ih[1]) <= 8192.0
+                && i.fill.iter().all(|&v| (0.0..=1.0).contains(&v)));
+        if !allow_hole {
+            return self.shaded(i, Kind::Inset, r, clip, None);
+        }
+        let hole_pad =
+            ulp_pad(inner_edges).max(ulp_pad(edges)).max(ox.abs().max(oy.abs()) * 1e-5);
+        let hole = Solid {
+            edges: inner_edges,
+            radii: safe_solid_radii(inner_radii, inner_edges),
+            inset: 0.5 + hole_pad,
+        };
+        let segs = self.segments(r, None, clip);
+        for (y, seg) in row_segments(&segs, r[1]..r[3]) {
+            if seg.vis.is_empty() {
+                continue;
+            }
+            let py = y as f32 + 0.5;
+            let row_alpha = seg.row_alpha(clip, py);
+            if row_alpha <= 0.0 {
+                continue;
+            }
+            let whole = seg.whole;
+            let (ha, hb) = centres(hole.span(py), r[0], r[2]);
+            for (va, vb) in seg.vis.iter() {
+                for x in va..ha.clamp(va, vb) {
+                    self.pixel(i, Kind::Inset, clip, whole, row_alpha, x, y);
+                }
+                for x in hb.clamp(va, vb)..vb {
+                    self.pixel(i, Kind::Inset, clip, whole, row_alpha, x, y);
                 }
             }
         }

@@ -2,6 +2,8 @@
 //! - `Bins::first` opaque tile coverage on viewport-clipped right/bottom edge tiles
 //! - `Kind::Shadow` cutout-hole skipping & flat exterior rows
 //! - Blurred `Kind::Inset` `ShadowRow` reuse, lit-interior skip & flat exterior spans
+//! - Sharp `Kind::Inset` hollow-interior skip & collapsed constant-fill span fast paths
+//! - Vertical linear `Kind::Radial` row-constant span fast path
 //! - `Kind::Dashed` zero-coverage ring interior/exterior skips (leaving decorations untouched)
 
 use std::f32::consts::FRAC_PI_2;
@@ -13,8 +15,8 @@ use super::shade::{self, Clip};
 use super::{CpuPainter, Report, Scene, Target, paint};
 use rune_image::pixels::ImageAtlas;
 use rune_paint::{
-    Instance, KIND_BACKDROP_BLUR, KIND_DASHED, KIND_INSET, KIND_RECT, KIND_SHADOW, LayerSpec,
-    NO_CLIP, pack_clip_radii, pack_fade,
+    Instance, KIND_BACKDROP_BLUR, KIND_DASHED, KIND_INSET, KIND_RADIAL, KIND_RECT, KIND_SHADOW,
+    LayerSpec, NO_CLIP, pack_clip_radii, pack_fade,
 };
 use rune_text::Atlas;
 
@@ -646,4 +648,224 @@ fn continuous_corner_shadow_hole_exterior_bound_pixel_equivalence() {
         [0; 4],
     );
     assert_matches_ref("300x300 continuous -80 shadow hole at (10.3, 20.01)", &[inst], size, CLEAR);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn radial_inst(
+    rect: [f32; 4],
+    radii: [f32; 4],
+    fill: [f32; 4],
+    border: [f32; 4],
+    t_bounds: [f32; 2],
+    uv: [f32; 4],
+    clip: [f32; 4],
+    fade: [u32; 4],
+) -> Instance {
+    Instance {
+        rect,
+        radii,
+        fill,
+        border,
+        params: [t_bounds[0], KIND_RADIAL, 0.0, t_bounds[1]],
+        uv,
+        clip,
+        fade,
+    }
+}
+
+#[test]
+fn sharp_inset_shadow_hole_skip_and_collapsed_fill_match_reference() {
+    let size = (137, 99);
+    let rclip = [14.0, 10.0, 122.0, 88.0];
+    let rfade = [0, 0, 0, pack_clip_radii(rclip, [14.0, -10.0, 12.0, 8.0])];
+    let sclip = [8.0, 6.0, 129.0, 93.0];
+    let sfade = pack_fade([10.0, 8.0, 12.0, 8.0], sclip, sclip);
+    let cases: &[(&str, Instance)] = &[
+        (
+            "ring_in spread 0.5 rounded",
+            inset_inst([8.0, 6.0, 120.0, 86.0], [8.0; 4], [0.1, 0.12, 0.16, 0.85], 0.5, 0.0, [0.0, 0.0], NO_CLIP, [0; 4]),
+        ),
+        (
+            "ring_in spread 0.5 square",
+            inset_inst([8.0, 6.0, 120.0, 86.0], [0.0; 4], [0.2, 0.1, 0.25, 0.8], 0.5, 0.0, [0.0, 0.0], NO_CLIP, [0; 4]),
+        ),
+        (
+            "asymmetric continuous + circular + offset",
+            inset_inst([10.5, 9.25, 116.0, 80.0], [-14.0, 8.0, -10.0, 0.0], [0.3, 0.15, 0.1, 0.9], 2.0, 0.2, [6.0, -4.0], NO_CLIP, [0; 4]),
+        ),
+        (
+            "tiny sub-pixel radii",
+            inset_inst([12.0, 10.0, 112.0, 78.0], [0.25; 4], [0.15, 0.25, 0.35, 0.75], 0.5, 0.0, [1.0, 1.0], NO_CLIP, [0; 4]),
+        ),
+        (
+            "non-dyadic fractional square origin",
+            inset_inst([10.3, 20.01, 100.0, 60.0], [0.0; 4], [0.5; 4], 0.5, 0.0, [0.0, 0.0], NO_CLIP, [0; 4]),
+        ),
+        (
+            "negative spread square and rounded",
+            inset_inst([10.0, 10.0, 114.0, 76.0], [0.0, 10.0, 0.0, 10.0], [0.4, 0.2, 0.1, 0.8], -4.0, 0.0, [2.0, -3.0], NO_CLIP, [0; 4]),
+        ),
+        (
+            "collapsed spread >= half rounded",
+            inset_inst([8.0, 6.0, 120.0, 86.0], [8.0; 4], [0.2, 0.3, 0.5, 0.8], 80.0, 0.0, [0.0, 0.0], NO_CLIP, [0; 4]),
+        ),
+        (
+            "collapsed spread 1e4 square",
+            inset_inst([8.0, 6.0, 120.0, 86.0], [0.0; 4], [0.15, 0.4, 0.2, 0.9], 1.0e4, 0.0, [0.0, 0.0], NO_CLIP, [0; 4]),
+        ),
+        (
+            "collapsed non-dyadic square fallback",
+            inset_inst([10.3, 20.01, 100.0, 60.0], [0.0; 4], [0.5; 4], 80.0, 0.0, [0.0, 0.0], NO_CLIP, [0; 4]),
+        ),
+        (
+            "collapsed half with oversized circular radii",
+            inset_inst([40.0, 24.0, 40.0, 40.0], [100.0; 4], [0.6, 0.2, 0.3, 0.9], 20.0, 0.0, [0.0, 0.0], NO_CLIP, [0; 4]),
+        ),
+        (
+            "collapsed half with oversized continuous radii",
+            inset_inst([40.0, 24.0, 40.0, 40.0], [-100.0; 4], [0.2, 0.6, 0.3, 0.9], 20.0, 0.0, [0.0, 0.0], NO_CLIP, [0; 4]),
+        ),
+        (
+            "rounded clip",
+            inset_inst([6.0, 6.0, 124.0, 86.0], [10.0; 4], [0.1, 0.2, 0.4, 0.85], 4.0, 0.0, [3.0, 2.0], rclip, rfade),
+        ),
+        (
+            "soft fade clip",
+            inset_inst([6.0, 6.0, 124.0, 86.0], [8.0; 4], [0.3, 0.2, 0.1, 0.85], 80.0, 0.0, [0.0, 0.0], sclip, sfade),
+        ),
+        (
+            "zero fill",
+            inset_inst([8.0, 8.0, 120.0, 80.0], [8.0; 4], [0.0; 4], 0.5, 0.0, [0.0, 0.0], NO_CLIP, [0; 4]),
+        ),
+        (
+            "negative infinity sigma stays sharp",
+            inset_inst([8.0, 8.0, 120.0, 80.0], [8.0; 4], [0.25, 0.15, 0.45, 0.8], 1.5, f32::NEG_INFINITY, [0.0, 0.0], NO_CLIP, [0; 4]),
+        ),
+    ];
+    for &(label, inst) in cases {
+        assert_matches_ref(label, &[inst], size, CLEAR);
+    }
+
+    // Odd partial-tile viewport with asymmetric continuous corners across midline.
+    let mid = inset_inst([0.0, 0.0, 65.0, 65.0], [-32.5, 0.0, 0.0, 0.0], [0.2, 0.5, 0.8, 0.9], 0.5, 0.0, [0.0, 0.0], NO_CLIP, [0; 4]);
+    assert_matches_ref("sharp inset odd viewport midline", &[mid], (65, 33), CLEAR);
+
+    // Isolated opacity layer (depth > 0), including non-dyadic fractional square fallback.
+    let inner = [
+        inset_inst([8.0, 8.0, 92.0, 60.0], [8.0; 4], [0.3, 0.15, 0.45, 0.9], 0.5, 0.0, [0.0, 0.0], NO_CLIP, [0; 4]),
+        inset_inst([10.3, 20.01, 80.0, 40.0], [0.0; 4], [0.5; 4], 0.5, 0.0, [0.0, 0.0], NO_CLIP, [0; 4]),
+        inset_inst([12.0, 12.0, 80.0, 50.0], [6.0; 4], [0.1, 0.3, 0.5, 0.7], 60.0, 0.0, [0.0, 0.0], NO_CLIP, [0; 4]),
+    ];
+    let lsize = (109, 77);
+    let mut layered = vec![Instance::begin_layer(
+        [0.0, 0.0, lsize.0 as f32, lsize.1 as f32],
+        NO_CLIP,
+        LayerSpec { opacity: 0.65, ..LayerSpec::default() },
+    )];
+    layered.extend_from_slice(&inner);
+    layered.push(Instance::end_layer());
+    let (got, _) = paint_cpu(&layered, lsize, CLEAR, 2);
+    assert_eq!(got, ref_paint_in_layer(&inner, 0.65, NO_CLIP, [0; 4], lsize, CLEAR));
+
+    // Large hollow ring_in skips its interior; collapsed box takes the span fast path.
+    let hollow = inset_inst([4.0, 4.0, 184.0, 120.0], [8.0; 4], [0.1, 0.1, 0.15, 0.8], 0.5, 0.0, [0.0, 0.0], NO_CLIP, [0; 4]);
+    let rep_hollow = assert_matches_ref("large sharp inset skips hollow interior", &[hollow], (192, 128), CLEAR);
+    assert!(
+        rep_hollow.shaded_px < (192 * 128) / 4,
+        "hollow sharp inset interior must be skipped, got shaded_px={}",
+        rep_hollow.shaded_px,
+    );
+    let collapsed = inset_inst([4.0, 4.0, 184.0, 120.0], [8.0; 4], [0.2, 0.3, 0.5, 0.8], 1.0e4, 0.0, [0.0, 0.0], NO_CLIP, [0; 4]);
+    let rep_collapsed = assert_matches_ref("collapsed sharp inset uses span path", &[collapsed], (192, 128), CLEAR);
+    assert!(
+        rep_collapsed.span_px > (192 * 128) / 2,
+        "collapsed sharp inset must span-fill its interior, got span_px={}",
+        rep_collapsed.span_px,
+    );
+}
+
+#[test]
+fn vertical_radial_linear_gradient_row_span_matches_reference() {
+    let size = (139, 97);
+    let rclip = [16.0, 12.0, 124.0, 86.0];
+    let rfade = [0, 0, 0, pack_clip_radii(rclip, [14.0, -10.0, 12.0, 8.0])];
+    let sclip = [8.0, 6.0, 131.0, 91.0];
+    let sfade = pack_fade([0.0, 14.0, 0.0, 14.0], sclip, sclip);
+    let fill = [0.15, 0.25, 0.55, 0.9];
+    let border = [0.85, 0.55, 0.15, 0.9];
+    let cases: &[(&str, Instance)] = &[
+        (
+            "vertical square",
+            radial_inst([8.0, 8.0, 122.0, 80.0], [0.0; 4], fill, border, [0.0, 1.0], [0.0, 1.0 / 80.0, 0.0, 0.0], NO_CLIP, [0; 4]),
+        ),
+        (
+            "vertical reversed rounded",
+            radial_inst([8.0, 8.0, 122.0, 80.0], [12.0, 4.0, 16.0, 0.0], fill, border, [0.0, 1.0], [0.0, -1.0 / 80.0, 0.0, 0.0], NO_CLIP, [0; 4]),
+        ),
+        (
+            "vertical open stops",
+            radial_inst([8.0, 8.0, 122.0, 80.0], [8.0; 4], fill, border, [2.25, 2.75], [0.0, 1.0 / 80.0, 0.0, 0.0], NO_CLIP, [0; 4]),
+        ),
+        (
+            "vertical rounded clip",
+            radial_inst([6.0, 6.0, 126.0, 84.0], [10.0; 4], fill, border, [0.0, 1.0], [0.0, 1.0 / 84.0, 0.0, 0.0], rclip, rfade),
+        ),
+        (
+            "vertical soft fade clip",
+            radial_inst([6.0, 6.0, 126.0, 84.0], [6.0; 4], fill, border, [0.0, 1.0], [0.0, 1.0 / 84.0, 0.0, 0.0], sclip, sfade),
+        ),
+        (
+            "vertical slanted stays exact",
+            radial_inst([12.0, 8.0, 114.0, 80.0], [6.0; 4], fill, border, [0.0, 1.0], [0.0, 1.0 / 80.0, 0.0, -0.25], NO_CLIP, [0; 4]),
+        ),
+        (
+            "vertical zero stops",
+            radial_inst([8.0, 8.0, 122.0, 80.0], [0.0; 4], [0.0; 4], [0.0; 4], [0.0, 1.0], [0.0, 1.0 / 80.0, 0.0, 0.0], NO_CLIP, [0; 4]),
+        ),
+        (
+            "angled linear unchanged",
+            radial_inst([8.0, 8.0, 122.0, 80.0], [8.0; 4], fill, border, [0.0, 1.0], [1.0 / 122.0, 1.0 / 80.0, 0.0, 0.0], NO_CLIP, [0; 4]),
+        ),
+        (
+            "true radial unchanged",
+            radial_inst([8.0, 8.0, 122.0, 80.0], [8.0; 4], fill, border, [0.0, 1.0], [60.0, 40.0, 50.0, 35.0], NO_CLIP, [0; 4]),
+        ),
+    ];
+    for &(label, inst) in cases {
+        assert_matches_ref(label, &[inst], size, CLEAR);
+    }
+
+    // Isolated opacity layer (depth > 0).
+    let inner = [radial_inst([8.0, 8.0, 92.0, 60.0], [8.0; 4], fill, border, [0.0, 1.0], [0.0, 1.0 / 60.0, 0.0, 0.0], NO_CLIP, [0; 4])];
+    let lsize = (109, 77);
+    let mut layered = vec![Instance::begin_layer(
+        [0.0, 0.0, lsize.0 as f32, lsize.1 as f32],
+        NO_CLIP,
+        LayerSpec { opacity: 0.7, ..LayerSpec::default() },
+    )];
+    layered.extend_from_slice(&inner);
+    layered.push(Instance::end_layer());
+    let (got, _) = paint_cpu(&layered, lsize, CLEAR, 2);
+    assert_eq!(got, ref_paint_in_layer(&inner, 0.7, NO_CLIP, [0; 4], lsize, CLEAR));
+
+    // Large vertical linear KIND_RADIAL emits row spans instead of per-pixel shading.
+    let big = radial_inst([4.0, 4.0, 184.0, 120.0], [8.0; 4], fill, border, [0.0, 1.0], [0.0, 1.0 / 120.0, 0.0, 0.0], NO_CLIP, [0; 4]);
+    let rep = assert_matches_ref("large vertical radial uses row spans", &[big], (192, 128), CLEAR);
+    assert!(
+        rep.span_px > (192 * 128) / 2,
+        "vertical KIND_RADIAL interior must use put_span, got span_px={}",
+        rep.span_px,
+    );
+
+    // Dithering stays active when enabled (does not take the flat row-span path).
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+    let dsize = (64, 64);
+    let drad = [radial_inst([0.0, 0.0, 64.0, 64.0], [0.0; 4], [0.10, 0.20, 0.30, 0.80], [0.20, 0.30, 0.40, 0.90], [0.0, 1.0], [0.0, 1.0 / 64.0, 0.0, 0.0], NO_CLIP, [0; 4])];
+    let mut off = vec![0u8; (dsize.0 * dsize.1 * 4) as usize];
+    let mut on = vec![0u8; (dsize.0 * dsize.1 * 4) as usize];
+    let sc_off = Scene::new(&drad, &atlas, &images, dsize, [0.0; 4]).srgb_blend(true);
+    let sc_on = Scene::new(&drad, &atlas, &images, dsize, [0.0; 4]).srgb_blend(true).dither(true);
+    paint(&sc_off, &mut Target::new(&mut off, dsize.0, dsize.1), 1).expect("CPU paints undithered");
+    paint(&sc_on, &mut Target::new(&mut on, dsize.0, dsize.1), 1).expect("CPU paints dithered");
+    assert_ne!(off, on, "vertical KIND_RADIAL must still dither when Scene::dither(true)");
 }
