@@ -1,0 +1,1 @@
+- **Bounded IME context search (`rune-edit`):** Clamped `TextEdit::ime_text` to UTF-8 scalar boundaries of the 1 KiB context window before calling `rfind('\n')` and `find('\n')` (with `saturating_add` on the upper bound), avoiding full-paragraph scans on huge single lines while preserving identical output, selection spans, and secure/preedit exclusions (closes #9695).
