@@ -436,7 +436,7 @@ fn under_placement_omits_slot_clip_path_builds_shield_and_degrades_when_disallow
         .expect("interactive under slot must emit shield clip-path");
     assert_eq!(
         shield,
-        "path(evenodd, 'M0 0H800V600H0Z M20 40H320V240H20Z M20 40H320V76H20Z')"
+        "path(evenodd, 'M0 0H800V600H0Z M20 40H320V228A12 12 0 0 1 308 240H32A12 12 0 0 1 20 228V40Z M20 40H320V76H20Z')"
     );
 
     // Unoccluded rounded under-slot preserves rounded corners on its shield hole.
@@ -568,4 +568,83 @@ fn under_placement_omits_slot_clip_path_builds_shield_and_degrades_when_disallow
         web_under_alpha_target(Backend::Gl, false, CompositeAlphaMode::Opaque, true),
         None
     );
+}
+
+#[test]
+fn under_shield_preserves_rounded_corners_with_occluders_and_overlap() {
+    use super::plan::{build_frame_plan_with_under, build_shield_clip_path};
+    use crate::NativeViewPlacement;
+
+    let slot_a = NativeView::new();
+    let slot_b = NativeView::new();
+    let make_under = |v: &NativeView, rect: [f32; 4], r: f32, occs: Vec<Occluder>| {
+        NativeViewDraw::from_parts(
+            rune_motion::NodeId(2),
+            v.id(),
+            rect,
+            None,
+            r,
+            false,
+            1.0,
+            NativeViewPlacement::Under,
+            false,
+            true,
+            occs,
+            v.downgrade(),
+            None,
+        )
+    };
+    let parse_nonzero_rects = |s: &str| -> Vec<[f64; 4]> {
+        let inner = s
+            .strip_prefix("path(nonzero, '")
+            .and_then(|t| t.strip_suffix("')"))
+            .unwrap_or_else(|| panic!("expected nonzero path, got {s}"));
+        inner
+            .split('M')
+            .skip(1)
+            .map(|seg| {
+                let (x0, rest) = seg.trim().split_once(' ').unwrap();
+                let (y0, rest) = rest.split_once('H').unwrap();
+                let (x1, rest) = rest.split_once('V').unwrap();
+                let (y1, _) = rest.split_once('H').unwrap();
+                [x0.parse().unwrap(), y0.parse().unwrap(), x1.parse().unwrap(), y1.parse().unwrap()]
+            })
+            .collect()
+    };
+    let in_shield = |rects: &[[f64; 4]], x: f64, y: f64| {
+        rects.iter().any(|r| x >= r[0] && x <= r[2] && y >= r[1] && y <= r[3])
+    };
+
+    // 1. Centered occluder touching no corners keeps all four rounded arcs in `evenodd`.
+    let pill = Occluder::from_parts([120.0, 120.0, 80.0, 32.0], [16.0; 4], false, 0.9, None);
+    let centered = [make_under(&slot_a, [20.0, 40.0, 300.0, 200.0], 12.0, vec![pill])];
+    let c_plans = build_frame_plan_with_under(&centered, 1.0, 0.0, true);
+    let c_shield = build_shield_clip_path(&centered, &c_plans, 1.0, 0.0, [800.0, 600.0]).unwrap();
+    assert!(c_shield.starts_with("path(evenodd, "));
+    assert_eq!(c_shield.matches("A12 12 0 0 1").count(), 4);
+
+    // 2. Occluder partially overlapping a rounded corner falls back to conservative `nonzero`
+    //    that shields all four visually opaque corners without parity inversion.
+    let badge = Occluder::from_parts([4.0, 4.0, 20.0, 12.0], [0.0; 4], false, 0.9, None);
+    let partial = [make_under(&slot_a, [0.0, 0.0, 120.0, 100.0], 12.0, vec![badge])];
+    let p_plans = build_frame_plan_with_under(&partial, 1.0, 0.0, true);
+    let p_shield = build_shield_clip_path(&partial, &p_plans, 1.0, 0.0, [400.0, 300.0]).unwrap();
+    let p_rects = parse_nonzero_rects(&p_shield);
+    for (cx, cy) in [(1.0, 1.0), (119.0, 1.0), (119.0, 99.0), (1.0, 99.0), (10.0, 10.0)] {
+        assert!(in_shield(&p_rects, cx, cy), "corner/badge ({cx}, {cy}) must stay shielded: {p_shield}");
+    }
+    assert!(!in_shield(&p_rects, 60.0, 50.0), "uncovered interior must stay clickable");
+
+    // 3. Overlapping rounded under-slots keep their exposed outer corners shielded in `nonzero`.
+    let overlap = [
+        make_under(&slot_a, [0.0, 0.0, 120.0, 100.0], 12.0, Vec::new()),
+        make_under(&slot_b, [80.0, 0.0, 120.0, 100.0], 12.0, Vec::new()),
+    ];
+    let o_plans = build_frame_plan_with_under(&overlap, 1.0, 0.0, true);
+    let o_shield = build_shield_clip_path(&overlap, &o_plans, 1.0, 0.0, [400.0, 100.0]).unwrap();
+    let o_rects = parse_nonzero_rects(&o_shield);
+    for (cx, cy) in [(1.0, 1.0), (1.0, 99.0), (199.0, 1.0), (199.0, 99.0)] {
+        assert!(in_shield(&o_rects, cx, cy), "outer corner ({cx}, {cy}) must stay shielded: {o_shield}");
+    }
+    assert!(!in_shield(&o_rects, 100.0, 50.0), "uncovered overlap center must stay clickable");
 }

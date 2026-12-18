@@ -392,6 +392,96 @@ fn clip_cutout_to_bounds(
     Some(ClipCutout { rect: [x0, y0, w, h], radii })
 }
 
+fn corner_box(rect: [f64; 4], corner: usize, r: f64) -> [f64; 4] {
+    let [x0, y0, w, h] = rect;
+    match corner {
+        0 => [x0, y0, r, r],
+        1 => [x0 + w - r, y0, r, r],
+        2 => [x0 + w - r, y0 + h - r, r, r],
+        _ => [x0, y0 + h - r, r, r],
+    }
+}
+
+fn rects_overlap_strict(a: [f64; 4], b: [f64; 4]) -> bool {
+    a[0] < b[0] + b[2] && a[0] + a[2] > b[0] && a[1] < b[1] + b[3] && a[1] + a[3] > b[1]
+}
+
+fn cutout_covers_rect(c: &ClipCutout, b: [f64; 4]) -> bool {
+    let [cx, cy, cw, ch] = c.rect;
+    if b[0] < cx || b[1] < cy || b[0] + b[2] > cx + cw || b[1] + b[3] > cy + ch {
+        return false;
+    }
+    c.radii
+        .iter()
+        .enumerate()
+        .all(|(idx, &cr)| cr <= 0.0 || !rects_overlap_strict(corner_box(c.rect, idx, cr), b))
+}
+
+/// Returns per-corner radii safe to emit on a disjoint `evenodd` hole without inverting parity in
+/// any rounded corner spandrel, or `None` when an occluder partially overlaps a rounded corner
+/// (requiring the conservative `nonzero` fallback).
+fn resolve_evenodd_radii(
+    rect: [f64; 4],
+    radii: [f64; 4],
+    cutouts: &[ClipCutout],
+) -> Option<[f64; 4]> {
+    let mut out = radii;
+    for (idx, &rad) in radii.iter().enumerate() {
+        if rad <= 0.0 {
+            continue;
+        }
+        let cb = corner_box(rect, idx, rad);
+        let (mut touched, mut covered) = (false, false);
+        for c in cutouts {
+            if !rects_overlap_strict(c.rect, cb) {
+                continue;
+            }
+            touched = true;
+            if cutout_covers_rect(c, cb) {
+                covered = true;
+                break;
+            }
+        }
+        if touched {
+            if covered {
+                out[idx] = 0.0;
+            } else {
+                return None;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Appends conservative axis-aligned L-bar pairs covering the full circular corner spandrel
+/// `bbox(rect) \ rounded(rect, radii)` so `nonzero` shield fallbacks never leak clicks through
+/// visually opaque rounded corners.
+fn push_corner_spandrel_shields(out: &mut Vec<ClipCutout>, rect: [f64; 4], radii: [f64; 4]) {
+    let [x0, y0, w, h] = rect;
+    let (x1, y1) = (x0 + w, y0 + h);
+    let factor = 1.0 - std::f64::consts::FRAC_1_SQRT_2;
+    let mut push = |r: [f64; 4]| {
+        if r[2] > 0.0 && r[3] > 0.0 {
+            out.push(ClipCutout { rect: r, radii: [0.0; 4] });
+        }
+    };
+    for (idx, &rad) in radii.iter().enumerate() {
+        let r = rad.min(w).min(h);
+        if r <= 0.0 {
+            continue;
+        }
+        // Any (dx, dy) in [0, r]^2 with (r - dx)^2 + (r - dy)^2 >= r^2 satisfies
+        // min(dx, dy) <= r * (1 - 1/sqrt(2)); ceil to 0.01 px to stay conservative.
+        let k = (((r * factor) * 100.0).ceil() / 100.0).min(r);
+        match idx {
+            0 => { push([x0, y0, r, k]); push([x0, y0, k, r]); }
+            1 => { push([x1 - r, y0, r, k]); push([x1 - k, y0, k, r]); }
+            2 => { push([x1 - r, y1 - k, r, k]); push([x1 - k, y1 - r, k, r]); }
+            _ => { push([x0, y1 - k, r, k]); push([x0, y1 - r, k, r]); }
+        }
+    }
+}
+
 /// Builds the CSS `clip-path` for `[data-rune-native-views-shield]` above Rune's canvas, covering
 /// `[0, 0, layer_size[0], layer_size[1]]` while punching holes over the uncovered regions of every
 /// interactive `Under` slot (`!inert && !fully_occluded`).
@@ -456,9 +546,7 @@ fn clip_cutout_to_bounds(
         if matches!(mask, MaskPlan::FullyOccluded) {
             continue;
         }
-        // Keep the outer hole square when occluders are present so a square/differently-rounded
-        // occluder touching a rounded corner can never invert `evenodd` parity outside the arc.
-        let radii = if cutouts.is_empty() && raw_radius >= 0.05 {
+        let radii = if raw_radius >= 0.05 {
             let half = (inner_frame[2].min(inner_frame[3]) * 0.5).max(0.0);
             let r = round2(raw_radius.clamp(0.0, half));
             let inner = ClipCutout {
@@ -478,15 +566,20 @@ fn clip_cutout_to_bounds(
         .iter()
         .map(|r| ClipCutout { rect: r.rect, radii: r.radii })
         .collect();
-    let all_disjoint = !any_cutouts_overlap(&outers)
+    let evenodd_radii: Option<Vec<[f64; 4]>> = if !any_cutouts_overlap(&outers)
         && regions
             .iter()
-            .all(|r| matches!(r.mask, MaskPlan::None | MaskPlan::EvenOddCutouts));
-    if all_disjoint {
+            .all(|r| matches!(r.mask, MaskPlan::None | MaskPlan::EvenOddCutouts))
+    {
+        regions.iter().map(|r| resolve_evenodd_radii(r.rect, r.radii, &r.cutouts)).collect()
+    } else {
+        None
+    };
+    if let Some(eff_radii) = evenodd_radii {
         if regions.len() == 1 {
             let r = &regions[0];
             if r.cutouts.is_empty()
-                && r.radii == [0.0; 4]
+                && eff_radii[0] == [0.0; 4]
                 && r.rect[0] <= 0.01
                 && r.rect[1] <= 0.01
                 && r.rect[2] >= lw - 0.01
@@ -498,8 +591,8 @@ fn clip_cutout_to_bounds(
         let subpaths: usize = 1 + regions.iter().map(|r| 1 + r.cutouts.len()).sum::<usize>();
         let mut path = String::with_capacity(subpaths * 56);
         push_rect_subpath(&mut path, [0.0, 0.0, lw, lh]);
-        for r in &regions {
-            push_cutout_subpath(&mut path, &ClipCutout { rect: r.rect, radii: r.radii });
+        for (r, radii) in regions.iter().zip(eff_radii) {
+            push_cutout_subpath(&mut path, &ClipCutout { rect: r.rect, radii });
             for c in &r.cutouts {
                 push_cutout_subpath(&mut path, c);
             }
@@ -508,7 +601,9 @@ fn clip_cutout_to_bounds(
     }
     let mut holes = Vec::new();
     for r in &regions {
-        for rect in subtract_rects(r.rect, &r.cutouts) {
+        let mut blocked = r.cutouts.clone();
+        push_corner_spandrel_shields(&mut blocked, r.rect, r.radii);
+        for rect in subtract_rects(r.rect, &blocked) {
             holes.push(ClipCutout { rect, radii: [0.0; 4] });
         }
     }

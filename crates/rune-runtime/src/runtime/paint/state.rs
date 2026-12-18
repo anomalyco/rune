@@ -528,7 +528,7 @@ impl PaintState {
     #[cfg(any(any(test, feature = "test-helpers"), all(target_os = "windows", feature = "windows-system-material")))] #[inline]
     #[doc(hidden)] pub fn set_windows_acrylic_materials(&mut self, on: bool) { self.windows_acrylic_materials = on; }
     #[inline] #[doc(hidden)] pub fn suppress_under_punch(&self) -> bool { self.suppress_under_punch }
-    #[cfg(any(any(test, feature = "test-helpers"), target_os = "windows"))] #[inline]
+    #[cfg(any(any(test, feature = "test-helpers"), target_os = "windows", all(target_arch = "wasm32", target_os = "unknown")))] #[inline]
     #[doc(hidden)] pub fn set_suppress_under_punch(&mut self, suppress: bool) { self.suppress_under_punch = suppress; }
 
     #[inline]

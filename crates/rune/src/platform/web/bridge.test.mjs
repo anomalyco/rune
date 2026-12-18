@@ -9564,6 +9564,98 @@ test('syncNativeViews mounts under-layer with isolated stacking context, routes 
             bridge.destroy(h);
         }
     }
+
+    // 4. Direct ShadowRoot child: canvas.parentElement is null, so under-layer, shield, and
+    //    above-layer stay inside the ShadowRoot (never falling back to document.body, never
+    //    calling getBoundingClientRect or getComputedStyle on the ShadowRoot), while isolation
+    //    applies to shadowRoot.host and restores on detach.
+    {
+        const { h: outerH, doc, body } = setup();
+        bridge.destroy(outerH);
+        const origGcsDesc = Object.getOwnPropertyDescriptor(globalThis, 'getComputedStyle');
+        const origGcs = globalThis.getComputedStyle;
+        const host = doc.createElement('div');
+        body.append(host);
+        const shadowChildren = [];
+        const shadowRoot = {
+            nodeType: 11,
+            host,
+            children: shadowChildren,
+            get firstElementChild() { return shadowChildren[0] ?? null; },
+            getBoundingClientRect() { throw new Error('must not call getBoundingClientRect on ShadowRoot'); },
+            insertBefore(node, ref) {
+                const prevIdx = shadowChildren.indexOf(node);
+                if (prevIdx >= 0) shadowChildren.splice(prevIdx, 1);
+                node.parentElement = null;
+                node.parentNode = shadowRoot;
+                node.getRootNode = () => shadowRoot;
+                Object.defineProperty(node, 'previousElementSibling', {
+                    configurable: true,
+                    get() { const i = shadowChildren.indexOf(node); return i > 0 ? shadowChildren[i - 1] : null; },
+                });
+                Object.defineProperty(node, 'nextElementSibling', {
+                    configurable: true,
+                    get() { const i = shadowChildren.indexOf(node); return i >= 0 ? (shadowChildren[i + 1] ?? null) : null; },
+                });
+                node.remove = () => {
+                    const i = shadowChildren.indexOf(node);
+                    if (i >= 0) shadowChildren.splice(i, 1);
+                    node.parentNode = null;
+                };
+                const i = ref ? shadowChildren.indexOf(ref) : -1;
+                if (i >= 0) shadowChildren.splice(i, 0, node);
+                else shadowChildren.push(node);
+                return node;
+            },
+            append(...nodes) { for (const n of nodes) this.insertBefore(n, null); },
+        };
+        Object.defineProperty(globalThis, 'getComputedStyle', {
+            configurable: true,
+            value: el => {
+                if (el === shadowRoot) throw new TypeError('getComputedStyle called on ShadowRoot');
+                return origGcs(el);
+            },
+        });
+        const canvas = doc.createElement('canvas');
+        canvas.offsetWidth = 300;
+        canvas.offsetHeight = 150;
+        canvas.offsetLeft = 8;
+        canvas.offsetTop = 10;
+        shadowRoot.append(canvas);
+        const h = bridge.mount(canvas, () => {}, true, false, false);
+        try {
+            const slot = makeSlot(doc, 4);
+            bridge.attachNativeView(h, '4', slot.clipEl, slot.containerEl, true);
+            const shieldCp = "path(evenodd, 'M0 0H300V150H0Z M10 10H290V140H10Z')";
+            const [nums, clips] = packNvUpdates([
+                { id: '4', c: [10, 10, 280, 130], i: [0, 0, 280, 130], z: 1 },
+            ]);
+            nums[12] |= 32;
+            bridge.syncNativeViews(h, 1, false, nums, clips, true, shieldCp);
+
+            assert.ok(shadowChildren.includes(h.nativeViewsUnder), 'under-layer must mount in ShadowRoot');
+            assert.ok(shadowChildren.includes(h.nativeViewsShield), 'shield must mount in ShadowRoot');
+            assert.ok(!body.children.includes(h.nativeViewsUnder), 'under-layer must not mount in body');
+            assert.ok(!body.children.includes(h.nativeViewsShield), 'shield must not mount in body');
+            assert.ok(shadowChildren.indexOf(h.nativeViewsUnder) < shadowChildren.indexOf(canvas));
+            assert.ok(shadowChildren.indexOf(h.nativeViewsShield) > shadowChildren.indexOf(canvas));
+            assert.ok(h.nativeViewsUnder.style.cssText.includes('position:absolute'));
+            assert.equal(h.nativeViewsUnder.style.width, '300px');
+            assert.equal(h.nativeViewsUnder.style.height, '150px');
+            assert.equal(h.nativeViewsShield.style.width, '300px');
+            assert.equal(h.nativeViewsShield.style.height, '150px');
+            assert.equal(host.style.isolation, 'isolate');
+            assert.equal(shadowRoot.style, undefined);
+
+            bridge.detachNativeViews(h);
+            assert.ok(!shadowChildren.some(n => n.hasAttribute?.('data-rune-native-views-under')));
+            assert.ok(!shadowChildren.some(n => n.hasAttribute?.('data-rune-native-views-shield')));
+            assert.equal(host.style.isolation, '');
+        } finally {
+            if (origGcsDesc) Object.defineProperty(globalThis, 'getComputedStyle', origGcsDesc);
+            bridge.destroy(h);
+        }
+    }
 });
 
 test('syncNativeViews mounts overlay layer, syncs geometry/clip-path/occlusion/z-index without reparenting iframes, and hides on unmount', () => {

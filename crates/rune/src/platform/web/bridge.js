@@ -508,8 +508,17 @@ function resolveAutomation(opt = false) {
 let nextBridgeId = 1;
 const handledPastes = new WeakSet();
 
+function shadowParentOf(node) {
+    if (!node || node.parentElement) return null;
+    const root = typeof node.getRootNode === 'function' ? node.getRootNode() : null;
+    if (!root || root === node || (typeof document !== 'undefined' && root === document)) return null;
+    const isShadow = (typeof ShadowRoot === 'function' && root instanceof ShadowRoot)
+        || (root.nodeType === 11 && 'host' in root);
+    return isShadow && typeof root.insertBefore === 'function' ? root : null;
+}
 function syncEmbeddedMirrorBox(h) {
-    if (!h.embedded || h.page || !h.canvas.parentElement) return;
+    const canvasShadow = shadowParentOf(h.canvas);
+    if (!h.embedded || h.page || (!h.canvas.parentElement && !canvasShadow)) return;
     const w = h.canvas.offsetWidth;
     const ht = h.canvas.offsetHeight;
     if (typeof w !== 'number' || typeof ht !== 'number' || w <= 0 || ht <= 0) return;
@@ -517,6 +526,7 @@ function syncEmbeddedMirrorBox(h) {
     const top = typeof h.canvas.offsetTop === 'number' ? h.canvas.offsetTop : 0;
     for (const layer of [h.a11y, h.focusContainer, h.webImages, h.nativeViews, h.nativeViewsUnder, h.nativeViewsShield]) {
         if (!layer) continue;
+        if (canvasShadow && layer.parentElement) continue;
         layer.style.left = `${left}px`;
         layer.style.top = `${top}px`;
         layer.style.right = 'auto';
@@ -6443,11 +6453,13 @@ function scheduleNativeViewReclaim(h, targetId, forceIfBody = false) {
 }
 
 function ensureNativeViewStyle(h) {
-    if (!h.nativeViewStyle && document.head) {
+    const target = shadowParentOf(h.canvas) || document.head;
+    if (!h.nativeViewStyle && target) {
         const style = document.createElement('style');
         style.setAttribute('data-rune-native-view-style', '');
         style.textContent = NATIVE_VIEW_STYLE_CSS;
-        document.head.append(style);
+        if (typeof target.append === 'function') target.append(style);
+        else if (typeof target.insertBefore === 'function') target.insertBefore(style, null);
         h.nativeViewStyle = style;
     }
 }
@@ -6456,7 +6468,7 @@ function nativeViewLayerCss(h, zIndex, extra = '') {
     if (h.page) {
         return `position:absolute;left:0;top:0;width:100%;height:${h.pageHeight || 0}px;overflow:hidden;overflow:clip;pointer-events:none;z-index:${zIndex};${extra}`;
     }
-    if (h.embedded && h.canvas.parentElement) {
+    if (h.embedded && (h.canvas.parentElement || shadowParentOf(h.canvas))) {
         return `position:absolute;inset:0;overflow:hidden;pointer-events:none;z-index:${zIndex};${extra}`;
     }
     return `position:fixed;inset:0;overflow:hidden;pointer-events:none;z-index:${zIndex};${extra}`;
@@ -6544,8 +6556,15 @@ function ensureNativeViewsLayer(h) {
     if (h.keyboardShiftY > 0) {
         layer.style.transform = `translate3d(0, ${-h.keyboardShiftY}px, 0)`;
     }
-    if (h.a11y.parentElement) h.a11y.parentElement.insertBefore(layer, h.a11y.nextElementSibling);
-    else document.body.append(layer);
+    const canvasShadow = shadowParentOf(h.canvas);
+    const a11yParent = h.a11y.parentElement || shadowParentOf(h.a11y);
+    if (canvasShadow && a11yParent !== canvasShadow) {
+        canvasShadow.insertBefore(layer, (h.nativeViewsShield ? h.nativeViewsShield.nextElementSibling : h.canvas.nextElementSibling) ?? null);
+    } else if (a11yParent) {
+        a11yParent.insertBefore(layer, h.a11y.nextElementSibling ?? null);
+    } else {
+        document.body.append(layer);
+    }
     ensureNativeViewStyle(h);
     attachNativeViewLayerListeners(h, layer);
     h.nativeViews = layer;
@@ -6563,24 +6582,27 @@ function ensureNativeViewsUnderLayer(h) {
         layer.style.transform = `translate3d(0, ${-h.keyboardShiftY}px, 0)`;
     }
     let anchor;
-    if (h.page && h.band && h.band.parentElement) {
+    if (h.page && h.band && (h.band.parentElement || shadowParentOf(h.band))) {
         anchor = h.band;
     } else {
         const prev = h.canvas.previousElementSibling;
         const isUnderlayCpu = prev?.hasAttribute?.('data-rune-cpu') && !prev?.hasAttribute?.('data-rune-canvas');
         anchor = isUnderlayCpu ? prev : h.canvas;
     }
-    const parent = anchor.parentElement || document.body;
-    if (parent === anchor.parentElement) parent.insertBefore(layer, anchor);
+    const shadow = shadowParentOf(anchor);
+    const parent = anchor.parentElement || shadow || document.body;
+    if (parent === anchor.parentElement || parent === shadow) parent.insertBefore(layer, anchor);
     else parent.insertBefore(layer, parent.firstElementChild);
-    // Isolate a stacking context on the canvas container so `z-index: -1` stays above the
+    // Isolate a stacking context on the canvas container (or ShadowRoot.host, since ShadowRoot
+    // is not an Element and rejects `getComputedStyle`) so `z-index: -1` stays above the
     // container's own background and never slips behind surrounding host-page layers.
-    if (parent && parent.style && !h.nvIsoHost) {
-        const computed = typeof getComputedStyle === 'function' ? getComputedStyle(parent) : null;
+    const isoTarget = shadow ? shadow.host : parent;
+    if (isoTarget && isoTarget.style && isoTarget.nodeType !== 11 && !h.nvIsoHost) {
+        const computed = typeof getComputedStyle === 'function' ? getComputedStyle(isoTarget) : null;
         if (!computed || computed.isolation !== 'isolate') {
-            h.nvIsoHost = parent;
-            h.nvIsoBefore = parent.style.isolation ?? '';
-            parent.style.isolation = 'isolate';
+            h.nvIsoHost = isoTarget;
+            h.nvIsoBefore = isoTarget.style.isolation ?? '';
+            isoTarget.style.isolation = 'isolate';
         }
     }
     ensureNativeViewStyle(h);
@@ -6605,9 +6627,18 @@ function ensureNativeViewsShield(h) {
     if (h.keyboardShiftY > 0) {
         shield.style.transform = `translate3d(0, ${-h.keyboardShiftY}px, 0)`;
     }
-    const ref = h.webImages && h.webImages.parentElement === h.a11y.parentElement ? h.webImages : h.a11y;
-    if (ref?.parentElement) ref.parentElement.insertBefore(shield, ref);
-    else document.body.append(shield);
+    const canvasShadow = shadowParentOf(h.canvas);
+    const webImgParent = h.webImages ? (h.webImages.parentElement || shadowParentOf(h.webImages)) : null;
+    const a11yParent = h.a11y ? (h.a11y.parentElement || shadowParentOf(h.a11y)) : null;
+    const ref = h.webImages && webImgParent === a11yParent ? h.webImages : h.a11y;
+    const refParent = ref ? (ref.parentElement || shadowParentOf(ref)) : null;
+    if (canvasShadow && refParent !== canvasShadow) {
+        canvasShadow.insertBefore(shield, h.canvas.nextElementSibling ?? null);
+    } else if (refParent) {
+        refParent.insertBefore(shield, ref);
+    } else {
+        document.body.append(shield);
+    }
     const syncCursor = () => {
         const next = h.canvas?.style?.cursor ?? '';
         if (shield.style.cursor !== next) shield.style.cursor = next;
