@@ -171,12 +171,18 @@ fn gutter_marker_lanes_priority_ties_folds_and_set_clear() {
     let m1_rtl = find_el(&rt, "ed-gutter-marker-1-0").unwrap();
     assert!(m0_rtl.rect[0] < m1_rtl.rect[0]);
 
-    // Without on_marker_press, markers become non-focusable labeled images.
+    // Without on_marker_press, markers become non-focusable labeled images and still block
+    // primary presses from falling through to the gutter without advertising Action::Click.
     rt.update(|s, _| s.interactive = false);
     settle(&mut rt);
     let m0_static = find_el(&rt, "ed-gutter-marker-0-0").unwrap();
     assert_eq!(m0_static.role, "image");
     assert!(!m0_static.focusable);
+    assert!(!rt.accessibility_action("ed-gutter-marker-0-0", rune::a11y::Action::Click, None));
+    click_key(&mut rt, "ed-gutter-marker-0-0");
+    click_key(&mut rt, "ed-gutter-marker-0-4");
+    assert_eq!(rt.state.gutter_downs, 0);
+    assert_eq!(rt.state.pressed.len(), 2);
 
     // Clearing markers and folds removes marker elements and restores base width.
     rt.update(|s, _| {
@@ -190,8 +196,8 @@ fn gutter_marker_lanes_priority_ties_folds_and_set_clear() {
 
 #[test]
 fn code_view_and_line_number_gutter_align_wrapped_and_chunked_markers() {
+    const LONG: &str = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu\nsecond";
     let k = Kit::neutral(true);
-    let long = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu\nsecond";
     let line_px = k.ty.mono.line_px();
 
     struct V {
@@ -206,7 +212,7 @@ fn code_view_and_line_number_gutter_align_wrapped_and_chunked_markers() {
             col()
                 .size(220.0, 260.0)
                 .child(
-                    CodeView::new(long)
+                    CodeView::new(LONG)
                         .key("cv")
                         .wrap(true)
                         .width(Some(200.0))
@@ -236,8 +242,96 @@ fn code_view_and_line_number_gutter_align_wrapped_and_chunked_markers() {
     assert_eq!(rt.state.events.len(), 1);
     assert_eq!(rt.state.events[0].id, "wrap-0");
 
-    // Standalone LineNumberGutter respects first_line in fallback label (101 + 1 = 102).
-    let sm = find_el(&rt, "gutter-marker-0-1").expect("standalone gutter marker");
+    // Standalone LineNumberGutter respects first_line in both anchor key and fallback label (101 + 1 = 102).
+    let sm = find_el(&rt, "l101-gutter-marker-0-1").expect("standalone gutter marker");
     assert_eq!(sm.label.as_deref(), Some("Marker at line 102"));
     assert_eq!(sm.role, "image");
+}
+
+#[test]
+fn standalone_gutters_produce_distinct_anchor_keys_and_static_markers_block_selection() {
+    struct S {
+        edit: TextEdit,
+        events: Vec<MarkerEvent>,
+        gutter_downs: usize,
+    }
+
+    fn view(s: &S, _cx: &mut Cx<S>) -> El {
+        let k = Kit::neutral(true);
+        let g = k.glyph.triangle_right;
+        col()
+            .size(320.0, 480.0)
+            .child(
+                LineNumberGutter::new("a\nb")
+                    .first_line(1)
+                    .markers([GutterMarker::new("c1", 0, g)])
+                    .on_marker_press(|s: &mut S, ev, _| s.events.push(ev))
+                    .build(&k),
+            )
+            .child(
+                LineNumberGutter::new("a\nb")
+                    .first_line(101)
+                    .markers([GutterMarker::new("c2", 0, g)])
+                    .on_marker_press(|s: &mut S, ev, _| s.events.push(ev))
+                    .build(&k),
+            )
+            .child(
+                LineNumberGutter::new("a\nb")
+                    .key("left")
+                    .markers([GutterMarker::new("l", 0, g)])
+                    .on_marker_press(|s: &mut S, ev, _| s.events.push(ev))
+                    .build(&k),
+            )
+            .child(
+                LineNumberGutter::new("a\nb")
+                    .key("right")
+                    .markers([GutterMarker::new("r", 0, g)])
+                    .on_marker_press(|s: &mut S, ev, _| s.events.push(ev))
+                    .build(&k),
+            )
+            .child(
+                LineNumberGutter::new("a\nb")
+                    .key("static")
+                    .markers([GutterMarker::new("s", 0, g)])
+                    .on_gutter_press(|s: &mut S, ev: GutterEvent, _| {
+                        if ev.phase == GutterPhase::Down {
+                            s.gutter_downs += 1;
+                        }
+                        false
+                    })
+                    .build(&k),
+            )
+            .child(
+                CodeEditor::new(&s.edit)
+                    .key("sel")
+                    .on_edit(|s: &mut S| &mut s.edit)
+                    .markers([GutterMarker::new("info", 0, g)])
+                    .build(&k),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        S { edit: TextEdit::new("alpha\nbeta"), events: Vec::new(), gutter_downs: 0 },
+        view,
+        (320.0, 480.0),
+        Env::new(true, 1.0),
+    );
+    settle(&mut rt);
+
+    for (key, id) in [
+        ("gutter-marker-0-0", "c1"),
+        ("l101-gutter-marker-0-0", "c2"),
+        ("left-gutter-marker-0-0", "l"),
+        ("right-gutter-marker-0-0", "r"),
+    ] {
+        click_key(&mut rt, key);
+        let ev = rt.state.events.last().expect("marker event");
+        assert_eq!((ev.id.as_str(), ev.line, ev.anchor_key.as_str()), (id, 0, key));
+    }
+
+    let initial_sel = (rt.state.edit.anchor, rt.state.edit.focus);
+    click_key(&mut rt, "static-gutter-marker-0-0");
+    click_key(&mut rt, "sel-gutter-marker-0-0");
+    assert_eq!(rt.state.gutter_downs, 0);
+    assert_eq!((rt.state.edit.anchor, rt.state.edit.focus), initial_sel);
 }

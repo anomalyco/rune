@@ -155,6 +155,27 @@ pub struct MarkerEvent {
     pub anchor_key: String,
 }
 
+/// Owned marker configuration stored on [`super::LineNumberGutter`].
+#[derive(Default)]
+pub(in crate::code_editor) struct MarkerOpts {
+    pub(super) key: Option<String>,
+    pub(super) markers: Vec<GutterMarker>,
+    pub(super) lanes: usize,
+    pub(super) on_press: Option<MarkerPressFn>,
+}
+
+impl MarkerOpts {
+    pub(super) fn config(&self, explicit_width: bool) -> GutterMarkersConfig<'_> {
+        GutterMarkersConfig {
+            markers: &self.markers,
+            explicit_lanes: self.lanes,
+            explicit_width,
+            key_prefix: self.key.as_deref(),
+            on_press: self.on_press.as_ref(),
+        }
+    }
+}
+
 /// Bundled marker configuration forwarded into [`super::build_gutter`].
 #[derive(Clone, Copy, Default)]
 pub(in crate::code_editor) struct GutterMarkersConfig<'a> {
@@ -205,6 +226,7 @@ pub(in crate::code_editor) struct PlacedMarker<'a> {
     pub(in crate::code_editor) marker: &'a GutterMarker,
     pub(in crate::code_editor) line: usize,
     pub(in crate::code_editor) lane: u8,
+    pub(in crate::code_editor) first_line: usize,
     pub(in crate::code_editor) line_number: usize,
     pub(in crate::code_editor) y: f32,
     pub(in crate::code_editor) height: f32,
@@ -246,6 +268,7 @@ pub(in crate::code_editor) fn resolve_visible_markers<'a>(
             marker,
             line,
             lane,
+            first_line: plan.first_line,
             line_number: plan.first_line.saturating_add(line),
             y,
             height: first_subrow_h,
@@ -254,10 +277,17 @@ pub(in crate::code_editor) fn resolve_visible_markers<'a>(
     out
 }
 
-pub(in crate::code_editor) fn marker_anchor_key(prefix: Option<&str>, lane: u8, line: usize) -> String {
-    match prefix.filter(|s| !s.is_empty()) {
-        Some(p) => format!("{p}-gutter-marker-{lane}-{line}"),
-        None => format!("gutter-marker-{lane}-{line}"),
+pub(in crate::code_editor) fn marker_anchor_key(
+    prefix: Option<&str>,
+    first_line: usize,
+    lane: u8,
+    line: usize,
+) -> String {
+    match (prefix.filter(|s| !s.is_empty()), first_line > 1) {
+        (Some(p), true) => format!("{p}-l{first_line}-gutter-marker-{lane}-{line}"),
+        (Some(p), false) => format!("{p}-gutter-marker-{lane}-{line}"),
+        (None, true) => format!("l{first_line}-gutter-marker-{lane}-{line}"),
+        (None, false) => format!("gutter-marker-{lane}-{line}"),
     }
 }
 
@@ -269,6 +299,7 @@ pub(in crate::code_editor) fn build_marker_controls(
     placed: &[PlacedMarker<'_>],
     style: TextStyle,
     pad_y: f32,
+    first_line: usize,
     key_prefix: Option<&str>,
     on_press: Option<&MarkerPressFn>,
     block_pointer: bool,
@@ -281,7 +312,7 @@ pub(in crate::code_editor) fn build_marker_controls(
         let m_disabled = disabled || m.disabled;
         let has_handler = on_press.is_some();
         let interactive = !m_disabled && has_handler;
-        let anchor_key = marker_anchor_key(key_prefix, pm.lane, pm.line);
+        let anchor_key = marker_anchor_key(key_prefix, first_line, pm.lane, pm.line);
         let label = m
             .label
             .as_deref()
@@ -320,6 +351,12 @@ pub(in crate::code_editor) fn build_marker_controls(
                 );
         } else if !disabled && block_pointer {
             node = node.hit().preserve_focus_on_press(true).cursor(Cursor::Default);
+            // `.hit()` only claims primary presses for `role("button")`; static `role("image")`
+            // markers attach a no-op drag handler so clicks cannot fall through to the gutter's
+            // press/selection drag handler without advertising `Action::Click` or `role("button")`.
+            if !has_handler {
+                node = node.on_drag_any(|_, tx| tx.live_only());
+            }
         }
         out.push(node);
     }
