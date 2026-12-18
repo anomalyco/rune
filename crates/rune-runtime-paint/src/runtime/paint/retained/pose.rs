@@ -6,7 +6,6 @@ use crate::runtime::paint::paint_ext::*;
 use rune_motion::{NodeId, Vec2};
 
 use super::fallback::apply_composite_shifts;
-use super::passthrough::LazyArmViewport;
 use super::virtual_window::coverage_allows_refill_arm;
 use crate::present::{
     PosePlan, PoseRejectReason, PoseTelemetry, PresentBridge, PresentRect, PropertyUpdate,
@@ -150,25 +149,15 @@ impl PaintRetainedPoseCoreExt for RuntimeCore {
         residual_delta: Vec2,
         rearm: bool,
     ) {
-        let Some(bridge) = self.paint.present.as_deref_mut() else {
-            return;
-        };
-        bridge.record_pose_wheel_frame();
-        if rearm {
-            bridge.request_same_gesture_rearm();
-        } else {
-            bridge.clear_lazy_pose_arm();
+        if let Some(bridge) = self.paint.present.as_deref_mut() {
+            bridge.record_pose_wheel_frame();
+            if rearm {
+                bridge.request_same_gesture_rearm();
+            } else {
+                bridge.clear_lazy_pose_arm();
+            }
+            let _ = bridge.invalidate_pose(reason, authoritative_offset, residual_delta);
         }
-        let _ = bridge.invalidate_pose(reason, authoritative_offset, residual_delta);
-        self.update_retained_hints(|h| {
-            h.lazy_arm = match (rearm, h.lazy_arm) {
-                (true, LazyArmViewport::Captured { viewport }) => {
-                    LazyArmViewport::Requested { viewport }
-                }
-                (true, other) => other,
-                (false, _) => LazyArmViewport::Idle,
-            };
-        });
     }
 
     /// Records a wheel-handler, modifier, cancellation, or notched-glide rejection when an armed
@@ -226,7 +215,7 @@ impl PaintRetainedPoseCoreExt for RuntimeCore {
         if self.paint.has_active_retained_layers() {
             return self.route_wheel_to_retained_pose(viewport_id, new_offset, Vec2::ZERO, moved);
         }
-        if (!self.tree.has_retained_layer || self.auto_pose_viewport() == Some(viewport_id))
+        if !self.tree.has_retained_layer
             && let Some(&vi) = self.tree.node_index.get(&viewport_id)
             && self.is_auto_pose_virtual_viewport(vi)
         {

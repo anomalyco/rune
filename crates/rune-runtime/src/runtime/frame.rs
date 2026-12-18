@@ -96,9 +96,8 @@ impl RuntimeCore {
             || self.commit.retained.has_pending_live()
     }
 
-    /// Like [`Self::needs_commit`], excluding pending pure instant vertical `scroll_offsets` (and
-    /// any co-queued `after_presented` callbacks latched by [`Self::try_route_pending_pose_scroll`])
-    /// so an armed `PoseOnly` scrollport can pre-verify and route in-certificate `Tx::scroll_to_y`.
+    /// Like [`Self::needs_commit`], excluding pending pure instant vertical `scroll_offsets` so
+    /// an armed `PoseOnly` scrollport can pre-verify and route in-certificate `Tx::scroll_to_y`.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     #[doc(hidden)] pub fn needs_commit_excluding_pose_scroll(&self) -> bool {
@@ -178,12 +177,6 @@ impl RuntimeCore {
             )
         {
             return false;
-        }
-        // Latch any co-queued `after_presented` callbacks before `scroll_to_offsets` so
-        // `needs_commit()` clears (preserving the armed pose layer) and callbacks still fire
-        // after the `PoseOnly` (or fallback `Full`) frame presents.
-        for request in self.frame.pending.take_cold(|cold| &mut cold.after_presented) {
-            self.host.after_presented.enqueue(request);
         }
         let reqs = self.frame.pending.take_cold(|cold| &mut cold.scroll_offsets);
         self.scroll_to_offsets(app, reqs);

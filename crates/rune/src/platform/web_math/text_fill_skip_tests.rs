@@ -691,7 +691,8 @@ fn transition_disqualifiers_fail_closed_in_gate_unchanged_and_settle() {
     }
 
     let start = crate::time::now();
-    let mut host = MockWebTextFillHost::new(start, 10_000, false, FrameCap::default());
+    // 50_000 lines keeps lazy text fill active across all disqualifier ticks on Apple Silicon after #9446's lazy glyph masks and ASCII breaker speedup.
+    let mut host = MockWebTextFillHost::new(start, 50_000, false, FrameCap::default());
     assert_eq!(host.run_at(start), Outcome::Presented);
     let mut t = start + Duration::from_millis(16);
     assert_eq!(host.run_at(t), Outcome::Unchanged);
