@@ -27,7 +27,9 @@ mod encode;
 mod error;
 mod lex;
 mod macros;
+mod object;
 mod parser;
+mod pointer;
 mod tape;
 mod value;
 mod value_impls;
@@ -40,6 +42,8 @@ pub use encode::JsonSink;
 pub use encode::write_escaped_str;
 pub use error::JsonError;
 pub use error::JsonErrorKind;
+pub use object::Object;
+pub use object::ObjectIndex;
 pub use parser::DEFAULT_MAX_DEPTH;
 pub use parser::ParseOptions;
 pub use parser::parse;
@@ -88,5 +92,7 @@ pub mod __private {
     }
 }
 
+#[cfg(test)]
+mod object_tests;
 #[cfg(test)]
 mod tests;

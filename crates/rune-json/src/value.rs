@@ -8,7 +8,7 @@ use core::ops::{Index, IndexMut};
 use crate::error::JsonError;
 use crate::tape::Kind;
 
-static NULL: Value = Value::Null;
+pub(crate) static NULL: Value = Value::Null;
 
 /// Owned JSON value preserving object member insertion order without `HashMap`
 /// or `BTreeMap` overhead.
@@ -215,6 +215,17 @@ impl Value {
         }
     }
 
+    /// Consumes this value and returns its owned string if it is `String`.
+    #[inline]
+    #[must_use]
+    pub fn into_string(mut self) -> Option<String> {
+        // `Value` implements `Drop`, so swap in an empty `String` instead of moving out.
+        match &mut self {
+            Self::String(s) => Some(core::mem::take(s)),
+            _ => None,
+        }
+    }
+
     /// Consumes this value and returns its element vector if it is `Array`.
     #[inline]
     #[must_use]
@@ -222,6 +233,17 @@ impl Value {
         // `Value` implements `Drop`, so swap in an empty `Vec` instead of moving out.
         match &mut self {
             Self::Array(items) => Some(core::mem::take(items)),
+            _ => None,
+        }
+    }
+
+    /// Consumes this value and returns its member vector if it is `Object`.
+    #[inline]
+    #[must_use]
+    pub fn into_object(mut self) -> Option<Vec<(String, Value)>> {
+        // `Value` implements `Drop`, so swap in an empty `Vec` instead of moving out.
+        match &mut self {
+            Self::Object(entries) => Some(core::mem::take(entries)),
             _ => None,
         }
     }
@@ -265,7 +287,9 @@ impl Value {
         self.len() == 0
     }
 
-    /// Looks up `key` in an `Object` (last matching key wins if duplicates exist).
+    /// Looks up `key` in an `Object` via reverse linear scan (last matching key wins).
+    /// For repeated lookups or bulk inserts, use [`crate::ObjectIndex`], [`crate::Object`], or
+    /// [`Self::extend_object`].
     #[must_use]
     pub fn get(&self, key: &str) -> Option<&Value> {
         let entries = self.as_object()?;
@@ -526,6 +550,12 @@ impl Drop for Value {
     }
 }
 
+/// Iterative structural equality for [`Value`].
+///
+/// Non-negative `Int(i)` and `Uint(u)` compare equal when `u64::try_from(i) == Ok(u)`. `Float`
+/// uses IEEE-754 equality (`-0.0 == 0.0`, `NaN != NaN`) and never equals `Int` or `Uint`.
+/// `Object` compares member `(key, value)` pairs positionally in insertion order (preserving
+/// sensitivity to key order and duplicate keys).
 impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
         let mut stack = Vec::new();
@@ -536,6 +566,8 @@ impl PartialEq for Value {
                 (Self::Bool(a), Self::Bool(b)) if a == b => {}
                 (Self::Int(a), Self::Int(b)) if a == b => {}
                 (Self::Uint(a), Self::Uint(b)) if a == b => {}
+                (Self::Int(a), Self::Uint(b)) if u64::try_from(*a) == Ok(*b) => {}
+                (Self::Uint(a), Self::Int(b)) if u64::try_from(*b) == Ok(*a) => {}
                 (Self::Float(a), Self::Float(b)) if a == b => {}
                 (Self::String(a), Self::String(b)) if a == b => {}
                 (Self::Array(a), Self::Array(b)) if a.len() == b.len() => {

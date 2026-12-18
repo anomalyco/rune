@@ -203,6 +203,25 @@ impl<'a> Node<'a> {
         found
     }
 
+    /// Looks up a descendant node using an RFC 6901 JSON Pointer.
+    #[must_use]
+    pub fn pointer(self, pointer: &str) -> Option<Node<'a>> {
+        if pointer.is_empty() {
+            return Some(self);
+        }
+        let rest = pointer.strip_prefix('/')?;
+        let mut current = self;
+        for raw in rest.split('/') {
+            let token = crate::pointer::decode_token(raw)?;
+            current = match current.kind() {
+                Kind::Object => current.get(token.as_ref())?,
+                Kind::Array => current.index(crate::pointer::parse_array_index(token.as_ref())?)?,
+                _ => return None,
+            };
+        }
+        Some(current)
+    }
+
     /// Returns the `i`-th element of an array node, skipping preceding element
     /// subtrees in `O(1)`.
     #[must_use]

@@ -374,6 +374,13 @@ impl<'a> Document<'a> {
         self.tape.root(self.input)
     }
 
+    /// Looks up a node in the document using an RFC 6901 JSON Pointer.
+    #[inline]
+    #[must_use]
+    pub fn pointer(&self, pointer: &str) -> Option<Node<'_>> {
+        self.root().pointer(pointer)
+    }
+
     /// Returns the underlying [`Tape`].
     #[inline]
     #[must_use]

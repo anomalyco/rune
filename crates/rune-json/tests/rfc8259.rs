@@ -873,7 +873,10 @@ fn value_iterative_traits_on_deep_tree_and_small_stack() {
     );
     assert_eq!(Value::Float(-0.0), Value::Float(0.0));
     assert_ne!(Value::Float(f64::NAN), Value::Float(f64::NAN));
-    assert_ne!(Value::Int(1), Value::Uint(1));
+    assert_eq!(Value::Int(1), Value::Uint(1));
+    assert_eq!(Value::Uint(1), Value::Int(1));
+    assert_ne!(Value::Int(-1), Value::Uint(u64::MAX));
+    assert_eq!(Value::Int(i64::MAX), Value::Uint(i64::MAX as u64));
     assert_ne!(
         Value::Object(vec![
             ("a".into(), Value::Int(1)),
