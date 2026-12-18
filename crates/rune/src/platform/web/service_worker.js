@@ -32,9 +32,11 @@ function cancelActiveApply() {
     if (!activeApply) return;
     const current = activeApply;
     activeApply = null;
-    if (current.armed && typeof current.sw.removeEventListener === 'function') {
+    if (current.armed) {
         try {
-            current.sw.removeEventListener('controllerchange', current.onControllerChange);
+            if (typeof current.sw.removeEventListener === 'function') {
+                current.sw.removeEventListener('controllerchange', current.onControllerChange);
+            }
         } catch {
             // Ignore teardown errors on synthetic or torn-down containers.
         }
@@ -64,9 +66,11 @@ export function watchServiceWorkerUpdate(onUpdate) {
     let listeningControllerChange = false;
 
     const detachInstalling = () => {
-        if (installing && onStateChange && typeof installing.removeEventListener === 'function') {
+        if (installing && onStateChange) {
             try {
-                installing.removeEventListener('statechange', onStateChange);
+                if (typeof installing.removeEventListener === 'function') {
+                    installing.removeEventListener('statechange', onStateChange);
+                }
             } catch {
                 // Ignore listener cleanup errors.
             }
@@ -92,19 +96,23 @@ export function watchServiceWorkerUpdate(onUpdate) {
             if (sw.controller) notify((reg && reg.waiting) || worker);
             return;
         }
-        if (typeof worker.addEventListener !== 'function') return;
         installing = worker;
         onStateChange = () => {
             if (disposed) return;
             if (worker.state === 'installed') {
                 detachInstalling();
-                if (sw.controller) notify((reg && reg.waiting) || worker);
+                if (hasController()) notify((reg && reg.waiting) || worker);
             } else if (worker.state === 'redundant') {
                 detachInstalling();
             }
         };
         try {
-            worker.addEventListener('statechange', onStateChange);
+            if (typeof worker.addEventListener === 'function') {
+                worker.addEventListener('statechange', onStateChange);
+            } else {
+                installing = null;
+                onStateChange = null;
+            }
         } catch {
             installing = null;
             onStateChange = null;
