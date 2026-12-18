@@ -124,6 +124,49 @@ pub fn read_display_version_under(base_key: &str, id: &str) -> Option<String> {
         .ok()
 }
 
+/// Returns `(key_name, InstallLocation, exe_name)` for every uninstall entry under
+/// `HKCU\<base_key>` whose key is not `app_id` (ASCII case-insensitive), independent of
+/// [`ProductSpec`] family discovery.
+pub(crate) fn all_other_entries_under(
+    base_key: &str,
+    app_id: &str,
+) -> Vec<(String, PathBuf, Option<String>)> {
+    let Ok(key) = CURRENT_USER.open(base_key) else {
+        return Vec::new();
+    };
+    let Ok(names) = key.subkey_names() else {
+        return Vec::new();
+    };
+    names
+        .into_iter()
+        .filter(|name| !name.eq_ignore_ascii_case(app_id))
+        .filter_map(|name| {
+            let entry = key.open(&name).ok()?;
+            let loc = read_strict_string(&entry, "InstallLocation")?;
+            if loc.is_empty() {
+                return None;
+            }
+            let exe = extract_exe_name_from_uninstall_entry(&entry);
+            Some((name, PathBuf::from(loc), exe))
+        })
+        .collect()
+}
+
+/// Returns `true` when any uninstall entry under `HKCU\<base_key>` other than `spec.app_id` or
+/// an explicit entry in `spec.family_ids` points its `InstallLocation` at `root`.
+#[cfg(any(test, feature = "in-app"))]
+pub(crate) fn foreign_entry_at_under(base_key: &str, spec: &ProductSpec, root: &Path) -> bool {
+    all_other_entries_under(base_key, &spec.app_id)
+        .into_iter()
+        .any(|(name, loc, _)| {
+            !spec
+                .family_ids
+                .iter()
+                .any(|id| !id.is_empty() && name.eq_ignore_ascii_case(id))
+                && same_path(&loc, root)
+        })
+}
+
 /// Returns sibling uninstall key names in `spec`'s family installed for the current user.
 pub fn other_entries(spec: &ProductSpec) -> Vec<String> {
     other_entries_under(UNINSTALL_KEY, spec)

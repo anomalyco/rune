@@ -1,7 +1,8 @@
 //! Per-user installer receipt (`<root>\install.json`).
 //!
 //! Records `{"app", "artifact", "channel", "method": "direct", "root"}` atomically, along with
-//! optional `"shortcut_basename"`, `"scheme"`, `"extra_schemes"`, and `"file_types"` entries (omitted when empty for
+//! optional `"app_id"`, `"shortcut_basename"`, `"scheme"`, `"extra_schemes"`, and `"file_types"`
+//! entries (omitted when empty for
 //! backwards compatibility) so `--uninstall` without an explicit host [`ProductSpec`] can still
 //! remove every registered custom scheme and file association. Verification accepts
 //! `channel == spec.feed_channel || channel == spec.build_channel` so prerelease channels (such
@@ -25,6 +26,7 @@ pub const RECEIPT: &str = "install.json";
 #[derive(Clone, Debug)]
 struct InstallReceiptDoc {
     app: String,
+    app_id: Option<String>,
     artifact: String,
     channel: String,
     method: String,
@@ -39,6 +41,7 @@ impl JsonEncode for InstallReceiptDoc {
     fn encode<S: JsonSink + ?Sized>(&self, w: &mut JsonWriter<'_, S>) -> Result<(), String> {
         w.begin_object().map_err(jerr)?;
         field(w, "app", &self.app)?;
+        field_opt(w, "app_id", &self.app_id)?;
         field(w, "artifact", &self.artifact)?;
         field(w, "channel", &self.channel)?;
         field(w, "method", &self.method)?;
@@ -56,6 +59,7 @@ impl JsonDecode for InstallReceiptDoc {
         let obj = Obj::from_node(node, "InstallReceiptDoc")?;
         Ok(Self {
             app: obj.req("app")?,
+            app_id: obj.opt("app_id")?,
             artifact: obj.req("artifact")?,
             channel: obj.req("channel")?,
             method: obj.req("method")?,
@@ -81,6 +85,7 @@ pub struct ReceiptAssociations {
 pub fn write_receipt(spec: &ProductSpec, root: &Path) -> Result<(), String> {
     let doc = InstallReceiptDoc {
         app: spec.app.clone(),
+        app_id: (!spec.app_id.trim().is_empty()).then(|| spec.app_id.clone()),
         artifact: spec.artifact.clone(),
         channel: spec.feed_channel.clone(),
         method: "direct".to_owned(),
@@ -107,30 +112,46 @@ pub fn write_receipt(spec: &ProductSpec, root: &Path) -> Result<(), String> {
         })
 }
 
-/// Returns `true` when `root\install.json` matches `spec` (`channel` matches `feed_channel` or
-/// `build_channel`, `method == "direct"`, and `root` matches `root`).
+/// Returns `true` when `root\install.json` matches `spec` (`app`, `artifact`, `channel` matching
+/// `feed_channel` or `build_channel`, `method == "direct"`, `root`, and—when present—`app_id`
+/// matching `spec.app_id` or an explicit `spec.family_ids` entry, never `family_prefix`). Legacy
+/// receipts that omit `app_id` remain accepted for backwards compatibility; present but empty or
+/// non-string `app_id` values are rejected.
 pub fn has_receipt(spec: &ProductSpec, root: &Path) -> bool {
-    let Ok(bytes) = std::fs::read(root.join(RECEIPT)) else {
-        return false;
-    };
-    let Ok(text) = std::str::from_utf8(&bytes) else {
-        return false;
-    };
-    let Ok(doc) = rune_json::parse(text) else {
-        return false;
-    };
+    check_receipt(spec, root).is_some()
+}
+
+/// Validates `root\install.json` in a single read, returning `Some(true)` when an explicit `app_id`
+/// matched, `Some(false)` for a matching legacy receipt that omitted `app_id`, or `None` otherwise.
+pub(crate) fn check_receipt(spec: &ProductSpec, root: &Path) -> Option<bool> {
+    let bytes = std::fs::read(root.join(RECEIPT)).ok()?;
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let doc = rune_json::parse(text).ok()?;
     let receipt = doc.root();
     let field = |name: &str| receipt.get(name).and_then(Node::as_str);
+    let has_app_id = match receipt.get("app_id") {
+        None => false,
+        Some(node) => {
+            let id = node.as_str()?;
+            let owned = !id.is_empty()
+                && (id == spec.app_id || spec.family_ids.iter().any(|alt| alt == id));
+            if !owned {
+                return None;
+            }
+            true
+        }
+    };
     let channel_ok =
         field("channel").is_some_and(|ch| ch == spec.feed_channel || ch == spec.build_channel);
     let artifact_ok = field("artifact").is_some_and(|art| {
         art == spec.artifact || spec.accepted_artifacts.iter().any(|alt| alt == art)
     });
-    field("app") == Some(spec.app.as_str())
+    let ok = field("app") == Some(spec.app.as_str())
         && artifact_ok
         && channel_ok
         && field("method") == Some("direct")
-        && field("root").is_some_and(|r| same_path(Path::new(r), root))
+        && field("root").is_some_and(|r| same_path(Path::new(r), root));
+    ok.then_some(has_app_id)
 }
 
 /// Reads `(app, artifact, channel)` from `<root>\install.json` when present and well-formed.
@@ -164,4 +185,73 @@ pub fn read_receipt_associations(root: &Path) -> Option<ReceiptAssociations> {
 /// Returns `true` when an `HKCU\...\Uninstall` entry for `spec`'s family points at `root`.
 pub fn installed_by_setup(spec: &ProductSpec, root: &Path) -> bool {
     registry::entry_at(spec, root)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::{RECEIPT, check_receipt, has_receipt, write_receipt};
+    use crate::win_install::ProductSpec;
+
+    struct DirGuard(PathBuf);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).ok();
+        }
+    }
+
+    #[test]
+    fn receipt_validates_app_id_and_allows_legacy_omission() {
+        let dir = std::env::temp_dir().join(format!("rune-update-receipt-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = DirGuard(dir.clone());
+
+        // Identical display name, app, artifact, and channel — differing only by `.test` app_id.
+        let stable = ProductSpec::new("Demo", "com.example.demo", "demo.exe", "1.0.0");
+        let test_ch = stable.clone().with_app_id("com.example.demo.test");
+        let prefixed = stable.clone().with_family("com.example.demo", Vec::new());
+        let explicit = stable
+            .clone()
+            .with_family("", vec!["com.example.demo.test".to_owned()]);
+
+        write_receipt(&test_ch, &dir).unwrap();
+        assert_eq!(check_receipt(&test_ch, &dir), Some(true));
+        assert!(!has_receipt(&stable, &dir));
+        assert!(!has_receipt(&prefixed, &dir));
+        assert_eq!(check_receipt(&explicit, &dir), Some(true));
+
+        write_receipt(&stable, &dir).unwrap();
+        assert_eq!(check_receipt(&stable, &dir), Some(true));
+        assert!(!has_receipt(&test_ch, &dir));
+
+        let root_str = dir.to_string_lossy().into_owned();
+        let legacy = rune_json::json!({
+            "app": "demo",
+            "artifact": "demo",
+            "channel": "stable",
+            "method": "direct",
+            "root": root_str.as_str(),
+        });
+        std::fs::write(dir.join(RECEIPT), rune_json::to_vec(&legacy).unwrap()).unwrap();
+        assert_eq!(check_receipt(&stable, &dir), Some(false));
+
+        for bad_id in [
+            rune_json::json!(""),
+            rune_json::json!(null),
+            rune_json::json!(123),
+        ] {
+            let bad = rune_json::json!({
+                "app": "demo",
+                "app_id": bad_id,
+                "artifact": "demo",
+                "channel": "stable",
+                "method": "direct",
+                "root": root_str.as_str(),
+            });
+            std::fs::write(dir.join(RECEIPT), rune_json::to_vec(&bad).unwrap()).unwrap();
+            assert!(!has_receipt(&stable, &dir), "bad app_id must be rejected");
+        }
+    }
 }

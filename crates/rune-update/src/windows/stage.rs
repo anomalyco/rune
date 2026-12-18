@@ -366,8 +366,19 @@ fn resolve_owned_under(
     spec: &crate::win_install::ProductSpec,
     uninstall_base: &str,
 ) -> bool {
-    if crate::win_install::has_receipt(spec, root) {
-        return true;
+    match crate::win_install::receipt::check_receipt(spec, root) {
+        Some(true) => return true,
+        Some(false) => {
+            // Legacy receipts omit `app_id`; refuse adoption when another registered Uninstall
+            // entry owns `root` and `spec` itself does not.
+            return crate::win_install::registry::owned_entry_at_under(uninstall_base, spec, root)
+                || !crate::win_install::registry::foreign_entry_at_under(
+                    uninstall_base,
+                    spec,
+                    root,
+                );
+        }
+        None => {}
     }
     if std::fs::symlink_metadata(root.join(crate::win_install::RECEIPT)).is_ok() {
         return false;
@@ -477,8 +488,16 @@ mod ownership_tests {
 
         let stable_root = sb.join("Stable");
         let test_root = sb.join("Test");
+        let beta_root = sb.join("Beta");
+        let unreg_root = sb.join("Unreg");
         let legacy_root = sb.join("Legacy");
-        for dir in [&stable_root, &test_root, &legacy_root] {
+        for dir in [
+            &stable_root,
+            &test_root,
+            &beta_root,
+            &unreg_root,
+            &legacy_root,
+        ] {
             std::fs::create_dir_all(dir).unwrap();
         }
 
@@ -515,5 +534,35 @@ mod ownership_tests {
         assert!(has_receipt(&with_legacy, &legacy_root));
         assert!(resolve_owned_under(&stable_root, &stable, &reg_base));
         assert!(has_receipt(&stable, &stable_root));
+
+        // Same app/artifact/channel differing only by `.beta` `app_id` must not accept each other.
+        let same_beta = stable.clone().with_app_id("com.example.demo.beta");
+        registry::write_entry_under(&reg_base, &same_beta, &beta_root, 100).unwrap();
+        write_receipt(&same_beta, &beta_root).unwrap();
+        assert!(!resolve_owned_under(&beta_root, &stable, &reg_base));
+        assert!(!resolve_owned_under(&beta_root, &prefixed, &reg_base));
+        assert!(has_receipt(&same_beta, &beta_root));
+
+        // Legacy receipt omitting `app_id` is rejected when another Uninstall entry owns `root`,
+        // but remains accepted when unregistered or owned by `spec`.
+        for (dir, want) in [
+            (&beta_root, false),
+            (&unreg_root, true),
+            (&stable_root, true),
+        ] {
+            let legacy_json = rune_json::json!({
+                "app": "demo",
+                "artifact": "demo",
+                "channel": "stable",
+                "method": "direct",
+                "root": dir.to_string_lossy().into_owned(),
+            });
+            std::fs::write(dir.join(RECEIPT), rune_json::to_vec(&legacy_json).unwrap()).unwrap();
+            assert_eq!(
+                resolve_owned_under(dir, &stable, &reg_base),
+                want,
+                "{dir:?}"
+            );
+        }
     }
 }
