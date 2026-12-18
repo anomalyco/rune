@@ -864,3 +864,117 @@ fn retained_scratch_pool_merges_bounds_capacity_handles_reentrancy_and_clears() 
     recycle_retained_scratch(&pool, &closed, Vec::with_capacity(16));
     assert!(pool.borrow().is_empty());
 }
+
+#[test]
+fn bind_group_buffers_use_smallbuf_inline_and_shared_empty_rc() {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct Handle(std::rc::Rc<u32>);
+
+    fn empty_handles() -> std::rc::Rc<[Handle]> {
+        thread_local! { static EMPTY: std::rc::Rc<[Handle]> = std::rc::Rc::from([]); }
+        EMPTY.with(std::rc::Rc::clone)
+    }
+
+    let shared = empty_handles();
+    assert!(shared.is_empty());
+    assert!(std::rc::Rc::ptr_eq(&shared, &empty_handles()));
+
+    for n in 0..=8u32 {
+        let handles: Vec<Handle> = (0..n).map(|i| Handle(std::rc::Rc::new(i))).collect();
+        let mut buf: rune_alloc::SmallBuf<Handle, 4> = rune_alloc::SmallBuf::new();
+        for h in handles.iter().chain(handles.iter()) {
+            if !buf.iter().any(|existing| existing == h) {
+                buf.push(h.clone());
+            }
+        }
+        assert_eq!(buf.spilled(), n > 4);
+        let collected = if buf.is_empty() { empty_handles() } else { buf.with_slice(|slice| std::rc::Rc::from(slice)) };
+        assert_eq!(collected.as_ref(), handles.as_slice());
+        if n == 0 {
+            assert!(std::rc::Rc::ptr_eq(&collected, &shared));
+        }
+        for h in &handles {
+            assert_eq!(std::rc::Rc::strong_count(&h.0), 2);
+        }
+    }
+}
+
+#[test]
+fn webgpu_bind_group_and_write_scratch_source_guards() {
+    let command_code = strip_rust_comments(include_str!("command.rs"));
+    assert!(!command_code.contains("Uint32Array::from"));
+    assert!(command_code.contains("Uint32Array::view(offsets)"));
+    assert!(command_code.contains("!buffers.is_empty()"));
+
+    let pipeline_code = strip_rust_comments(include_str!("pipeline.rs"));
+    assert!(pipeline_code.contains("SmallBuf<WebGpuBuffer, 4>"));
+    assert!(pipeline_code.contains("empty_buffers()"));
+    assert!(pipeline_code.contains("buffers.with_slice(|slice| Rc::from(slice))"));
+
+    let resources_code = strip_rust_comments(include_str!("resources.rs"));
+    assert!(resources_code.contains("MAX_WRITE_SCRATCH_CAP: usize = 1 << 20"));
+    assert!(resources_code.contains("take_write_scratch("));
+    assert!(resources_code.contains("recycle_write_scratch("));
+    assert!(resources_code.contains("clear_write_scratch("));
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[test]
+fn wasm_write_scratch_reuses_caps_handles_reentrancy_and_clears() {
+    let slot = core::cell::RefCell::new(Vec::<u8>::new());
+    let closed = core::cell::Cell::new(false);
+
+    let mut first = resources::take_write_scratch(&slot, 64);
+    assert_eq!(first.len(), 64);
+    assert!(first.iter().all(|&b| b == 0));
+    first.fill(0xAB);
+    let (first_ptr, first_cap) = (first.as_ptr(), first.capacity());
+    resources::recycle_write_scratch(&slot, &closed, first);
+    assert!(slot.borrow().is_empty());
+    assert_eq!(slot.borrow().capacity(), first_cap);
+
+    let second = resources::take_write_scratch(&slot, 32);
+    assert_eq!((second.as_ptr(), second.len()), (first_ptr, 32));
+    assert!(second.iter().all(|&b| b == 0));
+    let second_cap = second.capacity();
+
+    let nested = resources::take_write_scratch(&slot, second_cap + 64);
+    assert_ne!(nested.as_ptr(), first_ptr);
+    let nested_cap = nested.capacity();
+    assert!(nested_cap > second_cap);
+    resources::recycle_write_scratch(&slot, &closed, second);
+    resources::recycle_write_scratch(&slot, &closed, nested);
+    assert_eq!(slot.borrow().capacity(), nested_cap);
+    resources::recycle_write_scratch(&slot, &closed, Vec::with_capacity(8));
+    assert_eq!(slot.borrow().capacity(), nested_cap);
+
+    let exact = Vec::with_capacity(resources::MAX_WRITE_SCRATCH_CAP);
+    resources::recycle_write_scratch(&slot, &closed, exact);
+    assert_eq!(slot.borrow().capacity(), resources::MAX_WRITE_SCRATCH_CAP);
+    resources::recycle_write_scratch(&slot, &closed, Vec::with_capacity(resources::MAX_WRITE_SCRATCH_CAP + 1));
+    assert_eq!(slot.borrow().capacity(), resources::MAX_WRITE_SCRATCH_CAP);
+
+    {
+        let _held = slot.borrow();
+        assert_eq!(resources::take_write_scratch(&slot, 16).len(), 16);
+        resources::recycle_write_scratch(&slot, &closed, Vec::with_capacity(64));
+        resources::clear_write_scratch(&slot);
+    }
+    resources::clear_write_scratch(&slot);
+    assert_eq!(slot.borrow().capacity(), 0);
+    resources::recycle_write_scratch(&slot, &closed, Vec::with_capacity(resources::MAX_WRITE_SCRATCH_CAP + 1));
+    resources::recycle_write_scratch(&slot, &closed, Vec::new());
+    assert_eq!(slot.borrow().capacity(), 0);
+    closed.set(true);
+    resources::recycle_write_scratch(&slot, &closed, Vec::with_capacity(64));
+    assert_eq!(slot.borrow().capacity(), 0);
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[test]
+fn wasm_empty_buffers_shares_single_rc() {
+    let a = pipeline::empty_buffers();
+    let b = pipeline::empty_buffers();
+    assert!(a.is_empty());
+    assert!(std::rc::Rc::ptr_eq(&a, &b));
+}

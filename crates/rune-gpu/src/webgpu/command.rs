@@ -20,7 +20,7 @@ use crate::types::{
 };
 
 use super::bindings::{
-    GpuCommandBuffer, GpuCommandEncoder, GpuComputePassEncoder,
+    GpuBindGroup, GpuCommandBuffer, GpuCommandEncoder, GpuComputePassEncoder,
     GpuRenderPassEncoder, hot, js_obj, set_atom, set_bool,
     set_f64, set_label, set_prop, set_u32,
 };
@@ -403,6 +403,40 @@ impl WebGpuCommandEncoder {
     }
 }
 
+enum RawPass<'a> {
+    Render(&'a GpuRenderPassEncoder),
+    Compute(&'a GpuComputePassEncoder),
+}
+
+#[inline]
+#[allow(unsafe_code)]
+fn set_bind_group_raw(
+    pass: RawPass<'_>,
+    index: u32,
+    bg: Option<&GpuBindGroup>,
+    offsets: &[DynamicOffset],
+) {
+    if offsets.is_empty() {
+        match pass {
+            RawPass::Render(p) => p.set_bind_group(index, bg),
+            RawPass::Compute(p) => p.set_bind_group(index, bg),
+        }
+    } else {
+        let len = offsets.len() as u32;
+        // SAFETY: `Uint32Array::view(offsets)` borrows `offsets` in WASM linear memory strictly
+        // bounded to `offsets.len()` `u32` elements (4-byte aligned); `pass`, `bg`, and `len` are
+        // already evaluated and no Rust allocations happen before `setBindGroup` reads and copies
+        // the dynamic offsets synchronously inside the browser WebGPU implementation, so linear
+        // memory cannot grow and detach the backing `ArrayBuffer` before `view` is dropped right
+        // after the call.
+        let view = unsafe { Uint32Array::view(offsets) };
+        match pass {
+            RawPass::Render(p) => p.set_bind_group_with_offsets(index, bg, &view, 0, len),
+            RawPass::Compute(p) => p.set_bind_group_with_offsets(index, bg, &view, 0, len),
+        }
+    }
+}
+
 /// Concrete browser `GPURenderPassEncoder` (calls `.end()` on [`Drop`]; zero-leak `forget_lifetime`).
 pub struct WebGpuRenderPass<'a> {
     raw: Option<GpuRenderPassEncoder>,
@@ -434,15 +468,17 @@ impl WebGpuRenderPass<'_> {
     pub fn set_bind_group<'b>(&mut self, index: u32, bind_group: impl Into<Option<&'b WebGpuBindGroup>>, offsets: &[DynamicOffset]) {
         let bg_opt = bind_group.into();
         if let (Some(bg), Some(retained)) = (bg_opt, self.retained.as_ref()) {
-            retain_slice_stamped(self.encoder_id, retained, bg.buffers());
+            let buffers = bg.buffers();
+            if !buffers.is_empty() {
+                retain_slice_stamped(self.encoder_id, retained, buffers);
+            }
         }
-        let bg = bg_opt.map(WebGpuBindGroup::raw);
-        if offsets.is_empty() {
-            self.raw().set_bind_group(index, bg);
-        } else {
-            let arr = Uint32Array::from(offsets);
-            self.raw().set_bind_group_with_offsets(index, bg, &arr, 0, offsets.len() as u32);
-        }
+        set_bind_group_raw(
+            RawPass::Render(self.raw()),
+            index,
+            bg_opt.map(WebGpuBindGroup::raw),
+            offsets,
+        );
     }
 
     pub fn set_vertex_buffer(&mut self, slot: u32, buffer_slice: WebGpuBufferSlice<'_>) {
@@ -526,15 +562,17 @@ impl WebGpuComputePass<'_> {
     pub fn set_bind_group<'b>(&mut self, index: u32, bind_group: impl Into<Option<&'b WebGpuBindGroup>>, offsets: &[DynamicOffset]) {
         let bg_opt = bind_group.into();
         if let (Some(bg), Some(retained)) = (bg_opt, self.retained.as_ref()) {
-            retain_slice_stamped(self.encoder_id, retained, bg.buffers());
+            let buffers = bg.buffers();
+            if !buffers.is_empty() {
+                retain_slice_stamped(self.encoder_id, retained, buffers);
+            }
         }
-        let bg = bg_opt.map(WebGpuBindGroup::raw);
-        if offsets.is_empty() {
-            self.raw().set_bind_group(index, bg);
-        } else {
-            let arr = Uint32Array::from(offsets);
-            self.raw().set_bind_group_with_offsets(index, bg, &arr, 0, offsets.len() as u32);
-        }
+        set_bind_group_raw(
+            RawPass::Compute(self.raw()),
+            index,
+            bg_opt.map(WebGpuBindGroup::raw),
+            offsets,
+        );
     }
 
     /// Browser WebGPU does not support `Features::IMMEDIATES` (push constants).
