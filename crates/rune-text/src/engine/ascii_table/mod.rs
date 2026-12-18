@@ -11,6 +11,7 @@ mod audit;
 mod bounds;
 mod context;
 mod latin1;
+mod latin1_ctx;
 pub mod segment;
 #[cfg(test)]
 mod tests;

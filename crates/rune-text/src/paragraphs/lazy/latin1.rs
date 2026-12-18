@@ -165,8 +165,10 @@ fn validate_plan<'a>(
     }
     let plan = ascii.shape_plan.as_ref()?;
     let l1 = plan.latin1()?;
-    ((asc_mask & !l1.safe_ascii_mask) == 0 && (lat_mask & !l1.eligible_mask) == 0)
-        .then_some((plan, l1))
+    ((asc_mask & !l1.safe_ascii_mask) == 0
+        && (lat_mask & !l1.eligible_mask) == 0
+        && !l1.matches_context(bytes, asc_mask, lat_mask))
+    .then_some((plan, l1))
 }
 
 fn resolve_any_plan<'a>(

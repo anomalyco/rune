@@ -3,8 +3,10 @@
 //!
 //! Built lazily on the first non-ASCII Latin-1 row of a style (zero bytes and zero work for pure
 //! ASCII documents). Any Latin-1 letter covered by a matching `GSUB` substitution or non-advance
-//! `GPOS` positioning is dropped; any ASCII byte that can anchor a `GSUB` rule when combined with
-//! the Latin-1 set is excluded from `safe_ascii_mask`. Each candidate's `GSUB` audit tracks its
+//! `GPOS` positioning is dropped; any ASCII byte that can unconditionally anchor a `GSUB` rule when
+//! combined with the Latin-1 set is excluded from `safe_ascii_mask`, while bounded unflagged
+//! single-input `ChainedSequenceContext` rules are recorded in `Latin1CondRuleSet` and checked per
+//! row by [`Latin1Table::matches_context`]. Each candidate's `GSUB` audit tracks its
 //! full reachable glyph set (seeded with nominal `cmap` and shaped singleton when distinct, and
 //! expanded across global `Single` lookups), so only context-independent global `Single`
 //! substitutions (already baked into the shaped singleton) can fire on `safe_ascii_mask ∪ eligible_mask`.
@@ -12,14 +14,17 @@
 #![forbid(unsafe_code)]
 
 use rune_font::audit::{
-    ChainedSequenceContext, ClassDef, Coverage, Gdef, Gpos, Gsub, LookupFlag, PairPos,
-    PositionSubtables, SequenceContext, SubstitutionSubtables, ValueFormat, ValueRecord,
+    ClassDef, Coverage, Gdef, Gpos, Gsub, LookupFlag, PairPos, PositionSubtables,
+    SubstitutionSubtables, ValueFormat, ValueRecord,
 };
 use rune_font::{
     BufferClusterLevel, Direction, Feature, FontRef, GlyphId, ShapeOptions, Shaper, UnicodeBuffer,
     tags,
 };
 
+use super::latin1_ctx::{
+    Latin1CondRule, Latin1CondRuleSet, SlotMask, audit_chain_contextual, audit_contextual,
+};
 use super::{ASCII_COUNT, ASCII_START, AsciiShapeTable, audit, has_byte};
 
 /// Slot count covering `U+00C0..=U+00FF` (indexed by `cp - 0xC0`, i.e. UTF-8 trail byte `b1 - 0x80`).
@@ -55,6 +60,8 @@ pub(crate) struct Latin1Table {
     pub(crate) kern_la: Box<[i16]>,
     /// Flat `LATIN1_COUNT * LATIN1_COUNT` pair delta (font units) for `(latin1, latin1)`.
     pub(crate) kern_ll: Box<[i16]>,
+    /// Bounded single-input, unflagged contextual `GSUB` rules checked per row when an anchor fires.
+    context_rules: Option<Box<Latin1CondRuleSet>>,
 }
 
 const MAX_REACH_PER_SLOT: usize = 32;
@@ -88,7 +95,7 @@ fn expand_single_reach(
     Some(true)
 }
 
-struct GlyphSets {
+pub(super) struct GlyphSets {
     /// Final shaped singleton glyphs (post-GSUB), used by `audit_gpos_latin1`.
     asc: [GlyphId; ASCII_COUNT],
     lat: [GlyphId; LATIN1_COUNT],
@@ -130,13 +137,45 @@ impl GlyphSets {
     }
 
     fn contains(&self, g: GlyphId) -> bool { g != GlyphId::NOTDEF && self.any_safe(|r| r == g) }
-    fn hits_cov(&self, cov: &Coverage<'_>) -> bool { self.any_safe(|r| cov.get(r).is_some()) }
-    fn hits_class(&self, cd: &ClassDef<'_>, class: u16) -> bool { self.any_safe(|r| cd.get(r) == class) }
+    fn mask_where(&self, mut pred: impl FnMut(GlyphId) -> bool) -> SlotMask {
+        let mut out = SlotMask::default();
+        for (s, reach) in self.asc_reach.iter().enumerate() {
+            let b = ASCII_START + s as u8;
+            if has_byte(self.safe_asc, b) && reach.iter().copied().any(&mut pred) {
+                out.asc |= 1_u128 << b;
+            }
+        }
+        for (s, reach) in self.lat_reach.iter().enumerate() {
+            if (self.safe_lat & (1_u64 << s)) != 0 && reach.iter().copied().any(&mut pred) {
+                out.lat |= 1_u64 << s;
+            }
+        }
+        out
+    }
+
+    pub(super) fn mask_gid(&self, g: GlyphId) -> SlotMask {
+        if g == GlyphId::NOTDEF { SlotMask::default() } else { self.mask_where(|r| r == g) }
+    }
+    pub(super) fn mask_cov(&self, cov: &Coverage<'_>) -> SlotMask {
+        self.mask_where(|r| cov.get(r).is_some())
+    }
+    pub(super) fn mask_class(&self, cd: &ClassDef<'_>, class: u16) -> SlotMask {
+        self.mask_where(|r| cd.get(r) == class)
+    }
+    pub(super) fn mask_cov_class(
+        &self,
+        cov: &Coverage<'_>,
+        cd: &ClassDef<'_>,
+        class: u16,
+    ) -> SlotMask {
+        self.mask_where(|r| cov.get(r).is_some() && cd.get(r) == class)
+    }
+    pub(super) fn drop_mask(&mut self, m: SlotMask) {
+        self.safe_asc &= !m.asc;
+        self.safe_lat &= !m.lat;
+    }
     fn drop_gid(&mut self, g: GlyphId) { self.drop_where(|r| r == g); }
     fn drop_cov(&mut self, cov: &Coverage<'_>) { self.drop_where(|r| cov.get(r).is_some()); }
-    fn drop_cov_class(&mut self, cov: &Coverage<'_>, cd: &ClassDef<'_>, class: u16) {
-        self.drop_where(|r| cov.get(r).is_some() && cd.get(r) == class);
-    }
 }
 
 #[inline]
@@ -270,11 +309,12 @@ impl Latin1Table {
             safe_lat: lat_mask,
         };
         let active_tags = audit::active_feature_tags(features);
+        let mut cond_rules = Vec::new();
         if let Some(gsub) = Gsub::from_font(font_ref).ok()? {
             let (sl, fl) = (gsub.script_list().ok()?, gsub.feature_list().ok()?);
             let active = (!gsub.has_feature_variations())
                 .then(|| audit::default_latin_lookups(&sl, &fl, &active_tags))??;
-            audit_gsub_latin1(&gsub, &active, &is_mark, &mut gs)?;
+            audit_gsub_latin1(&gsub, &active, &is_mark, &mut gs, &mut cond_rules)?;
         }
         if gs.safe_lat == 0 || gs.safe_asc == 0 {
             return None;
@@ -292,6 +332,7 @@ impl Latin1Table {
         if gs.safe_lat == 0 || gs.safe_asc == 0 {
             return None;
         }
+        let safe = SlotMask { asc: gs.safe_asc, lat: gs.safe_lat };
         Some(Self {
             eligible_mask: gs.safe_lat,
             safe_ascii_mask: gs.safe_asc,
@@ -299,7 +340,14 @@ impl Latin1Table {
             kern_al: kern_al.into_boxed_slice(),
             kern_la: kern_la.into_boxed_slice(),
             kern_ll: kern_ll.into_boxed_slice(),
+            context_rules: Latin1CondRuleSet::from_audited(cond_rules, safe),
         })
+    }
+
+    /// Returns `true` if any recorded conditional `GSUB` rule can match the validated row `bytes`.
+    #[inline]
+    pub(crate) fn matches_context(&self, bytes: &[u8], asc_mask: u128, lat_mask: u64) -> bool {
+        self.context_rules.as_deref().is_some_and(|ctx| ctx.matches_row(bytes, asc_mask, lat_mask))
     }
 }
 
@@ -312,13 +360,16 @@ fn audit_gsub_latin1(
     active: &[u16],
     is_mark: &impl Fn(GlyphId) -> bool,
     gs: &mut GlyphSets,
+    cond_rules: &mut Vec<Latin1CondRule>,
 ) -> Option<()> {
     let lookups = gsub.lookup_list().ok()?;
     for &li in active {
         let lookup = lookups.get(usize::from(li)).ok()?;
-        if skips_non_marks(lookup.lookup_flag()) {
+        let flag = lookup.lookup_flag();
+        if skips_non_marks(flag) {
             return None;
         }
+        let unflagged = flag.is_empty();
         match lookup.subtables().ok()? {
             // `subtables()` strictly unwraps ExtensionSubst (type 7) and returns `Err` on
             // invalid/nested/out-of-bounds/mixed/unknown inner types; also reject empty ones.
@@ -376,131 +427,17 @@ fn audit_gsub_latin1(
                 }
             }
             SubstitutionSubtables::Contextual(subs) => {
-                for sub in subs.iter() {
-                    match sub.ok()? {
-                        SequenceContext::Format1(f1) => {
-                            let (cov, rsets) = (f1.coverage(), f1.seq_rule_sets());
-                            for (g, ci) in cov_union_iter(gs, &cov) {
-                                let Some(rs) = rsets.get(ci).ok()? else {
-                                    continue;
-                                };
-                                for rule in rs.seq_rules().iter() {
-                                    let rule = rule.ok()?;
-                                    if !rule.seq_lookup_records().is_empty()
-                                        && rule.input_sequence().iter().all(|c| gs.contains(c))
-                                    {
-                                        gs.drop_gid(g);
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        SequenceContext::Format2(f2) => {
-                            let (cov, cd, rsets) =
-                                (f2.coverage(), f2.class_def(), f2.class_seq_rule_sets());
-                            for (ci, rs) in rsets.iter().enumerate() {
-                                let Some(rs) = rs.ok()? else { continue };
-                                for rule in rs.class_seq_rules().iter() {
-                                    let rule = rule.ok()?;
-                                    if !rule.seq_lookup_records().is_empty()
-                                        && rule
-                                            .input_sequence()
-                                            .iter()
-                                            .all(|c| gs.hits_class(&cd, c))
-                                    {
-                                        gs.drop_cov_class(&cov, &cd, ci as u16);
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        SequenceContext::Format3(f3) => {
-                            if !f3.seq_lookup_records().is_empty() {
-                                let mut it = f3.coverages().iter();
-                                let first = it.next()?.ok()?;
-                                if gs.hits_cov(&first) && all_covs_hit(gs, it)? {
-                                    gs.drop_cov(&first);
-                                }
-                            }
-                        }
-                    }
-                }
+                audit_contextual(subs, unflagged, gs, cond_rules)?;
             }
             SubstitutionSubtables::ChainContextual(subs) => {
-                for sub in subs.iter() {
-                    match sub.ok()? {
-                        ChainedSequenceContext::Format1(f1) => {
-                            let (cov, rsets) = (f1.coverage(), f1.chained_seq_rule_sets());
-                            for (g, ci) in cov_union_iter(gs, &cov) {
-                                let Some(rs) = rsets.get(ci).ok()? else {
-                                    continue;
-                                };
-                                for rule in rs.chained_seq_rules().iter() {
-                                    let rule = rule.ok()?;
-                                    if !rule.seq_lookup_records().is_empty()
-                                        && rule.backtrack_sequence().iter().all(|c| gs.contains(c))
-                                        && rule.input_sequence().iter().all(|c| gs.contains(c))
-                                        && rule.lookahead_sequence().iter().all(|c| gs.contains(c))
-                                    {
-                                        gs.drop_gid(g);
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        ChainedSequenceContext::Format2(f2) => {
-                            let (cov, bcd, icd, lcd, rsets) = (
-                                f2.coverage(),
-                                f2.backtrack_class_def(),
-                                f2.input_class_def(),
-                                f2.lookahead_class_def(),
-                                f2.chained_class_seq_rule_sets(),
-                            );
-                            for (ci, rs) in rsets.iter().enumerate() {
-                                let Some(rs) = rs.ok()? else { continue };
-                                for rule in rs.chained_class_seq_rules().iter() {
-                                    let rule = rule.ok()?;
-                                    if !rule.seq_lookup_records().is_empty()
-                                        && rule
-                                            .backtrack_sequence()
-                                            .iter()
-                                            .all(|c| gs.hits_class(&bcd, c))
-                                        && rule
-                                            .input_sequence()
-                                            .iter()
-                                            .all(|c| gs.hits_class(&icd, c))
-                                        && rule
-                                            .lookahead_sequence()
-                                            .iter()
-                                            .all(|c| gs.hits_class(&lcd, c))
-                                    {
-                                        gs.drop_cov_class(&cov, &icd, ci as u16);
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        ChainedSequenceContext::Format3(f3) => {
-                            if !f3.seq_lookup_records().is_empty()
-                                && all_covs_hit(gs, f3.backtrack_coverages().iter())?
-                                && all_covs_hit(gs, f3.lookahead_coverages().iter())?
-                            {
-                                let mut it = f3.input_coverages().iter();
-                                let first = it.next()?.ok()?;
-                                if gs.hits_cov(&first) && all_covs_hit(gs, it)? {
-                                    gs.drop_cov(&first);
-                                }
-                            }
-                        }
-                    }
-                }
+                audit_chain_contextual(subs, unflagged, gs, cond_rules)?;
             }
         }
     }
     Some(())
 }
 
-fn cov_union_iter(gs: &GlyphSets, cov: &Coverage<'_>) -> Vec<(GlyphId, usize)> {
+pub(super) fn cov_union_iter(gs: &GlyphSets, cov: &Coverage<'_>) -> Vec<(GlyphId, usize)> {
     let mut out = Vec::new();
     for (s, reach) in gs.asc_reach.iter().enumerate() {
         if has_byte(gs.safe_asc, ASCII_START + s as u8) {
@@ -521,19 +458,6 @@ fn cov_union_iter(gs: &GlyphSets, cov: &Coverage<'_>) -> Vec<(GlyphId, usize)> {
         }
     }
     out
-}
-
-fn all_covs_hit<'a>(
-    gs: &GlyphSets,
-    it: impl Iterator<Item = Result<Coverage<'a>, rune_font::FontError>>,
-) -> Option<bool> {
-    for res in it {
-        let cov = res.ok()?;
-        if !gs.hits_cov(&cov) {
-            return Some(false);
-        }
-    }
-    Some(true)
 }
 
 #[inline]
@@ -844,5 +768,48 @@ mod tests {
         // `'0'` remains safe because neither its cmap nor shaped/intermediate glyph matched.
         assert!(has_byte(gs.safe_asc, b'0'));
         assert_eq!(gs.asc[zero], z_tf);
+    }
+
+    #[test]
+    fn mask_class_covers_class_zero_and_reachable_alternates() {
+        // ClassDef Format 1: startGlyphID = 10, glyphCount = 1, classValue = [1].
+        // Every other glyph (including unlisted ASCII and Latin-1 glyphs) maps to class 0.
+        let cd_f1 = ClassDef::parse(&[0, 1, 0, 10, 0, 1, 0, 1]).expect("ClassDef fmt1");
+        // ClassDef Format 2: 1 range [20..=20] -> class 2.
+        let cd_f2 = ClassDef::parse(&[0, 2, 0, 1, 0, 20, 0, 20, 0, 2]).expect("ClassDef fmt2");
+        let a_slot = usize::from(b'A' - ASCII_START);
+        let b_slot = usize::from(b'a' - ASCII_START);
+        let d_slot = usize::from(b'0' - ASCII_START);
+        let e_slot = ('é' as usize) - 0xC0;
+        let mut asc_reach = vec![Vec::new(); ASCII_COUNT].into_boxed_slice();
+        asc_reach[a_slot] = vec![GlyphId::new(10)];
+        asc_reach[b_slot] = vec![GlyphId::new(30)];
+        // Digit reaches both class-1 nominal glyph 10 and class-0 alternate glyph 110.
+        asc_reach[d_slot] = vec![GlyphId::new(10), GlyphId::new(110)];
+        let mut lat_reach = vec![Vec::new(); LATIN1_COUNT].into_boxed_slice();
+        lat_reach[e_slot] = vec![GlyphId::new(40)];
+        let gs = GlyphSets {
+            asc: [GlyphId::NOTDEF; ASCII_COUNT],
+            lat: [GlyphId::NOTDEF; LATIN1_COUNT],
+            asc_reach,
+            lat_reach,
+            safe_asc: (1_u128 << b'A') | (1_u128 << b'a') | (1_u128 << b'0'),
+            safe_lat: 1_u64 << e_slot,
+        };
+        let c0 = gs.mask_class(&cd_f1, 0);
+        assert!(!has_byte(c0.asc, b'A'));
+        assert!(has_byte(c0.asc, b'a'));
+        assert!(has_byte(c0.asc, b'0'));
+        assert_ne!(c0.lat & (1_u64 << e_slot), 0);
+        let c1 = gs.mask_class(&cd_f1, 1);
+        assert!(has_byte(c1.asc, b'A'));
+        assert!(has_byte(c1.asc, b'0'));
+        assert!(!has_byte(c1.asc, b'a'));
+        assert_eq!(c1.lat, 0);
+        // Format 2: none of our glyphs fall in [20..=20], so class 0 hits every safe slot.
+        let f2_c0 = gs.mask_class(&cd_f2, 0);
+        assert_eq!(f2_c0.asc, gs.safe_asc);
+        assert_eq!(f2_c0.lat, gs.safe_lat);
+        assert!(gs.mask_class(&cd_f2, 2).is_empty());
     }
 }
