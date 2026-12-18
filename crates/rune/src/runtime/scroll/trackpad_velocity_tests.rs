@@ -401,4 +401,39 @@ fn brief_pullback_above_distance_hysteresis_waits_for_reversal_span() {
     continued.record(0.076, -2.0, 80.0);
     let v_cont = continued.release_velocity(0.080);
     assert!(v_cont < -300.0 && v_cont > -700.0, "sustained pullback should reverse cleanly: {v_cont}");
+
+    // Exact 12 ms reversals must trim consistently across timestamp origins whose f64 difference
+    // rounds slightly below REVERSAL_MIN_SPAN (e.g. 0.072 - 0.060, 1e6 + 0.072 - (1e6 + 0.060))
+    // as well as above (0.064 - 0.052), while 11 ms stays unconfirmed.
+    assert!(0.072_f64 - 0.060_f64 < REVERSAL_MIN_SPAN);
+    assert!(0.064_f64 - 0.052_f64 >= REVERSAL_MIN_SPAN);
+    for (label, epoch, t_peak) in [
+        ("52->64 ms", 0.0_f64, 0.052_f64),
+        ("60->72 ms", 0.0_f64, 0.060_f64),
+        ("epoch 1e6 52->64 ms", 1e6_f64, 0.052_f64),
+        ("epoch 1e6 60->72 ms", 1e6_f64, 0.060_f64),
+    ] {
+        let mut vt = VelocityTrack::new(epoch + (t_peak - 0.040), 30.0);
+        vt.record(epoch + (t_peak - 0.020), 30.0, 60.0);
+        vt.record(epoch + t_peak, 30.0, 90.0);
+        vt.record(epoch + (t_peak + 0.004), -6.0, 84.0);
+        vt.record(epoch + (t_peak + 0.008), -6.0, 78.0);
+        let mut at_11ms = vt;
+        at_11ms.record(epoch + (t_peak + 0.011), -6.0, 72.0);
+        let v_11 = at_11ms.release_velocity(epoch + (t_peak + 0.011));
+        assert!(v_11 > 0.0, "{label}: 11 ms reversal should remain unconfirmed, got {v_11}");
+
+        vt.record(epoch + (t_peak + 0.012), -6.0, 72.0);
+        assert_near(vt.release_velocity(epoch + (t_peak + 0.012)), -1500.0, 1.0, label);
+    }
+
+    // Explicit decimal-literal 60 -> 72 ms and 60 -> 71 ms after the +90 pt swipe.
+    let mut lit_12 = base_swipe();
+    lit_12.record(0.064, -6.0, 84.0);
+    lit_12.record(0.068, -6.0, 78.0);
+    let mut lit_11 = lit_12;
+    lit_11.record(0.071, -6.0, 72.0);
+    assert!(lit_11.release_velocity(0.071) > 0.0, "60->71 ms must stay unconfirmed");
+    lit_12.record(0.072, -6.0, 72.0);
+    assert_near(lit_12.release_velocity(0.072), -1500.0, 1.0, "literal 60->72 ms");
 }

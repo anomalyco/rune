@@ -174,7 +174,7 @@ impl VelocityTrack {
                 let keep = self.peak_age.clamp(1, self.len);
                 let peak_t = self.t[self.back_idx(keep as usize - 1)];
                 if -shift >= f64::from(REVERSAL_HYSTERESIS)
-                    && at - peak_t >= REVERSAL_MIN_SPAN
+                    && at - peak_t + TIME_EPS >= REVERSAL_MIN_SPAN
                     && delta_sign(delta) == -self.dir
                 {
                     // O(1) ring trim: retain only samples from the turning point onwards.
