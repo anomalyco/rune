@@ -193,7 +193,7 @@ fn hidden_budgeted_window_keeps_atlas_volatile_head_and_memos_warm() {
 
     // Re-showing promotes the head back to Resident with zero CPU reload and zero memo misses.
     win.rt_mut().settle_reveal();
-    crate::runtime::hooks::paint::invalidate_idle(&mut win.rt_mut().paint);
+    rune_runtime::runtime::hooks::paint::invalidate_idle(&mut win.rt_mut().paint);
     render_frame(&mut win);
     assert_eq!(
         rune_image::head_state_for_test(img_id),
