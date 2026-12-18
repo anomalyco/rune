@@ -24,8 +24,9 @@ use super::monitor::{
     self, find_native_display_mode, monitor_for_screen, ns_screen_for_display_id,
 };
 use super::objc::{retain_static_str, set_style_flag};
+use super::window::{MAX_CONTENT_EXTENT, sanitize_content_bound};
 use super::window_delegate::RuneWindowDelegate;
-use crate::dpi::{LogicalSize, Size};
+use crate::dpi::Size;
 use crate::monitor::{MonitorHandle, MonitorNativeId, VideoModeInfo};
 use crate::platform::macos::OptionAsAlt;
 use crate::window::{Fullscreen, Theme, WindowLevel};
@@ -444,9 +445,7 @@ impl RuneWindowDelegate {
     }
 
     pub(crate) fn set_min_inner_size(&self, dimensions: Option<Size>) {
-        let dim = dimensions.unwrap_or(Size::Logical(LogicalSize::new(0.0, 0.0)));
-        let min = dim.to_logical::<f64>(self.scale_factor());
-        let min_size = NSSize::new(min.width, min.height);
+        let min_size = sanitize_content_bound(dimensions, self.scale_factor(), 0.0);
         self.window().set_content_min_size(min_size);
         self.clamp_inner_size_if_restored(|mut cur| {
             cur.width = cur.width.max(min_size.width);
@@ -456,10 +455,7 @@ impl RuneWindowDelegate {
     }
 
     pub(crate) fn set_max_inner_size(&self, dimensions: Option<Size>) {
-        let dim = dimensions
-            .unwrap_or(Size::Logical(LogicalSize::new(f64::from(f32::MAX), f64::from(f32::MAX))));
-        let max = dim.to_logical::<f64>(self.scale_factor());
-        let max_size = NSSize::new(max.width, max.height);
+        let max_size = sanitize_content_bound(dimensions, self.scale_factor(), MAX_CONTENT_EXTENT);
         self.window().set_content_max_size(max_size);
         self.clamp_inner_size_if_restored(|mut cur| {
             cur.width = cur.width.min(max_size.width);

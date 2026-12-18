@@ -508,7 +508,7 @@ fn exclusive_fullscreen_preserves_shield_level_and_restores_window_level_on_main
 
 #[test]
 fn clamp_initial_content_size_matches_min_then_max_and_guards_bounds() {
-    use super::window::clamp_initial_content_size;
+    use super::window::{MAX_CONTENT_EXTENT, clamp_initial_content_size, sanitize_content_bound};
     use crate::dpi::{LogicalSize, PhysicalSize, Size};
 
     // Exact #9471 repro: 420x300 clamped up to default 420x400 min size.
@@ -517,7 +517,6 @@ fn clamp_initial_content_size_matches_min_then_max_and_guards_bounds() {
             NSSize::new(420.0, 300.0),
             Some(Size::Logical(LogicalSize::new(420.0, 400.0))),
             None,
-            2.0,
             false,
         ),
         NSSize::new(420.0, 400.0),
@@ -528,7 +527,6 @@ fn clamp_initial_content_size_matches_min_then_max_and_guards_bounds() {
             NSSize::new(1200.0, 900.0),
             None,
             Some(Size::Logical(LogicalSize::new(800.0, 600.0))),
-            1.0,
             false,
         ),
         NSSize::new(800.0, 600.0),
@@ -539,7 +537,6 @@ fn clamp_initial_content_size_matches_min_then_max_and_guards_bounds() {
             NSSize::new(300.0, 900.0),
             Some(Size::Logical(LogicalSize::new(420.0, 400.0))),
             Some(Size::Logical(LogicalSize::new(800.0, 600.0))),
-            1.0,
             false,
         ),
         NSSize::new(420.0, 600.0),
@@ -550,43 +547,91 @@ fn clamp_initial_content_size_matches_min_then_max_and_guards_bounds() {
             NSSize::new(450.0, 450.0),
             Some(Size::Logical(LogicalSize::new(600.0, 600.0))),
             Some(Size::Logical(LogicalSize::new(500.0, 400.0))),
-            1.0,
             false,
         ),
         NSSize::new(500.0, 400.0),
     );
-    // PhysicalSize bounds convert at the given scale factor (2x Retina).
-    assert_eq!(
-        clamp_initial_content_size(
-            NSSize::new(420.0, 300.0),
+    // PhysicalSize bounds (alone or mixed with Logical) are deferred to `RuneWindowDelegate::new`
+    // so they are never converted with a mismatched main-screen scale.
+    for (min, max) in [
+        (
             Some(Size::Physical(PhysicalSize::new(840, 800))),
             Some(Size::Physical(PhysicalSize::new(1600, 1200))),
-            2.0,
-            false,
         ),
-        NSSize::new(420.0, 400.0),
-    );
+        (
+            Some(Size::Physical(PhysicalSize::new(840, 800))),
+            Some(Size::Logical(LogicalSize::new(300.0, 200.0))),
+        ),
+        (
+            Some(Size::Logical(LogicalSize::new(600.0, 600.0))),
+            Some(Size::Physical(PhysicalSize::new(1000, 900))),
+        ),
+    ] {
+        assert_eq!(
+            clamp_initial_content_size(NSSize::new(420.0, 300.0), min, max, false),
+            NSSize::new(420.0, 300.0),
+        );
+    }
     // Maximized launch skips min/max clamping (matching `clamp_inner_size_if_restored`).
     assert_eq!(
         clamp_initial_content_size(
             NSSize::new(420.0, 300.0),
             Some(Size::Logical(LogicalSize::new(600.0, 500.0))),
             Some(Size::Logical(LogicalSize::new(300.0, 200.0))),
-            2.0,
             true,
         ),
         NSSize::new(420.0, 300.0),
     );
-    // Non-finite / negative size axes become 0.0; non-finite / negative bounds are ignored.
+    // Non-finite / negative size axes become 0.0; non-finite / negative bounds fall back per axis.
     assert_eq!(
         clamp_initial_content_size(
             NSSize::new(f64::NAN, -10.0),
             Some(Size::Logical(LogicalSize::new(-5.0, f64::INFINITY))),
             Some(Size::Logical(LogicalSize::new(f64::NAN, -1.0))),
-            0.0,
             false,
         ),
         NSSize::new(0.0, 0.0),
+    );
+    assert_eq!(
+        clamp_initial_content_size(
+            NSSize::new(300.0, 300.0),
+            Some(Size::Logical(LogicalSize::new(420.0, f64::NAN))),
+            Some(Size::Logical(LogicalSize::new(-1.0, 250.0))),
+            false,
+        ),
+        NSSize::new(420.0, 250.0),
+    );
+
+    // `sanitize_content_bound` replaces `None` and invalid axes with `fallback`, and converts
+    // `PhysicalSize` using a valid positive scale (falling back to 1.0 otherwise).
+    assert_eq!(sanitize_content_bound(None, 2.0, 0.0), NSSize::new(0.0, 0.0));
+    assert_eq!(
+        sanitize_content_bound(None, 2.0, MAX_CONTENT_EXTENT),
+        NSSize::new(MAX_CONTENT_EXTENT, MAX_CONTENT_EXTENT),
+    );
+    assert_eq!(
+        sanitize_content_bound(Some(Size::Physical(PhysicalSize::new(840, 800))), 2.0, 0.0),
+        NSSize::new(420.0, 400.0),
+    );
+    assert_eq!(
+        sanitize_content_bound(Some(Size::Physical(PhysicalSize::new(840, 800))), 0.0, 0.0),
+        NSSize::new(840.0, 800.0),
+    );
+    assert_eq!(
+        sanitize_content_bound(
+            Some(Size::Logical(LogicalSize::new(f64::NAN, 400.0))),
+            1.0,
+            0.0,
+        ),
+        NSSize::new(0.0, 400.0),
+    );
+    assert_eq!(
+        sanitize_content_bound(
+            Some(Size::Logical(LogicalSize::new(500.0, f64::INFINITY))),
+            1.0,
+            MAX_CONTENT_EXTENT,
+        ),
+        NSSize::new(500.0, MAX_CONTENT_EXTENT),
     );
 }
 
@@ -630,4 +675,24 @@ fn initial_clamped_window_opens_at_clamped_size_with_frame_observer_armed_on_mai
         .size;
     assert_eq!(max_content, NSSize::new(500.0, 450.0));
     assert!(max_guard.delegate.view().view_state().observing_frame.get());
+
+    // Deferred `Size::Physical` bound clamps against the attached window's live scale factor,
+    // and non-finite/negative bound axes fall back without corrupting content size.
+    let live_scale = min_guard.delegate.scale_factor();
+    let mut phys_attrs = WindowAttributes::default();
+    phys_attrs.visible = false;
+    phys_attrs.inner_size = Some(Size::Logical(LogicalSize::new(300.0, 300.0)));
+    phys_attrs.min_inner_size = Some(Size::Physical(crate::dpi::PhysicalSize::new(
+        (460.0 * live_scale).round() as u32,
+        (420.0 * live_scale).round() as u32,
+    )));
+    phys_attrs.max_inner_size = Some(Size::Logical(LogicalSize::new(f64::NAN, -1.0)));
+    let phys_guard = TestWindowGuard::new(mtm, phys_attrs);
+    let phys_content = phys_guard
+        .delegate
+        .window()
+        .content_rect_for_frame_rect(phys_guard.delegate.window().frame())
+        .size;
+    assert_eq!(phys_content, NSSize::new(460.0, 420.0));
+    assert!(phys_guard.delegate.view().view_state().observing_frame.get());
 }
