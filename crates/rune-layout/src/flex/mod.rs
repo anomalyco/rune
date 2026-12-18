@@ -469,10 +469,12 @@ pub(crate) fn step_flex(
                     return push;
                 }
                 let (lb, le) = (s.line_base as usize, s.line_end as usize);
-                // Match `fast_col`, `fast_row`, and `leaf`: `ContentSize` probes report
-                // unclamped content cross size so callers clamp once and detect narrowing.
-                if s.input.run_mode == RunMode::ComputeSize
+                // Leave column horizontal `ContentSize` probes unclamped so `HypCross` clamps once
+                // and detects narrowing without losing main-axis or row cross-height clamping.
+                if s.constants.is_column
+                    && s.input.run_mode == RunMode::ComputeSize
                     && s.input.sizing_mode == SizingMode::ContentSize
+                    && s.input.axis == RequestedAxis::Horizontal
                 {
                     s.constants.min_size = Size::NONE;
                     s.constants.max_size = Size::NONE;

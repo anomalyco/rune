@@ -642,3 +642,30 @@ fn remeasured_shrinkable_child_keeps_new_content_minimum_height() {
         approx(lst.box_layout(leaf).h, expected_h);
     }
 }
+
+#[test]
+fn auto_height_column_clamps_non_shrinking_column_reverse_child_max_height() {
+    for avail in [
+        Size::MAX_CONTENT,
+        Size::new(
+            AvailableSpace::Definite(300.0),
+            AvailableSpace::Definite(400.0),
+        ),
+    ] {
+        let mut st = LayoutStore::new();
+        st.begin_commit();
+        let content = add_node(&mut st, 3, 2, fixed_style(100.0, 600.0), None, &[]);
+        let mut child_s = LayoutStyle::rune_base(FlexDirection::ColumnReverse);
+        child_s.set_flex_shrink(0.0);
+        child_s.set_max_height(length(100.0));
+        let child = add_node(&mut st, 2, 1, child_s, None, &[content]);
+        let mut parent_s = LayoutStyle::rune_base(FlexDirection::Column);
+        parent_s.set_width(length(300.0));
+        let parent = add_node(&mut st, 1, 0, parent_s, None, &[child]);
+        st.finish_flatten();
+
+        st.compute_layout(parent, avail, def_leaf);
+        approx(st.box_layout(child).h, 100.0);
+        approx(st.box_layout(parent).h, 100.0);
+    }
+}
