@@ -1,6 +1,13 @@
+mod trash;
+
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+pub use trash::{
+    TrashCall, TrashDone, TrashDoneFn, TrashError, TrashFailure, TrashQueue, TrashReply,
+    TrashRequest, make_trash_paths, trash_done,
+};
 
 /// Why a local path was refused or couldn't be opened.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -604,7 +611,7 @@ impl crate::Tx {
     Ok(path.to_path_buf())
 }
 
-fn has_embedded_nul(os: &OsStr) -> bool {
+pub(crate) fn has_embedded_nul(os: &OsStr) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;

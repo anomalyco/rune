@@ -11,7 +11,7 @@ use rune_el::haptics::Haptic;
 use rune_el::look_up::{LookUpAnchor, LookUpRequest, PendingLookUp};
 #[cfg(feature = "desktop-shell")]
 use rune_el::open_path::{OpenPathError, OpenWithCallback, OpenWithReply, OpenWithRequest};
-use rune_el::open_path::{OpenWithCall, PathRequest};
+use rune_el::open_path::{OpenWithCall, PathRequest, TrashCall, TrashError};
 use rune_el::runtime_pods::app::CloseResponse;
 use rune_el::runtime_pods::quit::{QuitCleanupStatus, QuitKeyEvent, QuitKeyResponse, QuitResponse};
 use rune_el::runtime_pods::system_material::MaterialDraw;
@@ -171,6 +171,70 @@ impl RuntimeCore {
         self.host.open_with_pending_mut().drain_completed(|f, result| {
             queue.push(crate::runtime::input::action::Action::OpenWithDone(f, result));
         })
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[doc(hidden)] pub fn trash_paths(&mut self, requests: Vec<TrashCall>) {
+        if rune_core::offscreen_latch::offscreen_dialogs_suppressed() {
+            for call in requests {
+                if let Some(done) = call.done.take() {
+                    self.frame.queue.push(crate::runtime::input::action::Action::Trashed(
+                        done,
+                        Err(TrashError::Failed(
+                            "trashing paths is disabled while rendering offscreen".into(),
+                        )),
+                    ));
+                }
+            }
+            return;
+        }
+        for call in requests {
+            let Some(done) = call.done.take() else {
+                continue;
+            };
+            let (id, reply) = self.host.trash.alloc(done);
+            if self.host.open_urls_natively {
+                #[cfg(feature = "desktop-shell")]
+                if let Err(err) = crate::runtime::host_hooks::trash_paths_native(call.paths, reply)
+                {
+                    let _ = self.complete_trash(id, Err(err));
+                }
+                #[cfg(not(feature = "desktop-shell"))]
+                {
+                    let _ = (call.paths, reply);
+                    let _ = self.complete_trash(id, Err(TrashError::Unsupported));
+                }
+            } else {
+                self.host.trash.push_pending(id, call.paths);
+            }
+        }
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn has_trash_answers(&self) -> bool {
+        self.host.trash.has_answers()
+    }
+
+    #[doc(hidden)] pub fn take_trash_answers(&mut self) -> bool {
+        let queue = &mut self.frame.queue;
+        self.host.trash.take_answers(|done, result| {
+            queue.push(crate::runtime::input::action::Action::Trashed(done, result));
+        })
+    }
+
+    #[doc(hidden)] pub fn complete_trash(
+        &mut self,
+        id: u64,
+        result: Result<(), TrashError>,
+    ) -> bool {
+        let Some(done) = self.host.trash.complete(id) else {
+            return false;
+        };
+        self.frame
+            .queue
+            .push(crate::runtime::input::action::Action::Trashed(done, result));
+        true
     }
 
     /// Virtual wall-clock override snapshot, exposed for `app::shared_runtime`.

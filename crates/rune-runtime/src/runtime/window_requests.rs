@@ -197,6 +197,8 @@ use presentation::FitHold;
     open_with_requests: Vec<crate::open_path::OpenWithRequest>,
     /// In-flight off-thread `Tx::open_paths_with_then` / `Tx::open_with` callbacks and headless override.
     open_with_pending: crate::open_path::OpenWithPending,
+    /// Pending headless trash requests and in-flight trash callbacks (`Tx::trash_paths`).
+    #[doc(hidden)] pub trash: crate::open_path::TrashQueue,
     /// System Look Up requests queued by `Tx::look_up` (`Runtime::take_look_up_requests`).
     look_up_requests: Vec<crate::LookUpRequest>,
     /// Schemes `AppHandle::register_url_scheme` / `claim_url_scheme` asked to claim in headless runs (`Runtime::take_url_scheme_requests`).
@@ -464,6 +466,7 @@ impl HostState {
             path_requests: Vec::new(),
             open_with_requests: Vec::new(),
             open_with_pending: Default::default(),
+            trash: Default::default(),
             look_up_requests: Vec::new(),
             url_scheme_requests: Vec::new(),
             url_scheme_restore_requests: Vec::new(),

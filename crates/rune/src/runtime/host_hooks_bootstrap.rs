@@ -181,6 +181,8 @@ pub(crate) fn ensure_platform() -> &'static PlatformRuntimeHooks {
         open_path_native: crate::open_path::dispatch_path_native,
         #[cfg(feature = "desktop-shell")]
         open_with_path_native: crate::open_path::dispatch_open_with_path_native,
+        #[cfg(feature = "desktop-shell")]
+        trash_paths_native: crate::open_path::dispatch_trash_paths_native,
     })
 }
 

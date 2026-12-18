@@ -431,6 +431,26 @@ impl<S: 'static> Runtime<S> {
         self.core_mut().host.set_headless_open_with_error(error);
     }
 
+    /// Takes the trash requests queued by [`Tx::trash_paths`] that this runtime did not execute
+    /// natively (all of them in headless runs and tests, none in a live desktop window).
+    ///
+    /// Settle each returned request's `id` with [`Self::complete_trash`] so its callback runs on
+    /// the next frame.
+    #[inline(always)]
+    pub fn take_trash_requests(&mut self) -> Vec<crate::TrashRequest> {
+        self.core_mut().host.trash.take_requests()
+    }
+
+    /// Resolves a [`TrashRequest`](crate::TrashRequest) previously drained from
+    /// [`Self::take_trash_requests`], queueing its [`Tx::trash_paths`] callback for the next
+    /// frame.
+    ///
+    /// Unknown, already-settled, or not-yet-taken `id`s are ignored and return `false`.
+    #[inline(always)]
+    pub fn complete_trash(&mut self, id: u64, result: Result<(), crate::TrashError>) -> bool {
+        self.core_mut().complete_trash(id, result)
+    }
+
     /// Takes and clears system Look Up requests queued by [`Tx::look_up`](crate::Tx::look_up)
     /// (recorded in headless runs and tests, presented natively on macOS and iOS).
     #[inline(always)]

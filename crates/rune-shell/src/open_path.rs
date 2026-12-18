@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 #[doc(hidden)] pub mod freedesktop;
 #[cfg(target_os = "macos")]
 #[doc(hidden)] pub mod macos;
+#[doc(hidden)] pub mod trash;
 #[cfg(target_os = "windows")]
 #[doc(hidden)] pub mod windows_shell;
 
@@ -47,7 +48,10 @@ use windows_shell::{dispatch_native, dispatch_open_with_native};
 #[cfg(all(any(test, feature = "test-hooks"), target_os = "windows"))]
 #[allow(unused_imports)] use windows_shell::build_shell_execute_info;
 
-pub use rune_el::open_path::{OpenPathError, OpenWithRequest, PathAction, PathRequest};
+pub use rune_el::open_path::{
+    OpenPathError, OpenWithRequest, PathAction, PathRequest, TrashError, TrashFailure, TrashRequest,
+};
+use rune_el::open_path::TrashReply;
 #[cfg(any(test, feature = "test-hooks"))]
 #[allow(unused_imports)] use rune_el::open_path::check_for_platform;
 use rune_el::open_path::{OpenWithReply, SUPPORTED_PLATFORM, make_open_with_request, make_request};
@@ -176,16 +180,47 @@ pub fn open_paths_with(
     dispatch_open_with_native(request, on_done)
 }
 
+/// Move one or more local files or folders to the OS Trash or Recycle Bin synchronously without a
+/// [`crate::Tx`], for background worker threads and CLI callers.
+///
+/// Validates `paths` syntactically (`Empty`, embedded NUL -> `Invalid`, web/mobile ->
+/// `Unsupported`), attempts every path in the batch, and never falls back to permanent deletion.
+/// Under headless runs, tests, and offscreen dialog suppression, this validates and returns
+/// `Ok(())` without touching disk. When a [`crate::Tx`] is available, prefer
+/// [`crate::Tx::trash_paths`] so the move runs off the UI thread and headless runtimes capture
+/// requests for [`crate::Runtime::take_trash_requests`].
+pub fn trash_paths(
+    paths: impl IntoIterator<Item = impl AsRef<Path>>,
+) -> Result<(), TrashError> {
+    rune_host::app::ensure_host_hooks();
+    let mut iter = paths.into_iter();
+    let mut next = || iter.next().map(|p| p.as_ref().to_path_buf());
+    trash::dispatch_trash_for_platform(
+        &mut next,
+        SUPPORTED_PLATFORM,
+        headless(),
+        trash::trash_paths_sync,
+    )
+}
+
+#[inline]
+#[doc(hidden)] pub fn dispatch_trash_paths_native(
+    paths: Vec<PathBuf>,
+    reply: TrashReply,
+) -> Result<(), TrashError> {
+    if headless() {
+        reply.send(Ok(()));
+        return Ok(());
+    }
+    trash::dispatch_native(paths, reply)
+}
+
 /// Encodes an absolute Unix path's raw bytes as an RFC 8089 `file://` URI for
 /// `org.freedesktop.FileManager1.ShowItems`. Returns `None` if `bytes` is empty, does not
 /// start with `/`, or contains an interior NUL byte.
-#[cfg(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "dbus"), test, feature = "test-hooks"))]
-#[doc(hidden)] pub fn file_uri_from_bytes(bytes: &[u8]) -> Option<String> {
-    if !bytes.starts_with(b"/") || bytes.contains(&0) {
-        return None;
-    }
-    let mut out = String::with_capacity("file://".len() + bytes.len() + 16);
-    out.push_str("file://");
+#[cfg(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))), test, feature = "test-hooks"))]
+#[doc(hidden)] pub fn percent_encode_path_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() + 16);
     for &b in bytes {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/') {
             out.push(b as char);
@@ -194,6 +229,18 @@ pub fn open_paths_with(
             write!(out, "%{b:02X}").ok();
         }
     }
+    out
+}
+
+#[cfg(any(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "dbus"), test, feature = "test-hooks"))]
+#[doc(hidden)] pub fn file_uri_from_bytes(bytes: &[u8]) -> Option<String> {
+    if !bytes.starts_with(b"/") || bytes.contains(&0) {
+        return None;
+    }
+    let encoded = percent_encode_path_bytes(bytes);
+    let mut out = String::with_capacity("file://".len() + encoded.len());
+    out.push_str("file://");
+    out.push_str(&encoded);
     Some(out)
 }
 

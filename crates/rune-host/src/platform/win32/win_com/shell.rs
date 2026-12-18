@@ -27,6 +27,8 @@ use super::take_out_ptr;
     Guid::from_u128(0xdc1c5a9c_e88a_4dde_a5a1_60f82a20aef7);
 #[doc(hidden)] pub const CLSID_FILE_SAVE_DIALOG: Guid =
     Guid::from_u128(0xc0b4e2f3_ba21_4773_8dba_335ec946eb8b);
+#[doc(hidden)] pub const CLSID_FILE_OPERATION: Guid =
+    Guid::from_u128(0x3ad05575_8857_4850_9277_11b85bdb8e09);
 #[doc(hidden)] pub const CLSID_DRAG_DROP_HELPER: Guid =
     Guid::from_u128(0x4657278a_411b_11d2_839a_00c04fd918d0);
 #[doc(hidden)] pub const CLSID_TASKBAR_LIST: Guid =
@@ -286,6 +288,59 @@ unsafe impl ComInterface for IShellItemArray {
     const IID: Guid = Guid::from_u128(0xb63ea76d_1f85_456f_a19c_48159efa858b);
 }
 
+#[repr(C)]
+#[doc(hidden)] pub struct IFileOperationVtbl {
+    pub base: IUnknownVtbl,
+    pub _before_flags: [RawFn; 2],
+    pub SetOperationFlags: unsafe extern "system" fn(*mut c_void, u32) -> HResult,
+    pub _before_delete: [RawFn; 12],
+    pub DeleteItem: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> HResult,
+    pub _before_perform: [RawFn; 2],
+    pub PerformOperations: unsafe extern "system" fn(*mut c_void) -> HResult,
+    pub GetAnyOperationsAborted: unsafe extern "system" fn(*mut c_void, *mut BOOL) -> HResult,
+}
+#[doc(hidden)] pub struct IFileOperation;
+unsafe impl ComInterface for IFileOperation {
+    type Vtbl = IFileOperationVtbl;
+    const IID: Guid = Guid::from_u128(0x947aab5f_0a5c_4c13_b4d6_4bf7836fc9f8);
+}
+
+#[repr(C)]
+#[doc(hidden)] pub struct IFileOperationProgressSinkVtbl {
+    pub base: IUnknownVtbl,
+    pub StartOperations: unsafe extern "system" fn(*mut c_void) -> HResult,
+    pub FinishOperations: unsafe extern "system" fn(*mut c_void, HResult) -> HResult,
+    pub PreRenameItem: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, PCWSTR) -> HResult,
+    pub PostRenameItem:
+        unsafe extern "system" fn(*mut c_void, u32, *mut c_void, PCWSTR, HResult, *mut c_void) -> HResult,
+    pub PreMoveItem:
+        unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *mut c_void, PCWSTR) -> HResult,
+    pub PostMoveItem: unsafe extern "system" fn(
+        *mut c_void, u32, *mut c_void, *mut c_void, PCWSTR, HResult, *mut c_void,
+    ) -> HResult,
+    pub PreCopyItem:
+        unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *mut c_void, PCWSTR) -> HResult,
+    pub PostCopyItem: unsafe extern "system" fn(
+        *mut c_void, u32, *mut c_void, *mut c_void, PCWSTR, HResult, *mut c_void,
+    ) -> HResult,
+    pub PreDeleteItem: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) -> HResult,
+    pub PostDeleteItem:
+        unsafe extern "system" fn(*mut c_void, u32, *mut c_void, HResult, *mut c_void) -> HResult,
+    pub PreNewItem: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, PCWSTR) -> HResult,
+    pub PostNewItem: unsafe extern "system" fn(
+        *mut c_void, u32, *mut c_void, PCWSTR, PCWSTR, u32, HResult, *mut c_void,
+    ) -> HResult,
+    pub UpdateProgress: unsafe extern "system" fn(*mut c_void, u32, u32) -> HResult,
+    pub ResetTimer: unsafe extern "system" fn(*mut c_void) -> HResult,
+    pub PauseTimer: unsafe extern "system" fn(*mut c_void) -> HResult,
+    pub ResumeTimer: unsafe extern "system" fn(*mut c_void) -> HResult,
+}
+#[doc(hidden)] pub struct IFileOperationProgressSink;
+unsafe impl ComInterface for IFileOperationProgressSink {
+    type Vtbl = IFileOperationProgressSinkVtbl;
+    const IID: Guid = Guid::from_u128(0x04b0f1a7_9490_44bc_96e1_4296a31252e2);
+}
+
 // ── Jump List & Property Store ────────────────────────────────────────────────────────────────────
 
 #[repr(C)]
@@ -517,6 +572,14 @@ const _: () = {
     assert!(size_of::<IShellItemArrayVtbl>() == 10 * P);
     assert!(offset_of!(IShellItemArrayVtbl, GetCount) == 7 * P);
     assert!(offset_of!(IShellItemArrayVtbl, GetItemAt) == 8 * P);
+    assert!(size_of::<IFileOperationVtbl>() == 23 * P);
+    assert!(offset_of!(IFileOperationVtbl, SetOperationFlags) == 5 * P);
+    assert!(offset_of!(IFileOperationVtbl, DeleteItem) == 18 * P);
+    assert!(offset_of!(IFileOperationVtbl, PerformOperations) == 21 * P);
+    assert!(offset_of!(IFileOperationVtbl, GetAnyOperationsAborted) == 22 * P);
+    assert!(size_of::<IFileOperationProgressSinkVtbl>() == 19 * P);
+    assert!(offset_of!(IFileOperationProgressSinkVtbl, PreDeleteItem) == 11 * P);
+    assert!(offset_of!(IFileOperationProgressSinkVtbl, PostDeleteItem) == 12 * P);
     assert!(size_of::<ICustomDestinationListVtbl>() == 12 * P);
     assert!(offset_of!(ICustomDestinationListVtbl, BeginList) == 4 * P);
     assert!(offset_of!(ICustomDestinationListVtbl, AppendCategory) == 5 * P);

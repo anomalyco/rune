@@ -908,3 +908,160 @@ fn native_open_with_async_reply_wakes_and_delivers_and_sync_err_reports() {
         assert_eq!(suppressed_res, Some(Err(OpenPathError::Unsupported)));
     }
 }
+
+#[test]
+fn validates_trash_paths_syntax_and_display() {
+    let check = |items: &[&str], supported: bool| {
+        let mut iter = items.iter().copied().map(PathBuf::from);
+        let mut next = || iter.next();
+        make_trash_paths(&mut next, supported)
+    };
+    assert_eq!(check(&[], true), Err(TrashError::Empty));
+    assert_eq!(check(&[""], true), Err(TrashError::Empty));
+    assert_eq!(check(&["/tmp/a.txt", ""], true), Err(TrashError::Empty));
+    assert_eq!(check(&["a\0b"], true), Err(TrashError::Invalid));
+    assert_eq!(check(&["/tmp/a.txt"], false), Err(TrashError::Unsupported));
+    assert_eq!(
+        check(&["/tmp/a.jpg", "relative/b.xmp"], true),
+        Ok(vec![PathBuf::from("/tmp/a.jpg"), PathBuf::from("relative/b.xmp")]),
+    );
+    assert_eq!(TrashError::Empty.to_string(), "empty path");
+    assert_eq!(TrashError::Invalid.to_string(), "not a valid path");
+    assert!(TrashError::Unsupported.to_string().contains("not supported"));
+    assert_eq!(
+        TrashError::Failed("boom".into()).to_string(),
+        "couldn't move path to the Trash or Recycle Bin: boom",
+    );
+    let single = TrashError::Batch {
+        succeeded: Vec::new(),
+        failed: vec![TrashFailure { path: PathBuf::from("a.jpg"), reason: "missing".into() }],
+    };
+    assert_eq!(single.to_string(), "couldn't move a.jpg to the Trash or Recycle Bin: missing");
+    let partial = TrashError::Batch {
+        succeeded: vec![PathBuf::from("ok.jpg")],
+        failed: vec![TrashFailure { path: PathBuf::from("bad.jpg"), reason: "denied".into() }],
+    };
+    assert!(partial.to_string().contains("1 of 2"));
+}
+
+#[test]
+fn trash_paths_headless_manual_settlement_and_fencing() {
+    let mut rt = Runtime::new(
+        Vec::<Result<(), TrashError>>::new(),
+        |_, _| el(),
+        (40.0, 40.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    type Outcomes = Vec<Result<(), TrashError>>;
+    let mut sync_results = Vec::new();
+    rt.update(|_, tx| {
+        sync_results.push(tx.trash_paths(std::iter::empty::<&str>(), |s: &mut Outcomes, r, _| {
+            s.push(r);
+        }));
+        sync_results.push(tx.trash_paths(["bad\0path"], |s: &mut Outcomes, r, _| s.push(r)));
+        sync_results.push(tx.trash_paths(
+            ["/tmp/a.jpg", "/tmp/a.xmp"],
+            |s: &mut Outcomes, r, _| s.push(r),
+        ));
+        sync_results.push(tx.trash_paths(["/tmp/b.jpg"], |s: &mut Outcomes, r, _| s.push(r)));
+    });
+    if !SUPPORTED_PLATFORM {
+        assert!(sync_results.iter().all(|r| *r == Err(TrashError::Unsupported)));
+        return;
+    }
+    assert_eq!(sync_results, [Err(TrashError::Empty), Err(TrashError::Invalid), Ok(()), Ok(())]);
+    // Untaken and unknown ids cannot be settled yet.
+    assert!(!rt.complete_trash(0, Ok(())));
+    assert!(!rt.complete_trash(1, Ok(())));
+    assert!(rt.state.is_empty());
+
+    let reqs = rt.take_trash_requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].paths, [PathBuf::from("/tmp/a.jpg"), PathBuf::from("/tmp/a.xmp")]);
+    assert_eq!(reqs[1].paths, [PathBuf::from("/tmp/b.jpg")]);
+    assert_ne!(reqs[0].id, reqs[1].id);
+    assert!(rt.take_trash_requests().is_empty());
+
+    let batch_err = TrashError::Batch {
+        succeeded: Vec::new(),
+        failed: vec![TrashFailure {
+            path: PathBuf::from("/tmp/b.jpg"),
+            reason: "locked".into(),
+        }],
+    };
+    assert!(rt.complete_trash(reqs[0].id, Ok(())));
+    assert!(!rt.complete_trash(reqs[0].id, Ok(())));
+    assert!(rt.complete_trash(reqs[1].id, Err(batch_err.clone())));
+    rt.frame(0.016);
+    assert_eq!(rt.state, [Ok(()), Err(batch_err)]);
+}
+
+#[test]
+fn trash_batch_dispatch_and_platform_helpers() {
+    let mut iter = ["a.txt", "b.txt"].into_iter().map(PathBuf::from);
+    let mut next = || iter.next();
+    let mut seen = Vec::new();
+    assert_eq!(
+        trash::dispatch_trash_for_platform(&mut next, true, true, |p| {
+            seen = p;
+            Ok(())
+        }),
+        Ok(()),
+    );
+    assert!(seen.is_empty());
+
+    let outcome = trash::run_batch(
+        vec![PathBuf::from("one"), PathBuf::from("two"), PathBuf::from("three")],
+        |p| {
+            if p == Path::new("two") {
+                Err("locked".into())
+            } else {
+                Ok(())
+            }
+        },
+    );
+    assert_eq!(
+        outcome,
+        Err(TrashError::Batch {
+            succeeded: vec![PathBuf::from("one"), PathBuf::from("three")],
+            failed: vec![TrashFailure { path: PathBuf::from("two"), reason: "locked".into() }],
+        }),
+    );
+
+    let info = trash::format_trashinfo(b"/home/me/My Photo #1%.jpg", 1_700_000_000_000, Some(0));
+    assert_eq!(
+        info,
+        "[Trash Info]\nPath=/home/me/My%20Photo%20%231%25.jpg\nDeletionDate=2023-11-14T22:13:20\n",
+    );
+
+    #[cfg(target_os = "windows")]
+    {
+        let flags = trash::windows::WINDOWS_TRASH_FLAGS;
+        assert_ne!(flags & 0x0008_0000, 0, "FOFX_RECYCLEONDELETE");
+        assert_ne!(flags & 0x2000_0000, 0, "FOFX_ADDUNDORECORD");
+        assert_ne!(flags & 0x0040, 0, "FOF_ALLOWUNDO");
+        assert_eq!(flags & 0x0614, 0x0614, "FOF_NO_UI");
+    }
+
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+    {
+        let base = std::env::temp_dir().join(format!("rune-trash-test-{}", std::process::id()));
+        std::fs::remove_dir_all(&base).ok();
+        let trash_dir = base.join("Trash");
+        let f1 = base.join("note.txt");
+        let f2 = base.join("note.txt");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(&f1, b"first").unwrap();
+        trash::freedesktop::trash_into_dir(&f1, &trash_dir, b"/note.txt", 1_700_000_000_000, Some(0)).unwrap();
+        assert!(!f1.exists());
+        assert_eq!(std::fs::read(trash_dir.join("files/note.txt")).unwrap(), b"first");
+        assert!(trash_dir.join("info/note.txt.trashinfo").is_file());
+        std::fs::write(&f2, b"second").unwrap();
+        trash::freedesktop::trash_into_dir(&f2, &trash_dir, b"/note.txt", 1_700_000_000_000, Some(0)).unwrap();
+        assert_eq!(std::fs::read(trash_dir.join("files/note.txt.2")).unwrap(), b"second");
+        assert!(trash_dir.join("info/note.txt.2.trashinfo").is_file());
+        std::fs::remove_dir_all(&base).ok();
+    }
+}
