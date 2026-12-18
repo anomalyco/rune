@@ -467,24 +467,41 @@ fn enter_node<E: FlattenEl>(
     {
         let mut live_w: Option<Dimension> = None;
         let mut live_h: Option<Dimension> = None;
-        let prev_old = (t.memo_ctx.committing && !t.memo_ctx.lands)
+        let old_node = t
+            .memo_ctx
+            .committing
             .then(|| old_idx.map(|oi| &t.memo_ctx.old_nodes[oi]))
             .flatten();
+        let prev_old = (!t.memo_ctx.lands).then_some(old_node).flatten();
         for b in &c.live {
             let is_height = match b.property {
                 crate::live::Property::Width => false,
                 crate::live::Property::Height => true,
                 _ => continue,
             };
+            let has_prev = |old: &Node| {
+                old.cold
+                    .get()
+                    .is_some_and(|oc| oc.live.iter().any(|pb| pb.same_identity(b)))
+            };
             // Keep an in-flight smoothed spring's last laid-out Taffy length across unrelated commits
             // (and debug live_only checks) instead of jumping to its resting target.
-            let dim = if b.enter.is_some()
-                && let Some(old) = prev_old
-                && old.cold.get().is_some_and(|oc| {
-                    oc.live.iter().any(|pb| {
-                        pb.property == b.property && std::sync::Arc::ptr_eq(&pb.source, &b.source)
-                    })
-                }) {
+            let dim = if b.is_auto_open() {
+                Some(Dimension::auto())
+            } else if b.enter.is_some_and(|a| !a.is_instant())
+                && let Some(old) = prev_old.filter(|o| has_prev(o))
+            {
+                let sz = t.taffy.style(old.taffy).size();
+                let cur = if is_height { sz.height } else { sz.width };
+                if b.mode() == crate::live::Bound::MODE_AUTO_CLOSED && cur.is_auto() {
+                    super::live_size::sanitize_live_size(old.local.h).map(length)
+                } else {
+                    Some(cur)
+                }
+            } else if b.is_declarative()
+                && b.peek_f32().is_some_and(f32::is_nan)
+                && let Some(old) = old_node.filter(|o| has_prev(o))
+            {
                 let sz = t.taffy.style(old.taffy).size();
                 Some(if is_height { sz.height } else { sz.width })
             } else {

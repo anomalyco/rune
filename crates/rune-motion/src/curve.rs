@@ -63,7 +63,7 @@ impl Curve {
 
     /// Whether this curve lands immediately with no motion (`Instant`, `Spring::NONE`, or a
     /// non-positive or non-finite duration).
-    pub(crate) fn is_instant(self) -> bool {
+    pub fn is_instant(self) -> bool {
         match self {
             Curve::Instant => true,
             Curve::Spring(s) => s == Spring::NONE || !s.duration.is_finite() || s.duration <= 0.0,
@@ -231,7 +231,9 @@ impl Anim {
     }
     pub const INSTANT: Anim = Anim::new(Curve::Instant);
 
-    pub(crate) fn is_instant(&self) -> bool {
+    /// Whether this animation lands immediately with no delay or motion (`Anim::INSTANT`,
+    /// `Spring::NONE`, or a non-positive/non-finite curve duration without a positive delay).
+    pub fn is_instant(&self) -> bool {
         (self.delay <= 0.0 || self.delay.is_nan()) && self.curve.is_instant()
     }
 

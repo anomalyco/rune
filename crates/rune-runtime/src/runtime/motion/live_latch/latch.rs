@@ -221,6 +221,7 @@ impl timer_wake::FrameState {
             let Some(ex) = node.cold.extra_mut() else { continue };
             let Some(cold) = ex.cold.get_mut_if_some() else { continue };
             let Some(rare) = cold.rare.get_mut_if_some() else { continue };
+            let mut want_collapse: Option<bool> = None;
             for bound in &mut rare.live {
                 let (op, active_now) = bound.read(&self.live_clock, clock);
                 active |= active_now;
@@ -442,6 +443,15 @@ impl timer_wake::FrameState {
                             }
                         } else {
                             let prop = if is_height { P_LIVE_H } else { P_LIVE_W };
+                            if bound.is_auto_open()
+                                && matches!(op, LatchOp::Snap(b) if sanitize(f32::decode(b)).is_none())
+                            {
+                                if let Some(h) = sanitize(node.local.h) {
+                                    scene.snap(node.id, prop, h);
+                                }
+                                want_collapse = Some(false);
+                                continue;
+                            }
                             let fallback = scene.get(node.id, prop).unwrap_or(if is_height { node.local.h } else { node.local.w });
                             let valid = match op {
                                 LatchOp::Snap(b) | LatchOp::Set(b) | LatchOp::Moving { to: b, .. } => sanitize(f32::decode(b)).is_some(),
@@ -453,9 +463,30 @@ impl timer_wake::FrameState {
                                     |b| sanitize(f32::decode(b)).unwrap_or(fallback), op,
                                     |cur, to| cur.is_some_and(|c| to < c),
                                 );
-                                self.live_size_springs = true;
-                                if let Some(v) = scene.get(node.id, prop).and_then(sanitize) {
-                                    self.live_size_patches.push(crate::runtime::commit::live_size::LiveSizePatch { id: node.id, is_height, value: v });
+                                let running = scene.store().is_animating(node.id, prop);
+                                if bound.is_auto_open() && !running {
+                                    self.live_size_patches.push(
+                                        crate::runtime::commit::live_size::LiveSizePatch::auto(
+                                            node.id, is_height,
+                                        ),
+                                    );
+                                    want_collapse = Some(false);
+                                } else {
+                                    if running {
+                                        self.live_size_springs = true;
+                                    }
+                                    if let Some(v) = scene.get(node.id, prop).and_then(sanitize) {
+                                        self.live_size_patches.push(
+                                            crate::runtime::commit::live_size::LiveSizePatch {
+                                                id: node.id,
+                                                is_height,
+                                                value: v,
+                                            },
+                                        );
+                                    }
+                                    if bound.is_auto_size() {
+                                        want_collapse = Some(true);
+                                    }
                                 }
                             }
                         }
@@ -476,6 +507,9 @@ impl timer_wake::FrameState {
                         }
                     }
                 }
+            }
+            if let Some(c) = want_collapse {
+                node.set_collapsing(c);
             }
         }
         if text_changed {

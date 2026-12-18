@@ -617,6 +617,8 @@ pub mod commit {
         use super::*;
         #[allow(unused_imports)]
         pub use rune_runtime::runtime::commit::live_size::*;
+        #[path = "commit/animated_size_tests.rs"]
+        mod animated_size_tests;
         #[path = "commit/live_size/reflow_edge_tests.rs"]
         mod live_text_reflow_edge_tests;
         #[path = "commit/live_text_reflow_tests.rs"]

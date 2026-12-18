@@ -3,6 +3,7 @@
 
 use super::*;
 
+mod animated;
 mod place;
 mod pointer;
 mod spacing;
