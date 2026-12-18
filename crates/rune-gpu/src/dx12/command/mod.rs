@@ -799,21 +799,19 @@ impl Drop for Dx12CommandEncoder {
                 self.device.sync.release_abandoned_open(list, allocator, self.trim_state);
             }
             (Some(list), Some(allocator)) => {
-                let removed = self.device.sync.removed.load(core::sync::atomic::Ordering::Acquire);
-                self.device.sync.cmd_pool.release_command_list(removed, list);
+                self.device.sync.cmd_pool.release_command_list(list);
                 self.device.sync.release_allocator(allocator, self.trim_state, SubmissionStats::default());
             }
             (Some(list), None) => {
-                let removed = self.device.sync.removed.load(core::sync::atomic::Ordering::Acquire);
                 if self.list_state == ListState::Open {
                     // SAFETY: close an abandoned open command list before releasing it.
                     if unsafe { list.Close() }.is_ok() {
-                        self.device.sync.cmd_pool.release_command_list(removed, list);
+                        self.device.sync.cmd_pool.release_command_list(list);
                     } else {
                         drop(list);
                     }
                 } else {
-                    self.device.sync.cmd_pool.release_command_list(removed, list);
+                    self.device.sync.cmd_pool.release_command_list(list);
                 }
             }
             (None, Some(allocator)) => {

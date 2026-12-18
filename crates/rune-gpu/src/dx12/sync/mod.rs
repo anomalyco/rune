@@ -132,6 +132,7 @@ impl Dx12SyncState {
         let idle_fence = Dx12Fence::new(&device, Arc::clone(&removed))?;
         let removal_fence = RemovalFence::new(&device, Arc::clone(&removed))?;
         let drain = DrainTracker::new(&device, is_software, Arc::clone(&removed));
+        let cmd_pool = CommandPool::new(vendor_id, Arc::clone(&removed));
         Ok(Self {
             device,
             queue,
@@ -143,7 +144,7 @@ impl Dx12SyncState {
             removed,
             submit_lock: Mutex::new(()),
             reap_lock: Mutex::new(()),
-            cmd_pool: CommandPool::new(vendor_id),
+            cmd_pool,
             temp_lists: Mutex::new(Vec::new()),
             in_flight: Mutex::new(VecDeque::new()),
             work_callbacks: Mutex::new(Vec::new()),
@@ -153,7 +154,7 @@ impl Dx12SyncState {
     }
 
     pub(crate) fn register_trim_hooks(sync: &Arc<Self>) {
-        pool::register_thread_hooks(sync);
+        pool::register_global_hooks(sync);
     }
 
     /// Drops all idle pooled command allocators and closed command lists outside pool mutexes
@@ -166,24 +167,16 @@ impl Dx12SyncState {
         &self,
         vendor_id: u32,
     ) -> Result<(SendCom<ID3D12CommandAllocator>, AllocatorTrimState), Dx12Error> {
-        self.cmd_pool.acquire_allocator(
-            &self.device,
-            vendor_id,
-            self.removed.load(Ordering::Acquire),
-            "CreateCommandAllocator",
-        )
+        self.cmd_pool
+            .acquire_allocator(&self.device, vendor_id, "CreateCommandAllocator")
     }
 
     pub(crate) fn acquire_command_list(
         &self,
         allocator: &ID3D12CommandAllocator,
     ) -> Result<SendCom<ID3D12GraphicsCommandList>, Dx12Error> {
-        self.cmd_pool.acquire_command_list(
-            &self.device,
-            allocator,
-            self.removed.load(Ordering::Acquire),
-            "CreateCommandList",
-        )
+        self.cmd_pool
+            .acquire_command_list(&self.device, allocator, "CreateCommandList")
     }
 
     pub(crate) fn acquire_command_pair(
@@ -198,12 +191,8 @@ impl Dx12SyncState {
         ),
         Dx12Error,
     > {
-        self.cmd_pool.acquire_pair(
-            &self.device,
-            self.removed.load(Ordering::Acquire),
-            alloc_context,
-            list_context,
-        )
+        self.cmd_pool
+            .acquire_pair(&self.device, alloc_context, list_context)
     }
 
     pub(crate) fn release_allocator(
@@ -212,13 +201,8 @@ impl Dx12SyncState {
         trim_state: AllocatorTrimState,
         stats: SubmissionStats,
     ) {
-        self.cmd_pool.release_allocator(
-            &self.device,
-            self.removed.load(Ordering::Acquire),
-            allocator,
-            trim_state,
-            stats,
-        );
+        self.cmd_pool
+            .release_allocator(&self.device, allocator, trim_state, stats);
     }
 
     pub(crate) fn release_abandoned_open(
@@ -227,13 +211,8 @@ impl Dx12SyncState {
         allocator: SendCom<ID3D12CommandAllocator>,
         trim_state: AllocatorTrimState,
     ) {
-        self.cmd_pool.release_abandoned_open(
-            &self.device,
-            self.removed.load(Ordering::Acquire),
-            list,
-            allocator,
-            trim_state,
-        );
+        self.cmd_pool
+            .release_abandoned_open(&self.device, list, allocator, trim_state);
     }
 
     /// Opportunistically recycles completed command buffers and upload slabs when either idle pool
@@ -272,8 +251,7 @@ impl Dx12SyncState {
                 }
             }
         }
-        let removed = self.removed.load(Ordering::Acquire);
-        if removed {
+        if self.removed.load(Ordering::Acquire) {
             self.cmd_pool.trim();
         }
         for batch in retired_buffers {
@@ -282,13 +260,13 @@ impl Dx12SyncState {
                 // the allocator and before releasing `reap_lock` so concurrent `configure` sees
                 // dropped backbuffer refs.
                 if let Some(list) = cb.list.take() {
-                    self.cmd_pool.release_command_list(removed, list);
+                    self.cmd_pool.release_command_list(list);
                 }
                 drop(cb.retained);
                 drop(cb.initial_tex_states);
                 drop(cb.initial_buf_states);
                 if let (Some(alloc), Some(trim)) = (cb.allocator.take(), cb.trim_state.take()) {
-                    self.cmd_pool.release_allocator(&self.device, removed, alloc, trim, cb.stats);
+                    self.cmd_pool.release_allocator(&self.device, alloc, trim, cb.stats);
                 }
             }
         }

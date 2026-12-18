@@ -33,6 +33,18 @@ fn bounded_pool_trim_drains_idle_entries_and_preserves_cap() {
     assert_eq!(pool.push(50), Some(50));
 }
 
+/// Serializes WARP pool tests because `rune_core::rest_hooks` global trim/rest hooks drain every
+/// live DX12 device's idle command pool across the process.
+#[cfg(not(feature = "test-gpu-noop"))]
+static WARP_POOL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(not(feature = "test-gpu-noop"))]
+fn lock_warp_pool_tests() -> std::sync::MutexGuard<'static, ()> {
+    WARP_POOL_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(not(feature = "test-gpu-noop"))]
 fn open_warp_device() -> (
     crate::dx12::Dx12Instance,
@@ -63,6 +75,7 @@ fn open_warp_device() -> (
 fn in_flight_entries_before_fence_completion_are_never_recycled_or_dropped_by_trim() {
     use crate::types::{BufferDescriptor, BufferUsages, CommandEncoderDescriptor};
 
+    let _test_guard = lock_warp_pool_tests();
     let (_instance, device, queue) = open_warp_device();
     let src = device
         .create_buffer(&BufferDescriptor {
@@ -184,6 +197,7 @@ fn in_flight_entries_before_fence_completion_are_never_recycled_or_dropped_by_tr
 fn device_loss_clears_pool_and_rejects_reuse() {
     use std::sync::atomic::Ordering;
 
+    let _test_guard = lock_warp_pool_tests();
     let (_instance, device, queue) = open_warp_device();
 
     // Populate one idle pair and verify loss callback cleanup clears it.
@@ -263,6 +277,7 @@ fn command_pool_reuses_allocators_and_lists_across_uploads_preambles_and_encoder
         MapMode, PollType, RequestAdapterOptions,
     };
 
+    let _test_guard = lock_warp_pool_tests();
     let instance = Dx12Instance::new(InstanceFlags::empty()).expect("create Dx12Instance");
     let adapter = instance
         .request_adapter(&RequestAdapterOptions {
@@ -369,4 +384,98 @@ fn command_pool_reuses_allocators_and_lists_across_uploads_preambles_and_encoder
     let bytes = dst.get_mapped_range(0..64).expect("mapped range").to_vec();
     dst.unmap().expect("unmap");
     assert_eq!(bytes, vec![0x5Au8; 64]);
+}
+
+#[cfg(not(feature = "test-gpu-noop"))]
+#[test]
+fn cross_thread_handover_trim_and_rest_hooks_drain_idle_entries_and_prune_dead_weak() {
+    let _test_guard = lock_warp_pool_tests();
+    super::pool::trim_all_pools();
+
+    // Create the device on a temporary worker thread (matching Windows GPU handover) and let the
+    // worker exit after moving `(device, queue)` back to this thread.
+    let (device, queue) = std::thread::spawn(|| {
+        let (_instance, device, queue) = open_warp_device();
+        let (a, t, l) = queue
+            .sync
+            .acquire_command_pair("CreateCommandAllocator", "CreateCommandList")
+            .expect("acquire pair on worker");
+        queue.sync.release_abandoned_open(l, a, t);
+        assert_eq!(queue.sync.cmd_pool.pool_lens(), (1, 1));
+        (device, queue)
+    })
+    .join()
+    .expect("worker thread creating WARP device panicked");
+
+    // Firing trim hooks on a fresh thread that never created a DX12 device must still drain it.
+    std::thread::spawn(rune_core::rest_hooks::run_thread_trim_hooks)
+        .join()
+        .expect("trim thread panicked");
+    assert_eq!(queue.sync.cmd_pool.pool_lens(), (0, 0));
+
+    // Re-populate and verify rest hooks (give_back / memory_warning) also drain cross-thread.
+    let (a2, t2, l2) = queue
+        .sync
+        .acquire_command_pair("CreateCommandAllocator", "CreateCommandList")
+        .expect("acquire pair on main thread");
+    queue.sync.release_abandoned_open(l2, a2, t2);
+    assert_eq!(queue.sync.cmd_pool.pool_lens(), (1, 1));
+    std::thread::spawn(rune_core::rest_hooks::run_thread_rest_hooks)
+        .join()
+        .expect("rest thread panicked");
+    assert_eq!(queue.sync.cmd_pool.pool_lens(), (0, 0));
+    let weak = std::sync::Arc::downgrade(&queue.sync);
+    assert!(super::pool::is_pool_registered(&weak));
+
+    // Dropping the device and triggering trim prunes the dead `Weak` entry without leaking.
+    drop(queue);
+    drop(device);
+    super::pool::trim_all_pools();
+    assert!(!super::pool::is_pool_registered(&weak));
+}
+
+#[cfg(not(feature = "test-gpu-noop"))]
+#[test]
+fn reset_device_loss_sets_removed_flag_and_fails_fast() {
+    use crate::win_com::HResult;
+    use std::sync::atomic::Ordering;
+
+    let _test_guard = lock_warp_pool_tests();
+    for hr in [0x887A_0005u32, 0x887A_0007u32] {
+        let (_instance, _device, queue) = open_warp_device();
+        let (a, t, l) = queue
+            .sync
+            .acquire_command_pair("CreateCommandAllocator", "CreateCommandList")
+            .expect("acquire pair");
+        queue.sync.release_abandoned_open(l, a, t);
+        assert_eq!(queue.sync.cmd_pool.pool_lens(), (1, 1));
+
+        // Non-device-loss HRESULT leaves `removed` false and preserves idle pooled handles.
+        let non_loss = queue
+            .sync
+            .cmd_pool
+            .note_win_error("Reset", &HResult(0x8000_4005u32 as i32));
+        assert!(!non_loss.is_device_lost());
+        assert!(!queue.sync.removed.load(Ordering::Acquire));
+        assert_eq!(queue.sync.cmd_pool.pool_lens(), (1, 1));
+
+        // DXGI_ERROR_DEVICE_REMOVED / DXGI_ERROR_DEVICE_RESET latch `removed` and drain the pool.
+        let loss = queue
+            .sync
+            .cmd_pool
+            .note_win_error("Reset", &HResult(hr as i32));
+        assert!(loss.is_device_lost());
+        assert!(queue.sync.removed.load(Ordering::Acquire));
+        assert_eq!(queue.sync.cmd_pool.pool_lens(), (0, 0));
+
+        // Subsequent acquisition fails fast with DeviceLost without creating fresh handles.
+        let counters_before = queue.sync.cmd_pool.test_counters();
+        let err = queue
+            .sync
+            .acquire_command_pair("CreateCommandAllocator", "CreateCommandList")
+            .err()
+            .expect("post-loss acquire must fail fast");
+        assert!(err.is_device_lost());
+        assert_eq!(queue.sync.cmd_pool.test_counters(), counters_before);
+    }
 }

@@ -9,13 +9,13 @@
 
 #![allow(unsafe_code)]
 
-use std::cell::RefCell;
 #[cfg(test)]
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Once, OnceLock, Weak};
 
-use crate::win_com::SendCom;
 use crate::win_com::d3d12::*;
+use crate::win_com::{HResult, SendCom};
 
 use crate::dx12::Dx12Error;
 use crate::dx12::command::{
@@ -28,52 +28,65 @@ pub(crate) const ALLOCATOR_POOL_CAP: usize = 16;
 /// Maximum idle closed `ID3D12GraphicsCommandList` instances retained per device.
 pub(crate) const LIST_POOL_CAP: usize = 16;
 
-thread_local! {
-    /// Weak handles to DX12 sync states created on this thread so `rune_core::rest_hooks`
-    /// (`trim_unused`, `give_back`, and OS `memory_warning` rest passes) can drain idle pools
-    /// without keeping devices alive or disturbing pools on unrelated threads.
-    static THREAD_SYNC_POOLS: RefCell<Vec<Weak<super::Dx12SyncState>>> =
-        const { RefCell::new(Vec::new()) };
-}
+/// Process-global weak handles to live DX12 sync states so `rune_core::rest_hooks`
+/// (`trim_unused`, `give_back`, and OS `memory_warning` passes) drain idle pools from any thread—
+/// including after Windows GPU handover creates a device on a temporary worker thread that exits.
+static GLOBAL_SYNC_POOLS: OnceLock<Mutex<Vec<Weak<super::Dx12SyncState>>>> = OnceLock::new();
 
-fn trim_thread_pools() {
-    let live: Vec<Arc<super::Dx12SyncState>> = THREAD_SYNC_POOLS
-        .try_with(|cell| {
-            let Ok(mut list) = cell.try_borrow_mut() else {
-                return Vec::new();
-            };
-            let mut out = Vec::new();
-            list.retain(|weak| match weak.upgrade() {
-                Some(sync) => {
-                    out.push(sync);
-                    true
-                }
-                None => false,
-            });
-            if list.is_empty() {
-                list.shrink_to_fit();
+pub(crate) fn trim_all_pools() {
+    let Some(mutex) = GLOBAL_SYNC_POOLS.get() else {
+        return;
+    };
+    let live: Vec<Arc<super::Dx12SyncState>> = {
+        let mut list = mutex.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::with_capacity(list.len());
+        list.retain(|weak| match weak.upgrade() {
+            Some(sync) => {
+                out.push(sync);
+                true
             }
-            out
-        })
-        .unwrap_or_default();
+            None => false,
+        });
+        if list.is_empty() {
+            list.shrink_to_fit();
+        }
+        out
+    };
     for sync in live {
         sync.cmd_pool.trim();
     }
 }
 
-/// Registers `sync` (weakly) with this thread's `rune_core::rest_hooks` trim and rest callbacks
-/// so idle pooled handles are evicted when `trim_unused`, `give_back`, or `memory_warning` fires.
-pub(crate) fn register_thread_hooks(sync: &Arc<super::Dx12SyncState>) {
-    let _ = THREAD_SYNC_POOLS.try_with(|cell| {
-        if let Ok(mut list) = cell.try_borrow_mut() {
-            list.retain(|weak| {
-                weak.strong_count() > 0 && !std::ptr::eq(weak.as_ptr(), Arc::as_ptr(sync))
-            });
-            list.push(Arc::downgrade(sync));
-        }
+/// Registers `sync` (weakly) in the process-global registry and installs global
+/// `rune_core::rest_hooks` trim and rest callbacks so idle pooled handles are evicted when
+/// `trim_unused`, `give_back`, or `memory_warning` fires on any thread (including after GPU
+/// handover from a worker thread). Dead `Weak` entries are pruned on register and trim.
+pub(crate) fn register_global_hooks(sync: &Arc<super::Dx12SyncState>) {
+    static HOOKS_REGISTERED: Once = Once::new();
+    {
+        let mut list = GLOBAL_SYNC_POOLS
+            .get_or_init(|| Mutex::new(Vec::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        list.retain(|weak| {
+            weak.strong_count() > 0 && !std::ptr::eq(weak.as_ptr(), Arc::as_ptr(sync))
+        });
+        list.push(Arc::downgrade(sync));
+    }
+    HOOKS_REGISTERED.call_once(|| {
+        rune_core::rest_hooks::register_global_trim_hook(trim_all_pools);
+        rune_core::rest_hooks::register_global_rest_hook(trim_all_pools);
     });
-    rune_core::rest_hooks::register_thread_trim_hook(trim_thread_pools);
-    rune_core::rest_hooks::register_thread_rest_hook(trim_thread_pools);
+}
+
+#[cfg(test)]
+pub(crate) fn is_pool_registered(target: &Weak<super::Dx12SyncState>) -> bool {
+    GLOBAL_SYNC_POOLS.get().is_some_and(|m| {
+        m.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|weak| std::ptr::eq(weak.as_ptr(), target.as_ptr()))
+    })
 }
 
 /// Simple LIFO bounded pool returning overflow and trimmed items so callers drop COM refs strictly
@@ -128,6 +141,7 @@ impl<T> BoundedPool<T> {
 /// Shared pool of idle direct-queue command allocators and closed command lists.
 pub(crate) struct CommandPool {
     vendor_id: u32,
+    removed: Arc<AtomicBool>,
     allocators: Mutex<BoundedPool<(SendCom<ID3D12CommandAllocator>, AllocatorTrimState)>>,
     lists: Mutex<BoundedPool<SendCom<ID3D12GraphicsCommandList>>>,
     #[cfg(test)]
@@ -139,9 +153,10 @@ pub(crate) struct CommandPool {
 }
 
 impl CommandPool {
-    pub(crate) fn new(vendor_id: u32) -> Self {
+    pub(crate) fn new(vendor_id: u32, removed: Arc<AtomicBool>) -> Self {
         Self {
             vendor_id,
+            removed,
             allocators: Mutex::new(BoundedPool::new(ALLOCATOR_POOL_CAP)),
             lists: Mutex::new(BoundedPool::new(LIST_POOL_CAP)),
             #[cfg(test)]
@@ -151,6 +166,26 @@ impl CommandPool {
             #[cfg(test)]
             lists_reset: AtomicU64::new(0),
         }
+    }
+
+    #[inline]
+    fn is_removed(&self) -> bool {
+        self.removed.load(Ordering::Acquire)
+    }
+
+    #[cold]
+    fn mark_removed_and_trim(&self) {
+        self.removed.store(true, Ordering::Release);
+        self.trim();
+    }
+
+    #[cold]
+    pub(crate) fn note_win_error(&self, context: &'static str, err: &HResult) -> Dx12Error {
+        let mapped = Dx12Error::from_win(context, err);
+        if mapped.is_device_lost() {
+            self.mark_removed_and_trim();
+        }
+        mapped
     }
 
     /// Drops all idle pooled command allocators and closed command lists (and their backing
@@ -186,10 +221,9 @@ impl CommandPool {
         &self,
         device: &ID3D12Device,
         vendor_id: u32,
-        removed: bool,
         context: &'static str,
     ) -> Result<(SendCom<ID3D12CommandAllocator>, AllocatorTrimState), Dx12Error> {
-        if removed {
+        if self.is_removed() {
             self.trim();
             return Err(Dx12Error::DeviceLost(
                 "command allocator requested after device loss".into(),
@@ -205,15 +239,8 @@ impl CommandPool {
         }
         // SAFETY: create a fresh direct command allocator on the live `ID3D12Device`.
         let alloc: ID3D12CommandAllocator =
-            unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.map_err(
-                |e| {
-                    let err = Dx12Error::from_win(context, &e);
-                    if err.is_device_lost() {
-                        self.trim();
-                    }
-                    err
-                },
-            )?;
+            unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }
+                .map_err(|e| self.note_win_error(context, &e))?;
         #[cfg(test)]
         self.allocators_created.fetch_add(1, Ordering::Relaxed);
         // SAFETY: freshly created allocator is exclusively owned by the returned encoder/pool slot.
@@ -227,10 +254,9 @@ impl CommandPool {
         &self,
         device: &ID3D12Device,
         allocator: &ID3D12CommandAllocator,
-        removed: bool,
         context: &'static str,
     ) -> Result<SendCom<ID3D12GraphicsCommandList>, Dx12Error> {
-        if removed {
+        if self.is_removed() {
             self.trim();
             return Err(Dx12Error::DeviceLost(
                 "command list requested after device loss".into(),
@@ -251,9 +277,8 @@ impl CommandPool {
                 }
                 Err(e) => {
                     drop(list);
-                    let err = Dx12Error::from_win("Reset", &e);
+                    let err = self.note_win_error("Reset", &e);
                     if err.is_device_lost() {
-                        self.trim();
                         return Err(err);
                     }
                 }
@@ -262,13 +287,7 @@ impl CommandPool {
         // SAFETY: create an open direct command list using the exclusively owned `allocator`.
         let list: ID3D12GraphicsCommandList =
             unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, None) }
-                .map_err(|e| {
-                    let err = Dx12Error::from_win(context, &e);
-                    if err.is_device_lost() {
-                        self.trim();
-                    }
-                    err
-                })?;
+                .map_err(|e| self.note_win_error(context, &e))?;
         #[cfg(test)]
         self.lists_created.fetch_add(1, Ordering::Relaxed);
         // SAFETY: freshly created command list is exclusively owned and never aliased.
@@ -278,7 +297,6 @@ impl CommandPool {
     pub(crate) fn acquire_pair(
         &self,
         device: &ID3D12Device,
-        removed: bool,
         alloc_context: &'static str,
         list_context: &'static str,
     ) -> Result<
@@ -290,29 +308,19 @@ impl CommandPool {
         Dx12Error,
     > {
         let (allocator, trim_state) =
-            self.acquire_allocator(device, self.vendor_id, removed, alloc_context)?;
-        match self.acquire_command_list(device, &allocator, removed, list_context) {
+            self.acquire_allocator(device, self.vendor_id, alloc_context)?;
+        match self.acquire_command_list(device, &allocator, list_context) {
             Ok(list) => Ok((allocator, trim_state, list)),
             Err(err) => {
-                self.release_allocator(
-                    device,
-                    removed || err.is_device_lost(),
-                    allocator,
-                    trim_state,
-                    SubmissionStats::default(),
-                );
+                self.release_allocator(device, allocator, trim_state, SubmissionStats::default());
                 Err(err)
             }
         }
     }
 
     /// Returns a closed, GPU-completed (or never-submitted) direct command list to the pool.
-    pub(crate) fn release_command_list(
-        &self,
-        removed: bool,
-        list: SendCom<ID3D12GraphicsCommandList>,
-    ) {
-        if removed {
+    pub(crate) fn release_command_list(&self, list: SendCom<ID3D12GraphicsCommandList>) {
+        if self.is_removed() {
             drop(list);
             self.trim();
             return;
@@ -323,18 +331,20 @@ impl CommandPool {
             .unwrap_or_else(|e| e.into_inner())
             .push(list);
         drop(overflow);
+        if self.is_removed() {
+            self.trim();
+        }
     }
 
     /// Drives `AllocatorTrimState`, resetting or recreating a retired allocator before pooling it.
     pub(crate) fn release_allocator(
         &self,
         device: &ID3D12Device,
-        removed: bool,
         allocator: SendCom<ID3D12CommandAllocator>,
         mut trim_state: AllocatorTrimState,
         stats: SubmissionStats,
     ) {
-        if removed {
+        if self.is_removed() {
             drop(allocator);
             self.trim();
             return;
@@ -354,9 +364,7 @@ impl CommandPool {
                     }
                     Err(e) => {
                         let _ = trim_state.step(AllocatorTrimEvent::RecreateFailed);
-                        if Dx12Error::from_win("CreateCommandAllocator", &e).is_device_lost() {
-                            self.trim();
-                        }
+                        let _ = self.note_win_error("CreateCommandAllocator", &e);
                         None
                     }
                 }
@@ -367,9 +375,7 @@ impl CommandPool {
                     Ok(()) => Some(allocator),
                     Err(e) => {
                         drop(allocator);
-                        if Dx12Error::from_win("Reset", &e).is_device_lost() {
-                            self.trim();
-                        }
+                        let _ = self.note_win_error("Reset", &e);
                         None
                     }
                 }
@@ -384,6 +390,9 @@ impl CommandPool {
             None
         };
         drop(overflow);
+        if self.is_removed() {
+            self.trim();
+        }
     }
 
     /// Closes an abandoned open never-submitted command list (dropping it if `Close` fails) before
@@ -391,30 +400,25 @@ impl CommandPool {
     pub(crate) fn release_abandoned_open(
         &self,
         device: &ID3D12Device,
-        removed: bool,
         list: SendCom<ID3D12GraphicsCommandList>,
         allocator: SendCom<ID3D12CommandAllocator>,
         trim_state: AllocatorTrimState,
     ) {
-        if removed {
+        if self.is_removed() {
             drop(list);
             drop(allocator);
             self.trim();
             return;
         }
         // SAFETY: close an abandoned open command list before pooling or resetting `allocator`.
-        if unsafe { list.Close() }.is_ok() {
-            self.release_command_list(removed, list);
-        } else {
-            drop(list);
+        match unsafe { list.Close() } {
+            Ok(()) => self.release_command_list(list),
+            Err(e) => {
+                drop(list);
+                let _ = self.note_win_error("Close", &e);
+            }
         }
-        self.release_allocator(
-            device,
-            removed,
-            allocator,
-            trim_state,
-            SubmissionStats::default(),
-        );
+        self.release_allocator(device, allocator, trim_state, SubmissionStats::default());
     }
 
     #[cfg(test)]
