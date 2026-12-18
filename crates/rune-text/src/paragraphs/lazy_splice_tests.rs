@@ -764,7 +764,7 @@ fn single_pending_line_capacity_rtl_fallback_min_content_and_last_waiting() {
     //    O(1) cost_stats parity, and RTL direction flip into an unshaped neutral neighbor.
     types::clear_paragraph_vec_pool();
     let (mut doc, _) = build_doc_with_sep(260, "\n", |i| match i {
-        14 | 120 => format!("café separator {i}"),
+        14 | 120 => format!("café Ω separator {i}"),
         155 => "cap-preserve target line".into(),
         160 => "rtl-flip target line".into(),
         161 => "12345 67890".into(),
@@ -820,7 +820,7 @@ fn single_pending_line_capacity_rtl_fallback_min_content_and_last_waiting() {
 
     // 3. Last-waiting-record transition clears `lazy` (`!next.waiting()`) for both <=512 and >512 docs.
     for (count, target_idx, expect_inplace) in [(60usize, 20usize, true), (580usize, 280usize, false)] {
-        let (mut last_doc, _) = build_doc_with_sep(count, "\n", |i| if i == target_idx { "sole pending line".into() } else { format!("café shaped {i:03}") });
+        let (mut last_doc, _) = build_doc_with_sep(count, "\n", |i| if i == target_idx { "sole pending line".into() } else { format!("café Ω shaped {i:03}") });
         let mut ts_last = local_text_system();
         let (m, h_last0) = (74733 + count as u64, keying::fx_hash_bytes(last_doc.as_bytes()));
         ParagraphLayout::note_edit_hint(last_doc.as_ptr().addr(), last_doc.len(), m, 1, h_last0, None);
@@ -922,7 +922,7 @@ fn eager_paste_8_to_27_newlines_splices_and_28_newlines_defers() {
 
     // 2. Settled doc boundary: 27 newlines splices eagerly; 28 newlines splices & defers line j=4.
     for (newlines, expect_waiting) in [(27usize, false), (28usize, true)] {
-        let (mut doc, ranges) = build_doc_with_sep(40, "\n", |i| format!("café settled line {i:02}"));
+        let (mut doc, ranges) = build_doc_with_sep(40, "\n", |i| format!("café settled Ω line {i:02}"));
         let mut ts = local_text_system();
         let (model, h0) = (732250 + newlines as u64, keying::fx_hash_bytes(doc.as_bytes()));
         ParagraphLayout::note_edit_hint(doc.as_ptr().addr(), doc.len(), model, 1, h0, None);

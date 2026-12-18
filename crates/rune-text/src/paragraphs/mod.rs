@@ -42,6 +42,8 @@ pub(crate) mod keying;
 mod layout;
 mod lazy;
 #[cfg(test)]
+mod latin1_defer_tests;
+#[cfg(test)]
 mod lazy_burst_tests;
 #[cfg(test)]
 mod lazy_splice_tests;

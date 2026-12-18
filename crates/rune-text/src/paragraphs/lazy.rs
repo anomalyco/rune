@@ -13,6 +13,7 @@ mod evict;
 mod fallback;
 mod fixed_wrap;
 mod fixed_wrap_bounds;
+mod latin1;
 mod split;
 mod wrap_cache;
 #[cfg(test)]
@@ -28,6 +29,10 @@ pub(crate) use fixed_wrap::FixedWrapCfg;
 #[cfg(test)]
 pub(super) use fixed_wrap::PROP_WRAP_MAX_BYTES;
 pub(super) use fixed_wrap::FixedWrapMetrics;
+pub(in crate::paragraphs) use latin1::{
+    latin1_advance_sum, latin1_hit_on_line, latin1_line_x_at, latin1_range_x, latin1_span_x,
+    measure_latin1_line, measure_latin1_row, one_line_latin1,
+};
 pub(in crate::paragraphs) use wrap_cache::{
     BreakGroupPlan, FixedWrapCache, GROUP_MIN_BYTES, MonoCellSums, WrapCacheCursor,
     WrapCacheLookup, WrapCacheStamp, WrapStage, encode_break_groups, finish_layout_wrap_cache,

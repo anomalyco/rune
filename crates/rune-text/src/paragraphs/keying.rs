@@ -230,8 +230,8 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
             };
             let mut has_letter: Option<bool> = cached_row.map(|(_, _, hl)| hl);
             let mut letter = || *has_letter.get_or_insert_with(|| known.map_or_else(|| words.bytes().any(|b| b.is_ascii_alphabetic()), |f| f & LETTER != 0));
-            let flow = forced.or_else(|| letter().then_some(Flow::Ltr)).unwrap_or(last_flow);
-            let mut has_tab = false;
+            let mut flow = forced.or_else(|| letter().then_some(Flow::Ltr)).unwrap_or(last_flow);
+            let (mut has_tab, mut used_latin1) = (false, false);
             let mut row_cached = cached_row.is_some();
             let mut groups_failed = false;
             let active_pairs = if allow_pairs { r.pairs } else { None };
@@ -290,14 +290,20 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
                     else { ws.push_row(a, words.len(), m, letter(), words.len() < raw_len); }
                 }
                 Some((m.height, m.widths, m.lines, true))
+            } else if forced != Some(Flow::Rtl) && !words.is_ascii()
+                && let Some(m) = lazy::measure_latin1_row(r.ascii, words, r.max_width, r.fixed_wrap)
+            {
+                flow = Flow::Ltr;
+                used_latin1 = true;
+                Some(m)
             } else {
                 None
             };
             if let Some(rec) = &mut record {
-                let plain = fits.is_some_and(|f| !f.3 || !has_tab) || (!words.is_empty() && !has_tab && lazy::printable(words.as_bytes()));
+                let plain = (!used_latin1 && fits.is_some_and(|f| !f.3 || !has_tab)) || (!words.is_empty() && !has_tab && lazy::printable(words.as_bytes()));
                 let tab = !plain && (has_tab || (!words.is_empty() && lazy::printable_or_tab(words.as_bytes())));
                 rec.ends.push((start - 1 - key[2]) as u32);
-                rec.flags.push((if plain { PRINTABLE } else if tab { TAB_ASCII } else { 0 }) | if (plain || tab) && letter() { LETTER } else { 0 });
+                rec.flags.push((if plain { PRINTABLE } else if tab { TAB_ASCII } else { 0 }) | if (plain || tab || used_latin1) && (used_latin1 || letter()) { LETTER } else { 0 });
             }
             if let Some((height, w, vlines, wrapped)) = fits {
                 if run.is_some_and(|g| g.7 != wrapped || (wrapped && g.6 == Flow::Rtl) || (g.7 && flow == Flow::Rtl)) { close(&mut run, run_all_cached, found, &mut wrap_stage); }

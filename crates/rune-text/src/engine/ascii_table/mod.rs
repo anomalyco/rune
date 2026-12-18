@@ -10,6 +10,7 @@
 mod audit;
 mod bounds;
 mod context;
+mod latin1;
 pub mod segment;
 #[cfg(test)]
 mod tests;
@@ -25,6 +26,7 @@ use rune_font::{
 
 pub(crate) use bounds::{AdvanceBounds, UNBOUNDED_ADVANCE};
 pub(crate) use context::ContextRuleSet;
+pub(crate) use latin1::{LATIN1_COUNT, Latin1Table, latin1_slot};
 pub use segment::SegmentPlan;
 
 #[cfg(test)]

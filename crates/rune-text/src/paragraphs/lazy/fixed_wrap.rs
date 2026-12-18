@@ -400,6 +400,9 @@ impl FixedWrapCfg {
             });
             return (cf, f32::INFINITY, 0.0);
         }
+        if self.proportional && !has_tab && !bytes.is_ascii() {
+            return (super::latin1::for_each_visual_line_latin1(self, ascii, bytes, f), f32::INFINITY, 0.0);
+        }
         let avail = self.max_width;
         if !TRACK_BOUNDS && !self.proportional && !has_tab && bytes.len() as f32 * ascii.widest <= avail {
             let mut adv = 0.0f32;

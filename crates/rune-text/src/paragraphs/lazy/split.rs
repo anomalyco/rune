@@ -58,10 +58,10 @@ pub(super) fn split_run(
         let (s, e) = (at, at + words.len());
         at += raw_len + 1;
         // Printable ASCII, as every line of a run is: its letters are its strong characters.
-        flow = lazy.forced.or_else(|| words.bytes().any(|c| c.is_ascii_alphabetic()).then_some(Flow::Ltr)).unwrap_or(flow);
+        flow = lazy.forced.or_else(|| words.bytes().any(|c| c.is_ascii_alphabetic() || c == 0xC3).then_some(Flow::Ltr)).unwrap_or(flow);
         if j < a || j >= b {
             let floor = run.map_or(0.0, |g| g.2);
-            let w = lazy.ascii.one_line(words, max_width, floor, true).map_or(floor, |(_, w)| w);
+            let w = lazy.ascii.one_line(words, max_width, floor, true).or_else(|| super::one_line_latin1(&lazy.ascii, words, max_width)).map_or(floor, |(_, w)| w);
             let (start, lines, widest) = run.map_or((s, 1, w), |(start, lines, widest)| (start, lines + 1, widest.max(w)));
             run = Some((start, lines, widest));
             if j + 1 == a || j + 1 == n {
@@ -75,7 +75,7 @@ pub(super) fn split_run(
             continue;
         }
         let key = keying::plain_paragraph_key(words, s, e, lazy.style_key, flow, &lazy.spans, lazy.disjoint_spans);
-        let (height, w) = lazy.ascii.one_line(words, max_width, 0.0, true).unwrap_or((h, 0.0));
+        let (height, w) = lazy.ascii.one_line(words, max_width, 0.0, true).or_else(|| super::one_line_latin1(&lazy.ascii, words, max_width)).unwrap_or((h, 0.0));
         out.push(Paragraph::waiting_record(s, e, y, height, w, key, None, r.layout.clone(), 1, line_offset, flow, false));
         line_offset = line_offset.saturating_add(1);
         y += f64::from(height);
@@ -115,10 +115,11 @@ fn split_fixed_wrap_run(
             let words = if at + raw_len < r_end { raw.strip_suffix('\r').unwrap_or(raw) } else { raw };
             let (s, e) = (at, at + words.len());
             at += raw_len + 1;
-            let (widths, vlines, wrapped) = if let Some((_, w)) = lazy.ascii.one_line(words, Some(cfg.max_width), 0.0, false) {
+            let (widths, vlines, wrapped) = if let Some((_, w)) = lazy.ascii.one_line(words, Some(cfg.max_width), 0.0, false).or_else(|| super::one_line_latin1(&lazy.ascii, words, Some(cfg.max_width))) {
                 ([w, w], 1u32, false)
             } else if let Some(m) = cfg
                 .measure_line(&lazy.ascii, words, true)
+                .or_else(|| super::measure_latin1_line(cfg, &lazy.ascii, words))
                 .or_else(|| cfg.measure_bounded_line(&lazy.ascii, words, None))
             {
                 (m.widths, m.lines, true)
