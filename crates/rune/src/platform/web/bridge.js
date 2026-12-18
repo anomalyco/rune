@@ -68,12 +68,26 @@ function boundary(text, at, forward) {
     return at;
 }
 
-function replacement(old, next, composition, caret) {
+function replacement(old, next, composition, caret, clampSel) {
+    // Do not trim common prefix/suffix inside a replaced clamped selection (e.g. selecting all of
+    // `"a".repeat(20_000)` and typing `"a"`), which would otherwise shrink past the clamped edge.
+    let maxStart = old.length, minEnd = 0;
+    if (clampSel && old !== next) {
+        const cs = boundary(old, Math.max(0, Math.min(old.length, clampSel[0])), false);
+        const ce = boundary(old, Math.max(cs, Math.min(old.length, clampSel[1])), true);
+        const tail = old.length - ce;
+        if (cs < ce && next.length >= cs + tail
+            && next.slice(0, cs) === old.slice(0, cs)
+            && (tail === 0 || next.slice(next.length - tail) === old.slice(ce))) {
+            maxStart = cs;
+            minEnd = ce;
+        }
+    }
     let start = 0;
-    while (start < old.length && start < next.length && old[start] === next[start]) start++;
+    while (start < maxStart && start < next.length && old[start] === next[start]) start++;
     start = boundary(old, start, false);
     let end = old.length, nextEnd = next.length;
-    while (end > start && nextEnd > start && old[end - 1] === next[nextEnd - 1]) { end--; nextEnd--; }
+    while (end > Math.max(start, minEnd) && nextEnd > start && old[end - 1] === next[nextEnd - 1]) { end--; nextEnd--; }
     const adjusted = boundary(old, end, true) - end;
     end += adjusted; nextEnd += adjusted;
     if (composition && caret >= composition.length && next.slice(caret - composition.length, caret) === composition) {
@@ -1268,7 +1282,12 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         const rawEnd = typeof field.selectionEnd === 'number' ? field.selectionEnd : val.length;
         const backward = field.selectionDirection === 'backward';
         const expected = h.value;
-        const edit = replacement(h.domValue, val, preedit ? h.composition : '', rawEnd);
+        const prevSel = h.selection;
+        const clampSel = h.clamped && prevSel && prevSel[0] < prevSel[1]
+            && (prevSel[0] === 0 || prevSel[1] === h.domValue.length)
+            ? prevSel
+            : null;
+        const edit = replacement(h.domValue, val, preedit ? h.composition : '', rawEnd, clampSel);
         const start = domToRaw(edit.start, h.crlfs);
         const end = domToRaw(edit.end, h.crlfs);
         const mapNext = pos => {
@@ -1277,8 +1296,13 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             if (pos <= insertedEnd) return start + (pos - edit.start);
             return start + edit.text.length + (domToRaw(edit.end + (pos - insertedEnd), h.crlfs) - end);
         };
-        const selStart = mapNext(rawStart);
-        const selEnd = mapNext(rawEnd);
+        const [rStart, rEnd, rBack] = h.clamped && !preedit && h.composing && val === h.domValue && prevSel
+            && prevSel[0] < prevSel[1] && rawStart === rawEnd
+            && (rawEnd === prevSel[0] || rawEnd === prevSel[1] || rawEnd === 0 || rawEnd === val.length)
+            ? [prevSel[0], prevSel[1], prevSel[2] === 'backward']
+            : [rawStart, rawEnd, backward];
+        const selStart = mapNext(rStart);
+        const selEnd = mapNext(rEnd);
         if (!preedit) {
             // Advance the mirrored snapshot optimistically before `send(...)` so back-to-back
             // QuickType / swipe-to-type / dictation `input` events within a single frame diff
@@ -1290,13 +1314,15 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             h.value = nextValue;
             h.domValue = dom;
             h.crlfs = crlfs;
-            h.selection = [Math.min(rawStart, rawEnd), Math.max(rawStart, rawEnd), backward ? 'backward' : 'forward'];
-            if (h.clamped && (start === 0 || end === expected.length)) h.clamped = false;
+            if (!(h.clamped && nextValue === expected)) {
+                h.selection = [Math.min(rawStart, rawEnd), Math.max(rawStart, rawEnd), backward ? 'backward' : 'forward'];
+                if (h.clamped && (start === 0 || end === expected.length)) h.clamped = false;
+            }
         }
         send({ kind: preedit ? 'preedit' : 'edit', key: h.key, base: h.base, expected,
             start, end, text: edit.text,
-            anchor: backward ? selEnd : selStart,
-            focus: backward ? selStart : selEnd });
+            anchor: rBack ? selEnd : selStart,
+            focus: rBack ? selStart : selEnd });
     }
     const isAppImeField = field => !h.key && h.appIme && field === textarea && h.field === textarea;
     const setAppImeEnabled = enabled => {
@@ -1448,6 +1474,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             const syncBefore = h.syncGen;
             changed(textField);
             h.composing = false; h.imeSoftReset = false; h.composition = '';
+            if (h.clamped && textField.value === h.domValue) reselect(h);
             if (!h.disposed && h.syncGen === syncBefore) send({ kind: 'sync' });
             if (!h.disposed && h.key && h.field === textField) {
                 const endGen = ++h.compositionGen;

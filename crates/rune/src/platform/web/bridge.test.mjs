@@ -14538,3 +14538,108 @@ test('clamped hidden textarea mirror intercepts copy/cut via syncFieldCopy, forw
         bridge.destroy(h);
     }
 });
+
+test('clamped hidden textarea mirror preserves selection bounds on repeating-char replacement and IME cancel', async () => {
+    const { canvas, h: initialH } = setup();
+    bridge.destroy(initialH);
+    const events = [];
+    const applyClamped = (doc, ev, clampedStart, clampedEnd, selA, selB) => {
+        if (ev.kind !== 'edit') return doc;
+        const a = ev.start, b = ev.end;
+        const expStart = clampedStart && a === 0 && selA < ev.base && ev.base + b === selB;
+        const expEnd = clampedEnd && b === ev.expected.length && selB > ev.base + ev.expected.length && ev.base + a === selA;
+        const from = expStart ? selA : ev.base + a;
+        const to = expEnd ? selB : ev.base + b;
+        return doc.slice(0, from) + ev.text + doc.slice(to);
+    };
+    const h = bridge.mount(canvas, msg => events.push(JSON.parse(msg)));
+    try {
+        canvas.focus();
+        const full = 'a'.repeat(20_000);
+        const tail = full.slice(-512);
+        const base = full.length - 512;
+
+        // 1. Select-all of "a".repeat(20_000) and type "a" or "b" -> final text is "a" / "b".
+        for (const ch of ['a', 'b']) {
+            bridge.sync(h, 'composer', tail, base, 0, 512, false, false, 'text', '', '', false, '', '', '', false, '', '', '', true);
+            events.length = 0;
+            h.textarea.value = ch;
+            h.textarea.setSelectionRange(1, 1);
+            h.textarea.dispatchEvent({ type: 'input', inputType: 'insertText', data: ch, isComposing: false });
+            assert.equal(events.length, 1);
+            assert.equal(events[0].kind, 'edit');
+            assert.equal(events[0].start, 0);
+            assert.equal(events[0].end, 512);
+            assert.equal(events[0].text, ch);
+            assert.equal(applyClamped(full, events[0], true, false, 0, 20_000), ch);
+        }
+
+        // 2. IME compositionend committing "a" over select-all of "a".repeat(20_000) -> "a".
+        bridge.sync(h, 'composer', tail, base, 0, 512, false, false, 'text', '', '', false, '', '', '', false, '', '', '', true);
+        events.length = 0;
+        h.textarea.dispatchEvent({ type: 'compositionstart' });
+        h.textarea.value = 'a';
+        h.textarea.setSelectionRange(1, 1);
+        h.textarea.dispatchEvent({ type: 'compositionupdate', data: 'a' });
+        await Promise.resolve();
+        assert.deepEqual(
+            events.map(e => [e.kind, e.start, e.end, e.text]),
+            [['preedit', 0, 512, 'a']],
+        );
+        events.length = 0;
+        h.textarea.dispatchEvent({ type: 'compositionend', data: 'a' });
+        const commitEv = events.find(e => e.kind === 'edit');
+        assert.ok(commitEv);
+        assert.equal(commitEv.start, 0);
+        assert.equal(commitEv.end, 512);
+        assert.equal(commitEv.text, 'a');
+        assert.equal(applyClamped(full, commitEv, true, false, 0, 20_000), 'a');
+
+        // 3. Backward clamped selection: HEAD + "a".repeat(20_000) + TAIL, typing "a" keeps end == 516 and start == 4.
+        const backSlice = 'HEAD' + 'a'.repeat(512);
+        bridge.sync(h, 'composer', backSlice, 0, 516, 4, false, false, 'text', '', '', false, '', '', '', false, '', '', '', true);
+        events.length = 0;
+        h.textarea.value = 'HEADa';
+        h.textarea.setSelectionRange(5, 5);
+        h.textarea.dispatchEvent({ type: 'input', inputType: 'insertText', data: 'a', isComposing: false });
+        assert.equal(events[0].start, 4);
+        assert.equal(events[0].end, 516);
+        assert.equal(events[0].text, 'a');
+
+        // 4. Edit outside the clamped selection still diffs minimally instead of wiping the selection.
+        const outerSlice = 'a'.repeat(100) + 'teh';
+        bridge.sync(h, 'composer', outerSlice, 5000, 0, 100, false, false, 'text', '', '', false, '', '', '', false, '', '', '', true);
+        events.length = 0;
+        h.textarea.value = 'a'.repeat(100) + 'the';
+        h.textarea.setSelectionRange(103, 103);
+        h.textarea.dispatchEvent({ type: 'input', inputType: 'insertReplacementText', data: 'the', isComposing: false });
+        assert.equal(events[0].start, 101);
+        assert.equal(events[0].end, 103);
+        assert.equal(events[0].text, 'he');
+
+        // 5. Cancelled compositionend restoring original DOM value keeps h.clamped, emits a no-op
+        //    edit with restored slice endpoints, and reselects the mirror range even if collapsed.
+        for (const collapse of [false, true]) {
+            bridge.sync(h, 'composer', tail, base, 0, 512, false, false, 'text', '', '', false, '', '', '', false, '', '', '', true);
+            h.textarea.dispatchEvent({ type: 'compositionstart' });
+            h.textarea.value = 'あ';
+            h.textarea.setSelectionRange(1, 1);
+            h.textarea.dispatchEvent({ type: 'compositionupdate', data: 'あ' });
+            await Promise.resolve();
+            events.length = 0;
+            h.textarea.value = tail;
+            if (!collapse) h.textarea.setSelectionRange(0, 512, 'forward');
+            h.textarea.dispatchEvent({ type: 'compositionend', data: '' });
+            const cancelEv = events.find(e => e.kind === 'edit');
+            assert.ok(cancelEv);
+            assert.equal(cancelEv.start, cancelEv.end);
+            assert.equal(cancelEv.text, '');
+            assert.equal(cancelEv.anchor, 0);
+            assert.equal(cancelEv.focus, 512);
+            assert.equal(h.clamped, true);
+            assert.deepEqual([h.textarea.selectionStart, h.textarea.selectionEnd], [0, 512]);
+        }
+    } finally {
+        bridge.destroy(h);
+    }
+});

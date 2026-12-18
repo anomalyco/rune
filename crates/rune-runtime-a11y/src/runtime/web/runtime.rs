@@ -756,6 +756,9 @@ impl WebRuntimeCoreExt for RuntimeCore {
                 }
                 return EditOutcome::default();
             }
+            let (orig_anchor, orig_focus, orig_sel) = (edit.anchor, edit.focus, edit.range());
+            let mirror_matches = mirror.key == key && !mirror.app_ime && mirror.base == base && mirror.text == expected;
+            let mut preserve_noop_clamp = false;
             if kind == "edit" || kind == "preedit" {
                 let Some((a, b)) = number("start").zip(number("end"))
                     .and_then(|(s, e)| byte_at(expected, s).zip(byte_at(expected, e))).filter(|&(a, b)| a <= b)
@@ -771,9 +774,14 @@ impl WebRuntimeCoreExt for RuntimeCore {
                     // Empty no-op preedit (cancel/backspace without `compositionend`): soft reset;
                     // apply the reported `anchor`/`focus` below instead of overwriting with `start..end`.
                     invalidate_mirror = true; reset_ime = Some(true); empty_reset = Some(true);
+                    preserve_noop_clamp = mirror_matches && mirror.is_clamped();
+                } else if kind == "edit" && mirror_matches && mirror.is_clamped() && expected.get(a..b) == Some(text) {
+                    // No-op `edit` on a clamped mirror (e.g. cancelled `compositionend` restoring
+                    // the mirrored slice): leave text untouched and keep the clamped selection.
+                    preserve_noop_clamp = true;
+                    if mirror_was_composing || composing_before { mirror_composing = Some(false); }
                 } else {
-                    let (sel_a, sel_b) = edit.range();
-                    let mirror_matches = mirror.key == key && !mirror.app_ime && mirror.base == base && mirror.text == expected;
+                    let (sel_a, sel_b) = orig_sel;
                     let expand_start = mirror_matches && mirror.clamped_start && a == 0 && sel_a < base && base + b == sel_b;
                     let expand_end = mirror_matches && mirror.clamped_end && b == expected.len() && sel_b > base + expected.len() && base + a == sel_a;
                     let expanded = expand_start || expand_end;
@@ -814,15 +822,20 @@ impl WebRuntimeCoreExt for RuntimeCore {
             }
             if let Some((anchor, focus)) = number("anchor").zip(number("focus"))
                 && let Some((a, f)) = byte_at(&edit.text[base..], anchor).zip(byte_at(&edit.text[base..], focus)) {
-                let (sel_a, sel_b) = edit.range();
-                let preserve_clamp = kind == "selection" && a != f
-                    && mirror.key == key && !mirror.app_ime && mirror.base == base && mirror.text == expected;
-                let map_sel = |off: usize| {
-                    if preserve_clamp && mirror.clamped_start && off == 0 && sel_a < base { sel_a }
-                    else if preserve_clamp && mirror.clamped_end && off == expected.len() && sel_b > base + expected.len() { sel_b }
-                    else { base + off }
-                };
-                edit.anchor = map_sel(a); edit.focus = map_sel(f);
+                let (sel_a, sel_b) = orig_sel;
+                let at_clamp_edge = (mirror.clamped_start && sel_a < base && (a == 0 || base + a == sel_b))
+                    || (mirror.clamped_end && sel_b > base + expected.len() && (a == expected.len() || base + a == sel_a));
+                if preserve_noop_clamp && a == f && at_clamp_edge {
+                    edit.anchor = orig_anchor; edit.focus = orig_focus;
+                } else {
+                    let preserve_clamp = mirror_matches && a != f && (kind == "selection" || preserve_noop_clamp);
+                    let map_sel = |off: usize| {
+                        if preserve_clamp && mirror.clamped_start && off == 0 && sel_a < base { sel_a }
+                        else if preserve_clamp && mirror.clamped_end && off == expected.len() && sel_b > base + expected.len() { sel_b }
+                        else { base + off }
+                    };
+                    edit.anchor = map_sel(a); edit.focus = map_sel(f);
+                }
                 edit.snap_to_pills();
             }
             EditOutcome::default()
@@ -847,14 +860,23 @@ impl WebRuntimeCoreExt for RuntimeCore {
         }
         let mut tx = self.transaction(app);
         let changed = self.copy_or_cut_focused(app, cut, &mut tx);
-        let (text, should_take) = match tx.cold().and_then(|c| c.copy.as_ref()) {
-            Some(w) if !w.is_secret() && !w.is_empty() => (Some((**w).to_owned()), w.id().is_none()),
-            _ => (None, false),
+        let (text, should_take, pending_copy) = match tx.cold() {
+            Some(c) => match c.copy.as_ref() {
+                Some(w) if !w.is_secret() && !w.is_empty() => {
+                    // `w.id()` is assigned later in `frame::latch`; check `copy_image_callback`
+                    // directly so `copy_then` (and `*_then`) writes stay queued for latching.
+                    let has_cb = w.id().is_some() || c.copy_image_callback.is_some();
+                    (Some((**w).to_owned()), !has_cb, has_cb)
+                }
+                Some(_) => (None, false, true),
+                None => (None, false, false),
+            },
+            None => (None, false, false),
         };
         if should_take {
             let _ = tx.cold_mut().copy.take();
         }
-        if changed || (cut && text.is_some()) {
+        if changed || (cut && text.is_some()) || pending_copy {
             if cut { mirror.invalidate(); }
             self.commit.dirty = true;
         }

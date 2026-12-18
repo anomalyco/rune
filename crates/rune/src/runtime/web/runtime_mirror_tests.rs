@@ -1,0 +1,142 @@
+use super::*;
+#[allow(unused_imports)]
+use crate::runtime::web_ext::*;
+use rune_json::json;
+
+#[test]
+fn clamped_mirror_repeating_char_replacement_and_ime_cancel_and_copy_then() {
+    #[derive(Default)]
+    struct State {
+        edit: crate::TextEdit,
+        copy_results: Vec<Result<(), crate::CopyError>>,
+        use_copy_then: bool,
+    }
+    fn view(state: &State, _: &mut Cx<State>) -> El {
+        crate::text_input(&state.edit, crate::tok::type_::BODY)
+            .key("input")
+            .on_edit(|s: &mut State| &mut s.edit)
+            .on_input_copy(|s: &mut State, _cut, tx| {
+                if s.use_copy_then {
+                    let payload = s.edit.selected().to_owned();
+                    tx.copy_then(payload, |s: &mut State, res, _| s.copy_results.push(res));
+                }
+                None
+            })
+    }
+
+    let mut rt = Runtime::new(
+        State {
+            edit: crate::TextEdit::new("a".repeat(20_000)),
+            ..Default::default()
+        },
+        view,
+        (300.0, 100.0),
+        Env::default(),
+    );
+    rt.frame(0.0);
+    let key = rt
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("input"))
+        .unwrap()
+        .path
+        .clone();
+    rt.set_focus(Some(key.to_string()), true);
+    let mut mirror = Mirror::default();
+
+    // 1. Select all of "a".repeat(20_000) and replace with "a", "b", or IME compositionend of "a".
+    for (inserted, via_ime) in [("a", false), ("b", false), ("a", true)] {
+        rt.state.edit = crate::TextEdit::new("a".repeat(20_000));
+        rt.state.edit.set_selection(0, 20_000);
+        rt.frame(0.0);
+        assert!(rt.web_context(&mut mirror) && mirror.is_clamped() && mirror.anchor == 0);
+        if via_ime {
+            let pre = json!({"kind":"preedit", "key":key.as_str(), "base":mirror.base, "expected":mirror.text.as_str(), "start":0, "end":mirror.focus, "text":inserted, "anchor":1, "focus":1});
+            rt.web_edit(&pre, &mut mirror);
+            assert_eq!(rt.state.edit.range(), (0, 20_000));
+        }
+        let commit = json!({"kind":"edit", "key":key.as_str(), "base":mirror.base, "expected":mirror.text.as_str(), "start":0, "end":mirror.focus, "text":inserted, "anchor":1, "focus":1});
+        rt.web_edit(&commit, &mut mirror);
+        assert_eq!(
+            (
+                &*rt.state.edit.text,
+                rt.state.edit.anchor,
+                rt.state.edit.focus
+            ),
+            (inserted, 1, 1)
+        );
+    }
+
+    // 2. Cancelled compositionend restoring original DOM value preserves the full clamped selection
+    //    whether the browser reports the restored slice selection, a collapsed slice edge, or a
+    //    full-slice no-op replacement (both forward and backward).
+    let repeated = "a".repeat(20_000);
+    rt.state.edit = crate::TextEdit::new(repeated.clone());
+    rt.state.edit.set_selection(0, 20_000);
+    rt.frame(0.0);
+    assert!(rt.web_context(&mut mirror) && mirror.is_clamped());
+    for (anchor, focus, full_slice) in [
+        (0, mirror.focus, false),
+        (mirror.focus, mirror.focus, false),
+        (0, mirror.focus, true),
+    ] {
+        let pre = json!({"kind":"preedit", "key":key.as_str(), "base":mirror.base, "expected":mirror.text.as_str(), "start":0, "end":mirror.focus, "text":"あ", "anchor":1, "focus":1});
+        rt.web_edit(&pre, &mut mirror);
+        assert!(rt.state.edit.is_composing());
+        let cancel = if full_slice {
+            json!({"kind":"edit", "key":key.as_str(), "base":mirror.base, "expected":mirror.text.as_str(), "start":0, "end":mirror.focus, "text":mirror.text.as_str(), "anchor":anchor, "focus":focus})
+        } else {
+            json!({"kind":"edit", "key":key.as_str(), "base":mirror.base, "expected":mirror.text.as_str(), "start":mirror.focus, "end":mirror.focus, "text":"", "anchor":anchor, "focus":focus})
+        };
+        rt.web_edit(&cancel, &mut mirror);
+        assert!(!rt.state.edit.is_composing());
+        assert_eq!(&*rt.state.edit.text, repeated);
+        assert_eq!((rt.state.edit.anchor, rt.state.edit.focus), (0, 20_000));
+    }
+
+    let back = format!("HEAD{}TAIL", "z".repeat(8_000));
+    let total = back.len();
+    rt.state.edit = crate::TextEdit::new(back.clone());
+    rt.state.edit.set_selection(total, 4);
+    rt.frame(0.0);
+    assert!(rt.web_context(&mut mirror) && mirror.is_clamped());
+    let pre_b = json!({"kind":"preedit", "key":key.as_str(), "base":mirror.base, "expected":mirror.text.as_str(), "start":mirror.focus, "end":mirror.anchor, "text":"あ", "anchor":mirror.focus + 1, "focus":mirror.focus + 1});
+    rt.web_edit(&pre_b, &mut mirror);
+    let cancel_b = json!({"kind":"edit", "key":key.as_str(), "base":mirror.base, "expected":mirror.text.as_str(), "start":mirror.focus, "end":mirror.focus, "text":"", "anchor":mirror.anchor, "focus":mirror.focus});
+    rt.web_edit(&cancel_b, &mut mirror);
+    assert_eq!(
+        (
+            &*rt.state.edit.text,
+            rt.state.edit.anchor,
+            rt.state.edit.focus
+        ),
+        (back.as_str(), total, 4)
+    );
+
+    // 3. Plain clamped copy is consumed inline (no duplicate pending copy request), whereas
+    //    `Tx::copy_then` inside `on_input_copy` stays queued until latched and fires its callback.
+    assert_eq!(
+        rt.web_field_clipboard(&key, false, &mut mirror).as_deref(),
+        Some(&back[4..total])
+    );
+    rt.frame(0.0);
+    assert!(rt.take_copy_request().is_none());
+
+    rt.state.use_copy_then = true;
+    assert_eq!(
+        rt.web_field_clipboard(&key, false, &mut mirror).as_deref(),
+        Some(&back[4..total])
+    );
+    rt.frame(0.0);
+    let write = rt
+        .take_copy_request()
+        .expect("copy_then write must stay queued for callback latching");
+    assert_eq!(&*write, &back[4..total]);
+    let id = write
+        .id()
+        .expect("latched copy_then write must carry a completion id");
+    assert!(rt.complete_copy(id, Ok(())));
+    rt.frame(0.0);
+    assert_eq!(rt.state.copy_results, vec![Ok(())]);
+}

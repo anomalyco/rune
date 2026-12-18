@@ -951,7 +951,7 @@ fn clamped_mirror_bounds_large_selection_and_preserves_edit_ime_copy_cut() {
     assert_eq!(mirror.base + byte_at(&mirror.text, mirror.focus as usize).unwrap(), body.len());
 
     // Redundant browser `selection` matching the clamped edge must not shrink the model selection.
-    let sel_ev = json!({"kind":"selection", "key":key.as_str(), "base":mirror.base, "expected":mirror.text, "anchor":0, "focus":mirror.focus});
+    let sel_ev = json!({"kind":"selection", "key":key.as_str(), "base":mirror.base, "expected":mirror.text.as_str(), "anchor":0, "focus":mirror.focus});
     rt.web_edit(&sel_ev, &mut mirror);
     assert_eq!(rt.state.range(), (0, body.len()));
 
@@ -960,10 +960,10 @@ fn clamped_mirror_bounds_large_selection_and_preserves_edit_ime_copy_cut() {
     assert_eq!(&*rt.state.text, body);
 
     // Preedit + commit over clamped selection replaces the entire 25 KB selection, not just the slice.
-    let pre = json!({"kind":"preedit", "key":key.as_str(), "base":mirror.base, "expected":mirror.text, "start":0, "end":mirror.focus, "text":"か", "anchor":1, "focus":1});
+    let pre = json!({"kind":"preedit", "key":key.as_str(), "base":mirror.base, "expected":mirror.text.as_str(), "start":0, "end":mirror.focus, "text":"か", "anchor":1, "focus":1});
     rt.web_edit(&pre, &mut mirror);
     assert_eq!(rt.state.range(), (0, body.len()));
-    let commit = json!({"kind":"edit", "key":key.as_str(), "base":mirror.base, "expected":mirror.text, "start":0, "end":mirror.focus, "text":"か", "anchor":1, "focus":1});
+    let commit = json!({"kind":"edit", "key":key.as_str(), "base":mirror.base, "expected":mirror.text.as_str(), "start":0, "end":mirror.focus, "text":"か", "anchor":1, "focus":1});
     rt.web_edit(&commit, &mut mirror);
     assert_eq!((&*rt.state.text, rt.state.anchor, rt.state.focus), ("か", 3, 3));
 
@@ -988,7 +988,7 @@ fn clamped_mirror_bounds_large_selection_and_preserves_edit_ime_copy_cut() {
     rt.frame(0.0);
     assert!(rt.web_context(&mut mirror));
     assert!(mirror.is_clamped());
-    let rep = json!({"kind":"edit", "key":key.as_str(), "base":mirror.base, "expected":mirror.text, "start":mirror.focus, "end":mirror.anchor, "text":"!", "anchor":mirror.focus + 1, "focus":mirror.focus + 1});
+    let rep = json!({"kind":"edit", "key":key.as_str(), "base":mirror.base, "expected":mirror.text.as_str(), "start":mirror.focus, "end":mirror.anchor, "text":"!", "anchor":mirror.focus + 1, "focus":mirror.focus + 1});
     rt.web_edit(&rep, &mut mirror);
     assert_eq!((&*rt.state.text, rt.state.anchor, rt.state.focus), ("HEAD!TAIL", 5, 5));
 }
