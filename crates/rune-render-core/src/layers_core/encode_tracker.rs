@@ -217,11 +217,71 @@ impl TargetEncodeSync {
     }
 }
 
+const INLINE_SUBMIT_MATCHES: usize = 4;
+
+enum TokenTargets {
+    Empty,
+    One((Arc<TargetEncodeSync>, u64)),
+    Many(Vec<(Arc<TargetEncodeSync>, u64)>),
+}
+
+impl TokenTargets {
+    #[inline]
+    fn from_vec(mut targets: Vec<(Arc<TargetEncodeSync>, u64)>) -> Self {
+        match targets.len() {
+            0 => Self::Empty,
+            1 => targets.pop().map_or(Self::Empty, Self::One),
+            _ => Self::Many(targets),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[(Arc<TargetEncodeSync>, u64)] {
+        match self {
+            Self::Empty => &[],
+            Self::One(entry) => core::slice::from_ref(entry),
+            Self::Many(entries) => entries.as_slice(),
+        }
+    }
+}
+
+enum TokenReaders {
+    Empty,
+    One(Arc<TargetEncodeSync>),
+    Many(Vec<Arc<TargetEncodeSync>>),
+}
+
+impl TokenReaders {
+    #[inline]
+    fn from_vec(mut readers: Vec<Arc<TargetEncodeSync>>) -> Self {
+        match readers.len() {
+            0 => Self::Empty,
+            1 => readers.pop().map_or(Self::Empty, Self::One),
+            _ => Self::Many(readers),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[Arc<TargetEncodeSync>] {
+        match self {
+            Self::Empty => &[],
+            Self::One(entry) => core::slice::from_ref(entry),
+            Self::Many(entries) => entries.as_slice(),
+        }
+    }
+}
+
 struct EncodeToken {
     encoder_key: EncoderKey,
-    targets: Vec<(Arc<TargetEncodeSync>, u64)>,
-    readers: Vec<Arc<TargetEncodeSync>>,
+    targets: TokenTargets,
+    readers: TokenReaders,
     state: AtomicU8,
+}
+
+#[cold]
+#[inline(never)]
+fn push_extra_match(extra: &mut Vec<Arc<EncodeToken>>, tok: Arc<EncodeToken>) {
+    extra.push(tok);
 }
 
 struct EncodeDropGuard {
@@ -244,10 +304,10 @@ impl EncodeDropGuard {
             )
             .is_ok()
         {
-            for (sync, _) in &self.token.targets {
+            for (sync, _) in self.token.targets.as_slice() {
                 sync.on_untracked_complete();
             }
-            for sync in &self.token.readers {
+            for sync in self.token.readers.as_slice() {
                 sync.on_read_finish();
             }
         }
@@ -261,15 +321,15 @@ impl Drop for EncodeDropGuard {
         }
         match self.token.state.swap(ENCODE_DROPPED, Ordering::AcqRel) {
             ENCODE_PENDING => {
-                for (sync, seq) in &self.token.targets {
+                for (sync, seq) in self.token.targets.as_slice() {
                     sync.on_drop_unsubmitted(*seq);
                 }
-                for sync in &self.token.readers {
+                for sync in self.token.readers.as_slice() {
                     sync.on_read_finish();
                 }
             }
             ENCODE_SUBMITTED => {
-                for (sync, seq) in &self.token.targets {
+                for (sync, seq) in self.token.targets.as_slice() {
                     sync.on_drop_after_before_submit(*seq);
                 }
             }
@@ -309,61 +369,15 @@ impl EncodeTracker {
         }
     }
 
-    /// Registers one encoder and the `(TargetEncodeSync, seq)` pairs it wrote, attaching its
-    /// completion/drop guard to `encoder.on_submitted_work_done`.
-    pub fn record_encoder(
+    fn push_token(
         &self,
         encoder: &mut rune_gpu::CommandEncoder,
-        targets: Vec<(Arc<TargetEncodeSync>, u64)>,
+        targets: TokenTargets,
+        readers: TokenReaders,
     ) {
-        if targets.is_empty() {
-            return;
-        }
         let token = Arc::new(EncodeToken {
             encoder_key: EncoderKey::from_encoder(encoder),
             targets,
-            readers: Vec::new(),
-            state: AtomicU8::new(ENCODE_PENDING),
-        });
-        {
-            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            pending.retain(|t| t.state.load(Ordering::Acquire) == ENCODE_PENDING);
-            pending.push(Arc::clone(&token));
-            self.has_pending.store(true, Ordering::Release);
-        }
-        let mut guard = EncodeDropGuard {
-            token,
-            completed: false,
-        };
-        encoder.on_submitted_work_done(move || {
-            guard.complete();
-        });
-    }
-
-    /// Registers one encoder holding a read dependency on a confirmed physical target (such as a
-    /// reused backdrop-blur pyramid) so later writers allocate a fresh target while this encoder
-    /// remains unsubmitted, preventing out-of-order submission overwrites.
-    pub fn record_reader(&self, encoder: &mut rune_gpu::CommandEncoder, target: Arc<TargetEncodeSync>) {
-        self.record_readers(encoder, vec![target]);
-    }
-
-    /// Registers one encoder holding read dependencies on multiple physical targets in a single
-    /// pending token and completion guard (used by tiled cache compositing).
-    #[doc(hidden)]
-    pub fn record_readers(
-        &self,
-        encoder: &mut rune_gpu::CommandEncoder,
-        readers: Vec<Arc<TargetEncodeSync>>,
-    ) {
-        if readers.is_empty() {
-            return;
-        }
-        for target in &readers {
-            target.on_read();
-        }
-        let token = Arc::new(EncodeToken {
-            encoder_key: EncoderKey::from_encoder(encoder),
-            targets: Vec::new(),
             readers,
             state: AtomicU8::new(ENCODE_PENDING),
         });
@@ -382,6 +396,95 @@ impl EncodeTracker {
         });
     }
 
+    /// Registers one encoder and the `(TargetEncodeSync, seq)` pairs it wrote, attaching its
+    /// completion/drop guard to `encoder.on_submitted_work_done`.
+    pub fn record_encoder(
+        &self,
+        encoder: &mut rune_gpu::CommandEncoder,
+        targets: Vec<(Arc<TargetEncodeSync>, u64)>,
+    ) {
+        if targets.is_empty() {
+            return;
+        }
+        self.push_token(encoder, TokenTargets::from_vec(targets), TokenReaders::Empty);
+    }
+
+    /// Registers one encoder holding a read dependency on a confirmed physical target (such as a
+    /// reused backdrop-blur pyramid) so later writers allocate a fresh target while this encoder
+    /// remains unsubmitted, preventing out-of-order submission overwrites.
+    pub fn record_reader(&self, encoder: &mut rune_gpu::CommandEncoder, target: Arc<TargetEncodeSync>) {
+        target.on_read();
+        self.push_token(encoder, TokenTargets::Empty, TokenReaders::One(target));
+    }
+
+    /// Registers one encoder holding read dependencies on multiple physical targets in a single
+    /// pending token and completion guard (used by tiled cache compositing).
+    #[doc(hidden)]
+    pub fn record_readers(
+        &self,
+        encoder: &mut rune_gpu::CommandEncoder,
+        readers: Vec<Arc<TargetEncodeSync>>,
+    ) {
+        if readers.is_empty() {
+            return;
+        }
+        for target in &readers {
+            target.on_read();
+        }
+        self.push_token(encoder, TokenTargets::Empty, TokenReaders::from_vec(readers));
+    }
+
+    /// Compacts `pending` in place (preserving relative FIFO order), drops stale entries, and moves
+    /// matched `Arc<EncodeToken>` handles out without cloning so the caller notifies targets and
+    /// releases tokens outside the mutex.
+    fn take_submitted(
+        &self,
+        key: &EncoderKey,
+    ) -> ([Option<Arc<EncodeToken>>; INLINE_SUBMIT_MATCHES], usize, Vec<Arc<EncodeToken>>) {
+        let mut inline_matches: [Option<Arc<EncodeToken>>; INLINE_SUBMIT_MATCHES] =
+            [const { None }; INLINE_SUBMIT_MATCHES];
+        let mut inline_len = 0usize;
+        let mut extra_matches: Vec<Arc<EncodeToken>> = Vec::new();
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        for tok in pending.extract_if(.., |tok| {
+            tok.state.load(Ordering::Acquire) != ENCODE_PENDING || tok.encoder_key == *key
+        }) {
+            if tok.state.load(Ordering::Acquire) == ENCODE_PENDING
+                && tok.encoder_key == *key
+                && tok
+                    .state
+                    .compare_exchange(
+                        ENCODE_PENDING,
+                        ENCODE_SUBMITTED,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+            {
+                if inline_len < inline_matches.len() {
+                    inline_matches[inline_len] = Some(tok);
+                    inline_len += 1;
+                } else {
+                    push_extra_match(&mut extra_matches, tok);
+                }
+            }
+        }
+        self.has_pending.store(!pending.is_empty(), Ordering::Release);
+        (inline_matches, inline_len, extra_matches)
+    }
+
+    fn confirm_submit_key(&self, key: &EncoderKey) {
+        let (inline_matches, inline_len, extra_matches) = self.take_submitted(key);
+        for tok in inline_matches[..inline_len].iter().flatten().chain(&extra_matches) {
+            for (sync, seq) in tok.targets.as_slice() {
+                sync.on_submit(*seq);
+            }
+            for sync in tok.readers.as_slice() {
+                sync.on_read_finish();
+            }
+        }
+    }
+
     /// Processes `encoder` at `Renderer::before_submit`: removes its pending entry (if any),
     /// confirms every touched physical target iff `encoder` is its newest writer, and invalidates
     /// any target whose texture `encoder` is overwriting out of order.
@@ -391,45 +494,7 @@ impl EncodeTracker {
             return;
         }
         let key = EncoderKey::from_encoder(encoder);
-        let mut first_match: Option<Arc<EncodeToken>> = None;
-        let mut extra_matches: Vec<Arc<EncodeToken>> = Vec::new();
-        {
-            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            pending.retain(|tok| {
-                if tok.state.load(Ordering::Acquire) != ENCODE_PENDING {
-                    return false;
-                }
-                if tok.encoder_key == key {
-                    if tok
-                        .state
-                        .compare_exchange(
-                            ENCODE_PENDING,
-                            ENCODE_SUBMITTED,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        )
-                        .is_ok()
-                    {
-                        if first_match.is_none() {
-                            first_match = Some(Arc::clone(tok));
-                        } else {
-                            extra_matches.push(Arc::clone(tok));
-                        }
-                    }
-                    return false;
-                }
-                true
-            });
-            self.has_pending.store(!pending.is_empty(), Ordering::Release);
-        }
-        for tok in first_match.iter().chain(&extra_matches) {
-            for (sync, seq) in &tok.targets {
-                sync.on_submit(*seq);
-            }
-            for sync in &tok.readers {
-                sync.on_read_finish();
-            }
-        }
+        self.confirm_submit_key(&key);
     }
 
     /// Prunes already-submitted or dropped encoder tokens at `prepare` time while keeping all live
@@ -447,8 +512,14 @@ impl EncodeTracker {
 mod tests {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
+    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::{Arc, Weak};
 
-    use super::{EncoderKey, ExactHashCapture};
+    use super::{
+        ENCODE_COMPLETED, ENCODE_DROPPED, ENCODE_PENDING, ENCODE_SUBMITTED, EncodeToken,
+        EncodeTracker, EncoderKey, ExactHashCapture, INLINE_SUBMIT_MATCHES, TargetEncodeSync,
+        TokenReaders, TokenTargets,
+    };
 
     fn capture_key<T: Hash>(value: &T) -> EncoderKey {
         let mut capture = ExactHashCapture::Empty;
@@ -556,5 +627,149 @@ mod tests {
         assert!(matches!(key_b, EncoderKey::Id(_)), "expected Id key, got {key_b:?}");
         assert_eq!(key_a1, key_a2);
         assert_ne!(key_a1, key_b);
+    }
+
+    #[test]
+    fn token_storage_inlines_single_and_spills_many() {
+        let s1 = Arc::new(TargetEncodeSync::default());
+        let s2 = Arc::new(TargetEncodeSync::default());
+
+        let empty_t = TokenTargets::from_vec(Vec::new());
+        assert!(matches!(empty_t, TokenTargets::Empty));
+        assert!(empty_t.as_slice().is_empty());
+
+        let one_t = TokenTargets::from_vec(vec![(Arc::clone(&s1), 7)]);
+        assert!(matches!(one_t, TokenTargets::One(_)));
+        assert_eq!(one_t.as_slice().len(), 1);
+        assert!(Arc::ptr_eq(&one_t.as_slice()[0].0, &s1));
+        assert_eq!(one_t.as_slice()[0].1, 7);
+
+        let many_t = TokenTargets::from_vec(vec![(Arc::clone(&s1), 1), (Arc::clone(&s2), 2)]);
+        assert!(matches!(many_t, TokenTargets::Many(_)));
+        assert_eq!(many_t.as_slice().len(), 2);
+        assert!(Arc::ptr_eq(&many_t.as_slice()[1].0, &s2));
+        assert_eq!(many_t.as_slice()[1].1, 2);
+
+        let empty_r = TokenReaders::from_vec(Vec::new());
+        assert!(matches!(empty_r, TokenReaders::Empty));
+        assert!(empty_r.as_slice().is_empty());
+
+        let one_r = TokenReaders::from_vec(vec![Arc::clone(&s1)]);
+        assert!(matches!(one_r, TokenReaders::One(_)));
+        assert_eq!(one_r.as_slice().len(), 1);
+        assert!(Arc::ptr_eq(&one_r.as_slice()[0], &s1));
+
+        let many_r = TokenReaders::from_vec(vec![Arc::clone(&s1), Arc::clone(&s2)]);
+        assert!(matches!(many_r, TokenReaders::Many(_)));
+        assert_eq!(many_r.as_slice().len(), 2);
+        assert!(Arc::ptr_eq(&many_r.as_slice()[1], &s2));
+    }
+
+    #[test]
+    fn confirm_submit_moves_tokens_without_cloning_preserves_order_and_spills() {
+        let tracker = EncodeTracker::default();
+        let key_a = EncoderKey::Id(1);
+        let key_b = EncoderKey::Id(2);
+        let key_c = EncoderKey::Id(3);
+        let writer_b = Arc::new(TargetEncodeSync::default());
+        let reader_b = Arc::new(TargetEncodeSync::default());
+        writer_b.on_record(42);
+        reader_b.on_read();
+
+        let make_target_tok = |key: &EncoderKey, seq: u64, state: u8| {
+            Arc::new(EncodeToken {
+                encoder_key: key.clone(),
+                targets: TokenTargets::One((Arc::new(TargetEncodeSync::default()), seq)),
+                readers: TokenReaders::Empty,
+                state: AtomicU8::new(state),
+            })
+        };
+
+        let count_a = INLINE_SUBMIT_MATCHES + 2;
+        let mut weaks: Vec<Weak<EncodeToken>> = Vec::with_capacity(count_a);
+        {
+            let mut pending = tracker.pending.lock().unwrap();
+            pending.push(make_target_tok(&key_a, 99, ENCODE_DROPPED));
+            for i in 0..count_a {
+                let tok = make_target_tok(&key_a, (i + 1) as u64, ENCODE_PENDING);
+                weaks.push(Arc::downgrade(&tok));
+                pending.push(tok);
+                if i == 1 {
+                    pending.push(Arc::new(EncodeToken {
+                        encoder_key: key_b.clone(),
+                        targets: TokenTargets::One((Arc::clone(&writer_b), 42)),
+                        readers: TokenReaders::Empty,
+                        state: AtomicU8::new(ENCODE_PENDING),
+                    }));
+                } else if i == 3 {
+                    pending.push(make_target_tok(&key_c, 100, ENCODE_COMPLETED));
+                    pending.push(Arc::new(EncodeToken {
+                        encoder_key: key_b.clone(),
+                        targets: TokenTargets::Empty,
+                        readers: TokenReaders::One(Arc::clone(&reader_b)),
+                        state: AtomicU8::new(ENCODE_PENDING),
+                    }));
+                }
+            }
+            tracker.has_pending.store(true, Ordering::Release);
+        }
+        assert!(weaks.iter().all(|w| w.strong_count() == 1));
+
+        let (inline, inline_len, extra) = tracker.take_submitted(&key_a);
+        assert_eq!(inline_len, INLINE_SUBMIT_MATCHES);
+        assert_eq!(extra.len(), count_a - INLINE_SUBMIT_MATCHES);
+        let seqs: Vec<u64> = inline[..inline_len]
+            .iter()
+            .flatten()
+            .chain(&extra)
+            .map(|tok| {
+                assert_eq!(Arc::strong_count(tok), 1, "matched token must move without cloning");
+                assert_eq!(tok.state.load(Ordering::Acquire), ENCODE_SUBMITTED);
+                tok.targets.as_slice()[0].1
+            })
+            .collect();
+        assert_eq!(seqs, (1..=count_a as u64).collect::<Vec<_>>());
+        assert!(weaks.iter().all(|w| w.strong_count() == 1));
+
+        {
+            let pending = tracker.pending.lock().unwrap();
+            assert_eq!(pending.len(), 2);
+            assert!(matches!(pending[0].targets, TokenTargets::One(_)));
+            assert!(matches!(pending[1].readers, TokenReaders::One(_)));
+        }
+        assert!(tracker.has_pending.load(Ordering::Acquire));
+
+        drop((inline, extra));
+        assert!(weaks.iter().all(|w| w.strong_count() == 0));
+
+        tracker.confirm_submit_key(&key_b);
+        assert!(writer_b.is_confirmed());
+        assert!(!reader_b.has_unsubmitted_readers());
+        assert!(!tracker.has_pending.load(Ordering::Acquire));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn record_reader_inlines_single_entry_and_confirm_submit_releases() {
+        #[cfg(feature = "test-gpu-noop")]
+        let device = test_device().expect("noop test device");
+        #[cfg(not(feature = "test-gpu-noop"))]
+        let Some(device) = test_device() else {
+            return;
+        };
+        let mut enc = device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor::default());
+        let tracker = EncodeTracker::default();
+        let sync = Arc::new(TargetEncodeSync::default());
+        tracker.record_reader(&mut enc, Arc::clone(&sync));
+        assert!(sync.has_unsubmitted_readers());
+        {
+            let pending = tracker.pending.lock().unwrap();
+            assert_eq!(pending.len(), 1);
+            assert!(matches!(pending[0].targets, TokenTargets::Empty));
+            assert!(matches!(&pending[0].readers, TokenReaders::One(r) if Arc::ptr_eq(r, &sync)));
+        }
+        tracker.confirm_submit(&enc);
+        assert!(!sync.has_unsubmitted_readers());
+        assert!(!tracker.has_pending.load(Ordering::Acquire));
     }
 }
