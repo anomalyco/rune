@@ -12,6 +12,8 @@ mod text_nav;
 pub(crate) mod util;
 
 #[cfg(test)]
+mod node_tests;
+#[cfg(test)]
 mod util_tests;
 
 #[cfg(all(target_os = "android", feature = "android"))]
