@@ -361,7 +361,7 @@ pub fn finalize_manifest_dir_with_tag(
         let new_file = format_chunk_filename(&c.name, &hash, chunk_tag);
         chunks_loaded.push((c.clone(), bytes, hash, new_file));
     }
-    chunks_loaded.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+    rune_core::sort::small_sort_unstable_by(&mut chunks_loaded, |a, b| a.0.name < b.0.name);
 
     // 3. Compute unified post-opt 16-hex-char `build_id`.
     let mut hash_entries: Vec<(&str, &str)> = Vec::new();

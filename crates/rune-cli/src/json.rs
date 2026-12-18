@@ -52,20 +52,19 @@ fn normalize_entries(entries: &mut Vec<(String, Value)>) {
     if entries.windows(2).all(|w| w[0].0 < w[1].0) {
         return;
     }
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut write = 0;
-    for read in 0..entries.len() {
-        if write > 0 && entries[write - 1].0 == entries[read].0 {
-            let val = std::mem::take(&mut entries[read].1);
-            entries[write - 1].1 = val;
+    let mut indexed: Vec<(usize, (String, Value))> = entries.drain(..).enumerate().collect();
+    rune_core::sort::small_sort_unstable_by(&mut indexed, |(ia, (ka, _)), (ib, (kb, _))| {
+        (ka, ia) < (kb, ib)
+    });
+    for (_, (key, val)) in indexed {
+        if let Some(last) = entries.last_mut()
+            && last.0 == key
+        {
+            last.1 = val;
         } else {
-            if write != read {
-                entries.swap(write, read);
-            }
-            write += 1;
+            entries.push((key, val));
         }
     }
-    entries.truncate(write);
 }
 
 /// Iteratively sorts every object's keys lexicographically and deduplicates duplicate keys with

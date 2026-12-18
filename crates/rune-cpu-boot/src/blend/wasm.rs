@@ -259,7 +259,7 @@ fn f16x4_sanitize(v: v128) -> v128 {
     v128_bitselect(normal, sub, is_normal)
 }
 
-#[inline(always)]
+#[inline]
 fn blend_layer_span(
     dst: &mut [[f32; 4]],
     mask: &[u8],

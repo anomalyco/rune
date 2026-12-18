@@ -79,7 +79,7 @@ fn resolve_path_and_id_miss_cold(
 
 /// The `El::hover_motion_within` pair a node goes by: its own, else its anchor's, else its
 /// parent's, returned as a per-tree table index plus overflow payload.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 #[doc(hidden)] pub fn inherit_hover_within(
     vis: &Visual,
     above: Option<&crate::el::Anchor>,

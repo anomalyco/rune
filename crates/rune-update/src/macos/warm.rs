@@ -229,7 +229,7 @@ fn sorted_matching_files(dir: &Path, prefix: &str, suffix: &str) -> Vec<PathBuf>
         })
         .map(|e| e.path())
         .collect();
-    paths.sort_unstable();
+    rune_core::sort::small_sort_unstable_by(&mut paths, |a, b| a < b);
     paths
 }
 

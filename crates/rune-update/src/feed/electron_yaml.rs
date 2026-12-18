@@ -507,13 +507,12 @@ fn select_file_entry(
         s
     };
 
-    let mut ranked: Vec<(std::cmp::Reverse<i32>, usize)> = candidates
+    let best = candidates
         .iter()
         .enumerate()
-        .map(|(idx, c)| (std::cmp::Reverse(score(c)), idx))
-        .collect();
-    ranked.sort_unstable();
-    Ok(ranked.first().map(|&(_, idx)| candidates.swap_remove(idx)))
+        .min_by_key(|&(idx, c)| (std::cmp::Reverse(score(c)), idx))
+        .map(|(idx, _)| idx);
+    Ok(best.map(|idx| candidates.swap_remove(idx)))
 }
 
 fn arch_markers(lower: &str) -> (bool, bool, bool) {

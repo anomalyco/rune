@@ -47,7 +47,7 @@ impl<'a> SemanticHost<'a> {
 
     /// Split-borrows immutable node/paint/reuse slices alongside `&mut dyn A11yTreeSlot` for stamp
     /// computation without `mem::take` or allocation.
-    #[inline(always)]
+    #[inline]
     #[doc(hidden)] pub fn with_stamp_slot_slices<R>(
         &mut self,
         f: impl FnOnce(

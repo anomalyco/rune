@@ -126,7 +126,7 @@ pub(in super::super) fn f16x4(v: [f32; 4]) -> [f32; 4] {
 
 /// Branchless RTZ [`f16`] across four lanes using safe WebAssembly `simd128` intrinsics.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
+#[inline]
 fn f16x4_simd128(v: [f32; 4]) -> [f32; 4] {
     use core::arch::wasm32::*;
     const INV_SCALE: f32 = 1.0 / SUBNORMAL_SCALE;
