@@ -288,8 +288,10 @@ impl RuntimeCore {
             && !headless_geom_only
             && self.frame.frame_direct_fill_candidate
             && !self.frame.last_latch_direct_fills.is_empty();
-        if !self.scene.changed().is_empty() || !self.idle_paint_eligible() {
-            if direct_fill_only
+        if direct_fill_only {
+            // Bail before `idle_paint_eligible_with_moved` when custom shader/layer/backdrop draws
+            // are present so we skip the O(N) owner scans in `cycle/quiet.rs` and `upload_prefix.rs`.
+            if !self.paint.has_custom_layer_draws()
                 && self.scene.changed().iter().all(|p| {
                     self.frame
                         .last_latch_direct_fills
@@ -300,6 +302,9 @@ impl RuntimeCore {
             {
                 return self.try_skip_direct_live_fill_build(prev);
             }
+            return IdleBuildSkip::Rebuild;
+        }
+        if !self.scene.changed().is_empty() || !self.idle_paint_eligible() {
             if headless {
                 return IdleBuildSkip::Rebuild;
             }
@@ -348,9 +353,6 @@ impl RuntimeCore {
             && !self.frame.live_size_springs
             && self.frame.live_size_patches.is_empty()
             && self.frame.live_text_reflows.is_empty();
-        if direct_fill_only {
-            return self.try_skip_direct_live_fill_build(prev);
-        }
         if (!idle_quiet && !pixels_in_place && !shape_only) || !self.idle_stamp_scalars_match(prev)
         {
             return IdleBuildSkip::Rebuild;

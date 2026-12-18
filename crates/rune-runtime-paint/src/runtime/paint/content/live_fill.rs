@@ -2,16 +2,29 @@
 //!
 //! When a quiet ordinary frame wakes solely because one or more direct `Live<Color>` fill bindings
 //! changed (`enter.is_none() && leave.is_none()`, `Set`/`Snap`, non-animating `P_FILL`), and every
-//! updated node is an intact plain-rect leaf outside layers, caches, lifted passes, borders,
-//! shadows, and color filters, patching `RuntimeCore::instances[abs_idx].fill` directly avoids a
-//! full `RuntimeCore::build` walk and avoids scanning or copying unchanged sibling paint records.
+//! updated node is an intact, unlifted, single-instance plain-rect leaf outside layers, caches,
+//! borders, shadows, blur, and color filters—and the frame has no custom shader, layer-effect, or
+//! backdrop draws (`PaintState::has_custom_layer_draws() == false`, avoiding `O(N)` owner scans in
+//! `cycle/quiet.rs` and `upload_prefix.rs`)—patching `RuntimeCore::instances[abs_idx].fill`
+//! directly avoids `RuntimeCore::build` and avoids scanning or copying unchanged plain siblings.
+//!
+//! Ordinary `PaintKeep` cache reuse (`PaintRec::keep`) always rejects nodes with `Live` bindings
+//! via `keep_scan::static_ok`, so direct-fill eligibility validates the node's own paint record
+//! directly (`static_ok_ignoring_live`, `dynamic_ok`, single-rect span, unchanged `own`/`inh`/
+//! `keep_frame`/`epoch`, unchanged non-fill `Presented` and `Instance` hashes) without requiring
+//! `PaintRec::keep == true` on the mutated leaf itself, while still requiring unchanged siblings
+//! (`scene.changed()` and `PaintKeep::moved` contain no other nodes, and `IdlePaintStamp` matches).
 //! Any stale slot, opacity-class transition (opaque <-> translucent), cull-threshold crossing,
 //! coalesced non-fill live/image/shape/layout change, or failed precondition fails closed to an
 //! ordinary `build()`.
 
 #![forbid(unsafe_code)]
 
+#[allow(unused_imports)]
+use std::hash::Hasher;
+
 use crate::render::{KIND_LAYER, KIND_LAYER_END, KIND_RECT};
+use crate::runtime::paint::keep as retained_keep;
 #[allow(unused_imports)]
 use crate::runtime::paint::paint_ext::*;
 
@@ -40,7 +53,11 @@ pub struct PendingDirectFill {
 #[doc(hidden)]
 pub struct DirectFillSlot {
     #[doc(hidden)]
+    pub keep_frame: u64,
+    #[doc(hidden)]
     pub epoch: u32,
+    #[doc(hidden)]
+    pub own: u64,
     #[doc(hidden)]
     pub inh: u64,
     #[doc(hidden)]
@@ -54,11 +71,70 @@ pub struct DirectFillSlot {
     #[doc(hidden)]
     pub was_opaque: bool,
     #[doc(hidden)]
-    pub draw_bits: u32,
+    pub presented_hash: u64,
     #[doc(hidden)]
-    pub opacity_bits: u32,
+    pub non_fill_hash: u64,
     #[doc(hidden)]
     pub painted_fill_bits: [u32; 4],
+}
+
+#[inline]
+fn has_only_direct_fill_bindings(n: &Node) -> bool {
+    let mut has_fill = false;
+    for b in n.live.iter() {
+        if b.property == crate::live::Property::Fill {
+            if b.enter.is_some() || b.leave.is_some() || b.is_tween() {
+                return false;
+            }
+            has_fill = true;
+        }
+    }
+    has_fill
+}
+
+#[inline]
+fn instance_non_fill_hash(inst: &Instance) -> u64 {
+    let mut h = rune_motion::Fx::default();
+    retained_keep::bits(&mut h, &inst.rect);
+    retained_keep::bits(&mut h, &inst.radii);
+    retained_keep::bits(&mut h, &inst.border);
+    retained_keep::bits(&mut h, &inst.params);
+    retained_keep::bits(&mut h, &inst.uv);
+    retained_keep::bits(&mut h, &inst.clip);
+    for w in inst.fade {
+        h.write_u32(w);
+    }
+    h.finish()
+}
+
+#[inline]
+fn presented_non_fill_hash(p: &rune_motion::Presented) -> u64 {
+    let mut h = rune_motion::Fx::default();
+    retained_keep::bits(
+        &mut h,
+        &[
+            p.rect.x,
+            p.rect.y,
+            p.rect.w,
+            p.rect.h,
+            p.opacity,
+            p.transform.translate.x,
+            p.transform.translate.y,
+            p.transform.scale.x,
+            p.transform.scale.y,
+            p.transform.rotate,
+            p.anchor.x,
+            p.anchor.y,
+            p.blur,
+            p.draw,
+        ],
+    );
+    retained_keep::bits(&mut h, &p.radius.0);
+    retained_keep::bits(&mut h, &p.mask.inset.0);
+    retained_keep::bits(&mut h, &p.mask.feather.0);
+    h.write_u8(u8::from(p.in_flow));
+    h.write_u32(p.flags);
+    h.finish()
 }
 
 impl PaintContentLiveFillCoreExt for RuntimeCore {
@@ -70,27 +146,26 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
                 .fast
                 .get()
                 .is_some_and(|fast| fast.isolated_scale_ratio.is_some())
+            || !self
+                .paint
+                .keep
+                .get()
+                .is_some_and(|k| k.recording && !k.in_lifted)
         {
             return;
         }
         self.paint.keep.or_insert().pending_direct_fill = Some(pending);
     }
 
-    fn finish_direct_fill_slot(
-        &mut self,
-        i: usize,
-        eff_brightness: f32,
-        has_color_matrix: bool,
-        isolate: bool,
-        own_faded: bool,
-        in_open_layer: bool,
-    ) {
+    fn finish_direct_fill_slot(&mut self, i: usize, direct_ok: bool) {
         let pending = self
             .paint
             .keep
             .get_mut()
             .and_then(|k| k.pending_direct_fill.take());
-        if self.paint.is_snapshot()
+        if !direct_ok
+            || self.paint.is_snapshot()
+            || self.paint.is_capturing_retained()
             || self
                 .paint
                 .fast
@@ -101,72 +176,69 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
         }
         let n = &self.tree.nodes[i];
         let (node_id, node_epoch, layer_opacity) = (n.id, n.epoch, n.vis.layer_opacity);
-        let remove = |core: &mut RuntimeCore| {
-            if let Some(k) = core.paint.keep.get_mut() {
-                k.direct_fill_slots.remove(&node_id);
-            }
-        };
         let Some(p) = pending.filter(|p| p.node_idx == i && p.node_id == node_id) else {
-            remove(self);
             return;
         };
-        if isolate
-            || own_faded
-            || in_open_layer
-            || layer_opacity < 1.0
-            || (eff_brightness - 1.0).abs() > 1e-6
-            || has_color_matrix
-            || self.paint.is_capturing_retained()
+        if layer_opacity < 1.0
+            || !retained_keep::scan::static_ok_ignoring_live(n)
+            || !has_only_direct_fill_bindings(n)
         {
-            remove(self);
             return;
         }
-        let Some(presented) = self
-            .scene
-            .presented(node_id)
-            .filter(|pr| pr.phase == rune_motion::Phase::Present)
+        let Some(presented) = self.scene.presented(node_id).filter(|pr| {
+            pr.phase == rune_motion::Phase::Present && pr.blur == 0.0 && pr.mask.is_none()
+        }) else {
+            return;
+        };
+        let Some((keep_frame, rec_inst0, rec_own, rec_inh, scan_flags)) =
+            self.paint.keep.get().and_then(|k| {
+                if !k.recording || k.in_lifted || k.cycles.has_open_cycle() {
+                    return None;
+                }
+                let rec = k.recs.get(i)?;
+                if rec.id != node_id || rec.capture_slot() != 0 || rec.has_marker() {
+                    return None;
+                }
+                Some((
+                    k.frame,
+                    rec.inst_start,
+                    rec.own,
+                    rec.inh,
+                    k.scan_flags.get(i).copied().unwrap_or(0),
+                ))
+            })
         else {
-            remove(self);
             return;
         };
-        let (in_lifted, rec_hdr, in_open_cycle) = {
-            let k = self.paint.keep.or_init();
-            (
-                k.in_lifted,
-                k.recording_header(i),
-                k.cycles.has_open_cycle(),
-            )
-        };
-        let Some((rec_inst0, rec_inh)) = rec_hdr.filter(|_| !in_lifted && !in_open_cycle) else {
-            remove(self);
+        if !retained_keep::scan::dynamic_ok(self, i, scan_flags) {
             return;
-        };
-        let Some(rel_inst) = p.abs_idx.checked_sub(rec_inst0) else {
-            remove(self);
+        }
+        if p.abs_idx != rec_inst0 || self.instances.len() as u32 != rec_inst0 + 1 {
             return;
-        };
+        }
         let Some(inst) = self.instances.get(p.abs_idx as usize) else {
-            remove(self);
             return;
         };
         if inst.params[1] != KIND_RECT
             || inst.params[0] != 0.0
+            || inst.params[2] != 0.0
             || inst.params[3].to_bits() != p.o.to_bits()
             || inst.fill[3] <= 0.0005
         {
-            remove(self);
             return;
         }
         let slot = DirectFillSlot {
+            keep_frame,
             epoch: node_epoch,
+            own: rec_own,
             inh: rec_inh,
             scale_bits: self.env.scale.to_bits(),
             srgb: self.paint.srgb_blend,
-            rel_inst,
+            rel_inst: 0,
             o: p.o,
             was_opaque: p.was_opaque,
-            draw_bits: presented.draw.to_bits(),
-            opacity_bits: presented.opacity.to_bits(),
+            presented_hash: presented_non_fill_hash(&presented),
+            non_fill_hash: instance_non_fill_hash(inst),
             painted_fill_bits: inst.fill.map(f32::to_bits),
         };
         self.paint
@@ -218,6 +290,7 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
         }
         if self.paint.is_snapshot()
             || self.paint.has_active_retained_layers()
+            || self.paint.has_custom_layer_draws()
             || self
                 .paint
                 .fast
@@ -236,7 +309,10 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
         let Some(k) = self.paint.keep.get() else {
             return false;
         };
-        if k.direct_fill_slots.is_empty() || k.cycles.has_open_cycle() || k.cycles.retained_conflict
+        if k.direct_fill_slots.is_empty()
+            || !k.recording
+            || k.cycles.has_open_cycle()
+            || k.cycles.retained_conflict
         {
             return false;
         }
@@ -261,17 +337,25 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
             new_fill_bits: [0; 4],
         }; MAX_DIRECT_FILL_PATCHES];
 
-        for (idx, dst) in patches[..count].iter_mut().enumerate() {
+        for idx in 0..count {
             let (i, node_id) = self.frame.last_latch_direct_fills[idx];
-            if i == app_root || self.paint.is_lifted_anchor(i) {
+            if i == app_root || !self.is_unlifted_shape_leaf(i) {
                 return false;
             }
             let Some(n) = self.tree.nodes.get(i).filter(|n| n.id == node_id) else {
                 return false;
             };
-            let Some((rec_id, rec_end, rec_inst, rec_inh, rec_keep)) = k.leaf_splice_info(i) else {
+            let scan_flags = k.scan_flags.get(i).copied().unwrap_or(0);
+            if !retained_keep::scan::static_ok_ignoring_live(n)
+                || !retained_keep::scan::dynamic_ok(self, i, scan_flags)
+                || !has_only_direct_fill_bindings(n)
+            {
+                return false;
+            }
+            let Some(rec) = k.recs.get(i) else {
                 return false;
             };
+            let rec_inst = rec.inst(&k.rec_extras);
             let Some(&slot) = k.direct_fill_slots.get(&node_id) else {
                 return false;
             };
@@ -285,32 +369,47 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
                     .get(i)
                     .copied()
                     .unwrap_or(true);
-            if rec_id != node_id
-                || rec_end as usize != i + 1
-                || !rec_keep
+            // Do not require `rec.keep()` here: `keep_scan::static_ok` excludes every node with
+            // `Live` bindings from ordinary `PaintKeep` reuse. Validate the single-rect record's
+            // own invariants directly instead.
+            if rec.id != node_id
+                || rec.end as usize != i + 1
+                || rec.capture_slot() != 0
+                || rec.has_marker()
+                || rec.epoch != n.epoch
+                || rec.own != slot.own
+                || rec.inh != slot.inh
+                || slot.keep_frame != k.frame
                 || slot.epoch != n.epoch
-                || slot.inh != rec_inh
                 || slot.scale_bits != scale_bits
                 || slot.srgb != srgb
+                || slot.rel_inst != 0
+                || rec_inst[1].saturating_sub(rec_inst[0]) != 1
                 || inh.in_cache()
                 || inh.skip_paint()
                 || inh.anchor_hidden()
                 || self.paint.inh_mod_of(&inh).turn != 0
                 || self.paint.inh_cold_of(&inh).blur != 0.0
                 || in_cached_subtree
+                || retained_keep::scan::own_key(self, i) != slot.own
                 || self.scene.store().is_animating(node_id, P_FILL)
                 || !self.scene.presented(node_id).is_some_and(|p| {
                     p.phase == rune_motion::Phase::Present
-                        && p.draw.to_bits() == slot.draw_bits
-                        && p.opacity.to_bits() == slot.opacity_bits
+                        && p.blur == 0.0
+                        && p.mask.is_none()
+                        && presented_non_fill_hash(&p) == slot.presented_hash
                 })
             {
                 return false;
             }
-            let Some(abs_idx) = rec_inst[0].checked_add(slot.rel_inst).map(|v| v as usize) else {
+            let abs_idx = rec_inst[0] as usize;
+            if abs_idx >= inst_len || rec_inst[1] as usize > inst_len {
                 return false;
-            };
-            if abs_idx >= rec_inst[1] as usize || rec_inst[1] as usize > inst_len {
+            }
+            if patches[..idx]
+                .iter()
+                .any(|p| p.node_id == node_id || p.abs_idx == abs_idx)
+            {
                 return false;
             }
             let wrapped_in_layer = abs_idx > 0
@@ -328,8 +427,10 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
             let q = &self.instances[abs_idx];
             if q.params[1] != KIND_RECT
                 || q.params[0] != 0.0
+                || q.params[2] != 0.0
                 || q.params[3].to_bits() != slot.o.to_bits()
                 || q.fill.map(f32::to_bits) != slot.painted_fill_bits
+                || instance_non_fill_hash(q) != slot.non_fill_hash
                 || shape_patch::slice_overlaps_host_dot_cycles(std::slice::from_ref(q), host_dots)
             {
                 return false;
@@ -343,7 +444,7 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
             if new_fill[3] <= 0.0005 || !new_fill.iter().all(|ch| ch.is_finite()) {
                 return false;
             }
-            *dst = PendingPatch {
+            patches[idx] = PendingPatch {
                 node_id,
                 abs_idx,
                 new_fill,
@@ -375,8 +476,6 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
         {
             let k = self.paint.keep.or_insert();
             k.moved.clear();
-            k.kept = 0;
-            k.last_kept = 0;
             if changed_count > 0 {
                 k.cycles.begin(self.commit.commits);
             }
@@ -399,12 +498,12 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
         k.frame_misses = misses.min(u32::MAX as usize) as u32;
         if changed_count > 0 {
             k.record_shape_splice();
+            #[cfg(any(test, feature = "test-helpers"))]
+            {
+                k.direct_live_fill_patches = k.direct_live_fill_patches.saturating_add(1);
+            }
         } else {
             k.record_idle_skip();
-        }
-        #[cfg(any(test, feature = "test-helpers"))]
-        {
-            k.direct_fill_patches += 1;
         }
         true
     }
@@ -414,15 +513,7 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
 #[doc(hidden)]
 pub trait PaintContentLiveFillCoreExt {
     fn record_pending_direct_fill(&mut self, pending: PendingDirectFill);
-    fn finish_direct_fill_slot(
-        &mut self,
-        i: usize,
-        eff_brightness: f32,
-        has_color_matrix: bool,
-        isolate: bool,
-        own_faded: bool,
-        in_open_layer: bool,
-    );
+    fn finish_direct_fill_slot(&mut self, i: usize, direct_ok: bool);
     fn prune_direct_fill_slots(&mut self);
     fn try_patch_direct_live_fills_impl(&mut self) -> bool;
 }

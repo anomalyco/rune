@@ -633,7 +633,10 @@ fn dynamic_ok_with(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> bool {
 
 /// What a node's own fields say: paint reads nothing for it that changes without a new epoch
 /// or a scene value.
-#[doc(hidden)] pub fn static_ok(n: &Node) -> bool {
+#[inline]
+#[doc(hidden)] pub fn static_ok(n: &Node) -> bool { n.live.is_empty() && static_ok_ignoring_live(n) }
+/// Like [`static_ok`], omitting `n.live.is_empty()` for direct `live_fill` patch validation.
+#[doc(hidden)] pub fn static_ok_ignoring_live(n: &Node) -> bool {
     let node_cold_ok = n.cold.get().is_none_or(|c| {
         c.scroll.is_none()
             && !c.scroll_axes.x()
@@ -659,7 +662,6 @@ fn dynamic_ok_with(rt: &RuntimeCore, ctx: &ScanCtx, i: usize) -> bool {
     });
     n.input.is_none()
         && !n.ime_cursor()
-        && n.live.is_empty()
         && !n.vis.has_surface()
         && !n.vis_flags.cache()
         && !n.vis_flags.raise()

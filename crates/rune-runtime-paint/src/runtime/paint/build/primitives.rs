@@ -323,12 +323,13 @@ impl PaintBuildPrimitivesCoreExt for RuntimeCore {
                         && n.focus.fill.is_none()
                         && !self.scene.store().is_animating(node_id, P_HOVER_C)
                         && !self.scene.store().is_animating(node_id, P_PRESS_C)
-                        && n.live.iter().any(|b| {
-                            b.property == crate::live::Property::Fill
-                                && b.enter.is_none()
-                                && b.leave.is_none()
-                                && !b.is_tween()
-                        });
+                        && n.live
+                            .iter()
+                            .any(|b| b.property == crate::live::Property::Fill)
+                        && n.live
+                            .iter()
+                            .filter(|b| b.property == crate::live::Property::Fill)
+                            .all(|b| b.enter.is_none() && b.leave.is_none() && !b.is_tween());
                     if eligible {
                         self.record_pending_direct_fill(
                             paint_content::live_fill::PendingDirectFill {

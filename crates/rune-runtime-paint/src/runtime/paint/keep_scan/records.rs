@@ -66,9 +66,16 @@ use crate::runtime::paint::retained::keep::prev_paint_slices;
 /// on a later paint (including scroll-shifted reuse when `owner` itself cannot shift).
 #[doc(hidden)] pub fn unmark_after(k: &mut PaintKeep, owner: usize, start: usize, owner_slot: u8, layer_opacity: f32) {
     let hi = k.hi.max(owner + 1);
+    let has_direct_fills = !k.direct_fill_slots.is_empty();
     for rec in &mut k.recs[owner + 1..hi] {
         if rec.capture_slot() != owner_slot { continue; }
         rec.unmark_inst_after(&mut k.rec_extras, start);
+        if has_direct_fills && !rec.keep() {
+            let inst = rec.inst(&k.rec_extras);
+            if inst[0] < inst[1] && (inst[1] as usize) > start {
+                k.direct_fill_slots.remove(&rec.id);
+            }
+        }
     }
     RuntimeCore::unmark_dot_cycles_after(k, start, owner_slot, layer_opacity);
     #[cfg(any(test, feature = "test-helpers"))]
