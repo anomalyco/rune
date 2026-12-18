@@ -482,10 +482,13 @@ impl Measurement<'_> {
                 skip_anchor_on_reorder,
                 |dropped_key| {
                     if notify_dropped {
-                        crate::memo::note_dropped_virtual_row_active(
-                            memo,
-                            crate::memo::virtual_row_tag(path, dropped_key),
-                        );
+                        match dropped_key {
+                            Some(key) => crate::memo::note_dropped_virtual_row_active(
+                                memo,
+                                crate::memo::virtual_row_tag(path, key),
+                            ),
+                            None => crate::memo::note_dropped_virtual_rows_overflow_active(memo),
+                        }
                     }
                 },
             );

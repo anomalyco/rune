@@ -318,6 +318,32 @@ impl<S: 'static> Runtime<S> {
         self.core_mut().commit.memo.clear_stale_reuses();
     }
 
+    /// Returns the active `(max_bytes, max_entries)` cold memo retention cap for offscreen
+    /// `virtual_rows` entries (default `512 KiB` / `256` on desktop; `256 KiB` / `64` on
+    /// `wasm32`, `ios`, and `android`), matching
+    /// [`App::virtual_row_cold_budget`](crate::App::virtual_row_cold_budget).
+    #[inline(always)]
+    pub fn virtual_row_cold_budget(&self) -> (u64, usize) {
+        self.core().virtual_row_cold_budget()
+    }
+
+    /// Sets the `(max_bytes, max_entries)` cold memo retention cap for offscreen `virtual_rows`
+    /// entries, clamped to the platform's general cold memo ceiling (`16 MiB` / `8,192` on
+    /// desktop; `2 MiB` / `256` on `wasm32`, `ios`, and `android`), matching
+    /// [`App::virtual_row_cold_budget`](crate::App::virtual_row_cold_budget).
+    ///
+    /// Cold virtual-row memos remain isolated from the tab/view SLRU pool and ghost ring, evict
+    /// immediately when their row is removed from its list (removals exceeding 1,024 distinct rows
+    /// in a single commit flush all cold virtual rows while keeping live rows and tab/view memos
+    /// intact), and are still drained to zero on idle
+    /// rest and `Tx::request_cold_trim`. Passing `0` for either bound disables cold retention for
+    /// virtual rows. Shrinking below currently retained cold virtual rows evicts oldest unpinned
+    /// entries immediately and prunes matching reuse spans.
+    #[inline(always)]
+    pub fn set_virtual_row_cold_budget(&mut self, max_bytes: u64, max_entries: usize) {
+        self.core_mut().set_virtual_row_cold_budget(max_bytes, max_entries);
+    }
+
     /// Takes and clears the pending window-close, quit, or relaunch request
     /// ([`Tx::close_window`], [`Tx::quit`], [`Tx::relaunch`]), leaving `shell_request` empty.
     ///

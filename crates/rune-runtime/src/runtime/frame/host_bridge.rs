@@ -298,6 +298,18 @@ impl RuntimeCore {
         self.commit.is_strict_keys()
     }
 
+    #[inline]
+    #[doc(hidden)] pub fn virtual_row_cold_budget(&self) -> (u64, usize) {
+        self.commit.memo.virtual_row_cold_budget()
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn set_virtual_row_cold_budget(&mut self, max_bytes: u64, max_entries: usize) {
+        if self.commit.memo.set_virtual_row_cold_budget(max_bytes, max_entries) {
+            self.commit.memo_reuse.prune_against(&self.commit.memo);
+        }
+    }
+
     // --- Tree state accessors ---
 
     #[inline]

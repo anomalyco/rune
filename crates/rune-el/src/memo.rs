@@ -94,7 +94,9 @@ use reads::Seen;
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub use reads::dedup_states;
 
-#[doc(hidden)] pub use retention::note_dropped_virtual_row_active;
+#[doc(hidden)] pub use retention::{
+    note_dropped_virtual_row_active, note_dropped_virtual_rows_overflow_active,
+};
 
 /// Shared `rune.runtime.memo.live` gauge leased by live memo entries and cache/reuse tables.
 #[inline]
@@ -155,9 +157,10 @@ pub use verify::{
     #[doc(hidden)] pub pure_counts: HashMap<(u64, u64, u64, u64), u32>,
     #[doc(hidden)] pub nested_scratch: Vec<(EntryKey, u64)>,
     #[doc(hidden)] pub dead_built_ids: rune_core::HashSet<u64>,
-    #[doc(hidden)] pub dropped_virtual_rows: rune_core::HashSet<u64>,
+    #[doc(hidden)] pub dropped_virtual_rows: retention::DroppedVirtualRows,
     #[doc(hidden)] pub cold_evict_scratch: Vec<ColdEvictItem>,
     #[doc(hidden)] pub ghost: retention::GhostRing,
+    #[doc(hidden)] pub virtual_row_cold_budget: retention::VirtualRowColdBudget,
     #[doc(hidden)] pub present_len: usize,
     #[doc(hidden)] pub pass: u64,
     #[doc(hidden)] pub last_since: u64,
@@ -185,7 +188,7 @@ impl MemoCache {
         self.id_scratch = String::new();
         self.nested_scratch = Vec::new();
         self.dead_built_ids = rune_core::HashSet::default();
-        self.dropped_virtual_rows = rune_core::HashSet::default();
+        self.dropped_virtual_rows = retention::DroppedVirtualRows::default();
         self.cold_evict_scratch = Vec::new();
         self.ghost.clear();
         self.present_len = 0;
@@ -231,6 +234,7 @@ impl MemoCache {
             keep_epoch: self.keep_epoch,
             hits: self.hits,
             misses: self.misses,
+            virtual_row_cold_budget: self.virtual_row_cold_budget,
             #[cfg(debug_assertions)]
             verify_mode: self.verify_mode,
             #[cfg(debug_assertions)]
@@ -739,6 +743,8 @@ fn keep_nested_rows(cache: &mut MemoCache, ids: &mut Vec<(EntryKey, u64)>, pass:
     });
 }
 
-#[doc(hidden)] pub use retention::vrow::{VIRTUAL_ROW_COLD_MAX_BYTES, VIRTUAL_ROW_COLD_MAX_ENTRIES};
+#[doc(hidden)] pub use retention::vrow::{
+    VIRTUAL_ROW_COLD_MAX_BYTES, VIRTUAL_ROW_COLD_MAX_ENTRIES, clamp_virtual_row_cold_budget,
+};
 
 #[doc(hidden)] pub use built::el_has_retained;

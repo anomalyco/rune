@@ -126,6 +126,9 @@ impl<S: 'static> WindowSpec<S> {
         /// (default [`crate::MAX_NATIVE_MATERIALS`], clamped to 64), like
         /// [`App::max_native_materials`].
         max_native_materials(max: usize);
+        /// Per-window `(max_bytes, max_entries)` cold memo cap for offscreen `virtual_rows`
+        /// entries, like [`App::virtual_row_cold_budget`].
+        virtual_row_cold_budget(max_bytes: u64, max_entries: usize);
         /// Cap the wake rate (Hz) used when `El::reveal` word fades are the only active animation
         /// in this window (`0.0`, default = full display rate; `30.0` divides 60 Hz and 120 Hz
         /// displays cleanly), like [`App::reveal_fps`].

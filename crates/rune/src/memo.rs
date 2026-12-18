@@ -29,6 +29,8 @@ mod verify_tests;
 #[cfg(test)]
 mod built_tests;
 #[cfg(test)]
+mod vrow_budget_tests;
+#[cfg(test)]
 #[path = "memo"]
 mod t_memo_retention {
     #[allow(unused_imports)] use rune_el::memo::retention::*;

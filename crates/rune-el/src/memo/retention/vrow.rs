@@ -5,7 +5,7 @@
 //! rows.
 
 use super::super::{ColdEvictItem, EntryKey, MemoCache};
-use super::entry_cold_bytes;
+use super::{COLD_MAX_BYTES, COLD_MAX_ENTRIES, entry_cold_bytes};
 
 /// Maximum number of offscreen `virtual_rows` (`e.virtual_row != 0`) cold memo entries retained
 /// outside the tab/view SLRU pool.
@@ -21,19 +21,187 @@ use super::entry_cold_bytes;
 #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 #[doc(hidden)] pub const VIRTUAL_ROW_COLD_MAX_BYTES: u64 = 256 << 10;
 
-/// Cap on queued dropped virtual-row tags per commit so bulk clears stay O(1) memory while
-/// letting the compact virtual-row cold cap evict any remaining entries.
-const MAX_DROPPED_VIRTUAL_TAGS: usize = 1024;
+/// Clamps a requested `(max_bytes, max_entries)` cold virtual-row memo budget to the platform's
+/// general cold memo ceiling (`0..=COLD_MAX_BYTES`, `0..=COLD_MAX_ENTRIES`).
+#[inline]
+#[doc(hidden)] pub fn clamp_virtual_row_cold_budget(max_bytes: u64, max_entries: usize) -> (u64, usize) {
+    (max_bytes.min(COLD_MAX_BYTES), max_entries.min(COLD_MAX_ENTRIES))
+}
+
+/// Per-[`MemoCache`] bounded cap for cold offscreen `virtual_rows` (`e.virtual_row != 0`) entries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)] pub struct VirtualRowColdBudget {
+    pub(super) max_bytes: u64,
+    pub(super) max_entries: usize,
+}
+
+impl Default for VirtualRowColdBudget {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            max_bytes: VIRTUAL_ROW_COLD_MAX_BYTES,
+            max_entries: VIRTUAL_ROW_COLD_MAX_ENTRIES,
+        }
+    }
+}
+
+impl VirtualRowColdBudget {
+    #[inline]
+    fn clamped(max_bytes: u64, max_entries: usize) -> Self {
+        let (max_bytes, max_entries) = clamp_virtual_row_cold_budget(max_bytes, max_entries);
+        Self { max_bytes, max_entries }
+    }
+}
+
+/// Cap on queued distinct dropped virtual-row tags per commit before overflowing to
+/// [`DroppedVirtualRows::All`], keeping bulk clears O(1) memory without dropping eviction
+/// guarantees on raised cold virtual-row budgets.
+#[doc(hidden)] pub const MAX_DROPPED_VIRTUAL_TAGS: usize = 1024;
+
+/// Queued dropped `virtual_rows` tags for the active commit.
+///
+/// Tracks exact distinct tags up to [`MAX_DROPPED_VIRTUAL_TAGS`], then transitions to
+/// [`Self::All`] so bulk removals still evict every cold (non-live) virtual-row memo in
+/// `keep_since` while keeping rows that stayed live (`e.pass >= since`) and tab/view
+/// (`e.virtual_row == 0`) memos intact.
+#[doc(hidden)] pub enum DroppedVirtualRows {
+    Tags(rune_core::HashSet<u64>),
+    All,
+}
+
+impl Default for DroppedVirtualRows {
+    #[inline]
+    fn default() -> Self {
+        Self::Tags(rune_core::HashSet::default())
+    }
+}
+
+impl DroppedVirtualRows {
+    #[inline]
+    pub(super) fn insert(&mut self, tag: u64) {
+        if tag == 0 {
+            return;
+        }
+        if let Self::Tags(tags) = self {
+            if tags.contains(&tag) {
+                return;
+            }
+            if tags.len() < MAX_DROPPED_VIRTUAL_TAGS {
+                tags.insert(tag);
+            } else {
+                *self = Self::All;
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn mark_overflow(&mut self) {
+        *self = Self::All;
+    }
+
+    #[inline]
+    pub(super) fn contains(&self, tag: u64) -> bool {
+        match self {
+            Self::Tags(tags) => !tags.is_empty() && tags.contains(&tag),
+            Self::All => true,
+        }
+    }
+
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        match self {
+            Self::Tags(tags) => tags.clear(),
+            Self::All => *self = Self::default(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn clear_and_shrink(&mut self) {
+        match self {
+            Self::Tags(tags) => {
+                tags.clear();
+                if tags.capacity() > 64 {
+                    tags.shrink_to(64);
+                }
+            }
+            Self::All => *self = Self::default(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Tags(tags) => super::set_cap_bytes(tags),
+            Self::All => 0,
+        }
+    }
+}
 
 impl MemoCache {
+    /// Returns the active `(max_bytes, max_entries)` cold retention cap for offscreen
+    /// `virtual_rows` (`e.virtual_row != 0`) memo entries.
+    #[inline]
+    #[doc(hidden)] pub const fn virtual_row_cold_budget(&self) -> (u64, usize) {
+        (self.virtual_row_cold_budget.max_bytes, self.virtual_row_cold_budget.max_entries)
+    }
+
+    /// Updates the `(max_bytes, max_entries)` cold retention cap for offscreen `virtual_rows`
+    /// (`e.virtual_row != 0`) memo entries, clamping to `(COLD_MAX_BYTES, COLD_MAX_ENTRIES)`.
+    ///
+    /// When either limit shrinks below currently retained cold virtual-row entries, immediately
+    /// evicts oldest unpinned cold virtual-row entries down to the new cap, resyncs gauges, and
+    /// returns `true` so callers can prune matching `MemoReuseCache` spans.
+    #[doc(hidden)] pub fn set_virtual_row_cold_budget(
+        &mut self,
+        max_bytes: u64,
+        max_entries: usize,
+    ) -> bool {
+        let next = VirtualRowColdBudget::clamped(max_bytes, max_entries);
+        let prev = self.virtual_row_cold_budget;
+        self.virtual_row_cold_budget = next;
+        let shrank = next.max_bytes < prev.max_bytes || next.max_entries < prev.max_entries;
+        if !shrank || self.is_empty() {
+            return false;
+        }
+        let mut cold_count = 0usize;
+        let mut cold_bytes = 0u64;
+        for e in self.entries.values().chain(self.digest_entries.values()) {
+            if e.cold.cold_since != 0 && e.virtual_row != 0 {
+                cold_count += 1;
+                cold_bytes = cold_bytes.saturating_add(entry_cold_bytes(e));
+            }
+        }
+        if cold_count <= next.max_entries && cold_bytes <= next.max_bytes {
+            return false;
+        }
+        let before = cold_count;
+        self.evict_cold_virtual_rows(
+            &mut cold_count,
+            &mut cold_bytes,
+            next.max_entries,
+            next.max_bytes,
+        );
+        if cold_count == before {
+            return false;
+        }
+        self.sync_gauges();
+        true
+    }
+
     /// Marks `tag` (`virtual_row_tag(list_path, row_key)`) as dropped by its virtual list during
     /// the active commit so cold entries for that row evict immediately in `keep_since` (still
     /// keeping any entry that remained live on `e.pass >= since`).
     #[inline]
     #[doc(hidden)] pub fn note_dropped_virtual_row(&mut self, tag: u64) {
-        if tag != 0 && self.dropped_virtual_rows.len() < MAX_DROPPED_VIRTUAL_TAGS {
-            self.dropped_virtual_rows.insert(tag);
-        }
+        self.dropped_virtual_rows.insert(tag);
+    }
+
+    /// Marks queued dropped virtual-row notifications overflowed for the active commit so the next
+    /// `keep_since` evicts every cold (non-live) virtual-row entry while preserving live rows
+    /// (`e.pass >= since`) and tab/view (`e.virtual_row == 0`) entries.
+    #[inline]
+    #[doc(hidden)] pub fn note_dropped_virtual_rows_overflow(&mut self) {
+        self.dropped_virtual_rows.mark_overflow();
     }
 
     /// Evicts oldest cold `virtual_rows` (`e.virtual_row != 0`) entries down to
@@ -162,5 +330,20 @@ impl MemoCache {
     });
     if !routed {
         fallback.note_dropped_virtual_row(tag);
+    }
+}
+
+/// Marks queued dropped virtual-row notifications overflowed on the live active [`MemoCache`]
+/// inside the thread-local memo scope, falling back to `fallback` when no memo scope is active.
+#[doc(hidden)] pub fn note_dropped_virtual_rows_overflow_active(fallback: &mut MemoCache) {
+    let routed = super::super::SCOPES.with_borrow_mut(|scopes| {
+        let Some(s) = scopes.last_mut().filter(|s| !s.verifying) else {
+            return false;
+        };
+        s.cache.note_dropped_virtual_rows_overflow();
+        true
+    });
+    if !routed {
+        fallback.note_dropped_virtual_rows_overflow();
     }
 }
