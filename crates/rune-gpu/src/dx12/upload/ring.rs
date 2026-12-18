@@ -9,6 +9,8 @@ use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use rune_alloc::SmallBuf;
+
 use crate::win_com::d3d12::*;
 use crate::win_com::{DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 
@@ -732,51 +734,44 @@ impl UploadRing {
     }
 
     fn seal_active_locked(inner: &mut UploadRingInner, serial: u64) {
-        let mut still_active = Vec::new();
-        for mut slab in inner.active.drain(..) {
+        for slab in inner.active.extract_if(.., |slab| {
             slab.serial = serial;
-            if slab.inner.active_leases.load(Ordering::Acquire) > 0 {
-                still_active.push(slab);
-            } else {
-                inner.in_flight.push_back(slab);
-            }
+            slab.inner.active_leases.load(Ordering::Acquire) == 0
+        }) {
+            inner.in_flight.push_back(slab);
         }
-        inner.active = still_active;
+    }
+
+    #[inline]
+    fn retire_slab(
+        slab: UploadSlab,
+        recycled: &mut Vec<UploadSlab>,
+        dropped: &mut SmallBuf<UploadSlab, 4>,
+    ) {
+        if slab.transient || recycled.len() >= 4 { dropped.push(slab); } else { recycled.push(slab); }
     }
 
     pub(crate) fn retire_up_to(&self, completed: u64) {
-        let mut dropped_transients = Vec::new();
+        let mut dropped_transients: SmallBuf<UploadSlab, 4> = SmallBuf::new();
         {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let mut keep_pinned = VecDeque::new();
-            while let Some(slab) = guard.in_flight.pop_front() {
-                let leases = slab.inner.active_leases.load(Ordering::Acquire);
-                if slab.serial <= completed && leases == 0 {
-                    if slab.transient || guard.recycled.len() >= 4 {
-                        dropped_transients.push(slab);
-                    } else {
-                        guard.recycled.push(slab);
-                    }
+            let inner = &mut *guard;
+            for _ in 0..inner.in_flight.len() {
+                let Some(slab) = inner.in_flight.pop_front() else { break };
+                if slab.serial <= completed && slab.inner.active_leases.load(Ordering::Acquire) == 0
+                {
+                    Self::retire_slab(slab, &mut inner.recycled, &mut dropped_transients);
                 } else {
-                    keep_pinned.push_back(slab);
+                    inner.in_flight.push_back(slab);
                 }
             }
-            guard.in_flight = keep_pinned;
-
-            let mut still_active = Vec::new();
-            for slab in std::mem::take(&mut guard.active) {
-                let leases = slab.inner.active_leases.load(Ordering::Acquire);
-                if slab.serial > 0 && slab.serial <= completed && leases == 0 {
-                    if slab.transient || guard.recycled.len() >= 4 {
-                        dropped_transients.push(slab);
-                    } else {
-                        guard.recycled.push(slab);
-                    }
-                } else {
-                    still_active.push(slab);
-                }
+            for slab in inner.active.extract_if(.., |slab| {
+                slab.serial > 0
+                    && slab.serial <= completed
+                    && slab.inner.active_leases.load(Ordering::Acquire) == 0
+            }) {
+                Self::retire_slab(slab, &mut inner.recycled, &mut dropped_transients);
             }
-            guard.active = still_active;
         }
         drop(dropped_transients);
     }
@@ -790,5 +785,16 @@ impl UploadRing {
             total_map_calls: guard.total_map_calls,
             total_uploads: guard.total_uploads,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queue_state_for_test(&self) -> (usize, usize, Vec<u64>, Vec<u64>) {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            guard.active.capacity(),
+            guard.in_flight.capacity(),
+            guard.active.iter().map(|s| s.serial).collect(),
+            guard.in_flight.iter().map(|s| s.serial).collect(),
+        )
     }
 }

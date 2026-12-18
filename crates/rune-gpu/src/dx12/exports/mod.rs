@@ -15,6 +15,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use raw_window_handle::RawWindowHandle;
+use rune_alloc::{SmallBuf, SmallVec};
 use rune_win32::Win32::Foundation::{HWND, LUID};
 use crate::win_com::d3d12::*;
 use crate::win_com::{DxWrapper, IDCompositionVisual, IDXGIAdapter1, IDXGIFactory4};
@@ -37,7 +38,7 @@ use super::device::{Dx12Adapter, Dx12Device, Dx12Instance, Dx12Live};
 use super::pipeline::{
     Dx12BindGroupDescriptor, Dx12BindGroupEntry, Dx12BindingResource, Dx12BufferBinding,
     Dx12ComputePipelineDescriptor, Dx12FragmentState, Dx12PipelineLayoutDescriptor,
-    Dx12RenderPipelineDescriptor, Dx12VertexState,
+    Dx12RenderPipelineDescriptor, Dx12VertexState, MAX_BIND_GROUPS,
 };
 use super::swapchain::Dx12Surface;
 use scratch::ExportsScratchPool;
@@ -68,6 +69,43 @@ pub type CommandEncoderDescriptor<'a> =
     crate::types::CommandEncoderDescriptor<crate::types::Label<'a>>;
 
 static NEXT_ENCODER_ID: AtomicU64 = AtomicU64::new(1);
+const INLINE_BIND_GROUP_ENTRIES: usize = 12;
+
+/// Passes a contiguous `&[T]` view of `buf` on the stack when `buf.len() <= 12` (unlike
+/// `SmallBuf::make_slice`, which spills any non-empty inline buffer to the heap), or reuses the
+/// existing heap `Vec` via `into_vec()` when spilled.
+fn with_inline_entries<T, R>(
+    buf: SmallBuf<T, INLINE_BIND_GROUP_ENTRIES>,
+    f: impl FnOnce(&[T]) -> R,
+) -> R {
+    let len = buf.len();
+    if len > INLINE_BIND_GROUP_ENTRIES {
+        let spilled = buf.into_vec();
+        return f(&spilled);
+    }
+    let mut it = buf.into_iter();
+    let mut next = || it.next().expect("SmallBuf length checked");
+    match len {
+        0 => f(&[]),
+        1 => f(&[next()]),
+        2 => f(&[next(), next()]),
+        3 => f(&[next(), next(), next()]),
+        4 => f(&[next(), next(), next(), next()]),
+        5 => f(&[next(), next(), next(), next(), next()]),
+        6 => f(&[next(), next(), next(), next(), next(), next()]),
+        7 => f(&[next(), next(), next(), next(), next(), next(), next()]),
+        8 => f(&[next(), next(), next(), next(), next(), next(), next(), next()]),
+        9 => f(&[next(), next(), next(), next(), next(), next(), next(), next(), next()]),
+        10 => f(&[next(), next(), next(), next(), next(), next(), next(), next(), next(), next()]),
+        11 => f(&[
+            next(), next(), next(), next(), next(), next(), next(), next(), next(), next(), next(),
+        ]),
+        _ => f(&[
+            next(), next(), next(), next(), next(), next(), next(), next(), next(), next(), next(),
+            next(),
+        ]),
+    }
+}
 
 /// Infallible concrete DX12 instance (stores `None` when `d3d12.dll`/`dxgi.dll` cannot load so
 /// `enumerate_adapters` returns `[]` and `request_adapter` returns `NotFound`).
@@ -409,9 +447,9 @@ impl Device {
 
     #[must_use]
     pub fn create_bind_group(&self, desc: &BindGroupDescriptor<'_>) -> BindGroup {
-        let mut buf_arrays: Vec<Vec<Dx12BufferBinding<'_>>> = Vec::new();
-        let mut view_arrays: Vec<Vec<&super::upload::Dx12TextureView>> = Vec::new();
-        let mut smp_arrays: Vec<Vec<&super::upload::Dx12Sampler>> = Vec::new();
+        let mut buf_arrays: SmallBuf<Vec<Dx12BufferBinding<'_>>, 4> = SmallBuf::new();
+        let mut view_arrays: SmallBuf<Vec<&super::upload::Dx12TextureView>, 4> = SmallBuf::new();
+        let mut smp_arrays: SmallBuf<Vec<&super::upload::Dx12Sampler>, 4> = SmallBuf::new();
         for entry in desc.entries {
             match entry.resource {
                 BindingResource::BufferArray(arr) => {
@@ -442,7 +480,8 @@ impl Device {
             }
         }
         let (mut bi, mut vi, mut si) = (0usize, 0usize, 0usize);
-        let mut raw_entries = Vec::with_capacity(desc.entries.len());
+        let mut raw_entries: SmallBuf<Dx12BindGroupEntry<'_>, INLINE_BIND_GROUP_ENTRIES> =
+            SmallBuf::with_capacity(desc.entries.len());
         for entry in desc.entries {
             let resource = match &entry.resource {
                 BindingResource::Buffer(b) => match &b.buffer.raw {
@@ -486,12 +525,15 @@ impl Device {
             };
             raw_entries.push(Dx12BindGroupEntry { binding: entry.binding, resource });
         }
-        let raw_desc = Dx12BindGroupDescriptor {
-            label: desc.label,
-            layout: &desc.layout.raw,
-            entries: &raw_entries,
-        };
-        match self.0.create_bind_group(&raw_desc) {
+        let created = with_inline_entries(raw_entries, |entries| {
+            let raw_desc = Dx12BindGroupDescriptor {
+                label: desc.label,
+                layout: &desc.layout.raw,
+                entries,
+            };
+            self.0.create_bind_group(&raw_desc)
+        });
+        match created {
             Ok(bg) => BindGroup {
                 raw: Some(bg),
                 _live: Some(Arc::new(Dx12Live::new(&self.0.counters.bind_groups))),
@@ -505,11 +547,8 @@ impl Device {
 
     #[must_use]
     pub fn create_pipeline_layout(&self, desc: &PipelineLayoutDescriptor<'_>) -> PipelineLayout {
-        let layouts: Vec<Option<&super::pipeline::Dx12BindGroupLayout>> = desc
-            .bind_group_layouts
-            .iter()
-            .map(|slot| slot.map(|l| &l.raw))
-            .collect();
+        let layouts: SmallVec<Option<&super::pipeline::Dx12BindGroupLayout>, MAX_BIND_GROUPS> =
+            desc.bind_group_layouts.iter().map(|slot| slot.map(|l| &l.raw)).collect();
         let raw_desc = Dx12PipelineLayoutDescriptor {
             label: desc.label,
             bind_group_layouts: &layouts,
