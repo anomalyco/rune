@@ -310,3 +310,46 @@ fn menu_phase_closing_and_unwind_reset_preserve_invariants() {
         assert_eq!(p, MenuPhase::Idle);
     }
 }
+
+#[test]
+fn system_uses_light_theme_decodes_dark_default_and_light() {
+    assert!(system_uses_light_theme_is_dark(None));
+    assert!(system_uses_light_theme_is_dark(Some(0)));
+    assert!(!system_uses_light_theme_is_dark(Some(1)));
+    assert!(!system_uses_light_theme_is_dark(Some(u32::MAX)));
+}
+
+#[test]
+fn template_tint_rgb_and_theme_transition_plan() {
+    assert_eq!(template_tint_rgb(true, true), Some(0xff));
+    assert_eq!(template_tint_rgb(true, false), Some(0x00));
+    assert_eq!(template_tint_rgb(false, true), None);
+    assert_eq!(template_tint_rgb(false, false), None);
+
+    assert_eq!(
+        plan_theme_transition(true, true, true),
+        ThemeTransition { changed: false, rebuild_icon: false }
+    );
+    assert_eq!(
+        plan_theme_transition(true, false, true),
+        ThemeTransition { changed: true, rebuild_icon: true }
+    );
+    assert_eq!(
+        plan_theme_transition(false, true, false),
+        ThemeTransition { changed: true, rebuild_icon: false }
+    );
+}
+
+#[test]
+fn should_refresh_theme_area_matches_immersive_color_set_and_null() {
+    let utf16 = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+    assert!(should_refresh_theme_area(None));
+    assert!(should_refresh_theme_area(Some(&utf16("ImmersiveColorSet"))));
+    assert!(should_refresh_theme_area(Some(&utf16("immersivecolorset"))));
+    assert!(should_refresh_theme_area(Some(&utf16("IMMERSIVECOLORSET"))));
+    for other in ["", "Intl", "Environment", "Policy", "ImmersiveColorSe", "ImmersiveColorSet2"] {
+        assert!(!should_refresh_theme_area(Some(&utf16(other))), "{other:?} must not match");
+    }
+    let non_ascii = [0x0149u16; 17];
+    assert!(!should_refresh_theme_area(Some(&non_ascii)));
+}

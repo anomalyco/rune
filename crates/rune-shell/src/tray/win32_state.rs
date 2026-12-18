@@ -232,6 +232,52 @@ impl Win32MenuPlan {
     }
 }
 
+/// Decodes Windows' `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`
+/// `SystemUsesLightTheme` DWORD into whether the taskbar is dark.
+///
+/// `Some(0)` and `None` (absent value, the Windows default dark taskbar) map to `true` (dark);
+/// any non-zero value maps to `false` (light).
+#[doc(hidden)] pub const fn system_uses_light_theme_is_dark(value: Option<u32>) -> bool {
+    !matches!(value, Some(v) if v != 0)
+}
+
+/// Whether a Windows `WM_SETTINGCHANGE` UTF-16 area name (`None` when `lParam == 0`) signals a
+/// taskbar color-set refresh (`"ImmersiveColorSet"`, ASCII case-insensitive, or `None`).
+#[doc(hidden)] pub fn should_refresh_theme_area(area: Option<&[u16]>) -> bool {
+    rune_host::platform::accent::windows::is_immersive_color_set_area(area)
+}
+
+/// Returns the monochrome RGB channel (`0xff` white on a dark taskbar, `0x00` black on a light
+/// taskbar) used to auto-tint `TrayIcon::template(true)` bitmaps on Windows, or `None` for
+/// non-template icons.
+#[doc(hidden)] pub const fn template_tint_rgb(template: bool, taskbar_dark: bool) -> Option<u8> {
+    if template {
+        Some(if taskbar_dark { 0xff } else { 0x00 })
+    } else {
+        None
+    }
+}
+
+/// Planned action after re-reading the Windows taskbar theme.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)] pub struct ThemeTransition {
+    /// Whether the taskbar's dark/light state changed from `prev_dark`.
+    #[doc(hidden)] pub changed: bool,
+    /// Whether the retained template `HICON` must be rebuilt (`changed && is_template`).
+    #[doc(hidden)] pub rebuild_icon: bool,
+}
+
+/// Computes whether a taskbar theme reading requires rebuilding a template icon and emitting
+/// [`super::TrayEvent::ThemeChanged`].
+#[doc(hidden)] pub const fn plan_theme_transition(
+    prev_dark: bool,
+    next_dark: bool,
+    is_template: bool,
+) -> ThemeTransition {
+    let changed = prev_dark != next_dark;
+    ThemeTransition { changed, rebuild_icon: changed && is_template }
+}
+
 /// Explicit lifecycle state for the tray thread's modal `TrackPopupMenu` loop.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[doc(hidden)] pub enum MenuPhase {

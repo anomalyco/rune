@@ -18,18 +18,19 @@ use super::{
     win32_state::{
         CallbackAction, FinishAction, IconState, MenuAnchor, MenuPhase, OpenAction, UpdateOp,
         Win32MenuEntry, classify_callback, icon_state_after_add, icon_state_after_update,
-        is_taskbar_created, plan_win32_menu, resolve_anchor_point, retain_window_on_add_failure,
-        update_op,
+        is_taskbar_created, plan_theme_transition, plan_win32_menu, resolve_anchor_point,
+        retain_window_on_add_failure, system_uses_light_theme_is_dark, template_tint_rgb, update_op,
     },
 };
 #[cfg(any(test, feature = "test-hooks"))]
 #[allow(unused_imports)] use super::win32_state::picked_menu_item_id;
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     ptr,
     sync::{Arc, Mutex, mpsc},
     thread::JoinHandle,
 };
+use rune_host::platform::win32::{dark_mode, win_com};
 use rune_win32::Win32::{
     Foundation::*,
     System::LibraryLoader::GetModuleHandleW,
@@ -57,6 +58,8 @@ use rune_win32::Win32::{
     #[doc(hidden)] pub taskbar_created: u32,
     #[doc(hidden)] pub icon_state: Cell<IconState>,
     #[doc(hidden)] pub menu_phase: Cell<MenuPhase>,
+    #[doc(hidden)] pub template_icon: RefCell<Option<TrayIcon>>,
+    #[doc(hidden)] pub taskbar_dark: Cell<bool>,
 }
 
 #[doc(hidden)] pub struct MenuPhaseGuard<'a>(#[doc(hidden)] pub &'a Cell<MenuPhase>);
@@ -129,19 +132,24 @@ impl Drop for OwnedPopup {
     (u32::try_from(w).unwrap_or(16).max(1), u32::try_from(h).unwrap_or(16).max(1))
 }
 
-/// A 32-bit BGRA icon whose 1-bit AND mask marks its fully transparent pixels; Windows draws
-/// with the alpha and falls back to the mask where it can't. When `icon` carries multiple
-/// bitmaps, selects the one best matching `target_w × target_h`.
-#[doc(hidden)] pub fn create_icon_for_size(icon: &TrayIcon, target_w: u32, target_h: u32) -> HICON {
+/// Reads `HKCU\...\Themes\Personalize\SystemUsesLightTheme` (`0` or absent -> `true` dark).
+#[doc(hidden)] pub fn taskbar_dark() -> bool {
+    const SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+    let val = rune_core::win_reg::CURRENT_USER
+        .open(SUBKEY).ok().and_then(|k| win_com::read_u32_lossless(&k, "SystemUsesLightTheme"));
+    system_uses_light_theme_is_dark(val)
+}
+
+/// 32-bit BGRA icon with a 1-bit AND mask for transparent pixels; picks the bitmap best matching
+/// `target_w × target_h` and auto-tints `template` icons for `dark` taskbars.
+#[doc(hidden)] pub fn create_icon_for_size_tinted(icon: &TrayIcon, target_w: u32, target_h: u32, dark: bool) -> HICON {
     if super::validate_icon(icon).is_err() || validate_icon_dimensions(icon).is_err() {
         return ptr::null_mut();
     }
-    let bitmap = super::select_bitmap_for_size(icon, target_w, target_h);
-    let (Ok(w), Ok(h)) = (i32::try_from(bitmap.width), i32::try_from(bitmap.height)) else {
-        return ptr::null_mut();
-    };
-    let Some((mask, bgra)) = super::win32_icon_bits(bitmap.width, bitmap.height, bitmap.rgba)
-    else {
+    let b = super::select_bitmap_for_size(icon, target_w, target_h);
+    let (Ok(w), Ok(h)) = (i32::try_from(b.width), i32::try_from(b.height)) else { return ptr::null_mut(); };
+    let tint = template_tint_rgb(icon.template, dark);
+    let Some((mask, bgra)) = super::win32_icon_bits_tinted(b.width, b.height, b.rgba, tint) else {
         return ptr::null_mut();
     };
     // SAFETY: `mask` holds h WORD-aligned 1-bit rows and `bgra` h rows of w 32-bit pixels, the
@@ -149,11 +157,18 @@ impl Drop for OwnedPopup {
     unsafe { CreateIcon(ptr::null_mut(), w, h, 1, 32, mask.as_ptr(), bgra.as_ptr()) }
 }
 
-/// Builds a Win32 `HICON` using the representation best matching `SM_CXSMICON × SM_CYSMICON`.
-#[doc(hidden)] pub fn create_icon(icon: &TrayIcon) -> HICON {
-    let (tw, th) = target_icon_size();
-    create_icon_for_size(icon, tw, th)
+/// Builds a Win32 `HICON` best matching `target_w × target_h` for the current taskbar theme.
+#[doc(hidden)] pub fn create_icon_for_size(icon: &TrayIcon, tw: u32, th: u32) -> HICON {
+    create_icon_for_size_tinted(icon, tw, th, taskbar_dark())
 }
+
+#[doc(hidden)] pub fn create_icon_for_theme(icon: &TrayIcon, dark: bool) -> HICON {
+    let (tw, th) = target_icon_size();
+    create_icon_for_size_tinted(icon, tw, th, dark)
+}
+
+/// Builds a Win32 `HICON` using the representation best matching `SM_CXSMICON × SM_CYSMICON`.
+#[doc(hidden)] pub fn create_icon(icon: &TrayIcon) -> HICON { create_icon_for_theme(icon, taskbar_dark()) }
 
 /// Replaces `slot` with `next` when non-null and returns the previous handle so the caller can
 /// destroy it after `Shell_NotifyIconW` completes.
@@ -302,7 +317,12 @@ impl Drop for OwnedPopup {
     destroy_icon: impl FnOnce(HICON),
 ) {
     let pending = context.model.lock().unwrap_or_else(|e| e.into_inner()).pending_icon.take();
-    let replaced = pending.and_then(|icon| swap_icon(&context.icon, make_icon(&icon)));
+    let replaced = pending.and_then(|icon| {
+        let next = make_icon(&icon);
+        let old = swap_icon(&context.icon, next);
+        if !next.is_null() { *context.template_icon.borrow_mut() = icon.template.then_some(icon); }
+        old
+    });
     let state = context.icon_state.get();
     let message = match update_op(state) {
         UpdateOp::Add => NIM_ADD,
@@ -313,6 +333,25 @@ impl Drop for OwnedPopup {
     if let Some(old) = replaced {
         destroy_icon(old);
     }
+}
+
+#[doc(hidden)] pub fn refresh_theme(
+    context: &Context, next_dark: bool, make_icon: impl FnOnce(&TrayIcon, bool) -> HICON,
+    send_modify: impl FnOnce() -> bool, destroy_icon: impl FnOnce(HICON),
+) -> bool {
+    let prev = context.taskbar_dark.replace(next_dark);
+    let template = context.template_icon.borrow().clone();
+    let tr = plan_theme_transition(prev, next_dark, template.is_some());
+    if tr.rebuild_icon && let Some(icon) = template.as_ref() {
+        let next = make_icon(icon, next_dark);
+        if !next.is_null() {
+            let old = swap_icon(&context.icon, next);
+            if context.icon_state.get() == IconState::Registered { let _ = send_modify(); }
+            if let Some(old) = old { destroy_icon(old); }
+        }
+    }
+    if tr.changed { dispatch_event(&context.on_event, TrayEvent::ThemeChanged(next_dark)); }
+    tr.changed
 }
 
 #[doc(hidden)] pub fn handle_taskbar_created(
@@ -508,16 +547,16 @@ impl Drop for OwnedPopup {
                 0
             }
             UPDATE => {
-                handle_update(
-                    context,
-                    create_icon,
-                    |msg| notify(hwnd, context, msg),
-                    |old| {
-                        // SAFETY: `old` was replaced out of `context.icon` and `Shell_NotifyIconW`
-                        // has already finished using the new handle.
-                        DestroyIcon(old);
-                    },
-                );
+                let dark = context.taskbar_dark.get();
+                // SAFETY: `old` was replaced out of `context.icon` after `Shell_NotifyIconW`.
+                handle_update(context, |icon| create_icon_for_theme(icon, dark), |m| notify(hwnd, context, m), |old| { DestroyIcon(old); });
+                0
+            }
+            WM_SETTINGCHANGE => {
+                if dark_mode::should_refresh_color_policy(l) {
+                    // SAFETY: `old` was replaced out of `context.icon` after `NIM_MODIFY`.
+                    refresh_theme(context, taskbar_dark(), create_icon_for_theme, || notify(hwnd, context, NIM_MODIFY), |old| { DestroyIcon(old); });
+                }
                 0
             }
             WM_DESTROY => {
@@ -538,15 +577,15 @@ impl Drop for OwnedPopup {
                 DefWindowProcW(hwnd, message, w, l)
             }
             m if is_taskbar_created(m, context.taskbar_created) => {
-                handle_taskbar_created(
-                    context,
-                    || {
-                        // SAFETY: `data` names this window's icon; deleting an unregistered icon
-                        // fails harmlessly.
-                        Shell_NotifyIconW(NIM_DELETE, &data(hwnd, 0));
-                    },
-                    || notify(hwnd, context, NIM_ADD),
-                );
+                let next_dark = taskbar_dark();
+                let template = context.template_icon.borrow().clone();
+                let tr = plan_theme_transition(context.taskbar_dark.replace(next_dark), next_dark, template.is_some());
+                let old = template.as_ref().filter(|_| tr.rebuild_icon).and_then(|i| swap_icon(&context.icon, create_icon_for_theme(i, next_dark)));
+                // SAFETY: `data` names this window's icon; deleting an unregistered one is a no-op.
+                handle_taskbar_created(context, || { Shell_NotifyIconW(NIM_DELETE, &data(hwnd, 0)); }, || notify(hwnd, context, NIM_ADD));
+                // SAFETY: `old` was replaced out of `context.icon` and `NIM_ADD` used the new one.
+                if let Some(old) = old { DestroyIcon(old); }
+                if tr.changed { dispatch_event(&context.on_event, TrayEvent::ThemeChanged(next_dark)); }
                 0
             }
             _ => DefWindowProcW(hwnd, message, w, l),
@@ -628,17 +667,15 @@ impl Native {
         let worker = std::thread::Builder::new()
             .name("rune-tray".into())
             .spawn(move || {
-                let icon = create_icon(&spec.icon);
+                let dark = taskbar_dark();
+                let icon = create_icon_for_theme(&spec.icon, dark);
+                let template_icon = spec.icon.template.then_some(spec.icon);
                 // SAFETY: The name is NUL-terminated.
-                let taskbar_created =
-                    unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) };
+                let taskbar_created = unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) };
                 let mut context = Box::new(Context {
-                    model: shared,
-                    on_event,
-                    icon: Cell::new(icon),
-                    taskbar_created,
-                    icon_state: Cell::new(IconState::Pending),
-                    menu_phase: Cell::new(MenuPhase::Idle),
+                    model: shared, on_event, icon: Cell::new(icon), taskbar_created,
+                    icon_state: Cell::new(IconState::Pending), menu_phase: Cell::new(MenuPhase::Idle),
+                    template_icon: RefCell::new(template_icon), taskbar_dark: Cell::new(dark),
                 });
                 match create(&mut context) {
                     Ok(hwnd) => {

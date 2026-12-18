@@ -28,6 +28,44 @@ fn tray_event_host_changed_is_clone_eq_and_distinct() {
 }
 
 #[test]
+fn tray_event_theme_changed_is_clone_eq_and_distinct() {
+    let dark = TrayEvent::ThemeChanged(true);
+    let light = TrayEvent::ThemeChanged(false);
+    assert_eq!(dark.clone(), TrayEvent::ThemeChanged(true));
+    assert_ne!(dark, light);
+    assert_ne!(dark, TrayEvent::HostChanged(true));
+    assert_eq!(format!("{dark:?}"), "ThemeChanged(true)");
+    assert_eq!(format!("{light:?}"), "ThemeChanged(false)");
+}
+
+#[test]
+fn taskbar_dark_matches_platform() {
+    #[cfg(target_os = "windows")]
+    assert!(taskbar_dark().is_some());
+    #[cfg(not(target_os = "windows"))]
+    assert_eq!(taskbar_dark(), None);
+}
+
+#[test]
+fn win32_icon_bits_tinted_recolors_alpha_mask_and_zeroes_transparent_rgb() {
+    let rgba = [99, 88, 77, 0, 10, 20, 30, 128, 40, 50, 60, 255];
+    let (mask_raw, bgra_raw) = win32_icon_bits_tinted(3, 1, &rgba, None).unwrap();
+    assert_eq!(mask_raw, [0x80, 0x00]);
+    assert_eq!(bgra_raw, [77, 88, 99, 0, 30, 20, 10, 128, 60, 50, 40, 255]);
+
+    let (mask_w, bgra_w) = win32_icon_bits_tinted(3, 1, &rgba, Some(0xff)).unwrap();
+    assert_eq!(mask_w, [0x80, 0x00]);
+    assert_eq!(bgra_w, [0, 0, 0, 0, 255, 255, 255, 128, 255, 255, 255, 255]);
+
+    let (mask_b, bgra_b) = win32_icon_bits_tinted(3, 1, &rgba, Some(0x00)).unwrap();
+    assert_eq!(mask_b, [0x80, 0x00]);
+    assert_eq!(bgra_b, [0, 0, 0, 0, 0, 0, 0, 128, 0, 0, 0, 255]);
+
+    assert!(win32_icon_bits_tinted(0, 1, &[], Some(0xff)).is_none());
+    assert!(win32_icon_bits_tinted(2, 2, &[0; 12], Some(0x00)).is_none());
+}
+
+#[test]
 fn tray_icon_template_defaults_false_and_toggles() {
     let plain = TrayIcon::rgba(2, 2, vec![0; 16]);
     assert!(!plain.template);
