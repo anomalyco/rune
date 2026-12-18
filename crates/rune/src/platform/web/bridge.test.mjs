@@ -15348,20 +15348,47 @@ test('focusA11y clears all stale syncFieldA11y ARIA attributes from activeText w
         assert.equal(h.textarea.getAttribute('aria-invalid'), 'true');
         assert.equal(h.textarea.getAttribute('aria-description'), 'Enter a valid email address');
 
-        // Moving to a different field key (even with an identical label) clears the prior field's attributes.
-        bridge.sync(h, '#0/other-email', '', 0, 0, 0, false);
+        // Geometry-only update on the same field key and payload hits the early return without flipping focusTurn.
+        const turnBeforeScroll = h.focusTurn;
         bridge.focusA11y(h, JSON.stringify({
             o: 'option',
-            t: 'other@example.com',
+            t: 'grace@example.com',
             f: 'Email',
             fac: 'list',
-            fti: 'other-field',
+            fti: 'email-field',
             te: true,
+            r: [0, 12, 120, 20],
         }));
-        assert.equal(h.textarea.getAttribute('aria-required'), null, 'different owner must clear aria-required');
-        assert.equal(h.textarea.getAttribute('aria-invalid'), null, 'different owner must clear aria-invalid');
-        assert.equal(h.textarea.getAttribute('aria-description'), null, 'different owner must clear aria-description');
-        assert.equal(h.textarea.getAttribute('data-testid'), 'other-field');
+        assert.equal(h.focusTurn, turnBeforeScroll, 'same-owner geometry update must not flip focusTurn');
+        assert.equal(h.textarea.getAttribute('aria-required'), 'true');
+
+        // Moving to a different field key with the exact same proxy payload and DOM owner (h.textarea)
+        // must not early-return and must clear the prior field's stale ARIA attributes.
+        const sharedOptionPayload = JSON.stringify({
+            o: 'option',
+            t: 'grace@example.com',
+            f: 'Email',
+            fac: 'list',
+            fti: 'email-field',
+            te: true,
+            r: [0, 12, 120, 20],
+        });
+        bridge.sync(h, '#0/other-email', '', 0, 0, 0, false);
+        bridge.focusA11y(h, sharedOptionPayload);
+        assert.equal(h.textarea.getAttribute('aria-required'), null, 'different owner with identical payload must clear aria-required');
+        assert.equal(h.textarea.getAttribute('aria-invalid'), null, 'different owner with identical payload must clear aria-invalid');
+        assert.equal(h.textarea.getAttribute('aria-description'), null, 'different owner with identical payload must clear aria-description');
+
+        // Even when h.key changes without an intermediate sync(), focusFieldKey still prevents skipping cleanup.
+        bridge.sync(h, '#0/email-a', '', 0, 0, 0, false);
+        bridge.focusA11y(h, JSON.stringify(richTextbox));
+        bridge.focusA11y(h, sharedOptionPayload);
+        assert.equal(h.textarea.getAttribute('aria-required'), 'true');
+        h.key = '#0/email-b';
+        bridge.focusA11y(h, sharedOptionPayload);
+        assert.equal(h.textarea.getAttribute('aria-required'), null, 'direct key change with identical payload must clear aria-required');
+        assert.equal(h.textarea.getAttribute('aria-invalid'), null);
+        assert.equal(h.textarea.getAttribute('aria-description'), null);
     } finally {
         bridge.destroy(h);
     }
