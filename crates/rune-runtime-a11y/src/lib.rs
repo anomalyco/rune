@@ -143,56 +143,17 @@ pub use runtime::web::ext as web_ext;
 
 #[cfg(any(feature = "a11y-tree", test))]
 mod a11y_bootstrap {
-    #[cfg(any(
-        not(target_arch = "wasm32"),
-        feature = "headless",
-        feature = "devtools",
-        test,
-        feature = "test-helpers",
-    ))]
     use rune_motion::NodeId;
-    #[cfg(any(
-        not(target_arch = "wasm32"),
-        feature = "headless",
-        feature = "devtools",
-        test,
-        feature = "test-helpers",
-    ))]
     use rune_runtime::runtime::hooks::grid::{
         GridA11yHooks, register_grid_a11y, register_grid_a11y_bootstrap,
     };
-    #[cfg(any(
-        not(target_arch = "wasm32"),
-        feature = "headless",
-        feature = "devtools",
-        test,
-        feature = "test-helpers",
-    ))]
     use rune_runtime::runtime::semantic::SemanticView;
-    #[cfg(any(
-        not(target_arch = "wasm32"),
-        feature = "headless",
-        feature = "devtools",
-        test,
-        feature = "test-helpers",
-    ))]
     use rune_runtime::runtime::semantic::hooks::{
-        A11yNodeId, ANNOUNCER, ROOT, TOOLTIP, covered, split_id,
-    };
-    use rune_runtime::runtime::semantic::hooks::{
-        A11yHooks, DEFAULT_A11Y, register_a11y, register_a11y_bootstrap,
+        A11yHooks, A11yNodeId, ANNOUNCER, DEFAULT_A11Y, ROOT, TOOLTIP, covered, register_a11y,
+        register_a11y_bootstrap, split_id,
     };
 
-    #[cfg(all(
-        feature = "text-edit",
-        any(
-            not(target_arch = "wasm32"),
-            feature = "headless",
-            feature = "devtools",
-            test,
-            feature = "test-helpers",
-        ),
-    ))]
+    #[cfg(feature = "text-edit")]
     #[cold]
     #[inline(never)]
     fn install_edit_a11y_hooks() {
@@ -224,57 +185,6 @@ mod a11y_bootstrap {
         });
     }
 
-    #[cfg(all(
-        feature = "text-edit",
-        target_arch = "wasm32",
-        not(any(feature = "headless", feature = "devtools", test, feature = "test-helpers")),
-    ))]
-    #[cold]
-    #[inline(never)]
-    fn install_edit_a11y_hooks() {
-        use std::borrow::Cow;
-
-        use rune_runtime::runtime::hooks::edit::{EditA11yHooks, register_edit_a11y};
-
-        fn noop_input_drawn_text(_: &crate::el::InputSpec) -> Cow<'_, str> {
-            Cow::Borrowed("")
-        }
-
-        // Lean browser builds only execute `A11yAct::SetValue` from the DOM mirror (`a11y_value`);
-        // leave native AccessKit line-box, spelling, and fingerprint slots at no-ops so LTO can
-        // dead-strip `a11y::text` and `a11y::text::long_field`.
-        register_edit_a11y(EditA11yHooks {
-            a11y_edit_set_value: crate::a11y::actions::edit_set_value,
-            a11y_edit_replace: |_, _, _, _, _| false,
-            a11y_edit_select: |_, _, _, _, _, _| false,
-            a11y_field_display_misspelled: |_, _, _| Vec::new(),
-            a11y_field_display_misspelled_in_bands: |_, _, _, _| Vec::new(),
-            a11y_split_lines_for_spelling: |_, _, _, _| Vec::new(),
-            a11y_split_lines_for_spelling_with: |_, _, _, _, _| Vec::new(),
-            a11y_field_select_bytes: |_, _, _| (0, 0),
-            a11y_hash_input_node_print: |_, _, _, _, _, _, _, _| {},
-            a11y_hash_input_text: |_, _| {},
-            a11y_field_selection: |_, _, _, _| None,
-            a11y_field_display_selection: |_, _| None,
-            a11y_input_drawn_text: noop_input_drawn_text,
-            a11y_input_drawn_len: |_, _| None,
-            a11y_input_props: |_, _, _, _| {},
-            a11y_uses_long_field: |_, _| false,
-            a11y_long_field_lines_box_print: |_, _, _| 0,
-            a11y_long_field_build_lines_box: |_, _, _| Vec::new(),
-            a11y_hash_input_line_cache: |_, _, _, _| {},
-            a11y_focused_input_hash: |_| 0,
-            a11y_input_focus_hash: |_, _| 0,
-        });
-    }
-
-    #[cfg(any(
-        not(target_arch = "wasm32"),
-        feature = "headless",
-        feature = "devtools",
-        test,
-        feature = "test-helpers",
-    ))]
     #[cold]
     #[inline(never)]
     fn install_grid_a11y_hooks() {
@@ -285,13 +195,6 @@ mod a11y_bootstrap {
         });
     }
 
-    #[cfg(any(
-        not(target_arch = "wasm32"),
-        feature = "headless",
-        feature = "devtools",
-        test,
-        feature = "test-helpers",
-    ))]
     fn with_accessible_name_lookup_impl(
         view: SemanticView<'_>,
         f: &mut dyn FnMut(&dyn Fn(usize) -> Option<String>),
@@ -301,13 +204,6 @@ mod a11y_bootstrap {
         f(&lookup);
     }
 
-    #[cfg(any(
-        not(target_arch = "wasm32"),
-        feature = "headless",
-        feature = "devtools",
-        test,
-        feature = "test-helpers",
-    ))]
     fn resolve_target_node_id_impl(ak_id: A11yNodeId) -> Option<NodeId> {
         if ak_id == ROOT || ak_id == TOOLTIP || ak_id == ANNOUNCER {
             return None;
@@ -315,13 +211,6 @@ mod a11y_bootstrap {
         Some(split_id(ak_id).0)
     }
 
-    #[cfg(any(
-        not(target_arch = "wasm32"),
-        feature = "headless",
-        feature = "devtools",
-        test,
-        feature = "test-helpers",
-    ))]
     #[cold]
     #[inline(never)]
     fn install_a11y_hooks() {
@@ -347,9 +236,8 @@ mod a11y_bootstrap {
             accessibility_tree: crate::a11y::tree::accessibility_tree,
             #[cfg(any(
                 feature = "json",
-                all(target_arch = "wasm32", feature = "headless"),
-                test,
-                feature = "test-helpers",
+                target_arch = "wasm32",
+                any(test, feature = "test-helpers")
             ))]
             accessibility_json: crate::a11y::tree::accessibility_json,
             audit: crate::a11y::audit::audit,
@@ -410,51 +298,10 @@ mod a11y_bootstrap {
         register_a11y(hooks);
     }
 
-    #[cfg(all(
-        target_arch = "wasm32",
-        not(any(feature = "headless", feature = "devtools", test, feature = "test-helpers")),
-    ))]
-    #[cold]
-    #[inline(never)]
-    fn install_a11y_hooks() {
-        // Ensure the companion edit-a11y bootstrap is published before `A11Y_HOOK`.
-        #[cfg(feature = "text-edit")]
-        rune_runtime::runtime::hooks::edit::register_edit_a11y_bootstrap(install_edit_a11y_hooks);
-        // Lean browser builds drive the DOM mirror (`runtime::web::a11y`) rather than native
-        // AccessKit trees, so leave tree-sync, JSON dump, audit, and native-only action slots at
-        // `DEFAULT_A11Y` instead of pinning them into the wasm indirect call table.
-        register_a11y(A11yHooks {
-            verify_queued_fence: crate::a11y::actions::verify_queued_fence,
-            action_ancestor: crate::a11y::actions::action_ancestor,
-            queue_delegate: crate::a11y::actions::queue_delegate,
-            run_action: crate::a11y::actions::run,
-            role: crate::a11y::node::role,
-            role_description: crate::a11y::node::role_description,
-            active_descendant: crate::a11y::node::active_descendant,
-            related_target: crate::a11y::node::related_target,
-            portal_owned: crate::a11y::node::portal_owned,
-            modal_mask: crate::a11y::node::modal_mask,
-            in_tree_visible: crate::a11y::node::in_tree_visible,
-            keyed: crate::a11y::node::keyed,
-            words: crate::a11y::node::words,
-            help_description: crate::a11y::node::help_description,
-            virtual_set_pos: crate::a11y::tree::virtual_set_pos,
-            caret_active_descendant: crate::a11y::text::caret_active_descendant,
-            ..DEFAULT_A11Y
-        });
-    }
-
     pub(crate) fn register() {
         // Publish companion sub-table bootstraps strictly before the primary `A11Y_HOOK` bootstrap.
         #[cfg(feature = "text-edit")]
         rune_runtime::runtime::hooks::edit::register_edit_a11y_bootstrap(install_edit_a11y_hooks);
-        #[cfg(any(
-            not(target_arch = "wasm32"),
-            feature = "headless",
-            feature = "devtools",
-            test,
-            feature = "test-helpers",
-        ))]
         register_grid_a11y_bootstrap(install_grid_a11y_hooks);
         register_a11y_bootstrap(install_a11y_hooks);
     }
