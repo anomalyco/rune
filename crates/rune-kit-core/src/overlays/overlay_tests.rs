@@ -566,3 +566,42 @@ fn tooltip_boundary_confines_placement_and_empty_restores_window() {
     settle(&mut rt);
     assert_eq!(find(&rt, "btip-tooltip").target, unbounded);
 }
+
+#[test]
+fn tooltip_on_escape_dismisses_without_moving_keyboard_focus() {
+    use rune::{Key, KeyEvent, Mods};
+    use crate::Button;
+
+    struct State {
+        open: bool,
+        escapes: usize,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let trigger = Tooltip::new("save-tip")
+            .trigger(Button::new("Save").build(&k).key("save-btn"))
+            .label("Saves changes")
+            .open(s.open)
+            .on_escape(|s: &mut State, _| {
+                s.escapes += 1;
+                s.open = false;
+            })
+            .build(&k, &mut layer);
+        root(col().size(320.0, 200.0).padding(24.0).child(trigger), layer)
+    }
+
+    let mut rt = Runtime::new(State { open: true, escapes: 0 }, view, (320.0, 200.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    rt.update(|_, tx| tx.focus("save-btn", true));
+    settle(&mut rt);
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("save-tip-tooltip")));
+
+    rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+    settle(&mut rt);
+    assert!(!rt.state.open);
+    assert_eq!(rt.state.escapes, 1);
+    assert!(rt.elements().iter().all(|e| e.key.as_deref() != Some("save-tip-tooltip")));
+    let focused = rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key);
+    assert_eq!(focused.as_deref(), Some("save-btn"), "Escape must dismiss tooltip without moving focus");
+}

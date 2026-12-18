@@ -2,8 +2,9 @@
 //! opens below, sharing borders, with rounded outer corners.
 
 use std::f32::consts::PI;
+use std::rc::Rc;
 
-use rune::{Color, El, Icon, TextStyle, Tx, col, icon, row, spacer, text};
+use rune::{Color, El, Icon, Key, KeyHandler, Mods, TextStyle, Tx, col, icon, row, spacer, text};
 
 use crate::headless::Disclosure;
 use crate::tokens::metrics::non_neg;
@@ -163,6 +164,7 @@ pub struct Accordion {
     header_padding: Option<(f32, f32)>,
     header_fill: Option<Color>,
     content_fill: Option<Color>,
+    heading_level: u8,
 }
 
 impl Accordion {
@@ -178,6 +180,7 @@ impl Accordion {
             header_padding: None,
             header_fill: None,
             content_fill: None,
+            heading_level: 3,
         }
     }
     pub fn item(mut self, i: AccordionItem) -> Self {
@@ -228,6 +231,12 @@ impl Accordion {
         self.content_fill = Some(color);
         self
     }
+    /// Sets the ARIA heading level (`1..=6`, default `3`) on each item's `role="heading"` wrapper
+    /// around its trigger button (clamped to `1..=6`).
+    pub fn heading_level(mut self, level: u8) -> Self {
+        self.heading_level = level.clamp(1, 6);
+        self
+    }
 
     pub fn build(self, k: &Kit) -> El {
         let c = &k.c;
@@ -242,7 +251,22 @@ impl Accordion {
         let default_content_fill = self.content_fill.or(m.content_fill).unwrap_or(c.layer_01);
         let overlap = bw > 0.0 && gap == 0.0;
         let header_h = k.disclosure_header_height();
+        let heading_level = u32::from(self.heading_level);
         let n = self.items.len();
+        let item_keys: Vec<String> = self
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| item.key.clone().unwrap_or_else(|| format!("item{i}")))
+            .collect();
+        let enabled_keys: Rc<[String]> = self
+            .items
+            .iter()
+            .zip(&item_keys)
+            .filter_map(|(item, key)| (item.state != State::Disabled).then(|| key.clone()))
+            .collect::<Vec<_>>()
+            .into();
+        let mut enabled_pos = 0usize;
         let mut root = col().role("group").items_stretch();
         if gap > 0.0 {
             root = root.gap(gap);
@@ -251,12 +275,19 @@ impl Accordion {
             Some(w) => root.w(w),
             None => root.w_full(),
         };
-        for (i, item) in self.items.into_iter().enumerate() {
+        for (i, (item, item_key)) in self.items.into_iter().zip(item_keys).enumerate() {
             let (first, last) = (i == 0, i + 1 == n);
             let top = if gap > 0.0 || first { r } else { 0.0 };
             let bottom = if (gap > 0.0 || last) && !item.expanded { r } else { 0.0 };
             let content_bottom = if gap > 0.0 || last { r } else { 0.0 };
             let enabled = item.state != State::Disabled;
+            let nav = if enabled {
+                let pos = enabled_pos;
+                enabled_pos += 1;
+                (enabled_keys.len() > 1).then(|| header_nav_handler(Rc::clone(&enabled_keys), pos))
+            } else {
+                None
+            };
             let show_chevron = item.chevron.unwrap_or(default_chevron);
             let hdr_base = item.header_fill.unwrap_or(default_header_fill);
             let hdr_fill = if item.state == State::Hover { c.hover } else { hdr_base };
@@ -322,12 +353,18 @@ impl Accordion {
                 }
                 let fr = k.focus_ring_metrics_or(FocusRingMetrics::inset(2.0));
                 let trigger_el = k.focus_ring(trigger_el, fr.width, fr.offset);
-                item.disclosure
+                let (mut trigger, content) = item
+                    .disclosure
                     .label(a11y_label)
                     .disabled(!enabled)
                     .trigger(trigger_el)
                     .content_with(make_content)
-                    .build_parts()
+                    .build_parts();
+                if let Some(handler) = nav {
+                    trigger = trigger.chain_on_key_handler(handler);
+                }
+                let heading = col().key("heading").role("heading").level(heading_level).items_stretch().child(trigger);
+                (heading, content)
             } else {
                 let mut trigger_el = row().center_y().gap(8.0);
                 if item.inline_trailing.is_empty() {
@@ -342,13 +379,16 @@ impl Accordion {
                 trigger_el = trigger_el.child(title_node);
                 let fr = k.focus_ring_metrics_or(FocusRingMetrics::inset(2.0));
                 let trigger_el = k.focus_ring(trigger_el.radius(k.radius_sm()), fr.width, fr.offset);
-                let (trigger, content) = item
+                let (mut trigger, content) = item
                     .disclosure
                     .label(a11y_label)
                     .disabled(!enabled)
                     .trigger(trigger_el)
                     .content_with(make_content)
                     .build_parts();
+                if let Some(handler) = nav {
+                    trigger = trigger.chain_on_key_handler(handler);
+                }
                 let mut hdr = if item.grow_header { row().min_h(header_h) } else { row().h(header_h) }
                     .key("header")
                     .w_full()
@@ -365,7 +405,13 @@ impl Accordion {
                 if item.state == State::Rest {
                     hdr = k.apply_hover_motion(hdr.hover(c.hover));
                 }
-                hdr = hdr.child(trigger);
+                let mut heading = row().key("heading").role("heading").level(heading_level).center_y();
+                if item.inline_trailing.is_empty() {
+                    heading = heading.grow(1.0).min_w(0.0);
+                } else if item.grow_header {
+                    heading = heading.shrink().min_w(0.0);
+                }
+                hdr = hdr.child(heading.child(trigger));
                 if !item.inline_trailing.is_empty() {
                     hdr = hdr
                         .child(row().key("inline-trailing").gap(6.0).center_y().children(item.inline_trailing))
@@ -379,7 +425,6 @@ impl Accordion {
                 }
                 (hdr, content)
             };
-            let item_key = item.key.unwrap_or_else(|| format!("item{i}"));
             let mut e = col().key(item_key).items_stretch().child(header);
             if i > 0 && overlap {
                 e = e.mt(-bw);
@@ -393,6 +438,24 @@ impl Accordion {
         }
         root
     }
+}
+
+fn header_nav_handler(enabled_keys: Rc<[String]>, pos: usize) -> KeyHandler {
+    KeyHandler::from_erased(move |_, ev, tx| {
+        if ev.mods != Mods::default() {
+            return false;
+        }
+        let len = enabled_keys.len();
+        let next = match &ev.key {
+            Key::Down => (pos + 1) % len,
+            Key::Up => (pos + len - 1) % len,
+            Key::Home => 0,
+            Key::End => len - 1,
+            _ => return false,
+        };
+        tx.focus_in(enabled_keys[next].as_str(), "trigger", true);
+        true
+    })
 }
 
 impl Default for Accordion {

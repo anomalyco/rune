@@ -1,7 +1,7 @@
 //! Hover card (`@opencode/ui` components/hover-card): rich preview content anchored beside
 //! its trigger, with configurable placement, gutter, width, surface hover and ARIA attributes.
 
-use rune::{Color, El, Transition, Tx, col};
+use rune::{Color, El, Transition, Tx, TxHandler, col};
 
 use super::overlay::{Placement, anchor_origin};
 use super::popover::{PopupSurface, raised_with};
@@ -31,6 +31,9 @@ pub struct HoverCard {
     max_width: f32,
     width: Option<f32>,
     hover: Option<HoverHook>,
+    trigger_focus: Option<HoverHook>,
+    escape: Option<TxHandler>,
+    described_by: bool,
     role: Option<&'static str>,
     label: Option<String>,
     surface: PopupSurface,
@@ -56,7 +59,10 @@ impl HoverCard {
             max_width: 320.0,
             width: None,
             hover: None,
-            role: None,
+            trigger_focus: None,
+            escape: None,
+            described_by: true,
+            role: Some("dialog"),
             label: None,
             surface: PopupSurface::default(),
         }
@@ -194,8 +200,36 @@ impl HoverCard {
         self.hover = Some(Box::new(move |c| c.on_hover_tx(f)));
         self
     }
-    /// Accessible role for the open card surface (for example `"dialog"`, `"region"`, or
-    /// `"note"`). Without it the surface keeps the default `"group"` role.
+    /// Called with `true` when keyboard focus enters the trigger subtree and `false` when it
+    /// leaves, mirroring hover-open for keyboard users.
+    pub fn on_trigger_focus<S: 'static>(mut self, f: impl Fn(&mut S, bool) + 'static) -> Self {
+        self.trigger_focus = Some(Box::new(move |c| c.on_trigger_focus(f)));
+        self
+    }
+    /// [`Self::on_trigger_focus`] with the change's [`Tx`].
+    pub fn on_trigger_focus_tx<S: 'static>(mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
+        self.trigger_focus = Some(Box::new(move |c| c.on_trigger_focus_tx(f)));
+        self
+    }
+    /// Called when `Escape` is pressed while the card is open, letting callers dismiss it without
+    /// moving the pointer or keyboard focus (WCAG 1.4.13).
+    pub fn on_escape<S: 'static>(self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        self.on_escape_handler(TxHandler::new(f))
+    }
+    /// Installs a pre-erased `Escape` dismissal [`TxHandler`].
+    pub fn on_escape_handler(mut self, handler: TxHandler) -> Self {
+        self.escape = Some(handler);
+        self
+    }
+    /// Whether the trigger sets `aria-describedby` pointing to the open card surface (`true` by
+    /// default).
+    pub fn described_by(mut self, enabled: bool) -> Self {
+        self.described_by = enabled;
+        self
+    }
+    /// Accessible role for the open card surface (defaults to non-modal `"dialog"`; for example
+    /// `"region"`, `"note"`, `"tooltip"`, or `"group"`). Blank values restore the default
+    /// `"dialog"` role. Does not trap focus or hide background elements.
     ///
     /// ```
     /// # extern crate rune_kit_core as rune_kit;
@@ -204,7 +238,7 @@ impl HoverCard {
     /// let _card = HoverCard::new("preview").role("dialog").label("File preview");
     /// ```
     pub fn role(mut self, r: &'static str) -> Self {
-        self.role = (!r.trim().is_empty()).then_some(r);
+        self.role = Some(if r.trim().is_empty() { "dialog" } else { r });
         self
     }
     /// Accessible name for the open card surface (ARIA `aria-label`).
@@ -239,6 +273,7 @@ impl HoverCard {
         }
         let mut card = crate::headless::HoverCard::new(self.key.as_str())
             .open(self.open)
+            .described_by(self.described_by)
             .floating(floating);
         card = match self.anchor {
             HoverCardAnchor::Trigger => card,
@@ -247,6 +282,10 @@ impl HoverCard {
         };
         if let Some(t) = self.trigger {
             card = card.trigger(t);
+        }
+        // Attach before the closed early return so focusing the trigger while closed can open it.
+        if let Some(trigger_focus) = self.trigger_focus {
+            card = trigger_focus(card);
         }
         if !self.open {
             return card;
@@ -259,6 +298,9 @@ impl HoverCard {
         }
         if let Some(hover) = self.hover {
             card = hover(card);
+        }
+        if let Some(escape) = self.escape {
+            card = card.on_escape_handler(escape);
         }
         let content = match self.width {
             Some(w) => col().w(w.max(0.0)),

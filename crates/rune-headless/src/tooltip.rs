@@ -571,11 +571,18 @@ impl HoverCard {
     impl_bool_handlers!(pair:
         on_hover, on_hover_tx => on_hover_handler;
         on_trigger_hover, on_trigger_hover_tx => on_trigger_hover_handler;
+        on_trigger_focus, on_trigger_focus_tx => on_trigger_focus_handler;
     );
 
     /// Installs a pre-erased card hover [`BoolHandler`].
     pub fn on_hover_handler(mut self, handler: BoolHandler) -> Self {
         self.core.content_hover = Some(handler);
+        self
+    }
+
+    /// Installs a pre-erased trigger focus-within [`BoolHandler`].
+    pub fn on_trigger_focus_handler(mut self, handler: BoolHandler) -> Self {
+        self.core.trigger_focus = Some(handler);
         self
     }
 }
