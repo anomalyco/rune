@@ -62,6 +62,46 @@ impl Pose {
     pub fn moving(&self) -> bool { self.moving }
 }
 
+/// Extended display, border-gradient, and scroll/accessibility details for a presented element
+/// ([`Runtime::element_details`]).
+///
+/// Kept separate from [`ElementInfo`] so downstream `ElementInfo` struct literals stay intact.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ElementDetails {
+    displayed_text: Option<String>,
+    border_bottom: Option<Color>,
+    keyboard_dismiss_mode: crate::el::KeyboardDismissMode,
+    ignores_invert_colors: Option<bool>,
+    scroll_snap_type: crate::el::ScrollSnapType,
+    scroll_snap_align: [crate::el::ScrollSnapAlign; 2],
+    scroll_snap_stop: crate::el::ScrollSnapStop,
+    scroll_snap_margin: [f32; 4],
+    scroll_padding: Option<[f32; 4]>,
+}
+
+impl ElementDetails {
+    /// Text actually drawn after truncation or line-clamp elision (`None` for non-text elements
+    /// and secure fields). Matches the display string when unelided.
+    #[inline] pub fn displayed_text(&self) -> Option<&str> { self.displayed_text.as_deref() }
+    /// Presented bottom stop of a vertical [`El::border_gradient`](crate::el::El::border_gradient),
+    /// when the element has a non-zero border width and a vertical border gradient.
+    #[inline] pub fn border_bottom(&self) -> Option<Color> { self.border_bottom }
+    /// Soft-keyboard dismissal policy on touch drags.
+    #[inline] pub fn keyboard_dismiss_mode(&self) -> crate::el::KeyboardDismissMode { self.keyboard_dismiss_mode }
+    /// Explicit Smart Invert exemption override, or `None` when automatic.
+    #[inline] pub fn ignores_invert_colors(&self) -> Option<bool> { self.ignores_invert_colors }
+    /// Scroll-snap viewport policy.
+    #[inline] pub fn scroll_snap_type(&self) -> crate::el::ScrollSnapType { self.scroll_snap_type }
+    /// Scroll-snap item alignment `[x, y]`.
+    #[inline] pub fn scroll_snap_align(&self) -> [crate::el::ScrollSnapAlign; 2] { self.scroll_snap_align }
+    /// Scroll-snap item stop rule.
+    #[inline] pub fn scroll_snap_stop(&self) -> crate::el::ScrollSnapStop { self.scroll_snap_stop }
+    /// Scroll-snap item margin `[top, right, bottom, left]` in points.
+    #[inline] pub fn scroll_snap_margin(&self) -> [f32; 4] { self.scroll_snap_margin }
+    /// Explicit scroll-snap viewport padding `[top, right, bottom, left]` in points, or `None`.
+    #[inline] pub fn scroll_padding(&self) -> Option<[f32; 4]> { self.scroll_padding }
+}
+
 impl RuntimeCore {
     /// Tracks the last tick sampled, by element path and property name: what spent this
     /// frame animating. Tracks of nodes no longer in the tree report their node id.
@@ -583,6 +623,37 @@ impl RuntimeCore {
             scale: self.paint.inh_mod_of(self.paint.inh_scratch.get(i)?).scale,
             shadows,
             moving,
+        })
+    }
+
+    /// Extended display, border-gradient, and scroll/accessibility details for the presented
+    /// element keyed `key` (or key path / suffix, matching [`Self::presented_pose`]).
+    ///
+    /// Returns `None` when no presented element matches (including synthetic link, mark, and
+    /// flight entries).
+    pub fn element_details(&self, key: &str) -> Option<ElementDetails> {
+        let i = self.presented_index(key)?;
+        let n = &self.tree.nodes[i];
+        let secure = self.tree.node_is_secure(i);
+        let snap = n.cold.get().and_then(|c| c.scroll_snap.as_deref());
+        Some(ElementDetails {
+            displayed_text: match n.text() {
+                Some(t) => (!secure).then(|| {
+                    let content = t.display_str(n.input.as_deref());
+                    n.elided.map_or_else(|| content.to_owned(), |e| e.drawn_text(t, content))
+                }),
+                None => (!secure).then(|| n.label.as_deref().map(str::to_owned)).flatten().filter(|_| n.role() == "text"),
+            },
+            border_bottom: (n.vis.border_width() > 0.0)
+                .then(|| n.vis.border_bottom.map(|b| self.color(n.id, P_BORDER_BOTTOM, b)))
+                .flatten(),
+            keyboard_dismiss_mode: n.scroll_edges.keyboard_dismiss,
+            ignores_invert_colors: n.vis.cold.get().and_then(|c| c.ignores_invert_colors),
+            scroll_snap_type: snap.map_or_else(Default::default, |s| s.snap_type),
+            scroll_snap_align: snap.map_or_else(Default::default, |s| [s.align_x, s.align_y]),
+            scroll_snap_stop: snap.map_or_else(Default::default, |s| s.stop),
+            scroll_snap_margin: snap.map_or([0.0; 4], |s| s.margin),
+            scroll_padding: snap.and_then(|s| s.padding),
         })
     }
 

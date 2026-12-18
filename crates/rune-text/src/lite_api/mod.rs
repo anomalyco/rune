@@ -212,9 +212,9 @@ pub use locales::{GenericFamily, Language, Script, Synthesis};
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub use measure::line_starts;
 pub use measure::{
-    FamiliesGuard, FontsGuard, MeasuredLineMetrics, MiddleFit, MiddleTruncate, TextInk,
-    active_measurer, advance, ascii_metrics, content_widths, content_widths_styled,
-    content_widths_with, fit_middle, font_epoch, ink, lend, measure, measure_byte_x_with,
+    FamiliesGuard, FontsGuard, MeasuredLineMetrics, MiddleFit, MiddleTruncate,
+    MiddleTruncateOptions, TextInk, active_measurer, advance, ascii_metrics, content_widths,
+    content_widths_styled, content_widths_with, fit_middle, fit_middle_with, font_epoch, ink, lend, measure, measure_byte_x_with,
     measure_byte_x_with_measurer, measure_inline, measure_inline_with, measure_line_heights_with,
     measure_line_metrics, measure_line_metrics_styled, measure_line_metrics_with, measure_lines,
     measure_lines_styled, measure_lines_with, measure_styled, measure_with, primary_extents,

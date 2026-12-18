@@ -306,7 +306,10 @@ impl Measurement<'_> {
     /// playground around its stage).
     fn root_view(&self, cx: cx::CxCore) -> (El, cx::CxCore) {
         let cues = self.keyboard_cues;
-        let (root, cx) = input::focus::access_keys::with_keyboard_cues(cues, || self.app.view(cx, self.viewport));
+        let menubar = self.has_native_menubar;
+        let (root, cx) = input::focus::access_keys::with_keyboard_cues(cues, || {
+            input::focus::access_keys::with_native_menubar(menubar, || self.app.view(cx, self.viewport))
+        });
         self.wrap_root_chrome(root, cx)
     }
 

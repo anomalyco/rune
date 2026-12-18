@@ -44,4 +44,10 @@ impl El {
             }
         };
     }
+
+    /// The soft-keyboard dismissal policy set by [`El::keyboard_dismiss_mode`].
+    #[inline]
+    pub fn keyboard_dismiss_mode_value(&self) -> KeyboardDismissMode {
+        self.cold.scroll_edges.keyboard_dismiss
+    }
 }

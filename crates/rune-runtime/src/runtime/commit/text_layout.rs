@@ -429,6 +429,7 @@ fn same_single_line_cold_attrs(was: &TextSpec, now: &TextSpec) -> bool {
             .zip(&now.cold.line_layouts)
             .all(|(a, b)| a.hash_bits() == b.hash_bits())
         && was.cold.middle_truncate == now.cold.middle_truncate
+        && was.cold.middle_truncate_options == now.cold.middle_truncate_options
 }
 
 /// Whether an unchanged un-elided `!spec.wrap` layout on `old` can be carried onto rebuilt

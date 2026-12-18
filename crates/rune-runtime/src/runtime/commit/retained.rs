@@ -139,6 +139,7 @@ impl Measurement<'_> {
         let base_defaults = self.defaults.clone();
         let base_titlebar = self.titlebar;
         let cues = self.keyboard_cues;
+        let menubar = self.has_native_menubar;
         let template_cx = self.fresh_cx();
         let state = self.app.states_ref();
         let mut fallback: Option<RetainedFallbackReason> = None;
@@ -172,7 +173,9 @@ impl Measurement<'_> {
                         crate::memo::in_retained_region_reads(plan.id, || {
                             crate::runtime::with_provided(plan.provided.as_ref(), || {
                                 input::focus::access_keys::with_keyboard_cues(cues, || {
-                                    (plan.builder)(state, sub_cx)
+                                    input::focus::access_keys::with_native_menubar(menubar, || {
+                                        (plan.builder)(state, sub_cx)
+                                    })
                                 })
                             })
                         });

@@ -89,8 +89,16 @@ impl El {
     ///     .child(text("Home"));
     /// assert_eq!(tab.large_content_ref().and_then(|s| s.title()), Some("Home"));
     /// ```
-    pub fn large_content(mut self, title: impl Into<String>, icon: Option<IconSource>) -> Self {
-        let spec = LargeContentSpec::new(title, icon);
+    pub fn large_content(self, title: impl Into<String>, icon: Option<IconSource>) -> Self {
+        self.large_content_spec(LargeContentSpec::new(title, icon))
+    }
+
+    /// Attaches an existing [`LargeContentSpec`] without cloning its title (preserving borrowed
+    /// `'static` titles created with [`LargeContentSpec::from_static`]).
+    ///
+    /// Passing an empty spec clears any previously attached spec without allocating cold storage
+    /// when unset.
+    pub fn large_content_spec(mut self, spec: LargeContentSpec) -> Self {
         if spec.is_empty() {
             if let Some(rare) = self.cold.rare_get_mut_if_some() {
                 rare.large_content = None;
@@ -101,7 +109,8 @@ impl El {
         self
     }
 
-    /// The iOS Large Content Viewer specification set by [`El::large_content`], or `None` if unset.
+    /// The iOS Large Content Viewer specification set by [`El::large_content`] or
+    /// [`El::large_content_spec`], or `None` if unset.
     #[inline]
     pub fn large_content_ref(&self) -> Option<&LargeContentSpec> {
         self.cold

@@ -248,6 +248,73 @@ impl PaintBuildPrimitivesColdCoreExt for RuntimeCore {
 
     #[cold]
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn paint_border_linear_gradient_cold(
+        &mut self,
+        i: usize,
+        r: [f32; 4],
+        w: f32,
+        h: f32,
+        radii: [f32; 4],
+        inner: [f32; 4],
+        inner_radii: [f32; 4],
+        o: f32,
+        srgb: bool,
+        clip: [f32; 4],
+        fade: [f32; 4],
+    ) {
+        let Some(rg) = self.tree.nodes[i].vis.border_linear.as_deref() else {
+            return;
+        };
+        let crate::el::GradientGeometry::Linear { angle } = rg.geometry else {
+            return;
+        };
+        let outer = crate::shape::rounded_rect_points([0.0, 0.0, w, h], radii.map(f32::abs));
+        if outer.len() < 3 {
+            return;
+        }
+        let mut contours = Vec::with_capacity(2);
+        contours.push(outer);
+        if inner[2] > 0.0 && inner[3] > 0.0 {
+            let hole = crate::shape::rounded_rect_points(
+                [inner[0] - r[0], inner[1] - r[1], inner[2], inner[3]],
+                inner_radii.map(f32::abs),
+            );
+            if hole.len() >= 3 {
+                contours.push(hole);
+            }
+        }
+        let grad = crate::shape::Gradient::linear_angle(angle, rg.stops.as_ref());
+        let (verts, tris) = crate::shape::triangulate_compound(&contours, crate::shape::FillRule::EvenOdd);
+        let at = |p: [f32; 2]| [r[0] + p[0], r[1] + p[1]];
+        let before = self.instances.len();
+        crate::runtime::paint::shape::gradient::push_gradient_triangles(
+            &mut self.instances,
+            &verts,
+            &tris,
+            &at,
+            &at,
+            None,
+            &grad,
+            o,
+            srgb,
+            clip,
+            fade,
+        );
+        if self.instances.len() > before {
+            let retained = self.paint.has_open_retained_capture();
+            self.paint.keep.or_insert().node_unquantized_tri = true;
+            let fast = self.paint.fast.or_insert();
+            fast.node_unshiftable_shape = true;
+            if retained {
+                fast.retained_unquantized_tri = true;
+                fast.retained_unshiftable_shape = true;
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
     fn paint_layered_fill_and_surface_cold(&mut self, a: LayeredFillArgs<'_>) {
         let LayeredFillArgs {
             i, r, w, h, radii, base, fill, fill_replace_w, overlay, ring, apart, has_area,
@@ -700,6 +767,7 @@ impl PaintBuildPrimitivesColdCoreExt for RuntimeCore {
     fn paint_node_outer_shadows_cold(&mut self, i: usize, r: [f32; 4], w: f32, h: f32, radii: [f32; 4], o: f32, srgb: bool, k_px: f32, slant: f32, clip: [f32; 4], fade: [f32; 4], rounded: Option<([f32; 4], [f32; 4])>, pinh: &Inh, pcold_buf: Option<&InhCold>, resolved_fill: Color, stuck_k: f32, focus_flat: bool, native_material: Option<f32>, wayland_blur_hole: Option<f32>, windows_blur_hole: Option<f32>, blur_hole: Option<f32>);
     fn record_native_view_for_paint_cold(&mut self, i: usize, r: [f32; 4], radii: [f32; 4], effective_opacity: f32, pinh_clip: [f32; 4], content_clip: [f32; 4], fade: [f32; 4], fade_origin: [f32; 4], vp: [f32; 4], turn_index: u32, in_open_layer: bool, isolate: bool, in_cache: bool) -> bool;
     fn build_dashed_border_cold(&self, i: usize, arg0: [f32; 2], r: [f32; 4], w: f32, h: f32, radii: [f32; 4], border: [f32; 4], border_bottom: Option<[f32; 4]>, bw: f32, blur: f32, s: f32, stroke_sc: f32, loop_value: Option<f32>, clip: [f32; 4], fade: [f32; 4]) -> Instance;
+    fn paint_border_linear_gradient_cold(&mut self, i: usize, r: [f32; 4], w: f32, h: f32, radii: [f32; 4], inner: [f32; 4], inner_radii: [f32; 4], o: f32, srgb: bool, clip: [f32; 4], fade: [f32; 4]);
     fn paint_layered_fill_and_surface_cold(&mut self, a: LayeredFillArgs<'_>);
     fn maybe_record_opacity_cycle_rect_cold(&mut self, a: OpacityCycleRectArgs) -> bool;
     fn paint_focus_ring_or_outline_cold(&mut self, i: usize, is_focus_ring: bool, ol: crate::el::Outline, r: [f32; 4], w: f32, h: f32, radii: [f32; 4], s: f32, sc: f32, target_s: f32, stroke_user_sc: f32, o: f32, srgb: bool, slant: f32, clip: [f32; 4], fade: [f32; 4]);

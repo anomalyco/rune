@@ -291,6 +291,75 @@ fn hard_break_len_at(bytes: &[u8], i: usize) -> usize {
     }
 }
 
+/// Result of resolving the trailing anchor for a clamped middle truncation.
+#[derive(Clone, Copy)]
+pub(crate) enum ClampTail {
+    /// No fixed tail anchor (use balanced middle or head clamping).
+    None,
+    /// Explicit `tail_graphemes` covers the whole string; fall back to end clamping.
+    EndFallback,
+    /// Preserve `&content[tail_b..]` intact as the trailing suffix.
+    At(usize),
+}
+
+/// Scans backwards for the last single-scalar separator cluster strictly before the final
+/// non-separator character (and not inside a pill), returning its UTF-8 byte offset.
+pub(crate) fn find_last_separator_tail_offset(
+    content: &str,
+    seps: &str,
+    pills: &[crate::text::PillChip],
+) -> Option<usize> {
+    if seps.is_empty() {
+        return None;
+    }
+    let (last_non_sep, _) = content.char_indices().rev().find(|&(_, c)| !seps.contains(c))?;
+    if last_non_sep <= 1 {
+        return None;
+    }
+    for (sep_b, c) in content[..last_non_sep].char_indices().rev() {
+        if sep_b == 0 {
+            break;
+        }
+        if !seps.contains(c) {
+            continue;
+        }
+        let sep_end = sep_b + c.len_utf8();
+        if floor_grapheme_boundary(content, sep_b) == sep_b
+            && rune_text::segmenter::grapheme_indices(&content[sep_b..])
+                .next()
+                .is_some_and(|(_, g)| g.len() == c.len_utf8())
+            && !super::has_pill_overlap(pills, sep_b, sep_end)
+        {
+            return Some(sep_b);
+        }
+    }
+    None
+}
+
+/// Resolves the trailing byte offset for [`super::fitting::clamped_with_limit`] and its custom
+/// measurer counterpart.
+pub(crate) fn resolve_clamp_tail(
+    content: &str,
+    spec: &TextSpec,
+    pills: &[crate::text::PillChip],
+    mt: Option<&crate::text::MiddleTruncateOptions>,
+) -> ClampTail {
+    let Some(mt) = mt else {
+        return ClampTail::None;
+    };
+    if let Some(tail_g) = mt.base.tail_graphemes {
+        match find_tail_grapheme_offset(content, tail_g, spec, pills) {
+            Some(b) => ClampTail::At(b),
+            None => ClampTail::EndFallback,
+        }
+    } else {
+        match find_last_separator_tail_offset(content, mt.separators_str(), pills) {
+            Some(b) => ClampTail::At(b),
+            None => ClampTail::None,
+        }
+    }
+}
+
 /// Whether `prefix` and `tail` join into an ASCII alphanumeric/underscore run with zero UAX #14
 /// soft-break opportunities when `wrap_anywhere` is disabled.
 #[doc(hidden)] pub fn is_unbreakable_tail(
@@ -490,7 +559,7 @@ fn layout_clamped_probe(
         return (layout_prefix(text, spec, content, content.len(), scale, wrap, align, live), content.len());
     }
     let mt = spec_middle_options(spec);
-    let end_mode = spec.elide() == crate::el::Elide::End || mt.and_then(|m| m.tail_graphemes) == Some(0);
+    let end_mode = spec.elide() == crate::el::Elide::End || mt.and_then(|m| m.base.tail_graphemes) == Some(0);
     let Some(mw) = max_w else {
         const MAX_CONTENT_THRESHOLD: usize = 4096;
         if content.len() <= MAX_CONTENT_THRESHOLD {

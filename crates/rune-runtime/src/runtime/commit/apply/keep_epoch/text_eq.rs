@@ -82,7 +82,7 @@ fn same_text_rare(a: &crate::cold::Cold<crate::el::TextRare>, b: &crate::cold::C
         live_source: _,
         positioned, links, link_cursor, helps, on_link, on_link_secondary, on_link_hover, on_link_focus, on_hover_offset, advance_in,
         caret, caret_style, selection_style, uncopied, rings,
-        hanging_indent, line_layouts, middle_truncate, strikes, double_strikes,
+        hanging_indent, line_layouts, middle_truncate, middle_truncate_options, strikes, double_strikes,
         double_underlines, overlines, text_decorations, span_boxes, no_wrap_ranges, case_ranges, concealed, replacements,
         source_uncopied, a11y_replacements, source_a11y_replacements,
         span_styles, font_features, line_height_mode, text_columns, inline_boxes, inline_anchors, trailing_last_line, line_widgets,
@@ -117,6 +117,7 @@ fn same_text_rare(a: &crate::cold::Cold<crate::el::TextRare>, b: &crate::cold::C
         && a.line_layouts.len() == line_layouts.len()
         && a.line_layouts.iter().zip(line_layouts).all(|(x, y)| x.hash_bits() == y.hash_bits())
         && a.middle_truncate == *middle_truncate
+        && opt_box_eq(&a.middle_truncate_options, middle_truncate_options)
         && a.strikes == *strikes
         && a.double_strikes == *double_strikes
         && a.double_underlines == *double_underlines

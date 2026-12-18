@@ -482,6 +482,7 @@ impl RuntimeCore {
         let base_defaults = self.commit.defaults.clone();
         let base_titlebar = self.titlebar_set();
         let cues = self.kbd.access_keys.show_cues();
+        let menubar = self.host.has_native_menubar;
         let saved_unchanged = self.commit.state_unchanged;
         let state = app.states_ref();
         let (m, text) = self.measurement(app, false);
@@ -497,7 +498,9 @@ impl RuntimeCore {
                 sub_cx.provided = provided.clone();
                 let (mut fresh, _) = crate::runtime::with_provided(provided.as_ref(), || {
                     input::focus::access_keys::with_keyboard_cues(cues, || {
-                        builder(state, sub_cx)
+                        input::focus::access_keys::with_native_menubar(menubar, || {
+                            builder(state, sub_cx)
+                        })
                     })
                 });
                 if !crate::input::key_diagnostics::clean(&fresh) {

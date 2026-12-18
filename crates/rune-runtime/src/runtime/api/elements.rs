@@ -397,6 +397,11 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn presented_pose(&self, key: &str) -> Option<Pose> { self.core().presented_pose(key) }
 
+    /// Extended display, border-gradient, and scroll/accessibility details for the presented
+    /// element keyed `key` (or key path / suffix, matching [`Self::presented_pose`]).
+    #[inline(always)]
+    pub fn element_details(&self, key: &str) -> Option<ElementDetails> { self.core().element_details(key) }
+
     /// The authored key of the non-exiting presented focused element, or the focused inline link's
     /// id, matching `rt.elements().into_iter().find(|e| e.focused && !e.exiting).and_then(|e| e.key)`
     /// without building the inspection list.

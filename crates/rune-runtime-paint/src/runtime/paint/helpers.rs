@@ -178,7 +178,7 @@ fn geometry_caret(
             && !store.is_animating(n.id, P_HOVER_C) && !store.is_animating(n.id, P_PRESS_C)
             && v.fill.a == 0.0 && v.group_fill.is_none() && v.hover_fill.is_none()
             && v.press_fill.is_none() && v.hover().a == 0.0 && v.press().a == 0.0
-            && v.border_width() == 0.0 && v.border_bottom.is_none() && v.group_border.is_none()
+            && v.border_width() == 0.0 && v.border_bottom.is_none() && v.border_linear.is_none() && v.group_border.is_none()
             && v.hover_border.is_none() && v.press_border.is_none();
         return pure_shape.then_some(DirectTurn::Shape);
     }
@@ -186,7 +186,7 @@ fn geometry_caret(
         && (store.is_animating(n.id, P_BORDER_BOTTOM) || store.is_animating(n.id, P_BORDER));
     if v.slant != 0.0
         || (n.vis_flags.continuous_corners() && (p.radius.0.iter().any(|&r| r > 0.0) || v.cold.get().is_some_and(|c| c.hover_radius.is_some_and(|r| r > 0.0) || c.group_radius.is_some_and(|r| r > 0.0))))
-        || v.border_bottom.is_some() || border_bottom_spring
+        || v.border_bottom.is_some() || v.border_linear.is_some() || border_bottom_spring
         || v.border_sides.is_some() || v.border_dash.is_some()
     {
         return None;
@@ -279,6 +279,7 @@ impl PaintHelpersCoreExt for RuntimeCore {
         let has_border = v.border_width() > 0.0
             && (v.border().a > 0.0
                 || v.border_bottom.is_some()
+                || v.border_linear.is_some()
                 || store.is_animating(n.id, P_BORDER)
                 || (store.has(n.id, P_BORDER_BOTTOM)
                     && store.is_animating(n.id, P_BORDER_BOTTOM))

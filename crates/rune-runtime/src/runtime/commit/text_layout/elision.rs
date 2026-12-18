@@ -129,7 +129,7 @@ impl Elision {
             ""
         } else if self.ascii_ellipsis {
             Self::ASCII_ELLIPSIS
-        } else if let Some(mt) = spec_middle_options(spec) {
+        } else if let Some(mt) = spec_middle_truncate(spec) {
             mt.ellipsis_str()
         } else {
             Self::ELLIPSIS
@@ -415,10 +415,22 @@ impl Elision {
     }
 }
 
-#[doc(hidden)] pub fn spec_middle_options(spec: &TextSpec) -> Option<&crate::text::MiddleTruncate> {
+#[doc(hidden)] pub fn spec_middle_truncate(spec: &TextSpec) -> Option<&crate::text::MiddleTruncate> {
     (spec.elide() == crate::el::Elide::Middle)
         .then(|| spec.cold.get().and_then(|c| c.middle_truncate.as_ref()))
         .flatten()
+}
+
+#[doc(hidden)] pub fn spec_middle_options(spec: &TextSpec) -> Option<crate::text::MiddleTruncateOptions> {
+    if spec.elide() != crate::el::Elide::Middle {
+        return None;
+    }
+    let cold = spec.cold.get()?;
+    if let Some(opts) = cold.middle_truncate_options.as_deref() {
+        Some(opts.clone())
+    } else {
+        cold.middle_truncate.as_ref().cloned().map(crate::text::MiddleTruncateOptions::from_truncate)
+    }
 }
 
 #[doc(hidden)] pub fn spec_elide_keys(spec: &TextSpec, content: &str, scale: f32, mode: u8, param: usize, max_w: f32, align: crate::text::Alignment) -> Option<(u64, u64)> {
@@ -444,7 +456,7 @@ impl Elision {
     }
     if let Some(mt) = spec_middle_options(spec) {
         let mut h = rune_core::fx::FxHasher::default();
-        std::hash::Hash::hash(&(key, 0x6d69_645f_7472_756eu64, mt.tail_graphemes, mt.ellipsis_str()), &mut h);
+        std::hash::Hash::hash(&(key, 0x6d69_645f_7472_756eu64, mt), &mut h);
         key = std::hash::Hasher::finish(&h);
     }
     Some((shape, key))
@@ -581,4 +593,105 @@ impl CutScratch {
         let m = line.metrics();
         m.inline_min_coord + m.indent + m.advance - m.hanging_advance
     })
+}
+
+/// Returns `true` when `content` contains strictly fewer than `min_graphemes` extended grapheme
+/// clusters, stopping after `min_graphemes` clusters so large strings stay bounded.
+#[inline]
+pub(super) fn has_fewer_graphemes(content: &str, min_graphemes: usize) -> bool {
+    if min_graphemes == 0 {
+        return false;
+    }
+    if content.is_ascii() && !content.as_bytes().contains(&b'\r') {
+        return content.len() < min_graphemes;
+    }
+    rune_text::segmenter::grapheme_indices(content).take(min_graphemes).count() < min_graphemes
+}
+
+/// Resolves the trailing grapheme index in `bounds` for a middle-truncation pass, returning `None`
+/// when falling back to even split (or when `tail_graphemes` is `0` / `>= n`).
+#[inline]
+pub(super) fn resolve_middle_tail_idx(
+    mt: Option<&crate::text::MiddleTruncateOptions>,
+    content: &str,
+    bounds: &[usize],
+) -> Option<usize> {
+    let n = bounds.len() - 1;
+    match mt.and_then(|m| m.base.tail_graphemes) {
+        Some(g) if g > 0 && g < n => Some(n - g),
+        Some(_) => None,
+        None => mt.and_then(|m| m.last_segment_separator(content, bounds)),
+    }
+}
+
+/// Returns `true` when the prefix `(head_g, head_b)` meets `mt`'s `min_head_graphemes` and
+/// `min_head_width` guards (measuring in device px only when `min_head_width > 0.0`).
+#[inline]
+pub(super) fn head_meets_min_px(
+    mt: &crate::text::MiddleTruncateOptions,
+    head_g: usize,
+    head_b: usize,
+    scale: f32,
+    measure_head: impl FnOnce(usize) -> f32,
+) -> bool {
+    if head_g < mt.min_head_graphemes {
+        return false;
+    }
+    let min_px = mt.min_head_width_points() * scale.max(0.0);
+    min_px <= 0.0 || (head_b > 0 && measure_head(head_b) >= min_px)
+}
+
+/// Like [`head_meets_min_px`] when only the prefix byte offset `head_b` into `content` is known.
+#[inline]
+pub(super) fn head_prefix_meets_min_px(
+    mt: &crate::text::MiddleTruncateOptions,
+    content: &str,
+    head_b: usize,
+    scale: f32,
+    measure_head: impl FnOnce(usize) -> f32,
+) -> bool {
+    let prefix = content.get(..head_b).unwrap_or("");
+    if has_fewer_graphemes(prefix, mt.min_head_graphemes) {
+        return false;
+    }
+    let min_px = mt.min_head_width_points() * scale.max(0.0);
+    min_px <= 0.0 || (head_b > 0 && measure_head(head_b) >= min_px)
+}
+
+/// Snaps `e.head` down to an earlier separator boundary when configured and enforces `mt`'s head
+/// guards. Returns `Err(())` if `make` declines a candidate (custom measurer), `Ok(None)` if the
+/// guard fails and the caller should fall back to end truncation, or `Ok(Some((layout, e)))`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn refine_middle_tail<C, L>(
+    ctx: &mut C,
+    mt: Option<&crate::text::MiddleTruncateOptions>,
+    content: &str,
+    bounds: &[usize],
+    scale: f32,
+    mut layout: L,
+    mut e: Elision,
+    mut make: impl FnMut(&mut C, Elision) -> Option<L>,
+    fits: impl Fn(&L) -> bool,
+    mut measure_head: impl FnMut(&mut C, usize) -> f32,
+) -> Result<Option<(L, Elision)>, ()> {
+    let Some(mt) = mt else {
+        return Ok(Some((layout, e)));
+    };
+    let mut hg = bounds.binary_search(&e.head).unwrap_or(0);
+    if let Some(sg) = mt.snap_head_separator(content, bounds, hg)
+        && head_meets_min_px(mt, sg, bounds[sg], scale, |hb| measure_head(ctx, hb))
+    {
+        let se = Elision { head: bounds[sg], ..e };
+        let Some(sl) = make(ctx, se) else {
+            return Err(());
+        };
+        if fits(&sl) {
+            (layout, e, hg) = (sl, se, sg);
+        }
+    }
+    if head_meets_min_px(mt, hg, e.head, scale, |hb| measure_head(ctx, hb)) {
+        Ok(Some((layout, e)))
+    } else {
+        Ok(None)
+    }
 }

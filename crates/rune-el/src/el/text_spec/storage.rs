@@ -91,6 +91,7 @@ impl std::ops::DerefMut for TextCold {
     pub hanging_indent: crate::text::HangingIndent,
     #[doc(hidden)] pub line_layouts: Vec<crate::text::LineLayout>,
     pub middle_truncate: Option<crate::text::MiddleTruncate>,
+    pub middle_truncate_options: Option<Box<crate::text::MiddleTruncateOptions>>,
     #[doc(hidden)] pub strikes: Vec<(u32, u32, Option<Color>)>,
     pub double_strikes: Vec<(u32, u32, Option<Color>)>,
     #[doc(hidden)] pub double_underlines: Vec<(u32, u32, Option<Color>)>,
@@ -172,7 +173,7 @@ impl Empty for TextRare {
         advance_in: None, caret: None, caret_style: None, selection_style: None,
         uncopied: Vec::new(), rings: Vec::new(),
         hanging_indent: crate::text::HangingIndent::None, line_layouts: Vec::new(),
-        middle_truncate: None, strikes: Vec::new(), double_strikes: Vec::new(),
+        middle_truncate: None, middle_truncate_options: None, strikes: Vec::new(), double_strikes: Vec::new(),
         double_underlines: Vec::new(), overlines: Vec::new(), text_decorations: Vec::new(), span_boxes: Vec::new(),
         no_wrap_ranges: Vec::new(), case_ranges: Vec::new(), concealed: Vec::new(),
         replacements: Vec::new(), source_uncopied: Vec::new(),
@@ -206,7 +207,7 @@ impl TextRare {
             + vec_cap_bytes(&self.font_features) + vec_cap_bytes(&self.inline_boxes) + vec_cap_bytes(&self.inline_anchors)
             + vec_cap_bytes(&self.line_widgets) + vec_cap_bytes(&self.highlights) + vec_cap_bytes(&self.line_fills)
             + vec_cap_bytes(&self.blocks) + vec_cap_bytes(&self.soft_breaks) + vec_cap_bytes(&self.pills)
-            + vec_cap_bytes(&self.isolates) + vec_cap_bytes(&self.text_shadows) + opt_box_bytes(&self.text_gradient)
+            + vec_cap_bytes(&self.isolates) + vec_cap_bytes(&self.text_shadows) + opt_box_bytes(&self.middle_truncate_options) + opt_box_bytes(&self.text_gradient)
             + opt_box_bytes(&self.text_path)
             + self.text_path.as_deref().map_or(0, super::TextPath::retained_bytes)
             + opt_box_bytes(&self.copy_edit)

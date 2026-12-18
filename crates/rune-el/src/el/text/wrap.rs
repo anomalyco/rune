@@ -110,6 +110,20 @@ impl El {
                 });
             }
         };
+        /// [`El::truncate_middle_with`] extended with [`MiddleTruncateOptions`](crate::text::MiddleTruncateOptions)
+        /// (minimum length, minimum head guards, and separator/path awareness). Passing
+        /// [`MiddleTruncateOptions::default()`](crate::text::MiddleTruncateOptions::default)
+        /// matches [`El::truncate_middle`] without allocating cold text state.
+        [fn(e)] truncate_middle_options / set_truncate_middle_options(options: crate::text::MiddleTruncateOptions) => {
+            if e.cold.input.is_none() {
+                e.set_one_line(|t| {
+                    t.truncate = true;
+                    t.set_elide(Elide::Middle);
+                    t.truncate_fade = false;
+                    set_middle_truncate_options_cold(t, options);
+                });
+            }
+        };
     }
 
     el_cold_setters! {
@@ -394,6 +408,11 @@ impl El {
         self.with_static_elide(Elide::Middle, |t| set_middle_truncate_cold(t, options))
     }
 
+    /// [`El::elide_middle_with`] extended with [`MiddleTruncateOptions`](crate::text::MiddleTruncateOptions).
+    pub fn elide_middle_options(self, options: crate::text::MiddleTruncateOptions) -> Self {
+        self.with_static_elide(Elide::Middle, |t| set_middle_truncate_options_cold(t, options))
+    }
+
     /// Put the ellipsis at the start ("…" replaces the head, keeping the end) without changing
     /// wrapping or [`El::max_lines`], matching AppKit's `NSLineBreakByTruncatingHead` with
     /// `maximumNumberOfLines` and Pango's `PANGO_ELLIPSIZE_START`.
@@ -499,8 +518,9 @@ fn reveal_duration(seconds: f32) -> f32 {
 }
 
 fn clear_middle_truncate_cold(t: &mut TextSpec) {
-    if t.cold.get().is_some_and(|c| c.middle_truncate.is_some()) {
+    if t.cold.get().is_some_and(|c| c.middle_truncate.is_some() || c.middle_truncate_options.is_some()) {
         t.cold.middle_truncate = None;
+        t.cold.middle_truncate_options = None;
     }
 }
 
@@ -509,5 +529,17 @@ fn set_middle_truncate_cold(t: &mut TextSpec, options: crate::text::MiddleTrunca
         clear_middle_truncate_cold(t);
     } else {
         t.cold.middle_truncate = Some(options);
+        t.cold.middle_truncate_options = None;
+    }
+}
+
+fn set_middle_truncate_options_cold(t: &mut TextSpec, options: crate::text::MiddleTruncateOptions) {
+    if options.is_default() {
+        clear_middle_truncate_cold(t);
+    } else if !options.has_extended_options() {
+        set_middle_truncate_cold(t, options.base);
+    } else {
+        t.cold.middle_truncate = (!options.base.is_default()).then(|| options.base.clone());
+        t.cold.middle_truncate_options = Some(Box::new(options));
     }
 }

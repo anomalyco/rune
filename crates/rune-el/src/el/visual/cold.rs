@@ -83,6 +83,8 @@ pub struct VisualRare {
     #[doc(hidden)] pub surface_place: crate::SurfacePlace,
     /// Bottom colour of a vertical border gradient whose top is `border` (`El::border_gradient`).
     pub border_bottom: Option<Color>,
+    /// Angled multi-stop linear gradient border (`El::border_linear_gradient`).
+    #[doc(hidden)] pub border_linear: Option<Box<RadialGradient>>,
     /// Per-side border widths `[top, right, bottom, left]` in points (`El::border_sides`).
     #[doc(hidden)] pub border_sides: Option<[f32; 4]>,
     /// The border takes room in layout, snapped to device pixels (`El::border_layout`).
@@ -343,6 +345,10 @@ impl VisualRare {
             std::mem::size_of::<RadialGradient>()
                 .saturating_add(r.stops.len().saturating_mul(std::mem::size_of::<(f32, Color)>()))
         });
+        let border_linear_bytes = self.border_linear.as_ref().map_or(0, |r| {
+            std::mem::size_of::<RadialGradient>()
+                .saturating_add(r.stops.len().saturating_mul(std::mem::size_of::<(f32, Color)>()))
+        });
         let mask_bytes = self.mask.as_ref().map_or(0, |m| {
             std::mem::size_of::<LinearMask>()
                 .saturating_add(m.stops.len().saturating_mul(std::mem::size_of::<(f32, f32)>()))
@@ -366,6 +372,7 @@ impl VisualRare {
             .saturating_add(opt_box_bytes(&self.blur_motion))
             .saturating_add(opt_box_bytes(&self.gradient))
             .saturating_add(radial_bytes)
+            .saturating_add(border_linear_bytes)
             .saturating_add(shape_bytes)
             .saturating_add(builder_bytes)
             .saturating_add(grid_bytes)
@@ -415,6 +422,7 @@ impl Empty for VisualRare {
         surface: None,
         surface_place: crate::SurfacePlace::CENTRED,
         border_bottom: None,
+        border_linear: None,
         border_sides: None,
         border_layout: false,
         border_dash: None,
