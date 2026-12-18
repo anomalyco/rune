@@ -379,7 +379,47 @@ fn deferred_latin1_with_opentype_features_and_arrow_ligatures_matches_shaped_lay
             let dr = drain_clone(&pl);
             assert_eq!(pl.total_visual_lines(), dr.total_visual_lines(), "{row} {scale} {max_w}");
             assert_eq!(pl.height.to_bits(), dr.height.to_bits(), "{row} {scale} {max_w}");
-            assert_eq!(pl.width.to_bits(), dr.width.to_bits(), "{row} {scale} {max_w}");
+            if row == "x=>x" && max_w > 40.0 {
+                // Wide `!can_shape` ASCII rows defer with the audited conservative single-line
+                // upper bound from `one_line_with_pairs` (#9525); queries still match bit-for-bit.
+                assert!(
+                    !pl.piece_at(ranges[45].0).shaped,
+                    "{row} {scale} {max_w} must stay deferred"
+                );
+                let ascii = ts
+                    .ascii_line_with(style, scale, false, &ss05)
+                    .expect("ascii");
+                assert!(
+                    ascii
+                        .one_line_with_pairs_exact(row, Some(max_w * scale), 0.0, true, None)
+                        .is_none(),
+                    "{row} {scale} {max_w} must not certify exact width"
+                );
+                let (_, bound_w) = ascii
+                    .one_line_with_pairs(row, Some(max_w * scale), 0.0, true, None)
+                    .expect("expected conservative single-line bound");
+                assert!(
+                    dr.width <= pl.width && pl.width <= max_w * scale,
+                    "{row} {scale} {max_w} width bound: pl={} dr={}",
+                    pl.width,
+                    dr.width
+                );
+                assert_eq!(
+                    pl.width.to_bits(),
+                    bound_w.to_bits(),
+                    "{row} {scale} {max_w} conservative bound"
+                );
+            } else {
+                assert!(
+                    pl.piece_at(ranges[45].0).shaped,
+                    "{row} {scale} {max_w} must shape eagerly"
+                );
+                assert_eq!(
+                    pl.width.to_bits(),
+                    dr.width.to_bits(),
+                    "{row} {scale} {max_w}"
+                );
+            }
             assert_row_parity(&pl, &dr, &doc, ranges[45], &format!("{row}-{scale}-{max_w}"));
         }
     }
