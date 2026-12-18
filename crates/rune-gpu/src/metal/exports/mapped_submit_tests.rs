@@ -3,7 +3,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::metal::exports::{self, util::DeviceExt as _};
 use crate::types::{
-    BindGroupLayoutEntry, BindingType, BufferBindingType, BufferDescriptor, BufferUsages, Color,
+    BindGroupLayoutEntry, BindingType, BufferAsyncError, BufferBindingType, BufferDescriptor,
+    BufferUsages, Color,
     CommandEncoderDescriptor, DeviceDescriptor, ErrorFilter, Extent3d, IndexFormat,
     InstanceDescriptor, LoadOp, MapMode, Operations, Origin3d, PipelineCompilationOptions,
     PollType, RequestAdapterOptions, ShaderStages, StoreOp, TexelCopyBufferInfo,
@@ -142,6 +143,7 @@ fn record_while_mapped_mutate_unmap_then_submit_succeeds() {
         compilation_options: PipelineCompilationOptions::default(),
         cache: None,
     });
+    assert!(Arc::ptr_eq(&cp_pipe.layouts, &cp_pl.layouts));
 
     let mut src_v = src.slice(..).get_mapped_range_mut().unwrap();
     let mut tex_v = tex_src.slice(..).get_mapped_range_mut().unwrap();
@@ -213,8 +215,12 @@ fn record_while_mapped_mutate_unmap_then_submit_succeeds() {
     enc.map_buffer_on_submit(&dst, MapMode::Read, .., |r| assert!(r.is_ok()));
     enc.map_buffer_on_submit(&tex_rb, MapMode::Read, .., |r| assert!(r.is_ok()));
     let cb = enc.finish();
-    let tracked = |b: &exports::Buffer| cb.used_buffers.iter().any(|m| Arc::ptr_eq(m, &b.map_tracker));
-    assert_eq!(cb.used_buffers.iter().filter(|m| Arc::ptr_eq(m, &src.map_tracker)).count(), 1);
+    let tracked = |b: &exports::Buffer| {
+        let tracker = b.map_tracker.as_ref().expect("mapped buffer has map_tracker");
+        cb.used_buffers.iter().any(|m| Arc::ptr_eq(m, tracker))
+    };
+    let src_tracker = src.map_tracker.as_ref().expect("src has map_tracker");
+    assert_eq!(cb.used_buffers.iter().filter(|m| Arc::ptr_eq(m, src_tracker)).count(), 1);
     assert!(tracked(&vb));
     assert!(tracked(&ib));
     assert!(tracked(&ub));
@@ -686,4 +692,130 @@ fn multisampled_color_texture_init_and_missing_render_attachment_validation() {
     });
     assert!(!bad.raw.raw.is_valid());
     assert!(rune_core::task::block_on(bad_scope.pop()).is_some());
+}
+
+#[test]
+fn unmappable_buffer_map_async_fails_and_mapped_at_creation_rejects_submit() {
+    let Some((device, queue)) = open_metal() else { return };
+    let scope = device.push_error_scope(ErrorFilter::Validation);
+
+    let unmappable = device.create_buffer(&BufferDescriptor {
+        label: Some("unmappable"),
+        size: 16,
+        usage: BufferUsages::UNIFORM
+            | BufferUsages::STORAGE
+            | BufferUsages::VERTEX
+            | BufferUsages::INDEX
+            | BufferUsages::COPY_DST
+            | BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let unmappable_dst = device.create_buffer(&BufferDescriptor {
+        label: Some("unmappable_dst"),
+        size: 16,
+        usage: BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    assert!(unmappable.map_tracker.is_none());
+    assert!(unmappable_dst.map_tracker.is_none());
+    assert!(!unmappable.is_mapped_or_pending());
+
+    for mode in [MapMode::Read, MapMode::Write] {
+        let res = Arc::new(Mutex::new(None));
+        let res_c = Arc::clone(&res);
+        unmappable.slice(..).map_async(mode, move |r| {
+            *res_c.lock().unwrap() = Some(r);
+        });
+        assert_eq!(*res.lock().unwrap(), Some(Err(BufferAsyncError)));
+        assert!(!unmappable.is_mapped_or_pending());
+    }
+    assert_eq!(
+        unmappable.slice(..).get_mapped_range().unwrap_err().0,
+        "Metal buffer is not mapped for requested range",
+    );
+    assert_eq!(
+        unmappable.slice(..).get_mapped_range_mut().unwrap_err().0,
+        "Metal buffer is not write-mapped for requested range",
+    );
+
+    let bgl = uniform_bgl(&device, ShaderStages::VERTEX_FRAGMENT);
+    let bg = uniform_bg(&device, &bgl, &unmappable);
+    assert!(bg.raw.as_ref().expect("valid bind group").bound_buffers.is_empty());
+    let rt_view = device
+        .create_texture(&exports::TextureDescriptor {
+            label: Some("unmappable_rt"),
+            size: Extent3d { width: 2, height: 2, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        })
+        .create_view(&TextureViewDescriptor::default());
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    enc.copy_buffer_to_buffer(&unmappable, 0, &unmappable_dst, 0, Some(16));
+    {
+        let mut rp = enc.begin_render_pass(&exports::RenderPassDescriptor {
+            color_attachments: &[Some(exports::RenderPassColorAttachment {
+                view: &rt_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: Operations {
+                    load: LoadOp::Clear(Color::TRANSPARENT),
+                    store: StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        rp.set_bind_group(0, &bg, &[]);
+        rp.set_vertex_buffer(0, unmappable.slice(..));
+        rp.set_index_buffer(unmappable.slice(..), IndexFormat::Uint16);
+    }
+    let cb = enc.finish();
+    assert!(cb.used_buffers.is_empty());
+    assert_ne!(queue.submit([cb]).index, 0);
+    device.poll(PollType::wait_indefinitely()).expect("poll unmappable ok");
+
+    // `unmap()` and `destroy()` are no-ops on unmappable buffers.
+    unmappable.unmap();
+    unmappable.destroy();
+    assert!(!unmappable.is_mapped_or_pending());
+
+    let map_read = device.create_buffer(&BufferDescriptor {
+        label: Some("map_read"),
+        size: 16,
+        usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let map_write = device.create_buffer(&BufferDescriptor {
+        label: Some("map_write"),
+        size: 16,
+        usage: BufferUsages::MAP_WRITE | BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    assert!(map_read.map_tracker.is_some() && !map_read.is_mapped_or_pending());
+    assert!(map_write.map_tracker.is_some() && !map_write.is_mapped_or_pending());
+    assert!(rune_core::task::block_on(scope.pop()).is_none());
+
+    // `mapped_at_creation: true` without `MAP_WRITE` still tracks mapping state and rejects submit.
+    let mapped_no_usage =
+        mapped_buf(&device, "mapped_no_usage", 16, BufferUsages::COPY_SRC | BufferUsages::UNIFORM);
+    assert!(mapped_no_usage.map_tracker.is_some() && mapped_no_usage.is_mapped_or_pending());
+    let mut enc_rej = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    enc_rej.copy_buffer_to_buffer(&mapped_no_usage, 0, &unmappable_dst, 0, Some(16));
+    let cb_rej = enc_rej.finish();
+    assert!(!cb_rej.used_buffers.is_empty());
+    let rej_scope = device.push_error_scope(ErrorFilter::Validation);
+    assert_eq!(queue.submit([cb_rej]).index, 0);
+    assert!(rune_core::task::block_on(rej_scope.pop()).is_some());
+
+    mapped_no_usage.unmap();
+    assert!(!mapped_no_usage.is_mapped_or_pending());
+    let mut enc_ok = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    enc_ok.copy_buffer_to_buffer(&mapped_no_usage, 0, &unmappable_dst, 0, Some(16));
+    let ok_scope = device.push_error_scope(ErrorFilter::Validation);
+    assert_ne!(queue.submit([enc_ok.finish()]).index, 0);
+    device.poll(PollType::wait_indefinitely()).expect("poll after unmap ok");
+    assert!(rune_core::task::block_on(ok_scope.pop()).is_none());
 }

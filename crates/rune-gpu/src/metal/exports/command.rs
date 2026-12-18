@@ -295,7 +295,9 @@ impl CommandEncoder {
     }
 
     fn track_buffer(&self, buffer: &Buffer) {
-        push_used_buffer(&self.scratch().used_buffers, &buffer.map_tracker);
+        if let Some(t) = &buffer.map_tracker {
+            push_used_buffer(&self.scratch().used_buffers, t);
+        }
     }
 
     /// Encodes an `MTLSharedEvent` acquire wait before subsequent passes on this encoder.
@@ -640,8 +642,8 @@ impl RenderPass<'_> {
     }
 
     fn track_buffer(&self, buffer: &Buffer) {
-        if let (Some(_), Some(scratch)) = (&self.raw, &self.scratch) {
-            push_used_buffer(&scratch.used_buffers, &buffer.map_tracker);
+        if let (Some(t), Some(_), Some(scratch)) = (&buffer.map_tracker, &self.raw, &self.scratch) {
+            push_used_buffer(&scratch.used_buffers, t);
         }
     }
 
@@ -751,8 +753,8 @@ impl ComputePass<'_> {
     }
 
     fn track_buffer(&self, buffer: &Buffer) {
-        if let (Some(_), Some(scratch)) = (&self.raw, &self.scratch) {
-            push_used_buffer(&scratch.used_buffers, &buffer.map_tracker);
+        if let (Some(t), Some(_), Some(scratch)) = (&buffer.map_tracker, &self.raw, &self.scratch) {
+            push_used_buffer(&scratch.used_buffers, t);
         }
     }
 

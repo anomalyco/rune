@@ -29,7 +29,7 @@ use super::super::shader::{BindSamplerTarget, Point, ShaderStage, compile_direct
 use super::command::{
     BindGroupDescriptor, BindingResource, ComputePipelineDescriptor, RenderPipelineDescriptor,
 };
-use super::resources::{BindGroup, ComputePipeline, RenderPipeline};
+use super::resources::{BindGroup, BindGroupLayout, ComputePipeline, RenderPipeline};
 
 #[cold]
 fn invalid_bind_group(mut group: GroupRaw) -> BindGroup {
@@ -66,8 +66,10 @@ pub(super) fn create_bind_group_direct(
             }
             _ => None,
         };
-        if let BindingResource::Buffer(b) = &given.resource {
-            group.bound_buffers.push(Arc::clone(&b.buffer.map_tracker));
+        if let BindingResource::Buffer(b) = &given.resource
+            && let Some(tracker) = &b.buffer.map_tracker
+        {
+            group.bound_buffers.push(Arc::clone(tracker));
         }
         if let (
             crate::types::BindingType::Buffer { ty: crate::types::BufferBindingType::Storage { .. }, .. },
@@ -197,13 +199,14 @@ pub(super) fn create_bind_group_direct(
 pub(super) fn create_compute_pipeline_direct(
     shared: &Arc<Shared>,
     desc: &ComputePipelineDescriptor<'_>,
+    layouts: Arc<[Option<BindGroupLayout>]>,
 ) -> ComputePipeline {
     let label = desc.label.unwrap_or("compute pipeline");
     let layout: Arc<LayoutRaw> = match desc.layout.and_then(|l| l.raw.as_ref()) {
         Some(pl) if !pl.raw.invalid => Arc::clone(&pl.raw),
         Some(_) => {
             return ComputePipeline {
-                layouts: Vec::new(),
+                layouts,
                 raw: Some(Arc::new(RawComputePipeline {
                     shared: Arc::clone(shared),
                     raw: Arc::new(ComputeRaw {
@@ -240,7 +243,7 @@ pub(super) fn create_compute_pipeline_direct(
                         .map(|sz| sz.next_multiple_of(16))
                         .collect();
                     ComputePipeline {
-                        layouts: Vec::new(),
+                        layouts,
                         raw: Some(Arc::new(RawComputePipeline {
                             shared: Arc::clone(shared),
                             raw: Arc::new(ComputeRaw {
@@ -255,13 +258,13 @@ pub(super) fn create_compute_pipeline_direct(
                 }
                 Err(err) => {
                     shared.report(crate::types::ErrorFilter::Internal, format!("{label}: {}", super::super::error_string(err)));
-                    ComputePipeline { raw: None, layouts: Vec::new() }
+                    ComputePipeline { raw: None, layouts }
                 }
             }
         }
         Err(err) => {
             super::super::pipeline::report_pipeline_error(shared, label, err);
-            ComputePipeline { raw: None, layouts: Vec::new() }
+            ComputePipeline { raw: None, layouts }
         }
     }
 }
@@ -317,11 +320,12 @@ pub(super) fn is_color_renderable(format: types::TextureFormat, features: types:
 pub(super) fn create_render_pipeline_direct(
     shared: &Arc<Shared>,
     desc: &RenderPipelineDescriptor<'_>,
+    layouts: Arc<[Option<BindGroupLayout>]>,
 ) -> RenderPipeline {
     let label = desc.label.unwrap_or("render pipeline");
     let layout: Arc<LayoutRaw> = match desc.layout.and_then(|l| l.raw.as_ref()) {
         Some(pl) if !pl.raw.invalid => Arc::clone(&pl.raw),
-        Some(_) => return RenderPipeline::new(None, Vec::new()),
+        Some(_) => return RenderPipeline::new(None, layouts),
         None => RawPipelineLayout::empty(),
     };
     let (class, primitive) = match desc.primitive.topology {
@@ -347,7 +351,7 @@ pub(super) fn create_render_pipeline_direct(
         Ok(c) => c,
         Err(err) => {
             super::super::pipeline::report_pipeline_error(shared, label, err);
-            return RenderPipeline::new(None, Vec::new());
+            return RenderPipeline::new(None, layouts);
         }
     };
     let d = MTLRenderPipelineDescriptor::new();
@@ -374,7 +378,7 @@ pub(super) fn create_render_pipeline_direct(
             }
             Err(err) => {
                 super::super::pipeline::report_pipeline_error(shared, label, err);
-                return RenderPipeline::new(None, Vec::new());
+                return RenderPipeline::new(None, layouts);
             }
         }
         color_len = frag.targets.len().min(super::super::pass::MAX_COLOR_ATTACHMENTS);
@@ -389,11 +393,11 @@ pub(super) fn create_render_pipeline_direct(
                     crate::types::ErrorFilter::Validation,
                     format!("{label}: color target {i} format {wf:?} is not color-renderable"),
                 );
-                return RenderPipeline::new(None, Vec::new());
+                return RenderPipeline::new(None, layouts);
             }
             let Some(mtl_fmt) = try_pixel_format(wf) else {
                 shared.report(crate::types::ErrorFilter::Validation, format!("{label}: unsupported target format {:?}", target.format));
-                return RenderPipeline::new(None, Vec::new());
+                return RenderPipeline::new(None, layouts);
             };
             // SAFETY: `i < frag.targets.len() <= 8`.
             let att = unsafe { d.color_attachments().object_at_indexed_subscript(i) };
@@ -434,7 +438,7 @@ pub(super) fn create_render_pipeline_direct(
                             crate::types::ErrorFilter::Validation,
                             format!("{label}: unsupported vertex attribute format {:?}", a.format),
                         );
-                        return RenderPipeline::new(None, Vec::new());
+                        return RenderPipeline::new(None, layouts);
                     };
                     let attr = vd.attributes().object_at_indexed_subscript(a.shader_location as usize);
                     attr.set_format(fmt);
@@ -455,7 +459,7 @@ pub(super) fn create_render_pipeline_direct(
                 crate::types::ErrorFilter::Validation,
                 format!("{label}: unsupported depth/stencil format {:?}", ds.format),
             );
-            return RenderPipeline::new(None, Vec::new());
+            return RenderPipeline::new(None, layouts);
         };
         if ds.format.has_depth_aspect() {
             d.set_depth_attachment_pixel_format(mtl_ds_fmt);
@@ -482,7 +486,7 @@ pub(super) fn create_render_pipeline_direct(
                 crate::types::ErrorFilter::OutOfMemory,
                 format!("{label}: Metal could not create depth stencil state"),
             );
-            return RenderPipeline::new(None, Vec::new());
+            return RenderPipeline::new(None, layouts);
         };
         let bias = crate::types::DepthBiasState {
             constant: ds.bias.constant,
@@ -502,7 +506,7 @@ pub(super) fn create_render_pipeline_direct(
         Ok(s) => s,
         Err(err) => {
             shared.report(crate::types::ErrorFilter::Internal, format!("{label}: {}", super::super::error_string(err)));
-            return RenderPipeline::new(None, Vec::new());
+            return RenderPipeline::new(None, layouts);
         }
     };
     let cull = match desc.primitive.cull_mode {
@@ -549,7 +553,7 @@ pub(super) fn create_render_pipeline_direct(
                 sized,
                 _live: Some(Live::new(&shared.render_pipelines)),
             }),
-        })), Vec::new())
+        })), layouts)
 }
 
 

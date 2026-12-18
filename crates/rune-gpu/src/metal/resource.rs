@@ -127,6 +127,7 @@ pub(crate) struct SamplerRaw {
     pub(super) supports_argument_buffers: bool,
 }
 
+#[derive(Clone)]
 pub(crate) struct MetalSampler {
     pub(super) raw: Arc<SamplerRaw>,
 }
