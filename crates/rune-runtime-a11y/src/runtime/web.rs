@@ -88,6 +88,8 @@ pub trait RuntimeWebExt {
     fn web_ime(&mut self, event: &rune_json::Value, mirror: &mut self::runtime::Mirror) -> bool;
     #[doc(hidden)]
     fn web_edit(&mut self, event: &rune_json::Value, mirror: &mut self::runtime::Mirror);
+    #[doc(hidden)]
+    fn web_field_clipboard(&mut self, key: &str, cut: bool, mirror: &mut self::runtime::Mirror) -> Option<String>;
 }
 
 #[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
@@ -138,6 +140,13 @@ impl<S: 'static> RuntimeWebExt for crate::runtime::Runtime<S> {
         self.with_scoped_driver(|core, app| {
             self::runtime::WebRuntimeCoreExt::web_edit(core, app, event, mirror);
         });
+    }
+
+    #[inline(always)]
+    fn web_field_clipboard(&mut self, key: &str, cut: bool, mirror: &mut self::runtime::Mirror) -> Option<String> {
+        self.with_scoped_driver(|core, app| {
+            self::runtime::WebRuntimeCoreExt::web_field_clipboard(core, app, key, cut, mirror)
+        })
     }
 }
 

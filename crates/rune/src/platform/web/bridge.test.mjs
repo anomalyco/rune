@@ -14431,3 +14431,110 @@ test('syncA11yPatch nested modals mask outer modal on open and keep page backgro
         bridge.destroy(h);
     }
 });
+
+test('clamped hidden textarea mirror intercepts copy/cut via syncFieldCopy, forwards Backspace/Delete, and skips unchanged peer/inactive writes', () => {
+    const { doc, canvas, h: initialH } = setup();
+    bridge.destroy(initialH);
+    const events = [];
+    const fullText = 'HEAD-' + 'x'.repeat(60000) + '-TAIL';
+    const tailSlice = fullText.slice(-512);
+    let h;
+    h = bridge.mount(canvas, msg => {
+        const ev = JSON.parse(msg);
+        events.push(ev);
+        if (ev.kind === 'field_copy' && ev.key === 'composer') {
+            bridge.syncFieldCopy(h, fullText);
+        } else if (ev.kind === 'field_cut' && ev.key === 'composer') {
+            bridge.syncFieldCopy(h, fullText);
+            // Simulate Rust committing the cut and syncing the cleared field synchronously.
+            bridge.sync(h, 'composer', '', 0, 0, 0, false, false, 'text', '', '', false, '', '', '', false, '', '', '', false);
+        }
+    });
+    try {
+        canvas.focus();
+        // Forward clamped selection (anchor = 0, focus = 512, clamped = true).
+        bridge.sync(h, 'composer', tailSlice, fullText.length - 512, 0, 512, false, false, 'text', '', '', false, '', '', '', false, '', '', '', true);
+        assert.equal(doc.activeElement, h.textarea);
+        assert.equal(h.clamped, true);
+        assert.equal(h.textarea.value.length, 512);
+        assert.deepEqual([h.textarea.selectionStart, h.textarea.selectionEnd, h.textarea.selectionDirection], [0, 512, 'forward']);
+
+        // Repeated sync with same clamped text skips redundant attribute/value writes on inactive fields.
+        let removeCalls = 0;
+        const origRemove = h.input.removeAttribute.bind(h.input);
+        h.input.removeAttribute = name => { removeCalls += 1; return origRemove(name); };
+        bridge.sync(h, 'composer', tailSlice, fullText.length - 512, 0, 500, false, false, 'text', '', '', false, '', '', '', false, '', '', '', true);
+        assert.equal(removeCalls, 0, 'steady clamped sync must not remove absent attributes on inactive fields');
+        h.input.removeAttribute = origRemove;
+        assert.deepEqual([h.textarea.selectionStart, h.textarea.selectionEnd], [0, 500]);
+
+        // Backspace and Delete forward as key events while clamped even with a non-empty DOM selection.
+        events.length = 0;
+        for (const name of ['Backspace', 'Delete']) {
+            let prevented = false;
+            h.textarea.dispatchEvent({ type: 'keydown', key: name, code: name, isComposing: false, preventDefault() { prevented = true; } });
+            assert.equal(prevented, true, `${name} must be prevented when clamped`);
+        }
+        assert.deepEqual(events.map(e => [e.kind, e.key]), [['key', 'Backspace'], ['key', 'Delete']]);
+
+        // Native DOM `copy` on a clamped field serves the full model selection via syncFieldCopy.
+        events.length = 0;
+        let copied = '';
+        let copyPrevented = false;
+        doc.dispatchEvent({
+            type: 'copy',
+            clipboardData: { setData(mime, data) { if (mime === 'text/plain') copied = data; } },
+            preventDefault() { copyPrevented = true; },
+        });
+        assert.equal(copyPrevented, true);
+        assert.equal(copied, fullText);
+        assert.deepEqual(events, [{ kind: 'field_copy', key: 'composer' }]);
+
+        // `data-rune-clipboard` target bypasses field clipboard interception.
+        events.length = 0;
+        let bypassPrevented = false;
+        doc.dispatchEvent({
+            type: 'copy',
+            target: { hasAttribute: name => name === 'data-rune-clipboard' },
+            clipboardData: { setData() {} },
+            preventDefault() { bypassPrevented = true; },
+        });
+        assert.equal(bypassPrevented, false);
+        assert.deepEqual(events, []);
+
+        // Backward clamped selection preserves direction before cut.
+        const headSlice = fullText.slice(0, 512);
+        bridge.sync(h, 'composer', headSlice, 0, 512, 0, false, false, 'text', '', '', false, '', '', '', false, '', '', '', true);
+        assert.deepEqual([h.textarea.selectionStart, h.textarea.selectionEnd, h.textarea.selectionDirection], [0, 512, 'backward']);
+
+        // Native DOM `cut` serves full text even when Rust synchronously clears & resyncs `h.clamped = false`.
+        events.length = 0;
+        let cutText = '';
+        let cutPrevented = false;
+        doc.dispatchEvent({
+            type: 'cut',
+            clipboardData: { setData(mime, data) { if (mime === 'text/plain') cutText = data; } },
+            preventDefault() { cutPrevented = true; },
+        });
+        assert.equal(cutPrevented, true);
+        assert.equal(cutText, fullText);
+        assert.equal(h.clamped, false);
+        assert.equal(h.textarea.value, '');
+        assert.deepEqual(events, [{ kind: 'field_cut', key: 'composer' }]);
+
+        // Unclamped selection leaves native copy/cut untouched.
+        bridge.sync(h, 'composer', 'hello', 0, 0, 5, false);
+        assert.equal(h.clamped, false);
+        events.length = 0;
+        let nativePrevented = false;
+        doc.dispatchEvent({
+            type: 'copy',
+            clipboardData: { setData() {} },
+            preventDefault() { nativePrevented = true; },
+        });
+        assert.equal(nativePrevented, false);
+        assert.deepEqual(events, []);
+    } finally {
+        bridge.destroy(h);
+    }
+});
