@@ -51,6 +51,7 @@ fn raw_action() -> ActionHandler { ActionHandler(Rc::new(|_, _| false)) }
 const SETTER_CASES: &[(&str, fn(), bool)] = &[
     // Direct generic counterparts in `setters.rs`.
     ("on_hover_handler", || drop(el().on_hover_handler(raw_tx())), true),
+    ("chain_on_hover_handler", || drop(el().chain_on_hover_handler(raw_tx())), true),
     ("on_escape_handler", || drop(el().on_escape_handler(raw_tx())), true),
     ("chain_on_escape_handler", || drop(el().chain_on_escape_handler(raw_tx())), true),
     ("on_growth_settled_handler", || drop(el().on_growth_settled_handler(raw_tx())), true),
@@ -80,6 +81,7 @@ const SETTER_CASES: &[(&str, fn(), bool)] = &[
     ("key_layer_handler", || drop(el().key_layer_handler(raw_key())), true),
     ("key_layer_up_handler", || drop(el().key_layer_up_handler(raw_key())), true),
     ("on_drag_handler", || drop(el().on_drag_handler(raw_drag())), true),
+    ("chain_on_drag_handler", || drop(el().chain_on_drag_handler(raw_drag())), true),
     ("on_set_value_handler", || drop(el().on_set_value_handler(raw_value())), true),
     ("on_pointer_move_local_handler", || drop(el().on_pointer_move_local_handler(raw_pointer())), true),
     ("chain_on_pointer_move_local_handler", || drop(el().chain_on_pointer_move_local_handler(raw_pointer())), true),

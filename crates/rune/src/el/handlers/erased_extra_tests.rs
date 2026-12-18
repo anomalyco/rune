@@ -12,11 +12,11 @@ use std::rc::Rc;
 
 use crate::states::States;
 use crate::{
-    A11yActionHandler, Cx, EditLens, El, Env, InputPress, InputPressHandler, Key, KeyEvent, Link,
-    LinkFocusHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, MagnifyEvent, MagnifyHandler, Mods,
-    PhysicalInput, PhysicalInputHandler, PhysicalKeyCode, PointerEvent, PointerHandler,
-    PointerPress, Runtime, StateAccess, TextEdit, TextStyle, Tx, WheelEvent, WheelHandler,
-    col, el, text, text_input,
+    A11yActionHandler, Cx, Drag, DragHandler, EditLens, El, Env, InputPress, InputPressHandler,
+    Key, KeyEvent, Link, LinkFocusHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler,
+    MagnifyEvent, MagnifyHandler, Mods, Phase, PhysicalInput, PhysicalInputHandler,
+    PhysicalKeyCode, PointerEvent, PointerHandler, PointerPress, Runtime, StateAccess, TextEdit,
+    TextStyle, Tx, TxHandler, WheelEvent, WheelHandler, col, el, text, text_input,
 };
 
 fn key_input(key: PhysicalKeyCode) -> PhysicalInput {
@@ -599,4 +599,163 @@ fn chain_on_bool_handlers_runtime_dispatch() {
     assert!(rt.accessibility_action("item", rune_a11y::Action::Click, None));
     rt.frame(0.0);
     assert_eq!(rt.state.log, ["phys1", "w1", "mag1", "a1"]);
+}
+
+#[test]
+fn chain_on_hover_and_drag_zero_alloc_order_reborrow_and_flag_meet() {
+    fn apply(mode: u8, tx: &mut Tx) {
+        match mode {
+            0 => tx.live_only(),
+            1 => tx.local_only(),
+            _ => {}
+        }
+    }
+
+    let hover_h = TxHandler::any(|_| {});
+    let drag_h = DragHandler::any(|_, _| {});
+    let empty = el()
+        .chain_on_hover_handler(hover_h.clone())
+        .chain_on_drag_handler(drag_h.clone());
+    assert!(Rc::ptr_eq(
+        empty.handlers.on_hover.as_ref().expect("hover"),
+        &hover_h.0
+    ));
+    assert!(Rc::ptr_eq(
+        empty.handlers.on_drag.as_ref().expect("drag"),
+        &drag_h.0
+    ));
+    #[cfg(debug_assertions)]
+    {
+        assert!(empty.handlers.sites.hover.is_some());
+        let first = el().on_hover_handler(hover_h);
+        let first_site = first.handlers.sites.hover.expect("first hover site");
+        let chained = first.chain_on_hover_handler(TxHandler::any(|_| {}));
+        assert_eq!(chained.handlers.sites.hover, Some(first_site));
+    }
+
+    let mut drag = Drag {
+        phase: Phase::Move,
+        x: 12.0,
+        y: 4.0,
+        w: 100.0,
+        h: 20.0,
+        start_x: 0.0,
+        start_y: 4.0,
+        dx: 12.0,
+        dy: 0.0,
+        data: 0.0,
+        data_xy: [0.0; 2],
+        data_rect: [0.0; 4],
+        clicks: 1,
+        cancelled: false,
+        escaped: false,
+        rtl: false,
+        touch: false,
+        window: [12.0, 4.0],
+        screen: None,
+        edge: None,
+        press_mods: Mods::default(),
+        velocity: [0.0; 2],
+        time: 0.0,
+        frame_id: 0,
+        telemetry: Default::default(),
+    };
+
+    for (first, second, want_live, want_local) in [
+        (0, 0, true, false),
+        (0, 1, false, true),
+        (0, 2, false, false),
+        (1, 0, false, true),
+        (1, 1, false, true),
+        (1, 2, false, false),
+        (2, 0, false, false),
+        (2, 1, false, false),
+        (2, 2, false, false),
+    ] {
+        let log: Rc<RefCell<Vec<&'static str>>> = Rc::default();
+        let (h1, h2, d1, d2) = (
+            Rc::clone(&log),
+            Rc::clone(&log),
+            Rc::clone(&log),
+            Rc::clone(&log),
+        );
+        let node = el()
+            .on_hover_handler(TxHandler::new(move |_: &mut (), tx| {
+                h1.borrow_mut().push("h1");
+                apply(first, tx);
+            }))
+            .chain_on_hover_handler(TxHandler::from_erased(move |_, tx| {
+                h2.borrow_mut().push("h2");
+                apply(second, tx);
+            }))
+            .on_drag_handler(DragHandler::new(move |_: &mut (), _, tx| {
+                d1.borrow_mut().push("d1");
+                apply(first, tx);
+            }))
+            .chain_on_drag_handler(DragHandler::from_erased(move |_, _, tx| {
+                d2.borrow_mut().push("d2");
+                apply(second, tx);
+            }));
+
+        let (mut s, mut tx) = ((), Tx::default());
+        (node.handlers.on_hover.as_ref().expect("chained hover"))(States::one(&mut s), &mut tx);
+        assert_eq!((tx.live_only, tx.local_only), (want_live, want_local));
+
+        let mut tx = Tx::default();
+        (node.handlers.on_drag.as_ref().expect("chained drag"))(
+            States::one(&mut s),
+            &mut drag,
+            &mut tx,
+        );
+        assert_eq!((tx.live_only, tx.local_only), (want_live, want_local));
+        assert_eq!(*log.borrow(), ["h1", "h2", "d1", "d2"]);
+    }
+
+    #[derive(Default)]
+    struct StateA {
+        order: Vec<&'static str>,
+    }
+    #[derive(Default)]
+    struct StateB {
+        order: Vec<&'static str>,
+    }
+    let shared: Rc<RefCell<Vec<&'static str>>> = Rc::default();
+    let (s1, s2, s3, s4) = (
+        Rc::clone(&shared),
+        Rc::clone(&shared),
+        Rc::clone(&shared),
+        Rc::clone(&shared),
+    );
+    let node = el()
+        .on_hover_handler(TxHandler::new(move |a: &mut StateA, _| {
+            a.order.push("ha");
+            s1.borrow_mut().push("ha");
+        }))
+        .chain_on_hover_handler(TxHandler::new(move |b: &mut StateB, _| {
+            b.order.push("hb");
+            s2.borrow_mut().push("hb");
+        }))
+        .on_drag_handler(DragHandler::new(move |a: &mut StateA, d, _| {
+            d.data = 42.0;
+            a.order.push("da");
+            s3.borrow_mut().push("da");
+        }))
+        .chain_on_drag_handler(DragHandler::new(move |b: &mut StateB, d, _| {
+            assert_eq!(d.data, 42.0);
+            d.data = 99.0;
+            b.order.push("db");
+            s4.borrow_mut().push("db");
+        }));
+
+    let (mut a, mut b, mut tx) = (StateA::default(), StateB::default(), Tx::default());
+    (node.handlers.on_hover.as_ref().expect("hover"))(States::two(&mut a, &mut b), &mut tx);
+    (node.handlers.on_drag.as_ref().expect("drag"))(
+        States::two(&mut a, &mut b),
+        &mut drag,
+        &mut tx,
+    );
+    assert_eq!(drag.data, 99.0);
+    assert_eq!(*shared.borrow(), ["ha", "hb", "da", "db"]);
+    assert_eq!(a.order, ["ha", "da"]);
+    assert_eq!(b.order, ["hb", "db"]);
 }

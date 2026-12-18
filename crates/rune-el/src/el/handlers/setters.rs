@@ -4,8 +4,8 @@
 use std::rc::Rc;
 
 use crate::el::{
-    A11yActionFn, CustomA11yAction, El, InputKeyFn, LayoutTxFn, ModalSpec, PointerFn, PressFn,
-    RoleTag, SwipeEdge, Tx, WindowFocusFn,
+    A11yActionFn, CustomA11yAction, DragFn, El, InputKeyFn, LayoutTxFn, ModalSpec, PointerFn,
+    PressFn, RoleTag, SwipeEdge, Tx, WindowFocusFn,
 };
 use crate::input::canvas_input::{MagnifyFn, TouchFn, WheelFn};
 use crate::input::physical_input::Handler as PhysicalInputFn;
@@ -72,6 +72,7 @@ macro_rules! define_took_chain_fns {
 
 define_void_chain_fns! {
     fn chain_bool_fn(WindowFocusFn; value);
+    fn chain_drag_fn(DragFn; drag);
     fn chain_layout_fn(LayoutTxFn; rect);
     fn chain_pointer_fn(PointerFn; event);
 }
@@ -216,6 +217,12 @@ impl El {
 
         /// [`El::on_hover`] accepting a pre-erased [`TxHandler`] without an extra `Rc`.
         [@iso handlers_tracked(hover)] on_hover_handler(handler: TxHandler) => on_hover;
+        /// Like [`El::on_hover_handler`], preserving any previously installed hover handler.
+        ///
+        /// Moves `handler`'s `Rc` directly into the slot with zero allocation when empty; otherwise
+        /// chains after the previously installed handler, reborrowing state and meeting
+        /// `Tx::live_only` / `Tx::local_only` flags.
+        [@iso chain_handlers_tracked(hover, chain_press_fn)] chain_on_hover_handler(handler: TxHandler) => on_hover;
         /// [`El::on_drag_start`] accepting a pre-erased [`TxHandler`] without an extra `Rc`.
         [handlers] on_drag_start_handler(handler: TxHandler) => on_drag_start;
         /// [`El::on_escape`] accepting a pre-erased [`TxHandler`] without an extra `Rc`.
@@ -353,6 +360,12 @@ impl El {
 
         /// [`El::on_drag`] accepting a pre-erased [`DragHandler`] without an extra `Rc`.
         [@iso handlers] on_drag_handler(handler: DragHandler) => on_drag;
+        /// Like [`El::on_drag_handler`], preserving any previously installed drag handler.
+        ///
+        /// Moves `handler`'s `Rc` directly into the slot with zero allocation when empty; otherwise
+        /// chains after the previously installed handler with the same `&mut Drag` (including
+        /// scratch fields), reborrowing state and meeting `Tx::live_only` / `Tx::local_only` flags.
+        [@iso chain_handlers(chain_drag_fn)] chain_on_drag_handler(handler: DragHandler) => on_drag;
         /// [`El::on_layout_tx`] accepting a pre-erased [`LayoutHandler`] without an extra `Rc`.
         [handlers_tracked(layout)] on_layout_handler(handler: LayoutHandler) => on_layout;
         /// [`El::chain_on_layout_tx`] accepting a pre-erased [`LayoutHandler`].

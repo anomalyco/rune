@@ -354,8 +354,8 @@ impl TabStrip {
                     if let Some(slop) = drag_threshold {
                         tab_el = tab_el.click_slop(slop).drag_threshold(slop);
                     }
-                    tab_el =
-                        tab_el.on_drag_handler(DragHandler::from_erased(move |mut s, drag, tx| {
+                    tab_el = tab_el
+                        .chain_on_drag_handler(DragHandler::from_erased(move |mut s, drag, tx| {
                             let commit = {
                                 let state = lens(s.reborrow());
                                 if let Some(slop) = drag_threshold {

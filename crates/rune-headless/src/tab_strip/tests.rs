@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use rune::{Cx, El, Env, Key, KeyEvent, Mods, Orientation, Runtime, row, text};
+use rune::{Cx, Drag, El, Env, Key, KeyEvent, Mods, Orientation, Phase, Runtime, row, text};
 
 use super::*;
 
@@ -791,4 +791,72 @@ fn tab_strip_item_pitch_ignores_non_finite_and_disabled_close_button_is_disabled
     rt.pointer_up(cx, cy);
     rt.frame(0.016);
     assert_eq!(rt.state.closes, 0);
+}
+
+#[test]
+fn tab_strip_chains_caller_on_drag_with_reorder() {
+    #[derive(Default)]
+    struct App {
+        drag: TabDragState,
+        events: Vec<&'static str>,
+        reorders: Vec<(usize, usize)>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        TabStrip::new("drag")
+            .selected(0)
+            .default_pitch(80.0)
+            .drag_state(&s.drag, |a: &mut App| &mut a.drag)
+            .tab(TabStripItem::new("a", "Alpha"))
+            .tab(TabStripItem::new("b", "Beta"))
+            .render_tab(|st| {
+                row()
+                    .size(80.0, 28.0)
+                    .on_drag(|a: &mut App, d: &mut Drag, _| {
+                        let tag = match d.phase {
+                            Phase::Down => "caller-down",
+                            Phase::Move if !a.drag.is_dragging() => "caller-move-before-builder",
+                            Phase::Move => "caller-move",
+                            Phase::Up => "caller-up",
+                        };
+                        a.events.push(tag);
+                    })
+                    .child(text(st.label))
+            })
+            .on_reorder(|a: &mut App, from, to| {
+                a.reorders.push((from, to));
+                a.events.push("builder-reorder");
+            })
+            .build()
+    }
+
+    let mut rt = Runtime::new(App::default(), view, (240.0, 40.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let r0 = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("drag-tab-0"))
+        .expect("tab 0")
+        .rect;
+    let (cx, cy) = (r0[0] + r0[2] * 0.5, r0[1] + r0[3] * 0.5);
+    rt.pointer_move(cx, cy);
+    rt.frame(0.016);
+    rt.pointer_down(cx, cy);
+    rt.frame(0.032);
+    rt.pointer_move(cx + 60.0, cy);
+    rt.frame(0.048);
+    assert!(rt.state.drag.is_dragging());
+    assert_eq!(rt.state.drag.target_index(), Some(1));
+    rt.pointer_up(cx + 60.0, cy);
+    rt.frame(0.064);
+    assert_eq!(rt.state.reorders, [(0, 1)]);
+    assert_eq!(
+        rt.state.events,
+        [
+            "caller-down",
+            "caller-move-before-builder",
+            "caller-up",
+            "builder-reorder"
+        ]
+    );
 }

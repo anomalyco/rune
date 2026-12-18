@@ -116,6 +116,7 @@ pub(crate) use {
 ///
 /// Fits every `El` slot backed by that signature (`on_press`, `set_on_press`, `chain_on_press`,
 /// `on_background_press`, `on_double_press`, `on_middle_press`, `on_hover_handler`,
+/// `chain_on_hover_handler`,
 /// `on_drag_start_handler`, `on_escape_handler`, `on_mount_handler`, `on_unmount_handler`,
 /// `on_growth_settled_handler`, `on_focus_lost_handler`, `on_submit_handler`,
 /// `chain_on_submit_handler`, `on_input_change_handler`, `chain_on_input_change_handler`,
@@ -390,7 +391,7 @@ define_erased_handler! {
 
     /// Opaque, cheaply cloneable single-`Rc` handler with signature `(&mut S, &mut Drag, &mut Tx)`.
     ///
-    /// Fits `on_drag_handler` and `on_edge_drag_handler`.
+    /// Fits `on_drag_handler`, `chain_on_drag_handler`, and `on_edge_drag_handler`.
     "a" DragHandler(DragFn): fn(drag: &mut Drag, tx: &mut Tx);
 
     /// Opaque, cheaply cloneable single-`Rc` handler with signature `(&mut S, [f32; 4], &mut Tx)`.
