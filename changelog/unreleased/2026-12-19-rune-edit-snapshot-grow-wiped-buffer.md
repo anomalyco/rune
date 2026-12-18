@@ -1,0 +1,1 @@
+- Grow wiped, cleared non-secure `TextEdit` view-snapshot buffers (`capacity >= 1 MiB` and raw shortfall `text.len() - old_cap <= 256 KiB`) via `String::reserve_exact` after the existing full-capacity volatile wipe instead of allocating a separate replacement `String`, avoiding simultaneous double-buffering on the first growing edits of large pooled `TextArea`s.

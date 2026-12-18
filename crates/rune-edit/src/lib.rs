@@ -527,10 +527,11 @@ impl TextEdit {
             quote_style,
             drag_anchor: _,
         } = self;
-        let should_shrink =
-            dst.text.capacity() > 65_536 && dst.text.capacity() > text.len().saturating_mul(4);
-        let should_grow = dst.text.capacity() < text.len();
+        let old_cap = dst.text.capacity();
+        let should_shrink = old_cap > 65_536 && old_cap > text.len().saturating_mul(4);
+        let should_grow = old_cap < text.len();
         let certified_hash = if should_shrink || should_grow {
+            let grow_wiped = secure::can_grow_wiped_snapshot(should_grow, dst.text.is_empty(), old_cap, text.len());
             wipe(&mut dst.text);
             let next_cap = if text.is_empty() {
                 0
@@ -541,15 +542,15 @@ impl TextEdit {
             } else {
                 text.len().saturating_mul(2).max(64)
             };
-            let mut next = String::with_capacity(next_cap);
-            let hash = if should_certify {
-                Some(copy_and_hash_str(text, &mut next))
+            if grow_wiped {
+                dst.text.reserve_exact(next_cap);
+                if should_certify { Some(copy_and_hash_str(text, &mut dst.text)) } else { dst.text.push_str(text); None }
             } else {
-                next.push_str(text);
-                None
-            };
-            dst.text = next;
-            hash
+                let mut next = String::with_capacity(next_cap);
+                let hash = if should_certify { Some(copy_and_hash_str(text, &mut next)) } else { next.push_str(text); None };
+                dst.text = next;
+                hash
+            }
         } else {
             dst.text.clear();
             if should_certify {
