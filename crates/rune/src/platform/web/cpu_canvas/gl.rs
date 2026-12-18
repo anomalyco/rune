@@ -233,20 +233,26 @@ impl CpuCanvas {
         if matches!(self.backend, Backend::Canvas2d { .. }) {
             return true;
         }
-        let Some(over) = self.over.as_ref() else {
+        let created = self.over.as_ref().and_then(|over| {
+            let next = create_underlay_canvas(&self.canvas, over, w, h)?;
+            let Some(ctx) = create_2d_context(&next, self.transparent) else {
+                next.set_width(0);
+                next.set_height(0);
+                return None;
+            };
+            if !self.insert_underlay_before_current(&next) {
+                next.set_width(0);
+                next.set_height(0);
+                return None;
+            }
+            Some((next, ctx))
+        });
+        let Some((next, ctx)) = created else {
+            if disable_gl || self.is_gl_lost() {
+                self.dispose_gl_if_active();
+            }
             return false;
         };
-        let Some(next) = create_underlay_canvas(&self.canvas, over, w, h) else {
-            return false;
-        };
-        let Some(ctx) = create_2d_context(&next, self.transparent) else {
-            return false;
-        };
-        if !self.insert_underlay_before_current(&next) {
-            next.set_width(0);
-            next.set_height(0);
-            return false;
-        }
         let old = std::mem::replace(&mut self.canvas, next);
         if let Backend::WebGl2(gl) =
             std::mem::replace(&mut self.backend, Backend::Canvas2d { ctx, image: None })

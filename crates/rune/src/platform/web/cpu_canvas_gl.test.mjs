@@ -7,7 +7,6 @@ import {
     createGlUploader,
     disposeGlUploader,
     isGlLost,
-    releaseGlTexture,
     uploadGlRects,
 } from './cpu_canvas_gl.js';
 
@@ -296,7 +295,7 @@ test('uploadGlRects allocates immutable RGBA8 texture, forces full upload on all
     assert.equal(badGl._inspect().loseContextCalls, 1, 'healthy context still gets loseContext() on dispose');
 });
 
-test('uploadGlRects copies SharedArrayBuffer views into grow-only non-shared scratch', () => {
+test('uploadGlRects copies SharedArrayBuffer views into non-shared scratch and shrinks on resize', () => {
     const gl = makeMockGl();
     const state = createGlUploader(makeMockCanvas(gl), false);
     const sab = new SharedArrayBuffer(4 * 4 * 4);
@@ -310,26 +309,33 @@ test('uploadGlRects copies SharedArrayBuffer views into grow-only non-shared scr
     assert.equal(gl._inspect().uploads[0].src.buffer instanceof SharedArrayBuffer, false);
     assert.deepEqual(gl._inspect().texData, new Uint8Array(view));
 
-    // Smaller follow-up upload reuses the existing scratch buffer without shrinking.
+    // Smaller dirty rect at the same canvas size reuses the existing scratch buffer.
     assert.equal(uploadGlRects(state, view, 4, 4, new Uint32Array([1, 1, 2, 1]), false), true);
     assert.equal(state.scratch.buffer, firstScratch.buffer);
     assert.equal(state.scratch.byteLength, 4 * 4 * 4);
+
+    // Shrinking the canvas releases the oversized scratch buffer and reallocates to the smaller size.
+    const smallSab = new SharedArrayBuffer(2 * 2 * 4);
+    const smallView = new Uint8Array(smallSab);
+    smallView.fill(9);
+    assert.equal(uploadGlRects(state, smallView, 2, 2, new Uint32Array(0), false), true);
+    assert.ok(state.scratch instanceof Uint8Array);
+    assert.notEqual(state.scratch.buffer, firstScratch.buffer);
+    assert.equal(state.scratch.byteLength, 2 * 2 * 4);
+    assert.deepEqual(gl._inspect().texData, new Uint8Array(smallView));
+
+    // Shrinking further with a non-shared view drops scratch completely.
+    const tiny = new Uint8Array(1 * 1 * 4).fill(5);
+    assert.equal(uploadGlRects(state, tiny, 1, 1, new Uint32Array(0), false), true);
+    assert.equal(state.scratch, null);
 });
 
-test('releaseGlTexture, webglcontextlost, and disposeGlUploader clean up cleanly and idempotently', () => {
+test('webglcontextlost and disposeGlUploader clean up cleanly and idempotently', () => {
     const gl = makeMockGl();
     const canvas = makeMockCanvas(gl);
     const state = createGlUploader(canvas, false);
     const buf = new Uint8Array(2 * 2 * 4).fill(42);
     assert.equal(uploadGlRects(state, buf, 2, 2, new Uint32Array(0), true), true);
-
-    releaseGlTexture(state);
-    assert.equal(state.tex, null);
-    assert.equal(state.texW, 0);
-    assert.equal(gl._inspect().deleted.textures.length, 1);
-
-    // Re-allocates cleanly after release.
-    assert.equal(uploadGlRects(state, buf, 2, 2, new Uint32Array(0), false), true);
     assert.ok(state.tex);
 
     // webglcontextlost prevents default and causes uploadGlRects to return false.

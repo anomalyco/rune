@@ -213,6 +213,9 @@ export function uploadGlRects(state, bgraBytes, width, height, rects, fullUpload
 
     try {
         if (needAlloc) {
+            if (state.scratch && state.scratch.byteLength > fullBytes) {
+                state.scratch = null;
+            }
             if (state.maxTex > 0 && (width > state.maxTex || height > state.maxTex)) {
                 return false;
             }
@@ -311,17 +314,6 @@ export function uploadGlRects(state, bgraBytes, width, height, rects, fullUpload
         }
         return false;
     }
-}
-
-export function releaseGlTexture(state) {
-    if (!state || !state.gl) return;
-    if (state.tex) {
-        try { state.gl.deleteTexture(state.tex); } catch {}
-        state.tex = null;
-    }
-    state.texW = 0;
-    state.texH = 0;
-    state.scratch = null;
 }
 
 export function disposeGlUploader(state, canvas) {
