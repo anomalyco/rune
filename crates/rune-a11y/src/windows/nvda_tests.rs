@@ -571,3 +571,373 @@ fn uia_document_exposes_distant_offscreen_rows_as_offscreen_and_preserves_scroll
         .collect();
     assert_eq!(vis_texts, vec!["R2"]);
 }
+
+#[test]
+fn document_and_terminal_omit_value_pattern_while_single_line_input_and_link_keep_it() {
+    let mut doc = box_node(Role::Document, vec![NodeId(2)]);
+    doc.set_label("A11y 25-Turn Benchmark — Timeline");
+    let p = box_node(Role::Paragraph, vec![NodeId(3)]);
+    let run = text_run("Prompt 1 of 25: giant body text");
+
+    let web = box_node(Role::RootWebArea, vec![NodeId(5)]);
+    let web_run = text_run("Web content");
+
+    let term = box_node(Role::Terminal, vec![NodeId(7)]);
+    let term_run = text_run("$ ls");
+
+    let mut input = box_node(Role::TextInput, vec![NodeId(9)]);
+    input.set_label("Search");
+    let input_run = text_run("hello");
+
+    let mut link = box_node(Role::Link, vec![]);
+    link.set_label("Example Link");
+    link.set_url("https://example.com");
+
+    let root = box_node(
+        Role::Window,
+        vec![NodeId(1), NodeId(4), NodeId(6), NodeId(8), NodeId(10)],
+    );
+    let ctx = make_context(
+        vec![
+            (NodeId(0), root),
+            (NodeId(1), doc),
+            (NodeId(2), p),
+            (NodeId(3), run),
+            (NodeId(4), web),
+            (NodeId(5), web_run),
+            (NodeId(6), term),
+            (NodeId(7), term_run),
+            (NodeId(8), input),
+            (NodeId(9), input_run),
+            (NodeId(10), link),
+        ],
+        Some("Rune"),
+    );
+
+    for (raw, label) in [(1, "Document"), (4, "RootWebArea"), (6, "Terminal")] {
+        let el = ctx
+            .get_or_create_platform_node(NodeId(raw))
+            .unwrap()
+            .into_simple();
+        // SAFETY: in-process COM provider call in unit test.
+        let vp = unsafe { test_client::get_pattern_provider(&el, UIA_ValuePatternId) }.unwrap();
+        assert!(vp.is_none(), "{label} must not expose ValuePattern");
+        let direct: ComPtr<super::com::IValueProvider> = el.cast().unwrap();
+        let (mut bstr_out, mut ro_out, ok_w) = (ptr::null(), 0i32, [b'x' as u16, 0]);
+        // SAFETY: in-process COM provider calls in unit test.
+        unsafe {
+            assert_eq!(
+                (direct.vtbl().Value)(direct.as_raw(), &mut bstr_out),
+                super::util::not_supported(),
+                "{label} direct Value"
+            );
+            assert_eq!(
+                (direct.vtbl().IsReadOnly)(direct.as_raw(), &mut ro_out),
+                super::util::not_supported(),
+                "{label} direct IsReadOnly"
+            );
+            assert_eq!(
+                test_client::value_set_value(&direct, ok_w.as_ptr()),
+                Err(super::util::not_supported()),
+                "{label} direct SetValue"
+            );
+        }
+        // SAFETY: in-process COM provider call in unit test.
+        let tp = unsafe { test_client::get_pattern_provider(&el, UIA_TextPatternId) }.unwrap();
+        assert!(tp.is_some(), "{label} must keep TextPattern");
+    }
+    let doc_el = ctx
+        .get_or_create_platform_node(NodeId(1))
+        .unwrap()
+        .into_simple();
+    assert_eq!(
+        prop_bstr(&doc_el, UIA_NamePropertyId),
+        "A11y 25-Turn Benchmark — Timeline"
+    );
+
+    for (raw, label) in [(8, "TextInput"), (10, "Link")] {
+        let el = ctx
+            .get_or_create_platform_node(NodeId(raw))
+            .unwrap()
+            .into_simple();
+        // SAFETY: in-process COM provider call in unit test.
+        let vp = unsafe { test_client::get_pattern_provider(&el, UIA_ValuePatternId) }.unwrap();
+        assert!(vp.is_some(), "{label} must keep ValuePattern");
+    }
+}
+
+#[test]
+fn browse_mode_range_from_child_for_textless_link_and_button_is_non_collapsed() {
+    use rune_win32::Win32::System::Ole::{SafeArrayGetLBound, SafeArrayGetUBound};
+
+    use super::com::ITextRangeProvider;
+
+    let mut doc = box_node(Role::Document, vec![NodeId(2), NodeId(5), NodeId(7)]);
+    doc.set_author_id("doc");
+
+    // Paragraph with a text run and a sibling textless inline hyperlink (matching rune-runtime-a11y).
+    let mut b2 = box_node(Role::Label, vec![NodeId(3), NodeId(4)]);
+    b2.set_author_id("b2");
+    let b2_run = text_run("See Example Link here.");
+    let mut link = box_node(Role::Link, vec![]);
+    link.set_author_id("link-1");
+    link.set_label("Example Link");
+    link.set_url("https://example.com");
+
+    // Two consecutive textless icon-only buttons at the same insertion point (Copy / Fork).
+    let mut copy_btn = box_node(Role::Button, vec![]);
+    copy_btn.set_author_id("copy-1");
+    copy_btn.set_label("Copy message (1)");
+    let mut fork_btn = box_node(Role::Button, vec![]);
+    fork_btn.set_author_id("fork-1");
+    fork_btn.set_label("Fork from here (1)");
+
+    let mut next_p = box_node(Role::Paragraph, vec![NodeId(8)]);
+    next_p.set_author_id("next");
+    let next_run = text_run("Next line");
+
+    let footer = box_node(Role::Group, vec![NodeId(6), NodeId(9)]);
+    let root = box_node(Role::Window, vec![NodeId(1)]);
+    let ctx = make_context(
+        vec![
+            (NodeId(0), root),
+            (NodeId(1), doc),
+            (NodeId(2), b2),
+            (NodeId(3), b2_run),
+            (NodeId(4), link),
+            (NodeId(5), footer),
+            (NodeId(6), copy_btn),
+            (NodeId(9), fork_btn),
+            (NodeId(7), next_p),
+            (NodeId(8), next_run),
+        ],
+        Some("Rune"),
+    );
+
+    let doc_el = ctx
+        .get_or_create_platform_node(NodeId(1))
+        .unwrap()
+        .into_simple();
+    // SAFETY: in-process COM provider call in unit test.
+    let tp: ComPtr<ITextProvider> = unsafe {
+        test_client::get_pattern_provider(&doc_el, UIA_TextPatternId)
+            .unwrap()
+            .unwrap()
+            .cast()
+            .unwrap()
+    };
+
+    // DocumentRange text stays clean (no injected U+FFFC between blocks).
+    // SAFETY: in-process COM provider call in unit test.
+    let doc_r = unsafe { test_client::document_range(&tp) }.unwrap();
+    // SAFETY: in-process COM provider call in unit test.
+    assert_eq!(
+        unsafe { test_client::range_get_text(&doc_r, -1) }
+            .unwrap()
+            .to_string_lossy(),
+        "See Example Link here.\nNext line"
+    );
+
+    let rfc = |id: u64| -> ComPtr<ITextRangeProvider> {
+        let el = ctx
+            .get_or_create_platform_node(NodeId(id))
+            .unwrap()
+            .into_simple();
+        let mut raw = ptr::null_mut();
+        // SAFETY: in-process COM provider call in unit test.
+        unsafe { (tp.vtbl().RangeFromChild)(tp.as_raw(), el.as_raw(), &mut raw) }
+            .ok()
+            .unwrap();
+        // SAFETY: `RangeFromChild` returns an owned `ITextRangeProvider`.
+        unsafe { ComPtr::<ITextRangeProvider>::from_raw(raw) }.unwrap()
+    };
+    let enclosing = |r: &ComPtr<ITextRangeProvider>| -> String {
+        let mut raw = ptr::null_mut();
+        // SAFETY: in-process COM provider call in unit test.
+        unsafe { (r.vtbl().GetEnclosingElement)(r.as_raw(), &mut raw) }
+            .ok()
+            .unwrap();
+        // SAFETY: `GetEnclosingElement` returns an owned `IRawElementProviderSimple`.
+        let el = unsafe { ComPtr::<IRawElementProviderSimple>::from_raw(raw) }.unwrap();
+        prop_bstr(&el, UIA_AutomationIdPropertyId)
+    };
+    let assert_no_children = |r: &ComPtr<ITextRangeProvider>| {
+        let mut sa = ptr::null_mut();
+        // SAFETY: in-process COM provider call in unit test.
+        unsafe { (r.vtbl().GetChildren)(r.as_raw(), &mut sa) }
+            .ok()
+            .unwrap();
+        assert!(!sa.is_null());
+        let (mut lb, mut ub) = (0i32, -1i32);
+        // SAFETY: owned SAFEARRAY returned by `GetChildren`.
+        unsafe {
+            HResult(SafeArrayGetLBound(sa, 1, &mut lb)).ok().unwrap();
+            HResult(SafeArrayGetUBound(sa, 1, &mut ub)).ok().unwrap();
+            HResult(SafeArrayDestroy(sa)).ok().unwrap();
+        }
+        assert!(ub < lb, "embedded leaf must return empty children array");
+    };
+
+    let r_link = rfc(4);
+    let r_copy = rfc(6);
+    let r_fork = rfc(9);
+    let r_b2 = rfc(2);
+    let r_next = rfc(7);
+
+    for (r, aid) in [
+        (&r_link, "link-1"),
+        (&r_copy, "copy-1"),
+        (&r_fork, "fork-1"),
+    ] {
+        // Non-collapsed 1-cell U+FFFC range so NVDA UIAWebTextInfo does not report "blank".
+        // SAFETY: in-process COM provider calls in unit test.
+        unsafe {
+            assert_eq!(
+                test_client::range_compare_endpoints(
+                    r,
+                    TextPatternRangeEndpoint_Start,
+                    r,
+                    TextPatternRangeEndpoint_End,
+                )
+                .unwrap(),
+                -1,
+                "{aid} must not be collapsed"
+            );
+            assert_eq!(
+                test_client::range_get_text(r, -1)
+                    .unwrap()
+                    .to_string_lossy(),
+                "\u{FFFC}"
+            );
+            assert_eq!(
+                test_client::range_get_text(r, 0).unwrap().to_string_lossy(),
+                ""
+            );
+        }
+        assert_eq!(enclosing(r), aid);
+        assert_no_children(r);
+
+        // Collapsing and expanding to Character/Line preserves the embedded element (for Enter/NVDA+Up).
+        let mut cloned_raw = ptr::null_mut();
+        // SAFETY: in-process COM provider calls in unit test.
+        unsafe {
+            (r.vtbl().Clone)(r.as_raw(), &mut cloned_raw).ok().unwrap();
+            let cloned = ComPtr::<ITextRangeProvider>::from_raw(cloned_raw).unwrap();
+            test_client::range_move_endpoint_by_range(
+                &cloned,
+                TextPatternRangeEndpoint_End,
+                &cloned,
+                TextPatternRangeEndpoint_Start,
+            )
+            .unwrap();
+            assert_eq!(
+                test_client::range_compare_endpoints(
+                    &cloned,
+                    TextPatternRangeEndpoint_Start,
+                    &cloned,
+                    TextPatternRangeEndpoint_End,
+                )
+                .unwrap(),
+                0
+            );
+            assert_eq!(
+                test_client::range_get_text(&cloned, -1)
+                    .unwrap()
+                    .to_string_lossy(),
+                ""
+            );
+            assert_eq!(enclosing(&cloned), aid);
+
+            test_client::range_expand_to_enclosing_unit(&cloned, TextUnit_Character).unwrap();
+            assert_eq!(
+                test_client::range_get_text(&cloned, -1)
+                    .unwrap()
+                    .to_string_lossy(),
+                "\u{FFFC}"
+            );
+            assert_eq!(enclosing(&cloned), aid);
+            test_client::range_expand_to_enclosing_unit(&cloned, TextUnit_Line).unwrap();
+            assert_eq!(enclosing(&cloned), aid);
+
+            // Moving forward 1 line exits cleanly to the following text line.
+            let mut moved = 0i32;
+            (cloned.vtbl().Move)(cloned.as_raw(), TextUnit_Line, 1, &mut moved)
+                .ok()
+                .unwrap();
+            assert_eq!(moved, 1);
+            assert_eq!(
+                test_client::range_get_text(&cloned, -1)
+                    .unwrap()
+                    .to_string_lossy(),
+                "Next line"
+            );
+        }
+    }
+
+    // Strict total order: b2.Start < link < copy < fork < next.Start.
+    // SAFETY: in-process COM provider calls in unit test.
+    unsafe {
+        assert_eq!(
+            test_client::range_compare_endpoints(
+                &r_b2,
+                TextPatternRangeEndpoint_Start,
+                &r_link,
+                TextPatternRangeEndpoint_Start,
+            )
+            .unwrap(),
+            -1
+        );
+        assert_eq!(
+            test_client::range_compare_endpoints(
+                &r_link,
+                TextPatternRangeEndpoint_End,
+                &r_copy,
+                TextPatternRangeEndpoint_Start,
+            )
+            .unwrap(),
+            -1
+        );
+        assert_eq!(
+            test_client::range_compare_endpoints(
+                &r_copy,
+                TextPatternRangeEndpoint_End,
+                &r_fork,
+                TextPatternRangeEndpoint_Start,
+            )
+            .unwrap(),
+            -1
+        );
+        assert_eq!(
+            test_client::range_compare_endpoints(
+                &r_fork,
+                TextPatternRangeEndpoint_End,
+                &r_next,
+                TextPatternRangeEndpoint_Start,
+            )
+            .unwrap(),
+            -1
+        );
+    }
+
+    // Removing the embedded child marks its range stale with UIA_E_ELEMENTNOTAVAILABLE.
+    let mut handler = AdapterChangeHandler::new(&ctx);
+    let mut tree = ctx.write_tree();
+    let mut updated_doc = box_node(Role::Document, vec![NodeId(2), NodeId(7)]);
+    updated_doc.set_author_id("doc");
+    tree.apply_update(
+        TreeUpdate {
+            nodes: vec![(NodeId(1), updated_doc)],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+            kind: UpdateKind::Incremental,
+        },
+        &mut handler,
+    );
+    drop(tree);
+    let mut stale_enc = ptr::null_mut();
+    // SAFETY: in-process COM provider call in unit test.
+    let hr = unsafe { (r_copy.vtbl().GetEnclosingElement)(r_copy.as_raw(), &mut stale_enc) };
+    assert_eq!(hr, element_not_available());
+    assert!(stale_enc.is_null());
+}

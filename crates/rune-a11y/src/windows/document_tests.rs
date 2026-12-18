@@ -345,22 +345,37 @@ fn range_from_child_handles_textless_and_rejects_invalid_targets() {
     let other_ctx = rich_doc_context();
     let tp = text_provider_of(&ctx, NodeId(1));
 
-    // Textless embedded image -> degenerate range anchored at the start of following `list` text.
+    // Textless embedded image -> non-collapsed 1-cell `U+FFFC` range strictly before `list` text.
     let r_img = range_from_child_raw(&tp, simple_of(&ctx, NodeId(9)).as_raw()).unwrap();
     let r_list = range_from_child_raw(&tp, simple_of(&ctx, NodeId(10)).as_raw()).unwrap();
-    assert_eq!(range_text(&r_img), "");
-    // SAFETY: in-process COM call in unit test.
+    assert_eq!(range_text(&r_img), "\u{FFFC}");
+    assert_eq!(enclosing_id(&r_img), "img");
+    assert!(child_ids(&r_img).is_empty());
+    // SAFETY: in-process COM calls in unit test.
     assert_eq!(
         unsafe {
             test_client::range_compare_endpoints(
                 &r_img,
                 TextPatternRangeEndpoint_Start,
+                &r_img,
+                TextPatternRangeEndpoint_End,
+            )
+        }
+        .unwrap(),
+        -1
+    );
+    // SAFETY: in-process COM call in unit test.
+    assert_eq!(
+        unsafe {
+            test_client::range_compare_endpoints(
+                &r_img,
+                TextPatternRangeEndpoint_End,
                 &r_list,
                 TextPatternRangeEndpoint_Start,
             )
         }
         .unwrap(),
-        0
+        -1
     );
 
     // Embedded `TextInput` boundary -> degenerate range (does not include `"edit"`).
@@ -787,8 +802,8 @@ fn empty_document_exposes_text_pattern_and_single_selection() {
     // SAFETY: in-process COM provider call in unit test.
     unsafe { test_client::range_expand_to_enclosing_unit(&r, TextUnit_Character) }.unwrap();
     let r_btn = range_from_child_raw(&tp, simple_of(&ctx, NodeId(2)).as_raw()).unwrap();
-    assert_eq!(range_text(&r_btn), "");
-    assert_eq!(enclosing_id(&r_btn), "empty");
+    assert_eq!(range_text(&r_btn), "\u{FFFC}");
+    assert_eq!(enclosing_id(&r_btn), "btn");
 
     let mut sel_sa = ptr::null_mut();
     // SAFETY: in-process COM call in unit test.

@@ -23,17 +23,14 @@ use super::util::{element_not_available, invalid_arg};
 #[derive(Clone, PartialEq)]
 pub(crate) enum State {
     Runs(WeakRange),
-    Long {
-        node: NodeId,
-        start: usize,
-        end: usize,
-    },
+    Long { node: NodeId, start: usize, end: usize },
+    Mixed { root: NodeId, start: super::embedded::DocEndpoint, end: super::embedded::DocEndpoint, empty_runs: bool },
 }
 
 pub(crate) fn runs(state: &State) -> ComResult<&WeakRange> {
     match state {
         State::Runs(range) => Ok(range),
-        State::Long { .. } => Err(invalid_arg()),
+        State::Long { .. } | State::Mixed { .. } => Err(invalid_arg()),
     }
 }
 
@@ -199,24 +196,22 @@ fn clamp_long_endpoints(
     Ok((s, e))
 }
 
-fn validate_live_range(tree: &A11yTree, state: &State) -> ComResult<()> {
+pub(crate) fn validate_live_range(tree: &A11yTree, state: &State) -> ComResult<()> {
     match state {
-        State::Long { node, start, end } => {
-            clamp_long_endpoints(tree, *node, *start, *end).map(|_| ())
-        }
+        State::Long { node, start, end } => clamp_long_endpoints(tree, *node, *start, *end).map(|_| ()),
         State::Runs(weak) => upgrade_range(weak, tree).map(|_| ()),
+        State::Mixed { root, start, end, empty_runs } => super::embedded::validate_mixed(tree, *root, start, end, *empty_runs),
     }
 }
 
-fn validate_live_in_context(ctx: &Context, range: &PlatformRange) -> ComResult<()> {
+pub(crate) fn validate_live_in_context(ctx: &Context, range: &PlatformRange) -> ComResult<()> {
     let tree = ctx.read_tree();
-    let state = range.read_state().clone();
-    validate_live_range(&tree, &state)
+    validate_live_range(&tree, &range.read_state().clone())
 }
 
 /// Clones each range state under a single short-lived read lock so two locks are never nested
 /// and self-comparison acquires the lock only once even with a writer queued.
-fn snapshot_states(a: &PlatformRange, b: &PlatformRange) -> (State, State) {
+pub(crate) fn snapshot_states(a: &PlatformRange, b: &PlatformRange) -> (State, State) {
     let first = a.read_state().clone();
     let second = if ptr::eq(a, b) { first.clone() } else { b.read_state().clone() };
     (first, second)
@@ -465,8 +460,11 @@ impl super::node::PlatformNode {
         if let Some(range) = self.long_range(|text, _| (0, text.len()))? {
             return Ok(range);
         }
-        self.resolve_for_text_pattern(|node| {
-            Ok(super::text::PlatformRange::new(&self.context, node.document_range()).into_com())
+        self.with_tree_and_context(|tree, context| {
+            context.mark_tree_traversed();
+            let node = self.node(tree)?;
+            if !node.supports_text_ranges() { return Err(element_not_available()); }
+            Ok(PlatformRange::new_state(&self.context, super::embedded::document_range_state(tree, node)).into_com())
         })
     }
 
@@ -540,6 +538,9 @@ impl PlatformRange {
                 validate_live_range(&tree, &mine)?;
                 return Ok(true);
             }
+            if matches!((&mine, &theirs), (State::Mixed { .. }, _) | (_, State::Mixed { .. })) {
+                return super::embedded::compare_states(&tree, &mine, &theirs);
+            }
             match (&mine, &theirs) {
                 (
                     State::Long { node: n1, start: s1, end: e1 },
@@ -587,6 +588,9 @@ impl PlatformRange {
             }
             let tree = mine_ctx.read_tree();
             let (mine, theirs) = snapshot_states(self, other);
+            if matches!((&mine, &theirs), (State::Mixed { .. }, _) | (_, State::Mixed { .. })) {
+                return super::embedded::compare_endpoints(&tree, &mine, endpoint, &theirs, other_endpoint);
+            }
             match (&mine, &theirs) {
                 (
                     State::Long { node: n1, start: s1, end: e1 },
@@ -631,6 +635,7 @@ impl PlatformRange {
     }
 
     pub(super) fn expand_to_enclosing_unit(&self, unit: TextUnit) -> ComResult<()> {
+        if let Some(res) = self.mixed_expand(unit) { return res; }
         if self.is_long() {
             return self.long_write(|text, node, _, start, end| {
                 match long_nav(unit)? {
@@ -664,7 +669,7 @@ impl PlatformRange {
             return self.with_tree(|tree| {
                 let mut state = self.write_state();
                 let node = upgrade_range_node(runs(&state)?, tree)?;
-                *state = State::Runs(node.document_range().downgrade());
+                *state = super::embedded::document_range_state(tree, node);
                 Ok(())
             });
         }
@@ -684,6 +689,7 @@ impl PlatformRange {
     }
 
     pub(super) fn move_unit(&self, unit: TextUnit, count: i32) -> ComResult<i32> {
+        if let Some(res) = self.mixed_move(unit, count) { return res; }
         if self.is_long() {
             return self.long_write(|text, node, _, start, end| {
                 let degenerate = start == end;
@@ -751,6 +757,7 @@ impl PlatformRange {
         unit: TextUnit,
         count: i32,
     ) -> ComResult<i32> {
+        if let Some(res) = self.mixed_move_endpoint(endpoint, unit, count) { return res; }
         if self.is_long() {
             return self.long_write(|text, node, _, start, end| {
                 let at = match endpoint {

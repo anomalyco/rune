@@ -376,6 +376,9 @@ impl NodeWrapper<'_> {
     }
 
     pub(crate) fn is_value_pattern_supported(&self) -> bool {
+        if value_pattern_forbidden(self.node.role()) {
+            return false;
+        }
         self.node.supports_url() || (self.node.has_value() && !self.node.label_comes_from_value())
     }
 
@@ -551,6 +554,13 @@ impl NodeWrapper<'_> {
             });
         }
     }
+}
+
+/// Roles whose text lives solely in `TextPattern` and must never expose `ValuePattern` (or
+/// synthesize `document_range().write_text()` inline on focus / `NVDA+Tab`).
+#[inline]
+pub(crate) fn value_pattern_forbidden(role: Role) -> bool {
+    matches!(role, Role::Document | Role::RootWebArea | Role::Terminal)
 }
 
 /// Returns the first included `labelled_by` target node ID for `UIA_LabeledByPropertyId`.

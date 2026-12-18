@@ -1,0 +1,390 @@
+//! Regression tests for `State::Mixed` embedded-endpoint preservation, control-only document
+//! containment, and leading/same-anchor sibling `Move(Character, ...)` traversal.
+
+#![allow(non_upper_case_globals)]
+
+use core::mem::ManuallyDrop;
+use core::ptr;
+use std::sync::Arc;
+
+use rune_core::com::{BStr, ComPtr, Variant};
+use rune_win32::Win32::{System::Variant::VT_BSTR, UI::Accessibility::*};
+
+use crate::{
+    A11yTree, ActionRequest, Node, NodeId, Rect, Role, TreeId, TreeInfo, TreeUpdate, UpdateKind,
+};
+
+use super::com::{IRawElementProviderSimple, ITextProvider, ITextRangeProvider, test_client};
+use super::context::{ActionHandlerNoMut, Context, WindowHandle};
+
+struct DummyHandler;
+impl ActionHandlerNoMut for DummyHandler {
+    fn do_action(&self, _request: ActionRequest) {}
+}
+
+fn make_ctx(nodes: Vec<(NodeId, Node)>) -> Arc<Context> {
+    let tree = A11yTree::new(
+        TreeUpdate {
+            nodes,
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+            kind: UpdateKind::Full,
+        },
+        false,
+    );
+    Context::new(
+        WindowHandle(ptr::null_mut()),
+        tree,
+        Arc::new(DummyHandler),
+        false,
+    )
+}
+
+fn box_n(role: Role, aid: &str, children: Vec<NodeId>) -> Node {
+    let mut n = Node::new(role);
+    n.set_author_id(aid);
+    n.set_bounds(Rect::new(0.0, 0.0, 100.0, 20.0));
+    if !children.is_empty() {
+        n.set_children(children);
+    }
+    n
+}
+
+fn run_n(s: &str) -> Node {
+    let mut n = Node::new(Role::TextRun);
+    n.set_value(s);
+    n.set_character_lengths(s.chars().map(|c| c.len_utf8() as u8).collect::<Vec<_>>());
+    n
+}
+
+fn tp_of(ctx: &Arc<Context>, id: u64) -> ComPtr<ITextProvider> {
+    let el = ctx
+        .get_or_create_platform_node(NodeId(id))
+        .unwrap()
+        .into_simple();
+    // SAFETY: in-process COM call in unit test.
+    unsafe {
+        test_client::get_pattern_provider(&el, UIA_TextPatternId)
+            .unwrap()
+            .unwrap()
+            .cast()
+            .unwrap()
+    }
+}
+
+fn rfc(ctx: &Arc<Context>, tp: &ComPtr<ITextProvider>, id: u64) -> ComPtr<ITextRangeProvider> {
+    let el = ctx
+        .get_or_create_platform_node(NodeId(id))
+        .unwrap()
+        .into_simple();
+    let mut raw = ptr::null_mut();
+    // SAFETY: in-process COM call in unit test.
+    unsafe { (tp.vtbl().RangeFromChild)(tp.as_raw(), el.as_raw(), &mut raw) }
+        .ok()
+        .unwrap();
+    // SAFETY: `RangeFromChild` returned an owned `ITextRangeProvider`.
+    unsafe { ComPtr::<ITextRangeProvider>::from_raw(raw) }.unwrap()
+}
+
+fn clone_r(r: &ComPtr<ITextRangeProvider>) -> ComPtr<ITextRangeProvider> {
+    let mut raw = ptr::null_mut();
+    // SAFETY: in-process COM call in unit test.
+    unsafe { (r.vtbl().Clone)(r.as_raw(), &mut raw) }
+        .ok()
+        .unwrap();
+    // SAFETY: `Clone` returned an owned `ITextRangeProvider`.
+    unsafe { ComPtr::<ITextRangeProvider>::from_raw(raw) }.unwrap()
+}
+
+fn cmp(
+    a: &ComPtr<ITextRangeProvider>,
+    ea: TextPatternRangeEndpoint,
+    b: &ComPtr<ITextRangeProvider>,
+    eb: TextPatternRangeEndpoint,
+) -> i32 {
+    // SAFETY: in-process COM call in unit test.
+    unsafe { test_client::range_compare_endpoints(a, ea, b, eb) }.unwrap()
+}
+
+fn text_of(r: &ComPtr<ITextRangeProvider>) -> String {
+    // SAFETY: in-process COM call in unit test.
+    unsafe { test_client::range_get_text(r, -1) }
+        .unwrap()
+        .to_string_lossy()
+}
+
+fn enclosing_aid(r: &ComPtr<ITextRangeProvider>) -> String {
+    let mut raw = ptr::null_mut();
+    // SAFETY: in-process COM call in unit test.
+    unsafe { (r.vtbl().GetEnclosingElement)(r.as_raw(), &mut raw) }
+        .ok()
+        .unwrap();
+    // SAFETY: owned `IRawElementProviderSimple`.
+    let el = unsafe { ComPtr::<IRawElementProviderSimple>::from_raw(raw) }.unwrap();
+    // SAFETY: in-process COM call in unit test.
+    let val: Variant =
+        unsafe { test_client::get_property_value(&el, UIA_AutomationIdPropertyId) }.unwrap();
+    assert_eq!(val.vt(), VT_BSTR);
+    // SAFETY: `vt() == VT_BSTR`.
+    unsafe {
+        ManuallyDrop::new(BStr::from_raw(
+            val.as_raw().Anonymous.Anonymous.Anonymous.bstrVal,
+        ))
+    }
+    .to_string_lossy()
+}
+
+fn move_r(r: &ComPtr<ITextRangeProvider>, unit: TextUnit, count: i32) -> i32 {
+    let mut moved = 0i32;
+    // SAFETY: in-process COM call in unit test.
+    unsafe { (r.vtbl().Move)(r.as_raw(), unit, count, &mut moved) }
+        .ok()
+        .unwrap();
+    moved
+}
+
+#[test]
+fn move_endpoint_by_range_preserves_embedded_identity_and_sibling_order() {
+    let ctx = make_ctx(vec![
+        (NodeId(0), box_n(Role::Window, "win", vec![NodeId(1)])),
+        (
+            NodeId(1),
+            box_n(
+                Role::Document,
+                "doc",
+                vec![NodeId(2), NodeId(4), NodeId(5), NodeId(6)],
+            ),
+        ),
+        (NodeId(2), box_n(Role::Paragraph, "p1", vec![NodeId(3)])),
+        (NodeId(3), run_n("Hello")),
+        (NodeId(4), box_n(Role::Button, "b1", vec![])),
+        (NodeId(5), box_n(Role::Button, "b2", vec![])),
+        (NodeId(6), box_n(Role::Paragraph, "p2", vec![NodeId(7)])),
+        (NodeId(7), run_n("World")),
+    ]);
+    let tp = tp_of(&ctx, 1);
+    let r_p1 = rfc(&ctx, &tp, 2);
+    let r_b1 = rfc(&ctx, &tp, 4);
+    let r_b2 = rfc(&ctx, &tp, 5);
+    let r_p2 = rfc(&ctx, &tp, 6);
+
+    let m1 = clone_r(&r_p1);
+    let m2 = clone_r(&r_p1);
+    // SAFETY: in-process COM calls in unit test.
+    unsafe {
+        test_client::range_move_endpoint_by_range(
+            &m1,
+            TextPatternRangeEndpoint_End,
+            &r_b1,
+            TextPatternRangeEndpoint_End,
+        )
+        .unwrap();
+        test_client::range_move_endpoint_by_range(
+            &m2,
+            TextPatternRangeEndpoint_End,
+            &r_b2,
+            TextPatternRangeEndpoint_End,
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        cmp(
+            &m1,
+            TextPatternRangeEndpoint_End,
+            &r_b1,
+            TextPatternRangeEndpoint_End
+        ),
+        0
+    );
+    assert_eq!(
+        cmp(
+            &m2,
+            TextPatternRangeEndpoint_End,
+            &r_b2,
+            TextPatternRangeEndpoint_End
+        ),
+        0
+    );
+    assert_eq!(
+        cmp(
+            &m1,
+            TextPatternRangeEndpoint_End,
+            &m2,
+            TextPatternRangeEndpoint_End
+        ),
+        -1
+    );
+    assert_eq!(
+        cmp(
+            &m2,
+            TextPatternRangeEndpoint_End,
+            &r_p2,
+            TextPatternRangeEndpoint_Start
+        ),
+        -1
+    );
+    assert_eq!(text_of(&m1), "Hello");
+}
+
+#[test]
+fn control_only_document_contains_all_embedded_controls_in_strict_order() {
+    let ctx = make_ctx(vec![
+        (NodeId(0), box_n(Role::Window, "win", vec![NodeId(1)])),
+        (
+            NodeId(1),
+            box_n(Role::Document, "doc", vec![NodeId(2), NodeId(3)]),
+        ),
+        (NodeId(2), box_n(Role::Button, "b1", vec![])),
+        (NodeId(3), box_n(Role::Button, "b2", vec![])),
+    ]);
+    let tp = tp_of(&ctx, 1);
+    // SAFETY: in-process COM call in unit test.
+    let doc = unsafe { test_client::document_range(&tp) }.unwrap();
+    let b1 = rfc(&ctx, &tp, 2);
+    let b2 = rfc(&ctx, &tp, 3);
+
+    assert_eq!(
+        cmp(
+            &doc,
+            TextPatternRangeEndpoint_Start,
+            &b1,
+            TextPatternRangeEndpoint_Start
+        ),
+        -1
+    );
+    assert_eq!(
+        cmp(
+            &b1,
+            TextPatternRangeEndpoint_Start,
+            &b1,
+            TextPatternRangeEndpoint_End
+        ),
+        -1
+    );
+    assert_eq!(
+        cmp(
+            &b1,
+            TextPatternRangeEndpoint_End,
+            &b2,
+            TextPatternRangeEndpoint_Start
+        ),
+        -1
+    );
+    assert_eq!(
+        cmp(
+            &b2,
+            TextPatternRangeEndpoint_Start,
+            &b2,
+            TextPatternRangeEndpoint_End
+        ),
+        -1
+    );
+    assert_eq!(
+        cmp(
+            &b2,
+            TextPatternRangeEndpoint_End,
+            &doc,
+            TextPatternRangeEndpoint_End
+        ),
+        -1
+    );
+    assert_eq!(
+        cmp(
+            &doc,
+            TextPatternRangeEndpoint_Start,
+            &doc,
+            TextPatternRangeEndpoint_End
+        ),
+        -1
+    );
+    assert_eq!(
+        cmp(
+            &b1,
+            TextPatternRangeEndpoint_Start,
+            &doc,
+            TextPatternRangeEndpoint_Start
+        ),
+        1
+    );
+}
+
+#[test]
+fn leading_embedded_controls_move_strictly_forward_across_siblings_and_into_first_run() {
+    let ctx = make_ctx(vec![
+        (NodeId(0), box_n(Role::Window, "win", vec![NodeId(1)])),
+        (
+            NodeId(1),
+            box_n(Role::Document, "doc", vec![NodeId(2), NodeId(3), NodeId(4)]),
+        ),
+        (NodeId(2), box_n(Role::Button, "b1", vec![])),
+        (NodeId(3), box_n(Role::Button, "b2", vec![])),
+        (NodeId(4), box_n(Role::Paragraph, "p1", vec![NodeId(5)])),
+        (NodeId(5), run_n("Hi")),
+    ]);
+    let tp = tp_of(&ctx, 1);
+    // SAFETY: in-process COM call in unit test.
+    let doc = unsafe { test_client::document_range(&tp) }.unwrap();
+    let b1 = rfc(&ctx, &tp, 2);
+    let b2 = rfc(&ctx, &tp, 3);
+    let p1 = rfc(&ctx, &tp, 4);
+
+    assert_eq!(
+        cmp(
+            &doc,
+            TextPatternRangeEndpoint_Start,
+            &b1,
+            TextPatternRangeEndpoint_Start
+        ),
+        -1
+    );
+    assert_eq!(
+        cmp(
+            &b1,
+            TextPatternRangeEndpoint_End,
+            &b2,
+            TextPatternRangeEndpoint_Start
+        ),
+        -1
+    );
+    assert_eq!(
+        cmp(
+            &b2,
+            TextPatternRangeEndpoint_End,
+            &p1,
+            TextPatternRangeEndpoint_Start
+        ),
+        -1
+    );
+    assert_eq!(text_of(&doc), "Hi");
+
+    let cur = clone_r(&b1);
+    assert_eq!(move_r(&cur, TextUnit_Character, 1), 1);
+    assert_eq!(enclosing_aid(&cur), "b2");
+    assert_eq!(
+        cmp(
+            &b1,
+            TextPatternRangeEndpoint_Start,
+            &cur,
+            TextPatternRangeEndpoint_Start
+        ),
+        -1
+    );
+
+    assert_eq!(move_r(&cur, TextUnit_Character, 1), 1);
+    assert_eq!(text_of(&cur), "H");
+    assert_eq!(
+        cmp(
+            &b2,
+            TextPatternRangeEndpoint_Start,
+            &cur,
+            TextPatternRangeEndpoint_Start
+        ),
+        -1
+    );
+
+    let back = clone_r(&b2);
+    assert_eq!(move_r(&back, TextUnit_Character, -1), -1);
+    assert_eq!(enclosing_aid(&back), "b1");
+    assert_eq!(move_r(&back, TextUnit_Character, -1), 0);
+}
