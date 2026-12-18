@@ -82,6 +82,9 @@ impl<'a> InnerPosition<'a> {
         weak: WeakPosition,
     ) -> Option<Self> {
         let node = tree.node_by_id(weak.node)?;
+        if is_empty_document_anchor(&node, root_id) {
+            return (weak.character_index == 0).then_some(Self { node, character_index: 0 });
+        }
         if !is_text_run_in_root(&node, root_id) {
             return None;
         }
@@ -718,3 +721,7 @@ pub use range::{TextRange, TextRangePropertyValue, WeakRange};
 #[cfg(test)]
 #[path = "text_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "text_empty_doc_tests.rs"]
+mod empty_doc_tests;
