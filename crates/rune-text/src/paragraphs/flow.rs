@@ -621,25 +621,64 @@ impl Clone for ParagraphLayout {
 }
 
 impl ParagraphLayout {
-    /// Compact, ABA-safe geometry stamp `(id, shaped_epoch, whole, width_bits, scale_bits)` for
-    /// callers reusing derived line geometry (such as iOS `UITextInput` `FieldLine` lists) without
-    /// retaining an `Rc<ParagraphLayout>`. Returns `None` if the layout or any shaped paragraph is
-    /// marked `redacted`.
+    /// Compact, ABA-safe geometry stamp `(id, shaped_epoch, whole, width_bits, scale_bits, digest)`
+    /// for callers reusing derived line geometry (such as iOS `UITextInput` `FieldLine` lists)
+    /// without retaining an `Rc<ParagraphLayout>`. The 128-bit per-paragraph `digest` is mixed
+    /// during the redaction scan so unique-owner in-place `Rc::get_mut` / `Rc::make_mut` mutations
+    /// that bypass `Clone` (including blank-paragraph height edits) still invalidate reuse.
+    /// Returns `None` if the layout or any shaped paragraph is marked `redacted`.
     #[inline]
     #[doc(hidden)]
-    pub fn unredacted_geometry_stamp(&self) -> Option<(std::num::NonZeroU64, u64, u64, u32, u32)> {
+    pub fn unredacted_geometry_stamp(
+        &self,
+    ) -> Option<(std::num::NonZeroU64, u64, u64, u32, u32, (u64, u64))> {
         if self.lazy.as_deref().is_some_and(|l| l.redacted)
             || self.keyed.as_ref().and_then(|k| k.lazy_meta.as_deref()).is_some_and(|m| m.redacted)
-            || self.paragraphs.iter().any(|p| p.is_shaped() && p.layout.redacted.get())
         {
             return None;
         }
+        let (mut h1, mut h2) = (0x9e37_79b9_7f4a_7c15u64, 0xbf58_476d_1ce4_e5b9u64);
+        let mut mix = |v: u64| {
+            h1 = (h1 ^ v).rotate_left(19).wrapping_mul(0x517c_c1b7_2722_0a95);
+            h2 = (h2 ^ v.rotate_left(31)).rotate_left(27).wrapping_mul(0x94d0_49bb_1331_11eb);
+        };
+        mix(u64::from(self.height.to_bits()) | (u64::from(self.full_width.to_bits()) << 32));
+        mix(self.paragraphs.len() as u64);
+        mix(self.line_widgets.len() as u64);
+        for w in &self.line_widgets {
+            mix(u64::from(w.child) | (u64::from(w.y.to_bits()) << 32));
+            mix(u64::from(w.height.to_bits()));
+        }
+        for p in self.paragraphs.iter() {
+            let shaped = p.is_shaped();
+            if shaped && p.layout.redacted.get() {
+                return None;
+            }
+            let (rs, re, ry) = p.raw_span_y();
+            mix(u64::from(p.height.to_bits()) | (u64::from(p.lines) << 32));
+            mix(u64::from(p.y_frac.to_bits()) | (u64::from(ry) << 32));
+            mix(u64::from(rs) | (u64::from(re) << 32));
+            mix(u64::from(p.widths[0].to_bits()) | (u64::from(p.widths[1].to_bits()) << 32));
+            mix(u64::from(p.flags));
+            mix(std::rc::Rc::as_ptr(&p.layout).addr() as u64);
+            if shaped {
+                let bp = &*p.layout;
+                mix(bp.layout_id.get());
+                mix(std::sync::Arc::as_ptr(&bp.shaped).addr() as u64);
+                mix(u64::from(bp.height.to_bits()) | (u64::from(bp.width.to_bits()) << 32));
+                mix(u64::from(bp.full_width.to_bits()) | ((bp.lines.len() as u64) << 32));
+                mix(bp.items.len() as u64);
+            }
+        }
+        h1 = (h1 ^ (h2 >> 29)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h2 = (h2 ^ (h1 >> 31)).wrapping_mul(0x94d0_49bb_1331_11eb);
         Some((
             self.id.get(),
             self.shaped_epoch.get(),
             self.whole,
             self.width.to_bits(),
             self.scale.to_bits(),
+            (h1, h2),
         ))
     }
 }

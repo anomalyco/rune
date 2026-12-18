@@ -699,7 +699,7 @@ impl RuntimeCore {
 /// with an exact snapshot of the field's display bytes to verify zero-collision byte equality.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)] pub struct FieldLinesStamp {
-    layout_stamp: (std::num::NonZeroU64, u64, u64, u32, u32),
+    layout_stamp: (std::num::NonZeroU64, u64, u64, u32, u32, (u64, u64)),
     max_width_bits: Option<u32>,
     align: crate::text::Alignment,
     paragraphs_len: usize,

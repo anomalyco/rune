@@ -568,6 +568,30 @@ fn unredacted_geometry_stamp_rejects_any_redacted_paragraph_and_tracks_id() {
     assert_ne!(shared.id(), pl.id(), "Rc::make_mut mutation must invalidate prior layout id");
     assert_ne!(shared.unredacted_geometry_stamp().expect("mutated stamp"), stamp);
 
+    // Unique-owner (`Rc::strong_count == 1`) in-place mutation via `Rc::get_mut` does not bump
+    // `ParagraphLayout::id()`, so the 128-bit per-paragraph digest must still change the stamp.
+    let (doc_u, _) = build_eager_doc('1', 4);
+    let mut ts_u = local_text_system();
+    let mut pl_u = expect_paragraphs(ts_u.layout_text(&make_spec(&doc_u, style, false), true, 1.0, Some(600.0), Alignment::Start, None));
+    drop(ts_u);
+    assert_eq!(Rc::strong_count(&pl_u), 1, "expected exclusive ParagraphLayout owner");
+    let id_u = pl_u.id();
+    let blank_idx = pl_u.paragraphs.len() - 1;
+    assert!(pl_u.paragraphs[blank_idx].is_blank());
+    let s_u0 = pl_u.unredacted_geometry_stamp().expect("initial unique stamp");
+    Rc::make_mut(&mut Rc::get_mut(&mut pl_u).expect("unique").paragraphs)[blank_idx].height += 7.0;
+    assert_eq!(pl_u.id(), id_u, "unique-owner in-place edit keeps id");
+    let s_u1 = pl_u.unredacted_geometry_stamp().expect("height-mutated stamp");
+    assert_ne!(s_u1, s_u0, "blank paragraph height edit must change geometry stamp");
+    let next_lines = pl_u.paragraphs[0].lines.wrapping_add(1);
+    Rc::make_mut(&mut Rc::get_mut(&mut pl_u).expect("unique").paragraphs)[0].lines = next_lines;
+    let s_u2 = pl_u.unredacted_geometry_stamp().expect("lines-mutated stamp");
+    assert_ne!(s_u2, s_u1, "paragraph lines edit must change geometry stamp");
+    let swap_layout = Rc::clone(&pl_u.paragraphs[1].layout);
+    Rc::make_mut(&mut Rc::get_mut(&mut pl_u).expect("unique").paragraphs)[0].layout = swap_layout;
+    let s_u3 = pl_u.unredacted_geometry_stamp().expect("layout-mutated stamp");
+    assert_ne!(s_u3, s_u2, "paragraph layout replacement must change geometry stamp");
+
     // Marking the second paragraph redacted (leaving the first unredacted) must reject reuse.
     assert!(!pl.paragraphs[0].layout.redacted.get());
     pl.paragraphs[1].layout.redacted.set(true);
