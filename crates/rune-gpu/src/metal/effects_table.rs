@@ -9,10 +9,10 @@ pub(super) static SOURCES: &[&str] = &[
     "5d77ef4c1db2dc04af6ff164dee258a4",
     "71d5e66fff21415bedc5d5bbc68554e2",
     "7211b9b0e7f7da9fc3a59acf3ea8904c",
+    "7c8e9e24bdb506405eac43c8f775146a",
     "828b7d9936fb989d00b9d6aa33f6aefe",
     "a8d87a331b2771be2309bdb3576af345",
     "aa3c4f0be11b22d24ba3cd91ff70168e",
-    "b2049d2925e6171a9dcf30b9aa7c1e29",
     "b5fc51ba84ddea67a405c0945419fb70",
     "bcc5cd32fca4d503d52d60d13fbe3f5e",
     "f1d9486cd283335752d2aca27a3545d7",
@@ -23,9 +23,8 @@ type Function = crate::BuiltinMetalFunction;
 
 #[rustfmt::skip]
 pub(super) static FUNCTIONS: &[Function] = &[
-    ("k01b128825a64ec9a890621ac0fe9ac73", "m2f77209daec1adb59d9bb6783dba2cb4::fs_blur_atlas_composite", &[], [1, 1, 1], &[]),
+    ("k0117d54d6dce7cd0f8cec34acf505e26", "mb3182e308bcfb2192dafd661736a03bb::vs_blur_atlas_composite", &[], [1, 1, 1], &[]),
     ("k0701b2b0739b0a0056c8715affa83fed", "m7c7a6d3e4546bb106f2ce8a482ddd846::fs", &[], [1, 1, 1], &[]),
-    ("k0f6a7d938d337f6b3d2fde5a3ae0c200", "m2f77209daec1adb59d9bb6783dba2cb4::fs_blur_atlas_composite", &[], [1, 1, 1], &[]),
     ("k132984d452da22f835f9a13a5be46b49", "m7cab68079c7008fc1ce450f5de99ac70::vs", &[], [1, 1, 1], &[]),
     ("k2331a4afeea2bd23754af83f48fb6cd7", "m149aa5b51f64d85278902f08e74808ee::vs", &[], [1, 1, 1], &[]),
     ("k2b98066ceeb101c24ebfead4aeaf7451", "m24e146cf7f6b39e5deddf98f0eadb665::vs", &[], [1, 1, 1], &[]),
@@ -46,7 +45,7 @@ pub(super) static FUNCTIONS: &[Function] = &[
     ("k68be79fcc5cbc59d3213f5e8bb43d183", "mc0f3437c0ea04c11544b2d12b936e8ab::fs", &[], [1, 1, 1], &[]),
     ("k6c01963b125fa022f7d3f0b7560ff613", "m16d3d4557500fff0b113a9ae78b6d612::vs", &[], [1, 1, 1], &[]),
     ("k6dac524c6568f263e637563b00f06800", "m77d115a3c65f556463f88ceb92424847::fs", &[], [1, 1, 1], &[]),
-    ("k787a67ce099c04f15fedc2d71b337d41", "mb19df53aea3e4cf219d7bcf27c26dd37::vs_blur_atlas_composite", &[], [1, 1, 1], &[]),
+    ("k7f612eb8f0833b369771855299219430", "m8f8c50f4de1278b76b3df4ef53e075b6::fs_blur_atlas_composite", &[], [1, 1, 1], &[]),
     ("k8f6ae670cc7f9311e7d1e1f977dae75e", "m96df4048c3977f8ad22785facb84a3b5::fs", &[], [1, 1, 1], &[]),
     ("k9d6e6ba5efcf9166d87f1595c179e848", "m85c9683a89f2ae27f523d50014f59b9d::vs_main", &[], [1, 1, 1], &[]),
     ("ka2f0173b1b00a74cdc087bf1addace4f", "m39da8688395f4b261824cde9a75b698f::fs", &[], [1, 1, 1], &[]),
@@ -67,4 +66,5 @@ pub(super) static FUNCTIONS: &[Function] = &[
     ("kf2eb3e432d48bd1e85353dfc66403688", "m77d115a3c65f556463f88ceb92424847::fs", &[], [1, 1, 1], &[]),
     ("kfebe61963b5f6360591240cdb9f0db99", "m7d8a4359c5deed55261bf51df2adbff4::vs", &[], [1, 1, 1], &[]),
     ("kfef086fae52d30ea359c06aed561b381", "m04ae47c8d2f699ead1933ec156562ed5::vs", &[], [1, 1, 1], &[]),
+    ("kfef3a3ce7297ff06b29e5f8c98346c55", "m8f8c50f4de1278b76b3df4ef53e075b6::fs_blur_atlas_composite", &[], [1, 1, 1], &[]),
 ];
