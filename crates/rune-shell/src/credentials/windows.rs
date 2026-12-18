@@ -8,6 +8,8 @@
 
 use std::fmt::Write as _;
 
+use rune_core::zeroize::Zeroizing;
+
 use super::{Credential, CredentialError};
 
 /// Win32 `CRED_MAX_CREDENTIAL_BLOB_SIZE` (2,560 bytes).
@@ -41,6 +43,50 @@ use super::{Credential, CredentialError};
     );
     write!(out, "rune:acct:{}:{service}:{account}#{tag}", service.len()).ok();
     out
+}
+
+/// Formats the legacy `keyring` crate `TargetName` (`{account}.{service}`) used on Windows
+/// Credential Manager.
+#[doc(hidden)]
+pub fn legacy_keyring_target_name(service: &str, account: &str) -> String {
+    let mut out = String::with_capacity(account.len() + 1 + service.len());
+    out.push_str(account);
+    out.push('.');
+    out.push_str(service);
+    out
+}
+
+/// Decodes a Windows `keyring` UTF-16LE password blob into a zeroizing UTF-8 byte buffer.
+///
+/// Rejects odd byte lengths, unpaired UTF-16 surrogates, and decoded outputs exceeding
+/// [`MAX_CREDENTIAL_BLOB_SIZE`] with [`CredentialError::Invalid`], sizing the output buffer
+/// upfront so no secret-bearing intermediate buffer is reallocated without zeroization.
+#[doc(hidden)]
+pub fn decode_utf16le_password(bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>, CredentialError> {
+    if bytes.len() % 2 != 0 {
+        return Err(CredentialError::Invalid);
+    }
+    let units = || {
+        bytes
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+    };
+    let mut utf8_len = 0usize;
+    for decoded in std::char::decode_utf16(units()) {
+        utf8_len =
+            utf8_len.saturating_add(decoded.map_err(|_| CredentialError::Invalid)?.len_utf8());
+    }
+    if utf8_len > MAX_CREDENTIAL_BLOB_SIZE {
+        return Err(CredentialError::Invalid);
+    }
+    let mut out = Zeroizing::new(Vec::with_capacity(utf8_len));
+    let mut buf = Zeroizing::new([0u8; 4]);
+    for decoded in std::char::decode_utf16(units()) {
+        if let Ok(ch) = decoded {
+            out.extend_from_slice(ch.encode_utf8(&mut *buf).as_bytes());
+        }
+    }
+    Ok(out)
 }
 
 /// Encodes `s` as NUL-terminated UTF-16 and checks that its length (including the NUL terminator,
@@ -171,6 +217,40 @@ fn delete_target_with<O: CredOps>(ops: &O, target: &str) -> Result<bool, Credent
     delete_target_with(ops, &target)
 }
 
+/// Migrates a legacy Windows `keyring` `{account}.{service}` entry into Rune's composite
+/// `account_target_name` slot, deleting the legacy entry only after the new write succeeds.
+///
+/// Returns `Ok(false)` when the new slot is already populated, the legacy entry is absent, or
+/// the legacy entry carries a different non-empty `UserName` (avoiding collisions such as
+/// `("a.b", "c")` vs `("b", "c.a")` or distinct casings).
+#[doc(hidden)]
+pub fn migrate_legacy_keyring_with<O: CredOps>(
+    ops: &O,
+    service: &str,
+    account: &str,
+    decode_utf16le: bool,
+) -> Result<bool, CredentialError> {
+    if read_account_with(ops, service, account)?.is_some() {
+        return Ok(false);
+    }
+    let legacy = legacy_keyring_target_name(service, account);
+    let Some(legacy_cred) = read_target_with(ops, &legacy)? else {
+        return Ok(false);
+    };
+    if !legacy_cred.account().is_empty() && legacy_cred.account() != account {
+        return Ok(false);
+    }
+    if decode_utf16le {
+        let decoded = decode_utf16le_password(legacy_cred.secret())?;
+        write_account_with(ops, service, account, &decoded)?;
+    } else {
+        write_account_with(ops, service, account, legacy_cred.secret())?;
+    }
+    drop(legacy_cred);
+    let _ = delete_target_with(ops, &legacy)?;
+    Ok(true)
+}
+
 #[cfg(target_os = "windows")]
 #[doc(hidden)] pub mod native {
     use rune_core::wipe::wipe_bytes;
@@ -184,8 +264,8 @@ fn delete_target_with<O: CredOps>(ops: &O, target: &str) -> Result<bool, Credent
     use super::{
         CredOps, MAX_CREDENTIAL_BLOB_SIZE, MAX_GENERIC_TARGET_NAME_LENGTH, MAX_USERNAME_LENGTH,
         WIN32_ERROR_ACCESS_DENIED, WIN32_ERROR_NOT_FOUND, delete_account_with,
-        delete_result_from_error, delete_with, error_from_code, read_account_with, read_with,
-        write_account_with, write_with,
+        delete_result_from_error, delete_with, error_from_code, migrate_legacy_keyring_with,
+        read_account_with, read_with, write_account_with, write_with,
     };
     use crate::credentials::{Credential, CredentialError};
 
@@ -364,9 +444,20 @@ fn delete_target_with<O: CredOps>(ops: &O, target: &str) -> Result<bool, Credent
     ) -> Result<bool, CredentialError> {
         delete_account_with(&RealCredManager, service, account)
     }
+
+    #[doc(hidden)]
+    pub fn migrate_legacy_keyring(
+        service: &str,
+        account: &str,
+        decode_utf16le: bool,
+    ) -> Result<bool, CredentialError> {
+        migrate_legacy_keyring_with(&RealCredManager, service, account, decode_utf16le)
+    }
 }
 
 #[cfg(target_os = "windows")]
-#[doc(hidden)] pub use native::{delete, delete_account, read, read_account, write, write_account};
+#[doc(hidden)] pub use native::{
+    delete, delete_account, migrate_legacy_keyring, read, read_account, write, write_account,
+};
 #[cfg(all(any(test, feature = "test-hooks"), target_os = "windows"))]
 #[doc(hidden)] pub use native::CredGuard;

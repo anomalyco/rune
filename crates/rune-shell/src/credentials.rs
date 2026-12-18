@@ -286,6 +286,76 @@ impl Credentials {
             Store::System => system::delete_account(service, account),
         }
     }
+
+    /// Opt-in migration helper for an existing `keyring` crate password entry (`set_password`).
+    ///
+    /// On Windows Credential Manager, `keyring` stores `(service, account)` under the legacy
+    /// `{account}.{service}` `TargetName` encoded as UTF-16LE rather than Rune's composite
+    /// exact-account target and UTF-8 bytes. When the Rune entry for `(service, account)` is
+    /// absent and the legacy entry exists (with a matching or empty `UserName`), this decodes the
+    /// UTF-16LE password into UTF-8 (zeroizing temporary copies), writes it via
+    /// [`write_account`](Self::write_account), deletes the legacy entry only after the write
+    /// succeeds, and returns `Ok(true)`. If deletion fails after the write succeeds, the new entry
+    /// stays stored and the delete error is returned. Returns `Ok(false)` when the Rune entry
+    /// already exists, no matching legacy entry is present, or this store is in-memory.
+    ///
+    /// On macOS, iOS, Linux, Android, and web, this is a safe no-op returning `Ok(false)` after
+    /// validating `service` and `account` (in particular, Apple Keychain shares the same
+    /// `(kSecAttrService, kSecAttrAccount)` slot as `keyring`, so live items are never deleted).
+    ///
+    /// Rejects empty `service` or `account` with [`CredentialError::Empty`] and embedded NUL
+    /// characters, odd/invalid UTF-16LE payloads, or platform length overflows with
+    /// [`CredentialError::Invalid`]. For legacy raw-byte entries written with
+    /// `keyring::Entry::set_secret`, use
+    /// [`migrate_legacy_keyring_secret`](Self::migrate_legacy_keyring_secret) instead. Blocks;
+    /// call it off the UI thread.
+    pub fn migrate_legacy_keyring_password(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> Result<bool, CredentialError> {
+        self.migrate_legacy_keyring_inner(service, account, true)
+    }
+
+    /// Opt-in migration helper for an existing `keyring` crate raw-byte entry (`set_secret`).
+    ///
+    /// Behaves identically to
+    /// [`migrate_legacy_keyring_password`](Self::migrate_legacy_keyring_password), except that on
+    /// Windows the legacy `{account}.{service}` credential blob is copied verbatim without
+    /// UTF-16LE decoding so even-length binary or UTF-8 secrets are never reinterpreted. Safe
+    /// no-op returning `Ok(false)` on non-Windows platforms and in-memory stores. Blocks; call it
+    /// off the UI thread.
+    pub fn migrate_legacy_keyring_secret(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> Result<bool, CredentialError> {
+        self.migrate_legacy_keyring_inner(service, account, false)
+    }
+
+    fn migrate_legacy_keyring_inner(
+        &self,
+        service: &str,
+        account: &str,
+        decode_utf16le: bool,
+    ) -> Result<bool, CredentialError> {
+        check(service)?;
+        check(account)?;
+        match &self.store {
+            Store::Memory(_) => Ok(false),
+            Store::System => {
+                #[cfg(target_os = "windows")]
+                {
+                    windows::migrate_legacy_keyring(service, account, decode_utf16le)
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    let _ = decode_utf16le;
+                    Ok(false)
+                }
+            }
+        }
+    }
 }
 
 #[allow(unused_imports)]
