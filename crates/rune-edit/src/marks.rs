@@ -4,6 +4,8 @@
 use super::*;
 
 mod block;
+#[cfg(test)]
+mod has_mark_tests;
 mod normalize;
 
 impl TextEdit {
@@ -112,32 +114,87 @@ impl TextEdit {
         (first..=last).all(|i| self.blocks.get(i).is_heading())
     }
 
+    /// Whether `start..end` (`start < end`) is covered by bold when the document contains at least
+    /// one heading (headings are inherently bold, so every non-empty slice of a non-heading line
+    /// within `start..end` must be covered by a normalized `Mark::Bold` range).
+    ///
+    /// Walks LF-delimited slices within `start..end` once while advancing monotonically across the
+    /// sorted `SparseBlocks` runs and `self.marks` (sorted by `start`), avoiding `line_range`'s
+    /// byte-zero rescan per line and returning early once any `Mark::Bold` reaches `end`.
+    fn range_is_bold_with_headings(&self, start: usize, end: usize) -> bool {
+        if !self.allows_mark(&Mark::Bold) {
+            return false;
+        }
+        let bytes = self.text.as_bytes();
+        let end = end.min(bytes.len());
+        if start >= end {
+            return false;
+        }
+        let marks = self.marks.as_slice();
+        let mut mi = 0usize;
+        let mut bold_end = 0usize;
+        while mi < marks.len() && marks[mi].start <= start {
+            let m = &marks[mi];
+            if m.mark == Mark::Bold && m.end > bold_end {
+                bold_end = m.end;
+            }
+            mi += 1;
+        }
+        if bold_end >= end {
+            return true;
+        }
+        let runs = self.blocks.runs();
+        let mut line_idx = self.line_of_byte(start);
+        let mut ri = runs.partition_point(|r| (r.end as usize) <= line_idx);
+        let mut cursor = start;
+        while cursor < end {
+            while ri < runs.len() && (runs[ri].end as usize) <= line_idx {
+                ri += 1;
+            }
+            let is_heading = runs
+                .get(ri)
+                .is_some_and(|r| (r.start as usize) <= line_idx && r.block.is_heading());
+            if !is_heading {
+                while mi < marks.len() && marks[mi].start <= cursor {
+                    let m = &marks[mi];
+                    if m.mark == Mark::Bold && m.end > bold_end {
+                        bold_end = m.end;
+                    }
+                    mi += 1;
+                }
+                if bold_end >= end {
+                    return true;
+                }
+            }
+            let nl = bytes[cursor..end]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(end, |rel| cursor + rel);
+            if !is_heading && cursor < nl && bold_end < nl {
+                return false;
+            }
+            cursor = nl.saturating_add(1);
+            line_idx += 1;
+        }
+        true
+    }
+
     /// Whether `mark` covers the entire byte range `start..end` (`start < end`).
     fn range_has_mark(&self, start: usize, end: usize, mark: &Mark) -> bool {
         if start >= end {
             return false;
         }
         if *mark == Mark::Bold && self.blocks.any(Block::is_heading) {
-            // Headings are inherently bold, so `start..end` counts as bold when every non-heading
-            // line slice within it is covered by `Mark::Bold`.
-            let first = self.line_of_byte(start);
-            let last = self.line_of_byte(end.saturating_sub(1));
-            for idx in first..=last {
-                if self.blocks.get(idx).is_heading() {
-                    continue;
-                }
-                let lr = self.line_range(idx);
-                let (sub_s, sub_e) = (lr.start.max(start), lr.end.min(end));
-                if sub_s < sub_e && !self.marks.iter().any(|m| m.mark == Mark::Bold && m.start <= sub_s && sub_e <= m.end) {
-                    return false;
-                }
-            }
-            return self.allows_mark(&Mark::Bold);
+            return self.range_is_bold_with_headings(start, end);
         }
-        // Because `normalize_marks` merges contiguous ranges of the same mark, a mark covers
-        // the entire `start..end` iff a single `MarkRange` with `m.start <= start && end <= m.end` exists
-        // (for `Link("")` or `Color("")`, a single range of that kind covering `start..end`).
-        self.marks.iter().any(|m| Self::mark_matches(&m.mark, mark) && m.start <= start && end <= m.end)
+        // Because `normalize_marks` merges contiguous ranges of the same mark and sorts by `start`,
+        // a mark covers the entire `start..end` iff a single `MarkRange` with
+        // `m.start <= start && end <= m.end` exists (for `Link("")` or `Color("")`, a single range
+        // of that kind covering `start..end`).
+        self.marks
+            .iter()
+            .take_while(|m| m.start <= start)
+            .any(|m| Self::mark_matches(&m.mark, mark) && end <= m.end)
     }
 
     /// Active inline marks at the caret (including pending typing style) or covering the whole
@@ -192,7 +249,14 @@ impl TextEdit {
     /// Passing `Mark::Link(String::new())` checks whether *any* link is active, and passing
     /// `Mark::Color(String::new())` checks whether *any* colour is active.
     pub fn has_mark(&self, mark: &Mark) -> bool {
-        self.active_marks().iter().any(|m| Self::mark_matches(m, mark))
+        let (a, b) = self.range();
+        if a == b {
+            return self
+                .active_marks()
+                .iter()
+                .any(|m| Self::mark_matches(m, mark));
+        }
+        self.range_has_mark(a, b, mark)
     }
 
     fn active_mark_str(&self, extract: fn(&Mark) -> Option<&str>) -> Option<&str> {
