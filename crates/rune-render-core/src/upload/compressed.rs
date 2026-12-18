@@ -73,6 +73,8 @@ pub(crate) enum PageTexKind {
     Standalone,
     #[cfg(not(target_arch = "wasm32"))]
     SharedTail(u64, u64),
+    #[cfg(not(target_arch = "wasm32"))]
+    WorkerMip,
 }
 
 /// Per-renderer block-compressed, standalone multi-mip, and O(changed) dirty-sync image state.
@@ -153,7 +155,7 @@ fn shared_map(
         PageTexKind::Standalone => &blocks.standalone_textures,
         PageTexKind::Block => &blocks.textures,
         #[cfg(not(target_arch = "wasm32"))]
-        PageTexKind::SharedTail(_, _) => unreachable!("shared tail pages are not in block maps"),
+        PageTexKind::SharedTail(_, _) | PageTexKind::WorkerMip => unreachable!("non-map page kind"),
     }
 }
 
@@ -166,7 +168,7 @@ fn shared_map_mut(
         PageTexKind::Standalone => &mut blocks.standalone_textures,
         PageTexKind::Block => &mut blocks.textures,
         #[cfg(not(target_arch = "wasm32"))]
-        PageTexKind::SharedTail(_, _) => unreachable!("shared tail pages are not in block maps"),
+        PageTexKind::SharedTail(_, _) | PageTexKind::WorkerMip => unreachable!("non-map page kind"),
     }
 }
 
@@ -296,7 +298,7 @@ impl Renderer {
                     }
                 }
                 #[cfg(not(target_arch = "wasm32"))]
-                PageTexKind::SharedTail(_, _) => {}
+                PageTexKind::SharedTail(_, _) | PageTexKind::WorkerMip => {}
             },
             (None, Some((source_id, mip_level, generation, _))) => {
                 let group_key = (source_id, generation);
@@ -490,10 +492,22 @@ impl Renderer {
             && let Ok(uploaded) = handle.downcast::<crate::upload::worker::UploadedImageTexture>()
             && uploaded.device_key == dev_key
             && uploaded.generation == meta.generation
-            && uploaded.is_block_native == multi_mip_ok
-            && (!native_ok || uploaded.is_block_native)
+            && uploaded.is_block_native == native_ok
             && mip_covers(uploaded.base_mip, uploaded.mip_count, meta.mip_level)
         {
+            if uploaded.is_per_mip() {
+                if let Some((mip_tex, _)) = uploaded.mip_texture(meta.mip_level)
+                    && phys_page == Some((mip_tex.width(), mip_tex.height()))
+                    && mip_tex.format() == target_format
+                {
+                    images.mark_block_page_uploaded(index);
+                    if self.bind_worker_per_mip_page(device, images, index, key, mip_tex, is_new_append, dropped_or_replaced) {
+                        #[cfg(any(test, feature = "test-hooks"))]
+                        crate::upload::worker::note_texture_adopted();
+                    }
+                    return false;
+                }
+            } else {
             images.mark_block_page_uploaded(index);
             let Some((bt_tex, view_mip, prior_replaced)) = self.ensure_shared_block_entry(
                 device,
@@ -528,6 +542,7 @@ impl Renderer {
                 crate::upload::worker::note_texture_adopted();
             }
             return false;
+            }
         }
 
         if multi_mip_ok {

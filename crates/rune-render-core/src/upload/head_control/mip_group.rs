@@ -2,9 +2,13 @@
 //! for single-mip owned block textures.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Weak;
 use std::sync::{Arc, Mutex};
 
 use rune_image::pixels::{BlockUpload, ImageAtlas};
+#[cfg(not(target_arch = "wasm32"))]
+use rune_image::GpuResidentSlot;
 use rune_image::{BlockFormat, GpuHeadControl};
 
 #[cfg(target_arch = "wasm32")]
@@ -210,11 +214,56 @@ impl ManagedSingleTexture {
 pub(crate) struct OwnedMipGroupControl {
     entries: Mutex<Vec<(u32, ManagedSingleTexture, u64)>>,
     supports_purgeable: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    slot: Option<Weak<GpuResidentSlot>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    device_key: u64,
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    evict_count: std::sync::atomic::AtomicUsize,
 }
 
 impl OwnedMipGroupControl {
     pub(crate) fn new(supports_purgeable: bool) -> Arc<Self> {
-        Arc::new(Self { entries: Mutex::new(Vec::new()), supports_purgeable })
+        Arc::new(Self {
+            entries: Mutex::new(Vec::new()),
+            supports_purgeable,
+            #[cfg(not(target_arch = "wasm32"))]
+            slot: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            device_key: 0,
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            evict_count: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn new_with_slot(
+        supports_purgeable: bool,
+        slot: Option<Weak<GpuResidentSlot>>,
+        device_key: u64,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            entries: Mutex::new(Vec::new()),
+            supports_purgeable,
+            slot,
+            device_key,
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            evict_count: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn evict_count_for_test(&self) -> usize {
+        self.evict_count.load(Ordering::Acquire)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn evict_slot(&self) {
+        #[cfg(test)]
+        self.evict_count.fetch_add(1, Ordering::AcqRel);
+        if let Some(slot) = self.slot.as_ref().and_then(Weak::upgrade) {
+            slot.evict_device(self.device_key);
+        }
     }
 
     pub(crate) fn upsert_mip(
@@ -349,8 +398,12 @@ impl OwnedMipGroupControl {
             }
             all_intact
         };
+        let had_evicted = !evicted.is_empty();
         for (_, tex, _) in evicted {
             tex.destroy(self.supports_purgeable);
+        }
+        if had_evicted {
+            self.evict_slot();
         }
         intact
     }
@@ -388,6 +441,8 @@ impl OwnedMipGroupControl {
         for (_, tex, _) in evicted {
             tex.destroy(self.supports_purgeable);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.evict_slot();
     }
 }
 

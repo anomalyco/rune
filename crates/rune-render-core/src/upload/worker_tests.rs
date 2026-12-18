@@ -7,7 +7,8 @@ use crate::upload::tail_pool::{
 };
 
 use super::encode::{
-    checked_rgba_half_split, expected_mip_dims, plan_block_levels, plan_rgba_levels,
+    checked_rgba_half_split, expected_mip_dims, plan_block_levels, plan_per_mip_block_levels,
+    plan_rgba_levels,
     run_validated_head_before_tail, validate_block_mip_level, validate_rgba_mip_chain_header,
     validate_rgba_mip_level,
 };
@@ -382,4 +383,69 @@ fn budgeted_upload_validates_head_before_allocating_tail() {
     )
     .is_some());
     assert_eq!(*trace.borrow(), vec!["validate_head"]);
+}
+
+#[test]
+fn plan_per_mip_block_levels_accepts_diverging_non_aligned_and_skips_oversized_heads() {
+    use crate::upload::compressed::all_mip_block_grids_match;
+
+    let astc4 = BlockFormat::Astc { w: 4, h: 4 };
+    // 512x369 -> physical 512x372: mip 1 virtual is 256x184 (46 blocks) vs 256x186 (47 blocks).
+    assert!(!all_mip_block_grids_match([512, 369], [512, 372], 3, 4, 4));
+    let l0 = vec![1u8; (512 / 4) * (372 / 4) * 16];
+    let l1 = vec![2u8; (256 / 4) * (184 / 4) * 16];
+    let l2 = vec![3u8; (128 / 4) * (92 / 4) * 16];
+    let get = |lv: u32| match lv {
+        0 => Some((512, 369, l0.as_slice())),
+        1 => Some((256, 184, l1.as_slice())),
+        2 => Some((128, 92, l2.as_slice())),
+        _ => None,
+    };
+    assert!(plan_block_levels(astc4, 512, 372, 3, 8192, get).is_none());
+
+    for fmt in [astc4, BlockFormat::Bc7] {
+        let (base_mip, levels) = plan_per_mip_block_levels(fmt, 512, 369, 3, 8192, get)
+            .expect("per-mip planner accepts diverging non-aligned mip chains");
+        assert_eq!(base_mip, 0);
+        assert_eq!(levels.len(), 3);
+        assert_eq!((levels[0].0, levels[0].1, levels[0].2, levels[0].3, levels[0].4), (0, 512, 372, 2048, 93));
+        assert_eq!((levels[1].0, levels[1].1, levels[1].2, levels[1].3, levels[1].4), (1, 256, 184, 1024, 46));
+        assert_eq!((levels[2].0, levels[2].1, levels[2].2, levels[2].3, levels[2].4), (2, 128, 92, 512, 23));
+    }
+
+    // Skips leading levels whose block-aligned physical size exceeds max_dim.
+    let (base_mip, levels) = plan_per_mip_block_levels(astc4, 512, 369, 3, 256, get)
+        .expect("skips oversized mip 0");
+    assert_eq!(base_mip, 1);
+    assert_eq!(levels.len(), 2);
+    assert_eq!((levels[0].0, levels[0].1, levels[0].2), (1, 256, 184));
+    assert_eq!((levels[1].0, levels[1].1, levels[1].2), (2, 128, 92));
+
+    // Rejects all-oversized chains, truncated slices, and mismatched virtual mip dimensions.
+    assert!(plan_per_mip_block_levels(astc4, 512, 369, 3, 64, get).is_none());
+    let short_l1 = vec![0u8; l1.len() - 1];
+    assert!(plan_per_mip_block_levels(astc4, 512, 369, 3, 8192, |lv| match lv {
+        0 => Some((512, 369, l0.as_slice())),
+        1 => Some((256, 184, short_l1.as_slice())),
+        2 => Some((128, 92, l2.as_slice())),
+        _ => None,
+    })
+    .is_none());
+    assert!(plan_per_mip_block_levels(astc4, 512, 369, 3, 8192, |lv| match lv {
+        0 => Some((512, 369, l0.as_slice())),
+        1 => Some((256, 186, l1.as_slice())),
+        2 => Some((128, 92, l2.as_slice())),
+        _ => None,
+    })
+    .is_none());
+
+    // Invalid per-mip head never publishes an orphaned tail.
+    let mut tail_called = false;
+    assert!(run_validated_head_before_tail(
+        true,
+        || plan_per_mip_block_levels(astc4, 512, 369, 3, 64, get),
+        || tail_called = true,
+    )
+    .is_none());
+    assert!(!tail_called);
 }

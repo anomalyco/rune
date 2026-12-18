@@ -261,6 +261,56 @@ impl Renderer {
         true
     }
 
+    /// Binds one per-mip native block texture published by `ImageUploadWorker` (view mip 0) as a
+    /// non-owning `ImageSlotTexture::Shared` handle without inserting into `block_images.textures`
+    /// or re-attaching `GpuBudget` head control.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn bind_worker_per_mip_page(
+        &mut self,
+        device: &rune_gpu::Device,
+        images: &ImageAtlas,
+        index: usize,
+        key: (u64, u32, u64, u64),
+        tex: rune_gpu::Texture,
+        is_new_append: bool,
+        dropped_or_replaced: &mut bool,
+    ) -> bool {
+        let same_binding = self.uploads.block_images.keys[index] == Some(key)
+            && self.uploads.block_images.page_kinds[index] == Some(PageTexKind::WorkerMip)
+            && self.uploads.block_images.mip_levels[index] == 0
+            && self.images[index].as_ref().is_some_and(|(t, _)| *t == tex);
+        if same_binding {
+            return false;
+        }
+        let replaced = self.unbind_image_page(index, images);
+        *dropped_or_replaced |= replaced;
+        let bind = Self::image_bind_group_mip(
+            device,
+            &self.bind_layout,
+            &self.globals,
+            self.uber.outlines(),
+            &self.atlas,
+            &tex,
+            &self.image_sampler,
+            None,
+            0,
+        );
+        self.images[index] = Some((ImageSlotTexture::Shared(tex), bind));
+        self.uploads.block_images.mip_levels[index] = 0;
+        self.uploads.block_images.keys[index] = Some(key);
+        self.uploads.block_images.page_kinds[index] = Some(PageTexKind::WorkerMip);
+        if is_new_append && !replaced {
+            self.layers.bump_image_version_preserving_uvs(index);
+        } else {
+            self.layers.bump_image_version(index);
+        }
+        self.layers.sync_uploaded_image_slots(index, images);
+        self.layers.invalidate_caches_for_image_page(index);
+        self.layers.bump_image_page_content(index);
+        true
+    }
+
     /// Adopts an off-UI-thread uploaded standalone multi-mip RGBA8 texture for `index` in O(1),
     /// or uploads synchronously on `wasm32` / frame-0 headless draws where no worker texture was
     /// pre-published (#6107). Returns `true` when this page still needs a retry on a future frame.

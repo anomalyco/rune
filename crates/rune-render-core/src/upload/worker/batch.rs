@@ -223,6 +223,7 @@ fn finalize_prepared_head<'a>(
     });
     let uploaded = Arc::new(UploadedImageTexture {
         texture: texture.clone(),
+        per_mip: Vec::new(),
         device_key,
         generation: payload.generation,
         format,
@@ -590,6 +591,8 @@ fn prepare_staged_head<'a>(
                 estimated,
             );
         }
+
+        if native_ok { return StagedHeadPlan::Oversized; }
 
         let mut base_mip = 0usize;
         let mut base_dims = None;

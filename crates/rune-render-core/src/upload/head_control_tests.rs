@@ -604,3 +604,29 @@ fn owned_mip_group_lease_disarms_on_sibling_mip_growth_and_releases_all_on_budge
     assert_eq!((s3.destroyed.load(Ordering::Acquire), s3.dropped.load(Ordering::Acquire)), (0, 1));
     assert!(!lease2.make_non_volatile());
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn owned_mip_group_control_with_slot_evicts_once_on_active_release() {
+    let group = OwnedMipGroupControl::new_with_slot(true, None, 42);
+    let destroyed = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let probe = MipGroupProbe {
+        destroyed: Arc::clone(&destroyed),
+        dropped: Arc::clone(&dropped),
+        volatile: Arc::new(AtomicBool::new(false)),
+    };
+    assert_eq!(group.upsert_probe_for_test(0, probe, 128), 128);
+    let old_lease = OwnedMipGroupLease::new(Arc::clone(&group));
+    let active_lease = OwnedMipGroupLease::new(Arc::clone(&group));
+    old_lease.disarm_for_replace();
+    old_lease.release();
+    assert_eq!(group.evict_count_for_test(), 0);
+    assert_eq!(destroyed.load(Ordering::Acquire), 0);
+
+    active_lease.release();
+    active_lease.release();
+    assert_eq!(group.evict_count_for_test(), 1);
+    assert_eq!((destroyed.load(Ordering::Acquire), dropped.load(Ordering::Acquire)), (1, 1));
+    assert_eq!(group.mip_count_for_test(), 0);
+}
