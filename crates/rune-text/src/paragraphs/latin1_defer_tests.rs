@@ -401,3 +401,158 @@ fn deferred_latin1_with_opentype_features_and_arrow_ligatures_matches_shaped_lay
     let dr_plain = drain_clone(&pl_plain);
     assert_row_parity(&pl_plain, &dr_plain, &plain_doc, plain_ranges[45], "plain-cafe");
 }
+
+#[test]
+fn deferred_latin1_bracket_contextual_rules_defer_when_unmatched_and_match_parity() {
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+
+    // Lowercase bracketed rows whose Inter `calt` neighbour rules cannot match must defer at
+    // 610 px and keep exact 0-ULP parity across 610 -> 92 -> 610 resizes.
+    for (label, doc, ranges) in [
+        {
+            let (d, r) = build_rows(112, "\n", |i| format!("row {i:03} a[tea]m école"));
+            ("ateam", d, r)
+        },
+        {
+            let (d, r) = build_rows(112, "\n", |i| {
+                format!("{i:06} [draft], café résumé numéro {:06} en cours", 112 - i)
+            });
+            ("draft-comma", d, r)
+        },
+    ] {
+        let mut ts = local_ts();
+        let input = editor_input(&doc, style);
+        let TextLayout::Paragraphs(pl_w1) =
+            ts.layout_text(&input, true, 1.0, Some(610.0), Alignment::Start, None)
+        else {
+            panic!("expected ParagraphLayout");
+        };
+        assert!(!pl_w1.piece_at(ranges[45].0).shaped, "{label} row 45 must defer at 610 px");
+        let dr_w1 = drain_clone(&pl_w1);
+        assert_eq!(pl_w1.total_visual_lines(), dr_w1.total_visual_lines(), "{label} w1 lines");
+        assert_eq!(pl_w1.height.to_bits(), dr_w1.height.to_bits(), "{label} w1 height");
+        assert_eq!(pl_w1.width.to_bits(), dr_w1.width.to_bits(), "{label} w1 width");
+        assert_row_parity(&pl_w1, &dr_w1, &doc, ranges[45], &format!("{label}-610"));
+
+        let TextLayout::Paragraphs(pl_nar) = ts.layout_text(
+            &input,
+            true,
+            1.0,
+            Some(92.0),
+            Alignment::Start,
+            Some(&TextLayout::Paragraphs(Rc::clone(&pl_w1))),
+        ) else {
+            panic!("expected ParagraphLayout");
+        };
+        let dr_nar = drain_clone(&pl_nar);
+        assert_eq!(pl_nar.total_visual_lines(), dr_nar.total_visual_lines(), "{label} nar lines");
+        assert_eq!(pl_nar.height.to_bits(), dr_nar.height.to_bits(), "{label} nar height");
+        assert_eq!(pl_nar.width.to_bits(), dr_nar.width.to_bits(), "{label} nar width");
+        assert_row_parity(&pl_nar, &dr_nar, &doc, ranges[45], &format!("{label}-92"));
+
+        let TextLayout::Paragraphs(pl_w2) = ts.layout_text(
+            &input,
+            true,
+            1.0,
+            Some(610.0),
+            Alignment::Start,
+            Some(&TextLayout::Paragraphs(Rc::clone(&pl_nar))),
+        ) else {
+            panic!("expected ParagraphLayout");
+        };
+        let dr_w2 = drain_clone(&pl_w2);
+        assert_eq!(pl_w2.total_visual_lines(), dr_w2.total_visual_lines(), "{label} w2 lines");
+        assert_eq!(pl_w2.height.to_bits(), dr_w2.height.to_bits(), "{label} w2 height");
+        assert_eq!(pl_w2.width.to_bits(), dr_w2.width.to_bits(), "{label} w2 width");
+        assert_row_parity(&pl_w2, &dr_w2, &doc, ranges[45], &format!("{label}-610-again"));
+    }
+
+    // Unsafe bracket/punctuation contexts must stay eager and match shaped output at 0 ULP.
+    for (label, row) in [
+        ("Draft-comma", "000045 [Draft], café résumé numéro 000067 en cours"),
+        ("bracket-A", "000045 [A] café"),
+        ("bracket-9", "000045 [9] café"),
+        ("upper-before", "row 045 A[tea]m école"),
+        ("upper-after", "row 045 a[tea]M école"),
+        ("latin1-upper-before", "000045 É[draft]"),
+        ("latin1-upper-after", "000045 [draft]É"),
+        ("star-I", "é *I"),
+    ] {
+        let (doc, ranges) = build_rows(112, "\n", |_| row.to_owned());
+        let mut ts = local_ts();
+        let TextLayout::Paragraphs(pl) = ts.layout_text(
+            &editor_input(&doc, style),
+            true,
+            1.333,
+            Some(610.0),
+            Alignment::Start,
+            None,
+        ) else {
+            panic!("expected ParagraphLayout");
+        };
+        assert!(pl.piece_at(ranges[45].0).shaped, "{label} must remain eager");
+        let dr = drain_clone(&pl);
+        assert_row_parity(&pl, &dr, &doc, ranges[45], label);
+    }
+
+    // Controls `[draft] ` (single and double space after `]`) and bracketed rows under optional
+    // OpenType features must match shaped output at 0 ULP, with `[9]` staying eager under `tnum=1`.
+    for (label, gap) in [("draft-space-1", " "), ("draft-space-2", "  ")] {
+        let (sp_doc, sp_ranges) = build_rows(112, "\n", |i| {
+            format!("{i:06} [draft]{gap}café résumé numéro {:06} en cours", 112 - i)
+        });
+        let mut ts = local_ts();
+        let TextLayout::Paragraphs(pl_sp) = ts.layout_text(
+            &editor_input(&sp_doc, style),
+            true,
+            1.333,
+            Some(610.0),
+            Alignment::Start,
+            None,
+        ) else {
+            panic!("expected ParagraphLayout");
+        };
+        let dr_sp = drain_clone(&pl_sp);
+        assert_eq!(pl_sp.total_visual_lines(), dr_sp.total_visual_lines(), "{label} lines");
+        assert_eq!(pl_sp.height.to_bits(), dr_sp.height.to_bits(), "{label} height");
+        assert_eq!(pl_sp.width.to_bits(), dr_sp.width.to_bits(), "{label} width");
+        assert_row_parity(&pl_sp, &dr_sp, &sp_doc, sp_ranges[45], label);
+    }
+
+    let feature_sets: &[(&str, &[([u8; 4], u16)])] = &[
+        ("default", &[]),
+        ("ss05", &[(*b"ss05", 1)]),
+        ("ss06", &[(*b"ss06", 1)]),
+        ("tnum", &[(*b"tnum", 1)]),
+        ("dlig", &[(*b"dlig", 1)]),
+        ("calt", &[(*b"calt", 1)]),
+    ];
+    let (f_doc, f_ranges) = build_rows(112, "\n", |i| format!("{i:06} [draft], café"));
+    for &(tag_name, feats) in feature_sets {
+        let mut input = editor_input(&f_doc, style);
+        input.element_features = feats;
+        let mut ts = local_ts();
+        let TextLayout::Paragraphs(pl) =
+            ts.layout_text(&input, true, 1.333, Some(610.0), Alignment::Start, None)
+        else {
+            panic!("expected ParagraphLayout");
+        };
+        let dr = drain_clone(&pl);
+        assert_eq!(pl.height.to_bits(), dr.height.to_bits(), "draft-{tag_name} height");
+        assert_eq!(pl.width.to_bits(), dr.width.to_bits(), "draft-{tag_name} width");
+        assert_row_parity(&pl, &dr, &f_doc, f_ranges[45], &format!("draft-{tag_name}"));
+    }
+    let (t9_doc, t9_ranges) = build_rows(112, "\n", |_| "000045 [9] café".to_owned());
+    let tnum = [(*b"tnum", 1)];
+    let mut t9_in = editor_input(&t9_doc, style);
+    t9_in.element_features = &tnum;
+    let mut ts = local_ts();
+    let TextLayout::Paragraphs(pl_t9) =
+        ts.layout_text(&t9_in, true, 1.333, Some(610.0), Alignment::Start, None)
+    else {
+        panic!("expected ParagraphLayout");
+    };
+    assert!(pl_t9.piece_at(t9_ranges[45].0).shaped, "[9] must stay eager under tnum=1");
+    let dr_t9 = drain_clone(&pl_t9);
+    assert_row_parity(&pl_t9, &dr_t9, &t9_doc, t9_ranges[45], "bracket-9-tnum");
+}
