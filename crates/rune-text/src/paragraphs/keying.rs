@@ -277,7 +277,7 @@ pub(super) fn key_paragraphs_with_bounded(spec: &TextInput<'_>, layout_spans: &[
                 } else {
                     grouped_row_fits(r.ascii, words.len(), floor, r.max_width, m.lines, m.widths, line_h)
                 })
-            } else if printable != Some(false) && let Some((h, w)) = r.ascii.one_line_with_pairs(words, r.max_width, floor, printable == Some(true), active_pairs) {
+            } else if printable != Some(false) && let Some((h, w)) = if !r.edit { r.ascii.one_line_with_pairs_exact(words, r.max_width, floor, printable == Some(true), active_pairs) } else { r.ascii.one_line_with_pairs(words, r.max_width, floor, printable == Some(true), active_pairs) } {
                 if !groups_failed && flow == Flow::Ltr && words.len() >= lazy::GROUP_MIN_BYTES
                     && let Some(fw) = r.fixed_wrap
                     && let Some(plan) = group_plan

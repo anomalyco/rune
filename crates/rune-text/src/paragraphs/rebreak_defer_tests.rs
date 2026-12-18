@@ -417,112 +417,111 @@ fn contextual_arrow_rows_defer_at_certified_width_and_fail_closed_at_ambiguous_w
     let spec = editor_input(&doc, &[], style);
     let mid = ranges[1_200].0;
 
+    let owned = |ts: &mut TextSystem,
+                 sp: &TextInput<'_>,
+                 sc: f32,
+                 w: f32,
+                 prev: Option<Rc<ParagraphLayout>>,
+                 tag: &str| {
+        expect_pl(
+            ts.layout_text_owned(
+                sp,
+                true,
+                sc,
+                Some(w),
+                Alignment::Start,
+                prev.map(TextLayout::Paragraphs),
+            ),
+            tag,
+        )
+    };
+    let check_dims = |a: &ParagraphLayout, b: &ParagraphLayout, tag: &str| {
+        assert_eq!(
+            (a.width.to_bits(), a.full_width.to_bits()),
+            (b.width.to_bits(), b.full_width.to_bits()),
+            "{tag}: width"
+        );
+        assert_eq!(
+            (a.height.to_bits(), a.total_visual_lines()),
+            (b.height.to_bits(), b.total_visual_lines()),
+            "{tag}: v"
+        );
+    };
     let mut cold_ts = local_text_system();
-    let mut cold_360 = expect_pl(
-        cold_ts.layout_text(&spec, true, scale, Some(360.0), Alignment::Start, None),
-        "cold-360",
-    );
+    let mut cold_360 = owned(&mut cold_ts, &spec, scale, 360.0, None, "cold-360");
     settle_in_place(&mut cold_ts, &mut cold_360, "cold-360");
+    let mut cold_1600 = owned(&mut cold_ts, &spec, scale, 1_600.0, None, "cold-1600");
+    settle_in_place(&mut cold_ts, &mut cold_1600, "cold-1600");
 
-    // 1. Settled at 2000 -> 1600 (single-line waiting runs) -> 360 (certified wrapped waiting runs).
+    // 1. Contextual `->` rows have non-exact single-line upper bounds, so settled 2000 -> 1600 and
+    //    2000 -> 360 both fail closed (0 cold shapes) with exact `width`/`full_width` parity.
     let mut ts = local_text_system();
-    let mut pl0 = expect_pl(
-        ts.layout_text_owned(&spec, true, scale, Some(2_000.0), Alignment::Start, None),
-        "init-2000",
-    );
+    let mut pl0 = owned(&mut ts, &spec, scale, 2_000.0, None, "init-2000");
     settle_in_place(&mut ts, &mut pl0, "settle-arrow");
     let shaped0 = ts.shaped;
-
-    let pl_1600 = expect_pl(
-        ts.layout_text_owned(
-            &spec,
-            true,
-            scale,
-            Some(1_600.0),
-            Alignment::Start,
-            Some(TextLayout::Paragraphs(Rc::clone(&pl0))),
-        ),
-        "narrow-1600",
+    let ascii = ts.ascii_line_with(style, scale, false, &[]).expect("ascii");
+    assert!(
+        ascii
+            .one_line_with_pairs(arrow, Some(1_600.0), 0.0, true, None)
+            .is_some()
     );
-    assert_eq!(ts.shaped, shaped0);
-    assert!(pl_1600.waiting() && !pl_1600.piece_at(mid).shaped);
-    assert!(pl_1600.paragraphs.len() < 128);
+    assert!(
+        ascii
+            .one_line_with_pairs_exact(arrow, Some(1_600.0), 0.0, true, None)
+            .is_none()
+    );
 
-    // Narrowing from settled pl0 to 360 px fails closed when `->` sits on the widest line so
-    // `width` and `full_width` stay exact (rebreaking existing shaped paragraphs, 0 cold shapes).
-    let pl_360 = expect_pl(
-        ts.layout_text(
-            &spec,
-            true,
-            scale,
-            Some(360.0),
-            Alignment::Start,
-            Some(&TextLayout::Paragraphs(Rc::clone(&pl0))),
-        ),
-        "narrow-360-settled",
+    let pl_1600 = owned(
+        &mut ts,
+        &spec,
+        scale,
+        1_600.0,
+        Some(Rc::clone(&pl0)),
+        "n-1600",
+    );
+    assert_eq!(
+        ts.shaped, shaped0,
+        "single-line contextual rebreak must not cold-shape"
+    );
+    assert!(pl_1600.piece_at(mid).shaped);
+    check_dims(&pl_1600, &cold_1600, "narrow-1600");
+
+    let pl_360 = owned(
+        &mut ts,
+        &spec,
+        scale,
+        360.0,
+        Some(Rc::clone(&pl0)),
+        "n-360-s",
     );
     assert_eq!(
         ts.shaped, shaped0,
         "non-exact width rebreak must not cold-shape"
     );
     assert!(pl_360.piece_at(mid).shaped);
-    assert_eq!(pl_360.width.to_bits(), cold_360.width.to_bits());
-    assert_eq!(pl_360.full_width.to_bits(), cold_360.full_width.to_bits());
-    assert_eq!(pl_360.height.to_bits(), cold_360.height.to_bits());
-    assert_eq!(pl_360.total_visual_lines(), cold_360.total_visual_lines());
-    // Narrowing from waiting single-line runs also fails closed to exact width/full_width parity.
-    let pl_360_w = expect_pl(
-        ts.layout_text_owned(
-            &spec,
-            true,
-            scale,
-            Some(360.0),
-            Alignment::Start,
-            Some(TextLayout::Paragraphs(pl_1600)),
-        ),
-        "narrow-360-waiting",
-    );
-    assert!(pl_360_w.piece_at(mid).shaped);
-    assert_eq!(pl_360_w.width.to_bits(), cold_360.width.to_bits());
-    assert_eq!(pl_360_w.full_width.to_bits(), cold_360.full_width.to_bits());
-    assert_eq!(pl_360_w.height.to_bits(), cold_360.height.to_bits());
-    assert_eq!(pl_360_w.total_visual_lines(), cold_360.total_visual_lines());
+    check_dims(&pl_360, &cold_360, "narrow-360-settled");
 
-    // 2. Ambiguous widths (331 px, 400 px) fail closed and reuse existing shaped layouts (0 cold shapes).
+    // Isolate waiting-to-waiting 1600 -> 360 in a fresh TextSystem so it cannot hit `ts`'s cache.
+    let mut ts_w = local_text_system();
+    let pl_1600_w = owned(&mut ts_w, &spec, scale, 1_600.0, None, "init-1600-w");
+    assert!(pl_1600_w.waiting() && !pl_1600_w.piece_at(mid).shaped);
+    let pl_360_w = owned(&mut ts_w, &spec, scale, 360.0, Some(pl_1600_w), "n-360-w");
+    assert!(pl_360_w.piece_at(mid).shaped);
+    check_dims(&pl_360_w, &cold_360, "narrow-360-waiting");
+
+    // 2. Ambiguous widths (331 px, 400 px) fail closed and reuse existing shaped layouts.
     for amb_w in [331.0_f32, 400.0] {
-        let pl_amb = expect_pl(
-            ts.layout_text(
-                &spec,
-                true,
-                scale,
-                Some(amb_w),
-                Alignment::Start,
-                Some(&TextLayout::Paragraphs(Rc::clone(&pl0))),
-            ),
-            "ambiguous",
-        );
+        let pl_amb = owned(&mut ts, &spec, scale, amb_w, Some(Rc::clone(&pl0)), "amb");
         assert_eq!(
             ts.shaped, shaped0,
-            "w={amb_w}: fail-closed fallback must rebreak, not cold-shape"
+            "w={amb_w}: must rebreak, not cold-shape"
         );
         assert!(
             pl_amb.piece_at(mid).shaped,
             "w={amb_w}: ambiguous row must stay shaped"
         );
-        let cold_amb = expect_pl(
-            cold_ts.layout_text(&spec, true, scale, Some(amb_w), Alignment::Start, None),
-            "cold-amb",
-        );
-        assert_eq!(
-            pl_amb.height.to_bits(),
-            cold_amb.height.to_bits(),
-            "w={amb_w}: height"
-        );
-        assert_eq!(
-            pl_amb.total_visual_lines(),
-            cold_amb.total_visual_lines(),
-            "w={amb_w}: lines"
-        );
+        let cold_amb = owned(&mut cold_ts, &spec, scale, amb_w, None, "cold-amb");
+        check_dims(&pl_amb, &cold_amb, "amb");
     }
 
     // 3. Unique contextual rows with non-exact widest line fail closed with exact width parity.
@@ -531,33 +530,14 @@ fn contextual_arrow_rows_defer_at_certified_width_and_fail_closed_at_ambiguous_w
     });
     let u_spec = editor_input(&u_doc, &[], style);
     let mut ts_u = local_text_system();
-    let mut u0 = expect_pl(
-        ts_u.layout_text_owned(&u_spec, true, scale, Some(1_600.0), Alignment::Start, None),
-        "u-init",
-    );
+    let mut u0 = owned(&mut ts_u, &u_spec, scale, 1_600.0, None, "u-init");
     settle_in_place(&mut ts_u, &mut u0, "u-settle");
     let u_shaped0 = ts_u.shaped;
-    let u1 = expect_pl(
-        ts_u.layout_text_owned(
-            &u_spec,
-            true,
-            scale,
-            Some(435.0),
-            Alignment::Start,
-            Some(TextLayout::Paragraphs(u0)),
-        ),
-        "u-435",
-    );
+    let u1 = owned(&mut ts_u, &u_spec, scale, 435.0, Some(u0), "u-435");
     assert_eq!(ts_u.shaped, u_shaped0);
-    let mut cold_u = expect_pl(
-        cold_ts.layout_text(&u_spec, true, scale, Some(435.0), Alignment::Start, None),
-        "cold-u",
-    );
+    let mut cold_u = owned(&mut cold_ts, &u_spec, scale, 435.0, None, "cold-u");
     settle_in_place(&mut cold_ts, &mut cold_u, "cold-u");
-    assert_eq!(u1.width.to_bits(), cold_u.width.to_bits());
-    assert_eq!(u1.full_width.to_bits(), cold_u.full_width.to_bits());
-    assert_eq!(u1.height.to_bits(), cold_u.height.to_bits());
-    assert_eq!(u1.total_visual_lines(), cold_u.total_visual_lines());
+    check_dims(&u1, &cold_u, "u-435");
     assert!(u1.piece_at(u_ranges[1_200].0).shaped);
 
     // 4. Contextual row whose clean wrapped line strictly dominates `->` defers with exact width.
@@ -565,34 +545,15 @@ fn contextual_arrow_rows_defer_at_certified_width_and_fail_closed_at_ambiguous_w
     let (d_doc, d_ranges) = build_doc(N, "\n", |_| dom.to_owned());
     let d_spec = editor_input(&d_doc, &[], style);
     let mut ts_d = local_text_system();
-    let mut d0 = expect_pl(
-        ts_d.layout_text_owned(&d_spec, true, 1.0, Some(1_600.0), Alignment::Start, None),
-        "d-init",
-    );
+    let mut d0 = owned(&mut ts_d, &d_spec, 1.0, 1_600.0, None, "d-init");
     settle_in_place(&mut ts_d, &mut d0, "d-settle");
     let d_shaped0 = ts_d.shaped;
-    let d1 = expect_pl(
-        ts_d.layout_text_owned(
-            &d_spec,
-            true,
-            1.0,
-            Some(300.0),
-            Alignment::Start,
-            Some(TextLayout::Paragraphs(d0)),
-        ),
-        "d-300",
-    );
+    let d1 = owned(&mut ts_d, &d_spec, 1.0, 300.0, Some(d0), "d-300");
     assert_eq!(ts_d.shaped, d_shaped0);
     assert!(d1.waiting() && !d1.piece_at(d_ranges[1_200].0).shaped);
-    let mut cold_d = expect_pl(
-        cold_ts.layout_text(&d_spec, true, 1.0, Some(300.0), Alignment::Start, None),
-        "cold-d",
-    );
+    let mut cold_d = owned(&mut cold_ts, &d_spec, 1.0, 300.0, None, "cold-d");
     settle_in_place(&mut cold_ts, &mut cold_d, "cold-d");
-    assert_eq!(d1.width.to_bits(), cold_d.width.to_bits());
-    assert_eq!(d1.full_width.to_bits(), cold_d.full_width.to_bits());
-    assert_eq!(d1.height.to_bits(), cold_d.height.to_bits());
-    assert_eq!(d1.total_visual_lines(), cold_d.total_visual_lines());
+    check_dims(&d1, &cold_d, "d-300");
 }
 
 #[test]
