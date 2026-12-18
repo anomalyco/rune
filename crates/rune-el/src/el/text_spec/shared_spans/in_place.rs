@@ -77,22 +77,29 @@ impl SharedSpans {
 
     /// Mutates the backing `Rc<[ColorSpan]>` slice in place when uniquely owned (`Rc::strong_count == 1`),
     /// re-verifying its `SpanProof` on return. Returns `true` when mutated in place (zero allocation).
+    ///
+    /// Detaches `*self` to `Self::Empty` before invoking `f` so an unwind cannot leave partially
+    /// mutated spans or a stale certified proof on `*self`.
     #[doc(hidden)]
     pub fn try_edit_color_in_place(&mut self, f: impl FnOnce(&mut [ColorSpan])) -> bool {
-        let Self::ColorShared(rc, proof) = self else { return false };
-        let Some(slice) = Rc::get_mut(rc) else { return false };
+        let Self::ColorShared(rc, _) = self else { return false };
+        if Rc::strong_count(rc) != 1 || Rc::weak_count(rc) != 0 {
+            return false;
+        }
+        let Self::ColorShared(mut rc, _) = std::mem::replace(self, Self::Empty) else {
+            unreachable!()
+        };
+        let slice = Rc::get_mut(&mut rc).expect("unique ColorShared Rc");
         f(slice);
         let p = SpanProof::verify_color_spans(slice);
         if p.is_sorted_disjoint() {
-            *proof = SealedSpanProof::new(p, true);
+            *self = Self::ColorShared(rc, SealedSpanProof::new(p, true));
             return true;
         }
         let flat = crate::text::flatten_color_spans(slice);
-        *self = if flat.is_empty() {
-            Self::Empty
-        } else {
-            Self::ColorShared(flat.into(), SealedSpanProof::new(SpanProof::EMPTY, true))
-        };
+        if !flat.is_empty() {
+            *self = Self::ColorShared(flat.into(), SealedSpanProof::new(SpanProof::EMPTY, true));
+        }
         true
     }
 

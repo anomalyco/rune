@@ -236,7 +236,7 @@ impl SharedSpans {
         match self {
             Self::Empty => Self::Empty,
             Self::ColorShared(rc, _) => {
-                if a == 0 && rc.last().is_some_and(|s| s.end <= b) {
+                if a == 0 && !rc.is_empty() && rc.iter().all(|s| s.start < s.end && s.end <= b) {
                     return self.clone();
                 }
                 let first = rc.partition_point(|s| s.end <= a);
@@ -255,15 +255,8 @@ impl SharedSpans {
             }
             _ => {
                 let spans = self.as_slice();
-                if a == 0 {
-                    let fits = if self.proof().is_sorted_disjoint() {
-                        spans.last().is_some_and(|s| s.end <= b)
-                    } else {
-                        !spans.is_empty() && spans.iter().all(|s| s.start < s.end && s.end <= b)
-                    };
-                    if fits {
-                        return self.clone();
-                    }
+                if a == 0 && !spans.is_empty() && spans.iter().all(|s| s.start < s.end && s.end <= b) {
+                    return self.clone();
                 }
                 let out: Vec<Span> = spans
                     .iter()
