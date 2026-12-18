@@ -171,13 +171,18 @@ macos-backdrop = ["desktop-shell", "rune-shell/macos-backdrop"]
 # Windows 11 hardware checks confirm unfocused overlay blur and spring tracking; off, no
 # `Windows.UI.Composition` types or WinRT composition features are compiled in.
 windows-system-material = ["desktop-shell", "rune-runtime/windows-system-material", "rune-runtime-paint/windows-system-material", "rune-host/windows-system-material", "rune-shell/windows-system-material"]
+# Zero-copy native surfaces (`NativeSurface`, `El::native_surface`, `Frame::surface_texture`,
+# `native_surface::PlaneRecycler`, `VideoFrame`, and rational time primitives) via
+# `rune-media-surface`, without pulling in `rune-media-av` (video/audio playback, recording,
+# probing, or thumbnails). Implied by `media`. Enable with `default-features = false` when an app
+# pushes its own frames without media playback; `SurfaceFit`, `SurfacePlace`, and `ColorInfo` stay
+# available via `rune-image` even when both features are off.
+native-surface = ["full-runtime", "dep:rune-media-surface", "rune-render-core/media", "rune-render-fx?/media", "rune-el/media", "rune-runtime/media", "rune-runtime-paint/media", "rune-host/native-surface", "rune-devtools/native-surface"]
 # Video and audio playback (`Player`, `AudioOutput`, `AudioClip`, `Recorder`), media probing and
-# thumbnails (`probe_media`, `Thumbnails`), and zero-copy native surfaces (`NativeSurface`,
-# `El::native_surface`, `El::video`, `Frame::surface_texture`) via `rune-media-surface` and
-# `rune-media-av`. On by default; disable with `default-features = false` when an app never shows
-# a `NativeSurface` or plays/records media so neither media crate is linked. `SurfaceFit`,
-# `SurfacePlace`, and `ColorInfo` stay available via `rune-image`.
-media = ["full-runtime", "dep:rune-media-surface", "dep:rune-media-av", "rune-render-core/media", "rune-render-fx?/media", "rune-el/media", "rune-runtime/media", "rune-runtime-paint/media", "rune-host/media", "rune-devtools/media"]
+# thumbnails (`probe_media`, `Thumbnails`), plus `native-surface` (`El::video`) via `rune-media-av`
+# and `rune-media-surface`. On by default; disable with `default-features = false` when an app
+# never shows a `NativeSurface` or plays/records media so neither media crate is linked.
+media = ["native-surface", "dep:rune-media-av", "rune-host/media", "rune-devtools/media"]
 # Opt-in pure-Rust compressed audio decoding for `AudioClip` (MP3, AAC/M4A, Ogg Vorbis/Opus,
 # WebM/Matroska, FLAC, AIFF, and WAV) via `rune-audio`. Off by default so minimal windows avoid
 # compiling the audio codec crate; uncompressed WAV and raw PCM stay available.

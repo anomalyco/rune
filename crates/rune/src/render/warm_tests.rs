@@ -40,9 +40,9 @@ mod warm_renderer {
         #[cfg(not(target_os = "macos"))]
         {
             let warm = renderer.into_warm().expect("new renderer has no native surface renderer");
-            #[cfg_attr(not(feature = "media"), allow(unused_mut))]
+            #[cfg_attr(not(feature = "native-surface"), allow(unused_mut))]
             let mut renderer = std::thread::spawn(move || Renderer::from_warm(warm)).join().expect("attach thread");
-            #[cfg(feature = "media")]
+            #[cfg(feature = "native-surface")]
             {
                 use crate::native_surface::{ByteFrame, ColorInfo, Format, ImageFilter, NativeSurface, SurfaceDraw, SurfaceFit, SurfacePlace};
                 let surface = NativeSurface::new();
@@ -64,7 +64,7 @@ mod warm_renderer {
                 assert!(direct.surface_texture(&gpu.device, &gpu.queue, &NativeSurface::new()).unwrap().is_none());
                 assert!(direct.into_warm().is_none(), "renderer with surface_importer must not convert to WarmRenderer");
             }
-            #[cfg(not(feature = "media"))]
+            #[cfg(not(feature = "native-surface"))]
             assert!(renderer.into_warm().is_some(), "renderer without media stays convertible to WarmRenderer");
         }
     }

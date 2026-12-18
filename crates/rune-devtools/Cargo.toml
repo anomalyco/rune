@@ -63,11 +63,15 @@ json = [
     "rune-runtime-paint/json",
     "rune-host/json",
 ]
-media = [
-    "dep:rune-media-av",
+native-surface = [
     "rune-el/media",
     "rune-runtime/media",
     "rune-runtime-paint/media",
+    "rune-host/native-surface",
+]
+media = [
+    "native-surface",
+    "dep:rune-media-av",
     "rune-host/media",
 ]
 png = [

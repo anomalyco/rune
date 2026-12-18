@@ -204,7 +204,6 @@ impl Frame {
             orient,
             meta,
             release: None,
-            #[cfg(any(target_os = "linux", test, feature = "test-hooks"))]
             recycler: None,
         }
     }

@@ -292,14 +292,14 @@ fn run_acquire<H: FrameHost>(phase: &mut Phase, host: &mut H) -> Option<H::Drawa
     before_surfaces: impl FnOnce(&mut Renderer, &RuntimeCore),
 ) {
     renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
-    #[cfg(feature = "media")]
+    #[cfg(feature = "native-surface")]
     if async_surfaces {
         crate::render::runtime_hooks::build_gpu_surfaces(renderer, &gpu.device, rt);
     }
     before_surfaces(renderer, rt);
-    #[cfg(feature = "media")]
+    #[cfg(feature = "native-surface")]
     crate::render::runtime_hooks::prepare_gpu_surfaces(renderer, &gpu.device, &gpu.queue, rt, size);
-    #[cfg(not(feature = "media"))]
+    #[cfg(not(feature = "native-surface"))]
     let _ = size;
     sync_effect_slices(renderer, rt);
     crate::render::runtime_hooks::set_sync_element_shaders(

@@ -417,12 +417,12 @@ impl WindowFrame<'_> {
             surface.swap,
             self.state.pose_plan.is_none(),
         );
-        #[cfg(feature = "media")]
+        #[cfg(feature = "native-surface")]
         let surfaces_advanced = Presented::surface_revisions_advanced(
             self.host.app.rt(),
             &self.state.pre_prepare_surface_revs,
         );
-        #[cfg(not(feature = "media"))]
+        #[cfg(not(feature = "native-surface"))]
         let surfaces_advanced = false;
         let moving = info.animating || window_moving
             || self.host.app.rt().retained_present_animating() || surfaces_advanced;

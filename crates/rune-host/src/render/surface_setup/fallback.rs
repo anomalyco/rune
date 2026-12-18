@@ -311,7 +311,7 @@ impl Gpu {
                     match setup(&gpu, &surface) {
                         Ok(value) => {
                             let _ = fallback::step(&mut state, Event::Succeeded);
-                            #[cfg(feature = "media")] crate::native_surface::note_device(&gpu.device, draws_surfaces);
+                            #[cfg(feature = "native-surface")] crate::native_surface::note_device(&gpu.device, draws_surfaces);
                             return Ok((gpu, surface, value));
                         }
                         Err(err) => {
@@ -484,7 +484,7 @@ impl Gpu {
                                                 &info,
                                             );
                                         }
-                                        #[cfg(feature = "media")] crate::native_surface::note_device(&gpu.device, draws_surfaces);
+                                        #[cfg(feature = "native-surface")] crate::native_surface::note_device(&gpu.device, draws_surfaces);
                                         return Ok((gpu, surface, value));
                                     }
                                     Err(err) => {

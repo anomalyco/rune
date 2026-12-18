@@ -43,7 +43,7 @@ struct PreparedPageFrame {
     capture: Option<crate::frame::capture::GpuCaptureBatch>,
     armed_timer_seq: Option<u64>,
     obs_seq: Option<u64>,
-    #[cfg(feature = "media")]
+    #[cfg(feature = "native-surface")]
     pre_surface_revs: Vec<u64>,
 }
 
@@ -252,9 +252,9 @@ impl AndroidSurface {
                 gpu_telemetry.get_or_insert_with(|| Box::new(AndroidGpuTelemetry::new())).arm_display_timing(&attached.surface, swap_gen, frame_seq, obs_target);
             }
         }
-        #[cfg(feature = "media")]
+        #[cfg(feature = "native-surface")]
         let mut pre_surface_revs = Vec::new();
-        #[cfg(feature = "media")]
+        #[cfg(feature = "native-surface")]
         Presented::capture_surface_revisions(rt, &mut pre_surface_revs);
         self.apply_prewarm_shaders(renderer, rt, None);
         damage.prepare(renderer, &self.gpu, rt, dmg_target);
@@ -284,7 +284,7 @@ impl AndroidSurface {
         }
         PreparedPageFrame {
             frame, target, encoder, size, format: target_format, capture: None, armed_timer_seq, obs_seq,
-            #[cfg(feature = "media")] pre_surface_revs,
+            #[cfg(feature = "native-surface")] pre_surface_revs,
         }
     }
 
@@ -689,7 +689,7 @@ impl FrameHost for PageDraw<'_> {
     }
 
     fn submit_and_present(&mut self, prepared: PreparedPageFrame, _info: &StepInfo) -> Instant {
-        #[cfg(feature = "media")]
+        #[cfg(feature = "native-surface")]
         let (prepared, pre_surface_revs) = {
             let mut prepared = prepared;
             let revs = std::mem::take(&mut prepared.pre_surface_revs);
@@ -704,9 +704,9 @@ impl FrameHost for PageDraw<'_> {
             &mut self.present_returned,
         );
         self.offloaded_present = offloaded;
-        #[cfg(feature = "media")]
+        #[cfg(feature = "native-surface")]
         let revs_advanced = Presented::surface_revisions_advanced(self.page.core(), &pre_surface_revs);
-        #[cfg(not(feature = "media"))]
+        #[cfg(not(feature = "native-surface"))]
         let revs_advanced = false;
         let compositor_active = self.compositor_active();
         if can_record_android_presented(self.surface.surface_presented, self.surface.gpu.is_lost(), compositor_active, revs_advanced) {

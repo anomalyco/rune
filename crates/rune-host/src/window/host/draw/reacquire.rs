@@ -527,7 +527,7 @@ impl WindowFrame<'_> {
         drawable: rune_gpu::SurfaceTexture,
         info: &mut StepInfo,
     ) -> RenderPrep<PreparedWindowFrame> {
-        #[cfg(feature = "media")]
+        #[cfg(feature = "native-surface")]
         Presented::capture_surface_revisions(
             self.host.app.rt(),
             &mut self.state.pre_prepare_surface_revs,

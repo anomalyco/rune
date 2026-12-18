@@ -276,11 +276,18 @@ pub(crate) enum Source {
     WebExternal(web::WebExternalImage),
 }
 
-/// Returns owned [`ByteFrame`] plane buffers to a producer's pool when the last handle to a
-/// [`Frame`] drops.
-#[cfg(any(target_os = "linux", test, feature = "test-hooks"))]
-#[doc(hidden)]
+/// Receives owned [`ByteFrame`] plane buffers back once Rune finishes with a frame published via
+/// [`NativeSurface::push_bytes_with_recycler`](super::NativeSurface::push_bytes_with_recycler).
+///
+/// Implementors may receive [`recycle`](Self::recycle) on any thread (for example the producer
+/// thread when a newer frame replaces an unread one or validation rejects a frame, or a render /
+/// GPU completion thread once the last handle to the frame drops after upload finishes). Rune
+/// never holds the surface mailbox lock while calling `recycle`, and catches panics when unwinding
+/// is enabled.
 pub trait PlaneRecycler: Send + Sync {
+    /// Returns the `[plane0, plane1]` `Vec<u8>` buffers originally passed in [`ByteFrame::planes`].
+    ///
+    /// Their capacities are preserved so a pool can overwrite and reuse them without reallocating.
     fn recycle(&self, planes: [Vec<u8>; 2]);
 }
 
@@ -296,7 +303,6 @@ pub struct Frame {
     pub orient: Orient,
     pub(crate) meta: crate::frame::FrameMeta,
     pub(crate) release: Option<Arc<release::ReleaseGuard>>,
-    #[cfg(any(target_os = "linux", test, feature = "test-hooks"))]
     pub(crate) recycler: Option<Arc<dyn PlaneRecycler>>,
 }
 
@@ -319,7 +325,6 @@ impl Frame {
     }
 }
 
-#[cfg(any(target_os = "linux", test, feature = "test-hooks"))]
 impl Drop for Frame {
     fn drop(&mut self) {
         let Some(recycler) = self.recycler.take() else {

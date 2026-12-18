@@ -327,7 +327,7 @@ impl PaintFrame<'_> {
     ) {
         self.core.frame.clear_default_ui_prepared();
         let paint = self.core.paint_buffers_mut();
-        #[cfg(feature = "media")]
+        #[cfg(feature = "native-surface")]
         let had_live_surfaces = !paint.surfaces.is_empty();
         self.ui.draw_scaled_target_range_with(
             self.device,
@@ -342,7 +342,7 @@ impl PaintFrame<'_> {
             range,
             hook,
         );
-        #[cfg(feature = "media")]
+        #[cfg(feature = "native-surface")]
         if had_live_surfaces || !scaled.surfaces.is_empty() {
             self.ui
                 .prepare_surfaces(self.device, self.queue, paint.surfaces, self.size);
@@ -350,7 +350,7 @@ impl PaintFrame<'_> {
     }
 
     /// Imports `surface`'s current frame onto this frame's GPU device as `wgpu::Texture` plane(s).
-    #[cfg(feature = "media")]
+    #[cfg(feature = "native-surface")]
     pub fn surface_texture(
         &mut self,
         surface: &crate::NativeSurface,

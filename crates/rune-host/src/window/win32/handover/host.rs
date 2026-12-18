@@ -375,7 +375,7 @@ impl Host {
             {
                 let rt = self.app.rt_mut();
                 renderer.upload_images_retaining_cpu(&gpu.device, &gpu.queue, &mut rt.images);
-                #[cfg(feature = "media")]
+                #[cfg(feature = "native-surface")]
                 {
                     crate::render::runtime_hooks::build_gpu_surfaces(
                         &mut *renderer,

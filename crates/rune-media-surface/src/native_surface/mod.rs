@@ -142,11 +142,9 @@ pub use types::Frame;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
 pub(crate) use types::WebVideoFrame;
 pub use types::{
-    ByteFrame, ByteFrameDelta, ColorInfo, DirtyByteFrame, Format, Matrix, Orient, Transfer,
+    ByteFrame, ByteFrameDelta, ColorInfo, DirtyByteFrame, Format, Matrix, Orient, PlaneRecycler,
+    Transfer,
 };
-#[cfg(any(target_os = "linux", test, feature = "test-hooks"))]
-#[doc(hidden)]
-pub use types::PlaneRecycler;
 pub(crate) use types::Source;
 #[doc(hidden)]
 pub use types::validate_orient;
@@ -352,10 +350,10 @@ impl NativeSurface {
         self.push_bytes_oriented_with_peak(frame, None, frame_id, Orient::UP, None)
     }
 
-    /// Like [`Self::push_bytes`], returning the owned plane buffers to `recycler` once the last
-    /// handle to the published [`Frame`] drops (or immediately if validation rejects the frame).
-    #[cfg(any(target_os = "linux", test, feature = "test-hooks"))]
-    #[doc(hidden)]
+    /// Like [`Self::push_bytes`], returning `frame.planes` to `recycler` once the last internal
+    /// handle to the published frame drops (after it is replaced, cleared, or the surface drops
+    /// and any importer/GPU upload handle is released), or immediately if validation rejects it.
+    /// `recycle` runs outside the surface mailbox lock and may be invoked from any thread.
     pub fn push_bytes_with_recycler(
         &self,
         frame: ByteFrame,

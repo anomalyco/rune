@@ -610,7 +610,7 @@ impl Gpu {
         let gpu = Gpu::made(instance, adapter, device, queue, draws_surfaces);
         match setup(&gpu, &surface) {
             Ok(value) => {
-                #[cfg(feature = "media")]
+                #[cfg(feature = "native-surface")]
                 crate::native_surface::note_device(&gpu.device, draws_surfaces);
                 Ok((gpu, surface, value))
             }

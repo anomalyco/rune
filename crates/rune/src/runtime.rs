@@ -1211,7 +1211,7 @@ pub mod elements {
     #[doc(hidden)]
     #[path = "."]
     pub mod inspect {
-        #[cfg(feature = "media")]
+        #[cfg(feature = "native-surface")]
         #[allow(unused_imports)]
         use super::super::HashMap;
         #[allow(unused_imports)]
@@ -2591,7 +2591,7 @@ pub mod paint {
             };
             #[allow(unused_imports)]
             use super::*;
-            #[cfg(not(feature = "media"))]
+            #[cfg(not(feature = "native-surface"))]
             #[allow(unused_imports)]
             pub use rune_runtime_paint::runtime::paint::build::scaled::ScaledPaint;
             #[allow(unused_imports)]

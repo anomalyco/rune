@@ -58,12 +58,15 @@ keys-overlay = ["tooling"]
 layer-effects = ["rune-cpu-boot?/layer-effects", "rune-gpu/effects-shaders", "rune-present/retained-layers", "dep:rune-render-fx", "rune-render-core/uber-shaders", "rune-render-fx/uber-shaders"]
 macos-background-cursor = ["desktop-shell"]
 macos-standard-menus = ["desktop-shell"]
-media = [
+native-surface = [
     "dep:rune-media-surface",
-    "dep:rune-media-av",
     "rune-el/media",
     "rune-render-core/media", "rune-render-fx?/media",
     "rune-runtime/media",
+]
+media = [
+    "native-surface",
+    "dep:rune-media-av",
 ]
 metal-backend = ["rune-gpu/metal-backend", "rune-media-surface?/metal-backend", "rune-media-av?/metal-backend", "rune-render-core/metal-backend", "rune-render-fx?/metal-backend"]
 native-file-dialog = ["desktop-shell", "dbus", "rune-el/native-file-dialog"]

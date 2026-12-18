@@ -167,9 +167,9 @@ pub use rune_render_core::builtin_wgsl_hash;
 };
 #[cfg(any(target_os = "android", target_os = "linux"))]
 #[doc(hidden)] pub use rune_render_core::flush_pipeline_cache_async;
-#[cfg(feature = "media")]
+#[cfg(feature = "native-surface")]
 #[doc(hidden)] pub type PaintSurfaceDraw = crate::native_surface::SurfaceDraw;
-#[cfg(not(feature = "media"))]
+#[cfg(not(feature = "native-surface"))]
 #[doc(hidden)] pub use rune_render_core::PaintSurfaceDraw;
 #[cfg(all(feature = "media", any(target_os = "windows", test, feature = "test-hooks")))]
 #[cfg_attr(not(target_os = "windows"), allow(unused_imports))]
@@ -267,7 +267,7 @@ pub use rune_render_core::{
     perspective_bounds, shader_consts, supports_clear, unpack_u64_f32,
     unturn_point_2x3, unturn_point_3x3, wgpu_pipeline_cache, word,
 };
-#[cfg(feature = "media")]
+#[cfg(feature = "native-surface")]
 #[inline]
 #[doc(hidden)] pub fn end_layer(
     instances: &mut Vec<Instance>,
@@ -278,7 +278,7 @@ pub use rune_render_core::{
 ) {
     rune_render_core::instance::end_layer_generic(instances, surfaces, marks, start, surface_start);
 }
-#[cfg(not(feature = "media"))]
+#[cfg(not(feature = "native-surface"))]
 #[doc(hidden)] pub use rune_render_core::end_layer;
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)] pub use rune_render_core::{
