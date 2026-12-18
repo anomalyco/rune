@@ -408,7 +408,7 @@ fn under_placement_omits_slot_clip_path_builds_shield_and_degrades_when_disallow
         )
     };
 
-    let toolbar = Occluder::from_parts([20.0, 40.0, 300.0, 36.0], [0.0; 4], false, 0.9, None);
+    let toolbar = Occluder::from_parts([20.0, 40.0, 300.0, 36.0], [0.0; 4], 0.9, None);
     let draw = make_under(
         &slot_a,
         [20.0, 40.0, 300.0, 200.0],
@@ -467,7 +467,7 @@ fn under_placement_omits_slot_clip_path_builds_shield_and_degrades_when_disallow
         None
     );
 
-    let full_scrim = Occluder::from_parts([20.0, 40.0, 300.0, 200.0], [0.0; 4], false, 0.5, None);
+    let full_scrim = Occluder::from_parts([20.0, 40.0, 300.0, 200.0], [0.0; 4], 0.5, None);
     let covered = [make_under(
         &slot_a,
         [20.0, 40.0, 300.0, 200.0],
@@ -616,7 +616,7 @@ fn under_shield_preserves_rounded_corners_with_occluders_and_overlap() {
     };
 
     // 1. Centered occluder touching no corners keeps all four rounded arcs in `evenodd`.
-    let pill = Occluder::from_parts([120.0, 120.0, 80.0, 32.0], [16.0; 4], false, 0.9, None);
+    let pill = Occluder::from_parts([120.0, 120.0, 80.0, 32.0], [16.0; 4], 0.9, None);
     let centered = [make_under(&slot_a, [20.0, 40.0, 300.0, 200.0], 12.0, vec![pill])];
     let c_plans = build_frame_plan_with_under(&centered, 1.0, 0.0, true);
     let c_shield = build_shield_clip_path(&centered, &c_plans, 1.0, 0.0, [800.0, 600.0]).unwrap();
@@ -625,7 +625,7 @@ fn under_shield_preserves_rounded_corners_with_occluders_and_overlap() {
 
     // 2. Occluder partially overlapping a rounded corner falls back to conservative `nonzero`
     //    that shields all four visually opaque corners without parity inversion.
-    let badge = Occluder::from_parts([4.0, 4.0, 20.0, 12.0], [0.0; 4], false, 0.9, None);
+    let badge = Occluder::from_parts([4.0, 4.0, 20.0, 12.0], [0.0; 4], 0.9, None);
     let partial = [make_under(&slot_a, [0.0, 0.0, 120.0, 100.0], 12.0, vec![badge])];
     let p_plans = build_frame_plan_with_under(&partial, 1.0, 0.0, true);
     let p_shield = build_shield_clip_path(&partial, &p_plans, 1.0, 0.0, [400.0, 300.0]).unwrap();
