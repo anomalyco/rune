@@ -547,3 +547,24 @@ fn active_frame_scope_delivers_gpu_meta_same_frame_and_async_gpu_time_through_ob
     assert_eq!(spikes[0].get("seq").as_f64(), 1.0);
     assert_eq!(spikes[0].get("gpuMs").as_f64(), 0.64);
 }
+
+#[test]
+fn export_meta_renderer_omitted_when_none_and_serialized_when_set() {
+    let mon = WindowMonitor::new(MonitorConfig::default()).unwrap();
+    let now = rune::time::now();
+    assert_eq!(ExportMeta::default().renderer, None);
+
+    let without_raw = mon
+        .capture_export_at(now, ExportMeta::default(), None, "idle")
+        .to_json_string();
+    let without = JsonParser::parse(&without_raw).expect("valid RFC 8259 JSON");
+    assert!(!without.get("meta").as_obj().contains_key("renderer"));
+
+    let meta = ExportMeta::default().with_renderer("cpu-canvas");
+    assert_eq!(meta.renderer, Some("cpu-canvas"));
+    let with_raw = mon
+        .capture_export_at(now, meta, None, "idle")
+        .to_json_string();
+    let with = JsonParser::parse(&with_raw).expect("valid RFC 8259 JSON");
+    assert_eq!(with.get("meta").get("renderer").as_str(), "cpu-canvas");
+}

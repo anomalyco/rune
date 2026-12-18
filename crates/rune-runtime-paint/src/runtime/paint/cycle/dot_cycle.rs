@@ -385,13 +385,12 @@ impl PaintCycleDotCycleCoreExt for RuntimeCore {
     fn arm_dot_cycle_wake(&mut self, spec: &crate::DotCycle, wakes: bool, node_time_scale: f32, ambient_slot: Option<&mut Option<f64>>) {
         if !wakes || spec.held(self.reduced_motion) || !self.frame.live.visible() || !spec.has_animated_dots() { return; }
         self.paint.fast.or_insert().had_painted_loop = true;
-        if let Some(dt) = spec.frame_interval() {
+        if let Some((hz, dt)) = crate::runtime::paint::helpers::dot_cycle_wake_rate(spec, self.host.renderer_kind.is_cpu()) {
             if node_time_scale > 0.0 {
                 match ambient_slot {
                     Some(amb) => *amb = Some(amb.map_or(dt, |a| a.min(dt))),
                     None => self.paint.dot_cycle_ambient = Some(self.paint.dot_cycle_ambient.map_or(dt, |a| a.min(dt))),
                 }
-                let hz = f64::from(spec.effective_fps());
                 let next_clock = if self.clock >= 0.0 {
                     (((self.clock * hz) + 1e-9).floor() + 1.0) / hz
                 } else {

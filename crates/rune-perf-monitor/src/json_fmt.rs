@@ -156,6 +156,9 @@ fn write_meta(out: &mut impl Write, exp: &CaptureExport) -> io::Result<()> {
     if let Some(cap) = m.pacing_cap {
         write!(out, ", \"pacingCap\": {cap}")?;
     }
+    if let Some(renderer) = m.renderer {
+        kv(out, b", \"renderer\": ", renderer, write_json_str)?;
+    }
     if let Some(gpu) = exp.gpu.as_deref() {
         out.write_all(b", \"gpu\": ")?;
         write_gpu_meta(out, gpu)?;

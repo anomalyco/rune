@@ -842,3 +842,62 @@ fn finished_loops_counter_slide_pair_reduced_motion_and_dirty_since_build_safety
     core.apply_rotations_with(&turns_same, &mut patched_missed, true);
     assert_eq!(patched_missed, patched_1);
 }
+
+#[test]
+fn dot_cycle_cpu_renderer_caps_wake_cadence_to_10_hz() {
+    fn view(fps: &f32, _: &mut Cx<f32>) -> El {
+        el().size(32.0, 32.0).child(
+            el().key("spinner")
+                .size(16.0, 16.0)
+                .pixel_snap(false)
+                .dot_cycle(DotCycle {
+                    view: 16.0,
+                    color: Color::WHITE,
+                    fps: *fps,
+                    dots: ten_fps_dots(),
+                    essential: false,
+                }),
+        )
+    }
+
+    let make = |fps: f32, kind: crate::RendererKind| {
+        let mut rt = Runtime::new(fps, view, (32.0, 32.0), Env::new(true, 1.0));
+        attach_manual_clock(&mut rt, 0.0);
+        rt.set_live_visible(true);
+        rt.set_renderer_kind(kind);
+        rt.frame(0.0);
+        rt
+    };
+
+    let gpu = make(30.0, crate::RendererKind::Gpu);
+    assert!((gpu.core().ambient.unwrap() - 1.0 / 30.0).abs() < 1e-6);
+    assert!((gpu.wake_deadline().unwrap() - DT_30).abs() < 1e-6);
+
+    let mut cpu = make(30.0, crate::RendererKind::Cpu);
+    assert!((cpu.core().ambient.unwrap() - 0.1).abs() < 1e-6);
+    assert!((cpu.wake_deadline().unwrap() - 0.1).abs() < 1e-6);
+    assert_eq!(cpu.core().paint.keep.or_init().cycles.dot_cycles.len(), 1);
+
+    seek_clock(&mut cpu, DT_30);
+    assert_eq!(cpu.core_mut().loop_step(DT_30), Err("no loop due"));
+
+    seek_clock(&mut cpu, 0.1);
+    let patched = cpu.core_mut().loop_step(0.1).expect("cpu 10 Hz loop_step");
+    assert_eq!(patched.len(), 4);
+    assert!((cpu.wake_deadline().unwrap() - 0.2).abs() < 1e-6);
+
+    seek_clock(&mut cpu, 0.2);
+    assert!(cpu.core_mut().paint_cycle_tick(), "cpu 10 Hz paint_cycle_tick");
+    assert!((cpu.wake_deadline().unwrap() - 0.3).abs() < 1e-6);
+
+    // Switching back to GPU restores the full 30 Hz cadence on rebuild.
+    cpu.set_renderer_kind(crate::RendererKind::Gpu);
+    cpu.frame(0.0);
+    assert!((cpu.core().ambient.unwrap() - 1.0 / 30.0).abs() < 1e-6);
+    assert!((cpu.wake_deadline().unwrap() - 7.0 / 30.0).abs() < 1e-6);
+
+    // Slower explicit cadence (5 Hz) stays unchanged on CPU.
+    let slow = make(5.0, crate::RendererKind::Cpu);
+    assert!((slow.core().ambient.unwrap() - 0.2).abs() < 1e-6);
+    assert!((slow.wake_deadline().unwrap() - 0.2).abs() < 1e-6);
+}
