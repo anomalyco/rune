@@ -402,6 +402,8 @@ pub use crate::paragraphs::Pieces;
 pub use crate::paragraphs::{ResolvedParagraph, ResolvedParagraphs};
 #[doc(hidden)]
 pub use crate::paragraphs::PlacedLineWidget;
+#[doc(hidden)]
+pub use crate::paragraphs::{RangeBoundsCache, RangeEdgeBounds};
 pub use crate::paragraphs::TextFlow;
 #[doc(hidden)]
 pub use crate::paragraphs::TextLayout;

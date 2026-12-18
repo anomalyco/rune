@@ -56,6 +56,8 @@ mod piece_tests;
 #[cfg(test)]
 mod prop_wrap_evict_tests;
 #[cfg(test)]
+mod range_bounds_tests;
+#[cfg(test)]
 mod rebreak_defer_extra_tests;
 #[cfg(test)]
 mod rebreak_defer_tests;
@@ -91,6 +93,7 @@ pub use lazy::AsciiLine;
 pub(crate) use lazy::{
     AsciiFastBreak, FixedWrapCfg, Lazy, scan_printable_or_tab, scan_printable_or_tab_mask,
 };
+#[doc(hidden)] pub use flow::{RangeBoundsCache, RangeEdgeBounds};
 pub(crate) use types::Top2Width;
 pub use types::*;
 use types::{inside, move_line_columns, no_wrap_ranges_in, pills_in, span_boxes_in, spans_in};

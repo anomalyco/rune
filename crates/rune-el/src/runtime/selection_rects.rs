@@ -17,14 +17,38 @@ const FIELD_SELECTION: &str = "\u{1}field_selection:";
     [FIELD_SELECTION, key].concat()
 }
 
+/// The prefix of a `Cx::field_selection_bounds` layout-read key; matching user keys are escaped
+/// by `layout_read::encode_user_key` so they never collide with or trigger bounds reads.
+const FIELD_SELECTION_BOUNDS: &str = "\u{1}field_selection_bounds:";
+
+/// The layout-read key `Cx::field_selection_bounds(key)` is noted under.
+#[doc(hidden)] pub fn field_selection_bounds_key(key: &str) -> String {
+    [FIELD_SELECTION_BOUNDS, key].concat()
+}
+
 /// The field key a `Cx::field_selection_rects` read key stands for, or `None` for other reads.
 #[doc(hidden)] pub fn field_selection_read_key(key: &str) -> Option<&str> {
     key.strip_prefix(FIELD_SELECTION)
 }
 
+/// The field key a `Cx::field_selection_bounds` read key stands for, or `None` for other reads.
+#[doc(hidden)] pub fn field_selection_bounds_read_key(key: &str) -> Option<&str> {
+    key.strip_prefix(FIELD_SELECTION_BOUNDS)
+}
+
+/// Whether `key` is either a `Cx::field_selection_rects` or `Cx::field_selection_bounds` read key.
+#[inline]
+#[doc(hidden)] pub fn is_field_selection_read_key(key: &str) -> bool {
+    field_selection_read_key(key).is_some() || field_selection_bounds_read_key(key).is_some()
+}
+
 /// The focused non-secure text field's path and selection line boxes, when any view read
 /// `Cx::field_selection_rects`.
 #[doc(hidden)] pub type FieldSelection = Option<(Rc<str>, Rc<[[f32; 4]]>)>;
+
+/// The focused non-secure text field's path and unclipped selection union `[x, y, w, h]`, when
+/// any view read `Cx::field_selection_bounds`.
+#[doc(hidden)] pub type FieldSelectionBounds = Option<(Rc<str>, [f32; 4])>;
 
 /// Whether focused field path `path` matches `key`, mirroring [`Cx::caret`] (the field's own
 /// key or an ancestor's key) plus key paths such as `"composer/input"`.
@@ -40,6 +64,56 @@ const FIELD_SELECTION: &str = "\u{1}field_selection:";
     match sel {
         Some((path, boxes)) if field_path_matches(path, key) => boxes,
         _ => &[],
+    }
+}
+
+/// The selection bounding rect of `sel` when its focused field matches `key`, else `None`.
+#[doc(hidden)] pub fn field_selection_bounds_of(sel: &FieldSelectionBounds, key: &str) -> Option<[f32; 4]> {
+    match sel {
+        Some((path, bounds)) if field_path_matches(path, key) => Some(*bounds),
+        _ => None,
+    }
+}
+
+/// The active focused field's path and unclipped selection union stored in `LayoutRects::rects`.
+#[doc(hidden)] pub fn seen_field_selection_bounds(
+    rects: &layout_read::LayoutRects,
+) -> Option<(&str, [f32; 4])> {
+    rects.rects.iter().find_map(|(k, v)| {
+        let path = field_selection_bounds_read_key(k)?;
+        Some((path, (*v)?))
+    })
+}
+
+/// The selection bounding rect stored in `rects` when its focused field matches `key`, else `None`.
+#[doc(hidden)] pub fn seen_field_selection_bounds_for(
+    rects: &layout_read::LayoutRects,
+    key: &str,
+) -> Option<[f32; 4]> {
+    let (path, bounds) = seen_field_selection_bounds(rects)?;
+    field_path_matches(path, key).then_some(bounds)
+}
+
+/// Replaces the single active `field_selection_bounds` entry inside `rects.rects`, avoiding a
+/// copy-on-write clone when the stored `(path, bounds)` is already bit-identical.
+#[doc(hidden)] pub fn set_field_selection_bounds(
+    rects: &mut layout_read::LayoutRects,
+    next: FieldSelectionBounds,
+) {
+    let unchanged = match (seen_field_selection_bounds(rects), next.as_ref()) {
+        (None, None) => true,
+        (Some((sp, sb)), Some((np, nb))) => {
+            sp == &**np && sb.map(f32::to_bits) == nb.map(f32::to_bits)
+        }
+        _ => false,
+    };
+    if unchanged {
+        return;
+    }
+    let map = Rc::make_mut(&mut rects.rects);
+    map.retain(|k, _| field_selection_bounds_read_key(k).is_none());
+    if let Some((path, bounds)) = next {
+        map.insert(field_selection_bounds_key(&path), Some(bounds));
     }
 }
 
@@ -65,6 +139,20 @@ impl cx::CxCore {
         };
         crate::memo::read_field_selection(key, &boxes);
         boxes.to_vec()
+    }
+
+    #[track_caller]
+    #[doc(hidden)] pub fn field_selection_bounds(&self, key: &str) -> Option<[f32; 4]> {
+        let read_key = field_selection_bounds_key(key);
+        layout_read::note_read_at(
+            &mut self.layout_reads.borrow_mut(),
+            &read_key,
+            None,
+            Some(std::panic::Location::caller()),
+        );
+        let bounds = seen_field_selection_bounds_for(&self.layout, key);
+        crate::memo::read_layout(&read_key, bounds);
+        bounds
     }
 }
 
@@ -120,6 +208,43 @@ impl<S> Cx<S> {
     #[inline(always)]
     pub fn field_selection_rects(&self, key: &str) -> Vec<[f32; 4]> {
         self.core.field_selection_rects(key)
+    }
+
+    /// The bounding rectangle `[x, y, w, h]` in window points covering the union of the focused
+    /// (or in-window field-menu-held) text field's selection line boxes after scrolling (including
+    /// single-line horizontal scroll), when that field is keyed `key`, sits inside `key`, or
+    /// matches key path `key`.
+    ///
+    /// Returns `None` (without materializing the per-line box list) when the field is unfocused
+    /// outside an open in-window field menu, has only a caret, is composing an IME preedit, or is
+    /// secure. Like [`Cx::field_selection_rects`], the union is unclipped layout points (an
+    /// ancestor's [`El::scale`](crate::El::scale) isn't applied), projected from device-pixel
+    /// layout bounds so scrolling stays O(1) and moving one endpoint reuses the unchanged interior.
+    ///
+    /// Tracked independently from [`Cx::field_selection_rects`]: a view (or `memo`) that reads it
+    /// re-runs only when the union appears, disappears, or any edge/size moves by more than half a
+    /// point.
+    ///
+    /// ```
+    /// use rune::{Cx, El, Env, Runtime, TextEdit, TextStyle, col, text_input};
+    ///
+    /// fn view(edit: &TextEdit, cx: &mut Cx<TextEdit>) -> El {
+    ///     let _bounds = cx.field_selection_bounds("composer");
+    ///     col().size(240.0, 80.0).child(
+    ///         text_input(edit, TextStyle::new(14.0, 400.0)).key("composer").w_full(),
+    ///     )
+    /// }
+    ///
+    /// let mut edit = TextEdit::new("hello world");
+    /// edit.focused = true;
+    /// edit.set_selection(0, 5);
+    /// let mut rt = Runtime::new(edit, view, (240.0, 80.0), Env::new(true, 1.0));
+    /// rt.frame(0.0);
+    /// ```
+    #[track_caller]
+    #[inline(always)]
+    pub fn field_selection_bounds(&self, key: &str) -> Option<[f32; 4]> {
+        self.core.field_selection_bounds(key)
     }
 }
 

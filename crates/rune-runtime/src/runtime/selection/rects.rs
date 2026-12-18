@@ -40,9 +40,24 @@ impl FieldLayoutId {
     #[doc(hidden)] pub unmoved_seen: Option<(usize, usize)>,
 }
 
+/// Single-entry cache for the active text field's unclipped selection union in text-local device
+/// pixels (independent of scroll origin and scale) plus its incremental paragraph summary.
+#[derive(Debug)]
+#[doc(hidden)] pub struct FieldSelectionBoundsCache {
+    #[doc(hidden)] pub path: Rc<str>,
+    #[doc(hidden)] pub layout_id: FieldLayoutId,
+    #[doc(hidden)] pub displayed_ranges: Box<[(usize, usize)]>,
+    #[doc(hidden)] pub bounds_px: crate::text::BoundingBox,
+    edges: crate::text::RangeEdgeBounds,
+    projected: Option<([u32; 3], [f32; 4])>,
+    #[doc(hidden)] pub index: Option<Box<crate::text::RangeBoundsCache>>,
+}
+
 #[cfg(any(test, feature = "test-helpers"))]
 thread_local! {
     static FIELD_SELECTION_RANGE_QUERIES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    static FIELD_SELECTION_BOUNDS_QUERIES: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
 }
 
@@ -56,12 +71,30 @@ fn note_field_selection_range_query() {
 #[inline(always)]
 fn note_field_selection_range_query() {}
 
+#[cfg(any(test, feature = "test-helpers"))]
+#[inline]
+fn note_field_selection_bounds_query() {
+    FIELD_SELECTION_BOUNDS_QUERIES.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(not(any(test, feature = "test-helpers")))]
+#[inline(always)]
+fn note_field_selection_bounds_query() {}
+
 /// Returns and resets the number of `TextFlow::range_boxes` calls issued by cached
 /// `field_selection_boxes_in` on the current thread.
 #[cfg(any(test, feature = "test-helpers"))]
 #[allow(dead_code)]
 #[doc(hidden)] pub fn take_field_selection_range_queries() -> usize {
     FIELD_SELECTION_RANGE_QUERIES.with(|c| c.replace(0))
+}
+
+/// Returns and resets the number of `TextFlow::range_bounds*` calls issued by cached
+/// `field_selection_bounds_in` on the current thread.
+#[cfg(any(test, feature = "test-helpers"))]
+#[allow(dead_code)]
+#[doc(hidden)] pub fn take_field_selection_bounds_queries() -> usize {
+    FIELD_SELECTION_BOUNDS_QUERIES.with(|c| c.replace(0))
 }
 
 #[inline]
@@ -120,10 +153,99 @@ fn materialize_displayed_range_boxes(
     Rc::from(out)
 }
 
+fn fold_projected_range_boxes(
+    flow: crate::text::TextFlow<'_>,
+    displayed_ranges: &[(usize, usize)],
+    ox: f32,
+    oy: f32,
+    s: f32,
+) -> Option<[f32; 4]> {
+    let mut out: Option<(f32, f32, f32, f32)> = None;
+    for &(da, db) in displayed_ranges {
+        for (bb, _) in flow.range_boxes(da, db, true) {
+            let rx = ox + bb.x0 / s;
+            let ry = oy + bb.y0 / s;
+            let rw = (bb.x1 - bb.x0) / s;
+            let rh = (bb.y1 - bb.y0) / s;
+            let (rx1, ry1) = (rx + rw, ry + rh);
+            out = Some(match out {
+                Some((x0, y0, x1, y1)) => (x0.min(rx), y0.min(ry), x1.max(rx1), y1.max(ry1)),
+                None => (rx, ry, rx1, ry1),
+            });
+        }
+    }
+    out.map(|(x0, y0, x1, y1)| [x0, y0, x1 - x0, y1 - y0])
+}
+
+fn project_window_bounds(
+    edges: crate::text::RangeEdgeBounds,
+    laid: &crate::text::TextLayout,
+    displayed_ranges: &[(usize, usize)],
+    ox: f32,
+    oy: f32,
+    s: f32,
+) -> Option<[f32; 4]> {
+    if let Some(rect) = edges.project_exact(ox, oy, s) {
+        return Some(rect);
+    }
+    fold_projected_range_boxes(laid.view(), displayed_ranges, ox, oy, s)
+}
+
+fn materialize_displayed_range_edge_bounds(
+    laid: &crate::text::TextLayout,
+    displayed_ranges: &[(usize, usize)],
+    count_queries: bool,
+) -> Option<crate::text::RangeEdgeBounds> {
+    let flow = laid.view();
+    let mut out: Option<crate::text::RangeEdgeBounds> = None;
+    for &(da, db) in displayed_ranges {
+        if count_queries {
+            note_field_selection_bounds_query();
+        }
+        let Some(eb) = flow.range_edge_bounds_with_cache(da, db, true, None) else {
+            continue;
+        };
+        out = Some(match out {
+            Some(acc) => acc.union_disjoint(eb),
+            None => eb,
+        });
+    }
+    out
+}
+
+enum DisplayedRanges {
+    Single((usize, usize)),
+    Multi(Vec<(usize, usize)>),
+}
+
+impl DisplayedRanges {
+    #[inline]
+    fn as_slice(&self) -> &[(usize, usize)] {
+        match self {
+            Self::Single(r) => std::slice::from_ref(r),
+            Self::Multi(v) => v.as_slice(),
+        }
+    }
+}
+
+struct ActiveFieldSelection<'a> {
+    node: &'a Node,
+    laid: &'a crate::text::TextLayout,
+    ranges: DisplayedRanges,
+    ox: f32,
+    oy: f32,
+    s: f32,
+}
+
 impl LayoutSeen {
     #[inline]
     #[doc(hidden)] pub fn clear_field_selection_cache(&self) {
         *self.field_selection_cache.borrow_mut() = None;
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn clear_field_selection_bounds_cache(&self) {
+        *self.field_selection_bounds_cache.borrow_mut() = None;
     }
 
     /// Clears `unmoved_seen` after `rects.field_selection` changes so the stored `(addr, len)`
@@ -145,6 +267,49 @@ impl LayoutSeen {
             .is_some_and(|c| seen.as_ref().is_some_and(|(_, sb)| Rc::ptr_eq(sb, &c.boxes)));
         if !shared {
             *cache = None;
+        }
+    }
+
+    /// Drops the cached device-pixel bounds and incremental paragraph summary while leaving
+    /// `rects.field_selection_bounds` intact as the drift baseline.
+    #[inline]
+    #[doc(hidden)] pub fn drop_field_selection_bounds_cache(&mut self) {
+        *self.field_selection_bounds_cache.get_mut() = None;
+    }
+
+    /// Heap bytes owned by `field_selection_bounds_cache`.
+    #[doc(hidden)] pub fn field_selection_bounds_cache_bytes(&self) -> usize {
+        self.field_selection_bounds_cache.borrow().as_ref().map_or(0, |c| {
+            let ranges = c.displayed_ranges.len().saturating_mul(std::mem::size_of::<(usize, usize)>());
+            let index = c.index.as_deref().map_or(0, |idx| {
+                std::mem::size_of::<crate::text::RangeBoundsCache>().saturating_add(idx.heap_bytes())
+            });
+            ranges.saturating_add(index)
+        })
+    }
+
+    /// Whether any watched field-selection-bounds key in `keys` observes a move from the stored
+    /// `field_selection_bounds` baseline in `self.rects` to `now`.
+    #[doc(hidden)] pub fn field_selection_bounds_changed_for_keys<'a>(
+        &self,
+        now: &FieldSelectionBounds,
+        mut keys: impl Iterator<Item = &'a str>,
+    ) -> bool {
+        match (seen_field_selection_bounds(&self.rects), now) {
+            (None, None) => false,
+            (Some((sp, _)), None) => keys.any(|k| field_path_matches(sp, k)),
+            (None, Some((np, _))) => keys.any(|k| field_path_matches(np, k)),
+            (Some((sp, sb)), Some((np, nb))) if sp != &**np => keys.any(|k| {
+                match (field_path_matches(sp, k), field_path_matches(np, k)) {
+                    (false, false) => false,
+                    (true, true) => super::layout_read::moved(Some(sb), Some(*nb)),
+                    (true, false) | (false, true) => true,
+                }
+            }),
+            (Some((sp, sb)), Some((_, nb))) => {
+                super::layout_read::moved(Some(sb), Some(*nb))
+                    && keys.any(|k| field_path_matches(sp, k))
+            }
         }
     }
 
@@ -262,7 +427,42 @@ impl RuntimeCore {
         self.resolve_field_selection(nodes, false)
     }
 
-    fn resolve_field_selection(&self, nodes: &[Node], use_cache: bool) -> FieldSelection {
+    /// The focused (or menu-held) non-secure text field's path and unclipped selection union in
+    /// `nodes`, cached in device pixels so scrolls re-project in O(1) and single-endpoint moves on
+    /// `ParagraphLayout` reuse the unchanged interior.
+    #[doc(hidden)] pub fn field_selection_bounds_in(&self, nodes: &[Node]) -> FieldSelectionBounds {
+        let out = self.resolve_field_selection_bounds(nodes, true);
+        if out.is_none() {
+            self.commit.layout_seen.clear_field_selection_bounds_cache();
+        }
+        out
+    }
+
+    /// Uncached oracle matching [`Self::field_selection_bounds_in`] without reading or mutating
+    /// `field_selection_bounds_cache` or counting bounds queries.
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[allow(dead_code)]
+    #[doc(hidden)] pub fn field_selection_bounds_uncached(&self, nodes: &[Node]) -> FieldSelectionBounds {
+        self.resolve_field_selection_bounds(nodes, false)
+    }
+
+    /// Uncached oracle folding each per-rect projected [`crate::text::TextFlow::range_boxes`] box
+    /// in window points so tests can assert 0-ULP window-space parity.
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[allow(dead_code)]
+    #[doc(hidden)] pub fn field_selection_bounds_from_boxes(&self, nodes: &[Node]) -> FieldSelectionBounds {
+        let target = self.active_field_selection(nodes)?;
+        let rect = fold_projected_range_boxes(
+            target.laid.view(),
+            target.ranges.as_slice(),
+            target.ox,
+            target.oy,
+            target.s,
+        )?;
+        Some((target.node.path.to_rc(), rect))
+    }
+
+    fn active_field_selection<'a>(&self, nodes: &'a [Node]) -> Option<ActiveFieldSelection<'a>> {
         let live_tree = std::ptr::eq(nodes, self.tree.nodes.as_slice());
         let i = nodes
             .iter()
@@ -280,20 +480,18 @@ impl RuntimeCore {
                     nodes.iter().position(|n| n.path == *path)
                 }
             })?;
-        let n = &nodes[i];
-        if n.is_secure() {
+        let node = &nodes[i];
+        if node.is_secure() {
             return None;
         }
-        let (Some(inp), Some(spec), Some(laid)) = (n.input.as_ref(), n.text(), n.text_layout())
+        let (Some(inp), Some(spec), Some(laid)) = (node.input.as_ref(), node.text(), node.text_layout())
         else {
             return None;
         };
         if inp.edit.preedit().is_some() {
             return None;
         }
-        let mut single = [(0usize, 0usize); 1];
-        let mut multi: Vec<(usize, usize)> = Vec::new();
-        let displayed_ranges: &[(usize, usize)] = if !inp.edit.has_extra_carets() {
+        let ranges = if !inp.edit.has_extra_carets() {
             let (a, b) = inp.edit.range();
             if a == b {
                 return None;
@@ -302,11 +500,10 @@ impl RuntimeCore {
             if da >= db {
                 return None;
             }
-            single[0] = (da, db);
-            &single
+            DisplayedRanges::Single((da, db))
         } else {
             let secondary = inp.edit.secondary_carets();
-            multi.reserve(1 + secondary.size_hint().0);
+            let mut multi = Vec::with_capacity(1 + secondary.size_hint().0);
             let (a, b) = inp.edit.range();
             if a != b {
                 multi.push((a, b));
@@ -328,10 +525,16 @@ impl RuntimeCore {
             if multi.is_empty() {
                 return None;
             }
-            &multi
+            DisplayedRanges::Multi(multi)
         };
         let [ox, oy] = self.field_text_origin(nodes, i, inp, spec, laid);
-        let s = self.env.scale;
+        Some(ActiveFieldSelection { node, laid, ranges, ox, oy, s: self.env.scale })
+    }
+
+    fn resolve_field_selection(&self, nodes: &[Node], use_cache: bool) -> FieldSelection {
+        let target = self.active_field_selection(nodes)?;
+        let (n, laid, ox, oy, s) = (target.node, target.laid, target.ox, target.oy, target.s);
+        let displayed_ranges = target.ranges.as_slice();
         let origin_bits = [ox.to_bits(), oy.to_bits()];
         let scale_bits = s.to_bits();
         let path = n.path.as_str();
@@ -395,6 +598,103 @@ impl RuntimeCore {
         seen.contains_key(SELECTION) && boxes_moved(&seen.selection, &self.selection_boxes())
     }
 
+    fn resolve_field_selection_bounds(&self, nodes: &[Node], use_cache: bool) -> FieldSelectionBounds {
+        let target = self.active_field_selection(nodes)?;
+        let (n, laid, ox, oy, s) = (target.node, target.laid, target.ox, target.oy, target.s);
+        let displayed_ranges = target.ranges.as_slice();
+        let path = n.path.as_str();
+        let shared_path = |fallback: Option<&Rc<str>>| -> Rc<str> {
+            fallback.map_or_else(|| n.path.to_rc(), Rc::clone)
+        };
+        let cache_id = (use_cache && ox.is_finite() && oy.is_finite() && s.is_finite() && s > 0.0)
+            .then(|| FieldLayoutId::of(&self.text, laid))
+            .flatten();
+        if let Some(layout_id) = cache_id {
+            let mut slot = self.commit.layout_seen.field_selection_bounds_cache.borrow_mut();
+            if let Some(c) = slot.as_mut()
+                && c.layout_id == layout_id
+                && &*c.path == path
+            {
+                let proj_key = [ox.to_bits(), oy.to_bits(), s.to_bits()];
+                if &*c.displayed_ranges == displayed_ranges {
+                    let rect = match c.projected {
+                        Some((k, rect)) if k == proj_key => rect,
+                        _ => {
+                            let rect = project_window_bounds(c.edges, laid, displayed_ranges, ox, oy, s)?;
+                            c.projected = Some((proj_key, rect));
+                            rect
+                        }
+                    };
+                    let path_rc = shared_path(Some(&c.path));
+                    c.path = Rc::clone(&path_rc);
+                    return Some((path_rc, rect));
+                }
+                if let &DisplayedRanges::Single((da, db)) = &target.ranges
+                    && matches!(laid, crate::text::TextLayout::Paragraphs(_))
+                {
+                    note_field_selection_bounds_query();
+                    let mut index = c.index.take();
+                    let Some(edges) = laid.view().range_edge_bounds_with_cache(da, db, true, Some(&mut index)) else {
+                        *slot = None;
+                        return None;
+                    };
+                    let Some(rect) = project_window_bounds(edges, laid, displayed_ranges, ox, oy, s) else {
+                        *slot = None;
+                        return None;
+                    };
+                    if c.displayed_ranges.len() == 1 {
+                        c.displayed_ranges[0] = (da, db);
+                    } else {
+                        c.displayed_ranges = Box::from([(da, db)]);
+                    }
+                    c.bounds_px = edges.bounds;
+                    c.edges = edges;
+                    c.projected = Some((proj_key, rect));
+                    c.index = index;
+                    let path_rc = shared_path(Some(&c.path));
+                    c.path = Rc::clone(&path_rc);
+                    return Some((path_rc, rect));
+                }
+            }
+            let mut index = None;
+            let edges = match &target.ranges {
+                &DisplayedRanges::Single((da, db)) => {
+                    note_field_selection_bounds_query();
+                    laid.view().range_edge_bounds_with_cache(da, db, true, Some(&mut index))
+                }
+                &DisplayedRanges::Multi(_) => {
+                    materialize_displayed_range_edge_bounds(laid, displayed_ranges, true)
+                }
+            };
+            let Some(edges) = edges else {
+                *slot = None;
+                return None;
+            };
+            let Some(rect) = project_window_bounds(edges, laid, displayed_ranges, ox, oy, s) else {
+                *slot = None;
+                return None;
+            };
+            let proj_key = [ox.to_bits(), oy.to_bits(), s.to_bits()];
+            let path_rc = shared_path(None);
+            *slot = Some(FieldSelectionBoundsCache {
+                path: Rc::clone(&path_rc),
+                layout_id,
+                displayed_ranges: displayed_ranges.into(),
+                bounds_px: edges.bounds,
+                edges,
+                projected: Some((proj_key, rect)),
+                index,
+            });
+            return Some((path_rc, rect));
+        }
+        let edges = materialize_displayed_range_edge_bounds(laid, displayed_ranges, use_cache)?;
+        let rect = project_window_bounds(edges, laid, displayed_ranges, ox, oy, s)?;
+        if use_cache {
+            self.commit.layout_seen.clear_field_selection_bounds_cache();
+        }
+        Some((shared_path(None), rect))
+    }
+
     /// Once a frame (or after scroll requests): a watched field selection moved since the view
     /// last read it. That isn't layout feedback, so the view re-runs as for a state change.
     #[doc(hidden)] pub fn field_selection_read_moved(&self) -> bool {
@@ -403,8 +703,17 @@ impl RuntimeCore {
         }
         let seen = &self.commit.layout_seen;
         let mut keys = seen.reads.iter().filter_map(|r| field_selection_read_key(&r.key)).peekable();
-        if keys.peek().is_none() { return false; }
-        let now = self.field_selection_boxes_in(&self.tree.nodes);
-        seen.field_selection_changed_for_keys(&now, keys)
+        if keys.peek().is_some() {
+            let now = self.field_selection_boxes_in(&self.tree.nodes);
+            if seen.field_selection_changed_for_keys(&now, keys) {
+                return true;
+            }
+        }
+        let mut bkeys = seen.reads.iter().filter_map(|r| field_selection_bounds_read_key(&r.key)).peekable();
+        if bkeys.peek().is_none() {
+            return false;
+        }
+        let now = self.field_selection_bounds_in(&self.tree.nodes);
+        seen.field_selection_bounds_changed_for_keys(&now, bkeys)
     }
 }

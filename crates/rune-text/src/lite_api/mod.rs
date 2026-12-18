@@ -165,7 +165,7 @@ pub use engine::{
     Alignment, AlignmentOptions, BaseDirection, BoundingBox, BreakReason, BrokenParagraph,
     InlineBoxKind, LineHeight, ShapedParagraph, VerticalAlign,
 };
-pub use flow::{Piece, Pieces, TextFlow};
+pub use flow::{Piece, Pieces, RangeBoundsCache, RangeEdgeBounds, TextFlow};
 pub use fontdb::blob::FontBlob;
 pub use fontdb::collection::FontCollection;
 pub use fontdb::woff2::{

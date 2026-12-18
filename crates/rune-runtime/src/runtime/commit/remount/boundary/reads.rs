@@ -83,7 +83,7 @@ fn selector_lookup<'a>(nodes: &[Node]) -> impl FnMut(Option<&'a str>, &'a str) -
         if key == layout_read::SELECTION
             || key == layout_read::TOUCH_SELECTION
             || key.starts_with(anchor_prefix.as_str())
-            || layout_read::field_selection_read_key(key).is_some()
+            || layout_read::is_field_selection_read_key(key)
             || !seen.contains_key(key)
         {
             return Err(LAYOUT_READ);

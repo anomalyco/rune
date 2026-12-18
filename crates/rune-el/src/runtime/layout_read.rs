@@ -31,8 +31,10 @@ use super::{HashMap, cx, selection_rects, touch_ui};
 
 mod cx_reads;
 #[doc(hidden)] pub use selection_rects::{
-    FieldSelection, SELECTION, SelectedRange, boxes_moved, field_selection_key,
-    field_selection_of, field_selection_read_key,
+    FieldSelection, FieldSelectionBounds, SELECTION, SelectedRange, boxes_moved,
+    field_selection_bounds_key, field_selection_bounds_of, field_selection_bounds_read_key,
+    field_selection_key, field_selection_of, field_selection_read_key, is_field_selection_read_key,
+    seen_field_selection_bounds, seen_field_selection_bounds_for, set_field_selection_bounds,
 };
 #[doc(hidden)] pub use touch_ui::{TOUCH_SELECTION, touch_selection_moved};
 
@@ -200,8 +202,11 @@ impl std::ops::DerefMut for LayoutRects {
 }
 
 
-/// The rect `rects` holds for `key`, when the view read it.
+/// The rect `rects` holds for an encoded layout-read `key`, when the view read it.
 #[doc(hidden)] pub fn seen_rect(rects: &LayoutRects, key: &str) -> Option<[f32; 4]> {
+    if let Some(field_key) = field_selection_bounds_read_key(key) {
+        return seen_field_selection_bounds_for(rects, field_key);
+    }
     rects.get(key).copied().flatten()
 }
 
@@ -213,6 +218,8 @@ impl std::ops::DerefMut for LayoutRects {
 impl cx::CxCore {
     #[track_caller]
     #[doc(hidden)] pub fn layout(&self, key: &str) -> Option<[f32; 4]> {
+        let key = encode_user_key(key);
+        let key = key.as_ref();
         note_read_at(&mut self.layout_reads.borrow_mut(), key, None, Some(std::panic::Location::caller()));
         let rect = seen_rect(&self.layout, key);
         crate::memo::read_layout(key, rect);
@@ -221,6 +228,8 @@ impl cx::CxCore {
 
     #[track_caller]
     #[doc(hidden)] pub fn layout_with<T: PartialEq + 'static>(&self, key: &str, f: impl Fn([f32; 4]) -> T + 'static) -> Option<T> {
+        let key = encode_user_key(key);
+        let key = key.as_ref();
         let rect = seen_rect(&self.layout, key);
         let value = rect.map(&f);
         let same = Same::new(f);
@@ -314,14 +323,34 @@ impl cx::CxCore {
     }
 }
 
-/// Strips any [`WINDOW`] / [`ANCHOR`] prefix from an encoded layout-read key and splits any
-/// [`SCOPE`] wrapper into `(scope, target_key)`.
+/// Prefix escaping a user-supplied layout key that starts with [`LITERAL`] or the internal
+/// `field_selection_bounds` sentinel so user element keys never collide with or trigger
+/// `Cx::field_selection_bounds` reads while keeping `LayoutRects` and `Read` unchanged.
+const LITERAL: &str = "\u{1}literal:";
+
+pub(crate) fn encode_user_key(key: &str) -> std::borrow::Cow<'_, str> {
+    if key.starts_with(LITERAL) || field_selection_bounds_read_key(key).is_some() {
+        std::borrow::Cow::Owned([LITERAL, key].concat())
+    } else {
+        std::borrow::Cow::Borrowed(key)
+    }
+}
+
+/// Strips one [`LITERAL`] escape prefix added for a bare user-supplied layout key.
+#[doc(hidden)] pub fn decode_user_key(key: &str) -> &str {
+    key.strip_prefix(LITERAL).unwrap_or(key)
+}
+
+/// Strips any [`WINDOW`] / [`ANCHOR`] prefix from an encoded layout-read key, splits any
+/// [`SCOPE`] wrapper into `(scope, target_key)`, and unescapes bare [`LITERAL`] user keys.
 #[doc(hidden)] pub fn unwrap_key(key: &str) -> (Option<&str>, &str) {
-    let bare = key
-        .strip_prefix(WINDOW)
-        .or_else(|| key.strip_prefix(ANCHOR))
-        .unwrap_or(key);
-    split_scoped_key(bare)
+    if let Some(bare) = key.strip_prefix(WINDOW).or_else(|| key.strip_prefix(ANCHOR)) {
+        split_scoped_key(bare)
+    } else {
+        let (scope, target) = split_scoped_key(key);
+        let target = if scope.is_some() { target } else { decode_user_key(target) };
+        (scope, target)
+    }
 }
 
 /// The prefix of a window-position read's key, which no element key starts with.

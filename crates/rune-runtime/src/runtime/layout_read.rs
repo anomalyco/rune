@@ -3,7 +3,7 @@ use super::*;
 #[doc(hidden)] pub mod resolve;
 #[doc(hidden)] pub use rune_el::runtime::layout_read::*;
 #[doc(hidden)] pub use super::selection_rects_host as selection_rects;
-#[doc(hidden)] pub use selection_rects::FieldSelectionCache;
+#[doc(hidden)] pub use selection_rects::{FieldSelectionBoundsCache, FieldSelectionCache};
 
 /// Maximum retained cold `LayoutSeen` rect entries across inactive tabs.
 #[doc(hidden)] pub const COLD_LAYOUT_RECTS_CAP: usize = 256;
@@ -85,6 +85,8 @@ impl RetentionPhase {
     settled_env: Option<ColdLayoutEnv>,
     /// Cached unclipped selection rectangles for the active watched text field (no layout `Rc` held).
     #[doc(hidden)] pub field_selection_cache: std::cell::RefCell<Option<FieldSelectionCache>>,
+    /// Cached device-pixel union bounds and incremental paragraph summary for `Cx::field_selection_bounds`.
+    #[doc(hidden)] pub field_selection_bounds_cache: std::cell::RefCell<Option<FieldSelectionBoundsCache>>,
     /// Whether `rects` are the last launch's, for the first view (`layout_seed`).
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)] pub seeded: super::layout_seed::Seeded,
