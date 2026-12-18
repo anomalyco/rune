@@ -701,6 +701,10 @@ fn deferred_contextual_ascii_wrap_resize_hit_and_distinct_control() {
             empty: Rc::clone(&base_rc.empty),
         };
         assert!(synth.one_line("a->b", Some(1_000.0), 500.0, true).is_none(), "unbounded !can_shape must fail closed even under floor shortcut");
+        if let Some(fw_synth) = super::FixedWrapCfg::from_ascii(&synth, style.family, scale, Some(400.0), std::num::NonZeroU8::new(4).unwrap(), false) {
+            assert!(!fw_synth.can_defer_estimated_printable(&synth, b"a->b"));
+            assert!(fw_synth.measure_estimated_line(&synth, "a->b", None).is_none());
+        }
     }
 
     // 2. 84-row arithmetic doc at 108 pt (216 px @ 2x): 168 visual lines & 6,720 px up front.

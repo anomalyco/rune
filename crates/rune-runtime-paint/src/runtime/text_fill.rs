@@ -480,19 +480,23 @@ impl PaintTextFillCoreExt for RuntimeCore {
             let width_moved = self.tree.nodes[i].text().is_some_and(|spec| !spec.wrap)
                 && (TextFlow::Paragraphs(&p).full_width() - old_full_width).abs() > 0.5;
             more |= has_waiting_in_reach(&p, rows, eff_reach);
-            let n = &mut self.tree.nodes[i];
-            n.set_text_layout(Some(crate::text::TextLayout::Paragraphs(p)));
-            n.set_text_epoch(self.text.text_epoch());
-            n.epoch = paint_state::next_epoch();
+            let node_id = {
+                let n = &mut self.tree.nodes[i];
+                n.set_text_layout(Some(crate::text::TextLayout::Paragraphs(p)));
+                n.set_text_epoch(self.text.text_epoch());
+                n.epoch = paint_state::next_epoch();
+                n.id
+            };
             self.tree.text_fill_gen = self.tree.text_fill_gen.wrapping_add(1);
-            // A waiting height is exact; should one not be, the field lays out again.
+            // Exact waiting heights stay unchanged; estimated wrapped rows may adjust on fill.
             if moved {
-                #[cfg(debug_assertions)]
-                eprintln!(
-                    "rune: text fill: a waiting paragraph of {} wasn't the height it waited at",
-                    self.tree.nodes[i].path
-                );
+                let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
+                if i < present_len && self.commit.layout.mounted_node_index(node_id.0) == Some(i) {
+                    commit::live_size::reflow::mark_dirty_up_to(&mut self.commit.layout, &self.tree.nodes[..present_len], i, 0);
+                }
+                self.commit.relayout = true;
                 self.commit.dirty = true;
+                more = true;
             } else if width_moved {
                 self.commit.dirty = true;
             }

@@ -813,3 +813,50 @@ fn unhinted_display_transitions_preserve_prepared_lines_across_scripts_combining
         "wrap-anywhere-negative",
     );
 }
+
+#[test]
+fn pasted_wrapping_arrow_code_lines_defer_and_keep_queries_local() {
+    let style = TextStyle::new(14.0, 400.0);
+    let scale = 2.0_f32;
+    let arrow = "x -> y words words more plain words here and";
+    let code = "fn example(x: u32) -> u32 { let y = x * 2 + 1; y } // pasted code line";
+    let (arrow_doc, arrow_ranges) = build_doc_sep(300, "\n", |_| arrow.to_owned());
+    let (code_doc, code_ranges) = build_doc_sep(300, "\n", |_| code.to_owned());
+
+    // 1. Pasting 300 wrapping contextual-rule lines over "x\ny" at 400 px defers interior rows.
+    for (label, doc, ranges) in [("arrow", &arrow_doc, &arrow_ranges), ("code", &code_doc, &code_ranges)] {
+        let mut ts = local_text_system();
+        let prev = ts.layout_text(&editor_input("x\ny", &[], style), true, scale, Some(400.0), Alignment::Start, None);
+        let TextLayout::Paragraphs(pl) = ts.layout_text(&editor_input(doc, &[], style), true, scale, Some(400.0), Alignment::Start, Some(prev)) else {
+            panic!("{label}: expected ParagraphLayout");
+        };
+        let shaped = pl.paragraphs.iter().filter(|p| p.is_shaped()).count();
+        assert!(pl.waiting(), "{label}: must remain waiting after paste");
+        assert!(shaped <= EAGER_START + EAGER_END + 2, "{label}: expected <= 30 shaped, got {shaped}");
+        let mid = ranges[150].0;
+        assert!(!pl.piece_at(mid).shaped, "{label}: interior row must be deferred");
+        let drained = drain_isolated(&pl);
+        assert_eq!(drained.paragraphs.len(), 300);
+        assert!(!drained.waiting());
+    }
+
+    // 2. Width 331 px (where estimate over-wraps arrow rows by 1 line): local prepare_byte and
+    //    prepare_highlights must resolve the target row without draining unrelated waiting rows.
+    let at = arrow_ranges[150].0 + 4;
+    let mut ts_b = local_text_system();
+    let TextLayout::Paragraphs(mut pl_b) = ts_b.layout_text(&editor_input(&arrow_doc, &[], style), true, scale, Some(331.0), Alignment::Start, None) else {
+        panic!("expected ParagraphLayout");
+    };
+    assert!(pl_b.waiting() && !pl_b.piece_at(at).shaped);
+    ts_b.prepare_byte(&mut pl_b, at);
+    assert!(pl_b.piece_at(at).shaped, "prepare_byte must shape target row");
+    assert!(pl_b.waiting() && !pl_b.piece_at(arrow_ranges[50].0).shaped && !pl_b.piece_at(arrow_ranges[250].0).shaped, "prepare_byte must not drain unrelated rows on moved");
+
+    let mut ts_h = local_text_system();
+    let TextLayout::Paragraphs(mut pl_h) = ts_h.layout_text(&editor_input(&arrow_doc, &[], style), true, scale, Some(331.0), Alignment::Start, None) else {
+        panic!("expected ParagraphLayout");
+    };
+    ts_h.prepare_highlights(&mut pl_h, &[crate::TextHighlight::new(at..at + 2, rune_core::color::Color::WHITE)]);
+    assert!(pl_h.piece_at(at).shaped, "prepare_highlights must shape target row");
+    assert!(pl_h.waiting() && !pl_h.piece_at(arrow_ranges[50].0).shaped && !pl_h.piece_at(arrow_ranges[250].0).shaped, "prepare_highlights must not drain unrelated rows on moved");
+}
