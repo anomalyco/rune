@@ -642,9 +642,8 @@ impl PaintCycleStepCoreExt for RuntimeCore {
             if node_time_scale > 0.0
                 && !s.spec.held(self.reduced_motion)
                 && s.spec.has_animated_dots()
-                && let Some(dt) = s.spec.frame_interval()
+                && let Some((hz, dt)) = crate::runtime::paint::helpers::dot_cycle_wake_rate(&s.spec, self.host.renderer_kind.is_cpu())
             {
-                let hz = f64::from(s.spec.effective_fps());
                 let next_clock = if self.clock >= 0.0 {
                     (((self.clock * hz) + 1e-9).floor() + 1.0) / hz
                 } else {
