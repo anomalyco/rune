@@ -54,6 +54,23 @@ impl<S: 'static> AppHandle<S> {
     #[inline]
     pub fn hide(&self) { self.shared.core.hide(); }
 
+    /// Hide the entire application, matching Command-H (`[NSApp hide:nil]`) on macOS: orders out
+    /// every window of the app, resigns active status, and shows the app again when its Dock icon
+    /// is clicked or [`Self::unhide_app`] is called. Applied on the main thread after the current
+    /// handler, like [`Self::hide`]. Collapses with [`Self::unhide_app`] (last call wins). No-op
+    /// on non-macOS platforms and `wasm32`; in [`App::headless_runtime`](crate::App::headless_runtime),
+    /// latched for [`Runtime::take_app_hide_request`](crate::Runtime::take_app_hide_request).
+    #[inline]
+    pub fn hide_app(&self) { self.shared.core.set_app_hide(crate::AppHideRequest::Hide); }
+
+    /// Unhide the entire application (`[NSApp unhide:nil]`) on macOS when it is hidden, restoring
+    /// its windows and activating it. Applied on the main thread after the current handler, like
+    /// [`Self::show`]. Collapses with [`Self::hide_app`] (last call wins). No-op on non-macOS
+    /// platforms and `wasm32`; in [`App::headless_runtime`](crate::App::headless_runtime),
+    /// latched for [`Runtime::take_app_hide_request`](crate::Runtime::take_app_hide_request).
+    #[inline]
+    pub fn unhide_app(&self) { self.shared.core.set_app_hide(crate::AppHideRequest::Unhide); }
+
     /// Focus/activate an already-visible window, restoring it if minimized.
     /// On Wayland this requests attention; use activate(token) for compositor-authorized focus.
     #[inline]

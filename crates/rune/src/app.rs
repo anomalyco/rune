@@ -21,6 +21,9 @@ use crate::platform::target_hooks::{PendingWebOverlay, WebOverlayDefaults};
 #[path = "app/active_trim_tests.rs"]
 mod active_trim_tests;
 #[cfg(test)]
+#[path = "app/app_hide_tests.rs"]
+mod app_hide_tests;
+#[cfg(test)]
 #[path = "app/app_id_tests.rs"]
 mod app_id_tests;
 #[cfg(test)]

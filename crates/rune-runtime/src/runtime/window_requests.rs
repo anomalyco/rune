@@ -373,6 +373,7 @@ use presentation::FitHold;
     /// Latest cross-window activation request queued via [`Tx::focus_window`] with its monotonic
     /// call order so requests across windows resolve last-call-wins.
     #[doc(hidden)] pub pending_focus_window: Option<(std::num::NonZeroU64, String)>,
+    app_hide: fit::AppHideSlot,
     /// RAII lease arming thread-local foreground capture while a standalone/headless runtime lives.
     #[doc(hidden)] pub foreground_lease: crate::platform::foreground::HeadlessForegroundLease,
 }
@@ -554,6 +555,7 @@ impl HostState {
             viewport_state: cx::viewport::HostViewportState::default(),
             pending_shared_windows: Vec::new(),
             pending_focus_window: None,
+            app_hide: Default::default(),
             foreground_lease: crate::platform::foreground::HeadlessForegroundLease::unarmed(),
         }
     }
@@ -564,19 +566,6 @@ impl HostState {
         if self.pending_focus_window.as_ref().is_none_or(|(prev, _)| order >= *prev) {
             self.pending_focus_window = Some((order, key));
         }
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn window_origin(&self) -> (f32, f32) {
-        self.window_origin
-    }
-
-    /// Updates the cached global screen origin; returns true when it changed.
-    #[inline]
-    #[doc(hidden)] pub fn set_window_origin(&mut self, origin: (f32, f32)) -> bool {
-        if !origin.0.is_finite() || !origin.1.is_finite() || self.window_origin == origin { return false; }
-        self.window_origin = origin;
-        true
     }
 
     /// Takes the links handlers asked to open that this runtime didn't open: all of them in a

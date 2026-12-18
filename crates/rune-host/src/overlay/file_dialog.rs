@@ -174,8 +174,10 @@ impl OverlayCore {
         if matches!(app.rt().shell_request, Some(crate::el::Shell::Close)) {
             app.rt_mut().shell_request = None;
             self.hide(app);
+            crate::platform::reopen::dispatch_app_hide(app.rt_mut(), false);
             return true;
         }
+        crate::platform::reopen::dispatch_app_hide(app.rt_mut(), false);
         false
     }
 

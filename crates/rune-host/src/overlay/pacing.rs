@@ -189,6 +189,7 @@ impl OverlayCore {
         self.close_after_presented(app);
         self.close_after_committed(app);
         self.hide(app);
+        crate::platform::reopen::dispatch_app_hide(app.rt_mut(), false);
         self.release();
         crate::overlay::surface::clear_detached_render_tier(app.rt_mut());
         self.set_availability(Availability::Unavailable);

@@ -358,6 +358,19 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn take_shell_request(&mut self) -> Option<Shell> { self.core_mut().take_shell_request() }
 
+    /// Takes and clears the latest whole-app hide or unhide request queued via
+    /// [`Tx::hide_app`](crate::Tx::hide_app), [`Tx::unhide_app`](crate::Tx::unhide_app),
+    /// `AppHandle::hide_app`, or `AppHandle::unhide_app`.
+    ///
+    /// In headless runs (including `App::headless_runtime` after calling [`Self::frame`]) and
+    /// tests, no OS hide occurs and this returns the latched request (last call wins). Live
+    /// desktop hosts consume the request at the end of the turn (calling `[NSApp hide:nil]` /
+    /// `[NSApp unhide:nil]` on macOS; no-op elsewhere).
+    #[inline(always)]
+    pub fn take_app_hide_request(&mut self) -> Option<crate::AppHideRequest> {
+        self.core_mut().host.take_app_hide_request()
+    }
+
     /// Takes the links handlers asked to open that this runtime didn't open.
     #[inline(always)]
     pub fn take_url_requests(&mut self) -> Vec<String> { self.core_mut().host.take_url_requests() }

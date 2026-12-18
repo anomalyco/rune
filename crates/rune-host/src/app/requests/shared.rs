@@ -429,6 +429,34 @@ impl<S: 'static> Shared<S> {
     }
 }
 
+impl WindowRequests {
+    /// Asks something of the window itself: show, hide or close it, focus or minimize it, or
+    /// move it. A request added here reaches both `only_updates` and `Shared::window_pending`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(super) fn asks_window(&self) -> bool {
+        self.window.is_some()
+            || self.activation.is_some()
+            || self.position.is_some()
+            || self.logical_position.is_some()
+            || self.place.is_some()
+            || self.app_hide.is_some()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(super) fn latch_app_hide(&self, rt: &mut crate::runtime::RuntimeCore) {
+        if let Some((order, req)) = self.app_hide {
+            rt.host.latch_app_hide(order, req);
+        }
+    }
+}
+
+impl SharedCore {
+    #[doc(hidden)] pub fn set_app_hide(&self, req: crate::AppHideRequest) {
+        self.request(|q| q.app_hide = Some((window_request_order(), req)));
+    }
+}
+
 impl SharedCore {
     #[doc(hidden)] pub fn gpu_adapter_info(&self) -> Option<rune_gpu::AdapterInfo> {
         if self.is_closed() {

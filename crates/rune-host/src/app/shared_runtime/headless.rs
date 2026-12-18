@@ -428,6 +428,7 @@ impl<S: 'static> Drop for WindowSwapGuard<'_, S> {
     fn drain_headless_shared_windows_cold(&mut self);
     fn sync_headless_focus(&mut self, secondary: Option<usize>, focused: bool);
     fn blur_other_headless_windows(&mut self, keep_secondary: Option<usize>) -> bool;
+    fn drain_pending_app_hide(&mut self);
     fn drain_pending_focus_window(&mut self) -> bool;
     fn focus_headless_window(&mut self, key: &str) -> bool;
 }
@@ -549,7 +550,11 @@ impl<S: 'static> HeadlessSharedPriv<S> for Runtime<S> {
             self.update_if(f);
         }
         shared.menus.sync_app_menu_title(self.core_mut());
-        if shared.core.take_window().woken {
+        let requests = shared.core.take_window();
+        if let Some((order, req)) = requests.app_hide {
+            self.core_mut().host.latch_app_hide(order, req);
+        }
+        if requests.woken {
             self.core_mut().cancel_timer_frame();
         }
     }
@@ -563,6 +568,7 @@ impl<S: 'static> HeadlessSharedPriv<S> for Runtime<S> {
             changed |= self.drain_pending_shared_opens();
             changed |= self.drain_secondary_handles();
             changed |= self.drain_secondary_shell_requests();
+            self.drain_pending_app_hide();
             changed |= self.drain_pending_focus_window();
             if !changed {
                 break;
@@ -600,6 +606,22 @@ impl<S: 'static> HeadlessSharedPriv<S> for Runtime<S> {
             }
         }
         changed
+    }
+
+    fn drain_pending_app_hide(&mut self) {
+        let mut latest: Option<(std::num::NonZeroU64, crate::AppHideRequest)> = None;
+        if let Some(host) = self.headless_host_mut() {
+            for win in &mut host.windows {
+                if let Some((order, req)) = win.core.host.take_app_hide_ordered()
+                    && latest.is_none_or(|(prev, _)| order > prev)
+                {
+                    latest = Some((order, req));
+                }
+            }
+        }
+        if let Some((order, req)) = latest {
+            self.core_mut().host.latch_app_hide(order, req);
+        }
     }
 
     fn drain_pending_focus_window(&mut self) -> bool {

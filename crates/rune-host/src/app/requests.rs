@@ -97,6 +97,8 @@ fn replace_handle_quit_consent(
     pub window: Option<WindowRequest>,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub dock: Option<bool>,
+    /// `AppHandle::hide_app` / `AppHandle::unhide_app`: monotonic order and action; last-wins.
+    pub app_hide: Option<(NonZeroU64, crate::AppHideRequest)>,
     /// `AppHandle::set_color_scheme`: app-wide light/dark appearance override; last-wins.
     pub color_scheme: Option<crate::ColorScheme>,
     /// `AppHandle::focus` or `AppHandle::minimize`; last-wins (`cancel_minimize`).
@@ -116,15 +118,6 @@ fn replace_handle_quit_consent(
 }
 
 impl WindowRequests {
-    /// Asks something of the window itself: show, hide or close it, focus or minimize it, or
-    /// move it. A request added here reaches both `only_updates` and `Shared::window_pending`.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))] fn asks_window(&self) -> bool {
-        self.window.is_some()
-            || self.activation.is_some()
-            || self.position.is_some()
-            || self.logical_position.is_some()
-            || self.place.is_some()
-    }
 
     /// A later open, hide, close or focus takes a minimize back out; a show leaves it, so a
     /// minimize can follow one.
@@ -569,6 +562,7 @@ impl SharedCore {
         if minimize > batch.last_cancel {
             rt.minimize_step(crate::window::MinimizeEvent::Asked);
         }
+        batch.latch_app_hide(rt);
         batch
     }
 
