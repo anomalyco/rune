@@ -236,8 +236,19 @@ fn width_reflow_of_blank_separated_note_stages_only_last_record_and_preserves_he
                 assert!(staged_cap <= 8, "{label}: staged Vec capacity ({staged_cap}) must stay <= 8");
                 assert_eq!(snapshot_digest(&held, &digest_indices), held_before, "{label}: held snapshot must remain bit-exact");
                 if settled {
-                    assert!(!next.waiting(), "{label}: settled reflow must stay settled");
-                    assert_full_parity(&next, &cold_fulls[wi], &samples, &label);
+                    // At >= DEFER_SHAPED_REBREAK_MIN (2,048) rows, settled width reflows
+                    // intentionally re-defer eligible interior ASCII rows (#9614).
+                    assert!(2_049 >= layout::DEFER_SHAPED_REBREAK_MIN);
+                    assert!(
+                        next.waiting(),
+                        "{label}: settled reflow at >= DEFER_SHAPED_REBREAK_MIN must defer interior rows"
+                    );
+                    assert_eq!(
+                        next.height.to_bits(),
+                        cold_fulls[wi].height.to_bits(),
+                        "{label}: pre-fill height"
+                    );
+                    assert_full_parity(&drain_isolated(&next), &cold_fulls[wi], &samples, &label);
                 } else {
                     assert_prefill_parity(&next, &cold_raws[wi], &label);
                     assert_full_parity(&drain_isolated(&next), &cold_fulls[wi], &samples, &label);
