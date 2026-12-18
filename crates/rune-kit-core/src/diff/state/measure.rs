@@ -75,7 +75,7 @@ fn file_max_width(file: &FileDiff, font: TextStyle, ascii: Option<&([f32; 95], f
     let mono_family = matches!(font.family, Family::Mono | Family::SystemMono);
     let mut best_ascii: Option<(u32, &str)> = None;
     let mut best_tabbed: Option<(u32, &str)> = None;
-    let mut candidates: Vec<(f32, &str)> = Vec::new();
+    let mut candidates: Vec<(f32, usize, &str)> = Vec::new();
 
     file.for_each_line(editing, |raw_line| {
         if raw_line.is_empty() {
@@ -101,10 +101,12 @@ fn file_max_width(file: &FileDiff, font: TextStyle, ascii: Option<&([f32; 95], f
                 return;
             }
             let ub = line_upper_bound(prefix, over, Some((advance, widest)), font.size, mono_family);
-            candidates.push((ub, raw_line));
+            let idx = candidates.len();
+            candidates.push((ub, idx, raw_line));
         } else {
             let ub = line_upper_bound(prefix, over, ascii.map(|(a, w, _)| (a, *w)), font.size, mono_family);
-            candidates.push((ub, raw_line));
+            let idx = candidates.len();
+            candidates.push((ub, idx, raw_line));
         }
     });
 
@@ -116,9 +118,9 @@ fn file_max_width(file: &FileDiff, font: TextStyle, ascii: Option<&([f32; 95], f
         best_w = best_w.max(measure_line(line, font));
     }
     if !candidates.is_empty() {
-        candidates.retain(|&(ub, _)| ub > best_w);
-        rune_core::sort::small_sort_unstable_by(&mut candidates, |a, b| b.0.total_cmp(&a.0).is_lt());
-        for &(ub, line) in candidates.iter().take(MAX_EXACT_MEASURES) {
+        candidates.retain(|&(ub, _, _)| ub > best_w);
+        rune_core::sort::small_sort_unstable_by(&mut candidates, |a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)).is_lt());
+        for &(ub, _, line) in candidates.iter().take(MAX_EXACT_MEASURES) {
             if ub <= best_w {
                 break;
             }
