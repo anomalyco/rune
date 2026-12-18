@@ -8,7 +8,7 @@ pub(crate) const FLAT_ARCHIVE_BLAKE3: &str = "bc239c131c1d68c82cf9002a118b4f38e9
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const UBER_ARCHIVE_BLAKE3: &str = "0bdf476469d3031a5c00747be993918aecde9a01790bd787a1aee7680be7ede1";
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const EFFECTS_ARCHIVE_BLAKE3: &str = "69a87b17913e200756ef0c07077619b04e656c452bf08abe5fea4b7336ddc4d0";
+pub(crate) const EFFECTS_ARCHIVE_BLAKE3: &str = "afdbb5c88d944a6c09d419113245b970dd38dbe0831cbed660d64321dd3668dc";
 
 #[rustfmt::skip]
 pub(crate) const FLAT_ENTRIES: &[BuiltinDxbcEntry] = &[
@@ -95,30 +95,30 @@ pub(crate) const EFFECTS_ENTRIES: &[BuiltinDxbcEntry] = &[
     BuiltinDxbcEntry { key: "71d5e66fff21415bedc5d5bbc68554e2:vs", byte_offset: 129504, byte_len: 1148 },
     BuiltinDxbcEntry { key: "7211b9b0e7f7da9fc3a59acf3ea8904c:fs", byte_offset: 130652, byte_len: 26284 },
     BuiltinDxbcEntry { key: "7211b9b0e7f7da9fc3a59acf3ea8904c:vs", byte_offset: 156936, byte_len: 3316 },
-    BuiltinDxbcEntry { key: "828b7d9936fb989d00b9d6aa33f6aefe:fs", byte_offset: 160252, byte_len: 3688 },
+    BuiltinDxbcEntry { key: "7c8e9e24bdb506405eac43c8f775146a:fs_blur_atlas_composite", byte_offset: 160252, byte_len: 106312 },
+    BuiltinDxbcEntry { key: "7c8e9e24bdb506405eac43c8f775146a:vs_blur_atlas_composite", byte_offset: 266564, byte_len: 3296 },
+    BuiltinDxbcEntry { key: "828b7d9936fb989d00b9d6aa33f6aefe:fs", byte_offset: 269860, byte_len: 3688 },
     BuiltinDxbcEntry { key: "828b7d9936fb989d00b9d6aa33f6aefe:vs", byte_offset: 96760, byte_len: 1088 },
-    BuiltinDxbcEntry { key: "a8d87a331b2771be2309bdb3576af345:fs", byte_offset: 163940, byte_len: 17332 },
-    BuiltinDxbcEntry { key: "a8d87a331b2771be2309bdb3576af345:vs", byte_offset: 181272, byte_len: 2572 },
-    BuiltinDxbcEntry { key: "aa3c4f0be11b22d24ba3cd91ff70168e:fs", byte_offset: 183844, byte_len: 3040 },
+    BuiltinDxbcEntry { key: "a8d87a331b2771be2309bdb3576af345:fs", byte_offset: 273548, byte_len: 17332 },
+    BuiltinDxbcEntry { key: "a8d87a331b2771be2309bdb3576af345:vs", byte_offset: 290880, byte_len: 2572 },
+    BuiltinDxbcEntry { key: "aa3c4f0be11b22d24ba3cd91ff70168e:fs", byte_offset: 293452, byte_len: 3040 },
     BuiltinDxbcEntry { key: "aa3c4f0be11b22d24ba3cd91ff70168e:vs", byte_offset: 96760, byte_len: 1088 },
-    BuiltinDxbcEntry { key: "aa3c4f0be11b22d24ba3cd91ff70168e|ADDITIVE=0,MODE=0:fs", byte_offset: 183844, byte_len: 3040 },
+    BuiltinDxbcEntry { key: "aa3c4f0be11b22d24ba3cd91ff70168e|ADDITIVE=0,MODE=0:fs", byte_offset: 293452, byte_len: 3040 },
     BuiltinDxbcEntry { key: "aa3c4f0be11b22d24ba3cd91ff70168e|ADDITIVE=0,MODE=0:vs", byte_offset: 96760, byte_len: 1088 },
-    BuiltinDxbcEntry { key: "aa3c4f0be11b22d24ba3cd91ff70168e|ADDITIVE=0,MODE=2:fs", byte_offset: 186884, byte_len: 2856 },
+    BuiltinDxbcEntry { key: "aa3c4f0be11b22d24ba3cd91ff70168e|ADDITIVE=0,MODE=2:fs", byte_offset: 296492, byte_len: 2856 },
     BuiltinDxbcEntry { key: "aa3c4f0be11b22d24ba3cd91ff70168e|ADDITIVE=0,MODE=2:vs", byte_offset: 96760, byte_len: 1088 },
-    BuiltinDxbcEntry { key: "aa3c4f0be11b22d24ba3cd91ff70168e|ADDITIVE=0,MODE=3:fs", byte_offset: 189740, byte_len: 1684 },
+    BuiltinDxbcEntry { key: "aa3c4f0be11b22d24ba3cd91ff70168e|ADDITIVE=0,MODE=3:fs", byte_offset: 299348, byte_len: 1684 },
     BuiltinDxbcEntry { key: "aa3c4f0be11b22d24ba3cd91ff70168e|ADDITIVE=0,MODE=3:vs", byte_offset: 96760, byte_len: 1088 },
-    BuiltinDxbcEntry { key: "aa3c4f0be11b22d24ba3cd91ff70168e|ADDITIVE=1,MODE=0:fs", byte_offset: 191424, byte_len: 8024 },
+    BuiltinDxbcEntry { key: "aa3c4f0be11b22d24ba3cd91ff70168e|ADDITIVE=1,MODE=0:fs", byte_offset: 301032, byte_len: 8024 },
     BuiltinDxbcEntry { key: "aa3c4f0be11b22d24ba3cd91ff70168e|ADDITIVE=1,MODE=0:vs", byte_offset: 96760, byte_len: 1088 },
-    BuiltinDxbcEntry { key: "aa3c4f0be11b22d24ba3cd91ff70168e|ADDITIVE=1,MODE=2:fs", byte_offset: 199448, byte_len: 2876 },
+    BuiltinDxbcEntry { key: "aa3c4f0be11b22d24ba3cd91ff70168e|ADDITIVE=1,MODE=2:fs", byte_offset: 309056, byte_len: 2876 },
     BuiltinDxbcEntry { key: "aa3c4f0be11b22d24ba3cd91ff70168e|ADDITIVE=1,MODE=2:vs", byte_offset: 96760, byte_len: 1088 },
-    BuiltinDxbcEntry { key: "b2049d2925e6171a9dcf30b9aa7c1e29:fs_blur_atlas_composite", byte_offset: 202324, byte_len: 106272 },
-    BuiltinDxbcEntry { key: "b2049d2925e6171a9dcf30b9aa7c1e29:vs_blur_atlas_composite", byte_offset: 308596, byte_len: 2492 },
-    BuiltinDxbcEntry { key: "b5fc51ba84ddea67a405c0945419fb70:fs", byte_offset: 311088, byte_len: 60436 },
-    BuiltinDxbcEntry { key: "b5fc51ba84ddea67a405c0945419fb70:vs", byte_offset: 371524, byte_len: 3656 },
-    BuiltinDxbcEntry { key: "bcc5cd32fca4d503d52d60d13fbe3f5e:fs", byte_offset: 375180, byte_len: 17688 },
-    BuiltinDxbcEntry { key: "bcc5cd32fca4d503d52d60d13fbe3f5e:vs", byte_offset: 392868, byte_len: 3096 },
-    BuiltinDxbcEntry { key: "f1d9486cd283335752d2aca27a3545d7:fs", byte_offset: 395964, byte_len: 17540 },
-    BuiltinDxbcEntry { key: "f1d9486cd283335752d2aca27a3545d7:vs", byte_offset: 413504, byte_len: 3036 },
-    BuiltinDxbcEntry { key: "f26fb8d826a5b3b5d399532c0824c5f5:fs", byte_offset: 416540, byte_len: 15904 },
-    BuiltinDxbcEntry { key: "f26fb8d826a5b3b5d399532c0824c5f5:vs", byte_offset: 432444, byte_len: 3096 },
+    BuiltinDxbcEntry { key: "b5fc51ba84ddea67a405c0945419fb70:fs", byte_offset: 311932, byte_len: 60436 },
+    BuiltinDxbcEntry { key: "b5fc51ba84ddea67a405c0945419fb70:vs", byte_offset: 372368, byte_len: 3656 },
+    BuiltinDxbcEntry { key: "bcc5cd32fca4d503d52d60d13fbe3f5e:fs", byte_offset: 376024, byte_len: 17688 },
+    BuiltinDxbcEntry { key: "bcc5cd32fca4d503d52d60d13fbe3f5e:vs", byte_offset: 393712, byte_len: 3096 },
+    BuiltinDxbcEntry { key: "f1d9486cd283335752d2aca27a3545d7:fs", byte_offset: 396808, byte_len: 17540 },
+    BuiltinDxbcEntry { key: "f1d9486cd283335752d2aca27a3545d7:vs", byte_offset: 414348, byte_len: 3036 },
+    BuiltinDxbcEntry { key: "f26fb8d826a5b3b5d399532c0824c5f5:fs", byte_offset: 417384, byte_len: 15904 },
+    BuiltinDxbcEntry { key: "f26fb8d826a5b3b5d399532c0824c5f5:vs", byte_offset: 433288, byte_len: 3096 },
 ];
