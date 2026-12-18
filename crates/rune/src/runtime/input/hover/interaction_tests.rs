@@ -246,3 +246,270 @@ fn observe_pointer_falls_back_to_live_hit_when_retained_layers_are_active() {
     assert!(rt.observe_pointer(255.0, 105.0));
     assert_eq!(rt.core().pos_top(), Some(ret_box));
 }
+
+#[test]
+fn node_lists_hover_or_press_nodes_is_sparse_and_covers_all_predicates() {
+    use crate::Anim;
+    use crate::runtime::node_lists::NodeLists;
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let mut root = col().key("root").size(400.0, 400.0);
+        for i in 0..60 {
+            root = root.child(el().key(format!("plain-{i}")).size(4.0, 2.0));
+        }
+        root.child(el().key("p-hover").size(4.0, 2.0).hover(Color::WHITE))
+            .child(el().key("p-hover-border").size(4.0, 2.0).hover_border(Color::WHITE))
+            .child(el().key("p-hover-radius").size(4.0, 2.0).hover_radius(4.0))
+            .child(el().key("p-hover-bright").size(4.0, 2.0).hover_brightness(1.1))
+            .child(el().key("p-hover-group").size(4.0, 2.0).hover_group())
+            .child(el().key("p-hover-alone").size(4.0, 2.0).hover_alone())
+            .child(el().key("p-hover-share").size(4.0, 2.0).hover_group_shared("g"))
+            .child(el().key("p-hover-scale").size(4.0, 2.0).hover_scale(1.05))
+            .child(el().key("p-group-scale").size(4.0, 2.0).group_scale(1.05))
+            .child(el().key("p-group-motion").size(4.0, 2.0).group_motion(Anim::INSTANT, Anim::INSTANT))
+            .child(el().key("p-press").size(4.0, 2.0).press(Color::WHITE))
+            .child(el().key("p-press-border").size(4.0, 2.0).press_border(Color::WHITE))
+            .child(el().key("p-press-bright").size(4.0, 2.0).press_brightness(0.9))
+            .child(el().key("p-press-scale").size(4.0, 2.0).press_scale(0.95))
+            .child(el().key("p-press-inset").size(4.0, 2.0).press_scale_inset(2.0, 2.0))
+            .child(el().key("p-press-offset").size(4.0, 2.0).press_offset(0.0, 1.0))
+    }
+
+    let mut rt = Runtime::new((), view, (400.0, 400.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let keys = [
+        "p-hover",
+        "p-hover-border",
+        "p-hover-radius",
+        "p-hover-bright",
+        "p-hover-group",
+        "p-hover-alone",
+        "p-hover-share",
+        "p-hover-scale",
+        "p-group-scale",
+        "p-group-motion",
+        "p-press",
+        "p-press-border",
+        "p-press-bright",
+        "p-press-scale",
+        "p-press-inset",
+        "p-press-offset",
+    ];
+    let mut expected: Vec<usize> = keys.iter().map(|k| node_index_by_key(&rt, k)).collect();
+    expected.sort_unstable();
+
+    let lists = rt.core_mut().node_lists();
+    assert_eq!(*lists, NodeLists::of(&rt.tree.nodes));
+    assert!(
+        lists.hover_or_press_nodes.windows(2).all(|w| w[0] < w[1]),
+        "hover_or_press_nodes must stay strictly ascending"
+    );
+    assert_eq!(lists.hover_or_press_nodes, expected);
+    assert!(rt.tree.nodes.len() >= 77);
+    assert!(rt.tree.fresh_node_lists(rt.commit.commit_gen()).is_some());
+
+    let mut candidates = Vec::new();
+    rt.core().fill_candidates(None, None, &mut candidates);
+    let expected_seen: Vec<u32> = expected
+        .iter()
+        .copied()
+        .filter(|&i| rt.core().paint.seen()[i])
+        .map(|i| i as u32)
+        .collect();
+    assert_eq!(candidates, expected_seen);
+    assert!(candidates.len() <= keys.len());
+}
+
+#[test]
+fn interaction_changes_short_circuits_same_top_leaf_and_plain_container() {
+    use crate::runtime::motion::props::P_HOVER;
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let mut root = el().key("root").size(300.0, 200.0);
+        for i in 0..20 {
+            root = root.child(
+                el().key(format!("plain-{i}"))
+                    .absolute(0.0, 140.0)
+                    .size(4.0, 4.0),
+            );
+        }
+        root.child(
+            el().key("leaf-a")
+                .absolute(10.0, 10.0)
+                .size(100.0, 40.0)
+                .hit()
+                .hover(Color::WHITE),
+        )
+        .child(
+            el().key("leaf-b")
+                .absolute(130.0, 10.0)
+                .size(100.0, 40.0)
+                .hit()
+                .hover(Color::WHITE),
+        )
+        .child(
+            el().key("plain-container")
+                .absolute(10.0, 70.0)
+                .size(100.0, 40.0)
+                .hit()
+                .hover(Color::WHITE)
+                .child(el().key("plain-child-1").size(20.0, 20.0))
+                .child(el().key("plain-child-2").size(20.0, 20.0)),
+        )
+    }
+
+    let mut rt = Runtime::new((), view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let leaf_a = node_index_by_key(&rt, "leaf-a");
+    let leaf_b = node_index_by_key(&rt, "leaf-b");
+    let plain_container = node_index_by_key(&rt, "plain-container");
+    let leaf_a_id = rt.tree.nodes[leaf_a].id;
+    let leaf_b_id = rt.tree.nodes[leaf_b].id;
+
+    // Settle on `leaf-a`.
+    rt.pointer_move(30.0, 25.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().pos_top(), Some(leaf_a));
+    assert!(!rt.core().top_has_hover_or_press_descendants(leaf_a));
+    let s1 = rt.core().interaction_stamp();
+    assert_eq!(s1.top_pos(), Some(leaf_a));
+
+    // Moving within `leaf-a` keeps the same top-keyed stamp and skips `fill_candidates`.
+    rt.core_mut().pointer.hover_hold.candidates = Vec::new();
+    assert!(!rt.observe_pointer(80.0, 25.0));
+    assert_eq!(rt.core().interaction_stamp(), s1);
+    assert_eq!(
+        rt.core().pointer.hover_hold.candidates.capacity(),
+        0,
+        "same-top leaf move must short-circuit without populating candidates"
+    );
+
+    // `refresh_hover` leaves `hover_dirty` clear when nothing changed, and marks it when `top` changes.
+    rt.core_mut().pointer.hover_dirty = false;
+    rt.core_mut().refresh_hover(80.0, 25.0);
+    assert!(!rt.core().pointer.hover_dirty);
+    rt.core_mut().refresh_hover(160.0, 25.0);
+    assert!(rt.core().pointer.hover_dirty);
+
+    // Transitioning onto `leaf-b` wakes and flips hover tracks cleanly.
+    assert!(rt.observe_pointer(160.0, 25.0));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().scene.store().target(leaf_b_id, P_HOVER), Some(1.0));
+    assert_eq!(rt.core().scene.store().target(leaf_a_id, P_HOVER), Some(0.0));
+
+    // Non-leaf `plain-container` with no hover/press descendants also short-circuits.
+    rt.pointer_move(20.0, 85.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().pos_top(), Some(plain_container));
+    assert!(!rt.core().top_has_hover_or_press_descendants(plain_container));
+    let sc1 = rt.core().interaction_stamp();
+    assert_eq!(sc1.top_pos(), Some(plain_container));
+    rt.core_mut().pointer.hover_hold.candidates = Vec::new();
+    assert!(!rt.observe_pointer(70.0, 85.0));
+    assert_eq!(rt.core().interaction_stamp(), sc1);
+    assert_eq!(rt.core().pointer.hover_hold.candidates.capacity(), 0);
+}
+
+#[test]
+fn non_leaf_top_with_hover_descendant_does_not_short_circuit() {
+    use crate::runtime::motion::props::P_HOVER;
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        el().key("root")
+            .size(300.0, 200.0)
+            .child(
+                el().key("parent")
+                    .absolute(10.0, 10.0)
+                    .size(140.0, 60.0)
+                    .hit()
+                    .hover(Color::WHITE)
+                    .child(
+                        el().key("unhit-child")
+                            .absolute(80.0, 10.0)
+                            .size(40.0, 40.0)
+                            .hover(Color::WHITE),
+                    ),
+            )
+            .child(
+                el().key("grand-parent")
+                    .absolute(10.0, 90.0)
+                    .size(140.0, 60.0)
+                    .hit()
+                    .hover(Color::WHITE)
+                    .child(
+                        el().key("mid").absolute(0.0, 0.0).size(140.0, 60.0).child(
+                            el().key("grand-child")
+                                .absolute(80.0, 10.0)
+                                .size(40.0, 40.0)
+                                .hover(Color::WHITE),
+                        ),
+                    ),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let parent = node_index_by_key(&rt, "parent");
+    let child = node_index_by_key(&rt, "unhit-child");
+    let grand_parent = node_index_by_key(&rt, "grand-parent");
+    let grand_child = node_index_by_key(&rt, "grand-child");
+    let child_id = rt.tree.nodes[child].id;
+    let grand_child_id = rt.tree.nodes[grand_child].id;
+
+    rt.pointer_move(25.0, 25.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().pos_top(), Some(parent));
+    assert!(rt.core().top_has_hover_or_press_descendants(parent));
+    let s1 = rt.core().interaction_stamp();
+    assert_eq!(s1.top_pos(), None);
+
+    rt.core_mut().pointer.hover_hold.candidates = Vec::new();
+    assert!(!rt.observe_pointer(35.0, 25.0));
+    assert_ne!(rt.core().interaction_stamp(), s1);
+    assert!(rt.core().pointer.hover_hold.candidates.capacity() > 0);
+
+    assert_eq!(rt.core().top_hover_hit(100.0, 30.0), Some(parent));
+    assert!(rt.observe_pointer(100.0, 30.0));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().scene.store().target(child_id, P_HOVER), Some(1.0));
+
+    // Nested hover descendant behind a plain intermediate node is also detected.
+    rt.pointer_move(25.0, 110.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().pos_top(), Some(grand_parent));
+    assert!(rt.core().top_has_hover_or_press_descendants(grand_parent));
+    assert_eq!(rt.core().top_hover_hit(100.0, 110.0), Some(grand_parent));
+    assert!(rt.observe_pointer(100.0, 110.0));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().scene.store().target(grand_child_id, P_HOVER), Some(1.0));
+}
+
+#[test]
+fn empty_top_with_unhit_hover_node_does_not_short_circuit() {
+    use crate::runtime::motion::props::P_HOVER;
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        el().key("root").size(200.0, 100.0).child(
+            el().key("unhit")
+                .absolute(100.0, 20.0)
+                .size(60.0, 40.0)
+                .hover(Color::WHITE),
+        )
+    }
+
+    let mut rt = Runtime::new((), view, (200.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let unhit_id = rt.tree.nodes[node_index_by_key(&rt, "unhit")].id;
+
+    rt.pointer_move(20.0, 30.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().pos_top(), None);
+    assert_eq!(rt.core().interaction_stamp().top_pos(), None);
+
+    assert!(rt.observe_pointer(120.0, 30.0));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().scene.store().target(unhit_id, P_HOVER), Some(1.0));
+}

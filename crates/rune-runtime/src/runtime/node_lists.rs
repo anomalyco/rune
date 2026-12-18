@@ -39,6 +39,12 @@ use super::*;
     /// Keyed or trace-named nodes (`n.key.is_some() || n.trace_name.is_some()`): what
     /// `record_rewind` visits instead of scanning `0..nodes.len()`.
     #[doc(hidden)] pub rewind_targets: Vec<usize>,
+    /// Nodes participating in hover or press visual tracks or shadowing (`hover`, `hover_fill`,
+    /// `hover_border`, `hover_radius`, `hover_brightness`, `hover_group`, `hover_alone`,
+    /// `hover_group_shared`, `hover_scale`, `group_scale`, `group_motion`, `press`, `press_color`,
+    /// `press_fill`, `press_border`, `press_brightness`, `press_scale`, `press_scale_inset`, or
+    /// `press_offset`), in ascending node-index order.
+    #[doc(hidden)] pub hover_or_press_nodes: Vec<usize>,
 }
 
 impl NodeLists {
@@ -48,7 +54,7 @@ impl NodeLists {
         lists
     }
 
-    #[doc(hidden)] pub fn lists(&self) -> [&Vec<usize>; 16] {
+    #[doc(hidden)] pub fn lists(&self) -> [&Vec<usize>; 17] {
         let Self {
             scrolls,
             on_layout,
@@ -66,6 +72,7 @@ impl NodeLists {
             hover_group_members,
             live_sources,
             rewind_targets,
+            hover_or_press_nodes,
         } = self;
         [
             scrolls,
@@ -84,10 +91,11 @@ impl NodeLists {
             live_sources,
             rewind_targets,
             on_scroll_offset_tx,
+            hover_or_press_nodes,
         ]
     }
 
-    fn lists_mut(&mut self) -> [&mut Vec<usize>; 16] {
+    fn lists_mut(&mut self) -> [&mut Vec<usize>; 17] {
         let Self {
             scrolls,
             on_layout,
@@ -105,6 +113,7 @@ impl NodeLists {
             hover_group_members,
             live_sources,
             rewind_targets,
+            hover_or_press_nodes,
         } = self;
         [
             scrolls,
@@ -123,6 +132,7 @@ impl NodeLists {
             live_sources,
             rewind_targets,
             on_scroll_offset_tx,
+            hover_or_press_nodes,
         ]
     }
 
@@ -132,6 +142,8 @@ impl NodeLists {
         let mut has_live = false;
         let mut has_scroll_chrome = false;
         let mut has_trace_name = false;
+        let mut has_hover_or_press =
+            n.vis_flags.hover_group() || n.vis.hover().a > 0.0 || n.vis.press().a > 0.0;
         if let Some(c) = n.cold.get() {
             if c.scroll.is_some() {
                 put(0, i);
@@ -148,6 +160,12 @@ impl NodeLists {
                 has_live = !r.live.is_empty();
                 has_scroll_chrome = r.scroll_chrome.is_some();
                 has_trace_name = r.trace_name.is_some();
+            }
+            if !has_hover_or_press
+                && n.press_visual_extra()
+                    .is_some_and(|p| p.press_inset_bits.is_some())
+            {
+                has_hover_or_press = true;
             }
         }
         if n.key.is_some() || has_trace_name {
@@ -190,6 +208,9 @@ impl NodeLists {
             {
                 put(7, i);
             }
+            if h.has_press_scale() || h.press_offset.is_some() {
+                has_hover_or_press = true;
+            }
         }
         if has_scroll_chrome && !put_scroll_offset {
             put(6, i);
@@ -209,7 +230,23 @@ impl NodeLists {
             }
             if v.group_motion.is_some() || v.hover_share.is_some() || v.group_scale.is_some() {
                 put(12, i);
+                has_hover_or_press = true;
+            } else if v.hover_alone
+                || v.hover_scale.is_some()
+                || v.hover_fill.is_some()
+                || v.hover_border.is_some()
+                || v.hover_radius.is_some()
+                || v.hover_brightness.is_some()
+                || v.press_color.is_some()
+                || v.press_fill.is_some()
+                || v.press_border.is_some()
+                || v.press_brightness.is_some()
+            {
+                has_hover_or_press = true;
             }
+        }
+        if has_hover_or_press {
+            put(16, i);
         }
         let tc = n.text_spec().and_then(|t| t.cold.get());
         if has_live || tc.is_some_and(|c| c.live.is_some()) {
@@ -303,7 +340,7 @@ impl NodeLists {
     #[cfg(any(test, feature = "test-helpers"))]
     fn describe(&self, nodes: &[Node]) -> bool {
         let lists = self.lists();
-        let mut next = [0usize; 16];
+        let mut next = [0usize; 17];
         let mut same = true;
         Self::sort(nodes, |k, i| {
             same &= lists[k].get(next[k]) == Some(&i);

@@ -20,17 +20,24 @@ const FLAG_HAS_TINT: u32 = 1 << 14;
 const FLAG_HAS_FOCUS: u32 = 1 << 15;
 const FLAG_PRESS_VISUAL: u32 = 1 << 16;
 const FLAG_ARMED_SPACE: u32 = 1 << 17;
+/// When set, `pos.0` stores the 1-based topmost hover node index instead of raw `(x, y)` bits.
+const FLAG_POS_IS_TOP: u32 = 1 << 18;
+const FLAG_MODIFIED_PRESS: u32 = 1 << 19;
 /// Always set so `flags: NonZeroU32` provides a zero niche for `Option<InteractionStamp>`.
 const FLAG_PRESENT: u32 = 1 << 31;
 
 #[inline]
-#[track_caller]
-fn encode_modal(idx: usize) -> NonZeroU32 {
+fn try_encode_node(idx: usize) -> Option<NonZeroU32> {
     u32::try_from(idx)
         .ok()
         .and_then(|v| v.checked_add(1))
         .and_then(NonZeroU32::new)
-        .expect("active modal node index fits in NonZeroU32")
+}
+
+#[inline]
+#[track_caller]
+fn encode_modal(idx: usize) -> NonZeroU32 {
+    try_encode_node(idx).expect("active modal node index fits in NonZeroU32")
 }
 
 /// Snapshot of inputs read by `RuntimeCore::update_interaction` and `refresh_hover_for_build`,
@@ -63,6 +70,17 @@ impl InteractionStamp {
         (self.flags.get() & bit) != 0
     }
 
+    /// Topmost hover node index when `pos` encodes `top_hover` instead of raw `(x, y)` bits.
+    #[inline]
+    #[doc(hidden)]
+    pub const fn top_pos(self) -> Option<usize> {
+        if self.flag(FLAG_POS_IS_TOP) && self.pos.0 > 0 {
+            Some((self.pos.0 - 1) as usize)
+        } else {
+            None
+        }
+    }
+
     #[cfg(any(test, feature = "test-helpers"))]
     #[inline]
     #[doc(hidden)] pub fn captured_hash(&self) -> Option<u64> {
@@ -78,7 +96,80 @@ impl InteractionStamp {
 }
 
 impl crate::runtime::RuntimeCore {
+    /// True when `root` may have a live strict descendant participating in hover or press
+    /// interaction (so moving the pointer within `root` can still change `pointer_hovers` via
+    /// `node_contains`). Returns `true` conservatively when pre-order `InputIndices` or `NodeLists`
+    /// are stale, when portals are present, or when `root` lies in the exiting tail.
+    #[inline]
+    #[doc(hidden)]
+    pub fn top_has_hover_or_press_descendants(&self, root: usize) -> bool {
+        if !self.tree.has_hover_or_press_visuals
+            && !self.tree.has_hover_alone
+            && !self.tree.has_hover_share
+        {
+            return false;
+        }
+        let Some(indices) = self.tree.fresh_input_indices() else {
+            return true;
+        };
+        if !indices.preorder || self.tree.has_portal {
+            return true;
+        }
+        let nodes = &self.tree.nodes;
+        let present_len = self.commit.memo.present_len.min(nodes.len());
+        if root >= present_len {
+            return true;
+        }
+        // In contiguous DFS pre-order, `root` is a leaf iff `root + 1` is not its direct child.
+        if root + 1 >= present_len || nodes[root + 1].parent() != Some(root) {
+            return false;
+        }
+        let Some(lists) = self.tree.fresh_node_lists(self.commit.commit_gen()) else {
+            return true;
+        };
+        let lo = lists.hover_or_press_nodes.partition_point(|&i| i <= root);
+        let Some(&cand) = lists.hover_or_press_nodes.get(lo) else {
+            return false;
+        };
+        if cand >= present_len {
+            return false;
+        }
+        // Because `root`'s subtree is contiguous in DFS pre-order, the first candidate strictly
+        // after `root` is a descendant iff any candidate in `hover_or_press_nodes` is.
+        let mut cur = nodes[cand].parent();
+        while let Some(p) = cur {
+            if p == root {
+                return true;
+            }
+            if p < root {
+                break;
+            }
+            cur = nodes[p].parent();
+        }
+        false
+    }
+
+    #[inline]
+    fn node_has_subnode_hover(&self, i: usize) -> bool {
+        (self.tree.has_link_hover || self.tree.has_text_hover_offset)
+            && self.tree.nodes[i]
+                .text_spec()
+                .and_then(|t| t.cold.get())
+                .is_some_and(|c| c.on_link_hover.is_some() || c.on_hover_offset.is_some())
+    }
+
     #[doc(hidden)] pub fn interaction_stamp(&self) -> InteractionStamp {
+        self.interaction_stamp_with_top(None)
+    }
+
+    /// Computes [`InteractionStamp`], reusing a precomputed `pos_top()` when provided and keying
+    /// `pos` on `top_hover` instead of raw `(x, y)` bits whenever the pointer sits over a node
+    /// whose hover/press outcome cannot vary with intra-node coordinates.
+    #[doc(hidden)]
+    pub fn interaction_stamp_with_top(
+        &self,
+        known_top: Option<Option<usize>>,
+    ) -> InteractionStamp {
         use std::hash::{Hash, Hasher};
         let hash_opt = |s: Option<&str>| {
             s.map(|v| {
@@ -108,14 +199,47 @@ impl crate::runtime::RuntimeCore {
             false.hash(&mut hh);
         }
         self.kbd.armed_space.node().map(|id| id.0).hash(&mut hh);
+        self.pointer
+            .hover_hold
+            .active_alone
+            .map(|id| id.0)
+            .hash(&mut hh);
+        self.pointer.hover_hold.active_tracks.len().hash(&mut hh);
         let focus_keyboard = self.kbd.focus.keyboard();
-        let pos_opt = self.pointer.pos.map(|(x, y)| (x.to_bits(), y.to_bits()));
+        let secondary_held = self.pointer.secondary_held();
         let captured_opt = hash_opt(self.pointer.captured_path());
         let hover_captured_opt = hash_opt(self.hover_captured_path());
         let tint_opt = hash_opt(self.pointer.tint_path());
         let focus_opt = focus_keyboard
             .then(|| hash_opt(self.kbd.focus.path()))
             .flatten();
+        let mut pos_is_top = false;
+        let pos = match self.pointer.pos {
+            Some((x, y))
+                if !secondary_held
+                    && tint_opt.is_none()
+                    && self.pointer.hovers()
+                    && !self.edit.selectable.phase.dragging()
+                    && self.tree.built_matches()
+                    && !self.paint.has_active_retained_layers()
+                    && self.in_viewport(x, y) =>
+            {
+                let top = known_top.unwrap_or_else(|| self.pos_top());
+                if let Some(t) = top
+                    && t < self.tree.nodes.len()
+                    && !self.top_has_hover_or_press_descendants(t)
+                    && !self.node_has_subnode_hover(t)
+                    && let Some(encoded) = try_encode_node(t)
+                {
+                    pos_is_top = true;
+                    (encoded.get(), 0)
+                } else {
+                    (x.to_bits(), y.to_bits())
+                }
+            }
+            Some((x, y)) => (x.to_bits(), y.to_bits()),
+            None => (0, 0),
+        };
 
         let mut bits = FLAG_PRESENT;
         if self.pointer.left() {
@@ -136,7 +260,7 @@ impl crate::runtime::RuntimeCore {
         if self.pointer.press_visual_active() {
             bits |= FLAG_PRESS_VISUAL;
         }
-        if self.pointer.secondary_held() {
+        if secondary_held {
             bits |= FLAG_SECONDARY_HELD;
         }
         if self.pointer.hover_paused {
@@ -154,7 +278,7 @@ impl crate::runtime::RuntimeCore {
         if self.reduced_motion {
             bits |= FLAG_REDUCED_MOTION;
         }
-        if pos_opt.is_some() {
+        if self.pointer.pos.is_some() {
             bits |= FLAG_HAS_POS;
         }
         if captured_opt.is_some() {
@@ -172,6 +296,16 @@ impl crate::runtime::RuntimeCore {
         if self.kbd.armed_space.is_held() {
             bits |= FLAG_ARMED_SPACE;
         }
+        if pos_is_top {
+            bits |= FLAG_POS_IS_TOP;
+        }
+        if self
+            .pointer
+            .press_held()
+            .is_some_and(|h| h.modified_press.is_some())
+        {
+            bits |= FLAG_MODIFIED_PRESS;
+        }
 
         InteractionStamp {
             hit_geom_gen: self.tree.hit_geom_gen,
@@ -182,7 +316,7 @@ impl crate::runtime::RuntimeCore {
             tint_hash: tint_opt.unwrap_or(0),
             hover_hash: hh.finish(),
             focus_hash: focus_opt.unwrap_or(0),
-            pos: pos_opt.unwrap_or((0, 0)),
+            pos,
             modal: self.active_modal().map(encode_modal),
             flags: NonZeroU32::new(bits).expect("FLAG_PRESENT keeps flags non-zero"),
         }
