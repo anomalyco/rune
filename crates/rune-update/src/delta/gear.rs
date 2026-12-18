@@ -6,9 +6,19 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
+#[cfg(feature = "fast-diff")]
+use std::io;
 use std::ops::Range;
 
+#[cfg(feature = "fast-diff")]
+use bidiff::{Control, DiffParams, Match, Translator, enc::Writer};
+#[cfg(not(feature = "fast-diff"))]
 use rune_patch::{Control, DiffParams, Match, PatchError, Translator, Writer};
+
+#[cfg(feature = "fast-diff")]
+type DiffError = io::Error;
+#[cfg(not(feature = "fast-diff"))]
+type DiffError = PatchError;
 
 const MIN_SKIP_SPAN_BYTES: usize = 1024 * 1024;
 const EXPAND_BLOCK_BYTES: usize = 64 * 1024;
@@ -46,9 +56,12 @@ pub(super) fn diff_file_bytes(
     new_bytes: &[u8],
     out: &mut Vec<u8>,
     diff_params: &DiffParams,
-) -> Result<(), PatchError> {
+) -> Result<(), DiffError> {
     let spans = find_identical_spans(old_bytes, new_bytes);
     if spans.is_empty() {
+        #[cfg(feature = "fast-diff")]
+        return bidiff::simple_diff_with_params(old_bytes, new_bytes, out, diff_params);
+        #[cfg(not(feature = "fast-diff"))]
         return rune_patch::diff_into_with_params(old_bytes, new_bytes, diff_params, out);
     }
     let mut writer = Writer::new(out)?;
@@ -255,20 +268,20 @@ fn select_monotone_spans(candidates: Vec<IdenticalSpan>) -> Vec<IdenticalSpan> {
     chosen
 }
 
-fn translate_match<F: FnMut(&Control<'_>) -> Result<(), PatchError>>(
-    translator: &mut Translator<'_, F, PatchError>,
+fn translate_match<F: FnMut(&Control<'_>) -> Result<(), DiffError>>(
+    translator: &mut Translator<'_, F, DiffError>,
     emitted_any: &mut bool,
     m: Match,
-) -> Result<(), PatchError> {
+) -> Result<(), DiffError> {
     *emitted_any = true;
     translator.translate(m)
 }
 
-fn ensure_zero_anchor<F: FnMut(&Control<'_>) -> Result<(), PatchError>>(
-    translator: &mut Translator<'_, F, PatchError>,
+fn ensure_zero_anchor<F: FnMut(&Control<'_>) -> Result<(), DiffError>>(
+    translator: &mut Translator<'_, F, DiffError>,
     emitted_any: &mut bool,
     first_old_start: usize,
-) -> Result<(), PatchError> {
+) -> Result<(), DiffError> {
     if !*emitted_any && first_old_start > 0 {
         translate_match(
             translator,
@@ -284,13 +297,13 @@ fn ensure_zero_anchor<F: FnMut(&Control<'_>) -> Result<(), PatchError>>(
     Ok(())
 }
 
-fn emit_identical_span<F: FnMut(&Control<'_>) -> Result<(), PatchError>>(
-    translator: &mut Translator<'_, F, PatchError>,
+fn emit_identical_span<F: FnMut(&Control<'_>) -> Result<(), DiffError>>(
+    translator: &mut Translator<'_, F, DiffError>,
     emitted_any: &mut bool,
     old_start: usize,
     new_start: usize,
     len: usize,
-) -> Result<(), PatchError> {
+) -> Result<(), DiffError> {
     if len == 0 {
         return Ok(());
     }
@@ -314,15 +327,15 @@ fn emit_identical_span<F: FnMut(&Control<'_>) -> Result<(), PatchError>>(
     Ok(())
 }
 
-fn emit_diff_segment<F: FnMut(&Control<'_>) -> Result<(), PatchError>>(
-    translator: &mut Translator<'_, F, PatchError>,
+fn emit_diff_segment<F: FnMut(&Control<'_>) -> Result<(), DiffError>>(
+    translator: &mut Translator<'_, F, DiffError>,
     emitted_any: &mut bool,
     old_bytes: &[u8],
     new_bytes: &[u8],
     old_range: Range<usize>,
     new_range: Range<usize>,
     diff_params: &DiffParams,
-) -> Result<(), PatchError> {
+) -> Result<(), DiffError> {
     if new_range.is_empty() {
         return Ok(());
     }
@@ -347,11 +360,15 @@ fn emit_diff_segment<F: FnMut(&Control<'_>) -> Result<(), PatchError>>(
             },
         );
     }
-    rune_patch::diff_matches(
+    #[cfg(feature = "fast-diff")]
+    let run_diff = bidiff::diff;
+    #[cfg(not(feature = "fast-diff"))]
+    let run_diff = rune_patch::diff_matches;
+    run_diff(
         &old_bytes[old_range.clone()],
         &new_bytes[new_range.clone()],
         diff_params,
-        |mut m| {
+        |mut m: Match| {
             m.add_old_start += old_range.start;
             m.add_new_start += new_range.start;
             m.copy_end += new_range.start;
