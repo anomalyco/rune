@@ -159,7 +159,7 @@ impl Host {
                 )
             {
                 let _ = w.backoff.step(crate::window::surface::BackoffEvent::At(
-                    crate::time::now() + crate::window::surface::OCCLUDED_RETRY,
+                    crate::time::now() + crate::window::surface::pacing::OCCLUDED_RETRY,
                 ));
             }
         } else if !focused && !self.life.finished() && self.is_minimized_now() {

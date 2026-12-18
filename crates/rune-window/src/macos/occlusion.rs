@@ -29,8 +29,9 @@ enum OcclusionCallback {
 /// - `windowDidMiniaturize:` reports `true` while minimized or occluded (even when
 ///   `occlusionState` lags `isMiniaturized`), and degrades to `false` if a deferred callback runs
 ///   after the window already finished deminiaturizing visibly.
-/// - `windowDidDeminiaturize:` only emits `false` when `visible` is set; it never emits a
-///   spurious `Occluded(true)` when AppKit fires before WindowServer publishes `Visible`.
+/// - `windowDidDeminiaturize:` only emits `false` when `visible && !minimized`; it never emits a
+///   spurious `Occluded(true)` before WindowServer publishes `Visible`, and a deferred callback
+///   landing after another minimize while `Visible` lingers does not emit `Occluded(false)`.
 const fn occlusion_event(
     kind: OcclusionCallback,
     visible: bool,
@@ -44,7 +45,7 @@ const fn occlusion_event(
         OcclusionCallback::Changed => Some(!visible),
         OcclusionCallback::Miniaturized => Some(!visible || minimized),
         OcclusionCallback::Deminiaturized => {
-            if visible { Some(false) } else { None }
+            if visible && !minimized { Some(false) } else { None }
         }
     }
 }
@@ -58,10 +59,9 @@ fn dispatch_occlusion(d: &RuneWindowDelegate, kind: OcclusionCallback) {
         return;
     }
     if !d.state().app_delegate.event_handler_in_use() {
-        let visible = d
-            .effective_window()
-            .occlusion_state()
-            .contains(NSWindowOcclusionState::Visible);
+        let effective = d.effective_window();
+        let visible = effective.is_visible()
+            && effective.occlusion_state().contains(NSWindowOcclusionState::Visible);
         let minimized = d.window().is_miniaturized();
         if let Some(occluded) = occlusion_event(kind, visible, minimized, false) {
             d.state()
@@ -170,9 +170,10 @@ mod tests {
         assert_eq!(occlusion_event(OcclusionCallback::Miniaturized, false, false, false), Some(true));
         assert_eq!(occlusion_event(OcclusionCallback::Miniaturized, true, false, false), Some(false));
 
-        // `windowDidDeminiaturize:` only emits uncover when `Visible` is set.
+        // `windowDidDeminiaturize:` emits uncover only when visible and not minimized (so a
+        // deferred callback landing after re-minimize while `Visible` lingers does not uncover).
         assert_eq!(occlusion_event(OcclusionCallback::Deminiaturized, true, false, false), Some(false));
-        assert_eq!(occlusion_event(OcclusionCallback::Deminiaturized, true, true, false), Some(false));
+        assert_eq!(occlusion_event(OcclusionCallback::Deminiaturized, true, true, false), None);
         assert_eq!(occlusion_event(OcclusionCallback::Deminiaturized, false, false, false), None);
         assert_eq!(occlusion_event(OcclusionCallback::Deminiaturized, false, true, false), None);
     }

@@ -23,7 +23,7 @@ use super::*;
 
 /// Returns whether a stale `Cover::System` on macOS (for example after a missed or delayed
 /// `windowDidChangeOcclusionState:` on Space return or lid wake) should be cleared because the OS
-/// reports the window is neither occluded nor minimized. Leaves non-`Shown` life states and other
+/// reports the window is ordered in (`isVisible`), not occluded, and not minimized. Leaves non-`Shown` life states and other
 /// cover bits untouched.
 #[cfg(any(target_os = "macos", test))]
 #[inline]
@@ -63,6 +63,26 @@ pub(crate) fn should_arm_macos_focus_cover_probe(
     has_backoff: bool,
 ) -> bool {
     !recovered && !launcher && life.covered_by(Cover::System) && !has_backoff
+}
+
+/// Chooses the `BackoffEvent` for `Host::set_cover` on macOS: a repeated `Cover::System` update
+/// (`on == true` while already covered by `Cover::System`) preserves a pending one-shot focus
+/// recovery probe deadline via `BackoffEvent::Revealed` (still resetting the occluded retry wait),
+/// while first cover, uncover, and non-`Cover::System` transitions clear any pending deadline via
+/// `BackoffEvent::Uncovered`.
+#[cfg(any(target_os = "macos", test))]
+#[inline]
+pub(crate) const fn macos_cover_backoff_event(
+    cover: Cover,
+    on: bool,
+    was_system_covered: bool,
+    now_system_covered: bool,
+) -> crate::window::surface::BackoffEvent {
+    if matches!(cover, Cover::System) && on && was_system_covered && now_system_covered {
+        crate::window::surface::BackoffEvent::Revealed
+    } else {
+        crate::window::surface::BackoffEvent::Uncovered
+    }
 }
 
 /// Action to take at the end of macOS [`Host::on_resized`] once the surface and runtime viewport
@@ -673,9 +693,11 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::{
-        resolve_macos_occluded, should_arm_macos_focus_cover_probe, should_clear_stale_system_cover,
+        macos_cover_backoff_event, resolve_macos_occluded, should_arm_macos_focus_cover_probe,
+        should_clear_stale_system_cover,
     };
     use crate::window::state::{Cover, Life};
+    use crate::window::surface::{Backoff, BackoffEvent, pacing::OCCLUDED_RETRY};
 
     #[test]
     fn stale_system_cover_clears_only_when_shown_visible_and_not_minimized() {
@@ -748,5 +770,38 @@ mod tests {
         let mut finished = life;
         finished.finish();
         assert!(!should_arm_macos_focus_cover_probe(false, false, finished, false));
+    }
+
+    #[test]
+    fn repeated_system_cover_preserves_macos_focus_probe_until_uncovered() {
+        let mut life = Life::Unopened;
+        life.show();
+        let now = crate::time::now();
+        let mut backoff = Backoff::default();
+
+        // First Cover::System clears any prior backoff deadline.
+        let _ = backoff.step(BackoffEvent::At(now + OCCLUDED_RETRY));
+        let was_sys = life.covered_by(Cover::System);
+        life.cover(Cover::System, true);
+        let _ = backoff.step(macos_cover_backoff_event(Cover::System, true, was_sys, life.covered_by(Cover::System)));
+        assert_eq!(backoff.deadline(), None);
+
+        // Focused(true) arms the one-shot probe; a repeated Occluded(true) preserves it.
+        let due = now + OCCLUDED_RETRY;
+        let _ = backoff.step(BackoffEvent::At(due));
+        let was_sys = life.covered_by(Cover::System);
+        life.cover(Cover::System, true);
+        let _ = backoff.step(macos_cover_backoff_event(Cover::System, true, was_sys, life.covered_by(Cover::System)));
+        assert_eq!(backoff.deadline(), Some(due));
+
+        // Transitioning uncovered (or applying a non-System cover) clears the probe deadline.
+        let mut surface_backoff = backoff;
+        let _ = surface_backoff.step(macos_cover_backoff_event(Cover::Surface, true, true, true));
+        assert_eq!(surface_backoff.deadline(), None);
+
+        let was_sys = life.covered_by(Cover::System);
+        life.cover(Cover::System, false);
+        let _ = backoff.step(macos_cover_backoff_event(Cover::System, false, was_sys, life.covered_by(Cover::System)));
+        assert_eq!(backoff.deadline(), None);
     }
 }
