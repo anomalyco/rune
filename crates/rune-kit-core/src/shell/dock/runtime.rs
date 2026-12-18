@@ -2,10 +2,10 @@
 //! styles, and the callback aliases [`Dock`](super::Dock) stores.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use rune::{Color, DragPayload, El, PointerEvent, StateAccess, Tx};
+use rune_core::FxHashMap;
 
 use super::{
     DEFAULT_PREVIEW_BORDER_WIDTH, DEFAULT_PREVIEW_INSET, DockDropTarget, DockLayout, DockPath, DockZoneConfig,
@@ -52,11 +52,11 @@ impl<Id: PartialEq> DockRuntime<Id> {
 
 /// One map per dock id type: the runtime slot is keyed by `DockMap<Id>`'s type, so a lookup
 /// borrows `key` as `&str` with no owned `(String, TypeId)` key and no `dyn Any` downcast.
-struct DockMap<Id>(HashMap<String, Rc<DockRuntime<Id>>>);
+struct DockMap<Id>(FxHashMap<String, Rc<DockRuntime<Id>>>);
 
 impl<Id> Default for DockMap<Id> {
     fn default() -> Self {
-        Self(HashMap::new())
+        Self(FxHashMap::default())
     }
 }
 

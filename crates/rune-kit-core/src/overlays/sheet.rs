@@ -8,13 +8,13 @@
 
 use std::any::Any;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use rune::{
     Anim, Cursor, Cx, Drag, DragHandler, El, Haptic, ImpactStrength, Live, Phase, ScrollSpec,
     Spring, StateAccess, TextStyle, Transition, Tx, TxHandler, col, el, row, text,
 };
+use rune_core::FxHashMap;
 
 pub use rune_headless::sheet::{
     SheetConfig, SheetDesktopPresentation, SheetDetent, SheetEffect, SheetEvent, SheetLayout,
@@ -69,7 +69,7 @@ impl LiveSheet {
 }
 
 #[derive(Default)]
-struct SheetMap(HashMap<String, Rc<LiveSheet>>);
+struct SheetMap(FxHashMap<String, Rc<LiveSheet>>);
 
 fn rest_sheet_map(map: &mut SheetMap, commit_gen: u64) {
     map.0.retain(|_, v| (commit_gen > 0 && v.last_commit.get() == commit_gen) || v.drag_active.get());

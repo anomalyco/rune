@@ -1,7 +1,6 @@
 //! Shared row-look, styling, gutter, scroll-wrapper, and frame helpers for
 //! [`AnsiLogView`](super::AnsiLogView) and [`LogView`](super::LogView).
 
-use std::collections::hash_map::DefaultHasher;
 use std::fmt::Write as _;
 use std::hash::Hasher as _;
 
@@ -390,14 +389,14 @@ pub(super) fn compute_gutter_width(
 }
 
 fn hash_debug<T: std::fmt::Debug>(value: &T) -> u64 {
-    struct HashWriter(DefaultHasher);
+    struct HashWriter(rune_motion::Fx);
     impl std::fmt::Write for HashWriter {
         fn write_str(&mut self, s: &str) -> std::fmt::Result {
             self.0.write(s.as_bytes());
             Ok(())
         }
     }
-    let mut writer = HashWriter(DefaultHasher::new());
+    let mut writer = HashWriter(rune_motion::Fx::default());
     write!(writer, "{value:?}").ok();
     writer.0.finish()
 }

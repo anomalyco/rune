@@ -757,3 +757,27 @@ fn kept_prepend_projects_thumb_in_the_same_frame_without_retelling_observers() {
     let next = rect(&rt, "thumb")[1];
     assert!(first > before && (next - first).abs() < 0.1, "{before} -> {first} -> {next}");
 }
+
+#[test]
+fn bar_map_reuses_live_entry_and_prunes_unreferenced_entries_at_cap() {
+    let mut rt = rune::Runtime::new(
+        (),
+        |_: &(), _: &mut rune::Cx<()>| {
+            let live = kept("#0/live");
+            assert!(Rc::ptr_eq(&live, &kept("#0/live")));
+            assert!(!Rc::ptr_eq(&live, &kept("#0/other")));
+            for i in 0..KEPT {
+                drop(kept(&format!("#0/tmp-{i}")));
+            }
+            let slot = bar_map();
+            let guard = slot.borrow();
+            assert!(guard.0.contains_key("#0/live"));
+            assert!(!guard.0.contains_key("#0/other"));
+            assert!(guard.0.len() <= KEPT);
+            el()
+        },
+        (100.0, 100.0),
+        rune::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+}

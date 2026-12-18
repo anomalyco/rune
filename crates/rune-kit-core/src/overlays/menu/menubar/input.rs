@@ -1,11 +1,11 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
 use rune::{
     AnyPressHandler, BoolHandler, El, Key, KeyHandler, Picked, PointerEvent, PointerHandler,
     StateAccess, Tx, TxHandler, el,
 };
+use rune_core::FxHashMap;
 
 use super::{MenubarShared, OpenChangeFn, focus_slot_menu};
 use crate::headless;
@@ -16,13 +16,13 @@ use crate::overlays::menu::{plain, submenu_arrows};
 pub(super) const MAX_TRACKED_MENUBARS: usize = 64;
 
 pub(super) struct MenubarStore {
-    pub(super) bars: HashMap<String, Weak<MenubarShared>>,
+    pub(super) bars: FxHashMap<String, Weak<MenubarShared>>,
     prune_at: usize,
 }
 
 impl Default for MenubarStore {
     fn default() -> Self {
-        Self { bars: HashMap::new(), prune_at: MAX_TRACKED_MENUBARS }
+        Self { bars: FxHashMap::default(), prune_at: MAX_TRACKED_MENUBARS }
     }
 }
 

@@ -548,3 +548,22 @@ fn diff_look_code_font_updates_hash_version_height_gutter_and_view_override() {
         row_override.rect[3],
     );
 }
+
+#[test]
+fn look_version_and_labels_fingerprint_are_deterministic_and_distinct() {
+    use super::super::labels::{DiffLabel, LabelsFn, fingerprint};
+    let k = Kit::neutral(true);
+    let base = Look::new(&k, LookSpec::default()).version;
+    assert_eq!(base, Look::new(&k, LookSpec::default()).version);
+    let mut shifted = k.clone();
+    shifted.c.border_focus = if k.c.border_focus == Color::WHITE { Color::BLACK } else { Color::WHITE };
+    assert_ne!(base, Look::new(&shifted, LookSpec::default()).version);
+
+    assert_eq!(fingerprint(None), 0);
+    let fr: LabelsFn = std::rc::Rc::new(|l| matches!(l, DiffLabel::EmptyFile).then(|| "vide".to_owned()));
+    let de: LabelsFn = std::rc::Rc::new(|l| matches!(l, DiffLabel::EmptyFile).then(|| "leer".to_owned()));
+    let fr_fp = fingerprint(Some(&fr));
+    assert_eq!(fr_fp, fingerprint(Some(&fr)));
+    assert_ne!(fr_fp, 0);
+    assert_ne!(fr_fp, fingerprint(Some(&de)));
+}

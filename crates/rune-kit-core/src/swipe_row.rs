@@ -6,7 +6,6 @@
 
 use std::any::Any;
 use std::cell::Cell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use rune::{
@@ -14,6 +13,7 @@ use rune::{
     KeyHandler, Live, Phase, PointerEvent, PointerHandler, Spring, StateAccess, Tx, TxHandler, col,
     el, icon, row, text,
 };
+use rune_core::FxHashMap;
 
 pub use rune_headless::swipe_row::{
     DEFAULT_ACTION_WIDTH, DEFAULT_FULL_SWIPE_FRACTION, DEFAULT_FULL_SWIPE_HYSTERESIS,
@@ -159,7 +159,7 @@ impl LiveSwipeSlot {
 }
 
 #[derive(Default)]
-struct SwipeSlotMap(HashMap<String, Rc<LiveSwipeSlot>>);
+struct SwipeSlotMap(FxHashMap<String, Rc<LiveSwipeSlot>>);
 
 fn rest_swipe_slots(map: &mut SwipeSlotMap, _commit_gen: u64) {
     map.0.retain(|_, v| Rc::strong_count(v) > 1 || v.drag_active.get());

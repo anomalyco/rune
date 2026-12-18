@@ -1,11 +1,11 @@
 //! Edge chevrons over a sideways scroll viewport ([`rune::El::scroll_x`]).
 
 use std::cell::Cell;
-use std::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
 use std::rc::Rc;
 
 use rune::{Anim, Color, Curve, El, Live, ScrollPos, ScrollSource, Spring, Tx, TxHandler, el, icon, row};
+use rune_core::FxHashMap;
 
 use crate::Kit;
 
@@ -27,7 +27,7 @@ struct Edges {
 }
 
 #[derive(Default)]
-struct EdgeMap(HashMap<String, Rc<Edges>>);
+struct EdgeMap(FxHashMap<String, Rc<Edges>>);
 
 fn kept(path: &str) -> Rc<Edges> {
     let slot = rune::runtime_slot(EdgeMap::default, None);

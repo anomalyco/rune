@@ -4,10 +4,10 @@
 //! window widths.
 
 use std::cell::Cell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use rune::StateAccess;
+use rune_core::FxHashMap;
 
 use super::PaneState;
 use super::slot::ErasedPaneAccess;
@@ -18,7 +18,7 @@ const KEPT_SHELLS: usize = 64;
 /// `memo::layout_with` and `on_layout_handler` so multiple `SplitView`s in the same app never
 /// overwrite each other's container width.
 #[derive(Default)]
-struct ShellWidthMap(HashMap<String, Rc<Cell<f32>>>);
+struct ShellWidthMap(FxHashMap<String, Rc<Cell<f32>>>);
 
 pub(super) fn shell_width_cell(shell_key: &str) -> Rc<Cell<f32>> {
     let slot = rune::runtime_slot(ShellWidthMap::default, None);
