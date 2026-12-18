@@ -1,12 +1,13 @@
 use super::{
     ARM_VENDOR_ID, DX12_CPU_GLYPH_FILL_ENV, IMAGINATION_VENDOR_ID, INTEL_VENDOR_ID,
-    MIN_INTEL_DX12_PARTIAL_PRESENT_MAJOR, OUTLINE_GLIDE_ENV, QUALCOMM_VENDOR_ID,
-    dx12_disables_compact_glyphs, dx12_disables_sub4byte_t2t_copy, dx12_driver_version,
-    dx12_handover_swapchain_kind, dx12_uses_cpu_glyph_atlas_fills_with, forces_whole_frames,
-    is_dx12_warp, is_intel_haswell_device_id, is_legacy_intel_dx12, is_legacy_intel_dx12_driver,
+    MIN_INTEL_DX12_PARTIAL_PRESENT_MAJOR, MIN_WINDOWS_DX12_PARTIAL_PRESENT_BUILD,
+    OUTLINE_GLIDE_ENV, QUALCOMM_VENDOR_ID, dx12_disables_compact_glyphs,
+    dx12_disables_sub4byte_t2t_copy, dx12_driver_version, dx12_handover_swapchain_kind,
+    dx12_uses_cpu_glyph_atlas_fills_with, forces_whole_frames, is_dx12_warp,
+    is_intel_haswell_device_id, is_legacy_intel_dx12, is_legacy_intel_dx12_driver,
     is_low_fill_rate_intel_igpu, is_mobile_gpu, outline_gliding_for_adapter_with,
     parse_dx12_driver_version, parse_outline_glide_override, warp_handover_prefers_hwnd,
-    whole_frames_reason,
+    whole_frames_reason, whole_frames_reason_for_build,
 };
 
 fn adapter(
@@ -506,4 +507,92 @@ fn direct_dx12_driver_info_adapter_shape_matches_wgpu_driver_shape() {
     let xe2_direct = direct(DeviceType::IntegratedGpu, 0x64A0, "Intel(R) Arc(TM) 140V GPU", "", "32.0.101.6078");
     assert_eq!(flags(&arc_direct), (false, false, false, false));
     assert_eq!(flags(&xe2_direct), (false, false, false, false));
+}
+
+#[test]
+fn whole_frames_reason_for_build_guards_win10_pre_2004_dx12() {
+    use crate::{Backend, DeviceType};
+
+    assert_eq!(MIN_WINDOWS_DX12_PARTIAL_PRESENT_BUILD, 19_041);
+
+    let gtx1070 = adapter(
+        Backend::Dx12,
+        DeviceType::DiscreteGpu,
+        0x10DE,
+        0x1B81,
+        "NVIDIA GeForce GTX 1070",
+        "32.0.15.6636",
+    );
+    let iris_xe = adapter(
+        Backend::Dx12,
+        DeviceType::IntegratedGpu,
+        INTEL_VENDOR_ID,
+        0x9A49,
+        "Intel(R) Iris(R) Xe Graphics",
+        "31.0.101.5590",
+    );
+    for info in [&gtx1070, &iris_xe] {
+        assert_eq!(whole_frames_reason_for_build(info, None), None);
+        assert_eq!(
+            whole_frames_reason_for_build(info, Some(18_362)),
+            Some("win10 pre-2004 dx12")
+        );
+        assert_eq!(
+            whole_frames_reason_for_build(info, Some(18_363)),
+            Some("win10 pre-2004 dx12")
+        );
+        assert_eq!(
+            whole_frames_reason_for_build(info, Some(19_040)),
+            Some("win10 pre-2004 dx12")
+        );
+        assert_eq!(whole_frames_reason_for_build(info, Some(19_041)), None);
+        assert_eq!(whole_frames_reason_for_build(info, Some(22_621)), None);
+    }
+
+    for backend in [
+        Backend::Vulkan,
+        Backend::Metal,
+        Backend::Gl,
+        Backend::BrowserWebGpu,
+        Backend::Noop,
+    ] {
+        let non_dx12 = adapter(
+            backend,
+            DeviceType::DiscreteGpu,
+            0x10DE,
+            0x1B81,
+            "NVIDIA GeForce GTX 1070",
+            "32.0.15.6636",
+        );
+        assert_eq!(
+            whole_frames_reason_for_build(&non_dx12, Some(18_363)),
+            None,
+            "must not gate non-DX12 backend {backend:?}"
+        );
+    }
+
+    let warp = adapter(
+        Backend::Dx12,
+        DeviceType::Cpu,
+        0x1414,
+        0x008C,
+        "Microsoft Basic Render Driver",
+        "10.0.18362.1",
+    );
+    let legacy_intel = adapter(
+        Backend::Dx12,
+        DeviceType::IntegratedGpu,
+        INTEL_VENDOR_ID,
+        0x0412,
+        "Intel(R) HD Graphics 4600",
+        "20.19.15.5126",
+    );
+    assert_eq!(
+        whole_frames_reason_for_build(&warp, Some(18_363)),
+        Some("dx12 warp")
+    );
+    assert_eq!(
+        whole_frames_reason_for_build(&legacy_intel, Some(18_363)),
+        Some("legacy intel dx12")
+    );
 }

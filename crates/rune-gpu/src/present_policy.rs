@@ -10,8 +10,13 @@
 //!   legacy non-D3D12 hardware (WDDM 1.x / Direct3D 10.1 GPUs), where both `Present1` partial
 //!   dirty rects and mid-session DirectComposition composition swap chains can corrupt output.
 //!
-//! Modern Windows 10/11 hardware adapters (Intel DCH driver `>= 26.*` Skylake+/Iris Xe/Arc, AMD,
-//! and NVIDIA) and all non-DX12 backends return `None` / `DxgiFromVisual` with zero behavior change.
+//! Additionally, Windows 10 builds earlier than 2004 (`build < 19_041`, e.g. 1903/1909 builds
+//! `18362`/`18363`) under DX12 are forced to whole frames when the caller supplies the OS build via
+//! `whole_frames_reason_for_build`.
+//!
+//! Modern Windows 10 (build `>= 19_041`) / Windows 11 hardware adapters (Intel DCH driver `>= 26.*`
+//! Skylake+/Iris Xe/Arc, AMD, and NVIDIA) and all non-DX12 backends return `None` /
+//! `DxgiFromVisual` with zero behavior change.
 
 /// PCI vendor ID for Intel GPUs.
 pub const INTEL_VENDOR_ID: u32 = 0x8086;
@@ -25,6 +30,10 @@ const WARP_DEVICE_ID: u32 = 0x008C;
 /// Lowest Intel Windows WDDM/DX12 driver major version allowed to use partial frames and DX12
 /// `Present1` `pDirtyRects` (`20.19`–`25.20` are pre-DCH WDDM 2.0–2.5; `26.20.100.x` is DCH).
 pub const MIN_INTEL_DX12_PARTIAL_PRESENT_MAJOR: u16 = 26;
+
+/// Lowest Windows build number allowed to use partial frames and DX12 `Present1` `pDirtyRects`
+/// (Windows 10 2004 / 20H1 is `19_041`; 1903/1909 builds `18362`/`18363` are gated to whole frames).
+pub const MIN_WINDOWS_DX12_PARTIAL_PRESENT_BUILD: u32 = 19_041;
 
 /// Lowest Intel Windows DX12 driver major version allowed to run GPU Windfoil glyph-atlas fills
 /// and the multi-root-signature compact glyph pipeline.
@@ -182,17 +191,39 @@ pub fn dx12_disables_compact_glyphs(info: &crate::AdapterInfo) -> bool {
     is_pre_27_or_haswell_intel_dx12(info)
 }
 
-/// Returns the static diagnostic reason when `info` requires whole-frame redraws and whole-frame
-/// presents (disabling partial damage and DX12 `Present1` `pDirtyRects`), or `None` when partial
-/// presentation is safe.
-pub fn whole_frames_reason(info: &crate::AdapterInfo) -> Option<&'static str> {
+/// Returns the static diagnostic reason when `(info, build)` requires whole-frame redraws and
+/// whole-frame presents (disabling partial damage and DX12 `Present1` `pDirtyRects`), or `None`
+/// when partial presentation is safe.
+///
+/// Adapter-level reasons (`"dx12 warp"`, `"legacy intel dx12"`) take precedence over the Windows 10
+/// pre-2004 build guard (`build < MIN_WINDOWS_DX12_PARTIAL_PRESENT_BUILD`). Passing `None`, a build
+/// `>= 19_041`, or any non-DX12 backend never triggers the OS-build guard.
+pub fn whole_frames_reason_for_build(
+    info: &crate::AdapterInfo,
+    build: Option<u32>,
+) -> Option<&'static str> {
     if is_dx12_warp(info) {
         Some("dx12 warp")
     } else if is_legacy_intel_dx12(info) {
         Some("legacy intel dx12")
+    } else if info.backend == crate::Backend::Dx12
+        && build.is_some_and(|b| b < MIN_WINDOWS_DX12_PARTIAL_PRESENT_BUILD)
+    {
+        Some("win10 pre-2004 dx12")
     } else {
         None
     }
+}
+
+/// Returns the static diagnostic reason when `info` requires whole-frame redraws and whole-frame
+/// presents (disabling partial damage and DX12 `Present1` `pDirtyRects`), or `None` when partial
+/// presentation is safe.
+///
+/// Delegates to [`whole_frames_reason_for_build`] with `None` so adapter-level checks stay pure and
+/// independent of the host OS build; Windows surface setup passes the cached `RtlGetVersion` build
+/// to [`whole_frames_reason_for_build`].
+pub fn whole_frames_reason(info: &crate::AdapterInfo) -> Option<&'static str> {
+    whole_frames_reason_for_build(info, None)
 }
 
 /// Whether `info` forces whole-frame redraws and whole-frame presents.
