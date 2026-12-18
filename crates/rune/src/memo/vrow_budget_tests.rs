@@ -362,7 +362,7 @@ fn bulk_dropped_virtual_rows_overflow_evicts_all_cold_virtual_rows_only() {
         },
     );
     assert_eq!(cache.cold_virtual_row_len(), 0);
-    assert!(cache.entries.contains_key("live-row"));
+    assert!(cache.entries.values().any(|e| e.virtual_row == LIVE_TAG && e.cold.cold_since == 0));
     assert_eq!(cache.cold_view_len(), 2);
     assert_eq!(cache.ghost.len(), 0);
     assert_cold_gauge_exact(&cache);
@@ -398,7 +398,7 @@ fn bulk_dropped_virtual_rows_overflow_evicts_all_cold_virtual_rows_only() {
         &|c| c.note_dropped_virtual_rows_overflow(),
     );
     assert_eq!(cache.cold_virtual_row_len(), 0);
-    assert!(cache.entries.contains_key("live-row"));
+    assert!(cache.entries.values().any(|e| e.virtual_row == LIVE_TAG && e.cold.cold_since == 0));
     assert_eq!(cache.cold_view_len(), 2);
     assert_cold_gauge_exact(&cache);
 
