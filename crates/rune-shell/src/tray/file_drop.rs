@@ -139,7 +139,6 @@ use super::TrayEvent;
 #[doc(hidden)] pub mod macos {
     use std::{
         cell::{Cell, RefCell},
-        collections::HashMap,
         ffi::{CStr, CString},
         mem,
         path::PathBuf,
@@ -147,6 +146,7 @@ use super::TrayEvent;
         sync::OnceLock,
     };
 
+    use rune_core::fx::FxHashMap;
     use rune_objc::app_kit::{
         NSAutoresizingMaskOptions, NSPasteboard, NSPasteboardItem, NSPasteboardTypeFileURL, NSView,
     };
@@ -191,7 +191,8 @@ use super::TrayEvent;
     }
 
     thread_local! {
-        static DROP_TARGETS: RefCell<HashMap<usize, DropEntry>> = RefCell::new(HashMap::new());
+        static DROP_TARGETS: RefCell<FxHashMap<usize, DropEntry>> =
+            RefCell::new(FxHashMap::default());
         static NEXT_TOKEN: Cell<u64> = const { Cell::new(1) };
     }
 

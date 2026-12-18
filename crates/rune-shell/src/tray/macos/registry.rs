@@ -3,11 +3,11 @@
 
 use std::{
     cell::RefCell,
-    collections::HashMap,
     rc::Rc,
     sync::{Arc, Mutex},
 };
 
+use rune_core::fx::FxHashMap;
 use rune_objc::Retained;
 use rune_objc::app_kit::NSMenu;
 use rune_objc::foundation::NSThread;
@@ -23,7 +23,8 @@ use super::{ButtonTarget, Model, StatusItemHost, non_empty};
 }
 
 thread_local! {
-    #[doc(hidden)] pub static ITEMS: RefCell<HashMap<u64, LiveItem>> = RefCell::new(HashMap::new());
+    #[doc(hidden)] pub static ITEMS: RefCell<FxHashMap<u64, LiveItem>> =
+        RefCell::new(FxHashMap::default());
 }
 
 #[doc(hidden)] pub fn live_entry(id: u64) -> Option<(Rc<dyn StatusItemHost>, Arc<Mutex<Model>>)> {

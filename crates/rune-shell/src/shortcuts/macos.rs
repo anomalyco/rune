@@ -14,6 +14,7 @@ use super::{
     native_status,
     parse::*,
 };
+use rune_core::fx::FxHashMap;
 use rune_objc::app_kit::{NSEvent, NSEventMask, NSEventType};
 use rune_objc::cf::{
     CFArray, CFArrayGetTypeID, CFArrayRef, CFBoolean, CFBooleanGetTypeID, CFDictionary,
@@ -22,7 +23,7 @@ use rune_objc::cf::{
 };
 use rune_objc::foundation::NSThread;
 use rune_objc::{AnyObject, RcBlock, Retained};
-use std::{cell::RefCell, collections::HashMap, ffi::c_void, ptr::{self, NonNull}, rc::Rc};
+use std::{cell::RefCell, ffi::c_void, ptr::{self, NonNull}, rc::Rc};
 
 type Ref = *mut c_void;
 #[repr(C, packed(2))]
@@ -94,7 +95,7 @@ impl DoubleTapState {
     }
 }
 
-struct Context { sink: Sink, keys: RefCell<HashMap<ShortcutId, Ref>> }
+struct Context { sink: Sink, keys: RefCell<FxHashMap<ShortcutId, Ref>> }
 #[doc(hidden)] pub struct Native {
     handler: Ref,
     context: Box<Context>,

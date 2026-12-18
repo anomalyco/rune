@@ -4,7 +4,6 @@
 #![allow(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -14,6 +13,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::ThreadId;
 
+use rune_core::fx::FxHashMap;
 use rune_objc::app_kit::{NSView, NSWindow};
 use rune_objc::foundation::{NSKeyValueObservingOptions, NSThread};
 use rune_objc::{
@@ -30,7 +30,8 @@ static NEXT_HOST_ID: AtomicU64 = AtomicU64::new(1);
 thread_local! {
     /// Main-thread registry mapping per-window `host_id` to weak [`DispatchState`] so
     /// `main_queue::on_main` closures stay `Send + 'static` without wrapping ObjC pointers.
-    static DISPATCHERS: RefCell<HashMap<u64, RcWeak<DispatchState>>> = RefCell::new(HashMap::new());
+    static DISPATCHERS: RefCell<FxHashMap<u64, RcWeak<DispatchState>>> =
+        RefCell::new(FxHashMap::default());
 }
 
 /// Per-window shared state accessed by the deferred main-queue runner and the KVO observer.

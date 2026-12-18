@@ -1,4 +1,6 @@
-use std::{borrow::Cow, collections::HashMap, sync::Mutex};
+use std::{borrow::Cow, sync::Mutex};
+
+use rune_core::fx::FxHashMap;
 
 use super::{Connect, system_owner_via_hook};
 use super::machine::{BindEffect, BindEvent, Bindings, step_bindings};
@@ -64,7 +66,7 @@ impl Engine {
         if chords.is_empty() && doubles.is_empty() { return results; }
         if matches!(self.bindings, Bindings::Disconnected) {
             match (self.connect)(self.wayland, self.sink.clone()) {
-                Ok(native) => self.bindings = Bindings::Connected { native, registrations: HashMap::new() },
+                Ok(native) => self.bindings = Bindings::Connected { native, registrations: FxHashMap::default() },
                 Err(error) => {
                     for (idx, ..) in chords { results[idx] = Err(error.clone()); }
                     for (idx, ..) in doubles { results[idx] = Err(error.clone()); }

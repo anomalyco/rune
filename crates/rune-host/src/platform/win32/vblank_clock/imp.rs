@@ -1,9 +1,9 @@
 //! Live Windows 10 DXGI `IDXGIFactory1` / `IDXGIOutput::WaitForVBlank` worker implementation.
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use rune_core::fx::FxHashMap;
 use rune_gpu::win_com::{
     CreateDXGIFactory1, DXGI_OUTPUT_DESC, IDXGIFactory1, IDXGIOutput,
 };
@@ -422,11 +422,11 @@ impl ClockBackend for Win10VblankBackend {
     }
 }
 
-type HubMap = HashMap<MonitorKey, Arc<HubInner<Win10VblankBackend>>>;
+type HubMap = FxHashMap<MonitorKey, Arc<HubInner<Win10VblankBackend>>>;
 static VBLANK_HUBS: OnceLock<Mutex<HubMap>> = OnceLock::new();
 
 fn hubs_map() -> &'static Mutex<HubMap> {
-    VBLANK_HUBS.get_or_init(|| Mutex::new(HashMap::new()))
+    VBLANK_HUBS.get_or_init(|| Mutex::new(FxHashMap::default()))
 }
 
 fn spawn_monitor_hub(monitor: MonitorKey) -> Option<Arc<HubInner<Win10VblankBackend>>> {

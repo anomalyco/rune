@@ -1,4 +1,5 @@
 use super::*;
+use rune_core::fx::FxHashMap;
 use crate::{App, AppSpec, el};
 
 fn connect_unused(_: bool, _: Sink) -> Result<NativeBackend, ShortcutError> {
@@ -13,7 +14,7 @@ fn mock_backend_errors_are_not_confused_with_conflicts() {
         fn unregister(&mut self, _: ShortcutId) -> Result<(), ShortcutError> { Ok(()) }
     }
     for error in [ShortcutError::Conflict, ShortcutError::Unsupported, ShortcutError::PermissionDenied, ShortcutError::Backend("disconnected".into())] {
-        let bindings = Bindings::Connected { native: Box::new(Mock(error.clone())) as NativeBackend, registrations: HashMap::new() };
+        let bindings = Bindings::Connected { native: Box::new(Mock(error.clone())) as NativeBackend, registrations: FxHashMap::default() };
         let mut engine = Engine { title: "mock".into(), wayland: false, sink: Arc::new(|_, _, _| {}), connect: connect_unused, bindings };
         assert_eq!(engine.register(ShortcutId(1), "ctrl+a".parse().unwrap()), Err(error));
         assert!(matches!(engine.bindings, Bindings::Disconnected));
@@ -31,7 +32,7 @@ fn conflicts_name_the_app_that_holds_the_chord() {
         fn unregister(&mut self, _: ShortcutId) -> Result<(), ShortcutError> { Ok(()) }
     }
     let chord: Shortcut = "ctrl+alt+shift+f17".parse().unwrap();
-    let native = |title: &'static str| Engine { title: title.into(), wayland: false, sink: Arc::new(|_, _, _| {}), connect: connect_unused, bindings: Bindings::Connected { native: Box::new(Accept) as NativeBackend, registrations: HashMap::new() } };
+    let native = |title: &'static str| Engine { title: title.into(), wayland: false, sink: Arc::new(|_, _, _| {}), connect: connect_unused, bindings: Bindings::Connected { native: Box::new(Accept) as NativeBackend, registrations: FxHashMap::default() } };
     let (mut first, mut second) = (native("First"), native("Second"));
     first.register(ShortcutId(u32::MAX - 1), chord.clone()).unwrap();
     assert_eq!(second.register(ShortcutId(u32::MAX - 2), chord.clone()), Err(ShortcutError::Conflict),

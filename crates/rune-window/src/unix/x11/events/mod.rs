@@ -2,7 +2,7 @@
 
 pub(crate) mod input;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, Weak};
 
@@ -175,7 +175,7 @@ impl X11EventProcessor {
     /// immediately suppresses later buffered preedit/commit events.
     pub(crate) fn drain_ime_with(
         &mut self,
-        windows: &HashMap<u32, Weak<X11WindowInner>>,
+        windows: &FxHashMap<u32, Weak<X11WindowInner>>,
         mut emit: impl FnMut(WindowId, WindowEvent),
     ) {
         self.process_ime_requests();
@@ -262,7 +262,7 @@ impl X11EventProcessor {
     pub(crate) fn process_event(
         &mut self,
         event: XrbEvent,
-        windows: &HashMap<u32, Weak<X11WindowInner>>,
+        windows: &FxHashMap<u32, Weak<X11WindowInner>>,
     ) {
         self.process_ime_requests();
         match event {
@@ -427,7 +427,7 @@ impl X11EventProcessor {
     fn on_client_message(
         &mut self,
         ev: &xproto::ClientMessageEvent,
-        windows: &HashMap<u32, Weak<X11WindowInner>>,
+        windows: &FxHashMap<u32, Weak<X11WindowInner>>,
     ) {
         let atoms = self.xconn.atoms();
         let data = ev.data.as_data32();
@@ -555,7 +555,7 @@ impl X11EventProcessor {
     fn on_selection_notify(
         &mut self,
         ev: &xproto::SelectionNotifyEvent,
-        windows: &HashMap<u32, Weak<X11WindowInner>>,
+        windows: &FxHashMap<u32, Weak<X11WindowInner>>,
     ) {
         let atoms = self.xconn.atoms();
         if ev.selection != atoms.XdndSelection
@@ -596,7 +596,7 @@ impl X11EventProcessor {
     fn on_configure_notify(
         &mut self,
         ev: &xproto::ConfigureNotifyEvent,
-        windows: &HashMap<u32, Weak<X11WindowInner>>,
+        windows: &FxHashMap<u32, Weak<X11WindowInner>>,
     ) {
         let Some(win) = windows.get(&ev.window).and_then(Weak::upgrade) else {
             return;
@@ -625,7 +625,7 @@ impl X11EventProcessor {
     fn on_reparent_notify(
         &mut self,
         ev: &xproto::ReparentNotifyEvent,
-        windows: &HashMap<u32, Weak<X11WindowInner>>,
+        windows: &FxHashMap<u32, Weak<X11WindowInner>>,
     ) {
         if let Some(win) = windows.get(&ev.window).and_then(Weak::upgrade) {
             let has_focus = apply_reparent_notify_state(&win.state, ev);
@@ -637,7 +637,7 @@ impl X11EventProcessor {
     fn on_property_notify(
         &mut self,
         ev: &xproto::PropertyNotifyEvent,
-        windows: &HashMap<u32, Weak<X11WindowInner>>,
+        windows: &FxHashMap<u32, Weak<X11WindowInner>>,
     ) {
         let atoms = self.xconn.atoms();
         if ev.atom == atoms.RESOURCE_MANAGER || ev.atom == atoms._XSETTINGS_SETTINGS {
@@ -657,7 +657,7 @@ impl X11EventProcessor {
         }
     }
 
-    fn process_dpi_change(&mut self, windows: &HashMap<u32, Weak<X11WindowInner>>) {
+    fn process_dpi_change(&mut self, windows: &FxHashMap<u32, Weak<X11WindowInner>>) {
         self.xconn.invalidate_monitor_cache();
         let new_scale = self.xconn.primary_monitor().map_or(1.0, |m| m.scale_factor());
         for (&xwin, weak) in windows {

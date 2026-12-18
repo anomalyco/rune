@@ -1,11 +1,12 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
 #[cfg(not(target_os = "linux"))]
 use std::sync::atomic::AtomicUsize;
 use std::sync::{
     Arc, Mutex, OnceLock, Weak,
     atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
+
+use rune_core::fx::FxHashMap;
 
 use super::delivery::{Delivery, Handler, queue_synthetic_release};
 use super::machine::Attachment;
@@ -71,7 +72,7 @@ impl ShortcutsCoreExt for HubCore {
     #[doc(hidden)] pub core: Arc<HubCore>,
     pending: Mutex<Vec<Pending>>,
     #[allow(clippy::type_complexity)]
-    #[doc(hidden)] pub handlers: Arc<Mutex<HashMap<ShortcutId, (Stamp, Handler)>>>,
+    #[doc(hidden)] pub handlers: Arc<Mutex<FxHashMap<ShortcutId, (Stamp, Handler)>>>,
     #[doc(hidden)] pub active_delivery: Arc<Mutex<Option<Weak<Delivery>>>>,
 }
 

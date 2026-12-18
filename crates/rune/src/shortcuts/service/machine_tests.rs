@@ -3,6 +3,7 @@
 //! teardown keeps running until the sequence says it finished.
 
 use super::*;
+use rune_core::fx::FxHashMap;
 use std::{cell::RefCell, collections::BTreeSet, rc::Rc, sync::LazyLock};
 
 
@@ -180,9 +181,9 @@ fn old_engine(title: &'static str, start: Start) -> OldEngine {
 
 fn new_engine(title: &'static str, start: Start) -> Engine {
     let bindings = match start {
-        Start::Headless => Bindings::Virtual(HashMap::new()),
+        Start::Headless => Bindings::Virtual(FxHashMap::default()),
         Start::NoBackend => Bindings::Disconnected,
-        Start::EmptyBackend => Bindings::Connected { native: Box::new(Scripted(Side::New)) as NativeBackend, registrations: HashMap::new() },
+        Start::EmptyBackend => Bindings::Connected { native: Box::new(Scripted(Side::New)) as NativeBackend, registrations: FxHashMap::default() },
     };
     Engine { title: title.into(), wayland: true, sink: Arc::new(|_, _, _| {}), connect: connect_new, bindings }
 }
@@ -196,7 +197,7 @@ fn listed(registrations: &HashMap<ShortcutId, Shortcut>) -> Vec<(u32, String)> {
     list
 }
 
-fn listed_triggers(registrations: &HashMap<ShortcutId, Trigger>) -> Vec<(u32, String)> {
+fn listed_triggers(registrations: &FxHashMap<ShortcutId, Trigger>) -> Vec<(u32, String)> {
     let mut list: Vec<_> = registrations.iter().map(|(id, t)| match t {
         Trigger::Chord(s) => (id.0, format!("{s:?}")),
         Trigger::DoublePress(d) => (id.0, format!("{d:?}")),
@@ -320,7 +321,7 @@ fn no_backend_connects_while_an_empty_backend_binds() {
     assert!(matches!(step_bindings(&mut none, register()).into_iter().next(), Some(BindEffect::Connect { .. })));
     assert!(matches!(none, Bindings::Disconnected), "connecting is the driver's to report");
 
-    let mut empty = Bindings::Connected { native: (), registrations: HashMap::new() };
+    let mut empty = Bindings::Connected { native: (), registrations: FxHashMap::default() };
     assert!(matches!(step_bindings(&mut empty, register()).into_iter().next(), Some(BindEffect::Bind { .. })));
     assert!(matches!(step_bindings(&mut empty, BindEvent::Rejected(ShortcutError::Unsupported)).into_iter().next(), Some(BindEffect::Disconnect(()))));
     assert!(matches!(empty, Bindings::Disconnected), "a refused first registration closes the backend");
@@ -329,12 +330,12 @@ fn no_backend_connects_while_an_empty_backend_binds() {
 #[test]
 fn the_last_unregistration_closes_before_disclaiming_and_release_closes_first() {
     let (id, shortcut) = (ShortcutId(1), chord("ctrl+alt+shift+f22"));
-    let mut state = Bindings::Connected { native: (), registrations: HashMap::from([(id, Trigger::Chord(shortcut.clone()))]) };
+    let mut state = Bindings::Connected { native: (), registrations: [(id, Trigger::Chord(shortcut.clone()))].into_iter().collect() };
     let effects: Vec<_> = step_bindings(&mut state, BindEvent::Unbound(id)).into_iter().collect();
     // differs from dev: the native goes first, so the claim outlives the grab it describes.
     assert!(matches!(effects.as_slice(), [BindEffect::Disconnect(()), BindEffect::Disclaim(_)]));
 
-    let mut state = Bindings::Connected { native: (), registrations: HashMap::from([(id, Trigger::Chord(shortcut))]) };
+    let mut state = Bindings::Connected { native: (), registrations: [(id, Trigger::Chord(shortcut))].into_iter().collect() };
     let effects: Vec<_> = step_bindings(&mut state, BindEvent::Release).into_iter().collect();
     assert!(matches!(effects.as_slice(), [BindEffect::Disconnect(()), BindEffect::DisclaimAll(_)]));
     assert!(matches!(state, Bindings::Disconnected));

@@ -1,7 +1,7 @@
 //! Direct `libc::poll` X11 event loop (`PlatformEventLoop`, `PlatformActiveLoop`, proxy).
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::os::fd::AsRawFd;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use raw_window_handle::{DisplayHandle, HandleError};
+use rune_core::FxHashMap;
 use rune_x11::{
     Event as XrbEvent, randr, xinput,
     xproto::{self, ConfigureWindowAux, EventMask},
@@ -110,7 +111,7 @@ pub(crate) struct X11ActiveLoop {
     xconn: Arc<XConnection>,
     owned_display: X11OwnedDisplay,
     cursor_cache: Arc<X11CursorCache>,
-    windows: Rc<RefCell<HashMap<u32, Weak<X11WindowInner>>>>,
+    windows: Rc<RefCell<FxHashMap<u32, Weak<X11WindowInner>>>>,
     new_window_ime_tx: Sender<u32>,
     ime_tx: Sender<ImeRequest>,
     destroyed_tx: Sender<xproto::Window>,
@@ -207,7 +208,7 @@ impl ActiveLoopBackend for X11ActiveLoop {
 pub struct X11EventLoop<T: Send + 'static = ()> {
     xconn: Arc<XConnection>,
     cursor_cache: Arc<X11CursorCache>,
-    windows: Rc<RefCell<HashMap<u32, Weak<X11WindowInner>>>>,
+    windows: Rc<RefCell<FxHashMap<u32, Weak<X11WindowInner>>>>,
     processor: X11EventProcessor,
     pending_xcb_events: VecDeque<XrbEvent>,
     new_window_ime_tx: Sender<u32>,
@@ -269,7 +270,7 @@ impl<T: Send + 'static> X11EventLoop<T> {
         Ok(Self {
             xconn,
             cursor_cache,
-            windows: Rc::new(RefCell::new(HashMap::new())),
+            windows: Rc::new(RefCell::new(FxHashMap::default())),
             processor,
             pending_xcb_events: VecDeque::new(),
             new_window_ime_tx,
@@ -372,7 +373,7 @@ impl<T: Send + 'static> X11EventLoop<T> {
     ) -> Result<(), EventLoopError> {
         self.sync_window_lifecycle();
         self.processor.device_events = self.device_events.get();
-        let mut snapshot: Option<HashMap<u32, Weak<X11WindowInner>>> = None;
+        let mut snapshot: Option<FxHashMap<u32, Weak<X11WindowInner>>> = None;
         self.processor.process_ime_requests();
         if self.needs_ime_drain() {
             let snap = snapshot.get_or_insert_with(|| self.windows.borrow().clone());

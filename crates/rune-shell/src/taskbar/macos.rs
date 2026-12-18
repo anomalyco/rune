@@ -7,7 +7,7 @@
 //! `setBadgeLabel:` call with no cleared intermediate frame, and clearing the override restores
 //! the live per-window aggregate immediately.
 
-use std::collections::HashMap;
+use rune_core::fx::FxHashMap;
 
 use crate::taskbar::AppBadge;
 
@@ -38,7 +38,7 @@ use crate::taskbar::AppBadge;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[doc(hidden)] pub struct DockBadgeState {
     /// Active normalized per-window badges (`Count(n > 0)` or `Dot`), keyed by `u64::from(WindowId)`.
-    #[doc(hidden)] pub windows: HashMap<u64, AppBadge>,
+    #[doc(hidden)] pub windows: FxHashMap<u64, AppBadge>,
     /// Optional app-wide override (`Some(Count(0))` hides; `Some(Count(n))` shows `n`;
     /// `Some(Dot)` shows `"•"`; `None` uses the live window aggregate).
     #[doc(hidden)] pub app_override: Option<AppBadge>,
