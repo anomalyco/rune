@@ -25,8 +25,8 @@ pub(crate) use clear::{
     infer_view_dimension, srv_plane_slice,
 };
 pub(crate) use init::{
-    LazyInitShadow, RecordedLazyInit, build_lazy_init_preamble,
-    ensure_subresource_initialized_direct, lazy_init_plane_count,
+    LazyInitShadow, build_lazy_init_preamble, ensure_subresource_initialized_direct,
+    lazy_init_plane_count,
 };
 pub use pass::{Dx12ComputePass, Dx12RenderPass};
 pub(crate) use scratch::{Dx12EncoderScratch, RetainedResources};

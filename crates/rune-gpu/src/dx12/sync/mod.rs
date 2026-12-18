@@ -462,9 +462,7 @@ impl Dx12SyncState {
             *shared = rec.final_state;
         }
 
-        let Some(scratch) = scratch else {
-            return Ok(None);
-        };
+        let Some(scratch) = scratch else { return Ok(None); };
         let (allocator, trim_state, list) = match self.acquire_command_pair(
             "CreateCommandAllocator(preamble)",
             "CreateCommandList(preamble)",
