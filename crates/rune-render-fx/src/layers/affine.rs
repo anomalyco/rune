@@ -3,6 +3,8 @@
 //!
 //! Pure rotations (`El::rotate` alone) stay on the uber shader's `Instance::turned` path so the
 //! precompiled Metal `.metallib` and DX12 `.dxbc` uber blobs remain untouched and fresh.
+use rune_alloc::SmallBuf;
+
 use super::plan::Planned;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::effect_warm::hooks::EffectWarmHooks2FxExt as _;
@@ -328,11 +330,11 @@ impl AffinePipelines {
     }
 
     pub fn ensure_for_format(&mut self, device: &rune_gpu::Device, format: rune_gpu::TextureFormat) {
-        // `Normal` plus at most one mode per entry, so the pushes below never reallocate.
-        let mut modes: Vec<BlendMode> = Vec::with_capacity(self.entries.len() + 1);
+        // `Normal` plus each distinct mode already cached; stays inline up to 16 modes.
+        let mut modes: SmallBuf<BlendMode, 16> = SmallBuf::new();
         modes.push(BlendMode::Normal);
         for &(_, m, _) in &self.entries {
-            if !modes.contains(&m) {
+            if !modes.iter().any(|seen| *seen == m) {
                 modes.push(m);
             }
         }
@@ -351,7 +353,7 @@ impl LayersAffineFxExt for crate::Renderer {
     /// Ensures the lazy affine layer composite pipeline exists for every active target format when
     /// the current frame contains at least one visible non-rotation affine layer.
     fn ensure_affine_layer_pipelines(&mut self, device: &rune_gpu::Device, plus_lighter: bool) {
-        let mut modes: Vec<BlendMode> = Vec::new();
+        let mut modes: SmallBuf<BlendMode, 16> = SmallBuf::new();
         let mut has_affine = false;
         let Some(fx) = self.layers.fx.layers_ref() else {
             return;
@@ -361,7 +363,7 @@ impl LayersAffineFxExt for crate::Renderer {
                 && matches!(l.turn, Some(LayerTransform::Affine(_) | LayerTransform::Perspective(_)))
             {
                 has_affine = true;
-                if !modes.contains(&l.blend_mode) {
+                if !modes.iter().any(|seen| *seen == l.blend_mode) {
                     modes.push(l.blend_mode);
                 }
             }
@@ -369,10 +371,10 @@ impl LayersAffineFxExt for crate::Renderer {
         if !has_affine {
             return;
         }
-        if !modes.contains(&BlendMode::Normal) {
+        if !modes.iter().any(|seen| *seen == BlendMode::Normal) {
             modes.push(BlendMode::Normal);
         }
-        if plus_lighter && !modes.contains(&BlendMode::PlusLighter) {
+        if plus_lighter && !modes.iter().any(|seen| *seen == BlendMode::PlusLighter) {
             modes.push(BlendMode::PlusLighter);
         }
         let layer_fmt = self.layer_format();

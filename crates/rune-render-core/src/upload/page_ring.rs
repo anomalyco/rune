@@ -8,6 +8,8 @@
 //! extra bytes while sub-rect `Pixels::update_rects` catches up only missed rects directly in
 //! unified RAM.
 
+use std::collections::VecDeque;
+
 use rune_image::pixels::ImageAtlas;
 use rune_staging::Staging;
 
@@ -21,6 +23,8 @@ pub(crate) const STEADY_RING_SPARES: usize = 3;
 const MAX_WRITE_LOG: usize = 64;
 /// Upper bound on split sub-rectangles during 2D subtraction before falling back to used-rows.
 const MAX_SPLIT_RECTS: usize = 64;
+/// Stack ping-pong buffer capacity for 2D subtraction (4-piece headroom before cap check).
+const SPLIT_BUF_CAP: usize = MAX_SPLIT_RECTS + 4;
 
 struct RingSpare {
     texture: super::ImageSlotTexture,
@@ -35,7 +39,7 @@ pub(crate) struct PageTextureRing {
     height: u32,
     active_seq: u64,
     spares: Vec<RingSpare>,
-    write_log: Vec<(u64, [u32; 4])>,
+    write_log: VecDeque<(u64, [u32; 4])>,
     log_base_seq: u64,
     /// Per-page free serials paired with the real GPU submission fence captured when sealed.
     free_fences: Vec<(u64, rune_gpu::SharedTextureFence)>,
@@ -48,7 +52,7 @@ impl PageTextureRing {
             height,
             active_seq: 1,
             spares: Vec::new(),
-            write_log: Vec::new(),
+            write_log: VecDeque::new(),
             log_base_seq: 1,
             free_fences: Vec::new(),
         }
@@ -103,11 +107,12 @@ impl PageTextureRing {
         self.active_seq = self.active_seq.saturating_add(1);
         let seq = self.active_seq;
         self.write_log.retain(|&(_, old)| !rect_contains(rect, old));
-        if self.write_log.len() >= MAX_WRITE_LOG {
-            let (dropped_seq, _) = self.write_log.remove(0);
+        if self.write_log.len() >= MAX_WRITE_LOG
+            && let Some((dropped_seq, _)) = self.write_log.pop_front()
+        {
             self.log_base_seq = self.log_base_seq.max(dropped_seq);
         }
-        self.write_log.push((seq, rect));
+        self.write_log.push_back((seq, rect));
     }
 
     /// Records a full-page overwrite of the currently active texture.
@@ -116,7 +121,7 @@ impl PageTextureRing {
         let seq = self.active_seq;
         self.write_log.clear();
         self.log_base_seq = seq.saturating_sub(1);
-        self.write_log.push((seq, [0, 0, width, height]));
+        self.write_log.push_back((seq, [0, 0, width, height]));
     }
 
     /// Removes and returns the most recently synced idle spare texture, if any.
@@ -142,32 +147,36 @@ impl PageTextureRing {
         if slots_covered {
             return Vec::new();
         }
-        if synced_seq == 0 || synced_seq < self.log_base_seq {
-            let h = used_rows.min(self.height);
-            if h == 0 || self.width == 0 {
-                return Vec::new();
-            }
-            return subtract_all(vec![[0, 0, self.width, h]], incoming);
+        let h = used_rows.min(self.height);
+        let full_rect = (h > 0 && self.width > 0).then_some([0, 0, self.width, h]);
+        let reset = synced_seq == 0 || synced_seq < self.log_base_seq;
+        if reset && full_rect.is_none() {
+            return Vec::new();
         }
-        let mut missed: Vec<[u32; 4]> = Vec::new();
+        let mut buf_a = [[0u32; 4]; SPLIT_BUF_CAP];
+        let mut buf_b = [[0u32; 4]; SPLIT_BUF_CAP];
+        let (mut cur, mut next) = (&mut buf_a, &mut buf_b);
+        if reset {
+            return subtract_full(cur, next, incoming, full_rect);
+        }
+        let mut cur_len = 0;
         for &(seq, rect) in &self.write_log {
             if seq <= synced_seq {
                 continue;
             }
-            if !missed.is_empty() {
-                missed = subtract_rect_list(missed, rect);
-            }
-            missed.push(rect);
-            if missed.len() > MAX_SPLIT_RECTS {
-                let h = used_rows.min(self.height);
-                return if h == 0 || self.width == 0 {
-                    Vec::new()
-                } else {
-                    subtract_all(vec![[0, 0, self.width, h]], incoming)
+            if cur_len > 0 {
+                let Some(next_len) =
+                    subtract_rect_list(&cur[..cur_len], rect, next, MAX_SPLIT_RECTS - 1)
+                else {
+                    return subtract_full(cur, next, incoming, full_rect);
                 };
+                std::mem::swap(&mut cur, &mut next);
+                cur_len = next_len;
             }
+            cur[cur_len] = rect;
+            cur_len += 1;
         }
-        subtract_all(missed, incoming)
+        subtract_all(cur, cur_len, next, incoming, full_rect)
     }
 }
 
@@ -181,55 +190,102 @@ fn rect_contains(outer: [u32; 4], inner: [u32; 4]) -> bool {
         && iy.saturating_add(ih) <= oy.saturating_add(oh)
 }
 
-/// Subtracts `cut` from `rect`, pushing 0..=4 non-overlapping remaining sub-rectangles into `out`.
-fn subtract_rect(rect: [u32; 4], cut: [u32; 4], out: &mut Vec<[u32; 4]>) {
+/// Subtracts `cut` from `rect`, writing `0..=4` non-overlapping remaining sub-rectangles into
+/// `out` and returning the count written.
+fn subtract_rect(rect: [u32; 4], cut: [u32; 4], out: &mut [[u32; 4]; 4]) -> usize {
     let [rx, ry, rw, rh] = rect;
     let [cx, cy, cw, ch] = cut;
     if rw == 0 || rh == 0 {
-        return;
+        return 0;
     }
     let rx2 = rx.saturating_add(rw);
     let ry2 = ry.saturating_add(rh);
     let cx2 = cx.saturating_add(cw);
     let cy2 = cy.saturating_add(ch);
     if cw == 0 || ch == 0 || cx2 <= rx || cx >= rx2 || cy2 <= ry || cy >= ry2 {
-        out.push(rect);
-        return;
+        out[0] = rect;
+        return 1;
     }
     let ix = rx.max(cx);
     let iy = ry.max(cy);
     let ix2 = rx2.min(cx2);
     let iy2 = ry2.min(cy2);
+    let mut n = 0;
     if iy > ry {
-        out.push([rx, ry, rw, iy - ry]);
+        out[n] = [rx, ry, rw, iy - ry];
+        n += 1;
     }
     if iy2 < ry2 {
-        out.push([rx, iy2, rw, ry2 - iy2]);
+        out[n] = [rx, iy2, rw, ry2 - iy2];
+        n += 1;
     }
     if ix > rx {
-        out.push([rx, iy, ix - rx, iy2 - iy]);
+        out[n] = [rx, iy, ix - rx, iy2 - iy];
+        n += 1;
     }
     if ix2 < rx2 {
-        out.push([ix2, iy, rx2 - ix2, iy2 - iy]);
+        out[n] = [ix2, iy, rx2 - ix2, iy2 - iy];
+        n += 1;
     }
+    n
 }
 
-fn subtract_rect_list(rects: Vec<[u32; 4]>, cut: [u32; 4]) -> Vec<[u32; 4]> {
-    let mut next = Vec::with_capacity(rects.len());
-    for r in rects {
-        subtract_rect(r, cut, &mut next);
+fn subtract_rect_list(
+    rects: &[[u32; 4]],
+    cut: [u32; 4],
+    out: &mut [[u32; 4]; SPLIT_BUF_CAP],
+    limit: usize,
+) -> Option<usize> {
+    let cap = limit.min(SPLIT_BUF_CAP);
+    let mut len = 0;
+    for &r in rects {
+        let mut pieces = [[0u32; 4]; 4];
+        let count = subtract_rect(r, cut, &mut pieces);
+        if len + count > cap {
+            return None;
+        }
+        out[len..len + count].copy_from_slice(&pieces[..count]);
+        len += count;
     }
-    next
+    Some(len)
 }
 
-fn subtract_all(mut rects: Vec<[u32; 4]>, cuts: &[[u32; 4]]) -> Vec<[u32; 4]> {
+fn subtract_all<'a>(
+    mut cur: &'a mut [[u32; 4]; SPLIT_BUF_CAP],
+    mut cur_len: usize,
+    mut next: &'a mut [[u32; 4]; SPLIT_BUF_CAP],
+    cuts: &[[u32; 4]],
+    full_rect: Option<[u32; 4]>,
+) -> Vec<[u32; 4]> {
     for &cut in cuts {
-        if rects.is_empty() {
+        if cur_len == 0 {
             break;
         }
-        rects = subtract_rect_list(rects, cut);
+        let Some(next_len) = subtract_rect_list(&cur[..cur_len], cut, next, MAX_SPLIT_RECTS)
+        else {
+            return full_rect.map_or_else(Vec::new, |r| vec![r]);
+        };
+        std::mem::swap(&mut cur, &mut next);
+        cur_len = next_len;
     }
-    rects
+    if cur_len == 0 {
+        Vec::new()
+    } else {
+        cur[..cur_len].to_vec()
+    }
+}
+
+fn subtract_full(
+    cur: &mut [[u32; 4]; SPLIT_BUF_CAP],
+    next: &mut [[u32; 4]; SPLIT_BUF_CAP],
+    cuts: &[[u32; 4]],
+    full_rect: Option<[u32; 4]>,
+) -> Vec<[u32; 4]> {
+    let Some(full) = full_rect else {
+        return Vec::new();
+    };
+    cur[0] = full;
+    subtract_all(cur, 1, next, cuts, full_rect)
 }
 
 #[inline]
@@ -643,11 +699,89 @@ mod tests {
 
     #[test]
     fn subtract_rect_handles_partial_overlap_without_gaps_or_duplicates() {
-        let mut out = Vec::new();
-        subtract_rect([0, 0, 100, 100], [25, 25, 50, 50], &mut out);
+        let mut out = [[0u32; 4]; 4];
+        let len = subtract_rect([0, 0, 100, 100], [25, 25, 50, 50], &mut out);
         // Area of 100x100 minus 50x50 = 7500 pixels across 4 disjoint strips.
-        let area: u32 = out.iter().map(|r| r[2] * r[3]).sum();
-        assert_eq!(out.len(), 4);
+        let area: u32 = out[..len].iter().map(|r| r[2] * r[3]).sum();
+        assert_eq!(len, 4);
         assert_eq!(area, 7500);
+    }
+
+    #[test]
+    fn write_log_eviction_and_stack_subtract_parity() {
+        let mut ring = PageTextureRing::new(512, 512);
+        for i in 0..(MAX_WRITE_LOG as u32 + 5) {
+            ring.record_write([i * 2, 0, 1, 1]);
+        }
+        assert_eq!(ring.write_log.len(), MAX_WRITE_LOG);
+        assert_eq!(ring.log_base_seq, 6);
+        assert_eq!(ring.write_log.front(), Some(&(7, [10, 0, 1, 1])));
+        assert_eq!(ring.write_log.back(), Some(&(70, [136, 0, 1, 1])));
+        assert_eq!(ring.compute_catchup_rects(5, &[], 16, false), vec![[0, 0, 512, 16]]);
+        let exact = ring.compute_catchup_rects(6, &[], 16, false);
+        assert_eq!(exact.len(), MAX_WRITE_LOG);
+        assert_eq!(exact.first(), Some(&[10, 0, 1, 1]));
+        assert_eq!(exact.last(), Some(&[136, 0, 1, 1]));
+        let caught_up = ring.compute_catchup_rects(70, &[], 16, false);
+        assert!(caught_up.is_empty() && caught_up.capacity() == 0);
+
+        let area = |rs: &[[u32; 4]]| -> u32 { rs.iter().map(|r| r[2] * r[3]).sum() };
+        let disjoint = |rs: &[[u32; 4]]| {
+            rs.iter().enumerate().all(|(i, a)| {
+                rs[i + 1..].iter().all(|b| {
+                    a[0] + a[2] <= b[0]
+                        || b[0] + b[2] <= a[0]
+                        || a[1] + a[3] <= b[1]
+                        || b[1] + b[3] <= a[1]
+                })
+            })
+        };
+        let mut ring = PageTextureRing::new(100, 100);
+        let cuts = [[10, 10, 20, 20], [50, 50, 30, 20], [20, 20, 15, 15]];
+        let rem = ring.compute_catchup_rects(0, &cuts, 100, false);
+        assert_eq!(area(&rem), 8875);
+        assert!(disjoint(&rem));
+        let empty = ring.compute_catchup_rects(0, &[[0, 0, 50, 100], [50, 0, 50, 100]], 100, false);
+        assert!(empty.is_empty() && empty.capacity() == 0);
+        ring.record_write([0, 0, 100, 100]);
+        ring.record_write([20, 20, 60, 60]);
+        let half = ring.compute_catchup_rects(1, &[[0, 0, 100, 50]], 100, false);
+        assert_eq!(area(&half), 5000);
+        assert!(disjoint(&half));
+
+        let mut ring = PageTextureRing::new(256, 256);
+        for i in 0..32u32 {
+            ring.record_write([i * 2, 0, 1, 200]);
+        }
+        ring.record_write([0, 20, 200, 1]);
+        assert_eq!(
+            ring.compute_catchup_rects(1, &[[0, 0, 10, 200]], 200, false),
+            vec![[10, 0, 246, 200]]
+        );
+        assert!(ring.compute_catchup_rects(1, &[], 0, false).is_empty());
+
+        let mut ring = PageTextureRing::new(256, 256);
+        for i in 0..32u32 {
+            ring.record_write([i * 2, 0, 1, 100]);
+        }
+        assert_eq!(
+            ring.compute_catchup_rects(1, &[[0, 20, 200, 1]], 100, false).len(),
+            MAX_SPLIT_RECTS
+        );
+        assert_eq!(
+            ring.compute_catchup_rects(1, &[[0, 20, 200, 1], [0, 50, 200, 1]], 100, false),
+            vec![[0, 0, 256, 100]]
+        );
+
+        let holes: Vec<[u32; 4]> = (0..22u32).map(|i| [2 + 4 * i, 2 + 4 * i, 1, 1]).collect();
+        let ring = PageTextureRing::new(256, 256);
+        assert_eq!(
+            ring.compute_catchup_rects(0, &holes[..21], 256, false).len(),
+            MAX_SPLIT_RECTS
+        );
+        assert_eq!(
+            ring.compute_catchup_rects(0, &holes, 256, false),
+            vec![[0, 0, 256, 256]]
+        );
     }
 }
