@@ -155,8 +155,11 @@ fn distant_two_edits_in_one_frame_hit_dual_splice_and_preserve_middle() {
                 pl0.waiting(),
                 "{label}: surrounding rows must remain waiting after fill"
             );
+            let p80 = pl0
+                .partition_point_start_byte_le(ranges[80].0)
+                .saturating_sub(1);
             assert!(
-                pl0.paragraphs[80].is_shaped(),
+                pl0.paragraphs[p80].is_shaped(),
                 "{label}: middle edited row must be shaped"
             );
         } else {
@@ -491,7 +494,7 @@ fn splice_checked_two_and_dual_splice_reject_unreported_deep_middle_mutation() {
     let mut ts = local_ts();
     let h0 = keying::fx_hash_bytes(doc0.as_bytes());
     ParagraphLayout::note_edit_hint(doc0.as_ptr().addr(), doc0.len(), model, 1, h0, None);
-    let pl0 = expect_pl(
+    let mut pl0 = expect_pl(
         ts.layout_text_owned(
             &editor_input(&doc0, &[], style),
             true,
@@ -503,6 +506,25 @@ fn splice_checked_two_and_dual_splice_reject_unreported_deep_middle_mutation() {
         "stale-base",
     );
     assert!(pl0.waiting());
+    // Shape row 0 and row 150 so neither edit sits inside a packed waiting run exceeding
+    // CLASSIFIED_SPLICE_MAX_NEWLINES, while leaving the deep middle around row 75 waiting.
+    let _ = ts.fill_paragraphs_in_place(&mut pl0, std::time::Duration::MAX, (0.0, 5.0 * 20.0), 0.0);
+    let _ = ts.fill_paragraphs_in_place(
+        &mut pl0,
+        std::time::Duration::MAX,
+        (145.0 * 20.0, 155.0 * 20.0),
+        0.0,
+    );
+    assert!(
+        pl0.waiting(),
+        "middle rows around row 75 must remain waiting"
+    );
+    let p0 = pl0.partition_point_start_byte_le(0).saturating_sub(1);
+    let p150 = pl0
+        .partition_point_start_byte_le(ranges[150].0)
+        .saturating_sub(1);
+    assert!(pl0.paragraphs[p0].is_shaped(), "row 0 must be shaped");
+    assert!(pl0.paragraphs[p150].is_shaped(), "row 150 must be shaped");
 
     // Two disjoint edits (row 0 and row 150) plus a same-length 1-byte mutation at row 75
     // (> 2,000 bytes from both edits and EOF, strictly outside every 64-byte boundary window).
@@ -514,6 +536,38 @@ fn splice_checked_two_and_dual_splice_reject_unreported_deep_middle_mutation() {
     assert!(deep > ranges[1].0 + 2_000 && deep + 2_000 < at2);
     let orig = tampered.as_bytes()[deep];
     tampered.replace_range(deep..deep + 1, if orig == b'Z' { "M" } else { "Z" });
+
+    // Untampered control must hit the dual splice under the same shaped/waiting layout.
+    let clean = splice_str(&doc1, at2, at2, "Q");
+    let h_clean = keying::fx_hash_bytes(clean.as_bytes());
+    note_two(
+        &clean,
+        model,
+        (1, 2, h0, h1, 0, 1, 1),
+        (2, 3, h1, h_clean, at2 as u32, 0, 1),
+    );
+    let _ = splice::take_two_splice_hits();
+    let ctrl_pl = expect_pl(
+        ts.layout_text_owned(
+            &editor_input(&clean, &[], style),
+            true,
+            1.0,
+            Some(660.0),
+            Alignment::Start,
+            Some(TextLayout::Paragraphs(Rc::clone(&pl0))),
+        ),
+        "stale-control",
+    );
+    assert_eq!(
+        splice::take_two_splice_hits(),
+        1,
+        "untampered control must hit dual splice"
+    );
+    assert!(
+        ctrl_pl.waiting(),
+        "untampered control must preserve waiting rows"
+    );
+    drop(ctrl_pl);
 
     let lc = &pl0.lazy.as_ref().expect("lazy").content;
     assert!(
