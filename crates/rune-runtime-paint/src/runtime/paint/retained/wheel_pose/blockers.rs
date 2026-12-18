@@ -305,7 +305,7 @@ impl PaintRetainedWheelPoseBlockersCoreExt for RuntimeCore {
     /// `PoseOnly` again on the very next frame, preventing `ArmAndDraw -> Disarm` thrashing.
     #[inline]
     fn has_continuous_pose_blocker(&self) -> bool {
-        !rune_core::render_used::retained_layer_used() || self.has_continuous_pose_blocker_for(None)
+        !super::super::latch::used() || self.has_continuous_pose_blocker_for(None)
     }
 
     /// Like [`Self::has_continuous_pose_blocker`], optionally scoping stationary chrome effect

@@ -42,7 +42,10 @@ impl PaintRetainedFallbackCoreExt for RuntimeCore {
     /// retained layers to the presenter, and composites the active `PresentedFrame` into
     /// `self.instances` and live `.hit()` `self.hit.overlay_hits`.
     #[cold] #[inline(never)] fn finish_retained_paint_impl(&mut self) {
-        if self.paint.present.is_none() || self.paint.is_snapshot() {
+        if !crate::present::PresentBridge::ENABLED
+            || self.paint.present.is_none()
+            || self.paint.is_snapshot()
+        {
             return;
         }
         self.certify_captured_scroll_chrome();

@@ -185,7 +185,7 @@ impl RetainedKeepState {
     /// Consumes the per-node unpainted coverage flag when `keep_painted` finishes a node.
     #[inline]
     #[doc(hidden)] pub fn take_node_unpainted(&mut self) -> bool {
-        rune_core::render_used::retained_layer_used() && std::mem::take(&mut self.node_unpainted)
+        super::latch::used() && std::mem::take(&mut self.node_unpainted)
     }
 
     /// Marks the start index in `cur_unpainted` for the newly activated eligible capture.
@@ -327,7 +327,7 @@ fn offset_range(a: [u32; 2], base: usize) -> Range<usize> {
     let k = paint.keep.or_init();
     let ex = &k.prev_rec_extras;
     let was_inst = was.inst(ex);
-    if was.capture_slot() == BASE_CAPTURE_SLOT || !rune_core::render_used::retained_layer_used() { debug_assert_eq!(was.capture_slot(), BASE_CAPTURE_SLOT);
+    if was.capture_slot() == BASE_CAPTURE_SLOT || !super::latch::used() { debug_assert_eq!(was.capture_slot(), BASE_CAPTURE_SLOT);
         return PrevPaintSlices {
             instances: &k.instances[range_of(was_inst)],
             marks: k.marks.get(range_of(was_inst)),
@@ -403,7 +403,7 @@ fn offset_range(a: [u32; 2], base: usize) -> Range<usize> {
     if found_marker || r.has_marker() {
         rt.paint.has_compositor_markers = true;
     }
-    if rune_core::render_used::retained_layer_used() && r.capture_slot() != BASE_CAPTURE_SLOT && shift_pt.is_none() {
+    if super::latch::used() && r.capture_slot() != BASE_CAPTURE_SLOT && shift_pt.is_none() {
         let slot = rt.paint.keep.or_init().retained.prev_slots[(r.capture_slot() - 1) as usize];
         if slot.unpainted_len > 0
             && let Some(&cur_i) = rt.tree.node_index.get(&r.id)

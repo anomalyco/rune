@@ -56,7 +56,9 @@ impl PaintRetainedCoreExt for RuntimeCore {
     /// (`Runtime::present_send_property`, `Runtime::present_apply_patch`), latching
     /// `RETAINED_LAYER` so consumer paths in `rune` and `rune-render` stay active.
     fn ensure_present_bridge(&mut self, prefer_threaded: bool) -> &mut PresentBridge {
-        rune_core::render_used::mark_retained_layer();
+        if PresentBridge::ENABLED {
+            rune_core::render_used::mark_retained_layer();
+        }
         self.ensure_present_bridge_inner(prefer_threaded)
     }
 
@@ -67,7 +69,7 @@ impl PaintRetainedCoreExt for RuntimeCore {
         prefer_threaded: bool,
     ) -> &mut PresentBridge {
         debug_assert!(
-            rune_core::render_used::retained_layer_used(),
+            !PresentBridge::ENABLED || rune_core::render_used::retained_layer_used(),
             "ensure_present_bridge_inner called without mark_retained_layer()"
         );
         let vp = PresentRect::new(0.0, 0.0, self.viewport.0, self.viewport.1);
@@ -94,6 +96,9 @@ impl PaintRetainedCoreExt for RuntimeCore {
     #[cold]
     #[inline(never)]
     fn begin_retained_paint_impl(&mut self) {
+        if !PresentBridge::ENABLED {
+            return;
+        }
         self.paint.keep.or_insert().retained.clear_drawn_rects();
         self.record_retained_upload_prefix_baseline();
         self.sync_auto_pose_scrollport_for_paint();
@@ -133,7 +138,7 @@ impl PaintRetainedCoreExt for RuntimeCore {
         rounded: &mut Option<([f32; 4], [f32; 4])>,
         visible: &mut bool,
     ) {
-        if self.paint.is_snapshot() {
+        if !PresentBridge::ENABLED || self.paint.is_snapshot() {
             return;
         }
         let i = args.node_index;
@@ -354,6 +359,9 @@ impl PaintRetainedCoreExt for RuntimeCore {
     #[cold]
     #[inline(never)]
     fn close_open_retained_capture_impl(&mut self) {
+        if !PresentBridge::ENABLED {
+            return;
+        }
         let Some(cap) = self.paint.present.as_deref_mut().and_then(|p| p.open_capture.take()) else {
             return;
         };

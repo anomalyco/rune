@@ -38,7 +38,7 @@ impl PaintStateRetainedCoverageExt for PaintState {
         default_vp: [f32; 4],
         inst_len: usize,
     ) -> [f32; 4] {
-        if !rune_core::render_used::retained_layer_used() {
+        if !super::latch::used() {
             return default_vp;
         }
         let Some(cap) = self
@@ -69,7 +69,7 @@ impl PaintStateRetainedCoverageExt for PaintState {
         rect_px: [f32; 4],
         clip_px: [f32; 4],
     ) {
-        if !rune_core::render_used::retained_layer_used() {
+        if !super::latch::used() {
             return;
         }
         let clipped = intersect(rect_px, clip_px);
@@ -241,7 +241,7 @@ impl PaintRetainedCoverageCoreExt for RuntimeCore {
         node_index: usize,
         layers_len: usize,
     ) {
-        if !rune_core::render_used::retained_layer_used() {
+        if !super::latch::used() {
             return;
         }
         if !self
