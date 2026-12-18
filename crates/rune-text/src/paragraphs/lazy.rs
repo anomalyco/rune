@@ -25,6 +25,8 @@ use ascii::{AsciiKern, AsciiShapePlan};
 pub(super) use ascii::{AsciiPairCache, advance_paragraph_y, advance_waiting_y, printable, printable_or_tab, tab_advance};
 #[cfg(test)]
 pub(super) use ascii::{PAIR_TABLE_MIN_BYTES, take_pair_table_builds, take_unit_pair_table_builds};
+#[cfg(test)]
+pub(super) use content::take_compaction_stats;
 pub(super) use content::{LazyContent, MAX_SPLICE_INSERT};
 pub(crate) use fixed_wrap::FixedWrapCfg;
 #[cfg(test)]
