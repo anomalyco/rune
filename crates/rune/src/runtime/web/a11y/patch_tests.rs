@@ -160,6 +160,7 @@ fn patch_item_key(item: &Value) -> String {
 
 #[test]
 fn virtual_scroll_shift_keeps_staying_rows_unmutated_and_non_virtual_commits_stable() {
+    let _labels = crate::labels::test_lock();
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let rows = crate::col().key("rows").w_full().growth(crate::el::GrowthSpec::default()).virtual_rows(
             200,
@@ -231,6 +232,7 @@ fn virtual_scroll_shift_keeps_staying_rows_unmutated_and_non_virtual_commits_sta
 
 #[test]
 fn sticky_header_counter_shifts_while_normal_rows_stay_unmutated() {
+    let _labels = crate::labels::test_lock();
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let mut list = crate::col().key("list").w_full()
             .child(
@@ -327,6 +329,7 @@ fn make_item(kind: &'static str, path: &str, rect: [f32; 4]) -> A11yItem {
 
 #[test]
 fn differential_random_patch_sequences_match_full_rebuild() {
+    let _labels = crate::labels::test_lock();
     let mut seed = 0x9E37_79B9_7F4A_7C15u64;
     let mut state = PatchState::default();
     let mut patched = MirrorModel::default();
@@ -665,6 +668,7 @@ fn web_mirror_and_focus_expose_virtual_row_set_pos_dividers_unknown_size_and_eag
 
 #[test]
 fn duplicate_key_matching_previous_final_value_emits_no_spurious_upsert() {
+    let _labels = crate::labels::test_lock();
     let mut state = PatchState::default();
     let mut final_item = make_item("text", "#0/dup", [10.0, 20.0, 100.0, 20.0]);
     final_item.text = "Final".into();
@@ -682,6 +686,7 @@ fn duplicate_key_matching_previous_final_value_emits_no_spurious_upsert() {
 
 #[test]
 fn virtual_rows_prepend_and_above_viewport_expand_rebase_scroll_origin() {
+    let _labels = crate::labels::test_lock();
     struct Row {
         id: usize,
         h: f32,
@@ -808,6 +813,7 @@ fn virtual_rows_prepend_and_above_viewport_expand_rebase_scroll_origin() {
 
 #[test]
 fn scroll_origin_rebase_nested_grandchildren_sticky_simultaneous_and_cleanup() {
+    let _labels = crate::labels::test_lock();
     let build = |outer_sc: f32, outer_y: f32, sticky_y: f32, inner_sc: Option<f32>, inner_y: f32| {
         let mut items = Vec::new();
         let mut outer = make_item("group", "#0/outer", [0.0, 0.0, 400.0, 300.0]);
@@ -895,6 +901,7 @@ fn scroll_origin_rebase_nested_grandchildren_sticky_simultaneous_and_cleanup() {
 
 #[test]
 fn scroll_origin_normal_scroll_skips_reused_rows_and_sticky_pairs() {
+    let _labels = crate::labels::test_lock();
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let mut list = crate::col()
             .key("list")
@@ -939,6 +946,7 @@ fn scroll_origin_normal_scroll_skips_reused_rows_and_sticky_pairs() {
 
 #[test]
 fn scroll_origin_f64_precision_and_candidate_overcount() {
+    let _labels = crate::labels::test_lock();
     let make = |py: f32, sy: f32, ys: &[f32]| {
         let mut items = Vec::with_capacity(ys.len() + 1);
         let mut p = make_item("group", "#0/p", [0.0, py, 400.0, 200.0]);

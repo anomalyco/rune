@@ -151,6 +151,7 @@ fn sync_and_check<S: 'static>(
 
 #[test]
 fn streaming_1000_block_chunked_and_flat_append_is_o_dirty() {
+    let _labels = crate::labels::test_lock();
     // 1. Chunked 32x32 = 1,024 blocks: updating/appending inside the tail chunk skips all 31 prior chunks.
     struct ChunkState { tail_count: usize, tail_rev: u64, tail_text: String }
     fn view_chunked(s: &ChunkState, _: &mut Cx<ChunkState>) -> El {
@@ -239,6 +240,7 @@ fn streaming_1000_block_chunked_and_flat_append_is_o_dirty() {
 
 #[test]
 fn windowed_virtual_streaming_with_500_sibling_nodes_skips_siblings_and_clean_window_blocks() {
+    let _labels = crate::labels::test_lock();
     struct State { count: usize, head_rev: u64 }
     fn view(s: &State, _: &mut Cx<State>) -> El {
         let sidebar = memo("sib-500", 0u64, || {
@@ -282,6 +284,7 @@ fn windowed_virtual_streaming_with_500_sibling_nodes_skips_siblings_and_clean_wi
 
 #[test]
 fn scroll_only_1000_rows_plain_sticky_and_anchored_is_o_1_at_dpr_3() {
+    let _labels = crate::labels::test_lock();
     let env = Env::new(true, 3.0);
 
     // 1. Plain 1,000-row scroll pane at @3x.
@@ -362,6 +365,7 @@ fn scroll_only_1000_rows_plain_sticky_and_anchored_is_o_1_at_dpr_3() {
 
 #[test]
 fn removing_preceding_siblings_remaps_reused_parent_up_without_underflow() {
+    let _labels = crate::labels::test_lock();
     // 1. Mount 5 memo siblings, remove first, sync, then modify last and sync again.
     struct SmallState { drop_first: bool, tail_rev: u64 }
     fn view_small(s: &SmallState, _: &mut Cx<SmallState>) -> El {
@@ -419,6 +423,7 @@ fn removing_preceding_siblings_remaps_reused_parent_up_without_underflow() {
 
 #[test]
 fn sticky_header_scroll_updates_static_child_parent_relative_coords() {
+    let _labels = crate::labels::test_lock();
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let hdr = row()
             .key("hdr")
@@ -479,6 +484,7 @@ fn sticky_header_scroll_updates_static_child_parent_relative_coords() {
 
 #[test]
 fn sibling_run_skip_does_not_bypass_inline_join_across_unmirrored_spacer_after_lang_change() {
+    let _labels = crate::labels::test_lock();
     struct State { lead_lang: &'static str, rev: u64 }
     fn view(s: &State, _: &mut Cx<State>) -> El {
         let lang = s.lead_lang;
@@ -511,6 +517,7 @@ fn sibling_run_skip_does_not_bypass_inline_join_across_unmirrored_spacer_after_l
 
 #[test]
 fn f_id_collides_flips_clean_memo_descendant_in_o_dirty_and_skips_steady_duplicates_and_scroll() {
+    let _labels = crate::labels::test_lock();
     struct State {
         extra_panels: usize,
         extra_badge: bool,
@@ -632,6 +639,7 @@ fn f_id_collides_flips_clean_memo_descendant_in_o_dirty_and_skips_steady_duplica
 
 #[test]
 fn web_a11y_snapshot_preserves_non_virtual_commit_signal_tier_deltas_and_zero_commit_stamps() {
+    let _labels = crate::labels::test_lock();
     use super::super::super::schedule::ScheduleEvent;
 
     struct State { label: &'static str, rev: u64, tick: u64 }
@@ -725,6 +733,7 @@ fn web_a11y_snapshot_preserves_non_virtual_commit_signal_tier_deltas_and_zero_co
 
 #[test]
 fn settled_active_siblings_skip_on_tail_append_and_invalidate_on_new_motion() {
+    let _labels = crate::labels::test_lock();
     struct State { count: usize, rev: u64, dx: f32, bumped: bool }
     fn view(s: &State, _: &mut Cx<State>) -> El {
         let mut list = col().key("list").w_full();
@@ -829,6 +838,7 @@ fn settled_active_siblings_skip_on_tail_append_and_invalidate_on_new_motion() {
 
 #[test]
 fn deferred_offset_settlement_between_flushes_and_before_scroll_updates_mirror() {
+    let _labels = crate::labels::test_lock();
     struct State { count: usize, rev: u64, dx: f32, target_40: Option<(u64, f32)> }
     fn view(s: &State, _: &mut Cx<State>) -> El {
         let mut list = col().key("list").w_full();
