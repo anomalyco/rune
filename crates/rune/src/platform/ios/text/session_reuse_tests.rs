@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use crate::edit::TextEdit;
-use crate::el::{PillStyle, TextGeometryLine};
+use crate::el::TextGeometryLine;
 use crate::runtime::selection::field_lines::FieldLinesStamp;
 use crate::text::{Affinity, TextFlow, TextLayout};
 use crate::{Cx, El, Env, Runtime, ScrollSpec, TextStyle, col, text_input};
@@ -24,7 +24,6 @@ struct State {
     top_pad: f32,
     secure_el: bool,
     single: bool,
-    with_pill: bool,
     custom_geom: bool,
 }
 
@@ -37,7 +36,6 @@ impl State {
             top_pad: 0.0,
             secure_el: false,
             single: false,
-            with_pill: false,
             custom_geom: false,
         }
     }
@@ -56,9 +54,6 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
     }
     if s.single {
         field = field.single_line();
-    }
-    if s.with_pill && s.note.text.len() >= 5 {
-        field = field.pill(0..5, PillStyle::default());
     }
     if s.custom_geom {
         field = field.text_geometry(vec![
@@ -327,7 +322,13 @@ fn unsupported_field_kinds_never_stamp_for_reuse() {
     for (label, configure) in [
         ("secure_el", Box::new(|s: &mut State| s.secure_el = true) as Box<dyn Fn(&mut State)>),
         ("single_line", Box::new(|s: &mut State| { s.single = true; s.note = TextEdit::new("Single line only"); })),
-        ("pill", Box::new(|s: &mut State| s.with_pill = true)),
+        (
+            "pill",
+            Box::new(|s: &mut State| {
+                // Editable fields take `Mark::Pill` from `TextEdit` (`El::pill` is a no-op on inputs).
+                s.note.replace_with_pill(0..5, "pill:1", "Hello");
+            }),
+        ),
         ("replacement", Box::new(|s: &mut State| s.note.set_replacements([(0..5, "REPL")]))),
         ("custom_geom", Box::new(|s: &mut State| s.custom_geom = true)),
     ] {
@@ -338,6 +339,12 @@ fn unsupported_field_kinds_never_stamp_for_reuse() {
         rt.frame(0.0);
         rt.update(|_, tx| tx.focus("note", false));
         settle(&mut rt);
+        if label == "pill" {
+            let core = rt.core();
+            let idx = core.focused_index().expect("focused");
+            let spec = core.tree.nodes[idx].text_spec().expect("text_spec");
+            assert!(!spec.cold.pills.is_empty(), "pill case must attach a real input pill");
+        }
         let mut mgr = SessionManager::default();
         assert!(!sync_reusing(&mut rt, &mut mgr).0, "{label}: initial");
         assert!(!sync_reusing(&mut rt, &mut mgr).0, "{label}: must never stamp for reuse");
