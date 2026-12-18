@@ -143,6 +143,15 @@ impl SharedInput {
         }
     }
 
+    #[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown", not(target_feature = "atomics"), feature = "web-audio")), allow(dead_code))]
+    pub(crate) fn record_dropped(&self, samples: u64) {
+        if samples == 0 {
+            return;
+        }
+        let total = lock(&self.ring).record_dropped(samples);
+        self.dropped.store(total, Ordering::Release);
+    }
+
     /// Pushes live interleaved `f32` samples from a capture backend or synthetic source into the
     /// bounded ring buffer, updates lock-free RMS/peak/smoothed meters, invokes any installed
     /// callback outside internal locks, and notifies the waker.

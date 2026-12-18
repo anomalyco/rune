@@ -2,8 +2,8 @@
 
 use super::super::{AudioInputDevice, AudioInputError, AudioInputStream, SharedInput};
 use super::{
-    PcmConverter, WORKLET_PROCESSOR_JS, WORKLET_PROCESSOR_NAME, classify_web_input_error,
-    parse_web_input_devices,
+    PcmConverter, RESUME_TIMEOUT_MS, ResumeState, WORKLET_PROCESSOR_JS, WORKLET_PROCESSOR_NAME,
+    classify_web_input_error, parse_web_input_devices, worklet_dropped_samples,
 };
 use rune_core::web_promise::{JsFuture, spawn_local};
 use std::cell::RefCell;
@@ -42,11 +42,16 @@ struct WebInputInner {
     on_message: Option<Closure<dyn FnMut(JsValue)>>,
     on_error: Option<Closure<dyn FnMut(JsValue)>>,
     on_track_ended: Option<Closure<dyn FnMut(JsValue)>>,
+    abort_resume: Option<js_sys::Function>,
 }
 
 impl WebInputInner {
     fn teardown(&mut self) -> RetiredClosures {
         self.stopped = true;
+        if let Some(reject) = self.abort_resume.take() {
+            let err = make_js_error("AbortError", "audio input stopped during startup");
+            let _ = reject.call1(&JsValue::UNDEFINED, &err);
+        }
         if let Some(worklet) = self.worklet_node.take() {
             if let Ok(port) = js_sys::Reflect::get(&worklet, &JsValue::from_str("port"))
                 && !port.is_null()
@@ -135,6 +140,98 @@ fn call_method1(obj: &JsValue, name: &str, arg: &JsValue) -> Option<JsValue> {
         .ok()
         .and_then(|v| v.dyn_into::<js_sys::Function>().ok())?;
     func.call1(obj, arg).ok()
+}
+
+fn call_method2(obj: &JsValue, name: &str, a0: &JsValue, a1: &JsValue) -> Option<JsValue> {
+    js_sys::Reflect::get(obj, &JsValue::from_str(name))
+        .ok()
+        .and_then(|v| v.dyn_into::<js_sys::Function>().ok())?
+        .call2(obj, a0, a1)
+        .ok()
+}
+
+fn make_js_error(name: &str, message: &str) -> JsValue {
+    let err = js_sys::Object::new();
+    set_prop(err.as_ref(), "name", &JsValue::from_str(name));
+    set_prop(err.as_ref(), "message", &JsValue::from_str(message));
+    err.into()
+}
+
+fn post_worklet_ack(port: &JsValue, pcm_buf: Option<&JsValue>) {
+    if let Some(buf) = pcm_buf.filter(|b| !b.is_null() && !b.is_undefined()) {
+        let msg = js_sys::Object::new();
+        set_prop(msg.as_ref(), "type", &JsValue::from_str("ack"));
+        set_prop(msg.as_ref(), "buf", buf);
+        let transfer = js_sys::Array::of1(buf);
+        if call_method2(port, "postMessage", msg.as_ref(), transfer.as_ref()).is_some() {
+            return;
+        }
+    }
+    call_method1(port, "postMessage", &JsValue::from_str("ack"));
+}
+
+struct ResumeTimerGuard {
+    window: web_sys::Window,
+    inner: std::rc::Weak<RefCell<WebInputInner>>,
+    id: Option<i32>,
+    closure: Option<Closure<dyn FnMut()>>,
+}
+
+impl Drop for ResumeTimerGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() { self.window.clear_timeout_with_handle(id); }
+        if let Some(cell) = self.inner.upgrade() && let Ok(mut g) = cell.try_borrow_mut() { g.abort_resume = None; }
+        if let Some(cb) = self.closure.take() { spawn_local(async move { drop(cb); }); }
+    }
+}
+
+async fn await_resume_with_timeout(
+    window: &web_sys::Window,
+    inner: &Rc<RefCell<WebInputInner>>,
+    resume_promise: js_sys::Promise,
+) -> Result<(), AudioInputError> {
+    if inner.borrow().stopped {
+        return Err(AudioInputError::OpenFailed("audio input stopped during startup".into()));
+    }
+    let state = Rc::new(std::cell::Cell::new(ResumeState::Pending));
+    let (mut timer_id, mut timeout_cb, mut schedule_failed) = (None, None, false);
+    let timeout_promise = js_sys::Promise::new(&mut |_resolve, reject| {
+        inner.borrow_mut().abort_resume = Some(reject.clone());
+        let st = Rc::clone(&state);
+        let cb = Closure::<dyn FnMut()>::new(move || {
+            let mut s = st.get();
+            if s.settle(ResumeState::TimedOut) {
+                st.set(s);
+                let err = make_js_error("TimeoutError", &format!("after {RESUME_TIMEOUT_MS} ms"));
+                let _ = reject.call1(&JsValue::UNDEFINED, &err);
+            }
+        });
+        match window.set_timeout_with_callback_and_timeout_and_arguments_0(cb.as_ref().unchecked_ref(), RESUME_TIMEOUT_MS) {
+            Ok(id) => { timer_id = Some(id); timeout_cb = Some(cb); }
+            Err(_) => schedule_failed = true,
+        }
+    });
+    let guard = ResumeTimerGuard { window: window.clone(), inner: Rc::downgrade(inner), id: timer_id, closure: timeout_cb };
+    if schedule_failed {
+        return Err(AudioInputError::OpenFailed("couldn't schedule AudioContext.resume timeout".into()));
+    }
+    let pair = js_sys::Array::of2(&resume_promise, &timeout_promise);
+    let raced = JsFuture::from(js_sys::Promise::race(pair.as_ref())).await;
+    drop(guard);
+    match raced {
+        Ok(_) => {
+            let mut s = state.get();
+            let next = if inner.try_borrow().is_ok_and(|g| g.stopped) { ResumeState::Cancelled } else { ResumeState::Resolved };
+            s.settle(next);
+            if s.needs_teardown() { Err(AudioInputError::OpenFailed("audio input stopped during startup".into())) } else { Ok(()) }
+        }
+        Err(e) => {
+            let (name, msg) = js_error_name_and_message(&e);
+            let mut s = state.get();
+            s.settle(match name.as_str() { "TimeoutError" => ResumeState::TimedOut, "AbortError" => ResumeState::Cancelled, _ => ResumeState::Rejected });
+            Err(classify_web_input_error(&name, &msg, "resume"))
+        }
+    }
 }
 
 fn get_media_devices() -> Result<(web_sys::Window, JsValue), AudioInputError> {
@@ -573,26 +670,31 @@ pub(crate) fn open_stream_async(
             if shared.is_stopped() {
                 return;
             }
-            let Ok(data) = js_sys::Reflect::get(&ev, &JsValue::from_str("data")) else {
-                return;
-            };
+            let Ok(data) = js_sys::Reflect::get(&ev, &JsValue::from_str("data")) else { return; };
+            let ack_port = msg_inner.upgrade()
+                .and_then(|s| s.try_borrow().ok().and_then(|g| g.worklet_node.clone()))
+                .and_then(|w| js_sys::Reflect::get(&w, &JsValue::from_str("port")).ok())
+                .filter(|v| !v.is_null() && !v.is_undefined());
+            let dropped_frames = js_sys::Reflect::get(&data, &JsValue::from_str("dropped"))
+                .ok().and_then(|v| v.as_f64()).filter(|d| d.is_finite() && *d >= 1.0)
+                .map_or(0u64, |d| d.min(u64::MAX as f64) as u64);
+            if dropped_frames > 0 {
+                shared.record_dropped(worklet_dropped_samples(dropped_frames, shared.channels));
+            }
             let in_ch = js_sys::Reflect::get(&data, &JsValue::from_str("ch"))
-                .ok()
-                .and_then(|v| v.as_f64())
-                .filter(|c| c.is_finite() && *c >= 1.0 && *c <= 64.0)
+                .ok().and_then(|v| v.as_f64()).filter(|c| c.is_finite() && *c >= 1.0 && *c <= 64.0)
                 .map_or(1usize, |c| c as usize);
-            let Ok(pcm_val) = js_sys::Reflect::get(&data, &JsValue::from_str("pcm")) else {
-                return;
-            };
-            let Ok(pcm) = pcm_val.dyn_into::<js_sys::Float32Array>() else {
-                return;
-            };
+            let Ok(pcm_val) = js_sys::Reflect::get(&data, &JsValue::from_str("pcm")) else { return; };
+            let Ok(pcm) = pcm_val.dyn_into::<js_sys::Float32Array>() else { return; };
+            let pcm_buf = js_sys::Reflect::get(pcm.as_ref(), &JsValue::from_str("buffer")).ok();
             let len = pcm.length() as usize;
             if len == 0 {
+                if let Some(ref p) = ack_port { post_worklet_ack(p, pcm_buf.as_ref()); }
                 return;
             }
             rx_scratch.resize(len, 0.0);
             pcm.copy_to(&mut rx_scratch);
+            if let Some(ref p) = ack_port { post_worklet_ack(p, pcm_buf.as_ref()); }
             let converted = converter.convert(&rx_scratch, in_ch);
             if !converted.is_empty() {
                 shared.push_captured(converted);
@@ -673,18 +775,17 @@ pub(crate) fn open_stream_async(
             .ok()
             .and_then(|v| v.as_string())
             .is_some_and(|s| s == "suspended");
-        if suspended
-            && let Some(p) = call_method0(&ctx, "resume")
-            && let Ok(promise) = p.dyn_into::<js_sys::Promise>()
-            && let Err(e) = JsFuture::from(promise).await
-        {
-            let (name, msg) = js_error_name_and_message(&e);
-            fail_with(
-                &inner,
-                classify_web_input_error(&name, &msg, "resume"),
-                callback,
-            );
-            return;
+        if suspended {
+            let Some(promise) = call_method0(&ctx, "resume")
+                .and_then(|p| p.dyn_into::<js_sys::Promise>().ok())
+            else {
+                fail_with(&inner, AudioInputError::OpenFailed("couldn't resume suspended AudioContext".into()), callback);
+                return;
+            };
+            if let Err(err) = await_resume_with_timeout(&window, &inner, promise).await {
+                fail_with(&inner, err, callback);
+                return;
+            }
         }
 
         if inner.borrow().stopped || shared.is_stopped() || any_track_ended(&stream) {

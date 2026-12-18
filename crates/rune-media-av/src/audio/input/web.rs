@@ -13,15 +13,41 @@ use super::{AudioInputDevice, AudioInputError, DEFAULT_INPUT_CHANNELS, DEFAULT_I
 /// Processor name registered inside the inline `AudioWorklet` module scope.
 pub(super) const WORKLET_PROCESSOR_NAME: &str = "rune-audio-input-capture";
 
+/// Maximum unacknowledged render-quantum buffers allowed in flight across the `AudioWorkletNode`
+/// `MessagePort` before the worklet drops incoming frames.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) const MAX_IN_FLIGHT: usize = 16;
+
+/// Timeout (milliseconds) while awaiting `AudioContext.resume()` during startup.
+pub(super) const RESUME_TIMEOUT_MS: i32 = 3_000;
+
 /// Self-contained `AudioWorkletProcessor` script loaded into each stream's `AudioContext` via a
-/// `blob:` URL. Interleaves incoming planar float channels into a transferable `Float32Array`
-/// and terminates cleanly when posted `"stop"`.
+/// `blob:` URL. Interleaves incoming planar float channels into a bounded, recycled pool of
+/// transferable `Float32Array` buffers (`MAX_IN_FLIGHT = 16`), dropping frames while zero credits
+/// remain, replenishing credits/buffers on `"ack"` (or `{ type: "ack", buf }`), and terminating
+/// cleanly when posted `"stop"`.
 pub(super) const WORKLET_PROCESSOR_JS: &str = r#"class RuneAudioInputProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
     this._stopped = false;
+    this._maxInFlight = 16;
+    this._credits = 16;
+    this._pool = [];
+    this._dropped = 0;
     this.port.onmessage = (e) => {
-      if (e && e.data === "stop") this._stopped = true;
+      const d = e && e.data;
+      if (d === "stop") {
+        this._stopped = true;
+        this._pool.length = 0;
+        return;
+      }
+      if (d === "ack" || (d && d.type === "ack")) {
+        if (this._credits < this._maxInFlight) this._credits++;
+        const buf = d && d.buf;
+        if (buf && buf.byteLength > 0 && this._pool.length < this._maxInFlight) {
+          this._pool.push(buf);
+        }
+      }
     };
   }
   process(inputs) {
@@ -32,7 +58,20 @@ pub(super) const WORKLET_PROCESSOR_JS: &str = r#"class RuneAudioInputProcessor e
     const first = input[0];
     const frames = first ? first.length : 0;
     if (frames === 0) return true;
-    const pcm = new Float32Array(frames * ch);
+    if (this._credits === 0) {
+      this._dropped += frames;
+      return true;
+    }
+    const need = frames * ch;
+    let pcm = null;
+    while (this._pool.length > 0) {
+      const buf = this._pool.pop();
+      if (buf && buf.byteLength === need * 4) {
+        pcm = new Float32Array(buf);
+        break;
+      }
+    }
+    if (!pcm) pcm = new Float32Array(need);
     if (ch === 1) {
       pcm.set(first);
     } else {
@@ -44,12 +83,51 @@ pub(super) const WORKLET_PROCESSOR_JS: &str = r#"class RuneAudioInputProcessor e
         }
       }
     }
-    this.port.postMessage({ ch, pcm }, [pcm.buffer]);
+    const dropped = this._dropped;
+    this._dropped = 0;
+    this._credits--;
+    this.port.postMessage({ ch, pcm, dropped }, [pcm.buffer]);
     return true;
   }
 }
 registerProcessor("rune-audio-input-capture", RuneAudioInputProcessor);
 "#;
+
+/// Settlement state for racing `AudioContext.resume()` against startup timeout or cancellation.
+/// The first event wins; later events are ignored.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ResumeState {
+    #[default]
+    Pending,
+    Resolved,
+    Rejected,
+    TimedOut,
+    Cancelled,
+}
+
+impl ResumeState {
+    pub(super) fn settle(&mut self, next: Self) -> bool {
+        if *self != Self::Pending || next == Self::Pending {
+            return false;
+        }
+        *self = next;
+        true
+    }
+
+    pub(super) const fn needs_teardown(self) -> bool {
+        matches!(self, Self::Rejected | Self::TimedOut | Self::Cancelled)
+    }
+
+    #[cfg(test)]
+    pub(super) const fn should_clear_timer(self) -> bool {
+        !matches!(self, Self::Pending)
+    }
+}
+
+/// Converts worklet-dropped render-quantum frames into output-channel-aligned sample counts.
+pub(super) const fn worklet_dropped_samples(dropped_frames: u64, channels: u16) -> u64 {
+    dropped_frames.saturating_mul(channels as u64)
+}
 
 /// Maps a browser `DOMException` / JS error `(name, message)` thrown during `stage`
 /// (`"getUserMedia"`, `"enumerateDevices"`, `"addModule"`, `"resume"`, etc.) into a typed
@@ -83,6 +161,15 @@ pub(super) fn classify_web_input_error(name: &str, message: &str, stage: &str) -
         }
         "NotReadableError" | "TrackStartError" => {
             AudioInputError::OpenFailed(fmt_msg("the microphone is in use by another app"))
+        }
+        "TimeoutError" => {
+            if stage == "resume" {
+                AudioInputError::OpenFailed(fmt_msg(
+                    "AudioContext.resume timed out (a user gesture may be required)",
+                ))
+            } else {
+                AudioInputError::OpenFailed(fmt_msg("web audio input timed out"))
+            }
         }
         "AbortError" => {
             if stage == "addModule" {

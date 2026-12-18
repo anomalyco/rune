@@ -138,3 +138,46 @@ fn open_async_rejects_invalid_config_and_list_async_returns_ok_off_web() {
         assert!(devs_slot.lock().unwrap().take().unwrap().is_ok());
     }
 }
+
+#[test]
+fn worklet_script_and_resume_state_enforce_bounds_and_first_wins() {
+    use super::web::{MAX_IN_FLIGHT, RESUME_TIMEOUT_MS, ResumeState, worklet_dropped_samples};
+
+    assert_eq!(MAX_IN_FLIGHT, 16);
+    assert_eq!(RESUME_TIMEOUT_MS, 3_000);
+    assert!(WORKLET_PROCESSOR_JS.contains("_maxInFlight = 16"));
+    assert!(WORKLET_PROCESSOR_JS.contains("_credits"));
+    assert!(WORKLET_PROCESSOR_JS.contains("\"ack\""));
+
+    assert!(matches!(
+        classify_web_input_error("TimeoutError", "after 3000 ms", "resume"),
+        AudioInputError::OpenFailed(ref m) if m.contains("timed out") && m.contains("3000 ms")
+    ));
+    assert!(matches!(
+        classify_web_input_error("TimeoutError", "", "other"),
+        AudioInputError::OpenFailed(ref m) if m.contains("timed out")
+    ));
+
+    let mut st = ResumeState::default();
+    assert!(!st.should_clear_timer() && !st.needs_teardown());
+    assert!(!st.settle(ResumeState::Pending));
+    assert!(st.settle(ResumeState::TimedOut));
+    assert!(!st.settle(ResumeState::Resolved));
+    assert!(st.should_clear_timer() && st.needs_teardown());
+
+    let mut ok = ResumeState::Pending;
+    assert!(ok.settle(ResumeState::Resolved));
+    assert!(!ok.settle(ResumeState::Cancelled));
+    assert!(ok.should_clear_timer() && !ok.needs_teardown());
+
+    let mut cancel = ResumeState::Pending;
+    assert!(cancel.settle(ResumeState::Cancelled));
+    assert!(cancel.needs_teardown());
+
+    let mut rej = ResumeState::Pending;
+    assert!(rej.settle(ResumeState::Rejected));
+    assert!(rej.needs_teardown());
+
+    assert_eq!(worklet_dropped_samples(128, 2), 256);
+    assert_eq!(worklet_dropped_samples(u64::MAX, 2), u64::MAX);
+}
