@@ -589,3 +589,70 @@ fn soft_fade_isolation_stays_scoped_to_below_sticky_y_subtree() {
     }
     assert_eq!(layer_xs.len(), 4, "unexpected soft_fade_isolate layer count: {layer_xs:?}");
 }
+
+#[test]
+fn soft_fade_isolation_defers_for_below_sticky_blurred_bottom_footer() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let fade = ScrollFade::strength(24.0).blur(4.0).below_sticky();
+        let card = col()
+            .key("card")
+            .size(100.0, 300.0)
+            .fill(BLUE)
+            .child(el().key("body").size(100.0, 270.0).fill(GREEN))
+            .child(el().key("ftr").size(100.0, 30.0).fill(RED).sticky_bottom(0.0));
+        col()
+            .key("scroll")
+            .size(100.0, 100.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .scroll_fade(fade)
+            .child(card)
+    }
+
+    let mut rt = Runtime::new((), view, (100.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    // Mid-scroll: top carries alpha `fade[1]`, bottom moves into the SFB layer (`fade[3] == 0.0`).
+    rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 40.0));
+    rt.frame(0.0);
+
+    let blurs = rt.core().layer_scroll_fade_blurs();
+    assert_eq!(blurs.len(), 1, "viewport emits one scroll-fade-blur layer");
+    assert_eq!(blurs[0].edges[1].sigma_edge_px, 0.0, "top edge stays unblurred under below_sticky");
+    assert!(blurs[0].edges[3].sigma_edge_px > 0.0, "bottom edge uses scroll-fade-blur");
+
+    let non_sfb_layers = rt
+        .core()
+        .instances
+        .iter()
+        .filter(|i| i.params[1] == crate::render::KIND_LAYER && i.params[3] != crate::render::LAYER_SCROLL_FADE_BLUR_PARAM)
+        .count();
+    assert_eq!(non_sfb_layers, 0, "wrapper of sticky_bottom footer must defer soft_fade_isolate when bottom is blurred");
+
+    let (ftr_idx, ftr) = rt
+        .core()
+        .instances
+        .iter()
+        .enumerate()
+        .find(|(_, i)| i.params[1] == crate::render::KIND_RECT && is_rgb(i, true, false, false))
+        .expect("sticky_bottom footer rect");
+    assert_eq!(crate::render::unpack_fade(ftr.fade).0[3], 0.0, "sticky_bottom footer stays unfaded on bottom");
+    assert!(
+        blurs[0]
+            .exempt_ranges
+            .iter()
+            .any(|r| (r.edge_mask & (1 << 3)) != 0 && r.start <= ftr_idx as u32 && (ftr_idx as u32) < r.end),
+        "sticky_bottom footer (idx={ftr_idx}) must be exempt from bottom blur: {:?}",
+        blurs[0].exempt_ranges,
+    );
+
+    // At the bottom (`bottom_hidden == 0.0`), the card isolates on the top fade as usual.
+    rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 200.0));
+    rt.frame(0.0);
+    assert!(rt.core().layer_scroll_fade_blurs().is_empty(), "no bottom blur at scroll end");
+    let non_sfb_at_end = rt
+        .core()
+        .instances
+        .iter()
+        .filter(|i| i.params[1] == crate::render::KIND_LAYER && i.params[3] != crate::render::LAYER_SCROLL_FADE_BLUR_PARAM)
+        .count();
+    assert_eq!(non_sfb_at_end, 1, "card retains soft_fade_isolate once bottom_hidden is 0");
+}

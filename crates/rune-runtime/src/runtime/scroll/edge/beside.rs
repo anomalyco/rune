@@ -141,11 +141,11 @@ impl RuntimeCore {
             return false;
         }
         let mask = self.scroll.sticky_frame.sticky_y_ancestor_mask(i);
-        let want_top = fade[1] != 0.0 && (mask & 1) != 0;
-        let want_bottom = fade[3] != 0.0 && (mask & 2) != 0;
-        if !want_top && !want_bottom {
+        if mask == 0 {
             return false;
         }
+        let has_top = (mask & 1) != 0;
+        let has_bottom = (mask & 2) != 0;
         let Some(viewport) =
             std::iter::successors(self.tree.nodes[i].parent(), |&a| self.tree.nodes[a].parent())
                 .find(|&a| {
@@ -173,10 +173,17 @@ impl RuntimeCore {
         } else {
             (st.max - top_hidden).max(0.0)
         };
+        // `edge_fade_with_blur` (`edge.rs:103-115`) skips blur on the top edge under `below_sticky`
+        // (`fade[1]` stays non-zero), but moves an active bottom edge's fade into the viewport's
+        // scroll-fade-blur layer (leaving `fade[3] == 0.0`). Still defer `soft_fade_isolate` for
+        // `sticky_bottom` ancestors when the bottom fade is blurred so `note_nested_sticky_sfb_exempt`
+        // can exempt the stuck footer instead of being blocked by a wrapper isolated on `fade[1]`.
+        let (bottom_style, bottom_width) = edges.fade_style.edge(edges.fade, true);
+        let bottom_blurred = !self.host.system_reduced_transparency && bottom_style.blur > 0.0;
+        let want_top = has_top && fade[1] != 0.0;
+        let want_bottom = has_bottom && (fade[3] != 0.0 || bottom_blurred);
         (want_top && !edges.fade_style.end_only && top_hidden > 0.0)
-            || (want_bottom
-                && edges.fade_style.edge(edges.fade, true).1 > 0.0
-                && bottom_hidden > 0.0)
+            || (want_bottom && bottom_width > 0.0 && bottom_hidden > 0.0)
     }
 
     /// Under [`crate::ScrollFade::below_sticky`], insets the horizontal paint clip and fade of
