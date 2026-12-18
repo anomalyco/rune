@@ -8,6 +8,8 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use rune_alloc::SmallVec;
+
 use super::vk_ffi as vk;
 
 mod bind_group;
@@ -23,6 +25,8 @@ use crate::types::{
 };
 
 const MAX_SETS_PER_CHUNK: u32 = 256;
+const INLINE_LAYOUT_BINDINGS: usize = 16;
+const INLINE_EXTERNAL_PARAMS_BINDINGS: usize = 4;
 
 /// Concrete `VkDescriptorSetLayout` wrapper.
 pub struct VulkanBindGroupLayout {
@@ -32,7 +36,7 @@ pub struct VulkanBindGroupLayout {
     pub(crate) dynamic_offset_count: u32,
     /// Maps each `BindingType::ExternalTexture` declared binding index to its companion
     /// 208-byte `ExternalTextureParams` `UNIFORM_BUFFER` binding index.
-    pub(crate) external_params_bindings: Vec<(u32, u32)>,
+    pub(crate) external_params_bindings: SmallVec<(u32, u32), INLINE_EXTERNAL_PARAMS_BINDINGS>,
 }
 
 impl VulkanBindGroupLayout {
@@ -40,9 +44,12 @@ impl VulkanBindGroupLayout {
         shared: &Arc<VulkanDeviceShared>,
         entries: &[BindGroupLayoutEntry],
     ) -> Result<Self, VulkanError> {
-        let mut vk_bindings = Vec::with_capacity(entries.len());
-        let mut binding_flags = Vec::with_capacity(entries.len());
-        let mut external_params_bindings = Vec::new();
+        let mut vk_bindings: SmallVec<vk::DescriptorSetLayoutBinding, INLINE_LAYOUT_BINDINGS> =
+            SmallVec::with_capacity(entries.len());
+        let mut binding_flags: SmallVec<vk::DescriptorBindingFlags, INLINE_LAYOUT_BINDINGS> =
+            SmallVec::with_capacity(entries.len());
+        let mut external_params_bindings: SmallVec<(u32, u32), INLINE_EXTERNAL_PARAMS_BINDINGS> =
+            SmallVec::new();
         let mut needs_indexing_flags = false;
         let mut dynamic_offset_count = 0u32;
         let mut next_synthetic_binding = entries

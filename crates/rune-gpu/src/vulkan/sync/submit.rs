@@ -25,9 +25,10 @@ use crate::vulkan::{
 use super::{RetainedObject, SubmitSignal, fixup, release_retained_one};
 
 const ZERO_INIT_STRIP_BYTES: u64 = 256 * 1024;
-const INLINE_SUBMIT_SCRATCH: usize = 8;
+pub(super) const INLINE_SUBMIT_SCRATCH: usize = 8;
+const INLINE_DEFERRED_CALLBACKS: usize = 4;
 
-pub(crate) type DeferredCallbacks = Vec<Box<dyn FnOnce()>>;
+pub(crate) type DeferredCallbacks = SmallBuf<Box<dyn FnOnce()>, INLINE_DEFERRED_CALLBACKS>;
 
 #[derive(Clone, Copy, Debug)]
 pub struct VulkanQueueWait {
@@ -183,9 +184,10 @@ impl VulkanQueue {
             SmallBuf::new();
         let mut init_encoder: Option<VulkanCommandEncoder> = None;
         let mut init_cb: Option<VulkanCommandBuffer> = None;
-        // `fixup::build_interleaved_layout_fixups` expects `&mut Vec<...>` and stays untouched.
-        let mut preambles: Vec<Option<VulkanCommandBuffer>> = Vec::new();
-        let mut deferred_encoders: Vec<VulkanCommandEncoder> = Vec::new();
+        let mut preambles: SmallBuf<Option<VulkanCommandBuffer>, INLINE_SUBMIT_SCRATCH> =
+            SmallBuf::new();
+        let mut deferred_encoders: SmallBuf<VulkanCommandEncoder, INLINE_SUBMIT_SCRATCH> =
+            SmallBuf::new();
         let mut retained: SmallBuf<RetainedObject, INLINE_SUBMIT_SCRATCH> = SmallBuf::new();
         let mut extra_slabs: SmallBuf<Arc<UploadSlab>, INLINE_SUBMIT_SCRATCH> = SmallBuf::new();
         let submit_guard = lock_unpoison(&self.shared.submit_lock);
@@ -221,7 +223,7 @@ impl VulkanQueue {
 
         // P1-1: build per-CB interleaved preamble fixups reconciling both pre-submit global state
         // and intra-batch transitions across command buffers. Skip when no command buffer records
-        // transitions so `preambles` stays empty without allocating in `build_interleaved_layout_fixups`.
+        // transitions so `preambles` stays empty without invoking `build_interleaved_layout_fixups`.
         if command_buffers.iter().any(|cb| !cb.uses.image_transitions.is_empty()) {
             if let Err(err) = fixup::build_interleaved_layout_fixups(
                 &self.shared,
@@ -347,8 +349,8 @@ impl VulkanQueue {
                 if let Some(ref icb) = init_cb {
                     icb.uses.mark_all_used(serial);
                 }
-                let mut immediate_fail_maps: Vec<Box<dyn FnOnce()>> = Vec::new();
-                let mut deferred_work_done = Vec::new();
+                let mut immediate_fail_maps: DeferredCallbacks = SmallBuf::new();
+                let mut has_work_done = false;
                 for cb in command_buffers.iter_mut() {
                     apply_final_image_states(&cb.uses.image_transitions);
                     for op in &cb.uses.query_ops {
@@ -364,10 +366,15 @@ impl VulkanQueue {
                             Err(fail) => immediate_fail_maps.push(fail),
                         }
                     }
-                    deferred_work_done.append(&mut cb.uses.work_done);
+                    has_work_done |= !cb.uses.work_done.is_empty();
                 }
-                for done in deferred_work_done {
-                    retained.push(RetainedObject::Callback(done));
+                if has_work_done {
+                    // Drain after every CB's deferred maps so map callbacks fire before work-done.
+                    for cb in command_buffers.iter_mut() {
+                        for done in cb.uses.work_done.drain(..) {
+                            retained.push(RetainedObject::Callback(done));
+                        }
+                    }
                 }
                 for target in surface_targets.iter_mut() {
                     target.record_submit_consumption(serial, signal_present);
@@ -435,7 +442,7 @@ fn run_callbacks(callbacks: DeferredCallbacks) {
 }
 
 fn fail_cbs(command_buffers: &mut [VulkanCommandBuffer]) -> DeferredCallbacks {
-    let mut callbacks: DeferredCallbacks = Vec::new();
+    let mut callbacks: DeferredCallbacks = SmallBuf::new();
     for cb in command_buffers {
         cb.uses.work_done.clear();
         for (_, _, _, callback) in cb.uses.deferred_maps.drain(..) {

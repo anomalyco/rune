@@ -8,17 +8,23 @@
 //!   reconciling against `cb_{i-1}`'s final state without mutating global texture state before
 //!   `vkQueueSubmit` succeeds.
 
+use core::borrow::Borrow;
 use std::sync::Arc;
 
+use rune_alloc::SmallBuf;
 use rune_core::FxHashMap;
 
-use crate::vulkan::vk_ffi as vk;
-
+use super::submit::INLINE_SUBMIT_SCRATCH;
 use crate::types::TextureAspect;
-use crate::vulkan::command::{VulkanCommandBuffer, VulkanCommandEncoder};
+use crate::vulkan::command::{SubresourceTransition, VulkanCommandBuffer, VulkanCommandEncoder};
 use crate::vulkan::device::{ImageAccessState, VulkanDeviceShared};
 use crate::vulkan::texture::validate_transient_attachment_load;
+use crate::vulkan::vk_ffi as vk;
 use crate::vulkan::{VulkanError, texture_aspect_flags};
+
+pub(super) const INLINE_MEMORY_BARRIERS: usize = 2;
+pub(super) const INLINE_IMAGE_BARRIERS: usize = 8;
+pub(super) const INLINE_WORKING_STATES: usize = 8;
 
 /// Pure, hardware-free description of one subresource transition recorded in a command buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,8 +62,8 @@ pub(crate) struct ImageFixupBarrier {
 /// Barriers to emit in a preamble command buffer immediately before `cb_i`.
 #[derive(Default, Debug)]
 pub(crate) struct CbFixupPlan {
-    pub(crate) memory_barriers: Vec<MemoryFixupBarrier>,
-    pub(crate) image_barriers: Vec<ImageFixupBarrier>,
+    pub(crate) memory_barriers: SmallBuf<MemoryFixupBarrier, INLINE_MEMORY_BARRIERS>,
+    pub(crate) image_barriers: SmallBuf<ImageFixupBarrier, INLINE_IMAGE_BARRIERS>,
 }
 
 impl CbFixupPlan {
@@ -87,31 +93,125 @@ fn resolve_src_stage(
     }
 }
 
+pub(super) type SubresourceKey = (usize, u32, u32);
+pub(super) type SubresourceState = (ImageAccessState, vk::ImageAspectFlags);
+
+/// Small inline subresource-state map that spills to `FxHashMap` once more than
+/// `INLINE_WORKING_STATES` distinct subresources are touched in one submission.
+pub(super) enum WorkingStates {
+    Inline(SmallBuf<(SubresourceKey, SubresourceState), INLINE_WORKING_STATES>),
+    Heap(FxHashMap<SubresourceKey, SubresourceState>),
+}
+
+impl WorkingStates {
+    #[inline]
+    pub(super) const fn new() -> Self {
+        Self::Inline(SmallBuf::new())
+    }
+
+    #[inline]
+    pub(super) fn get(&self, key: SubresourceKey) -> Option<SubresourceState> {
+        match self {
+            Self::Inline(entries) => entries.iter().find_map(|&(k, v)| (k == key).then_some(v)),
+            Self::Heap(map) => map.get(&key).copied(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn get_or_insert_with(
+        &mut self,
+        key: SubresourceKey,
+        init: impl FnOnce() -> SubresourceState,
+    ) -> SubresourceState {
+        let spill_state = match self {
+            Self::Inline(entries) => {
+                if let Some(state) = entries.iter().find_map(|&(k, v)| (k == key).then_some(v)) {
+                    return state;
+                }
+                let state = init();
+                if entries.len() < INLINE_WORKING_STATES {
+                    entries.push((key, state));
+                    return state;
+                }
+                state
+            }
+            Self::Heap(map) => return *map.entry(key).or_insert_with(init),
+        };
+        self.spill_to_heap(key, spill_state);
+        spill_state
+    }
+
+    #[inline]
+    pub(super) fn insert(&mut self, key: SubresourceKey, state: SubresourceState) {
+        match self {
+            Self::Inline(entries) => {
+                if let Some(entry) = entries.iter_mut().find(|entry| entry.0 == key) {
+                    entry.1 = state;
+                    return;
+                }
+                if entries.len() < INLINE_WORKING_STATES {
+                    entries.push((key, state));
+                    return;
+                }
+            }
+            Self::Heap(map) => {
+                map.insert(key, state);
+                return;
+            }
+        }
+        self.spill_to_heap(key, state);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn spill_to_heap(&mut self, key: SubresourceKey, state: SubresourceState) {
+        let Self::Inline(entries) = self else {
+            unreachable!("spill_to_heap is only called while inline");
+        };
+        let mut map = FxHashMap::default();
+        map.reserve(entries.len() + 1);
+        for &(k, v) in entries.iter() {
+            map.insert(k, v);
+        }
+        map.insert(key, state);
+        *self = Self::Heap(map);
+    }
+
+    #[cfg(test)]
+    pub(super) fn spilled(&self) -> bool {
+        matches!(self, Self::Heap(_))
+    }
+}
+
 /// Plans per-command-buffer layout and memory fixup barriers for an entire submission batch without
 /// mutating global texture subresource state.
 ///
 /// The working `(tex_key, mip, layer) -> (ImageAccessState, vk::ImageAspectFlags)` map is lazily
 /// seeded on first touch via `snapshot`, validated for any transient `LoadOp::Load`, and advanced
 /// to each `cb_i`'s `final_state` (and `final_valid_aspects`) before planning `cb_{i+1}`.
-pub(crate) fn plan_batch_layout_fixups_checked<F>(
-    batches: &[Vec<FixupTransition>],
+pub(crate) fn plan_batch_layout_fixups_checked<I, T, B, F>(
+    batches: I,
     mut snapshot: F,
-) -> Result<Vec<CbFixupPlan>, VulkanError>
+) -> Result<SmallBuf<CbFixupPlan, INLINE_SUBMIT_SCRATCH>, VulkanError>
 where
+    I: IntoIterator<Item = T>,
+    T: IntoIterator<Item = B>,
+    T::IntoIter: Clone,
+    B: Borrow<FixupTransition>,
     F: FnMut(usize, usize, &FixupTransition) -> (ImageAccessState, vk::ImageAspectFlags),
 {
-    let mut working: FxHashMap<(usize, u32, u32), (ImageAccessState, vk::ImageAspectFlags)> =
-        FxHashMap::default();
-    let mut plans = Vec::with_capacity(batches.len());
+    let mut working = WorkingStates::new();
+    let batches = batches.into_iter();
+    let mut plans = SmallBuf::with_capacity(batches.size_hint().0);
 
-    for (cb_idx, transitions) in batches.iter().enumerate() {
+    for (cb_idx, transitions) in batches.enumerate() {
+        let transitions = transitions.into_iter();
         let mut plan = CbFixupPlan::default();
 
-        for (tr_idx, tr) in transitions.iter().enumerate() {
+        for (tr_idx, tr) in transitions.clone().enumerate() {
+            let tr: &FixupTransition = Borrow::borrow(&tr);
             let key = (tr.tex_key, tr.mip, tr.layer);
-            let (cur, cur_valid) = *working
-                .entry(key)
-                .or_insert_with(|| snapshot(cb_idx, tr_idx, tr));
+            let (cur, cur_valid) = working.get_or_insert_with(key, || snapshot(cb_idx, tr_idx, tr));
 
             validate_transient_attachment_load(tr.required_aspects, cur.layout, cur_valid)?;
 
@@ -184,11 +284,12 @@ where
         // Advance per-submit working state to `cb_i`'s final state before planning `cb_{i+1}`,
         // leaving global `subresource_states` untouched until `vkQueueSubmit` succeeds.
         for tr in transitions {
+            let tr: &FixupTransition = Borrow::borrow(&tr);
             let key = (tr.tex_key, tr.mip, tr.layer);
             let next_valid = tr.final_valid_aspects.unwrap_or_else(|| {
                 working
-                    .get(&key)
-                    .map_or(vk::ImageAspectFlags::empty(), |(_, v)| *v)
+                    .get(key)
+                    .map_or(vk::ImageAspectFlags::empty(), |(_, v)| v)
             });
             working.insert(key, (tr.final_state, next_valid));
         }
@@ -217,6 +318,23 @@ where
         (state, valid)
     })
     .expect("plan_batch_layout_fixups received invalid transient attachment load")
+    .into_vec()
+}
+
+#[inline]
+fn subresource_to_fixup(tr: &SubresourceTransition) -> FixupTransition {
+    FixupTransition {
+        tex_key: Arc::as_ptr(&tr.texture.inner).addr(),
+        image: tr.texture.raw(),
+        aspect_mask: texture_aspect_flags(tr.texture.format(), TextureAspect::All),
+        mip: tr.mip,
+        layer: tr.layer,
+        assumed_initial: tr.assumed_initial,
+        final_state: tr.final_state,
+        first_use_barrier: tr.first_use_barrier,
+        required_aspects: tr.required_aspects,
+        final_valid_aspects: tr.final_valid_aspects,
+    }
 }
 
 /// Appends one optional preamble `VulkanCommandBuffer` per input command buffer into `preambles`
@@ -227,44 +345,26 @@ where
 pub(crate) fn build_interleaved_layout_fixups(
     shared: &Arc<VulkanDeviceShared>,
     cbs: &[VulkanCommandBuffer],
-    preambles: &mut Vec<Option<VulkanCommandBuffer>>,
-    deferred_encoders: &mut Vec<VulkanCommandEncoder>,
+    preambles: &mut SmallBuf<Option<VulkanCommandBuffer>, INLINE_SUBMIT_SCRATCH>,
+    deferred_encoders: &mut SmallBuf<VulkanCommandEncoder, INLINE_SUBMIT_SCRATCH>,
 ) -> Result<(), VulkanError> {
     debug_assert!(preambles.is_empty());
     if cbs.iter().all(|cb| cb.uses.image_transitions.is_empty()) {
-        preambles.resize_with(cbs.len(), || None);
+        preambles.extend(core::iter::repeat_with(|| None).take(cbs.len()));
         return Ok(());
     }
 
-    let batches: Vec<Vec<FixupTransition>> = cbs
-        .iter()
-        .map(|cb| {
-            cb.uses
-                .image_transitions
-                .iter()
-                .map(|tr| FixupTransition {
-                    tex_key: Arc::as_ptr(&tr.texture.inner).addr(),
-                    image: tr.texture.raw(),
-                    aspect_mask: texture_aspect_flags(tr.texture.format(), TextureAspect::All),
-                    mip: tr.mip,
-                    layer: tr.layer,
-                    assumed_initial: tr.assumed_initial,
-                    final_state: tr.final_state,
-                    first_use_barrier: tr.first_use_barrier,
-                    required_aspects: tr.required_aspects,
-                    final_valid_aspects: tr.final_valid_aspects,
-                })
-                .collect()
-        })
-        .collect();
-
-    let plans = plan_batch_layout_fixups_checked(&batches, |cb_idx, tr_idx, tr| {
-        let inner = &cbs[cb_idx].uses.image_transitions[tr_idx].texture.inner;
-        (
-            inner.snapshot_subresource(tr.mip, tr.layer),
-            inner.snapshot_transient_valid_aspects(tr.mip, tr.layer),
-        )
-    })?;
+    let plans = plan_batch_layout_fixups_checked(
+        cbs.iter()
+            .map(|cb| cb.uses.image_transitions.iter().map(subresource_to_fixup)),
+        |cb_idx, tr_idx, tr| {
+            let inner = &cbs[cb_idx].uses.image_transitions[tr_idx].texture.inner;
+            (
+                inner.snapshot_subresource(tr.mip, tr.layer),
+                inner.snapshot_transient_valid_aspects(tr.mip, tr.layer),
+            )
+        },
+    )?;
 
     preambles.reserve(plans.len());
     for plan in plans {
@@ -272,8 +372,9 @@ pub(crate) fn build_interleaved_layout_fixups(
             preambles.push(None);
             continue;
         }
+        let enc_idx = deferred_encoders.len();
         deferred_encoders.push(VulkanCommandEncoder::new(shared)?);
-        let enc = deferred_encoders.last_mut().expect("pushed encoder above");
+        let enc = &mut deferred_encoders[enc_idx];
         for mb in plan.memory_barriers {
             // SAFETY: global memory barrier synchronizing prior GPU accesses before `cb_i`.
             unsafe {
