@@ -93,6 +93,8 @@ pub struct Shaper {
     segments_scratch: Vec<window::ItemizedSegment>,
     box_splits_scratch: Vec<usize>,
     pub(crate) pre_trak_scratch: Vec<(Range<usize>, f32)>,
+    /// `(shaped_epoch, collection_epoch)` that last required a fallback-`trak` retry.
+    pub(crate) fallback_trak_retry_epoch: Option<(u64, u64)>,
     peak_buffer_chars: usize,
     harf_bytes_submitted: usize,
     pub ascii_fast_path: bool,
@@ -132,6 +134,7 @@ impl Shaper {
             segments_scratch: Vec::new(),
             box_splits_scratch: Vec::new(),
             pre_trak_scratch: Vec::new(),
+            fallback_trak_retry_epoch: None,
             peak_buffer_chars: 0,
             harf_bytes_submitted: 0,
             ascii_fast_path: true,
@@ -205,6 +208,7 @@ impl Shaper {
         drop_vec(&mut self.segments_scratch);
         drop_vec(&mut self.box_splits_scratch);
         drop_vec(&mut self.pre_trak_scratch);
+        self.fallback_trak_retry_epoch = None;
         self.sync_retained_bytes();
     }
 

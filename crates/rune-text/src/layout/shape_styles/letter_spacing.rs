@@ -89,7 +89,8 @@ impl SpanLetterSpacings {
 
     /// Checks that `pre_exact` and every shaped run in `layout` cover `0..text_len` contiguously
     /// without gaps, that every byte's required `style_tracking + trak` matches `pre_exact`
-    /// bit-for-bit, and that at least one run differs from `base_spacing` by more than `1e-4`.
+    /// bit-for-bit (rejecting signed-zero `-0.0` inputs/spacings), and that at least one run
+    /// differs from `base_spacing` by more than `1e-4`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn matches_preselected(
         &self,
@@ -102,7 +103,12 @@ impl SpanLetterSpacings {
         pre_exact: &[(Range<usize>, f32)],
         mut run_trak: impl FnMut(&crate::engine::ShapedFace, f32) -> f32,
     ) -> bool {
-        if !self.map.is_empty() || !zero_spacing.is_empty() || pre_exact.is_empty() {
+        if !self.map.is_empty()
+            || !zero_spacing.is_empty()
+            || pre_exact.is_empty()
+            || is_neg_zero(style_tracking)
+            || is_neg_zero(base_spacing)
+        {
             return false;
         }
         let mut pre_end = 0usize;
@@ -140,7 +146,7 @@ impl SpanLetterSpacings {
                 }
             };
             let needed = default_tracking + trak;
-            if !needed.is_finite() {
+            if !needed.is_finite() || is_neg_zero(trak) || is_neg_zero(needed) {
                 return false;
             }
             has_diff |= (needed - base_spacing).abs() > 1e-4;
@@ -161,4 +167,9 @@ impl SpanLetterSpacings {
         }
         covered == text_len && has_diff
     }
+}
+
+#[inline]
+fn is_neg_zero(v: f32) -> bool {
+    v == 0.0 && v.is_sign_negative()
 }

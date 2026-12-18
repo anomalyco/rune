@@ -3,12 +3,16 @@
 //! When a primary face has `base_trak == 0.0` and a fallback face carries an AAT `STAT` + `trak`
 //! table, [`SpanLetterSpacings::exact_spacings`] otherwise discovers the mismatch only after a full
 //! Stage-1 shaping pass and Stage-2 line break, discarding the layout for a second full pass.
-//! After the first eligible paragraph in a `shaped_epoch` actually retries for fallback `trak`,
-//! subsequent eligible paragraphs in the same epoch run a lightweight face-selection dry-run
-//! ([`crate::engine::Shaper::select_face_runs`]) over the already-analyzed text to feed logical
-//! `(Range<usize>, f32)` spacings into the first `build_into` pass, then verify every shaped run
-//! bit-for-bit via [`SpanLetterSpacings::matches_preselected`] and fall back to the existing retry
-//! path on any gap, missing face, or disagreement.
+//! After the first eligible paragraph in a `(shaped_epoch, collection_epoch)` pair retries for
+//! fallback `trak`, subsequent eligible paragraphs in the same epoch run a lightweight
+//! face-selection dry-run ([`crate::engine::Shaper::select_face_runs`]) over the already-analyzed
+//! text to feed logical `(Range<usize>, f32)` spacings into the first `build_into` pass, then
+//! verify every shaped run bit-for-bit via [`SpanLetterSpacings::matches_preselected`] and fall back
+//! to the existing retry path on any gap, missing face, signed-zero spacing, or disagreement. The
+//! hint lives on [`crate::engine::Shaper::fallback_trak_retry_epoch`] and resets on
+//! [`crate::engine::Shaper::clear_caches`] as well as any `shaped_epoch` or
+//! `FontCollection::mutation_epoch` change (including `drop_shaped_if_unresolved` paths that leave
+//! `shaped_epoch` unchanged).
 
 use crate::engine::{FamilyStack, SpanInput};
 use crate::fonts::locale::{FontStyle, FontWeight, Language};
@@ -118,7 +122,17 @@ fn apply_test_fault(text_len: usize, base_spacing: f32, out: &mut Vec<(Range<usi
     }
 }
 
+#[inline]
+fn is_neg_zero(v: f32) -> bool {
+    v == 0.0 && v.is_sign_negative()
+}
+
 impl TextSystem {
+    #[inline]
+    fn pre_trak_epoch(&self) -> (u64, u64) {
+        (self.shaped_epoch, self.font_state.fonts.mutation_epoch())
+    }
+
     /// Checks whether the current paragraph is eligible for conditional fallback-`trak`
     /// pre-selection and, when armed for the current `shaped_epoch`, populates and returns a
     /// reused logical `(Range<usize>, f32)` spacing map covering `0..text.len()`.
@@ -180,8 +194,13 @@ impl TextSystem {
             && scale > 0.0
             && dev_size.is_finite()
             && dev_size > 0.0
-            && style.tracking.is_finite();
-        if !eligible || self.fallback_trak_retry_epoch != Some(self.shaped_epoch) {
+            && style.tracking.is_finite()
+            && !is_neg_zero(style.tracking)
+            && !is_neg_zero(base_trak)
+            && !is_neg_zero(base_spacing);
+        if !eligible
+            || self.engine_scratch.shaper.fallback_trak_retry_epoch != Some(self.pre_trak_epoch())
+        {
             return (eligible, Vec::new());
         }
         note_attempt();
@@ -277,15 +296,13 @@ impl TextSystem {
                     };
                     let default_tracking = if run_size <= 0.0 { 0.0 } else { style.tracking };
                     let needed = default_tracking + trak;
-                    if !needed.is_finite() {
+                    if !needed.is_finite() || is_neg_zero(trak) || is_neg_zero(needed) {
                         return false;
                     }
                     has_diff |= (needed - base_spacing).abs() > 1e-4;
                     let end = range.end;
                     match out.last_mut() {
-                        Some((last, v))
-                            if last.end == range.start && v.to_bits() == needed.to_bits() =>
-                        {
+                        Some((last, v)) if last.end == range.start && *v == needed => {
                             last.end = end;
                         }
                         _ => out.push((range, needed)),
@@ -381,7 +398,8 @@ impl TextSystem {
             },
         );
         if pre_trak_eligible && !applied_pre_exact && !has_font_scales && !exact.is_empty() {
-            self.fallback_trak_retry_epoch = Some(self.shaped_epoch);
+            let epoch = self.pre_trak_epoch();
+            self.engine_scratch.shaper.fallback_trak_retry_epoch = Some(epoch);
         }
         (exact, applied_pre_exact)
     }
@@ -400,7 +418,7 @@ mod tests {
     use crate::layout::shape_styles::SpanLetterSpacings;
     use crate::{FontConfig, Keep, RichLayoutOptions, TextInput, TextSystem, font_trak};
 
-    use super::{PRE_TRAK_FAULT, PreTrakFault, PreTrakStats, take_stats};
+    use super::{PRE_TRAK_FAULT, PreTrakFault, PreTrakStats, is_neg_zero, take_stats};
 
     const INTER: &[u8] = include_bytes!("../../../../rune/assets/Inter-Regular.ttf");
     const FAMILY_STACK: &str = "PreTrakLatin, PreTrakHebr, PreTrakArab, PreTrakCjk, PreTrakEmoji";
@@ -694,6 +712,70 @@ mod tests {
         format!("{idx:06} and café 今日は 文字 😀 finite")
     }
 
+    const HIT: PreTrakStats = PreTrakStats {
+        attempts: 1,
+        hits: 1,
+        fallbacks: 0,
+    };
+
+    fn hint(ts: &TextSystem) -> Option<(u64, u64)> {
+        ts.engine_scratch.shaper.fallback_trak_retry_epoch
+    }
+
+    fn shape_one(
+        ts: &mut TextSystem,
+        text: &str,
+        style: TextStyle,
+        scale: f32,
+        width: Option<f32>,
+    ) -> std::rc::Rc<BrokenParagraph> {
+        ts.layout_rich_styled(
+            text,
+            &[],
+            &[],
+            style,
+            scale,
+            width,
+            RichLayoutOptions::new(),
+        )
+    }
+
+    fn measure_one(
+        ts: &mut TextSystem,
+        text: &str,
+        style: TextStyle,
+        scale: f32,
+        width: Option<f32>,
+    ) -> (std::rc::Rc<BrokenParagraph>, usize, PreTrakStats) {
+        let _ = take_stats();
+        let before = ts.engine_scratch.shape_passes();
+        let layout = shape_one(ts, text, style, scale, width);
+        (
+            layout,
+            ts.engine_scratch.shape_passes() - before,
+            take_stats(),
+        )
+    }
+
+    fn register_one(ts: &mut TextSystem, blob: FontBlob) {
+        let added = register_blob(
+            &mut ts.font_state.fonts,
+            &mut ts.font_state.family_aliases,
+            blob,
+        );
+        assert_eq!(added.len(), 1);
+    }
+
+    fn assert_same_layout(a: &BrokenParagraph, b: &BrokenParagraph, text_len: usize, msg: &str) {
+        assert_eq!(layout_sig(a), layout_sig(b), "{msg}");
+        assert_eq!(a.shaped.runs.len(), b.shaped.runs.len(), "{msg}: run count");
+        assert_eq!(
+            per_byte_applied_spacing_bits(a, text_len),
+            per_byte_applied_spacing_bits(b, text_len),
+            "{msg}: spacing bits",
+        );
+    }
+
     fn mixed_style(features: &'static str, tracking: f32) -> TextStyle {
         TextStyle::new(14.0, 400.0)
             .lh(22.4)
@@ -738,8 +820,8 @@ mod tests {
                 if expect_hit { 2 } else { 1 }
             );
             assert_eq!(
-                armed.fallback_trak_retry_epoch,
-                expect_hit.then(|| armed.text_epoch()),
+                armed.engine_scratch.shaper.fallback_trak_retry_epoch,
+                expect_hit.then(|| armed.pre_trak_epoch()),
             );
             drop(seed_layout);
 
@@ -838,6 +920,7 @@ mod tests {
             }
 
             armed.rest();
+            assert_eq!(armed.engine_scratch.shaper.fallback_trak_retry_epoch, None);
             assert_eq!(armed.engine_scratch.shaper.pre_trak_scratch.capacity(), 0);
             assert_eq!(armed.engine_scratch.shaper.retained_bytes(), 0);
         }
@@ -868,7 +951,7 @@ mod tests {
                 assert_eq!(take_stats(), PreTrakStats::ZERO);
             }
         }
-        assert_eq!(ts.fallback_trak_retry_epoch, None);
+        assert_eq!(ts.engine_scratch.shaper.fallback_trak_retry_epoch, None);
         assert_eq!(ts.engine_scratch.shaper.pre_trak_scratch.capacity(), 0);
     }
 
@@ -887,7 +970,10 @@ mod tests {
             None,
             RichLayoutOptions::new(),
         );
-        assert_eq!(ts.fallback_trak_retry_epoch, Some(ts.text_epoch()));
+        assert_eq!(
+            ts.engine_scratch.shaper.fallback_trak_retry_epoch,
+            Some(ts.pre_trak_epoch())
+        );
 
         for (i, fault) in [
             PreTrakFault::DropLastEntry,
@@ -996,147 +1082,159 @@ mod tests {
         let style = mixed_style("", 0.0);
         let scale = 1.333_f32;
         let mut ts = blobs.text_system();
-        let e0 = ts.text_epoch();
-
-        let _ = ts.layout_rich_styled(
-            &mixed_row(0),
-            &[],
-            &[],
-            style,
-            scale,
-            None,
-            RichLayoutOptions::new(),
-        );
-        assert_eq!(ts.fallback_trak_retry_epoch, Some(e0));
-
-        let _ = take_stats();
-        let before = ts.engine_scratch.shape_passes();
-        let _ = ts.layout_rich_styled(
-            &mixed_row(1),
-            &[],
-            &[],
-            style,
-            scale,
-            None,
-            RichLayoutOptions::new(),
-        );
-        assert_eq!(ts.engine_scratch.shape_passes() - before, 1);
-        assert_eq!(
-            take_stats(),
-            PreTrakStats {
-                attempts: 1,
-                hits: 1,
-                fallbacks: 0
-            }
-        );
+        let e0 = ts.pre_trak_epoch();
+        let (_, p, s) = measure_one(&mut ts, &mixed_row(0), style, scale, None);
+        assert_eq!((p, s, hint(&ts)), (2, PreTrakStats::ZERO, Some(e0)));
+        let (_, p, s) = measure_one(&mut ts, &mixed_row(1), style, scale, None);
+        assert_eq!((p, s), (1, HIT));
 
         ts.drop_shaped();
-        let e1 = ts.text_epoch();
-        assert_ne!(e1, e0);
-
-        let _ = take_stats();
-        let before = ts.engine_scratch.shape_passes();
-        let _ = ts.layout_rich_styled(
-            &clean_cjk_emoji_row(2),
-            &[],
-            &[],
-            style,
-            scale,
-            None,
-            RichLayoutOptions::new(),
-        );
-        assert_eq!(ts.engine_scratch.shape_passes() - before, 1);
-        assert_eq!(take_stats(), PreTrakStats::ZERO);
-        assert_eq!(ts.fallback_trak_retry_epoch, Some(e0));
-
-        let _ = take_stats();
-        let before = ts.engine_scratch.shape_passes();
-        let _ = ts.layout_rich_styled(
-            &mixed_row(3),
-            &[],
-            &[],
-            style,
-            scale,
-            None,
-            RichLayoutOptions::new(),
-        );
-        assert_eq!(ts.engine_scratch.shape_passes() - before, 2);
-        assert_eq!(take_stats(), PreTrakStats::ZERO);
-        assert_eq!(ts.fallback_trak_retry_epoch, Some(e1));
-
-        let _ = take_stats();
-        let before = ts.engine_scratch.shape_passes();
-        let _ = ts.layout_rich_styled(
-            &mixed_row(4),
-            &[],
-            &[],
-            style,
-            scale,
-            None,
-            RichLayoutOptions::new(),
-        );
-        assert_eq!(ts.engine_scratch.shape_passes() - before, 1);
-        assert_eq!(
-            take_stats(),
-            PreTrakStats {
-                attempts: 1,
-                hits: 1,
-                fallbacks: 0
-            }
-        );
+        let e1 = ts.pre_trak_epoch();
+        assert_ne!(e1.0, e0.0);
+        let (_, p, s) = measure_one(&mut ts, &clean_cjk_emoji_row(2), style, scale, None);
+        assert_eq!((p, s, hint(&ts)), (1, PreTrakStats::ZERO, Some(e0)));
+        let (_, p, s) = measure_one(&mut ts, &mixed_row(3), style, scale, None);
+        assert_eq!((p, s, hint(&ts)), (2, PreTrakStats::ZERO, Some(e1)));
+        let (_, p, s) = measure_one(&mut ts, &mixed_row(4), style, scale, None);
+        assert_eq!((p, s), (1, HIT));
 
         assert!(ts.set_script_fallback(*b"Hebr", "PreTrakHebr"));
-        let e2 = ts.text_epoch();
-        assert_ne!(e2, e1);
-        let _ = take_stats();
-        let before = ts.engine_scratch.shape_passes();
-        let _ = ts.layout_rich_styled(
-            &mixed_row(5),
-            &[],
-            &[],
-            style,
-            scale,
-            None,
-            RichLayoutOptions::new(),
-        );
-        assert_eq!(ts.engine_scratch.shape_passes() - before, 2);
-        assert_eq!(take_stats(), PreTrakStats::ZERO);
-        assert_eq!(ts.fallback_trak_retry_epoch, Some(e2));
-
+        let e2 = ts.pre_trak_epoch();
+        assert_ne!(e2.0, e1.0);
+        let (_, p, s) = measure_one(&mut ts, &mixed_row(5), style, scale, None);
+        assert_eq!((p, s, hint(&ts)), (2, PreTrakStats::ZERO, Some(e2)));
         let row6 = mixed_row(6);
-        let _ = take_stats();
-        let before = ts.engine_scratch.shape_passes();
-        let got6 = ts.layout_rich_styled(
-            &row6,
-            &[],
-            &[],
-            style,
-            scale,
-            Some(173.0),
-            RichLayoutOptions::new(),
-        );
-        assert_eq!(ts.engine_scratch.shape_passes() - before, 1);
-        assert_eq!(
-            take_stats(),
-            PreTrakStats {
-                attempts: 1,
-                hits: 1,
-                fallbacks: 0
-            }
-        );
-
+        let (got6, p, s) = measure_one(&mut ts, &row6, style, scale, Some(173.0));
+        assert_eq!((p, s), (1, HIT));
         let mut reference = blobs.text_system();
         assert!(reference.set_script_fallback(*b"Hebr", "PreTrakHebr"));
-        let ref6 = reference.layout_rich_styled(
-            &row6,
-            &[],
-            &[],
-            style,
-            scale,
-            Some(173.0),
-            RichLayoutOptions::new(),
+        let ref6 = shape_one(&mut reference, &row6, style, scale, Some(173.0));
+        assert_same_layout(&got6, &ref6, row6.len(), "script fallback parity");
+
+        // Direct `FontCollection` mutation without bumping `shaped_epoch` (e.g. `dispatch.rs`
+        // when `has_unresolved_fallback == false`) must still disarm via `mutation_epoch()`.
+        let extra = FontBlob::from_vec(make_test_font("PreTrakExtraEpoch", &['\u{00A5}'], false));
+        let shaped_before = ts.text_epoch();
+        register_one(&mut ts, extra);
+        assert_eq!(ts.text_epoch(), shaped_before);
+        let e3 = ts.pre_trak_epoch();
+        assert_ne!(e3.1, e2.1);
+        let (_, p, s) = measure_one(&mut ts, &clean_cjk_emoji_row(7), style, scale, None);
+        assert_eq!((p, s, hint(&ts)), (1, PreTrakStats::ZERO, Some(e2)));
+        let (_, p, s) = measure_one(&mut ts, &mixed_row(8), style, scale, None);
+        assert_eq!((p, s, hint(&ts)), (2, PreTrakStats::ZERO, Some(e3)));
+        let (_, p, s) = measure_one(&mut ts, &mixed_row(9), style, scale, None);
+        assert_eq!((p, s), (1, HIT));
+
+        // Scratch-only `clear_caches()` resets the hint while leaving `shaped_epoch` unchanged.
+        ts.engine_scratch.shaper.clear_caches();
+        assert_eq!((ts.pre_trak_epoch(), hint(&ts)), (e3, None));
+        let (_, p, s) = measure_one(&mut ts, &mixed_row(12), style, scale, None);
+        assert_eq!((p, s, hint(&ts)), (2, PreTrakStats::ZERO, Some(e3)));
+        ts.engine_scratch.clear_caches();
+        assert_eq!(hint(&ts), None);
+    }
+
+    #[test]
+    fn signed_zero_spacing_bails_out_with_exact_two_pass_parity() {
+        let blobs = SharedBlobs::build();
+        let (scale, pos_style, neg_style) =
+            (1.333_f32, mixed_style("", 0.0), mixed_style("", -0.0));
+
+        let mut unarmed = blobs.text_system();
+        let (_, p0, s0) = measure_one(&mut unarmed, &mixed_row(200), neg_style, scale, None);
+        assert_eq!((p0, s0, hint(&unarmed)), (2, PreTrakStats::ZERO, None));
+
+        let mut armed = blobs.text_system();
+        let _ = shape_one(&mut armed, &mixed_row(201), pos_style, scale, None);
+        assert_eq!(hint(&armed), Some(armed.pre_trak_epoch()));
+        let row = mixed_row(202);
+        let (got, p, s) = measure_one(&mut armed, &row, neg_style, scale, Some(173.0));
+        assert_eq!((p, s), (2, PreTrakStats::ZERO));
+        let mut reference = blobs.text_system();
+        let ref_l = shape_one(&mut reference, &row, neg_style, scale, Some(173.0));
+        assert_same_layout(&got, &ref_l, row.len(), "tracking -0.0 parity");
+
+        // A fallback `trak` producing `-0.0` (negative fractional trunc minus positive round)
+        // must bail out to the original two-pass retry.
+        let neg_cjk = make_trak_blob(
+            "PreTrakNegZeroCjk",
+            &['\u{00A3}', '今', '日', 'は', '文', '字', '世', '界'],
+            [-1, -1, -1, 1, 1],
         );
-        assert_eq!(layout_sig(&got6), layout_sig(&ref6));
+        let nz_scale = 21.0_f32 / 18.0_f32;
+        let nz_run = (18.0_f32 * nz_scale) / nz_scale;
+        let nz_trak = font_trak(&mut Traks::new(), &neg_cjk, 0).unwrap().spacing(
+            nz_run * nz_scale,
+            nz_run,
+            true,
+        ) / nz_scale;
+        assert!(is_neg_zero(nz_trak), "expected -0.0 trak, got {nz_trak:?}");
+        let nz_style = TextStyle::new(18.0, 400.0).lh(26.0).family(Family::Named(
+            "PreTrakLatin, PreTrakHebr, PreTrakArab, PreTrakNegZeroCjk, PreTrakEmoji",
+        ));
+        let (mut ts_nz, mut ref_nz) = (blobs.text_system(), blobs.text_system());
+        register_one(&mut ts_nz, neg_cjk.clone());
+        register_one(&mut ref_nz, neg_cjk);
+        let _ = shape_one(&mut ts_nz, "000203 שלום", nz_style, nz_scale, None);
+        assert_eq!(hint(&ts_nz), Some(ts_nz.pre_trak_epoch()));
+        let row_nz = mixed_row(204);
+        let (got_nz, p, s) = measure_one(&mut ts_nz, &row_nz, nz_style, nz_scale, Some(173.0));
+        let bailed = PreTrakStats {
+            attempts: 1,
+            hits: 0,
+            fallbacks: 0,
+        };
+        assert_eq!((p, s), (2, bailed));
+        let ref_nz_l = shape_one(&mut ref_nz, &row_nz, nz_style, nz_scale, Some(173.0));
+        assert_same_layout(&got_nz, &ref_nz_l, row_nz.len(), "trak -0.0 parity");
+        assert!(ts_nz.engine_scratch.shaper.pre_trak_scratch.is_empty());
+
+        let sls = SpanLetterSpacings::new(&[], |_| 0.0);
+        let n = row_nz.len();
+        assert!(
+            sls.matches_preselected(&got_nz, n, &[], 0.0, 0.0, 1.0, &[(0..n, 0.5)], |_, _| 0.5)
+        );
+        assert!(!sls.matches_preselected(
+            &got_nz,
+            n,
+            &[],
+            -0.0,
+            0.0,
+            1.0,
+            &[(0..n, 0.5)],
+            |_, _| 0.5
+        ));
+        assert!(!sls.matches_preselected(
+            &got_nz,
+            n,
+            &[],
+            0.0,
+            -0.0,
+            1.0,
+            &[(0..n, 0.5)],
+            |_, _| 0.5
+        ));
+        assert!(!sls.matches_preselected(
+            &got_nz,
+            n,
+            &[],
+            0.0,
+            0.5,
+            1.0,
+            &[(0..n, -0.0)],
+            |_, _| 0.0
+        ));
+        assert!(!sls.matches_preselected(
+            &got_nz,
+            n,
+            &[],
+            0.0,
+            0.5,
+            1.0,
+            &[(0..n, 0.0)],
+            |_, _| -0.0
+        ));
     }
 
     #[test]
@@ -1162,7 +1260,7 @@ mod tests {
         };
         let _ = ts.layout_input(&redacted_input, scale, None, Alignment::Start, Keep::Owned);
         assert_eq!(take_stats(), PreTrakStats::ZERO);
-        assert_eq!(ts.fallback_trak_retry_epoch, None);
+        assert_eq!(ts.engine_scratch.shaper.fallback_trak_retry_epoch, None);
 
         let _ = ts.layout_rich_styled(
             &mixed_row(12),
@@ -1173,7 +1271,10 @@ mod tests {
             None,
             RichLayoutOptions::new(),
         );
-        assert_eq!(ts.fallback_trak_retry_epoch, Some(ts.text_epoch()));
+        assert_eq!(
+            ts.engine_scratch.shaper.fallback_trak_retry_epoch,
+            Some(ts.pre_trak_epoch())
+        );
 
         let _ = take_stats();
         let s_row2 = mixed_row(13);

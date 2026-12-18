@@ -286,7 +286,6 @@ impl TextSystem {
             runs: Cache::with_tracker(layout_tracker),
             generation: 0,
             shaped_epoch: 0,
-            fallback_trak_retry_epoch: None,
             fallback_chain: (0, 0),
             last_plain_hit: None,
             sans: String::new(),
