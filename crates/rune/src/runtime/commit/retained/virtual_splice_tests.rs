@@ -291,6 +291,7 @@ fn virtual_rows_cols_grid_and_virtualize_splice_equivalence() {
 // 2. Splice -> Scroll `Remount` (`LayoutBoundary`) -> Splice round-trip on 1,000 `virtual_rows`.
 #[test]
 fn splice_remount_layout_boundary_splice_round_trip() {
+    let _verify = crate::memo::verify::guard_region_verify(crate::memo::MemoVerifyMode::WARN);
     struct State { tag: u32, count: usize, region: RetainedRegion, root_views: Arc<AtomicUsize> }
     fn view(s: &State, _: &mut Cx<State>) -> El {
         s.root_views.fetch_add(1, Ordering::Relaxed);

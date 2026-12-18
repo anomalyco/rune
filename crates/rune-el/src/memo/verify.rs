@@ -83,6 +83,7 @@ impl MemoVerifyMode {
 #[cfg(debug_assertions)]
 thread_local! {
     static VERIFY_OVERRIDE: Cell<Option<MemoVerifyMode>> = const { Cell::new(None) };
+    static REGION_VERIFY_OVERRIDE: Cell<Option<MemoVerifyMode>> = const { Cell::new(None) };
     static STALE_WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -195,6 +196,86 @@ fn env_mode() -> MemoVerifyMode {
         let s = scopes.last_mut().filter(|s| !s.verifying)?;
         let mode = s.cache.verify_mode.unwrap_or_else(verify_mode);
         let (every, strict) = mode.sample_every()?;
+        let hit = s.cache.verify_hits;
+        s.cache.verify_hits = hit.wrapping_add(1);
+        (hit % u64::from(every) == 0).then_some(strict)
+    })
+}
+
+#[cfg(debug_assertions)]
+fn region_env_mode() -> MemoVerifyMode {
+    static MODE: OnceLock<MemoVerifyMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let raw = crate::env::var("RUNE_VERIFY_REGION")
+            .or_else(|| crate::env::var("RUNE_VERIFY_MEMO"))
+            .or_else(|| crate::env::var("RUNE_MEMO_AUDIT"));
+        raw.as_deref().map_or(MemoVerifyMode::Off, parse_env_mode)
+    })
+}
+
+/// RAII guard returned by [`guard_region_verify`] that restores the previous thread-local
+/// `region` / `RetainedRegion` debug verification override on drop. No-op in release builds.
+#[doc(hidden)]
+pub struct RegionVerifyGuard {
+    #[cfg(debug_assertions)]
+    prev: Option<MemoVerifyMode>,
+}
+
+#[cfg(debug_assertions)]
+impl Drop for RegionVerifyGuard {
+    fn drop(&mut self) {
+        REGION_VERIFY_OVERRIDE.set(self.prev);
+    }
+}
+
+/// Overrides debug `region` / `RetainedRegion` verification on the current thread until the
+/// returned guard is dropped, leaving `memo` / `cached` verification untouched. Safe for parallel
+/// tests (thread-local, no process env mutation) and a no-op in release builds.
+#[doc(hidden)]
+pub fn guard_region_verify(mode: MemoVerifyMode) -> RegionVerifyGuard {
+    #[cfg(debug_assertions)]
+    {
+        let prev = REGION_VERIFY_OVERRIDE.replace(Some(mode));
+        RegionVerifyGuard { prev }
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = mode;
+        RegionVerifyGuard {}
+    }
+}
+
+#[cfg(debug_assertions)]
+#[inline]
+fn active_region_mode(scope_mode: Option<MemoVerifyMode>) -> MemoVerifyMode {
+    scope_mode
+        .or_else(|| REGION_VERIFY_OVERRIDE.get())
+        .or_else(|| VERIFY_OVERRIDE.get())
+        .unwrap_or_else(region_env_mode)
+}
+
+/// Whether debug stale-region verification (and [`RetainedRegion`](super::RetainedRegion) debug
+/// `print_el` snapshot capture) is enabled for the active memo scope or thread, without advancing
+/// the hit-sampling counter.
+#[cfg(debug_assertions)]
+#[inline]
+#[doc(hidden)] pub fn region_verify_enabled() -> bool {
+    SCOPES.with_borrow(|scopes| {
+        let scope_mode = scopes.last().and_then(|s| s.cache.verify_mode);
+        active_region_mode(scope_mode).sample_every().is_some()
+    })
+}
+
+/// Decides whether the current [`region`](super::region) cache hit should run its debug rebuild
+/// and `print_el` check, advancing the cache's sample counter when verification is enabled.
+/// Returns `Some(strict)` when the hit should be verified, or `None` to skip immediately with
+/// zero extra work (always `None` while already inside a [`Verification`] probe).
+#[cfg(debug_assertions)]
+#[inline]
+#[doc(hidden)] pub fn should_verify_region_hit() -> Option<bool> {
+    SCOPES.with_borrow_mut(|scopes| {
+        let s = scopes.last_mut().filter(|s| !s.verifying)?;
+        let (every, strict) = active_region_mode(s.cache.verify_mode).sample_every()?;
         let hit = s.cache.verify_hits;
         s.cache.verify_hits = hit.wrapping_add(1);
         (hit % u64::from(every) == 0).then_some(strict)

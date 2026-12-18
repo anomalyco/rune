@@ -101,6 +101,7 @@ fn headless_setter_skips_rebuild_when_view_never_reads_headroom() {
 
 #[test]
 fn memo_and_region_selectively_invalidate_and_replay_reads() {
+    let _verify = crate::memo::verify::guard_region_verify(crate::memo::MemoVerifyMode::WARN);
     struct S {
         tick: u32,
         views: Cell<u32>,

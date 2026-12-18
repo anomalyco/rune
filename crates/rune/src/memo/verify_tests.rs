@@ -6,8 +6,8 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 #[cfg(debug_assertions)]
-use crate::{Color, GrowthSpec, LiveText, Shape, TextEdit, TextStyle, Tracked, col, el, text_input};
-use crate::{Cx, El, Env, Runtime, Tx, memo, text};
+use crate::{Color, GrowthSpec, LiveText, Shape, TextEdit, TextStyle, Tracked, el, text_input};
+use crate::{Cx, El, Env, Runtime, Tx, col, memo, text};
 
 use super::MemoVerifyMode;
 
@@ -665,4 +665,133 @@ fn thread_local_verify_mode_and_env_parser_work() {
 
     clear_verify_mode();
     clear_stale_memo_reuses();
+}
+
+#[test]
+fn region_with_and_retained_region_verification_are_gated_by_opt_in() {
+    use crate::{RetainedRegion, region_with};
+    use super::region_warnings;
+
+    struct State {
+        key: u32,
+        label: &'static str,
+        tick: u32,
+        region_id: &'static str,
+        calls: Rc<Cell<usize>>,
+        retained: RetainedRegion,
+        retained_calls: Rc<Cell<usize>>,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let _ = s.tick;
+        let label = s.label;
+        let calls = s.calls.clone();
+        let ret_calls = s.retained_calls.clone();
+        col().size(240.0, 80.0).children([
+            region_with(s.region_id, s.key, || {
+                calls.set(calls.get() + 1);
+                text(label)
+            }),
+            s.retained
+                .view("ret-gate", move |st: &State, _: &mut Cx<State>| {
+                    ret_calls.set(ret_calls.get() + 1);
+                    text(st.label).key("ret-gate-label").size(240.0, 30.0)
+                })
+                .size(240.0, 30.0),
+        ])
+    }
+
+    // 1. Default (Off): region_with cache hit must not re-run closure and must not warn;
+    //    RetainedRegion skips snapshot capture so verify_retained_regions() stays empty without
+    //    false-positive mismatches even after an uninvalidated mutation or splice.
+    let off_calls = Rc::new(Cell::new(0));
+    let off_ret_calls = Rc::new(Cell::new(0));
+    let mut rt_off = Runtime::new(
+        State {
+            key: 1,
+            label: "v1",
+            tick: 0,
+            region_id: "region-gate-off",
+            calls: off_calls.clone(),
+            retained: RetainedRegion::new(),
+            retained_calls: off_ret_calls.clone(),
+        },
+        view,
+        (240.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    rt_off.frame(0.0);
+    assert_eq!(off_calls.get(), 1);
+    assert_eq!(off_ret_calls.get(), 1);
+
+    rt_off.update(|s, _| {
+        s.label = "stale-off";
+        s.tick += 1;
+    });
+    rt_off.frame(1.0 / 60.0);
+    assert_eq!(
+        off_calls.get(),
+        1,
+        "region_with verification off by default must not re-run closure on cache hit",
+    );
+    assert!(!region_warnings().iter().any(|w| w.contains("\"region-gate-off\"")));
+    rt_off.state.label = "stale-retained-off";
+    rt_off.frame(2.0 / 60.0);
+    assert!(
+        rt_off.verify_retained_regions().is_empty(),
+        "un-snapshotted RetainedRegion must not emit false-positive warnings when verify is off",
+    );
+
+    // 2. Opt-in (MemoVerifyMode::WARN): stale region_with and RetainedRegion are caught in debug.
+    let on_calls = Rc::new(Cell::new(0));
+    let on_ret_calls = Rc::new(Cell::new(0));
+    let mut rt_on = Runtime::new(
+        State {
+            key: 1,
+            label: "v1",
+            tick: 0,
+            region_id: "region-gate-on",
+            calls: on_calls.clone(),
+            retained: RetainedRegion::new(),
+            retained_calls: on_ret_calls.clone(),
+        },
+        view,
+        (240.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    rt_on.verify_memos(MemoVerifyMode::WARN);
+    rt_on.frame(0.0);
+    assert_eq!(on_calls.get(), 1);
+    assert_eq!(on_ret_calls.get(), 1);
+
+    rt_on.update(|s, _| {
+        s.label = "stale-on";
+        s.tick += 1;
+    });
+    rt_on.frame(1.0 / 60.0);
+    let ret_builds_after_update = on_ret_calls.get();
+    // Mutate state directly without `update()` / `invalidate()` so the committed retained snapshot
+    // is not refreshed before `verify_retained_regions()` checks it.
+    rt_on.state.label = "stale-retained-on";
+    rt_on.frame(2.0 / 60.0);
+    assert_eq!(on_ret_calls.get(), ret_builds_after_update);
+    let ret_warnings = rt_on.verify_retained_regions();
+    #[cfg(debug_assertions)]
+    {
+        assert_eq!(
+            on_calls.get(),
+            2,
+            "region_with verification must re-run closure on hit when WARN is enabled",
+        );
+        assert!(
+            region_warnings().iter().any(|w| w.contains("\"region-gate-on\"")),
+            "expected stale region_with warning, got {:?}",
+            region_warnings(),
+        );
+        assert_eq!(ret_warnings.len(), 1, "expected 1 stale retained warning, got {ret_warnings:?}");
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        assert_eq!(on_calls.get(), 1);
+        assert!(ret_warnings.is_empty());
+    }
 }

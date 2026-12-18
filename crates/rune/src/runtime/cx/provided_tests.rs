@@ -330,6 +330,7 @@ fn memo_hits_when_unchanged_and_rebuilds_on_change_aba_and_presence_toggle() {
 
 #[test]
 fn region_and_cached_invalidate_when_provided_changes() {
+    let _verify = crate::memo::verify::guard_region_verify(crate::memo::MemoVerifyMode::WARN);
     struct App {
         val: Provided<&'static str>,
         cached_builds: Rc<Cell<usize>>,

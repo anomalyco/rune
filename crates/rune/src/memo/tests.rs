@@ -480,6 +480,7 @@ fn region_debug_check_redacts_secure_text() {
         (200.0, 100.0),
         Env::new(true, 1.0),
     );
+    rt.verify_memos(crate::memo::MemoVerifyMode::WARN);
     rt.frame(0.0);
     rt.update(|s, _| {
         s.secret = "beta-region-secret";

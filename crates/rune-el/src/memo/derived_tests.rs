@@ -32,6 +32,7 @@ fn derived_cold_warm_key_and_selective_invalidation_outside_view() {
 
 #[test]
 fn derived_nested_cold_and_warm_reads_reach_region_with() {
+    let _verify = crate::memo::verify::guard_region_verify(crate::memo::MemoVerifyMode::WARN);
     let inner = Selector::new();
     let outer = Selector::new();
     let mut input = Tracked::new(3);
@@ -168,6 +169,7 @@ fn derived_replacement_drops_old_value_after_releasing_borrow() {
 }
 #[test]
 fn derived_get_eq_inside_region_reuses_rc_and_never_pins_stale() {
+    let _verify = crate::memo::verify::guard_region_verify(crate::memo::MemoVerifyMode::WARN);
     let parity = Selector::new();
     let mut input = Tracked::new(2u32);
     let mut cache = MemoCache::default();

@@ -67,6 +67,7 @@ fn mount_phase_state_machine_is_explicit_and_idempotent() {
 
 #[test]
 fn selector_inside_rune_region_cuts_off_and_refreshes_dynamic_edges() {
+    let _verify = crate::memo::verify::guard_region_verify(crate::memo::MemoVerifyMode::WARN);
     let flag = Rc::new(Tracked::new(Cell::new(true)));
     let left = Rc::new(Tracked::new(Cell::new(10u32)));
     let right = Rc::new(Tracked::new(Cell::new(10u32)));
@@ -888,6 +889,7 @@ fn provided_scope_explicit_debug_verify_and_hot_struct_sizes() {
         (240.0, 60.0),
         Env::new(true, 1.0),
     );
+    rt.verify_memos(crate::memo::MemoVerifyMode::WARN);
     rt.frame(0.0);
     assert_eq!(
         find_el(&rt.elements(), "themed-label").and_then(|e| e.text.as_deref()),
