@@ -276,9 +276,8 @@ impl<S: 'static> Frame<'_, S> {
     /// slices (element shaders, layer masks, layer motion blurs, scroll-fade blurs, drop shadows,
     /// backdrop filters, presence blur cohort, and effect backdrops) into [`Self::ui`] before
     /// invoking [`Compositor::render`](crate::Compositor::render). Calling `f.prepare_ui()`
-    /// followed by [`Renderer::draw_with`](crate::render::Renderer::draw_with) (or
-    /// [`Renderer::draw`](crate::render::Renderer::draw) /
-    /// [`Renderer::draw_with_backdrop`](crate::render::Renderer::draw_with_backdrop)) is therefore
+    /// followed by [`Renderer::draw_with`](crate::render::Renderer::draw_with) or
+    /// [`Renderer::draw_with_backdrop`](crate::render::Renderer::draw_with_backdrop) is therefore
     /// the supported way to paint `El::effect` slots while keeping `El::shader` and other layer
     /// effects active across platforms without reading `#[doc(hidden)]` slices from [`Self::rt`].
     ///
