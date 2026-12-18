@@ -346,7 +346,7 @@ fn process_line(bp: &mut BlockParser<'_>, raw: RawLine) {
                 match &node.kind {
                     NodeKind::Paragraph { lines } => {
                         lines.len() == 1
-                            || (allow_interrupt && lines.len() > 1)
+                            || (allow_interrupt && node.last_line_table_header && lines.len() > 1)
                             || refdef::can_retry_refdefs(src, lines, &mut node.refdef_state)
                     }
                     _ => false,
@@ -453,14 +453,17 @@ fn process_line(bp: &mut BlockParser<'_>, raw: RawLine) {
                     NodeKind::Paragraph { .. } | NodeKind::Table { .. }
                 )));
     if continue_leaf {
+        let can_be_table_header = all_matched && cursor.indent(bytes) < 4;
         cursor.skip_all_spaces(bytes);
-        match &mut bp.arena[tip].kind {
+        let node = &mut bp.arena[tip];
+        match &mut node.kind {
             NodeKind::Paragraph { lines } => {
                 lines.push(SpanLine {
                     start: cursor.pos,
                     end: raw.content_end,
                     nl_end: raw.end,
                 });
+                node.last_line_table_header = can_be_table_header;
             }
             NodeKind::Table { rows, .. } => {
                 let row_range = cursor.pos..raw.content_end;
@@ -570,7 +573,10 @@ fn try_upgrade_table<'a>(
                 bp.extend_open_ends(raw_end);
                 return TableUpgrade::Upgraded;
             }
-        } else if lines.len() > 1 && bp.options.contains(Options::TABLES_INTERRUPT_PARAGRAPH) {
+        } else if lines.len() > 1
+            && bp.arena[tip].last_line_table_header
+            && bp.options.contains(Options::TABLES_INTERRUPT_PARAGRAPH)
+        {
             let hdr_line = lines[lines.len() - 1];
             let hdr_bytes = &src.as_bytes()[hdr_line.start..hdr_line.end];
             // Require at least one unescaped `|` in the interrupting header line (matching

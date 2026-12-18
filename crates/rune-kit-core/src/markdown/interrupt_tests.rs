@@ -145,8 +145,9 @@ fn table_interrupts_paragraph_directly_after_text() {
 
     // Multiple preceding text lines under soft breaks and hard breaks.
     let multi = "Line one\nLine two\nLine three\n| a | b |\n|---|---|\n| 1 | 2 |\n";
-    let [Block::Para(soft_p), Block::Table(soft_t)] = parse(multi).as_slice() else {
-        panic!("expected Para + Table for multi-line soft breaks");
+    let soft_blocks = parse(multi);
+    let [Block::Para(soft_p), Block::Table(soft_t)] = soft_blocks.as_slice() else {
+        panic!("expected Para + Table for multi-line soft breaks, got {soft_blocks:?}");
     };
     assert_eq!(soft_p.text, "Line one Line two Line three");
     assert_eq!(head_texts(soft_t), vec!["a", "b"]);
@@ -242,6 +243,10 @@ fn table_interrupt_rejects_mismatches_setext_and_code() {
         "Intro\nNot a header\n|---|",
         "Intro\nfoo \\| bar\n|---|",
         "Intro\n| a | b |\n    |---|---|",
+        "Intro\n    | A | B |\n|---|---|\n\n",
+        "Intro\n\t| A | B |\n|---|---|\n",
+        "Intro\n  \t| A | B |\n|---|---|\n",
+        "[a]: /u\nIntro\n    | A | B |\n|---|---|\n",
         "Intro\n`| a | b |`\n`|---|---|`",
         "Intro\n`| a | b |\n|---|---|`",
         "**Bold across\n| a | b |\n|---|---|**",
@@ -307,6 +312,39 @@ fn table_interrupt_inside_blockquote_and_list_item() {
         "{exited:?}"
     );
 
+    // Lazy continuation headers and `>= 4`-column indented headers inside blockquotes or list
+    // items must not be promoted into a table.
+    for lazy_or_indented in [
+        "> Intro\n| A | B |\n> |---|---|\n",
+        "> > Intro\n> | A | B |\n> > |---|---|\n",
+        "> Intro\n>     | A | B |\n> |---|---|\n",
+        "- Intro\n| A | B |\n  |---|---|\n",
+        "- Intro\n      | A | B |\n  |---|---|\n",
+    ] {
+        let blocks = parse(lazy_or_indented);
+        assert!(
+            !has_table(&blocks),
+            "lazy/indented header became table for {lazy_or_indented:?}: {blocks:?}"
+        );
+    }
+
+    // Recovery: a properly matched header line (`< 4` indent) after a lazy or indented line
+    // still interrupts as a table.
+    let recovered_quote = parse("> Intro\nlazy line\n> | A | B |\n> |---|---|\n");
+    let [Block::Quote(rq_inner)] = recovered_quote.as_slice() else {
+        panic!("{recovered_quote:?}");
+    };
+    assert!(
+        matches!(rq_inner.as_slice(), [Block::Para(p), Block::Table(t)] if p.text == "Intro lazy line" && head_texts(t) == ["A", "B"])
+    );
+
+    let recovered_indent = parse("Intro\n    indented line\n   | A | B |\n|---|---|\n| 1 | 2 |\n");
+    let [Block::Para(ri_p), Block::Table(ri_t)] = recovered_indent.as_slice() else {
+        panic!("{recovered_indent:?}");
+    };
+    assert_eq!(ri_p.text, "Intro indented line");
+    assert_eq!(head_texts(ri_t), vec!["A", "B"]);
+
     // Tight list item with a table immediately after its leading text line.
     let list = parse("- text\n  | a | b |\n  |---|---|\n  | 1 | 2 |\n");
     let [Block::List { start: None, items }] = list.as_slice() else {
@@ -338,6 +376,11 @@ fn table_interrupt_streams_cleanly_without_flash_and_keeps_cache_cuts_sound() {
         streaming_doc,
         "P0\n\nIntro\n| A | B |\n|---|---|---\n",
         "P0\n\nIntro\n| A | B |\n|---|---x\n",
+        "P0\n\nIntro\n    | A | B |\n|---|---|\n\n",
+        "P0\n\nIntro\n\t| A | B |\n|---|---|\n",
+        "P0\n\nIntro\n  \t| A | B |\n|---|---|\n",
+        "P0\n\nIntro\n   | A | B |\n|---|---|\n| 1 | 2 |\n",
+        "P0\n\n> Intro\n| A | B |\n> |---|---|\n",
         "P0\n\nIntro\na | b\n---|---\n1 | 2\n",
         "P0\r\n\r\nIntro\r\n| A | B |\r\n|---|---|\r\n| 1 | 2 |\r\n",
         "- first\n- second\n  | a | b |\n  |---|---|\n  | 1 | 2 |\n",

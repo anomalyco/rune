@@ -42,6 +42,10 @@ pub(crate) struct Node<'a> {
     pub(crate) last_child: Option<NodeId>,
     pub(crate) next_sibling: Option<NodeId>,
     pub(crate) last_line_blank: bool,
+    /// For an open `Paragraph`, whether its most recently appended continuation line matched every
+    /// enclosing container (`all_matched`, not lazy) with `< 4` leading indent columns, so it may
+    /// serve as the header row when [`Options::TABLES_INTERRUPT_PARAGRAPH`] splits the paragraph.
+    pub(crate) last_line_table_header: bool,
     pub(crate) refdef_state: refdef::RefDefState,
 }
 
@@ -124,6 +128,7 @@ impl<'a> BlockParser<'a> {
             last_child: None,
             next_sibling: None,
             last_line_blank: false,
+            last_line_table_header: false,
             refdef_state: refdef::RefDefState::Pending,
         };
         let mut arena = Vec::with_capacity(16);
@@ -198,6 +203,7 @@ impl<'a> BlockParser<'a> {
             last_child: None,
             next_sibling: None,
             last_line_blank: false,
+            last_line_table_header: false,
             refdef_state: refdef::RefDefState::Pending,
         });
         if let Some(prev) = self.arena[parent].last_child {
