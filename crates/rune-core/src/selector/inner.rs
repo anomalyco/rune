@@ -265,8 +265,10 @@ impl<T> SelectorInner<T> {
 
         // Evaluate `eq` under `Paused` before popping `scope` or taking `guard.prev.reads`, so an
         // unwinding comparator discards `scope` and restores `prev` with its prior reads intact.
+        let mut epoch_before_eq = None;
         let same = eq.is_some_and(|eq_fn| {
             guard.prev.as_ref().is_some_and(|prev| {
+                epoch_before_eq = Some(current_epoch());
                 let _paused = Paused::new();
                 eq_fn(&prev.value, value)
             })
@@ -276,6 +278,12 @@ impl<T> SelectorInner<T> {
             .as_mut()
             .map_or_else(Reads::default, |prev| std::mem::take(&mut prev.reads));
         scope.finish_reads_into(&mut reads);
+        if epoch_before_eq.is_some_and(|before| current_epoch() != before) {
+            // `finish_reads_into` snapshotted versions after `eq` ran; if any reactive input
+            // changed during `eq`, force recomputation on the next pull so the older computed
+            // value cannot pair with a newer snapshot.
+            self.dirty.set(true);
+        }
 
         if same && let Some(mut prev) = guard.prev.take() {
             let key_changed = prev.key != key;

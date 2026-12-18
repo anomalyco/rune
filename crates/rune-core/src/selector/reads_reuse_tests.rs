@@ -223,3 +223,92 @@ fn panicking_eq_restores_prev_reads_and_caps_oversized_buffers() {
     .join()
     .expect("selector unwind reuse test panicked");
 }
+
+#[test]
+fn eq_mutating_read_input_marks_selector_dirty_for_next_read() {
+    struct MutatingEq {
+        val: i32,
+        input: Rc<Tracked<Cell<i32>>>,
+        mutate_to: Rc<Cell<Option<i32>>>,
+        return_eq: bool,
+    }
+    impl PartialEq for MutatingEq {
+        fn eq(&self, other: &Self) -> bool {
+            if let Some(next) = self.mutate_to.take() {
+                self.input.set(next);
+                Tracked::touch(&self.input);
+                self.return_eq
+            } else {
+                self.val == other.val
+            }
+        }
+    }
+
+    std::thread::spawn(|| {
+        for return_eq in [true, false] {
+            let input = Rc::new(Tracked::new(Cell::new(1)));
+            let mutate_to = Rc::new(Cell::new(None));
+            let (in_c, mut_c) = (Rc::clone(&input), Rc::clone(&mutate_to));
+            let sel = Selector::computed(move || MutatingEq {
+                val: in_c.get(),
+                input: Rc::clone(&in_c),
+                mutate_to: Rc::clone(&mut_c),
+                return_eq,
+            });
+            let sel_c = sel.clone();
+            let outer = Selector::computed(move || sel_c.read().val);
+
+            assert_eq!(*outer.read(), 1);
+            let keys_ptr = reads_stats(&sel).0;
+
+            input.set(2);
+            Tracked::touch(&input);
+            mutate_to.set(Some(99));
+            let mid = sel.read();
+            assert_eq!(mid.val, if return_eq { 1 } else { 2 });
+            assert!(
+                sel.is_dirty(),
+                "eq_fn mutation must mark selector dirty (return_eq={return_eq})"
+            );
+            assert_eq!(reads_stats(&sel).0, keys_ptr);
+
+            // Next pull must recompute and observe `99` instead of the stale snapshot.
+            assert_eq!(*outer.read(), 99);
+            assert_eq!(sel.read().val, 99);
+            assert!(!sel.is_dirty());
+            assert_eq!(reads_stats(&sel).0, keys_ptr);
+        }
+
+        // Also cover `DerefMut` mutation of a read `Tracked` cell via `RefCell`.
+        struct DerefMutEq {
+            val: i32,
+            input: Rc<std::cell::RefCell<Tracked<i32>>>,
+            mutate_to: Rc<Cell<Option<i32>>>,
+        }
+        impl PartialEq for DerefMutEq {
+            fn eq(&self, other: &Self) -> bool {
+                if let Some(next) = self.mutate_to.take() {
+                    **self.input.borrow_mut() = next;
+                }
+                self.val == other.val
+            }
+        }
+        let input = Rc::new(std::cell::RefCell::new(Tracked::new(10)));
+        let mutate_to = Rc::new(Cell::new(None));
+        let (in_c, mut_c) = (Rc::clone(&input), Rc::clone(&mutate_to));
+        let sel = Selector::computed(move || DerefMutEq {
+            val: **in_c.borrow(),
+            input: Rc::clone(&in_c),
+            mutate_to: Rc::clone(&mut_c),
+        });
+        assert_eq!(sel.read().val, 10);
+        **input.borrow_mut() = 20;
+        mutate_to.set(Some(30));
+        assert_eq!(sel.read().val, 20);
+        assert!(sel.is_dirty());
+        assert_eq!(sel.read().val, 30);
+        assert!(!sel.is_dirty());
+    })
+    .join()
+    .expect("eq_fn mutation test panicked");
+}
