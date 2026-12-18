@@ -931,10 +931,10 @@ fn dx12_exports_inline_bind_group_view_table_and_pipeline_layout() {
         BindGroupLayoutEntry, BindingType, BufferBindingType, BufferDescriptor, ShaderStages,
     };
     for n in 0..=16usize {
-        let mut buf = rune_alloc::SmallBuf::with_capacity(n);
+        let mut buf = rune_alloc::SmallBuf::<usize, 12>::with_capacity(n);
         for i in 0..n { buf.push(i); }
         assert_eq!(buf.spilled(), n > 12);
-        let got: Vec<usize> = super::with_inline_entries(buf, |s| s.to_vec());
+        let got: Vec<usize> = buf.with_slice(|s| s.to_vec());
         assert!(got.iter().copied().eq(0..n));
     }
 

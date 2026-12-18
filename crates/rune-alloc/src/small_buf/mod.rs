@@ -404,6 +404,9 @@ impl<T, const N: usize> SmallBuf<T, N> {
     /// Returns a contiguous slice of all elements, spilling to the heap once if
     /// currently non-empty and inline. Returns `&[]` without allocating when
     /// empty.
+    ///
+    /// Prefer [`Self::with_slice`] when consuming the buffer to borrow up to 12
+    /// inline elements on the stack without allocating.
     pub fn make_slice(&mut self) -> &[T] {
         if let SmallBufRepr::Inline { len, .. } = &self.0 {
             let count = *len;
@@ -436,6 +439,44 @@ impl<T, const N: usize> SmallBuf<T, N> {
         match &mut self.0 {
             SmallBufRepr::Heap(vec) => vec.as_mut_slice(),
             SmallBufRepr::Inline { .. } => unreachable!(),
+        }
+    }
+
+    /// Consumes this buffer and passes a contiguous slice of its elements to
+    /// `f`, avoiding heap allocation when inline with at most 12 elements.
+    ///
+    /// Larger inline buffers spill once via [`Self::into_vec`], and
+    /// already-spilled buffers borrow their existing `Vec<T>` without copying.
+    pub fn with_slice<R>(self, f: impl FnOnce(&[T]) -> R) -> R {
+        macro_rules! dispatch {
+            ($slice:expr, $f:ident, $([$($s:ident),+]),+ $(,)?) => {
+                match $slice {
+                    [] => return $f(&[]),
+                    $([$($s),+] => match [$($s.take()),+] {
+                        [$(Some($s)),+] => return $f(&[$($s),+]),
+                        rest => {
+                            let vec: Vec<T> = rest.into_iter().flatten().collect();
+                            return $f(vec.as_slice());
+                        }
+                    },)+
+                    _ => {}
+                }
+            };
+        }
+        match self.0 {
+            SmallBufRepr::Heap(vec) => f(vec.as_slice()),
+            SmallBufRepr::Inline { mut buf, len } => {
+                dispatch!(
+                    &mut buf[..len], f,
+                    [a], [a, b], [a, b, c], [a, b, c, d],
+                    [a, b, c, d, e], [a, b, c, d, e, g],
+                    [a, b, c, d, e, g, h], [a, b, c, d, e, g, h, i],
+                    [a, b, c, d, e, g, h, i, j], [a, b, c, d, e, g, h, i, j, k],
+                    [a, b, c, d, e, g, h, i, j, k, l], [a, b, c, d, e, g, h, i, j, k, l, m],
+                );
+                let vec = Self(SmallBufRepr::Inline { buf, len }).into_vec();
+                f(vec.as_slice())
+            }
         }
     }
 
@@ -587,3 +628,6 @@ impl<T, const N: usize> FromIterator<T> for SmallBuf<T, N> {
         out
     }
 }
+
+#[cfg(test)]
+mod tests;

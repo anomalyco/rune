@@ -71,42 +71,6 @@ pub type CommandEncoderDescriptor<'a> =
 static NEXT_ENCODER_ID: AtomicU64 = AtomicU64::new(1);
 const INLINE_BIND_GROUP_ENTRIES: usize = 12;
 
-/// Passes a contiguous `&[T]` view of `buf` on the stack when `buf.len() <= 12` (unlike
-/// `SmallBuf::make_slice`, which spills any non-empty inline buffer to the heap), or reuses the
-/// existing heap `Vec` via `into_vec()` when spilled.
-fn with_inline_entries<T, R>(
-    buf: SmallBuf<T, INLINE_BIND_GROUP_ENTRIES>,
-    f: impl FnOnce(&[T]) -> R,
-) -> R {
-    let len = buf.len();
-    if len > INLINE_BIND_GROUP_ENTRIES {
-        let spilled = buf.into_vec();
-        return f(&spilled);
-    }
-    let mut it = buf.into_iter();
-    let mut next = || it.next().expect("SmallBuf length checked");
-    match len {
-        0 => f(&[]),
-        1 => f(&[next()]),
-        2 => f(&[next(), next()]),
-        3 => f(&[next(), next(), next()]),
-        4 => f(&[next(), next(), next(), next()]),
-        5 => f(&[next(), next(), next(), next(), next()]),
-        6 => f(&[next(), next(), next(), next(), next(), next()]),
-        7 => f(&[next(), next(), next(), next(), next(), next(), next()]),
-        8 => f(&[next(), next(), next(), next(), next(), next(), next(), next()]),
-        9 => f(&[next(), next(), next(), next(), next(), next(), next(), next(), next()]),
-        10 => f(&[next(), next(), next(), next(), next(), next(), next(), next(), next(), next()]),
-        11 => f(&[
-            next(), next(), next(), next(), next(), next(), next(), next(), next(), next(), next(),
-        ]),
-        _ => f(&[
-            next(), next(), next(), next(), next(), next(), next(), next(), next(), next(), next(),
-            next(),
-        ]),
-    }
-}
-
 /// Infallible concrete DX12 instance (stores `None` when `d3d12.dll`/`dxgi.dll` cannot load so
 /// `enumerate_adapters` returns `[]` and `request_adapter` returns `NotFound`).
 #[derive(Clone)]
@@ -525,7 +489,7 @@ impl Device {
             };
             raw_entries.push(Dx12BindGroupEntry { binding: entry.binding, resource });
         }
-        let created = with_inline_entries(raw_entries, |entries| {
+        let created = raw_entries.with_slice(|entries| {
             let raw_desc = Dx12BindGroupDescriptor {
                 label: desc.label,
                 layout: &desc.layout.raw,
