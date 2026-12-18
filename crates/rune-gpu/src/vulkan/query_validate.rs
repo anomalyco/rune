@@ -6,6 +6,8 @@
 use core::ops::Range;
 use std::sync::Arc;
 
+use rune_alloc::SmallBuf;
+
 use crate::types::{
     BufferUsages, COPY_BUFFER_ALIGNMENT, Extent3d, Features, IMMEDIATE_DATA_ALIGNMENT,
     ImageSubresourceRange, IndexFormat, QUERY_SET_MAX_QUERIES, QueryType, TextureFormat,
@@ -568,12 +570,18 @@ pub(crate) fn check_resolve_attachment(
     )
 }
 
+/// Inline scratch capacity for render-pass attachment collections (up to 4 color + 1 depth/stencil).
+pub(crate) const INLINE_PASS_ATTACHMENTS: usize = 5;
+
+/// Subresource transition staged during `begin_render_pass` validation and emitted after creation.
+pub(crate) type StagedViewTransition = (VulkanTexture, u32, u32, u32, u32, vk::ImageLayout, bool);
+
 /// Stages a subresource layout transition for an attachment view's backing texture, if owned/known.
 pub(crate) fn stage_view_transition(
     view: &VulkanTextureView,
     layout: vk::ImageLayout,
     preserve_contents: bool,
-    out: &mut Vec<(VulkanTexture, u32, u32, u32, u32, vk::ImageLayout, bool)>,
+    out: &mut SmallBuf<StagedViewTransition, INLINE_PASS_ATTACHMENTS>,
 ) {
     if let Some(tex) = view.texture() {
         // Framebuffers are created with `layers: 1` (single mip, single layer).
@@ -608,7 +616,7 @@ pub(crate) fn stage_transient_view(
     layout: vk::ImageLayout,
     required: vk::ImageAspectFlags,
     stored: vk::ImageAspectFlags,
-    out: &mut Vec<StagedTransient>,
+    out: &mut SmallBuf<StagedTransient, INLINE_PASS_ATTACHMENTS>,
 ) {
     if let Some(tex) = view.inner.texture.as_ref() {
         out.push(StagedTransient {

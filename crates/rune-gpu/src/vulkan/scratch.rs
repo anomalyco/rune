@@ -8,7 +8,7 @@ use crate::vulkan::buffer::{UploadSlab, VulkanBuffer};
 use crate::vulkan::descriptors::{VulkanBindGroup, VulkanTextureView};
 use crate::vulkan::device::{ImageAccessState, VulkanTexture};
 use crate::vulkan::lock_unpoison;
-use crate::vulkan::pipeline::{VulkanComputePipeline, VulkanRenderPipeline};
+use crate::vulkan::pipeline::{ColorAttachmentKey, VulkanComputePipeline, VulkanRenderPipeline};
 use crate::vulkan::query::{QueryStateOp, VulkanQuerySet};
 use crate::vulkan::vk_ffi as vk;
 
@@ -182,6 +182,7 @@ pub(crate) struct VulkanEncoderScratch {
     pub(crate) local_queries: LocalQueriesMap,
     pub(crate) pending_post_pass_transitions: Vec<PostPassTransition>,
     pub(crate) flush_scratch: Vec<PostPassTransition>,
+    pub(crate) pass_color_keys: Vec<Option<ColorAttachmentKey>>,
 }
 
 impl VulkanEncoderScratch {
@@ -234,6 +235,7 @@ impl VulkanEncoderScratch {
             local_queries,
             pending_post_pass_transitions,
             flush_scratch,
+            pass_color_keys,
         } = self;
         uses.clear();
         clear_and_cap_map(local_images);
@@ -241,6 +243,7 @@ impl VulkanEncoderScratch {
         clear_and_cap_map(local_queries);
         clear_and_cap_vec(pending_post_pass_transitions);
         clear_and_cap_vec(flush_scratch);
+        clear_and_cap_vec(pass_color_keys);
     }
 
     #[cfg(test)]
@@ -251,6 +254,7 @@ impl VulkanEncoderScratch {
             && self.local_queries.is_empty()
             && self.pending_post_pass_transitions.is_empty()
             && self.flush_scratch.is_empty()
+            && self.pass_color_keys.is_empty()
     }
 }
 
