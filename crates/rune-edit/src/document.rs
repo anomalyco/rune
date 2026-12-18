@@ -3,6 +3,12 @@
 use super::*;
 
 impl TextEdit {
+    /// Construct a [`TextEdit`] taking ownership of `text` with zero reallocation.
+    ///
+    /// When loading a large non-secure document (`>= 64 KiB`) of known byte length, pre-allocate
+    /// with `String::with_capacity(TextEdit::editing_capacity(len))` before reading so the first
+    /// edit avoids reallocating. [`Drop`] wipes the full capacity including spare headroom; secure
+    /// models ([`Self::secure`]) leave allocation behavior unchanged.
     #[inline]
     pub fn new(text: impl Into<String>) -> TextEdit {
         Self::from_owned(text.into())
@@ -352,7 +358,9 @@ impl TextEdit {
         self.typing = Typing::Inherited;
     }
 
-    /// Replace the whole draft and discard its history, preserving focus and password mode.
+    /// Replace the whole draft and discard its history, preserving focus, password mode, and the
+    /// incoming `String`'s existing capacity (zero-copy ownership transfer; callers loading a large
+    /// known-size document can pre-size it with [`Self::editing_capacity`] before reading).
     /// To replace the whole text as a discrete undo step, use [`Self::replace_text_recorded`]; to shape user input in place, use [`Self::amend_text`].
     #[inline]
     pub fn replace_text(&mut self, text: impl Into<String>) {

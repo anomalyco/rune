@@ -531,7 +531,10 @@ impl TextEdit {
                 let m = &ops[first_mut.expect("single mutating op")];
                 (m.a, m.b - m.a, m.s.len(), fx_hash_splice_pair(self.text.as_bytes(), m.a, m.b, m.s.as_bytes()))
             });
-            let (mut new_text, mut cursor) = (String::with_capacity(new_len), 0usize);
+            let (mut new_text, mut cursor) = (
+                String::with_capacity(self.text_alloc_capacity(new_len)),
+                0usize,
+            );
             for op in ops.iter() {
                 new_text.push_str(&self.text[cursor..op.a]);
                 new_text.push_str(op.s);

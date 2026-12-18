@@ -306,6 +306,82 @@ fn copy_and_hash_str(src: &str, dst: &mut String) -> u64 {
 }
 
 impl TextEdit {
+    /// Recommended `String` capacity (in bytes) for a non-secure [`TextEdit`] holding `len` UTF-8
+    /// bytes of text.
+    ///
+    /// Below `64 KiB`, returns exact-fit `len`. At or above `64 KiB`, adds `max(len / 8, 16 KiB)`
+    /// and rounds up to a `4 KiB` page boundary using checked arithmetic. Whenever `len` fits in
+    /// `isize::MAX` (`String::with_capacity`'s allocation ceiling), the result is clamped to
+    /// `isize::MAX as usize` so spare headroom never recommends an unallocatable capacity; inputs
+    /// above `isize::MAX as usize` saturate at `usize::MAX` without wrapping or panicking.
+    ///
+    /// Callers loading a large document of known length can pre-size their `String` **before**
+    /// reading and pass it to [`TextEdit::new`] or [`TextEdit::replace_text`] with zero-copy
+    /// ownership transfer, avoiding a first-edit reallocation while keeping drop-time wiping
+    /// proportional to the document (`+1.25 MiB` on a `10 MiB` note instead of doubling to
+    /// `20 MiB`). Non-secure edits, undo/redo, and multi-caret rebuilds that must allocate use
+    /// the same sizing rule; secure models ([`Self::secure`]) and full-capacity wiping on
+    /// [`Drop`] are unchanged.
+    ///
+    /// ```
+    /// use rune_edit::TextEdit;
+    /// let cap = TextEdit::editing_capacity(128 * 1024);
+    /// let mut buf = String::with_capacity(cap);
+    /// buf.push_str(&"a".repeat(128 * 1024));
+    /// let edit = TextEdit::new(buf);
+    /// assert_eq!(edit.text.capacity(), cap);
+    /// ```
+    #[inline]
+    pub const fn editing_capacity(len: usize) -> usize {
+        if len < LARGE_SNAPSHOT_SLACK_MIN_LEN {
+            return len;
+        }
+        let eighth = len >> 3;
+        let slack = if eighth > LARGE_SNAPSHOT_SLACK_MIN_BYTES {
+            eighth
+        } else {
+            LARGE_SNAPSHOT_SLACK_MIN_BYTES
+        };
+        let target = len.saturating_add(slack);
+        let cap = match target.checked_next_multiple_of(LARGE_SNAPSHOT_CAP_ALIGN) {
+            Some(aligned) => aligned,
+            None => target,
+        };
+        if len <= isize::MAX as usize && cap > isize::MAX as usize {
+            isize::MAX as usize
+        } else {
+            cap
+        }
+    }
+
+    /// Internal alias for [`Self::editing_capacity`], which already clamps headroom to
+    /// `isize::MAX as usize` whenever `len` fits.
+    #[inline]
+    pub(crate) const fn bounded_editing_capacity(len: usize) -> usize {
+        Self::editing_capacity(len)
+    }
+
+    /// Target allocation capacity for a freshly allocated `self.text` buffer of `len` bytes:
+    /// exact-fit `len` for secure models, [`Self::bounded_editing_capacity`] for non-secure models.
+    #[inline]
+    pub(crate) fn text_alloc_capacity(&self, len: usize) -> usize {
+        if self.secure { len } else { Self::bounded_editing_capacity(len) }
+    }
+
+    /// Reserves proportional `1/8` editing headroom before growing a large non-secure `self.text`
+    /// buffer in place, leaving secure models and already-sufficient capacities untouched.
+    #[inline]
+    pub(crate) fn reserve_for_text_len(&mut self, new_len: usize) {
+        if !self.secure
+            && new_len > self.text.capacity()
+            && new_len >= LARGE_SNAPSHOT_SLACK_MIN_LEN
+            && new_len <= isize::MAX as usize
+        {
+            let target = Self::bounded_editing_capacity(new_len);
+            self.text.reserve_exact(target - self.text.len());
+        }
+    }
+
     /// Builds a read-only view snapshot for `InputSpec` / kit builders, cloning display and
     /// selection state while detaching `history` so `Arc::strong_count(&self.history)` stays `1`
     /// and subsequent edits mutate undo history in place with zero allocations.

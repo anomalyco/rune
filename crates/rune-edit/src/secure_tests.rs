@@ -442,3 +442,198 @@ fn certified_snapshot_hashes_match_xxh64_and_invalidate_on_mutation_or_reallocat
             .is_none()
     );
 }
+
+#[test]
+fn editing_capacity_formula_boundaries_and_overflow() {
+    const CAP_10M: usize = TextEdit::editing_capacity(10 * 1024 * 1024);
+    assert_eq!(CAP_10M, 10 * 1024 * 1024 + 1280 * 1024);
+
+    // Below 64 KiB: exact-fit capacity.
+    for len in [0usize, 1, 64, 4095, 4096, 64 * 1024 - 1] {
+        assert_eq!(
+            TextEdit::editing_capacity(len),
+            len,
+            "len={len} must be exact-fit"
+        );
+    }
+
+    // At or above 64 KiB: len + max(len / 8, 16 KiB), rounded up to 4 KiB.
+    assert_eq!(TextEdit::editing_capacity(64 * 1024), 80 * 1024);
+    assert_eq!(TextEdit::editing_capacity(100 * 1024), 116 * 1024);
+    assert_eq!(TextEdit::editing_capacity(128 * 1024), 144 * 1024);
+    assert_eq!(TextEdit::editing_capacity(128 * 1024 + 1), 148 * 1024);
+    assert_eq!(
+        TextEdit::editing_capacity(1024 * 1024),
+        1024 * 1024 + 128 * 1024
+    );
+    assert_eq!(
+        TextEdit::editing_capacity(10 * 1024 * 1024 + 1),
+        10 * 1024 * 1024 + 1284 * 1024,
+    );
+
+    // Headroom clamps to isize::MAX whenever len fits; inputs past isize::MAX saturate safely.
+    let imax = isize::MAX as usize;
+    let near_imax = (imax / 9) * 8;
+    let mut prev_cap = 0usize;
+    for len in [
+        near_imax - 4096,
+        near_imax,
+        imax - 4096,
+        imax - 1,
+        imax,
+        imax + 1,
+        (usize::MAX / 9) * 8,
+        usize::MAX - 4096,
+        usize::MAX - 4095,
+        usize::MAX - 1,
+        usize::MAX,
+    ] {
+        let cap = TextEdit::editing_capacity(len);
+        assert!(cap >= len, "len={len} must not wrap");
+        assert!(cap >= prev_cap, "len={len} must stay monotonic");
+        if len <= imax {
+            assert!(cap <= imax, "len={len} must stay <= isize::MAX, got {cap}");
+        }
+        prev_cap = cap;
+    }
+    assert_eq!(TextEdit::editing_capacity(near_imax), imax);
+    assert_eq!(TextEdit::editing_capacity(imax - 1), imax);
+    assert_eq!(TextEdit::editing_capacity(imax), imax);
+    assert!(TextEdit::editing_capacity(imax + 1) >= imax + 1);
+    assert_eq!(TextEdit::editing_capacity(usize::MAX), usize::MAX);
+    assert_eq!(TextEdit::bounded_editing_capacity(imax), imax);
+    assert_eq!(TextEdit::bounded_editing_capacity(usize::MAX), usize::MAX);
+}
+
+#[test]
+fn editing_capacity_preserves_ownership_and_bounds_large_non_secure_growth() {
+    // Pre-sized buffer keeps ownership and pointer across construction and in-headroom edit.
+    let len = 256 * 1024;
+    let cap = TextEdit::editing_capacity(len);
+    let mut pre = String::with_capacity(cap);
+    pre.push_str(&"a".repeat(len));
+    let pre_ptr = pre.as_ptr();
+    let mut edit = TextEdit::new(pre);
+    assert_eq!((edit.text.as_ptr(), edit.text.capacity()), (pre_ptr, cap));
+    edit.set_caret(len / 2);
+    edit.insert("x");
+    assert_eq!((edit.text.as_ptr(), edit.text.capacity()), (pre_ptr, cap));
+
+    // Already-spacious buffer stays untouched in `new`, `replace_text`, and an in-headroom edit.
+    let big_cap = len + 512 * 1024;
+    let mut spacious = String::with_capacity(big_cap);
+    spacious.push_str(&"b".repeat(len));
+    let sp_ptr = spacious.as_ptr();
+    edit.replace_text(spacious);
+    assert_eq!(
+        (edit.text.as_ptr(), edit.text.capacity()),
+        (sp_ptr, big_cap)
+    );
+    edit.insert("y");
+    assert_eq!(
+        (edit.text.as_ptr(), edit.text.capacity()),
+        (sp_ptr, big_cap)
+    );
+
+    // Same-length replacement on an exact-fit buffer never reallocates.
+    let exact = "c".repeat(len);
+    let ex_ptr = exact.as_ptr();
+    assert_eq!(exact.capacity(), len);
+    let mut same = TextEdit::new(exact);
+    same.set_selection(10, 11);
+    same.insert("d");
+    assert_eq!((same.text.as_ptr(), same.text.capacity()), (ex_ptr, len));
+
+    // Exact-fit 3 MiB model growing by 1 byte uses proportional +1/8 (384 KiB), not +256 KiB cap or 2x.
+    let three_mib = 3 * 1024 * 1024;
+    let mut large = TextEdit::new("e".repeat(three_mib));
+    assert_eq!(large.text.capacity(), three_mib);
+    large.insert("!");
+    assert_eq!(
+        large.text.capacity(),
+        TextEdit::editing_capacity(three_mib + 1)
+    );
+    assert!(large.text.capacity() < three_mib * 2);
+
+    // Crossing the reserve boundary on repeated appends continues using `editing_capacity`.
+    let chunk = "k".repeat(32 * 1024);
+    let mut growing = TextEdit::new("g".repeat(len));
+    for _ in 0..4 {
+        let prev_cap = growing.text.capacity();
+        growing.insert(&chunk);
+        if growing.text.len() > prev_cap {
+            assert_eq!(
+                growing.text.capacity(),
+                TextEdit::editing_capacity(growing.text.len())
+            );
+        } else {
+            assert_eq!(growing.text.capacity(), prev_cap);
+        }
+    }
+
+    // Single-hunk undo growth reserves `editing_capacity`; subsequent in-place redo/undo keep ptr.
+    let mut hist = TextEdit::new("h".repeat(320 * 1024));
+    hist.set_selection(0, 64 * 1024);
+    hist.insert("");
+    hist.text.shrink_to_fit();
+    assert_eq!(hist.text.capacity(), 256 * 1024);
+    hist.undo();
+    assert_eq!(hist.text.len(), 320 * 1024);
+    assert_eq!(hist.text.capacity(), TextEdit::editing_capacity(320 * 1024));
+    let (h_ptr, h_cap) = (hist.text.as_ptr(), hist.text.capacity());
+    hist.redo();
+    assert_eq!((hist.text.as_ptr(), hist.text.capacity()), (h_ptr, h_cap));
+    hist.undo();
+    assert_eq!((hist.text.as_ptr(), hist.text.capacity()), (h_ptr, h_cap));
+
+    // Multi-caret insert rebuilds via `apply_multi_replace_batch` using `editing_capacity`;
+    // history records it as a single hunk (`history.rs:317`), so undo/redo reuse the allocation.
+    let mut multi = TextEdit::new("m".repeat(len));
+    multi.set_caret(0);
+    assert!(multi.add_caret(len / 2));
+    multi.insert("Z");
+    let multi_cap = TextEdit::editing_capacity(len + 2);
+    assert_eq!(
+        (multi.text.len(), multi.text.capacity()),
+        (len + 2, multi_cap)
+    );
+    let multi_ptr = multi.text.as_ptr();
+    multi.undo();
+    assert_eq!(multi.text.len(), len);
+    assert_eq!(
+        (multi.text.as_ptr(), multi.text.capacity()),
+        (multi_ptr, multi_cap)
+    );
+    multi.redo();
+    assert_eq!(multi.text.len(), len + 2);
+    assert_eq!(
+        (multi.text.as_ptr(), multi.text.capacity()),
+        (multi_ptr, multi_cap)
+    );
+
+    // Genuine multi-hunk undo/redo (disjoint `amend_text` edits) rebuilds with `editing_capacity`.
+    let mut bytes = vec![b'a'; len];
+    bytes[16] = b'b';
+    let orig = String::from_utf8(bytes).expect("ascii");
+    let mut mh = TextEdit::new(orig.clone());
+    mh.set_selection(0, 1);
+    mh.insert("");
+    let mut amended = mh.text.clone();
+    amended.push_str("XYZ");
+    mh.amend_text(amended);
+    let edited = mh.text.clone();
+    assert_eq!(edited.len(), len + 2);
+    assert_eq!(mh.history_len(), (1, 0));
+    assert_eq!(mh.history.undo.back().expect("step").extra.len(), 1);
+    mh.undo();
+    assert_eq!(mh.text, orig);
+    assert_eq!(mh.text.capacity(), TextEdit::editing_capacity(len));
+    mh.redo();
+    assert_eq!(mh.text, edited);
+    assert_eq!(mh.text.capacity(), TextEdit::editing_capacity(len + 2));
+
+    // Secure models remain exact-fit on edit.
+    let mut sec = TextEdit::new("s".repeat(len)).secure();
+    sec.insert("!");
+    assert_eq!(sec.text.capacity(), len + 1);
+}
