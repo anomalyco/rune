@@ -180,6 +180,175 @@ pub(super) fn can_splice_waiting_old_mid(
     !has_packed || waiting_lines <= CLASSIFIED_SPLICE_MAX_NEWLINES
 }
 
+/// Narrows the `FixedWrapCache` invalidation range to the enclosing edited line(s) via
+/// [`layout::rebreak_reuse::snap_wrap_edit`] when splicing pure waiting input rows with no layout
+/// spans, no convergence extension, an empty wrap stage, and a matching byte delta.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_splice_wrap_edit(
+    content: &str,
+    prev_content: Option<&lazy::LazyContent>,
+    old_len: usize,
+    input: bool,
+    old_mid_len: usize,
+    old_mid_waiting: usize,
+    layout_spans_empty: bool,
+    converged_steps: usize,
+    wrap_stage_empty: bool,
+    at: usize,
+    t_old: usize,
+    t_new: usize,
+    delta: isize,
+    edit_old: (usize, usize),
+) -> (usize, usize, usize) {
+    if !(input
+        && old_mid_len > 0
+        && old_mid_waiting == old_mid_len
+        && layout_spans_empty
+        && converged_steps == 0
+        && wrap_stage_empty
+        && t_new <= content.len()
+        && t_old.checked_add_signed(delta) == Some(t_new))
+    {
+        return (at, t_old, t_new);
+    }
+    let narrowed @ (lo, hi_old, hi_new) =
+        layout::rebreak_reuse::snap_wrap_edit(content, at, t_old, t_new, delta, edit_old);
+    if narrowed == (at, t_old, t_new) {
+        return narrowed;
+    }
+    // Verify the retained prefix/suffix bytes inside the packed record match `prev_content` so an
+    // unreported mutation outside `edit_old` falls back to full-record invalidation instead of
+    // leaving stale wrap metrics. In dual-splice step 2 (`Preverified`), `prev_content` still
+    // holds `D0` while `old_len` and `(at, lo, hi_old, t_old)` are in `D1 = D0 + delta1`, so
+    // shifting by `old.len() - old_len` maps strictly past edit 1 back into `D0`.
+    let Some(old) = prev_content else {
+        return (at, t_old, t_new);
+    };
+    let Some(shift) = isize::try_from(old.len())
+        .ok()
+        .and_then(|o| isize::try_from(old_len).ok().and_then(|l| o.checked_sub(l)))
+    else {
+        return (at, t_old, t_new);
+    };
+    let bytes = content.as_bytes();
+    let pre_ok = lo == at
+        || at
+            .checked_add_signed(shift)
+            .zip(lo.checked_add_signed(shift))
+            .is_some_and(|(os, oe)| old.bytes_eq(os..oe, &bytes[at..lo]));
+    let suf_ok = hi_old == t_old
+        || hi_old
+            .checked_add_signed(shift)
+            .zip(t_old.checked_add_signed(shift))
+            .is_some_and(|(os, oe)| old.bytes_eq(os..oe, &bytes[hi_new..t_new]));
+    if pre_ok && suf_ok { narrowed } else { (at, t_old, t_new) }
+}
+
+/// Splits boundary packed waiting run(s) exceeding [`CLASSIFIED_SPLICE_MAX_NEWLINES`] around the
+/// byte edit `e_lo..e_hi` (with replacement `ins_slice`) without mutating `laid`, preserving
+/// untouched prefix/suffix lines as packed waiting runs.
+pub(super) fn maybe_split_large_waiting_for_edit(
+    laid: &ParagraphLayout,
+    e_lo: usize,
+    e_hi: usize,
+    ins_slice: &str,
+    family_features_hash: u64,
+) -> Option<ParagraphLayout> {
+    if e_lo > e_hi
+        || ins_slice.len() > CLASSIFIED_SPLICE_MAX_BYTES
+        || count_newlines(ins_slice.as_bytes()) > CLASSIFIED_SPLICE_MAX_NEWLINES
+    {
+        return None;
+    }
+    let is_oversized = |p: &Paragraph| {
+        !p.is_shaped() && p.is_run() && p.lines as usize > CLASSIFIED_SPLICE_MAX_NEWLINES
+    };
+    let mut out: Option<ParagraphLayout> = None;
+    let h = laid.partition_point_start_byte_le(e_lo).saturating_sub(1);
+    if let Some(rp) = laid.paragraph(h)
+        && is_oversized(rp.raw)
+    {
+        let (rs, re) = (rp.start_byte(), rp.end_byte());
+        let lo = e_lo.clamp(rs, re);
+        let hi = e_hi.clamp(lo, re);
+        out = lazy::split_waiting_run_in_layout(laid, h, lo, hi, CLASSIFIED_SPLICE_MAX_NEWLINES, family_features_hash);
+    }
+    let cur = out.as_ref().unwrap_or(laid);
+    if let Some(last) = cur.partition_point_start_byte_le(e_hi).checked_sub(1)
+        && let Some(rp) = cur.paragraph(last)
+        && is_oversized(rp.raw)
+    {
+        let (rs, re) = (rp.start_byte(), rp.end_byte());
+        let lo = e_lo.clamp(rs, re);
+        let hi = e_hi.clamp(lo, re);
+        if let Some(split) = lazy::split_waiting_run_in_layout(cur, last, lo, hi, CLASSIFIED_SPLICE_MAX_NEWLINES, family_features_hash) {
+            out = Some(split);
+        }
+    }
+    out
+}
+
+/// Attempts to split an oversized packed waiting run touched by a single-splice edit and returns
+/// the narrowed [`ReuseBounds`] when the resulting slice passes [`can_splice_waiting_old_mid`].
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_split_for_single_splice(
+    prev_ref: &ParagraphLayout,
+    spec: &TextInput<'_>,
+    input: bool,
+    max_width: Option<f32>,
+    layout_spans_empty: bool,
+    bounds: ReuseBounds,
+    start_flow: Flow,
+    family_features_hash: u64,
+) -> Option<(ParagraphLayout, ReuseBounds)> {
+    if !input || spec.by_line || !layout_spans_empty || !max_width.is_some_and(|w| w.is_finite() && w > 0.0) {
+        return None;
+    }
+    let content = spec.content;
+    let bytes = content.as_bytes();
+    let new_len = bytes.len();
+    let (e_lo, e_hi) = bounds.edit_old;
+    let e_new_hi = e_hi.checked_add_signed(bounds.byte_delta)?;
+    if e_lo > e_hi || e_lo > e_new_hi || e_new_hi > new_len || !content.is_char_boundary(e_lo) || !content.is_char_boundary(e_new_hi) {
+        return None;
+    }
+    let split = maybe_split_large_waiting_for_edit(prev_ref, e_lo, e_hi, &content[e_lo..e_new_hi], family_features_hash)?;
+    let ps = &split.paragraphs;
+    let h = split.partition_point_start_byte_le(e_lo).saturating_sub(1);
+    let t = split.partition_point_start_byte_le(e_hi);
+    if h >= t || t > ps.len() || !can_splice_waiting_old_mid(spec, input, max_width, &ps[h..t]) {
+        return None;
+    }
+    let at = if h > 0 {
+        let prev_end = split.paragraph(h - 1)?.end_byte();
+        let next_start = split.paragraph_start_byte(h)?;
+        if prev_end >= new_len || next_start > new_len || !content.is_char_boundary(prev_end) || !content.is_char_boundary(next_start) || next_line_start(bytes, prev_end) != next_start {
+            return None;
+        }
+        next_start
+    } else {
+        0
+    };
+    let dirty_end = if t < ps.len() {
+        let tp = split.paragraph(t)?;
+        let t_new = tp.start_byte().checked_add_signed(bounds.byte_delta)?;
+        let t_end_new = tp.end_byte().checked_add_signed(bounds.byte_delta)?;
+        if t_new < 1 || t_new > new_len || t_end_new > new_len || bytes[t_new - 1] != b'\n' || !content.is_char_boundary(t_new) || !content.is_char_boundary(t_end_new) {
+            return None;
+        }
+        let sep = if t_new >= 2 && bytes.get(t_new - 2) == Some(&b'\r') { 2 } else { 1 };
+        t_new.checked_sub(sep)?
+    } else {
+        new_len
+    };
+    if dirty_end < at || !content.is_char_boundary(dirty_end) {
+        return None;
+    }
+    let entering = t.checked_sub(1).map_or(start_flow, |i| ps[i].flow());
+    Some((split, ReuseBounds { head_len: h, tail_start: t, byte_delta: bounds.byte_delta, entering, certified: bounds.certified, edit_old: bounds.edit_old }))
+}
+
 pub(super) struct SplicedLazyCtx<'a, 'b> {
     pub(super) spec: &'a TextInput<'b>,
     pub(super) scale: f32,

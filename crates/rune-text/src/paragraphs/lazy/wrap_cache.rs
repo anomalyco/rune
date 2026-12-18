@@ -35,6 +35,8 @@ pub(in crate::paragraphs) use rebreak::{
     take_wrap_cache_run_digest_hits, take_wrap_cache_run_rehashes,
 };
 #[cfg(test)]
+pub(in crate::paragraphs) use rows::take_row_chunk_allocs;
+#[cfg(test)]
 use stage::take_wrap_cache_merge_peak_bytes;
 
 /// Maximum source-line byte length stored in a packed [`FixedWrapRow`] (`14` bits).

@@ -15,6 +15,7 @@ mod fixed_wrap;
 mod fixed_wrap_bounds;
 mod latin1;
 mod split;
+pub(super) use split::split_waiting_run_in_layout;
 mod wrap_cache;
 #[cfg(test)]
 mod wrap_cache_tests;
@@ -40,8 +41,8 @@ pub(in crate::paragraphs) use wrap_cache::{
 };
 #[cfg(test)]
 pub(in crate::paragraphs) use wrap_cache::{
-    take_wrap_cache_row_hits, take_wrap_cache_row_misses, take_wrap_cache_run_digest_hits,
-    take_wrap_cache_run_rehashes,
+    take_row_chunk_allocs, take_wrap_cache_row_hits, take_wrap_cache_row_misses,
+    take_wrap_cache_run_digest_hits, take_wrap_cache_run_rehashes,
 };
 
 /// What shapes the paragraphs a long paste left waiting ([`TextSystem::fill_paragraphs`]). A
