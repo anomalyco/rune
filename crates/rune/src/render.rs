@@ -44,7 +44,7 @@ mod image_tests;
 mod image_residency_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "render/image_upload_offthread_tests.rs"]
-mod image_upload_offthread_tests;
+pub(crate) mod image_upload_offthread_tests;
 #[cfg(all(test, feature = "media"))]
 #[path = "render/native_surface_tests.rs"]
 mod native_surface;

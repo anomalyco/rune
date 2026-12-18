@@ -578,7 +578,8 @@ impl Host {
             self.rest_step(RestEvent::Unseen);
             #[cfg(target_os = "macos")]
             self.shrink_macos_unseen_drawable();
-            if !self.launcher() && !rune_image::gpu_budget_active() {
+            if close::should_drop_images_on_unseen(self.launcher(), rune_image::gpu_budget_active())
+            {
                 self.app.rt_mut().drop_images();
             }
             return;
