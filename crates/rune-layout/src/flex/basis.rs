@@ -9,7 +9,7 @@ use crate::scratch::{
 use crate::solver::aspect::resolve_flex_child_sizing;
 use crate::solver::{LayoutSolver, StepOutcome};
 use crate::store::SlotId;
-use crate::types::{AlignItemsKeyword, AlignSelf, BoxSizing, LayoutOutput, SizingMode};
+use crate::types::{AlignItemsKeyword, AlignSelf, BoxSizing, LayoutOutput, RunMode, SizingMode};
 
 use super::{AlgoConstants, BaseWait, FlexResumeState, FlexStep, measure_input};
 
@@ -326,7 +326,9 @@ pub(super) fn try_resolve_container_main_sync(
         }
         _ => return false,
     };
-    commit_outer_main(&mut s.constants, raw_outer);
+    let clamp_bounds =
+        !(s.input.run_mode == RunMode::ComputeSize && s.input.sizing_mode == SizingMode::ContentSize);
+    commit_outer_main(&mut s.constants, raw_outer, clamp_bounds);
     true
 }
 
@@ -350,12 +352,15 @@ fn longest_line_basis(sc: &SolverScratch, lb: usize, le: usize, dir: crate::type
 }
 
 #[inline]
-fn commit_outer_main(c: &mut AlgoConstants, raw_outer: f32) {
+fn commit_outer_main(c: &mut AlgoConstants, raw_outer: f32, clamp_bounds: bool) {
     let dir = c.dir;
     let main_inset = c.content_box_inset.main_axis_sum(dir);
-    let outer = raw_outer
-        .maybe_clamp(c.min_size.main_axis(dir), c.max_size.main_axis(dir))
-        .max(main_inset - c.scrollbar_gutter.main_axis(dir));
+    let outer = if clamp_bounds {
+        raw_outer.maybe_clamp(c.min_size.main_axis(dir), c.max_size.main_axis(dir))
+    } else {
+        raw_outer
+    }
+    .max(main_inset - c.scrollbar_gutter.main_axis(dir));
     let inner = (outer - main_inset).max(0.0);
     c.container_size.set_main_axis(dir, outer);
     c.inner_container_size.set_main_axis(dir, inner);
@@ -435,7 +440,9 @@ pub(super) fn recompute_container_main_after_remeasure(
             main_size + main_inset
         }
     };
-    commit_outer_main(&mut s.constants, raw_outer);
+    let clamp_bounds =
+        !(s.input.run_mode == RunMode::ComputeSize && s.input.sizing_mode == SizingMode::ContentSize);
+    commit_outer_main(&mut s.constants, raw_outer, clamp_bounds);
 }
 
 pub(super) fn step_container_main_size(
@@ -447,13 +454,15 @@ pub(super) fn step_container_main_size(
     let dir = c.dir;
     let main_axis = dir_main_axis(dir);
     let line_end = s.line_end;
+    let clamp_bounds =
+        !(s.input.run_mode == RunMode::ComputeSize && s.input.sizing_mode == SizingMode::ContentSize);
     loop {
         let FlexStep::ContainerMain { li, i, main_size, waiting, pending_cross_known } = &mut s.step else {
             unreachable!()
         };
         if *li >= line_end {
             let raw = *main_size + c.content_box_inset.main_axis_sum(dir);
-            commit_outer_main(&mut s.constants, raw);
+            commit_outer_main(&mut s.constants, raw, clamp_bounds);
             return None;
         }
         let line = solver.store.scratch.flex_lines[*li as usize];

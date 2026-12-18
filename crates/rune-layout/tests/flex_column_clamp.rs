@@ -331,3 +331,314 @@ fn remeasured_column_preserves_zero_basis_sibling_content_height() {
     approx(st.box_layout(sib).h, 20.0);
     approx(st.box_layout(lane).h, 116.0);
 }
+
+fn build_unbreakable_face(
+    st: &mut LayoutStore,
+    flex_shrink: f32,
+    min_height: Option<f32>,
+) -> SlotId {
+    let para = add_node(
+        st,
+        10,
+        PARA_IDX,
+        LayoutStyle::rune_base(FlexDirection::Row),
+        Some(1),
+        &[],
+    );
+    let wide = add_node(st, 12, 12, fixed_style(600.0, 40.0), None, &[]);
+    let mut body_s = LayoutStyle::rune_base(FlexDirection::Column);
+    body_s.set_width(percent(1.0));
+    body_s.set_flex_shrink(1.0);
+    body_s.set_min_width(length(0.0));
+    let body = add_node(st, 9, 9, body_s, None, &[para, wide]);
+    let marker = add_node(st, 8, 8, fixed_style(20.0, 16.0), None, &[]);
+    let mut row_s = LayoutStyle::rune_base(FlexDirection::Row);
+    row_s.set_width(percent(1.0));
+    let row = add_node(st, 7, 7, row_s, None, &[marker, body]);
+    let mut md_s = LayoutStyle::rune_base(FlexDirection::Column);
+    md_s.set_width(percent(1.0));
+    let md = add_node(st, 6, 6, md_s, None, &[row]);
+    let mut face_s = LayoutStyle::rune_base(FlexDirection::Column);
+    face_s.set_max_width(percent(1.0));
+    face_s.set_flex_shrink(flex_shrink);
+    if let Some(mh) = min_height {
+        face_s.set_min_height(length(mh));
+    }
+    face_s.set_pad_left(12.0);
+    face_s.set_pad_right(12.0);
+    face_s.set_pad_top(8.0);
+    face_s.set_pad_bottom(8.0);
+    add_node(st, 5, 5, face_s, None, &[md])
+}
+
+#[test]
+fn overflow_hidden_preserves_min_content_size() {
+    let run_ov = |ov_x: Overflow, ov_y: Overflow, avail: Size<AvailableSpace>| {
+        let mut s = LayoutStore::new();
+        s.begin_commit();
+        let inner = add_node(&mut s, 3, 2, fixed_style(600.0, 40.0), None, &[]);
+        let mut sc_s = LayoutStyle::rune_base(FlexDirection::Column);
+        sc_s.set_padding_all(4.0);
+        sc_s.set_border([1.0, 1.0, 1.0, 1.0]);
+        sc_s.set_overflow(ov_x, ov_y);
+        sc_s.set_scrollbar_width(12.0);
+        let sc = add_node(&mut s, 2, 1, sc_s, None, &[inner]);
+        let mut root_s = LayoutStyle::rune_base(FlexDirection::Column);
+        root_s.set_align_items(AlignItems::FLEX_START);
+        let root = add_node(&mut s, 1, 0, root_s, None, &[sc]);
+        s.finish_flatten();
+        s.compute_layout(root, avail, def_leaf);
+        s.box_layout(sc)
+    };
+
+    let hidden_x = run_ov(
+        Overflow::Hidden,
+        Overflow::Hidden,
+        Size::new(AvailableSpace::MinContent, AvailableSpace::MaxContent),
+    );
+    approx(hidden_x.w, 610.0);
+    approx(hidden_x.h, 50.0);
+
+    let hidden_y = run_ov(
+        Overflow::Hidden,
+        Overflow::Hidden,
+        Size::new(AvailableSpace::MaxContent, AvailableSpace::MinContent),
+    );
+    approx(hidden_y.w, 610.0);
+    approx(hidden_y.h, 50.0);
+
+    let scroll_y_min_x = run_ov(
+        Overflow::Hidden,
+        Overflow::Scroll,
+        Size::new(AvailableSpace::MinContent, AvailableSpace::MaxContent),
+    );
+    approx(scroll_y_min_x.w, 622.0);
+    approx(scroll_y_min_x.h, 50.0);
+
+    let scroll_y_min_y = run_ov(
+        Overflow::Hidden,
+        Overflow::Scroll,
+        Size::new(AvailableSpace::MaxContent, AvailableSpace::MinContent),
+    );
+    approx(scroll_y_min_y.w, 622.0);
+    approx(scroll_y_min_y.h, 10.0);
+}
+
+#[test]
+fn no_extra_remeasure_probe_when_cross_width_matches_or_fits_max_width() {
+    let run_leaf = |raw_w: f32| {
+        let mut st = LayoutStore::new();
+        st.begin_commit();
+        let mut leaf_s = LayoutStyle::rune_base(FlexDirection::Row);
+        leaf_s.set_max_width(length(200.0));
+        let leaf = add_node(&mut st, 2, 1, leaf_s, Some(1), &[]);
+        let mut lane_s = LayoutStyle::rune_base(FlexDirection::Column);
+        lane_s.set_size(Size::new(length(300.0), length(200.0)));
+        lane_s.set_align_items(AlignItems::END);
+        let lane = add_node(&mut st, 1, 0, lane_s, None, &[leaf]);
+        st.finish_flatten();
+
+        let mut compute_probes = 0usize;
+        let mut clamped_main_probes = 0usize;
+        st.compute_layout(lane, Size::MAX_CONTENT, |inp, ctx, s| {
+            if ctx == Some(1) && inp.run_mode == RunMode::ComputeSize {
+                compute_probes += 1;
+                if inp.known_dimensions.width.is_some() {
+                    clamped_main_probes += 1;
+                }
+            }
+            compute_leaf_layout(inp, s, |known, _| {
+                if ctx != Some(1) {
+                    return Size::ZERO;
+                }
+                Size::new(
+                    known.width.unwrap_or(raw_w),
+                    if known.width.is_some() { 80.0 } else { 20.0 },
+                )
+            })
+        });
+        (compute_probes, clamped_main_probes, st.box_layout(leaf))
+    };
+
+    for raw_w in [150.0, 200.0] {
+        let (probes, clamped, bx) = run_leaf(raw_w);
+        assert!(
+            probes <= 2,
+            "raw_w={raw_w}: expected <= 2 probes, got {probes}"
+        );
+        assert_eq!(
+            clamped, 0,
+            "raw_w={raw_w}: unexpected clamped main re-measure"
+        );
+        approx(bx.w, raw_w);
+        approx(bx.h, 20.0);
+    }
+
+    let (_, clamped_over, bx_over) = run_leaf(250.0);
+    assert!(clamped_over > 0);
+    approx(bx_over.w, 200.0);
+    approx(bx_over.h, 80.0);
+
+    let run_container = |wide_w: f32| {
+        let mut st = LayoutStore::new();
+        st.begin_commit();
+        let para = add_node(
+            &mut st,
+            10,
+            PARA_IDX,
+            LayoutStyle::rune_base(FlexDirection::Row),
+            Some(1),
+            &[],
+        );
+        let wide = add_node(&mut st, 12, 12, fixed_style(wide_w, 40.0), None, &[]);
+        let mut body_s = LayoutStyle::rune_base(FlexDirection::Column);
+        body_s.set_width(percent(1.0));
+        body_s.set_flex_shrink(1.0);
+        body_s.set_min_width(length(0.0));
+        let body = add_node(&mut st, 9, 9, body_s, None, &[para, wide]);
+        let marker = add_node(&mut st, 8, 8, fixed_style(20.0, 16.0), None, &[]);
+        let mut row_s = LayoutStyle::rune_base(FlexDirection::Row);
+        row_s.set_width(percent(1.0));
+        let row = add_node(&mut st, 7, 7, row_s, None, &[marker, body]);
+        let mut face_s = LayoutStyle::rune_base(FlexDirection::Column);
+        face_s.set_max_width(percent(1.0));
+        face_s.set_pad_left(12.0);
+        face_s.set_pad_right(12.0);
+        face_s.set_pad_top(8.0);
+        face_s.set_pad_bottom(8.0);
+        let face = add_node(&mut st, 5, 5, face_s, None, &[row]);
+        let mut lane_s = LayoutStyle::rune_base(FlexDirection::Column);
+        lane_s.set_width(length(295.0));
+        lane_s.set_align_items(AlignItems::END);
+        let lane = add_node(&mut st, 4, 4, lane_s, None, &[face]);
+        st.finish_flatten();
+
+        let mut probes = 0usize;
+        st.compute_layout(lane, Size::MAX_CONTENT, |inp, ctx, s| {
+            if ctx == Some(PARA_IDX as usize) && inp.run_mode == RunMode::ComputeSize {
+                probes += 1;
+            }
+            compute_leaf_layout(inp, s, |_, _| {
+                if ctx == Some(PARA_IDX as usize) {
+                    Size::new(40.0, 20.0)
+                } else {
+                    Size::ZERO
+                }
+            })
+        });
+        (probes, st.box_layout(face))
+    };
+
+    let (probes_under, _) = run_container(200.0);
+    let (probes_exact, face_exact) = run_container(251.0);
+    approx(face_exact.w, 295.0);
+    assert_eq!(probes_exact, probes_under);
+}
+
+#[test]
+fn remeasured_column_updates_unstretched_aspect_ratio_sibling_width() {
+    let mut st = LayoutStore::new();
+    st.begin_commit();
+    let mut face_s = LayoutStyle::rune_base(FlexDirection::Row);
+    face_s.set_max_width(length(200.0));
+    let face = add_node(&mut st, 2, 1, face_s, Some(1), &[]);
+
+    let mut sib_s = LayoutStyle::rune_base(FlexDirection::Row);
+    sib_s.set_flex_basis(length(0.0));
+    sib_s.set_flex_grow(1.0);
+    sib_s.set_flex_shrink(1.0);
+    sib_s.set_min_height(length(0.0));
+    sib_s.set_aspect_ratio(Some(0.5));
+    let sib = add_node(&mut st, 3, 2, sib_s, Some(1), &[]);
+
+    let mut lane_s = LayoutStyle::rune_base(FlexDirection::Column);
+    lane_s.set_size(Size::new(length(295.0), length(200.0)));
+    lane_s.set_align_items(AlignItems::END);
+    let lane = add_node(&mut st, 1, 0, lane_s, None, &[face, sib]);
+    st.finish_flatten();
+
+    st.compute_layout(lane, Size::MAX_CONTENT, |inp, ctx, s| {
+        compute_leaf_layout(inp, s, |known, _| {
+            if ctx != Some(1) {
+                return Size::ZERO;
+            }
+            if let Some(w) = known.width {
+                Size::new(w, 80.0)
+            } else {
+                Size::new(400.0, 20.0)
+            }
+        })
+    });
+
+    let fl = st.box_layout(face);
+    let sl = st.box_layout(sib);
+    approx(fl.w, 200.0);
+    approx(fl.h, 80.0);
+    approx(sl.h, 120.0);
+    approx(sl.w, 60.0);
+    approx(sl.x, 235.0);
+}
+
+#[test]
+fn remeasured_shrinkable_child_keeps_new_content_minimum_height() {
+    // Container with `min-height: auto` and `flex-shrink: 1` must keep its wrapped 96 px minimum
+    // rather than shrinking to the stale pre-clamp 73 px minimum or container height.
+    let mut st = LayoutStore::new();
+    st.begin_commit();
+    let face = build_unbreakable_face(&mut st, 1.0, None);
+    let mut lane_s = LayoutStyle::rune_base(FlexDirection::Column);
+    lane_s.set_size(Size::new(length(295.0), length(60.0)));
+    lane_s.set_align_items(AlignItems::END);
+    let lane = add_node(&mut st, 4, 4, lane_s, None, &[face]);
+    st.finish_flatten();
+    st.compute_layout(lane, Size::MAX_CONTENT, measure_bubble(false));
+    approx(st.box_layout(face).h, 96.0);
+
+    // Explicit `min-height: 0` still permits shrinking.
+    let mut st_zero = LayoutStore::new();
+    st_zero.begin_commit();
+    let face_zero = build_unbreakable_face(&mut st_zero, 1.0, Some(0.0));
+    let mut lane_zero_s = LayoutStyle::rune_base(FlexDirection::Column);
+    lane_zero_s.set_size(Size::new(length(295.0), length(60.0)));
+    lane_zero_s.set_align_items(AlignItems::END);
+    let lane_zero = add_node(&mut st_zero, 4, 4, lane_zero_s, None, &[face_zero]);
+    st_zero.finish_flatten();
+    st_zero.compute_layout(lane_zero, Size::MAX_CONTENT, measure_bubble(false));
+    approx(st_zero.box_layout(face_zero).h, 60.0);
+
+    // Leaf whose initial `resolved_minimum_main_size` was deferred (`NaN`) uses its clamped
+    // `MinContent` height (80 px when fixed, or 30 px when `MinContent < MaxContent`).
+    for (lane_h, min_h, expected_h) in [(100.0, 80.0, 80.0), (70.0, 30.0, 30.0)] {
+        let mut lst = LayoutStore::new();
+        lst.begin_commit();
+        let mut leaf_s = LayoutStyle::rune_base(FlexDirection::Row);
+        leaf_s.set_max_width(length(200.0));
+        leaf_s.set_flex_shrink(1.0);
+        let leaf = add_node(&mut lst, 2, 1, leaf_s, Some(1), &[]);
+        let sib = add_node(&mut lst, 3, 2, fixed_style(50.0, 50.0), None, &[]);
+        let mut ls = LayoutStyle::rune_base(FlexDirection::Column);
+        ls.set_size(Size::new(length(300.0), length(lane_h)));
+        ls.set_align_items(AlignItems::END);
+        let root = add_node(&mut lst, 1, 0, ls, None, &[leaf, sib]);
+        lst.finish_flatten();
+        lst.compute_layout(root, Size::MAX_CONTENT, |inp, ctx, s| {
+            compute_leaf_layout(inp, s, |known, avail| {
+                if ctx != Some(1) {
+                    return Size::ZERO;
+                }
+                let w = known.width.unwrap_or(400.0);
+                let h = if known.width.is_some() {
+                    if avail.height == AvailableSpace::MinContent {
+                        min_h
+                    } else {
+                        80.0
+                    }
+                } else {
+                    20.0
+                };
+                Size::new(w, h)
+            })
+        });
+        approx(lst.box_layout(leaf).h, expected_h);
+    }
+}

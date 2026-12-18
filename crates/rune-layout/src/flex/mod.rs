@@ -58,11 +58,12 @@ pub(super) enum BaseWait {
     MinContent,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum HypCrossWait {
     None,
     Cross,
     ReMeasureMain,
+    ReMeasureMin(f32),
 }
 
 #[derive(Debug, Clone)]
@@ -225,12 +226,15 @@ pub(crate) fn enter_flex(
     let mut styled_known = inputs.known_dimensions.or(mm_def.or(clamped_style).maybe_max(pb_sum));
     if inputs.run_mode == RunMode::ComputeSize {
         let overflow = st.overflow();
+        // Only `Overflow::Scroll` axes collapse on `MinContent` probes (`Overflow` has no `Auto`
+        // variant here); `Overflow::Hidden` and `Clip` keep their intrinsic `min-content` size,
+        // while zero automatic minimum size stays handled by `overflow_auto_min`.
         let scroll_min_x = styled_known.width.is_none()
             && inputs.available_space.width == AvailableSpace::MinContent
-            && overflow.x.is_scroll_container();
+            && overflow.x == Overflow::Scroll;
         let scroll_min_y = styled_known.height.is_none()
             && inputs.available_space.height == AvailableSpace::MinContent
-            && overflow.y.is_scroll_container();
+            && overflow.y == Overflow::Scroll;
         if scroll_min_x || scroll_min_y {
             let raw_sw = st.scrollbar_width();
             let sw = if raw_sw.is_finite() { raw_sw.max(0.0) } else { 0.0 };
@@ -418,26 +422,17 @@ pub(crate) fn step_flex(
                 if let Some(push) = flexible::step_resolve_flexible_lengths(solver, s, &mut child_out) {
                     return push;
                 }
-                if s.cross_remeasured {
-                    s.step = FlexStep::Baselines {
-                        li: s.line_base,
-                        i: 0,
-                        waiting: false,
-                        line_checked: false,
-                    };
+                let first_i = if s.line_base < s.line_end {
+                    solver.store.scratch.flex_lines[s.line_base as usize].start
                 } else {
-                    let first_i = if s.line_base < s.line_end {
-                        solver.store.scratch.flex_lines[s.line_base as usize].start
-                    } else {
-                        0
-                    };
-                    s.step = FlexStep::HypCross {
-                        li: s.line_base,
-                        i: first_i,
-                        wait: HypCrossWait::None,
-                        any_main_changed: false,
-                    };
-                }
+                    0
+                };
+                s.step = FlexStep::HypCross {
+                    li: s.line_base,
+                    i: first_i,
+                    wait: HypCrossWait::None,
+                    any_main_changed: false,
+                };
             }
             FlexStep::HypCross { .. } => {
                 if let Some(push) = flexible::step_hypothetical_cross_size(solver, s, &mut child_out) {
@@ -447,7 +442,7 @@ pub(crate) fn step_flex(
                     FlexStep::HypCross { any_main_changed, .. } => *any_main_changed,
                     _ => unreachable!(),
                 };
-                if any_main_changed {
+                if !s.cross_remeasured && any_main_changed {
                     s.cross_remeasured = true;
                     if s.input.known_dimensions.main_axis(s.constants.dir).is_none() {
                         basis::recompute_container_main_after_remeasure(solver, s);
@@ -474,6 +469,14 @@ pub(crate) fn step_flex(
                     return push;
                 }
                 let (lb, le) = (s.line_base as usize, s.line_end as usize);
+                // Match `fast_col`, `fast_row`, and `leaf`: `ContentSize` probes report
+                // unclamped content cross size so callers clamp once and detect narrowing.
+                if s.input.run_mode == RunMode::ComputeSize
+                    && s.input.sizing_mode == SizingMode::ContentSize
+                {
+                    s.constants.min_size = Size::NONE;
+                    s.constants.max_size = Size::NONE;
+                }
                 let total_line_cross = {
                     let sc = &mut solver.store.scratch;
                     let (items, lines) = (&mut sc.flex_items, &mut sc.flex_lines[lb..le]);
