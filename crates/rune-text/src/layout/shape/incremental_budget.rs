@@ -126,7 +126,11 @@ pub(super) fn plan_insert(
         let smaller = usize::from(len1 < len0);
         let survivor = 1 - smaller;
         let survivor_len = slots[survivor].map_or(0, |s| s.len);
-        if survivor_len.saturating_add(new_len) > MAX_INCR_TEXT_BYTES {
+        // Always evict a borrower (> fair share) before a fair-share sibling so an idle borrower
+        // cannot force two alternating fair-share fields to keep evicting each other.
+        if survivor_len > INCR_SLOT_FAIR_BYTES
+            || survivor_len.saturating_add(new_len) > MAX_INCR_TEXT_BYTES
+        {
             (survivor, false)
         } else {
             (smaller, false)
@@ -243,5 +247,29 @@ impl IncrementalEditCache {
             self.slots[slot_idx] = None;
         }
         avail
+    }
+
+    /// Drops any slot owned by `model_id` or `prev_layout_id` and refreshes `rune.text.caches`.
+    pub(super) fn release_owned(
+        &mut self,
+        model_id: Option<u64>,
+        prev_layout_id: Option<super::LayoutId>,
+    ) {
+        if model_id.is_none() && prev_layout_id.is_none() {
+            return;
+        }
+        let mut dropped = false;
+        for slot in &mut self.slots {
+            if slot.as_ref().is_some_and(|sl| {
+                (model_id.is_some() && sl.model_id == model_id)
+                    || prev_layout_id.is_some_and(|id| sl.layout_id == id)
+            }) {
+                *slot = None;
+                dropped = true;
+            }
+        }
+        if dropped {
+            self.sync_gauge();
+        }
     }
 }
