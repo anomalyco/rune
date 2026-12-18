@@ -239,6 +239,7 @@ pub const UIA_TextChildPatternId: UIA_PATTERN_ID = 10029i32;
 pub const UIA_TextControlTypeId: UIA_CONTROLTYPE_ID = 50020i32;
 pub const UIA_TextPattern2Id: UIA_PATTERN_ID = 10024i32;
 pub const UIA_TextPatternId: UIA_PATTERN_ID = 10014i32;
+pub const UIA_ThumbControlTypeId: UIA_CONTROLTYPE_ID = 50027i32;
 pub const UIA_TogglePatternId: UIA_PATTERN_ID = 10015i32;
 pub const UIA_ToggleToggleStatePropertyId: UIA_PROPERTY_ID = 30086i32;
 pub const UIA_ToolBarControlTypeId: UIA_CONTROLTYPE_ID = 50021i32;

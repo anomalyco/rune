@@ -571,3 +571,40 @@ fn structure_changed_handles_nested_subtrees_visibility_reparent_and_raise_with(
     assert_eq!(seen, vec![(StructureChangeType_ChildrenInvalidated, None)]);
     assert_eq!(seen_simple, 1);
 }
+
+#[test]
+fn separator_splitter_and_list_marker_uia_control_types_and_aria_roles() {
+    use core::mem::ManuallyDrop;
+    use rune_core::com::BStr;
+    use rune_win32::Win32::System::Variant::VT_BSTR;
+    use crate::Action;
+
+    let as_str = |v: &ComVariant| {
+        assert_eq!(v.vt(), VT_BSTR);
+        // SAFETY: `vt()` was verified to be `VT_BSTR`; `ManuallyDrop` borrows without freeing.
+        let bstr = ManuallyDrop::new(unsafe { BStr::from_raw(v.as_raw().Anonymous.Anonymous.Anonymous.bstrVal) });
+        bstr.to_string_lossy()
+    };
+
+    let mut root = Node::new(Role::Window);
+    root.set_children(vec![NodeId(1), NodeId(2), NodeId(3)]);
+    let static_sep = Node::new(Role::Splitter);
+    let mut focus_sep = Node::new(Role::Splitter);
+    focus_sep.add_action(Action::Focus);
+    focus_sep.set_numeric_value(0.5);
+    let mut marker = Node::new(Role::ListMarker);
+    marker.set_label("1.");
+
+    let ctx = make_context(
+        vec![(NodeId(0), root), (NodeId(1), static_sep), (NodeId(2), focus_sep), (NodeId(3), marker)],
+        NodeId(0),
+    );
+    assert_eq!(as_i32(&get_prop(&ctx, NodeId(1), UIA_ControlTypePropertyId)), UIA_SeparatorControlTypeId);
+    assert_eq!(as_str(&get_prop(&ctx, NodeId(1), UIA_AriaRolePropertyId)), "separator");
+    assert_eq!(as_i32(&get_prop(&ctx, NodeId(2), UIA_ControlTypePropertyId)), UIA_ThumbControlTypeId);
+    assert_eq!(as_str(&get_prop(&ctx, NodeId(2), UIA_AriaRolePropertyId)), "separator");
+    // SAFETY: in-process COM provider call in unit test.
+    assert!(unsafe { test_client::get_pattern_provider(&simple(&ctx, NodeId(2)), UIA_RangeValuePatternId) }.unwrap().is_some());
+    assert_eq!(as_i32(&get_prop(&ctx, NodeId(3), UIA_ControlTypePropertyId)), UIA_TextControlTypeId);
+    assert_eq!(get_prop(&ctx, NodeId(3), UIA_AriaRolePropertyId).vt(), VT_EMPTY);
+}

@@ -9,6 +9,9 @@
       ]
     },
     {
+      "role": "splitter"
+    },
+    {
       "key": "keys",
       "name": "Ctrl K",
       "role": "group"

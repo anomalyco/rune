@@ -473,6 +473,7 @@ fn consts0() {
     check_val!(Win32::UI::Accessibility::UIA_TextControlTypeId);
     check_val!(Win32::UI::Accessibility::UIA_TextPattern2Id);
     check_val!(Win32::UI::Accessibility::UIA_TextPatternId);
+    check_val!(Win32::UI::Accessibility::UIA_ThumbControlTypeId);
     check_val!(Win32::UI::Accessibility::UIA_TogglePatternId);
     check_val!(Win32::UI::Accessibility::UIA_ToggleToggleStatePropertyId);
     check_val!(Win32::UI::Accessibility::UIA_ToolBarControlTypeId);

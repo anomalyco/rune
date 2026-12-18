@@ -11,8 +11,8 @@ use crate::LiveRegion;
     Button,
     /// Decorative icon: `Role::Image` when labelled or keyed, omitted otherwise.
     Icon,
-    /// Separator: `Role::Splitter` when pressable, focusable, labelled, or keyed; omitted when
-    /// bare so purely decorative unlabelled hairlines stay out of the tree.
+    /// Optional separator grip (such as `sidebar-grip`): `Role::Splitter` when pressable,
+    /// focusable, labelled, or keyed; omitted when bare.
     Separator,
     /// Wrapper around a text field: kept as a group when keyed, omitted otherwise.
     TextBoxWrapper,
@@ -149,7 +149,7 @@ impl RoleSpec {
     RoleSpec::role("gridcell", Role::GridCell).aria_container(),
     RoleSpec::role("code", Role::Code).aria_container(),
     RoleSpec::role("columnheader", Role::ColumnHeader).aria_container(),
-    RoleSpec::new("separator", AkRole::Separator).aria_container(),
+    RoleSpec::role("separator", Role::Splitter).aria_container(),
     RoleSpec::role("tablist", Role::TabList).aria_container(),
     RoleSpec::role("segment", Role::RadioButton).warn_nameless(),
     RoleSpec::role("window", Role::Window),
