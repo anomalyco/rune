@@ -74,12 +74,15 @@ impl TextEdit {
                     at + len,
                     with.as_bytes(),
                 );
+                if let Some(new_len) = (self.text.len() - len).checked_add(with.len()) {
+                    self.reserve_for_text_len(new_len);
+                }
                 self.text.replace_range(at..at + len, with);
                 self.content_rev.bump_splice(prev_hash, new_hash, at, len, with.len(), self.text.len());
             }
             self.shift_display_transforms_for_restore((at, len, with.len()), &change.shifts, reverse);
         } else {
-            let new_text = change.apply_to(&self.text, reverse);
+            let new_text = change.apply_to(&self.text, reverse, !self.secure);
             crate::wipe(&mut self.text);
             self.text = new_text;
             self.content_rev.bump();

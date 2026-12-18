@@ -493,7 +493,7 @@ fn chain_holds(doc: &str, undo: &[Step], redo: &[Step]) -> bool {
                     *text = next;
                 }
             } else {
-                let next_text = c.apply_to(&text, back);
+                let next_text = c.apply_to(&text, back, false);
                 wipe(&mut text);
                 *text = next_text;
             }

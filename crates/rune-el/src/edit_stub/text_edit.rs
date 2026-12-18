@@ -86,6 +86,29 @@ impl Drop for TextEdit {
 impl TextEdit {
     pub const MAX_HISTORY_STEPS: usize = 128;
 
+    /// Recommended `String` capacity (in bytes) for a non-secure `TextEdit` holding `len` UTF-8
+    /// bytes, mirroring `rune_edit::TextEdit::editing_capacity` when `text-edit` is disabled.
+    #[inline]
+    pub const fn editing_capacity(len: usize) -> usize {
+        const MIN_LEN: usize = 64 * 1024;
+        const MIN_SLACK: usize = 16 * 1024;
+        const ALIGN: usize = 4096;
+        if len < MIN_LEN {
+            return len;
+        }
+        let eighth = len >> 3;
+        let slack = if eighth > MIN_SLACK {
+            eighth
+        } else {
+            MIN_SLACK
+        };
+        let target = len.saturating_add(slack);
+        match target.checked_next_multiple_of(ALIGN) {
+            Some(aligned) => aligned,
+            None => target,
+        }
+    }
+
     pub fn new(text: impl Into<String>) -> TextEdit {
         Self { text: text.into(), ..Self::default() }
     }

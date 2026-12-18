@@ -167,9 +167,14 @@ impl Change {
 
     /// Applies all hunks in one ascending pass, returning the resulting document text.
     /// Callers must verify `self.leads_to(text, reverse)` first.
-    pub(crate) fn apply_to(&self, text: &str, reverse: bool) -> String {
+    pub(crate) fn apply_to(&self, text: &str, reverse: bool, reserve_headroom: bool) -> String {
         let target_len = self.lens[usize::from(!reverse)];
-        let mut out = String::with_capacity(target_len);
+        let cap = if reserve_headroom {
+            crate::TextEdit::bounded_editing_capacity(target_len)
+        } else {
+            target_len
+        };
+        let mut out = String::with_capacity(cap);
         let mut cursor = 0usize;
         let mut delta = 0isize;
         for h in self.hunks() {

@@ -312,6 +312,9 @@ impl TextEdit {
         if &self.text[a..b] != s {
             let (prev_hash, new_hash) =
                 fx_hash_splice_pair(self.text.as_bytes(), a, b, s.as_bytes());
+            if let Some(new_len) = (self.text.len() - (b - a)).checked_add(s.len()) {
+                self.reserve_for_text_len(new_len);
+            }
             self.text.replace_range(a..b, s);
             self.content_rev.bump_splice(prev_hash, new_hash, a, b - a, s.len(), self.text.len());
         }
