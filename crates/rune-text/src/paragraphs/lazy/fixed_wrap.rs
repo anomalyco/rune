@@ -288,7 +288,6 @@ impl FixedWrapCfg {
         let bytes = words.as_bytes();
         let has_tab = self.validate_line_bytes(ascii, bytes, eligible_known)?;
         if !has_tab
-            && !self.wrap_anywhere
             && bytes.len() >= super::GROUP_MIN_BYTES
             && let Some(plan) = group_plan
             && super::encode_break_groups(plan, self, ascii, bytes, super::super::Flow::Ltr, false, true, pairs, group_buf)

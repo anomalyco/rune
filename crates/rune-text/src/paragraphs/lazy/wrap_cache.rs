@@ -20,6 +20,7 @@ mod mutate;
 mod mutate_tests;
 #[cfg(test)]
 mod prefix_preflight_tests;
+#[cfg(test)] mod wrap_anywhere_tests;
 mod rebreak;
 mod rows;
 mod stage;

@@ -174,7 +174,7 @@ pub(super) fn key_paragraphs_with_bounded(spec: &TextInput<'_>, layout_spans: &[
         && runs.as_ref().is_some_and(|r| {
             r.ascii.all_positive
                 && r.ascii.shape_plan.as_ref().is_some_and(|sp| sp.has_kern && sp.letter_spacing == 0.0 && sp.word_spacing == 0.0)
-                && r.fixed_wrap.is_some_and(|fw| fw.proportional && r.max_width.is_some_and(|w| w.to_bits() == fw.max_width.to_bits()))
+                && r.fixed_wrap.is_some_and(|fw| fw.proportional && !fw.wrap_anywhere && r.max_width.is_some_and(|w| w.to_bits() == fw.max_width.to_bits()))
         });
     let (mut group_buf, mut mono_sums) = (Vec::new(), lazy::MonoCellSums::default());
     let mut run_all_cached = false;
@@ -281,6 +281,7 @@ pub(super) fn key_paragraphs_with_bounded(spec: &TextInput<'_>, layout_spans: &[
             } else if printable != Some(false) && let Some((h, w)) = if require_exact_width { r.ascii.one_line_with_pairs_exact(words, r.max_width, floor, printable == Some(true), active_pairs) } else { r.ascii.one_line_with_pairs(words, r.max_width, floor, printable == Some(true), active_pairs) } {
                 if !groups_failed && flow == Flow::Ltr && words.len() >= lazy::GROUP_MIN_BYTES
                     && let Some(fw) = r.fixed_wrap
+                    && !fw.wrap_anywhere
                     && let Some(plan) = group_plan
                     && let Some(ws) = wrap_stage.as_deref_mut().filter(|ws| ws.can_stage_groups())
                     && lazy::encode_break_groups(plan, fw, r.ascii, words.as_bytes(), flow, false, !fw.proportional, active_pairs, &mut group_buf)
