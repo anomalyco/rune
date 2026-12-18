@@ -127,7 +127,7 @@ fn checked_root_signature_dwords(desc: &Dx12PipelineLayoutDescriptor<'_>) -> Res
         let mut sampler_count = 0u32;
         let mut dyn_ubo_count = 0u32;
         let mut dyn_storage_count = 0u32;
-        for entry in &bgl.entries {
+        for entry in bgl.entries.iter() {
             let count = entry.count.map_or(1, NonZeroU32::get);
             match entry.ty {
                 types::BindingType::Buffer {
@@ -236,7 +236,7 @@ impl Dx12PipelineLayout {
         let mut sampler_in_any_group = false;
         for bgl in desc.bind_group_layouts.iter().flatten() {
             let mut has_sampler = false;
-            for entry in &bgl.entries {
+            for entry in bgl.entries.iter() {
                 match entry.ty {
                     types::BindingType::Buffer {
                         ty: types::BufferBindingType::Uniform,
@@ -270,7 +270,7 @@ impl Dx12PipelineLayout {
             let mut sampler_count = 0u32;
             let mut dyn_storage_count = 0u32;
 
-            for entry in &bgl.entries {
+            for entry in bgl.entries.iter() {
                 match entry.ty {
                     types::BindingType::Sampler(_) => {
                         vis_static |= types::ShaderStages::all();
@@ -301,7 +301,7 @@ impl Dx12PipelineLayout {
             }
 
             let range_base = ranges.len();
-            for entry in &bgl.entries {
+            for entry in bgl.entries.iter() {
                 let count = entry.count.map_or(1, NonZeroU32::get);
                 if matches!(entry.ty, types::BindingType::ExternalTexture) {
                     for _ in 0..3 {
@@ -387,7 +387,7 @@ impl Dx12PipelineLayout {
             let dynamic_uniform_base_root = parameters.len() as u32;
             let mut dynamic_uniform_count = 0u32;
             let dyn_ubo_vis = map_shader_visibility(vis_dyn_ubo);
-            for entry in &bgl.entries {
+            for entry in bgl.entries.iter() {
                 if !matches!(
                     entry.ty,
                     types::BindingType::Buffer {
@@ -443,7 +443,7 @@ impl Dx12PipelineLayout {
                 dynamic_uniform_count,
                 dynamic_storage_offsets_root,
             });
-            group_layouts[group_idx] = Some(Arc::clone(&bgl.sig));
+            group_layouts[group_idx] = Some(Arc::clone(&bgl.entries));
         }
 
         // 3. Global 2048+2048 sampler descriptor table (s0..s2047 & s2048..s4095).

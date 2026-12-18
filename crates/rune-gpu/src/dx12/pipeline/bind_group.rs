@@ -4,6 +4,7 @@
 #![allow(unsafe_code)]
 
 use std::num::NonZeroU32;
+use std::ops::Deref;
 use std::sync::Arc;
 
 use rune_alloc::{SmallBuf, SmallVec};
@@ -19,17 +20,15 @@ use crate::types;
 /// Concrete bind group layout storing entries in caller-declared order.
 #[derive(Clone, Debug)]
 pub struct Dx12BindGroupLayout {
-    pub label: Option<String>,
-    pub entries: Vec<types::BindGroupLayoutEntry>,
-    pub(crate) sig: Arc<[types::BindGroupLayoutEntry]>,
+    pub label: Option<Arc<str>>,
+    pub entries: Arc<[types::BindGroupLayoutEntry]>,
 }
 
 impl Dx12BindGroupLayout {
     pub fn new(label: types::Label<'_>, entries: &[types::BindGroupLayoutEntry]) -> Self {
         Self {
-            label: label.map(str::to_owned),
-            entries: entries.to_vec(),
-            sig: Arc::from(entries),
+            label: label.map(Arc::from),
+            entries: Arc::from(entries),
         }
     }
 }
@@ -87,9 +86,21 @@ pub(crate) enum DynamicBufferEntry {
     },
 }
 
+impl Default for DynamicBufferEntry {
+    #[inline]
+    fn default() -> Self {
+        Self::Storage { base_offset: 0, bound_size: 0, buffer_size: 0 }
+    }
+}
+
 /// Stack-inline capacity for transient bind-group creation scratch (covers Rune's 6-7 entry uber
 /// and layer bind groups without heap allocation before spilling to `Vec`).
 const INLINE_BIND_GROUP_SCRATCH: usize = 12;
+/// Inline storage capacities inside [`Dx12BindGroupInner`] before spilling to `Vec`.
+pub(crate) const INLINE_BIND_GROUP_BUFFERS: usize = 6;
+pub(crate) const INLINE_BIND_GROUP_VIEWS: usize = 6;
+pub(crate) const INLINE_BIND_GROUP_SAMPLERS: usize = 4;
+pub(crate) const INLINE_BIND_GROUP_DYNAMIC_BUFFERS: usize = 4;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Dx12BindingCounts {
@@ -197,13 +208,18 @@ impl Drop for TempCpuHandles<'_> {
     }
 }
 
-struct Dx12BindGroupInner {
+#[doc(hidden)]
+pub struct Dx12BindGroupInner {
     view_table: Option<DualHandle>,
     heaps: Arc<DescriptorHeaps>,
+    pub(crate) layout_sig: Arc<[types::BindGroupLayoutEntry]>,
+    pub(crate) dynamic_buffers: SmallVec<DynamicBufferEntry, INLINE_BIND_GROUP_DYNAMIC_BUFFERS>,
     _sampler_index_buffer: Option<Arc<SamplerIndexBuffer>>,
-    _buffers: Vec<Dx12Buffer>,
-    _views: Vec<Dx12TextureView>,
-    _samplers: Vec<Dx12Sampler>,
+    pub(crate) buffers_to_bind:
+        SmallBuf<(Dx12Buffer, D3D12_RESOURCE_STATES), INLINE_BIND_GROUP_BUFFERS>,
+    pub(crate) views_to_bind:
+        SmallBuf<(Dx12TextureView, D3D12_RESOURCE_STATES), INLINE_BIND_GROUP_VIEWS>,
+    _samplers: SmallBuf<Dx12Sampler, INLINE_BIND_GROUP_SAMPLERS>,
 }
 
 impl Drop for Dx12BindGroupInner {
@@ -217,14 +233,22 @@ impl Drop for Dx12BindGroupInner {
 }
 
 /// Concrete zero-vtable DX12 bind group.
+///
+/// Shares layout metadata, dynamic buffer entries, and retained bindings inside a single
+/// `Arc<Dx12BindGroupInner>` while keeping `view_table` inline for deref-free pass binding.
 #[derive(Clone)]
 pub struct Dx12BindGroup {
     pub(crate) view_table: Option<DualHandle>,
-    pub(crate) layout_sig: Arc<[types::BindGroupLayoutEntry]>,
-    pub(crate) dynamic_buffers: Arc<[DynamicBufferEntry]>,
-    pub(crate) buffers_to_bind: Arc<[(Dx12Buffer, D3D12_RESOURCE_STATES)]>,
-    pub(crate) views_to_bind: Arc<[(Dx12TextureView, D3D12_RESOURCE_STATES)]>,
-    _inner: Arc<Dx12BindGroupInner>,
+    inner: Arc<Dx12BindGroupInner>,
+}
+
+impl Deref for Dx12BindGroup {
+    type Target = Dx12BindGroupInner;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
 }
 
 const MAX_CBV_SIZE: u64 = 65_536;
@@ -325,9 +349,8 @@ fn push_buffer_descriptor(
     device: &ID3D12Device,
     temp: &mut TempCpuHandles<'_>,
     cpu_handles: &mut SmallVec<D3D12_CPU_DESCRIPTOR_HANDLE, INLINE_BIND_GROUP_SCRATCH>,
-    dynamic_buffers: &mut Vec<DynamicBufferEntry>,
-    buffers_to_bind: &mut Vec<(Dx12Buffer, D3D12_RESOURCE_STATES)>,
-    keep_buffers: &mut Vec<Dx12Buffer>,
+    dynamic_buffers: &mut SmallVec<DynamicBufferEntry, INLINE_BIND_GROUP_DYNAMIC_BUFFERS>,
+    buffers_to_bind: &mut SmallBuf<(Dx12Buffer, D3D12_RESOURCE_STATES), INLINE_BIND_GROUP_BUFFERS>,
     ty: types::BufferBindingType,
     has_dynamic_offset: bool,
     bb: &Dx12BufferBinding<'_>,
@@ -430,14 +453,13 @@ fn push_buffer_descriptor(
             buffers_to_bind.push((bb.buffer.clone(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
         }
     }
-    keep_buffers.push(bb.buffer.clone());
     Ok(())
 }
 
 impl Dx12BindGroup {
     #[inline]
     pub(crate) fn identity(&self) -> usize {
-        Arc::as_ptr(&self._inner).addr()
+        Arc::as_ptr(&self.inner).addr()
     }
 
     pub(crate) fn new(
@@ -474,14 +496,18 @@ impl Dx12BindGroup {
         let mut temp = TempCpuHandles::with_capacity(heaps, counts.temp_cpu_handles);
         let mut sampler_indices: SmallVec<u32, INLINE_BIND_GROUP_SCRATCH> =
             SmallVec::with_capacity(counts.samplers);
-        let mut dynamic_buffers = Vec::with_capacity(counts.dynamic_buffers);
-        let mut keep_buffers = Vec::with_capacity(counts.buffers);
-        let mut keep_views = Vec::with_capacity(counts.views);
-        let mut keep_samplers = Vec::with_capacity(counts.samplers);
-        let mut buffers_to_bind = Vec::with_capacity(counts.buffers);
-        let mut views_to_bind = Vec::with_capacity(counts.views);
+        let mut dynamic_buffers: SmallVec<DynamicBufferEntry, INLINE_BIND_GROUP_DYNAMIC_BUFFERS> =
+            SmallVec::with_capacity(counts.dynamic_buffers);
+        let mut keep_samplers: SmallBuf<Dx12Sampler, INLINE_BIND_GROUP_SAMPLERS> =
+            SmallBuf::with_capacity(counts.samplers);
+        let mut buffers_to_bind:
+            SmallBuf<(Dx12Buffer, D3D12_RESOURCE_STATES), INLINE_BIND_GROUP_BUFFERS> =
+            SmallBuf::with_capacity(counts.buffers);
+        let mut views_to_bind:
+            SmallBuf<(Dx12TextureView, D3D12_RESOURCE_STATES), INLINE_BIND_GROUP_VIEWS> =
+            SmallBuf::with_capacity(counts.views);
 
-        for layout_entry in &desc.layout.entries {
+        for layout_entry in desc.layout.entries.iter() {
             let expected_count = layout_entry.count.map_or(1, NonZeroU32::get) as usize;
             let entry = desc
                 .entries
@@ -519,7 +545,7 @@ impl Dx12BindGroup {
                 ) if expected_count == 1 => {
                     push_buffer_descriptor(
                         device, &mut temp, &mut cpu_handles, &mut dynamic_buffers,
-                        &mut buffers_to_bind, &mut keep_buffers, *ty, *has_dynamic_offset, bb,
+                        &mut buffers_to_bind, *ty, *has_dynamic_offset, bb,
                     )?;
                 }
                 (
@@ -535,7 +561,7 @@ impl Dx12BindGroup {
                     for bb in *arr {
                         push_buffer_descriptor(
                             device, &mut temp, &mut cpu_handles, &mut dynamic_buffers,
-                            &mut buffers_to_bind, &mut keep_buffers, *ty, *has_dynamic_offset, bb,
+                            &mut buffers_to_bind, *ty, *has_dynamic_offset, bb,
                         )?;
                     }
                 }
@@ -553,7 +579,6 @@ impl Dx12BindGroup {
                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
                                 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                         ));
-                        keep_views.push((*tv).clone());
                     }
                     let params_binding = Dx12BufferBinding {
                         buffer: params,
@@ -566,7 +591,6 @@ impl Dx12BindGroup {
                         &mut cpu_handles,
                         &mut dynamic_buffers,
                         &mut buffers_to_bind,
-                        &mut keep_buffers,
                         types::BufferBindingType::Uniform,
                         false,
                         &params_binding,
@@ -584,7 +608,6 @@ impl Dx12BindGroup {
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
                             | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                     ));
-                    keep_views.push((*tv).clone());
                 }
                 (types::BindingType::Texture { .. }, Dx12BindingResource::TextureViewArray(arr)) => {
                     if arr.len() != expected_count {
@@ -603,7 +626,6 @@ impl Dx12BindGroup {
                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
                                 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                         ));
-                        keep_views.push((*tv).clone());
                     }
                 }
                 (types::BindingType::StorageTexture { .. }, Dx12BindingResource::TextureView(tv))
@@ -614,7 +636,6 @@ impl Dx12BindGroup {
                     })?;
                     cpu_handles.push(uav);
                     views_to_bind.push(((*tv).clone(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
-                    keep_views.push((*tv).clone());
                 }
                 (
                     types::BindingType::StorageTexture { .. },
@@ -632,7 +653,6 @@ impl Dx12BindGroup {
                         })?;
                         cpu_handles.push(uav);
                         views_to_bind.push(((*tv).clone(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
-                        keep_views.push((*tv).clone());
                     }
                 }
                 _ => {
@@ -669,7 +689,7 @@ impl Dx12BindGroup {
         };
 
         let view_table = if !cpu_handles.is_empty() {
-            // SAFETY: every handle in `cpu_handles` belongs to live `temp` or `keep_views`
+            // SAFETY: every handle in `cpu_handles` belongs to live `temp` or `views_to_bind`
             // CPU-only CBV/SRV/UAV descriptors on `device`.
             Some(unsafe { heaps.upload_view_table(device, cpu_handles.as_slice())? })
         } else {
@@ -679,16 +699,14 @@ impl Dx12BindGroup {
 
         Ok(Self {
             view_table,
-            layout_sig: Arc::clone(&desc.layout.sig),
-            dynamic_buffers: dynamic_buffers.into(),
-            buffers_to_bind: buffers_to_bind.into(),
-            views_to_bind: views_to_bind.into(),
-            _inner: Arc::new(Dx12BindGroupInner {
+            inner: Arc::new(Dx12BindGroupInner {
                 view_table,
                 heaps: Arc::clone(heaps),
+                layout_sig: Arc::clone(&desc.layout.entries),
+                dynamic_buffers,
                 _sampler_index_buffer: sampler_index_buffer,
-                _buffers: keep_buffers,
-                _views: keep_views,
+                buffers_to_bind,
+                views_to_bind,
                 _samplers: keep_samplers,
             }),
         })
@@ -809,6 +827,56 @@ mod tests {
     }
 
     #[test]
+    fn dx12_bind_group_layout_and_handle_are_compact() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Dx12BindGroup>();
+        assert_send_sync::<Dx12BindGroupLayout>();
+        assert_eq!(size_of::<Option<Dx12BindGroup>>(), size_of::<Dx12BindGroup>());
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(size_of::<Dx12BindGroup>(), 40);
+            assert_eq!(size_of::<Dx12BindGroupLayout>(), 32);
+        }
+
+        for n in [0usize, 4, 5, 6, 7] {
+            let mut bufs = SmallBuf::<u8, INLINE_BIND_GROUP_BUFFERS>::with_capacity(n);
+            let mut views = SmallBuf::<u8, INLINE_BIND_GROUP_VIEWS>::with_capacity(n);
+            let mut smps = SmallBuf::<u8, INLINE_BIND_GROUP_SAMPLERS>::with_capacity(n);
+            let mut dyns =
+                SmallVec::<DynamicBufferEntry, INLINE_BIND_GROUP_DYNAMIC_BUFFERS>::with_capacity(n);
+            for i in 0..n {
+                bufs.push(i as u8);
+                views.push(i as u8);
+                smps.push(i as u8);
+                dyns.push(DynamicBufferEntry::default());
+            }
+            assert_eq!(bufs.spilled(), n > INLINE_BIND_GROUP_BUFFERS);
+            assert_eq!(views.spilled(), n > INLINE_BIND_GROUP_VIEWS);
+            assert_eq!(smps.spilled(), n > INLINE_BIND_GROUP_SAMPLERS);
+            assert_eq!(dyns.spilled(), n > INLINE_BIND_GROUP_DYNAMIC_BUFFERS);
+        }
+
+        let entry = BindGroupLayoutEntry {
+            binding: 0,
+            visibility: ShaderStages::VERTEX,
+            ty: BindingType::Buffer {
+                ty: BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let bgl = Dx12BindGroupLayout::new(Some("compact"), &[entry]);
+        let cloned = bgl.clone();
+        assert!(Arc::ptr_eq(&bgl.entries, &cloned.entries));
+        assert!(Arc::ptr_eq(
+            bgl.label.as_ref().expect("label"),
+            cloned.label.as_ref().expect("cloned label"),
+        ));
+        assert_eq!(cloned.label.as_deref(), Some("compact"));
+    }
+
+    #[test]
     fn dx12_bind_group_inline_spill_and_raii_cleanup() {
         let Some((_instance, device, _queue)) = open_warp() else { return };
         let ubo = device
@@ -845,16 +913,16 @@ mod tests {
             count: None,
         };
 
-        // 0 bindings: unused persistent vectors stay at capacity 0.
+        // 0 bindings: all inline persistent containers stay empty without spilling.
         let bgl0 = device.create_bind_group_layout(None, &[]);
         let bg0 = device
             .create_bind_group(&Dx12BindGroupDescriptor { label: None, layout: &bgl0, entries: &[] })
             .expect("bg0");
         assert!(bg0.view_table.is_none());
-        assert_eq!(bg0._inner._buffers.capacity(), 0);
-        assert_eq!(bg0._inner._views.capacity(), 0);
-        assert_eq!(bg0._inner._samplers.capacity(), 0);
-        assert!(bg0.dynamic_buffers.is_empty());
+        assert!(bg0.buffers_to_bind.is_empty() && !bg0.buffers_to_bind.spilled());
+        assert!(bg0.views_to_bind.is_empty() && !bg0.views_to_bind.spilled());
+        assert!(bg0.inner._samplers.is_empty() && !bg0.inner._samplers.spilled());
+        assert!(bg0.dynamic_buffers.is_empty() && !bg0.dynamic_buffers.spilled());
 
         // 7 bindings (uber-like layout) supplied out of order; dynamic buffers keep layout order.
         let bgl7 = device.create_bind_group_layout(
@@ -921,9 +989,26 @@ mod tests {
                 ],
             })
             .expect("bg7");
-        assert_eq!((bg7._inner._buffers.len(), bg7._inner._buffers.capacity()), (4, 4));
-        assert_eq!((bg7._inner._samplers.len(), bg7._inner._samplers.capacity()), (3, 3));
-        assert_eq!(bg7._inner._views.capacity(), 0);
+        assert_eq!(
+            (bg7.buffers_to_bind.len(), bg7.buffers_to_bind.capacity()),
+            (4, INLINE_BIND_GROUP_BUFFERS)
+        );
+        assert!(!bg7.buffers_to_bind.spilled());
+        assert_eq!(
+            (bg7.inner._samplers.len(), bg7.inner._samplers.capacity()),
+            (3, INLINE_BIND_GROUP_SAMPLERS)
+        );
+        assert!(!bg7.inner._samplers.spilled());
+        assert!(bg7.views_to_bind.is_empty() && !bg7.views_to_bind.spilled());
+        assert_eq!(
+            (bg7.dynamic_buffers.len(), bg7.dynamic_buffers.capacity()),
+            (2, INLINE_BIND_GROUP_DYNAMIC_BUFFERS)
+        );
+        assert!(!bg7.dynamic_buffers.spilled());
+        let bg7_clone = bg7.clone();
+        assert!(Arc::ptr_eq(&bg7.inner, &bg7_clone.inner));
+        assert_eq!(bg7.identity(), bg7_clone.identity());
+        assert!(Arc::ptr_eq(&bg7.layout_sig, &bgl7.entries));
         assert!(matches!(
             bg7.dynamic_buffers.as_ref(),
             [
@@ -954,9 +1039,11 @@ mod tests {
                 entries: &entries16_buf,
             })
             .expect("bg16_buf");
-        assert_eq!((bg16_buf._inner._buffers.len(), bg16_buf._inner._buffers.capacity()), (16, 16));
-        assert_eq!(bg16_buf._inner._views.capacity(), 0);
-        assert_eq!(bg16_buf._inner._samplers.capacity(), 0);
+        assert_eq!((bg16_buf.buffers_to_bind.len(), bg16_buf.buffers_to_bind.capacity()), (16, 16));
+        assert!(bg16_buf.buffers_to_bind.spilled());
+        assert!(bg16_buf.views_to_bind.is_empty() && !bg16_buf.views_to_bind.spilled());
+        assert!(bg16_buf.inner._samplers.is_empty() && !bg16_buf.inner._samplers.spilled());
+        assert!(bg16_buf.dynamic_buffers.is_empty() && !bg16_buf.dynamic_buffers.spilled());
 
         // 16 samplers (> 12 spill for `sampler_indices`).
         let layout16_smp: Vec<_> = (0..16u32)
@@ -976,8 +1063,11 @@ mod tests {
                 entries: &entries16_smp,
             })
             .expect("bg16_smp");
-        assert_eq!((bg16_smp._inner._samplers.len(), bg16_smp._inner._samplers.capacity()), (16, 16));
-        assert_eq!(bg16_smp._inner._buffers.capacity(), 0);
+        assert_eq!((bg16_smp.inner._samplers.len(), bg16_smp.inner._samplers.capacity()), (16, 16));
+        assert!(bg16_smp.inner._samplers.spilled());
+        assert!(bg16_smp.buffers_to_bind.is_empty() && !bg16_smp.buffers_to_bind.spilled());
+        assert!(bg16_smp.views_to_bind.is_empty() && !bg16_smp.views_to_bind.spilled());
+        assert!(bg16_smp.dynamic_buffers.is_empty() && !bg16_smp.dynamic_buffers.spilled());
 
         // Duplicate binding rejection (spilled).
         let mut dup16_entries = entries16_buf;
