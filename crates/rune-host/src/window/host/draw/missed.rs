@@ -231,7 +231,23 @@ impl Host {
         }
         crate::haptics::flush_live(self.app.rt_mut(), false);
         #[cfg(target_os = "macos")]
-        self.shrink_macos_unseen_drawable();
+        {
+            let shrink_at = self
+                .win
+                .as_ref()
+                .and_then(|l| l.native.system_cover_shrink_at);
+            if crate::window::surface::hidden_drawable::should_shrink_on_covered_frame(
+                self.life,
+                self.is_minimized_now(),
+                shrink_at,
+                crate::time::now(),
+            ) {
+                if let Some(l) = self.win.as_mut() {
+                    l.native.system_cover_shrink_at = None;
+                }
+                self.shrink_macos_unseen_drawable();
+            }
+        }
         self.apply_post_frame_cold_trim();
     }
 }

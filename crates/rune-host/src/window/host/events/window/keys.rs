@@ -146,7 +146,9 @@ impl Host {
             }
         }
         #[cfg(target_os = "macos")]
-        if !focused && !self.life.finished() && self.is_minimized_now() {
+        if focused && !self.life.finished() {
+            let _ = self.recover_stale_macos_system_cover();
+        } else if !focused && !self.life.finished() && self.is_minimized_now() {
             self.shrink_macos_unseen_drawable();
         }
         if self.release_gpu_minimized.is_some() && !self.life.finished() && self.win.is_some() {

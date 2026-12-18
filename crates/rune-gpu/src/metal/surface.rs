@@ -235,11 +235,11 @@ impl MetalSurface {
     /// Releases `CAMetalLayer` drawables while the hosting window is hidden or minimised.
     ///
     /// Suppresses new acquires and unsubmitted `presentDrawable:` calls, shrinks `drawableSize` to
-    /// `1×1`, clears `layer.contents` to `nil` inside an action-disabled `CATransaction` (and
-    /// flushes it so WindowServer drops the last presented `IOSurface` immediately), reaps
-    /// completed submissions, and lowers `maximumDrawableCount` to `2` once idle. Returns `true`
-    /// when a drawable is still checked out or in flight on the GPU so the caller can re-run after
-    /// retirement drains.
+    /// `1×1` inside an action-disabled `CATransaction` (without touching `CALayer.contents`, which
+    /// `CAMetalLayer` owns for its private `CAImageQueue`, and without flushing synchronously
+    /// while holding `layer_lock`), reaps completed submissions, and lowers `maximumDrawableCount`
+    /// to `2` once idle. Returns `true` when a drawable is still checked out or in flight on the
+    /// GPU so the caller can re-run after retirement drains.
     #[cfg_attr(feature = "test-gpu-noop", allow(dead_code))]
     pub(super) fn release_hidden_drawables(&self) -> bool {
         let _layer_guard = self.layer_lock.lock();
@@ -257,21 +257,15 @@ impl MetalSurface {
             impl Drop for CommitGuard {
                 fn drop(&mut self) { CATransaction::commit(); }
             }
-            {
-                CATransaction::begin();
-                let _commit = CommitGuard;
-                CATransaction::set_disable_actions(true);
-                self.layer.set_drawable_size(CGSize::new(1.0, 1.0));
-                // SAFETY: `self.layer` is a live `CAMetalLayer` (`CALayer` subclass); passing null
-                // clears `contents` so Core Animation releases the last presented drawable.
-                unsafe { self.layer.set_contents(std::ptr::null()); }
-                if !still_busy && shared.is_some() {
-                    // Minimum valid `CAMetalLayer.maximumDrawableCount` on Apple platforms is 2;
-                    // safe here because `acquired_drawables == 0` and no GPU frame is in flight.
-                    self.layer.set_maximum_drawable_count(2);
-                }
+            CATransaction::begin();
+            let _commit = CommitGuard;
+            CATransaction::set_disable_actions(true);
+            self.layer.set_drawable_size(CGSize::new(1.0, 1.0));
+            if !still_busy && shared.is_some() {
+                // Minimum valid `CAMetalLayer.maximumDrawableCount` on Apple platforms is 2;
+                // safe here because `acquired_drawables == 0` and no GPU frame is in flight.
+                self.layer.set_maximum_drawable_count(2);
             }
-            CATransaction::flush();
         });
         still_busy
     }
@@ -681,6 +675,20 @@ impl MetalSurface {
     #[cfg(feature = "test-gpu-noop")]
     {
         let _ = (surface, width, height);
+        false
+    }
+}
+
+/// Returns whether native Metal presentation is currently suppressed for `surface` (or `false`
+/// on `test-gpu-noop`).
+#[doc(hidden)] pub fn is_surface_present_suppressed(surface: &crate::Surface<'_>) -> bool {
+    #[cfg(not(feature = "test-gpu-noop"))]
+    {
+        surface.raw.present_gate.is_suppressed()
+    }
+    #[cfg(feature = "test-gpu-noop")]
+    {
+        let _ = surface;
         false
     }
 }

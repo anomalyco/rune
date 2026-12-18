@@ -510,6 +510,10 @@ impl Host {
                 return false;
             }
             if crate::window::surface::hidden_drawable::should_restore_on_cover(life, l.is_minimized_native()) {
+                l.native.hidden_drawable_drain.clear();
+                if l.restore_hidden_drawable_internal() {
+                    l.request_redraw();
+                }
                 return false;
             }
             l.retry_hidden_drawable_shrink_internal()
@@ -522,13 +526,34 @@ impl Host {
                 l.native.hidden_drawable_drain.record_busy(now);
             }
         }
+        let minimized = self.is_minimized_now();
+        let cover_due = self.win.as_mut().is_some_and(|l| {
+            crate::window::surface::hidden_drawable::poll_system_cover_shrink(
+                life,
+                minimized,
+                l.native.hidden_drawable,
+                &mut l.native.system_cover_shrink_at,
+                now,
+            )
+        });
+        if cover_due {
+            self.shrink_macos_unseen_drawable();
+        }
     }
 
     #[inline]
     pub(crate) fn hidden_drawable_drain_deadline(&self) -> Option<crate::time::Instant> {
         #[cfg(target_os = "macos")]
         {
-            self.win.as_ref().and_then(|w| w.native.hidden_drawable_drain.deadline())
+            self.win.as_ref().and_then(|w| {
+                match (
+                    w.native.hidden_drawable_drain.deadline(),
+                    w.native.system_cover_shrink_at,
+                ) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                }
+            })
         }
         #[cfg(not(target_os = "macos"))]
         {

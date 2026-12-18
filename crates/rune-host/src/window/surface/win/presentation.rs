@@ -43,6 +43,7 @@ impl Win {
 
     #[cfg(target_os = "macos")]
     fn run_hidden_drawable_release(&mut self) -> bool {
+        self.native.system_cover_shrink_at = None;
         let Some(surface) = &self.surface else {
             self.native.hidden_drawable_drain.clear();
             return false;
@@ -50,6 +51,7 @@ impl Win {
         let busy = crate::platform::macos::surface::release_hidden_drawable(surface);
         self.swap_generation = surface::configure::next_generation();
         self.damage.reset();
+        self.presented = None;
         if !busy {
             self.native.hidden_drawable_drain.clear();
         }
@@ -73,6 +75,7 @@ impl Win {
     #[cfg(target_os = "macos")]
     pub(crate) fn restore_hidden_drawable_internal(&mut self) -> bool {
         self.native.hidden_drawable_drain.clear();
+        self.native.system_cover_shrink_at = None;
         let mut restored = false;
         for effect in self
             .native
@@ -89,8 +92,23 @@ impl Win {
                 );
                 self.swap_generation = surface::configure::next_generation();
                 self.damage.reset();
+                self.presented = None;
                 restored = true;
             }
+        }
+        if !restored
+            && let Some(surface) = &self.surface
+            && crate::platform::macos::surface::is_hidden_drawable_suppressed(surface)
+        {
+            crate::platform::macos::surface::restore_hidden_drawable(
+                surface,
+                self.config.width,
+                self.config.height,
+            );
+            self.swap_generation = surface::configure::next_generation();
+            self.damage.reset();
+            self.presented = None;
+            restored = true;
         }
         restored
     }

@@ -221,6 +221,7 @@ mod live {
                 demote_expose: crate::window::surface::launch_drawables::DemoteExpose::Idle,
                 hidden_drawable: HiddenDrawable::Full,
                 hidden_drawable_drain: Default::default(),
+                system_cover_shrink_at: None,
                 copy_src: crate::window::MetalCopySrc::FramebufferOnly,
                 metal_alpha: crate::window::MetalAlpha::Opaque,
                 slot_wake,
