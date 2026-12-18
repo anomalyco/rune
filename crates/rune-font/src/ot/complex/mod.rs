@@ -648,7 +648,9 @@ fn dedup_staged_lookups(out: &mut Vec<LookupEntry>) {
     if out.len() < 2 {
         return;
     }
-    out.sort_unstable_by_key(|e| (e.stage, e.index, e.value, e.feat_mask));
+    rune_alloc::sort::small_sort_unstable_by(out, |a, b| {
+        (a.stage, a.index, a.value, a.feat_mask) < (b.stage, b.index, b.value, b.feat_mask)
+    });
     let mut write = 0usize;
     for read in 0..out.len() {
         let entry = out[read];

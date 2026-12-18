@@ -19,6 +19,7 @@ TEST_VERSION = "0.0.0-dev.99"
 
 EXPECTED_CRATES = [
     ("crates/rune-wgsl", "rune-wgsl", "rune-ui-wgsl", "rune_ui_wgsl", "MIT"),
+    ("crates/rune-alloc", "rune-alloc", "rune-ui-alloc", "rune_ui_alloc", "MIT"),
     ("crates/rune-motion", "rune-motion", "rune-ui-motion", "rune_ui_motion", "MIT"),
     ("crates/rune-justify", "rune-justify", "rune-ui-justify", "rune_ui_justify", "MIT"),
     ("crates/rune-json", "rune-json", "rune-ui-json", "rune_ui_json", "MIT"),
@@ -34,7 +35,6 @@ EXPECTED_CRATES = [
     ("crates/rune-unicode", "rune-unicode", "rune-ui-unicode", "rune_ui_unicode", "MIT AND Unicode-3.0"),
     ("crates/rune-win32", "rune-win32", "rune-ui-win32", "rune_ui_win32", "MIT"),
     ("crates/rune-objc", "rune-objc", "rune-ui-objc", "rune_ui_objc", "MIT"),
-    ("crates/rune-alloc", "rune-alloc", "rune-ui-alloc", "rune_ui_alloc", "MIT"),
     ("crates/rune-time", "rune-time", "rune-ui-time", "rune_ui_time", "MIT"),
     ("crates/rune-markdown", "rune-markdown", "rune-ui-markdown", "rune_ui_markdown", "MIT"),
     ("crates/rune-core", "rune-core", "rune-ui-core", "rune_ui_core", "MIT"),

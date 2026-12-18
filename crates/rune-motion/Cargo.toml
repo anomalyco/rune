@@ -12,6 +12,7 @@ default = []
 serde = ["dep:serde"]
 
 [dependencies]
+rune-alloc = { workspace = true }
 serde = { workspace = true, features = ["derive"], optional = true }
 
 [[test]]

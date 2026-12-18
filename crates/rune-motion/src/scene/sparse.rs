@@ -249,16 +249,17 @@ impl Scene {
     }
 }
 
-/// Single non-generic `ipnsort` instantiation shared across `scene` for `u32` slices.
-#[inline(never)]
+/// Routes `u32` sorts through the workspace-shared [`rune_alloc::sort::sort_u32`] helper.
+#[inline]
 pub(in crate::scene) fn sort_u32(slice: &mut [u32]) {
-    slice.sort_unstable();
+    rune_alloc::sort::sort_u32(slice);
 }
 
-/// Single non-generic `ipnsort` instantiation shared across `scene` for `(u64, u32)` pairs.
-#[inline(never)]
+/// Routes `(u64, u32)` sorts through the workspace-shared [`rune_alloc::sort::sort_u64_u32_pairs`]
+/// helper.
+#[inline]
 fn sort_u64_u32_pairs(slice: &mut [(u64, u32)]) {
-    slice.sort_unstable();
+    rune_alloc::sort::sort_u64_u32_pairs(slice);
 }
 
 /// Sorts active slot indices in place by ascending `order_pos[slot]` via the `order` /

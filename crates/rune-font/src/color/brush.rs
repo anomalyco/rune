@@ -224,20 +224,19 @@ fn collect_sorted_stops(
             .ok_or(FontError::InvalidTable(tags::COLR))?;
         out.push(stop);
     }
-    out.sort_by(|a, b| {
-        let ka = if a.stop_offset == 0.0 {
-            0.0
-        } else {
-            a.stop_offset
-        };
-        let kb = if b.stop_offset == 0.0 {
-            0.0
-        } else {
-            b.stop_offset
-        };
-        ka.total_cmp(&kb)
-    });
+    sort_stops(out);
     Ok(())
+}
+
+fn sort_stops(stops: &mut [ColorStop]) {
+    rune_alloc::sort::sort_by_u64_key_stable(stops, |stop| {
+        let offset = if stop.stop_offset == 0.0 {
+            0.0
+        } else {
+            stop.stop_offset
+        };
+        u64::from(rune_alloc::sort::f32_sort_key(offset))
+    });
 }
 
 fn prepare_stops(stops: &mut Vec<ColorStop>, extend: Extend) -> Option<(f32, f32, f32)> {
@@ -315,3 +314,7 @@ pub(super) fn tan_pi(half_turns: f32) -> f32 {
     let t = s / c;
     if t.is_finite() { t } else { 0.0 }
 }
+
+#[cfg(test)]
+#[path = "brush_tests.rs"]
+mod tests;

@@ -25,6 +25,9 @@
 //! - **Bitflags:** [`bitflags!`] generates `bitflags` 2-compatible strongly
 //!   typed bitmask structs with `const` flag operations, bitwise operators,
 //!   `Extend` / `FromIterator`, and `iter_names`.
+//! - **Compact sorting:** [`sort`] provides shared non-generic integer/pair sorts,
+//!   in-place unstable comparison sorting, `f32` total-order keys, and stable
+//!   `u64`-keyed sorting without per-caller `ipnsort`/`driftsort` bloat.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -40,6 +43,7 @@ mod hash;
 mod memchr;
 mod small_buf;
 mod small_vec;
+pub mod sort;
 
 pub use alloc::collections::TryReserveError;
 #[doc(hidden)]

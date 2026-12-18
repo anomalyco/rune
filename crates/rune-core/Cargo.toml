@@ -22,6 +22,7 @@ json = ["dep:rune-json"]
 jspi = []
 
 [dependencies]
+rune-alloc = { workspace = true }
 rune-json = { workspace = true, optional = true }
 rune-motion = { workspace = true }
 

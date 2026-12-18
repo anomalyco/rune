@@ -422,12 +422,13 @@ fn align_edges_and_stems(metrics: &AutoHintMetrics, edges: &mut [HEdge], stems: 
             (e.fitted_y, e.aligned, e.blue_snapped) = (target, true, true);
         }
     }
-    stems.sort_unstable_by(|a, b| {
+    rune_alloc::sort::small_sort_unstable_by(stems, |a, b| {
         let ab = u8::from(edges[a.bottom].blue_snapped) + u8::from(edges[a.top].blue_snapped);
         let bb = u8::from(edges[b.bottom].blue_snapped) + u8::from(edges[b.top].blue_snapped);
         bb.cmp(&ab)
             .then_with(|| b.weight.total_cmp(&a.weight))
             .then_with(|| edges[a.bottom].orig_y.total_cmp(&edges[b.bottom].orig_y))
+            .is_lt()
     });
     for stem in stems.iter() {
         let (b, t) = (stem.bottom, stem.top);
@@ -495,10 +496,11 @@ fn build_anchors(edges: &[HEdge], stems: &[HStem], anchors: &mut [Anchor; MAX_ED
             n += 1;
         }
     }
-    order[..n].sort_unstable_by(|&a, &b| {
+    rune_alloc::sort::small_sort_unstable_by(&mut order[..n], |&a, &b| {
         edges[usize::from(a)]
             .orig_y
             .total_cmp(&edges[usize::from(b)].orig_y)
+            .is_lt()
     });
     let (mut edge_to_anchor, mut write) = ([u8::MAX; MAX_EDGES], 0usize);
     for &ei_u8 in &order[..n] {
