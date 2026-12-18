@@ -192,3 +192,41 @@ fn tab_strip_scroll_bar_and_styled_top_edge_attach_cleanly() {
     let vtrack = find_el(&vrt, "scroll-bar").expect("vertical tab strip scroll-bar track");
     assert!(vtrack.rect[3] > 0.0, "overflowing vertical tab strip should draw scroll bar: {:?}", vtrack.rect);
 }
+
+#[test]
+fn tab_item_close_label_overrides_default_and_tab_words_and_ignores_blank() {
+    fn view(custom_words: &bool, _: &mut rune::Cx<bool>) -> El {
+        let k = Kit::neutral(true);
+        let mut strip = TabStrip::<bool>::new("tabs", TabOrientation::Horizontal)
+            .tabs(vec![
+                TabItem::new("a", "Alpha").close_label("Close Alpha"),
+                TabItem::new("b", "Beta"),
+                TabItem::new("c", "Gamma").close_label("   "),
+            ])
+            .on_close(|_: &mut bool, _, _| {});
+        if *custom_words {
+            strip = strip.words(TabWords { close: "Dismiss tab", ..TabWords::default() });
+        }
+        col().size(480.0, 48.0).child(strip.build(&k))
+    }
+    let close_label_of = |rt: &Runtime<bool>, tab_key: &str| {
+        let needle = format!("/{tab_key}/");
+        rt.elements()
+            .into_iter()
+            .find(|e| e.path.contains(&needle) && e.role == "button")
+            .unwrap_or_else(|| panic!("missing close button for {tab_key}"))
+            .label
+    };
+    let mut rt = Runtime::new(false, view, (480.0, 48.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    let default_close = rune::labels::label(rune::Label::CloseTab);
+    assert_eq!(close_label_of(&rt, "t-a").as_deref(), Some("Close Alpha"));
+    assert_eq!(close_label_of(&rt, "t-b").as_deref(), Some(default_close.as_str()));
+    assert_eq!(close_label_of(&rt, "t-c").as_deref(), Some(default_close.as_str()));
+
+    rt.update(|s, _| *s = true);
+    settle(&mut rt);
+    assert_eq!(close_label_of(&rt, "t-a").as_deref(), Some("Close Alpha"));
+    assert_eq!(close_label_of(&rt, "t-b").as_deref(), Some("Dismiss tab"));
+    assert_eq!(close_label_of(&rt, "t-c").as_deref(), Some("Dismiss tab"));
+}

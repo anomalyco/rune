@@ -9,7 +9,7 @@ use crate::{ControlSize, IconButton, IconButtonVariant, Kit};
 
 /// The status mark and close button, which share one slot: the close button shows in the
 /// mark's place while the pointer is on the tab, at once.
-pub(super) fn status_slot(look: SlotLook, st: &Strip, bind: &dyn TabBind, id: &str, k: &Kit) -> Option<El> {
+pub(super) fn status_slot(look: SlotLook, close_label: Option<String>, st: &Strip, bind: &dyn TabBind, id: &str, k: &Kit) -> Option<El> {
     let SlotLook { status, active, icon_only, hover_overlay, closable, composite, h, width, touch } = look;
     let busy = status == Some(TabItemStatus::Busy);
     let saved = status == Some(TabItemStatus::Saved);
@@ -73,7 +73,7 @@ pub(super) fn status_slot(look: SlotLook, st: &Strip, bind: &dyn TabBind, id: &s
                 IconButton::new(st.close_icon.unwrap_or(k.glyph.close))
                     .control_size(ControlSize::Small)
                     .variant(IconButtonVariant::GhostMuted)
-                    .label(tab_word(st.words.close, super::super::TabWords::default().close, rune::Label::CloseTab)),
+                    .label(close_label.unwrap_or_else(|| tab_word(st.words.close, super::super::TabWords::default().close, rune::Label::CloseTab))),
                 id.to_owned(),
                 lock,
                 ratio_lock,

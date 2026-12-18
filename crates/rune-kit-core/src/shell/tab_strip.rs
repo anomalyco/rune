@@ -189,6 +189,13 @@ impl<'a, S: 'static> TabItem<'a, S> {
         /// drop-onto is disabled.
         [some] allow_drop_onto(allow: bool) => core.allow_drop_onto;
     }
+    /// Accessible label for this tab's close button, overriding [`TabWords::close`] (and the
+    /// localized [`rune::Label::CloseTab`] fallback). Blank values restore the default fallback so
+    /// the close button is never unnamed.
+    pub fn close_label(mut self, label: impl Into<String>) -> Self {
+        self.core.close_label = crate::nonblank(label);
+        self
+    }
     /// Sets the tab's explicit unshrunk horizontal width in points in place of measuring its
     /// title, for a tab that draws its own title (for example inside [`Self::decorate`]). Applies
     /// to unpinned horizontal tabs in [`TabOverflow::Scroll`] and [`TabOverflow::ShrinkThenScroll`]
