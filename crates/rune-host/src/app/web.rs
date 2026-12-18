@@ -439,6 +439,20 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// On web, runs when an already-registered Service Worker has a waiting update
+    /// (`reg.waiting` on attach, or `updatefound` -> `installed` while `navigator.serviceWorker.controller`
+    /// is active, so first-ever installs do not fire). Listeners are torn down automatically on
+    /// app teardown.
+    ///
+    /// Call `rune::web::service_worker::apply_update()` (or
+    /// `rune::web::service_worker::apply_update_with_message`) to ask the waiting worker to
+    /// activate and reload once on `controllerchange`. Ignored on live native windows; testable in
+    /// headless runs with [`Runtime::notify_service_worker_update`](crate::Runtime::notify_service_worker_update).
+    pub fn on_service_worker_update(mut self, f: fn(&mut S, &mut Tx)) -> Self {
+        self.runtime.on_service_worker_update = Some(f);
+        self
+    }
+
     /// On web, runs on the browser's main thread when the page permanently falls back off the GPU
     /// or exhausts GPU recovery (initial async GPU acquisition failure including a rejected
     /// software/fallback adapter under [`crate::CpuFirst::Auto`], async shader rejection,

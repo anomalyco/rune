@@ -616,6 +616,7 @@ impl IslandManager {
                 font_window.request_redraw();
             });
             let _location_watch = super::super::location::LocationWatch::start(Rc::downgrade(&slot.running), slot.window.clone());
+            let _service_worker_watch = app.has_on_service_worker_update().then(|| super::super::service_worker::ServiceWorkerWatch::start(Rc::downgrade(&slot.running), slot.window.clone()));
             let doc_focused = web_sys::window().and_then(|w| w.document()).is_none_or(|d| d.has_focus().unwrap_or(true));
             app.rt_mut().set_gpu_resources_hosted(true);
             let window_handle = crate::WindowHandle::new(&window_key);
@@ -646,7 +647,7 @@ impl IslandManager {
                 _network,
                 #[cfg(debug_assertions)]
                 _dev_state,
-                _font_watch, _location_watch, panic_target: target_ref, _gpu_panic_cleanup: None, _menus: menus, shortcuts, input,
+                _font_watch, _location_watch, _service_worker_watch, panic_target: target_ref, _gpu_panic_cleanup: None, _menus: menus, shortcuts, input,
                 web_images: Default::default(), native_views, clipboard, frame_capture, in_canvas: Default::default(), prewarm_shaders,
                 _memory,
             };

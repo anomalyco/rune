@@ -71,68 +71,37 @@ impl Keyed {
     }
 }
 
+#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
+fn kind_to_prefs_error(kind: super::web_storage::StorageErrorKind, detail: String) -> PrefsError {
+    match kind {
+        super::web_storage::StorageErrorKind::QuotaExceeded => PrefsError::QuotaExceeded(detail),
+        super::web_storage::StorageErrorKind::Blocked => PrefsError::StorageBlocked(detail),
+        super::web_storage::StorageErrorKind::Other => PrefsError::Io(io::Error::other(detail)),
+    }
+}
+
 /// Classifies a web `Storage` exception using its JS `DOMException` `name`, legacy numeric `code`,
 /// and message/detail text into a structured [`PrefsError`].
-#[cfg_attr(
-    not(any(test, all(target_arch = "wasm32", target_os = "unknown"))),
-    allow(dead_code)
-)]
+#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
 pub(crate) fn classify_js_storage_error(
     name: Option<&str>,
     code: Option<u32>,
     detail: &str,
 ) -> PrefsError {
-    if let Some(name) = name.map(str::trim).filter(|s| !s.is_empty()) {
-        if matches!(name, "QuotaExceededError" | "NS_ERROR_DOM_QUOTA_REACHED") {
-            return PrefsError::QuotaExceeded(detail.to_owned());
-        }
-        if name == "SecurityError" {
-            return PrefsError::StorageBlocked(detail.to_owned());
-        }
-    }
-    match code {
-        // DOMException::QUOTA_EXCEEDED_ERR (22) and legacy Firefox NS_ERROR_DOM_QUOTA_REACHED (1014).
-        Some(22 | 1014) => return PrefsError::QuotaExceeded(detail.to_owned()),
-        // DOMException::SECURITY_ERR (18).
-        Some(18) => return PrefsError::StorageBlocked(detail.to_owned()),
-        _ => {}
-    }
-    classify_storage_message(detail)
+    kind_to_prefs_error(
+        super::web_storage::classify_js_storage_kind(name, code, detail),
+        detail.to_owned(),
+    )
 }
 
 /// Classifies a string-only storage failure (for test stand-ins or thrown values without JS
 /// `name`/`code` fields) into a structured [`PrefsError`].
-#[cfg_attr(
-    not(any(test, all(target_arch = "wasm32", target_os = "unknown"))),
-    allow(dead_code)
-)]
+#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
 pub(crate) fn classify_storage_message(detail: &str) -> PrefsError {
-    if detail.contains("QuotaExceededError") || detail.contains("NS_ERROR_DOM_QUOTA_REACHED") {
-        return PrefsError::QuotaExceeded(detail.to_owned());
-    }
-    if detail.contains("SecurityError")
-        || detail == "no window"
-        || detail == "no localStorage"
-        || contains_blocked_hint(detail)
-    {
-        return PrefsError::StorageBlocked(detail.to_owned());
-    }
-    PrefsError::Io(io::Error::other(detail.to_owned()))
-}
-
-#[cfg_attr(
-    not(any(test, all(target_arch = "wasm32", target_os = "unknown"))),
-    allow(dead_code)
-)]
-fn contains_blocked_hint(detail: &str) -> bool {
-    let lower = detail.to_ascii_lowercase();
-    lower.contains("storage disabled")
-        || lower.contains("storage is disabled")
-        || lower.contains("storage blocked")
-        || lower.contains("storage is blocked")
-        || lower.contains("access is denied")
-        || lower.contains("private browsing")
-        || lower.contains("operation is insecure")
+    kind_to_prefs_error(
+        super::web_storage::classify_storage_message_kind(detail),
+        detail.to_owned(),
+    )
 }
 
 /// The page's `localStorage`, looked up on each use so the store holds nothing that can't cross
@@ -159,47 +128,8 @@ impl LocalStorage {
 #[cold]
 #[inline(never)]
 fn js_storage_error(err: wasm_bindgen::JsValue) -> PrefsError {
-    use js_sys::Reflect;
-    use wasm_bindgen::JsValue;
-
-    let is_obj = !err.is_null() && !err.is_undefined() && err.is_object();
-    let name = if is_obj {
-        Reflect::get(&err, &JsValue::from_str("name"))
-            .ok()
-            .and_then(|v| v.as_string())
-            .filter(|s| !s.is_empty())
-    } else {
-        None
-    };
-    let code = if is_obj {
-        Reflect::get(&err, &JsValue::from_str("code"))
-            .ok()
-            .and_then(|v| v.as_f64())
-            .and_then(|n| {
-                if n.is_finite() && n >= 0.0 && n <= u32::MAX as f64 {
-                    Some(n.trunc() as u32)
-                } else {
-                    None
-                }
-            })
-    } else {
-        None
-    };
-    let message = if is_obj {
-        Reflect::get(&err, &JsValue::from_str("message"))
-            .ok()
-            .and_then(|v| v.as_string())
-            .filter(|s| !s.is_empty())
-    } else {
-        err.as_string().filter(|s| !s.is_empty())
-    };
-    let detail = match (name.as_deref(), message.as_deref()) {
-        (Some(n), Some(m)) => [n, ": ", m].concat(),
-        (None, Some(m)) => m.to_owned(),
-        (Some(n), None) => n.to_owned(),
-        (None, None) => format!("{err:?}"),
-    };
-    classify_js_storage_error(name.as_deref(), code, &detail)
+    let (kind, detail) = super::web_storage::inspect_js_storage_error(err);
+    kind_to_prefs_error(kind, detail)
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]

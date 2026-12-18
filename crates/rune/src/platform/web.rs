@@ -42,6 +42,7 @@ mod present;
 mod readback;
 mod ready;
 mod recovery;
+pub(crate) mod service_worker;
 mod setup;
 mod static_snapshot;
 mod surface;
@@ -483,6 +484,7 @@ struct Running {
     _dev_state: Option<dev_state::Guard>,
     _font_watch: page_fonts::FontWatch,
     _location_watch: location::LocationWatch,
+    _service_worker_watch: Option<service_worker::ServiceWorkerWatch>,
     panic_target: panic_hook::TargetRef,
     _gpu_panic_cleanup: Option<panic_hook::CleanupGuard>,
     _menus: crate::native_menu::MenuGuard,

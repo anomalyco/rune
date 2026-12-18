@@ -229,6 +229,36 @@ impl RuntimeCore {
         changed
     }
 
+    /// Invokes [`App::on_service_worker_update`](crate::App::on_service_worker_update) when a
+    /// waiting Service Worker update is detected. Returns `true` when a handler was registered.
+    #[doc(hidden)] pub fn notify_service_worker_update(&mut self, app: &mut dyn AppDriver) -> bool {
+        if !app.has_on_service_worker_update() {
+            return false;
+        }
+        let (mut one, stall) = self.begin_update(app);
+        if self.panic_recovery_enabled() {
+            let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(
+                self.panic_location_capture_enabled(),
+            );
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                app.on_service_worker_update(&mut one);
+            })) {
+                Ok(()) => {
+                    self.finish_update(app, stall, one, true, false);
+                }
+                Err(payload) => {
+                    drop(one);
+                    stall.end_named("on_service_worker_update");
+                    self.handle_caught_panic(app, panic_recovery::PanicPhase::Handler, payload);
+                }
+            }
+        } else {
+            app.on_service_worker_update(&mut one);
+            self.finish_update(app, stall, one, true, false);
+        }
+        true
+    }
+
     /// Delivers a browser history URL change (`popstate` / `hashchange`): updates
     /// [`Cx::current_url`](crate::Cx::current_url) and invokes
     /// [`App::on_url_change`](crate::App::on_url_change) when `url` is non-empty and differs
