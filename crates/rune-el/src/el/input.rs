@@ -100,11 +100,11 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         crate::text::edit::hints::evict_model_edit_hints(model_id);
         Box::new(InputSpec::new(edit.view_snapshot(), model_flags))
     } else if let Some(mut pooled) = InputSpec::take_pooled(edit.model_id()) {
-        edit.refresh_view_snapshot_into(&mut pooled.edit);
+        edit.refresh_view_snapshot_certified_into(&mut pooled.edit);
         pooled.model_flags = model_flags; pooled.selectable = false;
         pooled
     } else {
-        Box::new(InputSpec::new(edit.view_snapshot(), model_flags))
+        Box::new(InputSpec::new(edit.view_snapshot_certified(), model_flags))
     };
     // An app may have assigned `edit.text` directly: clamp stale marks, blocks and caret to it.
     spec.edit.set_single_line(false);
@@ -634,6 +634,7 @@ impl El {
             t.wrap = true;
             t.set_wrap_anywhere(edit.is_secure());
             t.redacted = edit.is_secure();
+            edit.clear_certified_text_hash();
             t.sync_input_content(&mut edit);
             if edit.is_byte_order() {
                 t.set_dir(TextDir::ByteOrder);
@@ -672,11 +673,11 @@ impl InputSpec {
             crate::text::edit::hints::evict_model_edit_hints(model_id);
             Box::new(Self::new(edit.view_snapshot(), model_flags))
         } else if let Some(mut pooled) = Self::take_pooled(edit.model_id()) {
-            edit.refresh_view_snapshot_into(&mut pooled.edit);
+            edit.refresh_view_snapshot_certified_into(&mut pooled.edit);
             pooled.model_flags = model_flags; pooled.selectable = false;
             pooled
         } else {
-            Box::new(Self::new(edit.view_snapshot(), model_flags))
+            Box::new(Self::new(edit.view_snapshot_certified(), model_flags))
         };
         spec.edit.sync_invariants();
         spec

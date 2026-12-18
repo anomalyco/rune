@@ -276,7 +276,9 @@ impl TextSpec {
             self.set_input_plain_content(true);
             self.clear_shape();
             if !self.redacted && !edit.text.is_empty() {
-                let text_hash = edit.certify_text_hash();
+                let text_hash = edit
+                    .certified_text_hash()
+                    .unwrap_or_else(|| edit.certify_text_hash());
                 let last = edit_last_tuple(edit);
                 crate::text::edit::hints::note_edit_hint(
                     edit.text.as_ptr().addr(),

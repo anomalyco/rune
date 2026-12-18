@@ -282,22 +282,73 @@ pub(crate) fn non_secure_snapshot_capacity(len: usize) -> usize {
     target.checked_next_multiple_of(LARGE_SNAPSHOT_CAP_ALIGN).unwrap_or(target)
 }
 
+/// Copies `src` into empty `dst` (which already has `capacity() >= src.len()`) while computing its
+/// seed-0 `XXH64` fingerprint. Above 32 KiB, interleaves 16 KiB UTF-8-aligned copies and hash
+/// updates so each chunk stays hot in L1d instead of scanning a multi-megabyte snapshot twice.
+fn copy_and_hash_str(src: &str, dst: &mut String) -> u64 {
+    const CHUNK_BYTES: usize = 16 * 1024;
+    debug_assert!(dst.is_empty());
+    debug_assert!(dst.capacity() >= src.len());
+    if src.len() <= CHUNK_BYTES * 2 {
+        dst.push_str(src);
+        return secure::fx_hash_bytes(src.as_bytes());
+    }
+    let mut hasher = secure::TextHasher::new();
+    let mut pos = 0;
+    while pos < src.len() {
+        let end = src.floor_char_boundary((pos + CHUNK_BYTES).min(src.len()));
+        let chunk = &src[pos..end];
+        dst.push_str(chunk);
+        hasher.update(chunk.as_bytes());
+        pos = end;
+    }
+    hasher.finish()
+}
+
 impl TextEdit {
     /// Builds a read-only view snapshot for `InputSpec` / kit builders, cloning display and
     /// selection state while detaching `history` so `Arc::strong_count(&self.history)` stays `1`
     /// and subsequent edits mutate undo history in place with zero allocations.
     #[doc(hidden)]
     pub fn view_snapshot(&self) -> TextEdit {
-        let text = if self.secure
+        self.view_snapshot_inner(false)
+    }
+
+    /// Like [`Self::view_snapshot`], and when this field is a non-empty plain direct-display
+    /// field, fingerprints the live copied bytes during the copy so downstream view sync skips a
+    /// second full-text pass while still catching out-of-band `pub TextEdit.text` writes.
+    #[doc(hidden)]
+    pub fn view_snapshot_certified(&self) -> TextEdit {
+        self.view_snapshot_inner(true)
+    }
+
+    fn view_snapshot_inner(&self, certify: bool) -> TextEdit {
+        let should_certify = certify && self.is_direct_display() && !self.text.is_empty();
+        let (text, certified_hash) = if should_certify {
+            let cap = if !self.content_rev.reserve_slack()
+                || self.text.len() < LARGE_SNAPSHOT_SLACK_MIN_LEN
+            {
+                self.text.len()
+            } else {
+                non_secure_snapshot_capacity(self.text.len())
+            };
+            let mut buf = String::with_capacity(cap);
+            let hash = copy_and_hash_str(&self.text, &mut buf);
+            (buf, Some(hash))
+        } else if self.secure
             || !self.content_rev.reserve_slack()
             || self.text.len() < LARGE_SNAPSHOT_SLACK_MIN_LEN
         {
-            self.text.clone()
+            (self.text.clone(), None)
         } else {
             let mut buf = String::with_capacity(non_secure_snapshot_capacity(self.text.len()));
             buf.push_str(&self.text);
-            buf
+            (buf, None)
         };
+        let mut content_rev = self.content_rev.detached();
+        if let Some(hash) = certified_hash {
+            content_rev.set_certified_hash(text.as_ptr().addr(), text.capacity(), text.len(), hash);
+        }
         TextEdit {
             text,
             anchor: self.anchor,
@@ -322,7 +373,7 @@ impl TextEdit {
             allowed_marks: self.allowed_marks,
             allowed_blocks: self.allowed_blocks,
             edited_tag: self.edited_tag,
-            content_rev: self.content_rev.detached(),
+            content_rev,
             column: self.column,
             affinity: self.affinity,
             dir: self.dir,
@@ -345,10 +396,24 @@ impl TextEdit {
     /// `TextEdit::drop` runs full-capacity volatile zeroization on `dst`'s previous allocation.
     #[doc(hidden)]
     pub fn refresh_view_snapshot_into(&self, dst: &mut TextEdit) {
+        self.refresh_view_snapshot_inner(dst, false);
+    }
+
+    /// Like [`Self::refresh_view_snapshot_into`], and when this field is a non-empty plain
+    /// direct-display field (and `dst` is non-secure), fingerprints the live copied bytes during
+    /// the copy so downstream view sync skips a second full-text pass while still catching
+    /// out-of-band `pub TextEdit.text` writes.
+    #[doc(hidden)]
+    pub fn refresh_view_snapshot_certified_into(&self, dst: &mut TextEdit) {
+        self.refresh_view_snapshot_inner(dst, true);
+    }
+
+    fn refresh_view_snapshot_inner(&self, dst: &mut TextEdit, certify: bool) {
         if self.secure || dst.secure {
             *dst = self.view_snapshot();
             return;
         }
+        let should_certify = certify && self.is_direct_display() && !self.text.is_empty();
         let Self {
             text,
             anchor,
@@ -389,7 +454,7 @@ impl TextEdit {
         let should_shrink =
             dst.text.capacity() > 65_536 && dst.text.capacity() > text.len().saturating_mul(4);
         let should_grow = dst.text.capacity() < text.len();
-        if should_shrink || should_grow {
+        let certified_hash = if should_shrink || should_grow {
             wipe(&mut dst.text);
             let next_cap = if text.is_empty() {
                 0
@@ -401,12 +466,23 @@ impl TextEdit {
                 text.len().saturating_mul(2).max(64)
             };
             let mut next = String::with_capacity(next_cap);
-            next.push_str(text);
+            let hash = if should_certify {
+                Some(copy_and_hash_str(text, &mut next))
+            } else {
+                next.push_str(text);
+                None
+            };
             dst.text = next;
+            hash
         } else {
             dst.text.clear();
-            dst.text.push_str(text);
-        }
+            if should_certify {
+                Some(copy_and_hash_str(text, &mut dst.text))
+            } else {
+                dst.text.push_str(text);
+                None
+            }
+        };
         dst.anchor = *anchor;
         dst.focus = *focus;
         dst.secondary.clone_from(secondary);
@@ -430,6 +506,14 @@ impl TextEdit {
         dst.allowed_blocks = *allowed_blocks;
         dst.edited_tag = *edited_tag;
         dst.content_rev = content_rev.detached();
+        if let Some(hash) = certified_hash {
+            dst.content_rev.set_certified_hash(
+                dst.text.as_ptr().addr(),
+                dst.text.capacity(),
+                dst.text.len(),
+                hash,
+            );
+        }
         dst.column = *column;
         dst.affinity = *affinity;
         dst.dir = *dir;

@@ -173,12 +173,20 @@ impl TextEdit {
     #[doc(hidden)]
     pub fn view_snapshot(&self) -> TextEdit { self.clone() }
     #[doc(hidden)]
+    pub fn view_snapshot_certified(&self) -> TextEdit {
+        self.view_snapshot()
+    }
+    #[doc(hidden)]
     pub fn refresh_view_snapshot_into(&self, dst: &mut TextEdit) {
         if self.secure || dst.secure {
             *dst = self.view_snapshot();
         } else {
             dst.clone_from(self);
         }
+    }
+    #[doc(hidden)]
+    pub fn refresh_view_snapshot_certified_into(&self, dst: &mut TextEdit) {
+        self.refresh_view_snapshot_into(dst);
     }
     #[doc(hidden)]
     pub fn reset_for_non_secure_pool(&mut self) -> bool {
@@ -448,9 +456,7 @@ impl TextEdit {
     pub fn text_fingerprint(&self) -> (usize, u64) { (self.text.len(), Self::hash_bytes(self.text.as_bytes())) }
     #[doc(hidden)]
     pub fn hash_bytes(bytes: &[u8]) -> u64 {
-        let mut h = rune_core::fx::FxHasher::default();
-        bytes.hash(&mut h);
-        h.finish()
+        rune_text_types::edit::hints::fx_hash_bytes(bytes)
     }
     #[doc(hidden)]
     pub fn cached_text_hash(&self) -> Option<u64> { None }
@@ -458,6 +464,8 @@ impl TextEdit {
     pub fn certify_text_hash(&mut self) -> u64 { Self::hash_bytes(self.text.as_bytes()) }
     #[doc(hidden)]
     pub fn certified_text_hash(&self) -> Option<u64> { None }
+    #[doc(hidden)]
+    pub fn clear_certified_text_hash(&mut self) {}
     fn masked_display(&self) -> String {
         match self.masking() {
             Masking::Hidden { multiline: false } => {

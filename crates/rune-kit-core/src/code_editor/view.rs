@@ -317,7 +317,10 @@ impl CodeEditor {
         let (spans, syntax_pending) = if edit.is_secure() {
             (rune::SharedSpans::from_vec(std::mem::take(&mut self.surface.extra_spans)), None)
         } else {
-            if !edit.text.is_empty() && (self.highlighter.is_some() || lang.is_some()) {
+            if !edit.text.is_empty()
+                && (self.highlighter.is_some() || lang.is_some())
+                && edit.certified_text_hash().is_none()
+            {
                 let _ = edit.certify_text_hash();
             }
             let active_line = active_line_for_syntax.unwrap_or_else(|| {
