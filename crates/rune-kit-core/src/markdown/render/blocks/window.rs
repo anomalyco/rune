@@ -666,6 +666,21 @@ impl WindowedBlocks {
         })
     }
 
+    fn build_block_with_trailing(&self, i: usize, gap: f32, trailing_child: El) -> El {
+        let Some(blk) = self.blocks.block(i) else { return el() };
+        let prev = self.blocks.prev_non_skipped(i);
+        let top = top_level_margin_top(&blk.block, i, prev, &self.style);
+        let r = self.renderer_for(blk, i);
+        memo::with_renderer(&r, || {
+            let (b, map, pb) = (&blk.block, &blk.map, blk.pre.as_deref());
+            let cap_prose = is_prose_block(b) || r.s.prose_center;
+            let dir = blk.inherited_dir.or(r.tentative);
+            let prose_width = r.s.prose_width.filter(|_| cap_prose);
+            let child_el = r.leaf_block(b, pb, map, true, false, &blk.key).trailing_on_last_line(gap, trailing_child);
+            finish_windowed_block_el(child_el, dir, prose_width, r.s.prose_center, top)
+        })
+    }
+
     fn copy_range(&self, range: &rune::VirtualDocumentCopyRange) -> Option<String> {
         copy_windowed_range(&self.blocks, &self.cfg, &self.style, self.copy_src.as_deref(), range)
     }
@@ -685,13 +700,23 @@ impl Renderer<'_> {
         let mirrored = sync_mirrored_blocks(
             slot_key, blocks, pre, chunks, &self.sources, &self.tasks, starts, maps, keys, self.streaming,
         );
-        let block_count = mirrored.len;
+        let trailing_para = if mirrored.len > 0
+            && !self.streaming
+            && self.reveal_lines.is_none()
+            && blocks.last().is_some_and(|b| matches!(b, Block::Para(_)))
+            && self.trailing_last_line.borrow().is_some()
+        {
+            self.trailing_last_line.borrow_mut().take()
+        } else {
+            None
+        };
+        let block_count = if trailing_para.is_some() { mirrored.len - 1 } else { mirrored.len };
         let uniform_est = (self.s.body.line_px() * 2.0 + self.s.paragraph_margin[1]).max(1.0);
-        let prefix_ver = (self.doc_id.or(self.fence_doc), mirrored.prefix_epoch);
+        let prefix_ver = (self.doc_id.or(self.fence_doc), mirrored.prefix_epoch, trailing_para.is_some());
         let style_est_ver = style_estimates_digest(self.cfg, self.s);
         let est_ver = estimates_version_digest(mirrored.est_epoch, mirrored.prefix_epoch, style_est_ver);
         let copy_rev = hash_of((
-            8u8, self.doc_id.or(self.fence_doc), mirrored.prefix_epoch, mirrored.doc_edit_epoch, self.copy_source,
+            8u8, self.doc_id.or(self.fence_doc), mirrored.prefix_epoch, mirrored.doc_edit_epoch, self.copy_source, trailing_para.is_some(),
         )).max(1);
 
         let snap = Rc::new(WindowedBlocks {
@@ -708,6 +733,7 @@ impl Renderer<'_> {
         let key_snap = Rc::clone(&snap);
         let build_snap = Rc::clone(&snap);
         let est_snap = Rc::clone(&snap);
+        let tail_snap = trailing_para.is_some().then(|| Rc::clone(&snap));
         let copy_snap = snap;
 
         // Use `virtual_row_heights_erased` + `virtual_row_heights_version` paired with
@@ -741,11 +767,16 @@ impl Renderer<'_> {
 
         // Plain non-growth wrapper prevents `RemountBlocker::DirectInGrowth` even when an
         // enclosing growth container wraps the Markdown document.
-        let wrapper = col()
+        let mut wrapper = col()
             .w_full()
             .transition(rune::Transition::none())
             .child_exit(rune::Transition::none())
             .child(vblocks);
+        if let (Some((gap, trailing_child)), Some(tail_snap)) = (trailing_para, tail_snap) {
+            let tail_key = tail_snap.block_key(block_count);
+            let tail_el = tail_snap.build_block_with_trailing(block_count, gap, trailing_child).key(tail_key.into_owned());
+            wrapper = wrapper.child(tail_el);
+        }
         self.append_unattached_trailing(wrapper, blocks)
     }
 }

@@ -334,7 +334,7 @@ impl Renderer<'_> {
             }
             Block::Image { src, alt, title } => self.image(src, alt, title),
             Block::Rule if s.rule.a <= 0.0 => el().w_full().h(0.0),
-            Block::Rule => el().w_full().h(0.5).fill(s.rule),
+            Block::Rule => el().role("separator").w_full().h(0.5).fill(s.rule),
             Block::List { .. } | Block::Quote(_) => unreachable!(),
         }
     }

@@ -55,6 +55,7 @@ pub(super) struct StreamParser {
     pending: Vec<u8>,
     max_escape_bytes: usize,
     pub(super) active_style: AnsiStyle,
+    active_link: Option<String>,
     pending_cr: bool,
     pub(super) overwrite_cr: bool,
     utf8_buf: [u8; 4],
@@ -74,6 +75,7 @@ impl StreamParser {
             pending: Vec::new(),
             max_escape_bytes: DEFAULT_MAX_ESCAPE_BYTES,
             active_style: AnsiStyle::default(),
+            active_link: None,
             pending_cr: false,
             overwrite_cr: true,
             utf8_buf: [0; 4],
@@ -89,6 +91,7 @@ impl StreamParser {
         self.state = EscapeState::Ground;
         self.pending.clear();
         self.active_style = AnsiStyle::default();
+        self.active_link = None;
         self.pending_cr = false;
         self.utf8_len = 0;
     }
@@ -253,7 +256,7 @@ impl StreamParser {
                     let b = bytes[pos];
                     if b == b'\\' {
                         pos += 1;
-                        self.pending.clear();
+                        self.finish_osc();
                         self.state = EscapeState::Ground;
                     } else if b == ESC {
                         pos += 1;
@@ -308,7 +311,7 @@ impl StreamParser {
     fn step_string_payload(&mut self, chunk: &str, pos: usize, is_osc: bool, buf: &mut LogBuffer) -> usize {
         let b = chunk.as_bytes()[pos];
         if is_osc && b == BEL {
-            self.pending.clear();
+            self.finish_osc();
             self.state = EscapeState::Ground;
             return pos + 1;
         }
@@ -383,6 +386,13 @@ impl StreamParser {
         }
     }
 
+    fn finish_osc(&mut self) {
+        if let Some(link) = super::filter::parse_osc8(&self.pending) {
+            self.active_link = link;
+        }
+        self.pending.clear();
+    }
+
     fn emit_text(&mut self, slice: &str, buf: &mut LogBuffer) {
         if slice.is_empty() {
             return;
@@ -393,7 +403,7 @@ impl StreamParser {
                 buf.clear_open_line();
             }
         }
-        buf.append_text(slice, self.active_style);
+        buf.append_text(slice, self.active_style, self.active_link.as_deref());
     }
 
     fn dispatch_csi(&mut self, final_byte: u8, buf: &mut LogBuffer) {

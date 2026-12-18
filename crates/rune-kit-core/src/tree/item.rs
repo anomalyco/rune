@@ -135,8 +135,8 @@ impl TreeItem {
         }
         e = if r.selected {
             e.fill(style.selected)
-        } else if editor.is_some() {
-            e
+        } else if editor.is_some() || r.is_disabled() {
+            e.disabled(r.is_disabled())
         } else {
             let h = e.hover(style.hover);
             match t.hover_motion {

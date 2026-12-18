@@ -67,8 +67,8 @@ pub mod zoom_pan;
 
 #[cfg(feature = "ansi-log")]
 pub use ansi_log::{
-    AnsiColor, AnsiLine, AnsiLog, AnsiLogView, AnsiMatch, AnsiPalette, AnsiResolved, AnsiRun, AnsiStyle, AnsiUnderline,
-    LogView,
+    AnsiColor, AnsiLine, AnsiLink, AnsiLog, AnsiLogView, AnsiMatch, AnsiPalette, AnsiResolved, AnsiRun, AnsiStyle,
+    AnsiUnderline, FilePathSpan, LogLevel, LogView, detect_file_paths, detect_log_level, detect_timestamp,
 };
 #[cfg(feature = "chart")]
 pub use chart::{BarChart, LineChart};

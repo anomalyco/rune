@@ -54,6 +54,109 @@ pub fn word_diff(old: &str, new: &str) -> (Option<Range<usize>>, Option<Range<us
     (ra, rb)
 }
 
+/// Maximum `old_tokens * new_tokens` product passed to multi-token Myers/LCS diffing inside
+/// [`word_diff_ranges`]; inputs beyond this budget fall back to a single prefix/suffix-trimmed
+/// enclosing byte range per side so huge lines stay `O(N)` with no quadratic allocation.
+const MAX_WORD_DIFF_CELLS: usize = 65_536;
+
+fn trimmed_enclosing_ranges(old: &str, new: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+    let mut prefix = 0usize;
+    for (a, b) in old.chars().zip(new.chars()) {
+        if a != b {
+            break;
+        }
+        prefix += a.len_utf8();
+    }
+    let old_rem = &old[prefix..];
+    let new_rem = &new[prefix..];
+    let mut suffix = 0usize;
+    for (a, b) in old_rem.chars().rev().zip(new_rem.chars().rev()) {
+        if a != b {
+            break;
+        }
+        suffix += a.len_utf8();
+    }
+    let old_end = old.len() - suffix;
+    let new_end = new.len() - suffix;
+    let ra = if prefix < old_end { vec![prefix..old_end] } else { Vec::new() };
+    let rb = if prefix < new_end { vec![prefix..new_end] } else { Vec::new() };
+    (ra, rb)
+}
+
+/// Distinct, coalesced changed UTF-8 byte ranges for `old` and `new` using multi-token shortest
+/// edit script (LCS dual) over the same word tokenizer as [`word_diff`].
+///
+/// Unlike [`word_diff`] (which returns a single enclosing range per side), unchanged tokens between
+/// edits stay unhighlighted. Lines exceeding [`MAX_LINE_DIFF_LENGTH`] UTF-16 code units or
+/// [`MAX_WORD_DIFF_CELLS`] token-pair cells fall back to a single char-boundary prefix/suffix
+/// trimmed range per side in linear time and memory.
+pub fn word_diff_ranges(old: &str, new: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+    if old == new {
+        return (Vec::new(), Vec::new());
+    }
+    let too_long = |s: &str| {
+        s.len() > MAX_LINE_DIFF_LENGTH
+            && s.encode_utf16().take(MAX_LINE_DIFF_LENGTH + 1).count() > MAX_LINE_DIFF_LENGTH
+    };
+    if too_long(old) || too_long(new) {
+        return trimmed_enclosing_ranges(old, new);
+    }
+    let (ta, tb) = (tokens(old), tokens(new));
+    let mut pre = 0usize;
+    let min_len = ta.len().min(tb.len());
+    while pre < min_len && old[ta[pre].clone()] == new[tb[pre].clone()] {
+        pre += 1;
+    }
+    let mut suf = 0usize;
+    while pre + suf < min_len
+        && old[ta[ta.len() - 1 - suf].clone()] == new[tb[tb.len() - 1 - suf].clone()]
+    {
+        suf += 1;
+    }
+    let ta_mid = &ta[pre..ta.len() - suf];
+    let tb_mid = &tb[pre..tb.len() - suf];
+    if ta_mid.is_empty() && tb_mid.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    if ta_mid.len().saturating_mul(tb_mid.len()) > MAX_WORD_DIFF_CELLS {
+        let ra = ta_mid.first().map(|f| vec![f.start..ta_mid[ta_mid.len() - 1].end]).unwrap_or_default();
+        let rb = tb_mid.first().map(|f| vec![f.start..tb_mid[tb_mid.len() - 1].end]).unwrap_or_default();
+        return (ra, rb);
+    }
+    let sa: Vec<&str> = ta_mid.iter().map(|r| &old[r.clone()]).collect();
+    let sb: Vec<&str> = tb_mid.iter().map(|r| &new[r.clone()]).collect();
+    let (mut a, mut b) = (0usize, 0usize);
+    let (mut ra, mut rb): (Vec<Range<usize>>, Vec<Range<usize>>) = (Vec::new(), Vec::new());
+    let push_span = |out: &mut Vec<Range<usize>>, toks: &[Range<usize>], from: usize, to: usize| {
+        let (start, end) = (toks[from].start, toks[to - 1].end);
+        if let Some(last) = out.last_mut()
+            && last.end == start
+        {
+            last.end = end;
+        } else {
+            out.push(start..end);
+        }
+    };
+    for c in diff(&sa, &sb) {
+        let count = c.count as usize;
+        match c.edit {
+            Edit::Removed => {
+                push_span(&mut ra, ta_mid, a, a + count);
+                a += count;
+            }
+            Edit::Added => {
+                push_span(&mut rb, tb_mid, b, b + count);
+                b += count;
+            }
+            Edit::Kept => {
+                a += count;
+                b += count;
+            }
+        }
+    }
+    (ra, rb)
+}
+
 /// JavaScript's `\s`: WhiteSpace and LineTerminator (`U+FEFF` included, `U+0085` excluded).
 pub(super) fn js_space(c: char) -> bool {
     matches!(

@@ -301,3 +301,45 @@ fn double_strike_emits_s_tag_and_double_underline_keeps_plain_and_html_clean() {
     assert_eq!(plain, "İ old total");
     assert_eq!(html.as_deref(), Some("<p>İ <em><s>old</s></em> total</p>"));
 }
+
+#[test]
+fn copy_html_emits_blockquote_hr_table_sections_and_task_checkboxes() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().key("doc").size(400.0, 400.0).selection_group(true)
+            .child(col().role("blockquote").child(crate::text("Quoted").selectable(true)))
+            .child(crate::el().role("separator").size(200.0, 1.0))
+            .child(
+                col().role("table")
+                    .child(crate::row().role("row").child(crate::el().role("columnheader").child(crate::text("H").selectable(true))))
+                    .child(crate::row().role("row").child(crate::el().role("cell").child(crate::text("B").selectable(true)))),
+            )
+            .child(
+                col().role("table")
+                    .child(
+                        crate::row().role("row")
+                            .child(crate::el().role("rowheader").child(crate::text("K").selectable(true)))
+                            .child(crate::el().role("cell").child(crate::text("V").selectable(true))),
+                    ),
+            )
+            .child(
+                col().role("list")
+                    .child(crate::row().role("checkbox").checked(true).child(crate::text("Done").selectable(true)))
+                    .child(crate::row().role("checkbox").checked(false).child(crate::text("Todo").selectable(true)))
+                    .child(crate::row().role("checkbox").checked_mixed().child(crate::text("Half").selectable(true))),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (400.0, 400.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.select_all_text("doc"));
+    rt.frame(0.0);
+    let (_, html) = rt.copy_content().expect("selection copied");
+    let html = html.expect("html payload");
+    assert!(html.contains("<blockquote>Quoted</blockquote>"), "{html}");
+    assert!(html.contains("</blockquote><hr><table>"), "{html}");
+    assert!(html.contains("<table><thead><tr><th>H</th></tr></thead><tbody><tr><td>B</td></tr></tbody></table>"), "{html}");
+    assert!(html.contains("<table><tbody><tr><th>K</th><td>V</td></tr></tbody></table>"), "{html}");
+    assert!(html.contains("<input type=\"checkbox\" checked disabled> Done"), "{html}");
+    assert!(html.contains("<input type=\"checkbox\" disabled> Todo"), "{html}");
+    assert!(html.contains("<input type=\"checkbox\" disabled aria-checked=\"mixed\"> Half"), "{html}");
+}

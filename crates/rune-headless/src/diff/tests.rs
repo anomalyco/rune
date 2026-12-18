@@ -781,3 +781,47 @@ fn diff_state_clears_highlights_and_selection_guards_logo_rtl_and_bounds() {
         assert_eq!(st.selection(), None);
     }
 }
+
+#[test]
+fn word_diff_ranges_returns_distinct_coalesced_ranges_and_bounds_huge_lines() {
+    assert_eq!(word_diff_ranges("same line", "same line"), (Vec::new(), Vec::new()));
+
+    let old = "MAX_RETRIES = 3";
+    let new = "MAX_ATTEMPTS = 5";
+    let (ra, rb) = word_diff_ranges(old, new);
+    assert_eq!(ra.len(), 2, "unchanged ` = ` must stay split: {ra:?}");
+    assert_eq!(rb.len(), 2, "unchanged ` = ` must stay split: {rb:?}");
+    assert_eq!(&old[ra[0].clone()], "MAX_RETRIES");
+    assert_eq!(&old[ra[1].clone()], "3");
+    assert_eq!(&new[rb[0].clone()], "MAX_ATTEMPTS");
+    assert_eq!(&new[rb[1].clone()], "5");
+
+    // Existing single-range helper stays unchanged.
+    assert_eq!(word_diff(old, new), (Some(0..old.len()), Some(0..new.len())));
+
+    // Adjacent changed tokens coalesce into one span; pure insertion leaves old empty.
+    let (ins_a, ins_b) = word_diff_ranges("let x = 1;", "let mut y = 1;");
+    assert!(ins_a.len() == 1 && &("let x = 1;")[ins_a[0].clone()] == "x");
+    assert_eq!(ins_b.len(), 1);
+    assert_eq!(&("let mut y = 1;")[ins_b[0].clone()], "mut y");
+
+    // Pure insertion.
+    let (pa, pb) = word_diff_ranges("ab", "ab!");
+    assert!(pa.is_empty());
+    assert_eq!(pb, vec![2..3]);
+
+    // Lines exceeding MAX_LINE_DIFF_LENGTH fall back to a single char-boundary trimmed range.
+    let pad = "é".repeat(1_100);
+    let big_old = format!("{pad}OLD{pad}");
+    let big_new = format!("{pad}NEW!{pad}");
+    let (ba, bb) = word_diff_ranges(&big_old, &big_new);
+    assert_eq!(ba, vec![pad.len()..pad.len() + 3]);
+    assert_eq!(bb, vec![pad.len()..pad.len() + 4]);
+
+    // Token-pair product exceeding MAX_WORD_DIFF_CELLS stays bounded with one range per side.
+    let dense_old = "a;".repeat(200);
+    let dense_new = "b:".repeat(200);
+    let (da, db) = word_diff_ranges(&dense_old, &dense_new);
+    assert_eq!(da, vec![0..dense_old.len()]);
+    assert_eq!(db, vec![0..dense_new.len()]);
+}

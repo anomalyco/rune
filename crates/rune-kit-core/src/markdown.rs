@@ -251,6 +251,8 @@ pub struct Markdown {
     inline_text_key: Option<u64>,
     selectable: bool,
     copy_source: bool,
+    copy_html: bool,
+    mono_tab_columns: std::num::NonZeroU8,
     scroll_wide: bool,
     wrap_code: bool,
     wrap_anywhere: bool,
@@ -321,7 +323,8 @@ impl Markdown {
             && self.text_links.is_none()
             && self.inline_text.is_none()
             && self.on_task.is_none()
-            && !(self.selectable && self.copy_source)
+            && !(self.selectable && (self.copy_source || !self.copy_html))
+            && self.mono_tab_columns == rune::text::DEFAULT_MONO_TAB_COLUMNS
             && self.highlighter.is_builtin()
             && self.renderers.is_none()
             && self.diagram_frame.is_none()
@@ -456,22 +459,41 @@ impl Markdown {
             .selection_group(self.selectable)
         });
         let root = if self.streaming && !self.streaming_motion { root.instant_changes() } else { root };
-        let Some(copy_src) = copy_src else {
-            return root;
+        let copy_html = self.copy_html;
+        let plain_fallback = move |sel: &rune::TextSelection| {
+            (!copy_html && (!sel.text().is_empty() || sel.truncated())).then(|| sel.text().to_owned())
         };
-        let names = if chunked || (windowed_blocks && keys.is_empty()) {
-            Vec::new()
+        let root = if let Some(copy_src) = copy_src {
+            let names = if chunked || (windowed_blocks && keys.is_empty()) {
+                Vec::new()
+            } else {
+                rendered_keys(blocks.len(), &keys)
+            };
+            if windowed_blocks {
+                // Detach from `Parsed`'s `Rc<Vec<usize>>` so streaming appends keep strong count 1.
+                let starts_copy: Box<[usize]> = starts.as_slice().into();
+                root.selection_copy(move |sel| {
+                    copy_src
+                        .with_str(|s| source_copy(s, &starts_copy, &names, false, true, sel))
+                        .or_else(|| plain_fallback(sel))
+                })
+            } else {
+                root.selection_copy(move |sel| {
+                    copy_src
+                        .with_str(|s| source_copy(s, &starts, &names, chunked, false, sel))
+                        .or_else(|| plain_fallback(sel))
+                })
+            }
+        } else if self.selectable && !copy_html {
+            root.selection_copy(plain_fallback)
         } else {
-            rendered_keys(blocks.len(), &keys)
+            root
         };
-        if windowed_blocks {
-            // Detach from `Parsed`'s `Rc<Vec<usize>>` so streaming appends keep strong count 1.
-            let starts_copy: Box<[usize]> = starts.as_slice().into();
-            return root.selection_copy(move |sel| {
-                copy_src.with_str(|s| source_copy(s, &starts_copy, &names, false, true, sel))
-            });
+        if self.selectable && !self.copy_html {
+            root.selection_copy_html(|_| None)
+        } else {
+            root
         }
-        root.selection_copy(move |sel| copy_src.with_str(|s| source_copy(s, &starts, &names, chunked, false, sel)))
     }
 }
 
