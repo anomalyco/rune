@@ -321,7 +321,11 @@ fn unanchored_present_worker_spans_anchor_at_start_and_rebase_earlier_arrivals()
         .expect("rebased present");
     let r_acq = r_events
         .iter()
-        .find(|e| e.get("cat").as_str() == "stage" && e.get("name").as_str() == "acquire")
+        .find(|e| {
+            e.get("ph").as_str() == "X"
+                && e.get("cat").as_str() == "stage"
+                && e.get("name").as_str() == "acquire"
+        })
         .expect("rebased Acquire");
     assert_eq!(r_submit.get("ts").as_f64(), 0.0);
     assert_eq!(r_submit.get("dur").as_f64(), 2_000.0);
