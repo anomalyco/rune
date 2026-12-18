@@ -8,7 +8,7 @@ use crate::engine::{
 };
 use crate::fonts::locale::{FontStyle, FontWeight};
 use super::compose::{
-    ComposeScratch, Prop, SpanArena, push_inline_boxes, push_no_wrap_props,
+    ComposeScratch, InlineFeatures, Prop, SpanArena, push_inline_boxes, push_no_wrap_props,
     push_span_line_height_modes, push_span_props, resolve_default_features,
     resolve_engine_variations, resolve_family_stack, resolve_family_stack_split,
 };
@@ -374,7 +374,7 @@ impl TextSystem {
             default_span.letter_spacing = base_spacing * scale;
             default_span.word_spacing = if fit { -justify::BASE_EM * style.size * scale } else { 0.0 };
             default_span.locale = engine_lang;
-            default_span.features = &default_feats;
+            default_span.features = default_feats.as_slice();
             default_span.variations = default_vars.as_slice();
             default_span.overflow_wrap = wrap_anywhere;
 
@@ -384,22 +384,17 @@ impl TextSystem {
             push_no_wrap_props(arena, text, &scratch.no_wrap);
             let mono_stack_idx = mono_ids.as_ref().map(|m| arena.intern_families(m.clone()));
             let mono_feats_idx = has_mono_span
-                .then(|| arena.intern_features(mono_span_feats.to_vec()));
+                .then(|| arena.intern_features(InlineFeatures::from_slice(mono_span_feats.as_ref())));
             push_span_props(
                 arena, fonts, aliases, text, spans, style, scale, line_height_mode, rel_ratio,
                 mono_stack_idx, mono_feats_idx, &base_axes, base_spacing, mono_style, corrected, scratch,
             );
             for ov in family_overrides {
-                let mut mapped = Vec::with_capacity(ov.features.len() + 2);
-                if !ov.is_mono && style.tracking == 0.0 && corrected {
-                    for tag in [b"liga", b"clig"] {
-                        if !ov.features.iter().any(|f| f.tag == *tag) {
-                            mapped.push(crate::engine::Feature::new(*tag, 1));
-                        }
-                    }
-                }
-                mapped.extend_from_slice(&ov.features);
-                let fi = arena.intern_features(mapped);
+                let reenable = !ov.is_mono && style.tracking == 0.0 && corrected;
+                let fi = arena.intern_features(InlineFeatures::from_slice_with_ligatures(
+                    &ov.features,
+                    reenable,
+                ));
                 arena.push(ov.range.clone(), Prop::Features(fi));
             }
             push_span_line_height_modes(

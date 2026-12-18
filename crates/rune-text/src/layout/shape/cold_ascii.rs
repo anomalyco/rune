@@ -371,11 +371,7 @@ impl TextSystem {
             unligated_slice,
             predicted_family_feats.as_deref(),
         );
-        let resolved_features: Box<[crate::engine::Feature]> = if default_feats.is_empty() {
-            Box::default()
-        } else {
-            default_feats.into_boxed_slice()
-        };
+        let resolved_features: Box<[crate::engine::Feature]> = default_feats.into_boxed_slice();
         let base_axes = self.primary_axes(style.family, style.weight, style.italic);
         let (sans_stack, _) = self.resolve_base_family_stacks(style.family, false);
         let (sans, primary_len): (Rc<[FontFamilyName<'static>]>, usize) = match sans_stack {
