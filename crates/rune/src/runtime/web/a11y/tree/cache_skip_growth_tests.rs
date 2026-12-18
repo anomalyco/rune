@@ -5,6 +5,7 @@ use super::*;
 
 #[test]
 fn growth_stack_and_trailing_dirty_sibling_skip_settled_reflow_prefix() {
+    let _labels = crate::labels::test_lock();
     struct State {
         count: usize,
         tall_40: bool,
@@ -150,12 +151,63 @@ fn growth_stack_and_trailing_dirty_sibling_skip_settled_reflow_prefix() {
     );
 
     // 4. Expanding a middle row inside the `growth` stack preserves exact geometry parity both
-    //    mid-growth and once settled.
+    //    mid-growth and once settled, and reconciles on the active -> idle transition before
+    //    returning to O(1) Stage 1 skips on subsequent idle scroll frames.
     settle(&mut rt);
     let _ = sync_and_check(&rt, &mut mirror, &mut model, "pre-grow");
     rt.update(|s, _| s.tall_40 = true);
     rt.frame(1.0 / 60.0);
     let _ = sync_and_check(&rt, &mut mirror, &mut model, "mid-grow");
+    let was_growing = mirror.tree_cache.prev_has_growth;
     settle(&mut rt);
     let _ = sync_and_check(&rt, &mut mirror, &mut model, "post-grow");
+    assert!(
+        !mirror.tree_cache.prev_has_growth,
+        "settled frame must clear prev_has_growth"
+    );
+    if was_growing {
+        let ws_post = mirror.tree_cache.last_stats();
+        assert!(
+            ws_post.nodes_visited > 0,
+            "active -> settled growth transition must reconcile instead of taking Stage 1: {ws_post:?}"
+        );
+    }
+    rt.update_if(|_, tx| {
+        tx.scroll_to_instant("pane", 0.0, 120.0);
+        false
+    });
+    rt.frame(0.0);
+    let _ = sync_and_check(&rt, &mut mirror, &mut model, "post-grow-idle-scroll");
+    let ws_idle = mirror.tree_cache.last_stats();
+    assert!(
+        ws_idle.nodes_visited == 0 && ws_idle.items_reused >= 241 * 2,
+        "idle scroll after growth settled must return to Stage 1 fast path: {ws_idle:?}"
+    );
+
+    // 5. Force the exact active -> idle boundary (`prev_has_growth && !has_growth`) on an
+    //    otherwise scroll-only frame with unchanged spatial digests/touch_seq: Stage 1 and
+    //    `F_DESC_GROWTH` stay blocked for that single settling frame, then clear for O(1) skips.
+    mirror.tree_cache.prev_has_growth = true;
+    rt.update_if(|_, tx| {
+        tx.scroll_to_instant("pane", 0.0, 140.0);
+        false
+    });
+    rt.frame(0.0);
+    let _ = sync_and_check(&rt, &mut mirror, &mut model, "growth-settle-reconcile");
+    let ws_settle = mirror.tree_cache.last_stats();
+    assert!(
+        ws_settle.nodes_visited > 0 && !mirror.tree_cache.prev_has_growth,
+        "active -> idle growth transition must block Stage 1 once and clear prev_has_growth: {ws_settle:?}"
+    );
+    rt.update_if(|_, tx| {
+        tx.scroll_to_instant("pane", 0.0, 160.0);
+        false
+    });
+    rt.frame(0.0);
+    let _ = sync_and_check(&rt, &mut mirror, &mut model, "growth-settle-next-idle");
+    let ws_next = mirror.tree_cache.last_stats();
+    assert!(
+        ws_next.nodes_visited == 0 && ws_next.items_reused >= 241 * 2,
+        "subsequent idle frame after settle must skip in O(1): {ws_next:?}"
+    );
 }

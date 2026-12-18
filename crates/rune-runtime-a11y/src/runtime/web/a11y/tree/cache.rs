@@ -94,6 +94,7 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
         let has_growth = !self.paint.row_dy.is_empty() || !self.paint.row_dy_exact.is_empty()
             || !self.paint.row_h.is_empty()
             || self.motion.stacks.values().any(|s| s.moving || s.growing);
+        let growth_settled = can_use_prev && cache.prev_has_growth && !has_growth;
         let has_fold = !self.scroll.fold_sections.is_empty() || !self.motion.fold_headers.is_empty();
         let (pd, lsd, digest_changed) = match digests {
             Some((pd, lsd)) => (pd, lsd, !can_use_prev || pd != cache.cur.positioned_digest || lsd != cache.cur.live_spatial_digest),
@@ -123,7 +124,7 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
                 || ((s & AnimSource::LOOP) != 0 && self.has_any_spatial_loop())
         };
         let spatial_changed = digest_changed || has_active_non_scroll_track || non_scroll_spatial
-            || self.paint.drawn_rect_wrote || has_growth || has_fold;
+            || self.paint.drawn_rect_wrote || has_growth || growth_settled || has_fold;
         let caret_changed = can_use_prev && cache.cur.has_caret
             && (caret_sel_rev != cache.cur.caret_sel_rev || (self.animating && !self.scene.is_all_resting()));
 
@@ -149,6 +150,7 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
                 false, root_pose, focused_idx, lsd, pd,
             );
             cache.last_touch_seq = cur_touch_seq;
+            cache.prev_has_growth = has_growth;
             #[cfg(any(test, feature = "test-helpers"))] { cache.last_stats = stats; }
             return;
         }
@@ -233,7 +235,8 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
         };
         let skip_ctx = SkipCtx {
             same_topology, tree_changed, layout_changed, text_fill_changed, rels_dirty, caret_dirty,
-            has_virtuals, has_growth, has_scale, all_spatial_dirty: self.paint.drawn_rect_wrote || deferred_overflow,
+            has_virtuals, has_growth: has_growth || growth_settled, has_scale,
+            all_spatial_dirty: self.paint.drawn_rect_wrote || deferred_overflow,
             strict_preorder, root_lang,
         };
         let skip_allowed = can_use_prev && is_preorder && !has_exiting && !cache.cur.has_exiting
@@ -531,6 +534,7 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
             has_exiting, has_non_contig, root_pose, focused_idx, lsd, pd,
         );
         cache.last_touch_seq = cur_touch_seq;
+        cache.prev_has_growth = has_growth;
         cache.unchanged = unchanged;
         cache.update_has_dup_keys(can_use_prev, unchanged);
         if !unchanged || cache.content_id == 0 { cache.content_id = cache.content_id.wrapping_add(1).max(1); }

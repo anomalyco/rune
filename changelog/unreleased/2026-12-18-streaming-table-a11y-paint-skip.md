@@ -1,1 +1,1 @@
-- **rune-runtime-a11y / rune-runtime-paint:** Keep settled `reflow_motion` prefix rows on the `O(dirty)` web a11y skip walk and offscreen clipped paint cull while a streaming tail row animates or an enclosing `growth` stack is idle.
+- **rune-runtime-a11y:** Keep settled `reflow_motion` prefix rows on the `O(dirty)` web a11y skip walk while a streaming tail row animates or an enclosing `growth` stack is idle (reconciling once on the active-to-idle growth transition).
