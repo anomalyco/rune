@@ -503,8 +503,7 @@ impl TextEdit {
     pub fn begin_edit_burst(&mut self) -> Option<std::num::NonZeroU64> { None }
     #[doc(hidden)]
     pub fn finish_edit_burst(&mut self, _token: std::num::NonZeroU64) {}
-    #[doc(hidden)]
-    pub fn flush_active_edit_burst(&mut self) {}
+
     #[doc(hidden)]
     pub fn cancel_edit_burst(_token: std::num::NonZeroU64) {}
     #[cfg(any(test, debug_assertions))]

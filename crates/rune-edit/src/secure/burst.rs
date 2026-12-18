@@ -249,18 +249,6 @@ impl TextEdit {
         );
     }
 
-    /// Flushes any active edit burst bound to `self` before invoking application callbacks or
-    /// focus/composition transitions.
-    #[doc(hidden)]
-    #[inline]
-    pub fn flush_active_edit_burst(&mut self) {
-        if let Some(burst) = ACTIVE_BURST.get()
-            && burst.same_edit(self)
-        {
-            self.finish_edit_burst(burst.token);
-        }
-    }
-
     /// Cancels an active edit burst matching `token` without publishing a combined [`LastEdit`].
     #[doc(hidden)]
     #[inline]

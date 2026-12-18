@@ -31,7 +31,7 @@ impl PendingPeriodSpace {
 /// Whether `ev` is a non-repeat single ASCII Space press without command/control/alt/logo or
 /// extended modifiers (Shift is allowed).
 #[inline]
-fn is_plain_space_key(ev: &KeyEvent, repeat: bool, ext_mod: bool) -> bool {
+pub(crate) fn is_plain_space_key(ev: &KeyEvent, repeat: bool, ext_mod: bool) -> bool {
     !repeat
         && !ext_mod
         && !ev.mods.cmd
@@ -43,7 +43,7 @@ fn is_plain_space_key(ev: &KeyEvent, repeat: bool, ext_mod: bool) -> bool {
 
 /// Applies `ev` to `edit` and updates `pending` for double-space period substitution inside the
 /// caller's `with_focused` closure so `on_input_change` fires once with the final text.
-fn apply_focused_key_with_smart_period(
+pub(crate) fn apply_focused_key_with_smart_period(
     edit: &mut crate::edit::TextEdit,
     ev: &KeyEvent,
     flow: Option<crate::text::EditFlowRef<'_>>,

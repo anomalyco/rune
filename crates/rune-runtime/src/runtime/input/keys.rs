@@ -711,7 +711,6 @@ impl RuntimeCore {
             if let Some(line_home_end) = line_home_end_override { edit.set_line_home_end(line_home_end); }
             let saved = crate::runtime::selection::click::SavedEditOverrides::apply(edit, overrides);
             let before_fp = (change.is_some() && !use_rev_change).then(|| edit.text_fingerprint());
-            if app_closure { edit.flush_active_edit_burst(); }
             let before_rev = edit.content_revision();
             (saved, before_fp, before_rev, edit.caret_stamp(), edit.is_composing())
         }) else { return false };
@@ -730,20 +729,18 @@ impl RuntimeCore {
         let mut ran_cb = false;
         if let Some(change) = change
             && access(app.states()).is_some_and(|e| {
-                let changed = if use_rev_change { e.content_revision() != before_rev } else { before_fp != Some(e.text_fingerprint()) };
-                if changed { e.flush_active_edit_burst(); }
-                changed
+                if use_rev_change {
+                    e.content_revision() != before_rev
+                } else {
+                    before_fp != Some(e.text_fingerprint())
+                }
             })
         {
             tx.with_input_cause(cause, |tx| change(app.states(), tx));
             if let Some(edit) = access(app.states()) { edit.mark_edited(); }
             ran_cb = true;
         }
-        let after = access(app.states()).map(|e| {
-            let (sel, comp) = (e.caret_stamp(), e.is_composing());
-            if out.blur || out.submit || comp || (selection_change.is_some() && !before_sel.same_carets(&sel)) { e.flush_active_edit_burst(); }
-            (sel, e.has_any_selection(), comp)
-        });
+        let after = access(app.states()).map(|e| (e.caret_stamp(), e.has_any_selection(), e.is_composing()));
         let after_composing = after.as_ref().is_none_or(|(_, _, c)| *c);
         if let Some((after_sel, _has_sel, _)) = after && !before_sel.same_carets(&after_sel) {
             if let Some(selection_change) = selection_change {
