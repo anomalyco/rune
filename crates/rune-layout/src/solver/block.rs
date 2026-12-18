@@ -20,13 +20,14 @@ use super::aspect::{
 use super::root::clear_hidden_subtree;
 use super::{LayoutSolver, StepOutcome};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub(crate) enum BlockXAlign {
+    #[default]
     Center,
     End,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct DeferredAlignChild {
     pub(crate) slot_idx: u32,
     pub(crate) align: BlockXAlign,
@@ -38,6 +39,69 @@ pub(crate) struct DeferredAlignChild {
     pub(crate) child_size: Size<f32>,
     pub(crate) overflow: Point<Overflow>,
     pub(crate) contain: Contain,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum TinyBuf<T: Copy + Default, const N: usize> {
+    Inline { buf: [T; N], len: u8 },
+    Heap(Vec<T>),
+}
+
+impl<T: Copy + Default, const N: usize> TinyBuf<T, N> {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self::Inline {
+            buf: [T::default(); N],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, value: T) {
+        const { assert!(N <= u8::MAX as usize) };
+        match self {
+            Self::Inline { buf, len } => {
+                let idx = usize::from(*len);
+                if idx < N {
+                    buf[idx] = value;
+                    *len += 1;
+                } else {
+                    let mut v = Vec::with_capacity(N.saturating_mul(2).max(1));
+                    v.extend_from_slice(buf.as_slice());
+                    v.push(value);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.push(value),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Inline { buf, len } => &buf[..usize::from(*len)],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => usize::from(*len),
+            Self::Heap(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn spilled(&self) -> bool {
+        matches!(self, Self::Heap(_))
+    }
 }
 
 #[cfg_attr(not(feature = "size-lean"), inline(always))]
@@ -87,8 +151,8 @@ pub(crate) struct BlockResumeState {
     pub(crate) all_collapsed_through: bool,
     pub(crate) overflow_rect: Rect<f32>,
     pub(crate) oof_candidates: OofCandidates,
-    pub(crate) deferred_align: Vec<DeferredAlignChild>,
-    pub(crate) direct_oof_indices: Vec<u32>,
+    pub(crate) deferred_align: TinyBuf<DeferredAlignChild, 4>,
+    pub(crate) direct_oof_indices: TinyBuf<u32, 8>,
 }
 
 pub(crate) fn enter_block(
@@ -202,8 +266,8 @@ pub(crate) fn enter_block(
         all_collapsed_through: true,
         overflow_rect: Rect::ZERO,
         oof_candidates: OofCandidates::new(),
-        deferred_align: Vec::new(),
-        direct_oof_indices: Vec::new(),
+        deferred_align: TinyBuf::new(),
+        direct_oof_indices: TinyBuf::new(),
     };
     match step_block(solver, &mut state, None) {
         StepOutcome::Done(out) => (None, StepOutcome::Done(out)),
@@ -489,11 +553,11 @@ pub(crate) fn step_block(
         if !s.direct_oof_indices.is_empty() {
             let end_x = finite_or_zero(s.content_inset.left + final_inner_w);
             let cands = s.oof_candidates.as_mut_slice();
-            for &oi in &s.direct_oof_indices {
+            for &oi in s.direct_oof_indices.as_slice() {
                 cands[oi as usize].static_position.x.area.end = end_x;
             }
         }
-        for &rec in &s.deferred_align {
+        for &rec in s.deferred_align.as_slice() {
             let ci = rec.slot_idx as usize;
             let final_free_x = finite_non_neg(final_inner_w - rec.child_outer_w);
             let target_extra_x = match rec.align {
@@ -554,4 +618,34 @@ pub(crate) fn step_block(
         offset: Point { x: s.border.left, y: s.border.top },
     });
     StepOutcome::Done(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TinyBuf;
+
+    #[test]
+    fn tiny_buf_inline_and_spill_preserve_order_and_clone() {
+        let mut buf: TinyBuf<u32, 4> = TinyBuf::new();
+        assert!(buf.is_empty());
+        assert_eq!(buf.len(), 0);
+        assert!(!buf.spilled());
+        for i in 0..4 {
+            buf.push(i * 10);
+            assert!(!buf.spilled());
+        }
+        assert_eq!(buf.len(), 4);
+        assert_eq!(buf.as_slice(), &[0, 10, 20, 30]);
+        let inline_clone = buf.clone();
+        assert!(!inline_clone.spilled());
+        assert_eq!(inline_clone.as_slice(), &[0, 10, 20, 30]);
+
+        buf.push(40);
+        assert!(buf.spilled());
+        assert_eq!(buf.len(), 5);
+        assert_eq!(buf.as_slice(), &[0, 10, 20, 30, 40]);
+        let heap_clone = buf.clone();
+        assert!(heap_clone.spilled());
+        assert_eq!(heap_clone.as_slice(), &[0, 10, 20, 30, 40]);
+    }
 }

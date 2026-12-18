@@ -5,8 +5,8 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use crate::length::{
-    AutoRepeatMode, GridTemplateComponent, GridTemplateRepetition, GridTrack, MAX_GRID_TRACKS,
-    RepetitionCount, TrackDef, TrackTag,
+    AutoRepeatMode, GridStyle, GridTemplateComponent, GridTemplateRepetition, GridTrack,
+    MAX_GRID_TRACKS, RepetitionCount, TrackDef, TrackTag,
 };
 use crate::types::{Display, Style};
 
@@ -114,22 +114,41 @@ fn mark_style_mode_delta(prev_disp: Display, prev_has_grid: bool, next: &Style) 
     }
 }
 
+enum AutoTracksInput<'a> {
+    Owned(Vec<GridTrack>, Vec<GridTrack>),
+    Slices(&'a [GridTrack], &'a [GridTrack]),
+}
+
+impl AutoTracksInput<'_> {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Owned(cols, rows) => cols.is_empty() && rows.is_empty(),
+            Self::Slices(cols, rows) => cols.is_empty() && rows.is_empty(),
+        }
+    }
+
+    #[inline]
+    fn apply(self, gs: &mut GridStyle) {
+        match self {
+            Self::Owned(cols, rows) => ColdStyle::set_auto_tracks(gs, cols, rows),
+            Self::Slices(cols, rows) => ColdStyle::set_auto_tracks_from_slices(gs, cols, rows),
+        }
+    }
+}
+
 impl LayoutStyle {
     pub(super) fn from_style_unhooked(mut s: Style) -> Self {
         let auto_cols = core::mem::take(&mut s.grid_auto_columns);
         let auto_rows = core::mem::take(&mut s.grid_auto_rows);
-        Self::from_style_parts(&s, auto_cols, auto_rows)
+        Self::from_style_parts(&s, AutoTracksInput::Owned(auto_cols, auto_rows))
     }
 
     fn from_style_ref_unhooked(s: &Style) -> Self {
-        let auto_cols =
-            s.grid_auto_columns[..s.grid_auto_columns.len().min(MAX_GRID_TRACKS)].to_vec();
-        let auto_rows =
-            s.grid_auto_rows[..s.grid_auto_rows.len().min(MAX_GRID_TRACKS)].to_vec();
-        Self::from_style_parts(s, auto_cols, auto_rows)
+        Self::from_style_parts(s, AutoTracksInput::Slices(&s.grid_auto_columns, &s.grid_auto_rows))
     }
 
-    fn from_style_parts(s: &Style, auto_cols: Vec<GridTrack>, auto_rows: Vec<GridTrack>) -> Self {
+    fn from_style_parts(s: &Style, auto_tracks: AutoTracksInput<'_>) -> Self {
         let mut out = Self {
             box_flags: pack_box_flags(s.flex_direction, s.flex_wrap, s.overflow.x, s.overflow.y),
             align_items_u8: pack_align_items(s.align_items),
@@ -176,11 +195,11 @@ impl LayoutStyle {
         }
         let cols = components_to_track_def(&s.grid_template_columns);
         let rows = components_to_track_def(&s.grid_template_rows);
-        if cols.is_some() || rows.is_some() || !auto_cols.is_empty() || !auto_rows.is_empty() {
+        if cols.is_some() || rows.is_some() || !auto_tracks.is_empty() {
             out.modify_grid(|g| {
                 g.cols = cols;
                 g.rows = rows;
-                ColdStyle::set_auto_tracks(g, auto_cols, auto_rows);
+                auto_tracks.apply(g);
             });
         }
         let disp_code = match s.display {

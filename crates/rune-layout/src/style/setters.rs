@@ -496,7 +496,7 @@ impl LayoutStyle {
     pub fn set_grid_column_tracks(&mut self, tracks: &[TrackSizingFunction]) {
         self.activate_grid_display(true);
         let tracks = &tracks[..tracks.len().min(MAX_GRID_TRACKS)];
-        let def = (!tracks.is_empty()).then(|| TrackDef::Explicit(tracks.to_vec().into_boxed_slice()));
+        let def = (!tracks.is_empty()).then(|| TrackDef::Explicit(Box::<[GridTrack]>::from(tracks)));
         self.modify_grid(|g| g.cols = def);
     }
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
@@ -528,7 +528,7 @@ impl LayoutStyle {
     pub fn set_grid_row_tracks(&mut self, tracks: &[TrackSizingFunction]) {
         self.activate_grid_display(true);
         let tracks = &tracks[..tracks.len().min(MAX_GRID_TRACKS)];
-        let def = (!tracks.is_empty()).then(|| TrackDef::Explicit(tracks.to_vec().into_boxed_slice()));
+        let def = (!tracks.is_empty()).then(|| TrackDef::Explicit(Box::<[GridTrack]>::from(tracks)));
         self.modify_grid(|g| g.rows = def);
     }
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
@@ -548,22 +548,18 @@ impl LayoutStyle {
     pub fn set_grid_auto_columns(&mut self, tracks: &[GridTrack]) {
         if !tracks.is_empty() {
             crate::solver::mark_css_grid();
+        } else if self.grid_style().is_none() {
+            return;
         }
-        let tracks = &tracks[..tracks.len().min(MAX_GRID_TRACKS)];
-        self.modify_grid(|g| {
-            let rows = g.auto_rows().to_vec();
-            ColdStyle::set_auto_tracks(g, tracks.to_vec(), rows);
-        });
+        self.modify_grid(|g| ColdStyle::set_auto_cols(g, tracks));
     }
     #[inline(always)]
     pub fn set_grid_auto_rows(&mut self, tracks: &[GridTrack]) {
         if !tracks.is_empty() {
             crate::solver::mark_css_grid();
+        } else if self.grid_style().is_none() {
+            return;
         }
-        let tracks = &tracks[..tracks.len().min(MAX_GRID_TRACKS)];
-        self.modify_grid(|g| {
-            let cols = g.auto_cols().to_vec();
-            ColdStyle::set_auto_tracks(g, cols, tracks.to_vec());
-        });
+        self.modify_grid(|g| ColdStyle::set_auto_rows(g, tracks));
     }
 }

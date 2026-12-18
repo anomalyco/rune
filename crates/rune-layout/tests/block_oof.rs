@@ -301,3 +301,166 @@ fn oof_padding_floors_clamped_size_over_smaller_max_size() {
     approx(st.box_layout(overlay).w, 24.0);
     approx(st.box_layout(overlay).h, 24.0);
 }
+
+#[cfg(feature = "block-layout")]
+#[test]
+fn block_auto_width_deferred_align_and_direct_oof_inline_and_spill_parity() {
+    let run = |align_count: usize, oof_count: usize, definite_width: Option<f32>| {
+        let mut st = LayoutStore::new();
+        st.begin_commit();
+        let mut next_id = 2u32;
+        let mut alloc_id = || {
+            let id = next_id;
+            next_id += 1;
+            id
+        };
+        let mut children = Vec::new();
+        let mut aligned = Vec::with_capacity(align_count);
+        let mut direct_oof = Vec::with_capacity(oof_count);
+        let split = oof_count / 2;
+
+        let push_direct_oof = |st: &mut LayoutStore,
+                               j: usize,
+                               id: u32,
+                               children: &mut Vec<SlotId>,
+                               out: &mut Vec<SlotId>| {
+            let m = st.begin_children();
+            let mut os = LayoutStyle::default();
+            os.set_position_absolute();
+            os.set_size(Size::new(length(20.0), length(8.0)));
+            if j % 2 == 0 {
+                os.set_inset(Rect {
+                    left: auto(),
+                    right: length(5.0),
+                    top: auto(),
+                    bottom: auto(),
+                });
+            }
+            let (slot, _) = st.sync_node(u64::from(id), id, os, None, false, m, false);
+            children.push(slot);
+            out.push(slot);
+        };
+
+        for j in 0..split {
+            push_direct_oof(&mut st, j, alloc_id(), &mut children, &mut direct_oof);
+        }
+
+        let mut nested_oof = None;
+        for i in 0..align_count {
+            let w = 40.0 + (i as f32) * 10.0;
+            let mut cs = LayoutStyle::default();
+            cs.set_display(Display::Block);
+            cs.set_size(Size::new(length(w), length(10.0)));
+            if i % 2 == 0 {
+                cs.set_margin(Rect {
+                    left: auto(),
+                    right: auto(),
+                    top: length(0.0),
+                    bottom: length(0.0),
+                });
+            } else {
+                cs.set_margin(Rect {
+                    left: auto(),
+                    right: length(0.0),
+                    top: length(0.0),
+                    bottom: length(0.0),
+                });
+            }
+            let nested = if i == 0 {
+                let nm = st.begin_children();
+                let nid = alloc_id();
+                let mut ns = LayoutStyle::default();
+                ns.set_position_absolute();
+                ns.set_size(Size::new(length(12.0), length(6.0)));
+                let (slot, _) = st.sync_node(u64::from(nid), nid, ns, None, false, nm, false);
+                nested_oof = Some(slot);
+                Some(slot)
+            } else {
+                None
+            };
+            let cm = st.begin_children();
+            if let Some(n) = nested {
+                st.push_child(n);
+            }
+            let cid = alloc_id();
+            let (slot, _) = st.sync_node(u64::from(cid), cid, cs, None, false, cm, false);
+            children.push(slot);
+            aligned.push(slot);
+        }
+
+        for j in split..oof_count {
+            push_direct_oof(&mut st, j, alloc_id(), &mut children, &mut direct_oof);
+        }
+
+        let wm = st.begin_children();
+        let wid = alloc_id();
+        let mut ws = LayoutStyle::default();
+        ws.set_display(Display::Block);
+        ws.set_size(Size::new(length(400.0), length(10.0)));
+        let (wide, _) = st.sync_node(u64::from(wid), wid, ws, None, false, wm, false);
+        children.push(wide);
+
+        let rm = st.begin_children();
+        for c in children {
+            st.push_child(c);
+        }
+        let mut rs = LayoutStyle::default();
+        rs.set_display(Display::FlowRoot);
+        rs.set_position(Position::Relative);
+        rs.set_padding_all(10.0);
+        if let Some(w) = definite_width {
+            rs.set_width(length(w));
+        }
+        let (root, _) = st.sync_node(1, 0, rs, None, false, rm, false);
+        st.finish_flatten();
+
+        st.compute_layout(root, Size::MAX_CONTENT, def_leaf);
+        let root_box = st.box_layout(root);
+        let aligned_boxes: Vec<BoxLayout> = aligned.into_iter().map(|s| st.box_layout(s)).collect();
+        let oof_boxes: Vec<BoxLayout> = direct_oof.into_iter().map(|s| st.box_layout(s)).collect();
+        let nested_box = st.box_layout(nested_oof.expect("nested oof child"));
+        (root_box, aligned_boxes, oof_boxes, nested_box)
+    };
+
+    for (align_count, oof_count) in [(2, 4), (4, 8), (5, 9), (7, 11)] {
+        let (auto_root, auto_aligned, auto_oof, auto_nested) = run(align_count, oof_count, None);
+        let (ref_root, ref_aligned, ref_oof, ref_nested) = run(align_count, oof_count, Some(420.0));
+        let expected_h = 20.0 + (align_count as f32 + 1.0) * 10.0;
+        approx(auto_root.w, 420.0);
+        approx(auto_root.h, expected_h);
+        approx(ref_root.w, 420.0);
+        approx(ref_root.h, expected_h);
+
+        for i in 0..align_count {
+            let w = 40.0 + (i as f32) * 10.0;
+            let expected_x = if i % 2 == 0 {
+                10.0 + (400.0 - w) * 0.5
+            } else {
+                10.0 + (400.0 - w)
+            };
+            let expected_y = 10.0 + (i as f32) * 10.0;
+            approx(auto_aligned[i].x, expected_x);
+            approx(auto_aligned[i].y, expected_y);
+            approx(auto_aligned[i].x, ref_aligned[i].x);
+            approx(auto_aligned[i].y, ref_aligned[i].y);
+        }
+        approx(auto_nested.x, 190.0);
+        approx(auto_nested.y, 10.0);
+        approx(auto_nested.x, ref_nested.x);
+        approx(auto_nested.y, ref_nested.y);
+
+        let split = oof_count / 2;
+        for j in 0..oof_count {
+            let expected_x = if j % 2 == 0 { 395.0 } else { 10.0 };
+            let expected_y = if j < split {
+                10.0
+            } else {
+                10.0 + (align_count as f32) * 10.0
+            };
+            approx(auto_oof[j].x, expected_x);
+            approx(auto_oof[j].y, expected_y);
+            approx(auto_oof[j].x, ref_oof[j].x);
+            approx(auto_oof[j].y, ref_oof[j].y);
+        }
+    }
+}
