@@ -17,6 +17,8 @@ pub use drawn::{
     DrawnLine, DrawnState, bounding_boxes, byte_at_point, content_key, drawn_lines, drawn_state,
     is_visual_line_end, spelling_in_range, spelling_run_at, spelling_spans,
 };
+#[cfg_attr(not(any(windows, test)), allow(unused_imports))]
+pub(crate) use drawn::{format_run_at, move_page_range, page_next_at, page_prev_at, page_start_at};
 use drawn::{bands, line_is_hard_end, visual_lines};
 
 pub(crate) const LINES_BOX_CLASS: &str = "\x1frune-lines";

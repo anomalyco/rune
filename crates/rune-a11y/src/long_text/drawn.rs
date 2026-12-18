@@ -178,6 +178,137 @@ pub fn spelling_run_at(drawn: &[DrawnLine<'_>], text_len: usize, at: usize) -> (
     (start, end, false)
 }
 
+/// Contiguous `(start, end)` UTF-8 byte span containing `at` with uniform formatting attributes
+/// per [`NodeRef::text_attributes_differ`]; bytes outside `drawn` inherit `default_node`.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn format_run_at(
+    drawn: &[DrawnLine<'_>],
+    text_len: usize,
+    at: usize,
+    default_node: &NodeRef<'_>,
+) -> (usize, usize) {
+    let mut spans: Vec<(usize, usize, NodeRef<'_>)> = Vec::new();
+    for d in drawn {
+        if d.start >= d.end || !d.node.text_attributes_differ(default_node) {
+            continue;
+        }
+        if let Some(last) = spans.last_mut()
+            && last.1 == d.start
+            && !last.2.text_attributes_differ(&d.node)
+        {
+            last.1 = d.end;
+        } else {
+            spans.push((d.start, d.end, d.node));
+        }
+    }
+    if spans.is_empty() {
+        return (0, text_len);
+    }
+    let at = at.min(text_len);
+    if at == text_len {
+        return spans.last().map_or((0, text_len), |&(s, e, _)| {
+            if e == text_len { (s, e) } else { (e, text_len) }
+        });
+    }
+    let idx = spans.partition_point(|&(_, e, _)| e <= at);
+    if let Some(&(s, e, _)) = spans.get(idx)
+        && s <= at
+    {
+        return (s, e);
+    }
+    let start = if idx > 0 { spans[idx - 1].1 } else { 0 };
+    let end = spans.get(idx).map_or(text_len, |&(s, _, _)| s);
+    (start, end)
+}
+
+/// Start byte of the `page`-line page containing `at` using `line_of_in` / `line_in`.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn page_start_at(text: Text<'_>, state: &DrawnState<'_>, at: usize, page: usize) -> usize {
+    let page = page.max(1);
+    let idx = text.line_of_in(text.clamp(at), state);
+    text.line_in(idx - (idx % page), state).map_or(0, |(s, _)| s)
+}
+
+/// Start byte of the next `page`-line page strictly after `at` (or `text.len()` at EOF), crossing
+/// any undrawn gaps consistently via `line_of_in` / `line_in`.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn page_next_at(text: Text<'_>, state: &DrawnState<'_>, at: usize, page: usize) -> usize {
+    let at = text.clamp(at);
+    if at >= text.len() {
+        return text.len();
+    }
+    let page = page.max(1);
+    let idx = text.line_of_in(at, state);
+    let next_idx = idx.saturating_sub(idx % page).saturating_add(page);
+    let target = text.line_in(next_idx, state).map_or(text.len(), |(s, _)| s);
+    if target > at {
+        return target.min(text.len());
+    }
+    // Upstream caret pinned to a soft-wrapped line end can map `at` to the previous page's last
+    // line while `next_idx` starts at `at`; advance one full page before falling back to one char.
+    let after = text.line_in(next_idx.saturating_add(page), state).map_or(text.len(), |(s, _)| s);
+    if after > at { after.min(text.len()) } else { text.next(at, Unit::Character) }
+}
+
+/// Start byte of the previous `page`-line page strictly before `at` (or `0` at BOF).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn page_prev_at(text: Text<'_>, state: &DrawnState<'_>, at: usize, page: usize) -> usize {
+    let at = text.clamp(at);
+    if at == 0 {
+        return 0;
+    }
+    let page = page.max(1);
+    let idx = text.line_of_in(at, state);
+    let ls = text.line_in(idx, state).map_or(0, |(s, _)| s);
+    let rem = idx % page;
+    let target_idx = if at == ls && rem == 0 { idx.saturating_sub(page) } else { idx - rem };
+    let target = text.line_in(target_idx, state).map_or(0, |(s, _)| s);
+    if target < at {
+        return target;
+    }
+    let prev = if idx > 0 { text.line_in(idx - 1, state).map_or(0, |(s, _)| s) } else { 0 };
+    if prev < at { prev } else { text.prev(at, Unit::Character) }
+}
+
+/// Moves `start..end` by `count` pages of `page` lines, clearing `state.upstream_caret` when
+/// normalizing a non-degenerate range so a start already at a page boundary stays on that page.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn move_page_range(
+    text: Text<'_>,
+    state: &mut DrawnState<'_>,
+    start: &mut usize,
+    end: &mut usize,
+    page: usize,
+    count: i32,
+) -> i32 {
+    let degenerate = start == end;
+    let mut cur = if degenerate {
+        text.clamp(*start)
+    } else {
+        state.upstream_caret = false;
+        page_start_at(text, state, *start, page)
+    };
+    let forward = count > 0;
+    let mut moved = 0i32;
+    for _ in 0..count.unsigned_abs() {
+        let next = if forward {
+            page_next_at(text, state, cur, page)
+        } else {
+            page_prev_at(text, state, cur, page)
+        };
+        if next == cur {
+            break;
+        }
+        cur = next;
+        moved = moved.saturating_add(1);
+    }
+    if moved != 0 {
+        *start = cur;
+        *end = if degenerate || cur >= text.len() { cur } else { page_next_at(text, state, cur, page) };
+    }
+    if forward { moved } else { -moved }
+}
+
 /// Spelling state across byte range `a..b`: `Some(true)` = all misspelled, `Some(false)` = all
 /// clean, `None` = mixed.
 pub fn spelling_in_range(
