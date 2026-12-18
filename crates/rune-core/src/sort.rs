@@ -63,11 +63,16 @@ pub const fn f32_sort_key(v: f32) -> u32 {
 /// reordered for `len > 20`). Callers that need stability with a `u64`-packable key should use
 /// [`sort_by_u64_key_stable`], or include the original index as a final tie-breaker in `lt`.
 #[inline]
-pub fn small_sort_unstable_by<T, F>(slice: &mut [T], mut lt: F)
+pub fn small_sort_unstable_by<T, F>(slice: &mut [T], lt: F)
 where
     F: FnMut(&T, &T) -> bool,
 {
-    small_sort_unstable_by_inner(slice, &mut lt);
+    if core::mem::size_of::<T>() == 0 {
+        return;
+    }
+    let len = slice.len();
+    let mut sortable = SliceSort { slice, lt };
+    small_sort_unstable_erased(len, &mut sortable);
 }
 
 /// Sorts `slice` stably in ascending order of the `u64` key returned by `key`, reusing the single
@@ -89,42 +94,61 @@ where
     sort_by_u64_key_stable_inner(slice, &mut key);
 }
 
+trait Sortable {
+    fn lt(&mut self, a: usize, b: usize) -> bool;
+    fn swap(&mut self, a: usize, b: usize);
+}
+
+struct SliceSort<'a, T, F> {
+    slice: &'a mut [T],
+    lt: F,
+}
+
+impl<T, F: FnMut(&T, &T) -> bool> Sortable for SliceSort<'_, T, F> {
+    fn lt(&mut self, a: usize, b: usize) -> bool {
+        (self.lt)(&self.slice[a], &self.slice[b])
+    }
+
+    fn swap(&mut self, a: usize, b: usize) {
+        self.slice.swap(a, b);
+    }
+}
+
 #[inline(never)]
-fn small_sort_unstable_by_inner<T>(slice: &mut [T], lt: &mut dyn FnMut(&T, &T) -> bool) {
-    let len = slice.len();
-    if core::mem::size_of::<T>() == 0 || len < 2 {
+fn small_sort_unstable_erased(len: usize, items: &mut dyn Sortable) {
+    if len < 2 {
         return;
     }
     if len <= INSERTION_THRESHOLD {
-        insertion_sort_by(slice, lt);
+        insertion_sort_erased(len, items);
         return;
     }
     let mut start = len / 2;
     while start > 0 {
         start -= 1;
-        sift_down(slice, start, len, lt);
+        sift_down_erased(start, len, items);
     }
     let mut end = len;
     while end > 1 {
         end -= 1;
-        slice.swap(0, end);
-        sift_down(slice, 0, end, lt);
+        items.swap(0, end);
+        sift_down_erased(0, end, items);
     }
 }
 
-fn insertion_sort_by<T>(slice: &mut [T], lt: &mut dyn FnMut(&T, &T) -> bool) {
+fn insertion_sort_erased(len: usize, items: &mut dyn Sortable) {
     let mut i = 1;
-    while i < slice.len() {
+    while i < len {
         let mut j = i;
-        while j > 0 && lt(&slice[j], &slice[j - 1]) {
-            slice.swap(j - 1, j);
+        while j > 0 && items.lt(j, j - 1) {
+            items.swap(j - 1, j);
             j -= 1;
         }
         i += 1;
     }
 }
 
-fn sift_down<T>(slice: &mut [T], mut root: usize, end: usize, lt: &mut dyn FnMut(&T, &T) -> bool) {
+fn sift_down_erased(mut root: usize, end: usize, items: &mut dyn Sortable) {
     loop {
         let left = root * 2 + 1;
         if left >= end {
@@ -132,13 +156,13 @@ fn sift_down<T>(slice: &mut [T], mut root: usize, end: usize, lt: &mut dyn FnMut
         }
         let mut largest = left;
         let right = left + 1;
-        if right < end && lt(&slice[left], &slice[right]) {
+        if right < end && items.lt(left, right) {
             largest = right;
         }
-        if !lt(&slice[root], &slice[largest]) {
+        if !items.lt(root, largest) {
             break;
         }
-        slice.swap(root, largest);
+        items.swap(root, largest);
         root = largest;
     }
 }
@@ -191,9 +215,14 @@ fn sort_by_u64_key_stable_inner<T>(slice: &mut [T], key: &mut dyn FnMut(&T) -> u
     apply_u64_key_permutation(slice, &mut pairs);
 }
 
-#[inline(never)]
+#[inline]
 fn apply_u64_key_permutation<T>(slice: &mut [T], keys: &mut [(u64, u32)]) {
     debug_assert_eq!(slice.len(), keys.len());
+    apply_u64_key_permutation_erased(keys, &mut |a, b| slice.swap(a, b));
+}
+
+#[inline(never)]
+fn apply_u64_key_permutation_erased(keys: &mut [(u64, u32)], swap: &mut dyn FnMut(usize, usize)) {
     sort_u64_u32_pairs(keys);
     for start in 0..keys.len() {
         if keys[start].1 == u32::MAX {
@@ -206,7 +235,7 @@ fn apply_u64_key_permutation<T>(slice: &mut [T], keys: &mut [(u64, u32)]) {
             if src == start {
                 break;
             }
-            slice.swap(cur, src);
+            swap(cur, src);
             cur = src;
         }
     }
@@ -367,6 +396,89 @@ mod tests {
             for &b in samples {
                 assert_eq!(f32_sort_key(a).cmp(&f32_sort_key(b)), a.total_cmp(&b));
                 assert_eq!((!f32_sort_key(a)).cmp(&!f32_sort_key(b)), b.total_cmp(&a));
+            }
+        }
+    }
+
+    #[test]
+    fn small_sort_erased_never_self_compares_and_matches_std() {
+        struct Checked<'a> {
+            data: &'a mut [i64],
+            comparisons: usize,
+        }
+
+        impl Sortable for Checked<'_> {
+            fn lt(&mut self, a: usize, b: usize) -> bool {
+                assert_ne!(a, b, "must never compare index {a} with itself");
+                self.comparisons += 1;
+                self.data[a] < self.data[b]
+            }
+
+            fn swap(&mut self, a: usize, b: usize) {
+                self.data.swap(a, b);
+            }
+        }
+
+        let mut rng = 0x243F_6A88_85A3_08D3u64;
+        for len in 0..=128usize {
+            let cases: [Vec<i64>; 4] = [
+                (0..len as i64).collect(),
+                (0..len as i64).rev().collect(),
+                vec![-7; len],
+                (0..len).map(|_| next_u64(&mut rng) as i64).collect(),
+            ];
+            for original in cases {
+                let mut expected = original.clone();
+                expected.sort_unstable();
+
+                let mut erased = original.clone();
+                let mut checked = Checked {
+                    data: &mut erased,
+                    comparisons: 0,
+                };
+                small_sort_unstable_erased(len, &mut checked);
+                if len < 2 {
+                    assert_eq!(checked.comparisons, 0);
+                }
+                assert_eq!(erased, expected, "erased mismatch for len={len}");
+
+                let mut public = original;
+                small_sort_unstable_by(&mut public, |a, b| {
+                    assert!(!core::ptr::eq(a, b), "self-comparison at len={len}");
+                    a < b
+                });
+                assert_eq!(public, expected, "public mismatch for len={len}");
+            }
+        }
+    }
+
+    #[test]
+    fn apply_u64_key_permutation_matches_sort_by_key() {
+        let mut rng = 0x1319_8A2E_0370_7344u64;
+        for len in 0..=128usize {
+            let key_sets: [Vec<u64>; 4] = [
+                (0..len as u64).collect(),
+                (0..len as u64).rev().collect(),
+                vec![99; len],
+                (0..len).map(|_| next_u64(&mut rng) % 11).collect(),
+            ];
+            for keys in key_sets {
+                let mut data: Vec<(u64, usize, String)> = keys
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &k)| (k, i, format!("item-{i}")))
+                    .collect();
+                let mut expected = data.clone();
+                expected.sort_by_key(|item| item.0);
+
+                let mut pairs: Vec<(u64, u32)> = keys
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &k)| (k, i as u32))
+                    .collect();
+                apply_u64_key_permutation(&mut data, &mut pairs);
+                assert_eq!(data, expected, "permutation mismatch for len={len}");
+                assert!(pairs.iter().all(|&(_, idx)| idx == u32::MAX));
             }
         }
     }
