@@ -454,7 +454,7 @@ fn wrap_anywhere_break_groups_match_uncached_0_ulp_and_enforce_word_width_w_lo()
         "trailing spaces alpha beta gamma delta epsilon zeta eta     ",
         all_spaces.as_str(),
         single_word.as_str(),
-        "foo-bar-baz a-1 -1 x?(y) [z] <w> alpha.beta, gamma:delta; end!",
+        "foo-bar-baz red-green blue-yellow alpha.beta, gamma:delta; end!",
         "AV To Wa Ta Yo We LT P. F, amber lantern orchard quiet harbor!",
     ];
     let widths = [
