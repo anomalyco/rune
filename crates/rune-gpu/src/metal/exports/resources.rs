@@ -4,7 +4,8 @@
 
 use core::fmt;
 use core::ops::{Bound, Deref, DerefMut, Range, RangeBounds};
-use std::sync::{Arc, Mutex};
+use core::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use rune_objc::metal::MTLPurgeableState;
 
@@ -66,11 +67,40 @@ impl MetalMapTracker {
     }
 }
 
+/// Shared buffer mapping state pairing the tracker mutex with a lock-free `mapped_or_pending`
+/// mirror updated strictly while holding `tracker`.
+pub(crate) struct MetalMapState {
+    mapped_or_pending: AtomicBool,
+    tracker: Mutex<MetalMapTracker>,
+}
+
+impl MetalMapState {
+    fn new(tracker: MetalMapTracker) -> Self {
+        let mapped_or_pending = AtomicBool::new(tracker.is_mapped_or_pending());
+        Self { mapped_or_pending, tracker: Mutex::new(tracker) }
+    }
+
+    #[inline]
+    fn is_mapped_or_pending(&self) -> bool {
+        self.mapped_or_pending.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn lock(&self) -> MutexGuard<'_, MetalMapTracker> {
+        self.tracker.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[inline]
+    fn sync_mapped_or_pending(&self, guard: &MutexGuard<'_, MetalMapTracker>) {
+        self.mapped_or_pending.store(guard.is_mapped_or_pending(), Ordering::Release);
+    }
+}
+
 /// Zero-vtable concrete Metal buffer handle with sound non-overlapping mapped-range lease tracking.
 #[derive(Clone)]
 pub struct Buffer {
     pub(crate) raw: Arc<MetalBuffer>,
-    pub(crate) map_tracker: Arc<Mutex<MetalMapTracker>>,
+    pub(crate) map_tracker: Arc<MetalMapState>,
 }
 
 impl fmt::Debug for Buffer {
@@ -97,7 +127,7 @@ impl Buffer {
         };
         Self {
             raw: Arc::new(raw),
-            map_tracker: Arc::new(Mutex::new(tracker)),
+            map_tracker: Arc::new(MetalMapState::new(tracker)),
         }
     }
 
@@ -154,14 +184,11 @@ impl Buffer {
     /// Returns `true` if this buffer is currently CPU-mapped or has a pending `map_async`.
     #[inline]
     pub(crate) fn is_mapped_or_pending(&self) -> bool {
-        self.map_tracker
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_mapped_or_pending()
+        self.map_tracker.is_mapped_or_pending()
     }
 
     pub fn unmap(&self) {
-        let mut tracker = self.map_tracker.lock().unwrap_or_else(|e| e.into_inner());
+        let mut tracker = self.map_tracker.lock();
         assert!(
             tracker.active_reads.is_empty() && tracker.active_writes.is_empty(),
             "Buffer::unmap called while mapped buffer views are still alive"
@@ -170,13 +197,15 @@ impl Buffer {
         tracker.map_gen = tracker.map_gen.wrapping_add(1);
         tracker.pending_map = false;
         tracker.mapped = None;
+        self.map_tracker.sync_mapped_or_pending(&tracker);
     }
 
     pub fn destroy(&self) {
-        let mut tracker = self.map_tracker.lock().unwrap_or_else(|e| e.into_inner());
+        let mut tracker = self.map_tracker.lock();
         tracker.map_gen = tracker.map_gen.wrapping_add(1);
         tracker.pending_map = false;
         tracker.mapped = None;
+        self.map_tracker.sync_mapped_or_pending(&tracker);
     }
 }
 
@@ -205,7 +234,7 @@ impl<'a> BufferSlice<'a> {
         let range = self.offset..end;
         let tracker = Arc::clone(&self.buffer.map_tracker);
         let my_gen = {
-            let mut guard = tracker.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = tracker.lock();
             if guard.is_mapped_or_pending() {
                 drop(guard);
                 callback(Err(BufferAsyncError));
@@ -213,23 +242,26 @@ impl<'a> BufferSlice<'a> {
             }
             guard.map_gen = guard.map_gen.wrapping_add(1);
             guard.pending_map = true;
+            tracker.sync_mapped_or_pending(&guard);
             guard.map_gen
         };
         self.buffer.raw.shared.map_after_work(Box::new(move |res| {
             let mapped_res = {
-                let mut guard = tracker.lock().unwrap_or_else(|e| e.into_inner());
+                let mut guard = tracker.lock();
                 if guard.map_gen != my_gen {
                     // Cancelled by `unmap()` or `destroy()` while pending (P0-2).
                     Err(BufferAsyncError)
                 } else {
                     guard.pending_map = false;
-                    match res {
+                    let out = match res {
                         Ok(()) if guard.mapped.is_none() => {
                             guard.mapped = Some((mode, range));
                             Ok(())
                         }
                         _ => Err(BufferAsyncError),
-                    }
+                    };
+                    tracker.sync_mapped_or_pending(&guard);
+                    out
                 }
             };
             callback(mapped_res);
@@ -243,7 +275,7 @@ impl<'a> BufferSlice<'a> {
             .ok_or_else(|| MapRangeError("buffer range overflow".into()))?;
         let span = (self.offset, end);
         {
-            let mut tracker = self.buffer.map_tracker.lock().unwrap_or_else(|e| e.into_inner());
+            let mut tracker = self.buffer.map_tracker.lock();
             match &tracker.mapped {
                 Some((_, r)) if self.offset >= r.start && end <= r.end => {}
                 _ => return Err(MapRangeError("Metal buffer is not mapped for requested range".into())),
@@ -255,7 +287,7 @@ impl<'a> BufferSlice<'a> {
             tracker.active_reads.push(span);
         }
         let Some(raw) = self.buffer.raw.store.current() else {
-            let mut tracker = self.buffer.map_tracker.lock().unwrap_or_else(|e| e.into_inner());
+            let mut tracker = self.buffer.map_tracker.lock();
             if let Some(pos) = tracker.active_reads.iter().rposition(|&r| r == span) {
                 tracker.active_reads.swap_remove(pos);
             }
@@ -275,7 +307,7 @@ impl<'a> BufferSlice<'a> {
             .ok_or_else(|| MapRangeError("buffer range overflow".into()))?;
         let span = (self.offset, end);
         {
-            let mut tracker = self.buffer.map_tracker.lock().unwrap_or_else(|e| e.into_inner());
+            let mut tracker = self.buffer.map_tracker.lock();
             match &tracker.mapped {
                 Some((MapMode::Write, r)) if self.offset >= r.start && end <= r.end => {}
                 _ => return Err(MapRangeError("Metal buffer is not write-mapped for requested range".into())),
@@ -288,7 +320,7 @@ impl<'a> BufferSlice<'a> {
             tracker.active_writes.push(span);
         }
         let Some(raw) = self.buffer.raw.store.current() else {
-            let mut tracker = self.buffer.map_tracker.lock().unwrap_or_else(|e| e.into_inner());
+            let mut tracker = self.buffer.map_tracker.lock();
             if let Some(pos) = tracker.active_writes.iter().rposition(|&w| w == span) {
                 tracker.active_writes.swap_remove(pos);
             }
@@ -304,13 +336,13 @@ impl<'a> BufferSlice<'a> {
 
 pub struct BufferView {
     range: MappedRange,
-    tracker: Arc<Mutex<MetalMapTracker>>,
+    tracker: Arc<MetalMapState>,
     span: (u64, u64),
 }
 
 impl Drop for BufferView {
     fn drop(&mut self) {
-        let mut tracker = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+        let mut tracker = self.tracker.lock();
         if let Some(pos) = tracker.active_reads.iter().rposition(|&r| r == self.span) {
             tracker.active_reads.swap_remove(pos);
         }
@@ -337,7 +369,7 @@ impl Deref for BufferView {
 
 pub struct BufferViewMut {
     range: MappedRange,
-    tracker: Arc<Mutex<MetalMapTracker>>,
+    tracker: Arc<MetalMapState>,
     span: (u64, u64),
 }
 
@@ -353,7 +385,7 @@ impl BufferViewMut {
 
 impl Drop for BufferViewMut {
     fn drop(&mut self) {
-        let mut tracker = self.tracker.lock().unwrap_or_else(|e| e.into_inner());
+        let mut tracker = self.tracker.lock();
         if let Some(pos) = tracker.active_writes.iter().rposition(|&w| w == self.span) {
             tracker.active_writes.swap_remove(pos);
         }
