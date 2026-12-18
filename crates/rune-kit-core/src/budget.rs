@@ -182,13 +182,11 @@ impl<K: Hash + Eq, V> Budget<K, V> {
         let slot = self.map.get_mut(key)?;
         self.clock += 1;
         slot.used = self.clock;
-        if slot.commit != now {
-            if !self.per_runtime && rune::is_live_commit(slot.commit) {
-                slot.prev_live = slot.commit;
-            }
-            slot.commit = now;
-            slot.touched_at = wall();
+        if !self.per_runtime && slot.commit != now && rune::is_live_commit(slot.commit) {
+            slot.prev_live = slot.commit;
         }
+        slot.commit = now;
+        slot.touched_at = wall();
         Some(&slot.value)
     }
 

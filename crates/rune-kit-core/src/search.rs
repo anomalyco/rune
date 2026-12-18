@@ -88,6 +88,7 @@ pub struct FoldScratch {
     map: Vec<usize>,
     scratch: String,
     nfd: String,
+    pi: Vec<usize>,
 }
 
 /// A query folded once under a [`Fold`] mode for repeated matching against many haystacks with a
@@ -192,7 +193,7 @@ impl FoldSearcher {
                 }
                 pos = w1;
             } else {
-                return scan_kmp(hay, needle, map, f0 + 1, last_end, visit);
+                return scan_kmp(hay, needle, map, f0 + 1, last_end, &mut scratch.pi, visit);
             }
         }
         false
@@ -252,12 +253,14 @@ fn scan_kmp(
     map: &[usize],
     start: usize,
     mut last_end: usize,
+    pi: &mut Vec<usize>,
     mut visit: impl FnMut(Range<usize>) -> bool,
 ) -> bool {
     let bytes = hay.as_bytes();
     let pat = needle.as_bytes();
     let m = pat.len();
-    let mut pi = vec![0usize; m];
+    pi.clear();
+    pi.resize(m, 0);
     let mut k = 0usize;
     for i in 1..m {
         while k > 0 && pat[k] != pat[i] {
@@ -332,7 +335,7 @@ fn fast_ascii_run_end(bytes: &[u8], start: usize, turkic: bool) -> usize {
 impl FoldScratch {
     /// Creates an empty scratch buffer set without allocating until first use.
     pub const fn new() -> Self {
-        Self { hay: String::new(), map: Vec::new(), scratch: String::new(), nfd: String::new() }
+        Self { hay: String::new(), map: Vec::new(), scratch: String::new(), nfd: String::new(), pi: Vec::new() }
     }
 
     /// Whether `query` names an accent or a letter that folds to plain Latin (`ł`, `ø`, `æ`):

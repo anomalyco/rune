@@ -358,6 +358,19 @@ fn fold_scratch_reuses_buffers_and_isolates_calls() {
     assert_eq!(scratch.hay.as_ptr(), hay_ptr);
     assert_eq!(scratch.map.capacity(), map_cap);
     assert_eq!(scratch.map.as_ptr(), map_ptr);
+    assert_eq!(scratch.pi.capacity(), 0, "KMP table stays unallocated until a mid-grapheme rejection");
+
+    // Rejected mid-grapheme matches enter KMP and reuse `scratch.pi` without reallocating.
+    let kmp = FoldSearcher::new(Fold::default(), "ée");
+    assert_eq!(kmp.find("éée", &mut scratch), vec![2..5]);
+    let pi_cap = scratch.pi.capacity();
+    let pi_ptr = scratch.pi.as_ptr();
+    assert!(pi_cap >= 4);
+    assert_eq!(kmp.find("éée", &mut scratch), vec![2..5]);
+    assert!(kmp.contains("éée", &mut scratch));
+    assert!(!kmp.contains("éé", &mut scratch));
+    assert_eq!(scratch.pi.capacity(), pi_cap);
+    assert_eq!(scratch.pi.as_ptr(), pi_ptr);
 }
 
 #[test]
