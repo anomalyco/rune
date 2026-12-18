@@ -3,8 +3,9 @@
 //! Kept free of browser FFI so native unit tests exercise eviction, generation invalidation,
 //! and zero-allocation lookups directly.
 
-use std::collections::HashMap;
 use std::rc::Rc;
+
+use rune_core::fx::FxHashMap;
 
 /// Maximum number of distinct `(font, unit)` entries retained across a generation.
 pub(super) const MAX_WIDTH_CACHE_ENTRIES: usize = 4096;
@@ -93,7 +94,7 @@ pub(super) struct WidthCache {
     generation: u32,
     entries: usize,
     total_prefixes: usize,
-    by_font: HashMap<FontKey, HashMap<Box<str>, CachedWidths>>,
+    by_font: FxHashMap<FontKey, FxHashMap<Box<str>, CachedWidths>>,
 }
 
 impl WidthCache {
@@ -111,7 +112,10 @@ impl WidthCache {
     }
 
     #[inline]
-    pub(super) fn get_bucket(&self, font_key: &FontKey) -> Option<&HashMap<Box<str>, CachedWidths>> {
+    pub(super) fn get_bucket(
+        &self,
+        font_key: &FontKey,
+    ) -> Option<&FxHashMap<Box<str>, CachedWidths>> {
         self.by_font.get(font_key)
     }
 
