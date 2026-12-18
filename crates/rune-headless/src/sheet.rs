@@ -365,6 +365,7 @@ pub struct SheetState {
     last_time: f64,
     last_move_time: f64,
     has_velocity: bool,
+    last_release_velocity: f32,
 }
 
 impl Default for SheetState {
@@ -386,6 +387,7 @@ impl SheetState {
             last_time: 0.0,
             last_move_time: 0.0,
             has_velocity: false,
+            last_release_velocity: 0.0,
         }
     }
     pub fn config(&self) -> &SheetConfig { &self.config }
@@ -400,6 +402,8 @@ impl SheetState {
     pub fn detent(&self) -> SheetDetent { self.config.clamp_detent(self.detent) }
     pub fn reduced_motion(&self) -> bool { self.reduced_motion }
     pub fn set_reduced_motion(&mut self, reduced: bool) { self.reduced_motion = reduced; }
+    /// Signed vertical release velocity (pt/s, `> 0` downward) from the last `DragEnd`, or `0.0`.
+    #[inline] pub fn last_release_velocity(&self) -> f32 { self.last_release_velocity }
 
     #[must_use]
     pub fn open(&mut self) -> Effects<SheetEffect> { self.step(SheetEvent::Open { detent: None }) }
@@ -505,6 +509,7 @@ impl SheetState {
                 self.last_time = t;
                 self.last_move_time = t;
                 self.has_velocity = false;
+                self.last_release_velocity = 0.0;
                 Effects::none()
             }
             SheetEvent::DragMove { dy, now, .. } => {
@@ -528,6 +533,7 @@ impl SheetState {
                     0.0
                 };
                 self.reset_velocity();
+                self.last_release_velocity = if fresh_v.is_finite() { fresh_v } else { 0.0 };
                 self.resolve_release(start_height, dy, fresh_v, metrics)
             }
             SheetEvent::DragCancel => {
@@ -547,6 +553,7 @@ impl SheetState {
         self.last_time = 0.0;
         self.last_move_time = 0.0;
         self.has_velocity = false;
+        self.last_release_velocity = 0.0;
     }
 
     fn record_velocity(&mut self, dy: f32, now: f64, prev_v: f32) -> f32 {

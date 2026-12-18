@@ -21,6 +21,7 @@ pub mod diff;
 mod disclosure;
 mod dismiss;
 pub mod dock;
+pub mod drawer;
 mod floating;
 pub mod grip;
 pub mod list_nav;
@@ -316,6 +317,12 @@ pub use select::SelectPhase;
 pub use select::SelectState;
 pub use select::select_option_key;
 pub use select::step_select_option;
+pub use drawer::{
+    DEFAULT_DRAWER_EDGE_WIDTH, DEFAULT_DRAWER_FRACTION, DEFAULT_DRAWER_MAX_FRACTION,
+    DEFAULT_DRAWER_MIN_FLICK_DISTANCE, DEFAULT_DRAWER_VELOCITY, DEFAULT_DRAWER_WIDTH,
+    DrawerConfig, DrawerEffect, DrawerEvent, DrawerPhase, DrawerState, drawer_edge_strip_key,
+    drawer_key, drawer_layer_key,
+};
 pub use sheet::DEFAULT_DESKTOP_BREAKPOINT;
 pub use sheet::DEFAULT_DISMISS_FRACTION;
 pub use sheet::DEFAULT_DISMISS_VELOCITY;

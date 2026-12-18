@@ -348,3 +348,19 @@ fn record_velocity_ignores_non_monotonic_timestamps() {
     assert_eq!(s.record_velocity(50.0, f64::NAN, v_before), v_before);
     assert_eq!(s.last_time, 1.02);
 }
+#[test]
+fn sheet_records_last_release_velocity_and_clears_on_cancel_or_open() {
+    let m = SheetMetrics::new((400.0, 800.0), [0.0; 4], 0.0);
+    let mut s = SheetState::new();
+    drop(s.open());
+    drop(s.step(SheetEvent::DragStart { metrics: m, now: 1.0 }));
+    drop(s.step(SheetEvent::DragMove { dy: 20.0, metrics: m, now: 1.04 }));
+    drop(s.step(SheetEvent::DragEnd { dy: 25.0, metrics: m, now: 1.06 }));
+    assert!(s.last_release_velocity() > 100.0 && s.last_release_velocity().is_finite());
+
+    drop(s.step(SheetEvent::DragStart { metrics: m, now: 2.0 }));
+    assert_eq!(s.last_release_velocity(), 0.0);
+    drop(s.step(SheetEvent::DragMove { dy: 20.0, metrics: m, now: 2.02 }));
+    drop(s.step(SheetEvent::DragCancel));
+    assert_eq!(s.last_release_velocity(), 0.0);
+}

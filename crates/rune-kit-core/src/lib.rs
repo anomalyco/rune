@@ -305,6 +305,10 @@ pub use overlays::select::SelectOption;
 pub use overlays::select::SelectOptionState;
 pub use overlays::select::SelectPhase;
 pub use overlays::select::SelectState;
+pub use overlays::drawer::{
+    Drawer, DrawerConfig, DrawerEffect, DrawerEvent, DrawerPhase, DrawerState,
+    drawer_edge_strip_key, drawer_key, drawer_layer_key,
+};
 pub use overlays::sheet::Sheet;
 pub use overlays::sheet::SheetConfig;
 pub use overlays::sheet::SheetDesktopPresentation;
