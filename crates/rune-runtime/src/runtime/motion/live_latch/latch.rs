@@ -25,9 +25,12 @@ impl timer_wake::FrameState {
         delay_lead: f64,
     ) -> bool {
         self.last_latch_mutated = false;
+        self.last_latch_only_direct_fills = false;
+        self.last_latch_direct_fills.clear();
         if !self.live.latch_begin(pending, !self.live_subscriptions.is_empty()) { return false; }
         let mut active = false;
         let mut mutated = false;
+        let mut only_direct_fills = true;
         let mut text_changed = false;
         let mut inline_placed = false;
         let present_len = present_len.min(nodes.len());
@@ -164,6 +167,7 @@ impl timer_wake::FrameState {
                 }
                 if node_text_changed {
                     mutated = true;
+                    only_direct_fills = false;
                     node.epoch = crate::runtime::paint::state::next_epoch();
                     if !node.is_secure() && scene.contains(node.id) {
                         text_changed = true;
@@ -203,6 +207,7 @@ impl timer_wake::FrameState {
                         if active_now {
                             active = true;
                             mutated = true;
+                            only_direct_fills = false;
                             bound.attach(&self.live_clock, clock);
                         }
                     }
@@ -220,6 +225,9 @@ impl timer_wake::FrameState {
                 let (op, active_now) = bound.read(&self.live_clock, clock);
                 active |= active_now;
                 mutated |= active_now || op.is_some();
+                if active_now {
+                    only_direct_fills = false;
+                }
                 let Some(op) = op else { continue };
                 let (enter, leave) = (bound.enter, bound.leave);
                 use crate::live::{LatchOp, LiveValue, Property};
@@ -274,6 +282,37 @@ impl timer_wake::FrameState {
                             scene.animate(id, prop, rest_v, anchor_delay(rune_motion::Anim { delay: (hold as f32).max(1e-4), ..leave_s }, lead));
                         }
                     }
+                }
+                if bound.property == Property::Fill {
+                    let is_direct = only_direct_fills
+                        && is_present
+                        && enter.is_none()
+                        && leave.is_none()
+                        && !active_now
+                        && matches!(op, LatchOp::Set(_) | LatchOp::Snap(_))
+                        && scene.contains(node.id)
+                        && !(exiting_any
+                            && matches!(scene.phase(node.id), Some(PresencePhase::Exiting { .. })))
+                        && !scene.store().is_animating(node.id, P_FILL);
+                    if is_direct {
+                        if !self
+                            .last_latch_direct_fills
+                            .iter()
+                            .any(|&(_, id)| id == node.id)
+                        {
+                            if self.last_latch_direct_fills.len()
+                                < timer_wake::MAX_DIRECT_FILL_PATCHES
+                            {
+                                self.last_latch_direct_fills.push((i, node.id));
+                            } else {
+                                only_direct_fills = false;
+                            }
+                        }
+                    } else {
+                        only_direct_fills = false;
+                    }
+                } else {
+                    only_direct_fills = false;
                 }
                 match bound.property {
                     Property::Opacity => apply(
@@ -445,7 +484,18 @@ impl timer_wake::FrameState {
         if inline_placed {
             self.live_layout_gen = self.live_layout_gen.wrapping_add(1);
         }
+        let no_reflow_or_size =
+            self.live_text_reflows.is_empty() && self.live_size_patches.is_empty();
         self.last_latch_mutated = mutated || !self.live_text_reflows.is_empty();
+        self.last_latch_only_direct_fills = only_direct_fills
+            && !active
+            && !text_changed
+            && !inline_placed
+            && no_reflow_or_size
+            && !self.last_latch_direct_fills.is_empty();
+        if !self.last_latch_only_direct_fills {
+            self.last_latch_direct_fills.clear();
+        }
         self.live.latch_end(active)
     }
 }

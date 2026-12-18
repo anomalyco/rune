@@ -283,3 +283,206 @@ fn pull_video_surface_stays_gated_for_idle_skip_and_loop_step() {
         "unexpected pull-video loop_step error: {err}"
     );
 }
+
+#[test]
+fn direct_live_fill_patches_in_place_without_scanning_unchanged_siblings() {
+    use crate::{Live, RetainedRegion};
+
+    struct State {
+        count: usize,
+        last_mode: bool,
+        handle: RetainedRegion,
+        live: Option<Live<Color>>,
+        color: Color,
+        sibling_tick: u32,
+        live_other: Live<f32>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let lamp = s
+            .handle
+            .view("host", |s: &State, _| {
+                let sq = el().size(32.0, 32.0).key("lamp");
+                match &s.live {
+                    Some(c) => sq.live_fill(c),
+                    None => sq.fill(s.color),
+                }
+            })
+            .size(32.0, 32.0);
+        let others = (0..s.count).map(|i| {
+            let b = el().size(1.0, 1.0).key(format!("box-{i}"));
+            if s.last_mode {
+                b.absolute(48.0, 48.0)
+            } else {
+                b
+            }
+        });
+        let badge = el()
+            .key("badge")
+            .absolute(100.0, 0.0)
+            .size(10.0, 10.0)
+            .fill(if s.sibling_tick % 2 == 0 {
+                Color::BLACK
+            } else {
+                Color::WHITE
+            })
+            .live_opacity(&s.live_other);
+        let root = crate::col().key("root").w_full().h_full();
+        let root = if s.last_mode {
+            root.children(others).child(lamp)
+        } else {
+            root.child(lamp).children(others)
+        };
+        root.child(badge)
+    }
+
+    fn assert_same_instances(a: &[crate::render::Instance], b: &[crate::render::Instance], label: &str) {
+        assert_eq!(a.len(), b.len(), "{label}: instance count mismatch");
+        for (idx, (x, y)) in a.iter().zip(b).enumerate() {
+            assert_eq!(x.rect.map(f32::to_bits), y.rect.map(f32::to_bits), "{label}[{idx}].rect");
+            assert_eq!(x.radii.map(f32::to_bits), y.radii.map(f32::to_bits), "{label}[{idx}].radii");
+            assert_eq!(x.fill.map(f32::to_bits), y.fill.map(f32::to_bits), "{label}[{idx}].fill");
+            assert_eq!(x.border.map(f32::to_bits), y.border.map(f32::to_bits), "{label}[{idx}].border");
+            assert_eq!(x.params.map(f32::to_bits), y.params.map(f32::to_bits), "{label}[{idx}].params");
+            assert_eq!(x.uv.map(f32::to_bits), y.uv.map(f32::to_bits), "{label}[{idx}].uv");
+            assert_eq!(x.clip.map(f32::to_bits), y.clip.map(f32::to_bits), "{label}[{idx}].clip");
+            assert_eq!(x.fade, y.fade, "{label}[{idx}].fade");
+        }
+    }
+
+    let make = |count: usize, last_mode: bool, use_live: bool, initial: Color| {
+        let mut rt = Runtime::new(
+            State {
+                count,
+                last_mode,
+                handle: RetainedRegion::new(),
+                live: use_live.then(|| Live::new(initial)),
+                color: initial,
+                sibling_tick: 0,
+                live_other: Live::new(1.0),
+            },
+            view,
+            (600.0, 500.0),
+            Env::new(true, 1.25),
+        );
+        rt.set_live_visible(true);
+        let mut more = rt.frame(0.0);
+        for _ in 0..8 {
+            if !more {
+                break;
+            }
+            more = rt.frame(1.0 / 120.0);
+        }
+        assert!(!more);
+        rt
+    };
+
+    let accent = Color { r: 0.2, g: 0.6, b: 0.9, a: 1.0 };
+    for last_mode in [false, true] {
+        for count in [32usize, 1_000usize] {
+            let mut live_rt = make(count, last_mode, true, Color::BLACK);
+            let mut ref_rt = make(count, last_mode, false, Color::BLACK);
+            assert_same_instances(live_rt.instances(), ref_rt.instances(), "initial");
+
+            // Ensure steady idle baseline is recorded before measuring direct live_fill updates.
+            assert!(!live_rt.frame(1.0 / 120.0));
+            let build0 = live_rt.core().tree.build_gen;
+            let built0 = live_rt.core().paint.keep.or_init().stats.frames_built;
+            let mut prev_paint = live_rt.core().paint_count();
+            let mut prev_patches = live_rt.core().paint.keep.or_init().direct_fill_patches;
+
+            for (step, next_color) in [Color::WHITE, accent, Color::BLACK, Color::WHITE]
+                .into_iter()
+                .enumerate()
+            {
+                live_rt.state.live.as_ref().unwrap().set(next_color);
+                assert!(!live_rt.frame(1.0 / 120.0));
+                ref_rt.update(|s, tx| {
+                    s.color = next_color;
+                    let _ = s.handle.invalidate();
+                    tx.instant();
+                });
+                assert!(!ref_rt.frame(1.0 / 120.0));
+
+                assert_same_instances(
+                    live_rt.instances(),
+                    ref_rt.instances(),
+                    &format!("direct last={last_mode} n={count} step={step}"),
+                );
+                assert_eq!(live_rt.core().tree.build_gen, build0, "must skip full build()");
+                assert_eq!(
+                    live_rt.core().paint.keep.or_init().stats.frames_built,
+                    built0,
+                    "frames_built must not increment on direct live_fill patch"
+                );
+                assert_eq!(
+                    live_rt.core().paint.keep.or_init().last_kept,
+                    0,
+                    "must not scan/copy sibling PaintKeep records"
+                );
+                let counts = live_rt.frame_cache_counts();
+                assert_eq!(counts.paint_misses, 1, "only the 1 patched live_fill node missed");
+                let paint_now = live_rt.core().paint_count();
+                assert_eq!(paint_now, prev_paint + 1, "paint_count must advance for host present");
+                prev_paint = paint_now;
+                let patches_now = live_rt.core().paint.keep.or_init().direct_fill_patches;
+                assert_eq!(patches_now, prev_patches + 1);
+                prev_patches = patches_now;
+            }
+
+            // Same-color direct set stays on the fast path with zero paint misses.
+            live_rt.state.live.as_ref().unwrap().set(Color::WHITE);
+            assert!(!live_rt.frame(1.0 / 120.0));
+            assert_eq!(live_rt.core().tree.build_gen, build0);
+            assert_eq!(live_rt.core().paint_count(), prev_paint);
+            assert_eq!(live_rt.frame_cache_counts().paint_misses, 0);
+            assert_same_instances(live_rt.instances(), ref_rt.instances(), "same-color noop");
+
+            // Next ordinary frame (sibling commit) preserves exact parity with zero PaintKeep mismatches.
+            live_rt.update(|s, tx| {
+                s.sibling_tick += 1;
+                tx.instant();
+            });
+            assert!(!live_rt.frame(1.0 / 120.0));
+            ref_rt.update(|s, tx| {
+                s.sibling_tick += 1;
+                tx.instant();
+            });
+            assert!(!ref_rt.frame(1.0 / 120.0));
+            assert_same_instances(live_rt.instances(), ref_rt.instances(), "after ordinary commit");
+            #[cfg(debug_assertions)]
+            assert_eq!(live_rt.core().paint.keep.or_init().check_mismatches, 0);
+
+            // A coalesced non-fill live change must fall back to ordinary build() (not swallow it).
+            let build_before_coalesced = live_rt.core().tree.build_gen;
+            live_rt.state.live.as_ref().unwrap().set(accent);
+            live_rt.state.live_other.set(0.5);
+            assert!(!live_rt.frame(1.0 / 120.0));
+            assert!(
+                live_rt.core().tree.build_gen > build_before_coalesced,
+                "coalesced non-fill live mutation must trigger ordinary build()"
+            );
+            ref_rt.update(|s, tx| {
+                s.color = accent;
+                let _ = s.handle.invalidate();
+                tx.instant();
+            });
+            ref_rt.state.live_other.set(0.5);
+            assert!(!ref_rt.frame(1.0 / 120.0));
+            assert_same_instances(live_rt.instances(), ref_rt.instances(), "coalesced non-fill");
+
+            // Crossing opaque <-> translucent (or transparent cull) falls back to ordinary build().
+            let build_before_alpha = live_rt.core().tree.build_gen;
+            live_rt.state.live.as_ref().unwrap().set(Color::TRANSPARENT);
+            assert!(!live_rt.frame(1.0 / 120.0));
+            assert!(live_rt.core().tree.build_gen > build_before_alpha);
+            ref_rt.update(|s, tx| {
+                s.color = Color::TRANSPARENT;
+                let _ = s.handle.invalidate();
+                tx.instant();
+            });
+            assert!(!ref_rt.frame(1.0 / 120.0));
+            assert_same_instances(live_rt.instances(), ref_rt.instances(), "to transparent");
+        }
+    }
+}

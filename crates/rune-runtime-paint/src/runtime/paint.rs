@@ -124,6 +124,8 @@ pub mod paint_ext {
     #[doc(hidden)] pub use crate::runtime::paint::content::clip::PaintContentClipCoreExt;
     #[doc(hidden)] pub use crate::runtime::paint::content::PaintContentCoreExt;
     #[doc(hidden)] pub use crate::runtime::paint::content::icon::PaintContentIconCoreExt;
+    #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+    #[doc(hidden)] pub use crate::runtime::paint::content::live_fill::PaintContentLiveFillCoreExt;
     #[doc(hidden)] pub use crate::runtime::paint::content::shape::PaintContentShapeCoreExt;
     #[doc(hidden)] pub use crate::runtime::paint::content::shape_patch::PaintContentShapePatchCoreExt;
     #[doc(hidden)] pub use crate::runtime::paint::content::shape_patch::splice::PaintContentShapePatchSpliceCoreExt;

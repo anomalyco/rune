@@ -106,6 +106,10 @@ static IN_CRATE_PAINT_HOOKS: PaintHooks = PaintHooks {
     #[cfg(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
     try_patch_quiet_loops: <RuntimeCore as paint_mod::keep::runtime::PaintKeepStubRuntimeCoreExt>::try_patch_quiet_loops,
     #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+    try_patch_direct_live_fills: <RuntimeCore as paint_mod::content::live_fill::PaintContentLiveFillCoreExt>::try_patch_direct_live_fills_impl,
+    #[cfg(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
+    try_patch_direct_live_fills: |_| false,
+    #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
     sync_quiet_idle_upload_prefix: <RuntimeCore as paint_mod::keep::scan::upload_prefix::PaintBuildUploadPrefixCoreExt>::sync_quiet_idle_upload_prefix,
     #[cfg(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
     sync_quiet_idle_upload_prefix: <RuntimeCore as paint_mod::keep::runtime::PaintKeepStubRuntimeCoreExt>::sync_quiet_idle_upload_prefix,

@@ -143,6 +143,13 @@ impl Default for PaintRec {
     #[doc(hidden)] pub prev_dot_cycles: Vec<cycle::dot_cycle::KeptDotCycle>,
     /// Nodes presented again since the last paint.
     #[doc(hidden)] pub moved: Vec<NodeId>,
+    /// Cached single-rect slot descriptors for direct unsmoothed `live_fill` leaf nodes.
+    #[doc(hidden)] pub direct_fill_slots: HashMap<NodeId, super::content::live_fill::DirectFillSlot>,
+    /// In-flight direct `live_fill` rect emitted by `paint_node_box`, finalized in `finish_node_paint`.
+    #[doc(hidden)] pub pending_direct_fill: Option<super::content::live_fill::PendingDirectFill>,
+    /// Tests: count of direct unsmoothed `live_fill` frames patched in place without `build()`.
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[doc(hidden)] pub direct_fill_patches: u64,
     /// The window's shared paint state at the last paint, when it could be kept from.
     #[doc(hidden)] pub key: Option<u64>,
     /// Focus state at the last recorded paint, used to dirty only affected nodes instead of
@@ -323,6 +330,7 @@ impl PaintKeepCoreExt for RuntimeCore {
     /// of its subtrees are as last paint left them.
     fn keep_begin(&mut self, tree_order: bool, vp: [f32; 4], default_ring: Option<usize>, sel: &[(usize, usize, usize)], marks: &[(usize, usize, usize)]) {
         let k = self.paint.keep.or_insert();
+        k.pending_direct_fill = None;
         let retry_pass = std::mem::take(&mut k.in_retry);
         k.reset_pass_telemetry();
         k.frame_paint_passes = k.frame_paint_passes.saturating_add(1);
@@ -384,6 +392,9 @@ impl PaintKeepCoreExt for RuntimeCore {
             return;
         }
         if !k.recording {
+            if !is_snap {
+                k.direct_fill_slots.clear();
+            }
             k.prev_plain_own = None;
             k.clear_same_id_topo();
             if k.track_reasons {

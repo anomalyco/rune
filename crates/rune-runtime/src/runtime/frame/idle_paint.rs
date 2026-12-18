@@ -190,6 +190,10 @@ impl RuntimeCore {
     /// externally-polled paint inputs, so a subsequent quiet frame with an identical
     /// [`IdlePaintStamp`] is guaranteed to emit bit-identical instances and hit tables.
     fn idle_paint_eligible(&self) -> bool {
+        self.idle_paint_eligible_with_moved(false)
+    }
+
+    fn idle_paint_eligible_with_moved(&self, allow_slide_moved: bool) -> bool {
         // Inspect each wake lane separately (`raw_loop_wake`, `image_wake`, `scroll_hold_wake`)
         // instead of only the combined min `motion.loop_wake()`, so an earlier `scroll_hold_wake`
         // can never mask (or drop upon expiry) a pending delayed loop wake or animated-image wake.
@@ -217,7 +221,7 @@ impl RuntimeCore {
                             .is_some_and(|slack_at| (at - slack_at).abs() < 1e-6))
             }
         };
-        self.idle_paint_base_eligible(false, false, false)
+        self.idle_paint_base_eligible(allow_slide_moved, false, false)
             && !self.motion.loops_active()
             && scroll_hold_ok
             && image_wake_ok
@@ -280,7 +284,22 @@ impl RuntimeCore {
         if self.text.has_pending_smoothing_change() || self.help_changes() {
             return IdleBuildSkip::Rebuild;
         }
+        let direct_fill_only = !headless
+            && !headless_geom_only
+            && self.frame.frame_direct_fill_candidate
+            && !self.frame.last_latch_direct_fills.is_empty();
         if !self.scene.changed().is_empty() || !self.idle_paint_eligible() {
+            if direct_fill_only
+                && self.scene.changed().iter().all(|p| {
+                    self.frame
+                        .last_latch_direct_fills
+                        .iter()
+                        .any(|&(_, id)| id == p.node)
+                })
+                && self.idle_paint_eligible_with_moved(true)
+            {
+                return self.try_skip_direct_live_fill_build(prev);
+            }
             if headless {
                 return IdleBuildSkip::Rebuild;
             }
@@ -329,6 +348,9 @@ impl RuntimeCore {
             && !self.frame.live_size_springs
             && self.frame.live_size_patches.is_empty()
             && self.frame.live_text_reflows.is_empty();
+        if direct_fill_only {
+            return self.try_skip_direct_live_fill_build(prev);
+        }
         if (!idle_quiet && !pixels_in_place && !shape_only) || !self.idle_stamp_scalars_match(prev)
         {
             return IdleBuildSkip::Rebuild;
@@ -407,6 +429,39 @@ impl RuntimeCore {
             &self.paint,
         );
         hooks::paint::record_quiet_idle_skip(&mut self.paint);
+        IdleBuildSkip::Skipped { animating: false }
+    }
+
+    /// Patches direct, unsmoothed `El::live_fill` leaf rects in place when no other paint input,
+    /// image, versioned shape, or scene node changed, avoiding a full `RuntimeCore::build` walk.
+    fn try_skip_direct_live_fill_build(&mut self, prev: IdlePaintStamp) -> IdleBuildSkip {
+        let mode = self.paint.passive_shape_mode;
+        if self.motion.rewind_recording()
+            || !self.images.all_shown_current()
+            || !matches!(
+                mode,
+                crate::el::PassiveShapeMode::Hold | crate::el::PassiveShapeMode::Live
+            )
+            || hooks::paint::has_dirty_shape_for_mode(self)
+            || !self.idle_stamp_scalars_match(prev)
+        {
+            return IdleBuildSkip::Rebuild;
+        }
+        let cur = self.compute_idle_paint_stamp();
+        if cur != prev || !hooks::paint::try_patch_direct_live_fills(self) {
+            return IdleBuildSkip::Rebuild;
+        }
+        if let Some((_, blink_due)) = self.edit.caret_blink.due()
+            && blink_due > self.clock
+        {
+            self.wake_for_caret_blink(blink_due);
+        }
+        if let Some(after) = self.text.mask_cache_frame(false) {
+            self.schedule_wakes([after]);
+        }
+        self.motion.set_anim_sources(0);
+        let next_stamp = self.compute_idle_paint_stamp_with_scroll_mix(Some(cur.scroll_mix));
+        hooks::paint::set_idle_stamp(&mut self.paint, Some(next_stamp));
         IdleBuildSkip::Skipped { animating: false }
     }
 

@@ -8,6 +8,9 @@ use super::*;
 use deadlines::KeyedWakeDeadline;
 use wall::WallWakeState;
 
+/// Maximum distinct direct unsmoothed `live_fill` nodes patched in place per quiet frame.
+#[doc(hidden)] pub const MAX_DIRECT_FILL_PATCHES: usize = 32;
+
 /// Frame loop, timer wake deadlines, action queue, pending transaction, live value latch,
 /// tracing and hot-reload session state owned by [`RuntimeCore`]. Under `#[repr(C)]`, the
 /// cold `pending: Tx` buffer precedes the hot per-frame fields (`wake_deadlines`, `timer_wake`,
@@ -50,6 +53,12 @@ use wall::WallWakeState;
     #[doc(hidden)] pub live_layout_gen: u64,
     /// True when the latest `latch_live` mutated any `LiveText` or `Live` property binding.
     #[doc(hidden)] pub last_latch_mutated: bool,
+    /// True when every mutation in the latest `latch_live` was a direct unsmoothed `Property::Fill`.
+    #[doc(hidden)] pub last_latch_only_direct_fills: bool,
+    /// Distinct `(node_idx, node_id)` entries mutated by direct unsmoothed `Property::Fill` bindings.
+    #[doc(hidden)] pub last_latch_direct_fills: Vec<(usize, rune_motion::NodeId)>,
+    /// True during `step_motion` when `frame_step` permits the direct `live_fill` in-place patch.
+    #[doc(hidden)] pub frame_direct_fill_candidate: bool,
     #[doc(hidden)] pub live_size_patches: Vec<commit::live_size::LiveSizePatch>,
     #[doc(hidden)] pub live_text_reflows: Vec<commit::live_size::LiveTextReflow>,
     #[doc(hidden)] pub live_size_scratch: commit::live_size::LiveSizeScratch,
@@ -123,6 +132,9 @@ impl FrameState {
             live_text_gen: 0,
             live_layout_gen: 0,
             last_latch_mutated: false,
+            last_latch_only_direct_fills: false,
+            last_latch_direct_fills: Vec::new(),
+            frame_direct_fill_candidate: false,
             live_size_patches: Vec::new(),
             live_text_reflows: Vec::new(),
             live_size_scratch: commit::live_size::LiveSizeScratch::default(),
@@ -432,6 +444,7 @@ impl FrameState {
         crate::runtime::rest::shrink_map(&mut self.live_subscriptions, 16);
         crate::runtime::rest::shrink_vec(&mut self.live_size_patches, 8);
         crate::runtime::rest::shrink_vec(&mut self.live_text_reflows, 8);
+        crate::runtime::rest::shrink_vec(&mut self.last_latch_direct_fills, 8);
         self.live_size_scratch.rest();
     }
 
