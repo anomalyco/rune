@@ -9,7 +9,9 @@ use rune::rune_json::{Value, json};
 
 use super::Collapsible;
 use crate::headless::{Disclosure, DisclosureEffect, DisclosureEvent, DisclosureState};
-use crate::{Accordion, AccordionItem, Button, Kit};
+#[cfg(feature = "extra-widgets")]
+use crate::{Accordion, AccordionItem};
+use crate::{Button, Kit};
 
 fn settle<S: 'static>(rt: &mut Runtime<S>) {
     rt.frame(0.0);
@@ -345,6 +347,7 @@ fn collapsible_trailing_stays_outside_trigger_button_and_controls_stays_scoped()
     assert_eq!(node_of(second_trig_id).controls(), &[second_content_id]);
 }
 
+#[cfg(feature = "extra-widgets")]
 #[test]
 fn accordion_consumes_disclosure_and_preserves_golden_without_controls() {
     #[derive(Default)]

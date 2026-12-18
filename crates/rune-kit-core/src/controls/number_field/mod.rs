@@ -13,7 +13,9 @@ use rune::{CaretStyle, Color, El, Icon, KeyEvent, SelectionStyle, TextStyle, Tx,
 
 use crate::controls::text_input::{field_shell, kit_rich_style};
 use crate::controls::time_field::field_look_setters;
-use crate::headless::number_field::{NumberFieldLens, NumberFieldValueHandler, NumberFieldWiring};
+#[cfg(feature = "extra-widgets")]
+use crate::headless::number_field::{NumberFieldLens, NumberFieldValueHandler};
+use crate::headless::number_field::NumberFieldWiring;
 pub use crate::headless::{
     CodecDraft, DecimalSymbols, FixedDecimalCodec, FixedDecimalError, Int64Codec, NumberFieldCodec,
     NumberFieldScrubTextHandler, NumberFieldState, NumberFieldTextHandler, ScrubPhase, Uint64Codec,
@@ -207,8 +209,11 @@ impl NumberField {
         /// leaving pointer clicks to place the caret where clicked
         /// ([`El::select_all_on_focus`](rune::El::select_all_on_focus)). Off by default (`false`).
         pub fn select_all_on_focus(on: bool);
+        #[cfg(feature = "extra-widgets")]
         pub(crate) fn on_edit_lens(lens: NumberFieldLens);
+        #[cfg(feature = "extra-widgets")]
         pub(crate) fn on_change_handler(handler: NumberFieldValueHandler);
+        #[cfg(feature = "extra-widgets")]
         pub(crate) fn on_commit_handler(handler: NumberFieldValueHandler);
     );
 

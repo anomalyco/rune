@@ -154,7 +154,7 @@ if [ "$run_features" -eq 1 ] || [ "$run_all" -eq 1 ]; then
   run_step "rune-kit-core lean (no studio)" cargo check -p rune-kit-core --tests
   run_step "rune-theme-opencode lean (no studio)" cargo check -p rune-theme-opencode --lib
   run_step "rune-kit-core lean markdown+mermaid+math" cargo check -p rune-kit-core --features syntax,markdown,mermaid,math --tests
-  for feat in ansi-log chart code-editor media-viewer node-graph number-pad sortable swipe-row timeline wheel-picker zoom-pan; do
+  for feat in ansi-log chart code-editor extra-widgets media-viewer menu node-graph number-pad shell-layout sortable swipe-row table timeline wheel-picker zoom-pan; do
     run_step "rune-kit-core feature $feat" cargo check -p rune-kit-core --no-default-features --features "$feat" --tests
   done
   run_step "rune-kit --all-features" cargo check -p rune-kit-core -p rune-kit --all-features --tests

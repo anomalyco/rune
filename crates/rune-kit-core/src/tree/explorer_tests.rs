@@ -3,7 +3,9 @@ use rune::{
     row,
 };
 
-use crate::{Kit, MenuItem, context_menu, root};
+use crate::{Kit, root};
+#[cfg(feature = "menu")]
+use crate::{MenuItem, context_menu};
 
 use super::*;
 
@@ -305,6 +307,7 @@ fn row_drag_payload_drag_out_and_row_el_handle_click_drop_and_escape_cancel() {
 
 struct RenameApp {
     files: TreeModel<FileNode<()>>,
+    #[cfg(feature = "menu")]
     menu: Option<(String, PointerPress)>,
     renames: Vec<(String, String)>,
     cancels: Vec<String>,
@@ -333,7 +336,12 @@ fn rename_view(s: &RenameApp, _: &mut Cx<RenameApp>) -> El {
         })
         .on_menu(|s: &mut RenameApp, id, p, _| {
             s.row_menus.push(id.to_owned());
-            s.menu = Some((id.to_owned(), p));
+            #[cfg(feature = "menu")]
+            {
+                s.menu = Some((id.to_owned(), p));
+            }
+            #[cfg(not(feature = "menu"))]
+            let _ = p;
         })
         .on_background_menu(|s: &mut RenameApp, p, _| s.bg_menus.push(p))
         .on_rename(|s: &mut RenameApp, id, next, _| {
@@ -353,20 +361,26 @@ fn rename_view(s: &RenameApp, _: &mut Cx<RenameApp>) -> El {
         );
     }
     let tree = t.build(s, &k).h(200.0);
+    #[cfg_attr(not(feature = "menu"), allow(unused_mut))]
     let mut layer = Vec::new();
-    let target_id = s.menu.as_ref().map(|(id, _)| id.clone());
-    let point = s.menu.as_ref().map(|(_, p)| *p);
-    let tree_with_menu = context_menu("file-ctx", tree, point)
-        .item(MenuItem::new("Rename").on_select(move |s: &mut RenameApp| {
-            s.menu = None;
-            if let Some(id) = target_id.as_deref()
-                && let Some(name) = s.files.get(id).map(|n| n.name.clone())
-            {
-                s.files.begin_edit_stem(id, name);
-            }
-        }))
-        .on_close(|s: &mut RenameApp| s.menu = None)
-        .build(&k, &mut layer);
+    #[cfg(feature = "menu")]
+    let tree_with_menu = {
+        let target_id = s.menu.as_ref().map(|(id, _)| id.clone());
+        let point = s.menu.as_ref().map(|(_, p)| *p);
+        context_menu("file-ctx", tree, point)
+            .item(MenuItem::new("Rename").on_select(move |s: &mut RenameApp| {
+                s.menu = None;
+                if let Some(id) = target_id.as_deref()
+                    && let Some(name) = s.files.get(id).map(|n| n.name.clone())
+                {
+                    s.files.begin_edit_stem(id, name);
+                }
+            }))
+            .on_close(|s: &mut RenameApp| s.menu = None)
+            .build(&k, &mut layer)
+    };
+    #[cfg(not(feature = "menu"))]
+    let tree_with_menu = tree;
     let outside = el()
         .key("outside-btn")
         .role("button")
@@ -382,6 +396,7 @@ fn make_rename_rt(use_checkboxes: bool) -> Runtime<RenameApp> {
     files.set_expanded("src", true);
     let app = RenameApp {
         files,
+        #[cfg(feature = "menu")]
         menu: None,
         renames: Vec::new(),
         cancels: Vec::new(),
@@ -473,6 +488,7 @@ fn inline_rename_stem_enter_escape_blur_key_guard_and_editing_row_isolation() {
     assert_eq!(focused_key(&rt).as_deref(), Some("outside-btn"), "blur commit must not steal focus");
 }
 
+#[cfg(feature = "menu")]
 #[test]
 fn inline_rename_survives_context_menu_close_and_validation_reopen() {
     let mut rt = make_rename_rt(false);

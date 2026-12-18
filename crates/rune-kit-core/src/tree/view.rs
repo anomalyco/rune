@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use rune::{DragItem, DragPayload, El, GrowthSpec, Key, KeyEvent, PointerPress, ScrollSpec, Tx, col, el};
 
-use crate::containers::table::{ViewportScrollBar, scroll_bar_setters};
+use crate::containers::{ViewportScrollBar, scroll_bar_setters};
 use crate::list_nav::allows_list_mods;
 use crate::overlays::combobox::builder_setters;
 use crate::{Checkbox, Kit};

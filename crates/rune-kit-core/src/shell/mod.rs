@@ -7,41 +7,58 @@
 //!
 //! The module uses only rune's and rune-kit's public API.
 
+#[cfg(feature = "shell-layout")]
 mod dock;
+#[cfg(feature = "shell-layout")]
 mod master_detail;
+#[cfg(feature = "shell-layout")]
 mod navigation_stack;
+#[cfg(feature = "shell-layout")]
 mod pane;
+#[cfg(feature = "shell-layout")]
 mod reorder;
+#[cfg(feature = "shell-layout")]
 mod sidebar;
+#[cfg(feature = "shell-layout")]
 mod split;
+#[cfg(feature = "shell-layout")]
 mod split_pane;
 mod tab_strip;
 mod titlebar;
+#[cfg(feature = "shell-layout")]
 mod toolbar;
 
-pub use master_detail::MasterDetail;
+#[cfg(feature = "shell-layout")]
 pub use dock::{
     DEFAULT_EDGE_FRACTION, DEFAULT_LEAF_SPLIT_RATIO, DEFAULT_MAX_RATIO, DEFAULT_MIN_RATIO,
     DEFAULT_OUTER_EDGE_FRACTION, DEFAULT_SPLIT_RATIO, Dock, DockAxis, DockBranch, DockDropPreview,
     DockDropTarget, DockEdge, DockLayout, DockNode, DockOutcome, DockPath, DockZoneConfig,
     clamp_dock_ratio, hit_test_leaf, hit_test_outer_edge, preview_rect, resolve_drop_target,
 };
+#[cfg(feature = "shell-layout")]
+pub use master_detail::MasterDetail;
+#[cfg(feature = "shell-layout")]
 pub use navigation_stack::{
     DEFAULT_COMMIT_PROGRESS, DEFAULT_COMMIT_VELOCITY, DEFAULT_EDGE_WIDTH,
     DEFAULT_MAX_SCRIM_OPACITY, DEFAULT_MIN_FLICK_PROGRESS, DEFAULT_TRANSITION_SECS,
     DEFAULT_UNDERLAY_PARALLAX, NAV_BAR_HEIGHT, NavigationDirection, NavigationEffect,
     NavigationEvent, NavigationKeyAction, NavigationOffsets, NavigationPage, NavigationPhase,
     NavigationSizing, NavigationStack, NavigationStackState, NavigationSwipeConfig,
-    decode_navigation_key,
-    page_offsets,
+    decode_navigation_key, page_offsets,
 };
+#[cfg(feature = "shell-layout")]
 pub use pane::{PaneMotion, PaneState, SidebarPeek, is_sidebar_toggle};
+#[cfg(feature = "shell-layout")]
 pub use reorder::{Reorder, ReorderLanding};
+#[cfg(feature = "shell-layout")]
 pub use sidebar::{INDENT, ROW_HEIGHT, RowStatus, Sidebar, SidebarHeader, SidebarRow, SidebarSection};
+#[cfg(feature = "shell-layout")]
 pub use split::{Page, SidebarToggle, SplitView};
+#[cfg(feature = "shell-layout")]
 pub use split_pane::{MinApplies, SplitAxis, SplitPane};
 pub use tab_strip::{BAND_PAST, TabBreak, TabDensity, TabDragMode, TabDragPhase, TabDragState, TabDropOnto, TabGroup, TabGroupDragMode, TabGroupDragPhase, TabGroupReorder, TabGroupTearMove, TabGroupTearOut, TabItem, TabItemStatus, TabOrientation, TabOverflow, TabReorder, TabSlot, TabStrip, TabTearMove, TabTearOut, TabWords, TearOutSpec};
 pub use titlebar::WindowTitlebar;
+#[cfg(feature = "shell-layout")]
 pub use toolbar::{TOOLBAR_HEIGHT, Toolbar, toolbar_height};
 
 use rune::Icon;

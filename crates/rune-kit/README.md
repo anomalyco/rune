@@ -14,7 +14,7 @@ Try every component live in your browser at [anoma.ly/rune/components/](https://
 |---|---|---|
 | `crates/rune` | Elements, layout, renderer, `Theme::from_json`, box shadows, gradients, `El::anchored` overlays. | No |
 | `crates/rune-headless` | Design-system-agnostic WAI-ARIA behavioural primitives, roving focus, floating placement, disclosure state machines, and overlay dismissal. | No |
-| `crates/rune-kit-core` | Canonical `Kit` token schema (`Palette`, `Elevation`, `Type`, `Radius`, `Motion`, `Glyphs`, `Metrics`), core components, `Kit::neutral`, and opt-in per-widget features (`ansi-log`, `chart`, `code-editor`, `media-viewer`, `node-graph`, `number-pad`, `sortable`, `swipe-row`, `timeline`, `wheel-picker`, `zoom-pan`, or the umbrella `studio` bundle). | No |
+| `crates/rune-kit-core` | Canonical `Kit` token schema (`Palette`, `Elevation`, `Type`, `Radius`, `Motion`, `Glyphs`, `Metrics`), core components, `Kit::neutral`, and opt-in per-widget features (`ansi-log`, `chart`, `code-editor`, `extra-widgets`, `media-viewer`, `menu`, `node-graph`, `number-pad`, `shell-layout`, `sortable`, `swipe-row`, `table`, `timeline`, `wheel-picker`, `zoom-pan`, or the umbrella `studio` bundle). | No |
 | `crates/rune-kit` | 100%-compatible re-export facade over `rune-kit-core` with `syntax` and `studio` enabled by default (opt out via `default-features = false`). | No |
 | `themes/opencode` (`rune-theme-opencode`) | OpenCode's resolved light/dark theme tokens (`assets/theme.json`), fonts, icons, and `Kit` mapping. | Yes (only here) |
 | `examples/kit-gallery` | One scene per story ID (`--kit neutral` renders on `Kit::neutral`). | Uses the theme |

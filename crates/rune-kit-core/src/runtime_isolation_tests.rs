@@ -5,7 +5,9 @@ use std::cell::RefCell;
 #[cfg(any(feature = "chart", feature = "code-editor"))]
 use std::rc::{Rc, Weak};
 
-use rune::{Cursor, Cx, El, Env, Key, KeyEvent, Mods, Runtime, TextEdit, col, el};
+#[cfg(feature = "extra-widgets")]
+use rune::{Key, KeyEvent, Mods, TextEdit};
+use rune::{Cursor, Cx, El, Env, Runtime, col, el};
 
 use crate::budget::Budget;
 #[cfg(feature = "chart")]
@@ -14,12 +16,16 @@ use crate::chart::{PlotWidths, plot_widths_slot};
 use crate::code_editor::{GutterCaches, gutter_caches_slot};
 #[cfg(feature = "code-editor")]
 use crate::{CodeLayoutHandle, CodeView, LineNumberGutter};
-use crate::{Dialog, FindBar, Kit, root};
+#[cfg(feature = "extra-widgets")]
+use crate::FindBar;
+use crate::{Dialog, Kit, root};
 
+#[cfg(feature = "extra-widgets")]
 fn key_ev(key: Key) -> KeyEvent {
     KeyEvent { key, mods: Mods::default() }
 }
 
+#[cfg(feature = "extra-widgets")]
 #[test]
 fn find_bar_release_gate_is_isolated_across_runtimes_on_same_thread() {
     struct App {

@@ -80,6 +80,7 @@ impl TabStripMetrics {
 }
 
 impl Kit {
+    #[cfg(feature = "extra-widgets")]
     pub(crate) fn accordion_metrics(&self) -> AccordionMetrics {
         let m = self.metrics.accordion.unwrap_or_else(|| AccordionMetrics::kit(self));
         AccordionMetrics {

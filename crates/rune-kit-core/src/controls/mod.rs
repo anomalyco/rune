@@ -96,16 +96,21 @@ pub(crate) fn sanitize_opt_width(width: Option<f32>, fallback: Option<f32>) -> O
 
 pub(crate) mod actions;
 pub(crate) mod checkbox;
+#[cfg(feature = "extra-widgets")]
 pub(crate) mod color_picker;
+#[cfg(feature = "extra-widgets")]
 pub(crate) mod copy_button;
 pub(crate) mod date_picker;
 pub(crate) mod field;
+#[cfg(feature = "extra-widgets")]
 pub(crate) mod find_bar;
 pub(crate) mod link;
 pub(crate) mod number_field;
 pub(crate) mod radio;
+#[cfg(feature = "extra-widgets")]
 pub(crate) mod range_slider;
 pub(crate) mod segmented;
+#[cfg(feature = "extra-widgets")]
 pub(crate) mod shortcut_recorder;
 pub(crate) mod slider;
 pub(crate) mod switch;

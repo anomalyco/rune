@@ -79,16 +79,18 @@ pub use code_editor::{
     LineNumberGutter, MARKER_LANE_WIDTH, MarkerEvent, MarkerTone,
     SourceAnchor, VisibleLineMetrics, VisualRow,
 };
-pub use containers::accordion::Accordion;
-pub use containers::accordion::AccordionItem;
+pub use containers::TableStyle;
+#[cfg(feature = "extra-widgets")]
+pub use containers::accordion::{Accordion, AccordionItem};
 pub use containers::badge::Badge;
 pub use containers::badge::BadgeVariant;
 pub use containers::badge::Divider;
 pub use containers::callout::{Callout, CalloutAppearance, CalloutVariant};
 pub use containers::card::Card;
 pub use containers::collapsible::Collapsible;
-pub use containers::description_list::DescriptionList;
-pub use containers::description_list::DescriptionListLayout;
+#[cfg(feature = "extra-widgets")]
+pub use containers::description_list::{DescriptionList, DescriptionListLayout};
+#[cfg(feature = "table")]
 pub use containers::editable_grid::{
     CellCoord, CellSelection, EditableGrid, EditableGridStyle, GridCellEdit, GridColumn,
     GridCommitKind, GridCommitOutcome, GridEditEffect, GridEditEvent, GridEditKeyAction,
@@ -101,15 +103,10 @@ pub use containers::list::List;
 pub use containers::list::ListItem;
 pub use containers::list_row::ListRow;
 pub use containers::rolling_text::{Cascade, RollingText};
-pub use containers::table::Cell;
-pub use containers::table::ColumnFit;
-pub use containers::table::ColumnResizeMode;
-pub use containers::table::SortDir;
-pub use containers::table::Table;
-pub use containers::table::TableColumn;
-pub use containers::table::TableRowNesting;
-pub use containers::table::TableState;
-pub use containers::table::TableStyle;
+#[cfg(feature = "table")]
+pub use containers::table::{
+    Cell, ColumnFit, ColumnResizeMode, SortDir, Table, TableColumn, TableRowNesting, TableState,
+};
 pub use controls::actions::Button;
 #[allow(deprecated)]
 pub use controls::actions::ButtonSize;
@@ -118,16 +115,12 @@ pub use controls::actions::ButtonVariant;
 pub use controls::actions::IconButton;
 pub use controls::actions::IconButtonVariant;
 pub use controls::checkbox::Checkbox;
-pub use controls::color_picker::ColorFormat;
-pub use controls::color_picker::ColorInputState;
-pub use controls::color_picker::ColorPicker;
-pub use controls::color_picker::ColorPickerLabel;
-pub use controls::color_picker::Hsv;
-pub use controls::copy_button::CopyButton;
-pub use controls::copy_button::CopyButtonEffect;
-pub use controls::copy_button::CopyButtonEvent;
-pub use controls::copy_button::CopyButtonPhase;
-pub use controls::copy_button::CopyButtonState;
+#[cfg(feature = "extra-widgets")]
+pub use controls::color_picker::{ColorFormat, ColorInputState, ColorPicker, ColorPickerLabel, Hsv};
+#[cfg(feature = "extra-widgets")]
+pub use controls::copy_button::{
+    CopyButton, CopyButtonEffect, CopyButtonEvent, CopyButtonPhase, CopyButtonState,
+};
 pub use controls::date_picker::CalendarDay;
 pub use controls::date_picker::CalendarMonth;
 pub use controls::date_picker::CalendarRangeState;
@@ -147,9 +140,8 @@ pub use controls::date_picker::MonthGrid;
 pub use controls::date_picker::RangeRole;
 pub use controls::date_picker::SegmentEditPhase;
 pub use controls::field::Field;
-pub use controls::find_bar::FindBar;
-pub use controls::find_bar::FindBarAppearance;
-pub use controls::find_bar::FindBarStatusPlacement;
+#[cfg(feature = "extra-widgets")]
+pub use controls::find_bar::{FindBar, FindBarAppearance, FindBarStatusPlacement};
 pub use controls::link::Link;
 pub use controls::link::LinkUnderline;
 pub use controls::link::LinkVariant;
@@ -168,14 +160,14 @@ pub use controls::number_field::Uint64Codec;
 pub use controls::radio::RadioGroup;
 pub use controls::radio::RadioItem;
 pub use controls::radio::RadioSurface;
-pub use controls::range_slider::RangeHandle;
-pub use controls::range_slider::RangeSlider;
+#[cfg(feature = "extra-widgets")]
+pub use controls::range_slider::{RangeHandle, RangeSlider};
 pub use controls::segmented::SegmentedControl;
-pub use controls::shortcut_recorder::ShortcutRecorder;
-pub use controls::shortcut_recorder::ShortcutRecorderState;
-pub use controls::shortcut_recorder::ShortcutRejection;
-pub use controls::shortcut_recorder::shortcut_error_message;
-pub use controls::shortcut_recorder::shortcut_rejection_message;
+#[cfg(feature = "extra-widgets")]
+pub use controls::shortcut_recorder::{
+    ShortcutRecorder, ShortcutRecorderState, ShortcutRejection, shortcut_error_message,
+    shortcut_rejection_message,
+};
 pub use controls::slider::Slider;
 pub use controls::switch::Switch;
 pub use controls::text_input::TextArea;
@@ -276,18 +268,17 @@ pub use overlays::combobox::ComboboxOption;
 pub use overlays::combobox::ComboboxPhase;
 pub use overlays::combobox::ComboboxState;
 pub use overlays::dialog::Dialog;
+#[cfg(feature = "extra-widgets")]
+pub use overlays::drawer::{
+    Drawer, DrawerConfig, DrawerEffect, DrawerEvent, DrawerPhase, DrawerState,
+    drawer_edge_strip_key, drawer_key, drawer_layer_key,
+};
 pub use overlays::hover_card::HoverCard;
-pub use overlays::menu::Menu;
-pub use overlays::menu::MenuEntry;
-pub use overlays::menu::MenuEvent;
-pub use overlays::menu::MenuItem;
-pub use overlays::menu::MenuPhase;
-pub use overlays::menu::MenuState;
-pub use overlays::menu::Menubar;
-pub use overlays::menu::MenubarMenu;
-pub use overlays::menu::MenubarState;
-pub use overlays::menu::native_menu_bar;
-pub use overlays::menu::context_menu;
+#[cfg(feature = "menu")]
+pub use overlays::menu::{
+    Menu, MenuEntry, MenuEvent, MenuItem, MenuPhase, MenuState, Menubar, MenubarMenu, MenubarState,
+    context_menu, native_menu_bar,
+};
 pub use overlays::overlay::Placement;
 pub use overlays::overlay::Popover;
 pub use overlays::overlay::Tooltip;
@@ -307,21 +298,11 @@ pub use overlays::select::SelectOption;
 pub use overlays::select::SelectOptionState;
 pub use overlays::select::SelectPhase;
 pub use overlays::select::SelectState;
-pub use overlays::drawer::{
-    Drawer, DrawerConfig, DrawerEffect, DrawerEvent, DrawerPhase, DrawerState,
-    drawer_edge_strip_key, drawer_key, drawer_layer_key,
+#[cfg(feature = "extra-widgets")]
+pub use overlays::sheet::{
+    Sheet, SheetConfig, SheetDesktopPresentation, SheetDetent, SheetEffect, SheetEvent, SheetLayout,
+    SheetMetrics, SheetPhase, SheetPresentation, SheetState,
 };
-pub use overlays::sheet::Sheet;
-pub use overlays::sheet::SheetConfig;
-pub use overlays::sheet::SheetDesktopPresentation;
-pub use overlays::sheet::SheetDetent;
-pub use overlays::sheet::SheetEffect;
-pub use overlays::sheet::SheetEvent;
-pub use overlays::sheet::SheetLayout;
-pub use overlays::sheet::SheetMetrics;
-pub use overlays::sheet::SheetPhase;
-pub use overlays::sheet::SheetPresentation;
-pub use overlays::sheet::SheetState;
 pub use overlays::toast::Toast;
 pub use overlays::toast::ToastRegion;
 pub use overlays::toast::stack as toast_stack;
@@ -344,45 +325,17 @@ pub use scroll_bar::ScrollBar;
 pub use scroll_bar::ScrollBarStyle;
 pub use scroll_bar::scroll_bar;
 pub use scroll_overflow::ScrollOverflow;
-pub use shell::Dock;
-pub use shell::DockAxis;
-pub use shell::DockBranch;
-pub use shell::DockDropPreview;
-pub use shell::DockDropTarget;
-pub use shell::DockEdge;
-pub use shell::DockLayout;
-pub use shell::DockNode;
-pub use shell::DockOutcome;
-pub use shell::DockPath;
-pub use shell::DockZoneConfig;
-pub use shell::MasterDetail;
-pub use shell::MinApplies;
-pub use shell::NAV_BAR_HEIGHT;
-pub use shell::NavigationDirection;
-pub use shell::NavigationEffect;
-pub use shell::NavigationEvent;
-pub use shell::NavigationKeyAction;
-pub use shell::NavigationOffsets;
-pub use shell::NavigationPage;
-pub use shell::NavigationPhase;
-pub use shell::NavigationSizing;
-pub use shell::NavigationStack;
-pub use shell::NavigationStackState;
-pub use shell::NavigationSwipeConfig;
-pub use shell::Page;
-pub use shell::PaneState;
-pub use shell::Reorder;
-pub use shell::ReorderLanding;
-pub use shell::Sidebar;
-pub use shell::SidebarHeader;
-pub use shell::SidebarRow;
-pub use shell::SidebarSection;
-pub use shell::SplitAxis;
-pub use shell::SplitPane;
-pub use shell::SplitView;
+#[cfg(feature = "shell-layout")]
+pub use shell::{
+    Dock, DockAxis, DockBranch, DockDropPreview, DockDropTarget, DockEdge, DockLayout, DockNode,
+    DockOutcome, DockPath, DockZoneConfig, MasterDetail, MinApplies, NAV_BAR_HEIGHT,
+    NavigationDirection, NavigationEffect, NavigationEvent, NavigationKeyAction, NavigationOffsets,
+    NavigationPage, NavigationPhase, NavigationSizing, NavigationStack, NavigationStackState,
+    NavigationSwipeConfig, Page, PaneState, Reorder, ReorderLanding, Sidebar, SidebarHeader,
+    SidebarRow, SidebarSection, SplitAxis, SplitPane, SplitView, Toolbar,
+};
 pub use shell::TabDropOnto;
 pub use shell::TabStrip;
-pub use shell::Toolbar;
 pub use shell::WindowTitlebar;
 #[cfg(feature = "sortable")]
 pub use sortable::{
