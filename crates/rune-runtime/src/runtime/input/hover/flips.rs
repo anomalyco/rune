@@ -4,20 +4,34 @@ use super::hold::{Flip, FlipKind, Within};
 use super::*;
 
 impl RuntimeCore {
-    /// Populates `out` with visible (`paint.seen`) plus active/special node indices in ascending
-    /// tree order, so offscreen nodes with active tracks or capture/focus paths are never skipped.
+    /// Populates `out` with visible hover/press nodes (from `NodeLists::hover_or_press_nodes`
+    /// when fresh, otherwise `paint.seen`) plus active/special node indices in ascending tree
+    /// order, so offscreen nodes with active tracks or capture/focus paths are never skipped.
     #[doc(hidden)] pub fn fill_candidates(&self, top: Option<usize>, extra: Option<usize>, out: &mut Vec<u32>) {
         out.clear();
         let n_nodes = self.tree.nodes.len();
         if n_nodes == 0 { return; }
         let pointer_in_vp = self.pointer.pos.is_none_or(|(x, y)| self.in_viewport(x, y));
         let paint_seen = self.paint.seen();
+        let fresh_lists = self.tree.fresh_node_lists(self.commit.commit_gen());
         if paint_seen.len() != n_nodes || !pointer_in_vp {
-            out.extend(0..n_nodes as u32);
+            if let Some(lists) = fresh_lists {
+                out.extend(lists.hover_or_press_nodes.iter().map(|&i| i as u32));
+            } else {
+                out.extend(0..n_nodes as u32);
+            }
             return;
         }
-        for i in paint_seen.iter_ones() {
-            out.push(i as u32);
+        if let Some(lists) = fresh_lists {
+            for &i in &lists.hover_or_press_nodes {
+                if i < n_nodes && paint_seen[i] {
+                    out.push(i as u32);
+                }
+            }
+        } else {
+            for i in paint_seen.iter_ones() {
+                out.push(i as u32);
+            }
         }
         let sorted_len = out.len();
         let mut add_chain = |mut cur: Option<usize>| {
@@ -46,7 +60,7 @@ impl RuntimeCore {
             }
         }
         if self.tree.has_group_motion || self.tree.has_hover_share || self.tree.has_group_scale {
-            if let Some(lists) = self.tree.fresh_node_lists(self.commit.commit_gen()) {
+            if let Some(lists) = fresh_lists {
                 for &i in &lists.hover_group_members {
                     if i < n_nodes && !paint_seen[i] && self.include_offscreen_group_candidate(i, paint_seen) {
                         add_chain(Some(i));

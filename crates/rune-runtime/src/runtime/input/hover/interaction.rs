@@ -2,6 +2,25 @@
 use super::hold::{FlipKind, retain_active_track, track_active_id};
 use super::*;
 
+/// Restores cleared `HoverHold` scratch buffers on return or unwind without `catch_unwind`.
+struct InteractionScratchGuard<'a> {
+    rt: &'a mut RuntimeCore,
+    candidates: Vec<u32>,
+    shared: Vec<Rc<str>>,
+    reuse_candidates: bool,
+}
+
+impl Drop for InteractionScratchGuard<'_> {
+    fn drop(&mut self) {
+        self.shared.clear();
+        self.rt.pointer.hover_hold.shared_hovered = std::mem::take(&mut self.shared);
+        if self.reuse_candidates {
+            self.candidates.clear();
+            self.rt.pointer.hover_hold.candidates = std::mem::take(&mut self.candidates);
+        }
+    }
+}
+
 impl RuntimeCore {
     /// Retargets node `i`'s press paint, scale, and offset tracks (`P_PRESS`, `P_PRESS_SCALE`,
     /// `P_PRESS_OX`, `P_PRESS_OY`) for pressed state `down`, registering its `NodeId` in
@@ -185,30 +204,46 @@ impl RuntimeCore {
             return false;
         }
         let top = known_top.unwrap_or_else(|| self.pos_top());
+        if let Some(prev) = self.pointer.last_interaction
+            && top.is_some()
+            && prev.top_pos() == top
+            && !self.pointer.hover_hold.held()
+            && !self.pointer.secondary_held()
+            && self.pointer.tint_path().is_none()
+            && prev == self.interaction_stamp_with_top(Some(top))
+        {
+            if !self.pointer.hover_hold.flips_ready {
+                self.pointer.hover_hold.candidates.clear();
+            }
+            return false;
+        }
+        if self.tree.fresh_node_lists(self.commit.commit_gen()).is_none() {
+            let _ = self.node_lists();
+        }
         // Preserve pending precomputed `candidates` when `refresh_hover_for_build` has already
         // armed `flips_ready` for the upcoming `update_interaction` pass.
         let reuse_candidates = !self.pointer.hover_hold.flips_ready;
-        let mut candidates = if reuse_candidates {
+        let candidates = if reuse_candidates {
             std::mem::take(&mut self.pointer.hover_hold.candidates)
         } else {
             Vec::new()
         };
-        let mut shared = std::mem::take(&mut self.pointer.hover_hold.shared_hovered);
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.fill_candidates(top, None, &mut candidates);
-            self.fill_shared_hovered(top, &candidates, &mut shared);
-            self.interaction_changes_in(top, &candidates, &shared)
-        }));
-        shared.clear();
-        self.pointer.hover_hold.shared_hovered = shared;
-        if reuse_candidates {
-            candidates.clear();
-            self.pointer.hover_hold.candidates = candidates;
-        }
-        match res {
-            Ok(changed) => changed,
-            Err(payload) => std::panic::resume_unwind(payload),
-        }
+        let shared = std::mem::take(&mut self.pointer.hover_hold.shared_hovered);
+        let mut guard = InteractionScratchGuard {
+            rt: self,
+            candidates,
+            shared,
+            reuse_candidates,
+        };
+        guard.rt.fill_candidates(top, None, &mut guard.candidates);
+        guard
+            .rt
+            .fill_shared_hovered(top, &guard.candidates, &mut guard.shared);
+        let changed = guard
+            .rt
+            .interaction_changes_in(top, &guard.candidates, &guard.shared);
+        drop(guard);
+        changed
     }
 
     fn interaction_changes_in(
@@ -320,7 +355,7 @@ impl RuntimeCore {
         let next_alone = if flips_ready {
             self.pointer.hover_hold.pending_alone
         } else if self.tree.has_hover_or_press_visuals {
-            if self.tree.has_group_motion || self.tree.has_hover_share || self.tree.has_group_scale {
+            if self.tree.fresh_node_lists(self.commit.commit_gen()).is_none() {
                 let _ = self.node_lists();
             }
             let top = self.pos_top();
@@ -398,7 +433,7 @@ impl RuntimeCore {
         // `hover_dirty` set so `finish_paint_frame` still runs `refresh_hover_for_build`
         // to emit hovered / hover_within / link transitions.
         self.pointer.hover_dirty = !from_build && was_held && !held;
-        self.pointer.last_interaction = Some(self.interaction_stamp());
+        self.pointer.last_interaction = Some(self.interaction_stamp_with_top(top_cached));
         changed
     }
 }
