@@ -233,6 +233,7 @@ pub struct Markdown {
     reveal_caret: Option<rune::Live<[f32; 4]>>,
     streaming: bool,
     streaming_motion: bool,
+    stable_block_paths: bool,
     windowed: bool,
     on_link: Option<LinkWire>,
     on_link_secondary: Option<LinkWire>,
@@ -371,6 +372,7 @@ impl Markdown {
                 (
                     [
                         self.streaming_motion,
+                        self.stable_block_paths,
                         self.tasks_read_only,
                         self.link_menu,
                         self.selectable,
@@ -440,15 +442,27 @@ impl Markdown {
             ..self.renderer(style, sources, tasks)
         };
         let windowed_blocks = self.windowed && blocks.len() > render::WINDOW_BLOCKS_MIN;
-        let chunked =
-            !windowed_blocks && self.streaming && keys.is_empty() && blocks.len() > render::LEAF_SIZE && chunks.is_some();
+        let stable = self.stable_block_paths && !self.windowed && !blocks.is_empty();
+        let chunked = !windowed_blocks && keys.is_empty()
+            && (stable || (blocks.len() > render::LEAF_SIZE && chunks.is_some()));
+        // The settled parser needs no incremental summaries. An empty index renders the
+        // same ranges without claiming any cached groups.
+        let empty;
+        let render_chunks = if chunked && chunks.is_none() {
+            empty = render::ChunkIndex::default();
+            Some(&empty)
+        } else if chunked || windowed_blocks {
+            chunks.as_deref()
+        } else {
+            None
+        };
         // The document reads the way its first words do; until any arrive, the way it was asked.
         let root = memo::with_renderer(&r, || {
             bidi::directed(
                 r.blocks_with_chunks(
                     &blocks,
                     Some(&meta),
-                    chunks.as_deref(),
+                    render_chunks,
                     &maps,
                     &starts,
                     &keys,
