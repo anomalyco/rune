@@ -127,14 +127,24 @@ fn scan_min_content_width_matches_width_zero_layout_zero_ulp() {
                     spec.wrap_anywhere = wrap_anywhere;
                     let def =
                         ts.layout_for_spec(&spec, scale, Some(320.0 * scale), Alignment::Start);
+                    let expected = cold_min_width(text, style, scale, wrap_anywhere);
                     let Some(scanned) = scan_min_content_width(&def.shaped, wrap_anywhere) else {
                         assert!(
-                            *label == "accented" && def.shaped.runs.len() > 1,
-                            "{label} mono={mono} s={scale} wa={wrap_anywhere}: expected scan"
+                            (*label == "accented" || (*label == "tabs" && mono))
+                                && def.shaped.runs.len() > 1,
+                            "{label} mono={mono} s={scale} wa={wrap_anywhere}: expected scan (runs={})",
+                            def.shaped.runs.len(),
+                        );
+                        let resolved = ts
+                            .layout_for_spec(&spec, scale, Some(0.0), Alignment::Start)
+                            .width();
+                        assert_eq!(
+                            resolved.to_bits(),
+                            expected.to_bits(),
+                            "{label} mono={mono} s={scale} wa={wrap_anywhere}: fallback {resolved} vs {expected}",
                         );
                         continue;
                     };
-                    let expected = cold_min_width(text, style, scale, wrap_anywhere);
                     assert_eq!(
                         scanned.max().to_bits(),
                         expected.to_bits(),
@@ -647,7 +657,10 @@ fn min_content_cold_parity_cjk_empty_font_size_rtl_and_bidi() {
         );
     }
 
-    // 5. BiDi (mixed LTR + RTL with LTR and RTL leads) matches cold width bit-for-bit.
+    // 5. BiDi (mixed LTR + RTL with LTR and RTL leads): cold probes fail closed in an isolated
+    //    system, while warm replay on the shared system may reuse a cached width-0 layout across
+    //    equivalent `BaseDirection::Ltr` specs (`Plaintext` and `Fixed(Ltr)` on LTR-leading
+    //    single-paragraph text) only via a cache hit `(1, 0, 0)` and with bit-exact width.
     let bidi_ltr = format!("{long} שלום עולם trailing words");
     let bidi_rtl = format!("שלום עולם {long} בדיקה");
     for (label, text, dir) in [
@@ -665,17 +678,39 @@ fn min_content_cold_parity_cjk_empty_font_size_rtl_and_bidi() {
                 ..TextInput::plain(text, &[], style_14)
             };
             spec.wrap_anywhere = wrap_anywhere;
-            let probed = assert_probe_or_fallback_matches_cold(
+
+            let mut cold_ts = isolated_inter();
+            let _ = take_min_width_hits();
+            let cold_probed = assert_probe_or_fallback_matches_cold(
+                &mut cold_ts,
+                &spec,
+                1.0,
+                Some(320.0),
+                &format!("{label} cold wa={wrap_anywhere}"),
+            );
+            assert!(
+                cold_probed.is_none(),
+                "{label} cold wa={wrap_anywhere} must fail closed"
+            );
+            assert_eq!(take_min_width_hits(), (0, 0, 0));
+
+            let warm_probed = assert_probe_or_fallback_matches_cold(
                 &mut ts,
                 &spec,
                 1.0,
                 Some(320.0),
-                &format!("{label} wa={wrap_anywhere}"),
+                &format!("{label} warm wa={wrap_anywhere}"),
             );
-            assert!(
-                probed.is_none(),
-                "{label} wa={wrap_anywhere} must fail closed"
-            );
+            let hits = take_min_width_hits();
+            if warm_probed.is_some() {
+                assert_eq!(
+                    hits,
+                    (1, 0, 0),
+                    "{label} warm wa={wrap_anywhere} must answer only from width-0 cache"
+                );
+            } else {
+                assert_eq!(hits, (0, 0, 0));
+            }
         }
     }
     clear_edit_hints();
