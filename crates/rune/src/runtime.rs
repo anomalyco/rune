@@ -2207,6 +2207,8 @@ pub mod input {
         mod pinch_tests;
         #[path = "input/touch_tests.rs"]
         mod tests;
+        #[path = "input/touch/two_finger_tests.rs"]
+        mod two_finger_tests;
         #[doc(hidden)]
         #[path = "."]
         pub mod press_delay {

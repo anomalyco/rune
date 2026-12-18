@@ -107,7 +107,12 @@ impl RuntimeCore {
                     .keep_loops_on_clock(&self.scene, self.t, self.clock, self.time_scale, dt);
             }
         }
-        self.flush_two_finger_touch();
+        // Defer flushing a buffered half-sample while raw `on_touch` events are queued so a
+        // same-timestamp partner behind an interleaved contact in FIFO order pairs before evaluation.
+        let deferred_touch_hold = self.has_queued_raw_touch();
+        if !deferred_touch_hold {
+            self.flush_two_finger_touch();
+        }
         let (polled, due) = self.frame.begin_frame_poll(self.clock);
         let due_touch = self
             .pointer
@@ -144,7 +149,6 @@ impl RuntimeCore {
         if self.frame.drain_due_wakes(due) {
             self.commit.dirty = true;
         }
-        let deferred_touch_hold = self.has_queued_raw_touch();
         let any_input_timer = due_repeat
             || due_arena
             || due_touch

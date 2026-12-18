@@ -250,7 +250,12 @@ impl TwoFinger {
 
     fn flush_pending_before_end(&mut self, slot: ContactSlot, pos: (f32, f32), time: f64, cancelled: bool) -> Option<(f64, Effects<TouchEffect>)> {
         let pending = self.pending?;
-        if !cancelled && finite_point(pos) && pending.slot != slot && pending.time == time {
+        if cancelled {
+            if !time.is_finite() || time <= pending.time {
+                self.pending = None;
+                return None;
+            }
+        } else if finite_point(pos) && pending.slot != slot && pending.time == time {
             self.set_slot_pos(slot, pos);
         }
         Some((pending.time, self.flush_pending()))
@@ -330,8 +335,9 @@ impl super::TouchState {
         Some((pending.time, tf.flush_pending()))
     }
 
-    /// Flushes a buffered two-finger move before an `End` on tracked finger `id`, pairing the
-    /// ending finger's non-cancelled finite position when it shares the buffered timestamp.
+    /// Flushes a buffered two-finger move before an `End` on tracked finger `id`, pairing a
+    /// non-cancelled finite position at the same timestamp and discarding incomplete half-samples
+    /// when cancelled at the same, earlier, or non-finite timestamp.
     #[doc(hidden)] pub fn flush_two_finger_before_end(&mut self, id: u64, pos: (f32, f32), time: f64, cancelled: bool) -> Option<(f64, Effects<TouchEffect>)> {
         let Self::TwoFinger(tf) = self else { return None };
         let slot = tf.contact_slot(id)?;

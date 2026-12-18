@@ -1,1 +1,1 @@
-- Batched same-timestamp two-finger touch `Moved` updates before evaluating pan, pinch, and rotation slop so parallel two-finger slides no longer emit spurious residual rotation or scale changes (#9790).
+- Batched same-timestamp two-finger touch `Moved` updates before evaluating pan, pinch, and rotation slop (including across interleaved raw `on_touch` replays and without activating gestures from incomplete half-samples on cancellation) so parallel two-finger slides no longer emit spurious residual rotation or scale changes (#9790).
