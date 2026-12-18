@@ -278,6 +278,70 @@ impl PaintBuildPrimitivesCoreExt for RuntimeCore {
                     });
                 }
                 self.instances.push(Instance { fill, ..ring });
+                #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+                {
+                    let abs_idx = (self.instances.len() - 1) as u32;
+                    let n = &self.tree.nodes[i];
+                    let node_id = n.id;
+                    let eligible = n.cold.get().is_some_and(|c| !c.live.is_empty())
+                        && !recorded_plain_rect
+                        && n.vis.border_width() == 0.0
+                        && n.vis.border_dash.is_none()
+                        && n.vis.outline.is_none()
+                        && n.vis.effect.is_none()
+                        && n.vis.backdrop_blur == 0.0
+                        && n.vis.blend_mode.is_normal()
+                        && n.vis.cutouts.is_empty()
+                        && n.vis
+                            .cold
+                            .get()
+                            .is_none_or(|vc| vc.shader.is_none() && vc.mask.is_none())
+                        && slant == 0.0
+                        && !has_any_shadow
+                        && native_material.is_none()
+                        && !under_punched
+                        && n.material.is_none()
+                        && !turned
+                        && cover.is_none()
+                        && !isolate
+                        && !in_cache
+                        && !skip_paint
+                        && !in_open_layer
+                        && n.looping.is_none()
+                        && !n.vis_flags.raise()
+                        && n.above.is_none()
+                        && n.matched.is_none()
+                        && fill[3] > 0.0005
+                        && overlay == [0.0; 4]
+                        && fill_replace_w == 0.0
+                        && group_fill.is_none()
+                        && n.vis.hover_fill.is_none()
+                        && n.vis.press_fill.is_none()
+                        && n.vis.hover().a == 0.0
+                        && n.vis.press().a == 0.0
+                        && n.focus.highlight.is_none()
+                        && n.focus.fill.is_none()
+                        && !self.scene.store().is_animating(node_id, P_HOVER_C)
+                        && !self.scene.store().is_animating(node_id, P_PRESS_C)
+                        && n.live
+                            .iter()
+                            .any(|b| b.property == crate::live::Property::Fill)
+                        && n.live
+                            .iter()
+                            .filter(|b| b.property == crate::live::Property::Fill)
+                            .all(|b| b.enter.is_none() && b.leave.is_none() && !b.is_tween());
+                    if eligible {
+                        self.record_pending_direct_fill(
+                            paint_content::live_fill::PendingDirectFill {
+                                node_idx: i,
+                                node_id,
+                                abs_idx,
+                                o,
+                                was_opaque: resolved_fill.a * o >= 1.0,
+                            },
+                        );
+                    }
+                }
             }
         }
         // Inset shadows draw inside the border (CSS's padding box), under it.

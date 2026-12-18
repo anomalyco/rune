@@ -566,6 +566,18 @@ impl RuntimeCore {
             && !self.needs_commit()
             && !self.commit.relayout
             && !self.text.async_fallbacks_ready();
+        self.frame.frame_direct_fill_candidate = frame_no_commit
+            && !frame_had_input
+            && live_mutated
+            && self.frame.last_latch_only_direct_fills
+            && !self.frame.last_latch_direct_fills.is_empty()
+            && !self.live_pending()
+            && !self.needs_commit()
+            && !self.commit.relayout
+            && !self.text.async_fallbacks_ready()
+            && !self.frame.live_size_springs
+            && self.frame.live_size_patches.is_empty()
+            && self.frame.live_text_reflows.is_empty();
         hooks::paint::set_frame_candidates(
             &mut self.paint,
             frame_quiet,
@@ -581,6 +593,8 @@ impl RuntimeCore {
         }
         animating |= extra_anim;
         let prev_non_text_fill = self.motion.non_text_fill_animating() || extra_anim;
+        self.frame.frame_direct_fill_candidate = false;
+        self.frame.last_latch_direct_fills.clear();
         hooks::paint::set_frame_candidates(&mut self.paint, false, false, false);
         if self.deliver_popup_menu_fallback_after_paint(app, &mut tx, Some(&mut end_of_frame)) {
             animating |= self.step_motion(app, 0.0, true, true);

@@ -174,6 +174,31 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
             if self.tree.has_versioned_shapes() {
                 self.finish_versioned_shape_slot(i, eff_brightness, eff_color_matrix, fade, fade_origin, clip, rounded.map(|(_, rad)| rad), layer_round, mark, isolate, own_faded, in_open_layer);
             }
+            #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+            if self
+                .paint
+                .keep
+                .get()
+                .is_some_and(|k| k.pending_direct_fill.is_some())
+            {
+                let direct_ok = !isolate
+                    && !own_faded
+                    && !in_open_layer
+                    && !in_cache
+                    && !skip_paint
+                    && !is_flight
+                    && !raised
+                    && !opens_snap_layer
+                    && snap_layer == 0
+                    && own_turn.is_none()
+                    && turn_index == 0
+                    && cover.is_none()
+                    && p.mask.is_none()
+                    && !self.paint.node_animated_icon
+                    && (eff_brightness - 1.0).abs() <= 1e-6
+                    && eff_color_matrix.is_none();
+                self.finish_direct_fill_slot(i, direct_ok);
+            }
             let pre_child_clip = clip;
             let child_round = border_paint::apply_border_child_clip(r, own_round, border_inset, &mut clip, &mut rounded);
             let n = &self.tree.nodes[i];

@@ -175,6 +175,7 @@ pub struct PaintHooks {
     #[doc(hidden)] pub has_dynamic_or_unowned_element_shader: fn(&RuntimeCore) -> bool,
     #[doc(hidden)] pub quiet_loop_slots_eligible: fn(&RuntimeCore) -> bool,
     #[doc(hidden)] pub try_patch_quiet_loops: fn(&mut RuntimeCore, bool) -> Option<bool>,
+    #[doc(hidden)] pub try_patch_direct_live_fills: fn(&mut RuntimeCore) -> bool,
     #[doc(hidden)] pub sync_quiet_idle_upload_prefix: fn(&mut RuntimeCore, &[u32], (u64, usize)),
     #[doc(hidden)] pub upload_prefix_proof: fn(&RuntimeCore, bool) -> Option<UploadPrefixProof>,
     #[doc(hidden)] pub cycle_paint: fn(&RuntimeCore) -> (u64, Vec<u32>),
@@ -279,6 +280,7 @@ pub const DEFAULT_PAINT_HOOKS: PaintHooks = PaintHooks {
     has_dynamic_or_unowned_element_shader: |_| false,
     quiet_loop_slots_eligible: |_| false,
     try_patch_quiet_loops: |_, _| None,
+    try_patch_direct_live_fills: |_| false,
     sync_quiet_idle_upload_prefix: |_, _, _| {},
     upload_prefix_proof: |_, _| None,
     cycle_paint: |_| (0, Vec::new()),
@@ -413,6 +415,7 @@ fn table() -> &'static PaintHooks {
 #[inline] #[doc(hidden)] pub fn has_dynamic_or_unowned_element_shader(rt: &RuntimeCore) -> bool { (table().has_dynamic_or_unowned_element_shader)(rt) }
 #[inline] #[doc(hidden)] pub fn quiet_loop_slots_eligible(rt: &RuntimeCore) -> bool { (table().quiet_loop_slots_eligible)(rt) }
 #[inline] #[doc(hidden)] pub fn try_patch_quiet_loops(rt: &mut RuntimeCore, has_dirty_shapes: bool) -> Option<bool> { (table().try_patch_quiet_loops)(rt, has_dirty_shapes) }
+#[inline] #[doc(hidden)] pub fn try_patch_direct_live_fills(rt: &mut RuntimeCore) -> bool { (table().try_patch_direct_live_fills)(rt) }
 #[inline] #[doc(hidden)] pub fn sync_quiet_idle_upload_prefix(rt: &mut RuntimeCore, patched: &[u32], pre: (u64, usize)) { (table().sync_quiet_idle_upload_prefix)(rt, patched, pre) }
 #[inline] #[doc(hidden)] pub fn upload_prefix_proof(rt: &RuntimeCore, looped: bool) -> Option<UploadPrefixProof> { (table().upload_prefix_proof)(rt, looped) }
 #[inline] #[doc(hidden)] pub fn cycle_paint(rt: &RuntimeCore) -> (u64, Vec<u32>) { (table().cycle_paint)(rt) }

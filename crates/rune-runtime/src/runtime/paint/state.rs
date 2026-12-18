@@ -606,6 +606,19 @@ impl PaintState {
     #[inline]
     #[doc(hidden)] pub fn presence_blur_cohort(&self) -> &[crate::render::BlurCohortSlot] { &self.presence_blur_cohort }
 
+    /// Whether the last painted frame emitted any custom shader, layer-effect, or backdrop draw
+    /// requiring `has_dynamic_or_unowned_element_shader` or `custom_layer_draw_bounds` scans.
+    #[inline]
+    #[doc(hidden)] pub fn has_custom_layer_draws(&self) -> bool {
+        !self.element_shaders.is_empty()
+            || !self.layer_masks.is_empty()
+            || !self.layer_motion_blurs.is_empty()
+            || !self.layer_scroll_fade_blurs.is_empty()
+            || !self.layer_drop_shadows.is_empty()
+            || !self.backdrop_filters.is_empty()
+            || !self.effect_backdrops.is_empty()
+    }
+
     /// Whether the last painted frame emitted any `El::effect` slot or non-zero `El::mark`.
     #[inline]
     #[doc(hidden)] pub fn has_compositor_markers(&self) -> bool {

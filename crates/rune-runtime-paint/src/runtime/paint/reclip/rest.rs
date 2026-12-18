@@ -206,6 +206,11 @@ impl PaintKeep {
         self.prev_nodes_gen = None;
         self.old_identity_len = None;
         self.end_nodes_gen = None;
+        self.pending_direct_fill = None;
+        if idle_rest {
+            self.direct_fill_slots.clear();
+            shrink_tight_map(&mut self.direct_fill_slots, 0);
+        }
         self.by_id.clear();
         shrink_tight_map(&mut self.by_id, if idle_rest { 0 } else { 64 });
         self.retained.rest(idle_rest);
@@ -243,6 +248,12 @@ impl PaintKeep {
             + vb(&self.moved) + self.prev_focus.as_ref().map_or(0, String::capacity)
             + vb(&self.old) + vb(&self.end) + vb(&self.scan_flags) + vb(&self.own_at)
             + vb(&self.open) + vb(&self.open_starts)
+            + self.direct_fill_slots.capacity().saturating_mul(
+                std::mem::size_of::<(
+                    rune_motion::NodeId,
+                    crate::runtime::paint::content::live_fill::DirectFillSlot,
+                )>() + 1,
+            )
             + self.by_id.capacity().saturating_mul(std::mem::size_of::<(rune_motion::NodeId, u32)>() + 1)
             + self.retained.retained_bytes()
             + self.cycles.retained_bytes()
