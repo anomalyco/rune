@@ -1,5 +1,8 @@
 mod cache;
 mod numbers;
+#[cfg(test)]
+#[path = "plan_tests.rs"]
+mod plan_tests;
 
 use std::ops::Range;
 use std::rc::Rc;
@@ -57,7 +60,7 @@ pub(in crate::code_editor) struct GutterPlan {
     pub(in crate::code_editor) active_y: f32,
     pub(in crate::code_editor) active_h: f32,
     pub(in crate::code_editor) has_folds: bool,
-    pub(in crate::code_editor) fold_markers: Vec<FoldMarker>,
+    pub(in crate::code_editor) fold_markers: Rc<[FoldMarker]>,
     pub(in crate::code_editor) first_line: usize,
     pub(in crate::code_editor) line_px: f32,
     pub(in crate::code_editor) row_to_source_line: Rc<[usize]>,
@@ -65,7 +68,7 @@ pub(in crate::code_editor) struct GutterPlan {
     pub(in crate::code_editor) uniform_rows: Option<(usize, f32)>,
     pub(in crate::code_editor) total_height: f32,
     pub(in crate::code_editor) aligned_lines: Rc<[AlignedGutterLine]>,
-    pub(in crate::code_editor) collapsed_fold_ends: Vec<(usize, usize)>,
+    pub(in crate::code_editor) collapsed_fold_ends: Rc<[(usize, usize)]>,
     pub(in crate::code_editor) vis_count: usize,
     pub(in crate::code_editor) vis_sources: Rc<[usize]>,
     pub(in crate::code_editor) num_ranges: Rc<[(u32, u32)]>,
@@ -82,7 +85,7 @@ impl Default for GutterPlan {
             active_y: 0.0,
             active_h: 0.0,
             has_folds: false,
-            fold_markers: Vec::new(),
+            fold_markers: empty_fold_markers(),
             first_line: 0,
             line_px: 0.0,
             row_to_source_line: empty_rows(),
@@ -90,7 +93,7 @@ impl Default for GutterPlan {
             uniform_rows: None,
             total_height: 0.0,
             aligned_lines: empty_aligned_lines(),
-            collapsed_fold_ends: Vec::new(),
+            collapsed_fold_ends: empty_collapsed_fold_ends(),
             vis_count: 0,
             vis_sources: empty_rows(),
             num_ranges: empty_num_ranges(),
@@ -465,7 +468,7 @@ impl GutterPlan {
                 active_y,
                 active_h,
                 has_folds,
-                fold_markers: hit.fold_markers.to_vec(),
+                fold_markers: hit.fold_markers,
                 first_line,
                 line_px,
                 row_to_source_line: hit.row_to_source_line,
@@ -473,7 +476,7 @@ impl GutterPlan {
                 uniform_rows: hit.uniform_rows,
                 total_height: hit.total_height,
                 aligned_lines: hit.aligned_lines,
-                collapsed_fold_ends: hit.collapsed_fold_ends.to_vec(),
+                collapsed_fold_ends: hit.collapsed_fold_ends,
                 vis_count: hit.vis_count,
                 vis_sources: hit.vis_sources,
                 num_ranges: hit.num_ranges,
@@ -627,10 +630,17 @@ impl GutterPlan {
 
         let gutter_text = String::from_utf8(gutter_bytes).expect("decimal gutter digits and newlines are valid ASCII");
         let total_height = cursor_y as f32;
+        let fold_markers: Rc<[FoldMarker]> =
+            if fold_markers.is_empty() { empty_fold_markers() } else { fold_markers.into() };
         let row_to_source_line: Rc<[usize]> = row_to_source_line.into();
         let row_ys: Rc<[f32]> = row_ys.into();
         let aligned_lines: Rc<[AlignedGutterLine]> =
             if aligned_lines.is_empty() { empty_aligned_lines() } else { aligned_lines.into() };
+        let collapsed_fold_ends: Rc<[(usize, usize)]> = if collapsed_fold_ends.is_empty() {
+            empty_collapsed_fold_ends()
+        } else {
+            collapsed_fold_ends.into()
+        };
         let vis_sources: Rc<[usize]> = vis_sources.map_or_else(empty_rows, Rc::from);
         let num_ranges: Rc<[(u32, u32)]> = num_ranges.into();
         let line_bounds: Rc<[(f32, f32, f32)]> = line_bounds.into();
@@ -659,16 +669,8 @@ impl GutterPlan {
                 folds_sig,
                 line_metrics,
                 gutter_text: Rc::clone(&shared_text),
-                fold_markers: if fold_markers.is_empty() {
-                    empty_fold_markers()
-                } else {
-                    Rc::from(fold_markers.as_slice())
-                },
-                collapsed_fold_ends: if collapsed_fold_ends.is_empty() {
-                    empty_collapsed_fold_ends()
-                } else {
-                    Rc::from(collapsed_fold_ends.as_slice())
-                },
+                fold_markers: Rc::clone(&fold_markers),
+                collapsed_fold_ends: Rc::clone(&collapsed_fold_ends),
                 vis_sources: Rc::clone(&vis_sources),
                 row_to_source_line: Rc::clone(&row_to_source_line),
                 row_ys: Rc::clone(&row_ys),

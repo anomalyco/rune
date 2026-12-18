@@ -418,7 +418,7 @@ pub fn collect<R>(key: &str, f: impl FnOnce() -> R) -> R {
     let guard = CollectGuard::push();
     let out = f();
     let mut waiting = guard.finish();
-    waiting.sort_unstable();
+    rune_core::sort::small_sort_unstable_by(&mut waiting, |a, b| a < b);
     waiting.dedup_by(|a, b| a.0 == b.0);
     COLLECTING.with_borrow_mut(|stack| {
         if let Some(outer) = stack.last_mut() {
