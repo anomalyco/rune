@@ -46,6 +46,15 @@ function releaseCanvas(canvas) {
     } catch {}
 }
 
+function assertValidBudgets(maxSideLimit, maxPixelsLimit, maxSourceSide, maxSourcePixels) {
+    if (!Number.isFinite(maxSideLimit) || maxSideLimit <= 0 || !Number.isFinite(maxPixelsLimit) || maxPixelsLimit <= 0) {
+        throw new Error('image exceeds pixel budget');
+    }
+    if (!Number.isFinite(maxSourceSide) || maxSourceSide <= 0 || !Number.isFinite(maxSourcePixels) || maxSourcePixels <= 0) {
+        throw new Error('image exceeds source pixel budget');
+    }
+}
+
 function safeClose(bitmap) {
     if (bitmap && typeof bitmap.close === 'function') {
         try {
@@ -95,6 +104,7 @@ export async function decodeRgbaScaled(
     if (typeof createImageBitmap !== 'function') {
         throw new Error('createImageBitmap unavailable');
     }
+    assertValidBudgets(maxSideLimit, maxPixelsLimit, maxSourceSide, maxSourcePixels);
     const src = unsharedView(bytes);
     const blob = mime ? new Blob([src], { type: mime }) : new Blob([src]);
     const opts = { imageOrientation: 'from-image', colorSpaceConversion: 'default' };
@@ -111,10 +121,11 @@ export async function decodeRgbaScaled(
         if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
             throw new Error('decoded image has zero dimension');
         }
-        if (!useResize && (width > maxSourceSide || height > maxSourceSide || width * height > maxSourcePixels)) {
+        if (width > maxSourceSide || height > maxSourceSide || width * height > maxSourcePixels) {
             throw new Error('image exceeds source pixel budget');
         }
-        const [outW, outH] = useResize ? [width, height] : scaledDimensions(width, height, maxSide);
+        const honoredResize = useResize && width === resizeWidth && height === resizeHeight;
+        const [outW, outH] = honoredResize ? [width, height] : scaledDimensions(width, height, maxSide);
         if (outW <= 0 || outH <= 0 || outW > maxSideLimit || outH > maxSideLimit || outW * outH > maxPixelsLimit) {
             throw new Error('image exceeds pixel budget');
         }
@@ -149,6 +160,8 @@ export async function cropAndEncode(
     maxPixelsLimit,
     maxSourceSide,
     maxSourcePixels,
+    resizeWidth,
+    resizeHeight,
     outMime,
     quality,
     hasMatte,
@@ -159,12 +172,17 @@ export async function cropAndEncode(
     if (typeof createImageBitmap !== 'function') {
         throw new Error('createImageBitmap unavailable');
     }
+    assertValidBudgets(maxSideLimit, maxPixelsLimit, maxSourceSide, maxSourcePixels);
     const src = unsharedView(bytes);
     const blob = mime ? new Blob([src], { type: mime }) : new Blob([src]);
-    const bitmap = await createImageBitmap(blob, {
-        imageOrientation: 'from-image',
-        colorSpaceConversion: 'default',
-    });
+    const opts = { imageOrientation: 'from-image', colorSpaceConversion: 'default' };
+    const useResize = !hasCrop && resizeWidth > 0 && resizeHeight > 0;
+    if (useResize) {
+        opts.resizeWidth = resizeWidth;
+        opts.resizeHeight = resizeHeight;
+        opts.resizeQuality = 'high';
+    }
+    const bitmap = await createImageBitmap(blob, opts);
     let canvas = null;
     try {
         const { width, height } = bitmap;
@@ -184,7 +202,8 @@ export async function cropAndEncode(
         if (sx < 0 || sy < 0 || sx + sw > width || sy + sh > height) {
             throw new Error('crop rectangle exceeds upright image bounds');
         }
-        const [outW, outH] = scaledDimensions(sw, sh, maxSide);
+        const honoredResize = useResize && width === resizeWidth && height === resizeHeight;
+        const [outW, outH] = honoredResize ? [width, height] : scaledDimensions(sw, sh, maxSide);
         if (outW <= 0 || outH <= 0 || outW > maxSideLimit || outH > maxSideLimit || outW * outH > maxPixelsLimit) {
             throw new Error('image exceeds pixel budget');
         }
@@ -205,6 +224,9 @@ export async function cropAndEncode(
     }
 }
 
+// Canvas 2D fallback used only on wasm32 when the pure-Rust `png` feature is disabled.
+// Note: 2D canvas backing stores premultiply straight RGBA, so RGB channels where alpha == 0
+// can be cleared and low-alpha RGB precision can be quantized.
 export async function encodeRgbaPng(rgba, width, height) {
     if (typeof ImageData !== 'function') {
         throw new Error('ImageData unavailable');

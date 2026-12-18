@@ -17,6 +17,11 @@ use crate::{ImageError, ImageLimits};
 
 #[cfg(all(
     feature = "runtime",
+    not(all(target_arch = "wasm32", target_os = "unknown"))
+))]
+mod pool;
+#[cfg(all(
+    feature = "runtime",
     target_arch = "wasm32",
     target_os = "unknown",
     feature = "web-browser"
@@ -54,7 +59,10 @@ impl CropRect {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum EncodeFormat {
-    /// Lossless straight-alpha sRGB PNG.
+    /// Lossless straight-alpha sRGB PNG on native targets (and in [`to_png`] on `wasm32` when the
+    /// `png` feature is enabled). When `crop_and_encode` runs through a browser 2D canvas on
+    /// `wasm32` (`web-browser`), the canvas backing store premultiplies alpha, which can zero RGB
+    /// channels of fully transparent pixels and quantize low-alpha RGB precision.
     Png,
     /// Lossy sRGB JPEG with `quality` in `1..=100`; transparent pixels are flattened over opaque
     /// RGB `matte` before encoding (default white `[255, 255, 255]` via [`Self::jpeg`]).
@@ -185,10 +193,104 @@ pub(crate) fn validate_rgba_buffer(
 
 #[cfg(all(
     feature = "runtime",
+    any(
+        test,
+        all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser")
+    )
+))]
+#[cfg_attr(all(test, not(feature = "png")), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WebPreflight {
+    pub(crate) mime: &'static str,
+    pub(crate) resize: (u32, u32),
+}
+
+#[cfg(all(
+    feature = "runtime",
+    any(
+        test,
+        all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser")
+    )
+))]
+fn web_format_mime(format: crate::probe::RasterFormat) -> &'static str {
+    use crate::probe::RasterFormat;
+    match format {
+        RasterFormat::Png => "image/png",
+        RasterFormat::Jpeg => "image/jpeg",
+        RasterFormat::Gif => "image/gif",
+        RasterFormat::Webp => "image/webp",
+        RasterFormat::Bmp => "image/bmp",
+        RasterFormat::Ico => "image/x-icon",
+        RasterFormat::Avif => "image/avif",
+        RasterFormat::Jxl => "image/jxl",
+        RasterFormat::Heif => "image/heif",
+        _ => "",
+    }
+}
+
+/// Validates encoded headers strictly against `limits.for_source_decode()` (including
+/// `w * h * 4 <= max_source_alloc()`) and output budgets before invoking browser
+/// `createImageBitmap`. Fails closed on unsupported, truncated, or unparseable headers.
+#[cfg(all(
+    feature = "runtime",
+    any(
+        test,
+        all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser")
+    )
+))]
+#[cfg_attr(all(test, not(feature = "png")), allow(dead_code))]
+pub(crate) fn preflight_web_source(
+    bytes: &[u8],
+    crop_rect: Option<CropRect>,
+    max_side: u32,
+    limits: ImageLimits,
+) -> Result<WebPreflight, ImageError> {
+    let source_limits = limits.for_source_decode();
+    crate::header::check_with_limits(bytes, source_limits)?;
+    let (info, fmt) = crate::probe::probe_raster_with_format(bytes, source_limits)?;
+    let [ew, eh] = info.encoded_size;
+    if !source_limits.fits(ew, eh, 4) {
+        return Err(ImageError("image exceeds source pixel budget".into()));
+    }
+    let resize = if let Some(rect) = crop_rect {
+        let (out_w, out_h) = crate::mips::scaled_dimensions(rect.width, rect.height, max_side);
+        if !limits.fits(out_w, out_h, 4) {
+            return Err(ImageError("image exceeds pixel budget".into()));
+        }
+        if let Some([up_w, up_h]) = info.upright_size {
+            validate_crop_bounds(rect, up_w, up_h)?;
+        }
+        (0, 0)
+    } else {
+        let target = crate::scaled::web_resize_target(bytes, max_side, limits)?.unwrap_or((0, 0));
+        let (out_w, out_h) = crate::mips::scaled_dimensions(ew, eh, max_side);
+        if !limits.fits(out_w, out_h, 4) {
+            return Err(ImageError("image exceeds pixel budget".into()));
+        }
+        target
+    };
+    Ok(WebPreflight {
+        mime: web_format_mime(fmt),
+        resize,
+    })
+}
+
+#[cfg(all(
+    feature = "runtime",
     not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))
 ))]
 mod native {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[inline]
+    fn check_cancelled(cancel: &AtomicBool) -> Result<(), ImageError> {
+        if cancel.load(Ordering::Acquire) {
+            Err(ImageError("image transform cancelled".into()))
+        } else {
+            Ok(())
+        }
+    }
 
     use crate::{ImageError, ImageLimits};
 
@@ -349,10 +451,13 @@ mod native {
         max_side: u32,
         format: EncodeFormat,
         limits: ImageLimits,
+        cancel: &AtomicBool,
     ) -> Result<Vec<u8>, ImageError> {
+        check_cancelled(cancel)?;
         let Some(rect) = crop_rect else {
             let (w, h, rgba) =
                 crate::contain::raster_rgba_contain(bytes, max_side, max_side, limits)?;
+            check_cancelled(cancel)?;
             return encode_rgba(w, h, &rgba, format);
         };
         let (out_w, out_h) = crate::mips::scaled_dimensions(rect.width, rect.height, max_side);
@@ -364,83 +469,37 @@ mod native {
         {
             validate_crop_bounds(rect, up_w, up_h)?;
         }
+        check_cancelled(cancel)?;
         let (w, h, rgba) = crate::contain::raster_rgba_contain(
             bytes,
             u32::MAX,
             u32::MAX,
             limits.for_source_decode(),
         )?;
+        check_cancelled(cancel)?;
         let cropped = crop_rgba(w, h, rgba, rect)?;
+        check_cancelled(cancel)?;
         let final_rgba = if (out_w, out_h) != (rect.width, rect.height) {
             crate::mips::downsample_rgba(rect.width, rect.height, &cropped, out_w, out_h)?
         } else {
             cropped
         };
+        check_cancelled(cancel)?;
         encode_rgba(out_w, out_h, &final_rgba, format)
     }
 
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     async fn run_off_thread<T: Send + Unpin + 'static>(
-        work: impl FnOnce() -> Result<T, ImageError> + Send + 'static,
+        work: impl FnOnce(&AtomicBool) -> Result<T, ImageError> + Send + 'static,
     ) -> Result<T, ImageError> {
-        use std::future::Future;
-        use std::pin::Pin;
-        use std::sync::Mutex;
-        use std::task::{Context, Poll, Waker};
-
-        struct Slot<T> {
-            value: Option<Result<T, ImageError>>,
-            waker: Option<Waker>,
-        }
-
-        struct SpawnFuture<T> {
-            slot: Arc<Mutex<Slot<T>>>,
-        }
-
-        impl<T: Unpin> Future for SpawnFuture<T> {
-            type Output = Result<T, ImageError>;
-
-            fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-                let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(result) = guard.value.take() {
-                    Poll::Ready(result)
-                } else {
-                    guard.waker = Some(cx.waker().clone());
-                    Poll::Pending
-                }
-            }
-        }
-
-        let slot = Arc::new(Mutex::new(Slot {
-            value: None,
-            waker: None,
-        }));
-        let worker_slot = Arc::clone(&slot);
-        let spawned = rune_core::task::spawn("rune-image-transform", move || {
-            let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
-                Ok(res) => res,
-                Err(_) => Err(ImageError("image transform worker panicked".into())),
-            };
-            let waker = {
-                let mut guard = worker_slot.lock().unwrap_or_else(|e| e.into_inner());
-                guard.value = Some(result);
-                guard.waker.take()
-            };
-            if let Some(waker) = waker {
-                waker.wake();
-            }
-        });
-        if let Err(err) = spawned {
-            return Err(ImageError(format!("failed to spawn image worker: {err}")));
-        }
-        SpawnFuture { slot }.await
+        super::pool::run(work).await
     }
 
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     async fn run_off_thread<T: Send + Unpin + 'static>(
-        work: impl FnOnce() -> Result<T, ImageError> + Send + 'static,
+        work: impl FnOnce(&AtomicBool) -> Result<T, ImageError> + Send + 'static,
     ) -> Result<T, ImageError> {
-        work()
+        work(&AtomicBool::new(false))
     }
 
     pub(super) async fn decode_rgba_scaled(
@@ -449,7 +508,8 @@ mod native {
         limits: ImageLimits,
     ) -> Result<(u32, u32, Vec<u8>), ImageError> {
         validate_common_inputs(&bytes, max_side, limits)?;
-        run_off_thread(move || {
+        run_off_thread(move |cancel| {
+            check_cancelled(cancel)?;
             crate::contain::raster_rgba_contain(&bytes, max_side, max_side, limits)
         })
         .await
@@ -468,8 +528,10 @@ mod native {
         if let Some(rect) = crop_rect {
             validate_crop_syntax(rect)?;
         }
-        run_off_thread(move || crop_and_encode_sync(&bytes, crop_rect, max_side, format, limits))
-            .await
+        run_off_thread(move |cancel| {
+            crop_and_encode_sync(&bytes, crop_rect, max_side, format, limits, cancel)
+        })
+        .await
     }
 
     pub(super) async fn to_png(
@@ -479,7 +541,11 @@ mod native {
     ) -> Result<Vec<u8>, ImageError> {
         validate_rgba_buffer(width, height, rgba.len())?;
         check_encoder_feature(EncodeFormat::Png)?;
-        run_off_thread(move || crate::encode_png_rgba8(width, height, &rgba)).await
+        run_off_thread(move |cancel| {
+            check_cancelled(cancel)?;
+            crate::encode_png_rgba8(width, height, &rgba)
+        })
+        .await
     }
 }
 
@@ -491,6 +557,12 @@ mod native {
 /// and JXL/HEIF transforms) and takes frame 0 of animated inputs. Rejects zero `max_side`, empty
 /// input, payloads exceeding `limits.max_encoded_bytes()`, SVG/SVGZ documents, KTX2 textures, and
 /// images exceeding `limits`.
+///
+/// On browser `wasm32` (`web-browser`), source headers are checked strictly against
+/// `limits.max_source_side()`, `limits.max_source_pixels()`, and `limits.max_source_alloc()`
+/// before calling `createImageBitmap`, and reading back via Canvas 2D premultiplies alpha.
+/// Natively, work runs on a bounded worker queue (at most `available_parallelism().clamp(1, 8)`)
+/// and dropping the future cancels queued or staged execution.
 pub async fn decode_rgba_scaled(
     bytes: impl Into<Arc<[u8]>>,
     max_side: u32,
@@ -527,6 +599,13 @@ pub async fn decode_rgba_scaled(
 /// `max_side`, `Jpeg` quality outside `1..=100`, payloads or dimensions exceeding `limits`, missing
 /// codec features (on native), or a browser that falls back to a different MIME type when encoding
 /// (for example Safari returning `image/png` for [`EncodeFormat::Webp`]).
+///
+/// On browser `wasm32` (`web-browser`), source headers are checked strictly against
+/// `limits.max_source_side()`, `limits.max_source_pixels()`, and `limits.max_source_alloc()`
+/// before calling `createImageBitmap`. Drawing through a 2D canvas premultiplies alpha, so
+/// [`EncodeFormat::Png`] on web can zero RGB under `alpha == 0` and quantize low-alpha values.
+/// Natively, dropping the returned future cancels queued work immediately and signals cancellation
+/// between pipeline stages.
 pub async fn crop_and_encode(
     bytes: impl Into<Arc<[u8]>>,
     crop_rect: Option<CropRect>,
@@ -559,6 +638,11 @@ pub async fn crop_and_encode(
 
 /// Encodes straight-alpha sRGB RGBA8 pixels (`width * height * 4` bytes, rows top first) into a
 /// lossless PNG off the UI thread.
+///
+/// On browser `wasm32` (`web-browser`), this uses pure-Rust `encode_png_rgba8` when the `png`
+/// feature is enabled so transparent RGB channels and low-alpha precision round-trip bit-exactly.
+/// When `png` is disabled, it falls back to Canvas 2D encoding, which premultiplies alpha and can
+/// clear RGB values where `alpha == 0` or quantize low-alpha pixels.
 pub async fn to_png(
     width: u32,
     height: u32,

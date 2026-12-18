@@ -8,11 +8,10 @@ use std::sync::Arc;
 use wasm_bindgen::JsCast;
 
 use crate::from_url::js_await;
-use crate::probe::RasterFormat;
 use crate::{ImageError, ImageLimits};
 
 use super::{
-    CropRect, EncodeFormat, validate_common_inputs, validate_crop_bounds, validate_crop_syntax,
+    CropRect, EncodeFormat, preflight_web_source, validate_common_inputs, validate_crop_syntax,
     validate_format_args, validate_rgba_buffer,
 };
 
@@ -46,6 +45,8 @@ extern "C" {
         max_pixels_limit: f64,
         max_source_side: u32,
         max_source_pixels: f64,
+        resize_width: u32,
+        resize_height: u32,
         out_mime: &str,
         quality: u8,
         has_matte: bool,
@@ -54,29 +55,21 @@ extern "C" {
         matte_b: u8,
     ) -> js_sys::Promise;
 
+    #[allow(dead_code)]
     #[wasm_bindgen(js_name = encodeRgbaPng)]
     fn js_encode_rgba_png(rgba: &[u8], width: u32, height: u32) -> js_sys::Promise;
 }
 
-fn format_mime(format: RasterFormat) -> &'static str {
-    match format {
-        RasterFormat::Png => "image/png",
-        RasterFormat::Jpeg => "image/jpeg",
-        RasterFormat::Gif => "image/gif",
-        RasterFormat::Webp => "image/webp",
-        RasterFormat::Bmp => "image/bmp",
-        RasterFormat::Ico => "image/x-icon",
-        RasterFormat::Avif => "image/avif",
-        RasterFormat::Jxl => "image/jxl",
-        RasterFormat::Heif => "image/heif",
-        _ => "",
-    }
-}
+const MAX_SAFE_JS_INT: u64 = (1u64 << 53) - 1;
 
 fn source_pixel_cap(limits: ImageLimits) -> u64 {
     let side_sq = u64::from(limits.max_source_side()) * u64::from(limits.max_source_side());
     let alloc_px = limits.max_source_alloc() / 4;
-    limits.max_source_pixels().min(side_sq).min(alloc_px)
+    limits
+        .max_source_pixels()
+        .min(side_sq)
+        .min(alloc_px)
+        .min(MAX_SAFE_JS_INT)
 }
 
 pub(super) async fn decode_rgba_scaled(
@@ -85,19 +78,16 @@ pub(super) async fn decode_rgba_scaled(
     limits: ImageLimits,
 ) -> Result<(u32, u32, Vec<u8>), ImageError> {
     validate_common_inputs(&bytes, max_side, limits)?;
-    crate::header::check_with_limits(&bytes, limits.for_web_scaled_preflight())?;
-    let mime = crate::probe::probe_raster_with_format(&bytes, limits)
-        .map(|(_, fmt)| format_mime(fmt))
-        .unwrap_or("");
-    let (rw, rh) = crate::scaled::web_resize_target(&bytes, max_side, limits)?.unwrap_or((0, 0));
+    let pre = preflight_web_source(&bytes, None, max_side, limits)?;
+    let (rw, rh) = pre.resize;
     let reply: js_sys::Array = js_await(
         "decode_rgba_scaled",
         js_decode_rgba_scaled(
             &bytes,
-            mime,
+            pre.mime,
             max_side,
             limits.max_side(),
-            limits.effective_max_pixels() as f64,
+            limits.effective_max_pixels().min(MAX_SAFE_JS_INT) as f64,
             limits.max_source_side(),
             source_pixel_cap(limits) as f64,
             rw,
@@ -127,26 +117,9 @@ pub(super) async fn crop_and_encode(
     validate_format_args(format)?;
     if let Some(rect) = crop_rect {
         validate_crop_syntax(rect)?;
-        let (out_w, out_h) = crate::mips::scaled_dimensions(rect.width, rect.height, max_side);
-        if !limits.fits(out_w, out_h, 4) {
-            return Err(ImageError("image exceeds pixel budget".into()));
-        }
     }
-    let preflight = if crop_rect.is_some() {
-        limits.for_source_decode()
-    } else {
-        limits.for_web_scaled_preflight()
-    };
-    crate::header::check_with_limits(&bytes, preflight)?;
-    let mime = match crate::probe::probe_raster_with_format(&bytes, limits) {
-        Ok((info, fmt)) => {
-            if let (Some(rect), Some([up_w, up_h])) = (crop_rect, info.upright_size) {
-                validate_crop_bounds(rect, up_w, up_h)?;
-            }
-            format_mime(fmt)
-        }
-        Err(_) => "",
-    };
+    let pre = preflight_web_source(&bytes, crop_rect, max_side, limits)?;
+    let (rw, rh) = pre.resize;
     let (has_crop, cx, cy, cw, ch) = match crop_rect {
         Some(r) => (true, r.x, r.y, r.width, r.height),
         None => (false, 0, 0, 0, 0),
@@ -162,7 +135,7 @@ pub(super) async fn crop_and_encode(
         "crop_and_encode",
         js_crop_and_encode(
             &bytes,
-            mime,
+            pre.mime,
             has_crop,
             cx,
             cy,
@@ -170,9 +143,11 @@ pub(super) async fn crop_and_encode(
             ch,
             max_side,
             limits.max_side(),
-            limits.effective_max_pixels() as f64,
+            limits.effective_max_pixels().min(MAX_SAFE_JS_INT) as f64,
             limits.max_source_side(),
             source_pixel_cap(limits) as f64,
+            rw,
+            rh,
             out_mime,
             quality,
             has_matte,
@@ -191,6 +166,13 @@ pub(super) async fn to_png(
     rgba: Arc<[u8]>,
 ) -> Result<Vec<u8>, ImageError> {
     validate_rgba_buffer(width, height, rgba.len())?;
-    let out = js_await("to_png", js_encode_rgba_png(&rgba, width, height)).await?;
-    Ok(out.unchecked_into::<js_sys::Uint8Array>().to_vec())
+    #[cfg(feature = "png")]
+    {
+        crate::encode_png_rgba8(width, height, &rgba)
+    }
+    #[cfg(not(feature = "png"))]
+    {
+        let out = js_await("to_png", js_encode_rgba_png(&rgba, width, height)).await?;
+        Ok(out.unchecked_into::<js_sys::Uint8Array>().to_vec())
+    }
 }

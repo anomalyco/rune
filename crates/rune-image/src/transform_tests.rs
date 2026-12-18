@@ -110,8 +110,8 @@ fn all_eight_exif_orientations_upright_and_crop_in_upright_space() {
             block_on(decode_rgba_scaled(png.clone(), 16, ImageLimits::new()))
                 .expect("decode upright");
         assert_eq!(
-            (got_w, got_h, got_rgba),
-            (exp_w, exp_h, exp_rgba),
+            (got_w, got_h, &got_rgba),
+            (exp_w, exp_h, &exp_rgba),
             "orient {code}"
         );
 
@@ -299,4 +299,164 @@ fn to_png_and_matte_flattening_and_formats() {
     );
     #[cfg(not(feature = "jpeg-encode"))]
     assert!(jpeg_res.unwrap_err().0.contains("jpeg-encode"));
+}
+
+#[test]
+fn web_preflight_enforces_max_source_alloc_and_fails_closed() {
+    let rgba = vec![10u8, 20, 30, 255].repeat(16 * 8);
+    let png = encode_png_rgba8(16, 8, &rgba).expect("encode 16x8 png");
+
+    // 16 * 8 * 4 = 512 bytes; 256-byte max_source_alloc must reject both uncropped and cropped.
+    let tight = ImageLimits::new()
+        .with_max_side(4)
+        .with_max_source_side(16)
+        .with_max_source_pixels(256)
+        .with_max_source_alloc(256);
+    assert!(super::preflight_web_source(&png, None, 4, tight).is_err());
+    assert!(super::preflight_web_source(&png, Some(CropRect::new(0, 0, 4, 4)), 4, tight).is_err());
+
+    // Raised max_source_pixels without raising max_source_alloc still enforces inherited alloc cap.
+    let inherited = ImageLimits::new()
+        .with_max_side(8)
+        .with_max_alloc(256)
+        .with_max_source_side(16)
+        .with_max_source_pixels(256);
+    assert!(super::preflight_web_source(&png, None, 4, inherited).is_err());
+
+    // Exact 512-byte budget passes and computes resize target for uncropped encodes.
+    let exact = tight.with_max_source_alloc(512);
+    let ok = super::preflight_web_source(&png, None, 4, exact).expect("exact budget");
+    assert_eq!(ok.mime, "image/png");
+    assert_eq!(ok.resize, (4, 2));
+
+    // Cropped request does not pre-resize, and rejects out-of-bounds crop before decode.
+    let cropped = super::preflight_web_source(&png, Some(CropRect::new(0, 0, 8, 4)), 4, exact)
+        .expect("cropped preflight");
+    assert_eq!(cropped.resize, (0, 0));
+    assert!(super::preflight_web_source(&png, Some(CropRect::new(12, 0, 8, 4)), 4, exact).is_err());
+
+    // Output exceeding output max_side is rejected pre-decode even when source fits.
+    assert!(super::preflight_web_source(&png, None, 8, exact).is_err());
+
+    // Unparseable, truncated, and empty payloads fail closed.
+    assert!(super::preflight_web_source(b"not-an-image", None, 4, ImageLimits::new()).is_err());
+    assert!(super::preflight_web_source(&png[..16], None, 4, ImageLimits::new()).is_err());
+}
+
+#[test]
+fn native_pool_bounds_concurrency_and_cancels_queued_and_running_futures() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Barrier, Mutex};
+
+    let cap = super::pool::default_max_workers();
+    assert!((1..=super::pool::MAX_WORKERS).contains(&cap));
+
+    static TEST_POOL: Mutex<super::pool::TransformQueue> =
+        Mutex::new(super::pool::TransformQueue::new());
+    let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+    let mut cx = Context::from_waker(&waker);
+
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let enter = Arc::new(Barrier::new(3));
+    let release = Arc::new(Barrier::new(3));
+
+    let spawn_blocking = |id: usize| {
+        let (active, peak, enter, release) = (
+            Arc::clone(&active),
+            Arc::clone(&peak),
+            Arc::clone(&enter),
+            Arc::clone(&release),
+        );
+        Box::pin(super::pool::run_in(&TEST_POOL, 2, move |_| {
+            let cur = active.fetch_add(1, Ordering::AcqRel) + 1;
+            peak.fetch_max(cur, Ordering::AcqRel);
+            enter.wait();
+            release.wait();
+            active.fetch_sub(1, Ordering::AcqRel);
+            Ok(id)
+        }))
+    };
+
+    let mut f1 = spawn_blocking(1);
+    let mut f2 = spawn_blocking(2);
+    assert!(matches!(f1.as_mut().poll(&mut cx), Poll::Pending));
+    assert!(matches!(f2.as_mut().poll(&mut cx), Poll::Pending));
+    enter.wait();
+    assert_eq!(peak.load(Ordering::Acquire), 2);
+
+    // Queue two more futures while both workers are busy, then drop them before they start.
+    let queued_ran = Arc::new(AtomicUsize::new(0));
+    let payload = Arc::new(42u8);
+    let weak = Arc::downgrade(&payload);
+    let qr1 = Arc::clone(&queued_ran);
+    let mut f3 = Box::pin(super::pool::run_in(&TEST_POOL, 2, move |_| {
+        let _keep = payload;
+        qr1.fetch_add(1, Ordering::AcqRel);
+        Ok(3usize)
+    }));
+    let qr2 = Arc::clone(&queued_ran);
+    let mut f4 = Box::pin(super::pool::run_in(&TEST_POOL, 2, move |_| {
+        qr2.fetch_add(1, Ordering::AcqRel);
+        Ok(4usize)
+    }));
+    assert!(matches!(f3.as_mut().poll(&mut cx), Poll::Pending));
+    assert!(matches!(f4.as_mut().poll(&mut cx), Poll::Pending));
+    drop(f3);
+    drop(f4);
+    assert_eq!(weak.strong_count(), 0, "dropped queued job must be evicted");
+
+    // Enqueue two more live tasks; total peak concurrency must stay at 2 after f1/f2 finish.
+    let spawn_fast = |id: usize| {
+        let (active, peak) = (Arc::clone(&active), Arc::clone(&peak));
+        Box::pin(super::pool::run_in(&TEST_POOL, 2, move |_| {
+            let cur = active.fetch_add(1, Ordering::AcqRel) + 1;
+            peak.fetch_max(cur, Ordering::AcqRel);
+            active.fetch_sub(1, Ordering::AcqRel);
+            Ok(id)
+        }))
+    };
+    let mut f5 = spawn_fast(5);
+    let mut f6 = spawn_fast(6);
+    assert!(matches!(f5.as_mut().poll(&mut cx), Poll::Pending));
+    assert!(matches!(f6.as_mut().poll(&mut cx), Poll::Pending));
+
+    release.wait();
+    assert_eq!(block_on(f1).unwrap(), 1);
+    assert_eq!(block_on(f2).unwrap(), 2);
+    assert_eq!(block_on(f5).unwrap(), 5);
+    assert_eq!(block_on(f6).unwrap(), 6);
+    assert_eq!(peak.load(Ordering::Acquire), 2);
+    assert_eq!(queued_ran.load(Ordering::Acquire), 0);
+
+    // Dropping an in-flight future flips its cancellation flag.
+    let started = Arc::new(Barrier::new(2));
+    let cont = Arc::new(Barrier::new(2));
+    let done = Arc::new(Barrier::new(2));
+    let saw_cancel = Arc::new(AtomicBool::new(false));
+    let (s2, c2, d2, sc2) = (
+        Arc::clone(&started),
+        Arc::clone(&cont),
+        Arc::clone(&done),
+        Arc::clone(&saw_cancel),
+    );
+    let mut fm = Box::pin(super::pool::run_in(&TEST_POOL, 2, move |cancel| {
+        s2.wait();
+        c2.wait();
+        sc2.store(cancel.load(Ordering::Acquire), Ordering::Release);
+        d2.wait();
+        Ok(())
+    }));
+    assert!(matches!(fm.as_mut().poll(&mut cx), Poll::Pending));
+    started.wait();
+    drop(fm);
+    cont.wait();
+    done.wait();
+    assert!(saw_cancel.load(Ordering::Acquire));
+
+    // Straight-alpha PNG round-trip preserves non-zero RGB under alpha == 0.
+    let transparent_rgb = vec![200u8, 120, 40, 0, 15, 25, 35, 1];
+    let png = block_on(to_png(2, 1, transparent_rgb.clone())).expect("to_png");
+    let (_, _, back) = block_on(decode_rgba_scaled(png, 8, ImageLimits::new())).expect("decode");
+    assert_eq!(back, transparent_rgb);
 }
