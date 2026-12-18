@@ -9,7 +9,7 @@ use super::{
     Deco, Decoration, IntervalIndex, PaintedDeco, Visit, count_visit, custom_fragment_byte_range,
     line_fragment_byte_range, snap_custom_range, snap_range_to_clusters,
 };
-use crate::{Flow, TextFlow, TextHighlight, TextSystem, is_hidden_size, range_boxes};
+use crate::{Flow, TextFlow, TextHighlight, TextSystem, is_hidden_size};
 
 impl TextSystem {
     /// Rounded background fills and rings for `highlights` in device px.
@@ -45,6 +45,8 @@ impl TextSystem {
         }
         let mut cache = (highlights.len() > 1).then(HighlightLineCache::default);
         let mut box_cache = (highlights.len() > 1).then(super::super::cursor::RangeBoxCache::default);
+        let (mut boxes_scratch, mut intervals_scratch) = (Vec::new(), Vec::new());
+        let mut col_boxes = Vec::new();
         for h in highlights {
             let (a, b) = ((h.start as usize).min(len), (h.end as usize).min(len));
             if a >= b || (h.bg.a <= 0.0 && h.ring.is_none()) {
@@ -70,28 +72,29 @@ impl TextSystem {
                 }
                 TextFlow::Single(l) => {
                     let (a, b) = snap_range_to_clusters(l, a, b);
-                    let boxes = match box_cache.as_mut() {
-                        Some(bc) => bc.range_boxes(l, 0, a, b),
-                        None => range_boxes(l, a, b, false),
-                    };
-                    push_highlight_boxes(l, 0, 0, cache.as_mut(), boxes, a..b, origin, pad, vpad, radius, h.bg, ring, byte, None, out);
+                    match box_cache.as_mut() {
+                        Some(bc) => bc.range_boxes_into(l, 0, a, b, &mut boxes_scratch),
+                        None => super::super::cursor::range_boxes_into(l, a, b, false, &mut boxes_scratch, &mut intervals_scratch),
+                    }
+                    push_highlight_boxes(l, 0, 0, cache.as_mut(), &boxes_scratch, a..b, origin, pad, vpad, radius, h.bg, ring, byte, None, out);
                 }
                 TextFlow::Columns(cl) => {
                     let (a, b) = snap_range_to_clusters(&cl.layout, a, b);
-                    let all_boxes = match box_cache.as_mut() {
-                        Some(bc) => bc.range_boxes(&cl.layout, 0, a, b),
-                        None => range_boxes(&cl.layout, a, b, false),
-                    };
+                    match box_cache.as_mut() {
+                        Some(bc) => bc.range_boxes_into(&cl.layout, 0, a, b, &mut boxes_scratch),
+                        None => super::super::cursor::range_boxes_into(&cl.layout, a, b, false, &mut boxes_scratch, &mut intervals_scratch),
+                    }
                     for (ci, col) in cl.columns.iter().enumerate() {
                         if col.height < rows.start || 0.0 > rows.end {
                             continue;
                         }
-                        let col_boxes: Vec<_> = all_boxes.iter().copied().filter(|&(_, li)| col.lines.contains(&li)).collect();
+                        col_boxes.clear();
+                        col_boxes.extend(boxes_scratch.iter().copied().filter(|&(_, li)| col.lines.contains(&li)));
                         if col_boxes.is_empty() {
                             continue;
                         }
                         push_highlight_boxes(
-                            &cl.layout, ci, 0, cache.as_mut(), col_boxes, a..b,
+                            &cl.layout, ci, 0, cache.as_mut(), &col_boxes, a..b,
                             [origin[0] + col.x, origin[1] + col.y_offset], pad, vpad, radius, h.bg, ring, byte, None, out,
                         );
                     }
@@ -102,15 +105,18 @@ impl TextSystem {
                             continue;
                         }
                         let clipped = p.clip(a, b).map(|(sa, sb)| snap_range_to_clusters(p.layout, sa, sb));
-                        let mut boxes = clipped.map_or_else(Vec::new, |(sa, sb)| match box_cache.as_mut() {
-                            Some(bc) => bc.range_boxes(p.layout, p.index, sa, sb),
-                            None => range_boxes(p.layout, sa, sb, false),
-                        });
-                        flow.push_newline_box(pl, &p, a, b, &mut boxes);
+                        match clipped {
+                            Some((sa, sb)) => match box_cache.as_mut() {
+                                Some(bc) => bc.range_boxes_into(p.layout, p.index, sa, sb, &mut boxes_scratch),
+                                None => super::super::cursor::range_boxes_into(p.layout, sa, sb, false, &mut boxes_scratch, &mut intervals_scratch),
+                            },
+                            None => boxes_scratch.clear(),
+                        }
+                        flow.push_newline_box(pl, &p, a, b, &mut boxes_scratch);
                         let (sa, sb) = clipped.unwrap_or((p.shaped(p.end), p.shaped(p.end)));
                         let base_line = pl.paragraph_line_offset(p.index);
                         let from = out.len();
-                        push_highlight_boxes(p.layout, p.index, base_line, cache.as_mut(), boxes, sa..sb, [origin[0] + p.x, origin[1] + p.y], pad, vpad, radius, h.bg, ring, byte, Some(pl.blank_box), out);
+                        push_highlight_boxes(p.layout, p.index, base_line, cache.as_mut(), &boxes_scratch, sa..sb, [origin[0] + p.x, origin[1] + p.y], pad, vpad, radius, h.bg, ring, byte, Some(pl.blank_box), out);
                         let next_start = pl.paragraph_start_byte(p.index + 1);
                         let includes_nl = next_start.is_some() && a <= p.end && p.end < b;
                         let nl_end = next_start.map_or(p.end, |ns| ns.min(b));
@@ -242,7 +248,7 @@ pub fn wrapped_edge_pads(
 #[allow(clippy::too_many_arguments)]
 fn push_highlight_boxes(
     layout: &BrokenParagraph, para_idx: usize, base_line: usize, mut cache: Option<&mut HighlightLineCache>,
-    boxes: Vec<(BoundingBox, usize)>, range: std::ops::Range<usize>, origin: [f32; 2],
+    boxes: &[(BoundingBox, usize)], range: std::ops::Range<usize>, origin: [f32; 2],
     pad: f32, vpad: f32, radius: f32, color: Color, ring: Option<(Color, f32)>,
     byte: u32, blank: Option<[f32; 3]>, out: &mut Vec<PaintedDeco>,
 ) {
