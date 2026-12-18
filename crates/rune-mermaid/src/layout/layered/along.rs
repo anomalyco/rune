@@ -9,6 +9,7 @@ pub(super) fn positions(
     layers: &[Vec<usize>],
     node_chains: &[&[usize]],
     floor: impl Fn(usize) -> Option<f32>,
+    solver: &mut Solver,
 ) -> (Vec<f32>, Vec<Vec<f32>>) {
     let ranks = layers.len();
     // 5. Positions along layers: pack, then pull each node toward its neighbours.
@@ -45,35 +46,25 @@ pub(super) fn positions(
         Kind::Dummy(..) => 4.0,
     };
     for it in 0..24 {
-        let (use_preds, use_succs) = match it % 3 {
-            0 => (true, false),
-            1 => (false, true),
-            _ => (true, true),
-        };
-        let order: Vec<usize> = if it % 2 == 0 { (0..ranks).collect() } else { (0..ranks).rev().collect() };
-        for r in order {
+        for step in 0..ranks {
+            let r = if it % 2 == 0 { step } else { ranks - 1 - step };
             let layer = &layers[r];
-            let mut want = Vec::with_capacity(layer.len());
-            let mut w = Vec::with_capacity(layer.len());
-            for &v in layer {
+            let targets = layer.iter().map(|&v| {
                 let node = &nodes[v];
-                let mut nb: Vec<usize> = Vec::new();
-                if use_preds {
-                    nb.extend(&node.preds);
+                if let Some(at) = floor(v) {
+                    return (at, HOLD, Some(at));
                 }
-                if use_succs {
-                    nb.extend(&node.succs);
+                let preds = if it % 3 != 1 { &node.preds[..] } else { &[] };
+                let succs = if it % 3 != 0 { &node.succs[..] } else { &[] };
+                let count = preds.len() + succs.len();
+                if count == 0 {
+                    return (x[v], 0.1, None);
                 }
-                let (aim, pull) = match floor(v) {
-                    Some(at) => (at, HOLD),
-                    None if nb.is_empty() => (x[v], 0.1),
-                    None => (nb.iter().map(|&u| x[u]).sum::<f32>() / nb.len() as f32, weight(node) * nb.len() as f32),
-                };
-                want.push(aim);
-                w.push(pull);
-            }
-            let placed = isotonic_above(want, w, &seps[r], layer.iter().map(|&v| floor(v)));
-            for (&v, p) in layer.iter().zip(placed) {
+                let sum: f32 = preds.iter().chain(succs).map(|&u| x[u]).sum();
+                (sum / count as f32, weight(node) * count as f32, None)
+            });
+            let placed = solver.solve(targets, &seps[r]);
+            for (&v, &p) in layer.iter().zip(placed) {
                 x[v] = p;
             }
         }
@@ -85,71 +76,82 @@ pub(super) fn positions(
 /// (1 for each, 4 for a long edge's point).
 const HOLD: f32 = 1000.0;
 
-/// [`isotonic`], with places some nodes never go below: those that end up below theirs are
-/// pinned there, the rest solved again around them.
-pub(super) fn isotonic_above(mut want: Vec<f32>, mut w: Vec<f32>, sep: &[f32], floors: impl Iterator<Item = Option<f32>>) -> Vec<f32> {
-    // A floor also lifts the floors after it by the room between them.
-    let (mut gap, mut lift) = (0.0, f32::MIN);
-    let floors: Vec<Option<f32>> = floors
-        .enumerate()
-        .map(|(i, f)| {
-            if i > 0 {
-                gap += sep[i - 1];
-            }
-            lift = lift.max(f.map_or(f32::MIN, |f| f - gap));
-            (lift > f32::MIN).then_some(lift + gap)
-        })
-        .collect();
-    loop {
-        let placed = isotonic(&want, &w, sep);
-        let mut pinned = false;
-        for (i, f) in floors.iter().enumerate() {
-            if let Some(f) = *f
-                && placed[i] < f - 0.01
-                && w[i] < PINNED
-            {
-                (want[i], w[i], pinned) = (f, PINNED, true);
-            }
-        }
-        if !pinned {
-            return placed;
-        }
-    }
-}
-
 /// The weight that pins a node to its floor: past any pull or room it is solved with.
 const PINNED: f32 = 1e9;
 
-/// The positions closest to `want` (weighted least squares) that keep each neighbour at least
-/// `sep` apart, in order: pool-adjacent-violators on the positions less their cumulative gaps.
-pub(super) fn isotonic(want: &[f32], w: &[f32], sep: &[f32]) -> Vec<f32> {
-    let mut offset = Vec::with_capacity(want.len());
-    let mut at = 0.0;
-    for i in 0..want.len() {
-        if i > 0 {
-            at += sep[i - 1];
-        }
-        offset.push(at);
-    }
-    let mut blocks: Vec<(f32, f32, usize)> = Vec::new();
-    for i in 0..want.len() {
-        let mut b = (want[i] - offset[i], w[i].max(1e-3), 1);
-        while let Some(&prev) = blocks.last() {
-            if prev.0 <= b.0 {
-                break;
+/// Scratch shared by every rank and sweep of one layout.
+#[derive(Default)]
+pub(super) struct Solver {
+    targets: Vec<Target>,
+    blocks: Vec<(f32, f32, usize)>,
+    placed: Vec<f32>,
+}
+
+struct Target {
+    aim: f32,
+    weight: f32,
+    gap: f32,
+    floor: Option<f32>,
+}
+
+impl Solver {
+    /// Closest weighted positions respecting separation and streaming floors.
+    pub(super) fn solve(
+        &mut self,
+        targets: impl Iterator<Item = (f32, f32, Option<f32>)>,
+        sep: &[f32],
+    ) -> &[f32] {
+        // A floor also lifts the floors after it by the room between them.
+        self.targets.clear();
+        let (mut gap, mut lift) = (0.0, f32::MIN);
+        for (i, (aim, weight, floor)) in targets.enumerate() {
+            if i > 0 {
+                gap += sep[i - 1];
             }
-            blocks.pop();
-            let total = prev.1 + b.1;
-            b = ((prev.0 * prev.1 + b.0 * b.1) / total, total, prev.2 + b.2);
+            lift = lift.max(floor.map_or(f32::MIN, |f| f - gap));
+            let floor = (lift > f32::MIN).then_some(lift + gap);
+            self.targets.push(Target { aim, weight, gap, floor });
         }
-        blocks.push(b);
-    }
-    let mut out = Vec::with_capacity(want.len());
-    for (mean, _, count) in blocks {
-        for _ in 0..count {
-            let i = out.len();
-            out.push(mean + offset[i]);
+        loop {
+            self.isotonic();
+            // Pin nodes that fell below their floors, then solve around them.
+            let mut pinned = false;
+            for (target, &x) in self.targets.iter_mut().zip(&self.placed) {
+                if let Some(floor) = target.floor
+                    && x < floor - 0.01
+                    && target.weight < PINNED
+                {
+                    target.aim = floor;
+                    target.weight = PINNED;
+                    pinned = true;
+                }
+            }
+            if !pinned {
+                return &self.placed;
+            }
         }
     }
-    out
+
+    /// Pool adjacent violators on the positions less their cumulative gaps.
+    fn isotonic(&mut self) {
+        self.blocks.clear();
+        for t in &self.targets {
+            let mut b = (t.aim - t.gap, t.weight.max(1e-3), 1);
+            while let Some(&prev) = self.blocks.last() {
+                if prev.0 <= b.0 {
+                    break;
+                }
+                self.blocks.pop();
+                let total = prev.1 + b.1;
+                b = ((prev.0 * prev.1 + b.0 * b.1) / total, total, prev.2 + b.2);
+            }
+            self.blocks.push(b);
+        }
+        self.placed.clear();
+        for &(mean, _, count) in &self.blocks {
+            for _ in 0..count {
+                self.placed.push(mean + self.targets[self.placed.len()].gap);
+            }
+        }
+    }
 }

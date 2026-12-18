@@ -1,0 +1,1 @@
+- **Mermaid (`rune-mermaid`):** Reuse layout buffers as flowcharts and state diagrams stream in, cutting allocations during placement.
