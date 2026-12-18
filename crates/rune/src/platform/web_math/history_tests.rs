@@ -326,7 +326,7 @@ fn register_test_host(
     host: Weak<RefCell<Option<Runtime<Rc<DeepLinkCapture>>>>>,
     redraws: Rc<Cell<usize>>,
 ) -> u64 {
-    hub.borrow_mut().register(move |href| {
+    hub.borrow_mut().register(move |href, _is_popstate| {
         let Some(rc) = host.upgrade() else {
             return UrlSyncOutcome::Gone;
         };
@@ -486,7 +486,7 @@ fn deferred_url_sync_redraws_uncommitted_hosts_stays_monotonic_and_prunes_unmoun
     );
 
     // Reentrant location deferral latches the new URL and flushes cleanly once borrows unwind.
-    assert!(UrlSyncHub::defer_cell(&hub, "https://app.example/deferred-popstate"));
+    assert!(UrlSyncHub::defer_cell(&hub, "https://app.example/deferred-popstate", false));
     assert!(!UrlSyncHub::flush_cell(&hub));
     assert_eq!(
         primary.borrow().as_ref().unwrap().current_url(),
@@ -499,7 +499,7 @@ fn deferred_url_sync_redraws_uncommitted_hosts_stays_monotonic_and_prunes_unmoun
     assert_eq!(primary_redraws.get(), before_unreg);
 
     // Clearing the hub drops any remaining hooks and pending URL cleanly on teardown.
-    assert!(UrlSyncHub::defer_cell(&hub, "https://app.example/teardown"));
+    assert!(UrlSyncHub::defer_cell(&hub, "https://app.example/teardown", false));
     hub.borrow_mut().clear();
     assert!(!UrlSyncHub::flush_cell(&hub));
 }
@@ -612,4 +612,133 @@ fn tx_history_back_and_same_url_notify_popstate() {
     assert!(!plain.needs_commit());
     assert!(plain.notify_popstate("https://app.example/other"));
     assert_eq!(plain.current_url(), Some("https://app.example/other"));
+}
+
+#[test]
+fn deferred_popstate_preserves_flag_and_delivers_on_flush() {
+    clear_live_page_url();
+    let _guard = LiveUrlGuard;
+
+    let hub = Rc::new(RefCell::new(UrlSyncHub::default()));
+    set_live_page_url(Some("https://app.example/home"));
+
+    let mut primary_rt = router_app(false, false);
+    primary_rt.core_mut().enable_live_page_url();
+    primary_rt.set_current_url(Some("https://app.example/home"));
+    primary_rt.frame(0.0);
+
+    let mut sibling_rt = router_app(false, false);
+    sibling_rt.core_mut().enable_live_page_url();
+    sibling_rt.set_current_url(Some("https://app.example/home"));
+    sibling_rt.frame(0.0);
+
+    let primary = Rc::new(RefCell::new(Some(primary_rt)));
+    let sibling = Rc::new(RefCell::new(Some(sibling_rt)));
+    let primary_pop = Rc::new(Cell::new(false));
+    let sibling_pop = Rc::new(Cell::new(false));
+
+    let register_router = |host: Weak<RefCell<Option<Runtime<RouterState>>>>,
+                           pop_flag: Rc<Cell<bool>>| {
+        hub.borrow_mut().register(move |href, is_popstate| {
+            let Some(rc) = host.upgrade() else {
+                return UrlSyncOutcome::Gone;
+            };
+            let Ok(mut guard) = rc.try_borrow_mut() else {
+                return UrlSyncOutcome::Deferred;
+            };
+            let Some(rt) = &mut *guard else {
+                return UrlSyncOutcome::Deferred;
+            };
+            if is_popstate && pop_flag.replace(false) {
+                let _ = rt.notify_popstate(href);
+            } else {
+                let _ = rt.core_mut().sync_programmatic_url(href);
+            }
+            UrlSyncOutcome::Synced
+        })
+    };
+    let _pid = register_router(Rc::downgrade(&primary), primary_pop.clone());
+    let _sid = register_router(Rc::downgrade(&sibling), sibling_pop.clone());
+
+    assert!(!UrlSyncHub::defer_cell(&hub, "", true));
+
+    // Same-URL popstate while primary is borrowed survives repeated flushes until release,
+    // without double-firing an unborrowed sibling that already handled it directly.
+    {
+        let _guard = primary.borrow_mut();
+        primary_pop.set(true);
+        assert!(UrlSyncHub::defer_cell(&hub, "https://app.example/home", true));
+        assert!(sibling.borrow_mut().as_mut().unwrap().notify_popstate("https://app.example/home"));
+        assert!(UrlSyncHub::flush_cell(&hub));
+    }
+    assert!(primary.borrow().as_ref().unwrap().state.seen_changes.is_empty());
+    assert!(!UrlSyncHub::flush_cell(&hub));
+    assert_eq!(
+        primary.borrow().as_ref().unwrap().state.seen_changes,
+        vec!["https://app.example/home"]
+    );
+    assert_eq!(
+        sibling.borrow().as_ref().unwrap().state.seen_changes,
+        vec!["https://app.example/home"]
+    );
+
+    // A later popstate promotes a pending non-popstate deferred entry.
+    assert!(UrlSyncHub::defer_cell(&hub, "https://app.example/promoted", false));
+    primary_pop.set(true);
+    assert!(UrlSyncHub::defer_cell(&hub, "https://app.example/promoted", true));
+    assert!(!UrlSyncHub::flush_cell(&hub));
+    assert_eq!(
+        primary.borrow().as_ref().unwrap().state.seen_changes.last().map(String::as_str),
+        Some("https://app.example/promoted")
+    );
+    assert_eq!(primary.borrow().as_ref().unwrap().state.seen_changes.len(), 2);
+
+    // A trailing non-popstate deferral (e.g. hashchange) keeps the pending popstate flag set.
+    primary_pop.set(true);
+    assert!(UrlSyncHub::defer_cell(&hub, "https://app.example/promoted", true));
+    assert!(UrlSyncHub::defer_cell(&hub, "https://app.example/promoted", false));
+    assert!(!UrlSyncHub::flush_cell(&hub));
+    assert_eq!(primary.borrow().as_ref().unwrap().state.seen_changes.len(), 3);
+
+    // A programmatic dispatch_cell for the same URL before flush does not drop a pending popstate.
+    primary_pop.set(true);
+    assert!(UrlSyncHub::defer_cell(&hub, "https://app.example/promoted", true));
+    assert!(!UrlSyncHub::dispatch_cell(&hub, "https://app.example/promoted"));
+    assert_eq!(primary.borrow().as_ref().unwrap().state.seen_changes.len(), 3);
+    assert!(!UrlSyncHub::flush_cell(&hub));
+    assert_eq!(primary.borrow().as_ref().unwrap().state.seen_changes.len(), 4);
+
+    // A non-popstate deferral syncs current_url without invoking on_url_change.
+    assert!(UrlSyncHub::defer_cell(&hub, "https://app.example/hash-only", false));
+    assert!(!UrlSyncHub::flush_cell(&hub));
+    assert_eq!(primary.borrow().as_ref().unwrap().state.seen_changes.len(), 4);
+    assert_eq!(
+        primary.borrow().as_ref().unwrap().current_url(),
+        Some("https://app.example/hash-only")
+    );
+
+    // A reentrant same-URL popstate deferred while flushing is retained for the next flush.
+    let hub2 = Rc::new(RefCell::new(UrlSyncHub::default()));
+    let hub2_cb = hub2.clone();
+    let seen = Rc::new(RefCell::new(Vec::<(String, bool)>::new()));
+    let seen_cb = seen.clone();
+    hub2.borrow_mut().register(move |href, is_popstate| {
+        seen_cb.borrow_mut().push((href.to_owned(), is_popstate));
+        if seen_cb.borrow().len() == 1 {
+            assert!(UrlSyncHub::defer_cell(&hub2_cb, "https://app.example/re", true));
+        }
+        UrlSyncOutcome::Synced
+    });
+    assert!(UrlSyncHub::defer_cell(&hub2, "https://app.example/re", true));
+    assert!(!UrlSyncHub::flush_cell(&hub2));
+    assert!(!UrlSyncHub::flush_cell(&hub2));
+    assert_eq!(
+        *seen.borrow(),
+        vec![
+            ("https://app.example/re".to_owned(), true),
+            ("https://app.example/re".to_owned(), true),
+        ]
+    );
+    assert!(!UrlSyncHub::flush_cell(&hub2));
+    assert_eq!(seen.borrow().len(), 2);
 }

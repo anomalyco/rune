@@ -167,7 +167,7 @@ pub(super) fn wake_app() {
 /// Registers a live web host's (primary app or sibling island) URL sync hook so programmatic
 /// `rune::web::push_url` / `rune::web::replace_url` calls synchronize every mounted view.
 pub(super) fn register_url_sync(
-    sync: impl Fn(&str) -> crate::platform::web_history::UrlSyncOutcome + 'static,
+    sync: impl Fn(&str, bool) -> crate::platform::web_history::UrlSyncOutcome + 'static,
 ) -> u64 {
     URL_SYNC.with_borrow_mut(|hub| hub.register(sync))
 }
@@ -191,9 +191,9 @@ pub(super) fn sync_url(href: &str) {
 
 /// Latches `href` for deferred synchronization when a location event arrived while a host's
 /// `Running` cell was already borrowed.
-pub(super) fn defer_url_sync(href: &str) {
+pub(super) fn defer_url_sync(href: &str, is_popstate: bool) {
     let deferred = URL_SYNC.with(|hub| {
-        crate::platform::web_history::UrlSyncHub::defer_cell(hub, href)
+        crate::platform::web_history::UrlSyncHub::defer_cell(hub, href, is_popstate)
     });
     if deferred {
         wake_url_sync();
