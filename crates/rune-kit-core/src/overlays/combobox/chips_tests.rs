@@ -131,6 +131,9 @@ struct KitChipApp {
     disabled: bool,
     invalid: bool,
     read_only: bool,
+    plain: bool,
+    chip_tab_stops: bool,
+    current_label: Option<&'static str>,
     invalid_text: bool,
     forced: Option<Color>,
     custom_field_metrics: bool,
@@ -159,6 +162,9 @@ impl Default for KitChipApp {
             disabled: false,
             invalid: false,
             read_only: false,
+            plain: false,
+            chip_tab_stops: false,
+            current_label: None,
             invalid_text: false,
             forced: None,
             custom_field_metrics: false,
@@ -199,6 +205,9 @@ fn kit_chip_view(s: &KitChipApp, cx: &mut Cx<KitChipApp>) -> El {
         .disabled(s.disabled)
         .invalid(s.invalid)
         .read_only(s.read_only)
+        .plain(s.plain)
+        .chip_tab_stops(s.chip_tab_stops)
+        .current_label(s.current_label)
         .selected(&s.selected)
         .labels(s.labels.clone())
         .backspace_focuses_chip(s.backspace_focuses_chip)
@@ -873,4 +882,114 @@ fn kit_chip_backspace_delete_without_remove_handler_keeps_focus_and_is_silent() 
     assert_eq!(focused_key(&rt).as_deref(), Some("tags-chip-gamma"));
     press(&mut rt, Key::Right, Mods::default());
     assert_eq!(focused_key(&rt).as_deref(), Some("tags-value-trigger"));
+}
+
+#[test]
+fn multi_combobox_plain_trigger_copy_and_chip_tab_stops() {
+    let highlight = Color { r: 0.2, g: 0.8, b: 1.0, a: 1.0 };
+    let app = KitChipApp {
+        plain: true,
+        invalid: true,
+        read_only: true,
+        ..KitChipApp::default()
+    };
+    let mut rt = Runtime::new(app, kit_chip_view, (480.0, 360.0), Env::new(true, 1.0));
+    rt.set_srgb_blend(false);
+    rt.frame(0.0);
+    let k = rune::theme::with_blend(false, || Kit::neutral(true));
+
+    // Plain invalid read-only trigger drops shell fill/border/outline while keeping a11y states.
+    let trig = find_el(&rt, "tags-value-trigger");
+    assert_eq!(trig.fill.a, 0.0, "plain trigger must skip shell fill");
+    assert_eq!(trig.border_color, None);
+    assert!(outline_instances(&rt, "tags-value-trigger", k.c.danger.fg).is_empty());
+    assert_eq!(outline_count(&rt, "tags-value-trigger"), 0);
+    let tree = rt.accessibility_json();
+    let node = find_a11y(&tree, "tags-value-trigger").expect("trigger a11y");
+    assert!(has_state(node, "invalid") && has_state(node, "read-only"));
+
+    // Focusing a plain trigger in a normal theme draws no focus outline; Cmd/Ctrl+C copies all labels.
+    press(&mut rt, Key::Tab, Mods::default());
+    press(&mut rt, Key::Tab, Mods::default());
+    assert_eq!(focused_key(&rt).as_deref(), Some("tags-value-trigger"));
+    assert_eq!(outline_count(&rt, "tags-value-trigger"), 0);
+    press(&mut rt, Key::Command('c'), Mods::default());
+    assert_eq!(rt.take_copy_request().expect("trigger copy").content().text(), "Alpha, Beta, Gamma");
+
+    // Cmd/Ctrl+C on a focused chip copies only its label (read-only and editable); Cmd+Shift+C ignored.
+    press(&mut rt, Key::Left, Mods::default());
+    assert_eq!(focused_key(&rt).as_deref(), Some("tags-chip-gamma"));
+    press(&mut rt, Key::Command('c'), Mods::default());
+    assert_eq!(rt.take_copy_request().expect("chip copy").content().text(), "Gamma");
+    press(&mut rt, Key::Home, Mods::default());
+    press(&mut rt, Key::Command('c'), Mods { cmd: true, shift: true, ..Mods::default() });
+    assert!(rt.take_copy_request().is_none());
+    rt.update(|s, _| s.read_only = false);
+    rt.frame(0.0);
+    press(&mut rt, Key::Command('c'), Mods::CMD);
+    assert_eq!(rt.take_copy_request().expect("editable chip copy").content().text(), "Alpha");
+    assert_eq!(rt.state.selected, ["alpha", "beta", "gamma"]);
+
+    // Plain trigger in forced-colours keeps the highlight focus ring without a shell border.
+    rt.update(|s, tx| {
+        s.forced = Some(highlight);
+        tx.focus("tags-value-trigger", true);
+        tx.instant();
+    });
+    rt.frame(0.0);
+    assert_eq!(find_el(&rt, "tags-value-trigger").border_color, None);
+    assert!(!has_dashed_border(&rt, "tags-value-trigger", 2.0, 4.0, 3.0));
+    assert_eq!(outline_instances(&rt, "tags-value-trigger", highlight).len(), 1);
+
+    // Plain disabled trigger stays dimmed.
+    rt.update(|s, tx| {
+        s.forced = None;
+        s.disabled = true;
+        tx.instant();
+    });
+    rt.frame(0.0);
+    assert!((find_el(&rt, "tags-value-trigger").layer_opacity - 0.5).abs() < 0.01);
+
+    // chip_tab_stops(true) visits every chip via Tab, and disabled skips all.
+    let mut tab_rt = Runtime::new(
+        KitChipApp { read_only: true, chip_tab_stops: true, ..KitChipApp::default() },
+        kit_chip_view,
+        (480.0, 360.0),
+        Env::new(true, 1.0),
+    );
+    tab_rt.frame(0.0);
+    for want in [
+        "before",
+        "tags-value-trigger",
+        "tags-chip-alpha",
+        "tags-chip-beta",
+        "tags-chip-gamma",
+        "after",
+    ] {
+        press(&mut tab_rt, Key::Tab, Mods::default());
+        assert_eq!(focused_key(&tab_rt).as_deref(), Some(want));
+    }
+    tab_rt.update(|s, tx| {
+        s.disabled = true;
+        tx.blur();
+    });
+    tab_rt.frame(0.0);
+    press(&mut tab_rt, Key::Tab, Mods::default());
+    assert_eq!(focused_key(&tab_rt).as_deref(), Some("before"));
+    press(&mut tab_rt, Key::Tab, Mods::default());
+    assert_eq!(focused_key(&tab_rt).as_deref(), Some("after"));
+}
+
+#[test]
+fn multi_combobox_trigger_copy_ignores_current_label() {
+    let app = KitChipApp { current_label: Some("3 selected"), ..KitChipApp::default() };
+    let mut rt = Runtime::new(app, kit_chip_view, (480.0, 360.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let tree = rt.accessibility_json();
+    let node = find_a11y(&tree, "tags-value-trigger").expect("trigger a11y");
+    assert_eq!(node.get("value").and_then(|v| v.as_str()), Some("3 selected"));
+    rt.update(|_, tx| { tx.focus("tags-value-trigger", true); tx.instant(); });
+    rt.frame(0.0);
+    press(&mut rt, Key::Command('c'), Mods::default());
+    assert_eq!(rt.take_copy_request().expect("trigger copy").content().text(), "Alpha, Beta, Gamma");
 }

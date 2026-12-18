@@ -27,6 +27,7 @@ pub(super) trait ComboboxBind {
         trigger: El,
         key: String,
         selected: Rc<[String]>,
+        copy_value: Option<String>,
         read_only: bool,
     ) -> El;
     fn chip_remove_handler(&self, id: String) -> Option<TxHandler>;
@@ -64,6 +65,16 @@ pub(super) trait ComboboxBind {
     fn build_list(&self, list: PopupListCore, k: &Kit, close_on_choose: bool) -> El;
 }
 
+fn is_copy_key(ev: &rune::KeyEvent, tx: &Tx) -> bool {
+    let ext_mod = {
+        let ms = tx.key_modifier_state();
+        ms.hyper() || ms.xkb_meta()
+    };
+    !ext_mod
+        && ((ev.is_command('c') && !ev.mods.shift && !ev.mods.alt)
+            || ev.edit_command_on(tx.key_platform()) == Some('c'))
+}
+
 pub(super) struct ComboboxHandlers<S> {
     pub(super) access: Access<S>,
     pub(super) choose: Option<Choose<S>>,
@@ -88,12 +99,19 @@ impl<S: 'static> ComboboxBind for ComboboxHandlers<S> {
         trigger: El,
         key: String,
         selected: Rc<[String]>,
+        copy_value: Option<String>,
         read_only: bool,
     ) -> El {
         let access = self.access.clone();
         trigger.chain_on_key(move |s: &mut S, ev, tx| {
             let state = access(s);
             let effective_open = !read_only && state.is_open();
+            if !effective_open && tx.key_on_focused() && is_copy_key(ev, tx) {
+                if let Some(text) = copy_value.as_deref().filter(|s| !s.is_empty()) {
+                    tx.copy(text);
+                    return true;
+                }
+            }
             handle_combobox_trigger_chip_key_with(state, &key, &selected, ev, tx, effective_open)
         })
     }
@@ -124,6 +142,10 @@ impl<S: 'static> ComboboxBind for ComboboxHandlers<S> {
             focus_access(s).sync_focused_chip(&focus_id, focused);
         })
         .chain_on_key(move |s: &mut S, ev, tx| {
+            if is_copy_key(ev, tx) && !label.is_empty() {
+                tx.copy(label.as_str());
+                return true;
+            }
             if (read_only || remove.is_none())
                 && ev.mods == rune::Mods::default()
                 && matches!(ev.key, rune::Key::Backspace | rune::Key::Delete)

@@ -163,6 +163,8 @@ struct ComboboxCore {
     disabled: bool,
     invalid: bool,
     read_only: bool,
+    plain: bool,
+    chip_tab_stops: bool,
     animate_filtering: bool,
     label: Option<String>,
     surface: PopupSurface,
@@ -181,7 +183,7 @@ impl ComboboxCore {
             fill: false, menu_width: MenuWidth::default(), max_height: 192.0,
             placement: Placement::BottomStart, trigger: None, footer: None, show_check: true,
             leading: None, trailing: None, render_option: None, disabled: false, invalid: false,
-            read_only: false, animate_filtering: false, label: None, surface: PopupSurface::default(),
+            read_only: false, plain: false, chip_tab_stops: false, animate_filtering: false, label: None, surface: PopupSurface::default(),
             modal_wheel_outside: false,
         }
     }
@@ -215,6 +217,8 @@ impl ComboboxCore {
                 disabled: self.disabled,
                 invalid: self.invalid,
                 read_only: self.read_only,
+                plain: self.plain,
+                chip_tab_stops: self.chip_tab_stops,
                 fill: self.fills_trigger(k),
                 width: self.resolved_width(),
                 label: self.label.as_deref(),
@@ -559,6 +563,15 @@ impl<S: 'static> Combobox<S> {
         /// default chip remove buttons, suppresses chip deletion, and prevents opening the
         /// popover. Overridden by [`Self::disabled`].
         [set] read_only(read_only: bool) => core.read_only;
+        /// Removes the default multi-select trigger's field shell (fill, hover tint, elevation,
+        /// border, and danger/focus outline) so an app can draw its own field edge, while keeping
+        /// disabled dimming, the forced-colours focus ring, and `aria-invalid` / `aria-readonly`
+        /// semantics (default `false`; ignored when a custom [`Self::trigger`] is set).
+        [set] plain(plain: bool) => core.plain;
+        /// When `true`, each non-disabled multi-select chip participates in `Tab` order
+        /// (`tab_index(0)` + `tab_always(true)`) instead of using roving arrow-key navigation
+        /// alone (`tab_index(-1)`). Default `false`.
+        [set] chip_tab_stops(enabled: bool) => core.chip_tab_stops;
         /// Animate each keystroke's filtering: the popover springs to its new height and the
         /// rows crossfade, as [`crate::PopupList::animate_filtering`]. Off by default.
         [set] animate_filtering(animate: bool) => core.animate_filtering;
