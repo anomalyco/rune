@@ -11,6 +11,7 @@ use crate::Dictionary;
 use crate::check::CaseKind;
 use crate::check::classify_case;
 use crate::check::to_title_case;
+use crate::check::to_upper_key;
 use crate::error::MAX_WORD_BYTES;
 
 /// Maximum number of suggestions emitted by [`Dictionary::suggest`] (matches Hunspell's default).
@@ -81,6 +82,18 @@ impl Dictionary {
                 if title.as_str() != conv.as_ref() {
                     self.try_candidate(&title, &mut ctx);
                 }
+            }
+            if self.words.has_onlyupcase_stems() && !ctx.is_done() {
+                let upper_key = to_upper_key(&conv);
+                self.words.for_each_onlyupcase_stem(&upper_key, |stem| {
+                    if ctx.is_done() {
+                        return true;
+                    }
+                    if stem != conv.as_ref() {
+                        self.try_candidate(stem, &mut ctx);
+                    }
+                    false
+                });
             }
             if kind != CaseKind::AllCap && !ctx.is_done() {
                 let upper = conv.to_uppercase();
@@ -612,6 +625,9 @@ impl Dictionary {
     fn is_valid_suggestion(&self, cand: &str) -> bool {
         if !cand.contains(' ') {
             return self.check_for_suggest(cand);
+        }
+        if let Some(valid) = self.check_phrase_for_suggest(cand) {
+            return valid;
         }
         let mut any = false;
         for part in cand.split(' ') {

@@ -10,6 +10,10 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::check::CaseKind;
+use crate::check::classify_case;
+use crate::check::push_upper_key;
+use crate::check::to_upper_key;
 use crate::error::HunspellError;
 use crate::error::MAX_ARENA_BYTES;
 use crate::error::MAX_DIC_WORDS;
@@ -27,13 +31,27 @@ pub(crate) struct StemEntry {
     flag_idx: u16,
 }
 
+/// Compact 12-byte mapping from a canonical uppercase-folded lookup key to its original stem slice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OnlyUpcaseEntry {
+    offset: u32,
+    len: u16,
+    stem_len: u16,
+    stem_offset: u32,
+}
+
 /// Sorted flat-arena dictionary word store with a separate compact arena for runtime `add`.
 #[derive(Clone, Debug)]
 pub(crate) struct WordList {
     arena: Box<str>,
     entries: Box<[StemEntry]>,
+    onlyupcase_arena: Box<str>,
+    onlyupcase: Box<[OnlyUpcaseEntry]>,
     added_arena: String,
     added_entries: Vec<StemEntry>,
+    added_onlyupcase_arena: String,
+    added_onlyupcase: Vec<OnlyUpcaseEntry>,
+    has_flagged_allcap: bool,
     flags: FlagSetPool,
 }
 
@@ -130,12 +148,19 @@ impl WordList {
             compact_sorted_arena(&raw_arena, &mut entries)
         };
 
+        let (onlyupcase_arena, onlyupcase, has_flagged_allcap) =
+            build_onlyupcase(&arena, &entries)?;
         flags.shrink_to_fit();
         Ok(Self {
             arena,
             entries: entries.into_boxed_slice(),
+            onlyupcase_arena,
+            onlyupcase,
             added_arena: String::new(),
             added_entries: Vec::new(),
+            added_onlyupcase_arena: String::new(),
+            added_onlyupcase: Vec::new(),
+            has_flagged_allcap,
             flags,
         })
     }
@@ -168,6 +193,51 @@ impl WordList {
     pub(crate) fn for_each_added_flags(&self, word: &str, mut visit: impl FnMut(&[Flag]) -> bool) {
         if !self.added_entries.is_empty() {
             let _ = self.scan_slice(&self.added_arena, &self.added_entries, word, &mut visit);
+        }
+    }
+
+    /// Returns `true` if the `onlyupcase` table holds any indexed mixed-case or flagged
+    /// fold-expanding all-caps stems.
+    #[inline]
+    pub(crate) fn has_onlyupcase_stems(&self) -> bool {
+        !self.onlyupcase.is_empty() || !self.added_onlyupcase.is_empty()
+    }
+
+    /// Returns `true` if an `ALLCAPS` fallback pass can match any stem via the `onlyupcase` index
+    /// or direct uppercase lookup (including flagged all-caps stems such as `OD/S`).
+    #[inline]
+    pub(crate) fn has_onlyupcase(&self) -> bool {
+        self.has_flagged_allcap || self.has_onlyupcase_stems()
+    }
+
+    /// Calls `visit` for every original mixed-case or flagged fold-expanding all-caps stem whose canonical
+    /// uppercase fold equals `upper_key` (runtime additions first), stopping early if `visit`
+    /// returns `true`.
+    #[inline]
+    pub(crate) fn for_each_onlyupcase_stem<'a>(
+        &'a self,
+        upper_key: &str,
+        mut visit: impl FnMut(&'a str) -> bool,
+    ) {
+        if !self.added_onlyupcase.is_empty()
+            && scan_onlyupcase(
+                &self.added_onlyupcase_arena,
+                &self.added_arena,
+                &self.added_onlyupcase,
+                upper_key,
+                &mut visit,
+            )
+        {
+            return;
+        }
+        if !self.onlyupcase.is_empty() {
+            let _ = scan_onlyupcase(
+                &self.onlyupcase_arena,
+                &self.arena,
+                &self.onlyupcase,
+                upper_key,
+                &mut visit,
+            );
         }
     }
 
@@ -252,12 +322,68 @@ impl WordList {
         } else {
             append_stem(&mut self.added_arena, word)?
         };
+        let case_kind = classify_case(word);
+        let flagged_allcap = case_kind == CaseKind::AllCap && flag_idx != EMPTY_FLAG_SET;
+        if case_kind == CaseKind::Mixed || flagged_allcap {
+            let key = to_upper_key(word);
+            if key.as_str() != word && key.len() <= u16::MAX as usize {
+                self.insert_added_onlyupcase(&key, word, offset, len)?;
+            }
+        }
+        if flagged_allcap {
+            self.has_flagged_allcap = true;
+        }
         self.added_entries.insert(
             pos,
             StemEntry {
                 offset,
                 len,
                 flag_idx,
+            },
+        );
+        Ok(())
+    }
+
+    fn insert_added_onlyupcase(
+        &mut self,
+        upper_key: &str,
+        stem: &str,
+        stem_offset: u32,
+        stem_len: u16,
+    ) -> Result<(), HunspellError> {
+        let pos = self.added_onlyupcase.partition_point(|e| {
+            let k = slice_of(&self.added_onlyupcase_arena, e.offset, e.len);
+            k < upper_key
+                || (k == upper_key && slice_of(&self.added_arena, e.stem_offset, e.stem_len) < stem)
+        });
+        if let Some(&existing) = self.added_onlyupcase.get(pos) {
+            if slice_of(&self.added_onlyupcase_arena, existing.offset, existing.len) == upper_key
+                && slice_of(&self.added_arena, existing.stem_offset, existing.stem_len) == stem
+            {
+                return Ok(());
+            }
+        }
+        let (offset, len) = if let Some(&same) = self
+            .added_onlyupcase
+            .get(pos)
+            .filter(|e| slice_of(&self.added_onlyupcase_arena, e.offset, e.len) == upper_key)
+            .or_else(|| {
+                pos.checked_sub(1)
+                    .and_then(|i| self.added_onlyupcase.get(i))
+                    .filter(|e| slice_of(&self.added_onlyupcase_arena, e.offset, e.len) == upper_key)
+            })
+        {
+            (same.offset, same.len)
+        } else {
+            append_stem(&mut self.added_onlyupcase_arena, upper_key)?
+        };
+        self.added_onlyupcase.insert(
+            pos,
+            OnlyUpcaseEntry {
+                offset,
+                len,
+                stem_len,
+                stem_offset,
             },
         );
         Ok(())
@@ -283,11 +409,91 @@ impl WordList {
     }
 }
 
+/// Builds the sorted canonical-uppercase-key -> original-stem index for mixed-case and flagged
+/// fold-expanding all-caps stems, and reports whether any base all-caps stem carries flags.
+fn build_onlyupcase(
+    arena: &str,
+    entries: &[StemEntry],
+) -> Result<(Box<str>, Box<[OnlyUpcaseEntry]>, bool), HunspellError> {
+    let mut key_arena = String::new();
+    let mut out: Vec<OnlyUpcaseEntry> = Vec::new();
+    let mut key_buf = String::new();
+    let mut has_flagged_allcap = false;
+    let mut i = 0usize;
+    while i < entries.len() {
+        let first = entries[i];
+        let stem = stem_of(arena, first);
+        let mut has_flags = first.flag_idx != EMPTY_FLAG_SET;
+        let mut j = i + 1;
+        while j < entries.len() && stem_of(arena, entries[j]) == stem {
+            has_flags |= entries[j].flag_idx != EMPTY_FLAG_SET;
+            j += 1;
+        }
+        i = j;
+        match classify_case(stem) {
+            CaseKind::Mixed => {}
+            CaseKind::AllCap => {
+                if !has_flags {
+                    continue;
+                }
+                has_flagged_allcap = true;
+            }
+            CaseKind::Lower | CaseKind::InitCap => continue,
+        }
+        key_buf.clear();
+        push_upper_key(stem, &mut key_buf);
+        if key_buf.as_str() == stem || key_buf.len() > u16::MAX as usize {
+            continue;
+        }
+        let (offset, len) = append_stem(&mut key_arena, &key_buf)?;
+        out.push(OnlyUpcaseEntry {
+            offset,
+            len,
+            stem_len: first.len,
+            stem_offset: first.offset,
+        });
+    }
+    if out.len() > 1 {
+        out.sort_unstable_by(|a, b| {
+            slice_of(&key_arena, a.offset, a.len)
+                .cmp(slice_of(&key_arena, b.offset, b.len))
+                .then_with(|| {
+                    slice_of(arena, a.stem_offset, a.stem_len)
+                        .cmp(slice_of(arena, b.stem_offset, b.stem_len))
+                })
+        });
+    }
+    Ok((key_arena.into_boxed_str(), out.into_boxed_slice(), has_flagged_allcap))
+}
+
+fn scan_onlyupcase<'a>(
+    key_arena: &str,
+    stem_arena: &'a str,
+    entries: &[OnlyUpcaseEntry],
+    upper_key: &str,
+    visit: &mut impl FnMut(&'a str) -> bool,
+) -> bool {
+    let start = entries.partition_point(|e| slice_of(key_arena, e.offset, e.len) < upper_key);
+    for &entry in &entries[start..] {
+        if slice_of(key_arena, entry.offset, entry.len) != upper_key {
+            break;
+        }
+        if visit(slice_of(stem_arena, entry.stem_offset, entry.stem_len)) {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn slice_of(arena: &str, offset: u32, len: u16) -> &str {
+    let start = offset as usize;
+    &arena[start..start + usize::from(len)]
+}
+
 #[inline]
 fn stem_of(arena: &str, entry: StemEntry) -> &str {
-    let start = entry.offset as usize;
-    let end = start + usize::from(entry.len);
-    &arena[start..end]
+    slice_of(arena, entry.offset, entry.len)
 }
 
 fn append_stem(arena: &mut String, stem: &str) -> Result<(u32, u16), HunspellError> {

@@ -93,6 +93,32 @@ pub(crate) fn to_title_case(word: &str) -> String {
     out
 }
 
+/// Returns the canonical uppercase fold of `word` (`to_lowercase` then `to_uppercase`).
+pub(crate) fn to_upper_key(word: &str) -> String {
+    let mut out = String::with_capacity(word.len());
+    push_upper_key(word, &mut out);
+    out
+}
+
+/// Appends the canonical uppercase fold of `word` (`to_lowercase` then `to_uppercase`) to `out`,
+/// so expanding Unicode scalars (such as `ß`/`ẞ` -> `SS`, `ς`/`σ` -> `Σ`, and `İ` -> `I\u{0307}`)
+/// match consistently after `to_title_case` or `to_lowercase`.
+pub(crate) fn push_upper_key(word: &str, out: &mut String) {
+    if word.is_ascii() {
+        for b in word.bytes() {
+            out.push(char::from(b.to_ascii_uppercase()));
+        }
+        return;
+    }
+    for ch in word.chars() {
+        for lc in ch.to_lowercase() {
+            for uc in lc.to_uppercase() {
+                out.push(uc);
+            }
+        }
+    }
+}
+
 /// Result of probing a single word without `BREAK` splitting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CheckHit {
@@ -105,6 +131,7 @@ enum CheckHit {
 #[derive(Clone, Copy, Debug)]
 struct CheckOpts {
     reject_keepcase: bool,
+    allow_onlyupcase: bool,
     for_suggest: bool,
     compound: CompoundPos,
     allow_compound: bool,
@@ -112,7 +139,21 @@ struct CheckOpts {
 
 impl CheckOpts {
     const fn standalone(reject_keepcase: bool, for_suggest: bool) -> Self {
-        Self { reject_keepcase, for_suggest, compound: CompoundPos::Standalone, allow_compound: true }
+        Self {
+            reject_keepcase,
+            allow_onlyupcase: false,
+            for_suggest,
+            compound: CompoundPos::Standalone,
+            allow_compound: true,
+        }
+    }
+
+    const fn compound_part(self, compound: CompoundPos) -> Self {
+        Self {
+            compound,
+            allow_compound: false,
+            ..self
+        }
     }
 }
 
@@ -138,13 +179,36 @@ impl Dictionary {
         !word.is_empty() && word.len() <= MAX_WORD_BYTES && self.check_converted(word, true)
     }
 
-    fn check_converted(&self, word: &str, for_suggest: bool) -> bool {
-        let mut steps = MAX_BREAK_STEPS;
-        self.eval_break_piece(word, for_suggest, true, true, 0, &mut steps) == CheckHit::Valid
+    /// Checks a space-containing candidate phrase as a whole dictionary entry before
+    /// `suggest` falls back to validating whitespace-separated words independently.
+    ///
+    /// Returns `Some(true)` if the phrase is directly valid for suggestions, `Some(false)` if the
+    /// phrase is invalid/oversized, `FORBIDDENWORD`, or suppressed by `NOSUGGEST`, and `None` when
+    /// it does not match a dictionary phrase as a whole.
+    pub(crate) fn check_phrase_for_suggest(&self, word: &str) -> Option<bool> {
+        if word.is_empty() || word.len() > MAX_WORD_BYTES {
+            return Some(false);
+        }
+        match self.eval_converted(word, true) {
+            CheckHit::Valid => Some(true),
+            CheckHit::Forbidden => Some(false),
+            CheckHit::Miss => (self.eval_converted(word, false) == CheckHit::Valid).then_some(false),
+        }
     }
 
-    /// Applies Hunspell capitalization folding: exact -> Title -> lower for `ALLCAPS`,
-    /// exact -> lower for `InitCap`, and exact only for `Lower`/`Mixed`.
+    fn check_converted(&self, word: &str, for_suggest: bool) -> bool {
+        self.eval_converted(word, for_suggest) == CheckHit::Valid
+    }
+
+    fn eval_converted(&self, word: &str, for_suggest: bool) -> CheckHit {
+        let mut steps = MAX_BREAK_STEPS;
+        self.eval_break_piece(word, for_suggest, true, true, 0, &mut steps)
+    }
+
+    /// Applies Hunspell capitalization folding: exact -> Title -> lower -> `ALLCAPS`-only
+    /// uppercase-folded index (probed on Title then lower so mixed-case and flagged all-caps stems
+    /// match across affixes and compounds while independent lowercase entries still win) for
+    /// `ALLCAPS`, exact -> lower for `InitCap`, and exact only for `Lower`/`Mixed`.
     fn check_with_case(&self, word: &str, for_suggest: bool) -> CheckHit {
         let exact = self.check_single(word, CheckOpts::standalone(false, for_suggest));
         if exact != CheckHit::Miss {
@@ -170,11 +234,31 @@ impl Dictionary {
                     }
                 }
                 let lower = word.to_lowercase();
-                if lower.as_str() != word && lower != title {
+                let lower_hit = if lower.as_str() != word && lower != title {
                     self.check_single(&lower, folded)
                 } else {
                     CheckHit::Miss
+                };
+                if lower_hit == CheckHit::Valid || !self.words.has_onlyupcase() {
+                    return lower_hit;
                 }
+                let up_opts = CheckOpts {
+                    allow_onlyupcase: true,
+                    ..folded
+                };
+                if title.as_str() != word {
+                    let hit = self.check_single(&title, up_opts);
+                    if hit != CheckHit::Miss {
+                        return hit;
+                    }
+                }
+                if lower.as_str() != word && lower != title {
+                    let hit = self.check_single(&lower, up_opts);
+                    if hit != CheckHit::Miss {
+                        return hit;
+                    }
+                }
+                lower_hit
             }
         }
     }
@@ -296,13 +380,11 @@ impl Dictionary {
         if opts.allow_compound {
             if self.aff.has_compound() {
                 let mut cpd_steps = MAX_COMPOUND_STEPS;
-                if self.check_compound(word, 0, opts.reject_keepcase, opts.for_suggest, &mut cpd_steps) {
+                if self.check_compound(word, 0, opts, &mut cpd_steps) {
                     return CheckHit::Valid;
                 }
             }
-            if !self.aff.compound_rules.is_empty()
-                && self.check_compound_rules(word, opts.reject_keepcase, opts.for_suggest)
-            {
+            if !self.aff.compound_rules.is_empty() && self.check_compound_rules(word, opts) {
                 return CheckHit::Valid;
             }
         }
@@ -310,7 +392,69 @@ impl Dictionary {
         CheckHit::Miss
     }
 
+    /// Probes uppercase-folded stems matching `key` during `ALLCAPS` fallback: when
+    /// `allow_direct_upper` is set (affixed stems and compound parts, which require a matching
+    /// flag), first probes the direct folded uppercase form (for flagged all-caps stems such as
+    /// `OD/S`), then scans indexed mixed-case and flagged fold-expanding stems. Any valid sibling
+    /// wins; otherwise a forbidden hit is preserved so a forbidden entry blocks affix stripping,
+    /// compounds, and `BREAK` splitting while an independently valid lowercase form (already
+    /// checked earlier) still passes.
+    fn check_onlyupcase(
+        &self,
+        key: &str,
+        allow_direct_upper: bool,
+        mut probe: impl FnMut(&str) -> CheckHit,
+    ) -> CheckHit {
+        if !allow_direct_upper && !self.words.has_onlyupcase_stems() {
+            return CheckHit::Miss;
+        }
+        let upper = to_upper_key(key);
+        let mut forbidden = false;
+        if allow_direct_upper && upper.as_str() != key {
+            match probe(&upper) {
+                CheckHit::Valid => return CheckHit::Valid,
+                CheckHit::Forbidden => forbidden = true,
+                CheckHit::Miss => {}
+            }
+        }
+        let mut matched = false;
+        self.words.for_each_onlyupcase_stem(&upper, |stem| match probe(stem) {
+            CheckHit::Valid => {
+                matched = true;
+                true
+            }
+            CheckHit::Forbidden => {
+                forbidden = true;
+                false
+            }
+            CheckHit::Miss => false,
+        });
+        if matched {
+            CheckHit::Valid
+        } else if forbidden {
+            CheckHit::Forbidden
+        } else {
+            CheckHit::Miss
+        }
+    }
+
     fn check_bare_stem(&self, word: &str, opts: CheckOpts) -> CheckHit {
+        match self.check_bare_stem_exact(word, opts) {
+            CheckHit::Miss if opts.allow_onlyupcase => {
+                // Standalone exact `ALLCAPS` stems were already checked before folding; keep the
+                // direct folded-uppercase probe limited to compound parts (and affixed stems in
+                // `match_stem`), which require a flag so unflagged stems like `STRASSE` never
+                // change eligibility when an unrelated entry enables the `onlyupcase` pass.
+                let allow_direct_upper = opts.compound != CompoundPos::Standalone;
+                self.check_onlyupcase(word, allow_direct_upper, |stem| {
+                    self.check_bare_stem_exact(stem, opts)
+                })
+            }
+            hit => hit,
+        }
+    }
+
+    fn check_bare_stem_exact(&self, word: &str, opts: CheckOpts) -> CheckHit {
         let eval = |flags: &[Flag], hit: &mut CheckHit| {
             if self.aff.is_forbidden(flags) {
                 *hit = CheckHit::Forbidden;
@@ -522,6 +666,22 @@ impl Dictionary {
         opts: CheckOpts,
         linked: impl Fn(&[Flag]) -> bool,
     ) -> CheckHit {
+        match self.match_stem_exact(stem, cont_a, cont_b, opts, &linked) {
+            CheckHit::Miss if opts.allow_onlyupcase => self.check_onlyupcase(stem, true, |orig| {
+                self.match_stem_exact(orig, cont_a, cont_b, opts, &linked)
+            }),
+            hit => hit,
+        }
+    }
+
+    fn match_stem_exact(
+        &self,
+        stem: &str,
+        cont_a: &[Flag],
+        cont_b: &[Flag],
+        opts: CheckOpts,
+        linked: &impl Fn(&[Flag]) -> bool,
+    ) -> CheckHit {
         let eval = |sflags: &[Flag], hit: &mut CheckHit| {
             if !linked(sflags) {
                 return false;
@@ -571,8 +731,7 @@ impl Dictionary {
         &self,
         word: &str,
         depth: usize,
-        reject_keepcase: bool,
-        for_suggest: bool,
+        opts: CheckOpts,
         steps: &mut usize,
     ) -> bool {
         let min_len = self.aff.compound_min;
@@ -594,7 +753,7 @@ impl Dictionary {
                 *steps -= 1;
                 let left = &word[..byte_idx];
                 let right = &word[byte_idx..];
-                let mut part_opts = CheckOpts { reject_keepcase, for_suggest, compound: left_pos, allow_compound: false };
+                let mut part_opts = opts.compound_part(left_pos);
                 if self.check_single(left, part_opts) == CheckHit::Valid {
                     part_opts.compound = CompoundPos::End;
                     if self.check_single(right, part_opts) == CheckHit::Valid {
@@ -602,7 +761,7 @@ impl Dictionary {
                     }
                     if depth + 2 < MAX_COMPOUND_PARTS
                         && total_chars - char_idx >= min_len.saturating_mul(2)
-                        && self.check_compound(right, depth + 1, reject_keepcase, for_suggest, steps)
+                        && self.check_compound(right, depth + 1, opts, steps)
                     {
                         return true;
                     }
@@ -613,7 +772,7 @@ impl Dictionary {
         false
     }
 
-    fn check_compound_rules(&self, word: &str, reject_keepcase: bool, for_suggest: bool) -> bool {
+    fn check_compound_rules(&self, word: &str, opts: CheckOpts) -> bool {
         let min_len = self.aff.compound_min.max(1);
         let mut char_starts = [0usize; MAX_COMPOUND_RULE_CHARS + 1];
         let mut total_chars = 0usize;
@@ -680,13 +839,9 @@ impl Dictionary {
                         return false;
                     }
                     steps -= 1;
-                    let any_opts = CheckOpts {
-                        reject_keepcase,
-                        for_suggest,
-                        compound: CompoundPos::Any,
-                        allow_compound: false,
-                    };
-                    if self.check_single(piece, any_opts) != CheckHit::Valid {
+                    if self.check_single(piece, opts.compound_part(CompoundPos::Any))
+                        != CheckHit::Valid
+                    {
                         continue;
                     }
                 }
@@ -696,13 +851,9 @@ impl Dictionary {
                         return false;
                     }
                     steps -= 1;
-                    let flag_opts = CheckOpts {
-                        reject_keepcase,
-                        for_suggest,
-                        compound: CompoundPos::Rule(flag),
-                        allow_compound: false,
-                    };
-                    if self.check_single(piece, flag_opts) == CheckHit::Valid {
+                    if self.check_single(piece, opts.compound_part(CompoundPos::Rule(flag)))
+                        == CheckHit::Valid
+                    {
                         matched.push(flag);
                     }
                 }
