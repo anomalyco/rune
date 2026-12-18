@@ -10,13 +10,15 @@ impl Host {
         }
         let Some(l) = self.win.as_mut() else { return };
         #[cfg(target_os = "macos")]
+        let wheel_now = crate::time::now();
+        #[cfg(target_os = "macos")]
         {
             self.app.rt_mut().set_host_trackpad_momentum(true);
             if matches!(delta, winit::event::MouseScrollDelta::PixelDelta(_))
                 && let Some(pacing) = &mut l.native.pacing
             {
                 let active = matches!(phase, winit::event::TouchPhase::Started | winit::event::TouchPhase::Moved);
-                pacing.note_precise_scroll(crate::time::now(), active);
+                pacing.note_precise_scroll(wheel_now, active);
             }
         }
         let app = &mut *self.app;
@@ -31,6 +33,20 @@ impl Host {
             }
         } else {
             host_events::wheel_step(app.rt_mut(), delta, phase, cancelled, scale, self.mods);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(pacing) = &mut l.native.pacing {
+            use crate::platform::display_link_machine::{UnphasedScrollAction, classify_unphased_scroll};
+            let (is_pixel, dx, dy) = match delta {
+                winit::event::MouseScrollDelta::PixelDelta(p) => (true, p.x, p.y),
+                winit::event::MouseScrollDelta::LineDelta(x, y) => (false, f64::from(x), f64::from(y)),
+            };
+            let boundary = matches!(phase, crate::GesturePhase::Began | crate::GesturePhase::Ended);
+            match classify_unphased_scroll(is_pixel, dx, dy, boundary, app.rt().wheel_gesture_active()) {
+                UnphasedScrollAction::Hold => pacing.note_unphased_precise_scroll(wheel_now),
+                UnphasedScrollAction::Clear => pacing.clear_unphased_precise_scroll(),
+                UnphasedScrollAction::Ignore => {}
+            }
         }
         l.request_redraw();
         let _ = crate::window::frame_hold::step(&mut self.frame_hold, crate::window::FrameHoldEvent::Reset);

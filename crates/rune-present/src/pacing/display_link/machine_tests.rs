@@ -479,3 +479,30 @@ fn promotion_watchdog_triggers_on_degraded_actual_cadence_even_when_nominal_dura
     );
     assert_eq!(effect, PromotionWatchdogEffect::RebuildLink);
 }
+
+#[test]
+fn unphased_scroll_grace_clamps_across_refresh_rates_and_classifies_events() {
+    assert_eq!(unphased_scroll_grace(Duration::from_nanos(1_000_000_000 / 240)), UNPHASED_SCROLL_GRACE_MIN);
+    let p120 = Duration::from_nanos(1_000_000_000 / 120);
+    assert_eq!(unphased_scroll_grace(p120), p120 * UNPHASED_SCROLL_GRACE_MULTIPLIER);
+    let g90 = unphased_scroll_grace(Duration::from_nanos(1_000_000_000 / 90));
+    assert!(g90 >= Duration::from_millis(33) && g90 <= Duration::from_millis(34), "got {g90:?}");
+    let g60 = unphased_scroll_grace(Duration::from_nanos(1_000_000_000 / 60));
+    assert!(g60 >= Duration::from_millis(49) && g60 <= UNPHASED_SCROLL_GRACE_MAX, "got {g60:?}");
+    assert_eq!(unphased_scroll_grace(Duration::from_nanos(1_000_000_000 / 30)), UNPHASED_SCROLL_GRACE_MAX);
+    let g0 = unphased_scroll_grace(Duration::ZERO);
+    assert!(g0 >= Duration::from_millis(49) && g0 <= UNPHASED_SCROLL_GRACE_MAX, "got {g0:?}");
+
+    // Continuous unphased non-zero pixel delta holds; zero/non-finite/notched/phased-moved ignore.
+    assert_eq!(classify_unphased_scroll(true, 0.0, -30.0, false, false), UnphasedScrollAction::Hold);
+    assert_eq!(classify_unphased_scroll(true, 4.0, 0.0, false, false), UnphasedScrollAction::Hold);
+    assert_eq!(classify_unphased_scroll(true, 0.0, 0.0, false, false), UnphasedScrollAction::Ignore);
+    assert_eq!(classify_unphased_scroll(true, f64::NAN, -1.0, false, false), UnphasedScrollAction::Ignore);
+    assert_eq!(classify_unphased_scroll(true, f64::INFINITY, 0.0, false, false), UnphasedScrollAction::Ignore);
+    assert_eq!(classify_unphased_scroll(false, 0.0, -1.0, false, false), UnphasedScrollAction::Ignore);
+    assert_eq!(classify_unphased_scroll(true, 0.0, -30.0, false, true), UnphasedScrollAction::Ignore);
+    // Phased boundaries (Began / Ended / Cancelled) clear immediately.
+    assert_eq!(classify_unphased_scroll(true, 0.0, 0.0, true, false), UnphasedScrollAction::Clear);
+    assert_eq!(classify_unphased_scroll(true, 0.0, -5.0, true, true), UnphasedScrollAction::Clear);
+    assert_eq!(classify_unphased_scroll(false, 0.0, 0.0, true, false), UnphasedScrollAction::Clear);
+}

@@ -227,28 +227,26 @@ impl QuietTick { #[inline] #[doc(hidden)] pub const fn is_active(self) -> bool {
 /// tests, unifying `keep_active` and `!async_pending` resting parity with `settle_window_frame`.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn settle_unchanged_core(
-    presented: &mut Option<Presented>,
-    idle_out: &mut bool,
-    rt: &RuntimeCore,
-    animating: bool,
-    window_moving: bool,
-    next_tick: Option<Instant>,
-    gesture_active: bool,
-    trace_frames: bool,
-    hidden: bool,
-    async_pending: bool,
-    surface_swap: u64,
-    no_pose_plan: bool,
-    composed: bool,
-    quiet_tick: bool,
+    presented: &mut Option<Presented>, idle_out: &mut bool, rt: &RuntimeCore,
+    animating: bool, window_moving: bool, next_tick: Option<Instant>,
+    gesture_active: bool, trace_frames: bool, hidden: bool, async_pending: bool,
+    surface_swap: u64, no_pose_plan: bool, composed: bool, quiet_tick: bool,
+) -> (UnchangedPacing, bool) {
+    settle_unchanged_core_with_hold(presented, idle_out, rt, animating, window_moving, next_tick, gesture_active, false, trace_frames, hidden, async_pending, surface_swap, no_pose_plan, composed, quiet_tick)
+}
+
+/// Like [`settle_unchanged_core`], also keeping pacing active when `preserve_hold` is true on a
+/// `quiet_tick == false` timer/app wake (used for an active macOS unphased scroll grace hold).
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)] pub fn settle_unchanged_core_with_hold(
+    presented: &mut Option<Presented>, idle_out: &mut bool, rt: &RuntimeCore,
+    animating: bool, window_moving: bool, next_tick: Option<Instant>,
+    gesture_active: bool, preserve_hold: bool, trace_frames: bool, hidden: bool,
+    async_pending: bool, surface_swap: u64, no_pose_plan: bool, composed: bool, quiet_tick: bool,
 ) -> (UnchangedPacing, bool) {
     let (idle, keep_active) = super::settle::evaluate_window_keep_active(
-        rt,
-        animating,
-        window_moving,
-        next_tick,
-        quiet_tick && gesture_active,
-        trace_frames,
+        rt, animating, window_moving, next_tick,
+        (quiet_tick && gesture_active) || preserve_hold, trace_frames,
     );
     let rests = super::settle::window_frame_rests(
         hidden,
@@ -609,18 +607,20 @@ impl WindowFrame<'_> {
         gpu_telemetry::drain_macos_present_time_if_observed(self.host);
         let quiet_tick = self.state.quiet_tick.is_active();
         let gesture_active = quiet_tick && self.gesture_keeps_pacing_active(now);
+        #[cfg(target_os = "macos")]
+        let unphased_hold = !quiet_tick && !self.state.deferred && self.unphased_scroll_keeps_pacing_active(now);
+        #[cfg(not(target_os = "macos"))]
+        let unphased_hold = false;
         let Some(l) = self.host.win.as_mut() else { return };
         #[cfg(any(target_os = "macos", target_os = "windows"))]
-        if self.from_display_tick {
-            l.redraw_step(RedrawEvent::DrewOutsidePaint);
-        }
+        if self.from_display_tick { l.redraw_step(RedrawEvent::DrewOutsidePaint); }
         #[cfg(any(target_os = "macos", target_os = "windows"))]
-        if quiet_tick { l.unclaim_pacing(); }
+        if quiet_tick || unphased_hold { l.unclaim_pacing(); }
         let (next_tick, surface_swap) = (l.next_tick(now).filter(|_| !self.state.hidden), l.swap_generation());
-        let (action, settled_idle) = settle_unchanged_core(
+        let (action, settled_idle) = settle_unchanged_core_with_hold(
             &mut l.presented, &mut self.host.idle, self.host.app.rt(), info.animating,
-            window_moving, next_tick, gesture_active, trace_frames, self.state.hidden,
-            async_pending, surface_swap, self.state.pose_plan.is_none(), composed, quiet_tick,
+            window_moving, next_tick, gesture_active, unphased_hold, trace_frames,
+            self.state.hidden, async_pending, surface_swap, self.state.pose_plan.is_none(), composed, quiet_tick,
         );
         let pacing_moving = match action {
             UnchangedPacing::KeepActive {
