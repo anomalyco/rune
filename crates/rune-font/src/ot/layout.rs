@@ -404,7 +404,9 @@ impl<'a> LayoutTable<'a> {
 }
 
 fn dedup_lookups(out: &mut Vec<LookupEntry>) {
-    out.sort_unstable_by_key(|e| (e.index, e.value, e.feat_mask));
+    rune_alloc::sort::small_sort_unstable_by(out, |a, b| {
+        (a.index, a.value, a.feat_mask) < (b.index, b.value, b.feat_mask)
+    });
     let mut write = 0usize;
     for read in 0..out.len() {
         let entry = out[read];
@@ -495,7 +497,7 @@ pub(crate) fn build_feature_subst_index(subst: &[u8]) -> Result<Vec<(u16, u16, u
         records.push((fi, i as u16, off));
     }
     if !sorted {
-        records.sort_unstable_by_key(|&(idx, pos, _)| (idx, pos));
+        rune_alloc::sort::small_sort_unstable_by(&mut records, |a, b| (a.0, a.1) < (b.0, b.1));
     }
     records.dedup_by_key(|r| r.0);
     Ok(records)

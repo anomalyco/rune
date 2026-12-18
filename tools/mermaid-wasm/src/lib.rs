@@ -12,6 +12,8 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+extern crate alloc;
+
 use std::alloc::{Layout, alloc as heap_alloc, dealloc as heap_dealloc};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -44,7 +46,7 @@ mod sequence;
 #[path = "../../../crates/rune-mermaid/src/sheet.rs"]
 mod sheet;
 #[allow(dead_code)]
-#[path = "../../../crates/rune-core/src/sort.rs"]
+#[path = "../../../crates/rune-alloc/src/sort.rs"]
 mod sort;
 #[allow(dead_code)]
 #[path = "../../../crates/rune-mermaid/src/steady_mem.rs"]

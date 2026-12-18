@@ -1517,6 +1517,7 @@ version = "0.0.1"
 dependencies = [
  "js-sys",
  "libc",
+ "rune-alloc",
  "rune-json",
  "rune-motion",
  "rune-time",
@@ -1631,6 +1632,7 @@ dependencies = [
 name = "rune-font"
 version = "0.1.0"
 dependencies = [
+ "rune-alloc",
  "rune-deflate",
  "rune-unicode",
 ]
@@ -1929,6 +1931,7 @@ dependencies = [
 name = "rune-motion"
 version = "0.1.0"
 dependencies = [
+ "rune-alloc",
  "serde",
 ]
 

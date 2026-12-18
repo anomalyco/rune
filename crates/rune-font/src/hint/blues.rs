@@ -80,7 +80,9 @@ impl AutoHintMetrics {
                 raw_shoot.min(z.fitted_ref)
             };
         }
-        zones[..count].sort_unstable_by(|a, b| a.ref_y.total_cmp(&b.ref_y));
+        rune_alloc::sort::small_sort_unstable_by(&mut zones[..count], |a, b| {
+            a.ref_y.total_cmp(&b.ref_y).is_lt()
+        });
         Self {
             zones,
             zone_count: count,
@@ -283,7 +285,7 @@ fn sample_median_y(
     if count == 0 {
         return None;
     }
-    vals[..count].sort_unstable_by(f32::total_cmp);
+    rune_alloc::sort::small_sort_unstable_by(&mut vals[..count], |a, b| a.total_cmp(b).is_lt());
     Some(vals[count / 2])
 }
 

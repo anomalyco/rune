@@ -188,7 +188,7 @@ impl<'a> GposKern<'a> {
         if lookups.is_empty() {
             collect_script_kern(script_list, feature_list, tags::DFLT, &mut lookups)?;
         }
-        lookups.sort_unstable();
+        rune_alloc::sort::small_sort_unstable_by(&mut lookups, |a, b| a < b);
         lookups.dedup();
         lookups.retain(|&idx| idx < lookup_count);
 

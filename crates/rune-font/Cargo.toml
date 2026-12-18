@@ -6,6 +6,7 @@ license.workspace = true
 description = "Zero-external-dependency, pure-Rust SFNT/TTC/TrueType/CFF/CFF2 reader, OpenType GDEF/GSUB/GPOS shaper, COLR/CPAL reader, and ASCII/Latin flat kerning fast path."
 
 [dependencies]
+rune-alloc = { workspace = true }
 rune-unicode = { workspace = true, default-features = false }
 
 [dev-dependencies]
