@@ -7,20 +7,38 @@
 use std::ops::Range;
 use std::rc::Rc;
 
-use rune::{Direction, DragHandler, El, Key, KeyHandler, Orientation, StateAccess, Tx, TxHandler, el, row};
+use rune::{
+    Direction, DragHandler, El, Key, KeyHandler, Orientation, StateAccess, TxHandler, el, row,
+};
 
+use crate::controls::swallow_aria_disabled_activate;
 use crate::popover::{apply_opt, builder_setters, handler_pair_setters};
+use crate::roving::RovingAxis;
 use crate::tabs::{
-    NavMeta, TabRovingConfig, ensure_tab_key, focused_nav_index, orientation_to_axis,
-    prepare_tablist, step_tab_roving,
+    NavMeta, TabRovingConfig, TabSelection, ensure_tab_key, focused_nav_index, orientation_to_axis,
+    prepare_tablist, step_tab_roving_aria,
 };
 use crate::{ItemHandler, Lens, TabActivation, pin_lens};
 
-use super::drag::{TabDragCommit, TabDragState, tab_partition_for_groups};
-use super::{aria_tab, select_tab_index};
+use super::aria_tab;
+use super::drag::{
+    DragCallbacks, TabDragOptions, TabDragState, TabDropOnto, TabTearMove, TabTearOut, TearOutSpec,
+    tab_partition_for_groups,
+};
+pub use super::drag::{
+    TabDropOntoHandler, TabReorderHandler, TabTearMoveHandler, TabTearOutHandler,
+};
 
-/// Type-erased reorder callback invoked with `(state, from_index, to_index, tx)`.
-pub type TabReorderHandler = Rc<dyn Fn(StateAccess<'_>, usize, usize, &mut Tx)>;
+/// Where a tab's close button is positioned relative to the tab's content (or tab element when
+/// `sibling_close(true)`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TabClosePlacement {
+    /// After the tab label/content (default).
+    #[default]
+    Trailing,
+    /// Before the tab label/content (e.g. Apple HIG leading close button inside the tab pill).
+    Leading,
+}
 
 type TabStripRenderFn = Rc<dyn Fn(TabStripItemState<'_>) -> El>;
 type TabStripWrapperFn = Rc<dyn Fn(TabStripItemState<'_>, El, Option<El>) -> El>;
@@ -48,16 +66,20 @@ pub struct TabStripItemState<'a> {
     pub label: &'a str,
     /// Whether this tab is currently active/selected.
     pub selected: bool,
-    /// Whether this tab is disabled.
+    /// Whether this tab is disabled (skipped by focus and pointer activation).
     pub disabled: bool,
+    /// Whether this tab is `aria-disabled` (remains focusable while ignoring activation/reorder).
+    pub aria_disabled: bool,
     /// Whether this tab is in the leading pinned partition.
     pub pinned: bool,
     /// Whether this tab exposes a close button.
     pub closable: bool,
     /// Whether this tab is actively being dragged.
     pub dragging: bool,
-    /// Whether this tab's slot is the current drag drop target.
+    /// Whether this tab's slot is the current drag reorder drop target.
     pub drop_target: bool,
+    /// Whether this tab is the current drop-onto middle-band target.
+    pub drop_onto_target: bool,
     /// Whether the close button is a keyboard Tab stop (`close_tab_stop`).
     pub close_tab_stop: bool,
 }
@@ -67,6 +89,10 @@ pub struct TabStripItem {
     id: String,
     label: String,
     disabled: bool,
+    aria_disabled: bool,
+    return_activates: bool,
+    allow_drop_onto: Option<bool>,
+    help_target: Option<String>,
     pinned: bool,
     closable: bool,
     pub(super) pitch: Option<f32>,
@@ -83,6 +109,10 @@ impl TabStripItem {
             id: id.into(),
             label: label.into(),
             disabled: false,
+            aria_disabled: false,
+            return_activates: true,
+            allow_drop_onto: None,
+            help_target: None,
             pinned: false,
             closable: false,
             pitch: None,
@@ -100,7 +130,25 @@ impl TabStripItem {
         self
     }
 
-    builder_setters!((set(bool): disabled, pinned, closable) (some_into(String): controls) (some(El): trigger));
+    /// Whether pressing `Enter` activates this tab (default `true`), matching [`crate::TabItem::press_on_return`].
+    pub fn press_on_return(mut self, enabled: bool) -> Self {
+        self.return_activates = enabled;
+        self
+    }
+
+    /// Per-tab override for [`TabStrip::allow_drop_onto`].
+    pub fn allow_drop_onto(mut self, allow: bool) -> Self {
+        self.allow_drop_onto = Some(allow);
+        self
+    }
+
+    /// Relative descendant key path whose text truncation gates [`TabStrip::help_when_truncated`].
+    pub fn help_target(mut self, path: impl Into<String>) -> Self {
+        self.help_target = crate::nonblank(path);
+        self
+    }
+
+    builder_setters!((set(bool): disabled, aria_disabled, pinned, closable) (some_into(String): controls) (some(El): trigger));
 
     /// Explicit span along the strip axis in points used by drag-reorder slot math.
     ///
@@ -125,12 +173,17 @@ pub struct TabStrip {
     key: String,
     label: String,
     orientation: Orientation,
+    axis: Option<RovingAxis>,
     activation: TabActivation,
-    selected: Option<usize>,
+    selected: TabSelection,
     wrap: bool,
     close_tab_stop: bool,
+    close_placement: TabClosePlacement,
+    help_when_truncated: bool,
     keyboard_reorder: bool,
     sibling_close: bool,
+    allow_drop_onto: bool,
+    tear_out: Option<TearOutSpec>,
     drag_threshold: Option<f32>,
     default_pitch: f32,
     cancel_cross: Option<f32>,
@@ -141,10 +194,15 @@ pub struct TabStrip {
     render_close: Option<TabStripRenderFn>,
     render_tab_wrapper: Option<TabStripWrapperFn>,
     drag_state: Option<Lens<TabDragState>>,
-    drag_snapshot: Option<(Option<usize>, Option<usize>)>,
+    drag_snapshot: Option<(Option<usize>, Option<usize>, Option<usize>)>,
     on_select: Option<ItemHandler>,
     on_close: Option<ItemHandler>,
+    on_middle_press: Option<ItemHandler>,
+    on_drag_cancel: Option<ItemHandler>,
     on_reorder: Option<TabReorderHandler>,
+    on_drop_onto: Option<TabDropOntoHandler>,
+    on_tear_out: Option<TabTearOutHandler>,
+    on_tear_move: Option<TabTearMoveHandler>,
 }
 
 impl TabStrip {
@@ -159,12 +217,17 @@ impl TabStrip {
             key,
             label: "Tabs".into(),
             orientation: Orientation::Horizontal,
+            axis: None,
             activation: TabActivation::Automatic,
-            selected: None,
+            selected: TabSelection::Index(0),
             wrap: true,
             close_tab_stop: false,
+            close_placement: TabClosePlacement::Trailing,
+            help_when_truncated: false,
             keyboard_reorder: true,
             sibling_close: false,
+            allow_drop_onto: false,
+            tear_out: None,
             drag_threshold: None,
             default_pitch: 120.0,
             cancel_cross: None,
@@ -178,20 +241,35 @@ impl TabStrip {
             drag_snapshot: None,
             on_select: None,
             on_close: None,
+            on_middle_press: None,
+            on_drag_cancel: None,
             on_reorder: None,
+            on_drop_onto: None,
+            on_tear_out: None,
+            on_tear_move: None,
         }
     }
 
     builder_setters!(
         (into(String): label)
-        (set: orientation => orientation: Orientation, activation => activation: TabActivation, selected_opt => selected: Option<usize>)
-        (set(bool): wrap, close_tab_stop, keyboard_reorder, sibling_close)
+        (set:
+            orientation => orientation: Orientation,
+            activation => activation: TabActivation,
+            close_placement => close_placement: TabClosePlacement,
+            tear_out => tear_out: Option<TearOutSpec>
+        )
+        (set(bool): wrap, close_tab_stop, help_when_truncated, keyboard_reorder, sibling_close, allow_drop_onto)
         (some(El): tablist)
         (push: tab, tabs => items: TabStripItem)
         (some:
             on_select_handler => on_select: ItemHandler,
             on_close_handler => on_close: ItemHandler,
-            on_reorder_handler => on_reorder: TabReorderHandler
+            on_middle_press_handler => on_middle_press: ItemHandler,
+            on_drag_cancel_handler => on_drag_cancel: ItemHandler,
+            on_reorder_handler => on_reorder: TabReorderHandler,
+            on_drop_onto_handler => on_drop_onto: TabDropOntoHandler,
+            on_tear_out_handler => on_tear_out: TabTearOutHandler,
+            on_tear_move_handler => on_tear_move: TabTearMoveHandler
         )
         (rc:
             render_tab: impl Fn(TabStripItemState<'_>) -> El + 'static,
@@ -199,9 +277,22 @@ impl TabStrip {
         )
     );
 
-    /// Selects tab `index`.
+    /// Overrides the arrow-key roving focus axis (defaults to matching [`Self::orientation`]).
+    pub fn axis(mut self, axis: RovingAxis) -> Self {
+        self.axis = Some(axis);
+        self
+    }
+
+    /// Selects tab `index`, falling back to the first enabled tab when out of bounds or disabled.
     pub fn selected(mut self, index: usize) -> Self {
-        self.selected = Some(index);
+        self.selected = TabSelection::Index(index);
+        self
+    }
+
+    /// Optional zero-based index of the currently selected tab without falling back to the first
+    /// enabled tab when `None` (leaves all tabs unselected, matching [`crate::Tabs::selected_opt`]).
+    pub fn selected_opt(mut self, index: Option<usize>) -> Self {
+        self.selected = TabSelection::Exact(index);
         self
     }
 
@@ -263,7 +354,11 @@ impl TabStrip {
 
     /// Type-erased counterpart to [`Self::drag_state`].
     pub fn drag_state_lens(mut self, snapshot: &TabDragState, lens: Lens<TabDragState>) -> Self {
-        self.drag_snapshot = Some((snapshot.dragged_index(), snapshot.target_index()));
+        self.drag_snapshot = Some((
+            snapshot.dragged_index(),
+            snapshot.target_index(),
+            snapshot.drop_onto_target(),
+        ));
         self.drag_state = Some(lens);
         self
     }
@@ -271,40 +366,96 @@ impl TabStrip {
     handler_pair_setters!(downcast:
         on_select, on_select_tx => on_select_handler(i: usize, id: &str);
         on_close, on_close_tx => on_close_handler(i: usize, id: &str);
+        on_middle_press, on_middle_press_tx => on_middle_press_handler(i: usize, id: &str);
+        on_drag_cancel, on_drag_cancel_tx => on_drag_cancel_handler(i: usize, id: &str);
         on_reorder, on_reorder_tx => on_reorder_handler(from: usize, to: usize);
+        on_drop_onto, on_drop_onto_tx => on_drop_onto_handler(ev: TabDropOnto);
+        on_tear_out, on_tear_out_tx => on_tear_out_handler(ev: TabTearOut);
+        on_tear_move, on_tear_move_tx => on_tear_move_handler(ev: TabTearMove);
     );
 
     /// Builds the accessible, zero-chrome `tablist` element.
     pub fn build(self) -> El {
         let count = self.items.len();
         let pinned_count = self.items.iter().take_while(|it| it.pinned).count();
-        let selected = select_tab_index(count, self.selected, |i| self.items[i].disabled);
+        let selected = self.selected.resolve(count, |i| self.items[i].disabled);
+        let axis = self
+            .axis
+            .unwrap_or_else(|| orientation_to_axis(self.orientation));
         let pitches: Rc<[f32]> = self
             .items
             .iter()
             .map(|it| it.pitch.unwrap_or(self.default_pitch))
             .collect();
+        let any_drop_onto =
+            self.allow_drop_onto || self.items.iter().any(|it| it.allow_drop_onto == Some(true));
+        let drop_onto_flags: Rc<[bool]> = if any_drop_onto {
+            self.items
+                .iter()
+                .map(|it| {
+                    it.allow_drop_onto.unwrap_or(self.allow_drop_onto)
+                        && !it.disabled
+                        && !it.aria_disabled
+                })
+                .collect()
+        } else {
+            Rc::default()
+        };
+        let wants_drag = self.drag_state.is_some()
+            && (self.on_reorder.is_some()
+                || self.on_drag_cancel.is_some()
+                || self.on_drop_onto.is_some()
+                || self.on_tear_out.is_some()
+                || self.on_tear_move.is_some()
+                || any_drop_onto
+                || self.tear_out.is_some());
+        let ids: Rc<[String]> = if wants_drag
+            && (self.on_drop_onto.is_some()
+                || self.on_tear_out.is_some()
+                || self.on_tear_move.is_some())
+        {
+            self.items.iter().map(|it| it.id.clone()).collect()
+        } else {
+            Rc::default()
+        };
         let group_ranges: Rc<[Range<usize>]> = self.group_ranges.into();
-        let (dragged_idx, target_idx) = self.drag_snapshot.unwrap_or((None, None));
+        let (dragged_idx, target_idx, drop_onto_idx) =
+            self.drag_snapshot.unwrap_or((None, None, None));
 
-        let mut list = prepare_tablist(self.tablist, &self.key, self.orientation, self.activation, Some(self.label));
+        let mut list = prepare_tablist(
+            self.tablist,
+            &self.key,
+            self.orientation,
+            self.activation,
+            axis,
+            self.wrap,
+            Some(self.label),
+        );
         let track_reorder = self.keyboard_reorder && self.on_reorder.is_some();
-        let mut nav_meta = Vec::with_capacity(count);
+        let needs_key_handler = self.on_select.is_some() || track_reorder;
+        let is_sibling_close = self.render_tab_wrapper.is_some() || self.sibling_close;
+        let mut nav_meta = Vec::with_capacity(if needs_key_handler { count } else { 0 });
+        let mut aria_dis = Vec::with_capacity(if needs_key_handler { count } else { 0 });
+        let mut return_acts = Vec::with_capacity(if needs_key_handler { count } else { 0 });
         let mut explicit_keys = Vec::with_capacity(if track_reorder { count } else { 0 });
         let mut children = Vec::with_capacity(count);
 
         for (i, mut item) in self.items.into_iter().enumerate() {
             let is_selected = selected == Some(i);
+            let is_aria_disabled = !item.disabled && item.aria_disabled;
+            let interactive = !item.disabled && !is_aria_disabled;
             let snapshot = TabStripItemState {
                 index: i,
                 id: &item.id,
                 label: &item.label,
                 selected: is_selected,
                 disabled: item.disabled,
+                aria_disabled: is_aria_disabled,
                 pinned: item.pinned,
                 closable: item.closable,
                 dragging: dragged_idx == Some(i),
                 drop_target: target_idx == Some(i),
+                drop_onto_target: drop_onto_idx == Some(i),
                 close_tab_stop: self.close_tab_stop,
             };
 
@@ -316,12 +467,37 @@ impl TabStrip {
                 explicit_keys.push(raw_tab.key_ref().is_some());
             }
             let (mut tab_el, tab_key) = ensure_tab_key(raw_tab, &self.key, i);
-            tab_el = tab_el.label(item.label.clone());
+            if tab_el.label_ref().is_none_or(|l| l.trim().is_empty()) && !item.label.is_empty() {
+                tab_el = tab_el.label(item.label.clone());
+            }
+            if self.help_when_truncated && tab_el.cold.help.is_none() && !item.label.is_empty() {
+                tab_el = if let Some(target) = item.help_target.take() {
+                    tab_el.help_when_descendant_truncated(target, item.label.clone(), None)
+                } else {
+                    tab_el.help_when_truncated(item.label.clone())
+                };
+            }
             apply_opt!(tab_el; item.controls.take() => controls);
 
             if item.disabled {
-                tab_el = tab_el.aria_disabled(true);
+                tab_el = tab_el.disabled(true);
+            } else if is_aria_disabled {
+                let t = swallow_aria_disabled_activate(
+                    tab_el.aria_disabled(true),
+                    item.return_activates,
+                );
+                tab_el = if item.return_activates {
+                    t
+                } else {
+                    t.no_press_on_return()
+                };
             } else {
+                tab_el = tab_el.disabled(false);
+                tab_el = if item.return_activates {
+                    tab_el.press_on_return()
+                } else {
+                    tab_el.no_press_on_return()
+                };
                 if let Some(on_select) = &self.on_select {
                     let cb = on_select.clone();
                     let id = item.id.clone();
@@ -335,11 +511,19 @@ impl TabStrip {
                         cb(s, i, &id, tx);
                     }));
                 }
-
-                if let (Some(drag_lens), Some(on_reorder)) = (&self.drag_state, &self.on_reorder) {
+                if let Some(on_mid) = &self.on_middle_press {
+                    let cb = on_mid.clone();
+                    let id = item.id.clone();
+                    tab_el = tab_el.chain_on_middle_press(TxHandler::from_erased(move |s, tx| {
+                        cb(s, i, &id, tx);
+                    }));
+                }
+                if wants_drag && let Some(drag_lens) = &self.drag_state {
                     let lens = drag_lens.clone();
-                    let cb = on_reorder.clone();
                     let pitches = pitches.clone();
+                    let drop_flags = drop_onto_flags.clone();
+                    let ids = ids.clone();
+                    let id = item.id.clone();
                     let bounds = tab_partition_for_groups(
                         i,
                         count,
@@ -348,33 +532,45 @@ impl TabStrip {
                         &group_ranges,
                     );
                     let orientation = self.orientation;
-                    let cancel_cross = self.cancel_cross;
                     let pinned = item.pinned;
                     let drag_threshold = self.drag_threshold;
+                    let opts = TabDragOptions {
+                        cancel_cross: self.cancel_cross,
+                        tear_out: self.tear_out,
+                        allow_drop_onto: any_drop_onto,
+                    };
+                    let cbs = DragCallbacks {
+                        on_reorder: self.on_reorder.clone(),
+                        on_cancel: self.on_drag_cancel.clone(),
+                        on_drop: self.on_drop_onto.clone(),
+                        on_tear: self.on_tear_out.clone(),
+                        on_tear_move: self.on_tear_move.clone(),
+                    };
                     if let Some(slop) = drag_threshold {
                         tab_el = tab_el.click_slop(slop).drag_threshold(slop);
                     }
-                    tab_el = tab_el
-                        .chain_on_drag_handler(DragHandler::from_erased(move |mut s, drag, tx| {
-                            let commit = {
+                    tab_el = tab_el.chain_on_drag_handler(DragHandler::from_erased(
+                        move |mut s, drag, tx| {
+                            let ((commit, tear_move), grab) = {
                                 let state = lens(s.reborrow());
                                 if let Some(slop) = drag_threshold {
                                     state.set_drag_threshold(slop);
                                 }
-                                state.step_drag(
+                                let res = state.step_drag_with_options(
                                     drag,
                                     i,
                                     pinned,
                                     &pitches,
+                                    &drop_flags,
                                     bounds.clone(),
                                     orientation,
-                                    cancel_cross,
-                                )
+                                    opts,
+                                );
+                                (res, state.grab_point())
                             };
-                            if let TabDragCommit::Reorder { from, to } = commit {
-                                cb(s, from, to, tx);
-                            }
-                        }));
+                            cbs.dispatch(s, drag, tx, i, &id, &ids, grab, commit, tear_move);
+                        },
+                    ));
                 }
             }
 
@@ -394,7 +590,7 @@ impl TabStrip {
                         btn = btn.label(cl);
                     }
                     if let Some(on_close) = &self.on_close
-                        && !item.disabled
+                        && interactive
                     {
                         let cb = on_close.clone();
                         let id = item.id.clone();
@@ -402,8 +598,12 @@ impl TabStrip {
                             cb(s, i, &id, tx);
                         }));
                     }
-                    btn = aria_tab_close(btn, &item.label, self.close_tab_stop && !item.disabled);
-                    if item.disabled {
+                    let tab_stop = self.close_tab_stop && interactive;
+                    btn = aria_tab_close(btn, &item.label, tab_stop);
+                    if tab_stop && is_sibling_close {
+                        btn = btn.focus_group_item(false);
+                    }
+                    if !interactive {
                         btn = btn.disabled(true);
                     }
                     close_btn = Some(btn);
@@ -421,38 +621,47 @@ impl TabStrip {
             } else if self.sibling_close {
                 tab_el = aria_tab(tab_el, i, count, is_selected, tab_focusable);
                 if let Some(btn) = close_btn {
-                    row()
-                        .key(format!("{}-wrap-{i}", self.key))
-                        .role("none")
-                        .child(tab_el)
-                        .child(btn)
+                    let wrap = row().key(format!("{}-wrap-{i}", self.key)).role("none");
+                    match self.close_placement {
+                        TabClosePlacement::Trailing => wrap.child(tab_el).child(btn),
+                        TabClosePlacement::Leading => wrap.child(btn).child(tab_el),
+                    }
                 } else {
                     tab_el
                 }
             } else {
                 if let Some(btn) = close_btn {
-                    tab_el = tab_el.child(btn);
+                    match self.close_placement {
+                        TabClosePlacement::Trailing => tab_el = tab_el.child(btn),
+                        TabClosePlacement::Leading => tab_el.children.insert(0, btn),
+                    }
                 }
                 aria_tab(tab_el, i, count, is_selected, tab_focusable)
             };
 
-            nav_meta.push(NavMeta {
-                id: item.id,
-                key: tab_key,
-                label: item.label,
-                disabled: item.disabled,
-                pinned: item.pinned,
-            });
+            if needs_key_handler {
+                nav_meta.push(NavMeta {
+                    id: item.id,
+                    key: tab_key,
+                    label: item.label,
+                    disabled: item.disabled,
+                    pinned: item.pinned,
+                });
+                aria_dis.push(is_aria_disabled);
+                return_acts.push(item.return_activates);
+            }
             children.push(entry);
         }
 
-        if self.on_select.is_some() || track_reorder {
+        if needs_key_handler {
             let meta: Rc<[NavMeta]> = nav_meta.into();
+            let aria_dis: Rc<[bool]> = aria_dis.into();
+            let return_acts: Rc<[bool]> = return_acts.into();
             let explicit_keys: Box<[bool]> = explicit_keys.into_boxed_slice();
             let base_key = self.key;
             let orientation = self.orientation;
             let cfg = TabRovingConfig {
-                axis: orientation_to_axis(orientation),
+                axis,
                 wrap: self.wrap,
                 activation: self.activation,
                 consume_cross_axis: false,
@@ -462,15 +671,12 @@ impl TabStrip {
             let ranges = group_ranges;
 
             list = list.chain_on_key_handler(KeyHandler::from_erased(move |s, ev, tx| -> bool {
-                // Only fall back to `selected` when focus sits on the tablist container itself;
-                // leave keys on non-tab descendants (such as a focusable close button) alone.
                 let focused_idx = match focused_nav_index(&meta, tx) {
                     Some(idx) => Some(idx),
                     None if tx.key_on_focused() => selected,
                     None => return false,
                 };
 
-                // Alt+Arrow and Alt+Shift+Arrow keyboard reorder within pin/group partition bounds.
                 if track_reorder
                     && let Some(cb) = &on_reorder
                     && ev.mods.alt
@@ -479,6 +685,7 @@ impl TabStrip {
                     && !ev.mods.logo
                     && let Some(idx) = focused_idx
                     && !meta[idx].disabled
+                    && !aria_dis[idx]
                 {
                     let rtl = tx.key_direction() == Direction::Rtl;
                     let delta: Option<isize> = match (orientation, &ev.key) {
@@ -505,8 +712,6 @@ impl TabStrip {
                                 let caller_set_focus = tx.blur
                                     || tx.cold().is_some_and(|cold| cold.focus_to.is_some());
                                 if !caller_set_focus {
-                                    // Keep explicit/stable keys on the moved tab; only shift default
-                                    // positional `{key}-tab-{index}` keys to `dst`.
                                     let focus_key = if explicit_keys[idx] {
                                         meta[idx].key.clone()
                                     } else {
@@ -520,7 +725,17 @@ impl TabStrip {
                     }
                 }
 
-                step_tab_roving(&meta, focused_idx, cfg, on_select.as_ref(), s, ev, tx)
+                step_tab_roving_aria(
+                    &meta,
+                    &aria_dis,
+                    &return_acts,
+                    focused_idx,
+                    cfg,
+                    on_select.as_ref(),
+                    s,
+                    ev,
+                    tx,
+                )
             }));
         }
 

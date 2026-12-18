@@ -6,15 +6,19 @@ mod builder;
 mod drag;
 
 #[cfg(test)]
+#[path = "tab_strip/parity_tests.rs"]
+mod parity_tests;
+#[cfg(test)]
 #[path = "tab_strip/tests.rs"]
 mod strip_tests;
 
 pub use builder::{
-    TabReorderHandler, TabStrip, TabStripItem, TabStripItemState, aria_tab_close,
+    TabClosePlacement, TabDropOntoHandler, TabReorderHandler, TabStrip, TabStripItem,
+    TabStripItemState, TabTearMoveHandler, TabTearOutHandler, aria_tab_close,
 };
 pub use drag::{
-    TAB_DRAG_SLOP, TabDragCommit, TabDragPhase, TabDragState, tab_partition_for_groups,
-    tab_strip_drag_auto_scroll,
+    TAB_DRAG_SLOP, TabDragCommit, TabDragOptions, TabDragPhase, TabDragState, TabDropOnto,
+    TabTearMove, TabTearOut, TearOutSpec, tab_partition_for_groups, tab_strip_drag_auto_scroll,
 };
 
 use std::ops::Range;
@@ -234,6 +238,49 @@ pub fn resolve_reorder_slot(
         }
     }
     (to, delta)
+}
+
+/// Resolves whether pointer position `grab_along + along` (relative to dragged tab `from` inside
+/// partition `lo..hi`) falls inside the middle 50% band (`[0.25, 0.75)`) of an eligible other tab.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_drop_onto_slot(
+    pitches: &[f32],
+    drop_onto: &[bool],
+    from: usize,
+    lo: usize,
+    hi: usize,
+    grab_along: f32,
+    along: f32,
+) -> Option<usize> {
+    if drop_onto.is_empty() || !grab_along.is_finite() || !along.is_finite() {
+        return None;
+    }
+    let len = pitches.len();
+    let start_i = lo.min(len);
+    let end_i = hi.min(len);
+    let from_clamped = from.clamp(start_i, end_i);
+    let from_start: f32 = pitches[start_i..from_clamped]
+        .iter()
+        .copied()
+        .map(sanitize_pitch)
+        .sum();
+    let pointer_pos = from_start + grab_along + along;
+    let mut cursor = 0.0;
+    for (j, &raw_pitch) in pitches.iter().enumerate().take(end_i).skip(start_i) {
+        let span = sanitize_pitch(raw_pitch);
+        if span == 0.0 {
+            continue;
+        }
+        if j != from && drop_onto.get(j).copied().unwrap_or(false) {
+            let mid_start = cursor + span * 0.25;
+            let mid_end = cursor + span * 0.75;
+            if pointer_pos >= mid_start && pointer_pos < mid_end {
+                return Some(j);
+            }
+        }
+        cursor += span;
+    }
+    None
 }
 
 /// Maps a group's destination unit index `to_unit` to `(to_tab, to_group)`:

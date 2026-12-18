@@ -452,6 +452,9 @@ impl RuntimeCore {
         if node.focus.order < 0 {
             return false;
         }
+        if node.focus.group_opt_out {
+            return true;
+        }
         for i in ancestor_indices(nodes, node.parent()) {
             if nodes[i].focus.group {
                 return false;
@@ -466,7 +469,11 @@ impl RuntimeCore {
     /// In `nodes`, the focus group `j` is an item of, as [`Self::focus_group`] finds it in the
     /// committed tree.
     #[doc(hidden)] pub fn group_in(&self, nodes: &[Node], j: usize) -> Option<usize> {
-        for i in ancestor_indices(nodes, nodes.get(j)?.parent()) {
+        let node = nodes.get(j)?;
+        if node.focus.group_opt_out {
+            return None;
+        }
+        for i in ancestor_indices(nodes, node.parent()) {
             #[cfg(any(test, feature = "test-helpers"))]
             FOCUS_GROUP_WALKS.with(|c| c.set(c.get() + 1));
             if nodes[i].focus.group {

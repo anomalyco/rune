@@ -59,6 +59,8 @@ use crate::states::downcast;
     pub tab_always: bool,
     pub order: i32,
     pub group: bool,
+    /// [`crate::El::focus_group_item`]: opt out of an enclosing roving [`crate::El::focus_group`].
+    pub group_opt_out: bool,
     /// [`crate::El::focus_group_axis`]: arrow-key axis override for roving [`crate::El::focus_group`].
     pub group_axis: FocusGroupAxis,
     /// [`crate::El::focus_group_wrap`]: wrap-around override for roving [`crate::El::focus_group`].
@@ -150,6 +152,7 @@ impl crate::cold::Empty for FocusSpec {
         tab_always: false,
         order: 0,
         group: false,
+        group_opt_out: false,
         group_axis: FocusGroupAxis::Auto,
         group_wrap: None,
         on_group_move: None,

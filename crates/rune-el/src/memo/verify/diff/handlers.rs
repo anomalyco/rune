@@ -19,6 +19,7 @@ use super::{MemoDiff, diff, f32_eq, opt_box_eq, opt_f32_eq, snippet};
         tab_always,
         order,
         group,
+        group_opt_out,
         group_axis,
         group_wrap,
         on_group_move,
@@ -68,6 +69,7 @@ use super::{MemoDiff, diff, f32_eq, opt_box_eq, opt_f32_eq, snippet};
         && a.tab_always == *tab_always
         && a.order == *order
         && a.group == *group
+        && a.group_opt_out == *group_opt_out
         && a.group_axis == *group_axis
         && a.group_wrap == *group_wrap
         && a.on_group_move.is_some() == on_group_move.is_some()

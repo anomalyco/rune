@@ -75,6 +75,21 @@ impl El {
         self
     }
 
+    /// Controls whether this focusable element participates as a roving item of an enclosing
+    /// [`El::focus_group`] (`true` by default).
+    ///
+    /// Pass `false` for auxiliary sibling controls inside a focus-group container (such as a
+    /// sibling close button beside a `role="tab"` inside a `role="none"` wrapper) so they stay
+    /// independent `Tab` stops instead of joining the roving arrow-key group.
+    #[inline]
+    pub fn focus_group_item(mut self, member: bool) -> Self {
+        let opt_out = !member;
+        if opt_out || !self.cold.focus.is_empty() {
+            self.cold_mut().focus.group_opt_out = opt_out;
+        }
+        self
+    }
+
     /// Runs `f` with the newly focused item's [`FocusGroupMove`] whenever roving navigation moves
     /// focus inside this [`El::focus_group`] (arrows, `Home`, `End`, `PageUp`/`PageDown`, and
     /// type-select), across both eager and virtual focus groups.

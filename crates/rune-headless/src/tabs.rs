@@ -5,7 +5,8 @@
 use std::rc::Rc;
 
 use rune::{
-    El, Key, KeyEvent, KeyHandler, Mods, Orientation, StateAccess, Tx, TxHandler, col, el, row,
+    El, FocusGroupAxis, Key, KeyEvent, KeyHandler, Mods, Orientation, StateAccess, Tx, TxHandler,
+    col, el, row,
 };
 
 use super::controls::swallow_aria_disabled_activate;
@@ -16,11 +17,24 @@ use crate::{ItemHandler, nonblank};
 
 type RenderTab = Box<dyn Fn(TabState<'_>) -> El>;
 
-enum TabSelection {
+pub(crate) enum TabSelection {
     /// Selects the index when in bounds and enabled, else falls back to the first enabled tab.
     Index(usize),
     /// Preserves the caller's exact optional index (`None` leaves all tabs unselected).
     Exact(Option<usize>),
+}
+
+impl TabSelection {
+    pub(crate) fn resolve(
+        self,
+        count: usize,
+        is_disabled: impl Fn(usize) -> bool,
+    ) -> Option<usize> {
+        match self {
+            Self::Index(idx) => select_tab_index(count, Some(idx), is_disabled),
+            Self::Exact(idx) => idx.filter(|&i| i < count),
+        }
+    }
 }
 
 pub(crate) struct NavMeta {
@@ -46,11 +60,21 @@ pub(crate) fn orientation_to_axis(orientation: Orientation) -> RovingAxis {
     }
 }
 
+fn axis_to_focus_group(axis: RovingAxis) -> FocusGroupAxis {
+    match axis {
+        RovingAxis::Horizontal => FocusGroupAxis::Horizontal,
+        RovingAxis::Vertical => FocusGroupAxis::Vertical,
+        RovingAxis::Both => FocusGroupAxis::Both,
+    }
+}
+
 pub(crate) fn prepare_tablist(
     tablist: Option<El>,
     key: &str,
     orientation: Orientation,
     activation: TabActivation,
+    axis: RovingAxis,
+    wrap: bool,
     label: Option<String>,
 ) -> El {
     let mut list = tablist.unwrap_or_else(|| match orientation {
@@ -60,7 +84,12 @@ pub(crate) fn prepare_tablist(
     if list.key_ref().is_none() && !key.is_empty() {
         list = list.key([key, "-tablist"].concat());
     }
-    list = list.role("tablist").orientation(orientation).focus_group();
+    list = list
+        .role("tablist")
+        .orientation(orientation)
+        .focus_group()
+        .focus_group_axis(axis_to_focus_group(axis))
+        .focus_group_wrap(wrap);
     if activation == TabActivation::Manual {
         list = list.no_focus_follows();
     }
@@ -110,20 +139,8 @@ pub(crate) fn run_roving_key(
         )
 }
 
-pub(crate) fn step_tab_roving(
-    meta: &[NavMeta],
-    focused_idx: Option<usize>,
-    cfg: TabRovingConfig,
-    on_select: Option<&ItemHandler>,
-    s: StateAccess<'_>,
-    ev: &KeyEvent,
-    tx: &mut Tx,
-) -> bool {
-    step_tab_roving_aria(meta, &[], &[], focused_idx, cfg, on_select, s, ev, tx)
-}
-
 #[allow(clippy::too_many_arguments)]
-fn step_tab_roving_aria(
+pub(crate) fn step_tab_roving_aria(
     meta: &[NavMeta],
     aria_disabled: &[bool],
     return_activates: &[bool],
@@ -324,15 +341,20 @@ impl Tabs {
 
     fn build_inner(self, emit_panels: bool) -> (El, Option<El>) {
         let count = self.tabs.len();
-        let selected = match self.selected {
-            TabSelection::Index(idx) => {
-                select_tab_index(count, Some(idx), |i| self.tabs[i].disabled)
-            }
-            TabSelection::Exact(idx) => idx.filter(|&i| i < count),
-        };
+        let selected = self.selected.resolve(count, |i| self.tabs[i].disabled);
+        let axis = self
+            .axis
+            .unwrap_or_else(|| orientation_to_axis(self.orientation));
 
-        let mut list =
-            prepare_tablist(self.tablist, &self.key, self.orientation, self.activation, self.label);
+        let mut list = prepare_tablist(
+            self.tablist,
+            &self.key,
+            self.orientation,
+            self.activation,
+            axis,
+            self.wrap,
+            self.label,
+        );
         let mut meta = Vec::with_capacity(if self.on_select.is_some() { count } else { 0 });
         let mut aria_dis = Vec::with_capacity(if self.on_select.is_some() { count } else { 0 });
         let mut return_acts = Vec::with_capacity(if self.on_select.is_some() { count } else { 0 });
@@ -412,7 +434,7 @@ impl Tabs {
             let aria_dis: Rc<[bool]> = aria_dis.into();
             let return_acts: Rc<[bool]> = return_acts.into();
             let cfg = TabRovingConfig {
-                axis: self.axis.unwrap_or_else(|| orientation_to_axis(self.orientation)),
+                axis,
                 wrap: self.wrap,
                 activation: self.activation,
                 consume_cross_axis: true,
