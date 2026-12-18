@@ -955,5 +955,16 @@ fn legacy_tray_snap_preserves_120ms_cutoff_while_flick_commit_uses_80ms() {
         }));
         assert_eq!(fx_flick, vec![SwipeEffect::Opened { id: 1, side }], "side={side:?}");
         assert_eq!(flick.open_row(), Some((&1, side)));
+
+        // 30 pt in 10 ms -> 100 ms pause -> 1 pt DragMove jitter -> release 5 ms later: the 80 ms
+        // flick-commit velocity resets before blending (10 pt/s < 800 pt/s, no commit), while the
+        // legacy 120 ms velocity still snaps the tray open.
+        let mut jitter = SwipeState::<u32>::with_config(cfg).with_full_swipe_flick(800.0, 24.0);
+        drop(jitter.step(SwipeEvent::DragStart { id: 1, bounds: b, now: 0.0 }));
+        drop(jitter.step(SwipeEvent::DragMove { id: 1, logical_dx: sign * 30.0, bounds: b, now: 0.010 }));
+        drop(jitter.step(SwipeEvent::DragMove { id: 1, logical_dx: sign * 31.0, bounds: b, now: 0.110 }));
+        let fx_j = collect(jitter.step(SwipeEvent::DragEnd { id: 1, logical_dx: sign * 31.0, bounds: b, now: 0.115 }));
+        assert_eq!(fx_j, vec![SwipeEffect::Opened { id: 1, side }], "side={side:?}");
+        assert_eq!(jitter.open_row(), Some((&1, side)));
     }
 }

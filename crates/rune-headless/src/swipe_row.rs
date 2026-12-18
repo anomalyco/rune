@@ -230,6 +230,8 @@ pub struct SwipeState<Id> {
     last_time: f64,
     last_move_time: f64,
     has_velocity: bool,
+    flick_commit_velocity: f32,
+    has_flick_velocity: bool,
     full_swipe_distance: Option<f32>,
     full_swipe_flick_velocity: Option<f32>,
     full_swipe_flick_min_distance: f32,
@@ -251,6 +253,8 @@ impl<Id> SwipeState<Id> {
             last_time: 0.0,
             last_move_time: 0.0,
             has_velocity: false,
+            flick_commit_velocity: 0.0,
+            has_flick_velocity: false,
             full_swipe_distance: None,
             full_swipe_flick_velocity: None,
             full_swipe_flick_min_distance: 0.0,
@@ -352,6 +356,8 @@ impl<Id> SwipeState<Id> {
         self.last_time = 0.0;
         self.last_move_time = 0.0;
         self.has_velocity = false;
+        self.flick_commit_velocity = 0.0;
+        self.has_flick_velocity = false;
     }
 
     fn record_velocity(&mut self, dx: f32, now: f64, prev_v: f32) -> f32 {
@@ -359,8 +365,13 @@ impl<Id> SwipeState<Id> {
         if dt.is_nan() || dt < 0.0 {
             return prev_v;
         }
-        if dt > STALE_VELOCITY_DT || (now - self.last_move_time) > STALE_VELOCITY_DT {
+        let since_last_move = now - self.last_move_time;
+        if dt > STALE_VELOCITY_DT || since_last_move > STALE_VELOCITY_DT {
             self.has_velocity = false;
+        }
+        if dt > FLICK_COMMIT_STALE_VELOCITY_DT || since_last_move > FLICK_COMMIT_STALE_VELOCITY_DT {
+            self.flick_commit_velocity = 0.0;
+            self.has_flick_velocity = false;
         }
         let v = if dt >= MIN_VELOCITY_DT && delta.abs() > f32::EPSILON {
             let inst = delta / dt as f32;
@@ -369,7 +380,13 @@ impl<Id> SwipeState<Id> {
             } else {
                 inst
             };
+            self.flick_commit_velocity = if self.has_flick_velocity {
+                VELOCITY_EMA_ALPHA * inst + (1.0 - VELOCITY_EMA_ALPHA) * self.flick_commit_velocity
+            } else {
+                inst
+            };
             self.has_velocity = true;
+            self.has_flick_velocity = true;
             self.last_move_time = now;
             blended
         } else if self.has_velocity {
@@ -471,6 +488,8 @@ impl<Id: Clone + PartialEq> SwipeState<Id> {
                 self.last_time = t;
                 self.last_move_time = t;
                 self.has_velocity = false;
+                self.flick_commit_velocity = 0.0;
+                self.has_flick_velocity = false;
                 fx
             }
             SwipeEvent::DragMove { id, logical_dx, bounds, now } => {
@@ -510,9 +529,10 @@ impl<Id: Clone + PartialEq> SwipeState<Id> {
                     0.0
                 };
                 let flick_commit_v = if !paused_for_flick_commit
+                    && self.has_flick_velocity
                     && since_move <= FLICK_COMMIT_STALE_VELOCITY_DT
                 {
-                    fresh_v
+                    self.flick_commit_velocity
                 } else {
                     0.0
                 };
