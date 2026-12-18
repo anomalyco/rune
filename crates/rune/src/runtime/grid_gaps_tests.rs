@@ -199,7 +199,6 @@ fn grid_intrinsic_size_ime_cursor_and_opt_in_caret_render() {
     struct State {
         caret_color: Option<Color>,
     }
-    let style = TextStyle::new(14.0, 400.0).lh(18.0);
     let caret_c = Color {
         r: 0.9,
         g: 0.7,
@@ -209,7 +208,8 @@ fn grid_intrinsic_size_ime_cursor_and_opt_in_caret_render() {
 
     let mut rt = Runtime::new(
         State { caret_color: None },
-        move |s: &State, _: &mut Cx<State>| {
+        |s: &State, _: &mut Cx<State>| {
+            let style = TextStyle::new(14.0, 400.0).lh(18.0);
             let rows = vec![
                 Rc::new(GridRow::new("abc", Vec::new(), style)),
                 Rc::new(GridRow::new("def", Vec::new(), style)),
@@ -274,7 +274,7 @@ fn grid_frame_snapshot_emits_commands_without_grid_warning() {
         b: 0.1,
         a: 1.0,
     };
-    let caret_c = Color {
+    const CARET_C: Color = Color {
         r: 0.9,
         g: 0.5,
         b: 0.0,
@@ -296,7 +296,7 @@ fn grid_frame_snapshot_emits_commands_without_grid_warning() {
                 grid(12, 8.0, 18.0, vec![Rc::clone(r)])
                     .key("term")
                     .grid_caret(1, 0)
-                    .grid_caret_color(caret_c),
+                    .grid_caret_color(CARET_C),
             )
         },
         (200.0, 40.0),
@@ -378,7 +378,7 @@ fn grid_zero_columns_explicitly_sized_emits_nothing_in_paint_and_snapshot() {
         b: 0.1,
         a: 1.0,
     };
-    let caret_c = Color {
+    const CARET_C: Color = Color {
         r: 0.9,
         g: 0.8,
         b: 0.1,
@@ -393,12 +393,12 @@ fn grid_zero_columns_explicitly_sized_emits_nothing_in_paint_and_snapshot() {
     );
     let mut rt = Runtime::new(
         row,
-        move |r: &Rc<GridRow>, _: &mut Cx<Rc<GridRow>>| {
+        |r: &Rc<GridRow>, _: &mut Cx<Rc<GridRow>>| {
             col().size(120.0, 40.0).child(
                 grid(0, 8.0, 18.0, vec![Rc::clone(r)])
                     .size(120.0, 40.0)
                     .grid_caret(0, 0)
-                    .grid_caret_color(caret_c)
+                    .grid_caret_color(CARET_C)
                     .ime_cursor(),
             )
         },
@@ -554,14 +554,14 @@ fn grid_ime_area_ignores_out_of_range_caret_and_empty_grids() {
         row_count: usize,
         caret: (u16, u16),
     }
-    let style = TextStyle::new(14.0, 400.0).lh(18.0);
     let mut rt = Runtime::new(
         State {
             cols: 4,
             row_count: 2,
             caret: (4, 0),
         },
-        move |s: &State, _: &mut Cx<State>| {
+        |s: &State, _: &mut Cx<State>| {
+            let style = TextStyle::new(14.0, 400.0).lh(18.0);
             let rows = (0..s.row_count)
                 .map(|_| Rc::new(GridRow::new("abcd", Vec::new(), style)))
                 .collect();
