@@ -6,7 +6,8 @@
 //! to their two-object constructors (`(style, props, ...)`), preserving frozen-template caching,
 //! lazy host-node materialization, and post-boot tamper resistance. When host setup touched or
 //! replaced `@rune/ui` (or for non-string, unknown, reserved, `virtualList`, or shadowed
-//! `text`/`rich` tags), props are merged and forwarded to the captured `__rune_jsx` closure.
+//! `text`/`rich` tags), `style` is shallow-cloned (and merged with `props` when present) into a
+//! fresh mutable plain object before forwarding to the captured `__rune_jsx` closure.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -18,7 +19,6 @@ use super::host::{HostNode, ui_host};
 use super::nodes::{
     MAX_CHILD_NEST_DEPTH, MAX_CHILDREN, is_props_obj, ui_box, ui_col, ui_row, ui_spacer, ui_text,
 };
-use super::props;
 use super::rich::ui_rich;
 
 const BIT_ROW: u8 = 1 << 0;
@@ -328,16 +328,10 @@ fn join_text_children(ctx: &mut HostCtx<'_>, flat: &[Val]) -> Result<Val, Val> {
     }
     let mut out = String::new();
     for &c in flat {
-        if let Some(n) = c.as_f64() {
-            if n.is_infinite() {
-                out.push_str(if n.is_sign_negative() {
-                    "-Infinity"
-                } else {
-                    "Infinity"
-                });
-            } else {
-                props::push_num(&mut out, n);
-            }
+        if c.as_f64().is_some() {
+            // `HostCtx::format_val` delegates numeric values directly to PsychoScript's ECMA-262
+            // `num_to_string` without invoking JS (immune to tampered `String` / `Number`).
+            out.push_str(&ctx.format_val(c));
         } else if ctx.with_str(c, |s| out.push_str(s)).is_none() {
             let what = ctx.type_name(c);
             return Err(ctx.type_error(&format!(
@@ -361,12 +355,12 @@ fn fallback_jsx(
     };
     let merged = if style.is_nullish() {
         props_val
-    } else if props_val.is_nullish() {
-        style
     } else {
         let mut entries: Vec<(String, Val)> = Vec::new();
         ctx.obj_for_each(style, |k, v| entries.push((k.to_owned(), v)));
-        ctx.obj_for_each(props_val, |k, v| entries.push((k.to_owned(), v)));
+        if !props_val.is_nullish() {
+            ctx.obj_for_each(props_val, |k, v| entries.push((k.to_owned(), v)));
+        }
         let obj = ctx.new_object(entries.len());
         for (k, v) in entries {
             ctx.obj_set_str(obj, &k, v);

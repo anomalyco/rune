@@ -147,16 +147,13 @@ impl<'c, 's> Emitter<'c, 's> {
             && let Some(split) = split_static_attrs(attrs)
         {
             let tmpl = self.collector.intern_template(split.template);
+            self.out.push_str("__rune_jsx_s(");
+            emit_element_name(&el.opening_element.name, &mut self.out);
+            self.out.push_str(", ");
+            self.out.push_str(&tmpl);
             if split.dynamic.is_empty() {
-                self.out.push_str("__rune_jsx(");
-                emit_element_name(&el.opening_element.name, &mut self.out);
-                self.out.push_str(", ");
-                self.out.push_str(&tmpl);
+                self.out.push_str(", null");
             } else {
-                self.out.push_str("__rune_jsx_s(");
-                emit_element_name(&el.opening_element.name, &mut self.out);
-                self.out.push_str(", ");
-                self.out.push_str(&tmpl);
                 self.out.push_str(", { ");
                 for (out_i, &attr_i) in split.dynamic.iter().enumerate() {
                     if out_i > 0 {

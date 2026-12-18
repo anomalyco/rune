@@ -16,12 +16,21 @@ fn hoists_static_jsx_props_deduplicates_and_preserves_lines_and_directives() {
         src.lines().count(),
         "transformed line count must stay 1:1:\n{transformed}"
     );
+    assert!(
+        !transformed.contains("Object.freeze("),
+        "hoisted templates must use the private native freeze helper, not Object.freeze:\n{transformed}"
+    );
     assert_eq!(
         transformed
-            .matches("Object.freeze({ fill: \"accent\", h: 10, w: 6 })")
+            .matches("__rune_freeze({ fill: \"accent\", h: 10, w: 6 })")
             .count(),
         1,
         "identical static literal sets (even reordered) must share one frozen template:\n{transformed}"
+    );
+    assert!(
+        transformed.contains("__rune_jsx_s(\"box\", __rune_t0, null)")
+            || transformed.contains("__rune_jsx_s(\"box\", __rune_t1, null)"),
+        "all-static intrinsic element must route through __rune_jsx_s(..., null):\n{transformed}"
     );
     assert!(
         transformed.contains("__rune_jsx_s(\"box\", __rune_t0, { key: `s${id}` })")
@@ -131,7 +140,7 @@ function hoisted() {
     let skip_src = "export default (extra: any, fn: any) => [<box {...extra} w={6} />, <box __proto__={null} w={6} />, <virtualList count={10} estimatedRowHeight={20} renderRow={fn} />];\n";
     let skip_t = super::super::transform("init.tsx", skip_src).expect("transform");
     assert!(
-        !skip_t.contains("Object.freeze(") && !skip_t.contains("__rune_jsx_s("),
+        !skip_t.contains("__rune_freeze(") && !skip_t.contains("__rune_jsx_s("),
         "spread, __proto__, and virtualList must not hoist:\n{skip_t}"
     );
 }
@@ -154,8 +163,8 @@ export const a = (d: any) => [
 "#;
     let alias_t = super::super::transform("init.tsx", alias_src).expect("transform");
     assert!(
-        alias_t.contains("Object.freeze({ px: 12, pl: 4 })")
-            && alias_t.contains("Object.freeze({ pl: 4, px: 12 })"),
+        alias_t.contains("__rune_freeze({ px: 12, pl: 4 })")
+            && alias_t.contains("__rune_freeze({ pl: 4, px: 12 })"),
         "overlapping static aliases must preserve source order:\n{alias_t}"
     );
     assert!(
@@ -316,4 +325,360 @@ export default {
         ScriptOptions::new().with_ui(false),
     );
     assert_eq!(headless.query("ok", []).expect("ok"), Data::Bool(true));
+}
+#[test]
+fn hoisted_templates_use_native_freeze_and_resist_tampering_shadowing_and_mutation() {
+    type Record = (bool, Option<u64>, Option<f64>, bool, String);
+
+    // Collision avoidance on the private freeze parameter (including hoisted function declarations).
+    let (fn_t, fn_param) = super::super::transform_module(
+        "view.jsx",
+        "function __rune_freeze(x) { return x; }\nmodule.exports = () => <box w={1} />;\n",
+    )
+    .expect("transform_module");
+    assert_eq!(fn_param.as_deref(), Some("__rune_freeze0_"));
+    assert!(
+        fn_t.contains("__rune_freeze0_({ w: 1 })"),
+        "expected collision-free freeze helper:\\n{fn_t}"
+    );
+
+    // Prior module replaces Object.freeze with a no-op; host poisons global __rune_freeze;
+    // JSX module shadows both Object and __rune_freeze locally.
+    let tamper_opts = ScriptOptions::new().setup(|host| {
+        let noop = host
+            .ctx()
+            .new_local_fn("noopFreeze", |_, args| Ok(args.get(0)));
+        host.global("__rune_freeze", noop);
+        Ok(())
+    });
+    let sources = Sources::new()
+        .with(
+            "init.js",
+            r#"
+Object.freeze = (o) => o;
+const view = require("./view");
+module.exports = {
+  render() {
+    return view.render();
+  },
+  tryMutate(o) {
+    "use strict";
+    try {
+      o.w = 999;
+      return "mutated";
+    } catch (e) {
+      return e.name;
+    }
+  },
+};
+"#,
+        )
+        .with(
+            "view.tsx",
+            r#"
+const Object = null;
+const __rune_freeze = null;
+export function render() {
+  return (
+    <col w={200} h={40}>
+      <box key="b" w={42} h={10} />
+    </col>
+  );
+}
+"#,
+        );
+    let script = Script::with_options("hoist_tamper", sources, tamper_opts);
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+
+    let records: Rc<RefCell<Vec<Record>>> = Rc::default();
+    let records_in = Rc::clone(&records);
+    let module = script.module().expect("module");
+    script
+        .with_ctx(|ctx| {
+            let orig_val = ctx
+                .get_global("__rune_jsx_s")
+                .expect("__rune_jsx_s installed");
+            let orig_fn = ctx.pin_fn(orig_val).expect("pin __rune_jsx_s");
+            let try_mutate_val = module.get_fn(ctx, "tryMutate").expect("tryMutate export");
+            let spy = ctx.new_local_fn("spy_jsx_s", move |ctx, args| {
+                let tag = args.get(0);
+                let style = args.get(1);
+                if ctx.with_str(tag, |s| s == "box").unwrap_or(false) {
+                    let frozen = ctx.obj_is_frozen(style);
+                    let id = ctx.obj_id(style);
+                    let w = ctx.obj_get_str(style, "w").and_then(|v| v.as_f64());
+                    let leaked = ctx.obj_get_str(style, "leaked").is_some();
+                    let err_val =
+                        ctx.call_fn_val(try_mutate_val.val(ctx), crate::Val::UNDEFINED, &[style])?;
+                    let strict_err = ctx.as_str(err_val).unwrap_or_default();
+                    ctx.obj_set_str(style, "w", crate::Val::num(999.0));
+                    ctx.obj_set_str(style, "leaked", crate::Val::bool(true));
+                    records_in
+                        .borrow_mut()
+                        .push((frozen, id, w, leaked, strict_err));
+                }
+                let of = ctx.get_fn(orig_fn);
+                let mut fwd = Vec::with_capacity(args.len());
+                for i in 0..args.len() {
+                    fwd.push(args.get(i));
+                }
+                ctx.call_fn_val(of, crate::Val::UNDEFINED, &fwd)
+            });
+            ctx.set_global("__rune_jsx_s", spy);
+        })
+        .expect("with_ctx");
+
+    let _ = script.render_uncached::<()>("render", false);
+    let _ = script.render_uncached::<()>("render", false);
+    assert!(script.log().is_empty(), "logs: {:?}", script.log());
+
+    let seen = records.borrow();
+    assert_eq!(seen.len(), 2, "expected two renders: {seen:?}");
+    assert_eq!(seen[0].1, seen[1].1, "both renders must share one template");
+    assert!(seen[0].1.is_some());
+    for (frozen, _, w, leaked, strict_err) in seen.iter() {
+        assert!(*frozen, "hoisted template must remain frozen");
+        assert_eq!(*w, Some(42.0), "mutation must not leak across renders");
+        assert!(!*leaked, "added property must not leak across renders");
+        assert_eq!(strict_err, "TypeError");
+    }
+
+    // Throwing Object.freeze + hoisted `function __rune_freeze` + local `const Object = null`.
+    let throw_sources = Sources::new()
+        .with(
+            "init.js",
+            r#"
+Object.freeze = () => { throw new Error("tampered Object.freeze"); };
+module.exports = require("./view");
+"#,
+        )
+        .with(
+            "view.jsx",
+            r#"
+function __rune_freeze(x) { return x; }
+const Object = null;
+module.exports = {
+  render() {
+    return <box w={16} h={16} />;
+  },
+};
+"#,
+        );
+    let throw_script = Script::new("hoist_throw_freeze", throw_sources);
+    assert!(
+        throw_script.error().is_none(),
+        "throw_script start: {:?}",
+        throw_script.error()
+    );
+    let throw_frozen: Rc<RefCell<Vec<bool>>> = Rc::default();
+    let throw_frozen_in = Rc::clone(&throw_frozen);
+    throw_script
+        .with_ctx(|ctx| {
+            let orig_val = ctx.get_global("__rune_jsx_s").expect("__rune_jsx_s");
+            let orig_fn = ctx.pin_fn(orig_val).expect("pin __rune_jsx_s");
+            let spy = ctx.new_local_fn("spy_throw", move |ctx, args| {
+                throw_frozen_in
+                    .borrow_mut()
+                    .push(ctx.obj_is_frozen(args.get(1)));
+                let of = ctx.get_fn(orig_fn);
+                let mut fwd = Vec::with_capacity(args.len());
+                for i in 0..args.len() {
+                    fwd.push(args.get(i));
+                }
+                ctx.call_fn_val(of, crate::Val::UNDEFINED, &fwd)
+            });
+            ctx.set_global("__rune_jsx_s", spy);
+        })
+        .expect("with_ctx");
+    let _ = throw_script.render_uncached::<()>("render", false);
+    assert!(
+        throw_script.log().is_empty(),
+        "throw_script logs: {:?}",
+        throw_script.log()
+    );
+    assert_eq!(*throw_frozen.borrow(), vec![true]);
+
+    // No global __rune_freeze is leaked, and headless VMs can load uncalled JSX helpers.
+    let headless = Script::with_options(
+        "hoist_headless_jsx",
+        Sources::new()
+            .with(
+                "init.js",
+                r#"
+const helper = require("./helper");
+module.exports = {
+  ok() {
+    return typeof __rune_freeze === "undefined" && typeof helper.unused === "function";
+  },
+};
+"#,
+            )
+            .with(
+                "helper.tsx",
+                "export function unused() { return <box w={10} h={10} />; }\n",
+            ),
+        ScriptOptions::new().with_ui(false),
+    );
+    assert!(
+        headless.error().is_none(),
+        "headless start: {:?}",
+        headless.error()
+    );
+    assert_eq!(headless.query("ok", []).expect("ok"), Data::Bool(true));
+}
+
+#[test]
+fn static_custom_ui_override_receives_fresh_mutable_props_each_render() {
+    type Call = (
+        &'static str,
+        Option<u64>,
+        bool,
+        Option<f64>,
+        bool,
+        Option<f64>,
+    );
+    let calls: Rc<RefCell<Vec<Call>>> = Rc::default();
+    let calls_setup = Rc::clone(&calls);
+
+    let opts = ScriptOptions::new().setup(move |host| {
+        let ui = host.get_module("@rune/ui").expect("@rune/ui");
+        let text_fn = host.ctx().obj_get_str(ui, "text").expect("ui.text");
+        let text_root = host.ctx().pin_fn(text_fn).expect("pin ui.text");
+
+        let make_override =
+            |name: &'static str, ctx: &mut crate::HostCtx<'_>, log: Rc<RefCell<Vec<Call>>>| {
+                ctx.new_local_fn(name, move |ctx, args| {
+                    let p = args.get(0);
+                    let id = ctx.obj_id(p);
+                    let frozen = ctx.obj_is_frozen(p);
+                    let before_w = ctx.obj_get_str(p, "w").and_then(|v| v.as_f64());
+                    let had_flag = ctx.obj_get_str(p, "mutated").is_some();
+                    ctx.obj_set_str(p, "w", crate::Val::num(999.0));
+                    ctx.obj_set_str(p, "mutated", crate::Val::bool(true));
+                    let after_w = ctx.obj_get_str(p, "w").and_then(|v| v.as_f64());
+                    log.borrow_mut()
+                        .push((name, id, frozen, before_w, had_flag, after_w));
+                    let label = ctx.new_str(name);
+                    let tf = ctx.get_fn(text_root);
+                    ctx.call_fn_val(tf, crate::Val::UNDEFINED, &[label])
+                })
+            };
+
+        let custom_box = make_override("box", host.ctx(), Rc::clone(&calls_setup));
+        let custom_tag = make_override("custom", host.ctx(), Rc::clone(&calls_setup));
+        host.ctx().obj_set_str(ui, "box", custom_box);
+        host.ctx().obj_set_str(ui, "custom", custom_tag);
+        Ok(())
+    });
+
+    let script = Script::with_options(
+        "hoist_static_override",
+        Sources::new().with(
+            "init.tsx",
+            r#"
+export default {
+  render() {
+    return (
+      <col w={200} h={40}>
+        <box w={42} />
+        <custom w={7} />
+      </col>
+    );
+  },
+};
+"#,
+        ),
+        opts,
+    );
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+
+    let _ = script.render_uncached::<()>("render", false);
+    let _ = script.render_uncached::<()>("render", false);
+    assert!(script.log().is_empty(), "logs: {:?}", script.log());
+
+    let seen = calls.borrow();
+    let box_calls: Vec<&Call> = seen.iter().filter(|c| c.0 == "box").collect();
+    let custom_calls: Vec<&Call> = seen.iter().filter(|c| c.0 == "custom").collect();
+    assert_eq!(box_calls.len(), 2);
+    assert_eq!(custom_calls.len(), 2);
+    for (pair, want_w) in [(&box_calls, 42.0), (&custom_calls, 7.0)] {
+        assert!(pair[0].1.is_some());
+        assert_ne!(
+            pair[0].1, pair[1].1,
+            "each render must pass a fresh props object"
+        );
+        for c in pair {
+            assert!(!c.2, "overridden intrinsic props must be mutable");
+            assert_eq!(c.3, Some(want_w));
+            assert!(!c.4, "prior render mutation must not leak");
+            assert_eq!(c.5, Some(999.0), "write to props object must succeed");
+        }
+    }
+}
+
+#[test]
+fn jsx_numeric_text_children_match_js_string_verbatim() {
+    let host_label: Rc<RefCell<Option<String>>> = Rc::default();
+    let host_label_in = Rc::clone(&host_label);
+    let lbl = HostNode::new("lbl", move |a| {
+        *host_label_in.borrow_mut() = a.content().map(str::to_owned);
+        Ok(rune::el())
+    });
+
+    let src = r#"
+const vals = [1e21, 1e-7, -0, 0.1 + 0.2, NaN, Infinity, -Infinity, 1e20, 1e-6, 0, 42];
+const expectedStr = vals.map(String).join("|");
+String = () => "tampered";
+export default {
+  expected() {
+    return expectedStr;
+  },
+  render() {
+    const k = "mix";
+    return (
+      <col w={400} h={80}>
+        <text key="stat" size={12}>
+          {1e21}|{1e-7}|{-0}|{0.1 + 0.2}|{NaN}|{Infinity}|{-Infinity}|{1e20}|{1e-6}|{0}|{42}
+        </text>
+        <text key={k} size={12}>
+          {1e21}|{1e-7}|{-0}|{0.1 + 0.2}|{NaN}|{Infinity}|{-Infinity}|{1e20}|{1e-6}|{0}|{42}
+        </text>
+        <lbl key="host" w={10}>
+          {1e21}|{1e-7}|{-0}|{0.1 + 0.2}|{NaN}|{Infinity}|{-Infinity}|{1e20}|{1e-6}|{0}|{42}
+        </lbl>
+      </col>
+    );
+  },
+};
+"#;
+    let script = Script::with_options(
+        "hoist_num_text",
+        Sources::new().with("init.tsx", src),
+        ScriptOptions::new().node(lbl),
+    );
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+
+    let want = "1e+21|1e-7|0|0.30000000000000004|NaN|Infinity|-Infinity|100000000000000000000|0.000001|0|42";
+    assert_eq!(
+        script.query("expected", []).expect("expected"),
+        Data::String(want.to_owned())
+    );
+
+    let mut rt = Runtime::new(
+        script,
+        |s: &Script, cx: &mut Cx<Script>| s.view(cx),
+        (400.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.state.log().is_empty(), "logs: {:?}", rt.state.log());
+    let text_of = |key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .and_then(|e| e.text)
+    };
+    assert_eq!(text_of("stat").as_deref(), Some(want));
+    assert_eq!(text_of("mix").as_deref(), Some(want));
+    assert_eq!(host_label.borrow().as_deref(), Some(want));
 }

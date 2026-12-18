@@ -29,12 +29,22 @@ use text::{
 /// modules into plain CommonJS JS while keeping line numbers identical to the input.
 ///
 /// Plain CommonJS `.js` files with no `import`/`export` tokens bypass parsing completely.
+#[cfg(test)]
 pub(crate) fn transform<'a>(path: &str, source: &'a str) -> Result<Cow<'a, str>, ScriptError> {
+    transform_module(path, source).map(|(code, _)| code)
+}
+
+/// Like `transform`, also returning the collision-free module wrapper parameter name bound to the
+/// VM's native freeze helper whenever static JSX prop templates were hoisted.
+pub(crate) fn transform_module<'a>(
+    path: &str,
+    source: &'a str,
+) -> Result<(Cow<'a, str>, Option<String>), ScriptError> {
     let is_tsx = path.ends_with(".tsx");
     let is_jsx = path.ends_with(".jsx");
     let is_ts = path.ends_with(".ts");
     if !is_ts && !is_tsx && !is_jsx && !contains_esm_keyword(source) {
-        return Ok(Cow::Borrowed(source));
+        return Ok((Cow::Borrowed(source), None));
     }
     let allocator = Allocator::default();
     let st = if is_tsx {
@@ -80,6 +90,7 @@ pub(crate) fn transform<'a>(path: &str, source: &'a str) -> Result<Cow<'a, str>,
     if let Some(err) = c.error {
         return Err(err);
     }
+    let mut freeze_param = None;
     if c.has_esm || !c.templates.is_empty() {
         let mut preamble = String::new();
         if c.has_esm {
@@ -97,17 +108,30 @@ pub(crate) fn transform<'a>(path: &str, source: &'a str) -> Result<Cow<'a, str>,
             if pos > 0 && source.as_bytes().get(pos - 1) != Some(&b';') {
                 preamble.push(';');
             }
+            let freeze = pick_fresh_ident(source, "__rune_freeze");
             let prefix = c.template_prefix.as_deref().unwrap_or("__rune_t");
             for (id, body) in c.templates.iter().enumerate() {
-                write!(preamble, "const {prefix}{id} = Object.freeze({body}); ").ok();
+                write!(preamble, "const {prefix}{id} = {freeze}({body}); ").ok();
             }
+            freeze_param = Some(freeze);
         }
         c.insert(pos, preamble);
     }
     if c.edits.is_empty() {
-        return Ok(Cow::Borrowed(source));
+        return Ok((Cow::Borrowed(source), None));
     }
-    Ok(Cow::Owned(apply_edits(source, c.edits)))
+    Ok((Cow::Owned(apply_edits(source, c.edits)), freeze_param))
+}
+
+fn pick_fresh_ident(source: &str, base: &str) -> String {
+    let mut p = base.to_owned();
+    let mut n = 0usize;
+    while source.contains(&p) {
+        p.clear();
+        write!(p, "{base}{n}_").ok();
+        n += 1;
+    }
+    p
 }
 
 fn esm_member(tmp: &str, name: &str) -> String {
@@ -214,16 +238,9 @@ impl<'s> Collector<'s> {
             id
         };
         let source = self.source;
-        let prefix = self.template_prefix.get_or_insert_with(|| {
-            let mut p = String::from("__rune_t");
-            let mut n = 0usize;
-            while source.contains(&p) {
-                p.clear();
-                write!(p, "__rune_t{n}_").ok();
-                n += 1;
-            }
-            p
-        });
+        let prefix = self
+            .template_prefix
+            .get_or_insert_with(|| pick_fresh_ident(source, "__rune_t"));
         format!("{prefix}{id}")
     }
 

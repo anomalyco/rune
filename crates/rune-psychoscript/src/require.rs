@@ -2,12 +2,12 @@
 //! and host-registered modules), `@self/...`, and relative `./...` / `../...`
 //! paths strictly confined inside the script's folder, with module caching and cycle detection.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::fmt;
 use std::rc::{Rc, Weak};
 
-use crate::bridge::{HostCtx, Key, Val, ValHandle};
+use crate::bridge::{DirectArgs, FnHandle, HostCtx, Key, Val, ValHandle};
 use rune_core::fx::FxHashMap;
 
 use crate::sources::Compiled;
@@ -47,12 +47,22 @@ enum CachedModule {
 #[derive(Default)]
 pub(crate) struct LoaderRef(pub(crate) Weak<ModuleLoader>);
 
+/// Native helper injected as a private 4th wrapper parameter for modules with hoisted static JSX
+/// prop templates. Calls `HostCtx::obj_freeze` directly so `Object.freeze` tampering, global
+/// mutation, and local `Object` / `__rune_freeze` shadowing cannot leave templates mutable.
+fn freeze_template(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Val, Val> {
+    let v = args.get(0);
+    ctx.obj_freeze(v);
+    Ok(v)
+}
+
 /// Per-VM module registry, cache (including failed loads), and cycle-detection stack.
 pub(crate) struct ModuleLoader {
     compiled: Compiled,
     builtins: Rc<RefCell<FxHashMap<String, ValHandle>>>,
     cache: RefCell<FxHashMap<String, CachedModule>>,
     loading: RefCell<Vec<String>>,
+    freeze_fn: Cell<Option<FnHandle>>,
 }
 
 impl ModuleLoader {
@@ -65,7 +75,19 @@ impl ModuleLoader {
             builtins,
             cache: RefCell::new(FxHashMap::default()),
             loading: RefCell::new(Vec::new()),
+            freeze_fn: Cell::new(None),
         })
+    }
+
+    fn get_freeze_fn(&self, ctx: &mut HostCtx<'_>) -> Val {
+        if let Some(h) = self.freeze_fn.get() {
+            return ctx.get_fn(h);
+        }
+        let f = ctx.new_static_fn("__rune_freeze", freeze_template);
+        if let Some(h) = ctx.pin_fn(f) {
+            self.freeze_fn.set(Some(h));
+        }
+        f
     }
 
     /// Creates a `require(specifier)` function scoped to `from_file` (e.g. `"views/row.js"`).
@@ -341,8 +363,12 @@ impl ModuleLoader {
             let req = self.make_require(ctx, path.to_owned());
             let exports_obj = ctx.new_object(4);
             let module_obj = ctx.new_object_with(&[(KEY_EXPORTS, exports_obj)]);
-            let returned =
-                ctx.call_fn_val(factory, Val::UNDEFINED, &[req, module_obj, exports_obj])?;
+            let freeze = self.get_freeze_fn(ctx);
+            let returned = ctx.call_fn_val(
+                factory,
+                Val::UNDEFINED,
+                &[req, module_obj, exports_obj, freeze],
+            )?;
             let result = if !returned.is_undefined() {
                 returned
             } else {
