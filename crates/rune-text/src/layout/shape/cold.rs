@@ -16,6 +16,8 @@ use super::*;
 
 #[path = "cold_ascii.rs"]
 mod ascii;
+#[path = "pre_trak.rs"]
+mod pre_trak;
 pub(crate) use ascii::printable_ascii_fully_covered_rune;
 
 type Spacings = [(Range<usize>, f32)];
@@ -560,10 +562,17 @@ impl TextSystem {
             analysis_mode,
             LINE_BREAK_CONFIG,
         );
+        let (pre_trak_eligible, pre_exact) = self.prepare_pre_trak(
+            scan, text, is_secret, first_tab, spans, &flat_styles, no_inline_extras, inline_boxes,
+            system, mono_style, base_trak, base_spacing, style, scale, fit, wrap_anywhere,
+            engine_lang, predicted_tracked, &sans_ids, &pua_stacks, &pua_routed, &span_ls,
+            &given_map, scratch, &mut arena, &trak_spacing,
+        );
+        let mut applied_pre_exact = !pre_exact.is_empty();
         build_into(
             layout, &mut self.engine_scratch, &self.font_state.fonts, &self.font_state.family_aliases,
             &mut arena, &mut engine_boxes, recycled_shaped,
-            BuildPass { exact: &[], weights: &weights, fits: &pre_fits, font_scales: &[], bold: &pre_bold, family_overrides: &[], mono_quant: &no_quant },
+            BuildPass { exact: &pre_exact, weights: &weights, fits: &pre_fits, font_scales: &[], bold: &pre_bold, family_overrides: &[], mono_quant: &no_quant },
         );
         let plain_ascii_clean = scan.is_ascii
             && spans.is_empty() && flat_styles.is_empty() && no_inline_extras
@@ -577,6 +586,7 @@ impl TextSystem {
             );
             let weight_corr = self.verify_weights(system, &weights, &weight_map, style, layout);
             if !weight_corr.is_empty() || !font_scales.is_empty() || !family_overrides.is_empty() {
+                applied_pre_exact = false;
                 weights.extend(weight_corr);
                 build_into(
                     layout, &mut self.engine_scratch, &self.font_state.fonts, &self.font_state.family_aliases,
@@ -603,30 +613,18 @@ impl TextSystem {
                 Vec::new()
             };
             if fits != pre_fits || bold != pre_bold {
+                applied_pre_exact = false;
                 build_into(
                     layout, &mut self.engine_scratch, &self.font_state.fonts, &self.font_state.family_aliases,
                     &mut arena, &mut engine_boxes, None,
                     BuildPass { exact: &[], weights: &weights, fits: &fits, font_scales: &font_scales, bold: &bold, family_overrides: &family_overrides, mono_quant: &no_quant },
                 );
             }
-            let can_skip_exact = span_ls.is_empty() && given_map.is_empty() && base_trak == 0.0 && scratch.zero_spacing.is_empty() && style.size > 0.0;
-            let mut exact = if can_skip_exact && !self.runs_need_exact_spacing(layout, base_spacing) {
-                Vec::new()
-            } else {
-                span_ls.exact_spacings(
-                    layout,
-                    &scratch.zero_spacing,
-                    style.tracking,
-                    scale,
-                    |at| given_map.get(at).map_or(base_spacing, |v| v.0),
-                    |face, sz| {
-                        let Some(trak) = font_trak(&mut self.font_state.traks, &face.blob, face.index) else { return 0.0 };
-                        let run_feats = self.face_family_features(&face.blob, face.index);
-                        let on = crate::fonts::family_features::resolve_tracked(run_feats.as_deref(), explicit_trak);
-                        trak_spacing(Some(trak), sz, on)
-                    },
-                )
-            };
+            let (mut exact, rebuild_exact) = self.resolve_exact_spacings(
+                layout, text.len(), &scratch.zero_spacing, style, base_trak, base_spacing, scale,
+                predicted_tracked, explicit_trak, &span_ls, &given_map, pre_trak_eligible,
+                applied_pre_exact, !font_scales.is_empty(), &pre_exact, &trak_spacing,
+            );
             if scan.may_have_guarded_symbol
                 && scale.is_finite()
                 && scale > 0.0
@@ -670,7 +668,7 @@ impl TextSystem {
                     );
                 }
             }
-            if !exact.is_empty() {
+            if !exact.is_empty() || rebuild_exact {
                 build_into(
                     layout, &mut self.engine_scratch, &self.font_state.fonts, &self.font_state.family_aliases,
                     &mut arena, &mut engine_boxes, None,
@@ -691,6 +689,9 @@ impl TextSystem {
                     );
                 }
             }
+        }
+        if pre_exact.capacity() > 0 {
+            self.engine_scratch.shaper.put_pre_trak_scratch(pre_exact);
         }
         self.request_on_demand_fonts(
             layout, text, style, spans, sans, mono,

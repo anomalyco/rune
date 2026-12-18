@@ -170,6 +170,9 @@ pub struct TextSystem {
     /// Incremented whenever [`Self::drop_shaped`] clears shaped caches so stale
     /// [`ParagraphLayout`]s are not reused.
     shaped_epoch: u64,
+    /// `shaped_epoch` in which an eligible simple paragraph with `base_trak == 0.0` last required
+    /// an exact-spacing retry; disarms implicitly whenever `shaped_epoch` advances.
+    pub(crate) fallback_trak_retry_epoch: Option<u64>,
     /// Inclusive epoch chain `(base, head)` connected solely by additive system fallback
     /// registrations; layouts built in `base..head` can be validated instead of rebuilt.
     pub(crate) fallback_chain: (u64, u64),

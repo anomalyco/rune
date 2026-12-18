@@ -92,6 +92,7 @@ pub struct Shaper {
     char_offsets_scratch: Vec<usize>,
     segments_scratch: Vec<window::ItemizedSegment>,
     box_splits_scratch: Vec<usize>,
+    pub(crate) pre_trak_scratch: Vec<(Range<usize>, f32)>,
     peak_buffer_chars: usize,
     harf_bytes_submitted: usize,
     pub ascii_fast_path: bool,
@@ -130,6 +131,7 @@ impl Shaper {
             char_offsets_scratch: Vec::new(),
             segments_scratch: Vec::new(),
             box_splits_scratch: Vec::new(),
+            pre_trak_scratch: Vec::new(),
             peak_buffer_chars: 0,
             harf_bytes_submitted: 0,
             ascii_fast_path: true,
@@ -202,6 +204,7 @@ impl Shaper {
         drop_vec(&mut self.char_offsets_scratch);
         drop_vec(&mut self.segments_scratch);
         drop_vec(&mut self.box_splits_scratch);
+        drop_vec(&mut self.pre_trak_scratch);
         self.sync_retained_bytes();
     }
 
@@ -230,6 +233,7 @@ impl Shaper {
             + self.char_offsets_scratch.capacity() * std::mem::size_of::<usize>()
             + self.segments_scratch.capacity() * std::mem::size_of::<window::ItemizedSegment>()
             + self.box_splits_scratch.capacity() * std::mem::size_of::<usize>()
+            + self.pre_trak_scratch.capacity() * std::mem::size_of::<(Range<usize>, f32)>()
             + unicode_buffer_bytes
     }
 

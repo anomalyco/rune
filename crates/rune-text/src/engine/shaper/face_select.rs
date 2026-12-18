@@ -3,13 +3,17 @@
 #![forbid(unsafe_code)]
 
 use std::cell::RefCell;
-use std::ops::ControlFlow;
+use std::ops::{ControlFlow, Range};
 
+use crate::fonts::blob::FontBlob;
 use crate::fonts::collection::{FaceInfo, FamilyId, FontCollection, matching};
 use crate::fonts::locale::{Attributes, Language, Script};
 
-use super::super::ascii_table::ASCII_START;
+use super::super::analyze::Analysis;
+use super::super::ascii_table::{ASCII_START, scan_plain_ascii};
+use super::super::spans::FlattenedSpans;
 use super::cluster_map::{Coverage, GraphemeCluster, SelectedFace};
+use super::{Shaper, window};
 
 /// Flat per-shape scratch cache of matched `(FamilyId, Attributes)` face slices, avoiding repeated
 /// `FontCollection` read-lock acquisitions and `visit_matching_faces` scans across clusters.
@@ -231,6 +235,178 @@ pub fn face_covers_ascii(face: &FaceInfo, used_mask: u128) -> bool {
         }
     }
     true
+}
+
+const PRE_TRAK_SCRATCH_CAP_LIMIT: usize = 256;
+
+impl Shaper {
+    /// Takes the reusable pre-selected exact-spacing scratch buffer for one cold layout pass.
+    #[inline]
+    pub(crate) fn take_pre_trak_scratch(&mut self) -> Vec<(Range<usize>, f32)> {
+        let mut buf = std::mem::take(&mut self.pre_trak_scratch);
+        buf.clear();
+        buf
+    }
+
+    /// Clears `buf` (capping retained capacity), stores it back on `Shaper`, and refreshes the
+    /// `rune.text.shaper` retained-byte counter if its capacity changed.
+    #[inline]
+    pub(crate) fn put_pre_trak_scratch(&mut self, mut buf: Vec<(Range<usize>, f32)>) {
+        buf.clear();
+        if buf.capacity() > PRE_TRAK_SCRATCH_CAP_LIMIT {
+            buf.shrink_to(PRE_TRAK_SCRATCH_CAP_LIMIT);
+        }
+        self.pre_trak_scratch = buf;
+        if self.retained_bytes() != self.last_reported_bytes {
+            self.sync_retained_bytes();
+        }
+    }
+
+    /// Dry-run of `(StyleRun × Script × BidiLevel)` itemization and grapheme-cluster face
+    /// selection over an already-computed [`Analysis`] (no inline boxes, no glyph shaping).
+    ///
+    /// Invokes `on_run(byte_range, font_size, blob, face_index)` in ascending logical order,
+    /// stopping and returning `false` on any missing face or `false` callback result.
+    pub(crate) fn select_face_runs(
+        &mut self,
+        text: &str,
+        analysis: &Analysis,
+        flattened: &FlattenedSpans<'_, '_>,
+        collection: &FontCollection,
+        mut on_run: impl FnMut(Range<usize>, f32, &FontBlob, u32) -> bool,
+    ) -> bool {
+        if text.is_empty() || flattened.styles.is_empty() {
+            return text.is_empty();
+        }
+        let prev_hint = self.ascii_font_hint.take();
+        self.face_buckets.begin_shape();
+        let mut segments = std::mem::take(&mut self.segments_scratch);
+        let mut box_splits = std::mem::take(&mut self.box_splits_scratch);
+        window::itemize_segments_into(
+            text,
+            0..text.len(),
+            analysis,
+            flattened,
+            &[],
+            &mut box_splits,
+            &mut segments,
+        );
+        let infos = analysis.char_info();
+        let mut ok = true;
+        for seg in &segments {
+            let style = &flattened.styles[seg.style_index as usize];
+            let byte_range = seg.byte_range.clone();
+            let char_range = seg.char_range.clone();
+            let seg_text = &text[byte_range.clone()];
+            let ascii_mask = (self.ascii_fast_path
+                && seg.bidi_level.is_ltr()
+                && seg.script == Script::from_bytes(*b"Latn")
+                && byte_range.len() == char_range.len())
+                .then(|| scan_plain_ascii(seg_text.as_bytes()))
+                .flatten();
+            if let Some(used_mask) = ascii_mask {
+                let uniform_font = !flattened.has_multiple_styles
+                    || flattened.char_style_indices[char_range.clone()]
+                        .iter()
+                        .all(|&si| flattened.styles[si as usize].same_font_query_as(style));
+                if uniform_font
+                    && let Some(matched) = self.select_ascii_face(collection, style, used_mask)
+                {
+                    if !on_run(
+                        byte_range,
+                        style.font_size,
+                        matched.face.blob(),
+                        matched.face.index(),
+                    ) {
+                        ok = false;
+                        break;
+                    }
+                    continue;
+                }
+            }
+            let mut char_offsets = std::mem::take(&mut self.char_offsets_scratch);
+            char_offsets.clear();
+            char_offsets.reserve(char_range.len() + 1);
+            for (rel_b, _) in seg_text.char_indices() {
+                char_offsets.push(byte_range.start + rel_b);
+            }
+            char_offsets.push(byte_range.end);
+
+            let (mut run_c_start, mut cur_face, mut c) = (0_usize, None::<SelectedFace>, 0_usize);
+            while c < char_range.len() {
+                let mut g_end = c + 1;
+                while g_end < char_range.len()
+                    && !infos[char_range.start + g_end].is_grapheme_start()
+                {
+                    g_end += 1;
+                }
+                let c_si = flattened.char_style_index(char_range.start + c);
+                let c_style = &flattened.styles[c_si as usize];
+                self.cluster_scratch.populate(
+                    text,
+                    infos,
+                    (char_range.start + c)..(char_range.start + g_end),
+                    char_offsets[c]..char_offsets[g_end],
+                );
+                let Some(next_face) = select_face_for_cluster_cached(
+                    collection,
+                    c_si,
+                    &c_style.families,
+                    c_style.families.explicit_len(),
+                    c_style.attributes(),
+                    seg.script,
+                    c_style.locale,
+                    &self.cluster_scratch,
+                    &mut self.family_scratch,
+                    &mut self.face_buckets,
+                ) else {
+                    ok = false;
+                    break;
+                };
+                match &cur_face {
+                    Some(prev)
+                        if prev.same_instance(&next_face)
+                            && prev.is_emoji == next_face.is_emoji => {}
+                    Some(_) => {
+                        let face = cur_face.take().unwrap();
+                        let rb = char_offsets[run_c_start]..char_offsets[c];
+                        let rs = flattened.char_style_index(char_range.start + run_c_start);
+                        let r_style = &flattened.styles[rs as usize];
+                        if !on_run(rb, r_style.font_size, face.face.blob(), face.face.index()) {
+                            ok = false;
+                            break;
+                        }
+                        run_c_start = c;
+                        cur_face = Some(next_face);
+                    }
+                    None => {
+                        run_c_start = c;
+                        cur_face = Some(next_face);
+                    }
+                }
+                c = g_end;
+            }
+            if ok && let Some(face) = cur_face {
+                let rb = char_offsets[run_c_start]..char_offsets[char_range.len()];
+                let rs = flattened.char_style_index(char_range.start + run_c_start);
+                let r_style = &flattened.styles[rs as usize];
+                if !on_run(rb, r_style.font_size, face.face.blob(), face.face.index()) {
+                    ok = false;
+                }
+            }
+            self.char_offsets_scratch = char_offsets;
+            if !ok {
+                break;
+            }
+        }
+        self.segments_scratch = segments;
+        self.box_splits_scratch = box_splits;
+        self.ascii_font_hint = prev_hint;
+        if self.retained_bytes() != self.last_reported_bytes {
+            self.sync_retained_bytes();
+        }
+        ok
+    }
 }
 
 #[cfg(test)]
