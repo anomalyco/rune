@@ -479,6 +479,18 @@ pub trait ApplicationHandler<T: 'static = ()> {
     fn memory_warning(&mut self, event_loop: &ActiveEventLoop) {
         let _ = event_loop;
     }
+
+    /// Emitted synchronously on macOS when pre-menu Command-Q interception is armed, before
+    /// AppKit's `NSMenu` handles the key equivalent. Return `true` to consume `Pressed`.
+    fn macos_quit_key(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WindowId,
+        phase: crate::platform::macos::QuitKeyPhase,
+    ) -> bool {
+        let _ = (event_loop, window_id, phase);
+        false
+    }
 }
 
 impl<A: ?Sized + ApplicationHandler<T>, T: 'static> ApplicationHandler<T> for &mut A {
@@ -508,6 +520,14 @@ impl<A: ?Sized + ApplicationHandler<T>, T: 'static> ApplicationHandler<T> for &m
     }
     fn memory_warning(&mut self, event_loop: &ActiveEventLoop) {
         (**self).memory_warning(event_loop);
+    }
+    fn macos_quit_key(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WindowId,
+        phase: crate::platform::macos::QuitKeyPhase,
+    ) -> bool {
+        (**self).macos_quit_key(event_loop, window_id, phase)
     }
 }
 

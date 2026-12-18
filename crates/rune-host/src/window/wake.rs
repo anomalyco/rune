@@ -255,6 +255,10 @@ use super::*;
     /// Asks `App::on_quit_request` / `App::on_quit_request_with_reason` inside a normal update
     /// transaction (overlays return None).
     fn quit_request_hook(&mut self, _event_loop: &ActiveEventLoop, _reason: crate::QuitReason) -> Option<crate::QuitResponse> { None }
+    /// Whether this live host has `App::on_quit_key` registered (overlays return false).
+    fn has_quit_key(&self) -> bool { false }
+    /// Runs `App::on_quit_key` inside a normal update transaction (overlays return None).
+    fn quit_key_hook(&mut self, _event_loop: &ActiveEventLoop, _event: crate::QuitKeyEvent) -> Option<crate::QuitKeyResponse> { None }
     /// The app starts to quit: runs `App::on_quit` (including in a window whose close ended the app).
     fn quit_hook(&mut self) {}
     /// Timeout registered via `App::on_quit_cleanup`, or `None` when this host has no cleanup hook.

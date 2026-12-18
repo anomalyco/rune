@@ -742,6 +742,17 @@ impl<T: Send + 'static> EventLoopBackend<T> for MacOsEventLoop<T> {
             Event::NewEvents(cause) => app_handler.new_events(active, cause),
             Event::Resumed => app_handler.resumed(active),
             Event::UserEvent(()) => {
+                if let Some((window_id, phase)) = super::quit_key::pop_pending() {
+                    let mut next = Some((window_id, phase));
+                    while let Some((wid, ph)) = next {
+                        let consumed = app_handler.macos_quit_key(active, wid, ph);
+                        if ph == crate::platform::macos::QuitKeyPhase::Pressed {
+                            super::quit_key::set_consumed(consumed);
+                        }
+                        next = super::quit_key::pop_pending();
+                    }
+                    return;
+                }
                 for user_ev in receiver.try_iter() {
                     app_handler.user_event(active, user_ev);
                 }

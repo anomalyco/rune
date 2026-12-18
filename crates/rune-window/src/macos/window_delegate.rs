@@ -167,6 +167,7 @@ unsafe extern "C-unwind" fn imp_did_resign_key(this: *mut AnyObject, _cmd: Sel, 
     // SAFETY: Valid `RuneWindowDelegate` receiver on the main thread.
     let d = unsafe { del_ref(this) };
     if let Some(d) = d {
+        super::quit_key::on_window_resign_key(d.id());
         d.view().reset_modifiers();
         d.queue_event(WindowEvent::Focused(false));
     }

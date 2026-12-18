@@ -70,6 +70,34 @@ impl Host {
         }
     }
 
+    /// Runs [`crate::App::on_quit_key`] inside a normal update transaction, flushes clipboard and
+    /// `Tx` shell requests, and schedules redraws/pending wakes (for hold or linger timers).
+    #[doc(hidden)]
+    pub fn quit_key_in_turn(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        event: crate::QuitKeyEvent,
+    ) -> Option<crate::QuitKeyResponse> {
+        if self.life.finished() || event_loop.exiting() {
+            return None;
+        }
+        let response = self.app.run_on_quit_key(event)?;
+        self.clipboard.flush_core(self.app.rt_mut());
+        self.shell(event_loop);
+        if !self.life.finished() && !event_loop.exiting() && !crate::quit::quitting() {
+            self.app.rt_mut().schedule_pending_wakes();
+            if let Some(w) = self.shown_win() {
+                if !self.life.covered() && !w.minimized() {
+                    w.request_redraw();
+                } else {
+                    self.covered_frame();
+                    self.shell(event_loop);
+                }
+            }
+        }
+        Some(response)
+    }
+
     /// Handles an OS application-level quit request on this host. Runs [`crate::App::on_quit_request`]
     /// inside a normal update transaction, applies any `Tx` shell requests (for example `Tx::quit`
     /// or `Tx::show_window`), and on `QuitResponse::Defer` requests a redraw (or covered frame /

@@ -24,6 +24,7 @@ use crate::window::shell_hooks::{OnOpenArgs, ShortcutsGuard};
     #[doc(hidden)] pub on_frame_drawn: Option<OnFrameDrawn<S>>,
     #[doc(hidden)] pub on_close_request: Option<fn(&mut S, &mut Tx) -> crate::CloseResponse>,
     #[doc(hidden)] pub on_quit_request: Option<crate::app::QuitRequestHook<S>>,
+    #[doc(hidden)] pub on_quit_key: Option<crate::app::QuitKeyHook<S>>,
     #[doc(hidden)] pub on_open_failed: Option<fn(&mut S, &str, &mut Tx)>,
     #[doc(hidden)] pub on_close: Option<fn(&mut S, &mut Tx)>,
     #[doc(hidden)] pub on_rest: Option<fn(&mut S, &mut Tx) -> bool>,
@@ -64,6 +65,7 @@ impl<S: 'static> TypedWindowApp<S> {
             on_frame_drawn,
             on_close_request: None,
             on_quit_request: None,
+            on_quit_key: None,
             on_open_failed: None,
             on_close: None,
             on_rest: None,
@@ -131,6 +133,7 @@ impl<S: 'static> TypedWindowApp<S> {
             on_frame_drawn: None,
             on_close_request: spec.on_close_request,
             on_quit_request: None,
+            on_quit_key: None,
             on_open_failed: spec.on_open_failed,
             on_close: spec.on_close,
             on_rest: None,
@@ -164,6 +167,7 @@ impl<S: 'static> TypedWindowApp<S> {
         let (on_close_request, on_quit_request, on_open_failed, on_close, on_rest, on_memory_warning, on_active_trim, on_reopen, on_power, on_clipboard_change, on_quit, on_quit_cleanup, keep_visible_during_quit_cleanup) = (
             app.on_close_request, app.on_quit_request, app.on_open_failed, app.on_close, app.on_rest, app.on_memory_warning, app.on_active_trim, app.on_reopen, app.on_power, app.on_clipboard_change, app.on_quit, app.on_quit_cleanup, app.keep_visible_during_quit_cleanup,
         );
+        let on_quit_key = app.on_quit_key;
         let on_open_args = app.on_open_args.take();
         let on_spotlight_open = app.on_spotlight_open.take();
         let on_share = app.on_share.take();
@@ -191,7 +195,7 @@ impl<S: 'static> TypedWindowApp<S> {
         };
         let turn_scope = rt.take_turn_scope();
         Self {
-            rt, shared, shared_waker: waker, shared_defaults: Some(shared_defaults), comp, on_frame_drawn: None, on_close_request, on_quit_request, on_open_failed, on_close, on_rest, on_memory_warning, on_active_trim, on_quit, on_quit_cleanup, keep_visible_during_quit_cleanup, on_reopen, on_power, on_clipboard_change, on_open_args, on_spotlight_open, on_share, on_services, on_window_event, on_geometry, on_placement, on_edr, turn_scope, turn_scope_key: None,
+            rt, shared, shared_waker: waker, shared_defaults: Some(shared_defaults), comp, on_frame_drawn: None, on_close_request, on_quit_request, on_quit_key, on_open_failed, on_close, on_rest, on_memory_warning, on_active_trim, on_quit, on_quit_cleanup, keep_visible_during_quit_cleanup, on_reopen, on_power, on_clipboard_change, on_open_args, on_spotlight_open, on_share, on_services, on_window_event, on_geometry, on_placement, on_edr, turn_scope, turn_scope_key: None,
             keep_layout, kept_layout: layout_seed,
             #[cfg(all(debug_assertions, not(target_os = "android")))]
             dev_state,
@@ -282,6 +286,19 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
 
     fn has_quit_request(&self) -> bool {
         self.on_quit_request.is_some()
+    }
+
+    fn has_quit_key(&self) -> bool {
+        self.on_quit_key.is_some()
+    }
+
+    fn run_on_quit_key(&mut self, event: crate::QuitKeyEvent) -> Option<crate::QuitKeyResponse> {
+        let hook = self.on_quit_key?;
+        let mut response = crate::QuitKeyResponse::PassThrough;
+        self.rt.update(|s, tx| {
+            response = hook(s, event, tx);
+        });
+        Some(response)
     }
 
     fn run_on_quit_request(&mut self, reason: crate::QuitReason) -> Option<crate::QuitResponse> {

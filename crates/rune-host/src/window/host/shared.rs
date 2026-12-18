@@ -233,6 +233,7 @@ impl Host {
             on_frame_drawn,
             on_close_request,
             on_quit_request: None,
+            on_quit_key: None,
             on_open_failed,
             on_close,
             on_rest: None,

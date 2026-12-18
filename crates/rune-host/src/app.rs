@@ -68,7 +68,7 @@ pub use frame_sink::{
 };
 pub use handle::AppHandle;
 pub use hooks::CloseResponse;
-pub use quit_request::QuitResponse;
+pub use quit_request::{QuitKeyEvent, QuitKeyResponse, QuitResponse};
 pub use remote_notification::{RemoteNotificationCompletion, RemoteNotificationFetchResult};
 pub use saved_state::{MAX_SAVED_STATE_BYTES, SavedState, SavedStateRuntime};
 pub use service::ServiceInput;
@@ -110,7 +110,7 @@ use app_args::{app_id_in, set_app_id_in};
 #[cfg(any(debug_assertions, test, feature = "test-hooks"))]
 #[doc(hidden)] pub use dev_state::DevState;
 #[doc(hidden)] pub use hooks::TurnScope;
-#[doc(hidden)] pub use quit_request::{QuitCleanupHook, QuitRequestHook};
+#[doc(hidden)] pub use quit_request::{QuitCleanupHook, QuitKeyHook, QuitRequestHook};
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)] pub use requests::window_request_order;
 #[doc(hidden)] pub use requests::{Activation, HandleQuitConsent, QuitDecisionCallback, Shared, SharedCore, WindowRequest, WindowRequests};
@@ -168,6 +168,7 @@ pub struct App<S: 'static> {
     #[doc(hidden)] pub keep_running: bool,
     #[doc(hidden)] pub on_close_request: Option<fn(&mut S, &mut Tx) -> CloseResponse>,
     #[doc(hidden)] pub on_quit_request: Option<QuitRequestHook<S>>,
+    #[doc(hidden)] pub on_quit_key: Option<QuitKeyHook<S>>,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[doc(hidden)] pub on_open_failed: Option<fn(&mut S, &str, &mut Tx)>,
     #[doc(hidden)] pub on_close: Option<fn(&mut S, &mut Tx)>,
@@ -356,6 +357,7 @@ impl<S: 'static> App<S> {
             keep_running: false,
             on_close_request: None,
             on_quit_request: None,
+            on_quit_key: None,
             on_open_failed: None,
             on_close: None,
             on_quit: None,

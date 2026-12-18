@@ -12,13 +12,13 @@
 use std::sync::Arc;
 
 use super::headless::{HeadlessSecondaryOps, HeadlessSharedExt};
-use crate::app::{QuitCleanupHook, QuitRequestHook};
+use crate::app::{QuitCleanupHook, QuitKeyHook, QuitRequestHook};
 use crate::el::Shell;
 use crate::quit::cleanup::CleanupBarrier;
 use crate::quit::{ScopedQuit, with_scoped_quit};
 use crate::runtime::Runtime;
 use crate::runtime::driver::HeadlessLifecycleDriver;
-use crate::{CloseResponse, QuitCleanupStatus, QuitReason, QuitResponse, Tx};
+use crate::{CloseResponse, QuitCleanupStatus, QuitKeyEvent, QuitKeyResponse, QuitReason, QuitResponse, Tx};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)] pub enum HeadlessCleanupOutcome {
@@ -116,6 +116,7 @@ impl HeadlessQuitCleanup {
 #[doc(hidden)] pub struct HeadlessLifecycle<S: 'static> {
     #[doc(hidden)] pub on_close_request: Option<fn(&mut S, &mut Tx) -> CloseResponse>,
     #[doc(hidden)] pub on_quit_request: Option<QuitRequestHook<S>>,
+    #[doc(hidden)] pub on_quit_key: Option<QuitKeyHook<S>>,
     #[doc(hidden)] pub on_close: Option<fn(&mut S, &mut Tx)>,
     #[doc(hidden)] pub on_quit: Option<fn(&mut S, &mut Tx)>,
     #[doc(hidden)] pub on_quit_cleanup: Option<QuitCleanupHook<S>>,
@@ -132,6 +133,7 @@ impl<S: 'static> Default for HeadlessLifecycle<S> {
         Self {
             on_close_request: None,
             on_quit_request: None,
+            on_quit_key: None,
             on_close: None,
             on_quit: None,
             on_quit_cleanup: None,
@@ -196,6 +198,11 @@ impl<S: 'static> HeadlessLifecycleDriver<S> for HeadlessLifecycle<S> {
         HeadlessLifecycleExt::request_quit(rt, reason)
     }
 
+    fn quit_key(self: Box<Self>, rt: &mut Runtime<S>, event: QuitKeyEvent) -> QuitKeyResponse {
+        rt.hooks.headless_lifecycle = Some(self);
+        HeadlessLifecycleExt::quit_key(rt, event)
+    }
+
     fn poll_quit_cleanup(self: Box<Self>, rt: &mut Runtime<S>) {
         let waiting = self.quit_cleanup.is_waiting();
         rt.hooks.headless_lifecycle = Some(self);
@@ -218,6 +225,7 @@ impl<S: 'static> HeadlessLifecycleDriver<S> for HeadlessLifecycle<S> {
 #[doc(hidden)] pub trait HeadlessLifecycleExt<S: 'static> {
     fn request_close(&mut self) -> CloseResponse;
     fn request_quit(&mut self, reason: QuitReason) -> QuitResponse;
+    fn quit_key(&mut self, event: QuitKeyEvent) -> QuitKeyResponse;
 }
 
 #[doc(hidden)] pub trait HeadlessLifecyclePriv<S: 'static> {
@@ -315,6 +323,21 @@ impl<S: 'static> HeadlessLifecycleExt<S> for Runtime<S> {
     /// (except [`QuitReason::SessionEnd`] arriving during an active wait, which cuts cleanup short
     /// and closes remaining windows immediately). Calling `request_quit` on a secondary runtime
     /// lent to [`Self::with_window`] is a no-op returning [`QuitResponse::Defer`].
+    fn quit_key(&mut self, event: QuitKeyEvent) -> QuitKeyResponse {
+        if self.is_lent_secondary_window() || self.quitted() {
+            return QuitKeyResponse::PassThrough;
+        }
+        let Some(hook) = self.lifecycle_ref().and_then(|l| l.on_quit_key) else {
+            return QuitKeyResponse::PassThrough;
+        };
+        let mut decision = QuitKeyResponse::PassThrough;
+        self.update(|s, tx| {
+            decision = hook(s, event, tx);
+        });
+        self.schedule_pending_wakes();
+        decision
+    }
+
     fn request_quit(&mut self, reason: QuitReason) -> QuitResponse {
         if self.is_lent_secondary_window() {
             return QuitResponse::Defer;

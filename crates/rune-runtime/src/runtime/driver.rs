@@ -15,7 +15,7 @@ use rune_core::time::SystemTime;
 use rune_el::QuitReason;
 use rune_el::playground::Request;
 use rune_el::runtime_pods::app::CloseResponse;
-use rune_el::runtime_pods::quit::{QuitCleanupStatus, QuitResponse};
+use rune_el::runtime_pods::quit::{QuitCleanupStatus, QuitKeyEvent, QuitKeyResponse, QuitResponse};
 
 use super::{Cx, El, Ime, KeyEvent, Runtime, Tx, cx, handler_state, handler_state_ref};
 #[cfg(any(feature = "devtools", any(test, feature = "test-helpers")))]
@@ -116,6 +116,7 @@ use crate::states::{States, StatesRef};
     fn quit_cleanup_deadline(&self) -> Option<f64>;
     fn request_close(self: Box<Self>, rt: &mut Runtime<S>) -> CloseResponse;
     fn request_quit(self: Box<Self>, rt: &mut Runtime<S>, reason: QuitReason) -> QuitResponse;
+    fn quit_key(self: Box<Self>, rt: &mut Runtime<S>, event: QuitKeyEvent) -> QuitKeyResponse;
     fn poll_quit_cleanup(self: Box<Self>, rt: &mut Runtime<S>);
     fn run_on_ready(self: Box<Self>, rt: &mut Runtime<S>);
 }

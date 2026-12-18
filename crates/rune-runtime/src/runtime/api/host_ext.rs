@@ -13,7 +13,7 @@ use rune_el::look_up::{LookUpAnchor, LookUpRequest, PendingLookUp};
 use rune_el::open_path::{OpenPathError, OpenWithCallback, OpenWithReply, OpenWithRequest};
 use rune_el::open_path::{OpenWithCall, PathRequest};
 use rune_el::runtime_pods::app::CloseResponse;
-use rune_el::runtime_pods::quit::{QuitCleanupStatus, QuitResponse};
+use rune_el::runtime_pods::quit::{QuitCleanupStatus, QuitKeyEvent, QuitKeyResponse, QuitResponse};
 use rune_el::runtime_pods::system_material::MaterialDraw;
 use rune_el::web_image::WebImageDraw;
 
@@ -569,6 +569,23 @@ impl<S: 'static> Runtime<S> {
         lifecycle.request_quit(self, reason)
     }
 
+    /// Runs `App::on_quit_key` for a synthetic macOS pre-menu `⌘Q` event in a headless runtime.
+    ///
+    /// Returns [`QuitKeyResponse::PassThrough`] when no hook is registered, after the runtime has
+    /// quitted, or on a lent secondary window.
+    #[inline(always)]
+    pub fn quit_key(&mut self, event: QuitKeyEvent) -> QuitKeyResponse {
+        if self.hooks.shared_windows.as_deref().is_some_and(|s| s.is_secondary()) {
+            return QuitKeyResponse::PassThrough;
+        }
+        let lifecycle: Box<dyn HeadlessLifecycleDriver<S>> =
+            match self.hooks.headless_lifecycle.take() {
+                Some(lifecycle) => lifecycle,
+                None => Box::<StandaloneHeadlessLifecycle>::default(),
+            };
+        lifecycle.quit_key(self, event)
+    }
+
     /// Returns the active virtual-clock deadline for an in-progress headless
     /// [`App::on_quit_cleanup`](crate::App::on_quit_cleanup) phase, or `None` when idle/done.
     #[inline(always)]
@@ -680,6 +697,11 @@ impl<S: 'static> HeadlessLifecycleDriver<S> for StandaloneHeadlessLifecycle {
         wind_down_standalone_runtime(rt);
         rt.drain_headless_shared_windows();
         CloseResponse::Close
+    }
+
+    fn quit_key(self: Box<Self>, rt: &mut Runtime<S>, _event: QuitKeyEvent) -> QuitKeyResponse {
+        rt.hooks.headless_lifecycle = Some(self);
+        QuitKeyResponse::PassThrough
     }
 
     fn request_quit(self: Box<Self>, rt: &mut Runtime<S>, reason: QuitReason) -> QuitResponse {
