@@ -307,7 +307,7 @@ rune-theme-opencode = { path = "themes/opencode" }
 bytemuck = { version = "1.25", features = ["min_const_generics"] }
 js-sys = "0.3"
 libc = "0.2.191"
-psychoscript = { git = "https://github.com/anomalyco/psychoscript", rev = "4afd35dcbc47fad83a18cbe259e9de957f16a6f7", default-features = false }
+psychoscript = { git = "https://github.com/anomalyco/psychoscript", rev = "8e22e3f360341c831c7483b6fa3589da310fd180", default-features = false }
 raw-window-handle = "0.6"
 serde = "1"
 serde_json = "1"
