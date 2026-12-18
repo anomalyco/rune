@@ -116,8 +116,8 @@ trait AsChord { fn as_chord(&self) -> Option<&Shortcut>; }
 impl AsChord for Shortcut { fn as_chord(&self) -> Option<&Shortcut> { Some(self) } }
 impl AsChord for Trigger { fn as_chord(&self) -> Option<&Shortcut> { match self { Self::Chord(s) => Some(s), Self::DoublePress(_) => None } } }
 
-fn claims<T: AsChord>(native: &Mutex<Vec<(ShortcutId, T, &'static str)>>) -> Vec<(u32, &'static str)> {
-    native.lock().unwrap().iter().filter(|(_, s, _)| s.as_chord().is_some_and(|c| CHORDS.contains(c))).map(|(id, _, title)| (id.0, *title)).collect()
+fn claims<T: AsChord, S: AsRef<str>>(native: &Mutex<Vec<(ShortcutId, T, S)>>) -> Vec<(u32, String)> {
+    native.lock().unwrap().iter().filter(|(_, s, _)| s.as_chord().is_some_and(|c| CHORDS.contains(c))).map(|(id, _, title)| (id.0, title.as_ref().to_owned())).collect()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -184,7 +184,7 @@ fn new_engine(title: &'static str, start: Start) -> Engine {
         Start::NoBackend => Bindings::Disconnected,
         Start::EmptyBackend => Bindings::Connected { native: Box::new(Scripted(Side::New)) as NativeBackend, registrations: HashMap::new() },
     };
-    Engine { title, wayland: true, sink: Arc::new(|_, _, _| {}), connect: connect_new, bindings }
+    Engine { title: title.into(), wayland: true, sink: Arc::new(|_, _, _| {}), connect: connect_new, bindings }
 }
 
 /// Whether a backend is connected, and the sorted registrations.
@@ -354,7 +354,7 @@ const OWNER_WITHOUT_GRAB: &str = "an owner is on record for a chord no live engi
 const WAKE_LETS_GO: &str = "a call in its wake no longer keeps the engine's claims";
 const STALE_CLOSE_KEEPS: &str = "a replaced host's close left the newer host's engine and handlers";
 
-fn overlap_claims<T: AsChord>(native: &Mutex<Vec<(ShortcutId, T, &'static str)>>) -> Vec<u32> {
+fn overlap_claims<T: AsChord, S>(native: &Mutex<Vec<(ShortcutId, T, S)>>) -> Vec<u32> {
     let mut claims: Vec<_> = native.lock().unwrap().iter().filter(|(_, s, _)| s.as_chord() == Some(&*OVERLAP_CHORD)).map(|(id, ..)| id.0).collect();
     claims.sort();
     claims

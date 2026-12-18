@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::Mutex};
+use std::{borrow::Cow, collections::HashMap, sync::Mutex};
 
 use super::{Connect, system_owner_via_hook};
 use super::machine::{BindEffect, BindEvent, Bindings, step_bindings};
@@ -8,10 +8,10 @@ use crate::shortcuts::{
 
 /// Every App's native registrations in this process, with the App's title, so a conflict
 /// between two Apps can name its owner. Headless registrations stay out of it.
-#[doc(hidden)] pub static NATIVE: Mutex<Vec<(ShortcutId, Trigger, &'static str)>> = Mutex::new(Vec::new());
+#[doc(hidden)] pub static NATIVE: Mutex<Vec<(ShortcutId, Trigger, Cow<'static, str>)>> = Mutex::new(Vec::new());
 
 #[doc(hidden)] pub struct Engine {
-    #[doc(hidden)] pub title: &'static str,
+    #[doc(hidden)] pub title: Cow<'static, str>,
     #[doc(hidden)] pub wayland: bool,
     #[doc(hidden)] pub sink: Sink,
     #[doc(hidden)] pub connect: Connect,
@@ -103,11 +103,11 @@ impl Engine {
     /// Who holds `shortcut`: this App, another App in this process, or the platform.
     /// Headless engines answer only for their own virtual registrations.
     #[doc(hidden)] pub fn owner(&self, shortcut: &Shortcut) -> Option<String> {
-        if self.bindings.find(shortcut).is_some() { return Some(self.title.into()); }
+        if self.bindings.find(shortcut).is_some() { return Some(self.title.as_ref().to_owned()); }
         if matches!(self.bindings, Bindings::Virtual(_)) { return None; }
         let other = NATIVE.lock().unwrap().iter()
             .find(|(_, trigger, _)| matches!(trigger, Trigger::Chord(s) if s == shortcut))
-            .map(|(.., title)| (*title).into());
+            .map(|(.., title)| title.as_ref().to_owned());
         other.or_else(|| system_owner_via_hook(shortcut))
     }
 
@@ -144,7 +144,7 @@ impl Engine {
                     Ok(()) => self.apply(BindEvent::Unbound(id), details),
                     Err(error) => Err(error),
                 },
-                BindEffect::Claim { id, trigger } => NATIVE.lock().unwrap().push((id, trigger, self.title)),
+                BindEffect::Claim { id, trigger } => NATIVE.lock().unwrap().push((id, trigger, self.title.clone())),
                 BindEffect::Disclaim(id) => NATIVE.lock().unwrap().retain(|(native, ..)| *native != id),
                 BindEffect::DisclaimAll(registrations) => NATIVE.lock().unwrap().retain(|(id, ..)| !registrations.contains_key(id)),
                 // Drop the connection/listener when the last registration goes away.

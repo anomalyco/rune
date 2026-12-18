@@ -397,7 +397,7 @@ impl Guard {
         make_sink: &mut dyn FnMut(u64, Waker, Weak<()>) -> Sink,
     ) -> Attaching {
         let control = core.control.clone();
-        let title = core.title.get().copied().unwrap_or_default();
+        let title = core.title.get().cloned().unwrap_or_default();
         let bindings = if headless { Bindings::Virtual(HashMap::new()) } else { Bindings::Disconnected };
         let live = Arc::new(());
         // Everything below wakes the host through this, so its close ends them all.

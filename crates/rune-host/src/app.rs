@@ -327,7 +327,7 @@ impl<S: 'static> App<S> {
             rune_core::render_used::mark_layer_isolation();
         }
         let shared: Arc<Shared<S>> = Arc::default();
-        shared.shortcuts.named(spec.title);
+        shared.shortcuts.named(spec.title.clone());
         App {
             spec,
             chrome: Chrome::DEFAULT,

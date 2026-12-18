@@ -758,7 +758,7 @@ fn app_spec_struct_literals_and_fn_pointer_init_remain_compatible() {
     fn view(_: &u32, _: &mut Cx<u32>) -> El { el() }
 
     let full = AppSpec {
-        title: "Literal",
+        title: "Literal".into(),
         size: (320.0, 200.0),
         min_size: Some((160.0, 120.0)),
         init: make_state,

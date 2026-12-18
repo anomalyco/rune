@@ -35,7 +35,7 @@ use super::{AppSpec, RuntimeConfig};
     rt.poll = spec.poll;
     rt.on_key = spec.on_key;
     rt.core_mut().enable_motion_needs_cause();
-    rt.host.window_title.start(spec.title);
+    rt.host.window_title.start(&spec.title);
     // The capture presets (`RUNE_CONTRAST`, `RUNE_INCREASE_CONTRAST`,
     // `RUNE_REDUCE_TRANSPARENCY`, `RUNE_TEXT_SCALE`), never the machine's own settings, so a
     // headless snap shows an app in a contrast theme, under Increase Contrast / Reduce
