@@ -1,19 +1,16 @@
 //! Fixed-slot 8-digit keypad buffer for local civil dates (`DD/MM/YYYY`, `MM/DD/YYYY`,
 //! `YYYY-MM-DD`).
 
-use rune_headless::{DateOrder, DateSegment, DateValue};
+use crate::date_time::{DateOrder, DateSegment, DateValue, MAX_YEAR, MIN_YEAR};
 
 use super::entry::{PadEntryOutcome, PadKey};
-
-pub(super) const MIN_YEAR: i32 = 1;
-pub(super) const MAX_YEAR: i32 = 9999;
 
 /// Fixed-slot 8-digit buffer for keypad date entry (`DD/MM/YYYY`, `MM/DD/YYYY`, or `YYYY-MM-DD`).
 ///
 /// Rejects digits that cannot lead to any valid proleptic Gregorian [`DateValue`] within
 /// `[min, max]` (including leap-year Feb 29 rules in every [`DateOrder`] layout), steps Backspace
 /// backwards across segment boundaries one digit at a time, and exposes [`Self::disabled_digit`]
-/// / [`Self::disabled_digits`] for greying out impossible keys on a [`super::NumberPad`].
+/// / [`Self::disabled_digits`] for greying out impossible keys on a numeric keypad.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DatePadBuffer {
     order: DateOrder,

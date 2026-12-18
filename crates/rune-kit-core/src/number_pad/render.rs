@@ -11,9 +11,10 @@ use rune::{
 
 use crate::{ButtonVariant, ControlSize, Kit, State};
 
-use super::entry::{PadKey, key_event_to_pad_key};
-use super::state::{NumberPadHoldConfig, NumberPadState};
-use super::{PadActionPlacement, PadAppearance};
+use super::{
+    NumberPadHoldConfig, NumberPadState, PadActionPlacement, PadAppearance, PadKey,
+    key_event_to_pad_key,
+};
 use key::build_key;
 
 /// Default press scale factor (`0.97`, matching a subtle tactile sink without shifting layout).

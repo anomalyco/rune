@@ -4,9 +4,7 @@ use std::borrow::Cow;
 
 use super::{PadMetrics, RenderSpec};
 use crate::controls::actions::BorrowedButtonSkin;
-use crate::number_pad::PadAppearance;
-use crate::number_pad::entry::PadKey;
-use crate::number_pad::state::BackspaceHold;
+use crate::number_pad::{BackspaceHold, PadAppearance, PadKey};
 use crate::{ButtonVariant, Kit, State};
 use rune::{
     Anim, Color, Cursor, Drag, DragHandler, Easing, El, Icon, Phase, Shadow, Spring, Tx, TxHandler,

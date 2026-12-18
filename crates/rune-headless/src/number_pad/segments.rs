@@ -1,15 +1,11 @@
 //! Disabled-digit helpers for driving existing [`DateFieldState`], [`TimeFieldState`], and
-//! [`DateTimeFieldState`] controls with a focus-routed [`super::NumberPad`].
+//! [`DateTimeFieldState`] controls with a focus-routed numeric keypad.
 
-use rune_headless::{
-    DateFieldState, DateSegment, DateTimeFieldState, DateTimeSegment, DateTimeValue, DateValue,
-    HourCycle, SegmentEditPhase, TimeFieldState, TimeSegment, TimeValue,
+use crate::date_time::{
+    DEFAULT_STEP_YEAR, DateFieldState, DateSegment, DateTimeFieldState, DateTimeSegment,
+    DateTimeValue, DateValue, HourCycle, MAX_YEAR, MIN_YEAR, SegmentEditPhase, TimeFieldState,
+    TimeSegment, TimeValue,
 };
-
-use super::date::{MAX_YEAR, MIN_YEAR};
-
-/// Mirrors `rune_headless::date_time::slots::DEFAULT_STEP_YEAR` when the year slot is empty.
-const UNKNOWN_YEAR_REF: i32 = 2026;
 
 #[derive(Clone, Copy)]
 struct DateDraft {
@@ -56,10 +52,17 @@ pub fn date_time_disabled_digits(
     min: Option<DateTimeValue>,
     max: Option<DateTimeValue>,
 ) -> [bool; 10] {
+    let phase = state.phase();
+    if matches!(phase, SegmentEditPhase::Idle) {
+        return [false; 10];
+    }
+    if min.zip(max).is_some_and(|(lo, hi)| lo > hi) {
+        return [true; 10];
+    }
     let date_draft = DateDraft { year: state.year(), month: state.month() };
     let ts = state.time_state();
     let time_draft = TimeDraft { hour: ts.hour(), minute: ts.minute(), is_pm: ts.is_pm() };
-    match state.phase() {
+    match phase {
         SegmentEditPhase::Idle => [false; 10],
         SegmentEditPhase::Focused { segment: DateTimeSegment::Date(seg) }
         | SegmentEditPhase::AutoAdvanced { segment: DateTimeSegment::Date(seg) } => {
@@ -149,7 +152,7 @@ fn date_phase_disabled_digits(
             let max_in_month = draft
                 .month
                 .map_or(31, |m| {
-                    DateValue::days_in_month(draft.year.unwrap_or(UNKNOWN_YEAR_REF), m)
+                    DateValue::days_in_month(draft.year.unwrap_or(DEFAULT_STEP_YEAR), m)
                 })
                 .max(28);
             let lo = match (draft.year, draft.month, min) {
@@ -276,7 +279,7 @@ fn h12_hour_disabled_mask(
     mask
 }
 
-/// Evaluates [`rune_headless::step_segment_phase`]'s digit reachability for one segment.
+/// Evaluates [`crate::date_time::step_segment_phase`]'s digit reachability for one segment.
 fn segment_disabled_mask(buf: u32, typed: u8, max_digits: u8, lo: u32, hi: u32) -> [bool; 10] {
     let mut mask = [true; 10];
     if lo > hi || typed >= max_digits {

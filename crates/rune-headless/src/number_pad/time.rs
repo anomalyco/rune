@@ -1,12 +1,12 @@
 //! Fixed-slot keypad buffers for local civil times (`HH:MM`, `HH:MM:SS`) and combined
 //! date-times.
 
-use rune_headless::{DateOrder, DateTimeSegment, DateTimeValue, HourCycle, TimeSegment, TimeValue};
+use crate::date_time::{
+    DateOrder, DateTimeSegment, DateTimeValue, HourCycle, SECONDS_PER_DAY, TimeSegment, TimeValue,
+};
 
 use super::date::{DatePadBuffer, matches_two_digit};
 use super::entry::{PadEntryOutcome, PadKey};
-
-const SECONDS_PER_DAY: u32 = 86_400;
 
 fn disabled_digits_mask(mut is_disabled: impl FnMut(u8) -> bool) -> [bool; 10] {
     std::array::from_fn(|d| is_disabled(d as u8))

@@ -1,4 +1,4 @@
-//! Deterministic app-clock hold/repeat state machine for [`super::NumberPad`]'s Backspace key.
+//! Deterministic app-clock hold/repeat state machine for a numeric keypad's Backspace key.
 //!
 //! Uses [`rune::Tx::clock`] and [`rune::Tx::wake_at`] with zero wall-clock calls.
 
@@ -19,7 +19,7 @@ pub const DEFAULT_REPEAT_DELAY: f64 = 0.40;
 /// Default repeat interval (seconds) between repeated [`PadKey::Backspace`] emissions.
 pub const DEFAULT_REPEAT_INTERVAL: f64 = 0.08;
 
-/// Behaviour when holding down the Backspace (`⌫`) key on a stateful [`super::NumberPad`].
+/// Behaviour when holding down the Backspace (`⌫`) key on a stateful numeric keypad.
 ///
 /// Defaults to [`Self::Clear`] (long-press clears the draft) so holding Backspace has a single
 /// unambiguous meaning; opt into [`Self::Repeat`] for key-repeat deletion or [`Self::Off`] for
@@ -106,10 +106,9 @@ pub enum NumberPadEffect {
 
 /// Optional app-owned state machine for timed Backspace long-press clear or hold-to-repeat.
 ///
-/// Tap-only [`super::NumberPad`] instances require no state at all. To enable hold gestures, store
-/// a `NumberPadState` in app state, attach it with [`super::NumberPad::hold_state`], and call
-/// [`Self::poll`] (or [`Self::poll_with_wake`]) in your window's `poll` hook to dispatch any
-/// emitted [`PadKey`] events.
+/// Tap-only numeric keypads require no state at all. To enable hold gestures, store a
+/// `NumberPadState` in app state and call [`Self::poll`] (or [`Self::poll_with_wake`]) in your
+/// window's `poll` hook to dispatch any emitted [`PadKey`] events.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NumberPadState {
     seq: Seq,

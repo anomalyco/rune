@@ -5,14 +5,11 @@ use std::rc::Rc;
 use rune::{StateAccess, Tx, TxHandler};
 use rune_headless::{DateTimeValue, DateValue, TimeValue};
 
-use super::date::DatePadBuffer;
-use super::entry::{
-    NumericEntryConfig, PadEntryOutcome, PadKey, StringEditOutcome, apply_pad_key_to_string,
-    pad_key_to_key_event,
-};
 use super::render::KeyDispatchFn;
-use super::time::{DateTimePadBuffer, TimePadBuffer};
-use super::NumberPadHaptics;
+use super::{
+    DatePadBuffer, DateTimePadBuffer, NumberPadHaptics, NumericEntryConfig, PadEntryOutcome,
+    PadKey, StringEditOutcome, TimePadBuffer, apply_pad_key_to_string, pad_key_to_key_event,
+};
 
 pub(super) type StringLens = Rc<dyn for<'a> Fn(StateAccess<'a>) -> Option<&'a mut String>>;
 pub(super) type DateLens = Rc<dyn for<'a> Fn(StateAccess<'a>) -> Option<&'a mut DatePadBuffer>>;

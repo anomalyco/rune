@@ -1,8 +1,8 @@
-//! Key model, string numeric editing helpers, and keyboard translation for [`super::NumberPad`].
+//! Key model, string numeric editing helpers, and keyboard translation for numeric keypads.
 
 use rune::{Key, KeyEvent, Mods};
 
-/// A single key on a [`super::NumberPad`].
+/// A single key on a numeric keypad.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PadKey {
     /// Decimal digit `0..=9`. Values above `9` are rejected by numeric entry helpers and ignored
@@ -152,7 +152,7 @@ pub enum StringEditOutcome {
     Noop,
 }
 
-/// Editing rules for [`apply_pad_key_to_string`] and [`super::NumberPad::bind`].
+/// Editing rules for [`apply_pad_key_to_string`] and string-bound numeric keypads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NumericEntryConfig {
     /// Optional maximum character count (counting Unicode scalar values).
@@ -303,7 +303,7 @@ pub fn pad_key_to_key_event(key: PadKey, decimal_separator: &str) -> Option<KeyE
     Some(KeyEvent { key, mods: Mods::default() })
 }
 
-/// Maps a hardware [`KeyEvent`] directed at a focused [`super::NumberPad`] to its corresponding
+/// Maps a hardware [`KeyEvent`] directed at a focused numeric keypad to its corresponding
 /// [`PadKey`], ignoring modified shortcuts (`cmd`, `ctrl`, `alt`, `logo`).
 pub fn key_event_to_pad_key(ev: &KeyEvent, decimal_separator: &str) -> Option<PadKey> {
     if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo {
