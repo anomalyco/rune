@@ -502,13 +502,14 @@ pub(crate) enum Interface {
     Accessible = 1 << 0, Action = 1 << 1, Application = 1 << 2, Component = 1 << 3,
     Document = 1 << 4, EditableText = 1 << 5, Hyperlink = 1 << 6, Image = 1 << 7,
     Selection = 1 << 8, TableCell = 1 << 9, Text = 1 << 10, Value = 1 << 11, Table = 1 << 12,
+    Hypertext = 1 << 13,
 }
 
 impl Interface {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 14] = [
         Self::Accessible, Self::Action, Self::Application, Self::Component, Self::Document,
-        Self::EditableText, Self::Hyperlink, Self::Image, Self::Selection, Self::Table,
-        Self::TableCell, Self::Text, Self::Value,
+        Self::EditableText, Self::Hyperlink, Self::Hypertext, Self::Image, Self::Selection,
+        Self::Table, Self::TableCell, Self::Text, Self::Value,
     ];
 
     pub(crate) const fn as_dbus_name(self) -> &'static str {
@@ -520,6 +521,7 @@ impl Interface {
             Self::Document => "org.a11y.atspi.Document",
             Self::EditableText => "org.a11y.atspi.EditableText",
             Self::Hyperlink => "org.a11y.atspi.Hyperlink",
+            Self::Hypertext => "org.a11y.atspi.Hypertext",
             Self::Image => "org.a11y.atspi.Image",
             Self::Selection => "org.a11y.atspi.Selection",
             Self::Table => "org.a11y.atspi.Table",

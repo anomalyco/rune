@@ -11,6 +11,7 @@ use crate::roles::{Action, ActionData, ActionRequest};
 use crate::tree::{A11yTree, NodeRef};
 
 use super::context::{AdapterContext, AppContext};
+use super::hypertext;
 use super::table::{self, TableHeaderAxis, cell_row_index, enclosing_table, is_table_role, table_cell_headers};
 use super::wire::{
     AtspiAction, AtspiRect, AtspiRole, CacheNode, CoordType, Error, Interface, InterfaceSet, Layer,
@@ -377,14 +378,66 @@ impl PlatformNode {
         })
     }
 
-    pub(crate) fn n_anchors(&self) -> Result<i16> { self.resolve(|n| Ok(i16::from(n.url().is_some()))) }
-    pub(crate) fn hyperlink_start_index(&self) -> Result<i32> { self.resolve(|_| Ok(-1)) }
-    pub(crate) fn hyperlink_end_index(&self) -> Result<i32> { self.resolve(|_| Ok(-1)) }
-    pub(crate) fn hyperlink_object(&self, index: i32) -> Result<Option<NodeId>> { self.resolve(|_| Ok((index == 0).then_some(self.id))) }
-    pub(crate) fn uri(&self, index: i32) -> Result<String> {
-        self.resolve(|n| Ok(if index == 0 { n.url().map(str::to_string).unwrap_or_default() } else { String::new() }))
+    fn resolve_for_hypertext<F, T>(&self, f: F) -> Result<T>
+    where
+        for<'a> F: FnOnce(NodeRef<'a>) -> Result<T>,
+    {
+        self.resolve(|node| {
+            if NodeWrapper(&node).supports_hypertext() {
+                f(node)
+            } else {
+                Err(Error::UnsupportedInterface)
+            }
+        })
     }
-    pub(crate) fn hyperlink_is_valid(&self) -> Result<bool> { self.resolve(|n| Ok(n.url().is_some())) }
+
+    pub(crate) fn hypertext_n_links(&self) -> Result<i32> {
+        self.resolve_for_hypertext(|n| Ok(hypertext::n_links(n)))
+    }
+    pub(crate) fn hypertext_link(&self, index: i32) -> Result<Option<NodeId>> {
+        self.resolve_for_hypertext(|n| Ok(hypertext::link_at(n, index)))
+    }
+    pub(crate) fn hypertext_link_index(&self, character_offset: i32) -> Result<i32> {
+        self.resolve_for_hypertext(|n| Ok(hypertext::link_index_at(n, character_offset)))
+    }
+
+    fn resolve_for_hyperlink<F, T>(&self, f: F) -> Result<T>
+    where
+        for<'a> F: FnOnce(NodeRef<'a>) -> Result<T>,
+    {
+        self.resolve(|node| {
+            if NodeWrapper(&node).supports_hyperlink() {
+                f(node)
+            } else {
+                Err(Error::UnsupportedInterface)
+            }
+        })
+    }
+
+    pub(crate) fn n_anchors(&self) -> Result<i16> {
+        self.resolve_for_hyperlink(|_| Ok(1))
+    }
+    pub(crate) fn hyperlink_start_index(&self) -> Result<i32> {
+        self.resolve_for_hyperlink(|n| Ok(hypertext::hyperlink_span(n).map_or(-1, |(s, _)| s)))
+    }
+    pub(crate) fn hyperlink_end_index(&self) -> Result<i32> {
+        self.resolve_for_hyperlink(|n| Ok(hypertext::hyperlink_span(n).map_or(-1, |(_, e)| e)))
+    }
+    pub(crate) fn hyperlink_object(&self, index: i32) -> Result<Option<NodeId>> {
+        self.resolve_for_hyperlink(|_| Ok((index == 0).then_some(self.id)))
+    }
+    pub(crate) fn uri(&self, index: i32) -> Result<String> {
+        self.resolve_for_hyperlink(|n| {
+            Ok(if index == 0 {
+                n.url().map(str::to_string).unwrap_or_default()
+            } else {
+                String::new()
+            })
+        })
+    }
+    pub(crate) fn hyperlink_is_valid(&self) -> Result<bool> {
+        self.resolve_for_hyperlink(|n| Ok(n.url().is_some() || n.is_clickable(&filter)))
+    }
 
     pub(crate) fn image_description(&self) -> Result<String> { self.description() }
     pub(crate) fn image_extents(&self, coord_type: CoordType) -> Result<AtspiRect> { self.extents(coord_type) }
