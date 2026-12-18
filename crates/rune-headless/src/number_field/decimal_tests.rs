@@ -135,6 +135,33 @@ fn strict_grouping_rejects_uneven_widths_while_keeping_live_drafts_intermediate(
     assert_eq!(fr.parse_draft("1\u{202F}23"), CodecDraft::Intermediate);
     assert_eq!(fr.parse_draft("1\u{202F}2 "), CodecDraft::Invalid);
     assert_eq!(fr.try_parse_scaled("1 234,50"), Ok(123_450));
+    assert_eq!(fr.try_parse_scaled("\t1\u{202F}234,50\n"), Ok(123_450));
+    for bad in [
+        "1\u{202F}234\u{202F}\u{202F}",
+        "\u{202F}1\u{202F}234",
+        "\u{202F}1\u{202F}",
+        "1\u{00A0}234\u{00A0}\u{00A0}",
+        "\u{00A0}1\u{00A0}234",
+        "1\u{202F}2 ",
+    ] {
+        assert_eq!(fr.parse_draft(bad), CodecDraft::Invalid, "bad={bad:?}");
+        assert_eq!(fr.parse_scaled(bad), None, "bad={bad:?}");
+        assert_eq!(
+            fr.try_parse_scaled(bad),
+            Err(FixedDecimalError::InvalidGrouping),
+            "bad={bad:?}",
+        );
+        assert_eq!(fr.commit(bad, None), None, "bad={bad:?}");
+    }
+    assert_eq!(
+        fr.parse_draft("1\u{202F}234\u{202F}"),
+        CodecDraft::Intermediate
+    );
+    assert_eq!(
+        fr.try_parse_scaled("1\u{202F}234\u{202F}"),
+        Err(FixedDecimalError::InvalidGrouping),
+    );
+    assert_eq!(fr.commit("1\u{202F}234\u{202F}", None), None);
 
     // Parse-only grouping: accepts commas on parse while formatting ungrouped.
     let parse_only = FixedDecimalCodec::new(2)
@@ -169,7 +196,7 @@ fn typed_parse_faults_fallible_builders_and_const_getters() {
         .strict_grouping(true);
 
     assert_eq!(
-        codec.try_range_scaled(100..=50),
+        codec.try_range_scaled(std::ops::RangeInclusive::new(100, 50)),
         Err(FixedDecimalError::InvertedRange)
     );
     assert_eq!(
@@ -294,4 +321,82 @@ fn set_with_codec_preserving_invalid_keeps_draft_and_previous_committed_value() 
     assert!(state.is_invalid()); // out of bounds [0, 10]
     let out = commit_codec(&codec, &mut state, false);
     assert_eq!(out.committed_text, Some(Some("10.00".to_owned())));
+}
+
+#[test]
+fn i128_min_max_round_trip_and_one_unit_overflow() {
+    const MIN_INT: &str = "-170141183460469231731687303715884105728";
+    const MIN_INT_UNDER: &str = "-170141183460469231731687303715884105729";
+    const MAX_INT: &str = "170141183460469231731687303715884105727";
+    const MAX_INT_OVER: &str = "170141183460469231731687303715884105728";
+    const MIN_CENTS: &str = "-1701411834604692317316873037158841057.28";
+    const MIN_CENTS_UNDER: &str = "-1701411834604692317316873037158841057.29";
+    const MAX_CENTS: &str = "1701411834604692317316873037158841057.27";
+    const MAX_CENTS_OVER: &str = "1701411834604692317316873037158841057.28";
+
+    let whole = FixedDecimalCodec::new(0);
+    assert_eq!(whole.format_scaled(i128::MIN), MIN_INT);
+    assert_eq!(whole.format_scaled(i128::MAX), MAX_INT);
+    assert_eq!(whole.try_parse_scaled(MIN_INT), Ok(i128::MIN));
+    assert_eq!(whole.try_parse_scaled(MAX_INT), Ok(i128::MAX));
+    assert_eq!(
+        whole.parse_draft(MIN_INT),
+        CodecDraft::Valid(MIN_INT.to_owned())
+    );
+    assert_eq!(
+        whole.parse_draft(MAX_INT),
+        CodecDraft::Valid(MAX_INT.to_owned())
+    );
+    assert_eq!(whole.parse_scaled(MIN_INT_UNDER), None);
+    assert_eq!(whole.parse_scaled(MAX_INT_OVER), None);
+    assert_eq!(
+        whole.try_parse_scaled(MIN_INT_UNDER),
+        Err(FixedDecimalError::Overflow)
+    );
+    assert_eq!(
+        whole.try_parse_scaled(MAX_INT_OVER),
+        Err(FixedDecimalError::Overflow)
+    );
+    assert_eq!(whole.parse_draft(MIN_INT_UNDER), CodecDraft::Invalid);
+    assert_eq!(whole.parse_draft(MAX_INT_OVER), CodecDraft::Invalid);
+    assert_eq!(whole.commit(MIN_INT_UNDER, None), Some(MIN_INT.to_owned()));
+    assert_eq!(whole.commit(MAX_INT_OVER, None), Some(MAX_INT.to_owned()));
+
+    let cents = FixedDecimalCodec::new(2);
+    assert_eq!(cents.format_scaled(i128::MIN), MIN_CENTS);
+    assert_eq!(cents.format_scaled(i128::MAX), MAX_CENTS);
+    assert_eq!(cents.try_parse_scaled(MIN_CENTS), Ok(i128::MIN));
+    assert_eq!(cents.try_parse_scaled(MAX_CENTS), Ok(i128::MAX));
+    assert_eq!(
+        cents.try_parse_scaled("-1701411834604692317316873037158841057.2800"),
+        Ok(i128::MIN),
+    );
+    assert_eq!(
+        cents.try_parse_scaled("1701411834604692317316873037158841057.2700"),
+        Ok(i128::MAX),
+    );
+    assert_eq!(
+        cents.try_parse_scaled(MIN_CENTS_UNDER),
+        Err(FixedDecimalError::Overflow)
+    );
+    assert_eq!(
+        cents.try_parse_scaled(MAX_CENTS_OVER),
+        Err(FixedDecimalError::Overflow)
+    );
+    assert_eq!(
+        cents.parse_scaled_rounded("-1701411834604692317316873037158841057.285"),
+        None,
+    );
+    assert_eq!(
+        cents.parse_scaled_rounded("1701411834604692317316873037158841057.275"),
+        None,
+    );
+    assert_eq!(
+        cents.commit(MIN_CENTS_UNDER, None),
+        Some(MIN_CENTS.to_owned())
+    );
+    assert_eq!(
+        cents.commit(MAX_CENTS_OVER, None),
+        Some(MAX_CENTS.to_owned())
+    );
 }

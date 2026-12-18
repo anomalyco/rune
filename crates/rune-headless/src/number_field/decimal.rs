@@ -114,20 +114,26 @@ fn parse_ascii_decimal(
     let alt = sanitize_opt_separator(alt);
     let group = effective_grouping(group, sep);
     let is_sep = |c: char| is_decimal_sep(c, sep, alt, group);
-    if draft_mode {
-        let draft_s = trim_for_draft(raw, group);
-        let draft_body = draft_s.strip_prefix(['+', '-']).unwrap_or(draft_s);
-        if !draft_body.is_empty() && !draft_body.contains(is_sep) {
-            match strip_grouping_int_opt(draft_body, group, false, strict_grouping, true) {
-                GroupedInt::TrailingGroup => return AsciiDecimal::TrailingGroup,
-                GroupedInt::Invalid if strict_grouping => {
-                    return classify_invalid_int(draft_body, group);
-                }
-                _ => {}
+    let s = if strict_grouping {
+        raw.trim_matches(|c: char| {
+            c.is_whitespace() && !is_sep(c) && !group.is_some_and(|g| matches_grouping(c, g))
+        })
+    } else {
+        if draft_mode {
+            let draft_s = trim_for_draft(raw, group);
+            let draft_body = draft_s.strip_prefix(['+', '-']).unwrap_or(draft_s);
+            if !draft_body.is_empty()
+                && !draft_body.contains(is_sep)
+                && matches!(
+                    strip_grouping_int_opt(draft_body, group, false, false, true),
+                    GroupedInt::TrailingGroup
+                )
+            {
+                return AsciiDecimal::TrailingGroup;
             }
         }
-    }
-    let s = raw.trim();
+        raw.trim()
+    };
     if s.is_empty() {
         return AsciiDecimal::Empty;
     }
