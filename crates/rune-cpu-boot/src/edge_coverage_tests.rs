@@ -785,6 +785,20 @@ fn sharp_inset_shadow_hole_skip_and_collapsed_fill_match_reference() {
 }
 
 #[test]
+fn sharp_inset_overflowing_rounded_geometry_matches_reference() {
+    let r = 2.0_f32.powi(66);
+    let fill = [0.8, 0.2, 0.3, 1.0];
+    let collapsed = inset_inst([-r, -r / 2.0, 4.0 * r, 2.0 * r], [r; 4], fill, r, 0.0, [0.0, 0.0], NO_CLIP, [0; 4]);
+    assert_eq!(shade::boxes(&collapsed, rune_paint::Kind::Inset, [0.5, 0.5]), [0.0; 4]);
+    let rep_collapsed = assert_matches_ref("sharp inset overflow collapsed at (0.5, 0.5)", &[collapsed], (1, 1), CLEAR);
+    assert_eq!(rep_collapsed.span_px, 0);
+
+    let hollow = inset_inst([-r, -r / 2.0, 4.0 * r, 2.0 * r], [r; 4], fill, r * 0.25, 0.0, [0.0, 0.0], NO_CLIP, [0; 4]);
+    let rep_hollow = assert_matches_ref("sharp inset overflow hollow at (0.5, 0.5)", &[hollow], (4, 4), CLEAR);
+    assert_eq!(rep_hollow.span_px, 0);
+}
+
+#[test]
 fn vertical_radial_linear_gradient_row_span_matches_reference() {
     let size = (139, 97);
     let rclip = [16.0, 12.0, 124.0, 86.0];

@@ -14,6 +14,11 @@ use super::super::bin::{Solid, TILE_W, intersect};
 use super::super::shade::{self, Clip};
 use rune_paint::{Instance, Kind, corner_extent, shader_consts};
 
+/// Conservative magnitude ceiling for sharp `Kind::Inset` fast paths so squaring and summing
+/// distances in `shade::sd_rounded` / `sd_continuous` stays well below `sqrt(f32::MAX / 4)`
+/// (`≈ 9.2e18`) and cannot overflow `f32`.
+const INSET_SHARP_MAX_COORD: f32 = 1.0e15;
+
 /// Whether `v` is an exact multiple of `1/16` small enough that subtractions against pixel centres
 /// (`x + 0.5`) and the `p ± 0.5` bounds in `shade::box_cov`'s `r == 0.0` branch stay exact in
 /// `f32`, avoiding 1-ULP rounding below `1.0` near `2^k - 0.5`.
@@ -300,14 +305,15 @@ impl Painter<'_, '_> {
             inner_center[0] + ih[0],
             inner_center[1] + ih[1],
         ];
+        let in_range = |v: f32| v.abs() <= INSET_SHARP_MAX_COORD;
         if !(i.params[2] < shader_consts::INSET_SHARP_SIGMA
             && rw > 0.0
             && rh > 0.0
-            && spread.is_finite()
-            && ox.is_finite()
-            && oy.is_finite()
-            && i.rect.iter().all(|v| v.is_finite())
-            && i.radii.iter().all(|v| v.is_finite())
+            && in_range(spread)
+            && in_range(ox)
+            && in_range(oy)
+            && i.rect.iter().copied().all(in_range)
+            && i.radii.iter().copied().all(in_range)
             && i.fill.iter().all(|v| v.is_finite())
             && edges.iter().all(|v| v.is_finite())
             && center.iter().all(|v| v.is_finite())
