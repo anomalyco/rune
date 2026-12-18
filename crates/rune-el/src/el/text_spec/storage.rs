@@ -193,6 +193,7 @@ impl Empty for TextRare {
 
 #[inline] fn vec_cap_bytes<T>(v: &Vec<T>) -> usize { v.capacity().saturating_mul(std::mem::size_of::<T>()) }
 #[inline] fn opt_box_bytes<T>(opt: &Option<Box<T>>) -> usize { if opt.is_some() { std::mem::size_of::<T>() } else { 0 } }
+#[inline] fn cow_cap_bytes(c: &std::borrow::Cow<'_, str>) -> usize { match c { std::borrow::Cow::Owned(s) => s.capacity(), std::borrow::Cow::Borrowed(_) => 0 } }
 
 impl TextRare {
     /// Retained heap bytes owned by this `TextRare` box (excluding the enclosing `Rc` header).
@@ -207,7 +208,11 @@ impl TextRare {
             + vec_cap_bytes(&self.font_features) + vec_cap_bytes(&self.inline_boxes) + vec_cap_bytes(&self.inline_anchors)
             + vec_cap_bytes(&self.line_widgets) + vec_cap_bytes(&self.highlights) + vec_cap_bytes(&self.line_fills)
             + vec_cap_bytes(&self.blocks) + vec_cap_bytes(&self.soft_breaks) + vec_cap_bytes(&self.pills)
-            + vec_cap_bytes(&self.isolates) + vec_cap_bytes(&self.text_shadows) + opt_box_bytes(&self.middle_truncate_options) + opt_box_bytes(&self.text_gradient)
+            + vec_cap_bytes(&self.isolates) + vec_cap_bytes(&self.text_shadows)
+            + self.middle_truncate.as_ref().map_or(0, |m| cow_cap_bytes(&m.ellipsis))
+            + opt_box_bytes(&self.middle_truncate_options)
+            + self.middle_truncate_options.as_deref().map_or(0, crate::text::MiddleTruncateOptions::retained_bytes)
+            + opt_box_bytes(&self.text_gradient)
             + opt_box_bytes(&self.text_path)
             + self.text_path.as_deref().map_or(0, super::TextPath::retained_bytes)
             + opt_box_bytes(&self.copy_edit)

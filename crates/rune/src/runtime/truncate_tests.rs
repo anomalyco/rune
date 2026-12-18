@@ -950,3 +950,35 @@ fn clamped_middle_even_honors_min_head_guards() {
     assert_eq!(elided("min_g").tail, BODY.len(), "min_head_graphemes falls back to end clamp");
     assert_eq!(elided("min_w").tail, BODY.len(), "min_head_width falls back to end clamp");
 }
+
+#[test]
+fn middle_truncate_options_retained_bytes_counts_owned_buffers() {
+    use crate::MiddleTruncateOptions;
+
+    let bytes = |opts: MiddleTruncateOptions| {
+        let e = crate::text("hello").truncate_middle_options(opts);
+        let mut seen = Default::default();
+        e.text.as_ref().expect("text spec").retained_bytes(&mut seen)
+    };
+    let borrowed = bytes(MiddleTruncateOptions::new().path().ellipsis("..."));
+    let mut seps = String::with_capacity(128);
+    seps.push_str("/\\");
+    let with_seps = bytes(MiddleTruncateOptions::new().separators(seps).ellipsis("..."));
+    assert!(with_seps >= borrowed + 128, "owned separators must be counted: {with_seps} vs {borrowed}");
+
+    let mut seps2 = String::with_capacity(128);
+    seps2.push_str("/\\");
+    let mut ell = String::with_capacity(256);
+    ell.push_str("...");
+    let with_both = bytes(MiddleTruncateOptions::new().separators(seps2).ellipsis(ell));
+    assert!(
+        with_both >= with_seps + 256,
+        "owned ellipsis and cloned base buffer must be counted: {with_both} vs {with_seps}"
+    );
+
+    let base_borrowed = bytes(MiddleTruncateOptions::new().ellipsis("..."));
+    let mut base_ell = String::with_capacity(96);
+    base_ell.push_str("...");
+    let base_owned = bytes(MiddleTruncateOptions::new().ellipsis(base_ell));
+    assert!(base_owned >= base_borrowed + 96, "base owned ellipsis: {base_owned} vs {base_borrowed}");
+}

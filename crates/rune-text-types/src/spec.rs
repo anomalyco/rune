@@ -663,6 +663,11 @@ impl MiddleTruncateOptions {
     #[inline] pub fn ellipsis_str(&self) -> &str { self.base.ellipsis_str() }
     /// Returns the configured segment separator characters (empty when unset).
     #[inline] pub fn separators_str(&self) -> &str { self.separators.as_ref() }
+    /// Retained heap capacity in bytes of owned `base.ellipsis` and `separators` strings.
+    #[doc(hidden)] #[inline] pub fn retained_bytes(&self) -> usize {
+        let cap = |c: &Cow<'_, str>| match c { Cow::Owned(s) => s.capacity(), Cow::Borrowed(_) => 0 };
+        cap(&self.base.ellipsis).saturating_add(cap(&self.separators))
+    }
     /// Whether any guard or separator option beyond [`Self::base`] is set.
     #[inline]
     pub fn has_extended_options(&self) -> bool {
