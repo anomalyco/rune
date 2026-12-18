@@ -144,7 +144,10 @@ pub(super) fn hlsl_ident(name: &str) -> String {
     }
 }
 
-fn resolve_io_struct_name<'a>(module: &'a ValidatedModule, ty: &'a TypeExpr) -> Option<&'a str> {
+pub(super) fn resolve_io_struct_name<'a>(
+    module: &'a ValidatedModule,
+    ty: &'a TypeExpr,
+) -> Option<&'a str> {
     let TypeExpr::Named(name) = ty else { return None };
     if module.structs().contains_key(name) {
         return Some(name.as_str());

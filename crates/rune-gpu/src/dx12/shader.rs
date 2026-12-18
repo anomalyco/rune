@@ -134,6 +134,7 @@ fn compile_dx12_via_hooks(
         resource_map: &bindings.resource_map,
         sampler_index_buffers: &bindings.sampler_index_buffers,
         immediates_register: bindings.immediates.map(|(sp, reg, _)| (sp, reg)),
+        special_constants_register: bindings.special_constants,
         constants,
     };
     let hlsl = (table.emit_hlsl)(&req)?;

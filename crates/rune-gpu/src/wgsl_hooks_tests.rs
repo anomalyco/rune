@@ -86,6 +86,7 @@ fn emit_hlsl_hook(req: &HlslEmitRequest<'_>) -> Result<HlslEmitResponse, String>
     let mut opts = HlslOptions {
         entry_point: req.entry_point.map(str::to_owned),
         immediates_register: req.immediates_register,
+        special_constants_register: req.special_constants_register,
         ..Default::default()
     };
     for &(k, v) in req.constants {
@@ -156,6 +157,7 @@ fn runtime_hooks_register_idempotently() {
         resource_map: &[],
         sampler_index_buffers: &[],
         immediates_register: None,
+        special_constants_register: None,
         constants: &[],
     };
     assert!(!(table.emit_hlsl)(&hlsl_req).expect("hook emit_hlsl").source.is_empty());
@@ -217,6 +219,7 @@ fn fs() -> @location(0) vec4<f32> {
         resource_map: &bindings.resource_map,
         sampler_index_buffers: &bindings.sampler_index_buffers,
         immediates_register: bindings.immediates.map(|(sp, reg, _)| (sp, reg)),
+        special_constants_register: bindings.special_constants,
         constants: &[("GAIN", 2.5)],
     };
     let out = (table.emit_hlsl)(&req).expect("emit_hlsl");
@@ -594,4 +597,355 @@ fn cs_main() {
     for (idx, (&g, &e)) in got2.iter().zip(&exp2).enumerate() {
         assert!((g - e).abs() < 1e-5, "arr slot {idx}: got {g}, expected {e}");
     }
+}
+#[cfg(target_os = "windows")]
+#[test]
+fn dx12_warp_draw_first_vertex_and_first_instance_offsets() {
+    use std::borrow::Cow;
+
+    use crate::dx12::exports::{self, util::DeviceExt as _};
+    use crate::types::{
+        BindGroupLayoutEntry, BindingType, BufferBindingType, BufferDescriptor, BufferUsages,
+        Color, ColorTargetState, ColorWrites, CommandEncoderDescriptor, DeviceDescriptor,
+        ErrorFilter, Extent3d, IndexFormat, InstanceDescriptor, LoadOp, MapMode, MultisampleState,
+        Operations, PipelineCompilationOptions, PollType, PrimitiveState, PrimitiveTopology,
+        RequestAdapterOptions, ShaderModuleDescriptor, ShaderSource, ShaderStages, StoreOp,
+        TexelCopyBufferInfo, TexelCopyBufferLayout, TextureDimension, TextureFormat, TextureUsages,
+        TextureViewDescriptor, VertexAttribute, VertexBufferLayout, VertexFormat, VertexStepMode,
+    };
+
+    let _installed = install_test_wgsl_hooks();
+    crate::register_wgsl_compiler();
+    let instance = exports::Instance::new(InstanceDescriptor::new_without_display_handle());
+    let Ok(adapter) = rune_core::task::block_on(instance.request_adapter(&RequestAdapterOptions {
+        force_fallback_adapter: true,
+        ..Default::default()
+    })) else {
+        return;
+    };
+    let (device, queue) =
+        rune_core::task::block_on(adapter.request_device(&DeviceDescriptor::default()))
+            .expect("open dx12 WARP device");
+
+    const STANDALONE_WGSL: &str = r#"
+struct V {
+    @builtin(position) pos: vec4f,
+    @location(0) color: vec4f,
+}
+
+@vertex
+fn vs(@builtin(vertex_index) id: u32, @builtin(instance_index) inst: u32) -> V {
+    let p = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+    let r = f32(id / 3u + 1u) / 3.0;
+    let g = f32(inst + 1u) / 3.0;
+    return V(vec4f(p[id % 3u], 0.0, 1.0), vec4f(r, g, 0.0, 1.0));
+}
+
+@fragment
+fn fs(v: V) -> @location(0) vec4f {
+    return v.color;
+}
+"#;
+
+    const BUFFERED_WGSL: &str = r#"
+struct Gain {
+    mask: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> gain: Gain;
+
+struct RawIn {
+    @builtin(vertex_index) vid: u32,
+    @builtin(instance_index) iid: u32,
+    @location(0) vdata: vec4<f32>,
+    @location(1) idata: vec4<f32>,
+}
+alias VsIn = RawIn;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) color: vec4<f32>,
+}
+
+@vertex
+fn vs(inp: VsIn) -> VsOut {
+    let p = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    let v_ok = inp.vid == u32(inp.vdata.x + 0.5);
+    let i_ok = inp.iid == u32(inp.idata.x + 0.5);
+    var r: f32 = 0.0;
+    var g: f32 = 0.0;
+    var b: f32 = 0.0;
+    if (v_ok) {
+        r = f32(inp.vid / 3u + 1u) / 3.0;
+    }
+    if (i_ok) {
+        g = f32(inp.iid + 1u) / 3.0;
+    }
+    if (v_ok && i_ok) {
+        b = 1.0;
+    }
+    return VsOut(vec4<f32>(p[inp.vid % 3u], 0.0, 1.0), vec4<f32>(r, g, b, 1.0) * gain.mask);
+}
+
+@fragment
+fn fs(v: VsOut) -> @location(0) vec4<f32> {
+    return v.color;
+}
+"#;
+
+    let targets = [Some(ColorTargetState {
+        format: TextureFormat::Rgba8Unorm,
+        blend: None,
+        write_mask: ColorWrites::ALL,
+    })];
+    let prim =
+        PrimitiveState { topology: PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() };
+
+    let empty_pl = device.create_pipeline_layout(&exports::PipelineLayoutDescriptor {
+        label: Some("offsets_empty_pl"),
+        bind_group_layouts: &[],
+        immediate_size: 0,
+    });
+    let standalone_sm = device.create_shader_module(ShaderModuleDescriptor {
+        label: Some("offsets_standalone"),
+        source: ShaderSource::Wgsl(Cow::Borrowed(STANDALONE_WGSL)),
+    });
+    let standalone_pso = device.create_render_pipeline(&exports::RenderPipelineDescriptor {
+        label: Some("offsets_standalone_pso"),
+        layout: Some(&empty_pl),
+        vertex: exports::VertexState {
+            module: &standalone_sm,
+            entry_point: Some("vs"),
+            compilation_options: PipelineCompilationOptions::default(),
+            buffers: &[],
+        },
+        primitive: prim,
+        depth_stencil: None,
+        multisample: MultisampleState::default(),
+        fragment: Some(exports::FragmentState {
+            module: &standalone_sm,
+            entry_point: Some("fs"),
+            compilation_options: PipelineCompilationOptions::default(),
+            targets: &targets,
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+
+    let bgl = device.create_bind_group_layout(&exports::BindGroupLayoutDescriptor {
+        label: Some("offsets_bgl"),
+        entries: &[BindGroupLayoutEntry {
+            binding: 0,
+            visibility: ShaderStages::VERTEX,
+            ty: BindingType::Buffer {
+                ty: BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    });
+    let buf_pl = device.create_pipeline_layout(&exports::PipelineLayoutDescriptor {
+        label: Some("offsets_buf_pl"),
+        bind_group_layouts: &[Some(&bgl)],
+        immediate_size: 0,
+    });
+    let mut gain_data = [0.0f32; 64];
+    gain_data[..4].copy_from_slice(&[1.0, 1.0, 1.0, 1.0]);
+    let gain_buf = device.create_buffer_init(&exports::util::BufferInitDescriptor {
+        label: Some("offsets_gain"),
+        contents: bytemuck::cast_slice(&gain_data),
+        usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+    });
+    let bg = device.create_bind_group(&exports::BindGroupDescriptor {
+        label: Some("offsets_bg"),
+        layout: &bgl,
+        entries: &[exports::BindGroupEntry { binding: 0, resource: gain_buf.as_entire_binding() }],
+    });
+
+    let vdata: [[f32; 4]; 9] = core::array::from_fn(|i| [i as f32, 0.0, 0.0, 0.0]);
+    let idata: [[f32; 4]; 3] = core::array::from_fn(|i| [i as f32, 0.0, 0.0, 0.0]);
+    let vbuf = device.create_buffer_init(&exports::util::BufferInitDescriptor {
+        label: Some("offsets_vb"),
+        contents: bytemuck::cast_slice(&vdata),
+        usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
+    });
+    let ibuf = device.create_buffer_init(&exports::util::BufferInitDescriptor {
+        label: Some("offsets_ib_inst"),
+        contents: bytemuck::cast_slice(&idata),
+        usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
+    });
+    let indices: [u16; 6] = [3, 4, 5, 4, 5, 6];
+    let idx_buf = device.create_buffer_init(&exports::util::BufferInitDescriptor {
+        label: Some("offsets_idx"),
+        contents: bytemuck::cast_slice(&indices),
+        usage: BufferUsages::INDEX | BufferUsages::COPY_DST,
+    });
+
+    let v_attr = [VertexAttribute { format: VertexFormat::Float32x4, offset: 0, shader_location: 0 }];
+    let i_attr = [VertexAttribute { format: VertexFormat::Float32x4, offset: 0, shader_location: 1 }];
+    let buffered_sm = device.create_shader_module(ShaderModuleDescriptor {
+        label: Some("offsets_buffered"),
+        source: ShaderSource::Wgsl(Cow::Borrowed(BUFFERED_WGSL)),
+    });
+    let buffered_pso = device.create_render_pipeline(&exports::RenderPipelineDescriptor {
+        label: Some("offsets_buffered_pso"),
+        layout: Some(&buf_pl),
+        vertex: exports::VertexState {
+            module: &buffered_sm,
+            entry_point: Some("vs"),
+            compilation_options: PipelineCompilationOptions::default(),
+            buffers: &[
+                Some(VertexBufferLayout {
+                    array_stride: 16,
+                    step_mode: VertexStepMode::Vertex,
+                    attributes: &v_attr,
+                }),
+                Some(VertexBufferLayout {
+                    array_stride: 16,
+                    step_mode: VertexStepMode::Instance,
+                    attributes: &i_attr,
+                }),
+            ],
+        },
+        primitive: prim,
+        depth_stencil: None,
+        multisample: MultisampleState::default(),
+        fragment: Some(exports::FragmentState {
+            module: &buffered_sm,
+            entry_point: Some("fs"),
+            compilation_options: PipelineCompilationOptions::default(),
+            targets: &targets,
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+
+    // 16 contiguous 4x4 slots (64x4 RGBA8, 256-byte row pitch).
+    let target = device.create_texture(&exports::TextureDescriptor {
+        label: Some("offsets_rt"),
+        size: Extent3d { width: 64, height: 4, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::Rgba8Unorm,
+        usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = target.create_view(&TextureViewDescriptor::default());
+    let readback = device.create_buffer(&BufferDescriptor {
+        label: Some("offsets_rb"),
+        size: 64 * 4 * 4,
+        usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+
+    let scope = device.push_error_scope(ErrorFilter::Validation);
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    {
+        let mut rp = enc.begin_render_pass(&exports::RenderPassDescriptor {
+            label: Some("offsets_pass"),
+            color_attachments: &[Some(exports::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: Operations { load: LoadOp::Clear(Color::BLACK), store: StoreOp::Store },
+            })],
+            ..Default::default()
+        });
+        let select_slot = |rp: &mut exports::RenderPass<'_>, slot: u32| {
+            let x = slot * 4;
+            rp.set_viewport(x as f32, 0.0, 4.0, 4.0, 0.0, 1.0);
+            rp.set_scissor_rect(x, 0, 4, 4);
+        };
+
+        // Standalone vertex_index / instance_index on empty layout (special constants at b0, space0).
+        rp.set_pipeline(&standalone_pso);
+        for (slot, (verts, insts)) in [
+            (0..3, 0..1),
+            (3..6, 0..1),
+            (6..9, 0..1),
+            (0..3, 1..2),
+            (0..3, 2..3),
+            (3..6, 2..3),
+            (0..3, 0..1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            select_slot(&mut rp, slot as u32);
+            rp.draw(verts, insts);
+        }
+
+        // Struct input + vertex/instance buffers + uniform CBV (special constants at b1, space0).
+        rp.set_pipeline(&buffered_pso);
+        rp.set_bind_group(0, &bg, &[]);
+        rp.set_vertex_buffer(0, vbuf.slice(..));
+        rp.set_vertex_buffer(1, ibuf.slice(..));
+        rp.set_index_buffer(idx_buf.slice(..), IndexFormat::Uint16);
+
+        select_slot(&mut rp, 7);
+        rp.draw(0..3, 0..1);
+        select_slot(&mut rp, 8);
+        rp.draw(3..6, 1..2);
+        select_slot(&mut rp, 9);
+        rp.draw(6..9, 2..3);
+        select_slot(&mut rp, 10);
+        rp.draw_indexed(0..3, 0, 2..3);
+        select_slot(&mut rp, 11);
+        rp.draw_indexed(0..3, 3, 1..2);
+        select_slot(&mut rp, 12);
+        rp.draw_indexed(3..6, -1, 0..1);
+        select_slot(&mut rp, 13);
+        rp.draw(0..3, 0..1);
+    }
+    assert!(
+        rune_core::task::block_on(scope.pop()).is_none(),
+        "firstVertex/firstInstance draw pass must produce zero DX12 validation errors"
+    );
+
+    enc.copy_texture_to_buffer(
+        target.as_image_copy(),
+        TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(256),
+                rows_per_image: Some(4),
+            },
+        },
+        Extent3d { width: 64, height: 4, depth_or_array_layers: 1 },
+    );
+    enc.map_buffer_on_submit(&readback, MapMode::Read, .., |r| assert!(r.is_ok()));
+    queue.submit([enc.finish()]);
+    device.poll(PollType::wait_indefinitely()).expect("poll submit");
+    device.poll(PollType::Poll).expect("poll map");
+    {
+        let bytes = readback.slice(..).get_mapped_range().expect("mapped pixels");
+        let px = |slot: usize| &bytes[(2 * 64 + slot * 4 + 2) * 4..(2 * 64 + slot * 4 + 3) * 4];
+        let expected: [(&str, [u8; 4]); 14] = [
+            ("standalone draw(0..3, 0..1)", [85, 85, 0, 255]),
+            ("standalone draw(3..6, 0..1)", [170, 85, 0, 255]),
+            ("standalone draw(6..9, 0..1)", [255, 85, 0, 255]),
+            ("standalone draw(0..3, 1..2)", [85, 170, 0, 255]),
+            ("standalone draw(0..3, 2..3)", [85, 255, 0, 255]),
+            ("standalone draw(3..6, 2..3)", [170, 255, 0, 255]),
+            ("standalone reset draw(0..3, 0..1)", [85, 85, 0, 255]),
+            ("buffered draw(0..3, 0..1)", [85, 85, 255, 255]),
+            ("buffered draw(3..6, 1..2)", [170, 170, 255, 255]),
+            ("buffered draw(6..9, 2..3)", [255, 255, 255, 255]),
+            ("buffered draw_indexed(0..3, 0, 2..3)", [170, 255, 255, 255]),
+            ("buffered draw_indexed(0..3, 3, 1..2)", [255, 170, 255, 255]),
+            ("buffered draw_indexed(3..6, -1, 0..1)", [170, 85, 255, 255]),
+            ("buffered reset draw(0..3, 0..1)", [85, 85, 255, 255]),
+        ];
+        for (slot, (label, exp)) in expected.into_iter().enumerate() {
+            assert_eq!(px(slot), &exp, "{label} (slot {slot})");
+        }
+    }
+    readback.unmap();
 }
