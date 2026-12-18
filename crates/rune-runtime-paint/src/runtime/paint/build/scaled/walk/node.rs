@@ -67,7 +67,9 @@ impl PaintBuildScaledWalkNodeCoreExt for RuntimeCore {
         if !clipped_cull && !unclipped_cull {
             return None;
         }
-        if self.scene.store().active_len() != 0 {
+        if (!clipped_cull && self.scene.store().active_len() != 0)
+            || (!pass.all_resting && !self.scene.is_pose_settled(n.id))
+        {
             return None;
         }
         let end = subtree_end_fast(&self.tree.nodes, &self.paint.keep.or_init().recs, i);
@@ -81,7 +83,7 @@ impl PaintBuildScaledWalkNodeCoreExt for RuntimeCore {
         let n_target = n.target;
         for j in (i + 1)..end {
             let d = &nodes[j];
-            if !pass.all_resting && !self.scene.is_resting(d.id) {
+            if !pass.all_resting && !self.scene.is_pose_settled(d.id) {
                 return None;
             }
             if d.sticky.is_some() {

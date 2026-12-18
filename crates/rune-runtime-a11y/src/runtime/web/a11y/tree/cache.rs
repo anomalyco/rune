@@ -92,7 +92,8 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
             && !cache.cur.has_non_contig && is_preorder && cache.cur.nodes.len() == n_nodes;
         let root_pose = self.root_mirror_pose(is_page);
         let has_growth = !self.paint.row_dy.is_empty() || !self.paint.row_dy_exact.is_empty()
-            || !self.paint.row_h.is_empty() || !self.motion.stacks.is_empty();
+            || !self.paint.row_h.is_empty()
+            || self.motion.stacks.values().any(|s| s.moving || s.growing);
         let has_fold = !self.scroll.fold_sections.is_empty() || !self.motion.fold_headers.is_empty();
         let (pd, lsd, digest_changed) = match digests {
             Some((pd, lsd)) => (pd, lsd, !can_use_prev || pd != cache.cur.positioned_digest || lsd != cache.cur.live_spatial_digest),

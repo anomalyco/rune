@@ -923,3 +923,6 @@ fn deferred_offset_settlement_between_flushes_and_before_scroll_updates_mirror()
     let ws_def = mirror.tree_cache.last_stats();
     assert!(ws_def.items_reused >= 199 && ws_def.nodes_visited < 16, "non-spatial touches forced O(n) walk: {ws_def:?}");
 }
+
+#[path = "cache_skip_growth_tests.rs"]
+mod growth_tests;

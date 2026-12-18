@@ -9,7 +9,7 @@ use super::super::super::text::Inline;
 use super::super::OWN_NONE;
 use super::super::pose::MirrorPose;
 use super::buf::{
-    CachedWebNode, F_CLEARS_FLOW, F_DESC_ALWAYS_BLOCK, F_DESC_CARET, F_DESC_NO_REUSE, F_DESC_REL,
+    CachedWebNode, F_CLEARS_FLOW, F_DESC_ALWAYS_BLOCK, F_DESC_CARET, F_DESC_GROWTH, F_DESC_NO_REUSE, F_DESC_REL,
     F_DESC_VIRTUAL, F_END_INLINE_MASK, F_HAS_RELATION, F_INLINE_CANDIDATE, F_NON_CONTIG,
     F_NO_REUSE_MASK, F_POSITIONED_TEXT, F_SUBTREE_GONE, F_VIRTUAL_LIST, INH_PAGE_SELECT, NONE,
     OpenRec, WebInh,
@@ -159,6 +159,7 @@ impl SkipCtx {
         if self.rels_dirty { m |= F_DESC_REL; }
         if self.tree_changed { m |= F_DESC_VIRTUAL; }
         if self.caret_dirty { m |= F_DESC_CARET; }
+        if self.has_growth { m |= F_DESC_GROWTH; }
         m
     }
 }
@@ -325,7 +326,7 @@ fn would_join_inline(
         && up_pose == prev_up_pose
         && !ctx.layout_changed
         && !ctx.text_fill_changed
-        && !parent_is_growth
+        && !(parent_is_growth && parent_is_virtual_list)
         && !became_virtual
         && !parent_elided
         && !stuck_now
@@ -386,7 +387,7 @@ fn would_join_inline(
         || ctx.all_spatial_dirty
         || ctx.has_growth
         || ctx.has_scale
-        || parent_is_growth
+        || (parent_is_growth && parent_is_virtual_list)
         || !sp.box_clean
         || !sp.local_xy_clean
         || parent_rec.old_node == NONE
@@ -400,21 +401,34 @@ fn would_join_inline(
     let prev_p_end = prev_pr.end as usize;
     if prev_pr.items_start == NONE
         || (prev_pr.flags & F_NON_CONTIG) != 0
-        || (prev_pr.child_desc & (ctx.block_mask() | F_DESC_NO_REUSE)) != 0
         || prev_poses[old_p] != up_pose
         || (parent_is_virtual_list && (prev_pr.flags & F_VIRTUAL_LIST) == 0)
     {
         return None;
     }
-    let run_end = ((sp.new_start + sp.len) as usize).min(parent_rec.end);
+    if o <= old_p || o >= prev_p_end {
+        return None;
+    }
+    let mut run_end = ((sp.new_start + sp.len) as usize).min(parent_rec.end);
+    let desc_blocked = (prev_pr.child_desc & (ctx.block_mask() | F_DESC_NO_REUSE)) != 0;
+    let first_dirty = if prev_pr.first_desc_flag == NONE {
+        prev_p_end
+    } else {
+        old_p.saturating_add(prev_pr.first_desc_flag as usize)
+    };
+    if desc_blocked {
+        let clean_len = first_dirty.saturating_sub(o);
+        run_end = run_end.min(i.saturating_add(clean_len));
+    }
     let run_len = run_end.saturating_sub(i);
     if run_len < 2 || run_end > nodes.len() {
         return None;
     }
     let old_end = o.checked_add(run_len)?;
-    if o <= old_p || old_end > prev_p_end || old_end > prev_nodes.len() {
+    if old_end > prev_p_end || old_end > prev_nodes.len() {
         return None;
     }
+    let run_child_desc = if first_dirty >= old_end { 0 } else { prev_pr.child_desc };
     // Verify start and end align strictly with whole direct-child subtrees in both old and new trees.
     let first_r = prev_nodes[o];
     if nodes[i].parent() != Some(p)
@@ -481,7 +495,7 @@ fn would_join_inline(
         old_outer_u32: first_r.outer_parent,
         last_sib,
         last_r,
-        child_desc: prev_pr.child_desc,
+        child_desc: run_child_desc,
         clears_flow,
     })
 }

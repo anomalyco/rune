@@ -386,7 +386,10 @@ impl MirrorTreeCache {
                     while self.cur.nodes[cur_i].up != 0
                         && let Some(p) = cur_i.checked_sub(self.cur.nodes[cur_i].up as usize)
                     {
-                        if (self.cur.nodes[p].child_desc & F_DESC_NO_REUSE) != 0 { break; }
+                        let rel = (cur_i - p) as u32;
+                        let narrowed = rel < self.cur.nodes[p].first_desc_flag;
+                        if narrowed { self.cur.nodes[p].first_desc_flag = rel; }
+                        if (self.cur.nodes[p].child_desc & F_DESC_NO_REUSE) != 0 && !narrowed { break; }
                         self.cur.nodes[p].flags |= F_DESC_NO_REUSE;
                         self.cur.nodes[p].child_desc |= F_DESC_NO_REUSE;
                         cur_i = p;
@@ -635,7 +638,7 @@ fn apply_node_segs(cur_nodes: &mut Vec<CachedWebNode>, cur_poses: &mut Vec<Mirro
     stage.push_reused_items(old_is as u32, item_len as u32, prev_r.outer_parent, opt_to_u32(outer_parent), i as i32 - o as i32);
     stage.push_reused_nodes(o as u32, len as u32, new_is as i32 - old_is as i32, prev_r.outer_parent, opt_to_u32(outer_parent), old_parent, opt_to_u32(node_parent));
     push_reused_span(reused_spans, old_is, new_is, item_len, old_outer, outer_parent, parent_same);
-    fold_desc_flags(stage, parent_rec, (prev_r.flags | extra_desc) & F_DESC_MASK);
+    fold_desc_flags(stage, parent_rec, i, (prev_r.flags | extra_desc) & F_DESC_MASK);
     if (prev_r.flags & F_CLEARS_FLOW) != 0 { *last_flow_parent = None; *flow_gen = flow_gen.wrapping_add(1); }
     restore_inline(prev_r.flags, prev_r.id, prev_inlines, i, node_parent, new_is, inline, inline_gen);
     #[cfg(any(test, feature = "test-helpers"))] { stats.subtrees_reused += 1; stats.items_reused += item_len; }
@@ -659,7 +662,7 @@ fn apply_node_segs(cur_nodes: &mut Vec<CachedWebNode>, cur_poses: &mut Vec<Mirro
     stage.push_reused_items(old_is as u32, item_len as u32, old_outer_u32, opt_to_u32(outer_parent), i as i32 - o as i32);
     stage.push_reused_nodes(o as u32, run_len as u32, new_is as i32 - old_is as i32, old_outer_u32, opt_to_u32(outer_parent), old_p as u32, p as u32);
     push_reused_span(reused_spans, old_is, new_is, item_len, old_outer, outer_parent, parent_same);
-    fold_desc_flags(stage, Some(parent_rec), child_desc & F_DESC_MASK);
+    fold_desc_flags(stage, Some(parent_rec), i, child_desc & F_DESC_MASK);
     if clears_flow { *last_flow_parent = None; *flow_gen = flow_gen.wrapping_add(1); }
     let new_last_is = new_is + (last_r.items_start as usize - old_is);
     restore_inline(last_r.flags, last_r.id, prev_inlines, i + (last_sib - o), Some(p), new_last_is, inline, inline_gen);
@@ -667,13 +670,15 @@ fn apply_node_segs(cur_nodes: &mut Vec<CachedWebNode>, cur_poses: &mut Vec<Mirro
 }
 
 #[inline]
-#[doc(hidden)] pub fn fold_desc_flags(stage: &mut StageBuf, parent_rec: Option<&OpenRec>, desc_bits: u32) {
+#[doc(hidden)] pub fn fold_desc_flags(stage: &mut StageBuf, parent_rec: Option<&OpenRec>, child_node: usize, desc_bits: u32) {
     if desc_bits == 0 { return; }
     if (desc_bits & F_DESC_CARET) != 0 { stage.saw_caret = true; }
     if let Some(pr) = parent_rec {
         let slot = &mut stage.staged_nodes[pr.staged_idx as usize];
         slot.flags |= desc_bits;
         slot.child_desc |= desc_bits;
+        let rel = child_node.saturating_sub(pr.node) as u32;
+        if rel < slot.first_desc_flag { slot.first_desc_flag = rel; }
     }
 }
 
@@ -696,7 +701,7 @@ fn apply_node_segs(cur_nodes: &mut Vec<CachedWebNode>, cur_poses: &mut Vec<Mirro
     }
     if (rec.flags & (F_NO_REUSE_MASK | F_NON_CONTIG)) != 0 { rec.flags |= F_DESC_NO_REUSE; }
     let desc = rec.flags & F_DESC_MASK;
-    fold_desc_flags(stage, parent_rec, desc);
+    fold_desc_flags(stage, parent_rec, r.node, desc);
 }
 
 #[doc(hidden)] pub struct StagedSink<'a> {

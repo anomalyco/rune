@@ -56,9 +56,10 @@ use crate::tok::TextStyle;
 #[doc(hidden)] pub const F_DESC_RETAINED: u32 = 1 << 25;
 #[doc(hidden)] pub const F_DESC_GROWTH_OR_SCALE: u32 = 1 << 26;
 #[doc(hidden)] pub const F_DESC_NO_REUSE: u32 = 1 << 27;
+#[doc(hidden)] pub const F_DESC_GROWTH: u32 = 1 << 28;
 #[doc(hidden)] pub const F_DESC_MASK: u32 = F_DESC_SCROLLER | F_DESC_STICKY | F_DESC_FORCE_DRAWN
     | F_DESC_DYNAMIC | F_DESC_REL | F_DESC_CARET | F_DESC_VIRTUAL | F_DESC_RETAINED
-    | F_DESC_GROWTH_OR_SCALE | F_DESC_NO_REUSE;
+    | F_DESC_GROWTH_OR_SCALE | F_DESC_NO_REUSE | F_DESC_GROWTH;
 #[doc(hidden)] pub const F_DESC_ALWAYS_BLOCK: u32 = F_DESC_SCROLLER | F_DESC_STICKY | F_DESC_FORCE_DRAWN
     | F_DESC_DYNAMIC | F_DESC_RETAINED | F_DESC_GROWTH_OR_SCALE;
 
@@ -232,6 +233,8 @@ impl CachedInline {
     #[doc(hidden)] pub flags: u32,
     /// `F_DESC_*` bits folded strictly from descendants (excluding this node's own flags).
     #[doc(hidden)] pub child_desc: u32,
+    /// Relative preorder offset to the first descendant that folded any `F_DESC_MASK` bit (`NONE` if none).
+    #[doc(hidden)] pub first_desc_flag: u32,
     #[doc(hidden)] pub own_kind: u8,
     #[doc(hidden)] pub own_role: Option<Role>,
     #[doc(hidden)] pub rect_bits: [u32; 4],
@@ -252,7 +255,7 @@ impl CachedWebNode {
         rect_bits: [u32; 4], scroll_bits: [u32; 2], geom_hash: u64,
     ) -> Self {
         Self {
-            id, epoch, up, end, flags, child_desc: 0, own_kind: OWN_NONE, own_role: None,
+            id, epoch, up, end, flags, child_desc: 0, first_desc_flag: NONE, own_kind: OWN_NONE, own_role: None,
             rect_bits, scroll_bits, geom_hash, inh: WebInh::default(),
             items_start: NONE, items_end: 0, own_items_end: 0, outer_parent: NONE,
         }
