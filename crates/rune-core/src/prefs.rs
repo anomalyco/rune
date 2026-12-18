@@ -52,6 +52,8 @@ use rune_json::Value;
 mod storage;
 #[cfg(feature = "json")]
 mod store;
+#[doc(hidden)]
+pub mod web_storage;
 #[cfg(feature = "json")]
 mod value;
 

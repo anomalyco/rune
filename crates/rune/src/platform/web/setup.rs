@@ -12,7 +12,8 @@ use crate::{Env, time::Instant};
 
 use super::{
     Browser, Running, Start, Wake, app, cpu_canvas, frame, full_faces, gpu::{self, Draw},
-    health, input, islands, lifecycle, location, network, page_fonts, panic_hook, web_math,
+    health, input, islands, lifecycle, location, network, page_fonts, panic_hook, service_worker,
+    web_math,
     windows,
 };
 
@@ -488,6 +489,9 @@ impl Browser {
         });
         let _location_watch =
             location::LocationWatch::start(std::rc::Rc::downgrade(&self.running), window.clone());
+        let _service_worker_watch = app.has_on_service_worker_update().then(|| {
+            service_worker::ServiceWorkerWatch::start(std::rc::Rc::downgrade(&self.running), window.clone())
+        });
         let mut in_canvas = windows::WebWindows::new(
             &window_key,
             (physical.0 as f32 / scale, physical.1 as f32 / scale),
@@ -563,6 +567,7 @@ impl Browser {
             _dev_state,
             _font_watch,
             _location_watch,
+            _service_worker_watch,
             panic_target: target_ref,
             _gpu_panic_cleanup: None,
             _menus: menus,

@@ -716,8 +716,14 @@ pub use platform::scroll_bars::{
 #[cfg(feature = "full-runtime")]
 pub use platform::shortcuts_inhibit::ShortcutsInhibitStatus;
 #[cfg(feature = "full-runtime")]
-#[cfg(target_arch = "wasm32")]
-pub use platform::web;
+/// Browser-oriented helpers available across targets (with native headless stubs off `wasm32`)
+/// plus the full `wasm32` web runtime surface.
+pub mod web {
+    #[cfg(target_arch = "wasm32")]
+    pub use crate::platform::web::*;
+    pub use crate::platform::web_sw as service_worker;
+    pub use rune_core::prefs::web_storage::{WebStorageError, session_storage, storage};
+}
 #[cfg(feature = "full-runtime")]
 /// Windows: raises this process's threads whose name passes the filter to a priority floor, walking
 /// only this process's threads.

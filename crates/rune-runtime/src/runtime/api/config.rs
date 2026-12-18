@@ -66,6 +66,7 @@ impl<S> TurnScope<S> {
     #[doc(hidden)] pub on_mods: Option<fn(&mut S, crate::Mods, &mut Tx)>,
     #[doc(hidden)] pub on_visibility: Option<fn(&mut S, bool, &mut Tx)>,
     #[doc(hidden)] pub on_url_change: Option<fn(&mut S, &str, &mut Tx)>,
+    #[doc(hidden)] pub on_service_worker_update: Option<fn(&mut S, &mut Tx)>,
     #[doc(hidden)] pub on_network_change: Option<fn(&mut S, crate::NetworkStatus, &mut Tx)>,
     #[doc(hidden)] pub on_clock_change: Option<OnClockChange<S>>,
     #[doc(hidden)] pub on_file_drag: Option<OnFileDrag<S>>,
@@ -122,6 +123,7 @@ impl<S: 'static> Clone for RuntimeConfig<S> {
             on_mods: self.on_mods,
             on_visibility: self.on_visibility,
             on_url_change: self.on_url_change,
+            on_service_worker_update: self.on_service_worker_update,
             on_network_change: self.on_network_change,
             on_clock_change: self.on_clock_change,
             on_file_drag: self.on_file_drag.clone(),
@@ -151,6 +153,7 @@ impl<S: 'static> Default for RuntimeConfig<S> {
             on_mods: None,
             on_visibility: None,
             on_url_change: None,
+            on_service_worker_update: None,
             on_network_change: None,
             on_clock_change: None,
             on_file_drag: None,
@@ -209,6 +212,7 @@ impl<S: 'static> Runtime<S> {
             on_mods,
             on_visibility,
             on_url_change,
+            on_service_worker_update,
             on_network_change,
             on_clock_change,
             on_file_drag,
@@ -239,6 +243,7 @@ impl<S: 'static> Runtime<S> {
         self.hooks.on_mods = on_mods;
         self.hooks.on_visibility = on_visibility;
         self.hooks.on_url_change = on_url_change;
+        self.hooks.on_service_worker_update = on_service_worker_update;
         self.hooks.on_network_change = on_network_change;
         self.hooks.on_clock_change = on_clock_change;
         self.hooks.on_file_drag = on_file_drag;
@@ -252,6 +257,13 @@ impl<S: 'static> Runtime<S> {
         self.hooks.panic_fallback = panic_fallback;
         self.hooks.on_panic = on_panic;
         apply_runtime_core_config(self.core_mut(), reveal_fps, flags, core);
+    }
+
+    /// Delivers a Service Worker update-ready notification in headless tests, invoking
+    /// [`App::on_service_worker_update`](crate::App::on_service_worker_update) when registered.
+    /// Returns `true` when a handler was invoked, `false` otherwise.
+    pub fn notify_service_worker_update(&mut self) -> bool {
+        self.with_scoped_driver(|core, app| core.notify_service_worker_update(app))
     }
 }
 
