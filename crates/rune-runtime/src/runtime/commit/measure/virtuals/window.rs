@@ -656,6 +656,17 @@ impl Measurement<'_> {
             v.hold(offset, pinned);
         } else {
             v.select_with(offset, pinned, budget, self.committing);
+            if !force_all && !tx.commit.lands() && !self.reduced_motion {
+                virtual_list::window::extend_for_active_growth(
+                    v,
+                    list,
+                    self.nodes,
+                    self.node_index,
+                    self.motion,
+                    offset,
+                    pinned,
+                );
+            }
         }
         if v.keep_mounted_up_to != 0 {
             v.prefix_bootstrap = None;

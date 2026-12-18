@@ -201,6 +201,20 @@ impl Measurement<'_> {
                 crate::el::virtual_list::SelectBudget::Scroll(&shown)
             };
             v.select_with(offset, pinned, budget, true);
+            // `CommitKind::Remount` already guarantees `!tx.commit.lands()`, and
+            // `full_virtual_window` only lifts `SelectBudget` to `None` (still selecting
+            // settled-height overscan), so retries (`relayout.rs`) still extend for active growth.
+            if !self.reduced_motion {
+                virtual_list::window::extend_for_active_growth(
+                    v,
+                    Some(old_list_idx),
+                    self.nodes,
+                    self.node_index,
+                    self.motion,
+                    offset,
+                    pinned,
+                );
+            }
             if let Some(motion) = self.motion { motion.launches().mount_destinations(&path, v); }
             if held || !can_anchor {
                 v.anchor = None;
