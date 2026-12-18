@@ -5,7 +5,42 @@ use super::super::blend;
 use super::super::cache;
 use super::super::shade::Clip;
 use super::segments::{centres, row_segments};
-use super::{Painter, Scratch, TILE_PX, f16x4, hole_alpha, sanitize_layer_rgba, unit_opacity};
+use super::{Painter, Scratch, TILE_H, TILE_PX, TILE_W, f16x4, hole_alpha, sanitize_layer_rgba, unit_opacity};
+
+/// Intersects layer `bounds` (`[x0, y0, x1, y1)`) with `tile`, clamped to `TILE_W × TILE_H`.
+#[inline]
+fn clamped_layer_rect(tile: [u32; 4], bounds: [i32; 4]) -> [u32; 4] {
+    let tx1 = tile[2].min(tile[0].saturating_add(TILE_W));
+    let ty1 = tile[3].min(tile[1].saturating_add(TILE_H));
+    [
+        (bounds[0].max(0) as u32).max(tile[0]),
+        (bounds[1].max(0) as u32).max(tile[1]),
+        (bounds[2].max(0) as u32).min(tx1),
+        (bounds[3].max(0) as u32).min(ty1),
+    ]
+}
+
+/// Clears only the tile-local pixels in `bounds ∩ tile`, clamped to `0..TILE_W` and `0..TILE_H`.
+#[inline]
+fn clear_tile_bounds(px: &mut [[f32; 4]], tile: [u32; 4], bounds: [i32; 4]) {
+    let r = clamped_layer_rect(tile, bounds);
+    if r[2] <= r[0] || r[3] <= r[1] {
+        return;
+    }
+    let lx0 = (r[0] - tile[0]) as usize;
+    let ly0 = (r[1] - tile[1]) as usize;
+    let lx1 = (r[2] - tile[0]) as usize;
+    let ly1 = (r[3] - tile[1]) as usize;
+    let stride = TILE_W as usize;
+    if lx0 == 0 && lx1 == stride {
+        px[ly0 * stride..ly1 * stride].fill([0.0; 4]);
+        return;
+    }
+    for y in ly0..ly1 {
+        let row = y * stride;
+        px[row + lx0..row + lx1].fill([0.0; 4]);
+    }
+}
 use rune_paint::Instance;
 
 impl Painter<'_, '_> {
@@ -14,10 +49,13 @@ impl Painter<'_, '_> {
         let Some(&plan) = self.bins.scope.get(&n) else { return };
         let l = &self.bins.layers[plan as usize];
         if l.show != Show::Render || l.turn.is_some() || l.cpu_effect { return; }
-        if self.layers.len() == self.depth { self.layers.push(Scratch { px: vec![[0.0; 4]; TILE_PX], additive: false, plan: 0 }); }
+        let bounds = l.bounds;
+        let additive = l.additive;
+        let fresh = self.layers.len() == self.depth;
+        if fresh { self.layers.push(Scratch { px: vec![[0.0; 4]; TILE_PX], additive: false, plan: 0 }); }
         let s = &mut self.layers[self.depth];
-        s.px.fill([0.0; 4]);
-        s.additive = l.additive;
+        if !fresh { clear_tile_bounds(&mut s.px, self.tile, bounds); }
+        s.additive = additive;
         s.plan = plan as usize;
         self.depth += 1;
     }
@@ -30,6 +68,9 @@ impl Painter<'_, '_> {
         self.depth -= 1;
         let plan = self.layers[self.depth].plan;
         let l = self.bins.layers[plan];
+        let clamped = clamped_layer_rect(self.tile, l.bounds);
+        let r = [r[0].max(clamped[0]), r[1].max(clamped[1]), r[2].min(clamped[2]), r[3].min(clamped[3])];
+        if r[2] <= r[0] || r[3] <= r[1] { return; }
         let mode = l.blend_mode;
         let begin = &self.scene.instances[l.begin as usize];
         let clip = Clip::of_stops(begin, begin.layer_fade_stops().unwrap_or(self.scene.fade_stops));
@@ -246,6 +287,137 @@ impl Painter<'_, '_> {
                 let out = color.map(|v| v * a);
                 if !skip_zero || out != [0.0; 4] {
                     if mode.is_normal() { self.put(x, y, out); } else { self.put_mode(x, y, out, mode); }
+                }
+            }
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use bytemuck::Zeroable;
+    use rune_image::pixels::ImageAtlas;
+    use rune_paint::{Instance, KIND_RECT, LayerSpec, NO_CLIP};
+    use rune_text::Atlas;
+
+    use super::super::super::{Report, Scene, Target, backdrop, bin, paint};
+    use super::super::{Painter, Scratch, ScratchPool, Surface, TILE_H, TILE_PX, TILE_W};
+    use super::{Show, clear_tile_bounds};
+
+    #[test]
+    fn bounded_layer_clear_preserves_outside_sentinel_and_close_ignores_it() {
+        const SENTINEL: [f32; 4] = [9.0; 4];
+        let tile = [0, 0, TILE_W, TILE_H];
+        let rect_bounds = [10.0, 6.0, 20.0, 12.0];
+        let insts = [
+            Instance::begin_layer(
+                rect_bounds,
+                NO_CLIP,
+                LayerSpec { opacity: 0.5, ..Default::default() },
+            ),
+            Instance {
+                rect: rect_bounds,
+                fill: [1.0, 0.0, 0.0, 1.0],
+                params: [0.0, KIND_RECT, 0.0, 1.0],
+                clip: NO_CLIP,
+                ..Instance::zeroed()
+            },
+            Instance::end_layer(),
+        ];
+        let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+        let scene = Scene::new(&insts, &atlas, &images, (TILE_W, TILE_H), [0.0; 4]);
+        let bins = bin::Bins::of(&scene);
+        assert_eq!(bins.layers.len(), 1);
+        assert_eq!(bins.layers[0].show, Show::Render);
+        assert_eq!(bins.layers[0].bounds, [10, 6, 30, 18]);
+
+        let mut expected = vec![0u8; TILE_PX * 4];
+        paint(&scene, &mut Target::new(&mut expected, TILE_W, TILE_H), 1).unwrap();
+
+        let mut pixels = vec![0u8; TILE_PX * 4];
+        let mut stats = Report::default();
+        let blurred = backdrop::BlurredSlot::default();
+        let mut guard = ScratchPool::checkout_detached();
+        let scratch = &mut *guard;
+        scratch.layers.push(Scratch { px: vec![SENTINEL; TILE_PX], additive: false, plan: 99 });
+        {
+            let mut painter = Painter {
+                scene: &scene,
+                bins: &bins,
+                surface: Surface {
+                    base: pixels.as_mut_ptr(),
+                    len: pixels.len(),
+                    stride: (TILE_W * 4) as usize,
+                },
+                stats: &mut stats,
+                pow: &mut scratch.pow,
+                layers: &mut scratch.layers,
+                depth: 0,
+                tile,
+                occ: &mut scratch.occ,
+                occ_row_mask: Vec::new(),
+                occ_cursor: 0,
+                active_occ: Vec::new(),
+                n: 0,
+                breaks: Vec::new(),
+                segs: Vec::new(),
+                blurred: &blurred,
+                turned: &[],
+                effect_layers: &[],
+                cached: None,
+            };
+            painter.open(0);
+            assert_eq!(painter.depth, 1);
+            for y in 0..TILE_H as usize {
+                for x in 0..TILE_W as usize {
+                    let inside = (10..30).contains(&x) && (6..18).contains(&y);
+                    let want = if inside { [0.0; 4] } else { SENTINEL };
+                    assert_eq!(
+                        painter.layers[0].px[y * TILE_W as usize + x],
+                        want,
+                        "mismatch at ({x}, {y})",
+                    );
+                }
+            }
+            painter.draw(1, [10, 6, 30, 18]);
+            painter.n = 2;
+            // Pass the full tile to confirm `close` clamps to `l.bounds ∩ tile`.
+            painter.close(&insts[2], tile);
+            assert_eq!(painter.depth, 0);
+        }
+        assert_eq!(pixels, expected);
+        assert!(expected[(10 * TILE_W as usize + 12) * 4 + 3] > 0);
+        for y in 0..TILE_H as usize {
+            for x in 0..TILE_W as usize {
+                if !(10..30).contains(&x) || !(6..18).contains(&y) {
+                    let at = (y * TILE_W as usize + x) * 4;
+                    assert_eq!(&pixels[at..at + 4], &[0, 0, 0, 0], "sentinel leaked at ({x}, {y})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clear_tile_bounds_handles_disjoint_negative_full_width_and_edge_tiles() {
+        const SENTINEL: [f32; 4] = [9.0; 4];
+        let cases: [([u32; 4], [i32; 4], [usize; 4]); 4] = [
+            ([0, 0, TILE_W, TILE_H], [200, 0, 220, 10], [0, 0, 0, 0]),
+            ([0, 0, TILE_W, TILE_H], [-8, -4, 4, 3], [0, 0, 4, 3]),
+            ([0, 0, TILE_W, TILE_H], [0, 5, TILE_W as i32, 9], [0, 5, TILE_W as usize, 9]),
+            ([64, 32, 80, 44], [60, 30, 128, 64], [0, 0, 16, 12]),
+        ];
+        for (tile, bounds, cleared) in cases {
+            let mut px = vec![SENTINEL; TILE_PX];
+            clear_tile_bounds(&mut px, tile, bounds);
+            for y in 0..TILE_H as usize {
+                for x in 0..TILE_W as usize {
+                    let inside = (cleared[0]..cleared[2]).contains(&x)
+                        && (cleared[1]..cleared[3]).contains(&y);
+                    let want = if inside { [0.0; 4] } else { SENTINEL };
+                    assert_eq!(
+                        px[y * TILE_W as usize + x],
+                        want,
+                        "tile={tile:?} bounds={bounds:?} ({x},{y})",
+                    );
                 }
             }
         }
