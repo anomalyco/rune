@@ -609,18 +609,15 @@ fn html_block_fence_resyncs_eof_scan_and_incremental_key_hash_matches_lookup() {
     assert_eq!(after.1 - before.1, 0, "resynced scanner avoids wasted tail parse");
     assert_eq!(first_para_links(&doc.0), vec!["https://html.example"]);
 
-    // Verify chunk-invariant DefaultHasher matches fresh LookupKey::build across arbitrary splits.
-    use super::super::key::{CacheLookup, LookupKey, finish_key_hash, prefix_spot_match, write_src_bytes};
-    use std::collections::hash_map::RandomState;
-    use std::hash::BuildHasher;
-    let builder = RandomState::new();
+    // Verify chunk-invariant FxStreamHasher matches fresh LookupKey::build across arbitrary splits.
+    use super::super::key::{CacheLookup, FxStreamHasher, LookupKey, finish_key_hash, prefix_spot_match, write_src_bytes};
     let sample = "alpha beta gamma [key]: value `code` 日本語\n\nsecond block";
-    let want = LookupKey::build(&builder, sample, dialect, Some((7, 11))).as_key().3;
+    let want = LookupKey::build(sample, dialect, Some((7, 11))).as_key().3;
     for split in [0, 1, 7, 8, 9, 15, 16, sample.len() - 1, sample.len()] {
-        let mut h = builder.build_hasher();
+        let mut h = FxStreamHasher::new();
         write_src_bytes(&mut h, &sample.as_bytes()[..split]);
         write_src_bytes(&mut h, &sample.as_bytes()[split..]);
-        assert_eq!(finish_key_hash(h, dialect, Some((7, 11))), want, "split={split}");
+        assert_eq!(finish_key_hash(&h, dialect, Some((7, 11))), want, "split={split}");
     }
     assert!(!prefix_spot_match(b"short", b"longer_prefix"));
     assert!(std::mem::size_of::<ScanState>() <= 24);

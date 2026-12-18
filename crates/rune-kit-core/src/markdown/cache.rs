@@ -1,8 +1,6 @@
 //! Parsed documents kept across commits, and growing a stream's parse from its last block.
 
 use std::collections::VecDeque;
-use std::collections::hash_map::{DefaultHasher, RandomState};
-use std::hash::BuildHasher;
 
 use super::*;
 
@@ -27,8 +25,8 @@ use extend::{ExtendPlan, extend_eof_deep_tail_owned, extend_owned, plan_extend};
 use key::HASHED_SRC_BYTES;
 pub(super) use key::copy_src_string;
 use key::{
-    CacheKey, CacheLookup, CandidateSlot, Candidates, LookupKey, RECENT, RecentEntry, copy_src_rc,
-    finish_key_hash, prefix_spot_match, starts_with_counted, write_src_bytes,
+    CacheKey, CacheLookup, CandidateSlot, Candidates, FxStreamHasher, LookupKey, RECENT, RecentEntry,
+    copy_src_rc, finish_key_hash, prefix_spot_match, starts_with_counted, write_src_bytes,
 };
 pub(super) use ref_def::contains_ref_def;
 pub use source::{AppendableSource, MarkdownSource, StreamSourceKey};
@@ -138,8 +136,6 @@ pub(super) struct Cache {
     /// Upper bound on byte length of any key currently in `docs` so strictly longer stream appends
     /// skip hashing `src` for a guaranteed exact-lookup miss.
     pub(super) max_len: usize,
-    /// Per-cache randomized seed for precomputed `CacheKey::hash` and incremental stream hashes.
-    hash_builder: RandomState,
 }
 
 impl Cache {
@@ -153,12 +149,11 @@ impl Cache {
             verified: verified::VerifiedCache::new(verified::MAX_VERIFIED_ENTRIES, verified_bytes),
             recent: VecDeque::new(),
             max_len: 0,
-            hash_builder: RandomState::new(),
         }
     }
 
     fn lookup_key<'a>(&self, src: &'a str, dialect: Dialect, transform_id: Option<(u64, u64)>) -> LookupKey<'a> {
-        LookupKey::build(&self.hash_builder, src, dialect, transform_id)
+        LookupKey::build(src, dialect, transform_id)
     }
 
     #[cfg(test)]
@@ -306,7 +301,7 @@ fn cached_in(
 ) -> (Doc, Meta, Chunks) {
     let transform_id = transform.map(InputTransform::id);
     let mut candidates = Candidates::new();
-    let mut prefix_hasher: Option<(usize, DefaultHasher)> = None;
+    let mut prefix_hasher: Option<(usize, FxStreamHasher)> = None;
     let mut extend: Option<(Parsed, ExtendPlan)> = None;
     let hit = tls.with_borrow_mut(|c| {
         if src.len() <= c.max_len {
@@ -335,7 +330,7 @@ fn cached_in(
             let entry = &c.recent[idx];
             if starts_with_counted(src, &entry.key.src) {
                 if prefix_hasher.is_none() {
-                    prefix_hasher = Some((entry.key.src.len(), entry.src_hasher.clone()));
+                    prefix_hasher = Some((entry.key.src.len(), entry.src_hasher));
                 }
                 candidates.push(entry.key.clone());
             }
@@ -388,9 +383,9 @@ fn cached_in(
         }
         let src_hasher = match prefix_hasher {
             Some((prefix_len, mut h)) => { write_src_bytes(&mut h, &src.as_bytes()[prefix_len..]); h }
-            None => { let mut h = c.hash_builder.build_hasher(); write_src_bytes(&mut h, src.as_bytes()); h }
+            None => { let mut h = FxStreamHasher::new(); write_src_bytes(&mut h, src.as_bytes()); h }
         };
-        let hash = finish_key_hash(src_hasher.clone(), dialect, transform_id);
+        let hash = finish_key_hash(&src_hasher, dialect, transform_id);
         let key = CacheKey::new(copy_src_rc(src), dialect, transform_id, hash);
         let bytes = bytes::parsed_heap_bytes(&key, &parsed);
         let key_len = key.src.len();

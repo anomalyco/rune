@@ -3,6 +3,7 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -244,7 +245,7 @@ pub(super) fn row_line_in(files: &[FileDiff], r: Row, side: Side) -> Option<u32>
 /// Worker-prepared (`Send + 'static`) diff layout ready to install into [`DiffState`] in O(1).
 pub struct PreparedDiff {
     files: Vec<FileDiff>,
-    attached_texts: HashMap<usize, AttachedText>,
+    attached_texts: HashMap<usize, AttachedText, BuildHasherDefault<rune_motion::Fx>>,
     metrics: FileMetrics,
     mode: DiffMode,
     wrap: bool,
@@ -277,7 +278,7 @@ impl PreparedDiff {
         let only = only.filter(|&f| f < files.len());
         let metrics = FileMetrics::compute(&files);
         let layout = build_layout(&files, &metrics.ui, &metrics.gaps, mode, only, None);
-        Self { files, attached_texts: HashMap::new(), metrics, mode, wrap, only, layout, visible: only.unwrap_or(0) }
+        Self { files, attached_texts: HashMap::default(), metrics, mode, wrap, only, layout, visible: only.unwrap_or(0) }
     }
     pub fn attach_file_text(&mut self, file: usize, text: impl Into<Arc<str>>) -> bool {
         self.attach_batch(std::iter::once((file, text))) > 0
