@@ -540,16 +540,18 @@ rune-el = { workspace = true, features = ["a11y-tree", "devtools", "headless", "
 rune-runtime = { workspace = true, features = ["a11y-tree", "devtools", "headless", "retained-paint", "test-helpers", "text-selection", "virtual-list"] }
 rune-runtime-a11y = { workspace = true, features = ["a11y-tree", "devtools", "headless", "test-helpers"] }
 rune-runtime-paint = { workspace = true, features = ["a11y-tree", "devtools", "headless", "retained-paint", "test-helpers", "text-selection"] }
-rune-host = { workspace = true, features = ["test-hooks"] }
-rune-shell = { workspace = true, features = ["test-hooks"] }
-rune-devtools = { workspace = true, features = ["test-hooks"] }
 # Experimental rune-font + rune-svg oracle in `examples/text_quality.rs` and `span_styles` tests.
 rune-font = { workspace = true }
 rune-svg = { workspace = true }
 
-# Test fixtures and snapshot assertions when running `--no-default-features --tests`.
+# Native-only test fixtures, snapshot assertions, and `test-hooks` dev-dependencies when running
+# `--no-default-features --tests`. Kept off `wasm32` so example/dev builds do not unify
+# native-only `rune-host/test-hooks` items (directly or via `rune-shell` / `rune-devtools`).
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 rune-codecs = { workspace = true, default-features = false }
+rune-host = { workspace = true, features = ["test-hooks"] }
+rune-shell = { workspace = true, features = ["test-hooks"] }
+rune-devtools = { workspace = true, features = ["test-hooks"] }
 
 
 [[example]]

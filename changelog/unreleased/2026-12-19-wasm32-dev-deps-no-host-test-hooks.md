@@ -1,0 +1,1 @@
+- Move `rune-host`, `rune-shell`, and `rune-devtools` `test-hooks` dev-dependencies in `crates/rune/Cargo.toml` under `[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]` so `wasm32` example and dev builds no longer activate native-only `rune-host/test-hooks` items while native test builds retain them.
