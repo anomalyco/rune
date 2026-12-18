@@ -138,6 +138,14 @@ pub(super) fn count_newlines(s: &[u8]) -> usize {
 /// its bytes, its height the sum of its lines'.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_key: u64, disjoint_spans: bool, a: usize, z: usize, start_flow: Flow, forced: Option<Flow>, runs: Option<Runs<'_>>, scan: &mut Option<LineScan>, found: &mut Vec<Found>) {
+    let allow_bounded = runs.as_ref().is_some_and(|r| r.edit);
+    key_paragraphs_with_bounded(spec, layout_spans, style_key, disjoint_spans, a, z, start_flow, forced, runs, allow_bounded, scan, found);
+}
+
+/// Like [`key_paragraphs`], letting callers allow interval-certified `!can_shape` wrapped-row
+/// deferral (`FixedWrapCfg::measure_bounded_line`) independently of `Runs::edit`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn key_paragraphs_with_bounded(spec: &TextInput<'_>, layout_spans: &[Span], style_key: u64, disjoint_spans: bool, a: usize, z: usize, start_flow: Flow, forced: Option<Flow>, runs: Option<Runs<'_>>, allow_bounded: bool, scan: &mut Option<LineScan>, found: &mut Vec<Found>) {
     // The other width's keying of these bytes, this layout pass, read them already.
     let key = [spec.content.as_ptr().addr(), spec.content.len(), a, z];
     let cache = scan.take_if(|s| runs.is_some() && s.key == key);
@@ -269,7 +277,7 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
                 } else {
                     grouped_row_fits(r.ascii, words.len(), floor, r.max_width, m.lines, m.widths, line_h)
                 })
-            } else if printable != Some(false) && let Some((h, w)) = r.ascii.one_line_with_pairs(words, r.max_width, floor, printable == Some(true), active_pairs) {
+            } else if printable != Some(false) && let Some((h, w)) = if !r.edit { r.ascii.one_line_with_pairs_exact(words, r.max_width, floor, printable == Some(true), active_pairs) } else { r.ascii.one_line_with_pairs(words, r.max_width, floor, printable == Some(true), active_pairs) } {
                 if !groups_failed && flow == Flow::Ltr && words.len() >= lazy::GROUP_MIN_BYTES
                     && let Some(fw) = r.fixed_wrap
                     && let Some(plan) = group_plan
@@ -282,7 +290,7 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
                 }
                 Some((h, [w, w], 1u32, false))
             } else if flow == Flow::Ltr && tab_ok != Some(false) && let Some(fw) = r.fixed_wrap && (!fw.proportional || printable != Some(false))
-                && let Some((m, has_g, exact)) = fw.measure_for_keying(r.ascii, words, tab_ok == Some(true), r.edit, active_pairs, group_plan.filter(|_| !groups_failed && wrap_stage.as_deref().is_some_and(lazy::WrapStage::can_stage_groups)), &mut group_buf, &mut mono_sums)
+                && let Some((m, has_g, exact)) = fw.measure_for_keying(r.ascii, words, tab_ok == Some(true), allow_bounded, !r.edit, active_pairs, group_plan.filter(|_| !groups_failed && wrap_stage.as_deref().is_some_and(lazy::WrapStage::can_stage_groups)), &mut group_buf, &mut mono_sums)
             {
                 has_tab = m.has_tab;
                 if exact && let Some(ws) = wrap_stage.as_deref_mut() {
@@ -306,7 +314,7 @@ pub(super) fn key_paragraphs(spec: &TextInput<'_>, layout_spans: &[Span], style_
                 rec.flags.push((if plain { PRINTABLE } else if tab { TAB_ASCII } else { 0 }) | if (plain || tab || used_latin1) && (used_latin1 || letter()) { LETTER } else { 0 });
             }
             if let Some((height, w, vlines, wrapped)) = fits {
-                if run.is_some_and(|g| g.7 != wrapped || (wrapped && g.6 == Flow::Rtl) || (g.7 && flow == Flow::Rtl)) { close(&mut run, run_all_cached, found, &mut wrap_stage); }
+                if run.is_some_and(|g| g.7 != wrapped || g.6 != flow) { close(&mut run, run_all_cached, found, &mut wrap_stage); }
                 match &mut run {
                     Some(g) => { g.1 = b; g.2 += height; g.3 = [g.3[0].max(w[0]), g.3[1].max(w[1])]; g.4 = g.4.saturating_add(vlines); g.5 += 1; g.6 = flow; g.7 |= wrapped; run_all_cached &= row_cached || wrapped; }
                     None => { run = Some((a, b, height, w, vlines, 1, flow, wrapped)); run_all_cached = row_cached || wrapped; }

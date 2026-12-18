@@ -127,6 +127,28 @@ impl FixedWrapCfg {
         words: &str,
         pairs: Option<&AsciiPairCache>,
     ) -> Option<FixedWrapMetrics> {
+        self.measure_bounded_line_inner(ascii, words, pairs, false)
+    }
+
+    /// Like [`Self::measure_bounded_line`], additionally failing closed (`None`) unless both
+    /// `width` and `full_width` are proven exact (`lo == hi`, for example when an all-clean line
+    /// dominates every dirty line's upper bound).
+    pub(in crate::paragraphs) fn measure_bounded_line_exact_width(
+        self,
+        ascii: &AsciiLine,
+        words: &str,
+        pairs: Option<&AsciiPairCache>,
+    ) -> Option<FixedWrapMetrics> {
+        self.measure_bounded_line_inner(ascii, words, pairs, true)
+    }
+
+    fn measure_bounded_line_inner(
+        self,
+        ascii: &AsciiLine,
+        words: &str,
+        pairs: Option<&AsciiPairCache>,
+        require_exact_width: bool,
+    ) -> Option<FixedWrapMetrics> {
         let bytes = words.as_bytes();
         let (plan, bounds, mask) = self.bounded_context(ascii, bytes)?;
         let seg_plan = plan.table.plan_segments(bytes, mask, true, true);
@@ -146,13 +168,27 @@ impl FixedWrapCfg {
         };
         let can_lig = |idx: usize| is_dirty(idx) && has_byte(bounds.ligature_mask, bytes[idx]);
         let pair_table = pairs.and_then(|c| c.exact_table(ascii));
+        let adv_at = |idx: usize| -> f32 {
+            let nxt = bytes.get(idx + 1).copied();
+            pair_table.map_or_else(
+                || ascii.exact_char_advance(bytes[idx], nxt),
+                |t| t.advance(bytes[idx], nxt),
+            )
+        };
         let avail = self.max_width;
         let (mut line_start, mut i) = (0_usize, 0_usize);
-        let (mut lox, mut hix, mut line_nonws_hi) = (0.0_f32, 0.0_f32, 0.0_f32);
-        let (mut width, mut full_width, mut lines) = (0.0_f32, 0.0_f32, 0_u32);
+        let (mut lox, mut hix, mut line_nonws_lo, mut line_nonws_hi) =
+            (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+        let (mut exact_x, mut exact_ws_start, mut line_clean) = (0.0_f32, 0_usize, true);
+        let (mut clean_w, mut clean_fw) = (0.0_f32, 0.0_f32);
+        let (mut dirty_w_lo, mut dirty_w_hi) = (0.0_f32, 0.0_f32);
+        let (mut dirty_fw_lo, mut dirty_fw_hi) = (0.0_f32, 0.0_f32);
+        let mut lines = 0_u32;
         while i < bytes.len() {
             let w_start = i;
             let (mut cur_lo, mut cur_hi, mut nonws_lo, mut nonws_hi) = (lox, hix, lox, hix);
+            let (mut cur_exact_x, mut cur_exact_ws_start, mut cur_clean) =
+                (exact_x, exact_ws_start, line_clean);
             let (mut has_nonws, mut has_amb) = (false, false);
             let mut j = i;
             while j < bytes.len() {
@@ -170,13 +206,14 @@ impl FixedWrapCfg {
                     has_amb = true;
                 }
                 let (alo, ahi, ulps) = if rl == 1 && is_exact(j) {
-                    let nxt = bytes.get(j + 1).copied();
-                    let v = pair_table.map_or_else(
-                        || ascii.exact_char_advance(bytes[j], nxt),
-                        |t| t.advance(bytes[j], nxt),
-                    );
+                    let v = adv_at(j);
+                    cur_exact_x += v;
+                    if bytes[j] != b' ' {
+                        cur_exact_ws_start = j + 1;
+                    }
                     (v, v, 1_usize)
                 } else if rl == 1 {
+                    cur_clean = false;
                     let s = usize::from(bytes[j] - 0x20);
                     let (lu, hu) = (bounds.single_min[s], bounds.single_max[s]);
                     if !valid_bound_pair(lu, hu) {
@@ -189,6 +226,7 @@ impl FixedWrapCfg {
                         2,
                     )
                 } else {
+                    cur_clean = false;
                     let (lo_t, hi_t) = if rl == 2 {
                         (&bounds.lig2_min, &bounds.lig2_max)
                     } else {
@@ -242,7 +280,11 @@ impl FixedWrapCfg {
                 }
                 lox = cur_lo;
                 hix = cur_hi;
+                exact_x = cur_exact_x;
+                exact_ws_start = cur_exact_ws_start;
+                line_clean = cur_clean;
                 if has_nonws {
+                    line_nonws_lo = nonws_lo;
                     line_nonws_hi = nonws_hi;
                 }
                 i = j;
@@ -250,26 +292,67 @@ impl FixedWrapCfg {
                 if has_amb {
                     return None;
                 }
-                width = width.max(line_nonws_hi);
-                full_width = full_width.max(hix);
+                if line_clean {
+                    let mut hang = 0.0_f32;
+                    let mut k = w_start;
+                    while k > exact_ws_start {
+                        k -= 1;
+                        hang += adv_at(k);
+                    }
+                    clean_w = clean_w.max(exact_x - hang);
+                    clean_fw = clean_fw.max(exact_x);
+                } else {
+                    dirty_w_lo = dirty_w_lo.max(line_nonws_lo);
+                    dirty_w_hi = dirty_w_hi.max(line_nonws_hi);
+                    dirty_fw_lo = dirty_fw_lo.max(lox);
+                    dirty_fw_hi = dirty_fw_hi.max(hix);
+                }
                 lines = lines.saturating_add(1);
-                (line_start, i, lox, hix, line_nonws_hi) = (w_start, w_start, 0.0, 0.0, 0.0);
+                line_start = w_start;
+                i = w_start;
+                (lox, hix, line_nonws_lo, line_nonws_hi) = (0.0, 0.0, 0.0, 0.0);
+                (exact_x, exact_ws_start, line_clean) = (0.0, w_start, true);
             } else {
                 return None;
             }
         }
         if line_start < bytes.len() {
-            width = width.max(hix.min(avail).max(line_nonws_hi));
-            full_width = full_width.max(hix);
+            if line_clean {
+                let hang = if exact_ws_start == line_start || exact_ws_start >= bytes.len() {
+                    0.0
+                } else {
+                    let mut ca = 0.0_f32;
+                    let mut k = bytes.len();
+                    while k > exact_ws_start {
+                        k -= 1;
+                        ca += adv_at(k);
+                    }
+                    ca.min((exact_x - avail).max(0.0))
+                };
+                clean_w = clean_w.max(exact_x - hang);
+                clean_fw = clean_fw.max(exact_x);
+            } else {
+                dirty_w_lo = dirty_w_lo.max(lox.min(avail).max(line_nonws_lo));
+                dirty_w_hi = dirty_w_hi.max(hix.min(avail).max(line_nonws_hi));
+                dirty_fw_lo = dirty_fw_lo.max(lox);
+                dirty_fw_hi = dirty_fw_hi.max(hix);
+            }
             lines = lines.saturating_add(1);
         }
         if lines < 2 {
             return None;
         }
+        let width_lo = clean_w.max(dirty_w_lo);
+        let width_hi = clean_w.max(dirty_w_hi);
+        let full_width_lo = clean_fw.max(dirty_fw_lo);
+        let full_width_hi = clean_fw.max(dirty_fw_hi);
+        if require_exact_width && (width_hi > width_lo || full_width_hi > full_width_lo) {
+            return None;
+        }
         let height = advance_waiting_y(0.0, lines, ascii.height) as f32;
         Some(FixedWrapMetrics {
             height,
-            widths: [width, full_width],
+            widths: [width_hi, full_width_hi],
             lines,
             has_tab: false,
             w_lo: f32::INFINITY,

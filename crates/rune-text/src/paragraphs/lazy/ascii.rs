@@ -631,6 +631,32 @@ impl AsciiLine {
         printable_known: bool,
         pairs: Option<&AsciiPairCache>,
     ) -> Option<(f32, f32)> {
+        self.one_line_with_pairs_inner(words, max_width, floor, printable_known, pairs, false)
+    }
+
+    /// Like [`Self::one_line_with_pairs`], failing closed (`None`) for rows rejected by
+    /// `AsciiShapeTable::can_shape` instead of returning the conservative `max_x_advance` upper
+    /// bound, so width rebreaks preserve exact `width` and `full_width` parity.
+    pub(in crate::paragraphs) fn one_line_with_pairs_exact(
+        &self,
+        words: &str,
+        max_width: Option<f32>,
+        floor: f32,
+        printable_known: bool,
+        pairs: Option<&AsciiPairCache>,
+    ) -> Option<(f32, f32)> {
+        self.one_line_with_pairs_inner(words, max_width, floor, printable_known, pairs, true)
+    }
+
+    fn one_line_with_pairs_inner(
+        &self,
+        words: &str,
+        max_width: Option<f32>,
+        floor: f32,
+        printable_known: bool,
+        pairs: Option<&AsciiPairCache>,
+        require_exact_width: bool,
+    ) -> Option<(f32, f32)> {
         let bytes = words.as_bytes();
         let table = self.shape_table();
         if table.is_none() && !matches!(self.fast_break, AsciiFastBreak::Unconditional) {
@@ -641,6 +667,7 @@ impl AsciiLine {
             if let Some(table) = table {
                 let mask = printable_ascii_mask(bytes)?;
                 if table.can_shape(bytes, mask, true, true) { return Some((self.height, floor)); }
+                if require_exact_width { return None; }
                 let w = self.fallback_one_line_width(bytes)?;
                 return Self::fits_one_line(w, max_width).then_some((self.height, w));
             }
@@ -710,6 +737,7 @@ impl AsciiLine {
             }
         }
         if let Some(table) = table && !table.can_shape(bytes, mask, true, true) {
+            if require_exact_width { return None; }
             w = self.fallback_one_line_width(bytes)?;
         }
         Self::fits_one_line(w, max_width).then_some((self.height, w))

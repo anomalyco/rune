@@ -2,7 +2,14 @@
 
 use super::*;
 
+mod defer_rebreak;
 pub(super) mod rebreak_reuse;
+#[cfg(test)]
+pub(super) use defer_rebreak::{
+    DEFER_SHAPED_REBREAK_MIN, take_match_key_cmps, take_rebreak_run_rescans, take_shaped_rebreaks,
+    take_staged_found_stats,
+};
+use defer_rebreak::{note_match_key_cmp, note_staged_found};
 
 /// Minimum paragraph-record count at which a settled (`!waiting()`) single-owner interactive edit
 /// evicts the prior `ParagraphLayout` from `self.paragraphs` to splice its `Vec<Paragraph>` in
@@ -10,50 +17,6 @@ pub(super) mod rebreak_reuse;
 /// return edits (`D0 -> D1 -> D0`) hit the cache with zero re-shapes while still sharing unchanged
 /// paragraphs via the pooled `Vec<Paragraph>` copy-on-write splice path.
 pub(super) const INPLACE_SPLICE_MIN_PARAS: usize = 256;
-
-
-#[cfg(test)]
-thread_local! {
-    static REBREAK_RUN_RESCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static STAGED_FOUND_STATS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
-    static MATCH_KEY_CMPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[inline]
-fn note_rebreak_run_rescan() {
-    #[cfg(test)]
-    REBREAK_RUN_RESCANS.with(|c| c.set(c.get().saturating_add(1)));
-}
-
-#[cfg(test)]
-pub(super) fn take_rebreak_run_rescans() -> usize {
-    REBREAK_RUN_RESCANS.with(|c| c.replace(0))
-}
-
-#[inline]
-fn note_staged_found(_len: usize, _cap: usize) {
-    #[cfg(test)]
-    STAGED_FOUND_STATS.with(|c| {
-        let (l, m) = c.get();
-        c.set((l.saturating_add(_len), m.max(_cap)));
-    });
-}
-
-#[cfg(test)]
-pub(super) fn take_staged_found_stats() -> (usize, usize) {
-    STAGED_FOUND_STATS.with(|c| c.replace((0, 0)))
-}
-
-#[inline]
-fn note_match_key_cmp() {
-    #[cfg(test)]
-    MATCH_KEY_CMPS.with(|c| c.set(c.get().saturating_add(1)));
-}
-
-#[cfg(test)]
-pub(super) fn take_match_key_cmps() -> usize {
-    MATCH_KEY_CMPS.with(|c| c.replace(0))
-}
 
 pub(super) enum PrevLayout<'a> {
     None,
@@ -491,20 +454,14 @@ impl TextSystem {
 
         let pretty = spec.by_line && spec.pretty && !input;
         let pretty_active = pretty && max_width.is_some() && !matches!(style.family, Family::Mono | Family::SystemMono);
+        let can_defer_shaped_rebreak = defer_rebreak::should_defer_shaped_rebreak(input, rebreak, rebreak_first, prev_poisoned, can_defer, spec, &layout_spans, no_pills_or_blocks, pretty_active, max_width, scale, style_key, forced, start_flow, self.shaped_epoch, bounds, old_len, source.prev()) && defer_rebreak::resolve_defer_ascii(self, &mut ascii, source.prev(), spec, scale, style_key, forced, start_flow);
         let (mut waiting, mut has_fixed_wrap_runs) = (0usize, false);
         let active_blocks = &spec.blocks[..n.min(spec.blocks.len())];
         let code_vgap = f64::from(spec.code_block.margin_y_px(scale) + spec.code_block.layout_pad_y_px(scale));
-        // Widgets sharing a line keep their declared order (stable sort); already-sorted input
-        // (the common case) borrows `spec.line_widgets` with no copy and no merge scratch.
-        let sorted_widgets: Cow<'_, [LineWidgetRun]> = if spec.line_widgets.is_sorted_by_key(|w| w.at) {
-            Cow::Borrowed(spec.line_widgets)
-        } else {
-            let mut v = spec.line_widgets.to_vec();
-            rune_core::sort::sort_by_u64_key_stable(&mut v, |w| u64::from(w.at));
-            Cow::Owned(v)
-        };
+        let sorted_widgets = defer_rebreak::sort_line_widgets(spec.line_widgets);
         let mut placed_widgets: Vec<PlacedLineWidget> = Vec::with_capacity(sorted_widgets.len());
-        let (mut paragraphs, mut y) = (types::take_paragraph_vec(n), 0.0f64);
+        let init_cap = if can_defer_shaped_rebreak { eager_s + eager_e + n.div_ceil(RUN_LINES) + 64 } else { n };
+        let (mut paragraphs, mut y) = (types::take_paragraph_vec(init_cap), 0.0f64);
         let (mut width_top2, mut full_width_top2) = (types::Top2Width::default(), types::Top2Width::default());
         let mut exact_int_y = code_vgap == 0.0 && sorted_widgets.is_empty();
         let can_share_blank = !spec.is_byte_order() && spec.hanging_indent.is_none() && spec.pills.is_empty() && spec.inline_boxes.is_empty();
@@ -523,6 +480,7 @@ impl TextSystem {
             let prev_wrap_cache = can_rebreak_fw_cached.then(|| source.prev().and_then(|p| p.lazy.as_deref()).and_then(|l| l.wrap_cache.clone())).flatten();
             let prev_doc_len = source.prev().and_then(|p| p.keyed.as_ref()).map_or(0, |k| k.doc_len);
             let mut wrap_cursor = lazy::WrapCacheCursor::default();
+            let prev_shifts = source.shifts_cloned();
             let mut place_one = |ts: &mut TextSystem, ascii: &mut Option<Option<Rc<AsciiLine>>>, source: &mut rebreak_reuse::RebreakSource<'_>, f: Found, kept_idx: Option<usize>| {
                 let (a, b, flow, key, isolates, run) = f;
                 let k = paragraphs.len();
@@ -572,16 +530,7 @@ impl TextSystem {
                 let has_again = kept_is_again || (kept_idx.is_none() && twin.is_some());
                 let kept_base_clean = kept_idx.map(|oi| source.old_slice()[oi].is_base_clean());
                 let have_frac = if reused_exact { source.old_slice()[kept_idx.expect("checked Some")].y_frac } else { 0.0 };
-                let para_w_start = w_cursor;
-                if !sorted_widgets.is_empty() {
-                    while w_cursor < sorted_widgets.len() && (sorted_widgets[w_cursor].at as usize) < a { w_cursor += 1; }
-                    let next_a = (b < content.len()).then(|| next_line_start(bytes, b));
-                    while w_cursor < sorted_widgets.len() {
-                        let at = sorted_widgets[w_cursor].at as usize;
-                        if next_a.map_or(at <= b, |na| at < na) { w_cursor += 1; } else { break; }
-                    }
-                }
-                let para_widgets = &sorted_widgets[para_w_start..w_cursor];
+                let para_widgets = defer_rebreak::slice_para_widgets(&sorted_widgets, &mut w_cursor, bytes, a, b);
                 let check_plain_shareable = || {
                     rebreak_reuse::is_plain_shareable_row(can_share_blank, spec, &layout_spans, layout_disjoint, block, para_indent, para_ll, &isolates, para_widgets, a, b)
                 };
@@ -624,6 +573,7 @@ impl TextSystem {
                         };
                         if spec.redacted { l.redacted.set(true); }
                         let text = if matches!(spec.hanging_indent, HangingIndent::Chars(_)) { para_text(&isolates) } else { Cow::Borrowed("") };
+                        defer_rebreak::note_shaped_rebreak();
                         line_break::rebreak_rc_at_y_with_gaps(&mut ts.engine_scratch, &mut ts.layouts, &mut l, &text, blocks, para_code, para_indent, spec.hanging_indent, para_ll, style.size, scale, max_width, spec.wrap_anywhere, align, 0.0, &[]);
                         // Re-broken, in place or as a copy: the lines it draws now are new.
                         crate::layout::id::stamp(&l);
@@ -708,49 +658,42 @@ impl TextSystem {
                 resolved_widgets.place_trailing(scale, &mut y, &mut placed_widgets);
             };
             // Stream each retained or newly keyed record directly into placement. A waiting run
-            // whose widest line still fits at `max_width` stays as-is; otherwise it is keyed again.
-            let mut process_record = |ts: &mut TextSystem, ascii: &mut Option<Option<Rc<AsciiLine>>>, source: &mut rebreak_reuse::RebreakSource<'_>, idx: usize, f: Found, old_span: Option<(usize, usize, isize)>| {
+            // whose widest line still fits at `max_width` stays as-is; large shaped-paragraph
+            // width changes re-defer eligible interior rows in `<= RUN_LINES` batches.
+            let mut process_record = |ts: &mut TextSystem, ascii: &mut Option<Option<Rc<AsciiLine>>>, source: &mut rebreak_reuse::RebreakSource<'_>, op: defer_rebreak::RecordOp| {
+                let (idx, f, old_span) = match op {
+                    defer_rebreak::RecordOp::DeferShaped(batch) => {
+                        again.clear();
+                        let m = ascii.as_ref().and_then(|a| a.as_deref()).expect("checked ascii present");
+                        defer_rebreak::key_deferred_shaped_batch(spec, &layout_spans, layout_disjoint, style_key, forced, max_width, scale, can_fw_now, m, &pair_cache, prev_wrap_cache.as_deref(), prev_doc_len, epoch_start, family_features_hash, &mut wrap_cursor, &mut wrap_stage, batch, last_placed_flow, &mut again);
+                        let (mut orig_i, mut orig_cur) = (batch.start_idx, prev_shifts.cursor_at(batch.start_idx));
+                        for rf in again.drain(..) {
+                            let flow = rf.2;
+                            let kept = rf.5.is_none().then(|| defer_rebreak::match_deferred_kept(source.old_slice(), &mut orig_cur, &mut orig_i, batch.end_idx, &rf)).flatten();
+                            place_one(ts, ascii, source, rf, kept);
+                            last_placed_flow = flow;
+                        }
+                        return;
+                    }
+                    defer_rebreak::RecordOp::Single(idx, f, old_span) => (idx, f, old_span),
+                };
                 let kept_idx = if idx < before { Some(idx) } else if idx >= n - after { Some(old_len - (n - idx)) } else if !mid_kept.is_empty() { mid_kept[idx - before] } else { None };
                 let waiting_rebreak = kept_idx.and_then(|oi| {
                     let old = source.old_slice();
                     let o = &old[oi];
-                    (!o.is_shaped() && (rebreak || (o.is_fixed_wrap() && !can_fw_now))).then(|| (o.is_run(), o.is_fixed_wrap(), o.widths[0], o.lines, o.key, oi.checked_sub(1).map_or(start_flow, |i| old[i].flow())))
+                    (!o.is_shaped() && (rebreak || (o.is_fixed_wrap() && !can_fw_now))).then(|| defer_rebreak::WaitingMeta { is_run: o.is_run(), is_fixed_wrap: o.is_fixed_wrap(), width: o.widths[0], lines: o.lines, key: o.key, prev_from: oi.checked_sub(1).map_or(start_flow, |i| old[i].flow()) })
                 });
-                if let Some((is_run, is_fixed_wrap, o_width, o_lines, o_key, prev_from)) = waiting_rebreak {
+                if let Some(meta) = waiting_rebreak {
                     let from = last_placed_flow;
-                    if !is_fixed_wrap && can_rebreak_waiting && old_span.is_some() && is_run && from == prev_from && lazy::AsciiLine::fits_one_line(o_width, max_width) {
+                    if !meta.is_fixed_wrap && can_rebreak_waiting && old_span.is_some() && meta.is_run && from == meta.prev_from && lazy::AsciiLine::fits_one_line(meta.width, max_width) {
                         #[cfg(debug_assertions)]
-                        if let (Some(oi), Some(pl)) = (kept_idx, source.prev().and_then(|p| p.lazy.as_deref())) { debug_assert_eq!(source.old_slice()[oi].height.to_bits(), (lazy::advance_waiting_y(0.0, o_lines, pl.ascii.height) as f32).to_bits()); }
+                        if let (Some(oi), Some(pl)) = (kept_idx, source.prev().and_then(|p| p.lazy.as_deref())) { debug_assert_eq!(source.old_slice()[oi].height.to_bits(), (lazy::advance_waiting_y(0.0, meta.lines, pl.ascii.height) as f32).to_bits()); }
                         let flow = f.2;
                         place_one(ts, ascii, source, f, kept_idx);
                         last_placed_flow = flow;
                         return;
                     }
-                    again.clear();
-                    let (mut cached_ok, mut wc_borrow) = (false, None);
-                    if can_rebreak_fw_cached
-                        && let Some((old_a, old_b, delta)) = old_span
-                        && let Some(prev_wc) = prev_wrap_cache.as_ref()
-                        && let Some(m) = ascii.get_or_insert_with(|| ts.ascii_line_with(style, scale, spec.wrap_anywhere, spec.element_features).filter(|a| !spec.by_line || a.fixed_pitch)).as_deref()
-                        && let Some(fw) = fw_cfg(m)
-                        && let Ok(wc) = prev_wc.try_borrow()
-                    {
-                        let stamp = lazy::WrapCacheStamp::from_ascii_cfg(prev_doc_len, style_key, epoch_start, family_features_hash, m, fw);
-                        if is_run && (is_fixed_wrap || from == prev_from) {
-                            cached_ok = lazy::try_rebreak_fixed_wrap_run(&wc, &stamp, &mut wrap_cursor, m, fw, content, old_a, old_b, delta, o_lines, o_key, from, forced, style_key, Some(&pair_cache), &mut wrap_stage, &mut again);
-                        }
-                        if !cached_ok && wc.matches_stamp(&stamp) { wc_borrow = Some(wc); }
-                    }
-                    if !cached_ok {
-                        let m = if can_defer { ascii.get_or_insert_with(|| ts.ascii_line_with(style, scale, spec.wrap_anywhere, spec.element_features).filter(|a| !spec.by_line || a.fixed_pitch)).as_deref() } else { None };
-                        let rebreak_runs = if let Some(m) = m {
-                            let fw = fw_cfg(m);
-                            let wrap_lookup = wc_borrow.as_deref().zip(old_span).filter(|_| fw.is_some()).map(|(wc, (old_a, _, _))| lazy::WrapCacheLookup::new(wc, &mut wrap_cursor, old_a, f.0));
-                            Some(Runs { ascii: m, max_width, edit: false, eager: (eager_s, eager_e), fixed_wrap: fw, pairs: Some(&pair_cache), wrap_stage: fw.is_some().then_some(&mut wrap_stage), wrap_lookup })
-                        } else { None };
-                        note_rebreak_run_rescan();
-                        key_paragraphs(spec, &layout_spans, style_key, layout_disjoint, f.0, f.1, from, forced, rebreak_runs, &mut ts.line_scan, &mut again);
-                    }
+                    defer_rebreak::rebreak_waiting_run(ts, ascii, spec, &layout_spans, layout_disjoint, input, scale, max_width, style_key, forced, can_defer, can_fw_now, can_rebreak_fw_cached, (eager_s, eager_e), &pair_cache, prev_wrap_cache.as_deref(), prev_doc_len, epoch_start, family_features_hash, &mut wrap_cursor, &mut wrap_stage, f.0, f.1, old_span, meta, from, &mut again);
                     for rf in again.drain(..) {
                         let flow = rf.2;
                         place_one(ts, ascii, source, rf, None);
@@ -762,15 +705,30 @@ impl TextSystem {
                     last_placed_flow = flow;
                 }
             };
-            let prev_shifts = source.shifts_cloned();
-            let mut head_cur = prev_shifts.cursor_at(0);
+            let (mut head_cur, mut shaped_batch) = (prev_shifts.cursor_at(0), None::<defer_rebreak::ShapedBatch>);
             for idx in 0..head_len {
-                let (f, os) = { let q = &source.old_slice()[idx]; let (qs, qe) = q.byte_range_shifted(head_cur.delta_at(idx)); ((qs, qe, q.flow(), q.key, Box::default(), q.is_run().then_some(keying::FoundRun { height: q.height, widths: q.widths, lines: q.lines, fixed_wrap: q.is_fixed_wrap() })), (qs, qe, 0isize)) };
-                process_record(self, &mut ascii, &mut source, idx, f, Some(os));
+                let (qs, qe, flow, key, run, defer_ok) = {
+                    let q = &source.old_slice()[idx];
+                    let (qs, qe) = q.byte_range_shifted(head_cur.delta_at(idx));
+                    let ok = can_defer_shaped_rebreak && idx >= eager_s && idx.saturating_add(eager_e) < n && q.is_shaped() && !q.is_run() && qs < qe && qe <= content.len() && content.is_char_boundary(qs) && content.is_char_boundary(qe) && q.extra.is_none();
+                    (qs, qe, q.flow(), q.key, q.is_run().then_some(keying::FoundRun { height: q.height, widths: q.widths, lines: q.lines, fixed_wrap: q.is_fixed_wrap() }), ok)
+                };
+                if defer_ok {
+                    if let Some(b) = shaped_batch.as_mut() && b.flow == flow && b.end_idx - b.start_idx < RUN_LINES && b.b < content.len() && next_line_start(bytes, b.b) == qs {
+                        (b.end_idx, b.b) = (idx + 1, qe);
+                        continue;
+                    }
+                    if let Some(b) = shaped_batch.take() { process_record(self, &mut ascii, &mut source, defer_rebreak::RecordOp::DeferShaped(b)); }
+                    shaped_batch = Some(defer_rebreak::ShapedBatch { start_idx: idx, end_idx: idx + 1, a: qs, b: qe, flow });
+                    continue;
+                }
+                if let Some(b) = shaped_batch.take() { process_record(self, &mut ascii, &mut source, defer_rebreak::RecordOp::DeferShaped(b)); }
+                process_record(self, &mut ascii, &mut source, defer_rebreak::RecordOp::Single(idx, (qs, qe, flow, key, Box::default(), run), Some((qs, qe, 0isize))));
             }
+            if let Some(b) = shaped_batch.take() { process_record(self, &mut ascii, &mut source, defer_rebreak::RecordOp::DeferShaped(b)); }
             let mid_len = mid.len();
             for (j, f) in mid.into_iter().enumerate() {
-                process_record(self, &mut ascii, &mut source, head_len + j, f, None);
+                process_record(self, &mut ascii, &mut source, defer_rebreak::RecordOp::Single(head_len + j, f, None));
             }
             let mut tail_cur = prev_shifts.cursor_at(old_tail_start);
             for m in 0..tail_len {
@@ -780,7 +738,7 @@ impl TextSystem {
                     let (qs, qe) = q.byte_range_shifted(tail_cur.delta_at(oi));
                     (((qs as isize + tail_delta) as usize, (qe as isize + tail_delta) as usize, q.flow(), q.key, Box::default(), q.is_run().then_some(keying::FoundRun { height: q.height, widths: q.widths, lines: q.lines, fixed_wrap: q.is_fixed_wrap() })), (qs, qe, tail_delta))
                 };
-                process_record(self, &mut ascii, &mut source, head_len + mid_len + m, f, Some(os));
+                process_record(self, &mut ascii, &mut source, defer_rebreak::RecordOp::Single(head_len + mid_len + m, f, Some(os)));
             }
         }
         drop(pair_cache);

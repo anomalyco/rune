@@ -310,6 +310,7 @@ impl FixedWrapCfg {
         words: &str,
         eligible_known: bool,
         allow_bounded: bool,
+        require_exact_width: bool,
         pairs: Option<&AsciiPairCache>,
         group_plan: Option<super::BreakGroupPlan>,
         group_buf: &mut Vec<u16>,
@@ -328,7 +329,13 @@ impl FixedWrapCfg {
         }
         group_buf.clear();
         allow_bounded
-            .then(|| self.measure_bounded_line(ascii, words, pairs))
+            .then(|| {
+                if require_exact_width {
+                    self.measure_bounded_line_exact_width(ascii, words, pairs)
+                } else {
+                    self.measure_bounded_line(ascii, words, pairs)
+                }
+            })
             .flatten()
             .map(|m| (m, false, false))
     }
