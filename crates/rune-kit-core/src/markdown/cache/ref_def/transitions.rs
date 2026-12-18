@@ -259,6 +259,9 @@ pub(super) fn transition(mode: Mode, lists: &mut ListStack, b: u8) -> Step {
                 Replay(Mode::ListMarkerSpace { marker_end: col, spaces: 0, col, quotes: seen_quotes })
             }
             b' ' | b'\t' => Next(Mode::ContRuleTrail { ctx, ch, count }),
+            b'|' | b':' if ch == b'-' && matches!(ctx, ResumeCtx::InlineCode { .. }) => {
+                Next(Mode::SkipLine)
+            }
             b'\n' if is_rule_or_setext_end(ch, count) => Next(line_start()),
             _ => Replay(ctx.resume_after(u16::from(count))),
         },
@@ -266,6 +269,9 @@ pub(super) fn transition(mode: Mode, lists: &mut ListStack, b: u8) -> Step {
             b' ' | b'\t' => Next(Mode::ContRuleTrail { ctx, ch, count }),
             x if x == ch && matches!(ch, b'-' | b'*' | b'_') => {
                 Next(Mode::ContRuleTrail { ctx, ch, count: count.saturating_add(1) })
+            }
+            b'|' | b':' if ch == b'-' && matches!(ctx, ResumeCtx::InlineCode { .. }) => {
+                Next(Mode::SkipLine)
             }
             b'\n' if is_rule_or_setext_end(ch, count) => Next(line_start()),
             _ => Replay(ctx.resume_after(u16::from(count))),

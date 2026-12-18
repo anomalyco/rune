@@ -335,7 +335,8 @@ fn finish_list_marker(lists: &mut ListStack, marker_end: u16, spaces: u8, col: u
 }
 
 /// Shared continuation-line dispatcher for block interruptions inside multi-line labels and inline
-/// code spans (`>`, `-`/`*`/`+`, `===`/`---`/`***`/`___`, `#`, `1.`).
+/// code spans (`>`, `-`/`*`/`+`, `===`/`---`/`***`/`___`, `#`, `1.`, and leading `|`/`:` for
+/// paragraph-interrupting GFM table delimiters inside inline code spans).
 #[inline]
 fn step_continuation_start(ctx: ResumeCtx, seen_quotes: u8, col: u16, rel_indent: u8, b: u8) -> Option<Step> {
     use Step::{Next, Replay};
@@ -350,6 +351,7 @@ fn step_continuation_start(ctx: ResumeCtx, seen_quotes: u8, col: u16, rel_indent
         b'-' | b'*' | b'+' | b'=' | b'_' => {
             Next(Mode::ContInterrupt { ctx, ch: b, count: 1, seen_quotes, col: col.saturating_add(1) })
         }
+        b'|' | b':' if matches!(ctx, ResumeCtx::InlineCode { .. }) => Next(Mode::SkipLine),
         b'#' => Next(Mode::ContHash { ctx, count: 1 }),
         b'1' => Next(Mode::ContOrderedOne { ctx, seen_quotes, col: col.saturating_add(1), delim: false }),
         _ => return None,

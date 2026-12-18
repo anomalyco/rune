@@ -33,6 +33,11 @@ impl Options {
     /// GFM table rows. Intentionally excluded from [`Self::all`] so extension-only callers preserve
     /// GFM/HTML-parity cell padding.
     pub const NO_TABLE_CELL_PADDING: Self = Self(1 << 13);
+    /// Allows a GFM pipe table (when [`Self::ENABLE_TABLES`] is also set) to interrupt a
+    /// multi-line paragraph without a preceding blank line when the immediately preceding line
+    /// contains an unescaped `|` and matches the delimiter row's column count. Intentionally
+    /// excluded from [`Self::all`] so extension-only callers preserve `pulldown-cmark` 0.13 parity.
+    pub const TABLES_INTERRUPT_PARAGRAPH: Self = Self(1 << 14);
 
     const ALL_BITS: u32 = Self::ENABLE_TABLES.0
         | Self::ENABLE_FOOTNOTES.0
@@ -45,7 +50,8 @@ impl Options {
         | Self::ENABLE_AUTOLINKS.0;
 
     /// All recognized option bits, including opt-in behavior flags excluded from [`Self::all`].
-    const KNOWN_BITS: u32 = Self::ALL_BITS | Self::NO_TABLE_CELL_PADDING.0;
+    const KNOWN_BITS: u32 =
+        Self::ALL_BITS | Self::NO_TABLE_CELL_PADDING.0 | Self::TABLES_INTERRUPT_PARAGRAPH.0;
 
     /// Returns an empty set of options (strict CommonMark).
     #[must_use]
@@ -54,7 +60,7 @@ impl Options {
     }
 
     /// Returns a set containing every supported syntax extension (excluding opt-in modifiers such
-    /// as [`Self::NO_TABLE_CELL_PADDING`]).
+    /// as [`Self::NO_TABLE_CELL_PADDING`] and [`Self::TABLES_INTERRUPT_PARAGRAPH`]).
     #[must_use]
     pub const fn all() -> Self {
         Self(Self::ALL_BITS)
@@ -212,5 +218,16 @@ mod tests {
         let combined = Options::ENABLE_TABLES | Options::NO_TABLE_CELL_PADDING;
         assert_eq!(Options::from_bits_truncate(combined.bits() | (1 << 31)), combined);
         assert_eq!(combined & !Options::ENABLE_MATH, combined);
+        assert!(!Options::all().contains(Options::TABLES_INTERRUPT_PARAGRAPH));
+        assert_ne!(
+            Options::NO_TABLE_CELL_PADDING,
+            Options::TABLES_INTERRUPT_PARAGRAPH
+        );
+        assert_eq!(
+            Options::from_bits_truncate(Options::TABLES_INTERRUPT_PARAGRAPH.bits()),
+            Options::TABLES_INTERRUPT_PARAGRAPH,
+        );
+        let both = combined | Options::TABLES_INTERRUPT_PARAGRAPH;
+        assert_eq!(Options::from_bits_truncate(both.bits() | (1 << 31)), both);
     }
 }
