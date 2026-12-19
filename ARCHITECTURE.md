@@ -131,7 +131,7 @@ Every host drives a `Runtime<S>` (or multiple runtimes) through the same commit/
 - **iOS** (`crates/rune/src/platform/ios/`, `ios/RuneView/`, [`IOS.md`](IOS.md)): standalone (`UIApplicationMain`) and embedded UIKit/SwiftUI `RuneView` shell driving `LayerHost` over `CAMetalLayer` with `CADisplayLink` target-timestamp pacing, `UITextInput` + selection handles/edit menu, VoiceOver (`UIAccessibilityElement`), `UIPasteboard`, and `UIFeedbackGenerator` haptics.
 - **Android** (`crates/rune/src/platform/android/`, `crates/rune/android/`, [`ANDROID.md`](ANDROID.md)): Kotlin `RuneActivity`/`RuneView` (`SurfaceView` + `Choreographer`) driving `LayerHost` over `ANativeWindow` via JNI, with an in-activity `open_window` page stack, `InputConnection` IME, native selection handles/toolbar/magnifier, TalkBack (`rune_a11y::android` over `jni-sys`), clipboard, and haptics.
 - **Custom `Compositor`** (`crates/rune/src/compose.rs`): apps attach a `Compositor<S>` via `App::compositor` or `rune::run_with` to take over frame encoding (for example, drawing `rune-fx` or `rune-light` passes and custom `El::effect` slots) while keeping Rune's layout, animation, input, windows, and headless tooling.
-- **Web canvas** (`crates/rune/src/platform/web.rs`, `crates/rune/src/runtime/web/`): `wasm32` host drawing to an HTML `<canvas>` via WebGPU (or WebGL2 with the `webgl` feature), with a DOM accessibility mirror (`web/a11y`), a sliding-window hidden `<textarea>` IME bridge (`web/runtime.rs`), and static `--html` first-frame export (`web/export`).
+- **Web canvas** (`crates/rune/src/platform/web.rs`, `crates/rune/src/runtime/web/`): `wasm32` host drawing to an HTML `<canvas>` via WebGPU (falling back to the CPU renderer `CpuPainter` when WebGPU is unavailable; the WebGL2 GPU renderer was retired and `rune/webgl` is a deprecated no-op alias, while `cpu_canvas_gl.js` uses WebGL2 only as a `texSubImage2D` dirty-rect uploader for CPU frames), with a DOM accessibility mirror (`web/a11y`), a sliding-window hidden `<textarea>` IME bridge (`web/runtime.rs`), and static `--html` first-frame export (`web/export`).
 - **Headless tooling** (`crates/rune-devtools/src/tooling.rs`, `crates/rune-devtools/src/tooling/`): drives the same `Runtime` and `Renderer` offscreen on a fixed virtual clock for `--snap`, `--tree`, `--script`, `--trace`, `--strip`, `--video`, `--html`, and `--desktop`. Always compiled in debug builds; opt-in via the `tooling` feature in release builds.
 
 ## Renderer, backends, and shaders
@@ -140,7 +140,7 @@ Every host drives a `Runtime<S>` (or multiple runtimes) through the same commit/
 
 `crates/rune-gpu` dispatches GPU work across platforms:
 
-- **wgpu**: D3D12 on Windows (with WARP software fallback), Vulkan on Linux, Vulkan and GLES on Android, Metal on Apple, and WebGPU (or optional WebGL2) on `wasm32`.
+- **wgpu**: D3D12 on Windows (with WARP software fallback), Vulkan on Linux, Vulkan and GLES on Android, Metal on Apple, and WebGPU on `wasm32` (the WebGL2 renderer was retired; see [`WEB.md`](WEB.md)).
 - **Native Apple Metal backend** (`metal-backend` feature, default on in `rune` and `rune-gpu`): plugs Rune's native `objc2-metal` implementation into wgpu's `custom` backend on Apple targets. macOS apps use it by default (opt out with `App::gpu_backend(GpuBackend::Wgpu)` or `RUNE_GPU_BACKEND=wgpu`); iOS apps default to wgpu unless they choose `GpuBackend::Metal`.
 
 ### Shaders and uber-quad variants

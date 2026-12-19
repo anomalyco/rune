@@ -7,6 +7,7 @@ import {
     FALLBACK_ATTEMPTED_KEY,
     FALLBACK_STORAGE_KEY,
     FORCE_WEBGL_GLOBAL,
+    LAST_VARIANT_STORAGE_KEY,
     MVP_WASM_BYTES,
     WASM_FEATURE_PROBES,
     WEBGPU_READY_GLOBAL,
@@ -14,6 +15,8 @@ import {
     attachInitFallbackReload,
     bootRune,
     checkWasmSupport,
+    predictGpuVariant,
+    safeLocalStorage,
     selectGpuVariant,
     variantPaths,
 } from './web-loader.mjs';
@@ -1314,4 +1317,721 @@ test('checkWasmSupport handles optional wide-arithmetic probe (#8629)', async ()
     assert.equal(missingRes.supported, false);
     assert.equal(missingRes.reason, 'missing-features');
     assert.deepEqual([...missingRes.unsupported], ['wide-arithmetic']);
+});
+
+test('predictGpuVariant follows 5-step precedence without consuming the fallback marker', () => {
+    assert.equal(LAST_VARIANT_STORAGE_KEY, 'rune:last-gpu-variant');
+    const gpuNav = { gpu: { async requestAdapter() { return {}; } } };
+    const throwingStorage = {
+        getItem() { throw new Error('blocked'); },
+        setItem() { throw new Error('blocked'); },
+        removeItem() { throw new Error('blocked'); },
+    };
+
+    // 1. Explicit query override wins over sessionStorage, localStorage, and missing navigator.gpu.
+    assert.equal(predictGpuVariant({
+        navigator: {},
+        search: '?renderer=webgpu',
+        storage: makeMemoryStorage({ [FALLBACK_STORAGE_KEY]: '1' }),
+        localStorage: makeMemoryStorage({ [LAST_VARIANT_STORAGE_KEY]: 'webgl' }),
+    }), 'webgpu');
+    assert.equal(predictGpuVariant({
+        navigator: gpuNav,
+        search: '?renderer=webgl2',
+        storage: makeMemoryStorage(),
+        localStorage: makeMemoryStorage({ [LAST_VARIANT_STORAGE_KEY]: 'webgpu' }),
+    }), 'webgl');
+    assert.equal(predictGpuVariant({
+        navigator: gpuNav,
+        search: '?foo=1&renderer=%20WebGL%20',
+        storage: makeMemoryStorage(),
+        localStorage: makeMemoryStorage({ [LAST_VARIANT_STORAGE_KEY]: 'webgpu' }),
+    }), 'webgl');
+
+    // 2. sessionStorage fallback marker selects webgl without removing the marker.
+    const fbStorage = makeMemoryStorage({ [FALLBACK_STORAGE_KEY]: '1' });
+    assert.equal(predictGpuVariant({
+        navigator: gpuNav,
+        search: '',
+        storage: fbStorage,
+        localStorage: makeMemoryStorage({ [LAST_VARIANT_STORAGE_KEY]: 'webgpu' }),
+    }), 'webgl');
+    assert.equal(fbStorage.getItem(FALLBACK_STORAGE_KEY), '1');
+
+    // 3. Missing navigator.gpu or requestAdapter predicts webgl even if localStorage remembers webgpu.
+    for (const nav of [undefined, null, {}, { gpu: null }, { gpu: {} }]) {
+        assert.equal(predictGpuVariant({
+            navigator: nav,
+            search: '',
+            storage: makeMemoryStorage(),
+            localStorage: makeMemoryStorage({ [LAST_VARIANT_STORAGE_KEY]: 'webgpu' }),
+        }), 'webgl');
+    }
+
+    // 4. Remembered localStorage variant applies when navigator.gpu.requestAdapter exists.
+    assert.equal(predictGpuVariant({
+        navigator: gpuNav,
+        search: '',
+        storage: makeMemoryStorage(),
+        localStorage: makeMemoryStorage({ [LAST_VARIANT_STORAGE_KEY]: 'webgl' }),
+    }), 'webgl');
+    assert.equal(predictGpuVariant({
+        navigator: gpuNav,
+        search: '',
+        storage: makeMemoryStorage(),
+        localStorage: makeMemoryStorage({ [LAST_VARIANT_STORAGE_KEY]: 'webgpu' }),
+    }), 'webgpu');
+
+    // 5. Default is webgpu when navigator.gpu.requestAdapter exists and storage is empty, unknown, or throwing.
+    assert.equal(predictGpuVariant({
+        navigator: gpuNav,
+        search: '',
+        storage: makeMemoryStorage(),
+        localStorage: makeMemoryStorage({ [LAST_VARIANT_STORAGE_KEY]: 'unknown' }),
+    }), 'webgpu');
+    assert.equal(predictGpuVariant({
+        navigator: gpuNav,
+        search: '',
+        storage: throwingStorage,
+        localStorage: throwingStorage,
+    }), 'webgpu');
+});
+
+test('safeLocalStorage skips globalThis.localStorage getter when window and document are absent', async () => {
+    const origLocalDesc = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    const origWindowDesc = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    let getterCalls = 0;
+    Object.defineProperty(globalThis, 'localStorage', {
+        configurable: true,
+        get() {
+            getterCalls += 1;
+            throw new Error('SecurityError: localStorage disabled');
+        },
+    });
+    try {
+        assert.equal(safeLocalStorage(), null);
+        assert.equal(getterCalls, 0);
+
+        const custom = makeMemoryStorage();
+        assert.strictEqual(safeLocalStorage({ localStorage: custom }), custom);
+        assert.equal(safeLocalStorage({ localStorage: null }), null);
+        assert.equal(getterCalls, 0);
+
+        const sel = await selectGpuVariant({ navigator: {}, search: '', storage: makeMemoryStorage() });
+        assert.equal(sel.variant, 'webgl');
+        assert.equal(getterCalls, 0);
+
+        // When window exists, safeLocalStorage catches a throwing getter and returns null.
+        Object.defineProperty(globalThis, 'window', { configurable: true, value: {} });
+        assert.equal(safeLocalStorage(), null);
+        assert.equal(getterCalls, 1);
+    } finally {
+        if (origWindowDesc) {
+            Object.defineProperty(globalThis, 'window', origWindowDesc);
+        } else {
+            delete globalThis.window;
+        }
+        if (origLocalDesc) {
+            Object.defineProperty(globalThis, 'localStorage', origLocalDesc);
+        } else {
+            delete globalThis.localStorage;
+        }
+    }
+});
+
+test('LAST_VARIANT_STORAGE_KEY persists across selection, fallback, error recovery, and ready hook; skips overrides and unsupported Wasm', async () => {
+    const ls = makeMemoryStorage();
+    await selectGpuVariant({
+        navigator: { gpu: { async requestAdapter() { return {}; } } },
+        search: '',
+        storage: makeMemoryStorage(),
+        localStorage: ls,
+    });
+    assert.equal(ls.getItem(LAST_VARIANT_STORAGE_KEY), 'webgpu');
+
+    // Query overrides must not overwrite remembered variant.
+    await selectGpuVariant({
+        navigator: { gpu: { async requestAdapter() { return {}; } } },
+        search: '?renderer=webgl',
+        storage: makeMemoryStorage(),
+        localStorage: ls,
+    });
+    assert.equal(ls.getItem(LAST_VARIANT_STORAGE_KEY), 'webgpu');
+
+    // No-adapter persists webgl.
+    await selectGpuVariant({
+        navigator: { gpu: { async requestAdapter() { return null; } } },
+        search: '',
+        storage: makeMemoryStorage(),
+        localStorage: ls,
+    });
+    assert.equal(ls.getItem(LAST_VARIANT_STORAGE_KEY), 'webgl');
+
+    // attachInitFallbackReload persists webgl and ignores throwing localStorage.
+    const fbLs = makeMemoryStorage({ [LAST_VARIANT_STORAGE_KEY]: 'webgpu' });
+    const target = makeEventTarget();
+    let reloads = 0;
+    const detach = attachInitFallbackReload({
+        eventTarget: target,
+        location: { reload() { reloads += 1; } },
+        storage: makeMemoryStorage(),
+        localStorage: fbLs,
+    });
+    target.dispatch('runegpufallback', { stage: 'init', reason: 'device failed' });
+    detach();
+    assert.equal(reloads, 1);
+    assert.equal(fbLs.getItem(LAST_VARIANT_STORAGE_KEY), 'webgl');
+
+    const throwTarget = makeEventTarget();
+    let throwReloads = 0;
+    const detachThrow = attachInitFallbackReload({
+        eventTarget: throwTarget,
+        location: { reload() { throwReloads += 1; } },
+        storage: makeMemoryStorage(),
+        localStorage: { setItem() { throw new Error('quota'); } },
+    });
+    throwTarget.dispatch('runegpufallback', { stage: 'init', reason: 'device failed' });
+    detachThrow();
+    assert.equal(throwReloads, 1);
+
+    // bootRune non-split error fallback persists webgl.
+    const errLs = makeMemoryStorage();
+    const errRes = await bootRune({
+        navigator: { gpu: { async requestAdapter() { return {}; } } },
+        search: '',
+        storage: makeMemoryStorage(),
+        localStorage: errLs,
+        eventTarget: makeEventTarget(),
+        importModule: async (spec) => (spec === './app.js'
+            ? { default: async () => { throw new Error('init boom'); } }
+            : { default: async () => {} }),
+    });
+    assert.equal(errRes.variant, 'webgl');
+    assert.equal(errLs.getItem(LAST_VARIANT_STORAGE_KEY), 'webgl');
+
+    // onWebGpuReady hook persists webgpu.
+    const readyLs = makeMemoryStorage();
+    const readyGlobal = {};
+    await bootRune({
+        navigator: { gpu: { async requestAdapter() { return {}; } } },
+        search: '',
+        storage: makeMemoryStorage(),
+        localStorage: readyLs,
+        eventTarget: makeEventTarget(),
+        global: readyGlobal,
+        importModule: async () => ({ default: async () => {} }),
+    });
+    readyLs.setItem(LAST_VARIANT_STORAGE_KEY, 'webgl');
+    readyGlobal[WEBGPU_READY_GLOBAL]();
+    assert.equal(readyLs.getItem(LAST_VARIANT_STORAGE_KEY), 'webgpu');
+
+    // Unsupported WebAssembly must never touch localStorage (#8629).
+    let lsTouches = 0;
+    const handled = await bootRune({
+        webAssembly: null,
+        localStorage: {
+            getItem() { lsTouches += 1; return null; },
+            setItem() { lsTouches += 1; },
+            removeItem() { lsTouches += 1; },
+        },
+        onUnsupported: () => {},
+    });
+    assert.equal(handled.supported, false);
+    assert.equal(lsTouches, 0);
+});
+
+test('bootRune speculatively fetches split wasm/manifest and imports chunk-loader.js in parallel with requestAdapter, reusing one-shot responses and aborting on misprediction', async () => {
+    const defer = () => {
+        let resolve;
+        let reject;
+        const promise = new Promise((res, rej) => {
+            resolve = res;
+            reject = rej;
+        });
+        return { promise, resolve, reject };
+    };
+    const splitVersions = {
+        chunkLoader: 'cl1',
+        webgpu: { js: 'gj', wasm: 'gw', manifest: 'gm' },
+        webgl: { js: 'lj', wasm: 'lw', manifest: 'lm' },
+    };
+
+    // 1. Match: speculative wasm & manifest and chunk-loader.js start before requestAdapter settles,
+    //    match URL/Request inputs once, and fall back to fresh fetch on retry.
+    const matchCalled = defer();
+    const matchGate = defer();
+    const matchImported = [];
+    const matchFetched = [];
+    const matchCounts = new Map();
+    const matchLs = makeMemoryStorage();
+    const mockSplitMod = {
+        createSplitLoader(opts) {
+            return {
+                async compileMain(wasmUrl) {
+                    const first = await opts.fetch(new Request(wasmUrl));
+                    assert.equal(first.ok, true);
+                    // Second call for the same URL must bypass the consumed one-shot entry.
+                    const retry = await opts.fetch(wasmUrl);
+                    assert.equal(retry.ok, true);
+                    return { fakeModule: wasmUrl };
+                },
+                async getManifest() {
+                    const res = await opts.fetch(new URL(opts.manifestUrl));
+                    return res.json();
+                },
+                bindMain() {},
+                destroy() {},
+            };
+        },
+    };
+
+    const matchPromise = bootRune({
+        navigator: {
+            gpu: {
+                requestAdapter() {
+                    matchCalled.resolve();
+                    return matchGate.promise;
+                },
+            },
+        },
+        search: '',
+        baseUrl: 'https://example.test/app',
+        storage: makeMemoryStorage(),
+        localStorage: matchLs,
+        eventTarget: makeEventTarget(),
+        versions: splitVersions,
+        fetch: async (input, init) => {
+            const url = typeof input === 'string' ? input : input.url ?? input.href;
+            matchFetched.push({ url, signal: init?.signal });
+            matchCounts.set(url, (matchCounts.get(url) ?? 0) + 1);
+            return { ok: true, status: 200, json: async () => ({ build_id: '0123456789abcdef', chunks: [] }) };
+        },
+        importModule: async (spec) => {
+            matchImported.push(spec);
+            if (spec.includes('chunk-loader.js')) return mockSplitMod;
+            return { default: async () => ({}) };
+        },
+    });
+
+    await matchCalled.promise;
+    assert.deepEqual(matchImported, ['https://example.test/app/chunk-loader.js?v=cl1']);
+    assert.deepEqual(matchFetched.map((f) => f.url), [
+        'https://example.test/app/app_bg.wasm?v=gw',
+        'https://example.test/app/split-manifest.json?v=gm',
+    ]);
+
+    matchGate.resolve({});
+    const matchRes = await matchPromise;
+    assert.equal(matchRes.variant, 'webgpu');
+    assert.equal(matchCounts.get('https://example.test/app/split-manifest.json?v=gm'), 1);
+    assert.equal(matchCounts.get('https://example.test/app/app_bg.wasm?v=gw'), 2);
+    assert.deepEqual(matchImported, [
+        'https://example.test/app/chunk-loader.js?v=cl1',
+        'https://example.test/app/app.js?v=gj',
+    ]);
+    assert.equal(matchLs.getItem(LAST_VARIANT_STORAGE_KEY), 'webgpu');
+
+    // 2. Misprediction: aborts speculative webgpu fetches, reuses shared chunk-loader.js, persists webgl.
+    const misCalled = defer();
+    const misGate = defer();
+    const misImported = [];
+    const misFetched = [];
+    const misLs = makeMemoryStorage();
+    const misSplitMod = {
+        createSplitLoader(opts) {
+            return {
+                async compileMain(wasmUrl) {
+                    await opts.fetch(wasmUrl);
+                    return {};
+                },
+                async getManifest() {
+                    await opts.fetch(opts.manifestUrl);
+                    return {};
+                },
+                bindMain() {},
+                destroy() {},
+            };
+        },
+    };
+
+    const misPromise = bootRune({
+        navigator: {
+            gpu: {
+                requestAdapter() {
+                    misCalled.resolve();
+                    return misGate.promise;
+                },
+            },
+        },
+        search: '',
+        baseUrl: 'https://example.test/app',
+        storage: makeMemoryStorage(),
+        localStorage: misLs,
+        eventTarget: makeEventTarget(),
+        versions: splitVersions,
+        fetch: async (url, init) => {
+            misFetched.push({ url: String(url), signal: init?.signal });
+            return { ok: true, status: 200, json: async () => ({}) };
+        },
+        importModule: async (spec) => {
+            misImported.push(spec);
+            if (spec.includes('chunk-loader.js')) return misSplitMod;
+            return { default: async () => ({}) };
+        },
+    });
+
+    await misCalled.promise;
+    assert.equal(misFetched.length, 2);
+    assert.equal(misFetched[0].signal.aborted, false);
+    assert.equal(misFetched[1].signal.aborted, false);
+
+    misGate.resolve(null);
+    const misRes = await misPromise;
+    assert.equal(misRes.variant, 'webgl');
+    assert.equal(misFetched[0].signal.aborted, true);
+    assert.equal(misFetched[1].signal.aborted, true);
+    assert.deepEqual(misImported, [
+        'https://example.test/app/chunk-loader.js?v=cl1',
+        'https://example.test/app/app-webgl.js?v=lj',
+    ]);
+    assert.deepEqual(misFetched.slice(2).map((f) => f.url), [
+        'https://example.test/app/app-webgl_bg.wasm?v=lw',
+        'https://example.test/app/split-manifest-webgl.json?v=lm',
+    ]);
+    assert.equal(misLs.getItem(LAST_VARIANT_STORAGE_KEY), 'webgl');
+
+    // 3. Repeat visit with remembered webgl predicts webgl directly without fetching webgpu wasm.
+    const repeatFetched = [];
+    const repeatRes = await bootRune({
+        navigator: { gpu: { async requestAdapter() { return null; } } },
+        search: '',
+        baseUrl: 'https://example.test/app',
+        storage: makeMemoryStorage(),
+        localStorage: misLs,
+        eventTarget: makeEventTarget(),
+        versions: splitVersions,
+        fetch: async (url) => {
+            repeatFetched.push(String(url));
+            return { ok: true, status: 200, json: async () => ({}) };
+        },
+        importModule: async (spec) => (spec.includes('chunk-loader.js') ? misSplitMod : { default: async () => ({}) }),
+    });
+    assert.equal(repeatRes.variant, 'webgl');
+    assert.deepEqual(repeatFetched, [
+        'https://example.test/app/app-webgl_bg.wasm?v=lw',
+        'https://example.test/app/split-manifest-webgl.json?v=lm',
+    ]);
+
+    // 4. Split init error reload persists webgl in localStorage, and missing AbortController does not throw.
+    const reloadLs = makeMemoryStorage({ [LAST_VARIANT_STORAGE_KEY]: 'webgpu' });
+    let splitReloads = 0;
+    const origAbort = globalThis.AbortController;
+    globalThis.AbortController = undefined;
+    try {
+        const reloadRes = await bootRune({
+            navigator: { gpu: { async requestAdapter() { return {}; } } },
+            search: '',
+            baseUrl: 'https://example.test/app',
+            storage: makeMemoryStorage(),
+            localStorage: reloadLs,
+            eventTarget: makeEventTarget(),
+            location: { reload() { splitReloads += 1; } },
+            versions: splitVersions,
+            fetch: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+            importModule: async (spec) => (spec.includes('chunk-loader.js')
+                ? misSplitMod
+                : { default: async () => { throw new Error('split init fail'); } }),
+        });
+        assert.equal(reloadRes.reloaded, true);
+        assert.equal(splitReloads, 1);
+        assert.equal(reloadLs.getItem(LAST_VARIANT_STORAGE_KEY), 'webgl');
+    } finally {
+        globalThis.AbortController = origAbort;
+    }
+});
+
+test('bootRune speculatively fetches non-split wasm without speculatively importing js', async () => {
+    const defer = () => {
+        let resolve;
+        const promise = new Promise((res) => { resolve = res; });
+        return { promise, resolve };
+    };
+
+    // Match: wasm starts before requestAdapter resolves, js imports only after, init receives prefetched response.
+    const called = defer();
+    const gate = defer();
+    const fetched = [];
+    const imported = [];
+    const initArgs = [];
+    const sentinel = { ok: true, status: 200, tag: 'prefetched-wasm' };
+
+    const bootPromise = bootRune({
+        navigator: { gpu: { requestAdapter() { called.resolve(); return gate.promise; } } },
+        search: '',
+        baseUrl: 'https://example.test/app',
+        storage: makeMemoryStorage(),
+        localStorage: makeMemoryStorage(),
+        eventTarget: makeEventTarget(),
+        fetch: async (url, init) => {
+            fetched.push({ url: String(url), signal: init?.signal });
+            return sentinel;
+        },
+        importModule: async (spec) => {
+            imported.push(spec);
+            return { default: async (arg) => { initArgs.push(arg); } };
+        },
+    });
+
+    await called.promise;
+    assert.deepEqual(fetched.map((f) => f.url), ['https://example.test/app/app_bg.wasm']);
+    assert.deepEqual(imported, []);
+
+    gate.resolve({});
+    const res = await bootPromise;
+    assert.equal(res.variant, 'webgpu');
+    assert.equal(fetched.length, 1);
+    assert.deepEqual(imported, ['https://example.test/app/app.js']);
+    assert.equal(initArgs.length, 1);
+    assert.strictEqual(await initArgs[0].module_or_path, sentinel);
+
+    // Misprediction: aborts speculative webgpu wasm fetch and never imports app.js.
+    const misCalled = defer();
+    const misGate = defer();
+    const misFetched = [];
+    const misImported = [];
+    const misPromise = bootRune({
+        navigator: { gpu: { requestAdapter() { misCalled.resolve(); return misGate.promise; } } },
+        search: '',
+        baseUrl: 'https://example.test/app',
+        storage: makeMemoryStorage(),
+        localStorage: makeMemoryStorage(),
+        eventTarget: makeEventTarget(),
+        fetch: async (url, init) => {
+            misFetched.push({ url: String(url), signal: init?.signal });
+            return sentinel;
+        },
+        importModule: async (spec) => {
+            misImported.push(spec);
+            return { default: async () => {} };
+        },
+    });
+
+    await misCalled.promise;
+    assert.equal(misFetched[0].signal.aborted, false);
+    assert.deepEqual(misImported, []);
+
+    misGate.resolve(null);
+    const misRes = await misPromise;
+    assert.equal(misRes.variant, 'webgl');
+    assert.equal(misFetched[0].signal.aborted, true);
+    assert.deepEqual(misImported, ['https://example.test/app/app-webgl.js']);
+});
+
+test('bootRune uses splitLoaderOptions.fetch for speculative and subsequent split fetches without touching globalThis.fetch', async () => {
+    const defer = () => {
+        let resolve;
+        const promise = new Promise((res) => { resolve = res; });
+        return { promise, resolve };
+    };
+    const chunkLoaderMod = await import('./web-chunk-loader.mjs');
+    const encodeU32 = (n) => {
+        const out = [];
+        let v = n >>> 0;
+        do { let b = v & 0x7f; v >>>= 7; if (v) b |= 0x80; out.push(b); } while (v);
+        return out;
+    };
+    const encodeStr = (s) => { const b = [...new TextEncoder().encode(s)]; return [...encodeU32(b.length), ...b]; };
+    const encodeSec = (id, p) => [id, ...encodeU32(p.length), ...p];
+    const encodeCustom = (name, text) => encodeSec(0, [...encodeStr(name), ...new TextEncoder().encode(text)]);
+    const buildId = '1122334455667788';
+    const mainBytes = new Uint8Array([
+        0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+        ...encodeSec(5, [1, 0x00, 1]),
+        ...encodeSec(7, [1, ...encodeStr('memory'), 0x02, 0]),
+        ...encodeCustom('rune_build_id', buildId),
+    ]);
+    const routeBytes = new Uint8Array([
+        0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+        ...encodeSec(1, [1, 0x60, 0, 1, 0x7f]),
+        ...encodeSec(2, [1, ...encodeStr('__rune_main'), ...encodeStr('memory'), 0x02, 0x00, 1]),
+        ...encodeSec(3, [1, 0]),
+        ...encodeSec(7, [1, ...encodeStr('val'), 0x00, 0]),
+        ...encodeSec(10, [1, 5, 0, 0x41, 0xcd, 0x00, 0x0b]),
+    ]);
+    const manifest = {
+        build_id: buildId,
+        main: { file: 'app_bg.wasm', raw_bytes: mainBytes.length },
+        shared: null,
+        chunks: [{ name: 'route', file: 'route.aaaaaaaaaaaa.wasm', raw_bytes: routeBytes.length, imports: ['main'], split_points: [] }],
+    };
+    const splitVersions = {
+        chunkLoader: 'cl9',
+        webgpu: { js: 'gj', wasm: 'gw', manifest: 'gm' },
+        webgl: { js: 'lj', wasm: 'lw', manifest: 'lm' },
+    };
+
+    const origFetchDesc = Object.getOwnPropertyDescriptor(globalThis, 'fetch');
+    const origWindowDesc = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    Object.defineProperty(globalThis, 'window', { configurable: true, value: {} });
+    Object.defineProperty(globalThis, 'fetch', {
+        configurable: true,
+        value: () => { throw new Error('globalThis.fetch must not be called when splitLoaderOptions.fetch is supplied'); },
+    });
+    try {
+        const adapterCalled = defer();
+        const adapterGate = defer();
+        const customCalls = [];
+        const customFetch = async (url) => {
+            const s = String(url);
+            customCalls.push(s);
+            const clean = s.split('?')[0];
+            if (clean.endsWith('/split-manifest.json')) return { ok: true, status: 200, json: async () => manifest };
+            if (clean.endsWith('/app_bg.wasm')) return { ok: true, status: 200, arrayBuffer: async () => mainBytes.buffer.slice(0) };
+            if (clean.endsWith('/route.aaaaaaaaaaaa.wasm')) return { ok: true, status: 200, arrayBuffer: async () => routeBytes.buffer.slice(0) };
+            return { ok: false, status: 404 };
+        };
+
+        const bootPromise = bootRune({
+            navigator: { gpu: { requestAdapter() { adapterCalled.resolve(); return adapterGate.promise; } } },
+            search: '',
+            baseUrl: 'https://example.test/app',
+            storage: makeMemoryStorage(),
+            localStorage: makeMemoryStorage(),
+            eventTarget: makeEventTarget(),
+            global: {},
+            versions: splitVersions,
+            splitLoaderOptions: { fetch: customFetch },
+            importModule: async (spec) => (spec.includes('chunk-loader.js')
+                ? chunkLoaderMod
+                : { default: async ({ module_or_path }) => (await WebAssembly.instantiate(module_or_path)).exports }),
+        });
+
+        await adapterCalled.promise;
+        assert.deepEqual(customCalls, [
+            'https://example.test/app/app_bg.wasm?v=gw',
+            'https://example.test/app/split-manifest.json?v=gm',
+        ]);
+
+        adapterGate.resolve({});
+        const res = await bootPromise;
+        assert.equal(res.variant, 'webgpu');
+        const route = await res.splitLoader.load('route');
+        assert.equal(route.exports.val(), 77);
+        assert.deepEqual(customCalls, [
+            'https://example.test/app/app_bg.wasm?v=gw',
+            'https://example.test/app/split-manifest.json?v=gm',
+            'https://example.test/app/route.aaaaaaaaaaaa.wasm',
+        ]);
+        res.splitLoader.destroy();
+    } finally {
+        if (origFetchDesc) Object.defineProperty(globalThis, 'fetch', origFetchDesc);
+        else delete globalThis.fetch;
+        if (origWindowDesc) Object.defineProperty(globalThis, 'window', origWindowDesc);
+        else delete globalThis.window;
+    }
+});
+
+test('bootRune forwards top-level prefetchChunks to createSplitLoader unless splitLoaderOptions.prefetchChunks is set', async () => {
+    const chunkLoaderMod = await import('./web-chunk-loader.mjs');
+    const defer = () => {
+        let resolve;
+        const promise = new Promise((res) => { resolve = res; });
+        return { promise, resolve };
+    };
+    const encodeU32 = (n) => {
+        const out = [];
+        let v = n >>> 0;
+        do { let b = v & 0x7f; v >>>= 7; if (v) b |= 0x80; out.push(b); } while (v);
+        return out;
+    };
+    const encodeStr = (s) => { const b = [...new TextEncoder().encode(s)]; return [...encodeU32(b.length), ...b]; };
+    const encodeSec = (id, p) => [id, ...encodeU32(p.length), ...p];
+    const encodeCustom = (name, text) => encodeSec(0, [...encodeStr(name), ...new TextEncoder().encode(text)]);
+    const buildId = 'aabbccddeeff0011';
+    const mainBytes = new Uint8Array([
+        0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+        ...encodeSec(5, [1, 0x00, 1]),
+        ...encodeSec(7, [1, ...encodeStr('memory'), 0x02, 0]),
+        ...encodeCustom('rune_build_id', buildId),
+    ]);
+    const routeBytes = new Uint8Array([
+        0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+        ...encodeSec(1, [1, 0x60, 0, 1, 0x7f]),
+        ...encodeSec(2, [1, ...encodeStr('__rune_main'), ...encodeStr('memory'), 0x02, 0x00, 1]),
+        ...encodeSec(3, [1, 0]),
+        ...encodeSec(7, [1, ...encodeStr('val'), 0x00, 0]),
+        ...encodeSec(10, [1, 4, 0, 0x41, 9, 0x0b]),
+    ]);
+    const manifest = {
+        build_id: buildId,
+        main: { file: 'app_bg.wasm', raw_bytes: mainBytes.length },
+        shared: null,
+        chunks: [
+            { name: 'route', file: 'route.111111111111.wasm', raw_bytes: routeBytes.length, imports: ['main'], split_points: [] },
+            { name: 'other', file: 'other.222222222222.wasm', raw_bytes: routeBytes.length, imports: ['main'], split_points: [] },
+        ],
+    };
+    const splitVersions = {
+        chunkLoader: 'cl10',
+        webgpu: { js: 'gj', wasm: 'gw', manifest: 'gm' },
+        webgl: { js: 'lj', wasm: 'lw', manifest: 'lm' },
+    };
+
+    const routeFetched = defer();
+    const calls = [];
+    const res = await bootRune({
+        navigator: { gpu: { async requestAdapter() { return {}; } } },
+        search: '',
+        baseUrl: 'https://example.test/app',
+        storage: makeMemoryStorage(),
+        localStorage: makeMemoryStorage(),
+        eventTarget: makeEventTarget(),
+        global: {},
+        versions: splitVersions,
+        prefetchChunks: ['route'],
+        fetch: async (url) => {
+            const clean = String(url).split('?')[0];
+            calls.push(clean);
+            if (clean.endsWith('/split-manifest.json')) return { ok: true, status: 200, json: async () => manifest };
+            if (clean.endsWith('/app_bg.wasm')) return { ok: true, status: 200, arrayBuffer: async () => mainBytes.buffer.slice(0) };
+            if (clean.endsWith('/route.111111111111.wasm')) {
+                routeFetched.resolve();
+                return { ok: true, status: 200, arrayBuffer: async () => routeBytes.buffer.slice(0) };
+            }
+            return { ok: false, status: 404 };
+        },
+        importModule: async (spec) => (spec.includes('chunk-loader.js')
+            ? chunkLoaderMod
+            : { default: async ({ module_or_path }) => (await WebAssembly.instantiate(module_or_path)).exports }),
+    });
+    await routeFetched.promise;
+    const loaded = await res.splitLoader.load('route');
+    assert.equal(loaded.exports.val(), 9);
+    assert.equal(calls.filter((u) => u.endsWith('/route.111111111111.wasm')).length, 1);
+    res.splitLoader.destroy();
+
+    // Explicit splitLoaderOptions.prefetchChunks takes precedence over top-level prefetchChunks.
+    let seenPrefetch = null;
+    const overrideRes = await bootRune({
+        navigator: { gpu: { async requestAdapter() { return {}; } } },
+        search: '',
+        baseUrl: 'https://example.test/app',
+        storage: makeMemoryStorage(),
+        localStorage: makeMemoryStorage(),
+        eventTarget: makeEventTarget(),
+        versions: splitVersions,
+        prefetchChunks: ['route'],
+        splitLoaderOptions: { prefetchChunks: ['other'] },
+        fetch: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+        importModule: async (spec) => (spec.includes('chunk-loader.js')
+            ? {
+                createSplitLoader(opts) {
+                    seenPrefetch = opts.prefetchChunks;
+                    return { compileMain: async () => ({}), getManifest: async () => ({}), bindMain() {}, destroy() {} };
+                },
+            }
+            : { default: async () => ({}) }),
+    });
+    assert.deepEqual(seenPrefetch, ['other']);
+    assert.equal(overrideRes.variant, 'webgpu');
 });
