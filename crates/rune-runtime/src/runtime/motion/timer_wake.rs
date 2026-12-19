@@ -45,13 +45,13 @@ use wall::WallWakeState;
     #[doc(hidden)] pub live_subscriptions: HashMap<live_latch::SourceKey, Arc<crate::live::Subscription>>,
     /// Events whose handler said `Tx::live_only`, and so didn't commit.
     #[doc(hidden)] pub live_only_skips: u64,
-    /// Incremented once per frame when `latch_live` mutates an in-scene, non-secure `LiveText`
-    /// in place without a commit, so accessibility stamps notice in O(1).
+    /// Bumped when `latch_live` changes in-scene non-secure `LiveText` or `RangeValue` (for a11y).
     #[doc(hidden)] pub live_text_gen: u64,
-    /// Incremented when in-place live layout or reflow geometry changes without a commit
-    /// (distinct from `live_text_gen`, which stays reserved for genuine text/value mutations).
+    /// Bumped when `latch_live` changes `LiveText` (for `IdlePaintStamp`, excludes `RangeValue`).
+    #[doc(hidden)] pub live_paint_text_gen: u64,
+    /// Bumped when in-place live layout or reflow changes geometry without a commit.
     #[doc(hidden)] pub live_layout_gen: u64,
-    /// True when the latest `latch_live` mutated any `LiveText` or `Live` property binding.
+    /// True when the latest `latch_live` mutated any `LiveText` or visual `Live` property binding.
     #[doc(hidden)] pub last_latch_mutated: bool,
     /// True when every mutation in the latest `latch_live` was a direct unsmoothed `Property::Fill`.
     #[doc(hidden)] pub last_latch_only_direct_fills: bool,
@@ -134,6 +134,7 @@ impl FrameState {
             live_subscriptions: HashMap::default(),
             live_only_skips: 0,
             live_text_gen: 0,
+            live_paint_text_gen: 0,
             live_layout_gen: 0,
             last_latch_mutated: false,
             last_latch_only_direct_fills: false,
