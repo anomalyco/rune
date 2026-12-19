@@ -403,6 +403,7 @@ impl PaintKeep {
         else { (st.base_gen, st.to_gen, st.len, st.valid) = (prev_gen, cur_gen, len, true); }
         st.clean_spans.clear();
         if !clean_epochs_proven || skip_spans.is_empty() || text_fill_gen != st.text_fill_gen_at_paint { return; }
+        if !records::reused_spans_ordered_disjoint(reused) { return; }
         debug_assert!(live_nodes.windows(2).all(|w| w[0] < w[1]));
         let mut ri = 0usize;
         for cs in skip_spans {
@@ -871,13 +872,12 @@ mod tests {
         // Invalidating only the second reuse span declines the first interval while preserving a
         // later independent interval.
         let two_skip = [clean(0, 0, 10), clean(12, 12, 4)];
-        let bad_cases: [(&str, &[ReusedSpan]); 8] = [
+        let bad_cases: [(&str, &[ReusedSpan]); 7] = [
             ("changed-path", &[span(0, 5), ReusedSpan { same_path: false, ..span(5, 5) }, span(12, 4)]),
             ("not-moved", &[span(0, 5), ReusedSpan { moved: false, ..span(5, 5) }, span(12, 4)]),
             ("shifted-plus", &[span(0, 5), ReusedSpan { old_start: 6, ..span(5, 5) }, span(12, 4)]),
             ("shifted-minus", &[span(0, 5), ReusedSpan { old_start: 4, ..span(5, 5) }, span(12, 4)]),
             ("hole", &[span(0, 5), span(6, 4), span(12, 4)]),
-            ("overlap", &[span(0, 5), span(4, 6), span(12, 4)]),
             ("missing-tail", &[span(0, 5), span(12, 4)]),
             ("missing-head", &[span(1, 4), span(5, 5), span(12, 4)]),
         ];
@@ -891,9 +891,23 @@ mod tests {
         keep.note_same_id_topo(1, 2, 16, true, &[clean(0, 0, 10), clean(10, 10, 6)], &adj_after_bad, &[], &[], 7);
         assert_eq!(keep.same_topo_clean_spans(), &[(10, 16)]);
 
-        // Unsorted reuse spans fail closed.
-        keep.note_same_id_topo(1, 2, 16, true, &[clean(0, 0, 10)], &[span(5, 5), span(0, 5)], &[], &[], 7);
-        assert!(keep.same_topo_clean_spans().is_empty());
+        // Overlapping, unsorted, or overflowing reuse spans fail closed for the whole frame,
+        // including when the first span already covers the requested clean interval.
+        let zero_at_10 = ReusedSpan { new_start: 10, old_start: 99, len: 0, same_path: false, moved: false };
+        let disordered_cases: [(&str, &[CleanApplySpan], &[ReusedSpan]); 8] = [
+            ("overlap-mid", &two_skip, &[span(0, 5), span(4, 6), span(12, 4)]),
+            ("trailing-overlap", &[clean(0, 0, 10)], &[span(0, 10), span(5, 10)]),
+            ("trailing-overlap-prefix", &[clean(0, 0, 5)], &[span(0, 10), span(5, 10)]),
+            ("trailing-overlap-after-zero", &[clean(0, 0, 10)], &[span(0, 10), zero_at_10, span(5, 10)]),
+            ("trailing-unsorted-nonadjacent", &[clean(0, 0, 10)], &[span(0, 10), span(12, 4), span(5, 5)]),
+            ("unsorted-full", &[clean(0, 0, 10)], &[span(5, 5), span(0, 5)]),
+            ("unsorted-trailing", &[clean(5, 5, 5)], &[span(5, 5), span(0, 5)]),
+            ("trailing-overflow", &[clean(0, 0, 10)], &[span(0, 10), span(usize::MAX, 1)]),
+        ];
+        for (label, skip, reused) in disordered_cases {
+            keep.note_same_id_topo(1, 2, 20, true, skip, reused, &[], &[], 7);
+            assert!(keep.same_topo_clean_spans().is_empty(), "{label}");
+        }
 
         // Shifted clean intervals are declined even when reuse spans share the same nonzero delta,
         // and mismatched-delta adjacent clean intervals do not merge.
@@ -927,5 +941,43 @@ mod tests {
         let overflow_reused = [span(usize::MAX, 1)];
         keep.note_same_id_topo(1, 2, 16, true, &[clean(usize::MAX, usize::MAX, 1), clean(0, 0, 5)], &overflow_reused, &[], &[], 7);
         assert!(keep.same_topo_clean_spans().is_empty());
+    }
+
+    #[test]
+    fn covered_by_in_place_reused_rejects_empty_inverted_and_trailing_overlap() {
+        let valid = [span(0, 10), span(10, 10)];
+        for (start, end) in [(0, 0), (5, 5), (20, 20), (10, 5), (1, 0), (usize::MAX, 0), (usize::MAX, usize::MAX)] {
+            let mut ri = 1usize;
+            assert!(!records::covered_by_in_place_reused(&valid, &mut ri, start, end), "({start}, {end})");
+            assert_eq!(ri, 1, "({start}, {end}) must not advance cursor");
+        }
+
+        let trailing_bad: [(&str, &[ReusedSpan], usize, usize); 6] = [
+            ("overlap-exact", &[span(0, 10), span(5, 10)], 0, 10),
+            ("overlap-prefix", &[span(0, 10), span(5, 10)], 0, 5),
+            ("overlap-duplicate", &[span(0, 10), span(0, 10)], 0, 10),
+            ("unsorted-trailing", &[span(5, 5), span(0, 5)], 5, 10),
+            ("multi-span-trailing-overlap", &[span(0, 5), span(5, 5), span(8, 4)], 0, 10),
+            ("overflow-trailing", &[span(0, 10), span(usize::MAX, 1)], 0, 10),
+        ];
+        for (label, reused, start, end) in trailing_bad {
+            let mut ri = 0usize;
+            assert!(!records::covered_by_in_place_reused(reused, &mut ri, start, end), "{label}");
+        }
+
+        let mut ri = 0usize;
+        assert!(records::covered_by_in_place_reused(&valid, &mut ri, 0, 10));
+        assert_eq!(ri, 0);
+        assert!(records::covered_by_in_place_reused(&valid, &mut ri, 10, 20));
+        assert_eq!(ri, 1);
+
+        // Full-slice ordering helper accepts sorted disjoint spans (ignoring zero-length ones) and
+        // rejects overlapping, unsorted, or overflowing spans.
+        assert!(records::reused_spans_ordered_disjoint(&[]));
+        assert!(records::reused_spans_ordered_disjoint(&[span(0, 5), span(5, 0), span(5, 5), span(12, 3)]));
+        assert!(!records::reused_spans_ordered_disjoint(&[span(0, 10), span(5, 10)]));
+        assert!(!records::reused_spans_ordered_disjoint(&[span(0, 10), span(10, 0), span(5, 10)]));
+        assert!(!records::reused_spans_ordered_disjoint(&[span(0, 10), span(12, 4), span(5, 5)]));
+        assert!(!records::reused_spans_ordered_disjoint(&[span(0, 10), span(usize::MAX, 1)]));
     }
 }
