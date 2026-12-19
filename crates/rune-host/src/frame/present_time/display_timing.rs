@@ -1,5 +1,6 @@
 //! Pure-Rust `VK_GOOGLE_display_timing` correlation tracker mapping non-zero Vulkan `presentID`
-//! tags back to `FrameEncoded::seq` for opt-in `FrameObservation::PresentedTime` delivery.
+//! tags back to `(owner_id, FrameEncoded::seq)` for opt-in `FrameObservation::PresentedTime` and
+//! `FrameObservation::TouchPresented` delivery across all pages sharing one swapchain.
 //!
 //! Zero heap allocations and zero platform calls: callers supply `(now, now_ns)` on the platform's
 //! monotonic clock (`CLOCK_MONOTONIC` on Android). Unavailable or invalid driver timings
@@ -14,23 +15,28 @@
 
 use rune_gpu::PastPresentationTiming;
 
-use crate::frame::stage::CompletedPresentTime;
+use crate::frame::stage::{CompletedPresentTime, PendingTouchPresent, ResolvedTouchPresent};
 use crate::time::Instant;
 
-/// Fixed ring capacity for in-flight `(present_id, frame_seq, target_ns)` entries.
+/// Fixed ring capacity for in-flight `(present_id, owner_id, frame_seq, target_ns)` entries.
 #[doc(hidden)]
 pub const MAX_PENDING_PRESENTS: usize = 16;
 /// Maximum inter-present gap counted as an active frame cadence interval rather than idle rest.
 const MAX_CADENCE_GAP_NS: u64 = 500_000_000;
-/// Maximum skew between `actual_present_time_ns` and `now_ns` accepted when computing
-/// `target_lag_us` (guards against drivers reporting timestamps in a non-`CLOCK_MONOTONIC` domain).
+/// Maximum skew between `actual_present_time_ns` and `submitted_ns` (or ahead of `now_ns`)
+/// accepted when validating driver timestamps (guards against non-`CLOCK_MONOTONIC` domains
+/// without dropping valid samples harvested after > 60 s of idle time).
 const MAX_CLOCK_SKEW_NS: u64 = 60_000_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PendingPresent {
     present_id: u32,
+    owner_id: u64,
+    gate_epoch: u64,
     frame_seq: u64,
     target_ns: Option<u64>,
+    submitted_ns: u64,
+    touch: Option<PendingTouchPresent>,
 }
 
 fn instant_to_mono_ns(target: Instant, now: Instant, now_ns: u64) -> Option<u64> {
@@ -43,7 +49,8 @@ fn instant_to_mono_ns(target: Instant, now: Instant, now_ns: u64) -> Option<u64>
     }
 }
 
-/// Correlates submitted Vulkan `presentID` tags with completed `PastPresentationTiming` samples.
+/// Correlates submitted Vulkan `presentID` tags with completed `PastPresentationTiming` samples
+/// for a single shared swapchain, isolating entries by owning observer `owner_id`.
 #[derive(Clone, Debug, Default)]
 #[doc(hidden)]
 pub struct DisplayTimingTracker {
@@ -67,12 +74,78 @@ impl DisplayTimingTracker {
         }
     }
 
-    /// Drops pending correlations and cadence history (e.g. when observation turns off or the
-    /// swapchain recreates) while keeping `next_id` advancing so stale `presentID` values from
-    /// before the reset cannot alias newly submitted frames.
+    /// Returns `true` when at least one unresolved pending entry is tracked for any owner.
+    #[inline]
+    #[must_use]
+    #[doc(hidden)]
+    pub fn has_pending(&self) -> bool {
+        self.pending.iter().any(Option::is_some)
+    }
+
+    /// Returns `true` when at least one unresolved pending entry is tracked for `owner_id`.
+    #[inline]
+    #[must_use]
+    #[doc(hidden)]
+    pub fn has_pending_for_owner(&self, owner_id: u64) -> bool {
+        self.pending
+            .iter()
+            .any(|slot| slot.is_some_and(|entry| entry.owner_id == owner_id))
+    }
+
+    /// Drops pending correlations and cadence history for all owners while keeping `next_id`
+    /// advancing so stale `presentID` values cannot alias newly submitted frames.
     #[doc(hidden)]
     pub fn clear(&mut self) {
-        self.pending = [None; MAX_PENDING_PRESENTS];
+        self.drain_discarded_and_clear(|_, _| {});
+    }
+
+    /// Removes pending correlations belonging solely to `owner_id`, yielding each unresolved
+    /// touch-tracked entry in oldest-to-newest submission order as `TouchPresentStatus::Discarded`
+    /// (with all durations `None`). Other owners and swapchain cadence history stay untouched.
+    #[doc(hidden)]
+    pub fn drain_discarded_for_owner(
+        &mut self,
+        owner_id: u64,
+        mut on_discarded: impl FnMut(ResolvedTouchPresent),
+    ) {
+        let start = self.pending_next;
+        for offset in 0..MAX_PENDING_PRESENTS {
+            let idx = (start + offset) % MAX_PENDING_PRESENTS;
+            if let Some(entry) = self.pending[idx].take_if(|e| e.owner_id == owner_id)
+                && let Some(touch) = entry.touch
+            {
+                on_discarded(ResolvedTouchPresent {
+                    gate_epoch: touch.gate_epoch,
+                    timing: touch.into_discarded(),
+                });
+            }
+        }
+    }
+
+    /// Clears pending correlations and cadence history across all owners, yielding each pending
+    /// touch-tracked entry in oldest-to-newest submission order as
+    /// `(owner_id, TouchPresentStatus::Discarded)` (with all durations `None`). Keeps `next_id`
+    /// advancing so stale `presentID` tags cannot alias.
+    #[doc(hidden)]
+    pub fn drain_discarded_and_clear(
+        &mut self,
+        mut on_discarded: impl FnMut(u64, ResolvedTouchPresent),
+    ) {
+        let start = self.pending_next;
+        for offset in 0..MAX_PENDING_PRESENTS {
+            let idx = (start + offset) % MAX_PENDING_PRESENTS;
+            if let Some(entry) = self.pending[idx].take()
+                && let Some(touch) = entry.touch
+            {
+                on_discarded(
+                    entry.owner_id,
+                    ResolvedTouchPresent {
+                        gate_epoch: touch.gate_epoch,
+                        timing: touch.into_discarded(),
+                    },
+                );
+            }
+        }
         self.pending_next = 0;
         self.prev_actual_ns = None;
         self.refresh_duration_ns = None;
@@ -91,56 +164,101 @@ impl DisplayTimingTracker {
         self.refresh_duration_ns
     }
 
-    /// Allocates the next non-zero wrapping `presentID` (`1..=u32::MAX`) and records its
-    /// correlation to `frame_seq` and optional paced `target` instant.
+    /// Allocates the next non-zero wrapping `presentID` (`1..=u32::MAX`) unique across all owners
+    /// sharing this swapchain, and records its correlation to `(owner_id, gate_epoch, frame_seq)`,
+    /// paced `target` instant, and `submitted_ns` (`now_ns`).
+    ///
+    /// If overwriting the 16-slot ring evicts an unresolved pending entry with attached touch
+    /// metadata, returns `(evicted_owner_id, Discarded)` (with all durations `None`).
     #[doc(hidden)]
     pub fn alloc_and_record(
         &mut self,
+        owner_id: u64,
+        gate_epoch: u64,
         frame_seq: u64,
         target: Option<Instant>,
         now: Instant,
         now_ns: u64,
-    ) -> u32 {
+    ) -> (u32, Option<(u64, ResolvedTouchPresent)>) {
         let mut id = self.next_id.wrapping_add(1);
         if id == 0 {
             id = 1;
         }
         self.next_id = id;
         let target_ns = target.and_then(|t| instant_to_mono_ns(t, now, now_ns));
-        self.pending[self.pending_next] = Some(PendingPresent {
-            present_id: id,
-            frame_seq,
-            target_ns,
-        });
+        let evicted = self.pending[self.pending_next]
+            .replace(PendingPresent {
+                present_id: id,
+                owner_id,
+                gate_epoch,
+                frame_seq,
+                target_ns,
+                submitted_ns: now_ns,
+                touch: None,
+            })
+            .and_then(|old| {
+                let touch = old.touch?;
+                Some((
+                    old.owner_id,
+                    ResolvedTouchPresent {
+                        gate_epoch: touch.gate_epoch,
+                        timing: touch.into_discarded(),
+                    },
+                ))
+            });
         self.pending_next = (self.pending_next + 1) % MAX_PENDING_PRESENTS;
-        id
+        (id, evicted)
+    }
+
+    /// Attaches post-encode touch-latency correlation metadata to the pending entry matching both
+    /// `owner_id` and `present_id`. Returns `true` when found, or `false` if `present_id == 0`,
+    /// absent, or owned by a different page.
+    #[doc(hidden)]
+    pub fn attach_touch(
+        &mut self,
+        owner_id: u64,
+        present_id: u32,
+        touch: PendingTouchPresent,
+    ) -> bool {
+        if present_id == 0 {
+            return false;
+        }
+        for slot in &mut self.pending {
+            if let Some(entry) = slot.as_mut()
+                && entry.present_id == present_id
+                && entry.owner_id == owner_id
+            {
+                entry.touch = Some(touch);
+                return true;
+            }
+        }
+        false
     }
 
     fn take_pending(&mut self, present_id: u32) -> Option<PendingPresent> {
-        self.pending.iter_mut().find_map(|slot| {
-            let entry = (*slot)?;
-            if entry.present_id == present_id {
-                *slot = None;
-                Some(entry)
-            } else {
-                None
-            }
-        })
+        self.pending
+            .iter_mut()
+            .find_map(|slot| slot.take_if(|entry| entry.present_id == present_id))
     }
 
-    /// Correlates drained `samples` against pending frames and invokes `deliver` for each valid
-    /// actual presentation timestamp.
+    /// Correlates drained `samples` against pending frames and invokes
+    /// `deliver(owner_id, gate_epoch, sample)`
+    /// for each valid actual presentation timestamp and `deliver_touch(owner_id, resolved)` for
+    /// each resolved or unavailable touch-tracked frame.
     ///
     /// Samples with `present_id == 0` or no matching pending frame are ignored. Samples with
-    /// `actual_present_time_ns == 0` or skewed more than 60 s from `now_ns` are rejected as
-    /// invalid/unavailable before updating cadence history (breaking the interval with
-    /// `prev_actual_ns = None` so a bogus timestamp never poisons subsequent valid cadence).
+    /// `actual_present_time_ns == 0`, skewed more than 60 s from `submitted_ns`, or more than
+    /// 60 s ahead of `now_ns` are rejected as invalid/unavailable before updating cadence history
+    /// (breaking the interval with `prev_actual_ns = None` so a bogus timestamp never poisons
+    /// subsequent valid cadence). Valid samples harvested after > 60 s of idle time remain
+    /// accepted because skew is checked against `submitted_ns` rather than `now_ns - 60 s`.
     #[doc(hidden)]
     pub fn ingest(
         &mut self,
         samples: &[PastPresentationTiming],
         now_ns: u64,
-        mut deliver: impl FnMut(CompletedPresentTime),
+        mut deliver: impl FnMut(u64, u64, CompletedPresentTime),
+        mut deliver_touch: impl FnMut(u64, ResolvedTouchPresent),
     ) {
         for sample in samples {
             if sample.present_id == 0 {
@@ -150,8 +268,20 @@ impl DisplayTimingTracker {
                 continue;
             };
             let actual = sample.actual_present_time_ns;
-            if actual == 0 || actual.abs_diff(now_ns) > MAX_CLOCK_SKEW_NS {
+            if actual == 0
+                || actual.abs_diff(entry.submitted_ns) > MAX_CLOCK_SKEW_NS
+                || actual > now_ns.saturating_add(MAX_CLOCK_SKEW_NS)
+            {
                 self.prev_actual_ns = None;
+                if let Some(touch) = entry.touch {
+                    deliver_touch(
+                        entry.owner_id,
+                        ResolvedTouchPresent {
+                            gate_epoch: touch.gate_epoch,
+                            timing: touch.into_unavailable(),
+                        },
+                    );
+                }
                 continue;
             }
             let present_dt_us = self
@@ -166,11 +296,24 @@ impl DisplayTimingTracker {
                 let diff_us = (i128::from(actual) - i128::from(t_ns)) / 1_000;
                 diff_us.clamp(i128::from(i32::MIN), i128::from(i32::MAX)) as i32
             });
-            deliver(CompletedPresentTime {
-                seq: entry.frame_seq,
-                present_dt_us,
-                target_lag_us,
-            });
+            deliver(
+                entry.owner_id,
+                entry.gate_epoch,
+                CompletedPresentTime {
+                    seq: entry.frame_seq,
+                    present_dt_us,
+                    target_lag_us,
+                },
+            );
+            if let Some(touch) = entry.touch {
+                deliver_touch(
+                    entry.owner_id,
+                    ResolvedTouchPresent {
+                        gate_epoch: touch.gate_epoch,
+                        timing: touch.into_presented(actual),
+                    },
+                );
+            }
         }
     }
 }

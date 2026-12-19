@@ -9,7 +9,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::editor::EditorConfig;
 use super::memory::{TrimMemoryAction, classify_trim_memory};
 use super::touch;
-use crate::TouchPhase;
 use crate::machine::Effects;
 
 static NEXT_RETAIN_TOKEN: AtomicU64 = AtomicU64::new(1);
@@ -225,15 +224,7 @@ pub(crate) enum Event {
     /// System touch long-press timeout in milliseconds (`ViewConfiguration.getLongPressTimeout`).
     LongPressTimeoutChanged(i32),
     /// One Android `MotionEvent` touch sample (including batched historical samples).
-    Touch {
-        action: i32,
-        flags: i32,
-        pointer_id: i32,
-        x_px: f32,
-        y_px: f32,
-        time_ms: i64,
-        telemetry: touch::RawAndroidTouchTelemetry,
-    },
+    Touch(touch::RawAndroidTouch),
     /// One Android `MotionEvent.ACTION_SCROLL` sample from `RuneView.onGenericMotionEvent`.
     Scroll(touch::RawAndroidScroll),
     /// One Android `MotionEvent.ACTION_BUTTON_PRESS` / `ACTION_BUTTON_RELEASE` mouse button event.
@@ -289,14 +280,7 @@ pub(crate) enum Effect {
     /// Update `Runtime::set_touch_long_press` (`None` restores Rune's 0.5 s default).
     SetTouchLongPress(Option<f64>),
     /// Deliver one touch sample in logical dp and seconds to `Runtime::touch`.
-    Touch {
-        id: u64,
-        phase: TouchPhase,
-        x: f32,
-        y: f32,
-        time_secs: f64,
-        telemetry: crate::el::PointerTelemetry,
-    },
+    Touch(touch::DecodedAndroidTouch),
     /// Deliver a stylus/mouse hover move (`ACTION_HOVER_ENTER` / `ACTION_HOVER_MOVE`) in dp.
     PointerHover {
         x: f32,
@@ -745,9 +729,9 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 }
             }
         }
-        Event::Touch { action, flags, pointer_id, x_px, y_px, time_ms, telemetry } => {
+        Event::Touch(raw) => {
             let Surface::Attached { scale, .. } = state.surface else { return effects };
-            if touch::step_touch(&mut state.mouse_buttons, scale, action, flags, pointer_id, x_px, y_px, time_ms, telemetry, &mut effects) {
+            if touch::step_touch(&mut state.mouse_buttons, scale, raw, &mut effects) {
                 request_frame(state, &mut effects);
             }
         }

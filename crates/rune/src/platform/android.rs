@@ -108,6 +108,8 @@ mod stack_tests;
 pub(crate) mod surface;
 pub(crate) mod touch;
 #[cfg(test)]
+mod touch_latency_tests;
+#[cfg(test)]
 mod touch_tests;
 #[cfg(any(target_os = "android", test))]
 pub(crate) mod widget;

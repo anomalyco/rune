@@ -423,6 +423,7 @@ pub(crate) struct AndroidSurface {
     last_submit_nanos: Arc<AtomicU64>,
     last_wait_present_nanos: u64,
     in_flight_present: Option<telemetry::PresentWorkerOrigin>,
+    display_timing: Option<telemetry::SharedDisplayTimingHandle>,
 }
 
 #[cfg(target_os = "android")]
@@ -479,6 +480,7 @@ impl AndroidSurface {
             last_submit_nanos: Arc::new(AtomicU64::new(0)),
             last_wait_present_nanos: 0,
             in_flight_present: None,
+            display_timing: None,
         };
         Ok((surface, size, scale))
     }
@@ -590,6 +592,7 @@ impl AndroidSurface {
         present_mode: Option<rune_gpu::PresentMode>,
     ) -> Result<((f32, f32), f32), String> {
         self.wait_present();
+        telemetry::flush_shared_display_timing(&self.display_timing);
         self.surface = None;
         self.alpha = None;
         if self.gpu.is_lost() {
@@ -697,6 +700,7 @@ impl AndroidSurface {
 
     pub(crate) fn detach_surface(&mut self) {
         self.wait_present();
+        telemetry::flush_shared_display_timing(&self.display_timing);
         self.surface = None;
         self.alpha = None;
         self.surface_presented = false;
@@ -780,6 +784,7 @@ impl AndroidSurface {
 impl Drop for AndroidSurface {
     fn drop(&mut self) {
         self.present.take();
+        telemetry::flush_shared_display_timing(&self.display_timing);
     }
 }
 

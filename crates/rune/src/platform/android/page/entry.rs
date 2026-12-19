@@ -113,6 +113,7 @@ impl PageEntry {
             on_ready: erased.on_ready,
             frame_reports: erased.frame_reports,
             observability: erased.observability,
+            touch_latency: None,
             #[cfg(target_os = "android")]
             gpu_telemetry: None,
             saved_state_delivered: false,
@@ -199,6 +200,7 @@ pub(super) struct TypedPage {
     on_ready: Option<crate::app::OnWindow>,
     pub(super) frame_reports: crate::frame::encoded::FrameReports,
     pub(super) observability: crate::frame::stage::HostObservability,
+    pub(super) touch_latency: Option<Box<crate::frame::stage::TouchLatencyTracker>>,
     #[cfg(target_os = "android")]
     pub(super) gpu_telemetry: Option<Box<crate::platform::android::surface::AndroidGpuTelemetry>>,
     pub(super) saved_state_delivered: bool,
@@ -233,6 +235,30 @@ impl TypedPage {
     pub(super) fn note_input_dispatch_now(&mut self) {
         if self.frame_reports.wants_input_clock() {
             self.frame_reports.note_input_dispatch(crate::time::now());
+        }
+    }
+
+    #[inline]
+    pub(super) fn note_touch_dispatch(&mut self, event_time_ns: i64) {
+        if let Some((gate_epoch, _)) = self.frame_reports.obs_fast_path_target() {
+            let dispatch_at = crate::time::now();
+            let dispatch_mono_ns = crate::platform::android::surface::telemetry::monotonic_now_ns();
+            self.frame_reports.note_input_dispatch(dispatch_at);
+            self.touch_latency
+                .get_or_insert_with(|| Box::new(crate::frame::stage::TouchLatencyTracker::new()))
+                .on_touch(gate_epoch, event_time_ns, dispatch_at, dispatch_mono_ns);
+        } else {
+            if let Some(tracker) = self.touch_latency.as_deref_mut() {
+                tracker.clear();
+            }
+            self.note_input_dispatch_now();
+        }
+    }
+
+    #[inline]
+    pub(super) fn clear_unlatched_touch(&mut self) {
+        if let Some(tracker) = self.touch_latency.as_deref_mut() {
+            tracker.clear_unlatched();
         }
     }
 

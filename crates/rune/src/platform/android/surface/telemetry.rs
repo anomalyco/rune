@@ -10,14 +10,35 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use crate::frame::present_time::DisplayTimingTracker;
-use crate::frame::stage::CompletedPresentTime;
+use std::cell::RefCell;
+use std::rc::{Rc, Weak};
+
+mod display_timing;
+mod touch;
+
+#[allow(unused_imports)]
+pub(crate) use self::display_timing::{
+    SharedDisplayTiming, SharedDisplayTimingHandle, flush_discarded_for_owner,
+    flush_shared_display_timing,
+};
+#[cfg(target_os = "android")]
+pub(crate) use self::touch::{begin_observed_draw, harvest_and_deliver_display_timings, harvest_pending_display_timings};
+#[cfg_attr(not(any(feature = "cpu-boot", test)), allow(unused_imports))]
+pub(crate) use self::touch::deliver_touch_drawn_unavailable;
+#[allow(unused_imports)]
+pub(crate) use self::touch::{
+    clear_touch_latency, deliver_sync_touch_present, deliver_touch_skipped,
+    deliver_touch_unchanged, latch_touch_latency, monotonic_now_ns,
+    should_harvest_display_timings, stage_touch_drawn,
+};
+
+#[cfg(target_os = "android")]
+use crate::frame::stage::{ObserverSession, ResolvedTouchPresent};
 use crate::time::Instant;
 
 static NEXT_ANDROID_DAMAGE_PRODUCER_ID: AtomicU64 = AtomicU64::new(1);
 
 const PENDING_GPU_TIMES_CAP: usize = 8;
-const PENDING_PRESENT_TIMES_CAP: usize = 64;
 const ARMED_OBS_CAP: usize = 8;
 
 /// Deduplication key for `FrameObservation::GpuMeta` on an Android page.
@@ -363,12 +384,8 @@ pub(crate) struct AndroidGpuTelemetry {
     armed_obs_next: usize,
     pending_gpu_times: [Option<crate::CompletedGpuTime>; PENDING_GPU_TIMES_CAP],
     pending_gpu_times_len: usize,
-    last_swap_gen: Option<u64>,
-    display_timing: DisplayTimingTracker,
-    pending_present_times: [Option<CompletedPresentTime>; PENDING_PRESENT_TIMES_CAP],
-    pending_present_times_len: usize,
-    #[cfg(target_os = "android")]
-    timing_scratch: Vec<rune_gpu::PastPresentationTiming>,
+    display_timing_owner: Option<u64>,
+    display_timing: Option<Weak<RefCell<SharedDisplayTiming>>>,
 }
 
 impl AndroidGpuTelemetry {
@@ -384,12 +401,8 @@ impl AndroidGpuTelemetry {
             armed_obs_next: 0,
             pending_gpu_times: [None; PENDING_GPU_TIMES_CAP],
             pending_gpu_times_len: 0,
-            last_swap_gen: None,
-            display_timing: DisplayTimingTracker::new(),
-            pending_present_times: [None; PENDING_PRESENT_TIMES_CAP],
-            pending_present_times_len: 0,
-            #[cfg(target_os = "android")]
-            timing_scratch: Vec::new(),
+            display_timing_owner: None,
+            display_timing: None,
         }
     }
 
@@ -398,17 +411,41 @@ impl AndroidGpuTelemetry {
         self.damage
     }
 
+    /// Associates this page's observer `owner_id` with the shared swapchain's
+    /// [`SharedDisplayTiming`] coordinator, flushing any prior coordinator if the page moved onto
+    /// a newly created surface.
+    pub(crate) fn bind_display_timing(&mut self, owner_id: u64, handle: &SharedDisplayTimingHandle) {
+        if let Some(prev) = self.display_timing.as_ref().and_then(Weak::upgrade)
+            && !Rc::ptr_eq(&prev, handle)
+            && let Some(prev_owner) = self.display_timing_owner
+        {
+            flush_discarded_for_owner(&prev, prev_owner);
+        }
+        self.display_timing_owner = Some(owner_id);
+        self.display_timing = Some(Rc::downgrade(handle));
+    }
+
+    /// Marks unresolved touch-tracked frames belonging solely to this page as `Discarded` and
+    /// routes them to this page's observation slot if its live `FrameGate` epoch still matches.
+    pub(crate) fn flush_discarded_touch_presents(&mut self) {
+        if let (Some(owner_id), Some(shared)) = (
+            self.display_timing_owner,
+            self.display_timing.as_ref().and_then(Weak::upgrade),
+        ) {
+            flush_discarded_for_owner(&shared, owner_id);
+        }
+    }
+
     /// Forces the next observed frame to re-emit `FrameObservation::GpuMeta` (e.g. after
     /// swapchain detach/reattach or renderer recreation).
     #[inline]
     pub(crate) fn invalidate_gpu_meta(&mut self) {
         self.last_gpu_meta_key = None;
         self.pending_gpu_meta = None;
-        self.clear_display_timing();
     }
 
-    /// Drops staged per-frame telemetry and in-flight timer correlations when observation turns
-    /// off or the renderer is torn down.
+    /// Drops staged per-frame telemetry and in-flight timer correlations for this page only when
+    /// observation turns off or the renderer is torn down, leaving sibling pages untouched.
     pub(crate) fn clear_pending(&mut self) {
         self.pending_gpu_meta = None;
         self.pending_frame_stats = None;
@@ -416,111 +453,11 @@ impl AndroidGpuTelemetry {
         self.armed_obs_next = 0;
         self.pending_gpu_times = [None; PENDING_GPU_TIMES_CAP];
         self.pending_gpu_times_len = 0;
-        self.clear_display_timing();
-    }
-
-    fn clear_display_timing(&mut self) {
-        self.last_swap_gen = None;
-        self.display_timing.clear();
-        self.pending_present_times = [None; PENDING_PRESENT_TIMES_CAP];
-        self.pending_present_times_len = 0;
-    }
-
-    fn sync_swapchain_gen(&mut self, swap_gen: u64) {
-        if self.last_swap_gen != Some(swap_gen) {
-            self.clear_display_timing();
-            self.last_swap_gen = Some(swap_gen);
-        }
-    }
-
-    fn push_present_time(&mut self, sample: CompletedPresentTime) {
-        if self.pending_present_times_len < PENDING_PRESENT_TIMES_CAP {
-            self.pending_present_times[self.pending_present_times_len] = Some(sample);
-            self.pending_present_times_len += 1;
-        } else {
-            self.pending_present_times.rotate_left(1);
-            self.pending_present_times[PENDING_PRESENT_TIMES_CAP - 1] = Some(sample);
-        }
-    }
-
-    #[cfg(target_os = "android")]
-    pub(crate) fn harvest_display_timings(&mut self, surface: &rune_gpu::Surface<'_>, swap_gen: u64) {
-        if !surface.supports_display_timing() {
-            return;
-        }
-        self.sync_swapchain_gen(swap_gen);
-        if self.display_timing.refresh_duration_ns().is_none() {
-            self.display_timing.set_refresh_duration_ns(surface.refresh_cycle_duration_ns());
-        }
-        let mut scratch = std::mem::take(&mut self.timing_scratch);
-        scratch.clear();
-        surface.take_past_presentation_timings(&mut scratch);
-        if !scratch.is_empty() {
-            let now_ns = crate::frame::host_clock::now_ns();
-            self.ingest_display_timings(&scratch, now_ns);
-        }
-        self.timing_scratch = scratch;
-    }
-
-    #[cfg(target_os = "android")]
-    pub(crate) fn arm_display_timing(
-        &mut self,
-        surface: &rune_gpu::Surface<'_>,
-        swap_gen: u64,
-        frame_seq: u64,
-        target: Option<Instant>,
-    ) {
-        if !surface.supports_display_timing() {
-            return;
-        }
-        self.harvest_display_timings(surface, swap_gen);
-        let id = self.record_present_submitted(swap_gen, frame_seq, target, crate::time::now(), crate::frame::host_clock::now_ns());
-        surface.set_next_present_id(id);
-    }
-
-    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
-    pub(crate) fn record_present_submitted(
-        &mut self,
-        swap_gen: u64,
-        frame_seq: u64,
-        target: Option<Instant>,
-        now: Instant,
-        now_ns: u64,
-    ) -> u32 {
-        self.sync_swapchain_gen(swap_gen);
-        self.display_timing.alloc_and_record(frame_seq, target, now, now_ns)
-    }
-
-    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
-    pub(crate) fn ingest_display_timings(
-        &mut self,
-        samples: &[rune_gpu::PastPresentationTiming],
-        now_ns: u64,
-    ) {
-        let mut buf = [CompletedPresentTime::default(); PENDING_PRESENT_TIMES_CAP];
-        let mut len = 0usize;
-        self.display_timing.ingest(samples, now_ns, |sample| {
-            if len < PENDING_PRESENT_TIMES_CAP {
-                buf[len] = sample;
-                len += 1;
-            } else {
-                buf.rotate_left(1);
-                buf[PENDING_PRESENT_TIMES_CAP - 1] = sample;
-            }
-        });
-        for sample in buf[..len].iter().copied() {
-            self.push_present_time(sample);
-        }
-    }
-
-    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
-    pub(crate) fn deliver_pending_present_times(&mut self, reports: &crate::frame::encoded::FrameReports) {
-        let items = self.pending_present_times;
-        let len = self.pending_present_times_len;
-        self.pending_present_times = [None; PENDING_PRESENT_TIMES_CAP];
-        self.pending_present_times_len = 0;
-        for sample in items[..len].iter().copied().flatten() {
-            reports.deliver_presented_time(sample);
+        if let (Some(owner_id), Some(shared)) = (
+            self.display_timing_owner,
+            self.display_timing.as_ref().and_then(Weak::upgrade),
+        ) {
+            shared.borrow_mut().clear_owner(owner_id);
         }
     }
 
@@ -623,25 +560,31 @@ impl AndroidGpuTelemetry {
     /// Delivers staged `GpuMeta`, `CompletedGpuTime` backfills, `FrameGpuStats`, and
     /// `FrameFastPaths` for an observed drawn frame after `FrameStageScope::end()`.
     #[cfg(target_os = "android")]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn deliver_observed_frame(
         slot: &mut Option<Box<Self>>,
         reports: &mut crate::frame::encoded::FrameReports,
-        gate_epoch: u64,
+        shared: &Option<SharedDisplayTimingHandle>,
+        session: ObserverSession,
         current_seq: u64,
         rt: &crate::runtime::RuntimeCore,
         renderer: &crate::render::Renderer,
-    ) {
-        if let Some(telemetry) = slot.as_deref_mut() {
-            telemetry.deliver_post_frame(reports, current_seq, true);
+    ) -> Option<ResolvedTouchPresent> {
+        if let Some(t) = slot.as_deref_mut() {
+            t.deliver_post_frame(reports, current_seq, true);
         }
+        let deferred = shared.as_ref().and_then(|s| {
+            SharedDisplayTiming::deliver_all(s, Some((session.observer_id, current_seq, session.epoch)))
+        });
         let fast_paths = crate::FrameFastPaths::new(
-            gate_epoch,
+            session.epoch,
             current_seq,
             rt.fast_path_remount_snapshot(),
             Some(renderer.fast_path_upload_snapshot()),
         )
         .with_damage(slot.as_deref().map(Self::damage_snapshot));
         reports.deliver_fast_paths(&fast_paths);
+        deferred
     }
 
     /// Delivers staged `GpuMeta`, `CompletedGpuTime` backfills, and `FrameGpuStats` right after
@@ -676,7 +619,6 @@ impl AndroidGpuTelemetry {
                 reports.deliver_gpu_time(sample);
             }
         }
-        self.deliver_pending_present_times(reports);
         if let Some(stats) = frame_stats {
             reports.set_gpu_stats(stats);
         }

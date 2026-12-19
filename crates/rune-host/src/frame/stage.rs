@@ -44,6 +44,14 @@ pub use rune_present::timing::stage::{
     OnFrameObservation, OnFrameStage, OnWindowFocus, OnWindowKey, OnWindowPointer, SharedWindowPointer, StageGuard, StageRegistration,
     StageScopeGuard, WindowObservability, active, emit, mask_outer_scope, obs_active,
 };
+pub use rune_present::timing::touch::{
+    TouchEncodeSample, TouchEncodedTiming, TouchPresentStatus, TouchPresentTiming,
+};
+#[allow(unused_imports)]
+#[doc(hidden)]
+pub use rune_present::timing::touch::{
+    DrawnTouchTiming, PendingTouchPresent, ResolvedTouchPresent, TouchLatencyTracker,
+};
 
 /// Installs Rune's text-stage and renderer pipeline/layer build-observation hooks, once per
 /// process.

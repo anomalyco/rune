@@ -19,6 +19,7 @@ use super::editor::EditorSnapshot;
 use crate::Haptic;
 #[cfg(test)]
 use crate::KeyEvent;
+#[cfg(test)]
 use crate::TouchPhase;
 
 use super::page::{AndroidPage, PageShellAction, StackEnv};
@@ -238,11 +239,11 @@ impl PageStack {
 
     #[cfg(test)]
     pub(crate) fn touch(&mut self, id: u64, phase: TouchPhase, x: f32, y: f32, time_secs: f64) {
-        self.touch_with_telemetry(id, phase, x, y, time_secs, crate::el::PointerTelemetry::touch(id, None));
+        self.touch_decoded(super::touch::DecodedAndroidTouch { id, phase, x, y, time_secs, time_ns: -1, telemetry: crate::el::PointerTelemetry::touch(id, None) });
     }
-    pub(crate) fn touch_with_telemetry(&mut self, id: u64, phase: TouchPhase, x: f32, y: f32, time_secs: f64, telemetry: crate::el::PointerTelemetry) {
+    pub(crate) fn touch_decoded(&mut self, touch: super::touch::DecodedAndroidTouch) {
         let (env, wake) = (self.env.clone(), self.waker.clone());
-        if let Some(top) = self.top_page_mut() { top.touch(id, phase, x, y, time_secs, telemetry, env, &wake); }
+        if let Some(top) = self.top_page_mut() { top.touch(touch, env, &wake); }
     }
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     pub(crate) fn pointer_hover(&mut self, x: f32, y: f32, telemetry: crate::el::PointerTelemetry) {

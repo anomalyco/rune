@@ -235,6 +235,9 @@ pub(crate) use frame::stage::{
     PointerHandled, UploadFastPathSnapshot, UploadRejectCounts, WindowFocusEvent, WindowKeyEvent,
     WindowPointerEvent, WindowPointerKind, damage_area_pct,
 };
+pub use frame::stage::{
+    TouchEncodeSample, TouchEncodedTiming, TouchPresentStatus, TouchPresentTiming,
+};
 #[doc(hidden)]
 #[allow(unused_imports)]
 pub(crate) use frame::surface_stats::{Pacing, SurfaceCounts, SurfaceStats};

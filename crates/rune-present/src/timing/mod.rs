@@ -21,5 +21,8 @@ pub mod stall;
 #[cfg(test)]
 mod stall_tests;
 pub mod surface_stats;
+pub mod touch;
+#[cfg(test)]
+mod touch_tests;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod worker;

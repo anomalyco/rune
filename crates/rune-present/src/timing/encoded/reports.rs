@@ -8,14 +8,15 @@ use rune_motion::Vec2;
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::FrameSkip;
+mod deliver;
+
 use super::input::InputLatency;
 use super::{
-    CompletedPresentTime, FrameCacheCounts, FrameEncoded, FrameExecPath, FrameOutcome,
-    FramePacingCode, OnFrameEncoded, SampledSurfaceFrame,
+    FrameCacheCounts, FrameEncoded, FrameExecPath, FrameOutcome, FramePacingCode, OnFrameEncoded,
+    SampledSurfaceFrame,
 };
-use crate::timing::build::{FrameAcquireTiming, ObserverSession, PresentWorkerTiming};
-use crate::timing::fast_paths::FrameFastPaths;
-use crate::timing::gpu::{CompletedGpuTime, FrameGpuStats, GpuMeta};
+use crate::timing::build::ObserverSession;
+use crate::timing::gpu::FrameGpuStats;
 use crate::timing::stage::ObservationSlot;
 use crate::types::FrameId;
 
@@ -345,89 +346,6 @@ impl FrameReports {
             },
             r.seq,
         ))
-    }
-
-    /// Delivers `FrameObservation::FastPaths(snapshot)` to the active gated observation consumer
-    /// immediately before the corresponding `FrameObservation::Encoded` report.
-    #[inline]
-    pub fn deliver_fast_paths(&self, snapshot: &FrameFastPaths) {
-        if let Some(r) = self.0.as_ref()
-            && r.obs_wanted()
-            && let Some(obs) = &r.obs
-        {
-            obs.deliver_fast_paths(snapshot);
-        }
-    }
-
-    /// Delivers an asynchronously resolved GPU timestamp sample to the active gated observation
-    /// consumer so it can backfill `gpu_us` on the matching `seq`.
-    #[inline]
-    pub fn deliver_gpu_time(&self, completed: CompletedGpuTime) {
-        if let Some(r) = self.0.as_ref()
-            && r.obs_wanted()
-            && let Some(obs) = &r.obs
-        {
-            obs.deliver_gpu_time(completed);
-        }
-    }
-
-    /// Delivers hardware GPU adapter, driver, and swapchain metadata to the active gated
-    /// observation consumer.
-    #[inline]
-    pub fn deliver_gpu_meta(&self, meta: &GpuMeta) {
-        if let Some(r) = self.0.as_ref()
-            && r.obs_wanted()
-            && let Some(obs) = &r.obs
-        {
-            obs.deliver_gpu_meta(meta);
-        }
-    }
-
-    /// Delivers an asynchronously resolved scanout/present timing sample to the active gated
-    /// observation consumer so it can backfill `present_dt_us` and `target_lag_us` on `seq`.
-    #[inline]
-    pub fn deliver_presented_time(&self, completed: CompletedPresentTime) {
-        if let Some(r) = self.0.as_ref()
-            && r.obs_wanted()
-            && let Some(obs) = &r.obs
-        {
-            obs.deliver_presented_time(completed);
-        }
-    }
-
-    /// Delivers a pacing gate-skip classification to the active gated observation consumer.
-    #[inline]
-    pub fn deliver_gate_skip(&self, code: FramePacingCode) {
-        if let Some(r) = self.0.as_ref()
-            && r.obs_wanted()
-            && let Some(obs) = &r.obs
-        {
-            obs.deliver_gate_skip(code);
-        }
-    }
-
-    /// Delivers a UI-thread surface-acquisition wait breakdown to the active gated observation
-    /// consumer.
-    #[inline]
-    pub fn deliver_frame_acquire(&self, timing: &FrameAcquireTiming) {
-        if let Some(r) = self.0.as_ref()
-            && r.obs_wanted()
-            && let Some(obs) = &r.obs
-        {
-            obs.deliver_frame_acquire(timing);
-        }
-    }
-
-    /// Delivers an asynchronously completed off-thread present-worker timing sample to the active
-    /// gated observation consumer.
-    #[inline]
-    pub fn deliver_present_worker(&self, timing: &PresentWorkerTiming) {
-        if let Some(r) = self.0.as_ref()
-            && r.obs_wanted()
-            && let Some(obs) = &r.obs
-        {
-            obs.deliver_present_worker(timing);
-        }
     }
 
     #[inline]

@@ -334,9 +334,7 @@ pub(super) fn dispatch_with_target(
                 Effect::SetActive(active) => host.stack.set_host_focused(active),
                 Effect::SetTouchControls(touch) => host.stack.set_touch_controls(touch),
                 Effect::SetTouchLongPress(secs) => host.stack.set_touch_long_press(secs),
-                Effect::Touch { id, phase, x, y, time_secs, telemetry } => {
-                    host.dispatch_touch_with_perf(id, phase, x, y, time_secs, telemetry);
-                }
+                Effect::Touch(touch) => host.dispatch_touch_with_perf(touch),
                 Effect::PointerHover { x, y, telemetry } => {
                     host.stack.pointer_hover(x, y, telemetry);
                 }

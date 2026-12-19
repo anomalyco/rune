@@ -113,6 +113,34 @@ pub(crate) enum HoverAction {
     Exit,
 }
 
+/// Raw Android `MotionEvent` touch/hover sample forwarded over JNI.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct RawAndroidTouch {
+    pub action: i32,
+    pub flags: i32,
+    pub pointer_id: i32,
+    pub x_px: f32,
+    pub y_px: f32,
+    pub time_ms: i64,
+    /// `MotionEvent` event timestamp in `CLOCK_MONOTONIC` nanoseconds (`getEventTimeNanos` on
+    /// API 34+, else `time_ms * 1_000_000` when in range, or `-1` when unavailable).
+    pub time_ns: i64,
+    pub telemetry: RawAndroidTouchTelemetry,
+}
+
+/// Decoded Android finger/stylus touch sample in logical dp and seconds, plus raw event-time ns.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DecodedAndroidTouch {
+    pub id: u64,
+    pub phase: TouchPhase,
+    pub x: f32,
+    pub y: f32,
+    pub time_secs: f64,
+    /// Raw `CLOCK_MONOTONIC` event timestamp in nanoseconds (`<= 0` when unavailable).
+    pub time_ns: i64,
+    pub telemetry: PointerTelemetry,
+}
+
 /// Raw stylus/touch telemetry forwarded per Android `MotionEvent` sample over JNI.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct RawAndroidTouchTelemetry {
@@ -523,20 +551,23 @@ pub(crate) fn apply_android_mouse_button(
 /// Decodes one `Event::Touch` sample for `machine::step`, routing hover, mouse buttons/moves,
 /// and finger/stylus touch cleanly while deduplicating mouse button state against
 /// `ACTION_BUTTON_PRESS` / `ACTION_BUTTON_RELEASE`. Returns `true` when a frame should be scheduled.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn step_touch(
     mouse_buttons: &mut i32,
     scale: f32,
-    action: i32,
-    flags: i32,
-    pointer_id: i32,
-    x_px: f32,
-    y_px: f32,
-    time_ms: i64,
-    raw: RawAndroidTouchTelemetry,
+    sample: RawAndroidTouch,
     effects: &mut crate::machine::Effects<super::machine::Effect>,
 ) -> bool {
     use super::machine::Effect;
+    let RawAndroidTouch {
+        action,
+        flags,
+        pointer_id,
+        x_px,
+        y_px,
+        time_ms,
+        time_ns,
+        telemetry: raw,
+    } = sample;
     let id = pointer_id_to_u64(pointer_id);
     let telemetry = raw_telemetry_to_pointer(id, raw, scale);
     if let Some(hover) = action_to_hover(action) {
@@ -606,14 +637,15 @@ pub(crate) fn step_touch(
     let Some((x, y)) = px_to_dp_point(x_px, y_px, scale) else {
         return false;
     };
-    effects.push(Effect::Touch {
+    effects.push(Effect::Touch(DecodedAndroidTouch {
         id,
         phase,
         x,
         y,
         time_secs: event_time_ms_to_secs(time_ms),
+        time_ns,
         telemetry,
-    });
+    }));
     true
 }
 

@@ -1691,6 +1691,13 @@ open class RuneView @JvmOverloads constructor(
         } else {
             event.getTouchMinor(pointerIndex)
         }
+        val timeNs = if (Build.VERSION.SDK_INT >= 34) {
+            Api34MotionEvent.eventTimeNanos(event, historyIndex)
+        } else if (timeMs in 1L..(Long.MAX_VALUE / 1_000_000L)) {
+            timeMs * 1_000_000L
+        } else {
+            -1L
+        }
         nativeTouch(
             action,
             flags,
@@ -1705,6 +1712,7 @@ open class RuneView @JvmOverloads constructor(
             major,
             minor,
             timeMs,
+            timeNs,
         )
     }
 
@@ -3113,6 +3121,7 @@ open class RuneView @JvmOverloads constructor(
         touchMajorPx: Float,
         touchMinorPx: Float,
         timeMs: Long,
+        timeNs: Long,
     )
     private external fun nativeScroll(
         xPx: Float,
@@ -3243,6 +3252,15 @@ open class RuneView @JvmOverloads constructor(
         suggestionCounts: IntArray,
         flatSuggestions: Array<String>,
     )
+
+    /** Isolated API 34+ helper so ART on API 26–33 never verifies `MotionEvent.getEventTimeNanos`. */
+    private object Api34MotionEvent {
+        fun eventTimeNanos(event: MotionEvent, historyIndex: Int): Long = if (historyIndex >= 0) {
+            event.getHistoricalEventTimeNanos(historyIndex)
+        } else {
+            event.eventTimeNanos
+        }
+    }
 
     /** Isolated API 30+ helper so ART on API 26–29 never verifies `WindowInsetsController`. */
     private object Api30SystemBars {

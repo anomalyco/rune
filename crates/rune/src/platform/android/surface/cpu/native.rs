@@ -16,6 +16,10 @@ use crate::platform::target_hooks::AndroidDrawTarget;
 use crate::render::cpu_boot::{CpuPainter, Scene, Target, attach_text};
 use crate::time::Instant;
 
+use super::super::telemetry::{
+    clear_touch_latency, deliver_sync_touch_present, deliver_touch_drawn_unavailable,
+    latch_touch_latency,
+};
 use super::{
     ANativeWindowBuffer, ARect, CopyPixelsError, WINDOW_FORMAT_RGBA_8888, WINDOW_FORMAT_RGBX_8888,
     copy_bgra_to_rgba_checked, sanitize_cpu_surface_size, validate_buffer_layout,
@@ -236,6 +240,7 @@ impl CpuSurface {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw_page(
         &mut self,
         clock: &mut FrameClock,
@@ -246,6 +251,7 @@ impl CpuSurface {
         capture_sink: crate::frame::capture::ReplySink,
         frame_reports: &mut FrameReports,
         observability: &HostObservability,
+        touch_latency: &mut Option<Box<crate::frame::stage::TouchLatencyTracker>>,
     ) -> Result<EmbedFrame, String> {
         if self.suspended || self.window.is_null() || self.size_px.0 == 0 || self.size_px.1 == 0 {
             return Ok(EmbedFrame::default());
@@ -262,11 +268,13 @@ impl CpuSurface {
             target,
             capture_sink,
             frame_reports,
+            touch_latency,
         );
         frame_scope.end();
         let outcome = match result {
             Ok(done) => {
                 frame_reports.set_cache_counts(page.core().cache_counts());
+                let sync_touch = deliver_touch_drawn_unavailable(touch_latency, frame_reports, done.encoded);
                 let _frame_seq = frame_reports.drawn_with_present(
                     done.encoded,
                     done.present_returned,
@@ -275,6 +283,7 @@ impl CpuSurface {
                     done.update_ms,
                     false,
                 );
+                deliver_sync_touch_present(frame_reports, sync_touch);
                 page.run_on_frame_drawn();
                 let rt = page.core();
                 let cpu_us = done
@@ -295,12 +304,16 @@ impl CpuSurface {
                     cpu_us,
                 })
             }
-            Err(err) => Err(err),
+            Err(err) => {
+                clear_touch_latency(touch_latency);
+                Err(err)
+            }
         };
         frame_reports.end_attempt(saved_attempt);
         outcome
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn step_paint_and_present(
         &mut self,
         clock: &mut FrameClock,
@@ -309,6 +322,7 @@ impl CpuSurface {
         target: Option<Instant>,
         capture_sink: crate::frame::capture::ReplySink,
         frame_reports: &mut FrameReports,
+        touch_latency: &mut Option<Box<crate::frame::stage::TouchLatencyTracker>>,
     ) -> Result<PaintDone, String> {
         {
             let rt = page.core_mut();
@@ -329,6 +343,7 @@ impl CpuSurface {
             }
         }
         frame_reports.latch_input();
+        latch_touch_latency(touch_latency, frame_reports);
         let started = crate::time::now();
         let frame_time = target.unwrap_or(started);
         let mut stepped = (false, 0.0, 0.0);
