@@ -71,7 +71,11 @@ impl CommitHandle {
             return (None, false);
         }
         if self.is_dormant() {
-            apply_reset(&mut shared.write());
+            let mut tree = shared.write();
+            if !allow() || (shared.ptr_eq(&self.context.tree) && !self.is_dormant()) {
+                return (None, false);
+            }
+            apply_reset(&mut tree);
             return (None, false);
         }
         let context = &self.context;
@@ -92,7 +96,9 @@ impl CommitHandle {
             ) else {
                 return (None, false);
             };
-            *shared = context.tree.clone();
+            if allow() {
+                *shared = context.tree.clone();
+            }
             let result = allow()
                 .then(|| {
                     context
@@ -117,7 +123,7 @@ impl CommitHandle {
             ) else {
                 return (None, false);
             };
-            if !context.tree.ptr_eq(shared) {
+            if allow() && !context.tree.ptr_eq(shared) {
                 *shared = context.tree.clone();
             }
             (Some(QueuedEvents::from_queue(handler.queue)), false)
@@ -146,7 +152,11 @@ impl CommitHandle {
             return None;
         }
         if self.placeholder || self.is_dormant() {
-            apply(&mut shared.write(), &mut NoopChangeHandler);
+            let mut tree = shared.write();
+            if !allow() || (shared.ptr_eq(&self.context.tree) && !self.is_dormant()) {
+                return None;
+            }
+            apply(&mut tree, &mut NoopChangeHandler);
             return None;
         }
         let mut handler = AdapterChangeHandler::new(&self.context);
@@ -159,7 +169,7 @@ impl CommitHandle {
             self.context.clear_pending_scroll_offsets();
             handler.finish(&tree);
         }
-        if !self.context.tree.ptr_eq(shared) {
+        if allow() && !self.context.tree.ptr_eq(shared) {
             *shared = self.context.tree.clone();
         }
         Some(QueuedEvents::from_queue(handler.queue))
@@ -195,5 +205,230 @@ impl CommitHandle {
         tree.update_host_focus(is_focused, &mut handler);
         handler.finish(&tree);
         Some(QueuedEvents::from_queue(handler.queue))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ptr;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::sync::{Condvar, Mutex};
+
+    use crate::{ActionRequest, Node, NodeId, Role, TreeId, TreeInfo, TreeUpdate, UpdateKind};
+
+    use super::super::context::{ActionHandlerNoMut, WindowHandle};
+    use super::*;
+
+    struct NoopAction;
+
+    impl ActionHandlerNoMut for NoopAction {
+        fn do_action(&self, _: ActionRequest) {}
+    }
+
+    fn make_dormant_context() -> Arc<Context> {
+        let update = TreeUpdate {
+            nodes: vec![(NodeId(0), Node::new(Role::Window))],
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+            kind: UpdateKind::Full,
+        };
+        let ctx = Context::new(
+            WindowHandle(ptr::null_mut()),
+            A11yTree::new(update, false),
+            Arc::new(NoopAction),
+            false,
+        );
+        assert!(ctx.try_enter_dormant(0));
+        assert!(ctx.is_dormant());
+        ctx
+    }
+
+    fn run_contended_revoked(ctx: &Arc<Context>, full: bool) -> (bool, usize) {
+        let guard = ctx.write_tree();
+        let allowed = AtomicBool::new(true);
+        let allow_calls = AtomicUsize::new(0);
+        let mutated = AtomicBool::new(false);
+        let entered = (Mutex::new(false), Condvar::new());
+        let mut handle = CommitHandle::new(Arc::clone(ctx), false);
+        let mut shared = ctx.tree.clone();
+        assert!(shared.ptr_eq(&ctx.tree));
+        let (events, promoted) = std::thread::scope(|s| {
+            let worker = s.spawn(|| {
+                let allow = || {
+                    allow_calls.fetch_add(1, Ordering::AcqRel);
+                    let mut flag = entered.0.lock().unwrap();
+                    if !*flag {
+                        *flag = true;
+                        entered.1.notify_one();
+                    }
+                    drop(flag);
+                    allowed.load(Ordering::Acquire)
+                };
+                if full {
+                    handle.commit_shared_full_if(
+                        &mut shared,
+                        &mut |t| {
+                            mutated.store(true, Ordering::Release);
+                            t.set_host_focused(true);
+                        },
+                        &mut |_, _| {
+                            mutated.store(true, Ordering::Release);
+                        },
+                        &allow,
+                    )
+                } else {
+                    let ev = handle.commit_shared_delta_if(
+                        &mut shared,
+                        &mut |t, _| {
+                            mutated.store(true, Ordering::Release);
+                            t.set_host_focused(true);
+                        },
+                        &allow,
+                    );
+                    (ev, false)
+                }
+            });
+            let mut flag = entered.0.lock().unwrap();
+            while !*flag {
+                flag = entered.1.wait(flag).unwrap();
+            }
+            drop(flag);
+            // Revoke the session while holding `ctx.tree`'s write lock (aliased by `shared`).
+            allowed.store(false, Ordering::Release);
+            drop(guard);
+            worker.join().unwrap()
+        });
+        assert!(events.is_none() && !promoted);
+        (
+            mutated.load(Ordering::Acquire),
+            allow_calls.load(Ordering::Acquire),
+        )
+    }
+
+    #[test]
+    fn dormant_fallback_skips_mutation_when_allow_revoked_before_or_inside_write_lock() {
+        let ctx = make_dormant_context();
+        let mut handle = CommitHandle::new(Arc::clone(&ctx), false);
+        let mut shared = ctx.tree.clone();
+        let calls = AtomicUsize::new(0);
+
+        // Pre-lock rejection returns immediately without mutating `shared`.
+        let (events, promoted) = handle.commit_shared_full_if(
+            &mut shared,
+            &mut |t| {
+                calls.fetch_add(1, Ordering::AcqRel);
+                t.set_host_focused(true);
+            },
+            &mut |_, _| {
+                calls.fetch_add(1, Ordering::AcqRel);
+            },
+            &|| false,
+        );
+        assert!(events.is_none() && !promoted && calls.load(Ordering::Acquire) == 0);
+        assert!(!ctx.read_tree().is_host_focused());
+
+        let events = handle.commit_shared_delta_if(
+            &mut shared,
+            &mut |t, _| {
+                calls.fetch_add(1, Ordering::AcqRel);
+                t.set_host_focused(true);
+            },
+            &|| false,
+        );
+        assert!(events.is_none() && calls.load(Ordering::Acquire) == 0);
+        assert!(!ctx.read_tree().is_host_focused());
+
+        // In-lock rejection on both dormant fallback paths when `shared` aliases `ctx.tree`.
+        assert_eq!(run_contended_revoked(&ctx, true), (false, 2));
+        assert!(!ctx.read_tree().is_host_focused());
+        assert_eq!(run_contended_revoked(&ctx, false), (false, 2));
+        assert!(!ctx.read_tree().is_host_focused());
+
+        // Placeholder delta fallback also re-checks `allow` inside `shared.write()`.
+        let placeholder_ctx = Context::new(
+            WindowHandle(ptr::null_mut()),
+            A11yTree::empty(),
+            Arc::new(NoopAction),
+            true,
+        );
+        let mut ph_handle = CommitHandle::new(placeholder_ctx, true);
+        let mut ph_shared = SharedA11yTree::empty();
+        let allow_n = AtomicUsize::new(0);
+        let events = ph_handle.commit_shared_delta_if(
+            &mut ph_shared,
+            &mut |t, _| {
+                calls.fetch_add(1, Ordering::AcqRel);
+                t.set_host_focused(true);
+            },
+            &|| allow_n.fetch_add(1, Ordering::AcqRel) == 0,
+        );
+        assert!(
+            events.is_none()
+                && calls.load(Ordering::Acquire) == 0
+                && allow_n.load(Ordering::Acquire) == 2
+        );
+        assert!(!ph_shared.read().is_host_focused());
+
+        // Reactivating an aliased context before acquiring `shared.write()` skips dormant writes.
+        for full in [true, false] {
+            let wake_ctx = make_dormant_context();
+            let mut wake_handle = CommitHandle::new(Arc::clone(&wake_ctx), false);
+            let mut wake_shared = wake_ctx.tree.clone();
+            let step = AtomicUsize::new(0);
+            let allow = || {
+                if step.fetch_add(1, Ordering::AcqRel) == 1 {
+                    assert!(wake_ctx.wake_from_dormant());
+                }
+                true
+            };
+            if full {
+                let (events, promoted) = wake_handle.commit_shared_full_if(
+                    &mut wake_shared,
+                    &mut |t| {
+                        calls.fetch_add(1, Ordering::AcqRel);
+                        t.set_host_focused(true);
+                    },
+                    &mut |_, _| {
+                        calls.fetch_add(1, Ordering::AcqRel);
+                    },
+                    &allow,
+                );
+                assert!(events.is_none() && !promoted);
+            } else {
+                let events = wake_handle.commit_shared_delta_if(
+                    &mut wake_shared,
+                    &mut |t, _| {
+                        calls.fetch_add(1, Ordering::AcqRel);
+                        t.set_host_focused(true);
+                    },
+                    &allow,
+                );
+                assert!(events.is_none());
+            }
+            assert_eq!(step.load(Ordering::Acquire), 2);
+            assert_eq!(calls.load(Ordering::Acquire), 0);
+            assert!(!wake_ctx.read_tree().is_host_focused());
+        }
+
+        // When `allow` remains `true` while dormant, fallback writes still proceed.
+        let (events, promoted) = handle.commit_shared_full_if(
+            &mut shared,
+            &mut |t| t.set_host_focused(true),
+            &mut |_, _| {
+                calls.fetch_add(1, Ordering::AcqRel);
+            },
+            &|| true,
+        );
+        assert!(events.is_none() && !promoted && calls.load(Ordering::Acquire) == 0);
+        assert!(ctx.read_tree().is_host_focused());
+
+        let events = handle.commit_shared_delta_if(
+            &mut shared,
+            &mut |t, _| t.set_host_focused(false),
+            &|| true,
+        );
+        assert!(events.is_none());
+        assert!(!ctx.read_tree().is_host_focused());
     }
 }
