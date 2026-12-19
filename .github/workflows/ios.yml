@@ -2,9 +2,10 @@ name: ios
 
 # Check core crates for iOS device (aarch64-apple-ios), build the iOS Simulator XCFramework and
 # standalone .app/.ipa for examples/ios-hello via scripts/ios-lib and scripts/ios-app, verify the
-# ios/RuneView Swift package on macOS, and audit the built default-feature artifacts for private
-# Apple APIs via scripts/check-apple-private-apis.sh. Runs on iOS-touching PRs and on a SHA-gated
-# 2-hourly schedule against dev.
+# ios/RuneView Swift package on macOS, build the release iOS device binary and static library for
+# examples/ios-hello, and audit both debug Simulator and release device default-feature artifacts
+# for private Apple APIs via scripts/check-apple-private-apis.sh. Runs on iOS-touching PRs and on
+# a SHA-gated 2-hourly schedule against dev.
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
@@ -129,8 +130,12 @@ jobs:
             CODE_SIGNING_ALLOWED=NO
       - name: Bundle ios-hello.app and .ipa for iOS Simulator (scripts/ios-app)
         run: bash scripts/ios-app --target sim --debug --ipa
+      - name: Build release iOS device artifacts (aarch64-apple-ios)
+        run: cargo build --locked --release --target aarch64-apple-ios -p ios-hello --lib --bin ios-hello
       - name: Audit default iOS artifacts for private Apple APIs
         run: >-
           bash scripts/check-apple-private-apis.sh
           target/aarch64-apple-ios-sim/debug/libios_hello.a
           target/aarch64-apple-ios-sim/debug/ios-hello
+          target/aarch64-apple-ios/release/libios_hello.a
+          target/aarch64-apple-ios/release/ios-hello

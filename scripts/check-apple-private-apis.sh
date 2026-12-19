@@ -85,9 +85,9 @@ DENY_PATTERNS=(
   # Unexposed system ICU break-iterator library and symbols (rune-text; gated behind apple-private-apis)
   "libicucore"
   "ubrk_"
-  # Private HIServices framework path (matches both HIServices.framework/Versions/A/Frameworks
-  # and HIServices.framework/Versions/A/Resources/cursors in rune-window)
-  "HIServices.framework"
+  # Private HIServices framework paths (avoid matching unrelated public framework metadata)
+  "HIServices.framework/Versions/A/Resources/cursors"
+  "HIServices.framework/Versions/A/Frameworks"
   # Existing opt-in macOS private APIs (macos-backdrop and macos-background-cursor)
   "CABackdropLayer"
   "CAFilter"
@@ -202,9 +202,27 @@ for artifact in "${ARTIFACTS[@]}"; do
       if [ -z "$AR_CMD" ]; then
         AR_CMD="$(resolve_cmd "$AR_BIN")" || die "required tool not found for .rlib inspection: $AR_BIN"
       fi
+      abs_path="$(cd "$(dirname "$safe_path")" && pwd)/$(basename "$safe_path")"
+      ar_members="$TMP_DIR/ar-members.txt"
+      if ! "$AR_CMD" t "$abs_path" >"$ar_members" 2>"$TMP_DIR/ar.err"; then
+        echo "FAIL: $AR_BIN t failed on $artifact:" >&2
+        cat "$TMP_DIR/ar.err" >&2
+        failures=$((failures + 1))
+        continue
+      fi
+      ar_objs_sorted="$TMP_DIR/ar-objs-sorted.txt"
+      ar_objs_dups="$TMP_DIR/ar-objs-dups.txt"
+      LC_ALL=C awk '{ sub(/\r$/, ""); sub(/^.*\//, ""); if (/\.o$/) print }' "$ar_members" \
+        | LC_ALL=C sort >"$ar_objs_sorted"
+      LC_ALL=C uniq -d "$ar_objs_sorted" >"$ar_objs_dups"
+      if [ -s "$ar_objs_dups" ]; then
+        echo "FAIL: $artifact (.rlib) contains duplicate .o member basename(s) (refusing to overwrite during $AR_BIN x):" >&2
+        sed 's/^/  /' "$ar_objs_dups" >&2
+        failures=$((failures + 1))
+        continue
+      fi
       extract_dir="$TMP_DIR/rlib-$idx"
       mkdir -p "$extract_dir"
-      abs_path="$(cd "$(dirname "$safe_path")" && pwd)/$(basename "$safe_path")"
       if ! (cd "$extract_dir" && "$AR_CMD" x "$abs_path") 2>"$TMP_DIR/ar.err"; then
         echo "FAIL: $AR_BIN x failed on $artifact:" >&2
         cat "$TMP_DIR/ar.err" >&2
