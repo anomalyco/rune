@@ -111,7 +111,7 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
             || (self.motion.rewind_recording() && keep.has_inexact_rewind_cycle)
             || self.poll_wake_deadline().is_some_and(|d| d <= wall)
             || self.motion.scroll_hold_wake().is_some_and(|(d, _)| wall >= d || self.loop_wake_due(d, wall))
-            || self.edit.caret_blink.due().is_some_and(|(_, d)| wall + 1e-9 >= d || self.loop_wake_due(d, wall))
+            || (!self.paint.caret_offloaded() && self.edit.caret_blink.due().is_some_and(|(_, d)| wall + 1e-9 >= d || self.loop_wake_due(d, wall)))
         { return false; }
         if self.ambient.is_none() || !self.slots_hold() { return false; }
         if self.commit.virtual_fill.resuming(wall) || self.commit.virtual_items.fill_resuming(wall) { return false; }

@@ -336,6 +336,7 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
             self.app_root(),
         );
         let host_dots = self.paint.host_dot_cycles();
+        let host_carets = self.paint.host_carets();
         let mut patches = [PendingPatch {
             node_id: NodeId(0),
             abs_idx: 0,
@@ -439,6 +440,7 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
                 || q.fill.map(f32::to_bits) != slot.painted_fill_bits
                 || instance_non_fill_hash(q) != slot.non_fill_hash
                 || shape_patch::slice_overlaps_host_dot_cycles(std::slice::from_ref(q), host_dots)
+                || shape_patch::slice_overlaps_host_carets(std::slice::from_ref(q), host_carets)
             {
                 return false;
             }

@@ -741,7 +741,7 @@ impl WindowFrame<'_> {
             let async_pending = self.host.gpu.as_ref().is_some_and(|(_, r)| r.async_pipelines_pending());
             #[cfg(target_os = "macos")]
             let ok = l.native.pacing.is_some() && !macos_native_blocking(self.state.shown.is_some(),
-                l.native.materials.requires_sync() || l.native.native_views.requires_sync() || l.native.dot_cycles.requires_sync());
+                l.native.materials.requires_sync() || l.native.native_views.requires_sync() || l.native.dot_cycles.requires_sync() || l.native.carets.requires_sync());
             #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
             let native_mat = l.native.materials.native();
             #[cfg(all(target_os = "windows", not(feature = "windows-system-material")))]

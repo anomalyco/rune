@@ -384,7 +384,8 @@ impl FrameHost for WindowFrame<'_> {
             self.state.shown.is_some(),
             l.native.materials.requires_sync()
                 || l.native.native_views.requires_sync()
-                || l.native.dot_cycles.requires_sync(),
+                || l.native.dot_cycles.requires_sync()
+                || l.native.carets.requires_sync(),
         );
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         let native_blocking = l.native.materials.native();
@@ -470,7 +471,7 @@ impl FrameHost for WindowFrame<'_> {
         l.backoff_step(BackoffEvent::Lapsed);
         #[cfg(target_os = "macos")]
         {
-            let nd = Self::wants_native_dot_cycles(self.state.hidden, self.host.app.rt(), tracing);
+            let nd = Self::wants_native_dot_cycles(self.state.hidden, self.host.app.rt(), tracing) && !l.native.carets.setup_failed();
             let p = &mut self.host.app.rt_mut().paint;
             p.set_native_materials(l.native.materials.native());
             p.set_native_dot_cycles(nd);

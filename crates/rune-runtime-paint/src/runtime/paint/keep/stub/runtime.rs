@@ -622,6 +622,14 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
         }
     }
 
+    #[inline]
+    fn resolve_ca_carets(&mut self) {
+        self.paint.in_paint_build.set(false);
+        if let Some(due) = self.paint.caret_blink_wake_due.take() {
+            self.wake_for_caret_blink(due);
+        }
+    }
+
     #[inline(always)]
     fn wants_leaf_opacity_slot(&self, _i: usize) -> bool {
         false
@@ -840,6 +848,7 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
     fn paint_dot_cycle(&mut self, p: cycle::dot_cycle::DotCyclePaint<'_>);
     fn rebase_retained_dot_cycles(_k: &mut PaintKeep, _start_node: usize, _end_node: usize, _inst_start: usize, _slot: u8);
     fn resolve_ca_dot_cycles(&mut self, ambient: &mut Option<f64>);
+    fn resolve_ca_carets(&mut self);
     fn wants_leaf_opacity_slot(&self, _i: usize) -> bool;
     fn maybe_open_cycle_layer(&mut self, _info: cycle::CycleLayerOpen);
     fn maybe_record_leaf_cycle(&mut self, _info: cycle::LeafCycleInfo);

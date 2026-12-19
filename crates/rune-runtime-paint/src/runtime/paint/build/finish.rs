@@ -13,6 +13,27 @@ use super::*;
 #[derive(Clone, Copy)]
 #[doc(hidden)] pub struct VideoClock;
 
+/// Resets `PaintState::in_paint_build` on unwind or early return so a panicked paint cannot trap
+/// subsequent caret-blink wakeups in the deferred slot.
+#[doc(hidden)] pub struct PaintBuildGuard(Option<std::rc::Rc<std::cell::Cell<bool>>>);
+
+impl PaintBuildGuard {
+    #[inline]
+    pub(super) fn enter(flag: &std::rc::Rc<std::cell::Cell<bool>>) -> Self {
+        flag.set(true);
+        Self(Some(std::rc::Rc::clone(flag)))
+    }
+    #[inline]
+    pub(super) fn none() -> Self { Self(None) }
+}
+
+impl Drop for PaintBuildGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(flag) = self.0.take() { flag.set(false); }
+    }
+}
+
 #[doc(hidden)] pub struct PaintFrameInit {
     #[doc(hidden)] pub video_clock: VideoClock,
     #[doc(hidden)] pub video_signature: u64,
@@ -28,6 +49,7 @@ use super::*;
     #[doc(hidden)] pub flying: bool,
     #[doc(hidden)] pub tree_order: bool,
     #[doc(hidden)] pub default_ring: Option<usize>,
+    #[doc(hidden)] pub build_guard: PaintBuildGuard,
     #[doc(hidden)] pub active_cache: Option<ActiveCache>,
 }
 

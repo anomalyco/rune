@@ -86,6 +86,7 @@ impl HostDotCycleDraw {
 #[derive(Clone)]
 #[doc(hidden)]
 pub struct CaDotCandidate {
+    #[doc(hidden)] pub ca_seq: u32,
     #[doc(hidden)]
     pub node: usize,
     #[doc(hidden)]
@@ -144,6 +145,112 @@ impl CaDotCandidate {
         }
     }
 }
+
+/// Unobstructed hard-blinking text caret offloaded to macOS Core Animation, in physical device px.
+#[cfg_attr(
+    not(any(any(test, feature = "test-helpers"), target_os = "macos")),
+    allow(dead_code)
+)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[doc(hidden)]
+pub struct HostCaretDraw {
+    /// Owning focused text-input element identity.
+    #[doc(hidden)] pub id: NodeId,
+    /// Per-node caret ordinal (`0` for primary, `1..` for secondary carets).
+    #[doc(hidden)] pub ordinal: u16,
+    /// Caret rect `[x, y, w, h]` from the window's top left in physical device pixels.
+    #[doc(hidden)] pub rect: [f32; 4],
+    /// Effective rectangular clip `[x, y, w, h]` in physical device pixels (intersected with viewport).
+    #[doc(hidden)] pub clip: [f32; 4],
+    /// Linear ink color before `opacity` modulation.
+    #[doc(hidden)] pub color: Color,
+    /// Effective opacity multiplier in `(0.0, 1.0]`.
+    #[doc(hidden)] pub opacity: f32,
+    /// Corner radius in physical device pixels.
+    #[doc(hidden)] pub radius: f32,
+    /// Logical runtime clock (`RuntimeCore::clock`) when the current blink cycle started solid.
+    #[doc(hidden)] pub started: f64,
+    /// Visible phase duration in seconds (`> 0.0`).
+    #[doc(hidden)] pub on_secs: f64,
+    /// Hidden phase duration in seconds (`> 0.0`).
+    #[doc(hidden)] pub off_secs: f64,
+}
+
+impl HostCaretDraw {
+    /// Converts physical device pixels to window points using `scale` (`RuntimeCore::window_scale`).
+    #[cfg_attr(
+        not(any(any(test, feature = "test-helpers"), target_os = "macos")),
+        allow(dead_code)
+    )]
+    #[inline]
+    #[doc(hidden)]
+    pub fn points(&self, scale: f32) -> ([f64; 4], [f64; 4], f64) {
+        let s = f64::from(scale.max(1e-3));
+        (
+            self.rect.map(|v| f64::from(v) / s),
+            self.clip.map(|v| f64::from(v) / s),
+            f64::from(self.radius.max(0.0)) / s,
+        )
+    }
+}
+
+/// Pending Core Animation caret offload candidate recorded before later instances are painted.
+#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+#[derive(Clone, Copy)]
+#[doc(hidden)]
+pub struct CaCaretCandidate {
+    #[doc(hidden)] pub node: usize,
+    #[doc(hidden)] pub id: NodeId,
+    #[doc(hidden)] pub ca_seq: u32,
+    #[doc(hidden)] pub ordinal: u16,
+    #[doc(hidden)] pub after_instance: usize,
+    #[doc(hidden)] pub retained_slot: usize,
+    #[doc(hidden)] pub rect: [f32; 4],
+    #[doc(hidden)] pub visible_edges: [f32; 4],
+    #[doc(hidden)] pub clip: [f32; 4],
+    #[doc(hidden)] pub fade: [f32; 4],
+    #[doc(hidden)] pub color: Color,
+    #[doc(hidden)] pub opacity: f32,
+    #[doc(hidden)] pub radius: f32,
+    #[doc(hidden)] pub srgb: bool,
+    #[doc(hidden)] pub mark: u32,
+    #[doc(hidden)] pub blink_alpha: f32,
+    #[doc(hidden)] pub started: f64,
+    #[doc(hidden)] pub on_secs: f64,
+    #[doc(hidden)] pub off_secs: f64,
+    #[doc(hidden)] pub target: crate::runtime::selection::blink::CaretFingerprint,
+    #[doc(hidden)] pub timing: rune_core::runtime_pods::caret_blink::CaretBlinkTiming,
+    #[doc(hidden)] pub loop_vis: bool,
+}
+
+#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+impl CaCaretCandidate {
+    /// Converts this unobstructed candidate into the host draw emitted for Core Animation offload.
+    #[inline]
+    #[doc(hidden)]
+    pub fn to_host_draw(&self) -> HostCaretDraw {
+        let v = self.visible_edges;
+        HostCaretDraw {
+            id: self.id,
+            ordinal: self.ordinal,
+            rect: self.rect,
+            clip: [v[0], v[1], (v[2] - v[0]).max(0.0), (v[3] - v[1]).max(0.0)],
+            color: self.color,
+            opacity: self.opacity,
+            radius: self.radius,
+            started: self.started,
+            on_secs: self.on_secs,
+            off_secs: self.off_secs,
+        }
+    }
+}
+
+/// Lean stub candidate stored in [`PaintState::ca_caret_candidates`](super::PaintState::ca_caret_candidates)
+/// when compiled without `retained-paint`.
+#[cfg(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
+#[derive(Clone, Copy)]
+#[doc(hidden)]
+pub struct CaCaretCandidate;
 
 /// Lean stub candidate stored in [`PaintState::ca_dot_candidates`](super::PaintState::ca_dot_candidates)
 /// when compiled without `retained-paint`.
@@ -228,6 +335,10 @@ pub struct CaDotCandidate {
     pub shown: [f32; 2],
     /// The horizontal columns of the screen, in pixels, matching `shown`.
     pub shown_x: [f32; 2],
+    /// Eligible for macOS Core Animation hard-blink caret offload (`native_dot_cycles`).
+    pub ca_caret_eligible: bool,
+    /// Compositor mark recorded alongside fallback GPU caret quads.
+    pub caret_mark: u32,
 }
 
 /// Shared per-leaf geometry and paint state across text setup, field overlays, decorations and
@@ -269,6 +380,8 @@ pub struct CaDotCandidate {
     #[doc(hidden)] pub selected_ink: Option<(usize, usize, [f32; 4])>,
     #[doc(hidden)] pub rows: std::ops::Range<f32>,
     #[doc(hidden)] pub inline_image_wake: Option<f64>,
+    #[doc(hidden)] pub ca_caret_eligible: bool,
+    #[doc(hidden)] pub caret_mark: u32,
 }
 
 /// The box casting the shadows and how they paint, in device pixels.

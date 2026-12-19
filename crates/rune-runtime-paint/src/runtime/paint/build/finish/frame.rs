@@ -8,6 +8,11 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
     #[inline(never)]
     fn begin_paint_frame(&mut self, s: f32, retry: bool) -> PaintFrameInit {
         let masked_pass = self.paint.is_masked_snapshot_pass();
+        let build_guard = if masked_pass {
+            PaintBuildGuard::none()
+        } else {
+            PaintBuildGuard::enter(&self.paint.in_paint_build)
+        };
         if !masked_pass {
             if retry {
                 self.keep_reset_retry();
@@ -173,6 +178,7 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
             flying,
             tree_order,
             default_ring,
+            build_guard,
             active_cache,
         }
     }
@@ -251,6 +257,7 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
         }
         self.resolve_native_view_occluders();
         self.resolve_ca_dot_cycles(&mut ambient);
+        self.resolve_ca_carets();
         self.tree.built = true;
         if self.scroll.scoped_anchors_skipped {
             self.scroll.clear_scoped_anchor_skips();

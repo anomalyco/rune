@@ -125,7 +125,9 @@ unsafe extern "C" {
     pub static kCACornerCurveContinuous: *const AnyObject;
 
     pub static kCAAnimationLinear: *const AnyObject;
+    pub static kCAAnimationDiscrete: *const AnyObject;
     pub static kCAFillModeBoth: *const AnyObject;
+    pub static kCAFillModeBackwards: *const AnyObject;
     pub static kCAMediaTimingFunctionLinear: *const AnyObject;
 
     pub static kCATransactionAnimationDuration: *const AnyObject;

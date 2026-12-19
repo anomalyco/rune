@@ -40,25 +40,54 @@ impl WindowFrame<'_> {
             let (draws, scale) = crate::window::shell_hooks::system_material_present_draws(rt);
             let (nv_draws, _) = crate::window::shell_hooks::native_view_present_draws(rt);
             let dc_draws = rt.paint.host_dot_cycles();
+            let caret_draws = rt.paint.host_carets();
             let transparent = rt.transparent;
             let color_space = self.host.macos_window.color_space;
+            let mut need_reacquire = false;
+            let mut caret_failed = false;
             if let Some(l) = self.host.win.as_mut()
-                && l.surface.as_ref().is_some_and(|surface| {
-                    let dc_color = crate::platform::macos::dot_cycle::DotCycleColorConfig {
-                        color_space,
-                        wide_color: crate::window::is_wide_color_config(&l.config),
-                    };
-                    l.native
-                        .materials
-                        .update_draws(transparent, draws, scale, &l.window, surface)
-                        | l.native
-                            .native_views
-                            .update_draws(nv_draws, scale, &l.window, surface)
-                        | l.native
-                            .dot_cycles
-                            .update_draws(dc_draws, scale, dc_color, &l.window, surface)
-                })
+                && let Some(surface) = l.surface.as_ref()
             {
+                let dc_color = crate::platform::macos::dot_cycle::DotCycleColorConfig {
+                    color_space,
+                    wide_color: crate::window::is_wide_color_config(&l.config),
+                };
+                let caret_was_failed = l.native.carets.setup_failed();
+                need_reacquire = l.native
+                    .materials
+                    .update_draws(transparent, draws, scale, &l.window, surface)
+                    | l.native
+                        .native_views
+                        .update_draws(nv_draws, scale, &l.window, surface)
+                    | l.native
+                        .dot_cycles
+                        .update_draws(dc_draws, scale, dc_color, &l.window, surface)
+                    | l.native
+                        .carets
+                        .update_draws(caret_draws, scale, dc_color, &l.window, surface);
+                caret_failed = !caret_was_failed && l.native.carets.setup_failed();
+            }
+            if caret_failed {
+                let rt = self.host.app.rt_mut();
+                rt.paint.set_native_dot_cycles(false);
+                if !rt.paint.host_carets().is_empty() || !rt.paint.host_dot_cycles().is_empty() {
+                    self.state.ran_loop_step = false;
+                    self.state.looped = None;
+                    let more = self.host.app.frame(0.0);
+                    info.runtime_animating |= more;
+                    info.animating |= more;
+                    if let Some(l) = self.host.win.as_mut()
+                        && let Some(surface) = l.surface.as_ref()
+                    {
+                        let dc_color = crate::platform::macos::dot_cycle::DotCycleColorConfig {
+                            color_space,
+                            wide_color: crate::window::is_wide_color_config(&l.config),
+                        };
+                        need_reacquire |= l.native.dot_cycles.update_draws(&[], scale, dc_color, &l.window, surface);
+                    }
+                }
+            }
+            if need_reacquire {
                 return PostStepCheck::Reacquire(ReacquireReason::NativeMaterials);
             }
         }

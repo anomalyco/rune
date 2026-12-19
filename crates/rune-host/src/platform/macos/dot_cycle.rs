@@ -49,7 +49,7 @@ use crate::window::shell_hooks::PresentFlag;
 
 /// Maximum drift (seconds) before re-anchoring the window's Core Animation clock epoch to Rune's
 /// wall clock (e.g. after system sleep or a virtual clock jump).
-const EPOCH_DRIFT_LIMIT: f64 = 0.1;
+pub(super) const EPOCH_DRIFT_LIMIT: f64 = 0.1;
 
 /// Computes the Core Animation `beginTime` for a repeating opacity cycle of `period` seconds and
 /// `phase` fraction (`0..1`), anchored to `epoch = media_now - rt_clock`, with at least one full
@@ -61,7 +61,7 @@ const EPOCH_DRIFT_LIMIT: f64 = 0.1;
 }
 
 #[inline]
-fn cg_rect(r: [f64; 4]) -> CGRect {
+pub(super) fn cg_rect(r: [f64; 4]) -> CGRect {
     CGRect {
         origin: CGPoint { x: r[0], y: r[1] },
         size: CGSize { width: r[2], height: r[3] },
@@ -69,7 +69,7 @@ fn cg_rect(r: [f64; 4]) -> CGRect {
 }
 
 #[inline]
-fn cg_rect_eq(a: CGRect, b: CGRect) -> bool {
+pub(super) fn cg_rect_eq(a: CGRect, b: CGRect) -> bool {
     a.origin.x == b.origin.x
         && a.origin.y == b.origin.y
         && a.size.width == b.size.width
@@ -77,7 +77,7 @@ fn cg_rect_eq(a: CGRect, b: CGRect) -> bool {
 }
 
 /// Balanced `CATransaction` guard with implicit animations disabled (`setDisableActions: YES`).
-struct Transaction(Option<&'static Class>);
+pub(super) struct Transaction(Option<&'static Class>);
 
 impl Transaction {
     #[doc(hidden)] pub fn begin() -> Self {
@@ -92,7 +92,7 @@ impl Transaction {
         Self(class)
     }
 
-    fn commit(&mut self) {
+    pub(super) fn commit(&mut self) {
         if let Some(t) = self.0.take() {
             // SAFETY: closes the transaction opened by `begin`.
             unsafe { let (): () = msg_send![t, commit]; }
@@ -130,7 +130,7 @@ unsafe fn disable_dot_layer_actions(layer: &AnyObject) {
 ///
 /// # Safety
 /// Must be called on the AppKit main thread.
-unsafe fn new_layer(scale: f64) -> Option<Retained<AnyObject>> {
+pub(super) unsafe fn new_layer(scale: f64) -> Option<Retained<AnyObject>> {
     let cls = lookup_class(c"CALayer")?;
     // SAFETY: `+[CALayer new]` returns a `+1` retained `CALayer` on the main thread.
     let raw: *mut AnyObject = unsafe { msg_send![cls, new] };

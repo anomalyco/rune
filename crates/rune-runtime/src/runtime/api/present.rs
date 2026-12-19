@@ -108,7 +108,7 @@ impl RuntimeCore {
         let now_s = hooks::paint::present_clock_s(self);
         let frame = hooks::paint::ensure_present_bridge(self, false)
             .send_property(update, now_s);
-        if !self.paint.host_dot_cycles().is_empty() {
+        if !self.paint.host_dot_cycles().is_empty() || !self.paint.host_carets().is_empty() {
             hooks::paint::set_keep_off_once(&mut self.paint);
         }
         let _ = hooks::paint::sync_retained_present_for_upload(self);
@@ -131,7 +131,7 @@ impl RuntimeCore {
         let res = hooks::paint::ensure_present_bridge(self, false)
             .apply_external_patch(patch, now_s);
         if res.is_ok() {
-            if !self.paint.host_dot_cycles().is_empty() {
+            if !self.paint.host_dot_cycles().is_empty() || !self.paint.host_carets().is_empty() {
                 hooks::paint::set_keep_off_once(&mut self.paint);
             }
             let _ = hooks::paint::sync_retained_present_for_upload(self);

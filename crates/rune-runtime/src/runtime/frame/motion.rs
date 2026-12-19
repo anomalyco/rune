@@ -107,6 +107,15 @@ impl RuntimeCore {
         if !self.frame.live.visible() || self.time_scale <= 0.0 {
             return;
         }
+        let building = self.paint.in_paint_build.get();
+        if building && self.paint.native_dot_cycles && !self.paint.gpu_caret_blink {
+            self.paint.caret_blink_wake_due =
+                Some(self.paint.caret_blink_wake_due.map_or(due, |d| d.min(due)));
+            return;
+        }
+        if !building && self.paint.caret_offloaded() {
+            return;
+        }
         let at = self.t + (due - self.clock).max(0.0) * self.time_scale as f64;
         self.motion.arm_loop_wake(due, at);
     }

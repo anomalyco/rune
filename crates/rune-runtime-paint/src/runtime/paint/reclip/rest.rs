@@ -345,7 +345,7 @@ impl PaintStateReclipRestExt for PaintState {
             + self.cache_live_scratch.heap_bytes() + self.cache_check_scratch.heap_bytes()
             + vb(&self.cache_paint_scratch) + self.cache_inside_scratch.heap_bytes()
             + vb(&self.materials) + vb(&self.web_images) + vb(&self.native_views)
-            + vb(&self.ca_dot_candidates) + vb(&self.host_dot_cycles)
+            + vb(&self.ca_dot_candidates) + vb(&self.host_dot_cycles) + vb(&self.ca_caret_candidates) + vb(&self.host_carets)
             + vb(&self.wayland_material_blurs) + vb(&self.material_fallbacks)
             + vb(&self.icon_aprons) + {
                 #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
@@ -466,6 +466,8 @@ impl PaintStateReclipRestExt for PaintState {
         self.native_views = Vec::new();
         self.ca_dot_candidates = Vec::new();
         self.host_dot_cycles = Vec::new();
+        self.ca_caret_candidates = Vec::new();
+        self.host_carets = Vec::new();
         self.wayland_material_blurs = Vec::new();
         #[cfg(any(any(test, feature = "test-helpers"), all(target_os = "windows", feature = "windows-system-material")))]
         {
@@ -566,6 +568,8 @@ impl PaintStateReclipRestExt for PaintState {
     shrink_live_vec(&mut ps.native_views, 16, idle_rest);
     shrink_live_vec(&mut ps.ca_dot_candidates, 16, idle_rest);
     shrink_live_vec(&mut ps.host_dot_cycles, 16, idle_rest);
+    shrink_live_vec(&mut ps.ca_caret_candidates, 4, idle_rest);
+    shrink_live_vec(&mut ps.host_carets, 4, idle_rest);
     shrink_live_vec(&mut ps.wayland_material_blurs, 16, idle_rest);
     shrink_live_vec(&mut ps.material_fallbacks, 16, idle_rest);
     shrink_live_vec(&mut ps.icon_aprons, 16, idle_rest);

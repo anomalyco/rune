@@ -145,21 +145,32 @@ use super::*;
         let rt = host.app.rt();
         let (draws, scale) = crate::window::shell_hooks::system_material_present_draws(rt);
         let (nv_draws, _) = crate::window::shell_hooks::native_view_present_draws(rt);
-        let (dc_draws, rt_clock) = (rt.paint.host_dot_cycles(), rt.clock);
+        let (dc_draws, caret_draws, rt_clock) = (rt.paint.host_dot_cycles(), rt.paint.host_carets(), rt.clock);
         let dc_color = crate::platform::macos::dot_cycle::DotCycleColorConfig {
             color_space: host.macos_window.color_space,
             wide_color: crate::window::is_wide_color_config(&l.config),
         };
         let native = &mut l.native;
+        let caret_was_failed = native.carets.setup_failed();
         native
             .dot_cycles
             .present(dc_draws, scale, dc_color, rt_clock, || {
-                native.native_views.present(nv_draws, scale, || {
-                    native
-                        .materials
-                        .present(draws, scale, || gpu.queue.present(frame))
-                })
+                native
+                    .carets
+                    .present(caret_draws, scale, dc_color, rt_clock, || {
+                        native.native_views.present(nv_draws, scale, || {
+                            native
+                                .materials
+                                .present(draws, scale, || gpu.queue.present(frame))
+                        })
+                    })
             });
+        if !caret_was_failed && native.carets.setup_failed() {
+            let rt = host.app.rt_mut();
+            rt.paint.set_native_dot_cycles(false);
+            rt.commit.dirty = true;
+            l.window.request_redraw();
+        }
     }
     #[cfg(target_os = "windows")]
     if !gpu.forces_whole_frames()

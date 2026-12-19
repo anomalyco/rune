@@ -556,3 +556,60 @@ crate::testing::register_main_thread_tests! {
     set_layer_srgb_color_uses_typed_cgcolor_encoding => set_layer_srgb_color_uses_typed_cgcolor_encoding_on_main,
     dot_layer_background_color_encodes_srgb_wide_color_unmanaged_and_sanitizes_nan => dot_layer_background_color_encodes_srgb_wide_color_unmanaged_and_sanitizes_nan_on_main,
 }
+
+#[test]
+fn caret_blink_animation_timing_bounds_and_timeout() {
+    use super::super::caret::{IDLE_TIMEOUT_SECS, blink_animation_timing};
+
+    let (begin, dur, on_frac, rep) = blink_animation_timing(10.0, 0.56, 0.56, 100.0, 110.0).unwrap();
+    assert!((begin - 110.0).abs() < 1e-9);
+    assert!((dur - 1.12).abs() < 1e-9);
+    assert!((on_frac - 0.5).abs() < 1e-9);
+    assert!((rep - IDLE_TIMEOUT_SECS).abs() < 1e-9);
+
+    let (_, dur_a, on_a, _) = blink_animation_timing(0.0, 0.6, 0.4, 50.0, 50.0).unwrap();
+    assert!((dur_a - 1.0).abs() < 1e-9);
+    assert!((on_a - 0.6).abs() < 1e-9);
+
+    // At or past IDLE_TIMEOUT_SECS returns None so the layer rests solid.
+    assert!(blink_animation_timing(10.0, 0.56, 0.56, 100.0, 110.0 + IDLE_TIMEOUT_SECS).is_none());
+    assert!(blink_animation_timing(10.0, 0.0, 0.56, 100.0, 110.0).is_none());
+    assert!(blink_animation_timing(10.0, 0.56, f64::NAN, 100.0, 110.0).is_none());
+}
+
+#[test]
+fn caret_layers_marks_setup_failed_without_root_layer_and_resets_on_detach() {
+    use super::super::caret::CaretLayers;
+    use crate::runtime::HostCaretDraw;
+
+    let flag = Rc::new(Cell::new(PresentFlag::default()));
+    let mut layers = CaretLayers::new(flag);
+    assert!(!layers.setup_failed());
+    let draw = HostCaretDraw {
+        id: NodeId(7),
+        ordinal: 0,
+        rect: [10.0, 10.0, 2.0, 16.0],
+        clip: [0.0, 0.0, 100.0, 100.0],
+        color: Color::WHITE,
+        opacity: 1.0,
+        radius: 1.0,
+        started: 0.0,
+        on_secs: 0.56,
+        off_secs: 0.56,
+    };
+    let was_failed = layers.setup_failed();
+    let mut presented = false;
+    layers.present(&[draw], 1.0, SRGB_SDR, 0.0, || presented = true);
+    assert!(presented, "Metal present closure must still run on setup failure");
+    assert!(!was_failed && layers.setup_failed(), "first setup failure must transition false -> true");
+
+    // Subsequent GPU-fallback presentation must not re-trigger the recovery transition.
+    let was_failed_2 = layers.setup_failed();
+    let mut presented_2 = false;
+    layers.present(&[], 1.0, SRGB_SDR, 0.016, || presented_2 = true);
+    assert!(presented_2);
+    assert!(was_failed_2 && layers.setup_failed(), "setup_failed stays latched until detach_all");
+    assert!(!(!was_failed_2 && layers.setup_failed()), "subsequent submit must not re-trigger recovery");
+    layers.detach_all();
+    assert!(!layers.setup_failed(), "detach_all must clear setup_failed for retry after recovery");
+}

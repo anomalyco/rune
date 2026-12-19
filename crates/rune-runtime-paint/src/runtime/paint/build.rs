@@ -44,7 +44,7 @@ impl PaintBuildCoreExt for RuntimeCore {
         let finish::PaintFrameInit {
             video_clock, mut video_signature, n_nodes, sel_ranges, mark_ranges,
             now, vp, mut glyph_count, mut ambient, mut layers,
-            paint_state_hash, flying, tree_order, default_ring, mut active_cache,
+            paint_state_hash, flying, tree_order, default_ring, build_guard: _build_guard, mut active_cache,
         } = self.begin_paint_frame(s, retry);
         // One past the subtree the last one copied from the last paint.
         let (has_loops, blur_allowed) = (!self.motion.loops_is_empty(), self.host.blur_allowed());

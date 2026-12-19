@@ -752,7 +752,7 @@ impl PaintRetainedVirtualWindowCoreExt for RuntimeCore {
             && self.non_frame_poll_wake_deadline().is_none_or(|due| due > now)
             && self.motion.loop_wake().is_none_or(|w| w.0 > now)
             && !self.edit.caret_blink.is_pulsing()
-            && self.edit.caret_blink.due().is_none_or(|(_, due)| due > now)
+            && (self.paint.caret_offloaded() || self.edit.caret_blink.due().is_none_or(|(_, due)| due > now))
     }
 }
 

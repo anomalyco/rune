@@ -32,6 +32,8 @@ use std::sync::Arc;
     #[doc(hidden)] pub native_views: crate::window::shell_hooks::MacosNativeViews,
     /// Core Animation `El::dot_cycle` layers above the Metal layer and below `native_views`.
     #[doc(hidden)] pub dot_cycles: crate::platform::macos::dot_cycle::DotCycleLayers,
+    /// Core Animation hard-blinking caret layers above the Metal layer and below `native_views`.
+    #[doc(hidden)] pub carets: crate::platform::macos::caret::CaretLayers,
     #[doc(hidden)] pub help: crate::platform::macos::help::NativeHelp,
     /// Tracks whether a macOS cursor sync was deferred during `-[NSWindow inLiveResize]`.
     #[doc(hidden)] pub cursor_sync: crate::window::chrome::platform_sync::MacosCursorSync,

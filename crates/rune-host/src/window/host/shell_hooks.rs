@@ -126,6 +126,7 @@ use crate::window::{AnyHost, WakeEvent};
     materials: bool,
     native_views: bool,
     dot_cycles: bool,
+    carets: bool,
     live: bool,
     launch: bool,
     sync_resize: bool,
@@ -141,6 +142,7 @@ impl PresentFlag {
     #[doc(hidden)] pub fn materials(&mut self, on: bool) -> Option<bool> { self.materials = on; self.write() }
     #[doc(hidden)] pub fn native_views(&mut self, on: bool) -> Option<bool> { self.native_views = on; self.write() }
     #[doc(hidden)] pub fn dot_cycles(&mut self, on: bool) -> Option<bool> { self.dot_cycles = on; self.write() }
+    #[doc(hidden)] pub fn carets(&mut self, on: bool) -> Option<bool> { self.carets = on; self.write() }
     #[doc(hidden)] pub fn live(&mut self, on: bool) -> Option<bool> { self.live = on; self.write() }
     #[doc(hidden)] pub fn launch(&mut self, on: bool) -> Option<bool> { self.launch = on; self.write() }
     #[doc(hidden)] pub fn sync_resize(&mut self, on: bool) -> Option<bool> { self.sync_resize = on; self.write() }
@@ -149,7 +151,7 @@ impl PresentFlag {
         self.sync_resize(on)
     }
     fn write(&mut self) -> Option<bool> {
-        let on = self.moving || self.materials || self.native_views || self.dot_cycles
+        let on = self.moving || self.materials || self.native_views || self.dot_cycles || self.carets
             || self.live || self.launch || self.sync_resize;
         (on != self.written).then(|| { self.written = on; on })
     }

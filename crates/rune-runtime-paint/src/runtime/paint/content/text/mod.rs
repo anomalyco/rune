@@ -224,6 +224,7 @@ impl PaintContentTextCoreExt for RuntimeCore {
             i, text_start, s, srgb, now, r, o, color, tk, raster, scale_motion, gliding: gliding || any_rigid_gliding, resting_image, place_masks, direct,
             ins, x0, x1, y0, y1, origin, rest_origin, still_origin, glide, off, clip, fade, shown, shown_x, text_fades, loop_vis,
             input_caret, caret: None, selected_ink: None, rows: 0.0..0.0, inline_image_wake: None,
+            ca_caret_eligible: b.ca_caret_eligible, caret_mark: b.caret_mark,
         };
         if has_path {
             self.paint_text_path_glyphs(&leaf, glyph_count);

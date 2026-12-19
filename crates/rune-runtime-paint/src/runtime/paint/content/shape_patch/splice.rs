@@ -376,6 +376,9 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
             if slice_overlaps_host_dot_cycles(
                 &scratch[scratch_start..scratch_end],
                 self.paint.host_dot_cycles(),
+            ) || slice_overlaps_host_carets(
+                &scratch[scratch_start..scratch_end],
+                self.paint.host_carets(),
             ) {
                 ok = false;
                 break;

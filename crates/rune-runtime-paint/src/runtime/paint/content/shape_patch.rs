@@ -364,11 +364,8 @@ fn recycle_staged_shape(
 /// (`host_dot_cycles`), which requires `resolve_ca_dot_cycles` in a full `build()` to demote the
 /// covered `CALayer` back to GPU dots.
 #[inline]
-#[doc(hidden)] pub fn slice_overlaps_host_dot_cycles(
-    slice: &[Instance],
-    dots: &[HostDotCycleDraw],
-) -> bool {
-    if dots.is_empty() {
+fn slice_overlaps_clips<T>(slice: &[Instance], items: &[T], clip_of: impl Fn(&T) -> [f32; 4]) -> bool {
+    if items.is_empty() {
         return false;
     }
     slice.iter().any(|q| {
@@ -378,11 +375,27 @@ fn recycle_staged_shape(
         let b = intersect([x0, y0, x1, y1], q.clip);
         b[2] > b[0]
             && b[3] > b[1]
-            && dots.iter().any(|dc| {
-                let v = [dc.clip[0], dc.clip[1], dc.clip[0] + dc.clip[2], dc.clip[1] + dc.clip[3]];
-                b[2] > v[0] && b[0] < v[2] && b[3] > v[1] && b[1] < v[3]
+            && items.iter().any(|it| {
+                let c = clip_of(it);
+                b[2] > c[0] && b[0] < c[0] + c[2] && b[3] > c[1] && b[1] < c[1] + c[3]
             })
     })
+}
+
+#[inline]
+#[doc(hidden)] pub fn slice_overlaps_host_dot_cycles(
+    slice: &[Instance],
+    dots: &[HostDotCycleDraw],
+) -> bool {
+    slice_overlaps_clips(slice, dots, |dc| dc.clip)
+}
+
+#[inline]
+#[doc(hidden)] pub fn slice_overlaps_host_carets(
+    slice: &[Instance],
+    carets: &[crate::runtime::paint::state::HostCaretDraw],
+) -> bool {
+    slice_overlaps_clips(slice, carets, |c| c.clip)
 }
 
 /// Emits GPU instances for a resolved `Shape` using the exact snapping, view-box, trim, and draw
@@ -790,6 +803,9 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
             if slice_overlaps_host_dot_cycles(
                 &scratch[scratch_start..scratch_end],
                 self.paint.host_dot_cycles(),
+            ) || slice_overlaps_host_carets(
+                &scratch[scratch_start..scratch_end],
+                self.paint.host_carets(),
             ) {
                 recycle_staged_shape(&mut spares, n.id, new_shape);
                 ok = false; break;

@@ -141,7 +141,8 @@ impl crate::window::host::Host {
                 || l.native.materials.requires_sync()
                 || l.native.shadow.is_some()
                 || rt.paint.has_materials()
-                || !rt.paint.host_dot_cycles().is_empty();
+                || !rt.paint.host_dot_cycles().is_empty()
+                || !rt.paint.host_carets().is_empty();
             let gate = LeaseGateInputs {
                 single_layer_independent: bridge
                     .is_some_and(PresentBridge::single_layer_wants_independent_present),
