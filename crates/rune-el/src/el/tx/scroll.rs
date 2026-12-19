@@ -138,6 +138,86 @@ impl ScrollFling {
     }
 }
 
+/// Options for [`Tx::forward_wheel_with`].
+///
+/// Fields are private so options can be added without breaking callers.
+/// `WheelForward::default()` (and [`WheelForward::new`]) matches [`Tx::forward_wheel_to`]:
+/// forwards the original [`crate::WheelEvent`] on the runtime's configured [`crate::WheelCurve`]
+/// and transfers ownership of the rest of the gesture to the target viewport (one-shot).
+///
+/// Chain [`WheelForward::curve`] to override the notch-easing curve strictly for the forwarded
+/// gesture (including scroll-chained ancestors) without mutating the runtime-wide curve. Chain
+/// [`WheelForward::event`] to forward a transformed [`crate::WheelEvent`], and
+/// [`WheelForward::keep_handler`] with `true` to keep invoking the forwarding [`El::on_wheel`]
+/// handler on subsequent deltas of the same gesture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WheelForward {
+    curve: Option<crate::WheelCurve>,
+    event: Option<crate::WheelEvent>,
+    keep_handler: bool,
+}
+
+impl Default for WheelForward {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WheelForward {
+    /// Default forward options: original event, runtime-wide wheel curve, and one-shot gesture
+    /// ownership (matching [`Tx::forward_wheel_to`]).
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            curve: None,
+            event: None,
+            keep_handler: false,
+        }
+    }
+
+    /// Overrides the easing curve for whole mouse-wheel notches on this forwarded gesture
+    /// (including any ancestor viewport scrolled by chaining when the target reaches its limit)
+    /// without mutating the runtime-wide curve ([`Tx::set_wheel_curve`]).
+    ///
+    /// With [`Self::keep_handler`]`(false)` (the default), `curve` stays active for the rest of
+    /// this forwarded gesture. With [`Self::keep_handler`]`(true)`, each forwarded call supplies
+    /// the curve for its own delta (omitting `curve` falls back to the runtime-wide curve).
+    #[inline]
+    #[must_use]
+    pub const fn curve(mut self, curve: crate::WheelCurve) -> Self {
+        self.curve = Some(curve);
+        self
+    }
+
+    /// Forwards a caller-transformed [`crate::WheelEvent`] instead of the arriving event (the
+    /// runtime preserves the original window-space pointer coordinates `(x, y)` for routing and
+    /// vertical-run tracking).
+    ///
+    /// Unlike [`Tx::forward_wheel_event_to`], calling `event` alone leaves [`Self::keep_handler`]
+    /// at its default (`false`); chain `.keep_handler(true)` to transform every subsequent delta
+    /// of the same gesture.
+    #[inline]
+    #[must_use]
+    pub const fn event(mut self, event: crate::WheelEvent) -> Self {
+        self.event = Some(event);
+        self
+    }
+
+    /// Keeps invoking the forwarding [`El::on_wheel`] handler on subsequent deltas of the same
+    /// gesture when `on` is `true` (default `false`), while preserving the forwarded viewport's
+    /// scroll-axis lock and subpixel accumulator.
+    ///
+    /// Returning `false` (or `true` with [`Tx::live_only`]) after forwarding continues to skip
+    /// rebuilding the view.
+    #[inline]
+    #[must_use]
+    pub const fn keep_handler(mut self, on: bool) -> Self {
+        self.keep_handler = on;
+        self
+    }
+}
+
 impl Tx {
     /// Let newly inserted and resizing rows at the visible end of this virtual growth stack
     /// grow through a linear feather on their usual springs. For a live arrival, not a page
@@ -541,9 +621,7 @@ impl Tx {
     /// tx.forward_wheel_to("transcript");
     /// ```
     pub fn forward_wheel_to(&mut self, key: impl Into<String>) {
-        let cold = self.cold_mut();
-        cold.wheel_route = Some(crate::input::canvas_input::WheelRoute::ForwardTo(key.into()));
-        cold.wheel_forward_event = None;
+        self.forward_wheel_with_inner(key.into(), WheelForward::new());
     }
 
     /// Like [`Self::forward_wheel_to`], forwarding a caller-transformed [`WheelEvent`] (for example
@@ -558,9 +636,39 @@ impl Tx {
         key: impl Into<String>,
         event: crate::input::canvas_input::WheelEvent,
     ) {
+        self.forward_wheel_with_inner(key.into(), WheelForward::new().event(event).keep_handler(true));
+    }
+
+    /// Like [`Self::forward_wheel_to`], configured with `options` ([`WheelForward`]).
+    ///
+    /// With [`WheelForward::default()`], behaves identically to [`Self::forward_wheel_to`]. Chain
+    /// [`WheelForward::curve`] for a gesture-scoped notch-easing curve (including scroll-chained
+    /// ancestors) without mutating [`Self::set_wheel_curve`], [`WheelForward::event`] for a
+    /// caller-transformed [`crate::WheelEvent`], and [`WheelForward::keep_handler`]`(true)` to
+    /// keep this [`El::on_wheel`] handler invoked on subsequent deltas of the same gesture (for
+    /// example to stiffen the spring during a fast wheel burst) without claiming the scroll or
+    /// triggering view rebuilds.
+    ///
+    /// ```
+    /// # let mut tx = rune::Tx::default();
+    /// let spring = rune::Spring::new(0.10, 0.0);
+    /// tx.forward_wheel_with(
+    ///     "article",
+    ///     rune::WheelForward::new()
+    ///         .curve(rune::WheelCurve::Spring(spring))
+    ///         .keep_handler(true),
+    /// );
+    /// ```
+    pub fn forward_wheel_with(&mut self, key: impl Into<String>, options: WheelForward) {
+        self.forward_wheel_with_inner(key.into(), options);
+    }
+
+    fn forward_wheel_with_inner(&mut self, key: String, options: WheelForward) {
         let cold = self.cold_mut();
-        cold.wheel_route = Some(crate::input::canvas_input::WheelRoute::ForwardTo(key.into()));
-        cold.wheel_forward_event = Some(Box::new(event));
+        cold.wheel_route = Some(crate::input::canvas_input::WheelRoute::ForwardTo(key));
+        cold.wheel_forward_event = options.event.map(Box::new);
+        cold.wheel_forward_curve = options.curve;
+        cold.wheel_forward_keep_handler = options.keep_handler;
     }
     /// Releases [`El::on_wheel`] gesture ownership for the current wheel event and re-dispatches
     /// it against the live `on_wheel` and scroll hit chain currently under the pointer
@@ -587,5 +695,7 @@ impl Tx {
         let cold = self.cold_mut();
         cold.wheel_route = Some(crate::input::canvas_input::WheelRoute::Release);
         cold.wheel_forward_event = None;
+        cold.wheel_forward_curve = None;
+        cold.wheel_forward_keep_handler = false;
     }
 }
