@@ -187,7 +187,10 @@ fn api_26_to_32_zero_expected_present_and_missing_frame_time() {
             only_expected.expected_present,
             Some(now + Duration::from_millis(16))
         );
+        // Must match rune-perf-monitor backfill's presents_at.is_some() => Tick export rule.
+        assert_eq!(only_expected.pacing_code(), FramePacingCode::Tick);
     }
+    assert_eq!(ChoreographerTarget::default().pacing_code(), FramePacingCode::Unknown);
 }
 
 #[test]

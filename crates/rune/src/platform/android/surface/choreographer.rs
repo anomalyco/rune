@@ -39,12 +39,15 @@ pub(crate) struct ChoreographerTarget {
 impl ChoreographerTarget {
     /// Returns the canonical pacing code for an Android frame attempt driven by this target.
     ///
-    /// On API 26–32, `frame_start` is populated while `expected_present` is `None`. Stamping
-    /// [`FramePacingCode::Tick`] explicitly preserves display-paced classification in perf
-    /// monitoring even when `presents_at` is absent.
+    /// A non-`None` `frame_start` or `expected_present` originates exclusively from a
+    /// `Choreographer` vsync callback (unpaced wakes pass `(None, None)`). Stamping
+    /// [`FramePacingCode::Tick`] whenever either is present preserves display-paced
+    /// classification on API 26–32 (where `expected_present` is `None`) and keeps
+    /// `FrameReports` consistent with `rune-perf-monitor`'s `presents_at` fallback when
+    /// `frame_start` is absent or out of bounds.
     #[inline]
     pub(crate) const fn pacing_code(self) -> FramePacingCode {
-        if self.frame_start.is_some() {
+        if self.frame_start.is_some() || self.expected_present.is_some() {
             FramePacingCode::Tick
         } else {
             FramePacingCode::Unknown

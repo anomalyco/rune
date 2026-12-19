@@ -314,7 +314,9 @@ impl FrameEncoded {
         /// This window's reports so far, from 0: one per call, whatever the outcome.
         seq: u64;
         /// The display refresh the window's display link aimed this frame at, when one paced it:
-        /// `CADisplayLink.targetTimestamp` on macOS (visible, not resizing) and iOS, or the
+        /// the platform display link's target presentation timestamp on macOS
+        /// (`CADisplayLink.targetTimestamp` on macOS 14+, `CVDisplayLink` output timestamp on
+        /// macOS 12–13; visible, not resizing) and iOS (`CADisplayLink.targetTimestamp`), or the
         /// preferred `Choreographer.FrameTimeline` expected presentation time on Android API 33+.
         /// `None` elsewhere (including Android API 26–32, where Choreographer exposes only the
         /// frame start timestamp), for `Skipped` frames, and for a frame drawn at once after the
