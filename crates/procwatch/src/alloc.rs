@@ -1,10 +1,21 @@
 //! A counting global allocator: live and peak heap bytes, the largest single request, and the
 //! bytes held in big blocks, plus net bytes per thread tag.
 //!
-//! Global counters are sharded across cache-line-aligned slots assigned per thread (keeping `const`
-//! `thread_local!` with no destructor so first-touch never allocates inside [`GlobalAlloc`]),
-//! avoiding cross-core cache-line bouncing on parallel allocations while summing exact totals on
-//! [`live_bytes`] and [`heap`].
+//! Per-call counters (`allocs`, `largest`, `big_live`, `big_blocks`, `tag_net`, and a small
+//! `pending_live` delta) are sharded across 128-byte-aligned slots assigned per thread via a
+//! destructor-free `const` `thread_local!` (so first-touch never registers a TLS destructor inside
+//! [`GlobalAlloc`]). Each shard flushes `pending_live` into a single global [`LIVE`] atomic once
+//! its magnitude reaches [`FLUSH_STEP`] (`64 KiB`), and single requests `>= FLUSH_STEP` (plus
+//! TLS-teardown fallbacks) update [`LIVE`] directly.
+//!
+//! **Snapshot semantics:** Because `LIVE + sum(pending_live)` conserves every byte across shards
+//! (including after threads exit), [`live_bytes`] and [`heap`] are exact when the process is
+//! quiescent. Under concurrent allocation/free activity across threads, `live_bytes()` and
+//! `heap()` are best-effort (bounded to `±FLUSH_STEP` per active shard of in-flight flush skew,
+//! clamped non-negative) rather than a stop-the-world snapshot; `Heap::peak` is monotonically
+//! non-decreasing, always `>= Heap::live`, tracks [`LIVE`] at each flush and [`heap`] call, and
+//! cannot be permanently inflated by cross-shard `>= FLUSH_STEP` churn (transient spikes strictly
+//! below `FLUSH_STEP` per active shard between [`heap`] calls may go unobserved).
 //!
 //! ```
 //! #[cfg(debug_assertions)]
@@ -44,9 +55,10 @@ const SHARDS: usize = 1;
 
 const _: () = assert!(SHARDS.is_power_of_two() && SHARDS <= u8::MAX as usize);
 
-/// Per-thread net-byte step between global [`PEAK`] samples (bounded error on transient spikes;
-/// [`live_bytes`] and [`heap`] always refresh `PEAK` so `peak >= live`).
-const PEAK_STEP: i64 = 64 << 10;
+/// Per-shard `pending_live` threshold before flushing into [`LIVE`] and updating [`PEAK`].
+/// Requests with `|delta| >= FLUSH_STEP` update [`LIVE`] directly, preventing large cross-shard
+/// churn from producing inflated concurrent snapshots or phantom peaks.
+const FLUSH_STEP: i64 = 64 << 10;
 
 /// Sentinel stored in [`ThreadCounters::shard`] before a thread claims its shard.
 const UNASSIGNED_SHARD: u8 = u8::MAX;
@@ -61,11 +73,13 @@ struct AlignedI64(AtomicI64);
 struct AlignedUsize(AtomicUsize);
 
 /// One 128-byte-aligned counter shard (matches Apple Silicon L1/L2 lines and covers 64-byte
-/// x86-64 lines) so concurrent threads do not false-share the hot `allocs` / `tag_net` words.
-/// `#[repr(C)]` keeps `allocs`, `largest`, and `tag_net[0..12]` on the first 128-byte line.
+/// x86-64 lines) so concurrent threads do not false-share the hot counter words.
+/// `#[repr(C)]` keeps `allocs`, `pending_live`, `largest`, `big_live`, `big_blocks`, and
+/// `tag_net[0..11]` on the first 128-byte line.
 #[repr(C, align(128))]
 struct Shard {
     allocs: AtomicU64,
+    pending_live: AtomicI64,
     largest: AtomicUsize,
     big_live: AtomicI64,
     big_blocks: AtomicI64,
@@ -76,6 +90,7 @@ impl Shard {
     const fn new() -> Self {
         Self {
             allocs: AtomicU64::new(0),
+            pending_live: AtomicI64::new(0),
             largest: AtomicUsize::new(0),
             big_live: AtomicI64::new(0),
             big_blocks: AtomicI64::new(0),
@@ -86,6 +101,7 @@ impl Shard {
 
 static INSTALLED: AlignedU64 = AlignedU64(AtomicU64::new(0));
 static NEXT_SHARD: AlignedU64 = AlignedU64(AtomicU64::new(0));
+static LIVE: AlignedI64 = AlignedI64(AtomicI64::new(0));
 static PEAK: AlignedI64 = AlignedI64(AtomicI64::new(0));
 static ACTIVE_TAGS: AlignedUsize = AlignedUsize(AtomicUsize::new(1));
 static TAG_NAMES: [AtomicPtr<&'static str>; TAGS] =
@@ -98,7 +114,6 @@ struct ThreadCounters {
     allocs: Cell<u64>,
     bytes: Cell<u64>,
     dealloc_bytes: Cell<u64>,
-    peak_mark: Cell<i64>,
 }
 
 impl ThreadCounters {
@@ -109,7 +124,6 @@ impl ThreadCounters {
             allocs: Cell::new(0),
             bytes: Cell::new(0),
             dealloc_bytes: Cell::new(0),
-            peak_mark: Cell::new(0),
         }
     }
 }
@@ -148,18 +162,6 @@ fn active_tags() -> usize {
     ACTIVE_TAGS.0.load(Acquire).clamp(1, TAGS)
 }
 
-fn sum_live() -> i64 {
-    let shards = active_shards();
-    let tags = active_tags();
-    let mut total = 0i64;
-    for shard in &SHARD_TABLE[..shards] {
-        for slot in &shard.tag_net[..tags] {
-            total = total.wrapping_add(slot.load(Relaxed));
-        }
-    }
-    total
-}
-
 #[inline]
 fn refresh_peak(live: i64) -> i64 {
     let cur = PEAK.0.load(Relaxed);
@@ -170,17 +172,46 @@ fn refresh_peak(live: i64) -> i64 {
     }
 }
 
+#[inline]
+fn sum_live_clamped() -> i64 {
+    let shards = active_shards();
+    let mut total = LIVE.0.load(Relaxed);
+    for shard in &SHARD_TABLE[..shards] {
+        total = total.wrapping_add(shard.pending_live.load(Relaxed));
+    }
+    total.max(0)
+}
+
 #[cold]
 #[inline(never)]
-fn note_peak_step(c: &ThreadCounters, tag_live: i64) {
-    c.peak_mark.set(tag_live.saturating_add(PEAK_STEP));
-    refresh_peak(sum_live());
+fn flush_shard_live(shard: &Shard) {
+    let delta = shard.pending_live.swap(0, Relaxed);
+    if delta != 0 {
+        let live = LIVE.0.fetch_add(delta, Relaxed).wrapping_add(delta);
+        if delta > 0 {
+            refresh_peak(live);
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn flush_direct_live(delta: i64) {
+    let live = LIVE.0.fetch_add(delta, Relaxed).wrapping_add(delta);
+    if delta > 0 {
+        refresh_peak(live);
+    }
 }
 
 #[inline]
-fn maybe_relax_peak_mark(c: &ThreadCounters, tag_live: i64) {
-    if tag_live < c.peak_mark.get().saturating_sub(PEAK_STEP * 2) {
-        c.peak_mark.set(tag_live.saturating_add(PEAK_STEP));
+fn record_live_delta(shard: &Shard, delta: i64) {
+    if delta.unsigned_abs() >= FLUSH_STEP as u64 {
+        flush_direct_live(delta);
+        return;
+    }
+    let pending = shard.pending_live.fetch_add(delta, Relaxed).wrapping_add(delta);
+    if pending.unsigned_abs() >= FLUSH_STEP as u64 {
+        flush_shard_live(shard);
     }
 }
 
@@ -204,12 +235,10 @@ fn on_alloc(size: usize) {
         c.allocs.set(c.allocs.get().wrapping_add(1));
         c.bytes.set(c.bytes.get().wrapping_add(size as u64));
         let shard = &SHARD_TABLE[idx];
-        shard.allocs.fetch_add(1, Relaxed);
         let delta = size as i64;
-        let tag_live = shard.tag_net[tag].fetch_add(delta, Relaxed).wrapping_add(delta);
-        if tag_live >= c.peak_mark.get() {
-            note_peak_step(c, tag_live);
-        }
+        shard.allocs.fetch_add(1, Relaxed);
+        shard.tag_net[tag].fetch_add(delta, Relaxed);
+        record_live_delta(shard, delta);
         note_largest_and_big_alloc(shard, size, delta);
     });
     if res.is_err() {
@@ -222,12 +251,10 @@ fn on_alloc(size: usize) {
 fn on_alloc_fallback(size: usize) {
     installed();
     let shard = &SHARD_TABLE[0];
-    shard.allocs.fetch_add(1, Relaxed);
     let delta = size as i64;
+    shard.allocs.fetch_add(1, Relaxed);
     shard.tag_net[0].fetch_add(delta, Relaxed);
-    if size >= PEAK_STEP as usize {
-        refresh_peak(sum_live());
-    }
+    flush_direct_live(delta);
     note_largest_and_big_alloc(shard, size, delta);
 }
 
@@ -240,8 +267,8 @@ fn on_dealloc(size: usize) {
         c.dealloc_bytes.set(c.dealloc_bytes.get().wrapping_add(size as u64));
         let shard = &SHARD_TABLE[idx];
         let delta = size as i64;
-        let tag_live = shard.tag_net[tag].fetch_sub(delta, Relaxed).wrapping_sub(delta);
-        maybe_relax_peak_mark(c, tag_live);
+        shard.tag_net[tag].fetch_sub(delta, Relaxed);
+        record_live_delta(shard, -delta);
         if size >= BIG {
             shard.big_live.fetch_sub(delta, Relaxed);
             shard.big_blocks.fetch_sub(1, Relaxed);
@@ -258,6 +285,7 @@ fn on_dealloc_fallback(size: usize) {
     let shard = &SHARD_TABLE[0];
     let delta = size as i64;
     shard.tag_net[0].fetch_sub(delta, Relaxed);
+    flush_direct_live(-delta);
     if size >= BIG {
         shard.big_live.fetch_sub(delta, Relaxed);
         shard.big_blocks.fetch_sub(1, Relaxed);
@@ -277,14 +305,8 @@ fn on_realloc(old_size: usize, new_size: usize) {
         shard.allocs.fetch_add(1, Relaxed);
         let delta = new_size as i64 - old_size as i64;
         if delta != 0 {
-            let tag_live = shard.tag_net[tag].fetch_add(delta, Relaxed).wrapping_add(delta);
-            if delta > 0 {
-                if tag_live >= c.peak_mark.get() {
-                    note_peak_step(c, tag_live);
-                }
-            } else {
-                maybe_relax_peak_mark(c, tag_live);
-            }
+            shard.tag_net[tag].fetch_add(delta, Relaxed);
+            record_live_delta(shard, delta);
         }
         if new_size > shard.largest.load(Relaxed) {
             shard.largest.fetch_max(new_size, Relaxed);
@@ -398,13 +420,14 @@ pub fn thread_traffic() -> Option<ThreadTraffic> {
 
 /// Live heap bytes currently counted by [`Counting`] across the process, or `None` until
 /// [`Counting`] has served a request. Unlike [`heap`], never allocates or enumerates tags.
+///
+/// Exact when quiescent; under concurrent allocation/free activity, bounded to `±64 KiB` per
+/// active shard of in-flight flush skew and clamped non-negative.
 pub fn live_bytes() -> Option<i64> {
     if INSTALLED.0.load(Acquire) == 0 {
         return None;
     }
-    let live = sum_live();
-    refresh_peak(live);
-    Some(live)
+    Some(sum_live_clamped())
 }
 
 pub struct Counting<A = System> {
@@ -499,16 +522,7 @@ pub fn tag_thread(name: &'static str) {
     if index > 0 {
         ACTIVE_TAGS.0.fetch_max(index + 1, Release);
     }
-    THREAD_COUNTERS.with(|c| {
-        c.tag.set(index as u8);
-        let raw = c.shard.get() as usize;
-        let base = if raw < SHARDS {
-            SHARD_TABLE[raw].tag_net[index].load(Relaxed)
-        } else {
-            0
-        };
-        c.peak_mark.set(base.saturating_add(PEAK_STEP));
-    });
+    THREAD_COUNTERS.with(|c| c.tag.set(index as u8));
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -525,6 +539,10 @@ pub struct Heap {
 }
 
 /// The counters, or `None` when [`Counting`] isn't the global allocator.
+///
+/// Exact when quiescent; under concurrent allocation/free activity across threads, `live`,
+/// `allocations`, and per-tag sums are best-effort (not a stop-the-world snapshot), and `peak` is
+/// monotonically non-decreasing with `peak >= live`.
 #[allow(unsafe_code)]
 pub fn heap() -> Option<Heap> {
     if INSTALLED.0.load(Acquire) == 0 {
@@ -546,10 +564,7 @@ pub fn heap() -> Option<Heap> {
             *dst = dst.wrapping_add(src.load(Relaxed));
         }
     }
-    let mut live = 0i64;
-    for &v in &tag_totals[..tag_count] {
-        live = live.wrapping_add(v);
-    }
+    let live = sum_live_clamped();
     let peak = refresh_peak(live);
     let mut tags: Vec<(&'static str, i64)> = Vec::with_capacity(tag_count);
     tags.extend((0..tag_count).filter_map(|i| {
