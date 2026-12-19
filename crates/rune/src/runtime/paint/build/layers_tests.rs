@@ -238,6 +238,7 @@ fn rounded_contains_geometry_and_pixel_oracle() {
 
 #[test]
 fn scroll_viewport_inside_rounded_pane_skips_or_opens_layer_by_geometry() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false); // EG1-PR8: asserts raw Instance::clip/fade moved onto SpatialNode
     let run = |view: fn(&(), &mut Cx<()>) -> El| {
         let mut rt = Runtime::new((), view, (240.0, 200.0), Env::new(true, 1.0));
         rt.frame(0.0);
@@ -329,6 +330,7 @@ fn scroll_viewport_inside_rounded_pane_skips_or_opens_layer_by_geometry() {
 
 #[test]
 fn nested_rounded_clips_skip_layer_when_contained_and_isolate_on_overlap() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false); // EG1-PR8: asserts raw Instance::fade[3] moved onto SpatialNode
     let run = |view: fn(&(), &mut Cx<()>) -> El| {
         let mut rt = Runtime::new((), view, (240.0, 200.0), Env::new(true, 1.0));
         rt.frame(0.0);

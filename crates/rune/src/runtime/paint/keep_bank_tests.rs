@@ -43,6 +43,7 @@ fn inst_bytes(rt: &Runtime<TabState>) -> Vec<u8> {
 
 #[test]
 fn paint_bank_reuses_parked_tabs_and_matches_fresh_and_suppresses_upload_prefix() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     let env = Env::new(true, 1.0);
     let mut banked = Runtime::new(TabState { active: 0, pad: 4.0 }, tab_view, (320.0, 480.0), env.clone());
     banked.set_paint_keep_strict(true);
@@ -103,6 +104,7 @@ fn paint_bank_reuses_parked_tabs_and_matches_fresh_and_suppresses_upload_prefix(
 
 #[test]
 fn paint_bank_invalidates_changed_padding_and_insets_on_fixed_size_leaf() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     let env = Env::new(true, 1.0);
     let mut banked = Runtime::new(TabState { active: 0, pad: 4.0 }, tab_view, (320.0, 480.0), env.clone());
     banked.set_paint_keep_strict(true);
@@ -152,6 +154,7 @@ fn paint_bank_invalidates_changed_padding_and_insets_on_fixed_size_leaf() {
 
 #[test]
 fn paint_bank_clears_on_invalidate_and_rejects_oversized_frame() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     let env = Env::new(true, 1.0);
     let mut rt = Runtime::new(TabState { active: 0, pad: 4.0 }, tab_view, (320.0, 480.0), env);
     rt.set_paint_keep_copies(true);

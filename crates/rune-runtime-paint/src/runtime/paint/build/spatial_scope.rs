@@ -1,5 +1,5 @@
 //! Content-local spatial scope push/pop, instance tagging, sticky placement, and pure-scroll fast
-//! path for `RUNE_SPATIAL_NODES=1` (`default = 0`).
+//! path for `RUNE_SPATIAL_NODES` (default `1`; opt-out `0`).
 //!
 //! Isolated `Kind::Layer` scopes (`El::cache`, blur, backdrop blur, effect, shader, affine,
 //! perspective, turn, `scroll_fade_blur`), active `.growth(...)` stacks, `below_sticky` / sticky

@@ -729,6 +729,7 @@ fn companion_store_isolates_rests_drops_and_gates_thread_rest_hooks() {
 
 #[test]
 fn runtime_rest_evicts_offscreen_text_quads_and_keeps_visible_text_warm() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     use crate::{Color, ScrollSpec, TextStyle};
 
     const LINE: &str = "Amber lantern orchard quiet harbor, copper meadow signal drift. ";

@@ -177,6 +177,7 @@ pub use timing::fast_paths::PaintKeepMissReason;
 pub use timing::fast_paths::PoseFastPathSnapshot;
 pub use timing::fast_paths::RemountBlockerCounts;
 pub use timing::fast_paths::RemountFastPathSnapshot;
+pub use timing::fast_paths::SpatialFastPathSnapshot;
 pub use timing::fast_paths::UploadFastPathSnapshot;
 pub use timing::fast_paths::UploadRejectCounts;
 pub use timing::gpu::{

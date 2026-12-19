@@ -181,6 +181,7 @@ fn pinned_growth_stack_rows_and_text_stay_pixel_stable_across_reflow() {
 
 #[test]
 fn non_growth_wrapped_column_stays_pixel_stable_across_reflow() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     struct St {
         pane_w: f32,
         next_w: f32,
@@ -558,6 +559,7 @@ fn snap_phase_anchor_shift_telescopes_with_quantized_drawn_at_fractional_scales(
 
 #[test]
 fn pinned_virtual_growth_list_keeps_unchanged_glyph_pixel_y_across_incremental_updates() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     // Regression test for anomalyco/rune#4256 (reported by @wanwanhhh): incremental spacer updates
     // above unchanged text in a bottom-pinned virtual growth list must not shift glyph device Y by
     // 1 px at fractional scales (especially 1.8x across 9 updates vs 1 update).
@@ -888,6 +890,7 @@ fn pinned_fold_compare(
 
 #[test]
 fn pinned_fold_shrink_only_and_mixed_tail_change_match_control() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     // Regression test for anomalyco/rune#4267 (reported by @wanwanhhh):
     // 1. Shrink only: earlier row closes by 8.375 pt with no tail change.
     let (_, _, ctrl0, fold0) = pinned_fold_compare(8.375, 0.0, 0.0, 0.0, 1.8);

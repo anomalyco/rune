@@ -22,6 +22,7 @@ fn dot_idx<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
 
 #[test]
 fn offscreen_pixel_snap_false_scroll_at_4_3_scale_matches_fresh() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     let view = |_: &(), _: &mut Cx<()>| {
         col()
             .key("scroll")
@@ -75,6 +76,7 @@ fn offscreen_pixel_snap_false_scroll_at_4_3_scale_matches_fresh() {
 
 #[test]
 fn offscreen_pixel_snap_false_non_dyadic_multi_step_scroll_matches_fresh() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     let view = |_: &(), _: &mut Cx<()>| {
         col()
             .key("scroll")
@@ -133,6 +135,7 @@ fn offscreen_pixel_snap_false_non_dyadic_multi_step_scroll_matches_fresh() {
 
 #[test]
 fn offscreen_mixed_snapped_and_unsnapped_subtree_and_clip_match_fresh() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     let view = |_: &(), _: &mut Cx<()>| {
         col()
             .key("scroll")
@@ -204,6 +207,7 @@ fn offscreen_mixed_snapped_and_unsnapped_subtree_and_clip_match_fresh() {
 
 #[test]
 fn onscreen_pixel_snap_false_and_snapped_companions_match_fresh() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     let view = |_: &(), _: &mut Cx<()>| {
         col()
             .key("scroll")

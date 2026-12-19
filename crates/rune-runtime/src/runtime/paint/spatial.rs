@@ -1,4 +1,4 @@
-//! Per-frame CPU spatial tree and flattening table (`RUNE_SPATIAL_NODES=1`, default `0`).
+//! Per-frame CPU spatial tree and flattening table (`RUNE_SPATIAL_NODES`, default `1`; opt-out `0`).
 //!
 //! When disabled (or when a frame contains no eligible scroll/sticky scopes), [`SpatialTree`] holds
 //! zero heap allocations and [`SpatialTree::nodes`] returns `&[]`. When active, slot `0` is always
@@ -21,7 +21,7 @@ use crate::el::StickyEdge;
 use crate::runtime::frame::idle_paint::IdlePaintStamp;
 use crate::runtime::scroll::sticky;
 
-/// Environment variable gating content-local spatial node emission (`"1"` / `"true"` / `"yes"`).
+/// Environment variable gating content-local spatial node emission (default `1`; set `"0"` / `"false"` / `"FALSE"` / `"no"` / `"NO"` to opt out).
 #[doc(hidden)] pub const SPATIAL_NODES_ENV: &str = "RUNE_SPATIAL_NODES";
 const OPEN_EDGE: f32 = 1e6 - 1.0;
 const MAX_FADE_CHAIN_DEPTH: u8 = 4;
@@ -37,17 +37,30 @@ rune_core::tls::thread_local! { static TEST_SPATIAL_NODES: std::cell::Cell<Optio
     TEST_SPATIAL_NODES.with(|c| c.replace(enabled))
 }
 
+/// Restores the prior thread-local [`spatial_nodes_enabled`] override when dropped.
+#[cfg(any(test, feature = "test-helpers"))]
+#[must_use]
+#[doc(hidden)] pub struct SpatialNodesGuard(Option<bool>);
+
+#[cfg(any(test, feature = "test-helpers"))]
+impl Drop for SpatialNodesGuard { fn drop(&mut self) { TEST_SPATIAL_NODES.with(|c| c.set(self.0)); } }
+
+/// Forces [`spatial_nodes_enabled`] to `enabled` on the current thread until the returned guard drops.
+#[cfg(any(test, feature = "test-helpers"))]
+#[doc(hidden)] pub fn guard_spatial_nodes_for_test(enabled: bool) -> SpatialNodesGuard {
+    SpatialNodesGuard(set_spatial_nodes_for_test(Some(enabled)))
+}
+
 /// Runs `f` with [`spatial_nodes_enabled`] forced to `enabled` on the current thread.
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub fn with_spatial_nodes_enabled<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
-    struct Guard(Option<bool>);
-    impl Drop for Guard { fn drop(&mut self) { TEST_SPATIAL_NODES.with(|c| c.set(self.0)); } }
-    let _guard = Guard(set_spatial_nodes_for_test(Some(enabled)));
+    let _guard = guard_spatial_nodes_for_test(enabled);
     f()
 }
 
-/// Returns `true` when `RUNE_SPATIAL_NODES=1` is enabled (cached once via `OnceLock`; `false` by
-/// default on `wasm32` unless overridden in tests).
+/// Returns `true` when content-local spatial node emission is enabled (default `true` on
+/// non-`wasm32`, opt-out via `RUNE_SPATIAL_NODES=0`; cached once via `OnceLock`; `false` on
+/// `wasm32` unless overridden in tests).
 #[inline]
 #[doc(hidden)] pub fn spatial_nodes_enabled() -> bool {
     #[cfg(any(test, feature = "test-helpers"))]
@@ -57,7 +70,12 @@ rune_core::tls::thread_local! { static TEST_SPATIAL_NODES: std::cell::Cell<Optio
     #[cfg(not(target_arch = "wasm32"))]
     {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| rune_core::env::flag(SPATIAL_NODES_ENV))
+        *ON.get_or_init(|| {
+            !matches!(
+                rune_core::env::var(SPATIAL_NODES_ENV).as_deref(),
+                Some("0" | "false" | "FALSE" | "no" | "NO")
+            )
+        })
     }
 }
 

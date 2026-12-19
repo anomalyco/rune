@@ -2,6 +2,7 @@
 //! switching, `after_presented` decoupling and completion/abort draining, in-certificate
 //! programmatic `Tx::scroll_to_y` end-to-end routing, and disjoint offscreen image shelf uploads.
 
+use rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test;
 #[allow(unused_imports)]
 use rune_runtime_paint::paint_ext::*;
 use std::cell::Cell;
@@ -171,6 +172,7 @@ fn drain_all_atlas_uploads<S: 'static>(rt: &mut Runtime<S>) {
 
 #[test]
 fn scroll_virtual_rows_without_retained_layer_lazily_auto_arms_and_releases_when_stationary() {
+    let _spatial = guard_spatial_nodes_for_test(false);
     let mut rt = Runtime::new(
         AutoScrollState::new(300),
         auto_scroll_view,
@@ -298,6 +300,7 @@ fn scroll_virtual_rows_without_retained_layer_lazily_auto_arms_and_releases_when
 
 #[test]
 fn programmatic_scroll_to_y_routes_end_to_end_via_pose_only_and_fails_closed_on_mutations_or_empty() {
+    let _spatial = guard_spatial_nodes_for_test(false);
     let mut rt = Runtime::new(
         AutoScrollState::new(300),
         auto_scroll_view,
@@ -400,6 +403,7 @@ fn programmatic_scroll_to_y_routes_end_to_end_via_pose_only_and_fails_closed_on_
 
 #[test]
 fn after_presented_delivers_on_window_drawable_and_headless_pose_completion_and_abort() {
+    let _spatial = guard_spatial_nodes_for_test(false);
     let mut rt = Runtime::new(
         AutoScrollState::new(300),
         auto_scroll_view,
@@ -488,6 +492,7 @@ fn after_presented_delivers_on_window_drawable_and_headless_pose_completion_and_
 
 #[test]
 fn disjoint_offscreen_image_upload_preserves_pose_only_while_recreate_or_visible_rewrite_fails_closed() {
+    let _spatial = guard_spatial_nodes_for_test(false);
     let visible_tile = Pixels::from_rgba_gpu_only(32, 32, [40, 120, 220, 255].repeat(32 * 32));
     let mut state = AutoScrollState::new(300);
     state.tile = Some(visible_tile.clone());
@@ -663,6 +668,7 @@ fn drawn_rects_and_viewport_scroll_sync_match_half_pixel_floor_rounding() {
 
 #[test]
 fn deferred_overscan_certifies_mounted_pose_only_and_fails_closed_at_mounted_boundary() {
+    let _spatial = guard_spatial_nodes_for_test(false);
     use std::borrow::Cow;
     use crate::present::PoseRejectReason;
     use crate::{Color, Cx, El, Env, Runtime, ScrollSpec, VirtualFill, col, el};
@@ -735,6 +741,7 @@ fn deferred_overscan_certifies_mounted_pose_only_and_fails_closed_at_mounted_bou
 
 #[test]
 fn large_step_outside_painted_coverage_does_not_lock_out_rearm() {
+    let _spatial = guard_spatial_nodes_for_test(false);
     use crate::present::PresentBridge;
     use crate::{Color, Cx, El, Env, Runtime, ScrollSpec, col, el};
 
@@ -794,6 +801,7 @@ fn large_step_outside_painted_coverage_does_not_lock_out_rearm() {
 
 #[test]
 fn armed_pose_admits_unchanged_after_presented_frames_without_disarming() {
+    let _spatial = guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         col().w_full().h_full().child(
             col()
@@ -838,6 +846,7 @@ fn armed_pose_admits_unchanged_after_presented_frames_without_disarming() {
 
 #[test]
 fn cpu_renderer_kind_blocks_auto_pose_activation_and_recovers_on_gpu_handover() {
+    let _spatial = guard_spatial_nodes_for_test(false);
     let mut rt = Runtime::new(
         AutoScrollState::new(300),
         auto_scroll_view,
@@ -880,6 +889,7 @@ fn cpu_renderer_kind_blocks_auto_pose_activation_and_recovers_on_gpu_handover() 
 
 #[test]
 fn stationary_virtual_viewport_skips_auto_pose_during_commits_and_capture_blocks_auto_arm() {
+    let _spatial = guard_spatial_nodes_for_test(false);
     fn view(s: &AutoScrollState, cx: &mut Cx<AutoScrollState>) -> El {
         auto_scroll_view(s, cx).child(
             el().key("drag-btn")

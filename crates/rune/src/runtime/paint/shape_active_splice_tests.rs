@@ -477,6 +477,7 @@ fn guard1_simultaneous_pixels_size_opacity_text_ime_and_pointer_fail_closed_to_f
 
 #[test]
 fn guard2_reorder_clipped_raised_retained_cached_transformed_scroll_and_flight() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     // A. Reorder / add / remove + clipped-offscreen leaf + partially clipped leaf.
     struct TreeSt {
         ls_vis: LiveShape,

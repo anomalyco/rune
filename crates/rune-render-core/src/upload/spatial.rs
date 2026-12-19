@@ -70,6 +70,7 @@ pub(crate) struct SpatialUploadState {
     active_len: usize,
     all_meta_or: u32,
     any_opaque_unsafe: bool,
+    pub(crate) bytes_uploaded: u64,
 }
 
 impl SpatialUploadState {
@@ -82,6 +83,7 @@ impl SpatialUploadState {
             active_len: 1,
             all_meta_or: 0,
             any_opaque_unsafe: false,
+            bytes_uploaded: 0,
         }
     }
 

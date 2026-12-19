@@ -288,6 +288,7 @@ fn pinned_reflow_preserves_glyphs_when_the_tail_changes() {
 /// append, multi-step open/close cycles, and tail row reorder (no false absorption).
 #[test]
 fn pinned_tail_mutations_preserve_glyphs_across_scales_and_cycles() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     #[derive(Clone, Copy, Debug)]
     enum Mut {
         ReplaceSame,

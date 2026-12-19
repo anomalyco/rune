@@ -708,6 +708,7 @@ fn loop_step_scroll_disqualifies_viewport_owning_external_above_anchor_or_bounda
 
 #[test]
 fn scroll_slot_pool_reuses_capacities_across_builds_and_releases_on_rest() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     const DT: f64 = 1.0 / 60.0;
 
     fn view(tick: &u32, _: &mut Cx<u32>) -> El {

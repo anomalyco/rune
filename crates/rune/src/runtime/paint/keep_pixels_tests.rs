@@ -317,6 +317,7 @@ fn atlas_clear_rest_and_invalidate_handle_held_pixels() {
 
 #[test]
 fn scroll_shifted_rows_with_pixels_copy_and_match_fresh() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     struct State {
         steady: Pixels,
         changing: Pixels,
@@ -639,6 +640,7 @@ fn keep_check_suppresses_pixels_toctou_without_masking_genuine_mismatches() {
 #[cfg(debug_assertions)]
 #[test]
 fn scroll_shifted_check_suppresses_pixels_toctou_and_keeps_genuine_mismatch() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     struct State {
         steady: Pixels,
         stream: Pixels,

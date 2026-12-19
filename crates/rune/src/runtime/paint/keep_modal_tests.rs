@@ -20,6 +20,7 @@ fn assert_copy_matches_fresh<S: 'static>(copy: &Runtime<S>, fresh: &Runtime<S>, 
 
 #[test]
 fn modal_open_keeps_unchanged_background_and_modal_subtrees_and_invalidates_hits() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     use crate::{ScrollSpec, TextEdit, memo, region_with, text_input};
 
     #[derive(Clone, Copy)]

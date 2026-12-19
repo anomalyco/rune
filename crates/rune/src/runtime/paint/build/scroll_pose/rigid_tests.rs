@@ -83,6 +83,7 @@ fn should_snap_fast_wheel_axis_respects_hysteresis_time_scale_and_env_override()
 
 #[test]
 fn fast_fallback_wheel_ease_snaps_to_pixels_for_paint_keep_while_slow_tail_glides_outlines() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         col()
             .key("scroll")
@@ -391,6 +392,7 @@ fn consecutive_chromium_notches_hold_fast_snap_across_hysteresis_band_without_ch
 
 #[test]
 fn slow_motion_time_scale_keeps_wheel_ease_smooth_subpixel_with_outlines() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), cx: &mut Cx<()>) -> El {
         cx.time_scale(0.25);
         col()
@@ -470,6 +472,7 @@ fn slow_motion_time_scale_keeps_wheel_ease_smooth_subpixel_with_outlines() {
 
 #[test]
 fn fast_fallback_wheel_ease_snaps_only_active_axis_on_scroll_xy() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let grid = col().key("grid").children((0..30).map(|r| {
             row().key(format!("r{r}")).children((0..20).map(move |c| {
@@ -529,6 +532,7 @@ fn fast_fallback_wheel_ease_snaps_only_active_axis_on_scroll_xy() {
 
 #[test]
 fn wheel_ease_loop_step_checked_bails_and_matches_across_slow_to_fast_and_fast_to_slow() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     const DT: f64 = 1.0 / 120.0;
 
     fn view(_: &(), _: &mut Cx<()>) -> El {
@@ -648,6 +652,7 @@ fn wheel_ease_loop_step_checked_bails_and_matches_across_slow_to_fast_and_fast_t
 
 #[test]
 fn scroll_translations_stay_on_atlas_and_snap_across_wheel_glide_and_momentum_from_frame_zero() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         col()
             .key("scroll")
@@ -803,6 +808,7 @@ fn scroll_translations_stay_on_atlas_and_snap_across_wheel_glide_and_momentum_fr
 
 #[test]
 fn direct_trackpad_pan_engages_fast_snap_when_fast_and_stays_smooth_when_slow() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         col()
             .key("scroll")

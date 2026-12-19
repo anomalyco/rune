@@ -405,3 +405,66 @@ impl PacingFastPathSnapshot {
         })
     }
 }
+
+/// Cumulative spatial-node upload and chunk-arena cache counters for one renderer producer
+/// (`spatial_nodes_active` is the latest observed instantaneous non-identity slot count).
+///
+/// Follows the same delta-on-reset contract as [`PaintKeepFastPathSnapshot`] and
+/// [`PacingFastPathSnapshot`]: drops in the `spatial_nodes_active` gauge keep the active interval,
+/// while a producer change or decrease in `spatial_upload_bytes`, `chunk_hits`, or `chunk_misses`
+/// (e.g. renderer recreation, chunk-arena eviction on `give_back`, or counter reset) returns `None`
+/// from [`Self::checked_delta_since`] so observers increment `interval_resets` and re-baseline.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct SpatialFastPathSnapshot {
+    producer_id: u64,
+    pub spatial_nodes_active: u32,
+    pub spatial_upload_bytes: u64,
+    pub chunk_hits: u64,
+    pub chunk_misses: u64,
+}
+
+impl SpatialFastPathSnapshot {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            producer_id: 0,
+            spatial_nodes_active: 0,
+            spatial_upload_bytes: 0,
+            chunk_hits: 0,
+            chunk_misses: 0,
+        }
+    }
+
+    #[inline]
+    pub const fn with_producer(mut self, producer_id: u64) -> Self {
+        self.producer_id = producer_id;
+        self
+    }
+
+    #[inline]
+    pub const fn producer_id(&self) -> u64 {
+        self.producer_id
+    }
+
+    #[inline]
+    pub const fn is_monotonic_from(&self, prev: &Self) -> bool {
+        self.producer_id == prev.producer_id
+            && self.spatial_upload_bytes >= prev.spatial_upload_bytes
+            && self.chunk_hits >= prev.chunk_hits
+            && self.chunk_misses >= prev.chunk_misses
+    }
+
+    #[inline]
+    pub const fn checked_delta_since(&self, baseline: &Self) -> Option<Self> {
+        if !self.is_monotonic_from(baseline) {
+            return None;
+        }
+        Some(Self {
+            producer_id: 0,
+            spatial_nodes_active: self.spatial_nodes_active,
+            spatial_upload_bytes: self.spatial_upload_bytes - baseline.spatial_upload_bytes,
+            chunk_hits: self.chunk_hits - baseline.chunk_hits,
+            chunk_misses: self.chunk_misses - baseline.chunk_misses,
+        })
+    }
+}

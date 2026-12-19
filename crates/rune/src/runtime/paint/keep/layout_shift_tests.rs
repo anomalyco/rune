@@ -835,7 +835,7 @@ fn suite4_non_pow2_hit_right_edge_bit_exact_1_5x() {
 }
 
 #[test]
-fn virtual_growth_resize_layout_shift_and_offscreen_overscan_strict_parity() {
+fn virtual_growth_resize_layout_shift_and_offscreen_overscan_strict_parity() { let _sp = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     use std::borrow::Cow;
     use crate::{GrowthSpec, ScrollSpec};
 

@@ -121,7 +121,8 @@ pub const fn ambient_draw_keeps_rest(
     .with_damage(damage)
     .with_paint_keep(Some(rt.fast_path_paint_keep_snapshot()))
     .with_pose(Some(rt.fast_path_pose_snapshot()))
-    .with_pacing(pacing);
+    .with_pacing(pacing)
+    .with_spatial(renderer.map(|r| r.fast_path_spatial_snapshot(rt.spatial_nodes().len())));
     reports.deliver_fast_paths(&snapshot);
 }
 

@@ -412,6 +412,7 @@ fn clip_y_clips_vertically_and_preserves_horizontal_overflow() {
 
 #[test]
 fn scroll_viewport_with_clip_fade_x_still_clips_both_axes() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     let mut rt = Runtime::new(
         (),
         |_, _| {
@@ -662,6 +663,7 @@ fn web_css_export_emits_single_axis_overflow_clip_and_mask_clip() {
 
 #[test]
 fn scroll_shift_preserves_clip_x_inherited_vertical_bounds() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     let mut rt = Runtime::new(
         (),
         |_, _| {

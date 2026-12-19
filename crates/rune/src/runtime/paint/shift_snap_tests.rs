@@ -19,6 +19,7 @@ fn whole(v: f32) -> bool {
 /// phase 0 (`glide_len() == 0`), and Windfoil stays on `Emit::Atlas`.
 #[test]
 fn outline_gliding_off_snaps_scroll_for_paint_keep_while_keeping_non_scroll_glides_continuous() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn scroll_view(_: &(), _: &mut Cx<()>) -> El {
         col()
             .key("scroll")
@@ -230,6 +231,7 @@ fn soft_fade_isolate_uses_live_own_paints_for_unhovered_hover_fill_rows() {
 /// rows, and outline + text rows inside `ScrollFade` must still isolate (`live_own_paints >= 2`).
 #[test]
 fn soft_fade_isolate_preserves_isolation_for_material_icon_and_outline_rows() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     static TEST_ICON: crate::text::Icon = crate::text::Icon {
         name: "test-fade-icon",
         view: 16.0,

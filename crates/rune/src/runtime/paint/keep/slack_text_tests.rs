@@ -560,6 +560,7 @@ fn slack_width_text_leaf_parent_centring_flip_fails_closed() {
 
 #[test]
 fn slack_width_text_leaf_fractional_scroll_in_scroll_parity() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let mut list = col().key("list").w_full().pt(40.2).gap(4.0);
         for i in 0..4 {
@@ -682,6 +683,7 @@ fn slack_width_text_leaf_sub_half_pixel_width_transition_fails_closed() {
 
 #[test]
 fn slack_width_text_leaf_left_clipped_visibility_shrink_fails_closed() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     #[derive(Clone, Copy)]
     struct State {
         inner_w: f32,
@@ -739,6 +741,7 @@ fn slack_width_text_leaf_left_clipped_visibility_shrink_fails_closed() {
 
 #[test]
 fn slack_width_text_leaf_left_clip_1ulp_visibility_boundary_fails_closed() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     #[derive(Clone, Copy)]
     struct State {
         inner_w: f32,

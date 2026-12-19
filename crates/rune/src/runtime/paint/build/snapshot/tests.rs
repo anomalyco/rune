@@ -612,6 +612,7 @@ fn warm_frames_memo_cache_and_normal_frame_roundtrip() {
 
 #[test]
 fn sticky_header_and_exiting_element_order_and_animating_flag() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     struct State {
         show: bool,
     }

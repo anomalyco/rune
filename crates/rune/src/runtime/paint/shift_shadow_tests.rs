@@ -58,6 +58,7 @@ fn check_scroll(
 
 #[test]
 fn shadow_scroll_at_4_3_scale_matches_fresh_byte_for_byte_in_both_directions() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     let view = |&y_pos: &f32, _: &mut Cx<f32>| {
         col().key("scroll").size(300.0, 600.0).scroll(ScrollSpec { stick_bottom: false }).child(
             el().size(300.0, 900.0).child(
@@ -77,6 +78,7 @@ fn shadow_scroll_at_4_3_scale_matches_fresh_byte_for_byte_in_both_directions() {
 
 #[test]
 fn shadow_siblings_match_fresh_byte_for_byte_across_pow2_boundaries_and_scales() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     let view = |_: &f32, _: &mut Cx<f32>| {
         col().key("scroll").size(420.0, 720.0).scroll(ScrollSpec { stick_bottom: false }).child(
             el().size(420.0, 1200.0)
@@ -197,6 +199,7 @@ fn dyadic_shadow_offsets_are_unchanged_and_hash_relative_is_position_invariant()
 
 #[test]
 fn hairline_and_shape_siblings_match_fresh_byte_for_byte_across_non_dyadic_scales() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     let view = |_: &f32, _: &mut Cx<f32>| {
         let stroke = Shape::new().line([1.0, 1.0], [18.0, 14.0], 1.5, LineCap::Round, Color::WHITE);
         let fill = Shape::new().fill(vec![[1.0, 1.0], [10.0, 18.0], [19.0, 2.0]], Color::WHITE);
@@ -226,6 +229,7 @@ fn cpu_render_frame<S: 'static>(rt: &Runtime<S>, vp: (f32, f32), scale: f32) -> 
 
 #[test]
 fn expanded_translucent_stroke_scroll_matches_fresh_instances_and_cpu_raster_across_reversals() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     let view = |_: &(), _: &mut Cx<()>| {
         // Multi-segment diagonal/curved translucent polyline so `push_expanded_stroke` emits
         // `KIND_TRIANGLE` join/miter geometry with non-dyadic fractional local coordinates.
@@ -515,6 +519,7 @@ fn retained_fallback_expanded_stroke_integer_shift_matches_fresh_bit_exact() {
 
 #[test]
 fn expanded_stroke_fractional_device_pixel_glide_matches_fresh_instances_and_cpu_raster() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     let view = |_: &(), _: &mut Cx<()>| {
         let thin = Shape::new().line(
             [4.0, 4.0],

@@ -190,6 +190,7 @@ fn tx_request_cold_trim_reclaims_sub_4mib_stale_layouts_and_cold_memos_without_d
 
 #[test]
 fn idle_rest_defers_eager_scroll_overscan_text_layouts_and_rematerializes_on_scroll() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     use crate::ScrollSpec;
 
     struct ListState {

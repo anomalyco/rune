@@ -39,6 +39,7 @@ fn expected_band(count: usize, y0: f32, y1: f32) -> (usize, usize) {
 
 #[test]
 fn four_pass_1000_row_scroll_roundtrip_zero_reshapes_and_bit_exact_paint() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     let count = 1_000usize;
     let vp = (960.0_f32, 600.0_f32);
     let (mut culled, mut reference) = paired_runtimes(make_list_state(count), vp);

@@ -128,6 +128,7 @@ pub(super) fn assert_matches_fresh<S: 'static>(rt: &mut Runtime<S>, fresh: &mut 
 
 #[test]
 fn virtual_rows_scroll_copies_rows_and_matches_fresh_paint() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     for scale in [1.0, 1.25, 1.5, 2.0] {
         let mut rt = Runtime::new(
             TableState { rows: 10_000, clicks: Vec::new(), rich: false },
@@ -774,6 +775,7 @@ fn rows_with_strokes_and_wrapped_images_copy_on_scroll_and_match_fresh_paint() {
 
 #[test]
 fn fractional_scroll_cached_svg_icon_matches_fresh_repaint_across_scales() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     use crate::{Icon, icon};
     static SQUARE: Icon = Icon {
         name: "square-shift-repro",
@@ -830,6 +832,7 @@ fn fractional_scroll_cached_svg_icon_matches_fresh_repaint_across_scales() {
 
 #[test]
 fn fractional_scroll_sibling_primitives_match_fresh_repaint_across_scales() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     use crate::{Icon, LineCap, Shape, canvas, icon};
     static DOT: Icon = Icon {
         name: "dot-shift-sibling",
