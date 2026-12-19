@@ -3,6 +3,7 @@
 
 use rune_paint::atlas::ATLAS_SIZE;
 
+use crate::upload::occlude::all_instance_floats_finite;
 use crate::{Instance, Kind, shader_consts};
 
 /// Size of one wide [`Instance`] record in bytes (`size_of::<Instance>() == 128`).
@@ -131,14 +132,7 @@ pub fn classify_glyph_instance(
     }
 
     // 3. Finite inputs across all fields.
-    let finite_core = inst.rect.iter().all(|v| v.is_finite())
-        && inst.fill.iter().all(|v| v.is_finite())
-        && inst.clip.iter().all(|v| v.is_finite())
-        && inst.params.iter().all(|v| v.is_finite())
-        && inst.uv.iter().all(|v| v.is_finite())
-        && inst.radii.iter().all(|v| v.is_finite())
-        && inst.border.iter().all(|v| v.is_finite());
-    if !finite_core {
+    if !all_instance_floats_finite(inst) {
         return GlyphInstanceClass::InvalidOrOtherGlyph;
     }
 
