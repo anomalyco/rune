@@ -7,7 +7,7 @@ use crate::runtime::paint::paint_ext::*;
 use std::sync::Arc;
 
 use rune_motion::Vec2;
-use rune_paint::Kind;
+use rune_paint::{Instance, Kind};
 
 use crate::present::{
     CapturedLayer, ClipProvenance, FallbackReason, LayerTraits, PresentRect, RetainedLayerId,
@@ -15,6 +15,7 @@ use crate::present::{
 };
 use crate::runtime::RuntimeCore;
 
+use super::super::fallback::fresh_paint::repack_fade_for_clip;
 use super::super::passthrough::IDENTITY_FALLBACK_POSE;
 
 /// Pre-commit check run inside `take_retained_fallback_retry` (after all nodes and sibling
@@ -82,13 +83,15 @@ pub(super) fn request_retry_for_uncertified_scroll_chrome(rt: &mut RuntimeCore) 
         });
         if certified.is_none() {
             let memo_key = rt.scroll_chrome_memo_key(vp_idx);
-            retry_entries.push((idx, layer_id, base_scroll, half_span, memo_key));
+            retry_entries.push((idx, vp_idx, layer_id, base_scroll, half_span, memo_key));
         }
     }
     if retry_entries.is_empty() {
         return;
     }
-    for &(_, id, base_scroll, half_span, memo_key) in &retry_entries {
+    for &(_, vp_idx, id, base_scroll, half_span, memo_key) in &retry_entries {
+        let memo_env = rt.close_ineligible_memo_env(vp_idx);
+        let memo_digest = rt.close_ineligible_memo_digest(vp_idx);
         rt.record_close_ineligible_memo(
             id,
             base_scroll,
@@ -96,15 +99,16 @@ pub(super) fn request_retry_for_uncertified_scroll_chrome(rt: &mut RuntimeCore) 
             LayerTraits::SUPPORTED_2D,
             FallbackReason::StickyOverlap,
         );
+        rt.record_close_memo_digest(id, memo_env, memo_digest);
         rt.record_chrome_memo_key(id, memo_key);
     }
-    if let [(splice_idx, _, _, _, _)] = retry_entries.as_slice()
+    if let [(splice_idx, _, _, _, _, _)] = retry_entries.as_slice()
         && try_splice_uncertified_scroll_chrome(rt, *splice_idx)
     {
         return;
     }
     if let Some(bridge) = rt.paint.present.as_deref_mut() {
-        for (_, id, _, _, _) in retry_entries {
+        for (_, _, id, _, _, _) in retry_entries {
             if !bridge.fallback_fresh_ids.iter().any(|&(fid, _)| fid == id) {
                 bridge
                     .fallback_fresh_ids
@@ -115,34 +119,34 @@ pub(super) fn request_retry_for_uncertified_scroll_chrome(rt: &mut RuntimeCore) 
     }
 }
 
-/// Splices the sole stationary scrollport frame capture at `idx` back into `rt.instances`,
-/// `rt.marks`, and `rt.hit` (clipped to its rounded outer clip) and converts it into a
-/// `CapturedLayer::Fallback` with `IDENTITY_FALLBACK_POSE`, returning `true` when handled
+/// Splices the sole `Eligible` stationary scrollport capture at `idx` (allowing sibling inline
+/// `CapturedLayer::Fallback` entries) back into `rt.instances`, `rt.marks`, and `rt.hit` (clipped
+/// to its rounded outer clip), shifts post-`z_slot` instance-indexed side tables, and converts it
+/// into a `CapturedLayer::Fallback` with `IDENTITY_FALLBACK_POSE`, returning `true` when handled
 /// without requesting a `keep_reset_retry()` second paint pass.
 #[cold]
 #[inline(never)]
 fn try_splice_uncertified_scroll_chrome(rt: &mut RuntimeCore, idx: usize) -> bool {
     let s = rt.env.scale;
-    if !(s.is_finite() && s > 0.0)
-        || !rt.surfaces.is_empty()
-        || !rt.paint.element_shaders.is_empty()
-        || !rt.paint.layer_masks.is_empty()
-        || !rt.paint.ca_dot_candidates.is_empty()
-        || !rt.paint.icon_aprons.is_empty()
-        || !rt.paint.selection_rect_indices.is_empty()
-        || rt.paint.has_untracked_recomposite_effects()
-        || rt.tree.has_versioned_shapes()
-    {
+    if !(s.is_finite() && s > 0.0) || !rt.paint.host_dot_cycles.is_empty() {
         return false;
     }
-    let can_splice = rt.paint.present.as_deref().is_some_and(|bridge| {
-        if bridge.retry_fallback_build || bridge.frame_captures.len() != 1 || idx != 0 {
-            return false;
+    let vp = PresentRect::new(0.0, 0.0, rt.viewport.0, rt.viewport.1);
+    let Some(eff_clip) = rt.paint.present.as_deref().and_then(|bridge| {
+        // Sibling `CapturedLayer::Fallback` entries are already painted inline with no `z_slot` or
+        // hit-slot offsets, so only reject when another `Eligible` capture is present.
+        let has_other_eligible = bridge
+            .frame_captures
+            .iter()
+            .enumerate()
+            .any(|(j, c)| j != idx && matches!(c, CapturedLayer::Eligible { .. }));
+        if bridge.retry_fallback_build || has_other_eligible {
+            return None;
         }
-        let Some(CapturedLayer::Eligible { spec, content }) = bridge.frame_captures.get(idx)
-        else {
-            return false;
+        let CapturedLayer::Eligible { spec, content } = bridge.frame_captures.get(idx)? else {
+            return None;
         };
+        let &vp_idx = rt.tree.node_index.get(&content.root_node)?;
         let fp = bridge.fallback_pose_for(spec);
         let stationary = content.painted_coverage.fixed_viewport_box
             && spec.scroll.is_some()
@@ -161,16 +165,17 @@ fn try_splice_uncertified_scroll_chrome(rt: &mut RuntimeCore, idx: usize) -> boo
             && content.painted_coverage.enclosing_layer_depth == 0
             && content.painted_coverage.clip_provenance == ClipProvenance::ProvenFixedRect;
         if !stationary {
-            return false;
+            return None;
         }
-        if content.z_slot > rt.instances.len()
+        let z_slot = content.z_slot;
+        if z_slot > rt.instances.len()
             || content.hit_slot > rt.hit.hits.len()
             || content.wheel_slot > rt.hit.wheel_hits.len()
             || content.help_slot > rt.hit.help_hits.len()
             || content.drop_slot > rt.hit.drop_hits.len()
             || content.overlay_slot > rt.hit.overlay_hits.len()
         {
-            return false;
+            return None;
         }
         let marks_ok = if rt.track_marks {
             rt.marks.len() == rt.instances.len()
@@ -182,23 +187,118 @@ fn try_splice_uncertified_scroll_chrome(rt: &mut RuntimeCore, idx: usize) -> boo
             content.marks.is_none() && rt.marks.is_empty()
         };
         if !marks_ok {
-            return false;
+            return None;
         }
-        let insts_ok = content.instances.iter().all(|inst| {
-            !matches!(
-                inst.kind(),
-                Some(Kind::Layer | Kind::LayerEnd | Kind::BackdropBlur | Kind::Effect)
-            ) && inst.fade == [0; 4]
-        });
+        let mut vp_end_cache = None;
+        let mut get_vp_end = || *vp_end_cache.get_or_insert_with(|| rt.tree.subtree_end(vp_idx));
+        // `VersionedShapeSlot` stores instance offsets relative to `PaintRec::inst_start`, and
+        // splicing disables `PaintKeep::recording` below (`keep_end` clears `recs`), so only
+        // reject versioned shapes inside the spliced subtree itself. `icon_aprons` stores
+        // atlas UV keys (`apron_key`), not instance indices, and stays valid across splices.
+        if rt.tree.has_versioned_shapes() {
+            let vp_end = get_vp_end();
+            if rt
+                .tree
+                .versioned_shape_nodes
+                .iter()
+                .any(|&s_idx| s_idx >= vp_idx && s_idx <= vp_end)
+            {
+                return None;
+            }
+        }
+        #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+        if !rt.paint.ca_dot_candidates.is_empty() {
+            let vp_end = get_vp_end();
+            if rt.paint.ca_dot_candidates.iter().any(|cand| {
+                (cand.node > vp_idx && cand.node <= vp_end)
+                    || (cand.retained_slot == 0 && cand.after_instance > z_slot)
+                    || (cand.retained_slot == 1 && cand.after_instance < z_slot)
+                    || cand.retained_slot > 1
+            }) {
+                return None;
+            }
+        }
+        #[cfg(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
+        if !rt.paint.ca_dot_candidates.is_empty() {
+            return None;
+        }
+        let eff_clip = content
+            .base_bounds
+            .intersect(content.base_clip)
+            .and_then(|r| r.intersect(vp))
+            .and_then(|clipped| {
+                let px = [
+                    (clipped.x * s).round(),
+                    (clipped.y * s).round(),
+                    (clipped.right() * s).round(),
+                    (clipped.bottom() * s).round(),
+                ];
+                (px[2] > px[0] && px[3] > px[1]).then_some(px)
+            });
+        let spliced_len = if eff_clip.is_some() {
+            content.instances.len()
+        } else {
+            0
+        };
+        if spliced_len > 0 {
+            if rt
+                .instances
+                .len()
+                .checked_add(spliced_len)
+                .is_none_or(|n| n > u32::MAX as usize)
+            {
+                return None;
+            }
+            let z_u32 = z_slot as u32;
+            #[cfg(feature = "media")]
+            if content.surface_slot > rt.surfaces.len()
+                || rt.surfaces[content.surface_slot..]
+                    .iter()
+                    .any(|sf| (sf.before_instance as usize) < z_slot)
+            {
+                return None;
+            }
+            #[cfg(not(feature = "media"))]
+            if !rt.surfaces.is_empty() {
+                return None;
+            }
+            let sfb_straddles = rt.paint.layer_scroll_fade_blurs.iter().any(|sfb| {
+                sfb.exempt_ranges
+                    .iter()
+                    .any(|r| r.start < r.end && r.start < z_u32 && r.end > z_u32)
+            });
+            if sfb_straddles {
+                return None;
+            }
+        }
+        let insts_ok = match eff_clip {
+            Some(eff_clip_px) => content.instances.iter().all(|inst| {
+                if matches!(
+                    inst.kind(),
+                    Some(Kind::Layer | Kind::LayerEnd | Kind::BackdropBlur | Kind::Effect)
+                ) {
+                    return false;
+                }
+                if inst.fade == [0; 4] {
+                    return true;
+                }
+                let next_clip = intersect_instance_clip(inst.clip, eff_clip_px);
+                if next_clip == inst.clip {
+                    return true;
+                }
+                let mut probe = *inst;
+                repack_fade_for_clip(&mut probe, inst.clip, next_clip, [0.0; 4], [0.0; 4])
+            }),
+            None => true,
+        };
         let help_ok = content
             .help_targets
             .iter()
             .all(|&(_, _, local_seq, _)| local_seq <= content.targets.len());
-        insts_ok && help_ok
-    });
-    if !can_splice {
+        (insts_ok && help_ok).then_some(eff_clip)
+    }) else {
         return false;
-    }
+    };
 
     let content = {
         let Some(bridge) = rt.paint.present.as_deref_mut() else {
@@ -228,21 +328,7 @@ fn try_splice_uncertified_scroll_chrome(rt: &mut RuntimeCore, idx: usize) -> boo
         content
     };
 
-    let vp = PresentRect::new(0.0, 0.0, rt.viewport.0, rt.viewport.1);
-    let eff_clip = content
-        .base_bounds
-        .intersect(content.base_clip)
-        .and_then(|r| r.intersect(vp))
-        .and_then(|clipped| {
-            let px = [
-                (clipped.x * s).round(),
-                (clipped.y * s).round(),
-                (clipped.right() * s).round(),
-                (clipped.bottom() * s).round(),
-            ];
-            (px[2] > px[0] && px[3] > px[1]).then_some(px)
-        });
-
+    let mut inserted_insts = 0usize;
     if let Some(eff_clip_px) = eff_clip {
         let eff_clip_pt = [
             eff_clip_px[0] / s,
@@ -251,34 +337,101 @@ fn try_splice_uncertified_scroll_chrome(rt: &mut RuntimeCore, idx: usize) -> boo
             eff_clip_px[3] / s,
         ];
         let z_slot = content.z_slot;
-        let spliced_insts = match Arc::try_unwrap(content.instances) {
-            Ok(mut v) => {
-                for inst in &mut v {
-                    inst.clip = intersect_instance_clip(inst.clip, eff_clip_px);
+        let spliced_len = content.instances.len();
+        inserted_insts = spliced_len;
+        if spliced_len > 0 {
+            let clip_inst = |inst: &mut Instance| {
+                let prev_clip = inst.clip;
+                let next_clip = intersect_instance_clip(prev_clip, eff_clip_px);
+                if next_clip != prev_clip {
+                    if inst.fade != [0; 4]
+                        && !repack_fade_for_clip(inst, prev_clip, next_clip, [0.0; 4], [0.0; 4])
+                    {
+                        debug_assert!(
+                            false,
+                            "validated fade repack failed during scroll-chrome splice"
+                        );
+                    }
+                    inst.clip = next_clip;
                 }
-                v
+            };
+            let spliced_insts = match Arc::try_unwrap(content.instances) {
+                Ok(mut v) => {
+                    for inst in &mut v {
+                        clip_inst(inst);
+                    }
+                    v
+                }
+                Err(arc) => arc
+                    .iter()
+                    .map(|&raw| {
+                        let mut inst = raw;
+                        clip_inst(&mut inst);
+                        inst
+                    })
+                    .collect(),
+            };
+            rt.instances.splice(z_slot..z_slot, spliced_insts);
+            if rt.track_marks
+                && let Some(marks) = content.marks
+            {
+                match Arc::try_unwrap(marks) {
+                    Ok(v) => {
+                        rt.marks.splice(z_slot..z_slot, v);
+                    }
+                    Err(arc) => {
+                        rt.marks.splice(z_slot..z_slot, arc.iter().copied());
+                    }
+                }
             }
-            Err(arc) => arc
-                .iter()
-                .map(|&raw| {
-                    let mut inst = raw;
-                    inst.clip = intersect_instance_clip(inst.clip, eff_clip_px);
-                    inst
-                })
-                .collect(),
-        };
-        rt.instances.splice(z_slot..z_slot, spliced_insts);
-        if rt.track_marks
-            && let Some(marks) = content.marks
-        {
-            match Arc::try_unwrap(marks) {
-                Ok(v) => {
-                    rt.marks.splice(z_slot..z_slot, v);
-                }
-                Err(arc) => {
-                    rt.marks.splice(z_slot..z_slot, arc.iter().copied());
+            let z_u32 = z_slot as u32;
+            let delta_u32 = spliced_len as u32;
+            #[cfg(feature = "media")]
+            for sf in &mut rt.surfaces[content.surface_slot..] {
+                if sf.before_instance >= z_u32 {
+                    sf.before_instance = sf.before_instance.saturating_add(delta_u32);
                 }
             }
+            for es in &mut rt.paint.element_shaders {
+                if es.layer_instance >= z_u32 {
+                    es.layer_instance = es.layer_instance.saturating_add(delta_u32);
+                }
+            }
+            for lm in &mut rt.paint.layer_masks {
+                if lm.layer_instance >= z_u32 {
+                    lm.layer_instance = lm.layer_instance.saturating_add(delta_u32);
+                }
+            }
+            for mb in &mut rt.paint.layer_motion_blurs {
+                if mb.layer_instance >= z_u32 {
+                    mb.layer_instance = mb.layer_instance.saturating_add(delta_u32);
+                }
+            }
+            for ds in &mut rt.paint.layer_drop_shadows {
+                ds.shift_instances_from(z_u32, delta_u32);
+            }
+            for sfb in &mut rt.paint.layer_scroll_fade_blurs {
+                let prev_hash = sfb.state_hash;
+                let shifted = sfb.layer_instance >= z_u32;
+                sfb.shift_instances_from(z_u32, delta_u32);
+                if (shifted || sfb.state_hash != prev_hash)
+                    && let Some(m) = rt.instances.get_mut(sfb.layer_instance as usize)
+                {
+                    m.uv = crate::render::pack_u64_f32(sfb.state_hash);
+                }
+            }
+            for bf in &mut rt.paint.backdrop_filters {
+                if bf.instance >= z_u32 {
+                    bf.instance = bf.instance.saturating_add(delta_u32);
+                }
+            }
+            for eb in &mut rt.paint.effect_backdrops {
+                if eb.at >= z_u32 {
+                    eb.at = eb.at.saturating_add(delta_u32);
+                }
+            }
+            rt.paint
+                .shift_selection_rect_indices_from(z_slot, spliced_len);
         }
 
         let ox = content.base_bounds.x - content.base_scroll_offset.x;
@@ -348,6 +501,17 @@ fn try_splice_uncertified_scroll_chrome(rt: &mut RuntimeCore, idx: usize) -> boo
         rt.hit.abort_packed_recording();
         rt.hit.invalidate_grids();
     }
+
+    #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+    for cand in &mut rt.paint.ca_dot_candidates {
+        if cand.retained_slot > 0 {
+            cand.after_instance = cand.after_instance.saturating_add(inserted_insts);
+            cand.retained_slot = 0;
+        }
+    }
+    #[cfg(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
+    let _ = inserted_insts;
+    rt.clear_lazy_chrome_arm_slot();
 
     // Splicing invalidates post-`z_slot` `PaintKeep` ranges and cycle indices; disable recording
     // for this pass (`keep_end` clears `recs`) while leaving `close_ineligible` memo intact.

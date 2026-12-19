@@ -1,5 +1,5 @@
 use super::quiet_app::quiet_gate_runtime_eligible;
-use super::{desktop_quiet_redraw_eligible, quiet_tick_eligible};
+use super::{desktop_quiet_redraw_eligible, quiet_step_passive_shape_mode, quiet_tick_eligible};
 
 #[test]
 fn quiet_tick_declines_active_scroll_coasting_without_scroll_slots_and_re_admits_at_rest() {
@@ -202,5 +202,43 @@ fn virtual_fill_offscreen_batch_matches_presented_visible_digest_without_drawabl
     assert!(
         !presented.as_ref().unwrap().unchanged_tick_surface_with(rt.core(), &cfg, surf, true),
         "visible scroll change must fail unchanged check and acquire drawable",
+    );
+}
+
+#[test]
+fn quiet_step_passive_shape_mode_uses_live_when_draw_is_guaranteed() {
+    use crate::el::PassiveShapeMode;
+    use crate::{Color, Env, LiveShape, Runtime, Shape, el};
+
+    let ls = LiveShape::new(Shape::new().rect([0.0, 0.0, 12.0, 12.0], Color::WHITE));
+    let mut rt = Runtime::new(
+        ls.clone(),
+        |s: &LiveShape, _| el().size(40.0, 40.0).live_shape(s),
+        (40.0, 40.0),
+        Env::new(true, 1.0),
+    );
+    let _ = rt.frame(0.0);
+    assert_eq!(
+        quiet_step_passive_shape_mode(rt.core(), false, false, false),
+        PassiveShapeMode::Hold,
+        "resting quiet step must hold passive shapes"
+    );
+    assert_eq!(
+        quiet_step_passive_shape_mode(rt.core(), true, false, false),
+        PassiveShapeMode::Live
+    );
+    assert_eq!(
+        quiet_step_passive_shape_mode(rt.core(), false, true, false),
+        PassiveShapeMode::Live
+    );
+    assert_eq!(
+        quiet_step_passive_shape_mode(rt.core(), false, false, true),
+        PassiveShapeMode::Live
+    );
+    assert!(ls.update(|sh| sh.rect([0.0, 0.0, 24.0, 12.0], Color::WHITE)));
+    assert_eq!(
+        quiet_step_passive_shape_mode(rt.core(), false, false, false),
+        PassiveShapeMode::Live,
+        "dirty active live shape must build in Live mode directly"
     );
 }

@@ -1,4 +1,4 @@
-//! Regression tests for sole-capture splice gating, live thumb-fill memo invalidation,
+//! Regression tests for sole-eligible-capture splice gating, live thumb-fill memo invalidation,
 //! hidden overlay input-sync occlusion suppression, and overlay opacity ramp hit/occluder sync.
 
 #[allow(unused_imports)]
@@ -198,11 +198,13 @@ fn thumb_only_view(bar: &Rc<ThumbOnlyBar>, _: &mut Cx<Rc<ThumbOnlyBar>>) -> El {
 }
 
 #[test]
-fn mixed_eligible_and_fallback_captures_do_not_splice_in_place() {
+fn mixed_eligible_and_fallback_captures_splice_in_place() {
     #[derive(Clone)]
     struct Dual {
         a: Rc<TestNativeBar>,
         b: Rc<TestNativeBar>,
+        fallback_first: bool,
+        both_eligible: bool,
     }
     fn dual_view(s: &Dual, _: &mut Cx<Dual>) -> El {
         let make_vp = |key: &str, x: f32, id: u64| {
@@ -230,23 +232,201 @@ fn mixed_eligible_and_fallback_captures_do_not_splice_in_place() {
             s.b.clone(),
             Rc::new(TestDriver(s.b.clone())),
             ("chrome_splice_tests", 42, 1),
-            Some(BOX_BG),
+            (!s.both_eligible).then_some(BOX_BG),
         );
-        el().w_full().h_full().fill(BG).child(a).child(b)
+        if s.fallback_first {
+            el().w_full().h_full().fill(BG).child(b).child(a)
+        } else {
+            el().w_full().h_full().fill(BG).child(a).child(b)
+        }
     }
-    let mut rt = Runtime::new(
-        Dual { a: TestNativeBar::new(), b: TestNativeBar::new() },
+    for fallback_first in [false, true] {
+        let mut rt = Runtime::new(
+            Dual {
+                a: TestNativeBar::new(),
+                b: TestNativeBar::new(),
+                fallback_first,
+                both_eligible: false,
+            },
+            dual_view,
+            (460.0, 190.0),
+            Env::new(true, 1.0),
+        );
+        let _ = rt.frame(0.0);
+        assert_eq!(
+            rt.core().paint.keep.or_init().stats.retained_retry_frames,
+            0,
+            "sole eligible + sibling fallback (fallback_first={fallback_first}) must splice in place"
+        );
+        assert!(rt.present_layer_content(RetainedLayerId(41)).is_none());
+        assert!(
+            rt.core()
+                .paint
+                .keep
+                .or_init()
+                .retained
+                .close_ineligible
+                .iter()
+                .flatten()
+                .any(|m| m.id == RetainedLayerId(41))
+        );
+    }
+    let mut rt_two = Runtime::new(
+        Dual {
+            a: TestNativeBar::new(),
+            b: TestNativeBar::new(),
+            fallback_first: false,
+            both_eligible: true,
+        },
         dual_view,
         (460.0, 190.0),
         Env::new(true, 1.0),
     );
-    let _ = rt.frame(0.0);
+    let _ = rt_two.frame(0.0);
     assert_eq!(
-        rt.core().paint.keep.or_init().stats.retained_retry_frames,
+        rt_two.core().paint.keep.or_init().stats.retained_retry_frames,
         1,
-        "mixed eligible + fallback captures must fail closed to RetainedRetry instead of splicing"
+        "two eligible captures must still fail closed to RetainedRetry"
     );
-    assert!(rt.present_layer_content(RetainedLayerId(41)).is_none());
+}
+
+#[test]
+fn splice_allows_external_versioned_shape_and_rejects_inner_versioned_shape() {
+    #[derive(Clone)]
+    struct State {
+        bar: Rc<TestNativeBar>,
+        rev: Rc<Cell<u64>>,
+        inner: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let rev = Rc::clone(&s.rev);
+        let chart = el()
+            .key("chart")
+            .size(80.0, 20.0)
+            .shape_with_rev(rev, |[w, h], _, sh| sh.rect([0.0, 0.0, w, h], THUMB_C));
+        let mut vp = col()
+            .key("vp-shape")
+            .absolute(16.0, 20.0)
+            .size(200.0, 140.0)
+            .fill(BOX_BG)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(el().w_full().h(600.0).fill(BOX_BG));
+        let mut root = el().w_full().h_full().fill(BG);
+        if s.inner {
+            vp = vp.child(chart);
+        } else {
+            root = root.child(chart.absolute(240.0, 20.0));
+        }
+        let vp = vp.retained_layer(RetainedLayerSpec::new(RetainedLayerId(45)).with_scroll(
+            ScrollConfig::vertical(PopulatedRange::vertical(0.0, 900.0), 0.0),
+        ));
+        let area = attach_test_bar_with(
+            vp,
+            s.bar.clone(),
+            Rc::new(SkewedDriver(s.bar.clone())),
+            ("chrome_splice_tests", 45, 1),
+            None,
+        );
+        root.child(area)
+    }
+    let mut ext = Runtime::new(
+        State { bar: TestNativeBar::new(), rev: Rc::new(Cell::new(1)), inner: false },
+        view,
+        (360.0, 190.0),
+        Env::new(true, 1.0),
+    );
+    let _ = ext.frame(0.0);
+    assert!(ext.core().tree.has_versioned_shapes());
+    assert_eq!(
+        ext.core().paint.keep.or_init().stats.retained_retry_frames,
+        0,
+        "versioned shape outside the scrollport must not block in-place splice"
+    );
+
+    let mut inside = Runtime::new(
+        State { bar: TestNativeBar::new(), rev: Rc::new(Cell::new(1)), inner: true },
+        view,
+        (360.0, 190.0),
+        Env::new(true, 1.0),
+    );
+    let _ = inside.frame(0.0);
+    assert_eq!(
+        inside.core().paint.keep.or_init().stats.retained_retry_frames,
+        1,
+        "versioned shape inside the spliced scrollport must fail closed to RetainedRetry"
+    );
+}
+
+#[test]
+fn close_ineligible_memo_survives_unrelated_commit_and_invalidates_on_scrollport_mutation() {
+    #[derive(Clone)]
+    struct State {
+        bar: Rc<TestNativeBar>,
+        sibling_tick: u64,
+        skewed: bool,
+        wrap_opacity: f32,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let bar = s.bar.clone();
+        let skewed = s.skewed;
+        let area = crate::memo("memo-chrome-area", skewed, move || {
+            let vp = col()
+                .key("vp-memo")
+                .size(200.0, 140.0)
+                .fill(BOX_BG)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(el().w_full().h(600.0).fill(BOX_BG))
+                .retained_layer(RetainedLayerSpec::new(RetainedLayerId(46)).with_scroll(
+                    ScrollConfig::vertical(PopulatedRange::vertical(0.0, 900.0), 0.0),
+                ));
+            let driver: Rc<dyn ScrollChromeDriver> = if skewed {
+                Rc::new(SkewedDriver(bar.clone()))
+            } else {
+                Rc::new(TestDriver(bar.clone()))
+            };
+            attach_test_bar_with(vp, bar, driver, ("chrome_splice_tests", 46, 1), None)
+        });
+        let mut wrap = el().key("memo-wrap").absolute(16.0, 36.0).size(200.0, 140.0).child(area);
+        if (s.wrap_opacity - 1.0).abs() > 1e-4 {
+            wrap = wrap.opacity(s.wrap_opacity);
+        }
+        el().w_full()
+            .h_full()
+            .fill(BG)
+            .child(
+                el().key("sib-badge")
+                    .absolute(16.0, 4.0)
+                    .size(200.0, 24.0)
+                    .child(text(format!("tick {}", s.sibling_tick)).color(Color::WHITE)),
+            )
+            .child(wrap)
+    }
+    let mut rt = Runtime::new(
+        State { bar: TestNativeBar::new(), sibling_tick: 0, skewed: true, wrap_opacity: 1.0 },
+        view,
+        (260.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    // Frame 0: splices in place (sets `recording = false`) and populates memo + digest.
+    let _ = rt.frame(0.0);
+    assert_eq!(rt.core().paint.keep.or_init().stats.retained_retry_frames, 0);
+    assert!(rt.present_layer_content(RetainedLayerId(46)).is_none());
+    // Frame 1: hits memo via open-time pass-through and restores `PaintKeep::recording = true`.
+    rt.core_mut().build();
+    assert!(rt.core().paint.keep.or_init().is_recording());
+
+    // Frame 2: unrelated sibling commit bumps `nodes_gen`; memo must survive without reopening,
+    // splicing, or clearing `PaintKeep::recording`, and must refresh `entry.nodes_gen`.
+    let ng1 = rt.core().tree.nodes_gen();
+    rt.update(|s, _| s.sibling_tick += 1);
+    let _ = rt.frame(1.0 / 60.0);
+    let ng2 = rt.core().tree.nodes_gen();
+    assert_ne!(ng2, ng1, "sibling commit must bump nodes_gen");
+    assert_eq!(rt.core().paint.keep.or_init().stats.retained_retry_frames, 0);
+    assert!(
+        rt.core().paint.keep.or_init().is_recording(),
+        "memo hit across unrelated commit must skip capture/splice and keep PaintKeep recording"
+    );
     assert!(
         rt.core()
             .paint
@@ -256,7 +436,24 @@ fn mixed_eligible_and_fallback_captures_do_not_splice_in_place() {
             .close_ineligible
             .iter()
             .flatten()
-            .any(|m| m.id == RetainedLayerId(41))
+            .any(|m| m.id == RetainedLayerId(46) && m.nodes_gen == ng2),
+        "surviving memo must refresh stored nodes_gen"
+    );
+
+    // Ancestor visual change invalidates memo env without changing scrollport epochs.
+    rt.update(|s, _| s.wrap_opacity = 0.6);
+    let _ = rt.frame(1.0 / 60.0);
+    assert!(rt.present_layer_content(RetainedLayerId(46)).is_none());
+
+    // Restoring ancestor opacity and fixing the scrollport driver must invalidate and certify.
+    rt.update(|s, _| {
+        s.wrap_opacity = 1.0;
+        s.skewed = false;
+    });
+    let _ = rt.frame(1.0 / 60.0);
+    assert!(
+        rt.present_layer_content(RetainedLayerId(46)).is_some(),
+        "mutating the scrollport memo subtree must invalidate close_ineligible_memo and certify"
     );
 }
 
