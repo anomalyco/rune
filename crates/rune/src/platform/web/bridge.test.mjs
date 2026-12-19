@@ -14792,6 +14792,36 @@ test('syncA11yPatch marks masked roots inert and aria-hidden without recreating 
     }
 });
 
+test('syncA11yPatch leaves unmasked modal-exempt siblings interactive while masking background roots', () => {
+    const { h, events } = setup();
+    try {
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [
+                { k: 'button', p: '#0/bg', r: [0, 0, 100, 24], t: 'Background' },
+                { k: 'button', p: '#0/chrome-close', r: [200, 0, 32, 24], t: 'Close' },
+            ],
+            o: { '': ['button:#0/bg', 'button:#0/chrome-close'] },
+        }));
+        const bg = h.a11yNodes.get('button:#0/bg');
+        const close = h.a11yNodes.get('button:#0/chrome-close');
+        bridge.syncA11y(h, JSON.stringify({
+            p: 1,
+            u: [{ k: 'group', g: 'div', p: '#0/dlg', r: [10, 40, 200, 100], o: 'dialog', t: 'Confirm', mo: true }],
+            o: { '': ['button:#0/bg', 'button:#0/chrome-close', 'div:#0/dlg'] },
+            m: ['button:#0/bg'],
+        }));
+        assert.equal(bg.inert, true);
+        assert.equal(h.a11yNodes.get('button:#0/chrome-close'), close);
+        assert.equal(close.inert, false);
+        assert.equal(close.getAttribute('aria-hidden'), null);
+        close.dispatchEvent({ type: 'click', preventDefault() {}, defaultPrevented: false, button: 0 });
+        assert.equal(events.filter(e => e.kind === 'a11y_press' && e.path === '#0/chrome-close').length, 1);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
 test('syncA11yPatch nested modals mask outer modal on open and keep page background masked until outer closes', () => {
     const { h, events } = setup();
     try {

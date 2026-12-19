@@ -497,6 +497,7 @@ marked with `` `[cfg(...)]` ``. Search with e.g. `rg on_input_change docs/api-in
 - `El::ml(self, m: f32) -> Self` [crates/rune-el/src/el/layout/spacing.rs:28]
 - `El::modal<S: 'static>(self, click_outside: bool, dismiss: impl Fn(&mut S) + 'static) -> Self` — Trap focus and make the background inert while mounted. [crates/rune-el/src/el/focus/modal.rs:72]
 - `El::modal_click_outside(self, enabled: bool) -> Self` [crates/rune-el/src/el/focus/modal.rs:172]
+- `El::modal_exempt(self, exempt: bool) -> Self` — Keeps this element, its descendants, and non-modal overlays anchored to or portaled from it live outside active modal isolation (default `false`), for custom window chrome such… [crates/rune-el/src/el/focus/modal.rs:252]
 - `El::modal_handler(self, click_outside: bool, dismiss: TxHandler) -> Self` — `El::modal_tx` accepting a pre-erased `TxHandler` without an extra `Rc`. [crates/rune-el/src/el/handlers/setters.rs:463]
 - `El::modal_scope(self, host: impl Into<String>) -> Self` — Scope this modal's isolation to the container keyed `host` (nearest enclosing ancestor of the modal or its anchor first, then any live match). [crates/rune-el/src/el/focus/modal.rs:234]
 - `El::modal_secondary_repost(self, repost: bool) -> Self` — Override whether a secondary press (right-click) outside this dismissible modal reposts to what lies beneath once the modal closes. [crates/rune-el/src/el/focus/modal.rs:222]

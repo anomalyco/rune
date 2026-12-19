@@ -114,6 +114,8 @@ impl std::ops::DerefMut for ElCold {
     #[doc(hidden)] pub instant_entrances: bool,
     /// `El::mount_whole`: mount this subtree whole on its mounting commit only.
     #[doc(hidden)] pub mount_whole: bool,
+    /// `El::modal_exempt`: keep this subtree live outside active modal isolation.
+    #[doc(hidden)] pub modal_exempt: bool,
     /// `El::ime_option_as_alt` / `El::ime_option_as_alt_mode`.
     #[doc(hidden)] pub option_as_alt: OptionAsAlt,
     /// `El::ime_purpose`.
@@ -354,7 +356,7 @@ impl Empty for ElRare {
         looping: None, loop_times: None, transition: None, motion: None,
         ride_bottom: None, role: "group", live: Vec::new(), above: None, above_boundary: None,
         portal: None, span_y_of: None, frame_motion: None, opacity_motion: None, lead: None,
-        animated_changes: false, unmirrored: false, lang: None, width_leads: false, instant_entrances: false, mount_whole: false, option_as_alt: OptionAsAlt::None,
+        animated_changes: false, unmirrored: false, lang: None, width_leads: false, instant_entrances: false, mount_whole: false, modal_exempt: false, option_as_alt: OptionAsAlt::None,
         ime_purpose: ImePurpose::Normal, window_drag_cold: WindowDrag::None, transition_motion: None,
         transition_opacity_motion: None, enter_in_instant: false, matched: None,
         matched_motion: None, wheel_scrolls: None, stick_bottom_stop: None, scroll_snap: None,
