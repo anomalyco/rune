@@ -1,7 +1,7 @@
 //! Direct Vulkan queue submission (`VulkanQueue`), lazy device-local texture zero-initialization,
 //! submission-ordered layout fixups, mapped-buffer rejection, and deferred map scheduling.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use rune_alloc::{SmallBuf, SmallVec};
 
@@ -23,7 +23,7 @@ use crate::vulkan::{
 };
 
 use super::pending_init::{self, InitTouch, SkippedPendingInits};
-use super::pending_writes::{self, ClearPendingSerialGuard, PendingSlot, PendingWrites};
+use super::pending_writes::{self, ClearPendingSerialGuard, PendingSlot, PendingWrites, WorkDoneCallback};
 use super::{RetainedObject, SubmitSignal, fixup, release_retained_one};
 
 const ZERO_INIT_STRIP_BYTES: u64 = 256 * 1024;
@@ -42,7 +42,6 @@ pub struct VulkanQueueWait {
 #[derive(Clone)]
 pub struct VulkanQueue {
     pub(crate) shared: Arc<VulkanDeviceShared>,
-    pending_waits: Arc<Mutex<Vec<VulkanQueueWait>>>,
     pending_writes: Option<Arc<PendingWrites>>,
 }
 
@@ -53,7 +52,7 @@ impl Drop for VulkanQueue {
 impl VulkanQueue {
     pub(crate) fn new(shared: Arc<VulkanDeviceShared>) -> Self {
         let pending_writes = Some(shared.pending_writes.attach());
-        Self { shared, pending_waits: Arc::new(Mutex::new(Vec::new())), pending_writes }
+        Self { shared, pending_writes }
     }
 
     #[inline]
@@ -62,9 +61,9 @@ impl VulkanQueue {
     }
 
     /// Stages an external binary or timeline `VkSemaphore` wait (e.g. `vk_sync_fd.rs` `SYNC_FD`)
-    /// consumed by the next submission.
+    /// consumed by the next submission (including automatic pending-write flushes).
     pub fn queue_add_wait_semaphore(&self, semaphore: vk::Semaphore, value: Option<u64>, stage_mask: vk::PipelineStageFlags) {
-        lock_unpoison(&self.pending_waits).push(VulkanQueueWait { semaphore, value, stage_mask });
+        self.shared.pending_writes.push_wait(VulkanQueueWait { semaphore, value, stage_mask });
     }
 
     /// Alias matching the unified Vulkan interop API.
@@ -161,35 +160,30 @@ impl VulkanQueue {
         signal_present: bool,
     ) -> (Result<u64, VulkanError>, DeferredCallbacks) {
         let (res, callbacks) = submit_shared(
-            &self.shared, self.pending(), Some(&self.pending_waits),
-            command_buffers, surface_targets, signal_present, false,
+            &self.shared, self.pending(), command_buffers, surface_targets, signal_present, false,
         );
         (res.map(|opt| opt.unwrap_or_else(|| self.shared.sync.last_submitted_serial())), callbacks)
     }
 
     pub fn on_submitted_work_done(&self, callback: impl FnOnce() + Send + Sync + 'static) {
-        let serial = if self.shared.pending_writes.has_pending() {
-            let _submit = pending_writes::lock_submit_after_pending_flush(&self.shared).ok();
-            self.shared.sync.last_submitted_serial()
-        } else {
-            self.shared.sync.last_submitted_serial()
-        };
-        self.shared.sync.retire_at(&self.shared, serial, RetainedObject::Callback(Box::new(callback)));
+        pending_writes::on_submitted_work_done(&self.shared, self.pending(), callback);
     }
 }
 
 pub(super) fn submit_shared(
     shared: &Arc<VulkanDeviceShared>,
     pending_writes: &PendingWrites,
-    pending_waits: Option<&Mutex<Vec<VulkanQueueWait>>>,
     command_buffers: &mut [VulkanCommandBuffer],
     surface_targets: &mut [&mut VulkanSurfaceTexture],
     signal_present: bool,
     only_if_pending: bool,
 ) -> (Result<Option<u64>, VulkanError>, DeferredCallbacks) {
-    if shared.is_lost() || shared.error_hub.is_destroyed_or_lost() {
-        if shared.pending_writes.has_pending() { pending_writes.discard(shared); }
-        return (Err(VulkanError::DeviceLost), fail_cbs(command_buffers));
+    if pending_writes::is_device_lost(shared) {
+        let mut callbacks = fail_cbs(command_buffers);
+        if shared.pending_writes.has_pending() {
+            pending_writes::extend_callbacks(&mut callbacks, pending_writes.discard(shared));
+        }
+        return (Err(VulkanError::DeviceLost), callbacks);
     }
     let same_device = command_buffers.iter().try_for_each(|cb| {
         check_same_device(shared, &cb.shared)?;
@@ -209,18 +203,18 @@ pub(super) fn submit_shared(
     let mut pending_inits: SmallBuf<Arc<VulkanTextureInner>, INLINE_SUBMIT_SCRATCH> = SmallBuf::new();
     let (mut init_encoder, mut init_cb): (Option<VulkanCommandEncoder>, Option<VulkanCommandBuffer>) = (None, None);
     let (mut pending_enc, mut pending_cb): (Option<VulkanCommandEncoder>, Option<VulkanCommandBuffer>) = (None, None);
-    let mut discarded_pending: Option<PendingSlot> = None;
+    let (mut discarded_pending, mut pending_work_done): (Option<PendingSlot>, Vec<WorkDoneCallback>) = (None, Vec::new());
     let mut preambles: SmallBuf<Option<VulkanCommandBuffer>, INLINE_SUBMIT_SCRATCH> = SmallBuf::new();
     let mut deferred_encoders: SmallBuf<VulkanCommandEncoder, INLINE_SUBMIT_SCRATCH> = SmallBuf::new();
     let mut retained: SmallBuf<RetainedObject, INLINE_SUBMIT_SCRATCH> = SmallBuf::new();
     let mut extra_slabs: SmallBuf<Arc<UploadSlab>, INLINE_SUBMIT_SCRATCH> = SmallBuf::new();
     let submit_guard = lock_unpoison(&shared.submit_lock);
 
-    if shared.is_lost() || shared.error_hub.is_destroyed_or_lost() {
-        discarded_pending = pending_writes::take_discard_locked(shared, pending_writes);
-        drop(submit_guard);
-        drop(discarded_pending);
-        return (Err(VulkanError::DeviceLost), fail_cbs(command_buffers));
+    if pending_writes::is_device_lost(shared) {
+        let (slot, done) = pending_writes::take_discard_locked(shared, pending_writes);
+        (discarded_pending, pending_work_done) = (slot, done);
+        drop((submit_guard, discarded_pending));
+        return (Err(VulkanError::DeviceLost), fail_with_work_done(command_buffers, pending_work_done));
     }
     // P0-2: reject submission if ANY referenced buffer (direct or via bind group) is mapped/pending.
     // Checked before taking `pending_writes` so a rejected user CB leaves staged writes intact.
@@ -237,10 +231,13 @@ pub(super) fn submit_shared(
 
     let mut pending_guard = ClearPendingSerialGuard::disarmed(&shared.pending_writes);
     let pending_reserved = match pending_writes::take_and_finish_pending(
-        shared, pending_writes, &mut pending_enc, &mut pending_cb, &mut pending_guard,
+        shared, pending_writes, &mut pending_enc, &mut pending_cb, &mut pending_work_done, &mut pending_guard,
     ) {
         Ok(reserved) => reserved,
-        Err(err) => { drop((pending_guard, submit_guard)); return (Err(err), fail_cbs(command_buffers)); }
+        Err(err) => {
+            drop((pending_guard, submit_guard));
+            return (Err(err), fail_with_work_done(command_buffers, pending_work_done));
+        }
     };
     if only_if_pending && pending_cb.is_none() {
         drop((pending_guard, submit_guard));
@@ -291,9 +288,11 @@ pub(super) fn submit_shared(
         Ok(pair) => pair,
         Err(err) => {
             restore_pending_inits(shared, &pending_inits);
-            pending_writes::restore_pending_on_err(shared, pending_writes, &mut pending_cb, &mut pending_guard, pending_reserved, &err);
+            pending_writes::restore_pending_on_err(
+                shared, pending_writes, &mut pending_cb, &mut pending_work_done, &mut pending_guard, pending_reserved, &err,
+            );
             drop((pending_guard, submit_guard));
-            return (Err(err), fail_cbs(command_buffers));
+            return (Err(err), fail_with_work_done(command_buffers, pending_work_done));
         }
     };
 
@@ -302,23 +301,22 @@ pub(super) fn submit_shared(
         command_buffers.len() + pending_offset + preamble_count + usize::from(init_cb.is_some()),
     );
     if let Some(ref mut icb) = init_cb {
-        push_raw_cb(&mut raw_cbs, &mut extra_slabs, &mut retained, None, icb);
+        push_raw_cb(&mut raw_cbs, &mut extra_slabs, &mut retained, None, icb, true);
     }
     if let Some(ref mut pcb) = pending_cb {
+        // Keep `pcb.pool` attached until `vkQueueSubmit` succeeds so recoverable failures can restore it intact.
         let pre = preambles.get_mut(0).and_then(Option::as_mut);
-        push_raw_cb(&mut raw_cbs, &mut extra_slabs, &mut retained, pre, pcb);
+        push_raw_cb(&mut raw_cbs, &mut extra_slabs, &mut retained, pre, pcb, false);
     }
     for (idx, cb) in command_buffers.iter_mut().enumerate() {
         let pre = preambles.get_mut(idx + pending_offset).and_then(Option::as_mut);
-        push_raw_cb(&mut raw_cbs, &mut extra_slabs, &mut retained, pre, cb);
+        push_raw_cb(&mut raw_cbs, &mut extra_slabs, &mut retained, pre, cb, true);
     }
     for slab in shared.upload_ring.seal_pending_pins_iter(&extra_slabs) {
         retained.push(RetainedObject::UploadSlabPin(slab));
     }
 
-    let staged_waits = pending_waits
-        .map(|w| core::mem::take(&mut *lock_unpoison(w)))
-        .unwrap_or_default();
+    let staged_waits = shared.pending_writes.take_waits();
         let wait_cap = staged_waits.len() + surface_targets.len().saturating_mul(2);
         let mut wait_sems: SmallVec<vk::Semaphore, INLINE_SUBMIT_SCRATCH> =
             SmallVec::with_capacity(wait_cap);
@@ -397,9 +395,10 @@ pub(super) fn submit_shared(
             if let Some(ref icb) = init_cb {
                 icb.uses.mark_all_used(serial);
             }
-            if let Some(ref pcb) = pending_cb {
+            if let Some(ref mut pcb) = pending_cb {
                 apply_final_image_states(&pcb.uses.image_transitions);
                 pcb.uses.mark_all_used(serial);
+                if let Some(pool) = pcb.pool.take() { retained.push(RetainedObject::CommandPool(pool)); }
             }
             let mut immediate_fail_maps: DeferredCallbacks = SmallBuf::new();
             let mut has_work_done = false;
@@ -420,12 +419,12 @@ pub(super) fn submit_shared(
                 }
                 has_work_done |= !cb.uses.work_done.is_empty();
             }
-            if has_work_done {
-                // Drain after every CB's deferred maps so map callbacks fire before work-done.
+            if !pending_work_done.is_empty() || has_work_done {
+                // Drain after every CB's deferred maps so map callbacks fire before work-done, and
+                // fire earlier deferred queue callbacks ahead of newer CB-attached ones.
+                for done in pending_work_done.drain(..) { retained.push(RetainedObject::Callback(done)); }
                 for cb in command_buffers.iter_mut() {
-                    for done in cb.uses.work_done.drain(..) {
-                        retained.push(RetainedObject::Callback(done));
-                    }
+                    for done in cb.uses.work_done.drain(..) { retained.push(RetainedObject::Callback(done)); }
                 }
             }
             for target in surface_targets.iter_mut() {
@@ -437,23 +436,26 @@ pub(super) fn submit_shared(
             shared.sync.commit_submit(signal, retained.into_vec());
             drop((pending_guard, submit_guard));
             // Drop all scratch/resource containers strictly outside `submit_lock` and pool locks.
-            drop((extra_slabs, deferred_encoders, preambles, pending_cb, pending_enc, discarded_pending, init_cb, init_encoder, pending_inits));
+            drop((extra_slabs, deferred_encoders, preambles, pending_cb, pending_enc, discarded_pending, pending_work_done, init_cb, init_encoder, pending_inits));
             (Ok(Some(serial)), immediate_fail_maps)
         }
         Err(err) => {
             shared.sync.rollback_submit(signal);
             restore_pending_inits(shared, &pending_inits);
-            drop(pending_guard);
             let mapped = VulkanError::from_vk("vkQueueSubmit", err);
             let is_lost = matches!(mapped, VulkanError::DeviceLost);
             if is_lost { shared.mark_hardware_lost_locked(); } else { shared.record_error(); }
-            // P1-5 & P1-6: release `submit_lock` BEFORE dropping failed resources or running callbacks.
-            drop(submit_guard);
-            for item in retained {
-                release_retained_one(shared, item);
+            if !is_lost && !pending_writes::is_device_lost(shared) {
+                shared.pending_writes.restore_waits_front(staged_waits);
             }
+            pending_writes::restore_pending_on_err(
+                shared, pending_writes, &mut pending_cb, &mut pending_work_done, &mut pending_guard, pending_reserved, &mapped,
+            );
+            // P1-5 & P1-6: release `submit_lock` BEFORE dropping failed resources or running callbacks.
+            drop((pending_guard, submit_guard));
+            for item in retained { release_retained_one(shared, item); }
             drop((extra_slabs, deferred_encoders, preambles, pending_cb, pending_enc, discarded_pending, init_cb, init_encoder, pending_inits));
-            let mut callbacks = fail_cbs(command_buffers);
+            let mut callbacks = fail_with_work_done(command_buffers, pending_work_done);
             if is_lost {
                 let shared = Arc::clone(shared);
                 callbacks.push(Box::new(move || shared.notify_hardware_lost()));
@@ -469,6 +471,7 @@ fn push_raw_cb(
     retained: &mut SmallBuf<RetainedObject, INLINE_SUBMIT_SCRATCH>,
     preamble: Option<&mut VulkanCommandBuffer>,
     cb: &mut VulkanCommandBuffer,
+    take_pool: bool,
 ) {
     if let Some(pre) = preamble {
         raw_cbs.push(pre.raw);
@@ -476,7 +479,13 @@ fn push_raw_cb(
     }
     raw_cbs.push(cb.raw);
     extra_slabs.extend(cb.uses.upload_slabs.iter().cloned());
-    if let Some(pool) = cb.pool.take() { retained.push(RetainedObject::CommandPool(pool)); }
+    if take_pool { if let Some(pool) = cb.pool.take() { retained.push(RetainedObject::CommandPool(pool)); } }
+}
+
+fn fail_with_work_done(command_buffers: &mut [VulkanCommandBuffer], done: Vec<WorkDoneCallback>) -> DeferredCallbacks {
+    let mut callbacks = fail_cbs(command_buffers);
+    pending_writes::extend_callbacks(&mut callbacks, done);
+    callbacks
 }
 
 fn restore_pending_inits(

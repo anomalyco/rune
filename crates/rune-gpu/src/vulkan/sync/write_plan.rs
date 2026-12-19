@@ -1,8 +1,8 @@
 //! Pure, GPU-free planning and state transitions for batched direct Vulkan queue writes.
 //!
 //! Kept separate from [`super::pending_writes`] so batch-cap decisions, OOM retry actions,
-//! rollback-slot transitions, wait-serial classification, and displaced-serial remapping can be
-//! verified without a Vulkan device or `unsafe`.
+//! rollback-slot transitions, deferred work-done callbacks, wait-serial classification, and
+//! displaced-serial remapping can be verified without a Vulkan device or `unsafe`.
 
 #![forbid(unsafe_code)]
 
@@ -54,7 +54,7 @@ pub(super) const fn plan_pending_write(
 }
 
 /// Active pending-write batch: either accepting writes in a recording encoder or already finished
-/// and stashed back after an unrelated pre-submit error (such as an invalid user command buffer).
+/// and stashed back after a recoverable pre-submit or `vkQueueSubmit` failure.
 pub(super) enum PendingSlotCore<E, C> {
     Recording {
         encoder: E,
@@ -124,6 +124,60 @@ impl<E, C> PendingSlotCore<E, C> {
     }
 }
 
+/// Queue state pairing an optional active/stashed batch with deferred `on_submitted_work_done`
+/// callbacks waiting for that batch to actually be submitted (non-empty only when `slot.is_some()`).
+pub(super) struct PendingQueueCore<E, C, Cb> {
+    pub(super) slot: Option<PendingSlotCore<E, C>>,
+    pub(super) work_done: Vec<Cb>,
+}
+
+impl<E, C, Cb> Default for PendingQueueCore<E, C, Cb> {
+    fn default() -> Self {
+        Self {
+            slot: None,
+            work_done: Vec::new(),
+        }
+    }
+}
+
+impl<E, C, Cb> PendingQueueCore<E, C, Cb> {
+    pub(super) fn take_all(&mut self) -> (Option<PendingSlotCore<E, C>>, Vec<Cb>) {
+        (self.slot.take(), core::mem::take(&mut self.work_done))
+    }
+
+    pub(super) fn restore_finished(&mut self, cb: C, reserved_serial: u64, work_done: Vec<Cb>) {
+        debug_assert!(
+            self.slot.is_none(),
+            "pending batch slot must be empty while submit_lock is held"
+        );
+        self.slot = Some(PendingSlotCore::Finished {
+            cb,
+            reserved_serial,
+        });
+        prepend_vec(&mut self.work_done, work_done);
+    }
+
+    pub(super) fn defer_work_done_if_active(&mut self, callback: Cb) -> Result<(), Cb> {
+        if self.slot.is_some() {
+            self.work_done.push(callback);
+            Ok(())
+        } else {
+            Err(callback)
+        }
+    }
+}
+
+/// Prepends `prior` ahead of any items already pushed into `queue`, preserving FIFO order.
+pub(super) fn prepend_vec<T>(queue: &mut Vec<T>, mut prior: Vec<T>) {
+    if prior.is_empty() {
+        return;
+    }
+    if !queue.is_empty() {
+        prior.append(queue);
+    }
+    *queue = prior;
+}
+
 /// Recovery step chosen after `UploadRing::alloc_slice` fails.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum OomRetryAction {
@@ -158,12 +212,12 @@ pub(super) const fn should_retry_alloc_oom(
     None
 }
 
-/// Returns `true` when an unsubmitted finished pending-write command buffer should be stashed back
-/// for the next submission after a pre-submit failure (e.g. an invalid user command buffer).
+/// Returns `true` when a failed submission leaves an unsubmitted finished pending-write command
+/// buffer safe to stash back for retry (neither device-lost nor destroyed).
 #[inline]
 #[must_use]
-pub(super) const fn should_restore_after_pre_submit_error(is_lost: bool) -> bool {
-    !is_lost
+pub(super) const fn is_recoverable_submit_error(is_lost: bool, err: &VulkanError) -> bool {
+    !is_lost && !matches!(err, VulkanError::DeviceLost)
 }
 
 /// Wait-target classification for `VulkanDevice::poll(PollType::Wait { submission_index: Some })`.

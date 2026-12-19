@@ -18,15 +18,17 @@ use crate::vulkan::device::{ImageAccessState, VulkanDevice};
 use crate::vulkan::vk_ffi as vk;
 use crate::vulkan::{VulkanBuffer, VulkanError, VulkanInstance, lock_unpoison, state_for_layout};
 
-use super::VulkanQueue;
+use crate::error_hub::ErrorHub;
+
 use super::fixup::{FixupTransition, plan_batch_layout_fixups};
 use super::pending_init::{InitTouch, collect_skipped_pending_inits};
 use super::pending_writes::{ClearPendingSerialGuard, PendingWrites, PendingWritesSlot};
 use super::write_plan::{
-    MAX_PENDING_WRITE_BYTES, MAX_PENDING_WRITE_OPS, OomRetryAction, PendingSlotCore,
-    PendingWritePlan, SerialRemapTable, WaitTargetDecision, classify_wait_serial,
-    plan_pending_write, should_restore_after_pre_submit_error, should_retry_alloc_oom,
+    MAX_PENDING_WRITE_BYTES, MAX_PENDING_WRITE_OPS, OomRetryAction, PendingQueueCore,
+    PendingSlotCore, PendingWritePlan, SerialRemapTable, WaitTargetDecision, classify_wait_serial,
+    is_recoverable_submit_error, plan_pending_write, should_retry_alloc_oom,
 };
+use super::{VulkanQueue, VulkanQueueWait};
 
 #[test]
 fn pending_writes_types_are_send_and_sync() {
@@ -279,8 +281,90 @@ fn oom_retry_and_pre_submit_restore_predicates() {
         None
     );
 
-    assert!(should_restore_after_pre_submit_error(false));
-    assert!(!should_restore_after_pre_submit_error(true));
+    assert!(is_recoverable_submit_error(false, &oom));
+    assert!(is_recoverable_submit_error(false, &VulkanError::InvalidArgument("bad")));
+    assert!(!is_recoverable_submit_error(false, &VulkanError::DeviceLost));
+    assert!(!is_recoverable_submit_error(true, &oom));
+}
+
+#[test]
+fn pending_queue_core_rollback_deferred_work_done_waits_and_loss_callback_drop() {
+    type Queue = PendingQueueCore<Vec<u8>, u32, &'static str>;
+    let mut q = Queue::default();
+    assert_eq!(q.defer_work_done_if_active("no_batch"), Err("no_batch"));
+
+    // Stage -> finish -> recoverable `vkQueueSubmit` failure restores Finished batch (never appends
+    // to an ended CB) plus deferred work-done callbacks in FIFO order across repeated retries.
+    q.slot = Some(PendingSlotCore::Recording {
+        encoder: vec![1, 2],
+        reserved_serial: 7,
+        bytes: 64,
+        ops: 1,
+    });
+    let (slot, done) = q.take_all();
+    assert!(done.is_empty());
+    let mut enc_out = None;
+    let (cb, reserved) = slot
+        .expect("recording slot")
+        .finish_into_cb(&mut enc_out, |_| Ok(42))
+        .expect("finish");
+    q.restore_finished(cb, reserved, vec!["w1"]);
+    assert!(PendingSlotCore::plan_append(q.slot.as_ref(), 4, false).flush_before);
+    assert_eq!(q.defer_work_done_if_active("w2"), Ok(()));
+
+    let (slot2, mut done2) = q.take_all();
+    assert_eq!(done2, vec!["w1", "w2"]);
+    let (cb2, reserved2) = slot2
+        .expect("stashed slot")
+        .finish_into_cb(&mut enc_out, |_| panic!("must not re-finish"))
+        .expect("re-take finished");
+    done2.push("w3");
+    q.restore_finished(cb2, reserved2, done2);
+    assert_eq!(q.defer_work_done_if_active("w4"), Ok(()));
+    let (slot3, final_done) = q.take_all();
+    assert!(matches!(slot3, Some(PendingSlotCore::Finished { cb: 42, reserved_serial: 7 })));
+    assert_eq!(final_done, vec!["w1", "w2", "w3", "w4"]);
+    assert_eq!(q.defer_work_done_if_active("after_commit"), Err("after_commit"));
+
+    // Pending external semaphore waits preserve FIFO order across take + recoverable restore.
+    let anchor = PendingWritesSlot::default();
+    assert!(anchor.take_waits().is_empty());
+    let mk_wait = |raw: u64, val| VulkanQueueWait {
+        semaphore: vk::Semaphore::from_raw(raw),
+        value: val,
+        stage_mask: vk::PipelineStageFlags::ALL_COMMANDS,
+    };
+    anchor.push_wait(mk_wait(10, None));
+    anchor.push_wait(mk_wait(20, Some(3)));
+    let taken = anchor.take_waits();
+    assert!(anchor.take_waits().is_empty());
+    anchor.push_wait(mk_wait(30, None));
+    anchor.restore_waits_front(taken);
+    let restored: Vec<(u64, Option<u64>)> = anchor
+        .take_waits()
+        .into_iter()
+        .map(|w| (w.semaphore.as_raw(), w.value))
+        .collect();
+    assert_eq!(restored, vec![(10, None), (20, Some(3)), (30, None)]);
+    assert!(anchor.take_waits().is_empty());
+
+    // Replacing a device-lost callback drops the old one outside `ErrorHub::loss` so dropping an
+    // owned `VulkanQueue` (which calls `is_destroyed_or_lost`) cannot deadlock.
+    struct CheckLossUnlocked(Arc<ErrorHub>, Arc<AtomicBool>);
+    impl Drop for CheckLossUnlocked {
+        fn drop(&mut self) {
+            assert!(!self.0.is_destroyed_or_lost());
+            self.1.store(true, Ordering::SeqCst);
+        }
+    }
+    let hub = ErrorHub::new();
+    let dropped_prev = Arc::new(AtomicBool::new(false));
+    let guard = CheckLossUnlocked(Arc::clone(&hub), Arc::clone(&dropped_prev));
+    hub.set_device_lost_callback(Box::new(move |_, _| {
+        let _ = &guard;
+    }));
+    hub.set_device_lost_callback(Box::new(|_, _| {}));
+    assert!(dropped_prev.load(Ordering::SeqCst));
 }
 
 #[test]
@@ -486,11 +570,6 @@ fn live_vulkan_batches_writes_and_flushes_on_observable_boundaries() {
         assert_eq!((sa, sb, sc), (base + 1, base + 1, base + 1));
         assert_eq!(device.shared.sync.last_submitted_serial(), base);
         assert!(device.shared.pending_writes.has_pending());
-        assert!(matches!(
-            device.poll(PollType::Poll).expect("poll pending"),
-            PollStatus::Poll
-        ));
-        assert_eq!(device.shared.sync.last_submitted_serial(), base);
 
         let mut enc = device.create_command_encoder().expect("enc");
         enc.copy_buffer_to_buffer(&a, 0, &rb, 0, 64).expect("cp a");
@@ -509,6 +588,17 @@ fn live_vulkan_batches_writes_and_flushes_on_observable_boundaries() {
         let s_empty = queue.write_buffer(&rb, 0, &[0x44; 192]).expect("write empty");
         assert_eq!(queue.submit(vec![]).expect("empty submit"), s_empty);
         assert_eq!(device.shared.sync.last_submitted_serial(), s_empty_base + 1);
+
+        // Non-blocking PollType::Poll submits pending writes so polling can reach QueueEmpty.
+        let s_poll = queue.write_buffer(&rb, 0, &[0x4Cu8; 192]).expect("write poll");
+        let _status = device.poll(PollType::Poll).expect("poll drains pending");
+        assert!(!device.shared.pending_writes.has_pending());
+        assert_eq!(device.shared.sync.last_submitted_serial(), s_poll);
+        assert_eq!(read_bytes(&rb), vec![0x4C; 192]);
+        assert!(matches!(
+            device.poll(PollType::Poll).expect("poll after complete"),
+            PollStatus::QueueEmpty
+        ));
 
         let s_wait = queue.write_buffer(&rb, 0, &[0x55; 192]).expect("write wait");
         device
@@ -657,7 +747,12 @@ fn live_vulkan_validation_and_failed_submit_preserve_pending_batch() {
         })
         .expect("no_copy");
 
+    let no_copy_buf = mk_buf(&device, 16, BufferUsages::UNIFORM, false);
     queue.write_buffer(&buf, 0, &[0x11; 16]).expect("stage valid");
+    assert!(matches!(
+        queue.write_buffer(&no_copy_buf, 0, &[0; 16]),
+        Err(VulkanError::InvalidArgument(_))
+    ));
     assert!(matches!(
         queue.write_buffer(&buf, 0, &[0; 32]),
         Err(VulkanError::InvalidArgument(_))

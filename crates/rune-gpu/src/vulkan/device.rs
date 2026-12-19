@@ -754,7 +754,11 @@ impl VulkanDevice {
         self.shared.error_hub.fire_pending_destroy_on_poll();
         match poll_type {
             PollType::Poll => {
-                if self.shared.is_hardware_lost() { super::sync::discard_pending_writes_shared(&self.shared); }
+                if self.shared.is_hardware_lost() {
+                    super::sync::discard_pending_writes_shared(&self.shared);
+                } else if self.shared.pending_writes.has_pending() {
+                    let _ = super::sync::flush_pending_writes_shared(&self.shared)?;
+                }
                 let completed = self.shared.sync.poll_completed(&self.shared)?;
                 if completed >= self.shared.sync.last_submitted_serial() && !self.shared.pending_writes.has_pending() {
                     Ok(PollStatus::QueueEmpty)

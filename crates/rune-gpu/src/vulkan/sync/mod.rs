@@ -31,7 +31,7 @@ mod write_plan;
 
 pub(crate) use pending_writes::{
     PendingWritesSlot, discard_pending_writes_shared, flush_pending_writes_for_present,
-    lock_submit_after_pending_flush, resolve_wait_target,
+    flush_pending_writes_shared, lock_submit_after_pending_flush, resolve_wait_target,
 };
 pub(crate) use submit::submit_empty_drain;
 pub use submit::{VulkanQueue, VulkanQueueWait};
