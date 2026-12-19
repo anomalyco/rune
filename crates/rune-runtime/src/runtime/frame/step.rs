@@ -610,6 +610,7 @@ impl RuntimeCore {
             frame_pixels_candidate,
             frame_active_shape_candidate,
         );
+        self.motion.set_live_latched(live_animating);
         let mut animating = self.step_motion(app, dt, instant_scroll, commits0 == 0 || instant_scroll);
         let mut extra_anim =
             live_animating || live_size.layout_reads_moved || self.host.keyboard_inset_animating();
@@ -628,6 +629,7 @@ impl RuntimeCore {
         if self.deliver_popup_menu_fallback_after_paint(app, &mut tx, Some(&mut end_of_frame)) {
             animating |= self.step_motion(app, 0.0, true, true);
         }
+        self.motion.set_live_latched(false);
         self.motion.or_non_text_fill_animating(prev_non_text_fill);
         if tx.cold().is_some_and(|cold| !cold.highlight_reads.is_empty()) {
             let _motion = StageGuard::enter(FrameStage::Motion);

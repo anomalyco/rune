@@ -3107,6 +3107,8 @@ pub mod paint {
         mod coverage_tests;
         #[path = "paint/retained/keep_tests.rs"]
         mod keep_tests;
+        #[path = "paint/retained/motion_passthrough_tests.rs"]
+        mod motion_passthrough_tests;
         #[path = "paint/retained/pose_focus_hold_tests.rs"]
         mod pose_focus_hold_tests;
         #[path = "paint/retained/side_table_tests.rs"]

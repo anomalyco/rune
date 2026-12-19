@@ -496,6 +496,7 @@ impl RuntimeCore {
         self.paint.begin_frame();
         self.begin_exit_mask();
         let forced_off = hooks::paint::keep_off_once(&self.paint);
+        self.motion.sync_live_anim_source((sources & AnimSource::LIVE) != 0);
         let mut build_anim = hooks::paint::build(self);
         // Compensate drawn motion, leaving unrelated layout and growth springs alone.
         let mut chrome_projected = false;
@@ -735,7 +736,9 @@ impl RuntimeCore {
             hooks::paint::advance_keep_frame(&mut self.paint);
         }
         let prev_non_text_fill = self.motion.non_text_fill_animating();
+        self.motion.set_live_latched(live_animating);
         let motion_anim = self.step_motion(app, 0.0, aspect_snaps, self.commit.commits == 0 || aspect_snaps);
+        self.motion.set_live_latched(false);
         let retained_anim = hooks::paint::has_presenter(&self.paint) && hooks::paint::step_retained_present_after_motion(self);
         let extra = live_animating || live_size.layout_reads_moved || retained_anim;
         self.motion

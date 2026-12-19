@@ -81,10 +81,12 @@ fn viewport_or_ancestor_frame_moving(rt: &RuntimeCore, node_index: usize) -> boo
 /// scrollport cannot arm on this frame, avoiding doomed speculative overscan captures and
 /// `RetainedRetry` second passes.
 ///
-/// Because `step_motion` refreshes `motion.anim_sources()` after `build()`, this also reads the
-/// current frame's `live_size_springs` and moving `prop::FRAME` tracks on `node_index` or its
-/// ancestors (catching frame 1 of panel/layout springs without suppressing unrelated descendant or
-/// sibling tracks unless `close_ineligible_memo` was just evicted).
+/// `step_motion` syncs `AnimSource::LIVE` into `motion.anim_sources()` right before `build()`,
+/// while `AnimSource::TRACKS` is gated on `tracks_moving` so the exact settle frame never stays
+/// blocked on a prior-frame bit. Current-frame `live_size_springs` and moving `prop::FRAME` tracks
+/// on `node_index` or its ancestors are also checked directly (catching frame 1 of panel/layout
+/// springs without suppressing unrelated descendant or sibling tracks unless `close_ineligible_memo`
+/// was just evicted).
 #[inline]
 fn pose_arm_motion_blocks_open(
     rt: &RuntimeCore,
@@ -101,7 +103,7 @@ fn pose_arm_motion_blocks_open(
     {
         return true;
     }
-    let needed = if evicted_close_memo {
+    let needed = if evicted_close_memo && tracks_moving {
         IMMEDIATE_ARM_BLOCK_ANIM_SOURCES
     } else {
         AnimSource::LIVE
@@ -111,7 +113,8 @@ fn pose_arm_motion_blocks_open(
         return false;
     }
     let now_clock = rt.now_clock();
-    let chrome_fade = evicted_close_memo && (raw_sources & AnimSource::TRACKS) != 0 && {
+    let chrome_fade =
+        evicted_close_memo && tracks_moving && (raw_sources & AnimSource::TRACKS) != 0 && {
         let vp_id = rt.tree.nodes.get(node_index).map(|n| n.id);
         let armed_or_single = rt.paint.present.as_deref().and_then(|b| {
             let vp_id = vp_id?;

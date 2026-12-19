@@ -71,6 +71,7 @@ use super::*;
     /// as `build_anim`, `drawn_rect_wrote`, edge scroll, reports, or host keyboard insets) kept
     /// the last frame animating.
     non_text_fill_animating: bool,
+    live_latched: bool,
     #[doc(hidden)] pub loops: HashMap<NodeId, rune_motion::LoopTrack>,
     /// Shadows removed from a staying element that are still fading out on `P_SHADOWS[slot]`.
     #[doc(hidden)] pub retreating_shadows: HashMap<NodeId, Vec<RetreatingShadow>>,
@@ -160,6 +161,7 @@ impl MotionState {
             motion_needs_cause: false,
             has_secure_nodes: false,
             non_text_fill_animating: false,
+            live_latched: false,
             loops: HashMap::default(),
             retreating_shadows: HashMap::default(),
             loop_wake: None,
@@ -444,6 +446,20 @@ impl MotionState {
     #[inline]
     #[doc(hidden)] pub fn add_anim_sources(&mut self, bits: u16) {
         self.anim_sources |= bits;
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn set_live_latched(&mut self, live: bool) {
+        self.live_latched = live;
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn sync_live_anim_source(&mut self, live: bool) {
+        if self.live_latched || live {
+            self.anim_sources |= crate::runtime::AnimSource::LIVE;
+        } else {
+            self.anim_sources &= !crate::runtime::AnimSource::LIVE;
+        }
     }
 
     #[inline]
