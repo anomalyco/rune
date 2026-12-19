@@ -50,12 +50,12 @@ pub fn can_defer_ambient_loop_wake(rt: &RuntimeCore, now_clock: f64) -> bool {
     let Some(bridge) = rt.paint.present.as_deref() else {
         return false;
     };
-    if bridge.armed_pose_layer().is_none() {
+    if bridge.armed_pose_layer().is_none() || rt.bridge_ready_is_deferred_touch_pan(bridge) {
         return false;
     }
     let active_pose_scroll = rt.has_active_pose_scroll_gesture()
         || rt.touch_pan_active()
-        || (bridge.has_pending_pose_wheel() && !rt.bridge_ready_is_deferred_touch_pan(bridge));
+        || bridge.has_pending_pose_wheel();
     if !active_pose_scroll {
         return false;
     }

@@ -15,7 +15,7 @@ use crate::present::{
 use crate::runtime::AnimSource;
 use crate::{
     Color, Cx, Cycle, DotCycle, DotCycleDot, El, Env, GesturePhase, Runtime, ScrollSpec,
-    WheelEvent, col, el,
+    TouchPhase, WheelEvent, col, el,
 };
 
 const BG: Color = Color {
@@ -276,6 +276,63 @@ fn ambient_loop_wake_is_not_deferred_for_independent_present_without_scroll() {
         rt.core().can_pose_only_frame(),
         Err(PoseRejectReason::UnrelatedDirtyOrCommit),
         "due ambient loop_wake must resume immediately when no scroll motion is active"
+    );
+    rt.present_shutdown();
+}
+
+#[test]
+fn ambient_loop_wake_is_not_deferred_for_deferred_touch_pan_lift_while_coasting() {
+    let mut rt = make_survival_runtime(true, false);
+    let (due, _) = rt
+        .core()
+        .motion
+        .raw_loop_wake()
+        .expect("30 Hz DotCycle must arm raw_loop_wake");
+    assert!(due > 0.0);
+    assert!(!rt.core().motion.loops_active());
+
+    let _ = rt
+        .present_arm_pose_headless([240, 190])
+        .expect("retained scrollport must arm PoseOnly");
+
+    rt.touch(1, TouchPhase::Started, 100.0, 160.0, 0.00);
+    rt.touch(1, TouchPhase::Moved, 100.0, 140.0, 0.01);
+    rt.touch(1, TouchPhase::Moved, 100.0, 120.0, 0.02);
+    rt.touch(1, TouchPhase::Moved, 100.0, 100.0, 0.03);
+    rt.touch(1, TouchPhase::Moved, 100.0, 80.0, 0.04);
+    rt.touch(1, TouchPhase::Ended, 100.0, 80.0, 0.045);
+    rt.core_mut().motion.set_scroll_hold_wake(None);
+
+    assert!(
+        rt.core_mut().prepare_deferred_touch_coast_for_pose(),
+        "deferred touch-pan lift with fling velocity must arm coast with pending pan"
+    );
+    assert!(rt.core().touch_coast_animating());
+    assert!(rt.core().has_active_pose_scroll_gesture());
+    assert!(!rt.core().touch_pan_active());
+    {
+        let bridge = rt.core().paint.present.as_deref().unwrap();
+        assert!(bridge.has_pending_pose_wheel());
+        assert!(rt.core().bridge_ready_is_deferred_touch_pan(bridge));
+    }
+
+    rt.core_mut().clock = due + 0.01;
+    rt.core_mut().motion.add_anim_sources(AnimSource::LOOP);
+    assert!(
+        !super::guard::can_defer_ambient_loop_wake(rt.core(), due + 0.01),
+        "deferred touch-pan lift must not defer ambient loop_wake while touch_coast_animating() is true"
+    );
+    assert_eq!(
+        rt.core().can_pose_only_frame_with_touch_coast(),
+        Err(PoseRejectReason::UnrelatedDirtyOrCommit),
+        "due ambient loop_wake must not be deferred across a deferred touch-pan lift"
+    );
+
+    // Clearing the deferred-pan marker (as the next coast frame does) restores deferral eligibility.
+    rt.core_mut().paint.deferred_touch_coast_pan = None;
+    assert!(
+        super::guard::can_defer_ambient_loop_wake(rt.core(), due + 0.01),
+        "non-deferred touch coast inside the deferral window must remain eligible to defer"
     );
     rt.present_shutdown();
 }
