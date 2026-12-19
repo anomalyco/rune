@@ -182,7 +182,7 @@ impl WorkerRun {
         weak: &Weak<Shared>,
     ) {
         match ev {
-            BusEvent::Error(msg) => {
+            BusEvent::Error { message: msg, .. } => {
                 {
                     let mut s = lock(&ch.state);
                     s.error = Some(msg.clone());
@@ -300,7 +300,7 @@ impl WorkerRun {
                         if !downgraded { return None; }
                         while let Some(ev) = c.1.bus().pop() {
                             match ev {
-                                BusEvent::Error(err) => return Some(Err(err)),
+                                BusEvent::Error { message, .. } => return Some(Err(message)),
                                 BusEvent::Eos => { c.0.eos = true; return Some(Ok(())); }
                                 _ => {}
                             }

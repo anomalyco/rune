@@ -77,7 +77,7 @@ pub(super) struct DrmFormatCaps {
 ///   2. Legacy linear `video/x-raw(memory:DMABuf),format=(string){...}` when at least one video
 ///      fourcc supports `DRM_FORMAT_MOD_LINEAR`;
 ///   3. System-memory fallback `; video/x-raw,format=(string){NV12,BGRA,RGBA}`.
-pub(super) fn build_appsink_caps(import_formats: &[(u32, u64)], allow_dmabuf: bool) -> String {
+pub(crate) fn build_appsink_caps(import_formats: &[(u32, u64)], allow_dmabuf: bool) -> String {
     if !allow_dmabuf || import_formats.is_empty() {
         return VIDEO_APPSINK_CAPS.to_owned();
     }

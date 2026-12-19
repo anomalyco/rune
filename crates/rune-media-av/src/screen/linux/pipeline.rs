@@ -170,7 +170,7 @@ fn run_worker(
                     );
                     break 'capture;
                 }
-                BusEvent::Error(msg) => {
+                BusEvent::Error { message: msg, .. } => {
                     fail_if_active(&cancel, &state, ScreenCaptureError::Backend(msg));
                     break 'capture;
                 }
@@ -405,7 +405,7 @@ impl ScreenPipeline {
         if start_ret == GstStateChange::Failure {
             let mut msg = "failed to start GStreamer PipeWire capture pipeline".to_owned();
             while let Some(ev) = pipe.pop_bus() {
-                if let BusEvent::Error(err) = ev {
+                if let BusEvent::Error { message: err, .. } = ev {
                     msg = err;
                     break;
                 }
