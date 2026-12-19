@@ -24,7 +24,7 @@ pub enum PrunePolicy {
     /// Shared cache directory (Linux `$XDG_CACHE_HOME/rune/pipeline-cache`): keep the just-
     /// written file plus up to `max_bins - 1` most-recently-modified sibling `vk-*.bin` files,
     /// and prune foreign-PID `vk-*.tmp` files only once older than [`TMP_ORPHAN_AGE`].
-    #[cfg_attr(not(any(target_os = "linux", target_os = "macos", any(test, feature = "test-hooks"))), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos", target_os = "windows", any(test, feature = "test-hooks"))), allow(dead_code))]
     Shared { max_bins: usize },
 }
 

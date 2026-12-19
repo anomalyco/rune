@@ -1,13 +1,13 @@
 //! Live `wgpu::PipelineCache` handle management and background save thread for Android, Linux
 //! desktop (Vulkan), and macOS (`MTLBinaryArchive`).
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 use std::fs::{self, OpenOptions};
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 use std::io::Read;
 #[cfg(target_os = "macos")]
 use std::io::{self, Write};
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 use std::path::Path;
 #[cfg(target_os = "macos")]
 use std::path::PathBuf;
@@ -22,6 +22,18 @@ use super::fingerprint::{
 };
 #[cfg(not(target_os = "macos"))]
 use super::sync_cache_payload_with_prefix;
+
+#[cfg(not(target_os = "macos"))]
+const fn tier_file_prefix(tier: VulkanCacheTier) -> &'static str {
+    if cfg!(target_os = "windows") {
+        match tier {
+            VulkanCacheTier::Uber => super::DX12_UBER_FILE_PREFIX,
+            VulkanCacheTier::Auxiliary => super::DX12_FILE_PREFIX,
+        }
+    } else {
+        tier.file_prefix()
+    }
+}
 #[cfg(target_os = "macos")]
 use super::PrunePolicy;
 use super::{
@@ -33,11 +45,11 @@ use super::{
 
 #[cfg(target_os = "macos")]
 const METAL_BYTES_MAGIC: &[u8; 8] = b"RUNEMPC1";
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 const METAL_DIRECT_MAGIC: &[u8; 8] = b"RUNEMPF1";
 #[cfg(target_os = "macos")]
 const METAL_EPOCH_PROBE_MAGIC: &[u8; 8] = b"RUNEMPE1";
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 const METAL_SIDECAR_LEN: usize = 8 + 32 + 8 + 32;
 #[cfg(target_os = "macos")]
 static NEXT_METAL_CACHE_ID: AtomicU64 = AtomicU64::new(1);
@@ -118,7 +130,7 @@ fn metal_archive_path(dir: &Path, key: &[u8; 32]) -> PathBuf {
 /// Parses an 80-byte `RUNEMPF1` sidecar payload into `(metal_key, raw_len)`.
 ///
 /// Rejects malformed length, bad magic, an all-zero `metal_key`, or an out-of-bounds `raw_len`.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 fn parse_metal_direct_sidecar(payload: &[u8]) -> Option<(&[u8; 32], u64)> {
     if payload.len() != METAL_SIDECAR_LEN || !payload.starts_with(METAL_DIRECT_MAGIC) {
         return None;
@@ -140,7 +152,7 @@ fn parse_metal_direct_sidecar(payload: &[u8]) -> Option<(&[u8; 32], u64)> {
 ///
 /// `MTLBinaryArchive` validates full binary integrity when opening the URL, and `fallback: true`
 /// recovers cleanly to an empty archive if on-disk bytes were corrupted.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 fn verify_direct_metalar(path: &Path, metal_key: &[u8; 32], expected_len: u64) -> bool {
     use std::os::unix::fs::OpenOptionsExt;
     if metal_key.iter().all(|&b| b == 0)
@@ -449,7 +461,7 @@ impl DeviceDiskCache {
             return None;
         }
         let info = adapter.get_info();
-        let expected_backend = if cfg!(target_os = "macos") { rune_gpu::Backend::Metal } else { rune_gpu::Backend::Vulkan };
+        let expected_backend = if cfg!(target_os = "macos") { rune_gpu::Backend::Metal } else if cfg!(target_os = "windows") { rune_gpu::Backend::Dx12 } else { rune_gpu::Backend::Vulkan };
         if info.backend != expected_backend || !device.features().contains(rune_gpu::Features::PIPELINE_CACHE) {
             return None;
         }
@@ -522,7 +534,7 @@ impl DeviceDiskCache {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let prefix = tier.file_prefix();
+            let prefix = tier_file_prefix(tier);
             let loaded = platform_cache_dir().and_then(|dir| {
                 read_cache_file(&cache_file_path_in_dir_with_prefix(&dir, prefix, key), key)
             });
@@ -735,7 +747,7 @@ impl DeviceDiskCache {
                                 sync_metal_cache_payload(&thread_dir, &key, &bytes, policy, &coordinator)
                             }
                             #[cfg(not(target_os = "macos"))]
-                            { sync_cache_payload_with_prefix(&thread_dir, tier.file_prefix(), &key, &bytes, policy, &coordinator) }
+                            { sync_cache_payload_with_prefix(&thread_dir, tier_file_prefix(tier), &key, &bytes, policy, &coordinator) }
                         }
                         None => SyncOutcome::Failed,
                     };
@@ -759,6 +771,6 @@ impl DeviceDiskCache {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "runtime_tests.rs"]
 mod tests;

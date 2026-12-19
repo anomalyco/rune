@@ -487,7 +487,7 @@ use super::*;
             shadow.presented(transactional);
         }
         renderer.warm_effects(&gpu.device);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         crate::render::flush_pipeline_cache_async(&gpu.device);
         let damage = present_rect.as_deref().map(|rects| {
             if l.damage.synthetic_present && whole_why.is_none() {

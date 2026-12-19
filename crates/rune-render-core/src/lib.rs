@@ -388,7 +388,7 @@ pub use pass::SplitFailure;
 pub use pass::blit::should_prefer_blit as should_prefer_backdrop_blit;
 #[cfg(target_arch = "wasm32")]
 pub use pipelines::cache::evict_by_id;
-#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub use pipelines::cache::flush_pipeline_cache_async;
 #[cfg(any(target_arch = "wasm32", test, feature = "test-hooks"))]
 pub use pipelines::cache::without_cache as without_pipeline_cache;
@@ -410,7 +410,7 @@ pub use residency::{
 };
 pub use scaled::{EffectSlot, ScaledPaint, ScaledPaintParts, SubtreeCapture, effect_slots_in};
 pub use shader_check::{ShaderError, ShaderErrorKind};
-#[cfg(any(target_os = "android", target_os = "linux"))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "windows"))]
 pub use uber_wgsl::{vulkan_shader_fingerprint, vulkan_uber_shader_fingerprint};
 #[doc(hidden)]
 pub use upload::UploadPrefixProof;

@@ -231,6 +231,12 @@ pub struct D3D12_FEATURE_DATA_D3D12_OPTIONS {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
+pub struct D3D12_FEATURE_DATA_SHADER_CACHE {
+    pub SupportFlags: D3D12_SHADER_CACHE_SUPPORT_FLAGS,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
 pub struct D3D12_FEATURE_DATA_D3D12_OPTIONS3 {
     pub CopyQueueTimestampQueriesSupported: BOOL,
     pub CastingFullyTypedFormatSupported: BOOL,

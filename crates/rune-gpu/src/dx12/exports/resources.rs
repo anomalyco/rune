@@ -18,8 +18,8 @@ use super::super::command::Dx12QuerySet;
 use super::super::descriptor_heap::DescriptorHeaps;
 use super::super::device::{Dx12Counters, Dx12Live};
 use super::super::pipeline::{
-    Dx12BindGroup, Dx12BindGroupLayout, Dx12ComputePipeline, Dx12PipelineLayout,
-    Dx12RenderPipeline,
+    Dx12BindGroup, Dx12BindGroupLayout, Dx12ComputePipeline, Dx12PipelineCache,
+    Dx12PipelineLayout, Dx12RenderPipeline,
 };
 use super::super::readback::{Dx12OwnedBufferView, Dx12OwnedBufferViewMut};
 use super::super::shader::Dx12ShaderModule;
@@ -525,14 +525,24 @@ impl ShaderModule {
     }
 }
 
-/// DX12 does not advertise `Features::PIPELINE_CACHE`; kept as a zero-size stub for API parity.
-#[derive(Clone, Debug, Default)]
-pub struct PipelineCache;
+/// Persistent DX12 pipeline cache backed by `ID3D12PipelineLibrary` when supported.
+#[derive(Clone, Default)]
+pub struct PipelineCache {
+    pub(crate) raw: Option<Arc<Dx12PipelineCache>>,
+}
+
+impl fmt::Debug for PipelineCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Dx12ExportPipelineCache")
+            .field("valid", &self.raw.is_some())
+            .finish()
+    }
+}
 
 impl PipelineCache {
     #[must_use]
     pub fn get_data(&self) -> Option<Vec<u8>> {
-        None
+        self.raw.as_deref().and_then(Dx12PipelineCache::get_data)
     }
 }
 

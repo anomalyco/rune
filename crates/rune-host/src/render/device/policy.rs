@@ -371,7 +371,7 @@ pub fn set_gpu_experimental_features(features: rune_gpu::ExperimentalFeatures) {
 }
 
 fn invalidate_prewarm_for_pipeline_cache() {
-    #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
     {
         use super::super::pipelines::vulkan_cache::{EnvOverride, parse_env_override};
         static OVERRIDE: std::sync::OnceLock<EnvOverride> = std::sync::OnceLock::new();

@@ -3,15 +3,15 @@
 //! compile borrows, external clone pinning, dirty tracking, asynchronous flushing, and
 //! idle-rest/park release for [`DevicePipelineCache`].
 
-#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
 use std::sync::Arc;
 
-#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
 use super::super::vulkan_cache::{
     AcquireMode, DeviceDiskCache, DiskReleaseAction, InstallReopenedResult, SaveCoordinator,
     VulkanCacheTier, VulkanDiskCaches,
 };
-#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
 use super::{CacheHandle, DevicePipelineCache, for_device};
 
 /// RAII borrow guard for an internal render pipeline compilation against a device's persistent
@@ -20,7 +20,7 @@ use super::{CacheHandle, DevicePipelineCache, for_device};
 /// `clear_for_park()` cannot detach the driver cache mid-compile.
 pub struct PipelineCacheGuard {
     cache: rune_gpu::PipelineCache,
-    #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
     coordinator: Arc<SaveCoordinator>,
 }
 
@@ -34,21 +34,21 @@ impl std::ops::Deref for PipelineCacheGuard {
 
 impl Drop for PipelineCacheGuard {
     fn drop(&mut self) {
-        #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
         self.coordinator.end_borrow();
     }
 }
 
-#[cfg(any(target_os = "android", target_os = "linux"))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "windows"))]
 const ACTIVE_TIERS: [VulkanCacheTier; 2] = [VulkanCacheTier::Uber, VulkanCacheTier::Auxiliary];
 
 #[cfg(target_os = "macos")]
 const ACTIVE_TIERS: [VulkanCacheTier; 1] = [VulkanCacheTier::Auxiliary];
 
-#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
 impl DevicePipelineCache {
     pub(super) fn install_disk_caches(&self, caches: VulkanDiskCaches) {
-        #[cfg(any(target_os = "android", target_os = "linux"))]
+        #[cfg(any(target_os = "android", target_os = "linux", target_os = "windows"))]
         drop(self.write(|s| std::mem::replace(&mut s.disk_caches, caches)));
         #[cfg(target_os = "macos")]
         {
@@ -67,7 +67,7 @@ impl DevicePipelineCache {
         tier: VulkanCacheTier,
         f: impl FnOnce(Option<&DeviceDiskCache>) -> R,
     ) -> Option<R> {
-        #[cfg(any(target_os = "android", target_os = "linux"))]
+        #[cfg(any(target_os = "android", target_os = "linux", target_os = "windows"))]
         {
             self.read(|store| f(store.disk_caches.get(tier)))
         }
@@ -90,7 +90,7 @@ impl DevicePipelineCache {
         tier: VulkanCacheTier,
         f: impl FnOnce(Option<&mut DeviceDiskCache>) -> R,
     ) -> Option<R> {
-        #[cfg(any(target_os = "android", target_os = "linux"))]
+        #[cfg(any(target_os = "android", target_os = "linux", target_os = "windows"))]
         {
             self.write(|store| f(store.disk_caches.get_mut(tier)))
         }
@@ -109,7 +109,7 @@ impl DevicePipelineCache {
     }
 }
 
-#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn flush_disk_cache_async(
     cache: &CacheHandle,
     tier: VulkanCacheTier,
@@ -147,7 +147,7 @@ fn flush_disk_cache_async(
     );
 }
 
-#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn acquire_disk_cache(
     device: &rune_gpu::Device,
     tier: VulkanCacheTier,
@@ -190,7 +190,7 @@ fn acquire_disk_cache(
     }
 }
 
-#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
 impl DevicePipelineCache {
     /// Releases each persistent `wgpu::PipelineCache` handle (uber and auxiliary independently on
     /// Vulkan; single archive on macOS) once flushed to disk so idle or parked processes do not
@@ -232,12 +232,12 @@ impl DevicePipelineCache {
 /// Borrows the device's persistent auxiliary `wgpu::PipelineCache` (`vk-*.bin` on Vulkan, single
 /// Metal archive on macOS) for secondary, pinned, or effect pipeline compilation.
 pub fn borrow_pipeline_cache(device: &rune_gpu::Device) -> Option<PipelineCacheGuard> {
-    #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
     {
         acquire_disk_cache(device, VulkanCacheTier::Auxiliary, AcquireMode::InternalBorrow)
             .map(|(cache, coordinator)| PipelineCacheGuard { cache, coordinator })
     }
-    #[cfg(not(any(target_os = "android", target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         let _ = device;
         None
@@ -248,12 +248,12 @@ pub fn borrow_pipeline_cache(device: &rune_gpu::Device) -> Option<PipelineCacheG
 /// falling back cleanly to the single Metal archive on macOS) for Classic/Windfoil uber and
 /// `FillPass` pipeline compilation.
 pub fn borrow_uber_pipeline_cache(device: &rune_gpu::Device) -> Option<PipelineCacheGuard> {
-    #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
     {
         acquire_disk_cache(device, VulkanCacheTier::Uber, AcquireMode::InternalBorrow)
             .map(|(cache, coordinator)| PipelineCacheGuard { cache, coordinator })
     }
-    #[cfg(not(any(target_os = "android", target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         let _ = device;
         None
@@ -264,19 +264,19 @@ pub fn borrow_uber_pipeline_cache(device: &rune_gpu::Device) -> Option<PipelineC
 /// external callers (`Gpu::pipeline_cache`, `Frame::pipeline_cache`), pinning the store's handle
 /// open so `give_back()` does not detach while companion renderers still compile into the clone.
 pub fn wgpu_pipeline_cache(device: &rune_gpu::Device) -> Option<rune_gpu::PipelineCache> {
-    #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
     {
         acquire_disk_cache(device, VulkanCacheTier::Auxiliary, AcquireMode::ExternalPin)
             .map(|(cache, _)| cache)
     }
-    #[cfg(not(any(target_os = "android", target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         let _ = device;
         None
     }
 }
 
-#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn note_tier_compiled(device: &rune_gpu::Device, tier: VulkanCacheTier) {
     if let Some(cache) = for_device(device) {
         cache.read_disk_cache(tier, |dc| {
@@ -289,24 +289,24 @@ fn note_tier_compiled(device: &rune_gpu::Device, tier: VulkanCacheTier) {
 
 /// Marks that a new auxiliary render pipeline was created against `device`'s persistent cache.
 pub fn note_pipeline_compiled(device: &rune_gpu::Device) {
-    #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
     note_tier_compiled(device, VulkanCacheTier::Auxiliary);
-    #[cfg(not(any(target_os = "android", target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows")))]
     let _ = device;
 }
 
 /// Marks that a new uber or `FillPass` render pipeline was created against `device`'s uber cache.
 pub fn note_uber_pipeline_compiled(device: &rune_gpu::Device) {
-    #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
     note_tier_compiled(device, VulkanCacheTier::Uber);
-    #[cfg(not(any(target_os = "android", target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows")))]
     let _ = device;
 }
 
 /// Schedules single-flight asynchronous saves of every dirty persistent `PipelineCache` tier on
 /// `device` (both `uber` and `aux` independently on Android/Linux Vulkan; Metal archive on macOS).
 pub fn flush_pipeline_cache_async(device: &rune_gpu::Device) {
-    #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
     if let Some(cache) = for_device(device) {
         for tier in ACTIVE_TIERS {
             if let Some((key, coordinator)) = cache
@@ -323,14 +323,14 @@ pub fn flush_pipeline_cache_async(device: &rune_gpu::Device) {
             }
         }
     }
-    #[cfg(not(any(target_os = "android", target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows")))]
     let _ = device;
 }
 
 /// Returns `true` when `device` has a persistent `wgpu::PipelineCache` initialized from a
 /// genuinely non-empty loaded disk blob (not a freshly created empty cache).
 pub(crate) fn has_loaded_disk_cache(device: &rune_gpu::Device) -> bool {
-    #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
     {
         let Some(cache) = for_device(device) else {
             return false;
@@ -341,7 +341,7 @@ pub(crate) fn has_loaded_disk_cache(device: &rune_gpu::Device) -> bool {
                 .unwrap_or(false)
         })
     }
-    #[cfg(not(any(target_os = "android", target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         let _ = device;
         false

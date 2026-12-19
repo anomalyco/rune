@@ -487,7 +487,7 @@ use crate::frame::host_step::{
             renderer.warm_element_shaders(&gpu.device);
         } else {
             renderer.warm_effects(&gpu.device);
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
             crate::render::flush_pipeline_cache_async(&gpu.device);
         }
     }

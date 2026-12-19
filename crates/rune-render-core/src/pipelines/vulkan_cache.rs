@@ -55,24 +55,24 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub mod coordinator;
-#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub mod fingerprint;
-#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub mod runtime;
 pub mod storage;
 
 pub use coordinator::SaveCoordinator;
-#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", any(test, feature = "test-hooks")))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows", any(test, feature = "test-hooks")))]
 pub use coordinator::{
     BeginSpawn, CacheHandleEffect, CacheHandleEvent, CacheHandleState, FinishSpawnAction,
     FinishStep, ReleaseDecision, step_cache_handle,
 };
-#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub use runtime::{
     AcquireMode, DeviceDiskCache, DiskReleaseAction, InstallReopenedResult, SaveCoordinators,
     VulkanDiskCaches,
 };
-#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", any(test, feature = "test-hooks")))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos", target_os = "windows", any(test, feature = "test-hooks")))]
 pub use storage::{
     PrunePolicy, SyncOutcome, read_cache_file, sync_cache_payload, sync_cache_payload_with_prefix,
 };
@@ -114,6 +114,18 @@ pub const MACOS_CACHE_SUBDIR: &str = "pipeline-cache";
 #[cfg(any(target_os = "macos", any(test, feature = "test-hooks")))]
 pub const MACOS_MAX_CACHE_FILES: usize = 8;
 
+/// App directory segment under `%LOCALAPPDATA%` on Windows.
+#[cfg(any(target_os = "windows", any(test, feature = "test-hooks")))]
+pub const WINDOWS_CACHE_APP_DIR: &str = "rune";
+
+/// Subdirectory under `%LOCALAPPDATA%\rune` on Windows.
+#[cfg(any(target_os = "windows", any(test, feature = "test-hooks")))]
+pub const WINDOWS_CACHE_SUBDIR: &str = "pipeline-cache";
+
+/// Maximum `dx-*.bin` / `dxu-*.bin` cache files retained per tier in Windows's shared cache directory.
+#[cfg(any(target_os = "windows", any(test, feature = "test-hooks")))]
+pub const WINDOWS_MAX_CACHE_FILES: usize = 8;
+
 /// Filename prefix for persisted Vulkan auxiliary pipeline cache files (`vk-<16 hex>.bin`).
 pub const VULKAN_FILE_PREFIX: &str = "vk-";
 
@@ -146,6 +158,11 @@ impl VulkanCacheTier {
     pub const fn cache_label(self) -> &'static str {
         if cfg!(target_os = "macos") {
             "rune-mtl-pipeline-cache"
+        } else if cfg!(target_os = "windows") {
+            match self {
+                Self::Uber => "rune-dxu-pipeline-cache",
+                Self::Auxiliary => "rune-dx-pipeline-cache",
+            }
         } else {
             match self {
                 Self::Uber => "rune-vku-pipeline-cache",
@@ -159,6 +176,11 @@ impl VulkanCacheTier {
     pub const fn save_thread_name(self) -> &'static str {
         if cfg!(target_os = "macos") {
             "rune-mtl-cache-save"
+        } else if cfg!(target_os = "windows") {
+            match self {
+                Self::Uber => "rune-dxu-cache-save",
+                Self::Auxiliary => "rune-dx-cache-save",
+            }
         } else {
             match self {
                 Self::Uber => "rune-vku-cache-save",
@@ -170,6 +192,14 @@ impl VulkanCacheTier {
 
 /// Filename prefix for persisted macOS Metal binary archive cache files (`mtl-<16 hex>.bin`).
 pub const METAL_FILE_PREFIX: &str = "mtl-";
+
+/// Filename prefix for persisted Windows DX12 auxiliary pipeline cache files (`dx-<16 hex>.bin`).
+pub const DX12_FILE_PREFIX: &str = "dx-";
+
+/// Filename prefix for persisted Windows DX12 uber pipeline cache files (`dxu-<16 hex>.bin`).
+///
+/// Prefix-disjoint from [`DX12_FILE_PREFIX`] (`"dx-"`) so per-tier pruning never collides.
+pub const DX12_UBER_FILE_PREFIX: &str = "dxu-";
 
 /// Minimum age before a foreign-PID `vk-*.tmp` file in a shared cache directory is considered
 /// orphaned and pruned (avoids racing a concurrent Rune process mid-write).
@@ -333,6 +363,16 @@ pub fn resolve_macos_cache_dir(home: Option<&str>) -> Option<PathBuf> {
     })
 }
 
+/// Resolves the Windows DX12 pipeline cache directory (`%LOCALAPPDATA%\rune\pipeline-cache`)
+/// when `LOCALAPPDATA` is non-empty, absolute, and free of embedded NUL bytes; otherwise `None`.
+#[cfg(any(target_os = "windows", any(test, feature = "test-hooks")))]
+pub fn resolve_windows_cache_dir(local_app_data: Option<&str>) -> Option<PathBuf> {
+    local_app_data.and_then(validate_cache_dir).map(|mut dir| {
+        dir.extend([WINDOWS_CACHE_APP_DIR, WINDOWS_CACHE_SUBDIR]);
+        dir
+    })
+}
+
 /// Three-state override parsed from `RUNE_PIPELINE_CACHE`.
 ///
 /// - `"1" | "true" | "on" | "yes"` (case-insensitive): [`Self::ForceOn`] — forces Rune's
@@ -437,7 +477,7 @@ pub fn should_open_disk_cache(
 /// Hashes an executable path's raw OS bytes into a fixed-length hex app identity for shared
 /// cache directories (Linux and macOS) so distinct Rune apps do not overwrite each other's cache
 /// files.
-#[cfg(any(target_os = "linux", target_os = "macos", any(test, feature = "test-hooks")))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", any(test, feature = "test-hooks")))]
 pub fn app_identity_from_exe_path(path: &Path) -> Option<String> {
     let bytes = path.as_os_str().as_encoded_bytes();
     (!bytes.is_empty()).then(|| rune_core::blake3::hash(bytes).to_hex().as_str().to_owned())

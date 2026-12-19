@@ -85,7 +85,7 @@ impl Default for Store {
             element_shader_pipelines: Default::default(),
             element_shader_failed: Default::default(),
             element_shader_watchers: Vec::new(),
-            #[cfg(any(target_os = "android", target_os = "linux"))]
+            #[cfg(any(target_os = "android", target_os = "linux", target_os = "windows"))]
             disk_caches: Default::default(),
             gauge: rune_gpu::wgpu_cpu_lease(),
         }
@@ -249,7 +249,7 @@ impl Store {
             + self.backdrop_blur_base.entries.len()
             + usize::from(self.element_shader_base.is_some());
 
-        #[cfg(any(target_os = "android", target_os = "linux"))]
+        #[cfg(any(target_os = "android", target_os = "linux", target_os = "windows"))]
         let disk_cache_bytes = [self.disk_caches.uber.as_ref(), self.disk_caches.aux.as_ref()]
             .into_iter()
             .flatten()
@@ -262,7 +262,7 @@ impl Store {
                 };
                 acc.saturating_add(bytes)
             });
-        #[cfg(not(any(target_os = "android", target_os = "linux")))]
+        #[cfg(not(any(target_os = "android", target_os = "linux", target_os = "windows")))]
         let disk_cache_bytes = 0usize;
 
         device_base
