@@ -402,9 +402,9 @@ impl<S> Cx<S> {
     #[inline(always)]
     pub fn absorb<T>(&mut self, other: Cx<T>) { self.core.absorb(other.core); }
 
-    /// Whether the native accessibility adapter has activated this surface's accessibility tree.
-    /// Check before building accessibility-only proxy elements. Reads are automatically tracked
-    /// inside `memo`, and the view rebuilds when the active state changes.
+    /// Whether accessibility is active (native adapter attached, or always `true` on `wasm32`,
+    /// matching `Tx::assistive_technology`). Check before building accessibility-only proxy
+    /// elements. Reads are tracked inside `memo`, and the view rebuilds when the state changes.
     #[inline(always)]
     pub fn a11y_active(&self) -> bool { self.core.a11y_active() }
 

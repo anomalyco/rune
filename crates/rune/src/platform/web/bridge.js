@@ -707,6 +707,10 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         preserveHostFocus: phfEnabled, runeFocused: false, priorHostFocus: null,
         pendingHostTabDir: null, pendingHostTabGen: 0, pendingHostTabTimer: 0,
         tabExiting: false, suppressTabEnter: false, tabExitRestoreTimer: 0, tabExitSavedInert: null };
+    h.live = {
+        polite: createLiveRegion('polite', h.a11y),
+        assertive: createLiveRegion('assertive', h.a11y),
+    };
     if (!embedded && !ctEnabled && typeof document !== 'undefined' && document?.documentElement) {
         const existingLang = document.documentElement.getAttribute('lang');
         if (!existingLang || !existingLang.trim()) {
@@ -6001,28 +6005,62 @@ export function focusA11y(h, json) {
     h.focusFieldKey = focusFieldKey;
 }
 
-// `Tx::announce`: two live regions in the mirror, polite and assertive, made the first time
-// something is said (a region must be in the page before its text changes for a reader to say
-// it). The words go in on the next frame, after the region is emptied, so the same words said
-// twice are said twice.
+const LIVE_REGION_STYLE = 'position:absolute;width:1px;height:1px;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;';
+
+function attachLiveRegion(el, a11y) {
+    if (!a11y || el.parentNode || el.parentElement) return;
+    const parent = a11y.parentNode ?? a11y.parentElement;
+    if (typeof parent?.insertBefore === 'function') parent.insertBefore(el, a11y);
+}
+
+function createLiveRegion(kind, a11y) {
+    const el = document.createElement('div');
+    el.setAttribute('aria-live', kind);
+    el.setAttribute('aria-atomic', 'true');
+    el.setAttribute('aria-relevant', 'additions text');
+    el.setAttribute('role', kind === 'assertive' ? 'alert' : 'status');
+    el.style.cssText = LIVE_REGION_STYLE;
+    el._livePending = [];
+    el._liveScheduled = false;
+    el._liveRaf = 0;
+    el._liveSeq = 0;
+    attachLiveRegion(el, a11y);
+    return el;
+}
+
+// `Tx::announce`: two live regions (polite and assertive) pre-mounted inside `mount()` so screen
+// readers observe the very first announcement. Same-frame calls in the same lane queue and join
+// on a single next-frame flush instead of clobbering earlier messages, while emptying the region
+// before the frame lets identical consecutive announcements re-announce.
 export function announceA11y(h, text, assertive) {
     if (h.disposed) return;
+    const trimmed = typeof text === 'string' ? text.trim() : '';
+    if (!trimmed) return;
     h.live ??= {};
     const kind = assertive ? 'assertive' : 'polite';
     let el = h.live[kind];
     if (!el) {
-        el = document.createElement('div');
-        el.setAttribute('aria-live', kind);
-        el.setAttribute('aria-atomic', 'true');
-        el.setAttribute('aria-relevant', 'additions text');
-        el.setAttribute('role', assertive ? 'alert' : 'status');
-        el.style.cssText = 'position:absolute;width:1px;height:1px;margin:-1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;';
-        (h.a11y.parentNode ?? h.a11y.parentElement)?.insertBefore(el, h.a11y);
+        el = createLiveRegion(kind, h.a11y);
         h.live[kind] = el;
+    } else {
+        attachLiveRegion(el, h.a11y);
     }
+    const pending = (el._livePending ??= []);
+    pending.push(trimmed);
+    if (el._liveScheduled) return;
+    el._liveScheduled = true;
     const seq = (el._liveSeq = (el._liveSeq || 0) + 1);
     el.textContent = '';
-    requestAnimationFrame(() => { if (!h.disposed && el._liveSeq === seq) el.textContent = text; });
+    el._liveRaf = requestAnimationFrame(() => {
+        el._liveScheduled = false;
+        el._liveRaf = 0;
+        if (h.disposed || el._liveSeq !== seq) return;
+        const items = el._livePending?.splice(0) ?? [];
+        if (items.length === 0) return;
+        el.textContent = items.length === 1
+            ? items[0]
+            : items.map((s, i) => (i + 1 < items.length ? s.replace(/\.+$/, '') : s)).filter(Boolean).join('. ');
+    });
 }
 
 const writeTelemetryOut = (tel, out) => {
@@ -8031,8 +8069,15 @@ export function destroy(h) {
     h.canvasObserver?.disconnect();
     h.canvasObserver = null;
     if (h.live) {
-        h.live.polite?.remove();
-        h.live.assertive?.remove();
+        for (const el of [h.live.polite, h.live.assertive]) {
+            if (!el) continue;
+            el._liveSeq = (el._liveSeq || 0) + 1;
+            el._liveScheduled = false;
+            if (el._liveRaf && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(el._liveRaf);
+            el._liveRaf = 0;
+            if (Array.isArray(el._livePending)) el._livePending.length = 0;
+            el.remove();
+        }
         h.live = null;
     }
     if (h.pick) {
