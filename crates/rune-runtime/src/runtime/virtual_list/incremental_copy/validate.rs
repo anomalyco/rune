@@ -22,6 +22,13 @@ impl RuntimeCore {
         let Some(v) = self.commit.virtuals.get(st.list_path.as_ref()) else {
             return Err(SelectionCopyInvalidated::VirtualKeysChanged);
         };
+        if st.has(VirtualSpanState::FLAG_UNHYDRATED) {
+            return (self.commit.commits == st.last_validated_commit
+                && v.keys_gen() == st.keys_hash
+                && st.cached_r0 + st.total_rows <= v.logical_item_count())
+                .then_some(())
+                .ok_or(SelectionCopyInvalidated::VirtualKeysChanged);
+        }
         if self.commit.commits == st.last_validated_commit {
             return (st.cached_r0 + st.total_rows <= v.keys.len())
                 .then_some(())
@@ -35,7 +42,7 @@ impl RuntimeCore {
         if r0 > r1
             || r1 - r0 + 1 != st.total_rows
             || (!first_in_list && r0 != 0)
-            || (!last_in_list && r1 + 1 != v.keys.len())
+            || (!last_in_list && r1 + 1 != v.logical_item_count())
             || v.hash_keys_range(r0..=r1) != st.keys_hash
         {
             return Err(SelectionCopyInvalidated::VirtualKeysChanged);
@@ -70,7 +77,12 @@ impl RuntimeCore {
                 let Some(v) = self.commit.virtuals.get(seg.list_path.as_ref()) else {
                     return Err(SelectionCopyInvalidated::VirtualKeysChanged);
                 };
-                if seg.cached_r0 + seg.total_rows > v.keys.len() {
+                let ok = if seg.unhydrated {
+                    v.keys_gen() == seg.keys_hash && seg.cached_r0 + seg.total_rows <= v.logical_item_count()
+                } else {
+                    seg.cached_r0 + seg.total_rows <= v.keys.len()
+                };
+                if !ok {
                     return Err(SelectionCopyInvalidated::VirtualKeysChanged);
                 }
             }
@@ -78,6 +90,9 @@ impl RuntimeCore {
         }
         let single_seg = st.segments.len() == 1;
         for seg in &mut st.segments {
+            if seg.unhydrated {
+                return Err(SelectionCopyInvalidated::VirtualKeysChanged);
+            }
             let Some(v) = self.commit.virtuals.get(seg.list_path.as_ref()) else {
                 return Err(SelectionCopyInvalidated::VirtualKeysChanged);
             };
@@ -87,7 +102,7 @@ impl RuntimeCore {
             if r0 > r1
                 || r1 - r0 + 1 != seg.total_rows
                 || (!seg.first_in_list && r0 != 0)
-                || (!seg.last_in_list && r1 + 1 != v.keys.len())
+                || (!seg.last_in_list && r1 + 1 != v.logical_item_count())
                 || v.hash_keys_range(r0..=r1) != seg.keys_hash
             {
                 return Err(SelectionCopyInvalidated::VirtualKeysChanged);

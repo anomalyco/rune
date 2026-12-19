@@ -144,8 +144,7 @@ impl RuntimeCore {
                 }
             } else {
                 prev_mounted = None;
-                let row_key = &v.keys[r];
-                let capped = if v.selection.pins.has_text_row(row_key) {
+                let capped = if let Some(row_key) = v.keys.get(r).filter(|rk| v.selection.pins.has_text_row(rk)) {
                     push_offscreen_texts(
                         v.selection.pins.texts().iter().filter(|t| &t.row_key == row_key),
                         &st.group_path,
@@ -454,8 +453,7 @@ impl RuntimeCore {
                         }
                     } else {
                         prev_mounted = None;
-                        let row_key = &v.keys[r];
-                        if v.selection.pins.has_text_row(row_key) {
+                        if let Some(row_key) = v.keys.get(r).filter(|rk| v.selection.pins.has_text_row(rk)) {
                             if push_offscreen_texts(
                                 v.selection.pins.texts().iter().filter(|t| &t.row_key == row_key),
                                 &st.group_path,

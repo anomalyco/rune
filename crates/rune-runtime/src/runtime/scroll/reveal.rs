@@ -709,12 +709,14 @@ impl RuntimeCore {
             if list.horizontal && !allow_horizontal {
                 continue;
             }
-            let direct = list.index_of(key).is_some()
-                || key.rmatch_indices('/').any(|(at, _)| {
+            let exact = list.index_of(key).is_some();
+            let scoped = !exact
+                && !list.has_unhydrated_prefix()
+                && key.rmatch_indices('/').any(|(at, _)| {
                     let (prefix, row_key) = (&key[..at], &key[at + 1..]);
                     list_matches_scope(path, prefix) && row_index(list, row_key).is_some()
                 });
-            if direct {
+            if exact || scoped {
                 best_match = Some(best_match.map_or(idx, |b| b.min(idx)));
             }
         }

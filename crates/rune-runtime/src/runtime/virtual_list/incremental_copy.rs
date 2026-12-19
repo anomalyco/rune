@@ -151,6 +151,7 @@ impl VirtualSpanState {
     const FLAG_LAST_IN_LIST: u8 = 1 << 1;
     const FLAG_ROW_LIMIT: u8 = 1 << 2;
     const FLAG_BYTE_LIMIT: u8 = 1 << 3;
+    const FLAG_UNHYDRATED: u8 = 1 << 4;
     #[inline] fn has(&self, bit: u8) -> bool { self.flags & bit != 0 }
     #[inline] fn set(&mut self, bit: u8) { self.flags |= bit; }
     fn progress(&self) -> SelectionCopyProgress {
@@ -175,6 +176,7 @@ struct ListSpanSegment {
     cached_r0: usize,
     first_in_list: bool,
     last_in_list: bool,
+    unhydrated: bool,
 }
 
 struct MultiVirtualSpanState {
@@ -348,15 +350,22 @@ impl RuntimeCore {
             let (list_path, _, r0, r1) = crossed.into_iter().next().unwrap();
             if let Some(v) = self.commit.virtuals.get(&list_path)
                 && r0 <= r1
-                && r1 < v.keys.len()
+                && r1 < v.logical_item_count()
             {
+                let unhydrated = r1 >= v.keys.len();
+                let (first_row_key, last_row_key, keys_hash) = if unhydrated {
+                    (Box::default(), Box::default(), v.keys_gen())
+                } else {
+                    (v.keys[r0].as_str().into(), v.keys[r1].as_str().into(), v.hash_keys_range(r0..=r1))
+                };
                 let flags = (u8::from(self.virtual_end_of(first_end, 0).is_some_and(|e| e.list_path == list_path)) * VirtualSpanState::FLAG_FIRST_IN_LIST)
-                    | (u8::from(self.virtual_end_of(last_end, 0).is_some_and(|e| e.list_path == list_path)) * VirtualSpanState::FLAG_LAST_IN_LIST);
+                    | (u8::from(self.virtual_end_of(last_end, 0).is_some_and(|e| e.list_path == list_path)) * VirtualSpanState::FLAG_LAST_IN_LIST)
+                    | (u8::from(unhydrated) * VirtualSpanState::FLAG_UNHYDRATED);
                 JobMode::VirtualSpan(Box::new(VirtualSpanState {
-                    first_row_key: v.keys[r0].as_str().into(),
-                    last_row_key: v.keys[r1].as_str().into(),
+                    first_row_key,
+                    last_row_key,
                     total_rows: r1 - r0 + 1,
-                    keys_hash: v.hash_keys_range(r0..=r1),
+                    keys_hash,
                     last_validated_commit: self.commit.commits,
                     cached_r0: r0,
                     phase: SpanPhase::BeforeList,
@@ -377,22 +386,25 @@ impl RuntimeCore {
             let mut total_rows = 0usize;
             for (list_path, ln, r0, r1) in crossed {
                 let Some(v) = self.commit.virtuals.get(&list_path) else { continue };
-                if r0 > r1 { continue; }
-                if r1 >= v.keys.len() {
-                    segments.clear();
-                    break;
-                }
+                if r0 > r1 || r1 >= v.logical_item_count() { continue; }
+                let unhydrated = r1 >= v.keys.len();
+                let (first_row_key, last_row_key, keys_hash) = if unhydrated {
+                    (Box::default(), Box::default(), v.keys_gen())
+                } else {
+                    (v.keys[r0].as_str().into(), v.keys[r1].as_str().into(), v.hash_keys_range(r0..=r1))
+                };
                 let seg_rows = r1 - r0 + 1;
                 total_rows = total_rows.saturating_add(seg_rows);
                 segments.push(ListSpanSegment {
                     list_path: list_path.into_boxed_str(),
-                    first_row_key: v.keys[r0].as_str().into(),
-                    last_row_key: v.keys[r1].as_str().into(),
+                    first_row_key,
+                    last_row_key,
                     total_rows: seg_rows,
-                    keys_hash: v.hash_keys_range(r0..=r1),
+                    keys_hash,
                     cached_r0: r0,
                     first_in_list: self.ord_in_list(&first_ord, ln),
                     last_in_list: self.ord_in_list(&last_ord, ln),
+                    unhydrated,
                 });
             }
             if segments.is_empty() {
@@ -485,15 +497,6 @@ impl RuntimeCore {
         let (max_unbuilt, max_bytes) = (job.max_unbuilt_rows, job.max_bytes);
         if matches!(job.mode, JobMode::Immediate) {
             job.mode = JobMode::Done;
-            if self.selection_spans_unmounted() {
-                return match self.collect_virtual_selection(app, None) {
-                    Some(sel) => {
-                        let truncated = sel.truncated();
-                        SelectionCopyStep::Complete(self.apply_copy_hooks(h, f, sel, truncated, truncated))
-                    }
-                    None => SelectionCopyStep::Invalidated(SelectionCopyInvalidated::SelectionCleared),
-                };
-            }
             return match self.finish_immediate_copy(h, f, first_end, first_byte, last_end, last_byte, max_bytes) {
                 Some(res) => SelectionCopyStep::Complete(res),
                 None => SelectionCopyStep::Invalidated(SelectionCopyInvalidated::SelectionCleared),
