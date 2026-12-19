@@ -464,3 +464,75 @@ fn text_area_on_key_preview_intercepts_before_on_key_and_editor_and_skips_when_d
     rt.frame(0.0);
     assert_eq!(rt.state.disabled_previews, 0, "disabled TextArea must skip on_key_preview");
 }
+
+#[test]
+fn text_area_indent_with_tab_false_moves_focus_and_default_indents() {
+    use rune::Block;
+
+    struct TabApp {
+        prev: TextEdit,
+        ed: TextEdit,
+        next: TextEdit,
+        indent_tab: Option<bool>,
+    }
+
+    fn tab_view(s: &TabApp, _: &mut Cx<TabApp>) -> El {
+        let k = Kit::neutral(true);
+        let mut area = TextArea::new(&s.ed)
+            .label("Body")
+            .rows(3)
+            .on_edit(|s: &mut TabApp| &mut s.ed);
+        if let Some(on) = s.indent_tab {
+            area = area.indent_with_tab(on);
+        }
+        col()
+            .size(320.0, 260.0)
+            .child(TextInput::new(&s.prev).label("Prev").on_edit(|s: &mut TabApp| &mut s.prev).build(&k).key("prev"))
+            .child(area.build(&k).key("ed"))
+            .child(TextInput::new(&s.next).label("Next").on_edit(|s: &mut TabApp| &mut s.next).build(&k).key("next"))
+    }
+
+    let tab = || KeyEvent::from(Key::Tab);
+    let shift_tab = || KeyEvent { key: Key::Tab, mods: Mods { shift: true, ..Mods::default() } };
+
+    for (text, blocks) in [
+        ("let x = 1;", vec![Block::Code]),
+        ("item", vec![Block::Bullet(0)]),
+        ("nested", vec![Block::Bullet(1)]),
+        ("para", vec![Block::Paragraph]),
+    ] {
+        for shift in [false, true] {
+            let mut ed = TextEdit::from_parts(text, vec![], blocks.clone()).rich();
+            ed.set_caret(0);
+            ed.focused = true;
+            let mut rt = Runtime::new(
+                TabApp { prev: TextEdit::new("p"), ed, next: TextEdit::new("n"), indent_tab: Some(false) },
+                tab_view,
+                (320.0, 260.0),
+                Env::new(true, 1.0),
+            );
+            rt.frame(0.0);
+            rt.key(if shift { shift_tab() } else { tab() });
+            rt.frame(0.0);
+            assert!(!rt.state.ed.focused);
+            assert_eq!(rt.state.prev.focused, shift);
+            assert_eq!(rt.state.next.focused, !shift);
+            assert_eq!(rt.state.ed.text, text);
+            assert_eq!(rt.state.ed.blocks(), blocks.as_slice());
+        }
+    }
+
+    let mut ed = TextEdit::from_parts("item", vec![], vec![Block::Bullet(0)]).rich();
+    ed.set_caret(0);
+    ed.focused = true;
+    let mut rt = Runtime::new(
+        TabApp { prev: TextEdit::new("p"), ed, next: TextEdit::new("n"), indent_tab: None },
+        tab_view,
+        (320.0, 260.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.key(tab());
+    rt.frame(0.0);
+    assert!(rt.state.ed.focused && rt.state.ed.blocks() == [Block::Bullet(1)]);
+}

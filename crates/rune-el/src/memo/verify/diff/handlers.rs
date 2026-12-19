@@ -190,6 +190,7 @@ use super::{MemoDiff, diff, field_dbg, field_opt_changed, field_opt_dbg, opt_f32
         || ia.select_all_on_focus != ib.select_all_on_focus
         || ia.drag_selection != ib.drag_selection
         || ia.accepts_text_drop != ib.accepts_text_drop
+        || ia.indent_with_tab != ib.indent_with_tab
         || ia.coalesce_edits != ib.coalesce_edits
         || ia.multi_caret_click != ib.multi_caret_click
         || ia.read_only != ib.read_only
