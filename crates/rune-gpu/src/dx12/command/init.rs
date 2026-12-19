@@ -337,11 +337,16 @@ pub(crate) fn build_lazy_init_preamble(
     cb: &Dx12CommandBuffer, shadow: &mut LazyInitShadow,
 ) -> Result<Option<Dx12CommandBuffer>, Dx12Error> {
     let recorded = &cb.scratch.lazy_init_ops;
-    let bufs: Vec<&Dx12Buffer> =
-        cb.scratch.initial_buf_states.iter().map(|r| &r.buffer).filter(|b| shadow.buffer_needs_zero(b)).collect();
+    let bufs: SmallBuf<&Dx12Buffer, 8> = cb
+        .scratch
+        .initial_buf_states
+        .iter()
+        .map(|r| &r.buffer)
+        .filter(|b| shadow.buffer_needs_zero(b))
+        .collect();
     if recorded.is_empty() && bufs.is_empty() { return Ok(None); }
-    let mut tasks: Vec<ClearTask<'_>> = Vec::new();
-    let mut updates: Vec<(usize, u32, u32, u32, bool)> = Vec::new();
+    let mut tasks: SmallBuf<ClearTask<'_>, 8> = SmallBuf::new();
+    let mut updates: SmallVec<(usize, u32, u32, u32, bool), 16> = SmallVec::new();
     for (rec_idx, rec) in recorded.iter().enumerate() {
         let is_ds = is_depth_stencil_format(rec.texture.format);
         for layer in 0..rec.layers {
@@ -374,7 +379,9 @@ pub(crate) fn build_lazy_init_preamble(
         )?;
         let mut scratch = sync.cmd_pool.acquire_scratch();
         let record_res = (|| -> Result<(), Dx12Error> {
-            zero_buffers_direct(device, ring, &list, &bufs, shadow, &mut scratch.retained)?;
+            for &buf in &bufs {
+                zero_buffers_direct(device, ring, &list, &[buf], shadow, &mut scratch.retained)?;
+            }
             for task in tasks {
                 if let Some(view) = task.view {
                     emit_clear_direct(&list, task.texture, &view, task.mip, task.layer, task.dsv_flags, shadow);
@@ -486,6 +493,9 @@ pub(super) struct PreparedInlineClear {
     dsv_flags: D3D12_CLEAR_FLAGS,
     view: Dx12TextureView,
 }
+
+/// Inline storage for up to 4 discard-then-load inline clears before spilling.
+pub(super) type PreparedInlineClears = SmallBuf<PreparedInlineClear, 4>;
 
 pub(super) fn push_subresource_lazy_init<'a>(
     out: &mut PendingLazyBuf<'a>,
@@ -605,9 +615,9 @@ impl Dx12CommandEncoder {
     pub(super) fn prepare_inline_clears(
         &self,
         ops: &PendingLazyBuf<'_>,
-    ) -> Result<Vec<PreparedInlineClear>, Dx12Error> {
-        let mut clears = Vec::new();
-        let mut seen: Vec<(usize, u32, u32, u32)> = Vec::new();
+    ) -> Result<PreparedInlineClears, Dx12Error> {
+        let mut clears = PreparedInlineClears::new();
+        let mut seen: SmallVec<(usize, u32, u32, u32), 16> = SmallVec::new();
         for op in ops {
             let Some(lazy) = &op.texture.lazy_init else { continue };
             if op.mip >= op.texture.mip_level_count || op.layer >= op.texture.array_layer_count || op.len == 0 {
@@ -648,7 +658,7 @@ impl Dx12CommandEncoder {
 
     pub(super) fn commit_prepared_lazy_init(
         &mut self,
-        clears: Vec<PreparedInlineClear>,
+        clears: PreparedInlineClears,
         ops: &PendingLazyBuf<'_>,
     ) {
         for c in clears {

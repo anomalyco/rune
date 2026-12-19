@@ -1,6 +1,6 @@
 use rune_alloc::{SmallBuf, SmallVec};
 
-use super::super::init::PendingLazyBuf;
+use super::super::init::{PendingLazyBuf, PreparedInlineClears};
 use super::{BARRIER_RETAIN_FLOOR, Dx12EncoderScratch, SCRATCH_VEC_RETAIN_CAP};
 use crate::win_com::d3d12::{D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_RESOURCE_BARRIER};
 
@@ -81,6 +81,56 @@ fn render_pass_inline_scratch_stays_inline_for_eight_targets() {
     assert!(spilled_colors.spilled());
 
     assert_eq!(PendingLazyBuf::<'static>::inline_capacity(), 9);
+}
+
+#[test]
+fn lazy_init_scratch_stays_inline_and_spills_past_caps() {
+    assert_eq!(PreparedInlineClears::inline_capacity(), 4);
+
+    // Filtered collect mirrors `build_lazy_init_preamble`'s `bufs`: `Filter`'s zero lower bound
+    // keeps up to 8 matching references inline even when scanning a larger slice.
+    let items: [u8; 16] = core::array::from_fn(|i| i as u8);
+    let bufs: SmallBuf<&u8, 8> = items.iter().filter(|&&v| v & 1 == 0).collect();
+    assert!(!bufs.spilled());
+    assert_eq!(bufs.len(), 8);
+    let mut sum_ref = 0usize;
+    for &b in &bufs {
+        sum_ref += usize::from(*b);
+    }
+    let mut sum_owned = 0usize;
+    for b in bufs {
+        sum_owned += usize::from(*b);
+    }
+    assert_eq!(sum_ref, 56);
+    assert_eq!(sum_owned, 56);
+
+    let mut more: SmallBuf<&u8, 8> = items[..8].iter().collect();
+    assert!(!more.spilled());
+    more.push(&items[8]);
+    assert!(more.spilled());
+    assert_eq!(more.len(), 9);
+
+    // `seen` in `prepare_inline_clears` (4-tuple) and `updates` in `build_lazy_init_preamble`
+    // (5-tuple) both stay inline through 16 entries and spill on the 17th.
+    let mut seen: SmallVec<(usize, u32, u32, u32), 16> = SmallVec::new();
+    for i in 0..16u32 {
+        let key = (i as usize, i, 0, i & 1);
+        assert!(!seen.contains(&key));
+        seen.push(key);
+        assert!(seen.contains(&key));
+    }
+    assert!(!seen.spilled());
+    seen.push((16, 16, 0, 0));
+    assert!(seen.spilled());
+
+    let mut updates: SmallVec<(usize, u32, u32, u32, bool), 16> = SmallVec::new();
+    for i in 0..16u32 {
+        updates.push((i as usize, i, 0, 0, i & 1 == 0));
+    }
+    assert!(!updates.spilled());
+    updates.push((16, 16, 0, 0, true));
+    assert!(updates.spilled());
+    assert_eq!(updates.into_iter().count(), 17);
 }
 
 #[test]

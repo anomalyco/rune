@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use rune_alloc::SmallBuf;
 use rune_objc::metal::MTLSharedEvent;
 use rune_core::sync::{Condvar, Mutex};
 
@@ -238,7 +239,7 @@ impl PaceWaiter {
     }
 
     fn cancel(&self, surface_id: u64) {
-        let mut removed = Vec::new();
+        let mut removed: SmallBuf<PaceWaitTarget, 4> = SmallBuf::new();
         {
             let mut inner = self.inner.lock();
             let mut i = 0;
@@ -652,6 +653,92 @@ mod pace_wake_tests {
             w.run();
         }
         assert_eq!(fired.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn pace_waiter_cancel_drops_removed_wakes_outside_lock_inline_and_spilled() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        struct DropProbe {
+            waiter: Arc<PaceWaiter>,
+            dropped: Arc<AtomicUsize>,
+            saw_locked: Arc<AtomicBool>,
+        }
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                if self.waiter.inner.try_lock().is_none() {
+                    self.saw_locked.store(true, Ordering::Relaxed);
+                }
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let waiter = Arc::new(PaceWaiter::new());
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let saw_locked = Arc::new(AtomicBool::new(false));
+        let make_wake = || {
+            let probe = DropProbe {
+                waiter: Arc::clone(&waiter),
+                dropped: Arc::clone(&dropped),
+                saw_locked: Arc::clone(&saw_locked),
+            };
+            ArmedPaceWake::Plain(Arc::new(move || {
+                let _keep = &probe;
+            }))
+        };
+
+        // Empty cancel is a no-op.
+        waiter.cancel(99);
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
+
+        // Single armed surface (inline path): removed and dropped outside `inner`, sibling kept.
+        let sibling_fired = Arc::new(AtomicUsize::new(0));
+        let sibling_cb = Arc::clone(&sibling_fired);
+        assert!(waiter.arm(1, 10, Some(make_wake())).is_ok());
+        assert!(
+            waiter
+                .arm(
+                    2,
+                    20,
+                    Some(ArmedPaceWake::Plain(Arc::new(move || {
+                        sibling_cb.fetch_add(1, Ordering::Relaxed);
+                    }))),
+                )
+                .is_ok()
+        );
+        waiter.cancel(1);
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+        assert!(
+            !saw_locked.load(Ordering::Relaxed),
+            "wake dropped while holding PaceWaiter::inner"
+        );
+
+        // >4 matching entries for one surface (spill path): all 6 removed and dropped outside lock.
+        {
+            let mut inner = waiter.inner.lock();
+            for i in 0..6u64 {
+                inner.waiters.push(PaceWaitTarget {
+                    surface_id: 3,
+                    value: 30 + i,
+                    wake: Some(make_wake()),
+                });
+            }
+        }
+        waiter.cancel(3);
+        assert_eq!(dropped.load(Ordering::Relaxed), 7);
+        assert!(
+            !saw_locked.load(Ordering::Relaxed),
+            "spilled wakes dropped while holding PaceWaiter::inner"
+        );
+
+        // Sibling surface 2 survived both cancels and still fires on `take_ready`.
+        let mut ready = Vec::new();
+        assert!(waiter.take_ready(|v| v <= 20, &mut ready));
+        assert_eq!(ready.len(), 1);
+        for w in ready.drain(..) {
+            w.run();
+        }
+        assert_eq!(sibling_fired.load(Ordering::Relaxed), 1);
     }
 
     #[test]
