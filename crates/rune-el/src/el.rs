@@ -116,7 +116,7 @@ pub use handlers::{
 #[doc(hidden)] pub use handlers::android_tilt_orientation_to_tilt;
 pub use help::{HelpKey, TextHelp};
 #[doc(hidden)] pub use help::{HELP_KEY, HELP_ROW, HelpKeyIcon, help_words};
-pub use input::{Autocapitalize, Autofill, EnterKeyHint, ImePurpose, InputMode, InputSpec, MultiCaretClick, OptionAsAlt, TextGeometryLine, WritingTools, auto_grow, edit_access, text_input};
+pub use input::{AdaptiveGlyph, Autocapitalize, Autofill, EnterKeyHint, ImePurpose, InputMode, InputSpec, MultiCaretClick, OptionAsAlt, TextGeometryLine, WritingTools, auto_grow, edit_access, text_input};
 pub use text::{InputPress, edit_access_opt, rich_shared, secret_edit_access, secret_edit_access_opt, secret_input, text_fmt, text_static};
 #[doc(hidden)] pub use input::InputModelFlags;
 pub use items::VirtualItems;
@@ -376,6 +376,7 @@ impl PillStyle {
 #[doc(hidden)] pub type InputPressFn = Rc<dyn Fn(crate::states::States<'_>, &InputPress, &mut Tx) -> bool>;
 pub type InputPasteFn = Rc<dyn Fn(crate::states::States<'_>, &crate::ClipboardContent, &mut Tx) -> bool>;
 #[doc(hidden)] pub type InputCopyFn = Rc<dyn Fn(crate::states::States<'_>, bool, &mut Tx) -> Option<crate::ClipboardContent>>;
+#[doc(hidden)] pub type InputAdaptiveGlyphFn = Rc<dyn Fn(crate::states::States<'_>, AdaptiveGlyph, &mut Tx)>;
 pub type FieldMenuBuildFn = Rc<dyn Fn(crate::states::States<'_>, &crate::FieldMenuContext, crate::PopupMenu) -> crate::PopupMenu>;
 #[doc(hidden)] pub type FieldMenuPickFn = Rc<dyn Fn(crate::states::States<'_>, &str, &crate::FieldMenuContext, &mut Tx)>;
 /// What an `El::selection_copy` element copies for a selection inside it.

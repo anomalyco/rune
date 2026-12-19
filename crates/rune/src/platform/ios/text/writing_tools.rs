@@ -73,7 +73,7 @@ impl ContextStamp {
 /// Returns `true` iff `offset` lies on a Unicode scalar boundary in `text`'s UTF-16 encoding,
 /// rejecting offsets that split a surrogate pair (`0xD800..=0xDBFF` followed by
 /// `0xDC00..=0xDFFF`) or exceed `text`'s UTF-16 length.
-fn is_utf16_boundary(text: &str, offset: usize) -> bool {
+pub(super) fn is_utf16_boundary(text: &str, offset: usize) -> bool {
     let mut acc = 0usize;
     for ch in text.chars() {
         if acc == offset {

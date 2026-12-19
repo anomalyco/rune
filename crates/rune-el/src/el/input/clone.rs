@@ -87,6 +87,7 @@ impl InputSpec {
             selection_change,
             paste,
             copy,
+            adaptive_glyph,
             field_menu,
             field_menu_disabled,
             spellcheck,
@@ -172,6 +173,11 @@ impl InputSpec {
             selection_change: selection_change.clone(),
             paste: paste.clone(),
             copy: copy.clone(),
+            adaptive_glyph: if is_secure {
+                None
+            } else {
+                adaptive_glyph.clone()
+            },
             field_menu: field_menu.clone(),
             field_menu_disabled: *field_menu_disabled,
             spellcheck: *spellcheck,

@@ -15,6 +15,7 @@
 //! - `input`: iOS-only hidden `RuneTextInput` (`UIView` conforming to `UITextInput`, `UIKeyInput`,
 //!   `UITextInputTraits`) plus `RuneTextPosition` and `RuneTextRange`.
 
+pub(crate) mod adaptive_glyph;
 pub(crate) mod doc;
 pub(crate) mod geometry;
 #[cfg(target_os = "ios")]
@@ -25,6 +26,8 @@ pub(crate) mod traits;
 pub(crate) mod undo;
 pub(crate) mod writing_tools;
 
+#[cfg(test)]
+mod adaptive_glyph_tests;
 #[cfg(test)]
 mod autocap_tests;
 #[cfg(test)]
