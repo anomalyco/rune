@@ -15,7 +15,7 @@ use rune_headless::split_drag::{SplitKeyConfig, SplitKeyOutcome, step_key};
 use super::narrow::{
     NarrowToggleCtx, ResizePolicy, apply_main_min_resize, apply_narrow_toggle,
 };
-use super::pane::Peek;
+use crate::shell::pane::Peek;
 use super::{
     DEFAULT_INSPECTOR_GRIP_LABEL, DEFAULT_SIDEBAR_GRIP_LABEL, GRIP, GripStep, Pane, PaneMotion,
     PaneState, PeekHover, SidebarPeek, grip_direction,
