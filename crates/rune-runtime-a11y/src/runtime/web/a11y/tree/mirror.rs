@@ -101,7 +101,7 @@ fn dirty_disambiguated_target(
     if let Some((base, id)) = parse_disambiguated_key(ks)
         && by_key.get(base).is_some_and(KeySlot::collides)
         && let Some(&idx) = core.tree.node_index.get(&id) && idx < n_nodes
-        && core.tree.nodes[idx].key.as_deref() == Some(base)
+        && core.tree.node(idx).key.as_deref() == Some(base)
     {
         spatial_dirty.push(idx);
         suffix_dirty.insert(idx);
@@ -111,13 +111,6 @@ fn dirty_disambiguated_target(
 #[inline]
 fn insert_key_slot(by_key: &mut HashMap<Rc<str>, KeySlot>, ks: &str, id: NodeId) {
     if let Some(slot) = by_key.get_mut(ks) { slot.push(id); } else { by_key.insert(Rc::from(ks), KeySlot::One(id)); }
-}
-
-#[inline]
-fn preorder_subtree_end(nodes: &[Node], root: usize) -> usize {
-    let mut j = root + 1;
-    while j < nodes.len() && nodes[j].parent().is_some_and(|p| p >= root && p < j) { j += 1; }
-    j
 }
 
 #[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
@@ -137,22 +130,26 @@ fn walk_unpruned(
     mut on_pruned: impl FnMut(NodeId), mut on_live: impl FnMut(usize, &Node, &str),
     inline_flag: Option<&mut bool>,
 ) {
-    let nodes = &core.tree.nodes;
-    let (mut k, mut need_iw, mut found_iw) = (from, inline_flag.as_deref() == Some(&false), false);
-    while k < to {
-        let n = &nodes[k];
+    let (n_nodes, mut need_iw, mut found_iw) = (core.tree.nodes.len(), inline_flag.as_deref() == Some(&false), false);
+    let mut visit = |k: usize, anc_checked: bool| -> bool {
+        let n = core.tree.node(k);
         if core.node_prunes_a11y_subtree(k, n) {
-            if !check_anc || !core.has_pruned_a11y_ancestor(n) { on_pruned(n.id); }
-            k = if is_preorder { preorder_subtree_end(nodes, k) } else { k + 1 };
-            continue;
+            if !anc_checked || !core.has_pruned_a11y_ancestor(n) { on_pruned(n.id); }
+            return false;
         }
         let ks = core.node_mirror_id_key_unpruned(n);
         let iw = need_iw && n.text().is_some_and(|t| !t.cold.inline_boxes.is_empty() || !t.cold.line_widgets.is_empty());
-        if (ks.is_some() || iw) && (!check_anc || !core.has_pruned_a11y_ancestor(n)) {
+        if (ks.is_some() || iw) && (!anc_checked || !core.has_pruned_a11y_ancestor(n)) {
             if iw { (need_iw, found_iw) = (false, true); }
             if let Some(ks) = ks { on_live(k, n, ks); }
         }
-        k += 1;
+        true
+    };
+    if from == 0 && to == n_nodes && core.tree.topo_is_synced() {
+        super::super::helpers::core_walk_forest_skip(core, |k| visit(k, false));
+    } else {
+        let mut k = from;
+        while k < to { k = if !visit(k, check_anc) && is_preorder { super::super::helpers::core_preorder_subtree_end(core, k) } else { k + 1 }; }
     }
     if found_iw && let Some(flag) = inline_flag { *flag = true; }
 }
@@ -249,12 +246,12 @@ impl IdKeyCounts {
             HashMap::default()
         };
         self.by_node.clear(); self.pruned.clear(); self.touched.clear(); self.has_inline_widgets = false;
-        let nodes = &core.tree.nodes;
-        let pre = core.commit.memo.present_len == nodes.len() && core.scene.exiting().is_empty();
+        let n_nodes = core.tree.nodes.len();
+        let pre = core.commit.memo.present_len == n_nodes && core.scene.exiting().is_empty();
         let (by_key, by_node, pruned, suffix_dirty, has_iw) =
             (&mut self.by_key, &mut self.by_node, &mut self.pruned, &mut self.suffix_dirty, &mut self.has_inline_widgets);
         walk_unpruned(
-            core, 0, nodes.len(), pre, !pre,
+            core, 0, n_nodes, pre, !pre,
             |id| { pruned.insert(id); },
             |k, n, ks| {
                 insert_key_slot(by_key, ks, n.id);
@@ -264,7 +261,6 @@ impl IdKeyCounts {
             Some(has_iw),
         );
         if can_use_prev && prev_exact {
-            let n_nodes = nodes.len();
             for (rc_key, slot) in &self.by_key {
                 let ks: &str = rc_key;
                 let was = old_by_key.get(ks).is_some_and(KeySlot::collides);
@@ -294,8 +290,7 @@ impl IdKeyCounts {
         node_spans: &[A11yReusedSpan],
         spatial_dirty: &mut Vec<usize>,
     ) -> bool {
-        let nodes = &core.tree.nodes;
-        let n_nodes = nodes.len();
+        let n_nodes = core.tree.nodes.len();
         self.old_spans.clear();
         let (mut new_cursor, mut kept) = (0usize, 0usize);
         for sp in node_spans {
@@ -332,9 +327,9 @@ impl IdKeyCounts {
             let (ns, len) = (sp.new_start as usize, sp.len as usize);
             let mut ni = cur;
             while ni < ns {
-                if core.node_prunes_a11y_subtree(ni, &nodes[ni]) {
-                    if is_preorder_desc(ns, ni, |k| nodes[k].parent()) { return false; }
-                    ni = preorder_subtree_end(nodes, ni);
+                if core.node_prunes_a11y_subtree(ni, core.tree.node(ni)) {
+                    if core.tree.contains_descendant(ni, ns) { return false; }
+                    ni = super::super::helpers::core_preorder_subtree_end(core, ni);
                 } else {
                     ni += 1;
                 }
@@ -445,7 +440,7 @@ impl WebA11yTreeMirrorCoreExt for RuntimeCore {
     /// Node `i`'s name in the mirror, as the native tree names it: its label, else the words of
     /// the element `El::labelled_by` names.
     fn mirror_name(&self, i: usize) -> Option<String> {
-        a11y_node::acc_author_name(&self.tree.nodes[i], |k| {
+        a11y_node::acc_author_name(self.tree.node(i), |k| {
             self.a11y_keyed(i, k).map(|j| self.a11y_words(j))
         })
         .map(Cow::into_owned)
@@ -469,7 +464,7 @@ impl WebA11yTreeMirrorCoreExt for RuntimeCore {
         &self, i: usize, name: Option<&str>, help_as_name: bool,
     ) -> String {
         a11y_node::resolve_acc_description(
-            &self.tree.nodes[i],
+            self.tree.node(i),
             name,
             help_as_name,
             |k| self.a11y_keyed(i, k).map(|j| self.a11y_words(j)),
@@ -507,7 +502,7 @@ impl WebA11yTreeMirrorCoreExt for RuntimeCore {
     /// for secure nodes (or descendants of secure containers) and empty values.
     fn mirror_value(&self, i: usize) -> Option<&str> {
         if self.mirror_in_secure_subtree(i) { return None; }
-        self.tree.nodes[i].a11y.more.as_ref().and_then(|m| m.value.as_deref()).filter(|s| !s.is_empty())
+        self.tree.node(i).a11y.more.as_ref().and_then(|m| m.value.as_deref()).filter(|s| !s.is_empty())
     }
 
     /// Whether `emit_web_a11y_node` prunes node `k` and its entire subtree from the web mirror.
@@ -524,7 +519,7 @@ impl WebA11yTreeMirrorCoreExt for RuntimeCore {
     }
 
     fn mirror_node_id_with(&self, j: usize, id_counts: Option<&IdKeyCounts>) -> Option<String> {
-        let n = self.tree.nodes.get(j)?;
+        let n = self.tree.get_node(j)?;
         let key = n.key.as_deref()?;
         if !is_anchor_id(key) { return None; }
         let collides = self.node_mirror_id_key(j, n).is_some()
@@ -543,9 +538,9 @@ impl WebA11yTreeMirrorCoreExt for RuntimeCore {
     /// explicit `El::position_in_set` wins over the enclosing virtual list's position.
     /// `None` size maps to `aria-setsize="-1"` in `bridge.js`.
     fn mirror_set_pos(&self, i: usize) -> Option<(usize, Option<usize>)> {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let role = self.a11y_role(i)?;
-        let parent_role = std::iter::successors(n.parent(), |&p| self.tree.nodes[p].parent())
+        let parent_role = std::iter::successors(n.parent(), |&p| self.tree.node(p).parent())
             .find_map(|p| self.a11y_role(p))
             .unwrap_or(crate::a11y::Role::Window);
         if !roles::ordered_set_item_in(role, parent_role) { return None; }
@@ -563,7 +558,7 @@ impl WebA11yTreeMirrorCoreExt for RuntimeCore {
     }
 
     fn mirror_aria_with(&self, i: usize, id_counts: Option<&IdKeyCounts>) -> MirrorAria {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let secure = self.mirror_in_secure_subtree(i);
         let mut aria = MirrorAria::default();
         // Match `a11y/node.rs`: only unscoped modal `dialog` / `alertdialog` containers (or an
@@ -638,8 +633,8 @@ trait WebA11yTreeMirrorHelpers {
 
 impl WebA11yTreeMirrorHelpers for RuntimeCore {
     fn mirror_in_secure_subtree(&self, i: usize) -> bool {
-        std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent())
-            .any(|j| self.tree.nodes[j].is_secure())
+        std::iter::successors(Some(i), |&j| self.tree.node(j).parent())
+            .any(|j| self.tree.node(j).is_secure())
     }
 
     #[inline]
@@ -651,11 +646,10 @@ impl WebA11yTreeMirrorHelpers for RuntimeCore {
 
     #[inline]
     fn has_pruned_a11y_ancestor(&self, n: &Node) -> bool {
-        let nodes = &self.tree.nodes;
         let mut cur = n.parent();
-        for _ in 0..nodes.len() {
+        for _ in 0..self.tree.nodes.len() {
             let Some(p) = cur else { return false; };
-            let Some(pn) = nodes.get(p) else { return false; };
+            let Some(pn) = self.tree.get_node(p) else { return false; };
             if self.node_prunes_a11y_own(p, pn) || self.is_exiting(pn.id) { return true; }
             cur = pn.parent();
         }
@@ -669,9 +663,11 @@ impl WebA11yTreeMirrorHelpers for RuntimeCore {
     }
 
     fn mirror_key_scan(&self, skip: Option<usize>, key: &str) -> bool {
-        let hit = |k: usize| skip != Some(k) && self.node_mirror_id_key(k, &self.tree.nodes[k]) == Some(key);
+        let hit = |k: usize| skip != Some(k) && self.node_mirror_id_key(k, self.tree.node(k)) == Some(key);
         if let Some(ix) = self.key_index_for(&self.tree.nodes) {
             ix.keyed(&self.tree.nodes, key).any(hit)
+        } else if self.tree.topo_is_synced() {
+            self.tree.walk_present().chain(self.tree.exiting_slots()).any(hit)
         } else {
             (0..self.tree.nodes.len()).any(hit)
         }

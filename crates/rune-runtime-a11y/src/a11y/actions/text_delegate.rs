@@ -36,7 +36,7 @@ pub(super) const fn is_text_action(action: Ak) -> bool {
 /// (`NodeFlags::IN_SECURE` / `PortalMeta::owner_in_secure`).
 #[inline]
 fn is_effective_secure(view: SemanticView<'_>, i: usize) -> bool {
-    let n = &view.nodes()[i];
+    let n = view.node(i);
     n.in_secure()
         || n.is_secure()
         || view.node_is_secure(i)
@@ -48,7 +48,7 @@ fn is_effective_secure(view: SemanticView<'_>, i: usize) -> bool {
 /// descendants while still permitting edits on a standalone `.secure()` field).
 #[inline]
 fn has_secure_ancestry(view: SemanticView<'_>, i: usize) -> bool {
-    let n = &view.nodes()[i];
+    let n = view.node(i);
     n.portal_meta().is_some_and(PortalMeta::owner_in_secure)
         || (!n.is_secure() && (n.in_secure() || view.node_is_secure(i)))
         || n.parent().is_some_and(|p| is_effective_secure(view, p))
@@ -57,7 +57,7 @@ fn has_secure_ancestry(view: SemanticView<'_>, i: usize) -> bool {
 /// Whether `i` is an unbound `text_input` whose delegated edit actions are currently permitted.
 #[inline]
 pub(crate) fn delegates_text_edit(view: SemanticView<'_>, i: usize) -> bool {
-    view.nodes()[i].delegates_a11y_text_edit() && !has_secure_ancestry(view, i)
+    view.node(i).delegates_a11y_text_edit() && !has_secure_ancestry(view, i)
 }
 
 /// Computes the published drawn-text hash for a delegated `text_input` emitting
@@ -79,7 +79,7 @@ pub(crate) fn emitted_text_hash(n: &Node, ak: &AkNode) -> Option<u64> {
 /// Whether `action` is both declared and permitted by `read_only` / `.secure()` rules on `i`.
 #[inline]
 fn action_allowed(view: SemanticView<'_>, i: usize, action: Ak) -> bool {
-    let n = &view.nodes()[i];
+    let n = view.node(i);
     if !n.is_delegated_text_provider()
         || !n.has_a11y_text_action()
         || !n.a11y_text_actions().contains(action)
@@ -97,7 +97,7 @@ fn action_allowed(view: SemanticView<'_>, i: usize, action: Ak) -> bool {
 /// Adds declared, permitted delegated text actions onto an already-actionable `AkNode`.
 #[doc(hidden)]
 pub fn push_text_actions(view: SemanticView<'_>, i: usize, out: &mut AkNode) {
-    if !view.nodes()[i].has_a11y_text_action() {
+    if !view.node(i).has_a11y_text_action() {
         return;
     }
     for action in TEXT {
@@ -147,7 +147,7 @@ fn resolve_selection(
     id: rune_motion::NodeId,
     sel: &TextSelection,
 ) -> Option<(usize, usize, u64)> {
-    let input = view.nodes()[i].input.as_deref()?;
+    let input = view.node(i).input.as_deref()?;
     if split_id(sel.anchor.node) == (id, 0) && split_id(sel.focus.node) == (id, 0) {
         let drawn = crate::runtime::hooks::a11y_input_drawn_text(input)?;
         let (a, b) = (sel.anchor.character_index, sel.focus.character_index);
@@ -173,7 +173,7 @@ fn resolve_selection(
 
 #[inline]
 fn can_dispatch(view: SemanticView<'_>, i: usize, action: Ak) -> bool {
-    let n = &view.nodes()[i];
+    let n = view.node(i);
     !tree::view_changed(view)
         && view.allowed(i)
         && !view.subtree_exiting(i)
@@ -248,7 +248,7 @@ pub(super) fn queue(
         },
         _ => return Err(SemanticActionRejection::Unsupported),
     };
-    let path = view.nodes()[i].path.to_string();
+    let path = view.node(i).path.to_string();
     host.queue_a11y(
         path,
         A11yAct::DelegateText(Box::new(DelegateTextAct {
@@ -275,7 +275,7 @@ pub fn queue_web_value(host: &mut SemanticHost<'_>, i: usize, value: &str) -> bo
     if !can_dispatch(view, i, Ak::SetValue) {
         return false;
     }
-    let n = &view.nodes()[i];
+    let n = view.node(i);
     let (node_id, path) = (n.id, n.path.to_string());
     let fence = QueuedActionFence {
         target: element_id(node_id),
@@ -325,7 +325,7 @@ pub(super) fn run(
         let Some(i) = view.node_index(&path) else {
             return false;
         };
-        let n = &view.nodes()[i];
+        let n = view.node(i);
         if n.id != node_id || !can_dispatch(view, i, kind) {
             return false;
         }

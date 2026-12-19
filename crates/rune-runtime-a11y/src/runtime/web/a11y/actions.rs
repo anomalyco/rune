@@ -37,7 +37,7 @@ impl WebA11yActionsCoreExt for RuntimeCore {
         if self.node_disabled(i) || !self.allowed(i) {
             return;
         }
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let Some(actions) = n.handlers.get().and_then(|h| h.custom_a11y_actions.as_deref()) else {
             return;
         };
@@ -60,13 +60,13 @@ impl WebA11yActionsCoreExt for RuntimeCore {
             Some("a11y_press") => {
                 let Some(i) = self.live(path) else { return false };
                 if !self.allowed(i) { return false; }
-                if self.tree.nodes[i].handlers.on_press.is_some() {
+                if self.tree.node(i).handlers.on_press.is_some() {
                     if self.node_press_disabled(i) { return false; }
                     self.frame.queue.push(Action::Press(path.to_owned(), crate::PointerButton::Primary, false, None, 0));
                     true
                 } else if self.node_disabled(i) {
                     false
-                } else if self.tree.nodes[i].input.is_some() && !self.tree.nodes[i].is_delegated_text_provider() {
+                } else if self.tree.node(i).input.is_some() && !self.tree.node(i).is_delegated_text_provider() {
                     self.queue_a11y(path.to_owned(), crate::a11y::actions::A11yAct::Focus(None));
                     true
                 } else {
@@ -76,7 +76,7 @@ impl WebA11yActionsCoreExt for RuntimeCore {
             Some("a11y_link") => {
                 let Some(k) = event["link"].as_u64().and_then(|n| usize::try_from(n).ok()) else { return false };
                 let Some(i) = self.live(path) else { return false };
-                if self.node_disabled(i) || !self.allowed(i) || self.tree.nodes[i].text().is_none_or(|t| k >= t.cold.links.len()) { return false; }
+                if self.node_disabled(i) || !self.allowed(i) || self.tree.node(i).text().is_none_or(|t| k >= t.cold.links.len()) { return false; }
                 self.frame.queue.push(Action::Link(path.to_owned(), k, crate::PointerButton::Primary, false, None, 0));
                 true
             }
@@ -84,7 +84,7 @@ impl WebA11yActionsCoreExt for RuntimeCore {
                 let Some(id) = event["id"].as_str() else { return false };
                 let Some(i) = self.live(path) else { return false };
                 if self.node_disabled(i) || !self.allowed(i) { return false; }
-                let has = self.tree.nodes[i]
+                let has = self.tree.node(i)
                     .handlers
                     .get()
                     .and_then(|h| h.custom_a11y_actions.as_deref())
@@ -97,7 +97,7 @@ impl WebA11yActionsCoreExt for RuntimeCore {
                 let Some(text) = event["text"].as_str() else { return false };
                 let Some(i) = self.live(path) else { return false };
                 if self.node_disabled(i) || !self.allowed(i) || self.is_node_read_only(i) { return false; }
-                if self.tree.nodes[i].input.as_deref().is_some_and(|inp| inp.access.is_some()) {
+                if self.tree.node(i).input.as_deref().is_some_and(|inp| inp.access.is_some()) {
                     self.queue_a11y(path.to_owned(), crate::a11y::actions::A11yAct::SetValue(rune_core::zeroize::Zeroizing::new(text.to_owned())));
                     true
                 } else {

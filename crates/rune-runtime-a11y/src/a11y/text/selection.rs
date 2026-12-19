@@ -31,7 +31,7 @@ pub fn field_selection_impl(
     content: &str,
     lines: &[Line],
 ) -> Option<TextSelection> {
-    let n = &view.nodes()[i];
+    let n = view.node(i);
     if n.is_secure() {
         return None;
     }
@@ -68,12 +68,11 @@ pub fn caret_selection(view: SemanticView<'_>, host: usize) -> Option<TextSelect
     {
         return None;
     }
-    let nodes = view.nodes();
     let pos_in = |ni: usize, byte: usize| -> Option<TextPosition> {
         let (_, lines) = node_lines_local(view, ni)?;
         let (k, c) = runs::position(&lines, byte)?;
         Some(TextPosition {
-            node: line_id(nodes[ni].id, k),
+            node: line_id(view.node(ni).id, k),
             character_index: c,
         })
     };
@@ -89,7 +88,7 @@ pub fn caret_selection(view: SemanticView<'_>, host: usize) -> Option<TextSelect
 /// receives a dangling id.
 #[doc(hidden)]
 pub fn caret_active_descendant(view: SemanticView<'_>, host: usize) -> Option<usize> {
-    let n = &view.nodes()[host];
+    let n = view.node(host);
     if !view.is_caret_row_stops_host(n) || n.is_secure() {
         return None;
     }

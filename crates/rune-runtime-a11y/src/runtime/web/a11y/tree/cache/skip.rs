@@ -23,12 +23,22 @@ const SMALL_COLLAPSED_LIMIT: usize = 16;
 
 #[inline]
 #[doc(hidden)] pub fn is_descendant_of(nodes: &[Node], mut k: usize, anc: usize) -> bool {
-    while let Some(p) = nodes[k].parent() {
+    for _ in 0..nodes.len() {
+        let Some(p) = nodes[k].parent().filter(|&p| p < nodes.len() && p != k) else { return false; };
         if p == anc { return true; }
-        if p < anc { return false; }
         k = p;
     }
     false
+}
+
+/// SlotTopo-backed exclusive subtree end for strict preorder walks, falling back to
+/// find_preorder_end when SlotTopo is stale.
+#[inline]
+pub(super) fn find_preorder_end_tree(core: &RuntimeCore, i: usize, hint_len: Option<usize>) -> usize {
+    if core.tree.topo_is_synced() && core.tree.exiting_slots().is_empty() {
+        return core.tree.subtree_skip_next(i).unwrap_or(core.tree.nodes.len());
+    }
+    find_preorder_end(&core.tree.nodes, i, hint_len)
 }
 
 /// Computes node `i`'s strict-preorder subtree end in `O(depth)` (with hint) or `O(depth log N)`.
@@ -189,12 +199,12 @@ fn interior_span_clean(spans: &[A11yReusedSpan], span_cursor: usize, i: usize, o
 
 #[inline]
 fn verify_small_collapsed(
-    core: &RuntimeCore, nodes: &[Node], prev_nodes: &[CachedWebNode],
+    core: &RuntimeCore, prev_nodes: &[CachedWebNode],
     i: usize, o: usize, len: usize, rels_dirty: bool,
 ) -> bool {
     for k in 1..len {
         let (nj, oj) = (i + k, o + k);
-        let (n, pr) = (&nodes[nj], &prev_nodes[oj]);
+        let (n, pr) = (core.tree.node(nj), &prev_nodes[oj]);
         if n.id != pr.id
             || n.epoch() != pr.epoch
             || n.is_moved_stub()
@@ -254,14 +264,19 @@ fn would_join_inline(
     inline: Option<Inline>,
     new_items_len: usize,
 ) -> SkipVerdict {
-    let n = &nodes[i];
+    let n = core.tree.node(i);
     let prev_r = prev_nodes[o];
     let len = (prev_r.end as usize).saturating_sub(o);
     let n_nodes = nodes.len();
+    let end_escaped = if core.tree.topo_is_synced() && ctx.strict_preorder && core.tree.exiting_slots().is_empty() {
+        core.tree.subtree_skip_next(i).unwrap_or(n_nodes) != i + len
+    } else {
+        i + len < n_nodes && core.tree.contains_descendant(i, i + len)
+    };
     if len == 0
         || i + len > n_nodes
-        || (i + len < n_nodes && nodes[i + len].parent().is_some_and(|p| p >= i))
-        || (len > 1 && !is_descendant_of(nodes, i + len - 1, i))
+        || end_escaped
+        || (len > 1 && !core.tree.contains_descendant(i, i + len - 1))
         || (!ctx.strict_preorder && ends[i] != i + len)
         || prev_r.id != n.id
         || prev_r.epoch != n.epoch()
@@ -296,7 +311,7 @@ fn would_join_inline(
         && len <= SMALL_COLLAPSED_LIMIT
         && prev_r.own_kind == OWN_NONE
         && prev_r.own_items_end == prev_r.items_end
-        && verify_small_collapsed(core, nodes, prev_nodes, i, o, len, ctx.rels_dirty)
+        && verify_small_collapsed(core, prev_nodes, i, o, len, ctx.rels_dirty)
     {
         true
     } else {
@@ -317,7 +332,7 @@ fn would_join_inline(
         && parent_is_virtual_list
         && !matches!(n.role(), "group" | "text")
         && n.a11y.more.as_deref().and_then(|m| m.set).is_none();
-    let parent_elided = n.parent().is_some_and(|p| nodes[p].elided.is_some());
+    let parent_elided = n.parent().is_some_and(|p| core.tree.node(p).elided.is_some());
     let stuck_now = core.tree.has_sticky && core.scroll.stuck.get(i).is_some_and(|&s| s[0] != 0.0 || s[1] != 0.0);
     let growth_now = ctx.has_growth
         && (core.paint.row_dy_at(i) != 0.0 || core.paint.row_dy_exact_at(i) != 0.0 || core.paint.row_h_at(i) >= 0.0);
@@ -391,7 +406,7 @@ fn would_join_inline(
         || !sp.box_clean
         || !sp.local_xy_clean
         || parent_rec.old_node == NONE
-        || nodes[p].elided.is_some()
+        || core.tree.node(p).elided.is_some()
         || (core.tree.has_sticky && core.scroll.requests.has_keeps())
     {
         return None;
@@ -431,11 +446,12 @@ fn would_join_inline(
     let run_child_desc = if first_dirty >= old_end { 0 } else { prev_pr.child_desc };
     // Verify start and end align strictly with whole direct-child subtrees in both old and new trees.
     let first_r = prev_nodes[o];
-    if nodes[i].parent() != Some(p)
+    if core.tree.node(i).parent() != Some(p)
         || first_r.up == 0
         || o.checked_sub(first_r.up as usize) != Some(old_p)
-        || !is_descendant_of(nodes, run_end - 1, p)
-        || (run_end < parent_rec.end && nodes[run_end].parent() != Some(p))
+        || run_end - 1 == p
+        || !core.tree.contains_descendant(p, run_end - 1)
+        || (run_end < parent_rec.end && core.tree.node(run_end).parent() != Some(p))
         || (old_end < prev_p_end
             && (prev_nodes[old_end].up == 0 || old_end.checked_sub(prev_nodes[old_end].up as usize) != Some(old_p)))
     {

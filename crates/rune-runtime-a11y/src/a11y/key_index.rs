@@ -150,7 +150,7 @@ impl<'a> Relations<'a> {
         i: usize,
         rels: &Self,
     ) -> Option<ResolvedRels> {
-        let n = view.nodes().get(i)?;
+        let n = view.get_node(i)?;
         let more = n.a11y.more.as_deref();
         let has_rel = n.owns_portal()
             || more.is_some_and(|m| {
@@ -245,8 +245,7 @@ impl<'a> Relations<'a> {
                 .map(|r| r.portal_owned.iter().map(|&idx| idx as usize).collect())
                 .unwrap_or_default();
         }
-        let nodes = view.nodes();
-        let Some(owner_node) = nodes.get(i) else {
+        let Some(owner_node) = view.get_node(i) else {
             return Vec::new();
         };
         if !owner_node.owns_portal() {
@@ -256,8 +255,8 @@ impl<'a> Relations<'a> {
         let mut out = Vec::new();
         let mut push_if_valid = |cand: usize| {
             if self.in_tree(view, cand)
-                && !view.is_descendant(cand, i)
-                && !view.is_descendant(i, cand)
+                && !view.contains_descendant(i, cand)
+                && !view.contains_descendant(cand, i)
                 && !out.contains(&cand)
             {
                 out.push(cand);
@@ -266,7 +265,7 @@ impl<'a> Relations<'a> {
         let mut collect_root = |root: usize| {
             if root == i
                 || view.subtree_exiting(root)
-                || nodes[root].portal_owner_path() != Some(owner_path)
+                || view.node(root).portal_owner_path() != Some(owner_path)
                 || !node::in_tree_visible(view, root)
             {
                 return;
@@ -275,19 +274,35 @@ impl<'a> Relations<'a> {
                 push_if_valid(root);
                 return;
             }
-            let end = view.tree_subtree_end(root);
-            let mut j = root + 1;
-            while j <= end {
-                if !node::in_tree_visible(view, j) {
-                    j = view.tree_subtree_end(j) + 1;
-                    continue;
+            if view.topo_is_synced() {
+                let rp = view.is_present(root);
+                let mut cur = view.walk_preorder_skip(root);
+                cur.next();
+                while let Some(j) = cur.next() {
+                    if (rp && view.is_slot_exiting(j)) || !node::in_tree_visible(view, j) {
+                        cur.skip_subtree(j);
+                        continue;
+                    }
+                    if node::role(view, j).is_some() {
+                        push_if_valid(j);
+                        cur.skip_subtree(j);
+                    }
                 }
-                if node::role(view, j).is_some() {
-                    push_if_valid(j);
-                    j = view.tree_subtree_end(j) + 1;
-                    continue;
+            } else {
+                let end = view.tree_subtree_end(root);
+                let mut j = root + 1;
+                while j <= end {
+                    if !node::in_tree_visible(view, j) {
+                        j = view.tree_subtree_end(j) + 1;
+                        continue;
+                    }
+                    if node::role(view, j).is_some() {
+                        push_if_valid(j);
+                        j = view.tree_subtree_end(j) + 1;
+                        continue;
+                    }
+                    j += 1;
                 }
-                j += 1;
             }
         };
         if let Some(roots) = view.portal_roots() {
@@ -295,11 +310,11 @@ impl<'a> Relations<'a> {
                 collect_root(r);
             }
         } else {
-            for (r, node) in nodes.iter().enumerate() {
-                if node.portal_meta().is_some() {
+            super::for_each_preorder_all(view, |r| {
+                if view.node(r).portal_meta().is_some() {
                     collect_root(r);
                 }
-            }
+            });
         }
         out
     }
@@ -309,7 +324,7 @@ impl<'a> Relations<'a> {
     #[doc(hidden)] pub fn keyed(&self, view: SemanticView<'_>, i: usize, key: &str) -> Option<usize> {
         if let Some(map) = self.precomputed {
             let r = map.get(&i)?;
-            let m = view.nodes().get(i)?.a11y.more.as_deref()?;
+            let m = view.get_node(i)?.a11y.more.as_deref()?;
             if m.labelled_by.as_deref() == Some(key) {
                 return r.labelled_by.map(NodeIx::get);
             }
@@ -319,8 +334,7 @@ impl<'a> Relations<'a> {
             return None;
         }
         let mut index = self.get_index(view);
-        let nodes = view.nodes();
-        let mut scope = nodes[i].parent();
+        let mut scope = view.node(i).parent();
         let mut skip: Option<(usize, usize)> = None;
         while let Some(s) = scope {
             let end = index.ends[s] as usize;
@@ -331,7 +345,7 @@ impl<'a> Relations<'a> {
                 }
             }
             skip = Some((s + 1, end));
-            scope = nodes[s].parent();
+            scope = view.node(s).parent();
         }
         None
     }
@@ -339,7 +353,7 @@ impl<'a> Relations<'a> {
     /// Indexed equivalent of [`node::active_descendant`]: `i`'s own subtree first, falling back to
     /// `live_named(key)`.
     #[doc(hidden)] pub fn active_descendant(&self, view: SemanticView<'_>, i: usize) -> Option<usize> {
-        let Some(key) = view.nodes()[i]
+        let Some(key) = view.node(i)
             .a11y
             .more
             .as_deref()
@@ -378,7 +392,7 @@ impl<'a> Relations<'a> {
         }
         if let Some(map) = self.precomputed {
             let r = map.get(&i)?;
-            let m = view.nodes().get(i)?.a11y.more.as_deref()?;
+            let m = view.get_node(i)?.a11y.more.as_deref()?;
             if m.controls.as_deref() == Some(key) {
                 return r.controls.map(NodeIx::get);
             }
@@ -388,7 +402,6 @@ impl<'a> Relations<'a> {
             return None;
         }
         let mut index = self.get_index(view);
-        let nodes = view.nodes();
         let mut scope = Some(i);
         let mut skip: Option<(usize, usize)> = None;
         while let Some(s) = scope {
@@ -402,7 +415,7 @@ impl<'a> Relations<'a> {
                 }
             }
             skip = Some((s + 1, end));
-            scope = nodes[s].parent();
+            scope = view.node(s).parent();
         }
         index
             .live_named(view, key)

@@ -20,7 +20,7 @@ use super::buf::{
     clone_cached_item, push_reused_span, sum_shifts, u32_to_opt,
 };
 use crate::el::{Flow, ScrollAxes};
-use crate::runtime::{Node, RuntimeCore};
+use crate::runtime::RuntimeCore;
 use crate::text::Language;
 
 struct SubSink<'a> {
@@ -75,16 +75,16 @@ impl MirrorSink for SubSink<'_> {
 }
 
 fn collect_ancestor_scrollers(
-    core: &RuntimeCore, nodes: &[Node], cached_nodes: &[CachedWebNode], idx: usize, out: &mut Vec<(usize, [f64; 2])>,
+    core: &RuntimeCore, cached_nodes: &[CachedWebNode], idx: usize, out: &mut Vec<(usize, [f64; 2])>,
 ) {
     out.clear();
-    let mut cur = nodes[idx].parent();
+    let mut cur = core.tree.node(idx).parent();
     while let Some(a) = cur {
         let ok = cached_nodes[a].own_kind;
         if ok == OWN_SCROLL_X || ok == OWN_APP_SCROLL {
             out.push((cached_nodes[a].end as usize, core.node_scroll_shift(a, ok == OWN_SCROLL_X)));
         }
-        cur = nodes[a].parent();
+        cur = core.tree.node(a).parent();
     }
     out.reverse();
 }
@@ -115,10 +115,10 @@ fn collect_ancestor_scrollers(
     for &si_u32 in &cur.scroller_nodes {
         #[cfg(any(test, feature = "test-helpers"))] { stats.probe_steps += 1; }
         let si = si_u32 as usize;
-        let (n, prev_r) = (&nodes[si], cur.nodes[si]);
+        let (n, prev_r) = (core.tree.node(si), cur.nodes[si]);
         let is_sx = prev_r.own_kind == OWN_SCROLL_X;
         let up_pose = n.parent().map_or(root_pose, |p| cur.poses[p]);
-        collect_ancestor_scrollers(core, nodes, &cur.nodes, si, &mut anc_scrollers);
+        collect_ancestor_scrollers(core, &cur.nodes, si, &mut anc_scrollers);
         let entering = sum_shifts(&anc_scrollers);
         let (rect, next_pose) = core.step_mirror_pose(si, up_pose, true, entering, true, zoom, is_sx);
         #[cfg(any(test, feature = "test-helpers"))] { stats.pose_steps += 1; }
@@ -157,9 +157,9 @@ fn collect_ancestor_scrollers(
         let end = prev_r.end as usize;
         let (old_is, old_ie) = (prev_r.items_start as usize, prev_r.items_end as usize);
         let expected_count = old_ie - old_is;
-        collect_ancestor_scrollers(core, nodes, &cur.nodes, sub, &mut anc_scrollers);
+        collect_ancestor_scrollers(core, &cur.nodes, sub, &mut anc_scrollers);
         let entering = sum_shifts(&anc_scrollers);
-        let up_pose = nodes[sub].parent().map_or(root_pose, |p| cur.poses[p]);
+        let up_pose = core.tree.node(sub).parent().map_or(root_pose, |p| cur.poses[p]);
         let (r0, p0) = core.step_mirror_pose(sub, up_pose, true, entering, false, zoom, false);
         #[cfg(any(test, feature = "test-helpers"))] { stats.pose_steps += 1; }
         if r0.map(f32::to_bits) == prev_r.rect_bits
@@ -175,7 +175,7 @@ fn collect_ancestor_scrollers(
         if is_page {
             if cache.selects.len() < end { cache.selects.resize(nodes.len(), false); }
             for k in sub..end {
-                let nk = &nodes[k];
+                let nk = core.tree.node(k);
                 let inh = if k == sub { (prev_r.inh.bits & INH_PAGE_SELECT) != 0 }
                     else { nk.parent().is_none_or(|p| cache.selects[p]) };
                 cache.selects[k] = inh && !nk.a11y.unselectable && !nk.selection_off() && !takes_pointer(nk);
@@ -199,7 +199,7 @@ fn collect_ancestor_scrollers(
             let (rect, cp) = if j == sub {
                 (r0, p0)
             } else {
-                let nj = &nodes[j];
+                let nj = core.tree.node(j);
                 let up = nj.parent().map_or(root_pose, |p| sub_poses[p - sub]);
                 let sh = sum_shifts(&anc_scrollers);
                 let res = core.step_mirror_pose(j, up, true, sh, false, zoom, is_page && nj.scroll_axes == ScrollAxes::X);

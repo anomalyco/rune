@@ -86,34 +86,32 @@ impl WebExportCoreExt for RuntimeCore {
     /// `(input_subtrees, secure_subtrees)`.
     #[cfg(any(any(test, feature = "test-helpers"), feature = "devtools"))]
     fn export_omitted_counts(&self) -> (usize, usize) {
-        let mut inputs = 0usize;
-        let mut secure = 0usize;
-        let mut i = 0usize;
-        while i < self.tree.nodes.len() {
-            let n = &self.tree.nodes[i];
-            let end = self.subtree_end(i);
-            if !self.allowed(i) || n.hidden() || self.subtree_exiting(i) || n.vis.opacity <= 0.01 {
-                i = end;
-                continue;
+        let (mut inputs, mut secure) = (0usize, 0usize);
+        let mut step = |i: usize| -> bool {
+            let n = self.tree.node(i);
+            if !self.allowed(i) || n.hidden() || self.subtree_exiting(i) || n.vis.opacity <= 0.01 { return false; }
+            if n.is_secure() { secure += 1; return false; }
+            if n.input.is_some() { inputs += 1; return false; }
+            true
+        };
+        if self.tree.topo_is_synced() {
+            if let Some(root) = self.tree.root_slot() {
+                let (rp, mut cur) = (self.tree.is_present(root), self.tree.walk_preorder_skip(root));
+                while let Some(i) = cur.next() {
+                    if (rp && self.tree.is_exiting(i)) || !step(i) { cur.skip_subtree(i); }
+                }
             }
-            if n.is_secure() {
-                secure += 1;
-                i = end;
-                continue;
-            }
-            if n.input.is_some() {
-                inputs += 1;
-                i = end;
-                continue;
-            }
-            i += 1;
+        } else {
+            let mut i = 0usize;
+            while i < self.tree.nodes.len() { i = if step(i) { i + 1 } else { self.subtree_end(i) }; }
         }
         (inputs, secure)
     }
 
     /// The visible scene as `ExportNode`s: what `--html` writes for one width.
     fn export_nodes(&self) -> Vec<ExportNode> {
-        self.export_subtree_with_options(0, true, None, 0)
+        let Some(root) = self.tree.root_slot() else { return Vec::new(); };
+        self.export_subtree_with_options(root, true, None, 0)
             .expect("unbounded export cannot exceed byte limit")
             .0
     }
@@ -130,7 +128,8 @@ impl WebExportCoreExt for RuntimeCore {
         max_bytes: Option<usize>,
         base_bytes: usize,
     ) -> Result<(Vec<ExportNode>, usize), usize> {
-        self.export_subtree_with_options(0, exclude_secure, max_bytes, base_bytes)
+        let Some(root) = self.tree.root_slot() else { return Ok((Vec::new(), 0)); };
+        self.export_subtree_with_options(root, exclude_secure, max_bytes, base_bytes)
     }
 
     /// The staged playground story's subtree as `ExportNode`s (omitting playground chrome),
@@ -147,7 +146,7 @@ impl WebExportCoreExt for RuntimeCore {
 trait WebExportHelpers {
     fn export_root_box(&self, root: usize) -> css::RootBox;
     fn inert_spacer_occupies_flow(&self, i: usize) -> bool;
-    fn is_inert_layout_spacer(&self, i: usize, end: usize) -> bool;
+    fn is_inert_layout_spacer(&self, i: usize) -> bool;
     fn export_style(&self, i: usize) -> Style;
     fn export_inert_spacer(
         &self,
@@ -181,10 +180,10 @@ impl WebExportHelpers for RuntimeCore {
         }
         // A scrollable playground stage (`Stage::Scroll`) wraps the story inside
         // `playground-margin` so it grows vertically with its content.
-        if root > 0
-            && self.tree.nodes[root]
+        if self.tree.root_slot() != Some(root)
+            && self.tree.node(root)
                 .parent()
-                .and_then(|p| self.tree.nodes[p].key.as_deref())
+                .and_then(|p| self.tree.node(p).key.as_deref())
                 == Some("playground-margin")
         {
             return css::RootBox::FitHeight;
@@ -199,7 +198,7 @@ impl WebExportHelpers for RuntimeCore {
 
     /// Whether inert node `i` is an in-flow element that occupies space in the exported frame.
     fn inert_spacer_occupies_flow(&self, i: usize) -> bool {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let style = self.commit.layout.style(n.taffy);
         if matches!(style.display(), Display::None)
             || matches!(style.position(), Position::Absolute | Position::Fixed)
@@ -212,29 +211,36 @@ impl WebExportHelpers for RuntimeCore {
 
     /// Whether inert subtree `i..end` is a layout-only spacer occupying in-flow flex/grid space
     /// (no text, inputs, images, shapes, semantic controls, or secure nodes).
-    fn is_inert_layout_spacer(&self, i: usize, end: usize) -> bool {
-        if !self.inert_spacer_occupies_flow(i) {
-            return false;
-        }
-        let mut j = i;
-        while j < end {
-            let m = &self.tree.nodes[j];
-            if j > i && (m.hidden() || self.subtree_exiting(j) || m.vis.opacity <= 0.01) {
-                j = self.subtree_end(j);
-                continue;
+    fn is_inert_layout_spacer(&self, i: usize) -> bool {
+        if !self.inert_spacer_occupies_flow(i) { return false; }
+        if self.tree.topo_is_synced() {
+            let (rp, mut cur) = (self.tree.is_present(i), self.tree.walk_preorder_skip(i));
+            while let Some(j) = cur.next() {
+                if rp && self.tree.is_exiting(j) { cur.skip_subtree(j); continue; }
+                let m = self.tree.node(j);
+                if j != i && (m.hidden() || self.subtree_exiting(j) || m.vis.opacity <= 0.01) {
+                    cur.skip_subtree(j); continue;
+                }
+                if !is_layout_only_node(m) { return false; }
             }
-            if !is_layout_only_node(m) {
-                return false;
+        } else {
+            let (end, mut j) = (self.subtree_end(i), i);
+            while j < end {
+                let m = self.tree.node(j);
+                if j != i && (m.hidden() || self.subtree_exiting(j) || m.vis.opacity <= 0.01) {
+                    j = self.subtree_end(j); continue;
+                }
+                if !is_layout_only_node(m) { return false; }
+                j += 1;
             }
-            j += 1;
         }
         true
     }
 
     #[inline]
     fn export_style(&self, i: usize) -> Style {
-        let mut style = self.commit.layout.style(self.tree.nodes[i].taffy).to_style();
-        if i == 0 && let Some(h) = self.commit.root_authored_height() {
+        let mut style = self.commit.layout.style(self.tree.node(i).taffy).to_style();
+        if self.tree.root_slot() == Some(i) && let Some(h) = self.commit.root_authored_height() {
             style.size.height = h;
         }
         style
@@ -249,7 +255,7 @@ impl WebExportHelpers for RuntimeCore {
         inline: bool,
         root_box: css::RootBox,
     ) -> ExportNode {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let tag = if inline { "span" } else { "div" };
         let style = self.export_style(i);
         let mut decls = css::layout(&style, root_box);
@@ -278,22 +284,16 @@ impl WebExportHelpers for RuntimeCore {
         let mut out = Vec::new();
         let mut redacted_secure = 0usize;
         let mut writer = page::BoundedWriter::new(base_bytes, max_bytes);
-        if root >= self.tree.nodes.len() { return Ok((out, redacted_secure)); }
-        let limit = if root == 0 { self.tree.nodes.len() } else { self.subtree_end(root) };
+        if self.tree.get_node(root).is_none() { return Ok((out, redacted_secure)); }
         let root_box = self.export_root_box(root);
-        // Ancestors' tags, to keep inline content inside links, headings and buttons.
+        // Open ancestor (slot, tag) pairs, to keep inline content inside links, headings and buttons.
         let mut stack: Vec<(usize, &'static str)> = Vec::new();
         let selects = self.page_text_selects();
-        let mut inert_spacer_end = 0usize;
-        let mut i = root;
-        while i < limit {
-            let n = &self.tree.nodes[i];
-            let end = self.subtree_end(i);
-            while stack.last().is_some_and(|&(e, _)| i >= e) { stack.pop(); }
-            if !self.modal_member(i) || n.hidden() || self.subtree_exiting(i) || n.vis.opacity <= 0.01 {
-                i = end;
-                continue;
-            }
+        let mut inert_spacer_root: Option<usize> = None;
+        let mut step = |i: usize| -> Result<bool, usize> {
+            let n = self.tree.node(i);
+            while stack.last().is_some_and(|&(a, _)| !self.tree.contains_descendant(a, i)) { stack.pop(); }
+            if !self.modal_member(i) || n.hidden() || self.subtree_exiting(i) || n.vis.opacity <= 0.01 { return Ok(false); }
             let inline = stack.iter().any(|&(_, t)| matches!(t, "a" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "span" | "p"));
             let node_root = if i == root { root_box } else { css::RootBox::Child };
             // Minimum UTF-8 bytes any emitted node adds (`<img>` = 5; root adds ` data-rune-static` = 17).
@@ -306,37 +306,31 @@ impl WebExportHelpers for RuntimeCore {
                     writer.reserve(export_node_min_bytes(&node))?;
                     out.push(node);
                 }
-                i = end;
-                continue;
+                return Ok(false);
             }
             if n.inert() {
-                let ok = if i < inert_spacer_end {
+                let ok = if inert_spacer_root.is_some_and(|r| self.tree.contains_descendant(r, i)) {
                     self.inert_spacer_occupies_flow(i)
-                } else if self.is_inert_layout_spacer(i, end) {
-                    inert_spacer_end = end;
+                } else if self.is_inert_layout_spacer(i) {
+                    inert_spacer_root = Some(i);
                     true
                 } else {
                     false
                 };
-                if !ok {
-                    i = end;
-                    continue;
-                }
+                if !ok { return Ok(false); }
                 writer.would_fit(min_node)?;
                 let node = self.export_inert_spacer(i, stack.len(), inline, node_root);
                 writer.reserve(export_node_min_bytes(&node))?;
-                stack.push((end, node.tag));
+                stack.push((i, node.tag));
                 out.push(node);
-                i += 1;
-                continue;
+                return Ok(true);
             }
             if n.input.is_some() {
                 writer.would_fit(min_node)?;
                 let node = self.export_input_placeholder(i, stack.len(), inline, node_root);
                 writer.reserve(export_node_min_bytes(&node))?;
                 out.push(node);
-                i = end;
-                continue;
+                return Ok(false);
             }
             writer.would_fit(min_node)?;
             let mut node = self.export_node(i, stack.len(), inline, node_root, &mut writer)?;
@@ -355,11 +349,21 @@ impl WebExportHelpers for RuntimeCore {
                     node.decls.push(("user-select", Cow::Borrowed(v)));
                 }
             }
-            stack.push((end, node.tag));
+            stack.push((i, node.tag));
             out.push(node);
             // Shapes and text carry their content; an image has none.
-            if out.last().is_some_and(|e| e.tag == "img") { i = end; stack.pop(); continue; }
-            i += 1;
+            if out.last().is_some_and(|e| e.tag == "img") { stack.pop(); return Ok(false); }
+            Ok(true)
+        };
+        if self.tree.topo_is_synced() {
+            let (rp, mut cur) = (self.tree.is_present(root), self.tree.walk_preorder_skip(root));
+            while let Some(i) = cur.next() {
+                if (rp && self.tree.is_exiting(i)) || !step(i)? { cur.skip_subtree(i); }
+            }
+        } else {
+            let limit = if self.tree.root_slot() == Some(root) { self.tree.nodes.len() } else { self.subtree_end(root) };
+            let mut i = root;
+            while i < limit { i = if step(i)? { i + 1 } else { self.subtree_end(i) }; }
         }
         Ok((out, redacted_secure))
     }
@@ -368,7 +372,7 @@ impl WebExportHelpers for RuntimeCore {
     /// placeholder box so sibling layout stays aligned before the live canvas takes over.
     /// Never reads model text, preedit, placeholder text, children, or measured layout size.
     fn export_input_placeholder(&self, i: usize, depth: usize, inline: bool, root_box: css::RootBox) -> ExportNode {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let tag = if inline { "span" } else { "div" };
         let style = self.export_style(i);
         let mut decls = css::layout(&style, root_box);
@@ -414,13 +418,14 @@ impl WebExportHelpers for RuntimeCore {
         root_box: css::RootBox,
         writer: &mut page::BoundedWriter,
     ) -> Result<ExportNode, usize> {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let mut attrs = String::new();
         let mut inner = String::new();
         let href = n.a11y.more.as_ref().and_then(|m| m.href.as_deref()).and_then(|u| crate::open_url::check_href(u).ok());
         let label = n.label.as_deref().filter(|s| !s.trim().is_empty());
-        let pixels = n.vis.cold.pixels.as_ref().filter(|_| n.vis.cold.pixels_wrap.is_none() && i + 1 == self.subtree_end(i));
-        let web_img = n.vis.cold.web_image.as_deref().filter(|_| i + 1 == self.subtree_end(i));
+        let is_leaf = !super::a11y::helpers::core_has_present_child(self, i);
+        let pixels = n.vis.cold.pixels.as_ref().filter(|_| n.vis.cold.pixels_wrap.is_none() && is_leaf);
+        let web_img = n.vis.cold.web_image.as_deref().filter(|_| is_leaf);
         let pixels_url: Option<Cow<'_, str>> = pixels
             .and_then(|p| p.source_url())
             .and_then(|u| crate::open_url::check_image_url(u).ok().map(Cow::Owned))
@@ -509,7 +514,7 @@ impl WebExportHelpers for RuntimeCore {
                     || matches!(n.role(), "image" | "img")
                     || n.role() == "progressbar"
                     || roles::web_control_role(n.role()).is_some())
-                && self.descendant_label(i, self.subtree_end(i)).is_empty()
+                && self.descendant_label_subtree(i, None).is_empty()
         }) {
             if matches!(n.role(), "image" | "img") {
                 has_aria_role = true;

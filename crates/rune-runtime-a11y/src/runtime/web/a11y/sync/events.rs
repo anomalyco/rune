@@ -99,9 +99,14 @@ fn has_spatial_loop(core: &RuntimeCore, mirror: Option<&A11yMirror>) -> bool {
         mirror
             .loop_nodes
             .iter()
-            .any(|&i| core.tree.nodes.get(i).is_some_and(|n| node_has_spatial_loop(core, n)))
+            .any(|&i| core.tree.get_node(i).is_some_and(|n| node_has_spatial_loop(core, n)))
+    } else if core.tree.topo_is_synced() {
+        core.tree
+            .walk_present()
+            .chain(core.tree.exiting_slots())
+            .any(|i| node_has_spatial_loop(core, core.tree.node(i)))
     } else {
-        core.tree.nodes.iter().any(|n| node_has_spatial_loop(core, n))
+        (0..core.tree.nodes.len()).any(|i| node_has_spatial_loop(core, core.tree.node(i)))
     }
 }
 
@@ -180,8 +185,8 @@ fn hash_node_spoken(n: &Node, h: &mut rune_core::fx::FxHasher) -> bool {
     has_text
 }
 
-fn fold_live_region(nodes: &[Node], idx: usize, h: &mut rune_core::fx::FxHasher) -> (bool, bool) {
-    let Some(root) = nodes.get(idx) else { return (false, false) };
+fn fold_live_region(core: &RuntimeCore, idx: usize, h: &mut rune_core::fx::FxHasher) -> (bool, bool) {
+    let Some(root) = core.tree.get_node(idx) else { return (false, false) };
     if root.a11y.hidden || root.hidden() {
         return (false, false);
     }
@@ -193,31 +198,48 @@ fn fold_live_region(nodes: &[Node], idx: usize, h: &mut rune_core::fx::FxHasher)
     0xFFu8.hash(h);
     root.id.0.hash(h);
     live_tag.hash(h);
-    let mut j = idx;
-    let mut hidden_root: Option<usize> = None;
     let mut has_text = false;
-    while j < nodes.len() {
-        if j > idx && nodes[j].parent().is_none_or(|p| p < idx) {
-            break;
-        }
-        if hidden_root.is_some_and(|hr| nodes[j].parent().is_none_or(|p| p < hr)) {
-            hidden_root = None;
-        }
-        if hidden_root.is_none() {
-            let n = &nodes[j];
+    if core.tree.topo_is_synced() {
+        let rp = core.tree.is_present(idx);
+        let mut cur = core.tree.walk_preorder_skip(idx);
+        while let Some(j) = cur.next() {
+            if rp && core.tree.is_exiting(j) {
+                cur.skip_subtree(j);
+                continue;
+            }
+            let n = core.tree.node(j);
             if n.a11y.hidden || n.hidden() {
-                hidden_root = Some(j);
+                cur.skip_subtree(j);
             } else {
                 has_text |= hash_node_spoken(n, h);
             }
         }
-        j += 1;
+    } else {
+        let n_nodes = core.tree.nodes.len();
+        let mut j = idx;
+        let mut hidden_root: Option<usize> = None;
+        while j < n_nodes {
+            if j > idx && !core.tree.contains_descendant(idx, j) {
+                break;
+            }
+            if hidden_root.is_some_and(|hr| !core.tree.contains_descendant(hr, j)) {
+                hidden_root = None;
+            }
+            if hidden_root.is_none() {
+                let n = core.tree.node(j);
+                if n.a11y.hidden || n.hidden() {
+                    hidden_root = Some(j);
+                } else {
+                    has_text |= hash_node_spoken(n, h);
+                }
+            }
+            j += 1;
+        }
     }
     (true, has_text)
 }
 
 fn live_region_state(core: &RuntimeCore, mirror: &A11yMirror) -> (u64, bool) {
-    let nodes = &core.tree.nodes;
     let mut h = rune_core::fx::FxHasher::default();
     let (mut any, mut has_text) = (false, false);
     if mirror.positioned_nodes_stamp == Some(tree_cache_stamp(core)) {
@@ -225,18 +247,18 @@ fn live_region_state(core: &RuntimeCore, mirror: &A11yMirror) -> (u64, bool) {
             return (0, false);
         }
         for &i in &mirror.live_region_nodes {
-            let (present, text) = fold_live_region(nodes, i, &mut h);
+            let (present, text) = fold_live_region(core, i, &mut h);
             any |= present;
             has_text |= text;
         }
     } else {
-        for (i, n) in nodes.iter().enumerate() {
-            if is_active_live_region(n) {
-                let (present, text) = fold_live_region(nodes, i, &mut h);
+        super::super::helpers::core_for_each_preorder_all(core, |i| {
+            if is_active_live_region(core.tree.node(i)) {
+                let (present, text) = fold_live_region(core, i, &mut h);
                 any |= present;
                 has_text |= text;
             }
-        }
+        });
     }
     if !any {
         return (0, false);

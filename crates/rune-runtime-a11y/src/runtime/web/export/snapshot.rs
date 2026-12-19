@@ -111,18 +111,15 @@ impl WebExportSnapshotHelpers for RuntimeCore {
             return Vec::new();
         }
         let mut out = Vec::new();
-        let mut i = 0usize;
-        while i < self.tree.nodes.len() {
-            let n = &self.tree.nodes[i];
-            let end = self.subtree_end(i);
+        let mut step = |i: usize| -> bool {
+            let n = self.tree.node(i);
             if !self.modal_member(i)
                 || n.hidden()
                 || self.subtree_exiting(i)
                 || n.vis.opacity <= 0.01
                 || n.is_secure()
             {
-                i = end;
-                continue;
+                return false;
             }
             if n.scroll_axes == crate::el::ScrollAxes::X
                 && let Some(st) = self.scroll.scrolls.get(&n.id)
@@ -132,7 +129,22 @@ impl WebExportSnapshotHelpers for RuntimeCore {
                     out.push((n.path.to_string(), x));
                 }
             }
-            i += 1;
+            true
+        };
+        if self.tree.topo_is_synced() {
+            if let Some(root) = self.tree.root_slot() {
+                let (rp, mut cur) = (self.tree.is_present(root), self.tree.walk_preorder_skip(root));
+                while let Some(i) = cur.next() {
+                    if (rp && self.tree.is_exiting(i)) || !step(i) {
+                        cur.skip_subtree(i);
+                    }
+                }
+            }
+        } else {
+            let mut i = 0usize;
+            while i < self.tree.nodes.len() {
+                i = if step(i) { i + 1 } else { self.subtree_end(i) };
+            }
         }
         out
     }

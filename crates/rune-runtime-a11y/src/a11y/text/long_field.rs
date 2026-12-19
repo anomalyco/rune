@@ -106,7 +106,7 @@ fn fold_line_preedit(
 }
 
 #[doc(hidden)] pub fn uses_long_field_impl(view: SemanticView<'_>, i: usize) -> bool {
-    let n = &view.nodes()[i];
+    let n = view.node(i);
     let (Some(spec), Some(tl), Some(input)) = (n.text_spec(), n.text_layout(), n.input.as_deref()) else {
         return false;
     };
@@ -125,7 +125,7 @@ fn fold_line_preedit(
 }
 
 fn long_content_key(view: SemanticView<'_>, i: usize) -> u64 {
-    let n = &view.nodes()[i];
+    let n = view.node(i);
     n.text_spec().and_then(|t| t.shape().map(|(_, k)| k))
         .or_else(|| n.text_layout().and_then(crate::text::TextLayout::content_key))
         .or_else(|| n.text_layout().map(|tl| tl.address() as u64))
@@ -139,7 +139,7 @@ fn long_content_key(view: SemanticView<'_>, i: usize) -> u64 {
 }
 
 #[doc(hidden)] pub fn lines_box_print_impl(view: SemanticView<'_>, i: usize, w: &Walk) -> u64 {
-    let n = &view.nodes()[i];
+    let n = view.node(i);
     let mut h = rune_core::fx::FxHasher::default();
     n.text_layout().map(crate::text::TextLayout::address).hash(&mut h);
     long_content_key(view, i).hash(&mut h);
@@ -185,7 +185,7 @@ fn long_content_key(view: SemanticView<'_>, i: usize) -> u64 {
 }
 
 #[doc(hidden)] pub fn build_lines_box_impl(view: SemanticView<'_>, i: usize, w: &Walk) -> Vec<(AkId, AkNode)> {
-    let n = &view.nodes()[i];
+    let n = view.node(i);
     let box_id = lines_box_id(n.id);
     let mut box_node = AkNode::new(Role::GenericContainer);
     box_node.set_class_name(LINES_BOX_CLASS);
@@ -429,7 +429,7 @@ fn drawn_lines(
     clip_y: [f32; 2],
     content: DrawnText<'_>,
 ) -> Vec<Line> {
-    let n = &view.nodes()[i];
+    let n = view.node(i);
     let (Some(spec), Some(tl), Some(input)) = (n.text_spec(), n.text_layout(), n.input.as_deref()) else {
         return Vec::new();
     };

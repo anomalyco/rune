@@ -124,7 +124,6 @@ pub(crate) fn build_with_scratch(
     if !changed.iter().any(|&c| c) {
         return Vec::new();
     }
-    let nodes = view.nodes();
     let vp = view.viewport();
     scratch.slot_bucket.clear();
     scratch.slot_bucket.resize(found.slots.len(), u32::MAX);
@@ -210,14 +209,14 @@ pub(crate) fn build_with_scratch(
             continue;
         };
         let mut built = node::build_node(view, i, s.role, &s.walk, rels);
-        let n = &nodes[i];
+        let n = view.node(i);
         let parent_slot = &found.slots[s.walk.slot];
         let parent_role = parent_slot.role;
         let is_set_item = roles::ordered_set_item_in(s.role, parent_role);
         if s.role == Role::ListItem
             && parent_role == Role::List
             && parent_slot.element.is_some_and(|p| {
-                nodes[p]
+                view.node(p)
                     .a11y
                     .more
                     .as_deref()
@@ -360,9 +359,8 @@ pub(crate) fn build_announcer_node(view: SemanticView<'_>, hold_words: bool) -> 
 
 /// Row `i`'s 0-based index in the virtual list it is a direct row of (for table `row_index`).
 pub(super) fn virtual_row_index(view: SemanticView<'_>, i: usize) -> Option<usize> {
-    let nodes = view.nodes();
-    let n = &nodes[i];
-    let list = view.virtual_list(&nodes[n.parent()?].path)?;
+    let n = view.node(i);
+    let list = view.virtual_list(&view.node(n.parent()?).path)?;
     list.index_of(n.key.as_deref()?)
 }
 
@@ -391,9 +389,8 @@ pub fn virtual_set_pos(
     i: usize,
     parent_role: Role,
 ) -> Option<(usize, Option<usize>, bool)> {
-    let nodes = view.nodes();
-    let n = &nodes[i];
-    let list = view.virtual_list(&nodes[n.parent()?].path)?;
+    let n = view.node(i);
+    let list = view.virtual_list(&view.node(n.parent()?).path)?;
     let index = list.index_of(n.key.as_deref()?)?;
     if let Some(f) = &list.set_pos {
         let (pos, size) = f.get(index)?;
@@ -421,7 +418,7 @@ pub(super) fn item_set_size(
     if !is_set_item {
         return None;
     }
-    let n = &view.nodes()[i];
+    let n = view.node(i);
     let explicit = n
         .a11y
         .more

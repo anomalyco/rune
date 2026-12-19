@@ -324,7 +324,7 @@ fn entry_heap_bytes(lines: &[Line]) -> usize {
     input: &crate::el::InputSpec,
     h: &mut FxHasher,
 ) {
-    let n = &view.nodes()[i];
+    let n = view.node(i);
     let e = &input.edit;
     let read_only = view.is_node_read_only(i);
     let effective_secure = view.node_is_secure(i);
@@ -379,8 +379,7 @@ fn entry_heap_bytes(lines: &[Line]) -> usize {
     {
         return false;
     }
-    let nodes = view.nodes();
-    let n = &nodes[i];
+    let n = view.node(i);
     if n.is_secure()
         || n.role() == "list-marker"
         || n.vis.grid.is_some()
@@ -389,7 +388,7 @@ fn entry_heap_bytes(lines: &[Line]) -> usize {
             .more
             .as_deref()
             .is_some_and(|m| m.proxy.omit_bounds || m.proxy.scroll_y.is_some())
-        || nodes.get(i + 1).is_some_and(|c| c.parent() == Some(i))
+        || crate::a11y::has_present_child(view, i)
     {
         return false;
     }
@@ -435,7 +434,7 @@ fn entry_heap_bytes(lines: &[Line]) -> usize {
     long_field: bool,
     text_content_hash: u64,
 ) -> u64 {
-    let n = &view.nodes()[i];
+    let n = view.node(i);
     if n.is_secure() || n.role() == "list-marker" {
         return 0;
     }

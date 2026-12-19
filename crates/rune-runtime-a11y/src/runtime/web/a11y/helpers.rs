@@ -129,6 +129,78 @@ const FONT_FAMILY_SAFE_ASCII: [bool; 256] = {
         || roles::takes_pointer(n.role())
 }
 
+/// Whether slot `i` has at least one direct child inside the same presence domain (skipping
+/// retained exiting tail slots when `i` is present), falling back to an `i + 1` probe when
+/// `SlotTopo` is stale.
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn core_has_present_child(core: &RuntimeCore, i: usize) -> bool {
+    if core.tree.topo_is_synced() {
+        let rp = core.tree.is_present(i);
+        core.tree.children(i).any(|c| !(rp && core.tree.is_exiting(c)))
+    } else {
+        core.tree.get_node(i + 1).is_some_and(|c| c.parent() == Some(i))
+    }
+}
+
+/// Visits every present slot in pre-order followed by retained exiting slots (or `0..len` when
+/// `SlotTopo` is stale).
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn core_for_each_preorder_all(core: &RuntimeCore, mut visit: impl FnMut(usize)) {
+    if core.tree.topo_is_synced() {
+        for i in core.tree.walk_present().chain(core.tree.exiting_slots()) {
+            visit(i);
+        }
+    } else {
+        for i in 0..core.tree.nodes.len() {
+            visit(i);
+        }
+    }
+}
+
+/// Exclusive pre-order subtree end for `root`, using `SlotTopo::subtree_skip_next` when synced
+/// and falling back to an ancestor-bounded contiguous scan when exiting slots or stale topology
+/// intervene.
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn core_preorder_subtree_end(core: &RuntimeCore, root: usize) -> usize {
+    if core.tree.topo_is_synced() {
+        let rp = core.tree.is_present(root);
+        match core.tree.subtree_skip_next(root) {
+            Some(next) if !(rp && core.tree.is_exiting(next)) => return next,
+            None if !rp || core.tree.exiting_slots().is_empty() => return core.tree.nodes.len(),
+            _ => {}
+        }
+    }
+    let mut j = root + 1;
+    while j < core.tree.nodes.len() && core.tree.contains_descendant(root, j) {
+        j += 1;
+    }
+    j
+}
+
+/// Stackless pre-order walk across the primary root and any detached exiting root (when
+/// `SlotTopo` is synced), skipping `k`'s subtree whenever `visit(k)` returns `false`.
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn core_walk_forest_skip(core: &RuntimeCore, mut visit: impl FnMut(usize) -> bool) {
+    let primary = core.tree.root_slot();
+    let roots = primary.into_iter().chain(
+        core.tree
+            .exiting_slots()
+            .filter(|&e| primary != Some(e) && core.tree.node(e).parent().is_none()),
+    );
+    for root in roots {
+        let mut cur = core.tree.walk_preorder_skip(root);
+        while let Some(k) = cur.next() {
+            if !visit(k) {
+                cur.skip_subtree(k);
+            }
+        }
+    }
+}
+
 #[allow(dead_code)]
 #[doc(hidden)]
 pub trait WebA11yHelpersCoreExt {
@@ -142,21 +214,18 @@ pub trait WebA11yHelpersCoreExt {
         end: usize,
         mask: Option<&crate::a11y::node::A11yModalMask>,
     ) -> String;
+    fn descendant_label_subtree(
+        &self,
+        root: usize,
+        mask: Option<&crate::a11y::node::A11yModalMask>,
+    ) -> String;
 }
 
 impl WebA11yHelpersCoreExt for RuntimeCore {
     fn subtree_end(&self, root: usize) -> usize {
         let mut j = root + 1;
-        while j < self.tree.nodes.len() {
-            if std::iter::successors(self.tree.nodes[j].parent(), |&p| {
-                self.tree.nodes[p].parent()
-            })
-            .any(|p| p == root)
-            {
-                j += 1;
-            } else {
-                break;
-            }
+        while j < self.tree.nodes.len() && self.tree.contains_descendant(root, j) {
+            j += 1;
         }
         j
     }
@@ -180,14 +249,28 @@ impl WebA11yHelpersCoreExt for RuntimeCore {
             return;
         }
         out.resize(self.tree.nodes.len(), false);
-        for (i, n) in self.tree.nodes.iter().enumerate() {
+        core_for_each_preorder_all(self, |i| {
+            let n = self.tree.node(i);
             let inherited = n.parent().is_none_or(|p| out[p]);
             out[i] = inherited && !n.a11y.unselectable && !n.selection_off() && !takes_pointer(n);
-        }
+        });
     }
 
     fn descendant_label(&self, root: usize, end: usize) -> String {
         self.descendant_label_with_mask(root, end, None)
+    }
+
+    fn descendant_label_subtree(
+        &self,
+        root: usize,
+        mask: Option<&crate::a11y::node::A11yModalMask>,
+    ) -> String {
+        let end = if self.tree.topo_is_synced() {
+            self.tree.nodes.len()
+        } else {
+            self.subtree_end(root)
+        };
+        self.descendant_label_with_mask(root, end, mask)
     }
 
     fn descendant_label_with_mask(
@@ -197,12 +280,11 @@ impl WebA11yHelpersCoreExt for RuntimeCore {
         mask: Option<&crate::a11y::node::A11yModalMask>,
     ) -> String {
         let mut out = String::new();
-        let mut j = root;
-        while j < end {
-            let n = &self.tree.nodes[j];
+        // Returns true to descend into children, false to skip subtree.
+        let visit = |j: usize, out: &mut String| -> bool {
+            let n = self.tree.node(j);
             if n.is_secure() {
-                j = self.subtree_end(j).min(end);
-                continue;
+                return false;
             }
             let modal_ok = match mask {
                 Some(m) => !n.inert() && m.visible(j),
@@ -212,26 +294,20 @@ impl WebA11yHelpersCoreExt for RuntimeCore {
                 || n.hidden()
                 || self.subtree_exiting(j)
                 || n.vis.opacity <= 0.01
-                || (j > root
+                || (j != root
                     && (n.a11y.hidden
                         || n.handlers.on_press.is_some()
                         || n.role() == "button"
                         || roles::web_control_role(n.role()).is_some()))
             {
-                j = if j > root {
-                    self.subtree_end(j).min(end)
-                } else {
-                    j + 1
-                };
-                continue;
+                return j == root;
             }
             if let Some(lbl) = n.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 if !out.is_empty() {
                     out.push(' ');
                 }
                 out.push_str(lbl);
-                j += 1;
-                continue;
+                return true;
             }
             if let Some(spec) = n.text_spec().filter(|t| !t.redacted && n.input.is_none()) {
                 let s = clean_slice(spec, 0, spec.content_str().len());
@@ -243,7 +319,28 @@ impl WebA11yHelpersCoreExt for RuntimeCore {
                     out.push_str(trimmed);
                 }
             }
-            j += 1;
+            true
+        };
+        if self.tree.topo_is_synced() {
+            if root >= end || self.tree.get_node(root).is_none() {
+                return out;
+            }
+            let rp = self.tree.is_present(root);
+            let mut cur = self.tree.walk_preorder_skip(root);
+            while let Some(j) = cur.next() {
+                if (rp && self.tree.is_exiting(j)) || !visit(j, &mut out) {
+                    cur.skip_subtree(j);
+                }
+            }
+        } else {
+            let mut j = root;
+            while j < end {
+                j = if visit(j, &mut out) {
+                    j + 1
+                } else {
+                    self.subtree_end(j).min(end)
+                };
+            }
         }
         out
     }

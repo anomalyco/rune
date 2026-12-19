@@ -34,7 +34,7 @@ use buf::{
 use eval::{EvalEnv, stamp_buf_meta};
 use scroll::try_sync_scroll_only;
 use skip::{
-    SkipCtx, SkipVerdict, can_scan_unclaimed_gaps, find_preorder_end, match_old_index,
+    SkipCtx, SkipVerdict, can_scan_unclaimed_gaps, find_preorder_end_tree, match_old_index,
     try_skip_sibling_run, try_skip_subtree,
 };
 use stage::{
@@ -278,7 +278,7 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
             }
             if i >= scroll_sub_end { scroll_sub_end = 0; }
 
-            let n = &nodes[i];
+            let n = self.tree.node(i);
             let parent = n.parent();
             let contiguous = if strict_preorder { true } else { parent.is_none_or(|p| i < ends[p]) };
             if !contiguous && let Some(p) = parent {
@@ -288,7 +288,7 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
                     if (walk_flags[a] & F_NON_CONTIG) != 0 { break; }
                     walk_flags[a] |= F_NON_CONTIG;
                     stage.staged_node_flags_or.push((a as u32, F_NON_CONTIG));
-                    anc = nodes[a].parent();
+                    anc = self.tree.node(a).parent();
                 }
             }
             let cur_in_control = i < control_end;
@@ -297,7 +297,7 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
             entering.set(INH_IN_CONTROL, cur_in_control);
             let up_pose = if contiguous { parent.map_or(root_pose, |p| walk_poses[p]) } else { root_pose };
             let parent_is_vl = has_virtuals && parent.is_some_and(|p| contiguous && (walk_flags[p] & F_VIRTUAL_LIST) != 0);
-            let parent_is_growth = parent.is_some_and(|p| contiguous && nodes[p].growth.is_some());
+            let parent_is_growth = parent.is_some_and(|p| contiguous && self.tree.node(p).growth.is_some());
 
             let (matched_o, root_sp) = if !can_use_prev || !contiguous || n.is_moved_stub() {
                 (None, None)
@@ -384,7 +384,7 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
 
             let end = if strict_preorder {
                 let e = if same_topology { prev_nodes[i].end as usize }
-                    else { find_preorder_end(nodes, i, matched_o.map(|o| (prev_nodes[o].end as usize).saturating_sub(o))) };
+                    else { find_preorder_end_tree(self, i, matched_o.map(|o| (prev_nodes[o].end as usize).saturating_sub(o))) };
                 ends[i] = e;
                 e
             } else {
@@ -495,7 +495,7 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
                 (items_start as u32, stage.new_items_len as u32, opt_to_u32(outer_parent), entering, own_kind);
             if merged { rec.flags |= F_MERGED_INTO_PREV; }
             if inline_candidate { rec.flags |= F_INLINE_CANDIDATE; }
-            if (ev.own_flags & F_FLOW_WORD) != 0 && let Some(p) = parent && contiguous && nodes[p].key.is_none() {
+            if (ev.own_flags & F_FLOW_WORD) != 0 && let Some(p) = parent && contiguous && self.tree.node(p).key.is_none() {
                 stage.staged_node_flags_or.push((p as u32, F_FLOW_WORD));
             }
             if next_i < end {

@@ -425,9 +425,8 @@ fn prepare_full_or_incremental(
             &mut build_scratch,
         );
         kept_boxes.clear();
-        let rt_nodes = view.nodes();
         for &(i, w, box_print) in found.long_fields {
-            let box_id = lines_box_id(rt_nodes[i].id);
+            let box_id = lines_box_id(view.node(i).id);
             if full
                 || tree
                     .sent_prints
@@ -511,12 +510,12 @@ fn prepare_full_or_incremental(
     };
     let heap_bytes = procwatch::gauges_enabled().then_some(heap_bytes_slot);
     let (batch, had_defer_candidates) = {
-        let view_nodes = host.view().nodes();
+        let view = host.view();
         if full {
             (
                 build_full_batch(
                     &mut mirror,
-                    view_nodes,
+                    view,
                     found,
                     nodes,
                     deferred_texts,
@@ -530,7 +529,7 @@ fn prepare_full_or_incremental(
             let root_changed = changed.first().copied().unwrap_or(false);
             build_delta_batch(
                 &mut mirror,
-                view_nodes,
+                view,
                 found,
                 cache.prev_walk_slots(),
                 root_changed,

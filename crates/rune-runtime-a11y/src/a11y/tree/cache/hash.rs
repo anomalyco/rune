@@ -175,8 +175,7 @@ impl InhState {
     slots: &[Slot],
     has_exiting: bool,
 ) -> InhState {
-    let nodes = view.nodes();
-    let pn = &nodes[p];
+    let pn = view.node(p);
     let mut cw = Walk {
         flags: post.flags.with(
             WalkFlags::GONE,
@@ -206,7 +205,7 @@ impl InhState {
     let parent_role = parent_slot.role;
     let ordered_list = parent_role == Role::List
         && parent_slot.element.is_some_and(|pe| {
-            nodes[pe]
+            view.node(pe)
                 .a11y
                 .more
                 .as_deref()
@@ -295,7 +294,7 @@ impl InhState {
 
 #[inline]
 fn sample_node_geom(view: SemanticView<'_>, i: usize, h: &mut FxHasher) {
-    let Some(n) = view.nodes().get(i) else { return };
+    let Some(n) = view.get_node(i) else { return };
     (
         { let (w, h_dim) = view.node_size(n); [w.to_bits(), h_dim.to_bits()] },
         view.node_inset(n).map(f32::to_bits),

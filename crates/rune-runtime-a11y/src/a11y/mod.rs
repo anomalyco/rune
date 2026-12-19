@@ -68,6 +68,103 @@ pub use crate::runtime::semantic::host_bridge::{Deactivation, Inbox, Shared};
 
 pub use rune_runtime::runtime::semantic::AccessibilityLink;
 
+/// Whether slot `i` has at least one direct child inside the same presence domain (skipping
+/// retained exiting tail slots when `i` is present), falling back to an `i + 1` probe when
+/// `SlotTopo` is stale.
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn has_present_child(view: crate::runtime::semantic::SemanticView<'_>, i: usize) -> bool {
+    if view.topo_is_synced() {
+        let root_present = view.is_present(i);
+        view.children(i).any(|c| !(root_present && view.is_slot_exiting(c)))
+    } else {
+        view.get_node(i + 1).is_some_and(|c| c.parent() == Some(i))
+    }
+}
+
+/// Visits every present slot in pre-order followed by retained exiting slots (or `0..len` when
+/// `SlotTopo` is stale).
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn for_each_preorder_all(
+    view: crate::runtime::semantic::SemanticView<'_>,
+    mut visit: impl FnMut(usize),
+) {
+    if view.topo_is_synced() {
+        for i in view.walk_present().chain(view.exiting_slots()) {
+            visit(i);
+        }
+    } else {
+        for i in 0..view.nodes().len() {
+            visit(i);
+        }
+    }
+}
+
+/// Stackless reverse pre-order walk of `root`'s subtree, skipping retained exiting tail subtrees
+/// when `root` is present.
+#[allow(dead_code)]
+pub(crate) fn for_each_rev_preorder(
+    view: crate::runtime::semantic::SemanticView<'_>,
+    root: usize,
+    mut visit: impl FnMut(usize),
+) {
+    if view.get_node(root).is_none() {
+        return;
+    }
+    let root_present = view.is_present(root);
+    let skip = |s: usize| root_present && view.is_slot_exiting(s);
+    let descend_right = |mut u: usize| -> usize {
+        while let Some(c) = view.children_rev(u).find(|&c| !skip(c)) {
+            u = c;
+        }
+        u
+    };
+    let mut cur = descend_right(root);
+    loop {
+        visit(cur);
+        if cur == root {
+            return;
+        }
+        let mut prev = view.prev_sibling(cur);
+        while let Some(s) = prev {
+            if !skip(s) {
+                break;
+            }
+            prev = view.prev_sibling(s);
+        }
+        let Some(next) = (match prev {
+            Some(p) => Some(descend_right(p)),
+            None => view.node(cur).parent(),
+        }) else {
+            return;
+        };
+        cur = next;
+    }
+}
+
+/// Visits retained exiting slots in reverse slot order followed by the present tree in reverse
+/// pre-order (or `(0..len).rev()` when `SlotTopo` is stale).
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn for_each_rev_preorder_all(
+    view: crate::runtime::semantic::SemanticView<'_>,
+    mut visit: impl FnMut(usize),
+) {
+    if view.topo_is_synced() {
+        for i in view.exiting_slots().rev() {
+            visit(i);
+        }
+        if let Some(root) = view.root_slot().filter(|&r| view.is_present(r)) {
+            for_each_rev_preorder(view, root, visit);
+        }
+    } else {
+        for i in (0..view.nodes().len()).rev() {
+            visit(i);
+        }
+    }
+}
+
 /// Evaluates desktop accessibility sync pacing against `tree` dirty state and returns
 /// `Some(bounds_mode)` when a sync should execute now, or `None` when deferred.
 pub(crate) fn paced_bounds_mode(

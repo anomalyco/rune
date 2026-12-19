@@ -162,8 +162,7 @@ const LINE: f64 = 40.0;
         node_id: id,
         fence,
     };
-    let nodes = view.nodes();
-    let n = &nodes[i];
+    let n = view.node(i);
     // `El::a11y_text_actions` / `El::on_a11y_text_action` own text actions on unbound `text_input`s.
     if sub == 0 && n.is_delegated_text_provider() && text_delegate::is_text_action(request.action) {
         return text_delegate::queue(host, i, id, request, queued_fence);
@@ -331,7 +330,7 @@ const LINE: f64 = 40.0;
                 if !view.caret_browsing_contains(i, ti) { return None; }
                 let (_, lines) = text::node_lines_local(view, ti)?;
                 let byte = text::byte_at(&lines, line as usize - 1, p.character_index)?;
-                Some((nodes[ti].path.to_string(), byte))
+                Some((view.node(ti).path.to_string(), byte))
             };
             let (Some((anchor_path, anchor)), Some((focus_path, focus))) = (resolve(sel.anchor), resolve(sel.focus)) else {
                 return Err(SemanticActionRejection::Unsupported);
@@ -415,7 +414,7 @@ const LINE: f64 = 40.0;
     if !view.allowed(i) || view.subtree_exiting(i) {
         return Err(SemanticActionRejection::NodeUnmounted { target: target_node });
     }
-    let n = &view.nodes()[i];
+    let n = view.node(i);
     if n.a11y.more.as_deref().is_some_and(|m| m.proxy.actions.is_some()) {
         return Err(SemanticActionRejection::Unsupported);
     }
@@ -453,17 +452,16 @@ const LINE: f64 = 40.0;
 
 /// Nearest live, enabled, allowed strict ancestor of `i` with `El::on_a11y_action`.
 #[doc(hidden)] pub fn action_ancestor(view: SemanticView<'_>, i: usize) -> Option<usize> {
-    let nodes = view.nodes();
-    std::iter::successors(nodes[i].parent(), |&j| nodes[j].parent())
+    std::iter::successors(view.node(i).parent(), |&j| view.node(j).parent())
         .take_while(|&j| view.allowed(j) && !view.subtree_exiting(j))
         .find(|&j| {
-            let n = &nodes[j];
+            let n = view.node(j);
             !n.a11y.disabled && n.handlers.get().is_some_and(|h| h.on_a11y_action.is_some())
         })
 }
 
 fn explicit_a11y_allowed(view: SemanticView<'_>, i: usize, action: Ak) -> bool {
-    let n = &view.nodes()[i];
+    let n = view.node(i);
     !tree::view_changed(view) && !n.inert() && !view.node_disabled(i) && node::in_tree(view, i)
         && n.a11y.more.as_deref().and_then(|m| m.proxy.actions)
             .is_some_and(|bits| EXPLICIT.into_iter().zip(bits).any(|(a, on)| a == action && on))
@@ -471,7 +469,7 @@ fn explicit_a11y_allowed(view: SemanticView<'_>, i: usize, action: Ak) -> bool {
 
 #[cfg_attr(not(any(target_arch = "wasm32", any(test, feature = "test-helpers"))), allow(dead_code))]
 #[doc(hidden)] pub fn queue_delegate(host: &mut SemanticHost<'_>, i: usize, action: Ak) -> bool {
-    let node_id = host.view().nodes()[i].id;
+    let node_id = host.view().node(i).id;
     let fence = QueuedActionFence {
         target: element_id(node_id),
         node_id,
@@ -493,7 +491,7 @@ fn queue_delegate_to(
     if !view.allowed(i) || view.subtree_exiting(i) {
         return false;
     }
-    let n = &view.nodes()[i];
+    let n = view.node(i);
     if n.a11y.disabled || action_ancestor(view, i).is_none() {
         return false;
     }
@@ -539,7 +537,7 @@ fn queue_delegate_to(
         A11yAct::Step(delta) => {
             let f = {
                 let view = host.view();
-                view.node_index(&path).and_then(|i| view.nodes()[i].focus.step.clone())
+                view.node_index(&path).and_then(|i| view.node(i).focus.step.clone())
             };
             let Some(f) = f else { return false };
             host.log_event(|| format!("a11y step {delta} {path}"));
@@ -549,7 +547,7 @@ fn queue_delegate_to(
         A11yAct::SetNumericValue(value) => {
             let f = {
                 let view = host.view();
-                view.node_index(&path).and_then(|i| view.nodes()[i].focus.set_value.clone())
+                view.node_index(&path).and_then(|i| view.node(i).focus.set_value.clone())
             };
             let Some(f) = f else { return false };
             host.log_event(|| format!("a11y set_value {value} {path}"));
@@ -571,7 +569,7 @@ fn queue_delegate_to(
             if x == 0 && y == 0 { return false; }
             let view = host.view();
             let Some(i) = view.node_index(&path) else { return false };
-            let n = &view.nodes()[i];
+            let n = view.node(i);
             let axes = n.scroll_axes;
             let Some(st) = view.scroll_state(n.id) else { return false };
             let (w, h) = view.node_size(n);
@@ -603,13 +601,13 @@ fn queue_delegate_to(
             match (set_x, set_y) {
                 (true, true) => tx.scroll_to_instant_f64(path, clamp_scroll_offset(x), clamp_scroll_offset(y)),
                 (true, false) => {
-                    if !host.view().node_index(&path).is_some_and(|i| host.view().nodes()[i].scroll_axes.x()) {
+                    if !host.view().node_index(&path).is_some_and(|i| host.view().node(i).scroll_axes.x()) {
                         return false;
                     }
                     tx.scroll_to_x_f64(path, clamp_scroll_offset(x));
                 }
                 (false, true) => {
-                    if !host.view().node_index(&path).is_some_and(|i| host.view().nodes()[i].scroll_axes.y()) {
+                    if !host.view().node_index(&path).is_some_and(|i| host.view().node(i).scroll_axes.y()) {
                         return false;
                     }
                     tx.scroll_to_y_f64(path, clamp_scroll_offset(y));
@@ -622,16 +620,15 @@ fn queue_delegate_to(
             let DelegateAct { target_key, action, proxy } = *del;
             let handlers = {
                 let view = host.view();
-                let nodes = view.nodes();
                 let Some(i) = view.node_index(&path) else { return false };
-                if !view.allowed(i) || nodes[i].a11y.disabled { return false; }
+                if !view.allowed(i) || view.node(i).a11y.disabled { return false; }
                 if let Some(id) = proxy
-                    && (nodes[i].id != id || !explicit_a11y_allowed(view, i, action))
+                    && (view.node(i).id != id || !explicit_a11y_allowed(view, i, action))
                 { return false; }
-                std::iter::successors(nodes[i].parent(), |&j| nodes[j].parent())
+                std::iter::successors(view.node(i).parent(), |&j| view.node(j).parent())
                     .take_while(|&j| view.allowed(j) && !view.subtree_exiting(j))
                     .filter_map(|j| {
-                        let n = &nodes[j];
+                        let n = view.node(j);
                         (!n.a11y.disabled).then(|| n.handlers.get().and_then(|h| h.on_a11y_action.clone())).flatten()
                     })
                     .collect::<Vec<_>>()
@@ -646,7 +643,7 @@ fn queue_delegate_to(
                 let view = host.view();
                 let Some(i) = view.node_index(&path) else { return false };
                 if !view.allowed(i) || view.node_disabled(i) || view.subtree_exiting(i) { return false; }
-                let Some(h) = view.nodes()[i]
+                let Some(h) = view.node(i)
                     .handlers
                     .get()
                     .and_then(|h| h.custom_a11y_actions.as_deref())
@@ -728,7 +725,7 @@ fn edit(
 ) -> bool {
     let access = {
         let view = host.view();
-        view.node_index(&path).and_then(|i| view.nodes()[i].input.as_deref()?.access.clone())
+        view.node_index(&path).and_then(|i| view.node(i).input.as_deref()?.access.clone())
     };
     if access.is_some_and(|f| f(app.states()).is_none()) { return false; }
     if host.view().focus_path() != Some(path.as_str()) { host.set_focus(app, Some(path.clone()), true); }
