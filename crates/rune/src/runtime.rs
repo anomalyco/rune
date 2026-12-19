@@ -2929,6 +2929,8 @@ pub mod paint {
                     pub use rune_runtime_paint::runtime::paint::keep::scan::upload_prefix::certify::*;
                     #[path = "paint/build/upload_prefix/certify_tests.rs"]
                     mod tests;
+                    #[path = "paint/build/upload_prefix/certify_retained_tests.rs"]
+                    mod retained_tests;
                 }
             }
         }

@@ -43,6 +43,8 @@ static NEXT_UPLOAD_STREAM_GEN: std::sync::atomic::AtomicU64 =
     #[doc(hidden)] pub prev_stream_gen: u64,
     #[doc(hidden)] pub prev_len: usize,
     #[doc(hidden)] pub prev_keep_len: usize,
+    #[doc(hidden)] pub active_pass0_inst_end: Option<usize>,
+    #[doc(hidden)] pub prev_pass0_inst_end: Option<usize>,
     #[doc(hidden)] pub retained_prev: Option<retained::PrevRetainedUpload>,
     #[doc(hidden)] pub active_retained_single: Option<retained::PrevSingleRetainedLayer>,
     #[doc(hidden)] pub loop_dirty_min_inst: usize,
@@ -76,6 +78,8 @@ impl Default for UploadPrefixTracker {
             prev_stream_gen: 0,
             prev_len: 0,
             prev_keep_len: 0,
+            active_pass0_inst_end: None,
+            prev_pass0_inst_end: None,
             retained_prev: None,
             active_retained_single: None,
             loop_dirty_min_inst: usize::MAX,
@@ -117,6 +121,8 @@ impl UploadPrefixTracker {
         self.prev_stream_gen = 0;
         self.prev_len = 0;
         self.prev_keep_len = 0;
+        self.active_pass0_inst_end = None;
+        self.prev_pass0_inst_end = None;
         self.retained_prev = None;
         self.active_retained_single = None;
         self.loop_dirty_min_inst = usize::MAX;

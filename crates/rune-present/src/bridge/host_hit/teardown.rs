@@ -187,6 +187,7 @@ impl PresentBridge {
         self.saved_base_fingerprint = None;
         self.prev_base_fingerprint = None;
         self.saved_composited_valid = false;
+        self.pose_baseline_diverged = false;
         self.saved_composited_lens = None;
         self.last_composited_frame_id = None;
         self.last_target_stamped_frame_id = None;

@@ -98,6 +98,7 @@ fn try_close_open_self_layer(
     #[doc(hidden)] pub single: Option<PrevSingleRetainedLayer>,
     shifts: [(u32, u32); spans::MAX_RETAINED_SHIFT_SLOTS],
     shift_count: u8,
+    pass0_inst_end: Option<usize>,
 }
 
 #[inline]
@@ -203,7 +204,9 @@ impl PaintBuildUploadPrefixRetainedCoreExt for RuntimeCore {
     /// back into `self.instances`.
     #[inline]
     fn record_retained_upload_prefix_baseline(&mut self) {
-        let active_sig = self.paint.fast.get_mut().and_then(|fast| fast.upload_prefix.active_retained_single.take());
+        let (active_sig, pass0_inst_end) = self.paint.fast.get_mut().map_or((None, None), |fast| {
+            (fast.upload_prefix.active_retained_single.take(), fast.upload_prefix.active_pass0_inst_end)
+        });
         let Some(bridge) = self.paint.present.as_deref() else {
             if let Some(fast) = self.paint.fast.get_mut() {
                 fast.upload_prefix.retained_prev = None;
@@ -216,7 +219,7 @@ impl PaintBuildUploadPrefixRetainedCoreExt for RuntimeCore {
             }
             return;
         }
-        if bridge.is_manual_active() || bridge.has_uncomposited_frame() {
+        if bridge.is_manual_active() || bridge.has_uncomposited_frame() || bridge.has_pose_diverged_baseline() {
             if let Some(fast) = self.paint.fast.get_mut() {
                 fast.invalidate_upload_prefix();
             }
@@ -239,7 +242,7 @@ impl PaintBuildUploadPrefixRetainedCoreExt for RuntimeCore {
         let (shifts, shift_count) = spans::collect_coalesced_shifts(&bridge.shifts.entries, base_len, comp_len)
             .unwrap_or(([(0, 0); spans::MAX_RETAINED_SHIFT_SLOTS], u8::MAX));
         self.paint.fast.or_insert().upload_prefix.retained_prev = Some(PrevRetainedUpload {
-            comp_len, base_len, first_z_slot, single, shifts, shift_count,
+            comp_len, base_len, first_z_slot, single, shifts, shift_count, pass0_inst_end,
         });
     }
 
@@ -405,8 +408,13 @@ impl PaintBuildUploadPrefixRetainedCoreExt for RuntimeCore {
             let tail_comp_start = tail_base_start + cur_total;
             let tail_len = base_len.saturating_sub(tail_base_start);
             let tail_floor_comp = frontier.max(tail_comp_start).max(custom_suffix_floor).max(t.prev_loop_dirty_max_end);
+            let lifted_ok = !k.has_lifted
+                || certify::pass0_inst_end(self, n, tree_order).is_some_and(|p0| {
+                    prev.pass0_inst_end == Some(p0) && t.prev_pass0_inst_end == Some(p0)
+                        && p0 <= base_len && base_len - p0 <= certify::MAX_DIRECT_SUFFIX_COMPARE
+                });
             let (mut tail_suffix_len, mut tail_has_layers) = (0usize, false);
-            if tail_len > 0 && tail_len <= certify::MAX_DIRECT_SUFFIX_COMPARE && tail_floor_comp <= tail_comp_start {
+            if lifted_ok && tail_len > 0 && tail_len <= certify::MAX_DIRECT_SUFFIX_COMPARE && tail_floor_comp <= tail_comp_start {
                 let cur_tail = &bridge.base_instances[tail_base_start..];
                 let (hl_c, he_c, bal_c) = classify_layer_and_effect(cur_tail);
                 if !he_c && bal_c {
@@ -416,7 +424,7 @@ impl PaintBuildUploadPrefixRetainedCoreExt for RuntimeCore {
                     }
                 }
             }
-            if tail_suffix_len == 0 && tail_len > 0 && tail_floor_comp < total_len {
+            if lifted_ok && tail_suffix_len == 0 && tail_len > 0 && tail_floor_comp < total_len {
                 let base_suffix_floor = tail_floor_comp.saturating_sub(cur_total).max(tail_base_start);
                 (tail_suffix_len, tail_has_layers) = self.compute_certified_upload_suffix_in(
                     n, tree_order, base_suffix_floor, base_len, &mut proof_compared,
@@ -435,7 +443,8 @@ impl PaintBuildUploadPrefixRetainedCoreExt for RuntimeCore {
             {
                 frontier = total_len;
                 prefix_has_layers |= tail_has_layers;
-            } else if let Some((_, cur_s, true, true, true, true)) = single_info
+            } else if lifted_ok
+                && let Some((_, cur_s, true, true, true, true)) = single_info
                 && frontier < cur_s.z_slot && tail_suffix_len == tail_len
                 && cur_s.z_slot >= custom_suffix_floor && cur_s.z_slot >= t.prev_loop_dirty_max_end
             {

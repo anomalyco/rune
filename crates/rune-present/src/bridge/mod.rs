@@ -344,6 +344,7 @@ pub struct PresentBridge {
     /// triggers a trailing hover refresh.
     pose_burst_needs_hover_refresh: bool,
     chrome_pose_dirty: bool,
+    pub(super) pose_baseline_diverged: bool,
     /// Last `(root_node, logical_scroll_y_bits)` applied to runtime scroll chrome + base stream.
     last_applied_chrome: Option<(NodeId, u32)>,
     /// Whether this bridge has been manually driven outside `El::retained_layer`.
@@ -463,6 +464,7 @@ impl PresentBridge {
             arm_attempt: pose::ArmAttemptState::Untried,
             pose_burst_needs_hover_refresh: false,
             chrome_pose_dirty: false,
+            pose_baseline_diverged: false,
             last_applied_chrome: None,
             manual_active: false,
             #[cfg(not(target_arch = "wasm32"))]
@@ -535,6 +537,7 @@ impl PresentBridge {
         !self.has_base_stream
             || self.last_composited_frame_id.is_none()
             || self.has_uncomposited_frame()
+            || self.pose_baseline_diverged
     }
 
     #[cold]
@@ -621,6 +624,7 @@ impl PresentBridge {
             return;
         }
         self.saved_composited_valid = false;
+        self.pose_baseline_diverged = true;
         self.saved_composited_lens = None;
         self.last_composited_frame_id = Some(frame_id);
         if let Some(armed) = self.pose_state.armed_mut() {
@@ -700,6 +704,7 @@ impl PresentBridge {
         self.drained_z_slots.clear();
         self.chrome_paint_spans.clear();
         self.chrome_pose_dirty = false;
+        self.pose_baseline_diverged = false;
         self.last_applied_chrome = None;
         self.built_this_frame = false;
         self.reset_pose_to_full_quiet();
@@ -757,6 +762,7 @@ impl PresentBridge {
         self.drained_z_slots.clear();
         self.chrome_paint_spans.clear();
         self.chrome_pose_dirty = false;
+        self.pose_baseline_diverged = false;
         self.last_applied_chrome = None;
         self.retry_fallback_build = false;
     }
@@ -786,6 +792,7 @@ impl PresentBridge {
         self.last_composited_frame_id = None;
         self.lazy_pose_arm = pose::LazyPoseArmRequest::Idle;
         self.chrome_pose_dirty = false;
+        self.pose_baseline_diverged = false;
         self.last_applied_chrome = None;
         self.reset_pose_to_full_quiet();
     }

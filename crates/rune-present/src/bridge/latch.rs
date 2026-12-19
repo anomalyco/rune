@@ -117,6 +117,13 @@ impl PresentBridge {
         used() && self.has_upload_prefix_blocker_cold()
     }
 
+    /// Returns `true` when GPU-only `PoseOnly` presentation or scroll-chrome sync mutated
+    /// `base_instances` or advanced `last_composited_frame_id` without updating CPU `instances`.
+    #[inline]
+    pub fn has_pose_diverged_baseline(&self) -> bool {
+        used() && self.pose_baseline_diverged
+    }
+
     /// Returns `true` when `id` was already captured (eligible or fallback) earlier in this build.
     #[inline]
     pub fn has_captured_id(&self, id: RetainedLayerId) -> bool {

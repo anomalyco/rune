@@ -963,7 +963,8 @@ fn multi_retained_mutating_certifies_suffix_and_mid_span_and_shift_fails_closed(
     rt.update(|s, tx| { s.extra = 4; tx.instant(); }); rt.frame(1.0 / 60.0);
     assert_ne!(rt.instances.len(), prev2.len());
     let p2 = rt.upload_prefix_proof().expect("multi-retained shifted proof");
-    assert!(p2.suffix_len == 0 && p2.clean_spans().iter().all(|sp| (sp.end as usize) <= ra_s));
+    assert!(p2.base_stream_gen != 0 && p2.prefix_len >= 64 && p2.prefix_len <= ra_s && p2.suffix_len == 0 && p2.clean_spans().iter().all(|sp| (sp.end as usize) <= ra_s), "p2={p2:?}");
+    assert!(same(&rt.instances[..p2.prefix_len], &prev2[..p2.prefix_len]));
 }
 
 #[test]

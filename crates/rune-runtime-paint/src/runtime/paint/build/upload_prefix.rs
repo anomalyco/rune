@@ -188,8 +188,9 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
             t.active_stream_gen != 0 && t.active_len == gpu_len && active_submitted;
         t.prev_paint = if active_valid && t.active_paint != 0 { t.active_paint } else { fallback_paint };
         t.prev_stream_gen = if active_valid { t.active_stream_gen } else { 0 };
-        (t.prev_len, t.prev_keep_len) = (gpu_len, keep_len);
-        t.active_retained_single = None;
+        (t.prev_len, t.prev_keep_len, t.prev_pass0_inst_end) =
+            (gpu_len, keep_len, active_valid.then_some(t.active_pass0_inst_end).flatten());
+        (t.active_retained_single, t.active_pass0_inst_end) = (None, None);
         (t.prev_loop_dirty_min, t.prev_loop_dirty_max_end) = (t.loop_dirty_min_inst, t.loop_dirty_max_end);
         (t.loop_dirty_min_inst, t.loop_dirty_max_end) = (usize::MAX, 0);
         (t.active_paint, t.active_stream_gen, t.active_len) = (0, 0, 0);
@@ -226,11 +227,10 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
             text_emit_key: self.text.emit_key(),
             eligible: self.upload_prefix_build_eligible(),
         };
-        let paint_count = pending.paint_count;
+        let (paint_count, active_pass0) = (pending.paint_count, certify::active_pass0_inst_end(self));
         let t = &mut self.paint.fast.or_insert().upload_prefix;
-        t.active_paint = paint_count;
-        t.active_stream_gen = next_gen;
-        t.active_len = self.instances.len();
+        (t.active_paint, t.active_stream_gen, t.active_len, t.active_pass0_inst_end) =
+            (paint_count, next_gen, self.instances.len(), active_pass0);
         t.hold_build_frame = hold_frame;
         t.pending_build = Some(pending);
         t.last_proof.set(None);
@@ -525,6 +525,7 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
         let t = &mut self.paint.fast.or_insert().upload_prefix;
         t.active_paint = cur_paint;
         (t.active_stream_gen, t.active_len, t.hold_build_frame) = (next_gen, cur_len, None);
+        if any_delta { t.active_pass0_inst_end = None; }
         t.loop_dirty_min_inst = t.loop_dirty_min_inst.min(dirty_min);
         t.loop_dirty_max_end = t.loop_dirty_max_end.max(dirty_max_end);
         t.pending_build = None;

@@ -19,13 +19,15 @@ use crate::render::upload::prefix::{
 use super::certify::{exported_inh_exact_eq, has_layer_or_effect_inst, pass0_inst_end};
 use super::*;
 
+#[doc(hidden)] pub use rune_present::composite::CompositeShift;
+
 /// Maximum inline retained shift entries tracked across frames for post-retained certification.
-pub(super) const MAX_RETAINED_SHIFT_SLOTS: usize = 8;
+#[doc(hidden)] pub const MAX_RETAINED_SHIFT_SLOTS: usize = 8;
 
 /// Validates and coalesces sorted non-empty retained shift entries into strictly increasing
 /// `(z_slot, inserted)` slots, returning `None` on overflow (`> 8`), unsorted/out-of-bounds
 /// entries, or `base_len + sum(inserted) != comp_len`.
-pub(super) fn collect_coalesced_shifts(
+#[doc(hidden)] pub fn collect_coalesced_shifts(
     entries: &[rune_present::composite::CompositeShift],
     base_len: usize,
     comp_len: usize,
@@ -56,7 +58,7 @@ pub(super) fn collect_coalesced_shifts(
 
 /// Invokes `f(base_start, base_end, shift)` for each disjoint non-empty post-retained base
 /// segment in `[0..shared_base)` whose cumulative retained insertion offset matches (`shift > 0`).
-pub(super) fn for_each_matched_shift_segment(
+#[doc(hidden)] pub fn for_each_matched_shift_segment(
     cur: &[(u32, u32)],
     prev: &[(u32, u32)],
     shared_base: usize,
