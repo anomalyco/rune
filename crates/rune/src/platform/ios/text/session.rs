@@ -435,7 +435,7 @@ impl SessionManager {
                     .preedit
                     .as_ref()
                     .map(|(s, c)| (s.as_str(), *c));
-                let doc = TextDoc::new(
+                let mut doc = TextDoc::new(
                     kind,
                     traits.single_line,
                     traits.return_inserts_newline,
@@ -443,6 +443,9 @@ impl SessionManager {
                     preedit_ref,
                     snapshot.secure_nonempty,
                 );
+                if traits.delete_sentinel {
+                    let _ = doc.set_delete_sentinel(true);
+                }
                 let (lines, lines_lazy, lines_reuse) =
                     if traits.secure_text_entry || snapshot.lines_reused_from.is_some() {
                         (Vec::new(), None, None)
@@ -498,14 +501,18 @@ impl SessionManager {
             .preedit
             .as_ref()
             .map(|(s, c)| (s.as_str(), *c));
-        let doc_changed = cur.doc.reconcile(
+        let reconciled = cur.doc.reconcile(
             next_traits.single_line,
             next_traits.return_inserts_newline,
             snapshot.ime_text.as_ref(),
             preedit_ref,
             snapshot.secure_nonempty,
         );
-        if doc_changed {
+        // Defer sentinel transitions while marked text is active so UIKit's composition offsets
+        // never shift out from under an open IME session (matching `pending_traits` below).
+        let sentinel_changed =
+            !cur.doc.is_composing() && cur.doc.set_delete_sentinel(next_traits.delete_sentinel);
+        if reconciled || sentinel_changed {
             out.effects
                 .push(SessionEffect::NotifyDocumentChanged { id: cur.id });
         }
