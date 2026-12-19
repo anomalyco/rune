@@ -149,7 +149,7 @@ macro_rules! measurement {
     /// Accumulated [`CommitWhy`] bits since the last desktop accessibility sync. Kept separate from
     /// `commit_why` so `frame-profile` drains never erase the cause before `a11y_turn`.
     a11y_commit_why: u16,
-    #[doc(hidden)] pub update_gen: u32,
+    #[doc(hidden)] pub row_source_untrusted: bool,
     /// Commit kind applied on this frame, drained by the trace writer (`"animate"`, `"unprompted"`, etc.).
     last_commit_kind: Option<&'static str>,
     #[doc(hidden)] pub commits: u64,
@@ -255,7 +255,7 @@ impl CommitState {
             state_unchanged: false, state_dirty: false,
             reuse: Default::default(),
             commit_why: 0,
-            a11y_commit_why: 0, update_gen: 0,
+            a11y_commit_why: 0, row_source_untrusted: false,
             last_commit_kind: None,
             watch: Default::default(),
             key_diagnostics: Default::default(),
@@ -323,9 +323,11 @@ impl CommitState {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn clear_settle(&mut self) { self.settle = PendingSettle::None; self.state_dirty = false; }
+    #[doc(hidden)] pub fn clear_settle(&mut self) { self.settle = PendingSettle::None; self.state_dirty = false; self.row_source_untrusted = false; }
     #[inline]
-    #[doc(hidden)] pub fn note_state_mutated(&mut self) { self.state_dirty = true; self.update_gen = self.update_gen.wrapping_add(1); }
+    #[doc(hidden)] pub fn note_state_mutated(&mut self) { self.state_dirty = true; self.row_source_untrusted = true; }
+    #[inline]
+    #[doc(hidden)] pub fn note_retained_state_mutated(&mut self) { self.row_source_untrusted = true; }
 
     #[inline]
     #[doc(hidden)] pub fn set_state_unchanged(&mut self, unchanged: bool) {

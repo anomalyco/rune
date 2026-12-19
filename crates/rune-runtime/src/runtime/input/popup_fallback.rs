@@ -463,6 +463,7 @@ impl RuntimeCore {
                     }
                 }
                 self.commit.dirty = true;
+                self.commit.note_state_mutated();
                 true
             }
         }

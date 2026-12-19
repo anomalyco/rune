@@ -189,7 +189,7 @@ impl RuntimeCore {
     /// Transitions `armed_space` to `Idle`, notifying `on_pressing_change(false)` immediately.
     #[doc(hidden)] pub fn disarm_space_notifying(&mut self, app: &mut dyn AppDriver) -> bool {
         let Some((dirty, shared, mut cb_tx)) = self.disarm_space_collecting(app) else { return false };
-        if dirty { self.commit.dirty = true; }
+        if dirty { self.commit.dirty = true; self.commit.note_state_mutated(); }
         if shared { app.notify_state_changed(); }
         self.finish_focus_tx(app, &mut cb_tx);
         dirty

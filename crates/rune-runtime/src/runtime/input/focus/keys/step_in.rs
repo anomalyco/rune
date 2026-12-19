@@ -103,6 +103,7 @@ impl RuntimeCore {
             if let Some((dirty, cb_shared, mut cb_tx)) = self.notify_link_focus_change(app, None) {
                 if dirty {
                     self.commit.dirty = true;
+                    self.commit.note_state_mutated();
                     cb_dirty = true;
                 }
                 if cb_shared {

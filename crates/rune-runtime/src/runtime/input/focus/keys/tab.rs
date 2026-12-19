@@ -97,6 +97,7 @@ impl RuntimeCore {
                 exit_tx.strip_live_only_motion();
             } else {
                 self.commit.dirty = true;
+                self.commit.note_state_mutated();
                 if !exit_tx.local_only {
                     ran_callback = true;
                     app.notify_state_changed();
@@ -196,6 +197,7 @@ impl RuntimeCore {
             for (dirty, cb_shared, cb_tx) in [space_cb, link_cb].into_iter().flatten() {
                 if dirty {
                     self.commit.dirty = true;
+                    self.commit.note_state_mutated();
                     cb_dirty = true;
                 }
                 if cb_shared {

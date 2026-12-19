@@ -110,11 +110,11 @@ impl RuntimeCore {
             || self.commit.retained.has_pending_live()
     }
 
-    /// Whether app state may differ from the last committed virtual-list snapshot.
+    /// Whether uncommitted app-state changes may make the retained `RowSource` stale.
     #[inline]
     #[doc(hidden)] pub fn prefix_hydration_state_untrusted(&self) -> bool {
-        self.commit.dirty || self.commit.state_dirty || self.scroll_tell_pending()
-            || self.commit.is_settling() || self.commit.retained.has_pending_live()
+        self.commit.state_dirty || self.commit.row_source_untrusted
+            || self.scroll_tell_pending() || self.commit.retained.has_pending_live()
     }
 
     /// Like [`Self::needs_commit`], excluding pending pure instant vertical `scroll_offsets` so
@@ -303,7 +303,7 @@ impl RuntimeCore {
 
     /// Marks app state changed outside a handler (the next frame re-runs the view).
     pub fn invalidate(&mut self) {
-        self.commit.dirty = true;
+        self.commit.dirty = true; self.commit.note_state_mutated();
     }
 
     /// Enables recording `Tracked` and `Selector` reads during each committing root `view()`
@@ -572,7 +572,6 @@ impl RuntimeCore {
         let clock = self.clock;
         if self.poll_playground(app, clock, &mut one) {
             *ran = true;
-            self.commit.note_state_mutated();
             if !one.stays_local() {
                 *ran_shared = true;
             }

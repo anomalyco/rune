@@ -126,7 +126,7 @@ impl<S: 'static> Runtime<S> {
             return true;
         }
         if ran_ok {
-            self.core_mut().commit.note_state_mutated();
+            self.core_mut().commit.note_retained_state_mutated();
         }
         stale
     }

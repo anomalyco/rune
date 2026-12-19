@@ -191,6 +191,7 @@ impl RuntimeCore {
                 Ok(()) => {
                     merge(&mut self.frame.pending, one);
                     self.commit.dirty = true;
+                    self.commit.note_state_mutated();
                 }
                 Err(payload) => {
                     drop(one);
@@ -202,6 +203,7 @@ impl RuntimeCore {
             self.latch_requests(app, &mut one);
             merge(&mut self.frame.pending, one);
             self.commit.dirty = true;
+            self.commit.note_state_mutated();
         }
     }
 
@@ -367,6 +369,7 @@ impl RuntimeCore {
             self.latch_requests(app, &mut one);
             merge(&mut self.frame.pending, one);
             self.commit.dirty = true;
+            self.commit.note_state_mutated();
         }
         eprintln!(
             "rune: file dialog callbacks kept asking for dialogs while their window went away; dropping {}",

@@ -288,6 +288,7 @@ impl RuntimeCore {
         if let Some((dirty, cb_shared, cb_tx)) = combined {
             if dirty {
                 self.commit.dirty = true;
+                self.commit.note_state_mutated();
             }
             if cb_shared {
                 app.notify_state_changed();

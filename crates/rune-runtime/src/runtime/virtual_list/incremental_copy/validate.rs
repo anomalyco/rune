@@ -18,15 +18,11 @@ impl RuntimeCore {
         &self,
         st: &mut VirtualSpanState,
         expected_doc_rev: Option<u64>,
-        expected_update_gen: u32,
     ) -> Result<(), SelectionCopyInvalidated> {
         let Some(v) = self.commit.virtuals.get(st.list_path.as_ref()) else {
             return Err(SelectionCopyInvalidated::VirtualKeysChanged);
         };
-        if self.commit.state_dirty
-            && (self.commit.commits != st.last_validated_commit
-                || self.commit.update_gen != expected_update_gen)
-        {
+        if self.prefix_hydration_state_untrusted() {
             return Err(SelectionCopyInvalidated::VirtualKeysChanged);
         }
         let unhydrated = st.has(VirtualSpanState::FLAG_UNHYDRATED);
@@ -86,15 +82,11 @@ impl RuntimeCore {
         &self,
         st: &mut MultiVirtualSpanState,
         expected_doc_rev: Option<u64>,
-        expected_update_gen: u32,
     ) -> Result<(), SelectionCopyInvalidated> {
         if self.selection_live(&st.group_path).is_none() {
             return Err(SelectionCopyInvalidated::VirtualKeysChanged);
         }
-        if self.commit.state_dirty
-            && (self.commit.commits != st.last_validated_commit
-                || self.commit.update_gen != expected_update_gen)
-        {
+        if self.prefix_hydration_state_untrusted() {
             return Err(SelectionCopyInvalidated::VirtualKeysChanged);
         }
         if self.commit.commits == st.last_validated_commit {

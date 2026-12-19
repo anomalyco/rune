@@ -503,27 +503,26 @@ impl RuntimeCore {
     }
 
     /// Extends a single virtual list's unhydrated prefix to at least `target_items` in place.
-    /// When app state may have changed since the last commit, bumps `keys_gen` on extension so
-    /// in-progress unhydrated selection copy jobs cannot read mutated keys under a stale generation.
+    /// Returns early without reading the retained `RowSource` while uncommitted app-state changes
+    /// are pending, avoiding out-of-bounds reads on truncated state and silent key poisoning before
+    /// `Measurement::window` reconciles `virtual_rows_version` and `keys_gen`.
     #[doc(hidden)] pub fn hydrate_virtual_prefix_to(
         &mut self,
         app: &dyn crate::runtime::ViewDriver,
         list_path: &str,
         target_items: usize,
     ) {
-        let untrusted = self.prefix_hydration_state_untrusted();
+        if self.prefix_hydration_state_untrusted() {
+            return;
+        }
         let Some(v) = self.commit.virtuals.get_mut(list_path) else {
             return;
         };
         if !v.has_unhydrated_prefix() || target_items <= v.keys.len() {
             return;
         }
-        let (prev_len, prev_gen) = (v.keys.len(), v.keys_gen());
         let renamed = v.ensure_prefix_hydrated_to(target_items, app.states_ref());
         let count = v.keys.len();
-        if untrusted && count != prev_len && v.keys_gen() == prev_gen {
-            v.keys_gen = v.keys_gen.wrapping_add(1);
-        }
         self.commit
             .key_diagnostics
             .record_virtual_duplicates(list_path, count, &renamed);
@@ -531,20 +530,18 @@ impl RuntimeCore {
     }
 
     /// Hydrates all live virtual lists with an unhydrated prefix to their full key tables in place.
-    /// Bumps `keys_gen` on any list extended while app state may differ from the last commit.
+    /// Returns early without reading retained `RowSource`s while app state is uncommitted.
     #[doc(hidden)] pub fn hydrate_all_virtual_prefixes(&mut self, app: &dyn crate::runtime::ViewDriver) {
-        let untrusted = self.prefix_hydration_state_untrusted();
+        if self.prefix_hydration_state_untrusted() {
+            return;
+        }
         let mut hydrated = false;
         for (path, v) in &mut self.commit.virtuals {
             if !v.has_unhydrated_prefix() {
                 continue;
             }
-            let (prev_len, prev_gen) = (v.keys.len(), v.keys_gen());
             let renamed = v.ensure_all_keys_hydrated(app.states_ref());
             let count = v.keys.len();
-            if untrusted && count != prev_len && v.keys_gen() == prev_gen {
-                v.keys_gen = v.keys_gen.wrapping_add(1);
-            }
             self.commit
                 .key_diagnostics
                 .record_virtual_duplicates(path, count, &renamed);

@@ -99,6 +99,7 @@ impl RuntimeCore {
                 if let Some(f) = read.take() {
                     f(app.states(), usage, out);
                     this.commit.dirty = true;
+                    this.commit.note_state_mutated();
                 }
             });
             let stayed_local = tx.stays_local();

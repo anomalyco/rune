@@ -2,10 +2,12 @@
 //! prefixes (`#10261`).
 
 use std::borrow::Cow;
+use std::cell::Cell;
+use std::rc::Rc;
 
 use crate::{
-    Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, SelectionCopyBudget, SelectionCopyInvalidated,
-    SelectionCopyStep, TextStyle, col, text,
+    Cx, El, Env, GrowthSpec, RetainedRegion, Runtime, ScrollSpec, SelectionCopyBudget,
+    SelectionCopyInvalidated, SelectionCopyStep, TextStyle, VirtualSelectionEndpoint, col, text,
 };
 
 const COUNT: usize = 400;
@@ -412,25 +414,28 @@ fn unhydrated_incremental_copy_invalidates_on_uncommitted_update_and_poll() {
         SelectionCopyStep::Invalidated(SelectionCopyInvalidated::VirtualKeysChanged)
     );
 
-    // 3. Job started after an already-pending `update` still completes when nothing else mutates.
+    // 3. Jobs started while an uncommitted `update` is pending invalidate instead of reading a
+    //    stale committed span against a swapped or truncated `RowSource`.
     let mut rt_same_dirty = new_unversioned();
     drag_header_to_footer(&mut rt_same_dirty);
-    rt_same_dirty.update(|rows, _| rows.swap(99, 100));
+    rt_same_dirty.update(|rows, _| rows.swap(0, 100));
     let mut job_dirty = rt_same_dirty
         .begin_selection_copy()
-        .expect("already-dirty job");
-    assert_pending(
-        rt_same_dirty.step_selection_copy(&mut job_dirty, SelectionCopyBudget::rows(100)),
-        100,
-        COUNT,
+        .expect("already-dirty swap job");
+    assert_eq!(
+        rt_same_dirty.step_selection_copy(&mut job_dirty, SelectionCopyBudget::rows(1000)),
+        SelectionCopyStep::Invalidated(SelectionCopyInvalidated::VirtualKeysChanged)
     );
-    let SelectionCopyStep::Complete(dirty_copy) =
-        rt_same_dirty.step_selection_copy(&mut job_dirty, SelectionCopyBudget::rows(1000))
-    else {
-        panic!("expected Complete when no update ran after begin_selection_copy");
-    };
-    assert_eq!(dirty_copy.text().matches("item-099").count(), 1);
-    assert_eq!(dirty_copy.text().matches("item-100").count(), 1);
+    let mut rt_trunc_dirty = new_unversioned();
+    drag_header_to_footer(&mut rt_trunc_dirty);
+    rt_trunc_dirty.update(|rows, _| rows.truncate(50));
+    let mut job_trunc = rt_trunc_dirty
+        .begin_selection_copy()
+        .expect("already-dirty truncate job");
+    assert_eq!(
+        rt_trunc_dirty.step_selection_copy(&mut job_trunc, SelectionCopyBudget::rows(1000)),
+        SelectionCopyStep::Invalidated(SelectionCopyInvalidated::VirtualKeysChanged)
+    );
 
     // 4. Swap performed inside `poll()` (sets `ran` without `commit.dirty`) before commit.
     let mut rt_poll = new_unversioned();
@@ -457,17 +462,58 @@ fn unhydrated_incremental_copy_invalidates_on_uncommitted_update_and_poll() {
         SelectionCopyStep::Invalidated(SelectionCopyInvalidated::VirtualKeysChanged)
     );
 
-    // 5. Direct `hydrate_virtual_prefix_to` while dirty bumps `keys_gen` even before commit.
+    // 5. Direct hydration returns early while uncommitted state is pending (no OOB on truncate).
     let mut rt_direct = new_unversioned();
-    let direct_gen = rt_direct.core().commit.virtuals[LIST_PATH].keys_gen();
-    rt_direct.update(|rows, _| rows.swap(99, 100));
+    let len_before = rt_direct.core().commit.virtuals[LIST_PATH].keys.len();
+    rt_direct.update(|rows, _| rows.truncate(50));
     {
         let (core, app) = rt_direct.split_mut();
         core.hydrate_virtual_prefix_to(&app, LIST_PATH, COUNT);
+        core.hydrate_all_virtual_prefixes(&app);
     }
-    assert_ne!(
-        rt_direct.core().commit.virtuals[LIST_PATH].keys_gen(),
-        direct_gen
+    let vd = &rt_direct.core().commit.virtuals[LIST_PATH];
+    assert!(vd.has_unhydrated_prefix());
+    assert_eq!(vd.keys.len(), len_before);
+    assert!(!rt_direct.set_virtual_selection(
+        VirtualSelectionEndpoint::new(LIST_PATH, "r-1", "", 0),
+        VirtualSelectionEndpoint::new(LIST_PATH, "r-350", "", 0),
+    ));
+    rt_direct.frame(FRAME_DT);
+    assert_eq!(rt_direct.core().commit.virtuals[LIST_PATH].keys.len(), 50);
+
+    // 6. Direct `rt.state` mutation paired with `rt.invalidate()` invalidates before frame().
+    let mut rt_inv = new_unversioned();
+    drag_header_to_footer(&mut rt_inv);
+    let mut job_inv = rt_inv.begin_selection_copy().expect("invalidate job");
+    assert_pending(
+        rt_inv.step_selection_copy(&mut job_inv, SelectionCopyBudget::rows(100)),
+        100,
+        COUNT,
+    );
+    rt_inv.state.swap(99, 100);
+    rt_inv.invalidate();
+    assert_eq!(
+        rt_inv.step_selection_copy(&mut job_inv, SelectionCopyBudget::rows(1000)),
+        SelectionCopyStep::Invalidated(SelectionCopyInvalidated::VirtualKeysChanged)
+    );
+
+    // 7. Standalone hidden/timer poll mutation invalidates before frame().
+    let mut rt_hid = new_unversioned();
+    drag_header_to_footer(&mut rt_hid);
+    let mut job_hid = rt_hid.begin_selection_copy().expect("hidden poll job");
+    assert_pending(
+        rt_hid.step_selection_copy(&mut job_hid, SelectionCopyBudget::rows(100)),
+        100,
+        COUNT,
+    );
+    rt_hid.poll = Some(|rows, _, _| {
+        rows.swap(99, 100);
+        true
+    });
+    assert!(rt_hid.poll_hidden());
+    assert_eq!(
+        rt_hid.step_selection_copy(&mut job_hid, SelectionCopyBudget::rows(1000)),
+        SelectionCopyStep::Invalidated(SelectionCopyInvalidated::VirtualKeysChanged)
     );
 }
 
@@ -536,4 +582,163 @@ fn unhydrated_multi_list_incremental_copy_invalidates_on_swap() {
         panic!("expected Complete for clean multi-list copy");
     };
     assert_eq!(copy.text(), rt_ok.selected_text().expect("selected text"));
+}
+
+#[test]
+fn retained_update_preserves_retained_commit_and_invalidates_uncommitted_copy() {
+    struct RetainedState {
+        count: u32,
+        rows: Vec<usize>,
+        region: RetainedRegion,
+        root_views: Rc<Cell<usize>>,
+    }
+
+    fn retained_view(s: &RetainedState, _: &mut Cx<RetainedState>) -> El {
+        s.root_views.set(s.root_views.get() + 1);
+        let style = row_style();
+        let badge = s
+            .region
+            .view("badge", |s: &RetainedState, _| {
+                text(format!("c={}", s.count))
+                    .key("lbl")
+                    .font(row_style())
+                    .h(20.0)
+            })
+            .size(300.0, 20.0);
+        col().size(300.0, 180.0).child(badge).child(
+            col()
+                .key("grp")
+                .size(300.0, 160.0)
+                .selection_group(true)
+                .child(text("HDR").key("hdr").font(style).h(20.0).selectable(true))
+                .child(
+                    col()
+                        .key("vp")
+                        .size(300.0, 100.0)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .child(
+                            col()
+                                .key("list")
+                                .w_full()
+                                .growth(GrowthSpec::default())
+                                .virtual_rows(
+                                    s.rows.len(),
+                                    20.0,
+                                    |s: &RetainedState, i| Cow::Owned(format!("r-{}", s.rows[i])),
+                                    move |s: &RetainedState, i| {
+                                        text(format!("item-{:03}", s.rows[i]))
+                                            .key(format!("t-{}", s.rows[i]))
+                                            .font(style)
+                                            .h(20.0)
+                                            .selectable(true)
+                                    },
+                                ),
+                        ),
+                )
+                .child(text("FTR").key("ftr").font(style).h(20.0).selectable(true)),
+        )
+    }
+
+    let make = || {
+        let views = Rc::new(Cell::new(0usize));
+        let mut rt = Runtime::new(
+            RetainedState {
+                count: 0,
+                rows: (0..COUNT).collect(),
+                region: RetainedRegion::new(),
+                root_views: Rc::clone(&views),
+            },
+            retained_view,
+            (300.0, 180.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        assert_eq!(views.get(), 1);
+        (rt, views)
+    };
+
+    // 1. `update_retained` must keep `CommitKind::Retained` reachable (no root rebuild).
+    let (mut rt_ret, views) = make();
+    rt_ret.update_retained(|s, tx| {
+        s.count = 1;
+        tx.instant();
+        s.region.invalidate();
+    });
+    assert!(!rt_ret.core().commit.state_dirty);
+    assert!(rt_ret.core().commit.row_source_untrusted);
+    rt_ret.frame(FRAME_DT);
+    assert_eq!(
+        views.get(),
+        1,
+        "root view must not re-run for update_retained"
+    );
+    assert_eq!(rt_ret.retained_stats().splices, 1);
+    assert_eq!(rt_ret.retained_stats().fallbacks, 0);
+    assert!(!rt_ret.core().commit.row_source_untrusted);
+
+    // 2. An uncommitted `update_retained` still invalidates `step_selection_copy` before frame().
+    let (mut rt_copy, _) = make();
+    drag_header_to_footer(&mut rt_copy);
+    let mut job = rt_copy.begin_selection_copy().expect("retained copy job");
+    assert_pending(
+        rt_copy.step_selection_copy(&mut job, SelectionCopyBudget::rows(100)),
+        100,
+        COUNT,
+    );
+    rt_copy.update_retained(|s, tx| {
+        s.count = 2;
+        tx.instant();
+        s.region.invalidate();
+    });
+    assert_eq!(
+        rt_copy.step_selection_copy(&mut job, SelectionCopyBudget::rows(1000)),
+        SelectionCopyStep::Invalidated(SelectionCopyInvalidated::VirtualKeysChanged)
+    );
+}
+
+#[test]
+fn host_virtual_incremental_copy_invalidates_on_uncommitted_mutation() {
+    let ep_0 = VirtualSelectionEndpoint::new(LIST_PATH, "r-0", "", 0);
+    let ep_1 = VirtualSelectionEndpoint::new(LIST_PATH, "r-1", "", 0);
+    let ep_1_mid = VirtualSelectionEndpoint::new(LIST_PATH, "r-1", "", 4);
+    let ep_350 = VirtualSelectionEndpoint::new(LIST_PATH, "r-350", "", 8);
+
+    // 1. Mid-copy swap without frame() -> VirtualKeysChanged.
+    let mut rt_swap = new_unversioned();
+    assert!(rt_swap.set_virtual_selection(ep_1.clone(), ep_350.clone()));
+    let mut job_swap = rt_swap.begin_selection_copy().expect("host swap job");
+    assert_pending(
+        rt_swap.step_selection_copy(&mut job_swap, SelectionCopyBudget::rows(100)),
+        100,
+        350,
+    );
+    rt_swap.update(|rows, _| rows.swap(99, 100));
+    assert_eq!(
+        rt_swap.step_selection_copy(&mut job_swap, SelectionCopyBudget::rows(1000)),
+        SelectionCopyStep::Invalidated(SelectionCopyInvalidated::VirtualKeysChanged)
+    );
+
+    // 2. Truncate before begin_selection_copy() -> VirtualKeysChanged without OOB read.
+    let mut rt_trunc = new_unversioned();
+    assert!(rt_trunc.set_virtual_selection(ep_1.clone(), ep_350.clone()));
+    rt_trunc.update(|rows, _| rows.truncate(10));
+    let mut job_trunc = rt_trunc.begin_selection_copy().expect("host trunc job");
+    assert_eq!(
+        rt_trunc.step_selection_copy(&mut job_trunc, SelectionCopyBudget::rows(1000)),
+        SelectionCopyStep::Invalidated(SelectionCopyInvalidated::VirtualKeysChanged)
+    );
+
+    // 3. Selection-only dirty from an earlier `set_virtual_selection` does not block hydration.
+    let mut rt_ok = new_unversioned();
+    assert!(rt_ok.set_virtual_selection(ep_0, ep_1_mid));
+    assert!(rt_ok.core().commit.dirty);
+    assert!(!rt_ok.core().commit.row_source_untrusted);
+    assert!(rt_ok.set_virtual_selection(ep_1, ep_350));
+    let mut job_ok = rt_ok.begin_selection_copy().expect("host ok job");
+    assert!(matches!(
+        rt_ok.step_selection_copy(&mut job_ok, SelectionCopyBudget::rows(1000)),
+        SelectionCopyStep::Complete(_)
+    ));
 }

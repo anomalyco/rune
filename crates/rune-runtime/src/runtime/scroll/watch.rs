@@ -381,6 +381,7 @@ impl RuntimeCore {
                         payload,
                     );
                     self.commit.dirty = true;
+                    self.commit.note_state_mutated();
                     any_shared = true;
                     any_followup = true;
                     break;
@@ -419,6 +420,9 @@ impl RuntimeCore {
                 crate::runtime::input::action::merge(&mut self.frame.pending, one);
                 if !all_owned_here {
                     self.commit.dirty = true;
+                    self.commit.note_state_mutated();
+                } else {
+                    self.commit.note_retained_state_mutated();
                 }
                 any_followup = true;
             } else {
@@ -429,6 +433,7 @@ impl RuntimeCore {
                 }
                 crate::runtime::input::action::merge(&mut self.frame.pending, one);
                 self.commit.dirty = true;
+                self.commit.note_state_mutated();
                 any_followup = true;
             }
         }

@@ -352,6 +352,9 @@ impl RuntimeCore {
         } else if consumed {
             if !retained_only {
                 self.commit.dirty = true;
+                self.commit.note_state_mutated();
+            } else {
+                self.commit.note_retained_state_mutated();
             }
             if !local_only {
                 app.notify_state_changed();

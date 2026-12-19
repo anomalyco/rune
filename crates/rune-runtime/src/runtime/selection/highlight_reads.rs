@@ -460,6 +460,7 @@ impl RuntimeCore {
             });
             if !ok {
                 self.commit.dirty = true;
+                self.commit.note_state_mutated();
                 ran_shared = true;
                 break;
             }
@@ -469,6 +470,7 @@ impl RuntimeCore {
                 one.strip_live_only_motion();
             } else {
                 self.commit.dirty = true;
+                self.commit.note_state_mutated();
             }
             if !stayed_local {
                 ran_shared = true;

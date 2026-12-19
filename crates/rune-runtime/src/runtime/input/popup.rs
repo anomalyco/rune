@@ -189,6 +189,7 @@ impl RuntimeCore {
         let local_only = one.stays_local() || field_local;
         merge(out_tx, one);
         self.commit.dirty = true;
+        self.commit.note_state_mutated();
         if !local_only {
             app.notify_state_changed();
         }

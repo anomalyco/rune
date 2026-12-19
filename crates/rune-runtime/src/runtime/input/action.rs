@@ -313,6 +313,8 @@ impl RuntimeCore {
             if let Some((note, started)) = timed {
                 self.interaction_ran(note, started);
             }
+        } else if res.retained_only {
+            self.commit.note_retained_state_mutated();
         }
         #[cfg(debug_assertions)]
         if res.ran && checks == self.frame.live_checks() && name.starts_with("on_") {

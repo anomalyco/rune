@@ -159,6 +159,9 @@ impl RuntimeCore {
         let Some(list_node) = self.selection_live(list_path) else {
             return (SelectionCopyStep::Invalidated(SelectionCopyInvalidated::VirtualKeysChanged), true);
         };
+        if self.prefix_hydration_state_untrusted() {
+            return (SelectionCopyStep::Invalidated(SelectionCopyInvalidated::VirtualKeysChanged), true);
+        }
         if self.commit.commits != st.last_validated_commit {
             let (Some(r0), Some(r1)) = (v.index_of(&st.first_row_key), v.index_of(&st.last_row_key))
             else {
