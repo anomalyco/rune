@@ -440,7 +440,7 @@ fn preflight_enforces_caller_supplied_image_limits() {
 }
 
 #[cfg(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
-fn try_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+pub(super) fn try_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     match super::rgba(bytes) {
         Ok(decoded) => Some(decoded),
         Err(err) if super::is_codec_unavailable(&err) => None,
@@ -511,7 +511,7 @@ fn avif_enforces_frame_size_limit_and_conversion_budget() {
 }
 
 /// Builds a minimal AVIF container with arbitrary `colr` boxes associated to given item IDs.
-fn build_avif_with_colr(colr_entries: &[(u16, &[u8])]) -> Vec<u8> {
+pub(super) fn build_avif_with_colr(colr_entries: &[(u16, &[u8])]) -> Vec<u8> {
     let ftyp = bmff_box(b"ftyp", b"avif\0\0\0\0mif1avif");
     let pitm = full_box(b"pitm", 0, 0, &1u16.to_be_bytes());
     let primary_av1 = seq_hdr_reduced(16, 16, false, false);
@@ -593,8 +593,8 @@ fn avif_inspect_extracts_primary_colr_prof_and_ricc_profiles() {
     assert_eq!(inspect(&build_avif_with_colr(&[(1, b"pr")])), Ok(None));
 }
 
-#[cfg(all(feature = "avif", feature = "icc", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
-fn inject_colr_into_hello_avif(orig: &[u8], fourcc: &[u8; 4], icc: &[u8]) -> Vec<u8> {
+#[cfg(all(feature = "avif", not(any(target_arch = "arm", all(target_arch = "wasm32", target_os = "unknown")))))]
+pub(super) fn inject_colr_into_hello_avif(orig: &[u8], fourcc: &[u8; 4], icc: &[u8]) -> Vec<u8> {
     let u32_be = |b: &[u8]| u32::from_be_bytes(b.try_into().unwrap()) as usize;
     let ftyp_len = u32_be(&orig[0..4]);
     let meta_start = ftyp_len;
