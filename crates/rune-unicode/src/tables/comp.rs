@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Unicode-3.0
 //
 // UNICODE LICENSE V3 -- COPYRIGHT AND PERMISSION NOTICE
-// Copyright © 1991-2025 Unicode, Inc. All rights reserved.
-// Derived from Unicode Character Database (UCD) 17.0.0 (https://www.unicode.org/license.txt).
+// Copyright © 1991-2026 Unicode, Inc. All rights reserved.
+// Derived from Unicode Character Database (UCD) 18.0.0 (https://www.unicode.org/license.txt).
 //
 // Permission is hereby granted, free of charge, to any person obtaining a copy
 // of data files and any associated documentation (the "Data Files") or software
