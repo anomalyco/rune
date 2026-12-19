@@ -19,6 +19,7 @@ pub(super) fn pi16(o: &mut Vec<u8>, v: i16) {
 pub(super) fn pu32(o: &mut Vec<u8>, v: u32) {
     o.extend_from_slice(&v.to_be_bytes());
 }
+#[cfg(feature = "aat")]
 pub(super) fn pi32(o: &mut Vec<u8>, v: i32) {
     o.extend_from_slice(&v.to_be_bytes());
 }

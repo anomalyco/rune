@@ -59,6 +59,8 @@ fn set_cap_bytes<T>(s: &HashSet<T>) -> usize {
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub last_reused_nodes: usize,
     #[cfg(any(test, feature = "test-helpers"))]
+    #[doc(hidden)] pub last_reused_spans: usize,
+    #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub remount_last_interior_visited: usize,
 }
 
@@ -84,6 +86,8 @@ impl Default for MemoReuseCache {
             tables_gauge: procwatch::Lease::empty(crate::memo::live_gauge()),
             #[cfg(any(test, feature = "test-helpers"))]
             last_reused_nodes: 0,
+            #[cfg(any(test, feature = "test-helpers"))]
+            last_reused_spans: 0,
             #[cfg(any(test, feature = "test-helpers"))]
             remount_last_interior_visited: 0,
         }

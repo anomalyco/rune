@@ -123,6 +123,7 @@ pub use pipeline::{
 pub use reference::{gamut_to_linear_srgb, matrix_kr_kb};
 pub use reference::{linear, nv12_reference, p010_reference, synthetic};
 pub(crate) use release::replace as replace_release;
+pub use rune_core::hosted_surface::{NativeSurfaceId, SampledSurfaceFrame};
 pub use rune_image::ColorGamut;
 #[doc(hidden)]
 pub use rune_image::place;
@@ -188,6 +189,7 @@ pub struct FrameTiming {
 pub type FrameObserver = Arc<dyn Fn(FrameTiming) + Send + Sync>;
 
 struct State {
+    id: NativeSurfaceId,
     latest: Option<Arc<Frame>>,
     /// Owned incremental delta bound to `latest` under the mailbox lock (zero global registry).
     latest_byte_delta: Option<ByteFrameDelta>,
@@ -206,6 +208,7 @@ struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            id: NativeSurfaceId::next(),
             latest: None,
             latest_byte_delta: None,
             revision: next_revision(),
@@ -674,6 +677,14 @@ impl NativeSurface {
     #[doc(hidden)]
     pub fn set_error(&self, error: Option<String>) {
         self.state().error = error;
+    }
+
+    /// Stable, monotonic identifier for this surface, shared by all clones and never reused after
+    /// drop.
+    #[inline]
+    #[must_use]
+    pub fn id(&self) -> NativeSurfaceId {
+        self.state().id
     }
 
     #[doc(hidden)]

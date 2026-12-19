@@ -48,6 +48,7 @@ pub use self::unfocused::{
     let (Some(l), Some((gpu, renderer))) = (host.win.as_mut(), host.gpu.as_mut()) else {
         unreachable!("window and gpu live across frame");
     };
+    crate::frame::encoded::begin_sampled_surfaces(&host.frame_reports, renderer);
     let target_format = crate::window::blend_target(l.config.format, host.app.rt().srgb_blend());
     let view = drawable.texture.create_view(&rune_gpu::TextureViewDescriptor {
         format: (target_format != l.config.format).then_some(target_format),

@@ -834,3 +834,115 @@ fn tree_json_emits_busy_only_when_true() {
     assert!(cleared.get("busy").is_none(), "cleared busy must omit busy in --tree elements: {cleared}");
     assert!(find_a11y(&tree["accessibility"], "busy-list").unwrap().get("states").is_none());
 }
+
+#[test]
+fn tree_json_emits_ink_bounds_for_non_empty_unsecured_text_only() {
+    struct State {
+        plain: crate::TextEdit,
+        empty: crate::TextEdit,
+        secret: crate::TextEdit,
+    }
+    let view = |s: &State, _: &mut Cx<State>| {
+        let style = crate::TextStyle::new(14.0, 400.0).lh(20.0);
+        crate::col().key("root").size(320.0, 640.0).gap(4.0)
+            .child(crate::el().key("plain").size(40.0, 20.0))
+            .child(crate::row().key("wrapper").size(120.0, 40.0).child(crate::el().size(20.0, 10.0)))
+            .child(crate::text("").key("empty-text").size(120.0, 24.0).font(style))
+            .child(crate::text("Hi").key("start").size(200.0, 60.0).font(style))
+            .child(
+                crate::text("Hi")
+                    .key("center")
+                    .size(200.0, 60.0)
+                    .font(style)
+                    .align(crate::Align::Center)
+                    .align_y(crate::Align::Center),
+            )
+            .child(
+                crate::text("Hi")
+                    .key("end")
+                    .size(200.0, 60.0)
+                    .font(style)
+                    .align(crate::Align::End)
+                    .align_y(crate::Align::End),
+            )
+            .child(
+                crate::text("Hi")
+                    .key("padded")
+                    .size(200.0, 60.0)
+                    .pl(36.0)
+                    .pr(8.0)
+                    .pt(12.0)
+                    .pb(4.0)
+                    .font(style),
+            )
+            .child(
+                crate::text("Alpha beta parameterization")
+                    .key("wrapped-center")
+                    .size(150.0, 100.0)
+                    .font(style)
+                    .wrap()
+                    .align(crate::Align::Center)
+                    .align_y(crate::Align::Center),
+            )
+            .child(
+                crate::text_input(&s.plain, style)
+                    .key("input")
+                    .size(160.0, 48.0)
+                    .px(10.0)
+                    .single_line()
+                    .align_y(crate::Align::Center),
+            )
+            .child(crate::text_input(&s.empty, style).key("empty-input").size(160.0, 28.0))
+            .child(crate::text("top-secret").key("secure-text").size(120.0, 24.0).font(style).secure())
+            .child(crate::text_input(&s.secret, style).key("secure-input").size(120.0, 24.0))
+    };
+    let read_rect = |v: &rune_json::Value, field: &str| -> [f64; 4] {
+        let a = v[field].as_array().unwrap_or_else(|| panic!("missing {field}: {v}"));
+        [a[0].as_f64().unwrap(), a[1].as_f64().unwrap(), a[2].as_f64().unwrap(), a[3].as_f64().unwrap()]
+    };
+
+    for scale in [1.0f32, 2.0] {
+        let mut secret = crate::TextEdit::new("super-secret");
+        secret.set_secure(true);
+        let mut rt = Runtime::new(
+            State { plain: crate::TextEdit::new("Hello"), empty: crate::TextEdit::new(""), secret },
+            view,
+            (320.0, 640.0),
+            Env::new(true, scale),
+        );
+        rt.frame(0.0);
+        let tree = tree_json(&rt, 0.0);
+        let els = tree["elements"].as_array().unwrap();
+        let node = |k: &str| els.iter().find(|e| e["key"].as_str() == Some(k)).unwrap();
+
+        for omitted in ["plain", "wrapper", "empty-text", "empty-input", "secure-text", "secure-input"] {
+            assert!(node(omitted).get("inkBounds").is_none(), "scale={scale} {omitted}: {}", node(omitted));
+        }
+
+        let (sr, si) = (read_rect(node("start"), "rect"), read_rect(node("start"), "inkBounds"));
+        assert!(si[2] > 0.0 && si[2] < 100.0 && si[3] > 0.0 && si[3] <= 24.0, "scale={scale} start={si:?}");
+        assert!((si[0] - sr[0]).abs() <= 1.0 && (si[1] - sr[1]).abs() <= 1.0, "scale={scale} {sr:?} {si:?}");
+
+        let (cr, ci) = (read_rect(node("center"), "rect"), read_rect(node("center"), "inkBounds"));
+        assert!(ci[2] > 0.0 && ci[2] < 100.0, "scale={scale} center={ci:?}");
+        assert!(((ci[0] + ci[2] * 0.5) - (cr[0] + cr[2] * 0.5)).abs() <= 1.5, "scale={scale} center x: {cr:?} {ci:?}");
+        assert!(((ci[1] + ci[3] * 0.5) - (cr[1] + cr[3] * 0.5)).abs() <= 1.5, "scale={scale} center y: {cr:?} {ci:?}");
+
+        let (wr, wi) = (read_rect(node("wrapped-center"), "rect"), read_rect(node("wrapped-center"), "inkBounds"));
+        assert!(wi[2] > si[2] && wi[2] < wr[2], "scale={scale} wrapped-center w: {wr:?} {wi:?}");
+        assert!(wi[3] > si[3] * 1.5 && wi[3] < wr[3], "scale={scale} wrapped-center h: {wr:?} {wi:?}");
+        assert!(((wi[0] + wi[2] * 0.5) - (wr[0] + wr[2] * 0.5)).abs() <= 1.5, "scale={scale} wrapped-center x: {wr:?} {wi:?}");
+        assert!(((wi[1] + wi[3] * 0.5) - (wr[1] + wr[3] * 0.5)).abs() <= 1.5, "scale={scale} wrapped-center y: {wr:?} {wi:?}");
+
+        let (er, ei) = (read_rect(node("end"), "rect"), read_rect(node("end"), "inkBounds"));
+        assert!(((ei[0] + ei[2]) - (er[0] + er[2])).abs() <= 1.5, "scale={scale} end x: {er:?} {ei:?}");
+        assert!(((ei[1] + ei[3]) - (er[1] + er[3])).abs() <= 1.5, "scale={scale} end y: {er:?} {ei:?}");
+
+        let (pr, pi) = (read_rect(node("padded"), "rect"), read_rect(node("padded"), "inkBounds"));
+        assert!((pi[0] - (pr[0] + 36.0)).abs() <= 1.0 && (pi[1] - (pr[1] + 12.0)).abs() <= 1.0, "scale={scale} pad: {pr:?} {pi:?}");
+
+        let (ir, ii) = (read_rect(node("input"), "rect"), read_rect(node("input"), "inkBounds"));
+        assert!((ii[0] - (ir[0] + 10.0)).abs() <= 1.0, "scale={scale} input x: {ir:?} {ii:?}");
+        assert!(((ii[1] + ii[3] * 0.5) - (ir[1] + ir[3] * 0.5)).abs() <= 1.5, "scale={scale} input y: {ir:?} {ii:?}");
+    }
+}
