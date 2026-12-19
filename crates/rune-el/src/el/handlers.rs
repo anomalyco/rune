@@ -19,6 +19,9 @@ mod setters;
 mod setters_tests;
 mod system_context_menu;
 #[doc(hidden)] pub mod text;
+pub(crate) mod zst_cache;
+#[cfg(test)]
+mod zst_cache_tests;
 
 pub use drag_drop::{
     AcceptsDragHandler, AcceptsPayloadHandler, DragPayloadHandler, DragPreviewHandler,
