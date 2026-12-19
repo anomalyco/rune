@@ -32,6 +32,13 @@ fn shrink_vec_to_zero<T>(v: &mut Vec<T>, cap: usize) {
     }
 }
 
+fn shrink_vec_hysteresis<T>(v: &mut Vec<T>, floor: usize) {
+    let target = v.len().max(floor);
+    if v.capacity() > target.saturating_mul(2) {
+        v.shrink_to(target);
+    }
+}
+
 fn prune_gen_table<K: Eq + core::hash::Hash>(
     table: &mut FxHashMap<K, TargetGeneration>,
     floor: &mut TargetGeneration,
@@ -84,8 +91,23 @@ impl PresentBridge {
                 self.base_overlay_hits = Vec::new();
             }
         }
+        self.shrink_live_instance_buffers();
         self.prune_retired_generations(false);
         self.update_gauge();
+    }
+
+    fn shrink_live_instance_buffers(&mut self) {
+        if self.open_capture.is_some() {
+            return;
+        }
+        if self.has_base_stream {
+            shrink_vec_hysteresis(&mut self.base_instances, 256);
+        }
+        for content in &mut self.contents {
+            if let Some(instances) = Arc::get_mut(&mut content.instances) {
+                shrink_vec_hysteresis(instances, 256);
+            }
+        }
     }
 
     /// Trims transient buffers during rest; returns `true` when the bridge is completely idle and
@@ -144,6 +166,9 @@ impl PresentBridge {
             self.local_feedback.clear();
             self.shutdown_cold();
             return true;
+        }
+        if idle_rest {
+            self.shrink_live_instance_buffers();
         }
         self.update_gauge();
         false
