@@ -114,18 +114,21 @@ impl crate::runtime::RuntimeCore {
             return cached;
         }
         let virtual_selection = self.lazy_virtual_selection().map(Rc::new);
+        let untrusted = self.prefix_hydration_state_untrusted();
         let selection = if virtual_selection.as_ref().is_some_and(|v| v.has_provider()) {
             None
-        } else if self.selection_skips_eager_collection() {
+        } else if self.selection_skips_eager_collection() || untrusted {
             self.collect_virtual_selection_mounted_pinned(None).map(Rc::new)
         } else {
             self.selection(app).map(Rc::new)
         };
-        self.edit.cache_selection_snapshot(
-            self.commit.commits,
-            selection.clone(),
-            virtual_selection.clone(),
-        );
+        if !untrusted {
+            self.edit.cache_selection_snapshot(
+                self.commit.commits,
+                selection.clone(),
+                virtual_selection.clone(),
+            );
+        }
         (selection, virtual_selection)
     }
 
@@ -181,7 +184,7 @@ impl crate::runtime::RuntimeCore {
         if self.edit.sel_heard.by_path.is_empty() && !watchers.iter().any(|&w| selected.iter().any(|&j| inside(w, j))) {
             return Vec::new();
         }
-        let skip_eager_text = self.selection_skips_eager_collection();
+        let skip_eager_text = self.selection_skips_eager_collection() || self.prefix_hydration_state_untrusted();
         let (sel, vsel) = if !selected.is_empty() { self.selection_state_snapshot(app) } else { (None, None) };
         let (mut out, mut heard) = (Vec::new(), crate::runtime::HashMap::default());
         for w in watchers {
