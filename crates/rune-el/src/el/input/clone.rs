@@ -29,7 +29,9 @@ impl InputSpec {
     }
 
     /// Clones this `InputSpec`, sharing the detached `TextEdit` snapshot when neither the spec nor
-    /// its enclosing flatten context (`in_secure`) is secure, and deep-cloning it otherwise.
+    /// its enclosing flatten context (`in_secure`) is secure, and deep-cloning it otherwise. When
+    /// `in_secure` is `true`, preserves `secure = true` on the returned spec so subsequent clones
+    /// stay detached and `recycle_box` / `reset_for_pool` drop and wipe it instead of pooling it.
     #[allow(clippy::clone_on_copy)]
     #[doc(hidden)]
     pub fn clone_for_flatten(&self, in_secure: bool) -> Self {
@@ -109,7 +111,8 @@ impl InputSpec {
             text_replacements,
             geometry,
         } = self;
-        let edit = if in_secure || *secure || edit.is_secure() {
+        let secure = in_secure || *secure;
+        let edit = if secure || edit.is_secure() {
             SharedBox::new((**edit).clone())
         } else {
             edit.clone()
@@ -179,7 +182,7 @@ impl InputSpec {
             read_only: *read_only,
             selectable: *selectable,
             local_only: *local_only,
-            secure: *secure,
+            secure,
             selection_style: selection_style.clone(),
             input_mode: *input_mode,
             enter_key_hint: *enter_key_hint,

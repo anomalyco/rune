@@ -129,10 +129,40 @@ fn input_spec_clone_detaches_direct_flagged_and_inherited_secure_snapshots() {
         let plain_edit = TextEdit::new(make_doc(64 * 1024));
         let plain_flags = super::InputModelFlags::of(&plain_edit);
         let mut plain = Box::new(InputSpec::new(plain_edit, plain_flags));
-        let inherited = plain.clone_for_flatten(true);
+        let mut inherited = Box::new(plain.clone_for_flatten(true));
         assert!(!SharedBox::ptr_eq(&plain.edit, &inherited.edit));
         assert!(plain.is_edit_unique() && inherited.is_edit_unique());
-        drop(inherited);
+        assert!(inherited.secure && !plain.secure && !inherited.edit.is_secure());
+
+        let inherited2 = inherited.clone();
+        let (inh2_ptr, inh2_cap) = (
+            inherited2.edit.text.as_ptr(),
+            inherited2.edit.text.capacity(),
+        );
+        assert!(!SharedBox::ptr_eq(&inherited.edit, &inherited2.edit));
+        assert!(!SharedBox::ptr_eq(&plain.edit, &inherited2.edit));
+        assert!(inherited.is_edit_unique() && inherited2.is_edit_unique());
+        assert!(inherited2.secure && !inherited2.edit.is_secure());
+        assert_ne!(inherited.edit.text.as_ptr(), inh2_ptr);
+        let (_, inh2_check) = watch_release(inh2_ptr, inh2_cap, || drop(inherited2));
+        assert_eq!(inh2_check, ReleaseCheck::Zeroed);
+
+        assert!(!inherited.reset_for_pool());
+        assert_eq!(inherited.edit.text.len(), 64 * 1024);
+        let plain_id = plain.edit.model_id();
+        let seed = Box::new(InputSpec::new(plain.edit.view_snapshot(), plain_flags));
+        InputSpec::recycle_box(plain_id, seed);
+        assert_eq!(InputSpec::pool_len(), 1);
+        let (inh_ptr, inh_cap) = (inherited.edit.text.as_ptr(), inherited.edit.text.capacity());
+        let inh_id = inherited.edit.model_id();
+        let (_, inh_check) = watch_release(inh_ptr, inh_cap, || {
+            InputSpec::recycle_box(inh_id, inherited);
+        });
+        assert_eq!(inh_check, ReleaseCheck::Zeroed);
+        assert_eq!(
+            (InputSpec::pool_len(), InputSpec::pool_leased_bytes()),
+            (0, 0)
+        );
 
         plain.secure = true;
         let flagged = plain.clone();
@@ -141,6 +171,43 @@ fn input_spec_clone_detaches_direct_flagged_and_inherited_secure_snapshots() {
         InputSpec::recycle_box(flagged.edit.model_id(), flagged);
         assert_eq!(InputSpec::pool_len(), 0);
         drop(plain);
+
+        fn owned_secure_view(s: &TextEdit, _: &mut Cx<TextEdit>) -> El {
+            col().size(640.0, 480.0).secure().child(
+                text_input(s, TextStyle::new(14.0, 400.0))
+                    .key("owned")
+                    .w(600.0),
+            )
+        }
+        let mut owned_rt = Runtime::new(
+            TextEdit::new(make_doc(64 * 1024)),
+            owned_secure_view,
+            (640.0, 480.0),
+            Env::new(true, 1.0),
+        );
+        owned_rt.frame(0.0);
+        let owned_inp = mounted_input(&owned_rt, "owned");
+        assert!(owned_inp.secure && owned_inp.is_edit_unique() && !owned_inp.edit.is_secure());
+        let mut owned_clone = Box::new(owned_inp.clone());
+        assert!(!SharedBox::ptr_eq(&owned_inp.edit, &owned_clone.edit));
+        assert!(
+            owned_clone.is_edit_unique() && owned_clone.secure && !owned_clone.edit.is_secure()
+        );
+        assert!(!owned_clone.reset_for_pool());
+        let (oc_ptr, oc_cap) = (
+            owned_clone.edit.text.as_ptr(),
+            owned_clone.edit.text.capacity(),
+        );
+        let oc_id = owned_clone.edit.model_id();
+        let (_, oc_check) = watch_release(oc_ptr, oc_cap, || {
+            InputSpec::recycle_box(oc_id, owned_clone);
+        });
+        assert_eq!(oc_check, ReleaseCheck::Zeroed);
+        assert_eq!(
+            (InputSpec::pool_len(), InputSpec::pool_leased_bytes()),
+            (0, 0)
+        );
+        drop(owned_rt);
     });
 }
 
@@ -196,7 +263,11 @@ fn cached_region_and_memo_input_preserves_hint_ping_pongs_and_detaches_on_secure
                     2,
                     "{label}: cache + node share edit"
                 );
-                let want_hash = TextEdit::hash_bytes(inp.edit.text.as_bytes());
+                assert!(
+                    inp.edit.text == rt.state.doc.text,
+                    "{label}: mounted snapshot text must match live model",
+                );
+                let want_hash = TextEdit::hash_bytes(rt.state.doc.text.as_bytes());
                 assert_eq!(
                     inp.edit.certified_text_hash(),
                     Some(want_hash),
@@ -276,8 +347,15 @@ fn cached_region_and_memo_input_preserves_hint_ping_pongs_and_detaches_on_secure
             );
 
             // Same-length direct write updates the certified hash and edit hint without stale data.
+            let before_hash = TextEdit::hash_bytes(rt.state.doc.text.as_bytes());
+            let before_builds = rt.state.builds.get();
             rt.update(|s, _| s.doc.text.replace_range(0..1, "Z"));
             rt.frame(11.0 / 60.0);
+            assert_ne!(
+                TextEdit::hash_bytes(rt.state.doc.text.as_bytes()),
+                before_hash
+            );
+            assert_eq!(rt.state.builds.get(), before_builds + 1);
             assert_shared_and_hinted(&rt, &format!("{tag}/same-len"));
 
             // Holding an external `SharedBox` reader prevents recycling/mutation and wipes on drop.
@@ -303,10 +381,24 @@ fn cached_region_and_memo_input_preserves_hint_ping_pongs_and_detaches_on_secure
                 sec_inp.is_edit_unique(),
                 "{tag}: inherited secure node must detach edit"
             );
+            assert!(
+                sec_inp.secure && !sec_inp.edit.is_secure(),
+                "{tag}: inherited secure node must set spec.secure without mutating edit.is_secure"
+            );
             assert_ne!(
                 sec_inp.edit.text.as_ptr().addr(),
                 rt.state.built_buf.get().0
             );
+            let mut sec_clone = Box::new(sec_inp.clone());
+            assert!(!SharedBox::ptr_eq(&sec_inp.edit, &sec_clone.edit));
+            assert!(sec_clone.is_edit_unique() && sec_clone.secure);
+            assert!(!sec_clone.reset_for_pool());
+            let (sc_ptr, sc_cap) = (sec_clone.edit.text.as_ptr(), sec_clone.edit.text.capacity());
+            let sc_id = sec_clone.edit.model_id();
+            let (_, sc_check) = watch_release(sc_ptr, sc_cap, || {
+                InputSpec::recycle_box(sc_id, sec_clone);
+            });
+            assert_eq!(sc_check, ReleaseCheck::Zeroed);
             assert_eq!(
                 (InputSpec::pool_len(), InputSpec::pool_leased_bytes()),
                 (0, 0)

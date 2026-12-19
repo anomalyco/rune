@@ -424,6 +424,7 @@ impl FlattenEl for El {
         // Only a text field's element has to own its cold fields here; a memo placeholder shares them.
         let mut input = if self.cold.input.is_some() { take_cold_input(&mut self.cold) } else { None };
         if in_secure && let Some(inp) = input.as_deref_mut() {
+            inp.secure = true;
             inp.detach_edit();
         }
         ((), input)

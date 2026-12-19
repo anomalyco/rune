@@ -423,7 +423,7 @@ pub struct InputSpec {
     #[doc(hidden)] pub selectable: bool,
     /// `El::local_only`: mirrors local-only state onto offscreen virtual inputs.
     #[doc(hidden)] pub local_only: bool,
-    /// `El::secure`: mirrors inherited secure ancestry onto offscreen virtual inputs.
+    /// `El::secure`: mirrors inherited secure ancestry onto flattened and offscreen virtual inputs.
     #[doc(hidden)] pub secure: bool,
     /// [`El::selection_style`]: the selection's highlight and ink, by window focus, over `selection`.
     #[doc(hidden)] pub selection_style: Option<SelectionStyle>,

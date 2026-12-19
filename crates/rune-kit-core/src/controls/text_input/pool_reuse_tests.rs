@@ -140,7 +140,10 @@ fn verify_control_ping_pong(kind: ControlKind, size: usize) {
     assert_eq!(InputSpec::pool_len(), 1, "{kind:?} size={size}: one warm slot must be parked");
     assert_eq!(
         InputSpec::pool_leased_bytes(),
-        std::mem::size_of::<InputSpec>() + cap_a,
+        std::mem::size_of::<InputSpec>()
+            + std::mem::size_of::<TextEdit>()
+            + 2 * std::mem::size_of::<usize>()
+            + cap_a,
         "{kind:?} size={size}: pool lease must match parked buffer A",
     );
 
@@ -716,7 +719,11 @@ fn changed_memo_and_region_textarea_preserves_edit_hint_and_reuses_snapshot_buff
                 );
                 let focused = rt.core().focused_input().expect("focused TextArea input");
                 assert_eq!(focused.edit.text.as_ptr().addr(), probe_ptr);
-                let want_hash = TextEdit::hash_bytes(focused.edit.text.as_bytes());
+                assert!(
+                    focused.edit.text == rt.state.doc.text,
+                    "{label}: mounted snapshot text must match live model",
+                );
+                let want_hash = TextEdit::hash_bytes(rt.state.doc.text.as_bytes());
                 assert_eq!(focused.edit.certified_text_hash(), Some(want_hash));
                 assert_eq!(
                     ParagraphLayout::hint_content_hash(focused.edit.text.as_str()),
@@ -773,8 +780,12 @@ fn changed_memo_and_region_textarea_preserves_edit_hint_and_reuses_snapshot_buff
             assert_eq!(rt.input_snapshot_buffer("doc"), Some(steady_buf));
 
             // Direct same-length replacement refreshes the certified hash and edit hint live.
+            let before_hash = TextEdit::hash_bytes(rt.state.doc.text.as_bytes());
+            let before_builds = rt.state.builds.get();
             rt.update(|s, _| s.doc.text.replace_range(0..1, "Z"));
             rt.frame(13.0 / 60.0);
+            assert_ne!(TextEdit::hash_bytes(rt.state.doc.text.as_bytes()), before_hash);
+            assert_eq!(rt.state.builds.get(), before_builds + 1);
             let _ = assert_preserved(&rt, &format!("{tag}/same-len"));
 
             drop(rt);

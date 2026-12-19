@@ -11,6 +11,13 @@ const MAX_INPUT_SPEC_POOL_SMALL_TEXT_CAP: usize = 512 * 1024;
 const MAX_INPUT_SPEC_POOL_SMALL_TOTAL_BYTES: usize = 1024 * 1024;
 const MAX_INPUT_SPEC_POOL_LARGE_TEXT_CAP: usize = 64 * 1024 * 1024;
 
+/// Estimated allocation size of one `SharedBox<TextEdit>` (`RcInner`: strong + weak counters + value).
+const TEXT_EDIT_RC_BYTES: usize =
+    std::mem::size_of::<crate::edit::TextEdit>() + 2 * std::mem::size_of::<usize>();
+
+/// Fixed heap bytes retained per parked `Box<InputSpec>` slot (excluding `edit.text`'s buffer).
+const INPUT_SPEC_SLOT_BYTES: usize = std::mem::size_of::<InputSpec>() + TEXT_EDIT_RC_BYTES;
+
 static INPUT_SPEC_POOL_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.el.input_pool");
 
 struct InputSpecPool {
@@ -41,7 +48,7 @@ impl InputSpecPool {
 
     #[inline]
     fn slot_bytes(spec: &InputSpec) -> usize {
-        std::mem::size_of::<InputSpec>().saturating_add(spec.edit.text.capacity())
+        INPUT_SPEC_SLOT_BYTES.saturating_add(spec.edit.text.capacity())
     }
 
     #[inline]
