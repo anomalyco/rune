@@ -231,6 +231,7 @@ pub mod paint_ext {
     #[doc(hidden)] pub use crate::runtime::paint::retained::coverage::PaintStateRetainedCoverageExt;
     #[doc(hidden)] pub use crate::runtime::paint::retained::fallback::PaintStateRetainedFallbackExt;
     #[doc(hidden)] pub use crate::runtime::paint::retained::latch::PaintStateRetainedLatchExt;
+    #[doc(hidden)] pub use crate::runtime::paint::retained::stationary::PaintStateRetainedStationaryExt;
     #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
     #[doc(hidden)] pub use crate::runtime::paint::keep::slide::PaintStateSlideExt;
     #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]

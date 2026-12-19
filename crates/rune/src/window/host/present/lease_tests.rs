@@ -132,7 +132,7 @@ fn make_frame(id: u64, t_s: f64, tx: f32, moving: bool) -> PresentedFrame {
             target_generation: TargetGeneration(1),
             layer_generation: TargetGeneration(1),
             local_idx: 0,
-            hit_test_invisible: false,
+            hit_test_invisible: false, stationary: false,
         }],
         damage: Vec::new(),
         prefetch_hints: Vec::new(),

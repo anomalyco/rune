@@ -17,6 +17,9 @@ pub struct CapturedGesture {
     pub target_generation: TargetGeneration,
     pub layer: RetainedLayerId,
     pub layer_generation: TargetGeneration,
+    /// Whether the captured target sits inside a stationary span (e.g. a clamped sticky header)
+    /// and is exempt from the layer's scroll offset during fallback placement and extrapolation.
+    pub stationary: bool,
 }
 
 /// Pointer query phase controlling whether clamped gesture extrapolation is permitted.
@@ -174,6 +177,8 @@ pub struct HitResult {
     pub window_point: Vec2,
     pub local_point: Vec2,
     pub trust: HitTimestampTrust,
+    /// Whether the resolved target sits inside a stationary span (exempt from layer scroll offset).
+    pub stationary: bool,
 }
 
 /// Explicit rejection reason when a pointer query cannot safely bind to a live target.

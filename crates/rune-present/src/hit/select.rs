@@ -55,6 +55,7 @@ pub(crate) fn hit_test_frame_entries(
                 query.point.y - entry.local_origin.y,
             ),
             trust,
+            stationary: entry.stationary,
         });
     }
     HitOutcome::Miss {
@@ -128,7 +129,7 @@ impl PresentedFrameRing {
 
         let slot = self.select_slot(query)?;
         if let PointerQueryKind::CapturedMove { capture } = query.kind {
-            return Ok(self.resolve_captured_move(slot, query, capture));
+            return Ok(self.resolve_captured_move(slot, query, capture, targets));
         }
 
         Ok(hit_test_frame_entries(
@@ -145,12 +146,13 @@ impl PresentedFrameRing {
         slot: &RingSlot,
         query: &HitQuery,
         capture: CapturedGesture,
+        targets: &TargetRegistry,
     ) -> HitOutcome {
         let frame = &slot.frame;
         let base_confirmed = slot.is_confirmed();
         let base_trust = slot.trust();
 
-        let base_origin = if let Some(entry) = frame
+        let (base_origin, stationary) = if let Some(entry) = frame
             .hit_order
             .iter()
             .find(|e| e.layer == capture.layer && e.target == capture.target)
@@ -169,7 +171,7 @@ impl PresentedFrameRing {
                     current: entry.target_generation,
                 });
             }
-            entry.local_origin
+            (entry.local_origin, entry.stationary)
         } else if let Some(local_rect) = query.captured_local_rect
             && let Some(ls) = frame.layer(capture.layer)
         {
@@ -180,10 +182,20 @@ impl PresentedFrameRing {
                     current: ls.generation,
                 });
             }
-            Vec2::new(
-                ls.screen_bounds.x - ls.snapped_scroll_offset.x + local_rect.x,
-                ls.screen_bounds.y - ls.snapped_scroll_offset.y + local_rect.y,
-            )
+            let stationary = capture.stationary
+                || targets.is_target_stationary(capture.target, capture.target_generation);
+            let origin = if stationary {
+                Vec2::new(
+                    ls.screen_bounds.x + local_rect.x,
+                    ls.screen_bounds.y + local_rect.y,
+                )
+            } else {
+                Vec2::new(
+                    ls.screen_bounds.x - ls.snapped_scroll_offset.x + local_rect.x,
+                    ls.screen_bounds.y - ls.snapped_scroll_offset.y + local_rect.y,
+                )
+            };
+            (origin, stationary)
         } else {
             return HitOutcome::Miss {
                 frame_id: frame.frame_id,
@@ -203,7 +215,9 @@ impl PresentedFrameRing {
             let dt = clamped_dt as f32;
             let trans_dx = ls.translation_velocity.x * dt;
             let trans_dy = ls.translation_velocity.y * dt;
-            let (scroll_dx, scroll_dy) = if let Some(pop) = ls.populated_scroll {
+            let (scroll_dx, scroll_dy) = if !stationary
+                && let Some(pop) = ls.populated_scroll
+            {
                 let raw_scroll = Vec2::new(
                     ls.scroll_offset.x + ls.scroll_velocity.x * dt,
                     ls.scroll_offset.y + ls.scroll_velocity.y * dt,
@@ -251,6 +265,7 @@ impl PresentedFrameRing {
                 query.point.y - extrapolated_origin.y,
             ),
             trust,
+            stationary,
         })
     }
 

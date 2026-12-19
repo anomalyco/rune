@@ -86,6 +86,9 @@ pub fn index_in_stationary_spans(
 pub struct StationaryTargetSpans {
     pub count: u8,
     pub nodes: [NodeId; POSE_MAX_STATIONARY_SPANS],
+    /// Capture-time vertical sticky shift (`scroll.stuck[node][1].to_bits()`) for each node,
+    /// stored as `u32` bits to preserve `Eq` while enabling drift-free updates on `PoseOnly`.
+    pub base_stuck_y_bits: [u32; POSE_MAX_STATIONARY_SPANS],
     pub wheel: [[u32; 2]; POSE_MAX_STATIONARY_SPANS],
     pub help: [[u32; 2]; POSE_MAX_STATIONARY_SPANS],
     pub overlay: [[u32; 2]; POSE_MAX_STATIONARY_SPANS],
@@ -95,10 +98,20 @@ impl StationaryTargetSpans {
     pub const EMPTY: Self = Self {
         count: 0,
         nodes: [NodeId(0); POSE_MAX_STATIONARY_SPANS],
+        base_stuck_y_bits: [0; POSE_MAX_STATIONARY_SPANS],
         wheel: [[0; 2]; POSE_MAX_STATIONARY_SPANS],
         help: [[0; 2]; POSE_MAX_STATIONARY_SPANS],
         overlay: [[0; 2]; POSE_MAX_STATIONARY_SPANS],
     };
+
+    #[inline]
+    pub const fn base_stuck_y(&self, idx: usize) -> f32 {
+        if idx < POSE_MAX_STATIONARY_SPANS {
+            f32::from_bits(self.base_stuck_y_bits[idx])
+        } else {
+            0.0
+        }
+    }
 
     #[inline]
     pub fn contains_node(&self, id: NodeId) -> bool {

@@ -350,6 +350,7 @@ pub(crate) fn build_hit_order(
                 layer_generation: layer.generation,
                 local_idx: local_idx as u32,
                 hit_test_invisible: region.hit_test_invisible,
+                stationary: region.stationary,
             });
         }
     }

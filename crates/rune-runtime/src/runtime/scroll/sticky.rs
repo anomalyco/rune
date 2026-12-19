@@ -727,7 +727,9 @@ impl RuntimeCore {
             (0.0, true, ref_y >= 0.0 && drawn_y.is_none_or(|d| d >= -1e-3))
         } else {
             let y_lo_raw = if has_shadows { y_stick + f64::from(SHADOW_RAMP) } else { y_stick };
-            let y_min = ((y_lo_raw * scale).floor() + 1.0) / scale;
+            // Pad inward by 2 whole device pixels past `ceil`/`floor` so the interior guard stays
+            // strictly `>= 1.0` full device pixel even after `f32`/`f64` rounding at fractional DPI.
+            let y_min = ((y_lo_raw * scale).ceil() + 2.0) / scale;
             (
                 y_min,
                 false,
@@ -737,7 +739,7 @@ impl RuntimeCore {
         let (y_max, max_inclusive, hi_ok) = if y_push.is_infinite() {
             (f64::INFINITY, true, true)
         } else {
-            let y_max = ((y_push * scale).ceil() - 1.0) / scale;
+            let y_max = ((y_push * scale).floor() - 2.0) / scale;
             (
                 y_max,
                 false,

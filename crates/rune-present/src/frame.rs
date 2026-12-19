@@ -75,6 +75,7 @@ pub struct HitEntry {
     /// Zero-based index of this target inside its layer's ascending `hit_regions` list.
     pub local_idx: u32,
     pub hit_test_invisible: bool,
+    pub stationary: bool,
 }
 
 /// Why a dirty rectangle was emitted for a [`PresentedFrame`].

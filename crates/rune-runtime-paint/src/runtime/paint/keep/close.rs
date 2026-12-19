@@ -84,10 +84,12 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
                 // A scope folded into its one primitive took its marker out: what its subtree
                 // recorded after the marker moved down one.
                 if folded {
+                    self.paint.invalidate_retained_stationary_after(start);
                     let owner_slot = self.retained_unmark_owner_slot(owner);
                     scan::unmark_after(self.paint.keep.or_insert(), owner, start, owner_slot, layer_opacity);
                 } else if self.instances.len() != before + 1 {
                     // A cached scope elided or replaced what it drew.
+                    self.paint.invalidate_retained_stationary_after(start);
                     self.paint.keep.or_insert().recs[owner].set_keep(false);
                 }
             }
