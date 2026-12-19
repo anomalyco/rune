@@ -5,9 +5,10 @@
 
 use std::time::Duration;
 
+use rune::render::Kind;
 use rune::{Cx, El, ElementInfo, Env, Key, KeyEvent, Mods, Runtime, Spring, col, el};
 use rune_kit::shell::{PaneMotion, PaneState, Reorder, RowStatus, Sidebar, SidebarPeek, SidebarRow, SidebarToggle, SplitView, Toolbar};
-use rune_kit::{ControlSize, Kit};
+use rune_kit::{ControlSize, Dialog, Kit};
 
 use crate::support::{find, settle};
 
@@ -80,7 +81,7 @@ fn runtime(s: S) -> Runtime<S> {
 }
 
 /// The first element keyed `key` inside the element keyed `parent`.
-fn inside(rt: &Runtime<S>, parent: &str, key: &str) -> ElementInfo {
+fn inside<S>(rt: &Runtime<S>, parent: &str, key: &str) -> ElementInfo {
     let all = rt.elements();
     let p = all.iter().position(|e| e.key.as_deref() == Some(parent) && !e.exiting).unwrap_or_else(|| panic!("no {parent}"));
     let within = |mut i: usize| {
@@ -665,4 +666,298 @@ fn no_change_resize_drag_moves_commit_zero_times() {
     assert!(!rt.state.sidebar.is_resizing());
     assert!(rt.state.sidebar.is_open());
     assert_eq!(rt.state.sidebar.width(), max_w);
+}
+
+#[test]
+fn split_view_sidebar_and_toggle_stay_below_modal_dialog_across_peek_states() {
+    const W: f32 = 1038.0;
+    const H: f32 = 680.0;
+    const SIDE_W: f32 = 236.0;
+    const HOLD_MARGIN: f32 = 15.0;
+
+    struct D {
+        sidebar: PaneState,
+        picked: usize,
+        closed: Vec<usize>,
+        dialog: bool,
+        long_hold: bool,
+    }
+
+    fn d_view(s: &D, _: &mut Cx<D>) -> El {
+        let k = Kit::neutral(true);
+        let mut sidebar = Sidebar::new().inset(0.0).row_gap(4.0);
+        for id in 0..3 {
+            let row = SidebarRow::new(format!("Session {id}"))
+                .height(45.0)
+                .status(RowStatus::Unread)
+                .selected(s.picked == id)
+                .on_select(move |s: &mut D, _| s.picked = id)
+                .on_close(move |s: &mut D, _| s.closed.push(id))
+                .build(&k)
+                .key(format!("row{id}"));
+            sidebar = sidebar.child(row);
+        }
+        let split = SplitView::new(col().key("body").w_full().h_full())
+            .sidebar(&s.sidebar, |s: &mut D| &mut s.sidebar, sidebar.build(&k))
+            .toolbar(Toolbar::new().title("Title"))
+            .frame_inset(8.0)
+            .toolbar_in_panel()
+            .sidebar_padding(18.0, 10.0)
+            .sidebar_toggle(SidebarToggle::new().size(ControlSize::Large).in_header())
+            .pane_motion(PaneMotion::new().spring(Spring::new(0.25, 0.0)))
+            .sidebar_peek(
+                SidebarPeek::new()
+                    .edge(16.0, ms(40))
+                    .toggle_delay(ms(80))
+                    .below(56.0)
+                    .hold(HOLD_MARGIN, if s.long_hold { ms(60_000) } else { ms(100) })
+                    .spring(Spring::new(0.18, 0.0)),
+            );
+        let mut layer = Vec::new();
+        Dialog::new("dlg", "Settings")
+            .open(s.dialog)
+            .width(644.0)
+            .height(660.0)
+            .on_close(|s: &mut D| s.dialog = false)
+            .build(&k, &mut layer);
+        rune_kit::root(split.build(&k), layer)
+    }
+
+    fn premul(srgb: bool, c: rune::Color, opacity: f32) -> [f32; 4] {
+        if srgb { c.premul_srgb(opacity) } else { c.premul(opacity) }
+    }
+
+    fn close4(a: [f32; 4], b: [f32; 4], eps: f32) -> bool {
+        (0..4).all(|i| (a[i] - b[i]).abs() <= eps)
+    }
+
+    fn center(r: [f32; 4]) -> (f32, f32) {
+        (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5)
+    }
+
+    fn assert_above_at(rt: &Runtime<D>, x: f32, y: f32, top: &str, bottom: &str, ctx: &str) {
+        let stack = rt.elements_at(x, y);
+        let keys: Vec<_> = stack.iter().filter_map(|p| p.key()).collect();
+        let ti = keys
+            .iter()
+            .position(|&k| k == top)
+            .unwrap_or_else(|| panic!("{ctx}: missing `{top}` at ({x:.1}, {y:.1}); stack={keys:?}"));
+        let bi = keys
+            .iter()
+            .position(|&k| k == bottom)
+            .unwrap_or_else(|| panic!("{ctx}: missing `{bottom}` at ({x:.1}, {y:.1}); stack={keys:?}"));
+        assert!(ti < bi, "{ctx}: expected `{top}` above `{bottom}` at ({x:.1}, {y:.1}); stack={keys:?}");
+    }
+
+    fn assert_dialog_above(rt: &Runtime<D>, ctx: &str) {
+        let k = Kit::neutral(true);
+        let srgb = rt.srgb_blend();
+        let scrim = find(rt, "dlg-scrim");
+        let dlg = find(rt, "dlg-dialog");
+        assert!(scrim.opacity > 0.01 && dlg.opacity > 0.01, "{ctx}: expected visible dialog/scrim, got scrim={} dlg={}", scrim.opacity, dlg.opacity);
+        let scrim_r = scrim.rect;
+        let dlg_r = dlg.rect;
+        let toggle_r = find(rt, "sidebar-toggle").rect;
+        let (tx, ty) = center(toggle_r);
+        assert_above_at(rt, tx, ty, "dlg-scrim", "sidebar-toggle", ctx);
+        if tx > dlg_r[0] + 1.0 && tx < dlg_r[0] + dlg_r[2] - 1.0 && ty > dlg_r[1] + 1.0 && ty < dlg_r[1] + dlg_r[3] - 1.0 {
+            assert_above_at(rt, tx, ty, "dlg-dialog", "dlg-scrim", ctx);
+        }
+
+        let row0 = find(rt, "row0");
+        let row0_visible = row0.opacity > 0.05 && row0.rect[0] + row0.rect[2] > 4.0;
+        if row0_visible {
+            let rx = (row0.rect[0] + row0.rect[2] - 4.0).clamp(1.0, W - 1.0);
+            let ry = row0.rect[1] + row0.rect[3] * 0.5;
+            assert_above_at(rt, rx, ry, "dlg-scrim", "row0", ctx);
+            assert_above_at(rt, rx, ry, "dlg-scrim", "pane-content", ctx);
+            if rx > dlg_r[0] + 1.0 && rx < dlg_r[0] + dlg_r[2] - 1.0 {
+                assert_above_at(rt, rx, ry, "dlg-dialog", "dlg-scrim", ctx);
+            }
+        }
+
+        // Back-to-front painter order: sidebar and toggle emit before the scrim, dialog after.
+        let scrim_fill = premul(srgb, k.c.scrim, scrim.opacity);
+        let dlg_fill = premul(srgb, k.c.layer_01, dlg.opacity);
+        let scrim_idx = rt
+            .instances
+            .iter()
+            .position(|i| i.kind() == Some(Kind::Rect) && close4(i.rect, scrim_r, 0.5) && close4(i.fill, scrim_fill, 2e-3))
+            .unwrap_or_else(|| panic!("{ctx}: missing dlg-scrim instance at {scrim_r:?} (op={})", scrim.opacity));
+        let dlg_idx = rt
+            .instances
+            .iter()
+            .position(|i| i.kind() == Some(Kind::Rect) && close4(i.rect, dlg_r, 0.5) && close4(i.fill, dlg_fill, 2e-3))
+            .unwrap_or_else(|| panic!("{ctx}: missing dlg-dialog instance at {dlg_r:?} (op={})", dlg.opacity));
+        assert!(scrim_idx < dlg_idx, "{ctx}: dialog ({dlg_idx}) must paint after scrim ({scrim_idx})");
+
+        let icon_r = inside(rt, "sidebar-toggle", "icon").rect;
+        let toggle_idx = rt
+            .instances
+            .iter()
+            .position(|i| {
+                let (cx, cy) = center(i.rect);
+                i.kind() == Some(Kind::Glyph)
+                    && i.fill[3] > 0.0
+                    && (i.rect[2] - icon_r[2]).abs() <= 2.5
+                    && (i.rect[3] - icon_r[3]).abs() <= 2.5
+                    && cx >= toggle_r[0]
+                    && cx <= toggle_r[0] + toggle_r[2]
+                    && cy >= toggle_r[1]
+                    && cy <= toggle_r[1] + toggle_r[3]
+            })
+            .unwrap_or_else(|| panic!("{ctx}: missing sidebar-toggle icon instance inside {toggle_r:?} (icon={icon_r:?})"));
+        assert!(toggle_idx < scrim_idx, "{ctx}: scrim ({scrim_idx}) must paint after toggle ({toggle_idx})");
+
+        if row0_visible {
+            let row_fill = premul(srgb, k.c.pressed, row0.opacity);
+            let row_idx = rt
+                .instances
+                .iter()
+                .position(|i| {
+                    i.kind() == Some(Kind::Rect)
+                        && (i.rect[2] - row0.rect[2]).abs() <= 1.0
+                        && (i.rect[3] - row0.rect[3]).abs() <= 1.0
+                        && close4(i.fill, row_fill, 1e-3)
+                })
+                .unwrap_or_else(|| panic!("{ctx}: missing selected row0 instance at {:?}", row0.rect));
+            assert!(row_idx < scrim_idx, "{ctx}: scrim ({scrim_idx}) must paint after row0 ({row_idx})");
+        }
+
+        let surface = inside(rt, "sidebar-pane", "pane-surface");
+        if surface.opacity > 0.05 && surface.rect[0] + surface.rect[2] > 4.0 {
+            let surface_idx = rt
+                .instances
+                .iter()
+                .position(|i| i.kind() == Some(Kind::Rect) && close4(i.rect, surface.rect, 1.0) && i.fill[3] > 0.0)
+                .unwrap_or_else(|| panic!("{ctx}: missing pane-surface instance at {:?}", surface.rect));
+            assert!(surface_idx < scrim_idx, "{ctx}: scrim ({scrim_idx}) must paint after pane-surface ({surface_idx})");
+        }
+    }
+
+    fn open_peek(rt: &mut Runtime<D>) {
+        rt.pointer_move(600.0, 300.0);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_move(12.0, 300.0);
+        rt.frame(0.05);
+        assert!(rt.state.sidebar.is_peeking(), "edge hover should open peek");
+        settle(rt, 1.0 / 60.0, 120);
+        assert!(find(rt, "pane-content").rect[0].abs() < 0.5, "peek should settle flush at edge");
+    }
+
+    let mut rt = Runtime::new(
+        D { sidebar: PaneState::new(SIDE_W), picked: 0, closed: Vec::new(), dialog: false, long_hold: false },
+        d_view,
+        (W, H),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // 1. Pinned (`Peek::None`) -> open Dialog.
+    rt.update(|s, _| s.dialog = true);
+    rt.frame(1.0 / 60.0);
+    assert_dialog_above(&rt, "pinned");
+    rt.update(|s, _| {
+        s.dialog = false;
+        s.sidebar.set_open(false);
+    });
+    settle(&mut rt, 1.0 / 60.0, 120);
+
+    // Intra-shell stacking & hover preservation while `Peek::Shown` (dialog closed).
+    open_peek(&mut rt);
+    let (tx, ty) = center(find(&rt, "sidebar-toggle").rect);
+    assert_above_at(&rt, tx, ty, "sidebar-toggle", "pane-content", "peek-shown toggle");
+    let r1 = find(&rt, "row1").rect;
+    let (r1x, r1y) = (r1[0] + 40.0, r1[1] + r1[3] * 0.5);
+    assert_above_at(&rt, r1x, r1y, "row1", "sidebar-peek-hold", "peek-shown row over hold");
+    assert_above_at(&rt, r1x, r1y, "row1", "main-pane", "peek-shown row over main");
+    assert_above_at(&rt, SIDE_W + HOLD_MARGIN * 0.5, 300.0, "sidebar-peek-hold", "main-pane", "peek-shown hold strip");
+    assert_eq!(inside(&rt, "row1", "close").opacity, 0.0, "row1 close hidden before hover");
+    rt.pointer_move(r1x, r1y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(inside(&rt, "row1", "close").opacity, 1.0, "hover reveals row1 close button while peeking");
+
+    // 2. Hover-leave (`Peek::Left`) -> open Dialog (mid-exit & settled).
+    rt.pointer_move(600.0, 300.0);
+    rt.frame(0.09);
+    assert!(rt.state.sidebar.is_peeking(), "within peek grace");
+    rt.frame(0.02);
+    assert!(!rt.state.sidebar.is_peeking() && !rt.state.sidebar.is_open(), "peek left after grace");
+    rt.update(|s, _| s.dialog = true);
+    rt.frame(1.0 / 60.0);
+    let pc_x = find(&rt, "pane-content").rect[0];
+    assert!(pc_x > -SIDE_W + 4.0 && pc_x < 0.0, "expected mid-exit peek position, got {pc_x}");
+    assert_dialog_above(&rt, "peek-left mid-exit");
+    settle(&mut rt, 1.0 / 60.0, 120);
+    assert_dialog_above(&rt, "peek-left settled");
+
+    // 3. Peek (`Peek::Shown`) -> open Dialog while still peeking (first frame & settled).
+    rt.update(|s, _| {
+        s.dialog = false;
+        s.long_hold = true;
+    });
+    rt.frame(1.0 / 60.0);
+    open_peek(&mut rt);
+    rt.update(|s, _| s.dialog = true);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.sidebar.is_peeking(), "still peeking on first frame when dialog opens");
+    assert_dialog_above(&rt, "peek-shown first frame");
+    settle(&mut rt, 1.0 / 60.0, 120);
+    assert!(rt.state.sidebar.is_peeking(), "peek must stay active across settle under long hold");
+    let peek_row = find(&rt, "row0");
+    assert!(peek_row.opacity > 0.5 && peek_row.rect[0] + peek_row.rect[2] > 4.0, "peek row0 must stay visible");
+    assert_dialog_above(&rt, "peek-shown settled");
+
+    // 4. Peek -> click sidebar-toggle to dock (`Peek::Docked`) -> open Dialog (mid-spring & settled).
+    rt.pointer_move(600.0, 300.0);
+    rt.update(|s, _| {
+        s.dialog = false;
+        s.long_hold = false;
+        s.sidebar.end_peek();
+        s.sidebar.set_open(false);
+    });
+    settle(&mut rt, 1.0 / 60.0, 120);
+    open_peek(&mut rt);
+    let (tx, ty) = center(find(&rt, "sidebar-toggle").rect);
+    rt.pointer_move(tx, ty);
+    rt.pointer_down(tx, ty);
+    rt.pointer_up(tx, ty);
+    rt.frame(0.0);
+    assert!(rt.state.sidebar.is_open() && !rt.state.sidebar.is_peeking(), "toggle click should dock from peek");
+    rt.pointer_move(600.0, 300.0);
+    rt.update(|s, _| s.dialog = true);
+    rt.frame(1.0 / 60.0);
+    assert_dialog_above(&rt, "peek-docked mid-spring");
+    settle(&mut rt, 1.0 / 60.0, 120);
+    assert_dialog_above(&rt, "peek-docked settled");
+
+    // Clicking overlap coordinates inside the dialog must not reach the toggle or a background row.
+    let dlg_r = find(&rt, "dlg-dialog").rect;
+    let toggle_r = find(&rt, "sidebar-toggle").rect;
+    let (dtx, dty) = center(toggle_r);
+    assert!(
+        dtx > dlg_r[0] && dtx < dlg_r[0] + dlg_r[2] && dty > dlg_r[1] && dty < dlg_r[1] + dlg_r[3],
+        "docked toggle {toggle_r:?} must overlap dialog {dlg_r:?}"
+    );
+    rt.pointer_move(dtx, dty);
+    rt.pointer_down(dtx, dty);
+    rt.pointer_up(dtx, dty);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.sidebar.is_open(), "clicking dialog over docked toggle must not collapse sidebar");
+    assert!(rt.state.dialog, "clicking inside dialog must keep dialog open");
+
+    let r1 = find(&rt, "row1").rect;
+    let ox = (r1[0] + r1[2]).min(dlg_r[0] + dlg_r[2]) - 8.0;
+    let oy = r1[1] + r1[3] * 0.5;
+    assert!(
+        ox > dlg_r[0] && ox > r1[0] && ox < r1[0] + r1[2] && oy > dlg_r[1] && oy < dlg_r[1] + dlg_r[3],
+        "row1 {r1:?} must overlap dialog {dlg_r:?} at ({ox:.1}, {oy:.1})"
+    );
+    rt.pointer_move(ox, oy);
+    rt.pointer_down(ox, oy);
+    rt.pointer_up(ox, oy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.picked, 0, "clicking dialog over row1 must not select row1");
+    assert!(rt.state.closed.is_empty(), "clicking dialog over row1 must not close row1");
+    assert!(rt.state.dialog, "clicking inside dialog over row1 must keep dialog open");
 }

@@ -15,9 +15,10 @@ use rune_headless::split_drag::{SplitKeyConfig, SplitKeyOutcome, step_key};
 use super::narrow::{
     NarrowToggleCtx, ResizePolicy, apply_main_min_resize, apply_narrow_toggle,
 };
+use crate::shell::pane::Peek;
 use super::{
     DEFAULT_INSPECTOR_GRIP_LABEL, DEFAULT_SIDEBAR_GRIP_LABEL, GRIP, GripStep, Pane, PaneMotion,
-    PaneState, Peek, PeekHover, SidebarPeek, grip_direction,
+    PaneState, PeekHover, SidebarPeek, grip_direction,
 };
 use crate::{FocusRingMetrics, Kit};
 
@@ -388,7 +389,7 @@ fn bind_grip(
 /// The pane's slot: its width springs between 0 and the pane's width while the content keeps
 /// its full width, clipped, pinned to the leading edge (or the trailing one, sliding). The
 /// content fades as the motion says. A peeking sidebar's content slides out past the slot's
-/// edge, unclipped and raised over the main pane, on a floating surface.
+/// edge, unclipped and ordered above its split siblings, on a floating surface.
 pub(super) fn dock(d: &Dock, key: &str, p: Pane, leading: bool, content: Contents) -> El {
     let (k, spring) = (d.k, d.spring);
     let s = p.state;
@@ -451,9 +452,6 @@ pub(super) fn dock(d: &Dock, key: &str, p: Pane, leading: bool, content: Content
             .motion(Spring::NONE);
         body = body.offset(x, 0.0).offset_motion(slide).child(k.elevate(surface, &k.elevation.floating));
     }
-    if floating {
-        body = body.raise();
-    }
     if let Some(hold) = content.hold {
         body = hold(body);
     }
@@ -474,7 +472,9 @@ pub(super) fn dock(d: &Dock, key: &str, p: Pane, leading: bool, content: Content
         .h_full()
         .motion(spring)
         .child(body);
-    if !floating {
+    if floating {
+        slot = slot.paint_order(1);
+    } else {
         slot = slot.clip_soft(0.0);
     }
     if !open && !floating && !s.is_resizing() {
@@ -515,9 +515,6 @@ pub(super) fn dock(d: &Dock, key: &str, p: Pane, leading: bool, content: Content
         } else {
             grip.pin(Some(0.0), Some(0.0), None, Some(0.0))
         };
-        if floating {
-            grip = grip.raise();
-        }
         grip = bind_grip(grip, p.access, leading, d.grip, content.narrow, content.on_width_change);
         grip = if d.grip.tab_stop {
             // Inset inside the 6pt grip so the pane's clip_soft(0.0) never trims the ring.
