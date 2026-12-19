@@ -180,8 +180,20 @@ fn tab_switches_minting_fresh_node_ids_reuse_tape_entries_with_zero_dup_dyn_allo
     assert_eq!(last_changes.len(), 1);
     assert!(last_changes[0].before.is_some());
     assert!(last_changes[0].after.is_some());
-    assert!(last_changes[0].jump);
+    assert!(
+        !last_changes[0].jump,
+        "final frame has no following frame to confirm a single-frame jump"
+    );
     assert_eq!(clip.stable_key(last_changes[0].id), Some(moved_key));
+
+    // Once a stationary follow-up frame confirms it did not keep moving smoothly, the 12 pt step
+    // is flagged as a single-frame jump while keeping the same immutable `stable_key`.
+    assert!(t.record_unchanged(1, 5.04, (1280.0, 800.0)));
+    let settled = Clip::from_tape(&t);
+    let moved_changes = settled.changes(settled.len() - 2);
+    assert_eq!(moved_changes.len(), 1);
+    assert!(moved_changes[0].jump);
+    assert_eq!(settled.stable_key(moved_changes[0].id), Some(moved_key));
 }
 
 #[test]
