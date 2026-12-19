@@ -450,11 +450,7 @@ extern "C" fn register_bootstraps_ctor() {
 // SAFETY: ELF `.init_array` holds C-ABI function pointers invoked when the binary or shared
 // library loads (before `main`). `register_bootstraps` only stores static `fn` pointers into
 // uncontended `OnceLock` slots with zero heap allocation, TLS, or OS syscalls.
-#[cfg(any(
-    target_os = "linux",
-    target_os = "android",
-    all(target_os = "windows", not(target_env = "msvc")),
-))]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[allow(unsafe_code)]
 #[used]
 #[unsafe(link_section = ".init_array")]
@@ -469,10 +465,16 @@ static REGISTER_HOST_HOOK_BOOTSTRAPS: extern "C" fn() = register_bootstraps_ctor
 #[unsafe(link_section = "__DATA,__mod_init_func")]
 static REGISTER_HOST_HOOK_BOOTSTRAPS: extern "C" fn() = register_bootstraps_ctor;
 
-// SAFETY: PE/COFF `.CRT$XCU` holds C-ABI static initializer pointers invoked by the MSVC CRT
-// before `main`. `register_bootstraps` only stores static `fn` pointers into `OnceLock` slots.
-#[cfg(all(target_os = "windows", target_env = "msvc"))]
+// SAFETY: PE/COFF `.CRT$XCU` holds C-ABI static initializer pointers invoked by the Windows CRT
+// (both MSVC and GNU/MinGW) before `main`, matching `rune-window/src/win32/event_loop.rs` and
+// `rune-shell/src/open_url/instance.rs`. `register_bootstraps` only stores static `fn` pointers
+// into `OnceLock` slots.
+#[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 #[used]
 #[unsafe(link_section = ".CRT$XCU")]
 static REGISTER_HOST_HOOK_BOOTSTRAPS: extern "C" fn() = register_bootstraps_ctor;
+
+#[cfg(test)]
+#[path = "host_hooks_bootstrap_tests.rs"]
+mod tests;

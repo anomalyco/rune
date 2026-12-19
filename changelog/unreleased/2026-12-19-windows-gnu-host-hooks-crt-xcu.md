@@ -1,0 +1,1 @@
+- Windows GNU (`rune`): place `REGISTER_HOST_HOOK_BOOTSTRAPS` in PE/COFF `.CRT$XCU` for all `target_os = "windows"` targets (matching `rune-window` and `rune-shell`) instead of `.init_array` on non-MSVC Windows, so pre-main host, paint, a11y, and headless tooling bootstraps run automatically on `windows-gnu` without calling `rune::ensure_el_hooks()` (#10121).
