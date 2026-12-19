@@ -6,6 +6,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::time::Duration;
 use std::sync::{Arc, Mutex};
 
+use rune_alloc::SmallBuf;
 use super::super::vk_ffi as vk;
 
 use crate::error_hub::ErrorHub;
@@ -102,33 +103,34 @@ impl Queue {
         // `invalidate_live_frame`; defer `PRESENT_SRC_KHR` and present-semaphore signaling to
         // `SurfaceTexture::present`.
         let matched_slots = peek_matching_active_surfaces(&self.0.shared.active_surfaces, &cbs);
-        if !matched_slots.is_empty() {
-            let mut guards: Vec<_> = matched_slots
-                .iter()
-                .map(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()))
-                .collect();
-            let mut targets: Vec<&mut super::super::swapchain::VulkanSurfaceTexture> = guards
-                .iter_mut()
-                .filter_map(|g| g.as_mut())
-                .collect();
-            if !targets.is_empty() {
-                let (res, callbacks) = self.0.submit_for_surfaces_with_mode(cbs, &mut targets, false);
-                if res.is_err() { for target in &mut targets { target.submit_failed = true; } }
-                drop(targets);
-                drop(guards);
-                for callback in callbacks {
-                    callback();
-                }
-                return match res {
-                    Ok(serial) => SubmissionIndex::new(serial),
-                    Err(err) => {
-                        resources::report_vk_error(&self.0.shared.error_hub, &err);
-                        SubmissionIndex::new(0)
-                    }
-                };
+        let res = if matched_slots.is_empty() {
+            self.0.submit(cbs)
+        } else {
+            let mut guards: SmallBuf<_, 2> =
+                matched_slots.iter().map(|s| s.lock().unwrap_or_else(|e| e.into_inner())).collect();
+            let submitted = {
+                let mut it = guards.iter_mut().filter_map(|g| g.as_mut());
+                if let Some(a) = it.next() {
+                    let (mut one, mut two, mut many);
+                    let ts: &mut [&mut VulkanSurfaceTexture] = match it.next() {
+                        None => { one = [a]; &mut one }
+                        Some(b) => match it.next() {
+                            None => { two = [a, b]; &mut two }
+                            Some(c) => { many = vec![a, b, c]; many.extend(it); &mut many }
+                        },
+                    };
+                    let out = self.0.submit_for_surfaces_with_mode(cbs, ts, false);
+                    if out.0.is_err() { for t in ts { t.submit_failed = true; } }
+                    Ok(out)
+                } else { Err(cbs) }
+            };
+            drop(guards);
+            match submitted {
+                Ok((res, callbacks)) => { for cb in callbacks { cb(); } res }
+                Err(cbs) => self.0.submit(cbs),
             }
-        }
-        match self.0.submit(cbs) {
+        };
+        match res {
             Ok(serial) => SubmissionIndex::new(serial),
             Err(err) => {
                 resources::report_vk_error(&self.0.shared.error_hub, &err);
@@ -265,12 +267,10 @@ impl fmt::Debug for SurfaceTexture {
 pub(crate) fn peek_matching_active_surfaces(
     active_surfaces: &Mutex<rune_core::FxHashMap<vk::Image, SharedFrameSlot>>,
     cbs: &[super::super::command::VulkanCommandBuffer],
-) -> Vec<SharedFrameSlot> {
+) -> SmallBuf<SharedFrameSlot, 2> {
     let map = active_surfaces.lock().unwrap_or_else(|e| e.into_inner());
-    if map.is_empty() {
-        return Vec::new();
-    }
-    let mut matched: Vec<SharedFrameSlot> = Vec::new();
+    if map.is_empty() { return SmallBuf::new(); }
+    let mut matched: SmallBuf<SharedFrameSlot, 2> = SmallBuf::new();
     let mut push_unique = |slot: &SharedFrameSlot| {
         if !matched.iter().any(|existing| Arc::ptr_eq(existing, slot)) {
             matched.push(Arc::clone(slot));
@@ -278,19 +278,20 @@ pub(crate) fn peek_matching_active_surfaces(
     };
     for cb in cbs {
         for &img in &cb.uses.touched_images {
-            if let Some(slot) = map.get(&img) {
-                push_unique(slot);
-            }
+            if let Some(slot) = map.get(&img) { push_unique(slot); }
         }
         for tr in &cb.uses.image_transitions {
-            if let Some(slot) = map.get(&tr.texture.raw()) {
-                push_unique(slot);
-            }
+            if let Some(slot) = map.get(&tr.texture.raw()) { push_unique(slot); }
         }
     }
-    rune_core::sort::small_sort_unstable_by(&mut matched, |a, b| {
-        Arc::as_ptr(a).addr() < Arc::as_ptr(b).addr()
-    });
+    if matched.len() == 2 && Arc::as_ptr(&matched[1]).addr() < Arc::as_ptr(&matched[0]).addr() {
+        let first = matched.remove(0);
+        matched.push(first);
+    } else if matched.len() > 2 {
+        rune_core::sort::small_sort_unstable_by(matched.make_mut_slice(), |a, b| {
+            Arc::as_ptr(a).addr() < Arc::as_ptr(b).addr()
+        });
+    }
     matched
 }
 
