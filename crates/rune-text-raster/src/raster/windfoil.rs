@@ -87,9 +87,9 @@ impl RasterState {
     }
 
     /// `glyph`'s outline record at `ppem`, building it the first time. A CJK face at small sizes
-    /// takes its TrueType-hinted outline, whose strokes sit on whole pixels as DirectWrite's do:
-    /// dense ideographs blur without it. A mode that autohints takes the light-autohinted
-    /// outline at `ppem` for every face.
+    /// takes its TrueType-hinted outline (`SmoothLcd` in subpixel modes, `Mono` in grayscale modes
+    /// so vertical stems snap alongside horizontal bars): dense ideographs blur without it. A mode
+    /// that autohints takes the light-autohinted outline at `ppem` for every face.
     fn find_outline(&mut self, atlas: &mut Atlas, smoothing: FontSmoothing, face: &Face, coords: &[i16], glyph: u32, ppem: f32) -> (Found, outline::Hinting) {
         let (font, skew) = (&face.font, face.skew);
         let face_key = (font.data.id(), font.index);
@@ -100,17 +100,7 @@ impl RasterState {
         if kind == FaceKind::Color {
             return (Found::Elsewhere, outline::Hinting::None);
         }
-        let look = smoothing.look().map(|l| l.hint);
-        let hint = if look == Some(coretext_match::OutlineHint::Auto) {
-            outline::Hinting::Auto(ppem)
-        } else if kind == FaceKind::Cjk && ppem <= CJK_HINT_MAX {
-            outline::Hinting::TrueType(ppem)
-        // iOS takes this branch with the other platforms: the macOS exception is unmeasured there.
-        } else if cfg!(not(target_os = "macos")) && look == Some(coretext_match::OutlineHint::DirectWrite) && kind == FaceKind::Hinted && gasp_grid_fits(&font_ref, ppem) {
-            outline::Hinting::Vertical(ppem)
-        } else {
-            outline::Hinting::None
-        };
+        let hint = outline_hinting(smoothing, kind, &font_ref, ppem);
         self.note_mask_font(face);
         if !coords.is_empty() {
             self.outline_coords
@@ -122,7 +112,7 @@ impl RasterState {
             &mut atlas.outlines, key, &font_ref, face_key.0, face_key.1, coords, glyph as u16, skew, hint,
             || rune_core::marks::Timed::start("text.outline_ns", true),
         ) {
-            outline::Found::Outline(g) => Found::Draws(g, matches!(hint, outline::Hinting::TrueType(_))),
+            outline::Found::Outline(g) => Found::Draws(g, is_tt_hinted(hint)),
             outline::Found::Empty => Found::Blank,
             outline::Found::Full => Found::Elsewhere,
         };
@@ -507,20 +497,8 @@ fn reconstruct_gpu_mask_inner(
         return false;
     }
     let ppem = f32::from_bits(key.size);
-    let hinting = if look.hint == coretext_match::OutlineHint::Auto {
-        outline::Hinting::Auto(ppem)
-    } else if kind == FaceKind::Cjk && ppem <= CJK_HINT_MAX {
-        outline::Hinting::TrueType(ppem)
-    } else if cfg!(not(target_os = "macos"))
-        && look.hint == coretext_match::OutlineHint::DirectWrite
-        && kind == FaceKind::Hinted
-        && gasp_grid_fits(&font_ref, ppem)
-    {
-        outline::Hinting::Vertical(ppem)
-    } else {
-        outline::Hinting::None
-    };
-    let tt_hinted = matches!(hinting, outline::Hinting::TrueType(_));
+    let hinting = outline_hinting(smoothing, kind, &font_ref, ppem);
+    let tt_hinted = is_tt_hinted(hinting);
     let dilated = f64::from(f32::from_bits(key.dilation));
     let base_dilate = if smoothing == FontSmoothing::Windfoil && tt_hinted {
         dilated * (CJK_WEIGHT / outline::TEXT_WEIGHT)
@@ -766,3 +744,47 @@ fn rebuild_outline_for_face(
     };
     Some((store, Fill { record, hint, ..*fill }))
 }
+
+/// Selects the outline hinting policy for a non-colour face under `smoothing` at `ppem`.
+///
+/// Small CJK faces (`ppem <= CJK_HINT_MAX`) use TrueType bytecode hinting: `SmoothLcd`
+/// ([`outline::Hinting::TrueType`]) when horizontal subpixels are available, and full X+Y
+/// [`outline::Hinting::Mono`] in grayscale modes so vertical stems snap alongside horizontal bars.
+fn outline_hinting(
+    smoothing: FontSmoothing,
+    kind: FaceKind,
+    font_ref: &FontRef<'_>,
+    ppem: f32,
+) -> outline::Hinting {
+    let look = smoothing.look().map(|l| l.hint);
+    if look == Some(coretext_match::OutlineHint::Auto) {
+        outline::Hinting::Auto(ppem)
+    } else if kind == FaceKind::Cjk && ppem <= CJK_HINT_MAX {
+        if smoothing.lcd() {
+            outline::Hinting::TrueType(ppem)
+        } else {
+            outline::Hinting::Mono(ppem)
+        }
+    // iOS takes this branch with the other platforms: the macOS exception is unmeasured there.
+    } else if cfg!(not(target_os = "macos"))
+        && look == Some(coretext_match::OutlineHint::DirectWrite)
+        && kind == FaceKind::Hinted
+        && gasp_grid_fits(font_ref, ppem)
+    {
+        outline::Hinting::Vertical(ppem)
+    } else {
+        outline::Hinting::None
+    }
+}
+
+/// Whether `hint` is a full TrueType-hinted CJK outline (LCD or monochrome), which keeps
+/// whole-pixel pens, `CJK_WEIGHT` dilation in `FontSmoothing::Windfoil`, and no CoreGraphics
+/// autohint transform.
+#[inline]
+fn is_tt_hinted(hint: outline::Hinting) -> bool {
+    matches!(hint, outline::Hinting::TrueType(_) | outline::Hinting::Mono(_))
+}
+
+#[cfg(test)]
+#[path = "windfoil_tests.rs"]
+mod tests;

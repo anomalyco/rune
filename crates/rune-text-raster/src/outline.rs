@@ -74,7 +74,7 @@ pub struct Outline {
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[doc(hidden)] pub enum Hinting {
     None,
-    /// The font's own TrueType hints.
+    /// The font's own TrueType hints (horizontal LCD v40 target).
     TrueType(f32),
     /// Light vertical autohint (`rune_font::HintMode::AutoLight`): heights to the grid, widths kept.
     Auto(f32),
@@ -82,6 +82,9 @@ pub struct Outline {
     /// modes run them for Chromium (FreeType's v40 interpreter, which skips horizontal moves):
     /// heights and horizontal stems on the grid, widths and advances as designed.
     Vertical(f32),
+    /// The font's own TrueType hints along both X and Y axes (`rune_font::HintMode::Mono`,
+    /// without v40 backward compatibility), keeping vertical stems crisp in grayscale masks.
+    Mono(f32),
 }
 
 impl Hinting {
@@ -92,6 +95,7 @@ impl Hinting {
             Hinting::TrueType(ppem) => u64::from(ppem.to_bits()),
             Hinting::Auto(ppem) => 1 << 32 | u64::from(ppem.to_bits()),
             Hinting::Vertical(ppem) => 2 << 32 | u64::from(ppem.to_bits()),
+            Hinting::Mono(ppem) => 3 << 32 | u64::from(ppem.to_bits()),
         }
     }
 
@@ -105,6 +109,7 @@ impl Hinting {
             0 => Hinting::TrueType(ppem),
             1 => Hinting::Auto(ppem),
             2 => Hinting::Vertical(ppem),
+            3 => Hinting::Mono(ppem),
             _ => Hinting::None,
         }
     }
@@ -366,6 +371,10 @@ pub fn extract_commands_into(
             hinted_into(font, id, index, coords, glyph, ppem, HintKind::Vertical, commands, location, glyph_scratch)?;
             Some(upem as f64 / ppem as f64)
         }
+        Hinting::Mono(ppem) => {
+            hinted_into(font, id, index, coords, glyph, ppem, HintKind::Mono, commands, location, glyph_scratch)?;
+            Some(upem as f64 / ppem as f64)
+        }
     }
 }
 
@@ -382,6 +391,8 @@ pub enum HintKind {
     Auto,
     /// TrueType v40 interpreter, vertical-only (DirectWrite natural mode).
     Vertical,
+    /// Full X and Y TrueType hinting (`rune_font::HintMode::Mono`) for grayscale masks.
+    Mono,
 }
 
 /// What a hinting instance was made for.
@@ -420,9 +431,9 @@ thread_local! {
 }
 
 /// Browser `wasm32` hinting policy: never selects `HintMode::AutoLight` /
-/// `HintMode::AutoFallback`. Uses the TrueType v40 interpreter (`SmoothLcd` / `Vertical`) for
-/// hinted TrueType (`glyf` with bytecode) and returns `None` (unhinted outlines) for
-/// `HintKind::Auto`, CFF/CFF2, or unhinted WOFF2 fonts.
+/// `HintMode::AutoFallback`. Uses the TrueType bytecode interpreter (`SmoothLcd` / `Mono` /
+/// `Vertical`) for hinted TrueType (`glyf` with bytecode) and returns `None` (unhinted outlines)
+/// for `HintKind::Auto`, CFF/CFF2, or unhinted WOFF2 fonts.
 #[cfg(any(test, feature = "test-hooks", all(target_arch = "wasm32", target_os = "unknown")))]
 #[doc(hidden)]
 pub fn web_hinting_options(kind: HintKind, has_glyf: bool, has_hinting: bool) -> Option<HintMode> {
@@ -431,6 +442,7 @@ pub fn web_hinting_options(kind: HintKind, has_glyf: bool, has_hinting: bool) ->
     }
     match kind {
         HintKind::TrueType => Some(HintMode::SmoothLcd),
+        HintKind::Mono => Some(HintMode::Mono),
         HintKind::Vertical => Some(HintMode::Vertical),
         HintKind::Auto => None,
     }
@@ -439,13 +451,18 @@ pub fn web_hinting_options(kind: HintKind, has_glyf: bool, has_hinting: bool) ->
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn hinting_options(kind: HintKind, font: &FontRef<'_>, has_glyf: bool) -> Option<HintMode> {
     Some(match kind {
-        // Match the prior `AutoFallback` + `SmoothMode::Lcd` behavior: use the LCD interpreter
-        // target (clearing `GETINFO` grayscale ClearType) for hinted TrueType (e.g. CJK <= 24 ppem)
-        // and for CFF/CFF2 (which bypasses `AutoLight` and emits scaled outlines in
-        // `outline_glyph_hinted`); only unhinted TrueType falls back to `AutoLight`.
-        HintKind::TrueType => {
+        // Match the prior `AutoFallback` + `SmoothMode::Lcd` behavior: use the requested bytecode
+        // target (`SmoothLcd` clearing `GETINFO` grayscale ClearType, or `Mono` for full X+Y
+        // grayscale grid-fit) for hinted TrueType (e.g. CJK <= 24 ppem) and for CFF/CFF2 (which
+        // bypasses `AutoLight` and emits scaled outlines in `outline_glyph_hinted`); only unhinted
+        // TrueType falls back to `AutoLight`.
+        HintKind::TrueType | HintKind::Mono => {
             if !has_glyf || font.has_cff() || font.has_hinting() {
-                HintMode::SmoothLcd
+                if kind == HintKind::Mono {
+                    HintMode::Mono
+                } else {
+                    HintMode::SmoothLcd
+                }
             } else {
                 HintMode::AutoLight
             }
@@ -462,9 +479,9 @@ fn hinting_options(kind: HintKind, font: &FontRef<'_>, has_glyf: bool) -> Option
 
 /// `glyph`'s outline at `ppem` px, y up, hinted with `kind`: light vertical autohint
 /// (`Auto`), the TrueType v40 interpreter vertically only (`Vertical`), or TrueType bytecode
-/// with light autohint fallback (`TrueType`). On browser `wasm32`, uses the TrueType v40
-/// interpreter for hinted TrueType and unhinted outlines for CFF/unhinted fonts and `Auto`.
-/// `id` names the font (its blob's id): the hinting instance is kept under it.
+/// (`TrueType` LCD or `Mono` X+Y grayscale) with light autohint fallback. On browser `wasm32`,
+/// uses the TrueType interpreter for hinted TrueType and unhinted outlines for CFF/unhinted fonts
+/// and `Auto`. `id` names the font (its blob's id): the hinting instance is kept under it.
 #[allow(clippy::too_many_arguments)]
 fn hinted_into(
     font: &FontRef<'_>,
@@ -648,4 +665,108 @@ pub fn inflate_extract_scratch_for_test(
         s.build.inflate_for_test(quads, buckets, per_bucket);
         s.sync_gauge();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hinting_key_round_trips_and_separates_mono() {
+        let cases = [
+            Hinting::None,
+            Hinting::TrueType(13.0),
+            Hinting::Auto(13.0),
+            Hinting::Vertical(13.0),
+            Hinting::Mono(13.0),
+            Hinting::Mono(12.5),
+            Hinting::Mono(24.0),
+        ];
+        for (i, &h) in cases.iter().enumerate() {
+            let key = h.key();
+            assert_eq!(Hinting::from_key(key), h);
+            for &other in &cases[..i] {
+                assert_ne!(key, other.key(), "{h:?} collided with {other:?}");
+            }
+        }
+        assert_eq!(Hinting::from_key((99u64 << 32) | 1), Hinting::None);
+    }
+
+    #[test]
+    fn web_hinting_options_maps_mono_only_for_hinted_truetype() {
+        assert_eq!(
+            web_hinting_options(HintKind::Mono, true, true),
+            Some(HintMode::Mono)
+        );
+        assert_eq!(web_hinting_options(HintKind::Mono, true, false), None);
+        assert_eq!(web_hinting_options(HintKind::Mono, false, true), None);
+        assert_eq!(
+            web_hinting_options(HintKind::TrueType, true, true),
+            Some(HintMode::SmoothLcd)
+        );
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    #[test]
+    fn mono_hinting_options_match_truetype_fallback_contract() {
+        fn make_sfnt(version: [u8; 4], tables: &mut [([u8; 4], &[u8])]) -> Vec<u8> {
+            tables.sort_by_key(|(tag, _)| *tag);
+            let count = tables.len() as u16;
+            let mut out = Vec::new();
+            out.extend_from_slice(&version);
+            out.extend_from_slice(&count.to_be_bytes());
+            out.extend_from_slice(&[0u8; 6]);
+            let mut offset = 12usize + tables.len() * 16;
+            for (tag, data) in tables.iter() {
+                out.extend_from_slice(tag);
+                out.extend_from_slice(&0u32.to_be_bytes());
+                out.extend_from_slice(&(offset as u32).to_be_bytes());
+                out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+                offset += data.len();
+            }
+            for (_, data) in tables.iter() {
+                out.extend_from_slice(data);
+            }
+            out
+        }
+
+        const BYTE: &[u8] = &[0];
+        let tt_ver = [0x00, 0x01, 0x00, 0x00];
+
+        let hinted_bytes = make_sfnt(
+            tt_ver,
+            &mut [(*b"glyf", BYTE), (*b"loca", BYTE), (*b"fpgm", BYTE)],
+        );
+        let hinted_font = FontRef::from_data(&hinted_bytes).expect("valid hinted SFNT");
+        assert_eq!(
+            hinting_options(HintKind::Mono, &hinted_font, true),
+            Some(HintMode::Mono)
+        );
+        assert_eq!(
+            hinting_options(HintKind::TrueType, &hinted_font, true),
+            Some(HintMode::SmoothLcd)
+        );
+
+        let unhinted_bytes = make_sfnt(tt_ver, &mut [(*b"glyf", BYTE), (*b"loca", BYTE)]);
+        let unhinted_font = FontRef::from_data(&unhinted_bytes).expect("valid unhinted SFNT");
+        assert_eq!(
+            hinting_options(HintKind::Mono, &unhinted_font, true),
+            Some(HintMode::AutoLight)
+        );
+        assert_eq!(
+            hinting_options(HintKind::TrueType, &unhinted_font, true),
+            Some(HintMode::AutoLight)
+        );
+
+        let cff_bytes = make_sfnt(*b"OTTO", &mut [(*b"CFF ", BYTE)]);
+        let cff_font = FontRef::from_data(&cff_bytes).expect("valid CFF SFNT");
+        assert_eq!(
+            hinting_options(HintKind::Mono, &cff_font, false),
+            Some(HintMode::Mono)
+        );
+        assert_eq!(
+            hinting_options(HintKind::TrueType, &cff_font, false),
+            Some(HintMode::SmoothLcd)
+        );
+    }
 }
