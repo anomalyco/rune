@@ -36,6 +36,13 @@ impl TreeState {
         );
     }
 
+    /// Returns `true` when [`Self::topo`] matches `nodes_gen` and `nodes.len()`.
+    #[inline]
+    #[doc(hidden)]
+    pub fn topo_is_synced(&self) -> bool {
+        self.topo_gen == self.nodes_gen && self.topo.len() == self.nodes.len()
+    }
+
     /// Rebuilds [`Self::topo`] when `nodes_gen` changed or `topo.len() != nodes.len()`.
     #[inline]
     #[doc(hidden)]

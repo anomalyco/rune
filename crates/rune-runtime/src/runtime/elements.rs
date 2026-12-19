@@ -193,10 +193,7 @@ impl RuntimeCore {
         let sem_view = self.semantic_view();
         let mut elements: Vec<ElementInfo> =
             crate::runtime::semantic::hooks::with_accessible_name_lookup(sem_view, |accessible_name| {
-                self.tree
-                    .walk_present()
-                    .chain(self.tree.exiting_slots())
-                    .filter_map(|i| {
+                let mut build = |i: usize| {
                         let n = self.tree.node(i);
                         let p = self.scene.presented(n.id)?;
                         let exiting = self.subtree_exiting(i);
@@ -428,8 +425,12 @@ impl RuntimeCore {
                             virtual_extent: self.commit.virtuals.contains_key(n.path.as_str()) && n.vis.fill.a == 0.0
                                 && n.vis.border_width() == 0.0 && n.vis.shadows.is_empty() && n.text().is_none() && n.vis.icon.is_none(),
                         })
-                    })
-                    .collect()
+                };
+                if self.tree.topo_is_synced() {
+                    self.tree.walk_present().chain(self.tree.exiting_slots()).filter_map(build).collect()
+                } else {
+                    (0..self.tree.nodes.len()).filter_map(build).collect()
+                }
             });
         for f in self.motion.flights() {
             let r = if self.reduced_motion { f.source } else { f.presented };
