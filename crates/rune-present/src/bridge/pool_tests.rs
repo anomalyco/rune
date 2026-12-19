@@ -351,7 +351,7 @@ fn pool_enforces_byte_cap_zero_min_cap_and_rejects_oversized_buffers_for_tiny_la
 fn timeline_5000_instance_buffer_recycles_without_reallocating_and_clears_on_rest() {
     #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     {
-        assert_eq!(super::pool::MAX_POOL_BYTES, 4 << 20);
+        assert_eq!(super::pool::MAX_POOL_BYTES, 1_572_864);
         let epoch = rune_core::time::now();
         let vp = PresentRect::new(0.0, 0.0, 1200.0, 800.0);
         let mut bridge = PresentBridge::new(vp, 1.0, true, false, epoch);
@@ -469,4 +469,106 @@ fn commit_captures_retains_frame_captures_and_scratch_vec_capacities_across_comm
     assert_eq!(bridge.capture_pool.scratch_eligible.capacity(), 0);
     assert_eq!(bridge.capture_pool.scratch_live_ids.capacity(), 0);
     assert_eq!(bridge.capture_pool.scratch_next_order.capacity(), 0);
+}
+
+#[test]
+fn empty_commit_grace_clears_capture_pool_and_resets_on_activity() {
+    let epoch = rune_core::time::now();
+    let vp = PresentRect::new(0.0, 0.0, 800.0, 600.0);
+    let mut bridge = PresentBridge::new(vp, 1.0, true, false, epoch);
+
+    let push_timeline = |b: &mut PresentBridge, frame: usize| {
+        push_pooled_capture(b, RetainedLayerId(1), frame, 1_024, 4, false);
+        if let Some(CapturedLayer::Eligible { content, .. }) = b.frame_captures.last_mut() {
+            content.painted_coverage.fixed_viewport_box = true;
+        }
+    };
+
+    // Prime a fixed-viewport timeline capture, then commit one empty frame (1-frame grace).
+    push_timeline(&mut bridge, 0);
+    let _ = bridge.commit_captures(vp, 1.0, 0.0);
+    let _ = bridge.commit_captures(vp, 1.0, 0.016);
+    assert!(bridge.contents.is_empty());
+    assert!(bridge.prev_contents.is_empty());
+    assert_eq!(
+        bridge.pooled_instance_arc_count(),
+        1,
+        "first empty commit keeps the displaced buffer warm during the grace window",
+    );
+
+    // A non-empty commit before the grace expires resets the streak and reuses the pool.
+    push_timeline(&mut bridge, 1);
+    let _ = bridge.commit_captures(vp, 1.0, 0.032);
+    let _ = bridge.commit_captures(vp, 1.0, 0.048);
+    assert_eq!(
+        bridge.pooled_instance_arc_count(),
+        1,
+        "streak reset keeps the next single empty commit within grace",
+    );
+
+    // Second consecutive empty commit clears the capture pool and scratch allocations.
+    let _ = bridge.commit_captures(vp, 1.0, 0.064);
+    assert_eq!(bridge.pooled_instance_arc_count(), 0);
+    assert_eq!(bridge.capture_pool.approx_heap_bytes(), 0);
+}
+
+#[test]
+fn trim_unused_shrinks_live_base_and_unique_contents_with_hysteresis() {
+    let epoch = rune_core::time::now();
+    let vp = PresentRect::new(0.0, 0.0, 400.0, 300.0);
+    let mut bridge = PresentBridge::new(vp, 1.0, true, false, epoch);
+
+    // Two live retained layers: id 1 uniquely owned and oversized, id 2 shared and oversized.
+    push_pooled_capture(&mut bridge, RetainedLayerId(1), 0, 10, 0, false);
+    push_pooled_capture(&mut bridge, RetainedLayerId(2), 1, 10, 0, false);
+    let _ = bridge.commit_captures(vp, 1.0, 0.0);
+
+    // Oversized live base stream (`has_base_stream == true`): len 100, cap 2,000 (> 256 * 2).
+    bridge.has_base_stream = true;
+    bridge.base_instances = Vec::with_capacity(2_000);
+    for i in 0..100 {
+        bridge.base_instances.push(rect_inst(i as f32, 0.0, 10.0, 10.0));
+    }
+
+    Arc::make_mut(&mut bridge.contents[0].instances).reserve(2_000);
+    Arc::make_mut(&mut bridge.contents[1].instances).reserve(2_000);
+    assert_eq!(Arc::strong_count(&bridge.contents[0].instances), 1);
+    let shared_cap_before = bridge.contents[1].instances.capacity();
+    let shared_hold = Arc::clone(&bridge.contents[1].instances);
+    let shared_ptr = shared_hold.as_ptr() as usize;
+    let bytes_before = bridge.approx_heap_bytes();
+
+    bridge.trim_unused();
+
+    assert!(bridge.has_base_stream);
+    assert_eq!(bridge.base_instances.len(), 100);
+    assert_eq!(bridge.base_instances[99].rect[0], 99.0);
+    assert!(
+        bridge.base_instances.capacity() <= 512,
+        "oversized live base_instances must shrink toward floor 256 (got {})",
+        bridge.base_instances.capacity(),
+    );
+    assert_eq!(bridge.contents[0].instances.len(), 10);
+    assert!(
+        bridge.contents[0].instances.capacity() <= 512,
+        "uniquely-owned oversized retained content must shrink (got {})",
+        bridge.contents[0].instances.capacity(),
+    );
+    assert_eq!(
+        bridge.contents[1].instances.capacity(),
+        shared_cap_before,
+        "shared Arc (strong_count > 1) must not be shrunk",
+    );
+    assert_eq!(bridge.contents[1].instances.as_ptr() as usize, shared_ptr);
+    assert!(bridge.approx_heap_bytes() < bytes_before);
+    drop(shared_hold);
+
+    // 2x hysteresis: capacity at `len.max(256) * 2` stays untouched.
+    bridge.base_instances = Vec::with_capacity(800);
+    for i in 0..400 {
+        bridge.base_instances.push(rect_inst(i as f32, 0.0, 4.0, 4.0));
+    }
+    let exact_2x_cap = bridge.base_instances.capacity();
+    bridge.trim_unused();
+    assert_eq!(bridge.base_instances.capacity(), exact_2x_cap);
 }

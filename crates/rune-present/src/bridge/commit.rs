@@ -250,6 +250,8 @@ impl PresentBridge {
         let mut old_order = core::mem::replace(&mut self.committed_order, next_order);
         old_order.clear();
         self.capture_pool.scratch_next_order = old_order;
+        self.capture_pool
+            .note_commit_occupancy(eligible_count == 0 && self.contents.is_empty());
         self.built_this_frame = true;
         self.prune_retired_generations(false);
         self.update_gauge();

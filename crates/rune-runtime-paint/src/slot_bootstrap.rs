@@ -176,10 +176,16 @@ fn finish_frame_telemetry(
     k.stats.misses = k.stats.misses.saturating_add(misses);
     if passes > 0 {
         k.stats.frames_built = k.stats.frames_built.saturating_add(1);
-        if k.frame_exec_path == FrameExecPath::Unknown {
-            k.frame_exec_path = if retained_spliced && !view_committed {
-                FrameExecPath::RetainedSplice
-            } else if committed {
+        if retained_spliced
+            && !view_committed
+            && matches!(
+                k.frame_exec_path,
+                FrameExecPath::Unknown | FrameExecPath::ShapeSplice
+            )
+        {
+            k.frame_exec_path = FrameExecPath::RetainedSplice;
+        } else if k.frame_exec_path == FrameExecPath::Unknown {
+            k.frame_exec_path = if committed {
                 FrameExecPath::Commit
             } else {
                 FrameExecPath::PaintKeep

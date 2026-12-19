@@ -241,7 +241,8 @@ pub struct HostObservability(Option<Box<HostObservabilityInner>>);
 #[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(core::mem::size_of::<HostObservability>() == 8);
-    assert!(core::mem::size_of::<StageScopeGuard>() == 8);
+    // Inline `StageScopeInner` avoids boxing unnested scopes; only nested `prev` is boxed.
+    assert!(core::mem::size_of::<StageScopeGuard>() == 32);
 };
 
 impl HostObservability {
@@ -376,13 +377,13 @@ impl HostObservability {
                     let (obs_hook, obs_slot, return_obs_to_prev) =
                         borrow_or_lend(want_obs, &mut outer.obs_hook, obs_slot_ref);
                     self.install_if_any(stage_hook, obs_hook, obs_epoch, seq);
-                    return StageScopeGuard(Some(Box::new(StageScopeInner {
+                    return StageScopeGuard(Some(StageScopeInner {
                         stage_slot,
                         obs_slot,
                         return_stage_to_prev,
                         return_obs_to_prev,
-                        prev: Some(outer),
-                    })));
+                        prev: Some(Box::new(outer)),
+                    }));
                 }
                 StageScopeGuard::lend(None, None, Some(notify_interrupted(outer)))
             }
@@ -533,12 +534,12 @@ struct StageScopeInner {
     obs_slot: Option<Rc<RefCell<Option<OnFrameObservation>>>>,
     return_stage_to_prev: bool,
     return_obs_to_prev: bool,
-    prev: Option<ActiveSink>,
+    prev: Option<Box<ActiveSink>>,
 }
 
 /// RAII guard restoring the thread-local stage hook and returning borrowed hooks even on panic.
 #[must_use]
-pub struct StageScopeGuard(Option<Box<StageScopeInner>>);
+pub struct StageScopeGuard(Option<StageScopeInner>);
 
 impl StageScopeGuard {
     /// Guard returning lent `stage_slot`/`obs_slot` hooks to their owners and restoring `prev`.
@@ -547,18 +548,18 @@ impl StageScopeGuard {
         obs_slot: Option<HookSlot<OnFrameObservation>>,
         prev: Option<ActiveSink>,
     ) -> Self {
-        Self(Some(Box::new(StageScopeInner {
+        Self(Some(StageScopeInner {
             stage_slot,
             obs_slot,
             return_stage_to_prev: false,
             return_obs_to_prev: false,
-            prev,
-        })))
+            prev: prev.map(Box::new),
+        }))
     }
 }
 
 struct RestoreScopeOnExit {
-    inner: Box<StageScopeInner>,
+    inner: StageScopeInner,
     sink: Option<ActiveSink>,
 }
 
@@ -584,7 +585,7 @@ impl Drop for RestoreScopeOnExit {
                 *slot.borrow_mut() = Some(hook);
             }
         }
-        let prev = self.inner.prev.take();
+        let prev = self.inner.prev.take().map(|prev| *prev);
         let has_prev = prev.is_some();
         let has_obs = prev.as_ref().is_some_and(|s| s.obs_hook.is_some());
         SINK.with_borrow_mut(|cur| *cur = prev);
@@ -792,5 +793,134 @@ impl Drop for StageGuard {
     #[inline(always)]
     fn drop(&mut self) {
         self.end();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::timing::stage::StageRegistration;
+
+    type StageLog = Rc<RefCell<Vec<(FrameStage, StageBoundary, Option<u64>)>>>;
+
+    fn make_obs(name: &str) -> (HostObservability, StageLog) {
+        let log: StageLog = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&log);
+        let obs = HostObservability::new(
+            WindowObservability {
+                on_frame_stage: Some(StageRegistration {
+                    gate: None,
+                    hook: Box::new(move |ev| {
+                        sink.borrow_mut().push((ev.stage(), ev.boundary(), ev.seq()));
+                    }),
+                }),
+                ..Default::default()
+            },
+            Some(name),
+        );
+        (obs, log)
+    }
+
+    #[test]
+    fn stage_scope_guard_unnested_and_nested_restore_hooks() {
+        let (obs_a, log_a) = make_obs("a");
+        let (obs_b, log_b) = make_obs("b");
+
+        let idle = HostObservability::default().scope_stages(None);
+        assert!(idle.0.is_none());
+        assert!(!active());
+        drop(idle);
+
+        // Unnested scope keeps `prev == None` (no boxed `ActiveSink`) and returns its hook on drop.
+        {
+            let guard = obs_a.scope_stages(Some(1));
+            assert!(active());
+            assert!(guard.0.as_ref().is_some_and(|inner| inner.prev.is_none()));
+            let _stage = StageGuard::enter(FrameStage::Redraw);
+        }
+        assert!(!active());
+
+        // Same-window (`None` -> `Some(2)`) and cross-window nesting restore outer sinks in order.
+        {
+            let outer = obs_a.scope_stages(None);
+            assert!(outer.0.as_ref().is_some_and(|inner| inner.prev.is_none()));
+            {
+                let inner = obs_a.scope_stages(Some(2));
+                assert!(inner.0.as_ref().is_some_and(|i| i.prev.is_some()));
+                {
+                    let cross = obs_b.scope_stages(Some(3));
+                    assert!(cross.0.as_ref().is_some_and(|i| i.prev.is_some()));
+                    let _s = StageGuard::enter(FrameStage::A11y);
+                }
+                let _s = StageGuard::enter(FrameStage::Redraw);
+            }
+            let _s = StageGuard::enter(FrameStage::A11y);
+        }
+        assert!(!active());
+        assert!(!obs_active());
+
+        assert_eq!(
+            *log_a.borrow(),
+            vec![
+                (FrameStage::Redraw, StageBoundary::Begin, Some(1)),
+                (FrameStage::Redraw, StageBoundary::End, Some(1)),
+                (FrameStage::Redraw, StageBoundary::Begin, Some(2)),
+                (FrameStage::Redraw, StageBoundary::End, Some(2)),
+                (FrameStage::A11y, StageBoundary::Begin, None),
+                (FrameStage::A11y, StageBoundary::End, None),
+            ],
+        );
+        assert_eq!(
+            *log_b.borrow(),
+            vec![
+                (FrameStage::A11y, StageBoundary::Begin, Some(3)),
+                (FrameStage::A11y, StageBoundary::End, Some(3)),
+            ],
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn stage_scope_guard_restores_outer_and_hooks_on_panic_unwind() {
+        let (obs_a, log_a) = make_obs("a");
+        let (obs_b, log_b) = make_obs("b");
+
+        {
+            let _outer = obs_a.scope_stages(None);
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _same = obs_a.scope_stages(Some(7));
+                let _cross = obs_b.scope_stages(Some(8));
+                let _stage = StageGuard::enter(FrameStage::A11y);
+                panic!("unwind inner scope");
+            }));
+            assert!(res.is_err());
+            assert!(active());
+            let _after = StageGuard::enter(FrameStage::Redraw);
+        }
+        assert!(!active());
+
+        // Both hosts' hooks were returned cleanly and remain usable after unwind.
+        {
+            let _reuse_b = obs_b.scope_stages(Some(9));
+            let _stage = StageGuard::enter(FrameStage::Redraw);
+        }
+        assert!(!active());
+
+        assert_eq!(
+            *log_a.borrow(),
+            vec![
+                (FrameStage::Redraw, StageBoundary::Begin, None),
+                (FrameStage::Redraw, StageBoundary::End, None),
+            ],
+        );
+        assert_eq!(
+            *log_b.borrow(),
+            vec![
+                (FrameStage::A11y, StageBoundary::Begin, Some(8)),
+                (FrameStage::A11y, StageBoundary::End, Some(8)),
+                (FrameStage::Redraw, StageBoundary::Begin, Some(9)),
+                (FrameStage::Redraw, StageBoundary::End, Some(9)),
+            ],
+        );
     }
 }
