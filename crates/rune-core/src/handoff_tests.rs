@@ -122,6 +122,14 @@ fn ready_receipt_formats_sanitizes_and_writes_atomically() {
         receipt.to_json(),
         r#"{"pid":42,"bundle_id":"com.example/app\\main","ready_ms":123,"rune":"0.1.0"}"#
     );
+    let mut with_src = Vec::new();
+    receipt
+        .write_json_with_source(&mut with_src, Some("presented"))
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(with_src).unwrap(),
+        r#"{"pid":42,"bundle_id":"com.example/app\\main","ready_ms":123,"rune":"0.1.0","source":"presented"}"#
+    );
     assert!(receipt.write_in(None).is_none());
     assert!(receipt.write_in(Some(OsStr::new(""))).is_none());
 

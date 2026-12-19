@@ -415,6 +415,10 @@ impl MacPlatform {
     }
 
     fn hand_off(&self, relaunch: bool) -> Result<(), String> {
+        self.hand_off_at(relaunch, crate::apply::handoff_click_epoch_us(relaunch))
+    }
+
+    fn hand_off_at(&self, relaunch: bool, click_epoch_us: Option<u64>) -> Result<(), String> {
         rune_core::marks::mark("update.handoff.start");
         let staged = self
             .staged
@@ -423,6 +427,7 @@ impl MacPlatform {
             .and_then(|s| s.clone())
             .ok_or_else(|| "No staged update ready to install.".to_owned())?;
         self.verify_staged_channel(&staged)?;
+        let verify_began = rune_core::time::now();
         if let Err(e) = self.verify_staged(&staged, relaunch && self.check_gatekeeper()) {
             let msg = e.to_string();
             if let Ok(mut slot) = self.last_install_failure.lock() {
@@ -440,6 +445,7 @@ impl MacPlatform {
             }
             return Err(msg);
         }
+        let verify_quick_us = crate::apply::elapsed_us_since(verify_began);
         rune_core::marks::mark("update.handoff.verified");
 
         let apply_args = self.build_handoff_args(relaunch, std::process::id())?;
@@ -455,6 +461,7 @@ impl MacPlatform {
             .process_group(0);
 
         warm::propagate_helper_env(&mut cmd, &self.config, &self.mac_config.warm);
+        crate::apply::set_telemetry_env(&mut cmd, click_epoch_us, Some(verify_quick_us));
         cmd.spawn()
             .map(drop)
             .map_err(|e| format!("could not start the update helper: {e}"))?;
@@ -545,6 +552,9 @@ impl Platform for MacPlatform {
 
     fn install(&self) -> Result<(), String> {
         self.hand_off(true)
+    }
+    fn install_with_click_epoch_us(&self, click_epoch_us: Option<u64>) -> Result<(), String> {
+        self.hand_off_at(true, click_epoch_us)
     }
     fn relaunches(&self) -> bool {
         false
