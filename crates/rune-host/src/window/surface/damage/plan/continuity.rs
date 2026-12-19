@@ -124,13 +124,16 @@ fn scroll_beats_area(
 #[doc(hidden)] pub struct PreplanState {
     prev_delta: Option<(i32, i32)>,
     effective_scrolling_hint: bool,
+    hint_detected: bool,
     deferred: Option<(scroll::ScrollPlan, Option<usize>)>,
     ctx: scroll::ScrollPlanContext,
 }
 
 /// Outcome of the pre-diff hinted scroll probe.
 #[doc(hidden)] pub enum PreplanScroll {
-    None(scroll::ScrollPlanContext),
+    /// No preplanned scroll; the `bool` is `true` when a candidate delta was detected and probed
+    /// (`NoCandidate` or `RejectedAfterDelta`) so post-diff `vote_axis` may still widen it.
+    None(scroll::ScrollPlanContext, bool),
     /// Provably cheaper than partial damage with zero suffix occluders: return immediately.
     FastAccept(scroll::ScrollPlan, Option<usize>),
     /// Valid scroll plan saved to compare against `classify_changed_from_inline` if needed.
@@ -169,12 +172,12 @@ fn try_preplan_scroll(
     let mut ctx = scroll::ScrollPlanContext::default();
     let (start, end) = edges;
     if last.len() - start - end < 64 || instances.len() - start - end < 64 {
-        return PreplanScroll::None(ctx);
+        return PreplanScroll::None(ctx, false);
     }
     let Some((hdx, hdy)) =
         scroll::detect_fast_scroll_delta(last, instances, start, end, size).or(prev_delta)
     else {
-        return PreplanScroll::None(ctx);
+        return PreplanScroll::None(ctx, false);
     };
     let dmg = super::cached_image_damage(
         image_damage_cache,
@@ -184,7 +187,7 @@ fn try_preplan_scroll(
         clip_stack,
     );
     let Some((extra_dirty, img_first_idx)) = scroll_image_damage_slice(dmg) else {
-        return PreplanScroll::None(ctx);
+        return PreplanScroll::None(ctx, false);
     };
     let sp = match scroll::plan_scroll_hinted(
         last,
@@ -200,10 +203,10 @@ fn try_preplan_scroll(
         scroll::HintedScrollOutcome::Planned(sp) => sp,
         scroll::HintedScrollOutcome::RejectedAfterDelta(vote_rect) => {
             ctx.record_tested((hdx, hdy), vote_rect);
-            return PreplanScroll::None(ctx);
+            return PreplanScroll::None(ctx, true);
         }
         scroll::HintedScrollOutcome::NoCandidate => {
-            return PreplanScroll::None(ctx);
+            return PreplanScroll::None(ctx, true);
         }
     };
     let suffix_occluded = if end > 0 {
@@ -233,7 +236,7 @@ fn try_preplan_scroll(
 #[allow(clippy::too_many_arguments)]
 fn try_postplan_scroll(
     preplanned: Option<(scroll::ScrollPlan, Option<usize>)>,
-    ctx: scroll::ScrollPlanContext,
+    mut ctx: scroll::ScrollPlanContext,
     now: &InlineArea,
     last: &[Instance],
     instances: &[Instance],
@@ -242,6 +245,8 @@ fn try_postplan_scroll(
     edges: (usize, usize),
     prev_delta: Option<(i32, i32)>,
     effective_scrolling_hint: bool,
+    hint_detected: bool,
+    diff_escalated: bool,
     image_damage_cache: &mut Option<images::ImageDamage>,
     clip_stack: &mut Vec<[u32; 4]>,
     scroll_scratch: &mut scroll::ScrollScratch,
@@ -249,23 +254,29 @@ fn try_postplan_scroll(
     if let Some((sp, img_first_idx)) = preplanned {
         return scroll_beats_area(now, &sp, size).then_some((sp, img_first_idx));
     }
-    if !effective_scrolling_hint && matches!(now, InlineArea::Rects(_)) {
+    if !effective_scrolling_hint && !hint_detected && !diff_escalated && matches!(now, InlineArea::Rects(_)) {
         let (start, end) = edges;
         // `try_preplan_scroll` already probed `detect_fast_scroll_delta` whenever both differing
-        // middles had `>= 64` instances; skip unhinted two-axis `vote_axis` on bounded partial
-        // damage frames. For smaller middles, run only the O(1) fast-delta + hinted probe.
+        // middles had `>= 64` instances; skip unhinted two-axis `vote_axis` on exact `<= MANY`
+        // bounded partial damage frames when no scroll delta was detected. For smaller middles,
+        // run the O(1) fast-delta probe first and fall through only if a candidate delta is found.
         if last.len() - start - end >= 64 && instances.len() - start - end >= 64 {
             return None;
         }
         let (hdx, hdy) = scroll::detect_fast_scroll_delta(last, instances, start, end, size)?;
         let dmg = super::cached_image_damage(image_damage_cache, instances, dirty_images, size, clip_stack);
         let (extra_dirty, img_first_idx) = scroll_image_damage_slice(dmg)?;
-        let scroll::HintedScrollOutcome::Planned(sp) = scroll::plan_scroll_hinted(
+        match scroll::plan_scroll_hinted(
             last, instances, start, end, hdx, hdy, size, extra_dirty, scroll_scratch,
-        ) else {
-            return None;
-        };
-        return scroll_beats_area(now, &sp, size).then_some((sp, img_first_idx));
+        ) {
+            scroll::HintedScrollOutcome::Planned(sp) => {
+                return scroll_beats_area(now, &sp, size).then_some((sp, img_first_idx));
+            }
+            scroll::HintedScrollOutcome::RejectedAfterDelta(vote_rect) => {
+                ctx.record_tested((hdx, hdy), vote_rect);
+            }
+            scroll::HintedScrollOutcome::NoCandidate => {}
+        }
     }
     let dmg = super::cached_image_damage(
         image_damage_cache,
@@ -314,6 +325,7 @@ fn try_postplan_scroll(
     let mut state = PreplanState {
         prev_delta,
         effective_scrolling_hint,
+        hint_detected: false,
         deferred: None,
         ctx: scroll::ScrollPlanContext::default(),
     };
@@ -359,8 +371,9 @@ fn try_postplan_scroll(
             state.deferred = Some((sp, img_first_idx));
             Err(state)
         }
-        PreplanScroll::None(ctx) => {
+        PreplanScroll::None(ctx, hint_detected) => {
             state.ctx = ctx;
+            state.hint_detected = hint_detected;
             Err(state)
         }
     }
@@ -405,6 +418,8 @@ fn try_postplan_scroll(
             edges,
             state.prev_delta,
             state.effective_scrolling_hint,
+            state.hint_detected,
+            dmg.scratch.diff_escalated,
             image_damage_cache,
             &mut dmg.scratch.clip_stack,
             &mut dmg.scroll,

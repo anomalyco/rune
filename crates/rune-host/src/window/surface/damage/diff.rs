@@ -76,6 +76,7 @@ impl Hasher for Hashed {
     #[doc(hidden)] pub sym_holes: Vec<[u32; 4]>,
     #[doc(hidden)] pub sym_pairs: Vec<SymPair>,
     #[doc(hidden)] pub small_frames: u8,
+    #[doc(hidden)] pub diff_escalated: bool,
     #[doc(hidden)] pub small_peak: usize,
 }
 
@@ -275,6 +276,7 @@ fn changed_inner_inline(
     edges: (usize, usize),
     most_pct: u32,
 ) -> (InlineArea, bool, usize) {
+    s.diff_escalated = false;
     let (start, end) = edges;
     debug_assert!(start <= old_full.len().min(new_full.len()) && end <= old_full.len().min(new_full.len()) - start);
     let (old, new) = (&old_full[start..old_full.len() - end], &new_full[start..new_full.len() - end]);
