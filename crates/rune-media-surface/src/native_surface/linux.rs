@@ -17,11 +17,22 @@
 //! - **Copy fallback:** biplanar YCbCr (`NV12`, `P010`), `ARGB2101010`/`XRGB2101010` (10-bit R<->B
 //!   swizzle), and `TRANSFER_SRC`-only modifiers copy into a 3-slot pooled texture.
 //!
-//! Once Rune's GPU has finished reading the frame (and, for direct-sampled frames, once the frame
-//! is no longer retained by the surface), [`on_read`](Dmabuf::on_read) runs with `Ok`, and the
-//! producer may write the buffer again. When the frame can't be shown the callback gets the error
-//! instead. A frame replaced before it was drawn is never read and its callback is dropped
-//! without running: the next frame's covers it.
+//! When [`on_read`](Dmabuf::on_read) runs depends on the chosen import path:
+//! - **Direct-sampled frames** stay retained so Rune can redraw the latest frame without copying
+//!   it. `on_read(Ok(()))` fires only after the frame is retired (replaced by a newer push and
+//!   released by the renderer or importer, cleared with [`NativeSurface::clear`], or dropped along
+//!   with any [`ImportedSurface`]) and every GPU submission sampling it has finished — not
+//!   immediately on the first upload or draw. Producers recycling buffers via `on_read` must keep
+//!   at least 2–3 buffers (double- or triple-buffered) or avoid blocking the next push on the
+//!   active frame's `on_read`, otherwise they stall.
+//! - **Copy-fallback frames** fire `on_read(Ok(()))` once the GPU copy submission completes (no
+//!   replacement frame is needed), after which the producer may write the buffer again.
+//!
+//! When a frame cannot be imported (unless another device already owns a live direct-sampled
+//! import) or a copy-wait fails, `on_read` gets the error instead. A frame replaced, cleared, or
+//! dropped before it is submitted for sampling or copy is never read and its callback is dropped
+//! without running: wrap the frame in [`GpuFrame`] and use [`GpuFrame::on_release`] if you also
+//! need a notification for skipped, cleared, or dropped frames.
 
 mod acquire;
 mod importer;
@@ -300,6 +311,36 @@ impl Dmabuf {
 
     /// Runs `f` once Rune's GPU has finished reading the frame (`Ok`), or with why it couldn't
     /// (`Err`).
+    ///
+    /// When `Ok(())` runs depends on the Vulkan import path selected for this frame's
+    /// `(fourcc, modifier)` (see the [module documentation](self)):
+    /// - **Direct-sampled zero-copy** (single-plane RGB/f16 formats — `ARGB8888`, `ABGR8888`,
+    ///   `XRGB8888`, `XBGR8888`, `ABGR2101010`, `XBGR2101010`, `ABGR16161616F`, `XBGR16161616F` —
+    ///   whose explicit modifier supports linear-filterable `SAMPLED_IMAGE`): Rune keeps the
+    ///   dmabuf retained so it can redraw the frame without copying it. `f(Ok(()))` fires only
+    ///   once the frame is retired (replaced by a newer push and released by the renderer or
+    ///   importer, cleared via [`NativeSurface::clear`], or dropped along with any
+    ///   [`ImportedSurface`]) and every GPU submission sampling it has completed — **not**
+    ///   immediately on the first upload or draw. Rune drops its cached [`DmabufBuffer`] slot
+    ///   lease strictly before calling `f`, so immediate reuse hits an idle slot.
+    /// - **Copy fallback** (`NV12`, `P010`, `ARGB2101010`, `XRGB2101010`, and `TRANSFER_SRC`-only
+    ///   modifiers): `f(Ok(()))` fires once the GPU copy into the 3-slot pool completes, without
+    ///   waiting for a later frame.
+    ///
+    /// Because direct-sampled frames hold their buffer until replaced, producers using `on_read`
+    /// for buffer recycling must keep at least 2–3 buffers (double- or triple-buffered: one
+    /// displayed, one being written, and optionally a third while a retired frame finishes on
+    /// the GPU) or avoid blocking the next push on the active frame's `on_read`. To observe when
+    /// a frame finishes drawing without retiring it, use [`NativeSurface::set_observer`] and
+    /// inspect [`FrameTiming::completed_at`] (a completed draw alone does not make a
+    /// direct-sampled buffer safe to overwrite while it remains retained).
+    ///
+    /// Import or copy-wait failures deliver `f(Err(reason))` once (unless another device already
+    /// owns a live direct-sampled import). A frame replaced, cleared, or dropped before being
+    /// submitted for sampling or copy drops `f` without running it; wrap the frame in
+    /// [`GpuFrame`] and attach [`GpuFrame::on_release`] if you also need notifications for
+    /// skipped, cleared, or dropped frames. `f` may run on the thread that drops the retired
+    /// frame or on a Rune GPU completion thread, and any panic inside `f` is caught.
     pub fn on_read(self, f: impl FnOnce(Result<(), String>) + Send + 'static) -> Self {
         let wrapped: OnRead = Box::new(move |result| {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(result))).ok();
@@ -510,5 +551,190 @@ pub(crate) fn submit_with_barriers(
             queue.submit(cbs)
         }
         None => queue.submit([encoder.finish()]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native_surface::dmabuf_barrier::{CacheLookup, DmabufSlotRing};
+    use crate::native_surface::pipeline;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    const DIM: u32 = 4;
+
+    fn make_test_dmabuf(fourcc: u32) -> (Arc<DmabufBuffer>, Dmabuf) {
+        static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "rune-dmabuf-direct-release-{}-{seq}.bin",
+            std::process::id()
+        ));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        let stride = DIM * 4;
+        file.set_len(u64::from(stride) * u64::from(DIM)).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let plane = DmabufPlane {
+            fd: OwnedFd::from(file),
+            offset: 0,
+            stride,
+            modifier: DRM_FORMAT_MOD_LINEAR,
+        };
+        let buffer = Arc::new(DmabufBuffer::new(plane, [DIM, DIM], fourcc).unwrap());
+        let frame = Dmabuf::new(Arc::clone(&buffer));
+        (buffer, frame)
+    }
+
+    fn attach_direct_sample(
+        frame: &Dmabuf,
+        device: &rune_gpu::Device,
+        texture: &rune_gpu::Texture,
+        lease: Option<Arc<()>>,
+        sampled: bool,
+    ) {
+        *crate::native_surface::lock::lock(&frame.state.direct) = Some(DirectSampleState {
+            device: device.clone(),
+            textures: [texture.clone(), texture.clone()],
+            raw_image: rune_gpu::vk::Image::null(),
+            aspects: BarrierAspects::Color,
+            external_queue_family: ExternalQueueFamily::Foreign,
+            queue_family_index: 0,
+            lease,
+            wait_sem: None,
+            sampled,
+        });
+    }
+
+    #[test]
+    fn direct_sample_on_read_fires_on_replace_clear_and_drop_not_while_retained() {
+        let Some(gpu) = super::super::gpu_tests::Gpu::headless_wgpu() else {
+            return;
+        };
+        let tex = gpu.device.create_texture(&pipeline::descriptor(
+            DIM,
+            DIM,
+            rune_gpu::TextureFormat::Bgra8Unorm,
+        ));
+        let mut ring: DmabufSlotRing<DmabufBuffer, u32> = DmabufSlotRing::new(4, 4096);
+        let events: Arc<Mutex<Vec<(u64, Result<(), String>)>>> = Arc::new(Mutex::new(Vec::new()));
+        let surface = NativeSurface::new();
+
+        // 1. Sampled direct frame does not fire while active or while an extra holder (e.g. a
+        //    renderer or in-flight submission) retains it; `on_read(Ok(()))` fires once after
+        //    both replacement and the extra holder drop, strictly after its cache lease drops.
+        let (buf1, f1) = make_test_dmabuf(DRM_FORMAT_ABGR2101010);
+        let lease1 = ring.insert(&buf1, buf1.bytes(), 1).expect("insert buf1");
+        let weak_lease1 = Arc::downgrade(&lease1);
+        let lease1_count_at_cb = Arc::new(AtomicUsize::new(usize::MAX));
+        let lc1 = Arc::clone(&lease1_count_at_cb);
+        let ev1 = Arc::clone(&events);
+        let f1 = f1.on_read(move |res| {
+            lc1.store(weak_lease1.strong_count(), Ordering::SeqCst);
+            ev1.lock().unwrap().push((1, res));
+        });
+        attach_direct_sample(&f1, &gpu.device, &tex, Some(lease1), true);
+        surface.push_dmabuf(f1, 1).unwrap();
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "active direct-sampled frame must not fire on_read before replace"
+        );
+        assert!(matches!(ring.lookup(&buf1), CacheLookup::InUse));
+
+        let retained1 = surface.latest().expect("frame 1 retained");
+        let (buf2, f2) = make_test_dmabuf(DRM_FORMAT_ABGR2101010);
+        let lease2 = ring.insert(&buf2, buf2.bytes(), 2).expect("insert buf2");
+        let ev2 = Arc::clone(&events);
+        let f2 = f2.on_read(move |res| ev2.lock().unwrap().push((2, res)));
+        attach_direct_sample(&f2, &gpu.device, &tex, Some(lease2), true);
+        surface.push_dmabuf(f2, 2).unwrap();
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "on_read must wait until renderer or in-flight holders drop too"
+        );
+
+        drop(retained1);
+        assert_eq!(lease1_count_at_cb.load(Ordering::SeqCst), 0);
+        assert_eq!(*events.lock().unwrap(), vec![(1, Ok(()))]);
+        assert!(matches!(
+            ring.lookup(&buf1),
+            CacheLookup::Hit { value: 1, .. }
+        ));
+
+        // 2. Direct replacement with no external holder releases the previous sampled frame, and
+        //    `clear` releases the next one.
+        let (_, f3) = make_test_dmabuf(DRM_FORMAT_ARGB8888);
+        let ev3 = Arc::clone(&events);
+        let f3 = f3.on_read(move |res| ev3.lock().unwrap().push((3, res)));
+        attach_direct_sample(&f3, &gpu.device, &tex, None, true);
+        surface.push_dmabuf(f3, 3).unwrap();
+        assert_eq!(*events.lock().unwrap(), vec![(1, Ok(())), (2, Ok(()))]);
+
+        surface.clear();
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![(1, Ok(())), (2, Ok(())), (3, Ok(()))]
+        );
+
+        // 3. Dropping `NativeSurface` releases an active sampled direct frame.
+        let (_, f4) = make_test_dmabuf(DRM_FORMAT_ARGB8888);
+        let ev4 = Arc::clone(&events);
+        let f4 = f4.on_read(move |res| ev4.lock().unwrap().push((4, res)));
+        attach_direct_sample(&f4, &gpu.device, &tex, None, true);
+        surface.push_dmabuf(f4, 4).unwrap();
+        assert_eq!(events.lock().unwrap().len(), 3);
+        drop(surface);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![(1, Ok(())), (2, Ok(())), (3, Ok(())), (4, Ok(()))]
+        );
+
+        // 4. Unsampled direct frame (prepared, never submitted) drops its lease without calling
+        //    `on_read`, while `GpuFrame::on_release` still fires on retirement.
+        let surface = NativeSurface::new();
+        let (buf5, f5) = make_test_dmabuf(DRM_FORMAT_ARGB8888);
+        let lease5 = ring.insert(&buf5, buf5.bytes(), 5).expect("insert buf5");
+        let weak_lease5 = Arc::downgrade(&lease5);
+        let ev5 = Arc::clone(&events);
+        let f5 = f5.on_read(move |res| ev5.lock().unwrap().push((5, res)));
+        attach_direct_sample(&f5, &gpu.device, &tex, Some(lease5), false);
+        surface.push_dmabuf(f5, 5).unwrap();
+        surface.clear();
+        assert_eq!(weak_lease5.strong_count(), 0);
+        assert_eq!(events.lock().unwrap().len(), 4);
+
+        let released = Arc::new(AtomicUsize::new(0));
+        let rel_sampled = Arc::clone(&released);
+        let (_, f6) = make_test_dmabuf(DRM_FORMAT_ABGR2101010);
+        attach_direct_sample(&f6, &gpu.device, &tex, None, true);
+        surface
+            .push_gpu_frame(
+                GpuFrame::from_dmabuf(f6).on_release(move || {
+                    rel_sampled.fetch_add(1, Ordering::SeqCst);
+                }),
+                6,
+            )
+            .unwrap();
+        assert_eq!(released.load(Ordering::SeqCst), 0);
+
+        let rel_unsampled = Arc::clone(&released);
+        let (_, f7) = make_test_dmabuf(DRM_FORMAT_ABGR2101010);
+        attach_direct_sample(&f7, &gpu.device, &tex, None, false);
+        surface
+            .push_gpu_frame(
+                GpuFrame::from_dmabuf(f7).on_release(move || {
+                    rel_unsampled.fetch_add(1, Ordering::SeqCst);
+                }),
+                7,
+            )
+            .unwrap();
+        assert_eq!(released.load(Ordering::SeqCst), 1);
+        surface.clear();
+        assert_eq!(released.load(Ordering::SeqCst), 2);
     }
 }
