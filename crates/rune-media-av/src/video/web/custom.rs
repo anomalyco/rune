@@ -90,6 +90,11 @@ impl<A> CustomSourceSlot<A> {
         !matches!(self, Self::None)
     }
 
+    /// Returns `true` while an uninvoked attach callback is waiting for lazy `<video>` creation.
+    pub(super) fn is_pending(&self) -> bool {
+        matches!(self, Self::Pending(_))
+    }
+
     /// Returns `true` while the one-shot attach callback has been claimed and has not yet
     /// finished (or been closed), including across reentrant turns with a fresh host.
     pub(super) fn is_attaching(&self) -> bool {
@@ -127,4 +132,36 @@ impl<A> CustomSourceSlot<A> {
             Self::None | Self::Attaching | Self::Attached | Self::Closed => None,
         }
     }
+}
+
+/// Builds the backing element for a `Pending` custom source before claiming its attach callback.
+///
+/// Running `make_element` (including any handle cloning) *before* [`CustomSourceSlot::take_attach`]
+/// keeps the slot in `Pending` if `make_element` unwinds, so the attach callback is never dropped
+/// while player locks are held and `Attaching` is never left set without a matching
+/// `DeferredCustomHooks::pending_attach`. Returning `Err` transitions the slot to `Closed` and
+/// queues any uninvoked callback in `dropped_attaches` for deferred drop after locks release.
+/// Callers must move the returned attach callback straight into `pending_attach` with no
+/// intervening panicking operations.
+pub(super) fn create_for_custom<A, E>(
+    slot: &mut CustomSourceSlot<A>,
+    dropped_attaches: &mut Vec<A>,
+    make_element: impl FnOnce() -> Result<E, String>,
+) -> Result<(A, E), String> {
+    if !slot.is_pending() {
+        return Err("custom web media source is no longer attached".into());
+    }
+    let built = match make_element() {
+        Ok(built) => built,
+        Err(err) => {
+            if let Some(uninvoked) = slot.close() {
+                dropped_attaches.push(uninvoked);
+            }
+            return Err(err);
+        }
+    };
+    let Some(attach) = slot.take_attach() else {
+        return Err("custom web media source is no longer attached".into());
+    };
+    Ok((attach, built))
 }

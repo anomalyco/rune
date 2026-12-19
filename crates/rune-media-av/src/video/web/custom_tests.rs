@@ -1,4 +1,4 @@
-use super::custom::{AttachGuard, CustomSourceSlot};
+use super::custom::{AttachGuard, CustomSourceSlot, create_for_custom};
 use super::state::{
     HAVE_METADATA, WebMediaHost, effective_duration, element_cross_origin_for_source,
     item_from_dom, parse_metadata, run_web_turn,
@@ -182,6 +182,7 @@ impl WebMediaHost for CustomFakeHost {
 fn custom_source_slot_is_default_without_callback_bound_and_single_shot() {
     let mut empty: CustomSourceSlot<TestAttach> = CustomSourceSlot::default();
     assert!(!empty.is_custom());
+    assert!(!empty.is_pending());
     assert!(!empty.is_attaching());
     assert!(empty.take_attach().is_none());
     assert!(empty.close().is_none());
@@ -194,19 +195,23 @@ fn custom_source_slot_is_default_without_callback_bound_and_single_shot() {
         None
     }));
     assert!(slot.is_custom());
+    assert!(slot.is_pending());
     assert!(!slot.is_attaching());
     let cb = slot.take_attach().expect("first take_attach returns callback");
     assert!(slot.is_custom());
+    assert!(!slot.is_pending());
     assert!(slot.is_attaching());
     assert!(slot.take_attach().is_none(), "second take_attach must return None");
     assert_eq!(attached.get(), 0);
     assert!(cb().is_none());
     assert_eq!(attached.get(), 1);
     slot.finish_attach();
+    assert!(!slot.is_pending());
     assert!(!slot.is_attaching());
 
     assert!(slot.close().is_none());
     slot.finish_attach();
+    assert!(!slot.is_pending());
     assert!(!slot.is_attaching());
     assert!(slot.is_custom(), "closed custom slot stays custom to prevent src fallback");
     assert!(slot.take_attach().is_none());
@@ -370,6 +375,7 @@ struct SharedFakeNative {
     slot: CustomSourceSlot<TestAttach>,
     exists: bool,
     fail_create: bool,
+    panic_create: bool,
     error: Option<(u16, String)>,
     prime_plays: usize,
     primed_play: bool,
@@ -413,16 +419,21 @@ impl WebMediaHost for TransientTurnHost<'_> {
             self.deferred.pending_cleanups.push(cleanup);
         }
         self.native.exists = false;
-        let Some(attach) = self.native.slot.take_attach() else {
-            return Err("custom web media source is no longer attached".into());
-        };
-        if self.native.fail_create {
-            self.deferred.dropped_attaches.push(attach);
-            if let Some(uninvoked) = self.native.slot.close() {
-                self.deferred.dropped_attaches.push(uninvoked);
-            }
-            return Err("simulated create failure".into());
-        }
+        let fail_create = self.native.fail_create;
+        let panic_create = self.native.panic_create;
+        let (attach, _) = create_for_custom(
+            &mut self.native.slot,
+            &mut self.deferred.dropped_attaches,
+            || {
+                if panic_create {
+                    panic!("simulated create panic");
+                }
+                if fail_create {
+                    return Err("simulated create failure".into());
+                }
+                Ok(())
+            },
+        )?;
         self.native.exists = true;
         if let Some(prev) = self.deferred.pending_attach.replace(attach) {
             self.deferred.dropped_attaches.push(prev);
@@ -504,6 +515,7 @@ fn new_fake_player() -> Rc<FakePlayer> {
             slot: CustomSourceSlot::None,
             exists: false,
             fail_create: false,
+            panic_create: false,
             error: None,
             prime_plays: 0,
             primed_play: false,
@@ -517,13 +529,26 @@ fn new_fake_player() -> Rc<FakePlayer> {
 fn drive_fake_player(player: &FakePlayer) {
     let source = MediaSource::Url("custom:".into());
     let now = rune_core::time::now();
-    let mut deferred = FakeDeferred::default();
+    struct FakeTurnDeferred<'a>(&'a FakePlayer, FakeDeferred);
+    impl Drop for FakeTurnDeferred<'_> {
+        fn drop(&mut self) {
+            let deferred = std::mem::take(&mut self.1);
+            if deferred.pending_attach.is_some() {
+                crate::lock::lock(&self.0.native).slot.finish_attach();
+            }
+            drop(deferred);
+        }
+    }
+    let mut deferred = FakeTurnDeferred(player, FakeDeferred::default());
     {
         let mut native = crate::lock::lock(&player.native);
         let mut ctl = crate::lock::lock(&player.ctl);
-        let mut host = TransientTurnHost { native: &mut native, deferred: &mut deferred };
+        let mut host = TransientTurnHost { native: &mut native, deferred: &mut deferred.1 };
         let _ = run_web_turn(&mut ctl, &source, &[], &mut host, now, false);
     }
+    let hooks = std::mem::take(&mut deferred.1);
+    drop(deferred);
+    let deferred = hooks;
     let mut guard = AttachGuard::new(deferred.pending_attach.is_some(), || {
         crate::lock::lock(&player.native).slot.finish_attach();
     });
@@ -570,8 +595,14 @@ fn make_unlocked_drop_attach(
     impl Drop for UnlockedDrop {
         fn drop(&mut self) {
             let player = self.player.upgrade().expect("player alive during deferred drop");
-            assert!(player.native.try_lock().is_ok(), "attach dropped while native mutex held");
-            assert!(player.ctl.try_lock().is_ok(), "attach dropped while ctl mutex held");
+            assert!(
+                !matches!(player.native.try_lock(), Err(std::sync::TryLockError::WouldBlock)),
+                "attach dropped while native mutex held",
+            );
+            assert!(
+                !matches!(player.ctl.try_lock(), Err(std::sync::TryLockError::WouldBlock)),
+                "attach dropped while ctl mutex held",
+            );
             self.dropped.set(true);
         }
     }
@@ -723,4 +754,69 @@ fn attach_guard_clears_attaching_when_attach_panics() {
     assert!(!crate::lock::lock(&slot).is_attaching());
     assert!(crate::lock::lock(&slot).is_custom());
     assert!(crate::lock::lock(&slot).take_attach().is_none());
+}
+
+#[test]
+fn create_for_custom_skips_builder_when_slot_is_not_pending() {
+    let mut slot: CustomSourceSlot<TestAttach> = CustomSourceSlot::Pending(Box::new(|| None));
+    let _claimed = slot.take_attach().expect("pending attach");
+    let mut dropped = Vec::new();
+    let mut builder_calls = 0usize;
+
+    assert!(
+        create_for_custom(&mut slot, &mut dropped, || {
+            builder_calls += 1;
+            Ok(())
+        })
+        .is_err()
+    );
+    assert_eq!(builder_calls, 0);
+    assert!(dropped.is_empty());
+    assert!(slot.is_attaching());
+
+    assert!(slot.close().is_none());
+    assert!(
+        create_for_custom(&mut slot, &mut dropped, || {
+            builder_calls += 1;
+            Ok(())
+        })
+        .is_err()
+    );
+    assert_eq!(builder_calls, 0);
+    assert!(dropped.is_empty());
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn panic_during_create_preserves_pending_attach_and_never_drops_under_lock() {
+    let player = new_fake_player();
+    let dropped = Rc::new(Cell::new(false));
+    let called = Rc::new(Cell::new(false));
+    {
+        let mut native = crate::lock::lock(&player.native);
+        native.panic_create = true;
+        native.slot =
+            CustomSourceSlot::Pending(make_unlocked_drop_attach(&player, &dropped, &called));
+    }
+
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        drive_fake_player(&player);
+    }));
+    assert!(outcome.is_err(), "simulated create panic must unwind");
+    assert!(!called.get(), "attach must not run when element creation panics");
+    assert!(!dropped.get(), "attach must stay pending rather than dropping under lock");
+    {
+        let mut native = crate::lock::lock(&player.native);
+        assert!(native.slot.is_custom());
+        assert!(native.slot.is_pending());
+        assert!(!native.slot.is_attaching());
+        assert!(!native.exists);
+        native.panic_create = false;
+    }
+
+    // A subsequent turn after clearing the failure consumes the preserved callback once.
+    drive_fake_player(&player);
+    assert!(called.get());
+    assert!(dropped.get());
+    assert!(!crate::lock::lock(&player.native).slot.is_attaching());
 }

@@ -4,7 +4,7 @@ use super::super::phases::Item;
 use super::super::{Kind, MediaStream, Meta, Shared};
 use super::Native;
 #[cfg(feature = "web-video")]
-use super::custom::{DeferredCustomHooks, PendingAttach};
+use super::custom::{DeferredCustomHooks, PendingAttach, create_for_custom};
 use super::element::{WebElement, WebSource, set_playback_rate, set_sink_id};
 #[cfg(feature = "web-video")]
 use super::state::FrameSample;
@@ -154,29 +154,27 @@ impl WebMediaHost for DomMediaHost<'_> {
         }
         #[cfg(feature = "web-video")]
         if self.native.custom.is_custom() {
-            let Some(attach) = self.native.custom.take_attach() else {
-                return Err("custom web media source is no longer attached".into());
-            };
-            let el = match WebElement::new(
-                self.shared,
-                WebSource::Custom,
-                Kind::Video,
-                muted,
-                volume,
-            ) {
-                Ok(el) => el,
-                Err(err) => {
-                    self.deferred.dropped_attaches.push(attach);
-                    if let Some(uninvoked) = self.native.custom.close() {
-                        self.deferred.dropped_attaches.push(uninvoked);
-                    }
-                    return Err(err);
-                }
-            };
+            let shared = self.shared;
+            let (attach, (el, element, play_gen)) = create_for_custom(
+                &mut self.native.custom,
+                &mut self.deferred.dropped_attaches,
+                || {
+                    let el = WebElement::new(
+                        shared,
+                        WebSource::Custom,
+                        Kind::Video,
+                        muted,
+                        volume,
+                    )?;
+                    let element = JsValue::from(el.media.clone());
+                    let play_gen = Rc::clone(&el.play_gen);
+                    Ok((el, element, play_gen))
+                },
+            )?;
             if let Some(prev) = self.deferred.pending_attach.replace(PendingAttach {
                 attach,
-                element: JsValue::from(el.media.clone()),
-                play_gen: Rc::clone(&el.play_gen),
+                element,
+                play_gen,
             }) {
                 self.deferred.dropped_attaches.push(prev.attach);
             }
