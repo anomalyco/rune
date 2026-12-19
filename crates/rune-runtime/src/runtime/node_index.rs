@@ -68,7 +68,8 @@ impl NodeIndex {
     /// Removes `id` from `slots` or `overflow`, returning its previous index if present.
     #[doc(hidden)] pub fn remove(&mut self, id: &NodeId) -> Option<usize> {
         self.synced_len = None;
-        let slot = self.slots.get_mut(id.0 as usize & self.slots.len().wrapping_sub(1))?;
+        let at = id.0 as usize & self.slots.len().wrapping_sub(1);
+        let slot = self.slots.get_mut(at)?;
         if slot.1 != usize::MAX && slot.0 == *id {
             let prev = slot.1;
             *slot = (NodeId(0), usize::MAX);
