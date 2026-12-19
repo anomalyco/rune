@@ -11,7 +11,7 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
             .child(row)
             .child(el().key("action").size(10.0, 10.0).fill(Color::WHITE).group_opacity(0.0, 1.0));
         if s.custom {
-            // Explicit animations take the original, unconditional update path.
+            // Explicit animations stay quiet on unchanged targets unless carrying a token, impulse, or decay.
             group.hover_motion_within(Anim::INSTANT, rune_motion::Curve::tween(0.1, rune_motion::Easing::EASE_OUT))
         } else { group }
     });
@@ -59,8 +59,8 @@ fn unchanged_default_hover_does_not_dirty_scene_poses() {
         // Drain any requests made by the initial paint's interaction update.
         rt.scene.frame();
         rt.update_interaction(Some(false));
-        assert_eq!(!rt.scene.frame().changed.is_empty(), custom,
-            "only explicit animations may dirty poses for unchanged targets");
+        assert!(rt.scene.frame().changed.is_empty(),
+            "unchanged resting hover must not dirty scene poses (custom={custom})");
     }
 }
 
