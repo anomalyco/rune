@@ -33,6 +33,7 @@ use crate::runtime::Waker;
 #[doc(hidden)] pub use rune_el::popup_menu::selection;
 #[doc(hidden)] pub use rune_el::popup_menu::style;
 pub use field::{FieldMenuContext, FieldMenuRequest};
+#[doc(hidden)] pub use menu::format_title_with_badge;
 pub use menu::{PopupEntry, PopupItem, PopupMenu};
 pub use request::PopupMenuRequest;
 pub use selection::SelectionMenuContext;

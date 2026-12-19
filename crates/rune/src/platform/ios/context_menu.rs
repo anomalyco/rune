@@ -93,6 +93,7 @@ pub(crate) enum ContextMenuNode {
     Action {
         command_id: u32,
         title: String,
+        badge: Option<String>,
         symbol: Option<String>,
         attributes: ItemAttributes,
     },
@@ -202,6 +203,7 @@ fn plan_sections(
                 current.push(ContextMenuNode::Action {
                     command_id,
                     title: item.title().to_owned(),
+                    badge: item.badge_text().map(str::to_owned),
                     symbol,
                     attributes: ItemAttributes {
                         enabled: effective_enabled,

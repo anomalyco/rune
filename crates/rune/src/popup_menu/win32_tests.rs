@@ -112,3 +112,35 @@ fn an_overlay_menu_hands_the_foreground_back() {
     assert!(!hands_back(true, std::ptr::null_mut(), owner, owner), "nothing to give it back to");
     assert!(!hands_back(true, other, owner, third), "the foreground moved on meanwhile");
 }
+
+#[test]
+fn build_appends_badge_to_item_label_and_skips_empty() {
+    use rune_win32::Win32::UI::WindowsAndMessaging::{GetMenuStringW, MF_BYPOSITION};
+
+    use crate::popup_menu::{PopupItem, PopupMenu};
+
+    let spec = PopupMenu::new()
+        .item(PopupItem::new("plain", "Plain"))
+        .item(PopupItem::new("empty", "Empty").badge(""))
+        .item(PopupItem::new("host", "prod-db").badge("offline"))
+        .item(PopupItem::new("rd", "A & B").badge("R&D"))
+        .item(
+            PopupItem::new("sc", "Connect")
+                .badge("offline")
+                .key_equivalent("ctrl+k".parse::<crate::Shortcut>().unwrap()),
+        );
+    let mut ids = Vec::new();
+    // SAFETY: builds an owned popup HMENU on the current thread; dropped at end of test.
+    let hmenu = unsafe { super::build(&spec, &mut ids) }.expect("build popup HMENU");
+    let read_label = |pos: u32| -> String {
+        let mut buf = [0u16; 128];
+        // SAFETY: `hmenu.0` is a live HMENU and `buf` is writable for `buf.len()` UTF-16 units.
+        let len = unsafe { GetMenuStringW(hmenu.0, pos, buf.as_mut_ptr(), buf.len() as i32, MF_BYPOSITION) };
+        String::from_utf16_lossy(&buf[..len as usize])
+    };
+    assert_eq!(read_label(0), "Plain");
+    assert_eq!(read_label(1), "Empty");
+    assert_eq!(read_label(2), "prod-db (offline)");
+    assert_eq!(read_label(3), "A && B (R&&D)");
+    assert_eq!(read_label(4), "Connect (offline)\tCtrl+K");
+}

@@ -3764,6 +3764,15 @@ export function showMenu(h, json, x, y, minWidth, dark) {
                 hint.style.color = colors.muted;
                 row.append(hint);
             }
+            if (!sub && typeof entry.badge === 'string' && entry.badge.length > 0) {
+                const badge = document.createElement('span');
+                badge.setAttribute('data-rune-menu-badge', '');
+                badge.setAttribute('aria-hidden', 'true');
+                badge.textContent = entry.badge;
+                badge.style.cssText = `font-size:11px;line-height:14px;padding:1px 5px;border-radius:3px;color:${colors.muted};background:${colors.hover};border:1px solid ${colors.line}`;
+                row.setAttribute('aria-description', entry.badge);
+                row.append(badge);
+            }
             const item = { row, enabled, sub, id: entry.id };
             rows.push(item);
             row.addEventListener('pointerenter', () => focusRow(item, true));

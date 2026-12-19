@@ -2140,6 +2140,42 @@ test('showMenu keeps its defaults without a style and draws with what a style se
     bridge.destroy(h);
 });
 
+test('showMenu renders non-empty badges via textContent and ignores empty badges', () => {
+    const xss = '<img src=x onerror=alert(1)>';
+    const items = [
+        { id: 'plain', title: 'Plain' },
+        { id: 'empty', title: 'Empty', badge: '' },
+        { id: 'host', title: 'prod-db', badge: 'offline' },
+        { id: 'xss', title: 'Literal', badge: xss },
+    ];
+    const { body, h } = setup();
+    bridge.showMenu(h, JSON.stringify({ items }), 10, 10, 160, false);
+    const menu = body.children.find(el => el.getAttribute('data-rune-menu') !== null);
+    assert.ok(menu, 'popup menu should be mounted');
+    const findBadge = (row) => row.children.find(el => el.getAttribute('data-rune-menu-badge') !== null);
+
+    assert.equal(findBadge(menu.children[0]), undefined);
+    assert.equal(menu.children[0].getAttribute('aria-description'), null);
+    assert.equal(findBadge(menu.children[1]), undefined);
+    assert.equal(menu.children[1].getAttribute('aria-description'), null);
+
+    const hostBadge = findBadge(menu.children[2]);
+    assert.ok(hostBadge, 'non-empty badge mounts a trailing span');
+    assert.equal(hostBadge.tagName, 'SPAN');
+    assert.equal(hostBadge.textContent, 'offline');
+    assert.equal(hostBadge.getAttribute('aria-hidden'), 'true');
+    assert.equal(menu.children[2].getAttribute('aria-description'), 'offline');
+
+    const xssBadge = findBadge(menu.children[3]);
+    assert.ok(xssBadge);
+    assert.equal(xssBadge.textContent, xss);
+    assert.equal(xssBadge.innerHTML, undefined);
+    assert.equal(xssBadge.children.length, 0);
+
+    bridge.hideMenu(h);
+    bridge.destroy(h);
+});
+
 test('takeTouchTimestamp captures PointerEvent.timeStamp in FIFO order, expands coalesced moves, clamps and bounds to 256', () => {
     const { win, canvas, h } = setup();
     const origPerf = globalThis.performance;

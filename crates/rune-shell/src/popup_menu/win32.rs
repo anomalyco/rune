@@ -29,7 +29,7 @@ use rune_win32::Win32::UI::WindowsAndMessaging::{
 use winit::platform::windows::WindowExtWindows;
 use winit::window::Window;
 
-use super::{PopupEntry, PopupMenu, Session, Show};
+use super::{PopupEntry, PopupMenu, Session, Show, format_title_with_badge};
 use crate::runtime::Waker;
 #[doc(hidden)] pub use crate::native_menu::win32::{OwnedMenu, format_item_label_with_access_key, format_title_with_access_key, wide};
 #[cfg(any(test, feature = "test-hooks"))]
@@ -186,7 +186,8 @@ use crate::platform::win32::frame::menu::{enter_menu_loop, set_turn_waker};
                 PopupEntry::Item(item) => {
                     let Ok(command) = u16::try_from(ids.len() + 1) else { break };
                     let flags = MF_STRING | if item.enabled { 0 } else { MF_GRAYED } | if item.checked { MF_CHECKED } else { 0 };
-                    let label = format_item_label_with_access_key(&item.title, item.access_key, item.key_equivalent.as_ref());
+                    let title = format_title_with_badge(&item.title, item.badge_text());
+                    let label = format_item_label_with_access_key(&title, item.access_key, item.key_equivalent.as_ref());
                     if AppendMenuW(hmenu.0, flags, usize::from(command), wide(&label).as_ptr()) != 0 {
                         ids.push(item.id.clone());
                     }

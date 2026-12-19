@@ -28,7 +28,7 @@ use rune_objc::{
 };
 use winit::window::Window;
 
-use super::{PopupEntry, PopupMenu, Session, Show};
+use super::{PopupEntry, PopupMenu, Session, Show, format_title_with_badge};
 use crate::runtime::Waker;
 
 #[doc(hidden)] pub const SUPPORTED: bool = true;
@@ -635,6 +635,12 @@ impl Drop for OwnedMenu {
                 if let Some(symbol) = &item.symbol {
                     set_symbol(&ns_item, symbol);
                 }
+                if let Some(badge) = item.badge_text()
+                    && !set_badge(&ns_item, badge)
+                {
+                    let fallback = format_title_with_badge(&item.title, Some(badge));
+                    ns_item.set_title(&NSString::from_str(&fallback));
+                }
                 if positioned == Some(item.id.as_str()) {
                     *found = Some(ns_item.clone());
                 }
@@ -696,6 +702,41 @@ impl Drop for OwnedMenu {
             let (): () = msg_send![item, setPreferredImageVisibility: IMAGE_VISIBILITY_VISIBLE];
         }
     }
+}
+
+/// Attaches a native `NSMenuItemBadge` on macOS 14 and later, returning `false` on older macOS
+/// (or when AppKit returns `nil`) so callers fall back to `"title (badge)"`.
+#[doc(hidden)] pub fn set_badge(item: &NSMenuItem, text: &str) -> bool {
+    let Some(class) = lookup_class(c"NSMenuItemBadge") else { return false };
+    let init_sel = sel!(initWithString:);
+    let set_sel = sel!(setBadge:);
+    // SAFETY: `class` is the live `NSMenuItemBadge` class and `item` is a live `NSMenuItem`;
+    // both runtime checks guard macOS 14+ availability before invoking either selector.
+    let supported = unsafe {
+        let has_init: BOOL = msg_send![class, instancesRespondToSelector: init_sel];
+        let has_set: BOOL = msg_send![item, respondsToSelector: set_sel];
+        from_objc_bool(has_init) && from_objc_bool(has_set)
+    };
+    if !supported {
+        return false;
+    }
+    let ns_text = NSString::from_str(text);
+    // SAFETY: `NSMenuItemBadge` instances respond to `initWithString:` (taking `NSString *` and
+    // returning a `+1` retained instance or nil); guard null `alloc` before sending `initWithString:`.
+    let raw: *mut AnyObject = unsafe {
+        let alloc: *mut AnyObject = msg_send![class, alloc];
+        if alloc.is_null() {
+            return false;
+        }
+        msg_send![alloc, initWithString: ns_text.as_objc_ptr()]
+    };
+    // SAFETY: `raw` is null or a `+1` retained `NSMenuItemBadge *` per the `init` method family.
+    let Some(badge) = (unsafe { Retained::from_retained(raw) }) else { return false };
+    // SAFETY: `item` is a live `NSMenuItem` verified to respond to `setBadge:` (`@NSCopying`).
+    unsafe {
+        let (): () = msg_send![item, setBadge: badge.as_ptr()];
+    }
+    true
 }
 
 /// AppKit may keep a closed menu's items alive (autoreleased) after the target is gone.
