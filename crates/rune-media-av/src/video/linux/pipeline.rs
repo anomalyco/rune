@@ -8,6 +8,7 @@ mod worker;
 use super::super::phases::Item;
 use super::super::{Kind, MediaSource, Meta, Shared};
 use super::abi::{GstApi, GstState, GstStateChange};
+use super::audio_sink::{normalize_gst_audio_device, select_gst_audio_sink_with};
 use super::caps::build_appsink_caps;
 use super::ffi::{BusEvent, GstBusRef, GstCapsRef, GstElementRef, GstSampleRef};
 use super::gpu::prefers_playbin;
@@ -163,7 +164,7 @@ impl GstPipeline {
         kind: Kind,
         headless: bool,
     ) -> Result<Self, String> {
-        Self::build_with_dmabuf(api, source, headers, kind, headless, false, !headless)
+        Self::build_with_dmabuf(api, source, headers, kind, headless, false, !headless, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -176,9 +177,18 @@ impl GstPipeline {
         muted: bool,
         volume: f32,
         allow_dmabuf: bool,
+        output_device: Option<&str>,
     ) -> Result<Self, String> {
-        let mut pipe =
-            Self::build_with_dmabuf(api, source, headers, kind, false, video_only, allow_dmabuf)?;
+        let mut pipe = Self::build_with_dmabuf(
+            api,
+            source,
+            headers,
+            kind,
+            false,
+            video_only,
+            allow_dmabuf,
+            output_device,
+        )?;
         pipe.playbin().set_bool_prop(c"mute", muted || video_only);
         pipe.playbin().set_double_prop(c"volume", f64::from(volume.clamp(0.0, 1.0)));
         if pipe.playbin().set_state(GstState::Paused) == GstStateChange::Failure {
@@ -195,6 +205,7 @@ impl GstPipeline {
         Ok(pipe)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn build_with_dmabuf(
         api: GstApi,
         source: &ResolvedSource,
@@ -203,6 +214,7 @@ impl GstPipeline {
         headless: bool,
         video_only: bool,
         allow_dmabuf_hint: bool,
+        output_device: Option<&str>,
     ) -> Result<Self, String> {
         let gpu = (!headless && kind == Kind::Video).then(ns_linux::render_gpu_info).flatten();
         let skip_audio = kind == Kind::Video && video_only;
@@ -278,6 +290,9 @@ impl GstPipeline {
             let fake_audio = GstElementRef::make(api, c"fakesink")?;
             fake_audio.set_bool_prop(c"sync", false);
             playbin.set_element_prop(c"audio-sink", &fake_audio);
+        } else if let Some(device) = normalize_gst_audio_device(output_device) {
+            let audio_sink = make_audio_sink(api, &device)?;
+            playbin.set_element_prop(c"audio-sink", &audio_sink);
         }
 
         playbin.set_arg(c"flags", playbin_flags(kind, headless, video_only));
@@ -335,6 +350,19 @@ impl GstPipeline {
     }
 }
 
+fn make_audio_sink(api: GstApi, device: &str) -> Result<GstElementRef, String> {
+    let c_device = CString::new(device)
+        .map_err(|_| "audio output device ID contains a NUL byte".to_owned())?;
+    select_gst_audio_sink_with(device, |kind| {
+        let sink = GstElementRef::make(api, kind.factory_name())?;
+        let Some(&prop) = kind.device_properties().iter().find(|&&p| sink.has_property(p)) else {
+            return Err("element exposes no device selector property".to_owned());
+        };
+        sink.set_string_prop(prop, &c_device);
+        Ok(sink)
+    })
+}
+
 #[derive(Clone, Copy, Debug)]
 struct SeekCmd {
     at: f64,
@@ -351,6 +379,7 @@ struct WorkerState {
     want_rate: f32,
     want_muted: bool,
     want_volume: f32,
+    want_output_device: Option<String>,
     pending_seek: Option<SeekCmd>,
     last_pulled_at: Instant,
 
@@ -375,7 +404,7 @@ struct WorkerChannel {
 }
 
 impl WorkerChannel {
-    fn new(kind: Kind, muted: bool, volume: f32) -> Self {
+    fn new(kind: Kind, muted: bool, volume: f32, output_device: Option<String>) -> Self {
         Self {
             state: Mutex::new(WorkerState {
                 stop: false,
@@ -384,6 +413,7 @@ impl WorkerChannel {
                 want_rate: 1.0,
                 want_muted: muted,
                 want_volume: volume,
+                want_output_device: output_device,
                 pending_seek: None,
                 last_pulled_at: rune_core::time::now(),
                 ready: false,
@@ -425,6 +455,7 @@ impl Drop for WorkerHandle {
 }
 
 impl WorkerHandle {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn spawn(
         shared: &Arc<Shared>,
         source: MediaSource,
@@ -433,9 +464,11 @@ impl WorkerHandle {
         video_only: bool,
         muted: bool,
         volume: f32,
+        output_device: Option<&str>,
     ) -> Result<Self, String> {
         let init_muted = muted || video_only;
-        let channel = Arc::new(WorkerChannel::new(kind, init_muted, volume));
+        let init_device = normalize_gst_audio_device(output_device);
+        let channel = Arc::new(WorkerChannel::new(kind, init_muted, volume, init_device.clone()));
         let worker_ch = Arc::clone(&channel);
         let weak_shared = Arc::downgrade(shared);
         std::thread::Builder::new()
@@ -450,6 +483,7 @@ impl WorkerHandle {
                     video_only,
                     init_muted,
                     volume,
+                    init_device,
                 );
             })
             .map_err(|e| format!("could not spawn GStreamer playback thread: {e}"))?;
@@ -477,6 +511,18 @@ impl WorkerHandle {
 
     pub(super) fn set_volume(&self, volume: f32) {
         self.channel.edit(|s| s.want_volume = volume);
+    }
+
+    pub(super) fn set_output_device(&self, device_id: Option<&str>) {
+        let next = normalize_gst_audio_device(device_id);
+        let mut s = lock(&self.channel.state);
+        if s.want_output_device == next {
+            return;
+        }
+        s.want_output_device = next;
+        s.cmd_gen = s.cmd_gen.wrapping_add(1);
+        drop(s);
+        self.channel.cv.notify_all();
     }
 
     pub(super) fn set_rate(&self, rate: f32) {

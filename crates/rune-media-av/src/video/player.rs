@@ -304,8 +304,9 @@ impl Player {
     }
     /// Routes sound to the platform audio output device UID (from
     /// [`list_audio_output_devices`](crate::list_audio_output_devices)). Applied on macOS
-    /// (`AVPlayer.audioOutputDeviceUniqueID`), Windows (WASAPI render endpoint ID), and web
-    /// browsers supporting `HTMLMediaElement.setSinkId`. `None` (default) or an empty string
+    /// (`AVPlayer.audioOutputDeviceUniqueID`), Windows (WASAPI render endpoint ID), Linux
+    /// (GStreamer `pulsesink` / `pipewiresink` / `alsasink`), and web browsers supporting
+    /// `HTMLMediaElement.setSinkId`. `None` (default) or an empty string
     /// follows the system output; other platforms record the UID without changing routing (check
     /// [`supports_output_device`](Self::supports_output_device)).
     /// ```no_run
@@ -452,15 +453,16 @@ impl Player {
         lock(&self.shared.ctl).output_device.clone()
     }
     /// Whether this target and active backend apply [`set_output_device`](Self::set_output_device)
-    /// to playback (macOS with `macos-media`, Windows with `windows-media`, and web browsers that
-    /// expose `HTMLMediaElement.prototype.setSinkId` with `web-audio`).
+    /// to playback (macOS with `macos-media`, Windows with `windows-media`, Linux via GStreamer,
+    /// and web browsers that expose `HTMLMediaElement.prototype.setSinkId` with `web-audio`).
     /// ```
     /// let _supported = rune_media_av::Player::supports_output_device();
     /// ```
     pub fn supports_output_device() -> bool {
         #[cfg(any(
             all(target_os = "macos", feature = "macos-media"),
-            all(target_os = "windows", feature = "windows-media")
+            all(target_os = "windows", feature = "windows-media"),
+            target_os = "linux"
         ))]
         {
             true
@@ -472,6 +474,7 @@ impl Player {
         #[cfg(not(any(
             all(target_os = "macos", feature = "macos-media"),
             all(target_os = "windows", feature = "windows-media"),
+            target_os = "linux",
             all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio")
         )))]
         {

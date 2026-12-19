@@ -873,11 +873,11 @@ pub use rune_media_surface::{
 #[cfg(feature = "full-runtime")]
 #[cfg(feature = "media")]
 pub use rune_media_av::{
-    AudioBackend, AudioClip, AudioClipError, AudioClipPlayer, AudioEvent, AudioInputCallback,
-    AudioInputConfig, AudioInputDevice, AudioInputError, AudioInputFeeder, AudioInputState,
-    AudioInputStream, AudioLoopBounds, AudioMixerOutput, AudioOutput, AudioOutputDevice,
-    AudioOutputError,
-    AudioOutputSpec, AudioOutputState, AudioPosition, AudioPushError, AudioRenderCallback,
+    AudioBackend, AudioClip, AudioClipError, AudioClipPlayer, AudioDeviceEvent, AudioDeviceWatcher,
+    AudioEvent, AudioInputCallback, AudioInputConfig, AudioInputDevice, AudioInputError,
+    AudioInputFeeder, AudioInputState, AudioInputStream, AudioLoopBounds, AudioMixerOutput,
+    AudioOutput, AudioOutputDevice, AudioOutputError, AudioOutputSpec, AudioOutputState,
+    AudioPosition, AudioPushError, AudioRenderCallback,
     AudioRenderInfo, AudioTrim, BarrierFailure, BarrierStatus, BeatMarker, ByteStream,
     CallbackPcmSource, ClockError, ClockMode, DEFAULT_FALLBACK_GOP_WINDOW,
     DEFAULT_THUMBNAIL_MAX_SIDE, DecodePriority, DecodeTicket, DecodedThumbnail, FakeAudioDevices,

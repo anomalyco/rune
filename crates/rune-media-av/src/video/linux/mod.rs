@@ -32,6 +32,7 @@
 
 #[cfg(target_os = "linux")]
 mod abi;
+mod audio_sink;
 #[cfg(test)]
 mod autoplug_tests;
 mod caps;
@@ -105,6 +106,7 @@ impl LinuxMediaHost for GstHost<'_> {
         video_only: bool,
         muted: bool,
         volume: f32,
+        output_device: Option<&str>,
     ) -> Result<(), String> {
         let handle = WorkerHandle::spawn(
             self.shared,
@@ -114,6 +116,7 @@ impl LinuxMediaHost for GstHost<'_> {
             video_only,
             muted,
             volume,
+            output_device,
         )?;
         self.native.worker = Some(handle);
         Ok(())
@@ -140,6 +143,12 @@ impl LinuxMediaHost for GstHost<'_> {
     fn set_volume(&mut self, volume: f32) {
         if let Some(worker) = &self.native.worker {
             worker.set_volume(volume);
+        }
+    }
+
+    fn set_output_device(&mut self, device_id: Option<&str>) {
+        if let Some(worker) = &self.native.worker {
+            worker.set_output_device(device_id);
         }
     }
 

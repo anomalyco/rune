@@ -436,12 +436,14 @@ fn player_supports_output_device_matches_target_capabilities() {
     let supported = crate::Player::supports_output_device();
     #[cfg(any(
         all(target_os = "macos", feature = "macos-media"),
-        all(target_os = "windows", feature = "windows-media")
+        all(target_os = "windows", feature = "windows-media"),
+        target_os = "linux"
     ))]
     assert!(supported);
     #[cfg(not(any(
         all(target_os = "macos", feature = "macos-media"),
         all(target_os = "windows", feature = "windows-media"),
+        target_os = "linux",
         all(target_arch = "wasm32", target_os = "unknown", feature = "web-audio")
     )))]
     assert!(!supported);

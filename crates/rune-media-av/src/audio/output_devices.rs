@@ -365,7 +365,7 @@ pub(super) fn build_alsa_output_devices(
 /// `None`, empty strings, `"default"`, and `"@DEFAULT_SINK@"` map to `None` (`NULL` in C) so
 /// PulseAudio / PipeWire routes to the active default sink.
 #[cfg(any(target_os = "linux", test))]
-pub(super) fn pulse_sink_param(device_id: Option<&str>) -> Option<String> {
+pub(crate) fn pulse_sink_param(device_id: Option<&str>) -> Option<String> {
     let cleaned = clean_device_string(device_id?);
     if cleaned.is_empty() || cleaned == "default" || cleaned == "@DEFAULT_SINK@" {
         None

@@ -277,6 +277,10 @@ impl GstElementRef {
         }
     }
 
+    pub(in crate::video::linux) fn has_property(&self, name: &CStr) -> bool {
+        has_property(self.api, self.ptr, name)
+    }
+
     pub(in crate::video::linux) fn set_string_prop(&self, name: &CStr, value: &CStr) {
         let mut gval = GValue::zeroed();
         // SAFETY: `gval` is initialized as `G_TYPE_STRING`, copies `value`, and is unset afterward.

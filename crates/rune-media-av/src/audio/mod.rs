@@ -40,6 +40,7 @@ mod types;
 mod unsupported;
 #[cfg(any(all(target_os = "windows", feature = "windows-media"), test))]
 pub(crate) mod wasapi;
+mod watcher;
 pub(crate) mod waveform;
 #[cfg(all(target_os = "windows", feature = "windows-media"))]
 mod windows;
@@ -58,6 +59,9 @@ pub use fake_devices::{FakeAudioDevices, FakeAudioDevicesGuard};
 pub use output_devices::{
     AudioOutputDevice, list_audio_output_devices, list_audio_output_devices_async,
 };
+#[cfg(any(target_os = "linux", test))]
+pub(crate) use output_devices::pulse_sink_param;
+pub use watcher::{AudioDeviceEvent, AudioDeviceWatcher};
 pub use render::{AudioRenderCallback, AudioRenderInfo};
 pub use scrub::{
     CallbackPcmSource, PcmWindowSource, PcmWindowStreamer, ScrubError, ShuttleConfig,

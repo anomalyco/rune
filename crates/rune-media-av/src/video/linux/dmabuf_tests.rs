@@ -380,8 +380,7 @@ impl LinuxMediaHost for DualPathMockHost {
         _headers: &[(String, String)],
         _kind: Kind,
         video_only: bool,
-        _muted: bool,
-        _volume: f32,
+        _muted: bool, _volume: f32, _output_device: Option<&str>,
     ) -> Result<(), String> {
         self.running = true;
         self.video_only = video_only;
