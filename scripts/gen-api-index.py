@@ -121,12 +121,61 @@ def find_matching(toks: list[Tok], open_idx: int) -> int:
     return len(toks) - 1
 
 
+def _is_shift_open(toks: list[Tok], i: int) -> bool:
+    """Return True when `<<` at `i` is a shift operator rather than nested `<...>::` syntax."""
+    if i + 1 >= len(toks) or toks[i + 1].kind != "PUNCT" or toks[i + 1].text != "<":
+        return False
+    j = i + 1
+    while j + 1 < len(toks) and toks[j + 1].kind == "PUNCT" and toks[j + 1].text == "<":
+        j += 1
+    k, depth = j + 1, 1
+    while k < len(toks) and depth > 0:
+        tk = toks[k]
+        if tk.kind == "PUNCT":
+            if tk.text in ("(", "[", "{"):
+                k = find_matching(toks, k)
+            elif tk.text == "<":
+                depth += 1
+            elif tk.text == ">":
+                depth -= 1
+        k += 1
+    return not (depth == 0 and k < len(toks) and toks[k].text == "::")
+
+
+def _find_matching_angle(toks: list[Tok], open_idx: int) -> int | None:
+    depth, i = 0, open_idx
+    while i < len(toks):
+        t = toks[i]
+        if t.kind == "PUNCT":
+            if t.text in ("(", "[", "{"):
+                i = find_matching(toks, i)
+            elif t.text == "<":
+                if _is_shift_open(toks, i):
+                    i += 2; continue
+                depth += 1
+            elif t.text == ">":
+                depth -= 1
+                if depth == 0:
+                    return i
+        i += 1
+    return None
+
+
 def split_top_commas(toks: list[Tok]) -> list[list[Tok]]:
     parts, cur, i = [], [], 0
     while i < len(toks):
         t = toks[i]
         if t.kind == "PUNCT" and t.text in ("(", "[", "{"):
             end = find_matching(toks, i); cur.extend(toks[i : end + 1]); i = end + 1
+        elif t.kind == "PUNCT" and t.text == "<":
+            if _is_shift_open(toks, i):
+                cur.extend(toks[i : i + 2]); i += 2
+            else:
+                end = _find_matching_angle(toks, i)
+                if end is not None:
+                    cur.extend(toks[i : end + 1]); i = end + 1
+                else:
+                    cur.append(t); i += 1
         elif t.kind == "PUNCT" and t.text == ",":
             if cur: parts.append(cur); cur = []
             i += 1
@@ -594,17 +643,24 @@ def generate_index(repo_root: Path) -> tuple[str, list[str]]:
     return "\n".join(lines), warnings
 
 
-def _mod_targets(rel: str, mod_stack_names: list[str], mod_name: str, path_attr: str | None) -> tuple[str, ...]:
-    parent_dir = rel.rsplit("/", 1)[0]
+def _resolve_mod_dir(rel: str, cur_dir: str | None, mod_name: str, path_attr: str | None) -> str:
     if path_attr:
-        joined = posixpath.normpath(f"{parent_dir}/{path_attr}")
+        base = cur_dir if cur_dir is not None else rel.rsplit("/", 1)[0]
+        return posixpath.normpath(f"{base}/{path_attr.replace(chr(92), '/')}")
+    if cur_dir is not None:
+        return f"{cur_dir}/{mod_name}"
+    base = rel.rsplit("/", 1)[0] if rel.endswith(("/mod.rs", "/lib.rs")) else rel[:-3]
+    return f"{base}/{mod_name}"
+
+
+def _mod_targets(rel: str, cur_dir: str | None, mod_name: str, path_attr: str | None) -> tuple[str, ...]:
+    if path_attr:
+        joined = _resolve_mod_dir(rel, cur_dir, mod_name, path_attr)
         if joined.endswith("/mod.rs"):
             return (joined, f"{joined[:-7]}/")
         return (joined,)
-    base = parent_dir if rel.endswith(("/mod.rs", "/lib.rs")) else rel[:-3]
-    if mod_stack_names:
-        base = f"{base}/{'/'.join(mod_stack_names)}"
-    return (f"{base}/{mod_name}.rs", f"{base}/{mod_name}/")
+    mod_dir = _resolve_mod_dir(rel, cur_dir, mod_name, None)
+    return (f"{mod_dir}.rs", f"{mod_dir}/")
 
 
 def _matches_any(rel: str, targets: set[str] | list[str]) -> bool:
@@ -627,11 +683,12 @@ def _merge_kit_cfgs(arm_cfgs: list[str]) -> str:
 def collect_kit_mod_info(
     file_toks: list[tuple[str, list[Tok]]],
 ) -> tuple[dict[str, tuple[str, ...]], set[str]]:
-    mod_cfgs: dict[str, tuple[str, ...]] = {}
     excluded: set[str] = set()
+    dir_excluded: set[str] = set()
+    edges: list[tuple[str, tuple[str, ...], tuple[str, ...], bool]] = []
     for rel, toks in file_toks:
         i, n = 0, len(toks)
-        mod_stack: list[tuple[int, str, tuple[str, ...]]] = []
+        mod_stack: list[tuple[int, str, tuple[str, ...], bool]] = []
         while i < n:
             while mod_stack and i >= mod_stack[-1][0]: mod_stack.pop()
             i, m = collect_meta(toks, i)
@@ -639,23 +696,79 @@ def collect_kit_mod_info(
             _, after_vis = is_plain_pub(toks, i)
             if after_vis + 2 < n and toks[after_vis].text == "mod" and toks[after_vis + 1].kind == "IDENT":
                 mod_name, nxt = toks[after_vis + 1].text, toks[after_vis + 2].text
+                cur_dir = mod_stack[-1][1] if mod_stack else None
+                in_excluded = mod_stack[-1][3] if mod_stack else False
+                is_excl = in_excluded or m.cfg_test or m.hidden
                 if nxt == ";":
-                    targets = _mod_targets(rel, [nm for _, nm, _ in mod_stack], mod_name, m.path)
-                    if m.cfg_test or m.hidden:
+                    targets = _mod_targets(rel, cur_dir, mod_name, m.path)
+                    cfgs = () if is_excl else combine_cfgs(*(c for _, _, c, _ in mod_stack), m.cfgs)
+                    edges.append((rel, targets, cfgs, is_excl))
+                    if is_excl:
                         excluded.update(targets)
-                    else:
-                        cfgs = combine_cfgs(*(c for _, _, c in mod_stack), m.cfgs)
-                        if cfgs:
-                            for tgt in targets:
-                                mod_cfgs[tgt] = combine_cfgs(mod_cfgs.get(tgt, ()), cfgs)
                     i = after_vis + 3; continue
                 if nxt == "{":
                     end = find_matching(toks, after_vis + 2)
-                    if m.cfg_test or m.hidden:
-                        i = end + 1; continue
-                    mod_stack.append((end, mod_name, m.cfgs))
+                    mod_dir = _resolve_mod_dir(rel, cur_dir, mod_name, m.path)
+                    if is_excl and not m.path:
+                        dir_excluded.add(f"{mod_dir}/")
+                    mod_stack.append((end, mod_dir, () if is_excl else m.cfgs, is_excl))
                     i = after_vis + 3; continue
             i = i + 1 if toks[i].text == "}" else skip_to(toks, i, n, True)
+
+    def propagate_excluded() -> None:
+        changed = True
+        while changed:
+            changed = False
+            for src_rel, targets, _, is_excl in edges:
+                if not is_excl and _matches_any(src_rel, excluded):
+                    before = len(excluded)
+                    excluded.update(targets)
+                    if len(excluded) > before:
+                        changed = True
+
+    propagate_excluded()
+    if dir_excluded:
+        live_roots: set[str] = set()
+        for src_rel, targets, _, is_excl in edges:
+            if not is_excl and not _matches_any(src_rel, excluded) and not _matches_any(src_rel, dir_excluded):
+                live_roots.update(targets)
+        changed = True
+        while changed:
+            changed = False
+            for src_rel, targets, _, is_excl in edges:
+                if not is_excl and _matches_any(src_rel, live_roots) and not _matches_any(src_rel, excluded):
+                    before = len(live_roots)
+                    live_roots.update(targets)
+                    if len(live_roots) > before:
+                        changed = True
+        for d in dir_excluded:
+            if not any(t.startswith(d) or (t.endswith("/") and d.startswith(t)) for t in live_roots):
+                excluded.add(d)
+        for rel, _ in file_toks:
+            if _matches_any(rel, dir_excluded) and not _matches_any(rel, live_roots):
+                excluded.add(rel)
+        propagate_excluded()
+
+    mod_cfgs: dict[str, tuple[str, ...]] = {}
+    while True:
+        sorted_cfgs = sorted(mod_cfgs.items())
+        next_cfgs: dict[str, tuple[str, ...]] = {}
+        for src_rel, targets, edge_cfgs, is_excl in edges:
+            if is_excl or _matches_any(src_rel, excluded):
+                continue
+            src_cfgs = combine_cfgs(
+                *(c for k, c in sorted_cfgs if src_rel == k or (k.endswith("/") and src_rel.startswith(k))),
+                edge_cfgs,
+            )
+            if not src_cfgs:
+                continue
+            for tgt in targets:
+                next_cfgs[tgt] = combine_cfgs(next_cfgs.get(tgt, ()), src_cfgs)
+        if next_cfgs.keys() == mod_cfgs.keys() and all(
+            len(next_cfgs[k]) == len(mod_cfgs[k]) for k in next_cfgs
+        ):
+            break
+        mod_cfgs = next_cfgs
     return mod_cfgs, excluded
 
 

@@ -501,6 +501,179 @@ class GenKitApiIndexTests(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(gen_api_index.main(["--kit", "--check", "--repo", str(root)]), 1)
 
+    def test_kit_excluded_inline_mod_hides_external_children(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hl = root / "crates" / "rune-headless" / "src"
+            for sub in (
+                hl / "fixtures" / "helper",
+                hl / "hidden_inline",
+                hl / "nested_excl" / "inner",
+                hl / "orphan_dir",
+                hl / "dual",
+            ):
+                sub.mkdir(parents=True)
+
+            (hl / "lib.rs").write_text(
+                "pub mod kept;\n"
+                "#[cfg(test)]\n"
+                "mod fixtures { mod helper; }\n"
+                "#[cfg(test)]\n"
+                'mod fixtures_path { #[path = "../stray_fixture.rs"] mod stray; }\n'
+                "#[cfg(test)]\n"
+                '#[path = "."]\n'
+                "mod dot_fixtures { mod dot_helper; }\n"
+                "#[doc(hidden)]\n"
+                'pub mod hidden_inline { pub mod child; #[path = "../hidden_stray.rs"] pub mod stray; }\n'
+                "#[cfg(test)]\n"
+                'mod nested_excl { pub mod inner { #[cfg(feature = "extra")] pub mod leaf; } }\n'
+                "#[cfg(test)]\n"
+                "mod orphan_dir {}\n"
+                "#[cfg(test)]\n"
+                "mod dual {}\n"
+                "#[cfg(not(test))]\n"
+                '#[path = "dual/live.rs"]\n'
+                "pub mod dual_live;\n",
+                encoding="utf-8",
+            )
+            (hl / "kept.rs").write_text("pub fn kept_item() {}\n", encoding="utf-8")
+            (hl / "fixtures" / "helper.rs").write_text(
+                'mod deep;\n#[path = "../escaped_fixture.rs"]\nmod escaped;\npub fn leaked_fixture_helper() {}\n',
+                encoding="utf-8",
+            )
+            (hl / "fixtures" / "helper" / "deep.rs").write_text("pub fn leaked_deep_helper() {}\n", encoding="utf-8")
+            (hl / "escaped_fixture.rs").write_text("pub fn leaked_escaped_fixture() {}\n", encoding="utf-8")
+            (hl / "stray_fixture.rs").write_text("pub fn leaked_stray_fixture() {}\n", encoding="utf-8")
+            (hl / "dot_helper.rs").write_text("pub fn leaked_dot_helper() {}\n", encoding="utf-8")
+            (hl / "hidden_inline" / "child.rs").write_text("pub fn leaked_hidden_child() {}\n", encoding="utf-8")
+            (hl / "hidden_stray.rs").write_text("pub fn leaked_hidden_stray() {}\n", encoding="utf-8")
+            (hl / "nested_excl" / "inner" / "leaf.rs").write_text("pub fn leaked_nested_leaf() {}\n", encoding="utf-8")
+            (hl / "orphan_dir" / "unused.rs").write_text("pub fn leaked_orphan() {}\n", encoding="utf-8")
+            (hl / "dual" / "live.rs").write_text("pub fn kept_dual_live() {}\n", encoding="utf-8")
+
+            content, _ = gen_api_index.generate_kit_index(root)
+            self.assertIn("- `pub fn kept_item()` [crates/rune-headless/src/kept.rs]", content)
+            self.assertIn('- `pub fn kept_dual_live()` `[cfg(not(test))]` [crates/rune-headless/src/dual/live.rs]', content)
+            for absent in (
+                "leaked_fixture_helper",
+                "leaked_deep_helper",
+                "leaked_escaped_fixture",
+                "leaked_stray_fixture",
+                "leaked_dot_helper",
+                "leaked_hidden_child",
+                "leaked_hidden_stray",
+                "leaked_nested_leaf",
+                "leaked_orphan",
+            ):
+                self.assertNotIn(absent, content)
+
+    def test_kit_path_attr_inside_inline_mod_resolves_dir_and_cfgs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hl = root / "crates" / "rune-headless" / "src"
+            for sub in (
+                hl / "inner" / "bar",
+                hl / "a" / "b",
+                hl / "alt_dir",
+                hl / "outer" / "sub",
+                hl / "dm" / "sub",
+            ):
+                sub.mkdir(parents=True)
+
+            (hl / "lib.rs").write_text(
+                "pub mod bar;\n"
+                "pub mod outer;\n"
+                "#[cfg(foo)]\n"
+                'mod inner { #[path = "bar.rs"] pub mod bar; }\n'
+                '#[cfg(feature = "outer")]\n'
+                'mod a { #[cfg(feature = "inner")] mod b { #[path = "c.rs"] pub mod c; } }\n'
+                '#[cfg(feature = "alt")]\n'
+                '#[path = "alt_dir"]\n'
+                'mod renamed { #[path = "leaf.rs"] pub mod leaf; }\n'
+                '#[cfg(feature = "dirmod")]\n'
+                'mod dm { #[path = "sub/mod.rs"] pub mod sub; }\n',
+                encoding="utf-8",
+            )
+            (hl / "bar.rs").write_text("pub fn root_bar() {}\n", encoding="utf-8")
+            (hl / "inner" / "bar.rs").write_text("pub mod baz;\npub fn from_inner_bar() {}\n", encoding="utf-8")
+            (hl / "inner" / "bar" / "baz.rs").write_text("pub fn from_bar_baz() {}\n", encoding="utf-8")
+            (hl / "a" / "b" / "c.rs").write_text("pub fn from_nested_c() {}\n", encoding="utf-8")
+            (hl / "alt_dir" / "leaf.rs").write_text("pub fn from_alt_leaf() {}\n", encoding="utf-8")
+            (hl / "outer.rs").write_text(
+                '#[cfg(feature = "top")]\n'
+                '#[path = "sibling.rs"]\n'
+                "pub mod sibling;\n"
+                '#[cfg(feature = "nested")]\n'
+                'mod sub { #[path = "item.rs"] pub mod item; }\n',
+                encoding="utf-8",
+            )
+            (hl / "sibling.rs").write_text("pub fn from_sibling() {}\n", encoding="utf-8")
+            (hl / "outer" / "sub" / "item.rs").write_text("pub fn from_outer_sub_item() {}\n", encoding="utf-8")
+            (hl / "dm" / "sub" / "mod.rs").write_text("pub fn from_dm_mod() {}\n", encoding="utf-8")
+            (hl / "dm" / "sub" / "child.rs").write_text("pub fn from_dm_child() {}\n", encoding="utf-8")
+
+            content, _ = gen_api_index.generate_kit_index(root)
+            for expected in (
+                "- `pub fn root_bar()` [crates/rune-headless/src/bar.rs]",
+                "- `pub fn from_inner_bar()` `[cfg(foo)]` [crates/rune-headless/src/inner/bar.rs]",
+                "- `pub fn from_bar_baz()` `[cfg(foo)]` [crates/rune-headless/src/inner/bar/baz.rs]",
+                '- `pub fn from_nested_c()` `[cfg(all(feature = "outer", feature = "inner"))]` [crates/rune-headless/src/a/b/c.rs]',
+                '- `pub fn from_alt_leaf()` `[cfg(feature = "alt")]` [crates/rune-headless/src/alt_dir/leaf.rs]',
+                '- `pub fn from_sibling()` `[cfg(feature = "top")]` [crates/rune-headless/src/sibling.rs]',
+                '- `pub fn from_outer_sub_item()` `[cfg(feature = "nested")]` [crates/rune-headless/src/outer/sub/item.rs]',
+                '- `pub fn from_dm_mod()` `[cfg(feature = "dirmod")]` [crates/rune-headless/src/dm/sub/mod.rs]',
+                '- `pub fn from_dm_child()` `[cfg(feature = "dirmod")]` [crates/rune-headless/src/dm/sub/child.rs]',
+            ):
+                self.assertIn(expected, content)
+
+    def test_kit_generic_commas_in_tuple_structs_enum_variants_and_splitter(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hl = root / "crates" / "rune-headless" / "src"
+            hl.mkdir(parents=True)
+            (hl / "lib.rs").write_text(
+                """
+                pub struct Pair(pub Result<A, B>);
+                pub struct Multi(pub Result<A, B>, pub Option<Vec<u8>>, Result<C, D>);
+                pub struct HiddenGeneric(pub(crate) Result<A, B>);
+                pub struct Complex(
+                    pub Box<dyn Fn(u8, u16) -> Result<A, B>>,
+                    pub [u8; 1 << 4],
+                    pub Result<<T as Trait>::Item, E>,
+                );
+                pub struct WithConst(pub ConstShift<{ 1 << 4 }>, pub ConstShift<{ 8 >> 1 }>);
+                pub enum Events {
+                    Pair(Result<A, B>, Option<C>),
+                    Map { m: HashMap<String, Vec<u8>>, #[cfg(feature = "x")] r: Result<A, B> },
+                }
+                """,
+                encoding="utf-8",
+            )
+            content, _ = gen_api_index.generate_kit_index(root)
+            for expected in (
+                "- `pub struct Pair(pub Result<A, B>)` [crates/rune-headless/src/lib.rs]",
+                "- `pub struct Multi(pub Result<A, B>, pub Option<Vec<u8>>, _)` [crates/rune-headless/src/lib.rs]",
+                "- `pub struct HiddenGeneric(_)` [crates/rune-headless/src/lib.rs]",
+                "- `pub struct Complex(pub Box<dyn Fn(u8, u16) -> Result<A, B>>, pub [u8; 1 <<4], pub Result<<T as Trait>::Item, E>)` [crates/rune-headless/src/lib.rs]",
+                "- `pub struct WithConst(pub ConstShift<{1 <<4}>, pub ConstShift<{8>> 1}>)` [crates/rune-headless/src/lib.rs]",
+                "- `Events::Pair(Result<A, B>, Option<C>)` [crates/rune-headless/src/lib.rs]",
+                '- `Events::Map { m: HashMap<String, Vec<u8>>, #[cfg(feature = "x")] r: Result<A, B> }` [crates/rune-headless/src/lib.rs]',
+            ):
+                self.assertIn(expected, content)
+
+        def split_rendered(src: str) -> list[str]:
+            return ["".join(t.text for t in part) for part in gen_api_index.split_top_commas(gen_api_index.tokenize(src))]
+
+        self.assertEqual(
+            split_rendered("a << 1, b >> 2, c <= d, e >= f, g -> h, i => j"),
+            ["a<<1", "b>>2", "c<=d", "e>=f", "g->h", "i=>j"],
+        )
+        self.assertEqual(
+            split_rendered("Result<A, B>, Vec<Option<C>>, Result<<T as Tr>::Item, E>"),
+            ["Result<A,B>", "Vec<Option<C>>", "Result<<TasTr>::Item,E>"],
+        )
+        self.assertEqual(split_rendered("a < 1, b"), ["a<1", "b"])
+
 
 if __name__ == "__main__":
     unittest.main()
