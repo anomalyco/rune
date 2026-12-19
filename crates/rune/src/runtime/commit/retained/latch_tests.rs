@@ -292,3 +292,575 @@ fn finish_update_retained_only_splices_owned_and_falls_back_when_dirtied() {
     rt.frame(1.0 / 60.0);
     assert_eq!(root_views.get(), 8);
 }
+
+#[test]
+fn retained_splice_reuses_nested_memo_nodes_taffy_and_text_layout() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct State {
+        tick: u32,
+        insert_above: bool,
+        region: RetainedRegion,
+        root_views: Rc<Cell<usize>>,
+        memo_builds: Rc<Cell<usize>>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        s.root_views.set(s.root_views.get() + 1);
+        let builds = Rc::clone(&s.memo_builds);
+        let host = s
+            .region
+            .view("panel", move |st: &State, _| {
+                let b = Rc::clone(&builds);
+                let mut wrap = col().key("wrap").w_full().h_full().gap(2.0);
+                if st.insert_above {
+                    wrap = wrap.child(crate::el().key("extra").size(20.0, 10.0).fill(crate::Color::WHITE));
+                }
+                let cached = crate::memo::memo("cached-block", 1u64, move || {
+                    b.set(b.get() + 1);
+                    col()
+                        .size(160.0, 32.0)
+                        .child(crate::el().key("c-box").size(12.0, 12.0).fill(crate::Color::WHITE))
+                        .child(
+                            text("Static memo text")
+                                .key("c-txt")
+                                .size(160.0, 18.0)
+                                .font(crate::TextStyle::new(13.0, 400.0))
+                                .color(crate::Color::WHITE),
+                        )
+                });
+                wrap.child(cached).child(
+                    text(format!("tick {}", st.tick))
+                        .key("dyn-txt")
+                        .size(160.0, 18.0)
+                        .font(crate::TextStyle::new(13.0, 400.0))
+                        .color(crate::Color::WHITE),
+                )
+            })
+            .size(200.0, 100.0);
+        col().key("root").size(240.0, 140.0).child(host)
+    }
+
+    let root_views = Rc::new(Cell::new(0));
+    let memo_builds = Rc::new(Cell::new(0));
+    let mut rt = Runtime::new(
+        State {
+            tick: 0,
+            insert_above: false,
+            region: RetainedRegion::new(),
+            root_views: Rc::clone(&root_views),
+            memo_builds: Rc::clone(&memo_builds),
+        },
+        view,
+        (240.0, 140.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_paint_keep_strict(true);
+    rt.frame(0.0);
+    assert_eq!(root_views.get(), 1);
+    assert_eq!(memo_builds.get(), 1);
+
+    let find = |rt: &Runtime<State>, key: &str| {
+        let n = rt
+            .core()
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some(key))
+            .expect("expected node");
+        (n.id, n.taffy, n.rebuilt(), n.text_layout().and_then(|l| l.single()).cloned())
+    };
+    let (memo_id0, memo_slot0, _, _) = find(&rt, "cached-block");
+    let (box_id0, box_slot0, _, _) = find(&rt, "c-box");
+    let (txt_id0, txt_slot0, _, txt_layout0) = find(&rt, "c-txt");
+    let txt_layout0 = txt_layout0.expect("cached text laid out on initial frame");
+
+    // 1. In-place retained splice with a changed sibling reuses the nested memo verbatim.
+    rt.update_retained(|s, tx| {
+        s.tick = 1;
+        tx.instant();
+        s.region.invalidate();
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(root_views.get(), 1);
+    assert_eq!(memo_builds.get(), 1);
+    assert_eq!(rt.retained_stats().splices, 1);
+    assert_eq!(rt.retained_stats().fallbacks, 0);
+    assert!(
+        rt.core().commit.memo_reuse.last_reused_nodes >= 5,
+        "expected root + host + 3 nested memo nodes reused, got {}",
+        rt.core().commit.memo_reuse.last_reused_nodes,
+    );
+    let (memo_id1, memo_slot1, memo_rebuilt1, _) = find(&rt, "cached-block");
+    let (box_id1, box_slot1, box_rebuilt1, _) = find(&rt, "c-box");
+    let (txt_id1, txt_slot1, txt_rebuilt1, txt_layout1) = find(&rt, "c-txt");
+    assert_eq!((memo_id1, memo_slot1, memo_rebuilt1), (memo_id0, memo_slot0, false));
+    assert_eq!((box_id1, box_slot1, box_rebuilt1), (box_id0, box_slot0, false));
+    assert_eq!((txt_id1, txt_slot1, txt_rebuilt1), (txt_id0, txt_slot0, false));
+    assert!(
+        Rc::ptr_eq(&txt_layout0, txt_layout1.as_ref().expect("kept text layout")),
+        "nested memo text layout must stay untouched without re-laying out",
+    );
+    assert_eq!(rt.core().paint.keep.or_init().check_mismatches, 0);
+
+    // 2. Inserting a sibling above shifts the nested memo's preorder index and still reuses it;
+    // a follow-up splice verifies `commit_flattened` rebased the shifted entry accurately.
+    for (step, insert_above, tick) in [(2u64, true, 2u32), (3u64, true, 3u32)] {
+        rt.update_retained(|s, tx| {
+            s.insert_above = insert_above;
+            s.tick = tick;
+            tx.instant();
+            s.region.invalidate();
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.retained_stats().splices, step);
+        assert_eq!(rt.retained_stats().fallbacks, 0);
+        assert_eq!(memo_builds.get(), 1);
+        let (mid, mslot, mrebuilt, _) = find(&rt, "cached-block");
+        let (tid, tslot, trebuilt, tlayout) = find(&rt, "c-txt");
+        assert_eq!((mid, mslot, mrebuilt), (memo_id0, memo_slot0, false));
+        assert_eq!((tid, tslot, trebuilt), (txt_id0, txt_slot0, false));
+        assert!(Rc::ptr_eq(&txt_layout0, tlayout.as_ref().expect("kept text layout after shift")));
+        assert_eq!(rt.core().paint.keep.or_init().check_mismatches, 0);
+    }
+}
+
+#[test]
+fn retained_splice_fallback_restores_moved_nested_memo_cleanly() {
+    use std::cell::Cell;
+    use std::collections::HashSet as StdHashSet;
+    use std::rc::Rc;
+
+    struct State {
+        sib_h: f32,
+        region: RetainedRegion,
+        root_views: Rc<Cell<usize>>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        s.root_views.set(s.root_views.get() + 1);
+        // Auto-height host: growing `sib_h` forces `LayoutBoundsChanged` fallback after flattening
+        // has already moved `stable-memo` from `old_nodes` into `new_nodes`.
+        let host = s
+            .region
+            .view("auto-host", |st: &State, _| {
+                col()
+                    .key("body")
+                    .w(180.0)
+                    .child(crate::memo::memo("stable-memo", 1u64, || {
+                        col()
+                            .size(180.0, 24.0)
+                            .child(
+                                text("Preserved on rollback")
+                                    .key("stable-txt")
+                                    .size(180.0, 20.0)
+                                    .font(crate::TextStyle::new(13.0, 400.0))
+                                    .color(crate::Color::WHITE),
+                            )
+                    }))
+                    .child(crate::el().key("grower").size(180.0, st.sib_h).fill(crate::Color::WHITE))
+            })
+            .w(180.0);
+        col()
+            .key("root")
+            .size(220.0, 200.0)
+            .child(host)
+            .child(crate::el().key("below").size(180.0, 20.0).fill(crate::Color::WHITE))
+    }
+
+    let root_views = Rc::new(Cell::new(0));
+    let mut rt = Runtime::new(
+        State {
+            sib_h: 16.0,
+            region: RetainedRegion::new(),
+            root_views: Rc::clone(&root_views),
+        },
+        view,
+        (220.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(root_views.get(), 1);
+
+    rt.update_retained(|s, tx| {
+        s.sib_h = 64.0;
+        tx.instant();
+        s.region.invalidate();
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(root_views.get(), 2, "bounds change must fall back to root view()");
+    assert_eq!(
+        rt.retained_stats().last_fallback,
+        Some(crate::RetainedFallbackReason::LayoutBoundsChanged),
+    );
+    let tree = &rt.core().tree;
+    assert_eq!(tree.node_index.len(), tree.nodes.len());
+    let mut seen = StdHashSet::new();
+    for (i, n) in tree.nodes.iter().enumerate() {
+        assert!(!n.is_moved_stub(), "restored tree must contain no moved_stub at {i}");
+        assert!(seen.insert(n.id), "duplicate NodeId {:?} after fallback rollback", n.id);
+        assert_eq!(tree.node_index.get(&n.id).copied(), Some(i));
+    }
+    let stable_el = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("stable-txt"))
+        .expect("stable-txt restored");
+    assert_eq!(stable_el.text.as_deref(), Some("Preserved on rollback"));
+}
+
+#[test]
+fn retained_splice_cannot_steal_flattened_memo_from_sibling_region() {
+    use std::cell::RefCell;
+    use std::collections::HashSet as StdHashSet;
+
+    struct State {
+        phase: u8,
+        left: RetainedRegion,
+        right: RetainedRegion,
+        left_captured: RefCell<Option<El>>,
+        right_captured: RefCell<Option<El>>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let left_el = s
+            .left
+            .view("left", |st: &State, _| match st.phase {
+                0 => {
+                    let m = crate::memo::memo("shared", 1u64, || {
+                        col()
+                            .size(80.0, 20.0)
+                            .child(text("LEFT").key("l-txt").size(80.0, 20.0))
+                    });
+                    *st.left_captured.borrow_mut() = Some(m.clone());
+                    col().key("l-wrap").w_full().h_full().child(m)
+                }
+                1 => {
+                    let stolen = st.right_captured.borrow().clone().expect("right captured");
+                    col().key("l-wrap").w_full().h_full().child(stolen)
+                }
+                _ => col()
+                    .key("l-wrap")
+                    .w_full()
+                    .h_full()
+                    .child(crate::el().key("l-empty").size(40.0, 10.0)),
+            })
+            .size(120.0, 60.0);
+        let right_el = s
+            .right
+            .view("right", |st: &State, _| {
+                if st.phase == 2 {
+                    let stolen = st.left_captured.borrow().clone().expect("left captured");
+                    col().key("r-wrap").w_full().h_full().child(stolen)
+                } else {
+                    let m = crate::memo::memo("shared", 1u64, || {
+                        col()
+                            .size(80.0, 20.0)
+                            .child(text("RIGHT").key("r-txt").size(80.0, 20.0))
+                    });
+                    *st.right_captured.borrow_mut() = Some(m.clone());
+                    col().key("r-wrap").w_full().h_full().child(m)
+                }
+            })
+            .size(120.0, 60.0);
+        crate::row().key("root").size(260.0, 80.0).child(left_el).child(right_el)
+    }
+
+    let mut rt = Runtime::new(
+        State {
+            phase: 0,
+            left: RetainedRegion::new(),
+            right: RetainedRegion::new(),
+            left_captured: RefCell::new(None),
+            right_captured: RefCell::new(None),
+        },
+        view,
+        (260.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let find_under = |rt: &Runtime<State>, prefix: &str, key: &str| {
+        let n = rt
+            .core()
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.path.as_str().contains(prefix) && n.key.as_deref() == Some(key))
+            .expect("expected node");
+        (n.id, n.taffy)
+    };
+    let (left_id0, _) = find_under(&rt, "left", "shared");
+    let (right_id0, right_slot0) = find_under(&rt, "right", "shared");
+
+    // 1. Dirty `left` renders a clone of untouched `right`'s memo `Built`: must not steal `right`.
+    rt.update_retained(|s, tx| {
+        s.phase = 1;
+        tx.instant();
+        s.left.invalidate();
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.retained_stats().splices, 1);
+    assert_eq!(rt.retained_stats().fallbacks, 0);
+    let (left_id1, left_slot1) = find_under(&rt, "left", "shared");
+    let (right_id1, right_slot1) = find_under(&rt, "right", "shared");
+    assert_eq!((right_id1, right_slot1), (right_id0, right_slot0));
+    assert_ne!(left_id1, right_id0);
+    assert_ne!(left_slot1, right_slot0);
+    let ids: StdHashSet<_> = rt.core().tree.nodes.iter().map(|n| n.id).collect();
+    assert_eq!(ids.len(), rt.core().tree.nodes.len());
+
+    // 2. Restore phase 0 via full rebuild so `left` owns `left_captured`'s `FlattenedMemo`, then
+    // dirty BOTH regions in one splice where `left` drops it and `right` renders a clone of it.
+    rt.update(|s, tx| {
+        s.phase = 0;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    let (left_id2, left_slot2) = find_under(&rt, "left", "shared");
+    assert_eq!(left_id2, left_id0);
+
+    rt.update_retained(|s, tx| {
+        s.phase = 2;
+        tx.instant();
+        s.left.invalidate();
+        s.right.invalidate();
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.retained_stats().fallbacks, 0);
+    let (right_id2, right_slot2) = find_under(&rt, "right", "shared");
+    assert_ne!(right_id2, left_id2);
+    assert_ne!(right_slot2, left_slot2);
+    let ids: StdHashSet<_> = rt.core().tree.nodes.iter().map(|n| n.id).collect();
+    assert_eq!(ids.len(), rt.core().tree.nodes.len());
+}
+
+#[test]
+fn exterior_above_and_span_y_targeting_exterior_anchor_keep_subtree_layout() {
+    struct State {
+        tick: u32,
+        region: RetainedRegion,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let host = s
+            .region
+            .view("island", |st: &State, _| {
+                text(format!("v={}", st.tick))
+                    .key("lbl")
+                    .size(160.0, 20.0)
+                    .font(crate::TextStyle::new(13.0, 400.0))
+                    .color(crate::Color::WHITE)
+            })
+            .size(180.0, 32.0);
+        let mut root = col()
+            .key("root")
+            .size(400.0, 400.0)
+            .child(host)
+            .child(crate::el().key("ext-anchor").size(80.0, 24.0).fill(crate::Color::WHITE))
+            .child(
+                crate::el()
+                    .key("ext-tip")
+                    .size(48.0, 16.0)
+                    .fill(crate::Color::WHITE)
+                    .above("ext-anchor", 4.0),
+            )
+            .child(
+                crate::el()
+                    .key("ext-band")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), None)
+                    .span_y_of("ext-anchor")
+                    .fill(crate::Color::WHITE),
+            );
+        for i in 0..80 {
+            root = root.child(
+                crate::el()
+                    .key(format!("filler-{i}"))
+                    .size(100.0, 4.0)
+                    .fill(crate::Color::WHITE),
+            );
+        }
+        root
+    }
+
+    let make = || {
+        let mut rt = Runtime::new(
+            State {
+                tick: 0,
+                region: RetainedRegion::new(),
+            },
+            view,
+            (400.0, 400.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt
+    };
+    let mut rt_iso = make();
+    let mut rt_full = make();
+
+    rt_iso.stats.layout_nodes = 0;
+    rt_iso.update_retained(|s, tx| {
+        s.tick = 1;
+        tx.instant();
+        s.region.invalidate();
+    });
+    rt_full.update(|s, tx| {
+        s.tick = 1;
+        tx.instant();
+    });
+    rt_iso.frame(1.0 / 60.0);
+    rt_full.frame(1.0 / 60.0);
+
+    assert_eq!(rt_iso.retained_stats().splices, 1);
+    assert_eq!(rt_iso.retained_stats().fallbacks, 0);
+    if rt_iso.core().commit.layout.supports_subtree_layout() {
+        assert!(
+            rt_iso.stats.layout_nodes > 0 && rt_iso.stats.layout_nodes <= 16,
+            "unrelated exterior above/span_y_of must keep subtree layout, got {} of {}",
+            rt_iso.stats.layout_nodes,
+            rt_iso.core().tree.nodes.len(),
+        );
+    }
+    let iso_nodes = &rt_iso.core().tree.nodes;
+    let full_nodes = &rt_full.core().tree.nodes;
+    assert_eq!(iso_nodes.len(), full_nodes.len());
+    for (a, b) in iso_nodes.iter().zip(full_nodes.iter()) {
+        assert_eq!(a.target.map(f32::to_bits), b.target.map(f32::to_bits));
+    }
+}
+
+#[test]
+fn retained_memo_cache_index_skips_global_scan_and_tracks_unmounts() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct State {
+        tick: u32,
+        show_tab_a: bool,
+        show_inner: bool,
+        region: RetainedRegion,
+        tab_a_builds: Rc<Cell<usize>>,
+        always_builds: Rc<Cell<usize>>,
+        keep_builds: Rc<Cell<usize>>,
+        drop_builds: Rc<Cell<usize>>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = col().key("root").size(240.0, 120.0);
+        if s.show_tab_a {
+            let b = Rc::clone(&s.tab_a_builds);
+            root = root.child(crate::memo::memo("tab-a", 0u32, move || {
+                b.set(b.get() + 1);
+                text("tab-a").size(60.0, 16.0)
+            }));
+        }
+        let ab = Rc::clone(&s.always_builds);
+        root = root.child(crate::memo::memo("always", 0u32, move || {
+            ab.set(ab.get() + 1);
+            text("always").size(60.0, 16.0)
+        }));
+        let kb = Rc::clone(&s.keep_builds);
+        let db = Rc::clone(&s.drop_builds);
+        root.child(
+            s.region
+                .view("reg", move |st: &State, _| {
+                    let kb = Rc::clone(&kb);
+                    let mut c = col().key("reg-body").w_full().h_full().child(
+                        crate::memo::memo("keep", 0u32, move || {
+                            kb.set(kb.get() + 1);
+                            text("keep").size(60.0, 16.0)
+                        }),
+                    );
+                    if st.show_inner {
+                        let db = Rc::clone(&db);
+                        c = c.child(crate::memo::memo("drop-me", 0u32, move || {
+                            db.set(db.get() + 1);
+                            text("drop-me").size(60.0, 16.0)
+                        }));
+                    }
+                    c.child(text(format!("{}", st.tick)).key("cnt").size(40.0, 16.0))
+                })
+                .size(200.0, 80.0),
+        )
+    }
+
+    let (tab_a_builds, always_builds, keep_builds, drop_builds) = (
+        Rc::new(Cell::new(0)),
+        Rc::new(Cell::new(0)),
+        Rc::new(Cell::new(0)),
+        Rc::new(Cell::new(0)),
+    );
+    let mut rt = Runtime::new(
+        State {
+            tick: 0,
+            show_tab_a: true,
+            show_inner: true,
+            region: RetainedRegion::new(),
+            tab_a_builds: Rc::clone(&tab_a_builds),
+            always_builds: Rc::clone(&always_builds),
+            keep_builds: Rc::clone(&keep_builds),
+            drop_builds: Rc::clone(&drop_builds),
+        },
+        view,
+        (240.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(rt.core().commit.memo.live_len(), 4);
+
+    // Move `tab-a` cold on a full commit.
+    rt.update(|s, tx| {
+        s.show_tab_a = false;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().commit.memo.live_len(), 3);
+    assert_ne!(rt.core().commit.memo.entries["tab-a"].cold.cold_since, 0);
+    let since_before = rt.core().commit.memo.last_since;
+
+    // Steady retained splice keeps all nested memos live, leaves `tab-a` cold, and preserves
+    // `last_since` without scanning exterior entries.
+    rt.update_retained(|s, tx| {
+        s.tick = 1;
+        tx.instant();
+        s.region.invalidate();
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().commit.memo.last_since, since_before);
+    assert_eq!(rt.core().commit.memo.live_len(), 3);
+    assert_ne!(rt.core().commit.memo.entries["tab-a"].cold.cold_since, 0);
+    assert_eq!(rt.core().commit.memo.entries["always"].cold.cold_since, 0);
+    if procwatch::gauges_enabled() {
+        assert_eq!(
+            rt.core().commit.memo.gauges.cold_bytes(),
+            rt.core().commit.memo.cold_bytes() as usize,
+        );
+    }
+
+    // Removing a conditional nested memo inside the dirty region transitions it to cold while
+    // keeping exterior live memos alive; `rest()` flushes both cold entries only.
+    rt.update_retained(|s, tx| {
+        s.show_inner = false;
+        s.tick = 2;
+        tx.instant();
+        s.region.invalidate();
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().commit.memo.live_len(), 2);
+    assert_eq!(rt.core().commit.memo.entries["always"].cold.cold_since, 0);
+    rt.rest();
+    assert_eq!(rt.core().commit.memo.len(), 2);
+
+    rt.update(|s, tx| {
+        s.show_tab_a = true;
+        s.show_inner = true;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(tab_a_builds.get(), 2);
+    assert_eq!(drop_builds.get(), 2);
+    assert_eq!(always_builds.get(), 1);
+    assert_eq!(keep_builds.get(), 1);
+}
