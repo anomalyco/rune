@@ -20,8 +20,9 @@ use super::super::passthrough::IDENTITY_FALLBACK_POSE;
 
 /// Pre-commit check run inside `take_retained_fallback_retry` (after all nodes and sibling
 /// scrollbars have painted on the first pass): if a stationary idle scrollport fails post-paint
-/// scroll-chrome certification, splices it back in place when it is the sole frame capture
-/// with identity pose and clean side tables; otherwise requests a clean same-frame ordinary
+/// scroll-chrome certification, splices it back in place when it is the sole `Eligible` capture
+/// (allowing inline `Fallback` siblings) with identity pose and shift-safe side tables; otherwise
+/// requests a clean same-frame ordinary
 /// paint retry (`keep_reset_retry`).
 pub(super) fn request_retry_for_uncertified_scroll_chrome(rt: &mut RuntimeCore) {
     if rt.paint.is_snapshot() {

@@ -206,39 +206,64 @@ fn virtual_fill_offscreen_batch_matches_presented_visible_digest_without_drawabl
 }
 
 #[test]
-fn quiet_step_passive_shape_mode_uses_live_when_draw_is_guaranteed() {
+fn quiet_step_passive_shape_mode_uses_live_only_when_draw_is_guaranteed() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
     use crate::el::PassiveShapeMode;
-    use crate::{Color, Env, LiveShape, Runtime, Shape, el};
+    use crate::{Color, Env, LiveShape, Runtime, Shape, col, el};
+
+    #[derive(Clone)]
+    struct St {
+        ls: LiveShape,
+        passive_rev: Rc<Cell<u64>>,
+    }
 
     let ls = LiveShape::new(Shape::new().rect([0.0, 0.0, 12.0, 12.0], Color::WHITE));
+    let passive_rev = Rc::new(Cell::new(0u64));
     let mut rt = Runtime::new(
-        ls.clone(),
-        |s: &LiveShape, _| el().size(40.0, 40.0).live_shape(s),
+        St { ls: ls.clone(), passive_rev: Rc::clone(&passive_rev) },
+        |s: &St, _| {
+            let rev = Rc::clone(&s.passive_rev);
+            let r = Rc::clone(&rev);
+            col()
+                .size(40.0, 40.0)
+                .child(el().size(40.0, 20.0).live_shape(&s.ls))
+                .child(el().size(40.0, 20.0).shape_with_rev(rev, move |_, _, sh| {
+                    sh.rect([0.0, 0.0, 8.0 + r.get() as f32 * 4.0, 20.0], Color::WHITE)
+                }))
+        },
         (40.0, 40.0),
         Env::new(true, 1.0),
     );
     let _ = rt.frame(0.0);
     assert_eq!(
-        quiet_step_passive_shape_mode(rt.core(), false, false, false),
+        quiet_step_passive_shape_mode(rt.core(), false),
         PassiveShapeMode::Hold,
         "resting quiet step must hold passive shapes"
     );
-    assert_eq!(
-        quiet_step_passive_shape_mode(rt.core(), true, false, false),
-        PassiveShapeMode::Live
-    );
-    assert_eq!(
-        quiet_step_passive_shape_mode(rt.core(), false, true, false),
-        PassiveShapeMode::Live
-    );
-    assert_eq!(
-        quiet_step_passive_shape_mode(rt.core(), false, false, true),
-        PassiveShapeMode::Live
-    );
+
+    // Speculative conditions (dirty passive/active shape, repaint_pending) can still step to an
+    // unchanged frame and must keep `PassiveShapeMode::Hold`.
+    passive_rev.set(1);
     assert!(ls.update(|sh| sh.rect([0.0, 0.0, 24.0, 12.0], Color::WHITE)));
+    rt.core_mut().paint.repaint_pending = true;
     assert_eq!(
-        quiet_step_passive_shape_mode(rt.core(), false, false, false),
+        quiet_step_passive_shape_mode(rt.core(), false),
+        PassiveShapeMode::Hold,
+        "dirty active/passive shapes and repaint_pending must stay in Hold mode"
+    );
+    rt.core_mut().paint.repaint_pending = false;
+
+    assert_eq!(
+        quiet_step_passive_shape_mode(rt.core(), true),
         PassiveShapeMode::Live,
-        "dirty active live shape must build in Live mode directly"
+        "opaque_due guarantees draw and must step in Live mode"
+    );
+    rt.core_mut().paint.has_compositor_markers = true;
+    assert_eq!(
+        quiet_step_passive_shape_mode(rt.core(), false),
+        PassiveShapeMode::Live,
+        "compositor markers guarantee draw and must step in Live mode"
     );
 }

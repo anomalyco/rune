@@ -476,12 +476,7 @@ impl WindowFrame<'_> {
                 .is_some_and(|l| l.native.under_alpha.opaque_due(now));
         #[cfg(not(target_os = "windows"))]
         let opaque_due = false;
-        let step_mode = quiet_step_passive_shape_mode(
-            self.host.app.rt(),
-            edr_changed,
-            shaders_changed,
-            opaque_due,
-        );
+        let step_mode = quiet_step_passive_shape_mode(self.host.app.rt(), opaque_due);
         let (animating, dt) = crate::runtime::RuntimeCore::with_passive_shape_mode_in(
             self,
             |h| h.host.app.rt_mut(),
@@ -729,28 +724,16 @@ impl WindowFrame<'_> {
     }
 }
 
-/// Selects `PassiveShapeMode::Live` when a `Gate::QuietTimer` frame already has a guaranteed-draw
-/// condition so `clock_advance` resolves passive `El::shape_with_rev` nodes in one pass instead of
-/// building in `Hold` and forcing a second full build inside [`WindowFrame::prepare_quiet_draw`].
+/// Selects `PassiveShapeMode::Live` strictly when `WindowFrame::check_unchanged` is already
+/// guaranteed to return `false` after stepping (`opaque_due` on Windows when `!quiet_tick`, or
+/// active compositor markers), so `clock_advance` resolves passive `El::shape_with_rev` nodes in
+/// one pass without forcing extra acquires/presents on speculative quiet frames.
 #[inline]
 #[doc(hidden)] pub fn quiet_step_passive_shape_mode(
     rt: &RuntimeCore,
-    edr_changed: bool,
-    shaders_changed: bool,
     opaque_due: bool,
 ) -> crate::el::PassiveShapeMode {
-    let must_draw = edr_changed
-        || shaders_changed
-        || opaque_due
-        || rt.paint.repaint_pending
-        || rt.has_dirty_active_shape()
-        || rt.paint.has_compositor_markers()
-        || rt.has_uncomposited_retained_frame()
-        || rt.has_pending_input()
-        || rt.keys_queued()
-        || rt.drag_ends_pending()
-        || rt.host.urgent_frame;
-    if must_draw {
+    if opaque_due || rt.paint.has_compositor_markers() {
         crate::el::PassiveShapeMode::Live
     } else {
         crate::el::PassiveShapeMode::Hold
