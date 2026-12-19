@@ -693,6 +693,68 @@ fn anchored_parked_scroll(
     Some(raw.clamp(0.0, raw_max.max(0.0)))
 }
 
+/// Checks whether a virtual list parked with deferred overscan can warm-reuse its partial
+/// `meta.deferred_row_range` at `(list_offset, list_pinned)` (after `SelectBudget::None` wrote
+/// the full target row window into `v`), re-arming `OverscanFill::Deferred` so the remaining
+/// overscan hydrates via `virtual_fill`. Fails closed when the returning commit forbids deferral,
+/// the partial range extends past the target window, or the visible viewport is uncovered.
+#[allow(clippy::too_many_arguments)]
+fn try_match_deferred_parked(
+    v: &mut crate::el::virtual_list::VirtualList,
+    meta: &crate::runtime::memo_reuse::ParkedVirtualMeta,
+    list_offset: f64,
+    list_pinned: bool,
+    clear_anchor: bool,
+    snap_range: &std::ops::Range<usize>,
+    force_all: bool,
+    has_seed_scroll: bool,
+    tx: &super::Tx,
+) -> bool {
+    let Some(parked_rows) = &meta.deferred_row_range else { return false; };
+    if force_all
+        || v.fill_mode() == crate::el::VirtualFill::Eager
+        || tx.cold.as_deref().is_some_and(|c| c.full_virtual_window)
+        || v.has_unhydrated_prefix()
+        || v.keeps_all_mounted()
+        || (!list_pinned
+            && v.no_anchor
+            && tx.commit.lands()
+            && v.fill_mode() != crate::el::VirtualFill::Lazy)
+        || !v.viewport.is_finite()
+        || v.viewport <= 0.0
+    {
+        return false;
+    }
+    let full_rows = v.mounted_row_range();
+    let row_count = v.row_count();
+    if parked_rows.start > parked_rows.end
+        || parked_rows.end > row_count
+        || parked_rows.start < full_rows.start
+        || parked_rows.end > full_rows.end
+        || (list_pinned && parked_rows.end != row_count)
+    {
+        return false;
+    }
+    v.place(parked_rows.clone());
+    v.hold(list_offset, list_pinned);
+    if clear_anchor {
+        v.anchor = None;
+        v.anchor_offset = None;
+    }
+    let lazy_ok = v.fill_mode() != crate::el::VirtualFill::Lazy
+        || (!has_seed_scroll && v.range == *snap_range);
+    if !lazy_ok
+        || v.viewport_uncovered(list_offset, list_pinned)
+        || crate::el::virtual_list::Mounted::of(v) != meta.mounted
+    {
+        return false;
+    }
+    v.set_overscan_fill(crate::el::virtual_list::OverscanFill::Deferred {
+        pinned: list_pinned,
+    });
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn probe_parked_list(
     m: &mut super::Measurement<'_>, list_el: &super::El, list_path: &str, estimate: f32,
@@ -769,12 +831,19 @@ fn probe_parked_list(
     };
     let v = m.virtuals.get_mut(list_path).expect("probed parked list");
     v.select_with(list_offset, list_pinned, crate::el::virtual_list::SelectBudget::None, m.committing);
-    if pinned && seed_scroll.is_none() { v.anchor = None; v.anchor_offset = None; }
-    let ok = crate::el::virtual_list::Mounted::of(v) == meta.mounted
+    let clear_anchor = pinned && seed_scroll.is_none();
+    if clear_anchor { v.anchor = None; v.anchor_offset = None; }
+    let exact_match = crate::el::virtual_list::Mounted::of(v) == meta.mounted
+        && !v.has_deferred_overscan_fill();
+    let deferred_match = !exact_match
+        && try_match_deferred_parked(
+            v, meta, list_offset, list_pinned, clear_anchor, &snap.range, force_all,
+            seed_scroll.is_some(), tx,
+        );
+    let ok = (exact_match || deferred_match)
         && v.mounted_indices()
             .map(|i| v.keys[i].as_str())
             .eq(meta.mounted_keys.iter().map(AsRef::as_ref))
-        && !v.has_deferred_overscan_fill()
         && !has_offscreen_focus(v, list_path, m.focused)
         && !has_offscreen_pin(v);
     if !ok {
