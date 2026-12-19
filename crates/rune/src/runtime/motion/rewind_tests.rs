@@ -430,6 +430,50 @@ fn prune_exited_attributes_work_to_apply_frame_stage_only_when_nodes_exist() {
     assert!(saw_prune_apply, "fading-box exit must finish and prune");
 }
 
+fn record_rewind_reference<S: 'static>(rt: &Runtime<S>, ref_r: &Rewind) {
+    let c = rt.core();
+    let mut tape = ref_r.lock();
+    tape.begin(c.clock, c.viewport);
+    if c.paint.drawn.len() == c.tree.nodes.len()
+        && c.paint.inh_scratch.len() == c.tree.nodes.len()
+    {
+        for (i, n) in c.tree.nodes.iter().enumerate() {
+            if (n.key.is_none() && n.trace_name.is_none()) || !c.paint.was_seen(i, true) {
+                continue;
+            }
+            let key = crate::rewind::StableKey::for_path(n.path.as_str(), n.id.0);
+            let q = crate::rewind::quantize(c.paint.drawn[i], c.paint.inh_scratch[i].opacity);
+            tape.sample_tagged_str(key, q, false, n.trace_name, || {
+                n.key.as_deref().unwrap_or(n.path.as_str())
+            });
+        }
+    }
+    tape.end_for(0);
+}
+
+fn assert_rewind_clips_equal(label: &str, actual: &Rewind, expected: &Rewind) {
+    let (ca, ce) = (actual.snapshot_clip(), expected.snapshot_clip());
+    assert_eq!(ca.len(), ce.len(), "{label}: frame count mismatch");
+    for k in 0..ca.len() {
+        let norm = |clip: &crate::rewind::Clip| {
+            let mut rows: Vec<(crate::rewind::StableKey, String, [u32; 4], u32)> = clip
+                .frame(k)
+                .into_iter()
+                .map(|(id, shot)| {
+                    (
+                        clip.stable_key(id).unwrap(),
+                        clip.name(id).to_owned(),
+                        shot.rect.map(f32::to_bits),
+                        shot.opacity.to_bits(),
+                    )
+                })
+                .collect();
+            rows.sort_by_key(|a| a.0);
+            rows
+        };
+        assert_eq!(norm(&ca), norm(&ce), "{label}: frame {k} bit-exact parity mismatch");
+    }
+}
 #[test]
 fn sparse_rewind_target_cache_matches_full_scan_across_scroll_needs_sync_compact_and_commits() {
     struct ParityState {
@@ -496,61 +540,8 @@ fn sparse_rewind_target_cache_matches_full_scan_across_scroll_needs_sync_compact
         root
     }
 
-    let record_reference = |rt: &Runtime<ParityState>, ref_rewind: &Rewind| {
-        let c = rt.core();
-        let mut tape = ref_rewind.lock();
-        tape.begin(c.clock, c.viewport);
-        if c.paint.drawn.len() == c.tree.nodes.len()
-            && c.paint.inh_scratch.len() == c.tree.nodes.len()
-        {
-            for (i, n) in c.tree.nodes.iter().enumerate() {
-                if (n.key.is_none() && n.trace_name.is_none()) || !c.paint.was_seen(i, true) {
-                    continue;
-                }
-                let key = crate::rewind::StableKey::for_path(n.path.as_str(), n.id.0);
-                let q = crate::rewind::quantize(c.paint.drawn[i], c.paint.inh_scratch[i].opacity);
-                tape.sample_tagged_str(key, q, false, n.trace_name, || {
-                    n.key.as_deref().unwrap_or(n.path.as_str())
-                });
-            }
-        }
-        tape.end_for(0);
-    };
-
-    let assert_clips_equal = |label: &str, actual: &Rewind, expected: &Rewind| {
-        let ca = actual.snapshot_clip();
-        let ce = expected.snapshot_clip();
-        assert_eq!(ca.len(), ce.len(), "{label}: frame count mismatch");
-        for k in 0..ca.len() {
-            let mut fa: Vec<(crate::rewind::StableKey, String, [u32; 4], u32)> = ca
-                .frame(k)
-                .into_iter()
-                .map(|(id, shot)| {
-                    (
-                        ca.stable_key(id).unwrap(),
-                        ca.name(id).to_owned(),
-                        shot.rect.map(f32::to_bits),
-                        shot.opacity.to_bits(),
-                    )
-                })
-                .collect();
-            let mut fe: Vec<(crate::rewind::StableKey, String, [u32; 4], u32)> = ce
-                .frame(k)
-                .into_iter()
-                .map(|(id, shot)| {
-                    (
-                        ce.stable_key(id).unwrap(),
-                        ce.name(id).to_owned(),
-                        shot.rect.map(f32::to_bits),
-                        shot.opacity.to_bits(),
-                    )
-                })
-                .collect();
-            fa.sort_by_key(|a| a.0);
-            fe.sort_by_key(|a| a.0);
-            assert_eq!(fa, fe, "{label}: frame {k} bit-exact parity mismatch");
-        }
-    };
+    let record_reference = record_rewind_reference::<ParityState>;
+    let assert_clips_equal = assert_rewind_clips_equal;
 
     let mut rt = Runtime::new(
         ParityState {
@@ -764,4 +755,227 @@ fn record_rewind_slot_deltas_falls_back_on_duplicate_keys_preserving_first_sampl
     // Rest releases cached slot capacity cleanly on MotionState.
     rt.core_mut().rest();
     assert!(rt.core().motion.retained_bytes() < 64 * 1024);
+}
+
+#[test]
+fn incremental_rewind_target_cache_carries_surviving_nodes_and_invalidates_on_break() {
+    struct CarryState {
+        leading_filler: bool,
+        order: [&'static str; 3],
+        show_c: bool,
+        show_extra: bool,
+        b_height: f32,
+        rewind: Rewind,
+        rewind2: Rewind,
+    }
+
+    fn view(s: &CarryState, _: &mut Cx<CarryState>) -> El {
+        let mut root = col().key("root").size(240.0, 200.0);
+        if s.leading_filler {
+            root = root.child(el().size(0.0, 0.0));
+        }
+        for k in s.order {
+            if k == "c" && !s.show_c {
+                continue;
+            }
+            let h = if k == "b" { s.b_height } else { 16.0 };
+            root = root.child(el().key(k).size(100.0, h).fill(Color::WHITE));
+        }
+        if s.show_extra {
+            root = root.child(el().key("extra").size(40.0, 12.0).fill(Color::WHITE));
+        }
+        root
+    }
+
+    let record_ref = record_rewind_reference::<CarryState>;
+    let assert_clips_equal = assert_rewind_clips_equal;
+
+    let mut rt = Runtime::new(
+        CarryState {
+            leading_filler: false,
+            order: ["a", "b", "c"],
+            show_c: true,
+            show_extra: false,
+            b_height: 16.0,
+            rewind: Rewind::new().seconds(5.0),
+            rewind2: Rewind::new().seconds(5.0),
+        },
+        view,
+        (240.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    let ref_r = Rewind::new().seconds(5.0);
+    let dt = 1.0 / 60.0;
+    rt.frame(0.0);
+    rt.update(|s, tx| tx.record_rewind(Some(&s.rewind)));
+    rt.frame(dt);
+    record_ref(&rt, &ref_r);
+
+    let find_id = |rt: &Runtime<CarryState>, k: &str| {
+        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap().id
+    };
+    let (id_a, id_b, id_c) = (find_id(&rt, "a"), find_id(&rt, "b"), find_id(&rt, "c"));
+    let slot_a0 = rt.core().motion.rewind_cache.borrow().slot_for_node(id_a).unwrap();
+    let slot_b0 = rt.core().motion.rewind_cache.borrow().slot_for_node(id_b).unwrap();
+    let slot_c0 = rt.core().motion.rewind_cache.borrow().slot_for_node(id_c).unwrap();
+    assert!(rt.core().motion.rewind_cache.borrow().is_baseline_synced());
+    let serial0 = rt.state.rewind.lock().serial();
+    let (_, reb0, unch0, delta0) = rt.core().motion.rewind_cache_stats();
+    let (car0, lkp0) = rt.core().motion.rewind_cache_carry_stats();
+    assert_eq!((car0, lkp0), (0, 4));
+
+    // 1. Insert unkeyed filler: bumps `nodes_gen` and shifts `node_idx` while keeping
+    //    `baseline_synced`, `tape_slot`, `last_drawn_bits`, and `last_opacity_bits`.
+    rt.update(|s, tx| {
+        s.leading_filler = true;
+        tx.instant();
+    });
+    rt.frame(dt);
+    record_ref(&rt, &ref_r);
+    let (_, reb1, unch1, delta1) = rt.core().motion.rewind_cache_stats();
+    let (car1, lkp1) = rt.core().motion.rewind_cache_carry_stats();
+    assert_eq!((reb1, car1, lkp1), (reb0 + 1, car0 + 4, lkp0));
+    assert_eq!(rt.state.rewind.lock().serial(), serial0);
+    assert_eq!((unch1, delta1), (unch0 + 1, delta0));
+    let slot_a1 = rt.core().motion.rewind_cache.borrow().slot_for_node(id_a).unwrap();
+    assert_eq!(slot_a1.0, slot_a0.0 + 1);
+    assert_eq!((slot_a1.1, slot_a1.2, slot_a1.3, slot_a1.4, slot_a1.5), (slot_a0.1, slot_a0.2, slot_a0.3, slot_a0.4, true));
+    assert!(rt.core().motion.rewind_cache.borrow().is_baseline_synced());
+
+    // Resize `b` on commit: still keeps `baseline_synced` and records via delta fast path.
+    rt.update(|s, tx| {
+        s.b_height = 24.0;
+        tx.instant();
+    });
+    rt.frame(dt);
+    record_ref(&rt, &ref_r);
+    let (_, reb1b, unch1b, delta1b) = rt.core().motion.rewind_cache_stats();
+    let (car1b, lkp1b) = rt.core().motion.rewind_cache_carry_stats();
+    assert_eq!((reb1b, car1b, lkp1b), (reb1 + 1, car1 + 4, lkp1));
+    assert_eq!(rt.state.rewind.lock().serial(), serial0);
+    assert_eq!((unch1b, delta1b), (unch1, delta1 + 1));
+    assert_clips_equal("shift-and-resize", &rt.state.rewind, &ref_r);
+
+    // 2. Reorder surviving keyed `NodeId`s: carries via `prev_index` without dropping baseline.
+    rt.update(|s, tx| {
+        s.order = ["c", "a", "b"];
+        tx.instant();
+    });
+    rt.frame(dt);
+    record_ref(&rt, &ref_r);
+    let (_, reb2, unch2, delta2) = rt.core().motion.rewind_cache_stats();
+    let (car2, lkp2) = rt.core().motion.rewind_cache_carry_stats();
+    assert_eq!((reb2, car2, lkp2), (reb1b + 1, car1b + 4, lkp1b));
+    assert_eq!(rt.state.rewind.lock().serial(), serial0);
+    assert_eq!((unch2, delta2), (unch1b, delta1b + 1));
+    assert!(rt.core().motion.rewind_cache.borrow().is_baseline_synced());
+    let (sa2, sb2, sc2) = {
+        let c = rt.core().motion.rewind_cache.borrow();
+        (c.slot_for_node(id_a).unwrap(), c.slot_for_node(id_b).unwrap(), c.slot_for_node(id_c).unwrap())
+    };
+    assert!(sc2.0 < sa2.0 && sa2.0 < sb2.0);
+    assert_eq!((sa2.2, sb2.2, sc2.2), (slot_a0.2, slot_b0.2, slot_c0.2));
+    assert_clips_equal("reordered", &rt.state.rewind, &ref_r);
+
+    // 3. Unmounting a previously `was_seen` node (`c`) invalidates baseline and emits exact unmount.
+    rt.update(|s, tx| {
+        s.show_c = false;
+        tx.instant();
+    });
+    rt.frame(dt);
+    record_ref(&rt, &ref_r);
+    let (_, _, unch3, delta3) = rt.core().motion.rewind_cache_stats();
+    let (car3, lkp3) = rt.core().motion.rewind_cache_carry_stats();
+    assert_eq!((unch3, delta3), (unch2, delta2));
+    assert_eq!((car3, lkp3), (car2 + 3, lkp2));
+    assert_eq!(rt.state.rewind.lock().serial(), serial0 + 1);
+    assert_clips_equal("unmount-c", &rt.state.rewind, &ref_r);
+
+    // 4. Direct invalidation checks: unmount omission, duplicate key, `tape_id`, `compaction_epoch`,
+    //    `serial`, `delta_epoch`, and `has_secure_nodes`.
+    rt.update(|s, tx| {
+        s.show_extra = true;
+        tx.instant();
+    });
+    rt.frame(dt);
+    let (tape_id, epoch, serial, delta_epoch) = {
+        let t = rt.state.rewind.lock();
+        (t.tape_id(), t.compaction_epoch(), t.serial(), t.delta_epoch())
+    };
+    let resync = |rt: &mut Runtime<CarryState>| {
+        let core = rt.core_mut();
+        core.clock += dt;
+        core.motion.rewind_cache.borrow_mut().invalidate();
+        let _ = core.node_lists();
+        core.motion.record_rewind(core.clock, core.viewport, &core.tree.nodes, &core.paint);
+    };
+    {
+        let core = rt.core_mut();
+        let lists = core.node_lists();
+        let ng = core.tree.nodes_gen().wrapping_add(1);
+        let without_last = &lists.rewind_targets[..lists.rewind_targets.len() - 1];
+        let mut c = core.motion.rewind_cache.borrow_mut();
+        assert!(!c.rebuild_for_test(tape_id, &core.tree.nodes, ng, epoch, serial, delta_epoch, true, false, without_last, |_| None));
+        assert!(!c.is_baseline_synced());
+    }
+    for (tid_off, ep_off, ser_off, de_off, secure) in [
+        (1, 0, 0, 0, false),
+        (0, 1, 0, 0, false),
+        (0, 0, 1, 0, false),
+        (0, 0, 0, 1, false),
+        (0, 0, 0, 0, true),
+    ] {
+        resync(&mut rt);
+        let (tid, ep, ser, de) = {
+            let t = rt.state.rewind.lock();
+            (t.tape_id(), t.compaction_epoch(), t.serial(), t.delta_epoch())
+        };
+        let core = rt.core_mut();
+        let lists = core.node_lists();
+        let ng = core.tree.nodes_gen().wrapping_add(1);
+        let mut c = core.motion.rewind_cache.borrow_mut();
+        assert!(c.is_baseline_synced());
+        assert!(!c.rebuild_for_test(
+            tid + tid_off,
+            &core.tree.nodes,
+            ng,
+            ep + ep_off,
+            ser + ser_off,
+            de + de_off,
+            true,
+            secure,
+            &lists.rewind_targets,
+            |_| None,
+        ));
+    }
+    // Duplicate key created by colliding `extra`'s path onto `a` invalidates `baseline_synced`.
+    resync(&mut rt);
+    let (tid, ep, ser, de) = {
+        let t = rt.state.rewind.lock();
+        (t.tape_id(), t.compaction_epoch(), t.serial(), t.delta_epoch())
+    };
+    let a_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("a")).unwrap();
+    let e_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("extra")).unwrap();
+    {
+        let core = rt.core_mut();
+        let orig_path = core.tree.nodes[e_idx].path.clone();
+        core.tree.nodes[e_idx].path = core.tree.nodes[a_idx].path.clone();
+        core.tree.nodes_changed();
+        let lists = core.node_lists();
+        let ng = core.tree.nodes_gen();
+        let mut c = core.motion.rewind_cache.borrow_mut();
+        assert!(!c.rebuild_for_test(tid, &core.tree.nodes, ng, ep, ser, de, true, false, &lists.rewind_targets, |_| None));
+        assert!(!c.is_baseline_synced());
+        core.tree.nodes[e_idx].path = orig_path;
+        core.tree.nodes_changed();
+    }
+    // Swapping to a new `Rewind` tape rebuilds fresh and stays consistent.
+    rt.update(|s, tx| {
+        s.show_extra = false;
+        tx.instant();
+        tx.record_rewind(Some(&s.rewind2));
+    });
+    rt.frame(dt);
+    assert!(rt.state.rewind2.lock().serial() >= 1);
+    assert!(rt.core().motion.rewind_cache.borrow().is_baseline_synced());
 }
