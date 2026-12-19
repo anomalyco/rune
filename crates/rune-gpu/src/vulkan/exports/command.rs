@@ -633,6 +633,8 @@ impl RenderPass<'_> {
     pub fn push_debug_group(&mut self, _label: &str) {}
     pub fn pop_debug_group(&mut self) {}
     pub fn insert_debug_marker(&mut self, _label: &str) {}
+    #[cfg(not(feature = "test-gpu-noop"))] pub(crate) fn reset_bundle_state(&mut self) { self.with_raw_pass(|p, _| p.encoder.pass_binds.reset()); }
+    #[cfg(not(feature = "test-gpu-noop"))] pub(crate) fn report_bundle_error(&self, msg: String) { self.hub.report_validation(msg); }
 }
 
 impl Drop for RenderPass<'_> {

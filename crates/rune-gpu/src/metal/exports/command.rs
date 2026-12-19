@@ -715,6 +715,10 @@ impl RenderPass<'_> {
     pub fn draw_indexed(&mut self, indices: Range<u32>, base_vertex: i32, instances: Range<u32>) {
         if let Some(p) = &mut self.raw { p.draw_indexed_raw(indices, base_vertex, instances); }
     }
+    pub fn draw_indirect(&mut self, indirect_buffer: &Buffer, indirect_offset: BufferAddress) { self.track_buffer(indirect_buffer); if let Some(p) = &mut self.raw { let b = &indirect_buffer.raw; p.draw_indirect_raw("RenderPass::draw_indirect", crate::indirect::IndirectDrawKind::Draw, &b.store, b.usage, b.shared.device_id(), indirect_offset, 1); } }
+    pub fn draw_indexed_indirect(&mut self, indirect_buffer: &Buffer, indirect_offset: BufferAddress) { self.track_buffer(indirect_buffer); if let Some(p) = &mut self.raw { let b = &indirect_buffer.raw; p.draw_indirect_raw("RenderPass::draw_indexed_indirect", crate::indirect::IndirectDrawKind::DrawIndexed, &b.store, b.usage, b.shared.device_id(), indirect_offset, 1); } }
+    #[cfg(not(feature = "test-gpu-noop"))] pub(crate) fn reset_bundle_state(&mut self) { if let Some(p) = &mut self.raw { p.reset_bundle_state(); } }
+    #[cfg(not(feature = "test-gpu-noop"))] pub(crate) fn report_bundle_error(&self, msg: String) { if let Some(p) = &self.raw { p.shared_arc().error_hub.report_validation(msg); } }
     pub fn begin_occlusion_query(&mut self, query_index: u32) {
         if let Some(p) = &mut self.raw { p.begin_occlusion_query_raw(query_index); }
     }

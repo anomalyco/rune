@@ -11,6 +11,7 @@ pub mod backend;
 mod builtin_lib;
 pub mod builtin_dxbc;
 pub mod builtin_spv;
+mod bundle;
 mod compact_wide_color;
 pub mod configure;
 #[cfg(target_os = "windows")]
@@ -115,6 +116,10 @@ pub use builtin_spv::{
 pub use compact_wide_color::{
     CompactWideColorFormat, set_surface_compact_wide_color, surface_compact_wide_color,
     texture_compact_wide_color,
+};
+pub use bundle::{
+    RenderBundle, RenderBundleDepthStencil, RenderBundleDescriptor, RenderBundleEncoder,
+    RenderBundleEncoderDescriptor,
 };
 pub use memory::GpuMemoryPolicy;
 pub use mipmap::{MipmapError, MipmapGenerator, generate_mipmaps};
