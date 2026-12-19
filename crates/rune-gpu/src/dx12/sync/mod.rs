@@ -9,6 +9,8 @@ mod pool;
 mod callback_tests;
 #[cfg(test)]
 mod pool_tests;
+#[cfg(test)]
+mod preamble_tests;
 
 pub use drain::{DRAIN_MARKER_SLOTS, DrainTracker, Dx12Fence, RemovalFence};
 use crate::retire::{CallbackRetireGuard, CallbackRetireTracker};
@@ -246,6 +248,110 @@ pub struct Dx12SyncState {
     /// polls cannot fire a serial's work-done callback before its staged map callbacks exist.
     published_serial: AtomicU64,
     callback_retires: CallbackRetireTracker,
+    #[cfg(all(test, not(feature = "test-gpu-noop")))]
+    last_exec_list_count: AtomicUsize,
+}
+
+struct OpenPreamble {
+    allocator: SendCom<ID3D12CommandAllocator>,
+    trim_state: AllocatorTrimState,
+    list: SendCom<ID3D12GraphicsCommandList>,
+    scratch: Box<Dx12EncoderScratch>,
+    commands: u32,
+}
+
+/// Lazily opened direct-queue preamble command list shared across contiguous submit-time stages
+/// (`flush_staged_copies`, `build_lazy_init_preamble`, and `build_state_preamble`) ahead of the
+/// next non-empty user command buffer.
+///
+/// Dropping an un-finished preamble returns its abandoned open list, backing allocator, and
+/// cleared scratch buffer to [`CommandPool`].
+pub(crate) struct PendingPreamble<'a> {
+    sync: &'a Dx12SyncState,
+    open: Option<OpenPreamble>,
+}
+
+impl<'a> PendingPreamble<'a> {
+    #[inline]
+    pub(crate) fn new(sync: &'a Dx12SyncState) -> Self {
+        Self { sync, open: None }
+    }
+
+    /// Returns the open `(list, scratch)` pair, acquiring one command allocator/list pair and
+    /// scratch buffer from [`CommandPool`] on first use.
+    #[inline]
+    pub(crate) fn get_or_open(
+        &mut self,
+        alloc_context: &'static str,
+        list_context: &'static str,
+    ) -> Result<(&ID3D12GraphicsCommandList, &mut Dx12EncoderScratch), Dx12Error> {
+        if self.open.is_none() {
+            let (allocator, trim_state, list) =
+                self.sync.acquire_command_pair(alloc_context, list_context)?;
+            let scratch = self.sync.cmd_pool.acquire_scratch();
+            self.open = Some(OpenPreamble { allocator, trim_state, list, scratch, commands: 0 });
+        }
+        let open = self.open.as_mut().expect("preamble opened above");
+        Ok((open.list.as_wrapper(), open.scratch.as_mut()))
+    }
+
+    #[inline]
+    pub(crate) fn add_commands(&mut self, count: u32) {
+        if let Some(open) = self.open.as_mut() {
+            open.commands = open.commands.saturating_add(count);
+        }
+    }
+
+    /// Records a WARP drain marker (when active), closes the open list once, and returns the
+    /// finished command buffer, or `Ok(None)` when no stage opened a preamble.
+    fn finish(&mut self) -> Result<Option<Dx12CommandBuffer>, Dx12Error> {
+        let Some(OpenPreamble { allocator, trim_state, list, scratch, commands }) = self.open.take()
+        else {
+            return Ok(None);
+        };
+        let drain_marker = self.sync.drain.record(&list);
+        // SAFETY: closing the exclusively owned open preamble command list prior to execution.
+        if let Err(e) = unsafe { list.Close() } {
+            drop(list);
+            self.sync.release_allocator(allocator, trim_state, SubmissionStats::default());
+            self.sync.cmd_pool.release_scratch(scratch);
+            return Err(Dx12Error::from_win("Close(preamble)", &e));
+        }
+        Ok(Some(Dx12CommandBuffer {
+            allocator: Some(allocator),
+            trim_state: Some(trim_state),
+            stats: SubmissionStats { lists: 1, commands },
+            list: Some(list),
+            drain_marker,
+            scratch,
+        }))
+    }
+
+    /// Closes and appends the open preamble into `submitted`, recording its index in `upload_idx`
+    /// the first time a batch carrying staged uploads is flushed.
+    fn finish_into(
+        &mut self,
+        submitted: &mut SubmittedBuffers,
+        has_staged: bool,
+        upload_idx: &mut Option<usize>,
+    ) -> Result<(), Dx12Error> {
+        if let Some(cb) = self.finish()? {
+            if has_staged && upload_idx.is_none() {
+                *upload_idx = Some(submitted.len());
+            }
+            submitted.push(cb);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PendingPreamble<'_> {
+    fn drop(&mut self) {
+        if let Some(OpenPreamble { allocator, trim_state, list, scratch, .. }) = self.open.take() {
+            self.sync.release_abandoned_open(list, allocator, trim_state);
+            self.sync.cmd_pool.release_scratch(scratch);
+        }
+    }
 }
 
 impl Dx12SyncState {
@@ -281,7 +387,14 @@ impl Dx12SyncState {
             pending_callbacks: AtomicUsize::new(0),
             published_serial: AtomicU64::new(0),
             callback_retires: CallbackRetireTracker::default(),
+            #[cfg(all(test, not(feature = "test-gpu-noop")))]
+            last_exec_list_count: AtomicUsize::new(0),
         })
+    }
+
+    #[cfg(all(test, not(feature = "test-gpu-noop")))]
+    pub(crate) fn last_exec_list_count_for_test(&self) -> usize {
+        self.last_exec_list_count.load(Ordering::Acquire)
     }
 
     pub(crate) fn register_trim_hooks(sync: &Arc<Self>) {
@@ -464,11 +577,17 @@ impl Dx12SyncState {
         if !self.cmd_pool.needs_reap() {
             return;
         }
-        if self.in_flight.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        let Some(front_serial) = self
+            .in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .front()
+            .map(|s| s.serial)
+        else {
             return;
-        }
+        };
         if let Some(done) = self.fence.reached(&self.device)
-            && done > 0
+            && done >= front_serial
         {
             let reap_guard = self.reap_lock.lock().unwrap_or_else(|e| e.into_inner());
             self.reap_completed_buffers_locked(&reap_guard, done);
@@ -742,122 +861,113 @@ impl Dx12SyncState {
         }
     }
 
-    /// Reconciles a command buffer's recorded local subresource states against committed shared
-    /// resource states, producing an optional preamble transition command buffer and advancing
-    /// shared resource states to the command buffer's final states.
-    fn build_state_preamble(
-        &self,
-        cb: &Dx12CommandBuffer,
-        lazy_shadow: &mut LazyInitShadow,
-    ) -> Result<Option<Dx12CommandBuffer>, Dx12Error> {
-        let mut transitions: SmallBuf<
-            (&ID3D12Resource, u32, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES),
-            INLINE_PREAMBLE_BARRIERS,
-        > = SmallBuf::new();
-        let mut scratch: Option<Box<Dx12EncoderScratch>> = None;
+}
 
-        for rec in &cb.scratch.initial_tex_states {
-            let mut shared = rec
-                .texture
-                .subresource_states
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            debug_assert_eq!(shared.len(), rec.subs.len());
-            let mut any_needed = false;
-            let mut saved = false;
-            for (sub_idx, opt_pair) in rec.subs.iter().enumerate() {
-                let Some((first_needed, final_state)) = *opt_pair else { continue };
-                let Some(&cur) = shared.get(sub_idx) else { continue };
-                if cur != first_needed {
-                    transitions.push((&rec.texture.resource, sub_idx as u32, cur, first_needed));
-                    any_needed = true;
-                }
-                if cur != final_state {
-                    if !saved {
-                        lazy_shadow.save_tex_state_snapshot(&rec.texture, &shared);
-                        saved = true;
-                    }
-                    shared[sub_idx] = final_state;
-                }
+/// Reconciles a command buffer's recorded local subresource states against committed shared
+/// resource states, appending one batched transition `ResourceBarrier` to `preamble` when any
+/// resource needs reconciliation and advancing shared resource states to the command buffer's
+/// final states.
+fn build_state_preamble(
+    cb: &Dx12CommandBuffer,
+    preamble: &mut PendingPreamble<'_>,
+    lazy_shadow: &mut LazyInitShadow,
+) -> Result<(), Dx12Error> {
+    let mut transitions: SmallBuf<
+        (&ID3D12Resource, u32, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES),
+        INLINE_PREAMBLE_BARRIERS,
+    > = SmallBuf::new();
+    let mut retained_tex: SmallVec<usize, INLINE_PREAMBLE_BARRIERS> = SmallVec::new();
+    let mut retained_buf: SmallVec<usize, INLINE_PREAMBLE_BARRIERS> = SmallVec::new();
+
+    for (rec_idx, rec) in cb.scratch.initial_tex_states.iter().enumerate() {
+        let mut shared = rec
+            .texture
+            .subresource_states
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        debug_assert_eq!(shared.len(), rec.subs.len());
+        let mut any_needed = false;
+        let mut saved = false;
+        for (sub_idx, opt_pair) in rec.subs.iter().enumerate() {
+            let Some((first_needed, final_state)) = *opt_pair else { continue };
+            let Some(&cur) = shared.get(sub_idx) else { continue };
+            if cur != first_needed {
+                transitions.push((&rec.texture.resource, sub_idx as u32, cur, first_needed));
+                any_needed = true;
             }
-            drop(shared);
-            if any_needed {
-                scratch.get_or_insert_with(|| self.cmd_pool.acquire_scratch()).retained.textures.push(rec.texture.clone());
+            if cur != final_state {
+                if !saved {
+                    lazy_shadow.save_tex_state_snapshot(&rec.texture, &shared);
+                    saved = true;
+                }
+                shared[sub_idx] = final_state;
             }
         }
-
-        for rec in &cb.scratch.initial_buf_states {
-            let (any_needed, cur) = {
-                let mut shared = rec.buffer.state.lock().unwrap_or_else(|e| e.into_inner());
-                let cur = *shared;
-                if cur != rec.final_state {
-                    lazy_shadow.save_buf_state_snapshot(&rec.buffer, cur);
-                    *shared = rec.final_state;
-                }
-                (cur != rec.first_needed, cur)
-            };
-            if any_needed {
-                transitions.push((
-                    &rec.buffer.resource,
-                    D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                    cur,
-                    rec.first_needed,
-                ));
-                scratch.get_or_insert_with(|| self.cmd_pool.acquire_scratch()).retained.buffers.push(rec.buffer.clone());
-            }
+        drop(shared);
+        if any_needed {
+            retained_tex.push(rec_idx);
         }
-
-        let Some(scratch) = scratch else { return Ok(None); };
-        let (allocator, trim_state, list) = match self.acquire_command_pair(
-            "CreateCommandAllocator(preamble)",
-            "CreateCommandList(preamble)",
-        ) {
-            Ok(pair) => pair,
-            Err(err) => {
-                self.cmd_pool.release_scratch(scratch);
-                return Err(err);
-            }
-        };
-        let cmd_count = transitions.len() as u32;
-        let raw_barriers: SmallBuf<D3D12_RESOURCE_BARRIER, INLINE_PREAMBLE_BARRIERS> = transitions
-            .iter()
-            .map(|&(res, sub, before, after)| D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                    Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
-                        // SAFETY: `res` borrows from `cb.scratch` and `retained` keeps it live
-                        // through `ResourceBarrier`.
-                        pResource: unsafe { borrow_interface_temporarily(res) },
-                        Subresource: sub,
-                        StateBefore: before,
-                        StateAfter: after,
-                    }),
-                },
-            })
-            .collect();
-        raw_barriers.with_slice(|barriers| {
-            // SAFETY: valid preamble transition barrier batch on open list; all borrowed
-            // resources stay live in `cb.scratch` and `retained` through the synchronous call.
-            unsafe { list.ResourceBarrier(barriers) };
-        });
-        let drain_marker = self.drain.record(&list);
-        // SAFETY: close preamble command list prior to execution.
-        if let Err(e) = unsafe { list.Close() } {
-            drop(list);
-            self.release_allocator(allocator, trim_state, SubmissionStats::default());
-            self.cmd_pool.release_scratch(scratch);
-            return Err(Dx12Error::from_win("Close(preamble)", &e));
-        }
-        Ok(Some(Dx12CommandBuffer {
-            allocator: Some(allocator),
-            trim_state: Some(trim_state),
-            stats: SubmissionStats { lists: 1, commands: cmd_count },
-            list: Some(list),
-            drain_marker,
-            scratch,
-        }))
     }
+
+    for (rec_idx, rec) in cb.scratch.initial_buf_states.iter().enumerate() {
+        let (any_needed, cur) = {
+            let mut shared = rec.buffer.state.lock().unwrap_or_else(|e| e.into_inner());
+            let cur = *shared;
+            if cur != rec.final_state {
+                lazy_shadow.save_buf_state_snapshot(&rec.buffer, cur);
+                *shared = rec.final_state;
+            }
+            (cur != rec.first_needed, cur)
+        };
+        if any_needed {
+            transitions.push((
+                &rec.buffer.resource,
+                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                cur,
+                rec.first_needed,
+            ));
+            retained_buf.push(rec_idx);
+        }
+    }
+
+    if transitions.is_empty() {
+        return Ok(());
+    }
+    let cmd_count = transitions.len() as u32;
+    let (list, scratch) = preamble.get_or_open(
+        "CreateCommandAllocator(preamble)",
+        "CreateCommandList(preamble)",
+    )?;
+    for &idx in retained_tex.as_slice() {
+        scratch.retained.textures.push(cb.scratch.initial_tex_states[idx].texture.clone());
+    }
+    for &idx in retained_buf.as_slice() {
+        scratch.retained.buffers.push(cb.scratch.initial_buf_states[idx].buffer.clone());
+    }
+    scratch.raw_barriers.clear();
+    scratch.raw_barriers.reserve(transitions.len());
+    for &(res, sub, before, after) in transitions.iter() {
+        scratch.raw_barriers.push(D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    // SAFETY: `res` borrows from `cb.scratch` and `scratch.retained` keeps it live
+                    // through `ResourceBarrier`; `raw_barriers` is cleared immediately after.
+                    pResource: unsafe { borrow_interface_temporarily(res) },
+                    Subresource: sub,
+                    StateBefore: before,
+                    StateAfter: after,
+                }),
+            },
+        });
+    }
+    // SAFETY: valid preamble transition barrier batch on open list; all borrowed resources stay
+    // live in `cb.scratch` and `scratch.retained` through the synchronous call.
+    unsafe { list.ResourceBarrier(&scratch.raw_barriers) };
+    scratch.raw_barriers.clear();
+    preamble.add_commands(cmd_count);
+    Ok(())
 }
 
 impl Drop for Dx12SyncState {
@@ -1067,32 +1177,43 @@ impl Dx12Queue {
             }
             let mut lazy_shadow = submit_guard.lazy_shadow.begin();
             let mut staged_uploads = None;
+            let mut upload_buf_idx = None;
+            // Declared after `lazy_shadow` and `staged_uploads` so an early `Err` closes and
+            // returns any abandoned open preamble while `submit_lock`, rollback state, and staged
+            // upload slices are still live.
+            let mut preamble = PendingPreamble::new(&self.sync);
             if self.sync.upload_ring.has_staged() {
                 self.sync.upload_ring.try_for_each_staged_buffer_destination(|buf| {
                     ensure_buffer_submittable(buf, upcoming_serial)
                 })?;
-                if let Some((up, guard)) = self.sync.upload_ring.flush_staged_copies(
+                staged_uploads = self.sync.upload_ring.flush_staged_copies(
                     &self.sync,
+                    &mut preamble,
                     &mut lazy_shadow,
-                )? {
-                    submitted_buffers.push(up);
-                    staged_uploads = Some(guard);
-                }
+                )?;
             }
             for slot in &mut user_buffers {
                 let Some(cb) = slot.as_ref() else { continue };
-                if cb.list.is_some()
-                    && let Some(init_cb) = build_lazy_init_preamble(
-                        &self.sync, cb, &mut lazy_shadow,
-                    )?
-                {
-                    submitted_buffers.push(init_cb);
+                let has_list = cb.list.is_some();
+                if has_list {
+                    build_lazy_init_preamble(&self.sync, cb, &mut preamble, &mut lazy_shadow)?;
                 }
-                if let Some(preamble) = self.sync.build_state_preamble(cb, &mut lazy_shadow)? {
-                    submitted_buffers.push(preamble);
+                build_state_preamble(cb, &mut preamble, &mut lazy_shadow)?;
+                if has_list {
+                    preamble.finish_into(
+                        &mut submitted_buffers,
+                        staged_uploads.is_some(),
+                        &mut upload_buf_idx,
+                    )?;
                 }
                 if let Some(cb) = slot.take() { submitted_buffers.push(cb); }
             }
+            preamble.finish_into(
+                &mut submitted_buffers,
+                staged_uploads.is_some(),
+                &mut upload_buf_idx,
+            )?;
+            drop(preamble);
 
             let mut all_markers: SmallVec<(u32, u32), INLINE_SUBMIT_BUFFERS> = SmallVec::new();
             let mut exec_lists: SmallBuf<
@@ -1109,6 +1230,8 @@ impl Dx12Queue {
                     exec_lists.push(unsafe { borrow_command_list_temporarily(list) });
                 }
             }
+            #[cfg(all(test, not(feature = "test-gpu-noop")))]
+            let exec_list_count = exec_lists.len();
             if !exec_lists.is_empty() {
                 if !self.sync.drain.track_submitted(&all_markers) {
                     return Err(Dx12Error::DeviceLost(
@@ -1140,8 +1263,13 @@ impl Dx12Queue {
                 });
             }
 
+            #[cfg(all(test, not(feature = "test-gpu-noop")))]
+            self.sync.last_exec_list_count.store(exec_list_count, Ordering::Release);
             lazy_shadow.commit();
-            if let (Some(guard), Some(up)) = (staged_uploads.take(), submitted_buffers.get_mut(0)) {
+            if let Some(guard) = staged_uploads.take() {
+                let up = upload_buf_idx
+                    .and_then(|idx| submitted_buffers.get_mut(idx))
+                    .expect("staged upload guard matches a flushed preamble buffer");
                 guard.commit(&mut up.scratch.retained);
             }
 
