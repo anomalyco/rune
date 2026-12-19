@@ -233,6 +233,7 @@ impl ImageAtlas {
         self.unmanaged_pages.clear();
         self.budget_pages_dirty = false;
         self.budget_indices_dirty = false;
+        self.budget_scratch = Default::default();
         crate::residency::unregister_atlas(self.atlas_id, self.budget_scope(), true);
         self.sync_gauge();
         Self::notify_gpu_only_reloads(reloads);

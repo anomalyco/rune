@@ -175,6 +175,7 @@ pub struct ImageAtlas {
     pub(super) budget_pages_dirty: bool,
     /// True after non-budgeted mutations skip budget-only indices; triggers one rebuild on reactivation.
     pub(super) budget_indices_dirty: bool,
+    budget_scratch: dirty::BudgetPlanScratch,
     /// Rust-heap gauge lease feeding `rune.image.caches` for CPU slot/page tables.
     gauge: procwatch::Lease,
     /// Frames copied in so far, used by the idle meter and tooltip overlay redraws to detect new
