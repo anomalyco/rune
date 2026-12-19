@@ -440,8 +440,8 @@ pub(super) fn break_into_vecs<F: FnMut(usize, usize) -> LineConstraint>(
                 if cur.cluster_idx < run.cluster_start { cur.cluster_idx = run.cluster_start; }
                 let mut broke = false;
                 if !run.has_multi_span()
-                    && shaped.cluster_style_indices.is_empty()
-                    && shaped.ligature_advances.is_empty()
+                    && shaped.cluster_style_indices().is_empty()
+                    && shaped.ligature_advances().is_empty()
                     && lc.char_cap.is_none()
                     && !keep_prev.enabled
                     && !keep_prev.has_zero_keep_prev

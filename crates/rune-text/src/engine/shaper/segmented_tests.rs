@@ -89,13 +89,13 @@ fn assert_shaped_0ulp(expected: &ShapedParagraph, actual: &ShapedParagraph, labe
         assert_eq!(eg.advance.to_bits(), ag.advance.to_bits(), "{label}: glyph {i} advance");
     }
     assert_eq!(expected.run_style_indices, actual.run_style_indices, "{label}: run_style_indices");
-    assert_eq!(expected.cluster_style_indices, actual.cluster_style_indices, "{label}: cluster_style_indices");
-    assert_eq!(expected.ligature_advances.len(), actual.ligature_advances.len(), "{label}: ligature_advances len");
-    for (i, (el, al)) in expected.ligature_advances.iter().zip(actual.ligature_advances.iter()).enumerate() {
+    assert_eq!(expected.cluster_style_indices(), actual.cluster_style_indices(), "{label}: cluster_style_indices");
+    assert_eq!(expected.ligature_advances().len(), actual.ligature_advances().len(), "{label}: ligature_advances len");
+    for (i, (el, al)) in expected.ligature_advances().iter().zip(actual.ligature_advances().iter()).enumerate() {
         assert_eq!(el.0, al.0, "{label}: ligature {i} cluster");
         assert_eq!(el.1.to_bits(), al.1.to_bits(), "{label}: ligature {i} advance");
     }
-    assert_eq!(expected.l1_resettable_clusters, actual.l1_resettable_clusters, "{label}: l1_resettable");
+    assert_eq!(expected.l1_resettable_clusters(), actual.l1_resettable_clusters(), "{label}: l1_resettable");
     assert_eq!(expected.isolate_events, actual.isolate_events, "{label}: isolate_events");
     assert_eq!(expected.normalized_coords, actual.normalized_coords, "{label}: normalized_coords");
 }
@@ -310,8 +310,8 @@ fn mixed_16_step_seam_kerning_ligatures_styles_crlf_spacing_and_context_parity()
     let (hm, _, _, _, shaped_multi) = de.check_span(&multi_text, &base_span, &[ov], "multi-span ligature");
     assert_eq!(hm, 1, "multi-span segmented ASCII run must hit segmented path");
     assert!(shaped_multi.runs.iter().any(|r| r.has_multi_span()), "RUN_FLAG_HAS_MULTI_SPAN must be set");
-    assert!(!shaped_multi.cluster_style_indices.is_empty(), "cluster_style_indices must populate");
-    assert!(shaped_multi.cluster_style_indices.contains(&1), "override style index must propagate");
+    assert!(!shaped_multi.cluster_style_indices().is_empty(), "cluster_style_indices must populate");
+    assert!(shaped_multi.cluster_style_indices().contains(&1), "override style index must propagate");
 
     // 3. CRLF / LF / CR mixed with dirty spans.
     let crlf_text = format!(

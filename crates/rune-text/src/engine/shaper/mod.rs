@@ -37,6 +37,7 @@ mod segmented;
 mod segmented_tests;
 mod window;
 
+pub(crate) use cache::note_ascii_exact_masks_init;
 pub(crate) use window::AsciiCert;
 
 use cache::{
@@ -104,6 +105,8 @@ pub struct Shaper {
     pub ascii_hits: u64,
     last_ascii_table: Option<(Arc<AsciiShapeTable>, f32)>,
     last_certified_ascii_table: Option<NonZeroU64>,
+    cached_lru_bytes: usize,
+    exact_masks_epoch: usize,
     last_reported_bytes: usize,
 }
 
@@ -145,6 +148,8 @@ impl Shaper {
             ascii_hits: 0,
             last_ascii_table: None,
             last_certified_ascii_table: None,
+            cached_lru_bytes: 0,
+            exact_masks_epoch: 0,
             last_reported_bytes: 0,
         }
     }
@@ -217,40 +222,7 @@ impl Shaper {
     }
 
     pub fn retained_bytes(&self) -> usize {
-        let ascii_bytes: usize = self.ascii_cache.entries.iter()
-            .map(|(k, v, _)| k.heap_bytes() + match v { AsciiTableState::Ready(t) => t.heap_bytes(), _ => 0 })
-            .sum();
-        let inst_key_bytes: usize = self.instance_cache.entries.iter().map(|(k, _, _)| k.heap_bytes()).sum();
-        let plan_key_bytes: usize = self.plan_cache.entries.iter().map(|(k, _, _)| k.heap_bytes()).sum();
-        let metrics_key_bytes: usize = self.metrics_cache.entries.iter().map(|(k, _, _)| k.heap_bytes()).sum();
-        let unicode_buffer_bytes = self.buffer.as_ref().map_or(0, UnicodeBuffer::allocated_bytes);
-        self.data_cache.entries.len() * EST_SHAPER_DATA_BYTES
-            + self.plan_cache.entries.len() * EST_SHAPE_PLAN_BYTES
-            + self.instance_cache.entries.len() * 128
-            + self.metrics_cache.entries.len() * 96
-            + inst_key_bytes
-            + plan_key_bytes
-            + metrics_key_bytes
-            + ascii_bytes
-            + self.seg_scratch.retained_bytes()
-            + self.features_scratch.capacity() * std::mem::size_of::<FontFeature>()
-            + self.cluster_scratch.chars.capacity() * std::mem::size_of::<(char, bool, bool)>()
-            + self.family_scratch.capacity() * std::mem::size_of::<FamilyId>()
-            + self.face_buckets.retained_bytes()
-            + self.char_bytes_scratch.capacity() * std::mem::size_of::<u32>()
-            + self.char_offsets_scratch.capacity() * std::mem::size_of::<usize>()
-            + self.segments_scratch.capacity() * std::mem::size_of::<window::ItemizedSegment>()
-            + self.box_splits_scratch.capacity() * std::mem::size_of::<usize>()
-            + self.pre_trak_scratch.capacity() * std::mem::size_of::<(Range<usize>, f32)>()
-            + unicode_buffer_bytes + self.window_builder_retained_bytes()
-    }
-
-    fn sync_retained_bytes(&mut self) {
-        let now = self.retained_bytes();
-        let prev = self.last_reported_bytes;
-        if now > prev { LIVE_ENGINE_SHAPER_BYTES.fetch_add(now - prev, Ordering::Relaxed); }
-        else if prev > now { LIVE_ENGINE_SHAPER_BYTES.fetch_sub(prev - now, Ordering::Relaxed); }
-        self.last_reported_bytes = now;
+        self.lru_retained_bytes() + self.scratch_retained_bytes()
     }
 
     /// Itemizes `(StyleRun × Script × BidiLevel)` and shapes every run into `builder`.
@@ -284,10 +256,8 @@ impl Shaper {
         }
         self.segments_scratch = segments;
         self.box_splits_scratch = box_splits;
-        let shrunk = self.seg_scratch.on_shape_text_end(char_count);
-        if grew || shrunk || self.retained_bytes() != self.last_reported_bytes {
-            self.sync_retained_bytes();
-        }
+        let _ = (grew, self.seg_scratch.on_shape_text_end(char_count));
+        self.sync_retained_bytes();
     }
 
     #[allow(clippy::too_many_arguments)]

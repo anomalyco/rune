@@ -257,9 +257,7 @@ impl Shaper {
             buf.shrink_to(PRE_TRAK_SCRATCH_CAP_LIMIT);
         }
         self.pre_trak_scratch = buf;
-        if self.retained_bytes() != self.last_reported_bytes {
-            self.sync_retained_bytes();
-        }
+        self.sync_retained_bytes();
     }
 
     /// Dry-run of `(StyleRun × Script × BidiLevel)` itemization and grapheme-cluster face
@@ -402,9 +400,7 @@ impl Shaper {
         self.segments_scratch = segments;
         self.box_splits_scratch = box_splits;
         self.ascii_font_hint = prev_hint;
-        if self.retained_bytes() != self.last_reported_bytes {
-            self.sync_retained_bytes();
-        }
+        self.sync_retained_bytes();
         ok
     }
 }

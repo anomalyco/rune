@@ -614,10 +614,9 @@ fn window_uses_only_default_style(
     default_style_idx: u32,
     default_span_id: u32,
 ) -> bool {
-    if !old.cluster_style_indices.is_empty()
-        && old.cluster_style_indices[win_left..win_right]
-            .iter()
-            .any(|&si| si != default_style_idx)
+    let old_csi = old.cluster_style_indices();
+    if !old_csi.is_empty()
+        && old_csi[win_left..win_right].iter().any(|&si| si != default_style_idx)
     {
         return false;
     }
@@ -660,7 +659,7 @@ fn clusters_match_exact(
     {
         return false;
     }
-    let old_lig = splice::lookup_ligature_advance(&old.ligature_advances, old_ci).map(f32::to_bits);
+    let old_lig = splice::lookup_ligature_advance(old.ligature_advances(), old_ci).map(f32::to_bits);
     let win_lig = splice::lookup_ligature_advance(&win.ligature_advances, win_ci).map(f32::to_bits);
     if old_lig != win_lig {
         return false;

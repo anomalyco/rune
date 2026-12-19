@@ -862,3 +862,94 @@ fn symbol_wrap_after_resize_matches_fresh_local_fonts() {
         }
     }
 }
+
+#[test]
+fn single_paragraph_owned_prev_recycles_unique_layout_and_skips_cached_or_redacted() {
+    use std::sync::Arc;
+
+    fn expect_single(tl: TextLayout) -> Rc<BrokenParagraph> {
+        let TextLayout::Single(rc) = tl else {
+            panic!("expected TextLayout::Single");
+        };
+        rc
+    }
+
+    let style = editor_style();
+    let spec_a = make_spec("Owned single paragraph alpha", &[], style, false, TextDir::Auto, false);
+    let spec_b = make_spec("Owned single paragraph beta!", &[], style, false, TextDir::Auto, false);
+    let spec_c = make_spec("Second unique single line", &[], style, false, TextDir::Auto, false);
+
+    let mut ts = local_text_system();
+    let prev_owned = ts.layout_input(&spec_a, 1.0, Some(300.0), Alignment::Start, Keep::Owned);
+    assert_eq!(Rc::strong_count(&prev_owned), 1);
+    assert_eq!(Rc::weak_count(&prev_owned), 0);
+    assert_eq!(Arc::strong_count(&prev_owned.shaped), 1);
+    let prev_ptr = Rc::as_ptr(&prev_owned);
+    let prev_shaped_ptr = Arc::as_ptr(&prev_owned.shaped);
+
+    let next = expect_single(ts.layout_text_owned(
+        &spec_b,
+        true,
+        1.0,
+        Some(300.0),
+        Alignment::Start,
+        Some(TextLayout::Single(prev_owned)),
+    ));
+    assert_eq!(Rc::as_ptr(&next), prev_ptr, "unique owned prev Rc must be recycled into next edit");
+    assert_eq!(Arc::as_ptr(&next.shaped), prev_shaped_ptr, "unique owned prev Stage-1 Arc must be recycled");
+    assert_eq!(ts.layouts.recycled_total_slots(), 0);
+
+    // On a cache hit, a uniquely owned prev is parked in the recycle pool rather than dropped.
+    let owned_c = ts.layout_input(&spec_c, 1.0, Some(300.0), Alignment::Start, Keep::Owned);
+    let hit = expect_single(ts.layout_text_owned(
+        &spec_b,
+        true,
+        1.0,
+        Some(300.0),
+        Alignment::Start,
+        Some(TextLayout::Single(owned_c)),
+    ));
+    assert!(Rc::ptr_eq(&hit, &next));
+    assert_eq!(ts.layouts.recycled_count(), 1);
+
+    // Cached (strong_count > 1) and redacted layouts must never be recycled.
+    let mut ts2 = local_text_system();
+    let cached_a = expect_single(ts2.layout_text_owned(&spec_a, true, 1.0, Some(300.0), Alignment::Start, None));
+    let cached_a_ptr = Rc::as_ptr(&cached_a);
+    let _cached_b = expect_single(ts2.layout_text_owned(&spec_b, true, 1.0, Some(300.0), Alignment::Start, None));
+    let _ = expect_single(ts2.layout_text_owned(
+        &spec_b,
+        true,
+        1.0,
+        Some(300.0),
+        Alignment::Start,
+        Some(TextLayout::Single(cached_a)),
+    ));
+    assert_eq!(ts2.layouts.recycled_total_slots(), 0);
+    let back_a = expect_single(ts2.layout_text_owned(&spec_a, true, 1.0, Some(300.0), Alignment::Start, None));
+    assert_eq!(Rc::as_ptr(&back_a), cached_a_ptr, "cached prev must remain warm for undo/backspace");
+
+    let red_prev = ts2.layout_input(&spec_c, 1.0, Some(300.0), Alignment::Start, Keep::Owned);
+    red_prev.redacted.set(true);
+    let _ = expect_single(ts2.layout_text_owned(
+        &spec_b,
+        true,
+        1.0,
+        Some(300.0),
+        Alignment::Start,
+        Some(TextLayout::Single(red_prev)),
+    ));
+    assert_eq!(ts2.layouts.recycled_total_slots(), 0);
+
+    let plain_prev = ts2.layout_input(&spec_c, 1.0, Some(300.0), Alignment::Start, Keep::Owned);
+    let spec_b_red = TextInput { redacted: true, ..spec_b };
+    let _ = expect_single(ts2.layout_text_owned(
+        &spec_b_red,
+        true,
+        1.0,
+        Some(300.0),
+        Alignment::Start,
+        Some(TextLayout::Single(plain_prev)),
+    ));
+    assert_eq!(ts2.layouts.recycled_total_slots(), 0);
+}

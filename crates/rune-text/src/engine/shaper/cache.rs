@@ -7,9 +7,33 @@
 
 #![forbid(unsafe_code)]
 
-use rune_font::{F2Dot14, Feature, FontRef, Tag};
+use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use rune_font::{F2Dot14, Feature, FontRef, Tag, UnicodeBuffer};
+
+use crate::fonts::collection::FamilyId;
 
 use super::super::Variation;
+use super::{
+    AsciiTableState, EST_SHAPE_PLAN_BYTES, EST_SHAPER_DATA_BYTES, LIVE_ENGINE_SHAPER_BYTES, Shaper,
+    window,
+};
+
+static EXACT_MASKS_EPOCH: AtomicUsize = AtomicUsize::new(0);
+
+/// Records that a cached `AsciiShapeTable` lazily populated its `exact_masks` `OnceLock` outside
+/// `Shaper`, prompting the next [`Shaper::sync_retained_bytes`] to rescan LRU table bytes.
+#[inline]
+pub(crate) fn note_ascii_exact_masks_init() {
+    EXACT_MASKS_EPOCH.fetch_add(1, Ordering::Release);
+}
+
+#[cfg(test)]
+#[inline]
+pub(super) fn exact_masks_epoch() -> usize {
+    EXACT_MASKS_EPOCH.load(Ordering::Acquire)
+}
 
 /// Borrowed, stack-only `Copy` key capable of matching a stored owned key without heap
 /// allocation and materializing the owned form solely on cache miss / insertion.
@@ -268,11 +292,22 @@ pub(super) struct SmallLru<K, V> {
     pub(super) entries: Vec<(K, V, u64)>,
     cap: usize,
     tick: u64,
+    dirty: bool,
 }
 
 impl<K, V> SmallLru<K, V> {
     pub(super) fn new(cap: usize) -> Self {
-        Self { entries: Vec::with_capacity(cap.min(16)), cap, tick: 0 }
+        Self { entries: Vec::with_capacity(cap.min(16)), cap, tick: 0, dirty: false }
+    }
+
+    #[inline]
+    pub(super) fn take_dirty(&mut self) -> bool {
+        if self.dirty {
+            self.dirty = false;
+            true
+        } else {
+            false
+        }
     }
 
     #[inline]
@@ -290,6 +325,8 @@ impl<K, V> SmallLru<K, V> {
             .map_or(0, |(idx, _)| idx)
     }
 
+    /// Returns a mutable reference to an existing value without marking the table's retained-byte
+    /// total dirty; callers must not change `V`'s retained heap allocation size through this hook.
     pub(super) fn get_mut<Q: LookupKey<K>>(&mut self, key: Q) -> Option<&mut V> {
         let pos = self.entries.iter().position(|(k, _, _)| key.matches(k))?;
         let t = self.next_tick();
@@ -308,6 +345,7 @@ impl<K, V> SmallLru<K, V> {
             return (&mut self.entries[pos].1, false);
         }
         let t = self.next_tick();
+        self.dirty = true;
         if self.entries.len() >= self.cap {
             let slot = self.evict_slot();
             self.entries[slot] = (key.to_owned_key(), f(), t);
@@ -330,6 +368,7 @@ impl<K, V> SmallLru<K, V> {
         }
         let val = f()?;
         let t = self.next_tick();
+        self.dirty = true;
         if self.entries.len() >= self.cap {
             let slot = self.evict_slot();
             self.entries[slot] = (key.to_owned_key(), val, t);
@@ -341,6 +380,7 @@ impl<K, V> SmallLru<K, V> {
     }
 
     pub(super) fn insert<Q: LookupKey<K>>(&mut self, key: Q, val: V) {
+        self.dirty = true;
         if let Some(pos) = self.entries.iter().position(|(k, _, _)| key.matches(k)) {
             let t = self.next_tick();
             self.entries[pos].1 = val;
@@ -357,6 +397,9 @@ impl<K, V> SmallLru<K, V> {
     }
 
     pub(super) fn clear(&mut self) {
+        if !self.entries.is_empty() {
+            self.dirty = true;
+        }
         self.entries.clear();
         self.tick = 0;
     }
@@ -377,6 +420,102 @@ impl<K, V> SmallLru<K, V> {
     }
 }
 
+impl Shaper {
+    pub(super) fn lru_retained_bytes(&self) -> usize {
+        let ascii_bytes: usize = self
+            .ascii_cache
+            .entries
+            .iter()
+            .map(|(k, v, _)| {
+                k.heap_bytes()
+                    + match v {
+                        AsciiTableState::Ready(t) => t.heap_bytes(),
+                        AsciiTableState::Cold(_) | AsciiTableState::Ineligible => 0,
+                    }
+            })
+            .sum();
+        let inst_key_bytes: usize =
+            self.instance_cache.entries.iter().map(|(k, _, _)| k.heap_bytes()).sum();
+        let plan_key_bytes: usize =
+            self.plan_cache.entries.iter().map(|(k, _, _)| k.heap_bytes()).sum();
+        let metrics_key_bytes: usize =
+            self.metrics_cache.entries.iter().map(|(k, _, _)| k.heap_bytes()).sum();
+        self.data_cache.entries.len() * EST_SHAPER_DATA_BYTES
+            + self.plan_cache.entries.len() * EST_SHAPE_PLAN_BYTES
+            + self.instance_cache.entries.len() * 128
+            + self.metrics_cache.entries.len() * 96
+            + inst_key_bytes
+            + plan_key_bytes
+            + metrics_key_bytes
+            + ascii_bytes
+    }
+
+    pub(super) fn scratch_retained_bytes(&self) -> usize {
+        let unicode_buffer_bytes = self.buffer.as_ref().map_or(0, UnicodeBuffer::allocated_bytes);
+        self.seg_scratch.retained_bytes()
+            + self.features_scratch.capacity() * std::mem::size_of::<Feature>()
+            + self.cluster_scratch.chars.capacity() * std::mem::size_of::<(char, bool, bool)>()
+            + self.family_scratch.capacity() * std::mem::size_of::<FamilyId>()
+            + self.face_buckets.retained_bytes()
+            + self.char_bytes_scratch.capacity() * std::mem::size_of::<u32>()
+            + self.char_offsets_scratch.capacity() * std::mem::size_of::<usize>()
+            + self.segments_scratch.capacity() * std::mem::size_of::<window::ItemizedSegment>()
+            + self.box_splits_scratch.capacity() * std::mem::size_of::<usize>()
+            + self.pre_trak_scratch.capacity() * std::mem::size_of::<(Range<usize>, f32)>()
+            + unicode_buffer_bytes
+            + self.window_builder_retained_bytes()
+    }
+
+    #[inline]
+    fn take_lru_dirty(&mut self) -> bool {
+        let epoch = EXACT_MASKS_EPOCH.load(Ordering::Acquire);
+        let masks_changed = if epoch != self.exact_masks_epoch {
+            self.exact_masks_epoch = epoch;
+            !self.ascii_cache.entries.is_empty()
+        } else {
+            false
+        };
+        self.data_cache.take_dirty()
+            | self.instance_cache.take_dirty()
+            | self.plan_cache.take_dirty()
+            | self.metrics_cache.take_dirty()
+            | self.ascii_cache.take_dirty()
+            | masks_changed
+    }
+
+    /// Refreshes `LIVE_ENGINE_SHAPER_BYTES`, rescanning the `SmallLru` tables only when a table
+    /// mutated (insert, in-place replace, eviction, clear) or a cached `AsciiShapeTable` lazily
+    /// initialized its `exact_masks`.
+    #[inline]
+    pub(super) fn sync_retained_bytes(&mut self) {
+        if self.take_lru_dirty() {
+            #[cfg(test)]
+            test_counters::note_lru_retained_walk();
+            self.cached_lru_bytes = self.lru_retained_bytes();
+        }
+        #[cfg(debug_assertions)]
+        {
+            let live_lru = self.lru_retained_bytes();
+            if EXACT_MASKS_EPOCH.load(Ordering::Acquire) == self.exact_masks_epoch {
+                debug_assert_eq!(
+                    self.cached_lru_bytes, live_lru,
+                    "Shaper cached_lru_bytes drifted from SmallLru tables",
+                );
+            }
+        }
+        let now = self.cached_lru_bytes + self.scratch_retained_bytes();
+        let prev = self.last_reported_bytes;
+        if now != prev {
+            if now > prev {
+                LIVE_ENGINE_SHAPER_BYTES.fetch_add(now - prev, Ordering::Relaxed);
+            } else {
+                LIVE_ENGINE_SHAPER_BYTES.fetch_sub(prev - now, Ordering::Relaxed);
+            }
+            self.last_reported_bytes = now;
+        }
+    }
+}
+
 #[cfg(test)]
 pub(super) mod test_counters {
     use std::cell::Cell;
@@ -392,6 +531,15 @@ pub(super) mod test_counters {
         static INSTANCE_OWNED: Cell<usize> = const { Cell::new(0) };
         static PLAN_OWNED: Cell<usize> = const { Cell::new(0) };
         static METRICS_OWNED: Cell<usize> = const { Cell::new(0) };
+        static LRU_RETAINED_WALKS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn note_lru_retained_walk() {
+        LRU_RETAINED_WALKS.with(|c| c.set(c.get().saturating_add(1)));
+    }
+
+    pub(in crate::engine::shaper) fn take_lru_retained_walks() -> usize {
+        LRU_RETAINED_WALKS.with(|c| c.replace(0))
     }
 
     pub(super) fn note_instance_owned() {
