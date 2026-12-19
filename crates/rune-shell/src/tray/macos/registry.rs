@@ -12,8 +12,9 @@ use rune_objc::Retained;
 use rune_objc::app_kit::NSMenu;
 use rune_objc::foundation::NSThread;
 
+use super::super::macos_state::{LiveMenuTarget, MacMenuPhase};
 use super::super::{TrayError, primary_click_opens_menu};
-use super::menu::{clear_menu_targets, make_image};
+use super::menu::{clear_menu_targets, make_image, update_open_menu};
 use super::{ButtonTarget, Model, StatusItemHost, non_empty};
 
 #[doc(hidden)] pub struct LiveItem {
@@ -58,11 +59,31 @@ fn detach_attached_menu(target: &ButtonTarget) {
 
 #[doc(hidden)] pub fn apply_menu(id: u64) {
     let Some((host, target, model)) = live_entry_with_target(id) else { return };
-    let should_attach = {
-        let m = model.lock().unwrap_or_else(|e| e.into_inner());
-        primary_click_opens_menu(m.menu_on_primary_click, !m.menu.is_empty())
-    };
     let ivars = target.ivars();
+    let phase = ivars.menu_phase.get();
+    let live_target = phase.live_menu_target();
+    let (should_attach, menu_gen, items_for_live) = {
+        let mut m = model.lock().unwrap_or_else(|e| e.into_inner());
+        m.menu_sync_queued = false;
+        let attach = primary_click_opens_menu(m.menu_on_primary_click, !m.menu.is_empty());
+        let need_items =
+            live_target != LiveMenuTarget::None && ivars.applied_gen.get() != Some(m.menu_gen);
+        let items = if need_items { Some(m.menu.clone()) } else { None };
+        (attach, m.menu_gen, items)
+    };
+    if let Some(items) = items_for_live {
+        let menu_target = match live_target {
+            LiveMenuTarget::Attached => {
+                ivars.attached_menu.borrow().as_ref().and_then(|(_, t)| t.clone())
+            }
+            LiveMenuTarget::Popup => ivars.last_menu.borrow().as_ref().map(|(_, t)| t.clone()),
+            LiveMenuTarget::None => None,
+        };
+        if let Some(menu_target) = menu_target {
+            update_open_menu(&menu_target, &items);
+            ivars.applied_gen.set(Some(menu_gen));
+        }
+    }
     if should_attach {
         let mut slot = ivars.attached_menu.borrow_mut();
         if slot.is_none() {
@@ -71,13 +92,16 @@ fn detach_attached_menu(target: &ButtonTarget) {
             menu.set_autoenables_items(false);
             crate::native_menu::set_layout_direction(&menu);
             // SAFETY: `ButtonTarget` conforms to `NSMenuDelegate` (`menuNeedsUpdate:`,
-            // `menuDidClose:`) and stays retained in `ITEMS` until `detach_attached_menu` clears it.
+            // `menuWillOpen:`, `menuDidClose:`) and stays retained in `ITEMS` until
+            // `detach_attached_menu` clears it.
             unsafe { menu.set_delegate(Some(target.as_any_object())) };
             *slot = Some((menu.clone(), None));
             drop(slot);
-            host.set_menu(Some(&menu));
+            if phase != MacMenuPhase::TrackingPopup {
+                host.set_menu(Some(&menu));
+            }
         }
-    } else if ivars.attached_menu.borrow().is_some() {
+    } else if ivars.attached_menu.borrow().is_some() && !phase.defer_attached_detach() {
         host.set_menu(None);
         detach_attached_menu(&target);
     }
@@ -143,6 +167,10 @@ fn detach_attached_menu(target: &ButtonTarget) {
 
 #[doc(hidden)] pub fn remove_item(id: u64) {
     let Some(live) = ITEMS.try_with(|map| map.borrow_mut().remove(&id)).ok().flatten() else { return };
+    let mut phase = live.target.ivars().menu_phase.get();
+    phase.reset();
+    live.target.ivars().menu_phase.set(phase);
+    live.model.lock().unwrap_or_else(|e| e.into_inner()).menu_open = false;
     detach_attached_menu(&live.target);
     let previous = live.target.ivars().last_menu.borrow_mut().take();
     if let Some((menu, _)) = previous {

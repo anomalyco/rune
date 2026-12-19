@@ -270,3 +270,14 @@ pub mod file_drop {
     #[path = "file_drop_tests.rs"]
     mod tests;
 }
+#[cfg(test)]
+#[cfg(any(target_os = "macos", test))]
+#[doc(hidden)]
+#[path = "tray"]
+pub mod macos_state {
+    #[allow(unused_imports, ambiguous_glob_reexports)]
+    pub use rune_shell::tray::macos_state::*;
+    #[cfg(test)]
+    #[path = "macos_state_tests.rs"]
+    mod tests;
+}

@@ -4,9 +4,12 @@
 //! send `TrayEvent::Menu`. With
 //! `TraySpec::menu_on_primary_click` a long-lived `NSMenu` is attached to `NSStatusItem` while
 //! the menu has items so AppKit opens it on mouse-down (`menuNeedsUpdate:` emits
-//! `TrayEvent::MenuOpened` before refilling). With `TraySpec::accept_file_drops` the status
-//! item's button registers for `NSPasteboardTypeFileURL` drops and emits one
-//! `TrayEvent::FilesDropped` per accepted local file drop without activating the app.
+//! `TrayEvent::MenuOpened` before refilling, and `menuWillOpen:` / `menuDidClose:` bracket live
+//! tracking). Calling `set_menu` while either an attached or pop-up menu is open patches matching
+//! items' title, check state, enabled flag, and key equivalent in place without closing the menu.
+//! With `TraySpec::accept_file_drops` the status item's button registers for
+//! `NSPasteboardTypeFileURL` drops and emits one `TrayEvent::FilesDropped` per accepted local
+//! file drop without activating the app.
 //! `Tray::new` must run on the main thread; `set_menu`, `set_tooltip`, `set_accessibility_label`,
 //! `set_icon`, `set_icon_name`, `set_title`, `set_highlighted`, `rect` and `Drop` may be
 //! called from any thread (AppKit calls dispatch to the main queue when off the main thread).
@@ -53,6 +56,7 @@ use menu::{MenuTarget, build_menu, clear_menu_targets, populate_menu};
 use registry::{ITEMS, LiveItem, apply_menu, live_entry, reapply_highlight, refresh_rect};
 #[doc(hidden)] pub use status_item::StatusItemHost;
 
+use super::macos_state::MacMenuPhase;
 #[cfg(any(test, feature = "test-hooks"))]
 #[allow(unused_imports)] use super::TrayError;
 use super::{Handler, MacClickAction, TrayEvent, TrayIcon, TrayItem, TraySpec, classify_mac_click};
@@ -67,6 +71,9 @@ use super::{Handler, MacClickAction, TrayEvent, TrayIcon, TrayItem, TraySpec, cl
     #[doc(hidden)] pub icon: TrayIcon,
     #[doc(hidden)] pub thickness: f64,
     #[doc(hidden)] pub menu: Vec<TrayItem>,
+    #[doc(hidden)] pub menu_gen: u64,
+    #[doc(hidden)] pub menu_open: bool,
+    #[doc(hidden)] pub menu_sync_queued: bool,
     #[doc(hidden)] pub menu_on_primary_click: bool,
     #[doc(hidden)] pub accept_file_drops: bool,
     #[doc(hidden)] pub rect: Option<[i32; 4]>,
@@ -83,6 +90,9 @@ impl Model {
             icon: spec.icon,
             thickness,
             menu: spec.menu,
+            menu_gen: 0,
+            menu_open: false,
+            menu_sync_queued: false,
             menu_on_primary_click: spec.menu_on_primary_click,
             accept_file_drops: spec.accept_file_drops,
             rect: None,
@@ -97,7 +107,8 @@ impl Model {
     #[doc(hidden)] pub id: u64,
     #[doc(hidden)] pub model: Arc<Mutex<Model>>,
     #[doc(hidden)] pub on_event: Handler,
-    #[doc(hidden)] pub showing_menu: Cell<bool>,
+    #[doc(hidden)] pub menu_phase: Cell<MacMenuPhase>,
+    #[doc(hidden)] pub applied_gen: Cell<Option<u64>>,
     #[doc(hidden)] pub last_menu: RefCell<Option<(Retained<NSMenu>, Retained<MenuTarget>)>>,
     #[doc(hidden)] pub attached_menu: RefCell<Option<(Retained<NSMenu>, Option<Retained<MenuTarget>>)>>,
 }
@@ -133,6 +144,10 @@ impl ButtonTarget {
                     unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject),
                     Imp,
                 >(button_menu_needs_update);
+                let will_open = mem::transmute::<
+                    unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject),
+                    Imp,
+                >(button_menu_will_open);
                 let did_close = mem::transmute::<
                     unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject),
                     Imp,
@@ -145,6 +160,7 @@ impl ButtonTarget {
                     button_dealloc,
                 );
                 assert!(builder.add_method(sel!(menuNeedsUpdate:), needs_update, c"v@:@"));
+                assert!(builder.add_method(sel!(menuWillOpen:), will_open, c"v@:@"));
                 assert!(builder.add_method(sel!(menuDidClose:), did_close, c"v@:@"));
                 assert!(builder.add_method(sel!(runeTrayClick:), click, c"v@:@"));
                 assert!(builder.add_method(sel!(dealloc), dealloc, c"v@:"));
@@ -209,17 +225,32 @@ impl ButtonTarget {
     target.refill_attached_menu(menu);
 }
 
+#[doc(hidden)] pub unsafe extern "C-unwind" fn button_menu_will_open(
+    this: *mut AnyObject,
+    _cmd: Sel,
+    menu: *mut AnyObject,
+) {
+    if this.is_null() || menu.is_null() || !NSThread::is_main_thread() {
+        return;
+    }
+    // SAFETY: AppKit invokes `menuWillOpen:` on a live `RuneTrayButtonTarget` and `NSMenu` on main.
+    let (target, menu) = unsafe { (&*this.cast::<ButtonTarget>(), &*menu.cast::<NSMenu>()) };
+    target.handle_menu_will_open(menu);
+}
+
 #[doc(hidden)] pub unsafe extern "C-unwind" fn button_menu_did_close(
     this: *mut AnyObject,
     _cmd: Sel,
-    _menu: *mut AnyObject,
+    menu: *mut AnyObject,
 ) {
-    if this.is_null() {
+    if this.is_null() || !NSThread::is_main_thread() {
         return;
     }
     // SAFETY: AppKit invokes `menuDidClose:` on a live `RuneTrayButtonTarget` on main.
     let target = unsafe { &*this.cast::<ButtonTarget>() };
-    target.handle_menu_did_close();
+    // SAFETY: `menu` is null or a live `NSMenu` passed by AppKit.
+    let menu = unsafe { menu.cast::<NSMenu>().as_ref() };
+    target.handle_menu_did_close(menu);
 }
 
 #[doc(hidden)] pub unsafe extern "C-unwind" fn button_click(
@@ -251,10 +282,30 @@ impl ButtonTarget {
     }
 }
 
-#[doc(hidden)] pub struct ShowingMenuGuard<'a>(#[doc(hidden)] pub &'a Cell<bool>);
-impl Drop for ShowingMenuGuard<'_> {
+struct PopupMenuGuard<'a> {
+    phase: &'a Cell<MacMenuPhase>,
+    model: &'a Mutex<Model>,
+}
+impl Drop for PopupMenuGuard<'_> {
     fn drop(&mut self) {
-        self.0.set(false);
+        let mut phase = self.phase.get();
+        phase.end_popup();
+        self.phase.set(phase);
+        self.model.lock().unwrap_or_else(|e| e.into_inner()).menu_open = phase.is_tracking();
+    }
+}
+
+struct RefillAttachedGuard<'a> {
+    target: &'a ButtonTarget,
+}
+impl Drop for RefillAttachedGuard<'_> {
+    fn drop(&mut self) {
+        let ivars = self.target.ivars();
+        let still_attached = ivars.attached_menu.borrow().is_some();
+        let mut phase = ivars.menu_phase.get();
+        phase.end_refill_attached(still_attached);
+        ivars.menu_phase.set(phase);
+        ivars.model.lock().unwrap_or_else(|e| e.into_inner()).menu_open = phase.is_tracking();
     }
 }
 
@@ -264,7 +315,7 @@ impl ButtonTarget {
         // tray removes it there, so keep it alive until the click returns.
         let _keep = self.retain();
         let ivars = self.ivars();
-        if ivars.showing_menu.get() {
+        if ivars.menu_phase.get().blocks_click() {
             return;
         }
         let (id, model, on_event) = (ivars.id, ivars.model.clone(), ivars.on_event.clone());
@@ -275,22 +326,48 @@ impl ButtonTarget {
             }
             MacClickAction::ShowMenu => {
                 let _ = refresh_rect(id);
-                ivars.showing_menu.set(true);
-                let _guard = ShowingMenuGuard(&ivars.showing_menu);
-                dispatch_event(&on_event, TrayEvent::MenuOpened);
-                let items = model.lock().unwrap_or_else(|e| e.into_inner()).menu.clone();
-                if !items.is_empty()
-                    && let Some((host, _)) = live_entry(id)
+                let mut phase = ivars.menu_phase.get();
+                if !phase.begin_prepare_popup() {
+                    return;
+                }
+                ivars.menu_phase.set(phase);
+                let mut did_pop_up = false;
                 {
-                    let (menu, menu_target) = build_menu(&items, on_event.clone());
-                    let previous =
-                        ivars.last_menu.borrow_mut().replace((menu.clone(), menu_target));
-                    if let Some((old_menu, _)) = previous {
-                        clear_menu_targets(&old_menu);
+                    let _guard = PopupMenuGuard { phase: &ivars.menu_phase, model: &model };
+                    dispatch_event(&on_event, TrayEvent::MenuOpened);
+                    let (items, menu_gen) = {
+                        let mut m = model.lock().unwrap_or_else(|e| e.into_inner());
+                        let items = m.menu.clone();
+                        // Publish `menu_open` before unlocking so any concurrent background
+                        // `set_menu` after this snapshot posts a main-queue sync.
+                        if !items.is_empty() {
+                            m.menu_open = true;
+                        }
+                        (items, m.menu_gen)
+                    };
+                    if !items.is_empty()
+                        && let Some((host, _)) = live_entry(id)
+                    {
+                        let (menu, menu_target) = build_menu(&items, on_event.clone());
+                        let previous =
+                            ivars.last_menu.borrow_mut().replace((menu.clone(), menu_target));
+                        if let Some((old_menu, _)) = previous {
+                            clear_menu_targets(&old_menu);
+                        }
+                        ivars.applied_gen.set(Some(menu_gen));
+                        let mut phase = ivars.menu_phase.get();
+                        phase.begin_tracking_popup();
+                        ivars.menu_phase.set(phase);
+                        // Catch any `set_menu` that raced between reading `items` and tracking.
+                        apply_menu(id);
+                        did_pop_up = true;
+                        host.pop_up_menu(&menu);
                     }
-                    host.pop_up_menu(&menu);
-                    // `pop_up_menu` clears `NSStatusItem.menu` after tracking; restore any
-                    // attached menu that `set_menu` installed during `MenuOpened` or a pick.
+                }
+                if did_pop_up {
+                    // Phase is now `Idle`: apply any attach/detach deferred while tracking, then
+                    // restore any attached menu `pop_up_menu` cleared from `NSStatusItem`.
+                    apply_menu(id);
                     let attached = ivars.attached_menu.borrow().as_ref().map(|(m, _)| m.clone());
                     if let Some(attached) = attached
                         && let Some((host, _)) = live_entry(id)
@@ -311,9 +388,6 @@ impl ButtonTarget {
     #[doc(hidden)] pub fn refill_attached_menu(&self, menu: &NSMenu) {
         let _keep = self.retain();
         let ivars = self.ivars();
-        if ivars.showing_menu.get() {
-            return;
-        }
         let is_attached = || {
             ivars
                 .attached_menu
@@ -324,17 +398,30 @@ impl ButtonTarget {
         if !is_attached() {
             return;
         }
+        let mut phase = ivars.menu_phase.get();
+        if !phase.begin_refill_attached() {
+            return;
+        }
+        ivars.menu_phase.set(phase);
+        let _guard = RefillAttachedGuard { target: self };
         let _ = refresh_rect(ivars.id);
-        ivars.showing_menu.set(true);
-        let _guard = ShowingMenuGuard(&ivars.showing_menu);
         let on_event = ivars.on_event.clone();
         dispatch_event(&on_event, TrayEvent::MenuOpened);
         clear_menu_targets(menu);
         menu.remove_all_items();
+        let old_target = {
+            let mut slot = ivars.attached_menu.borrow_mut();
+            slot.as_mut().and_then(|(_, target_slot)| target_slot.take())
+        };
+        drop(old_target);
+        ivars.applied_gen.set(None);
         if !is_attached() {
             return;
         }
-        let items = ivars.model.lock().unwrap_or_else(|e| e.into_inner()).menu.clone();
+        let (items, menu_gen) = {
+            let m = ivars.model.lock().unwrap_or_else(|e| e.into_inner());
+            (m.menu.clone(), m.menu_gen)
+        };
         if items.is_empty() {
             return;
         }
@@ -345,12 +432,55 @@ impl ButtonTarget {
                 std::mem::swap(target_slot, &mut menu_target);
             }
         }
+        ivars.applied_gen.set(Some(menu_gen));
         drop(menu_target);
     }
 
-    #[doc(hidden)] pub fn handle_menu_did_close(&self) {
+    #[doc(hidden)] pub fn handle_menu_will_open(&self, menu: &NSMenu) {
         let _keep = self.retain();
         let ivars = self.ivars();
+        let is_attached = ivars
+            .attached_menu
+            .borrow()
+            .as_ref()
+            .is_some_and(|(attached, _)| ptr::eq(attached.as_ptr(), menu.as_ptr()));
+        if !is_attached {
+            return;
+        }
+        let mut phase = ivars.menu_phase.get();
+        phase.attached_will_open();
+        ivars.menu_phase.set(phase);
+        let needs_sync = {
+            let mut m = ivars.model.lock().unwrap_or_else(|e| e.into_inner());
+            m.menu_open = phase.is_tracking();
+            ivars.applied_gen.get() != Some(m.menu_gen)
+        };
+        if needs_sync {
+            apply_menu(ivars.id);
+        }
+    }
+
+    #[doc(hidden)] pub fn handle_menu_did_close(&self, menu: Option<&NSMenu>) {
+        let _keep = self.retain();
+        let ivars = self.ivars();
+        let matches_attached = menu.is_none_or(|m| {
+            ivars
+                .attached_menu
+                .borrow()
+                .as_ref()
+                .is_some_and(|(attached, _)| ptr::eq(attached.as_ptr(), m.as_ptr()))
+        });
+        if matches_attached {
+            let mut phase = ivars.menu_phase.get();
+            let was_tracking = phase.attached_did_close();
+            ivars.menu_phase.set(phase);
+            if was_tracking {
+                ivars.model.lock().unwrap_or_else(|e| e.into_inner()).menu_open =
+                    phase.is_tracking();
+                // Flush any detach deferred while the menu was tracking.
+                apply_menu(ivars.id);
+            }
+        }
         let highlighted = ivars.model.lock().unwrap_or_else(|e| e.into_inner()).highlighted;
         let id = ivars.id;
         if highlighted && let Some((host, _)) = live_entry(id) {
@@ -393,7 +523,8 @@ impl ButtonTarget {
         id,
         model,
         on_event,
-        showing_menu: Cell::new(false),
+        menu_phase: Cell::new(MacMenuPhase::Idle),
+        applied_gen: Cell::new(None),
         last_menu: RefCell::new(None),
         attached_menu: RefCell::new(None),
     })

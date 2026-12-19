@@ -6,7 +6,7 @@
 
 #![allow(unsafe_code)]
 
-use std::cell::UnsafeCell;
+use std::cell::{OnceCell, RefCell, UnsafeCell};
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::marker::{PhantomData, PhantomPinned};
@@ -22,6 +22,7 @@ use rune_objc::{
     autoreleasepool, class, ivar_ptr_mut, msg_send, msg_send_super, register_once, sel,
 };
 
+use super::super::macos_state::{OpenLeafState, collect_open_leaves, diff_open_leaves};
 use super::super::{
     Handler, MAX_SUBMENU_DEPTH, ResolvedTrayItem, TrayBitmapRef, TrayError, TrayEvent, TrayIcon,
     TrayItem, macos_resolved_point_size, premultiply_rgba,
@@ -29,13 +30,9 @@ use super::super::{
 use super::dispatch_event;
 use crate::Shortcut;
 
-#[doc(hidden)] pub struct MenuEntry {
-    #[doc(hidden)] pub id: String,
-    #[doc(hidden)] pub enabled: bool,
-}
-
 #[doc(hidden)] pub struct MenuIvars {
-    #[doc(hidden)] pub entries: Vec<MenuEntry>,
+    #[doc(hidden)] pub entries: RefCell<Vec<OpenLeafState>>,
+    #[doc(hidden)] pub ns_items: OnceCell<Vec<Retained<NSMenuItem>>>,
     #[doc(hidden)] pub on_event: Handler,
 }
 
@@ -132,13 +129,16 @@ impl MenuTarget {
     // alive until the pick returns.
     let _keep = target.retain();
     let tag = sender.tag();
-    let picked = usize::try_from(tag)
-        .ok()
-        .and_then(|i| target.ivars().entries.get(i))
-        .filter(|entry| entry.enabled)
-        .map(|entry| entry.id.clone());
+    let (picked, on_event) = {
+        let entries = target.ivars().entries.borrow();
+        let picked = usize::try_from(tag)
+            .ok()
+            .and_then(|i| entries.get(i))
+            .filter(|entry| entry.enabled)
+            .map(|entry| entry.id.clone());
+        (picked, target.ivars().on_event.clone())
+    };
     if let Some(id) = picked {
-        let on_event = target.ivars().on_event.clone();
         dispatch_event(&on_event, TrayEvent::Menu(id));
     }
 }
@@ -276,28 +276,6 @@ impl MenuTarget {
     })
 }
 
-#[doc(hidden)] pub fn collect_menu_entries(
-    items: &[TrayItem],
-    depth: usize,
-    ancestors_enabled: bool,
-    entries: &mut Vec<MenuEntry>,
-) {
-    for item in items {
-        match item.resolve() {
-            ResolvedTrayItem::Action { id, enabled, .. }
-            | ResolvedTrayItem::Check { id, enabled, .. } => {
-                entries.push(MenuEntry { id: id.to_owned(), enabled: ancestors_enabled && enabled });
-            }
-            ResolvedTrayItem::Submenu { enabled, items: children, .. } => {
-                if depth < MAX_SUBMENU_DEPTH {
-                    collect_menu_entries(children, depth + 1, ancestors_enabled && enabled, entries);
-                }
-            }
-            ResolvedTrayItem::Separator => {}
-        }
-    }
-}
-
 #[doc(hidden)] pub fn add_menu_items(
     menu: &NSMenu,
     items: &[TrayItem],
@@ -305,6 +283,7 @@ impl MenuTarget {
     ancestors_enabled: bool,
     target_obj: &AnyObject,
     tag: &mut isize,
+    ns_items: &mut Vec<Retained<NSMenuItem>>,
 ) {
     menu.set_autoenables_items(false);
     crate::native_menu::set_layout_direction(menu);
@@ -315,6 +294,7 @@ impl MenuTarget {
                 let ns_item = make_menu_item(label, effective, None, shortcut, target_obj, *tag);
                 *tag += 1;
                 menu.add_item(&ns_item);
+                ns_items.push(ns_item);
             }
             ResolvedTrayItem::Check { label, enabled, checked, shortcut, .. } => {
                 let effective = ancestors_enabled && enabled;
@@ -322,6 +302,7 @@ impl MenuTarget {
                     make_menu_item(label, effective, Some(checked), shortcut, target_obj, *tag);
                 *tag += 1;
                 menu.add_item(&ns_item);
+                ns_items.push(ns_item);
             }
             ResolvedTrayItem::Submenu { label, enabled, items: children } => {
                 let effective = ancestors_enabled && enabled;
@@ -330,7 +311,15 @@ impl MenuTarget {
                 let submenu = unsafe { NSMenu::new() };
                 submenu.set_title(&title);
                 if depth < MAX_SUBMENU_DEPTH {
-                    add_menu_items(&submenu, children, depth + 1, effective, target_obj, tag);
+                    add_menu_items(
+                        &submenu,
+                        children,
+                        depth + 1,
+                        effective,
+                        target_obj,
+                        tag,
+                        ns_items,
+                    );
                 } else {
                     submenu.set_autoenables_items(false);
                     crate::native_menu::set_layout_direction(&submenu);
@@ -356,12 +345,53 @@ impl MenuTarget {
     items: &[TrayItem],
     on_event: Handler,
 ) -> Retained<MenuTarget> {
-    let mut entries = Vec::new();
-    collect_menu_entries(items, 0, true, &mut entries);
-    let target = MenuTarget::new(MenuIvars { entries, on_event });
+    let entries = collect_open_leaves(items);
+    let mut ns_items = Vec::with_capacity(entries.len());
+    let target = MenuTarget::new(MenuIvars {
+        entries: RefCell::new(entries),
+        ns_items: OnceCell::new(),
+        on_event,
+    });
     let mut tag = 0isize;
-    add_menu_items(menu, items, 0, true, target.as_any_object(), &mut tag);
+    add_menu_items(menu, items, 0, true, target.as_any_object(), &mut tag, &mut ns_items);
+    debug_assert_eq!(ns_items.len(), target.ivars().entries.borrow().len());
+    assert!(
+        target.ivars().ns_items.set(ns_items).is_ok(),
+        "MenuIvars::ns_items already initialized"
+    );
     target
+}
+
+/// Applies matching leaf updates from `items` to an open `NSMenu` via its `MenuTarget`.
+/// Returns how many `NSMenuItem`s were mutated.
+#[doc(hidden)] pub fn update_open_menu(target: &MenuTarget, items: &[TrayItem]) -> usize {
+    let patches = {
+        let mut entries = target.ivars().entries.borrow_mut();
+        diff_open_leaves(&mut entries, items)
+    };
+    let Some(ns_items) = target.ivars().ns_items.get() else {
+        return 0;
+    };
+    let mut updated = 0;
+    for patch in patches {
+        let Some(ns_item) = ns_items.get(patch.index) else {
+            continue;
+        };
+        if let Some(label) = patch.label {
+            ns_item.set_title(&NSString::from_str(&label));
+        }
+        if let Some(enabled) = patch.enabled {
+            ns_item.set_enabled(enabled);
+        }
+        if let Some(checked) = patch.checked {
+            ns_item.set_state(if checked { 1 } else { 0 });
+        }
+        if let Some(shortcut) = patch.shortcut {
+            crate::native_menu::set_key_equivalent(ns_item, shortcut.as_ref());
+        }
+        updated += 1;
+    }
+    updated
 }
 
 #[doc(hidden)] pub fn build_menu(

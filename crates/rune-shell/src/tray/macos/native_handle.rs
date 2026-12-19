@@ -7,6 +7,7 @@ use rune_objc::app_kit::NSStatusBar;
 use rune_objc::foundation::NSThread;
 use rune_objc::msg_send;
 
+use super::super::macos_state::{MenuSyncPlan, plan_menu_sync};
 use super::super::{Handler, TrayError, TrayIcon, TrayItem, TraySpec};
 use super::menu::{make_image, validate_icon_layout};
 use super::registry::{
@@ -43,23 +44,29 @@ impl Native {
     }
 
     #[doc(hidden)] pub fn set_menu(&self, menu: Vec<TrayItem>) {
-        let should_sync = {
+        let is_main = NSThread::is_main_thread();
+        let plan = {
             let mut m = self.model.lock().unwrap_or_else(|e| e.into_inner());
             m.menu = menu;
-            m.menu_on_primary_click
+            m.menu_gen = m.menu_gen.wrapping_add(1);
+            plan_menu_sync(
+                m.menu_on_primary_click,
+                m.menu_open,
+                is_main,
+                &mut m.menu_sync_queued,
+            )
         };
-        if !should_sync {
-            return;
-        }
         let id = self.id;
-        if NSThread::is_main_thread() {
-            apply_menu(id);
-        } else {
-            crate::platform::main_queue::on_main(move || {
-                if NSThread::is_main_thread() {
-                    apply_menu(id);
-                }
-            });
+        match plan {
+            MenuSyncPlan::None => {}
+            MenuSyncPlan::RunNow => apply_menu(id),
+            MenuSyncPlan::PostToMain => {
+                crate::platform::main_queue::on_main(move || {
+                    if NSThread::is_main_thread() {
+                        apply_menu(id);
+                    }
+                });
+            }
         }
     }
 

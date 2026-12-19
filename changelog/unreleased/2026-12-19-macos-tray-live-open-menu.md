@@ -1,0 +1,1 @@
+- **Live macOS tray menu updates**: calling `Tray::set_menu` while a macOS tray menu is open now updates matching items' title, check state, enabled flag, and key equivalent in place without waiting for the next open (Fixes #10215).
