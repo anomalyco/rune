@@ -402,7 +402,7 @@ fn hit_window(state: &State, hwnd: HWND, point: POINT) -> HitWindow {
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
         (GetDpiForWindow(hwnd), IsZoomed(hwnd) != 0, style & WS_THICKFRAME != 0)
     };
-    HitWindow { caption: state.caption(hwnd), width: client_size(hwnd).0, dpi, edge: frame_thickness(dpi), zoomed, resizable, point }
+    HitWindow { caption: state.caption(hwnd), width: client_size(hwnd).0, dpi, edge: top_resize_thickness(dpi), zoomed, resizable, point }
 }
 
 /// What a point in client pixels hits: the top resize edge, a caption button, a `.window_drag()` region, or the client.
@@ -480,11 +480,20 @@ fn caption_hit(state: &State, hwnd: HWND, point: POINT) -> Option<CaptionButton>
     button_at(&state.caption(hwnd), client_size(hwnd).0, dpi, point)
 }
 
-/// The sizing border's thickness: the top resize edge, and how far a maximized window's top
-/// hangs off the display.
+/// The sizing border's full thickness (`SM_CYFRAME + SM_CXPADDEDBORDER`), used for how far a
+/// maximized window's top hangs off the display.
 #[doc(hidden)] pub fn frame_thickness(dpi: u32) -> i32 {
     // SAFETY: reads system metrics.
     unsafe { GetSystemMetricsForDpi(SM_CYFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi) }
+}
+
+/// The top resize band inside a restored custom frame's client area: `SM_CYFRAME` (4 px at
+/// 96 DPI), omitting `SM_CXPADDEDBORDER` so compact 36 pt titlebars keep `y >= 4 pt` reachable
+/// for 28 pt controls and caption buttons while preserving a top resize edge. Maximized windows
+/// still inset by [`frame_thickness`].
+#[doc(hidden)] pub fn top_resize_thickness(dpi: u32) -> i32 {
+    // SAFETY: reads system metrics.
+    unsafe { GetSystemMetricsForDpi(SM_CYFRAME, dpi) }.max(1)
 }
 
 /// What a restored custom frame adds around its client area given the standard frame's
