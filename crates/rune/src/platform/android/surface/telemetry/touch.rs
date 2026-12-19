@@ -175,8 +175,44 @@ pub(crate) fn deliver_sync_touch_present(
     }
 }
 
+/// Returns `true` when a shared swapchain coordinator holds unresolved pending entries and the
+/// caller may safely harvest `vkGetPastPresentationTimingGOOGLE` (no active offloaded present).
+#[inline]
+pub(crate) fn should_harvest_display_timings(
+    shared_slot: &Option<SharedDisplayTimingHandle>,
+    can_harvest: bool,
+) -> bool {
+    can_harvest
+        && shared_slot
+            .as_ref()
+            .is_some_and(|shared| shared.borrow().has_tracker_pending())
+}
+
+/// Harvests unresolved `VK_GOOGLE_display_timing` entries from `surface` without invoking
+/// callbacks. Called on unobserved frames after `wait_present()` completes (before
+/// `submit_and_present` can launch the next offloaded present) so continuously offloading
+/// unobserved pages never starve pending sibling-page timings.
+#[cfg(target_os = "android")]
+pub(crate) fn harvest_pending_display_timings(
+    shared_slot: &Option<SharedDisplayTimingHandle>,
+    can_harvest: bool,
+    surface: Option<&rune_gpu::Surface<'_>>,
+) {
+    if !should_harvest_display_timings(shared_slot, can_harvest) {
+        return;
+    }
+    if let (Some(shared), Some(surface)) = (shared_slot.as_ref(), surface) {
+        let swap_gen = crate::window::surface_generation(surface);
+        shared.borrow_mut().harvest(surface, swap_gen);
+    }
+}
+
 /// Resets per-frame draw stats and arms `VK_GOOGLE_display_timing` on the shared swapchain when an
 /// observer session is active on a live Vulkan swapchain advertising the extension.
+///
+/// When the active page is unobserved, still harvests any pending sibling-page timings now that
+/// `wait_present()` has finished in `acquire()`, so `settle()` can deliver them even when this
+/// frame offloads presentation.
 #[cfg(target_os = "android")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn begin_observed_draw(
@@ -189,7 +225,10 @@ pub(crate) fn begin_observed_draw(
     gpu_telemetry: &mut Option<Box<AndroidGpuTelemetry>>,
     shared_slot: &mut Option<SharedDisplayTimingHandle>,
 ) -> Option<u32> {
-    let (session, frame_seq) = reports.obs_session()?;
+    let Some((session, frame_seq)) = reports.obs_session() else {
+        harvest_pending_display_timings(shared_slot, is_vulkan && !gpu_lost, surface);
+        return None;
+    };
     renderer.reset_frame_draw_stats();
     if is_vulkan
         && !gpu_lost
@@ -205,6 +244,7 @@ pub(crate) fn begin_observed_draw(
             surface,
             swap_gen,
             session.observer_id,
+            session.epoch,
             || reports.observation_slot(),
             frame_seq,
             obs_target,
@@ -213,8 +253,8 @@ pub(crate) fn begin_observed_draw(
     None
 }
 
-/// Harvests and delivers completed display timings for all owners on the shared swapchain when any
-/// entry is pending (zero work when no page has armed display timing).
+/// Harvests unresolved timings (when `can_harvest` is true) and delivers all ready display timings
+/// for all owners on the shared swapchain (zero work when nothing is pending or buffered).
 #[cfg(target_os = "android")]
 pub(crate) fn harvest_and_deliver_display_timings(
     shared_slot: &Option<SharedDisplayTimingHandle>,
@@ -226,9 +266,6 @@ pub(crate) fn harvest_and_deliver_display_timings(
     if !shared.borrow().has_pending() {
         return None;
     }
-    if can_harvest && let Some(surface) = surface {
-        let swap_gen = crate::window::surface_generation(surface);
-        shared.borrow_mut().harvest(surface, swap_gen);
-    }
+    harvest_pending_display_timings(shared_slot, can_harvest, surface);
     SharedDisplayTiming::deliver_all(shared, defer)
 }

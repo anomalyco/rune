@@ -22,13 +22,14 @@ pub(crate) use self::display_timing::{
     flush_shared_display_timing,
 };
 #[cfg(target_os = "android")]
-pub(crate) use self::touch::{begin_observed_draw, harvest_and_deliver_display_timings};
+pub(crate) use self::touch::{begin_observed_draw, harvest_and_deliver_display_timings, harvest_pending_display_timings};
 #[cfg_attr(not(any(feature = "cpu-boot", test)), allow(unused_imports))]
 pub(crate) use self::touch::deliver_touch_drawn_unavailable;
 #[allow(unused_imports)]
 pub(crate) use self::touch::{
     clear_touch_latency, deliver_sync_touch_present, deliver_touch_skipped,
-    deliver_touch_unchanged, latch_touch_latency, monotonic_now_ns, stage_touch_drawn,
+    deliver_touch_unchanged, latch_touch_latency, monotonic_now_ns,
+    should_harvest_display_timings, stage_touch_drawn,
 };
 
 #[cfg(target_os = "android")]

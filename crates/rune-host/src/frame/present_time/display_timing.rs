@@ -32,6 +32,7 @@ const MAX_CLOCK_SKEW_NS: u64 = 60_000_000_000;
 struct PendingPresent {
     present_id: u32,
     owner_id: u64,
+    gate_epoch: u64,
     frame_seq: u64,
     target_ns: Option<u64>,
     submitted_ns: u64,
@@ -164,7 +165,7 @@ impl DisplayTimingTracker {
     }
 
     /// Allocates the next non-zero wrapping `presentID` (`1..=u32::MAX`) unique across all owners
-    /// sharing this swapchain, and records its correlation to `(owner_id, frame_seq)`, optional
+    /// sharing this swapchain, and records its correlation to `(owner_id, gate_epoch, frame_seq)`,
     /// paced `target` instant, and `submitted_ns` (`now_ns`).
     ///
     /// If overwriting the 16-slot ring evicts an unresolved pending entry with attached touch
@@ -173,6 +174,7 @@ impl DisplayTimingTracker {
     pub fn alloc_and_record(
         &mut self,
         owner_id: u64,
+        gate_epoch: u64,
         frame_seq: u64,
         target: Option<Instant>,
         now: Instant,
@@ -188,6 +190,7 @@ impl DisplayTimingTracker {
             .replace(PendingPresent {
                 present_id: id,
                 owner_id,
+                gate_epoch,
                 frame_seq,
                 target_ns,
                 submitted_ns: now_ns,
@@ -238,7 +241,8 @@ impl DisplayTimingTracker {
             .find_map(|slot| slot.take_if(|entry| entry.present_id == present_id))
     }
 
-    /// Correlates drained `samples` against pending frames and invokes `deliver(owner_id, sample)`
+    /// Correlates drained `samples` against pending frames and invokes
+    /// `deliver(owner_id, gate_epoch, sample)`
     /// for each valid actual presentation timestamp and `deliver_touch(owner_id, resolved)` for
     /// each resolved or unavailable touch-tracked frame.
     ///
@@ -253,7 +257,7 @@ impl DisplayTimingTracker {
         &mut self,
         samples: &[PastPresentationTiming],
         now_ns: u64,
-        mut deliver: impl FnMut(u64, CompletedPresentTime),
+        mut deliver: impl FnMut(u64, u64, CompletedPresentTime),
         mut deliver_touch: impl FnMut(u64, ResolvedTouchPresent),
     ) {
         for sample in samples {
@@ -294,6 +298,7 @@ impl DisplayTimingTracker {
             });
             deliver(
                 entry.owner_id,
+                entry.gate_epoch,
                 CompletedPresentTime {
                     seq: entry.frame_seq,
                     present_dt_us,

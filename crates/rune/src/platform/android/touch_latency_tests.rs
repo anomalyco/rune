@@ -22,7 +22,8 @@ use crate::frame::stage::{
 use crate::platform::android::stack::PageStack;
 use crate::platform::android::surface::telemetry::{
     AndroidGpuTelemetry, SharedDisplayTiming, deliver_sync_touch_present, deliver_touch_skipped,
-    deliver_touch_unchanged, flush_shared_display_timing, latch_touch_latency, stage_touch_drawn,
+    deliver_touch_unchanged, flush_shared_display_timing, latch_touch_latency,
+    should_harvest_display_timings, stage_touch_drawn,
 };
 use crate::platform::android::touch::DecodedAndroidTouch;
 use crate::runtime::Waker;
@@ -131,7 +132,7 @@ fn display_timing_touch_presented_discarded_unavailable_and_post_idle_harvest() 
 
     // 1. Post-idle > 60 s harvest: valid `actual` close to `submitted_ns` is accepted.
     let (id_idle, evicted) =
-        tracker.alloc_and_record(1, 1, Some(now + Duration::from_millis(8)), now, t0_ns);
+        tracker.alloc_and_record(1, 0, 1, Some(now + Duration::from_millis(8)), now, t0_ns);
     assert!(evicted.is_none());
     // Wrong owner cannot attach touch metadata to owner 1's `present_id`.
     assert!(!tracker.attach_touch(2, id_idle, pending(1, 0, 1, t0_ns, t0_ns - 1_000)));
@@ -143,7 +144,7 @@ fn display_timing_touch_presented_discarded_unavailable_and_post_idle_harvest() 
     tracker.ingest(
         &[sample(id_idle, actual_idle)],
         t0_ns + 120_000_000_000,
-        |owner, pt| pts.push((owner, pt)),
+        |owner, _ep, pt| pts.push((owner, pt)),
         |owner, tp| touches.push((owner, tp)),
     );
     assert_eq!(
@@ -174,9 +175,9 @@ fn display_timing_touch_presented_discarded_unavailable_and_post_idle_harvest() 
     );
 
     // 2. Unavailable on `actual == 0`, > 60 s skew from `submitted_ns`, and > 60 s ahead of `now_ns`.
-    let (id_zero, _) = tracker.alloc_and_record(1, 2, None, now, t0_ns);
-    let (id_skew, _) = tracker.alloc_and_record(2, 3, None, now, t0_ns);
-    let (id_future, _) = tracker.alloc_and_record(1, 4, None, now, t0_ns + 100_000_000_000);
+    let (id_zero, _) = tracker.alloc_and_record(1, 0, 2, None, now, t0_ns);
+    let (id_skew, _) = tracker.alloc_and_record(2, 0, 3, None, now, t0_ns);
+    let (id_future, _) = tracker.alloc_and_record(1, 0, 4, None, now, t0_ns + 100_000_000_000);
     assert!(tracker.attach_touch(1, id_zero, pending(2, 0, 1, t0_ns, t0_ns - 1_000)));
     assert!(tracker.attach_touch(2, id_skew, pending(3, 5, 3, t0_ns, t0_ns - 1_000)));
     assert!(tracker.attach_touch(
@@ -193,7 +194,7 @@ fn display_timing_touch_presented_discarded_unavailable_and_post_idle_harvest() 
             sample(id_future, t0_ns + 100_001_000_000),
         ],
         t0_ns + 1_000_000,
-        |o, pt| pts.push((o, pt)),
+        |o, _ep, pt| pts.push((o, pt)),
         |o, tp| touches.push((o, tp)),
     );
     assert!(pts.is_empty());
@@ -229,7 +230,7 @@ fn display_timing_touch_presented_discarded_unavailable_and_post_idle_harvest() 
         let seq = 10 + i as u64;
         let owner = if i == 0 || i == 15 { 10 } else { 20 };
         let (id, ev) =
-            tracker.alloc_and_record(owner, seq, None, now, t0_ns + (i as u64) * 8_000_000);
+            tracker.alloc_and_record(owner, 0, seq, None, now, t0_ns + (i as u64) * 8_000_000);
         assert!(ev.is_none());
         if i == 0 || i == 1 || i == 15 {
             assert!(tracker.attach_touch(
@@ -239,7 +240,7 @@ fn display_timing_touch_presented_discarded_unavailable_and_post_idle_harvest() 
             ));
         }
     }
-    let (_id17, ev17) = tracker.alloc_and_record(20, 26, None, now, t0_ns + 200_000_000);
+    let (_id17, ev17) = tracker.alloc_and_record(20, 0, 26, None, now, t0_ns + 200_000_000);
     assert_eq!(
         ev17,
         Some((
@@ -293,6 +294,7 @@ fn shared_display_timing_isolates_pages_routes_evictions_and_flushes_per_owner()
         .record_present_submitted(
             1,
             owner_a,
+            ep_a,
             || reports_a.observation_slot(),
             0,
             None,
@@ -305,6 +307,7 @@ fn shared_display_timing_isolates_pages_routes_evictions_and_flushes_per_owner()
         .record_present_submitted(
             1,
             owner_b,
+            ep_b,
             || reports_b.observation_slot(),
             0,
             None,
@@ -360,6 +363,7 @@ fn shared_display_timing_isolates_pages_routes_evictions_and_flushes_per_owner()
         .record_present_submitted(
             1,
             owner_a,
+            ep_a,
             || reports_a.observation_slot(),
             1,
             None,
@@ -372,6 +376,7 @@ fn shared_display_timing_isolates_pages_routes_evictions_and_flushes_per_owner()
         .record_present_submitted(
             1,
             owner_b,
+            ep_b,
             || reports_b.observation_slot(),
             1,
             None,
@@ -414,6 +419,7 @@ fn shared_display_timing_isolates_pages_routes_evictions_and_flushes_per_owner()
         .record_present_submitted(
             1,
             owner_a,
+            ep_a,
             || reports_a.observation_slot(),
             2,
             None,
@@ -426,6 +432,7 @@ fn shared_display_timing_isolates_pages_routes_evictions_and_flushes_per_owner()
         .record_present_submitted(
             1,
             owner_b,
+            ep_b,
             || reports_b.observation_slot(),
             2,
             None,
@@ -462,6 +469,7 @@ fn shared_display_timing_isolates_pages_routes_evictions_and_flushes_per_owner()
         .record_present_submitted(
             2,
             owner_a,
+            ep_a,
             || reports_a.observation_slot(),
             3,
             None,
@@ -474,6 +482,7 @@ fn shared_display_timing_isolates_pages_routes_evictions_and_flushes_per_owner()
         .record_present_submitted(
             2,
             owner_b,
+            ep_b,
             || reports_b.observation_slot(),
             3,
             None,
@@ -509,6 +518,7 @@ fn shared_display_timing_isolates_pages_routes_evictions_and_flushes_per_owner()
         .record_present_submitted(
             3,
             owner_a,
+            ep_a2,
             || reports_a.observation_slot(),
             10,
             None,
@@ -527,6 +537,7 @@ fn shared_display_timing_isolates_pages_routes_evictions_and_flushes_per_owner()
             .record_present_submitted(
                 3,
                 owner_b,
+                ep_b,
                 || reports_b.observation_slot(),
                 100 + i as u64,
                 None,
@@ -782,4 +793,98 @@ fn rune_view_kotlin_and_jni_touch_signature_stay_in_sync() {
     assert!(view_src.contains("timeNs: Long,"));
     assert!(jni_touch_src.contains("c\"(IIIIIFFFFFFFJJ)V\""));
     assert!(jni_touch_src.contains("time_ns: jlong,"));
+}
+
+#[test]
+fn presented_time_suppresses_stale_epoch_and_unobserved_offload_harvest_predicate() {
+    let gate_a = FrameGate::new(true);
+    let ep_a0 = gate_a.state().1;
+    let (_obs_a, reports_a, owner_a, log_a) = make_reports(&gate_a, "page-a");
+    let now = crate::time::now();
+    let t0_ns = 12_000_000_000u64;
+
+    // 1. `should_harvest_display_timings` is false until a pending entry exists, and false once
+    //    ingested into ready buffers (while `has_pending` stays true so offloaded settle delivers).
+    let mut slot_opt = None;
+    assert!(!should_harvest_display_timings(&slot_opt, true));
+    let shared = SharedDisplayTiming::new_handle();
+    slot_opt = Some(Rc::clone(&shared));
+    assert!(!should_harvest_display_timings(&slot_opt, true));
+
+    let id_stale = shared
+        .borrow_mut()
+        .record_present_submitted(
+            1,
+            owner_a,
+            ep_a0,
+            || reports_a.observation_slot(),
+            0,
+            None,
+            now,
+            t0_ns,
+        )
+        .unwrap();
+    assert!(should_harvest_display_timings(&slot_opt, true));
+    assert!(!should_harvest_display_timings(&slot_opt, false));
+
+    // 2. Rotate `gate_a` (off -> on) before delivering: stale `PresentedTime` MUST be suppressed!
+    shared
+        .borrow_mut()
+        .ingest(&[sample(id_stale, t0_ns + 5_000_000)], t0_ns + 5_000_000);
+    assert!(!should_harvest_display_timings(&slot_opt, true));
+    assert!(shared.borrow().has_pending());
+    gate_a.set_enabled(false);
+    gate_a.set_enabled(true);
+    let ep_a1 = gate_a.state().1;
+    assert_ne!(ep_a0, ep_a1);
+    let _ = SharedDisplayTiming::deliver_all(&shared, None);
+    assert!(
+        log_a.borrow().is_empty(),
+        "stale PresentedTime must not cross gate epoch rotation"
+    );
+
+    // 3. Rotating `gate_a` before ingest also suppresses stale `PresentedTime`, while a fresh
+    //    present recorded at `ep_a1` is delivered cleanly.
+    let id_stale2 = shared
+        .borrow_mut()
+        .record_present_submitted(
+            1,
+            owner_a,
+            ep_a0,
+            || reports_a.observation_slot(),
+            1,
+            None,
+            now,
+            t0_ns + 8_000_000,
+        )
+        .unwrap();
+    let id_fresh = shared
+        .borrow_mut()
+        .record_present_submitted(
+            1,
+            owner_a,
+            ep_a1,
+            || reports_a.observation_slot(),
+            2,
+            None,
+            now,
+            t0_ns + 16_000_000,
+        )
+        .unwrap();
+    shared.borrow_mut().ingest(
+        &[
+            sample(id_stale2, t0_ns + 12_000_000),
+            sample(id_fresh, t0_ns + 20_000_000),
+        ],
+        t0_ns + 21_000_000,
+    );
+    let _ = SharedDisplayTiming::deliver_all(&shared, None);
+    assert_eq!(
+        *log_a.borrow(),
+        vec![ObsLog::PresentedTime(CompletedPresentTime {
+            seq: 2,
+            present_dt_us: Some(8_000),
+            target_lag_us: None,
+        })]
+    );
 }

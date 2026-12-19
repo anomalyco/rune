@@ -28,7 +28,8 @@ use super::telemetry::{
     can_record_android_presented, can_time_android_gpu, capture_worker_origin, clear_touch_latency,
     compositor_state_blocks_unchanged_skip, compute_report_started, deliver_acquire_timing,
     deliver_sync_touch_present, deliver_touch_skipped, deliver_touch_unchanged,
-    harvest_and_deliver_display_timings, latch_touch_latency, record_offloaded_present_timing,
+    harvest_and_deliver_display_timings, harvest_pending_display_timings, latch_touch_latency,
+    record_offloaded_present_timing,
     stage_touch_drawn, store_submit_nanos, use_encoder_gpu_timer,
 };
 use super::{
@@ -760,9 +761,7 @@ impl FrameHost for PageDraw<'_> {
                 let mode = if self.renderer.gpu_timer_has_idle_slot() { rune_render_core::gpu_timer::TimerPollMode::HarvestSignalsOnly } else { rune_render_core::gpu_timer::TimerPollMode::PollDevice };
                 self.surface.harvest_completed_gpu_times(self.renderer, self.gpu_telemetry, mode);
             }
-            if can_harvest && let Some(attached) = &self.surface.surface && let Some(shared) = &self.surface.display_timing {
-                shared.borrow_mut().harvest(&attached.surface, crate::window::surface_generation(&attached.surface));
-            }
+            harvest_pending_display_timings(&self.surface.display_timing, can_harvest, self.surface.surface.as_ref().map(|a| &a.surface));
             let inline = AndroidGpuTelemetry::deliver_observed_frame(self.gpu_telemetry, self.frame_reports, &self.surface.display_timing, session, current_seq, self.page.core(), self.renderer);
             sync_touch = sync_touch.or(inline);
         } else {

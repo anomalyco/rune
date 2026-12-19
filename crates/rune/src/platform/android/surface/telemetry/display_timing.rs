@@ -25,7 +25,8 @@ use crate::time::Instant;
 const PENDING_CAP: usize = 64;
 const FLUSH_OWNER_CAP: usize = PENDING_CAP + MAX_PENDING_PRESENTS;
 
-type ReadyPresent = Option<(ObservationSlot, CompletedPresentTime)>;
+type TaggedPresent = (u64, CompletedPresentTime);
+type ReadyPresent = Option<(ObservationSlot, u64, CompletedPresentTime)>;
 type ReadyTouch = Option<(ObservationSlot, ResolvedTouchPresent)>;
 
 /// UI-thread shared handle to a surface's [`SharedDisplayTiming`] coordinator.
@@ -37,7 +38,7 @@ pub(crate) struct SharedDisplayTiming {
     last_swap_gen: Option<u64>,
     tracker: DisplayTimingTracker,
     owners: Vec<(u64, ObservationSlot)>,
-    pending_present: [Option<(u64, CompletedPresentTime)>; PENDING_CAP],
+    pending_present: [Option<(u64, TaggedPresent)>; PENDING_CAP],
     pending_present_len: usize,
     pending_touch: [Option<(u64, ResolvedTouchPresent)>; PENDING_CAP],
     pending_touch_len: usize,
@@ -93,6 +94,11 @@ impl SharedDisplayTiming {
 
     pub(crate) fn new_handle() -> SharedDisplayTimingHandle {
         Rc::new(RefCell::new(Self::new()))
+    }
+
+    #[inline]
+    pub(crate) fn has_tracker_pending(&self) -> bool {
+        self.tracker.has_pending()
     }
 
     #[inline]
@@ -216,6 +222,7 @@ impl SharedDisplayTiming {
         surface: &rune_gpu::Surface<'_>,
         swap_gen: u64,
         owner_id: u64,
+        gate_epoch: u64,
         get_slot: impl FnOnce() -> Option<ObservationSlot>,
         frame_seq: u64,
         target: Option<Instant>,
@@ -227,6 +234,7 @@ impl SharedDisplayTiming {
         let id = self.record_present_submitted(
             swap_gen,
             owner_id,
+            gate_epoch,
             get_slot,
             frame_seq,
             target,
@@ -242,6 +250,7 @@ impl SharedDisplayTiming {
         &mut self,
         swap_gen: u64,
         owner_id: u64,
+        gate_epoch: u64,
         get_slot: impl FnOnce() -> Option<ObservationSlot>,
         frame_seq: u64,
         target: Option<Instant>,
@@ -254,7 +263,7 @@ impl SharedDisplayTiming {
         }
         let (id, evicted) = self
             .tracker
-            .alloc_and_record(owner_id, frame_seq, target, now, now_ns);
+            .alloc_and_record(owner_id, gate_epoch, frame_seq, target, now, now_ns);
         if let Some(evicted) = evicted {
             push_ring(
                 &mut self.pending_touch,
@@ -275,7 +284,7 @@ impl SharedDisplayTiming {
     }
 
     pub(crate) fn ingest(&mut self, samples: &[PastPresentationTiming], now_ns: u64) {
-        let mut buf: [Option<(u64, CompletedPresentTime)>; PENDING_CAP] = [None; PENDING_CAP];
+        let mut buf: [Option<(u64, TaggedPresent)>; PENDING_CAP] = [None; PENDING_CAP];
         let mut len = 0usize;
         let mut touch_buf: [Option<(u64, ResolvedTouchPresent)>; MAX_PENDING_PRESENTS] =
             [None; MAX_PENDING_PRESENTS];
@@ -283,7 +292,9 @@ impl SharedDisplayTiming {
         self.tracker.ingest(
             samples,
             now_ns,
-            |owner, sample| push_ring(&mut buf, &mut len, (owner, sample)),
+            |owner, gate_epoch, sample| {
+                push_ring(&mut buf, &mut len, (owner, (gate_epoch, sample)));
+            },
             |owner, touch| push_ring(&mut touch_buf, &mut touch_len, (owner, touch)),
         );
         for entry in buf[..len].iter().copied().flatten() {
@@ -300,7 +311,7 @@ impl SharedDisplayTiming {
 
     /// Delivers all buffered `CompletedPresentTime` and `TouchPresentTiming` records strictly to
     /// their owning [`ObservationSlot`]s outside any `RefCell` borrow, checking each owner's live
-    /// `FrameGate` state (`(true, gate_epoch)` for touch).
+    /// `FrameGate` state (`(true, gate_epoch)`).
     ///
     /// If `defer == Some((owner_id, seq, gate_epoch))` matches an entry whose live gate is still
     /// enabled at `gate_epoch`, that entry is returned instead of delivered so the caller can emit
@@ -323,10 +334,10 @@ impl SharedDisplayTiming {
             let pcount = state.pending_present_len;
             state.pending_present_len = 0;
             for i in 0..pcount {
-                if let Some((owner, pt)) = state.pending_present[i].take()
+                if let Some((owner, (gate_epoch, pt))) = state.pending_present[i].take()
                     && let Some(slot) = state.slot_for(owner)
                 {
-                    presents[plen] = Some((slot, pt));
+                    presents[plen] = Some((slot, gate_epoch, pt));
                     plen += 1;
                 }
             }
@@ -342,10 +353,8 @@ impl SharedDisplayTiming {
             }
             state.prune_owners();
         }
-        for (slot, pt) in presents[..plen].iter_mut().filter_map(Option::take) {
-            if slot.gate().enabled() {
-                slot.deliver_presented_time(pt);
-            }
+        for (slot, gate_epoch, pt) in presents[..plen].iter_mut().filter_map(Option::take) {
+            slot.deliver_presented_time_for_epoch(gate_epoch, pt);
         }
         let mut deferred = None;
         for (slot, resolved) in touches[..tlen].iter_mut().filter_map(Option::take) {

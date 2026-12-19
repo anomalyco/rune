@@ -125,6 +125,19 @@ impl ObservationSlot {
         self.deliver_with(FrameObservation::PresentedTime(completed), true);
     }
 
+    /// Delivers `FrameObservation::PresentedTime(completed)` outside any `RefCell` borrow only
+    /// when the live `FrameGate` is still enabled at `expected_epoch`.
+    #[inline]
+    pub fn deliver_presented_time_for_epoch(
+        &self,
+        expected_epoch: u64,
+        completed: CompletedPresentTime,
+    ) {
+        if self.gate.state() == (true, expected_epoch) {
+            self.deliver_with(FrameObservation::PresentedTime(completed), true);
+        }
+    }
+
     /// Delivers `FrameObservation::GateSkip(code)` outside any `RefCell` borrow, including
     /// when invoked while this window's own `FrameStageScope` is open.
     pub fn deliver_gate_skip(&self, code: FramePacingCode) {
