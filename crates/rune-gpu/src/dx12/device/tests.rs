@@ -184,3 +184,36 @@ fn live_system32_factory_recovers_when_debug_flag_is_rejected() {
     let is_current = unsafe { factory.IsCurrent() };
     assert!(is_current);
 }
+
+#[test]
+fn general_heap_capacity_and_device_limits_clamp_requested_views() {
+    use super::Dx12Instance;
+    use crate::dx12::descriptor_heap::{GENERAL_HEAP_CAPACITY, device_limits};
+    use crate::types::{DeviceDescriptor, InstanceFlags, Limits, RequestAdapterOptions};
+
+    assert_eq!(GENERAL_HEAP_CAPACITY, 65_536);
+    assert_eq!(device_limits(0).max_non_sampler_bindings, 1);
+    assert_eq!(device_limits(16_384).max_non_sampler_bindings, 16_384);
+    assert_eq!(device_limits(GENERAL_HEAP_CAPACITY).max_non_sampler_bindings, 65_536);
+    assert_eq!(device_limits(1_000_000).max_non_sampler_bindings, 65_536);
+    assert_eq!(device_limits(u32::MAX).max_non_sampler_bindings, 65_536);
+
+    let instance = Dx12Instance::new(InstanceFlags::empty()).expect("create Dx12Instance");
+    let adapter = instance
+        .request_adapter(&RequestAdapterOptions {
+            force_fallback_adapter: true,
+            ..Default::default()
+        })
+        .expect("select WARP adapter");
+    assert_eq!(adapter.limits().max_non_sampler_bindings, GENERAL_HEAP_CAPACITY);
+
+    let (device, _queue) = adapter
+        .request_device(&DeviceDescriptor {
+            label: Some("dx12_general_heap_16k"),
+            required_limits: Limits { max_non_sampler_bindings: 16_384, ..Limits::default() },
+            ..Default::default()
+        })
+        .expect("create WARP D3D12 device");
+    assert_eq!(device.limits().max_non_sampler_bindings, 16_384);
+    assert_eq!(device.descriptor_heap_stats().general_capacity, 16_384);
+}

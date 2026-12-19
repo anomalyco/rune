@@ -401,10 +401,10 @@ impl Dx12SyncState {
         pool::register_global_hooks(sync);
     }
 
-    /// Drops all idle pooled command allocators and closed command lists outside pool mutexes
-    /// without touching in-flight GPU submissions.
+    /// Drops idle pooled command handles and excess recycled upload slabs outside mutexes.
     pub(crate) fn trim_unused(&self) {
         self.cmd_pool.trim();
+        self.upload_ring.trim();
     }
 
     pub(crate) fn acquire_allocator(

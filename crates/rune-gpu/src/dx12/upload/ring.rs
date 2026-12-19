@@ -1,4 +1,4 @@
-//! Persistently mapped 4 MiB `D3D12_HEAP_TYPE_UPLOAD` slab ring recycled by completed `u64`
+//! Persistently mapped 1 MiB `D3D12_HEAP_TYPE_UPLOAD` slab ring recycled by completed `u64`
 //! serial and pinned by RAII [`UploadSlice`] leases so no slab can be recycled or unmapped while
 //! any CPU writer slice is still alive.
 
@@ -27,7 +27,10 @@ use crate::dx12::sync::{Dx12SyncState, PendingPreamble, ensure_buffer_submittabl
 use crate::dx12::{Dx12CommandBuffer, Dx12Error, borrow_interface_temporarily};
 use crate::types;
 
-const UPLOAD_SLAB_SIZE: u64 = 4 * 1024 * 1024;
+pub(super) const UPLOAD_SLAB_SIZE: u64 = 1024 * 1024;
+/// Max completed slabs kept warm across submits, and floor retained across `trim()`.
+pub(super) const MAX_RECYCLED_SLABS: usize = 2;
+pub(super) const TRIM_RETAIN_SLABS: usize = 1;
 /// Maximum retained capacity of `UploadRingInner::staged` recycled from [`StagedUploadGuard`].
 pub(super) const STAGED_COPIES_RETAIN_CAP: usize = 256;
 
@@ -122,7 +125,7 @@ pub struct UploadRef {
     pub size: u64,
 }
 
-/// Exclusive CPU-writable RAII handle into a persistently mapped 4 MiB `UPLOAD` slab.
+/// Exclusive CPU-writable RAII handle into a persistently mapped 1 MiB `UPLOAD` slab.
 ///
 /// Pins its backing `UploadSlabInner` via an `Arc` and lease counter so the slab cannot be
 /// recycled or unmapped while this slice is still alive.
@@ -841,9 +844,7 @@ impl UploadRing {
 
     #[allow(dead_code)]
     pub(crate) fn seal_active_serial(&self, serial: u64) {
-        if !self.has_active_or_in_flight.load(Ordering::Acquire) {
-            return;
-        }
+        if !self.has_active_or_in_flight.load(Ordering::Acquire) { return; }
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Self::seal_active_locked(&mut guard, serial);
         self.sync_active_or_in_flight(&guard);
@@ -860,13 +861,21 @@ impl UploadRing {
 
     #[inline]
     fn retire_slab(slab: UploadSlab, recycled: &mut Vec<UploadSlab>, dropped: &mut SmallBuf<UploadSlab, 4>) {
-        if slab.transient || recycled.len() >= 4 { dropped.push(slab); } else { recycled.push(slab); }
+        if slab.transient || recycled.len() >= MAX_RECYCLED_SLABS { dropped.push(slab); } else { recycled.push(slab); }
+    }
+
+    /// Drops excess completed recycled slabs beyond [`TRIM_RETAIN_SLABS`] outside `self.inner`.
+    pub(crate) fn trim(&self) {
+        let mut dropped: SmallBuf<UploadSlab, 4> = SmallBuf::new();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let excess = guard.recycled.len().saturating_sub(TRIM_RETAIN_SLABS);
+        if excess > 4 { dropped.reserve(excess); }
+        for slab in guard.recycled.drain(..excess) { dropped.push(slab); }
+        drop(guard); drop(dropped);
     }
 
     pub(crate) fn retire_up_to(&self, completed: u64) {
-        if !self.has_active_or_in_flight.load(Ordering::Acquire) {
-            return;
-        }
+        if !self.has_active_or_in_flight.load(Ordering::Acquire) { return; }
         let mut dropped_transients: SmallBuf<UploadSlab, 4> = SmallBuf::new();
         {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -896,13 +905,10 @@ impl UploadRing {
     }
 
     pub fn stats(&self) -> UploadRingStats {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         UploadRingStats {
-            active_slabs: guard.active.len(),
-            in_flight_slabs: guard.in_flight.len(),
-            recycled_slabs: guard.recycled.len(),
-            total_map_calls: guard.total_map_calls,
-            total_uploads: guard.total_uploads,
+            active_slabs: g.active.len(), in_flight_slabs: g.in_flight.len(),
+            recycled_slabs: g.recycled.len(), total_map_calls: g.total_map_calls, total_uploads: g.total_uploads,
         }
     }
 
@@ -914,27 +920,21 @@ impl UploadRing {
 
     #[cfg(test)]
     pub(super) fn drop_empty_guard_with_capacity_for_test(self: &Arc<Self>, cap: usize) -> usize {
-        let guard = StagedUploadGuard { ring: Arc::clone(self), copies: Vec::with_capacity(cap) };
-        drop(guard);
+        drop(StagedUploadGuard { ring: Arc::clone(self), copies: Vec::with_capacity(cap) });
         self.staged_buf_for_test().0
     }
 
     #[cfg(test)]
     pub(super) fn last_barrier_batch_for_test(&self) -> (usize, usize) {
-        (
-            self.last_barrier_calls.load(Ordering::Acquire),
-            self.last_barrier_count.load(Ordering::Acquire),
-        )
+        (self.last_barrier_calls.load(Ordering::Acquire), self.last_barrier_count.load(Ordering::Acquire))
     }
 
     #[cfg(test)]
     pub(crate) fn queue_state_for_test(&self) -> (usize, usize, Vec<u64>, Vec<u64>) {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         (
-            guard.active.capacity(),
-            guard.in_flight.capacity(),
-            guard.active.iter().map(|s| s.serial).collect(),
-            guard.in_flight.iter().map(|s| s.serial).collect(),
+            g.active.capacity(), g.in_flight.capacity(),
+            g.active.iter().map(|s| s.serial).collect(), g.in_flight.iter().map(|s| s.serial).collect(),
         )
     }
 }

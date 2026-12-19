@@ -1,6 +1,6 @@
 //! Zero-`gpu-allocator` DX12 memory manager:
 //! - Persistently mapped committed `UPLOAD` / `READBACK` buffers (mapped once at creation)
-//! - 4 MiB persistently mapped `UploadRing` slabs pinned by RAII `UploadSlice` leases
+//! - 1 MiB persistently mapped `UploadRing` slabs pinned by RAII `UploadSlice` leases
 //! - Legacy-Intel-safe 4 MiB linear first-fit coalescing placed `DEFAULT` heaps
 //!   with committed fallback on legacy Intel UMA
 
@@ -34,7 +34,7 @@ use crate::win_com::dxgi::*;
 
 use super::{Dx12Error, map_texture_format};
 
-/// 4 MiB block size for placed `DEFAULT` VRAM heaps and persistently mapped upload slabs.
+/// 4 MiB block size for placed `DEFAULT` VRAM heaps.
 pub const DEFAULT_HEAP_BLOCK_SIZE: u64 = 4 * 1024 * 1024;
 pub(crate) const PLACED_MAX_RESOURCE_SIZE: u64 = DEFAULT_HEAP_BLOCK_SIZE / 2;
 
