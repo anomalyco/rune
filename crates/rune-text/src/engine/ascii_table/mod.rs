@@ -13,9 +13,12 @@ mod bounds_exact;
 mod context;
 mod latin1;
 mod latin1_ctx;
+mod punct;
 pub mod segment;
 #[cfg(test)]
 mod ivar_tests;
+#[cfg(test)]
+mod punct_tests;
 #[cfg(test)]
 mod tests;
 
@@ -32,6 +35,10 @@ pub(crate) use bounds::{AdvanceBounds, UNBOUNDED_ADVANCE};
 pub(crate) use bounds_exact::ExactMasks;
 pub(crate) use context::ContextRuleSet;
 pub(crate) use latin1::{LATIN1_COUNT, Latin1Table, latin1_slot};
+pub(crate) use punct::{
+    PUNCT_CHARS, decode_ui_punct_at, punct_tok, scan_plain_ascii_or_ui_punct, scan_punct_bits,
+    scan_run_ascii,
+};
 pub use segment::SegmentPlan;
 
 #[cfg(test)]
@@ -150,6 +157,7 @@ pub struct AsciiShapeTable {
     kern_offsets: [u16; ASCII_COUNT + 1],
     kern_right: Box<[u8]>,
     kern_delta: Box<[i32]>,
+    punct: Option<Box<punct::UiPunctTable>>,
     normalized_coords: Box<[F2Dot14]>,
     pub(crate) segment_guard: u8,
     pub(crate) segment_pad: u8,
@@ -215,6 +223,60 @@ impl AsciiShapeTable {
             }
         }
         true
+    }
+
+    /// Dispatches to [`Self::can_shape`] for pure ASCII or the extended UI punctuation check when
+    /// `used_mask` carries any virtual punctuation bit (`0x10..=0x19`).
+    #[inline]
+    pub(crate) fn can_shape_or_punct(
+        &self,
+        bytes: &[u8],
+        used_mask: u128,
+        text_is_plain_ascii: bool,
+        text_is_ascii_or_ui_punct: bool,
+        whole_text: bool,
+    ) -> bool {
+        if (used_mask & punct::PUNCT_VIRTUAL_MASK) == 0 {
+            self.can_shape(bytes, used_mask, text_is_plain_ascii, whole_text)
+        } else {
+            self.punct.as_deref().is_some_and(|p| {
+                punct::can_shape_with_punct(self, p, bytes, used_mask, text_is_ascii_or_ui_punct, whole_text)
+            })
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn punct_eligible_mask(&self) -> u16 {
+        self.punct.as_deref().map_or(0, |p| p.eligible_mask)
+    }
+
+    #[inline]
+    pub(crate) fn punct_glyph_id(&self, slot: usize) -> u16 {
+        self.punct.as_deref().expect("verified UI punctuation table").glyph_id(slot)
+    }
+
+    #[inline]
+    pub(crate) fn punct_base_x_advance(&self, slot: usize) -> i32 {
+        self.punct.as_deref().expect("verified UI punctuation table").base_x_advance(slot)
+    }
+
+    #[inline]
+    pub(crate) fn has_kerning_for_or_punct(&self, used_mask: u128) -> bool {
+        self.has_kerning_for(used_mask)
+            || ((used_mask & punct::PUNCT_VIRTUAL_MASK) != 0
+                && self.punct.as_deref().is_some_and(|p| p.has_kerning_for(used_mask)))
+    }
+
+    #[inline]
+    pub(crate) fn pair_delta_or_punct(&self, t1: u8, t2: u8) -> i32 {
+        if t1 >= ASCII_START && t2 >= ASCII_START {
+            self.pair_delta(t1, t2)
+        } else if t1 >= punct::PUNCT_BIT_BASE && t2 >= punct::PUNCT_BIT_BASE {
+            self.punct.as_deref().map_or(0, |p| p.pair_delta(t1, t2))
+        } else {
+            0
+        }
     }
 
     #[inline]
@@ -304,6 +366,7 @@ impl AsciiShapeTable {
             + std::mem::size_of_val(&*self.kern_right)
             + std::mem::size_of_val(&*self.kern_delta)
             + std::mem::size_of_val(&*self.normalized_coords)
+            + self.punct.as_deref().map_or(0, punct::UiPunctTable::heap_bytes)
             + self.context_rules.as_deref().map_or(0, ContextRuleSet::heap_bytes)
             + self.advance_bounds.as_deref().map_or(0, AdvanceBounds::heap_bytes)
     }
@@ -374,6 +437,7 @@ impl AsciiShapeTable {
             kern_offsets,
             kern_right: kern_right.into_boxed_slice(),
             kern_delta: kern_delta.into_boxed_slice(),
+            punct: None,
             normalized_coords: self.normalized_coords.clone(),
             segment_guard: self.segment_guard,
             segment_pad: self.segment_pad,
@@ -525,25 +589,25 @@ fn build_inner(
         return None;
     }
 
+    // Without a valid `HVAR`, `rune-font` writes unrounded `gvar` phantom-point `f32` advances
+    // (matching `TableView::has_gvar_outlines`), which the singleton probe rounds.
+    let unrounded_gvar_adv = has_nonzero_coords
+        && font.table_record(tags::GVAR).is_some()
+        && font.table_record(tags::GLYF).is_some()
+        && font.table_record(tags::LOCA).is_some()
+        && !font.hvar().is_ok_and(|t| t.is_some());
+    let gpos_var = audit::GposVar {
+        has_nonzero_coords,
+        ivs: item_var_store.filter(|_| has_nonzero_coords && !unrounded_gvar_adv),
+        coords,
+    };
     let gpos = Gpos::from_font(&font).ok()?;
     let (has_opt_gpos_kern, has_any_gpos_kern) = if let Some(gpos_ref) = gpos.as_ref() {
-        // Without a valid `HVAR`, `rune-font` writes unrounded `gvar` phantom-point `f32`
-        // advances (matching `TableView::has_gvar_outlines`), which the singleton probe rounds.
-        let unrounded_gvar_adv = has_nonzero_coords
-            && font.table_record(tags::GVAR).is_some()
-            && font.table_record(tags::GLYF).is_some()
-            && font.table_record(tags::LOCA).is_some()
-            && !font.hvar().is_ok_and(|t| t.is_some());
-        let var = audit::GposVar {
-            has_nonzero_coords,
-            ivs: item_var_store.filter(|_| has_nonzero_coords && !unrounded_gvar_adv),
-            coords,
-        };
         audit::audit_gpos(
             gpos_ref,
             &active_tags,
             language.is_some(),
-            var,
+            gpos_var,
             &slot_gid,
             &base_x_advance,
             &mut st,
@@ -554,12 +618,27 @@ fn build_inner(
     if has_legacy_kern && has_any_gpos_kern {
         return None;
     }
-    if active_tags.contains(&tags::KERN) && !has_opt_gpos_kern && has_legacy_kern {
+    let has_legacy_kern_active =
+        active_tags.contains(&tags::KERN) && !has_opt_gpos_kern && has_legacy_kern;
+    if has_legacy_kern_active {
         audit::audit_legacy_kern_pairs(&font, &slot_gid, &mut st)?;
     }
     if (st.eligible & PRINTABLE_MASK).count_ones() < MIN_ELIGIBLE_PRINTABLE {
         return None;
     }
+    let ascii_view = punct::AsciiAuditView {
+        gsub_active: &st.gsub_active,
+        gpos_active: &st.gpos_active,
+        has_legacy_kern_active,
+        eligible: st.eligible,
+        slot_gid: &slot_gid,
+        base_x_advance: &base_x_advance,
+        reachable: &reachable,
+    };
+    let punct = punct::build(
+        &font, harf_shaper, shaper_plan, language, features, gsub.as_ref(), gpos.as_ref(),
+        gpos_var, &ascii_view, &is_mark, buffer,
+    );
 
     let mut pair_first_mask = 0_u128;
     let mut pair_second_mask = 0_u128;
@@ -658,6 +737,7 @@ fn build_inner(
         kern_offsets,
         kern_right: kern_right.into_boxed_slice(),
         kern_delta: kern_delta.into_boxed_slice(),
+        punct,
         normalized_coords: coords.to_vec().into_boxed_slice(),
         segment_guard,
         segment_pad,

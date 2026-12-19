@@ -349,6 +349,7 @@ pub(super) struct PlainAsciiPlanKey {
 
 pub(super) struct PlainAsciiReadyPlan {
     pub(super) hint: Option<crate::engine::shaper::AsciiFontHint>,
+    pub(super) punct_mask: u16,
     pub(super) sans: Rc<[FontFamilyName<'static>]>,
     pub(super) resolved_families: crate::engine::FamilyStack,
     pub(super) resolved_features: Box<[crate::engine::Feature]>,

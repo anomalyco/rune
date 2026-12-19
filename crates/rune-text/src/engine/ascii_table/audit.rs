@@ -715,7 +715,7 @@ pub(super) fn audit_gpos(
 }
 
 #[inline]
-fn pair_vf_mode(vf1: ValueFormat, vf2: ValueFormat, var: GposVar<'_>) -> (bool, bool) {
+pub(super) fn pair_vf_mode(vf1: ValueFormat, vf2: ValueFormat, var: GposVar<'_>) -> (bool, bool) {
     if !vf2.is_empty() { return (true, false); }
     if var.has_nonzero_coords && vf1.intersects(ValueFormat::ANY_DEVICE_OR_VARIDX) {
         const ALLOWED: u16 = ValueFormat::X_ADVANCE.bits() | ValueFormat::X_ADVANCE_DEVICE.bits();
@@ -726,7 +726,7 @@ fn pair_vf_mode(vf1: ValueFormat, vf2: ValueFormat, var: GposVar<'_>) -> (bool, 
 }
 
 #[inline]
-fn resolve_var_x_advance(parent: &[u8], offset: u16, var: GposVar<'_>) -> Option<f32> {
+pub(super) fn resolve_var_x_advance(parent: &[u8], offset: u16, var: GposVar<'_>) -> Option<f32> {
     if offset == 0 { return Some(0.0); }
     match parse_device_table(parent, offset).ok()? {
         None => Some(0.0),

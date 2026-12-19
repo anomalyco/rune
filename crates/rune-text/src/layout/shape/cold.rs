@@ -19,6 +19,8 @@ mod ascii;
 #[path = "pre_trak.rs"]
 mod pre_trak;
 pub(crate) use ascii::printable_ascii_fully_covered_rune;
+#[cfg(test)]
+pub(crate) use ascii::take_plain_ascii_fast_hits;
 
 type Spacings = [(Range<usize>, f32)];
 
@@ -116,7 +118,7 @@ impl TextSystem {
             return l;
         }
         let scan = prepare::TextScanFlags::scan(text);
-        if scan.is_ascii
+        if scan.is_ascii_or_ui_punct
             && !scan.has_ctrl
             && scan.first_tab.is_none()
             && !scan.has_newline
@@ -127,9 +129,10 @@ impl TextSystem {
             && span_styles.is_empty()
             && style.size > 0.0
             && self.font_state.script_fallbacks.is_empty()
+            && (scan.is_ascii || !matches!(style.family, Family::Mono | Family::SystemMono))
             && let Some(l) = self.try_layout_plain_ascii(
                 spec, scale, max_width, align, pretty, keep, no_wrap_analysis, stamp_id,
-                allow_keyboard_route, byte_order, base, cache, shape_key, key, g,
+                allow_keyboard_route, byte_order, base, cache, shape_key, key, g, scan.ui_punct_mask,
             )
         {
             return l;

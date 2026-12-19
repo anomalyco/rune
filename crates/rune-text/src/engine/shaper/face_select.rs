@@ -10,7 +10,7 @@ use crate::fonts::collection::{FaceInfo, FamilyId, FontCollection, matching};
 use crate::fonts::locale::{Attributes, Language, Script};
 
 use super::super::analyze::Analysis;
-use super::super::ascii_table::{ASCII_START, scan_plain_ascii};
+use super::super::ascii_table::{ASCII_START, PUNCT_CHARS, scan_plain_ascii, scan_punct_bits};
 use super::super::spans::FlattenedSpans;
 use super::cluster_map::{Coverage, GraphemeCluster, SelectedFace};
 use super::{Shaper, window};
@@ -228,11 +228,32 @@ pub(super) fn select_face_for_cluster_cached(
 
 /// Checks if a single face covers every printable ASCII byte in `used_mask`.
 pub fn face_covers_ascii(face: &FaceInfo, used_mask: u128) -> bool {
+    face_covers_ascii_or_punct(face, used_mask & super::super::ascii_table::PRINTABLE_MASK, false)
+}
+
+/// Checks if `face` covers every printable ASCII byte and admitted UI punctuation slot in
+/// `used_mask`. When `ascii_covered` is `true`, printable ASCII (`0x20..=0x7E`) is already known
+/// covered by the caller's primary-face hint, so only UI punctuation bits are probed.
+pub(super) fn face_covers_ascii_or_punct(face: &FaceInfo, used_mask: u128, ascii_covered: bool) -> bool {
+    let punct_bits = scan_punct_bits(used_mask);
+    if ascii_covered && punct_bits == 0 {
+        return true;
+    }
     let Some(cm) = face.charmap_index().charmap(face.blob().data()) else { return false };
-    for b in ASCII_START..=0x7E_u8 {
-        if (used_mask & (1_u128 << b)) != 0 && cm.map(u32::from(b)).is_none_or(|g| g == 0) {
+    if !ascii_covered {
+        for b in ASCII_START..=0x7E_u8 {
+            if (used_mask & (1_u128 << b)) != 0 && cm.map(u32::from(b)).is_none_or(|g| g == 0) {
+                return false;
+            }
+        }
+    }
+    let mut rem = punct_bits;
+    while rem != 0 {
+        let slot = rem.trailing_zeros() as usize;
+        if cm.map(PUNCT_CHARS[slot]).is_none_or(|g| g == 0) {
             return false;
         }
+        rem &= rem - 1;
     }
     true
 }

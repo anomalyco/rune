@@ -510,7 +510,7 @@ pub(super) fn itemize_segments_into(
         box_splits.retain(|&b| b > byte_range.start && b < byte_range.end);
         box_splits.dedup();
     }
-    if analysis.is_plain_ascii
+    if analysis.is_plain_ascii_or_ui_punct
         && analysis.bidi_levels().is_empty()
         && analysis.paragraph_level().is_ltr()
         && !flattened.has_multiple_styles

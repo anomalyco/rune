@@ -1,0 +1,656 @@
+//! 0-ULP parity, line-break, word-break, and fail-closed tests for UI punctuation admitted into
+//! [`super::AsciiShapeTable`], `Analyzer`, and `try_layout_plain_ascii`.
+
+#![forbid(unsafe_code)]
+
+use std::sync::Arc;
+
+use rune_font::{
+    Direction, FontRef, ShapePlan, ShaperData, ShaperInstance, Tag, UnicodeBuffer,
+    Variation as FontVariation, tags,
+};
+use rune_unicode::{
+    LineBreakOptions, LineBreakStrictness as RuStrictness, LineBreakWordOption as RuWordOption,
+    grapheme_boundaries, line_break_boundaries, lookup, word_break_boundaries,
+};
+
+use crate::engine::break_table::chromium_break_override;
+use crate::engine::{
+    Analysis, AnalysisMode, Analyzer, BaseDirection, BreakParams, BrokenParagraph, EngineScratch,
+    FamilyStack, LineBreakConfig, LineBreakStrictness, ShapedParagraph, SpanInput, Variation,
+    WordBreakMode,
+};
+use crate::fonts::blob::FontBlob;
+use crate::fonts::collection::{FamilyId, FontCollection};
+use crate::fonts::locale::{FontWeight, GenericFamily};
+use crate::layout::shape::prepare::TextScanFlags;
+use crate::layout::shape::take_plain_ascii_fast_hits;
+use crate::{Span, TextStyle, TextSystem};
+
+use super::{
+    AsciiShapeTable, PUNCT_CHARS, decode_ui_punct_at, scan_plain_ascii,
+    scan_plain_ascii_or_ui_punct,
+};
+
+const INTER_VAR: &[u8] =
+    include_bytes!("../../../../../themes/opencode/assets/fonts/InterVariable.ttf");
+const INTER_REG: &[u8] = include_bytes!("../../../../rune-text-fonts/assets/Inter-Regular.ttf");
+
+fn make_collection(bytes: &'static [u8]) -> (FontCollection, FamilyId) {
+    let mut col = FontCollection::new();
+    col.register_fonts(FontBlob::from_static(bytes), None);
+    let inter = col.family_id("Inter").expect("Inter registered");
+    col.set_generic_families(GenericFamily::SansSerif, [inter]);
+    (col, inter)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn shape_with(
+    engine: &mut EngineScratch,
+    col: &FontCollection,
+    family: FamilyId,
+    text: &str,
+    size: f32,
+    weight: f32,
+    variations: &[Variation],
+    base_dir: BaseDirection,
+    mode: AnalysisMode,
+) -> Arc<ShapedParagraph> {
+    let mut span = SpanInput::plain(FamilyStack::from_slice(&[family]), size);
+    span.weight = FontWeight::new(weight);
+    span.variations = variations;
+    engine.shape_paragraph(
+        text,
+        &span,
+        &[],
+        &[],
+        &[],
+        base_dir,
+        mode,
+        LineBreakConfig::default(),
+        true,
+        col,
+    )
+}
+
+fn assert_shaped_0ulp(expected: &ShapedParagraph, actual: &ShapedParagraph, label: &str) {
+    assert_eq!(
+        expected.base_level, actual.base_level,
+        "{label}: base_level"
+    );
+    assert_eq!(
+        expected.l1_resettable_clusters(),
+        actual.l1_resettable_clusters(),
+        "{label}: l1"
+    );
+    assert_eq!(
+        expected.isolate_events, actual.isolate_events,
+        "{label}: isolates"
+    );
+    assert_eq!(expected.runs.len(), actual.runs.len(), "{label}: run count");
+    for (i, (er, ar)) in expected.runs.iter().zip(actual.runs.iter()).enumerate() {
+        assert_eq!(er.byte_start, ar.byte_start, "{label}: run {i} byte_start");
+        assert_eq!(er.byte_end, ar.byte_end, "{label}: run {i} byte_end");
+        assert_eq!(
+            er.cluster_start, ar.cluster_start,
+            "{label}: run {i} cluster_start"
+        );
+        assert_eq!(
+            er.cluster_end, ar.cluster_end,
+            "{label}: run {i} cluster_end"
+        );
+        assert_eq!(
+            er.glyph_start, ar.glyph_start,
+            "{label}: run {i} glyph_start"
+        );
+        assert_eq!(er.glyph_end, ar.glyph_end, "{label}: run {i} glyph_end");
+        assert_eq!(
+            er.advance.to_bits(),
+            ar.advance.to_bits(),
+            "{label}: run {i} advance"
+        );
+        assert_eq!(er.flags, ar.flags, "{label}: run {i} flags");
+        assert_eq!(er.bidi_level, ar.bidi_level, "{label}: run {i} bidi_level");
+    }
+    assert_eq!(
+        expected.clusters.len(),
+        actual.clusters.len(),
+        "{label}: cluster count"
+    );
+    for (i, (ec, ac)) in expected
+        .clusters
+        .iter()
+        .zip(actual.clusters.iter())
+        .enumerate()
+    {
+        assert_eq!(
+            ec.byte_start, ac.byte_start,
+            "{label}: cluster {i} byte_start"
+        );
+        assert_eq!(ec.byte_len, ac.byte_len, "{label}: cluster {i} byte_len");
+        assert_eq!(
+            ec.advance.to_bits(),
+            ac.advance.to_bits(),
+            "{label}: cluster {i} advance"
+        );
+        assert_eq!(
+            ec.glyph_data, ac.glyph_data,
+            "{label}: cluster {i} glyph_data"
+        );
+        assert_eq!(
+            ec.is_inline_glyph(),
+            ac.is_inline_glyph(),
+            "{label}: cluster {i} inline"
+        );
+        assert_eq!(
+            ec.glyph_len(),
+            ac.glyph_len(),
+            "{label}: cluster {i} glyph_len"
+        );
+        assert_eq!(
+            ec.whitespace(),
+            ac.whitespace(),
+            "{label}: cluster {i} whitespace"
+        );
+        assert_eq!(
+            ec.is_soft_wrap_before(),
+            ac.is_soft_wrap_before(),
+            "{label}: cluster {i} soft_wrap"
+        );
+        assert_eq!(
+            ec.is_word_boundary(),
+            ac.is_word_boundary(),
+            "{label}: cluster {i} word_boundary"
+        );
+        assert_eq!(
+            ec.is_grapheme_start(),
+            ac.is_grapheme_start(),
+            "{label}: cluster {i} grapheme_start"
+        );
+        assert_eq!(
+            ec.is_ligature_cont(),
+            ac.is_ligature_cont(),
+            "{label}: cluster {i} ligature_cont"
+        );
+    }
+    assert_eq!(
+        expected.glyphs.len(),
+        actual.glyphs.len(),
+        "{label}: glyph count"
+    );
+    for (i, (eg, ag)) in expected.glyphs.iter().zip(actual.glyphs.iter()).enumerate() {
+        assert_eq!(eg.id, ag.id, "{label}: glyph {i} id");
+        assert_eq!(eg.x.to_bits(), ag.x.to_bits(), "{label}: glyph {i} x");
+        assert_eq!(eg.y.to_bits(), ag.y.to_bits(), "{label}: glyph {i} y");
+        assert_eq!(
+            eg.advance.to_bits(),
+            ag.advance.to_bits(),
+            "{label}: glyph {i} advance"
+        );
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct LayoutSig {
+    lines: usize,
+    width: u32,
+    full_width: u32,
+    height: u32,
+    rtl: bool,
+    line_ranges: Vec<(usize, usize, u32, u32)>,
+    clusters: Vec<(usize, usize, u32, bool, bool)>,
+    glyphs: Vec<(u32, u32, u32, u32)>,
+}
+
+fn layout_sig(layout: &BrokenParagraph) -> LayoutSig {
+    let mut line_ranges = Vec::new();
+    let mut clusters = Vec::new();
+    let mut glyphs = Vec::new();
+    for line in layout.lines() {
+        let m = line.metrics();
+        let tr = line.text_range();
+        line_ranges.push((tr.start, tr.end, m.baseline.to_bits(), m.advance.to_bits()));
+        for run in line.runs() {
+            for cl in run.visual_clusters() {
+                let ctr = cl.text_range();
+                clusters.push((
+                    ctr.start,
+                    ctr.end,
+                    cl.advance().to_bits(),
+                    cl.is_word_boundary(),
+                    cl.is_rtl(),
+                ));
+                for g in cl.glyphs() {
+                    glyphs.push((g.id, g.x.to_bits(), g.y.to_bits(), g.advance.to_bits()));
+                }
+            }
+        }
+    }
+    LayoutSig {
+        lines: layout.len(),
+        width: layout.width().to_bits(),
+        full_width: layout.full_width().to_bits(),
+        height: layout.height().to_bits(),
+        rtl: layout.is_rtl(),
+        line_ranges,
+        clusters,
+        glyphs,
+    }
+}
+
+fn check_font_shaping(
+    label: &str,
+    bytes: &'static [u8],
+    size: f32,
+    weight: f32,
+    vars: &[Variation],
+) {
+    let (col, inter) = make_collection(bytes);
+    let mut fast = EngineScratch::new();
+    let mut reference = EngineScratch::new();
+    reference.shaper.ascii_fast_path = false;
+    for _ in 0..4 {
+        let _ = shape_with(
+            &mut fast,
+            &col,
+            inter,
+            "warmup plain ascii run",
+            size,
+            weight,
+            vars,
+            BaseDirection::Ltr,
+            AnalysisMode::default(),
+        );
+    }
+
+    let admitted = [
+        "Ran 1 command · Read 2 files",
+        "·  localhost",
+        "alpha · beta • gamma — delta",
+        "Ran 1 command (ok) · Read 2 files",
+        "Loading…",
+        "don’t",
+        "“hello” and ‘single’",
+        "alpha – beta",
+        "foo × bar",
+        "T·V",
+        "F…",
+        "5…9",
+        "line one · a\nline two — b",
+        "line one · a\r\nline two — b",
+    ];
+    for s in admitted {
+        assert!(
+            scan_plain_ascii(s.as_bytes()).is_none(),
+            "{label}: {s:?} must not be plain ASCII"
+        );
+        assert!(
+            scan_plain_ascii_or_ui_punct(s.as_bytes()).is_some(),
+            "{label}: {s:?} must scan as ASCII+UI-punct"
+        );
+        for (base_dir, mode) in [
+            (BaseDirection::Ltr, AnalysisMode::default()),
+            (BaseDirection::Auto, AnalysisMode::default()),
+            (
+                BaseDirection::Ltr,
+                AnalysisMode {
+                    byte_order_ltr: false,
+                    no_wrap: true,
+                },
+            ),
+            (
+                BaseDirection::Ltr,
+                AnalysisMode {
+                    byte_order_ltr: true,
+                    no_wrap: false,
+                },
+            ),
+        ] {
+            let hits_before = fast.shaper.ascii_hits;
+            let got = shape_with(
+                &mut fast, &col, inter, s, size, weight, vars, base_dir, mode,
+            );
+            let exp = shape_with(
+                &mut reference,
+                &col,
+                inter,
+                s,
+                size,
+                weight,
+                vars,
+                base_dir,
+                mode,
+            );
+            assert_eq!(
+                fast.shaper.ascii_hits,
+                hits_before + 1,
+                "{label}: {s:?} ({base_dir:?}, {mode:?}) must hit ascii fast path"
+            );
+            assert_shaped_0ulp(&exp, &got, &format!("{label} {s:?} {base_dir:?}"));
+            if !mode.no_wrap {
+                for max_width in [None, Some(80.0_f32), Some(140.0_f32)] {
+                    let params = BreakParams {
+                        max_width,
+                        ..BreakParams::default()
+                    };
+                    let bg = fast.break_paragraph(Arc::clone(&got), &params);
+                    let be = reference.break_paragraph(Arc::clone(&exp), &params);
+                    assert_eq!(
+                        layout_sig(&be),
+                        layout_sig(&bg),
+                        "{label}: {s:?} break max_width={max_width:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Inter's contextual `calt` rules (uppercase/digit `.case` forms, arrow ligatures, smileys)
+    // must fail closed on the whole run while staying 0-ULP identical.
+    let ctx_fallback = [
+        "A — B",
+        "1 • 2",
+        "2025 – 2026",
+        "1920×1080",
+        "a—>b",
+        "a<–b",
+        ":—)",
+    ];
+    for s in ctx_fallback {
+        let hits_before = fast.shaper.ascii_hits;
+        let got = shape_with(
+            &mut fast,
+            &col,
+            inter,
+            s,
+            size,
+            weight,
+            vars,
+            BaseDirection::Ltr,
+            AnalysisMode::default(),
+        );
+        let exp = shape_with(
+            &mut reference,
+            &col,
+            inter,
+            s,
+            size,
+            weight,
+            vars,
+            BaseDirection::Ltr,
+            AnalysisMode::default(),
+        );
+        assert_eq!(
+            fast.shaper.ascii_hits, hits_before,
+            "{label}: {s:?} must fail closed"
+        );
+        assert_shaped_0ulp(&exp, &got, &format!("{label} ctx_fallback {s:?}"));
+    }
+
+    // Strings containing unsupported/emoji scalars must never scan as ASCII+UI-punct and must
+    // match full shaping 0-ULP (their leading ASCII-only sub-run may still hit separately).
+    for s in ["hi 🚀", "Ran 1 · done 🎉"] {
+        assert!(
+            scan_plain_ascii_or_ui_punct(s.as_bytes()).is_none(),
+            "{label}: {s:?}"
+        );
+        let got = shape_with(
+            &mut fast,
+            &col,
+            inter,
+            s,
+            size,
+            weight,
+            vars,
+            BaseDirection::Ltr,
+            AnalysisMode::default(),
+        );
+        let exp = shape_with(
+            &mut reference,
+            &col,
+            inter,
+            s,
+            size,
+            weight,
+            vars,
+            BaseDirection::Ltr,
+            AnalysisMode::default(),
+        );
+        assert_shaped_0ulp(&exp, &got, &format!("{label} emoji {s:?}"));
+    }
+
+    // RTL base direction stays 0-ULP identical (and skips the LTR fast path).
+    let rtl_s = "Ran 1 command · Read 2 files";
+    let rtl_got = shape_with(
+        &mut fast,
+        &col,
+        inter,
+        rtl_s,
+        size,
+        weight,
+        vars,
+        BaseDirection::Rtl,
+        AnalysisMode::default(),
+    );
+    let rtl_exp = shape_with(
+        &mut reference,
+        &col,
+        inter,
+        rtl_s,
+        size,
+        weight,
+        vars,
+        BaseDirection::Rtl,
+        AnalysisMode::default(),
+    );
+    assert_shaped_0ulp(&rtl_exp, &rtl_got, &format!("{label} rtl"));
+}
+
+#[test]
+fn ui_punct_fast_path_matches_full_shaping_0ulp_inter_var_and_regular() {
+    let vars = [Variation::new(*b"opsz", 13.0)];
+    check_font_shaping("InterVariable(13,440)", INTER_VAR, 13.0, 440.0, &vars);
+    check_font_shaping(
+        "InterVariable(18,700)",
+        INTER_VAR,
+        18.0,
+        700.0,
+        &[Variation::new(*b"opsz", 18.0)],
+    );
+    check_font_shaping("InterRegular(14,400)", INTER_REG, 14.0, 400.0, &[]);
+
+    // Confirm all 10 UI punctuation slots survive audit on InterVariable at (13.0, 440.0).
+    let font = FontRef::from_index(INTER_VAR, 0).expect("InterVariable");
+    let data = ShaperData::new(&font);
+    let inst = ShaperInstance::from_variations(
+        &font,
+        [
+            FontVariation {
+                tag: Tag::new(*b"opsz"),
+                value: 13.0,
+            },
+            FontVariation {
+                tag: Tag::new(*b"wght"),
+                value: 440.0,
+            },
+        ],
+    );
+    let shaper = data.shaper(&font).instance(Some(&inst)).build();
+    let plan = ShapePlan::for_shaper(&shaper, Direction::LeftToRight, Some(tags::LATN), None, &[])
+        .expect("plan");
+    let (table, _) = AsciiShapeTable::build(
+        INTER_VAR,
+        0,
+        &shaper,
+        &plan,
+        None,
+        &[],
+        UnicodeBuffer::new(),
+    );
+    let table = table.expect("InterVariable table");
+    assert_eq!(
+        table.punct_eligible_mask(),
+        (1_u16 << PUNCT_CHARS.len()) - 1
+    );
+    assert!(table.heap_bytes() > std::mem::size_of::<AsciiShapeTable>());
+}
+
+#[test]
+fn ui_punct_scan_flags_and_analyzer_match_unicode_rules() {
+    let f_dot = TextScanFlags::scan("Ran 1 command · Read 2 files");
+    assert!(!f_dot.is_ascii);
+    assert!(f_dot.is_ascii_or_ui_punct);
+    assert_eq!(f_dot.ui_punct_mask, 1_u16 << 0);
+
+    let f_emoji = TextScanFlags::scan("hi 🚀");
+    assert!(!f_emoji.is_ascii);
+    assert!(!f_emoji.is_ascii_or_ui_punct);
+
+    for (slot, &ch) in PUNCT_CHARS.iter().enumerate() {
+        let mut buf = [0_u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        assert_eq!(decode_ui_punct_at(s.as_bytes(), 0), Some((slot, s.len())));
+    }
+
+    let mut analyzer = Analyzer::new();
+    let mut out = Analysis::default();
+    let samples = [
+        "Ran 1 command · Read 2 files",
+        "·  localhost",
+        "alpha · beta • gamma — delta",
+        "a·b 1·2 don’t 1’2 “hi” ‘x’",
+        "a—b a–b a…b … … 10×20",
+        "foo… bar—baz",
+    ];
+    for s in samples {
+        for strictness in [
+            LineBreakStrictness::Strict,
+            LineBreakStrictness::Normal,
+            LineBreakStrictness::Loose,
+        ] {
+            let cfg = LineBreakConfig {
+                strictness,
+                word_break: WordBreakMode::Normal,
+                is_cj: false,
+            };
+            analyzer.analyze(
+                s,
+                BaseDirection::Ltr,
+                AnalysisMode::default(),
+                cfg,
+                &[],
+                &mut out,
+            );
+            assert!(!out.is_plain_ascii);
+            assert!(out.is_plain_ascii_or_ui_punct);
+            let opts = LineBreakOptions {
+                strictness: match strictness {
+                    LineBreakStrictness::Strict => RuStrictness::Strict,
+                    LineBreakStrictness::Normal => RuStrictness::Normal,
+                    LineBreakStrictness::Loose => RuStrictness::Loose,
+                    LineBreakStrictness::Anywhere => RuStrictness::Anywhere,
+                },
+                word_option: RuWordOption::Normal,
+                ja_zh: false,
+            };
+            let gbs: Vec<usize> = grapheme_boundaries(s).collect();
+            let wbs: Vec<usize> = word_break_boundaries(s).collect();
+            let lbs: Vec<usize> = line_break_boundaries(s, opts).collect();
+            let mut pp = None;
+            let mut prev = None;
+            for (ci, (bp, ch)) in s.char_indices().enumerate() {
+                let info = out.char_info()[ci];
+                let props = lookup(ch);
+                assert_eq!(info.script, props.script(), "{s:?} bp={bp} script");
+                assert_eq!(
+                    info.is_grapheme_start(),
+                    gbs.binary_search(&bp).is_ok(),
+                    "{s:?} bp={bp} g"
+                );
+                assert_eq!(
+                    info.is_word_boundary(),
+                    wbs.binary_search(&bp).is_ok(),
+                    "{s:?} bp={bp} w"
+                );
+                let exp_sw = if bp == 0 {
+                    false
+                } else {
+                    chromium_break_override(pp, prev.unwrap(), ch)
+                        .unwrap_or_else(|| lbs.binary_search(&bp).is_ok())
+                };
+                assert_eq!(
+                    info.is_soft_wrap_before(),
+                    exp_sw,
+                    "{s:?} bp={bp} {strictness:?} sw"
+                );
+                pp = prev;
+                prev = Some(ch);
+            }
+        }
+        // `no_wrap_ranges` must suppress soft breaks by UTF-8 byte range, not char index.
+        analyzer.analyze(
+            s,
+            BaseDirection::Ltr,
+            AnalysisMode::default(),
+            LineBreakConfig::default(),
+            &[(0, s.len())],
+            &mut out,
+        );
+        assert!(
+            out.char_info().iter().all(|c| !c.is_soft_wrap_before()),
+            "{s:?} no_wrap"
+        );
+    }
+}
+
+#[test]
+fn try_layout_plain_ascii_admits_ui_punct_and_matches_full_pipeline() {
+    for (label, bytes, style) in [
+        ("InterVariable", INTER_VAR, TextStyle::new(13.0, 440.0)),
+        ("InterRegular", INTER_REG, TextStyle::new(14.0, 400.0)),
+    ] {
+        for s in [
+            "Ran 1 command · Read 2 files",
+            "·  localhost",
+            "alpha · beta • gamma — delta",
+            "Loading…",
+            "don’t · “hello”",
+        ] {
+            for max_width in [None, Some(100.0_f32)] {
+                let mut ts_fast = TextSystem::new_local(&[bytes], ("Inter", "Inter"));
+                let mut ts_full = TextSystem::new_local(&[bytes], ("Inter", "Inter"));
+                take_plain_ascii_fast_hits();
+                let l_fast = ts_fast.layout_rich(s, &[], style, 1.0, max_width);
+                assert_eq!(
+                    take_plain_ascii_fast_hits(),
+                    1,
+                    "{label}: {s:?} must hit try_layout_plain_ascii"
+                );
+                let l_full =
+                    ts_full.layout_rich(s, &[Span::new(0, s.len())], style, 1.0, max_width);
+                assert_eq!(take_plain_ascii_fast_hits(), 0);
+                assert_eq!(
+                    layout_sig(&l_fast),
+                    layout_sig(&l_full),
+                    "{label}: {s:?} max_width={max_width:?}"
+                );
+            }
+        }
+        // Emoji must bypass try_layout_plain_ascii.
+        let mut ts = TextSystem::new_local(&[bytes], ("Inter", "Inter"));
+        take_plain_ascii_fast_hits();
+        let _ = ts.layout_rich("hi 🚀", &[], style, 1.0, None);
+        assert_eq!(
+            take_plain_ascii_fast_hits(),
+            0,
+            "{label}: emoji must bypass fast path"
+        );
+        // Mono + non-ASCII must bypass try_layout_plain_ascii (mono cell quantization parity).
+        let _ = ts.layout_rich("a · b", &[], style.mono(), 1.0, None);
+        assert_eq!(
+            take_plain_ascii_fast_hits(),
+            0,
+            "{label}: mono UI punct must bypass fast path"
+        );
+    }
+}

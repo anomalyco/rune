@@ -12,6 +12,10 @@ use rune_unicode::{
     lookup, word_break_boundaries,
 };
 
+#[path = "analyze_punct.rs"]
+mod punct;
+
+use super::ascii_table::scan_plain_ascii_or_ui_punct;
 use super::bidi::{BidiResolver, needs_bidi_resolution};
 use super::break_table::chromium_break_override;
 use super::unicode::{
@@ -84,6 +88,7 @@ pub struct Analysis {
     /// Per-paragraph `(byte_start, base_level)` preconverted from [`Self::para_levels`] once during analysis.
     pub para_byte_levels: Vec<(u32, BidiLevel)>,
     pub is_plain_ascii: bool,
+    pub(crate) is_plain_ascii_or_ui_punct: bool,
     analyzed_text_len: Option<usize>,
 }
 
@@ -95,6 +100,7 @@ impl Analysis {
         self.para_levels.clear();
         self.para_byte_levels.clear();
         self.is_plain_ascii = false;
+        self.is_plain_ascii_or_ui_punct = false;
         self.analyzed_text_len = None;
     }
     #[inline] pub fn char_info(&self) -> &[CharInfo] { &self.info }
@@ -187,15 +193,25 @@ impl Analyzer {
             out.analyzed_text_len = Some(0);
             return;
         }
-        let is_plain_ascii = text.as_bytes().iter().all(|&b| matches!(b, 0x20..=0x7E | b'\r' | b'\n'));
+        let (is_plain_ascii, is_ascii_or_punct) = if text.is_ascii() {
+            let plain = text.as_bytes().iter().all(|&b| matches!(b, 0x20..=0x7E | b'\r' | b'\n'));
+            (plain, plain)
+        } else {
+            (false, scan_plain_ascii_or_ui_punct(text.as_bytes()).is_some())
+        };
         out.is_plain_ascii = is_plain_ascii;
+        out.is_plain_ascii_or_ui_punct = is_ascii_or_punct;
 
         if mode.no_wrap {
-            self.analyze_no_wrap(text, base_direction, mode.byte_order_ltr, out);
-        } else if !(is_plain_ascii
+            self.analyze_no_wrap(text, base_direction, mode.byte_order_ltr, is_ascii_or_punct, out);
+        } else if !(is_ascii_or_punct
             && line_break.strictness != LineBreakStrictness::Anywhere
             && line_break.word_break == WordBreakMode::Normal
-            && self.try_analyze_ascii_fast(text, 0, base_direction, mode.byte_order_ltr, no_wrap_ranges, out))
+            && if is_plain_ascii {
+                self.try_analyze_ascii_fast(text, 0, base_direction, mode.byte_order_ltr, no_wrap_ranges, out)
+            } else {
+                self.try_analyze_ascii_punct_fast(text, 0, base_direction, mode.byte_order_ltr, line_break, no_wrap_ranges, out)
+            })
         {
             self.analyze_full(text, 0, base_direction, mode.byte_order_ltr, line_break, no_wrap_ranges, out);
         }
@@ -227,13 +243,14 @@ impl Analyzer {
                 out.paragraph_level = BidiLevel::new(1);
             }
             out.is_plain_ascii = whole_text_is_plain_ascii;
+            out.is_plain_ascii_or_ui_punct = whole_text_is_plain_ascii;
             out.analyzed_text_len = None;
             return;
         }
         let win_is_plain_ascii =
             win_text.as_bytes().iter().all(|&b| matches!(b, 0x20..=0x7E | b'\r' | b'\n'));
         if mode.no_wrap {
-            self.analyze_no_wrap(win_text, base_direction, mode.byte_order_ltr, out);
+            self.analyze_no_wrap(win_text, base_direction, mode.byte_order_ltr, win_is_plain_ascii, out);
         } else if !(win_is_plain_ascii
             && line_break.strictness != LineBreakStrictness::Anywhere
             && line_break.word_break == WordBreakMode::Normal
@@ -257,22 +274,23 @@ impl Analyzer {
             );
         }
         out.is_plain_ascii = whole_text_is_plain_ascii;
+        out.is_plain_ascii_or_ui_punct = whole_text_is_plain_ascii;
         out.analyzed_text_len = None;
     }
 
-    fn analyze_no_wrap(&mut self, text: &str, base_dir: BaseDirection, byte_order_ltr: bool, out: &mut Analysis) {
+    fn analyze_no_wrap(&mut self, text: &str, base_dir: BaseDirection, byte_order_ltr: bool, is_ascii_or_punct: bool, out: &mut Analysis) {
         let mut needs_bidi = false;
         if text.is_ascii() {
             self.reserve_ascii_info(out, text.len());
             let mut prev_cr = false;
             for &b in text.as_bytes() {
                 let mut info = ascii_base_info(b);
-                if !(prev_cr && b == b'\n') {
-                    info.flags |= F_GRAPHEME_START;
-                }
+                if !(prev_cr && b == b'\n') { info.flags |= F_GRAPHEME_START; }
                 prev_cr = b == b'\r';
                 out.info.push(info);
             }
+        } else if is_ascii_or_punct {
+            self.push_no_wrap_ascii_punct(text, out);
         } else {
             let mut g_iter = grapheme_boundaries(text).peekable();
             for (byte_pos, ch) in text.char_indices() {
