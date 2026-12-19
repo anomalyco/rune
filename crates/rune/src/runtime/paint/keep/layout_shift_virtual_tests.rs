@@ -622,3 +622,131 @@ fn deferred_cull_run_stops_at_row_boundary_on_outer_clip_resize_when_row_modifie
     assert_triple_parity(&rts, "deferred-inh-resize verify");
     assert_deferred_inh_parity(&rts[1], &rts[2], 0..rts[1].tree.nodes.len(), "deferred-inh-resize verify");
 }
+#[test]
+fn clip_fade_scroll_container_skips_strictly_offscreen_subtrees_and_matches_fresh() {
+    use super::layout_shift::offscreen::take_offscreen_subtree_skip_ranges;
+
+    #[derive(Clone)]
+    struct State {
+        tick: u32,
+        dirty_barrier: Option<usize>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let dirty = if s.tick % 2 == 0 {
+            rgb(0.20, 0.22, 0.26)
+        } else {
+            rgb(0.28, 0.30, 0.36)
+        };
+        let rows = (0..100).map(|i| {
+            let fill = if i == 0 || i == 90 || s.dirty_barrier == Some(i) {
+                dirty
+            } else {
+                rgb(0.10, 0.12, 0.16)
+            };
+            row()
+                .key(format!("row-{i}"))
+                .w(240.0)
+                .h(34.0)
+                .fill(fill)
+                .child(el().key(format!("child-{i}")).size(40.0, 12.0).fill(Color::WHITE))
+        });
+        col()
+            .key("vp")
+            .w(240.0)
+            .h(240.0)
+            .clip_fade(0.0, 12.0, 0.0, 12.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .children(rows)
+    }
+
+    let mut rts = make_triple(State { tick: 0, dirty_barrier: None }, view, (320.0, 240.0), 1.0, false);
+    rts[1].set_paint_keep_strict(true);
+    let vp_idx = node_by_key(&rts[1], "vp");
+    let vp_cold = rts[1].paint.inh_cold_of(&rts[1].paint.inh_scratch[vp_idx]);
+    assert_ne!(vp_cold.fade, [0.0; 4], "expected active clip_fade");
+    assert_ne!(vp_cold.paint_fade, [0.0; 4], "expected active paint_fade");
+
+    let r90 = node_by_key(&rts[1], "row-90");
+    let c90 = node_by_key(&rts[1], "child-90");
+
+    // Frame 1: scroll and dirty strictly offscreen `row-90`; `try_skip_offscreen_subtree` must skip it.
+    for r in &mut rts {
+        r.update(|s, tx| {
+            s.tick = 1;
+            tx.scroll_to_instant("vp", 0.0, 68.0);
+            tx.instant();
+        });
+    }
+    rts[0].frame(1.0 / 60.0);
+    let _ = take_offscreen_subtree_skip_ranges();
+    rts[1].frame(1.0 / 60.0);
+    let off_skips = take_offscreen_subtree_skip_ranges();
+    rts[2].paint.keep.or_insert().off_once = true;
+    rts[2].frame(1.0 / 60.0);
+    assert!(
+        off_skips.iter().any(|&(s, e)| s == r90 && e == c90 + 1),
+        "dirty offscreen row under clip_fade must skip; got {off_skips:?}",
+    );
+    assert!(!rts[1].paint.seen[r90]);
+    assert_triple_parity(&rts, "clip-fade-scroll-1");
+    assert_deferred_inh_parity(&rts[1], &rts[2], 0..rts[1].tree.nodes.len(), "clip-fade-scroll-1");
+
+    // Frame 2: same scroll offset with a dirty row immediately before `run_start` so sibling
+    // coalescing stops there and `try_skip_deferred_cull_run` runs under `clip_fade`.
+    let (_, run_start, run_end) = first_deferred_run(&rts[1]);
+    let run_row = rts[1].tree.nodes[run_start]
+        .key
+        .as_deref()
+        .and_then(|k| k.strip_prefix("row-"))
+        .and_then(|n| n.parse::<usize>().ok())
+        .expect("deferred run must start at a keyed row");
+    assert!(run_start + 1 < r90 && c90 < run_end && run_row > 0);
+    for r in &mut rts {
+        r.update(|s, tx| {
+            s.tick = 2;
+            s.dirty_barrier = Some(run_row - 1);
+            tx.instant();
+        });
+    }
+    rts[0].frame(1.0 / 60.0);
+    let _ = take_deferred_cull_skip_ranges();
+    let _ = take_offscreen_subtree_skip_ranges();
+    rts[1].frame(1.0 / 60.0);
+    let def_skips = take_deferred_cull_skip_ranges();
+    let off_skips2 = take_offscreen_subtree_skip_ranges();
+    rts[2].paint.keep.or_insert().off_once = true;
+    rts[2].frame(1.0 / 60.0);
+    assert!(
+        def_skips.iter().any(|&(s, e)| s == run_start && e == r90),
+        "clean deferred offscreen run under clip_fade must bulk-skip ({run_start}..{r90}); got {def_skips:?}",
+    );
+    assert!(
+        off_skips2.iter().any(|&(s, e)| s == r90 && e == c90 + 1),
+        "dirty offscreen row after deferred run under clip_fade must skip; got {off_skips2:?}",
+    );
+    assert_triple_parity(&rts, "clip-fade-deferred-2");
+    assert_deferred_inh_parity(&rts[1], &rts[2], 0..rts[1].tree.nodes.len(), "clip-fade-deferred-2");
+
+    // Frame 3: scroll further (crossing fade edge) and verify, then self-verify in strict mode.
+    for r in &mut rts {
+        r.update(|_, tx| {
+            tx.scroll_to_instant("vp", 0.0, 200.0);
+            tx.instant();
+        });
+    }
+    step_triple(&mut rts, 1.0 / 60.0);
+    assert_triple_parity(&rts, "clip-fade-scroll-3");
+    assert_deferred_inh_parity(&rts[1], &rts[2], 0..rts[1].tree.nodes.len(), "clip-fade-scroll-3");
+
+    rts[1].set_paint_keep_copies(false);
+    for r in &mut rts {
+        r.update(|s, tx| {
+            s.tick = 3;
+            tx.instant();
+        });
+    }
+    step_triple(&mut rts, 1.0 / 60.0);
+    assert_eq!(rts[1].paint_keep_mismatches(), 0, "clip-fade self-verify mismatch");
+    assert_triple_parity(&rts, "clip-fade-verify-4");
+}

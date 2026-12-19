@@ -167,6 +167,8 @@ impl Default for PaintRec {
     #[doc(hidden)] pub recording: bool,
     has_lifted: bool,
     #[doc(hidden)] pub in_lifted: bool,
+    /// `TreeState::has_sticky` at the previous recorded paint.
+    prev_has_sticky: bool,
     /// Blend space (`srgb_blend`) that the current `RuntimeCore::instances` stream was painted in.
     #[doc(hidden)] pub built_srgb_blend: Option<bool>,
     /// Frames stepped, and the one the last paint ran in: a second paint in a frame paints all.
@@ -364,7 +366,7 @@ impl PaintKeepCoreExt for RuntimeCore {
         let key = shareable.then(|| {
             let mut h = rune_motion::Fx::default();
             bits(&mut h, &[self.env.scale]);
-            (self.paint.srgb_blend, self.paint.native_dot_cycles, self.time_scale > 0.0, self.track_marks, self.reduced_motion, self.host.system_reduced_transparency, self.host.blur_allowed(), self.host.system_invert_colors, self.env.system_dark, self.text.emit_key_global(), self.tree.has_sticky, tree_order).hash(&mut h);
+            (self.paint.srgb_blend, self.paint.native_dot_cycles, self.time_scale > 0.0, self.track_marks, self.reduced_motion, self.host.system_reduced_transparency, self.host.blur_allowed(), self.host.system_invert_colors, self.env.system_dark, self.text.emit_key_global()).hash(&mut h);
             let ring = self.default_focus_ring();
             bits(&mut h, &[ring.width, ring.offset, ring.color.r, ring.color.g, ring.color.b, ring.color.a]);
             h.finish()
@@ -409,6 +411,7 @@ impl PaintKeepCoreExt for RuntimeCore {
         }
         if !k.recording {
             k.prev_plain_own = None;
+            k.prev_has_sticky = false;
             k.prev_lifted_gen = None;
             k.prev_paint_epoch = None;
             k.cur_layer_order_gen = None;
@@ -547,6 +550,7 @@ impl PaintKeepCoreExt for RuntimeCore {
             if struct_same { k.old_identity_len = Some(n); } else { k.end_nodes_gen = None; }
             struct_same
         };
+        let (has_sticky, prev_has_sticky) = (self.tree.has_sticky, k.prev_has_sticky);
         let (prev_plain_own, prev_any_screen_box, prev_lifted_gen) = (k.prev_plain_own, k.prev_any_screen_box, k.prev_lifted_gen);
         scan::fill_fits(self, clean_spans_ok && preserve_fits);
         self.prepare_virtual_origins(n);
@@ -554,6 +558,7 @@ impl PaintKeepCoreExt for RuntimeCore {
             let first_plain_own = scan::compute_plain_own(self);
             let k = self.paint.keep.or_insert();
             k.prev_plain_own = first_plain_own;
+            k.prev_has_sticky = has_sticky;
             k.prev_lifted_gen = has_lifted.then_some(layer_order_gen);
             k.prev_paint_epoch = Some(cur_epoch);
             k.cur_layer_order_gen = Some(layer_order_gen);
@@ -569,6 +574,19 @@ impl PaintKeepCoreExt for RuntimeCore {
         let k = self.paint.keep.or_insert();
         scan::mark_focus_dirty(&self.tree, k, self.kbd.focus.path(), cur_focus_flags, cur_default_ring);
         scan::mark_links_dirty(&self.tree, k, cur_links);
+        if has_sticky != prev_has_sticky {
+            if has_sticky && k.sticky_frame.len() != k.prev.len() {
+                k.sticky_frame.prepare_reusing_ancestors(k.prev.len(), None);
+            }
+            // `update_layer_paint_order` gives modal/portal nodes rank 257 only while `has_sticky`.
+            for (i, node) in self.tree.nodes.iter().enumerate() {
+                if node.handlers.get().is_some_and(|h| h.modal.is_some())
+                    || (self.tree.has_portal && node.portal_meta().is_some())
+                {
+                    k.scan_flags[i] |= SCAN_MOVED;
+                }
+            }
+        }
         for f in &mut k.scan_flags { if (*f & SCAN_MOVED) != 0 { *f |= SCAN_LAYOUT_CAND; } }
         for id in &k.moved {
             if let Some(&i) = self.tree.node_index.get(id) && i < n { k.scan_flags[i] |= SCAN_MOVED; }
@@ -590,6 +608,7 @@ impl PaintKeepCoreExt for RuntimeCore {
             && evicted_pages == 0
             && !logging()
             && !scan_ctx.any_per_node_dynamic
+            && !scan_ctx.has_modal
             && !has_ranged
             && lifted_ok
             && !any_screen_box
@@ -688,7 +707,8 @@ impl PaintKeepCoreExt for RuntimeCore {
         let k = self.paint.keep.or_insert();
         if !reuse_end { k.open.clear(); }
         k.end_nodes_gen = Some(nodes_gen);
-        k.prev_plain_own = scan_ctx.plain_own;
+        k.prev_plain_own = (!scan_ctx.has_modal).then_some(scan_ctx.plain_own).flatten();
+        k.prev_has_sticky = has_sticky;
         k.prev_lifted_gen = has_lifted.then_some(layer_order_gen);
         k.prev_paint_epoch = Some(cur_epoch);
         k.same_layer_order = same_topo_known && prev_layer_order_gen == Some(layer_order_gen);

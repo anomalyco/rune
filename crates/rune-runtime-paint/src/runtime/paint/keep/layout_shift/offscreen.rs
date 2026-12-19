@@ -109,9 +109,20 @@ fn inh_bits_eq(a: &Inh, b: &Inh) -> bool {
 
 #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn inh_cold_allows_offscreen_skip(pcold: &InhCold) -> bool {
+    // `.clip_fade` / scroll-edge fades only attenuate strictly inside `vis_clip`. Skip is safe
+    // whenever `inherit_fade` is an exact no-op (`paint_fade` cleared by an isolating layer, or
+    // `fade`/`paint_fade` and their origins match bit-for-bit) and all four values are finite.
+    let fade_ok = (pcold.fade == [0.0; 4] && pcold.paint_fade == [0.0; 4])
+        || ((pcold.paint_fade == [0.0; 4]
+            || (pcold.fade.map(f32::to_bits) == pcold.paint_fade.map(f32::to_bits)
+                && pcold.fade_origin.map(f32::to_bits)
+                    == pcold.paint_fade_origin.map(f32::to_bits)))
+            && pcold.fade.iter().all(|v| v.is_finite())
+            && pcold.fade_origin.iter().all(|v| v.is_finite())
+            && pcold.paint_fade.iter().all(|v| v.is_finite())
+            && pcold.paint_fade_origin.iter().all(|v| v.is_finite()));
     pcold.first_fade == 1.0
-        && pcold.fade == [0.0; 4]
-        && pcold.paint_fade == [0.0; 4]
+        && fade_ok
         && pcold.rounded.is_none()
         && pcold.outer.is_none()
         && pcold.anchor == [0.0; 2]
