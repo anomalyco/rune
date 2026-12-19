@@ -5,6 +5,26 @@ use crate::*;
 
 use super::{ActiveCap, Anchor, BoxMetaMap, CapsMap, LineCap};
 
+/// Reusable scratch buffers shared across lines of a single `collect_misplaced_pills` pass.
+#[derive(Default)]
+struct PillBreakScratch<'a> {
+    before: Vec<(usize, usize, f32, bool)>,
+    next_clusters: Vec<(usize, usize, f32, bool, bool)>,
+    atoms: Vec<(usize, usize, f32, bool, bool)>,
+    stale_lines: Vec<bool>,
+    boxes: Vec<InlineBoxView<'a>>,
+}
+
+impl PillBreakScratch<'_> {
+    #[inline]
+    fn clear_line(&mut self) {
+        self.before.clear();
+        self.next_clusters.clear();
+        self.atoms.clear();
+        self.boxes.clear();
+    }
+}
+
 /// Logical advance before `first_box` on `line`, and the advance of any contiguous non-whitespace
 /// prefix immediately preceding `first_start` on `line` (such as an opening `(` in `(https://…)`).
 fn logical_prefix_before(
@@ -14,8 +34,9 @@ fn logical_prefix_before(
     first_box: &InlineBoxView<'_>,
     first_start: usize,
     at: impl Fn(f32) -> f32,
+    before: &mut Vec<(usize, usize, f32, bool)>,
 ) -> (f32, f32) {
-    let mut before: Vec<(usize, usize, f32, bool)> = Vec::new();
+    before.clear();
     let mut has_rtl = false;
     for run in line.runs() {
         has_rtl |= run.is_rtl();
@@ -26,7 +47,7 @@ fn logical_prefix_before(
             }
         }
     }
-    rune_core::sort::small_sort_unstable_by(&mut before, |a, b| (a.0, a.1) < (b.0, b.1));
+    rune_core::sort::small_sort_unstable_by(before, |a, b| (a.0, a.1) < (b.0, b.1));
     let logical_x = if has_rtl || layout.is_rtl() {
         let mut x: f32 = before.iter().map(|c| c.2).sum();
         let target_ord = box_meta.get(&first_box.id).map(|&(_, ord)| ord);
@@ -84,20 +105,21 @@ fn orphan_line_fix(
     trail_id: Option<u64>,
     caps: &CapsMap,
     key: (usize, usize),
+    next_clusters: &mut Vec<(usize, usize, f32, bool, bool)>,
 ) -> Option<LineCap> {
     let m = line.metrics();
-    let mut next_clusters: Vec<(usize, usize, f32, bool, bool)> = Vec::new();
+    next_clusters.clear();
     for run in next.runs() {
         for c in run.clusters() {
             let r = c.text_range();
             next_clusters.push((r.start, r.end, c.advance(), c.is_space_or_nbsp(), c.is_hard_line_break()));
         }
     }
-    rune_core::sort::small_sort_unstable_by(&mut next_clusters, |a, b| (a.0, a.1) < (b.0, b.1));
+    rune_core::sort::small_sort_unstable_by(next_clusters, |a, b| (a.0, a.1) < (b.0, b.1));
     let first = next_clusters.iter().find(|c| !c.4)?;
 
     let (mut word_w, mut word_end) = (0.0f32, first.0);
-    for &(_, end, adv, is_ws, is_nl) in &next_clusters {
+    for &(_, end, adv, is_ws, is_nl) in next_clusters.iter() {
         if is_ws || is_nl { break; }
         word_w += adv;
         word_end = end;
@@ -118,7 +140,7 @@ fn orphan_line_fix(
             .count() as u32;
         for run in line.runs() { chars_on_line += run.clusters().count() as u32; }
         let (mut used, mut add_chars, mut took_visible, mut broke_mid_word) = (m.advance, 0u32, false, false);
-        for &(_, end, adv, is_ws, is_nl) in &next_clusters {
+        for &(_, end, adv, is_ws, is_nl) in next_clusters.iter() {
             if is_ws || is_nl { break; }
             let reserve = if trail_idx.is_some_and(|ti| end >= ti) { trail_w } else { 0.0 };
             if used + adv + reserve > room { broke_mid_word = true; break; }
@@ -164,12 +186,13 @@ fn split_overflowing_pill_line(
     box_meta: &BoxMetaMap,
     line: LineView<'_>,
     room: f32,
+    atoms: &mut Vec<(usize, usize, f32, bool, bool)>,
 ) -> Option<LineCap> {
+    atoms.clear();
     let m = line.metrics();
     if m.advance - m.hanging_advance <= room + 0.01 {
         return None;
     }
-    let mut atoms: Vec<(usize, usize, f32, bool, bool)> = Vec::new();
     for it in line.items() {
         if let PositionedItem::InlineBox(b) = it
             && b.kind == InlineBoxKind::InFlow
@@ -184,7 +207,7 @@ fn split_overflowing_pill_line(
             atoms.push((r.start, usize::MAX, c.advance(), c.is_space_or_nbsp(), c.is_hard_line_break()));
         }
     }
-    rune_core::sort::small_sort_unstable_by(&mut atoms, |a, b| (a.0, a.1) < (b.0, b.1));
+    rune_core::sort::small_sort_unstable_by(atoms, |a, b| (a.0, a.1) < (b.0, b.1));
     let mut non_hang = atoms.len();
     let mut rem_hang = m.hanging_advance;
     while non_hang > 0 && (atoms[non_hang - 1].4 || (rem_hang > 0.01 && atoms[non_hang - 1].3)) {
@@ -226,16 +249,16 @@ pub(super) fn collect_misplaced_pills(
     caps: &mut CapsMap,
 ) -> bool {
     let mut changed = false;
-    let mut stale_lines: Vec<bool> = Vec::new();
+    let mut scratch = PillBreakScratch::default();
     if !caps.by_anchor.is_empty() || !caps.active.is_empty() {
-        stale_lines.resize(lines_meta.len(), false);
+        scratch.stale_lines.resize(lines_meta.len(), false);
         let mut live_keys = FxHashSet::default();
         for (li, line) in layout.lines().enumerate() {
             let Some(&(key, _)) = lines_meta.get(li) else { break };
             live_keys.insert(key);
             let anchor = line_anchor(line, box_meta);
             let prev = caps.active.get(&key).copied();
-            if matches!(prev, Some(ActiveCap { anchor: Some(a), .. }) if a != anchor) { stale_lines[li] = true; }
+            if matches!(prev, Some(ActiveCap { anchor: Some(a), .. }) if a != anchor) { scratch.stale_lines[li] = true; }
             let target = caps.by_anchor.get(&(key.0, anchor))
                 .map(|&cap| ActiveCap { cap, anchor: Some(anchor) })
                 .or_else(|| caps.base.get(&key).map(|&cap| ActiveCap { cap, anchor: None }));
@@ -250,21 +273,20 @@ pub(super) fn collect_misplaced_pills(
     }
 
     let mut skip_line: Option<(usize, usize)> = None;
-    let mut boxes: Vec<InlineBoxView<'_>> = Vec::new();
     for (li, line) in layout.lines().enumerate() {
         let Some(&(key, room)) = lines_meta.get(li) else { break };
-        if stale_lines.get(li).copied().unwrap_or(false) || skip_line == Some(key) { continue; }
+        if scratch.stale_lines.get(li).copied().unwrap_or(false) || skip_line == Some(key) { continue; }
         let anchor = line_anchor(line, box_meta);
-        boxes.clear();
-        boxes.extend(line.items().filter_map(|it| match it {
+        scratch.clear_line();
+        scratch.boxes.extend(line.items().filter_map(|it| match it {
             PositionedItem::InlineBox(b) if b.id & PILL_BOX != 0 => Some(b),
             _ => None,
         }));
         let m = line.metrics();
         let at = |x: f32| x - m.inline_min_coord - m.offset;
         let mut adjusted = false;
-        for (k, lead) in boxes.iter().enumerate().filter(|(_, b)| b.id & 1 == 0) {
-            let trail = boxes.iter().find(|b| b.id == lead.id | 1);
+        for (k, lead) in scratch.boxes.iter().enumerate().filter(|(_, b)| b.id & 1 == 0) {
+            let trail = scratch.boxes.iter().find(|b| b.id == lead.id | 1);
             if trail.is_some_and(|t| at(t.x) + t.width <= room + 0.5) { continue; }
             let Some(&(lead_index, _)) = box_meta.get(&lead.id) else { continue };
             let trail_end = box_meta.get(&(lead.id | 1)).map_or(usize::MAX, |&(idx, _)| idx);
@@ -273,21 +295,24 @@ pub(super) fn collect_misplaced_pills(
             if bare_icon && has_label && m.advance - m.hanging_advance <= room + 0.5 { continue; }
             let mut first = k;
             while first >= 2
-                && boxes[first - 1].id & 1 == 1
-                && (boxes[first - 1].x + boxes[first - 1].width - boxes[first].x).abs() < 0.5
-                && boxes[first - 2].id == boxes[first - 1].id & !1
+                && scratch.boxes[first - 1].id & 1 == 1
+                && (scratch.boxes[first - 1].x + scratch.boxes[first - 1].width - scratch.boxes[first].x).abs() < 0.5
+                && scratch.boxes[first - 2].id == scratch.boxes[first - 1].id & !1
             {
                 first -= 2;
             }
-            let first_start = box_meta.get(&boxes[first].id).map_or(lead_index, |&(idx, _)| idx);
-            let (logical_x, prefix_w) = logical_prefix_before(layout, box_meta, line, &boxes[first], first_start, at);
+            let first_start = box_meta.get(&scratch.boxes[first].id).map_or(lead_index, |&(idx, _)| idx);
+            let (logical_x, prefix_w) =
+                logical_prefix_before(layout, box_meta, line, &scratch.boxes[first], first_start, at, &mut scratch.before);
             let prefix_start = (logical_x - prefix_w).max(0.0);
 
             let fix = if prefix_start < 0.5 {
                 if trail.is_some() {
                     None
                 } else if !has_label {
-                    layout.get(li + 1).and_then(|next| orphan_line_fix(layout, box_meta, line, next, room, wrap_anywhere, Some(lead.id | 1), caps, key))
+                    layout.get(li + 1).and_then(|next| {
+                        orphan_line_fix(layout, box_meta, line, next, room, wrap_anywhere, Some(lead.id | 1), caps, key, &mut scratch.next_clusters)
+                    })
                 } else if !wrap_anywhere {
                     layout.get(li + 1).and_then(|next| {
                         let nm = next.metrics();
@@ -299,7 +324,7 @@ pub(super) fn collect_misplaced_pills(
                     None
                 }
             } else {
-                Some(shrink_before_box(logical_x, prefix_w, boxes[first].width, true))
+                Some(shrink_before_box(logical_x, prefix_w, scratch.boxes[first].width, true))
             };
             if let Some(cap_val) = fix && caps.insert_anchored(key, anchor, cap_val) {
                 changed = true;
@@ -310,8 +335,8 @@ pub(super) fn collect_misplaced_pills(
         }
         if adjusted { continue; }
         if wrap_anywhere
-            && boxes.iter().any(|b| b.id & PILL_BARE == 0)
-            && let Some(cap_val) = split_overflowing_pill_line(box_meta, line, room)
+            && scratch.boxes.iter().any(|b| b.id & PILL_BARE == 0)
+            && let Some(cap_val) = split_overflowing_pill_line(box_meta, line, room, &mut scratch.atoms)
             && caps.insert_anchored(key, anchor, cap_val)
         {
             changed = true;
@@ -323,9 +348,12 @@ pub(super) fn collect_misplaced_pills(
             PositionedItem::InlineBox(b) if b.id & SPAN_BOX != 0 && b.id & 1 == 0 => {
                 let &(ib_index, _) = box_meta.get(&b.id)?;
                 if !(lr.start >= lr.end || ib_index >= lr.end) { return None; }
-                let (logical_x, prefix_w) = logical_prefix_before(layout, box_meta, line, &b, ib_index, at);
+                let (logical_x, prefix_w) =
+                    logical_prefix_before(layout, box_meta, line, &b, ib_index, at, &mut scratch.before);
                 if (logical_x - prefix_w).max(0.0) < 0.5 {
-                    layout.get(li + 1).and_then(|next| orphan_line_fix(layout, box_meta, line, next, room, wrap_anywhere, Some(b.id | 1), caps, key))
+                    layout.get(li + 1).and_then(|next| {
+                        orphan_line_fix(layout, box_meta, line, next, room, wrap_anywhere, Some(b.id | 1), caps, key, &mut scratch.next_clusters)
+                    })
                 } else {
                     Some(shrink_before_box(logical_x, prefix_w, b.width, false))
                 }

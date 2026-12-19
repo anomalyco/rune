@@ -802,3 +802,107 @@ fn plain_text_trailing_spaces_stay_uncollapsed_while_post_pill_caret_stays_stric
         }
     }
 }
+
+#[test]
+fn multi_line_pills_and_span_boxes_stay_deterministic_with_reused_scratch() {
+    let content = "prefix @alpha_chip @beta_chip\n@gamma_long_identifier_chip tail\nlead @delta_chip boxed_word\n";
+    let pill_for = |needle: &str| {
+        let start = content.find(needle).unwrap();
+        plain_pill(start, start + needle.len())
+    };
+    let pills = [
+        pill_for("@alpha_chip"),
+        pill_for("@beta_chip"),
+        pill_for("@gamma_long_identifier_chip"),
+        pill_for("@delta_chip"),
+    ];
+    let box_start = content.find("boxed_word").unwrap();
+    let span_boxes = [SpanBoxRun {
+        start: box_start as u32,
+        end: (box_start + "boxed_word".len()) as u32,
+        style: SpanBox::new().pad_x(6.0, 6.0),
+    }];
+    let style = body();
+    let max_passes = 4 * (pills.len() + span_boxes.len() * 2) + 1;
+
+    let snapshot = |laid: &crate::BrokenParagraph| {
+        laid.lines()
+            .map(|line| {
+                let boxes: Vec<_> = line
+                    .items()
+                    .filter_map(|it| match it {
+                        PositionedItem::InlineBox(b) => {
+                            Some((b.id, b.x.to_bits(), b.width.to_bits()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                (line.text_range(), line.metrics().advance.to_bits(), boxes)
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let max_single_atom = |laid: &crate::BrokenParagraph| -> f32 {
+        let mut max_atom = 0.0f32;
+        for line in laid.lines() {
+            for it in line.items() {
+                match it {
+                    PositionedItem::InlineBox(b)
+                        if b.kind == crate::engine::InlineBoxKind::InFlow =>
+                    {
+                        max_atom = max_atom.max(b.width);
+                    }
+                    PositionedItem::GlyphRun(gr) => {
+                        for c in gr.run().clusters() {
+                            max_atom = max_atom.max(c.advance());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        max_atom
+    };
+
+    for wrap_anywhere in [false, true] {
+        let input = pill_input(content, &pills, &span_boxes, style, wrap_anywhere);
+        for room in [48.0f32, 96.0, 144.0, 220.0] {
+            let mut ts_a = TextSystem::default();
+            let _ = super::take_line_break_passes();
+            let laid_a = ts_a.layout_for_spec(&input, 1.0, Some(room), Alignment::Start);
+            let passes = super::take_line_break_passes();
+            assert!(
+                passes <= max_passes,
+                "wrap_anywhere={wrap_anywhere} room={room} exceeded pass bound: {passes} > {max_passes}"
+            );
+
+            let mut ts_b = TextSystem::default();
+            let laid_b = ts_b.layout_for_spec(&input, 1.0, Some(room), Alignment::Start);
+            assert_eq!(
+                snapshot(&laid_a),
+                snapshot(&laid_b),
+                "wrap_anywhere={wrap_anywhere} room={room} diverged across runs"
+            );
+
+            let pill_boxes: usize = laid_a
+                .lines()
+                .map(|l| inline_boxes_on_line(&l, PILL_BOX))
+                .sum();
+            let span_box_count: usize = laid_a
+                .lines()
+                .map(|l| inline_boxes_on_line(&l, crate::SPAN_BOX))
+                .sum();
+            assert_eq!(pill_boxes, pills.len() * 2);
+            assert_eq!(span_box_count, span_boxes.len() * 2);
+
+            if wrap_anywhere {
+                let atom = max_single_atom(&laid_a);
+                assert!(
+                    laid_a.width() <= room.max(atom) + 0.01,
+                    "wrap_anywhere room={room} overflowed single atom: width={} atom={atom}",
+                    laid_a.width()
+                );
+            }
+        }
+    }
+}

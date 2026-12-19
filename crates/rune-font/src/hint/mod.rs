@@ -23,6 +23,8 @@ mod zone;
 use alloc::vec::Vec;
 use core::fmt;
 
+use rune_alloc::SmallVec;
+
 use crate::be::{i16_at, tags, try_reserve, try_resize_fill, u16_at, u32_at, vec_bytes};
 use crate::error::FontError;
 use crate::gvar::PHANTOM_POINTS;
@@ -305,7 +307,7 @@ pub struct HintInstance {
     pub(crate) axis_count: u16,
     pub(crate) units_per_em: u16,
     pub(crate) ppem: f32,
-    pub(crate) coords: Vec<F2Dot14>,
+    pub(crate) coords: SmallVec<F2Dot14, 8>,
     pub(crate) has_glyf: bool,
     pub(crate) requested_mode: HintMode,
     pub(crate) autohint: Option<AutoHintMetrics>,
@@ -337,8 +339,11 @@ impl HintInstance {
         if !ppem.is_finite() || ppem <= 0.0 || ppem >= MAX_PPEM {
             return Err(HintError::InvalidPpem);
         }
-        let mut owned_coords = Vec::new();
-        copy_into(&mut owned_coords, coords)?;
+        let mut owned_coords: SmallVec<F2Dot14, 8> = SmallVec::new();
+        owned_coords
+            .try_reserve(coords.len())
+            .map_err(|_| FontError::OutOfMemory)?;
+        owned_coords.extend_from_slice(coords);
         let resolved_mode = match mode {
             HintMode::AutoFallback => {
                 if program.has_hinting() {
