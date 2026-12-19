@@ -168,7 +168,11 @@ impl RuntimeCore {
             let r = [rect_pt[0].max(c[0] / s), rect_pt[1].max(c[1] / s), rect_pt[2].min(c[2] / s), rect_pt[3].min(c[3] / s)];
             self.hit.push_help_hit(self.tree.nodes[i].id, r, hits_before, None);
             // The cold block the test above read: a held-open tooltip costs nothing to find later.
-            if self.hit.help_held.is_none() && r[2] > r[0] && r[3] > r[1] && self.tree.nodes[i].cold.get().is_some_and(|c| c.help_open) { self.hit.help_held = Some(self.tree.nodes[i].id); }
+            if self.hit.help_held.is_none() && r[2] > r[0] && r[3] > r[1] && self.tree.nodes[i].cold.get().is_some_and(|c| c.help_open) {
+                let id = self.tree.nodes[i].id;
+                let held_r = if self.paint.spatial.cur_sid_of(i) != 0 { self.hit_screen_rect(id, r) } else { r };
+                if held_r[2] > held_r[0] && held_r[3] > held_r[1] { self.hit.help_held = Some(id); }
+            }
         }
         if self.tree.has_link_help && self.tree.nodes[i].text().and_then(|t| t.cold.get()).is_some_and(|c| c.links.iter().any(|l| l.help.is_some())) && !self.subtree_exiting(i) && self.allowed(i) && effective_opacity > 0.001 && visible {
             let c = if self.tree.nodes[i].parent().is_some() { pinh_clip } else { NO_CLIP };

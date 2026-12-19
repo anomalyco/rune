@@ -69,7 +69,9 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         }
         let allow = !self.paint.is_snapshot()
             && self.paint.paint_rank.is_none()
+            && !self.tree.has_retained_layer
             && !self.paint.has_active_retained_layers()
+            && !self.paint.has_busy_retained_layers()
             && !self.tree.has_above
             && !self.tree.has_raise
             && !self.paint.has_lifted_anchors()
@@ -229,7 +231,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
             return false;
         }
         let pc_orig = *a.pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(a.pinh));
-        if pc_orig.in_scroll || pc_orig.snap_phase != 0.0 || pc_orig.snap_phase_err != 0.0 || pc_orig.rigid_gliding != [false; 2] {
+        if pc_orig.in_scroll || pc_orig.snap_phase != 0.0 || pc_orig.snap_phase_err != 0.0 || pc_orig.rigid_gliding != [false; 2] || pc_orig.group_hidden || pc_orig.group_rect != inh::DEFAULT_GROUP_RECT {
             return false;
         }
         let n = &self.tree.nodes[a.i];
