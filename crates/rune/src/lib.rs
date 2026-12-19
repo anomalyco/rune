@@ -1141,7 +1141,7 @@ fn init_rune_el_hooks_cold() {
     rune_el::hooks::register_perf_warn(rune_el::hooks::PerfWarnHooks {
         live_text_ignored: |site, reason| { #[cfg(debug_assertions)] runtime::tooling_hooks::live_text_ignored(site, reason); #[cfg(not(debug_assertions))] let _ = (site, reason); },
         text_wrap_ignored: |method, site| { #[cfg(debug_assertions)] tooling::perf_warn::text_wrap_ignored(method, site); #[cfg(not(debug_assertions))] let _ = (method, site); },
-        text_align_ignored: |method, site| { #[cfg(debug_assertions)] tooling::perf_warn::text_align_ignored(method, site); #[cfg(not(debug_assertions))] let _ = (method, site); },
+        #[cfg(debug_assertions)] text_align_ignored: tooling::perf_warn::text_align_ignored,
         virtual_rows_append_broken: |path, site, index, expected, actual| { #[cfg(debug_assertions)] tooling::perf_warn::virtual_rows_append_broken(path, site, index, expected, actual); #[cfg(not(debug_assertions))] let _ = (path, site, index, expected, actual); },
         reveal_selected_on_virtual_rows: |path, site| { #[cfg(debug_assertions)] tooling::perf_warn::reveal_selected_on_virtual_rows(path, site); #[cfg(not(debug_assertions))] let _ = (path, site); },
         memo_key_replaced: |id, existing, site| { #[cfg(debug_assertions)] tooling::perf_warn::memo_key_replaced(id, existing, site); #[cfg(not(debug_assertions))] let _ = (id, existing, site); },

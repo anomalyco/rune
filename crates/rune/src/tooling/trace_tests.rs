@@ -876,9 +876,9 @@ fn tree_json_emits_ink_bounds_for_non_empty_unsecured_text_only() {
                     .font(style),
             )
             .child(
-                crate::text("Hi")
+                crate::text("Alpha beta parameterization")
                     .key("wrapped-center")
-                    .size(200.0, 60.0)
+                    .size(150.0, 100.0)
                     .font(style)
                     .wrap()
                     .align(crate::Align::Center)
@@ -923,12 +923,16 @@ fn tree_json_emits_ink_bounds_for_non_empty_unsecured_text_only() {
         assert!(si[2] > 0.0 && si[2] < 100.0 && si[3] > 0.0 && si[3] <= 24.0, "scale={scale} start={si:?}");
         assert!((si[0] - sr[0]).abs() <= 1.0 && (si[1] - sr[1]).abs() <= 1.0, "scale={scale} {sr:?} {si:?}");
 
-        for key in ["center", "wrapped-center"] {
-            let (r, ib) = (read_rect(node(key), "rect"), read_rect(node(key), "inkBounds"));
-            assert!(ib[2] > 0.0 && ib[2] < 100.0, "scale={scale} {key}={ib:?}");
-            assert!(((ib[0] + ib[2] * 0.5) - (r[0] + r[2] * 0.5)).abs() <= 1.5, "scale={scale} {key} x: {r:?} {ib:?}");
-            assert!(((ib[1] + ib[3] * 0.5) - (r[1] + r[3] * 0.5)).abs() <= 1.5, "scale={scale} {key} y: {r:?} {ib:?}");
-        }
+        let (cr, ci) = (read_rect(node("center"), "rect"), read_rect(node("center"), "inkBounds"));
+        assert!(ci[2] > 0.0 && ci[2] < 100.0, "scale={scale} center={ci:?}");
+        assert!(((ci[0] + ci[2] * 0.5) - (cr[0] + cr[2] * 0.5)).abs() <= 1.5, "scale={scale} center x: {cr:?} {ci:?}");
+        assert!(((ci[1] + ci[3] * 0.5) - (cr[1] + cr[3] * 0.5)).abs() <= 1.5, "scale={scale} center y: {cr:?} {ci:?}");
+
+        let (wr, wi) = (read_rect(node("wrapped-center"), "rect"), read_rect(node("wrapped-center"), "inkBounds"));
+        assert!(wi[2] > si[2] && wi[2] < wr[2], "scale={scale} wrapped-center w: {wr:?} {wi:?}");
+        assert!(wi[3] > si[3] * 1.5 && wi[3] < wr[3], "scale={scale} wrapped-center h: {wr:?} {wi:?}");
+        assert!(((wi[0] + wi[2] * 0.5) - (wr[0] + wr[2] * 0.5)).abs() <= 1.5, "scale={scale} wrapped-center x: {wr:?} {wi:?}");
+        assert!(((wi[1] + wi[3] * 0.5) - (wr[1] + wr[3] * 0.5)).abs() <= 1.5, "scale={scale} wrapped-center y: {wr:?} {wi:?}");
 
         let (er, ei) = (read_rect(node("end"), "rect"), read_rect(node("end"), "inkBounds"));
         assert!(((ei[0] + ei[2]) - (er[0] + er[2])).abs() <= 1.5, "scale={scale} end x: {er:?} {ei:?}");

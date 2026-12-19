@@ -96,9 +96,11 @@ pub mod render {
 #[doc(hidden)]
 pub mod tooling {
     pub mod perf_warn {
+        #[cfg(debug_assertions)]
+        pub use crate::hooks::text_align_ignored;
         pub use crate::hooks::{
-            live_text_ignored, reveal_selected_on_virtual_rows, text_align_ignored,
-            text_wrap_ignored, memo_id_reused, memo_key_replaced, virtual_rows_append_broken,
+            live_text_ignored, reveal_selected_on_virtual_rows, text_wrap_ignored,
+            memo_id_reused, memo_key_replaced, virtual_rows_append_broken,
         };
     }
 }
