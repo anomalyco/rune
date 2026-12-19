@@ -610,8 +610,13 @@ pub fn app_focused() -> bool {
 /// - **iOS:** opens the app's notification settings in Settings via UIKit
 ///   (`UIApplicationOpenNotificationSettingsURLString` on iOS 16+, falling back to
 ///   `UIApplicationOpenSettingsURLString`).
-/// - **Linux, web, Android, and elsewhere:** returns [`OpenSettingsError::Unsupported`] (there is
-///   no shared system notification settings page); check [`open_settings_supported`] beforehand to
+/// - **Android:** launches `Settings.ACTION_APP_NOTIFICATION_SETTINGS` (API 26+) for the current
+///   package via the active `Activity` or `applicationContext` (adding
+///   `Intent.FLAG_ACTIVITY_NEW_TASK` when launched from a non-`Activity` context), falling back
+///   to `Settings.ACTION_APPLICATION_DETAILS_SETTINGS` (`package:<pkg>`) on API `< 26` or when no
+///   activity handles the notification-settings intent.
+/// - **Linux, web, and elsewhere:** returns [`OpenSettingsError::Unsupported`] (there is no
+///   shared system notification settings page); check [`open_settings_supported`] beforehand to
 ///   hide the button on unsupported platforms.
 /// - **Headless / memory mode** (automatically engaged by any Rune headless run or
 ///   `App::headless_runtime`, or via [`set_headless`], `RUNE_NOTIFY=memory`, or tests): records the
@@ -642,7 +647,16 @@ fn open_settings_system() -> Result<(), OpenSettingsError> {
     {
         ios::open_settings()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "ios")))]
+    #[cfg(target_os = "android")]
+    {
+        android::open_settings()
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "ios",
+        target_os = "android"
+    )))]
     {
         Err(settings::unsupported_for_platform())
     }

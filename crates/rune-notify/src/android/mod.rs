@@ -31,6 +31,7 @@ mod media;
 mod notify;
 mod permissions;
 mod requests;
+mod settings;
 
 use std::ffi::c_void;
 use std::ptr;
@@ -51,6 +52,7 @@ pub(super) use self::host::app_focused;
 pub(super) use self::permissions::interruptions_allowed;
 pub use self::requests::on_request_permissions_result;
 pub(super) use self::requests::{permission, request_permission};
+pub(super) use self::settings::open_settings;
 
 pub use super::android_format::{
     ACTION_NOTIFICATION_CLICK, CHANNEL_ID_DEFAULT, CHANNEL_ID_SILENT, CHANNEL_ID_URGENT,
