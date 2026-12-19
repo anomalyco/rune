@@ -962,6 +962,7 @@ fn tiled_inline_backing_transitions_require_full_rect_damage_and_gap_skips_defer
     assert_eq!(step(&mut renderer, &mut atlas, &s0, &far, false), Ok(KeptDraw::Whole));
     let tiled_haz = renderer.layers.hazards.entries[0].clone();
     assert_eq!((tiled_haz.partial_mode, tiled_haz.local_bounds), (LayerPartialMode::Pointwise, [0, 0, 129, 129]));
+    assert_eq!(tiled_haz.content, crate::hash_bits::LayerContentSig::Tiled { node: 404 });
     // 100 skipped frames via `layers.frame_seq` prevent two isolated resizes from deferring.
     assert_eq!(step(&mut renderer, &mut atlas, &scene_w(5008.0), &far, false), Ok(KeptDraw::Partial));
     renderer.layers.frame_seq += 100;

@@ -499,15 +499,17 @@ impl Layers {
                         content_size: [f32_bits(t.content_size[0]), f32_bits(t.content_size[1])],
                     }
                 }
-                // `Target::identity` is strictly `>= 1`, so `0` is distinct from monolithic
-                // `Disposition::Cached` targets; unchanged-envelope tiled frames stay equal without
-                // hashing all child instances, while `Tiled <-> Inline` transitions add or remove
-                // the entry and require full-rect coverage.
-                Disposition::Tiled { .. } => LayerContentSig::Cached {
-                    target_identity: 0,
-                    cache: None,
-                    content_size: [0, 0],
-                },
+                // Dedicated `Tiled` variant keyed by `ActiveTiledLayer::node` so unchanged-envelope
+                // tiled frames stay equal without hashing child instances, overlapping layers
+                // swapping `Tiled <-> Inline` never alias, and `Tiled` never collides with
+                // `LayerContentSig::Cached` for any `u64` node ID or `Target::identity`.
+                Disposition::Tiled { .. } => {
+                    let Some(t) = self.tiled.get(i) else {
+                        hazards.non_finite = true;
+                        continue;
+                    };
+                    LayerContentSig::Tiled { node: t.node }
+                }
                 Disposition::Inline | Disposition::InlineCutout(_) | Disposition::Skip => continue,
             };
             let partial_mode = if is_sfb
@@ -545,3 +547,7 @@ impl Layers {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "hazards_tests.rs"]
+mod tests;
