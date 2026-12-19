@@ -58,6 +58,11 @@ pub struct Dx12TextureInner {
     /// Weak so `ErrorHub` callbacks capturing textures, views, or bind groups cannot form a cycle.
     pub(crate) hub: OnceLock<Weak<ErrorHub>>,
     pub(crate) counters: OnceLock<Arc<Dx12Counters>>,
+    /// Non-owning link to a swapchain-owned cached default view (populated only via
+    /// [`Dx12Texture::init_default_view_cache`]). `Weak` prevents a cycle back through
+    /// `Dx12TextureViewInner::texture`, and the leaf mutex serializes upgrades against swapchain
+    /// resize refcount checks.
+    default_view: Option<Mutex<Weak<Dx12TextureViewInner>>>,
     _placed: Option<PlacedAllocation>,
     _live: Option<Dx12Live>,
 }
@@ -217,6 +222,7 @@ impl Dx12Texture {
                 heaps: Arc::clone(heaps),
                 hub: OnceLock::new(),
                 counters: OnceLock::new(),
+                default_view: None,
                 _placed: placed,
                 _live: None,
             }),
@@ -268,6 +274,7 @@ impl Dx12Texture {
                 heaps,
                 hub: OnceLock::new(),
                 counters: OnceLock::new(),
+                default_view: None,
                 _placed: None,
                 _live: None,
             }),
@@ -404,7 +411,53 @@ impl Dx12Texture {
         *cur = target;
     }
 
+    /// Creates and links a cached default view on a newly constructed swapchain backbuffer,
+    /// storing only a `Weak` handle inside `Dx12TextureInner` and returning the owning
+    /// [`Dx12TextureView`] for the swapchain to hold until resize, unconfigure, or drop.
+    pub(crate) fn init_default_view_cache(&mut self) -> Result<Dx12TextureView, Dx12Error> {
+        Arc::get_mut(&mut self.inner)
+            .expect("newly created swapchain backbuffer is uniquely owned")
+            .default_view = Some(Mutex::new(Weak::new()));
+        let view = self.create_view_uncached(&types::TextureViewDescriptor::default())?;
+        if let Some(slot) = self.inner.default_view.as_ref() {
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&view.inner);
+        }
+        Ok(view)
+    }
+
+    /// Returns whether any reference to this backbuffer or its swapchain-owned `cached` default
+    /// view exists outside the swapchain's own `(buffers[i], default_views[i])` pair.
+    ///
+    /// Holds the leaf `default_view` mutex while reading `cached` strong count (`Acquire`) before
+    /// `self` strong count (`Acquire`) so a holder cannot transfer its reference between
+    /// `cached.texture` and a `Weak::upgrade` across the two reads.
+    pub(crate) fn has_external_ref_with_cached_view(&self, cached: &Dx12TextureView) -> bool {
+        let guard = self
+            .inner
+            .default_view
+            .as_ref()
+            .map(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()));
+        let external = Arc::strong_count(&cached.inner) > 1 || Arc::strong_count(&self.inner) > 2;
+        drop(guard);
+        external
+    }
+
     pub fn create_view(
+        &self,
+        desc: &types::TextureViewDescriptor<types::Label<'_>>,
+    ) -> Result<Dx12TextureView, Dx12Error> {
+        if let Some(slot) = self.inner.default_view.as_ref()
+            && is_default_view_desc(desc)
+        {
+            let cached = slot.lock().unwrap_or_else(|e| e.into_inner()).upgrade();
+            if let Some(inner) = cached {
+                return Ok(Dx12TextureView { inner });
+            }
+        }
+        self.create_view_uncached(desc)
+    }
+
+    fn create_view_uncached(
         &self,
         desc: &types::TextureViewDescriptor<types::Label<'_>>,
     ) -> Result<Dx12TextureView, Dx12Error> {
@@ -417,7 +470,7 @@ impl Dx12Texture {
             texture: self.clone(), format, dimension: view_dim,
             base_mip, mip_count, base_layer, layer_count, aspect: desc.aspect,
             rtv: None, dsv: None, ro_dsvs: Default::default(), srv: None, uav: None,
-            heaps: Arc::clone(&self.heaps), _live: None,
+            heaps: Arc::clone(&self.heaps), _live: OnceLock::new(),
         };
         if !is_depth && self.usage.contains(types::TextureUsages::RENDER_ATTACHMENT) {
             let h = self.heaps.rtv.alloc(&self.device)?;
@@ -500,10 +553,34 @@ impl Dx12Texture {
                 layer_count: 1,
                 aspect: types::TextureAspect::All,
                 rtv, dsv, ro_dsvs: Default::default(), srv: None, uav: None,
-                heaps: Arc::clone(&self.heaps), _live: None,
+                heaps: Arc::clone(&self.heaps), _live: OnceLock::new(),
             }),
         }))
     }
+}
+
+#[inline]
+fn is_default_view_desc(desc: &types::TextureViewDescriptor<types::Label<'_>>) -> bool {
+    let types::TextureViewDescriptor {
+        label,
+        format,
+        dimension,
+        usage,
+        aspect,
+        base_mip_level,
+        mip_level_count,
+        base_array_layer,
+        array_layer_count,
+    } = desc;
+    label.is_none()
+        && format.is_none()
+        && dimension.is_none()
+        && usage.is_none()
+        && matches!(aspect, types::TextureAspect::All)
+        && *base_mip_level == 0
+        && mip_level_count.is_none()
+        && *base_array_layer == 0
+        && array_layer_count.is_none()
 }
 
 #[doc(hidden)]
@@ -523,7 +600,7 @@ pub struct Dx12TextureViewInner {
     srv: Option<CpuHandle>,
     uav: Option<CpuHandle>,
     heaps: Arc<DescriptorHeaps>,
-    _live: Option<Dx12Live>,
+    _live: OnceLock<Dx12Live>,
 }
 
 impl Drop for Dx12TextureViewInner {
@@ -559,9 +636,8 @@ impl Deref for Dx12TextureView {
 
 impl Dx12TextureView {
     pub(crate) fn attach_live(&mut self, live: Dx12Live) {
-        Arc::get_mut(&mut self.inner)
-            .expect("newly created Dx12TextureView is uniquely owned")
-            ._live = Some(live);
+        // Cached swapchain default views are shared across frames; keep the first counter guard.
+        drop(self.inner._live.set(live));
     }
 
     #[inline]
