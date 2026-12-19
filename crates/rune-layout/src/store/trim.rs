@@ -270,6 +270,7 @@ impl LayoutStore {
         self.prev_live_slots.clear();
         if idle_rest {
             self.commit_dirty_slots = Vec::new();
+            self.oof_only_slots = Vec::new();
             self.box_written_slots = Vec::new();
             self.boxes_clean_since_apply = false;
         }
@@ -284,6 +285,7 @@ impl LayoutStore {
         shrink_vec(&mut self.curr_children, idle_rest, curr_cap);
         shrink_vec(&mut self.child_scratch, idle_rest, 64);
         shrink_vec(&mut self.commit_dirty_slots, idle_rest, 64);
+        shrink_vec(&mut self.oof_only_slots, idle_rest, 64);
         shrink_vec(&mut self.dirty_child_positions, idle_rest, 64);
         shrink_vec(&mut self.mutated_slots, idle_rest, mut_cap);
         shrink_vec(&mut self.free, idle_rest, free_cap);
@@ -350,6 +352,7 @@ impl LayoutStore {
             self.free.clear();
             self.mutated_slots.clear();
             self.commit_dirty_slots.clear();
+            self.oof_only_slots.clear();
             self.dirty_child_positions.clear();
             self.uniform_grids.clear();
             self.curr_live_slots.clear();
@@ -458,6 +461,7 @@ impl LayoutStore {
                 + self.curr_children.capacity()
                 + self.child_scratch.capacity()
                 + self.commit_dirty_slots.capacity()
+                + self.oof_only_slots.capacity()
                 + self.dirty_child_positions.capacity()
                 + self.mutated_slots.capacity()
                 + self.curr_live_slots.capacity()

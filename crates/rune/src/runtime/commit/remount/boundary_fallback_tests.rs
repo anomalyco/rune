@@ -497,7 +497,8 @@ fn multi_pass_solver_and_placement_telemetry_sums_all_passes_preserving_layout_n
     assert_eq!(rt.stats.layout_nodes, total);
     assert_eq!(rt.stats.layout_total_nodes, total);
     assert_eq!(rt.stats.layout_commit_kind, Some("rebuild"));
-    assert_eq!(rt.stats.layout_placed_nodes, total * 2);
+    // The second placement pass only re-places the single clamped `clamped-pop` overlay node.
+    assert_eq!(rt.stats.layout_placed_nodes, total + 1);
     assert_eq!(rt.stats.layout_text_visited_nodes, 1);
     assert!(rt.stats.layout_solver_visits > total);
 }

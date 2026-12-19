@@ -473,8 +473,9 @@ impl RuntimeCore {
         if commit::retained::retained_region_active() && kind == CommitKind::Retained {
             return self.with_view_scopes(|this| {
                 let selection = this.selection_by_path();
+                let prev_above_fit = this.commit.reuse.above_fit_styles.clone();
                 let (m, text) = this.reused_measurement(app, true);
-                match m.splice_retained(text, tx) {
+                match m.splice_retained(text, tx, &prev_above_fit) {
                     commit::retained::SpliceOutcome::Measured(measured) => {
                         this.stats.layout_total_nodes = measured.nodes.len();
                         this.stats.layout_commit_kind = Some("retained");

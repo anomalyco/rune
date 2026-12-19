@@ -568,10 +568,11 @@ impl RuntimeCore {
         {
             return Some(RetainedFallbackReason::EnvironmentChanged);
         }
+        // Exterior `anchored_fit` overlays and `above_fit_styles` are validated per-splice in
+        // `splice_retained_cold` (unrelated overlays stay preserved on the subtree path while
+        // `aspect_fit` still falls back via `UntouchedScan`). Keep `has_redacted` fail-closed.
         if !self.tree.aspect_snap.is_empty()
             || !relayout::pixel_aspects_unchanged(&self.tree)
-            || !self.commit.reuse.above_fit_styles.is_empty()
-            || self.commit.retained.has_non_reusable_global
             || self.commit.retained.has_redacted
         {
             return Some(RetainedFallbackReason::UnsupportedSubtree);

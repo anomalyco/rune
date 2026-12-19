@@ -7,6 +7,7 @@ use crate::memo::retained::{RetainedBuilderFn, RetainedFallbackReason};
 
 use super::*;
 
+mod bounds;
 #[doc(hidden)] pub mod eligibility;
 #[doc(hidden)] pub mod expand;
 #[doc(hidden)] pub mod plan;
@@ -72,11 +73,45 @@ impl Measurement<'_> {
         self,
         text: &mut TextSystem,
         tx: &Tx,
+        prev_above_fit: &[(usize, CompactStyle)],
     ) -> SpliceOutcome {
         if !retained_region_active() {
             return SpliceOutcome::Fallback;
         }
-        self.splice_retained_cold(text, tx)
+        self.splice_retained_cold(text, tx, prev_above_fit)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rollback_splice(
+        &mut self,
+        mut taffy: LayoutEngine,
+        mut nodes: Vec<Node>,
+        plans: &[SplicePlan],
+        mut pending: Vec<memo_reuse::PendingFlat>,
+        mut reused: Vec<memo_reuse::ReusedSpan>,
+        dirty_plans: bool,
+        reason: RetainedFallbackReason,
+    ) -> SpliceOutcome {
+        if dirty_plans {
+            mark_plans_dirty_to_root(&mut taffy, &nodes, plans, true);
+        }
+        memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused, self.departing_glides);
+        self.node_index.rebuild(self.nodes.len());
+        for (i, n) in self.nodes.iter().enumerate() {
+            self.node_index.insert(n.id, i);
+        }
+        nodes.clear();
+        *self.spare_nodes = nodes;
+        pending.clear();
+        reused.clear();
+        self.memo_reuse.pending_scratch = pending;
+        self.memo_reuse.reused_scratch = reused;
+        *self.layout = taffy;
+        if let Some(cp) = self.splice_undo.take() {
+            cp.rollback_measurement(self);
+        }
+        self.retained.note_fallback(reason);
+        SpliceOutcome::Fallback
     }
 
     #[cold]
@@ -85,16 +120,18 @@ impl Measurement<'_> {
         mut self,
         text: &mut TextSystem,
         tx: &Tx,
+        prev_above_fit: &[(usize, CompactStyle)],
     ) -> SpliceOutcome {
         let ingress_order = self.retained.drain_live_order();
         if ingress_order.is_empty() {
             return SpliceOutcome::Fallback;
         }
-        if self.retained.has_non_reusable_global || self.retained.has_redacted {
+        if self.retained.has_redacted {
             self.retained
                 .note_fallback(RetainedFallbackReason::UnsupportedSubtree);
             return SpliceOutcome::Fallback;
         }
+        let has_global_fit = self.retained.has_non_reusable_global || !prev_above_fit.is_empty();
 
         let old_len = self.nodes.len();
         let mut dirty_ids = HashSet::with_capacity_and_hasher(ingress_order.len(), Default::default());
@@ -111,6 +148,21 @@ impl Measurement<'_> {
                     return SpliceOutcome::Fallback;
                 }
             }
+        }
+        if has_global_fit
+            && {
+                let layout: &LayoutEngine = self.layout;
+                let old_nodes: &[Node] = self.nodes;
+                !layout.supports_subtree_layout()
+                    || self.content_sizing.fits_any()
+                    || !plans
+                        .iter()
+                        .all(|p| is_independent_subtree_container(layout, old_nodes, p.old_idx))
+            }
+        {
+            self.retained
+                .note_fallback(RetainedFallbackReason::UnsupportedSubtree);
+            return SpliceOutcome::Fallback;
         }
 
         let capture_loc = self.panic.enabled() && self.panic.capture_location();
@@ -541,6 +593,9 @@ impl Measurement<'_> {
                 }
                 old_idx = plan.subtree_end;
             } else if on_spine[old_idx] {
+                if can_subtree && has_global_fit && self.nodes[old_idx].has_aspect_or_above_fit() {
+                    can_subtree = false;
+                }
                 spine_nodes.push((old_idx, nodes.len()));
                 let active_scan = if post_flatten_blocker.is_none()
                     && can_subtree
@@ -628,6 +683,24 @@ impl Measurement<'_> {
         for (k, orig) in parked_prev.drain(..) {
             self.nodes[k] = orig;
         }
+        let (reindexed_above_fit, above_fit_ok) = if prev_above_fit.is_empty() {
+            (Vec::new(), true)
+        } else if prev_above_fit.iter().all(|&(old_i, _)| {
+            !on_spine.get(old_i).copied().unwrap_or(true)
+                && old_to_new
+                    .get(old_i)
+                    .is_some_and(|&ni| ni != u32::MAX && (ni as usize) < nodes.len())
+        }) {
+            (
+                prev_above_fit
+                    .iter()
+                    .map(|&(old_i, ref orig)| (old_to_new[old_i] as usize, orig.clone()))
+                    .collect(),
+                true,
+            )
+        } else {
+            (Vec::new(), false)
+        };
         on_spine.clear();
         self.memo_reuse.remount_spine = on_spine;
         old_to_new.clear();
@@ -637,27 +710,10 @@ impl Measurement<'_> {
 
         taffy.finish_flatten();
         if let Some(reason) = post_flatten_blocker {
-            mark_plans_dirty_to_root(&mut taffy, &nodes, &plans, true);
-            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused, self.departing_glides);
-            self.node_index.rebuild(self.nodes.len());
-            for (i, n) in self.nodes.iter().enumerate() {
-                self.node_index.insert(n.id, i);
-            }
-            nodes.clear();
-            *self.spare_nodes = nodes;
-            pending.clear();
-            reused.clear();
-            self.memo_reuse.pending_scratch = pending;
-            self.memo_reuse.reused_scratch = reused;
-            *self.layout = taffy;
-            if let Some(cp) = self.splice_undo.take() {
-                cp.rollback_measurement(&mut self);
-            }
-            self.retained.note_fallback(reason);
-            return SpliceOutcome::Fallback;
+            return self.rollback_splice(taffy, nodes, &plans, pending, reused, true, reason);
         }
         let root_id = nodes[0].taffy;
-        let can_subtree = can_subtree
+        let mut can_subtree = can_subtree
             && !scan.has_external_dep
             && (scan.external_dep_nodes.is_empty()
                 || !solve::external_deps_touch_plans(
@@ -666,6 +722,20 @@ impl Measurement<'_> {
                     &nodes,
                     &plans,
                 ));
+        if can_subtree && has_global_fit {
+            can_subtree = above_fit_ok
+                && scan.external_dep_nodes.iter().all(|&ni| {
+                    let Some(a) = nodes[ni].above.as_ref().filter(|a| a.fit) else {
+                        return true;
+                    };
+                    if nodes[ni].deferred_offscreen() {
+                        return false;
+                    }
+                    let j = anchor::anchor_index(&nodes, ni, a);
+                    let b = anchor::boundary_index(&nodes, ni);
+                    self.above_placement_and_fit_unchanged(&nodes, ni, a, j, b)
+                });
+        }
         #[cfg(debug_assertions)]
         if can_subtree {
             debug_assert!(
@@ -685,7 +755,14 @@ impl Measurement<'_> {
                 text_epoch,
             )
         {
-            (taffy, nodes, Vec::new(), false)
+            (taffy, nodes, reindexed_above_fit, false)
+        } else if has_global_fit {
+            let reason = if can_subtree && text.text_epoch() == text_epoch {
+                RetainedFallbackReason::LayoutBoundsChanged
+            } else {
+                RetainedFallbackReason::UnsupportedSubtree
+            };
+            return self.rollback_splice(taffy, nodes, &plans, pending, reused, true, reason);
         } else {
             for n in &mut nodes {
                 n.target = [0.0; 4];
@@ -745,27 +822,7 @@ impl Measurement<'_> {
         if let Some(reason) = focus_fallback
             .or_else(|| (!bounds_ok).then_some(RetainedFallbackReason::LayoutBoundsChanged))
         {
-            let mut layout = layout;
-            if can_subtree {
-                mark_plans_dirty_to_root(&mut layout, &nodes, &plans, true);
-            }
-            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused, self.departing_glides);
-            self.node_index.rebuild(self.nodes.len());
-            for (i, n) in self.nodes.iter().enumerate() {
-                self.node_index.insert(n.id, i);
-            }
-            nodes.clear();
-            *self.spare_nodes = nodes;
-            pending.clear();
-            reused.clear();
-            self.memo_reuse.pending_scratch = pending;
-            self.memo_reuse.reused_scratch = reused;
-            *self.layout = layout;
-            if let Some(cp) = self.splice_undo.take() {
-                cp.rollback_measurement(&mut self);
-            }
-            self.retained.note_fallback(reason);
-            return SpliceOutcome::Fallback;
+            return self.rollback_splice(layout, nodes, &plans, pending, reused, can_subtree, reason);
         }
 
         if let Some(read) = &mut self.a11y_view
