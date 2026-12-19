@@ -75,10 +75,66 @@ fn valid_bound_pair(lo: i32, hi: i32) -> bool {
 #[derive(Clone, Copy)]
 struct MidBreak {
     idx: usize,
-    lo: f32,
-    hi: f32,
     exact_x: f32,
-    clean: bool,
+}
+
+/// Conservative `[w_lo, w_hi]` interval for a dirty visual line's `line.advance - hanging_advance`
+/// width, preserving IEEE-754 `f32` rounding slack from `align::compute_hanging_whitespace`
+/// (`ca - (ca - ca.min(x - avail).max(0.0))`) and forward-vs-reverse trailing-whitespace sums.
+#[allow(clippy::too_many_arguments)]
+fn dirty_line_width_bounds(
+    lox: f32,
+    hix: f32,
+    nonws_lo: f32,
+    nonws_hi: f32,
+    ws_count: usize,
+    trail_hi: f32,
+    has_nonws: bool,
+    avail: f32,
+    is_final: bool,
+) -> Option<(f32, f32)> {
+    if !(lox.is_finite()
+        && hix.is_finite()
+        && nonws_lo.is_finite()
+        && nonws_hi.is_finite()
+        && trail_hi.is_finite()
+        && lox <= hix
+        && nonws_lo <= nonws_hi)
+    {
+        return None;
+    }
+    if ws_count == 0 || (is_final && hix <= avail) {
+        return Some((lox, hix));
+    }
+    let scale_x = if is_final { hix.max(avail) } else { hix };
+    let ulp_x = f64::from(scale_x.next_up()) - f64::from(scale_x);
+    let ulp_c = f64::from(trail_hi.next_up()) - f64::from(trail_hi);
+    if !(ulp_x.is_finite() && ulp_c.is_finite()) {
+        return None;
+    }
+    let ws_slack = ((ws_count as f64) + 2.0) * ulp_x + ulp_c;
+    let (raw_lo, raw_hi) = if !is_final {
+        (
+            if has_nonws { (f64::from(nonws_lo) - ws_slack).max(0.0) } else { 0.0 },
+            if has_nonws { f64::from(nonws_hi) + ws_slack } else { ws_slack },
+        )
+    } else {
+        // Bound the rounding error of `ov = x - avail`, `ca - (ca - min(ca, ov))`, and `x - hang`
+        // so `w_hi` never underestimates a rounded hanging-whitespace subtraction above `avail`.
+        let hang_slack = 3.0 * ulp_x + 2.0 * ulp_c;
+        let av_lo = f64::from(lox.min(avail)) - hang_slack;
+        let av_hi = f64::from(hix.min(avail)) + hang_slack;
+        let nw_lo = if has_nonws { f64::from(nonws_lo) - ws_slack - hang_slack } else { 0.0 };
+        let nw_hi = if has_nonws {
+            f64::from(nonws_hi) + ws_slack + hang_slack
+        } else {
+            ws_slack + hang_slack
+        };
+        (av_lo.max(nw_lo).max(0.0), av_hi.max(nw_hi))
+    };
+    let w_lo = f64_to_f32_down(raw_lo).min(hix);
+    let w_hi = f64_to_f32_up(raw_hi).min(hix);
+    (w_lo.is_finite() && w_hi.is_finite() && w_lo <= w_hi).then_some((w_lo, w_hi))
 }
 
 impl FixedWrapCfg {
@@ -132,7 +188,9 @@ impl FixedWrapCfg {
     /// soft-break opportunity fails closed. An overflowing first word under `wrap_anywhere` breaks
     /// mid-word only when every byte from `line_start` through the overflowing byte `brk` is a
     /// non-space single-byte cluster (`rl == 1`), `prefix_hi[..brk] <= max_width` (for
-    /// `brk > line_start + 1`), and `prefix_lo[..=brk] > max_width`; otherwise it fails closed.
+    /// `brk > line_start + 1`), and `prefix_lo[..=brk] > max_width`, and the entire row is
+    /// advance-invariant (so unshaped selection fallback past `MAX_RANGE_SHAPED_LINES` remains
+    /// bit-for-bit identical to full shaping); otherwise it fails closed.
     /// Returns an empty break-validity interval so callers never cache `!can_shape` rows.
     pub(in crate::paragraphs) fn measure_bounded_line(
         self,
@@ -173,13 +231,29 @@ impl FixedWrapCfg {
             let p = spans.partition_point(|&(_, e)| (e as usize) <= idx);
             p < spans.len() && idx >= spans[p].0 as usize
         };
-        let is_exact = |idx: usize| -> bool {
-            let nxt = bytes.get(idx + 1).copied();
-            (!is_dirty(idx) && nxt.is_none_or(|_| !is_dirty(idx + 1)))
-                || (!has_byte(bounds.gsub_mutable_mask, bytes[idx])
-                    && nxt.is_none_or(|nb| !has_byte(bounds.gsub_mutable_mask, nb)))
-        };
         let can_lig = |idx: usize| is_dirty(idx) && has_byte(bounds.ligature_mask, bytes[idx]);
+        let is_single_run = |idx: usize| -> bool {
+            !can_lig(idx)
+                || (!idx.checked_sub(1).is_some_and(&can_lig)
+                    && !(idx + 1 < bytes.len() && can_lig(idx + 1)))
+        };
+        let is_exact = |idx: usize| -> bool {
+            let b1 = bytes[idx];
+            let d1 = is_dirty(idx);
+            let Some(&b2) = bytes.get(idx + 1) else {
+                return !d1
+                    || !has_byte(bounds.gsub_mutable_mask, b1)
+                    || (is_single_run(idx) && has_byte(bounds.single_exact_tail_mask, b1));
+            };
+            let d2 = is_dirty(idx + 1);
+            if (!d1 && !d2)
+                || (!has_byte(bounds.gsub_mutable_mask, b1)
+                    && !has_byte(bounds.gsub_mutable_mask, b2))
+            {
+                return true;
+            }
+            is_single_run(idx) && is_single_run(idx + 1) && bounds.is_exact_single_pair(b1, b2)
+        };
         let pair_table = pairs.and_then(|c| c.exact_table(ascii));
         let adv_at = |idx: usize| -> f32 {
             let nxt = bytes.get(idx + 1).copied();
@@ -192,7 +266,9 @@ impl FixedWrapCfg {
         let (mut line_start, mut i) = (0_usize, 0_usize);
         let (mut lox, mut hix, mut line_nonws_lo, mut line_nonws_hi) =
             (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+        let (mut line_ws_count, mut line_trail_hi, mut line_has_nonws) = (0_usize, 0.0_f32, false);
         let (mut exact_x, mut exact_ws_start, mut line_clean) = (0.0_f32, 0_usize, true);
+        let (mut used_mid_break, mut all_lines_clean) = (false, true);
         let (mut clean_w, mut clean_fw) = (0.0_f32, 0.0_f32);
         let (mut dirty_w_lo, mut dirty_w_hi) = (0.0_f32, 0.0_f32);
         let (mut dirty_fw_lo, mut dirty_fw_hi) = (0.0_f32, 0.0_f32);
@@ -200,6 +276,8 @@ impl FixedWrapCfg {
         while i < bytes.len() {
             let w_start = i;
             let (mut cur_lo, mut cur_hi, mut nonws_lo, mut nonws_hi) = (lox, hix, lox, hix);
+            let (mut cur_ws_count, mut cur_trail_hi, mut cur_line_has_nonws) =
+                (line_ws_count, line_trail_hi, line_has_nonws);
             let (mut cur_exact_x, mut cur_exact_ws_start, mut cur_clean) =
                 (exact_x, exact_ws_start, line_clean);
             let (mut has_nonws, mut has_amb) = (false, false);
@@ -220,8 +298,7 @@ impl FixedWrapCfg {
                 if mid_ok && (rl != 1 || bytes[j] == b' ') {
                     mid_ok = false;
                 }
-                let (prev_lo, prev_hi, prev_exact_x, prev_clean) =
-                    (cur_lo, cur_hi, cur_exact_x, cur_clean);
+                let (prev_exact_x, prev_clean) = (cur_exact_x, cur_clean);
                 if rl >= 2 && ((j + 1)..r).any(|k| is_soft_wrap_before(bytes, k)) {
                     has_amb = true;
                 }
@@ -291,37 +368,32 @@ impl FixedWrapCfg {
                     has_nonws = true;
                     nonws_lo = cur_lo;
                     nonws_hi = cur_hi;
+                    cur_ws_count = 0;
+                    cur_trail_hi = 0.0;
+                    cur_line_has_nonws = true;
+                } else {
+                    cur_ws_count = cur_ws_count.saturating_add(1);
+                    cur_trail_hi = step_hi(cur_trail_hi, ahi, ulps);
                 }
                 if mid_ok && j > line_start && cur_hi > avail {
-                    if cur_lo <= avail {
+                    if cur_lo <= avail || !prev_clean {
                         return None;
                     }
-                    mid_break = Some(MidBreak {
-                        idx: j,
-                        lo: prev_lo,
-                        hi: prev_hi,
-                        exact_x: prev_exact_x,
-                        clean: prev_clean,
-                    });
+                    mid_break = Some(MidBreak { idx: j, exact_x: prev_exact_x });
                     break;
                 }
                 j = r;
             }
             if w_start == line_start && nonws_hi > avail {
                 if let Some(mb) = mid_break {
-                    if mb.clean {
-                        clean_w = clean_w.max(mb.exact_x);
-                        clean_fw = clean_fw.max(mb.exact_x);
-                    } else {
-                        dirty_w_lo = dirty_w_lo.max(mb.lo);
-                        dirty_w_hi = dirty_w_hi.max(mb.hi);
-                        dirty_fw_lo = dirty_fw_lo.max(mb.lo);
-                        dirty_fw_hi = dirty_fw_hi.max(mb.hi);
-                    }
+                    used_mid_break = true;
+                    clean_w = clean_w.max(mb.exact_x);
+                    clean_fw = clean_fw.max(mb.exact_x);
                     lines = lines.saturating_add(1);
                     line_start = mb.idx;
                     i = mb.idx;
                     (lox, hix, line_nonws_lo, line_nonws_hi) = (0.0, 0.0, 0.0, 0.0);
+                    (line_ws_count, line_trail_hi, line_has_nonws) = (0, 0.0, false);
                     (exact_x, exact_ws_start, line_clean) = (0.0, mb.idx, true);
                     continue;
                 }
@@ -335,6 +407,8 @@ impl FixedWrapCfg {
                 exact_x = cur_exact_x;
                 exact_ws_start = cur_exact_ws_start;
                 line_clean = cur_clean;
+                (line_ws_count, line_trail_hi, line_has_nonws) =
+                    (cur_ws_count, cur_trail_hi, cur_line_has_nonws);
                 if has_nonws {
                     line_nonws_lo = nonws_lo;
                     line_nonws_hi = nonws_hi;
@@ -344,6 +418,7 @@ impl FixedWrapCfg {
                 if has_amb {
                     return None;
                 }
+                all_lines_clean &= line_clean;
                 if line_clean {
                     let mut hang = 0.0_f32;
                     let mut k = w_start;
@@ -354,8 +429,19 @@ impl FixedWrapCfg {
                     clean_w = clean_w.max(exact_x - hang);
                     clean_fw = clean_fw.max(exact_x);
                 } else {
-                    dirty_w_lo = dirty_w_lo.max(line_nonws_lo);
-                    dirty_w_hi = dirty_w_hi.max(line_nonws_hi);
+                    let (wl, wh) = dirty_line_width_bounds(
+                        lox,
+                        hix,
+                        line_nonws_lo,
+                        line_nonws_hi,
+                        line_ws_count,
+                        line_trail_hi,
+                        line_has_nonws,
+                        avail,
+                        false,
+                    )?;
+                    dirty_w_lo = dirty_w_lo.max(wl);
+                    dirty_w_hi = dirty_w_hi.max(wh);
                     dirty_fw_lo = dirty_fw_lo.max(lox);
                     dirty_fw_hi = dirty_fw_hi.max(hix);
                 }
@@ -363,12 +449,14 @@ impl FixedWrapCfg {
                 line_start = w_start;
                 i = w_start;
                 (lox, hix, line_nonws_lo, line_nonws_hi) = (0.0, 0.0, 0.0, 0.0);
+                (line_ws_count, line_trail_hi, line_has_nonws) = (0, 0.0, false);
                 (exact_x, exact_ws_start, line_clean) = (0.0, w_start, true);
             } else {
                 return None;
             }
         }
         if line_start < bytes.len() {
+            all_lines_clean &= line_clean;
             if line_clean {
                 let hang = if exact_ws_start == line_start || exact_ws_start >= bytes.len() {
                     0.0
@@ -379,19 +467,30 @@ impl FixedWrapCfg {
                         k -= 1;
                         ca += adv_at(k);
                     }
-                    ca.min((exact_x - avail).max(0.0))
+                    ca - (ca - ca.min(exact_x - avail).max(0.0))
                 };
                 clean_w = clean_w.max(exact_x - hang);
                 clean_fw = clean_fw.max(exact_x);
             } else {
-                dirty_w_lo = dirty_w_lo.max(lox.min(avail).max(line_nonws_lo));
-                dirty_w_hi = dirty_w_hi.max(hix.min(avail).max(line_nonws_hi));
+                let (wl, wh) = dirty_line_width_bounds(
+                    lox,
+                    hix,
+                    line_nonws_lo,
+                    line_nonws_hi,
+                    line_ws_count,
+                    line_trail_hi,
+                    line_has_nonws,
+                    avail,
+                    true,
+                )?;
+                dirty_w_lo = dirty_w_lo.max(wl);
+                dirty_w_hi = dirty_w_hi.max(wh);
                 dirty_fw_lo = dirty_fw_lo.max(lox);
                 dirty_fw_hi = dirty_fw_hi.max(hix);
             }
             lines = lines.saturating_add(1);
         }
-        if lines < 2 {
+        if lines < 2 || (used_mid_break && !all_lines_clean) {
             return None;
         }
         let width_lo = clean_w.max(dirty_w_lo);

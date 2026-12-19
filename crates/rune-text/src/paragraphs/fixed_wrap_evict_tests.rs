@@ -614,9 +614,9 @@ fn fixed_wrap_bounded_midword_defer_matches_drained_and_fails_closed() {
                         }
                         let piece = pl.piece_at(ms);
                         let mut a11y_lines = Vec::new();
-                        let handled = pl.for_each_waiting_a11y_line_with_advances(&piece, |ls, le, _, _, _, _, _, _, _| {
+                        let handled = pl.for_each_waiting_a11y_line_with_advances(&piece, |ls, le, pos, _, _, _, _, _, advs| {
                             if ls >= ms && le <= me {
-                                a11y_lines.push((ls, le));
+                                a11y_lines.push((ls, le, pos[0], advs.map(|s| s.to_vec())));
                             }
                             true
                         });
@@ -627,6 +627,18 @@ fn fixed_wrap_bounded_midword_defer_matches_drained_and_fails_closed() {
                             assert_eq!(a11y_lines.last().map(|r| r.1), Some(me), "{tag}: a11y end");
                             let drained_piece = drained.piece_at(ms);
                             assert_eq!(a11y_lines.len(), drained.paragraphs[drained_piece.index].visual_lines(), "{tag}: a11y line count");
+                            for (ls, le, x0, advs) in &a11y_lines {
+                                let advs = advs.as_deref().expect("!can_shape waiting line must expose shaped advances");
+                                assert_eq!(advs.len(), le - ls, "{tag}: a11y adv len for {ls}..{le}");
+                                let mut cx = *x0;
+                                for (k, &a) in advs.iter().enumerate() {
+                                    let dc = df.caret(ls + k, Affinity::Downstream, 1.5);
+                                    assert!((cx - dc.x0).abs() <= 1e-4, "{tag}: a11y adv prefix at {} ({cx} vs {})", ls + k, dc.x0);
+                                    cx += a;
+                                }
+                                let dc_end = df.caret(*le, Affinity::Upstream, 1.5);
+                                assert!((cx - dc_end.x0).abs() <= 1e-4, "{tag}: a11y adv end at {le} ({cx} vs {})", dc_end.x0);
+                            }
                         }
                     }
                 }
@@ -661,6 +673,7 @@ fn fixed_wrap_bounded_midword_defer_matches_drained_and_fails_closed() {
         "let row_000045 = buffer.get(index).map(|x| x + 1);             ",
         "AVToWa.get(index).map(|x| x + 1);",
         "alpha->beta->gamma->delta + 1);",
+        "WWWWWWWWWWWWW A*",
         "W",
     ];
     let mut gbuf = Vec::new();
@@ -684,7 +697,7 @@ fn fixed_wrap_bounded_midword_defer_matches_drained_and_fails_closed() {
                 {
                     assert!(!has_g && !exact, "bounded !can_shape row must stay uncached (exact=false)");
                 }
-            } else if row.starts_with("let row_") && cold.len() >= 2 {
+            } else if cold.len() >= 2 && (row.starts_with("let row_") || row.contains("A*") || row.contains("->")) {
                 saw_midword_reject = true;
             }
             if let Some(me_w) = cfg.measure_bounded_line_exact_width(&ascii, row, None) {
@@ -713,4 +726,70 @@ fn fixed_wrap_bounded_midword_defer_matches_drained_and_fails_closed() {
     let cfg_tiny = lazy::FixedWrapCfg::from_ascii(&ascii, style.family, 1.333, Some(2.0), NonZeroU8::new(4).unwrap(), true).expect("cfg");
     assert!(cfg_tiny.measure_bounded_line(&ascii, "W", None).is_none());
     assert!(cfg_tiny.measure_bounded_line(&ascii, "W ", None).is_none());
+
+    // 4. Dirty final-line and non-final-line hanging-whitespace subtraction rounding counterexamples
+    //    (must never underestimate real breaker width or falsely pass `measure_bounded_line_exact_width`).
+    let avail_144 = 144.0_f32 * 1.333;
+    for row in [
+        format!("{}{}a 1:{}", "W".repeat(13), " ".repeat(400), " ".repeat(320)),
+        format!("{}{}a 1:{}", "W".repeat(5), " ".repeat(400), " ".repeat(320)),
+        format!("{}{}a A*{}", "W".repeat(5), " ".repeat(400), " ".repeat(320)),
+        format!("{}{}a->b{}", "W".repeat(5), " ".repeat(400), " ".repeat(320)),
+        format!("a A*{}end", " ".repeat(400)),
+    ] {
+        for wa in [false, true] {
+            let a = ts.ascii_line_with(style, 1.333, wa, &[]).expect("ascii");
+            let cfg = lazy::FixedWrapCfg::from_ascii(&a, style.family, 1.333, Some(avail_144), NonZeroU8::new(4).unwrap(), wa).expect("cfg");
+            let cold_in = TextInput { wrap_anywhere: wa, dir: TextDir::Fixed(Flow::Ltr), ..TextInput::plain(&row, &[], style) };
+            let TextLayout::Single(cold) = ts.layout_text(&cold_in, false, 1.333, Some(avail_144), Alignment::Start, None) else {
+                panic!("expected Single layout");
+            };
+            if let Some(m) = cfg.measure_bounded_line(&a, &row, None) {
+                assert_eq!(m.lines as usize, cold.len(), "hang wa={wa}: lines");
+                assert!(cold.width() <= m.widths[0], "hang wa={wa}: cold width {} > bounded {}", cold.width(), m.widths[0]);
+                assert!(cold.full_width() <= m.widths[1], "hang wa={wa}: cold full_width {} > bounded {}", cold.full_width(), m.widths[1]);
+            }
+            if let Some(me_w) = cfg.measure_bounded_line_exact_width(&a, &row, None) {
+                assert_eq!(me_w.lines as usize, cold.len(), "hang exact wa={wa}: lines");
+                assert_eq!(me_w.widths[0].to_bits(), cold.width().to_bits(), "hang exact wa={wa}: width 0-ULP");
+                assert_eq!(me_w.widths[1].to_bits(), cold.full_width().to_bits(), "hang exact wa={wa}: full_width 0-ULP");
+            }
+        }
+    }
+
+    // 5. Full-document selection (> 64 rows, past MAX_RANGE_SHAPED_LINES) stays bit-for-bit identical
+    //    to drained layout for both advance-invariant #9973 rows (deferred) and non-invariant `A*`
+    //    rows (rejected on mid-word break so they stay eager).
+    let (star_doc, star_ranges) = {
+        let mut d = String::new();
+        let mut r = Vec::with_capacity(140);
+        for i in 0..140 {
+            if i > 0 { d.push('\n'); }
+            let s = d.len();
+            d.push_str(&format!("{} A* {i:03}", "W".repeat(13)));
+            r.push((s, d.len()));
+        }
+        (d, r)
+    };
+    for (label, doc, mid_s, expect_defer) in [
+        ("code-160", &padded_doc, padded_ranges[80].0, true),
+        ("star-140", &star_doc, star_ranges[80].0, false),
+    ] {
+        let mut ts_sel = local_text_system();
+        let pl = unwrap_pl(ts_sel.layout_text(&editor_input(doc, style, 4, true), true, 1.333, Some(avail_144), Alignment::Start, None));
+        assert_eq!(!pl.piece_at(mid_s).shaped, expect_defer, "{label}: deferral state");
+        let drained = drain_clone(&pl);
+        assert_eq!(pl.width.to_bits(), drained.width.to_bits(), "{label}: width 0-ULP");
+        assert_eq!(pl.full_width.to_bits(), drained.full_width.to_bits(), "{label}: full_width 0-ULP");
+        let (wf, df) = (TextFlow::Paragraphs(&pl), TextFlow::Paragraphs(&drained));
+        let (wb, db) = (wf.range_boxes(0, doc.len(), false), df.range_boxes(0, doc.len(), false));
+        assert_eq!(wb.len(), db.len(), "{label}: range_boxes len");
+        for (i, (w, d)) in wb.iter().zip(&db).enumerate() {
+            assert_eq!(
+                (w.0.x0.to_bits(), w.0.x1.to_bits(), w.0.y0.to_bits(), w.0.y1.to_bits()),
+                (d.0.x0.to_bits(), d.0.x1.to_bits(), d.0.y0.to_bits(), d.0.y1.to_bits()),
+                "{label}: range_boxes[{i}] drift past 63-row budget"
+            );
+        }
+    }
 }

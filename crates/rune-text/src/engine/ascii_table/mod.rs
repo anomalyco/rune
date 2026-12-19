@@ -9,6 +9,7 @@
 
 mod audit;
 mod bounds;
+mod bounds_exact;
 mod context;
 mod latin1;
 mod latin1_ctx;
@@ -350,6 +351,8 @@ impl AsciiShapeTable {
             max,
             gsub_mutable_mask: 0,
             ligature_mask: 0,
+            single_exact_tail_mask: 0,
+            exact_pair_mask: None,
             has_pair_value2: false,
         }));
         self
