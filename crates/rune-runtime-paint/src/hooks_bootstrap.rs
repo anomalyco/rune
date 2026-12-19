@@ -49,7 +49,7 @@ fn record_moved_slice(ps: &mut PaintState, ids: &[NodeId]) {
 
 #[allow(clippy::needless_update)]
 static IN_CRATE_PAINT_HOOKS: PaintHooks = PaintHooks {
-    #[cfg(all(debug_assertions, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+    #[cfg(debug_assertions)]
     raster_check_on: paint_mod::raster_check::on,
     build: <RuntimeCore as paint_mod::build::PaintBuildCoreExt>::build,
     sticky_pinned_base_y: <RuntimeCore as paint_mod::build::cold::sticky::PaintBuildColdStickyCoreExt>::sticky_pinned_base_y,
@@ -139,25 +139,39 @@ static IN_CRATE_PAINT_HOOKS: PaintHooks = PaintHooks {
     loop_step: <RuntimeCore as paint_mod::keep::runtime::PaintKeepStubRuntimeCoreExt>::loop_step,
     #[cfg(all(
         any(feature = "retained-paint", test, feature = "test-helpers"),
-        any(
-            all(debug_assertions, not(all(target_arch = "wasm32", target_os = "unknown"))),
-            test,
-            feature = "test-helpers",
-        ),
+        not(all(
+            target_arch = "wasm32",
+            target_os = "unknown",
+            not(debug_assertions),
+            not(test),
+            not(feature = "test-helpers"),
+        )),
     ))]
     loop_step_checked: <RuntimeCore as paint_mod::keep::cycle::step::PaintCycleStepCoreExt>::loop_step_checked,
     #[cfg(not(any(feature = "retained-paint", test, feature = "test-helpers")))]
     loop_step_checked: <RuntimeCore as paint_mod::keep::runtime::PaintKeepStubRuntimeCoreExt>::loop_step_checked,
     #[cfg(all(
         any(feature = "retained-paint", test, feature = "test-helpers"),
-        any(not(all(target_arch = "wasm32", target_os = "unknown")), test, feature = "test-helpers"),
+        not(all(
+            target_arch = "wasm32",
+            target_os = "unknown",
+            not(debug_assertions),
+            not(test),
+            not(feature = "test-helpers"),
+        )),
     ))]
     loop_check_on: <RuntimeCore as paint_mod::keep::cycle::step::PaintCycleStepCoreExt>::loop_check_on,
     #[cfg(not(any(feature = "retained-paint", test, feature = "test-helpers")))]
     loop_check_on: <RuntimeCore as paint_mod::keep::runtime::PaintKeepStubRuntimeCoreExt>::loop_check_on,
     #[cfg(all(
         any(feature = "retained-paint", test, feature = "test-helpers"),
-        any(not(all(target_arch = "wasm32", target_os = "unknown")), test, feature = "test-helpers"),
+        not(all(
+            target_arch = "wasm32",
+            target_os = "unknown",
+            not(debug_assertions),
+            not(test),
+            not(feature = "test-helpers"),
+        )),
     ))]
     loop_checked: <RuntimeCore as paint_mod::keep::cycle::step::PaintCycleStepCoreExt>::loop_checked,
     #[cfg(not(any(feature = "retained-paint", test, feature = "test-helpers")))]
@@ -180,7 +194,7 @@ static IN_CRATE_PAINT_HOOKS: PaintHooks = PaintHooks {
     paint_rect_at_scale_into: <RuntimeCore as paint_mod::build::scaled::PaintBuildScaledCoreExt>::paint_rect_at_scale_into,
     paint_subtree_at_scale: <RuntimeCore as paint_mod::build::scaled::PaintBuildScaledCoreExt>::paint_subtree_at_scale,
     prepare_subtree_capture: <RuntimeCore as paint_mod::build::subtree::PaintBuildSubtreeCoreExt>::prepare_subtree_capture,
-    #[cfg(all(debug_assertions, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+    #[cfg(debug_assertions)]
     check_resting_raster: <RuntimeCore as paint_mod::raster_check::PaintRasterCheckCoreExt>::check_resting_raster,
     evict_offscreen_text: <RuntimeCore as crate::runtime::text_fill::PaintTextFillCoreExt>::evict_offscreen_text,
     fill_text: <RuntimeCore as crate::runtime::text_fill::PaintTextFillCoreExt>::fill_text,

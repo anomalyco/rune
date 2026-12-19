@@ -9,13 +9,13 @@ use crate::runtime::paint::paint_ext::*;
 use super::*;
 
 #[doc(hidden)] pub fn on() -> bool {
-    #[cfg(all(debug_assertions, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+    #[cfg(debug_assertions)]
     {
         // Read once: a frame at rest asks, and reading the environment allocates on Windows.
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var_os("RUNE_RASTER_CHECK").is_some_and(|v| v != "0"))
     }
-    #[cfg(not(all(debug_assertions, not(all(target_arch = "wasm32", target_os = "unknown")))))]
+    #[cfg(not(debug_assertions))]
     { false }
 }
 

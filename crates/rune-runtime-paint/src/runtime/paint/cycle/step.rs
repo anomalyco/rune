@@ -207,7 +207,9 @@ impl PaintCycleStepCoreExt for RuntimeCore {
             && !cfg!(all(
                 target_arch = "wasm32",
                 target_os = "unknown",
-                not(any(test, feature = "test-helpers")),
+                not(debug_assertions),
+                not(test),
+                not(feature = "test-helpers"),
             ));
         if self.paint.has_busy_retained_layers() || self.paint.keep.or_init().cycles.retained_conflict {
             return Err("retained present");

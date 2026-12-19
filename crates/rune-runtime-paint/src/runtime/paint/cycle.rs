@@ -765,11 +765,14 @@ fn detail() -> bool {
     *ON.get_or_init(|| std::env::var_os("RUNE_LOOP_CHECK_DETAIL").is_some())
 }
 
-#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-helpers"))), inline(always))]
+#[cfg_attr(
+    all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers")),
+    inline(always)
+)]
 #[doc(hidden)] pub fn checking() -> bool {
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-helpers"))))]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers")))]
     { false }
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-helpers")))))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers"))))]
     {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| std::env::var_os("RUNE_LOOP_CHECK").is_some_and(|v| v == "1"))

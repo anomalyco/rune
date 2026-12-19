@@ -175,22 +175,26 @@ impl super::Renderer {
         self.draw(&mut encoder, &target.view, rt.clear_color_for([size.0 as f32, size.1 as f32]));
         target.copy(&mut encoder);
         let captures = rt.take_frame_captures();
-        let can_copy = target
-            .texture()
-            .usage()
-            .contains(rune_gpu::TextureUsages::COPY_SRC);
-        let capture_batch = crate::frame::capture::encode_gpu_captures(
-            device,
-            &mut encoder,
-            target.texture(),
-            can_copy,
-            self.format(),
-            self.srgb_blend(),
-            size,
-            rt.env.scale,
-            captures,
-            &mut |id, res| rt.answer_frame_capture(id, res),
-        );
+        let capture_batch = if !captures.is_empty() {
+            let can_copy = target
+                .texture()
+                .usage()
+                .contains(rune_gpu::TextureUsages::COPY_SRC);
+            crate::frame::capture::encode_gpu_captures(
+                device,
+                &mut encoder,
+                target.texture(),
+                can_copy,
+                self.format(),
+                self.srgb_blend(),
+                size,
+                rt.env.scale,
+                captures,
+                &mut |id, res| rt.answer_frame_capture(id, res),
+            )
+        } else {
+            None
+        };
         before_submit(&mut encoder);
         let submission = self.submit(queue, encoder);
         self.sync_confirmed_tiled_residency(&mut rt.text.atlas);
