@@ -124,6 +124,7 @@ open class RuneActivity : Activity() {
         val hostToken = retained?.hostToken ?: 0L
         pendingPickRequestId = retained?.pendingPickRequestId
         RuneView.stageSavedState(savedInstanceState?.getByteArray(KEY_SAVED_STATE))
+        RuneView.stageNotificationLaunch(savedInstanceState != null)
         runeView = RuneView(this, nativeLibraryName(), hostToken)
         runeView.autoRegisterMemoryCallbacks = false
         userPresence = RuneUserPresence(this, runeView, REQUEST_CODE_USER_PRESENCE)
@@ -155,6 +156,7 @@ open class RuneActivity : Activity() {
             configureInspectSocketFromIntent(intent)
             dispatchViewIntent(intent)
             dispatchShareIntent(intent)
+            dispatchNotificationIntent(intent)
         }
 
         runeView.onBackGestureInterceptChanged = { enabled ->
@@ -308,6 +310,7 @@ open class RuneActivity : Activity() {
         setIntent(intent)
         dispatchViewIntent(intent)
         dispatchShareIntent(intent)
+        dispatchNotificationIntent(intent)
     }
 
     /**
@@ -345,6 +348,16 @@ open class RuneActivity : Activity() {
     protected open fun dispatchShareIntent(intent: Intent?): Boolean {
         if (!::runeView.isInitialized) return false
         return runeView.handleShareIntent(intent)
+    }
+
+    /**
+     * Forwards a Rune notification tap intent to `rune-notify`, skipping intents replayed from
+     * Android Recents ([Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY]) and intents without Rune
+     * notification extras.
+     */
+    protected open fun dispatchNotificationIntent(intent: Intent?): Boolean {
+        if (!::runeView.isInitialized) return false
+        return runeView.handleNotificationIntent(intent)
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -412,6 +425,20 @@ open class RuneActivity : Activity() {
             }
         }
         super.onActivityResult(requestCode, resultCode, data)
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        if (requestCode == REQUEST_CODE_POST_NOTIFICATIONS &&
+            ::runeView.isInitialized &&
+            runeView.handleRequestPermissionsResult(requestCode, permissions, grantResults)
+        ) {
+            return
+        }
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
     }
 
     private fun showDefaultRenderError(message: String) {
@@ -511,6 +538,9 @@ open class RuneActivity : Activity() {
         if (::displayFeatures.isInitialized) {
             displayFeatures.stop()
         }
+        if (::runeView.isInitialized) {
+            runeView.detachNotificationActivity(this)
+        }
         if (isChangingConfigurations) {
             retainedHostToken = 0L
             if (::userPresence.isInitialized) {
@@ -592,6 +622,7 @@ open class RuneActivity : Activity() {
         private const val TAG: String = "RuneActivity"
         private const val REQUEST_CODE_DOCUMENT_PICK: Int = 0x5255
         private const val REQUEST_CODE_USER_PRESENCE: Int = 0x5256
+        const val REQUEST_CODE_POST_NOTIFICATIONS: Int = 0x5257
         private const val ERROR_DARK_BG_COLOR: Int = 0xFF121212.toInt()
         private const val ERROR_LIGHT_BG_COLOR: Int = 0xFFFFFFFF.toInt()
         private const val ERROR_DARK_TEXT_COLOR: Int = 0xFFEAEAEA.toInt()

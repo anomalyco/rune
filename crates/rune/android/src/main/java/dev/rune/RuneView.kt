@@ -428,6 +428,8 @@ open class RuneView @JvmOverloads constructor(
         syncHourCycle()
         val initialLocales = localeTags()
         val pendingSavedState = takeStagedSavedState()
+        val launchRecreated = takeStagedNotificationLaunch()
+        hostActivity()?.let { nativeNotifyAttachActivity(it, launchRecreated) }
         spellChecker.updateLocale(initialLocales)
         if (retainedHostToken != 0L && nativeReattach(retainedHostToken)) {
             cancelParkedHostWatchdog(retainedHostToken)
@@ -2268,6 +2270,69 @@ open class RuneView @JvmOverloads constructor(
         return nativeReceiveShare(text, subject, html, mime, uriStrings, names, mimes, sizes)
     }
 
+    /**
+     * Extracts a Rune notification tap payload from [intent] (from `Activity.onCreate` when
+     * `savedInstanceState == null`, or `Activity.onNewIntent`), strips the consumed notification
+     * extras so the same intent is not replayed, and forwards it to `rune-notify` (or buffers it
+     * until `rune-notify` installs its handler).
+     *
+     * Returns `false` when [intent] is null, this view is detached or destroyed, [intent] was
+     * replayed from Android Recents ([Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY]), or [intent]
+     * carries neither `dev.rune.notify.NOTIFICATION_PAYLOAD` nor
+     * `dev.rune.notify.NOTIFICATION_ID`.
+     */
+    fun handleNotificationIntent(intent: Intent?): Boolean {
+        if (detached || destroyed || intent == null) return false
+        val flags = intent.flags
+        if ((flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return false
+        val payload = readNotificationStringExtra(intent, EXTRA_NOTIFICATION_PAYLOAD)
+        val fallbackId = readNotificationStringExtra(intent, EXTRA_NOTIFICATION_ID)
+        if (payload == null && fallbackId == null) return false
+        val action = readNotificationStringExtra(intent, EXTRA_NOTIFICATION_ACTION)
+        val nonce = readNotificationStringExtra(intent, EXTRA_NOTIFICATION_NONCE)
+        removeNotificationExtras(intent)
+        return nativeNotifyTap(payload, fallbackId, action, nonce, flags)
+    }
+
+    /**
+     * Forwards `Activity.onRequestPermissionsResult` for `POST_NOTIFICATIONS`
+     * ([REQUEST_CODE_POST_NOTIFICATIONS]) to `rune-notify`. Unrelated request codes are ignored
+     * and return `false`.
+     */
+    fun handleRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ): Boolean {
+        if (requestCode != REQUEST_CODE_POST_NOTIFICATIONS) return false
+        return nativeNotifyPermissionsResult(requestCode, permissions, grantResults)
+    }
+
+    /**
+     * Clears [activity] as the active notification host when it matches the currently attached
+     * [Activity] (leaving a newer replacement [Activity] untouched after configuration changes).
+     */
+    fun detachNotificationActivity(activity: Activity) {
+        nativeNotifyDetachActivity(activity)
+    }
+
+    private fun readNotificationStringExtra(intent: Intent, key: String): String? = try {
+        intent.getStringExtra(key)
+    } catch (_: Throwable) {
+        null
+    }
+
+    private fun removeNotificationExtras(intent: Intent) {
+        try {
+            intent.removeExtra(EXTRA_NOTIFICATION_PAYLOAD)
+            intent.removeExtra(EXTRA_NOTIFICATION_ID)
+            intent.removeExtra(EXTRA_NOTIFICATION_ACTION)
+            intent.removeExtra(EXTRA_NOTIFICATION_NONCE)
+        } catch (_: Throwable) {
+            // Ignore malformed or unparcelable third-party extras bundles.
+        }
+    }
+
     private fun extractSharedText(intent: Intent, action: String): String? {
         val single = try {
             intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.ifEmpty { null }
@@ -2947,6 +3012,7 @@ open class RuneView @JvmOverloads constructor(
      */
     fun detachForConfigChange(): Long {
         if (detached) return 0L
+        hostActivity()?.let { nativeNotifyDetachActivity(it) }
         teardownViewCallbacks()
         val token = nativeDetachForConfigChange()
         parkedHostToken = token
@@ -2969,6 +3035,7 @@ open class RuneView @JvmOverloads constructor(
 
     fun onDestroy() {
         destroyed = true
+        hostActivity()?.let { nativeNotifyDetachActivity(it) }
         if (detached) return
         teardownViewCallbacks()
         val token = parkedHostToken
@@ -3090,6 +3157,20 @@ open class RuneView @JvmOverloads constructor(
         fileNames: Array<String>,
         fileMimes: Array<String>,
         fileSizes: LongArray,
+    ): Boolean
+    private external fun nativeNotifyAttachActivity(activity: Activity, launchRecreated: Boolean)
+    private external fun nativeNotifyDetachActivity(activity: Activity)
+    private external fun nativeNotifyPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ): Boolean
+    private external fun nativeNotifyTap(
+        payload: String?,
+        fallbackId: String?,
+        action: String?,
+        nonce: String?,
+        flags: Int,
     ): Boolean
     private external fun nativeSaveState(): ByteArray?
     private external fun nativeRestoreState(bytes: ByteArray?)
@@ -3248,6 +3329,32 @@ open class RuneView @JvmOverloads constructor(
             val bytes = stagedSavedState
             stagedSavedState = null
             return bytes
+        }
+
+        /** `Activity.requestPermissions` code matching `rune-notify`'s `REQUEST_CODE_POST_NOTIFICATIONS`. */
+        const val REQUEST_CODE_POST_NOTIFICATIONS: Int = 0x5257
+        private const val EXTRA_NOTIFICATION_ID: String = "dev.rune.notify.NOTIFICATION_ID"
+        private const val EXTRA_NOTIFICATION_PAYLOAD: String = "dev.rune.notify.NOTIFICATION_PAYLOAD"
+        private const val EXTRA_NOTIFICATION_ACTION: String = "dev.rune.notify.NOTIFICATION_ACTION"
+        private const val EXTRA_NOTIFICATION_NONCE: String = "dev.rune.notify.NOTIFICATION_NONCE"
+
+        @Volatile
+        private var stagedNotificationLaunchRecreated: Boolean = false
+
+        /**
+         * Records whether the upcoming [RuneView] construction belongs to an [Activity] recreated
+         * from a non-null `savedInstanceState` so `rune-notify` does not replay a stale launch tap
+         * intent during `nativeInit`.
+         */
+        @JvmStatic
+        fun stageNotificationLaunch(recreated: Boolean) {
+            stagedNotificationLaunchRecreated = recreated
+        }
+
+        private fun takeStagedNotificationLaunch(): Boolean {
+            val recreated = stagedNotificationLaunchRecreated
+            stagedNotificationLaunchRecreated = false
+            return recreated
         }
 
         private const val CLOCK_CHANGE_TIME_ZONE = 0

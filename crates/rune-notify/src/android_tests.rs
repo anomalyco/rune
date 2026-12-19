@@ -585,3 +585,23 @@ fn android_thread_name_modified_utf8_encoding_and_truncation() {
     assert_eq!(three, [CRAB_CESU8, CRAB_CESU8, CRAB_CESU8].concat());
     assert!(!three.iter().any(|&b| b >= 0xF0));
 }
+
+#[test]
+fn shared_rune_core_notify_constants_match_android_format() {
+    assert_eq!(
+        REQUEST_CODE_POST_NOTIFICATIONS,
+        rune_core::android_jni::REQUEST_CODE_POST_NOTIFICATIONS,
+    );
+    assert_eq!(
+        FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY,
+        rune_core::android_jni::FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY,
+    );
+    assert_eq!(
+        MAX_PAYLOAD_BYTES,
+        rune_core::android_jni::MAX_NOTIFY_PAYLOAD_BYTES,
+    );
+    assert_eq!(
+        super::android_format::PENDING_CLICKS_MAX,
+        rune_core::android_jni::MAX_PENDING_NOTIFY_TAPS,
+    );
+}

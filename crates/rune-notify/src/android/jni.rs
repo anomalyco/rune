@@ -94,7 +94,7 @@ impl<'a> LocalRef<'a> {
     ///
     /// # Safety
     /// `obj` must be null or a newly created, unowned JNI local reference belonging to `env`.
-    unsafe fn adopt_checked(env: Env<'a>, obj: jobject) -> Option<Self> {
+    pub(super) unsafe fn adopt_checked(env: Env<'a>, obj: jobject) -> Option<Self> {
         let threw = env.clear_exception();
         let guard = Self {
             env,
@@ -158,7 +158,7 @@ fn args_ptr(args: &[jvalue]) -> *const jvalue {
 
 impl<'a> Env<'a> {
     #[inline]
-    fn as_ptr(self) -> *mut JNIEnv {
+    pub(super) fn as_ptr(self) -> *mut JNIEnv {
         self.raw.as_ptr()
     }
 

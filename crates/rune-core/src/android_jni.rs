@@ -367,3 +367,318 @@ pub unsafe fn with_attached_env<Ops: JniInvokeOps, R>(
 pub fn set_tls_state_for_test(state: u8) {
     if TLS_STATE.try_with(|cell| cell.set(state)).is_err() {}
 }
+
+/// Default `Activity.requestPermissions` request code for `POST_NOTIFICATIONS` (`0x5257`,
+/// following `RuneActivity`'s `0x5255` document picker and `0x5256` user presence codes).
+pub const REQUEST_CODE_POST_NOTIFICATIONS: i32 = 0x5257;
+
+/// Android `Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY` (`0x0010_0000`).
+pub const FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY: u32 = 0x0010_0000;
+
+/// Maximum notification taps buffered in FIFO order before `rune-notify` installs its handler.
+pub const MAX_PENDING_NOTIFY_TAPS: usize = 32;
+
+/// Upper bound on encoded Android notification tap payload size (64 KiB, well under Android's
+/// 1 MiB Binder transaction cap).
+pub const MAX_NOTIFY_PAYLOAD_BYTES: usize = 64 * 1024;
+
+/// Raw notification tap fields captured by `rune`'s Android host (`RuneActivity` / `RuneView`)
+/// for forwarding to `rune-notify`, or buffering in FIFO order if `rune-notify` has not yet
+/// registered its runtime hooks (for example when `on_click` is installed inside `on_ready`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PendingAndroidNotifyTap {
+    pub flags: u32,
+    pub payload: Option<String>,
+    pub fallback_id: Option<String>,
+    pub action: Option<String>,
+    pub nonce: Option<String>,
+}
+
+/// Reports whether `tap` carries a Rune notification extra and was not replayed from Android
+/// Recents (`FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY`).
+pub fn should_accept_notify_tap(tap: &PendingAndroidNotifyTap) -> bool {
+    (tap.flags & FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0
+        && (tap.payload.is_some() || tap.fallback_id.is_some())
+}
+
+#[cfg(target_os = "android")]
+mod notify_bridge {
+    use std::collections::VecDeque;
+    use std::ffi::c_void;
+    use std::ptr;
+    use std::sync::{Mutex, OnceLock};
+
+    use crate::android_ffi::{JNI_FALSE, JNIEnv, jobject};
+
+    use super::{MAX_PENDING_NOTIFY_TAPS, PendingAndroidNotifyTap, should_accept_notify_tap};
+
+    /// Callback table installed once by `rune-notify` on Android so `dev.rune.RuneActivity` and
+    /// `dev.rune.RuneView` can forward permission results and tap intents without adding a
+    /// dependency from `rune` to `rune-notify`.
+    #[derive(Clone, Copy)]
+    pub struct AndroidNotifyHooks {
+        /// Forwards `Activity.onRequestPermissionsResult`. Returns `true` when `request_code`
+        /// matches [`super::REQUEST_CODE_POST_NOTIFICATIONS`].
+        pub on_request_permissions_result:
+            fn(request_code: i32, permissions: &[&str], grant_results: &[i32]) -> bool,
+        /// Delivers or buffers a notification tap extracted from `Intent` extras. Returns `true`
+        /// when the tap was accepted.
+        pub on_tap: fn(PendingAndroidNotifyTap) -> bool,
+    }
+
+    struct NotifyHost {
+        vm: *mut c_void,
+        activity: jobject,
+        launch_recreated: bool,
+        hooks: Option<AndroidNotifyHooks>,
+        pending_taps: VecDeque<PendingAndroidNotifyTap>,
+    }
+
+    // SAFETY: `vm` is a process-lifetime `JavaVM*` and `activity` is an owned JNI global reference
+    // (or null) valid across all threads attached to that `JavaVM`.
+    unsafe impl Send for NotifyHost {}
+
+    fn host() -> &'static Mutex<NotifyHost> {
+        static HOST: OnceLock<Mutex<NotifyHost>> = OnceLock::new();
+        HOST.get_or_init(|| {
+            Mutex::new(NotifyHost {
+                vm: ptr::null_mut(),
+                activity: ptr::null_mut(),
+                launch_recreated: false,
+                hooks: None,
+                pending_taps: VecDeque::new(),
+            })
+        })
+    }
+
+    /// Clears any pending Java exception on `env` and reports whether one was pending.
+    ///
+    /// # Safety
+    /// `env` must be a valid attached `JNIEnv*` on the calling thread.
+    unsafe fn clear_exception(env: *mut JNIEnv) -> bool {
+        // SAFETY: caller guarantees `env` is a valid attached `JNIEnv*`; `ExceptionCheck` and
+        // `ExceptionClear` are safe to call regardless of pending exception state.
+        unsafe {
+            let Some(table) = (*env).as_ref() else {
+                return false;
+            };
+            let Some(check) = table.ExceptionCheck else {
+                return false;
+            };
+            if check(env) != JNI_FALSE {
+                if let Some(clear) = table.ExceptionClear {
+                    clear(env);
+                }
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    /// Deletes an owned JNI global reference (null is a no-op).
+    ///
+    /// # Safety
+    /// `env` must be a valid attached `JNIEnv*` on the calling thread, and `obj` must be null or
+    /// an owned JNI global reference created on `env`'s `JavaVM` that will not be used again.
+    unsafe fn delete_global_ref(env: *mut JNIEnv, obj: jobject) {
+        if env.is_null() || obj.is_null() {
+            return;
+        }
+        // SAFETY: caller guarantees `env` is valid and `obj` is an owned global ref.
+        unsafe {
+            if let Some(table) = (*env).as_ref()
+                && let Some(del) = table.DeleteGlobalRef
+            {
+                del(env, obj);
+            }
+        }
+    }
+
+    /// Records the process `JavaVM*` supplied to `JNI_OnLoad` (null is ignored).
+    pub fn set_notify_vm(vm: *mut c_void) {
+        if vm.is_null() {
+            return;
+        }
+        let mut guard = host().lock().unwrap_or_else(|e| e.into_inner());
+        guard.vm = vm;
+    }
+
+    /// Returns the recorded process `JavaVM*`, or null if `JNI_OnLoad` has not run yet.
+    pub fn notify_vm() -> *mut c_void {
+        host().lock().unwrap_or_else(|e| e.into_inner()).vm
+    }
+
+    /// Registers `activity` as the active `android.app.Activity` for `rune-notify`, replacing any
+    /// previously stored global reference and recording whether it was recreated from
+    /// `savedInstanceState`.
+    ///
+    /// # Safety
+    /// `env` must be a valid attached `JNIEnv*` on the calling thread with no pending exception,
+    /// and `activity` must be null or a valid JNI reference to an `android.app.Activity`.
+    pub unsafe fn attach_notify_activity(
+        env: *mut JNIEnv,
+        activity: jobject,
+        launch_recreated: bool,
+    ) {
+        if env.is_null() || activity.is_null() {
+            return;
+        }
+        // SAFETY: caller guarantees `env` and `activity` are valid on this thread.
+        let global = unsafe {
+            let Some(table) = (*env).as_ref() else {
+                return;
+            };
+            let Some(new_global) = table.NewGlobalRef else {
+                return;
+            };
+            let g = new_global(env, activity);
+            if clear_exception(env) || g.is_null() {
+                delete_global_ref(env, g);
+                return;
+            }
+            g
+        };
+        let old = {
+            let mut guard = host().lock().unwrap_or_else(|e| e.into_inner());
+            guard.launch_recreated = launch_recreated;
+            std::mem::replace(&mut guard.activity, global)
+        };
+        // SAFETY: `old` is null or the previously owned global ref from the same `JavaVM`.
+        unsafe { delete_global_ref(env, old) };
+    }
+
+    /// Clears the active `android.app.Activity` reference only when `JNI IsSameObject` confirms it
+    /// refers to the same Java instance as `activity`, preventing a stale `onDestroy` from
+    /// clearing a newer replacement `Activity` after a configuration change.
+    ///
+    /// # Safety
+    /// `env` must be a valid attached `JNIEnv*` on the calling thread, and `activity` must be null
+    /// or a valid JNI reference on this thread.
+    pub unsafe fn detach_notify_activity(env: *mut JNIEnv, activity: jobject) {
+        if env.is_null() || activity.is_null() {
+            return;
+        }
+        let old = {
+            let mut guard = host().lock().unwrap_or_else(|e| e.into_inner());
+            if guard.activity.is_null() {
+                return;
+            }
+            // SAFETY: `env` is valid on this thread, `guard.activity` is kept alive by `guard`,
+            // and `IsSameObject` compares two live JNI references without invoking Java code.
+            let is_same = unsafe {
+                (*env)
+                    .as_ref()
+                    .and_then(|table| table.IsSameObject)
+                    .is_some_and(|same| same(env, guard.activity, activity) != JNI_FALSE)
+            };
+            if !is_same {
+                return;
+            }
+            guard.launch_recreated = false;
+            std::mem::replace(&mut guard.activity, ptr::null_mut())
+        };
+        // SAFETY: `old` was the owned global ref just removed from `NotifyHost`.
+        unsafe { delete_global_ref(env, old) };
+    }
+
+    /// Promotes the currently attached `android.app.Activity` global reference into a fresh,
+    /// caller-owned JNI local reference on `env`, or returns null if none is attached.
+    ///
+    /// # Safety
+    /// `env` must be a valid attached `JNIEnv*` on the calling thread with no pending exception.
+    pub unsafe fn promote_notify_activity(env: *mut JNIEnv) -> jobject {
+        if env.is_null() {
+            return ptr::null_mut();
+        }
+        let guard = host().lock().unwrap_or_else(|e| e.into_inner());
+        if guard.activity.is_null() {
+            return ptr::null_mut();
+        }
+        // SAFETY: `env` is valid with no pending exception and `guard.activity` stays alive while
+        // `guard` is held; `NewLocalRef` returns null or a fresh local reference for the caller.
+        unsafe {
+            let Some(table) = (*env).as_ref() else {
+                return ptr::null_mut();
+            };
+            let Some(new_local) = table.NewLocalRef else {
+                return ptr::null_mut();
+            };
+            let local = new_local(env, guard.activity);
+            if clear_exception(env) {
+                if !local.is_null()
+                    && let Some(del) = table.DeleteLocalRef
+                {
+                    del(env, local);
+                }
+                ptr::null_mut()
+            } else {
+                local
+            }
+        }
+    }
+
+    /// Reports whether the currently attached `Activity` was created with
+    /// `savedInstanceState != null` (and has not yet received a fresh tap intent).
+    pub fn notify_launch_recreated() -> bool {
+        host()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .launch_recreated
+    }
+
+    /// Installs `rune-notify`'s Android forwarding hooks once and drains any taps buffered before
+    /// registration in FIFO order.
+    pub fn register_notify_hooks(hooks: AndroidNotifyHooks) -> Vec<PendingAndroidNotifyTap> {
+        let mut guard = host().lock().unwrap_or_else(|e| e.into_inner());
+        if guard.hooks.is_none() {
+            guard.hooks = Some(hooks);
+        }
+        guard.pending_taps.drain(..).collect()
+    }
+
+    /// Forwards `Activity.onRequestPermissionsResult` to `rune-notify` when registered, or returns
+    /// `false` if `rune-notify` is absent.
+    pub fn dispatch_notify_permissions_result(
+        request_code: i32,
+        permissions: &[&str],
+        grant_results: &[i32],
+    ) -> bool {
+        let hook = host()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .hooks
+            .map(|h| h.on_request_permissions_result);
+        hook.is_some_and(|f| f(request_code, permissions, grant_results))
+    }
+
+    /// Forwards a notification tap to `rune-notify` when registered, or buffers it in FIFO order
+    /// (up to [`MAX_PENDING_NOTIFY_TAPS`]) until `rune-notify` registers.
+    pub fn dispatch_notify_tap(tap: PendingAndroidNotifyTap) -> bool {
+        if !should_accept_notify_tap(&tap) {
+            return false;
+        }
+        let hook = {
+            let mut guard = host().lock().unwrap_or_else(|e| e.into_inner());
+            guard.launch_recreated = false;
+            match guard.hooks {
+                Some(h) => Some(h.on_tap),
+                None => {
+                    if guard.pending_taps.len() >= MAX_PENDING_NOTIFY_TAPS {
+                        guard.pending_taps.pop_front();
+                    }
+                    guard.pending_taps.push_back(tap);
+                    return true;
+                }
+            }
+        };
+        hook.is_some_and(|f| f(tap))
+    }
+}
+
+#[cfg(target_os = "android")]
+pub use notify_bridge::{
+    AndroidNotifyHooks, attach_notify_activity, detach_notify_activity,
+    dispatch_notify_permissions_result, dispatch_notify_tap, notify_launch_recreated, notify_vm,
+    promote_notify_activity, register_notify_hooks, set_notify_vm,
+};

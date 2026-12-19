@@ -56,24 +56,47 @@ pub(crate) fn app_focused() -> bool {
     }
 }
 
+fn promote_shared_activity<'a>(env: Env<'a>) -> Option<LocalRef<'a>> {
+    // SAFETY: `env` is attached to the current thread with no pending exception.
+    let raw = unsafe { rune_core::android_jni::promote_notify_activity(env.as_ptr()) };
+    // SAFETY: `raw` is null or a fresh unowned local reference belonging to `env`.
+    unsafe { LocalRef::adopt_checked(env, raw) }
+}
+
+/// Returns `true` when the shared `RuneActivity` host was recreated from `savedInstanceState`
+/// (and no explicit `set_activity` override is installed), so lazy launch-intent inspection does
+/// not replay a stale notification tap across rotation or process recreation.
+pub(super) fn should_skip_launch_intent() -> bool {
+    lock(host_refs()).activity.is_null() && rune_core::android_jni::notify_launch_recreated()
+}
+
 pub(super) fn resolve_vm() -> Option<*mut JavaVM> {
     let existing = JAVA_VM.load(Ordering::Acquire);
-    if !existing.is_null() {
-        return Some(existing);
-    }
-    let discovered = discover_java_vm();
-    if discovered.is_null() {
-        return None;
-    }
-    match JAVA_VM.compare_exchange(
-        ptr::null_mut(),
-        discovered,
-        Ordering::AcqRel,
-        Ordering::Acquire,
-    ) {
-        Ok(_) => Some(discovered),
-        Err(active) => (!active.is_null()).then_some(active),
-    }
+    let vm = if !existing.is_null() {
+        existing
+    } else {
+        let shared = rune_core::android_jni::notify_vm().cast::<JavaVM>();
+        let discovered = if !shared.is_null() {
+            shared
+        } else {
+            discover_java_vm()
+        };
+        if discovered.is_null() {
+            return None;
+        }
+        match JAVA_VM.compare_exchange(
+            ptr::null_mut(),
+            discovered,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => discovered,
+            Err(active) if !active.is_null() => active,
+            Err(_) => return None,
+        }
+    };
+    super::ensure_host_hooks();
+    Some(vm)
 }
 
 pub(super) fn promote_app_context<'a>(env: Env<'a>) -> Option<LocalRef<'a>> {
@@ -85,15 +108,30 @@ pub(super) fn promote_app_context<'a>(env: Env<'a>) -> Option<LocalRef<'a>> {
             return unsafe { LocalRef::promote(env, guard.app_context) };
         }
     }
-    // Fallback: `android.app.ActivityThread.currentApplication()` when `init` was not called.
-    let at_cls = env.find_class(c"android/app/ActivityThread")?;
-    let current = env.get_static_method_id(
-        &at_cls,
-        c"currentApplication",
-        c"()Landroid/app/Application;",
-    )?;
-    // SAFETY: `current` is a static zero-arg method returning `android.app.Application` on `at_cls`.
-    let app = unsafe { env.call_static_object_method(&at_cls, current, &[]) }?;
+    // Prefer `Context.getApplicationContext()` from the attached `RuneActivity` host before
+    // falling back to hidden `ActivityThread.currentApplication()`.
+    let app = promote_shared_activity(env)
+        .and_then(|act| {
+            let ctx_cls = env.find_class(c"android/content/Context")?;
+            let get_app = env.get_method_id(
+                &ctx_cls,
+                c"getApplicationContext",
+                c"()Landroid/content/Context;",
+            )?;
+            // SAFETY: `act` is an `android.app.Activity` (subclass of `Context`) and `get_app`
+            // is the zero-arg `Context.getApplicationContext()Context` method on `ctx_cls`.
+            unsafe { env.call_object_method(&act, get_app, &[]) }
+        })
+        .or_else(|| {
+            let at_cls = env.find_class(c"android/app/ActivityThread")?;
+            let current = env.get_static_method_id(
+                &at_cls,
+                c"currentApplication",
+                c"()Landroid/app/Application;",
+            )?;
+            // SAFETY: `current` is a static zero-arg method returning `android.app.Application` on `at_cls`.
+            unsafe { env.call_static_object_method(&at_cls, current, &[]) }
+        })?;
     let global = env.new_global_ref(&app);
     if !global.is_null() {
         let mut guard = lock(host_refs());
@@ -109,14 +147,16 @@ pub(super) fn promote_app_context<'a>(env: Env<'a>) -> Option<LocalRef<'a>> {
 }
 
 pub(super) fn promote_live_activity<'a>(env: Env<'a>) -> Option<LocalRef<'a>> {
-    let act = {
+    let explicit = {
         let guard = lock(host_refs());
         if guard.activity.is_null() {
-            return None;
+            None
+        } else {
+            // SAFETY: `guard.activity` is a live `android.app.Activity` global reference while locked.
+            unsafe { LocalRef::promote(env, guard.activity) }
         }
-        // SAFETY: `guard.activity` is a live `android.app.Activity` global reference while locked.
-        unsafe { LocalRef::promote(env, guard.activity)? }
     };
+    let act = explicit.or_else(|| promote_shared_activity(env))?;
     let cls = env.get_object_class(&act)?;
     for name in [c"isFinishing", c"isDestroyed"] {
         if let Some(method) = env.get_method_id(&cls, name, c"()Z")

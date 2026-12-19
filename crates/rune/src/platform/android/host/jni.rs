@@ -22,7 +22,7 @@ use crate::platform::android::machine::Event;
 use crate::platform::android::picker::PickAnswer;
 use crate::platform::android::selection::{self, Presentation};
 use crate::platform::android::{
-    a11y, document, incoming_share, links, logcat, presence_jni, selection_jni, spell_jni,
+    a11y, document, incoming_share, links, logcat, notify, presence_jni, selection_jni, spell_jni,
 };
 use crate::Key;
 
@@ -99,6 +99,7 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
         methods.extend(super::saved_state::native_methods());
         methods.extend(spell_jni::native_methods());
         methods.extend(super::inspect::native_methods());
+        methods.extend(notify::native_methods());
 
         // SAFETY: `env` is a valid JNIEnv for the thread running `JNI_OnLoad`.
         if !unsafe { bridge::register_natives(env, c"dev/rune/RuneView", &methods) } {

@@ -76,6 +76,9 @@ mod media_jni;
 pub(crate) mod memory;
 #[cfg(test)]
 mod memory_tests;
+pub(crate) mod notify;
+#[cfg(test)]
+mod notify_tests;
 mod page;
 pub(crate) mod perf_hint;
 #[cfg(test)]
