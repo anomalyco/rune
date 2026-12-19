@@ -2,6 +2,8 @@
 
 use std::sync::atomic::Ordering;
 
+use rune_core::FxHashSet;
+
 use super::{ImageAtlas, ImagePage};
 use crate::pixels::FrameData;
 
@@ -43,6 +45,62 @@ impl DirtyImages {
             Self::Rects(rects) => rects.as_slice(),
             Self::None | Self::Whole => &[],
         }
+    }
+}
+
+/// Cache key validating a [`BudgetPlanScratch`] plan between `peek_budgeted_pending_write_rects`
+/// and `drain_page_uploads_budgeted` without reading `Slots::probes`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BudgetPlanKey {
+    page_index: usize,
+    page_id: u64,
+    page_content_gen: u64,
+    pending_len: usize,
+    page_live_slots: usize,
+    page_touched: bool,
+    frame: u64,
+    dirty_epoch: u64,
+    full_sync_epoch: u64,
+    next_upload_rev: u64,
+    layout_gen: u64,
+    slots_len: usize,
+    touched_len: usize,
+    shown_len: usize,
+    deferred_this_len: usize,
+    deferred_prev_len: usize,
+    budget_remaining: usize,
+    deferred_uploaded_any: bool,
+}
+
+/// Reusable O(1)-lookup scratch buffers and single-frame plan cache for budgeted shelf uploads.
+#[derive(Default)]
+pub(super) struct BudgetPlanScratch {
+    visible_rects: FxHashSet<[u32; 4]>,
+    deferred_slots: FxHashSet<(u32, u32, u32)>,
+    plan: Vec<(bool, bool)>,
+    cached_key: Option<BudgetPlanKey>,
+}
+
+impl BudgetPlanScratch {
+    #[inline]
+    pub(super) fn invalidate(&mut self) {
+        self.cached_key = None;
+    }
+
+    pub(super) fn heap_bytes(&self) -> usize {
+        let visible = self
+            .visible_rects
+            .capacity()
+            .saturating_mul(std::mem::size_of::<[u32; 4]>() + 1);
+        let deferred = self
+            .deferred_slots
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(u32, u32, u32)>() + 1);
+        let plan = self
+            .plan
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(bool, bool)>());
+        visible.saturating_add(deferred).saturating_add(plan)
     }
 }
 
@@ -305,75 +363,147 @@ impl ImageAtlas {
         })
     }
 
+    fn budget_plan_key(
+        &self,
+        index: usize,
+        budget_remaining: usize,
+        deferred_uploaded_any: bool,
+    ) -> Option<BudgetPlanKey> {
+        let page = &self.pages[index];
+        let page_id = page.page_id();
+        let page_content_gen = page.content_gen();
+        if page_id == 0 || page_content_gen == 0 {
+            return None;
+        }
+        Some(BudgetPlanKey {
+            page_index: index,
+            page_id,
+            page_content_gen,
+            pending_len: page.pending.len(),
+            page_live_slots: page.live_slots,
+            page_touched: page.touched,
+            frame: self.frame,
+            dirty_epoch: self.dirty_epoch,
+            full_sync_epoch: self.full_sync_epoch,
+            next_upload_rev: self.next_upload_rev,
+            layout_gen: self.layout_gen,
+            slots_len: self.slots.len(),
+            touched_len: self.touched_slots.len(),
+            shown_len: self.shown_slots.len(),
+            deferred_this_len: self.deferred_this_frame.len(),
+            deferred_prev_len: self.deferred_prev_frame.len(),
+            budget_remaining,
+            deferred_uploaded_any,
+        })
+    }
+
     /// Plans which pending writes on GPU-backed shelf page `index` should upload this frame under
-    /// `(budget_remaining, deferred_uploaded_any)`, returning a per-write `(upload, is_urgent)`
-    /// decision list.
+    /// `(budget_remaining, deferred_uploaded_any)`, writing per-write `(upload, is_urgent)`
+    /// decisions into `self.budget_scratch.plan`.
     ///
     /// - Visible (`touched` or `shown`) slots and mid-frame resized rects held in
     ///   `deferred_this_frame` are ALWAYS marked urgent and uploaded immediately.
     /// - Non-visible writes consume `budget_remaining`, with a dedicated forward-progress slot
     ///   (`!deferred_uploaded_any`) independent of visible uploads so recurring visible traffic can
     ///   never starve deferred work.
-    fn plan_budgeted_pending(
-        &self,
+    fn compute_budgeted_pending(
+        &mut self,
         index: usize,
         mut budget_remaining: usize,
         mut deferred_uploaded_any: bool,
-    ) -> Vec<(bool, bool)> {
-        let page = &self.pages[index];
-        let mid_frame = page.touched
-            || !self.touched_slots.is_empty()
-            || !self.deferred_this_frame.is_empty();
-        let active_slots = if mid_frame { &self.touched_slots } else { &self.shown_slots };
-        let active_deferred = if mid_frame { &self.deferred_this_frame } else { &self.deferred_prev_frame };
-        let mut visible_rects: Vec<[u32; 4]> = Vec::new();
-        for &key in active_slots {
-            if let Some(slot) = self.slots.get(&key)
-                && slot.page == index
-                && if mid_frame { slot.exposure.is_touched() } else { slot.exposure.is_shown() }
-            {
-                let rect = [slot.x, slot.y, slot.w, slot.h];
-                if !visible_rects.contains(&rect) {
-                    visible_rects.push(rect);
+    ) {
+        let before_bytes = self.budget_scratch.heap_bytes();
+        {
+            let Self {
+                pages,
+                slots,
+                touched_slots,
+                shown_slots,
+                deferred_this_frame,
+                deferred_prev_frame,
+                budget_scratch,
+                ..
+            } = self;
+            let page = &pages[index];
+            let mid_frame = page.touched
+                || !touched_slots.is_empty()
+                || !deferred_this_frame.is_empty();
+            let active_slots =
+                if mid_frame { touched_slots.as_slice() } else { shown_slots.as_slice() };
+            let active_deferred = if mid_frame {
+                deferred_this_frame.as_slice()
+            } else {
+                deferred_prev_frame.as_slice()
+            };
+            let BudgetPlanScratch { visible_rects, deferred_slots, plan, .. } = budget_scratch;
+            visible_rects.clear();
+            for &key in active_slots {
+                if let Some(slot) = slots.get(&key)
+                    && slot.page == index
+                    && if mid_frame {
+                        slot.exposure.is_touched()
+                    } else {
+                        slot.exposure.is_shown()
+                    }
+                {
+                    visible_rects.insert([slot.x, slot.y, slot.w, slot.h]);
+                }
+            }
+            deferred_slots.clear();
+            for &(dp, dx, dy, dw) in active_deferred {
+                if dp == index {
+                    deferred_slots.insert((dx, dy, dw));
+                }
+            }
+            plan.clear();
+            plan.resize(page.pending.len(), (false, false));
+            // Pass 1: all urgent writes (visible or mid-frame resized rects retained for this
+            // frame's first draw) upload immediately and debit the frame budget without consuming
+            // the dedicated deferred forward-progress slot.
+            for (i, p) in page.pending.iter().enumerate() {
+                let urgent = visible_rects.contains(&[p.slot_x, p.slot_y, p.slot_w, p.slot_h])
+                    || deferred_slots.contains(&(p.slot_x, p.slot_y, p.slot_w));
+                if urgent {
+                    plan[i] = (true, true);
+                    budget_remaining = budget_remaining.saturating_sub(p.byte_len());
+                }
+            }
+            // Pass 2: budget non-urgent writes while preserving per-slot order and guaranteeing
+            // forward progress on at least one deferred write per frame.
+            deferred_slots.clear();
+            for (i, p) in page.pending.iter().enumerate() {
+                if plan[i].1 {
+                    continue;
+                }
+                let slot_key = (p.slot_x, p.slot_y, p.slot_w);
+                if deferred_slots.contains(&slot_key) {
+                    continue;
+                }
+                let write_bytes = p.byte_len();
+                if write_bytes <= budget_remaining || !deferred_uploaded_any {
+                    plan[i] = (true, false);
+                    budget_remaining = budget_remaining.saturating_sub(write_bytes);
+                    deferred_uploaded_any = true;
+                } else {
+                    deferred_slots.insert(slot_key);
                 }
             }
         }
-        let mut plan = vec![(false, false); page.pending.len()];
-        // Pass 1: all urgent writes (visible or mid-frame resized rects retained for this frame's
-        // first draw) upload immediately and debit the frame budget without consuming the
-        // dedicated deferred forward-progress slot.
-        for (i, p) in page.pending.iter().enumerate() {
-            let slot_rect = [p.slot_x, p.slot_y, p.slot_w, p.slot_h];
-            let urgent = visible_rects.contains(&slot_rect)
-                || active_deferred
-                    .iter()
-                    .any(|&(dp, dx, dy, dw)| dp == index && p.same_slot(dx, dy, dw));
-            if urgent {
-                plan[i] = (true, true);
-                budget_remaining = budget_remaining.saturating_sub(p.byte_len());
-            }
+        if self.budget_scratch.heap_bytes() != before_bytes {
+            self.sync_gauge();
         }
-        // Pass 2: budget non-urgent writes while preserving per-slot order and guaranteeing
-        // forward progress on at least one deferred write per frame.
-        let mut deferred_slots: Vec<(u32, u32, u32)> = Vec::new();
-        for (i, p) in page.pending.iter().enumerate() {
-            if plan[i].1 {
-                continue;
-            }
-            let slot_already_deferred = deferred_slots
-                .iter()
-                .any(|&(dx, dy, dw)| p.same_slot(dx, dy, dw));
-            let write_bytes = p.byte_len();
-            if !slot_already_deferred && (write_bytes <= budget_remaining || !deferred_uploaded_any)
-            {
-                plan[i] = (true, false);
-                budget_remaining = budget_remaining.saturating_sub(write_bytes);
-                deferred_uploaded_any = true;
-            } else {
-                deferred_slots.push((p.slot_x, p.slot_y, p.slot_w));
-            }
-        }
-        plan
+    }
+
+    #[cfg(test)]
+    fn plan_budgeted_pending(
+        &mut self,
+        index: usize,
+        budget_remaining: usize,
+        deferred_uploaded_any: bool,
+    ) -> Vec<(bool, bool)> {
+        self.budget_scratch.invalidate();
+        self.compute_budgeted_pending(index, budget_remaining, deferred_uploaded_any);
+        self.budget_scratch.plan.clone()
     }
 
     /// Peeks the atlas-texel rectangles of pending writes on GPU-backed page `index` that will
@@ -381,7 +511,7 @@ impl ImageAtlas {
     /// `false` when a full-page upload is required.
     #[doc(hidden)]
     pub fn peek_budgeted_pending_write_rects(
-        &self,
+        &mut self,
         index: usize,
         budget_remaining: usize,
         deferred_uploaded_any: bool,
@@ -401,18 +531,24 @@ impl ImageAtlas {
         if p.pending.is_empty() {
             return false;
         }
-        let total = p
-            .pending
-            .iter()
-            .fold(0usize, |acc, w| acc.saturating_add(w.byte_len()));
-        if total <= budget_remaining {
-            for w in &p.pending {
-                out.push([w.x, w.y, w.w, w.h]);
+        let key = self.budget_plan_key(index, budget_remaining, deferred_uploaded_any);
+        if !key.is_some_and(|k| self.budget_scratch.cached_key == Some(k)) {
+            let total = self.pages[index]
+                .pending
+                .iter()
+                .fold(0usize, |acc, w| acc.saturating_add(w.byte_len()));
+            if total <= budget_remaining {
+                for w in &self.pages[index].pending {
+                    out.push([w.x, w.y, w.w, w.h]);
+                }
+                return true;
             }
-            return true;
+            self.compute_budgeted_pending(index, budget_remaining, deferred_uploaded_any);
+            self.budget_scratch.cached_key = key;
         }
-        let plan = self.plan_budgeted_pending(index, budget_remaining, deferred_uploaded_any);
-        for (w, &(will_upload, _)) in p.pending.iter().zip(&plan) {
+        for (w, &(will_upload, _)) in
+            self.pages[index].pending.iter().zip(&self.budget_scratch.plan)
+        {
             if will_upload {
                 out.push([w.x, w.y, w.w, w.h]);
             }
@@ -447,67 +583,77 @@ impl ImageAtlas {
             return false;
         }
 
-        let (page_w, page_h, total_bytes) = {
+        let key = self.budget_plan_key(index, *budget_remaining, *deferred_uploaded_any);
+        let cache_hit = key.is_some_and(|k| self.budget_scratch.cached_key == Some(k));
+        self.budget_scratch.invalidate();
+        let (page_w, page_h) = {
             let page = &self.pages[index];
-            let total = page
+            (page.width, page.height)
+        };
+        if !cache_hit {
+            let total_bytes = self.pages[index]
                 .pending
                 .iter()
                 .fold(0usize, |acc, p| acc.saturating_add(p.byte_len()));
-            (page.width, page.height, total)
-        };
-        if total_bytes <= *budget_remaining {
-            self.drain_page_uploads(index, false, |x, y, w, h, bytes| {
-                *budget_remaining = budget_remaining.saturating_sub(bytes.len());
-                upload(x, y, w, h, bytes);
-            });
-            return false;
+            if total_bytes <= *budget_remaining {
+                self.drain_page_uploads(index, false, |x, y, w, h, bytes| {
+                    *budget_remaining = budget_remaining.saturating_sub(bytes.len());
+                    upload(x, y, w, h, bytes);
+                });
+                return false;
+            }
+            self.compute_budgeted_pending(index, *budget_remaining, *deferred_uploaded_any);
         }
 
-        let plan = self.plan_budgeted_pending(index, *budget_remaining, *deferred_uploaded_any);
-        let pending = std::mem::take(&mut self.pages[index].pending);
+        let mut pending = std::mem::take(&mut self.pages[index].pending);
         let mut decoded_releases: Vec<(
             std::sync::Arc<crate::GpuOnlyImage>,
             std::sync::Arc<crate::Decoded>,
         )> = Vec::new();
         let mut pixel_releases: Vec<std::sync::Arc<crate::pixels::GpuOnlyRgbaBytes>> = Vec::new();
-        let mut deferred: Vec<crate::shelf::PendingWrite> = Vec::new();
 
-        for (p, (will_upload, is_urgent)) in pending.into_iter().zip(plan) {
-            if !will_upload {
-                deferred.push(p);
-                continue;
-            }
-            if p.x + p.w <= page_w
-                && p.y + p.h <= page_h
-                && let Some(bytes) = p.data.slice(p.level, p.frame, p.w, p.h)
-            {
-                upload(p.x, p.y, p.w, p.h, bytes);
-                *budget_remaining = budget_remaining.saturating_sub(bytes.len());
-                if !is_urgent {
-                    *deferred_uploaded_any = true;
+        {
+            let plan = &self.budget_scratch.plan;
+            let mut i = 0usize;
+            pending.retain(|p| {
+                let (will_upload, is_urgent) = plan[i];
+                i += 1;
+                if !will_upload {
+                    return true;
                 }
-                match &p.data {
-                    crate::shelf::PendingData::Frame(FrameData::GpuOnly {
-                        handle,
-                        decoded: Some(decoded),
-                    }) => {
-                        decoded_releases.push((
-                            std::sync::Arc::clone(handle),
-                            std::sync::Arc::clone(decoded),
-                        ));
+                if p.x + p.w <= page_w
+                    && p.y + p.h <= page_h
+                    && let Some(bytes) = p.data.slice(p.level, p.frame, p.w, p.h)
+                {
+                    upload(p.x, p.y, p.w, p.h, bytes);
+                    *budget_remaining = budget_remaining.saturating_sub(bytes.len());
+                    if !is_urgent {
+                        *deferred_uploaded_any = true;
                     }
-                    crate::shelf::PendingData::Frame(FrameData::RgbaGpuOnly {
-                        bytes: Some(rgba),
-                        ..
-                    }) => {
-                        pixel_releases.push(std::sync::Arc::clone(rgba));
+                    match &p.data {
+                        crate::shelf::PendingData::Frame(FrameData::GpuOnly {
+                            handle,
+                            decoded: Some(decoded),
+                        }) => {
+                            decoded_releases.push((
+                                std::sync::Arc::clone(handle),
+                                std::sync::Arc::clone(decoded),
+                            ));
+                        }
+                        crate::shelf::PendingData::Frame(FrameData::RgbaGpuOnly {
+                            bytes: Some(rgba),
+                            ..
+                        }) => {
+                            pixel_releases.push(std::sync::Arc::clone(rgba));
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
-            }
+                false
+            });
         }
 
-        let any_deferred = !deferred.is_empty();
+        let any_deferred = !pending.is_empty();
         {
             let page = &mut self.pages[index];
             page.pending_adopt = false;
@@ -515,14 +661,14 @@ impl ImageAtlas {
             page.dirty_rects.clear();
             page.dirty_overflow = false;
             if any_deferred {
-                for p in &deferred {
+                for p in &pending {
                     page.record_dirty_rect(
                         [p.x, p.y, p.w, p.h],
                         [p.slot_x, p.slot_y, p.slot_w, p.slot_h],
                     );
                     page.mark_dirty_rows(p.y, p.y + p.h);
                 }
-                page.pending = deferred;
+                page.pending = pending;
             } else {
                 page.gpu_uploaded = true;
             }
@@ -548,3 +694,6 @@ impl ImageAtlas {
 #[cfg(test)]
 #[path = "dirty_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "dirty_budget_tests.rs"]
+mod budget_tests;

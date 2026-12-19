@@ -202,6 +202,7 @@ impl ImageAtlas {
     /// Rebuilds the O(1) source/free/shown/unmanaged indices after a full-retain maintenance pass
     /// (`rest`, `trim_unused`, non-budgeted `end_frame`, or event-ring overflow resync).
     pub(super) fn rebuild_budget_indices(&mut self) {
+        self.budget_scratch.invalidate();
         self.head_slots_by_source.clear();
         self.tail_slots_by_source.clear();
         self.shared_tail_pages.clear();

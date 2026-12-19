@@ -755,6 +755,7 @@ impl ImageAtlas {
         if self.deferred_prev_frame.capacity() > prev_cap { self.deferred_prev_frame.shrink_to(prev_cap); }
         let this_cap = (self.deferred_this_frame.len().saturating_mul(2)).max(32);
         if self.deferred_this_frame.capacity() > this_cap { self.deferred_this_frame.shrink_to(this_cap); }
+        self.budget_scratch = Default::default();
     }
 }
 
