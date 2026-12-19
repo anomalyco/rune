@@ -406,8 +406,10 @@ fn dynamic_cbv_and_storage_offsets_enforce_alignment_and_buffer_bounds() {
         view_table: None,
         dynamic_buffers: vec![dyn_ubo(0xB000, 0, 256, 512)],
     };
+    let mut pipe = compact_2group();
+    pipe.vertex_strides.clear();
     state.set_bind_group(0, &g0, &[]).unwrap();
-    state.set_pipeline(&compact_2group());
+    state.set_pipeline(&pipe);
 
     // Unaligned dynamic CBV offsets rejected immediately.
     for bad_align in [1u32, 4, 64, 128, 255, 260] {
@@ -964,4 +966,29 @@ fn reset_clears_index_buffer_and_zeroes_stale_immediates() {
     state.set_pipeline(&with_imm);
     state.flush_before_draw([0, 0, 0], &mut sink).unwrap();
     assert!(sink.take().contains(&Cmd::Constants(0, 0, vec![0, 0, 0, 0])));
+}
+
+#[test]
+fn reset_rejects_unrebound_required_vertex_slot() {
+    let mut state = GraphicsPassState::new();
+    let mut sink = RecordingSink::default();
+    let mut pipe = uber_1group(1);
+    pipe.bind_groups = [None; MAX_BIND_GROUPS];
+    pipe.layout_tags = [None; MAX_BIND_GROUPS];
+    pipe.vertex_strides = vec![24];
+
+    state.set_pipeline(&pipe);
+    assert!(state.flush_before_draw([0, 0, 0], &mut sink).is_err() && sink.take().is_empty());
+    state.set_vertex_buffer(0, 0x3000, 96).unwrap();
+    state.flush_before_draw([0, 0, 0], &mut sink).unwrap();
+    assert!(sink.take().contains(&Cmd::Vbo(0, 0x3000, 96, 24)));
+    state.reset();
+    state.set_pipeline(&pipe);
+    assert!(state.flush_before_draw([0, 0, 0], &mut sink).is_err() && sink.take().is_empty());
+    state.set_vertex_buffer(0, 0x3000, 96).unwrap();
+    state.flush_before_draw([0, 0, 0], &mut sink).unwrap();
+    assert!(sink.take().contains(&Cmd::Vbo(0, 0x3000, 96, 24)));
+    state.clear_pipeline();
+    state.set_pipeline(&pipe);
+    assert!(state.flush_before_draw([0, 0, 0], &mut sink).is_err() && sink.take().is_empty());
 }

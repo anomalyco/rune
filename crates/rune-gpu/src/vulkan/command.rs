@@ -773,7 +773,7 @@ pub struct VulkanRenderPass<'a> {
 impl VulkanRenderPass<'_> {
     pub fn set_pipeline(&mut self, pipeline: &VulkanRenderPipeline) -> Result<(), VulkanError> {
         check_same_device(&self.encoder.shared, &pipeline.inner.shared)?;
-        self.encoder.pass_binds.set_pipeline_layout(Arc::clone(pipeline.layout()));
+        self.encoder.pass_binds.set_graphics_pipeline(Arc::clone(pipeline.layout()), pipeline.required_vertex_slots());
         // SAFETY: `self.encoder.active` is inside an active render pass.
         unsafe { self.encoder.shared.raw.cmd_bind_pipeline(self.encoder.active, vk::PipelineBindPoint::GRAPHICS, pipeline.raw()) };
         self.encoder.uses.render_pipelines.push(pipeline.clone());
@@ -791,10 +791,12 @@ impl VulkanRenderPass<'_> {
     }
 
     pub fn set_vertex_buffer(&mut self, slot: u32, buffer: &VulkanBuffer, offset: u64) -> Result<(), VulkanError> {
+        self.encoder.pass_binds.clear_vertex_buffer(slot);
         check_same_device(&self.encoder.shared, &buffer.inner.shared)?;
         validate::validate_vertex_buffer(slot, self.encoder.shared.limits.max_vertex_buffers, buffer.usage(), buffer.size(), offset)?;
         // SAFETY: `buffer` is on the same device and retained, `slot` is in range, and `offset < buffer.size()`.
         unsafe { self.encoder.shared.raw.cmd_bind_vertex_buffers(self.encoder.active, slot, &[buffer.raw()], &[offset]) };
+        self.encoder.pass_binds.set_vertex_buffer(slot);
         self.encoder.uses.buffers.push(buffer.clone());
         self.encoder.record_cmd(1);
         Ok(())
@@ -855,25 +857,15 @@ impl VulkanRenderPass<'_> {
     }
 
     pub fn draw(&mut self, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) {
-        if let Err(err) = super::pass_state::flush_graphics(self.encoder) {
-            self.encoder.shared.error_hub.report_validation(err.to_string());
-            return;
-        }
-        // SAFETY: `flush_graphics` verified an active pipeline and compatible descriptor sets.
+        if !super::pass_state::flush_graphics_draw(self.encoder, false) { return; }
+        // SAFETY: `flush_graphics_draw` verified an active pipeline, vertex slots, and compatible descriptor sets.
         unsafe { self.encoder.shared.raw.cmd_draw(self.encoder.active, vertices, instances, first_vertex, first_instance) };
         self.encoder.record_cmd(1);
     }
 
     pub fn draw_indexed(&mut self, indices: u32, instances: u32, first_index: u32, vertex_offset: i32, first_instance: u32) {
-        if let Err(err) = self.encoder.pass_binds.validate_index_buffer() {
-            self.encoder.shared.error_hub.report_validation(err.to_string());
-            return;
-        }
-        if let Err(err) = super::pass_state::flush_graphics(self.encoder) {
-            self.encoder.shared.error_hub.report_validation(err.to_string());
-            return;
-        }
-        // SAFETY: `flush_graphics` verified an active pipeline and compatible descriptor sets.
+        if !super::pass_state::flush_graphics_draw(self.encoder, true) { return; }
+        // SAFETY: `flush_graphics_draw` verified an active pipeline, index buffer, vertex slots, and compatible descriptor sets.
         unsafe { self.encoder.shared.raw.cmd_draw_indexed(self.encoder.active, indices, instances, first_index, vertex_offset, first_instance) };
         self.encoder.record_cmd(1);
     }

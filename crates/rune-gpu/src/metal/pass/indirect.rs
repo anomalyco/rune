@@ -52,6 +52,23 @@ pub(in crate::metal) fn check_draw_state(
     DrawCheck::Ready
 }
 
+/// Validates that every vertex buffer slot in `required` is present in `bound`.
+pub(in crate::metal) fn check_vertex_slots(
+    call_name: &str,
+    required: u32,
+    bound: u32,
+) -> Result<(), String> {
+    let missing = required & !bound;
+    if missing == 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "{call_name}: vertex buffer slot {} must be bound before draw",
+            missing.trailing_zeros()
+        ))
+    }
+}
+
 /// Validates index-buffer device ownership, `INDEX` usage, alignment, and slice range.
 pub(in crate::metal) fn check_index_buffer(
     shared: &Shared,
@@ -153,7 +170,11 @@ impl MetalPass {
             DrawCheck::Skip => return,
             DrawCheck::Error(err) => return shared.report(ErrorFilter::Validation, *err),
         }
-        if count == 0 || self.vertex_invalid != 0 || !self.flush() {
+        if count == 0
+            || self.vertex_invalid != 0
+            || !self.check_vertex_buffers(call_name)
+            || !self.flush()
+        {
             return;
         }
         let (Some(enc), Some(pipeline)) = (&self.raw, &self.pipeline) else {
@@ -202,5 +223,21 @@ impl MetalPass {
             }
         }
         self.keep.push(raw);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::check_vertex_slots;
+
+    #[test]
+    fn rejects_unrebound_required_vertex_slot() {
+        let required = (1u32 << 0) | (1u32 << 2);
+        assert!(check_vertex_slots("RenderPass::draw", required, required).is_ok());
+        assert!(check_vertex_slots("RenderPass::draw", 0, 0).is_ok());
+        assert!(check_vertex_slots("RenderPass::draw", required, 0).is_err());
+        let err = check_vertex_slots("RenderPass::draw", required, 1u32 << 0).unwrap_err();
+        assert!(err.contains("slot 2"), "{err}");
+        assert!(check_vertex_slots("RenderPass::draw", 1u32 << 8, u32::from(u8::MAX)).is_err());
     }
 }

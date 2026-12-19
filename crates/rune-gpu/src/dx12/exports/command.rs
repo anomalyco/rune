@@ -597,7 +597,7 @@ impl RenderPass<'_> {
     }
 
     pub fn set_vertex_buffer(&mut self, slot: u32, buffer_slice: BufferSlice<'_>) {
-        let Some(buf) = buffer_slice.buffer.raw_dx12() else { return };
+        let Some(buf) = buffer_slice.buffer.raw_dx12() else { self.with_raw_pass(|p, _| p.encoder.graphics_state.clear_vertex_buffer(slot)); return; };
         let (offset, size) = (buffer_slice.offset, buffer_slice.size);
         self.with_raw_pass(|p, _| p.set_vertex_buffer(slot, buf, offset, size));
     }

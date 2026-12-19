@@ -457,6 +457,7 @@ impl<'a> Dx12RenderPass<'a> {
             match validate_vertex_slice(buffer.gpu_va, buffer.size(), offset, size) {
                 Ok(v) => v,
                 Err(err) => {
+                    self.encoder.graphics_state.clear_vertex_buffer(slot);
                     report_pass_error(&self.encoder.device.error_hub, &err);
                     return;
                 }

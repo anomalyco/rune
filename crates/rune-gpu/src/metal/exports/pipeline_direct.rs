@@ -419,10 +419,14 @@ pub(super) fn create_render_pipeline_direct(
             }
         }
     }
+    let mut required_vertex_slots = 0u32;
     if !desc.vertex.buffers.is_empty() {
         let vd = MTLVertexDescriptor::new();
         for (i, slot) in desc.vertex.buffers.iter().enumerate() {
             let Some(vb) = slot.as_ref() else { continue; };
+            if i < 32 {
+                required_vertex_slots |= 1u32 << i;
+            }
             let slot = vertex_slot(i as u32);
             // SAFETY: valid Metal vertex slot and attribute indices.
             unsafe {
@@ -550,6 +554,7 @@ pub(super) fn create_render_pipeline_direct(
                 pass_context,
                 writes_depth,
                 writes_stencil,
+                required_vertex_slots,
                 sized,
                 _live: Some(Live::new(&shared.render_pipelines)),
             }),

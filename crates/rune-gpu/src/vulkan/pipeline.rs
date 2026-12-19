@@ -388,7 +388,7 @@ pub struct ComputePipelineDesc<'a> {
 pub(crate) struct VulkanRenderPipelineInner {
     pub(crate) shared: Arc<VulkanDeviceShared>,
     pub(crate) raw: vk::Pipeline,
-    pub(crate) layout: Arc<VulkanPipelineLayout>,
+    pub(crate) layout: Arc<VulkanPipelineLayout>, pub(crate) required_vertex_slots: u32,
     pub(crate) last_used_serial: AtomicU64,
     _live: super::query::VkLive,
 }
@@ -442,10 +442,10 @@ impl VulkanRenderPipeline {
             });
         }
 
-        let mut bindings = Vec::with_capacity(desc.vertex_buffers.len());
-        let mut attrs = Vec::new();
+        let (mut bindings, mut attrs, mut required_vertex_slots) = (Vec::with_capacity(desc.vertex_buffers.len()), Vec::new(), 0u32);
         for (slot, vb_opt) in desc.vertex_buffers.iter().enumerate() {
             let Some(vb) = vb_opt else { continue };
+            if slot < 32 { required_vertex_slots |= 1u32 << slot; }
             bindings.push(vk::VertexInputBindingDescription {
                 binding: slot as u32,
                 stride: vb.array_stride as u32,
@@ -567,7 +567,7 @@ impl VulkanRenderPipeline {
             inner: Arc::new(VulkanRenderPipelineInner {
                 shared: Arc::clone(shared),
                 raw,
-                layout: Arc::clone(desc.layout),
+                layout: Arc::clone(desc.layout), required_vertex_slots,
                 last_used_serial: AtomicU64::new(0),
                 _live: super::query::VkLive::new(&shared.counters.render_pipelines),
             }),
@@ -590,6 +590,7 @@ impl VulkanRenderPipeline {
 
     #[must_use] pub fn raw(&self) -> vk::Pipeline { self.inner.raw }
     #[must_use] pub fn layout(&self) -> &Arc<VulkanPipelineLayout> { &self.inner.layout }
+    #[must_use] pub(crate) fn required_vertex_slots(&self) -> u32 { self.inner.required_vertex_slots }
 }
 
 pub(crate) struct VulkanComputePipelineInner {

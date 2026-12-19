@@ -112,6 +112,10 @@ pub(crate) trait Dx12GraphicsPipelineRef: Dx12PipelineRef {
     type Topology: Copy + Eq;
     fn topology(&self) -> Self::Topology;
     fn vertex_strides(&self) -> &[u32];
+    fn required_vertex_slots(&self) -> u32 {
+        let len = self.vertex_strides().len().min(MAX_VERTEX_BUFFERS);
+        if len == 0 { 0 } else { u32::MAX >> (MAX_VERTEX_BUFFERS - len) }
+    }
 }
 
 /// Command emitter invoked when flushing dirty root-signature and bind-group state.
@@ -173,6 +177,7 @@ impl Dx12GraphicsPipelineRef for Dx12RenderPipeline {
     type Topology = D3D_PRIMITIVE_TOPOLOGY;
     #[inline] fn topology(&self) -> D3D_PRIMITIVE_TOPOLOGY { self.topology }
     #[inline] fn vertex_strides(&self) -> &[u32] { &self.vertex_strides }
+    #[inline] fn required_vertex_slots(&self) -> u32 { self.required_vertex_slots }
 }
 
 fn bind_group_slot(index: u32) -> Result<usize, Dx12Error> {
@@ -614,6 +619,7 @@ pub(crate) struct GraphicsPassState<P: Dx12GraphicsPipelineRef, G> {
     applied_topology: Option<P::Topology>,
     vertex_buffers: [Option<PendingVertexBuffer>; MAX_VERTEX_BUFFERS],
     dirty_vbos: u32,
+    bound_vertex_slots: u32,
     has_index_buffer: bool,
 }
 
@@ -631,6 +637,7 @@ impl<P: Dx12GraphicsPipelineRef, G> GraphicsPassState<P, G> {
             applied_topology: None,
             vertex_buffers: [None; MAX_VERTEX_BUFFERS],
             dirty_vbos: 0,
+            bound_vertex_slots: 0,
             has_index_buffer: false,
         }
     }
@@ -640,6 +647,7 @@ impl<P: Dx12GraphicsPipelineRef, G> GraphicsPassState<P, G> {
         self.applied_topology = None;
         self.vertex_buffers = [None; MAX_VERTEX_BUFFERS];
         self.dirty_vbos = 0;
+        self.bound_vertex_slots = 0;
         self.has_index_buffer = false;
     }
 
@@ -659,7 +667,12 @@ impl<P: Dx12GraphicsPipelineRef, G> GraphicsPassState<P, G> {
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: &P) { self.root.set_pipeline(pipeline); }
-    pub(crate) fn clear_pipeline(&mut self) { self.root.clear_pipeline(); }
+    pub(crate) fn clear_pipeline(&mut self) {
+        self.root.clear_pipeline();
+        self.vertex_buffers = [None; MAX_VERTEX_BUFFERS];
+        self.dirty_vbos = 0;
+        self.bound_vertex_slots = 0;
+    }
     pub(crate) fn try_set_immediates(&mut self, offset: u32, data: &[u8]) -> Result<(), Dx12Error> {
         self.root.try_set_immediates(offset, data)
     }
@@ -677,16 +690,31 @@ impl<P: Dx12GraphicsPipelineRef, G> GraphicsPassState<P, G> {
         self.root.poison_bind_group(index)
     }
 
+    pub(crate) fn clear_vertex_buffer(&mut self, slot: u32) {
+        if let Ok(idx) = usize::try_from(slot)
+            && idx < MAX_VERTEX_BUFFERS
+        {
+            let bit = 1u32 << idx;
+            self.vertex_buffers[idx] = None;
+            self.dirty_vbos &= !bit;
+            self.bound_vertex_slots &= !bit;
+        }
+    }
+
     pub(crate) fn set_vertex_buffer(&mut self, slot: u32, gpu_va: u64, size: u32) -> Result<(), Dx12Error> {
         let idx = usize::try_from(slot)
             .ok()
             .filter(|&i| i < MAX_VERTEX_BUFFERS)
             .ok_or_else(|| Dx12Error::InvalidArgument(format!("vertex buffer slot {slot} out of range")))?;
-        if self.vertex_buffers[idx].is_some_and(|e| e.gpu_va == gpu_va && e.size == size) {
+        let bit = 1u32 << idx;
+        if (self.bound_vertex_slots & bit) != 0
+            && self.vertex_buffers[idx].is_some_and(|e| e.gpu_va == gpu_va && e.size == size)
+        {
             return Ok(());
         }
         self.vertex_buffers[idx] = Some(PendingVertexBuffer { gpu_va, size, applied_stride: None });
-        self.dirty_vbos |= 1u32 << idx;
+        self.dirty_vbos |= bit;
+        self.bound_vertex_slots |= bit;
         Ok(())
     }
 }
@@ -704,6 +732,16 @@ impl<P: Dx12GraphicsPipelineRef<Group = G>, G: Dx12GroupRef> GraphicsPassState<P
     where
         S: GraphicsCommandSink<P, G>,
     {
+        self.root.validate_ready()?;
+        let pipeline = self.root.pipeline.as_ref().expect("validated above");
+        let required = pipeline.required_vertex_slots();
+        let missing = required & !self.bound_vertex_slots;
+        if missing != 0 {
+            return Err(Dx12Error::InvalidArgument(format!(
+                "vertex buffer slot {} must be bound before draw",
+                missing.trailing_zeros()
+            )));
+        }
         self.root.flush_before_dispatch(special, sink)?;
         let pipeline = self.root.pipeline.as_ref().expect("validated by root flush");
         let topology = pipeline.topology();
@@ -713,14 +751,20 @@ impl<P: Dx12GraphicsPipelineRef<Group = G>, G: Dx12GroupRef> GraphicsPassState<P
         }
         for (slot, &stride) in pipeline.vertex_strides().iter().enumerate().take(MAX_VERTEX_BUFFERS) {
             let bit = 1u32 << slot;
-            let is_dirty = (self.dirty_vbos & bit) != 0;
-            if let Some(vbo) = self.vertex_buffers[slot].as_mut() {
-                if is_dirty || vbo.applied_stride != Some(stride) {
-                    sink.set_vertex_buffer(slot as u32, vbo.gpu_va, vbo.size, stride);
-                    vbo.applied_stride = Some(stride);
-                }
-                self.dirty_vbos &= !bit;
+            if (required & bit) == 0 {
+                continue;
             }
+            let is_dirty = (self.dirty_vbos & bit) != 0;
+            let Some(vbo) = self.vertex_buffers[slot].as_mut() else {
+                return Err(Dx12Error::InvalidArgument(format!(
+                    "vertex buffer slot {slot} must be bound before draw"
+                )));
+            };
+            if is_dirty || vbo.applied_stride != Some(stride) {
+                sink.set_vertex_buffer(slot as u32, vbo.gpu_va, vbo.size, stride);
+                vbo.applied_stride = Some(stride);
+            }
+            self.dirty_vbos &= !bit;
         }
         Ok(())
     }

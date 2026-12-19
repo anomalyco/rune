@@ -171,9 +171,10 @@ pub(crate) struct PassBindState<L, G: BindGroupRef<Layout = L>> {
     active_layout: Option<L>,
     staged: [SlotState<G>; MAX_BIND_GROUPS],
     hw_bound: [Option<HwBoundGroup<L, G::SetId>>; MAX_BIND_GROUPS],
+    required_vertex_slots: u32,
+    bound_vertex_slots: u32,
     has_index_buffer: bool,
     push_constants_layout: Option<L>,
-    push_constants_stale: bool,
 }
 
 pub(crate) type VkPassBindState = PassBindState<Arc<VulkanPipelineLayout>, VulkanBindGroup>;
@@ -190,9 +191,10 @@ impl<L, G: BindGroupRef<Layout = L>> PassBindState<L, G> {
             active_layout: None,
             staged: core::array::from_fn(|_| SlotState::Empty),
             hw_bound: core::array::from_fn(|_| None),
+            required_vertex_slots: 0,
+            bound_vertex_slots: 0,
             has_index_buffer: false,
             push_constants_layout: None,
-            push_constants_stale: false,
         }
     }
 
@@ -204,10 +206,20 @@ impl<L, G: BindGroupRef<Layout = L>> PassBindState<L, G> {
         for bound in &mut self.hw_bound {
             *bound = None;
         }
+        self.required_vertex_slots = 0;
+        self.bound_vertex_slots = 0;
         self.has_index_buffer = false;
-        if self.push_constants_layout.take().is_some() {
-            self.push_constants_stale = true;
-        }
+        self.push_constants_layout = None;
+    }
+
+    #[inline]
+    pub(crate) fn set_vertex_buffer(&mut self, slot: u32) {
+        if slot < 32 { self.bound_vertex_slots |= 1u32 << slot; }
+    }
+
+    #[inline]
+    pub(crate) fn clear_vertex_buffer(&mut self, slot: u32) {
+        if slot < 32 { self.bound_vertex_slots &= !(1u32 << slot); }
     }
 
     #[inline]
@@ -227,10 +239,18 @@ impl<L, G: BindGroupRef<Layout = L>> PassBindState<L, G> {
 
     pub(crate) fn set_pipeline_layout(&mut self, layout: L) {
         self.active_layout = Some(layout);
+        self.required_vertex_slots = 0;
+    }
+
+    pub(crate) fn set_graphics_pipeline(&mut self, layout: L, required_vertex_slots: u32) {
+        self.active_layout = Some(layout);
+        self.required_vertex_slots = required_vertex_slots;
     }
 
     pub(crate) fn clear_pipeline_layout(&mut self) {
         self.active_layout = None;
+        self.required_vertex_slots = 0;
+        self.bound_vertex_slots = 0;
     }
 
     pub(crate) fn active_layout(&self) -> Option<&L> {
@@ -290,7 +310,6 @@ impl<L, G: BindGroupRef<Layout = L>> PassBindState<L, G> {
             }
         }
         self.push_constants_layout = Some(layout.clone());
-        self.push_constants_stale = false;
     }
 
     #[inline]
@@ -298,11 +317,9 @@ impl<L, G: BindGroupRef<Layout = L>> PassBindState<L, G> {
     where
         L: PipelineLayoutRef<Group = G>,
     {
-        self.push_constants_stale
-            || self
-                .push_constants_layout
-                .as_ref()
-                .is_some_and(|prev| !prev.compatible_for_push_constants(layout))
+        self.push_constants_layout
+            .as_ref()
+            .is_none_or(|prev| !prev.compatible_for_push_constants(layout))
     }
 
     pub(crate) fn validate_active_with<C>(&self, mut check: C) -> Result<(), VulkanError>
@@ -313,9 +330,14 @@ impl<L, G: BindGroupRef<Layout = L>> PassBindState<L, G> {
         let Some(layout) = self.active_layout.as_ref() else {
             return Err(VulkanError::InvalidArgument("pipeline must be bound before draw or dispatch"));
         };
+        if (self.required_vertex_slots & !self.bound_vertex_slots) != 0 {
+            return Err(VulkanError::InvalidArgument(
+                "required vertex buffer slot must be bound before draw",
+            ));
+        }
         if layout.push_constant_size() > 0 && self.needs_push_constants_zero(layout) {
             return Err(VulkanError::InvalidArgument(
-                "push constants must be re-bound for active pipeline layout before draw or dispatch",
+                "push constants must be set for active pipeline layout before draw or dispatch",
             ));
         }
         let set_count = layout.set_count();
@@ -542,6 +564,16 @@ pub(crate) fn flush_graphics(encoder: &mut VulkanCommandEncoder) -> Result<(), V
         });
     encoder.pass_binds = binds;
     res
+}
+
+pub(crate) fn flush_graphics_draw(encoder: &mut VulkanCommandEncoder, indexed: bool) -> bool {
+    let res = if indexed { encoder.pass_binds.validate_index_buffer() } else { Ok(()) }
+        .and_then(|()| flush_graphics(encoder));
+    if let Err(err) = res {
+        encoder.shared.error_hub.report_validation(err.to_string());
+        return false;
+    }
+    true
 }
 
 pub(crate) fn flush_compute(encoder: &mut VulkanCommandEncoder) -> Result<(), VulkanError> {

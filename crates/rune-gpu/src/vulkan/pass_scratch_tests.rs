@@ -222,6 +222,8 @@ fn reset_clears_index_buffer_and_invalidates_push_constants() {
     assert!(state.validate_index_buffer().is_ok());
 
     state.set_pipeline_layout(l_pc.clone());
+    assert!(state.needs_push_constants_zero(&l_pc));
+    assert!(state.validate_active_with(|_| Ok(())).is_err());
     state.note_push_constants(&l_pc);
     assert!(state.validate_active_with(|_| Ok(())).is_ok());
 
@@ -232,7 +234,7 @@ fn reset_clears_index_buffer_and_invalidates_push_constants() {
     state.set_pipeline_layout(l_pc.clone());
     assert!(state.validate_active_with(|_| Ok(())).is_err());
 
-    state.set_pipeline_layout(l_none);
+    state.set_pipeline_layout(l_none.clone());
     assert!(state.validate_active_with(|_| Ok(())).is_ok());
 
     state.set_pipeline_layout(l_pc.clone());
@@ -246,4 +248,23 @@ fn reset_clears_index_buffer_and_invalidates_push_constants() {
     assert!(state.validate_active_with(|_| Ok(())).is_err());
     state.note_push_constants(&l_other);
     assert!(state.validate_active_with(|_| Ok(())).is_ok());
+
+    let required = (1u32 << 0) | (1u32 << 2);
+    state.set_graphics_pipeline(l_none, required);
+    assert!(state.validate_active_with(|_| Ok(())).is_err());
+    state.set_vertex_buffer(0);
+    assert!(state.validate_active_with(|_| Ok(())).is_err());
+    state.set_vertex_buffer(2);
+    assert!(state.validate_active_with(|_| Ok(())).is_ok());
+
+    state.reset();
+    state.set_graphics_pipeline(PcLayout { tag: 0, pc_size: 0 }, required);
+    assert!(state.validate_active_with(|_| Ok(())).is_err());
+    state.set_vertex_buffer(0);
+    state.set_vertex_buffer(2);
+    assert!(state.validate_active_with(|_| Ok(())).is_ok());
+
+    state.clear_pipeline_layout();
+    state.set_graphics_pipeline(PcLayout { tag: 0, pc_size: 0 }, required);
+    assert!(state.validate_active_with(|_| Ok(())).is_err());
 }

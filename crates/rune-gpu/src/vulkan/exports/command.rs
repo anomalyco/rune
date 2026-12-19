@@ -556,7 +556,7 @@ impl RenderPass<'_> {
     }
 
     pub fn set_vertex_buffer(&mut self, slot: u32, buffer_slice: BufferSlice<'_>) {
-        let Some(buf) = buffer_slice.buffer.raw_vulkan() else { return };
+        let Some(buf) = buffer_slice.buffer.raw_vulkan() else { self.with_raw_pass(|p, _| p.encoder.pass_binds.clear_vertex_buffer(slot)); return; };
         let offset = buffer_slice.offset;
         self.with_raw_pass(|p, hub| { if let Err(err) = p.set_vertex_buffer(slot, buf, offset) { report_vk_error(hub, &err); } });
     }

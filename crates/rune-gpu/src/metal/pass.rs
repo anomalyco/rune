@@ -239,6 +239,45 @@ impl MetalPass {
         }
     }
 
+    fn clear_vertex_buffers(&mut self) {
+        if let Some(enc) = self.raw.as_ref() {
+            let mut mask = self.vertex_mask;
+            while mask != 0 {
+                let slot = mask.trailing_zeros();
+                mask &= mask - 1;
+                let metal_slot = vertex_slot(slot);
+                // SAFETY: `slot < VERTEX_SLOTS` maps to a valid Metal vertex buffer index; `None` unbinds it.
+                unsafe { enc.set_vertex_buffer(None, 0, metal_slot) };
+                self.bind_state.slots[0].invalidate_buffer(metal_slot);
+            }
+        }
+        self.vertex = Default::default();
+        self.vertex_mask = 0;
+        self.vertex_invalid = 0;
+        self.bind_state.vertex_clobbered = u8::MAX;
+    }
+
+    pub(super) fn clear_pipeline_raw(&mut self) {
+        self.pipeline_invalid = true;
+        if let Some(prev) = self.pipeline.take() {
+            self.reset_pipeline_hw(&prev);
+        }
+        self.clear_vertex_buffers();
+    }
+
+    fn check_vertex_buffers(&self, call_name: &str) -> bool {
+        let Some(pipeline) = self.pipeline.as_ref() else { return false };
+        if let Err(err) = indirect::check_vertex_slots(
+            call_name,
+            pipeline.required_vertex_slots,
+            u32::from(self.vertex_mask),
+        ) {
+            self.shared_arc().report(crate::types::ErrorFilter::Validation, err);
+            return false;
+        }
+        true
+    }
+
     /// Clears pipeline, bind-group, vertex, index, and immediate state before/after a bundle.
     /// Dynamic encoder state (viewport, scissor, blend constant, stencil ref) is preserved.
     pub(super) fn reset_bundle_state(&mut self) {
@@ -249,9 +288,7 @@ impl MetalPass {
         self.bindings.reset();
         self.index = None;
         self.index_invalid = false;
-        self.vertex = Default::default();
-        self.vertex_mask = 0;
-        self.vertex_invalid = 0;
+        self.clear_vertex_buffers();
         self.bind_state.reset_for_bundle();
     }
 
@@ -430,8 +467,7 @@ impl MetalPass {
         if self.raw.is_none() { return }
         if self.pipeline.as_ref().is_some_and(|p| Arc::ptr_eq(p, next)) { return }
         let Some(state) = next.state_for_target(|| self.rec.lock().shared_arc(), self.compact_xr) else {
-            self.pipeline_invalid = true;
-            if let Some(prev) = self.pipeline.take() { self.reset_pipeline_hw(&prev); }
+            self.clear_pipeline_raw();
             return;
         };
         let relayout = self.pipeline.as_ref().is_none_or(|p| !Arc::ptr_eq(&p.layout, &next.layout));
@@ -576,7 +612,7 @@ impl MetalPass {
     }
 
     pub(super) fn draw_raw(&mut self, vertices: Range<u32>, instances: Range<u32>) {
-        if vertices.is_empty() || instances.is_empty() || self.vertex_invalid != 0 || !self.flush() { return }
+        if vertices.is_empty() || instances.is_empty() || self.vertex_invalid != 0 || !self.check_vertex_buffers("RenderPass::draw") || !self.flush() { return }
         let (Some(enc), Some(pipeline)) = (&self.raw, &self.pipeline) else { return };
         // SAFETY: wgpu validated the draw against the bound pipeline and buffers.
         unsafe {
@@ -587,7 +623,7 @@ impl MetalPass {
     }
 
     pub(super) fn draw_indexed_raw(&mut self, indices: Range<u32>, base_vertex: i32, instances: Range<u32>) {
-        if indices.is_empty() || instances.is_empty() || self.vertex_invalid != 0 || self.index_invalid || !self.flush() { return }
+        if indices.is_empty() || instances.is_empty() || self.vertex_invalid != 0 || self.index_invalid || !self.check_vertex_buffers("RenderPass::draw_indexed") || !self.flush() { return }
         let (Some(enc), Some(pipeline)) = (&self.raw, &self.pipeline) else { return };
         let Some((_, buffer, offset, size, kind, stride)) = &self.index else {
             self.shared_arc().report(crate::types::ErrorFilter::Validation, "RenderPass::draw_indexed: no index buffer bound".into());
@@ -605,7 +641,7 @@ impl MetalPass {
             );
             return;
         }
-        let Ok(byte_offset) = offset.checked_add(byte_start).and_then(|o| usize::try_from(o).ok()) else { return };
+        let Some(byte_offset) = offset.checked_add(byte_start).and_then(|o| usize::try_from(o).ok()) else { return };
         // SAFETY: `set_index_buffer_raw` verified INDEX usage, same-device ownership, and
         // `*stride`-byte alignment; `byte_end <= *size` and `offset + byte_end <= buffer.size`
         // hold above; `buffer` stays retained in `self.keep`.
