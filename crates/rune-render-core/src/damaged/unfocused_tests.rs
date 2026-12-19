@@ -226,10 +226,17 @@ fn unfocused_renderer_short_circuits_arm_damage_culled_and_arm_loop_with_unfocus
 
     // Size-cap policy rejection takes precedence over unfocused suppression.
     renderer.set_retained_damage_policy(RetainedDamagePolicy::Standard);
+    assert!(!renderer.uploads.occlusion.is_disabled());
     assert_eq!(renderer.damage_size_cap_reason((5120, 2696), format), None);
     super::super::lock(&renderer.damage).policy = RetainedDamagePolicy::AppleTbdr;
     assert_eq!(renderer.damage_size_cap_reason((5120, 2696), format), Some("apple tbdr size"));
     assert_eq!(renderer.damage_size_cap_reason(size, format), None);
+    renderer.set_retained_damage_policy(RetainedDamagePolicy::Disabled);
+    assert_eq!(renderer.retained_damage_policy(), RetainedDamagePolicy::Disabled);
+    assert!(renderer.uploads.occlusion.is_disabled());
+    assert_eq!(renderer.damage_size_cap_reason(size, format), Some("discrete gpu"));
+    renderer.set_retained_damage_policy(RetainedDamagePolicy::Standard);
+    assert!(!renderer.uploads.occlusion.is_disabled());
 
     // Regaining focus clears the suppression predicate.
     renderer.set_window_focused_at(true, t0 + Duration::from_secs(3));

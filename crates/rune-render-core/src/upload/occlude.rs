@@ -110,6 +110,9 @@ pub struct Occlusion {
     any_disable_layer: bool,
     /// `false` proves zero qualifying opaque occluders (`i > 0`) existed in the last valid build.
     any_occluder: bool,
+    /// When `true` (discrete GPUs), `ensure` and `sync_surfaces` return immediately with an empty
+    /// `occluded_by` map so draw callers skip CPU occlusion culling and draw all instances.
+    disabled: bool,
     #[cfg(any(test, feature = "test-hooks"))]
     pub rebuilds: u64,
     #[cfg(any(test, feature = "test-hooks"))]
@@ -119,6 +122,22 @@ pub struct Occlusion {
 }
 
 impl Occlusion {
+    /// Returns `true` when CPU occlusion culling is disabled for the attached adapter.
+    #[inline]
+    pub fn is_disabled(&self) -> bool {
+        self.disabled
+    }
+
+    /// Enables or disables CPU occlusion culling, dropping any cached `occluded_by` entries and
+    /// scratch buffers when disabled so adapter switches never expose stale culling state.
+    #[inline]
+    pub fn set_disabled(&mut self, disabled: bool) {
+        self.disabled = disabled;
+        if disabled {
+            self.give_back();
+        }
+    }
+
     /// Returns `true` when zero instances are currently marked occluded.
     #[inline]
     pub fn is_empty(&self) -> bool {
@@ -283,6 +302,9 @@ impl Occlusion {
         &mut self,
         surfaces: Option<&dyn crate::surface_hooks::SurfaceRendererBackend>,
     ) {
+        if self.disabled {
+            return;
+        }
         let Some(s) = surfaces else {
             if !self.surface_fences.is_empty() {
                 self.surface_fences.clear();
@@ -318,6 +340,9 @@ impl Occlusion {
 
     #[inline]
     fn ensure_inner(&mut self, instances: &[Instance]) {
+        if self.disabled {
+            return;
+        }
         match self.state {
             OcclusionState::Valid => return,
             OcclusionState::DirtyFrom { first_changed, prev_len, slot0_dirty } => {

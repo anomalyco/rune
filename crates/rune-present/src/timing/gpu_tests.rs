@@ -9,6 +9,7 @@ fn damage_whole_reasons_classifies_all_known_reasons_and_deltas() {
     r.record_reason("surface forces whole");
     r.record_reason("legacy intel dx12");
     r.record_reason("dx12 warp");
+    r.record_reason("discrete gpu");
     r.record_reason("whole frames");
     r.record_reason("not in place");
     r.record_reason("alpha");
@@ -52,7 +53,7 @@ fn damage_whole_reasons_classifies_all_known_reasons_and_deltas() {
     assert_eq!(r.many_changed, 1);
     assert_eq!(r.reordered, 1);
     assert_eq!(r.layer_or_effect, 4);
-    assert_eq!(r.surface_forces_whole, 8);
+    assert_eq!(r.surface_forces_whole, 9);
     assert_eq!(r.kept_behind_or_init, 9);
     assert_eq!(r.glyph_atlas, 4);
     assert_eq!(r.image, 1);
@@ -64,7 +65,7 @@ fn damage_whole_reasons_classifies_all_known_reasons_and_deltas() {
     assert_eq!(r.scroll_fallback, 2);
     assert_eq!(r.drag_resize, 1);
     assert_eq!(r.other, 1);
-    assert_eq!(r.total(), 40);
+    assert_eq!(r.total(), 41);
 
     let mut next = r;
     next.record_reason("most of it changed");

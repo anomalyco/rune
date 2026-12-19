@@ -794,7 +794,9 @@ fn gpu_scroll_blit_render_pass_matches_copy_and_whole_across_scroll_overlays_and
         Renderer::new(&gpu.device, OFFSCREEN_FORMAT),
     );
     rp_ren.attach_gpu(&gpu);
+    rp_ren.set_retained_damage_policy(rune_render_core::damaged::RetainedDamagePolicy::Standard);
     cp_ren.attach_gpu(&gpu);
+    cp_ren.set_retained_damage_policy(rune_render_core::damaged::RetainedDamagePolicy::Standard);
     assert!(rp_ren.supports_first_instance());
 
     let (mut rp_a, mut cp_a, mut fr_a) = (Atlas::new(), Atlas::new(), Atlas::new());
@@ -877,6 +879,7 @@ fn gpu_scroll_blit_render_pass_horizontal_slide_and_mixed_srgb_unorm_view_format
     };
     let (mut ren, mut fresh) = (Renderer::new(&gpu.device, OFFSCREEN_FORMAT), Renderer::new(&gpu.device, OFFSCREEN_FORMAT));
     ren.attach_gpu(&gpu);
+    ren.set_retained_damage_policy(rune_render_core::damaged::RetainedDamagePolicy::Standard);
     let (mut atlas, mut fr_a, mut dmg) = (Atlas::new(), Atlas::new(), Damage::default());
     let (h_tex, h_view, h_rb) = make_no_copy_dst_target(&gpu, size, OFFSCREEN_FORMAT, OFFSCREEN_FORMAT, "h-rp");
     let fr_tgt = offscreen_copy_dst(&gpu, size, "h-fresh");
@@ -906,6 +909,7 @@ fn gpu_scroll_blit_render_pass_horizontal_slide_and_mixed_srgb_unorm_view_format
         let (ref_tex, ref_view, ref_rb) = make_no_copy_dst_target(&gpu, msize, tex_fmt, view_fmt, "mix-ref");
         let (mut inc_ren, mut ref_ren) = (Renderer::new(&gpu.device, view_fmt), Renderer::new(&gpu.device, view_fmt));
         inc_ren.attach_gpu(&gpu);
+        inc_ren.set_retained_damage_policy(rune_render_core::damaged::RetainedDamagePolicy::Standard);
         let (mut a1, mut a2, mut mdmg) = (Atlas::new(), Atlas::new(), Damage::default());
         let mut mixed_blits = 0usize;
         for (step, &sy) in [0.0f32, 16.0, 32.0, 48.0, 32.0].iter().enumerate() {

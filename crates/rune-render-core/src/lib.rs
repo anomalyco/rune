@@ -771,8 +771,29 @@ impl Renderer {
 
     #[doc(hidden)]
     #[inline]
+    pub fn retained_damage_policy(&self) -> damaged::RetainedDamagePolicy {
+        damaged::lock(&self.damage).policy
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn set_occlusion_disabled(&mut self, disabled: bool) {
+        let before = self.uploads.occlusion.heap_bytes();
+        self.uploads.occlusion.set_disabled(disabled);
+        if self.uploads.occlusion.heap_bytes() != before {
+            self.uploads.sync_gauge();
+        }
+    }
+
+    #[doc(hidden)]
+    #[inline]
     pub fn set_retained_damage_policy(&mut self, policy: damaged::RetainedDamagePolicy) {
         self.damage.get_mut().unwrap_or_else(|e| e.into_inner()).policy = policy;
+        let disabled = policy.is_disabled();
+        if disabled {
+            self.release_damage_copy();
+        }
+        self.set_occlusion_disabled(disabled);
     }
 
     /// Test-only: enables or disables routing eligible gray-glyph runs through the `24 B` compact

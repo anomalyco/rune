@@ -15,8 +15,8 @@ use std::sync::{Mutex, MutexGuard};
 
 use rune_core::time::Instant;
 use rune_gpu::{
-    Adapter, AdapterInfo, CommandEncoder, Device, PurgeableState, Queue, RenderPassTimestampWrites,
-    Texture, TextureFormat, TextureView,
+    Adapter, AdapterInfo, CommandEncoder, Device, DeviceType, PurgeableState, Queue,
+    RenderPassTimestampWrites, Texture, TextureFormat, TextureView,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use rune_gpu::{Backend, TextureUsages};
@@ -384,6 +384,7 @@ const fn rect_xywh_to_i32(x: u32, y: u32, w: u32, h: u32) -> [i32; 4] {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RetainedDamagePolicy {
     Standard,
+    Disabled,
     AppleTbdr,
     MobileTbdr,
     LowFillRateUma,
@@ -405,17 +406,23 @@ impl RetainedDamagePolicy {
             Self::Standard
         }
     }
-    pub fn for_adapter(_: Option<&Adapter>) -> Self {
-        Self::platform_default()
+    pub fn for_adapter(adapter: Option<&Adapter>) -> Self {
+        if USE_TBDR_RETAINED_GATE {
+            return Self::AppleTbdr;
+        }
+        match adapter {
+            Some(a) => Self::for_adapter_info(&a.get_info()),
+            None => Self::platform_default(),
+        }
     }
-    pub fn for_adapter_info(_: &AdapterInfo) -> Self {
-        Self::platform_default()
+    pub fn for_adapter_info(info: &AdapterInfo) -> Self {
+        Self::for_adapter_info_for_target(info, USE_TBDR_RETAINED_GATE, cfg!(target_os = "android"))
     }
     pub fn for_adapter_info_with(info: &AdapterInfo, use_apple_tbdr: bool) -> Self {
         Self::for_adapter_info_for_target(info, use_apple_tbdr, false)
     }
     pub fn for_adapter_info_for_target(
-        _: &AdapterInfo,
+        info: &AdapterInfo,
         use_apple_tbdr: bool,
         is_android: bool,
     ) -> Self {
@@ -423,9 +430,15 @@ impl RetainedDamagePolicy {
             Self::AppleTbdr
         } else if is_android {
             Self::MobileTbdr
+        } else if info.device_type == DeviceType::DiscreteGpu {
+            Self::Disabled
         } else {
             Self::Standard
         }
+    }
+    #[inline]
+    pub const fn is_disabled(self) -> bool {
+        matches!(self, Self::Disabled)
     }
     pub const fn with_large_damage_opt_in(self, opt_in: bool) -> Self {
         if opt_in && matches!(self, Self::AppleTbdr) {
@@ -435,7 +448,7 @@ impl RetainedDamagePolicy {
         }
     }
     pub fn exceeds_cap_for(self, _: (u32, u32), _: TextureFormat) -> bool {
-        false
+        matches!(self, Self::Disabled)
     }
     pub fn gates_small_area_for(self, _: (u32, u32), _: TextureFormat) -> bool {
         false
@@ -445,6 +458,7 @@ impl RetainedDamagePolicy {
     }
     pub const fn reject_reason(self, exceeded_cap: bool) -> &'static str {
         match (self, exceeded_cap) {
+            (Self::Disabled, _) => "discrete gpu",
             (Self::AppleTbdr, true) => "apple tbdr size",
             (Self::AppleTbdr, false) => "apple tbdr area",
             (Self::MobileTbdr, true) => "mobile tbdr size",

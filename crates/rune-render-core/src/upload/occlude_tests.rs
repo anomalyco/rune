@@ -535,3 +535,50 @@ fn can_keep_unoccluded_empty_requires_valid_empty_without_occluders_or_disable_l
     assert!(occ.is_valid_empty_for(1));
     assert!(!occ.can_keep_unoccluded_empty(1));
 }
+
+#[test]
+fn disabled_occlusion_clears_cached_map_and_skips_ensure_until_reenabled() {
+    let scene = vec![
+        rect(40.0, 40.0, 10.0, 10.0, 1.0),
+        rect(0.0, 0.0, 300.0, 300.0, 1.0),
+    ];
+    let mut occ = Occlusion::default();
+    assert!(!occ.is_disabled());
+    occ.rebuild_with_fences(&scene, &[2]);
+    assert_eq!(occ.culled_count(), 1);
+    assert_eq!(occ.occluded_by(0), Some(1));
+    assert!(occ.heap_bytes() > 0);
+    let rebuilds = occ.rebuilds;
+
+    occ.set_disabled(true);
+    assert!(occ.is_disabled());
+    assert!(occ.is_empty());
+    assert!(!occ.is_valid());
+    assert_eq!(occ.culled_count(), 0);
+    assert_eq!(occ.occluded_by(0), None);
+    assert!(!occ.is_occluded_within(0, 2));
+    assert!(occ.surface_fences.is_empty());
+    assert_eq!(occ.heap_bytes(), 0);
+    let mut visible = Vec::new();
+    occ.for_each_visible(0..2, 2, |r| visible.push(r));
+    assert_eq!(visible, vec![0..2]);
+
+    occ.ensure_for_test(&scene);
+    occ.invalidate_from(1);
+    occ.ensure_for_test(&scene);
+    assert_eq!(occ.rebuilds, rebuilds);
+    assert!(occ.is_empty());
+    assert!(!occ.is_valid());
+    assert_eq!(occ.heap_bytes(), 0);
+
+    // Rest reclamation must keep occlusion disabled on discrete GPUs.
+    occ.give_back();
+    assert!(occ.is_disabled());
+
+    occ.set_disabled(false);
+    assert!(!occ.is_disabled());
+    occ.ensure_for_test(&scene);
+    assert!(occ.is_valid());
+    assert_eq!(occ.occluded_by(0), Some(1));
+    assert_eq!(occ.rebuilds, rebuilds + 1);
+}

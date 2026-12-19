@@ -545,27 +545,6 @@ fn low_fill_rate_uma_policy_targets_pre_xe_intel_and_software_while_keeping_disc
         ),
         make_adapter_info(
             Backend::Dx12,
-            DeviceType::DiscreteGpu,
-            intel,
-            0x56A0,
-            "Intel(R) Arc(TM) A770 Graphics",
-        ),
-        make_adapter_info(
-            Backend::Dx12,
-            DeviceType::DiscreteGpu,
-            0x10DE,
-            0x2684,
-            "NVIDIA GeForce RTX 4090",
-        ),
-        make_adapter_info(
-            Backend::Dx12,
-            DeviceType::DiscreteGpu,
-            0x1002,
-            0x744C,
-            "AMD Radeon RX 7900 XTX",
-        ),
-        make_adapter_info(
-            Backend::Dx12,
             DeviceType::IntegratedGpu,
             0x1002,
             0x13C0,
@@ -589,6 +568,55 @@ fn low_fill_rate_uma_policy_targets_pre_xe_intel_and_software_while_keeping_disc
             RetainedDamagePolicy::for_adapter_info_with(info, false),
             RetainedDamagePolicy::Standard,
             "expected Standard policy for {}",
+            info.name,
+        );
+    }
+
+    let discrete_adapters = [
+        make_adapter_info(
+            Backend::Dx12,
+            DeviceType::DiscreteGpu,
+            intel,
+            0x56A0,
+            "Intel(R) Arc(TM) A770 Graphics",
+        ),
+        make_adapter_info(
+            Backend::Dx12,
+            DeviceType::DiscreteGpu,
+            0x10DE,
+            0x2684,
+            "NVIDIA GeForce RTX 4090",
+        ),
+        make_adapter_info(
+            Backend::Dx12,
+            DeviceType::DiscreteGpu,
+            0x1002,
+            0x744C,
+            "AMD Radeon RX 7900 XTX",
+        ),
+    ];
+    for info in &discrete_adapters {
+        assert!(
+            !is_low_fill_rate_uma(info),
+            "must not classify {} as low-fill-rate UMA",
+            info.name
+        );
+        assert_eq!(
+            RetainedDamagePolicy::for_adapter_info_with(info, false),
+            RetainedDamagePolicy::Disabled,
+            "expected Disabled policy for {}",
+            info.name,
+        );
+        assert_eq!(
+            RetainedDamagePolicy::for_adapter_info_with(info, true),
+            RetainedDamagePolicy::AppleTbdr,
+            "Apple TBDR / wasm32 targets must take precedence over discrete GPU for {}",
+            info.name,
+        );
+        assert_eq!(
+            RetainedDamagePolicy::for_adapter_info_for_target(info, false, true),
+            RetainedDamagePolicy::MobileTbdr,
+            "Android target must take precedence over discrete GPU for {}",
             info.name,
         );
     }
@@ -862,7 +890,7 @@ fn mobile_tbdr_policy_selects_mobile_gpus_and_preserves_apple_and_desktop() {
     assert_eq!(RetainedDamagePolicy::for_adapter_info_for_target(&unknown_android, false, false), RetainedDamagePolicy::Standard);
     assert_eq!(RetainedDamagePolicy::for_adapter_info_with(&apple, true), RetainedDamagePolicy::AppleTbdr);
     assert_eq!(RetainedDamagePolicy::for_adapter_info_with(&apple, false), RetainedDamagePolicy::Standard);
-    assert_eq!(RetainedDamagePolicy::for_adapter_info_with(&desktop, false), RetainedDamagePolicy::Standard);
+    assert_eq!(RetainedDamagePolicy::for_adapter_info_with(&desktop, false), RetainedDamagePolicy::Disabled);
     let expected_default = if USE_TBDR_RETAINED_GATE {
         RetainedDamagePolicy::AppleTbdr
     } else if cfg!(target_os = "android") {
@@ -1001,6 +1029,7 @@ fn purgeable_empty_classification_and_cold_invalidation() {
 fn large_damage_opt_in_lifts_only_apple_tbdr_cap_and_preserves_defaults() {
     for policy in [
         RetainedDamagePolicy::Standard,
+        RetainedDamagePolicy::Disabled,
         RetainedDamagePolicy::AppleTbdr,
         RetainedDamagePolicy::MobileTbdr,
         RetainedDamagePolicy::LowFillRateUma,
@@ -1025,4 +1054,45 @@ fn large_damage_opt_in_lifts_only_apple_tbdr_cap_and_preserves_defaults() {
         assert_eq!(st.step_with_policy(RetainedEvent::FinishDraw { partial: false }, opted_in).0, RetainedEffect::None);
         assert_eq!(st.step_with_policy(arm_px(target, 64), opted_in).0, RetainedEffect::Allocate);
     }
+}
+
+#[test]
+fn discrete_gpu_disabled_policy_rejects_and_never_allocates() {
+    let disabled = RetainedDamagePolicy::Disabled;
+    assert!(disabled.is_disabled());
+    for active in [
+        RetainedDamagePolicy::Standard,
+        RetainedDamagePolicy::AppleTbdr,
+        RetainedDamagePolicy::MobileTbdr,
+        RetainedDamagePolicy::LowFillRateUma,
+    ] {
+        assert!(!active.is_disabled());
+    }
+    let tiny = spec((1, 1), rune_gpu::TextureFormat::Bgra8Unorm, false);
+    let huge = spec((5120, 2880), rune_gpu::TextureFormat::Bgra8Unorm, true);
+    for target in [tiny, huge] {
+        assert!(disabled.exceeds_cap_for(target.size, target.format));
+        assert!(!disabled.gates_small_area_for(target.size, target.format));
+        assert!(!disabled.shortens_behind_release_for(target.size, target.format));
+    }
+    assert_eq!(disabled.reject_reason(true), "discrete gpu");
+    assert_eq!(disabled.reject_reason(false), "discrete gpu");
+    assert_eq!(disabled.reject_reason_for(true, true), "discrete gpu");
+
+    let mut cold = RetainedState::Cold;
+    assert_eq!(cold.step_with_policy(arm_px(tiny, 1), disabled).0, RetainedEffect::None);
+    assert_eq!(cold.step_with_policy(RetainedEvent::ArmScroll { spec: tiny }, disabled).0, RetainedEffect::None);
+    assert!(matches!(cold, RetainedState::Cold));
+
+    let t0 = rune_core::time::now();
+    let mut unfocused = RetainedState::ColdUnfocused { since: t0 };
+    assert_eq!(
+        unfocused.step_with_clock(RetainedEvent::ArmPartial { spec: tiny, armed_pixels: 1 }, disabled, || t0).0,
+        RetainedEffect::None,
+    );
+    assert_eq!(
+        unfocused.step_with_clock(RetainedEvent::ArmScroll { spec: tiny }, disabled, || t0).0,
+        RetainedEffect::None,
+    );
+    assert!(matches!(unfocused, RetainedState::ColdUnfocused { .. }));
 }

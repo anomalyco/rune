@@ -170,20 +170,52 @@ pub use self::unfocused::{
     let compositor_active = is_compositor_active(host.app.as_ref());
     let (part, whole_why) = {
         let _damage = StageGuard::enter(FrameStage::Damage);
+        let damage_disabled = host
+            .gpu
+            .as_ref()
+            .is_some_and(|(_, r)| r.core.retained_damage_policy().is_disabled());
         if pose_arming {
             if let Some(l) = host.win.as_mut() {
-                let rt = host.app.rt();
-                let (clear, atlas, swap) = (
-                    rt.clear_color_for([size.0 as f32, size.1 as f32]),
-                    damage::GlyphAtlas::of(&rt.text.atlas),
-                    l.swap_generation(),
-                );
-                let _ = l
-                    .damage
-                    .plan(None, &rt.instances, size, clear, swap, atlas, rt.fade_stops(), false);
+                if damage_disabled {
+                    l.damage.reset();
+                    l.damage.seen = None;
+                } else {
+                    let rt = host.app.rt();
+                    let (clear, atlas, swap) = (
+                        rt.clear_color_for([size.0 as f32, size.1 as f32]),
+                        damage::GlyphAtlas::of(&rt.text.atlas),
+                        l.swap_generation(),
+                    );
+                    let _ = l.damage.plan(
+                        None,
+                        &rt.instances,
+                        size,
+                        clear,
+                        swap,
+                        atlas,
+                        rt.fade_stops(),
+                        false,
+                    );
+                }
             }
             profile.set_whole_why("retained pose arm");
             (None, Some("retained pose arm"))
+        } else if damage_disabled {
+            let (Some(l), Some((_, renderer))) = (host.win.as_mut(), host.gpu.as_mut()) else {
+                unreachable!("window and gpu live across frame");
+            };
+            // Keep native-surface enclosing-scope tracking and layer invalidation up to date when
+            // surfaces exist; returns immediately when no native surfaces are active.
+            let _ = renderer
+                .core
+                .plan_surface_damage(&host.app.rt().instances, size);
+            renderer.arm_for_compositor(false);
+            renderer.set_damage_copy_target(crate::render::CopyRingTarget::NonPreserving);
+            l.damage.reset();
+            l.damage.seen = None;
+            let why = rune_render_core::damaged::RetainedDamagePolicy::Disabled.reject_reason(true);
+            profile.set_whole_why(why);
+            (None, Some(why))
         } else {
             let (Some(l), Some((gpu, renderer))) = (host.win.as_mut(), host.gpu.as_mut()) else {
                 unreachable!("window and gpu live across frame");

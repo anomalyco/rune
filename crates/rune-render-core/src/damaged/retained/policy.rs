@@ -13,8 +13,12 @@
 //!   and reuses `"last frame"` across all partial-damage areas (no `<= 20%` TBDR small-area
 //!   rejection, avoiding double whole-frame overdraw on immediate-mode GPUs), and releases
 //!   `Behind` for `>= 4 MiB` viewports via [`super::APPLE_TBDR_BEHIND_RELEASE_FRAMES`] (`16` frames).
-//! - **Discrete GPUs and modern Iris Xe / Arc** (`RetainedDamagePolicy::Standard`): keep the
-//!   standard two-frame priming path and `16`-frame `Behind` release across all target sizes.
+//! - **Discrete GPUs** (`RetainedDamagePolicy::Disabled`): disable retained `"last frame"`
+//!   partial-damage diffing/allocation and CPU occlusion culling across all target sizes so every
+//!   frame redraws whole directly on the GPU without burning CPU cycles on a GPU-idle pipeline.
+//! - **Modern integrated GPUs (Iris Xe / Arc) and other adapters**
+//!   (`RetainedDamagePolicy::Standard`): keep the standard two-frame priming path and `16`-frame
+//!   `Behind` release across all target sizes.
 
 #![forbid(unsafe_code)]
 
@@ -124,9 +128,12 @@ pub fn is_low_fill_rate_uma(info: &rune_gpu::AdapterInfo) -> bool {
 /// Runtime gating policy for the full-window `"last frame"` partial-damage texture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RetainedDamagePolicy {
-    /// Standard desktop/discrete/modern-integrated policy: 2-frame priming and `16`-frame `Behind`
+    /// Standard desktop/modern-integrated policy: 2-frame priming and `16`-frame `Behind`
     /// release with no viewport-size small-area gate.
     Standard,
+    /// Discrete GPU policy: skips retained `"last frame"` partial-damage diffing/allocation and
+    /// CPU occlusion culling across all target sizes so frames draw whole directly on the GPU.
+    Disabled,
     /// Apple Silicon TBDR and `wasm32` policy: skips `> 8 MiB` targets (keeping `<= 8 MiB`
     /// popups/aux windows on 2-frame priming) and releases `Behind` textures after `16` whole
     /// frames.
@@ -206,16 +213,24 @@ impl RetainedDamagePolicy {
             Self::MobileTbdr
         } else if is_low_fill_rate_uma(info) {
             Self::LowFillRateUma
+        } else if info.device_type == rune_gpu::DeviceType::DiscreteGpu {
+            Self::Disabled
         } else {
             Self::Standard
         }
+    }
+
+    /// Whether this policy disables retained partial damage and CPU occlusion culling entirely.
+    #[inline]
+    pub const fn is_disabled(self) -> bool {
+        matches!(self, Self::Disabled)
     }
 
     /// Lifts [`Self::AppleTbdr`]'s `8 MiB` surface-size cap to [`Self::Standard`] when a window
     /// explicitly opts into retaining partial-damage backing textures on large surfaces.
     ///
     /// Returns `self` unchanged when `opt_in` is `false` or for every other policy
-    /// (`Standard`, `MobileTbdr`, `LowFillRateUma`). Adapter correctness guards (Windows 10
+    /// (`Standard`, `Disabled`, `MobileTbdr`, `LowFillRateUma`). Adapter correctness guards (Windows 10
     /// `< 19041`, DX12 WARP, legacy Intel DX12) and `RUNE_WHOLE_FRAMES=1` still take precedence
     /// during frame preparation.
     #[inline]
@@ -231,6 +246,7 @@ impl RetainedDamagePolicy {
     #[inline]
     pub fn exceeds_cap_for(self, size: (u32, u32), format: rune_gpu::TextureFormat) -> bool {
         match self {
+            Self::Disabled => true,
             Self::AppleTbdr => RetainedSpec::exceeds_apple_tbdr_cap_for(size, format),
             Self::MobileTbdr => {
                 RetainedSpec::logical_bytes_for(size, format) > MOBILE_TBDR_RETAINED_MAX_BYTES
@@ -261,7 +277,7 @@ impl RetainedDamagePolicy {
     ) -> bool {
         let bytes = RetainedSpec::logical_bytes_for(size, format);
         match self {
-            Self::Standard => false,
+            Self::Standard | Self::Disabled => false,
             Self::AppleTbdr | Self::MobileTbdr => bytes > APPLE_TBDR_GATE_MIN_BYTES,
             Self::LowFillRateUma => bytes >= LOW_FILL_RATE_UMA_GATE_MIN_BYTES,
         }
@@ -271,6 +287,7 @@ impl RetainedDamagePolicy {
     #[inline]
     pub const fn reject_reason(self, exceeded_cap: bool) -> &'static str {
         match (self, exceeded_cap) {
+            (Self::Disabled, _) => "discrete gpu",
             (Self::AppleTbdr, true) => "apple tbdr size",
             (Self::AppleTbdr, false) => "apple tbdr area",
             (Self::MobileTbdr, true) => "mobile tbdr size",
