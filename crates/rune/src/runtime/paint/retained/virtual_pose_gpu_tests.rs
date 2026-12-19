@@ -21,6 +21,7 @@ fn plain_code_bands_view(s: &CodeBandsState, _: &mut Cx<CodeBandsState>) -> El {
         .w_full()
         .gap(4.0)
         .growth(GrowthSpec::default())
+        .virtual_overscan(2.0, 1.75)
         .virtual_rows(
             s.band_count,
             36.0,

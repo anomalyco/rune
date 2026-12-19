@@ -154,6 +154,9 @@ pub enum VirtualFill {
     /// Opt-in `(overscan, edge)` in viewports (`El::virtual_overscan`), already clamped;
     /// `None` keeps `OVERSCAN` and `INDEXED_EDGE` (or `EAGER_EDGE` for `virtualize`).
     #[doc(hidden)] pub overscan_override: Option<(f32, f32)>,
+    /// Last sampled main-axis scroll velocity (points/second; positive increases offset), reset to
+    /// `0.0` once stationary. Only shifts default overscan when `overscan_override` is `None`.
+    #[doc(hidden)] pub last_scroll_vel: f32,
     /// Opt-in item count cap (`El::virtual_keep_mounted_up_to`); `0` disables keep-mounted.
     #[doc(hidden)] pub keep_mounted_up_to: u32,
     /// Offscreen overscan fill policy (`El::virtual_fill`); defaults to [`VirtualFill::Budgeted`].
@@ -295,13 +298,27 @@ impl Mounted {
 
 
 /// How far ahead a virtual list keeps rows mounted by default, in viewports either side.
-const OVERSCAN: f32 = 2.0;
+const OVERSCAN: f32 = 0.75;
+/// Immediate overscan band (in viewports either side) hydrated before deferring the remaining
+/// default tail (`IDLE_OVERSCAN..OVERSCAN`, or `IDLE_OVERSCAN..FAST_SCROLL_OVERSCAN` leading) on
+/// un-overridden lists.
+const IDLE_OVERSCAN: f32 = 0.5;
+/// Leading-side overscan (in viewports) for un-overridden lists scrolling faster than
+/// [`FAST_SCROLL_VEL_VP`] viewports per second.
+const FAST_SCROLL_OVERSCAN: f32 = 1.0;
+/// Trailing-side overscan (in viewports) kept behind an un-overridden fast-scrolling list.
+const FAST_SCROLL_TRAILING: f32 = 0.25;
+/// Trailing-side window-move edge (in viewports) while fast-scrolling, strictly below
+/// [`FAST_SCROLL_TRAILING`] so `needs_mounted_window` cannot oscillate against the trailing edge.
+const FAST_SCROLL_TRAILING_EDGE: f32 = 0.125;
+/// Speed threshold (in viewports per second) above which un-overridden overscan shifts forward.
+const FAST_SCROLL_VEL_VP: f32 = 2.5;
 /// Maximum opt-in overscan (`El::virtual_overscan`), in viewports either side.
 #[doc(hidden)] pub const MAX_OVERSCAN: f32 = 8.0;
 /// An index-built list moves its window once the viewport comes this close to its edge.
-const INDEXED_EDGE: f32 = 1.75;
+const INDEXED_EDGE: f32 = 0.35;
 /// An eager `El::virtualize` list moves its window once the viewport comes this close to its edge.
-const EAGER_EDGE: f32 = 0.5;
+const EAGER_EDGE: f32 = 0.25;
 /// How much of an index-built list's overscan, in viewports per side, may be new in one commit
 /// when the viewport reaches unmounted rows (fast drags, PageDown, jumps) or while a deferred
 /// overscan fill (pinned or unpinned) is still completing. Rows past it mount over the next
@@ -428,6 +445,18 @@ impl VirtualList {
         self.overscan_override = override_vp;
         if changed { self.layout_gen = self.layout_gen.wrapping_add(1); }
         changed
+    }
+
+    /// Updates [`Self::last_scroll_vel`] (mapping non-finite values to `0.0`) and bumps
+    /// `layout_gen` only when an un-overridden list changes its active directional overscan band.
+    #[inline]
+    #[doc(hidden)] pub fn set_scroll_vel(&mut self, vel: f32) {
+        let next = if vel.is_finite() { vel } else { 0.0 };
+        let prev = self.overscan_sides_vp();
+        self.last_scroll_vel = next;
+        if self.overscan_override.is_none() && self.overscan_sides_vp() != prev {
+            self.layout_gen = self.layout_gen.wrapping_add(1);
+        }
     }
 
     #[inline(always)]

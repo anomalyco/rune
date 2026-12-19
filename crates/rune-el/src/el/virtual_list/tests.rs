@@ -56,8 +56,8 @@ fn unfilled_counts_only_the_overscan_rows_the_window_lacks() {
     v.set_estimate(20.0);
     v.set_keys((0..100).map(|i| format!("r{i}")).collect(), 0, None);
     v.viewport = 40.0;
-    // At 1080 the overscan runs from 1000 to 1200: rows 50 to 59.
-    let (offset, wanted) = (1080.0, 50..60);
+    // At 1080 the 0.75 vp overscan runs from 1050 to 1150: rows 52 to 57.
+    let (offset, wanted) = (1080.0, 52..58);
     for a in 0..=100 {
         for b in a..=100 {
             v.range = a..b;
@@ -66,9 +66,9 @@ fn unfilled_counts_only_the_overscan_rows_the_window_lacks() {
         }
     }
     v.range = 0..10;
-    assert_eq!(v.unfilled(offset, false), 10, "a window above the overscan after a jump");
+    assert_eq!(v.unfilled(offset, false), 6, "a window above the overscan after a jump");
     v.range = 90..100;
-    assert_eq!(v.unfilled(offset, false), 10, "a window below the overscan after a jump");
+    assert_eq!(v.unfilled(offset, false), 6, "a window below the overscan after a jump");
 }
 
 /// A list pinned to its end counts the rows of its end window the mounted ones don't hold:
@@ -79,9 +79,9 @@ fn pinned_unfilled_counts_only_the_end_window_rows_the_window_lacks() {
     let mut v = VirtualList::default();
     v.set_estimate(20.0);
     v.set_keys((0..100).map(|i| format!("r{i}")).collect(), 0, None);
-    // A 40 tall viewport ends at 2000, its overscan from 1880: six rows, fewer than 32.
-    // A 300 tall one's overscan runs from 1100: rows 55 on.
-    for (viewport, wanted) in [(40.0, 68..100), (300.0, 55..100)] {
+    // A 40 tall viewport ends at 2000, its 0.75 vp overscan from 1930: four rows, fewer than 32.
+    // A 400 tall one's 0.75 vp overscan runs from 1300: rows 65 on (35 rows, above the 32 floor).
+    for (viewport, wanted) in [(40.0, 68..100), (400.0, 65..100)] {
         v.viewport = viewport;
         for a in 0..=100 {
             for b in a..=100 {

@@ -325,11 +325,11 @@ fn settled_unpinned_jump_arms_deferred_overscan_and_fills_completely() {
     v.set_keys((0..1000).map(|i| format!("r{i}")).collect(), 0, None);
     v.select(0.0, false, None);
     v.commit_mounted();
-    assert_eq!(v.range, 0..30);
+    assert_eq!(v.range, 0..18);
     assert_eq!(v.overscan_fill(), OverscanFill::Settled);
 
     // Jump from a Settled window to an uncovered offset: SelectBudget::Scroll must arm
-    // OverscanFill::Deferred { pinned: false } so idle virtual_fill completes full 2.0 vp overscan.
+    // OverscanFill::Deferred { pinned: false } so idle virtual_fill completes full 0.75 vp overscan.
     let jump = 10_000.0;
     let shown = std::mem::take(&mut v.shown);
     v.select_with(jump, false, SelectBudget::Scroll(&shown), true);
@@ -346,12 +346,11 @@ fn settled_unpinned_jump_arms_deferred_overscan_and_fills_completely() {
         frames += 1;
         assert!(frames < 12, "jump fill must finish inside FILL_FRAMES (12), stuck at {:?}", v.range);
     }
-    assert_eq!(v.range, 180..230, "settled jump reaches full 2.0 vp overscan in {frames} frames");
+    assert_eq!(v.range, 192..218, "settled jump reaches full 0.75 vp overscan in {frames} frames");
     assert_eq!(v.overscan_fill(), OverscanFill::Settled);
 
-    // Non-row-aligned jump (600 pt viewport, 50 pt rows, offset 10025): two burst passes leave
-    // 625 pt buffered per side (> 1.0 vp) with 12 rows still unmounted on each side; continuing
-    // fill must still converge to full 2.0 vp overscan (176..237) strictly inside FILL_FRAMES (12).
+    // Non-row-aligned jump (600 pt viewport, 50 pt rows, offset 10025): continuing
+    // fill must converge to full 0.75 vp overscan (191..222) strictly inside FILL_FRAMES (12).
     let mut non_aligned = VirtualList { viewport: 600.0, indexed: true, ..Default::default() };
     non_aligned.set_estimate(50.0);
     non_aligned.set_keys((0..500).map(|i| format!("r{i}")).collect(), 0, None);
@@ -381,8 +380,8 @@ fn settled_unpinned_jump_arms_deferred_overscan_and_fills_completely() {
     }
     assert_eq!(
         non_aligned.range,
-        176..237,
-        "non-row-aligned jump reaches full 2.0 vp overscan in {odd_frames} frames",
+        191..222,
+        "non-row-aligned jump reaches full 0.75 vp overscan in {odd_frames} frames",
     );
     assert_eq!(non_aligned.overscan_fill(), OverscanFill::Settled);
 }
@@ -454,12 +453,12 @@ fn virtual_fill_modes_match_repro_lazy_rests_and_eager_fills_in_one_frame() {
     assert_ne!(rt_b.core().anim_sources() & AnimSource::VIRTUAL_FILL, 0);
     assert_eq!(rt_b.commit.virtuals()[path].range, 0..15);
     let mut follow_ups = 0usize;
-    while rt_b.frame(1.0 / 60.0) {
+    while rt_b.frame(1.0 / 60.0) || rt_b.wake_deadline().is_some() {
         follow_ups += 1;
-        assert!(follow_ups < 20, "Budgeted fill must finish promptly");
+        assert!(follow_ups < 30, "Budgeted fill must finish promptly");
     }
     assert!(follow_ups >= 1, "Budgeted takes follow-up fill frames");
-    assert_eq!(rt_b.commit.virtuals()[path].range, 0..40);
+    assert_eq!(rt_b.commit.virtuals()[path].range, 0..25);
     assert_eq!(rt_b.core().anim_sources() & AnimSource::VIRTUAL_FILL, 0);
 
     // 2. Lazy on 1280x800, 40 x 58 pt rows: mounts viewport + 0.05 vp guard (0..15) and rests in 1 frame.
@@ -591,10 +590,11 @@ fn virtual_fill_modes_match_repro_lazy_rests_and_eager_fills_in_one_frame() {
         );
         assert!(!rt_e.frame(1.0 / 60.0), "Eager (est={est}) rests after 1 frame");
         assert_eq!(rt_e.core().anim_sources() & AnimSource::VIRTUAL_FILL, 0);
-        assert_eq!(
-            rt_e.commit.virtuals()[path].range,
-            0..40,
-            "Eager (est={est}) mounts full target window in 1 frame",
+        let eager_range = rt_e.commit.virtuals()[path].range.clone();
+        let want_end = if est == 58.0 { 25..=25 } else { 25..=27 };
+        assert!(
+            eager_range.start == 0 && want_end.contains(&eager_range.end),
+            "Eager (est={est}) mounts full target window in 1 frame: {eager_range:?}",
         );
     }
 }
@@ -742,11 +742,11 @@ fn virtual_fill_dynamic_transitions_work_plain_and_inside_memo_and_region() {
         assert!(rt.frame(1.0 / 60.0));
         assert_ne!(rt.core().anim_sources() & AnimSource::VIRTUAL_FILL, 0);
         let mut steps = 0usize;
-        while rt.frame(1.0 / 60.0) {
+        while rt.frame(1.0 / 60.0) || rt.wake_deadline().is_some() {
             steps += 1;
-            assert!(steps < 20);
+            assert!(steps < 30);
         }
-        assert_eq!(rt.commit.virtuals()[path].range, 0..40);
+        assert_eq!(rt.commit.virtuals()[path].range, 0..25);
 
         // Fresh Budgeted list mid-fill -> switch to Lazy: stops scheduling fill frames immediately.
         rt.update(|s, tx| { tx.instant(); *s.generation += 1; });
@@ -757,11 +757,11 @@ fn virtual_fill_dynamic_transitions_work_plain_and_inside_memo_and_region() {
         assert_eq!(rt.core().anim_sources() & AnimSource::VIRTUAL_FILL, 0);
         assert!(rt.commit.virtuals()[path].range.end < 40);
 
-        // Lazy -> Eager: fills all 40 rows in one commit and rests.
+        // Lazy -> Eager: fills full target window in one commit and rests.
         rt.update(|s, tx| { tx.instant(); *s.fill = VirtualFill::Eager; });
         assert!(!rt.frame(1.0 / 60.0));
         assert_eq!(rt.core().anim_sources() & AnimSource::VIRTUAL_FILL, 0);
-        assert_eq!(rt.commit.virtuals()[path].range, 0..40);
+        assert_eq!(rt.commit.virtuals()[path].range, 0..25);
 
         // Eager -> Lazy + replaced keys: mounts viewport + guard (0..15) and rests.
         rt.update(|s, tx| {
@@ -822,8 +822,8 @@ fn virtual_fill_eager_long_overestimated_list_stays_virtualized_and_rests_in_one
     assert_eq!(rt.core().anim_sources() & AnimSource::VIRTUAL_FILL, 0);
     let range = rt.commit.virtuals()["scroll/rows"].range.clone();
     assert!(
-        range.start == 0 && range.end >= 42 && range.end < 100,
-        "Long overestimated Eager list must stay virtualized at target overscan (~42 rows, never all 500): {range:?}",
+        range.start == 0 && range.end >= 25 && range.end < 100,
+        "Long overestimated Eager list must stay virtualized at target overscan (~25 rows, never all 500): {range:?}",
     );
 }
 

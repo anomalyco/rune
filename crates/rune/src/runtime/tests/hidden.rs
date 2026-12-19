@@ -197,6 +197,7 @@ fn hidden_preserves_memo_caches_and_virtual_list_measurements() {
             .key("vlist")
             .w_full()
             .growth(GrowthSpec::default())
+            .virtual_overscan(2.0, 1.75)
             .virtual_rows(
                 80,
                 30.0,

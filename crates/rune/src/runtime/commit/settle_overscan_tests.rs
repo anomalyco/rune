@@ -683,11 +683,12 @@ fn pinned_virtual_rows_tall_rows_cap_floor_and_fill_incrementally_with_zero_scro
     fn view(s: &State, _: &mut Cx<State>) -> El {
         let tab = s.tab;
         let built = s.built.clone();
-        // Default overscan (no override): pixel floor ceiling caps tall rows far below 32.
+        // Explicit 2.0 vp overscan keeps 2 tall deferred rows beyond the 0.5 vp PinnedFill budget.
         let list = col()
             .key(format!("rows-{tab}"))
             .w_full()
             .growth(GrowthSpec::default())
+            .virtual_overscan(2.0, 1.75)
             .virtual_rows(
                 COUNT,
                 EST,

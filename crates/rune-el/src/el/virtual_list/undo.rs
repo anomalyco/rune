@@ -111,6 +111,7 @@ impl VirtualListUndo {
     grid_full_rows: Option<Rc<[GridFullRow]>>,
     grid_avail_w: f32,
     overscan_override: Option<(f32, f32)>,
+    last_scroll_vel: f32,
     keep_mounted_up_to: u32,
     fill_mode: VirtualFill,
     set_pos: Option<RowSetPos>,
@@ -191,6 +192,7 @@ impl VirtualListDelta {
             grid_full_rows: v.grid_full_rows.clone(),
             grid_avail_w: v.grid_avail_w,
             overscan_override: v.overscan_override,
+            last_scroll_vel: v.last_scroll_vel,
             keep_mounted_up_to: v.keep_mounted_up_to,
             fill_mode: v.fill_mode,
             set_pos: v.set_pos.clone(),
@@ -339,6 +341,7 @@ impl VirtualListDelta {
         v.grid_full_rows = self.grid_full_rows;
         v.grid_avail_w = self.grid_avail_w;
         v.overscan_override = self.overscan_override;
+        v.last_scroll_vel = self.last_scroll_vel;
         v.keep_mounted_up_to = self.keep_mounted_up_to;
         v.fill_mode = self.fill_mode;
         v.set_pos = self.set_pos;

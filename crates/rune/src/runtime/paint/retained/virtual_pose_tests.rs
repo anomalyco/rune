@@ -69,8 +69,8 @@ pub(super) fn scroll_y_of<S: 'static>(rt: &Runtime<S>, key: &str) -> f64 {
 
 pub(super) fn settle_initial<S: 'static>(rt: &mut Runtime<S>) {
     let _ = rt.frame(0.0);
-    for _ in 0..16 {
-        if !rt.frame(1.0 / 120.0) {
+    for _ in 0..32 {
+        if !rt.frame(1.0 / 120.0) && rt.wake_deadline().is_none() {
             break;
         }
     }
@@ -125,6 +125,7 @@ pub(super) fn code_bands_view(s: &CodeBandsState, _: &mut Cx<CodeBandsState>) ->
         .w_full()
         .gap(4.0)
         .growth(GrowthSpec::default())
+        .virtual_overscan(2.0, 1.75)
         .virtual_rows(
             s.band_count,
             36.0,
