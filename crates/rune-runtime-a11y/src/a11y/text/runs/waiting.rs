@@ -160,7 +160,7 @@ fn push_waiting_piece(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn push_waiting_ascii_line(
+pub(crate) fn push_waiting_ascii_line(
     words: &str,
     (line_start, line_end): (usize, usize),
     [px, py]: [f32; 2],
