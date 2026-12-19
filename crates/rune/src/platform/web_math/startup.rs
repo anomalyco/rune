@@ -454,11 +454,14 @@ pub(crate) enum GpuStartup {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GpuStartupEvent {
     /// Canvas is ready on a CPU-first page before Frame 0: starts the async WebGPU probe
-    /// immediately in parallel with font boot when `has_navigator_gpu && compiles_async`.
+    /// immediately in parallel with font boot on desktop when
+    /// `has_navigator_gpu && compiles_async && !is_mobile`. On mobile, defers until
+    /// `FirstPresented` (or non-degradable `NeedsGpu`) so Frame 0 presents first.
     CanvasReady {
         has_navigator_gpu: bool,
         compiles_async: bool,
         webgl_enabled: bool,
+        is_mobile: bool,
     },
     FirstPresented {
         at: crate::time::Instant,
@@ -526,9 +529,14 @@ impl GpuStartup {
         match (*self, event) {
             (
                 Self::Idle,
-                GpuStartupEvent::CanvasReady { has_navigator_gpu, compiles_async, webgl_enabled },
+                GpuStartupEvent::CanvasReady {
+                    has_navigator_gpu,
+                    compiles_async,
+                    webgl_enabled,
+                    is_mobile,
+                },
             ) => {
-                if has_navigator_gpu && compiles_async {
+                if has_navigator_gpu && compiles_async && !is_mobile {
                     *self = Self::ProbingEarly { webgl_enabled };
                     Effects::one(GpuStartupEffect::AskWebGpu)
                 } else {

@@ -502,7 +502,7 @@ impl Measurement<'_> {
             // Degenerate zero-height runs fall back to a full measurement instead of
             // an unbounded retry loop. Normal transcripts need one pass.
             let vm = self.measure_view(text, tx, self.pass.forced());
-            if !self.measure_virtuals(&vm.nodes, tx.commit.pins_bottom(), Some(tx)) { break vm; }
+            if !self.measure_virtuals(&vm.nodes, tx.commit.pins_bottom(), Some(tx)) || self.pass.forced() { break vm; }
             self.recycle_pass(vm.layout, vm.nodes, vm.pending, vm.reused);
         };
         if self.committing {

@@ -28,6 +28,7 @@ fn canvas_ready_starts_early_async_webgpu_probe_and_completes_before_first_frame
                 has_navigator_gpu: true,
                 compiles_async: true,
                 webgl_enabled: true,
+                is_mobile: false,
             },
         ),
         Some(GpuStartupEffect::AskWebGpu),
@@ -83,6 +84,7 @@ fn canvas_ready_does_not_probe_early_without_async_webgpu_compilation() {
                     has_navigator_gpu,
                     compiles_async,
                     webgl_enabled,
+                    is_mobile: false,
                 },
             ),
             None,
@@ -105,6 +107,7 @@ fn early_probe_in_flight_at_first_frame_does_not_reprobe_and_defers_webgl2_until
                 has_navigator_gpu: true,
                 compiles_async: true,
                 webgl_enabled: true,
+                is_mobile: false,
             },
         ),
         Some(GpuStartupEffect::AskWebGpu),
@@ -167,6 +170,7 @@ fn early_webgpu_failure_before_first_frame_waits_for_first_presented_before_webg
                 has_navigator_gpu: true,
                 compiles_async: true,
                 webgl_enabled: true,
+                is_mobile: false,
             },
         ),
         Some(GpuStartupEffect::AskWebGpu),
@@ -223,6 +227,7 @@ fn early_webgpu_failure_before_first_frame_waits_for_first_presented_before_webg
                 has_navigator_gpu: true,
                 compiles_async: true,
                 webgl_enabled: false,
+                is_mobile: false,
             },
         ),
         Some(GpuStartupEffect::AskWebGpu),
@@ -281,6 +286,7 @@ fn early_probe_and_early_failure_escalate_urgently_on_needs_gpu() {
                 has_navigator_gpu: true,
                 compiles_async: true,
                 webgl_enabled: true,
+                is_mobile: false,
             },
         ),
         Some(GpuStartupEffect::AskWebGpu),
@@ -328,6 +334,7 @@ fn early_probe_and_early_failure_escalate_urgently_on_needs_gpu() {
             has_navigator_gpu: true,
             compiles_async: true,
             webgl_enabled: true,
+            is_mobile: false,
         },
     );
     let _ = step_one(
@@ -949,4 +956,38 @@ fn resolve_webgpu_probe_size_tracks_target_css_known_physical_suspended_and_docu
         }),
         (128, 128),
     );
+}
+
+#[test]
+fn mobile_defers_early_webgpu_until_first_frame_or_needs_gpu() {
+    let t0 = crate::time::now();
+    let mut seq = Seq::default();
+    let ready = |is_mobile| GpuStartupEvent::CanvasReady { has_navigator_gpu: true, compiles_async: true, webgl_enabled: true, is_mobile };
+    let mut desktop = GpuStartup::default();
+    assert_eq!(step_one(&mut desktop, &mut seq, ready(false)), Some(GpuStartupEffect::AskWebGpu));
+    assert_eq!(desktop, GpuStartup::ProbingEarly { webgl_enabled: true });
+
+    let mut mobile = GpuStartup::default();
+    assert_eq!(step_one(&mut mobile, &mut seq, ready(true)), None);
+    assert_eq!(mobile, GpuStartup::Idle);
+    let Some(GpuStartupEffect::ScheduleCheck { attempt, delay }) = step_one(
+        &mut mobile, &mut seq,
+        GpuStartupEvent::FirstPresented { at: t0, has_navigator_gpu: true, compiles_async: true, webgl_enabled: true },
+    ) else { panic!("expected post-frame-0 WebGPU probe") };
+    assert_eq!(delay, Duration::ZERO);
+    assert_eq!(step_one(&mut mobile, &mut seq, GpuStartupEvent::CheckDue { attempt, now: t0 }), Some(GpuStartupEffect::AskWebGpu));
+
+    let mut urgent = GpuStartup::default();
+    assert_eq!(step_one(&mut urgent, &mut seq, ready(true)), None);
+    let Some(GpuStartupEffect::ScheduleCheck { attempt, delay }) = step_one(
+        &mut urgent, &mut seq,
+        GpuStartupEvent::NeedsGpu { at: t0, has_navigator_gpu: true, webgl_enabled: true },
+    ) else { panic!("expected immediate WebGPU probe on NeedsGpu") };
+    assert_eq!(delay, Duration::ZERO);
+    assert_eq!(step_one(&mut urgent, &mut seq, GpuStartupEvent::CheckDue { attempt, now: t0 }), Some(GpuStartupEffect::AskWebGpu));
+    let Some(GpuStartupEffect::ScheduleCheck { attempt: gl, delay }) = step_one(&mut urgent, &mut seq, GpuStartupEvent::WebGpuFailed { now: t0 }) else {
+        panic!("expected urgent WebGL2 fallback after NeedsGpu probe failure");
+    };
+    assert_eq!(delay, Duration::ZERO);
+    assert_eq!(step_one(&mut urgent, &mut seq, GpuStartupEvent::CheckDue { attempt: gl, now: t0 }), Some(GpuStartupEffect::AskWebGl2));
 }

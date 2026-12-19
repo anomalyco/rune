@@ -33,7 +33,7 @@ use super::input;
 use super::observers::{IntersectionObserverHandle, ResizeScaleObserver, theme_observer};
 use super::schedule::{AnimationFrameRequest, TimeoutRequest, schedule_microtask};
 use super::turn_queue::{
-    TurnQueue, external_turn_depth, register_external_turn_wake_hook, should_defer_sync_wake,
+    DrainSchedule, MicrotaskDrainBudget, TurnQueue, external_turn_depth, register_external_turn_wake_hook, should_defer_sync_wake,
 };
 use super::window::{WebWindow, web_monitor_handle};
 use super::{is_dark_mode, is_visible};
@@ -139,6 +139,8 @@ pub(crate) struct RunnerCore {
     batch_depth: Cell<u32>,
     batch_dirty: Cell<bool>,
     drain_scheduled: Cell<bool>,
+    microtask_budget: MicrotaskDrainBudget,
+    drain_timeout: RefCell<Option<TimeoutRequest>>,
     all_canvases: RefCell<Vec<(WindowId, Weak<RefCell<CanvasState>>)>>,
     redraw_pending: RefCell<Vec<WindowId>>,
     destroy_pending: RefCell<VecDeque<WindowId>>,
@@ -322,6 +324,8 @@ impl<T: 'static> WebEventLoop<T> {
             batch_depth: Cell::new(0),
             batch_dirty: Cell::new(false),
             drain_scheduled: Cell::new(false),
+            microtask_budget: MicrotaskDrainBudget::default(),
+            drain_timeout: RefCell::new(None),
             all_canvases: RefCell::new(Vec::new()),
             redraw_pending: RefCell::new(Vec::new()),
             destroy_pending: RefCell::new(VecDeque::new()),
@@ -594,6 +598,7 @@ impl RunnerCore {
         unregister_loop(self.loop_id);
         unpin_active_runner(self.loop_id);
         *self._pin_detach.borrow_mut() = None;
+        *self.drain_timeout.borrow_mut() = None;
         *self.ops.borrow_mut() = None;
         self.global_listeners.borrow_mut().clear();
         let canvases = std::mem::take(&mut *self.all_canvases.borrow_mut());
@@ -635,14 +640,22 @@ impl<T: 'static> RunnerInner<T> {
         }
         if self.core.drain_scheduled.replace(true) { return; }
         let weak = Rc::downgrade(self);
-        schedule_microtask(&self.core.window, move || {
+        let run = move |from_macrotask: bool| {
             let Some(r) = weak.upgrade() else { return };
+            if from_macrotask { let prev = r.core.drain_timeout.borrow_mut().take(); drop(prev); r.core.microtask_budget.reset(); }
             r.core.drain_scheduled.set(false);
             if r.core.is_closed() { return; }
             if external_turn_depth() > 0 { r.schedule_pending_drain(); return; }
             r.queue.borrow_mut().promote_staged_user_events();
             if r.has_ready_work() { r.wake_turn(); }
-        });
+            if !r.core.drain_scheduled.get() { r.core.microtask_budget.reset(); }
+        };
+        if self.core.microtask_budget.next_schedule() == DrainSchedule::Microtask {
+            schedule_microtask(&self.core.window, move || run(false));
+        } else {
+            let prev = self.core.drain_timeout.borrow_mut().replace(TimeoutRequest::new(self.core.window.clone(), 0, move || run(true)));
+            drop(prev);
+        }
     }
 
     fn wake_turn(self: &Rc<Self>) {

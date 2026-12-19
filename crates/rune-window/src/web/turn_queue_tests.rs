@@ -8,8 +8,9 @@ use std::rc::Rc;
 
 use super::enter_web_external_turn;
 use super::web_turn_queue::{
-    TurnQueue, WebOcclusionState, dedup_focus_change, external_turn_depth,
-    register_external_turn_wake_hook, should_defer_sync_wake,
+    DrainSchedule, MAX_CONSECUTIVE_MICROTASK_DRAINS, MicrotaskDrainBudget, TurnQueue,
+    WebOcclusionState, dedup_focus_change, external_turn_depth, register_external_turn_wake_hook,
+    should_defer_sync_wake,
 };
 
 type MicrotaskQueue = RefCell<VecDeque<Box<dyn FnOnce()>>>;
@@ -533,4 +534,97 @@ fn web_occlusion_state_balances_unknown_visibility_and_preserves_offscreen() {
     assert_eq!(hidden_on.on_visibility(true), Some(false));
     assert_eq!(hidden_on.on_visibility(false), Some(true));
     assert_eq!(hidden_on.on_visibility(true), Some(false));
+}
+
+#[test]
+fn microtask_drain_budget_yields_on_fifth_and_resets() {
+    assert_eq!(MAX_CONSECUTIVE_MICROTASK_DRAINS, 4);
+    let budget = MicrotaskDrainBudget::default();
+    for _ in 0..4 {
+        assert_eq!(budget.next_schedule(), DrainSchedule::Microtask);
+    }
+    assert_eq!(budget.next_schedule(), DrainSchedule::Macrotask);
+    assert_eq!(budget.next_schedule(), DrainSchedule::Macrotask);
+
+    budget.reset();
+    for _ in 0..4 {
+        assert_eq!(budget.next_schedule(), DrainSchedule::Microtask);
+    }
+    assert_eq!(budget.next_schedule(), DrainSchedule::Macrotask);
+}
+
+#[test]
+fn self_rewaking_drains_yield_to_macrotask_and_reset_on_macrotask_or_idle() {
+    let queue: RefCell<TurnQueue<(), u8>> = RefCell::new(TurnQueue::new());
+    let microtasks: RefCell<VecDeque<bool>> = RefCell::new(VecDeque::new());
+    let macrotasks: RefCell<VecDeque<bool>> = RefCell::new(VecDeque::new());
+    let drain_scheduled = Cell::new(false);
+    let budget = MicrotaskDrainBudget::default();
+    let schedule = || {
+        if drain_scheduled.replace(true) {
+            return;
+        }
+        match budget.next_schedule() {
+            DrainSchedule::Microtask => microtasks.borrow_mut().push_back(false),
+            DrainSchedule::Macrotask => macrotasks.borrow_mut().push_back(true),
+        }
+    };
+    let run_one = |from_macrotask: bool, remaining: &Cell<u8>, ran: &RefCell<Vec<(u8, bool)>>| {
+        if from_macrotask {
+            budget.reset();
+        }
+        drain_scheduled.set(false);
+        queue.borrow_mut().promote_staged_user_events();
+        loop {
+            let next = queue.borrow_mut().pop_ready_user_event();
+            let Some(seq) = next else { break };
+            ran.borrow_mut().push((seq, from_macrotask));
+            let left = remaining.get();
+            if left > 0 {
+                remaining.set(left - 1);
+                // Two wakes in one turn coalesce and consume only one microtask budget slot.
+                queue.borrow_mut().stage_user_event(seq + 1);
+                schedule();
+                schedule();
+            }
+        }
+        if !drain_scheduled.get() {
+            budget.reset();
+        }
+    };
+    let drain_micros = |remaining: &Cell<u8>, ran: &RefCell<Vec<(u8, bool)>>| loop {
+        let next = microtasks.borrow_mut().pop_front();
+        let Some(flag) = next else { break };
+        run_one(flag, remaining, ran);
+    };
+
+    let ran = RefCell::new(Vec::new());
+    let remaining = Cell::new(9);
+    queue.borrow_mut().stage_user_event(1);
+    schedule();
+    drain_micros(&remaining, &ran);
+    assert_eq!(ran.borrow().as_slice(), &[(1, false), (2, false), (3, false), (4, false)]);
+    assert_eq!(macrotasks.borrow().len(), 1);
+
+    let flag = macrotasks.borrow_mut().pop_front().unwrap();
+    run_one(flag, &remaining, &ran);
+    assert_eq!(ran.borrow().last().copied(), Some((5, true)));
+    drain_micros(&remaining, &ran);
+    assert_eq!(ran.borrow().len(), 9);
+    assert!(ran.borrow()[5..9].iter().all(|&(_, from_macro)| !from_macro));
+    assert_eq!(macrotasks.borrow().len(), 1);
+
+    // Completing the 10th wake with no follow-up resets the counter on idle.
+    let flag = macrotasks.borrow_mut().pop_front().unwrap();
+    run_one(flag, &remaining, &ran);
+    assert!(microtasks.borrow().is_empty() && macrotasks.borrow().is_empty());
+    let idle_burst = Cell::new(1);
+    queue.borrow_mut().stage_user_event(11);
+    schedule();
+    drain_micros(&idle_burst, &ran);
+    assert_eq!(budget.next_schedule(), DrainSchedule::Microtask);
+    assert_eq!(budget.next_schedule(), DrainSchedule::Microtask);
+    assert_eq!(budget.next_schedule(), DrainSchedule::Microtask);
+    assert_eq!(budget.next_schedule(), DrainSchedule::Microtask);
+    assert_eq!(budget.next_schedule(), DrainSchedule::Macrotask);
 }
