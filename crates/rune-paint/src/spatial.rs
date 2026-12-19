@@ -10,7 +10,52 @@
 
 use std::mem::{align_of, offset_of, size_of};
 
-use crate::instance::NO_CLIP;
+use crate::instance::{Kind, NO_CLIP};
+
+/// IEEE-754 `f32` bit mask for tagged `(spatial_id: u16, kind: 0..=13)` values in
+/// `Instance::params[1]`.
+pub const SPATIAL_PARAMS_MASK: u32 = 0xFFF0_0000;
+
+/// IEEE-754 `f32` bit prefix for tagged `(spatial_id: u16, kind: 0..=13)` values:
+/// integer range `0x00A0_0000..=0x00AF_FFFF` (`10_485_760.0..=11_534_335.0`, exponent `150 = 0x96`,
+/// exact unit spacing `1.0`, disjoint from `0.0..=13.0`, `99.0`, subnormals, `Inf`, and `NaN`).
+pub const SPATIAL_PARAMS_TAG: u32 = 0x4B20_0000;
+
+const SPATIAL_ID_PAYLOAD_MASK: u32 = 0x000F_FFF0;
+
+/// Encodes `(kind, spatial_id)` into `Instance::params[1]`.
+///
+/// `spatial_id == 0` stays bit-identical to `kind.as_f32()` (`0.0..=13.0`).
+#[inline(always)]
+pub const fn pack_kind_spatial(kind: Kind, spatial_id: u16) -> f32 {
+    if spatial_id == 0 {
+        kind.as_f32()
+    } else {
+        f32::from_bits(SPATIAL_PARAMS_TAG | ((spatial_id as u32) << 4) | kind.as_u32())
+    }
+}
+
+/// Decodes a tagged `(spatial_id, kind)` bit pattern on the cold path after `KIND_SLOT_LUT` misses.
+#[inline(always)]
+pub(crate) const fn unpack_tagged_kind(bits: u32) -> Option<Kind> {
+    if (bits & SPATIAL_PARAMS_MASK) == SPATIAL_PARAMS_TAG && (bits & SPATIAL_ID_PAYLOAD_MASK) != 0 {
+        Kind::from_u8((bits & 0xF) as u8)
+    } else {
+        None
+    }
+}
+
+/// Extracts the `spatial_id` tagged into `Instance::params[1]` (`0` when untagged or when `v` does
+/// not carry a valid tagged [`Kind`]).
+#[inline(always)]
+pub const fn unpack_spatial_id(v: f32) -> u16 {
+    let bits = v.to_bits();
+    if unpack_tagged_kind(bits).is_some() {
+        ((bits >> 4) & 0xFFFF) as u16
+    } else {
+        0
+    }
+}
 
 /// Maximum number of entries in a frame's GPU spatial table (slot `0` = identity; slots `1..=255`
 /// active).
@@ -65,6 +110,43 @@ impl SpatialNode {
         clip: NO_CLIP,
         fade: [0; 4],
     };
+
+    /// Returns [`Self::meta`] with bits `0..=4` (`HAS_FADE`, `HAS_ROUND_CLIP`, `HAS_OPACITY`,
+    /// `FRAC_OFFSET`, `FRAC_CLIP`) ORed with the flags derived directly from `self`'s fields,
+    /// preserving `SPATIAL_FLAG_EXEMPT_FADE` (bit 5) and `fade_parent` (bits `8..=15`).
+    #[inline]
+    pub fn effective_meta(self) -> u32 {
+        const PRESERVE: u32 = SPATIAL_FLAG_HAS_FADE
+            | SPATIAL_FLAG_HAS_ROUND_CLIP
+            | SPATIAL_FLAG_HAS_OPACITY
+            | SPATIAL_FLAG_FRAC_OFFSET
+            | SPATIAL_FLAG_FRAC_CLIP
+            | SPATIAL_FLAG_EXEMPT_FADE
+            | 0xFF00;
+        let mut m = self.meta & PRESERVE;
+        if (self.fade[0] | self.fade[1] | self.fade[2]) != 0 {
+            m |= SPATIAL_FLAG_HAS_FADE;
+        }
+        if self.fade[3] != 0 {
+            m |= SPATIAL_FLAG_HAS_ROUND_CLIP;
+        }
+        if self.opacity != 1.0 {
+            m |= SPATIAL_FLAG_HAS_OPACITY;
+        }
+        if !(self.offset[0].is_finite() && self.offset[0].fract() == 0.0)
+            || !(self.offset[1].is_finite() && self.offset[1].fract() == 0.0)
+        {
+            m |= SPATIAL_FLAG_FRAC_OFFSET;
+        }
+        if self
+            .clip
+            .iter()
+            .any(|&e| !e.is_finite() || e.fract() != 0.0)
+        {
+            m |= SPATIAL_FLAG_FRAC_CLIP;
+        }
+        m
+    }
 }
 
 impl Default for SpatialNode {
@@ -135,5 +217,119 @@ mod tests {
             assert!(f < (1 << 8));
             seen |= f;
         }
+    }
+
+    #[test]
+    fn pack_unpack_kind_spatial_round_trips_and_preserves_unknowns() {
+        assert_eq!(pack_kind_spatial(Kind::Rect, 1).to_bits(), 0x4B20_0010);
+        assert_eq!(pack_kind_spatial(Kind::Glyph, 255).to_bits(), 0x4B20_0FF2);
+        assert_eq!(
+            pack_kind_spatial(Kind::BackdropBlur, u16::MAX).to_bits(),
+            0x4B2F_FFFD
+        );
+
+        for k in 0..Kind::COUNT as u8 {
+            let kind = Kind::from_u8(k).expect("dense kind");
+            let plain = pack_kind_spatial(kind, 0);
+            assert_eq!(plain.to_bits(), kind.as_f32().to_bits());
+            assert_eq!(Kind::from_f32(plain), Some(kind));
+            assert_eq!(unpack_spatial_id(plain), 0);
+
+            for sid in [1u16, 2, 17, 255, 256, 1024, u16::MAX] {
+                let tagged = pack_kind_spatial(kind, sid);
+                assert!(tagged.is_finite());
+                assert_eq!(Kind::from_f32(tagged), Some(kind));
+                assert_eq!(unpack_spatial_id(tagged), sid);
+            }
+        }
+
+        for bad in [
+            99.0_f32,
+            -1.0,
+            14.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::from_bits(SPATIAL_PARAMS_TAG),
+            f32::from_bits(SPATIAL_PARAMS_TAG | (1 << 4) | 14),
+            f32::from_bits(SPATIAL_PARAMS_TAG | (1 << 4) | 15),
+        ] {
+            assert_eq!(Kind::from_f32(bad), None, "bad={:#010x}", bad.to_bits());
+            assert_eq!(unpack_spatial_id(bad), 0, "bad={:#010x}", bad.to_bits());
+        }
+    }
+
+    #[test]
+    fn instance_spatial_id_and_tagged_bounds_match_untagged() {
+        use crate::instance::Instance;
+
+        let mut rect = Instance {
+            rect: [10.0, 20.0, 100.0, 40.0],
+            params: [0.0, Kind::Rect.as_f32(), 0.0, 1.0],
+            uv: [4.0, 6.0, -40.0, 30.0],
+            clip: NO_CLIP,
+            ..Instance::zeroed()
+        };
+        let tagged_rect = rect.with_spatial_id(7);
+        assert_eq!(tagged_rect.kind(), Some(Kind::Rect));
+        assert_eq!(tagged_rect.spatial_id(), 7);
+        assert_eq!(tagged_rect.quad_bounds(), rect.quad_bounds());
+        assert_eq!(tagged_rect.layer_bounds(), rect.layer_bounds());
+        assert_eq!(
+            tagged_rect.pixel_bounds(200, 200),
+            rect.pixel_bounds(200, 200)
+        );
+        assert_eq!(
+            tagged_rect.with_spatial_id(0).params[1].to_bits(),
+            rect.params[1].to_bits()
+        );
+
+        let rot_glyph = Instance {
+            rect: [16.0, 24.0, 12.0, 20.0],
+            params: [0.5, Kind::Glyph.as_f32(), 0.0, 1.0],
+            clip: NO_CLIP,
+            ..Instance::zeroed()
+        };
+        let tagged_glyph = rot_glyph.with_spatial_id(42);
+        assert_eq!(tagged_glyph.quad_bounds(), rot_glyph.quad_bounds());
+        assert_eq!(tagged_glyph.layer_bounds(), rot_glyph.layer_bounds());
+        assert_eq!(
+            tagged_glyph.pixel_bounds(200, 200),
+            rot_glyph.pixel_bounds(200, 200)
+        );
+
+        rect.params[1] = 99.0;
+        let still_bad = rect.with_spatial_id(3);
+        assert_eq!(still_bad.params[1].to_bits(), 99.0_f32.to_bits());
+        assert_eq!(still_bad.kind(), None);
+        assert_eq!(still_bad.spatial_id(), 0);
+        assert_eq!(still_bad.quad_bounds(), None);
+    }
+
+    #[test]
+    fn effective_meta_derives_flags_and_preserves_parent() {
+        assert_eq!(SpatialNode::IDENTITY.effective_meta(), 0);
+        let node = SpatialNode {
+            offset: [10.25, -4.0],
+            opacity: 0.5,
+            meta: SPATIAL_FLAG_EXEMPT_FADE | (3 << 8),
+            clip: [1.5, 0.0, 100.0, 80.0],
+            fade: [0x4000, 0, 0, 0x4100_0000],
+        };
+        assert_eq!(
+            node.effective_meta(),
+            SPATIAL_FLAG_HAS_FADE
+                | SPATIAL_FLAG_HAS_ROUND_CLIP
+                | SPATIAL_FLAG_HAS_OPACITY
+                | SPATIAL_FLAG_FRAC_OFFSET
+                | SPATIAL_FLAG_FRAC_CLIP
+                | SPATIAL_FLAG_EXEMPT_FADE
+                | (3 << 8),
+        );
+        let nan_clip = SpatialNode {
+            clip: [f32::NAN, 0.0, 10.0, 10.0],
+            ..SpatialNode::IDENTITY
+        };
+        assert_ne!(nan_clip.effective_meta() & SPATIAL_FLAG_FRAC_CLIP, 0);
     }
 }

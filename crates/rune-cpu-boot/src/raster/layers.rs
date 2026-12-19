@@ -73,7 +73,7 @@ impl Painter<'_, '_> {
         if r[2] <= r[0] || r[3] <= r[1] { return; }
         let mode = l.blend_mode;
         let begin = &self.scene.instances[l.begin as usize];
-        let clip = Clip::of_stops(begin, begin.layer_fade_stops().unwrap_or(self.scene.fade_stops));
+        let clip = Clip::of_spatial(self.scene.spatial_nodes, begin.spatial_id(), begin, begin.layer_fade_stops().unwrap_or(self.scene.fade_stops));
         let opacity = unit_opacity(begin.fill[3]);
         if opacity <= 0.0 && mode.preserves_transparent_source() { return; }
         let segs = self.segments(r, None, &clip);
@@ -156,7 +156,7 @@ impl Painter<'_, '_> {
         let begin = &self.scene.instances[l.begin as usize];
         let [rx0, ry0, rw, rh] = begin.rect;
         if rw <= 0.0 || rh <= 0.0 || entry.width == 0 || entry.height == 0 { return; }
-        let clip = Clip::of_stops(begin, begin.layer_fade_stops().unwrap_or(self.scene.fade_stops));
+        let clip = Clip::of_spatial(self.scene.spatial_nodes, begin.spatial_id(), begin, begin.layer_fade_stops().unwrap_or(self.scene.fade_stops));
         let opacity = unit_opacity(begin.fill[3]);
         if opacity <= 0.0 { return; }
         let src_w = entry.width as usize;
@@ -262,7 +262,7 @@ impl Painter<'_, '_> {
         let Some(Some(layer)) = self.effect_layers.get(plan) else { return };
         let l = self.bins.layers[plan];
         let begin = &self.scene.instances[l.begin as usize];
-        let clip = Clip::of_stops(begin, begin.layer_fade_stops().unwrap_or(self.scene.fade_stops));
+        let clip = Clip::of_spatial(self.scene.spatial_nodes, begin.spatial_id(), begin, begin.layer_fade_stops().unwrap_or(self.scene.fade_stops));
         let opacity = unit_opacity(begin.fill[3]);
         if opacity <= 0.0 { return; }
         let mode = l.blend_mode;

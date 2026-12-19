@@ -1,7 +1,7 @@
 //! `clip.wgsl` on the CPU: soft-edge fade ramps, custom fade stops, and rounded clip alpha.
 
 use super::{clamp01, sd_rounded};
-use rune_paint::{Instance, unpack_clip_radii};
+use rune_paint::{Instance, MAX_SPATIAL_NODES, SpatialNode, unpack_clip_radii};
 
 /// `ramp`.
 fn ramp(d: f32, fade: f32) -> f32 {
@@ -46,6 +46,17 @@ fn ramp_stops(d: f32, fade: f32, ts: [f32; 4], ys: [f32; 4]) -> f32 {
     1.0
 }
 
+/// Up to 4 nested window-space spatial node clip/fade masks plus cumulative node opacity,
+/// matching `eval_spatial` in `shader.wgsl`.
+#[derive(Clone, Copy)]
+struct SpatialMask {
+    clips: [[f32; 4]; 4],
+    fades: [[u32; 4]; 4],
+    len: u8,
+    opacity: f32,
+    stops: [f32; 2],
+}
+
 /// An instance's clip, decoded once: `clip_alpha_stops`'s inputs.
 #[derive(Clone, Copy)]
 pub(crate) struct Clip {
@@ -57,6 +68,7 @@ pub(crate) struct Clip {
     ts: [f32; 4],
     ys: [f32; 4],
     pub radii: Option<[f32; 4]>,
+    spatial: Option<SpatialMask>,
 }
 
 impl Clip {
@@ -67,10 +79,56 @@ impl Clip {
 
     #[inline]
     pub(crate) fn of_stops(i: &Instance, stops: [f32; 2]) -> Clip {
-        let f = i.fade;
+        Self::from_raw(i.clip, i.fade, stops)
+    }
+
+    #[inline]
+    pub(crate) fn of_spatial(
+        nodes: &[SpatialNode],
+        sid: u16,
+        i: &Instance,
+        stops: [f32; 2],
+    ) -> Clip {
+        let mut clip = Self::from_raw(i.clip, i.fade, stops);
+        if sid == 0 || usize::from(sid) >= MAX_SPATIAL_NODES {
+            return clip;
+        }
+        let sn0 = crate::spatial_node_at(nodes, sid);
+        let mut clips = [[0.0; 4]; 4];
+        let mut fades = [[0; 4]; 4];
+        let mut len = 0u8;
+        let mut cur = sid;
+        while (len as usize) < 4 {
+            let sn = crate::spatial_node_at(nodes, cur);
+            clips[len as usize] = sn.clip;
+            fades[len as usize] = sn.fade;
+            len += 1;
+            let parent = ((sn.meta >> 8) & 0xFF) as u16;
+            if parent == 0 {
+                break;
+            }
+            cur = parent;
+        }
+        clip.spatial = Some(SpatialMask {
+            clips,
+            fades,
+            len,
+            opacity: sn0.opacity,
+            stops,
+        });
+        clip
+    }
+
+    #[inline]
+    pub(crate) const fn has_spatial(&self) -> bool {
+        self.spatial.is_some()
+    }
+
+    #[inline]
+    fn from_raw(rect: [f32; 4], f: [u32; 4], stops: [f32; 2]) -> Clip {
         if f == [0; 4] {
             return Clip {
-                rect: i.clip,
+                rect,
                 plain: true,
                 fade: [0.0; 4],
                 offset: [0.0; 4],
@@ -78,6 +136,7 @@ impl Clip {
                 ts: [0.0, 0.0, 0.0, 1.0],
                 ys: [0.0, 0.0, 0.0, 1.0],
                 radii: None,
+                spatial: None,
             };
         }
         let half = |w: u32, hi: bool| {
@@ -104,7 +163,7 @@ impl Clip {
             ([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0])
         };
         Clip {
-            rect: i.clip,
+            rect,
             plain: false,
             fade: [
                 half(f[0], false),
@@ -117,6 +176,7 @@ impl Clip {
             ts,
             ys,
             radii: (f[3] != 0).then(|| unpack_clip_radii(f[3])),
+            spatial: None,
         }
     }
 
@@ -140,9 +200,42 @@ impl Clip {
         }
     }
 
-    /// `clip_alpha_stops`.
+    /// `clip_alpha_stops` combined with any attached spatial node clip/fade chain and opacity.
     #[inline]
     pub(crate) fn alpha(&self, p: [f32; 2]) -> f32 {
+        let a = self.alpha_local(p);
+        let Some(sp) = self.spatial else {
+            return a;
+        };
+        if a <= 0.0 {
+            return 0.0;
+        }
+        let mut sa = sp.opacity;
+        if sa <= 0.0 || sa.is_nan() {
+            return 0.0;
+        }
+        for k in 0..usize::from(sp.len) {
+            let c = sp.clips[k];
+            let f = sp.fades[k];
+            if f != [0; 4] {
+                sa *= Self::from_raw(c, f, sp.stops).alpha_local(p);
+            } else if c[2] > c[0] && c[3] > c[1] {
+                sa *= clamp01(p[0] - c[0] + 0.5)
+                    * clamp01(p[1] - c[1] + 0.5)
+                    * clamp01(c[2] - p[0] + 0.5)
+                    * clamp01(c[3] - p[1] + 0.5);
+            } else {
+                return 0.0;
+            }
+            if sa <= 0.0 || sa.is_nan() {
+                return 0.0;
+            }
+        }
+        a * sa
+    }
+
+    #[inline]
+    fn alpha_local(&self, p: [f32; 2]) -> f32 {
         let c = self.rect;
         if !(c[2] > c[0] && c[3] > c[1]) {
             return 0.0;

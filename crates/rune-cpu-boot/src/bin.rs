@@ -9,7 +9,8 @@ use super::Scene;
 use super::cache::{CacheKey, CacheRef, LayerCache, MAX_LAYER_COORD};
 use super::shade::{Clip, has_sides, is_slanted, sides_inner};
 use rune_paint::{
-    Instance, Kind, NO_CLIP, corner_extent, is_scissor_clip, shader_consts, unpack_u64_f32,
+    Instance, Kind, NO_CLIP, SpatialNode, corner_extent, is_scissor_clip, shader_consts,
+    unpack_u64_f32,
 };
 
 mod bounds;
@@ -211,14 +212,14 @@ fn plan_layers_into(
     plans: &mut Vec<Layer>, scope: &mut FxHashMap<u32, u32>, open: &mut Vec<OpenLayer>,
 ) {
     let mut marks = Vec::new();
-    plan_layers_inner(instances, viewport, plans, open, &mut marks);
+    plan_layers_inner(instances, &[SpatialNode::IDENTITY], viewport, plans, open, &mut marks);
     scope.clear();
     scope.extend(marks);
 }
 
 #[inline(never)]
 fn plan_layers_inner(
-    instances: &[Instance], viewport: (u32, u32),
+    instances: &[Instance], spatial_nodes: &[SpatialNode], viewport: (u32, u32),
     plans: &mut Vec<Layer>, open: &mut Vec<OpenLayer>, marks: &mut Vec<(u32, u32)>,
 ) {
     // `free`: the scope is turned or inside one that is, so the window doesn't bound its
@@ -357,7 +358,7 @@ fn plan_layers_inner(
         }
         _ => if let Some(o) = open.last_mut() {
             if o.cache { continue; }
-            let (x0, y0, x1, y1) = i.layer_bounds_non_scope();
+            let (x0, y0, x1, y1) = if i.spatial_id() != 0 { bounds::spatial_layer_bounds(spatial_nodes, i) } else { i.layer_bounds_non_scope() };
             union(&mut o.edges, x0, y0, x1, y1);
         }
         }
@@ -430,8 +431,12 @@ impl Bins {
         let tiles = (cols * rows) as usize;
         self.cols = cols;
         self.rows = rows;
-        plan_layers_inner(scene.instances, (w, h), &mut self.layers, &mut scratch.open, &mut self.scope.0);
-        detect_inline_cutouts(scene.instances, &mut self.layers, &mut self.inline_cutouts);
+        plan_layers_inner(scene.instances, scene.spatial_nodes, (w, h), &mut self.layers, &mut scratch.open, &mut self.scope.0);
+        if scene.has_active_spatial_nodes() {
+            self.inline_cutouts.clear();
+        } else {
+            detect_inline_cutouts(scene.instances, &mut self.layers, &mut self.inline_cutouts);
+        }
         let layer_has_effect = bounds::mark_cpu_effect_layers(scene, &mut self.layers);
         let wide = match cache {
             Some((layer_cache, stamps, wide)) => {
@@ -542,6 +547,7 @@ impl Bins {
         for &n_u32 in &scratch.full_tile {
             let n = n_u32 as usize;
             let i = &scene.instances[n];
+            if i.spatial_id() != 0 { continue; }
             let b = self.bounds[n];
             if let Some(solid) = opaque_box_for(i, scene.cpu_effects) {
                 let clip = Clip::of(i);
@@ -618,11 +624,15 @@ fn non_scope_bounds(scene: &Scene<'_>, idx: usize, i: &Instance, w: i32, h: i32,
     if scene.cpu_effects && i.kind() == Some(Kind::Effect) {
         return bounds::effect_slot_bounds(scene, idx as u32, (w as u32, h as u32), inside);
     }
-    let b = pixel_bounds(i, w, h);
-    let b = if b[2] == 0 && let Some(fb) = i.effect_fallback_rect() {
-        fb.pixel_bounds(w, h)
+    let b = if i.spatial_id() != 0 {
+        bounds::spatial_pixel_bounds(scene, i, w, h)
     } else {
-        b
+        let b = pixel_bounds(i, w, h);
+        if b[2] == 0 && let Some(fb) = i.effect_fallback_rect() {
+            fb.pixel_bounds(w, h)
+        } else {
+            b
+        }
     };
     inside.map_or(b, |o| cut(b, o))
 }
@@ -717,6 +727,7 @@ pub(super) fn intersect(a: (f32, f32), b: (f32, f32)) -> (f32, f32) {
 
 /// Where on row `y` the clip is whole (`clip_alpha` is 1).
 pub(super) fn clip_span(clip: &Clip, y: f32) -> (f32, f32) {
+    if clip.has_spatial() { return EMPTY; }
     let c = clip.rect;
     if !(c[2] > c[0] && c[3] > c[1]) { return EMPTY; }
     let inset = clip.inset();
@@ -736,6 +747,7 @@ pub(super) fn clip_span(clip: &Clip, y: f32) -> (f32, f32) {
 /// including top/bottom `ScrollFade` strips (with `row_alpha = clip.vertical_alpha(y)`).
 #[inline]
 pub(super) fn clip_row_span(clip: &Clip, y: f32) -> ((f32, f32), f32) {
+    if clip.has_spatial() { return (EMPTY, 0.0); }
     let c = clip.rect;
     if !(c[2] > c[0] && c[3] > c[1]) {
         return (EMPTY, 0.0);
@@ -765,6 +777,9 @@ pub(super) fn opaque_box(i: &Instance) -> Option<Solid> {
 /// packed fallback never culls backdrop pixels underneath an active CPU effect hook.
 #[inline]
 pub(super) fn opaque_box_for(i: &Instance, cpu_effects: bool) -> Option<Solid> {
+    if i.spatial_id() != 0 {
+        return None;
+    }
     if i.kind() == Some(Kind::Rect) {
         return (i.fill[3] >= 1.0).then(|| interior(i)).flatten();
     }

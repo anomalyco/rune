@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use rune_staging::{GrowBuffer, Staging};
 
 use super::{GlyphPackStats, RunKind, set_pipeline_preserving_style_block};
-use crate::{Instance, KIND_RECT, KIND_SHADOW, pass};
+use crate::{Instance, Kind, pack_kind_spatial, pass};
 
 /// Lowers one `Kind::Shadow` instance into an outset, feathered `Kind::Rect` compatible with
 /// `rect_fast.wgsl`.
@@ -59,7 +59,7 @@ pub(crate) fn lower_shadow_to_rect(inst: &Instance) -> Instance {
         radii,
         fill: inst.fill,
         border: [0.0; 4],
-        params: [0.0, KIND_RECT, feather, 1.0],
+        params: [0.0, pack_kind_spatial(Kind::Rect, inst.spatial_id()), feather, 1.0],
         uv,
         clip: inst.clip,
         fade: [0; 4],
@@ -120,8 +120,7 @@ pub(crate) fn sync_slot(
     staging: &Staging,
     instances: &[Instance],
 ) {
-    let shadow_bits = KIND_SHADOW.to_bits();
-    let has_any = instances.iter().any(|i| i.params[1].to_bits() == shadow_bits);
+    let has_any = instances.iter().any(|i| i.kind() == Some(Kind::Shadow));
     if !has_any {
         if let Some(fs) = slot.as_mut() {
             fs.slots.clear();
@@ -135,7 +134,7 @@ pub(crate) fn sync_slot(
     fs.slots.clear();
     fs.lowered.clear();
     for (idx, inst) in instances.iter().enumerate() {
-        if inst.params[1].to_bits() == shadow_bits
+        if inst.kind() == Some(Kind::Shadow)
             && let Ok(slot_idx) = u32::try_from(idx)
         {
             fs.slots.push(slot_idx);

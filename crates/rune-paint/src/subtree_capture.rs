@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 
 pub use crate::ResidentTileEntry;
 use crate::{
-    BackdropFilterDraw, EffectBackdropDraw, Instance, KIND_IMAGE, LayerDropShadowDraw,
+    BackdropFilterDraw, EffectBackdropDraw, Instance, Kind, LayerDropShadowDraw,
     LayerMaskDraw, LayerMotionBlurDraw, LayerScrollFadeBlurDraw, MAX_SHADER_TEXTURES, NO_CLIP,
     ShaderPending, ShaderSpec, shader_consts,
 };
@@ -636,7 +636,9 @@ fn is_whole_finite(v: f32) -> bool {
 /// sampling yields the same colour as 4-tap bilinear sampling at every half-integer pixel centre.
 #[inline]
 pub fn is_unit_aligned_image(inst: &Instance) -> bool {
-    if inst.params[1] != KIND_IMAGE
+    // Spatial-tagged images may move by a fractional `SpatialNode::offset` without re-uploading
+    // the wide instance buffer, so keep them on linear filtering rather than baking `NEAREST`.
+    if inst.kind() != Some(Kind::Image) || inst.spatial_id() != 0
         || !(0.0..=MAX_IMAGE_FLAGS).contains(&inst.params[2])
         || !(0.0..=MAX_WRAP_PARAM).contains(&inst.params[3])
     {

@@ -6,6 +6,7 @@
 
 use crate::instance::{Instance, KIND_GLYPH, KIND_SLOT_LUT, Kind, kind_slot};
 use crate::shader_consts;
+use crate::spatial::unpack_tagged_kind;
 
 /// Sentinel index for `None` (invalid `params[1]` with `<= 11.5` or NaN) in the 15-entry `Kind`
 /// tables. Every `None` entry inside `KIND_SLOT_LUT[0..30]` sits at `slot <= 23` (`<= 7.5`),
@@ -28,7 +29,10 @@ const fn kind_index_nonzero(bits: u32) -> usize {
     if slot < KIND_SLOT_LUT.len() as u32 {
         kind_slot_index(slot)
     } else {
-        KIND_NONE
+        match unpack_tagged_kind(bits) {
+            Some(kind) => kind.as_u8() as usize,
+            None => KIND_NONE,
+        }
     }
 }
 
@@ -415,6 +419,14 @@ impl Instance {
         let slot = kind_slot(bits);
         let k = if slot < KIND_SLOT_LUT.len() as u32 {
             kind_slot_index(slot)
+        } else if let Some(kind) = unpack_tagged_kind(bits) {
+            if kind == Kind::Rect {
+                return Some(self.rect_bounds::<DAMAGE>());
+            }
+            if kind == Kind::Glyph {
+                return Some(self.glyph_bounds(glyph_rot_pad));
+            }
+            kind.as_u8() as usize
         } else if bits_gt_uber_max(bits) {
             return None;
         } else {
@@ -569,17 +581,23 @@ impl Instance {
             fast
         } else {
             let k = kind_index_nonzero(bits);
-            let p2 = if k == Kind::Effect.as_u8() as usize {
-                self.params[2].max(0.0)
+            if k == Kind::Glyph.as_u8() as usize {
+                self.glyph_bounds(0.0)
+            } else if k == Kind::Rect.as_u8() as usize {
+                self.rect_bounds::<true>()
             } else {
-                self.params[2]
-            };
-            let grow = Self::grow_from(&LAYER_GROW, k, p2);
-            let (lo0, lo1, hi0, hi1) = Self::expanded_rect::<true>(self.rect, grow);
-            if k == Kind::Shadow.as_u8() as usize && self.uv[2] < 0.0 {
-                clamp_band(self.rect, self.uv, lo0, lo1, hi0, hi1)
-            } else {
-                (lo0, lo1, hi0, hi1)
+                let p2 = if k == Kind::Effect.as_u8() as usize {
+                    self.params[2].max(0.0)
+                } else {
+                    self.params[2]
+                };
+                let grow = Self::grow_from(&LAYER_GROW, k, p2);
+                let (lo0, lo1, hi0, hi1) = Self::expanded_rect::<true>(self.rect, grow);
+                if k == Kind::Shadow.as_u8() as usize && self.uv[2] < 0.0 {
+                    clamp_band(self.rect, self.uv, lo0, lo1, hi0, hi1)
+                } else {
+                    (lo0, lo1, hi0, hi1)
+                }
             }
         };
         let c = self.clip;

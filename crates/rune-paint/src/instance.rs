@@ -165,7 +165,7 @@ impl Kind {
         if slot < KIND_SLOT_LUT.len() as u32 {
             KIND_SLOT_LUT[slot as usize]
         } else {
-            None
+            crate::spatial::unpack_tagged_kind(bits)
         }
     }
 }
@@ -398,6 +398,24 @@ impl Instance {
     #[inline(always)]
     pub const fn kind(&self) -> Option<Kind> {
         Kind::from_f32(self.params[1])
+    }
+
+    /// Returns the `spatial_id` tagged into `params[1]` (`0` for the identity spatial node).
+    #[inline(always)]
+    pub const fn spatial_id(&self) -> u16 {
+        crate::spatial::unpack_spatial_id(self.params[1])
+    }
+
+    /// Returns a copy of this instance tagged with `spatial_id` in `params[1]`.
+    ///
+    /// Keeps `spatial_id == 0` bit-identical to `kind.as_f32()`, and leaves `params[1]` unchanged
+    /// when `self.kind()` is `None`.
+    #[inline(always)]
+    pub const fn with_spatial_id(mut self, spatial_id: u16) -> Self {
+        if let Some(kind) = self.kind() {
+            self.params[1] = crate::spatial::pack_kind_spatial(kind, spatial_id);
+        }
+        self
     }
 
     /// Rounded clipping shares the packed fade ABI across primitives and layer composites.

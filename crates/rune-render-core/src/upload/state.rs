@@ -171,6 +171,11 @@ pub struct Uploads {
     /// `Support::MasksOnly` across every `prepare*`, `upload_images`, and `attach_text` call
     /// while a CPU painter still shares the runtime's atlases during Windows CPU-to-GPU handover.
     pub retain_cpu_for_handover: bool,
+    /// Lazily boxed CPU shadow and dirty-slot tracker for `Renderer::spatial_buf` (binding 7).
+    pub(crate) spatial: Option<Box<SpatialUploadState>>,
+    /// Cumulative bytes staged into `Renderer::spatial_buf` across `set_spatial_nodes` calls.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub spatial_write_bytes: u64,
     /// Test-only override forcing `Globals.pad.x = 0.0` so shaders take the non-plain-view path.
     #[cfg(any(test, feature = "test-hooks"))]
     pub disable_plain_image_view: bool,
@@ -244,6 +249,9 @@ impl Default for Uploads {
             block_images: compressed::BlockImageState::default(),
             pinned_budget_atlases: head_control::PinnedBudgetAtlases::default(),
             retain_cpu_for_handover: false,
+            spatial: None,
+            #[cfg(any(test, feature = "test-hooks"))]
+            spatial_write_bytes: 0,
             #[cfg(any(test, feature = "test-hooks"))]
             disable_plain_image_view: false,
         }
@@ -380,7 +388,8 @@ impl Uploads {
                     * std::mem::size_of::<std::ops::Range<u32>>()
                 + self.run_bounds.capacity() * std::mem::size_of::<draw::runs::RunBound>()
                 + self.block_flags.capacity()
-                + self.next_patched.capacity() * std::mem::size_of::<u32>();
+                + self.next_patched.capacity() * std::mem::size_of::<u32>()
+                + usize::from(self.spatial.is_some()) * std::mem::size_of::<SpatialUploadState>();
             self.gauge.set(self.baseline.heap_bytes() + scratch + self.occlusion.heap_bytes());
         }
     }

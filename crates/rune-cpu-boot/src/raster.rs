@@ -421,40 +421,53 @@ impl Painter<'_, '_> {
 
     /// Draws instance `n` over pixels `r` (inside its bounds and this tile).
     fn draw(&mut self, n: u32, r: [u32; 4]) {
-        let i = &self.scene.instances[n as usize];
+        let raw = &self.scene.instances[n as usize];
         self.n = n;
-        match i.kind() {
-            Some(Kind::Layer) => self.open(n),
-            Some(Kind::LayerEnd) => match self.bins.scope.get(&n).copied() {
-                Some(p) if self.bins.layers[p as usize].turn.is_some() => self.turned(p as usize, r),
-                Some(p) if self.bins.layers[p as usize].cpu_effect => self.cpu_effect_layer(p as usize, r),
-                Some(p) if self.bins.layers[p as usize].cache_ref.is_some() => self.cached_layer(p as usize, r),
-                Some(p) if matches!(self.bins.layers[p as usize].show, super::bin::Show::InlineCutout(_)) => self.inline_cutout(p as usize, r),
-                _ => self.close(i, r),
-            },
-            Some(Kind::Glyph) => { let clip = Clip::of_stops(i, self.scene.fade_stops); self.glyph(i, r, &clip); }
-            Some(Kind::Image) => { let clip = Clip::of_stops(i, self.scene.fade_stops); self.image(i, r, &clip); }
-            Some(kind @ (Kind::Rect | Kind::Gradient)) => { let clip = Clip::of_stops(i, self.scene.fade_stops); self.shaded(i, kind, r, &clip, interior(i)); }
-            Some(Kind::Shadow) => { let clip = Clip::of_stops(i, self.scene.fade_stops); self.shadow(i, r, &clip); }
-            Some(Kind::Radial) => {
-                let clip = Clip::of_stops(i, self.scene.fade_stops);
-                let solid = (i.uv[2] != 0.0 || i.uv[3] == 0.0).then(|| Solid {
+        let Some(kind) = raw.kind() else { return };
+        match kind {
+            Kind::Layer => { self.open(n); return; }
+            Kind::LayerEnd => {
+                match self.bins.scope.get(&n).copied() {
+                    Some(p) if self.bins.layers[p as usize].turn.is_some() => self.turned(p as usize, r),
+                    Some(p) if self.bins.layers[p as usize].cpu_effect => self.cpu_effect_layer(p as usize, r),
+                    Some(p) if self.bins.layers[p as usize].cache_ref.is_some() => self.cached_layer(p as usize, r),
+                    Some(p) if matches!(self.bins.layers[p as usize].show, super::bin::Show::InlineCutout(_)) => self.inline_cutout(p as usize, r),
+                    _ => self.close(raw, r),
+                }
+                return;
+            }
+            _ => {}
+        }
+        let sid = raw.spatial_id();
+        let mut shifted;
+        let i = if sid != 0 {
+            let sn = self.scene.spatial_node(sid);
+            if sn.opacity <= 0.0 || sn.opacity.is_nan() {
+                return;
+            }
+            shifted = *raw;
+            shifted.translate(sn.offset[0], sn.offset[1]);
+            &shifted
+        } else {
+            raw
+        };
+        let clip = Clip::of_spatial(self.scene.spatial_nodes, sid, i, self.scene.fade_stops);
+        match kind {
+            Kind::Glyph => self.glyph(i, r, &clip),
+            Kind::Image => self.image(i, r, &clip),
+            kind @ (Kind::Rect | Kind::Gradient) => self.shaded(i, kind, r, &clip, (sid == 0).then(|| interior(i)).flatten()),
+            Kind::Shadow => self.shadow(i, r, &clip),
+            Kind::Radial => {
+                let solid = (sid == 0 && (i.uv[2] != 0.0 || i.uv[3] == 0.0)).then(|| Solid {
                     edges: [i.rect[0], i.rect[1], i.rect[0] + i.rect[2], i.rect[1] + i.rect[3]],
                     radii: i.radii,
                     inset: i.params[2].max(shader_consts::SOFT_MIN),
                 });
                 self.shaded(i, Kind::Radial, r, &clip, solid);
             }
-            Some(Kind::Segment) => {
-                let clip = Clip::of_stops(i, self.scene.fade_stops);
-                self.segment(i, r, &clip);
-            }
-            Some(Kind::Triangle) => {
-                let clip = Clip::of_stops(i, self.scene.fade_stops);
-                self.triangle(i, r, &clip);
-            }
-            Some(Kind::Inset) => {
-                let clip = Clip::of_stops(i, self.scene.fade_stops);
+            Kind::Segment => self.segment(i, r, &clip),
+            Kind::Triangle => self.triangle(i, r, &clip),
+            Kind::Inset => {
                 if i.params[2] >= shader_consts::INSET_SHARP_SIGMA
                     && i.params[2].is_finite()
                     && i.params[0].is_finite()
@@ -466,22 +479,21 @@ impl Painter<'_, '_> {
                     self.inset_sharp(i, r, &clip);
                 }
             }
-            Some(Kind::Dashed) => {
-                let clip = Clip::of_stops(i, self.scene.fade_stops);
+            Kind::Dashed => {
                 if i.uv[3] > 0.5 {
                     self.shaded(i, Kind::Dashed, r, &clip, None);
                 } else {
                     self.dashed(i, r, &clip);
                 }
             }
-            Some(Kind::BackdropBlur) => { let clip = Clip::of_stops(i, self.scene.fade_stops); self.backdrop(i, r, &clip); }
-            Some(Kind::Effect) => {
+            Kind::BackdropBlur => self.backdrop(i, r, &clip),
+            Kind::Effect => {
                 if !self.scene.cpu_effects && let Some(fb) = i.effect_fallback_rect() {
-                    let clip = Clip::of_stops(&fb, self.scene.fade_stops);
-                    self.shaded(&fb, Kind::Rect, r, &clip, interior(&fb));
+                    let fb_clip = Clip::of_spatial(self.scene.spatial_nodes, sid, &fb, self.scene.fade_stops);
+                    self.shaded(&fb, Kind::Rect, r, &fb_clip, (sid == 0).then(|| interior(&fb)).flatten());
                 }
             }
-            None => {}
+            Kind::Layer | Kind::LayerEnd => unreachable!(),
         }
     }
 

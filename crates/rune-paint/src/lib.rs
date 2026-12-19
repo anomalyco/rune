@@ -78,7 +78,8 @@ pub use shader_spec::{
 pub use spatial::{
     MAX_SPATIAL_NODES, SPATIAL_FLAG_EXEMPT_FADE, SPATIAL_FLAG_FRAC_CLIP, SPATIAL_FLAG_FRAC_OFFSET,
     SPATIAL_FLAG_HAS_FADE, SPATIAL_FLAG_HAS_OPACITY, SPATIAL_FLAG_HAS_ROUND_CLIP,
-    SPATIAL_TABLE_BYTES, SpatialNode,
+    SPATIAL_PARAMS_MASK, SPATIAL_PARAMS_TAG, SPATIAL_TABLE_BYTES, SpatialNode, pack_kind_spatial,
+    unpack_spatial_id,
 };
 pub use subtree_capture::{
     CACHE_TILE_SIZE, ElementShaderDraw, ElementShaderTexture, LAYER_SHADER_PARAM, LCD_MEAN_EPSILON,

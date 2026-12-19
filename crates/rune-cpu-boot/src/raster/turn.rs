@@ -118,7 +118,7 @@ impl Painter<'_, '_> {
         if opacity <= 0.0 && skip_zero { return; }
         let (Some(w), Some(h)) = (t.target[2].checked_sub(t.target[0]), t.target[3].checked_sub(t.target[1])) else { return };
         if w <= 0 || h <= 0 { return; }
-        let clip = Clip::of_stops(begin, begin.layer_fade_stops().unwrap_or(self.scene.fade_stops));
+        let clip = Clip::of_spatial(self.scene.spatial_nodes, begin.spatial_id(), begin, begin.layer_fade_stops().unwrap_or(self.scene.fade_stops));
         let ([c, s], pivot) = (turn.cs, turn.pivot);
         let texel = |x: i32, y: i32| -> [f32; 4] {
             if x < 0 || y < 0 || x >= w || y >= h { return [0.0; 4]; }

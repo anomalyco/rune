@@ -16,7 +16,20 @@ struct Globals {
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
+struct SpatialNode {
+    offset: vec2<f32>,
+    opacity: f32,
+    meta: u32,
+    clip: vec4<f32>,
+    fade: vec4<u32>,
+};
+
+struct SpatialTable {
+    nodes: array<SpatialNode, 256>,
+};
+
 @group(0) @binding(3) var<uniform> projection: vec4<f32>;
+@group(0) @binding(7) var<uniform> spatial: SpatialTable;
 
 struct In {
     @builtin(vertex_index) vi: u32,
@@ -46,21 +59,41 @@ struct Out {
 @vertex
 fn vs(i: In) -> Out {
     let corner = vec2<f32>(f32(i.vi & 1u), f32(i.vi >> 1u));
+    let pb = bitcast<u32>(i.params.y);
+    let has_sp = (pb & 0xFFF00000u) == 0x4B200000u && (pb & 0x000FFFF0u) != 0u;
+    let raw_sid = (pb >> 4u) & 0xFFFFu;
+    let sid = select(0u, raw_sid, has_sp && raw_sid < 256u);
+    var rect_xy = i.rect.xy;
+    var eff_clip = i.clip;
+    if (sid != 0u) {
+        let sn = spatial.nodes[sid];
+        rect_xy = rect_xy + sn.offset;
+        let shifted_clip = vec4<f32>(
+            select(i.clip.x, i.clip.x + sn.offset.x, abs(i.clip.x) < 1.0e6),
+            select(i.clip.y, i.clip.y + sn.offset.y, abs(i.clip.y) < 1.0e6),
+            select(i.clip.z, i.clip.z + sn.offset.x, abs(i.clip.z) < 1.0e6),
+            select(i.clip.w, i.clip.w + sn.offset.y, abs(i.clip.w) < 1.0e6),
+        );
+        eff_clip = vec4<f32>(max(shifted_clip.xy, sn.clip.xy), min(shifted_clip.zw, sn.clip.zw));
+        if (!(sn.opacity > 0.0)) {
+            eff_clip = vec4<f32>(0.0);
+        }
+    }
     let grow = 1.0 + i.params.z * 2.0;
-    var lo = i.rect.xy - vec2<f32>(grow);
+    var lo = rect_xy - vec2<f32>(grow);
     var hi = lo + (i.rect.zw + vec2<f32>(2.0 * grow));
     if (i.uv.z < 0.0) {
-        lo = max(lo, i.rect.xy + i.uv.xy);
-        hi = max(min(hi, i.rect.xy + vec2<f32>(-i.uv.z, i.uv.w)), lo);
+        lo = max(lo, rect_xy + i.uv.xy);
+        hi = max(min(hi, rect_xy + vec2<f32>(-i.uv.z, i.uv.w)), lo);
     }
-    let clip_finite = all((bitcast<vec4<u32>>(i.clip) & vec4<u32>(0x7F800000u)) < vec4<u32>(0x71000000u));
+    let clip_finite = all((bitcast<vec4<u32>>(eff_clip) & vec4<u32>(0x7F800000u)) < vec4<u32>(0x71000000u));
     let quad_finite = all((bitcast<vec4<u32>>(vec4<f32>(lo, hi)) & vec4<u32>(0x7F800000u)) < vec4<u32>(0x7F800000u));
     if (clip_finite && quad_finite) {
-        if (i.clip.z <= i.clip.x || i.clip.w <= i.clip.y) {
+        if (eff_clip.z <= eff_clip.x || eff_clip.w <= eff_clip.y) {
             hi = lo;
         } else {
-            lo = max(lo, i.clip.xy - vec2<f32>(1.0));
-            hi = min(hi, i.clip.zw + vec2<f32>(1.0));
+            lo = max(lo, eff_clip.xy - vec2<f32>(1.0));
+            hi = min(hi, eff_clip.zw + vec2<f32>(1.0));
             if (hi.x <= lo.x || hi.y <= lo.y) {
                 hi = lo;
             }
@@ -74,12 +107,12 @@ fn vs(i: In) -> Out {
     let shrink = select(0.0, 1.0, any(i.radii != vec4<f32>(0.0)));
     var o: Out;
     o.pos = vec4<f32>(local.x / size_px.x * 2.0 - 1.0, 1.0 - local.y / size_px.y * 2.0, 0.0, 1.0);
-    o.center_half = vec4<f32>(i.rect.xy + half, half);
+    o.center_half = vec4<f32>(rect_xy + half, half);
     o.radii = min(i.radii, vec4<f32>(min(half.x, half.y)));
     o.fill = i.fill;
     o.border = i.border;
     o.params = vec4<f32>(i.params.x, shrink, max(i.params.z, 0.5) * 2.0, clamp(i.params.w, 1e-6, 1.0));
-    o.clip = i.clip;
+    o.clip = eff_clip;
     return o;
 }
 

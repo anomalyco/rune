@@ -28,7 +28,7 @@ use super::classify::{
     COMPACT_GLYPH_BYTES, COMPACT_MAX_STYLES, COMPACT_STYLE_ENTRY_BYTES, GlyphStyleKey,
     classify_glyph_instance,
 };
-use crate::{Instance, KIND_GLYPH, KIND_LAYER, KIND_LAYER_END};
+use crate::{Instance, Kind};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use build::{CompactGlyphBuilding, WorkerDrain};
@@ -70,10 +70,6 @@ const _: () = {
     assert!(COMPACT_MAX_STYLES < EMPTY_SLOT as usize);
 };
 
-const KIND_GLYPH_BITS: u32 = KIND_GLYPH.to_bits();
-const KIND_LAYER_BITS: u32 = KIND_LAYER.to_bits();
-const KIND_LAYER_END_BITS: u32 = KIND_LAYER_END.to_bits();
-
 /// Packed `24 B` per-glyph vertex record for `glyph_compact.wgsl`'s `vs_glyph_compact`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -82,7 +78,9 @@ pub struct CompactGlyphInstance {
     pub rect: [f32; 4],
     /// Exact integer glyph-atlas texel origin `[u, v]` in `0..ATLAS_SIZE`.
     pub uv_origin: [u16; 2],
-    /// Style-table slot index (`0..COMPACT_MAX_STYLES`) into the active `4 KiB` uniform block.
+    /// Bits `0..8`: style-table slot index (`0..COMPACT_MAX_STYLES`) into the active `4 KiB`
+    /// uniform block; bits `8..24`: `spatial_id: u16` (`0` = identity, bit-identical to the
+    /// untagged style index).
     pub style_index: u32,
 }
 
@@ -313,8 +311,8 @@ fn has_compact_candidate(instances: &[Instance], lcd_only: bool) -> bool {
     let mut scope_has_cand = [false; plan::MAX_INLINE_LAYER_DEPTH];
     let mut run = 0usize;
     for inst in instances {
-        let bits = inst.params[1].to_bits();
-        let matches = bits == KIND_GLYPH_BITS
+        let kind = inst.kind();
+        let matches = kind == Some(Kind::Glyph)
             && non_inline_depth == 0
             && (!lcd_only
                 || (inst.radii[3] == 0.0
@@ -333,7 +331,7 @@ fn has_compact_candidate(instances: &[Instance], lcd_only: bool) -> bool {
             }
         } else {
             run = 0;
-            if bits == KIND_LAYER_BITS {
+            if kind == Some(Kind::Layer) {
                 if non_inline_depth > 0 {
                     non_inline_depth = non_inline_depth.saturating_add(1);
                 } else if inline_depth > 0 && !inst.layer_blend_mode().is_normal() {
@@ -348,7 +346,7 @@ fn has_compact_candidate(instances: &[Instance], lcd_only: bool) -> bool {
                 } else {
                     non_inline_depth = 1;
                 }
-            } else if bits == KIND_LAYER_END_BITS {
+            } else if kind == Some(Kind::LayerEnd) {
                 if non_inline_depth > 0 {
                     non_inline_depth -= 1;
                 } else if inline_depth > 0 {
@@ -385,8 +383,7 @@ pub fn has_compact_lcd_candidate(instances: &[Instance]) -> bool {
 /// (`Kind::Glyph` records and `Kind::Layer` / `Kind::LayerEnd` depth boundaries).
 #[inline]
 pub(crate) fn affects_compact_plan(inst: &Instance) -> bool {
-    let bits = inst.params[1].to_bits();
-    bits == KIND_GLYPH_BITS || bits == KIND_LAYER_BITS || bits == KIND_LAYER_END_BITS
+    matches!(inst.kind(), Some(Kind::Glyph | Kind::Layer | Kind::LayerEnd))
 }
 
 #[inline]
@@ -506,8 +503,8 @@ pub(super) fn scan_reclip_gap(
     let mut non_inline_depth = 0u32;
     let (mut run, mut run_page, mut run_lcd) = (0usize, 0u32, false);
     for inst in &instances[start..end] {
-        let bits = inst.params[1].to_bits();
-        if bits == KIND_LAYER_BITS {
+        let kind = inst.kind();
+        if kind == Some(Kind::Layer) {
             run = 0;
             if non_inline_depth > 0 {
                 non_inline_depth = non_inline_depth.saturating_add(1);
@@ -518,7 +515,7 @@ pub(super) fn scan_reclip_gap(
             } else {
                 non_inline_depth = 1;
             }
-        } else if bits == KIND_LAYER_END_BITS {
+        } else if kind == Some(Kind::LayerEnd) {
             run = 0;
             if non_inline_depth > 0 {
                 non_inline_depth -= 1;
@@ -526,7 +523,7 @@ pub(super) fn scan_reclip_gap(
                 *inline_depth = inline_depth.saturating_sub(1);
             }
         } else if non_inline_depth == 0
-            && bits == KIND_GLYPH_BITS
+            && kind == Some(Kind::Glyph)
             && let Some((_, is_lcd)) = classify_glyph_instance(inst, None).eligible_style(allow_lcd)
         {
             let page = inst.params[2] as u32;

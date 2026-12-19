@@ -5,13 +5,13 @@ use std::ops::Range;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use rune_paint::{EffectBackdropInput, Kind, slot_scissor};
+use rune_paint::{EffectBackdropInput, Instance, Kind, SpatialNode, slot_scissor};
 #[cfg(any(feature = "layer-effects", test))]
 use rune_paint::{LayerStep, plan_effect_backdrop_batches};
 
 use super::super::effect::{EffectMember, rect_tiles};
 use super::super::{Scene, backdrop, raster};
-use super::{Layer, Show, TOP, covers_any_full_tile, non_scope_bounds, region_tiles};
+use super::{Layer, Show, TOP, covers_any_full_tile, cut, non_scope_bounds, pixel_bounds, region_tiles};
 
 /// Minimum total visible non-scope instances across all runs before `pixel_bounds` fans out
 /// across pool workers.
@@ -656,4 +656,66 @@ fn plan_barriers(
         });
     }
     rune_core::sort::small_sort_unstable_by(barriers, barrier_at_lt);
+}
+/// Computes target-clipped pixel bounds for an instance carrying a non-zero `spatial_id`,
+/// translating a stack copy by `SpatialNode::offset` and intersecting with up to 4 ancestor
+/// spatial clip rectangles (matching `shader.wgsl`'s `base_vs` / `eval_spatial`).
+#[inline]
+pub(super) fn spatial_pixel_bounds(scene: &Scene<'_>, i: &Instance, w: i32, h: i32) -> [i32; 4] {
+    let sid = i.spatial_id();
+    let sn0 = scene.spatial_node(sid);
+    if sn0.opacity <= 0.0 || sn0.opacity.is_nan() {
+        return [0; 4];
+    }
+    let mut shifted = *i;
+    shifted.translate(sn0.offset[0], sn0.offset[1]);
+    let mut b = pixel_bounds(&shifted, w, h);
+    if b[2] == 0
+        && let Some(fb) = shifted.effect_fallback_rect()
+    {
+        b = fb.pixel_bounds(w, h);
+    }
+    if b[2] <= b[0] || b[3] <= b[1] {
+        return [0; 4];
+    }
+    let mut cur = sid;
+    for _ in 0..4 {
+        let node = scene.spatial_node(cur);
+        let c = node.clip;
+        if !(c[2] > c[0] && c[3] > c[1]) {
+            return [0; 4];
+        }
+        let cx0 = ((c[0] - 0.5).floor().max(0.0) as i32).clamp(0, w);
+        let cy0 = ((c[1] - 0.5).floor().max(0.0) as i32).clamp(0, h);
+        let cx1 = ((c[2] + 0.5).ceil().max(0.0) as i32).clamp(0, w);
+        let cy1 = ((c[3] + 0.5).ceil().max(0.0) as i32).clamp(0, h);
+        b = cut(b, [cx0, cy0, cx1, cy1]);
+        if b[2] <= b[0] || b[3] <= b[1] {
+            return [0; 4];
+        }
+        let parent = ((node.meta >> 8) & 0xFF) as u16;
+        if parent == 0 {
+            break;
+        }
+        cur = parent;
+    }
+    b
+}
+
+/// Conservative layer-contribution bounds for a non-scope instance with `spatial_id != 0`.
+#[inline]
+pub(super) fn spatial_layer_bounds(nodes: &[SpatialNode], i: &Instance) -> (f32, f32, f32, f32) {
+    let sn = crate::spatial_node_at(nodes, i.spatial_id());
+    if sn.opacity <= 0.0 || sn.opacity.is_nan() {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let mut shifted = *i;
+    shifted.translate(sn.offset[0], sn.offset[1]);
+    let (x0, y0, x1, y1) = shifted.layer_bounds_non_scope();
+    let c = sn.clip;
+    if !(x1 > x0 && y1 > y0 && c[2] > c[0] && c[3] > c[1]) {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let (ox0, oy0, ox1, oy1) = (x0.max(c[0]), y0.max(c[1]), x1.min(c[2]), y1.min(c[3]));
+    if ox1 > ox0 && oy1 > oy0 { (ox0, oy0, ox1, oy1) } else { (0.0, 0.0, 0.0, 0.0) }
 }

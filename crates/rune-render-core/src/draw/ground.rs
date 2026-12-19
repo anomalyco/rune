@@ -8,7 +8,7 @@
 
 use std::ops::Range;
 
-use crate::{Instance, KIND_RECT, Renderer};
+use crate::{Instance, Kind, Renderer};
 
 /// Maximum finite coordinate magnitude (`px`) accepted for a full-target ground rect. Matches
 /// `upload::occlude::MAX_OCCLUDER_COORD` and stays well below `shader.wgsl`'s `quad_finite`
@@ -57,7 +57,9 @@ pub fn ground_of(
     viewport: (u32, u32),
     srgb_blend: bool,
 ) -> Option<GroundFill> {
-    let i = first.filter(|i| viewport.0 > 0 && viewport.1 > 0 && i.params[1] == KIND_RECT)?;
+    let i = first.filter(|i| {
+        viewport.0 > 0 && viewport.1 > 0 && i.kind() == Some(Kind::Rect) && i.spatial_id() == 0
+    })?;
     // No border (`params[0] == 0`), no corner radii (`radii == 0`), non-negative softness `<= 0.5`
     // (keeps `base_vs` `grow = 1.0 + params.z * 2.0 >= 1.0` and `soft = max(params.z, 0.5) == 0.5`),
     // no band window / slant / per-side borders (`uv == 0`), no fade or rounded clip (`fade == 0`),

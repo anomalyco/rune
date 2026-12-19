@@ -700,6 +700,9 @@ impl Renderer {
         self.uploads.viewport.store(u64::MAX, Ordering::Relaxed);
         self.uploads.srgb = None;
         self.uploads.reset_globals_fallback();
+        if let Some(sp) = self.uploads.spatial.as_deref_mut() {
+            sp.mark_all_dirty();
+        }
         self.uploads.atlas_page_epochs.clear();
         atlas.resend_rows();
         atlas.invalidate_outlines();

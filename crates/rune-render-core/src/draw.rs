@@ -300,8 +300,11 @@ impl Renderer {
         if range.is_empty() {
             return;
         }
+        let spatial_active = self.uploads.has_active_spatial_nodes();
+        let sp_blocks = self.uploads.spatial_fast_path_blocks();
         let cull_active = self.layer_blend(target) != Blend::PlusLighter
             && !self.layer_has_shader(target)
+            && !spatial_active
             && !self.uploads.occlusion.is_empty();
         let frame_pipeline = self.draw_pipeline(format, target);
         let lcd_pipeline = self.lcd.uber();
@@ -325,10 +328,17 @@ impl Renderer {
             && origin[1].is_finite()
             && origin[0].fract() == 0.0
             && origin[1].fract() == 0.0;
+        let shadow_all = self.uploads.shadow_instances();
         let pinned = self.pinned.as_deref().and_then(|p| {
             let mut ready = pinned_mask(p);
-            if !opaque_safe {
+            if !opaque_safe || (sp_blocks.0 && shadow_all.is_none()) {
                 ready[variant::PINNED_SLOT_RECT_OPAQUE] = false;
+            }
+            if sp_blocks.1 && shadow_all.is_none() {
+                ready[variant::PINNED_SLOT_RECT_FAST] = false;
+            }
+            if sp_blocks.2 && shadow_all.is_none() {
+                ready[variant::PINNED_SLOT_IMAGE_FAST] = false;
             }
             (pinned_enabled && has_draw_pinned(ready)).then_some((p, ready))
         });
@@ -343,13 +353,13 @@ impl Renderer {
         #[cfg(feature = "frame-profile")]
         let force_split = pinned_forced() == Some(true);
         let mut local_glyph_pack = self.uploads.glyph_pack.is_enabled().then(GlyphPackStats::new);
-        let shadow_all = self.uploads.shadow_instances();
         let shadow_instances = local_glyph_pack.is_some().then_some(shadow_all).flatten();
         #[cfg(any(test, feature = "test-hooks"))]
         let hoist_toggle = self.uploads.hoist_disjoint_runs;
         #[cfg(not(any(test, feature = "test-hooks")))]
         let hoist_toggle = true;
         let hoist_bounds = if hoist_toggle
+            && !spatial_active
             && target.is_none()
             && self.layer_blend(target) != Blend::PlusLighter
             && !self.layer_has_shader(target)
@@ -464,6 +474,7 @@ impl Renderer {
                                     lcd_pipeline.unwrap_or(frame_pipeline)
                                 }
                             };
+                            let slot = self.uploads.resolve_spatial_pipeline(slot, shadow_all, run.clone(), sp_blocks, pinned_slice);
                             let pipeline = match (pinned_slice, slot) {
                                 (None, RunPipeline::General) if is_lcd_pass => &self.pipeline,
                                 (None, RunPipeline::Lcd) => resolve_lcd(&run),
@@ -494,10 +505,15 @@ impl Renderer {
                         compact_start, compact_end, style_block, is_lcd, unfaded, ..
                     } => {
                         let Some(cg) = compact_active else { return };
+                        let run_unfaded = unfaded
+                            && (!sp_blocks.1
+                                || cg.plan.glyphs[compact_start as usize..compact_end as usize]
+                                    .iter()
+                                    .all(|g| self.uploads.spatial_slot_allows_unfaded((g.style_index >> 8) as u16)));
                         let compact_pipe = if is_lcd {
-                            if is_lcd_pass { cg.lcd_pipeline_for_run(format, unfaded) } else { cg.lcd_gray_pipeline_for(format) }
+                            if is_lcd_pass { cg.lcd_pipeline_for_run(format, run_unfaded) } else { cg.lcd_gray_pipeline_for(format) }
                         } else {
-                            cg.pipeline_for_run(format, unfaded)
+                            cg.pipeline_for_run(format, run_unfaded)
                         };
                         let Some(compact_pipe) = compact_pipe else { return };
                         if set_pipeline_preserving_style_block(state, renderer_id, std::ptr::from_ref(compact_pipe).addr()) {

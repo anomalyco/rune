@@ -23,7 +23,7 @@
 //! Nothing here runs or allocates until it's called: no statics to initialise, no tables.
 
 use rune_image::pixels::ImageAtlas;
-use rune_paint::{BackdropFilterDraw, EffectBackdropDraw, Instance, Kind, SpatialNode};
+use rune_paint::{BackdropFilterDraw, EffectBackdropDraw, Instance, Kind, MAX_SPATIAL_NODES, SpatialNode};
 use rune_text::{Atlas, FontSmoothing};
 
 mod needs_gpu;
@@ -175,9 +175,7 @@ pub struct Scene<'a> {
     degraded: bool,
     /// Apply element-local TPDF dithering to gradients and soft shadows on 8-bit targets.
     dither: bool,
-    /// Per-frame flattened spatial node table (slot `0` = [`SpatialNode::IDENTITY`]); unused until
-    /// PR 2 enables tagged `spatial_id` evaluation.
-    #[allow(dead_code)]
+    /// Per-frame flattened spatial node table (slot `0` is always [`SpatialNode::IDENTITY`]).
     spatial_nodes: &'a [SpatialNode],
 }
 
@@ -193,6 +191,7 @@ struct Flags {
     cpu_effects: bool,
     degraded: bool,
     dither: bool,
+    spatial_hash: u64,
 }
 
 /// An image atlas page: RGBA8 texels, `width * 4` bytes a row.
@@ -277,6 +276,24 @@ impl<'a> Scene<'a> {
     pub fn fade_stops(mut self, stops: [f32; 2]) -> Self {
         self.fade_stops = stops;
         self
+    }
+
+    /// Per-frame flattened spatial node table (slot `0` and indices `>= MAX_SPATIAL_NODES` or
+    /// past `nodes.len()` resolve to [`SpatialNode::IDENTITY`]).
+    #[doc(hidden)]
+    pub fn spatial_nodes(mut self, nodes: &'a [SpatialNode]) -> Self {
+        self.spatial_nodes = nodes;
+        self
+    }
+
+    #[inline]
+    pub(crate) fn has_active_spatial_nodes(&self) -> bool {
+        self.spatial_nodes.len() > 1
+    }
+
+    #[inline]
+    pub(crate) fn spatial_node(&self, sid: u16) -> SpatialNode {
+        spatial_node_at(self.spatial_nodes, sid)
     }
 
     /// Non-identity 5×4 sRGB colour matrices attached to `Kind::BackdropBlur` records.
@@ -441,7 +458,7 @@ impl<'a> Scene<'a> {
 
     /// The scene-wide switches, which a frame that only recolours keeps.
     fn flags(&self) -> Flags {
-        Flags { srgb_blend: self.srgb_blend, native_surfaces: self.native_surfaces, compositor: self.compositor, lcd: self.lcd, smoothing: self.smoothing, fade_stops: [self.fade_stops[0].to_bits(), self.fade_stops[1].to_bits()], cpu_effects: self.cpu_effects, degraded: self.degraded, dither: self.dither }
+        Flags { srgb_blend: self.srgb_blend, native_surfaces: self.native_surfaces, compositor: self.compositor, lcd: self.lcd, smoothing: self.smoothing, fade_stops: [self.fade_stops[0].to_bits(), self.fade_stops[1].to_bits()], cpu_effects: self.cpu_effects, degraded: self.degraded, dither: self.dither, spatial_hash: hash_spatial_nodes(self.spatial_nodes) }
     }
 
     /// The text's font smoothing (`Runtime::font_smoothing`): Slug's coverage has no CPU form.
@@ -732,4 +749,40 @@ fn clear_and_release<T>(v: &mut Vec<T>) {
     if v.capacity() > 0 {
         v.shrink_to_fit();
     }
+}
+
+#[inline]
+pub(crate) fn spatial_node_at(nodes: &[SpatialNode], sid: u16) -> SpatialNode {
+    let idx = usize::from(sid);
+    if idx == 0 || idx >= MAX_SPATIAL_NODES {
+        SpatialNode::IDENTITY
+    } else {
+        nodes.get(idx).copied().unwrap_or(SpatialNode::IDENTITY)
+    }
+}
+
+#[inline]
+fn hash_spatial_nodes(nodes: &[SpatialNode]) -> u64 {
+    let len = nodes.len().min(MAX_SPATIAL_NODES);
+    if len <= 1 {
+        return 0;
+    }
+    let mut h = 0xcbf2_9ce4_8422_2325_u64 ^ (len as u64);
+    let mix = |h: &mut u64, w: u32| {
+        *h ^= u64::from(w);
+        *h = h.wrapping_mul(0x0100_0000_01b3);
+    };
+    for node in &nodes[1..len] {
+        mix(&mut h, node.offset[0].to_bits());
+        mix(&mut h, node.offset[1].to_bits());
+        mix(&mut h, node.opacity.to_bits());
+        mix(&mut h, node.meta);
+        for c in node.clip {
+            mix(&mut h, c.to_bits());
+        }
+        for f in node.fade {
+            mix(&mut h, f);
+        }
+    }
+    if h == 0 { 1 } else { h }
 }
