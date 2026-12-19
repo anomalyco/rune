@@ -93,6 +93,11 @@ impl std::error::Error for ShareError {}
 
 /// What [`Tx::share`]'s callback gets: where it was shared (the system's name for the activity or
 /// service the user chose), `Ok(None)` when the user closed the sheet, or why nothing was shared.
+///
+/// On Android, selecting a target returns `Ok(Some(component))` (the chosen `ComponentName`'s
+/// flattened short string via `Intent.createChooser` and `Intent.EXTRA_CHOSEN_COMPONENT`).
+/// Dismissing the sheet, picking an in-sheet action such as Copy, or sharing from an embedded
+/// `RuneView` without `onShare` wired returns `Ok(None)`.
 pub type ShareResult = Result<Option<String>, ShareError>;
 
 #[doc(hidden)] pub type DoneFn = Box<dyn FnOnce(crate::states::States<'_>, ShareResult, &mut Tx)>;
@@ -124,9 +129,12 @@ impl std::fmt::Debug for Call {
 impl Tx {
     /// Shows the system's share sheet for `share` once this handler's frame is done, beside
     /// `anchor` (an element's key, or a point) where the sheet points at something: an iPad's
-    /// popover, a Mac's picker. `on_done` runs, as an action on a later frame, with what the user
-    /// did ([`ShareResult`]). A share asked for while a sheet is up is refused with
-    /// [`ShareError::Busy`], and an empty share is refused with [`ShareError::Empty`].
+    /// popover, a Mac's picker. On Android, it opens `Intent.createChooser`, reporting
+    /// `Ok(Some(component))` when a target is chosen or `Ok(None)` when dismissed or unreported
+    /// (sharing files requires declaring `dev.rune.RuneShareProvider` in `AndroidManifest.xml`).
+    /// `on_done` runs, as an action on a later frame, with what the user did ([`ShareResult`]). A
+    /// share asked for while a sheet is up is refused with [`ShareError::Busy`], and an empty
+    /// share is refused with [`ShareError::Empty`].
     ///
     /// ```
     /// # use rune::{El, Share, Tx, el};

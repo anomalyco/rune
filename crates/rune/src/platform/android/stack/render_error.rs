@@ -433,12 +433,13 @@ impl super::PageStack {
                 };
             }
         };
-        let (haptics, pick_step, presence_step) = (
+        let (haptics, pick_step, presence_step, share_step) = (
             page.take_haptics(),
             page.take_file_pick(),
             page.take_user_presence(),
+            page.take_share(&wake),
         );
-        self.finish_draw_top(top_slot, frame, haptics, pick_step, presence_step)
+        self.finish_draw_top(top_slot, frame, haptics, pick_step, presence_step, share_step)
     }
 }
 

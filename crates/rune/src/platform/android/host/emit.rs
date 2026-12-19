@@ -20,12 +20,13 @@ use crate::platform::android::presence::{PresenceRequest, PresenceStep};
 use crate::platform::android::presence_jni;
 use crate::platform::android::selection::{self, Presentation};
 use crate::platform::android::selection_jni;
+use crate::platform::android::share::{self, ShareRequest};
 use crate::platform::android::stack::{BackOutcome, DrawTopOutcome};
 use crate::platform::android::surface::AndroidSurface;
 use crate::platform::android::a11y;
 
 use super::ime::PendingImeCalls;
-use super::jni::{deliver_file_pick_from_jni, deliver_user_presence_from_jni};
+use super::jni::{deliver_file_pick_from_jni, deliver_share_result_from_jni, deliver_user_presence_from_jni};
 use super::selection::step_selection;
 use super::{HOST, Host, ViewBridge, apply_exclude_from_capture};
 
@@ -188,6 +189,7 @@ pub(super) fn dispatch_with_target(
     let mut pending_render_error: Option<(LocalRef, jmethodID, String)> = None;
     let mut pending_picks: Vec<(Arc<Mutex<Option<ViewBridge>>>, PickRequest)> = Vec::new();
     let mut pending_presences: Vec<(Arc<Mutex<Option<ViewBridge>>>, PresenceRequest)> = Vec::new();
+    let mut pending_shares: Vec<(Arc<Mutex<Option<ViewBridge>>>, ShareRequest)> = Vec::new();
     let mut shutdown_bridge = ShutdownBridgeGuard { env, bridge: None };
     let mut pending_ui: Option<(Arc<Mutex<Option<ViewBridge>>>, f32, Presentation)> = None;
     #[cfg(feature = "accessibility")]
@@ -486,7 +488,7 @@ pub(super) fn dispatch_with_target(
                     } else {
                         None
                     };
-                    if let Some((outcome, pending_haptics, pick_step, presence_step, (editor, window_sync))) = frame_result {
+                    if let Some((outcome, pending_haptics, pick_step, presence_step, share_req, (editor, window_sync))) = frame_result {
                         if pending_first_frame.is_none() {
                             pending_first_frame = host.take_first_frame_notify(env, outcome.drew);
                         }
@@ -507,6 +509,9 @@ pub(super) fn dispatch_with_target(
                         }
                         if let PresenceStep::Start(req) = presence_step {
                             pending_presences.push((Arc::clone(&host.bridge), req));
+                        }
+                        if let Some(req) = share_req {
+                            pending_shares.push((Arc::clone(&host.bridge), req));
                         }
                         let now = host.now_secs();
                         let snap = host.stack.selection_snapshot();
@@ -709,6 +714,12 @@ pub(super) fn dispatch_with_target(
         let id = req.id;
         if let Err(err) = presence_jni::start_presence(env, &bridge, &req) {
             deliver_user_presence_from_jni(env, id, Err(err));
+        }
+    }
+    for (bridge, req) in pending_shares {
+        let id = req.id;
+        if let Err(err) = share::jni::start_share(env, &bridge, &req) {
+            deliver_share_result_from_jni(env, id, Err(err));
         }
     }
     consumed_back

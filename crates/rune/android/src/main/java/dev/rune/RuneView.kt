@@ -242,6 +242,17 @@ open class RuneView @JvmOverloads constructor(
     var onDocumentPick: ((requestId: Long, intent: Intent) -> Unit)? = null
 
     /**
+     * Optional launcher for the Android system share chooser (`Tx::share`).
+     *
+     * [RuneActivity] wires this automatically. An embedding host with its own [Activity] sets
+     * this callback, starts `intent` for a result, and forwards completion via
+     * [onShareActivityResult] (or [deliverShareChosen], [deliverShareDismissed],
+     * [deliverShareFailed]). When unset, [startShare] launches a 2-arg chooser directly and
+     * reports dismissal (`Ok(None)`).
+     */
+    var onShare: ((requestId: Long, intent: Intent) -> Unit)? = null
+
+    /**
      * Optional launcher for OS user-presence / biometric verification (`Tx::request_user_presence`).
      *
      * [RuneActivity] wires this automatically. An embedding host with its own [Activity] sets
@@ -2589,6 +2600,59 @@ open class RuneView @JvmOverloads constructor(
         nativeFilePickError(requestId, message)
     }
 
+    /** Called by Rust (UI thread) when the app invokes `Tx::share`. */
+    fun startShare(
+        requestId: Long,
+        title: String?,
+        text: String?,
+        filePaths: Array<String>,
+        fileNames: Array<String>,
+        fileMimes: Array<String>,
+    ) {
+        RuneShare.start(
+            view = this,
+            context = context,
+            requestId = requestId,
+            title = title,
+            text = text,
+            filePaths = filePaths,
+            fileNames = fileNames,
+            fileMimes = fileMimes,
+            launcher = onShare,
+            hostActivity = findActivity(context),
+        )
+    }
+
+    /** Notifies a pending share session that [Activity.onActivityResult] returned for [requestId]. */
+    fun onShareActivityResult(requestId: Long) {
+        RuneShare.onActivityResult(requestId)
+    }
+
+    /** Rebinds a surviving share session to this recreated view after a configuration change. */
+    fun rebindPendingShare(requestId: Long) {
+        RuneShare.rebind(requestId, this)
+    }
+
+    /** Delivers a chosen share target component string for [requestId] back to Rust. */
+    fun deliverShareChosen(requestId: Long, component: String) {
+        RuneShare.complete(this, requestId, RuneShare.STATUS_CHOSEN, component)
+    }
+
+    /** Delivers share-sheet dismissal (`Ok(None)`) for [requestId] back to Rust. */
+    fun deliverShareDismissed(requestId: Long) {
+        RuneShare.complete(this, requestId, RuneShare.STATUS_DISMISSED, null)
+    }
+
+    /** Delivers a share failure for [requestId] back to Rust. */
+    fun deliverShareFailed(requestId: Long, message: String) {
+        RuneShare.complete(this, requestId, RuneShare.STATUS_FAILED, message)
+    }
+
+    internal fun dispatchShareResult(requestId: Long, status: Int, value: String?) {
+        if (detached) return
+        nativeShareResult(requestId, status, value)
+    }
+
     /** Called by Rust (UI thread) when the app invokes `Tx::request_user_presence`. */
     fun startUserPresence(
         requestId: Long,
@@ -2978,6 +3042,7 @@ open class RuneView @JvmOverloads constructor(
         imeAcceptsContent = false
         autofillFieldBounds.setEmpty()
         onDocumentPick = null
+        onShare = null
         onUserPresence = null
         onBackGestureInterceptChanged = null
         onRenderError = null
@@ -3020,6 +3085,7 @@ open class RuneView @JvmOverloads constructor(
      */
     fun detachForConfigChange(): Long {
         if (detached) return 0L
+        RuneShare.detachForView(this)
         hostActivity()?.let { nativeNotifyDetachActivity(it) }
         teardownViewCallbacks()
         val token = nativeDetachForConfigChange()
@@ -3045,6 +3111,7 @@ open class RuneView @JvmOverloads constructor(
         destroyed = true
         hostActivity()?.let { nativeNotifyDetachActivity(it) }
         if (detached) return
+        RuneShare.cancelForView(this)
         teardownViewCallbacks()
         val token = parkedHostToken
         parkedHostToken = 0L
@@ -3155,6 +3222,7 @@ open class RuneView @JvmOverloads constructor(
     )
     private external fun nativeFilePickCancelled(requestId: Long)
     private external fun nativeFilePickError(requestId: Long, message: String)
+    private external fun nativeShareResult(requestId: Long, status: Int, value: String?)
     private external fun nativeUserPresenceResult(requestId: Long, status: Int, message: String?)
     private external fun nativeOpenUrl(url: String): Boolean
     private external fun nativeReceiveShare(
@@ -3399,6 +3467,7 @@ open class RuneView @JvmOverloads constructor(
                 if (parkedWatchdogToken == token) {
                     parkedWatchdogToken = 0L
                     parkedWatchdogRunnable = null
+                    RuneShare.cancelAllDetached()
                     nativeDestroyParked(token)
                 }
             }
@@ -3420,6 +3489,7 @@ open class RuneView @JvmOverloads constructor(
         fun destroyParkedHost(token: Long) {
             if (token == 0L) return
             cancelParkedHostWatchdog(token)
+            RuneShare.cancelAllDetached()
             nativeDestroyParked(token)
         }
 

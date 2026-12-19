@@ -52,7 +52,7 @@ pub(super) use self::ime::{PendingImeState, PendingImeSync};
 pub(super) use self::emit::schedule_a11y_wake;
 pub(super) use self::jni::{
     deliver_file_pick_from_jni, deliver_ime_edit, deliver_key_up, deliver_text_input,
-    deliver_user_presence_from_jni,
+    deliver_share_result_from_jni, deliver_user_presence_from_jni,
     query_ime_window,
 };
 pub(super) use self::selection::{
@@ -77,6 +77,7 @@ pub(super) struct ViewBridge {
     api_level: i32,
     pub(super) start_document_pick: jmethodID,
     pub(super) start_user_presence: jmethodID,
+    pub(super) start_share: jmethodID,
     pub(super) open_document_fd: jmethodID,
     pub(super) update_selection_ui: jmethodID,
     pub(super) set_surface_translucent: jmethodID,
@@ -154,6 +155,7 @@ impl ViewBridge {
             let set_color_scheme = get_method(c"setColorScheme", c"(I)V");
             let start_user_presence =
                 get_method(c"startUserPresence", c"(JLjava/lang/String;Ljava/lang/String;Z)V");
+            let start_share = super::share::jni::lookup_method(env, cls);
             let target_refresh_hz = get_method(c"targetRefreshHz", c"()F");
             let on_first_frame_presented = first_frame::lookup_method(env, cls);
             let on_render_error_reported = render_error::lookup_method(env, cls);
@@ -186,6 +188,7 @@ impl ViewBridge {
                 api_level,
                 start_document_pick,
                 start_user_presence,
+                start_share,
                 open_document_fd,
                 update_selection_ui,
                 set_surface_translucent,

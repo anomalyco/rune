@@ -623,6 +623,7 @@ fn android_package_id_sanitizes_leading_underscores_and_java_keywords() {
         Some("dev.rune.RuneActivity")
     );
     assert!(kw_manifest.contains("android:authorities=\"dev.rune.switch_app.rune.clipboard\""));
+    assert!(kw_manifest.contains("android:authorities=\"dev.rune.switch_app.rune.share\""));
     assert!(kw_manifest.contains("android:value=\"switch\""));
 }
 
@@ -736,6 +737,8 @@ fn rune_new_android_scaffolds_shared_desktop_and_android_project() {
     assert!(manifest_xml.contains("android:value=\"my_mobile_app\""));
     assert!(manifest_xml.contains("android:name=\"dev.rune.RuneClipboardProvider\""));
     assert!(manifest_xml.contains("android:authorities=\"dev.rune.my_mobile_app.rune.clipboard\""));
+    assert!(manifest_xml.contains("android:name=\"dev.rune.RuneShareProvider\""));
+    assert!(manifest_xml.contains("android:authorities=\"dev.rune.my_mobile_app.rune.share\""));
     assert!(manifest_xml.contains("android:exported=\"false\""));
 
     let readme = fs::read_to_string(app_dir.join("README.md")).unwrap();

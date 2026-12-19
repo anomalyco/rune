@@ -34,6 +34,7 @@ use super::picker::{self, PickAnswer, PickStep};
 use super::presence::{self, PresenceStep};
 #[cfg(target_os = "android")]
 use super::selection::ToolbarMenu;
+use super::share::{self, ShareStep};
 #[cfg(target_os = "android")]
 use super::surface::AndroidSurface;
 
@@ -139,6 +140,8 @@ pub(super) trait AndroidPage {
     #[cfg(target_os = "android")]
     fn deliver_user_presence(&mut self, id: u64, result: crate::UserPresenceResult);
     fn cancel_user_presence(&mut self);
+    fn take_share(&mut self, wake: &Waker) -> ShareStep;
+    fn cancel_shares(&mut self);
     #[cfg(target_os = "android")]
     fn media_keys(&self) -> bool;
     #[cfg(target_os = "android")]
@@ -515,6 +518,16 @@ impl AndroidPage for TypedPage {
     fn cancel_user_presence(&mut self) {
         self.state.with_driver(&mut |core, app| {
             core.cancel_user_presence(app);
+        });
+    }
+
+    fn take_share(&mut self, wake: &Waker) -> ShareStep {
+        self.state.core_mut().map_or(ShareStep::None, |core| share::take_share(core, wake.clone()))
+    }
+
+    fn cancel_shares(&mut self) {
+        self.state.with_driver(&mut |core, app| {
+            core.cancel_shares(app);
         });
     }
 
