@@ -276,6 +276,17 @@ pub(super) unsafe fn call_void_bool(env: *mut JNIEnv, obj: jobject, method: jmet
     }
 }
 
+pub(super) unsafe fn call_void_string(env: *mut JNIEnv, obj: jobject, method: jmethodID, value: &str) {
+    // SAFETY: `env`, `obj`, and `method` are valid JNI handles for a `(Ljava/lang/String;)V` method.
+    unsafe {
+        let Some(jstr) = to_jstring_ref(env, value) else {
+            return;
+        };
+        let arg = jvalue { l: jstr.obj() };
+        call_void_a(env, obj, method, &arg);
+    }
+}
+
 /// Invokes `RuneView.setExcludeFromCapture(boolean)` and returns `true` only when the JNI call
 /// succeeded without a missing handle/method or a thrown Java exception (clearing any pending
 /// exception before returning `false`).
