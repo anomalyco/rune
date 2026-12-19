@@ -252,7 +252,7 @@ impl VirtualSpliceCheckpoint {
             m.virtual_culled,
         );
         m.windowed.clear();
-        m.kept_lists.clear();
+        m.kept_lists.clear(); m.parked_scroll_seed = None;
     }
 }
 

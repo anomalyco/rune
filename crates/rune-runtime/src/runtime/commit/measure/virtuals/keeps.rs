@@ -623,7 +623,7 @@ struct ParkedProbe {
     snap: NestedSnapshot,
     meta_idx: usize,
     rows: std::rc::Rc<crate::el::virtual_rows::RowSource>,
-    seed_scroll: Option<(f64, f64)>,
+    seed_scroll: Option<f64>,
 }
 
 fn rollback_parked_probes(m: &mut super::Measurement<'_>, probes: Vec<ParkedProbe>) {
@@ -634,12 +634,12 @@ fn rollback_parked_probes(m: &mut super::Measurement<'_>, probes: Vec<ParkedProb
 }
 
 /// Resolves matching instant anchored `scroll_offsets` requests (`Top` or `CenterSnapped`) against
-/// a single direct row key of restored vertical list `v`, returning `(clamped_raw_to, est_max)`.
+/// a single direct row key of restored vertical list `v`, returning the clamped vertical offset.
 fn anchored_parked_scroll(
     v: &crate::el::virtual_list::VirtualList,
     meta: &crate::runtime::memo_reuse::ParkedVirtualMeta,
     tx: &super::Tx, live_nodes: &[super::Node], scale: f32,
-) -> Option<(f64, f64)> {
+) -> Option<f64> {
     use crate::runtime::ScrollKeyAnchor;
     if v.horizontal || v.grid_cols != 0 || v.nested || tx.commit.pins_bottom()
         || !meta.top.is_finite() || v.has_stale_extents() || v.has_unhydrated_prefix()
@@ -679,8 +679,7 @@ fn anchored_parked_scroll(
         let s = if s.is_finite() { s.max(1.0) } else { 1.0 };
         raw = (raw * s).round() / s;
     }
-    let est_max = raw_max.max(0.0);
-    Some((raw.clamp(0.0, est_max), est_max))
+    Some(raw.clamp(0.0, raw_max.max(0.0)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -704,7 +703,11 @@ fn probe_parked_list(
                     && c.scroll_affects_path_ignoring_anchored(list_path))
         })
         || (has_anchored
-            && (scroll.y.is_none() || meta.horizontal || meta.grid_cols != 0 || tx.commit.pins_bottom()))
+            && (m.parked_scroll_seed.is_some()
+                || scroll.y.is_none()
+                || meta.horizontal
+                || meta.grid_cols != 0
+                || tx.commit.pins_bottom()))
         || meta.group_path.as_deref() != list_group
         || !meta.row_reads.hold()
     {
@@ -743,7 +746,7 @@ fn probe_parked_list(
         layout_origin: v.layout_origin, tail_omitted: v.tail_omitted, pinned_headers: v.pinned_headers.clone(),
         overscan_fill: v.overscan_fill(), anchor: v.anchor.clone(), anchor_offset: v.anchor_offset,
     };
-    let (list_offset, list_pinned) = if let Some((raw_to, _)) = seed_scroll {
+    let (list_offset, list_pinned) = if let Some(raw_to) = seed_scroll {
         ((raw_to - meta.top).max(0.0), false)
     } else {
         let prior_list_extent = v.extent();
@@ -784,19 +787,17 @@ fn finalize_parked_probes(
         v.row_reads = meta.row_reads.clone();
         v.selection.scope = meta.selection_scope.clone();
         v.selection.pins.set_source(crate::runtime::selectable::virtual_selection::Source::Rebuild(probe.rows));
-        if probe.seed_scroll.is_some() { v.top = meta.top; }
         let quiet: Vec<bool> = v.mounted_indices().map(|i| v.mounts_quietly(i, commits)).collect();
         v.row_reads.replay();
         tags.extend(v.mounted_indices().map(|i| crate::memo::virtual_row_tag(&probe.path, &v.keys[i])));
         m.kept_lists.push((probe.path, quiet));
-        if let Some((raw_to, est_max)) = probe.seed_scroll {
-            let scroll_id = m.node_id(meta.scroll_path.as_ref());
-            m.scrolls.entry(scroll_id).or_insert_with(|| crate::runtime::types::ScrollState {
-                offset: raw_to,
-                mode: crate::runtime::scroll::mode::ScrollMode::rest(),
-                max: est_max,
-                ..Default::default()
-            });
+        if let Some(raw_to) = probe.seed_scroll {
+            m.parked_scroll_seed = Some(Box::new(super::ParkedScrollSeed {
+                scroll_path: meta.scroll_path.clone(),
+                list_path: meta.path.clone(),
+                raw_to,
+                top: meta.top,
+            }));
         }
     }
     crate::memo::keep_rows(tags.into_iter());

@@ -103,7 +103,7 @@ enum AfterLayout {
                     proportions.note_anchor_shift(scroll_id, st.offset - before);
                 }
             }
-            let off = scrolls.get(&scroll_id).map_or(0.0, |st| {
+            let off = scrolls.get(&scroll_id).map_or(input.fallback_offset, |st| {
                 if v.horizontal { st.x.offset } else { st.offset }
             });
             let (off, pinned) = crate::runtime::virtual_list::enclosing_growth::locate_in_tree(
@@ -223,6 +223,7 @@ fn needs_resized_window_retry(
     pub windowed_pass: bool,
     pub hold_windows: bool,
     pub prev_geom: PreMeasureScrollGeom,
+    pub fallback_offset: f64,
 }
 
 impl ResizeProportions {
