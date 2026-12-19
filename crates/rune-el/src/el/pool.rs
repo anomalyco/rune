@@ -1,23 +1,24 @@
 //! Thread-local allocation pools for transient `El` tree builds:
 //!
 //! - Size-classed `Vec<El>` child buffers (`cap <= 4`, `<= 8`, `<= 16`, `<= 64`, `<= 256`, bounded
-//!   by `MAX_CHILDREN_POOL_BYTES = 40 MiB`),
+//!   by `MAX_CHILDREN_POOL_BYTES = 8 MiB`),
 //! - Two oversized `large_children` `Vec<El>` slots (`cap > 256`, bounded by
-//!   `MAX_LARGE_CHILDREN_POOL_BYTES = 16 MiB`, avoiding OS `VirtualAlloc`/`mmap` churn on large
-//!   flat lists such as `col().children(50k)`),
+//!   `MAX_LARGE_CHILDREN_POOL_BYTES = 4 MiB`, avoiding OS `VirtualAlloc`/`mmap` churn on large
+//!   flat lists such as mounted virtual grids),
 //! - Uniquely-owned `SharedBox<TextSpec>` (`Rc<TextSpec>`) allocations (bounded by
-//!   `MAX_TEXT_SPEC_POOL_LEN = 131_072`),
+//!   `MAX_TEXT_SPEC_POOL_LEN = 16_384`),
 //! - Exact-length non-secure `TextStr` byte buffers (`1..=96` bytes, bounded by
-//!   `MAX_EXACT_STR_POOL_BYTES = 6 MiB`), and
+//!   `MAX_EXACT_STR_POOL_BYTES = 1.5 MiB`), and
 //! - Uniquely-owned `Cold<Handlers>` (`Rc<Handlers>`) allocations (bounded by
-//!   `MAX_HANDLERS_POOL_LEN = 16_384`).
+//!   `MAX_HANDLERS_POOL_LEN = 4_096`).
 //!
 //! Every inner payload (`Vec<El>` elements, `TextSpec` fields, and `Handlers` closures /
 //! `HandlersRare`) is cleared strictly **outside** any TLS `RefCell` borrow so nested `Drop`s can
 //! never re-enter `EL_POOL`. Shared `Rc`s (`strong_count > 1 || weak_count > 0`) and redacted /
 //! secure `TextSpec`s are never mutated or parked. Retained pool bytes are tracked live on
 //! `procwatch::Gauge::heap("rune.el.pool")`, trimmed to a warm floor via
-//! `register_thread_trim_hook`, and drained cleanly to `0 B` on idle `rest()` via
+//! `register_thread_trim_hook` (and periodically via `trim_pool_to_live_hint` when retained bytes
+//! exceed live-tree headroom), and drained cleanly to `0 B` on idle `rest()` via
 //! `register_thread_rest_hook`.
 
 #[cfg(any(test, feature = "test-helpers"))]
@@ -52,32 +53,31 @@ static EL_POOL_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.el.pool");
 const BUCKET_CAPS: [usize; 5] = [4, 8, 16, 64, 256];
 const MAX_CHILDREN_CAP: usize = BUCKET_CAPS[BUCKET_CAPS.len() - 1];
 
-/// Maximum combined heap bytes retained across all size-classed `Vec<El>` child buffers (`40 MiB`,
-/// covering 50k-row eager rebuilds with zero `malloc`/`free` churn; trimmed to
-/// `TRIM_KEEP_CHILDREN_PER_BUCKET` on active trim and drained to `0 B` on idle `rest()`).
-#[doc(hidden)] pub const MAX_CHILDREN_POOL_BYTES: usize = 40 << 20;
+/// Maximum combined heap bytes retained across all size-classed `Vec<El>` child buffers (`8 MiB`;
+/// trimmed to `TRIM_KEEP_CHILDREN_PER_BUCKET` on active/adaptive trim and drained to `0 B` on idle
+/// `rest()`).
+#[doc(hidden)] pub const MAX_CHILDREN_POOL_BYTES: usize = 8 << 20;
 
 /// Number of oversized `Vec<El>` slots (`cap > 256`) kept warm across active rebuilds.
 const MAX_LARGE_CHILDREN_SLOTS: usize = 2;
 
-/// Maximum combined heap bytes retained across parked `large_children` buffers (`16 MiB`).
-#[doc(hidden)] pub const MAX_LARGE_CHILDREN_POOL_BYTES: usize = 16 << 20;
+/// Maximum combined heap bytes retained across parked `large_children` buffers (`4 MiB`).
+#[doc(hidden)] pub const MAX_LARGE_CHILDREN_POOL_BYTES: usize = 4 << 20;
 
-/// Maximum recycled `Rc<TextSpec>` allocations retained in the thread-local pool (~17 MiB on
-/// 64-bit, matching `NodeExtraPool`'s 131,072-slot cap so 50k-row × 2-text-leaf rebuilds recycle
-/// every text spec with zero `malloc`/`free`; drained to `0 B` on idle `rest()`).
-const MAX_TEXT_SPEC_POOL_LEN: usize = 131_072;
+/// Maximum recycled `Rc<TextSpec>` allocations retained in the thread-local pool (~2.1 MiB on
+/// 64-bit including outer `Vec` metadata; drained to `0 B` on idle `rest()`).
+#[doc(hidden)] pub const MAX_TEXT_SPEC_POOL_LEN: usize = 16_384;
 
-/// Maximum recycled `Rc<Handlers>` allocations retained in the thread-local pool (~2.4 MiB on
-/// 64-bit, covering interactive row rebuilds without `malloc`/`free`).
-const MAX_HANDLERS_POOL_LEN: usize = 16_384;
+/// Maximum recycled `Rc<Handlers>` allocations retained in the thread-local pool (~0.6 MiB on
+/// 64-bit including outer `Vec` metadata).
+#[doc(hidden)] pub const MAX_HANDLERS_POOL_LEN: usize = 4_096;
 
 /// Maximum exact UTF-8 byte length pooled for non-secure `TextStr::Owned` heap buffers.
 #[doc(hidden)] pub const MAX_EXACT_STR_BUF_LEN: usize = 96;
 
 /// Maximum combined heap bytes (payload + `Vec<u8>` bucket-entry metadata) retained across parked
-/// exact-length `TextStr` byte buffers (`6 MiB`).
-#[doc(hidden)] pub const MAX_EXACT_STR_POOL_BYTES: usize = 6 << 20;
+/// exact-length `TextStr` byte buffers (`1.5 MiB`).
+#[doc(hidden)] pub const MAX_EXACT_STR_POOL_BYTES: usize = 3 << 19;
 
 /// Maximum parked exact-length `TextStr` buffers per byte-length bucket.
 const MAX_EXACT_STR_PER_LEN: usize = 65_536;
@@ -90,6 +90,11 @@ const TRIM_KEEP_CHILDREN_PER_BUCKET: usize = 64;
 const TRIM_KEEP_TEXT_SPECS: usize = 64;
 const TRIM_KEEP_HANDLERS: usize = 64;
 const TRIM_KEEP_STR_BUFS_PER_LEN: usize = 16;
+
+/// Headroom for [`trim_pool_to_live_hint`]: trim when retained bytes exceed
+/// `ADAPTIVE_TRIM_NODE_MULTIPLIER * live_nodes * size_of::<El>() + ADAPTIVE_TRIM_BASE_BYTES`.
+const ADAPTIVE_TRIM_NODE_MULTIPLIER: usize = 4;
+const ADAPTIVE_TRIM_BASE_BYTES: usize = 2 << 20;
 
 /// Estimated allocation size of one `Rc<TextSpec>` (`RcInner`: strong + weak counters + value).
 const TEXT_SPEC_RC_BYTES: usize =
@@ -350,7 +355,7 @@ impl ElPool {
             }
         }
         // Replace the smallest existing slot only if the incoming buffer is strictly larger and
-        // fits within the 16 MiB budget after eviction.
+        // fits within the 4 MiB budget after eviction.
         let mut evict: Option<(usize, usize)> = None;
         for (i, slot) in self.large_children.iter().enumerate() {
             if let Some(v) = slot {
@@ -799,6 +804,31 @@ fn sync_pool_gauge() {
         .ok()
         .flatten();
     drop(drained);
+}
+
+/// Trims excess pooled buffers when retained `EL_POOL` bytes (including batched recycle scratch)
+/// exceed `4 * live_nodes * size_of::<El>() + 2 MiB`.
+///
+/// Called periodically from `RuntimeCore::commit` so transient spikes shed back down to the
+/// `TRIM_KEEP_*` warm floors without waiting for idle `rest()`. Performs zero allocations and zero
+/// mutations when `retained_bytes()` is at or below the threshold, and delegates to [`trim_pool`]
+/// so every evicted buffer is dropped strictly outside `EL_POOL`'s `RefCell` borrow and
+/// `rune.el.pool` stays synced.
+#[inline]
+#[doc(hidden)] pub fn trim_pool_to_live_hint(live_nodes: usize) {
+    let threshold = live_nodes
+        .saturating_mul(std::mem::size_of::<El>())
+        .saturating_mul(ADAPTIVE_TRIM_NODE_MULTIPLIER)
+        .saturating_add(ADAPTIVE_TRIM_BASE_BYTES);
+    let needs_trim = EL_POOL
+        .try_with(|cell| {
+            cell.try_borrow()
+                .is_ok_and(|pool| pool.retained_bytes() > threshold)
+        })
+        .unwrap_or(false);
+    if needs_trim {
+        trim_pool();
+    }
 }
 
 /// Releases every pooled child buffer, `large_children` slot, `Rc<TextSpec>`, `Rc<Handlers>`,

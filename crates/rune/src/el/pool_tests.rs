@@ -1,7 +1,9 @@
+use std::cell::Cell;
 use std::rc::Rc;
 
 use super::pool::{
-    self, MAX_CHILDREN_POOL_BYTES, MAX_EXACT_STR_BUF_LEN, MAX_LARGE_CHILDREN_POOL_BYTES,
+    self, MAX_CHILDREN_POOL_BYTES, MAX_EXACT_STR_BUF_LEN, MAX_EXACT_STR_POOL_BYTES,
+    MAX_HANDLERS_POOL_LEN, MAX_LARGE_CHILDREN_POOL_BYTES, MAX_TEXT_SPEC_POOL_LEN,
 };
 use super::{
     Cursor, El, ElKey, Handlers, OverlayTarget, TextSpec, TextStr, TxHandler, col, row, text,
@@ -335,16 +337,16 @@ fn redacted_text_spec_is_never_pooled_and_trim_bounds_pool() {
     assert_eq!(pool::exact_str_pool_len(), 0, "redacted TextStr must never enter exact_str_bufs");
 
     // Child buffers up to `256` enter the `<= 256` size-classed bucket (covering `virtual_rows`
-    // windows), while buffers exceeding `MAX_LARGE_CHILDREN_POOL_BYTES` (16 MiB) are never parked.
+    // windows), while buffers exceeding `MAX_LARGE_CHILDREN_POOL_BYTES` (4 MiB) are never parked.
     let window_list = col().children((0..128).map(|_| row()));
     drop(window_list);
     assert_eq!(pool::children_pool_len(), 1, "cap <= 256 child Vec must enter size-classed bucket");
     pool::clear_pool();
 
-    let over_16m_cap = MAX_LARGE_CHILDREN_POOL_BYTES / std::mem::size_of::<El>() + 1;
-    let huge_vec: Vec<El> = Vec::with_capacity(over_16m_cap);
+    let over_4m_cap = MAX_LARGE_CHILDREN_POOL_BYTES / std::mem::size_of::<El>() + 1;
+    let huge_vec: Vec<El> = Vec::with_capacity(over_4m_cap);
     pool::recycle_children(huge_vec);
-    assert_eq!(pool::large_children_pool_len(), 0, "child Vec > 16 MiB must never be parked");
+    assert_eq!(pool::large_children_pool_len(), 0, "child Vec > 4 MiB must never be parked");
 
     // `trim_pool()` trims excess entries to the warm floor, drains `large_children`, and syncs gauge.
     let mut burst: Vec<El> = (0..200)
@@ -547,26 +549,25 @@ fn bucket_256_and_large_children_reuse_buffers_and_drain_on_trim_and_rest() {
 }
 
 #[test]
-fn children_pool_40mib_active_cap_trims_and_drains_with_exact_gauge() {
+fn children_pool_8mib_active_cap_trims_and_drains_with_exact_gauge() {
     pool::clear_pool();
-    assert_eq!(MAX_CHILDREN_POOL_BYTES, 40 << 20);
+    assert_eq!(MAX_CHILDREN_POOL_BYTES, 8 << 20);
 
-    // Build enough 4-slot child Vecs to exceed the legacy 8 MiB ceiling while staying under 40 MiB.
+    // Fill bucket 0 past the 8 MiB ceiling and verify excess child Vecs are dropped.
     let one_vec_bytes = 4 * std::mem::size_of::<El>();
-    let target_vecs = ((12 << 20) / one_vec_bytes).max(1_000);
-    let mut burst: Vec<Vec<El>> = (0..target_vecs)
-        .map(|_| Vec::with_capacity(4))
-        .collect();
-    for v in burst.drain(..) {
-        pool::recycle_children(v);
+    let fit_vecs = MAX_CHILDREN_POOL_BYTES / one_vec_bytes;
+    for _ in 0..fit_vecs + 64 {
+        pool::recycle_children(Vec::with_capacity(4));
     }
     assert_eq!(
         pool::children_pool_len(),
-        target_vecs,
-        "40 MiB active pool must retain > 8 MiB of child Vecs without dropping"
+        fit_vecs,
+        "8 MiB active pool must cap retained child Vecs at MAX_CHILDREN_POOL_BYTES"
     );
-    assert!(pool::pool_bytes() > (8 << 20));
-    assert!(pool::pool_bytes() <= MAX_CHILDREN_POOL_BYTES);
+    let max_meta = fit_vecs.next_power_of_two() * std::mem::size_of::<Vec<El>>();
+    assert!(pool::pool_bytes() >= fit_vecs * one_vec_bytes);
+    assert!(pool::pool_bytes() <= MAX_CHILDREN_POOL_BYTES + max_meta);
+    assert_eq!(pool::pool_bytes(), pool::recomputed_pool_bytes());
     if procwatch::gauges_enabled() {
         assert_eq!(pool::pool_gauge_bytes(), pool::pool_bytes());
     }
@@ -581,6 +582,179 @@ fn children_pool_40mib_active_cap_trims_and_drains_with_exact_gauge() {
     // Idle rest drains cleanly to 0 B.
     pool::clear_pool();
     assert_eq!(pool::children_pool_len(), 0);
+    assert_eq!(pool::pool_bytes(), 0);
+    assert_eq!(pool::pool_gauge_bytes(), 0);
+}
+
+#[test]
+fn right_sized_caps_and_trim_pool_to_live_hint_behave_safely() {
+    assert_eq!(MAX_CHILDREN_POOL_BYTES, 8 << 20);
+    assert_eq!(MAX_LARGE_CHILDREN_POOL_BYTES, 4 << 20);
+    assert_eq!(MAX_TEXT_SPEC_POOL_LEN, 16_384);
+    assert_eq!(MAX_EXACT_STR_POOL_BYTES, 3 << 19);
+    assert_eq!(MAX_HANDLERS_POOL_LEN, 4_096);
+
+    // 1. Sub-pool caps enforce the right-sized limits.
+    pool::clear_pool();
+    let fit_large = MAX_LARGE_CHILDREN_POOL_BYTES / std::mem::size_of::<El>();
+    pool::recycle_children(Vec::with_capacity(fit_large));
+    pool::recycle_children(Vec::with_capacity(1_000));
+    assert_eq!(pool::large_children_pool_len(), 1);
+    pool::clear_pool();
+
+    let specs: Vec<El> = (0..MAX_TEXT_SPEC_POOL_LEN + 64).map(|_| text("x")).collect();
+    drop(specs);
+    assert_eq!(pool::text_spec_pool_len(), MAX_TEXT_SPEC_POOL_LEN);
+    pool::clear_pool();
+
+    let on_press = TxHandler::any(|_| {});
+    let btns: Vec<El> = (0..MAX_HANDLERS_POOL_LEN + 64)
+        .map(|_| row().on_press(on_press.clone()))
+        .collect();
+    drop(btns);
+    assert_eq!(pool::handlers_pool_len(), MAX_HANDLERS_POOL_LEN);
+    pool::clear_pool();
+
+    let sample = "x".repeat(MAX_EXACT_STR_BUF_LEN);
+    let entry_bytes = sample.len() + std::mem::size_of::<Vec<u8>>();
+    let fit_strs = MAX_EXACT_STR_POOL_BYTES / entry_bytes;
+    let strs: Vec<El> = (0..fit_strs + 64).map(|_| text(sample.as_str())).collect();
+    drop(strs);
+    assert_eq!(pool::exact_str_pool_len(), fit_strs);
+    pool::clear_pool();
+
+    // 2. Below threshold: strict no-op (zero allocs, zero mutations across all sub-pools & scratch).
+    drop(col().children((0..6).map(|_| text("s"))));
+    pool::recycle_children(Vec::with_capacity(512));
+    for _ in 0..100 {
+        pool::recycle_children(Vec::with_capacity(4));
+    }
+    let warm_btns: Vec<El> = (0..100).map(|_| row().on_press(on_press.clone())).collect();
+    drop(warm_btns);
+    let warm_strs: Vec<El> = (0..100).map(|_| text(sample.as_str())).collect();
+    drop(warm_strs);
+    assert!(pool::pool_bytes() < (2 << 20));
+    assert!(pool::scratch_heap_bytes() > 0);
+    let snap = (
+        pool::children_pool_len(),
+        pool::large_children_pool_len(),
+        pool::text_spec_pool_len(),
+        pool::handlers_pool_len(),
+        pool::exact_str_pool_len(),
+        pool::scratch_heap_bytes(),
+        pool::pool_bytes(),
+        pool::pool_gauge_bytes(),
+    );
+    let before = allocs();
+    pool::trim_pool_to_live_hint(0);
+    pool::trim_pool_to_live_hint(usize::MAX);
+    assert_eq!(allocs() - before, 0, "below-threshold adaptive trim must allocate 0");
+    assert_eq!(
+        (
+            pool::children_pool_len(),
+            pool::large_children_pool_len(),
+            pool::text_spec_pool_len(),
+            pool::handlers_pool_len(),
+            pool::exact_str_pool_len(),
+            pool::scratch_heap_bytes(),
+            pool::pool_bytes(),
+            pool::pool_gauge_bytes(),
+        ),
+        snap
+    );
+
+    // 3. Above threshold: tight boundary check on `4 * live_nodes * size_of::<El>() + 2 MiB`.
+    let one_vec_bytes = 4 * std::mem::size_of::<El>();
+    let spike_vecs = (3 << 20) / one_vec_bytes;
+    for _ in 0..spike_vecs {
+        pool::recycle_children(Vec::with_capacity(4));
+    }
+    let bloated_bytes = pool::pool_bytes();
+    assert!(bloated_bytes > (2 << 20));
+    let step = 4 * std::mem::size_of::<El>();
+    let keep_nodes = (bloated_bytes - (2 << 20)).div_ceil(step);
+    assert!(keep_nodes > 0);
+    let before = allocs();
+    pool::trim_pool_to_live_hint(keep_nodes);
+    assert_eq!(allocs() - before, 0, "at-threshold adaptive trim must allocate 0");
+    assert_eq!(pool::pool_bytes(), bloated_bytes);
+
+    let trim_nodes = keep_nodes - 1;
+    pool::trim_pool_to_live_hint(trim_nodes);
+    assert_eq!(pool::children_pool_len(), 65, "bucket 0 trims to 64, bucket 1 keeps its 1 entry");
+    assert_eq!(pool::large_children_pool_len(), 0);
+    assert_eq!(pool::text_spec_pool_len(), 64);
+    assert_eq!(pool::handlers_pool_len(), 64);
+    assert_eq!(pool::exact_str_pool_len(), 16);
+    assert_eq!(pool::scratch_heap_bytes(), 0);
+    assert_eq!(pool::pool_bytes(), pool::recomputed_pool_bytes());
+    if procwatch::gauges_enabled() {
+        assert_eq!(pool::pool_gauge_bytes(), pool::pool_bytes());
+    }
+
+    // 4. Re-entrant trim invoked from a handler Drop guard during batched El::drop never panics.
+    pool::clear_pool();
+    for _ in 0..spike_vecs {
+        pool::recycle_children(Vec::with_capacity(4));
+    }
+    let trimmed = Rc::new(Cell::new(false));
+    struct TrimOnDrop(Rc<Cell<bool>>);
+    impl Drop for TrimOnDrop {
+        fn drop(&mut self) {
+            pool::trim_pool_to_live_hint(0);
+            self.0.set(true);
+        }
+    }
+    let guard = TrimOnDrop(Rc::clone(&trimmed));
+    let captured = row().child(text("reentrant-captured"));
+    let batch_root = col()
+        .children((0..5).map(|_| row()))
+        .child(row().on_press(TxHandler::any(move |_| {
+            let _keep = (&guard, &captured);
+        })));
+    drop(batch_root);
+    assert!(trimmed.get());
+    assert!(pool::children_pool_len() <= 66);
+    assert_eq!(pool::pool_bytes(), pool::recomputed_pool_bytes());
+    if procwatch::gauges_enabled() {
+        assert_eq!(pool::pool_gauge_bytes(), pool::pool_bytes());
+    }
+
+    // 5. RuntimeCore::commit trims on commit 16 (not commits 1..=15) and keeps gauge exact.
+    pool::clear_pool();
+    let mut rt = Runtime::new(
+        0u32,
+        |tick: &u32, _: &mut Cx<u32>| {
+            col().key("root").size(200.0, 100.0).child(text(format!("t-{tick}")))
+        },
+        (200.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(rt.stats.commits, 1);
+    for _ in 0..spike_vecs {
+        pool::recycle_children(Vec::with_capacity(4));
+    }
+    for tick in 1..15u32 {
+        rt.update(|t, tx| {
+            *t = tick;
+            tx.instant();
+        });
+        rt.frame(f64::from(tick) / 60.0);
+    }
+    assert_eq!(rt.stats.commits, 15);
+    assert!(pool::children_pool_len() >= spike_vecs - 1);
+    rt.update(|t, tx| {
+        *t = 15;
+        tx.instant();
+    });
+    rt.frame(15.0 / 60.0);
+    assert_eq!(rt.stats.commits, 16);
+    assert!(pool::children_pool_len() <= 65);
+    if procwatch::gauges_enabled() {
+        assert_eq!(pool::pool_gauge_bytes(), pool::pool_bytes());
+    }
+    rt.rest();
     assert_eq!(pool::pool_bytes(), 0);
     assert_eq!(pool::pool_gauge_bytes(), 0);
 }
