@@ -125,11 +125,11 @@ impl<S: 'static> SharedStateCell<S> {
 /// re-checking `is_alive` before each callback so a reentrant unmount cancels remaining updates.
 /// Returns `(had_updates, any_changed)`.
 #[cfg(any(target_arch = "wasm32", test, feature = "test-hooks"))]
-#[doc(hidden)] pub fn drain_runtime_island_updates_checked<S: 'static>(
-    rt: &mut crate::Runtime<S>,
+fn drain_island_updates_with<S: 'static>(
     shared: &crate::app::Shared<S>,
     island_id: u64,
     is_alive: &dyn Fn() -> bool,
+    mut apply: impl FnMut(crate::app::Update<S>) -> bool,
 ) -> (bool, bool) {
     if !is_alive() || shared.core.is_closed() {
         shared.purge_island_updates(island_id);
@@ -150,10 +150,30 @@ impl<S: 'static> SharedStateCell<S> {
             break;
         };
         had_updates = true;
-        any_changed |= rt.update_if(update);
+        any_changed |= apply(update);
     }
     if !is_alive() || shared.core.is_closed() {
         shared.purge_island_updates(island_id);
     }
     (had_updates, any_changed)
+}
+
+#[cfg(any(target_arch = "wasm32", test, feature = "test-hooks"))]
+#[doc(hidden)] pub fn drain_runtime_island_updates_checked<S: 'static>(
+    rt: &mut crate::Runtime<S>,
+    shared: &crate::app::Shared<S>,
+    island_id: u64,
+    is_alive: &dyn Fn() -> bool,
+) -> (bool, bool) {
+    drain_island_updates_with(shared, island_id, is_alive, |update| rt.update_if(update))
+}
+
+#[cfg(any(target_arch = "wasm32", test, feature = "test-hooks"))]
+#[doc(hidden)] pub fn drain_split_runtime_island_updates_checked<S: 'static>(
+    rt: &mut crate::runtime::shared_state::SplitRuntime<S>,
+    shared: &crate::app::Shared<S>,
+    island_id: u64,
+    is_alive: &dyn Fn() -> bool,
+) -> (bool, bool) {
+    drain_island_updates_with(shared, island_id, is_alive, |update| rt.update_if(update))
 }

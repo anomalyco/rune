@@ -201,63 +201,72 @@ impl<S: 'static> Default for RuntimeConfig<S> {
     #[doc(hidden)] pub on_window_pointer: Option<rune_present::timing::stage::SharedWindowPointer>,
 }
 
+pub(crate) fn configure_parts<S: 'static>(
+    core: &mut RuntimeCore,
+    hooks: &mut RuntimeHooks<S>,
+    config: RuntimeConfig<S>,
+) {
+    let RuntimeConfig {
+        map_pointer,
+        on_focus,
+        on_focus_exit,
+        on_key_capture,
+        on_key_up_capture,
+        on_mods,
+        on_visibility,
+        on_url_change,
+        on_service_worker_update,
+        on_network_change,
+        on_clock_change,
+        on_file_drag,
+        on_frame_landed,
+        on_ime,
+        on_magic_tap,
+        on_back_gesture,
+        on_field_menu,
+        on_popup_menu,
+        turn_scope,
+        reveal_fps,
+        core: core_config,
+        panic_fallback,
+        on_panic,
+    } = config;
+    let flags = HookPresenceFlags {
+        has_on_key_up_capture: on_key_up_capture.is_some(),
+        has_on_file_drag: on_file_drag.is_some(),
+        has_on_frame_landed: on_frame_landed.is_some(),
+        has_on_network_change: on_network_change.is_some(),
+        has_on_clock_change: on_clock_change.is_some(),
+    };
+    hooks.map_pointer = map_pointer;
+    hooks.on_focus = on_focus;
+    hooks.on_focus_exit = on_focus_exit;
+    hooks.on_key_capture = on_key_capture;
+    hooks.on_key_up_capture = on_key_up_capture;
+    hooks.on_mods = on_mods;
+    hooks.on_visibility = on_visibility;
+    hooks.on_url_change = on_url_change;
+    hooks.on_service_worker_update = on_service_worker_update;
+    hooks.on_network_change = on_network_change;
+    hooks.on_clock_change = on_clock_change;
+    hooks.on_file_drag = on_file_drag;
+    hooks.on_frame_landed = on_frame_landed;
+    hooks.on_ime = on_ime;
+    hooks.on_magic_tap = on_magic_tap;
+    hooks.on_back_gesture = on_back_gesture;
+    hooks.on_field_menu = on_field_menu;
+    hooks.on_popup_menu = on_popup_menu;
+    hooks.turn_scope = turn_scope;
+    hooks.panic_fallback = panic_fallback;
+    hooks.on_panic = on_panic;
+    apply_runtime_core_config(core, reveal_fps, flags, core_config);
+}
+
 impl<S: 'static> Runtime<S> {
     /// Applies every runtime-level setting and callback collected by `App` or `OverlaySpec`.
     #[doc(hidden)] pub fn configure(&mut self, config: RuntimeConfig<S>) {
-        let RuntimeConfig {
-            map_pointer,
-            on_focus,
-            on_focus_exit,
-            on_key_capture,
-            on_key_up_capture,
-            on_mods,
-            on_visibility,
-            on_url_change,
-            on_service_worker_update,
-            on_network_change,
-            on_clock_change,
-            on_file_drag,
-            on_frame_landed,
-            on_ime,
-            on_magic_tap,
-            on_back_gesture,
-            on_field_menu,
-            on_popup_menu,
-            turn_scope,
-            reveal_fps,
-            core,
-            panic_fallback,
-            on_panic,
-        } = config;
-        let flags = HookPresenceFlags {
-            has_on_key_up_capture: on_key_up_capture.is_some(),
-            has_on_file_drag: on_file_drag.is_some(),
-            has_on_frame_landed: on_frame_landed.is_some(),
-            has_on_network_change: on_network_change.is_some(),
-            has_on_clock_change: on_clock_change.is_some(),
-        };
-        self.hooks.map_pointer = map_pointer;
-        self.hooks.on_focus = on_focus;
-        self.hooks.on_focus_exit = on_focus_exit;
-        self.hooks.on_key_capture = on_key_capture;
-        self.hooks.on_key_up_capture = on_key_up_capture;
-        self.hooks.on_mods = on_mods;
-        self.hooks.on_visibility = on_visibility;
-        self.hooks.on_url_change = on_url_change;
-        self.hooks.on_service_worker_update = on_service_worker_update;
-        self.hooks.on_network_change = on_network_change;
-        self.hooks.on_clock_change = on_clock_change;
-        self.hooks.on_file_drag = on_file_drag;
-        self.hooks.on_frame_landed = on_frame_landed;
-        self.hooks.on_ime = on_ime;
-        self.hooks.on_magic_tap = on_magic_tap;
-        self.hooks.on_back_gesture = on_back_gesture;
-        self.hooks.on_field_menu = on_field_menu;
-        self.hooks.on_popup_menu = on_popup_menu;
-        self.hooks.turn_scope = turn_scope;
-        self.hooks.panic_fallback = panic_fallback;
-        self.hooks.on_panic = on_panic;
-        apply_runtime_core_config(self.core_mut(), reveal_fps, flags, core);
+        let (core, app) = self.split_mut();
+        configure_parts(core, app.hooks, config);
     }
 
     /// Delivers a Service Worker update-ready notification in headless tests, invoking

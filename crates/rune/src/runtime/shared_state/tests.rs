@@ -74,3 +74,79 @@ fn with_runtime_temporarily_does_not_reset_the_headless_recorder_clock() {
     std::fs::remove_file(&path).ok();
     assert!((elapsed - 1.0).abs() < 1e-6, "the lend reset the recording clock: {elapsed}");
 }
+
+#[test]
+fn core_slot_and_split_runtime_preserve_core_and_drop_state_once() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use crate::runtime::RuntimeCore;
+    use crate::text::{FontConfig, TextSystem};
+
+    struct Counted {
+        value: u32,
+        drops: Rc<Cell<usize>>,
+    }
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            self.drops.set(self.drops.get() + 1);
+        }
+    }
+    fn counted_view(_: &Counted, _: &mut crate::Cx<Counted>) -> crate::El {
+        crate::el().size(12.0, 8.0)
+    }
+    fn fresh_core() -> RuntimeCore {
+        let mut text =
+            TextSystem::with_config(FontConfig::new().bundled_fonts(false).system_fonts(false));
+        text.set_respect_user_font_smoothing(false);
+        RuntimeCore::new((64.0, 48.0), Env::default(), text)
+    }
+
+    let mut slot = CoreSlot::new(fresh_core());
+    assert!(slot.is_some());
+    slot.as_mut().expect("core present").t = 2.5;
+    let taken = slot.try_take().expect("take core");
+    assert!(slot.is_none());
+    assert!(slot.try_take().is_none());
+    slot.put(taken);
+    assert_eq!(slot.as_ref().expect("core restored").t, 2.5);
+    // Replacing a live core must route the previous boxed core through `drop_boxed_core`.
+    slot.put(fresh_core());
+    assert_eq!(slot.t, 0.0);
+    drop(slot);
+
+    let drops = Rc::new(Cell::new(0));
+    let mut split = SplitRuntime::new(
+        fresh_core(),
+        Counted { value: 10, drops: Rc::clone(&drops) },
+        counted_view,
+    );
+    split.update(|s, _| s.value += 5);
+    assert!(!split.update_if(|_, _| false));
+    split.with_runtime_temporarily(|rt| {
+        assert_eq!(rt.state.value, 15);
+        rt.state.value = 21;
+    });
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        split.with_runtime_temporarily(|rt| {
+            rt.state.value = 30;
+            panic!("unwind inside split lend");
+        });
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(split.in_turn_scope_state(|s| s.value), 30);
+    split.with_scoped_driver(|core, app| {
+        core.frame(app, 0.0);
+    });
+    assert!(!split.core().tree.nodes.is_empty());
+    assert_eq!(drops.get(), 0);
+    drop(split);
+    assert_eq!(drops.get(), 1);
+
+    let from_rt = SplitRuntime::from_runtime(crate::Runtime::from_core(
+        fresh_core(),
+        Counted { value: 42, drops: Rc::clone(&drops) },
+        counted_view,
+    ));
+    drop(from_rt);
+    assert_eq!(drops.get(), 2);
+}

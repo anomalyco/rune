@@ -199,4 +199,6 @@ macro_rules! runtime_core_fields {
     };
 }
 
+#[doc(hidden)] pub mod split;
+
 pub(super) use runtime_core_fields;

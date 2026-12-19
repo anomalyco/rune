@@ -7,12 +7,12 @@ use std::sync::Arc;
 use crate::app::shell_hooks::{MenuGuard, ShortcutsGuard};
 use crate::app::{IslandControl, IslandHandle, OnWindow, Shared, SharedCore, WebIsland};
 use crate::compose::Compositor;
-use crate::runtime::{AppDriver, Runtime, RuntimeCore};
+use crate::runtime::{AppDriver, RuntimeCore, shared_state::SplitRuntime};
 use crate::{App, Env, Waker};
 
 use super::islands::{
     SharedIslandDefaults, SharedIslandRuntime, app_uses_shared_islands, check_pending_web_app,
-    drain_runtime_island_updates_checked, fail_pending_web_islands, reject_queued_web_islands,
+    drain_split_runtime_island_updates_checked, fail_pending_web_islands, reject_queued_web_islands,
     unsupported_islands_reason,
 };
 use super::overlay::{PendingWebOverlay, WebOverlayDefaults};
@@ -20,7 +20,7 @@ use super::overlay::{PendingWebOverlay, WebOverlayDefaults};
 use super::runtime_start::start_web_runtime;
 #[cfg(debug_assertions)]
 use super::runtime_start::start_web_runtime_with_dev_state;
-use super::runtime_start::drain_runtime_updates_checked;
+use super::runtime_start::drain_split_runtime_updates_checked;
 
 /// Non-generic arguments passed to [`WebApp::render_compositor`].
 #[doc(hidden)] pub type CompositorFrame<'a> = crate::frame::compositor::CompositorArgs<'a>;
@@ -355,7 +355,7 @@ fn with_fonts(mut fonts: &'static [&'static [u8]], extra: Vec<Vec<u8>>) -> &'sta
 
 /// The only per-state-type structure owned by a standalone running web host.
 #[doc(hidden)] pub struct TypedWebApp<S: 'static> {
-    rt: Runtime<S>,
+    rt: SplitRuntime<S>,
     shared: Arc<Shared<S>>,
     compositor: Option<Box<dyn Compositor<S>>>,
     on_frame_drawn: Option<crate::frame::encoded::OnFrameDrawn<S>>,
@@ -465,7 +465,7 @@ fn build_start<S: 'static>(
             })
         } else {
             Box::new(TypedWebApp {
-                rt,
+                rt: SplitRuntime::from_runtime(rt),
                 shared,
                 compositor,
                 on_frame_drawn,
@@ -585,7 +585,7 @@ impl<S: 'static> WebApp for TypedWebApp<S> {
     }
 
     fn drain_updates_checked(&mut self) -> (bool, bool) {
-        drain_runtime_updates_checked(&mut self.rt, &self.shared)
+        drain_split_runtime_updates_checked(&mut self.rt, &self.shared)
     }
 
     fn drain_island_updates_checked(
@@ -593,7 +593,7 @@ impl<S: 'static> WebApp for TypedWebApp<S> {
         island_id: u64,
         is_alive: &dyn Fn() -> bool,
     ) -> (bool, bool) {
-        drain_runtime_island_updates_checked(&mut self.rt, &self.shared, island_id, is_alive)
+        drain_split_runtime_island_updates_checked(&mut self.rt, &self.shared, island_id, is_alive)
     }
 
     fn try_invoke_on_panic(&mut self, report: &crate::PanicReport) -> bool {
@@ -620,7 +620,7 @@ impl<S: 'static> WebApp for TypedWebApp<S> {
 
     fn compositor_animating(&self) -> bool {
         self.compositor.as_ref().is_some_and(|c| c.animating())
-            || self.rt.frame.compositor_redraw_requested()
+            || self.rt.core().frame.compositor_redraw_requested()
     }
 
     fn compositor_draws_own(&self) -> bool {
@@ -628,16 +628,18 @@ impl<S: 'static> WebApp for TypedWebApp<S> {
     }
 
     fn render_compositor(&mut self, args: CompositorFrame<'_>) -> bool {
-        let compositor = self.compositor.as_deref_mut();
-        self.rt.in_turn_scope(|rt| crate::frame::compositor::render(compositor, rt, args))
+        let Some(c) = self.compositor.as_deref_mut() else { return false };
+        self.rt.with_runtime_temporarily(|rt| crate::frame::compositor::render(Some(c), rt, args))
     }
 
     fn render_cpu_compositor(
         &mut self,
         args: crate::frame::compositor::CpuCompositorArgs<'_>,
     ) -> crate::frame::compositor::CpuCompositorOutcome {
-        let compositor = self.compositor.as_deref_mut();
-        self.rt.in_turn_scope(|rt| crate::frame::compositor::render_cpu(compositor, rt, args))
+        let Some(c) = self.compositor.as_deref_mut() else {
+            return crate::frame::compositor::CpuCompositorOutcome { painted: Err(crate::render::cpu_boot::NeedsGpu::Effect), animating: false };
+        };
+        self.rt.with_runtime_temporarily(|rt| crate::frame::compositor::render_cpu(Some(c), rt, args))
     }
 
     fn release_compositor_gpu(&mut self) {
@@ -652,7 +654,7 @@ impl<S: 'static> WebApp for TypedWebApp<S> {
 
     fn inspect_frame(&mut self) {
         if let Some(hook) = self.on_frame_drawn.as_mut() {
-            self.rt.in_turn_scope(|rt| hook(rt));
+            self.rt.with_runtime_temporarily(|rt| hook(rt));
         }
     }
 
@@ -706,7 +708,7 @@ impl<S: 'static> WebApp for TypedWebApp<S> {
     #[cfg(debug_assertions)]
     fn save_dev_state(&mut self) -> Option<Vec<u8>> {
         let ds = self.dev_state.as_ref()?;
-        self.rt.in_turn_scope(|rt| Some(ds.save(&rt.state)))
+        self.rt.in_turn_scope_state(|state| Some(ds.save(state)))
     }
 }
 

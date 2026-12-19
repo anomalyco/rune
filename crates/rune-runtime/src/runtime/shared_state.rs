@@ -17,6 +17,7 @@ use std::rc::{Rc, Weak};
 
 
 use super::api::TurnScope;
+#[doc(hidden)] pub use super::core_prefix::split::SplitRuntime;
 use super::{AppDriver, AppRefMut, KeyEvent, Runtime, RuntimeCore, RuntimeHooks, Tx, Waker};
 
 struct SharedPeer {
@@ -140,6 +141,31 @@ impl SharedStateCore {
 ) {
     if let Some(payload) = payload.take() {
         core.handle_caught_panic(driver, crate::PanicPhase::Update, payload);
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn update_app_unscoped_dyn<S: 'static>(
+    core: &mut RuntimeCore,
+    app: &mut AppRefMut<'_, S>,
+    f: &mut dyn FnMut(&mut S, &mut Tx) -> bool,
+    ordered: bool,
+) -> (bool, Option<NonZeroU64>) {
+    let (mut one, stall) = core.begin_update(app);
+    if core.panic_recovery_enabled() {
+        let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(
+            core.panic_location_capture_enabled(),
+        );
+        let mut changed = false;
+        match catch_unwind_erased(&mut || {
+            changed = f(app.state, &mut one);
+        }) {
+            None => core.finish_update(app, stall, one, changed, ordered),
+            Some(payload) => finish_shared_update_panic(core, app, one, stall, payload),
+        }
+    } else {
+        let changed = f(app.state, &mut one);
+        core.finish_update(app, stall, one, changed, ordered)
     }
 }
 
@@ -289,28 +315,71 @@ impl Drop for PeerSubscription {
     }
 }
 
-/// One window's retained tree, lent to a temporary `Runtime<S>` only for the synchronous
-/// [`SharedRuntime::with_runtime_temporarily_dyn`]. It derefs to the tree, so a host that holds a
+/// Drops a boxed [`RuntimeCore`] inside one non-generic, non-inlined function so generic owners
+/// ([`CoreSlot`], [`SharedRuntime<S>`], [`SplitRuntime<S>`], `SharedIslandRuntime<S>`) share a
+/// single copy of `RuntimeCore`'s field drop glue across all state types `S` and codegen units.
+#[cold]
+#[inline(never)]
+fn drop_boxed_core(core: Option<Box<RuntimeCore>>) {
+    drop(core);
+}
+
+/// One window's retained tree, held in `Option<Box<RuntimeCore>>` so dropping a generic owner
+/// clears the single null-pointer niche and forwards teardown to [`drop_boxed_core`] instead of
+/// duplicating `RuntimeCore`'s drop glue per `S`. It derefs to the tree, so a host that holds a
 /// window keeps reading `window.core.…`, and unwraps to nothing only while lent: a lend moves
 /// the tree out and back, so no placeholder `RuntimeCore` (and no `TextSystem`) is built.
-#[doc(hidden)] pub struct CoreSlot(Option<RuntimeCore>);
+#[doc(hidden)] pub struct CoreSlot(Option<Box<RuntimeCore>>);
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 impl CoreSlot {
-    #[inline(always)]
+    #[inline(never)]
     #[doc(hidden)] pub fn new(core: RuntimeCore) -> Self {
-        Self(Some(core))
+        Self(Some(Box::new(core)))
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn is_some(&self) -> bool {
+        self.0.is_some()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn is_none(&self) -> bool {
+        self.0.is_none()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn as_ref(&self) -> Option<&RuntimeCore> {
+        self.0.as_deref()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn as_mut(&mut self) -> Option<&mut RuntimeCore> {
+        self.0.as_deref_mut()
     }
 
     /// Moves the tree into a temporary `Runtime<S>`; [`Self::put`] hands it back.
     #[inline(always)]
     #[doc(hidden)] pub fn take(&mut self) -> RuntimeCore {
-        self.0.take().expect("shared runtime core is already lent")
+        *self.0.take().expect("shared runtime core is already lent")
     }
 
+    /// Takes the tree if present, returning `None` while already lent.
     #[inline(always)]
-    fn put(&mut self, core: RuntimeCore) {
-        self.0 = Some(core);
+    #[doc(hidden)] pub fn try_take(&mut self) -> Option<RuntimeCore> {
+        self.0.take().map(|core| *core)
+    }
+
+    #[inline(never)]
+    #[doc(hidden)] pub fn put(&mut self, core: RuntimeCore) {
+        drop_boxed_core(self.0.replace(Box::new(core)));
+    }
+}
+
+impl Drop for CoreSlot {
+    #[inline(always)]
+    fn drop(&mut self) {
+        drop_boxed_core(self.0.take());
     }
 }
 
@@ -319,7 +388,7 @@ impl std::ops::Deref for CoreSlot {
     #[inline(always)]
     #[track_caller]
     fn deref(&self) -> &RuntimeCore {
-        self.0.as_ref().expect("shared runtime core is lent to a temporary Runtime<S>")
+        self.0.as_deref().expect("shared runtime core is lent to a temporary Runtime<S>")
     }
 }
 
@@ -327,7 +396,7 @@ impl std::ops::DerefMut for CoreSlot {
     #[inline(always)]
     #[track_caller]
     fn deref_mut(&mut self) -> &mut RuntimeCore {
-        self.0.as_mut().expect("shared runtime core is lent to a temporary Runtime<S>")
+        self.0.as_deref_mut().expect("shared runtime core is lent to a temporary Runtime<S>")
     }
 }
 
@@ -532,22 +601,7 @@ impl<S: 'static> SharedRuntime<S> {
                 hooks,
                 state_mutated: Some(&mut mutated),
             };
-            let (mut one, stall) = core.begin_update(&app);
-            if core.panic_recovery_enabled() {
-                let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(
-                    core.panic_location_capture_enabled(),
-                );
-                let mut changed = false;
-                match catch_unwind_erased(&mut || {
-                    changed = f(app.state, &mut one);
-                }) {
-                    None => core.finish_update(&mut app, stall, one, changed, ordered),
-                    Some(payload) => finish_shared_update_panic(core, &mut app, one, stall, payload),
-                }
-            } else {
-                let changed = f(app.state, &mut one);
-                core.finish_update(&mut app, stall, one, changed, ordered)
-            }
+            update_app_unscoped_dyn(core, &mut app, f, ordered)
         };
         self.note_mutated(mutated);
         out
