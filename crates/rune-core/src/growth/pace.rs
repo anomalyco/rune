@@ -145,11 +145,13 @@ impl GrowTrack {
     pub(super) fn land_stage(&mut self, target64: f64) {
         self.restore += self.lift();
         self.lift = Lift::None;
+        self.lift_cap = None;
         self.set_exact_h(target64);
         self.v = 0.0;
         self.a = 0.0;
         self.rest_age = 0.0;
         self.stage = Stage::Free;
+        self.stage_lift_start = None;
         if self.streaming && matches!(self.motion, Motion::Fold { .. }) {
             self.mask = 0.0;
             self.activate_deferred_stream();
@@ -163,13 +165,18 @@ impl GrowTrack {
         if landed_stage {
             self.restore += self.lift();
             self.lift = Lift::None;
+            self.lift_cap = None;
             self.stage = Stage::Free;
+            self.stage_lift_start = None;
         }
         self.set_exact_h(target64);
         self.v = 0.0;
         self.a = 0.0;
         // A glide that shut keeps its contents lifted until what it folded away has left.
-        if !self.shut() { self.lift = Lift::None; }
+        if !self.shut() {
+            self.lift = Lift::None;
+            self.lift_cap = None;
+        }
         if landed_stage && self.streaming && matches!(self.motion, Motion::Fold { .. }) {
             self.activate_deferred_stream();
         } else if !self.streaming {
@@ -185,23 +192,25 @@ impl GrowTrack {
             return;
         }
         self.stage = Stage::Free;
+        self.stage_lift_start = None;
         if let Lift::Easing { a, b } = self.lift {
             let at_target = a + b * self.target;
             if !at_target.is_finite() || at_target.abs() > 1e-4 {
-                let lift = (a + b * self.h).max(0.0);
+                let lift = self.lift();
                 let d = self.target - self.h;
                 let next = (lift > 1e-4 && d.abs() >= 1e-4)
-                    .then(|| Lift::Easing { a: lift * self.target / d, b: -lift / d });
-                self.lift = next
-                    .filter(|l| matches!(l, Lift::Easing { a, b } if a.is_finite() && b.is_finite()))
-                    .unwrap_or(Lift::None);
+                    .then(|| Lift::Easing { a: lift * self.target / d, b: -lift / d })
+                    .filter(|l| matches!(l, Lift::Easing { a, b } if a.is_finite() && b.is_finite()));
+                self.lift = next.unwrap_or(Lift::None);
+                self.lift_cap = (next.is_some() && d < 0.0).then_some(lift);
             }
         }
     }
 
     /// Keeps an opening fold's active [`Stage`] intact when a deferred-streaming row retargets
     /// without crossing below its stop, re-aiming any [`Lift::Easing`] so `lift(aim)` matches the
-    /// new remainder `target - aim` continuously from `self.h`.
+    /// new remainder `target - aim` continuously from `self.h` while keeping any explicit
+    /// `stage_lift_start` unlifted prefix (`lift == 0` for `h <= stage_lift_start`).
     pub(super) fn retarget_deferred_stage(&mut self, target: f32, lift: f32) -> bool {
         let Some(aim) = self.stop_at() else {
             return false;
@@ -210,11 +219,19 @@ impl GrowTrack {
             return false;
         }
         self.target = target;
-        if let Lift::Easing { a, b } = self.lift {
+        let lift_anchor = if let Some(base_start) = self.stage_lift_start {
+            Some(if self.h < base_start && lift <= 1.0 / 64.0 {
+                (base_start.min(aim), 0.0)
+            } else {
+                (self.h, lift)
+            })
+        } else if matches!(self.lift, Lift::Easing { .. }) {
+            Some((self.h, lift))
+        } else {
+            None
+        };
+        if let Some((lift_start, start_lift)) = lift_anchor {
             let end = (target - aim).max(0.0);
-            let in_spare = lift <= 1.0 / 64.0 && b > 1.0 / 64.0;
-            let lift_start = if in_spare { (-a / b).clamp(self.h, aim) } else { self.h };
-            let start_lift = if in_spare { 0.0 } else { lift };
             let lift_d = aim - lift_start;
             self.lift = if end <= 1e-4 && start_lift <= 1e-4 {
                 Lift::None
@@ -224,6 +241,7 @@ impl GrowTrack {
             } else {
                 Lift::Easing { a: end, b: 0.0 }
             };
+            self.lift_cap = None;
         }
         true
     }

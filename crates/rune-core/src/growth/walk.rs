@@ -68,6 +68,7 @@ struct Dev {
     limit: f32,
     stage: Option<f32>,
     slide: Option<(f32, f32)>,
+    lift_cap: Option<f32>,
     /// `hide_above` cut it under a stuck header, and nothing has replaced that yet.
     riding: bool,
     restore: f32,
@@ -81,7 +82,7 @@ struct Dev {
 
 impl Dev {
     fn settled(h: f32) -> Dev {
-        Dev { h, h_exact: f64::from(h), v: 0.0, target: h, age: 0.0, mask: 0.0, streaming: false, whole: false, duration: 0.0, span: 0.0, glide: None, feather: None, limit: f32::INFINITY, stage: None, slide: None, riding: false, restore: 0.0, give: None, paced: false, rate: 0.0, ended: 0.0, restart: 0.0, shut: false }
+        Dev { h, h_exact: f64::from(h), v: 0.0, target: h, age: 0.0, mask: 0.0, streaming: false, whole: false, duration: 0.0, span: 0.0, glide: None, feather: None, limit: f32::INFINITY, stage: None, slide: None, lift_cap: None, riding: false, restore: 0.0, give: None, paced: false, rate: 0.0, ended: 0.0, restart: 0.0, shut: false }
     }
 
     fn exact_h(&self) -> f64 {
@@ -134,12 +135,18 @@ impl Dev {
             }
             let d = target - self.h;
             self.slide = (lift > 1.0 / 64.0 && d.abs() > 1.0 / 64.0).then(|| (lift * target / d, -lift / d));
+            // differs from dev: cap shrinking lift easings (`d < 0`) so braking momentum past the
+            // starting height does not push lifted contents further upward.
+            self.lift_cap = (self.slide.is_some() && d < 0.0).then_some(lift);
             self.riding = false;
         }
     }
 
     fn lift(&self) -> f32 {
-        self.slide.map_or(0.0, |(a, b)| (a + b * self.h).max(0.0))
+        self.slide.map_or(0.0, |(a, b)| {
+            let raw = (a + b * self.h).max(0.0);
+            self.lift_cap.map_or(raw, |cap| raw.min(cap))
+        })
     }
 
     fn hide_above(&mut self, above: f32) -> f32 {
@@ -148,6 +155,7 @@ impl Dev {
         self.set_exact_h(self.exact_h() - f64::from(cut));
         self.span = (self.target - self.h).abs();
         self.slide = Some((pinned, -1.0));
+        self.lift_cap = None;
         self.riding = true;
         cut
     }
@@ -158,6 +166,7 @@ impl Dev {
         let (d, end) = (stage - h, self.target - stage);
         let b = if d > 1.0 / 64.0 { (end - from) / d } else { 0.0 };
         self.slide = Some((if d > 1.0 / 64.0 { from - b * h } else { end }, b));
+        self.lift_cap = None;
         self.riding = false;
         self.stage = Some(stage);
         self.span = d;
@@ -169,11 +178,16 @@ impl Dev {
 
     fn set_kind(&mut self, streaming: bool, whole: bool, glide: Option<(FoldGlide, f32)>) {
         self.streaming = streaming;
+        self.whole = whole;
+        // differs from dev: let an active opening fold stage finish landing before switching to
+        // streaming pace so its positive-slope lift never extrapolates past its stop.
+        if streaming && !self.paced && self.stage.is_some() && self.glide.is_some() && !self.shut {
+            return;
+        }
         if streaming && !self.paced {
             self.restart = 0.0;
         }
         self.paced |= streaming;
-        self.whole = whole;
         let glide = glide.filter(|_| !streaming);
         if glide.is_none() {
             // differs from dev: leaving a staged stop re-interpolates any lift that does not
@@ -184,11 +198,13 @@ impl Dev {
             {
                 let at_target = a + b * self.target;
                 if !at_target.is_finite() || at_target.abs() > 1e-4 {
-                    let lift = (a + b * self.h).max(0.0);
+                    let lift = self.lift();
                     let d = self.target - self.h;
                     let next = (lift > 1e-4 && d.abs() >= 1e-4)
-                        .then(|| (lift * self.target / d, -lift / d));
-                    self.slide = next.filter(|(na, nb)| na.is_finite() && nb.is_finite());
+                        .then(|| (lift * self.target / d, -lift / d))
+                        .filter(|(na, nb)| na.is_finite() && nb.is_finite());
+                    self.slide = next;
+                    self.lift_cap = (next.is_some() && d < 0.0).then_some(lift);
                 }
             }
             self.shut = false;
@@ -209,6 +225,7 @@ impl Dev {
         if self.stage.is_some() && rem.abs() < DEV_SETTLE {
             self.restore += self.lift();
             self.slide = None;
+            self.lift_cap = None;
             self.riding = false;
             self.set_exact_h(target64);
             self.v = 0.0;
@@ -292,6 +309,7 @@ impl Dev {
             if self.stage.is_some() {
                 self.restore += self.lift();
                 self.slide = None;
+                self.lift_cap = None;
                 self.riding = false;
                 self.stage = None;
             }
@@ -299,6 +317,7 @@ impl Dev {
             self.v = 0.0;
             if !self.shut {
                 self.slide = None;
+                self.lift_cap = None;
                 self.riding = false;
             }
             if !self.streaming {
@@ -346,7 +365,9 @@ enum Ev {
 
 const FOLD: Spring = Spring::new(0.18, 0.0);
 
-/// Every event a row can be handed, from the app's kinds to the frame's substeps.
+/// Every non-streaming event a row can be handed, from the app's kinds to the frame's substeps.
+/// `streaming: true` stays out of the exhaustive walk because `Dev::climb` models the pre-C^2
+/// pacer; deferred streaming transitions are checked directly below and in `handoff_tests`.
 fn alphabet() -> Vec<Ev> {
     let mut events = vec![
         Ev::Kind { streaming: false, whole: false, fold: None },
@@ -460,5 +481,23 @@ fn every_sequence_of_events_matches_dev() {
     let events = alphabet();
     for from in [0.0, 640.0] {
         explore(GrowTrack::settled(from), Dev::settled(from), &events, DEPTH, &mut Vec::new());
+    }
+}
+
+#[test]
+fn deferred_stage_set_kind_matches_dev() {
+    let fold = Some((FoldGlide { spring: FOLD, feather: None }, 900.0));
+    let (mut t, mut d) = (GrowTrack::settled(28.0), Dev::settled(28.0));
+    let mut path = Vec::new();
+    for e in [
+        Ev::Kind { streaming: false, whole: false, fold },
+        Ev::Retarget(640.0),
+        Ev::RideUp(90.0),
+        Ev::Kind { streaming: true, whole: false, fold: None },
+        Ev::Kind { streaming: true, whole: true, fold },
+        Ev::Kind { streaming: false, whole: false, fold: None },
+    ] {
+        drive(&mut t, &mut d, e, &path);
+        path.push(e);
     }
 }

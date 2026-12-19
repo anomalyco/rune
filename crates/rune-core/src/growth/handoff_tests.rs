@@ -134,15 +134,32 @@ fn ride_to_streaming_handoff_never_diverges_lift() {
     shrinking.retarget(500.0);
     assert!(!shrinking.staged() && shrinking.paced() && matches!(shrinking.motion, Motion::Spring));
     assert!((shrinking.lift() - lift_at_shrink).abs() < 1e-2);
+    let mut peak_h = shrinking.h;
+    let mut prev_lift = lift_at_shrink;
     for _ in 0..360 {
         for dt in substeps(1.0 / 120.0) {
             shrinking.step_by(dt, GROWTH, &edge::FEATHER, false, false);
         }
-        assert!(shrinking.lift() <= lift_at_shrink + 1e-2);
+        peak_h = peak_h.max(shrinking.h);
+        let lift = shrinking.lift();
+        assert!(
+            lift <= lift_at_shrink + 1e-3,
+            "braking overshoot pushed lift above start: {lift} > {lift_at_shrink} at h={}",
+            shrinking.h,
+        );
+        assert!(
+            lift <= prev_lift + 1e-3,
+            "lift must decay monotonically across braking overshoot: {prev_lift} -> {lift}",
+        );
+        prev_lift = lift;
         if !shrinking.moving() {
             break;
         }
     }
+    assert!(
+        peak_h > 635.0,
+        "expected brake_rewrap momentum overshoot past 635 pt, got {peak_h}",
+    );
     assert!(!shrinking.moving() && (shrinking.h - 500.0).abs() <= 1e-4 && shrinking.lift() == 0.0);
 
     // On-screen `RideTo` (`aim == target`) and `Stage::StopAt` both defer and hand off cleanly.
@@ -172,6 +189,80 @@ fn ride_to_streaming_handoff_never_diverges_lift() {
         assert!(!g.moving() && !g.staged() && g.paced() && matches!(g.motion, Motion::Spring));
         assert!((g.h - target).abs() <= 1e-4 && g.lift() == 0.0);
     }
+}
+
+#[test]
+fn deferred_stage_preserves_spare_lift_start_across_tiny_slope_and_aim_retargets() {
+    // (a) Tiny initial slope (`b = 2 / 320 = 0.00625 < 1/64`): growing to 2,500 while still in
+    // the spare prefix (`h < 588`) must keep lift at 0 through `h = 588`.
+    let mut tiny = GrowTrack::settled(28.0);
+    tiny.set_kind(false, false, Some(fold_kind(f32::INFINITY)));
+    tiny.retarget(910.0);
+    tiny.ride_up_within(882.0, 320.0, 560.0);
+    tiny.set_exact_h(400.0);
+    tiny.set_kind(true, false, None);
+    tiny.retarget(2500.0);
+    for h in [400.0_f64, 500.0, 588.0] {
+        tiny.set_exact_h(h);
+        assert_eq!(
+            tiny.lift(),
+            0.0,
+            "tiny-slope retarget must stay unlifted at h={h}"
+        );
+    }
+    tiny.set_exact_h(908.0);
+    assert!((tiny.lift() - 1592.0).abs() < 1e-2, "got {}", tiny.lift());
+
+    // (b) Temporarily retargeting to `aim` (`Lift::None`) then back to 2,500 while `h < 588`
+    // must resume the exact unlifted prefix up to `588`.
+    let mut aim = GrowTrack::settled(28.0);
+    aim.set_kind(false, false, Some(fold_kind(f32::INFINITY)));
+    aim.retarget(2500.0);
+    aim.ride_up_within(2472.0, 320.0, 560.0);
+    aim.set_exact_h(400.0);
+    aim.set_kind(true, false, None);
+    aim.retarget(908.0);
+    assert_eq!(aim.lift, Lift::None);
+    assert_eq!(aim.stage_lift_start, Some(588.0));
+    aim.set_exact_h(500.0);
+    aim.retarget(2500.0);
+    for h in [500.0_f64, 588.0] {
+        aim.set_exact_h(h);
+        assert_eq!(
+            aim.lift(),
+            0.0,
+            "aim-roundtrip retarget must stay unlifted at h={h}"
+        );
+    }
+    aim.set_exact_h(908.0);
+    assert!((aim.lift() - 1592.0).abs() < 1e-2, "got {}", aim.lift());
+
+    // Nested height shift moves `stage_lift_start` in lockstep (`588 -> 638`).
+    aim.set_exact_h(500.0);
+    aim.shift_nested_height(50.0);
+    assert_eq!(aim.stage_lift_start, Some(638.0));
+    aim.retarget(2600.0);
+    aim.set_exact_h(600.0);
+    assert_eq!(
+        aim.lift(),
+        0.0,
+        "shifted spare prefix must remain unlifted below 638"
+    );
+    aim.set_exact_h(958.0);
+    assert!((aim.lift() - 1642.0).abs() < 1e-2, "got {}", aim.lift());
+
+    // Once past `stage_lift_start`, a deferred retarget anchors continuously at `self.h`.
+    aim.set_exact_h(700.0);
+    let before = aim.lift();
+    assert!(before > 100.0);
+    aim.retarget(2650.0);
+    assert!(
+        (aim.lift() - before).abs() < 1e-2,
+        "lift jumped: {before} -> {}",
+        aim.lift()
+    );
+    aim.set_exact_h(958.0);
+    assert!((aim.lift() - 1692.0).abs() < 1e-2, "got {}", aim.lift());
 }
 
 #[test]

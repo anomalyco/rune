@@ -149,10 +149,11 @@ fn streaming_fold_collapse_settles_on_fold_spring_promptly() {
     struct State {
         open: bool,
         streaming: bool,
+        body_h: f32,
     }
 
     fn view(s: &State, _: &mut Cx<State>) -> El {
-        let h = if s.open { 2500.0 } else { 28.0 };
+        let h = if s.open { s.body_h } else { 28.0 };
         let thought = el()
             .key("thought")
             .w_full()
@@ -179,14 +180,15 @@ fn streaming_fold_collapse_settles_on_fold_spring_promptly() {
     let mut rt = Runtime::new(
         State {
             open: true,
-            streaming: true,
+            streaming: false,
+            body_h: 2400.0,
         },
         view,
         (300.0, 900.0),
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
-    for _ in 0..4 {
+    for _ in 0..2 {
         rt.frame(1.0 / 120.0);
     }
     let thought_id = rt
@@ -197,29 +199,57 @@ fn streaming_fold_collapse_settles_on_fold_spring_promptly() {
         .find(|n| n.key.as_deref() == Some("thought"))
         .unwrap()
         .id;
-    assert!(rt.core().motion.grows[&thought_id].paced());
+
+    // Enable streaming and grow in a subsequent commit (the initial frame snaps via `restarted`,
+    // which leaves `pace` at `Rest`) so `thought` is actively climbing under `Pace::Climbing`.
+    rt.update(|s, _| {
+        s.streaming = true;
+        s.body_h = 2500.0;
+    });
+    for _ in 0..4 {
+        rt.frame(1.0 / 120.0);
+    }
+    let climbing = &rt.core().motion.grows[&thought_id];
+    assert!(
+        climbing.paced() && climbing.moving(),
+        "expected active Pace::Climbing before collapse: {climbing:?}",
+    );
 
     rt.update(|s, _| {
         s.open = false;
         s.streaming = false;
     });
     let mut frames = 0usize;
+    let mut near_secs = None;
     while frames < 240 {
         rt.frame(1.0 / 120.0);
         frames += 1;
-        if !rt.core().motion.grows[&thought_id].moving() {
+        let g = &rt.core().motion.grows[&thought_id];
+        if frames == 1 {
+            assert!(
+                !g.paced(),
+                "collapse must clear Pace::Climbing on frame 1: {g:?}"
+            );
+        }
+        if near_secs.is_none() && g.h <= 28.5 {
+            near_secs = Some(frames as f32 / 120.0);
+        }
+        if !g.moving() {
             break;
         }
     }
+    let near = near_secs.expect("collapse reached within 0.5 pt of target");
     let secs = frames as f32 / 120.0;
+    // `Spring::new(0.20, 0.0)` over ~2,400 pt reaches 0.5 pt in ~0.35 s and full `SETTLE` in
+    // ~0.43 s (versus > 3.5 s under `brake_rewrap`'s 690 pt/s cap).
     assert!(
-        secs < 0.55,
-        "streaming fold collapse took {secs:.3} s (expected < 0.55 s on 0.20 s fold spring)",
+        near < 0.40 && secs < 0.50,
+        "streaming fold collapse took near={near:.3} s, settle={secs:.3} s",
     );
     let g = &rt.core().motion.grows[&thought_id];
     assert!(
         !g.moving() && !g.paced() && (g.h - 28.0).abs() <= 0.5,
-        "got {g:?}"
+        "got {g:?}",
     );
 }
 

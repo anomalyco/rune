@@ -235,8 +235,14 @@ pub struct GrowTrack {
     pub(crate) motion: Motion,
     /// Where the glide stops, when it stops short of the target.
     pub(crate) stage: Stage,
+    /// Height where a `ride_up_within` lift ramp begins (`h + spare`), kept across deferred
+    /// streaming retargets even when the slope is tiny or `target` briefly equals `stage`.
+    pub(crate) stage_lift_start: Option<f32>,
     /// How the contents draw against the height.
     pub(crate) lift: Lift,
+    /// Upper bound on `Lift::Easing` after a shrinking retarget (`d < 0`) so braking momentum past
+    /// the starting height does not push lifted contents further upward.
+    pub(crate) lift_cap: Option<f32>,
     /// Points of lifted contents put back above the row as its glide landed whole, for its
     /// viewport's offset to take up (`Runtime::restore_above`).
     #[doc(hidden)]
@@ -278,7 +284,7 @@ fn with_safe_duration(spring: Spring, dur: f32) -> Spring {
 impl GrowTrack {
     pub fn settled(h: f32) -> GrowTrack {
         let h = if h.is_finite() { h } else { 0.0 };
-        GrowTrack { h, v: 0.0, target: h, age: 0.0, mask: 0.0, linear_edge: false, streaming: false, whole: false, duration: 0.0, span: 0.0, motion: Motion::Spring, stage: Stage::Free, lift: Lift::None, restore: 0.0, give: None, pace: Pace::Rest, rate: 0.0, raw_rate: 0.0, a: 0.0, rest_age: 0.0, rested_at: None, was_moving: false, h_exact: f64::from(h) }
+        GrowTrack { h, v: 0.0, target: h, age: 0.0, mask: 0.0, linear_edge: false, streaming: false, whole: false, duration: 0.0, span: 0.0, motion: Motion::Spring, stage: Stage::Free, stage_lift_start: None, lift: Lift::None, lift_cap: None, restore: 0.0, give: None, pace: Pace::Rest, rate: 0.0, raw_rate: 0.0, a: 0.0, rest_age: 0.0, rested_at: None, was_moving: false, h_exact: f64::from(h) }
     }
 
     #[inline] #[doc(hidden)]
@@ -337,6 +343,9 @@ impl GrowTrack {
             Stage::Free => {}
             Stage::StopAt(at) | Stage::RideTo(at) => *at = shift(*at),
         }
+        if let Some(start) = &mut self.stage_lift_start {
+            *start = shift(*start);
+        }
         let dy = self.h - old_h;
         match &mut self.lift {
             Lift::None => {}
@@ -387,6 +396,7 @@ impl GrowTrack {
             self.target = target;
             self.span = (target - self.h).abs();
             self.stage = Stage::Free;
+            self.stage_lift_start = None;
             self.give = None;
             let fold_limit = match &mut self.motion {
                 Motion::Fold { limit, shut, .. } => { *shut = target < self.h; Some(*limit) }
@@ -413,11 +423,13 @@ impl GrowTrack {
             // by N points and reopened by exactly N draws on its bottom edge by arithmetic, with
             // a slope of exactly -1.0: that's still an easing, and its edge still feathers.
             let d = target - self.h;
-            self.lift = if lift > 1.0 / 64.0 && d.abs() > 1.0 / 64.0 {
-                Lift::Easing { a: lift * target / d, b: -lift / d }
+            if lift > 1.0 / 64.0 && d.abs() > 1.0 / 64.0 {
+                self.lift = Lift::Easing { a: lift * target / d, b: -lift / d };
+                self.lift_cap = (d < 0.0).then_some(lift);
             } else {
-                Lift::None
-            };
+                self.lift = Lift::None;
+                self.lift_cap = None;
+            }
         }
     }
 
@@ -427,7 +439,10 @@ impl GrowTrack {
         match self.lift {
             Lift::None => 0.0,
             Lift::Riding { pinned } => (pinned - self.h).max(0.0),
-            Lift::Easing { a, b } => (a + b * self.h).max(0.0),
+            Lift::Easing { a, b } => {
+                let raw = (a + b * self.h).max(0.0);
+                self.lift_cap.map_or(raw, |cap| raw.min(cap))
+            }
         }
     }
 
@@ -456,6 +471,7 @@ impl GrowTrack {
         self.set_exact_h(self.exact_h() - f64::from(cut));
         self.span = (self.target - self.h).abs();
         self.lift = Lift::Riding { pinned };
+        self.lift_cap = None;
         cut
     }
 
@@ -467,6 +483,7 @@ impl GrowTrack {
         self.set_exact_h((self.exact_h() - f64::from(cut)).max(f64::from(self.target)));
         self.span = (self.target - self.h).abs();
         self.lift = Lift::None;
+        self.lift_cap = None;
         cut
     }
 
@@ -498,6 +515,8 @@ impl GrowTrack {
         let lift_d = stage - lift_start;
         let b = if lift_d > 1.0 / 64.0 { (end - from) / lift_d } else { 0.0 };
         self.lift = Lift::Easing { a: if lift_d > 1.0 / 64.0 { from - b * lift_start } else { end }, b };
+        self.lift_cap = None;
+        self.stage_lift_start = Some(lift_start);
         self.stage = if from <= 1.0 / 64.0 && sweep.is_finite() {
             Stage::RideTo(stage)
         } else {
@@ -519,6 +538,7 @@ impl GrowTrack {
     #[doc(hidden)]
     pub fn forget_folded(&mut self) {
         self.lift = Lift::None;
+        self.lift_cap = None;
         if let Motion::Fold { shut, .. } = &mut self.motion {
             *shut = false;
         }
