@@ -955,7 +955,7 @@ fn retained_behind_threshold_releases_all_viewport_sizes_at_16_frames() {
 #[test]
 fn is_damage_behind_for_matches_only_behind_and_preserves_kept_behind_catchup() {
     let Some(gpu) = Gpu::test_headless_or_noop() else { return };
-    fn view(_: &u8, _: &mut Cx<u8>) -> El<u8> {
+    fn view(_: &u8, _: &mut Cx<u8>) -> El {
         el().w_full().h_full().fill(Color { r: 0.1, g: 0.1, b: 0.12, a: 1.0 })
     }
     let size = (64u32, 64u32);
