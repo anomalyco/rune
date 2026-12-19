@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use crate::runtime::paint::PaintSlotExt as _;
 use crate::{
     Color, Cx, Direction, El, Env, GrowthSpec, RetainedFallbackReason, RetainedRegion, Runtime, Tx,
-    col, el, row,
+    col, el, row, text,
 };
 #[allow(unused_imports)]
 use rune_runtime_paint::paint_ext::*;
@@ -395,6 +395,8 @@ fn retained_splice_coalescing_stops_at_barriers_and_unsupported_parents() {
         GrowthLeaf,
         Nested,
         Absolute,
+        Text,
+        ColdVisual,
     }
 
     struct State {
@@ -434,6 +436,8 @@ fn retained_splice_coalescing_stops_at_barriers_and_unsupported_parents() {
                 .size(2.0, 2.0)
                 .child(el().key("inner").size(1.0, 1.0)),
             Barrier::Absolute => el().key("abs").size(1.0, 1.0).absolute(0.0, 0.0),
+            Barrier::Text => text("hello").key("txt"),
+            Barrier::ColdVisual => el().key("vis").size(1.0, 1.0).hover_fill(Color::WHITE),
         };
         let suffix_key = if s.renamed { "b-renamed" } else { "b-0" };
         col()
@@ -452,6 +456,8 @@ fn retained_splice_coalescing_stops_at_barriers_and_unsupported_parents() {
         ("growth-leaf", Barrier::GrowthLeaf, 1),
         ("nested", Barrier::Nested, 2),
         ("absolute", Barrier::Absolute, 1),
+        ("text", Barrier::Text, 1),
+        ("cold-visual", Barrier::ColdVisual, 1),
     ] {
         let make = || {
             let mut rt = Runtime::new(

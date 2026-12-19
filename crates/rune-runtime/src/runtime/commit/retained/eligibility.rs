@@ -255,7 +255,9 @@ fn is_coalesceable_keyed_leaf(n: &Node) -> bool {
         && n.id != NodeId(0)
         && n.key.is_some()
         && n.cold.get().is_none()
+        && n.text().is_none()
         && n.handlers.is_empty()
+        && n.vis.cold.is_empty()
         && n.flow() == crate::el::Flow::Ltr
         && n.in_row() == RowLayout::Free
         && !n.virtual_list()
@@ -278,8 +280,9 @@ fn is_coalesceable_keyed_leaf(n: &Node) -> bool {
 
 /// Extends a single-node leaf at `old_idx` (whose parent is `old_parent`) into a maximal
 /// contiguous run of plain, in-flow, keyed leaf siblings strictly before `limit` that share
-/// `old_parent`, stopping at spine ancestors, unkeyed or out-of-flow nodes, handlers, cold
-/// metadata, nested subtrees, and unsupported parents via `plain_reuse`'s parent predicates.
+/// `old_parent`, stopping at spine ancestors, unkeyed or out-of-flow nodes, handlers, text, cold
+/// metadata, cold visuals, nested subtrees, and unsupported parents via `plain_reuse`'s parent
+/// predicates.
 ///
 /// Callers should check `old_nodes[old_idx].in_flow()` before calling so out-of-flow sibling runs
 /// skip the helper. Caller guarantees `old_idx < limit <= old_nodes.len()`, `!on_spine[old_idx]`,
