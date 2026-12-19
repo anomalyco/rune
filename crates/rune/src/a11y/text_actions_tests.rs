@@ -13,6 +13,7 @@ use super::tests_support::{ak_node, press_key};
 use super::tree::{element_id, split_id};
 use super::{Actions, Activation, Deactivation};
 use crate::edit::Key;
+use crate::runtime::web_ext::WebA11yTreeMirrorCoreExt;
 use crate::{
     A11yTextAction, AccessibilityLink, Cursor, Cx, El, Env, OverlayTarget, Runtime, TextEdit,
     TextStyle, Tx, col, el, text_input,
@@ -637,21 +638,15 @@ fn rejects_invalid_utf8_out_of_bounds_and_stale_requests() {
         ));
     }
 
-    // Empty text allows only (0, 0).
+    // Empty text rejects unfenced selection while full sync is pending, then allows only (0, 0).
     rt.update(|s, _| s.edit = TextEdit::new(""));
     rt.frame(0.0);
-    let snap = rt.accessibility_tree();
+    let empty_id = ak_node(&rt.accessibility_tree(), "ed").0;
+    assert!(!rt.accessibility_action("ed", Ak::SetTextSelection, sel_data(empty_id, 0, empty_id, 0)));
+    let snap = link.service(&mut rt, "Window").expect("publish empty");
     let (empty_id, _) = ak_node(&snap, "ed");
-    assert!(rt.accessibility_action(
-        "ed",
-        Ak::SetTextSelection,
-        sel_data(empty_id, 0, empty_id, 0)
-    ));
-    assert!(!rt.accessibility_action(
-        "ed",
-        Ak::SetTextSelection,
-        sel_data(empty_id, 0, empty_id, 1)
-    ));
+    assert!(rt.accessibility_action("ed", Ak::SetTextSelection, sel_data(empty_id, 0, empty_id, 0)));
+    assert!(!rt.accessibility_action("ed", Ak::SetTextSelection, sel_data(empty_id, 0, empty_id, 1)));
 }
 
 #[test]
@@ -886,6 +881,11 @@ fn ed_view(s: &EdState, _: &mut Cx<EdState>) -> El {
         })
 }
 
+fn opt_ed_view(s: &EdState, cx: &mut Cx<EdState>) -> El {
+    let c = col().size(160.0, 40.0);
+    if s.acts.is_empty() { c } else { c.child(ed_view(s, cx)) }
+}
+
 fn key_path<S: 'static>(rt: &Runtime<S>, key: &str) -> String {
     rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().path.to_string()
 }
@@ -916,12 +916,16 @@ fn rejects_oversized_payloads_and_stale_published_selections() {
     rt.state.log.clear();
 
     // Stale SetTextSelection after publishing "abcd" and drifting live text to "wxyz".
+    let pre_id = ak_node(&rt.accessibility_tree(), "ed").0;
+    let sel_req = |node| ActionRequest { action: Ak::SetTextSelection, target_tree: TreeId::ROOT, target_node: pre_id, data: sel_data(node, 1, node, 3) };
     rt.a11y_activate("Win");
+    assert!(!rt.a11y_action(&sel_req(pre_id)));
+    assert!(!drain_del(&mut rt, &path, split_id(pre_id).0, DelegateTextPayload::SetTextSelection { anchor: 1, focus: 3 }));
     let snap = rt.a11y_update().expect("r1");
     let r1 = rt.a11y_revision();
     let (ed_id, _) = ak_node(&snap, "ed");
+    assert_eq!(ed_id, pre_id);
     let run_id = first_run_id(&snap, "ed");
-    let sel_req = |node| ActionRequest { action: Ak::SetTextSelection, target_tree: TreeId::ROOT, target_node: ed_id, data: sel_data(node, 1, node, 3) };
     assert_eq!(rt.a11y_action_fenced(&sel_req(ed_id), SemanticActionFence::Generation(r1)), Ok(()));
     rt.frame(0.0);
     assert_eq!(rt.state.log.len(), 1);
@@ -938,6 +942,17 @@ fn rejects_oversized_payloads_and_stale_published_selections() {
     assert_eq!(rt.a11y_action_fenced(&sel_req(ed_id), SemanticActionFence::Generation(r2)), Ok(()));
     rt.frame(0.0);
     assert_eq!(rt.state.log.len(), 2);
+
+    // Newly mounted unpublished target on a published active tree fails unfenced intake and drain.
+    let mut rt2 = Runtime::new(EdState { edit: TextEdit::new("ab"), acts: &[], log: Vec::new() }, opt_ed_view, (160.0, 40.0), Env::new(true, 1.0));
+    rt2.frame(0.0); rt2.a11y_activate("Win"); assert!(rt2.a11y_update().is_some());
+    rt2.update(|s, _| s.acts = &[Ak::SetTextSelection]); rt2.frame(0.0);
+    let (np, pid2) = (key_path(&rt2, "ed"), ak_node(&rt2.accessibility_tree(), "ed").0);
+    assert!(!rt2.a11y_action(&ActionRequest { action: Ak::SetTextSelection, target_tree: TreeId::ROOT, target_node: pid2, data: sel_data(pid2, 0, pid2, 1) }));
+    assert!(!drain_del(&mut rt2, &np, split_id(pid2).0, DelegateTextPayload::SetTextSelection { anchor: 0, focus: 1 }));
+    assert!(rt2.a11y_update().is_some());
+    assert!(rt2.accessibility_action("ed", Ak::SetTextSelection, sel_data(pid2, 0, pid2, 1)));
+    rt2.frame(0.0); assert_eq!(rt2.state.log.len(), 1);
 }
 
 #[test]
@@ -955,9 +970,10 @@ fn rejects_delegated_text_actions_in_secure_owned_portal() {
     );
     rt.frame(0.0);
     let ppath = key_path(&rt, "ed");
-    let node = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("ed")).unwrap();
+    let (idx, node) = rt.core().tree.nodes.iter().enumerate().find(|(_, n)| n.key.as_deref() == Some("ed")).unwrap();
     assert!(node.in_secure() && !node.is_secure());
     let (nid, pid) = (node.id, element_id(node.id));
+    assert!(rt.core().mirror_aria(idx).read_only());
     let snap = rt.accessibility_tree();
     if let Some((_, ak)) = snap.nodes.iter().find(|(_, n)| n.author_id() == Some("ed")) {
         assert!(ak.is_read_only() && !ak.supports_action(Ak::SetTextSelection) && !ak.supports_action(Ak::ReplaceSelectedText) && !ak.supports_action(Ak::SetValue));

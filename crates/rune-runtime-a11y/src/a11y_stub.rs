@@ -67,6 +67,7 @@ pub use rune_runtime::runtime::semantic::throttle;
     #[doc(hidden)] pub const EXPLICIT: [Ak; 2] = [Ak::Click, Ak::Focus];
     #[doc(hidden)] pub const MAX_DELEGATED_TEXT_BYTES: usize = 1024 * 1024;
     #[doc(hidden)] pub use crate::runtime::semantic::hooks::{A11yAct, DelegateAct, DelegateTextAct, DelegateTextPayload, SelectTextAct};
+    #[inline(always)] pub(crate) fn delegates_text_edit(_view: SemanticView<'_>, _i: usize) -> bool { false }
     #[inline(always)] #[doc(hidden)] pub fn push_text_actions(_view: SemanticView<'_>, _i: usize, _node: &mut super::Node) {}
     #[inline(always)] #[doc(hidden)] pub fn queue_delegate_text_value(_host: &mut SemanticHost<'_>, _i: usize, _value: &str) -> bool { false }
 

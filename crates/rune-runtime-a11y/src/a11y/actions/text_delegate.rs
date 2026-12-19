@@ -123,30 +123,19 @@ fn strict_byte_at(lines: &[text::Line], k: usize, c: usize) -> Option<usize> {
 }
 
 /// Verifies `live_hash` against the UI-thread-owned published text hash (no `SharedA11yTree`
-/// lock), rejecting when live text has drifted since the last emitted snapshot.
+/// lock), rejecting unpublished targets or live text drift whenever a tree is active.
 fn published_text_hash(
     view: SemanticView<'_>,
     target: AkId,
     fence: SemanticActionFence,
     live_hash: u64,
 ) -> Option<u64> {
-    match fence {
-        SemanticActionFence::Generation(_) => view
-            .a11y()?
-            .sent_text_hash(target)
-            .filter(|&h| h == live_hash),
-        SemanticActionFence::Unfenced => {
-            if let Some(active) = view.a11y()
-                && !active.is_full_pending()
-                && !active.revision().is_none()
-            {
-                return match active.sent_text_hash(target) {
-                    Some(pub_hash) => (pub_hash == live_hash).then_some(pub_hash),
-                    None => (!active.contains_sent(target)).then_some(live_hash),
-                };
-            }
-            Some(live_hash)
+    match (fence, view.a11y()) {
+        (_, Some(active)) if !active.is_full_pending() && !active.revision().is_none() => {
+            active.sent_text_hash(target).filter(|&h| h == live_hash)
         }
+        (_, Some(_)) | (SemanticActionFence::Generation(_), None) => None,
+        (SemanticActionFence::Unfenced, None) => Some(live_hash),
     }
 }
 
