@@ -424,7 +424,7 @@ impl PaintBuildSlowPathsCoreExt for RuntimeCore {
             .and_then(|_| {
                 input_caret(
                     n,
-                    self.tree.tables.node_inset(n),
+                    self.tree.geom(&self.commit.layout).inset(n),
                     r,
                     sc,
                     s,

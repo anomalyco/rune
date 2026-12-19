@@ -496,6 +496,7 @@ impl LayoutStore {
                     if let Some(cf) = w.cold_final {
                         self.cache_overflow[idx] = self.cache_overflows.alloc_cold_final(cf);
                     }
+                    self.mark_box_written(idx);
                     self.boxes[idx] = BoxLayout {
                         x: w.box_rect[0],
                         y: w.box_rect[1],
@@ -646,6 +647,7 @@ impl LayoutStore {
         let hash = measure.unwrap_or(0);
         let idx = s as usize;
         if reused_free {
+            self.mark_box_written(idx);
             self.meta[idx] = meta;
             self.styles[idx] = style;
             self.caches[idx] = cache;
@@ -677,6 +679,7 @@ impl LayoutStore {
             self.node_idx.push(node_idx);
             self.slot_keys.push(key);
             self.parents.push(UNMOUNTED);
+            self.mark_new_box_written(idx);
         }
         let is_partial = self.phase == CommitPhase::PartialFlattening;
         if child_len > 0
@@ -715,7 +718,6 @@ impl LayoutStore {
         if key == 0 {
             self.zero_key_slot = Some(s);
         }
-        self.mark_box_written(idx);
         self.debug_assert_soa_len();
         (SlotId(s), dirty)
     }
@@ -737,6 +739,7 @@ impl LayoutStore {
             if key == 0 && self.zero_key_slot != Some(s) {
                 continue;
             }
+            self.record_retired_slot(key, s);
             self.key_remove(key);
             self.clear_slot(s);
             self.slot_keys[idx] = 0;

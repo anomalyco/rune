@@ -208,6 +208,9 @@ impl TreeState {
         .saturating_add(vec_cap_bytes(&self.retired_paths))
         .saturating_add(self.retired_paths.iter().map(String::capacity).sum::<usize>())
         .saturating_add(map_cap_bytes(&self.exit_slots))
+        .saturating_add(map_cap_bytes(&self.local_overrides))
+        .saturating_add(map_cap_bytes(&self.exiting_boxes))
+        .saturating_add(vec_cap_bytes(&self.hidden_boxes))
         .saturating_add(self.tables.retained_bytes())
         .saturating_add(self.key_index.retained_bytes())
     }

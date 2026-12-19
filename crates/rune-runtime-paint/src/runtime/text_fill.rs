@@ -270,11 +270,11 @@ impl PaintTextFillCoreExt for RuntimeCore {
         let (zr1, zr3) = match cover {
             Some((k, c)) => (
                 r[1] + c[1] * s,
-                r[1] + (c[1] + n.local.h * k) * s,
+                r[1] + (c[1] + self.node_h(n) * k) * s,
             ),
             None => (r[1] + exact_dy, r[3] + exact_dy),
         };
-        let ins = self.tree.tables.node_inset(n);
+        let ins = self.node_inset(n);
         let (y0, y1) = (zr1 + ins[1] * zk * s, zr3 - ins[3] * zk * s);
         let y_top = text_y(
             spec,

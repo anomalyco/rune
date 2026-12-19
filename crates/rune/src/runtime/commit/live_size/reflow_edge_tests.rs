@@ -873,8 +873,8 @@ fn mid_pass_fallback_invalidates_layout_cache_and_text_epoch() {
         let lbl_id = find_node(&rt, "lbl").id;
         let lbl_taffy = find_node(&rt, "lbl").taffy;
         let sib_taffy = find_node(&rt, "sib").taffy;
-        let prev_lbl_local = find_node(&rt, "lbl").local;
-        let prev_sib_local = find_node(&rt, "sib").local;
+        let prev_lbl_local = rt.node_local_of(find_node(&rt, "lbl"));
+        let prev_sib_local = rt.node_local_of(find_node(&rt, "sib"));
         assert!(rt.core().commit.layout.has_cached_layout(root_taffy));
         assert!(rt.core().commit.layout.has_cached_layout(slot_taffy));
 
@@ -897,8 +897,8 @@ fn mid_pass_fallback_invalidates_layout_cache_and_text_epoch() {
         }
         assert_ne!(find_node(&rt, "lbl").text_epoch(), epoch1, "stage {stage} must invalidate lbl text_epoch");
         assert_ne!(find_node(&rt, "sib").text_epoch(), epoch1, "stage {stage} must invalidate sib text_epoch");
-        assert_eq!(find_node(&rt, "lbl").local, prev_lbl_local);
-        assert_eq!(find_node(&rt, "sib").local, prev_sib_local);
+        assert_eq!(rt.node_local_of(find_node(&rt, "lbl")), prev_lbl_local);
+        assert_eq!(rt.node_local_of(find_node(&rt, "sib")), prev_sib_local);
 
         // End-to-end fallback through `Runtime::frame` refreshes every text node with exact rects.
         let next = "First line wrapping onto a second line inside the narrow column";

@@ -38,23 +38,14 @@ fn assert_same_tree<S: 'static>(rt_iso: &Runtime<S>, rt_ref: &Runtime<S>, label:
             "{label}: path mismatch at {i}"
         );
         assert_eq!(a.parent(), b.parent(), "{label}: parent mismatch at {i}");
+        let (la, lb) = (rt_iso.node_local(i), rt_ref.node_local(i));
         assert_eq!(
-            [
-                a.local.x.to_bits(),
-                a.local.y.to_bits(),
-                a.local.w.to_bits(),
-                a.local.h.to_bits()
-            ],
-            [
-                b.local.x.to_bits(),
-                b.local.y.to_bits(),
-                b.local.w.to_bits(),
-                b.local.h.to_bits()
-            ],
+            [la.x.to_bits(), la.y.to_bits(), la.w.to_bits(), la.h.to_bits()],
+            [lb.x.to_bits(), lb.y.to_bits(), lb.w.to_bits(), lb.h.to_bits()],
             "{label}: local mismatch at {i} ({:?}): {:?} vs {:?}",
             a.path.as_str(),
-            a.local,
-            b.local,
+            la,
+            lb,
         );
         assert_eq!(
             a.target.map(f32::to_bits),
@@ -65,8 +56,8 @@ fn assert_same_tree<S: 'static>(rt_iso: &Runtime<S>, rt_ref: &Runtime<S>, label:
             b.target,
         );
         assert_eq!(
-            rt_iso.core().tree.tables.node_inset(a).map(f32::to_bits),
-            rt_ref.core().tree.tables.node_inset(b).map(f32::to_bits),
+            rt_iso.core().node_inset(a).map(f32::to_bits),
+            rt_ref.core().node_inset(b).map(f32::to_bits),
             "{label}: inset mismatch at {i} ({:?})",
             a.path.as_str(),
         );

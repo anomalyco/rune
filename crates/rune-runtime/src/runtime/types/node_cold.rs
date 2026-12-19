@@ -156,8 +156,6 @@ impl NodeCold {
     #[doc(hidden)] pub motion_overflow: Option<Spring>,
     /// Overflow `hover_motion_within` pair when `Node::hover_within_idx == NodeTables::OVERFLOW`.
     #[doc(hidden)] pub hover_within_overflow: Option<Box<(Anim, Anim)>>,
-    /// Overflow inset when `Node::inset_idx == NodeTables::OVERFLOW`.
-    #[doc(hidden)] pub inset_overflow: Option<[f32; 4]>,
     /// Overflow language when `Node::lang_idx == NodeTables::OVERFLOW`.
     #[doc(hidden)] pub lang_overflow: Option<crate::text::Language>,
     /// Declarative native scroll-chrome driver registered via `PathBind::native_scroll_chrome`.
@@ -405,7 +403,6 @@ impl crate::cold::Empty for NodeRare {
         ime_purpose: crate::ImePurpose::Normal,
         motion_overflow: None,
         hover_within_overflow: None,
-        inset_overflow: None,
         lang_overflow: None,
         scroll_chrome: None,
         #[cfg(debug_assertions)]
@@ -676,7 +673,6 @@ mod pool_tests {
                 cold: NodeColdSlot::NONE,
                 vis: Visual::default(),
                 target: [0.0; 4],
-                local: MRect::ZERO,
                 taffy: rune_layout::SlotId::default(),
                 epoch: 1,
                 flags: NodeFlags::default(),
@@ -685,7 +681,7 @@ mod pool_tests {
                 vis_flags: crate::el::VisualFlags::default(),
                 hover_within_idx: NodeTables::NO_HOVER_WITHIN,
                 motion_idx: NodeTables::DEFAULT_MOTION,
-                inset_idx: NodeTables::ZERO_INSET,
+                geom_flags: NodeGeomFlags::ZERO,
                 layout_flags: NodeLayoutFlags::default(),
                 lang_idx: NodeTables::NO_LANG,
             }

@@ -38,6 +38,7 @@ fn carry_declarative_live(
     bound: &mut crate::live::Bound,
     previous: &crate::live::Bound,
     old: &Node,
+    old_size: (f32, f32),
     local_h: f32,
     scene: &mut Scene,
     tx: &Tx,
@@ -46,7 +47,7 @@ fn carry_declarative_live(
     let is_height = bound.property == crate::live::Property::Height;
     let prop = if is_height { P_LIVE_H } else { P_LIVE_W };
     let sanitize = crate::runtime::commit::live_size::sanitize_live_size;
-    let old_local = sanitize(if is_height { old.local.h } else { old.local.w });
+    let old_local = sanitize(if is_height { old_size.1 } else { old_size.0 });
     let lands_all = tx.commit.lands()
         || scene.store().reduced_motion()
         || bound.enter.is_none_or(|a| a.is_instant());
@@ -119,6 +120,8 @@ fn carry_declarative_live(
     scene: &mut Scene,
     nodes: &mut [Node],
     old_nodes: &[Node],
+    old_geom: types::NodeGeom<'_>,
+    new_geom: types::NodeGeom<'_>,
     reused: &[memo_reuse::ReusedSpan],
     spans_scratch: &mut Vec<(usize, usize)>,
     tx: &Tx,
@@ -165,7 +168,8 @@ fn carry_declarative_live(
         let Some(&i) = node_index.get(&old.id) else { return };
         let mut kept = paint_tracks::LiveColors::default();
         let mut kept_range = false;
-        let local_h = nodes[i].local.h;
+        let local_h = new_geom.h(&nodes[i]);
+        let old_size = old_geom.size(old);
         let mut collapse: Option<bool> = None;
         if !old_rare.live.is_empty()
             && let Some(rare) = nodes[i].cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some())
@@ -174,7 +178,7 @@ fn carry_declarative_live(
                 if let Some(previous) = old_rare.live.iter().find(|b| b.same_identity(bound)) {
                     if bound.is_declarative() {
                         carry_declarative_live(
-                            bound, previous, old, local_h, scene, tx, &mut collapse,
+                            bound, previous, old, old_size, local_h, scene, tx, &mut collapse,
                         );
                     } else {
                         // Tweens on layout size clear `seen` so even unseeded contexts (e.g. fitted roots)

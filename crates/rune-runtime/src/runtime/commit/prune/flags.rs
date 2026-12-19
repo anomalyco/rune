@@ -593,7 +593,6 @@ mod tests {
             cold: types::NodeColdSlot::NONE,
             vis: Visual::default(),
             target: [0.0; 4],
-            local: MRect::ZERO,
             taffy: rune_layout::SlotId::default(),
             epoch: 1,
             flags: types::NodeFlags::default(),
@@ -602,7 +601,7 @@ mod tests {
             vis_flags: crate::el::VisualFlags::default(),
             hover_within_idx: types::NodeTables::NO_HOVER_WITHIN,
             motion_idx: types::NodeTables::DEFAULT_MOTION,
-            inset_idx: types::NodeTables::ZERO_INSET,
+            geom_flags: types::NodeGeomFlags::ZERO,
             layout_flags: types::NodeLayoutFlags::default(),
             lang_idx: types::NodeTables::NO_LANG,
         }

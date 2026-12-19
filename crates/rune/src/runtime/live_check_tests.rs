@@ -669,7 +669,7 @@ fn non_fit_sibling_anchored_to_clamped_fit_overlay_still_warns() {
         rt.set_wheel_glide(false);
         rt.frame(0.0);
         assert!(!rt.commit.reuse.above_fit_styles.is_empty(), "fit_pop must be clamped");
-        let fit_h = |rt: &Runtime<State>| rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("fit_pop")).unwrap().local.h;
+        let fit_h = |rt: &Runtime<State>| rt.geom().h(rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("fit_pop")).unwrap());
         assert!((fit_h(&rt) - 187.0).abs() < 0.5, "expected initial clamped height 187, got {}", fit_h(&rt));
         rt.wheel_xy(360.0, 40.0, 0.0, -60.0);
         rt.frame(1.0 / 60.0);

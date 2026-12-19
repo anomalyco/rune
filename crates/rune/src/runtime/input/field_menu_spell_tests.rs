@@ -237,7 +237,7 @@ fn desktop_right_click_blank_space_does_not_select_misspelled_word() {
         );
         let rect = c.drawn_box(i);
         let [ox, oy] =
-            crate::runtime::text_origin(c.tree.tables.node_inset(n), spec, flow, rect, s, 1.0);
+            crate::runtime::text_origin(c.node_inset(n), spec, flow, rect, s, 1.0);
         let bb = flow.caret(7, crate::text::Affinity::Downstream, 1.5 * s);
         (ox + bb.x0 / s + 1.0, oy + ((bb.y0 + bb.y1) * 0.5) / s, rect)
     };
@@ -387,7 +387,7 @@ fn single_line_vertical_padding_and_empty_geometry_fall_back_consistently() {
         );
         let rect = c.drawn_box(i);
         let [ox, oy] =
-            crate::runtime::text_origin(c.tree.tables.node_inset(n), spec, flow, rect, s, 1.0);
+            crate::runtime::text_origin(c.node_inset(n), spec, flow, rect, s, 1.0);
         let bb = flow.caret(7, crate::text::Affinity::Downstream, 1.5 * s);
         (
             ox + bb.x0 / s + 1.0,

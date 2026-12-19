@@ -47,7 +47,7 @@ fn rect_of<S: 'static>(rt: &Runtime<S>, key: &str) -> [f32; 4] {
 #[cfg(target_pointer_width = "64")]
 fn el_and_node_sizes_remain_pinned() {
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
-    assert_eq!(std::mem::size_of::<Node>(), 136, "Node must remain 136 bytes");
+    assert!(std::mem::size_of::<Node>() <= 120, "Node must remain <= 120 bytes");
 }
 
 #[test]

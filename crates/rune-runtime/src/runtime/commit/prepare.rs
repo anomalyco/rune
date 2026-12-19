@@ -104,6 +104,7 @@ impl RuntimeCore {
         let before = self.text.layout_keys();
         let (mut nodes, mut spare_nodes, mut layout, mut spare_layout) = (Vec::new(), Vec::new(), LayoutEngine::new(), None);
         let (mut node_index, mut path_ids, mut tables, mut memo) = (NodeIndex::default(), HashMap::default(), types::NodeTables::default(), crate::memo::MemoCache::default());
+        let (prev_overrides, exiting_boxes) = (HashMap::default(), HashMap::default());
         let mut memo_reuse = memo_reuse::MemoReuseCache::default();
         let (mut next_id, mut scrolls, mut virtuals) = (0u64, HashMap::default(), HashMap::default());
         let mut recent_virtuals = parked_virtuals::RecentVirtuals::default();
@@ -161,6 +162,10 @@ impl RuntimeCore {
             node_index: &mut node_index,
             path_ids: &mut path_ids,
             tables: &mut tables,
+            prev_overrides: &prev_overrides,
+            exiting_boxes: &exiting_boxes,
+            hidden_boxes: &[],
+            next_overrides: HashMap::default(),
             memo: &mut memo,
             memo_reuse: &mut memo_reuse,
             next_id: &mut next_id,

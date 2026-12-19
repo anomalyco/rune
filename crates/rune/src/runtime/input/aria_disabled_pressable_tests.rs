@@ -40,7 +40,7 @@ fn aria_disabled_pressable_preserves_el_node_sizes_and_zero_cold_alloc_when_fals
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must remain strictly 160 bytes");
-        assert_eq!(std::mem::size_of::<Node>(), 136, "Node must remain strictly 136 bytes");
+        assert!(std::mem::size_of::<Node>() <= 120, "Node must remain <= 120 bytes");
     }
 
     let fresh = el().aria_disabled_pressable(false);

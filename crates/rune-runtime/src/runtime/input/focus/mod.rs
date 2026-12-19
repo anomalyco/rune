@@ -186,13 +186,14 @@ pub(crate) fn node_visible(nodes: &[Node], i: usize) -> bool {
 }
 
 /// Whether node `i` in `nodes` has a non-zero laid-out box.
-pub(crate) fn node_sized(nodes: &[Node], i: usize) -> bool {
-    nodes[i].local.w > 0.0 && nodes[i].local.h > 0.0
+pub(crate) fn node_sized(nodes: &[Node], geom: types::NodeGeom<'_>, i: usize) -> bool {
+    let (w, h) = geom.size(&nodes[i]);
+    w > 0.0 && h > 0.0
 }
 
 /// Whether node `i` in `nodes` is visible and has a non-zero laid-out box.
-fn node_shown(nodes: &[Node], i: usize) -> bool {
-    node_sized(nodes, i) && node_visible(nodes, i)
+fn node_shown(nodes: &[Node], geom: types::NodeGeom<'_>, i: usize) -> bool {
+    node_sized(nodes, geom, i) && node_visible(nodes, i)
 }
 
 /// Whether `ev` navigates (Tab, an arrow, Home, End, Page Up or Page Down, unmodified but for

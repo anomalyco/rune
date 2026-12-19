@@ -165,7 +165,7 @@ impl RuntimeCore {
         let rect = self.node_box_in(nodes, i);
         let s = self.env.scale;
         let flow = laid.view();
-        let [mut ox, oy] = links::origin(self.tree.tables.node_inset(n), spec, flow, rect, s, 1.0);
+        let [mut ox, oy] = links::origin(self.node_inset(n), spec, flow, rect, s, 1.0);
         if inp.single_line {
             ox -= self.edit.single_line_scroll(&n.path);
         }
@@ -404,7 +404,7 @@ impl RuntimeCore {
         }
         let clip = self.node_visible_clip_in(nodes, i, None);
         if let Some(pt) = spec.positioned() {
-            let tf = PositionedTransform::from_window_box(self.tree.tables.node_inset(n), pt, rect, 1.0);
+            let tf = PositionedTransform::from_window_box(self.node_inset(n), pt, rect, 1.0);
             let Some(c) = pt.caret(byte.min(pt.len())) else {
                 return HandleAnchor::hidden();
             };
@@ -419,7 +419,7 @@ impl RuntimeCore {
         };
         let flow = laid.view();
         let s = self.env.scale;
-        let [ox, oy] = links::origin(self.tree.tables.node_inset(n), spec, flow, rect, s, 1.0);
+        let [ox, oy] = links::origin(self.node_inset(n), spec, flow, rect, s, 1.0);
         let clamped = byte.min(spec.display_str(n.input.as_deref()).len());
         let drawn_byte = n.elided.map_or(clamped, |e| e.range(clamped, clamped).0);
         let bb = flow.caret(drawn_byte, affinity, 0.0);
@@ -451,7 +451,7 @@ impl RuntimeCore {
             if a >= b {
                 return;
             }
-            let tf = PositionedTransform::from_window_box(self.tree.tables.node_inset(n), pt, rect, 1.0);
+            let tf = PositionedTransform::from_window_box(self.node_inset(n), pt, rect, 1.0);
             pt.for_each_range_box(a, b, |r| {
                 let [x, y, w, h] = tf.rect_xywh(r);
                 f([x, y, x + w, y + h]);
@@ -467,7 +467,7 @@ impl RuntimeCore {
         }
         let (a, b) = n.elided.map_or((a, b), |e| e.range(a, b));
         let s = self.env.scale;
-        let [ox, oy] = links::origin(self.tree.tables.node_inset(n), spec, flow, rect, s, 1.0);
+        let [ox, oy] = links::origin(self.node_inset(n), spec, flow, rect, s, 1.0);
         for (bb, _) in flow.range_boxes(a, b, true) {
             f([
                 ox + bb.x0 / s,

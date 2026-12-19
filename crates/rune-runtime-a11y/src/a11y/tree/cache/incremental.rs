@@ -229,8 +229,7 @@ use crate::runtime::semantic::SemanticView;
                 && !is_exiting
                 && !n.inert()
                 && n.vis.opacity > 0.0
-                && n.local.w > 0.0
-                && n.local.h > 0.0
+                && { let (w, h) = view.node_size(n); w > 0.0 && h > 0.0 }
                 && view.allowed(i)
                 && view.locally_focusable(n);
             node::role_without_text_s1(view, i, can_focus_here)

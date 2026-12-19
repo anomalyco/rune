@@ -57,8 +57,8 @@ fn assert_live_size_parity<S: 'static>(rt_idx: &Runtime<S>, rt_full: &Runtime<S>
     for i in 0..idx_present {
         let (a, b) = (&rt_idx.core().tree.nodes[i], &rt_full.core().tree.nodes[i]);
         assert_eq!(
-            (&a.key, a.local, a.target, rt_idx.core().tree.tables.node_inset(a), a.text_epoch()),
-            (&b.key, b.local, b.target, rt_full.core().tree.tables.node_inset(b), b.text_epoch()),
+            (&a.key, rt_idx.core().node_local_of(a), a.target, rt_idx.core().node_inset(a), a.text_epoch()),
+            (&b.key, rt_full.core().node_local_of(b), b.target, rt_full.core().node_inset(b), b.text_epoch()),
             "{label}: node {i} ({:?})",
             a.key
         );
@@ -225,7 +225,7 @@ fn live_size_indexed_matches_full_scan_with_exiting_nodes_and_membership_changes
     let present = &rt_idx.core().tree.nodes[..rt_idx.core().commit.memo.present_len];
     assert!(present.len() >= 3);
     let mut scratch = super::LiveSizeScratch::default();
-    scratch.snapshot(present, &rt_idx.core().tree.tables, commit_gen);
+    scratch.snapshot(present, rt_idx.core().geom(), commit_gen);
     assert!(scratch.can_use_indices(present, commit_gen));
     assert!(!scratch.can_use_indices(&present[..present.len() - 1], commit_gen));
     assert!(!scratch.can_use_indices(present, commit_gen.wrapping_add(1)));
@@ -234,7 +234,7 @@ fn live_size_indexed_matches_full_scan_with_exiting_nodes_and_membership_changes
     let head = &present[..present.len() - 1];
     let tail = &present[1..];
     assert_eq!(head.len(), tail.len());
-    scratch.snapshot(head, &rt_idx.core().tree.tables, commit_gen);
+    scratch.snapshot(head, rt_idx.core().geom(), commit_gen);
     assert!(scratch.can_use_indices(head, commit_gen));
     assert!(!scratch.can_use_indices(tail, commit_gen));
 
@@ -242,7 +242,7 @@ fn live_size_indexed_matches_full_scan_with_exiting_nodes_and_membership_changes
     let sub = &present[1..present.len() - 1];
     let alt = &present[2..];
     assert_eq!(sub.len(), alt.len());
-    scratch.snapshot_subtree(sub, &rt_idx.core().tree.tables, 1, commit_gen);
+    scratch.snapshot_subtree(present, sub, rt_idx.core().geom(), 1, commit_gen);
     assert!(scratch.can_use_subtree_indices(sub, 1, commit_gen));
     assert!(!scratch.can_use_subtree_indices(sub, 2, commit_gen));
     assert!(!scratch.can_use_subtree_indices(sub, 1, commit_gen.wrapping_add(1)));
@@ -294,7 +294,7 @@ fn live_size_indexed_matches_full_scan_across_font_epoch_retry() {
         }
     }
     let mut sc = super::LiveSizeScratch::default();
-    sc.snapshot(present, &rt_idx.core().tree.tables, rt_idx.core().commit.commit_gen());
+    sc.snapshot(present, rt_idx.core().geom(), rt_idx.core().commit.commit_gen());
     let both_idx = present.iter().position(|n| n.key.as_deref() == Some("text_and_fit")).unwrap();
     assert!(sc.aspect_fit_nodes.contains(&both_idx) && sc.text_nodes.contains(&both_idx));
 
@@ -304,7 +304,7 @@ fn live_size_indexed_matches_full_scan_across_font_epoch_retry() {
     let commits_before_retry = rt_idx.stats.commits;
     let both_before = node_by_key(&rt_idx, "text_and_fit");
     let both_paint_before = both_before.epoch;
-    let both_w_before = both_before.local.w;
+    let both_w_before = rt_idx.geom().w(both_before);
     let inline_paint_before = node_by_key(&rt_idx, "inline_txt").epoch;
     rt_idx.core_mut().frame.live_size_scratch.bump_epoch_once_in_relayout = true;
     rt_full.core_mut().frame.live_size_scratch.bump_epoch_once_in_relayout = true;
@@ -337,16 +337,17 @@ fn live_size_indexed_matches_full_scan_across_font_epoch_retry() {
         both_after.epoch, both_paint_before,
         "shared text+aspect_fit node must relayout and bump paint epoch during retry"
     );
+    let both_after_local = rt_idx.node_local_of(both_after);
     assert!(
-        both_after.local.w > both_w_before + 10.0,
+        both_after_local.w > both_w_before + 10.0,
         "shared text+aspect_fit node must refit to wider room after retry reset: {} -> {}",
         both_w_before,
-        both_after.local.w
+        both_after_local.w
     );
     assert!(
-        (both_after.local.w - both_after.local.h * 2.0).abs() < 1e-2,
+        (both_after_local.w - both_after_local.h * 2.0).abs() < 1e-2,
         "shared text+aspect_fit node must preserve 2:1 aspect ratio after retry: {:?}",
-        both_after.local
+        both_after_local
     );
     let inline_after = node_by_key(&rt_idx, "inline_txt");
     assert_eq!(
@@ -383,7 +384,7 @@ fn live_size_indexed_matches_full_scan_across_font_epoch_retry() {
     assert_eq!(rt_idx.core().commit.layout.style(both_taffy_idx).flex_grow(), 0.0);
     assert_eq!(rt_full.core().commit.layout.style(both_taffy_full).flex_grow(), 0.0);
     let mut sc_merge = super::LiveSizeScratch::default();
-    sc_merge.snapshot(&rt_idx.core().tree.nodes[..present_len], &rt_idx.core().tree.tables, rt_idx.core().commit.commit_gen());
+    sc_merge.snapshot(&rt_idx.core().tree.nodes[..present_len], rt_idx.core().geom(), rt_idx.core().commit.commit_gen());
     {
         let core = rt_idx.core_mut();
         super::reset_aspect_fit_and_mark_text_dirty(

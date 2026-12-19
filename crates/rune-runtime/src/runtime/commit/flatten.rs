@@ -311,7 +311,8 @@ fn enter_node<E: FlattenEl>(
                 let sz = t.taffy.style(old.taffy).size();
                 let cur = if is_height { sz.height } else { sz.width };
                 if b.mode() == crate::live::Bound::MODE_AUTO_CLOSED && cur.is_auto() {
-                    super::live_size::sanitize_live_size(old.local.h).map(length)
+                    let oh = types::NodeGeom { layout: t.taffy, overrides: t.memo_ctx.prev_overrides, exiting: None, hidden: t.memo_ctx.hidden_boxes, prev: true }.h(old);
+                    super::live_size::sanitize_live_size(oh).map(length)
                 } else {
                     Some(cur)
                 }

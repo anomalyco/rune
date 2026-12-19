@@ -192,7 +192,7 @@ impl RuntimeCore {
     /// Bottom padding + laid-out bottom border inset of scroll viewport `i` (points), clamped at 0.
     #[inline]
     #[doc(hidden)] pub fn scroll_end_inset_y(&self, i: usize) -> f32 {
-        self.tree.tables.node_inset(&self.tree.nodes[i])[3].max(0.0)
+        self.node_inset(&self.tree.nodes[i])[3].max(0.0)
     }
 
     /// Layout overflow of scroll viewport `i` using Taffy `target` extents rather than presented

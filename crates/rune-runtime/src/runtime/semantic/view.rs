@@ -22,7 +22,17 @@ impl<'a> SemanticView<'a> {
 
     #[inline(always)]
     #[doc(hidden)] pub fn node_inset(self, n: &Node) -> [f32; 4] {
-        self.core.tree.tables.node_inset(n)
+        self.core.node_inset(n)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn node_size(self, n: &Node) -> (f32, f32) {
+        self.core.node_size(n)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn geom(self) -> crate::runtime::types::NodeGeom<'a> {
+        self.core.geom()
     }
 
     #[inline(always)]

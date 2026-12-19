@@ -30,6 +30,7 @@ impl RuntimeCore {
         &self,
         stack: &mut Stack,
         nodes: &[Node],
+        geom: types::NodeGeom<'_>,
         rows: &[usize],
         list: &crate::el::virtual_list::VirtualList,
         range: &std::ops::Range<usize>,
@@ -52,7 +53,7 @@ impl RuntimeCore {
                 previous = None;
                 continue;
             };
-            let face = Face { row: nodes[r].id, ink: nodes[i].id, height: nodes[i].local.h };
+            let face = Face { row: nodes[r].id, ink: nodes[i].id, height: geom.h(&nodes[i]) };
             let seen = nodes[r]
                 .key
                 .as_deref()
@@ -60,7 +61,7 @@ impl RuntimeCore {
             let Some(ink) = saved
                 .find(&self.tree.nodes, face.ink)
                 .and_then(|oi| self.paint.drawn.get(oi))
-                .filter(|d| seen && d[3] > 0.0 && (d[3] - nodes[i].local.h).abs() < 0.1)
+                .filter(|d| seen && d[3] > 0.0 && (d[3] - geom.h(&nodes[i])).abs() < 0.1)
             else {
                 previous = None;
                 continue;
@@ -89,7 +90,8 @@ impl RuntimeCore {
             for seam in stack.seams.iter_mut().rev() {
                 let indices = |f: Face| Some((self.tree.index_of_id(f.row)?, self.tree.index_of_id(f.ink)?));
                 let (Some((a, i)), Some((b, j))) = (indices(seam.top), indices(seam.bottom)) else { continue };
-                if self.tree.nodes[i].local.h != seam.top.height || self.tree.nodes[j].local.h != seam.bottom.height {
+                let geom = self.tree.geom(&self.commit.layout);
+                if geom.h(&self.tree.nodes[i]) != seam.top.height || geom.h(&self.tree.nodes[j]) != seam.bottom.height {
                     continue;
                 }
                 let top = |row: usize, ink: usize, dy: &[f32]| {
@@ -101,7 +103,7 @@ impl RuntimeCore {
                     })
                 };
                 let (Some(ay), Some(by)) = (top(a, i, &self.paint.row_dy), top(b, j, &self.paint.row_dy)) else { continue };
-                let end = ay + self.tree.nodes[i].local.h;
+                let end = ay + geom.h(&self.tree.nodes[i]);
                 let raw = by - end;
                 let goal = self.tree.nodes[j].target[1] - self.tree.nodes[i].target[3];
                 let want = match seam.boundary {

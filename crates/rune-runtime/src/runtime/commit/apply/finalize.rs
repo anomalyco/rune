@@ -37,6 +37,7 @@ fn retained_node_flags(
     #[doc(hidden)] pub kind: relayout::CommitKind,
     #[doc(hidden)] pub taffy: LayoutEngine,
     #[doc(hidden)] pub nodes: Vec<Node>,
+    #[doc(hidden)] pub next_overrides: HashMap<NodeId, MRect>,
     #[doc(hidden)] pub titlebar: crate::titlebar::TitlebarSet,
     #[doc(hidden)] pub memo_flattened: Option<Vec<memo_reuse::PendingFlat>>,
     #[doc(hidden)] pub memo_reused: Vec<memo_reuse::ReusedSpan>,
@@ -77,6 +78,7 @@ impl RuntimeCore {
             kind,
             mut taffy,
             mut nodes,
+            mut next_overrides,
             titlebar,
             memo_flattened,
             memo_reused,
@@ -129,12 +131,16 @@ impl RuntimeCore {
         } else {
             self.commit.memo.present_len.min(old_nodes.len())
         };
+        let old_geom = self.tree.prev_geom(&taffy);
+        let new_geom = types::NodeGeom::curr(&taffy, &next_overrides, &self.tree.exiting_boxes, &[]);
         if in_place.is_some() {
             exits::carry_live_bindings(
                 &self.tree.node_index,
                 &mut self.scene,
                 &mut nodes,
                 &old_nodes,
+                old_geom,
+                new_geom,
                 &[],
                 &mut scratch.moved_spans,
                 tx,
@@ -147,6 +153,8 @@ impl RuntimeCore {
                 &mut self.scene,
                 &mut nodes,
                 &old_nodes,
+                old_geom,
+                new_geom,
                 &memo_reused,
                 &mut scratch.moved_spans,
                 tx,
@@ -164,12 +172,16 @@ impl RuntimeCore {
                     &old_nodes,
                     ip.start,
                     &mut nodes[..present_len],
+                    old_geom,
+                    new_geom,
                     &self.text,
                 );
             } else {
                 keep_epoch::preserve_unchanged_epochs(
                     &old_nodes[..old_present_len],
                     &mut nodes[..present_len],
+                    old_geom,
+                    new_geom,
                     &memo_reused,
                     &mut scratch.moved_spans,
                     &self.tree.node_index,
@@ -193,6 +205,8 @@ impl RuntimeCore {
                     present_len,
                     &memo_reused[ip.inner_reused_start..ip.inner_reused_end],
                     &taffy,
+                    old_geom,
+                    new_geom,
                     self.commit.text_epoch == self.text.text_epoch(),
                     self.motion.reflow_widths.is_empty(),
                     exterior_box_clean,
@@ -207,6 +221,8 @@ impl RuntimeCore {
                     present_len,
                     &memo_reused,
                     &taffy,
+                    old_geom,
+                    new_geom,
                     self.commit.text_epoch == self.text.text_epoch(),
                     self.motion.reflow_widths.is_empty(),
                 );
@@ -214,7 +230,6 @@ impl RuntimeCore {
         } else {
             self.commit.a11y_reused.clear();
         }
-        taffy.clear_box_written();
         if let Some(ip) = in_place {
             scan::carry_versioned_shapes_slice(
                 &self.tree.versioned_shape_nodes,
@@ -335,10 +350,12 @@ impl RuntimeCore {
         );
         if in_place.is_some() {
             self.tree.exit_slots.clear();
+            self.tree.exiting_boxes.clear();
             old_nodes.clear();
             self.commit.memo_reuse.retained_scratch = old_nodes;
         } else if !any_gone {
             self.tree.exit_slots.clear();
+            self.tree.exiting_boxes.clear();
             old_nodes =
                 apply_scratch::clear_old_nodes(old_nodes, &memo_reused, &mut scratch.moved_spans);
             self.tree.spare_nodes = old_nodes;
@@ -347,6 +364,10 @@ impl RuntimeCore {
             exits::retire_removed_nodes(
                 &mut self.tree.node_index,
                 &mut self.tree.exit_slots,
+                &mut self.tree.exiting_boxes,
+                &self.tree.local_overrides,
+                &next_overrides,
+                &self.tree.hidden_boxes,
                 &self.tree.tables,
                 &mut self.scene,
                 &taffy,
@@ -397,9 +418,19 @@ impl RuntimeCore {
         exit_parents.clear();
         scratch.time_scales = time_scales;
         scratch.exit_parents = exit_parents;
+        if !next_overrides.is_empty() && nodes.len() > present_len {
+            for ex in &nodes[present_len..] {
+                next_overrides.remove(&ex.id);
+            }
+        }
+        self.tree.local_overrides = next_overrides;
+        if !self.tree.hidden_boxes.is_empty() {
+            self.tree.hidden_boxes = Vec::new();
+        }
         self.tree.nodes = nodes;
         self.tree.node_index.mark_synced(self.tree.nodes.len());
         self.tree.node_index.clear_solve_meta();
+        let final_geom = self.tree.geom(&taffy);
         if !self.motion.reflow_widths.is_empty() {
             let (tree, scene) = (&self.tree, &self.scene);
             self.motion.reflow_widths.retain(|&id, last| {
@@ -412,14 +443,14 @@ impl RuntimeCore {
                 }
                 let live = n.text_spec().is_some_and(|s| s.cold.live.is_some())
                     && n.cold.get().is_some_and(|c| c.live_text_seen.is_some());
-                *last = tracks::ReflowState { width: n.local.w, live };
+                *last = tracks::ReflowState { width: final_geom.w(n), live };
                 true
             });
         }
         let motion = &mut self.motion;
         motion.wrap_glides.retain(|id, g| {
             self.scene.store().is_animating(*id, prop::FRAME)
-                && self.tree.node_index.get(id).is_some_and(|&i| i < present_len && g.matches(&self.tree.nodes[i]))
+                && self.tree.node_index.get(id).is_some_and(|&i| i < present_len && g.matches(&self.tree.nodes[i], final_geom.size(&self.tree.nodes[i])))
         });
         self.scroll.sticky_nodes.update(self.tree.nodes_gen(), &self.tree.nodes, &next_summary.sticky, present_len);
         next_summary.mark_valid(
@@ -458,6 +489,7 @@ impl RuntimeCore {
             park_now_s,
             &mut taffy,
         );
+        taffy.clear_box_written();
         if retained::retained_region_active() && (self.commit.retained.is_active() || kind == relayout::CommitKind::Retained) {
             let env_stamp = self.retained_env_stamp();
             let present_nodes = &self.tree.nodes[..present_len];
@@ -513,6 +545,13 @@ impl RuntimeCore {
                 present_len,
             ),
         }
+        // Reinstall `self.commit.layout` before `scroll_layout_overflow` and `sync_modals`/`sync_follows`
+        // so geometry reads see the committed store and callbacks release evicted `PARKED` slots.
+        taffy.compact_if_sparse_with_parked(
+            |me, slot| self.tree.nodes[me as usize].taffy = slot,
+            |table| self.commit.memo_reuse.remap_parked_slots(table),
+        );
+        self.commit.layout = taffy;
         self.sync_virtual_scroll_owners(present_len);
         let scroll_indices = std::mem::take(&mut self.commit.apply_scratch.prev_summary.scroll);
         for &si in &scroll_indices {
@@ -537,13 +576,6 @@ impl RuntimeCore {
         if let Some(path) = rebound_press {
             self.rebind_press_path(&path);
         }
-        // Reinstall `self.commit.layout` before `sync_modals`/`sync_follows` so callbacks calling
-        // `Tx::invalidate_memos_by_prefix` release evicted `PARKED` slots from the live store.
-        taffy.compact_if_sparse_with_parked(
-            |me, slot| self.tree.nodes[me as usize].taffy = slot,
-            |table| self.commit.memo_reuse.remap_parked_slots(table),
-        );
-        self.commit.layout = taffy;
         let mut modal_cb = self.sync_modals(app);
         self.sync_held_drag(app);
         let follows_cb = self.sync_follows(app);
@@ -560,6 +592,7 @@ impl RuntimeCore {
         };
         self.motion.sync_loops(
             &self.tree.nodes,
+            self.tree.geom(&self.commit.layout),
             &self.tree.node_index,
             matched_or_loop,
             loop_present_len,

@@ -321,7 +321,7 @@ impl RuntimeCore {
                             && self.commit.layout.mounted_node_index(n.id.0).is_some()
                         {
                             let parent_node = n.parent().and_then(|pi| self.tree.nodes.get(pi));
-                            inspect::margin_and_flex(self.commit.layout.style(n.taffy), n, parent_node, &self.tree.tables, self.viewport.0)
+                            inspect::margin_and_flex(self.commit.layout.style(n.taffy), n, parent_node, self.geom(), self.viewport.0)
                         } else {
                             ([0.0; 4], None)
                         };
@@ -380,14 +380,14 @@ impl RuntimeCore {
                                     italic: spec.style.italic,
                                 }
                             }),
-                            inset: self.tree.tables.node_inset(n),
+                            inset: self.node_inset(n),
                             margin: layout_info.0,
                             layout: layout_info.1,
                             memo: inspect::innermost_memo(&self.tree.nodes, i),
                             text_size,
                             wrap: n.text().is_some_and(|t| t.wrap),
                             truncate: n.text().is_some_and(|t| t.truncate || t.truncate_fade || t.max_lines > 0),
-                            text_cut: !secure && n.text_cut(&self.tree.tables, s),
+                            text_cut: !secure && n.text_cut(self.geom(), s),
                             clips: n.scroll.is_some() || n.vis.clip.is_some() || n.vis.clip_radius.is_some() || !p.mask.is_none(),
                             scroll_axes: [n.scroll.is_some() && n.scroll_axes.x(), n.scroll.is_some() && n.scroll_axes.y()],
                             raised: n.vis_flags.raise(),
@@ -597,8 +597,8 @@ impl RuntimeCore {
                     let flow = n.text_layout()?.view();
                     let base_px = flow.first_baseline()?;
                     let th = commit::text_layout::text_height(spec, flow, s) / s;
-                    let ins = self.tree.tables.node_inset(n);
-                    let oy = commit::text_layout::text_y(spec, ins[1], n.local.h - ins[3], th);
+                    let ins = self.node_inset(n);
+                    let oy = commit::text_layout::text_y(spec, ins[1], self.node_h(n) - ins[3], th);
                     let b = oy + base_px / s;
                     b.is_finite().then_some(b)
                 })?;
@@ -623,8 +623,9 @@ impl RuntimeCore {
                 return None;
             }
             let flow = n.text_layout()?.view();
-            let ins = self.tree.tables.node_inset(n);
-            let (rect, _) = commit::text_layout::text_extent(ins, spec, flow, [0.0, 0.0, n.local.w, n.local.h], s);
+            let ins = self.node_inset(n);
+            let (nw, nh) = self.node_size(n);
+            let (rect, _) = commit::text_layout::text_extent(ins, spec, flow, [0.0, 0.0, nw, nh], s);
             let out = [rect.x, rect.y, rect.w, rect.h];
             (out.into_iter().all(f32::is_finite) && rect.w > 0.0 && rect.h > 0.0)
                 .then(|| (n.path.to_string(), out))

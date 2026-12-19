@@ -212,10 +212,14 @@ impl LayoutStore {
         self.dense_by_key = new_dense;
         self.dense_live = new_dense_live;
         self.sparse_by_key = new_sparse;
-        if idle_rest || self.box_written_slots.iter().any(|&w| w != 0) {
+        if self.box_written_slots.iter().any(|&w| w != 0) {
             self.boxes_clean_since_apply = false;
         }
         self.box_written_slots.clear();
+        self.prev_boxes.get_mut().clear();
+        *self.prev_boxes_sorted.get_mut() = true;
+        self.retired_boxes.get_mut().clear();
+        *self.retired_boxes_sorted.get_mut() = true;
         if had_uncommitted_free {
             self.reclaim_floor = Some(0);
         }
@@ -288,10 +292,16 @@ impl LayoutStore {
         self.prev_live_slots.clear();
         self.partial.trim(idle_rest);
         if idle_rest {
+            if self.box_written_slots.iter().any(|&w| w != 0) {
+                self.boxes_clean_since_apply = false;
+            }
             self.commit_dirty_slots = Vec::new();
             self.oof_only_slots = Vec::new();
             self.box_written_slots = Vec::new();
-            self.boxes_clean_since_apply = false;
+            *self.prev_boxes.get_mut() = Vec::new();
+            *self.prev_boxes_sorted.get_mut() = true;
+            *self.retired_boxes.get_mut() = Vec::new();
+            *self.retired_boxes_sorted.get_mut() = true;
         }
         let live_cap = self.curr_live_slots.len().saturating_mul(2).max(64);
         let curr_cap = self.curr_children.len().saturating_mul(2).max(64);
@@ -310,11 +320,17 @@ impl LayoutStore {
         shrink_vec(&mut self.dirty_child_positions, idle_rest, 64);
         shrink_vec(&mut self.mutated_slots, idle_rest, mut_cap);
         shrink_vec(&mut self.free, idle_rest, free_cap);
+        shrink_vec(self.prev_boxes.get_mut(), idle_rest, 16);
+        shrink_vec(self.retired_boxes.get_mut(), idle_rest, 16);
         if !idle_rest {
             let bits_cap = self.meta.len().div_ceil(64).saturating_mul(2).max(16);
             if self.box_written_slots.capacity() > bits_cap {
                 if self.box_written_slots.iter().any(|&w| w != 0) {
                     self.boxes_clean_since_apply = false;
+                    self.prev_boxes.get_mut().clear();
+                    *self.prev_boxes_sorted.get_mut() = true;
+                    self.retired_boxes.get_mut().clear();
+                    *self.retired_boxes_sorted.get_mut() = true;
                 }
                 self.box_written_slots.clear();
                 self.box_written_slots.shrink_to(bits_cap);
@@ -421,6 +437,11 @@ impl LayoutStore {
             self.uniform_grids.clear();
             self.curr_live_slots.clear();
             self.prev_live_slots.clear();
+            self.box_written_slots.clear();
+            self.prev_boxes.get_mut().clear();
+            *self.prev_boxes_sorted.get_mut() = true;
+            self.retired_boxes.get_mut().clear();
+            *self.retired_boxes_sorted.get_mut() = true;
             self.curr_children.clear();
             for free in &mut self.child_free {
                 free.clear();
@@ -527,6 +548,23 @@ impl LayoutStore {
             self.styles.truncate(n);
             self.caches.truncate(n);
             self.boxes.truncate(n);
+            let prev = self.prev_boxes.get_mut();
+            if !prev.is_empty() {
+                prev.retain(|&(slot, _)| (slot as usize) < n);
+                if prev.len() <= 1 {
+                    *self.prev_boxes_sorted.get_mut() = true;
+                }
+            }
+            let keep_words = n.div_ceil(64);
+            if self.box_written_slots.len() > keep_words {
+                self.box_written_slots.truncate(keep_words);
+            }
+            if let Some(last) = self.box_written_slots.get_mut(n >> 6) {
+                let rem = n & 63;
+                if rem != 0 {
+                    *last &= (1u64 << rem) - 1;
+                }
+            }
             self.leaf_hashes.truncate(n);
             self.cache_overflow.truncate(n);
             self.born_commit.truncate(n);
@@ -585,6 +623,8 @@ impl LayoutStore {
             + self.styles.capacity() * size_of::<LayoutStyle>()
             + self.caches.capacity() * size_of::<CompactCache>()
             + self.boxes.capacity() * size_of::<BoxLayout>()
+            + self.prev_boxes.borrow().capacity() * size_of::<(u32, BoxLayout)>()
+            + self.retired_boxes.borrow().capacity() * size_of::<(u64, BoxLayout)>()
             + (self.leaf_hashes.capacity()
                 + self.slot_keys.capacity()
                 + self.box_written_slots.capacity())

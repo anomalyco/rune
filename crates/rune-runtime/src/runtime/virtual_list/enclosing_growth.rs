@@ -100,6 +100,7 @@ impl<'a> EnclosingGrowth<'a> {
         first: bool,
         reduced_motion: bool,
         viewport: (f32, f32),
+        geom: types::NodeGeom<'a>,
     },
 }
 
@@ -153,6 +154,7 @@ fn committed_node_in(nodes: &[Node], node_index: &NodeIndex, id: NodeId, path: &
 #[allow(clippy::too_many_arguments)]
 fn pre_apply_stack_shift(
     nodes: &[Node],
+    geom: types::NodeGeom<'_>,
     c: usize,
     r: usize,
     stack: &Stack,
@@ -178,11 +180,11 @@ fn pre_apply_stack_shift(
                 && (p_h - pg.target).abs() > 1e-4)
                 || (resized && p_active_fold);
             if !p_snaps {
-                dy += f64::from(pg.h - nodes[p].local.h)
+                dy += f64::from(pg.h - geom.h(&nodes[p]))
                     + f64::from(stack.row_margin_delta(&pid, pg.h));
             }
         } else if !cut && !nodes[p].virtual_mount() {
-            dy -= f64::from(nodes[p].local.h);
+            dy -= f64::from(geom.h(&nodes[p]));
         }
     }
     // Include both already-closing rows and rows removed in the current commit (still in
@@ -356,6 +358,7 @@ fn stack_unsettled_outside_row(
                     first,
                     reduced_motion,
                     viewport,
+                    geom,
                 } => {
                     let lands = tx.is_some_and(|t| t.commit.lands());
                     let tx_snaps = tx.is_some_and(|t| t.commit.snaps());
@@ -371,6 +374,7 @@ fn stack_unsettled_outside_row(
                     if !lands && !first && !reduced_motion && !node_c.instant_changes() {
                         let (stack_dy, has_closing_above) = pre_apply_stack_shift(
                             nodes,
+                            geom,
                             c,
                             r,
                             stack,

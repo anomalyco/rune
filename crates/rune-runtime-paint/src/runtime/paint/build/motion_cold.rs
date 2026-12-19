@@ -182,10 +182,11 @@ impl NodeLoopSample {
     launches: &flights::Launches,
     node_id: NodeId,
     n: &Node,
+    local_size: (f32, f32),
     rect_pt: [f32; 4],
     sc: f32,
 ) -> Option<(f32, [f32; 2])> {
-    pose::flight_cover(launches, node_id, n, rect_pt, sc)
+    pose::flight_cover(launches, node_id, n, local_size, rect_pt, sc)
 }
 
 #[cold]

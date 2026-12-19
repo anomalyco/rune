@@ -734,6 +734,7 @@ impl RuntimeCore {
         let tracing = self.tracing();
         self.motion.capture_flights(
             &self.tree,
+            self.tree.geom(&self.commit.layout),
             &mut self.paint,
             &mut self.text,
             self.env.scale,

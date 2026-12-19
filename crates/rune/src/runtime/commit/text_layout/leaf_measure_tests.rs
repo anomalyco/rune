@@ -672,14 +672,8 @@ fn live_size_probe_at_unchanged_final_width_restores_exact_width_and_alignment()
 
     let commits0 = rt.stats.commits;
     let width_of = |rt: &Runtime<App>, key: &str| {
-        rt.core()
-            .tree
-            .nodes
-            .iter()
-            .find(|n| n.key.as_deref() == Some(key))
-            .unwrap()
-            .local
-            .w
+        let n = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
+        rt.geom().w(n)
     };
     assert_eq!(width_of(&rt, "live_center"), 320.0);
     assert_eq!(width_of(&rt, "live_end"), 320.0);
@@ -701,7 +695,7 @@ fn live_size_probe_at_unchanged_final_width_restores_exact_width_and_alignment()
             ("live_grid_center", crate::text::Alignment::Center),
         ] {
             let n = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
-            assert_eq!(n.local.w, 320.0, "{key}: final width must stay 320pt at side_w={sw}");
+            assert_eq!(rt.geom().w(n), 320.0, "{key}: final width must stay 320pt at side_w={sw}");
             let crate::text::TextLayout::Paragraphs(pl) = n.text_layout().expect("editor layout") else {
                 panic!("{key}: expected ParagraphLayout");
             };
@@ -820,7 +814,7 @@ fn flex_row_min_content_probe_typing_skips_rebreak_and_preserves_auto_min_size()
             .iter()
             .find(|n| n.key.as_deref() == Some(k))
             .unwrap();
-        (n.local.w, n.local.h)
+        r.node_size(n)
     };
     assert_eq!(find_rect(&rt, "editor"), find_rect(&cold, "editor"));
     let narrow_rect = find_rect(&rt, "narrow");

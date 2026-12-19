@@ -195,7 +195,7 @@ impl RuntimeCore {
         let Some(laid) = n.text_layout() else { return Vec::new() };
         let flow = laid.view();
         let s = self.env.scale;
-        let [ox, oy] = super::links::origin(self.tree.tables.node_inset(n), spec, flow, rect, s, z);
+        let [ox, oy] = super::links::origin(self.node_inset(n), spec, flow, rect, s, z);
         let px = s / z.max(1e-4);
         let mut out = Vec::new();
         let mut regular = Vec::new();
@@ -263,7 +263,7 @@ impl RuntimeCore {
         let flow = laid.view();
         let s = self.env.scale;
         let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
-        let ins = self.tree.tables.node_inset(n);
+        let ins = self.node_inset(n);
         let [ox, oy] = super::links::origin(ins, spec, flow, rect, s, z);
         let single_line = n.input.as_deref().is_some_and(|input| input.single_line);
         let scroll_x = if single_line {
@@ -328,7 +328,7 @@ impl RuntimeCore {
         let flow = laid.view();
         let s = self.env.scale;
         let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
-        let [ox, oy] = super::links::origin(self.tree.tables.node_inset(n), spec, flow, rect, s, z);
+        let [ox, oy] = super::links::origin(self.node_inset(n), spec, flow, rect, s, z);
         let px = s / z.max(1e-4);
         if !(px > 0.0 && px.is_finite() && ox.is_finite() && oy.is_finite()) { return None; }
         let py = (uy - oy) * px;

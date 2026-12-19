@@ -40,7 +40,7 @@ fn glyph_box<S: 'static>(rt: &Runtime<S>, key: &str, start: usize, end: usize) -
     let spec = n.text_spec().expect("text spec");
     let flow = n.text_layout().expect("text layout").view();
     let s = core.env.scale;
-    let [ox, oy] = links::origin(core.tree.tables.node_inset(n), spec, flow, core.drawn_box(i), s, z);
+    let [ox, oy] = links::origin(core.node_inset(n), spec, flow, core.drawn_box(i), s, z);
     let px = s / z;
     let (bb, _) = flow
         .range_boxes(start, end, true)

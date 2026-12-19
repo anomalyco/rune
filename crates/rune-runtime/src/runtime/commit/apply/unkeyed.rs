@@ -395,8 +395,10 @@ impl<'a> SkipRanges<'a> {
 ) {
     let mut touched = Vec::new();
     let mut no_warnings = None;
+    let old_geom = types::NodeGeom { prev: true, ..types::NodeGeom::from_layout(taffy) };
+    let new_geom = types::NodeGeom::from_layout(taffy);
     check_unkeyed_shifts_inner(
-        old_nodes, nodes, reused, node_index, taffy, &mut no_warnings, old_unkeyed, new_unkeyed,
+        old_nodes, nodes, old_geom, new_geom, reused, node_index, taffy, &mut no_warnings, old_unkeyed, new_unkeyed,
         &mut touched, snap, false, has_unkeyed_abs,
     );
 }
@@ -500,9 +502,13 @@ fn find_parent_slot(abs_counts: &[(usize, u32, u32)], p: usize) -> Option<usize>
     old_preorder: bool,
 ) {
     let mut touched = Vec::new();
+    let old_geom = types::NodeGeom { prev: true, ..types::NodeGeom::from_layout(taffy) };
+    let new_geom = types::NodeGeom::from_layout(taffy);
     check_unkeyed_shifts_release_inner(
         old_nodes,
         nodes,
+        old_geom,
+        new_geom,
         reused,
         node_index,
         taffy,
@@ -520,6 +526,8 @@ fn find_parent_slot(abs_counts: &[(usize, u32, u32)], p: usize) -> Option<usize>
 #[doc(hidden)] pub fn check_unkeyed_shifts_with_summary(
     old_nodes: &[Node],
     nodes: &[Node],
+    old_geom: types::NodeGeom<'_>,
+    new_geom: types::NodeGeom<'_>,
     reused: &[memo_reuse::ReusedSpan],
     node_index: &NodeIndex,
     taffy: &LayoutEngine,
@@ -537,6 +545,8 @@ fn find_parent_slot(abs_counts: &[(usize, u32, u32)], p: usize) -> Option<usize>
         check_unkeyed_shifts_release_inner(
             old_nodes,
             nodes,
+            old_geom,
+            new_geom,
             reused,
             node_index,
             taffy,
@@ -553,6 +563,8 @@ fn find_parent_slot(abs_counts: &[(usize, u32, u32)], p: usize) -> Option<usize>
     check_unkeyed_shifts_inner(
         old_nodes,
         nodes,
+        old_geom,
+        new_geom,
         reused,
         node_index,
         taffy,
@@ -575,6 +587,8 @@ fn find_parent_slot(abs_counts: &[(usize, u32, u32)], p: usize) -> Option<usize>
 fn check_unkeyed_shifts_release_inner(
     old_nodes: &[Node],
     nodes: &[Node],
+    old_geom: types::NodeGeom<'_>,
+    new_geom: types::NodeGeom<'_>,
     reused: &[memo_reuse::ReusedSpan],
     node_index: &NodeIndex,
     taffy: &LayoutEngine,
@@ -728,7 +742,7 @@ fn check_unkeyed_shifts_release_inner(
                     {
                         continue;
                     }
-                    if old.local != n.local {
+                    if old_geom.local_of(old_nodes, old) != new_geom.local_of(nodes, n) {
                         if snap.is_empty() {
                             snap.resize(nodes.len(), false);
                         }
@@ -745,6 +759,8 @@ fn check_unkeyed_shifts_release_inner(
         check_unkeyed_shifts_inner(
             old_nodes,
             nodes,
+            old_geom,
+            new_geom,
             reused,
             node_index,
             taffy,
@@ -773,8 +789,10 @@ fn check_unkeyed_shifts_release_inner(
     has_unkeyed_abs: bool,
 ) {
     let check_warn = cfg!(debug_assertions) || key_warnings.is_some();
+    let old_geom = types::NodeGeom { prev: true, ..types::NodeGeom::from_layout(taffy) };
+    let new_geom = types::NodeGeom::from_layout(taffy);
     check_unkeyed_shifts_inner(
-        old_nodes, nodes, reused, node_index, taffy, key_warnings, old_unkeyed, new_unkeyed,
+        old_nodes, nodes, old_geom, new_geom, reused, node_index, taffy, key_warnings, old_unkeyed, new_unkeyed,
         touched, snap, check_warn, has_unkeyed_abs,
     );
 }
@@ -783,6 +801,8 @@ fn check_unkeyed_shifts_release_inner(
 fn check_unkeyed_shifts_inner(
     old_nodes: &[Node],
     nodes: &[Node],
+    old_geom: types::NodeGeom<'_>,
+    new_geom: types::NodeGeom<'_>,
     reused: &[memo_reuse::ReusedSpan],
     node_index: &NodeIndex,
     taffy: &LayoutEngine,
@@ -917,7 +937,7 @@ fn check_unkeyed_shifts_inner(
                         {
                             continue;
                         }
-                        if old.local != n.local {
+                        if old_geom.local_of(old_nodes, old) != new_geom.local_of(nodes, n) {
                             if snap.is_empty() {
                                 snap.resize(nodes.len(), false);
                             }
@@ -948,7 +968,7 @@ fn check_unkeyed_shifts_inner(
                             return;
                         }
 
-                        if taffy.style(n.taffy).position() == Position::Absolute && old.local != n.local {
+                        if taffy.style(n.taffy).position() == Position::Absolute && old_geom.local_of(old_nodes, old) != new_geom.local_of(nodes, n) {
                             if snap.is_empty() {
                                 snap.resize(nodes.len(), false);
                             }
@@ -962,7 +982,7 @@ fn check_unkeyed_shifts_inner(
                             } else {
                                 (old.role(), input_handler_mask(old))
                             };
-                            let changed = rect_changed(old.local, n.local) || old_role != n.role() || old_mask != new_mask;
+                            let changed = rect_changed(old_geom.local_of(old_nodes, old), new_geom.local_of(nodes, n)) || old_role != n.role() || old_mask != new_mask;
                             if changed
                                 && (new_mask != 0
                                     || old_mask != 0

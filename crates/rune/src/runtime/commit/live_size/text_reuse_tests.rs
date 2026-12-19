@@ -87,7 +87,7 @@ struct TextNodeParity {
     hits: Vec<(usize, Affinity, Option<usize>)>,
 }
 
-fn snapshot_text_parity(n: &super::Node, tables: &crate::runtime::types::NodeTables) -> TextNodeParity {
+fn snapshot_text_parity(nodes: &[super::Node], n: &super::Node, geom: crate::runtime::types::NodeGeom<'_>) -> TextNodeParity {
     let mut lines = Vec::new();
     let mut carets = Vec::new();
     let mut hits = Vec::new();
@@ -144,9 +144,9 @@ fn snapshot_text_parity(n: &super::Node, tables: &crate::runtime::types::NodeTab
         None => (0, 0, 0),
     };
     TextNodeParity {
-        local: [n.local.x.to_bits(), n.local.y.to_bits(), n.local.w.to_bits(), n.local.h.to_bits()],
+        local: { let l = geom.local_of(nodes, n); [l.x.to_bits(), l.y.to_bits(), l.w.to_bits(), l.h.to_bits()] },
         target: n.target.map(f32::to_bits),
-        inset: tables.node_inset(n).map(f32::to_bits),
+        inset: geom.inset(n).map(f32::to_bits),
         elided: n.elided.map(|e| (e.head, e.tail, e.ellipsis_len)),
         width,
         full_width,
@@ -167,7 +167,7 @@ fn assert_full_tree_parity<S: 'static>(a: &Runtime<S>, b: &Runtime<S>, label: &s
         let (na, nb) = (&a.core().tree.nodes[i], &b.core().tree.nodes[i]);
         assert_eq!(na.key, nb.key, "{label}: key at {i}");
         assert_eq!(na.text_epoch(), nb.text_epoch(), "{label}: text_epoch at {i} ({:?})", na.key);
-        assert_eq!(snapshot_text_parity(na, &a.core().tree.tables), snapshot_text_parity(nb, &b.core().tree.tables), "{label}: node {i} ({:?})", na.key);
+        assert_eq!(snapshot_text_parity(&a.core().tree.nodes, na, a.core().geom()), snapshot_text_parity(&b.core().tree.nodes, nb, b.core().geom()), "{label}: node {i} ({:?})", na.key);
     }
     let (a_els, b_els) = (a.elements(), b.elements());
     assert_eq!(a_els.len(), b_els.len(), "{label}: elements len");
@@ -404,8 +404,8 @@ fn live_size_divider_sweep_reuses_shaped_text_without_rc_clones_and_matches_fres
                 "fit_pop", "pop_txt",
             ] {
                 assert_eq!(
-                    snapshot_text_parity(node_by_key(&rt, key), &rt.core().tree.tables),
-                    snapshot_text_parity(node_by_key(&fresh, key), &fresh.core().tree.tables),
+                    snapshot_text_parity(&rt.core().tree.nodes, node_by_key(&rt, key), rt.core().geom()),
+                    snapshot_text_parity(&fresh.core().tree.nodes, node_by_key(&fresh, key), fresh.core().geom()),
                     "w={w}: {key} diverged from fresh cold traversal"
                 );
             }
@@ -482,8 +482,8 @@ fn live_size_preserves_exiting_node_layouts_even_when_sharing_text_with_resized_
 
     let exit_shared_rc = any_node_by_key(&rt, "exit_shared").text_layout().unwrap().single().unwrap().clone();
     let exit_only_rc = any_node_by_key(&rt, "exit_only").text_layout().unwrap().single().unwrap().clone();
-    let exit_shared_snap = snapshot_text_parity(any_node_by_key(&rt, "exit_shared"), &rt.core().tree.tables);
-    let exit_only_snap = snapshot_text_parity(any_node_by_key(&rt, "exit_only"), &rt.core().tree.tables);
+    let exit_shared_snap = snapshot_text_parity(&rt.core().tree.nodes, any_node_by_key(&rt, "exit_shared"), rt.core().geom());
+    let exit_only_snap = snapshot_text_parity(&rt.core().tree.nodes, any_node_by_key(&rt, "exit_only"), rt.core().geom());
     let commits_exit = rt.stats.commits;
     let shaped_exit = rt.text.shaped;
 
@@ -502,8 +502,8 @@ fn live_size_preserves_exiting_node_layouts_even_when_sharing_text_with_resized_
         let eo = any_node_by_key(&rt, "exit_only");
         assert!(Rc::ptr_eq(es.text_layout().unwrap().single().unwrap(), &exit_shared_rc));
         assert!(Rc::ptr_eq(eo.text_layout().unwrap().single().unwrap(), &exit_only_rc));
-        assert_eq!(snapshot_text_parity(es, &rt.core().tree.tables), exit_shared_snap, "exit_shared layout must never mutate");
-        assert_eq!(snapshot_text_parity(eo, &rt.core().tree.tables), exit_only_snap, "exit_only layout must never mutate");
+        assert_eq!(snapshot_text_parity(&rt.core().tree.nodes, es, rt.core().geom()), exit_shared_snap, "exit_shared layout must never mutate");
+        assert_eq!(snapshot_text_parity(&rt.core().tree.nodes, eo, rt.core().geom()), exit_only_snap, "exit_only layout must never mutate");
 
         let cur_ptr = Rc::as_ptr(node_by_key(&rt, "live_para").text_layout().unwrap().single().unwrap());
         assert_ne!(cur_ptr, Rc::as_ptr(&exit_shared_rc), "live_para must not mutate shared exiting layout");

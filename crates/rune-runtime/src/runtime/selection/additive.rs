@@ -361,7 +361,7 @@ impl RuntimeCore {
         }
         let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4);
         let (rect, ux, uy) = self.unturned_box_and_point(i, x, y);
-        let ins = self.tree.tables.node_inset(n);
+        let ins = self.node_inset(n);
         if let Some(pt) = spec.positioned() {
             let tf = super::positioned::PositionedTransform::from_window_box(ins, pt, rect, z);
             let [sx, sy] = tf.to_source(ux, uy)?;

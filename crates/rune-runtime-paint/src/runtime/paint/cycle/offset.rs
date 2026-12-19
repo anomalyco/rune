@@ -226,10 +226,10 @@ fn text_is_static(m: &Node, check_nowrap: bool) -> bool {
 
 /// Upright zero-margin visibility check matching `build.rs:624-638` verbatim (`m = 2.0`).
 #[inline] fn node_visible_in(
-    m: &Node, tree: &crate::runtime::types::TreeState, screen_r: [f32; 4],
+    m: &Node, geom: types::NodeGeom<'_>, screen_r: [f32; 4],
     vis_clip: [f32; 4], vis_vp: [f32; 4], s: f32,
 ) -> bool {
-    let vis_r = expand_text_line_layout_x(m, tree.tables.node_inset(m), screen_r, 1.0, s);
+    let vis_r = expand_text_line_layout_x(m, geom.inset(m), screen_r, 1.0, s);
     vis_clip[2] > vis_clip[0] && vis_clip[3] > vis_clip[1]
         && vis_r[2] >= vis_vp[0] - 2.0 && vis_r[0] <= vis_vp[2] + 2.0
         && vis_r[3] >= vis_vp[1] - 2.0 && vis_r[1] <= vis_vp[3] + 2.0
@@ -345,7 +345,7 @@ fn check_node_pose(rt: &RuntimeCore, ctx: &RecordCtx, j: usize, snap_boxes: &mut
         if !centred_matches_plain(sp, 0, b[0], b[2]) || !centred_matches_plain(sp, 1, b[1], b[3]) { return None; }
         snap_boxes.push(b);
     }
-    let (_, screen_r) = offscreen_node_rect_px(&p, m, dx, dy, -1.0, s);
+    let (_, screen_r) = offscreen_node_rect_px(&p, m, rt.geom(), dx, dy, -1.0, s);
     (drawn_from_screen(screen_r, s).map(f32::to_bits) == rt.paint.drawn[j].map(f32::to_bits)).then_some(())
 }
 
@@ -425,9 +425,9 @@ fn classify_cached(rt: &RuntimeCore, ctx: &RecordCtx, inst_range: &Range<usize>,
                     || pose::size_frac(&rt.scene, cm) != [None, None] { return None; }
                 let (pc0, pc1) = rt.paint.inh_clips_of(&rt.paint.inh_scratch[cm.parent()?]);
                 if intersect(pc0, pc1).map(f32::to_bits) != ctx.cache_vis_clip.map(f32::to_bits) { return None; }
-                let (_, screen_r) = offscreen_node_rect_px(&cp, cm, ctx.pinh.dx, ctx.pinh.dy, -1.0, ctx.s);
+                let (_, screen_r) = offscreen_node_rect_px(&cp, cm, rt.geom(), ctx.pinh.dx, ctx.pinh.dy, -1.0, ctx.s);
                 if drawn_from_screen(screen_r, ctx.s).map(f32::to_bits) != rt.paint.drawn[c_idx].map(f32::to_bits)
-                    || node_visible_in(cm, &rt.tree, screen_r, ctx.cache_vis_clip, ctx.vis_vp, ctx.s)
+                    || node_visible_in(cm, rt.geom(), screen_r, ctx.cache_vis_clip, ctx.vis_vp, ctx.s)
                         != rt.paint.seen.get(c_idx).copied().unwrap_or(false) { return None; }
             }
             caches.push((m.id, entry.signature, me_px));
@@ -517,7 +517,7 @@ fn classify_rigid(rt: &RuntimeCore, ctx: &RecordCtx, inst_range: &Range<usize>, 
         if overlay_nodes.len() != o.len() { return None; }
         let check = |id: NodeId, rect: [f32; 4], for_hit: bool| {
             rt.tree.node_index.get(&id).is_some_and(|&idx| idx >= ctx.v && idx < ctx.end)
-                && node_hit_xy_bounds(&rt.tree, &rt.paint, &rt.scene, id, ctx.v, ctx.pinh_clip, ctx.s, for_hit)
+                && node_hit_xy_bounds(&rt.tree, rt.geom(), &rt.paint, &rt.scene, id, ctx.v, ctx.pinh_clip, ctx.s, for_hit)
                     .is_some_and(|b| b.map(f32::to_bits) == rect.map(f32::to_bits))
         };
         if !rt.hit.hits[h.clone()].iter().all(|&(id, r)| check(id, r, true))
@@ -734,9 +734,9 @@ impl PaintCycleOffsetCoreExt for RuntimeCore {
             let [h, w, o, dr] = ranges;
             let mut hits_changed = false;
             {
-                let (tree, paint, scene) = (&self.tree, &self.paint, &self.scene);
+                let (tree, geom, paint, scene) = (&self.tree, self.tree.geom(&self.commit.layout), &self.paint, &self.scene);
                 let mut sync = |id: NodeId, dst: &mut [f32; 4], for_hit: bool| {
-                    if let Some(b) = node_hit_xy_bounds(tree, paint, scene, id, node, outer_hit_clip, s, for_hit)
+                    if let Some(b) = node_hit_xy_bounds(tree, geom, paint, scene, id, node, outer_hit_clip, s, for_hit)
                         && dst.map(f32::to_bits) != b.map(f32::to_bits) { *dst = b; hits_changed = true; }
                 };
                 for (id, dst) in &mut self.hit.hits[h.clone()] { sync(*id, dst, true); }
@@ -763,13 +763,13 @@ impl PaintCycleOffsetCoreExt for RuntimeCore {
                 let m = &self.tree.nodes[j];
                 if m.hidden() || self.paint.inh_scratch[j].anchor_hidden() { continue; }
                 let Some(p) = self.scene.presented(m.id) else { continue };
-                let (_, screen_r) = offscreen_node_rect_px(&p, m, parent_dxy[0], parent_dxy[1], -1.0, s);
+                let (_, screen_r) = offscreen_node_rect_px(&p, m, self.tree.geom(&self.commit.layout), parent_dxy[0], parent_dxy[1], -1.0, s);
                 let next = drawn_from_screen(screen_r, s);
                 if self.paint.drawn[j].map(f32::to_bits) != next.map(f32::to_bits) { self.paint.drawn[j] = next; drawn_changed = true; }
                 if let Some((vis_clip, ranges)) = &cache_vis && ranges.iter().any(|r| r.contains(&j))
                     && let Some(was) = self.paint.seen.get(j).copied()
                 {
-                    let vis = node_visible_in(m, &self.tree, screen_r, *vis_clip, vis_vp, s);
+                    let vis = node_visible_in(m, self.tree.geom(&self.commit.layout), screen_r, *vis_clip, vis_vp, s);
                     if was != vis { self.paint.seen.set(j, vis); mutated = true; }
                 }
             }

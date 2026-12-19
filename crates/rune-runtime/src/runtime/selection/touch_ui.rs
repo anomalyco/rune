@@ -157,7 +157,7 @@ impl RuntimeCore {
         let laid = n.text_layout()?;
         let s = self.env.scale;
         let flow = laid.view();
-        let [mut ox, oy] = links::origin(self.tree.tables.node_inset(n), spec, flow, rect, s, z);
+        let [mut ox, oy] = links::origin(self.node_inset(n), spec, flow, rect, s, z);
         if inp.single_line {
             ox -= self.edit.single_line_scroll(&n.path) * z;
         }
@@ -431,7 +431,7 @@ impl RuntimeCore {
         let clip = self.node_visible_clip(i, None);
         let zoom = self.host.zoom.k;
         if let Some(pt) = spec.positioned() {
-            let tf = super::positioned::PositionedTransform::from_window_box(self.tree.tables.node_inset(n), pt, rect, z);
+            let tf = super::positioned::PositionedTransform::from_window_box(self.node_inset(n), pt, rect, z);
             let Some(c) = pt.caret(byte.min(pt.len())) else {
                 return HandleAnchor::hidden();
             };
@@ -446,7 +446,7 @@ impl RuntimeCore {
         };
         let flow = laid.view();
         let s = self.env.scale;
-        let [ox, oy] = links::origin(self.tree.tables.node_inset(n), spec, flow, rect, s, z);
+        let [ox, oy] = links::origin(self.node_inset(n), spec, flow, rect, s, z);
         let clamped = byte.min(spec.display_str(n.input.as_deref()).len());
         let drawn_byte = n.elided.map_or(clamped, |e| e.range(clamped, clamped).0);
         let bb = flow.caret(drawn_byte, affinity, 0.0);
@@ -471,7 +471,7 @@ impl RuntimeCore {
             let len = pt.len();
             let (a, b) = (a.min(len), b.min(len));
             if a >= b { return; }
-            let tf = super::positioned::PositionedTransform::from_window_box(self.tree.tables.node_inset(n), pt, rect, z);
+            let tf = super::positioned::PositionedTransform::from_window_box(self.node_inset(n), pt, rect, z);
             pt.for_each_range_box(a, b, |r| {
                 let [x, y, w, h] = tf.rect_xywh(r);
                 f([x, y, x + w, y + h]);
@@ -485,7 +485,7 @@ impl RuntimeCore {
         if a >= b { return; }
         let (a, b) = n.elided.map_or((a, b), |e| e.range(a, b));
         let s = self.env.scale;
-        let [ox, oy] = links::origin(self.tree.tables.node_inset(n), spec, flow, rect, s, z);
+        let [ox, oy] = links::origin(self.node_inset(n), spec, flow, rect, s, z);
         for (bb, _) in flow.range_boxes(a, b, true) {
             f([
                 ox + (bb.x0 / s) * z,

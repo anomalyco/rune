@@ -395,9 +395,12 @@ impl RuntimeCore {
         self.paint.seen().any_in_range(o, end)
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[doc(hidden)] pub fn unseen_before_and_after(
         &self,
         nodes: &[Node],
+        old_geom: types::NodeGeom<'_>,
+        new_geom: types::NodeGeom<'_>,
         skip: &[memo_reuse::CleanApplySpan],
         needed: bool,
         has_non_preorder: bool,
@@ -620,7 +623,7 @@ impl RuntimeCore {
                 (f64::from(t[3]) + virtual_extra - shift_min[1]) as f32,
             ];
             let drew = olds[i].filter(|&o| { let t = self.tree.nodes[o].target; t[2] > t[0] || t[3] > t[1] });
-            let swept = match drew.map(|o| self.drawn_edges(o)) {
+            let swept = match drew.map(|o| self.offset_rect_for_presented(o, self.paint.drawn.get(o).map_or_else(|| { let t = self.tree.nodes[o].target; let dy = if self.host.page.is_some() { self.root_y_offset() } else { self.tree.nodes.first().map_or(0.0, |rt| self.fit_anchor_offset_for(old_geom.h(rt), self.host.resize_anchor)) }; [t[0], t[1] + dy, t[2], t[3] + dy] }, |d| [d[0], d[1], d[0] + d[2], d[1] + d[3]]))) {
                 Some(b) => [b[0].min(r[0]), b[1].min(r[1]), b[2].max(r[2]), b[3].max(r[3])],
                 None => r,
             };
@@ -638,7 +641,7 @@ impl RuntimeCore {
             };
             let (shift_min, shift_max) = match (self.scroll.scrolls.get(&n.id), n.scroll) {
                 (Some(st), Some(sp)) => {
-                    let ins = self.tree.tables.node_inset(n);
+                    let ins = new_geom.inset(n);
                     let any_corr = any_virtual_extent_correction(&self.commit.virtuals);
                     let (want_x, want_y) = (n.scroll_axes.x(), n.scroll_axes.y());
                     let mut max_x = 0.0_f64;

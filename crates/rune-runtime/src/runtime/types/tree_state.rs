@@ -175,7 +175,13 @@ fn reserve_quarter_octave_slow<T>(v: &mut Vec<T>, additional: usize) {
     /// Sibling paint-order anchors (`exiting_id -> before_id`) for exiting roots that stood
     /// before a surviving sibling of the same parent. Empty when no exiting node is anchored.
     #[doc(hidden)] pub exit_slots: HashMap<NodeId, NodeId>,
-    /// Per-tree interned lookup tables for `Node`'s `motion`, `hover_within`, and `inset`
+    /// Sparse parent-space `local` overrides (0 B when empty; gated by `HAS_LOCAL_OVERRIDE`).
+    #[doc(hidden)] pub local_overrides: HashMap<NodeId, MRect>,
+    /// Resolved `BoxLayout` snapshots for exiting nodes (0 B when empty; gated by `EXITING`).
+    #[doc(hidden)] pub exiting_boxes: HashMap<NodeId, rune_layout::BoxLayout>,
+    /// Sorted `(NodeId, BoxLayout)` snapshots saved during `release_hidden` (0 B when visible).
+    #[doc(hidden)] pub hidden_boxes: Vec<(NodeId, rune_layout::BoxLayout)>,
+    /// Per-tree interned lookup tables for `Node`'s `motion`, `hover_within`, and `lang`
     /// indices (cold tail keeps hot fields inside `disp8`).
     #[doc(hidden)] pub tables: NodeTables,
     /// Non-parked unmounted path keys still pinned in `path_ids` (by reveals, scrolls, stacks, or
@@ -367,6 +373,9 @@ impl TreeState {
             versioned_shape_nodes: Vec::new(),
             input_indices: InputIndices::default(),
             exit_slots: HashMap::default(),
+            local_overrides: HashMap::default(),
+            exiting_boxes: HashMap::default(),
+            hidden_boxes: Vec::new(),
             tables: NodeTables::default(),
             pinned_unmounted_paths: Vec::new(),
             retired_paths: Vec::new(),

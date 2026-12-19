@@ -17,7 +17,7 @@ use super::*;
 /// edge stays at the outer box edge (`r[0]` LTR / `r[2]` RTL) while the end edge remains inset.
 #[allow(clippy::too_many_arguments)]
 fn text_overflow_x(
-    n: &Node,
+    n_w: f32,
     inset: [f32; 4],
     spec: &TextSpec,
     laid: &TextLayout,
@@ -28,7 +28,7 @@ fn text_overflow_x(
 ) -> Option<(f32, f32)> {
     let (x0, x1) = (r[0] + ins[0], r[2] - ins[2]);
     let exact = r_exact[2] - r_exact[0] - ins[0] - ins[2];
-    let laid_out = (n.local.w - inset[0] - inset[2]).max(0.0) * s;
+    let laid_out = (n_w - inset[0] - inset[2]).max(0.0) * s;
     let has_neg = spec.cold.text_indent < 0.0 || spec.cold.has_negative_line_layout();
     let (content_width, is_rtl) = match laid {
         TextLayout::Single(layout) => {
@@ -66,9 +66,9 @@ impl PaintContentClipCoreExt for RuntimeCore {
         let (Some(spec), Some(laid)) = (&n.text(), n.text_layout()) else { return None };
         if !matches!(laid, TextLayout::Single(_) | TextLayout::Custom(_)) { return None; }
         if !(spec.truncate || n.elided.is_some()) { return None; }
-        let raw_ins = self.tree.tables.node_inset(n);
+        let raw_ins = self.node_inset(n);
         let ins = raw_ins.map(|v| v * sc * s);
-        text_overflow_x(n, raw_ins, spec, laid, (r, r_exact), ins, sc, s)
+        text_overflow_x(self.node_w(n), raw_ins, spec, laid, (r, r_exact), ins, sc, s)
             .map(|(cx0, cx1)| [clip[0].max(cx0), clip[1], clip[2].min(cx1), clip[3]])
     }
 
@@ -92,11 +92,12 @@ impl PaintContentClipCoreExt for RuntimeCore {
         if !matches!(laid, TextLayout::Single(_) | TextLayout::Custom(_)) { return None; }
         let is_live = spec.cold.live.is_some();
         if !(spec.truncate_fade || is_live) { return None; }
-        let raw_ins = self.tree.tables.node_inset(n);
+        let raw_ins = self.node_inset(n);
+        let (nw, nh) = self.node_size(n);
         let ins = raw_ins.map(|v| v * sc * s);
-        let x_cut = text_overflow_x(n, raw_ins, spec, laid, (r, r_exact), ins, sc, s);
+        let x_cut = text_overflow_x(nw, raw_ins, spec, laid, (r, r_exact), ins, sc, s);
         let (y0, y1) = (r[1] + ins[1], r[3] - ins[3]);
-        let laid_out_h = (n.local.h - raw_ins[1] - raw_ins[3]).max(0.0) * s;
+        let laid_out_h = (nh - raw_ins[1] - raw_ins[3]).max(0.0) * s;
         let line_count = match laid {
             TextLayout::Single(l) => l.len(),
             TextLayout::Custom(c) => c.measured.lines.len(),
@@ -129,7 +130,7 @@ impl PaintContentClipCoreExt for RuntimeCore {
         let (Some(spec), Some(layout)) = (&n.text(), n.text_layout().and_then(TextLayout::single)) else {
             return tc;
         };
-        let ins = self.tree.tables.node_inset(n).map(|v| v * sc * s);
+        let ins = self.node_inset(n).map(|v| v * sc * s);
         let fx_bleed = spec.paint_bleed_pt() * s * sc;
         // Covers ±0.5 px baseline pixel-snapping, AA skirts, ClearType aprons, and stacked diacritics/emoji.
         let font_size_px = spec.spans.iter().filter_map(|sp| sp.size).fold(spec.style.size, f32::max) * s * sc;
@@ -184,7 +185,7 @@ impl PaintContentClipCoreExt for RuntimeCore {
         if inp.geometry.is_some() {
             return false;
         }
-        let ins = self.tree.tables.node_inset(n).map(|v| v * sc * s);
+        let ins = self.node_inset(n).map(|v| v * sc * s);
         let (rx0, rx1) = (r[0] + ins[0], r[2] - ins[2]);
         if rx0 <= clip[0] && rx1 >= clip[2] {
             return true;

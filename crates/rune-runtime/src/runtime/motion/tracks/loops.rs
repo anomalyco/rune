@@ -167,6 +167,7 @@ impl MotionState {
     #[doc(hidden)] pub fn sync_loops(
         &mut self,
         nodes: &[Node],
+        _geom: types::NodeGeom<'_>,
         node_index: &NodeIndex,
         matched_or_loop: &[usize],
         present_len: usize,
@@ -282,6 +283,7 @@ impl MotionState {
     #[doc(hidden)] pub fn step_loops_into_scene(
         &self,
         nodes: &[Node],
+        geom: types::NodeGeom<'_>,
         node_index: &NodeIndex,
         scene: &mut Scene,
         reduced_motion: bool,
@@ -289,7 +291,7 @@ impl MotionState {
         if self.loops.is_empty() {
             return;
         }
-        self.step_loops_into_scene_cold(nodes, node_index, scene, reduced_motion);
+        self.step_loops_into_scene_cold(nodes, geom, node_index, scene, reduced_motion);
     }
 
     #[cold]
@@ -297,6 +299,7 @@ impl MotionState {
     fn step_loops_into_scene_cold(
         &self,
         nodes: &[Node],
+        geom: types::NodeGeom<'_>,
         node_index: &NodeIndex,
         scene: &mut Scene,
         reduced_motion: bool,
@@ -311,7 +314,7 @@ impl MotionState {
             let now = scene.store().node_time(*id);
             if let Some([x, y]) = track.offset(now, reduced_motion) {
                 let x = if x != 0.0 && n.flow() == crate::el::Flow::Rtl && n.vis.mirror_rtl { -x } else { x };
-                let offset = rune_motion::Vec2::new(x * n.local.w, y * n.local.h);
+                let (nw, nh) = geom.size(n); let offset = rune_motion::Vec2::new(x * nw, y * nh);
                 if scene.get(*id, prop::OFFSET) != Some(offset) {
                     scene.set(*id, prop::OFFSET, offset);
                 }
@@ -492,7 +495,6 @@ mod tests {
             cold: types::NodeColdSlot::NONE,
             vis: Visual::default(),
             target: [0.0; 4],
-            local: MRect::ZERO,
             taffy: rune_layout::SlotId::default(),
             epoch: 1,
             flags: types::NodeFlags::default(),
@@ -501,7 +503,7 @@ mod tests {
             vis_flags: crate::el::VisualFlags::default(),
             hover_within_idx: types::NodeTables::NO_HOVER_WITHIN,
             motion_idx: types::NodeTables::DEFAULT_MOTION,
-            inset_idx: types::NodeTables::ZERO_INSET,
+            geom_flags: types::NodeGeomFlags::ZERO,
             layout_flags: types::NodeLayoutFlags::default(),
             lang_idx: types::NodeTables::NO_LANG,
         };
@@ -525,6 +527,8 @@ mod tests {
     #[test]
     fn sync_loops_tracks_present_exiting_hidden_dropped_and_removed_nodes() {
         let scene = Scene::new();
+        let layout = crate::runtime::LayoutEngine::with_capacity(0);
+        let geom = types::NodeGeom::from_layout(&layout);
         let mut motion = MotionState::new();
 
         // Present: plain (0), active loop (1), hidden loop (2), active loop (3); exiting tail: loop (4).
@@ -536,7 +540,7 @@ mod tests {
             test_node(14, true, false),
         ];
         let idx = index_for(&nodes);
-        motion.sync_loops(&nodes, &idx, &[0, 1, 2, 3], 4, &scene, 0.0, 0.0, 1.0, false, true, false, false, false);
+        motion.sync_loops(&nodes, geom, &idx, &[0, 1, 2, 3], 4, &scene, 0.0, 0.0, 1.0, false, true, false, false, false);
         assert!(motion.loop_track(NodeId(10)).is_none());
         assert!(motion.loop_track(NodeId(11)).is_some_and(|l| l.is_enabled()));
         assert!(motion.loop_track(NodeId(12)).is_none());
@@ -551,7 +555,7 @@ mod tests {
             test_node(13, false, false),
         ];
         let idx = index_for(&nodes);
-        motion.sync_loops(&nodes, &idx, &[1, 2], 4, &scene, 0.1, 0.1, 1.0, false, true, false, true, false);
+        motion.sync_loops(&nodes, geom, &idx, &[1, 2], 4, &scene, 0.1, 0.1, 1.0, false, true, false, true, false);
         assert!(motion.loop_track(NodeId(11)).is_some_and(|l| !l.is_enabled()));
         assert!(motion.loop_track(NodeId(12)).is_some_and(|l| l.is_enabled()));
         assert!(motion.loop_track(NodeId(13)).is_some_and(|l| !l.is_enabled()));
@@ -560,7 +564,7 @@ mod tests {
         // Removing the last looping node disables 12 even when any_loop is false.
         let nodes = vec![test_node(10, false, false)];
         let idx = index_for(&nodes);
-        motion.sync_loops(&nodes, &idx, &[], 1, &scene, 0.2, 0.2, 1.0, false, false, false, false, false);
+        motion.sync_loops(&nodes, geom, &idx, &[], 1, &scene, 0.2, 0.2, 1.0, false, false, false, false, false);
         assert!(motion.loop_track(NodeId(12)).is_some_and(|l| !l.is_enabled()));
     }
 }

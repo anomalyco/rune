@@ -101,7 +101,8 @@ impl RuntimeCore {
                 self.cancel_glide_reveal_for(id);
                 self.interrupt_scroll_coast(Some((id, false)));
             }
-            let (view_w, view_h) = (f64::from(self.tree.nodes[i].local.w), f64::from(self.tree.nodes[i].local.h));
+            let (vw, vh) = self.node_size(&self.tree.nodes[i]);
+            let (view_w, view_h) = (f64::from(vw), f64::from(vh));
             let Some((base_x, max_x, base_y, max_y)) = self.scroll.scrolls.get_mut(&id).map(|st| {
                 if r.relative && ry.is_some_and(f64::is_finite) && axes.y() { st.fold_slack(); }
                 let bx = match st.x.motion {
@@ -281,7 +282,7 @@ impl RuntimeCore {
         (0..self.tree.nodes.len())
             .filter(|&i| can_scroll_up(i))
             .max_by(|&a, &b| {
-                let area = |i: usize| self.tree.nodes[i].local.w.max(0.0) * self.tree.nodes[i].local.h.max(0.0);
+                let area = |i: usize| { let (w, h) = self.node_size(&self.tree.nodes[i]); w.max(0.0) * h.max(0.0) };
                 area(a).total_cmp(&area(b)).then_with(|| b.cmp(&a))
             })
     }

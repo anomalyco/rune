@@ -574,7 +574,8 @@ fn queue_delegate_to(
             let n = &view.nodes()[i];
             let axes = n.scroll_axes;
             let Some(st) = view.scroll_state(n.id) else { return false };
-            let (dx, dy) = if pages { (f64::from(n.local.w) * 0.9, f64::from(n.local.h) * 0.9) } else { (LINE, LINE) };
+            let (w, h) = view.node_size(n);
+            let (dx, dy) = if pages { (f64::from(w) * 0.9, f64::from(h) * 0.9) } else { (LINE, LINE) };
             let delta_x = if x != 0 {
                 if !axes.x() { return false; }
                 let d = st.x.toward(-dx * f64::from(x));

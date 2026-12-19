@@ -543,7 +543,7 @@ impl RuntimeCore {
         self.cancel_glide_reveal_for(id);
         let margin = f64::from(self.tree.nodes[s_idx].scroll_edges.margin);
         let stick = self.tree.nodes[s_idx].scroll.is_some_and(|s| s.stick_bottom);
-        let actual_vp = f64::from(self.tree.nodes[s_idx].local.h).max(viewport);
+        let actual_vp = f64::from(self.node_h(&self.tree.nodes[s_idx])).max(viewport);
         let max = self.scroll_overflow(s_idx).max(0.0);
         let moved = if let Some(scroll) = self.scroll.scrolls.get_mut(&id) {
             scroll.max = max;

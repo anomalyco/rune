@@ -71,8 +71,8 @@ use super::*;
 /// Like [`compute_layout_with_trailing_mut`], recording each released leaf's prior layout identity
 /// and elision into `released` (only for stale or width-moved wrapped leaves) for in-place reflow.
 #[allow(clippy::too_many_arguments)]
-#[doc(hidden)] pub fn compute_layout_with_trailing_live(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, subtree: bool, nodes: &mut [Node], tables: &types::NodeTables, text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])], released: &mut ReleasedTextMap) {
-    compute_layout_inner(taffy, root, room, subtree, NodesRef::Mut(nodes, Some(released), None, None, None), tables, text, scale, trailing_sizes, false, true);
+#[doc(hidden)] pub fn compute_layout_with_trailing_live(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, subtree: bool, nodes: &mut [Node], tables: &types::NodeTables, overrides: &HashMap<NodeId, MRect>, range: std::ops::Range<usize>, text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])], released: &mut ReleasedTextMap) {
+    compute_layout_inner(taffy, root, room, subtree, NodesRef::Mut(nodes, Some((released, range, overrides)), None, None, None), tables, text, scale, trailing_sizes, false, true);
 }
 
 /// Like [`compute_layout_with_trailing`], rooted at an interior definite-sized ancestor
@@ -95,7 +95,7 @@ enum NodesRef<'a> {
     Shared(&'a [Node]),
     Mut(
         &'a mut [Node],
-        Option<&'a mut ReleasedTextMap>,
+        Option<(&'a mut ReleasedTextMap, std::ops::Range<usize>, &'a HashMap<NodeId, MRect>)>,
         Option<&'a [memo_reuse::ReusedSpan]>,
         Option<&'a mut crate::runtime::motion::tracks::DepartingGlides>,
         Option<&'a mut ChangedParagraphs>,
@@ -156,7 +156,7 @@ impl NodesRef<'_> {
                 !matches!(&layout, TextLayout::Paragraphs(p) if p.id() == old_id)
             });
             if changed {
-                if let Some(released) = released.as_deref_mut() {
+                if let Some((released, _, _)) = released.as_mut() {
                     released.entry(i).or_insert((None, None));
                 }
                 if let Some(para_changed) = para_changed.as_deref_mut()
@@ -174,7 +174,7 @@ impl NodesRef<'_> {
         &mut self,
         i: usize,
         avail_w: AvailableSpace,
-        tables: &types::NodeTables,
+        prev_widths: &[(usize, f32)],
         text: &TextSystem,
         scale: f32,
         has_secure: bool,
@@ -207,14 +207,14 @@ impl NodesRef<'_> {
         {
             return false;
         }
-        if let Some(released) = released.as_deref_mut() {
+        if let Some((released, _, _)) = released.as_mut() {
             let stale = n.text_epoch() != text.text_epoch();
-            let width_moved = wrap
-                && match avail_w {
-                    AvailableSpace::Definite(w) => w.max(0.0) != content_width(n, tables),
-                    AvailableSpace::MinContent => content_width(n, tables) != 0.0,
-                    AvailableSpace::MaxContent => false,
-                };
+            let prev_cw = prev_widths.binary_search_by_key(&i, |&(k, _)| k).map_or(0.0, |p| prev_widths[p].1);
+            let width_moved = wrap && match avail_w {
+                AvailableSpace::Definite(w) => w.max(0.0) != prev_cw,
+                AvailableSpace::MinContent => prev_cw != 0.0,
+                AvailableSpace::MaxContent => false,
+            };
             if !stale && !width_moved {
                 return false;
             }
@@ -248,6 +248,13 @@ fn compute_layout_inner(
     text.forget_diff();
     let mut min_content_cache: HashMap<(usize, bool), (u64, f32, f32, Option<(f32, f32)>)> = HashMap::default();
     let mut min_content_width_cache: HashMap<usize, (u64, f32)> = HashMap::default();
+    let prev_widths: Vec<(usize, f32)> = if let NodesRef::Mut(ref ns, Some((_, ref range, overrides)), ..) = nodes {
+        let g = types::NodeGeom { layout: taffy, overrides: Some(overrides), exiting: None, hidden: &[], prev: taffy.boxes_clean_since_apply() };
+        (range.start.min(ns.len())..range.end.min(ns.len())).filter_map(|i| {
+            let n = &ns[i];
+            (n.text_spec().is_some_and(|s| s.wrap) && n.text_layout().is_some_and(|l| matches!(l, TextLayout::Single(_) | TextLayout::Columns(_)))).then(|| (i, content_width(n, g)))
+        }).collect()
+    } else { Vec::new() };
     let mut dropped_in_measure: HashSet<usize> = HashSet::default();
     let measure = |inputs: LayoutInput, ctx: Option<usize>, style: &CompactStyle| {
         let want_baseline = inputs.run_mode == RunMode::PerformLayout;
@@ -265,7 +272,7 @@ fn compute_layout_inner(
             } else {
                 None
             };
-            if nodes.drop_kept_for_measure(i, avail.width, tables, text, scale, has_secure) {
+            if nodes.drop_kept_for_measure(i, avail.width, &prev_widths, text, scale, has_secure) {
                 dropped_in_measure.insert(i);
             }
             let can_store = nodes.can_store_single_line(i) && !dropped_in_measure.contains(&i);
@@ -482,7 +489,7 @@ fn compute_layout_inner(
                         }
                         match avail.height {
                             AvailableSpace::Definite(h) => Some(h.max(0.0) * scale),
-                            _ => { let ins = tables.node_inset(&nodes[i]); known.height.map(|h| (h - ins[1] - ins[3]).max(0.0) * scale) }
+                            _ => { let (ti, bi) = vertical_inset(style, inputs.parent_size.width); known.height.map(|h| (h - ti - bi).max(0.0) * scale) }
                         }
                     }).flatten();
                     if spec.max_lines > 0 {

@@ -1,6 +1,6 @@
 //! Measure trailing children and decide whether each fits on its text's last visible line.
 use crate::text::BrokenParagraph;
-use super::{AvailableSpace, Flow, LayoutEngine, Node, Size, TextFlow, TextSpec, TextSystem, TrailingPlacement, types};
+use super::{AvailableSpace, Flow, HashMap, LayoutEngine, MRect, Node, NodeId, Size, TextFlow, TextSpec, TextSystem, TrailingPlacement, types};
 use crate::runtime::commit::text_layout::{self, clamped_height};
 
 fn last_line_is_rtl(layout: &BrokenParagraph, line: &crate::text::LineView<'_>, content: Option<&str>) -> bool {
@@ -351,11 +351,12 @@ fn collect_trailing_parents(nodes: &[Node]) -> Vec<(usize, [f32; 2])> {
     taffy: &mut LayoutEngine,
     nodes: &mut [Node],
     tables: &types::NodeTables,
+    overrides: &HashMap<NodeId, MRect>,
     text: &mut TextSystem,
     scale: f32,
     released: &mut text_layout::ReleasedTextMap,
 ) -> Vec<(usize, [f32; 2])> {
-    measure_trailing_children_mut_inner(taffy, nodes, tables, text, scale, Some(released), None)
+    measure_trailing_children_mut_inner(taffy, nodes, tables, text, scale, Some((released, overrides)), None)
 }
 
 fn measure_trailing_children_mut_inner(
@@ -364,7 +365,7 @@ fn measure_trailing_children_mut_inner(
     tables: &types::NodeTables,
     text: &mut TextSystem,
     scale: f32,
-    mut released: Option<&mut text_layout::ReleasedTextMap>,
+    mut released: Option<(&mut text_layout::ReleasedTextMap, &HashMap<NodeId, MRect>)>,
     mut departing_glides: Option<&mut crate::runtime::motion::tracks::DepartingGlides>,
 ) -> Vec<(usize, [f32; 2])> {
     let mut sizes = collect_trailing_parents(nodes);
@@ -374,11 +375,11 @@ fn measure_trailing_children_mut_inner(
     for k in (0..sizes.len()).rev() {
         let parent_idx = sizes[k].0;
         let trailing = nodes[parent_idx].text_spec().unwrap().cold.trailing_last_line.unwrap();
-        let sz = if let Some((child_idx, _)) = nth_direct_child(nodes, parent_idx, trailing.child as usize) {
+        let sz = if let Some((child_idx, sub_end)) = nth_direct_child(nodes, parent_idx, trailing.child as usize) {
             let room = Size { width: AvailableSpace::MaxContent, height: AvailableSpace::MaxContent };
             let child_taffy = nodes[child_idx].taffy;
-            if let Some(released) = released.as_deref_mut() {
-                text_layout::compute_layout_with_trailing_live(taffy, child_taffy, room, false, nodes, tables, text, scale, &sizes[k + 1..], released);
+            if let Some((released, overrides)) = released.as_mut() {
+                text_layout::compute_layout_with_trailing_live(taffy, child_taffy, room, false, nodes, tables, overrides, child_idx..sub_end, text, scale, &sizes[k + 1..], released);
             } else {
                 text_layout::compute_layout_with_trailing_mut(taffy, child_taffy, room, nodes, tables, text, scale, &sizes[k + 1..], departing_glides.as_deref_mut());
             }

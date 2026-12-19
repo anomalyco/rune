@@ -107,14 +107,14 @@ impl RuntimeCore {
                 [
                     b.r[0] + c[0] * s,
                     b.r[1] + c[1] * s,
-                    b.r[0] + (c[0] + n.local.w * k) * s,
-                    b.r[1] + (c[1] + n.local.h * k) * s,
+                    b.r[0] + (c[0] + self.node_w(n) * k) * s,
+                    b.r[1] + (c[1] + self.node_h(n) * k) * s,
                 ],
             ),
             None => (b.sc, b.r),
         };
         let tk = if b.cover.is_some() { 1.0 } else { b.sc };
-        let tf = PositionedTransform::from_device_box(self.tree.tables.node_inset(n), pt, zr, zk, s);
+        let tf = PositionedTransform::from_device_box(self.node_inset(n), pt, zr, zk, s);
         if tf.sx <= 1e-6 || tf.sy <= 1e-6 {
             return;
         }

@@ -35,7 +35,6 @@ fn stub_node(id: u64) -> Node {
         cold: Default::default(),
         vis: Visual::default(),
         target: [0.0; 4],
-        local: MRect::ZERO,
         taffy: SlotId(0),
         epoch: 0,
         flags,
@@ -44,7 +43,7 @@ fn stub_node(id: u64) -> Node {
         vis_flags: crate::el::VisualFlags::default(), layout_flags: Default::default(),
         hover_within_idx: types::NodeTables::NO_HOVER_WITHIN,
         motion_idx: types::NodeTables::DEFAULT_MOTION,
-        inset_idx: types::NodeTables::ZERO_INSET, lang_idx: types::NodeTables::NO_LANG,
+        geom_flags: types::NodeGeomFlags::ZERO, lang_idx: types::NodeTables::NO_LANG,
     }
 }
 
@@ -326,7 +325,7 @@ fn clean_apply_spans_emits_maximal_subruns_around_group_fade_matched_and_looping
     let mut out = Vec::new();
     {
         let core = rt.core();
-        core.commit.clean_apply_spans(&core.tree, &core.scene, &core.motion, &empty_live, &nodes, &reused, true, |_| 0.0, &mut out);
+        core.commit.clean_apply_spans(&core.tree, &core.scene, &core.motion, &empty_live, &nodes, core.geom(), &reused, true, |_| 0.0, &mut out);
     }
     let ranges: Vec<(usize, usize)> = out.iter().map(|s| (s.new_start, s.new_start + s.len)).collect();
     assert_eq!(
@@ -351,10 +350,13 @@ fn clean_apply_spans_emits_maximal_subruns_around_group_fade_matched_and_looping
 
     // When the span root itself is unclean, interior clean sub-runs still survive.
     let mut dirty_root_nodes = nodes.clone();
-    dirty_root_nodes[sb].local.x += 5.0;
+    let sb_r = rt.core().node_local(sb);
+    let mut dirty_ov = HashMap::default();
+    types::set_local_override(&mut dirty_ov, &mut dirty_root_nodes[sb], MRect::new(sb_r.x + 5.0, sb_r.y, sb_r.w, sb_r.h));
     {
         let core = rt.core();
-        core.commit.clean_apply_spans(&core.tree, &core.scene, &core.motion, &empty_live, &dirty_root_nodes, &reused, true, |_| 0.0, &mut out);
+        let dg = types::NodeGeom::with_overrides(&core.commit.layout, &dirty_ov);
+        core.commit.clean_apply_spans(&core.tree, &core.scene, &core.motion, &empty_live, &dirty_root_nodes, dg, &reused, true, |_| 0.0, &mut out);
     }
     let ranges: Vec<(usize, usize)> = out.iter().map(|s| (s.new_start, s.new_start + s.len)).collect();
     assert_eq!(
@@ -395,7 +397,7 @@ fn clean_apply_spans_respects_snaps_first_child_flights_and_live_rows() {
     let nodes = rt.core().tree.nodes.clone();
     {
         let core = rt.core();
-        core.commit.clean_apply_spans(&core.tree, &core.scene, &core.motion, &live_rows, &nodes, &reused, true, |_| 0.0, &mut out);
+        core.commit.clean_apply_spans(&core.tree, &core.scene, &core.motion, &live_rows, &nodes, core.geom(), &reused, true, |_| 0.0, &mut out);
     }
     assert_eq!(out.iter().map(|s| (s.new_start, s.len)).collect::<Vec<_>>(), vec![(p + 1, 3)]);
 
@@ -407,7 +409,7 @@ fn clean_apply_spans_respects_snaps_first_child_flights_and_live_rows() {
     }
     {
         let core = rt.core();
-        core.commit.clean_apply_spans(&core.tree, &core.scene, &core.motion, &empty_live, &snaps_nodes, &reused, true, |_| 0.0, &mut out);
+        core.commit.clean_apply_spans(&core.tree, &core.scene, &core.motion, &empty_live, &snaps_nodes, core.geom(), &reused, true, |_| 0.0, &mut out);
     }
     assert_eq!(
         out.iter().map(|s| (s.new_start, s.len)).collect::<Vec<_>>(),
@@ -417,10 +419,13 @@ fn clean_apply_spans_respects_snaps_first_child_flights_and_live_rows() {
     // 3. Un-resting first `RowLayout::Snaps` child stops skipping remaining siblings in the span
     //    so `top_moved[p]` -> `slide_with_row` runs on them.
     rt.core_mut().tree.nodes[p + 1].set_group_fade(false);
-    snaps_nodes[p + 1].local.y += 12.0;
+    let sn_r = rt.core().node_local(p + 1);
+    let mut sn_ov = HashMap::default();
+    types::set_local_override(&mut sn_ov, &mut snaps_nodes[p + 1], MRect::new(sn_r.x, sn_r.y + 12.0, sn_r.w, sn_r.h));
     {
         let core = rt.core();
-        core.commit.clean_apply_spans(&core.tree, &core.scene, &core.motion, &empty_live, &snaps_nodes, &reused, true, |_| 0.0, &mut out);
+        let sg = types::NodeGeom::with_overrides(&core.commit.layout, &sn_ov);
+        core.commit.clean_apply_spans(&core.tree, &core.scene, &core.motion, &empty_live, &snaps_nodes, sg, &reused, true, |_| 0.0, &mut out);
     }
     assert_eq!(
         out.iter().map(|s| (s.new_start, s.len)).collect::<Vec<_>>(),
@@ -429,11 +434,11 @@ fn clean_apply_spans_respects_snaps_first_child_flights_and_live_rows() {
 
     // 4. Active matched flight inside the span prevents skipping its ancestors (`slid` propagation).
     let flying_id = rt.core().tree.nodes[p + 2].id;
-    let flying_rect = rt.core().tree.nodes[p + 2].local;
+    let flying_rect = rt.core().node_local(p + 2);
     rt.core_mut().motion.flying.push((flying_id, flying_rect));
     {
         let core = rt.core();
-        core.commit.clean_apply_spans(&core.tree, &core.scene, &core.motion, &empty_live, &nodes, &reused, true, |_| 0.0, &mut out);
+        core.commit.clean_apply_spans(&core.tree, &core.scene, &core.motion, &empty_live, &nodes, core.geom(), &reused, true, |_| 0.0, &mut out);
     }
     assert!(out.is_empty(), "span holding a flying node must not skip ancestors");
 }
@@ -654,7 +659,7 @@ fn memo_with_input_moves_non_input_siblings_clones_input_and_restores_on_discard
     assert!(old_nodes[span_start + 1].is_moved_stub());
     assert!(!old_nodes[span_start + input_rel].is_moved_stub());
     let span = [ReusedSpan { new_start: 0, old_start: span_start, len: span_len, same_path: true, moved: false }];
-    restore_moved_nodes(&mut old_nodes, &mut new_nodes, &span, &mut Default::default());
+    restore_moved_nodes(&mut old_nodes, &mut new_nodes, rt.geom(), rt.geom(), &span, &mut Default::default());
     assert!(old_nodes[span_start..span_start + span_len].iter().all(|n| !n.is_moved_stub()));
     assert_eq!(old_nodes[span_start + 1].path.as_ptr() as usize, old_sib_ptr);
     assert_eq!(old_nodes[span_start + input_rel].epoch, old_input_epoch, "cloned input kept intact in old_nodes");
@@ -669,7 +674,7 @@ fn flattened_memo_capability_flags_match_slice_contents_and_pixel_aspect_invalid
     assert_eq!(FlattenedMemo::slice_flags(std::slice::from_ref(&plain)), 0);
 
     let mut overflow = stub_node(2);
-    overflow.inset_idx = types::NodeTables::OVERFLOW;
+    overflow.motion_idx = types::NodeTables::OVERFLOW;
     assert_eq!(
         FlattenedMemo::slice_flags(std::slice::from_ref(&overflow)),
         FlattenedMemo::HAS_OVERFLOW
@@ -742,10 +747,10 @@ fn flattened_memo_capability_flags_match_slice_contents_and_pixel_aspect_invalid
     assert!(saw_plain && saw_input && saw_pic, "expected plain, input, and pixel_aspect flags");
 
     // Triggering `s.tick == 1` changes `px` from 4x2 to 4x4 during commit, rejecting `pic-m` reuse.
-    let pic_h_before = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("pic")).unwrap().local.h;
+    let pic_h_before = rt.geom().h(rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("pic")).unwrap());
     rt.update(|s, _| s.tick = 1);
     rt.frame(1.0 / 60.0);
-    let pic_h_after = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("pic")).unwrap().local.h;
+    let pic_h_after = rt.geom().h(rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("pic")).unwrap());
     assert!(
         (pic_h_after - pic_h_before * 2.0).abs() < 1.0,
         "pixel aspect change must invalidate reused memo: {pic_h_before} -> {pic_h_after}"
@@ -808,7 +813,7 @@ fn place_with_reused_stops_before_detached_inline_box_children_in_unchanged_memo
     let mut rt = Runtime::new(State { tick: 0 }, view, (320.0, 240.0), Env::new(true, 1.0));
     rt.frame(0.0);
     let badge0 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("badge")).unwrap();
-    let (local0, target0) = (badge0.local, badge0.target);
+    let (local0, target0) = (rt.node_local_of(badge0), badge0.target);
     assert!(local0.x > 0.0 && local0.w == 28.0 && local0.h == 14.0, "inline badge placed: {local0:?}");
 
     // Mutate only the sibling below `inline-card`: the memo root keeps bit-identical geometry so
@@ -819,7 +824,7 @@ fn place_with_reused_stops_before_detached_inline_box_children_in_unchanged_memo
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.commit.memo_builds(), builds0, "inline-card memo must be reused");
     let badge1 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("badge")).unwrap();
-    assert_eq!(badge1.local, local0);
+    assert_eq!(rt.node_local_of(badge1), local0);
     assert_eq!(badge1.target, target0);
 }
 

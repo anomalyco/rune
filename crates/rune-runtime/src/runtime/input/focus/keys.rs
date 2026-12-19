@@ -369,7 +369,7 @@ impl RuntimeCore {
         if self.has_window_modal() || self.focused_modal_layer().is_some() { return false; }
         let order = self.tab_order();
         let marks: Vec<(usize, usize)> = (0..self.tree.nodes.len())
-            .filter(|&i| is_landmark(&self.tree.nodes, i) && self.allowed(i) && node_sized(&self.tree.nodes, i) && !self.subtree_exiting(i))
+            .filter(|&i| is_landmark(&self.tree.nodes, i) && self.allowed(i) && node_sized(&self.tree.nodes, self.geom(), i) && !self.subtree_exiting(i))
             .filter_map(|i| {
                 let first = order
                     .iter()
@@ -608,7 +608,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn page_item(&self, items: &[usize], pos: usize, down: bool) -> usize {
         let at = &self.tree.nodes[items[pos]];
         let page = std::iter::successors(at.parent(), |&p| self.tree.nodes[p].parent())
-            .find(|&p| self.tree.nodes[p].scroll.is_some()).map_or(f32::INFINITY, |v| self.tree.nodes[v].local.h);
+            .find(|&p| self.tree.nodes[p].scroll.is_some()).map_or(f32::INFINITY, |v| self.node_h(&self.tree.nodes[v]));
         let within = |j: &usize| {
             let n = &self.tree.nodes[items[*j]];
             if down { n.target[3] - at.target[1] <= page + 0.5 } else { at.target[3] - n.target[1] <= page + 0.5 }

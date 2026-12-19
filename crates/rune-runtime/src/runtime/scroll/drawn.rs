@@ -557,7 +557,7 @@ impl RuntimeCore {
         let mut cur = container;
         while cur != i {
             let cn = &self.tree.nodes[cur];
-            base_y64 += f64::from(cn.local.y);
+            base_y64 += f64::from(self.node_local(cur).y);
             if cn.virtual_list() && let Some(v) = self.commit.virtuals.get(cn.path.as_str()) {
                 base_y64 += v.layout_origin;
             }
@@ -572,23 +572,24 @@ impl RuntimeCore {
         let row_entry = |j: usize, base_y: f64, anc_dy: f64, anc_phase: f64, anc_settled: bool| -> RowSample {
             let n = &self.tree.nodes[j];
             let row_h = self.paint.row_h_at(j);
-            let h_settled = row_h < 0.0 || (row_h - n.local.h).abs() <= 1e-4;
+            let nr = self.node_local(j);
+            let h_settled = row_h < 0.0 || (row_h - nr.h).abs() <= 1e-4;
             let local_dy = exact_dy_of(j);
             let row_dy = anc_dy + local_dy;
-            let bottom_dy = row_dy + if row_h >= 0.0 { f64::from(row_h) - f64::from(n.local.h) } else { 0.0 };
+            let bottom_dy = row_dy + if row_h >= 0.0 { f64::from(row_h) - f64::from(nr.h) } else { 0.0 };
             let settled = anc_settled && local_dy.abs() <= 1e-4 && h_settled;
             let cum_phase = anc_phase + self.paint.row_phase_pt_at(j);
             let after_phase_pt = anc_phase + self.paint.row_after_phase_pt_at(j);
             let (raw_top, raw_bottom) = if use_local {
-                let y = base_y + f64::from(n.local.y);
-                (y, y + f64::from(n.local.h))
+                let y = base_y + f64::from(nr.y);
+                (y, y + f64::from(nr.h))
             } else {
                 (f64::from(n.target[1]) - top64, f64::from(n.target[3]) - top64)
             };
             let edges = TailEdges { id: n.id, top: raw_top - cum_phase, bottom: raw_bottom - after_phase_pt };
             RowSample { edges, settled, h_settled, row_dy, after_phase_pt, bottom_dy }
         };
-        let prefers_tail = |ch: usize| self.tree.nodes[ch].local.h > 1e-4 || self.motion.stacks.contains_key(&self.tree.nodes[ch].id);
+        let prefers_tail = |ch: usize| self.node_h(&self.tree.nodes[ch]) > 1e-4 || self.motion.stacks.contains_key(&self.tree.nodes[ch].id);
         let (mut tail_node, mut last) = if pinned {
             let (mut pref, mut fallback) = (None, None);
             for j in live_children(container) {
@@ -610,7 +611,7 @@ impl RuntimeCore {
             while let Some(cur_j) = tail_node && let Some(cur_entry) = last {
                 if self.tree.nodes[cur_j].scroll.is_some() { break; }
                 let mut probe = cur_j;
-                let mut extra_y64 = f64::from(self.tree.nodes[cur_j].local.y);
+                let mut extra_y64 = f64::from(self.node_local(cur_j).y);
                 if self.tree.nodes[cur_j].virtual_list()
                     && let Some(v) = self.commit.virtuals.get(self.tree.nodes[cur_j].path.as_str())
                 {
@@ -627,7 +628,8 @@ impl RuntimeCore {
                         let Some(child) = live_children(probe).filter(|&ch| prefers_tail(ch)).last().or_else(|| live_children(probe).last()) else { break };
                         let cn = &self.tree.nodes[child];
                         if cn.scroll.is_some() { break; }
-                        extra_y64 += f64::from(cn.local.y);
+                        let cr = self.node_local(child);
+                        extra_y64 += f64::from(cr.y);
                         if cn.virtual_list() && let Some(v) = self.commit.virtuals.get(cn.path.as_str()) {
                             extra_y64 += v.layout_origin;
                         }
@@ -635,7 +637,7 @@ impl RuntimeCore {
                         let c_rh = self.paint.row_h_at(child);
                         extra_dy += c_dy;
                         extra_phase += self.paint.row_phase_pt_at(child);
-                        extra_settled &= c_dy.abs() <= 1e-4 && (c_rh < 0.0 || (c_rh - cn.local.h).abs() <= 1e-4);
+                        extra_settled &= c_dy.abs() <= 1e-4 && (c_rh < 0.0 || (c_rh - cr.h).abs() <= 1e-4);
                         if cn.growth.is_some() && self.motion.stacks.contains_key(&cn.id) {
                             found_stack = Some(child);
                             break;

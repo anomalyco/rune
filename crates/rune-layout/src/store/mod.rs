@@ -31,7 +31,7 @@ pub(crate) use uniform::{
     UniformDirtyEvent, UniformGridCache, invalidate_uniform_grid_ancestor,
 };
 
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 
 use crate::cache::{CacheOverflowPool, CompactCache, NO_OVERFLOW, ParkedColdFinal};
 use crate::flex::cull::ScrollCullTarget;
@@ -151,6 +151,10 @@ pub struct LayoutStore {
     pub(super) prev_live_slots: Vec<u32>,
     pub(crate) box_written_slots: Vec<u64>,
     pub(crate) boxes_clean_since_apply: bool,
+    pub(crate) prev_boxes: RefCell<Vec<(u32, BoxLayout)>>,
+    pub(crate) prev_boxes_sorted: Cell<bool>,
+    pub(crate) retired_boxes: RefCell<Vec<(u64, BoxLayout)>>,
+    pub(crate) retired_boxes_sorted: Cell<bool>,
 
     // --- Sparse side tables (0 B on standard Flex trees) ---
     pub(crate) cache_overflows: CacheOverflowPool,
@@ -212,6 +216,10 @@ impl LayoutStore {
             prev_live_slots: Vec::with_capacity(capacity),
             box_written_slots: Vec::new(),
             boxes_clean_since_apply: false,
+            prev_boxes: RefCell::new(Vec::new()),
+            prev_boxes_sorted: Cell::new(true),
+            retired_boxes: RefCell::new(Vec::new()),
+            retired_boxes_sorted: Cell::new(true),
             cache_overflows: CacheOverflowPool::new(),
             grid_infos: KeyMap::default(),
             uniform_grids: KeyMap::default(),
@@ -266,6 +274,10 @@ impl LayoutStore {
         self.prev_live_slots.clear();
         self.box_written_slots.clear();
         self.boxes_clean_since_apply = false;
+        self.prev_boxes.get_mut().clear();
+        *self.prev_boxes_sorted.get_mut() = true;
+        self.retired_boxes.get_mut().clear();
+        *self.retired_boxes_sorted.get_mut() = true;
         self.cache_overflows.clear();
         self.grid_infos.clear();
         self.uniform_grids.clear();

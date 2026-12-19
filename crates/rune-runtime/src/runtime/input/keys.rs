@@ -610,8 +610,8 @@ impl RuntimeCore {
         let Some(i) = self.focused_index() else { return DEFAULT_PAGE_LINES };
         let view_h = std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
             .find(|&k| self.tree.nodes[k].scroll.is_some())
-            .map(|k| self.tree.nodes[k].local.h)
-            .unwrap_or_else(|| self.tree.nodes[i].local.h);
+            .map(|k| self.node_h(&self.tree.nodes[k]))
+            .unwrap_or_else(|| self.node_h(&self.tree.nodes[i]));
         if !view_h.is_finite() || view_h <= 1.0 {
             return DEFAULT_PAGE_LINES;
         }

@@ -234,7 +234,7 @@ fn a_window_resize_lands_rewrapped_rows_under_a_pinned_tail() {
         assert!(a[1] + a[3] <= b[1] + 0.5, "at width {w} the first row runs into the last: {a:?} {b:?}");
     }
     assert!(rt.motion.grows[&first].h > before + 1.0, "the first row rewrapped taller");
-    let measured = rt.tree.nodes.iter().find(|n| n.id == first).unwrap().local.h;
+    let measured = rt.geom().h(rt.tree.nodes.iter().find(|n| n.id == first).unwrap());
     assert_eq!(rt.motion.grows[&first].h, measured, "and its slot landed with it");
 }
 

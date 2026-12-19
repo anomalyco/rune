@@ -339,6 +339,7 @@ impl RuntimeCore {
                 &mut self.motion.grows,
                 &mut self.scene,
                 &self.tree.nodes,
+                self.tree.geom(&self.commit.layout),
                 &self.tree.node_index,
                 &mut self.scroll.scrolls,
             );

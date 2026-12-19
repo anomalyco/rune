@@ -724,16 +724,19 @@ fn keyboard_page_to_sanitizes_non_finite_page_offset_bounds_and_target() {
     st.offset = 50.0;
     st.x.offset = 40.0;
 
+    let orig_local = rt.node_local(idx);
+    let mut cur_r = orig_local;
     for bad_dim in [-20.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        rt.tree.nodes[idx].local.h = bad_dim;
+        cur_r.h = bad_dim;
+        { let c = rt.core_mut(); crate::runtime::types::set_local_override(&mut c.tree.local_overrides, &mut c.tree.nodes[idx], cur_r); }
         assert!(rt.core_mut().page_to(idx, |cur, _, page| { assert_eq!(page, 0.0); cur + page }));
         assert_eq!(scroll_offset(&rt, "vp"), 50.0);
-        rt.tree.nodes[idx].local.w = bad_dim;
+        cur_r.w = bad_dim;
+        { let c = rt.core_mut(); crate::runtime::types::set_local_override(&mut c.tree.local_overrides, &mut c.tree.nodes[idx], cur_r); }
         assert!(rt.core_mut().page_to_x(idx, true, |cur, _, page| { assert_eq!(page, 0.0); cur + page }));
         assert_eq!(scroll_x_offset(&rt, "vp"), 40.0);
     }
-    rt.tree.nodes[idx].local.w = 200.0;
-    rt.tree.nodes[idx].local.h = 200.0;
+    { let c = rt.core_mut(); crate::runtime::types::set_local_override(&mut c.tree.local_overrides, &mut c.tree.nodes[idx], crate::runtime::MRect::new(orig_local.x, orig_local.y, 200.0, 200.0)); }
 
     for bad_to in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         assert!(rt.core_mut().page_to(idx, |_, _, _| bad_to));

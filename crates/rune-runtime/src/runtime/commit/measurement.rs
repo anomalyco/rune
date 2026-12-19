@@ -105,6 +105,10 @@ use super::*;
     #[doc(hidden)] pub node_index: &'a mut NodeIndex,
     #[doc(hidden)] pub path_ids: &'a mut HashMap<types::NodePath, NodeId>,
     #[doc(hidden)] pub tables: &'a mut types::NodeTables,
+    #[doc(hidden)] pub prev_overrides: &'a HashMap<NodeId, MRect>,
+    #[doc(hidden)] pub exiting_boxes: &'a HashMap<NodeId, rune_layout::BoxLayout>,
+    #[doc(hidden)] pub hidden_boxes: &'a [(NodeId, rune_layout::BoxLayout)],
+    #[doc(hidden)] pub next_overrides: HashMap<NodeId, MRect>,
     #[doc(hidden)] pub memo: &'a mut crate::memo::MemoCache,
     #[doc(hidden)] pub memo_reuse: &'a mut memo_reuse::MemoReuseCache,
     #[doc(hidden)] pub next_id: &'a mut u64,
@@ -251,6 +255,9 @@ impl CommitState {
     #[doc(hidden)] pub fn discard_measured(
         &mut self,
         old_nodes: &mut [Node],
+        prev_overrides: &HashMap<NodeId, MRect>,
+        exiting_boxes: &HashMap<NodeId, rune_layout::BoxLayout>,
+        hidden_boxes: &[(NodeId, rune_layout::BoxLayout)],
         spare_nodes: &mut Vec<Node>,
         scrolls: &mut HashMap<NodeId, ScrollState>,
         touch_scroll: &mut Option<scroll_touch::TouchScroll>,
@@ -260,6 +267,10 @@ impl CommitState {
         if let Some(mut patch) = measured.in_place_retained.take() {
             retained::restore_in_place_patch(
                 old_nodes,
+                prev_overrides,
+                &measured.local_overrides,
+                exiting_boxes,
+                hidden_boxes,
                 &mut patch,
                 &measured.memo_reused,
                 &mut self.apply_scratch.departing_glides,
@@ -270,6 +281,10 @@ impl CommitState {
             crate::runtime::commit::flatten::plain_reuse::restore_moved_and_undo(
                 old_nodes,
                 &mut measured.nodes,
+                prev_overrides,
+                &measured.local_overrides,
+                exiting_boxes,
+                hidden_boxes,
                 &measured.memo_reused,
                 &mut self.apply_scratch.departing_glides,
                 &mut self.memo_reuse.defer_patch_undo,

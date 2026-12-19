@@ -27,6 +27,8 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn focus_fallback(
         &self,
         nodes: &[Node],
+        new_geom: types::NodeGeom<'_>,
+        old_geom: types::NodeGeom<'_>,
     ) -> Option<String> {
         // A field that Escape blurred and that then closed (a comment box cancelled, gone once
         // its exit ends) counts as focused: the keyboard was on it, and nothing took focus since.
@@ -56,7 +58,7 @@ impl RuntimeCore {
             if !old.is_moved_stub() && !disabled_here {
                 return None;
             }
-            return self.fallback_in_new(gone, nodes);
+            return self.fallback_in_new(gone, nodes, new_geom);
         };
         // The control that held it is still in the tree, even when a model cleared its flag or a
         // commit hid it: nothing takes its keyboard. One that can't hold focus any more (disabled
@@ -95,11 +97,11 @@ impl RuntimeCore {
         };
         // A node built this commit may have no box yet, and is judged by the size its old node
         // had; one laid out keeps its own box, so a collapsed or hidden control takes no focus.
-        let unlaid = |j: usize| nodes[j].local.w <= 0.0 && nodes[j].local.h <= 0.0;
+        let unlaid = |j: usize| { let (w, h) = new_geom.size(&nodes[j]); w <= 0.0 && h <= 0.0 };
         let survivor = |i: usize| {
             at_new(i).filter(|&j| {
                 self.locally_focusable(&nodes[j])
-                    && (node_sized(nodes, j) || (unlaid(j) && node_sized(&self.tree.nodes, i)))
+                    && (node_sized(nodes, new_geom, j) || (unlaid(j) && node_sized(&self.tree.nodes, old_geom, i)))
                     && node_visible(nodes, j)
                     && !ancestor_disabled(nodes, j)
             })
@@ -155,13 +157,14 @@ impl RuntimeCore {
         &self,
         gone: &str,
         nodes: &[Node],
+        new_geom: types::NodeGeom<'_>,
     ) -> Option<String> {
         if self.has_window_modal() {
             return None;
         }
         let can = |j: usize| {
             self.locally_focusable(&nodes[j])
-                && node_shown(nodes, j)
+                && node_shown(nodes, new_geom, j)
                 && !ancestor_disabled(nodes, j)
         };
         if let Some(at) = nodes.iter().position(|n| n.path == gone) {

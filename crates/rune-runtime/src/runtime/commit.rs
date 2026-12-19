@@ -639,8 +639,8 @@ impl RuntimeCore {
         }
         // Settle layout reads first so a field that mounts once a rect is known is in `nodes`.
         measured = self.settle_reads_and_focus(app, measured, tx);
-        let caret_nodes = measured.in_place_retained.is_none().then_some(measured.nodes.as_slice());
-        if measured.caret_read && self.caret_moved(caret_nodes) {
+        let caret_changed = if measured.caret_read { if measured.owns_layout { std::mem::swap(&mut self.commit.layout, &mut measured.layout); } std::mem::swap(&mut self.tree.local_overrides, &mut measured.local_overrides); let r = self.caret_moved(measured.in_place_retained.is_none().then_some(measured.nodes.as_slice())); if measured.owns_layout { std::mem::swap(&mut self.commit.layout, &mut measured.layout); } std::mem::swap(&mut self.tree.local_overrides, &mut measured.local_overrides); r } else { false };
+        if caret_changed {
             self.discard_measured_for(measured, crate::memo::retained::RetainedFallbackReason::FocusOrIme);
             measured = self.measure(app, tx);
             measured = self.settle_layout_reads(app, measured, tx);
@@ -699,9 +699,9 @@ impl RuntimeCore {
         let mut measured = self.settle_layout_reads(app, measured, tx);
         if let Some(patch) = measured.in_place_retained.as_ref() {
             // Lend `measured.layout` back so focus callbacks calling `invalidate_memos_by_prefix` free `PARKED` slots.
-            if measured.owns_layout { std::mem::swap(&mut self.commit.layout, &mut measured.layout); }
+            if measured.owns_layout { std::mem::swap(&mut self.commit.layout, &mut measured.layout); } std::mem::swap(&mut self.tree.local_overrides, &mut measured.local_overrides);
             let changed = self.settle_in_place_retained_focus(app, patch);
-            if measured.owns_layout { std::mem::swap(&mut self.commit.layout, &mut measured.layout); }
+            if measured.owns_layout { std::mem::swap(&mut self.commit.layout, &mut measured.layout); } std::mem::swap(&mut self.tree.local_overrides, &mut measured.local_overrides);
             if changed {
                 self.discard_measured_for(measured, crate::memo::retained::RetainedFallbackReason::FocusOrIme);
                 measured = self.measure(app, tx);
@@ -711,7 +711,7 @@ impl RuntimeCore {
         }
         for pass in 0..4 {
             if measured.owns_layout { std::mem::swap(&mut self.commit.layout, &mut measured.layout); }
-            let changed = self.sync_requested_focus(app, &mut measured.nodes, &measured.memo_reused, measured.defaults.no_focus_rescue, pass > 0);
+            let changed = self.sync_requested_focus(app, &mut measured.nodes, &mut measured.local_overrides, &measured.memo_reused, measured.defaults.no_focus_rescue, pass > 0);
             if measured.owns_layout { std::mem::swap(&mut self.commit.layout, &mut measured.layout); }
             if !changed {
                 if self.kbd.focus_request.is_some() {
@@ -779,7 +779,7 @@ impl RuntimeCore {
         let was_retained = measured.kind == relayout::CommitKind::Retained;
         self.advance_measure_nodes_gen();
         self.commit.discard_measured(
-            &mut self.tree.nodes,
+            &mut self.tree.nodes, &self.tree.local_overrides, &self.tree.exiting_boxes, &self.tree.hidden_boxes,
             &mut self.tree.spare_nodes,
             &mut self.scroll.scrolls,
             self.pointer.touch_scroll_mut(),

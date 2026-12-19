@@ -96,7 +96,7 @@ impl RuntimeCore {
     /// clamped at 0 (physical right in LTR, physical left in RTL).
     #[inline]
     #[doc(hidden)] pub fn scroll_end_inset_x(&self, i: usize) -> f32 {
-        let ins = self.tree.tables.node_inset(&self.tree.nodes[i]);
+        let ins = self.node_inset(&self.tree.nodes[i]);
         (match self.tree.nodes[i].flow() {
             crate::el::Flow::Ltr => ins[2],
             crate::el::Flow::Rtl => ins[0],
@@ -155,7 +155,7 @@ impl RuntimeCore {
             if let (Some(spec), Some(laid)) = (n.text_spec(), n.text_layout())
                 && spec.cold.has_nowrap_line_layout()
             {
-                let ins = self.tree.tables.node_inset(n);
+                let ins = self.node_inset(n);
                 let inner_w = (n.target[2] - n.target[0] - ins[0] - ins[2]).max(0.0);
                 let full_w = laid.view().full_width() / s;
                 let caret_pad = if n.input.is_some() { 2.0 } else { 0.0 };
@@ -256,7 +256,7 @@ impl RuntimeCore {
                         v,
                         f64::from(start),
                         f64::from(target_w),
-                        f64::from(view.local.w),
+                        f64::from(self.node_w(view)),
                     ))
                 })
                 .or_else(|| {
@@ -285,7 +285,7 @@ impl RuntimeCore {
                         let stride_x =
                             f64::from(list.grid_cell_w) + f64::from(list.grid_col_gap.max(0.0));
                         let left = list.grid_left + f64::from(list.pad_left) + col as f64 * stride_x;
-                        Some((v, left, f64::from(list.grid_cell_w), f64::from(view.local.w)))
+                        Some((v, left, f64::from(list.grid_cell_w), f64::from(self.node_w(view))))
                     } else {
                         None
                     }

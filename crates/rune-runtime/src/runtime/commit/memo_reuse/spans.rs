@@ -442,6 +442,8 @@ impl A11yReusedTracker {
         present_len: usize,
         reused: &[ReusedSpan],
         taffy: &LayoutEngine,
+        old_geom: types::NodeGeom<'_>,
+        new_geom: types::NodeGeom<'_>,
         text_epoch_unchanged: bool,
         no_reflow_widths: bool,
     ) {
@@ -489,17 +491,18 @@ impl A11yReusedTracker {
                     }
                     continue;
                 }
+                let nl = new_geom.local(nodes, ni);
+                let ol = old_geom.local(old_nodes, oi);
                 let clean = can_box_clean
                     && new_n.epoch() == old_n.epoch()
                     && !is_box_written(taffy, new_n.taffy)
-                    && new_n.local.w.to_bits() == old_n.local.w.to_bits()
-                    && new_n.local.h.to_bits() == old_n.local.h.to_bits()
-                    && new_n.inset_idx == old_n.inset_idx
-                    && new_n.inset_idx != types::NodeTables::OVERFLOW
+                    && nl.w.to_bits() == ol.w.to_bits()
+                    && nl.h.to_bits() == ol.h.to_bits()
+                    && types::inset_bits_eq(new_geom.inset(new_n), old_geom.inset(old_n))
                     && (new_n.target == [0.0; 4]) == (old_n.target == [0.0; 4])
                     && !new_n.text_spec().is_some_and(|t| t.cold.live.is_some());
-                let xy_clean = new_n.local.x.to_bits() == old_n.local.x.to_bits()
-                    && new_n.local.y.to_bits() == old_n.local.y.to_bits();
+                let xy_clean = nl.x.to_bits() == ol.x.to_bits()
+                    && nl.y.to_bits() == ol.y.to_bits();
                 if !in_run {
                     run_k = k;
                     run_clean = clean;
@@ -554,6 +557,8 @@ impl A11yReusedTracker {
         present_len: usize,
         inner_reused: &[ReusedSpan],
         taffy: &LayoutEngine,
+        old_geom: types::NodeGeom<'_>,
+        new_geom: types::NodeGeom<'_>,
         text_epoch_unchanged: bool,
         no_reflow_widths: bool,
         exterior_box_clean: bool,
@@ -587,7 +592,6 @@ impl A11yReusedTracker {
             let cn = &nodes[cid];
             let c_clean = can_box_clean
                 && !is_box_written(taffy, cn.taffy)
-                && cn.inset_idx != types::NodeTables::OVERFLOW
                 && !cn.text_spec().is_some_and(|t| t.cold.live.is_some());
             push_merged(
                 &mut self.scratch,
@@ -637,17 +641,19 @@ impl A11yReusedTracker {
                     }
                     continue;
                 }
+                let nl = new_geom.local(nodes, ni);
+                let old_parent = old_n.parent().and_then(|p| if p >= start { old_interior.get(p - start) } else { nodes.get(p) });
+                let ol = old_geom.local_with_parent(old_n, old_parent);
                 let clean = can_box_clean
                     && new_n.epoch() == old_n.epoch()
                     && !is_box_written(taffy, new_n.taffy)
-                    && new_n.local.w.to_bits() == old_n.local.w.to_bits()
-                    && new_n.local.h.to_bits() == old_n.local.h.to_bits()
-                    && new_n.inset_idx == old_n.inset_idx
-                    && new_n.inset_idx != types::NodeTables::OVERFLOW
+                    && nl.w.to_bits() == ol.w.to_bits()
+                    && nl.h.to_bits() == ol.h.to_bits()
+                    && types::inset_bits_eq(new_geom.inset(new_n), old_geom.inset(old_n))
                     && (new_n.target == [0.0; 4]) == (old_n.target == [0.0; 4])
                     && !new_n.text_spec().is_some_and(|t| t.cold.live.is_some());
-                let xy_clean = new_n.local.x.to_bits() == old_n.local.x.to_bits()
-                    && new_n.local.y.to_bits() == old_n.local.y.to_bits();
+                let xy_clean = nl.x.to_bits() == ol.x.to_bits()
+                    && nl.y.to_bits() == ol.y.to_bits();
                 if !in_run {
                     run_k = k;
                     run_clean = clean;

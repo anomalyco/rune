@@ -25,16 +25,17 @@ fn assert_full_parity<S: 'static>(rt_iso: &Runtime<S>, rt_full: &Runtime<S>, lab
     assert_eq!(iso_nodes.len(), full_nodes.len(), "{label}: node count mismatch");
     for (i, (a, b)) in iso_nodes.iter().zip(full_nodes.iter()).enumerate() {
         assert_eq!(a.path.as_str(), b.path.as_str(), "{label}: path mismatch at {i}");
+        let (la, lb) = (iso_core.node_local(i), full_core.node_local(i));
         assert_eq!(
-            [a.local.x.to_bits(), a.local.y.to_bits(), a.local.w.to_bits(), a.local.h.to_bits()],
-            [b.local.x.to_bits(), b.local.y.to_bits(), b.local.w.to_bits(), b.local.h.to_bits()],
-            "{label}: local mismatch at {i} ({:?}): {:?} vs {:?}", a.path.as_str(), a.local, b.local,
+            [la.x.to_bits(), la.y.to_bits(), la.w.to_bits(), la.h.to_bits()],
+            [lb.x.to_bits(), lb.y.to_bits(), lb.w.to_bits(), lb.h.to_bits()],
+            "{label}: local mismatch at {i} ({:?}): {:?} vs {:?}", a.path.as_str(), la, lb,
         );
         assert_eq!(
             a.target.map(f32::to_bits), b.target.map(f32::to_bits),
             "{label}: target mismatch at {i} ({:?}): {:?} vs {:?}", a.path.as_str(), a.target, b.target,
         );
-        let (a_ins, b_ins) = (iso_core.tree.tables.node_inset(a), full_core.tree.tables.node_inset(b));
+        let (a_ins, b_ins) = (iso_core.node_inset(a), full_core.node_inset(b));
         assert_eq!(a_ins.map(f32::to_bits), b_ins.map(f32::to_bits), "{label}: inset mismatch at {i}");
         assert_eq!(a.text_layout().is_some(), b.text_layout().is_some(), "{label}: text_layout mismatch at {i}");
         if a.scroll.is_some() || b.scroll.is_some() {

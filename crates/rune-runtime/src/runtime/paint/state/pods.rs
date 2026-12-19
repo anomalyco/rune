@@ -1,14 +1,14 @@
 //! Plain-old-data and marker types stored directly on [`PaintState`](super::PaintState) so core
 //! `rune-runtime` never depends on the paint modules moving into `crates/rune-runtime-paint`.
 
-use rune_motion::{NodeId, Scene};
+use rune_motion::{NodeId, Rect as MRect, Scene};
 
 use crate::DotCycle;
 use crate::app_drag::{AppDragId, PreviewBuildFn};
 use crate::color::Color;
 use crate::el::TextSpec;
 use crate::pixels::Held;
-use crate::runtime::{Node, NodeIndex, types};
+use crate::runtime::{HashMap, LayoutEngine, Node, NodeIndex, types};
 
 use super::super::inh::ScaleMotion;
 
@@ -330,6 +330,9 @@ impl AppDragPreviewState {
 #[doc(hidden)] pub struct PreparedDragPreview {
     #[doc(hidden)] pub nodes: Vec<Node>,
     #[doc(hidden)] pub tables: types::NodeTables,
+    #[doc(hidden)] pub layout: LayoutEngine,
+    #[doc(hidden)] pub local_overrides: HashMap<NodeId, MRect>,
+    #[doc(hidden)] pub exiting_boxes: HashMap<NodeId, rune_layout::BoxLayout>,
     #[doc(hidden)] pub node_index: NodeIndex,
     #[doc(hidden)] pub scene: Scene,
     #[doc(hidden)] pub baked_stroke_scales: Vec<f32>,

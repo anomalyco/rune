@@ -327,8 +327,8 @@ fn part_b1_step1_flags_can_focus_and_scroll_enter_parity() {
                 && !is_ex
                 && !n.inert()
                 && n.vis.opacity > 0.0
-                && n.local.w > 0.0
-                && n.local.h > 0.0
+                && rt.geom().w(n) > 0.0
+                && rt.geom().h(n) > 0.0
                 && view.allowed(i)
                 && view.locally_focusable(n);
             assert_eq!(

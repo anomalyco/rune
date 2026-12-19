@@ -105,10 +105,10 @@ use crate::runtime::paint::PaintSlotExt;
     {
         return None;
     }
-    let raw_ins = rt.tree.tables.node_inset(n);
+    let raw_ins = rt.node_inset(n);
     let ins_x = (raw_ins[0] + raw_ins[2]) * s;
     let full_w = flow.full_width();
-    let laid_out = (n.local.w - raw_ins[0] - raw_ins[2]).max(0.0) * s;
+    let laid_out = (rt.node_w(n) - raw_ins[0] - raw_ins[2]).max(0.0) * s;
     let old_box_w = (old_drawn0[2] * s - ins_x).max(0.0);
     let new_box_w = (cur_drawn0[2] * s - ins_x).max(0.0);
     if full_w > 0.0 && (laid_out <= 0.0 || full_w > laid_out.min(old_box_w).min(new_box_w)) {
@@ -149,7 +149,7 @@ use crate::runtime::paint::PaintSlotExt;
             row_h,
             n.vis.origin,
             [None, None],
-            [n.local.w, n.local.h],
+            { let (w, h) = rt.node_size(n); [w, h] },
             [0.0; 2],
             pinh,
             1.0,

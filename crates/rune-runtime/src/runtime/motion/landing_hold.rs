@@ -32,6 +32,7 @@ impl tracks::MotionState {
     #[doc(hidden)] pub fn landing_holds(
         &mut self,
         nodes: &[Node],
+        geom: types::NodeGeom<'_>,
         old_nodes: &[Node],
         seen: &crate::runtime::paint::state::BitVec,
         scene: &Scene,
@@ -52,7 +53,7 @@ impl tracks::MotionState {
             }
             let Some(drawn) = scene.get(n.id, prop::FRAME) else { continue };
             let was = scene.store().target(n.id, prop::FRAME).unwrap_or(drawn);
-            if (was.w - n.local.w).abs() < 0.5 {
+            if (was.w - geom.w(n)).abs() < 0.5 {
                 continue;
             }
             let end = subtree_end(nodes, i);
@@ -68,13 +69,13 @@ impl tracks::MotionState {
             let anchor = present.iter().copied()
                 .find(|&c| last.find(old_nodes, nodes[c].id).is_some_and(|o| Self::drew(old_nodes, seen, o)))
                 .or(present.first().copied());
-            let jump = anchor.and_then(|c| scene.get(nodes[c].id, prop::FRAME).map(|r| r.x - nodes[c].local.x)).unwrap_or(0.0);
+            let jump = anchor.and_then(|c| scene.get(nodes[c].id, prop::FRAME).map(|r| r.x - geom.local(nodes, c).x)).unwrap_or(0.0);
             held.resize(nodes.len(), false);
             for (j, h) in held.iter_mut().enumerate().take(end).skip(i) {
                 *h = true;
                 self.landing_holds.0.insert(nodes[j].id);
             }
-            out.push((i, drawn.x - n.local.x + jump));
+            out.push((i, drawn.x - geom.local(nodes, i).x + jump));
         }
         out
     }

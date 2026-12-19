@@ -350,7 +350,7 @@ fn scroll_state<'a>(rt: &'a Runtime<Chat>, key: &str) -> &'a ScrollState {
 }
 
 fn page_height(rt: &Runtime<Chat>, key: &str) -> f64 {
-    f64::from(rt.tree.nodes[rt.scroll_viewport(key).unwrap()].local.h * 0.9)
+    f64::from(rt.node_local(rt.scroll_viewport(key).unwrap()).h * 0.9)
 }
 
 fn key(rt: &mut Runtime<Chat>, key: crate::Key) {

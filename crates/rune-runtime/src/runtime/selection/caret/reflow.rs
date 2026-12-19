@@ -376,8 +376,8 @@ impl RuntimeCore {
     #[inline]
     fn node_content_width(&self, i: usize) -> f32 {
         let n = &self.tree.nodes[i];
-        let ins = self.tree.tables.node_inset(n);
-        (n.local.w - ins[0] - ins[2]).max(0.0)
+        let ins = self.node_inset(n);
+        (self.node_w(n) - ins[0] - ins[2]).max(0.0)
     }
 
     fn viewport_visible_rect_f64(&self, v: usize) -> [f64; 4] {
@@ -417,12 +417,12 @@ impl RuntimeCore {
         let lx = if half > 0.0 { (f64::from(bb.x0) / s - f64::from(half)).max(0.0) } else { f64::from(bb.x0) / s };
         let sd = scrolled_delta_f64(&self.tree.nodes, &self.scroll.scrolls, &self.commit.virtuals, i);
         let [st_dx, st_dy] = if self.tree.has_sticky {
-            sticky::target_shift(&self.tree.nodes, &self.tree.tables, &self.scroll.scrolls, &self.commit.virtuals, i)
+            sticky::target_shift(&self.tree.nodes, self.geom(), &self.scroll.scrolls, &self.commit.virtuals, i)
         } else {
             [0.0, 0.0]
         };
         let stack_dy = f64::from(self.stack_row_dy(&self.tree.nodes, i));
-        let ins = self.tree.tables.node_inset(n);
+        let ins = self.node_inset(n);
         let raw = n.target;
         let (local_x0, local_x1) = (ins[0], (raw[2] - raw[0]) - ins[2]);
         let layout = laid.view();
@@ -433,7 +433,7 @@ impl RuntimeCore {
             let off = single_line_offset(prev, inp, spec.display_str(Some(inp)), laid, redacted, &self.text, &self.edit, s_f32, (local_x1 - local_x0) * s_f32);
             rel_x -= f64::from(off) / s;
         }
-        let local_h = f64::from(n.local.h) - f64::from(ins[1]) - f64::from(ins[3]);
+        let local_h = f64::from(self.node_h(n)) - f64::from(ins[1]) - f64::from(ins[3]);
         let th = f64::from(text_height(spec, layout, s_f32)) / s;
         let extra_y = (local_h - th).max(0.0);
         let align_dy = match spec.cold.align_y {

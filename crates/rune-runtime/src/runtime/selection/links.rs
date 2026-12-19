@@ -262,7 +262,7 @@ impl RuntimeCore {
         let mut spans = spans.into_iter().peekable();
         if spans.peek().is_none() { return Vec::new(); }
         let Some(spec) = &n.text() else { return Vec::new() };
-        let ins = self.tree.tables.node_inset(n);
+        let ins = self.node_inset(n);
         if let Some(pt) = spec.positioned() {
             let tf = super::positioned::PositionedTransform::from_window_box(ins, pt, rect, z);
             let mut out = Vec::with_capacity(spans.size_hint().0);
@@ -296,7 +296,7 @@ impl RuntimeCore {
         let mut spans = spans.into_iter().peekable();
         if spans.peek().is_none() { return Vec::new(); }
         let Some(spec) = &n.text() else { return Vec::new() };
-        let ins = self.tree.tables.node_inset(n);
+        let ins = self.node_inset(n);
         if let Some(pt) = spec.positioned() {
             let tf = super::positioned::PositionedTransform::from_window_box(ins, pt, rect, z);
             let mut out = Vec::with_capacity(spans.size_hint().0);
@@ -385,7 +385,7 @@ impl RuntimeCore {
         if !ux.is_finite() || !uy.is_finite() { return None; }
         if let Some(pt) = spec.positioned() {
             let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
-            let tf = super::positioned::PositionedTransform::from_window_box(self.tree.tables.node_inset(n), pt, rect, z);
+            let tf = super::positioned::PositionedTransform::from_window_box(self.node_inset(n), pt, rect, z);
             for (k, (start, end)) in spans.into_iter().enumerate() {
                 let mut matched = false;
                 pt.for_each_range_box(start as usize, end as usize, |r| {
@@ -402,7 +402,7 @@ impl RuntimeCore {
         let flow = laid.view();
         let s = self.env.scale;
         let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
-        let orig = origin(self.tree.tables.node_inset(n), spec, flow, rect, s, z);
+        let orig = origin(self.node_inset(n), spec, flow, rect, s, z);
         let px = s / z.max(1e-4);
         let hit = |k: usize, start: u32, end: u32| {
             let boxes = if include_pill_chips {

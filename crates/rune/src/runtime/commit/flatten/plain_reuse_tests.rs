@@ -80,30 +80,11 @@ fn assert_full_parity<S: 'static>(rt: &Runtime<S>, fresh: &Runtime<S>, label: &s
     );
     for (idx, (na, nb)) in a.tree.nodes.iter().zip(&b.tree.nodes).enumerate() {
         assert_eq!(na.path, nb.path, "{label}: path mismatch at {idx}");
-        assert_eq!(
-            na.local.x.to_bits(),
-            nb.local.x.to_bits(),
-            "{label}: local.x mismatch at {}",
-            na.path
-        );
-        assert_eq!(
-            na.local.y.to_bits(),
-            nb.local.y.to_bits(),
-            "{label}: local.y mismatch at {}",
-            na.path
-        );
-        assert_eq!(
-            na.local.w.to_bits(),
-            nb.local.w.to_bits(),
-            "{label}: local.w mismatch at {}",
-            na.path
-        );
-        assert_eq!(
-            na.local.h.to_bits(),
-            nb.local.h.to_bits(),
-            "{label}: local.h mismatch at {}",
-            na.path
-        );
+        let (la, lb) = (a.node_local(idx), b.node_local(idx));
+        assert_eq!(la.x.to_bits(), lb.x.to_bits(), "{label}: local.x mismatch at {}", na.path);
+        assert_eq!(la.y.to_bits(), lb.y.to_bits(), "{label}: local.y mismatch at {}", na.path);
+        assert_eq!(la.w.to_bits(), lb.w.to_bits(), "{label}: local.w mismatch at {}", na.path);
+        assert_eq!(la.h.to_bits(), lb.h.to_bits(), "{label}: local.h mismatch at {}", na.path);
         assert_eq!(
             na.target.map(f32::to_bits),
             nb.target.map(f32::to_bits),
@@ -111,8 +92,8 @@ fn assert_full_parity<S: 'static>(rt: &Runtime<S>, fresh: &Runtime<S>, label: &s
             na.path
         );
         assert_eq!(
-            a.tree.tables.node_inset(na).map(f32::to_bits),
-            b.tree.tables.node_inset(nb).map(f32::to_bits),
+            a.node_inset(na).map(f32::to_bits),
+            b.node_inset(nb).map(f32::to_bits),
             "{label}: inset mismatch at {}",
             na.path
         );
@@ -537,11 +518,12 @@ fn clean_apply_spans_checks_resting_and_replaced_view_on_later_coalesced_sibling
     // Perturb later coalesced sibling `s-3`'s resting Scene frame without changing `local`:
     // `clean_apply_spans` must NOT skip `s-3` even though `s-1` (span root) is resting.
     let s3_id = core.tree.nodes[s3].id;
+    let s3_local = core.node_local(s3);
     let shifted = crate::runtime::MRect::new(
-        core.tree.nodes[s3].local.x + 12.0,
-        core.tree.nodes[s3].local.y,
-        core.tree.nodes[s3].local.w,
-        core.tree.nodes[s3].local.h,
+        s3_local.x + 12.0,
+        s3_local.y,
+        s3_local.w,
+        s3_local.h,
     );
     core.scene.set(s3_id, rune_motion::prop::FRAME, shifted);
 
@@ -552,6 +534,7 @@ fn clean_apply_spans_checks_resting_and_replaced_view_on_later_coalesced_sibling
         &core.motion,
         &empty_live,
         &nodes,
+        core.geom(),
         &coalesced,
         true,
         |_| 0.0,
@@ -568,7 +551,7 @@ fn clean_apply_spans_checks_resting_and_replaced_view_on_later_coalesced_sibling
 
     // Also verify `VirtualList::replaced_view()` blocks EVERY coalesced sibling root (not only `s-1`).
     core.scene
-        .set(s3_id, rune_motion::prop::FRAME, core.tree.nodes[s3].local);
+        .set(s3_id, rune_motion::prop::FRAME, s3_local);
     let list_idx = core
         .tree
         .nodes
@@ -593,6 +576,7 @@ fn clean_apply_spans_checks_resting_and_replaced_view_on_later_coalesced_sibling
         &core.motion,
         &empty_live,
         &nodes_v,
+        core.geom(),
         &coalesced,
         true,
         |_| 0.0,

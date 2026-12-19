@@ -4,7 +4,7 @@ use crate::geom::{
     AvailableSpace, Line, MaybeMath, MaybeResolve, Point, Rect, ResolveOrZero, Size,
 };
 use crate::scratch::compute_scrollable_overflow_contribution;
-use crate::store::{LayoutStore, SlotId};
+use crate::store::SlotId;
 use crate::types::{
     AxisStaticAlign, AxisStaticEdge, AxisStaticPosition, Baselines, BoxSizing,
     CollapsibleMarginSet, Contain, Direction, Display, Layout, LayoutInput, LayoutOutput,
@@ -47,18 +47,6 @@ fn sanitize_margin_set(m: CollapsibleMarginSet) -> CollapsibleMarginSet {
         positive: finite_non_neg(m.positive),
         negative: if m.negative.is_finite() { m.negative.min(0.0) } else { 0.0 },
     }
-}
-
-#[cfg_attr(not(feature = "size-lean"), inline(always))]
-fn mark_box_written(store: &mut LayoutStore, idx: usize) {
-    if !store.boxes_clean_since_apply {
-        return;
-    }
-    let word = idx >> 6;
-    if word >= store.box_written_slots.len() {
-        store.box_written_slots.resize(word + 1, 0);
-    }
-    store.box_written_slots[word] |= 1u64 << (idx & 63);
 }
 
 #[derive(Debug, Clone)]
@@ -512,10 +500,7 @@ pub(crate) fn step_block(
             if dx != 0.0 && dx.is_finite() {
                 let prev_x = solver.store.boxes[ci].x;
                 let next_x = finite_or_zero(prev_x + dx);
-                if next_x.to_bits() != prev_x.to_bits() {
-                    solver.store.boxes[ci].x = next_x;
-                    mark_box_written(solver.store, ci);
-                }
+                solver.store.set_box_x(ci, next_x);
                 let start = rec.oof_start as usize;
                 let end = rec.oof_end as usize;
                 if start < end {

@@ -243,7 +243,7 @@ impl RuntimeCore {
         if spec.redacted || (n.input.is_none() && spec.has_text_path()) {
             return None;
         }
-        let ins = self.tree.tables.node_inset(n);
+        let ins = self.node_inset(n);
         if let Some(pt) = spec.positioned() {
             let tf = selection::positioned::PositionedTransform::from_window_box(ins, pt, base_rect, z);
             let unturned_mid_y = pt

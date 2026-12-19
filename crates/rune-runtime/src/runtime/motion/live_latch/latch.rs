@@ -40,6 +40,9 @@ impl timer_wake::FrameState {
         &mut self,
         nodes: &mut [Node],
         tables: &mut types::NodeTables,
+        local_overrides: &mut HashMap<NodeId, MRect>,
+        exiting_boxes: &HashMap<NodeId, rune_layout::BoxLayout>,
+        hidden_boxes: &[(NodeId, rune_layout::BoxLayout)],
         present_len: usize,
         live: &[usize],
         frozen_texts: &crate::runtime::selectable::freeze::FrozenMap,
@@ -208,7 +211,7 @@ impl timer_wake::FrameState {
                     }
                 }
                 if layout_text_in_place {
-                    crate::runtime::commit::relayout::lay_out_live_text_in_place(text, node, tables, scale);
+                    crate::runtime::commit::relayout::lay_out_live_text_in_place(text, node, tables, types::NodeGeom::curr(taffy, local_overrides, exiting_boxes, hidden_boxes), scale);
                 }
             }
             if node_text_changed
@@ -222,10 +225,12 @@ impl timer_wake::FrameState {
                     text,
                     &mut nodes[..present_len],
                     tables,
+                    local_overrides,
                     scene,
                     i,
                     scale,
                 );
+                taffy.clear_box_written();
                 inline_placed = true;
             }
             let node = &mut nodes[i];
@@ -257,6 +262,7 @@ impl timer_wake::FrameState {
             if !needs_mut {
                 continue;
             }
+            let node_size = types::NodeGeom::curr(taffy, local_overrides, exiting_boxes, hidden_boxes).size(node);
             let Some(ex) = node.cold.extra_mut() else { continue };
             let Some(cold) = ex.cold.get_mut_if_some() else { continue };
             let Some(rare) = cold.rare.get_mut_if_some() else { continue };
@@ -508,13 +514,13 @@ impl timer_wake::FrameState {
                             if bound.is_auto_open()
                                 && matches!(op, LatchOp::Snap(b) if sanitize(f32::decode(b)).is_none())
                             {
-                                if let Some(h) = sanitize(node.local.h) {
+                                if let Some(h) = sanitize(node_size.1) {
                                     scene.snap(node.id, prop, h);
                                 }
                                 want_collapse = Some(false);
                                 continue;
                             }
-                            let fallback = scene.get(node.id, prop).unwrap_or(if is_height { node.local.h } else { node.local.w });
+                            let (nw, nh) = node_size; let fallback = scene.get(node.id, prop).unwrap_or(if is_height { nh } else { nw });
                             let valid = match op {
                                 LatchOp::Snap(b) | LatchOp::Set(b) | LatchOp::Moving { to: b, .. } => sanitize(f32::decode(b)).is_some(),
                                 LatchOp::Pulse { active: a, rest: r, .. } => sanitize(f32::decode(a)).is_some() && sanitize(f32::decode(r)).is_some(),

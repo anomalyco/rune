@@ -128,8 +128,8 @@ impl Measurement<'_> {
             Some(has_secure_nodes),
             Some(text_epoch),
         );
-        if self.measure_virtuals(&nodes, false, Some(tx)) || self.windows_move(&nodes) {
-            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused, self.departing_glides);
+        if self.measure_virtuals(&nodes, &layout, false, Some(tx)) || self.windows_move(&nodes, &layout) {
+            memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, types::NodeGeom::prev(&layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes), types::NodeGeom::with_overrides(&layout, &self.next_overrides), &reused, self.departing_glides);
             reused.clear();
             self.memo_reuse.reused_scratch = reused;
             nodes.clear();
@@ -146,7 +146,7 @@ impl Measurement<'_> {
             kind: CommitKind::Relayout,
             layout,
             owns_layout: true,
-            nodes,
+            nodes, local_overrides: self.next_overrides,
             reduced_motion: self.reduced_motion,
             time_scale: self.time_scale,
             zoom: self.zoom,
@@ -255,13 +255,14 @@ impl Measurement<'_> {
 
     /// Whether a virtual list's viewport came near the edge of its mounted rows, or its rows grew
     /// a viewport past the overscan; the view then mounts the window again.
-    #[doc(hidden)] pub fn windows_move(&self, nodes: &[Node]) -> bool {
-        self.windows_move_excluding(nodes, |_| false)
+    #[doc(hidden)] pub fn windows_move(&self, nodes: &[Node], taffy: &LayoutEngine) -> bool {
+        self.windows_move_excluding(nodes, taffy, |_| false)
     }
 
     #[doc(hidden)] pub fn windows_move_excluding(
         &self,
         nodes: &[Node],
+        taffy: &LayoutEngine,
         exclude: impl Fn(&str) -> bool,
     ) -> bool {
         let node_idx_at = |path: &str, keep: fn(&Node) -> bool| {
@@ -294,7 +295,7 @@ impl Measurement<'_> {
                     nodes, li, si, self.motion, v, raw, held,
                     virtual_list::enclosing_growth::TreeGrowthMode::PreApply {
                         tx: None, first: self.commits == 0,
-                        reduced_motion: self.reduced_motion, viewport: self.viewport,
+                        reduced_motion: self.reduced_motion, viewport: self.viewport, geom: self.curr_geom(taffy),
                     },
                 ),
                 _ => v.at(raw, held),
@@ -540,7 +541,7 @@ impl Measurement<'_> {
                 }
                 let Some(spec) = nodes[i].text_spec() else { continue };
                 text_visited_nodes = text_visited_nodes.saturating_add(1);
-                let ins = self.tables.node_inset(&nodes[i]);
+                let ins = self.curr_geom(&taffy).inset(&nodes[i]);
                 let w = (taffy.box_layout(nodes[i].taffy).w - ins[0] - ins[2]).max(0.0);
                 let prev_text_epoch = nodes[i].text_epoch();
                 let epoch_stale = prev_text_epoch != text.text_epoch();
@@ -558,10 +559,10 @@ impl Measurement<'_> {
                 let orig_para = para_changed.get(pc_idx).filter(|&&(j, _)| j == i).map(|&(_, id)| id);
                 let kept_valid = attempt == 0 && if let Some(old) = reused_old {
                     if is_live {
-                        text_layout::can_keep_live_text_layout(&nodes[i], spec, old, self.tables, w, epoch_stale, reflow)
+                        text_layout::can_keep_live_text_layout(&nodes[i], spec, old, self.prev_geom(&taffy), w, epoch_stale, reflow)
                     } else {
                         orig_para.is_none_or(|old_id| matches!(nodes[i].text_layout(), Some(TextLayout::Paragraphs(p)) if Some(p.id()) == old_id))
-                            && text_layout::can_keep_reused_text_layout(&nodes[i], spec, old, self.tables, w, scale, epoch_stale, reflow)
+                            && text_layout::can_keep_reused_text_layout(&nodes[i], spec, old, self.prev_geom(&taffy), self.curr_geom(&taffy), w, scale, epoch_stale, reflow)
                     }
                 } else {
                     let carried = text_layout::can_keep_carried_single_line_layout(&nodes[i], spec, w, scale, epoch_stale);
@@ -571,7 +572,7 @@ impl Measurement<'_> {
                     carried
                 };
                 if kept_valid {
-                    if has_inline { inline::place_inline_children_with_glides(&mut taffy, text, &mut nodes, self.tables, i, scale, self.departing_glides); }
+                    if has_inline { inline::place_inline_children_with_glides(&mut taffy, text, &mut nodes, self.tables, &mut self.next_overrides, i, scale, self.departing_glides); }
                     continue;
                 }
                 let reflow_relaid = reflow.is_some();
@@ -583,11 +584,11 @@ impl Measurement<'_> {
                 });
                 if is_live {
                     if nodes[i].cold.get().is_some_and(|c| c.live_text_seen.is_some()) {
-                        lay_out_text_inner(text, &mut nodes[i], self.tables, w, scale, true);
+                        lay_out_text_inner(text, &mut nodes[i], self.tables, self.curr_geom(&taffy), w, scale, true);
                         nodes[i].epoch = crate::runtime::paint::state::next_epoch();
                         if reused_old.is_some() { bumped_reused_epoch = true; }
                         if has_inline {
-                            inline::place_inline_children_with_glides(&mut taffy, text, &mut nodes, self.tables, i, scale, self.departing_glides);
+                            inline::place_inline_children_with_glides(&mut taffy, text, &mut nodes, self.tables, &mut self.next_overrides, i, scale, self.departing_glides);
                             if reflow_relaid { inline::bump_inline_descendant_epochs(&mut nodes, i); }
                         }
                         continue;
@@ -601,7 +602,7 @@ impl Measurement<'_> {
                     tracks::record_departing_glide(self.departing_glides, &nodes[i]);
                     text_layout::release_non_paragraph_layout(&mut nodes[i]);
                 }
-                lay_out_text(text, &mut nodes[i], self.tables, w, scale);
+                lay_out_text(text, &mut nodes[i], self.tables, self.curr_geom(&taffy), w, scale);
                 let para_id_changed = (reused_old.is_some() || prev_para_id.is_some())
                     && matches!(nodes[i].text_layout(), Some(TextLayout::Paragraphs(p)) if Some(p.id()) != prev_para_id);
                 if !epoch_bumped && (reflow_relaid || had_waiting || para_id_changed || nodes[i].text_epoch() != prev_text_epoch) {
@@ -609,7 +610,7 @@ impl Measurement<'_> {
                     if reused_old.is_some() { bumped_reused_epoch = true; }
                 }
                 if has_inline {
-                    inline::place_inline_children_with_glides(&mut taffy, text, &mut nodes, self.tables, i, scale, self.departing_glides);
+                    inline::place_inline_children_with_glides(&mut taffy, text, &mut nodes, self.tables, &mut self.next_overrides, i, scale, self.departing_glides);
                     if reflow_relaid {
                         inline::bump_inline_descendant_epochs(&mut nodes, i);
                         if reused_old.is_some() { bumped_reused_epoch = true; }

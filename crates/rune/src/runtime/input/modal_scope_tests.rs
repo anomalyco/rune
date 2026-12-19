@@ -632,7 +632,7 @@ fn modal_exempt_keeps_chrome_live_for_pointer_drag_resize_and_a11y() {
     #[cfg(target_pointer_width = "64")]
     {
         assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
-        assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 136, "Node must remain 136 bytes");
+        assert!(std::mem::size_of::<crate::runtime::Node>() <= 120, "Node must remain <= 120 bytes");
     }
     assert!(el().modal_exempt(false).cold.is_empty(), "modal_exempt(false) must not allocate ElCold");
     assert!(!el().modal_exempt(true).cold.is_empty());

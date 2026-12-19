@@ -105,7 +105,7 @@ impl RuntimeCore {
             if let Some(b) = drawn_box {
                 return transform_caret_rect([b[0] + lx * z, b[1] + y * z, width_pt, h * z], turn, s);
             }
-            let t = sticky::anchored_target(nodes, &self.tree.tables, &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport, self.anchor_window_bounds(false));
+            let t = sticky::anchored_target(nodes, self.geom(), &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport, self.anchor_window_bounds(false));
             return Some([t[0] + lx, t[1] + self.stack_row_dy(nodes, i) + y, width_pt, h]);
         }
         let laid = nodes[i].text_layout()?;
@@ -120,7 +120,7 @@ impl RuntimeCore {
         let lx = if half > 0.0 { (bb.x0 / s - half).max(0.0) } else { bb.x0 / s };
         if let Some(b) = drawn_box && (prefer_drawn || turn.is_some() || (z - 1.0).abs() > 1e-5) {
             let flow = laid.view();
-            let ins = self.tree.tables.node_inset(&nodes[i]);
+            let ins = self.node_inset(&nodes[i]);
             let [mut ox, oy] = links::origin(ins, spec, flow, b, s, z);
             if inp.single_line && (laid.single().is_some() || laid.custom().is_some()) {
                 let prev = self.edit.single_line_scroll(&nodes[i].path);
@@ -439,7 +439,7 @@ impl RuntimeCore {
         let laid = n.text_layout()?;
         let flow = laid.view();
         let s = self.env.scale;
-        let [mut ox, oy] = links::origin(self.tree.tables.node_inset(n), spec, flow, rect, s, z);
+        let [mut ox, oy] = links::origin(self.node_inset(n), spec, flow, rect, s, z);
         if inp.single_line {
             ox -= self.edit.single_line_scroll(&n.path) * z;
         }
@@ -752,7 +752,7 @@ impl RuntimeCore {
         let rect = if valid { self.drawn_box(i) } else { n.target };
         let z = if valid { self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4) } else { 1.0 };
         let (s, zoom, line_px) = (self.env.scale, self.host.zoom.k, spec.style.line_px());
-        let [ox, oy] = links::origin(self.tree.tables.node_inset(n), spec, laid.view(), rect, s, z);
+        let [ox, oy] = links::origin(self.node_inset(n), spec, laid.view(), rect, s, z);
         if !(s.is_finite() && z.is_finite() && zoom.is_finite() && ox.is_finite() && oy.is_finite() && line_px.is_finite()) {
             return None;
         }

@@ -411,8 +411,8 @@ impl PaintBuildSnapshotTextCoreExt for RuntimeCore {
                     [
                         r[0] + c[0] * s,
                         r[1] + c[1] * s,
-                        r[0] + (c[0] + n.local.w * k) * s,
-                        r[1] + (c[1] + n.local.h * k) * s,
+                        r[0] + (c[0] + self.node_w(n) * k) * s,
+                        r[1] + (c[1] + self.node_h(n) * k) * s,
                     ],
                 ),
                 None => (sc, r),
@@ -432,7 +432,7 @@ impl PaintBuildSnapshotTextCoreExt for RuntimeCore {
             let n = &self.tree.nodes[i];
             let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else { return };
             let flow = masked.as_ref().map_or_else(|| laid.view(), |m| crate::text::TextFlow::Single(&m.layout));
-            let ins = self.tree.tables.node_inset(n).map(|v| v * zk * s);
+            let ins = self.node_inset(n).map(|v| v * zk * s);
             let zr = if cover.is_none()
                 && n.input.is_none()
                 && ((sc - 1.0).abs() <= 1e-5 || moving_to_one)
