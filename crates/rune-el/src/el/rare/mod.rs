@@ -421,7 +421,6 @@ fn make_cold_mut(rc: &mut Rc<ElColdSlotInner>) -> &mut ElCold {
 #[doc(hidden)] pub struct ElColdSlot(#[doc(hidden)] pub Option<Rc<ElColdSlotInner>>);
 
 impl Drop for ElColdSlot {
-    #[inline]
     fn drop(&mut self) {
         if let Some(rc) = self.0.take()
             && Rc::strong_count(&rc) == 1
@@ -433,7 +432,6 @@ impl Drop for ElColdSlot {
 }
 
 impl Clone for ElColdSlot {
-    #[inline]
     fn clone(&self) -> Self {
         let Some(rc) = &self.0 else { return Self(None) };
         let has_target = match rc.as_ref() {

@@ -463,7 +463,6 @@ fn register_rest_hooks_cold() {
     rune_core::rest_hooks::register_thread_trim_hook(trim_pool);
 }
 
-#[inline]
 fn take_children(min_cap: usize) -> Vec<El> {
     if min_cap == 0 {
         return Vec::new();
@@ -541,7 +540,6 @@ fn children_cap_poolable(cap: usize) -> bool {
 
 /// Allocates an exact-fit `Box<str>` copying `s`, reusing a parked exact-capacity `Vec<u8>`
 /// buffer from `EL_POOL` when `1 <= s.len() <= MAX_EXACT_STR_BUF_LEN`.
-#[inline]
 #[doc(hidden)] pub fn alloc_exact_boxed_str(s: &str) -> Box<str> {
     let len = s.len();
     if (1..=MAX_EXACT_STR_BUF_LEN).contains(&len) {
@@ -567,7 +565,6 @@ fn children_cap_poolable(cap: usize) -> bool {
 
 /// Strips a uniquely-owned, non-redacted, non-secure `Rc<TextSpec>` strictly outside any TLS
 /// borrow, returning the reset `Rc<TextSpec>` and any pool-eligible exact-length `TextStr` buffer.
-#[inline]
 fn harvest_text_spec(mut rc: Rc<TextSpec>) -> (Option<Rc<TextSpec>>, Option<(usize, Vec<u8>)>) {
     if Rc::strong_count(&rc) != 1
         || Rc::weak_count(&rc) != 0
