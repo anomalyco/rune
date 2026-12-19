@@ -79,7 +79,8 @@ fn assert_shaped_0ulp(expected: &ShapedParagraph, actual: &ShapedParagraph, labe
         "{label}: base_level"
     );
     assert_eq!(
-        expected.l1_resettable_clusters, actual.l1_resettable_clusters,
+        expected.l1_resettable_clusters(),
+        actual.l1_resettable_clusters(),
         "{label}: l1"
     );
     assert_eq!(
