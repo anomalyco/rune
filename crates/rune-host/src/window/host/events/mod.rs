@@ -286,7 +286,8 @@ fn is_subpixel_scroll_hover_jitter_at(
 }
 
 #[inline]
-fn is_subpixel_scroll_hover_jitter(rt: &crate::runtime::RuntimeCore, x: f32, y: f32) -> bool {
+#[doc(hidden)]
+pub fn is_subpixel_scroll_hover_jitter(rt: &crate::runtime::RuntimeCore, x: f32, y: f32) -> bool {
     // Check small displacement first so ordinary pointer movement never scans scroll viewports.
     if !is_small_hover_displacement(rt.pointer(), x, y) {
         return false;
@@ -294,7 +295,9 @@ fn is_subpixel_scroll_hover_jitter(rt: &crate::runtime::RuntimeCore, x: f32, y: 
     !rt.has_active_pointer_interaction()
         && !rt.any_button_down()
         && !rt.pointer_left()
-        && (rt.wheel_gesture_active() || rt.a11y_scroll_active())
+        && (rt.wheel_gesture_active()
+            || rt.a11y_scroll_active()
+            || rt.scroll.has_active_wheel_ease())
 }
 
 /// Applies a pointer move in view points, returning whether the host must request a redraw and

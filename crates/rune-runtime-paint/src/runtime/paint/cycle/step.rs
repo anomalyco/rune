@@ -18,6 +18,21 @@ impl CyclePaint {
         self.drawn_loops.push(node);
     }
 
+    /// Whether this paint recorded at least one paced ambient loop (dot cycle, opacity cycle,
+    /// rotation, slide shimmer, or animated icon) with no unrelated motion, tooltip, or dwell
+    /// deadline folded into `raw_loop_wake`.
+    #[inline]
+    #[doc(hidden)] pub fn has_deferrable_ambient_loops(&self) -> bool {
+        !self.mixed
+            && (self.dot_cycle_count > 0
+                || !self.dot_cycles.is_empty()
+                || !self.drawn_loops.is_empty()
+                || !self.slots.is_empty()
+                || !self.rotations.is_empty()
+                || !self.slides.is_empty()
+                || !self.icons.is_empty())
+    }
+
     #[inline]
     #[doc(hidden)] pub fn open_slide_owns(&self, node: usize) -> bool {
         self.open.is_some_and(|k| self.slides[k].owns_node(node))

@@ -103,6 +103,7 @@ pub struct RetainedPresentHooks {
     #[doc(hidden)] pub retained_present_animating: fn(&RuntimeCore) -> bool,
     #[doc(hidden)] pub retained_present_wake_deadline: fn(&RuntimeCore) -> Option<crate::time::Instant>,
     #[doc(hidden)] pub has_continuous_pose_blocker: fn(&RuntimeCore) -> bool,
+    #[doc(hidden)] pub prepare_pose_arm_staging: fn(&mut RuntimeCore) -> bool,
 }
 
 #[doc(hidden)]
@@ -151,6 +152,7 @@ pub const DEFAULT_RETAINED_PRESENT_HOOKS: RetainedPresentHooks = RetainedPresent
     retained_present_animating: |_| false,
     retained_present_wake_deadline: |_| None,
     has_continuous_pose_blocker: |_| true,
+    prepare_pose_arm_staging: |_| false,
 };
 
 static RETAINED_PRESENT_HOOK: OnceLock<RetainedPresentHooks> = OnceLock::new();
@@ -454,3 +456,4 @@ pub fn native_view_paint_hook_registered() -> bool {
 #[inline] #[doc(hidden)] pub fn retained_present_animating(rt: &RuntimeCore) -> bool { retained_used() && (retained_present().retained_present_animating)(rt) }
 #[inline] #[doc(hidden)] pub fn retained_present_wake_deadline(rt: &RuntimeCore) -> Option<crate::time::Instant> { if !retained_used() { return None; } (retained_present().retained_present_wake_deadline)(rt) }
 #[inline] #[doc(hidden)] pub fn has_continuous_pose_blocker(rt: &RuntimeCore) -> bool { !retained_used() || (retained_present().has_continuous_pose_blocker)(rt) }
+#[inline] #[doc(hidden)] pub fn prepare_pose_arm_staging(rt: &mut RuntimeCore) -> bool { retained_used() && (retained_present().prepare_pose_arm_staging)(rt) }

@@ -3160,6 +3160,8 @@ pub mod paint {
             pub use rune_runtime_paint::runtime::paint::retained::wheel_pose::*;
             #[path = "paint/retained/wheel_pose/tests.rs"]
             mod tests;
+            #[path = "paint/retained/wheel_pose/survival_tests.rs"]
+            mod survival_tests;
             #[path = "paint/retained/wheel_pose/visible_slide_tests.rs"]
             mod visible_slide_tests;
         }

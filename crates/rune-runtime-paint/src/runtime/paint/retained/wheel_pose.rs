@@ -19,7 +19,9 @@ use crate::runtime::{AnimSource, RuntimeCore, XMotion, scroll_wheel};
 #[doc(hidden)] pub const DIRECT_WHEEL_REWIND_SETTLE: f64 = 0.15;
 
 #[doc(hidden)] pub mod blockers;
+#[doc(hidden)] pub mod guard;
 #[doc(hidden)] pub use blockers::PACED_LOOP_ANIM_SOURCES;
+#[doc(hidden)] pub use guard::MAX_AMBIENT_LOOP_DEFER;
 
 #[doc(hidden)] pub struct WheelEasePoseRollback {
     #[doc(hidden)] pub id: NodeId,
@@ -666,9 +668,8 @@ impl PaintRetainedWheelPoseCoreExt for RuntimeCore {
         }
     }
 
-    /// Records the exact host/runtime gate rejection reason in telemetry when a pose-eligible
-    /// wheel, `WheelEase`, `TouchCoast`, or presenter frame fell back to `Full` at the frame gate.
-    #[cold] #[inline(never)] fn record_pose_gate_rejection_impl(
+    #[inline]
+    fn record_pose_gate_rejection_impl(
         &mut self,
         wheel_only: bool,
         other_input: bool,
@@ -676,71 +677,14 @@ impl PaintRetainedWheelPoseCoreExt for RuntimeCore {
         resize_or_moving: bool,
         comp_or_srgb: bool,
     ) {
-        let active_runtime_glide = self.wheel_ease_pose_active() || self.touch_coast_animating();
-        let wheel_gesture = self.wheel_gesture_active();
-        let continuous_blocker = self.has_continuous_pose_blocker();
-        let transient_paced_loop_wake = !continuous_blocker
-            && !other_input
-            && !resize_or_moving
-            && !comp_or_srgb
-            && matches!(runtime_pose, Err(PoseRejectReason::UnrelatedDirtyOrCommit))
-            && self.is_transient_paced_loop_wake_tick();
-        let Some(bridge) = self.paint.present.as_deref_mut() else { return };
-        let can_take_pose = bridge.can_take_pose_only_frame();
-        let was_armed = matches!(bridge.pose_state(), crate::present::PoseFastPathState::Armed(_));
-        if !can_take_pose && !wheel_only && !active_runtime_glide && !(was_armed && wheel_gesture) {
-            return;
-        }
-        let reason = match runtime_pose {
-            Err(r) if r != PoseRejectReason::NoArmedLayer => r,
-            _ if resize_or_moving => PoseRejectReason::DragOrResizeActive,
-            _ if comp_or_srgb => PoseRejectReason::CompositorOrEffectPass,
-            _ if other_input => PoseRejectReason::UnrelatedDirtyOrCommit,
-            Err(r) => r,
-            Ok(()) => PoseRejectReason::UnrelatedDirtyOrCommit,
-        };
-        if wheel_only
-            && reason == PoseRejectReason::NoArmedLayer
-            && !active_runtime_glide
-            && bridge.armed_pose_layer().is_none()
-        {
-            // Already counted during wheel dispatch by `route_wheel_*` / `note_wheel_rejected_for_pose`.
-            return;
-        }
-        let active_wheel_gesture =
-            active_runtime_glide || wheel_only || can_take_pose || wheel_gesture;
-        match classify_pose_gate_rejection(PoseGateRejectInput {
-            reason,
-            was_armed,
-            active_wheel_gesture,
-            continuous_blocker,
-        }) {
-            PoseGateRejectAction::DisarmAndRearm => {
-                if transient_paced_loop_wake {
-                    let _ = bridge.invalidate_pose_transient_wake(reason, None, Vec2::ZERO);
-                } else {
-                    let _ = bridge.invalidate_pose(reason, None, Vec2::ZERO);
-                }
-                bridge.request_same_gesture_rearm();
-            }
-            PoseGateRejectAction::Disarm => {
-                bridge.clear_lazy_pose_arm();
-                let _ = bridge.invalidate_pose(reason, None, Vec2::ZERO);
-            }
-            PoseGateRejectAction::RecordOnly { rearm } => {
-                if rearm { bridge.request_same_gesture_rearm(); }
-                if reason == PoseRejectReason::NoArmedLayer {
-                    let sub = match bridge.pose_state() {
-                        crate::present::PoseFastPathState::Reconcile { .. } => rune_present::PoseNoArmedReason::Reconciling,
-                        _ if bridge.contents.is_empty() => rune_present::PoseNoArmedReason::NotCaptured,
-                        _ => rune_present::PoseNoArmedReason::NotYetCommitted,
-                    };
-                    bridge.record_pose_no_armed_rejection(sub);
-                } else {
-                    bridge.record_pose_rejection(reason);
-                }
-            }
-        }
+        guard::record_pose_gate_rejection(
+            self,
+            wheel_only,
+            other_input,
+            runtime_pose,
+            resize_or_moving,
+            comp_or_srgb,
+        );
     }
 }
 
