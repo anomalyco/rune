@@ -3,11 +3,12 @@
 #![forbid(unsafe_code)]
 
 use rune_font::audit::{
-    ChainedSequenceContext, ClassDef, Coverage, FeatureList, Gpos, Gsub, KernSubtableKind,
-    LangSys, LookupFlag, PairPos, PositionSubtables, Script, ScriptList, SeqLookupArray,
-    SequenceContext, SubstitutionSubtables, ValueFormat, ValueRecord,
+    ChainedSequenceContext, ClassDef, Coverage, DeviceOrVariationIndex, FeatureList, Gpos, Gsub,
+    KernSubtableKind, LangSys, LookupFlag, PairPos, PositionSubtables, Script, ScriptList,
+    SeqLookupArray, SequenceContext, SubstitutionSubtables, ValueFormat, ValueRecord,
+    parse_device_table,
 };
-use rune_font::{Feature, FontError, FontRef, GlyphId, Tag, tags};
+use rune_font::{F2Dot14, Feature, FontError, FontRef, GlyphId, ItemVariationStore, Tag, tags};
 
 use super::context::{
     ContextRule, MAX_CTX_BACK, MAX_CTX_LOOK, MAX_CTX_REST, compute_adj_mask, push_or_merge_rule,
@@ -20,7 +21,7 @@ pub(super) struct AuditState {
     pub edge_unsafe: u128,
     pub fallback_next_mask: [u128; ASCII_COUNT],
     pub context_rules: Vec<ContextRule>,
-    pub pair_deltas: Option<Vec<i32>>,
+    pub pair_advances: Option<Vec<f32>>,
     pub any_skip_non_marks: bool,
     pub nested_unsafe: bool,
     pub max_back: u8,
@@ -35,7 +36,7 @@ impl AuditState {
     pub fn new() -> Self {
         Self {
             eligible: 0, ctx_unsafe: 0, edge_unsafe: 0, fallback_next_mask: [0; ASCII_COUNT],
-            context_rules: Vec::new(), pair_deltas: None, any_skip_non_marks: false,
+            context_rules: Vec::new(), pair_advances: None, any_skip_non_marks: false,
             nested_unsafe: false, max_back: 0, max_look: 0, max_input_tail: 0,
             gsub_active: Vec::new(), gsub_nested: Vec::new(), gpos_active: Vec::new(),
         }
@@ -582,12 +583,25 @@ pub(super) fn audit_gsub(
     Some(())
 }
 
-fn record_pair(s1: usize, s2: usize, val1: ValueRecord, eligible: &mut u128, deltas: &mut [i32]) -> bool {
+#[derive(Clone, Copy)]
+pub(super) struct GposVar<'a> { pub has_nonzero_coords: bool, pub ivs: Option<ItemVariationStore<'a>>, pub coords: &'a [F2Dot14] }
+
+fn record_pair(
+    s1: usize, s2: usize, val1: ValueRecord, var_x_adv: f32,
+    eligible: &mut u128, advances: &mut [f32], pair_first_mask: &mut u128,
+) -> bool {
     if val1.x_placement != 0 || val1.y_placement != 0 { return true; }
-    if val1.x_advance != 0 {
+    let step = f32::from(val1.x_advance) + var_x_adv;
+    if !step.is_finite() { return true; }
+    if step != 0.0 {
         if s1 >= ASCII_COUNT { return true; }
         if s2 >= ASCII_COUNT { *eligible &= !(1_u128 << slot_to_byte(s2)); }
-        else { deltas[s1 * ASCII_COUNT + s2] += i32::from(val1.x_advance); }
+        else {
+            let next = advances[s1 * ASCII_COUNT + s2] + step;
+            if !next.is_finite() { return true; }
+            advances[s1 * ASCII_COUNT + s2] = next;
+            *pair_first_mask |= 1_u128 << slot_to_byte(s1);
+        }
     }
     false
 }
@@ -596,8 +610,9 @@ pub(super) fn audit_gpos(
     gpos: &Gpos<'_>,
     active_tags: &[Tag],
     has_language: bool,
-    has_nonzero_coords: bool,
+    var: GposVar<'_>,
     slot_gid: &[GlyphId; TOTAL_SLOTS],
+    base_x_advance: &[i32; ASCII_COUNT],
     st: &mut AuditState,
 ) -> Option<(bool, bool)> {
     if gpos.has_feature_variations() { return None; }
@@ -650,11 +665,24 @@ pub(super) fn audit_gpos(
         Some(())
     };
 
+    let (mut var_single_mask, mut pair_first_mask) = (0_u128, 0_u128);
     for &idx in &active {
         let lookup = lookups.get(usize::from(idx)).ok()?;
         let skips = lookup.lookup_flag().contains(LookupFlag::IGNORE_BASE_GLYPHS) || lookup.lookup_flag().contains(LookupFlag::IGNORE_LIGATURES);
         if skips { st.any_skip_non_marks = true; }
         match lookup.subtables().ok()? {
+            PositionSubtables::Single(subs) if var.has_nonzero_coords => {
+                let check_adv = var.ivs.is_some() && st.pair_advances.is_some();
+                let need = if check_adv { ValueFormat::X_ADVANCE.bits() | ValueFormat::X_ADVANCE_DEVICE.bits() } else { ValueFormat::X_ADVANCE_DEVICE.bits() };
+                for sub in subs.iter() {
+                    let sub = sub.ok()?;
+                    if (sub.value_format().bits() & need) == 0 { continue; }
+                    for (s, &g) in slot_gid.iter().enumerate() {
+                        let b = slot_to_byte(s);
+                        if has_byte(st.eligible, b) && sub.get(g).ok()?.is_some_and(|v| v.x_advance_device != 0 || (check_adv && v.x_advance != 0)) { var_single_mask |= 1_u128 << b; }
+                    }
+                }
+            }
             PositionSubtables::EmptyExtension | PositionSubtables::Single(_) => {}
             PositionSubtables::Pair(subs) => {
                 if skips {
@@ -664,9 +692,13 @@ pub(super) fn audit_gpos(
                     }
                     continue;
                 }
-                let deltas = st.pair_deltas.get_or_insert_with(|| vec![0_i32; ASCII_COUNT * ASCII_COUNT]);
+                let advs = st.pair_advances.get_or_insert_with(|| {
+                    let mut v = Vec::with_capacity(ASCII_COUNT * ASCII_COUNT);
+                    for &base in base_x_advance { v.resize(v.len() + ASCII_COUNT, base as f32); }
+                    v
+                });
                 let mut matched = vec![0_u128; TOTAL_SLOTS];
-                for sub in subs.iter() { audit_pair_subtable(sub.ok()?, has_nonzero_coords, slot_gid, &mut matched, &mut st.eligible, deltas)?; }
+                for sub in subs.iter() { audit_pair_subtable(sub.ok()?, var, slot_gid, &mut matched, &mut st.eligible, advs, &mut pair_first_mask)?; }
             }
             PositionSubtables::Cursive(subs) => { for sub in subs.iter() { st.eligible &= !covered_mask(&sets, &sub.ok()?.coverage(), st.eligible); } }
             PositionSubtables::MarkToBase(subs) => { for sub in subs.iter() { st.eligible &= !covered_mask(&sets, &sub.ok()?.mark_coverage(), st.eligible); } }
@@ -676,34 +708,60 @@ pub(super) fn audit_gpos(
             PositionSubtables::ChainContextual(subs) => { for sub in subs.iter() { audit_chained(&sub.ok()?, &sets, skips, &mut audit_nested, st)?; } }
         }
     }
+    // Evict paired bytes whose probe-rounded or post-pair SinglePos advance could skew f32 rounding.
+    st.eligible &= !(var_single_mask & pair_first_mask);
     st.gpos_active = active;
     Some((dflt.has_optional_kern, has_any_kern))
 }
 
+#[inline]
+fn pair_vf_mode(vf1: ValueFormat, vf2: ValueFormat, var: GposVar<'_>) -> (bool, bool) {
+    if !vf2.is_empty() { return (true, false); }
+    if var.has_nonzero_coords && vf1.intersects(ValueFormat::ANY_DEVICE_OR_VARIDX) {
+        const ALLOWED: u16 = ValueFormat::X_ADVANCE.bits() | ValueFormat::X_ADVANCE_DEVICE.bits();
+        let ok = var.ivs.is_some() && (vf1.bits() & !ALLOWED) == 0;
+        return (!ok, ok);
+    }
+    (false, false)
+}
+
+#[inline]
+fn resolve_var_x_advance(parent: &[u8], offset: u16, var: GposVar<'_>) -> Option<f32> {
+    if offset == 0 { return Some(0.0); }
+    match parse_device_table(parent, offset).ok()? {
+        None => Some(0.0),
+        Some(DeviceOrVariationIndex::VariationIndex { outer, inner }) => {
+            let d = var.ivs?.compute_delta(outer, inner, var.coords);
+            d.is_finite().then_some(d)
+        }
+        Some(DeviceOrVariationIndex::Device { .. }) => None,
+    }
+}
+
 fn audit_pair_subtable(
-    sub: PairPos<'_>,
-    has_nonzero_coords: bool,
-    slot_gid: &[GlyphId; TOTAL_SLOTS],
-    matched: &mut [u128],
-    eligible: &mut u128,
-    deltas: &mut [i32],
+    sub: PairPos<'_>, var: GposVar<'_>, slot_gid: &[GlyphId; TOTAL_SLOTS],
+    matched: &mut [u128], eligible: &mut u128, advances: &mut [f32], pair_first_mask: &mut u128,
 ) -> Option<()> {
     match sub {
         PairPos::Format1(f1) => {
             let cov = f1.coverage();
-            let bad = !f1.value_format2().is_empty() || (has_nonzero_coords && f1.value_format1().intersects(ValueFormat::ANY_DEVICE_OR_VARIDX));
+            let (bad, has_var) = pair_vf_mode(f1.value_format1(), f1.value_format2(), var);
             for (s1, &g1) in slot_gid.iter().enumerate() {
                 let b1 = slot_to_byte(s1);
                 let Some(ci) = has_byte(*eligible, b1).then(|| cov.get(g1)).flatten() else { continue };
                 if bad { *eligible &= !(1_u128 << b1); continue; }
-                for rec in f1.pair_set(usize::from(ci)).ok()?.iter() {
-                    let g2 = rec.second_glyph;
-                    let mut drop_b1 = false;
+                let pair_set = f1.pair_set(usize::from(ci)).ok()?;
+                let parent = pair_set.data();
+                for rec in pair_set.iter() {
+                    let (g2, mut drop_b1, mut var_x_adv) = (rec.second_glyph, false, (!has_var).then_some(0.0_f32));
                     for (s2, &sg2) in slot_gid.iter().enumerate() {
                         let b2 = slot_to_byte(s2);
                         if sg2 != g2 || !has_byte(*eligible, b2) || has_byte(matched[s1], b2) { continue; }
+                        let vd = if let Some(v) = var_x_adv { v }
+                        else if let Some(v) = resolve_var_x_advance(parent, rec.value1.x_advance_device, var) { var_x_adv = Some(v); v }
+                        else { drop_b1 = true; break; };
                         matched[s1] |= 1_u128 << b2;
-                        if record_pair(s1, s2, rec.value1, eligible, deltas) { drop_b1 = true; break; }
+                        if record_pair(s1, s2, rec.value1, vd, eligible, advances, pair_first_mask) { drop_b1 = true; break; }
                     }
                     if drop_b1 { *eligible &= !(1_u128 << b1); break; }
                 }
@@ -711,7 +769,8 @@ fn audit_pair_subtable(
         }
         PairPos::Format2(f2) => {
             let cov = f2.coverage();
-            let bad = !f2.value_format2().is_empty() || (has_nonzero_coords && f2.value_format1().intersects(ValueFormat::ANY_DEVICE_OR_VARIDX));
+            let (bad, has_var) = pair_vf_mode(f2.value_format1(), f2.value_format2(), var);
+            let parent = f2.data();
             let (cd1, cd2) = (f2.class_def1(), f2.class_def2());
             let (c1_count, c2_count) = (f2.class1_count(), f2.class2_count());
             let mut slot_c2 = [0_u16; TOTAL_SLOTS];
@@ -725,10 +784,13 @@ fn audit_pair_subtable(
                 for (s2, &c2) in slot_c2.iter().enumerate() {
                     let b2 = slot_to_byte(s2);
                     if !has_byte(*eligible, b2) || has_byte(matched[s1], b2) { continue; }
-                    matched[s1] |= 1_u128 << b2;
                     if c2 >= c2_count { return None; }
                     let [val1, _] = f2.values(c1, c2).ok()?;
-                    if record_pair(s1, s2, val1, eligible, deltas) { *eligible &= !(1_u128 << b1); break; }
+                    let Some(vd) = (if has_var { resolve_var_x_advance(parent, val1.x_advance_device, var) } else { Some(0.0) }) else {
+                        *eligible &= !(1_u128 << b1); break;
+                    };
+                    matched[s1] |= 1_u128 << b2;
+                    if record_pair(s1, s2, val1, vd, eligible, advances, pair_first_mask) { *eligible &= !(1_u128 << b1); break; }
                 }
             }
         }

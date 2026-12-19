@@ -13,19 +13,19 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use rune_font::{
     BufferClusterLevel, Direction, F2Dot14, Feature as FontFeature, FontRef,
     Language as FontLanguage, ShapeOptions, ShapePlan, ShaperData, ShaperInstance, Tag,
-    UnicodeBuffer, Variation as FontVariation, tags,
+    UnicodeBuffer, tags,
 };
 
 use crate::fonts::blob::FontBlob;
 use crate::fonts::collection::{FamilyId, FontCollection};
-use crate::fonts::locale::{Language, Script, Synthesis};
+use crate::fonts::locale::{Language, Script};
 
 use super::analyze::Analysis;
 use super::ascii_table::{AsciiShapeTable, scan_plain_ascii};
 use super::shaped::ShapedParagraphBuilder;
 use super::spans::{FlattenedSpans, SpanInput};
 use super::unicode::script_to_opentype;
-use super::{BidiLevel, FontMetrics, InlineBox, Variation};
+use super::{BidiLevel, FontMetrics, InlineBox};
 
 mod cache;
 #[cfg(test)]
@@ -40,7 +40,8 @@ mod window;
 pub(crate) use window::AsciiCert;
 
 use cache::{
-    DataKey, InstanceKey, InstanceKeyRef, MetricsKey, MetricsKeyRef, PlanKey, PlanKeyRef, SmallLru,
+    DataKey, InstanceKey, InstanceKeyRef, MetricsKey, MetricsKeyRef, NormalizedCoords, PlanKey,
+    PlanKeyRef, SmallLru,
 };
 
 use cluster_map::{
@@ -435,12 +436,12 @@ impl Shaper {
         let hb_lang = style.locale.and_then(|l| FontLanguage::from_str(l.as_str()).ok());
         let (blob, face_index, synthesis, is_emoji) = (selected.face.blob().clone(), selected.face.index(), selected.synthesis, selected.is_emoji);
         build_shaper_features(style, blob.data(), face_index, &mut self.features_scratch);
-        let inst_key = InstanceKeyRef {
-            blob_id: blob.id(),
-            index: face_index,
-            synth: synthesis.variation_settings(),
-            vars: style.variations,
-        };
+        let synth = synthesis.variation_settings();
+        let font_ref = (!synth.is_empty() || !style.variations.is_empty())
+            .then(|| FontRef::from_index(blob.data(), face_index).ok())
+            .flatten();
+        let norm_coords = NormalizedCoords::resolve(font_ref.as_ref(), synth, style.variations);
+        let inst_key = InstanceKeyRef { blob_id: blob.id(), index: face_index, coords: norm_coords.as_slice() };
         let plan_key = PlanKeyRef {
             instance: inst_key,
             dir: u8::from(bidi_level.is_rtl()),
@@ -510,14 +511,14 @@ impl Shaper {
             );
             return true;
         }
-        let Ok(font_ref) = FontRef::from_index(blob.data(), face_index) else { return !require_ascii_table };
+        let Some(font_ref) = font_ref.or_else(|| FontRef::from_index(blob.data(), face_index).ok()) else { return !require_ascii_table };
         let (shaper_data, d_new) = self.data_cache.get_or_insert_with(
             DataKey { blob_id: blob.id(), index: face_index },
             || ShaperData::new(&font_ref),
         );
         *grew |= d_new;
         let (instance, i_new) = self.instance_cache.get_or_insert_with(inst_key, || {
-            ShaperInstance::from_variations(&font_ref, variations_iter(&synthesis, style.variations))
+            ShaperInstance::from_coords(&font_ref, inst_key.coords)
         });
         *grew |= i_new;
         let harf_shaper = shaper_data.shaper(&font_ref).instance(Some(instance)).build();
@@ -718,10 +719,6 @@ fn build_shaper_features(
     }
 }
 
-fn variations_iter<'a>(synth: &'a Synthesis, vars: &'a [Variation]) -> impl Iterator<Item = FontVariation> + 'a {
-    synth.variation_settings().iter().map(|&(tag, val)| FontVariation { tag: Tag::new(tag), value: val })
-        .chain(vars.iter().map(|v| FontVariation { tag: Tag::new(v.tag), value: v.value }))
-}
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
 #[allow(clippy::too_many_arguments)]
 fn emit_platform_run(
