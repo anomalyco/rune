@@ -500,20 +500,68 @@ pub fn should_prefer_cpu_for_macos_gpu(
         && has_ascii_word_ignore_case(adapter_name, "intel")
 }
 
-/// Picks the preferred Metal device index among `candidates` (`(unified_memory, deferred)`),
-/// keeping non-deferred GPUs ahead of Intel GPUs deferred on `macOS >= 26` (so dual-GPU Macs
-/// such as `MacBookPro16,1` choose AMD Radeon Pro instead of Intel UHD 630) while honoring
-/// `prefer_integrated` within each tier and falling back to deferred devices when none are
-/// healthy (such as explicit `CpuFirst::Off` / `CpuFirst::Gpu` on an Intel-only Mac).
+/// Environment variable selecting Rune's startup CPU-first mode (`0`/`off`, `only`, `auto`,
+/// `gpu`/`prefer-gpu`), mirrored here so `rune-gpu` follows `rune_host::CpuFirst::parse_env`
+/// without depending on `rune-host`.
+pub const CPU_FIRST_ENV: &str = "RUNE_CPU_FIRST";
+
+/// Parses whether an explicit [`CPU_FIRST_ENV`] (`RUNE_CPU_FIRST`) override defers Intel Metal
+/// GPUs on `macOS >= 26`.
+///
+/// Matches `rune_host::CpuFirst::parse_env` paired with `defers_intel_on_macos_26`:
+/// - `"auto"` returns `Some(true)`.
+/// - `"gpu"`, `"prefer-gpu"`, `"off"`, `"0"`, and `"only"` return `Some(false)`.
+/// - Unset, empty, or unrecognized values return `None`, leaving the caller's default (`true` for
+///   `CpuFirst::Auto`, `false` otherwise) in effect.
+pub fn parse_macos_intel_defer_override(raw: Option<&str>) -> Option<bool> {
+    let trimmed = raw?.trim();
+    if trimmed.eq_ignore_ascii_case("auto") {
+        Some(true)
+    } else if trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("gpu")
+        || trimmed.eq_ignore_ascii_case("prefer-gpu")
+        || trimmed.eq_ignore_ascii_case("only")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Resolves whether Intel Metal GPUs on `macOS >= 26` are deprioritized for `default_defer`
+/// (`true` only under `CpuFirst::Auto`) and an optional [`CPU_FIRST_ENV`] override (which wins
+/// when recognized).
+pub fn defer_macos_intel_for(default_defer: bool, env_val: Option<&str>) -> bool {
+    parse_macos_intel_defer_override(env_val).unwrap_or(default_defer)
+}
+
+/// Picks the preferred Metal device index among `candidates` (`(unified_memory, deferred)`).
+///
+/// When `defer_intel` is `true` (resolved `CpuFirst::Auto`), keeps non-deferred GPUs ahead of
+/// Intel GPUs deferred on `macOS >= 26` (so dual-GPU Macs such as `MacBookPro16,1` choose AMD
+/// Radeon Pro instead of Intel UHD 630) while honoring `prefer_integrated` within each tier and
+/// falling back to deferred devices when none are healthy. When `defer_intel` is `false` (for
+/// example, explicit `CpuFirst::Gpu` / `RUNE_CPU_FIRST=gpu` / `prefer-gpu` or `CpuFirst::Off` /
+/// `RUNE_CPU_FIRST=off` / `0`), ignores `deferred` and honors `prefer_integrated` directly so
+/// dual-GPU low-power requests select Intel again.
 pub fn pick_preferred_macos_metal_index(
     candidates: &[(bool, bool)],
     prefer_integrated: bool,
+    defer_intel: bool,
 ) -> Option<usize> {
+    if defer_intel {
+        if let Some(index) = candidates
+            .iter()
+            .position(|&(unified, deferred)| !deferred && unified == prefer_integrated)
+            .or_else(|| candidates.iter().position(|&(_, deferred)| !deferred))
+        {
+            return Some(index);
+        }
+    }
     candidates
         .iter()
-        .position(|&(unified, deferred)| !deferred && unified == prefer_integrated)
-        .or_else(|| candidates.iter().position(|&(_, deferred)| !deferred))
-        .or_else(|| candidates.iter().position(|&(unified, _)| unified == prefer_integrated))
+        .position(|&(unified, _)| unified == prefer_integrated)
         .or_else(|| (!candidates.is_empty()).then_some(0))
 }
 

@@ -143,4 +143,30 @@ fn macos_intel_26_deferral_only_applies_to_auto_mode() {
     // Dual-GPU Mac (Intel + AMD Radeon Pro) exposes a non-deferred Metal device under Auto.
     assert!(!CpuFirst::Auto.macos_opens_on_cpu_lazy(Policy::Automatic, false, || true));
     assert!(!should_skip_prewarm_lazy(CpuFirst::Auto, Policy::Automatic, || true));
+
+    // Keep rune-gpu's RUNE_CPU_FIRST override parser in lockstep with CpuFirst::resolve.
+    for configured in [CpuFirst::Auto, CpuFirst::Gpu, CpuFirst::Off, CpuFirst::Only] {
+        for env in [
+            None,
+            Some(""),
+            Some("auto"),
+            Some(" AUTO "),
+            Some("gpu"),
+            Some("prefer-gpu"),
+            Some("off"),
+            Some("0"),
+            Some("only"),
+            Some("1"),
+            Some("bogus"),
+        ] {
+            assert_eq!(
+                crate::gpu::present_policy::defer_macos_intel_for(
+                    defers_intel_on_macos_26(configured),
+                    env,
+                ),
+                defers_intel_on_macos_26(configured.resolve(env)),
+                "configured={configured:?} env={env:?}",
+            );
+        }
+    }
 }

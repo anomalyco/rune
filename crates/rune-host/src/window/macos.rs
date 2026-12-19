@@ -37,6 +37,22 @@ use crate::window::CpuFirst;
     matches!(mode, CpuFirst::Auto)
 }
 
+/// Runs `f` with the resolved macOS 26+ Intel GPU deferral policy for `mode` active during native
+/// Metal adapter selection on the current thread (only `CpuFirst::Auto` defers Intel).
+#[cfg(target_os = "macos")]
+#[doc(hidden)] pub fn with_intel_deferral<R>(mode: CpuFirst, f: impl FnOnce() -> R) -> R {
+    let defer = defers_intel_on_macos_26(mode);
+    #[cfg(feature = "metal-backend")]
+    {
+        crate::gpu::metal::with_defer_intel_on_macos_26(defer, f)
+    }
+    #[cfg(not(feature = "metal-backend"))]
+    {
+        let _ = defer;
+        f()
+    }
+}
+
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)] pub use crate::window::cpu_first::monitor_frame_interval as frame_interval;
 

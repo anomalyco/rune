@@ -47,16 +47,15 @@ impl Slot {
             return;
         }
         let is_global = std::ptr::eq(self, &GLOBAL);
-        let skip = cfg!(feature = "cpu-boot") && {
-            let env = crate::env::var("RUNE_CPU_FIRST");
-            let resolved = mode.resolve(env.as_deref());
-            super::device::should_skip_macos_prewarm(
+        let env = crate::env::var("RUNE_CPU_FIRST");
+        let resolved = mode.resolve(env.as_deref());
+        let skip = cfg!(feature = "cpu-boot")
+            && super::device::should_skip_macos_prewarm(
                 mode,
                 env.as_deref(),
                 crate::gpu::pick::env_policy(),
                 || crate::platform::macos::has_metal_device_for(resolved),
-            )
-        };
+            );
         if skip {
             if is_global {
                 let generation = PREPARED.begin();
@@ -97,6 +96,7 @@ impl Slot {
                     };
                     #[cfg(all(target_vendor = "apple", not(feature = "metal-backend"), not(feature = "wgpu-metal-fallback")))]
                     {
+                        let _ = resolved;
                         failed();
                         None
                     }
@@ -107,8 +107,9 @@ impl Slot {
                             failed();
                             return None;
                         }
-                        let Ok(gpu) = Gpu::try_for_display(Gpu::instance(), rune_gpu::Features::empty())
-                        else {
+                        let Ok(gpu) = crate::window::macos::with_intel_deferral(resolved, || {
+                            Gpu::try_for_display(Gpu::instance(), rune_gpu::Features::empty())
+                        }) else {
                             failed();
                             return None;
                         };

@@ -1,15 +1,15 @@
 use super::{
-    ARM_VENDOR_ID, DX12_CPU_GLYPH_FILL_ENV, IMAGINATION_VENDOR_ID, INTEL_VENDOR_ID,
+    ARM_VENDOR_ID, CPU_FIRST_ENV, DX12_CPU_GLYPH_FILL_ENV, IMAGINATION_VENDOR_ID, INTEL_VENDOR_ID,
     MIN_INTEL_DX12_PARTIAL_PRESENT_MAJOR, MIN_MACOS_INTEL_CPU_FALLBACK_MAJOR,
     MIN_WINDOWS_DX12_PARTIAL_PRESENT_BUILD, NVIDIA_VENDOR_ID, OUTLINE_GLIDE_ENV, QUALCOMM_VENDOR_ID,
-    dx12_disables_compact_glyphs,
+    defer_macos_intel_for, dx12_disables_compact_glyphs,
     dx12_disables_sub4byte_t2t_copy, dx12_driver_version, dx12_handover_swapchain_kind,
     dx12_uses_cpu_glyph_atlas_fills_with, forces_whole_frames, is_dx12_warp,
     is_intel_haswell_device_id, is_legacy_intel_dx12, is_legacy_intel_dx12_driver,
     is_low_fill_rate_intel_igpu, is_mobile_gpu, is_nvidia_kepler_device_id, is_nvidia_kepler_nvk,
     outline_gliding_for_adapter_with,
-    parse_dx12_driver_version, parse_outline_glide_override, pick_preferred_macos_metal_index,
-    should_prefer_cpu_for_macos_gpu, warp_handover_prefers_hwnd,
+    parse_dx12_driver_version, parse_macos_intel_defer_override, parse_outline_glide_override,
+    pick_preferred_macos_metal_index, should_prefer_cpu_for_macos_gpu, warp_handover_prefers_hwnd,
     whole_frames_reason, whole_frames_reason_for_build,
 };
 
@@ -736,31 +736,71 @@ fn macos_intel_cpu_fallback_matches_only_intel_on_macos_26_plus() {
 
 #[test]
 fn pick_preferred_macos_metal_index_skips_deferred_intel_when_healthy_gpu_exists() {
-    assert_eq!(pick_preferred_macos_metal_index(&[], true), None);
-    assert_eq!(pick_preferred_macos_metal_index(&[], false), None);
+    for defer_intel in [false, true] {
+        assert_eq!(pick_preferred_macos_metal_index(&[], true, defer_intel), None);
+        assert_eq!(pick_preferred_macos_metal_index(&[], false, defer_intel), None);
 
-    // Single Apple Silicon GPU.
-    assert_eq!(pick_preferred_macos_metal_index(&[(true, false)], true), Some(0));
-    assert_eq!(pick_preferred_macos_metal_index(&[(true, false)], false), Some(0));
+        // Single Apple Silicon GPU.
+        assert_eq!(pick_preferred_macos_metal_index(&[(true, false)], true, defer_intel), Some(0));
+        assert_eq!(pick_preferred_macos_metal_index(&[(true, false)], false, defer_intel), Some(0));
 
-    // Dual-GPU MacBookPro16,1 on macOS 15: both healthy, honors power preference.
-    let healthy_dual = [(true, false), (false, false)];
-    assert_eq!(pick_preferred_macos_metal_index(&healthy_dual, true), Some(0));
-    assert_eq!(pick_preferred_macos_metal_index(&healthy_dual, false), Some(1));
+        // Dual-GPU MacBookPro16,1 on macOS 15: both healthy, honors power preference.
+        let healthy_dual = [(true, false), (false, false)];
+        assert_eq!(pick_preferred_macos_metal_index(&healthy_dual, true, defer_intel), Some(0));
+        assert_eq!(pick_preferred_macos_metal_index(&healthy_dual, false, defer_intel), Some(1));
 
-    // Dual-GPU MacBookPro16,1 on macOS 26: Intel UHD 630 deferred, AMD Radeon Pro chosen.
+        // Intel-only on macOS 26 (reached via CpuFirst::Off / prefer-gpu): falls back to the only GPU.
+        assert_eq!(pick_preferred_macos_metal_index(&[(true, true)], true, defer_intel), Some(0));
+        assert_eq!(pick_preferred_macos_metal_index(&[(true, true)], false, defer_intel), Some(0));
+
+        // All-deferred GPUs still honor prefer_integrated regardless of defer_intel.
+        assert_eq!(pick_preferred_macos_metal_index(&[(false, true), (true, true)], true, defer_intel), Some(1));
+        assert_eq!(pick_preferred_macos_metal_index(&[(false, true), (true, true)], false, defer_intel), Some(0));
+    }
+
+    // Dual-GPU MacBookPro16,1 on macOS 26 (Intel UHD 630 + AMD Radeon Pro):
+    // defer_intel = true (CpuFirst::Auto) picks AMD even for low-power requests;
+    // defer_intel = false (explicit opt-out) honors low-power Intel regardless of device order.
     let deferred_dual = [(true, true), (false, false)];
-    assert_eq!(pick_preferred_macos_metal_index(&deferred_dual, true), Some(1));
-    assert_eq!(pick_preferred_macos_metal_index(&deferred_dual, false), Some(1));
+    assert_eq!(pick_preferred_macos_metal_index(&deferred_dual, true, true), Some(1));
+    assert_eq!(pick_preferred_macos_metal_index(&deferred_dual, false, true), Some(1));
+    assert_eq!(pick_preferred_macos_metal_index(&deferred_dual, true, false), Some(0));
+    assert_eq!(pick_preferred_macos_metal_index(&deferred_dual, false, false), Some(1));
 
-    // Intel-only on macOS 26 (reached via CpuFirst::Off / prefer-gpu): falls back to the only GPU.
-    assert_eq!(pick_preferred_macos_metal_index(&[(true, true)], true), Some(0));
-    assert_eq!(pick_preferred_macos_metal_index(&[(true, true)], false), Some(0));
+    let amd_first = [(false, false), (true, true)];
+    assert_eq!(pick_preferred_macos_metal_index(&amd_first, true, true), Some(0));
+    assert_eq!(pick_preferred_macos_metal_index(&amd_first, false, true), Some(0));
+    assert_eq!(pick_preferred_macos_metal_index(&amd_first, true, false), Some(1));
+    assert_eq!(pick_preferred_macos_metal_index(&amd_first, false, false), Some(0));
 
-    // Multiple deferred or healthy GPUs still honor prefer_integrated within each tier.
-    assert_eq!(pick_preferred_macos_metal_index(&[(false, true), (true, true)], true), Some(1));
-    assert_eq!(pick_preferred_macos_metal_index(&[(false, true), (true, true)], false), Some(0));
+    // Multiple GPUs honor prefer_integrated within the healthy tier when defer_intel = true,
+    // and across the full list when defer_intel = false.
     let mixed = [(true, true), (false, false), (true, false)];
-    assert_eq!(pick_preferred_macos_metal_index(&mixed, true), Some(2));
-    assert_eq!(pick_preferred_macos_metal_index(&mixed, false), Some(1));
+    assert_eq!(pick_preferred_macos_metal_index(&mixed, true, true), Some(2));
+    assert_eq!(pick_preferred_macos_metal_index(&mixed, false, true), Some(1));
+    assert_eq!(pick_preferred_macos_metal_index(&mixed, true, false), Some(0));
+    assert_eq!(pick_preferred_macos_metal_index(&mixed, false, false), Some(1));
+}
+
+#[test]
+fn macos_intel_defer_override_honors_cpu_first_opt_outs() {
+    assert_eq!(CPU_FIRST_ENV, "RUNE_CPU_FIRST");
+    assert_eq!(parse_macos_intel_defer_override(None), None);
+    for unknown in ["", "   ", "1", "true", "bogus"] {
+        assert_eq!(parse_macos_intel_defer_override(Some(unknown)), None, "env={unknown:?}");
+        assert!(defer_macos_intel_for(true, Some(unknown)));
+        assert!(!defer_macos_intel_for(false, Some(unknown)));
+    }
+    for auto in ["auto", "AUTO", " Auto "] {
+        assert_eq!(parse_macos_intel_defer_override(Some(auto)), Some(true), "env={auto:?}");
+        assert!(defer_macos_intel_for(true, Some(auto)));
+        assert!(defer_macos_intel_for(false, Some(auto)));
+    }
+    for opt_out in ["gpu", "GPU", "prefer-gpu", " Prefer-GPU ", "off", "OFF", "0", " 0 ", "only"] {
+        assert_eq!(parse_macos_intel_defer_override(Some(opt_out)), Some(false), "env={opt_out:?}");
+        assert!(!defer_macos_intel_for(true, Some(opt_out)));
+        assert!(!defer_macos_intel_for(false, Some(opt_out)));
+    }
+    assert!(defer_macos_intel_for(true, None));
+    assert!(!defer_macos_intel_for(false, None));
 }

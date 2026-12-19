@@ -220,9 +220,43 @@ pub fn adapter_infos() -> Vec<crate::AdapterInfo> {
     devices().iter().map(|device| info(device)).collect()
 }
 
+thread_local! {
+    /// Scoped `defer_intel_on_macos_26` policy supplied by callers that already resolved `CpuFirst`
+    /// (such as `prewarm::start_for`, `Host::create_gpu`, and `Host::reattach`).
+    static DEFER_INTEL_ON_MACOS_26: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with an explicit resolved `defer_intel_on_macos_26` policy for native Metal adapter
+/// selection on the current thread, restoring the previous value on return or unwind.
+#[doc(hidden)]
+pub fn with_defer_intel_on_macos_26<R>(defer: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DEFER_INTEL_ON_MACOS_26.try_with(|slot| slot.set(self.0)).ok();
+        }
+    }
+    let prev = DEFER_INTEL_ON_MACOS_26.with(|slot| slot.replace(Some(defer)));
+    let _reset = Reset(prev);
+    f()
+}
+
+fn defer_intel_on_macos_26() -> bool {
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    if let Some(defer) = DEFER_INTEL_ON_MACOS_26.try_with(std::cell::Cell::get).ok().flatten() {
+        return defer;
+    }
+    let env_val = rune_core::env::var(crate::present_policy::CPU_FIRST_ENV);
+    crate::present_policy::defer_macos_intel_for(true, env_val.as_deref())
+}
+
 fn preferred(
     devices: Vec<Obj<MTLDevice>>,
     power: crate::types::PowerPreference,
+    defer_intel_on_macos_26: bool,
 ) -> Option<Obj<MTLDevice>> {
     if devices.len() <= 1 {
         return devices.into_iter().next();
@@ -230,9 +264,13 @@ fn preferred(
     let integrated = power != crate::types::PowerPreference::HighPerformance;
     let candidates: Vec<(bool, bool)> = devices
         .iter()
-        .map(|d| (d.has_unified_memory(), prefers_cpu_for_device(d)))
+        .map(|d| (d.has_unified_memory(), defer_intel_on_macos_26 && prefers_cpu_for_device(d)))
         .collect();
-    let at = crate::present_policy::pick_preferred_macos_metal_index(&candidates, integrated)?;
+    let at = crate::present_policy::pick_preferred_macos_metal_index(
+        &candidates,
+        integrated,
+        defer_intel_on_macos_26,
+    )?;
     devices.into_iter().nth(at)
 }
 

@@ -423,7 +423,16 @@ impl Host {
                             Err(err) => return Err(format_window_setup_error(err)),
                         }
                     };
-                    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+                    #[cfg(target_os = "macos")]
+                    let (gpu, surface, configured) = crate::window::macos::with_intel_deferral(
+                        self.effective_cpu_first(),
+                        || {
+                            Gpu::for_surface_setup_with_latch(
+                                self.terminal_loss.latch(), features, transparent, make_surface, setup_surface,
+                            )
+                        },
+                    ).map_err(format_window_setup_error)?;
+                    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
                     let (gpu, surface, configured) = Gpu::for_surface_setup_with_latch(
                         self.terminal_loss.latch(), features, transparent, make_surface, setup_surface,
                     ).map_err(format_window_setup_error)?;
