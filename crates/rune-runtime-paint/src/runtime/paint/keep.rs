@@ -371,7 +371,7 @@ impl PaintKeepCoreExt for RuntimeCore {
         let flying = !self.motion.flying.is_empty();
         let has_lifted = !flying && (self.tree.has_raise || self.paint.has_lifted_anchors());
         let shareable = !flying && self.motion.flights().is_empty() && self.paint.paint_rank.is_none()
-            && !self.commit.defaults.force_focus_rings && !disabled() && !self.paint.is_snapshot();
+            && !self.commit.defaults.force_focus_rings && !disabled() && !self.paint.is_snapshot() && !self.paint.spatial.frame_enabled && !self.paint.spatial.prev_had_spatial;
         let cur_focus = self.kbd.focus.path();
         let cur_focus_flags = (self.kbd.focus.keyboard(), self.kbd.focus.shown(), self.kbd.focus.entered_by_keys());
         let cur_default_ring = default_ring.map(|i| self.tree.nodes[i].id);

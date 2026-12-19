@@ -116,6 +116,7 @@ pub use self::unfocused::{
     }
     // Pending image atlas writes: in-place slot updates route to partial damage; full-page uploads draw whole.
     let dirty_images = host.app.rt().images.dirty_images();
+    let had_spatial_nodes = renderer.has_active_spatial_nodes();
     let upload_paint = {
         let rt = host.app.rt_mut();
         #[cfg(all(target_os = "windows", feature = "media"))]
@@ -234,7 +235,7 @@ pub use self::unfocused::{
                 Some("alpha")
             } else if l.has_offscreen_pass() {
                 Some("hdr10")
-            } else if !rt.spatial_nodes().is_empty() {
+            } else if had_spatial_nodes || !rt.spatial_nodes().is_empty() || renderer.has_active_spatial_nodes() {
                 Some("spatial")
             } else if dirty_images.is_whole() {
                 Some("image")

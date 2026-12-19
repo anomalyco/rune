@@ -151,7 +151,7 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
         }
         k.cur_nodes_gen = Some(self.tree.nodes_gen());
         k.cur_bank_stamps.clear();
-        if super::bank::ENABLED && n >= super::bank::MIN_BANK_NODES && !k.has_lifted && !k.retained.has_cur() {
+        if super::bank::ENABLED && n >= super::bank::MIN_BANK_NODES && !k.has_lifted && !k.retained.has_cur() && !self.paint.spatial.is_active_entries() {
             let geom = self.tree.geom(&self.commit.layout);
             let (keep_slot, inh) = (&mut self.paint.keep, &self.paint.inh_scratch);
             let k = keep_slot.or_insert();

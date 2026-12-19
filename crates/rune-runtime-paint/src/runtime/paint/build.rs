@@ -39,7 +39,7 @@ impl PaintBuildCoreExt for RuntimeCore {
         self.motion.landed.flush_pending();
         let s = self.env.scale;
         if spatial::spatial_nodes_enabled() && !self.paint.is_masked_snapshot_pass() && self.try_spatial_pure_scroll(s) { return false; }
-        let (snap_px, mut retry) = (|v: f32| grid(v, s) * s, false);
+        let (snap_px, mut retry, mut retained_retried) = (|v: f32| grid(v, s) * s, false, false);
         loop {
         let finish::PaintFrameInit {
             video_clock, mut video_signature, n_nodes, sel_ranges, mark_ranges,
@@ -71,7 +71,7 @@ impl PaintBuildCoreExt for RuntimeCore {
             }
             self.keep_close(Some(node_parent), &mut layers, &mut active_cache, &mut glyph_count);
             self.close_layers_for_node(i, node_parent, &mut layers, &mut active_cache, &mut glyph_count);
-            if self.paint.spatial.has_open() { self.close_spatial_scopes_for_node(node_parent, lift || raised); }
+            if self.paint.spatial.has_open() || ((lift || raised) && self.paint.spatial.is_active_entries()) { self.close_spatial_scopes_for_node(node_parent, lift || raised); }
             if !tree_order && !self.paint.spatial.has_open() && !self.commit.eager_scroll_cull.is_empty() && !lift && !raised
                 && let Some(len) = self.try_skip_deferred_cull_run(i, node_parent, vp, tree_order)
             { skip_to = paint_index + len; continue; }
@@ -174,7 +174,7 @@ impl PaintBuildCoreExt for RuntimeCore {
             if self.tree.has_sticky && self.tree.has_retained_layer { self.maybe_open_retained_stationary_span(i); }
             if fallback_baked.is_none()
                 && !(self.tree.has_retained_layer && self.is_lazy_chrome_arm_node(i))
-                && let Some(len) = self.paint.spatial.can_reuse_keep(i).then(|| self.keep_or_paint(i, &pinh, pinh_clips, pcold_buf.as_ref(), &mut glyph_count, tree_order)).flatten()
+                && let Some(len) = self.keep_or_paint(i, &pinh, pinh_clips, pcold_buf.as_ref(), &mut glyph_count, tree_order)
                     .or_else(|| (!self.paint.spatial.is_owner_of_top(i)).then(|| self.try_skip_offscreen_subtree(i, &pinh, pinh_clips, pcold_buf.as_ref(), parent_cold, parent_clip_id, node_vp, s, tree_order)).flatten())
             {
                 if self.tree.has_sticky && self.tree.has_retained_layer { self.close_retained_stationary_span_if_node(i); }
@@ -757,10 +757,10 @@ impl PaintBuildCoreExt for RuntimeCore {
             if self.tree.has_retained_layer { self.activate_retained_viewport_children(i, layers.len()); }
             if self.paint.spatial.needs_retry { break; }
         }
-        if (self.paint.spatial.needs_retry && self.abort_spatial_pass_for_retry(&mut layers, &mut active_cache, &mut glyph_count))
-            || (!retry && !self.paint.is_masked_snapshot_pass() && self.tree.has_retained_layer
-                && self.maybe_retry_retained_fallback_cold(&mut layers, &mut active_cache, &mut glyph_count))
-        { retry = true; continue; }
+        if self.paint.spatial.needs_retry && self.abort_spatial_pass_for_retry(&mut layers, &mut active_cache) { retry = true; continue; }
+        if !retained_retried && !self.paint.is_masked_snapshot_pass() && self.tree.has_retained_layer
+            && self.maybe_retry_retained_fallback_cold(&mut layers, &mut active_cache, &mut glyph_count)
+        { retry = true; retained_retried = true; continue; }
         break self.finish_paint_frame(layers, active_cache, glyph_count, video_signature, ambient);
         }
     }

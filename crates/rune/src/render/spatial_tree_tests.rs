@@ -367,3 +367,148 @@ fn fractional_and_hidpi_scale_parity() {
         }
     }
 }
+
+#[test]
+fn nested_pixel_locked_rounding_and_fractional_sticky_spill() {
+    fn nested_view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("outer")
+            .size(120.0, 100.0)
+            .scroll(ScrollSpec::default())
+            .child(
+                col()
+                    .key("inner")
+                    .size(120.0, 80.0)
+                    .shrink_by(0.0)
+                    .scroll(ScrollSpec::default())
+                    .children((0..10).map(|i| el().size(120.0, 20.0).shrink_by(0.0).fill(palette(i)))),
+            )
+            .child(el().size(120.0, 120.0).shrink_by(0.0).fill(rgb(0.2, 0.2, 0.3)))
+    }
+    let mut off = with_spatial_nodes_enabled(false, || new_rt(nested_view, (120.0, 100.0), 1.5));
+    let mut on = with_spatial_nodes_enabled(true, || new_rt(nested_view, (120.0, 100.0), 1.5));
+    // At 1.5x, 1.0 pt = 1.5 px: pixel-locked nested scroll rounds per viewport (-1 + -1 = -2, not -3).
+    for rt in [&mut off, &mut on] {
+        set_scroll(rt, "outer", None, Some(1.0));
+        set_scroll(rt, "inner", None, Some(1.0));
+    }
+    with_spatial_nodes_enabled(false, || { let _ = off.build(); });
+    with_spatial_nodes_enabled(true, || { let _ = on.build(); });
+    assert_eq!(max_channel_diff(&render_cpu(&off, 180, 150), &render_cpu(&on, 180, 150)), 0);
+
+    // Sticky resting edge 21.0 @ 1.5x = 31.5 px (fractional) spills cleanly to sid=0 (no 1 px gap).
+    fn frac_sticky_view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("vp")
+            .size(120.0, 100.0)
+            .scroll(ScrollSpec::default())
+            .child(el().size(120.0, 21.0).shrink_by(0.0).fill(rgb(0.1, 0.1, 0.2)))
+            .child(
+                col()
+                    .size(120.0, 160.0)
+                    .shrink_by(0.0)
+                    .child(el().key("hdr").size(120.0, 24.0).shrink_by(0.0).fill(rgb(0.95, 0.85, 0.1)).sticky_top(0.0))
+                    .child(el().size(120.0, 136.0).shrink_by(0.0).fill(rgb(0.2, 0.4, 0.6))),
+            )
+            .child(el().size(120.0, 120.0).shrink_by(0.0).fill(rgb(0.1, 0.2, 0.1)))
+    }
+    let mut off_s = with_spatial_nodes_enabled(false, || new_rt(frac_sticky_view, (120.0, 100.0), 1.5));
+    let mut on_s = with_spatial_nodes_enabled(true, || new_rt(frac_sticky_view, (120.0, 100.0), 1.5));
+    assert!(on_s.instances.iter().all(|i| i.spatial_id() == 0));
+    set_scroll(&mut off_s, "vp", None, Some(40.0));
+    set_scroll(&mut on_s, "vp", None, Some(40.0));
+    with_spatial_nodes_enabled(false, || { let _ = off_s.build(); });
+    with_spatial_nodes_enabled(true, || { let _ = on_s.build(); });
+    assert_eq!(max_channel_diff(&render_cpu(&off_s, 180, 150), &render_cpu(&on_s, 180, 150)), 0);
+}
+
+#[test]
+fn raise_faded_child_and_non_spatial_outer_spill_cleanly() {
+    fn raised_view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("vp")
+            .size(120.0, 80.0)
+            .scroll(ScrollSpec::default())
+            .child(el().size(60.0, 24.0).shrink_by(0.0).fill(rgb(0.9, 0.2, 0.2)).raise())
+            .child(el().size(120.0, 160.0).shrink_by(0.0).fill(rgb(0.2, 0.5, 0.3)))
+    }
+    let off = with_spatial_nodes_enabled(false, || new_rt(raised_view, (120.0, 80.0), 1.0));
+    let on = with_spatial_nodes_enabled(true, || new_rt(raised_view, (120.0, 80.0), 1.0));
+    assert!(on.spatial_nodes().is_empty());
+    assert!(on.instances.iter().all(|i| i.spatial_id() == 0));
+    assert_eq!(max_channel_diff(&render_cpu(&off, 120, 80), &render_cpu(&on, 120, 80)), 0);
+
+    fn nested_fade_child_view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("vp")
+            .size(120.0, 100.0)
+            .scroll(ScrollSpec::default())
+            .clip_fade(0.0, 20.0, 0.0, 20.0)
+            .child(
+                col()
+                    .size(120.0, 160.0)
+                    .shrink_by(0.0)
+                    .clip_fade(0.0, 12.0, 0.0, 12.0)
+                    .children((0..8).map(|i| el().size(120.0, 20.0).shrink_by(0.0).fill(palette(i)))),
+            )
+    }
+    let off_f = with_spatial_nodes_enabled(false, || new_rt(nested_fade_child_view, (120.0, 100.0), 1.0));
+    let on_f = with_spatial_nodes_enabled(true, || new_rt(nested_fade_child_view, (120.0, 100.0), 1.0));
+    assert!(on_f.instances.iter().all(|i| i.spatial_id() == 0));
+    assert_eq!(max_channel_diff(&render_cpu(&off_f, 120, 100), &render_cpu(&on_f, 120, 100)), 0);
+
+    fn blur_outer_scroll_view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("outer")
+            .size(140.0, 100.0)
+            .scroll(ScrollSpec::default())
+            .child(el().size(40.0, 20.0).shrink_by(0.0).blur(2.0).fill(rgb(0.8, 0.2, 0.2)))
+            .child(
+                col()
+                    .key("inner")
+                    .size(120.0, 60.0)
+                    .shrink_by(0.0)
+                    .scroll(ScrollSpec::default())
+                    .children((0..6).map(|i| el().size(120.0, 20.0).shrink_by(0.0).fill(palette(i)))),
+            )
+    }
+    let on_b = with_spatial_nodes_enabled(true, || new_rt(blur_outer_scroll_view, (140.0, 100.0), 1.0));
+    assert!(on_b.instances.iter().all(|i| i.spatial_id() == 0), "inner scroll must stay sid=0 when outer spills");
+}
+
+#[test]
+fn pure_scroll_syncs_sticky_index_and_paint_exact_y() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("vp")
+            .size(140.0, 100.0)
+            .scroll(ScrollSpec::default())
+            .child(el().size(140.0, 20.0).shrink_by(0.0).fill(rgb(0.1, 0.1, 0.2)))
+            .child(
+                col()
+                    .size(140.0, 200.0)
+                    .shrink_by(0.0)
+                    .child(el().key("hdr").size(140.0, 24.0).shrink_by(0.0).fill(rgb(0.95, 0.85, 0.15)).sticky_top(0.0))
+                    .child(el().size(140.0, 176.0).shrink_by(0.0).fill(rgb(0.2, 0.4, 0.5))),
+            )
+    }
+    let mut rt = with_spatial_nodes_enabled(true, || new_rt(view, (140.0, 100.0), 1.0));
+    let vp_id = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("vp")).unwrap().id;
+    let hdr_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("hdr")).unwrap();
+    let hits0 = rt.core().paint.spatial.fast_scroll_hits;
+
+    with_spatial_nodes_enabled(true, || {
+        set_scroll(&mut rt, "vp", None, Some(35.3));
+        let _ = rt.build();
+    });
+    assert_eq!(rt.core().paint.spatial.fast_scroll_hits, hits0 + 1);
+    assert_eq!(rt.core().scroll.scrolls[&vp_id].paint_exact_y, 35.3);
+    assert_eq!(rt.core().scroll.sticky_nodes.painted_for(&rt.core().scroll.stuck), Some(&[hdr_idx][..]));
+
+    with_spatial_nodes_enabled(true, || {
+        set_scroll(&mut rt, "vp", None, Some(10.0));
+        let _ = rt.build();
+    });
+    assert_eq!(rt.core().paint.spatial.fast_scroll_hits, hits0 + 2);
+    assert_eq!(rt.core().scroll.sticky_nodes.painted_for(&rt.core().scroll.stuck), Some(&[][..]));
+}

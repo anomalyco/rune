@@ -229,7 +229,7 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
             };
             let is_scroll_or_growth = n.scroll.is_some() || n.scroll_axes.x() || n.growth.is_some();
             let needs_cold_setup = origin_contain.is_some() || is_scroll_or_growth || self.tree.has_retained_layer || open_cache;
-            if self.paint.spatial.has_open() && !layers.is_empty() { self.spill_active_spatial(); }
+            if self.paint.spatial.has_open() && (!layers.is_empty() || ((spatial::has_nonzero_fade(fade) || spatial::has_nonzero_fade(own_child_fade)) && self.paint.spatial.has_soft_fade(self.paint.spatial.cur_sid()))) { self.spill_active_spatial(); }
             let pre_offset = (dx, dy, next_rigid);
             let mut next_cold_opt = if needs_cold_setup {
                 Some(self.setup_node_inh_cold(
@@ -242,7 +242,7 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
             let mut opened_spatial = self.paint.spatial.is_owner_of_top(i);
             if self.paint.spatial.frame_enabled && (self.tree.nodes[i].scroll.is_some() || self.tree.nodes[i].scroll_axes.x()) {
                 opened_spatial |= self.try_open_scroll_spatial_scope(super::spatial_scope::SpatialScrollArgs {
-                    i, s, r, presented_bottom_pt: p.rect.edges()[3], sc, anchor, anchor_to, turn_index,
+                    i, s, r, presented_bottom_pt: p.rect.edges()[3], sc, anchor, anchor_to, turn_index, snap_off,
                     has_own_turn: own_turn.is_some(), has_cover: cover.is_some(), has_origin_contain: origin_contain.is_some(),
                     in_cache, open_cache, skip_paint, is_flight, raised, loop_drawn, pinh, pcold_buf,
                     next_cold: next_cold_opt.as_mut(), layers: &*layers, pre_offset, dx: &mut dx, dy: &mut dy,

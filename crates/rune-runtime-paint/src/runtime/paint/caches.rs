@@ -388,6 +388,7 @@ impl PaintStateCachesExt for PaintState {
         if len == 0 {
             return;
         }
+        self.spatial.copy_kept_node_sids(i, o, len);
         let prev = self
             .keep
             .get()

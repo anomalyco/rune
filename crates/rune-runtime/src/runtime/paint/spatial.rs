@@ -8,7 +8,7 @@
 #![forbid(unsafe_code)]
 
 use std::hash::Hasher;
-use std::mem::size_of;
+use std::mem::{size_of, swap};
 
 use rune_el::runtime::rect::intersect;
 use rune_motion::NodeId;
@@ -63,31 +63,25 @@ thread_local! { static TEST_SPATIAL_NODES: std::cell::Cell<Option<bool>> = const
 /// recomputes `sticky::shift` without repainting the sticky subtree.
 #[derive(Clone, Copy, PartialEq)]
 #[doc(hidden)] pub struct SpatialSticky {
-    #[doc(hidden)] pub edge_y: Option<(StickyEdge, f32)>,
-    #[doc(hidden)] pub edge_x: Option<(StickyEdge, f32)>,
-    /// Resting `[top, bottom, left, right]` and containing box in parent spatial scope (points).
-    #[doc(hidden)] pub local_rect: [f32; 4],
-    #[doc(hidden)] pub local_box: [f32; 4],
-    #[doc(hidden)] pub band_y: [f32; 2],
-    #[doc(hidden)] pub band_x: [f32; 2],
-    #[doc(hidden)] pub vp_y_parent_sid: u16,
-    #[doc(hidden)] pub vp_x_parent_sid: u16,
+    #[doc(hidden)] pub edge_y: Option<(StickyEdge, f32)>, #[doc(hidden)] pub edge_x: Option<(StickyEdge, f32)>,
+    #[doc(hidden)] pub local_rect: [f32; 4], #[doc(hidden)] pub local_box: [f32; 4],
+    #[doc(hidden)] pub band_y: [f32; 2], #[doc(hidden)] pub band_x: [f32; 2],
+    #[doc(hidden)] pub vp_y_parent_sid: u16, #[doc(hidden)] pub vp_x_parent_sid: u16,
 }
 
 /// One node in the pre-order CPU spatial tree (slot `0` is always the identity sentinel).
 #[derive(Clone, Copy, PartialEq)]
 #[doc(hidden)] pub struct SpatialEntry {
     #[doc(hidden)] pub parent: u16, #[doc(hidden)] pub node_id: NodeId, #[doc(hidden)] pub node_idx: usize,
-    #[doc(hidden)] pub is_sticky: bool, #[doc(hidden)] pub has_scroll_y_state: bool,
+    #[doc(hidden)] pub is_sticky: bool, #[doc(hidden)] pub has_scroll_y_state: bool, #[doc(hidden)] pub pixel_locked_y: bool,
     #[doc(hidden)] pub scroll_axes: [bool; 2], #[doc(hidden)] pub anc_scroll: [bool; 2],
     #[doc(hidden)] pub has_edge_fade: bool, #[doc(hidden)] pub has_soft_fade: bool,
     #[doc(hidden)] pub has_potential_fade: bool, #[doc(hidden)] pub has_active_growth: bool,
     #[doc(hidden)] pub snap_int: [bool; 2], #[doc(hidden)] pub max_chain_depth: u8,
-    /// Relative translation `[dx, dy]` (points, `f64`) and snap-phase/glide residual (px, `f64`).
-    #[doc(hidden)] pub offset_pt: [f64; 2], #[doc(hidden)] pub snap_phase_px: [f64; 2],
+    /// Relative translation `[dx, dy]` (points, `f64`), snap phase (px, `f64`), and rigid glide corr (px, `f32`).
+    #[doc(hidden)] pub offset_pt: [f64; 2], #[doc(hidden)] pub snap_phase_px: [f64; 2], #[doc(hidden)] pub rigid_corr_px: [f32; 2],
     #[doc(hidden)] pub local_clip_px: [f32; 4], #[doc(hidden)] pub own_bounds_px: [f32; 4],
     #[doc(hidden)] pub authored_fade_pt: [f32; 4],
-    /// Inherited outer and resolved `(widths, origins)` fades in parent local device pixels.
     #[doc(hidden)] pub outer_fade: ([f32; 4], [f32; 4]), #[doc(hidden)] pub fade: ([f32; 4], [f32; 4]),
     #[doc(hidden)] pub round_clip: Option<([f32; 4], [f32; 4])>,
     #[doc(hidden)] pub presented_bottom_pt: f32, #[doc(hidden)] pub opacity: f32, #[doc(hidden)] pub flags: u32,
@@ -98,51 +92,44 @@ thread_local! { static TEST_SPATIAL_NODES: std::cell::Cell<Option<bool>> = const
 impl SpatialEntry {
     #[doc(hidden)] pub const IDENTITY: Self = Self {
         parent: 0, node_id: NodeId(0), node_idx: 0, is_sticky: false, scroll_axes: [false; 2],
-        has_scroll_y_state: false, anc_scroll: [false; 2], has_edge_fade: false,
+        has_scroll_y_state: false, pixel_locked_y: false, anc_scroll: [false; 2], has_edge_fade: false,
         has_soft_fade: false, has_potential_fade: false, has_active_growth: false,
         snap_int: [true; 2], max_chain_depth: 0, offset_pt: [0.0; 2], snap_phase_px: [0.0; 2],
-        local_clip_px: NO_CLIP, own_bounds_px: NO_CLIP, authored_fade_pt: [0.0; 4],
-        outer_fade: ([0.0; 4], NO_CLIP), fade: ([0.0; 4], NO_CLIP), round_clip: None,
-        presented_bottom_pt: 0.0, opacity: 1.0, flags: 0, populated_local_rect: [0.0; 4],
-        cull_local_rect: [0.0; 4], sticky: None,
+        rigid_corr_px: [0.0; 2], local_clip_px: NO_CLIP, own_bounds_px: NO_CLIP,
+        authored_fade_pt: [0.0; 4], outer_fade: ([0.0; 4], NO_CLIP), fade: ([0.0; 4], NO_CLIP),
+        round_clip: None, presented_bottom_pt: 0.0, opacity: 1.0, flags: 0,
+        populated_local_rect: [0.0; 4], cull_local_rect: [0.0; 4], sticky: None,
     };
 }
 
 /// Snapshot of non-scroll paint inputs validating the pure-scroll fast path.
 #[derive(Clone, Copy, PartialEq)]
 #[doc(hidden)] pub struct SpatialPureScrollStamp {
-    #[doc(hidden)] pub idle_base: IdlePaintStamp,
-    #[doc(hidden)] pub vp: [f32; 4],
-    #[doc(hidden)] pub scale: f32,
-    #[doc(hidden)] pub non_spatial_scroll_mix: u64,
-    #[doc(hidden)] pub scroll_count: usize,
-    #[doc(hidden)] pub virtual_count: usize,
+    #[doc(hidden)] pub idle_base: IdlePaintStamp, #[doc(hidden)] pub vp: [f32; 4], #[doc(hidden)] pub scale: f32,
+    #[doc(hidden)] pub non_spatial_scroll_mix: u64, #[doc(hidden)] pub scroll_count: usize, #[doc(hidden)] pub virtual_count: usize,
 }
 
 #[derive(Clone, Copy, Default)]
-struct FlattenSlot { off_pt: [f64; 2], phase_px: [f64; 2], vis_win: [f32; 4], fade_parent: u16 }
+struct FlattenSlot { off_pt: [f64; 2], phase_px: [f64; 2], vis_win: [f32; 4], fade_parent: u16, snap_int_y: bool }
 
 /// Per-frame CPU spatial hierarchy and flattened GPU/CPU [`SpatialNode`] uniform table.
 #[derive(Default)]
 #[doc(hidden)] pub struct SpatialTree {
     #[doc(hidden)] pub nodes: Vec<SpatialNode>, #[doc(hidden)] pub entries: Vec<SpatialEntry>,
-    /// Open `(owner_node_idx, sid)` scopes during `build()`.
     #[doc(hidden)] pub active_stack: Vec<(usize, u16)>, #[doc(hidden)] pub prev_scopes: Vec<(NodeId, [f32; 4])>,
+    #[doc(hidden)] pub prev_node_sid: Vec<u16>, #[doc(hidden)] pub cur_node_sid: Vec<u16>,
     #[doc(hidden)] pub spilled_nodes: Vec<NodeId>, #[doc(hidden)] pub spilled_gen: u64,
     #[doc(hidden)] pub frame_vp: [f32; 4], #[doc(hidden)] pub frame_enabled: bool,
-    #[doc(hidden)] pub needs_retry: bool, #[doc(hidden)] pub retry_count: u8,
+    #[doc(hidden)] pub prev_had_spatial: bool, #[doc(hidden)] pub needs_retry: bool, #[doc(hidden)] pub retry_count: u8,
     #[doc(hidden)] pub pure_scroll_stamp: Option<SpatialPureScrollStamp>,
-    scratch: Vec<FlattenSlot>,
-    content_hash: u64,
-    #[cfg(any(test, feature = "test-helpers"))]
-    #[doc(hidden)] pub fast_scroll_hits: u64,
-    #[cfg(any(test, feature = "test-helpers"))]
-    #[doc(hidden)] pub full_builds: u64,
+    scratch: Vec<FlattenSlot>, content_hash: u64,
+    #[cfg(any(test, feature = "test-helpers"))] #[doc(hidden)] pub fast_scroll_hits: u64,
+    #[cfg(any(test, feature = "test-helpers"))] #[doc(hidden)] pub full_builds: u64,
 }
 
 impl SpatialTree {
     #[inline(always)] #[doc(hidden)] pub fn nodes(&self) -> &[SpatialNode] { if self.nodes.len() > 1 { &self.nodes } else { &[] } }
-    #[inline(always)] #[doc(hidden)] pub fn is_empty(&self) -> bool { self.nodes.is_empty() && self.entries.is_empty() && self.active_stack.is_empty() }
+    #[inline(always)] #[doc(hidden)] pub fn is_empty(&self) -> bool { self.nodes.is_empty() && self.entries.is_empty() && self.active_stack.is_empty() && self.cur_node_sid.is_empty() }
     #[inline(always)] #[doc(hidden)] pub fn is_active(&self) -> bool { self.nodes.len() > 1 }
     #[inline(always)] #[doc(hidden)] pub fn is_active_entries(&self) -> bool { self.entries.len() > 1 }
     #[inline(always)] #[doc(hidden)] pub fn has_open(&self) -> bool { !self.active_stack.is_empty() }
@@ -153,6 +140,7 @@ impl SpatialTree {
     #[inline(always)] #[doc(hidden)] pub fn is_spilled(&self, id: NodeId) -> bool { self.spilled_nodes.contains(&id) }
     #[inline(always)] #[doc(hidden)] pub fn content_hash(&self) -> u64 { if self.nodes.len() > 1 { self.content_hash } else { 0 } }
     #[inline(always)] #[doc(hidden)] pub fn has_soft_fade(&self, sid: u16) -> bool { self.entries.get(usize::from(sid)).is_some_and(|e| e.has_soft_fade) }
+    #[inline(always)] #[doc(hidden)] pub fn prev_sid_of(&self, o: usize) -> u16 { self.prev_node_sid.get(o).copied().unwrap_or(0) }
 
     #[inline(always)] #[doc(hidden)] pub fn active_cull_vp(&self, default_vp: [f32; 4]) -> [f32; 4] {
         self.active_stack.last().and_then(|&(_, s)| self.entries.get(usize::from(s))).map_or(default_vp, |e| e.cull_local_rect)
@@ -162,12 +150,29 @@ impl SpatialTree {
         self.active_stack.iter().rev().find_map(|&(o, s)| (o == vp_idx).then(|| self.entries[usize::from(s)].parent))
     }
 
-    /// Whether `PaintKeep` may reuse `node_idx` under the current spatial scope without stale
-    /// `spatial_id` tags or missing children after a shifted local cull window.
-    #[inline(always)] #[doc(hidden)] pub fn can_reuse_keep(&self, node_idx: usize) -> bool {
-        let Some(&(owner, sid)) = self.active_stack.last() else { return true; };
-        if owner == node_idx { return false; }
-        match (self.entries.get(usize::from(sid)), self.prev_scopes.get(usize::from(sid))) {
+    /// Lazily records node `i`'s emitting `spatial_id` (`0 B` when no node uses a non-zero `sid`).
+    #[inline(always)] #[doc(hidden)] pub fn record_node_sid(&mut self, i: usize, n_nodes: usize, sid: u16) {
+        if sid != 0 || !self.cur_node_sid.is_empty() {
+            if self.cur_node_sid.len() < n_nodes { self.cur_node_sid.resize(n_nodes, 0); }
+            if let Some(slot) = self.cur_node_sid.get_mut(i) { *slot = sid; }
+        }
+    }
+
+    /// Propagates prior-frame node `spatial_id`s across a `PaintKeep` subtree/sibling copy.
+    #[inline(always)] #[doc(hidden)] pub fn copy_kept_node_sids(&mut self, i: usize, o: usize, len: usize) {
+        if len == 0 || (!self.prev_had_spatial && self.cur_node_sid.is_empty()) { return; }
+        if self.cur_node_sid.len() < i + len { self.cur_node_sid.resize(i + len, 0); }
+        for d in 0..len { self.cur_node_sid[i + d] = self.prev_node_sid.get(o + d).copied().unwrap_or(0); }
+    }
+
+    /// Whether `PaintKeep` may reuse old node `o` at `node_idx` under the current spatial scope
+    /// without stale `spatial_id` tags or missing children after a shifted local cull window.
+    #[inline(always)] #[doc(hidden)] pub fn can_reuse_keep_node(&self, node_idx: usize, o: usize) -> bool {
+        let cur_sid = self.cur_sid();
+        if cur_sid == 0 && !self.prev_had_spatial { return true; }
+        if self.is_owner_of_top(node_idx) || self.prev_sid_of(o) != cur_sid { return false; }
+        if cur_sid == 0 { return true; }
+        match (self.entries.get(usize::from(cur_sid)), self.prev_scopes.get(usize::from(cur_sid))) {
             (Some(e), Some(&(pid, pc))) => pid == e.node_id && pc.map(f32::to_bits) == e.cull_local_rect.map(f32::to_bits),
             _ => false,
         }
@@ -177,13 +182,14 @@ impl SpatialTree {
     #[doc(hidden)] pub fn begin_pass(&mut self, retry: bool, vp: [f32; 4], nodes_gen: u64, allow: bool) {
         self.prev_scopes.clear();
         if !retry {
-            self.retry_count = 0;
-            if self.entries.len() > 1 {
+            (self.retry_count, self.prev_had_spatial) = (0, self.entries.len() > 1);
+            if self.prev_had_spatial {
                 self.prev_scopes.extend(self.entries.iter().map(|e| (e.node_id, e.cull_local_rect)));
-            }
+                swap(&mut self.prev_node_sid, &mut self.cur_node_sid);
+            } else { self.prev_node_sid.clear(); }
             if self.spilled_gen != nodes_gen { self.spilled_nodes.clear(); self.spilled_gen = nodes_gen; }
         }
-        self.nodes.clear(); self.entries.clear(); self.active_stack.clear(); self.scratch.clear();
+        self.cur_node_sid.clear(); self.nodes.clear(); self.entries.clear(); self.active_stack.clear(); self.scratch.clear();
         (self.frame_vp, self.frame_enabled, self.needs_retry, self.pure_scroll_stamp, self.content_hash) = (vp, allow, false, None, 0);
     }
 
@@ -202,7 +208,7 @@ impl SpatialTree {
 
     #[doc(hidden)] pub fn clear(&mut self) {
         self.begin_pass(true, [0.0; 4], self.spilled_gen, false);
-        self.retry_count = 0;
+        self.prev_node_sid.clear(); self.prev_had_spatial = false; self.retry_count = 0;
     }
 
     /// Appends `entry` (lazily seeding slot `0`), flattens it against its parent, and records its
@@ -211,7 +217,7 @@ impl SpatialTree {
         if self.entries.is_empty() {
             self.entries.push(SpatialEntry::IDENTITY);
             self.nodes.push(SpatialNode::IDENTITY);
-            self.scratch.push(FlattenSlot { vis_win: self.frame_vp, ..FlattenSlot::default() });
+            self.scratch.push(FlattenSlot { vis_win: self.frame_vp, snap_int_y: true, ..FlattenSlot::default() });
         }
         let sid = self.entries.len();
         if sid >= MAX_SPATIAL_NODES { return None; }
@@ -220,9 +226,8 @@ impl SpatialTree {
         entry.parent = p_idx as u16;
         entry.anc_scroll = [parent.anc_scroll[0] || entry.scroll_axes[0], parent.anc_scroll[1] || entry.scroll_axes[1]];
         if entry.is_sticky {
-            entry.has_soft_fade = parent.has_soft_fade;
-            entry.has_potential_fade = parent.has_potential_fade;
-            entry.max_chain_depth = parent.max_chain_depth;
+            (entry.has_soft_fade, entry.has_potential_fade, entry.max_chain_depth) =
+                (parent.has_soft_fade, parent.has_potential_fade, parent.max_chain_depth);
         } else {
             let own_soft = has_nonzero_fade(entry.fade.0) || entry.has_edge_fade;
             entry.has_soft_fade = parent.has_soft_fade || own_soft;
@@ -232,9 +237,7 @@ impl SpatialTree {
                 else { parent.max_chain_depth };
             if entry.max_chain_depth > MAX_FADE_CHAIN_DEPTH { return None; }
         }
-        self.entries.push(entry);
-        self.nodes.push(SpatialNode::IDENTITY);
-        self.scratch.push(FlattenSlot::default());
+        self.entries.push(entry); self.nodes.push(SpatialNode::IDENTITY); self.scratch.push(FlattenSlot::default());
         self.flatten_one(sid, scale);
         let vw = self.scratch[sid].vis_win;
         let (pop, cull) = if vw[2] > vw[0] && vw[3] > vw[1] {
@@ -245,16 +248,13 @@ impl SpatialTree {
             let pop = [vw[0] - off[0] - px, vw[1] - off[1] - py, vw[2] - off[0] + px, vw[3] - off[1] + py];
             (pop, [pop[0] - mx, pop[1] - my, pop[2] + mx, pop[3] + my])
         } else { ([0.0; 4], [0.0; 4]) };
-        self.entries[sid].populated_local_rect = pop;
-        self.entries[sid].cull_local_rect = cull;
+        (self.entries[sid].populated_local_rect, self.entries[sid].cull_local_rect) = (pop, cull);
         Some(sid as u16)
     }
 
     fn prepare_flatten(&mut self, len: usize, vp: [f32; 4]) {
-        self.nodes.resize(len, SpatialNode::IDENTITY);
-        self.scratch.resize(len, FlattenSlot::default());
-        self.nodes[0] = SpatialNode::IDENTITY;
-        self.scratch[0] = FlattenSlot { vis_win: vp, ..FlattenSlot::default() };
+        self.nodes.resize(len, SpatialNode::IDENTITY); self.scratch.resize(len, FlattenSlot::default());
+        self.nodes[0] = SpatialNode::IDENTITY; self.scratch[0] = FlattenSlot { vis_win: vp, snap_int_y: true, ..FlattenSlot::default() };
     }
 
     /// Walks `entries` in pre-order (slot `0` = identity), updating flattened `SpatialNode`s.
@@ -298,9 +298,13 @@ impl SpatialTree {
         }
         let e = self.entries[sid];
         let w_pt = [p_slot.off_pt[0] + e.offset_pt[0], p_slot.off_pt[1] + e.offset_pt[1]];
-        let w_phase = [p_slot.phase_px[0] + e.snap_phase_px[0], p_slot.phase_px[1] + e.snap_phase_px[1]];
+        let mut w_phase = [p_slot.phase_px[0] + e.snap_phase_px[0], p_slot.phase_px[1] + e.snap_phase_px[1]];
         let s = f64::from(scale);
-        let offset = [snap_offset_px(w_pt[0] * s + w_phase[0], e.snap_int[0]), snap_offset_px(w_pt[1] * s + w_phase[1], e.snap_int[1])];
+        // Pixel-locked nested scrollports rebase onto their parent's snapped pixel (`finish/cold.rs`).
+        if !e.is_sticky && p_idx != 0 && e.snap_int[1] && e.pixel_locked_y && p_slot.snap_int_y {
+            w_phase[1] += f64::from(p_node.offset[1]) - (p_slot.off_pt[1] * s + p_slot.phase_px[1]);
+        }
+        let offset = [snap_offset_px(w_pt[0] * s + w_phase[0], e.rigid_corr_px[0], e.snap_int[0]), snap_offset_px(w_pt[1] * s + w_phase[1], e.rigid_corr_px[1], e.snap_int[1])];
         let p_has_fade = p_node.fade != [0; 4];
         let p_chain = if p_has_fade { p_idx as u16 } else { p_slot.fade_parent };
         let (clip, fade, fp) = if e.is_sticky {
@@ -323,10 +327,8 @@ impl SpatialTree {
             offset, opacity: (p_node.opacity * e.opacity).clamp(0.0, 1.0),
             meta: (e.flags & SPATIAL_FLAG_EXEMPT_FADE) | (u32::from(fp) << 8), clip, fade,
         };
-        node.meta = node.effective_meta();
-        let vis_win = intersect(p_slot.vis_win, clip);
-        self.nodes[sid] = node;
-        self.scratch[sid] = FlattenSlot { off_pt: w_pt, phase_px: w_phase, vis_win, fade_parent: fp };
+        node.meta = node.effective_meta(); self.nodes[sid] = node;
+        self.scratch[sid] = FlattenSlot { off_pt: w_pt, phase_px: w_phase, vis_win: intersect(p_slot.vis_win, clip), fade_parent: fp, snap_int_y: e.snap_int[1] };
     }
 
     fn recompute_hash(&mut self, len: usize) {
@@ -339,8 +341,8 @@ impl SpatialTree {
     /// Heap bytes retained across all vectors in this tree (`0` when unused).
     #[inline] #[doc(hidden)] pub fn heap_bytes(&self) -> usize {
         #[inline(always)] fn vb<T>(v: &Vec<T>) -> usize { v.capacity().saturating_mul(size_of::<T>()) }
-        vb(&self.nodes) + vb(&self.entries) + vb(&self.active_stack)
-            + vb(&self.prev_scopes) + vb(&self.spilled_nodes) + vb(&self.scratch)
+        vb(&self.nodes) + vb(&self.entries) + vb(&self.active_stack) + vb(&self.prev_scopes)
+            + vb(&self.prev_node_sid) + vb(&self.cur_node_sid) + vb(&self.spilled_nodes) + vb(&self.scratch)
     }
 
     /// Trims transient scratch buffers on rest while keeping live `nodes` / `entries` intact.
@@ -351,12 +353,13 @@ impl SpatialTree {
         }
         (self.active_stack, self.scratch) = (Vec::new(), Vec::new());
         if idle_rest {
-            self.prev_scopes = Vec::new();
+            (self.prev_scopes, self.prev_node_sid) = (Vec::new(), Vec::new());
             if self.spilled_nodes.is_empty() { self.spilled_nodes = Vec::new(); } else { self.spilled_nodes.shrink_to_fit(); }
-            self.nodes.shrink_to_fit(); self.entries.shrink_to_fit();
+            self.nodes.shrink_to_fit(); self.entries.shrink_to_fit(); self.cur_node_sid.shrink_to_fit();
         } else {
             shrink_live_vec(&mut self.nodes, 8, false); shrink_live_vec(&mut self.entries, 8, false);
-            shrink_live_vec(&mut self.prev_scopes, 8, false);
+            shrink_live_vec(&mut self.prev_scopes, 8, false); shrink_live_vec(&mut self.prev_node_sid, 64, false);
+            shrink_live_vec(&mut self.cur_node_sid, 64, false);
         }
     }
 
@@ -383,9 +386,9 @@ fn eval_sticky(st: &SpatialSticky, p_off_pt: [f64; 2], slots: &[FlattenSlot]) ->
     (f[0].to_bits() | f[1].to_bits() | f[2].to_bits() | f[3].to_bits()) != 0
 }
 
-#[inline(always)] fn snap_offset_px(raw_px: f64, snap_int: bool) -> f32 {
+#[inline(always)] fn snap_offset_px(raw_px: f64, rigid_corr: f32, snap_int: bool) -> f32 {
     let q = quantize_px_f64(raw_px);
-    if snap_int { round(q) + 0.0 } else { q + 0.0 }
+    (if snap_int { round(q) } else { q + rigid_corr }) + 0.0
 }
 
 #[inline(always)] fn translate_clip(clip: [f32; 4], offset: [f32; 2]) -> [f32; 4] {
