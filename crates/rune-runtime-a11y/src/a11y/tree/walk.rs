@@ -10,7 +10,7 @@ use super::{Found, ROOT, Slot, Walk, WalkFlags, element_id, hash_str, link_id, m
 
 mod build;
 use build::{item_set_size, virtual_container_set_size, virtual_row_index};
-pub(crate) use build::build_announcer_node;
+pub(crate) use build::{build_announcer_node, build_with_scratch};
 #[doc(hidden)] pub use build::{build, build_with_deferred, build_with_reuse, virtual_set_pos};
 use crate::runtime::Node;
 use crate::runtime::semantic::SemanticView;

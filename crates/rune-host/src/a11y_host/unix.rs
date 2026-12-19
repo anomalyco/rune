@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use rune_a11y::Rect;
 use rune_a11y::linux::PendingMessages;
-use rune_runtime::a11y::batch::A11yCommitBatch;
+use rune_runtime::a11y::batch::{A11yCommitBatch, RecycledBatchBufs};
 
 use super::worker::{QueuedBatch, UrgentA11yOp, WorkerTarget};
 use crate::a11y::{Actions, Activation, Deactivation};
@@ -108,7 +108,17 @@ impl WorkerTarget for UnixWorkerTarget {
         }
     }
 
-    fn apply_batch(&mut self, mut queued: QueuedBatch, shutting_down: &AtomicBool) {
+    fn apply_batch(&mut self, queued: QueuedBatch, shutting_down: &AtomicBool) {
+        let mut scratch = RecycledBatchBufs::default();
+        self.apply_batch_recycling(queued, &mut scratch, shutting_down);
+    }
+
+    fn apply_batch_recycling(
+        &mut self,
+        mut queued: QueuedBatch,
+        recycle: &mut RecycledBatchBufs,
+        shutting_down: &AtomicBool,
+    ) {
         if shutting_down.load(Ordering::Acquire) {
             return;
         }
@@ -122,7 +132,9 @@ impl WorkerTarget for UnixWorkerTarget {
                 adapter: &mut adapter,
                 pending: None,
             };
-            let outcome = queued.batch.commit_to_target(&mut self.tree, &mut commit, None);
+            let outcome = queued
+                .batch
+                .commit_to_target_recycling(&mut self.tree, &mut commit, None, Some(recycle));
             (commit.pending, !outcome.committed_deferred_ids.is_empty())
         };
         // Outer `self.inner` mutex is dropped strictly before `WakeSender::try_send`.

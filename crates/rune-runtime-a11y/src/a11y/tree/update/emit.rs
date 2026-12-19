@@ -5,10 +5,11 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
-use rune_a11y::{Affine, Node as AkNode, NodeId as AkId, Rect as AkRect, Role};
+use rune_a11y::{Action, Affine, Node as AkNode, NodeId as AkId, Rect as AkRect, Role};
 use rune_core::fx::{FxHashMap, FxHashSet};
 use rune_runtime::a11y::batch::{
-    A11yCommitBatch, BatchNode, DeferredReconcile, DeferredTextPayload, NO_DEFERRED_TEXT,
+    A11yCommitBatch, BatchGeomPatch, BatchNode, DeferredReconcile, DeferredTextPayload,
+    NO_DEFERRED_TEXT, RecycledBatchBufs,
 };
 
 use super::super::{
@@ -31,6 +32,7 @@ pub(crate) struct SentSlotMeta {
     pub(crate) role: Role,
     pub(crate) size_of_set: Option<usize>,
     pub(crate) has_lbox: bool,
+    pub(crate) focus_action: bool,
     pub(crate) elem_kids_print: u64,
     pub(crate) elem_kids_count: u32,
     pub(crate) bounds: Option<AkRect>,
@@ -55,6 +57,7 @@ impl SentSlotMeta {
             role: node.role(),
             size_of_set: node.size_of_set(),
             has_lbox,
+            focus_action: node.supports_action(Action::Focus),
             elem_kids_print,
             elem_kids_count,
             bounds: node.bounds(),
@@ -122,6 +125,7 @@ fn is_sticky_elem(found: WalkView<'_>, i: usize) -> bool {
     !found.sticky_nodes.is_empty() && found.sticky_nodes.iter().any(|&(si, _)| si == i)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_full_batch(
     m: &mut MirrorState,
     view_nodes: &[Node],
@@ -130,6 +134,7 @@ pub(super) fn build_full_batch(
     deferred_texts: Vec<Option<DeferredTextPayload>>,
     pass: u32,
     heap_bytes: Option<Arc<AtomicUsize>>,
+    bufs: &mut RecycledBatchBufs,
 ) -> A11yCommitBatch {
     m.top_count = 0;
     m.sub_prints.clear();
@@ -145,7 +150,7 @@ pub(super) fn build_full_batch(
             m.live_sigs.insert(s.id.0, sig);
         }
     }
-    let mut batch_nodes = Vec::with_capacity(nodes.len());
+    let mut batch_nodes = bufs.take_nodes(nodes.len());
     for b in nodes {
         if is_top_sent_id(b.id.0) && m.sent_top_ids.insert(b.id.0) {
             m.top_count += 1;
@@ -204,13 +209,17 @@ pub(super) fn build_delta_batch(
     prev_slots: &[Slot],
     root_changed: bool,
     nodes: Vec<walk::BuiltNode>,
+    geom_patches: Vec<BatchGeomPatch>,
+    sticky_geom_patches: &[u32],
     defer_candidates: &[bool],
     deferred_texts: Vec<Option<DeferredTextPayload>>,
     kept_boxes: &[AkId],
     sub_stack: &mut Vec<u64>,
+    live_slots: &mut FxHashSet<u64>,
     pass: u32,
     heap_bytes: Option<Arc<AtomicUsize>>,
     deferred_reconcile: Option<Arc<DeferredReconcile>>,
+    bufs: &mut RecycledBatchBufs,
 ) -> (A11yCommitBatch, bool) {
     let prev_sent_len = m.sent_prints.len();
     let mut prev_top_count = m.top_count;
@@ -235,7 +244,7 @@ pub(super) fn build_delta_batch(
     sub_stack.clear();
     let mut tooltip_rebuilt = false;
     let mut had_defer_candidates = false;
-    let mut batch_nodes = Vec::with_capacity(nodes.len());
+    let mut batch_nodes = bufs.take_nodes(nodes.len());
     for (idx, b) in nodes.into_iter().enumerate() {
         if b.id == TOOLTIP {
             tooltip_rebuilt = true;
@@ -308,6 +317,17 @@ pub(super) fn build_delta_batch(
             deferred_idx: b.deferred_idx,
         });
     }
+    for p in &geom_patches {
+        m.sent_prints.insert(p.id, p.print);
+        if let Some(meta) = m.sent_slot_meta.get_mut(&p.id.0) {
+            meta.bounds = p.bounds;
+            meta.transform = p.transform;
+        }
+    }
+    for &idx in sticky_geom_patches {
+        let p = geom_patches[idx as usize];
+        m.sticky_geom.insert(p.id.0, (p.bounds, p.transform));
+    }
     if !sub_stack.is_empty() {
         let mut written_subs: FxHashSet<u64> = FxHashSet::default();
         for bn in &batch_nodes {
@@ -344,7 +364,9 @@ pub(super) fn build_delta_batch(
     }
     if kept_top < prev_top_count {
         let mut remaining = prev_top_count - kept_top;
-        let live_slots: FxHashSet<u64> = found.slots.iter().map(|s| s.id.0).collect();
+        live_slots.clear();
+        live_slots.reserve(found.slots.len());
+        live_slots.extend(found.slots.iter().map(|s| s.id.0));
         let mut cur = 0usize;
         for ps in prev_slots {
             if found.slots.get(cur).is_some_and(|s| s.id == ps.id) {
@@ -387,6 +409,7 @@ pub(super) fn build_delta_batch(
                 }
             }
         }
+        live_slots.clear();
     }
     if found.sticky_nodes.is_empty() && !m.sticky_geom.is_empty() {
         m.sticky_geom.clear();
@@ -398,6 +421,7 @@ pub(super) fn build_delta_batch(
         focus: found.focus,
         pass,
         nodes: batch_nodes,
+        geom_patches,
         deferred_texts,
         kept_boxes: kept_boxes.to_vec(),
         removed_top_ids,

@@ -189,6 +189,7 @@ fn delta_batch(node_count: usize) -> QueuedBatch {
             focus: NodeId(1),
             pass: 1,
             nodes,
+            geom_patches: Vec::new(),
             deferred_texts: Vec::new(),
             kept_boxes: Vec::new(),
             removed_top_ids: Vec::new(),
@@ -616,6 +617,7 @@ fn deferred_bounds_commit_reconciles_sent_prints_so_return_to_prior_fingerprint_
             defer_if_bounds_only: true,
             deferred_idx: NO_DEFERRED_TEXT,
         }],
+        geom_patches: Vec::new(),
         deferred_texts: Vec::new(),
         kept_boxes: Vec::new(),
         removed_top_ids: Vec::new(),
@@ -788,3 +790,6 @@ fn worker_preserves_host_focus_across_urgent_queue_overflow() {
     assert!(events.contains(&Event::UrgentFocus(1000 + (overflow - 1) as u64)));
     assert!(worker.shutdown());
 }
+
+#[path = "worker_recycle_tests.rs"]
+mod recycle_tests;

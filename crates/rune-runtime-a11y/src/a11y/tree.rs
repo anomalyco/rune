@@ -23,6 +23,7 @@ use crate::a11y_ext::{SemanticHostA11yExt, SemanticViewA11yExt};
 use crate::runtime::semantic::{SemanticHost, SemanticView};
 
 #[doc(hidden)] pub mod cache;
+#[doc(hidden)] pub mod scratch;
 #[doc(hidden)] pub mod scroll;
 #[doc(hidden)] pub mod stamp;
 #[doc(hidden)] pub mod update;
@@ -37,7 +38,7 @@ use stamp::{Stamp, StampKey};
 #[doc(hidden)] pub use scroll::is_transform_container;
 #[doc(hidden)]
 pub use update::TreeCommitTarget;
-#[doc(hidden)] pub use update::{BoundsMode, prepare_batch, sync_in_place, update_with_revision};
+#[doc(hidden)] pub use update::{BoundsMode, prepare_batch, prepare_batch_with_bufs, sync_in_place, update_with_revision};
 #[doc(hidden)] pub use walk::virtual_set_pos;
 #[doc(hidden)] pub use walk::own_content_print;
 
@@ -210,6 +211,7 @@ pub(super) fn remove_sent_subtree(
     changed_scratch: Vec<bool>,
     kept_boxes_scratch: Vec<AkId>,
     sub_stack: Vec<u64>,
+    #[doc(hidden)] pub build_scratch: scratch::BuildScratch,
     gauge: cache::A11yGauge,
     #[cfg(any(test, feature = "test-helpers"))]
     last_stats: cache::A11yWalkStats,
@@ -283,9 +285,12 @@ impl A11yTree {
         if release_scratch {
             self.cache.rest();
             self.key_index.rest();
+            self.build_scratch.rest();
         } else {
+            let (s_len, k_len) = { let v = self.cache.as_view(); (v.slots.len(), v.kids.len()) };
             self.cache.shrink_oversized();
             self.key_index.shrink_oversized(self.cache.prev_nodes_len(), self.cache.prev_nodes_gen());
+            self.build_scratch.shrink_oversized(s_len, k_len);
         }
         let cs = if release_scratch { 0 } else { spr };
         self.changed_scratch.clear(); if self.changed_scratch.capacity() > cs.max(64) { self.changed_scratch.shrink_to(cs); }
@@ -295,6 +300,7 @@ impl A11yTree {
 
     #[doc(hidden)] pub fn is_oversized(&self) -> bool {
         let (n_len, n_gen) = (self.cache.prev_nodes_len(), self.cache.prev_nodes_gen());
+        let (s_len, k_len) = { let v = self.cache.as_view(); (v.slots.len(), v.kids.len()) };
         cache::is_hash_oversized(self.sent_prints.capacity(), self.sent_prints.len(), 64)
             || cache::is_hash_oversized(self.sent_top_ids.capacity(), self.sent_top_ids.len(), 64)
             || cache::is_hash_oversized(self.sent_sub_children.capacity(), self.sent_sub_children.len(), 16)
@@ -302,6 +308,7 @@ impl A11yTree {
             || cache::is_hash_oversized(self.sent_text_hashes.capacity(), self.sent_text_hashes.len(), 8)
             || self.cache.is_oversized()
             || self.key_index.is_oversized(n_len, n_gen)
+            || self.build_scratch.is_oversized(s_len, k_len)
     }
 
     /// Reclaims oversized canonical tree, `WalkCache`, and `KeyIndexCache` buffers with 2x
@@ -309,6 +316,7 @@ impl A11yTree {
     /// oversized transient scratch to `target_cap` when `idle` (zero-release runs only in `rest`).
     #[doc(hidden)] pub fn shrink_if_oversized(&mut self, idle: bool) {
         if self.is_oversized() { self.shrink_buffers(false); } else if idle { self.cache.release_oversized_scratch(); }
+        self.build_scratch.trim_text_out();
     }
 
     #[doc(hidden)] pub fn rest(&mut self) { self.shrink_buffers(true); self.sync_gauge(); }
@@ -338,7 +346,7 @@ impl A11yTree {
             + self.kept_boxes_scratch.capacity() * std::mem::size_of::<AkId>()
             + self.sub_stack.capacity() * std::mem::size_of::<u64>()
             + self.name.capacity();
-        shared_bytes + own + self.cache.heap_bytes() + self.key_index.heap_bytes()
+        shared_bytes + own + self.cache.heap_bytes() + self.key_index.heap_bytes() + self.build_scratch.heap_bytes()
     }
 
     #[doc(hidden)] pub fn is_live_muted(&self, id: AkId) -> bool {

@@ -334,12 +334,18 @@ impl Adapter {
         if !self.worker.try_begin(rt.a11y_urgent()) {
             return;
         }
-        if let Some(prepared) = self.link.prepare_batch_paced(
+        let mut recycled = self.worker.take_recycled();
+        let prepared = self.link.prepare_batch_paced(
             rt,
             &mut self.throttle,
             &mut self.last_sync_dur,
             crate::time::now,
-        ) {
+            &mut recycled,
+        );
+        if !recycled.is_empty() {
+            self.worker.return_recycled(recycled);
+        }
+        if let Some(prepared) = prepared {
             self.dispatch_prepared(prepared, rt);
         } else {
             #[cfg(target_os = "windows")]
@@ -380,7 +386,12 @@ impl Adapter {
         }
         self.throttle.reset();
         let sync_start = crate::time::now();
-        if let Some(prepared) = self.link.prepare_batch(rt) {
+        let mut recycled = self.worker.take_recycled();
+        let prepared = self.link.prepare_batch_with_bufs(rt, &mut recycled);
+        if !recycled.is_empty() {
+            self.worker.return_recycled(recycled);
+        }
+        if let Some(prepared) = prepared {
             self.dispatch_prepared(prepared, rt);
             self.last_sync_dur = crate::time::now().saturating_duration_since(sync_start);
         } else {

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rune_a11y::windows::{CommitHandle, QueuedEvents};
-use rune_runtime::a11y::batch::A11yCommitBatch;
+use rune_runtime::a11y::batch::{A11yCommitBatch, RecycledBatchBufs};
 
 use super::super::worker::{QueuedBatch, UrgentA11yOp, WorkerTarget};
 use super::{HostFocus, RootWinEventState, SharedState, emit_win_events_unlocked};
@@ -197,7 +197,17 @@ impl WorkerTarget for WinWorkerTarget {
         }
     }
 
-    fn apply_batch(&mut self, mut queued: QueuedBatch, shutting_down: &AtomicBool) {
+    fn apply_batch(&mut self, queued: QueuedBatch, shutting_down: &AtomicBool) {
+        let mut scratch = RecycledBatchBufs::default();
+        self.apply_batch_recycling(queued, &mut scratch, shutting_down);
+    }
+
+    fn apply_batch_recycling(
+        &mut self,
+        mut queued: QueuedBatch,
+        recycle: &mut RecycledBatchBufs,
+        shutting_down: &AtomicBool,
+    ) {
         if !self.is_active_session(shutting_down) {
             return;
         }
@@ -229,7 +239,7 @@ impl WorkerTarget for WinWorkerTarget {
                 };
                 let outcome = queued
                     .batch
-                    .commit_to_target(&mut self.tree, &mut commit, None);
+                    .commit_to_target_recycling(&mut self.tree, &mut commit, None, Some(recycle));
                 let (events, promoted) = (commit.events, commit.promoted);
                 if promoted && self.is_active_session(shutting_down) {
                     let mut s = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
