@@ -151,6 +151,7 @@ use super::*;
             wide_color: crate::window::is_wide_color_config(&l.config),
         };
         let native = &mut l.native;
+        let caret_was_failed = native.carets.setup_failed();
         native
             .dot_cycles
             .present(dc_draws, scale, dc_color, rt_clock, || {
@@ -164,7 +165,7 @@ use super::*;
                         })
                     })
             });
-        if native.carets.setup_failed() {
+        if !caret_was_failed && native.carets.setup_failed() {
             let rt = host.app.rt_mut();
             rt.paint.set_native_dot_cycles(false);
             rt.commit.dirty = true;

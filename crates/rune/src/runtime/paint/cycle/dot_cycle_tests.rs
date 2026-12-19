@@ -1211,16 +1211,31 @@ fn caret_inside_scroll_container_updates_without_drift_and_spatial_stays_on_gpu(
     rt.core_mut().paint.set_native_dot_cycles(true);
     rt.frame(0.0);
 
-    // If SpatialTree is active for this node, it must stay on GPU; otherwise if offloaded,
-    // scrolling must move the HostCaretDraw rect downward/upward by the scroll offset.
-    if let Some(before) = rt.core().paint.host_carets().first().copied() {
-        rt.update(|_, tx| tx.scroll_to_instant("scroller", 0.0, 15.0));
-        rt.frame(0.016);
+    let has_red_gpu = |rt: &Runtime<S>| {
+        rt.instances().iter().any(|q| {
+            q.kind() == Some(crate::render::Kind::Rect)
+                && (q.fill[0] - 1.0).abs() < 0.02
+                && q.fill[1] < 0.02
+                && q.fill[2] < 0.02
+                && q.fill[3] > 0.5
+        })
+    };
+    let before = rt.core().paint.host_carets().first().copied();
+    if before.is_none() {
+        assert!(has_red_gpu(&rt), "non-offloaded caret must emit GPU rect before scroll");
+    }
+    rt.update(|_, tx| tx.scroll_to_instant("scroller", 0.0, 15.0));
+    rt.frame(0.016);
+    if let Some(before) = before {
         if let Some(after) = rt.core().paint.host_carets().first().copied() {
             assert!((after.rect[1] - (before.rect[1] - 15.0)).abs() <= 1.5, "before={before:?} after={after:?}");
+        } else {
+            assert!(has_red_gpu(&rt), "CA-to-GPU demotion during scroll must emit GPU rect");
+            assert!(rt.wake_deadline().is_some(), "CA-to-GPU demotion during scroll must arm wake");
         }
     } else {
-        assert!(rt.instances().iter().any(|q| q.kind() == Some(crate::render::Kind::Rect) && (q.fill[0] - 1.0).abs() < 0.02));
+        assert!(rt.core().paint.host_carets().is_empty());
+        assert!(has_red_gpu(&rt), "GPU caret must remain emitted after scroll");
     }
 }
 

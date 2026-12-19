@@ -52,6 +52,7 @@ impl WindowFrame<'_> {
                     color_space,
                     wide_color: crate::window::is_wide_color_config(&l.config),
                 };
+                let caret_was_failed = l.native.carets.setup_failed();
                 need_reacquire = l.native
                     .materials
                     .update_draws(transparent, draws, scale, &l.window, surface)
@@ -64,7 +65,7 @@ impl WindowFrame<'_> {
                     | l.native
                         .carets
                         .update_draws(caret_draws, scale, dc_color, &l.window, surface);
-                caret_failed = l.native.carets.setup_failed();
+                caret_failed = !caret_was_failed && l.native.carets.setup_failed();
             }
             if caret_failed {
                 let rt = self.host.app.rt_mut();

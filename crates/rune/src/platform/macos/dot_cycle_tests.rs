@@ -597,10 +597,19 @@ fn caret_layers_marks_setup_failed_without_root_layer_and_resets_on_detach() {
         on_secs: 0.56,
         off_secs: 0.56,
     };
+    let was_failed = layers.setup_failed();
     let mut presented = false;
     layers.present(&[draw], 1.0, SRGB_SDR, 0.0, || presented = true);
     assert!(presented, "Metal present closure must still run on setup failure");
-    assert!(layers.setup_failed(), "missing root layer must flag setup_failed for GPU recovery");
+    assert!(!was_failed && layers.setup_failed(), "first setup failure must transition false -> true");
+
+    // Subsequent GPU-fallback presentation must not re-trigger the recovery transition.
+    let was_failed_2 = layers.setup_failed();
+    let mut presented_2 = false;
+    layers.present(&[], 1.0, SRGB_SDR, 0.016, || presented_2 = true);
+    assert!(presented_2);
+    assert!(was_failed_2 && layers.setup_failed(), "setup_failed stays latched until detach_all");
+    assert!(!(!was_failed_2 && layers.setup_failed()), "subsequent submit must not re-trigger recovery");
     layers.detach_all();
     assert!(!layers.setup_failed(), "detach_all must clear setup_failed for retry after recovery");
 }
