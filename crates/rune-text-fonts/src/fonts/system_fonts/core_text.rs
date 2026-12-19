@@ -8,7 +8,7 @@
 #![allow(unsafe_code)]
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use rune_objc::cf::{
@@ -342,9 +342,27 @@ fn matching(name: &str) -> Vec<CfRef<CTFontDescriptor>> {
     }
 }
 
-/// The files of family `name` as a stand-in for PingFang, or none when the system answers the
-/// name with PingFang itself: each face CoreText matches is made a font, and that font's own
-/// family and file are what count, not the name asked for.
+/// Whether a resolved font is PingFang and lacks readable SFNT outlines, evaluated lazily so
+/// non-PingFang faces skip the table-directory query.
+fn is_unsupported_pingfang_with(
+    family: &str,
+    path: Option<&Path>,
+    has_supported_outlines: impl FnOnce() -> bool,
+) -> bool {
+    is_pingfang(family, path) && !has_supported_outlines()
+}
+
+/// Whether `font` is a PingFang face without readable SFNT outlines (`glyf`, `CFF `, or `CFF2`),
+/// such as the `hvgl`-only PingFang shipped on iOS 18+ and macOS 15+. PingFang faces carrying
+/// `glyf` outlines (iOS 16/17 and older macOS) return `false` so Chinese renders directly.
+fn is_unsupported_pingfang(font: &CTFont, family: &str, path: Option<&Path>) -> bool {
+    is_unsupported_pingfang_with(family, path, || font.has_supported_outlines())
+}
+
+/// The files of family `name` as a stand-in for an unsupported PingFang face, or none when the
+/// system answers the name with PingFang lacking readable outlines: each face CoreText matches is
+/// made a font, and that font's own family, file, and tables are what count, not the name asked
+/// for.
 fn chinese_family_paths(name: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for descriptor in matching(name) {
@@ -354,7 +372,7 @@ fn chinese_family_paths(name: &str) -> Vec<PathBuf> {
         // SAFETY: `font` is a live `CTFont` and `kCTFontURLAttribute` is a read-only key.
         let (family, path) =
             unsafe { (font_family_name(&font), path_of(font.copy_attribute(kCTFontURLAttribute))) };
-        if is_pingfang(family.as_deref().unwrap_or(""), path.as_deref()) {
+        if is_unsupported_pingfang(&font, family.as_deref().unwrap_or(""), path.as_deref()) {
             return Vec::new();
         }
         if let Some(path) = path
@@ -448,7 +466,8 @@ impl ChineseStore<'_> {
     }
 }
 
-/// The fonts of `base`'s cascade list for `language`, PingFang's own entries left out.
+/// The fonts of `base`'s cascade list for `language`, omitting PingFang entries that lack
+/// readable outlines (`glyf`, `CFF `, or `CFF2`).
 fn cascade_fonts(base: &CTFont, language: Option<&CFString>) -> Vec<CascadeFont> {
     let desc_ty = CTFontDescriptor::cf_type_id();
     // SAFETY: `language` (when present) is a live `CFString`, CoreText documents the cascade
@@ -465,7 +484,7 @@ fn cascade_fonts(base: &CTFont, language: Option<&CFString>) -> Vec<CascadeFont>
                 let font = CTFont::with_font_descriptor(&descriptor, 0.0, None)?;
                 let family = font_family_name(&font);
                 let path = path_of(font.copy_attribute(kCTFontURLAttribute));
-                if is_pingfang(family.as_deref().unwrap_or(""), path.as_deref()) {
+                if is_unsupported_pingfang(&font, family.as_deref().unwrap_or(""), path.as_deref()) {
                     return None;
                 }
                 let via = if path.is_none() {
@@ -486,7 +505,7 @@ fn cascade_fonts(base: &CTFont, language: Option<&CFString>) -> Vec<CascadeFont>
 }
 
 /// The first of `fonts` that has `ch` and, once a role is resolved to the font behind it, is
-/// in a file and is neither PingFang nor the last-resort font.
+/// in a file and is neither an unsupported PingFang face nor the last-resort font.
 fn stand_in(fonts: &[CascadeFont], ch: char, text: &CFString) -> Option<CfRef<CTFont>> {
     fonts.iter().find_map(|entry| {
         if !covers(&entry.font, ch) {
@@ -501,7 +520,7 @@ fn stand_in(fonts: &[CascadeFont], ch: char, text: &CFString) -> Option<CfRef<CT
             unsafe { (font_family_name(&font), path_of(font.copy_attribute(kCTFontURLAttribute))) };
         let fam = family.as_deref().unwrap_or("");
         let path = path?;
-        (!is_pingfang(fam, Some(&path)) && !is_last_resort(fam)).then_some(font)
+        (!is_unsupported_pingfang(&font, fam, Some(&path)) && !is_last_resort(fam)).then_some(font)
     })
 }
 
@@ -575,14 +594,16 @@ fn fallback_family_files_for_base(
                 if skip(&family, &path, &seen) {
                     continue;
                 }
-                // PingFang (CoreText's Chinese fallback) draws with `hvgl` outlines, which no
-                // outline reader here can draw. Chinese takes the first of `cjk_candidates` the
-                // system has as a font of its own: Hiragino Sans GB, or Heiti TC for Traditional.
-                // Where it has none (or has Heiti only as another name for PingFang, as on iOS),
-                // the character goes to the first font of CoreText's cascade that has it and isn't
+                // PingFang on iOS 18+ and macOS 15+ uses `hvgl` outlines without
+                // `glyf`/`CFF `/`CFF2`, which no outline reader here can draw; older releases ship
+                // `glyf` PingFang and load directly. When PingFang lacks readable outlines,
+                // Chinese takes the first of `cjk_candidates` the system has as a font of its own:
+                // Hiragino Sans GB, or Heiti TC for Traditional. Where it has none (or has Heiti
+                // only as another name for unsupported PingFang, as on iOS 18+), the character
+                // goes to the first font of CoreText's cascade that has it and isn't unsupported
                 // PingFang, or to none. `chinese` remembers the family and the cascade, so only
                 // the first Chinese character of a kind asks CoreText for them.
-                if is_pingfang(family.as_deref().unwrap_or(""), path.as_deref()) {
+                if is_unsupported_pingfang(&font, family.as_deref().unwrap_or(""), path.as_deref()) {
                     if let Some(files) = chinese.family(
                         cjk_candidates(family.as_deref().unwrap_or(""), locale),
                         chinese_family_paths,

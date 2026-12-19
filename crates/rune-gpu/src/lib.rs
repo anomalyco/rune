@@ -212,8 +212,8 @@ pub fn register_effects_metallib() {
 /// hook when compiled on Apple with `metal-backend` and `metal-wgsl-compiler`.
 ///
 /// Callers providing the first-party compiler must install `rune-wgsl` first via
-/// [`wgsl_hooks::install_wgsl_hooks`] (or call `rune_render::register_wgsl_compiler()` /
-/// `rune::wgpu::register_wgsl_compiler()`). `metal::instance()` does not register it
+/// [`wgsl_hooks::install_wgsl_hooks`] (or call `rune_wgsl_gpu::install()` /
+/// `rune_render_core::register_wgsl_compiler()` / `rune::wgpu::register_wgsl_compiler()`). `metal::instance()` does not register it
 /// automatically, so apps that render only precompiled built-in shaders never reference
 /// `rune-wgsl` and let Thin LTO dead-strip it. No-op on non-Apple targets, when
 /// `metal-wgsl-compiler` is disabled, or when no hook table is installed.
@@ -230,7 +230,8 @@ pub fn register_metal_wgsl_compiler() {
 /// Wires registered [`wgsl_hooks`] into the active native backend adapters (Metal on Apple, DX12
 /// on Windows, Vulkan on Linux/Android). Callers providing the first-party compiler install
 /// `rune-wgsl` first via [`wgsl_hooks::install_wgsl_hooks`] (or call
-/// `rune_render::register_wgsl_compiler()` / `rune::wgpu::register_wgsl_compiler()`).
+/// `rune_wgsl_gpu::install()` / `rune_render_core::register_wgsl_compiler()` /
+/// `rune::wgpu::register_wgsl_compiler()`).
 /// Lean apps using only precompiled built-in shaders never call this so Thin LTO strips
 /// `rune-wgsl`. No-op when `wgsl-compiler` is disabled or no hook table is installed.
 #[inline]

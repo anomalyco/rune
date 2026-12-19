@@ -50,8 +50,10 @@ const RUN_SLOP: f32 = 10.0;
     /// order. Cleared when that pass exits (including early break or unwind).
     draining_wheels: std::collections::VecDeque<(Attempt, u32)>,
     /// Parked scroll-axis state (`Unpicked` subpixel delta, `Vertical`, or `Horizontal`) for
-    /// active gestures whose `WheelOwner::Handler` is retained by `Tx::forward_wheel_event_to`.
+    /// active gestures whose `WheelOwner::Handler` is retained while forwarding wheel deltas.
     policy_owners: [Option<(Attempt, NodeId, WheelOwner)>; 2],
+    /// Scoped `WheelCurve` overrides for active forwarded gestures (`Tx::forward_wheel_with`).
+    pub(crate) forward_curves: [Option<(Attempt, crate::WheelCurve)>; 2],
 }
 
 /// What a run of wheel deltas is while its deltas keep coming (within `RUN_IDLE`): a notched
@@ -420,6 +422,9 @@ impl WheelLock {
         for slot in &mut self.policy_owners {
             if slot.as_ref().is_some_and(|(g, _, _)| *g != self.gesture && *g != gesture) { *slot = None; }
         }
+        for slot in &mut self.forward_curves {
+            if slot.is_some_and(|(g, _)| g != self.gesture && g != gesture) { *slot = None; }
+        }
     }
 
     /// The gesture is the momentum of one that ended (`WheelEvent::momentum`).
@@ -508,6 +513,9 @@ impl WheelLock {
         };
         for slot in &mut self.policy_owners {
             if slot.as_ref().is_some_and(|(g, _, _)| Some(*g) != pending) { *slot = None; }
+        }
+        for slot in &mut self.forward_curves {
+            if slot.is_some_and(|(g, _)| Some(g) != pending) { *slot = None; }
         }
     }
 

@@ -189,6 +189,17 @@ pub trait SurfaceRendererBackend: MaybeSend {
         blend: Blend,
     );
 
+    fn set_collect_sampled_surfaces(&self, enabled: bool) {
+        let _ = enabled;
+    }
+
+    fn collect_sampled_surfaces(
+        &self,
+        out: &mut Vec<rune_core::hosted_surface::SampledSurfaceFrame>,
+    ) {
+        out.clear();
+    }
+
     fn encode_waits(&self, encoder: &mut rune_gpu::CommandEncoder);
 
     fn submit(

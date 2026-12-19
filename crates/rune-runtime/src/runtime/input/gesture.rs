@@ -201,6 +201,7 @@ impl RuntimeCore {
             self.scroll.end_wheel_vertical();
         }
         self.scroll.clear_wheel_forward(gesture);
+        self.scroll.wheel_lock.set_forward_curve(gesture, None);
         match &target {
             action::WheelRepostTarget::Modal { modal, .. } => {
                 if !self.frame.queue.iter().any(|a| matches!(a, Action::Dismiss(p) if p == modal)) {

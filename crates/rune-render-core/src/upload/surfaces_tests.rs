@@ -415,6 +415,18 @@ fn register_surface_backend_hooks_and_hosted_surface_seam() {
     assert!(renderer.srgb_blend);
     assert!(renderer.is_empty());
     assert!(renderer.draws_nothing());
+    let mut sampled = Vec::new();
+    renderer.collect_sampled_surfaces(&mut sampled);
+    assert!(sampled.is_empty());
+    assert_eq!(sampled.capacity(), 0);
+    sampled.push(rune_core::hosted_surface::SampledSurfaceFrame {
+        surface_id: rune_core::hosted_surface::NativeSurfaceId::from_non_zero(
+            std::num::NonZeroU64::new(1).unwrap(),
+        ),
+        frame_id: 7,
+    });
+    renderer.collect_sampled_surfaces(&mut sampled);
+    assert!(sampled.is_empty());
 
     register_surface_backend_hooks(SurfaceBackendHooks {
         new_renderer: mock_new_renderer,
