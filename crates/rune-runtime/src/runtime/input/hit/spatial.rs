@@ -343,7 +343,7 @@ impl RuntimeCore {
                 .inh_scratch
                 .get(i)
                 .is_some_and(|h| h.anchor_hidden())
-            || !self.scene.contains(node.id)
+            || self.scene.presented(node.id).is_none()
         {
             return 0;
         }
