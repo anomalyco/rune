@@ -71,7 +71,7 @@ use crate::window::Missed;
     fn step_runtime(&mut self) -> StepInfo;
 
     /// Checks after stepping whether the acquired drawable must be replaced (macOS native
-    /// materials or `Tx::set_srgb_blend`) or treated as missed.
+    /// materials or `Tx::set_srgb_blend`), treated as missed, or dropped as unchanged.
     #[inline]
     fn post_step_check(&mut self, _info: &mut StepInfo) -> PostStepCheck { PostStepCheck::Keep }
 
@@ -82,8 +82,8 @@ use crate::window::Missed;
     fn prepare_reacquire(&mut self, _reason: ReacquireReason, _info: &mut StepInfo) -> bool { true }
 
     /// Called immediately after [`run`] drops an acquired drawable early (before post-step
-    /// reacquisition, diagnostic miss, or Wayland content-resize hold) so hosts can release
-    /// frame-texture tracking before any surface teardown or reconfiguration.
+    /// reacquisition, diagnostic miss, Wayland content-resize hold, or unchanged abort) so hosts
+    /// can release frame-texture tracking before any surface teardown or reconfiguration.
     #[inline]
     fn on_drawable_dropped(&mut self) {}
 
@@ -207,6 +207,8 @@ fn run_acquire<H: FrameHost>(phase: &mut Phase, host: &mut H) -> Option<H::Drawa
             PostStepCheck::Missed(missed) => Event::PostStepMissed(missed),
             #[cfg(any(test, feature = "test-hooks", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
             PostStepCheck::Hold => Event::PostStepHold,
+            #[cfg(any(test, feature = "test-hooks", target_os = "windows"))]
+            PostStepCheck::Unchanged => Event::PostStepUnchanged,
         };
         match step(&mut phase, event) {
             Effects::One(Effect::Sync) => break,
@@ -241,6 +243,13 @@ fn run_acquire<H: FrameHost>(phase: &mut Phase, host: &mut H) -> Option<H::Drawa
             Effects::One(Effect::DropAndHold) => {
                 drop(drawable);
                 host.on_drawable_dropped();
+                return phase.outcome();
+            }
+            #[cfg(any(test, feature = "test-hooks", target_os = "windows"))]
+            Effects::One(Effect::DropAndUnchanged) => {
+                drop(drawable);
+                host.on_drawable_dropped();
+                host.on_unchanged(&info);
                 return phase.outcome();
             }
             _ => unreachable!(),
@@ -460,4 +469,124 @@ fn run_acquire<H: FrameHost>(phase: &mut Phase, host: &mut H) -> Option<H::Drawa
         size,
         clear,
     );
+}
+
+#[cfg(test)]
+mod post_step_unchanged_tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use super::*;
+
+    struct TestDrawable(Rc<RefCell<Vec<&'static str>>>);
+
+    impl Drop for TestDrawable {
+        fn drop(&mut self) {
+            self.0.borrow_mut().push("drop_drawable");
+        }
+    }
+
+    struct TestHost {
+        log: Rc<RefCell<Vec<&'static str>>>,
+        check: PostStepCheck,
+    }
+
+    impl FrameHost for TestHost {
+        type Drawable = TestDrawable;
+        type Prepared = ();
+
+        fn gate(&mut self) -> Gate {
+            self.log.borrow_mut().push("gate");
+            Gate::Draw
+        }
+
+        fn acquire(&mut self) -> Acquire<Self::Drawable> {
+            self.log.borrow_mut().push("acquire");
+            Acquire::Ready(TestDrawable(Rc::clone(&self.log)))
+        }
+
+        fn step_runtime(&mut self) -> StepInfo {
+            self.log.borrow_mut().push("step_runtime");
+            StepInfo::default()
+        }
+
+        fn post_step_check(&mut self, _info: &mut StepInfo) -> PostStepCheck {
+            self.log.borrow_mut().push("post_step_check");
+            self.check
+        }
+
+        fn on_drawable_dropped(&mut self) {
+            self.log.borrow_mut().push("on_drawable_dropped");
+        }
+
+        fn on_unchanged(&mut self, _info: &StepInfo) {
+            self.log.borrow_mut().push("on_unchanged");
+        }
+
+        fn on_missed(&mut self, _missed: Missed, _stepped: bool) {
+            self.log.borrow_mut().push("on_missed");
+        }
+
+        fn sync_after_step(&mut self, _info: &mut StepInfo) {
+            self.log.borrow_mut().push("sync_after_step");
+        }
+
+        fn prepare_render(
+            &mut self,
+            _drawable: Self::Drawable,
+            _info: &mut StepInfo,
+        ) -> RenderPrep<Self::Prepared> {
+            self.log.borrow_mut().push("prepare_render");
+            RenderPrep::Ready(())
+        }
+
+        fn render(&mut self, _prepared: &mut Self::Prepared, _info: &StepInfo) -> bool {
+            self.log.borrow_mut().push("render");
+            false
+        }
+
+        fn submit_and_present(&mut self, _prepared: Self::Prepared, _info: &StepInfo) -> Instant {
+            unreachable!("unchanged post-step frame must not present")
+        }
+
+        fn present_targets(&mut self) -> (Option<&mut FrameClock>, &mut RuntimeCore) {
+            unreachable!("unchanged post-step frame must not record present")
+        }
+
+        fn settle(&mut self, _submitted: Instant, _info: &StepInfo) {
+            self.log.borrow_mut().push("settle");
+        }
+    }
+
+    #[test]
+    fn post_step_unchanged_transitions_to_done_with_drop_and_unchanged() {
+        for reacquired in [0, 1, MAX_POST_STEP_REACQUIRES] {
+            let mut phase = Phase::PostStepChecking { reacquired };
+            let effects = step(&mut phase, Event::PostStepUnchanged);
+            assert_eq!(phase, Phase::Done(Outcome::Unchanged));
+            assert_eq!(effects, Effects::one(Effect::DropAndUnchanged));
+        }
+    }
+
+    #[test]
+    fn run_drops_drawable_before_callbacks_on_post_step_unchanged() {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let mut host = TestHost {
+            log: Rc::clone(&log),
+            check: PostStepCheck::Unchanged,
+        };
+        assert_eq!(run(&mut host), Outcome::Unchanged);
+        assert_eq!(
+            log.borrow().as_slice(),
+            &[
+                "gate",
+                "acquire",
+                "step_runtime",
+                "post_step_check",
+                "drop_drawable",
+                "on_drawable_dropped",
+                "on_unchanged",
+            ]
+        );
+    }
 }
