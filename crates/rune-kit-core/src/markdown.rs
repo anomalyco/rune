@@ -314,7 +314,7 @@ impl Markdown {
             && links::wire_memoable(self.on_link_secondary.as_ref(), self.link_keys.on_link_secondary)
             && links::wire_memoable(self.on_link_hover.as_ref(), self.link_keys.on_link_hover)
             && self.link_look.is_none()
-            && self.link_help.is_none()
+            && (self.link_help.is_none() || self.link_keys.link_help.is_some())
             && self.link_ring.is_none()
             && self.link_targets.is_none()
             && self.code_link.is_none()
@@ -326,12 +326,12 @@ impl Markdown {
             && self.mono_tab_columns == rune::text::DEFAULT_MONO_TAB_COLUMNS
             && self.highlighter.is_builtin()
             && self.renderers.is_none()
-            && self.diagram_frame.is_none()
+            && (self.diagram_frame.is_none() || self.diagram_frame_key.is_some())
             && (self.code_frame.is_none() || self.code_frame_key.is_some())
             && self.diff_frame.is_none()
-            && self.code_wrap.is_none()
+            && (self.code_wrap.is_none() || self.code_wrap_key.is_some())
             && self.quote_frame.is_none()
-            && self.link_favicon.is_none()
+            && (self.link_favicon.is_none() || self.link_keys.link_favicon.is_some())
             && self.link_pill.is_none()
             && self.emoji.is_none()
             && self.images.is_none()
@@ -356,13 +356,19 @@ impl Markdown {
             // `base_can_cache` already excludes `renderers`, active global fence/math hooks, and
             // built-in math (including entity/backslash-escaped fence labels), so only windowed
             // height estimates, GFM tables, and keyed `code_frame` (`CodeFrame::overflows`) read
-            // `text_width`.
+            // `text_width` (`diagram_frame`, `code_wrap`, `link_help`, and `link_favicon` do not).
             let include_text_width = self.windowed || hints.has_pipe() || self.code_frame.is_some();
-            let code_frame_key = self.code_frame.as_ref().and(self.code_frame_key);
+            let frame_keys = (
+                self.code_frame.as_ref().and(self.code_frame_key),
+                self.diagram_frame.as_ref().and(self.diagram_frame_key),
+                self.code_wrap.as_ref().and(self.code_wrap_key),
+            );
             let link_ident = (
                 self.on_link.as_ref().map(|w| (w.type_id, self.link_keys.on_link)),
                 self.on_link_secondary.as_ref().map(|w| (w.type_id, self.link_keys.on_link_secondary)),
                 self.on_link_hover.as_ref().map(|w| (w.type_id, self.link_keys.on_link_hover)),
+                self.link_help.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_help)),
+                self.link_favicon.as_ref().map(|(_, tid)| (*tid, self.link_keys.link_favicon)),
             );
             let h = rune::memo::digest(&(
                 (
@@ -395,7 +401,7 @@ impl Markdown {
                     self.missing_image,
                     self.tentative,
                     self.heading_level_offset,
-                    code_frame_key,
+                    frame_keys,
                     link_ident,
                 ),
             ));
