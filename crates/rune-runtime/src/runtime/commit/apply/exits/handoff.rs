@@ -122,17 +122,43 @@ fn carry_declarative_live(
     reused: &[memo_reuse::ReusedSpan],
     spans_scratch: &mut Vec<(usize, usize)>,
     tx: &Tx,
+    prev_live: Option<(&[usize], usize)>,
+    next_live: Option<&[usize]>,
 ) {
     // A node reused from the last commit keeps its bindings' latches, which a commit that
     // lands drops as a rebuilt node's are (below).
     if tx.commit.lands() {
-        for n in nodes.iter_mut().filter(|n| n.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| !r.live.is_empty())) {
-            if let Some(rare) = n.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
+        let clear_seen = |n: &mut Node| {
+            if n.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| !r.live.is_empty())
+                && let Some(rare) = n.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some())
+            {
                 rare.live.iter_mut().for_each(|b| b.seen = None);
+            }
+        };
+        if let Some(live) = next_live {
+            for &i in live {
+                if let Some(n) = nodes.get_mut(i) {
+                    clear_seen(n);
+                }
+            }
+            #[cfg(debug_assertions)]
+            debug_assert!(
+                nodes.iter().all(|n| n
+                    .cold
+                    .get()
+                    .and_then(|c| c.rare.get())
+                    .is_none_or(|r| r.live.iter().all(|b| b.seen.is_none()))),
+                "carry_live_bindings: next_live missed a node with live bindings on landing commit",
+            );
+        } else {
+            for n in nodes.iter_mut() {
+                clear_seen(n);
             }
         }
     }
-    memo_reuse::for_each_outside_old_spans(old_nodes.len(), nodes.len(), reused, true, spans_scratch, |oi| {
+    let old_len = old_nodes.len();
+    let new_len = nodes.len();
+    let mut handle_old = |oi: usize| {
         let old = &old_nodes[oi];
         let Some(old_rare) = old.cold.get().and_then(|c| c.rare.get()) else { return };
         if old_rare.live.is_empty() && old_rare.retired_size_frac == 0 { return; }
@@ -208,5 +234,101 @@ fn carry_declarative_live(
         {
             scene.store_mut().remove(old.id, P_H_FRAC);
         }
-    });
+    };
+    if let Some((live, old_present_len)) = prev_live {
+        let present_end = old_present_len.min(old_len);
+        #[cfg(debug_assertions)]
+        {
+            debug_assert!(live.windows(2).all(|w| w[0] < w[1]), "prev_live must be strictly sorted");
+            let mut cur = 0usize;
+            for (oi, old) in old_nodes[..present_end].iter().enumerate() {
+                if live.get(cur) == Some(&oi) {
+                    cur += 1;
+                    continue;
+                }
+                debug_assert!(
+                    old.cold
+                        .get()
+                        .and_then(|c| c.rare.get())
+                        .is_none_or(|r| r.live.is_empty() && r.retired_size_frac == 0),
+                    "carry_live_bindings: prev_live missed old present node {oi}",
+                );
+            }
+        }
+        if live.is_empty() && present_end == old_len {
+            return;
+        }
+        let is_moved = |s: &memo_reuse::ReusedSpan| -> bool {
+            s.moved
+                && s.len > 0
+                && s.old_start.checked_add(s.len).is_some_and(|e| e <= old_len)
+                && s.new_start.checked_add(s.len).is_some_and(|e| e <= new_len)
+        };
+        let mut prev_end = 0usize;
+        let mut ordered = true;
+        let mut any_moved = false;
+        for s in reused {
+            if !is_moved(s) {
+                continue;
+            }
+            any_moved = true;
+            if s.old_start < prev_end {
+                ordered = false;
+                break;
+            }
+            prev_end = s.old_start + s.len;
+        }
+        // Exiting nodes at `present_end..old_len` are not indexed in `prev_summary.node_lists.live`
+        // and may carry `retired_size_frac`, so scan that tail after the sparse present list.
+        let candidates = live
+            .iter()
+            .copied()
+            .take_while(|&oi| oi < present_end)
+            .chain(present_end..old_len);
+        if !any_moved {
+            for oi in candidates {
+                handle_old(oi);
+            }
+        } else if ordered {
+            let mut span_cur = 0usize;
+            for oi in candidates {
+                while span_cur < reused.len() {
+                    let s = &reused[span_cur];
+                    if !is_moved(s) || s.old_start + s.len <= oi {
+                        span_cur += 1;
+                        continue;
+                    }
+                    break;
+                }
+                if reused
+                    .get(span_cur)
+                    .is_some_and(|s| oi >= s.old_start && oi < s.old_start + s.len)
+                {
+                    continue;
+                }
+                handle_old(oi);
+            }
+        } else {
+            spans_scratch.clear();
+            spans_scratch.extend(
+                reused
+                    .iter()
+                    .filter(|s| is_moved(s))
+                    .map(|s| (s.old_start, s.old_start + s.len)),
+            );
+            rune_core::sort::small_sort_unstable_by(spans_scratch, |a, b| a.0 < b.0);
+            let mut span_cur = 0usize;
+            for oi in candidates {
+                while span_cur < spans_scratch.len() && spans_scratch[span_cur].1 <= oi {
+                    span_cur += 1;
+                }
+                if spans_scratch.get(span_cur).is_some_and(|&(lo, hi)| oi >= lo && oi < hi) {
+                    continue;
+                }
+                handle_old(oi);
+            }
+        }
+    } else {
+        memo_reuse::for_each_outside_old_spans(old_len, new_len, reused, true, spans_scratch, handle_old);
+    }
 }
