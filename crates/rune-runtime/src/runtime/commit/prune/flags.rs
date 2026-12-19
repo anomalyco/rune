@@ -113,7 +113,6 @@ impl FlagSummary {
             n,
             &mut self.key_layers,
             &mut self.above_overlays,
-            &mut self.above_backdrops,
             &mut self.span_y_nodes,
             &mut self.inputs,
             &mut self.default_buttons,
