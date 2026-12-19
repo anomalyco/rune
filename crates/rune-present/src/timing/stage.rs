@@ -267,6 +267,12 @@ pub enum FrameStage {
     /// Encoding GPU draw commands (or painting on CPU-first windows).
     Encode,
     /// Submitting encoded commands to the GPU queue.
+    ///
+    /// On offloaded Android Vulkan frames, this UI-thread stage covers pre-submit preparation and
+    /// enqueuing the job onto `PresentWorker` (ending at
+    /// [`FrameEncoded::at()`](crate::timing::encoded::FrameEncoded::at)); the worker-thread submit
+    /// and present spans (`[completed_at - duration, completed_at]`) are reported separately by
+    /// [`PresentWorkerTiming::submit`] and [`PresentWorkerTiming::present`].
     Submit,
     /// Presenting the rendered frame (`queue.present`, CPU blit, or resize-sync commit).
     Present,

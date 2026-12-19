@@ -302,8 +302,19 @@ impl FrameEncoded {
     }
 
     getters! {
-        /// For `Drawn`, when encoding finished: right after the frame's commands were submitted,
-        /// before it was presented. Otherwise, when the window decided to draw nothing.
+        /// For `Drawn`, when UI-thread encoding finished; otherwise, when the window decided to
+        /// draw nothing.
+        ///
+        /// On synchronous-submit paths (including Windows DX12, where only `queue.present` is
+        /// offloaded, and the first frame, capture frames, or non-plain submissions on Android),
+        /// this is stamped right after inline `queue.submit` returns, before presentation. On
+        /// steady-state Android Vulkan frames where submission is offloaded to `PresentWorker`,
+        /// this is stamped right after UI-thread encoding and worker handoff; because the job is
+        /// enqueued before `at()` is recorded, the worker executes asynchronously and its
+        /// submission may begin or even finish before `at()` (so
+        /// [`PresentWorkerTiming::submit`](crate::timing::build::PresentWorkerTiming::submit)'s
+        /// `completed_at` can overlap with or precede `at()`, though it typically completes
+        /// afterward).
         at: Instant;
         outcome: FrameOutcome;
         /// Per-attempt reason this frame was skipped: `Some(reason)` whenever
@@ -328,14 +339,21 @@ impl FrameEncoded {
         /// runtime had built it: events, `poll`, the view, layout and paint. The same value a
         /// compositor gets as `Frame::update_ms`. `None` otherwise.
         update_ms: Option<f64>;
-        /// For `Drawn`, the milliseconds from the end of the update until the frame's commands were
-        /// submitted (`at`): uploads, the renderer's prepare and draw, or a compositor's `render`.
-        /// CPU wall time; not GPU time, and not the wait to present. `None` otherwise.
+        /// For `Drawn`, UI-thread CPU wall time in milliseconds from the end of `Runtime` update
+        /// to [`at()`](Self::at) (excluding
+        /// [`FrameStage::Acquire`](crate::timing::stage::FrameStage::Acquire) wait, including any
+        /// wait on a prior `PresentWorker` job). Covers uploads, the renderer's prepare and draw
+        /// (or a compositor's `render`), and either inline `queue.submit` or `PresentWorker`
+        /// handoff when Android Vulkan submission is offloaded. Excludes off-thread
+        /// [`PresentWorkerTiming`](crate::timing::build::PresentWorkerTiming) CPU durations, the
+        /// wait to present, and GPU execution time. `None` otherwise.
         encode_ms: Option<f64>;
         /// For `Drawn` on hosts that track per-window input dispatch, elapsed time from the latest
-        /// eligible input dispatched to this window before the frame's runtime step until encoding
-        /// finished (`at()`). Measures dispatch-to-encoding, not scanout or causality. Each input
-        /// pairs once; `None` when no input preceded this frame or the host does not track it.
+        /// eligible input dispatched to this window before the frame's runtime step until
+        /// [`at()`](Self::at) (the UI-thread `PresentWorker` handoff when Android Vulkan
+        /// submission is offloaded). Measures dispatch-to-encoding, not worker submission,
+        /// scanout, or causality. Each input pairs once; `None` when no input preceded this frame
+        /// or the host does not track it.
         input_to_frame: Option<Duration>;
         /// Whether this UI-thread `Skipped` attempt cleared pending, latched, or post-latch input
         /// tracked for [`input_to_frame`](Self::input_to_frame). Always `false` for `Drawn`,
@@ -354,7 +372,10 @@ impl FrameEncoded {
         /// `wgpu::Queue::present` or CPU surface present completed, before post-present bookkeeping).
         /// `>= at()`, and distinct from actual display scanout time (see
         /// [`FramePresented::presented_at`](crate::timing::presented::FramePresented::presented_at)). `None` for
-        /// `Unchanged`, `Skipped`, and offscreen/headless frames without a window present.
+        /// `Unchanged`, `Skipped`, offscreen/headless frames without a window present, and Android
+        /// Vulkan frames whose presentation is offloaded to `PresentWorker` (correlate
+        /// [`PresentWorkerTiming::present`](crate::timing::build::PresentWorkerTiming::present) by
+        /// [`seq()`](Self::seq) instead).
         present_returned: Option<Instant>;
         /// Whether this `Drawn` frame passed macOS display-link pacing via a one-shot urgent
         /// admission (`AppHandle::wake_urgent`,
