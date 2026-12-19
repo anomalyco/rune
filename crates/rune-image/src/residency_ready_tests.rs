@@ -716,3 +716,92 @@ fn finish_frame_and_submit_pin_reuse_atlas_list_capacities_and_clear_on_drop() {
     assert_eq!(crate::residency::atlas_list_caps_for_test(id_b), None);
     assert_eq!(head_state_for_test(img_a.pixels().id), Some(HeadState::Resident));
 }
+
+#[test]
+fn two_window_shared_head_keeps_shown_and_pinned_set_buffers_across_redraws() {
+    use crate::pixels::{Backing, ImageAtlas};
+    use crate::residency::{atlas_list_caps_for_test, device_scope, shown_and_pinned_sets_for_test};
+    use crate::{ImageLimits, unpin_atlas_after_submit};
+
+    let _guard = ReadyBudgetGuard::lock();
+    const DEV_KEY: u64 = 0x7000_9402;
+    const HEAD_BYTES: u64 = 192 * 192 * 4;
+    let scope = device_scope(DEV_KEY);
+    ImageCache::set_gpu_budget(Some(GpuBudget { resident: 8 * HEAD_BYTES, volatile: 0 }));
+
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let load = |rgba: [u8; 4]| {
+        let img = cache.load_with_limits(
+            encode_solid_png(192, 192, rgba),
+            ImageLimits::new().with_gpu_only(true).with_mips(false),
+        );
+        assert_eq!(img.wait(), Ok([192, 192]));
+        img
+    };
+    let img_a = load([40, 180, 100, 255]);
+    let img_b = load([180, 60, 190, 255]);
+    let src_a = img_a.pixels().id;
+
+    let mut win_a = ImageAtlas::default();
+    let mut win_b = ImageAtlas::default();
+    for win in [&mut win_a, &mut win_b] {
+        win.set_backing(Backing::Gpu);
+        win.set_gpu_device_key(Some(DEV_KEY));
+    }
+    let (id_a, id_b) = (win_a.atlas_id(), win_b.atlas_id());
+
+    // Both windows display `img_a`, promoting both `shown_last_frame` and `pinned_for_submit` to `Many`.
+    assert!(win_a.place(img_a.pixels(), [192.0, 192.0]).is_some());
+    assert!(win_b.place(img_a.pixels(), [192.0, 192.0]).is_some());
+    win_a.end_frame();
+    win_b.end_frame();
+    let (shown0, pinned0) = shown_and_pinned_sets_for_test(scope, src_a).expect("tracked head");
+    assert_eq!(shown0.1, 2);
+    assert_eq!(pinned0.1, 2);
+
+    // Consecutive redraws on `win_a` without an intervening unpin keep both `Many` backing buffers.
+    for _ in 0..2 {
+        assert!(win_a.place(img_a.pixels(), [192.0, 192.0]).is_some());
+        win_a.end_frame();
+        assert_eq!(shown_and_pinned_sets_for_test(scope, src_a), Some((shown0, pinned0)));
+    }
+
+    // Standard submit-complete unpin releases `win_a`'s pin while keeping `shown_last_frame` intact.
+    unpin_atlas_after_submit(id_a);
+    let (shown_unpinned, pinned_unpinned) =
+        shown_and_pinned_sets_for_test(scope, src_a).expect("tracked head");
+    assert_eq!(shown_unpinned, shown0);
+    assert_eq!(pinned_unpinned.1, 1);
+
+    // Redrawing `img_a` on `win_a` after unpin still keeps the original `shown_last_frame` buffer.
+    assert!(win_a.place(img_a.pixels(), [192.0, 192.0]).is_some());
+    win_a.end_frame();
+    let (shown_after, pinned_after) =
+        shown_and_pinned_sets_for_test(scope, src_a).expect("tracked head");
+    assert_eq!(shown_after, shown0);
+    assert_eq!(pinned_after.1, 2);
+
+    // Skipping `img_a` on `win_a`'s next frame removes `win_a` from both sets (`2 -> 1`).
+    assert!(win_a.place(img_b.pixels(), [192.0, 192.0]).is_some());
+    win_a.end_frame();
+    let (shown_drop_a, pinned_drop_a) =
+        shown_and_pinned_sets_for_test(scope, src_a).expect("tracked head");
+    assert_eq!(shown_drop_a.1, 1);
+    assert_eq!(pinned_drop_a.1, 1);
+
+    unpin_atlas_after_submit(id_a);
+    unpin_atlas_after_submit(id_b);
+    let (shown_idle, pinned_idle) =
+        shown_and_pinned_sets_for_test(scope, src_a).expect("tracked head");
+    assert_eq!(shown_idle.1, 1);
+    assert_eq!(pinned_idle.1, 0);
+
+    drop(win_a);
+    drop(win_b);
+    assert_eq!(atlas_list_caps_for_test(id_a), None);
+    assert_eq!(atlas_list_caps_for_test(id_b), None);
+    let (shown_none, pinned_none) =
+        shown_and_pinned_sets_for_test(scope, src_a).expect("tracked head");
+    assert_eq!(shown_none.1, 0);
+    assert_eq!(pinned_none.1, 0);
+}

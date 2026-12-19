@@ -91,6 +91,11 @@ impl SmallAtlasSet {
     }
 
     #[inline]
+    fn contains(&self, atlas_id: u64) -> bool {
+        self.as_slice().contains(&atlas_id)
+    }
+
+    #[inline]
     fn insert(&mut self, atlas_id: u64) -> bool {
         match self {
             Self::Empty => {
@@ -384,7 +389,11 @@ impl BudgetCoordinator {
         let Self { heads, atlas_drawn, atlas_shown, atlas_pinned, .. } = self;
         if let Some(old_shown) = atlas_shown.get_mut(&atlas_id) {
             for key in old_shown.drain(..) {
-                if let Some(rec) = heads.get_mut(&key) {
+                // Keep membership for heads redrawn this frame so a 2-window shared head does not
+                // demote `Many -> One` and immediately reallocate `Box<Vec<u64>>` below.
+                if let Some(rec) = heads.get_mut(&key)
+                    && !rec.drawn_this_frame.contains(atlas_id)
+                {
                     rec.shown_last_frame.remove(atlas_id);
                 }
             }
@@ -406,12 +415,10 @@ impl BudgetCoordinator {
             if let Some(rec) = heads.get_mut(&key)
                 && rec.drawn_this_frame.remove(atlas_id)
             {
-                if rec.shown_last_frame.insert(atlas_id) {
-                    shown.push(key);
-                }
-                if let Some(list) = pinned.as_mut()
-                    && rec.pinned_for_submit.insert(atlas_id)
-                {
+                rec.shown_last_frame.insert(atlas_id);
+                shown.push(key);
+                if let Some(list) = pinned.as_mut() {
+                    rec.pinned_for_submit.insert(atlas_id);
                     list.push(key);
                 }
             }
@@ -777,6 +784,19 @@ pub(crate) fn atlas_list_caps_for_test(atlas_id: u64) -> Option<(usize, usize, u
 }
 
 #[cfg(test)]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+pub(crate) fn shown_and_pinned_sets_for_test(
+    scope: u64,
+    source_id: u64,
+) -> Option<((*const u64, usize), (*const u64, usize))> {
+    let c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
+    let rec = c.heads.get(&HeadKey { scope, source_id })?;
+    let shown = rec.shown_last_frame.as_slice();
+    let pinned = rec.pinned_for_submit.as_slice();
+    Some(((shown.as_ptr(), shown.len()), (pinned.as_ptr(), pinned.len())))
+}
+
+#[cfg(test)]
 mod small_atlas_set_tests {
     use super::SmallAtlasSet;
 
@@ -787,7 +807,7 @@ mod small_atlas_set_tests {
 
         let mut set = SmallAtlasSet::default();
         assert!(set.is_empty());
-        assert_eq!(set.as_slice(), &[]);
+        assert!(set.as_slice().is_empty());
         assert!(!set.remove(1));
 
         assert!(set.insert(10));
@@ -799,6 +819,7 @@ mod small_atlas_set_tests {
         assert!(!set.insert(20));
         assert!(set.insert(30));
         assert!(matches!(set, SmallAtlasSet::Many(_)));
+        assert!(set.contains(20) && !set.contains(99));
         assert_eq!(set.clone().as_slice(), &[10, 20, 30]);
 
         assert!(!set.remove(99));

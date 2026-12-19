@@ -234,11 +234,13 @@ pub(crate) fn drain_events_since(cursor: &mut u64, scope: u64) -> Result<Vec<Res
 }
 
 impl super::BudgetCoordinator {
-    fn clear_pinned_for_atlas(&mut self, atlas_id: u64) {
+    fn clear_pinned_for_atlas(&mut self, atlas_id: u64, keep_drawn: bool) {
         let Self { heads, atlas_pinned, .. } = self;
         if let Some(pinned) = atlas_pinned.get_mut(&atlas_id) {
             for key in pinned.drain(..) {
-                if let Some(rec) = heads.get_mut(&key) {
+                if let Some(rec) = heads.get_mut(&key)
+                    && !(keep_drawn && rec.drawn_this_frame.contains(atlas_id))
+                {
                     rec.pinned_for_submit.remove(atlas_id);
                 }
             }
@@ -279,7 +281,7 @@ pub fn finish_atlas_frame(atlas_id: u64, defer_unpin_until_submit: bool) -> EndF
     let mut actions = Vec::new();
     let excess_tail_bytes = {
         let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
-        c.clear_pinned_for_atlas(atlas_id);
+        c.clear_pinned_for_atlas(atlas_id, defer_unpin_until_submit);
         // Enforce BEFORE clearing `drawn_this_frame` so anything drawn in this frame is strictly
         // protected from eviction on this frame's `end_frame`.
         let excess = c.enforce_locked(None, &mut actions);
@@ -310,7 +312,7 @@ pub fn unpin_atlas_after_submit(atlas_id: u64) {
         return;
     }
     let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
-    c.clear_pinned_for_atlas(atlas_id);
+    c.clear_pinned_for_atlas(atlas_id, false);
 }
 
 /// Idle rest (`GiveBackUnused`) under a budget: keeps heads drawn in `atlas_id`'s last frame
