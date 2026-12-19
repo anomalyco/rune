@@ -74,26 +74,26 @@ fn decode_help(link: Option<usize>) -> HelpKind {
 /// Borrowed counterpart of [`Target`] for zero-allocation tooltip change detection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)] pub struct TargetRef<'a> {
-    #[doc(hidden)] pub path: &'a str,
+    #[doc(hidden)] pub path: &'a types::NodePath,
     #[doc(hidden)] pub link: Option<usize>,
 }
 
 impl TargetRef<'_> {
     #[inline]
     #[doc(hidden)] pub fn from_target(target: &Target) -> TargetRef<'_> {
-        TargetRef { path: target.path.as_str(), link: target.link }
+        TargetRef { path: &target.path, link: target.link }
     }
 
     #[inline]
     #[doc(hidden)] pub fn into_owned(self) -> Target {
-        Target { path: self.path.to_owned(), link: self.link }
+        Target { path: self.path.clone(), link: self.link }
     }
 }
 
 impl Target {
     #[inline]
     #[doc(hidden)] pub fn matches(&self, other: TargetRef<'_>) -> bool {
-        self.link == other.link && self.path == other.path
+        self.link == other.link && self.path == *other.path
     }
 }
 
@@ -144,13 +144,33 @@ fn overlaps(a: [f32; 4], b: [f32; 4]) -> bool {
     a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
 }
 
+/// Appends `a` minus `b` (x0 y0 x1 y1), as up to four rects, into `out`: the bands above and
+/// below `b`, then the pieces left and right of it.
+#[inline]
+fn subtract_into(a: [f32; 4], b: [f32; 4], out: &mut Vec<[f32; 4]>) {
+    if !overlaps(a, b) {
+        out.push(a);
+        return;
+    }
+    let (y0, y1) = (b[1].max(a[1]), b[3].min(a[3]));
+    for r in [
+        [a[0], a[1], a[2], y0],
+        [a[0], y1, a[2], a[3]],
+        [a[0], y0, b[0].max(a[0]), y1],
+        [b[2].min(a[2]), y0, a[2], y1],
+    ] {
+        if r[2] > r[0] && r[3] > r[1] {
+            out.push(r);
+        }
+    }
+}
+
 /// `a` minus `b` (x0 y0 x1 y1), as up to four rects: the bands above and below `b`, then the
 /// pieces left and right of it.
 #[doc(hidden)] pub fn subtract(a: [f32; 4], b: [f32; 4]) -> Vec<[f32; 4]> {
-    if !overlaps(a, b) { return vec![a]; }
-    let (y0, y1) = (b[1].max(a[1]), b[3].min(a[3]));
-    [[a[0], a[1], a[2], y0], [a[0], y1, a[2], a[3]], [a[0], y0, b[0].max(a[0]), y1], [b[2].min(a[2]), y0, a[2], y1]]
-        .into_iter().filter(|r| r[2] > r[0] && r[3] > r[1]).collect()
+    let mut out = Vec::new();
+    subtract_into(a, b, &mut out);
+    out
 }
 
 impl capture::PointerState {
@@ -468,7 +488,7 @@ impl RuntimeCore {
 
     #[inline]
     fn help_target_ref(&self, i: usize, link: Option<usize>) -> TargetRef<'_> {
-        TargetRef { path: self.tree.nodes[i].path.as_str(), link }
+        TargetRef { path: &self.tree.nodes[i].path, link }
     }
 
     /// Whether the current pointer position changes what the tooltip machine sees, so a host
@@ -577,18 +597,30 @@ impl RuntimeCore {
         }
     }
 
-    /// The parts of help element `h`'s rect `r` that nothing interactive drawn over it (not
-    /// inside it), from hit `seq` on, covers.
-    fn unoccluded(&self, h: usize, r: [f32; 4], seq: usize) -> Vec<[f32; 4]> {
-        let mut parts = vec![self.hit_screen_rect(self.tree.nodes[h].id, r)];
+    /// Populates `parts` with the pieces of help element `h`'s rect `r` that nothing interactive
+    /// drawn over it (not inside it), from hit `seq` on, covers, reusing `scratch` to ping-pong.
+    fn unoccluded(
+        &self,
+        h: usize,
+        r: [f32; 4],
+        seq: usize,
+        parts: &mut Vec<[f32; 4]>,
+        scratch: &mut Vec<[f32; 4]>,
+    ) {
+        parts.clear();
+        parts.push(self.hit_screen_rect(self.tree.nodes[h].id, r));
         for &(id, o) in self.hit.hits_since(seq) {
             let o = self.hit_screen_rect(id, o);
             if !parts.iter().any(|p| overlaps(*p, o)) { continue; }
             let Some(&t) = self.tree.node_index.get(&id) else { continue };
             if std::iter::successors(Some(t), |&p| self.tree.nodes[p].parent()).any(|p| p == h) { continue; }
-            parts = parts.into_iter().flat_map(|p| subtract(p, o)).collect();
+            scratch.clear();
+            for &p in parts.iter() {
+                subtract_into(p, o, scratch);
+            }
+            std::mem::swap(parts, scratch);
+            if parts.is_empty() { break; }
         }
-        parts
     }
 
     /// After `build`'s hits: track the rest, show or hide the tooltip and draw it.
@@ -599,13 +631,18 @@ impl RuntimeCore {
         self.pointer.help.drawn_surfaces = [None, None];
         if self.pointer.native_help(self.commit.defaults.help.is_some()) {
             // Nothing behind a modal, and only where nothing else is drawn over the element.
-            let mut regions = Vec::new();
+            // Detach before borrowing `self` so retained capacity survives across frames while a
+            // panic leaves `self.pointer.help.regions` cleanly empty.
+            let mut regions = std::mem::take(&mut self.pointer.help.regions);
+            regions.clear();
+            let (mut parts, mut scratch) = (Vec::new(), Vec::new());
             for &(id, r, seq, link) in self.hit.help_hits() {
                 let Some(&i) = self.tree.node_index.get(&id) else { continue };
                 let Some(text) = self.help_text(i, link) else { continue };
                 if self.subtree_exiting(i) || !self.allowed(i) { continue; }
                 let words = crate::el::help_words(text);
-                regions.extend(self.unoccluded(i, r, seq).into_iter().map(|p| (p, words.clone().into_owned())));
+                self.unoccluded(i, r, seq, &mut parts, &mut scratch);
+                regions.extend(parts.iter().map(|&p| (p, words.clone().into_owned())));
             }
             self.pointer.help.regions = regions;
             self.pointer.help.tip = None;

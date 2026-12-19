@@ -95,13 +95,13 @@ impl RuntimeCore {
             | Action::ScrollSnap(p, _)
             | Action::GrowthSettled(p)
             | Action::AnimComplete { path: Some(p), .. }
+            | Action::AnyPress(p, ..)
             | Action::SelectionChange(p, _) => self.path_local_only(p.as_str()),
             Action::Dismiss(p)
             | Action::Press(p, ..)
             | Action::DoublePress(p, ..)
             | Action::MiddlePress(p, ..)
             | Action::ModifiedPress(p, ..)
-            | Action::AnyPress(p, ..)
             | Action::Link(p, ..)
             | Action::LinkSecondary(p, ..)
             | Action::SecondaryPress(p, ..)
@@ -594,12 +594,12 @@ impl IntoIterator for ActionQueue {
         | Action::LongPress(path, _)
         | Action::LongPressDrag(path, _)
         | Action::EdgeDrag(path, _)
+        | Action::AnyPress(path, ..)
         | Action::SelectionChange(path, _) => Some(path.as_str()),
         Action::Press(path, ..)
         | Action::DoublePress(path, ..)
         | Action::MiddlePress(path, ..)
         | Action::ModifiedPress(path, ..)
-        | Action::AnyPress(path, ..)
         | Action::Link(path, ..)
         | Action::LinkSecondary(path, ..)
         | Action::SecondaryPress(path, ..) => Some(path),

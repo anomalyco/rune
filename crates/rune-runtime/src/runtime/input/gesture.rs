@@ -672,7 +672,7 @@ impl RuntimeCore {
         for i in matched {
             let point = self.pointer_event(i, x, y).with_touch(touch);
             let path = self.tree.nodes[i].path.clone();
-            self.frame.queue.push_press(Action::AnyPress(path.to_string(), button, point), activation);
+            self.frame.queue.push_press(Action::AnyPress(path, button, point), activation);
         }
     }
 
