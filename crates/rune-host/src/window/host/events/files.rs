@@ -46,6 +46,20 @@ impl Host {
         #[cfg(not(any(target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))))]
         let native: Vec<FileStep> = Vec::new();
         let Some(l) = self.win.as_ref().filter(|_| self.life.shown()) else {
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            if let Some(l) = self.win.as_ref() {
+                if l.native.drop_target.is_some() {
+                    crate::platform::wayland::drop::set_feedback(
+                        &l.window,
+                        Some(&crate::DropFeedback::none()),
+                    );
+                }
+                #[cfg(feature = "x11")]
+                if l.native.x11_drag_window.is_some() {
+                    use winit::platform::x11::WindowExtX11;
+                    l.window.set_x11_dnd_feedback(false);
+                }
+            }
             self.files = FileDrop::default();
             return;
         };

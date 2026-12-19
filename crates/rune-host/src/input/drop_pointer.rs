@@ -29,6 +29,13 @@ impl DropPointer {
     /// The pointer over `window`'s content, in the points of a view zoomed `zoom` times
     /// (`Cx::zoom`) from its top-left, when the platform can say.
     #[doc(hidden)] pub fn sample(&self, window: &Window, zoom: f32) -> Option<(f32, f32)> {
+        #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
+        {
+            use winit::platform::x11::WindowExtX11;
+            if let Some(pos) = window.x11_dnd_drop_root_position() {
+                return screen_to_window(window, pos).map(|(x, y)| (x / zoom, y / zoom));
+            }
+        }
         self.sample_window(window).map(|(x, y)| (x / zoom, y / zoom))
     }
 

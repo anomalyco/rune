@@ -446,6 +446,14 @@ impl OverlayCore {
                 }
                 return;
             }
+            #[cfg(feature = "x11")]
+            if self.x11_drag_window.is_some()
+                && let Some(window) = self.live_window()
+                && let Some(fb) = rt.drop_feedback()
+            {
+                use winit::platform::x11::WindowExtX11;
+                window.set_x11_dnd_feedback(!fb.accepted_operations().is_empty());
+            }
         }
         let _ = rt.take_drop_finishes();
     }

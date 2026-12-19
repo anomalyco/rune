@@ -1,6 +1,6 @@
 //! X11 window handle (`X11Window`, `X11WindowState`) and [`PlatformWindow`] implementation.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
@@ -72,6 +72,10 @@ pub(crate) struct X11WindowInner {
     pub(crate) state: Mutex<X11WindowState>,
     pub(crate) wm_state_changed: AtomicBool,
     pub(crate) redraw_requested: AtomicBool,
+    pub(crate) dnd_feedback_managed: AtomicBool,
+    pub(crate) dnd_feedback: AtomicU8,
+    pub(crate) pending_dnd_status_source: AtomicU32,
+    pub(crate) dnd_drop_root: AtomicU64,
     pub(crate) sync_counter: Mutex<Option<SyncCounter>>,
     pub(crate) ime_tx: Sender<ImeRequest>,
     pub(crate) wake_pipe: Arc<WakePipe>,
@@ -276,6 +280,10 @@ impl X11WindowInner {
             }),
             wm_state_changed: AtomicBool::new(false),
             redraw_requested: AtomicBool::new(true),
+            dnd_feedback_managed: AtomicBool::new(false),
+            dnd_feedback: AtomicU8::new(crate::platform::x11::DND_FEEDBACK_UNKNOWN),
+            pending_dnd_status_source: AtomicU32::new(0),
+            dnd_drop_root: AtomicU64::new(0),
             sync_counter: Mutex::new(sync_counter),
             ime_tx,
             wake_pipe,

@@ -11,9 +11,13 @@
 #[doc(hidden)] pub mod protocol;
 #[doc(hidden)] pub mod setup;
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
+#[doc(hidden)] pub mod windows;
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 #[doc(hidden)] pub mod wire;
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
 #[doc(hidden)] pub mod x11_ops;
 
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
-#[doc(hidden)] pub use wire::{WindowGuard, begin_drag, pump, shutdown};
+#[doc(hidden)] pub use windows::WindowGuard;
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "x11"))]
+#[doc(hidden)] pub use wire::{begin_drag, pump, shutdown};

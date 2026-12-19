@@ -189,7 +189,7 @@ fn hints_and_x11_scale_guards_reject_non_normal_huge_and_negative_inputs() {
 
 #[test]
 fn pending_dnd_request_ignores_stale_window_source_target_and_time_replies() {
-    let req = PendingDndRequest { requestor: 2, source: 10, target: 42, time: 200 };
+    let req = PendingDndRequest { requestor: 2, source: 10, target: 42, time: 200, for_drop: false };
     assert!(matches_pending_dnd_request(Some(req), Some(10), 2, 42, 200));
     assert!(!matches_pending_dnd_request(Some(req), Some(10), 1, 42, 200));
     assert!(!matches_pending_dnd_request(Some(req), Some(20), 2, 42, 200));
@@ -204,6 +204,14 @@ fn pending_dnd_request_ignores_stale_window_source_target_and_time_replies() {
     assert!(matches_pending_dnd_request(Some(current), Some(10), 2, 42, 250));
     assert!(!matches_pending_dnd_request(Some(current), Some(10), 2, 99, CURRENT_TIME));
     assert!(!matches_pending_dnd_request(Some(current), Some(10), 1, 42, CURRENT_TIME));
+
+    let drop_req = PendingDndRequest { for_drop: true, time: 512, ..req };
+    assert!(matches_pending_dnd_request(Some(drop_req), Some(10), 2, 42, 512));
+    assert!(!matches_pending_dnd_request(Some(drop_req), Some(10), 2, 42, 513));
+    assert!(!matches_pending_dnd_request(Some(drop_req), Some(10), 2, 42, CURRENT_TIME));
+    let drop_v0 = PendingDndRequest { time: CURRENT_TIME, ..drop_req };
+    assert!(matches_pending_dnd_request(Some(drop_v0), Some(10), 2, 42, CURRENT_TIME));
+    assert!(matches_pending_dnd_request(Some(drop_v0), Some(10), 2, 42, 999));
 }
 
 fn drain_window_events(sink: &mut EventSink) -> Vec<(WindowId, WindowEvent)> {

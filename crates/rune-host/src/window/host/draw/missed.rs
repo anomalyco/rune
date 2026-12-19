@@ -151,6 +151,18 @@ impl Host {
             stepped,
             now,
         );
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+        {
+            let fb = self.app.rt().drop_feedback();
+            if l.native.drop_target.is_some() {
+                crate::platform::wayland::drop::set_feedback(&l.window, fb);
+            }
+            #[cfg(feature = "x11")]
+            if l.native.x11_drag_window.is_some() && let Some(fb) = fb {
+                use winit::platform::x11::WindowExtX11;
+                l.window.set_x11_dnd_feedback(!fb.accepted_operations().is_empty());
+            }
+        }
         for effect in effects {
             match effect {
                 BackoffEffect::StopPacing => l.stop_pacing(),
@@ -225,6 +237,18 @@ impl Host {
         if shown {
             self.app.set_live_visible(false);
             self.app.covered_wake();
+            #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            if let Some(l) = self.win.as_ref() {
+                let fb = self.app.rt().drop_feedback();
+                if l.native.drop_target.is_some() {
+                    crate::platform::wayland::drop::set_feedback(&l.window, fb);
+                }
+                #[cfg(feature = "x11")]
+                if l.native.x11_drag_window.is_some() && let Some(fb) = fb {
+                    use winit::platform::x11::WindowExtX11;
+                    l.window.set_x11_dnd_feedback(!fb.accepted_operations().is_empty());
+                }
+            }
             let _ = self.app.rt_mut().take_hold_frame();
             self.clipboard.flush_core(self.app.rt_mut());
             self.frame_reports.skipped(crate::FrameSkip::Covered);

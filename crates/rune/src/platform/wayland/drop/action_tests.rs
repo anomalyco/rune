@@ -21,7 +21,7 @@ fn step_vec(seq: &mut Seq, state: &mut State, event: Event) -> Vec<Effect> {
 }
 
 fn offer_with_actions(id: u32, version: u32, source_actions: DragOperations, selected: SelectedAction) -> OfferInfo {
-    OfferInfo { id, version, has_uri_list: true, text_mime: None, source_actions: Some(source_actions), selected_action: selected }
+    OfferInfo { id, version, has_uri_list: true, text_mime: None, promised_hover_paths: None, source_actions: Some(source_actions), selected_action: selected }
 }
 
 fn enter_hover(

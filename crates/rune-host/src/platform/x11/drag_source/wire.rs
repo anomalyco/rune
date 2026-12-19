@@ -10,10 +10,11 @@
 use std::cell::RefCell;
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use rune_core::fx::{FxHashMap, FxHashSet};
+use rune_core::fx::FxHashMap;
 use rune_x11::{
     self as x11, Event as XEvent, ReplyError,
     xproto::{ChangeWindowAttributesAux, EventMask, MotionNotifyEvent, PropMode, Property},
@@ -25,6 +26,7 @@ use super::protocol::{
     decode_finished, decode_status, encode_drop, encode_enter, encode_leave, encode_position,
     x11_offers_from_item,
 };
+use super::windows::is_own_window;
 use super::x11_ops::{
     Disconnected, DragDriver, PollWait, SessionSetup, StepControl, check_conn, classify_poll,
     cleanup_setup, find_xdnd_target, handle_xds_selection, is_conn_dead, mods_from_mask,
@@ -42,37 +44,6 @@ use crate::platform::wayland::pipe::unix::{
 const CANCEL_NONE: u8 = 0;
 const CANCEL_WINDOW_CLOSED: u8 = 1;
 const CANCEL_SHUTDOWN: u8 = 2;
-
-fn own_windows() -> &'static Mutex<FxHashSet<u32>> {
-    static OWN: OnceLock<Mutex<FxHashSet<u32>>> = OnceLock::new();
-    OWN.get_or_init(|| Mutex::new(FxHashSet::default()))
-}
-
-fn is_own_window(xid: u32) -> bool {
-    own_windows().lock().unwrap_or_else(|e| e.into_inner()).contains(&xid)
-}
-
-/// RAII guard registering one Rune X11 window for `DragItem::within_app` muting and automatic
-/// drag cancellation if the origin window closes mid-drag.
-#[doc(hidden)] pub struct WindowGuard {
-    xid: u32,
-}
-
-impl WindowGuard {
-    /// Registers `window`'s X11 XID, returning `None` off X11 (e.g. Wayland).
-    #[doc(hidden)] pub fn register(window: &winit::window::Window) -> Option<Self> {
-        let (xid, _) = crate::platform::x11::window_ids(window)?;
-        own_windows().lock().unwrap_or_else(|e| e.into_inner()).insert(xid);
-        Some(Self { xid })
-    }
-}
-
-impl Drop for WindowGuard {
-    fn drop(&mut self) {
-        own_windows().lock().unwrap_or_else(|e| e.into_inner()).remove(&self.xid);
-        cancel_for_window(self.xid);
-    }
-}
 
 struct ActiveWorker {
     drag_id: DragId,
@@ -147,7 +118,7 @@ fn report_done(done: Done, outcome: DragOutcome) {
     }
 }
 
-fn cancel_for_window(xid: u32) {
+pub(super) fn cancel_for_window(xid: u32) {
     let mut cancelled: Option<Done> = None;
     UI_STATE.try_with(|cell| {
         let mut st = cell.borrow_mut();
@@ -224,6 +195,7 @@ fn cancel_for_window(xid: u32) {
     });
     let offered_ops = start.item.operations();
     let within_app = start.item.drops_within_app();
+    let promised_hover = crate::platform::wayland::drag_source::promised::promised_hover_paths(&start.item);
 
     let single_promise = (start.item.promises().len() == 1
         && start.item.paths().is_empty()
@@ -268,6 +240,7 @@ fn cancel_for_window(xid: u32) {
             origin_window,
             offered_ops,
             within_app,
+            promised_hover,
             setup,
             worker_stop,
             worker_cancel,
@@ -300,6 +273,9 @@ fn cancel_for_window(xid: u32) {
 
 struct Worker {
     state: machine::State,
+    // Drop before `setup` so the XID registry entry is removed strictly before `source_window`
+    // is destroyed or the X11 connection closes, even if the worker thread unwinds.
+    promised_guard: Option<winit::platform::x11::X11PromisedDragGuard>,
     setup: SessionSetup,
     deadline: Option<Instant>,
     outcome: Option<DragOutcome>,
@@ -401,6 +377,11 @@ impl DragDriver for Worker {
     }
 
     fn on_event(&mut self, ev: XEvent) -> StepControl {
+        if matches!(&ev, XEvent::ButtonRelease(b) if b.detail == 1)
+            && let Some(guard) = self.promised_guard.as_ref()
+        {
+            guard.mark_drop_released();
+        }
         match handle_xevent(&mut self.state, &self.setup, ev) {
             Ok(fx) => self.apply_effects(fx),
             Err(Disconnected) => StepControl::Disconnected,
@@ -475,16 +456,20 @@ fn run_worker(
     origin_window: u32,
     offered_ops: rune_transfer::drag_out::DragOperations,
     within_app: bool,
+    promised_hover: Option<Arc<[PathBuf]>>,
     setup: SessionSetup,
     stop: Arc<StopSignal>,
     cancel_reason: Arc<AtomicU8>,
     completed: Arc<Mutex<Vec<(DragId, DragOutcome)>>>,
     wake: Wake,
 ) {
+    let promised_guard = promised_hover
+        .map(|paths| winit::platform::x11::X11PromisedDragGuard::register(setup.source_window, paths));
     let conn_fd = setup.conn.as_raw_fd();
     let stop_fd = stop.poll_fd();
     let mut worker = Worker {
         state: machine::State::Idle,
+        promised_guard,
         setup,
         deadline: None,
         outcome: None,
@@ -532,6 +517,7 @@ fn run_worker(
     }
 
     drop(stop);
+    drop(worker.promised_guard);
     if worker.display_lost {
         drop(worker.setup);
     } else {

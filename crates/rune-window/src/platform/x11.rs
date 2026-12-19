@@ -17,6 +17,15 @@ macro_rules! if_x11 {
     }};
 }
 
+pub use super::x11_dnd::X11PromisedDragGuard;
+#[allow(unused_imports)]
+pub(crate) use super::x11_dnd::{
+    DND_FEEDBACK_REJECTED, DND_FEEDBACK_UNKNOWN, DeferOutcome, PromisedPositionStatus,
+    decode_xdnd_position_root, defer_pending_status, lookup_x11_promised_drag, pack_dnd_drop_root,
+    store_feedback_and_take_pending, unpack_dnd_drop_root, x11_promised_drop_accepted,
+    x11_promised_position_status,
+};
+
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "redox")), feature = "x11"))]
 use crate::unix::x11::{X11Window, connection::XConnection, ops as x11_ops};
 
@@ -205,6 +214,12 @@ pub trait WindowExtX11 {
     fn x11_root_geometry(&self) -> Option<(i32, i32, u32, u32)>;
     fn take_wm_state_changed(&self) -> bool;
     fn ack_sync_request(&self) -> bool;
+    /// Marks whether the host supplies explicit XDND drop acceptance via [`Self::set_x11_dnd_feedback`].
+    fn set_x11_dnd_feedback_managed(&self, managed: bool);
+    /// Updates the hovered XDND acceptance for this window and flushes any deferred `XdndStatus`.
+    fn set_x11_dnd_feedback(&self, accepted: bool);
+    /// Returns the latched root-window coordinates `(x, y)` of an accepted promised XDND drop.
+    fn x11_dnd_drop_root_position(&self) -> Option<(i32, i32)>;
 }
 
 impl WindowExtX11 for Window {
@@ -290,6 +305,15 @@ impl WindowExtX11 for Window {
     }
     fn ack_sync_request(&self) -> bool {
         if_x11!(as_x11_window(self).is_some_and(|w| w.inner.ack_sync_request()), else false)
+    }
+    fn set_x11_dnd_feedback_managed(&self, managed: bool) {
+        if_x11!(if let Some(w) = as_x11_window(self) { w.inner.set_dnd_feedback_managed(managed); }, else { let _ = managed; })
+    }
+    fn set_x11_dnd_feedback(&self, accepted: bool) {
+        if_x11!(if let Some(w) = as_x11_window(self) { w.inner.set_dnd_feedback(accepted); }, else { let _ = accepted; })
+    }
+    fn x11_dnd_drop_root_position(&self) -> Option<(i32, i32)> {
+        if_x11!(as_x11_window(self).and_then(|w| w.inner.dnd_drop_root_position()), else None)
     }
 }
 
