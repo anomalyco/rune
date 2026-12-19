@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 
 pub mod convert;
 mod dirty;
+mod encode;
 mod gpu_only;
 mod update;
 

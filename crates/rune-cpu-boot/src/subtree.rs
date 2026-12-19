@@ -76,9 +76,12 @@ pub fn paint_prepared_subtree_pixels(
         }
     }
 
+    let Some(byte_len) = rune_paint::checked_capture_bytes(w, h, rune_paint::MAX_SUBTREE_CAPTURE_BYTES) else {
+        return Err(subtree_err(format_args!("element {key:?} ({w}x{h}) exceeds capture size limit")));
+    };
+    let mut buf = rune_paint::try_alloc_capture_rgba(byte_len)?;
     let bins = Bins::of(&scene);
     let tiles: Vec<u32> = (0..bins.tile_count() as u32).collect();
-    let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
     let mut target = Target::new(&mut buf, w, h);
     match pool {
         Some(pool) => {

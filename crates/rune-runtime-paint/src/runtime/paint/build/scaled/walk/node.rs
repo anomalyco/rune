@@ -368,7 +368,7 @@ impl PaintBuildScaledWalkNodeCoreExt for RuntimeCore {
             screen_r = t.bbox(screen_r);
         }
         if let Some(key) = subtree_key {
-            target.fit_subtree(mode, key, screen_r)?;
+            target.fit_subtree(mode, key, screen_r, sc * s)?;
         }
         let vp = target.viewport;
 

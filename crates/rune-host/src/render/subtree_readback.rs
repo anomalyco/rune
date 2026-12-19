@@ -1,5 +1,5 @@
 //! Non-blocking GPU offscreen rendering and async staging readback for isolated element
-//! subtrees (`Tx::capture_subtree`).
+//! subtrees (`Tx::capture_subtree` and `Tx::capture_subtree_with`).
 
 use std::sync::{Arc, Mutex};
 
@@ -10,19 +10,70 @@ use super::{Gpu, Renderer};
 /// A completed or immediately failed subtree capture paired with its runtime-owned request ID.
 #[doc(hidden)] pub type SubtreeReadbackResult = (u64, Result<crate::Pixels, String>);
 
+/// One prepared subtree capture ready for [`SubtreeReadbackQueue::submit_prepared`]:
+/// `(id, capture, max_bytes, allow_tiling)`.
+#[doc(hidden)] pub type PreparedSubtreeReadback = (u64, SubtreeCapture, u64, bool);
+
+type MapStatus = Arc<Mutex<Option<Result<(), String>>>>;
+
 #[cold]
 #[inline(never)]
 fn oversize(args: std::fmt::Arguments<'_>) -> String {
     std::fmt::format(args)
 }
 
-/// One GPU subtree capture awaiting its non-blocking `map_async` readback completion.
-#[doc(hidden)] pub struct InFlightCapture {
-    id: u64,
+fn enqueue_readback_map(
+    readback: &rune_staging::Readback,
+    wake: impl Fn() + Send + Sync + 'static,
+) -> MapStatus {
+    let status: MapStatus = Arc::new(Mutex::new(None));
+    let slot = status.clone();
+    readback
+        .buffer()
+        .slice(..)
+        .map_async(rune_gpu::MapMode::Read, move |res| {
+            let outcome = res.map_err(|e| format!("GPU readback failed: {e}"));
+            *crate::sync::lock_unpoisoned(&slot) = Some(outcome);
+            wake();
+        });
+    status
+}
+
+struct InFlightTile {
+    tile: rune_paint::CaptureTile,
     readback: rune_staging::Readback,
-    bgra: bool,
-    srgb_target: bool,
-    status: Arc<Mutex<Option<Result<(), String>>>>,
+    status: MapStatus,
+}
+
+enum InFlightKind {
+    Single {
+        id: u64,
+        readback: rune_staging::Readback,
+        bgra: bool,
+        srgb_target: bool,
+        status: MapStatus,
+    },
+    Tiled {
+        id: u64,
+        width: u32,
+        height: u32,
+        bgra: bool,
+        srgb_target: bool,
+        remaining: usize,
+        stitched: Vec<u8>,
+        tiles: Vec<Option<InFlightTile>>,
+    },
+}
+
+/// One GPU subtree capture awaiting its non-blocking `map_async` readback completion.
+#[doc(hidden)] pub struct InFlightCapture(InFlightKind);
+
+impl InFlightCapture {
+    fn id(&self) -> u64 {
+        match &self.0 {
+            InFlightKind::Single { id, .. } | InFlightKind::Tiled { id, .. } => *id,
+        }
+    }
 }
 
 /// Non-blocking queue of in-flight GPU subtree captures owned by a live host (window, overlay, or
@@ -49,32 +100,107 @@ impl SubtreeReadbackQueue {
         wake: impl Fn() + Send + Sync + Clone + 'static,
     ) -> Vec<SubtreeReadbackResult> {
         let mut immediate = Vec::new();
-        let max_dim = renderer.max_texture_dim();
+        let max_dim = renderer.max_texture_dim().max(1);
         for (id, capture) in prepared {
-            if gpu.is_lost() {
-                immediate.push((*id, Err("GPU device lost".into())));
-                continue;
+            if let Some(err) = self.submit_one(
+                gpu,
+                renderer,
+                images,
+                atlas,
+                *id,
+                capture,
+                rune_paint::MAX_SUBTREE_CAPTURE_BYTES,
+                false,
+                max_dim,
+                wake.clone(),
+            ) {
+                immediate.push((*id, Err(err)));
             }
-            let (w, h) = capture.size;
-            if w == 0 || h == 0 {
-                immediate.push((*id, Err("subtree capture has zero size".into())));
-                continue;
+        }
+        immediate
+    }
+
+    #[must_use]
+    #[doc(hidden)] pub fn submit_prepared(
+        &mut self,
+        gpu: &Gpu,
+        renderer: &mut Renderer,
+        images: &mut crate::pixels::ImageAtlas,
+        atlas: &mut crate::text::Atlas,
+        prepared: &[PreparedSubtreeReadback],
+        wake: impl Fn() + Send + Sync + Clone + 'static,
+    ) -> Vec<SubtreeReadbackResult> {
+        let max_dim = renderer.max_texture_dim();
+        self.submit_prepared_with_max_dim(gpu, renderer, images, atlas, prepared, max_dim, wake)
+    }
+
+    #[must_use]
+    #[doc(hidden)] pub fn submit_prepared_with_max_dim(
+        &mut self,
+        gpu: &Gpu,
+        renderer: &mut Renderer,
+        images: &mut crate::pixels::ImageAtlas,
+        atlas: &mut crate::text::Atlas,
+        prepared: &[PreparedSubtreeReadback],
+        max_dim: u32,
+        wake: impl Fn() + Send + Sync + Clone + 'static,
+    ) -> Vec<SubtreeReadbackResult> {
+        let mut immediate = Vec::new();
+        let tile_dim = max_dim.min(renderer.max_texture_dim()).max(1);
+        for (id, capture, max_bytes, allow_tiling) in prepared {
+            if let Some(err) = self.submit_one(
+                gpu,
+                renderer,
+                images,
+                atlas,
+                *id,
+                capture,
+                *max_bytes,
+                *allow_tiling,
+                tile_dim,
+                wake.clone(),
+            ) {
+                immediate.push((*id, Err(err)));
             }
-            if w > max_dim || h > max_dim {
-                immediate.push((
-                    *id,
-                    Err(oversize(format_args!(
-                        "subtree capture ({w}x{h}) exceeds GPU max texture size {max_dim}"
-                    ))),
-                ));
-                continue;
-            }
-            let target_format = renderer.subtree_target_format(capture.srgb_blend);
-            let bgra = matches!(
-                target_format,
-                rune_gpu::TextureFormat::Bgra8Unorm | rune_gpu::TextureFormat::Bgra8UnormSrgb
-            );
-            let srgb_target = target_format.is_srgb();
+        }
+        immediate
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_one(
+        &mut self,
+        gpu: &Gpu,
+        renderer: &mut Renderer,
+        images: &mut crate::pixels::ImageAtlas,
+        atlas: &mut crate::text::Atlas,
+        id: u64,
+        capture: &SubtreeCapture,
+        max_bytes: u64,
+        allow_tiling: bool,
+        max_dim: u32,
+        wake: impl Fn() + Send + Sync + Clone + 'static,
+    ) -> Option<String> {
+        if gpu.is_lost() {
+            return Some("GPU device lost".into());
+        }
+        let (w, h) = capture.size;
+        if w == 0 || h == 0 {
+            return Some("subtree capture has zero size".into());
+        }
+        let cap = max_bytes.min(rune_paint::MAX_SUBTREE_CAPTURE_BYTES);
+        if rune_paint::checked_capture_bytes(w, h, cap).is_none() {
+            return Some(oversize(format_args!(
+                "subtree capture ({w}x{h}) exceeds capture byte limit {cap}"
+            )));
+        }
+        let target_format = renderer.subtree_target_format(capture.srgb_blend);
+        let bgra = matches!(
+            target_format,
+            rune_gpu::TextureFormat::Bgra8Unorm | rune_gpu::TextureFormat::Bgra8UnormSrgb
+        );
+        let srgb_target = target_format.is_srgb();
+
+        if w <= max_dim && h <= max_dim {
             let readback = renderer.render_subtree_to_readback(
                 &gpu.device,
                 &gpu.queue,
@@ -83,28 +209,62 @@ impl SubtreeReadbackQueue {
                 capture,
                 target_format,
             );
-            let status: Arc<Mutex<Option<Result<(), String>>>> = Arc::new(Mutex::new(None));
-            let slot = status.clone();
-            let wake_map = wake.clone();
-            readback
-                .buffer()
-                .slice(..)
-                .map_async(rune_gpu::MapMode::Read, move |res| {
-                    let outcome = res.map_err(|e| format!("GPU readback failed: {e}"));
-                    *crate::sync::lock_unpoisoned(&slot) = Some(outcome);
-                    wake_map();
-                });
-            let wake_done = wake.clone();
-            gpu.queue.on_submitted_work_done(wake_done);
-            self.in_flight.push(InFlightCapture {
-                id: *id,
+            let status = enqueue_readback_map(&readback, wake.clone());
+            gpu.queue.on_submitted_work_done(wake);
+            self.in_flight.push(InFlightCapture(InFlightKind::Single {
+                id,
                 readback,
                 bgra,
                 srgb_target,
                 status,
-            });
+            }));
+            return None;
         }
-        immediate
+
+        if !allow_tiling {
+            return Some(oversize(format_args!(
+                "subtree capture ({w}x{h}) exceeds GPU max texture size {max_dim}"
+            )));
+        }
+
+        let (planned, total_bytes) = match rune_paint::plan_capture_tiles(w, h, max_dim, cap) {
+            Ok(plan) => plan,
+            Err(err) => return Some(err),
+        };
+        let stitched = match rune_paint::try_alloc_capture_rgba(total_bytes) {
+            Ok(buf) => buf,
+            Err(err) => return Some(err),
+        };
+        let mut tiles = Vec::with_capacity(planned.len());
+        for tile in planned {
+            if gpu.is_lost() {
+                return Some("GPU device lost".into());
+            }
+            let tile_capture = capture.shifted_tile(tile.x, tile.y, tile.width, tile.height);
+            let readback = renderer.render_subtree_to_readback(
+                &gpu.device,
+                &gpu.queue,
+                images,
+                atlas,
+                &tile_capture,
+                target_format,
+            );
+            let status = enqueue_readback_map(&readback, wake.clone());
+            tiles.push(Some(InFlightTile { tile, readback, status }));
+        }
+        gpu.queue.on_submitted_work_done(wake);
+        let remaining = tiles.len();
+        self.in_flight.push(InFlightCapture(InFlightKind::Tiled {
+            id,
+            width: w,
+            height: h,
+            bgra,
+            srgb_target,
+            remaining,
+            stitched,
+            tiles,
+        }));
+        None
     }
 
     #[must_use]
@@ -127,35 +287,107 @@ impl SubtreeReadbackQueue {
             return self
                 .in_flight
                 .drain(..)
-                .map(|item| (item.id, Err("GPU device lost".into())))
+                .map(|item| (item.id(), Err("GPU device lost".into())))
                 .collect();
         }
         let mut completed = Vec::new();
         let mut i = 0;
         while i < self.in_flight.len() {
-            let ready = crate::sync::lock_unpoisoned(&self.in_flight[i].status).take();
-            let Some(res) = ready else {
-                i += 1;
-                continue;
-            };
-            let item = self.in_flight.remove(i);
-            let outcome = match res {
-                Ok(()) => match item.readback.try_take_mapped() {
-                    Some(mut rgba) => {
-                        super::surface_alpha::premul_to_straight_rgba(
-                            &mut rgba,
-                            item.bgra,
-                            item.srgb_target,
-                        );
-                        let pixels = crate::Pixels::new();
-                        pixels.set(item.readback.width(), item.readback.height(), rgba);
-                        Ok(pixels)
+            match &mut self.in_flight[i].0 {
+                InFlightKind::Single { status, .. } => {
+                    let Some(res) = crate::sync::lock_unpoisoned(status).take() else {
+                        i += 1;
+                        continue;
+                    };
+                    let InFlightKind::Single { id, readback, bgra, srgb_target, .. } =
+                        self.in_flight.remove(i).0
+                    else {
+                        unreachable!()
+                    };
+                    let outcome = match res {
+                        Ok(()) => match readback.try_take_mapped() {
+                            Some(mut rgba) => {
+                                super::surface_alpha::premul_to_straight_rgba(
+                                    &mut rgba,
+                                    bgra,
+                                    srgb_target,
+                                );
+                                let pixels = crate::Pixels::new();
+                                pixels.set(readback.width(), readback.height(), rgba);
+                                Ok(pixels)
+                            }
+                            None => Err("GPU readback buffer was not mapped".into()),
+                        },
+                        Err(err) => Err(err),
+                    };
+                    completed.push((id, outcome));
+                }
+                InFlightKind::Tiled {
+                    width,
+                    height,
+                    bgra,
+                    srgb_target,
+                    remaining,
+                    stitched,
+                    tiles,
+                    ..
+                } => {
+                    let mut failed: Option<String> = None;
+                    for slot in tiles.iter_mut() {
+                        let ready = slot
+                            .as_ref()
+                            .and_then(|t| crate::sync::lock_unpoisoned(&t.status).take());
+                        let Some(res) = ready else { continue };
+                        let tile_item = slot.take().expect("tile slot present");
+                        match res {
+                            Ok(()) => match tile_item.readback.try_take_mapped() {
+                                Some(mut rgba) => {
+                                    super::surface_alpha::premul_to_straight_rgba(
+                                        &mut rgba,
+                                        *bgra,
+                                        *srgb_target,
+                                    );
+                                    if !rune_paint::blit_capture_tile(
+                                        stitched,
+                                        *width,
+                                        *height,
+                                        tile_item.tile,
+                                        &rgba,
+                                    ) {
+                                        failed =
+                                            Some("GPU readback tile dimensions mismatched".into());
+                                        break;
+                                    }
+                                    *remaining -= 1;
+                                }
+                                None => {
+                                    failed = Some("GPU readback buffer was not mapped".into());
+                                    break;
+                                }
+                            },
+                            Err(err) => {
+                                failed = Some(err);
+                                break;
+                            }
+                        }
                     }
-                    None => Err("GPU readback buffer was not mapped".into()),
-                },
-                Err(err) => Err(err),
-            };
-            completed.push((item.id, outcome));
+                    if let Some(err) = failed {
+                        let item = self.in_flight.remove(i);
+                        completed.push((item.id(), Err(err)));
+                    } else if *remaining == 0 {
+                        let InFlightKind::Tiled { id, width, height, stitched, .. } =
+                            self.in_flight.remove(i).0
+                        else {
+                            unreachable!()
+                        };
+                        let pixels = crate::Pixels::new();
+                        pixels.set(width, height, stitched);
+                        completed.push((id, Ok(pixels)));
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
         }
         completed
     }
@@ -165,7 +397,7 @@ impl SubtreeReadbackQueue {
     #[doc(hidden)] pub fn fail_all(&mut self, reason: &str) -> Vec<SubtreeReadbackResult> {
         self.in_flight
             .drain(..)
-            .map(|item| (item.id, Err(reason.to_owned())))
+            .map(|item| (item.id(), Err(reason.to_owned())))
             .collect()
     }
 }

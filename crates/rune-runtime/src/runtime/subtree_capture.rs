@@ -6,8 +6,13 @@
 //! `crate::render::offscreen`.
 
 use super::*;
-use crate::el::{SubtreeCaptureFn, SubtreeCaptureRequest};
+use crate::el::{
+    DEFAULT_SUBTREE_CAPTURE_MAX_BYTES, SubtreeCaptureFn, SubtreeCaptureOptions,
+    SubtreeCaptureRequest,
+};
 use crate::render::SubtreeCapture;
+
+const _: () = assert!(DEFAULT_SUBTREE_CAPTURE_MAX_BYTES == rune_paint::MAX_SUBTREE_CAPTURE_BYTES);
 
 /// Pending isolated element-subtree capture requests and callbacks owned by [`HostState`].
 #[derive(Default)]
@@ -17,7 +22,7 @@ use crate::render::SubtreeCapture;
     /// automatically on the CPU.
     hosted: bool,
     next_id: u64,
-    pending: Vec<(u64, String)>,
+    pending: Vec<(u64, String, Option<SubtreeCaptureOptions>)>,
     callbacks: Vec<(u64, SubtreeCaptureFn)>,
 }
 
@@ -40,12 +45,12 @@ impl RuntimeCore {
         if !cfg!(feature = "hot") && !crate::el::used::subtree_capture_used() {
             return;
         }
-        let Some((key, cb)) = request.take() else { return };
+        let Some((key, options, cb)) = request.take() else { return };
         let sc = &mut self.host.subtree_captures;
         sc.next_id += 1;
         let id = sc.next_id;
         sc.callbacks.push((id, cb));
-        sc.pending.push((id, key));
+        sc.pending.push((id, key, options));
     }
 
     /// Whether any [`Tx::capture_subtree`] request is waiting to be captured after this frame.
@@ -56,8 +61,8 @@ impl RuntimeCore {
             && !self.host.subtree_captures.pending.is_empty()
     }
 
-    /// Takes all pending `(id, key)` capture requests for a live host to execute.
-    #[doc(hidden)] pub fn take_subtree_captures(&mut self) -> Vec<(u64, String)> {
+    /// Takes all pending `(id, key, options)` capture requests for a live host to execute.
+    #[doc(hidden)] pub fn take_subtree_captures(&mut self) -> Vec<(u64, String, Option<SubtreeCaptureOptions>)> {
         std::mem::take(&mut self.host.subtree_captures.pending)
     }
 
@@ -87,12 +92,42 @@ impl RuntimeCore {
         &mut self,
         max_dim: u32,
     ) -> (Vec<(u64, SubtreeCapture)>, bool) {
+        let (prepared, resolved_now) = self.prepare_pending_subtree_captures_with(max_dim);
+        (prepared.into_iter().map(|(id, cap, _, _)| (id, cap)).collect(), resolved_now)
+    }
+
+    /// Takes all pending subtree capture requests, validating legacy `capture_subtree` requests
+    /// strictly against `max_dim` (single texture) and `capture_subtree_with` requests against
+    /// their configured `max_bytes` and tile-count budget (`allow_tiling = true`).
+    ///
+    /// Returns `(prepared, resolved_now)`, where each prepared tuple is
+    /// `(id, capture, max_bytes, allow_tiling)`.
+    #[doc(hidden)] pub fn prepare_pending_subtree_captures_with(
+        &mut self,
+        max_dim: u32,
+    ) -> (Vec<(u64, SubtreeCapture, u64, bool)>, bool) {
         let requests = self.take_subtree_captures();
         let mut prepared = Vec::with_capacity(requests.len());
         let mut resolved_now = false;
-        for (id, key) in requests {
-            match self.prepare_subtree_capture_bounded(&key, max_dim) {
-                Ok(capture) => prepared.push((id, capture)),
+        let max_dim = max_dim.max(1);
+        for (id, key, options) in requests {
+            let res = match options {
+                None => self
+                    .prepare_subtree_capture_bounded(&key, max_dim)
+                    .map(|cap| (cap, rune_paint::MAX_SUBTREE_CAPTURE_BYTES, false)),
+                Some(opts) => self.prepare_subtree_capture_with(&key, opts).and_then(|cap| {
+                    let (w, h) = cap.size;
+                    let max_bytes = opts.max_bytes.min(rune_paint::MAX_SUBTREE_CAPTURE_BYTES);
+                    if w > max_dim || h > max_dim {
+                        let _ = rune_paint::plan_capture_tiles(w, h, max_dim, max_bytes)?;
+                    }
+                    Ok((cap, max_bytes, true))
+                }),
+            };
+            match res {
+                Ok((capture, max_bytes, allow_tiling)) => {
+                    prepared.push((id, capture, max_bytes, allow_tiling));
+                }
                 Err(err) => {
                     self.resolve_subtree_capture(id, Err(err));
                     resolved_now = true;
@@ -155,8 +190,11 @@ impl RuntimeCore {
     #[inline(never)]
     fn fulfill_headless_subtree_captures_cold(&mut self) {
         let requests = self.take_subtree_captures();
-        for (id, key) in requests {
-            let result = self.capture_subtree_pixels_core(&key);
+        for (id, key, options) in requests {
+            let result = match options {
+                Some(opts) => self.capture_subtree_pixels_with_core(&key, opts),
+                None => self.capture_subtree_pixels_core(&key),
+            };
             self.resolve_subtree_capture(id, result);
         }
     }
@@ -166,7 +204,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn cancel_pending_subtree_captures(&mut self, reason: &str) -> bool {
         let pending = self.take_subtree_captures();
         let had_any = !pending.is_empty();
-        for (id, _) in pending {
+        for (id, _, _) in pending {
             self.resolve_subtree_capture(id, Err(reason.to_owned()));
         }
         had_any
@@ -178,6 +216,24 @@ impl RuntimeCore {
         // `hot` reloads a separate cdylib with its own latch static (`hot/slot.rs`).
         debug_assert!(cfg!(feature = "hot") || crate::el::used::subtree_capture_used());
         let capture = self.prepare_subtree_capture(key)?;
+        crate::runtime::host_hooks::paint_prepared_subtree_pixels(
+            &capture,
+            key,
+            &mut self.text.atlas,
+            &self.images,
+        )
+    }
+
+    /// Synchronously captures the isolated element subtree named `key` using `options` via Rune's
+    /// CPU painter.
+    #[doc(hidden)] pub fn capture_subtree_pixels_with_core(
+        &mut self,
+        key: &str,
+        options: SubtreeCaptureOptions,
+    ) -> Result<crate::Pixels, String> {
+        // `hot` reloads a separate cdylib with its own latch static (`hot/slot.rs`).
+        debug_assert!(cfg!(feature = "hot") || crate::el::used::subtree_capture_used());
+        let capture = self.prepare_subtree_capture_with(key, options)?;
         crate::runtime::host_hooks::paint_prepared_subtree_pixels(
             &capture,
             key,

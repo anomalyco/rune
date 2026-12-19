@@ -541,16 +541,14 @@ impl OverlayCore {
             if app.rt().has_pending_subtree_captures() {
                 let rt = app.rt_mut();
                 let requests = rt.take_subtree_captures();
-                if let Some(cpu) = self.cpu.as_mut() {
-                    for (id, key) in requests {
-                        let res = cpu.engine.painter.capture_subtree_core(rt, &key);
-                        rt.resolve_subtree_capture(id, res);
-                    }
-                } else {
-                    for (id, key) in requests {
-                        let res = rt.capture_subtree_pixels_core(&key);
-                        rt.resolve_subtree_capture(id, res);
-                    }
+                for (id, key, options) in requests {
+                    let res = match (self.cpu.as_mut(), options) {
+                        (Some(cpu), Some(o)) => cpu.engine.painter.capture_subtree_with_core(rt, &key, o),
+                        (Some(cpu), None) => cpu.engine.painter.capture_subtree_core(rt, &key),
+                        (None, Some(o)) => rt.capture_subtree_pixels_with_core(&key, o),
+                        (None, None) => rt.capture_subtree_pixels_core(&key),
+                    };
+                    rt.resolve_subtree_capture(id, res);
                 }
                 self.dirty = true;
             }

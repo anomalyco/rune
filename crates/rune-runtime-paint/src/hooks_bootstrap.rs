@@ -194,6 +194,7 @@ static IN_CRATE_PAINT_HOOKS: PaintHooks = PaintHooks {
     paint_rect_at_scale_into: <RuntimeCore as paint_mod::build::scaled::PaintBuildScaledCoreExt>::paint_rect_at_scale_into,
     paint_subtree_at_scale: <RuntimeCore as paint_mod::build::scaled::PaintBuildScaledCoreExt>::paint_subtree_at_scale,
     prepare_subtree_capture: <RuntimeCore as paint_mod::build::subtree::PaintBuildSubtreeCoreExt>::prepare_subtree_capture,
+    prepare_subtree_capture_with: <RuntimeCore as paint_mod::build::subtree::PaintBuildSubtreeCoreExt>::prepare_subtree_capture_with,
     #[cfg(debug_assertions)]
     check_resting_raster: <RuntimeCore as paint_mod::raster_check::PaintRasterCheckCoreExt>::check_resting_raster,
     evict_offscreen_text: <RuntimeCore as crate::runtime::text_fill::PaintTextFillCoreExt>::evict_offscreen_text,

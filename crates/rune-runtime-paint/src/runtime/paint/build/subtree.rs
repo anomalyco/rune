@@ -9,8 +9,54 @@ use crate::render::SubtreeCapture;
 
 /// Maximum width or height (device pixels) of a single isolated subtree capture.
 #[doc(hidden)] pub const MAX_CAPTURE_DIM: u32 = 16_384;
+/// Maximum width or height (device pixels) of a band-tiled isolated subtree capture.
+#[doc(hidden)] pub const MAX_TILED_CAPTURE_DIM: u32 = rune_paint::MAX_TILED_CACHE_DIM;
 /// Maximum raw RGBA byte budget (256 MiB, e.g. 8K) of a single isolated subtree capture.
 #[doc(hidden)] pub const MAX_CAPTURE_BYTES: u64 = 256 * 1024 * 1024;
+
+const _: () = assert!(MAX_CAPTURE_BYTES == rune_paint::MAX_SUBTREE_CAPTURE_BYTES);
+
+/// Optional element-local crop rectangle and dimension/byte bounds for
+/// `RuntimeCore::prepare_subtree_capture_with`.
+#[derive(Clone, Copy)]
+#[doc(hidden)] pub struct SubtreeCrop {
+    pub rect: Option<[f32; 4]>,
+    pub max_dim: u32,
+    pub max_bytes: u64,
+}
+
+/// Validates target pixel extents against non-zero minimums, `max_dim` per axis, `u64`/`usize`
+/// overflow, and `max_bytes.min(MAX_CAPTURE_BYTES)`.
+#[doc(hidden)] pub fn validate_bounded_subtree_dims(
+    w_f: f32,
+    h_f: f32,
+    max_dim: u32,
+    max_bytes: u64,
+    key: &str,
+) -> Result<(u32, u32), String> {
+    if !w_f.is_finite() || !h_f.is_finite() {
+        return Err(format!("element {key:?} exceeds finite pixel bounds"));
+    }
+    if w_f < 1.0 || h_f < 1.0 {
+        return Err(format!("element {key:?} has zero size"));
+    }
+    if f64::from(w_f) > f64::from(max_dim) || f64::from(h_f) > f64::from(max_dim) {
+        return Err(format!("element {key:?} ({w_f:.0}x{h_f:.0}) exceeds max capture dimension {max_dim}"));
+    }
+    let (w_px, h_px) = (w_f as u32, h_f as u32);
+    let cap = max_bytes.min(MAX_CAPTURE_BYTES);
+    let Some(bytes) = u64::from(w_px)
+        .checked_mul(u64::from(h_px))
+        .and_then(|px| px.checked_mul(4))
+        .filter(|&b| usize::try_from(b).is_ok())
+    else {
+        return Err(format!("element {key:?} ({w_px}x{h_px}) overflows capture byte count"));
+    };
+    if bytes > cap {
+        return Err(format!("element {key:?} ({w_px}x{h_px}) requires {bytes} bytes, exceeding capture limit {cap}"));
+    }
+    Ok((w_px, h_px))
+}
 
 /// Formats the missing-key error out of line: only a bad capture key pays for it.
 #[cold]
@@ -371,7 +417,7 @@ impl PaintBuildSubtreeCoreExt for RuntimeCore {
         let (root_idx, order, root_pinh, root_pmod, root_pcold) = self.resolve_isolated_subtree(key)?;
 
         let walk_order = WalkOrder::Subtree(&order);
-        let scope = WalkScope::Subtree { key, root_idx, root_pinh, root_pmod, root_pcold };
+        let scope = WalkScope::Subtree { key, root_idx, root_pinh, root_pmod, root_pcold, crop: None };
         let guard = SubtreeCaptureGuard::enter(self, walk_order);
         let walk_res = guard.core.run_isolated_paint_walk(walk_order, IsolatedScaleMode::LiveNative, scope, true);
         let mut instances = std::mem::take(&mut guard.core.instances);
@@ -397,6 +443,90 @@ impl PaintBuildSubtreeCoreExt for RuntimeCore {
             effect_backdrops: out.effect_backdrops,
         })
     }
+
+    /// Extracts an isolated, origin-translated `SubtreeCapture` for the live mounted element
+    /// matching `key` using `options` (optional caller-chosen scale with grayscale font smoothing,
+    /// optional element-local crop `rect`, and checked `max_bytes` cap up to `MAX_CAPTURE_BYTES`).
+    fn prepare_subtree_capture_with(
+        &mut self,
+        key: &str,
+        options: crate::el::SubtreeCaptureOptions,
+    ) -> Result<SubtreeCapture, String> {
+        if !self.tree.built {
+            return Err("frame has not been built yet; call Runtime::frame before capturing".into());
+        }
+        if let Some(rect @ [x, y, w, h]) = options.rect {
+            if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
+                return Err(format!("capture rect must have finite coordinates, got {rect:?}"));
+            }
+            if w <= 0.0 || h <= 0.0 {
+                return Err(format!("capture rect must have positive width and height, got {rect:?}"));
+            }
+        }
+        let scale_override = match options.scale {
+            Some(scale) => Some((scale, super::scaled::validate_scale(scale, self.env.scale)?)),
+            None => None,
+        };
+        let (root_idx, order, mut root_pinh, mut root_pmod, mut root_pcold) = self.resolve_isolated_subtree(key)?;
+        let crop = Some(SubtreeCrop {
+            rect: options.rect,
+            max_dim: MAX_TILED_CAPTURE_DIM,
+            max_bytes: options.max_bytes.min(MAX_CAPTURE_BYTES),
+        });
+        let walk_order = WalkOrder::Subtree(&order);
+        let (walk_res, mut instances, has_surfaces, font_smoothing) = match scale_override {
+            None => {
+                let scope = WalkScope::Subtree { key, root_idx, root_pinh, root_pmod, root_pcold, crop };
+                let guard = SubtreeCaptureGuard::enter(self, walk_order);
+                let walk_res = guard.core.run_isolated_paint_walk(walk_order, IsolatedScaleMode::LiveNative, scope, true);
+                let instances = std::mem::take(&mut guard.core.instances);
+                let has_surfaces = !guard.core.surfaces.is_empty();
+                let font_smoothing = guard.core.text.font_smoothing();
+                drop(guard);
+                (walk_res, instances, has_surfaces, font_smoothing)
+            }
+            Some((target_scale, ratio)) => {
+                root_pmod.scale *= ratio;
+                root_pinh.scale_motion = ScaleMotion::Still;
+                (root_pcold.anchor, root_pcold.anchor_to) = ([0.0; 2], [0.0; 2]);
+                let scope = WalkScope::Subtree { key, root_idx, root_pinh, root_pmod, root_pcold, crop };
+                let reserve_cap = if self.paint.isolated_instance_cap > 0 {
+                    self.paint.isolated_instance_cap
+                } else {
+                    order.len().saturating_mul(2).min(self.instances.len()).max(16)
+                };
+                let mode = IsolatedScaleMode::Scaled { target_scale, ratio };
+                let guard = super::scaled::ScaledGuard::enter(self, walk_order, false, ratio, reserve_cap, None);
+                let write_drawn = guard.write_drawn;
+                let font_smoothing = guard.core.text.font_smoothing();
+                let walk_res = guard.core.run_isolated_paint_walk(walk_order, mode, scope, write_drawn);
+                let instances = std::mem::take(&mut guard.core.instances);
+                let has_surfaces = !guard.core.surfaces.is_empty();
+                drop(guard);
+                if !instances.is_empty() {
+                    self.paint.isolated_instance_cap = instances.len();
+                }
+                (walk_res, instances, has_surfaces, font_smoothing)
+            }
+        };
+        let mut out = walk_res?;
+        out.translate_to_origin(&mut instances, &mut []);
+        Ok(SubtreeCapture {
+            instances,
+            size: out.size,
+            srgb_blend: self.paint.srgb_blend(),
+            fade_stops: self.fade_stops(),
+            font_smoothing,
+            has_surfaces,
+            element_shaders: out.element_shaders,
+            layer_masks: out.layer_masks,
+            layer_motion_blurs: out.layer_motion_blurs,
+            layer_scroll_fade_blurs: out.layer_scroll_fade_blurs,
+            layer_drop_shadows: out.layer_drop_shadows,
+            backdrop_filters: out.backdrop_filters,
+            effect_backdrops: out.effect_backdrops,
+        })
+    }
 }
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
@@ -404,4 +534,5 @@ impl PaintBuildSubtreeCoreExt for RuntimeCore {
     fn resolve_isolated_subtree(&self, key: &str) -> Result<(usize, Vec<usize>, Inh, inh::InhMod, InhCold), String>;
     fn run_isolated_paint_walk(&mut self, order: WalkOrder<'_>, mode: IsolatedScaleMode, scope: WalkScope<'_>, write_drawn: bool) -> Result<IsolatedWalkOutput, String>;
     fn prepare_subtree_capture(&mut self, key: &str) -> Result<SubtreeCapture, String>;
+    fn prepare_subtree_capture_with(&mut self, key: &str, options: crate::el::SubtreeCaptureOptions) -> Result<SubtreeCapture, String>;
 }
