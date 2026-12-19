@@ -3,7 +3,6 @@
 use super::*;
 use crate::el::layout::el_cold_setters;
 
-mod clone;
 mod types;
 
 #[doc(hidden)] pub use types::InputModelFlags;
@@ -728,4 +727,5 @@ impl InputSpec {
     }
 }
 
+mod clone;
 mod pool;
