@@ -140,11 +140,28 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
             k.cur_virtual_origins.clear();
             k.stepped_virtual_origins.clear();
             k.cur_scene_stamps.clear();
+            k.cur_bank_stamps.clear();
             k.cur_max_id = 0;
             k.cur_nodes_gen = None;
             return;
         }
         k.cur_nodes_gen = Some(self.tree.nodes_gen());
+        k.cur_bank_stamps.clear();
+        if super::bank::ENABLED && n >= super::bank::MIN_BANK_NODES && !k.has_lifted && !k.retained.has_cur() {
+            let geom = self.tree.geom(&self.commit.layout);
+            let (keep_slot, inh) = (&mut self.paint.keep, &self.paint.inh_scratch);
+            let k = keep_slot.or_insert();
+            super::bank::capture_all(
+                &mut k.cur_bank_stamps,
+                &mut k.bank,
+                &self.scene,
+                &self.tree.nodes,
+                geom,
+                &self.text,
+                inh,
+            );
+        }
+        let k = self.paint.keep.or_insert();
         debug_assert!(k.open.is_empty() && k.open_starts.is_empty(), "paint closed every subtree");
         // Subtree ends: reuse `k.end` computed in `keep_begin` when `k.on`, else derive once.
         if k.on {

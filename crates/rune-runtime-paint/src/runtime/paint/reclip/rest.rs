@@ -219,6 +219,12 @@ impl PaintKeep {
             shrink_twin_clear(&mut self.verify, live_nodes, 64, idle_rest);
             shrink_twin_clear(&mut self.verify_shift, live_nodes, 64, idle_rest);
         }
+        if idle_rest {
+            self.bank.clear();
+        }
+        self.bank.shrink_scratch(idle_rest);
+        shrink_live_vec(&mut self.cur_bank_stamps, 64, idle_rest);
+        shrink_twin_clear(&mut self.prev_bank_stamps, recs_live, 64, idle_rest);
         self.cycles.rest();
     }
 
@@ -257,6 +263,8 @@ impl PaintKeep {
             + self.by_id.capacity().saturating_mul(std::mem::size_of::<(rune_motion::NodeId, u32)>() + 1)
             + self.retained.retained_bytes()
             + self.cycles.retained_bytes()
+            + self.bank.retained_bytes()
+            + vb(&self.cur_bank_stamps) + vb(&self.prev_bank_stamps)
             + dbg
     }
 
