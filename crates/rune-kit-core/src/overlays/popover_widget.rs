@@ -529,7 +529,7 @@ impl Popover {
             PopoverAnchor::Key(custom) => (ResolvedAnchor::Key(custom.clone()), custom),
             PopoverAnchor::Point(x, y) => {
                 let point = format!("{}-point", self.key);
-                layer.push(el().key(point.clone()).absolute(x, y).size(0.0, 0.0).unmirrored().a11y_hidden());
+                layer.push(el().key(point.as_str()).absolute(x, y).size(0.0, 0.0).unmirrored().a11y_hidden());
                 (ResolvedAnchor::Key(point), default_trigger)
             }
             PopoverAnchor::Rect(rect) => (ResolvedAnchor::Rect(rect), default_trigger),

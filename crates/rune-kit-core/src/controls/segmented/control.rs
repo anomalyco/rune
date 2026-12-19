@@ -186,7 +186,7 @@ impl SegmentedControl {
 
             let seg_key = extra.key.unwrap_or_else(|| format!("segment{i}"));
             let mut seg = row()
-                .key(seg_key.clone())
+                .key(seg_key.as_str())
                 .shrink()
                 .h(inner_h)
                 .px(seg_pad_x)

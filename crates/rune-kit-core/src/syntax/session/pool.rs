@@ -1,3 +1,9 @@
+#[cfg(test)]
+#[path = "pool_deque_tests.rs"]
+mod pool_deque_tests;
+
+use std::collections::VecDeque;
+
 use super::{SyntaxSession, SyntaxSessionPool};
 use rune_highlights::SessionConfig;
 
@@ -16,7 +22,7 @@ impl<K: Eq> SyntaxSessionPool<K> {
     /// keeping that active session usable; call [`clear`](Self::clear) or
     /// [`evict_oldest`](Self::evict_oldest) to drop it explicitly.
     pub fn new(max_sessions: usize, max_bytes: usize) -> Self {
-        Self { entries: Vec::new(), max_sessions: max_sessions.max(1), max_bytes }
+        Self { entries: VecDeque::new(), max_sessions: max_sessions.max(1), max_bytes }
     }
 
     pub fn len(&self) -> usize {
@@ -52,7 +58,7 @@ impl<K: Eq> SyntaxSessionPool<K> {
 
     /// Least-recently-used key currently in the pool, without changing LRU order.
     pub fn oldest_key(&self) -> Option<&K> {
-        self.entries.first().map(|(k, _)| k)
+        self.entries.front().map(|(k, _)| k)
     }
 
     /// Keys currently held in the pool, ordered from least-recently-used to most-recently-used.
@@ -112,7 +118,7 @@ impl<K: Eq> SyntaxSessionPool<K> {
             }
             let session = SyntaxSession::with_config(lang, src, config);
             self.evict_lru_with(Some(session.memory_bytes()), false, |_, _| {});
-            self.entries.push((key, session));
+            self.entries.push_back((key, session));
         }
         self.enforce_budget();
         let last = self.entries.len() - 1;
@@ -147,12 +153,14 @@ impl<K: Eq> SyntaxSessionPool<K> {
     /// Returns how many entries were appended to `evicted`.
     pub fn put_session(&mut self, key: K, session: SyntaxSession, evicted: &mut Vec<(K, SyntaxSession)>) -> usize {
         let before = evicted.len();
-        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
-            evicted.push(self.entries.remove(pos));
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key)
+            && let Some(prev) = self.entries.remove(pos)
+        {
+            evicted.push(prev);
         }
         let incoming = session.memory_bytes();
         self.evict_lru_with(Some(incoming), false, |k, s| evicted.push((k, s)));
-        self.entries.push((key, session));
+        self.entries.push_back((key, session));
         self.evict_lru_with(None, false, |k, s| evicted.push((k, s)));
         evicted.len() - before
     }
@@ -196,7 +204,7 @@ impl<K: Eq> SyntaxSessionPool<K> {
     /// lock. Preserves the relative LRU order of remaining entries.
     pub fn remove(&mut self, key: &K) -> Option<SyntaxSession> {
         let pos = self.entries.iter().position(|(k, _)| k == key)?;
-        Some(self.entries.remove(pos).1)
+        self.entries.remove(pos).map(|(_, s)| s)
     }
 
     /// Removes every entry whose key satisfies `pred`, appending the removed `(key, session)`
@@ -208,7 +216,16 @@ impl<K: Eq> SyntaxSessionPool<K> {
         evicted: &mut Vec<(K, SyntaxSession)>,
     ) -> usize {
         let before = evicted.len();
-        evicted.extend(self.entries.extract_if(.., |(k, _)| pred(k)));
+        let mut i = 0;
+        while i < self.entries.len() {
+            if pred(&self.entries[i].0) {
+                if let Some(entry) = self.entries.remove(i) {
+                    evicted.push(entry);
+                }
+            } else {
+                i += 1;
+            }
+        }
         evicted.len() - before
     }
 
@@ -247,7 +264,7 @@ impl<K: Eq> SyntaxSessionPool<K> {
     /// Removes and returns the single least-recently-used `(key, session)` pair without dropping
     /// the session inline.
     pub fn pop_oldest(&mut self) -> Option<(K, SyntaxSession)> {
-        if self.entries.is_empty() { None } else { Some(self.entries.remove(0)) }
+        self.entries.pop_front()
     }
 
     /// Drops every pooled session and shrinks the backing vector.
@@ -260,7 +277,7 @@ impl<K: Eq> SyntaxSessionPool<K> {
     /// backing vector to zero capacity, and returns how many sessions were removed.
     pub fn clear_into(&mut self, evicted: &mut Vec<(K, SyntaxSession)>) -> usize {
         let count = self.entries.len();
-        evicted.append(&mut self.entries);
+        evicted.extend(self.entries.drain(..));
         self.entries.shrink_to_fit();
         count
     }
@@ -309,8 +326,10 @@ impl<K: Eq> SyntaxSessionPool<K> {
     fn promote_to_back(&mut self, key: &K) -> Option<usize> {
         let pos = self.entries.iter().position(|(k, _)| k == key)?;
         let back = self.entries.len() - 1;
-        if pos != back {
-            self.entries[pos..].rotate_left(1);
+        if pos != back
+            && let Some(entry) = self.entries.remove(pos)
+        {
+            self.entries.push_back(entry);
         }
         Some(back)
     }
@@ -352,7 +371,7 @@ impl<K: Eq> SyntaxSessionPool<K> {
             }
             if drop_lone_oversized
                 && bytes > self.max_bytes
-                && let Some((key, session)) = self.entries.pop()
+                && let Some((key, session)) = self.entries.pop_back()
             {
                 on_evict(key, session);
                 evicted += 1;

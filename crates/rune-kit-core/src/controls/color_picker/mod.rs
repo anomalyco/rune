@@ -277,7 +277,7 @@ impl ColorPicker {
         }
 
         let thumb = |key: &str, x: f32, y: f32| {
-            el().key(key.to_owned())
+            el().key(key)
                 .size(THUMB, THUMB)
                 .absolute(x - THUMB * 0.5, y - THUMB * 0.5)
                 .radius(THUMB * 0.5)
@@ -287,7 +287,7 @@ impl ColorPicker {
                 .a11y_hidden()
         };
         let layer =
-            |key: &str| el().key(key.to_owned()).size(w, h).absolute(0.0, 0.0).radius(k.radius.sm).a11y_hidden();
+            |key: &str| el().key(key).size(w, h).absolute(0.0, 0.0).radius(k.radius.sm).a11y_hidden();
         let pure = Hsv { h: hsv.h, s: 1.0, v: 1.0 }.to_color();
         let square = el()
             .key("square")

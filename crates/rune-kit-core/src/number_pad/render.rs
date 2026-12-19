@@ -134,7 +134,7 @@ pub(super) fn build_pad(spec: RenderSpec, k: &Kit) -> El {
     }
 
     let mut root = col()
-        .key(spec.prefix.clone())
+        .key(spec.prefix.as_str())
         .w_full()
         .gap(gap)
         .dir(Direction::Ltr)

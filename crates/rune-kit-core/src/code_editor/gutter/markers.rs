@@ -317,7 +317,7 @@ pub(in crate::code_editor) fn build_marker_controls(
         let tint = m.color.unwrap_or_else(|| m.tone.color(k));
         let x = MARKER_EDGE_INSET + (pm.lane as f32) * MARKER_LANE_WIDTH;
         let mut node = el()
-            .key(anchor_key.clone())
+            .key(anchor_key.as_str())
             .role(if has_handler { "button" } else { "image" })
             .label(label)
             .focusable(interactive)
