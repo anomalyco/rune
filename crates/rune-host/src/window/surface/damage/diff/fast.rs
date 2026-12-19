@@ -7,7 +7,7 @@ use super::flat_rect::{
     MAX_SYM_HOLES, SymPair, finalize_with_holes_inline, is_flat_opaque_rect, middle_layers_safe,
     push_sym_diff_strips, shared_opaque_interior,
 };
-use super::layers::{layer_is_spatial, prefix_has_open_spatial_layer};
+use super::layers::layer_is_spatial;
 use super::{InlineArea, MANY, Scratch, bounds, hash};
 
 /// Maximum mismatched indices handled on the zero-HashMap same-length fast path before delegating
@@ -347,13 +347,61 @@ fn collect_run_pairs(
 }
 
 /// Returns `true` when `old_prefix` underflows or leaves a spatial `Kind::Layer` open across
-/// `old`, or when `old` contains any unchanged spatial `Kind::Layer` that could surround a
-/// changed child and require `expand_changed_layers`.
-fn has_enclosing_or_middle_spatial_layer(old_prefix: &[Instance], old: &[Instance]) -> bool {
-    prefix_has_open_spatial_layer(old_prefix)
-        || old
-            .iter()
-            .any(|inst| inst.kind() == Some(Kind::Layer) && layer_is_spatial(inst))
+/// `old`, or when any index in `diffs` (strictly ascending, containing no `Kind::Layer` or
+/// `Kind::LayerEnd`) is enclosed by an open spatial `Kind::Layer` in `old` (or `old` underflows a
+/// `Kind::LayerEnd` before the last diff).
+///
+/// Unchanged `clean_spans` are not skipped here because `UploadCleanSpan` does not guarantee
+/// balanced layer depth across span boundaries; scanning stops at `diffs.last()`.
+fn diff_inside_spatial_layer(old_prefix: &[Instance], old: &[Instance], diffs: &[usize]) -> bool {
+    let mut depth = 0usize;
+    let mut spatial_depth: Option<usize> = None;
+    let step = |inst: &Instance, depth: &mut usize, spatial_depth: &mut Option<usize>| -> bool {
+        match inst.kind() {
+            Some(Kind::Layer) => {
+                if spatial_depth.is_none() && layer_is_spatial(inst) {
+                    *spatial_depth = Some(*depth);
+                }
+                *depth += 1;
+            }
+            Some(Kind::LayerEnd) => {
+                let Some(next) = depth.checked_sub(1) else {
+                    return true;
+                };
+                *depth = next;
+                if *spatial_depth == Some(*depth) {
+                    *spatial_depth = None;
+                }
+            }
+            _ => {}
+        }
+        false
+    };
+    for inst in old_prefix {
+        if step(inst, &mut depth, &mut spatial_depth) {
+            return true;
+        }
+    }
+    if spatial_depth.is_some() {
+        return true;
+    }
+    let Some(&last_diff) = diffs.last() else {
+        return false;
+    };
+    let mut diff_pos = 0usize;
+    for (i, inst) in old[..=last_diff].iter().enumerate() {
+        if i == diffs[diff_pos] {
+            if spatial_depth.is_some() {
+                return true;
+            }
+            diff_pos += 1;
+            continue;
+        }
+        if step(inst, &mut depth, &mut spatial_depth) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Zero-HashMap fast path for equal-length trimmed slices `old` and `new`.
@@ -445,7 +493,7 @@ fn has_enclosing_or_middle_spatial_layer(old_prefix: &[Instance], old: &[Instanc
     if m == 0 {
         return FastDiffOutcome::Done(InlineArea::Rects(RectList::new()), 0);
     }
-    if has_enclosing_or_middle_spatial_layer(old_prefix, old) {
+    if diff_inside_spatial_layer(old_prefix, old, &s.diffs) {
         return FastDiffOutcome::DelegateGeneral;
     }
     s.each.clear();
@@ -577,7 +625,7 @@ fn has_enclosing_or_middle_spatial_layer(old_prefix: &[Instance], old: &[Instanc
         if allow_sym {
             // Reuse `old_layers`/`new_layers` (unused on the fast path and bounded by
             // `FAST_DIFF_MAX`) to recover each `s.diffs` slot's already-computed hash without
-            // allocating `s.old`/`s.new` or re-running FNV-1a.
+            // allocating `s.old`/`s.new` or re-running the 4-way Fx hash.
             s.old_layers.clear();
             s.old_layers.resize(m, 0);
             s.new_layers.clear();

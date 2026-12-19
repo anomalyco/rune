@@ -119,6 +119,21 @@ impl RuntimeCore {
         self.editable_focused_input().is_some()
     }
 
+    /// [`Self::text_focused`], given an already-resolved [`Self::focused_index`] and focus path.
+    #[doc(hidden)] pub fn text_focused_at(&self, focused: Option<usize>, path: &str) -> bool {
+        match focused {
+            Some(i) => !self.is_node_read_only(i)
+                && !self.node_disabled(i)
+                && if !self.subtree_exiting(i) && !self.subtree_unmounted(i) {
+                    self.tree.nodes[i].input.is_some()
+                        || self.commit.virtual_inputs.contains_key(path)
+                } else {
+                    self.input_at(path).is_some()
+                },
+            None => self.commit.virtual_inputs.get(path).is_some_and(|inp| !inp.read_only),
+        }
+    }
+
     /// What [`Tx::focused`] reports: the focused link's id, else the focused element's key,
     /// else its path's last segment (a field in a virtual row that scrolled out has no node).
     #[doc(hidden)] pub fn focused_key(&self) -> Option<String> {

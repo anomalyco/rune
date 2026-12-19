@@ -283,8 +283,10 @@ fn range_conflicts(
     recorded.iter().any(|sl| sl.node < end && v < sl.end)
         || c.scrolls.iter().any(|sl| sl.inst.start < inst.end && inst.start < sl.inst.end)
         || c.track_slots.iter().any(|ts| ts.node < end && v < ts.end)
+        || c.fill_slots.iter().any(|fs| fs.node >= v && fs.node < end)
         || c.slides.iter().any(|sl| sl.window < end && v < sl.end)
         || c.slots.iter().any(|s| s.node >= v && s.node < end)
+        || c.sequences.iter().any(|s| s.node < end && v < s.end)
         || c.dot_cycles.iter().any(|s| s.node >= v && s.node < end)
         || c.rotations.iter().any(|r| r.node >= v && r.node < end)
         || c.icons.iter().any(|ic| ic.at >= inst.start && ic.at < inst.end)
@@ -527,6 +529,7 @@ impl PaintCycleOffsetCoreExt for RuntimeCore {
         if !self.paint.keep.or_init().recording || self.paint.is_snapshot() || self.reduced_motion
             || !self.motion.flying.is_empty() || !self.scene.exiting().is_empty() || !(s > 0.0 && s.is_finite()) { return; }
         let has_active_tracks = self.scene.store().active_len() > 0;
+        if has_active_tracks { super::fill::record_slots(self); }
         let lists = self.node_lists();
         if lists.live.is_empty() && !has_active_tracks { return; }
         let mut candidates: Vec<usize> = Vec::new();

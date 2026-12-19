@@ -497,3 +497,72 @@ static IN_CRATE_SLOT_HOOKS: PaintSlotHooks = PaintSlotHooks {
 pub(crate) fn install_slot_hooks() {
     register_slot_ops(IN_CRATE_SLOT_HOOKS);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_shape_splice_preserves_built_and_diagnostic_exec_paths() {
+        let mut ps = PaintState::new();
+        let reset = |ps: &mut PaintState, passes: u8| {
+            let k = ps.keep.or_insert();
+            k.begin_frame_telemetry(false);
+            k.frame_paint_passes = passes;
+        };
+
+        // Post-step `repaint_dirty_versioned_shapes()` invokes `record_shape_splice()` after
+        // `finish_frame_telemetry()`; it keeps counting while preserving built execution paths.
+        reset(&mut ps, 1);
+        finish_frame_telemetry(&mut ps, true, true, false, 1, 0);
+        assert_eq!(last_frame_exec_path(&ps), FrameExecPath::RetainedSplice);
+        ps.keep.or_insert().record_shape_splice();
+        assert_eq!(last_frame_exec_path(&ps), FrameExecPath::RetainedSplice);
+        assert_eq!(paint_keep_stats(&ps).shape_spliced_frames, 1);
+
+        for (committed, expected) in [
+            (true, FrameExecPath::Commit),
+            (false, FrameExecPath::PaintKeep),
+        ] {
+            reset(&mut ps, 1);
+            finish_frame_telemetry(&mut ps, committed, false, committed, 1, 0);
+            assert_eq!(last_frame_exec_path(&ps), expected);
+            ps.keep.or_insert().record_shape_splice();
+            assert_eq!(last_frame_exec_path(&ps), expected);
+        }
+
+        // `Unknown` and `IdlePaintSkip` still promote to `ShapeSplice`.
+        reset(&mut ps, 0);
+        ps.keep.or_insert().record_shape_splice();
+        assert_eq!(last_frame_exec_path(&ps), FrameExecPath::ShapeSplice);
+
+        reset(&mut ps, 0);
+        ps.keep.or_insert().record_idle_skip();
+        finish_frame_telemetry(&mut ps, false, true, false, 1, 0);
+        assert_eq!(last_frame_exec_path(&ps), FrameExecPath::IdlePaintSkip);
+        ps.keep.or_insert().record_shape_splice();
+        assert_eq!(last_frame_exec_path(&ps), FrameExecPath::ShapeSplice);
+
+        // Pre-claimed skip/diagnostic paths stay intact across `finish_frame_telemetry`.
+        reset(&mut ps, 1);
+        ps.keep.or_insert().record_idle_skip();
+        finish_frame_telemetry(&mut ps, false, true, false, 1, 0);
+        assert_eq!(last_frame_exec_path(&ps), FrameExecPath::IdlePaintSkip);
+
+        reset(&mut ps, 1);
+        ps.keep.or_insert().record_retained_retry();
+        finish_frame_telemetry(&mut ps, true, true, false, 1, 0);
+        assert_eq!(last_frame_exec_path(&ps), FrameExecPath::RetainedRetry);
+        ps.keep.or_insert().record_shape_splice();
+        assert_eq!(last_frame_exec_path(&ps), FrameExecPath::RetainedRetry);
+
+        reset(&mut ps, 1);
+        ps.keep.or_insert().record_double_build_shape();
+        finish_frame_telemetry(&mut ps, true, true, false, 1, 0);
+        assert_eq!(last_frame_exec_path(&ps), FrameExecPath::DoubleBuildShape);
+        ps.keep.or_insert().record_shape_splice();
+        assert_eq!(last_frame_exec_path(&ps), FrameExecPath::DoubleBuildShape);
+
+        assert_eq!(paint_keep_stats(&ps).shape_spliced_frames, 7);
+    }
+}

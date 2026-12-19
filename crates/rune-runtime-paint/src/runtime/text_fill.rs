@@ -199,33 +199,55 @@ impl PaintTextFillCoreExt for RuntimeCore {
         }
         let s = self.env.scale;
         let mut sh = shown;
-        if is_input {
-            if let Some(cap) = self
-                .paint
-                .present
-                .as_deref()
-                .and_then(|pr| pr.open_capture.as_ref())
-                .filter(|c| c.children_active)
-            {
+        let open_cap = self
+            .paint
+            .present
+            .as_deref()
+            .and_then(|pr| pr.open_capture.as_ref())
+            .filter(|c| c.children_active);
+        // Clamp read-only `by_line` blocks during a stationary scrollable retained capture
+        // (`fixed_viewport_box`) to the visible viewport so `±8 vp` overscan stays deferred for
+        // incremental `fill_text` instead of shaping synchronously with `Duration::MAX`.
+        // `fixed_viewport_box` guarantees `early_fallback.is_none() && spec.scroll.is_some()` and
+        // an identity box pose (including `IDENTITY_FALLBACK_POSE` on late close-time fallback), so
+        // `record_captured_text_coverage_impl` narrows `proven_interval` around every unshaped
+        // row and non-scroll, translated, `early_fallback`, cached, turned, and non-capture
+        // subtrees stay unclamped.
+        let clamp_to_capture = open_cap.is_some_and(|cap| {
+            is_input
+                || (cap.fixed_viewport_box
+                    && !(n.vis_flags.cache()
+                        || n.vis.has_layer_affine()
+                        || n.vis.slant != 0.0
+                        || has_presented_3d(&self.scene, n)
+                        || presented_press_scale_xy(&self.scene, n).is_some()
+                        || self.scene.presented(node_id).is_some_and(|pr| {
+                            pr.transform.rotate.is_finite() && pr.transform.rotate.abs() > 1e-6
+                        })
+                        || n.parent()
+                            .and_then(|pi| self.paint.inh_scratch.get(pi))
+                            .is_some_and(|h| h.in_cache() || self.paint.inh_mod_of(h).turn != 0)))
+        });
+        if let Some(cap) = open_cap.filter(|_| clamp_to_capture) {
+            sh = [
+                sh[0].max(cap.outer_clip_px[1]),
+                sh[1].min(cap.outer_clip_px[3]),
+            ];
+            if cap.spec.scroll.is_some() {
                 sh = [
-                    sh[0].max(cap.outer_clip_px[1]),
-                    sh[1].min(cap.outer_clip_px[3]),
+                    sh[0].max((cap.base_bounds.y * s).floor()),
+                    sh[1].min((cap.base_bounds.bottom() * s).ceil()),
                 ];
-                if cap.spec.scroll.is_some() {
-                    sh = [
-                        sh[0].max((cap.base_bounds.y * s).floor()),
-                        sh[1].min((cap.base_bounds.bottom() * s).ceil()),
-                    ];
-                }
             }
-            if !(sh[0].is_finite()
+        }
+        if (is_input || clamp_to_capture)
+            && !(sh[0].is_finite()
                 && sh[1].is_finite()
                 && sh[1] > sh[0]
                 && sh[0] > NO_CLIP[1] * 0.5
                 && sh[1] < NO_CLIP[3] * 0.5)
-            {
-                return;
-            }
+        {
+            return;
         }
         let tk = if cover.is_some() { 1.0 } else { sc };
         let zk = match cover {

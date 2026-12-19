@@ -22,6 +22,8 @@ mod archive_tests;
 #[cfg(test)]
 mod linux_tests;
 #[cfg(test)]
+mod msix_tests;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod windows_tests;
@@ -35,9 +37,9 @@ use crate::CliError;
 use crate::args::{error_fmt, usage_fmt};
 use crate::json::json;
 
-pub use cli::{AppImageArgs, BUNDLE_HELP, BundleArgs};
-pub(crate) use cli::parse_bundle_with_appimage;
-pub use pipeline::{run, run_with_appimage};
+pub use cli::{AppImageArgs, BUNDLE_HELP, BundleArgs, MsixArgs};
+pub(crate) use cli::parse_bundle_with_extras;
+pub use pipeline::{run, run_with_appimage, run_with_extras};
 
 /// Target desktop operating system for `rune bundle`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

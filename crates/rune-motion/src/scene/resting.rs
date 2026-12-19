@@ -549,6 +549,7 @@ impl Scene {
             None
         } else {
                 self.mutation_gen = self.mutation_gen.wrapping_add(1);
+                self.presence_gen = self.presence_gen.wrapping_add(1);
                 let (transition_id, landed_identity) = match transition {
                     None => (self.transitions.intern_default_fresh(id), false),
                     Some(t) => {
@@ -740,6 +741,7 @@ impl Scene {
                 continue;
             }
             self.bump_mutation_gen();
+            self.bump_presence_gen();
             let rn = self.resting.nodes[idx as usize];
             let id = rn.id;
             if rn.has_pending_frame() {

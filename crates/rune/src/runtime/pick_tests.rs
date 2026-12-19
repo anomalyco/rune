@@ -262,3 +262,125 @@ fn collect_keyed_descendants_reuses_rank_scratch_and_picks_topmost_painted() {
         assert_eq!(rt.core().pointer.hover_cache.borrow().rank_scratch.capacity(), cap, "rank_scratch reused without realloc");
     }
 }
+
+#[test]
+fn hover_snapshot_indexed_subtree_matches_reference_with_raise_portal_and_capture() {
+    const OVERLAY: crate::OverlayTarget = crate::OverlayTarget::new("pick-test-overlay");
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let mut spacers = col().size(1.0, 1.0);
+        for i in 0..80 {
+            spacers = spacers.child(if i % 4 == 0 {
+                el().key(format!("sp-{i}")).size(1.0, 1.0)
+            } else {
+                el().size(1.0, 1.0)
+            });
+        }
+        let portal_card = el()
+            .key("portal-card")
+            .absolute(140.0, 10.0)
+            .size(60.0, 40.0)
+            .fill(Color::WHITE);
+        let host = el()
+            .key("host")
+            .absolute(10.0, 10.0)
+            .size(120.0, 80.0)
+            .on_press(|_: &mut ()| {})
+            .child(el().key("lifted").absolute(0.0, 0.0).size(40.0, 40.0).raise())
+            .child(el().key("front").absolute(0.0, 0.0).size(80.0, 40.0).paint_order(5))
+            .child(el().key("back").absolute(0.0, 0.0).size(80.0, 40.0).paint_order(1))
+            .child(el().key("portal-owner").size(10.0, 10.0).portal(OVERLAY, portal_card));
+        el().key("root")
+            .size(240.0, 180.0)
+            .child(spacers)
+            .child(host)
+            .child(el().key("leaf-btn").absolute(10.0, 110.0).size(60.0, 30.0).on_press(|_: &mut ()| {}))
+            .child(el().key("bg-panel").absolute(140.0, 110.0).size(60.0, 30.0))
+            .child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).overlay_target(OVERLAY))
+    }
+
+    let mut rt = Runtime::new((), view, (240.0, 180.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.core().tree.nodes.len() > 80, "exercises indexed hover subtree path");
+
+    rt.pointer_move(25.0, 25.0);
+    rt.frame(0.0);
+    assert_eq!(rt.core().hover_snapshot().as_deref().and_then(|s| s.key.as_deref()), Some("lifted"));
+
+    let host_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("host")).expect("host");
+    let mut paths = Vec::new();
+    rt.core().collect_keyed_descendants(host_idx, 25.0, 25.0, &mut paths);
+    let expected: Vec<String> = ["lifted", "front", "back"]
+        .into_iter()
+        .map(|k| rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap().path.to_string())
+        .collect();
+    assert_eq!(paths, expected);
+
+    rt.pointer_move(60.0, 25.0);
+    assert_eq!(rt.core().hover_snapshot().as_deref().and_then(|s| s.key.as_deref()), Some("front"));
+
+    rt.pointer_move(160.0, 25.0);
+    assert_eq!(rt.core().hover_snapshot().as_deref().and_then(|s| s.key.as_deref()), Some("portal-card"));
+
+    rt.pointer_move(30.0, 125.0);
+    assert_eq!(rt.core().hover_snapshot().as_deref().and_then(|s| s.key.as_deref()), Some("leaf-btn"));
+
+    rt.pointer_move(160.0, 125.0);
+    assert_eq!(rt.core().hover_snapshot().as_deref().and_then(|s| s.key.as_deref()), Some("bg-panel"));
+
+    // Captured pointer: cache hit must not allocate a captured `String` or recompute.
+    rt.pointer_move(60.0, 25.0);
+    rt.pointer_down(60.0, 25.0);
+    rt.frame(0.0);
+    assert!(rt.core().pointer.captured_path().is_some(), "press holds pointer capture");
+    let cap_snap0 = rt.core().hover_snapshot().expect("captured hover");
+    assert_eq!(cap_snap0.key.as_deref(), Some("front"));
+    let count0 = recomputes(&rt);
+    let allocs0 = crate::tooling::test_alloc::allocs();
+    let cap_snap1 = rt.core().hover_snapshot().expect("cached captured hover");
+    let allocs1 = crate::tooling::test_alloc::allocs();
+    assert_eq!(recomputes(&rt), count0, "captured hover_snapshot must hit cache");
+    assert_eq!(allocs1, allocs0, "captured hover_snapshot cache hit must not allocate");
+    assert!(Rc::ptr_eq(&cap_snap0, &cap_snap1));
+
+    // Clearing hover_cache invalidates rank_scratch and recomputes identical paint order.
+    rt.pointer_up(60.0, 25.0);
+    rt.frame(0.0);
+    rt.pointer_move(25.0, 25.0);
+    rt.core().pointer.clear_hover_cache();
+    assert_eq!(rt.core().hover_snapshot().as_deref().and_then(|s| s.key.as_deref()), Some("lifted"));
+}
+
+#[test]
+fn collect_keyed_descendants_large_bfs_falls_back_cleanly() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let mut root = el().key("root").size(120.0, 80.0)
+            .child(el().key("branch").absolute(0.0, 0.0).size(100.0, 60.0)
+                .child(el().key("leaf").size(80.0, 40.0)))
+            .child(el().key("sibling").absolute(0.0, 0.0).size(100.0, 60.0));
+        for i in 0..70 {
+            root = root.child(el().key(format!("s-{i}")).absolute(110.0, 70.0).size(1.0, 1.0));
+        }
+        root
+    }
+    let mut rt = Runtime::new((), view, (120.0, 80.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.core().tree.nodes.len() > 64);
+    let branch = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("branch")).unwrap();
+    let leaf = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("leaf")).unwrap();
+    let sibling = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("sibling")).unwrap();
+    assert_eq!((branch, leaf, sibling), (1, 2, 3));
+    let leaf_path = rt.core().tree.nodes[leaf].path.to_string();
+    let core = rt.core_mut();
+    core.tree.nodes.swap(leaf, sibling);
+    core.tree.nodes[leaf].set_parent(Some(0));
+    core.tree.nodes[sibling].set_parent(Some(branch));
+    core.paint.drawn.swap(leaf, sibling);
+    core.paint.inh_scratch.swap(leaf, sibling);
+    if core.paint.drawn_scale.len() > sibling {
+        core.paint.drawn_scale.swap(leaf, sibling);
+    }
+    let mut paths = Vec::new();
+    rt.core().collect_keyed_descendants(branch, 20.0, 20.0, &mut paths);
+    assert_eq!(paths, vec![leaf_path]);
+}

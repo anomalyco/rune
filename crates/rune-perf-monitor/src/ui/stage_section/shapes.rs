@@ -7,7 +7,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-use rune::{Color, El, Shape, el};
+use rune::{Color, El, el};
 use rune_perf::live::CacheCounts;
 
 use super::rows::rank_host_spans;
@@ -395,11 +395,15 @@ impl StageShapes {
             .h(6.5)
             .radius(2.0)
             .fill(track_fill)
-            .shape_with_rev(rev, move |size, _, _| match slot.get() {
-                Some(spec) => {
-                    build_waterfall_segment_shape(size, spec.left_frac, spec.width_frac, spec.fill)
-                }
-                None => Shape::new(),
+            .shape_with_rev(rev, move |size, _, shape| match slot.get() {
+                Some(spec) => build_waterfall_segment_shape(
+                    shape,
+                    size,
+                    spec.left_frac,
+                    spec.width_frac,
+                    spec.fill,
+                ),
+                None => shape,
             })
     }
 
@@ -412,15 +416,16 @@ impl StageShapes {
             .h(6.5)
             .radius(2.0)
             .fill(track_fill)
-            .shape_with_rev(rev, move |size, _, _| match slot.get() {
+            .shape_with_rev(rev, move |size, _, shape| match slot.get() {
                 Some(spec) => build_waterfall_hatch_shape(
+                    shape,
                     size,
                     spec.left_frac,
                     spec.width_frac,
                     spec.bg,
                     spec.stroke,
                 ),
-                None => Shape::new(),
+                None => shape,
             })
     }
 
@@ -441,9 +446,11 @@ impl StageShapes {
                 Some(right_inset),
                 Some(bottom_inset),
             )
-            .shape_with_rev(rev, move |size, scale, _| match slot.get() {
-                Some(spec) => build_budget_hairline_shape(size, scale, spec.line_frac, spec.color),
-                None => Shape::new(),
+            .shape_with_rev(rev, move |size, scale, shape| match slot.get() {
+                Some(spec) => {
+                    build_budget_hairline_shape(shape, size, scale, spec.line_frac, spec.color)
+                }
+                None => shape,
             })
     }
 

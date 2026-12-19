@@ -186,6 +186,9 @@ pub(crate) fn note_web_rest_event(raf: &mut WebRafState, event: RestEvent) {
             raf.unseen_rest_hook = UnseenRestHook::Pending;
             raf.rest_drew_this_turn = true;
         }
+        RestEvent::AmbientDrew { .. } => {
+            raf.unseen_rest_hook = UnseenRestHook::Pending;
+        }
         RestEvent::CheckSustainedTrim { .. } => {}
         RestEvent::Woke { .. } | RestEvent::Unseen => {
             raf.rest_drew_this_turn = false;

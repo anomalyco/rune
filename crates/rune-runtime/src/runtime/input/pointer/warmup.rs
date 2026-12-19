@@ -10,7 +10,8 @@
 use std::hint::black_box;
 
 use crate::el::{Drag, El, ScrollSpec, col, el};
-use crate::runtime::{Cx, Env, Runtime, RuntimeCore, TouchPhase};
+use crate::runtime::shared_state::CoreSlot;
+use crate::runtime::{AppRefMut, Cx, Env, RuntimeCore, RuntimeHooks, TouchPhase};
 use crate::text::{FontConfig, TextSystem};
 
 use super::super::hit::GRID_THRESHOLD;
@@ -110,22 +111,26 @@ impl Drop for CommitsRestoreGuard {
     }
 }
 
-fn with_isolated<R>(rt: &mut Runtime<WarmupState>, f: impl FnOnce(&mut Runtime<WarmupState>) -> R) -> R {
+fn with_isolated<R>(core: &mut RuntimeCore, f: impl FnOnce(&mut RuntimeCore) -> R) -> R {
     let _commits = CommitsRestoreGuard::enter();
-    struct DetachOnDrop<'a>(&'a mut Runtime<WarmupState>);
+    struct DetachOnDrop<'a>(&'a mut RuntimeCore);
     impl Drop for DetachOnDrop<'_> {
         fn drop(&mut self) {
-            self.0.core().host.companion.detach_from_thread_runtimes();
+            self.0.host.companion.detach_from_thread_runtimes();
         }
     }
-    let guard = DetachOnDrop(rt);
+    let guard = DetachOnDrop(core);
     f(guard.0)
 }
 
 /// Throwaway box-only scratch runtime used to warm input/hit/scroll Wasm paths on idle and then
-/// dropped immediately (`0 B` retained).
+/// dropped immediately (`0 B` retained). Stores [`RuntimeCore`] in a [`CoreSlot`] so dropping
+/// the scratch runtime reuses the shared non-generic destructor instead of instantiating
+/// `drop_in_place::<Runtime<WarmupState>>`.
 #[doc(hidden)] pub struct InputWarmupScratch {
-    rt: Runtime<WarmupState>,
+    core: CoreSlot,
+    state: WarmupState,
+    hooks: RuntimeHooks<WarmupState>,
     built: bool,
 }
 
@@ -137,78 +142,91 @@ impl InputWarmupScratch {
             FontConfig::new().bundled_fonts(false).system_fonts(false),
         );
         text.set_respect_user_font_smoothing(false);
-        let core = RuntimeCore::new_scratch(VIEWPORT, Env::new(true, 1.0), text);
-        let rt = Runtime::from_core(core, WarmupState::default(), warmup_view);
-        Self { rt, built: false }
+        let core = CoreSlot::new(RuntimeCore::new_scratch(VIEWPORT, Env::new(true, 1.0), text));
+        Self {
+            core,
+            state: WarmupState::default(),
+            hooks: RuntimeHooks::new(warmup_view),
+            built: false,
+        }
     }
 
     /// Runs one warmup stage through `std::hint::black_box` coordinates and returns a black-boxed
     /// digest so LTO cannot elide the exercised paths.
     #[doc(hidden)] pub fn run_stage(&mut self, stage: WarmupStage) -> u64 {
         let built = self.built;
-        let out = with_isolated(&mut self.rt, |rt| {
+        let state = &mut self.state;
+        let hooks = &mut self.hooks;
+        let out = with_isolated(&mut self.core, |core| {
+            let mut app = AppRefMut {
+                state,
+                poll: None,
+                on_key: None,
+                hooks,
+                state_mutated: None,
+            };
             if !built {
-                let _ = rt.with_scoped_driver(|core, app| core.step_headless(app, 0.0));
+                let _ = core.step_headless(&mut app, 0.0);
             }
             match stage {
                 WarmupStage::TouchDownAndHit => {
                     let (x, y) = black_box((120.0_f32, DRAG_HEIGHT + ROW_HEIGHT * 0.5));
-                    rt.touch(1, TouchPhase::Started, x, y, 0.0);
-                    let hits = rt.core().hit.hits_len() as u64;
-                    let hit_bytes = rt.core().hit.retained_bytes() as u64;
-                    let held = u64::from(rt.pressing()) | (u64::from(rt.touching()) << 1);
+                    core.touch(&mut app, 1, TouchPhase::Started, x, y, 0.0);
+                    let hits = core.hit.hits_len() as u64;
+                    let hit_bytes = core.hit.retained_bytes() as u64;
+                    let held = u64::from(core.pressing()) | (u64::from(core.touching()) << 1);
                     hits.wrapping_mul(31)
                         .wrapping_add(hit_bytes)
                         .wrapping_add(held)
-                        .wrapping_add(rt.state.digest)
+                        .wrapping_add(app.state.digest)
                 }
                 WarmupStage::TouchReleaseAndSelection => {
                     let (x, y) = black_box((121.0_f32, DRAG_HEIGHT + ROW_HEIGHT * 0.5 + 1.0));
-                    rt.touch(1, TouchPhase::Moved, x, y, 0.016);
-                    rt.touch(1, TouchPhase::Ended, x, y, 0.032);
-                    let _ = rt.with_scoped_driver(|core, app| core.step_headless(app, 1.0 / 60.0));
-                    let held = u64::from(rt.pressing()) | (u64::from(rt.touching()) << 1);
-                    rt.state.presses.wrapping_mul(17).wrapping_add(held).wrapping_add(rt.state.digest)
+                    core.touch(&mut app, 1, TouchPhase::Moved, x, y, 0.016);
+                    core.touch(&mut app, 1, TouchPhase::Ended, x, y, 0.032);
+                    let _ = core.step_headless(&mut app, 1.0 / 60.0);
+                    let held = u64::from(core.pressing()) | (u64::from(core.touching()) << 1);
+                    app.state.presses.wrapping_mul(17).wrapping_add(held).wrapping_add(app.state.digest)
                 }
                 WarmupStage::ScrollAndDesktopPointer => {
                     let (sx, sy0) = black_box((120.0_f32, 180.0_f32));
                     let sy1 = black_box(150.0_f32);
                     let sy2 = black_box(110.0_f32);
-                    rt.touch(2, TouchPhase::Started, sx, sy0, 0.10);
-                    rt.touch(2, TouchPhase::Moved, sx, sy1, 0.11);
-                    rt.touch(2, TouchPhase::Moved, sx, sy2, 0.12);
-                    rt.touch(2, TouchPhase::Ended, sx, sy2, 0.13);
-                    let _ = rt.with_scoped_driver(|core, app| core.step_headless(app, 1.0 / 60.0));
+                    core.touch(&mut app, 2, TouchPhase::Started, sx, sy0, 0.10);
+                    core.touch(&mut app, 2, TouchPhase::Moved, sx, sy1, 0.11);
+                    core.touch(&mut app, 2, TouchPhase::Moved, sx, sy2, 0.12);
+                    core.touch(&mut app, 2, TouchPhase::Ended, sx, sy2, 0.13);
+                    let _ = core.step_headless(&mut app, 1.0 / 60.0);
 
                     let (dx0, dy) = black_box((40.0_f32, DRAG_HEIGHT * 0.5));
                     let dx1 = black_box(80.0_f32);
-                    rt.touch(3, TouchPhase::Started, dx0, dy, 0.20);
-                    rt.touch(3, TouchPhase::Moved, dx1, dy, 0.21);
-                    rt.touch(3, TouchPhase::Ended, dx1, dy, 0.22);
-                    let _ = rt.with_scoped_driver(|core, app| core.step_headless(app, 1.0 / 60.0));
+                    core.touch(&mut app, 3, TouchPhase::Started, dx0, dy, 0.20);
+                    core.touch(&mut app, 3, TouchPhase::Moved, dx1, dy, 0.21);
+                    core.touch(&mut app, 3, TouchPhase::Ended, dx1, dy, 0.22);
+                    let _ = core.step_headless(&mut app, 1.0 / 60.0);
 
                     let (wx, wy, wdy, vel) = black_box((120.0_f32, 140.0_f32, -24.0_f32, 120.0_f32));
-                    rt.wheel(wx, wy, wdy);
-                    rt.fling(wx, wy, vel);
-                    let _ = rt.with_scoped_driver(|core, app| core.step_headless(app, 1.0 / 60.0));
+                    core.wheel(wx, wy, wdy);
+                    core.fling(wx, wy, vel);
+                    let _ = core.step_headless(&mut app, 1.0 / 60.0);
 
                     let (px, py) = black_box((120.0_f32, DRAG_HEIGHT + ROW_HEIGHT * 1.5));
                     let (px1, py1) = black_box((121.0_f32, DRAG_HEIGHT + ROW_HEIGHT * 1.5));
-                    rt.pointer_move(px, py);
-                    rt.pointer_down(px, py);
-                    rt.pointer_move(px1, py1);
-                    rt.pointer_up(px1, py1);
-                    rt.pointer_leave();
-                    let _ = rt.with_scoped_driver(|core, app| core.step_headless(app, 1.0 / 60.0));
+                    core.pointer_move(&app, px, py);
+                    core.pointer_down(&mut app, px, py);
+                    core.pointer_move(&app, px1, py1);
+                    core.pointer_up(&app, px1, py1);
+                    core.pointer_leave();
+                    let _ = core.step_headless(&mut app, 1.0 / 60.0);
 
-                    let scroll_bits = rt
+                    let scroll_bits = core
                         .scroll_offset_f64("list")
                         .map_or(0, |(ox, oy)| ox.to_bits() ^ oy.to_bits());
-                    rt.state
+                    app.state
                         .presses
-                        .wrapping_add(rt.state.drags.wrapping_mul(13))
+                        .wrapping_add(app.state.drags.wrapping_mul(13))
                         .wrapping_add(scroll_bits)
-                        .wrapping_add(rt.state.digest)
+                        .wrapping_add(app.state.digest)
                 }
             }
         });
@@ -218,41 +236,41 @@ impl InputWarmupScratch {
 
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub fn hits_grid_rebuilds(&self) -> usize {
-        self.rt.core().hit.hits_grid_rebuilds()
+        self.core.hit.hits_grid_rebuilds()
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub fn hits_len(&self) -> usize {
-        self.rt.core().hit.hits_len()
+        self.core.hit.hits_len()
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub fn pressing(&self) -> bool {
-        self.rt.pressing()
+        self.core.pressing()
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub fn touching(&self) -> bool {
-        self.rt.touching()
+        self.core.touching()
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub fn presses(&self) -> u64 {
-        self.rt.state.presses
+        self.state.presses
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub fn drags(&self) -> u64 {
-        self.rt.state.drags
+        self.state.drags
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub fn scroll_y(&self) -> f64 {
-        self.rt.scroll_offset_f64("list").map_or(0.0, |(_, y)| y)
+        self.core.scroll_offset_f64("list").map_or(0.0, |(_, y)| y)
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)] pub fn core(&self) -> &RuntimeCore {
-        self.rt.core()
+        &self.core
     }
 }

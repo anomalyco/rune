@@ -19,8 +19,9 @@ use crate::bundle::pipeline::run_command_spec;
 use crate::bundle::{BundleFormat, BundleTargetOs};
 
 pub use msix::{
-    DEFAULT_MSIX_ICON_PNG, build_makeappx_command, render_appx_manifest, resolve_msix_version,
-    semver_to_msix_version, stage_msix_dir,
+    DEFAULT_MSIX_ICON_PNG, build_makeappx_command, planned_appinstaller_path, render_appinstaller,
+    render_appx_manifest, resolve_msix_version, semver_to_msix_version, stage_msix_dir,
+    validate_appinstaller_url, write_appinstaller,
 };
 pub use setup::{
     MAX_OVERLAY_PAYLOAD_BYTES, MAX_SETUP_META_BYTES, MAX_SETUP_ZIP_ENTRIES,
@@ -122,6 +123,22 @@ pub fn package_windows(
     binary: &Path,
     host_os: BundleTargetOs,
 ) -> Result<WindowsOutcome, CliError> {
+    package_windows_with_options(cfg, binary, host_os, None)
+}
+
+/// Executes Windows packaging with an optional `--appinstaller-url` used to write a companion
+/// `.appinstaller` XML file beside the `.msix` artifact.
+pub fn package_windows_with_options(
+    cfg: &ResolvedBundleConfig,
+    binary: &Path,
+    host_os: BundleTargetOs,
+    appinstaller_url: Option<&str>,
+) -> Result<WindowsOutcome, CliError> {
+    if cfg.formats.contains(&BundleFormat::Msix)
+        && let Some(url) = appinstaller_url
+    {
+        validate_appinstaller_url(url)?;
+    }
     let sign_tool = resolve_windows_sign_tool(cfg)?;
     let sign_method = resolve_windows_sign_method(cfg)?;
     let pfx_pass = cfg.env.windows_sign_pfx_pass.as_deref();
@@ -167,6 +184,9 @@ pub fn package_windows(
         if let Some(method) = &sign_method {
             sign_windows_file(&msix_path, method, sign_tool, pfx_pass, host_os)?;
             signed = true;
+        }
+        if let Some(url) = appinstaller_url {
+            write_appinstaller(cfg, url)?;
         }
         fs::remove_dir_all(&staging).ok();
         artifacts.push((BundleFormat::Msix, msix_path));

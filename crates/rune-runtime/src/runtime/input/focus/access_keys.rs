@@ -423,7 +423,7 @@ impl RuntimeCore {
                             let mut one = self.transaction(app);
                             one.by_keys = true;
                             one.physical_key = Some(key);
-                            one.focused = self.focused_key().map(String::into_boxed_str);
+                            one.focused = self.focused_key().map(std::rc::Rc::<str>::from);
                             one.text_focused = self.text_focused();
                             one.key_repeat = false;
                             let took = self.dispatch_menu_bar_key(app, &ev, &mut one);

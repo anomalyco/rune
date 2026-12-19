@@ -467,19 +467,31 @@ impl WindowFrame<'_> {
         if edr_changed || shaders_changed {
             self.state.frame_decision = crate::window::surface::FrameDecision::Full;
         }
+        #[cfg(target_os = "windows")]
+        let opaque_due = !self.state.quiet_tick.is_active()
+            && self
+                .host
+                .win
+                .as_ref()
+                .is_some_and(|l| l.native.under_alpha.opaque_due(now));
+        #[cfg(not(target_os = "windows"))]
+        let opaque_due = false;
+        let step_mode = quiet_step_passive_shape_mode(self.host.app.rt(), opaque_due);
         let (animating, dt) = crate::runtime::RuntimeCore::with_passive_shape_mode_in(
             self,
             |h| h.host.app.rt_mut(),
-            crate::el::PassiveShapeMode::Hold,
+            step_mode,
             |h| {
                 // When a versioned shape is dirty on a LoopOnly tick, try `loop_step` in `Live`
                 // mode so same-length passive/active shapes splice atomically in place; any
-                // decline restores `Hold` cleanly and falls through to `clock_advance`.
+                // decline restores `step_mode` cleanly and falls through to `clock_advance`.
                 let use_loop =
                     h.state.frame_decision == crate::window::surface::FrameDecision::LoopOnly;
                 let mut patched = take_loop_patched_scratch();
                 let step = if use_loop {
-                    if h.host.app.rt().has_dirty_versioned_shape() {
+                    if step_mode == crate::el::PassiveShapeMode::Hold
+                        && h.host.app.rt().has_dirty_versioned_shape()
+                    {
                         crate::runtime::RuntimeCore::with_passive_shape_mode_in(
                             h,
                             |h| h.host.app.rt_mut(),
@@ -709,6 +721,22 @@ impl WindowFrame<'_> {
             l.start_deferred_compositor_frame(crate::time::now());
         }
         crate::marks::mark_once(&FIRST_BUILD, "frame.first.build");
+    }
+}
+
+/// Selects `PassiveShapeMode::Live` strictly when `WindowFrame::check_unchanged` is already
+/// guaranteed to return `false` after stepping (`opaque_due` on Windows when `!quiet_tick`, or
+/// active compositor markers), so `clock_advance` resolves passive `El::shape_with_rev` nodes in
+/// one pass without forcing extra acquires/presents on speculative quiet frames.
+#[inline]
+#[doc(hidden)] pub fn quiet_step_passive_shape_mode(
+    rt: &RuntimeCore,
+    opaque_due: bool,
+) -> crate::el::PassiveShapeMode {
+    if opaque_due || rt.paint.has_compositor_markers() {
+        crate::el::PassiveShapeMode::Live
+    } else {
+        crate::el::PassiveShapeMode::Hold
     }
 }
 

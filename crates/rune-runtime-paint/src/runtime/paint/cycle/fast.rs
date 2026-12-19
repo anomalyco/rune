@@ -16,7 +16,7 @@ use crate::render::{KIND_LAYER, KIND_LAYER_END, KIND_RECT, Kind};
 
 use super::*;
 
-const VIS_MARGIN: f32 = 1e-5;
+pub(super) const VIS_MARGIN: f32 = 1e-5;
 const CULL_MARGIN: f32 = 1e-6;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -43,11 +43,11 @@ const CULL_MARGIN: f32 = 1e-6;
 }
 
 #[derive(Clone, Copy)]
-struct LeafAlphaGuard {
-    fill_base_a: f32,
-    border_base_a: f32,
-    fill_above: bool,
-    border_above: bool,
+pub(super) struct LeafAlphaGuard {
+    pub(super) fill_base_a: f32,
+    pub(super) border_base_a: f32,
+    pub(super) fill_above: bool,
+    pub(super) border_above: bool,
 }
 
 #[doc(hidden)] pub struct OpacityTrackSlot {
@@ -76,6 +76,7 @@ struct LeafAlphaGuard {
 #[doc(hidden)] pub struct OpacityPlan {
     #[doc(hidden)] pub track_updates: Vec<(usize, f32)>,
     #[doc(hidden)] pub live_updates: Vec<(usize, f32)>,
+    #[doc(hidden)] pub fill_updates: Vec<(usize, [f32; 4])>,
     #[doc(hidden)] pub any_live_active: bool,
     #[doc(hidden)] pub touched_live_lane: bool,
 }
@@ -103,7 +104,7 @@ struct LeafAlphaGuard {
 }
 
 #[inline]
-fn alpha_same_side(base_a: f32, o: f32, was_above: bool) -> bool {
+pub(super) fn alpha_same_side(base_a: f32, o: f32, was_above: bool) -> bool {
     if base_a <= 0.0 { return !was_above; }
     let a = base_a * o;
     if was_above { a > 0.0005 + CULL_MARGIN } else { a < 0.0005 - CULL_MARGIN }
@@ -265,7 +266,7 @@ impl PaintStateCycleFastExt for paint_state::PaintState {
         let Some(ot) = self.keep.or_insert().cycles.open_track.take() else { return };
         let c = &self.keep.or_init().cycles;
         let now_counts = [
-            c.icons.len(), c.slots.len(), c.rotations.len(), c.slides.len(),
+            c.icons.len(), c.slots.len() + c.sequences.len(), c.rotations.len(), c.slides.len(),
             c.track_slots.len(), surfaces_len, self.materials.len(), self.element_shaders.len(), self.layer_masks.len(), self.layer_motion_blurs.len(), self.layer_scroll_fade_blurs.len(), self.layer_drop_shadows.len(), self.backdrop_filters.len(), self.effect_backdrops.len(),
         ];
         if ot.disqualified || now_counts != ot.counts { return; }
@@ -346,7 +347,10 @@ impl PaintCycleFastCoreExt for RuntimeCore {
     fn wants_leaf_opacity_slot(&self, i: usize) -> bool {
         let n = &self.tree.nodes[i];
         if let Some(l) = n.looping.as_deref() {
-            return matches!(l.kind, rune_motion::LoopKind::OpacityCycle(_));
+            return matches!(
+                l.kind,
+                rune_motion::LoopKind::OpacityCycle(_) | rune_motion::LoopKind::Sequence(_)
+            );
         }
         if n.live.is_empty() && self.scene.store().active_len() == 0 {
             return false;
@@ -357,7 +361,9 @@ impl PaintCycleFastCoreExt for RuntimeCore {
     fn maybe_open_track_layer(&mut self, info: &CycleLayerOpen) {
         let n = &self.tree.nodes[info.node];
         let Some(source) = opacity_slot_source(&self.scene, n) else { return };
-        if self.paint.keep.or_init().cycles.open_cycle.is_some() {
+        if self.paint.keep.or_init().cycles.open_cycle.is_some()
+            || self.paint.keep.or_init().cycles.open_sequence.is_some()
+        {
             self.paint.keep.or_insert().cycles.disqualify_open("a cycle with a nested track");
             return;
         }
@@ -383,7 +389,7 @@ impl PaintCycleFastCoreExt for RuntimeCore {
         let end = super::super::slide::subtree_end(&self.tree.nodes, info.node);
         let c = &self.paint.keep.or_init().cycles;
         let counts = [
-            c.icons.len(), c.slots.len(), c.rotations.len(), c.slides.len(),
+            c.icons.len(), c.slots.len() + c.sequences.len(), c.rotations.len(), c.slides.len(),
             c.track_slots.len(), self.surfaces.len(), self.paint.materials.len(), self.paint.element_shaders.len(), self.paint.layer_masks.len(), self.paint.layer_motion_blurs.len(), self.paint.layer_scroll_fade_blurs.len(), self.paint.layer_drop_shadows.len(), self.paint.backdrop_filters.len(), self.paint.effect_backdrops.len(),
         ];
         self.paint.keep.or_insert().cycles.open_track = Some(OpenTrackLayer {
@@ -399,7 +405,9 @@ impl PaintCycleFastCoreExt for RuntimeCore {
         if end != info.node + 1 { return; }
         let n = &self.tree.nodes[info.node];
         let Some(source) = opacity_slot_source(&self.scene, n) else { return };
-        if self.paint.keep.or_init().cycles.open_cycle.is_some() {
+        if self.paint.keep.or_init().cycles.open_cycle.is_some()
+            || self.paint.keep.or_init().cycles.open_sequence.is_some()
+        {
             self.paint.keep.or_insert().cycles.disqualify_open("a cycle with a nested track");
             return;
         }
@@ -488,16 +496,17 @@ impl PaintCycleFastCoreExt for RuntimeCore {
 
     fn plan_opacity_slots(&mut self, wall: f64, t: f64, want_live_tween: bool, offset_plan: &mut offset::OffsetPlan) -> Result<OpacityPlan, &'static str> {
         let mut plan = OpacityPlan {
-            track_updates: Vec::new(), live_updates: Vec::new(),
+            track_updates: Vec::new(), live_updates: Vec::new(), fill_updates: Vec::new(),
             any_live_active: false, touched_live_lane: false,
         };
         let has_track_src = (self.motion.anim_sources() & AnimSource::TRACKS) != 0;
         let running = self.scene.store().running();
         if self.scene.store().has_pending_sets() { return Err("motion: a track"); }
         if running || has_track_src {
-            let (slots, offsets) = { let c = &self.paint.keep.or_init().cycles; (&c.track_slots, &c.offsets) };
+            let (slots, offsets, fill_slots) = { let c = &self.paint.keep.or_init().cycles; (&c.track_slots, &c.offsets, &c.fill_slots) };
             if self.frame.live_size_springs
-                || !self.motion.flying.is_empty() || !self.scene.exiting().is_empty() || (slots.is_empty() && offsets.is_empty())
+                || !self.motion.flying.is_empty() || !self.scene.exiting().is_empty()
+                || (slots.is_empty() && offsets.is_empty() && fill_slots.is_empty())
             {
                 return Err("motion: a track");
             }
@@ -517,11 +526,21 @@ impl PaintCycleFastCoreExt for RuntimeCore {
                     let raw = store.sample_if_moving_at(node_id, rune_motion::prop::OFFSET, t)
                         .ok_or("motion: a track")?;
                     offset_plan.track_updates.push(self.plan_offset_step(idx, [raw.x, raw.y]).ok_or("motion: a track")?);
+                } else if prop_id == crate::runtime::motion::props::P_FILL.id {
+                    let idx = fill_slots.iter().position(|s| s.node_id == node_id)
+                        .ok_or("motion: a track")?;
+                    let fs = &fill_slots[idx];
+                    if fs.overlaps_host_dots(self) { return Err("motion: a track"); }
+                    let color = store.sample_if_moving_at(node_id, crate::runtime::motion::props::P_FILL, t)
+                        .ok_or("motion: a track")?;
+                    let next = fs.plan_color(color, self.paint.srgb_blend)
+                        .ok_or("motion: a track")?;
+                    plan.fill_updates.push((idx, next));
                 } else {
                     return Err("motion: a track");
                 }
             }
-            if running && plan.track_updates.is_empty() && offset_plan.track_updates.is_empty() { return Err("motion: a track"); }
+            if running && plan.track_updates.is_empty() && offset_plan.track_updates.is_empty() && plan.fill_updates.is_empty() { return Err("motion: a track"); }
         }
         if want_live_tween {
             // Never drain external `live_wake()` publishers (spell-check, LCD pipelines, video,
@@ -599,6 +618,9 @@ impl PaintCycleFastCoreExt for RuntimeCore {
                 }
             }
         }
+        if !plan.fill_updates.is_empty() && self.motion.rewind_recording() {
+            return Err("rewind: fill");
+        }
         if (!plan.track_updates.is_empty() || !plan.live_updates.is_empty())
             && self.motion.rewind_recording()
         {
@@ -613,9 +635,12 @@ impl PaintCycleFastCoreExt for RuntimeCore {
     }
 
     fn predict_opacity_plan(&self, plan: &OpacityPlan, predicted: &mut [Instance]) {
-        let slots = &self.paint.keep.or_init().cycles.track_slots;
+        let c = &self.paint.keep.or_init().cycles;
         for &(idx, v) in plan.track_updates.iter().chain(&plan.live_updates) {
-            slots[idx].apply(v, predicted);
+            c.track_slots[idx].apply(v, predicted);
+        }
+        for &(idx, fill) in &plan.fill_updates {
+            predicted[c.fill_slots[idx].at].fill = fill;
         }
     }
 
@@ -713,7 +738,8 @@ impl PaintCycleFastCoreExt for RuntimeCore {
             self.motion.set_anim_sources(sources);
         }
         let has_offset_tracks = !offset_plan.track_updates.is_empty();
-        if !plan.track_updates.is_empty() || has_offset_tracks || applied_live {
+        let has_fill_tracks = !plan.fill_updates.is_empty();
+        if !plan.track_updates.is_empty() || has_offset_tracks || has_fill_tracks || applied_live {
             let _exited_empty = self.scene.frame().exited.is_empty();
             debug_assert!(_exited_empty, "loop_step must never retire exiting nodes");
             self.paint.record_moved(self.scene.paint_changed().iter().copied());
@@ -723,6 +749,18 @@ impl PaintCycleFastCoreExt for RuntimeCore {
             let actual = self.scene.get(id, rune_motion::prop::OPACITY).map_or(v, |x| x.clamp(0.0, 1.0));
             debug_assert_eq!(actual.to_bits(), v.to_bits(), "sample_if_moving_at must match tick bit-for-bit");
             self.apply_single_opacity_slot(idx, actual, patched);
+        }
+        for &(idx, fill) in &plan.fill_updates {
+            #[cfg(debug_assertions)]
+            {
+                let fs = &self.paint.keep.or_init().cycles.fill_slots[idx];
+                if let Some(actual) = self.scene.get(fs.node_id, crate::runtime::motion::props::P_FILL)
+                    && let Some(expected) = fs.plan_color(actual, self.paint.srgb_blend)
+                {
+                    debug_assert_eq!(expected.map(f32::to_bits), fill.map(f32::to_bits), "sample_if_moving_at must match tick bit-for-bit");
+                }
+            }
+            fill::apply_single(self, idx, fill, patched, true);
         }
         for step in offset_commits { self.apply_single_offset_slot(step, patched); }
         for &step in &offset_plan.track_updates {
@@ -734,7 +772,7 @@ impl PaintCycleFastCoreExt for RuntimeCore {
             }
             self.apply_single_offset_slot(step, patched);
         }
-        if !plan.track_updates.is_empty() || has_offset_tracks || plan.touched_live_lane {
+        if !plan.track_updates.is_empty() || has_offset_tracks || has_fill_tracks || plan.touched_live_lane {
             let mut sources = self.motion.anim_sources();
             if self.scene.store().running() && self.scene.store().waiting_until().is_none() {
                 sources |= AnimSource::TRACKS;

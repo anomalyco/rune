@@ -22,7 +22,7 @@ struct LiveShapeInner {
 
 fn stash_spare_shape(slot: &mut Shape, mut recycled: Shape) {
     recycled.clear();
-    if recycled.ops.capacity() >= slot.ops.capacity() {
+    if recycled.retained_bytes() >= slot.retained_bytes() {
         *slot = recycled;
     }
 }
@@ -126,6 +126,7 @@ impl LiveShape {
     pub fn read_into(&self, dst: &mut Shape) -> u64 {
         let inner = lock_unpoisoned(&self.inner.state);
         dst.ops.clone_from(&inner.current.ops);
+        dst.gradients.clone_from(&inner.current.gradients);
         dst.view_box = inner.current.view_box;
         inner.rev
     }

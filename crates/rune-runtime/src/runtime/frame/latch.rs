@@ -611,13 +611,36 @@ impl RuntimeCore {
     /// Refreshes the focus snapshot fields on `tx` together so [`Tx::focused`],
     /// [`Tx::focused_path`], [`Tx::text_focused`], and [`Tx::focus_within`] stay consistent.
     #[doc(hidden)] pub fn refresh_tx_focus(&self, tx: &mut Tx) {
+        let Some(path) = self.kbd.focus.path() else {
+            tx.focused = None;
+            tx.text_focused = false;
+            tx.focused_path = None;
+            tx.focused_link = None;
+            clear_tx_focus_cache(self.host.companion.runtime_id());
+            self.attach_tx_keymap_snapshot(tx);
+            return;
+        };
         let focused_at = self.focused_index();
-        tx.focused = self.focused_key_at(focused_at).map(String::into_boxed_str);
-        tx.text_focused = self.text_focused();
-        tx.focused_path = self.kbd.focus.owned().map(String::into_boxed_str);
-        tx.focused_link = focused_at
-            .and_then(|i| self.edit.focused_link_id(&self.tree.nodes[i]))
-            .map(String::into_boxed_str);
+        let link = focused_at.and_then(|i| {
+            let k = self.edit.link_focus()?;
+            self.tree.nodes[i].text_spec()?.cold.links.get(k).map(|l| l.id.as_str())
+        });
+        let decoded;
+        let key = if let Some(id) = link {
+            id
+        } else if let Some(k) = focused_at.and_then(|i| self.tree.nodes[i].key.as_deref()) {
+            k
+        } else {
+            let last = path.rsplit('/').next().unwrap_or(path);
+            decoded = element_path::decode_key_segment(last);
+            decoded.as_deref().unwrap_or(last)
+        };
+        let (focused, focused_path, focused_link) =
+            cached_tx_focus(self.host.companion.runtime_id(), path, key, link);
+        tx.focused = Some(focused);
+        tx.text_focused = self.text_focused_at(focused_at, path);
+        tx.focused_path = Some(focused_path);
+        tx.focused_link = focused_link;
         self.attach_tx_keymap_snapshot(tx);
     }
 
@@ -661,4 +684,111 @@ impl RuntimeCore {
         self.commit.evict_memo_prefix(prefix);
         self.invalidate();
     }
+}
+
+struct TxFocusSlot { runtime_id: u64, path: Option<std::rc::Rc<str>>, focused: Option<std::rc::Rc<str>>, link: Option<std::rc::Rc<str>> }
+impl TxFocusSlot { const EMPTY: Self = Self { runtime_id: 0, path: None, focused: None, link: None }; }
+struct TxFocusCache { slots: [TxFocusSlot; 4], next: usize }
+
+thread_local! {
+    static TX_FOCUS_CACHE: std::cell::RefCell<TxFocusCache> = const {
+        std::cell::RefCell::new(TxFocusCache { slots: [TxFocusSlot::EMPTY; 4], next: 0 })
+    };
+    static HAS_TX_FOCUS_CACHE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TX_FOCUS_REST_REGISTERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn clear_all_tx_focus_cache() {
+    HAS_TX_FOCUS_CACHE.try_with(|flag| flag.set(false)).ok();
+    TX_FOCUS_CACHE.try_with(|cell| {
+        if let Ok(mut cache) = cell.try_borrow_mut() {
+            cache.slots = [TxFocusSlot::EMPTY; 4];
+            cache.next = 0;
+        }
+    }).ok();
+}
+
+fn clear_tx_focus_cache(runtime_id: u64) {
+    if !HAS_TX_FOCUS_CACHE.get() {
+        return;
+    }
+    TX_FOCUS_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let mut any = false;
+        for slot in &mut cache.slots {
+            if slot.path.is_some() && slot.runtime_id == runtime_id {
+                *slot = TxFocusSlot::EMPTY;
+            } else if slot.path.is_some() {
+                any = true;
+            }
+        }
+        if !any {
+            HAS_TX_FOCUS_CACHE.set(false);
+        }
+    });
+}
+
+fn cached_tx_focus(
+    runtime_id: u64,
+    path: &str,
+    key: &str,
+    link: Option<&str>,
+) -> (std::rc::Rc<str>, std::rc::Rc<str>, Option<std::rc::Rc<str>>) {
+    use std::rc::Rc;
+    if !TX_FOCUS_REST_REGISTERED.replace(true) {
+        crate::runtime::rest::register_thread_rest_hook(clear_all_tx_focus_cache);
+    }
+    TX_FOCUS_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let mut hit_idx = None;
+        let mut free_idx = None;
+        for (idx, slot) in cache.slots.iter().enumerate() {
+            if slot.path.is_some() {
+                if slot.runtime_id == runtime_id {
+                    hit_idx = Some(idx);
+                    break;
+                }
+            } else if free_idx.is_none() {
+                free_idx = Some(idx);
+            }
+        }
+        let idx = hit_idx.or(free_idx).unwrap_or_else(|| {
+            let i = cache.next & 3;
+            cache.next = (i + 1) & 3;
+            i
+        });
+        let slot = &mut cache.slots[idx];
+        if let (Some(prev_path), Some(prev_focused)) = (&slot.path, &slot.focused)
+            && prev_path.as_ref() == path
+            && prev_focused.as_ref() == key
+            && slot.link.as_deref() == link
+        {
+            return (Rc::clone(prev_focused), Rc::clone(prev_path), slot.link.clone());
+        }
+        let path_rc = match slot.path.as_ref() {
+            Some(prev) if prev.as_ref() == path => Rc::clone(prev),
+            _ => Rc::from(path),
+        };
+        let link_rc = link.map(|id| match slot.link.as_ref() {
+            Some(prev) if prev.as_ref() == id => Rc::clone(prev),
+            _ if id == path => Rc::clone(&path_rc),
+            _ => Rc::from(id),
+        });
+        let focused_rc = if let Some(l) = link_rc.as_ref() {
+            Rc::clone(l)
+        } else if key == path {
+            Rc::clone(&path_rc)
+        } else {
+            match slot.focused.as_ref() {
+                Some(prev) if prev.as_ref() == key => Rc::clone(prev),
+                _ => Rc::from(key),
+            }
+        };
+        slot.runtime_id = runtime_id;
+        slot.path = Some(Rc::clone(&path_rc));
+        slot.focused = Some(Rc::clone(&focused_rc));
+        slot.link = link_rc.clone();
+        HAS_TX_FOCUS_CACHE.set(true);
+        (focused_rc, path_rc, link_rc)
+    })
 }

@@ -12,7 +12,7 @@ use rune_runtime_paint::paint_ext::*;
 use std::time::Duration;
 
 use crate::present::{RetainedLayerId, RetainedLayerSpec};
-use crate::{Color, Cx, Easing, El, Env, ManualClock, Runtime, Tween, col, el, row};
+use crate::{Beat, Color, Cx, Easing, El, Env, LoopSpec, ManualClock, Runtime, Sequence, Spring, Tween, col, el, row};
 
 const DT: f64 = 1.0 / 60.0;
 const BG: Color = Color { r: 0.10, g: 0.12, b: 0.16, a: 1.0 };
@@ -360,4 +360,277 @@ fn quiet_poll_patches_opacity_and_offset_tracks_in_place_and_fails_closed_when_u
     mix.frame(DT);
     assert_eq!(mix.core().tree.build_gen, mb0 + 1, "moving opacity + delayed offset must rebuild");
     assert_eq!(mix.core().paint.fast.or_init().quiet_loop_patches, mp0);
+}
+
+const GRID_PERIOD: f64 = 1.15;
+
+const fn test_grid2_ring(period: f64) -> [[Beat; 5]; 4] {
+    const PROFILE: [f32; 4] = [0.96, 0.20, 0.20, 0.20];
+    let step = period / 4.0;
+    let mut out = [[Beat::new(0.0); 5]; 4];
+    let mut k = 0;
+    while k < 4 {
+        let mut j = 0;
+        while j < 5 {
+            let lag = (j + 4 - k) % 4;
+            let t = if j == 4 { period } else { j as f64 * step };
+            out[k][j] = Beat::new(t).opacity(PROFILE[lag]);
+            j += 1;
+        }
+        k += 1;
+    }
+    out
+}
+
+const GRID2_RING_30: [[Beat; 5]; 4] = test_grid2_ring(GRID_PERIOD);
+const GRID2_RING_32: [[Beat; 5]; 4] = test_grid2_ring(1.0);
+const SCALE_SEQ: &[Beat] = &[
+    Beat::new(0.0).opacity(0.4).scale(1.0),
+    Beat::new(0.4).opacity(0.9).scale(1.25),
+    Beat::new(0.8).opacity(0.4).scale(1.0),
+];
+const PING_SEQ: &[Beat] = &[
+    Beat::new(0.0).translate(0.0, 0.0).opacity(0.94),
+    Beat::new(0.5).translate(3.75, 3.75).opacity(0.40),
+    Beat::new(1.0).translate(0.0, 0.0).opacity(0.94),
+];
+const ONESHOT_SEQ: &[Beat] = &[
+    Beat::new(0.0).opacity(0.3),
+    Beat::new(0.5).opacity(0.9),
+];
+
+#[test]
+fn repeating_opacity_sequence_matches_full_build_in_loop_step_and_quiet_frames() {
+    fn micro_grid_view(ring: &'static [[Beat; 5]; 4], fps: f32, layer_id: u64) -> El {
+        const POS: [(f32, f32); 4] = [(0.0, 0.0), (3.75, 0.0), (3.75, 3.75), (0.0, 3.75)];
+        let mut g = el().key("micro-grid").size(6.25, 6.25).pixel_snap(false);
+        for (k, (x, y)) in POS.into_iter().enumerate() {
+            let spec = LoopSpec::sequence(Sequence::new(&ring[k]).repeating().fps(fps));
+            g = g.child(
+                el().key(format!("g{k}"))
+                    .absolute(x, y)
+                    .unmirrored()
+                    .size(2.5, 2.5)
+                    .radius(0.6)
+                    .fill(Color::WHITE)
+                    .a11y_hidden()
+                    .looping(spec),
+            );
+        }
+        el().w_full().h_full().fill(BG).child(
+            el().key("ret")
+                .absolute(16.0, 16.0)
+                .size(28.0, 28.0)
+                .fill(CARD)
+                .retained_layer(RetainedLayerSpec::new(RetainedLayerId(layer_id)))
+                .child(el().absolute(10.0, 10.0).size(6.25, 6.25).child(g)),
+        )
+    }
+
+    // 1. Checked virtual-clock 30 Hz steps match OpenCode's `micro_grid` bit-for-bit.
+    fn view30(_: &(), _: &mut Cx<()>) -> El { micro_grid_view(&GRID2_RING_30, 30.0, 9802) }
+    let dt30 = 1.0 / 30.0;
+    let mut checked = Runtime::new((), view30, (120.0, 80.0), Env::new(true, 1.25));
+    checked.set_system_reduced_motion(false);
+    checked.set_live_visible(true);
+    checked.frame(0.0);
+    assert!(checked.core().has_active_retained_layers());
+    assert!(!checked.core().paint.keep.or_init().cycles.retained_conflict);
+    assert_eq!(checked.core().paint.keep.or_init().cycles.sequences.len(), 4);
+    assert_eq!(checked.core().paint.keep.or_init().cycles.drawn_loops.len(), 4);
+    assert!(checked.core().paint.fast.or_init().idle_stamp.is_some());
+    assert!(
+        !checked.core_mut().paint_cycle_tick(),
+        "wall-clock web paint_cycle_tick must not step animation-clock sequences"
+    );
+    let mut checked_hits = 0usize;
+    for step in 0..12 {
+        let res = checked.core_mut().loop_step_checked(dt30);
+        checked.frame(dt30);
+        if res == Err("checked against an ordinary frame") {
+            assert_eq!(checked.core_mut().loop_checked(), Some((0, 0.0)), "seq step={step}");
+            checked_hits += 1;
+        }
+    }
+    assert_eq!(checked_hits, 12, "every 30 Hz micro_grid tick must qualify for loop_step");
+
+    // 2. Live `loop_step` and quiet ordinary `frame()` skip `build()` with bit-exact parity.
+    fn view32(_: &(), _: &mut Cx<()>) -> El { micro_grid_view(&GRID2_RING_32, 32.0, 9803) }
+    let dt32 = 1.0 / 32.0;
+    let dt64 = 1.0 / 64.0;
+    let make = || {
+        let mut rt = Runtime::new((), view32, (120.0, 80.0), Env::new(true, 1.25));
+        attach_manual_clock(&mut rt, 1.0);
+        rt.frame(0.0);
+        rt
+    };
+    let (mut fast, mut ref_rt) = (make(), make());
+    let mut now = 1.0;
+    let builds0 = fast.core().tree.build_gen;
+    let patches0 = fast.core().paint.fast.or_init().quiet_loop_patches;
+    for step in 1..=6u64 {
+        now += dt32;
+        fast.core_mut().frame.test_clock_mut().expect("manual clock").seek(now);
+        ref_rt.core_mut().frame.test_clock_mut().expect("manual clock").seek(now);
+        let patched = fast
+            .core_mut()
+            .loop_step(dt32)
+            .unwrap_or_else(|why| panic!("live seq loop_step failed at step={step}: {why}"));
+        assert!(!patched.is_empty(), "micro_grid tick must patch changed dot rects (step={step})");
+        assert!(fast.core().paint.fast.or_init().idle_stamp.is_some());
+        ref_rt.core_mut().clear_idle_stamp_for_test();
+        ref_rt.frame(dt32);
+        assert_bit_identical(&fast, &ref_rt, &format!("live seq loop_step={step}"));
+    }
+    for step in 1..=4u64 {
+        now += dt64;
+        fast.core_mut().frame.test_clock_mut().expect("manual clock").seek(now);
+        ref_rt.core_mut().frame.test_clock_mut().expect("manual clock").seek(now);
+        ref_rt.core_mut().clear_idle_stamp_for_test();
+        fast.frame(dt64);
+        ref_rt.frame(dt64);
+        assert_bit_identical(&fast, &ref_rt, &format!("quiet seq frame={step}"));
+    }
+    assert_eq!(fast.core().tree.build_gen, builds0, "quiet sequence frames must skip build()");
+    assert_eq!(fast.core().paint.fast.or_init().quiet_loop_patches, patches0 + 4);
+}
+
+#[test]
+fn quiet_and_loop_step_patch_active_p_fill_track_bit_identically() {
+    const FROM: Color = Color { r: 0.20, g: 0.30, b: 0.80, a: 1.0 };
+    const TO: Color = Color { r: 0.90, g: 0.40, b: 0.20, a: 1.0 };
+
+    fn fill_view(c: &Color, _: &mut Cx<Color>) -> El {
+        el().w_full()
+            .h_full()
+            .fill(BG)
+            .child(
+                el().key("ret")
+                    .absolute(8.0, 8.0)
+                    .size(80.0, 24.0)
+                    .retained_layer(RetainedLayerSpec::new(RetainedLayerId(9804)))
+                    .child(el().size(24.0, 12.0).fill(CARD)),
+            )
+            .child(el().key("swatch").absolute(20.0, 48.0).size(48.0, 24.0).fill(*c))
+    }
+
+    let make = || {
+        let mut rt = Runtime::new(FROM, fill_view, (160.0, 100.0), Env::new(true, 1.25));
+        attach_manual_clock(&mut rt, 1.0);
+        rt.frame(0.0);
+        rt.update(|c, tx| {
+            *c = TO;
+            tx.color_motion(Spring::new(0.8, 0.0));
+        });
+        rt.core_mut().frame.test_clock_mut().expect("manual clock").seek(1.0 + DT);
+        rt.frame(DT);
+        rt
+    };
+    let (mut fast, mut ref_rt) = (make(), make());
+    assert!(fast.core().has_active_retained_layers());
+    assert_eq!(fast.core().paint.keep.or_init().cycles.fill_slots.len(), 1);
+    assert!(fast.core().paint.fast.or_init().idle_stamp.is_some());
+
+    let mut now = 1.0 + DT;
+    let builds0 = fast.core().tree.build_gen;
+    let patches0 = fast.core().paint.fast.or_init().quiet_loop_patches;
+    for step in 1..=5u64 {
+        now += DT;
+        fast.core_mut().frame.test_clock_mut().expect("manual clock").seek(now);
+        ref_rt.core_mut().frame.test_clock_mut().expect("manual clock").seek(now);
+        ref_rt.core_mut().clear_idle_stamp_for_test();
+        assert!(fast.frame(DT), "fill track still animating at step={step}");
+        assert!(ref_rt.frame(DT));
+        assert_bit_identical(&fast, &ref_rt, &format!("quiet P_FILL step={step}"));
+    }
+    assert_eq!(fast.core().tree.build_gen, builds0, "quiet P_FILL frames must skip build()");
+    assert_eq!(fast.core().paint.fast.or_init().quiet_loop_patches, patches0 + 5);
+
+    let steps0 = fast.core().paint.fast.or_init().loop_steps;
+    for step in 1..=3u64 {
+        now += DT;
+        fast.core_mut().frame.test_clock_mut().expect("manual clock").seek(now);
+        ref_rt.core_mut().frame.test_clock_mut().expect("manual clock").seek(now);
+        let patched = fast
+            .core_mut()
+            .loop_step(DT)
+            .unwrap_or_else(|why| panic!("P_FILL loop_step failed at step={step}: {why}"));
+        assert_eq!(patched.len(), 1, "P_FILL loop_step must patch only the swatch rect");
+        assert!(fast.core().paint.fast.or_init().idle_stamp.is_some());
+        ref_rt.core_mut().clear_idle_stamp_for_test();
+        assert!(ref_rt.frame(DT));
+        assert_bit_identical(&fast, &ref_rt, &format!("loop_step P_FILL step={step}"));
+    }
+    assert_eq!(fast.core().paint.fast.or_init().loop_steps, steps0 + 3);
+
+    // Non-plain (bordered) P_FILL leaf declines recording and rebuilds on quiet frames.
+    fn bordered_view(c: &Color, _: &mut Cx<Color>) -> El {
+        el().size(120.0, 80.0).fill(BG).child(
+            el().key("b").absolute(12.0, 12.0).size(40.0, 24.0).fill(*c).border(1.0, Color::WHITE),
+        )
+    }
+    let mut brt = Runtime::new(FROM, bordered_view, (120.0, 80.0), Env::new(true, 1.0));
+    attach_manual_clock(&mut brt, 1.0);
+    brt.frame(0.0);
+    brt.update(|c, tx| {
+        *c = TO;
+        tx.color_motion(Spring::new(0.8, 0.0));
+    });
+    brt.core_mut().frame.test_clock_mut().expect("manual clock").seek(1.0 + DT);
+    brt.frame(DT);
+    assert!(brt.core().paint.keep.or_init().cycles.fill_slots.is_empty());
+    assert!(brt.core().paint.fast.or_init().idle_stamp.is_none());
+    let bb0 = brt.core().tree.build_gen;
+    brt.core_mut().frame.test_clock_mut().expect("manual clock").seek(1.0 + 2.0 * DT);
+    brt.frame(DT);
+    assert_eq!(brt.core().tree.build_gen, bb0 + 1, "bordered P_FILL leaf must rebuild");
+}
+
+#[test]
+fn unsupported_sequences_fail_closed_to_full_build() {
+    fn seq_rt(spec: LoopSpec) -> Runtime<LoopSpec> {
+        fn view(spec: &LoopSpec, _: &mut Cx<LoopSpec>) -> El {
+            el().size(100.0, 80.0).fill(BG).child(
+                el().key("dot")
+                    .absolute(16.0, 16.0)
+                    .size(8.0, 8.0)
+                    .fill(Color::WHITE)
+                    .a11y_hidden()
+                    .looping(*spec),
+            )
+        }
+        let mut rt = Runtime::new(spec, view, (100.0, 80.0), Env::new(true, 1.0));
+        attach_manual_clock(&mut rt, 1.0);
+        rt.frame(0.0);
+        rt
+    }
+
+    // 1. Scaling repeating sequence fails closed once `pose.scale != 1.0`.
+    let mut sc = seq_rt(LoopSpec::sequence(Sequence::new(SCALE_SEQ).repeating()));
+    sc.core_mut().frame.test_clock_mut().expect("manual clock").seek(1.0 + DT);
+    assert_eq!(sc.core_mut().loop_step(DT), Err("a sequence that scales"));
+    let sb0 = sc.core().tree.build_gen;
+    let sp0 = sc.core().paint.fast.or_init().quiet_loop_patches;
+    sc.frame(DT);
+    assert_eq!(sc.core().tree.build_gen, sb0 + 1, "scaling sequence must rebuild");
+    assert_eq!(sc.core().paint.fast.or_init().quiet_loop_patches, sp0);
+    assert!(sc.core().paint.keep.or_init().cycles.sequences.is_empty());
+
+    // 2. Translating repeating sequence (`corner_ping` shape) declines recording and rebuilds.
+    let mut mv = seq_rt(LoopSpec::sequence(Sequence::new(PING_SEQ).repeating()));
+    assert!(mv.core().paint.keep.or_init().cycles.sequences.is_empty());
+    mv.core_mut().frame.test_clock_mut().expect("manual clock").seek(1.0 + DT);
+    assert_eq!(mv.core_mut().loop_step(DT), Err("a sequence that moves"));
+    let mb0 = mv.core().tree.build_gen;
+    mv.frame(DT);
+    assert_eq!(mv.core().tree.build_gen, mb0 + 1, "moving sequence must rebuild");
+
+    // 3. Finite (one-shot) opacity-only sequence declines recording and rebuilds.
+    let mut fin = seq_rt(LoopSpec::sequence(Sequence::new(ONESHOT_SEQ)));
+    assert!(fin.core().paint.keep.or_init().cycles.sequences.is_empty());
+    fin.core_mut().frame.test_clock_mut().expect("manual clock").seek(1.0 + DT);
+    assert_eq!(fin.core_mut().loop_step(DT), Err("a finite sequence"));
+    let fb0 = fin.core().tree.build_gen;
+    fin.frame(DT);
+    assert_eq!(fin.core().tree.build_gen, fb0 + 1, "finite sequence must rebuild");
 }

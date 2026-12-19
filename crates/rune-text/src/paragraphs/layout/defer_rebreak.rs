@@ -377,6 +377,7 @@ pub(super) fn resolve_defer_ascii(
 
 #[inline]
 fn resolve_fw_cfg(
+    input: bool,
     can_fw_now: bool,
     m: &AsciiLine,
     spec: &TextInput<'_>,
@@ -393,6 +394,7 @@ fn resolve_fw_cfg(
                 spec.mono_tab_columns,
                 spec.wrap_anywhere,
             )
+            .filter(|c| input || !c.proportional)
         })
         .flatten()
 }
@@ -423,7 +425,8 @@ pub(super) fn key_deferred_shaped_batch(
     from: Flow,
     out: &mut Vec<Found>,
 ) {
-    let fw = resolve_fw_cfg(can_fw_now, m, spec, scale, max_width);
+    debug_assert!(!spec.by_line, "should_defer_shaped_rebreak requires input && !spec.by_line");
+    let fw = resolve_fw_cfg(true, can_fw_now, m, spec, scale, max_width);
     let wc_borrow = fw.and_then(|fw| {
         let wc = prev_wrap_cache?.try_borrow().ok()?;
         let stamp = WrapCacheStamp::from_ascii_cfg(
@@ -540,7 +543,7 @@ pub(super) fn rebreak_waiting_run(
                     .filter(|a| !spec.by_line || a.fixed_pitch)
             })
             .as_deref()
-        && let Some(fw) = resolve_fw_cfg(can_fw_now, m, spec, scale, max_width)
+        && let Some(fw) = resolve_fw_cfg(input, can_fw_now, m, spec, scale, max_width)
         && let Ok(wc) = prev_wc.try_borrow()
     {
         let stamp = WrapCacheStamp::from_ascii_cfg(
@@ -588,7 +591,7 @@ pub(super) fn rebreak_waiting_run(
             None
         };
         let rebreak_runs = if let Some(m) = m {
-            let fw = resolve_fw_cfg(can_fw_now, m, spec, scale, max_width);
+            let fw = resolve_fw_cfg(input, can_fw_now, m, spec, scale, max_width);
             let wrap_lookup = wc_borrow
                 .as_deref()
                 .zip(old_span)
@@ -601,7 +604,7 @@ pub(super) fn rebreak_waiting_run(
                 eager,
                 fixed_wrap: fw,
                 pairs: Some(pair_cache),
-                wrap_stage: fw.is_some().then_some(wrap_stage),
+                wrap_stage: (fw.is_some() && (input || !spec.by_line)).then_some(wrap_stage),
                 wrap_lookup,
             })
         } else {

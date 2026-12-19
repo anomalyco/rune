@@ -254,6 +254,7 @@ impl Scene {
         presences: &mut PresenceSlab,
         transitions: &TransitionTable,
         exiting: &mut Vec<NodeId>,
+        presence_gen: &mut u64,
         i: usize,
         event: PhaseEvent,
     ) -> phase::Acts {
@@ -265,8 +266,12 @@ impl Scene {
             },
             PresenceSlot::Active(idx) => *presences.get(idx),
         };
+        let was_disc = core::mem::discriminant(&state);
         let was_exiting = state.exiting();
         let acts = phase::step(&mut state, &mut nodes[i].generation, event);
+        if core::mem::discriminant(&state) != was_disc {
+            *presence_gen = presence_gen.wrapping_add(1);
+        }
         let now_exiting = state.exiting();
         let id = nodes[i].id;
         if !was_exiting && now_exiting {
@@ -288,6 +293,7 @@ impl Scene {
             &mut self.presences,
             &self.transitions,
             &mut self.exiting,
+            &mut self.presence_gen,
             i,
             event,
         )

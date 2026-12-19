@@ -675,6 +675,15 @@ impl<T> Entry<T> {
     }
 
     #[inline]
+    pub(crate) fn promote(&mut self) -> bool {
+        if self.is_promoted() {
+            return false;
+        }
+        self.prepared |= PROMOTED_BIT;
+        true
+    }
+
+    #[inline]
     pub(crate) fn demote(&mut self) {
         self.prepared &= !PROMOTED_BIT;
     }
@@ -796,6 +805,50 @@ pub(super) fn estimate_layout_bytes(text_len: usize) -> usize {
     text_len
         .saturating_mul(LAYOUT_PER_BYTE)
         .saturating_add(LAYOUT_BASE)
+}
+
+impl<T> Cache<Rc<T>> {
+    /// Promotes the cached entry at `key` into the protected SLRU segment without advancing
+    /// `used` when `key` is non-zero and still holds the exact `Rc` allocation `value`.
+    #[inline]
+    pub(crate) fn promote_if_same(&mut self, key: u64, value: &Rc<T>) {
+        if key == 0 {
+            return;
+        }
+        if let Some(entry) = self.map.get_mut(&key)
+            && Rc::ptr_eq(&entry.value, value)
+            && entry.promote()
+        {
+            let cost = entry.cost;
+            self.prob_bytes = self.prob_bytes.saturating_sub(cost as u64);
+        }
+    }
+}
+
+impl crate::TextSystem {
+    /// Promotes `layout`'s cached entry (when still resident) into the protected SLRU segment in
+    /// O(1) without allocating or advancing its commit generation, so parked-subtree layouts
+    /// survive past `PROB_MAX_AGE_COMMITS` after their node handles are dropped while still
+    /// honoring `STALE_BYTES`, `superseded`, `ColdTrim`, and `IdleRest`.
+    #[doc(hidden)]
+    #[inline]
+    pub fn promote_layout(&mut self, layout: &crate::TextLayout) {
+        match layout {
+            crate::TextLayout::Single(rc) => {
+                self.layouts.promote_if_same(rc.cache_key.get(), rc);
+            }
+            crate::TextLayout::Columns(cols) => {
+                self.layouts
+                    .promote_if_same(cols.layout.cache_key.get(), &cols.layout);
+            }
+            crate::TextLayout::Paragraphs(pl) => {
+                if let Some(key) = pl.cache_key_hint() {
+                    self.paragraphs.promote_if_same(key, pl);
+                }
+            }
+            crate::TextLayout::Custom(_) => {}
+        }
+    }
 }
 
 #[path = "cache_evict.rs"]

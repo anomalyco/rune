@@ -2,11 +2,14 @@
 
 use super::backend::{
     ActiveBackend, FDO_NAME, PORTAL_NAME, clear_backend, handle_delivered, handle_post,
-    handle_remove, handle_remove_group, probe_backend, probe_fdo,
+    handle_remove, handle_remove_group, probe_backend, probe_fdo, query_fdo_inhibited,
 };
 use super::{
     Command, PROBE_TIMEOUT, WorkerGuard, classify_dbus_error, portal_activation_token,
-    publish_status,
+    publish_interruptions, publish_status,
+};
+use crate::interruptions::{
+    FDO_INHIBITED_PROP, LinuxPropertyUpdate, classify_linux_inhibited_change, from_linux_inhibited,
 };
 use crate::linux_format::{
     BackendStatus, OwnerChange, PROBE_RETRY_INITIAL, PROBE_RETRY_MAX, PROBE_RETRY_MAX_ATTEMPTS,
@@ -15,7 +18,9 @@ use crate::linux_format::{
 };
 use crate::{caught, deliver};
 use rune_core::time::{Instant, now};
-use rune_dbus::{Connection, Error, MatchRule, PollSource, TryRecv, Value, WakeReceiver, poll_until};
+use rune_dbus::{
+    Connection, Error, MatchRule, PollSource, TryRecv, Value, VarDict, WakeReceiver, poll_until,
+};
 use std::path::Path;
 use std::time::Duration;
 
@@ -62,6 +67,7 @@ pub(super) fn run(commands: WakeReceiver<Command>) {
                     return;
                 }
                 SessionExit::Reconnect { reset_backoff, publish_unavailable } => {
+                    publish_interruptions(None);
                     conn.close();
                     if reset_backoff {
                         backoff = RECONNECT_INITIAL;
@@ -306,8 +312,12 @@ fn run_session(commands: &WakeReceiver<Command>, conn: &Connection, sandboxed: b
                                 conn.unsubscribe(signals);
                                 Some(shown)
                             }
-                            ActiveBackend::Fdo { signals, .. } => {
+                            ActiveBackend::Fdo { signals, props_signals, .. } => {
                                 conn.unsubscribe(signals);
+                                if let Some(sub) = props_signals {
+                                    conn.unsubscribe(sub);
+                                }
+                                publish_interruptions(None);
                                 None
                             }
                             ActiveBackend::None => None,
@@ -364,7 +374,7 @@ fn run_session(commands: &WakeReceiver<Command>, conn: &Connection, sandboxed: b
                     deliver(shown.take_click(&wire_id, key, token));
                 }
             }
-            ActiveBackend::Fdo { signals, shown, .. } => {
+            ActiveBackend::Fdo { signals, props_signals, shown, .. } => {
                 while let Some(message) = conn.try_next_signal(*signals) {
                     match message.header.member.as_deref() {
                         // Arrives just before the `ActionInvoked` it belongs to; other apps' signals
@@ -387,6 +397,31 @@ fn run_session(commands: &WakeReceiver<Command>, conn: &Connection, sandboxed: b
                             }
                         }
                         _ => {}
+                    }
+                }
+                if let Some(sub) = *props_signals {
+                    while let Some(message) = conn.try_next_signal(sub) {
+                        let Ok((iface, changed, invalidated)) =
+                            message.decode_body::<(String, VarDict, Vec<String>)>()
+                        else {
+                            continue;
+                        };
+                        let changed_inhibited =
+                            changed.get(FDO_INHIBITED_PROP).and_then(Value::as_bool);
+                        match classify_linux_inhibited_change(
+                            &iface,
+                            changed_inhibited,
+                            &invalidated,
+                        ) {
+                            LinuxPropertyUpdate::Set(inhibited) => {
+                                publish_interruptions(from_linux_inhibited(inhibited));
+                            }
+                            LinuxPropertyUpdate::Invalidated => {
+                                did_rpc = true;
+                                publish_interruptions(query_fdo_inhibited(conn));
+                            }
+                            LinuxPropertyUpdate::Unchanged => {}
+                        }
                     }
                 }
             }
