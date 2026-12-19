@@ -59,20 +59,21 @@ impl Stamp {
 /// exiting state (replaced in production by O(1) `PaintState::drawn_gen` + `Stamp::{nodes_gen, exiting_len}`).
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub fn drawn_geometry_sig(view: SemanticView<'_>) -> u64 {
-    let nodes = view.nodes();
-    let drawn = view.drawn();
+    let drawn_len = view.drawn().len();
     let drawn_scale = view.drawn_scale();
     let has_exiting = view.has_exiting();
-    let mut h = mix(drawn.len() as u64, u64::from(has_exiting));
-    for (i, n) in nodes.iter().take(drawn.len()).enumerate() {
-        let d = view.drawn_at(i);
+    let mut h = mix(drawn_len as u64, u64::from(has_exiting));
+    let mut seen = 0usize;
+    crate::a11y::for_each_preorder_all(view, |i| {
+        if seen >= drawn_len || i >= drawn_len { return; }
+        seen += 1;
+        let (n, d) = (view.node(i), view.drawn_at(i));
         let xy = u64::from(d[0].to_bits()) | (u64::from(d[1].to_bits()) << 32);
         let wh = u64::from(d[2].to_bits()) | (u64::from(d[3].to_bits()) << 32);
         let scale_bits = drawn_scale.get(i).copied().unwrap_or(1.0).to_bits();
-        let flags = u64::from(n.vis.opacity <= 0.01)
-            | (u64::from(has_exiting && view.is_exiting(n.id)) << 1);
+        let flags = u64::from(n.vis.opacity <= 0.01) | (u64::from(has_exiting && view.is_exiting(n.id)) << 1);
         h = mix(mix(mix(h, xy), wh), u64::from(scale_bits) ^ (flags << 32));
-    }
+    });
     h
 }
 
@@ -149,11 +150,12 @@ rune_core::tls::thread_local! {
 /// active motion or background poll bursts.
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub fn urgent_a11y_props_hash(view: SemanticView<'_>) -> u64 {
-    let nodes = view.nodes();
-    let (mut h, mut range_h) = (0u64, 0u64);
-    for (idx, n) in nodes.iter().enumerate() {
-        fold_urgent_a11y_prop(nodes, idx, n, &mut h, &mut range_h, |j| super::own_content_print(&nodes[j]));
-    }
+    let (nodes, present_len, mut h, mut range_h) = (view.nodes(), view.present_len(), 0u64, 0u64);
+    crate::a11y::for_each_preorder_all(view, |idx| {
+        fold_urgent_a11y_prop(Some(view), nodes, present_len, idx, view.node(idx), &mut h, &mut range_h, |j| {
+            super::own_content_print(view.node(j))
+        });
+    });
     mix(h, range_h)
 }
 
@@ -163,9 +165,10 @@ rune_core::tls::thread_local! {
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub fn semantic_content_hash(view: SemanticView<'_>) -> u64 {
     let mut h = 0u64;
-    for n in view.nodes() {
+    crate::a11y::for_each_preorder_all(view, |idx| {
+        let n = view.node(idx);
         fold_semantic_content(n, super::own_content_print(n), &mut h);
-    }
+    });
     h
 }
 
@@ -194,37 +197,34 @@ rune_core::tls::thread_local! {
             tree.urgent_cache.set(Some((key, sk.urgent_props, sk.urgent_range, sk.urgent_range_delta, sk.semantic_content)));
             return (resolve_urgent(sk.urgent_props, sk.urgent_range, sk.urgent_range_delta, range_delta), sk.semantic_content);
         }
-        let reused = view.a11y_reused_spans(tree.prev_walk_nodes_gen());
-        let mut span_idx = 0usize;
-        let (mut urgent_h, mut range_h, mut semantic_h) = (0u64, 0u64, 0u64);
-        for (idx, n) in nodes.iter().enumerate() {
-            let own = tree
-                .cache
-                .cached_own_content(idx, n, reused, &mut span_idx)
+        let (reused, present_len) = (view.a11y_reused_spans(tree.prev_walk_nodes_gen()), view.present_len());
+        let (mut span_idx, mut urgent_h, mut range_h, mut semantic_h) = (0usize, 0u64, 0u64, 0u64);
+        crate::a11y::for_each_preorder_all(view, |idx| {
+            let n = view.node(idx);
+            let own = tree.cache.cached_own_content(idx, n, reused, &mut span_idx)
                 .unwrap_or_else(|| super::own_content_print(n));
             let mut live_span = span_idx;
-            fold_urgent_a11y_prop(nodes, idx, n, &mut urgent_h, &mut range_h, |j| {
-                if j == idx {
-                    own
-                } else {
-                    tree.cache
-                        .cached_own_content(j, &nodes[j], reused, &mut live_span)
-                        .unwrap_or_else(|| super::own_content_print(&nodes[j]))
+            fold_urgent_a11y_prop(Some(view), nodes, present_len, idx, n, &mut urgent_h, &mut range_h, |j| {
+                if j == idx { own } else {
+                    let nj = view.node(j);
+                    tree.cache.cached_own_content(j, nj, reused, &mut live_span)
+                        .unwrap_or_else(|| super::own_content_print(nj))
                 }
             });
             fold_semantic_content(n, own, &mut semantic_h);
-        }
+        });
         tree.urgent_cache.set(Some((key, urgent_h, range_h, range_delta, semantic_h)));
         return (mix(urgent_h, range_h), semantic_h);
     }
-    let (mut urgent_h, mut range_h, mut semantic_h) = (0u64, 0u64, 0u64);
-    for (idx, n) in nodes.iter().enumerate() {
+    let (present_len, mut urgent_h, mut range_h, mut semantic_h) = (view.present_len(), 0u64, 0u64, 0u64);
+    crate::a11y::for_each_preorder_all(view, |idx| {
+        let n = view.node(idx);
         let own = super::own_content_print(n);
-        fold_urgent_a11y_prop(nodes, idx, n, &mut urgent_h, &mut range_h, |j| {
-            if j == idx { own } else { super::own_content_print(&nodes[j]) }
+        fold_urgent_a11y_prop(Some(view), nodes, present_len, idx, n, &mut urgent_h, &mut range_h, |j| {
+            if j == idx { own } else { super::own_content_print(view.node(j)) }
         });
         fold_semantic_content(n, own, &mut semantic_h);
-    }
+    });
     (mix(urgent_h, range_h), semantic_h)
 }
 
@@ -237,9 +237,12 @@ fn fold_semantic_content(n: &Node, own: u64, h: &mut u64) {
     *h = mix(mix(mix(*h, n.id.0), role_h ^ (vis_flags << 61)), own);
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline]
 fn fold_urgent_a11y_prop(
+    view: Option<SemanticView<'_>>,
     nodes: &[Node],
+    present_len: usize,
     idx: usize,
     n: &Node,
     h: &mut u64,
@@ -360,16 +363,24 @@ fn fold_urgent_a11y_prop(
             }
         }
         if live.is_some() {
-            let mut j = idx;
-            while j < nodes.len() {
-                if j > idx && nodes[j].parent().is_none_or(|p| p < idx) {
-                    break;
+            if let Some(view) = view.filter(|v| v.topo_is_synced()) {
+                let rp = view.is_present(idx);
+                let mut cur = view.walk_preorder_skip(idx);
+                while let Some(j) = cur.next() {
+                    if rp && view.is_slot_exiting(j) { cur.skip_subtree(j); continue; }
+                    let own = own_at(j);
+                    if own != 0 { *h = mix(*h, own); }
                 }
-                let own = own_at(j);
-                if own != 0 {
-                    *h = mix(*h, own);
+            } else {
+                let mut j = idx;
+                while j < nodes.len() {
+                    if j > idx && ((idx < present_len && j >= present_len) || nodes[j].parent().is_none_or(|p| p < idx)) {
+                        break;
+                    }
+                    let own = own_at(j);
+                    if own != 0 { *h = mix(*h, own); }
+                    j += 1;
                 }
-                j += 1;
             }
         }
 }
@@ -391,7 +402,7 @@ fn fold_urgent_a11y_prop(
     let Some(i) = view.focused_index() else {
         return 0;
     };
-    let n = &view.nodes()[i];
+    let n = view.node(i);
     let Some(input) = n.input.as_deref() else {
         return 0;
     };
@@ -417,10 +428,9 @@ fn fold_urgent_a11y_prop(
 
 #[inline]
 #[doc(hidden)] pub fn caret_sel_hash(view: SemanticView<'_>) -> u64 {
-    let nodes = view.nodes();
     let sel = view.caret_browse_endpoints().map_or(0, |(h, ai, a, fi, f)| {
-        let row = text::caret_active_descendant(view, h).map_or(0, |r| nodes[r].id.0);
-        mix(mix(mix(mix(mix(nodes[h].id.0, nodes[ai].id.0), a as u64), nodes[fi].id.0), f as u64), row)
+        let row = text::caret_active_descendant(view, h).map_or(0, |r| view.node(r).id.0);
+        mix(mix(mix(mix(mix(view.node(h).id.0, view.node(ai).id.0), a as u64), view.node(fi).id.0), f as u64), row)
     });
     // Fold static-run expansion mode so `tree::urgent_non_commit` flushes toggles immediately.
     if view.a11y_expand_static_text_runs() { sel } else { sel ^ 0x9E37_79B9_7F4A_7C15 }
@@ -429,6 +439,19 @@ fn fold_urgent_a11y_prop(
 /// Drawn boxes and ancestor scroll shifts inside cached top-level `El::a11y_clip` subtree ranges,
 /// so paint-only movement (e.g. `Live<[f32; 2]>`) refreshes clipped bounds without scanning
 /// unrelated nodes. `None` without a viewport.
+#[inline]
+fn fold_clip_node(view: SemanticView<'_>, drawn_scale: &[f32], root: usize, i: usize, geom: &mut Option<u64>) {
+    let h = geom.get_or_insert(0);
+    for v in view.drawn_at(i).into_iter().chain(std::iter::once(drawn_scale.get(i).copied().unwrap_or(1.0))) {
+        *h = mix(*h, u64::from(v.to_bits()));
+    }
+    // Outside the viewport, only its ancestors' scroll transforms affect its clip.
+    let ancestors = std::iter::successors(Some(i), |&p| if i == root { view.node(p).parent() } else { None });
+    for v in ancestors.filter_map(|p| scroll::scroll_shift(view, p)).flatten() {
+        *h = mix(*h, v.to_bits());
+    }
+}
+
 #[doc(hidden)] pub fn clip_geometry_ranges(view: SemanticView<'_>, ranges: &[Range<usize>]) -> Option<u64> {
     #[cfg(any(test, feature = "test-helpers"))]
     let mut scanned = 0usize;
@@ -437,33 +460,22 @@ fn fold_urgent_a11y_prop(
         LAST_CLIP_SCAN_NODES.set(0);
         return None;
     }
-    let nodes = view.nodes();
-    let drawn_scale = view.drawn_scale();
-    let mut geom = None;
+    let (drawn_scale, synced, mut geom) = (view.drawn_scale(), view.topo_is_synced(), None);
     for range in ranges {
+        if range.is_empty() { continue; }
         let root = range.start;
-        for i in root..range.end {
-            #[cfg(any(test, feature = "test-helpers"))]
-            {
-                scanned += 1;
+        if synced {
+            let rp = view.is_present(root);
+            let mut cur = view.walk_preorder_skip(root);
+            while let Some(i) = cur.next() {
+                if rp && view.is_slot_exiting(i) { cur.skip_subtree(i); continue; }
+                #[cfg(any(test, feature = "test-helpers"))] { scanned += 1; }
+                fold_clip_node(view, drawn_scale, root, i, &mut geom);
             }
-            let h = geom.get_or_insert(0);
-            for v in view.drawn_at(i).into_iter().chain(std::iter::once(drawn_scale.get(i).copied().unwrap_or(1.0))) {
-                *h = mix(*h, u64::from(v.to_bits()));
-            }
-            // Outside the viewport, only its ancestors' scroll transforms affect its clip.
-            let ancestors = std::iter::successors(Some(i), |&p| {
-                if i == root {
-                    nodes[p].parent()
-                } else {
-                    None
-                }
-            });
-            for v in ancestors
-                .filter_map(|p| scroll::scroll_shift(view, p))
-                .flatten()
-            {
-                *h = mix(*h, v.to_bits());
+        } else {
+            for i in root..range.end {
+                #[cfg(any(test, feature = "test-helpers"))] { scanned += 1; }
+                fold_clip_node(view, drawn_scale, root, i, &mut geom);
             }
         }
     }
@@ -476,34 +488,23 @@ fn fold_urgent_a11y_prop(
 /// cached `El::a11y_clip` range scan.
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub fn clip_geometry_full(view: SemanticView<'_>) -> Option<u64> {
-    let nodes = view.nodes();
-    let drawn_scale = view.drawn_scale();
-    let mut clip_root = None;
-    let mut geom = None;
-    for (i, n) in nodes.iter().enumerate() {
-        // In preorder, the first parent before the viewport ends its subtree.
-        if clip_root.is_some_and(|root| n.parent().is_none_or(|p| p < root)) {
+    let (drawn_scale, present_len, synced) = (view.drawn_scale(), view.present_len(), view.topo_is_synced());
+    let (mut clip_root, mut geom) = (None, None);
+    crate::a11y::for_each_preorder_all(view, |i| {
+        let n = view.node(i);
+        if clip_root.is_some_and(|root| {
+            let crossed = if synced { view.is_present(root) && view.is_slot_exiting(i) } else { root < present_len && i >= present_len };
+            crossed || !view.contains_descendant(root, i)
+        }) {
             clip_root = None;
         }
         if clip_root.is_none() && n.a11y.more.as_deref().is_some_and(|m| m.proxy.clip) {
             clip_root = Some(i);
         }
         if let Some(root) = clip_root {
-            let h = geom.get_or_insert(0);
-            for v in view.drawn_at(i).into_iter().chain(std::iter::once(drawn_scale.get(i).copied().unwrap_or(1.0))) {
-                *h = mix(*h, u64::from(v.to_bits()));
-            }
-            // Outside the viewport, only its ancestors' scroll transforms affect its clip.
-            let ancestors =
-                std::iter::successors(Some(i), |&p| if i == root { nodes[p].parent() } else { None });
-            for v in ancestors
-                .filter_map(|p| scroll::scroll_shift(view, p))
-                .flatten()
-            {
-                *h = mix(*h, v.to_bits());
-            }
+            fold_clip_node(view, drawn_scale, root, i, &mut geom);
         }
-    }
+    });
     geom
 }
 
@@ -511,7 +512,7 @@ fn fold_urgent_a11y_prop(
 /// cached top-level `El::a11y_clip` subtree ranges across steady-state turns (zero heap
 /// allocations when `stamp_key` holds).
 #[doc(hidden)] pub fn compute(host: &mut SemanticHost<'_>) -> Stamp {
-    let (scrolls, key_id, range_delta) = {
+    let (scrolls, key_id, range_delta, present_len) = {
         let view = host.view();
         let mut scrolls = 0u64;
         for (id, s) in view.scrolls() {
@@ -530,7 +531,7 @@ fn fold_urgent_a11y_prop(
             len: nodes.len(),
             at: nodes.as_ptr() as usize,
         };
-        (scrolls, key_id, view.live_range_hash_delta())
+        (scrolls, key_id, view.live_range_hash_delta(), view.present_len())
     };
     #[cfg(any(test, feature = "test-helpers"))]
     let mut stats = StampStats::default();
@@ -579,9 +580,9 @@ fn fold_urgent_a11y_prop(
                 let mut clip_root: Option<usize> = None;
                 let (mut span_idx, mut urgent_h, mut range_h, mut semantic_h) = (0usize, 0u64, 0u64, 0u64);
                 for (idx, n) in nodes.iter().enumerate() {
-                    // In preorder, the first parent before the viewport ends its subtree.
+                    // In preorder, leaving the present domain or a parent before root ends its subtree.
                     if let Some(root) = clip_root
-                        && n.parent().is_none_or(|p| p < root)
+                        && ((root < present_len && idx >= present_len) || n.parent().is_none_or(|p| p < root))
                     {
                         cached.clip_ranges.push(root..idx);
                         clip_root = None;
@@ -601,7 +602,7 @@ fn fold_urgent_a11y_prop(
                             .cached_own_content(idx, n, reused, &mut span_idx)
                             .unwrap_or_else(|| super::own_content_print(n));
                         let mut live_span = span_idx;
-                        fold_urgent_a11y_prop(nodes, idx, n, &mut urgent_h, &mut range_h, |j| {
+                        fold_urgent_a11y_prop(None, nodes, present_len, idx, n, &mut urgent_h, &mut range_h, |j| {
                             if j == idx {
                                 own
                             } else {

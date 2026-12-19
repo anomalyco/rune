@@ -212,7 +212,7 @@ impl AuditCx<'_> {
         let key = n.author_id().map(str::to_owned);
         let inline_link = sub_link(split_id(id).1).is_some();
         let is_caret_host = rt_own.is_some_and(|i| {
-            let rn = &self.view.nodes()[i];
+            let rn = self.view.node(i);
             self.view.is_caret_browsing_node(rn) || self.view.is_caret_row_stops_host(rn)
         });
 
@@ -237,7 +237,7 @@ impl AuditCx<'_> {
                 let caret_or_link_host = is_caret_host
                     || rt_own.is_some_and(|i| {
                         role == Role::Label
-                            && self.view.nodes()[i]
+                            && self.view.node(i)
                                 .text_spec()
                                 .is_some_and(|t| !t.cold.links.is_empty())
                     });
@@ -277,7 +277,7 @@ impl AuditCx<'_> {
             let inline_link_host = role == Role::Label
                 && !n.supports_action(Ak::Click)
                 && rt_own.is_some_and(|i| {
-                    self.view.nodes()[i]
+                    self.view.node(i)
                         .text_spec()
                         .is_some_and(|t| !t.cold.links.is_empty())
                 });
@@ -321,7 +321,7 @@ impl AuditCx<'_> {
         if self.options.is_enabled(A11yAuditRule::DanglingControls)
             && !inline_link
             && let Some(i) = rt_own
-            && let Some(target_key) = self.view.nodes()[i]
+            && let Some(target_key) = self.view.node(i)
                 .a11y
                 .more
                 .as_deref()
@@ -348,7 +348,7 @@ impl AuditCx<'_> {
             && is_control_role(role)
             && !inline_link
             && let Some(i) = rt_own
-            && let Some(explicit_label) = self.view.nodes()[i]
+            && let Some(explicit_label) = self.view.node(i)
                 .label
                 .as_deref()
                 .map(str::trim)
@@ -417,45 +417,45 @@ impl AuditCx<'_> {
     }
 
     fn audit_unkeyed_pressables(&mut self) {
-        let nodes = self.view.nodes();
+        let view = self.view;
         let min = self.options.min_target_size;
-        for (i, n) in nodes.iter().enumerate() {
+        crate::a11y::for_each_preorder_all(view, |i| {
+            let n = view.node(i);
             if self.checked_rt_targets.contains(&i) {
-                continue;
+                return;
             }
             if n.handlers.get().is_none_or(|h| h.on_press.is_none()) {
-                continue;
+                return;
             }
             if n.inert()
-                || self.view.node_disabled(i)
-                || self.view.node_press_disabled(i)
-                || !in_tree_visible(self.view, i)
-                || (self.modal_active && !self.view.modal_member(i))
+                || view.node_disabled(i)
+                || view.node_press_disabled(i)
+                || !in_tree_visible(view, i)
+                || (self.modal_active && !view.modal_member(i))
             {
-                continue;
+                return;
             }
-            let Some(r) = self.view.drawn_get(i) else { continue };
+            let Some(r) = view.drawn_get(i) else { return };
             let w = r[2] - r[0];
             let h = r[3] - r[1];
             if w > 0.0 && h > 0.0 && (w < min || h < min) {
-                let role_name = node_role(self.view, i)
+                let role_name = node_role(view, i)
                     .map_or_else(|| n.role().to_owned(), roles::name);
                 self.push_issue(
                     n.key.as_deref().map(str::to_owned),
                     role_name,
                     A11yAuditRule::SmallTarget,
                     format!("hit target {w:.1}x{h:.1} pt is smaller than {min:.0}x{min:.0} pt"),
-                    self.view.node_is_secure(i),
+                    view.node_is_secure(i),
                 );
             }
-        }
+        });
     }
 
 }
 
 fn visible_runtime_text(view: SemanticView<'_>, i: usize) -> Option<String> {
-    let nodes = view.nodes();
-    let n = &nodes[i];
+    let n = view.node(i);
     if n.input.is_none()
         && let Some(spec) = n.text_spec()
         && !spec.redacted
@@ -467,32 +467,17 @@ fn visible_runtime_text(view: SemanticView<'_>, i: usize) -> Option<String> {
         }
     }
     let mut out = String::new();
-    let mut j = i + 1;
-    let mut inside = vec![i];
-    let mut skip: Option<usize> = None;
-    while j < nodes.len() {
-        let Some(p) = nodes[j].parent() else { break };
-        while inside.last().is_some_and(|&a| a != p) {
-            inside.pop();
-        }
-        if inside.is_empty() {
-            break;
-        }
-        inside.push(j);
-        if skip.is_some_and(|s| inside.contains(&s)) {
-            j += 1;
-            continue;
-        }
-        skip = None;
-        let child = &nodes[j];
+    let mut visit = |j: usize| -> bool {
+        let child = view.node(j);
         if child.hidden()
             || child.a11y.hidden
             || child.role() == "list-marker"
             || child.vis.opacity <= 0.01
             || child.is_secure()
         {
-            skip = Some(j);
-        } else if child.input.is_none()
+            return false;
+        }
+        if child.input.is_none()
             && let Some(spec) = child.text_spec()
             && !spec.redacted
         {
@@ -505,7 +490,31 @@ fn visible_runtime_text(view: SemanticView<'_>, i: usize) -> Option<String> {
                 out.push_str(t);
             }
         }
-        j += 1;
+        true
+    };
+    if view.topo_is_synced() {
+        let rp = view.is_present(i);
+        let mut cur = view.walk_preorder_skip(i);
+        cur.next();
+        while let Some(j) = cur.next() {
+            if (rp && view.is_slot_exiting(j)) || !visit(j) {
+                cur.skip_subtree(j);
+            }
+        }
+    } else {
+        let n_nodes = view.nodes().len();
+        let mut j = i + 1;
+        let mut inside = vec![i];
+        let mut skip: Option<usize> = None;
+        while j < n_nodes {
+            let Some(p) = view.node(j).parent() else { break };
+            while inside.last().is_some_and(|&a| a != p) { inside.pop(); }
+            if inside.is_empty() { break; }
+            inside.push(j);
+            if skip.is_some_and(|s| inside.contains(&s)) { j += 1; continue; }
+            skip = if visit(j) { None } else { Some(j) };
+            j += 1;
+        }
     }
     (!out.is_empty()).then_some(out)
 }

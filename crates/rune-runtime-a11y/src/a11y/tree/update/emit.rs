@@ -21,9 +21,8 @@ use super::super::{CHECK_SENT, accessibility_tree};
 use crate::a11y::actions::emitted_delegated_text_hash;
 #[cfg(any(test, feature = "test-helpers"))]
 use crate::a11y_ext::SemanticViewA11yExt;
-#[cfg(any(test, feature = "test-helpers"))]
+use crate::runtime::HashMap;
 use crate::runtime::semantic::SemanticView;
-use crate::runtime::{HashMap, Node};
 
 /// Compact UI-thread snapshot of an emitted top-level element's structural and geometric fields,
 /// used by `fast::suppress_bounds_only_slots` without locking `SharedA11yTree`.
@@ -128,7 +127,7 @@ fn is_sticky_elem(found: WalkView<'_>, i: usize) -> bool {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_full_batch(
     m: &mut MirrorState,
-    view_nodes: &[Node],
+    view: SemanticView<'_>,
     found: WalkView<'_>,
     nodes: Vec<walk::BuiltNode>,
     deferred_texts: Vec<Option<DeferredTextPayload>>,
@@ -170,8 +169,8 @@ pub(super) fn build_full_batch(
         if let Some(i) = b.element {
             m.sent_slot_meta
                 .insert(b.id.0, SentSlotMeta::from_node(b.id, &b.node));
-            if let Some(hash) = view_nodes
-                .get(i)
+            if let Some(hash) = view
+                .get_node(i)
                 .and_then(|n| emitted_delegated_text_hash(n, &b.node))
             {
                 m.sent_text_hashes.insert(b.id.0, hash);
@@ -204,7 +203,7 @@ pub(super) fn build_full_batch(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_delta_batch(
     m: &mut MirrorState,
-    view_nodes: &[Node],
+    view: SemanticView<'_>,
     found: WalkView<'_>,
     prev_slots: &[Slot],
     root_changed: bool,
@@ -293,8 +292,8 @@ pub(super) fn build_delta_batch(
             if let Some(i) = b.element {
                 m.sent_slot_meta
                     .insert(b.id.0, SentSlotMeta::from_node(b.id, &b.node));
-                if let Some(hash) = view_nodes
-                    .get(i)
+                if let Some(hash) = view
+                    .get_node(i)
                     .and_then(|n| emitted_delegated_text_hash(n, &b.node))
                 {
                     m.sent_text_hashes.insert(b.id.0, hash);

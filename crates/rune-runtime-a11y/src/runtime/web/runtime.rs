@@ -195,14 +195,14 @@ impl WebRuntimeCoreExt for RuntimeCore {
     /// Finds the paired credential sibling (username/email <-> password) in the same form or
     /// dialog scope so the browser bridge can keep both inside its hidden `<form>`.
     fn web_credential_peer(&self, focused_idx: usize) -> Option<CredentialPeer> {
-        let focused = self.tree.nodes.get(focused_idx)?.input.as_deref()?;
+        let focused = self.tree.get_node(focused_idx)?.input.as_deref()?;
         if matches!(focused.autofill, Some(crate::Autofill::Off | crate::Autofill::OneTimeCode)) {
             return None;
         }
         let scope = self.credential_scope(focused_idx);
         let eligible = |j: usize| -> Option<&crate::el::InputSpec> {
             if j == focused_idx { return None; }
-            let node = &self.tree.nodes[j];
+            let node = self.tree.node(j);
             if node.inert() || self.node_disabled(j) || self.is_node_read_only(j) { return None; }
             if self.credential_scope(j) != scope { return None; }
             let inp = node.input.as_deref()?;
@@ -212,49 +212,52 @@ impl WebRuntimeCoreExt for RuntimeCore {
             Some(inp)
         };
         if focused.edit.is_secure() {
-            let mut best: Option<(u8, usize, CredentialPeer)> = None;
-            for j in 0..self.tree.nodes.len() {
-                let Some(inp) = eligible(j) else { continue };
-                if inp.edit.is_secure() { continue; }
+            let mut best: Option<(u8, CredentialPeer)> = None;
+            let mut seen_focused = false;
+            super::a11y::helpers::core_for_each_preorder_all(self, |j| {
+                if j == focused_idx { seen_focused = true; return; }
+                let Some(inp) = eligible(j) else { return };
+                if inp.edit.is_secure() { return; }
                 let (prio, autofill, html_type) = match (inp.autofill, inp.input_mode) {
                     (Some(crate::Autofill::Username), crate::InputMode::Email) => (0, "username", "email"),
                     (Some(crate::Autofill::Username), _) => (0, "username", "text"),
                     (Some(crate::Autofill::Email), _) => (1, "email", "email"),
                     (None, crate::InputMode::Email) => (2, "username", "email"),
-                    _ => continue,
+                    _ => return,
                 };
                 let prefer = match &best {
                     None => true,
-                    Some((bp, bi, _)) => prio < *bp || (prio == *bp && j < focused_idx && (*bi > focused_idx || j > *bi)),
+                    Some((bp, _)) => prio < *bp || (prio == *bp && !seen_focused),
                 };
                 if prefer {
-                    best = Some((prio, j, CredentialPeer {
-                        key: self.tree.nodes[j].path.to_string(),
+                    best = Some((prio, CredentialPeer {
+                        key: self.tree.node(j).path.to_string(),
                         secure: false,
                         autofill,
                         html_type,
                     }));
                 }
-            }
-            best.map(|(_, _, p)| p)
+            });
+            best.map(|(_, p)| p)
         } else {
             let is_login_id = matches!(focused.autofill, Some(crate::Autofill::Username | crate::Autofill::Email))
                 || focused.input_mode == crate::InputMode::Email;
             if !is_login_id { return None; }
-            let mut first = None;
-            for j in 0..self.tree.nodes.len() {
-                let Some(inp) = eligible(j) else { continue };
-                if !inp.edit.is_secure() { continue; }
+            let (mut first, mut after, mut seen_focused) = (None, None, false);
+            super::a11y::helpers::core_for_each_preorder_all(self, |j| {
+                if after.is_some() { return; }
+                if j == focused_idx { seen_focused = true; return; }
+                let Some(inp) = eligible(j) else { return };
+                if !inp.edit.is_secure() { return; }
                 let peer = CredentialPeer {
-                    key: self.tree.nodes[j].path.to_string(),
+                    key: self.tree.node(j).path.to_string(),
                     secure: true,
                     autofill: inp.autofill.map_or("current-password", crate::Autofill::as_html),
                     html_type: "password",
                 };
-                if j > focused_idx { return Some(peer); }
-                if first.is_none() { first = Some(peer); }
-            }
-            first
+                if seen_focused { after = Some(peer); } else if first.is_none() { first = Some(peer); }
+            });
+            after.or(first)
         }
     }
 
@@ -451,7 +454,7 @@ impl WebRuntimeCoreExt for RuntimeCore {
         let Some(peer_idx) = self.tree.find_path(key, |_| true) else { return };
         if self.node_disabled(peer_idx) || self.is_node_read_only(peer_idx) { return; }
         let Some((access, change, selection_change, single_line, revealed_override, line_home_end_override, input_budget)) =
-            self.tree.nodes[peer_idx].input.as_deref().and_then(|i| {
+            self.tree.node(peer_idx).input.as_deref().and_then(|i| {
                 if i.edit.is_secure() != secure { return None; }
                 Some((
                     i.access.clone()?,
@@ -703,15 +706,15 @@ impl WebRuntimeHelpers for RuntimeCore {
     }
 
     fn credential_scope(&self, idx: usize) -> Option<usize> {
-        std::iter::successors(self.tree.nodes[idx].parent(), |&p| self.tree.nodes[p].parent()).find(|&p| {
-            let n = &self.tree.nodes[p];
+        std::iter::successors(self.tree.node(idx).parent(), |&p| self.tree.node(p).parent()).find(|&p| {
+            let n = self.tree.node(p);
             n.role() == "form" || n.role() == "dialog" || n.role() == "alertdialog"
         })
     }
 
     fn focused_input_test_id(&self) -> &str {
         self.focused_index()
-            .and_then(|idx| self.tree.nodes.get(idx))
+            .and_then(|idx| self.tree.get_node(idx))
             .filter(|n| n.role() != "combobox")
             .and_then(|n| n.a11y.more.as_deref())
             .and_then(|m| m.test_id.as_deref())

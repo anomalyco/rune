@@ -118,7 +118,7 @@ fn repeats_control(
     let Some(c) = slot.element.filter(|_| roles::leaf_control(slot.role)) else {
         return false;
     };
-    let n = &view.nodes()[i];
+    let n = view.node(i);
     if n.is_secure()
         || n.input.is_some()
         || view.can_focus(i)
@@ -161,7 +161,7 @@ fn control_words(
     role: Role,
     rels: &Relations<'_>,
 ) -> Option<String> {
-    let n = &view.nodes()[c];
+    let n = view.node(c);
     if n.is_secure() {
         return None;
     }
@@ -196,8 +196,7 @@ fn control_words(
     ctx: &WalkCtx<'_>,
     out: &mut WalkOut<'_>,
 ) -> VisitResult {
-    let nodes = view.nodes();
-    let n = &nodes[i];
+    let n = view.node(i);
     if view.has_anchor(i) || (ctx.has_sticky && view.has_sticky_at(i)) {
         w.flags.set(WalkFlags::IN_STICKY);
     }
@@ -211,7 +210,7 @@ fn control_words(
             || n.vis.opacity <= 0.01
             || (ctx.has_exiting && view.is_exiting(n.id))
             || !view.scene_contains(n.id)
-            || crate::runtime::is_elided_inline_child(nodes, view.geom(), i))
+            || crate::runtime::is_elided_inline_child(view.nodes(), view.geom(), i))
     {
         w.flags.set(WalkFlags::GONE);
     }
@@ -378,8 +377,7 @@ fn control_words(
     modal_mask: Option<&A11yModalMask>,
     rels: &Relations<'_>,
 ) -> Found {
-    let nodes = view.nodes();
-    let n_nodes = nodes.len();
+    let n_nodes = view.nodes().len();
     let mut slots = Vec::with_capacity(n_nodes / 2 + 2);
     let root_walk = Walk {
         clip_y: [0.0, view.viewport().1],
@@ -425,8 +423,8 @@ fn control_words(
     };
     // Behind an open modal the tree holds the modal, its ancestors, and (for an anchored
     // popup modal such as a menu or listbox) its anchor trigger and enclosing modal context.
-    for i in 0..n_nodes {
-        let n = &nodes[i];
+    crate::a11y::for_each_preorder_all(view, |i| {
+        let n = view.node(i);
         let up = n.parent().map_or(root_walk, |p| walk_buf[p]);
         let mut w = Walk {
             flags: up.flags.with(
@@ -442,7 +440,7 @@ fn control_words(
         let content_print = content.get(i).copied().unwrap_or(0);
         visit_node(view, i, &mut w, content_print, &ctx, &mut out);
         walk_buf[i] = w;
-    }
+    });
     slots[0].print = root_print(view);
     // Each node's children and set size are part of what it shows.
     let mut kid_prints = vec![0u64; slots.len()];

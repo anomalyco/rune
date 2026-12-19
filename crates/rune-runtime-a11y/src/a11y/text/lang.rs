@@ -356,8 +356,7 @@ pub(super) fn build_link_nodes(
     box_base: [f64; 2],
     local_box: [f32; 4],
 ) -> Vec<Option<(AkId, AkNode)>> {
-    let nodes = view.nodes();
-    let n = &nodes[i];
+    let n = view.node(i);
     let boxes = view.link_boxes(i, local_box);
     spec.cold
         .links

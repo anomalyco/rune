@@ -159,7 +159,7 @@ impl WebA11yTreePoseCoreExt for RuntimeCore {
         if modal_mask.is_some_and(|m| !m.included[i] && !m.outer_modal[i]) {
             return false;
         }
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         if is_page {
             return n.scroll_axes == ScrollAxes::X;
         }
@@ -214,7 +214,7 @@ impl WebA11yTreePoseCoreExt for RuntimeCore {
     /// scroll layer's `snapped_scroll_offset` when one is rooted at `i` and falling back to
     /// `st.drawn`.
     fn node_scroll_shift(&self, i: usize, is_scroll_x: bool) -> [f64; 2] {
-        let id = self.tree.nodes[i].id;
+        let id = self.tree.node(i).id;
         if let Some((sample, _, _)) = self.retained_root_sample(id)
             && sample.populated_scroll.is_some()
         {
@@ -264,7 +264,7 @@ impl WebA11yTreePoseCoreExt for RuntimeCore {
         zoom: f32,
         is_scroll_x: bool,
     ) -> ([f32; 4], MirrorPose) {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         let own_force_drawn = !contiguous
             || !self.scene.contains(n.id)
             || (self.tree.has_above && n.above.is_some())
@@ -276,7 +276,7 @@ impl WebA11yTreePoseCoreExt for RuntimeCore {
         if up.force_drawn || own_force_drawn {
             return drawn_fallback();
         }
-        let parent_id = n.parent().map(|p| self.tree.nodes[p].id);
+        let parent_id = n.parent().map(|p| self.tree.node(p).id);
         let Some((exact, y0_raw, anchor_y)) =
             self.scene.resting_child_world_pose(n.id, parent_id, (up.scene_origin[0], up.scene_origin[1]))
         else {

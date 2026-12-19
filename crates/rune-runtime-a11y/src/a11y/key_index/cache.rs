@@ -241,8 +241,7 @@ impl KeyIndexCache {
     }
 
     fn rebuild(&mut self, view: SemanticView<'_>, stamp: KeyIndexStamp) {
-        let nodes = view.nodes();
-        let n_nodes = nodes.len();
+        let n_nodes = view.nodes().len();
         let n_u32 = u32::try_from(n_nodes).expect("a11y tree exceeds u32::MAX nodes");
         self.ends.clear();
         self.ends.reserve(n_nodes);
@@ -256,7 +255,8 @@ impl KeyIndexCache {
         self.unmounted.clear();
         self.unmounted.resize(n_nodes, false);
         self.pairs_scratch.clear();
-        for (i, n) in nodes.iter().enumerate() {
+        crate::a11y::for_each_preorder_all(view, |i| {
+            let n = view.node(i);
             let parent = n.parent();
             let is_exit =
                 has_exiting && (view.is_exiting(n.id) || parent.is_some_and(|p| self.exiting[p]));
@@ -286,7 +286,7 @@ impl KeyIndexCache {
             {
                 self.pairs_scratch.push((hash_str(key), i as u32));
             }
-        }
+        });
         for done in self.open.drain(..) {
             self.ends[done as usize] = n_u32;
         }
@@ -314,17 +314,18 @@ impl KeyIndexCache {
     }
 
     fn build_paths(&mut self, view: SemanticView<'_>) {
-        let nodes = view.nodes();
+        let n_nodes = view.nodes().len();
         let has_exiting = view.has_exiting();
-        debug_assert!(!has_exiting || self.exiting.len() == nodes.len());
+        debug_assert!(!has_exiting || self.exiting.len() == n_nodes);
         self.pairs_scratch.clear();
-        self.pairs_scratch.reserve(nodes.len());
-        for (i, n) in nodes.iter().enumerate() {
+        self.pairs_scratch.reserve(n_nodes);
+        crate::a11y::for_each_preorder_all(view, |i| {
             if (has_exiting && self.exiting[i]) || self.unmounted[i] {
-                continue;
+                return;
             }
-            self.pairs_scratch.push((hash_str(&n.path), i as u32));
-        }
+            self.pairs_scratch
+                .push((hash_str(&view.node(i).path), i as u32));
+        });
         build_csr(
             &mut self.pairs_scratch,
             &mut self.path_entries,
@@ -335,7 +336,7 @@ impl KeyIndexCache {
     }
 
     /// Smallest mounted, non-exiting index `j` in `start..end` (excluding `skip`, when `Some`)
-    /// such that `nodes[j].named(selector)` and `pred(j)`. Callers must invoke `prepare_selector`
+    /// such that `view.node(j).named(selector)` and `pred(j)`. Callers must invoke `prepare_selector`
     /// first.
     pub(super) fn first_named_in(
         &self,
@@ -349,7 +350,6 @@ impl KeyIndexCache {
         if start >= end {
             return None;
         }
-        let nodes = view.nodes();
         // Every path produced by `element_path::node_path` either contains `/`, starts with `#`
         // (unkeyed `#n` or escaped `#!...`), or equals the node's own unescaped `key` (already
         // indexed in `by_key`).
@@ -357,7 +357,7 @@ impl KeyIndexCache {
             let &(off, len) = self.by_key.get(&hash_str(selector))?;
             let slice = &self.entries[off as usize..(off + len) as usize];
             return first_in_slice(slice, start, end, skip, |j| {
-                nodes[j].named(selector) && pred(j)
+                view.node(j).named(selector) && pred(j)
             });
         }
         let mut best: Option<usize> = None;
@@ -368,7 +368,7 @@ impl KeyIndexCache {
             let slice = &self.entries[off as usize..(off + len) as usize];
             let limit = best.unwrap_or(end);
             if let Some(j) = first_in_slice(slice, start, limit, skip, |j| {
-                nodes[j].named(selector) && pred(j)
+                view.node(j).named(selector) && pred(j)
             }) {
                 best = Some(j);
             }
@@ -377,7 +377,7 @@ impl KeyIndexCache {
             let slice = &self.path_entries[off as usize..(off + len) as usize];
             let limit = best.unwrap_or(end);
             if let Some(j) = first_in_slice(slice, start, limit, skip, |j| {
-                nodes[j].named(selector) && pred(j)
+                view.node(j).named(selector) && pred(j)
             }) {
                 best = Some(j);
             }

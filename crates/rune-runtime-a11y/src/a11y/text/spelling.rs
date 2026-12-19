@@ -16,7 +16,7 @@ use super::runs::Line;
     i: usize,
     content: &str,
 ) -> Vec<(usize, usize)> {
-    let n = &view.nodes()[i];
+    let n = view.node(i);
     if n.is_secure() || view.node_is_secure(i) {
         return Vec::new();
     }
@@ -75,7 +75,7 @@ fn merge_ranges(out: &mut Vec<(usize, usize)>) {
     if bands.is_empty() {
         return Vec::new();
     }
-    let n = &view.nodes()[i];
+    let n = view.node(i);
     if n.is_secure() || view.node_is_secure(i) {
         return Vec::new();
     }

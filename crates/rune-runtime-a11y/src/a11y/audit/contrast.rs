@@ -13,13 +13,16 @@ use super::{A11yAuditRule, AuditCx};
 
 impl AuditCx<'_> {
     #[doc(hidden)] pub fn audit_text_contrast(&mut self) {
-        let nodes = self.view.nodes();
-        if nodes.is_empty() {
+        let view = self.view;
+        let n_nodes = view.nodes().len();
+        if n_nodes == 0 {
             return;
         }
         // Per-node inherited paint state: `(bg, unresolvable, effective_opacity, hidden)`.
-        let mut states: Vec<(Option<Color>, bool, f32, bool)> = Vec::with_capacity(nodes.len());
-        for (i, n) in nodes.iter().enumerate() {
+        let mut states: Vec<(Option<Color>, bool, f32, bool)> =
+            vec![(None, false, 1.0, false); n_nodes];
+        crate::a11y::for_each_preorder_all(view, |i| {
+            let n = view.node(i);
             let (parent_bg, parent_unres, parent_op, parent_hidden) = match n.parent() {
                 Some(p) => states[p],
                 None => (None, false, 1.0, false),
@@ -29,24 +32,24 @@ impl AuditCx<'_> {
                 || n.hidden()
                 || n.a11y.hidden
                 || n.vis.opacity <= 0.01
-                || self.view.is_exiting(n.id)
-                || !self.view.scene_contains(n.id);
+                || view.is_exiting(n.id)
+                || !view.scene_contains(n.id);
             let eff_op = (parent_op * n.vis.opacity.clamp(0.0, 1.0)).clamp(0.0, 1.0);
             let (bg, unres) = advance_backdrop(n, parent_bg, parent_unres, eff_op);
-            states.push((bg, unres, eff_op, hidden));
+            states[i] = (bg, unres, eff_op, hidden);
 
             if hidden
                 || unres
                 || n.inert()
-                || self.view.node_disabled(i)
-                || (self.modal_active && !self.view.modal_member(i))
+                || view.node_disabled(i)
+                || (self.modal_active && !view.modal_member(i))
             {
-                continue;
+                return;
             }
-            let Some(bg_color) = bg.filter(|c| c.a >= 0.995) else { continue };
-            let Some(spec) = n.text_spec().filter(|_| n.input.is_none()) else { continue };
+            let Some(bg_color) = bg.filter(|c| c.a >= 0.995) else { return };
+            let Some(spec) = n.text_spec().filter(|_| n.input.is_none()) else { return };
             if spec.redacted || spec.has_text_gradient() || text::spoken_text(spec).trim().is_empty() {
-                continue;
+                return;
             }
             let fg_alpha = (spec.color.a * eff_op).clamp(0.0, 1.0);
             let composited_fg = over(spec.color.alpha(fg_alpha), bg_color);
@@ -59,16 +62,16 @@ impl AuditCx<'_> {
                 self.options.min_text_contrast
             };
             if ratio < threshold {
-                let role_name = roles::name(node_role(self.view, i).unwrap_or(Role::Label));
+                let role_name = roles::name(node_role(view, i).unwrap_or(Role::Label));
                 self.push_issue(
                     n.key.as_deref().map(str::to_owned),
                     role_name,
                     A11yAuditRule::LowTextContrast,
                     format!("text contrast {ratio:.2}:1 is below {threshold:.1}:1"),
-                    self.view.node_is_secure(i),
+                    view.node_is_secure(i),
                 );
             }
-        }
+        });
     }
 }
 

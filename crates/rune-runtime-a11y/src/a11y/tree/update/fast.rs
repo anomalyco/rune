@@ -156,11 +156,10 @@ pub(super) fn classify(
         && match view.link_focus() {
             Some(k) => view
                 .focused_index()
-                .and_then(|i| view.nodes().get(i))
+                .and_then(|i| view.get_node(i))
                 .is_some_and(|n| tree.contains_sent(link_id(n.id, k))),
             None => view.focused_index().is_none_or(|i| {
-                view.nodes()
-                    .get(i)
+                view.get_node(i)
                     .is_some_and(|n| tree.contains_sent(element_id(n.id)))
             }),
         }
@@ -388,7 +387,7 @@ pub(super) fn try_prepare_range_value_only(
             let Some(i) = view.index_of_id(node_id) else {
                 return RangeOutcome::Fallback;
             };
-            let Some(n) = nodes.get(i) else {
+            let Some(n) = view.get_node(i) else {
                 return RangeOutcome::Fallback;
             };
             if n.id != node_id
@@ -693,7 +692,7 @@ fn classify_bounds_only_slot(
     if !outcome.same_commits && roles::ordered_set_item_in(s.role, found.slots[s.walk.slot].role) {
         return None;
     }
-    let n = &view.nodes()[i];
+    let n = view.node(i);
     if n.scroll.is_some()
         || n.help_cut
         || cache::hash::node_has_relation(n)

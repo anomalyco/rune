@@ -132,8 +132,7 @@ impl WalkCache {
         view: SemanticView<'_>,
         allow_dirty_live_geom: bool,
     ) -> bool {
-        let nodes = view.nodes();
-        let is_input = |i: usize| nodes.get(i).is_some_and(|n| n.input.is_some());
+        let is_input = |i: usize| view.get_node(i).is_some_and(|n| n.input.is_some());
         if self.prev_focused.is_some_and(|i| is_input(i.get()))
             || view.focused_index().is_some_and(is_input)
         {
@@ -144,11 +143,8 @@ impl WalkCache {
 
     #[inline]
     fn inputs_and_help_clean(&self, view: SemanticView<'_>) -> bool {
-        let nodes = view.nodes();
         self.input_watch.iter().all(|&(i, prev)| {
-            nodes
-                .get(i)
-                .is_some_and(|n| input_focus_hash(view, n) == prev)
+            view.get_node(i).is_some_and(|n| input_focus_hash(view, n) == prev)
         }) && self.help_cut_watch.iter().all(|&(i, prev_len)| {
             view.node_help_text(i as usize)
                 .and_then(|s| NodeIx::from_usize(s.len()))
@@ -324,7 +320,7 @@ impl WalkCache {
         if !outcome.same_commits && cur_r.inh_hash != prev_r.inh_hash {
             return false;
         }
-        view.nodes().get(i).is_some_and(|n| n.vis.grid.is_none())
+        view.get_node(i).is_some_and(|n| n.vis.grid.is_none())
     }
 
     /// Reuses `CachedNode::own_content` from the last walk for non-input nodes inside a
@@ -696,37 +692,56 @@ impl WalkCache {
 
     fn compute_content_prints(
         &mut self,
-        nodes: &[Node],
+        view: SemanticView<'_>,
         has_non_contiguous: bool,
         #[cfg(any(test, feature = "test-helpers"))] stats: &mut A11yWalkStats,
     ) {
-        let n = nodes.len();
+        let n = view.nodes().len();
         self.content.resize(n, 0);
         self.own_content.resize(n, 0);
         let (own_clean, old, prev_nodes) = (&self.own_clean, &self.old, &self.prev.nodes);
         if has_non_contiguous {
             // Non-contiguous exiting tail nodes fold into earlier present parents: run the exact
-            // reverse loop while still reusing cached `own_content` for every clean node.
-            self.content.fill(0);
-            for j in (0..n).rev() {
-                let own = resolve_own_content(
-                    nodes,
-                    own_clean,
-                    old,
-                    prev_nodes,
-                    j,
-                    #[cfg(any(test, feature = "test-helpers"))]
-                    stats,
-                );
-                self.own_content[j] = own;
-                self.content[j] = mix(self.content[j], own);
-                if let Some(p) = nodes[j].parent() {
-                    self.content[p] = mix(self.content[p], self.content[j]);
+            // reverse walk while still reusing cached `own_content` for every clean node.
+            let (content, own_content) = (&mut self.content, &mut self.own_content);
+            content.fill(0);
+            crate::a11y::for_each_rev_preorder_all(view, |j| {
+                let own = resolve_own_content(view, own_clean, old, prev_nodes, j, #[cfg(any(test, feature = "test-helpers"))] stats);
+                own_content[j] = own;
+                content[j] = mix(content[j], own);
+                if let Some(p) = view.node(j).parent() { content[p] = mix(content[p], content[j]); }
+            });
+            return;
+        }
+        self.content_stack.clear();
+        if view.topo_is_synced() {
+            let primary = view.root_slot();
+            let roots = primary.into_iter().chain(
+                view.exiting_slots().filter(|&e| primary != Some(e) && view.node(e).parent().is_none()),
+            );
+            for root in roots {
+                if self.content_clean[root] { continue; }
+                self.content_stack.push((root, false));
+                while let Some((u, ready)) = self.content_stack.pop() {
+                    if !ready {
+                        self.content_stack.push((u, true));
+                        for c in view.children(u) {
+                            if !self.content_clean[c] { self.content_stack.push((c, false)); }
+                        }
+                        continue;
+                    }
+                    let mut acc = 0u64;
+                    for c in view.children_rev(u) {
+                        let sub = if self.content_clean[c] { prev_nodes[old[c] as usize].sub_content } else { self.content[c] };
+                        acc = mix(acc, sub);
+                    }
+                    let own = resolve_own_content(view, own_clean, old, prev_nodes, u, #[cfg(any(test, feature = "test-helpers"))] stats);
+                    self.own_content[u] = own;
+                    self.content[u] = mix(acc, own);
                 }
             }
             return;
         }
-        self.content_stack.clear();
         let mut root = 0usize;
         while root < n {
             if !self.content_clean[root] {
@@ -737,37 +752,20 @@ impl WalkCache {
                         self.content_stack.push((u, true));
                         let mut c = u + 1;
                         while c < u_end {
-                            if !self.content_clean[c] {
-                                self.content_stack.push((c, false));
-                            }
+                            if !self.content_clean[c] { self.content_stack.push((c, false)); }
                             c = self.end[c] as usize;
                         }
                         continue;
                     }
                     self.kids_tmp.clear();
                     let mut c = u + 1;
-                    while c < u_end {
-                        self.kids_tmp.push(c);
-                        c = self.end[c] as usize;
-                    }
+                    while c < u_end { self.kids_tmp.push(c); c = self.end[c] as usize; }
                     let mut acc = 0u64;
                     for &c in self.kids_tmp.iter().rev() {
-                        let sub = if self.content_clean[c] {
-                            prev_nodes[old[c] as usize].sub_content
-                        } else {
-                            self.content[c]
-                        };
+                        let sub = if self.content_clean[c] { prev_nodes[old[c] as usize].sub_content } else { self.content[c] };
                         acc = mix(acc, sub);
                     }
-                    let own = resolve_own_content(
-                        nodes,
-                        own_clean,
-                        old,
-                        prev_nodes,
-                        u,
-                        #[cfg(any(test, feature = "test-helpers"))]
-                        stats,
-                    );
+                    let own = resolve_own_content(view, own_clean, old, prev_nodes, u, #[cfg(any(test, feature = "test-helpers"))] stats);
                     self.own_content[u] = own;
                     self.content[u] = mix(acc, own);
                 }
@@ -779,7 +777,7 @@ impl WalkCache {
 
 #[inline]
 fn resolve_own_content(
-    nodes: &[Node],
+    view: SemanticView<'_>,
     own_clean: &[bool],
     old: &[u32],
     prev_nodes: &[CachedNode],
@@ -790,9 +788,7 @@ fn resolve_own_content(
         prev_nodes[old[idx] as usize].own_content
     } else {
         #[cfg(any(test, feature = "test-helpers"))]
-        {
-            stats.content_hashed += 1;
-        }
-        own_content_print(&nodes[idx])
+        { stats.content_hashed += 1; }
+        own_content_print(view.node(idx))
     }
 }

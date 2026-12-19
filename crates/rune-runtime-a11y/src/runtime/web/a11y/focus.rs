@@ -116,8 +116,8 @@ impl WebA11yFocusCoreExt for RuntimeCore {
             // Secure inputs stay on the password focus proxy and never announce suggestion rows.
             // Targets masked behind an active modal are also dropped so the focus proxy cannot
             // expose inert background nodes.
-            let in_secure = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent())
-                .any(|j| self.tree.nodes[j].is_secure());
+            let in_secure = std::iter::successors(Some(i), |&j| self.tree.node(j).parent())
+                .any(|j| self.tree.node(j).is_secure());
             let active = (!in_secure)
                 .then(|| self.a11y_active_descendant(i))
                 .flatten()
@@ -129,11 +129,11 @@ impl WebA11yFocusCoreExt for RuntimeCore {
                             .is_some_and(|m| m.included.get(j).copied().unwrap_or(false))
                 });
             let target = active.unwrap_or(i);
-            let inline_link = (active.is_none() && !self.tree.nodes[target].is_secure())
+            let inline_link = (active.is_none() && !self.tree.node(target).is_secure())
                 .then_some(link_focus)
                 .flatten()
                 .filter(|&k| {
-                    self.tree.nodes[target]
+                    self.tree.node(target)
                         .text_spec()
                         .filter(|t| !t.redacted)
                         .and_then(|spec| spec.cold.links.get(k))
@@ -190,7 +190,7 @@ impl WebA11yFocusCoreExt for RuntimeCore {
                     if let Some(ac) = self.mirror_aria_with(i, id_counts).auto_complete {
                         item["fac"] = json!(ac.as_aria());
                     }
-                    let host = &self.tree.nodes[i];
+                    let host = self.tree.node(i);
                     if host.input.is_some()
                         && host.role() != "combobox"
                         && let Some(ti) = host.a11y.more.as_deref().and_then(|m| m.test_id.as_deref()).filter(|s| !s.is_empty())
@@ -220,7 +220,7 @@ impl WebA11yFocusCoreExt for RuntimeCore {
             }
         }).unwrap_or_default();
         let focus_owner = focused.map(|(i, _, _, _, text_owner)| {
-            (self.tree.nodes[i].id.0, self.tree.nodes[i].path.as_str(), text_owner)
+            (self.tree.node(i).id.0, self.tree.node(i).path.as_str(), text_owner)
         });
         let same_owner = match (&mirror.focus_owner, focus_owner) {
             (Some((pid, ppath, pt)), Some((id, path, t))) => {
@@ -283,11 +283,11 @@ impl WebA11yFocusHelpers for RuntimeCore {
         let Some((h, ai, a, fi, f)) = self.caret_browse_endpoints() else { return 0 };
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         (
-            self.tree.nodes[h].id.0,
-            self.a11y_caret_active_descendant(h).map(|r| self.tree.nodes[r].id.0),
-            self.tree.nodes[ai].path.as_str(),
+            self.tree.node(h).id.0,
+            self.a11y_caret_active_descendant(h).map(|r| self.tree.node(r).id.0),
+            self.tree.node(ai).path.as_str(),
             a,
-            self.tree.nodes[fi].path.as_str(),
+            self.tree.node(fi).path.as_str(),
             f,
         )
             .hash(&mut hasher);
@@ -334,7 +334,7 @@ impl WebA11yFocusHelpers for RuntimeCore {
     }
 
     fn web_focus_item(&self, i: usize, inline_link: Option<usize>, rect: [f32; 4], id_counts: Option<&IdKeyCounts>) -> Value {
-        let n = &self.tree.nodes[i];
+        let n = self.tree.node(i);
         if let Some(k) = inline_link
             && let Some(spec) = n.text_spec().filter(|t| !t.redacted)
             && let Some(link) = spec.cold.links.get(k)
@@ -371,7 +371,7 @@ impl WebA11yFocusHelpers for RuntimeCore {
         o["id"] = json!(n.id.0.to_string());
         o["o"] = json!(focus_role);
         o["r"] = json!(rect);
-        let desc = self.descendant_label(i, self.subtree_end(i));
+        let desc = self.descendant_label_subtree(i, None);
         let (named, help_as_name) = self.mirror_name_with_help(i, (!desc.is_empty()).then_some(desc));
         let name = named
             .or_else(|| n.input.as_deref().map(|inp| inp.placeholder.clone()).filter(|s| !s.is_empty()))
@@ -389,14 +389,14 @@ impl WebA11yFocusHelpers for RuntimeCore {
                 None => {}
             }
         }
-        let in_secure = std::iter::successors(Some(i), |&j| self.tree.nodes[j].parent())
-            .any(|j| self.tree.nodes[j].is_secure());
+        let in_secure = std::iter::successors(Some(i), |&j| self.tree.node(j).parent())
+            .any(|j| self.tree.node(j).is_secure());
         if let Some(s) = selected { o["s"] = json!(s); }
         if !in_secure && let Some(open) = n.a11y.expanded { o["x"] = json!(open); }
         if let Some(c) = container {
             o["co"] = json!(c.aria_role);
-            let c_secure = std::iter::successors(Some(c.node), |&j| self.tree.nodes[j].parent())
-                .any(|j| self.tree.nodes[j].is_secure());
+            let c_secure = std::iter::successors(Some(c.node), |&j| self.tree.node(j).parent())
+                .any(|j| self.tree.node(j).is_secure());
             if !c_secure {
                 if let Some(label) = self
                     .mirror_name_with_help(c.node, None)
@@ -413,7 +413,7 @@ impl WebA11yFocusHelpers for RuntimeCore {
             }
         }
         if let Some(r) = row_ancestor
-            && let Some(ri) = self.tree.nodes[r]
+            && let Some(ri) = self.tree.node(r)
                 .a11y
                 .more
                 .as_deref()
@@ -480,7 +480,7 @@ impl WebA11yFocusHelpers for RuntimeCore {
         }
         let is_cell = is_cell_focus_role(focus_role);
         let mut row_ancestor = None;
-        for p in std::iter::successors(self.tree.nodes[i].parent(), |&p| self.tree.nodes[p].parent())
+        for p in std::iter::successors(self.tree.node(i).parent(), |&p| self.tree.node(p).parent())
         {
             let Some(anc_role) = self.a11y_role(p) else { continue; };
             if is_cell && row_ancestor.is_none() && anc_role == crate::a11y::Role::Row {
@@ -508,7 +508,7 @@ impl WebA11yFocusHelpers for RuntimeCore {
         if !matches!(p_role, None | Some(crate::a11y::Role::Group)) {
             return false;
         }
-        let n = &self.tree.nodes[p];
+        let n = self.tree.node(p);
         n.role() == "group"
             && (n.explicit_group()
                 || n.a11y.expanded.is_some()
@@ -526,7 +526,7 @@ impl WebA11yFocusHelpers for RuntimeCore {
     }
 
     fn focus_node_pruned(&self, j: usize) -> bool {
-        let n = &self.tree.nodes[j];
+        let n = self.tree.node(j);
         n.inert()
             || n.hidden()
             || self.subtree_exiting(j)
@@ -552,25 +552,25 @@ impl WebA11yFocusHelpers for RuntimeCore {
         // Virtual containers compute set position and total through `mirror_set_pos` (including
         // `virtual_row_set_pos` filtering and unknown total `-1`); never fall back to counting
         // only the mounted viewport slice.
-        let mut cur = self.tree.nodes[i].parent();
+        let mut cur = self.tree.node(i).parent();
         while let Some(p) = cur {
-            if self.semantic_view().contains_virtual(&self.tree.nodes[p].path) {
+            if self.semantic_view().contains_virtual(&self.tree.node(p).path) {
                 return None;
             }
             if p == container.node {
                 break;
             }
-            cur = self.tree.nodes[p].parent();
+            cur = self.tree.node(p).parent();
         }
 
-        let target_level = self.tree.nodes[i].a11y.level;
+        let target_level = self.tree.node(i).a11y.level;
         // For unlevelled nested `treeitem`s, scope peer counting to the nearest intentional
         // semantic branch (`El::role("group")`, labelled/expanded group, or enclosing `treeitem`),
         // ignoring ordinary keyed layout wrappers (`col().key(...)`).
         let scope_root = if target_level.is_none() && focus_role == "treeitem" {
-            std::iter::successors(self.tree.nodes[i].parent(), |&p| {
+            std::iter::successors(self.tree.node(i).parent(), |&p| {
                 (p != container.node)
-                    .then(|| self.tree.nodes[p].parent())
+                    .then(|| self.tree.node(p).parent())
                     .flatten()
             })
             .find(|&p| p != container.node && self.is_semantic_tree_branch(p))
@@ -579,38 +579,33 @@ impl WebA11yFocusHelpers for RuntimeCore {
             container.node
         };
 
-        let end = self.subtree_end(scope_root);
-        let mut pos = 0usize;
-        let mut count = 0usize;
-        let mut found = false;
-        let mut j = scope_root + 1;
-        while j < end {
+        let (mut pos, mut count, mut found) = (0usize, 0usize, false);
+        // Break(()) stops scanning; Continue(true) descends; Continue(false) skips subtree.
+        let mut visit = |j: usize| -> std::ops::ControlFlow<(), bool> {
+            use std::ops::ControlFlow::{Break, Continue};
             if self.focus_node_pruned(j) {
-                j = self.subtree_end(j).min(end);
-                continue;
+                return Continue(false);
             }
             let j_role = self.a11y_role(j);
             if target_level.is_none()
                 && focus_role == "treeitem"
                 && self.is_semantic_tree_group(j, j_role)
             {
-                j = self.subtree_end(j).min(end);
-                continue;
+                return Continue(false);
             }
             if let Some(j_role) = j_role {
                 if is_nested_set_container(j_role) {
-                    j = self.subtree_end(j).min(end);
-                    continue;
+                    return Continue(false);
                 }
                 let j_focus_role = roles::focus_role(j_role);
                 if roles::ordered_set_item_in(j_role, container.ak_role)
                     && focus_container_role_for(j_focus_role, container.ak_role).is_some()
                 {
                     if let Some(lvl) = target_level {
-                        let j_lvl = self.tree.nodes[j].a11y.level.unwrap_or(1);
+                        let j_lvl = self.tree.node(j).a11y.level.unwrap_or(1);
                         if j_lvl < lvl {
                             if found {
-                                break;
+                                return Break(());
                             }
                             count = 0;
                         } else if j_lvl == lvl {
@@ -620,41 +615,58 @@ impl WebA11yFocusHelpers for RuntimeCore {
                                 pos = count;
                             }
                         }
-                        if focus_role == "treeitem" {
-                            j += 1;
-                        } else {
-                            j = self.subtree_end(j).min(end);
-                        }
-                        continue;
+                        return Continue(focus_role == "treeitem");
                     }
                     count += 1;
                     if j == i {
                         found = true;
                         pos = count;
                     }
-                    j = self.subtree_end(j).min(end);
-                    continue;
+                    return Continue(false);
                 }
             }
-            j += 1;
+            Continue(true)
+        };
+        if self.tree.topo_is_synced() {
+            let rp = self.tree.is_present(scope_root);
+            let mut cur = self.tree.walk_preorder_skip(scope_root);
+            cur.next();
+            while let Some(j) = cur.next() {
+                if rp && self.tree.is_exiting(j) { cur.skip_subtree(j); continue; }
+                match visit(j) {
+                    std::ops::ControlFlow::Continue(true) => {}
+                    std::ops::ControlFlow::Continue(false) => cur.skip_subtree(j),
+                    std::ops::ControlFlow::Break(()) => break,
+                }
+            }
+        } else {
+            let end = self.subtree_end(scope_root);
+            let mut j = scope_root + 1;
+            while j < end {
+                match visit(j) {
+                    std::ops::ControlFlow::Continue(true) => j += 1,
+                    std::ops::ControlFlow::Continue(false) => j = self.subtree_end(j).min(end),
+                    std::ops::ControlFlow::Break(()) => break,
+                }
+            }
         }
         (found && count > 0).then_some((pos, Some(count)))
     }
 
     fn web_attach_caret_selection(&self, host: usize, o: &mut Value) {
-        let n = &self.tree.nodes[host];
+        let n = self.tree.node(host);
         if n.input.is_none() && self.is_caret_browsing_node(n) {
             o["ro"] = json!(true);
             if let Some((h, ai, a_byte, fi, f_byte)) = self.caret_browse_endpoints()
                 && h == host
-                && let (Some(a_spec), Some(f_spec)) = (self.tree.nodes[ai].text_spec(), self.tree.nodes[fi].text_spec())
+                && let (Some(a_spec), Some(f_spec)) = (self.tree.node(ai).text_spec(), self.tree.node(fi).text_spec())
             {
                 let a_u16 = clean_slice(a_spec, 0, a_byte).encode_utf16().count();
                 let f_u16 = clean_slice(f_spec, 0, f_byte).encode_utf16().count();
                 o["sel"] = json!({
-                    "ap": self.tree.nodes[ai].path.as_str(),
+                    "ap": self.tree.node(ai).path.as_str(),
                     "a": a_u16,
-                    "fp": self.tree.nodes[fi].path.as_str(),
+                    "fp": self.tree.node(fi).path.as_str(),
                     "f": f_u16,
                 });
             }

@@ -124,7 +124,7 @@ pub(super) fn prepare_scroll_batch(
     {
         let view = host.view();
         for &(i, w) in &scrollers {
-            if i >= view.nodes().len() {
+            if view.get_node(i).is_none() {
                 continue;
             }
             let was_sticky = w.flags.has(WalkFlags::IN_STICKY);
@@ -143,7 +143,7 @@ pub(super) fn prepare_scroll_batch(
             let Some(resolved_role) = node::role(view, i) else {
                 continue;
             };
-            let nid = view.nodes()[i].id;
+            let nid = view.node(i).id;
             let id = element_id(nid);
             let Some(&old_print) = sent_prints.get(&id) else {
                 continue;
@@ -181,18 +181,18 @@ pub(super) fn prepare_scroll_batch(
             });
         }
         for &mut (i, ref mut last_origin) in &mut sticky_nodes {
-            if i >= view.nodes().len() {
+            if view.get_node(i).is_none() {
                 continue;
             }
             let w = walk_at(view, i);
             let d = view.drawn_at(i);
             let origin = [f64::from(d[0]) + w.shift[0], f64::from(d[1]) + w.shift[1]];
-            let omit = view.nodes()[i]
+            let omit = view.node(i)
                 .a11y
                 .more
                 .as_deref()
                 .is_some_and(|m| m.proxy.omit_bounds);
-            let nid = view.nodes()[i].id;
+            let nid = view.node(i).id;
             let id = element_id(nid);
             let Some(&old_print) = sent_prints.get(&id) else {
                 *last_origin = origin;
@@ -273,12 +273,12 @@ pub(super) fn prepare_scroll_batch(
             *last_origin = origin;
         }
         for &i in &long_fields {
-            if i >= view.nodes().len() || !text::uses_long_field(view, i) {
+            if view.get_node(i).is_none() || !text::uses_long_field(view, i) {
                 continue;
             }
             let w = walk_at(view, i);
             let box_print = text::lines_box_print(view, i, &w);
-            let box_id = lines_box_id(view.nodes()[i].id);
+            let box_id = lines_box_id(view.node(i).id);
             if sent_prints.get(&box_id).is_some_and(|&p| p == box_print) {
                 continue;
             }
@@ -446,8 +446,7 @@ pub(super) fn prepare_scroll_batch(
     if !is_transform_container_role(resolved_role) {
         return false;
     }
-    let nodes = view.nodes();
-    let n = &nodes[i];
+    let n = view.node(i);
     if n.is_secure()
         || n.text_spec().is_some()
         || n.input.is_some()
@@ -458,16 +457,15 @@ pub(super) fn prepare_scroll_batch(
     {
         return false;
     }
-    nodes.get(i + 1).is_some_and(|c| c.parent() == Some(i))
+    crate::a11y::has_present_child(view, i)
 }
 
 fn walk_at(view: SemanticView<'_>, i: usize) -> Walk {
-    let nodes = view.nodes();
     let mut ancs = Vec::new();
-    let mut cur = nodes[i].parent();
+    let mut cur = view.node(i).parent();
     while let Some(p) = cur {
         ancs.push(p);
-        cur = nodes[p].parent();
+        cur = view.node(p).parent();
     }
     let has_sticky = view.has_sticky();
     let mut w = Walk {
@@ -493,7 +491,7 @@ fn walk_at(view: SemanticView<'_>, i: usize) -> Walk {
 }
 
 #[doc(hidden)] pub fn scroll_shift(view: SemanticView<'_>, i: usize) -> Option<[f64; 2]> {
-    let n = &view.nodes()[i];
+    let n = view.node(i);
     n.scroll.as_ref()?;
     let st = view.scroll_state(n.id)?;
     Some(view.content_to_window_f64(i, [f64::from(st.drawn_x), st.drawn.y()]))
@@ -514,7 +512,7 @@ fn walk_at(view: SemanticView<'_>, i: usize) -> Walk {
     p_subtree_exiting: bool,
     w: &mut Walk,
 ) {
-    let pn = &view.nodes()[p];
+    let pn = view.node(p);
     let is_tf = p_role.is_some_and(|r| is_transform_container(view, p, r, w));
     if p_role.is_some() {
         w.flags.set_to(

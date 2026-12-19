@@ -16,17 +16,33 @@ const NAME_MAX: usize = 400;
 pub use crate::runtime::semantic::hooks::A11yModalMask;
 
 /// First descendant of `scope` in pre-order satisfying `pred`.
-fn find_in_scope(nodes: &[Node], scope: usize, mut pred: impl FnMut(usize) -> bool) -> Option<usize> {
-    let inside = |j: &usize| std::iter::successors(nodes[*j].parent(), |&p| nodes[p].parent()).any(|p| p == scope);
-    (scope + 1..nodes.len()).take_while(inside).find(|&j| pred(j))
+fn find_in_scope(view: SemanticView<'_>, scope: usize, mut pred: impl FnMut(usize) -> bool) -> Option<usize> {
+    if view.topo_is_synced() {
+        let rp = view.is_present(scope);
+        let mut cur = view.walk_preorder_skip(scope);
+        cur.next();
+        while let Some(j) = cur.next() {
+            if rp && view.is_slot_exiting(j) {
+                cur.skip_subtree(j);
+                continue;
+            }
+            if pred(j) {
+                return Some(j);
+            }
+        }
+        None
+    } else {
+        (scope + 1..view.nodes().len())
+            .take_while(|&j| view.contains_descendant(scope, j))
+            .find(|&j| pred(j))
+    }
 }
 
 /// Whether node `j` or any of its ancestors is absent from the live scene (for example after a
 /// direct `Scene::unmount` before `prune_exited` compacts `nodes`).
 fn subtree_unmounted(view: SemanticView<'_>, mut j: usize) -> bool {
-    let nodes = view.nodes();
-    for _ in 0..nodes.len() {
-        let Some(node) = nodes.get(j) else { return false };
+    for _ in 0..view.nodes().len() {
+        let Some(node) = view.get_node(j) else { return false };
         if !view.scene_contains(node.id) { return true; }
         let Some(parent) = node.parent() else { return false };
         j = parent;
@@ -36,13 +52,12 @@ fn subtree_unmounted(view: SemanticView<'_>, mut j: usize) -> bool {
 
 /// The element node `i`'s `El::active_descendant` names, if it is in the tree.
 #[doc(hidden)] pub fn active_descendant(view: SemanticView<'_>, i: usize) -> Option<usize> {
-    let nodes = view.nodes();
-    let Some(key) = nodes[i].a11y.more.as_deref().and_then(|m| m.active.as_deref()) else {
+    let Some(key) = view.node(i).a11y.more.as_deref().and_then(|m| m.active.as_deref()) else {
         return text::caret_active_descendant(view, i);
     };
     // Its own rows first: a row id may also key something elsewhere.
-    find_in_scope(nodes, i, |j| {
-        nodes[j].named(key) && !view.subtree_exiting(j) && !subtree_unmounted(view, j)
+    find_in_scope(view, i, |j| {
+        view.node(j).named(key) && !view.subtree_exiting(j) && !subtree_unmounted(view, j)
     })
     .or_else(|| view.live_named(key))
 }
@@ -54,14 +69,13 @@ fn subtree_unmounted(view: SemanticView<'_>, mut j: usize) -> bool {
 #[cfg_attr(not(any(target_arch = "wasm32", any(test, feature = "test-helpers"))), allow(dead_code))]
 #[doc(hidden)] pub fn related_target(view: SemanticView<'_>, i: usize, key: &str) -> Option<usize> {
     if key.is_empty() { return None; }
-    let nodes = view.nodes();
     let usable = |j: usize| j != i && !view.subtree_exiting(j) && in_tree(view, j);
     let mut scope = Some(i);
     while let Some(s) = scope {
-        if let Some(j) = find_in_scope(nodes, s, |j| nodes[j].named(key) && usable(j)) {
+        if let Some(j) = find_in_scope(view, s, |j| view.node(j).named(key) && usable(j)) {
             return Some(j);
         }
-        scope = nodes[s].parent();
+        scope = view.node(s).parent();
     }
     view.live_named(key).filter(|&j| usable(j))
 }
@@ -87,8 +101,7 @@ fn is_anchored_popup_modal(view: SemanticView<'_>, i: usize) -> bool {
 #[doc(hidden)] pub fn modal_mask(view: SemanticView<'_>) -> Option<A11yModalMask> {
     let mut queue = view.active_modals();
     if queue.is_empty() { return None; }
-    let nodes = view.nodes();
-    let n_nodes = nodes.len();
+    let n_nodes = view.nodes().len();
     let mut included = (0..n_nodes).map(|i| view.modal_member(i)).collect::<Vec<_>>();
     let mut outer_modal = vec![false; n_nodes];
     queue.retain(|&i| is_anchored_popup_modal(view, i));
@@ -100,11 +113,23 @@ fn is_anchored_popup_modal(view: SemanticView<'_>, i: usize) -> bool {
             followed[overlay] = true;
             steps += 1;
             let Some(anchor) = view.anchor_of(overlay).or_else(|| view.enclosing_portal_owner_index(overlay)) else { continue };
-            let end = view.subtree_end(anchor);
-            included[anchor..end].fill(true);
-            let mut p = nodes[anchor].parent();
+            if view.topo_is_synced() {
+                let rp = view.is_present(anchor);
+                let mut cur = view.walk_preorder_skip(anchor);
+                while let Some(j) = cur.next() {
+                    if rp && view.is_slot_exiting(j) {
+                        cur.skip_subtree(j);
+                        continue;
+                    }
+                    included[j] = true;
+                }
+            } else {
+                let end = view.subtree_end(anchor);
+                included[anchor..end].fill(true);
+            }
+            let mut p = view.node(anchor).parent();
             while let Some(a) = p {
-                let an = &nodes[a];
+                let an = view.node(a);
                 let is_modal = an.handlers.get().is_some_and(|h| h.modal.is_some());
                 if is_modal && !view.modal_member(a) { outer_modal[a] = true; }
                 if (view.has_anchor(a) || an.portal_meta().is_some())
@@ -120,10 +145,10 @@ fn is_anchored_popup_modal(view: SemanticView<'_>, i: usize) -> bool {
     let mut ancestor = vec![false; n_nodes];
     for (i, &inc) in included.iter().enumerate() {
         if !inc { continue; }
-        let mut p = nodes[i].parent();
+        let mut p = view.node(i).parent();
         while let Some(j) = p.filter(|&j| !ancestor[j]) {
             ancestor[j] = true;
-            p = nodes[j].parent();
+            p = view.node(j).parent();
         }
     }
     Some(A11yModalMask { included, outer_modal, ancestor })
@@ -135,11 +160,10 @@ fn is_anchored_popup_modal(view: SemanticView<'_>, i: usize) -> bool {
         n.is_moved_stub() || n.a11y.hidden || n.hidden() || n.vis.opacity <= 0.01
             || view.is_exiting(n.id) || !view.scene_contains(n.id)
     };
-    let nodes = view.nodes();
-    if hidden(&nodes[j]) { return false; }
-    let mut p = nodes[j].parent();
+    if hidden(view.node(j)) { return false; }
+    let mut p = view.node(j).parent();
     while let Some(a) = p {
-        let an = &nodes[a];
+        let an = view.node(a);
         if hidden(an) || an.is_secure() { return false; }
         p = an.parent();
     }
@@ -173,18 +197,18 @@ fn is_anchored_popup_modal(view: SemanticView<'_>, i: usize) -> bool {
     static WARNED: Mutex<Option<rune_core::fx::FxHashSet<String>>> = Mutex::new(None);
     if !*ON.get_or_init(|| std::env::var_os("RUNE_A11Y_WARN").is_none_or(|v| v != "0")) { return; }
     let rels = Relations::lazy();
-    let nodes = view.nodes();
-    for (i, n) in nodes.iter().enumerate() {
+    super::super::for_each_preorder_all(view, |i| {
+        let n = view.node(i);
         let field = n.input.is_some();
-        if n.path.is_empty() || n.a11y.hidden || n.hidden() || n.inert() || !(field || roles::warn_nameless(n.role())) || !view.can_focus(i) { continue; }
-        if super::acc_author_name(n, |k| rels.keyed(view, i, k).map(|j| words(view, j))).is_some() { continue; }
-        if !field && (n.text_spec().is_some_and(|t| !text::spoken_text(t).trim().is_empty()) || !content_name(view, i).is_empty()) { continue; }
-        if help_name(view, i).is_some() { continue; }
+        if n.path.is_empty() || n.a11y.hidden || n.hidden() || n.inert() || !(field || roles::warn_nameless(n.role())) || !view.can_focus(i) { return; }
+        if super::acc_author_name(n, |k| rels.keyed(view, i, k).map(|j| words(view, j))).is_some() { return; }
+        if !field && (n.text_spec().is_some_and(|t| !text::spoken_text(t).trim().is_empty()) || !content_name(view, i).is_empty()) { return; }
+        if help_name(view, i).is_some() { return; }
         let site: String = n.path.chars().map(|c| if c.is_ascii_digit() { '#' } else { c }).collect();
-        if !WARNED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(site) { continue; }
+        if !WARNED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(site) { return; }
         let what = if field { "text field" } else { n.role() };
         eprintln!("rune: a focusable {what} has no name a screen reader can say (give it El::label or El::labelled_by): {} (debug builds only; RUNE_A11Y_WARN=0 silences)", n.path);
-    }
+    });
 }
 
 /// The element keyed `key` nearest node `i`, which isn't leaving: the first inside its
@@ -192,19 +216,18 @@ fn is_anchored_popup_modal(view: SemanticView<'_>, i: usize) -> bool {
 /// the one a control inside it means. What `El::labelled_by` and `El::described_by` name.
 #[cfg_attr(not(any(target_arch = "wasm32", any(test, feature = "test-helpers"))), allow(dead_code))]
 #[doc(hidden)] pub fn keyed(view: SemanticView<'_>, i: usize, key: &str) -> Option<usize> {
-    let nodes = view.nodes();
-    let mut scope = nodes[i].parent();
+    let mut scope = view.node(i).parent();
     while let Some(s) = scope {
-        if let Some(j) = find_in_scope(nodes, s, |j| {
+        if let Some(j) = find_in_scope(view, s, |j| {
             j != i
-                && nodes[j].named(key)
-                && !nodes[j].hidden()
+                && view.node(j).named(key)
+                && !view.node(j).hidden()
                 && !view.subtree_exiting(j)
                 && !subtree_unmounted(view, j)
         }) {
             return Some(j);
         }
-        scope = nodes[s].parent();
+        scope = view.node(s).parent();
     }
     None
 }
@@ -212,7 +235,7 @@ fn is_anchored_popup_modal(view: SemanticView<'_>, i: usize) -> bool {
 /// Node `j`'s words as a name: its label, else its text, else the text inside it.
 #[doc(hidden)] pub fn words(view: SemanticView<'_>, j: usize) -> String {
     if view.node_is_secure(j) { return String::new(); }
-    let n = &view.nodes()[j];
+    let n = view.node(j);
     n.label.as_deref().filter(|l| !l.trim().is_empty()).map(str::to_owned)
         .or_else(|| n.text_spec().filter(|_| n.input.is_none()).map(|t| text::spoken_text(t).trim().to_owned()))
         .unwrap_or_else(|| content_name(view, j))
@@ -221,7 +244,7 @@ fn is_anchored_popup_modal(view: SemanticView<'_>, i: usize) -> bool {
 /// Tooltip words that can serve as node `i`'s fallback accessible name (HTML `title` /
 /// AccName 1.2): non-blank `help_words(help)` when `help_cut` is not set.
 #[doc(hidden)] pub fn help_name<'a>(view: SemanticView<'a>, i: usize) -> Option<Cow<'a, str>> {
-    let n = &view.nodes()[i];
+    let n = view.node(i);
     if n.help_cut { return None; }
     let w_help = crate::el::help_words(n.help.as_deref()?);
     (!w_help.trim().is_empty()).then_some(w_help)
@@ -238,30 +261,44 @@ fn is_anchored_popup_modal(view: SemanticView<'_>, i: usize) -> bool {
 
 /// The text inside node `i`, labels first, for a role a reader names from its content.
 #[doc(hidden)] pub fn content_name(view: SemanticView<'_>, i: usize) -> String {
-    let nodes = view.nodes();
     let mut out = String::new();
-    let mut j = i + 1;
-    let mut skip: Option<usize> = None;
-    // Its subtree is contiguous: a node after it is inside it while its parent is.
-    let mut inside = vec![i];
-    while j < nodes.len() {
-        let Some(p) = nodes[j].parent() else { break };
-        while inside.last().is_some_and(|&a| a != p) { inside.pop(); }
-        if inside.is_empty() { break; }
-        inside.push(j);
-        let n = &nodes[j];
-        if skip.is_some_and(|s| inside.contains(&s)) { j += 1; continue; }
-        skip = None;
+    let visit = |j: usize, out: &mut String| -> bool {
+        let n = view.node(j);
         if n.a11y.hidden || n.role() == "list-marker" || n.vis.opacity <= 0.01 || n.is_secure() {
-            skip = Some(j);
-        } else if let Some(l) = n.label.as_deref().filter(|l| !l.trim().is_empty()) {
-            push_words(&mut out, l);
-            skip = Some(j);
-        } else if let Some(t) = n.text_spec().filter(|_| n.input.is_none()) {
-            push_words(&mut out, &text::spoken_text(t));
+            return false;
         }
-        if out.len() >= NAME_MAX { break; }
-        j += 1;
+        if let Some(l) = n.label.as_deref().filter(|l| !l.trim().is_empty()) {
+            push_words(out, l);
+            return false;
+        }
+        if let Some(t) = n.text_spec().filter(|_| n.input.is_none()) {
+            push_words(out, &text::spoken_text(t));
+        }
+        true
+    };
+    if view.topo_is_synced() {
+        let rp = view.is_present(i);
+        let mut cur = view.walk_preorder_skip(i);
+        cur.next();
+        while let Some(j) = cur.next() {
+            if (rp && view.is_slot_exiting(j)) || !visit(j, &mut out) { cur.skip_subtree(j); }
+            if out.len() >= NAME_MAX { break; }
+        }
+    } else {
+        let n_nodes = view.nodes().len();
+        let mut j = i + 1;
+        let mut skip: Option<usize> = None;
+        let mut inside = vec![i];
+        while j < n_nodes {
+            let Some(p) = view.node(j).parent() else { break };
+            while inside.last().is_some_and(|&a| a != p) { inside.pop(); }
+            if inside.is_empty() { break; }
+            inside.push(j);
+            if skip.is_some_and(|s| inside.contains(&s)) { j += 1; continue; }
+            skip = if visit(j, &mut out) { None } else { Some(j) };
+            if out.len() >= NAME_MAX { break; }
+            j += 1;
+        }
     }
     out
 }

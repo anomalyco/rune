@@ -16,6 +16,91 @@ impl<'a> SemanticView<'a> {
     }
 
     #[inline(always)]
+    #[track_caller]
+    #[doc(hidden)] pub fn node(self, i: usize) -> &'a Node {
+        self.core.tree.node(i)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn get_node(self, i: usize) -> Option<&'a Node> {
+        self.core.tree.get_node(i)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn root_slot(self) -> Option<usize> {
+        self.core.tree.root_slot()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn is_present(self, i: usize) -> bool {
+        self.core.tree.is_present(i)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn is_slot_exiting(self, i: usize) -> bool {
+        self.core.tree.is_exiting(i)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn exiting_slots(self) -> std::ops::Range<usize> {
+        self.core.tree.exiting_slots()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn contains_descendant(self, ancestor: usize, candidate: usize) -> bool {
+        self.core.tree.contains_descendant(ancestor, candidate)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn next_sibling(self, i: usize) -> Option<usize> {
+        self.core.tree.next_sibling(i)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn prev_sibling(self, i: usize) -> Option<usize> {
+        self.core.tree.prev_sibling(i)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn children(self, parent: usize) -> crate::runtime::types::ChildrenIter<'a> {
+        self.core.tree.children(parent)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn children_rev(
+        self,
+        parent: usize,
+    ) -> crate::runtime::types::ChildrenRevIter<'a> {
+        self.core.tree.children_rev(parent)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn walk_present(self) -> crate::runtime::types::PreorderIter<'a> {
+        self.core.tree.walk_present()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn walk_preorder(
+        self,
+        root: usize,
+    ) -> crate::runtime::types::PreorderIter<'a> {
+        self.core.tree.walk_preorder(root)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn walk_preorder_skip(
+        self,
+        root: usize,
+    ) -> crate::runtime::types::PreorderCursor<'a> {
+        self.core.tree.walk_preorder_skip(root)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn topo_is_synced(self) -> bool {
+        self.core.tree.topo_is_synced()
+    }
+
+    #[inline(always)]
     #[doc(hidden)] pub fn node_tables(self) -> &'a crate::runtime::types::NodeTables {
         &self.core.tree.tables
     }

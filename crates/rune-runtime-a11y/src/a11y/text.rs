@@ -97,7 +97,7 @@ const FIELD_SELECTION: bool = cfg!(any(target_os = "windows", target_os = "macos
 /// Static selectable text emits runs only when `a11y_expand_static_text_runs` is enabled.
 #[inline]
 #[doc(hidden)] pub fn emits_text_runs(view: SemanticView<'_>, i: usize) -> bool {
-    let n = &view.nodes()[i];
+    let n = view.node(i);
     if n.is_secure() || n.role() == "list-marker" {
         return false;
     }
@@ -124,8 +124,7 @@ const FIELD_SELECTION: bool = cfg!(any(target_os = "windows", target_os = "macos
     slot_print: u64,
 ) -> (u32, usize) {
     let none = (NO_DEFERRED_TEXT, 0);
-    let nodes = view.nodes();
-    let n = &nodes[i];
+    let n = view.node(i);
     if n.is_secure() || n.role() == "list-marker" { return none; }
     if let Some(g) = n.vis.grid.as_deref() {
         crate::runtime::hooks::a11y_grid_rows(view, i, g, w, out);
@@ -375,7 +374,7 @@ const FIELD_SELECTION: bool = cfg!(any(target_os = "windows", target_os = "macos
 /// cells in their columns) with every character's place on the cell grid, so a reader moves
 /// through the screen by character, word and line.
 #[doc(hidden)] pub fn grid_rows(view: SemanticView<'_>, i: usize, g: &crate::el::grid::Grid, w: &Walk, out: &mut Vec<(AkId, AkNode)>) {
-    let n = &view.nodes()[i];
+    let n = view.node(i);
     let me = out.len() - 1;
     let r = view.drawn_at(i);
     let base = [round(f64::from(r[0]) + w.shift[0]), round(f64::from(r[1]) + w.shift[1])];
@@ -490,7 +489,7 @@ const FIELD_SELECTION: bool = cfg!(any(target_os = "windows", target_os = "macos
 /// What node `i` draws as text: none for a secure node, else a field's display text or the
 /// element's content.
 fn drawn_text<'a>(view: SemanticView<'a>, i: usize) -> Option<Cow<'a, str>> {
-    let n = &view.nodes()[i];
+    let n = view.node(i);
     if n.is_secure() { return None; }
     match n.input.as_deref() {
         Some(input) => crate::runtime::hooks::a11y_input_drawn_text(input),
@@ -507,7 +506,7 @@ fn drawn_text<'a>(view: SemanticView<'a>, i: usize) -> Option<Cow<'a, str>> {
 }
 
 #[doc(hidden)] pub fn drawn_len(view: SemanticView<'_>, i: usize) -> Option<usize> {
-    let n = &view.nodes()[i];
+    let n = view.node(i);
     if n.is_secure() { return None; }
     match n.input.as_deref() {
         Some(input) => crate::runtime::hooks::a11y_input_drawn_len(n.text_spec(), input),
@@ -533,7 +532,7 @@ fn drawn_text<'a>(view: SemanticView<'a>, i: usize) -> Option<Cow<'a, str>> {
 /// its layout-px-per-drawn-point scale `s / z`, using the same `text_x` and single-line scroll
 /// rule as paint and `links::origin`.
 fn node_text_origin_with(view: SemanticView<'_>, i: usize, spec: &TextSpec, layout: TextFlow<'_>, local: bool) -> ([f32; 2], f32) {
-    let n = &view.nodes()[i];
+    let n = view.node(i);
     let s = view.scale();
     let z = view.drawn_scale().get(i).copied().unwrap_or(1.0).max(1e-4);
     let r = view.drawn_at(i);
@@ -568,7 +567,7 @@ fn node_text_origin_with(view: SemanticView<'_>, i: usize, spec: &TextSpec, layo
     if uses_long_field(view, i) {
         return None;
     }
-    let n = &view.nodes()[i];
+    let n = view.node(i);
     let spec = n.text_spec()?;
     if n.elided.is_some() {
         return None;
@@ -635,7 +634,7 @@ fn node_text_origin_with(view: SemanticView<'_>, i: usize, spec: &TextSpec, layo
 
 fn node_lines_with<'a>(view: SemanticView<'a>, i: usize, local: bool) -> Option<(Cow<'a, str>, Vec<Line>)> {
     if uses_long_field(view, i) { return None; }
-    let n = &view.nodes()[i];
+    let n = view.node(i);
     let spec = n.text_spec()?;
     if n.elided.is_some() { return None; }
     if let Some(pt) = spec.positioned() {
@@ -729,7 +728,7 @@ fn node_lines_with<'a>(view: SemanticView<'a>, i: usize, local: bool) -> Option<
 }
 
 #[doc(hidden)] pub fn input_props_impl(view: SemanticView<'_>, i: usize, input: &crate::el::InputSpec, node: &mut AkNode) {
-    let n = &view.nodes()[i];
+    let n = view.node(i);
     if !input.placeholder.is_empty() { node.set_placeholder(input.placeholder.as_str()); }
     if !n.is_secure() {
         let spoken = n.text_spec()
