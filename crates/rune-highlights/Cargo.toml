@@ -4,12 +4,24 @@ version = "0.0.1"
 edition.workspace = true
 # Crate code is MIT; vendored highlights.wasm (@pierre/highlights) is Apache-2.0.
 license = "MIT AND Apache-2.0"
-description = "Pierre's Highlights (the code highlighter OpenCode's desktop app draws with): pre-translated offline from WebAssembly to Rust on native targets and executed natively via browser WebAssembly on wasm32."
+description = "Pierre's Highlights (the code highlighter OpenCode's desktop app draws with): pre-translated offline from WebAssembly to Rust on native targets (or optionally interpreted via wasmi) and executed natively via browser WebAssembly on wasm32."
+
+[features]
+default = ["generated"]
+# Pre-translated Rust lexers from `src/generated_highlights.rs.inc` (no Wasm runtime).
+generated = []
+# Interpret vendored `vendor/highlights.wasm` in `wasmi` on non-browser targets instead of
+# compiling `src/generated_highlights.rs.inc` (use with `default-features = false`).
+wasmi = ["dep:wasmi"]
 
 [dependencies]
 procwatch = { workspace = true }
 # Identifier characters for the lexers' `is_id_start` and `is_id_continue` imports.
 rune-unicode = { workspace = true }
+
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
+# Vendored `highlights.wasm` uses 128-bit Wasm SIMD (`v128` / `i8x16`).
+wasmi = { workspace = true, features = ["simd"], optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 js-sys = { workspace = true }
