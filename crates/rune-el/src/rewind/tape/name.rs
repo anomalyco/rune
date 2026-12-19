@@ -23,29 +23,29 @@ fn splitmix64(mut h: u64) -> u64 {
     h ^ (h >> 31)
 }
 
-/// Primary deterministic 64-bit FNV-1a + SplitMix64 digest over `bytes`.
-#[inline]
-fn hash_path_primary(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    splitmix64(h)
-}
-
-/// Independent length-salted reverse/rotate 64-bit digest over `bytes` so two distinct paths
-/// colliding on the primary hash still map to distinct [`StableKey`] values without storing raw
+/// Computes an independent, length-salted 126-bit deterministic digest `(primary, secondary)` over
+/// `bytes` in a single 8-byte-wide pass with two independent SplitMix64-finalized lanes so distinct
+/// paths colliding on one lane still produce distinct [`StableKey`] values without storing raw
 /// path text (preserving `privacy_safe` and `secure` redaction).
 #[inline]
-fn hash_path_secondary(bytes: &[u8]) -> u64 {
-    let mut h: u64 =
-        0x9e37_79b9_7f4a_7c15 ^ (bytes.len() as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
-    for &b in bytes.iter().rev() {
-        h = h.rotate_left(13) ^ u64::from(b);
-        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+fn hash_path_pair(bytes: &[u8]) -> (u64, u64) {
+    let len = bytes.len() as u64;
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325 ^ len.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mut h2: u64 = 0x243f_6a88_85a3_08d3 ^ len.wrapping_mul(0x517c_c1b7_2722_0a95);
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        let w = u64::from_le_bytes(chunk);
+        h1 = (h1.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
+        h2 = (h2.rotate_left(13) ^ w.swap_bytes()).wrapping_mul(0xff51_afd7_ed55_8ccd);
     }
-    splitmix64(h)
+    if !tail.is_empty() {
+        let mut buf = [0u8; 8];
+        buf[..tail.len()].copy_from_slice(tail);
+        let w = u64::from_le_bytes(buf);
+        h1 = (h1.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
+        h2 = (h2.rotate_left(13) ^ w.swap_bytes()).wrapping_mul(0xff51_afd7_ed55_8ccd);
+    }
+    (splitmix64(h1) & !KEY_TAG_MASK, splitmix64(h2 ^ len))
 }
 
 /// Collision-resistant 128-bit stable element identity shared by [`Tape`](super::Tape) and
@@ -66,11 +66,8 @@ impl StableKey {
         if path.is_empty() {
             Self::from_raw_node(node_id)
         } else {
-            let bytes = path.as_bytes();
-            Self {
-                primary: hash_path_primary(bytes) & !KEY_TAG_MASK,
-                secondary: hash_path_secondary(bytes),
-            }
+            let (primary, secondary) = hash_path_pair(path.as_bytes());
+            Self { primary, secondary }
         }
     }
 
