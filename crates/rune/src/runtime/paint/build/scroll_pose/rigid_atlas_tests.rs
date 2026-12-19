@@ -59,7 +59,7 @@ fn atlas_smoothing_snaps_scroll_pose_while_windfoil_keeps_subpixel_outlines() {
             }))
     }
 
-    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false); // EG1-PR8: asserts legacy PaintKeep shifted_hits
     let _default_env = ScopedScrollPixelSnap::set(None);
     let mut atlas_rt = Runtime::new((), view, (280.0, 220.0), Env::new(true, 1.5));
     atlas_rt.set_system_reduced_motion(false);
@@ -138,6 +138,7 @@ fn atlas_smoothing_snaps_scroll_pose_while_windfoil_keeps_subpixel_outlines() {
 
 #[test]
 fn atlas_smoothing_wheel_ease_keeps_snapped_loop_step_checked_parity() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     const DT: f64 = 1.0 / 120.0;
 
     fn view(_: &(), _: &mut Cx<()>) -> El {

@@ -19,6 +19,7 @@ fn fill_coord_by_alpha<S: 'static>(rt: &Runtime<S>, alpha: f32, axis: usize) -> 
 
 #[test]
 fn wheel_glide_false_fractional_notch_lands_at_rest_with_zero_settling_frames() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         col()
             .key("scroll")
@@ -64,6 +65,7 @@ fn wheel_glide_false_fractional_notch_lands_at_rest_with_zero_settling_frames() 
 
 #[test]
 fn wheel_glide_false_horizontal_fractional_notch_lands_at_rest_with_zero_settling_frames() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         row()
             .key("strip")
@@ -102,6 +104,7 @@ fn wheel_glide_false_horizontal_fractional_notch_lands_at_rest_with_zero_settlin
 
 #[test]
 fn wheel_glide_true_fractional_notch_still_glides_and_settles_smoothly() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         col()
             .key("scroll")
@@ -211,6 +214,7 @@ fn snap_rigid_x_and_snap_rigid_y_only_snap_their_own_axis() {
 
 #[test]
 fn scroll_xy_vertical_discrete_notch_does_not_interrupt_horizontal_glide() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let grid = col().key("grid").children((0..20).map(|r| {
             row().key(format!("r{r}")).children((0..20).map(move |c| {
@@ -302,6 +306,7 @@ fn scroll_xy_vertical_discrete_notch_does_not_interrupt_horizontal_glide() {
 
 #[test]
 fn interrupt_scroll_coast_with_trackpad_momentum_off_only_snaps_interrupted_axis() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let grid = col().key("grid").children((0..20).map(|r| {
             row().key(format!("r{r}")).children((0..20).map(move |c| {

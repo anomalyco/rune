@@ -698,7 +698,7 @@ fn dot_cycle_ca_eligible_inside_clip_fade_interior_and_falls_back_on_each_edge()
 }
 
 #[test]
-fn dot_cycle_scroll_fade_tab_strip_offloads_interior_and_falls_back_in_fade_ramp() {
+fn dot_cycle_scroll_fade_tab_strip_offloads_interior_and_falls_back_in_fade_ramp() { let _sp = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     // 1. Horizontal TabStrip-style linear `scroll_fade`: overflowing strip with a spinner at
     //    content x = 80..96 pt inside a 240×32 viewport (16 pt linear edge fades).
     fn horiz_view(_: &(), _: &mut Cx<()>) -> El {

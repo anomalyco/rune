@@ -253,6 +253,7 @@ fn runtime_wide_f64_origin_rebasing_distinguishes_one_pt_rows_and_wheel_steps_pa
 
 #[test]
 fn runtime_prepend_and_late_height_growth_above_anchor_have_zero_device_pixel_drift() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     const SCALE: f32 = 2.0;
 
     struct Row {

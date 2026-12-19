@@ -40,6 +40,7 @@ fn step_trio<S: 'static>(strict: &mut Runtime<S>, copy: &mut Runtime<S>, fresh: 
 
 #[test]
 fn canvas_with_vector_thumbnails_reuse_paint_keep_across_fractional_scroll_and_match_fresh() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     struct State {
         calls: Rc<Cell<usize>>,
     }
@@ -116,6 +117,7 @@ fn canvas_with_vector_thumbnails_reuse_paint_keep_across_fractional_scroll_and_m
 
 #[test]
 fn canvas_with_view_box_rect_and_radial_gradient_glide_and_reuse_paint_keep_on_fractional_scroll() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         col()
             .key("scroll")
@@ -171,6 +173,7 @@ fn canvas_with_view_box_rect_and_radial_gradient_glide_and_reuse_paint_keep_on_f
 
 #[test]
 fn view_box_sub_quantum_rect_is_preserved_and_matches_fresh_across_fractional_scroll() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     const TINY_W: f32 = 1.0 / 256.0;
 
     fn view(_: &(), _: &mut Cx<()>) -> El {
@@ -697,6 +700,7 @@ fn retained_fallback_fails_closed_for_unboxed_rect_and_expanded_stroke_and_repac
 
 #[test]
 fn canvas_with_vector_thumbnails_hit_loop_step_scroll_fast_path_on_fractional_glide() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     const DT: f64 = 1.0 / 120.0;
 
     fn view(_: &(), _: &mut Cx<()>) -> El {
@@ -775,6 +779,7 @@ fn canvas_with_vector_thumbnails_hit_loop_step_scroll_fast_path_on_fractional_gl
 
 #[test]
 fn row_with_unboxed_shape_leaf_and_clean_siblings_shift_reuses_siblings_under_has_scroll_err() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let list = col()
             .key("rows")

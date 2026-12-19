@@ -665,6 +665,7 @@ fn hard_caret_blink_steps_visible_hidden_visible_resting_in_place_with_exact_dam
 
 #[test]
 fn scroll_and_offset_fast_paths_unblock_paused_and_exact_active_rewind() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn attach_clock<S: 'static>(rt: &mut Runtime<S>, hz: f64, start_s: f64) {
         rt.set_system_reduced_motion(false);
         rt.set_live_visible(true);

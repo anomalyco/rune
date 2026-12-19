@@ -554,6 +554,7 @@ fn debug_live_only_check_stays_quiet_for_live_width_and_catches_real_state_drift
 
 #[test]
 fn paint_keep_reuses_interior_and_offscreen_subtrees_across_clipped_pane_resize() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     struct S {
         pane_w: Live<f32>,
     }

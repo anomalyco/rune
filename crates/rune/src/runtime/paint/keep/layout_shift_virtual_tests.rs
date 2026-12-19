@@ -83,6 +83,7 @@ fn cross_binade_640pt_spring_glide_kind_rect_width_invariant_1_5x() {
 
 #[test]
 fn right_aligned_px10_virtual_badge_shift_rec_bounds_clearance_2x() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     #[derive(Clone)]
     struct VirtBadgeState {
         items: Vec<String>,

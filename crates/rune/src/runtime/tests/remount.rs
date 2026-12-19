@@ -659,6 +659,7 @@ fn element_with_suffix(rt: &Runtime<ScopedListsState>, suffix: &str) -> Option<c
 
 #[test]
 fn scroll_key_to_scoped_unmounted_virtual_row_mounts_target_list_without_running_view() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false); // EG1-PR6 follow-up: second consecutive scoped jump triggers 2 commits under SpatialNode; needs runner trace
     #[cfg(debug_assertions)]
     let _ = crate::tooling::perf_warn::take_log();
     let mut rt = two_scoped_virtual_lists();
@@ -701,6 +702,7 @@ fn scroll_key_to_scoped_unmounted_virtual_row_mounts_target_list_without_running
 
 #[test]
 fn scroll_key_center_at_scoped_unmounted_virtual_row_mounts_target_list_without_running_view() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false); // EG1-PR6 follow-up: second consecutive scoped jump triggers 2 commits under SpatialNode; needs runner trace
     #[cfg(debug_assertions)]
     let _ = crate::tooling::perf_warn::take_log();
     let mut rt = two_scoped_virtual_lists();

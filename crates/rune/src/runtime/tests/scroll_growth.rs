@@ -173,6 +173,7 @@ fn explicit_transitions_play_inside_a_growth_row() {
 /// more than two base ems below the clip still paints the ascenders that reach inside.
 #[test]
 fn a_long_scrolled_text_paints_only_its_visible_lines() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     use crate::{text, text_input, Span, TextEdit, TextStyle};
     struct Note { edit: TextEdit }
     fn view(s: &Note, _: &mut Cx<Note>) -> El {

@@ -148,6 +148,7 @@ fn build_stream_view(s: &StreamScene, _: &mut Cx<StreamScene>) -> El {
 /// modes, and stops fail-closed on scroll shift, clip change, and portal raising.
 #[test]
 fn runtime_certifies_bit_exact_prefix_and_stops_on_scroll_clip_and_portal() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     let dt = 1.0 / 60.0;
     for copies_mode in [false, true] {
         let (scene, _, _) = make_pair_scenes(72, 165.0, "hello", false);
@@ -612,6 +613,7 @@ fn verified_prefix_skip_preserves_shadow_telemetry_batches_damage_and_gpu_pixels
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn scroll_shift_and_clip_change_fail_closed_and_resume_on_settled_next_frame() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     let Some(gpu) = Gpu::test_headless() else {
         return;
     };
@@ -662,6 +664,7 @@ fn scroll_shift_and_clip_change_fail_closed_and_resume_on_settled_next_frame() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn atlas_image_layer_portal_resize_reallocate_and_missed_present_fail_closed() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     let Some(gpu) = Gpu::test_headless() else {
         return;
     };

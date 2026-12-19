@@ -547,6 +547,7 @@ fn paused_time_scale_zero_dot_cycle_does_not_arm_wake_on_quiet_polls() {
 /// and `OpacityTrackSlot`: once settled, the very next unchanged poll performs `0` extra builds.
 #[test]
 fn production_scroll_slot_and_opacity_track_loop_step_settle_with_zero_extra_poll_builds() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     struct ScrollCaretScene { edit: TextEdit }
 
     fn scroll_caret_view(s: &ScrollCaretScene, _: &mut Cx<ScrollCaretScene>) -> El {

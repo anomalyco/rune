@@ -26,6 +26,7 @@ fn el_y<S: 'static>(rt: &Runtime<S>, key: &str) -> f32 {
 
 #[test]
 fn continuous_subpixel_scroll_glides_every_frame_and_lands_snapped() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         col()
             .key("scroll")
@@ -212,6 +213,7 @@ fn growth_track_climb_glides_continuously_with_zero_interline_desync_against_off
 
 #[test]
 fn windfoil_text_emits_unquantized_outline_pen_during_translation_and_lands_on_atlas() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         col()
             .key("scroll")
@@ -345,6 +347,7 @@ fn classic_font_smoothing_stays_on_atlas_during_rigid_glide() {
 
 #[test]
 fn wheel_scroll_stays_continuous_mid_curve_and_lands_snapped() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         col()
             .key("scroll")
@@ -521,6 +524,7 @@ fn rigid_glide_new_moving_track_releases_from_snapped_grid_and_settle_eases() {
 
 #[test]
 fn windfoil_stays_on_outline_across_integer_pixel_crossing_mid_glide() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         col()
             .key("scroll")
@@ -577,6 +581,7 @@ fn windfoil_stays_on_outline_across_integer_pixel_crossing_mid_glide() {
 
 #[test]
 fn interrupting_in_bounds_coast_eases_subpixel_residual_without_snapping() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         col()
             .key("scroll")
@@ -699,6 +704,7 @@ fn retained_fallback_atlas_and_easing_reject_rounded_slice_replay() {
 
 #[test]
 fn cpu_windfoil_scroll_keeps_cached_atlas_glyphs_and_fast_scroll_shift() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     use crate::render::cpu_boot::{CpuPainter, Scene, Target, attach_text};
     use crate::text::outline::Support;
 
@@ -820,6 +826,7 @@ fn cpu_renderer_rigid_glide_unit_snaps_to_whole_pixels_without_easing() {
 
 #[test]
 fn cpu_renderer_scroll_emits_integer_shifts_zero_subpy_and_hits_cpu_scroll_blitter_while_gpu_glides() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     use crate::render::cpu_boot::{CpuPainter, Scene, Target, attach_text};
 
     fn view(_: &(), _: &mut Cx<()>) -> El {

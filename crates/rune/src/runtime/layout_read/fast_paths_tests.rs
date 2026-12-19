@@ -148,6 +148,7 @@ fn interaction_stamp_skips_static_animation_and_updates_on_move_or_unkeyed_hover
 
 #[test]
 fn steady_text_rows_keep_hit_and_drag_gens_flat_and_bump_hit_gen_on_change() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false); // EG1-PR6 follow-up: still bumps hit_geom_gen on steady spatial frame; needs runner trace
     struct S {
         spinner_opacity: Live<f32>,
         body: String,

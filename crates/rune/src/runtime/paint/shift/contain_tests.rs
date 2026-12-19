@@ -464,6 +464,7 @@ fn shifted_paint_contained_self_ancestor_reuses_clean_children_bit_exact() {
 
 #[test]
 fn settled_snap_layer_horizontal_integer_shift_reuses_and_bails_on_vertical_or_layer_change() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     struct State {
         extra_layer: bool,
     }

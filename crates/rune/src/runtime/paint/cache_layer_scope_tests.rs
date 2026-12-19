@@ -133,6 +133,7 @@ fn set_selection<S: 'static>(rt: &mut Runtime<S>, key: &str, content: &str, rang
 
 #[test]
 fn unrelated_sibling_hover_focus_scroll_selection_and_caret_blink_preserve_elide() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     struct S {
         edit: TextEdit,
     }
@@ -598,6 +599,7 @@ fn cached_child_inheriting_ancestor_focus_fill_invalidates_on_owner_focus() {
 
 #[test]
 fn inside_vertical_and_horizontal_scroll_invalidate_accurately() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(cached: &bool, _: &mut Cx<bool>) -> El {
         let mut card = row()
             .key("card")

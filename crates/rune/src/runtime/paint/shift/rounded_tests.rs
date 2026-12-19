@@ -51,6 +51,7 @@ fn assert_bit_exact<S: 'static>(rt: &Runtime<S>, fresh: &Runtime<S>, label: &str
 
 #[test]
 fn rounded_sheet_scroll_below_top_corners_trims_rounded_and_reuses_wrap_chips() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let mut chips = row().key("chips").w(380.0).flex_wrap().gap(6.0).px(8.0).py(8.0);
         for i in 0..48 {
@@ -167,6 +168,7 @@ fn rounded_sheet_scroll_below_top_corners_trims_rounded_and_reuses_wrap_chips() 
 
 #[test]
 fn corner_clear_inner_clip_and_rounded_chips_bail_on_active_rounded_corner_arc() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     struct State {
         accent: bool,
     }

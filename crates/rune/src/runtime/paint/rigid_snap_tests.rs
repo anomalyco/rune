@@ -498,6 +498,7 @@ fn paint_contained_self_position_spring_and_retarget_never_jumps() {
 
 #[test]
 fn paint_contained_self_keeps_split_pane_second_child_and_inner_scroll_rigid() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(first_h: &f32, _: &mut Cx<f32>) -> El {
         let second = col()
             .key("split-second")

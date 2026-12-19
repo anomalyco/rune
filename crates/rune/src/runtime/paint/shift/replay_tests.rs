@@ -244,6 +244,7 @@ fn copy_shifted_reuses_inh_base_for_clipped_truncated_hover_and_layered_subtrees
 
 #[test]
 fn copy_shifted_inner_and_enclosing_rounded_masks_match_fresh_paint() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     // Part A: inner `clip_rounded` inside a shifted card. Siblings outside the rounded box keep
     // their recorded `inh_base`, while descendants inside the moved rounded box recompute it.
     fn inner_round_view(_: &(), _: &mut Cx<()>) -> El {

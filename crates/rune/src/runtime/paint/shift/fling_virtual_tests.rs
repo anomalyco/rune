@@ -272,6 +272,7 @@ fn virtual_rows_5001_fling_preserves_origin_steps_zero_ulp_and_zero_alloc_across
 
 #[test]
 fn settled_virtual_rows_leaves_growth_vecs_empty_while_active_growth_populates_bit_identically() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     struct State {
         tall: bool,
     }

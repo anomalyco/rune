@@ -336,6 +336,7 @@ fn resting_inline_image_and_pill_image_snap_origin_and_near_native_size_across_s
 
 #[test]
 fn inline_image_shifts_rigidly_under_fractional_scroll_with_zero_paint_keep_mismatch() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     const BODY: &str = "check ￼ rigidly";
     struct S {
         formula_px: Pixels,

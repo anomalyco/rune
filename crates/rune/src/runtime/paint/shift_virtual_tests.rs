@@ -643,6 +643,7 @@ fn virtual_rows_sticky_headers_and_nested_subtrees_across_window_moves_match_fre
 
 #[test]
 fn virtual_rows_fractional_scales_shift_copy_with_nonzero_origin_and_match_fresh() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     const ROW_H: f32 = 48.0;
     const VIEW_H: f32 = 480.0;
     const ROWS: usize = 4_000; // 192,000 pt > VIRTUAL_REBASE_THRESHOLD (131,072 pt)

@@ -78,6 +78,7 @@ fn inherit_fade_handles_clip_relative_ramps_across_all_four_edges() {
 
 #[test]
 fn nested_scroll_edge_fade_keeps_partial_ramp_while_inner_wheel_mask_is_rejected() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false); // EG1-PR8: asserts raw Instance::fade moved onto SpatialNode
     const SCALE: f32 = 2.0;
     const INNER_FADE: f32 = 24.0;
 

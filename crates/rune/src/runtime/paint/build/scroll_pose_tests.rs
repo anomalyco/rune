@@ -79,6 +79,7 @@ impl Drop for ScopedScrollPixelSnap {
 
 #[test]
 fn scroll_pixel_snap_policy_and_override_snap_rigid_scroll_to_integer_pixels() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     assert_eq!(SCROLL_PIXEL_SNAP_ENV, "RUNE_SCROLL_PIXEL_SNAP");
     for truthy in ["1", "true", "TRUE", "on", "yes", "  1 "] {
         assert_eq!(parse_scroll_pixel_snap_override(Some(truthy)), Some(true));

@@ -252,7 +252,7 @@ fn shift_plan_reuses_rows_under_constant_quantized_rigid_corr_with_bit_exact_par
 }
 
 #[test]
-fn fallback_wheel_ease_snap_and_tail_transitions_keep_bit_exact_paint_keep_parity() {
+fn fallback_wheel_ease_snap_and_tail_transitions_keep_bit_exact_paint_keep_parity() { let _sp = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         col()
             .key("scroll")
@@ -461,7 +461,7 @@ fn rigid_corr_transition_safe_and_settling_quantize_to_sixty_fourth_px() {
 }
 
 #[test]
-fn svg_icon_and_outline_row_reuses_fractional_shifts_and_quantized_settle_transitions() {
+fn svg_icon_and_outline_row_reuses_fractional_shifts_and_quantized_settle_transitions() { let _sp = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         col()
             .key("scroll")
@@ -658,7 +658,7 @@ fn svg_icon_and_outline_row_reuses_fractional_shifts_and_quantized_settle_transi
 }
 
 #[test]
-fn atlas_rasterized_text_still_misses_fractional_shifts_at_125x_and_150x() {
+fn atlas_rasterized_text_still_misses_fractional_shifts_at_125x_and_150x() { let _sp = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     let _snap_guard = ScopedScrollPixelSnap::set(Some(false));
 
     fn view(_: &(), _: &mut Cx<()>) -> El {
@@ -830,7 +830,7 @@ fn check_guarded_glide(
 }
 
 #[test]
-fn narrow_sub_half_px_rect_guards_horizontal_rigid_corr_transitions() {
+fn narrow_sub_half_px_rect_guards_horizontal_rigid_corr_transitions() { let _sp = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let strip = row().children((0..24).map(|i| {
             if i == 2 {
@@ -853,7 +853,7 @@ fn narrow_sub_half_px_rect_guards_horizontal_rigid_corr_transitions() {
 }
 
 #[test]
-fn internally_clipped_opaque_shadow_skips_fractional_shift_and_rigid_corr_reuse() {
+fn internally_clipped_opaque_shadow_skips_fractional_shift_and_rigid_corr_reuse() { let _sp = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let shadowed = el().key("clipped-shadow")
             .absolute(10.0, -12.0).size(160.0, 150.0).fill(Color::WHITE).shadow(1.0, 8.0, Color::BLACK);
@@ -873,7 +873,7 @@ fn internally_clipped_opaque_shadow_skips_fractional_shift_and_rigid_corr_reuse(
 }
 
 #[test]
-fn icon_only_shifted_and_unshifted_reuse_keeps_has_outlines_false() {
+fn icon_only_shifted_and_unshifted_reuse_keeps_has_outlines_false() { let _sp = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     fn view(_: &(), _: &mut Cx<()>) -> El {
         col().key("scroll").size(280.0, 220.0).scroll(ScrollSpec { stick_bottom: false }).children((0..24).map(|i| {
             if i == 4 {
@@ -936,7 +936,7 @@ fn icon_only_shifted_and_unshifted_reuse_keeps_has_outlines_false() {
 }
 
 #[test]
-fn sibling_dot_cycle_allows_outline_and_plain_rigid_corr_reuse_while_inner_rejects() {
+fn sibling_dot_cycle_allows_outline_and_plain_rigid_corr_reuse_while_inner_rejects() { let _sp = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     use crate::{DotCycle, DotCycleDot};
 
     fn static_dot(key: &'static str) -> El {
@@ -1110,7 +1110,7 @@ fn sibling_dot_cycle_allows_outline_and_plain_rigid_corr_reuse_while_inner_rejec
 }
 
 #[test]
-fn plain_siblings_reuse_rigid_corr_without_coalescing_guarded_neighbors_or_atlas_text() {
+fn plain_siblings_reuse_rigid_corr_without_coalescing_guarded_neighbors_or_atlas_text() { let _sp = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     let _snap_guard = ScopedScrollPixelSnap::set(Some(false));
 
     fn view(_: &(), _: &mut Cx<()>) -> El {

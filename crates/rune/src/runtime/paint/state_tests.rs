@@ -636,6 +636,7 @@ fn u32_paint_order_scratch_uses_four_byte_indices() {
 
 #[test]
 fn smooth_scroll_100_steps_keeps_inh_clips_bounded() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     use crate::{Color, ScrollSpec, row};
 
     const DT: f64 = 1.0 / 600.0;
@@ -753,6 +754,7 @@ fn pooled_ranges_recycles_capacity_across_frames_and_clears_on_rest() {
 
 #[test]
 fn loop_step_into_reuses_caller_buffer_capacity_and_matches_loop_step() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     use crate::{Color, ScrollSpec, row};
 
     const DT: f64 = 1.0 / 600.0;

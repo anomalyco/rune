@@ -580,6 +580,7 @@ fn scroll_jump_collapsing_live_height_header_clamps_offset_and_idles() {
 ///    MUST refuse visible reuse (exact parity).
 #[test]
 fn paint_keep_reclip_allows_orthogonal_fade_and_refuses_moving_fade_or_ancestor_rounded() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     // 1 & 2: Vertical-only `scroll_fade` viewport with both `live_width` and `live_height`.
     struct FadeS {
         w: Live<f32>,

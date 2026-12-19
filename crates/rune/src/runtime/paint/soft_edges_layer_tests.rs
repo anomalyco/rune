@@ -231,6 +231,7 @@ fn scroll_mixed_fade_overlap_mask_skips_co_located_edges_and_keeps_inset_edges()
 
 #[test]
 fn co_located_mixed_bottom_fade_on_scrollport_stays_unisolated_and_preserves_fade_clip() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false); // EG1-PR8: eval_white_rect_stack inspects raw Instance::fade instead of SpatialNode::fade
     use crate::render::cpu_boot::{CpuPainter, Scene, Target};
 
     #[derive(Clone, Copy)]
