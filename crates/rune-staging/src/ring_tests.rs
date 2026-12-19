@@ -39,7 +39,7 @@ fn normal_ring_state_machine_transition_table() {
 fn normal_ring_state_limits_and_predicates() {
     assert_eq!(ACTIVE_SMALL_FLUSHES, 600);
     assert_eq!(ACTIVE_SMALL_FLUSH_BYTES, 512 << 10);
-    assert_eq!(ACTIVE_SMALL_KEEP_BYTES, 1 << 20);
+    assert_eq!(ACTIVE_SMALL_KEEP_BYTES, 3 * (512 << 10));
     assert_eq!(SMALL_ACTIVE_CHUNK_MAX, 512 << 10);
     assert_eq!(crate::IDLE_KEEP_CHUNKS, 1);
     assert_eq!(IDLE_KEEP_BYTES, CHUNK);
@@ -70,7 +70,7 @@ fn small_flush_hysteresis_requires_full_600_consecutive_flushes() {
 }
 
 /// Active normal-ring hysteresis retains burst headroom past the old 12-flush cliff, resets on
-/// `> 512 KiB`, tightens to `ACTIVE_SMALL_KEEP_BYTES` (1 MiB, `<= 512 KiB` per chunk) on the
+/// `> 512 KiB`, tightens to `ACTIVE_SMALL_KEEP_BYTES` (1.5 MiB, `<= 512 KiB` per chunk) on the
 /// `ACTIVE_SMALL_FLUSHES`-th (600th) consecutive `<= 512 KiB` flush, and keeps `IDLE_KEEP_BYTES`
 /// (128 KiB) on `trim_oversized`.
 #[test]
@@ -113,7 +113,7 @@ fn active_small_flushes_trim_normal_ring_after_hysteresis() {
     assert_eq!(crate::tests::kept_normal_bytes(&st), burst_bytes);
 
     // Advance across the 599 -> 600 boundary: flush 599 keeps 1 MiB warm; flush 600 drops 1 MiB
-    // while retaining the consolidated warm 512 KiB chunk (`512 KiB <= 1 MiB`).
+    // while retaining the consolidated warm 512 KiB chunk (`512 KiB <= 1.5 MiB`).
     st.lock().normal = State::QuietCounting { small_flushes: ACTIVE_SMALL_FLUSHES - 2 };
     run(&s4k);
     assert_eq!(st.lock().normal, State::QuietCounting { small_flushes: ACTIVE_SMALL_FLUSHES - 1 });
@@ -321,7 +321,7 @@ fn late_burst_return_after_small_active_drops_immediately_without_parking_in_ret
     let res = st.residency();
     assert_eq!(st.lost(), 0, "dropped late burst chunks must not increment lost()");
     assert_eq!(res.in_flight_bytes, 0);
-    assert_eq!(res.evictable_bytes, CHUNK, "evictable_bytes must stay at warm 128 KiB (<= 1 MiB)");
+    assert_eq!(res.evictable_bytes, CHUNK, "evictable_bytes must stay at warm 128 KiB (<= 1.5 MiB)");
     assert!(
         st.shared.returned.is_empty(),
         "late burst chunks must drop inside callback instead of queuing in returned",
@@ -348,7 +348,7 @@ fn small_active_preserves_warm_small_chunks_over_larger_active_and_late_returns(
     assert!(!active[0].recyclable, "larger 1 MiB active chunk must yield to warm 128 KiB chunk");
 
     // 2. `trim_active_free`: a 1 MiB chunk exceeds `SMALL_ACTIVE_CHUNK_MAX` (512 KiB) even
-    //    though 1 MiB == `ACTIVE_SMALL_KEEP_BYTES`, so both `free` and `active` drop it.
+    //    though 1 MiB < `ACTIVE_SMALL_KEEP_BYTES`, so both `free` and `active` drop it.
     let mut free_1m = vec![Chunk::dummy(&device, 1 << 20)];
     let mut active_1m = vec![Chunk::dummy(&device, 1 << 20)];
     trim_active_free(&mut free_1m, &mut active_1m, ACTIVE_SMALL_KEEP_BYTES, SMALL_ACTIVE_CHUNK_MAX, &mut retired);
@@ -357,33 +357,28 @@ fn small_active_preserves_warm_small_chunks_over_larger_active_and_late_returns(
     assert_eq!(retired.len(), 1);
     retired.clear();
 
-    // 3. `insert_free` in `SmallActive`: full `free = [256 KiB x 4]` (1 MiB) rejects `> 512 KiB`
-    //    burst chunks (1 MiB, 2 MiB) and an identical 5th 256 KiB chunk without evicting warm
+    // 3. `insert_free` in `SmallActive`: full `free = [256 KiB x 6]` (1.5 MiB) rejects `> 512 KiB`
+    //    burst chunks (1 MiB, 2 MiB) and an identical 7th 256 KiB chunk without evicting warm
     //    256 KiB chunks, while an active 512 KiB chunk can displace stale smaller chunks and a
-    //    returning 128 KiB chunk displaces a larger 512 KiB chunk.
-    let mut full = vec![
-        Chunk::dummy(&device, 256 << 10),
-        Chunk::dummy(&device, 256 << 10),
-        Chunk::dummy(&device, 256 << 10),
-        Chunk::dummy(&device, 256 << 10),
-    ];
+    //    returning 128 KiB chunk displaces a larger 512 KiB chunk once full at `3 × 512 KiB`.
+    let mut full: Vec<_> = (0..6).map(|_| Chunk::dummy(&device, 256 << 10)).collect();
     insert_free(&mut full, Chunk::dummy(&device, 1 << 20), State::SmallActive, &mut retired);
     insert_free(&mut full, Chunk::dummy(&device, 2 << 20), State::SmallActive, &mut retired);
     insert_free(&mut full, Chunk::dummy(&device, 256 << 10), State::SmallActive, &mut retired);
     assert_eq!(retired.len(), 3);
-    assert_eq!(full.len(), 4, "rejected burst and duplicate returns must not evict warm 256 KiB chunks");
+    assert_eq!(full.len(), 6, "rejected burst and duplicate returns must not evict warm 256 KiB chunks");
     assert!(full.iter().all(|c| c.buffer.size() == 256 << 10));
     retired.clear();
     insert_free(&mut full, Chunk::dummy(&device, 512 << 10), State::SmallActive, &mut retired);
-    assert_eq!(retired.len(), 3, "promoting to 512 KiB evicts 3 excess 256 KiB chunks, preserving 1 companion");
+    assert_eq!(retired.len(), 5, "promoting to 512 KiB evicts 5 excess 256 KiB chunks, preserving 1 companion");
     assert_eq!(full.len(), 2);
     assert_eq!(full.iter().map(|c| c.buffer.size()).sum::<u64>(), (512 << 10) + (256 << 10));
     retired.clear();
-    let mut pair_512 = vec![Chunk::dummy(&device, 512 << 10), Chunk::dummy(&device, 512 << 10)];
-    insert_free(&mut pair_512, Chunk::dummy(&device, CHUNK), State::SmallActive, &mut retired);
+    let mut triple_512: Vec<_> = (0..3).map(|_| Chunk::dummy(&device, 512 << 10)).collect();
+    insert_free(&mut triple_512, Chunk::dummy(&device, CHUNK), State::SmallActive, &mut retired);
     assert_eq!(retired.len(), 1);
     assert_eq!(retired[0].buffer.size(), 512 << 10, "smaller 128 KiB return evicts larger 512 KiB chunk");
-    assert_eq!(pair_512.iter().map(|c| c.buffer.size()).sum::<u64>(), (512 << 10) + CHUNK);
+    assert_eq!(triple_512.iter().map(|c| c.buffer.size()).sum::<u64>(), 2 * (512 << 10) + CHUNK);
 }
 
 /// 512-byte texture placement padding (`TEX_OFFSET_ALIGN`) between small `write_texture_rect`
@@ -429,7 +424,7 @@ fn texture_alignment_padding_does_not_falsely_reset_small_flush_counter() {
     );
 }
 
-/// A startup `2 × 1 MiB` burst settles down to `SmallActive` (`<= 1 MiB`, `2 × 128 KiB` for
+/// A startup `2 × 1 MiB` burst settles down to `SmallActive` (`<= 1.5 MiB`, `2 × 128 KiB` for
 /// steady 38 KiB frames and `2 × 512 KiB` for steady 512 KiB frames) with zero per-frame
 /// allocations, trims to `128 KiB` on idle `trim_oversized()`, and drops to `0` on full `trim()`.
 #[test]
@@ -479,7 +474,7 @@ fn startup_1mib_burst_settles_to_small_active_and_128k_idle_trim() {
     assert_eq!(st.lost(), 0);
     assert_eq!(crate::tests::kept_normal_bytes(&st), 0, "both 1 MiB startup chunks must drop");
 
-    // Steady double-buffered 38 KiB frames settle at 2 x 128 KiB = 256 KiB (<= 1 MiB) with 0 allocs.
+    // Steady double-buffered 38 KiB frames settle at 2 x 128 KiB = 256 KiB (<= 1.5 MiB) with 0 allocs.
     run_pair(&s38k);
     assert_eq!(crate::tests::kept_normal_bytes(&st), 2 * CHUNK);
     assert!(st.residency().allocated_bytes <= ACTIVE_SMALL_KEEP_BYTES);
@@ -496,10 +491,11 @@ fn startup_1mib_burst_settles_to_small_active_and_128k_idle_trim() {
     assert!(st.residency().allocated_bytes <= CHUNK);
 
     // Double-buffered 512 KiB frames displace the stale 128 KiB chunk and stay pooled at 1 MiB
-    // in `SmallActive` with 0 reallocs once warmed, then drop to 0 on idle `trim_oversized()`.
+    // (`2 × 512 KiB <= ACTIVE_SMALL_KEEP_BYTES`) in `SmallActive` with 0 reallocs once warmed,
+    // then drop to 0 on idle `trim_oversized()`.
     run_pair(&s512k);
     assert_eq!(st.lock().normal, State::SmallActive);
-    assert_eq!(crate::tests::kept_normal_bytes(&st), ACTIVE_SMALL_KEEP_BYTES);
+    assert_eq!(crate::tests::kept_normal_bytes(&st), 2 * SMALL_ACTIVE_CHUNK_MAX);
     let warm_512k = st.stats().chunks;
     for _ in 0..3 {
         run_pair(&s512k);
@@ -616,7 +612,7 @@ fn multi_mib_sustained_burst_scales_up_and_returns_to_256k_once_quiet() {
     assert!(st.residency().evictable_bytes >= 4 << 20);
 
     // 3. Return to quiet double-buffered 38 KiB frames: oversized evicts after 12 flushes and
-    //    normal settles to `SmallActive` (`2 × 128 KiB <= 1 MiB`) after `ACTIVE_SMALL_FLUSHES`.
+    //    normal settles to `SmallActive` (`2 × 128 KiB <= 1.5 MiB`) after `ACTIVE_SMALL_FLUSHES`.
     let run_pair = || {
         let mut a = device.create_command_encoder(&Default::default());
         st.write_buffer(&buf, 0, &s38k);
@@ -819,5 +815,109 @@ fn trim_oversized_drops_final_idle_chunk_when_shared_textures_enabled() {
     // Unified-memory shared-texture devices drop the final 128 KiB idle chunk to 0 B at rest.
     st.trim_oversized_for(true);
     assert_eq!(crate::tests::kept_normal_bytes(&st), 0);
+    assert_eq!(st.residency().allocated_bytes, 0);
+}
+
+/// In `SmallActive`, triple-buffered `512 KiB` uploads (`frameLatency = 2`, two frames in flight
+/// while recording a third) retain all three `512 KiB` chunks (`3 × 512 KiB = 1.5 MiB`) even when
+/// returned out of order, retire a 4th `512 KiB` chunk, and still trim back to `IDLE_KEEP_BYTES`
+/// on `SoftTrim` (`trim_oversized`) and `0` on `TrimAll` (`trim`).
+#[test]
+fn small_active_retains_three_512k_chunks_for_triple_buffering_and_trims_to_idle() {
+    let Some((device, queue)) = crate::tests::gpu() else { return };
+
+    // 1. Direct `insert_free`: three 512 KiB chunks returned out of order stay retained; a 4th retires.
+    let c0 = Chunk::dummy(&device, SMALL_ACTIVE_CHUNK_MAX);
+    let c1 = Chunk::dummy(&device, SMALL_ACTIVE_CHUNK_MAX);
+    let c2 = Chunk::dummy(&device, SMALL_ACTIVE_CHUNK_MAX);
+    let c3 = Chunk::dummy(&device, SMALL_ACTIVE_CHUNK_MAX);
+    let (id0, id1, id2, id3) = (
+        c0.buffer.clone(),
+        c1.buffer.clone(),
+        c2.buffer.clone(),
+        c3.buffer.clone(),
+    );
+    let mut free = Vec::new();
+    let mut retired = Vec::new();
+    for (idx, chunk) in [c2, c0, c1].into_iter().enumerate() {
+        insert_free(&mut free, chunk, State::SmallActive, &mut retired);
+        assert!(
+            retired.is_empty(),
+            "chunk {} must stay retained within ACTIVE_SMALL_KEEP_BYTES",
+            idx + 1,
+        );
+        assert_eq!(free.len(), idx + 1);
+    }
+    assert_eq!(free.iter().map(|c| c.buffer.size()).sum::<u64>(), ACTIVE_SMALL_KEEP_BYTES);
+    assert!(free.iter().any(|c| c.buffer == id0));
+    assert!(free.iter().any(|c| c.buffer == id1));
+    assert!(free.iter().any(|c| c.buffer == id2));
+
+    insert_free(&mut free, c3, State::SmallActive, &mut retired);
+    assert_eq!(retired.len(), 1, "4th 512 KiB chunk exceeds ACTIVE_SMALL_KEEP_BYTES");
+    assert!(retired[0].buffer == id3, "incoming 4th 512 KiB chunk must be retired without evicting warm chunks");
+    assert_eq!(free.len(), 3);
+    assert_eq!(free.iter().map(|c| c.buffer.size()).sum::<u64>(), ACTIVE_SMALL_KEEP_BYTES);
+
+    // 2. End-to-end `Staging` in `SmallActive`: three concurrent 512 KiB chunks stay pooled with 0
+    //    reallocations across repeated out-of-order submissions; a 4th concurrent chunk is retired.
+    let buf = device.create_buffer(&rune_gpu::BufferDescriptor {
+        label: Some("staging triple-buffer small active buf"),
+        size: SMALL_ACTIVE_CHUNK_MAX,
+        usage: rune_gpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let s512k = vec![0x5Au8; 512 << 10];
+    let s4k = vec![0x11u8; 4096];
+    let st = crate::Staging::new(&device, &queue);
+    st.trim_oversized();
+    assert_eq!(st.lock().normal, State::SmallActive);
+
+    let encode = |data: &[u8]| {
+        let mut enc = device.create_command_encoder(&Default::default());
+        st.write_buffer(&buf, 0, data);
+        st.flush(&mut enc);
+        enc.finish()
+    };
+
+    let [e0, e1, e2] = [encode(&s512k), encode(&s512k), encode(&s512k)];
+    assert_eq!(st.lock().normal, State::SmallActive);
+    queue.submit([e2, e0, e1]);
+    device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
+    assert_eq!(crate::tests::kept_normal_bytes(&st), ACTIVE_SMALL_KEEP_BYTES);
+    assert_eq!(st.lock().free.len(), 3);
+
+    let warm_chunks = st.stats().chunks;
+    for _ in 0..3 {
+        let [a, b, c] = [encode(&s512k), encode(&s512k), encode(&s512k)];
+        queue.submit([b, c, a]);
+        device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
+    }
+    assert_eq!(st.stats().chunks, warm_chunks, "triple-buffered 512 KiB frames stay pooled in SmallActive");
+    assert_eq!(crate::tests::kept_normal_bytes(&st), ACTIVE_SMALL_KEEP_BYTES);
+
+    let [a, b, c, d] = [encode(&s512k), encode(&s512k), encode(&s512k), encode(&s512k)];
+    queue.submit([d, a, c, b]);
+    device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
+    assert_eq!(st.stats().chunks, warm_chunks + 1);
+    assert_eq!(crate::tests::kept_normal_bytes(&st), ACTIVE_SMALL_KEEP_BYTES);
+    assert_eq!(st.lock().free.len(), 3, "4th returned 512 KiB chunk must be retired in SmallActive");
+
+    // 3. `SoftTrim` (`trim_oversized`) drops drained and returned 512 KiB chunks back to at most
+    //    `IDLE_KEEP_BYTES`, and `TrimAll` (`trim`) drops all remaining chunks to 0.
+    st.trim_oversized();
+    assert_eq!(st.lock().normal, State::SmallActive);
+    assert_eq!(crate::tests::kept_normal_bytes(&st), 0);
+
+    let [a, b, c, small] = [encode(&s512k), encode(&s512k), encode(&s512k), encode(&s4k)];
+    queue.submit([a, b, c, small]);
+    device.poll(rune_gpu::PollType::wait_indefinitely()).unwrap();
+    st.trim_oversized();
+    assert_eq!(st.lock().normal, State::SmallActive);
+    assert_eq!(crate::tests::kept_normal_bytes(&st), IDLE_KEEP_BYTES);
+    assert_eq!(st.residency().allocated_bytes, IDLE_KEEP_BYTES);
+
+    st.trim();
+    assert_eq!(st.lock().normal, State::SmallActive);
     assert_eq!(st.residency().allocated_bytes, 0);
 }
