@@ -120,6 +120,7 @@ pub(crate) use flat_core_stub::*;
         target_os = "android",
         target_os = "linux",
         target_os = "macos",
+        target_os = "windows",
         all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")),
     ),
     any(feature = "uber-shaders", test),

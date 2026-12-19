@@ -712,11 +712,23 @@ impl Dx12Device {
     ) -> (Dx12PipelineCache, bool) {
         Dx12PipelineCache::new(
             &self.raw,
+            self.key,
             self.pipeline_cache_identity(),
             self.supports_pipeline_library,
             initial_data,
             label,
         )
+    }
+
+    fn check_pipeline_cache_device(&self, cache: Option<&Dx12PipelineCache>) -> Result<(), Dx12Error> {
+        if let Some(cache) = cache
+            && cache.device_key() != self.key
+        {
+            return Err(Dx12Error::InvalidArgument(
+                "cross-device DX12 pipeline cache".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn create_render_pipeline(
@@ -731,6 +743,7 @@ impl Dx12Device {
         desc: &Dx12RenderPipelineDescriptor<'_>,
         cache: Option<&Dx12PipelineCache>,
     ) -> Result<Dx12RenderPipeline, Dx12Error> {
+        self.check_pipeline_cache_device(cache)?;
         Dx12RenderPipeline::new_with_cache(&self.raw, desc, cache)
     }
 
@@ -746,6 +759,7 @@ impl Dx12Device {
         desc: &Dx12ComputePipelineDescriptor<'_>,
         cache: Option<&Dx12PipelineCache>,
     ) -> Result<Dx12ComputePipeline, Dx12Error> {
+        self.check_pipeline_cache_device(cache)?;
         Dx12ComputePipeline::new_with_cache(&self.raw, desc, cache)
     }
 

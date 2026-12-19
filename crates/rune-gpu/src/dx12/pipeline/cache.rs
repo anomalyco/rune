@@ -68,6 +68,9 @@ pub const DX12_PIPELINE_CACHE_FORMAT_VERSION: u32 = 1;
 pub const DX12_PIPELINE_CACHE_HEADER_LEN: usize = 8 + (4 * 6) + 32 + 32 + 8 + 32;
 
 /// Hard upper bound on a single serialized `ID3D12PipelineLibrary` payload (64 MiB).
+///
+/// Direct callers can serialize up to 64 MiB; `rune-render-core`'s `vulkan_cache` enforces a
+/// tighter 16 MiB on-disk cap (`MAX_CACHE_BYTES`) and removes stale files above that limit.
 pub const MAX_PIPELINE_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 /// UTF-16 length of a deterministic pipeline name: `"rune_"` (5) + 32 hex chars + NUL (1).
@@ -321,6 +324,7 @@ struct LibraryState {
 
 /// Corruption-safe DX12 pipeline library cache (`ID3D12PipelineLibrary`).
 pub struct Dx12PipelineCache {
+    device_key: types::DeviceKey,
     identity: PipelineCacheIdentity,
     /// Serializes `Load*Pipeline`, `StorePipeline`, `GetSerializedSize`, and `Serialize` because
     /// D3D12 requires caller synchronization when threads load the same PSO concurrently, and
@@ -353,6 +357,7 @@ impl Dx12PipelineCache {
     /// falls back cleanly to an empty library when supported, or to an inert cache otherwise.
     pub(crate) fn new(
         device: &ID3D12Device,
+        device_key: types::DeviceKey,
         identity: PipelineCacheIdentity,
         supports_pipeline_library: bool,
         initial_data: Option<&[u8]>,
@@ -361,6 +366,7 @@ impl Dx12PipelineCache {
         if !supports_pipeline_library {
             return (
                 Self {
+                    device_key,
                     identity,
                     inner: None,
                 },
@@ -370,6 +376,7 @@ impl Dx12PipelineCache {
         let Ok(dev1) = device.cast::<ID3D12Device1>() else {
             return (
                 Self {
+                    device_key,
                     identity,
                     inner: None,
                 },
@@ -396,6 +403,7 @@ impl Dx12PipelineCache {
                             };
                             return (
                                 Self {
+                                    device_key,
                                     identity,
                                     inner: Some(Mutex::new(state)),
                                 },
@@ -409,6 +417,7 @@ impl Dx12PipelineCache {
                         if is_library_fatal_or_unsupported(hr) {
                             return (
                                 Self {
+                                    device_key,
                                     identity,
                                     inner: None,
                                 },
@@ -436,7 +445,30 @@ impl Dx12PipelineCache {
                     has_stored: false,
                 })
             });
-        (Self { identity, inner }, rejected)
+        (
+            Self {
+                device_key,
+                identity,
+                inner,
+            },
+            rejected,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inert(device_key: types::DeviceKey, identity: PipelineCacheIdentity) -> Self {
+        Self {
+            device_key,
+            identity,
+            inner: None,
+        }
+    }
+
+    /// Returns the owning DX12 device's unique key for same-device validation.
+    #[inline]
+    #[must_use]
+    pub const fn device_key(&self) -> types::DeviceKey {
+        self.device_key
     }
 
     /// Returns `true` when this cache wraps a live `ID3D12PipelineLibrary`.
@@ -494,22 +526,31 @@ impl Dx12PipelineCache {
         }
     }
 
-    /// Serializes the library wrapped in a `RUNEDXC1` envelope, or returns `None` when the cache
-    /// is inert, empty, exceeds [`MAX_PIPELINE_CACHE_BYTES`], or serialization fails.
+    /// Serializes the library wrapped in a `RUNEDXC1` envelope.
     ///
-    /// When loaded from disk with zero newly stored pipelines, returns the re-wrapped immutable
-    /// initial payload directly without calling `ID3D12PipelineLibrary::Serialize`.
+    /// - When loaded from disk with zero newly stored pipelines, returns the re-wrapped immutable
+    ///   initial payload directly without calling `ID3D12PipelineLibrary::Serialize`.
+    /// - When the library is live and empty (no initial payload and no stored pipelines, or
+    ///   `GetSerializedSize() == 0`), returns `Some(Vec::new())` so callers such as `vulkan_cache`
+    ///   record `SyncOutcome::Cleared` instead of retrying `SyncOutcome::Failed` on every flush.
+    /// - Returns `None` when the cache is inert, exceeds [`MAX_PIPELINE_CACHE_BYTES`], or
+    ///   serialization fails.
     #[must_use]
     pub fn get_data(&self) -> Option<Vec<u8>> {
         let inner = self.inner.as_ref()?;
         let state = inner.lock().unwrap_or_else(|e| e.into_inner());
         if !state.has_stored {
-            let backing = state.backing.as_ref()?;
+            let Some(backing) = state.backing.as_ref() else {
+                return Some(Vec::new());
+            };
             return encode_cache_blob(&self.identity, backing.as_slice());
         }
         // SAFETY: `state.raw` is a live `ID3D12PipelineLibrary` serialized by `self.inner`.
         let size = unsafe { state.raw.GetSerializedSize() };
-        if size == 0 || size > MAX_PIPELINE_CACHE_BYTES {
+        if size == 0 {
+            return Some(Vec::new());
+        }
+        if size > MAX_PIPELINE_CACHE_BYTES {
             return None;
         }
         let total = DX12_PIPELINE_CACHE_HEADER_LEN.checked_add(size)?;

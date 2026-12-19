@@ -3,10 +3,12 @@
 
 use super::{
     AlignedBlob, CacheHeaderError, DX12_PIPELINE_CACHE_FORMAT_VERSION,
-    DX12_PIPELINE_CACHE_HEADER_LEN, DX12_PIPELINE_CACHE_MAGIC, MAX_PIPELINE_CACHE_BYTES,
-    PSO_NAME_LEN, PipelineCacheIdentity, decode_cache_blob, encode_cache_blob, format_pso_name,
-    hash_compute_pso, hash_graphics_pso, is_library_fatal_or_unsupported,
+    DX12_PIPELINE_CACHE_HEADER_LEN, DX12_PIPELINE_CACHE_MAGIC, Dx12PipelineCache,
+    MAX_PIPELINE_CACHE_BYTES, PSO_NAME_LEN, PipelineCacheIdentity, decode_cache_blob,
+    encode_cache_blob, format_pso_name, hash_compute_pso, hash_graphics_pso,
+    is_library_fatal_or_unsupported,
 };
+use crate::types::DeviceKey;
 use crate::win_com::HResult;
 use crate::win_com::d3d12::{
     D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_ERROR_ADAPTER_NOT_FOUND,
@@ -292,4 +294,15 @@ fn pso_name_format_and_hashing_are_deterministic_and_sensitive() {
         )
     };
     assert_ne!(cmp_a, gfx_empty);
+}
+
+#[test]
+fn inert_cache_preserves_device_key_and_returns_none() {
+    let dev_a = DeviceKey::next();
+    let dev_b = DeviceKey::next();
+    let cache = Dx12PipelineCache::inert(dev_a, sample_identity());
+    assert_eq!(cache.device_key(), dev_a);
+    assert_ne!(cache.device_key(), dev_b);
+    assert!(!cache.is_valid());
+    assert!(cache.get_data().is_none());
 }

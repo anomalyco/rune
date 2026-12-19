@@ -398,10 +398,10 @@ fn invalidate_prewarm_for_pipeline_cache() {
 /// Call with `false` before [`prewarm_gpu`], [`crate::warm_gpu`], [`crate::warm_gpu_cache`],
 /// or [`crate::App::run`] (or use [`crate::App::pipeline_cache`]) to disable persistent Vulkan
 /// pipeline caching process-wide. Explicit `RUNE_PIPELINE_CACHE=on` / `RUNE_PIPELINE_CACHE=off`
-/// overrides this setting. On Android, Linux, and macOS (when not overridden by
+/// overrides this setting. On Android, Linux, macOS, and Windows (when not overridden by
 /// `RUNE_PIPELINE_CACHE`), changing the flag restarts or discards any prewarmed or parked GPU
 /// built under the previous setting; live devices keep their current cache state. Ignored on
-/// Windows, backends without `wgpu::Features::PIPELINE_CACHE`, and the web.
+/// backends without `wgpu::Features::PIPELINE_CACHE` (such as WARP) and the web.
 ///
 /// # Example
 ///

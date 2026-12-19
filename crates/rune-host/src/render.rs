@@ -235,7 +235,7 @@ pub use layers::scroll_fade_blur::{
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
 pub use rune_render_core::uber_shader_identity;
-#[cfg(any(target_os = "android", target_os = "linux"))]
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "windows"))]
 #[allow(unused_imports)]
 #[doc(hidden)] pub use rune_render_core::vulkan_shader_fingerprint;
 #[cfg(target_arch = "wasm32")]
