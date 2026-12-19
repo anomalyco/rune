@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use super::text::{TextMime, decode_drop_text};
 #[doc(hidden)] pub use super::text::MAX_TEXT_DROP_BYTES;
 #[doc(hidden)] pub use super::types::{
-    DND_ACTION_ASK, DND_ACTION_COPY, DND_ACTION_MOVE, DND_ACTION_NONE, HoverPayload,
+    DND_ACTION_ASK, DND_ACTION_COPY, DND_ACTION_MOVE, DND_ACTION_NONE, DropInterest, HoverPayload,
     MAX_URI_LIST_BYTES, OfferId, OfferInfo, OfferSet, ReadKind, ReadPhase, SelectedAction,
     SurfaceId, URI_LIST_MIME, WindowMap, WindowToken, drag_operations_from_wayland_mask,
     wayland_actions_from_feedback, wayland_bit_from_operation,
@@ -247,6 +247,33 @@ fn tear_down_active(effects: &mut Effects<Effect>, old: State, emit_leave: bool)
             }
             effects.push(Effect::DestroyOffer(active.offer));
             effects.push(Effect::Flush);
+        }
+    }
+}
+
+/// Routes `wl_data_device.enter` into [`Event::Enter`] or [`Event::EnterForeign`].
+///
+/// Unregistered surfaces, and unmuted registered surfaces whose [`DropInterest`] does not match
+/// the offer (such as a pure `text/uri-list` drag entering a text-only window, or any drag
+/// entering a drag-out-only window or a window in its teardown grace period), route to
+/// [`Event::EnterForeign`] so Rune never sends `accept` or `set_actions` on the offer.
+#[doc(hidden)] pub fn route_enter(
+    serial: u32,
+    surface: SurfaceId,
+    pos: (f32, f32),
+    registered: Option<(WindowToken, DropInterest)>,
+    muted: bool,
+    offer: Option<OfferInfo>,
+) -> Event {
+    match registered {
+        None => Event::EnterForeign { offer: offer.map(|o| o.id) },
+        Some((token, interest)) => {
+            if !muted && offer.as_ref().is_some_and(|o| !interest.accepts_offer(o)) {
+                Event::EnterForeign { offer: offer.map(|o| o.id) }
+            } else {
+                let (x, y) = pos;
+                Event::Enter { serial, surface, target: (!muted).then_some(token), x, y, offer }
+            }
         }
     }
 }

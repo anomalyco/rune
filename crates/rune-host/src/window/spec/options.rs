@@ -58,6 +58,7 @@ pub fn wrap_send_window_pointer(
     #[doc(hidden)] pub whole_frames: bool,
     #[doc(hidden)] pub rest_after: Option<std::time::Duration>,
     #[doc(hidden)] pub blur_policy: Option<crate::BlurPolicy>,
+    #[doc(hidden)] pub text_drag_and_drop: Option<bool>,
     #[doc(hidden)] pub on_window_pointer: Option<WindowPointerHook>,
 }
 
@@ -185,6 +186,12 @@ impl WindowOptions {
     #[doc(hidden)] pub fn set_blur_policy_override(&mut self, policy: Option<crate::BlurPolicy>) {
         if let Some(policy) = policy { self.extra_mut().blur_policy = Some(policy); } else if let Some(extra) = self.extra.as_mut() { extra.blur_policy = None; }
     }
+    /// Overrides [`App::text_drag_and_drop`](crate::App::text_drag_and_drop) for this window (default
+    /// `true`). When `false`, text fields do not drag selections, accept text drops, or bind `wl_data_device`.
+    pub fn text_drag_and_drop(mut self, on: bool) -> Self { self.extra_mut().text_drag_and_drop = Some(on); self }
+    #[doc(hidden)] pub fn text_drag_and_drop_override(&self) -> Option<bool> { self.extra.as_ref().and_then(|e| e.text_drag_and_drop) }
+    #[doc(hidden)] pub fn set_text_drag_and_drop_override(&mut self, on: Option<bool>) { if let Some(on) = on { self.extra_mut().text_drag_and_drop = Some(on); } else if let Some(extra) = self.extra.as_mut() { extra.text_drag_and_drop = None; } }
+    #[doc(hidden)] pub fn copy_runtime_overrides(&mut self, from: &Self) { self.set_blur_policy_override(from.blur_policy_override()); self.set_text_drag_and_drop_override(from.text_drag_and_drop_override()); }
     /// Refuses synthetic `--inspect-socket` `input` and `action` calls for this window while
     /// keeping read-only inspection (`tree`, `tree.diff`, `find`, `snap`) available.
     pub fn inspect_deny_input(mut self, deny: bool) -> Self { self.extra_mut().inspect_deny_input = deny; self }
@@ -225,7 +232,7 @@ impl WindowOptions {
         if let Some(e) = extra.resize_edges.take() { *edges = e; }
         let rest_after = extra.rest_after.take();
         tr.merge_from(std::mem::take(&mut extra.transient));
-        if !extra.inspect_deny_input && !extra.whole_frames && extra.on_window_pointer.is_none() && extra.blur_policy.is_none() { self.extra = None; }
+        if !extra.inspect_deny_input && !extra.whole_frames && extra.on_window_pointer.is_none() && extra.blur_policy.is_none() && extra.text_drag_and_drop.is_none() { self.extra = None; }
         rest_after
     }
 

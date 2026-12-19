@@ -134,7 +134,9 @@ impl Instance {
                 incompatible_surface_backends: Backends::empty(),
             }));
         }
-        let Some(dev) = super::preferred(super::devices(), options.power_preference) else {
+        let devices = super::devices();
+        let defer_intel_on_macos_26 = devices.len() > 1 && super::defer_intel_on_macos_26();
+        let Some(dev) = super::preferred(devices, options.power_preference, defer_intel_on_macos_26) else {
             return ready(Err(RequestAdapterError::NotFound {
                 active_backends: Backends::METAL,
                 requested_backends: Backends::METAL,

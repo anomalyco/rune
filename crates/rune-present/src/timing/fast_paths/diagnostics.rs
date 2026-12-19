@@ -20,11 +20,15 @@ pub enum PaintKeepMissReason {
     MotionActive = 12,
     CacheEvicted = 13,
     Other = 14,
+    LiveBinding = 15,
+    LiftedAncestor = 16,
+    NoPrevKey = 17,
+    KeepDisabled = 18,
 }
 
 impl PaintKeepMissReason {
     /// Total number of distinct [`PaintKeepMissReason`] variants.
-    pub const COUNT: usize = 15;
+    pub const COUNT: usize = 19;
 
     /// All [`PaintKeepMissReason`] variants in discriminant order.
     pub const ALL: [Self; Self::COUNT] = [
@@ -43,6 +47,10 @@ impl PaintKeepMissReason {
         Self::MotionActive,
         Self::CacheEvicted,
         Self::Other,
+        Self::LiveBinding,
+        Self::LiftedAncestor,
+        Self::NoPrevKey,
+        Self::KeepDisabled,
     ];
 
     /// Stable snake_case identifier for diagnostics and telemetry exports.
@@ -63,6 +71,10 @@ impl PaintKeepMissReason {
             Self::MotionActive => "motion_active",
             Self::CacheEvicted => "cache_evicted",
             Self::Other => "other",
+            Self::LiveBinding => "live_binding",
+            Self::LiftedAncestor => "lifted_ancestor",
+            Self::NoPrevKey => "no_prev_key",
+            Self::KeepDisabled => "keep_disabled",
         }
     }
 }

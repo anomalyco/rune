@@ -12,6 +12,7 @@ mod geometry;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use geometry::occluder_opaque_box;
 pub use geometry::{candidate_bounds, occluder_opaque_box_max_area};
+pub(crate) use geometry::all_instance_floats_finite;
 pub(super) use geometry::patched_slot_preserves_unoccluded_empty;
 use geometry::{collect_slot0_occluders, find_occluder, insert_occluder, record_backdrop_blur};
 
@@ -454,7 +455,7 @@ impl Occlusion {
         }
 
         let inst = &instances[i];
-        match inst.kind() {
+        let kind = match inst.kind() {
             Some(Kind::LayerEnd) => {
                 st.occ_len = 0;
                 st.blur_len = 0;
@@ -502,7 +503,7 @@ impl Occlusion {
             }
             None => return false,
             Some(
-                Kind::Rect
+                k @ (Kind::Rect
                 | Kind::Shadow
                 | Kind::Glyph
                 | Kind::Inset
@@ -511,9 +512,9 @@ impl Occlusion {
                 | Kind::Triangle
                 | Kind::Image
                 | Kind::Dashed
-                | Kind::Radial,
-            ) => {}
-        }
+                | Kind::Radial),
+            ) => k,
+        };
 
         if st.occ_len > 0
             && let Some(bounds) = candidate_bounds(inst)
@@ -527,7 +528,9 @@ impl Occlusion {
             self.culled_count += 1;
         }
 
-        if let Some(opaque) = occluder_opaque_box_max_area(inst) {
+        if kind == Kind::Rect
+            && let Some(opaque) = occluder_opaque_box_max_area(inst)
+        {
             if i > 0 {
                 st.any_occ = true;
             }

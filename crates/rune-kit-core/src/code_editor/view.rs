@@ -351,6 +351,8 @@ impl CodeEditor {
             .w_full()
             .min_h(min_inner)
             .reveal_caret_on_focus(self.reveal_caret_on_focus)
+            .drag_selection(self.drag_selection)
+            .accepts_text_drop(self.accepts_text_drop)
             .indent_with_tab(self.indent_with_tab)
             .spellcheck(self.spellcheck)
             .text_substitutions(rune::TextSubstitutions::NONE)

@@ -28,6 +28,10 @@ mod raster;
 mod raster_web;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod sandbox;
+// Generated file also holds `GUEST_SOURCE_SHA256` checked only by `wasm_hash_tests`.
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
+#[allow(dead_code)]
+mod wasm_hash;
 #[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
 mod web_assets;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]

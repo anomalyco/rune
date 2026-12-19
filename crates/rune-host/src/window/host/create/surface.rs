@@ -282,13 +282,21 @@ impl Host {
             let renderer = build_renderer(gpu, &config, prewarmed, &params, false)?;
             Ok((config, renderer))
         };
+        #[cfg(target_os = "macos")]
+        let cpu_first = self.effective_cpu_first();
         let replaced: Result<_, ReattachError> = match mode {
-            crate::gpu::fallback::GpuMode::Hardware => match Gpu::for_surface_setup(
-                features,
-                transparent,
-                make_surface,
-                &setup_surface,
-            ) {
+            crate::gpu::fallback::GpuMode::Hardware => match {
+                #[cfg(target_os = "macos")]
+                {
+                    crate::window::macos::with_intel_deferral(cpu_first, || {
+                        Gpu::for_surface_setup(features, transparent, make_surface, &setup_surface)
+                    })
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    Gpu::for_surface_setup(features, transparent, make_surface, &setup_surface)
+                }
+            } {
                 Ok((gpu, surface, (config, renderer))) => {
                     #[cfg(target_os = "windows")]
                     if should_fallback_reattach_to_warp_hwnd(

@@ -17,18 +17,20 @@ enum InscribedTrim {
 /// under `Blend::SourceOver`, or `None` if `inst` cannot safely act as an occluder.
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn occluder_opaque_box(inst: &Instance) -> Option<[f32; 4]> {
-    occluder_opaque_box_with(inst, InscribedTrim::Both)
+    let outer = validate_occluder_outer(inst)?;
+    occluder_opaque_box_trimmed(inst, outer, InscribedTrim::Both)
 }
 
 /// Returns the larger-area conservative axis-trimmed opaque core `[x0, y0, x1, y1]`
 /// (full-width vertical trim vs full-height horizontal trim) so rounded bottom sheets and dialogs
 /// keep their full horizontal interior clear of rounded corner insets.
 pub fn occluder_opaque_box_max_area(inst: &Instance) -> Option<[f32; 4]> {
+    let outer = validate_occluder_outer(inst)?;
     if inst.radii == [0.0; 4] {
-        return occluder_opaque_box_with(inst, InscribedTrim::Both);
+        return occluder_opaque_box_trimmed(inst, outer, InscribedTrim::Both);
     }
-    let v = occluder_opaque_box_with(inst, InscribedTrim::Vertical);
-    let h = occluder_opaque_box_with(inst, InscribedTrim::Horizontal);
+    let v = occluder_opaque_box_trimmed(inst, outer, InscribedTrim::Vertical);
+    let h = occluder_opaque_box_trimmed(inst, outer, InscribedTrim::Horizontal);
     match (v, h) {
         (Some(vb), Some(hb)) => {
             let va = (vb[2] - vb[0]) * (vb[3] - vb[1]);
@@ -40,31 +42,19 @@ pub fn occluder_opaque_box_max_area(inst: &Instance) -> Option<[f32; 4]> {
     }
 }
 
-fn occluder_opaque_box_with(inst: &Instance, trim: InscribedTrim) -> Option<[f32; 4]> {
-    if inst.kind() != Some(Kind::Rect) || inst.fade != [0; 4] {
-        return None;
-    }
-    if !all_finite(inst.rect)
-        || !all_finite(inst.radii)
-        || !all_finite(inst.fill)
-        || !all_finite(inst.border)
-        || !all_finite(inst.params)
-        || !all_finite(inst.uv)
-        || !all_finite(inst.clip)
-    {
-        return None;
-    }
+#[inline]
+fn validate_occluder_outer(inst: &Instance) -> Option<[f32; 4]> {
+    let [rx, ry, rw, rh] = inst.rect;
     // Exact unit alpha: `< 1.0` blends with dst; `> 1.0` produces negative `1.0 - src.a` on
     // unclamped floating-point layer targets (`Rgba16Float`).
-    if inst.fill[3] != 1.0 {
-        return None;
-    }
-    // Exact zero soft edge: `> 0.0` feathers edges; `< 0.0` shrinks `base_vs`'s quad expansion.
-    if inst.params[2] != 0.0 {
-        return None;
-    }
-    let [rx, ry, rw, rh] = inst.rect;
-    if !(rw > 0.0 && rh > 0.0) {
+    if inst.kind() != Some(Kind::Rect)
+        || inst.fill[3] != 1.0
+        || !(rw > 0.0 && rh > 0.0 && rw * rh >= MIN_OCCLUDER_AREA)
+        || inst.fade != [0; 4]
+        // Exact zero soft edge: `> 0.0` feathers edges; `< 0.0` shrinks `base_vs`'s quad expansion.
+        || inst.params[2] != 0.0
+        || !all_instance_floats_finite(inst)
+    {
         return None;
     }
     let outer = [rx, ry, rx + rw, ry + rh];
@@ -75,7 +65,14 @@ fn occluder_opaque_box_with(inst: &Instance, trim: InscribedTrim) -> Option<[f32
     if inst.uv[2] < 0.0 || (inst.uv[2] == 0.0 && inst.uv[3] < 0.0) {
         return None;
     }
+    Some(outer)
+}
 
+fn occluder_opaque_box_trimmed(
+    inst: &Instance,
+    outer: [f32; 4],
+    trim: InscribedTrim,
+) -> Option<[f32; 4]> {
     let bw = inst.params[0];
     let box_inner = if bw <= 0.0 {
         if inst.uv != [0.0; 4] {
@@ -295,6 +292,32 @@ pub(super) fn insert_occluder(
 }
 
 #[inline]
+fn non_finite_mask4(v: [f32; 4]) -> u32 {
+    const EXP: u32 = 0x7F80_0000;
+    const INC: u32 = 0x0080_0000;
+    (v[0].to_bits() & EXP).wrapping_add(INC)
+        | (v[1].to_bits() & EXP).wrapping_add(INC)
+        | (v[2].to_bits() & EXP).wrapping_add(INC)
+        | (v[3].to_bits() & EXP).wrapping_add(INC)
+}
+
+/// Returns `true` iff all 28 `f32` lanes across [`Instance`]'s seven `[f32; 4]` fields are finite
+/// (neither `±inf` nor `NaN`), using branchless IEEE-754 exponent checks with zero `unsafe`.
+///
+/// `Instance::fade` is `[u32; 4]` and is intentionally excluded.
+#[inline]
+pub(crate) fn all_instance_floats_finite(inst: &Instance) -> bool {
+    let bad = non_finite_mask4(inst.rect)
+        | non_finite_mask4(inst.radii)
+        | non_finite_mask4(inst.fill)
+        | non_finite_mask4(inst.border)
+        | non_finite_mask4(inst.params)
+        | non_finite_mask4(inst.uv)
+        | non_finite_mask4(inst.clip);
+    (bad & 0x8000_0000) == 0
+}
+
+#[inline]
 fn all_finite(v: [f32; 4]) -> bool {
     v[0].is_finite() && v[1].is_finite() && v[2].is_finite() && v[3].is_finite()
 }
@@ -436,4 +459,97 @@ pub(in crate::upload) fn patched_slot_preserves_unoccluded_empty(
         return false;
     };
     index == 0 || new_kind != Kind::Rect || occluder_opaque_box_max_area(new).is_none()
+}
+
+#[cfg(test)]
+mod tests {
+    use bytemuck::Zeroable;
+
+    use super::{all_instance_floats_finite, occluder_opaque_box_max_area};
+    use crate::{Instance, KIND_GLYPH, KIND_RECT, NO_CLIP};
+
+    fn base_rect(x: f32, y: f32, w: f32, h: f32) -> Instance {
+        Instance {
+            rect: [x, y, w, h],
+            fill: [1.0, 1.0, 1.0, 1.0],
+            params: [0.0, KIND_RECT, 0.0, 0.0],
+            clip: NO_CLIP,
+            ..Zeroable::zeroed()
+        }
+    }
+
+    #[test]
+    fn all_instance_floats_finite_matches_scalar_is_finite() {
+        let samples = [
+            0.0_f32,
+            -0.0,
+            f32::MAX,
+            f32::MIN_POSITIVE,
+            1e-40_f32,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            f32::from_bits(0x7F80_0001),
+        ];
+        let base = Instance { fade: [u32::MAX; 4], ..Zeroable::zeroed() };
+        assert!(all_instance_floats_finite(&base));
+
+        for val in samples {
+            let expected = val.is_finite();
+            for field in 0..7 {
+                for lane in 0..4 {
+                    let mut inst = base;
+                    match field {
+                        0 => inst.rect[lane] = val,
+                        1 => inst.radii[lane] = val,
+                        2 => inst.fill[lane] = val,
+                        3 => inst.border[lane] = val,
+                        4 => inst.params[lane] = val,
+                        5 => inst.uv[lane] = val,
+                        _ => inst.clip[lane] = val,
+                    }
+                    assert_eq!(
+                        all_instance_floats_finite(&inst),
+                        expected,
+                        "field={field} lane={lane} bits={:#010x}",
+                        val.to_bits(),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn occluder_opaque_box_max_area_handles_borderline_and_nan_rects() {
+        assert_eq!(occluder_opaque_box_max_area(&base_rect(0.0, 0.0, 64.0, 64.0)), None);
+        assert_eq!(occluder_opaque_box_max_area(&base_rect(0.0, 0.0, 63.0, 65.0)), None);
+        assert_eq!(
+            occluder_opaque_box_max_area(&base_rect(0.0, 0.0, 66.0, 66.0)),
+            Some([1.0, 1.0, 65.0, 65.0]),
+        );
+        assert_eq!(
+            occluder_opaque_box_max_area(&base_rect(999_934.0, 0.0, 66.0, 66.0)),
+            Some([999_935.0, 1.0, 999_999.0, 65.0]),
+        );
+        for bad in [
+            base_rect(0.0, 0.0, f32::NAN, 100.0),
+            base_rect(0.0, 0.0, 100.0, f32::NAN),
+            base_rect(f32::NAN, 0.0, 100.0, 100.0),
+            base_rect(0.0, 0.0, -100.0, 100.0),
+            base_rect(0.0, 0.0, 0.0, 100.0),
+            base_rect(0.0, 0.0, f32::INFINITY, 100.0),
+            Instance { fill: [1.0, 1.0, 1.0, 0.99], ..base_rect(0.0, 0.0, 100.0, 100.0) },
+            Instance { fill: [1.0, 1.0, 1.0, f32::NAN], ..base_rect(0.0, 0.0, 100.0, 100.0) },
+            Instance { params: [0.0, KIND_GLYPH, 0.0, 0.0], ..base_rect(0.0, 0.0, 100.0, 100.0) },
+            Instance {
+                radii: [8.0; 4],
+                border: [f32::NAN, 0.0, 0.0, 0.0],
+                ..base_rect(0.0, 0.0, 200.0, 200.0)
+            },
+        ] {
+            assert_eq!(occluder_opaque_box_max_area(&bad), None);
+        }
+        let wide_rounded = Instance { radii: [20.0; 4], ..base_rect(0.0, 0.0, 300.0, 120.0) };
+        assert_eq!(occluder_opaque_box_max_area(&wide_rounded), Some([21.0, 1.0, 279.0, 119.0]));
+    }
 }

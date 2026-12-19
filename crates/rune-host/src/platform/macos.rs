@@ -66,7 +66,7 @@ mod presentation;
 #[doc(hidden)] pub use surface::layer_occluded;
 #[doc(hidden)] pub use surface::{
     PresumeShown, apply_wide_color_layer, disable_layer_actions, flush_launch_transaction,
-    flush_present_transaction, has_metal_device, launching, pin_contents, pin_contents_top_left,
+    flush_present_transaction, has_metal_device, has_metal_device_for, launching, pin_contents, pin_contents_top_left,
     present_with_transaction, set_contents_gravity, set_drawable_size, set_layer_contents_gravity,
     surface_occluded, sync_contents_scale, window_occluded,
 };

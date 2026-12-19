@@ -17,6 +17,7 @@ rune-highlights = { workspace = true, optional = true }
 rune-markdown = { workspace = true, optional = true }
 rune-mermaid = { workspace = true, optional = true }
 rune-motion = { workspace = true }
+rune-sha = { workspace = true, default-features = false, optional = true }
 # Search's accent folding (`search`): NFD decomposition (shared with `rune-text`).
 rune-unicode = { workspace = true }
 
@@ -108,6 +109,7 @@ math = [
     "markdown",
     "dep:rune-deflate",
     "dep:rune-font",
+    "dep:rune-sha",
     "dep:rune-svg",
     "dep:wasmi",
     "dep:js-sys",

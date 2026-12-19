@@ -464,6 +464,12 @@ impl Backing {
         not(any(target_os = "macos", target_os = "ios", target_os = "android"))
     ))]
     #[doc(hidden)] pub wayland_globals: Option<crate::platform::layer_shell::SharedGlobalsHandle>,
+    /// Last `SyncKey` whose `DropInterest` was synced to this overlay's Wayland layer surface.
+    #[cfg(all(
+        unix,
+        not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+    ))]
+    #[doc(hidden)] pub layer_drop_sync: Option<crate::platform::wayland::drop::binding::SyncKey>,
     #[doc(hidden)] pub surface: surface::Surface,
     /// `OverlaySpec::release_gpu_when_hidden` or `release_gpu_after`.
     #[doc(hidden)] pub release: Release,

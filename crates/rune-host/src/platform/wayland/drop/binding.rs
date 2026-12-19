@@ -16,12 +16,14 @@ use crate::time::Instant;
 #[doc(hidden)] pub const TEARDOWN_GRACE: Duration = Duration::from_millis(500);
 
 /// Snapshot key gating `RuntimeCore::has_drop_targets()` / `has_drag_out()` scans: an unchanged
-/// `(commit_generation, active_modal, active_drag)` means live drop/drag-out targets have not changed.
+/// `(commit_generation, active_modal, active_drag, text_drag_and_drop)` means live drop/drag-out
+/// targets have not changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)] pub struct SyncKey {
     #[doc(hidden)] pub commit: u64,
     #[doc(hidden)] pub modal: Option<usize>,
     #[doc(hidden)] pub active_drag: bool,
+    #[doc(hidden)] pub text_drag_and_drop: bool,
 }
 
 /// Per-window lazy binding mode for Wayland `wl_data_device`.

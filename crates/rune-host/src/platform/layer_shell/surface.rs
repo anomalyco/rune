@@ -23,18 +23,19 @@ impl LayerSurface {
     /// Wayland, the compositor lacks layer-shell, or the display connection fails.
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn new(display: RawDisplayHandle, namespace: &str, at: Placement, interactive: bool, options: &OverlayOptions, output_id: Option<u32>, hold_keys: bool) -> Result<LayerSurface, NewError> {
-        Self::new_anchored(display, namespace, at, interactive, options, crate::PointerEdgePolicy::Clamp, Default::default(), output_id, hold_keys, None, None)
+        Self::new_anchored(display, namespace, at, interactive, options, crate::PointerEdgePolicy::Clamp, Default::default(), output_id, hold_keys, None, None, crate::platform::wayland::drop::types::DropInterest::ALL)
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_layer_config(display: RawDisplayHandle, namespace: &str, at: Placement, interactive: bool, options: &OverlayOptions, layer_config: crate::overlay::wayland_layer::WaylandLayerConfig, output_id: Option<u32>, hold_keys: bool) -> Result<LayerSurface, NewError> {
-        Self::new_anchored(display, namespace, at, interactive, options, crate::PointerEdgePolicy::Clamp, layer_config, output_id, hold_keys, None, None)
+        Self::new_anchored(display, namespace, at, interactive, options, crate::PointerEdgePolicy::Clamp, layer_config, output_id, hold_keys, None, None, crate::platform::wayland::drop::types::DropInterest::ALL)
     }
 
     /// Like [`LayerSurface::new`], carrying the Wayland layer-shell configuration, target output's
-    /// logical area, and tracked display-local pointer coordinates so `OverlayPlacement::AtPointer`
-    /// and bar/dock options commit before the compositor's initial `configure`.
+    /// logical area, tracked display-local pointer coordinates, and initial drop payload interest
+    /// so `OverlayPlacement::AtPointer`, bar/dock options, and `wl_data_device` filtering are set
+    /// before the compositor's initial `configure`.
     #[allow(clippy::too_many_arguments)]
     pub fn new_anchored(
         display: RawDisplayHandle,
@@ -48,6 +49,7 @@ impl LayerSurface {
         hold_keys: bool,
         output_area: Option<(f32, f32)>,
         pointer_anchor: Option<(f32, f32)>,
+        drop_interest: crate::platform::wayland::drop::types::DropInterest,
     ) -> Result<LayerSurface, NewError> {
         let RawDisplayHandle::Wayland(display) = display else { return Err(NewError::Unavailable) };
         let want_keys = options.keys.takes_keys();
@@ -139,6 +141,7 @@ impl LayerSurface {
             key_watchdog_stall: key_watchdog::STALL_TIMEOUT,
             globals,
         };
+        this.set_drop_interest(drop_interest);
         this.sync_data_device();
         this.place(at);
         this.surface.commit();

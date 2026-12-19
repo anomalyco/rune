@@ -343,6 +343,8 @@ pub struct NumberField {
     grouping_separator: Option<char>,
     controlled: Option<self::controlled::Controlled>,
     select_all_on_focus: Option<bool>,
+    drag_selection: Option<bool>,
+    accepts_text_drop: Option<bool>,
     input_budget: Option<InputBudget>,
     input_mode: Option<InputMode>,
     autofill: Option<Autofill>,
@@ -391,6 +393,8 @@ impl NumberField {
             grouping_separator: None,
             controlled: None,
             select_all_on_focus: None,
+            drag_selection: None,
+            accepts_text_drop: None,
             input_budget: None,
             input_mode: None,
             autofill: None,
@@ -537,6 +541,12 @@ impl NumberField {
         /// Selects all text on keyboard focus (`Tab`), `autofocus`, or programmatic focus while
         /// leaving pointer clicks to place the caret where clicked. Off by default.
         select_all_on_focus(on: bool);
+        /// Whether dragging inside a non-empty selection starts a built-in text drag
+        /// ([`El::drag_selection`](rune::El::drag_selection)). On by default (`true`).
+        drag_selection(on: bool);
+        /// Whether dropping plain text inserts it into the inner editor
+        /// ([`El::accepts_text_drop`](rune::El::accepts_text_drop)). On by default (`true`).
+        accepts_text_drop(on: bool);
         /// Supplies the custom inner `text_input` [`El`] used by [`Self::build`].
         input(input: El);
         /// Supplies an optional scrub-handle [`El`] wired by [`Self::build`].
@@ -707,6 +717,8 @@ impl NumberField {
             controlled: self.controlled,
             preserve_invalid_draft: self.preserve_invalid_draft,
             select_all_on_focus: self.select_all_on_focus,
+            drag_selection: self.drag_selection,
+            accepts_text_drop: self.accepts_text_drop,
             input_budget: self.input_budget,
             input_mode: self.input_mode,
             autofill: self.autofill,

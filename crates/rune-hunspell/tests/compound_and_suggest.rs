@@ -2,6 +2,7 @@
 //! edits, and bounded n-gram suggestion fallback.
 
 use rune_hunspell::Dictionary;
+use rune_hunspell::FlagMode;
 use rune_hunspell::HunspellError;
 use rune_hunspell::MAX_SUGGESTIONS;
 
@@ -719,4 +720,159 @@ fn allcaps_probe_is_independent_of_unrelated_entries() {
     let od = Dictionary::new(aff, "1\nOD/S\n").expect("parse OD/S");
     assert!(od.check("OD") && od.check("ODs") && od.check("ODS"));
     assert!(!od.check("Od") && !od.check("Ods") && !od.check("od") && !od.check("ods"));
+}
+
+#[test]
+fn flag_mode_utf8_emoji_variation_selector_flags() {
+    // Mirrors LibreOffice / RLA-ES `es_ES.aff`, which uses `☎️` (`U+260E U+FE0F`) under
+    // `FLAG UTF-8`, alongside mixed VS15/bare spellings, adjacent flags, and Plane-1 emojis.
+    let aff = "\
+SET UTF-8
+FLAG UTF-8
+FORBIDDENWORD \u{26A0}\u{FE0F}
+NEEDAFFIX \u{2693}\u{FE0F}
+PFX \u{260E}\u{FE0F} Y 3
+PFX \u{260E}\u{FE0F} 0 tel e
+PFX \u{260E} 0 teler r
+PFX \u{260E}\u{FE0E} 0 tele [^er]
+SFX A Y 1
+SFX A 0 s .
+SFX \u{1F170}\u{FE0F} Y 1
+SFX \u{1F170}\u{FE0F} 0 o .
+SFX \u{1F4DE} Y 1
+SFX \u{1F4DE} 0 a .
+SFX \u{2708}\u{FE0F} Y 1
+SFX \u{2708}\u{FE0F} 0 ed/\u{260E}\u{FE0F} .
+SFX B\u{E0100} Y 1
+SFX B\u{E0100} 0 es .
+";
+    let dic = "\
+10
+emisor/\u{260E}\u{FE0F}
+radio/\u{260E}\u{FE0F}
+fono/\u{260E}\u{FE0F}
+foo/\u{260E}\u{FE0F}A
+bar/\u{260E}A
+baz/A\u{260E}\u{FE0F}
+malo/\u{26A0}\u{FE0F}
+raiz/\u{2693}\u{FE0F}\u{1F170}\u{FE0F}\u{1F4DE}
+walk/\u{2708}\u{FE0F}
+box/B\u{E0100}
+";
+    let mut dict = Dictionary::new(aff, dic).expect("parse utf8 emoji variation-selector dict");
+    assert_eq!(dict.flag_mode(), FlagMode::Utf8);
+
+    // Exact `es_ES.aff`-style `PFX ☎️ Y 3` rules (single-flag field stores base scalar `U+260E`).
+    assert!(dict.check("emisor") && dict.check("telemisor"));
+    assert!(!dict.check("teleemisor") && !dict.check("teleremisor"));
+    assert!(dict.check("radio") && dict.check("telerradio"));
+    assert!(!dict.check("teleradio") && !dict.check("telradio"));
+    assert!(dict.check("fono") && dict.check("telefono"));
+    assert!(!dict.check("telfono") && !dict.check("telerfono") && !dict.check("fonos"));
+
+    // Adjacent flags (`☎️A`, bare `☎A`, `A☎️`) expand both flags, and distinct emoji flags
+    // (`☎️` -> `U+260E` vs `✈️` -> `U+2708`) do not collide even though `.dic` preserves `U+FE0F`.
+    assert!(dict.check("foo") && dict.check("foos") && dict.check("telefoo"));
+    assert!(dict.check("telefoos") && !dict.check("telfoo") && !dict.check("fooed"));
+    assert!(dict.check("telebar") && dict.check("bars") && dict.check("telebars"));
+    assert!(dict.check("telebaz") && dict.check("bazs") && dict.check("telebazs"));
+
+    // Single-flag special directives, Plane-1 emojis (with and without VS16), VS17 supplement,
+    // continuation flags, and runtime `Dictionary::add` (preserving literal `U+FE0F`).
+    assert!(!dict.check("malo"));
+    assert!(!dict.check("raiz") && dict.check("raizo") && dict.check("raiza"));
+    assert!(!dict.check("raized"));
+    assert!(dict.check("walk") && dict.check("walked") && dict.check("telewalked"));
+    assert!(!dict.check("telewalk"));
+    assert!(dict.check("boxes"));
+    dict.add("eco/\u{260E}\u{FE0F}").expect("add stem with emoji flag");
+    dict.add("red/\u{260E}\u{FE0F}\u{FE0F}").expect("add stem with repeated VS16");
+    dict.add("sel/\u{FE0F}").expect("add stem carrying bare VS16 flag");
+    assert!(dict.check("teleco") && dict.check("telerred"));
+    assert!(dict.check("sel") && !dict.check("telesel"));
+
+    // Flag lists (`.dic` and `AF` aliases) and `COMPOUNDRULE` preserve every UTF-8 scalar
+    // (matching Hunspell v1.7.6 `hashmgr.cxx` / `affixmgr.cxx`): `COMPOUNDRULE ☎️A` expands to
+    // `[U+260E, U+FE0F, 'A']` and rejects `foo/☎` + `bar/A` unless the `U+FE0F` atom matches.
+    let af_and_cr = "\
+FLAG UTF-8
+COMPOUNDMIN 1
+ONLYINCOMPOUND \u{2693}\u{FE0F}
+AF 1
+AF \u{260E}\u{FE0F}A
+PFX \u{260E}\u{FE0F} Y 1
+PFX \u{260E}\u{FE0F} 0 tel .
+SFX A Y 1
+SFX A 0 s .
+COMPOUNDRULE 1
+COMPOUNDRULE \u{260E}\u{FE0F}A
+";
+    let af_dic = "5\nfoo/\u{260E}\nbar/A\nmid/\u{FE0F}\nboth/\u{260E}\u{FE0F}\u{2693}\u{FE0F}\nali/1\n";
+    let cr = Dictionary::new(af_and_cr, af_dic).expect("parse AF and COMPOUNDRULE with VS16");
+    assert!(cr.check("telali") && cr.check("alis") && cr.check("telalis"));
+    assert!(cr.check("telfoo") && !cr.check("both"));
+    assert!(!cr.check("foobar") && !cr.check("bothbar") && !cr.check("alibar"));
+    assert!(cr.check("foomidbar") && cr.check("foobothbar") && cr.check("fooalibar"));
+    assert!(!cr.check("barfoo") && !cr.check("midbar"));
+
+    let paren_cr = Dictionary::new(
+        "FLAG UTF-8\nCOMPOUNDMIN 1\nCOMPOUNDRULE 1\nCOMPOUNDRULE (\u{260E})(\u{FE0F})(A)\n",
+        "3\nfoo/\u{260E}\nmid/\u{FE0F}\nbar/A\n",
+    )
+    .expect("parse parenthesized literal VS16 compoundrule");
+    assert!(!paren_cr.check("foobar") && paren_cr.check("foomidbar"));
+
+    // Per-entry flag decoding counts every preserved scalar (up to `MAX_FLAGS_PER_SET * 2 = 2048`
+    // before deduplication).
+    let vs_cap = "\u{260E}\u{FE0F}".repeat(1_024);
+    assert!(
+        Dictionary::new(
+            "FLAG UTF-8\nPFX \u{260E}\u{FE0F} Y 1\nPFX \u{260E}\u{FE0F} 0 tel .\n",
+            &format!("1\nfoo/{vs_cap}\n"),
+        )
+        .is_ok()
+    );
+    let vs_over = "\u{260E}\u{FE0F}".repeat(1_025);
+    assert_eq!(
+        Dictionary::new("FLAG UTF-8\n", &format!("1\nfoo/{vs_over}\n")).unwrap_err(),
+        HunspellError::LimitExceeded
+    );
+}
+
+#[test]
+fn flag_mode_utf8_rejects_invalid_multichar_and_leading_variation_selector() {
+    for (aff, expected_line) in [
+        ("FLAG UTF-8\nPFX AB Y 1\nPFX AB 0 un .\n", 2),
+        ("FLAG UTF-8\nPFX \u{260E}\u{FE0F}A Y 1\n", 2),
+        ("FLAG UTF-8\nPFX \u{260E}\u{2708} Y 1\n", 2),
+        ("FLAG UTF-8\nPFX \u{FE0F} Y 1\n", 2),
+        ("FLAG UTF-8\nPFX \u{FE0F}A Y 1\n", 2),
+        ("FLAG UTF-8\nPFX \u{260E}\u{FE0F} Y 1\nPFX AB 0 un .\n", 3),
+        ("FLAG UTF-8\nPFX \u{260E}\u{FE0F} Y 1\nPFX \u{FE0F} 0 un .\n", 3),
+        ("FLAG UTF-8\nNEEDAFFIX \u{FE0F}\n", 2),
+        ("FLAG UTF-8\nONLYINCOMPOUND AB\n", 2),
+        ("FLAG UTF-8\nNOSUGGEST \u{FE0F}\n", 2),
+        ("FLAG UTF-8\nFORBIDDENWORD \u{FE0F}A\n", 2),
+        ("FLAG UTF-8\nCOMPOUNDRULE 1\nCOMPOUNDRULE (\u{260E}\u{FE0F})\n", 3),
+        ("FLAG UTF-8\nCOMPOUNDRULE 1\nCOMPOUNDRULE (\u{FE0F}A)\n", 3),
+        ("FLAG UTF-8\nCOMPOUNDRULE 1\nCOMPOUNDRULE (\u{260E}\u{FE0F}A)\n", 3),
+        ("FLAG short\nPFX A\u{FE0F} Y 1\n", 2),
+        ("FLAG long\nPFX A\u{FE0F} Y 1\n", 2),
+        ("FLAG num\nPFX 1\u{FE0F} Y 1\n", 2),
+    ] {
+        assert_eq!(
+            Dictionary::new(aff, "0\n").unwrap_err(),
+            HunspellError::InvalidFlag { line: expected_line },
+            "expected InvalidFlag at line {expected_line} for {aff:?}"
+        );
+    }
+
+    // Flag lists (`.dic`) and unparenthesized `COMPOUNDRULE` preserve bare `U+FE0F` scalars.
+    for dic in ["1\nfoo/\u{FE0F}\n", "1\nfoo/\u{FE0F}A\n"] {
+        assert!(Dictionary::new("FLAG UTF-8\n", dic).is_ok(), "expected Ok for {dic:?}");
+    }
+    for pat in ["\u{FE0F}A", "(A)\u{FE0F}", "\u{260E}*\u{FE0F}"] {
+        let aff = format!("FLAG UTF-8\nCOMPOUNDRULE 1\nCOMPOUNDRULE {pat}\n");
+        assert!(Dictionary::new(&aff, "0\n").is_ok(), "expected Ok for pattern {pat:?}");
+    }
 }

@@ -845,7 +845,7 @@ fn non_web_player_text_tracks_and_pip_are_clean_no_ops() {
     assert!(!player.remove_text_track(1));
     player.clear_text_tracks();
     assert!(!player.select_text_track(Some(1)));
-    assert!(!player.select_text_track(None));
+    assert_eq!(player.select_text_track(None), !cfg!(all(target_arch = "wasm32", target_os = "unknown")));
     assert_eq!(player.active_text_track(), None);
     assert!(player.active_text_cues().is_empty());
     assert_eq!(player.active_text_cue(), None);
