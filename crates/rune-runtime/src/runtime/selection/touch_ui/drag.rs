@@ -358,6 +358,7 @@ impl RuntimeCore {
                 let mut one = self.transaction(app);
                 one.commit = one.commit.instant();
                 f(app.states(), &mut one);
+                self.commit.note_state_mutated();
                 self.latch_requests(app, &mut one);
                 merge(&mut self.frame.pending, one);
             }

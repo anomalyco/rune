@@ -22,6 +22,9 @@ impl RuntimeCore {
         let Some(v) = self.commit.virtuals.get(st.list_path.as_ref()) else {
             return Err(SelectionCopyInvalidated::VirtualKeysChanged);
         };
+        if self.prefix_hydration_state_untrusted() {
+            return Err(SelectionCopyInvalidated::VirtualKeysChanged);
+        }
         let unhydrated = st.has(VirtualSpanState::FLAG_UNHYDRATED);
         if self.commit.commits == st.last_validated_commit {
             let ok = if unhydrated {
@@ -81,6 +84,9 @@ impl RuntimeCore {
         expected_doc_rev: Option<u64>,
     ) -> Result<(), SelectionCopyInvalidated> {
         if self.selection_live(&st.group_path).is_none() {
+            return Err(SelectionCopyInvalidated::VirtualKeysChanged);
+        }
+        if self.prefix_hydration_state_untrusted() {
             return Err(SelectionCopyInvalidated::VirtualKeysChanged);
         }
         if self.commit.commits == st.last_validated_commit {

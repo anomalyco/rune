@@ -308,10 +308,13 @@ impl RuntimeCore {
         #[cfg(debug_assertions)]
         let checks = self.frame.live_checks();
         let res = self.dispatch_action(app, action, press_activation, mods_snapshot, tx);
-        if res.ran
-            && let Some((note, started)) = timed
-        {
-            self.interaction_ran(note, started);
+        if res.ran {
+            self.commit.note_state_mutated();
+            if let Some((note, started)) = timed {
+                self.interaction_ran(note, started);
+            }
+        } else if res.retained_only {
+            self.commit.note_retained_state_mutated();
         }
         #[cfg(debug_assertions)]
         if res.ran && checks == self.frame.live_checks() && name.starts_with("on_") {

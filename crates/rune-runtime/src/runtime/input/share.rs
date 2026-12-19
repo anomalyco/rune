@@ -105,6 +105,7 @@ impl RuntimeCore {
             self.latch_requests(app, &mut one);
             merge(&mut self.frame.pending, one);
             self.commit.dirty = true;
+            self.commit.note_state_mutated();
         }
         eprintln!("rune: share callbacks kept sharing while their window went away; dropping them");
         self.drop_shares();

@@ -4051,6 +4051,8 @@ pub mod selection {
             use std::ops::Range;
             #[path = "virtual_list/dependency_tests.rs"]
             mod dependency_tests;
+            #[path = "virtual_list/incremental_copy_tests.rs"]
+            mod incremental_copy_tests;
             #[path = "virtual_list/multi_selection_tests.rs"]
             mod multi_selection_tests;
             #[doc(hidden)]

@@ -708,18 +708,21 @@ impl RuntimeCore {
             return Some(false);
         }
         let _wd_phase = crate::runtime::watchdog::enter_phase(crate::runtime::watchdog::UiPhase::Poll);
-        if !self.panic_recovery_enabled() {
+        let res = if !self.panic_recovery_enabled() {
             let changed = crate::runtime::tooling_hooks::timed("poll", || app.poll(clock, one));
-            return Some(self.frame.record_poll(changed));
-        }
-        let _loc = LocationScopeGuard::enter(self.panic_location_capture_enabled());
-        match catch_unwind(AssertUnwindSafe(|| crate::runtime::tooling_hooks::timed("poll", || app.poll(clock, one)))) {
-            Ok(changed) => Some(self.frame.record_poll(changed)),
-            Err(payload) => {
-                self.handle_caught_panic(app, PanicPhase::Poll, payload);
-                None
+            Some(self.frame.record_poll(changed))
+        } else {
+            let _loc = LocationScopeGuard::enter(self.panic_location_capture_enabled());
+            match catch_unwind(AssertUnwindSafe(|| crate::runtime::tooling_hooks::timed("poll", || app.poll(clock, one)))) {
+                Ok(changed) => Some(self.frame.record_poll(changed)),
+                Err(payload) => {
+                    self.handle_caught_panic(app, PanicPhase::Poll, payload);
+                    None
+                }
             }
-        }
+        };
+        if res != Some(false) { self.commit.note_state_mutated(); }
+        res
     }
 
     /// Runs a handler closure on `out`, catching panics when panic recovery is enabled and

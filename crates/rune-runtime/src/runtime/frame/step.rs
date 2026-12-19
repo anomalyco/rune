@@ -362,6 +362,7 @@ impl RuntimeCore {
             self.settled = tx.commit.lands();
             let state_unchanged = !ran
                 && !self.commit.dirty
+                && !self.commit.state_dirty
                 && !scroll_tell_deferred
                 && !ran_layout
                 && !settling

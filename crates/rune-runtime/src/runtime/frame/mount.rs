@@ -306,6 +306,7 @@ impl RuntimeCore {
                             payload,
                         );
                         dirty = true;
+                        self.commit.note_state_mutated();
                         any_shared = true;
                         break;
                     }
@@ -319,6 +320,7 @@ impl RuntimeCore {
                     one.strip_live_only_motion();
                 } else {
                     dirty = true;
+                    self.commit.note_state_mutated();
                     if !one.local_only {
                         any_shared = true;
                     }

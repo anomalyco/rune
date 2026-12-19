@@ -157,6 +157,9 @@ impl RuntimeCore {
         providers: &mut Vec<(String, SelectionCopy)>,
     ) -> (usize, bool) {
         let Some(v) = self.commit.virtuals.get(list_path) else { return (0, false) };
+        if self.prefix_hydration_state_untrusted() && matches!(v.selection.pins.source(), Some(Source::Rebuild(_))) {
+            return (0, true);
+        }
         let state = app.states_ref();
         let Some(key_owned) = v.key_at_with_source(r, state) else { return (0, false) };
         let key = &key_owned;

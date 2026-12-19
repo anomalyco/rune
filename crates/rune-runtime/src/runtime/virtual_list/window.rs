@@ -503,12 +503,18 @@ impl RuntimeCore {
     }
 
     /// Extends a single virtual list's unhydrated prefix to at least `target_items` in place.
+    /// Returns early without reading the retained `RowSource` while uncommitted app-state changes
+    /// are pending, avoiding out-of-bounds reads on truncated state and silent key poisoning before
+    /// `Measurement::window` reconciles `virtual_rows_version` and `keys_gen`.
     #[doc(hidden)] pub fn hydrate_virtual_prefix_to(
         &mut self,
         app: &dyn crate::runtime::ViewDriver,
         list_path: &str,
         target_items: usize,
     ) {
+        if self.prefix_hydration_state_untrusted() {
+            return;
+        }
         let Some(v) = self.commit.virtuals.get_mut(list_path) else {
             return;
         };
@@ -524,7 +530,11 @@ impl RuntimeCore {
     }
 
     /// Hydrates all live virtual lists with an unhydrated prefix to their full key tables in place.
+    /// Returns early without reading retained `RowSource`s while app state is uncommitted.
     #[doc(hidden)] pub fn hydrate_all_virtual_prefixes(&mut self, app: &dyn crate::runtime::ViewDriver) {
+        if self.prefix_hydration_state_untrusted() {
+            return;
+        }
         let mut hydrated = false;
         for (path, v) in &mut self.commit.virtuals {
             if !v.has_unhydrated_prefix() {

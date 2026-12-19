@@ -114,6 +114,7 @@ impl<S: 'static> Runtime<S> {
         if ran_ok && !self.core().commit.retained.has_pending_live() {
             self.with_scoped_driver(|core, app| {
                 core.commit.dirty = true;
+                core.commit.note_state_mutated();
                 if !local_only {
                     app.notify_state_changed();
                 }
@@ -123,6 +124,9 @@ impl<S: 'static> Runtime<S> {
             });
             self.drain_headless_shared_windows();
             return true;
+        }
+        if ran_ok {
+            self.core_mut().commit.note_retained_state_mutated();
         }
         stale
     }

@@ -516,10 +516,10 @@ impl RuntimeCore {
             });
             let (cb_live, stayed_local) = (tx.live_only, tx.stays_local());
             (tx.live_only, tx.local_only) = (outer.0, outer.1);
-            if !ok { ran_shared = true; dirtied = true; break; }
+            if !ok { self.commit.note_state_mutated(); ran_shared = true; dirtied = true; break; }
             if ran_cb {
                 if cb_live { (tx.commit, tx.asked_motion, tx.motion, tx.follow_edge, tx.color_motion) = (outer.2, outer.3, outer.4, outer.5, outer.6); }
-                else { self.commit.dirty = true; dirtied = true; }
+                else { self.commit.dirty = true; self.commit.note_state_mutated(); dirtied = true; }
                 if !stayed_local { ran_shared = true; }
             }
         }

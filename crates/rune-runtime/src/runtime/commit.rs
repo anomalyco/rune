@@ -143,11 +143,13 @@ macro_rules! measurement {
     #[doc(hidden)] pub settle: PendingSettle,
     /// True when the commit in flight is for scroll/layout only (`self.state` wasn't mutated).
     state_unchanged: bool,
+    #[doc(hidden)] pub state_dirty: bool,
     /// Why this frame committed, as [`commit_why::CommitWhy`] bits, until the frame log takes them.
     commit_why: u16,
     /// Accumulated [`CommitWhy`] bits since the last desktop accessibility sync. Kept separate from
     /// `commit_why` so `frame-profile` drains never erase the cause before `a11y_turn`.
     a11y_commit_why: u16,
+    #[doc(hidden)] pub row_source_untrusted: bool,
     /// Commit kind applied on this frame, drained by the trace writer (`"animate"`, `"unprompted"`, etc.).
     last_commit_kind: Option<&'static str>,
     #[doc(hidden)] pub commits: u64,
@@ -250,10 +252,10 @@ impl CommitState {
             relayout: false,
             viewport_stepped: false,
             settle: PendingSettle::None,
-            state_unchanged: false,
+            state_unchanged: false, state_dirty: false,
             reuse: Default::default(),
             commit_why: 0,
-            a11y_commit_why: 0,
+            a11y_commit_why: 0, row_source_untrusted: false,
             last_commit_kind: None,
             watch: Default::default(),
             key_diagnostics: Default::default(),
@@ -321,9 +323,11 @@ impl CommitState {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn clear_settle(&mut self) {
-        self.settle = PendingSettle::None;
-    }
+    #[doc(hidden)] pub fn clear_settle(&mut self) { self.settle = PendingSettle::None; self.state_dirty = false; self.row_source_untrusted = false; }
+    #[inline]
+    #[doc(hidden)] pub fn note_state_mutated(&mut self) { self.state_dirty = true; self.row_source_untrusted = true; }
+    #[inline]
+    #[doc(hidden)] pub fn note_retained_state_mutated(&mut self) { self.row_source_untrusted = true; }
 
     #[inline]
     #[doc(hidden)] pub fn set_state_unchanged(&mut self, unchanged: bool) {
@@ -737,7 +741,7 @@ impl RuntimeCore {
     /// `view` when nothing the view reads has changed since the last commit.
     #[cfg_attr(not(any(feature = "virtual-list", any(test, feature = "test-helpers"))), allow(dead_code))]
     #[doc(hidden)] pub fn commit_virtual_scroll_impl(&mut self, app: &mut dyn AppDriver, tx: &Tx) {
-        self.commit.set_state_unchanged(!self.commit.dirty && !self.commit.relayout && self.commit.commits > 0);
+        self.commit.set_state_unchanged(!self.commit.dirty && !self.commit.state_dirty && !self.commit.relayout && self.commit.commits > 0);
         if self.settled && !tx.commit.lands() {
             let settled_tx = Tx { commit: tx.commit.merge(Commit::SettleKeepScroll), ..Tx::default() };
             self.commit_for(app, &settled_tx, CommitWhy::VIRTUAL);

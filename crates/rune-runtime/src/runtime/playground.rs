@@ -333,6 +333,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn poll_playground(&mut self, app: &mut dyn AppDriver, clock: f64, one: &mut Tx) -> bool {
         let Some(playground) = app.playground_mut() else { return false };
         let ran = playground.poll_stage(clock, one);
+        if ran { self.commit.note_state_mutated(); }
         let pressed = playground.take_pressed();
         for ev in pressed {
             self.trace_event(format_args!("press {:?}", ev.key));

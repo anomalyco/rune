@@ -547,12 +547,10 @@ impl RuntimeCore {
                     }
                 };
                 let res = match burst_res {
-                    Ok((res, last_kind)) => {
-                        text_kind = last_kind;
-                        res
-                    }
+                    Ok((res, last_kind)) => { text_kind = last_kind; res }
                     Err(action) => self.run_action(app, action, press_activation, mods_snapshot, tx),
                 };
+                if res.ran { self.commit.note_state_mutated(); } else if res.retained_only { self.commit.note_retained_state_mutated(); }
                 self.kbd.space_arm_suppressed = false;
                 #[cfg(debug_assertions)]
                 let non_live = res.ran && checks == self.frame.live_checks();

@@ -147,7 +147,7 @@ impl RuntimeCore {
             }
             action::merge(&mut out, one);
         }
-        if dirty { self.commit.dirty = true; }
+        if dirty { self.commit.dirty = true; self.commit.note_state_mutated(); }
         if shared_dirty { app.notify_state_changed(); }
         self.latch_requests(app, &mut out);
         self.schedule_tx_wakes(&mut out);

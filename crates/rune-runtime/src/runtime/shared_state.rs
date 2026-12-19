@@ -108,6 +108,7 @@ impl SharedStateCore {
         if seen_revision.get() != rev {
             seen_revision.set(rev);
             core.commit.dirty = true;
+            core.commit.note_state_mutated();
             true
         } else {
             false
