@@ -22,7 +22,8 @@ use crate::platform::android::machine::Event;
 use crate::platform::android::picker::PickAnswer;
 use crate::platform::android::selection::{self, Presentation};
 use crate::platform::android::{
-    a11y, document, incoming_share, links, logcat, notify, presence_jni, selection_jni, spell_jni,
+    a11y, document, incoming_share, links, logcat, notify, presence_jni, selection_jni, share,
+    spell_jni,
 };
 use crate::Key;
 
@@ -96,6 +97,7 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
         methods.extend(spell_jni::native_methods());
         methods.extend(super::inspect::native_methods());
         methods.extend(notify::native_methods());
+        methods.extend(share::jni::native_methods());
 
         // SAFETY: `env` is a valid JNIEnv for the thread running `JNI_OnLoad`.
         if !unsafe { bridge::register_natives(env, c"dev/rune/RuneView", &methods) } {
@@ -130,6 +132,26 @@ pub(crate) fn deliver_user_presence_from_jni(
         host.stack.deliver_user_presence(id, result);
     });
     dispatch(env, ptr::null_mut(), Event::Wake, ptr::null_mut());
+}
+
+pub(crate) fn deliver_share_result_from_jni(
+    env: *mut JNIEnv,
+    view_obj: jobject,
+    id: u64,
+    result: crate::ShareResult,
+) {
+    let reply = HOST.with(|slot| {
+        let mut borrow = slot.borrow_mut();
+        let host = borrow.as_mut()?;
+        if host.state.is_inactive() || !host.matches_view(env, view_obj) {
+            return None;
+        }
+        host.stack.take_active_share(id)
+    });
+    if let Some(reply) = reply {
+        reply.send(result);
+        dispatch(env, ptr::null_mut(), Event::Wake, ptr::null_mut());
+    }
 }
 
 pub(crate) fn deliver_text_input(env: *mut JNIEnv, action: TextInputAction) -> bool {

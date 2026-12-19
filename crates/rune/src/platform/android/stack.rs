@@ -34,6 +34,7 @@ use super::input::{MappedKey, TextInputAction};
 use super::picker::{PickAnswer, PickStep};
 #[cfg(target_os = "android")]
 use super::presence::PresenceStep;
+use super::share::{ShareRequest, ShareStep};
 #[cfg(target_os = "android")]
 use super::surface::AndroidSurface;
 
@@ -45,7 +46,7 @@ mod saved_state;
 mod shutdown;
 
 #[cfg(target_os = "android")]
-pub(crate) type DrawnTopFrame = (EmbedFrame, Vec<Haptic>, PickStep, PresenceStep, (EditorSnapshot, WindowSync));
+pub(crate) type DrawnTopFrame = (EmbedFrame, Vec<Haptic>, PickStep, PresenceStep, Option<ShareRequest>, (EditorSnapshot, WindowSync));
 
 #[cfg(target_os = "android")]
 pub(crate) enum DrawTopOutcome {
@@ -85,6 +86,7 @@ pub(crate) struct PageStack {
     pending_pick_owner: Option<(u64, usize)>,
     #[cfg(target_os = "android")]
     pending_presence_owner: Option<(u64, usize)>,
+    active_share: Option<(u64, usize, crate::share::Reply)>,
     pub(crate) render_fallback: render_error::RenderFallbackState,
 }
 
@@ -105,6 +107,7 @@ impl PageStack {
             pending_pick_owner: None,
             #[cfg(target_os = "android")]
             pending_presence_owner: None,
+            active_share: None,
             render_fallback: render_error::RenderFallbackState::default(),
         }
     }
@@ -571,6 +574,56 @@ impl PageStack {
         }
     }
 
+    fn accept_share_step(
+        &mut self,
+        slot: usize,
+        step: ShareStep,
+        needs_redraw: &mut bool,
+    ) -> Option<ShareRequest> {
+        match step {
+            ShareStep::None => None,
+            ShareStep::Refused => {
+                *needs_redraw = true;
+                None
+            }
+            ShareStep::Launch(plan, reply) => {
+                if self.active_share.is_some() {
+                    reply.send(Err(crate::ShareError::Busy));
+                    *needs_redraw = true;
+                    return None;
+                }
+                let id = super::share::next_share_id();
+                self.active_share = Some((id, slot, reply));
+                Some(ShareRequest { id, plan })
+            }
+        }
+    }
+
+    pub(super) fn take_active_share(&mut self, id: u64) -> Option<crate::share::Reply> {
+        self.active_share.take_if(|(req_id, _, _)| *req_id == id).map(|(_, _, reply)| reply)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn deliver_share_result(&mut self, id: u64, result: crate::ShareResult) -> bool {
+        let Some(reply) = self.take_active_share(id) else {
+            return false;
+        };
+        reply.send(result);
+        true
+    }
+
+    pub(super) fn cancel_active_share_for_slot(&mut self, slot: usize) {
+        if let Some((_, _, reply)) = self.active_share.take_if(|(_, owner, _)| *owner == slot) {
+            reply.send(Ok(None));
+        }
+    }
+
+    pub(super) fn cancel_active_share(&mut self) {
+        if let Some((_, _, reply)) = self.active_share.take() {
+            reply.send(Ok(None));
+        }
+    }
+
     /// Drops per-page GPU renderers after `AndroidSurface` switches GPU devices.
     #[cfg(target_os = "android")]
     pub(crate) fn drop_renderers(&mut self) {
@@ -595,6 +648,7 @@ impl PageStack {
         haptics: Vec<Haptic>,
         pick_step: PickStep,
         presence_step: PresenceStep,
+        share_step: ShareStep,
     ) -> DrawTopOutcome {
         if let PickStep::Start(ref req) = pick_step {
             self.pending_pick_owner = Some((req.id, top_slot));
@@ -602,13 +656,19 @@ impl PageStack {
         if let PresenceStep::Start(ref req) = presence_step {
             self.pending_presence_owner = Some((req.id, top_slot));
         }
+        let mut share_req = self.accept_share_step(top_slot, share_step, &mut frame.animating);
         if self.pump() {
             frame.animating = true;
+        }
+        if let Some(ref req) = share_req
+            && !self.active_share.as_ref().is_some_and(|(id, _, _)| *id == req.id)
+        {
+            share_req = None;
         }
         let editor = self
             .top_page_mut()
             .map_or((EditorSnapshot::default(), WindowSync::NONE), |p| p.sample_editor());
-        DrawTopOutcome::Ready((frame, haptics, pick_step, presence_step, editor))
+        DrawTopOutcome::Ready((frame, haptics, pick_step, presence_step, share_req, editor))
     }
 
     /// Draws the current top visible page onto the shared `AndroidSurface`, then pumps any
@@ -643,9 +703,13 @@ impl PageStack {
                 };
             }
         };
-        let (haptics, pick_step, presence_step) =
-            (page.take_haptics(), page.take_file_pick(), page.take_user_presence());
-        self.finish_draw_top(top_slot, frame, haptics, pick_step, presence_step)
+        let (haptics, pick_step, presence_step, share_step) = (
+            page.take_haptics(),
+            page.take_file_pick(),
+            page.take_user_presence(),
+            page.take_share(&wake),
+        );
+        self.finish_draw_top(top_slot, frame, haptics, pick_step, presence_step, share_step)
     }
 
     #[cfg(target_os = "android")]
@@ -820,5 +884,19 @@ impl PageStack {
     pub(crate) fn top_runtime_core(&self) -> Option<&RuntimeCore> {
         let slot = *self.visible_stack.last()?;
         self.slots.get(slot)?.as_deref()?.runtime_core()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_top_share_request(&mut self) -> Option<ShareRequest> {
+        let &top_slot = self.visible_stack.last()?;
+        let wake = self.waker.clone();
+        let step = self.slots.get_mut(top_slot)?.as_mut()?.take_share(&wake);
+        let mut redraw = false;
+        self.accept_share_step(top_slot, step, &mut redraw)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_flight_share_count(&self) -> usize {
+        usize::from(self.active_share.is_some())
     }
 }

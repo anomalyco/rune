@@ -35,5 +35,10 @@
             android:authorities="dev.rune.hello.rune.clipboard"
             android:exported="false"
             android:grantUriPermissions="true" />
+        <provider
+            android:name="dev.rune.RuneShareProvider"
+            android:authorities="dev.rune.hello.rune.share"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 </manifest>

@@ -136,6 +136,11 @@ pub fn render_android_manifest(pkg_name: &str) -> Result<String, CliError> {
             android:authorities="{android_pkg}.rune.clipboard"
             android:exported="false"
             android:grantUriPermissions="true" />
+        <provider
+            android:name="dev.rune.RuneShareProvider"
+            android:authorities="{android_pkg}.rune.share"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 </manifest>
 "#

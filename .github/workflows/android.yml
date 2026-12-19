@@ -9,6 +9,7 @@ on:
       - "examples/android-*/**"
       - "scripts/android-*"
       - "scripts/check_android_so*"
+      - "crates/rune/android/**"
       - "crates/rune/src/platform/android.rs"
       - "crates/rune/src/platform/android/**"
       - "crates/rune-host/src/platform/target_hooks/**"
@@ -140,6 +141,13 @@ jobs:
       - name: Test Android .so symbol checker
         shell: bash
         run: python3 -m unittest -v scripts/check_android_so_tests.py
+      - name: Test Android share state machine
+        shell: bash
+        run: |
+          kotlinc -jvm-target 11 -include-runtime -d /tmp/rune-share-state-test.jar \
+            crates/rune/android/src/main/java/dev/rune/RuneShareState.kt \
+            crates/rune/android/src/test/java/dev/rune/RuneShareStateTest.kt
+          java -jar /tmp/rune-share-state-test.jar
       - name: Build and verify android-hello APK
         shell: bash
         run: bash scripts/android-run.sh --build-only --abi x86_64

@@ -24,6 +24,7 @@ Rune runs natively on Android without `winit`'s event loop at runtime: a small K
   - `RuneInputConnection`: direct `InputConnection` implementation bridging Android soft keyboards (composing spans, `replaceText`, surrounding text queries) to `RuneView`.
   - `RuneSelectionOverlay`: native theme selection-handle `PopupWindow`s (48dp touch targets), floating `ActionMode` toolbar, and `Magnifier` (API 28+).
   - `RuneClipboard` / `RuneClipboardProvider`: wraps Android's `ClipboardManager` for plain text, HTML, sensitive secrets (`ClipDescription.EXTRA_IS_SENSITIVE`), change revisions (`OnPrimaryClipChangedListener`), image paste via `ContentResolver`, and image copy via an unexported `ContentProvider`.
+  - `RuneShare` / `RuneShareProvider`: drives `Tx::share` through `Intent.createChooser` (reporting `EXTRA_CHOSEN_COMPONENT` via a one-shot `PendingIntent` broadcast receiver and `Ok(None)` on dismissal or unreported outcomes after a 120 ms settle window), surviving configuration changes across `RuneActivity`/`RuneView` recreation and serving shared files read-only via opaque 128-bit tokens.
   - `RuneCredentials`: backs `rune::credentials::Credentials::system()` with a non-exportable `AndroidKeyStore` AES-256-GCM key (fresh random 96-bit IV per write, canonical `(service, account)` GCM AAD) and `MODE_PRIVATE` `SharedPreferences` (`dev.rune.credentials.v1`). Apps enabling Android Auto Backup should exclude `dev.rune.credentials.v1.xml` because Keystore keys do not transfer across devices; unrecoverable or tampered blobs surface cleanly as `CredentialError::Failed`.
   - `RuneAppWidget`: process-wide AndroidX-free bridge for `rune::android::{request_widget_update, notify_widget_view_data_changed}`, broadcasting explicit `AppWidgetManager.ACTION_APPWIDGET_UPDATE` intents and notifying collection views from any Rust thread.
   - `RuneMediaPlayer` / `RuneHlsEngine`: AndroidX-free hardware video and audio playback via `MediaExtractor` + `MediaCodec` + `ImageReader` + `AudioTrack` for progressive files/streams, with automatic routing to Android's framework `MediaPlayer` (`NuPlayer`) + `ImageReader` on an owned `HandlerThread` for HLS playlists (`.m3u8` fast path plus bounded HTTP manifest sniffing on `MediaExtractor` `IOException`, supporting live streams, ABR resolution changes, metadata probing, and still-frame decoding without Gradle or Media3/AndroidX AARs).
@@ -328,6 +329,22 @@ Plain text, HTML, sensitive secret copy, and image paste work out of the box. To
 ```
 
 When packaging directly with `aapt2` without Gradle, substitute your manifest `package` name for `${applicationId}` (for example `dev.rune.hello.rune.clipboard`). Apps that omit the `<provider>` entry receive `CopyImageError::Failed` on image copy without crashing or modifying the existing clipboard.
+
+### Outgoing file sharing (`RuneShareProvider`)
+
+Sharing text and URLs via `Tx::share` works out of the box. Selecting a target reports `Ok(Some(component))` (the target `ComponentName`'s flattened short string); dismissing the sheet, picking an in-sheet action such as Copy, or sharing from an embedded `RuneView` without `onShare` wired reports `Ok(None)`.
+
+To also share local files on Android, declare `dev.rune.RuneShareProvider` inside `<application>` in your `AndroidManifest.xml` (unexported, with temporary read URI grants enabled):
+
+```xml
+<provider
+    android:name="dev.rune.RuneShareProvider"
+    android:authorities="${applicationId}.rune.share"
+    android:exported="false"
+    android:grantUriPermissions="true" />
+```
+
+When packaging directly with `aapt2` without Gradle, substitute your manifest `package` name for `${applicationId}` (for example `dev.rune.hello.rune.share`). `RuneShareProvider` exposes files read-only (`mode == "r"`) behind opaque 128-bit random tokens in a bounded 512-entry FIFO table, keeping entries past `onActivityResult` so receiving apps can finish reading streams. Apps that omit the `<provider>` entry receive `ShareError::Failed` when sharing files without crashing.
 
 ### Biometric authentication (`USE_BIOMETRIC`)
 

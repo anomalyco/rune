@@ -130,6 +130,10 @@ impl TypedPage {
             core.host.user_presence_host = true;
             core.host.text_menus = true;
         }
+        #[cfg(any(target_os = "android", test))]
+        {
+            core.host.share_sheets = true;
+        }
         let now = crate::time::now();
         core.wall_start = Some(now);
         core.frame.set_record_events(false);

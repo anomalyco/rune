@@ -1,7 +1,8 @@
 //! The system's share sheet: [`Tx::share`](crate::Tx::share). iOS shows `UIActivityViewController`, macOS an
-//! `NSSharingServicePicker` beside the element it is anchored to, and the web `navigator.share`
-//! where the browser has it. Windows, Linux, Android, overlays and embedded views without host
-//! support answer [`ShareError::Unsupported`]. Headless runs keep the request until a test or
+//! `NSSharingServicePicker` beside the element it is anchored to, Android `Intent.createChooser`
+//! (serving local files read-only through `dev.rune.RuneShareProvider`), and the web
+//! `navigator.share` where the browser has it. Windows, Linux, overlays and embedded views without
+//! host support answer [`ShareError::Unsupported`]. Headless runs keep the request until a test or
 //! driver answers it with [`Runtime::resolve_share`](crate::Runtime::resolve_share).
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
@@ -34,7 +35,7 @@ pub use rune_el::share::{Share, ShareError, ShareResult};
 #[doc(hidden)] pub use rune_el::share::{DoneFn, Request};
 #[allow(unused_imports)]
 #[doc(hidden)] pub use rune_el::runtime_pods::share::{Effect, Event, Pending, Sharing, State, step};
-#[cfg(any(test, feature = "test-hooks", target_os = "ios", target_os = "macos", target_arch = "wasm32"))]
+#[cfg(any(test, feature = "test-hooks", target_os = "ios", target_os = "macos", target_os = "android", target_arch = "wasm32"))]
 #[allow(unused_imports)]
 #[doc(hidden)] pub use rune_el::runtime_pods::share::{Reply, Shown};
 

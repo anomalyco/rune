@@ -41,6 +41,9 @@ open class RuneActivity : Activity() {
     private class RetainedInstance(
         val hostToken: Long,
         val pendingPickRequestId: Long?,
+        val pendingShareRequestId: Long?,
+        val pendingShareRequestCodes: HashMap<Int, Long>?,
+        val nextShareCodeOffset: Int,
         val pendingCredentialId: Long?,
         val colorScheme: Int,
     )
@@ -53,6 +56,8 @@ open class RuneActivity : Activity() {
     private var renderErrorView: TextView? = null
     private var backGestureInterceptEnabled: Boolean = false
     private var pendingPickRequestId: Long? = null
+    private var pendingShareRequestId: Long? = null
+    private val shareRequestSlots = ShareRequestSlots(REQUEST_CODE_SHARE, REQUEST_CODE_SHARE_COUNT)
     private lateinit var userPresence: RuneUserPresence
     private lateinit var displayFeatures: RuneDisplayFeatures
 
@@ -123,6 +128,9 @@ open class RuneActivity : Activity() {
         val retained = takeRetainedInstance()
         val hostToken = retained?.hostToken ?: 0L
         pendingPickRequestId = retained?.pendingPickRequestId
+        pendingShareRequestId = retained?.pendingShareRequestId
+        retained?.pendingShareRequestCodes?.let { shareRequestSlots.restore(it) }
+        shareRequestSlots.setOffset(retained?.nextShareCodeOffset ?: 0)
         RuneView.stageSavedState(savedInstanceState?.getByteArray(KEY_SAVED_STATE))
         RuneView.stageNotificationLaunch(savedInstanceState != null)
         runeView = RuneView(this, nativeLibraryName(), hostToken)
@@ -132,6 +140,17 @@ open class RuneActivity : Activity() {
         displayFeatures = RuneDisplayFeatures(this, runeView)
         runeView.onDocumentPick = { requestId, intent ->
             launchDocumentPicker(requestId, intent)
+        }
+        runeView.onShare = { requestId, intent ->
+            launchShare(requestId, intent)
+        }
+        runeView.onShareFinished = { finishedId ->
+            clearPendingShareIfMatches(finishedId)
+        }
+        pendingShareRequestId?.let { id ->
+            if (!runeView.rebindPendingShare(id)) {
+                clearPendingShareIfMatches(id)
+            }
         }
         runeView.onUserPresence = { requestId, reason, cancelLabel, allowDeviceCredential ->
             launchUserPresence(requestId, reason, cancelLabel, allowDeviceCredential)
@@ -400,6 +419,45 @@ open class RuneActivity : Activity() {
         }
     }
 
+    private fun clearPendingShareIfMatches(requestId: Long) {
+        if (pendingShareRequestId == requestId) {
+            pendingShareRequestId = null
+        }
+    }
+
+    /** Starts the Android system share chooser on behalf of [runeView]. */
+    @Suppress("DEPRECATION")
+    protected open fun launchShare(requestId: Long, intent: Intent) {
+        val active = pendingShareRequestId
+        if (active != null && active != requestId) {
+            runeView.deliverShareBusy(requestId)
+            return
+        }
+        val code = shareRequestSlots.allocate(requestId)
+        if (code == null) {
+            runeView.deliverShareBusy(requestId)
+            return
+        }
+        pendingShareRequestId = requestId
+        try {
+            startActivityForResult(intent, code)
+        } catch (e: Throwable) {
+            shareRequestSlots.release(code)
+            clearPendingShareIfMatches(requestId)
+            when (e) {
+                is ActivityNotFoundException -> runeView.deliverShareFailed(
+                    requestId,
+                    e.message ?: "no Android activity is available to handle sharing",
+                )
+                is SecurityException -> runeView.deliverShareFailed(
+                    requestId,
+                    e.message ?: "permission denied launching Android share sheet",
+                )
+                else -> throw e
+            }
+        }
+    }
+
     /** Starts a biometric or device-credential user-presence prompt on behalf of [runeView]. */
     protected open fun launchUserPresence(
         requestId: Long,
@@ -423,6 +481,13 @@ open class RuneActivity : Activity() {
                 runeView.onDocumentPickActivityResult(requestId, resultCode, data)
                 return
             }
+        }
+        if (shareRequestSlots.contains(requestCode)) {
+            val requestId = shareRequestSlots.release(requestCode)
+            if (requestId != null && !runeView.onShareActivityResult(requestId)) {
+                clearPendingShareIfMatches(requestId)
+            }
+            return
         }
         super.onActivityResult(requestCode, resultCode, data)
     }
@@ -517,17 +582,28 @@ open class RuneActivity : Activity() {
         retainedHostToken = hostToken
         val pickId = pendingPickRequestId
         pendingPickRequestId = null
+        val shareId = pendingShareRequestId
+        pendingShareRequestId = null
+        val shareCodes = if (shareRequestSlots.isEmpty()) {
+            null
+        } else {
+            shareRequestSlots.snapshot().also { shareRequestSlots.clear() }
+        }
+        val shareCodeOffset = shareRequestSlots.offset()
         val credId = if (::userPresence.isInitialized) {
             userPresence.takePendingCredentialId()
         } else {
             null
         }
-        if (hostToken == 0L && pickId == null && credId == null) {
+        if (hostToken == 0L && pickId == null && shareId == null && shareCodes == null && credId == null) {
             return null
         }
         return RetainedInstance(
             hostToken = hostToken,
             pendingPickRequestId = pickId,
+            pendingShareRequestId = shareId,
+            pendingShareRequestCodes = shareCodes,
+            nextShareCodeOffset = shareCodeOffset,
             pendingCredentialId = credId,
             colorScheme = retainedScheme,
         )
@@ -548,6 +624,8 @@ open class RuneActivity : Activity() {
             }
             if (::runeView.isInitialized) {
                 runeView.onDocumentPick = null
+                runeView.onShare = null
+                runeView.onShareFinished = null
                 runeView.onUserPresence = null
                 runeView.onBackGestureInterceptChanged = null
                 runeView.onFirstFrameInternal = null
@@ -564,11 +642,15 @@ open class RuneActivity : Activity() {
             if (abandonedToken != 0L) {
                 RuneView.destroyParkedHost(abandonedToken)
             }
+            pendingShareRequestId = null
+            shareRequestSlots.clear()
             if (::userPresence.isInitialized) {
                 userPresence.onDestroy()
             }
             if (::runeView.isInitialized) {
                 runeView.onDocumentPick = null
+                runeView.onShare = null
+                runeView.onShareFinished = null
                 runeView.onUserPresence = null
                 runeView.onBackGestureInterceptChanged = null
                 runeView.onFirstFrameInternal = null
@@ -623,6 +705,8 @@ open class RuneActivity : Activity() {
         private const val REQUEST_CODE_DOCUMENT_PICK: Int = 0x5255
         private const val REQUEST_CODE_USER_PRESENCE: Int = 0x5256
         const val REQUEST_CODE_POST_NOTIFICATIONS: Int = 0x5257
+        private const val REQUEST_CODE_SHARE: Int = 0x5258
+        private const val REQUEST_CODE_SHARE_COUNT: Int = 8
         private const val ERROR_DARK_BG_COLOR: Int = 0xFF121212.toInt()
         private const val ERROR_LIGHT_BG_COLOR: Int = 0xFFFFFFFF.toInt()
         private const val ERROR_DARK_TEXT_COLOR: Int = 0xFFEAEAEA.toInt()
