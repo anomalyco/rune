@@ -12,6 +12,8 @@
 mod commit;
 #[cfg(test)]
 mod commit_tests;
+#[cfg(test)]
+mod park_tests;
 mod partial;
 mod query;
 mod slot;

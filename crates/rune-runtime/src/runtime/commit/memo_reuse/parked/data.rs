@@ -187,17 +187,6 @@ impl ParkedFlatSubtree {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn id_slot_root_triples(
-        &self,
-    ) -> impl Iterator<Item = (u64, SlotId, bool)> + '_ {
-        self.core
-            .nodes
-            .iter()
-            .zip(self.slots.iter().copied())
-            .map(|(n, slot)| (n.id.0, slot, n.parent().is_none()))
-    }
-
-    #[inline]
     #[doc(hidden)] pub fn all_slots_parked_in(&self, taffy: &LayoutEngine) -> bool {
         self.core.nodes.len() == self.slots.len()
             && self.id_slot_pairs().all(|(id, slot)| taffy.is_slot_parked(id, slot))

@@ -436,6 +436,7 @@ impl ParkedSubtrees {
             self.entry_index.shrink_to_fit();
             self.parked_ids.shrink_to_fit();
         }
+        debug_assert!(entry.all_slots_staged_in(taffy));
         taffy.commit_staged_park_slots(&entry.slots);
         let key = entry.core.key;
         let seq = self.head_seq.wrapping_add(self.entries.len() as u64);
@@ -556,7 +557,12 @@ impl ParkedSubtrees {
                 if let Some(&seq) = self.entry_index.get(&key)
                     && let Some(entry) = self.entries.get(seq.wrapping_sub(self.head_seq) as usize)
                 {
-                    taffy.repark_slots(entry.id_slot_root_triples());
+                    taffy.repark_slots(
+                        &entry.slots,
+                        |k| entry.core.nodes[k].id.0,
+                        |k| entry.core.nodes[k].parent().is_none(),
+                        |k| snapshot::should_clear_parked_cache(&entry.core.nodes[k]),
+                    );
                 }
             }
         } else {
@@ -624,7 +630,7 @@ impl ParkedSubtrees {
                     remove_parked_ids_from(&mut self.parked_ids, &entry.core);
                     if !was_spliced {
                         taffy.release_parked_slots(entry.id_slot_pairs());
-                    } else if is_rebuild {
+                    } else if is_rebuild && is_live(key) {
                         became_live.push(entry.core);
                     }
                 } else {

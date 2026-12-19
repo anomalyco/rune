@@ -537,6 +537,13 @@ impl RuntimeCore {
         if let Some(path) = rebound_press {
             self.rebind_press_path(&path);
         }
+        // Reinstall `self.commit.layout` before `sync_modals`/`sync_follows` so callbacks calling
+        // `Tx::invalidate_memos_by_prefix` release evicted `PARKED` slots from the live store.
+        taffy.compact_if_sparse_with_parked(
+            |me, slot| self.tree.nodes[me as usize].taffy = slot,
+            |table| self.commit.memo_reuse.remap_parked_slots(table),
+        );
+        self.commit.layout = taffy;
         let mut modal_cb = self.sync_modals(app);
         self.sync_held_drag(app);
         let follows_cb = self.sync_follows(app);
@@ -566,14 +573,9 @@ impl RuntimeCore {
             instant,
             self.reduced_motion,
         );
-        taffy.compact_if_sparse_with_parked(
-            |me, slot| self.tree.nodes[me as usize].taffy = slot,
-            |table| self.commit.memo_reuse.remap_parked_slots(table),
-        );
         #[cfg(debug_assertions)]
         let viewport_resized =
             !first && self.commit.reuse.window_size != self.cx_window_size();
-        self.commit.layout = taffy;
         self.commit.reuse.built(
             self.env.scale,
             self.cx_window_size(),

@@ -698,7 +698,11 @@ impl RuntimeCore {
     fn settle_reads_and_focus(&mut self, app: &mut dyn AppDriver, measured: Measured, tx: &Tx) -> Measured {
         let mut measured = self.settle_layout_reads(app, measured, tx);
         if let Some(patch) = measured.in_place_retained.as_ref() {
-            if self.settle_in_place_retained_focus(app, patch) {
+            // Lend `measured.layout` back so focus callbacks calling `invalidate_memos_by_prefix` free `PARKED` slots.
+            if measured.owns_layout { std::mem::swap(&mut self.commit.layout, &mut measured.layout); }
+            let changed = self.settle_in_place_retained_focus(app, patch);
+            if measured.owns_layout { std::mem::swap(&mut self.commit.layout, &mut measured.layout); }
+            if changed {
                 self.discard_measured_for(measured, crate::memo::retained::RetainedFallbackReason::FocusOrIme);
                 measured = self.measure(app, tx);
                 return self.settle_reads_and_focus(app, measured, tx);
@@ -706,13 +710,9 @@ impl RuntimeCore {
             return measured;
         }
         for pass in 0..4 {
-            let changed = self.sync_requested_focus(
-                app,
-                &mut measured.nodes,
-                &measured.memo_reused,
-                measured.defaults.no_focus_rescue,
-                pass > 0,
-            );
+            if measured.owns_layout { std::mem::swap(&mut self.commit.layout, &mut measured.layout); }
+            let changed = self.sync_requested_focus(app, &mut measured.nodes, &measured.memo_reused, measured.defaults.no_focus_rescue, pass > 0);
+            if measured.owns_layout { std::mem::swap(&mut self.commit.layout, &mut measured.layout); }
             if !changed {
                 if self.kbd.focus_request.is_some() {
                     continue;

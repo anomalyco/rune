@@ -116,6 +116,67 @@ impl LayoutStore {
         (slot_of(&nodes[0]), (dirty_words[0] & 1) != 0)
     }
 
+    #[inline]
+    fn detach_slot_for_park(
+        &mut self,
+        slot: SlotId,
+        is_root: bool,
+        clear_cache: bool,
+        target_state: u32,
+    ) -> bool {
+        let idx = slot.0 as usize;
+        self.caches[idx].strip_overflow_measures(
+            &mut self.cache_overflow[idx],
+            &mut self.cache_overflows,
+        );
+        let had_grid_info =
+            !self.grid_infos.is_empty() && self.grid_infos.remove(&(slot.0 as u64)).is_some();
+        if !self.uniform_grids.is_empty() {
+            self.uniform_grids.remove(&(slot.0 as u64));
+        }
+        let cleared = if clear_cache || had_grid_info || self.caches[idx].is_empty() {
+            self.caches[idx].clear(&mut self.cache_overflow[idx], &mut self.cache_overflows);
+            true
+        } else {
+            false
+        };
+        if is_root {
+            self.parents[idx] = UNMOUNTED;
+        }
+        self.node_idx[idx] = target_state;
+        cleared
+    }
+
+    fn propagate_parked_cache_clears(
+        &mut self,
+        slots: &[SlotId],
+        is_root: &impl Fn(usize) -> bool,
+        target_state: u32,
+    ) {
+        for (k, &slot) in slots.iter().enumerate().rev() {
+            if is_root(k) {
+                continue;
+            }
+            let idx = slot.0 as usize;
+            if self.node_idx.get(idx).copied() != Some(target_state)
+                || !self.caches[idx].is_empty()
+            {
+                continue;
+            }
+            let mut cur = self.parents[idx];
+            while cur != UNMOUNTED {
+                let ci = cur as usize;
+                if self.node_idx.get(ci).copied() != Some(target_state)
+                    || self.caches[ci].is_empty()
+                {
+                    break;
+                }
+                self.caches[ci].clear(&mut self.cache_overflow[ci], &mut self.cache_overflows);
+                cur = self.parents[ci];
+            }
+        }
+    }
+
     /// Transitions eligible `UNMOUNTED` slots into `PARKED_STAGED` before `finish_flatten` so
     /// their styles, caches, boxes, and child slices stay resident while remaining excluded from
     /// `live_count()`.
@@ -135,46 +196,12 @@ impl LayoutStore {
             let idx = slot.0 as usize;
             debug_assert!(idx < self.meta.len());
             debug_assert_eq!(self.node_idx[idx], UNMOUNTED);
-            self.caches[idx].strip_overflow_measures(
-                &mut self.cache_overflow[idx],
-                &mut self.cache_overflows,
-            );
-            let had_grid_info =
-                !self.grid_infos.is_empty() && self.grid_infos.remove(&(slot.0 as u64)).is_some();
-            if !self.uniform_grids.is_empty() {
-                self.uniform_grids.remove(&(slot.0 as u64));
-            }
-            if clear_cache(k) || had_grid_info || self.caches[idx].is_empty() {
-                self.caches[idx].clear(&mut self.cache_overflow[idx], &mut self.cache_overflows);
-                any_cleared = true;
-            }
-            if is_root(k) {
-                self.parents[idx] = UNMOUNTED;
-            }
-            self.node_idx[idx] = PARKED_STAGED;
+            any_cleared |=
+                self.detach_slot_for_park(slot, is_root(k), clear_cache(k), PARKED_STAGED);
             self.staged_parked_count += 1;
         }
         if any_cleared {
-            for (k, &slot) in slots.iter().enumerate().rev() {
-                if is_root(k) {
-                    continue;
-                }
-                let idx = slot.0 as usize;
-                if !self.caches[idx].is_empty() {
-                    continue;
-                }
-                let mut cur = self.parents[idx];
-                while cur != UNMOUNTED {
-                    let ci = cur as usize;
-                    if self.node_idx.get(ci).copied() != Some(PARKED_STAGED)
-                        || self.caches[ci].is_empty()
-                    {
-                        break;
-                    }
-                    self.caches[ci].clear(&mut self.cache_overflow[ci], &mut self.cache_overflows);
-                    cur = self.parents[ci];
-                }
-            }
+            self.propagate_parked_cache_clears(slots, &is_root, PARKED_STAGED);
         }
     }
 
@@ -217,18 +244,30 @@ impl LayoutStore {
 
     /// Returns slots previously unparked during a discarded committing pass back to `PARKED` so a
     /// same-commit retry can warm-splice them again.
-    pub fn repark_slots(&mut self, items: impl IntoIterator<Item = (u64, SlotId, bool)>) {
-        for (key, slot, is_root) in items {
+    ///
+    /// Runs the same per-slot cache/grid cleanup and upward warm-ancestor invalidation as
+    /// [`Self::stage_park_slots`] so artifacts populated by a discarded `solve` (overflow measure
+    /// entries, `grid_infos`, `uniform_grids`, auto line-widget caches, or warm ancestors above
+    /// cleared children) never linger on `PARKED` slots.
+    pub fn repark_slots(
+        &mut self,
+        slots: &[SlotId],
+        key_of: impl Fn(usize) -> u64,
+        is_root: impl Fn(usize) -> bool,
+        clear_cache: impl Fn(usize) -> bool,
+    ) {
+        let mut any_cleared = false;
+        for (k, &slot) in slots.iter().enumerate() {
             let idx = slot.0 as usize;
-            if self.slot_owns_key(key, slot)
+            if self.slot_owns_key(key_of(k), slot)
                 && self.node_idx.get(idx).copied().is_some_and(is_mounted)
             {
-                self.node_idx[idx] = PARKED;
-                if is_root {
-                    self.parents[idx] = UNMOUNTED;
-                }
+                any_cleared |= self.detach_slot_for_park(slot, is_root(k), clear_cache(k), PARKED);
                 self.parked_count += 1;
             }
+        }
+        if any_cleared {
+            self.propagate_parked_cache_clears(slots, &is_root, PARKED);
         }
     }
 

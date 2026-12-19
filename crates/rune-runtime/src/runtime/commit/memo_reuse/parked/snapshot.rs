@@ -10,7 +10,7 @@ use super::check::{
 use super::*;
 
 #[inline]
-fn should_clear_parked_cache(node: &Node) -> bool {
+pub(super) fn should_clear_parked_cache(node: &Node) -> bool {
     !attach_taffy_children(node)
         || node
             .text_spec()

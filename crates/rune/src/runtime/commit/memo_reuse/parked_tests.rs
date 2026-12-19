@@ -85,7 +85,7 @@ fn assert_same_tree<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, ste
     assert_eq!(bytes_a, bytes_b, "{step}: paint instances must match");
 }
 
-fn step_both<S: 'static>(
+pub(super) fn step_both<S: 'static>(
     a: &mut Runtime<S>,
     b: &mut Runtime<S>,
     dt: f64,
@@ -101,12 +101,12 @@ fn step_both<S: 'static>(
 }
 
 #[derive(Clone)]
-struct TabState {
-    use_memo: bool,
-    active_tab: usize,
-    tab_outer_ver: u32,
-    tick: u32,
-    inert: bool,
+pub(super) struct TabState {
+    pub(super) use_memo: bool,
+    pub(super) active_tab: usize,
+    pub(super) tab_outer_ver: u32,
+    pub(super) tick: u32,
+    pub(super) inert: bool,
 }
 
 fn build_tab_body(tab: usize, use_memo: bool) -> El {
@@ -149,7 +149,7 @@ fn build_tab_body(tab: usize, use_memo: bool) -> El {
         .children(rows)
 }
 
-fn tab_view(s: &TabState, _: &mut Cx<TabState>) -> El {
+pub(super) fn tab_view(s: &TabState, _: &mut Cx<TabState>) -> El {
     let tab = s.active_tab;
     let body = maybe_memo(
         s.use_memo,
@@ -196,15 +196,8 @@ fn unmount_parks_and_warm_remount_splices_with_exact_parity_and_live_count() {
         rt_m.commit.memo_reuse.parked.total_nodes() >= MIN_PARK_LEN,
         "parked node count reflects detached subtree"
     );
-    assert!(
-        rt_m.commit.memo_reuse.parked.all_slots_parked_in(&rt_m.commit.layout),
-        "parked nodes must stay resident as PARKED LayoutStore slots"
-    );
-    assert_eq!(
-        rt_m.commit.layout.parked_count(),
-        rt_m.commit.memo_reuse.parked.total_nodes(),
-        "layout.parked_count must match parked total_nodes"
-    );
+    assert!(rt_m.commit.memo_reuse.parked.all_slots_parked_in(&rt_m.commit.layout));
+    assert_eq!(rt_m.commit.layout.parked_count(), rt_m.commit.memo_reuse.parked.total_nodes());
     assert_eq!(rt_m.commit.memo_reuse.parked.splice_count(), 0);
 
     // Switch back Tab 1 -> Tab 0: warm remount splices Tab 0 linearly from `ParkedSubtrees`
@@ -998,78 +991,4 @@ fn warm_nine_tab_switching_drops_text_layouts_on_park_and_splices_cleanly() {
     rt_c.frame(1.0 / 60.0);
     assert_eq!(rt_c.commit.memo_reuse.parked.len(), 1, "subtree still parks after dropping oversized custom layout");
     assert_eq!(rt_c.commit.memo_reuse.parked.retained_text_layout_count(), 0, "multi-cluster CustomTextLayout > 64 KiB must drop");
-}
-
-#[test]
-fn parked_slots_stay_resident_across_unrelated_commits_warm_unpark_and_evict() {
-    let init = |use_memo| TabState {
-        use_memo,
-        active_tab: 0,
-        tab_outer_ver: 0,
-        tick: 0,
-        inert: false,
-    };
-    let mut rt_m = Runtime::new(init(true), tab_view, (480.0, 360.0), Env::new(true, 1.0));
-    let mut rt_f = Runtime::new(init(false), tab_view, (480.0, 360.0), Env::new(true, 1.0));
-    step_both(&mut rt_m, &mut rt_f, 0.0, "init-0", |_| {});
-    assert_eq!(rt_m.commit.layout.parked_count(), 0);
-
-    // Park Tab 0 by switching to Tab 1.
-    step_both(&mut rt_m, &mut rt_f, 1.0 / 60.0, "park-0", |rt| {
-        rt.update(|s, tx| {
-            tx.instant();
-            s.active_tab = 1;
-        });
-    });
-    let parked_nodes = rt_m.commit.memo_reuse.parked.total_nodes();
-    assert!(parked_nodes >= MIN_PARK_LEN);
-    assert_eq!(rt_m.commit.layout.parked_count(), parked_nodes);
-    assert_eq!(rt_m.commit.layout.staged_parked_count(), 0);
-    assert!(rt_m.commit.memo_reuse.parked.all_slots_parked_in(&rt_m.commit.layout));
-
-    // Several unrelated commits on Tab 1 leave Tab 0's PARKED slots resident and intact.
-    for i in 0..4u32 {
-        step_both(&mut rt_m, &mut rt_f, 1.0 / 60.0, &format!("unrelated-{i}"), |rt| {
-            rt.update(|s, tx| {
-                tx.instant();
-                s.tick += 1;
-            });
-        });
-        assert_eq!(rt_m.commit.layout.parked_count(), parked_nodes);
-        assert!(rt_m.commit.memo_reuse.parked.all_slots_parked_in(&rt_m.commit.layout));
-    }
-
-    // Warm unpark Tab 0 -> splices cleanly with exact tree parity while parking Tab 1.
-    let cap_before = rt_m.commit.layout.storage_stats().slot_capacity;
-    let splices_before = rt_m.commit.memo_reuse.parked.splice_count();
-    step_both(&mut rt_m, &mut rt_f, 1.0 / 60.0, "warm-unpark-0", |rt| {
-        rt.update(|s, tx| {
-            tx.instant();
-            s.active_tab = 0;
-        });
-    });
-    assert_eq!(rt_m.commit.memo_reuse.parked.splice_count(), splices_before + 1);
-    assert!(rt_m.commit.layout.storage_stats().slot_capacity <= cap_before);
-    assert_eq!(
-        rt_m.commit.layout.parked_count(),
-        rt_m.commit.memo_reuse.parked.total_nodes(),
-    );
-
-    // rest() and release_hidden() release all parked LayoutStore slots with zero leak.
-    rt_m.rest();
-    assert_eq!(rt_m.commit.memo_reuse.parked.len(), 0);
-    assert_eq!(rt_m.commit.layout.parked_count(), 0);
-    assert_eq!(rt_m.commit.layout.staged_parked_count(), 0);
-    assert_eq!(rt_m.commit.layout.live_count(), rt_m.commit.memo.present_len);
-
-    rt_m.update(|s, tx| {
-        tx.instant();
-        s.active_tab = 1;
-    });
-    rt_m.frame(1.0 / 60.0);
-    assert!(rt_m.commit.layout.parked_count() >= MIN_PARK_LEN);
-    rt_m.core_mut().release_hidden();
-    assert_eq!(rt_m.commit.memo_reuse.parked.len(), 0);
-    assert_eq!(rt_m.commit.layout.parked_count(), 0);
-    assert_eq!(rt_m.commit.layout.resident_count(), 0);
 }
