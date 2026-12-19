@@ -4,9 +4,10 @@
 #![forbid(unsafe_code)]
 
 use super::check::{
-    attach_taffy_children, estimate_nodes_backing_bytes, scope_eq, under_mounted_virtual_list,
-    validate_flat_slice, virtual_has_offscreen_focus_or_pin,
+    attach_taffy_children, estimate_nodes_backing_bytes, is_descendant_path, scope_eq,
+    under_mounted_virtual_list, validate_flat_slice, virtual_has_offscreen_focus_or_pin,
 };
+use super::data::ParkedNestedMeta;
 use super::*;
 
 #[inline]
@@ -22,6 +23,117 @@ fn release_park_staging(staging: &mut Vec<ParkedFlatSubtree>, taffy: &mut Layout
     for entry in staging.drain(..) {
         taffy.release_staged_park_slots(entry.id_slot_pairs());
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_nested_meta(
+    flat_start: usize,
+    k: usize,
+    outer_k: usize,
+    old_nodes: &[Node],
+    taffy: &LayoutEngine,
+    virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
+    v: &crate::el::virtual_list::VirtualList,
+    outer_scroll_path: &str,
+    outer_horizontal: bool,
+) -> Option<ParkedNestedMeta> {
+    use crate::el::virtual_list::norm_f32_bits;
+    if !v.nested
+        || v.horizontal != outer_horizontal
+        || v.is_grid()
+        || v.sticky_headers.is_some()
+        || v.set_pos.is_some()
+        || v.row_labels.is_some()
+        || v.eager_set_items.is_some()
+        || !v.viewport.is_finite()
+        || v.viewport <= 0.0
+        || !v.top.is_finite()
+        || !v.tail.is_finite()
+        || !v.viewport_end_inset.is_finite()
+        || v.scroll_path.as_str() != outer_scroll_path
+    {
+        return None;
+    }
+    let layout = taffy.layout(old_nodes[flat_start + k].taffy);
+    let cross = if v.horizontal { layout.h } else { layout.w };
+    if !(cross.is_finite() && cross > 0.0) {
+        return None;
+    }
+    let rows = v.selection.pins.source().and_then(|s| s.rebuild()).cloned()?;
+    if rows.count != v.keys.len() || rows.deps.is_none() || !rows.is_tracked() {
+        return None;
+    }
+    let outer_abs = flat_start + outer_k;
+    let mut child = flat_start + k;
+    let mut steps = 0usize;
+    let mut passed_outer = false;
+    let (scroll_spec, scroll_axes, scroll_edges) = loop {
+        steps += 1;
+        if steps > old_nodes.len() {
+            return None;
+        }
+        let p = old_nodes[child].parent()?;
+        let pn = old_nodes.get(p)?;
+        if pn.is_moved_stub() {
+            return None;
+        }
+        let matches_axis = if v.horizontal { pn.scroll_axes.x() } else { pn.scroll_axes.y() };
+        if !passed_outer {
+            if pn.virtual_list() {
+                let row_key = old_nodes[child].key.as_deref()?;
+                let pv = virtuals.get(pn.path.as_str())?;
+                if !pv.shown.contains(row_key)
+                    || !pv.index_of(row_key).is_some_and(|i| pv.is_mounted(i))
+                    || !pv
+                        .selection
+                        .pins
+                        .source()
+                        .and_then(|s| s.rebuild())
+                        .is_some_and(|r| r.is_tracked())
+                {
+                    return None;
+                }
+            }
+            if p == outer_abs {
+                passed_outer = true;
+                if let Some(spec) = pn.scroll
+                    && matches_axis
+                {
+                    if pn.path.as_str() == outer_scroll_path && !pn.hidden() {
+                        break (spec, pn.scroll_axes, pn.scroll_edges);
+                    }
+                    return None;
+                }
+            } else if pn.scroll.is_some() && matches_axis {
+                return None;
+            }
+        } else if pn.path.as_str() == outer_scroll_path {
+            let spec = pn.scroll?;
+            if !matches_axis || pn.hidden() {
+                return None;
+            }
+            break (spec, pn.scroll_axes, pn.scroll_edges);
+        } else if pn.scroll.is_some() && matches_axis {
+            return None;
+        }
+        child = p;
+    };
+    Some(ParkedNestedMeta {
+        rows,
+        viewport_bits: norm_f32_bits(v.viewport),
+        viewport_end_inset_bits: norm_f32_bits(v.viewport_end_inset),
+        tail: v.tail,
+        passed: v.passed(),
+        committed_cross_bits: norm_f32_bits(cross),
+        visible_inset: v.visible_inset,
+        skip_eager_selection: v.selection.skip_eager_selection,
+        sole_scroll_child: v.sole_scroll_child,
+        scroll_sticky: scroll_spec.stick_bottom,
+        scroll_axes,
+        scroll_no_anchor: scroll_edges.no_anchor,
+        scroll_anchor_off_top: scroll_edges.anchor_off_top(),
+        scroll_resize_proportion: scroll_edges.resize_proportion,
+    })
 }
 
 fn live_core_matches(
@@ -92,7 +204,14 @@ fn live_core_matches(
         }
     }
 
-    for vm in core.virtuals.iter() {
+    let has_nested = core.virtuals.iter().any(|vm| vm.nested.is_some());
+    let mut vlist_ks: Vec<usize> = if has_nested {
+        Vec::with_capacity(core.virtuals.len())
+    } else {
+        Vec::new()
+    };
+    let mut scan_k = 0usize;
+    for (vi, vm) in core.virtuals.iter().enumerate() {
         let Some(v) = virtuals.get(vm.path.as_ref()) else {
             return false;
         };
@@ -116,6 +235,42 @@ fn live_core_matches(
             || !v.row_reads.hold()
         {
             return false;
+        }
+        if has_nested {
+            let Some(rel) = slice[scan_k..].iter().position(|n| n.virtual_list()) else {
+                return false;
+            };
+            let k = scan_k + rel;
+            scan_k = k + 1;
+            if slice[k].path.as_str() != vm.path.as_ref() {
+                return false;
+            }
+            if let Some(nm) = vm.nested.as_deref() {
+                let Some(outer_idx) = core.virtuals[..vi]
+                    .iter()
+                    .position(|o| is_descendant_path(vm.path.as_ref(), o.path.as_ref()))
+                else {
+                    return false;
+                };
+                let outer = &core.virtuals[outer_idx];
+                let Some(live_nm) = capture_nested_meta(
+                    flat.start,
+                    k,
+                    vlist_ks[outer_idx],
+                    old_nodes,
+                    taffy,
+                    virtuals,
+                    v,
+                    outer.scroll_path.as_ref(),
+                    outer.horizontal,
+                ) else {
+                    return false;
+                };
+                if !nm.matches(&live_nm) {
+                    return false;
+                }
+            }
+            vlist_ks.push(k);
         }
     }
 
@@ -344,6 +499,7 @@ fn build_parked_subtree(
     let mut hover_withins = Vec::new();
     let mut langs = Vec::new();
     let mut parked_virtuals: Vec<ParkedVirtualMeta> = Vec::new();
+    let mut parked_virtual_ks: Vec<usize> = Vec::new();
     let mut has_pixel_aspect = false;
     let mut has_pixels = false;
 
@@ -367,6 +523,25 @@ fn build_parked_subtree(
                 v.has_deferred_overscan_fill().then(|| v.mounted_row_range());
             let mounted_keys = collect_mounted_row_keys(slice, flat.start, k, v)?;
             let measured_env = v.measured_env()?;
+            let nested = parked_virtuals
+                .iter()
+                .position(|o| is_descendant_path(old.path.as_str(), o.path.as_ref()))
+                .and_then(|oi| {
+                    let outer = &parked_virtuals[oi];
+                    capture_nested_meta(
+                        flat.start,
+                        k,
+                        parked_virtual_ks[oi],
+                        old_nodes,
+                        taffy,
+                        virtuals,
+                        v,
+                        outer.scroll_path.as_ref(),
+                        outer.horizontal,
+                    )
+                    .map(Box::new)
+                });
+            parked_virtual_ks.push(k);
             parked_virtuals.push(ParkedVirtualMeta {
                 path: old.path.as_str().into(),
                 mounted,
@@ -380,6 +555,7 @@ fn build_parked_subtree(
                 grid_cols: v.grid_cols,
                 measured_env,
                 selection_scope: v.selection.scope.clone(),
+                nested,
             });
         }
 

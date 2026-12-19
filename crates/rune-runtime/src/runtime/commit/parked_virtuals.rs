@@ -45,8 +45,8 @@ impl ParkedAt {
 }
 
 #[derive(Clone)]
-struct ParkedVirtual {
-    path: Box<str>,
+#[doc(hidden)] pub struct ParkedVirtual {
+    #[doc(hidden)] pub path: Box<str>,
     #[doc(hidden)] pub list: VirtualList,
     parked_at: ParkedAt,
 }
@@ -183,6 +183,26 @@ impl RecentVirtuals {
         self.total_keys = self.total_keys.saturating_sub(entry.list.keys.len());
         entry.list.mark_restored(horizontal, env);
         Some(entry.list)
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn peek(&self, path: &str) -> Option<&VirtualList> {
+        self.entries.iter().find(|e| &*e.path == path).map(|e| &e.list)
+    }
+
+    /// Removes a parked entry with its prior LRU index without calling `mark_restored`, so a
+    /// speculative warm-splice probe can return it untouched via [`Self::restore_raw`] on mismatch.
+    #[doc(hidden)] pub fn take_raw(&mut self, path: &str) -> Option<(usize, ParkedVirtual)> {
+        let idx = self.entries.iter().position(|e| &*e.path == path)?;
+        let entry = self.entries.remove(idx)?;
+        self.total_keys = self.total_keys.saturating_sub(entry.list.keys.len());
+        Some((idx, entry))
+    }
+
+    /// Re-inserts a parked entry taken by [`Self::take_raw`] at its prior LRU slot.
+    #[doc(hidden)] pub fn restore_raw(&mut self, idx: usize, entry: ParkedVirtual) {
+        self.total_keys += entry.list.keys.len();
+        self.entries.insert(idx.min(self.entries.len()), entry);
     }
 
     /// Snapshots all parked entries if at least one matches `matches`, so an isolated

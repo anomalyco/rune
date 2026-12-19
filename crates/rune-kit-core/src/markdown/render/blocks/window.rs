@@ -743,19 +743,26 @@ impl Renderer<'_> {
         // - Width/style changes and same-width edits to previously measured off-screen blocks bump
         //   `est_ver` (and `prefix_ver` on settled edits), clearing stale off-screen measured
         //   heights for every block whose height changed while leaving untouched rows measured.
-        let mut vblocks = col()
-            .key("vblocks")
-            .w_full()
-            .transition(rune::Transition::none())
-            .growth(rune::GrowthSpec::default())
-            .exact_rows()
-            .virtual_selection_skip_eager(true)
-            .virtual_rows_erased(
-                block_count,
-                uniform_est,
-                move |_, i| key_snap.block_key(i),
-                move |_, i| build_snap.build_block(i),
-            )
+        // Capture `RowSource::tracked = true` even when built inside a plain `rune::memo` (whose
+        // `Paused` guard suppresses raw reads). The closures ignore `StateRef` and read immutable
+        // `Rc` snapshots, while `Deferred::record(_, true, _)` still records any `Tracked` read in
+        // unmemoized block builders/callbacks so live and parked nested reuse stay sound.
+        let mut vblocks = {
+            let _tracked = rune_core::tracked::ReadScope::new();
+            col()
+                .key("vblocks")
+                .w_full()
+                .transition(rune::Transition::none())
+                .growth(rune::GrowthSpec::default())
+                .exact_rows()
+                .virtual_selection_skip_eager(true)
+                .virtual_rows_erased(
+                    block_count,
+                    uniform_est,
+                    move |_, i| key_snap.block_key(i),
+                    move |_, i| build_snap.build_block(i),
+                )
+        }
             .virtual_rows_version(prefix_ver)
             .virtual_rows_prefix_version(prefix_ver)
             .virtual_rows_append_only()

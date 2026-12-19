@@ -90,6 +90,46 @@ impl ParkedKey {
     #[doc(hidden)] pub hover_within: Option<(Anim, Anim)>,
 }
 
+/// Extra snapshot metadata for a nested `virtual_rows` list sharing an enclosing parked
+/// scrollport, validated fail-closed on warm return without rebuilding the outer row's `El`.
+#[doc(hidden)] pub struct ParkedNestedMeta {
+    #[doc(hidden)] pub rows: std::rc::Rc<crate::el::virtual_rows::RowSource>,
+    #[doc(hidden)] pub viewport_bits: u32,
+    #[doc(hidden)] pub viewport_end_inset_bits: u32,
+    #[doc(hidden)] pub tail: f64,
+    #[doc(hidden)] pub passed: bool,
+    #[doc(hidden)] pub committed_cross_bits: u32,
+    #[doc(hidden)] pub visible_inset: (f32, f32),
+    #[doc(hidden)] pub skip_eager_selection: bool,
+    #[doc(hidden)] pub sole_scroll_child: bool,
+    #[doc(hidden)] pub scroll_sticky: bool,
+    #[doc(hidden)] pub scroll_axes: crate::el::ScrollAxes,
+    #[doc(hidden)] pub scroll_no_anchor: bool,
+    #[doc(hidden)] pub scroll_anchor_off_top: bool,
+    #[doc(hidden)] pub scroll_resize_proportion: bool,
+}
+
+impl ParkedNestedMeta {
+    #[inline]
+    pub(super) fn matches(&self, other: &Self) -> bool {
+        std::rc::Rc::ptr_eq(&self.rows, &other.rows)
+            && self.viewport_bits == other.viewport_bits
+            && self.viewport_end_inset_bits == other.viewport_end_inset_bits
+            && self.tail.to_bits() == other.tail.to_bits()
+            && self.passed == other.passed
+            && self.committed_cross_bits == other.committed_cross_bits
+            && self.visible_inset.0.to_bits() == other.visible_inset.0.to_bits()
+            && self.visible_inset.1.to_bits() == other.visible_inset.1.to_bits()
+            && self.skip_eager_selection == other.skip_eager_selection
+            && self.sole_scroll_child == other.sole_scroll_child
+            && self.scroll_sticky == other.scroll_sticky
+            && self.scroll_axes == other.scroll_axes
+            && self.scroll_no_anchor == other.scroll_no_anchor
+            && self.scroll_anchor_off_top == other.scroll_anchor_off_top
+            && self.scroll_resize_proportion == other.scroll_resize_proportion
+    }
+}
+
 /// Snapshot of one `virtual_rows` list inside a parked subtree, validated fail-closed on warm
 /// return (env, reads, scroll/selection state, mounted geometry, and exact mounted row keys).
 #[doc(hidden)] pub struct ParkedVirtualMeta {
@@ -108,6 +148,7 @@ impl ParkedKey {
     #[doc(hidden)] pub grid_cols: usize,
     #[doc(hidden)] pub measured_env: crate::el::virtual_list::VirtualParkEnv,
     #[doc(hidden)] pub selection_scope: crate::runtime::selectable::virtual_selection::Scope,
+    #[doc(hidden)] pub nested: Option<Box<ParkedNestedMeta>>,
 }
 
 impl ParkedVirtualMeta {
@@ -130,6 +171,11 @@ impl ParkedVirtualMeta {
             )
             .saturating_add(keys_bytes)
             .saturating_add(crate::memo::reads_heap_bytes(&self.row_reads))
+            .saturating_add(self.nested.as_ref().map_or(0, |_| {
+                size_of::<ParkedNestedMeta>()
+                    .saturating_add(2 * size_of::<usize>())
+                    .saturating_add(size_of::<crate::el::virtual_rows::RowSource>())
+            }))
     }
 }
 
