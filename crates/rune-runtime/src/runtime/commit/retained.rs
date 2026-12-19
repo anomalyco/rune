@@ -209,6 +209,7 @@ impl Measurement<'_> {
                     plan.region_reads = crate::memo::RetainedRegionReads {
                         window_size: child_cx.window_size_read.get(),
                         window_focused: child_cx.window_focused_read.get(),
+                        system_screen_reader: child_cx.system_screen_reader_read.get(),
                         clock_generation: child_cx.clock_generation_read.get(),
                         keyboard_inset: child_cx.keyboard_inset_read.get(),
                         wall_wake: child_cx.wall_wake.get(),
@@ -741,6 +742,7 @@ impl Measurement<'_> {
             shader_status_reads: Some(self.shader_status_reads),
             network_status_read: Some(self.network_status_read),
             shortcuts_inhibit_status_read: Some(self.shortcuts_inhibit_status_read),
+            system_screen_reader_read: None,
             clock_generation_read: None, keyboard_inset_read: None,
             view_wall_wake: None,
             app_drag_read: None,

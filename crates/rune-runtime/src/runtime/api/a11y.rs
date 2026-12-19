@@ -50,9 +50,23 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     #[doc(hidden)] pub fn a11y_deactivate(&mut self) { self.core_mut().a11y_deactivate(); }
 
-    #[cfg(any(test, feature = "test-helpers"))]
+    /// Whether the host currently reports an active OS screen reader, matching
+    /// [`Cx::system_screen_reader`](crate::Cx::system_screen_reader) and
+    /// [`Tx::system_screen_reader`](crate::Tx::system_screen_reader). Defaults to `false` in
+    /// headless runs and on platforms without a cached OS probe (including `wasm32`).
     #[inline(always)]
-    #[doc(hidden)] pub fn set_system_screen_reader(&mut self, active: bool) {
+    pub fn system_screen_reader(&self) -> bool {
+        self.core().host.system_screen_reader
+    }
+
+    /// Sets what [`Self::system_screen_reader`],
+    /// [`Cx::system_screen_reader`](crate::Cx::system_screen_reader), and
+    /// [`Tx::system_screen_reader`](crate::Tx::system_screen_reader) report (for hosts and
+    /// headless tests). Marks the view dirty only when the value changes and the last committed
+    /// view (or a reused `memo` / `region`) read `Cx::system_screen_reader`, and disarms any
+    /// pending covered-window accessibility refresh when turned off.
+    #[inline(always)]
+    pub fn set_system_screen_reader(&mut self, active: bool) {
         self.core_mut().set_system_screen_reader(active);
     }
 

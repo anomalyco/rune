@@ -90,14 +90,31 @@ impl RuntimeCore {
         self.has_input_waiting() || self.drag_ends_pending() || self.files_held()
     }
 
+    /// Whether the last committed view or a mounted retained region read
+    /// [`Cx::system_screen_reader`](crate::Cx::system_screen_reader).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[inline]
+    #[doc(hidden)] pub fn system_screen_reader_read(&self) -> bool {
+        self.host.system_screen_reader_read || self.commit.retained.system_screen_reader_read()
+    }
+
     /// Records whether the OS currently reports an active screen reader. Disarms any pending
-    /// covered-window accessibility refresh when turned off.
+    /// covered-window accessibility refresh when turned off, and marks the view dirty when the
+    /// value changes and the last committed view or a mounted retained region read
+    /// [`Cx::system_screen_reader`](crate::Cx::system_screen_reader).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     #[doc(hidden)] pub fn set_system_screen_reader(&mut self, active: bool) {
-        self.host.system_screen_reader = active;
         if !active {
             self.host.covered_a11y.reset();
+        }
+        if self.host.system_screen_reader == active {
+            return;
+        }
+        self.host.system_screen_reader = active;
+        self.host.system_screen_reader_cell.set(active);
+        if self.system_screen_reader_read() {
+            self.commit.dirty = true;
         }
     }
 
