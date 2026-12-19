@@ -481,3 +481,27 @@ fn submenu_open_path_is_shared_across_clones_and_ignored_by_partial_eq() {
     req1.submenu_open_path().borrow_mut().clear();
     assert!(clone1.submenu_open_path().borrow().is_empty());
 }
+
+#[test]
+fn badge_builder_suppresses_empty_serializes_json_and_formats_fallback() {
+    use std::borrow::Cow;
+
+    assert_eq!(PopupItem::new("plain", "Plain").badge_text(), None);
+    assert_eq!(PopupItem::new("empty", "Empty").badge("").badge_text(), None);
+    assert_eq!(PopupItem::new("host", "prod-db").badge("offline").badge_text(), Some("offline"));
+    assert_eq!(PopupItem::new("cleared", "Cleared").badge("offline").badge("").badge_text(), None);
+
+    let json = PopupMenu::new()
+        .item(PopupItem::new("plain", "Plain"))
+        .item(PopupItem::new("empty", "Empty").badge(""))
+        .item(PopupItem::new("host", "prod-db").badge("offline"))
+        .to_json();
+    let items = json["items"].as_array().expect("items array");
+    assert_eq!(items[0].get("badge"), None);
+    assert_eq!(items[1].get("badge"), None);
+    assert_eq!(items[2]["badge"], "offline");
+
+    assert!(matches!(format_title_with_badge("prod-db", None), Cow::Borrowed("prod-db")));
+    assert!(matches!(format_title_with_badge("prod-db", Some("")), Cow::Borrowed("prod-db")));
+    assert_eq!(format_title_with_badge("prod-db", Some("offline")), "prod-db (offline)");
+}

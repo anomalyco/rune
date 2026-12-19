@@ -81,7 +81,7 @@ mod selector_fast_path_tests;
 pub use reads::{
     Reads, Replayed, RetainedRegionReads, in_retained_region_reads, read_a11y_active, read_anchor_placement, read_caret, read_clock_generation, read_edr_headroom,
     read_field_selection, read_keyboard_inset, read_keyboard_resizes_viewport, record_keyboard_shift, read_layout, read_layout_with,
-    read_blur_allowed, read_network_status, read_popup_open, read_selection, read_shader_status, read_shortcuts_inhibit_status, read_system_chrome,
+    read_blur_allowed, read_network_status, read_popup_open, read_selection, read_shader_status, read_shortcuts_inhibit_status, read_system_chrome, read_system_screen_reader,
     read_touch_selection, read_unoccluded_viewport_size, read_visible_viewport, read_wall_wake, read_window_focused, read_window_height,
     read_window_size, read_window_width,
     reads_heap_bytes,
@@ -657,22 +657,62 @@ pub fn memo_with_hash(id: impl IntoMemoKey, version: u64, build: impl FnOnce() -
     memo_inner(&mut key, version, false, &mut || build.take().expect("memo builds once")())
 }
 
+/// Like [`memo`], but exempts this subtree from debug stale-reuse verification
+/// (`RUNE_VERIFY_MEMO`, [`set_verify_mode`], `Runtime::verify_memos`).
+///
+/// Use this only for memos whose cached output is intentionally allowed to lag behind a fresh
+/// rebuild (such as a live diagnostic counter or debug overlay). In debug builds with verification
+/// enabled, cache hits never re-run `build`, do not advance the verification sample counter, and
+/// emit no warnings or panics. Identical to [`memo`] in release builds.
+#[inline]
+#[cfg_attr(debug_assertions, track_caller)]
+pub fn memo_unverified(id: impl IntoMemoKey, version: impl Hash, build: impl FnOnce() -> El) -> El {
+    let mut key = Some(id);
+    let mut build = Some(build);
+    memo_inner_impl(&mut key, hash_of(&version), false, false, &mut || {
+        build.take().expect("memo builds once")()
+    })
+}
+
 /// A memo, or with `region` a [`region`]: a region's reads of [`Tracked`](crate::Tracked)
 /// values join its reads. A memo's don't: its version says when it builds again, as it always
 /// has, so a cell that moves every frame (a clock) it reads doesn't rebuild it.
+#[inline]
 #[cfg_attr(debug_assertions, track_caller)]
 #[doc(hidden)] pub fn memo_inner(key: &mut dyn MemoKeySlot, raw_version: u64, region: bool, build: &mut dyn FnMut() -> El) -> El {
+    memo_inner_impl(key, raw_version, region, true, build)
+}
+
+#[cfg_attr(debug_assertions, track_caller)]
+fn memo_inner_impl(key: &mut dyn MemoKeySlot, raw_version: u64, region: bool, verify: bool, build: &mut dyn FnMut() -> El) -> El {
+    #[cfg(not(debug_assertions))]
+    let _ = verify;
     let (id, root_key, version, store) = match prepare_step(StepKey::Named { key, raw_version }) {
         PrepStep::Reuse(built, cached_key) => {
             #[cfg(debug_assertions)]
-            if !region && let Some(strict) = verify::should_verify_hit() {
+            if !region && verify && let Some(strict) = verify::should_verify_hit() {
                 let el = built.placeholder(cached_key);
-                verify::verify_memo_hit(&el, &built, key.as_str(), strict, build);
+                verify::verify_memo_hit(
+                    &el,
+                    &built,
+                    key.as_str(),
+                    strict,
+                    std::panic::Location::caller(),
+                    build,
+                );
                 return el;
             }
             return built.placeholder(cached_key);
         }
-        PrepStep::Plain => return keyed(build(), key.take_rc()),
+        PrepStep::Plain => {
+            #[cfg(debug_assertions)]
+            let _guard = match verify::named_step(key.as_str(), raw_version, verify) {
+                verify::NamedStep::Reuse(built, cached_key) => return built.placeholder(cached_key),
+                verify::NamedStep::Run(guard) => Some(guard),
+                verify::NamedStep::Plain => None,
+            };
+            return keyed(build(), key.take_rc());
+        }
         PrepStep::Build { id, root_key, version, store } => (id, root_key, version, store),
     };
     #[cfg(debug_assertions)]

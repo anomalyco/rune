@@ -634,3 +634,73 @@ fn from_popup_menu_nested_submenu_reclick_stays_open_and_a11y_click_focuses() {
     assert_eq!(focused(&rt).as_deref(), Some("pm-sub-0-0"));
     assert!(rt.live_only_warnings().is_empty(), "{:?}", rt.live_only_warnings());
 }
+
+#[test]
+fn from_popup_menu_forwards_badge_and_leaves_plain_items_unchanged() {
+    use rune::rune_json::Value;
+
+    fn find_a11y<'a>(node: &'a Value, key: &str) -> Option<&'a Value> {
+        if node.get("key").and_then(Value::as_str) == Some(key) {
+            return Some(node);
+        }
+        node.get("children")
+            .and_then(Value::as_array)
+            .and_then(|kids| kids.iter().find_map(|child| find_a11y(child, key)))
+    }
+
+    let open_menu = |menu: PopupMenu| {
+        let mut rt = App::new(AppSpec::new("kit-popup-badge", (480.0, 320.0), Demo::default, view))
+            .in_window_popup_menus(true)
+            .on_popup_menu(|s: &mut Demo, req: PopupMenuRequest, _| s.popup = Some(req))
+            .headless_runtime((480.0, 320.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.update(move |_, tx| {
+            tx.popup_menu(menu.clone(), (24.0, 24.0), |s: &mut Demo, p, _| {
+                s.picks.push(p.map(str::to_owned));
+            });
+        });
+        for _ in 0..4 {
+            rt.frame(0.0);
+        }
+        rt
+    };
+    let snapshot = |rt: &rune::Runtime<Demo>| {
+        rt.elements().into_iter().map(|e| (e.path, e.key, e.text)).collect::<Vec<_>>()
+    };
+
+    let plain_rt = open_menu(PopupMenu::new().item(PopupItem::new("host", "prod-db")));
+    let empty_rt = open_menu(PopupMenu::new().item(PopupItem::new("host", "prod-db").badge("")));
+    assert_eq!(snapshot(&plain_rt), snapshot(&empty_rt), "empty badge must match unset badge");
+    assert_eq!(plain_rt.accessibility_json(), empty_rt.accessibility_json());
+    assert!(!plain_rt.elements().iter().any(|e| e.key.as_deref() == Some("badge")));
+
+    let badged_rt = open_menu(
+        PopupMenu::new()
+            .item(PopupItem::new("host", "prod-db").badge("offline"))
+            .item(PopupItem::new("plain", "Plain")),
+    );
+    let els = badged_rt.elements();
+    let host_row = els.iter().find(|e| e.key.as_deref() == Some("pm-item-host")).expect("host row");
+    let plain_row = els.iter().find(|e| e.key.as_deref() == Some("pm-item-plain")).expect("plain row");
+    let host_badge = els
+        .iter()
+        .find(|e| e.key.as_deref() == Some("badge") && e.path.starts_with(&host_row.path))
+        .expect("badge chip mounted on host row");
+    assert!(
+        els.iter().any(|e| e.text.as_deref() == Some("offline") && e.path.starts_with(&host_badge.path)),
+        "badge text rendered inside badge chip",
+    );
+    assert!(
+        !els.iter().any(|e| e.key.as_deref() == Some("badge") && e.path.starts_with(&plain_row.path)),
+        "plain item must not mount a badge chip",
+    );
+    let tree = badged_rt.accessibility_json();
+    assert_eq!(
+        find_a11y(&tree, "pm-item-host").and_then(|n| n.get("description")).and_then(Value::as_str),
+        Some("offline"),
+    );
+    assert_eq!(
+        find_a11y(&tree, "pm-item-plain").and_then(|n| n.get("description")).and_then(Value::as_str),
+        None,
+    );
+}

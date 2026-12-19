@@ -217,15 +217,20 @@ impl RuntimeCore {
         let scale = self.env.scale;
         let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
         super::ensure_row_text_shapes(&mut self.tree.nodes[..present_len], row_start, row_end, scale);
-        solve_single_row_subtree(
-            &mut self.commit.layout,
-            &self.tree.nodes[..present_len],
-            &self.tree.tables,
-            &mut self.text,
-            scale,
-            row_start,
-            row_end,
-        );
+        {
+            let _layout_time = crate::runtime::host_hooks::frame_profile_scope(
+                crate::frame::profile::Phase::Layout,
+            );
+            solve_single_row_subtree(
+                &mut self.commit.layout,
+                &self.tree.nodes[..present_len],
+                &self.tree.tables,
+                &mut self.text,
+                scale,
+                row_start,
+                row_end,
+            );
+        }
         place_row_descendants(
             &self.commit.layout,
             &mut self.tree.nodes[..present_len],
@@ -261,7 +266,6 @@ impl RuntimeCore {
             self.scene.land_frame(row_id, row_local);
         }
         self.tree.nodes[row_start].epoch = crate::runtime::paint::state::next_epoch();
-        self.paint.record_moved([row_id]);
         for j in (row_start + 1)..row_end {
             let has_inline = {
                 let n = &mut self.tree.nodes[j];
@@ -297,8 +301,8 @@ impl RuntimeCore {
             if self.scene.contains(nid) {
                 self.scene.land_frame(nid, local);
             }
-            self.paint.record_moved([nid]);
         }
+        self.paint.record_moved(self.tree.nodes[row_start..row_end].iter().map(|n| n.id));
     }
 
     #[inline]

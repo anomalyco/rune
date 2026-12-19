@@ -157,6 +157,7 @@ impl Measurement<'_> {
             let region_reads = crate::memo::RetainedRegionReads {
                 window_size: child_cx.window_size_read.get(),
                 window_focused: child_cx.window_focused_read.get(),
+                system_screen_reader: child_cx.system_screen_reader_read.get(),
                 clock_generation: child_cx.clock_generation_read.get(),
                 keyboard_inset: child_cx.keyboard_inset_read.get(),
                 blur_allowed: child_cx.blur_allowed_read.get(),
@@ -170,6 +171,7 @@ impl Measurement<'_> {
             }
             child_cx.window_size_read.set(cx::WindowSizeRead::NONE);
             child_cx.window_focused_read.set(false);
+            child_cx.system_screen_reader_read.set(false);
             child_cx.clock_generation_read.set(false);
             child_cx.keyboard_inset_read.set(false);
             child_cx.blur_allowed_read.set(false);

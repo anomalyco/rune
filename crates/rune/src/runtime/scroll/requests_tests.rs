@@ -143,8 +143,8 @@ fn walk(inputs: &[Input], old: &Old, real: &Requests, sequence: &mut Vec<Input>)
         sequence.push(input);
         let (mut old, mut real) = (old.clone(), real.clone());
         assert_eq!(drive(&mut real, input), old.apply(input), "{sequence:?}");
-        let snapshot = Old { keeps: real.keeps().map(|k| OldKeep { path: k.path.clone(), viewport: k.viewport.clone(),
-            was: k.was, virtual_row: k.virtual_row.clone(), hold: k.hold.as_ref().map(|h| (h.path.clone(), h.inset)) }).collect(),
+        let snapshot = Old { keeps: real.keeps().map(|k| OldKeep { path: k.path.as_str().to_owned(), viewport: k.viewport.as_str().to_owned(),
+            was: k.was, virtual_row: k.virtual_row.as_ref().map(|(v, r, y)| (v.as_str().to_owned(), r.clone(), *y)), hold: k.hold.as_ref().map(|h| (h.path.as_str().to_owned(), h.inset)) }).collect(),
             scroll_reveals: real.reveals().map(|r| OldReveal { viewport: r.viewport.clone(), scope: r.scope.clone(),
                 key: r.key.clone(), center: r.center, at_end: r.at_end }).collect() };
         assert_eq!(snapshot, old, "{sequence:?}");
@@ -857,3 +857,6 @@ fn cancel_viewport_already_visible_reveal_and_caret_follow_preserve_sibling_hold
         "caret-follow in right viewport must preserve left viewport's hold"
     );
 }
+
+#[path = "anchor_scope_tests.rs"]
+mod anchor_scope_tests;

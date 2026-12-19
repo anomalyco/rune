@@ -144,6 +144,7 @@ impl RuntimeCore {
             network_status_read: false,
             shortcuts_inhibit_status_read: false,
             blur_allowed_read: false,
+            system_screen_reader_read: false,
             clock_generation_read: false,
             view_wall_wake: None,
             app_drag_pointer: None,

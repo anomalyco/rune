@@ -91,8 +91,12 @@ impl VisibleInput {
     #[doc(hidden)] pub commit_gen: u64,
     #[doc(hidden)] pub nodes_gen: u64,
     #[doc(hidden)] pub meta_nodes_gen: u64,
+    #[doc(hidden)] pub meta_commit_gen: u64,
     #[doc(hidden)] pub retained_splices: u64,
+    #[doc(hidden)] pub same_topo_rebuilds: u64,
     #[doc(hidden)] pub no_exiting: bool,
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[doc(hidden)] pub meta_rebuilds: usize,
     #[doc(hidden)] pub observer_sig: u64,
     #[doc(hidden)] pub page_top_bits: u32,
     #[doc(hidden)] pub page_view_bits: u32,
@@ -503,20 +507,17 @@ impl RuntimeCore {
         let no_exiting = self.scene.exiting().is_empty() && self.tree.nodes.len() == present_len;
         let (top_bits, view_bits, vp_w_bits, scale_bits) =
             (top.to_bits(), view.to_bits(), self.viewport.0.to_bits(), s.to_bits());
+        let same_topo_rebuilds = self.tree.report_gates.same_topo_rebuilds();
+        let meta_nodes_gen = self.tree.report_gates.visible.meta_nodes_gen;
+        let meta_commit_gen = self.tree.report_gates.visible.meta_commit_gen;
         let mut entries = std::mem::take(&mut self.tree.report_gates.visible.entries);
         let mut meta = std::mem::take(&mut self.tree.report_gates.visible.meta);
         let mut changed = std::mem::take(&mut self.tree.report_gates.visible.changed);
         changed.clear();
-        if self.tree.report_gates.visible.meta_nodes_gen != nodes_gen
-            || meta.len() != observers.on_visible.len()
-        {
-            meta.clear();
-            meta.extend(observers.on_visible.iter().map(|&i| self.compute_visible_meta(i)));
-            self.tree.report_gates.visible.meta_nodes_gen = nodes_gen;
-        }
         let mut cached_sig: Option<u64> = None;
-        let (header_same, exact_tree, retained_hit) = {
-            let gate = &self.tree.report_gates.visible;
+        let (header_same, exact_tree, retained_hit, same_topo_hit) = {
+            let gates = &self.tree.report_gates;
+            let gate = &gates.visible;
             let base_ok = gate.active
                 && gate.page_top_bits == top_bits
                 && gate.page_view_bits == view_bits
@@ -524,13 +525,16 @@ impl RuntimeCore {
                 && gate.scale_bits == scale_bits
                 && entries.len() == observers.on_visible.len();
             let exact = gate.commit_gen == commit_gen && gate.nodes_gen == nodes_gen;
-            let retained = base_ok
+            let delta = commit_gen.wrapping_sub(gate.commit_gen);
+            let ret_delta = retained_splices.wrapping_sub(gate.retained_splices);
+            let retained_only = delta != 0 && delta == ret_delta;
+            let same_topo_only = !retained_only
+                && gates.same_topo_only(delta, ret_delta, gate.same_topo_rebuilds, nodes_gen);
+            let sig_ok = base_ok
                 && !exact
                 && no_exiting
                 && gate.no_exiting
-                && commit_gen != gate.commit_gen
-                && commit_gen.wrapping_sub(gate.commit_gen)
-                    == retained_splices.wrapping_sub(gate.retained_splices)
+                && (retained_only || same_topo_only)
                 && *cached_sig.get_or_insert_with(|| {
                     layout_read::reports::observer_nodes_sig(
                         &observers.on_visible,
@@ -538,23 +542,60 @@ impl RuntimeCore {
                         false,
                     )
                 }) == gate.observer_sig;
-            (base_ok && (exact || retained), exact, retained)
+            let retained = sig_ok && retained_only;
+            let same_topo = sig_ok && same_topo_only;
+            (base_ok && (exact || retained || same_topo), exact, retained, same_topo)
         };
         if header_same {
-            for (k, (&i, &m)) in observers.on_visible.iter().zip(&meta).enumerate() {
+            let reusable_prefix = if meta_nodes_gen == nodes_gen
+                && meta.len() == observers.on_visible.len()
+            {
+                usize::MAX
+            } else if (retained_hit || same_topo_hit)
+                && meta.len() == observers.on_visible.len()
+            {
+                self.tree
+                    .report_gates
+                    .clean_prefix_for(meta_commit_gen, commit_gen, nodes_gen)
+            } else {
+                0
+            };
+            if meta.len() != observers.on_visible.len() {
+                meta.clear();
+                meta.resize(observers.on_visible.len(), VisibleMeta::default());
+            }
+            #[cfg(any(test, feature = "test-helpers"))]
+            let mut meta_rebuilt = false;
+            for (k, &i) in observers.on_visible.iter().enumerate() {
+                let m = if i < reusable_prefix {
+                    meta[k]
+                } else {
+                    let m = self.compute_visible_meta(i);
+                    meta[k] = m;
+                    #[cfg(any(test, feature = "test-helpers"))]
+                    { meta_rebuilt = true; }
+                    m
+                };
                 let input = self.visible_input_for_meta(i, top, m);
                 if entries[k] != input {
                     entries[k] = input;
                     changed.push(k as u32);
                 }
             }
+            #[cfg(any(test, feature = "test-helpers"))]
+            if meta_rebuilt {
+                self.tree.report_gates.visible.meta_rebuilds += 1;
+            }
             if changed.is_empty() {
                 let gate = &mut self.tree.report_gates.visible;
-                if retained_hit {
+                if retained_hit || same_topo_hit {
                     gate.commit_gen = commit_gen;
                     gate.nodes_gen = nodes_gen;
                     gate.retained_splices = retained_splices;
+                    gate.same_topo_rebuilds = same_topo_rebuilds;
                 }
+                gate.meta_nodes_gen = nodes_gen;
+                gate.meta_commit_gen = commit_gen;
                 gate.entries = entries;
                 gate.meta = meta;
                 gate.changed = changed;
@@ -584,12 +625,22 @@ impl RuntimeCore {
                 }
                 changed.clear();
                 let gate = &mut self.tree.report_gates.visible;
+                gate.meta_nodes_gen = nodes_gen;
+                gate.meta_commit_gen = commit_gen;
                 gate.entries = entries;
                 gate.meta = meta;
                 gate.changed = changed;
                 return queued;
             }
         } else {
+            if meta_nodes_gen != nodes_gen || meta.len() != observers.on_visible.len() {
+                meta.clear();
+                meta.extend(observers.on_visible.iter().map(|&i| self.compute_visible_meta(i)));
+                #[cfg(any(test, feature = "test-helpers"))]
+                if !observers.on_visible.is_empty() {
+                    self.tree.report_gates.visible.meta_rebuilds += 1;
+                }
+            }
             entries.clear();
             entries.extend(
                 observers
@@ -621,7 +672,10 @@ impl RuntimeCore {
         gate.active = true;
         gate.commit_gen = commit_gen;
         gate.nodes_gen = nodes_gen;
+        gate.meta_nodes_gen = nodes_gen;
+        gate.meta_commit_gen = commit_gen;
         gate.retained_splices = retained_splices;
+        gate.same_topo_rebuilds = same_topo_rebuilds;
         gate.no_exiting = no_exiting;
         gate.observer_sig = observer_sig;
         gate.page_top_bits = top_bits;

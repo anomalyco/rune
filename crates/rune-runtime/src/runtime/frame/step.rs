@@ -361,9 +361,13 @@ impl RuntimeCore {
             }
             apply_pure_deferred_scroll_tell(&mut tx, scroll_tell_deferred, other);
             self.settled = tx.commit.lands();
-            self.commit.set_state_unchanged(
-                !ran && !self.commit.dirty && !scroll_tell_deferred && !ran_layout && !settling && self.commit.commits > 0,
-            );
+            let state_unchanged = !ran
+                && !self.commit.dirty
+                && !scroll_tell_deferred
+                && !ran_layout
+                && !settling
+                && self.commit.commits > 0;
+            self.commit.set_state_unchanged(state_unchanged);
             #[cfg(debug_assertions)]
             if ran_other || besides || ran_layout || read_moved || scroll_tell_deferred {
                 self.frame.clear_live_check();
@@ -382,7 +386,14 @@ impl RuntimeCore {
                     &mut tx,
                 );
                 self.capture_highlight_read_anchors(&mut tx);
-                self.capture_keeps(&mut tx);
+                let retained_scope = state_unchanged
+                    && !self.commit.relayout
+                    && !self.commit.reuse.read_moved
+                    && !shifted
+                    && retained_dirty
+                    && tx.cold().is_none_or(|c| c.scroll_releases.is_empty())
+                    && self.retained_global_blocker(&tx).is_none();
+                self.capture_keeps_scoped(&mut tx, retained_scope);
             }
             let flag = |on: bool, bit: u16| if on { bit } else { 0 };
             // Motion has a cause: the user, in this window. A commit nothing in this frame's
@@ -682,6 +693,11 @@ impl RuntimeCore {
         self.fulfill_headless_subtree_captures();
         if !end_of_frame.is_empty() {
             self.deliver_end_of_frame_requests_cold(end_of_frame);
+        }
+        // `finish_paint_frame` clears deferred skips when paint completes; clear any survivor here
+        // when paint was skipped (idle frame) or stubbed so skips never leak across frames.
+        if self.scroll.scoped_anchors_skipped {
+            self.scroll.clear_scoped_anchor_skips();
         }
         self.pointer.hover_hold_frame_ends();
         self.animating
