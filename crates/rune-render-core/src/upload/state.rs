@@ -47,6 +47,12 @@ pub struct Uploads {
     pub frame_writes: Option<Staging>,
     /// CPU tracking state for what the GPU instance buffer currently holds.
     pub baseline: Baseline,
+    /// Parallel per-[`block_hash::BLOCK`] `BLOCK_FLAG_*` bitmask for `Baseline::Hashes`
+    /// (`1 B` / 64 instances, keeping `BlockDigest` tightly packed at `24 B`).
+    pub(super) block_flags: Vec<u8>,
+    /// Adaptive streak and 2-block liveness probe for bypassing per-block hashing during
+    /// sustained `> 50%` dirty `Baseline::Hashes` frames.
+    pub(super) bulk_dirty: block_hash::BulkDirtyState,
     /// Monotonic generation bumped whenever the GPU instance buffer or UI baseline is forgotten.
     pub buffer_gen: u64,
     /// Monotonic sequence bumped on every `prepare*`, `forget_instances`, and
@@ -132,6 +138,9 @@ pub struct Uploads {
     pub run_bounds: Vec<draw::runs::RunBound>,
     pub run_bounds_len: usize,
     pub run_bounds_valid: bool,
+    /// `true` when the last `sync_run_bounds` proved `kinds[..run_bounds_len]` has at most one
+    /// hoistable run so `run_bounds` was intentionally left empty without scanning instances.
+    pub(crate) run_bounds_trivial: bool,
     #[cfg(any(test, feature = "test-hooks"))]
     pub hoist_disjoint_runs: bool,
     /// Opt-in emitted-draw and upload telemetry for the compact gray-glyph measurement gate.
@@ -175,6 +184,8 @@ impl Default for Uploads {
             device: None,
             frame_writes: None,
             baseline: Baseline::Empty,
+            block_flags: Vec::new(),
+            bulk_dirty: block_hash::BulkDirtyState::default(),
             buffer_gen: 1,
             prepare_seq: 0,
             unsubmitted_flush: AtomicBool::new(false),
@@ -211,6 +222,7 @@ impl Default for Uploads {
             run_bounds: Vec::new(),
             run_bounds_len: 0,
             run_bounds_valid: false,
+            run_bounds_trivial: false,
             #[cfg(any(test, feature = "test-hooks"))]
             hoist_disjoint_runs: true,
             glyph_pack: draw::GlyphPackRecorder::default(),
@@ -246,6 +258,8 @@ impl Uploads {
     pub fn forget_instances(&mut self) {
         let had = self.baseline.heap_bytes() > 0;
         self.baseline = Baseline::Empty;
+        self.block_flags.clear();
+        self.bulk_dirty.reset();
         self.buffer_gen = self.buffer_gen.wrapping_add(1).max(1);
         self.bump_prepare_seq();
         self.shadow_stamp = None;
@@ -264,6 +278,7 @@ impl Uploads {
         self.run_bounds.clear();
         self.run_bounds_len = 0;
         self.run_bounds_valid = false;
+        self.run_bounds_trivial = false;
     }
 
     #[inline]
@@ -280,6 +295,8 @@ impl Uploads {
         self.bump_prepare_seq();
         let prev = self.baseline.heap_bytes();
         self.baseline.demote_to_hashes();
+        self.block_flags.clear();
+        self.bulk_dirty.reset();
         self.invalidate_run_bounds();
         if self.baseline.heap_bytes() != prev {
             self.sync_gauge();
@@ -339,7 +356,8 @@ impl Uploads {
                     * std::mem::size_of::<(std::ops::Range<usize>, image_fast::SpanImageScan)>()
                 + self.orphaned_wide_skipped.capacity()
                     * std::mem::size_of::<std::ops::Range<u32>>()
-                + self.run_bounds.capacity() * std::mem::size_of::<draw::runs::RunBound>();
+                + self.run_bounds.capacity() * std::mem::size_of::<draw::runs::RunBound>()
+                + self.block_flags.capacity();
             self.gauge.set(self.baseline.heap_bytes() + scratch + self.occlusion.heap_bytes());
         }
     }
@@ -352,9 +370,12 @@ impl Uploads {
         self.dirty_spans = Vec::new();
         self.orphaned_wide_skipped = Vec::new();
         self.occlusion.give_back();
+        self.block_flags = Vec::new();
+        self.bulk_dirty.reset();
         self.run_bounds = Vec::new();
         self.run_bounds_len = 0;
         self.run_bounds_valid = false;
+        self.run_bounds_trivial = false;
         self.sync_gauge();
     }
 
@@ -380,6 +401,14 @@ impl Uploads {
             let target = self.run_bounds.len().max(16);
             if self.run_bounds.capacity() > target.saturating_add(target >> 1) {
                 self.run_bounds.shrink_to(target);
+            }
+        }
+        if self.block_flags.is_empty() || !matches!(self.baseline, Baseline::Hashes { .. }) {
+            self.block_flags = Vec::new();
+        } else {
+            let target = self.block_flags.len().max(16);
+            if self.block_flags.capacity() > target.saturating_add(target >> 1) {
+                self.block_flags.shrink_to(target);
             }
         }
         self.sync_gauge();
@@ -436,7 +465,9 @@ impl Uploads {
     pub fn shrink_idle(&mut self) {
         self.shadow_stamp = None;
         self.reset_shadow_hysteresis();
+        self.bulk_dirty.reset();
         if self.baseline.demote_to_hashes() {
+            self.block_flags.clear();
             self.invalidate_run_bounds();
         } else {
             self.baseline.shrink_digests();
@@ -452,6 +483,8 @@ impl Uploads {
         if demoted {
             self.shadow_stamp = None;
             self.reset_shadow_hysteresis();
+            self.block_flags.clear();
+            self.bulk_dirty.reset();
             self.invalidate_run_bounds();
         } else if self.baseline.shrink_if_oversized() {
             self.reset_shadow_hysteresis();

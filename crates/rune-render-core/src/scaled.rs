@@ -307,7 +307,6 @@ impl Renderer {
         self.set_layer_drop_shadows(&scaled.layer_drop_shadows);
         self.set_backdrop_filters(&scaled.backdrop_filters);
         self.set_effect_backdrops(&scaled.effect_backdrops);
-        self.register_direct_prepare_hooks(&scaled.instances);
         self.prepare_inner_impl(
             device,
             queue,
@@ -319,6 +318,7 @@ impl Renderer {
             false,
             false,
             !scaled.grayscale_text,
+            true,
         );
     }
 
@@ -501,7 +501,6 @@ impl Renderer {
                 format,
                 rune_gpu::TextureFormat::Bgra8Unorm | rune_gpu::TextureFormat::Rgba8Unorm
             );
-        self.register_direct_prepare_hooks(&scaled.instances);
         self.prepare_inner_impl(
             device,
             queue,
@@ -513,6 +512,7 @@ impl Renderer {
             false,
             false,
             !scaled.grayscale_text,
+            true,
         );
         if self.layer_stats().targets > 0 {
             self.add_format(device, format);
@@ -680,6 +680,7 @@ impl Renderer {
             &capture.instances,
             (w, h),
             byte_source,
+            false,
             false,
             false,
             false,

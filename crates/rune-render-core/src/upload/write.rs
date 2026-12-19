@@ -11,6 +11,7 @@ use super::*;
 mod env;
 mod flush;
 mod globals;
+pub(super) mod hash;
 pub(super) mod spans;
 
 pub(crate) use globals::{FALLBACK_UNINITIALIZED, ZERO_PROJECTION, globals_fallback_offset};
@@ -18,6 +19,7 @@ pub(crate) use globals::{FALLBACK_UNINITIALIZED, ZERO_PROJECTION, globals_fallba
 use globals::{GlobalsWritePlan, plan_globals_write};
 
 use flush::{WideWriteStats, stage_wide};
+use hash::finalize_hash_diff;
 use spans::{push_dirty_bytes, slot_in_ranges};
 
 pub(super) struct WriteInstancesOutcome {
@@ -28,6 +30,8 @@ pub(super) struct WriteInstancesOutcome {
     pub(super) first_changed: Option<usize>,
     pub(super) installed_proof: Option<prefix::UploadPrefixProof>,
     pub(super) batch_resume: Option<(usize, usize)>,
+    /// Bitwise OR of per-block `BLOCK_FLAG_*` bits when diffed through `Baseline::Hashes`.
+    pub(super) frame_flags: Option<u8>,
 }
 
 impl Uploads {
@@ -314,6 +318,7 @@ impl Renderer {
                 first_changed: diff.first_changed,
                 installed_proof,
                 batch_resume,
+                frame_flags: None,
             };
         }
 
@@ -355,6 +360,7 @@ impl Renderer {
             self.uploads.baseline.heap_bytes(),
             self.uploads.promoted.capacity(),
             self.uploads.dirty_spans.capacity(),
+            self.uploads.block_flags.capacity(),
         );
         let mut shadow_prev_len = None;
         let mut occ_empty_valid = false;
@@ -367,6 +373,7 @@ impl Renderer {
         dirty_spans.clear();
         let mut needs_compact_sync = false;
         let mut compact_first_dirty = 0usize;
+        let mut frame_flags = None;
         let mut shadow_tracked = block_hash::ConsumerFirstDirty::default();
 
         let (diff, diff_compared) = match (&mut self.uploads.baseline, keep_ui_shadow) {
@@ -466,106 +473,81 @@ impl Renderer {
                 true,
             ) => {
                 let prev_len = *gpu_len;
-                let maybe_compact = has_prev_compact
-                    || !compact_synced
-                    || (compact_allowed
-                        && draw::compact_glyph::has_compact_glyph_candidate(instances));
-                let res = if maybe_compact {
-                    let r = block_hash::diff_with_hashes_with(
-                        digests,
-                        &mut self.uploads.promoted,
-                        instances,
-                        prev_len,
-                        |off, bytes| push_dirty_bytes(&mut dirty_spans, off, bytes.len()),
-                    );
-                    needs_compact_sync = !dirty_spans.is_empty()
-                        || prev_len != instances.len()
-                        || (instances.is_empty() && has_prev_compact)
-                        || !compact_synced;
-                    if needs_compact_sync && compact_synced {
-                        let shared_len = prev_len.min(instances.len());
-                        compact_first_dirty = dirty_spans
-                            .first()
-                            .map_or(shared_len, |(span, _)| span.start.min(shared_len));
-                    }
-                    r
-                } else {
-                    let inst_buf = self.instances.buffer();
-                    let mut batch = staging.write_batch();
-                    block_hash::diff_with_hashes_with(
-                        digests,
-                        &mut self.uploads.promoted,
-                        instances,
-                        prev_len,
-                        |off, bytes| {
-                            stage_wide(&mut batch, inst_buf, &mut wide_writes, track_pack, off, bytes);
-                        },
-                    )
-                };
+                let mut hash_res = block_hash::diff_with_hashes_spans(
+                    digests,
+                    &mut self.uploads.block_flags,
+                    None,
+                    instances,
+                    prev_len,
+                    |span, scan| dirty_spans.push((span, scan)),
+                );
+                self.uploads.bulk_dirty.reset();
+                frame_flags = Some(hash_res.frame_flags);
+                (needs_compact_sync, compact_first_dirty, occ_empty_valid) = finalize_hash_diff(
+                    &self.uploads.occlusion,
+                    instances,
+                    prev_len,
+                    hash_res.frame_flags,
+                    &dirty_spans,
+                    has_prev_compact,
+                    compact_synced,
+                    compact_allowed,
+                    &mut hash_res.outcome,
+                );
                 // Stay in compact `Baseline::Hashes` for a single identical no-op wake redraw
                 // (e.g. one-off OS expose/WM_PAINT), and restore `Baseline::Shadow` on any
                 // mutation, length change, or second consecutive UI frame so ongoing draws regain
                 // partial `Damage`.
-                let restore_shadow =
-                    wake.on_ui_frame(res.uploaded_instances > 0 || prev_len != instances.len());
+                let restore_shadow = wake.on_ui_frame(
+                    hash_res.outcome.uploaded_instances > 0 || prev_len != instances.len(),
+                );
                 if restore_shadow {
                     self.uploads.baseline = Baseline::shadow(instances.to_vec(), next_paint);
+                    self.uploads.block_flags = Vec::new();
                 }
-                (res, 0)
+                (hash_res.outcome, 0)
             }
             (baseline, false) => {
-                let maybe_compact = has_prev_compact
-                    || !compact_synced
-                    || (compact_allowed
-                        && draw::compact_glyph::has_compact_glyph_candidate(instances));
-                let res = if maybe_compact {
-                    baseline.demote_to_hashes();
-                    let (mut digests, prev_len) = match std::mem::take(baseline) {
-                        Baseline::Hashes {
-                            digests, gpu_len, ..
-                        } => (digests, gpu_len),
-                        Baseline::Empty => (Vec::new(), 0),
-                        Baseline::Shadow { .. } => unreachable!(),
-                    };
-                    let mut r = block_hash::diff_with_hashes_with(
-                        &mut digests,
-                        &mut self.uploads.promoted,
-                        instances,
-                        prev_len,
-                        |off, bytes| push_dirty_bytes(&mut dirty_spans, off, bytes.len()),
-                    );
-                    if !self.uploads.batched {
-                        r.rebatch = true;
-                    }
-                    *baseline = Baseline::Hashes {
-                        digests,
-                        gpu_len: instances.len(),
-                        wake: state::HashesWake::Fresh,
-                    };
-                    needs_compact_sync = !dirty_spans.is_empty()
-                        || prev_len != instances.len()
-                        || (instances.is_empty() && has_prev_compact)
-                        || !compact_synced;
-                    if needs_compact_sync && compact_synced {
-                        let shared_len = prev_len.min(instances.len());
-                        compact_first_dirty = dirty_spans
-                            .first()
-                            .map_or(shared_len, |(span, _)| span.start.min(shared_len));
-                    }
-                    r
-                } else {
-                    let inst_buf = self.instances.buffer();
-                    let mut batch = staging.write_batch();
-                    baseline.diff_non_ui_with(
-                        &mut self.uploads.promoted,
-                        instances,
-                        self.uploads.batched,
-                        |off, bytes| {
-                            stage_wide(&mut batch, inst_buf, &mut wide_writes, track_pack, off, bytes);
-                        },
-                    )
+                if baseline.demote_to_hashes() {
+                    self.uploads.block_flags.clear();
+                    self.uploads.bulk_dirty.reset();
+                }
+                let (mut digests, prev_len) = match std::mem::take(baseline) {
+                    Baseline::Hashes {
+                        digests, gpu_len, ..
+                    } => (digests, gpu_len),
+                    Baseline::Empty => (Vec::new(), 0),
+                    Baseline::Shadow { .. } => unreachable!(),
                 };
-                (res, 0)
+                let mut hash_res = block_hash::diff_with_hashes_spans(
+                    &mut digests,
+                    &mut self.uploads.block_flags,
+                    Some(&mut self.uploads.bulk_dirty),
+                    instances,
+                    prev_len,
+                    |span, scan| dirty_spans.push((span, scan)),
+                );
+                if !self.uploads.batched {
+                    hash_res.outcome.rebatch = true;
+                }
+                *baseline = Baseline::Hashes {
+                    digests,
+                    gpu_len: instances.len(),
+                    wake: state::HashesWake::Fresh,
+                };
+                frame_flags = Some(hash_res.frame_flags);
+                (needs_compact_sync, compact_first_dirty, occ_empty_valid) = finalize_hash_diff(
+                    &self.uploads.occlusion,
+                    instances,
+                    prev_len,
+                    hash_res.frame_flags,
+                    &dirty_spans,
+                    has_prev_compact,
+                    compact_synced,
+                    compact_allowed,
+                    &mut hash_res.outcome,
+                );
+                (hash_res.outcome, 0)
             }
         };
 
@@ -625,6 +607,7 @@ impl Renderer {
             self.uploads.baseline.heap_bytes(),
             self.uploads.promoted.capacity(),
             self.uploads.dirty_spans.capacity(),
+            self.uploads.block_flags.capacity(),
         );
         if !shadow_shrunk && now_bytes != prev_bytes {
             self.uploads.sync_gauge();
@@ -663,6 +646,7 @@ impl Renderer {
             first_changed: diff.first_changed,
             installed_proof,
             batch_resume,
+            frame_flags,
         }
     }
 

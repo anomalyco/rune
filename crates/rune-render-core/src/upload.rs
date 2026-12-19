@@ -147,7 +147,20 @@ pub(crate) fn sync_run_bounds(
     uploaded_any: bool,
     first_changed: Option<usize>,
 ) {
+    let n = kinds.len().min(instances.len());
     if !was_batched || uploaded_any || !uploads.run_bounds_valid_for(instances.len()) {
+        if was_batched && uploads.run_bounds_trivial && uploads.run_bounds_len == n {
+            return;
+        }
+        if (!was_batched || !uploads.run_bounds_valid)
+            && !draw::runs::hoist::has_multiple_hoist_runs(&kinds[..n])
+        {
+            uploads.run_bounds.clear();
+            uploads.run_bounds_len = n;
+            uploads.run_bounds_valid = false;
+            uploads.run_bounds_trivial = true;
+            return;
+        }
         if uploads.run_bounds_valid
             && let Some(fc) = first_changed
         {
@@ -163,6 +176,7 @@ pub(crate) fn sync_run_bounds(
         }
         uploads.run_bounds_len = instances.len();
         uploads.run_bounds_valid = true;
+        uploads.run_bounds_trivial = false;
     }
 }
 
@@ -374,12 +388,7 @@ impl Renderer {
                     break;
                 }
             }
-            if need_layers && (has_layer || !self.layers.blur_cohort().is_empty()) {
-                layers_core::fx_hooks::register_layer_shader_effects();
-            }
-            if need_bb && has_bb {
-                layers_core::fx_hooks::register_backdrop_blur();
-            }
+            self.apply_direct_prepare_hooks(need_layers, need_bb, has_layer, has_bb);
         }
         if !self.layers.pending_shaders.is_empty() && element_shader::hooks::get().is_none() {
             element_shader::register_element_shader_render();
@@ -394,10 +403,9 @@ impl Renderer {
         instances: &[Instance],
         viewport: (u32, u32),
     ) {
-        self.register_direct_prepare_hooks(instances);
         // Preserve UI baseline when a Compositor::partial_frames() passes the exact expected UI slice.
         let _ = self.prepare_inner(
-            device, queue, atlas, instances, viewport, false, false, false,
+            device, queue, atlas, instances, viewport, false, false, false, true,
         );
     }
 
@@ -425,7 +433,7 @@ impl Renderer {
                 rune_gpu::TextureFormat::Bgra8Unorm | rune_gpu::TextureFormat::Rgba8Unorm
             );
         let _ = self.prepare_inner(
-            device, queue, atlas, instances, viewport, bytes, true, false,
+            device, queue, atlas, instances, viewport, bytes, true, false, false,
         );
     }
 
@@ -445,7 +453,8 @@ impl Renderer {
                 self.format,
                 rune_gpu::TextureFormat::Bgra8Unorm | rune_gpu::TextureFormat::Rgba8Unorm
             );
-        let _ = self.prepare_inner(device, queue, atlas, instances, viewport, bytes, true, true);
+        let _ =
+            self.prepare_inner(device, queue, atlas, instances, viewport, bytes, true, true, false);
     }
 
     pub fn prepare_with_precision(
@@ -457,7 +466,6 @@ impl Renderer {
         viewport: (u32, u32),
         byte_source: bool,
     ) -> bool {
-        self.register_direct_prepare_hooks(instances);
         self.prepare_inner(
             device,
             queue,
@@ -467,6 +475,7 @@ impl Renderer {
             byte_source,
             false,
             false,
+            true,
         )
     }
 
@@ -496,6 +505,7 @@ impl Renderer {
             false,
             true,
             true,
+            false,
         )
     }
 
@@ -510,6 +520,7 @@ impl Renderer {
         byte_source: bool,
         is_ui: bool,
         retain_cpu: bool,
+        register_hooks: bool,
     ) -> bool {
         self.prepare_inner_impl(
             device,
@@ -522,6 +533,7 @@ impl Renderer {
             retain_cpu,
             false,
             true,
+            register_hooks,
         )
     }
 
@@ -538,6 +550,7 @@ impl Renderer {
         retain_cpu: bool,
         arming_pose: bool,
         allow_lcd_frame: bool,
+        register_hooks: bool,
     ) -> bool {
         self.uploads.bump_prepare_seq();
         let retain_cpu = retain_cpu || self.uploads.retain_cpu_for_handover;
@@ -735,6 +748,9 @@ impl Renderer {
         }
         {
             let _layers = StageGuard::enter(FrameStage::Layers);
+            if register_hooks {
+                self.register_direct_prepare_hooks_from_frame(write_out.frame_flags);
+            }
             self.prepare_frame_layers(
                 device,
                 queue,

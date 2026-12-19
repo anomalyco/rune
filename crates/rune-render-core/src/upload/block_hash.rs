@@ -16,12 +16,20 @@ use super::{INSTANCE_WORDS, Instance, Kind, occlude};
 
 mod classify;
 mod digest;
+#[cfg(test)]
+mod flags_tests;
 
 use classify::classify_patched_span_tracked;
 pub(super) use classify::classify_shadow_span_tracked;
 #[cfg(test)]
 pub(super) use classify::classify_shadow_span_counted;
 pub use classify::{classify_patched_span, classify_shadow_span};
+#[cfg(test)]
+pub(super) use digest::{BULK_DIRTY_MIN_BLOCKS, classify_block_flags, hash_block_batch_and_flags};
+pub(super) use digest::{
+    BLOCK_FLAG_BACKDROP_BLUR, BLOCK_FLAG_COMPACT_GLYPH, BLOCK_FLAG_LAYER, BLOCK_FLAG_MAY_OCCLUDE,
+    BulkDirtyState, diff_with_hashes_spans,
+};
 pub use digest::{
     BlockDigest, diff_with_hashes, diff_with_hashes_with, digest_all, digest_block, hash_block_batch,
     hash_block_batch_and_images, hash_block_bytes,

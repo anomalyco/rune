@@ -8,7 +8,9 @@ use std::mem::size_of;
 
 use bytemuck::Zeroable;
 
-use crate::draw::runs::hoist::{build_run_bounds, build_run_bounds_from};
+use crate::draw::runs::hoist::{
+    build_run_bounds, build_run_bounds_from, has_multiple_hoist_runs,
+};
 use crate::draw::runs::{BoundsSource, RunBound};
 use crate::draw::{RunKind, select_hoist_bounds};
 use crate::{Instance, KIND_GLYPH, KIND_RECT, KIND_SHADOW, NO_CLIP};
@@ -352,4 +354,106 @@ fn build_run_bounds_from_matches_full_build_across_boundaries() {
     build_run_bounds(&inv_kinds, &invalid, &mut inv_expected);
     assert_run_bounds_eq(&inv_rbs, &inv_expected, "recover fixed invalid run");
     assert_range_bounds_match_instances(&inv_rbs, &invalid, "recover fixed invalid run");
+}
+
+#[test]
+fn sync_run_bounds_skips_trivial_runs_and_rebuilds_on_transition() {
+    assert!(!has_multiple_hoist_runs(&[]));
+    assert!(!has_multiple_hoist_runs(&[RunKind::RectFast]));
+    assert!(!has_multiple_hoist_runs(&[RunKind::RectFast; 8]));
+    assert!(!has_multiple_hoist_runs(&[
+        RunKind::RectFast,
+        RunKind::RectFastLarge,
+        RunKind::RectFast,
+    ]));
+    assert!(!has_multiple_hoist_runs(&[
+        RunKind::Shadow,
+        RunKind::RectFast,
+        RunKind::Shadow,
+    ]));
+    assert!(has_multiple_hoist_runs(&[
+        RunKind::RectFast,
+        RunKind::Shadow,
+        RunKind::RectFast,
+    ]));
+    assert!(has_multiple_hoist_runs(&[RunKind::RectFast, RunKind::AtlasGlyph]));
+
+    let mut uploads = Uploads::default();
+
+    // 0 hoistable runs (empty and barrier-only) stay skipped with zero allocation.
+    sync_run_bounds(&mut uploads, &[], &[], false, true, None);
+    assert!(uploads.run_bounds.is_empty());
+    assert_eq!(uploads.run_bounds.capacity(), 0);
+    assert!(uploads.run_bounds_trivial);
+    assert!(!uploads.run_bounds_valid_for(0));
+
+    let barriers = vec![shadow_barrier(0.0, 0.0); 4];
+    let barrier_kinds = kinds_of(&barriers);
+    sync_run_bounds(&mut uploads, &barrier_kinds, &barriers, false, true, None);
+    assert!(uploads.run_bounds.is_empty());
+    assert_eq!(uploads.run_bounds.capacity(), 0);
+    assert!(uploads.run_bounds_trivial);
+
+    // 1 hoistable run (including small + large in the same hoist group) skips `build_run_bounds`.
+    let mut single: Vec<Instance> = (0..12)
+        .map(|i| rect_rounded(i as f32 * 24.0, 0.0, 20.0, 14.0))
+        .collect();
+    single[6] = rect_rounded(200.0, 0.0, 128.0, 128.0);
+    let mut kinds = kinds_of(&single);
+    sync_run_bounds(&mut uploads, &kinds, &single, false, true, None);
+    assert!(uploads.run_bounds.is_empty());
+    assert_eq!(uploads.run_bounds.capacity(), 0);
+    assert!(uploads.run_bounds_trivial);
+    assert!(!uploads.run_bounds_valid_for(single.len()));
+    assert!(matches!(
+        select_hoist_bounds(&uploads, kinds.len(), None),
+        BoundsSource::Unavailable,
+    ));
+
+    // Moving slot 0 while batched stays skipped in O(1) without allocating.
+    single[0].rect[0] += 7.0;
+    sync_run_bounds(&mut uploads, &kinds, &single, true, true, Some(0));
+    assert!(uploads.run_bounds.is_empty());
+    assert_eq!(uploads.run_bounds.capacity(), 0);
+    assert!(uploads.run_bounds_trivial);
+
+    // Transition 1 -> 2 hoistable runs (`was_batched == false`) triggers a full rebuild.
+    single[6] = shadow_barrier(200.0, 0.0);
+    kinds = kinds_of(&single);
+    sync_run_bounds(&mut uploads, &kinds, &single, false, true, Some(6));
+    assert!(uploads.run_bounds_valid_for(single.len()));
+    assert!(!uploads.run_bounds_trivial);
+    let mut expected = Vec::new();
+    build_run_bounds(&kinds, &single, &mut expected);
+    assert_eq!(expected.len(), 2);
+    assert_run_bounds_eq(&uploads.run_bounds, &expected, "1 -> 2 runs");
+    assert_range_bounds_match_instances(&uploads.run_bounds, &single, "1 -> 2 runs");
+
+    // Transition 2 -> 1 run clears cached bounds and returns to the trivial skip state.
+    single[6] = rect_rounded(200.0, 0.0, 20.0, 14.0);
+    kinds = kinds_of(&single);
+    sync_run_bounds(&mut uploads, &kinds, &single, false, true, Some(6));
+    assert!(uploads.run_bounds.is_empty());
+    assert!(!uploads.run_bounds_valid_for(single.len()));
+    assert!(uploads.run_bounds_trivial);
+
+    // Transition 1 -> 2 runs again (via glyph run) rebuilds accurately.
+    for slot in &mut single[8..] {
+        *slot = atlas_glyph(slot.rect[0], 0.0, 10.0, 12.0);
+    }
+    kinds = kinds_of(&single);
+    sync_run_bounds(&mut uploads, &kinds, &single, false, true, Some(8));
+    assert!(uploads.run_bounds_valid_for(single.len()));
+    assert!(!uploads.run_bounds_trivial);
+    build_run_bounds(&kinds, &single, &mut expected);
+    assert_eq!(expected.len(), 2);
+    assert_run_bounds_eq(&uploads.run_bounds, &expected, "2 -> 1 -> 2 runs");
+    assert_range_bounds_match_instances(&uploads.run_bounds, &single, "2 -> 1 -> 2 runs");
+
+    // `forget_instances` clears `run_bounds_trivial` as well.
+    sync_run_bounds(&mut uploads, &barrier_kinds, &barriers, false, true, None);
+    assert!(uploads.run_bounds_trivial);
+    uploads.forget_instances();
+    assert!(!uploads.run_bounds_trivial);
+    assert!(!uploads.run_bounds_valid_for(barriers.len()));
 }
