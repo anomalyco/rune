@@ -78,8 +78,12 @@ fn pingfang_and_pingfang_ui_follow_apple_cjk_cascade() {
     assert_eq!(draws(&TRADITIONAL, "PingFang MO"), None);
     assert_eq!(draws(&HONG_KONG, ".PingFang UI HK"), Some(0));
     assert_eq!(draws(&HONG_KONG, "PingFang HK"), Some(1));
-    assert_eq!(draws(&HONG_KONG, ".PingFang UI MO"), Some(2));
-    assert_eq!(draws(&HONG_KONG, "PingFang MO"), Some(3));
+    assert_eq!(draws(&HONG_KONG, ".PingFang UI MO"), None);
+    assert_eq!(draws(&HONG_KONG, "PingFang MO"), None);
+    assert_eq!(draws(&MACAU, ".PingFang UI MO"), Some(0));
+    assert_eq!(draws(&MACAU, "PingFang MO"), Some(1));
+    assert_eq!(draws(&MACAU, ".PingFang UI HK"), None);
+    assert_eq!(draws(&MACAU, "PingFang HK"), None);
 
     let plain = named(&[
         "Hiragino Sans",
@@ -88,7 +92,8 @@ fn pingfang_and_pingfang_ui_follow_apple_cjk_cascade() {
         "PingFang MO",
         "PingFang HK",
     ]);
-    assert_eq!(order(&plain, &HONG_KONG), [4, 3, 2, 1, 0]);
+    assert_eq!(order(&plain, &HONG_KONG)[..3], [4, 2, 1]);
+    assert_eq!(order(&plain, &MACAU)[..3], [3, 2, 1]);
     assert_eq!(order(&plain, &TRADITIONAL)[..2], [2, 1]);
     assert_eq!(order(&plain, &SIMPLIFIED)[0], 1);
 
@@ -99,14 +104,16 @@ fn pingfang_and_pingfang_ui_follow_apple_cjk_cascade() {
         ".PingFang UI MO",
         ".PingFang UI HK",
     ]);
-    assert_eq!(order(&ui, &HONG_KONG), [4, 3, 2, 1, 0]);
+    assert_eq!(order(&ui, &HONG_KONG)[..3], [4, 2, 1]);
+    assert_eq!(order(&ui, &MACAU)[..3], [3, 2, 1]);
     assert_eq!(order(&ui, &TRADITIONAL)[..2], [2, 1]);
     assert_eq!(order(&ui, &SIMPLIFIED)[0], 1);
 
-    // Traditional/Hong Kong also prefer `Heiti TC` before Simplified stand-ins when PingFang is absent.
+    // Traditional/Hong Kong/Macau also prefer `Heiti TC` before Simplified stand-ins when PingFang is absent.
     let heiti = named(&["Hiragino Sans", "Hiragino Sans GB", "Heiti SC", "Heiti TC"]);
     assert_eq!(order(&heiti, &TRADITIONAL), [3, 1, 2, 0]);
     assert_eq!(order(&heiti, &HONG_KONG), [3, 1, 2, 0]);
+    assert_eq!(order(&heiti, &MACAU), [3, 1, 2, 0]);
 
     let mut collection = FontCollection::new();
     let mut aliases = crate::fonts::aliases::FamilyAliases::default();
@@ -144,16 +151,24 @@ fn pingfang_and_pingfang_ui_follow_apple_cjk_cascade() {
     let hk_expected = [
         ".PingFang UI HK",
         "PingFang HK",
+        ".PingFang UI TC",
+        "PingFang TC",
+        ".PingFang UI SC",
+        "PingFang SC",
+    ];
+    for tag in ["zh-Hant-HK", "zh-HK"] {
+        assert_eq!(names_for(tag)[..6], hk_expected, "{tag}");
+    }
+    let mo_expected = [
         ".PingFang UI MO",
         "PingFang MO",
         ".PingFang UI TC",
         "PingFang TC",
         ".PingFang UI SC",
         "PingFang SC",
-        "Hiragino Sans",
     ];
-    for tag in ["zh-Hant-HK", "zh-HK", "zh-Hant-MO", "zh-MO"] {
-        assert_eq!(names_for(tag), hk_expected, "{tag}");
+    for tag in ["zh-Hant-MO", "zh-MO"] {
+        assert_eq!(names_for(tag)[..6], mo_expected, "{tag}");
     }
     for tag in ["zh-Hant", "zh-Hant-TW", "zh-TW"] {
         assert_eq!(

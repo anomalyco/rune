@@ -358,8 +358,6 @@ pub const HONG_KONG: Writing = Writing {
     families: &[
         "PingFang UI HK",
         "PingFang HK",
-        "PingFang UI MO",
-        "PingFang MO",
         "PingFang UI TC",
         "PingFang TC",
         "PingFang UI SC",
@@ -384,11 +382,54 @@ pub const HONG_KONG: Writing = Writing {
     families: &[
         "PingFang UI HK",
         "PingFang HK",
-        "PingFang UI MO",
-        "PingFang MO",
         "CJK HK",
         "Noto Sans HK",
         "Source Han Sans HC",
+        "PingFang UI TC",
+        "PingFang TC",
+        "Microsoft JhengHei",
+        "CJK TC",
+        "Noto Sans TC",
+        "Source Han Sans TC",
+        "Heiti TC",
+        "PingFang UI SC",
+        "PingFang SC",
+        "Microsoft YaHei",
+        "CJK SC",
+        "Noto Sans SC",
+        "Source Han Sans SC",
+        "Hiragino Sans GB",
+        "Heiti SC",
+        "STHeiti",
+    ],
+    not: &[],
+};
+pub const MACAU: Writing = Writing {
+    #[cfg(all(target_vendor = "apple", not(target_family = "wasm")))]
+    families: &[
+        "PingFang UI MO",
+        "PingFang MO",
+        "PingFang UI TC",
+        "PingFang TC",
+        "PingFang UI SC",
+        "PingFang SC",
+        "Microsoft JhengHei",
+        "CJK TC",
+        "Noto Sans TC",
+        "Source Han Sans TC",
+        "Heiti TC",
+        "Microsoft YaHei",
+        "CJK SC",
+        "Noto Sans SC",
+        "Source Han Sans SC",
+        "Hiragino Sans GB",
+        "Heiti SC",
+        "STHeiti",
+    ],
+    #[cfg(not(all(target_vendor = "apple", not(target_family = "wasm"))))]
+    families: &[
+        "PingFang UI MO",
+        "PingFang MO",
         "PingFang UI TC",
         "PingFang TC",
         "Microsoft JhengHei",
@@ -472,7 +513,7 @@ pub fn register(collection: &mut Collection, fallbacks: &[FamilyId]) {
     add(b"Hani", Some("ko"), &KOREAN);
     add(b"Hani", Some("zh-TW"), &TRADITIONAL);
     add(b"Hani", Some("zh-HK"), &HONG_KONG);
-    add(b"Hani", Some("zh-MO"), &HONG_KONG);
+    add(b"Hani", Some("zh-MO"), &MACAU);
     add(b"Hira", None, &JAPANESE);
     add(b"Kana", None, &JAPANESE);
     add(b"Hang", None, &KOREAN);
