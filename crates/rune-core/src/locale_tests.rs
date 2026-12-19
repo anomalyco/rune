@@ -105,6 +105,8 @@ fn date_field_format_resolves_un_m49_numeric_regions() {
         assert_eq!(fmt.format_ymd(2026, 12, 19), "19/12/2026", "dec19 for {tag}");
     }
 
+    // Other numeric regions fall back via `likely_region` (e.g. `ar-001` inherits `ar-EG`
+    // `dd/MM/y`, not full CLDR `ar-001`'s unpadded `d/M/y` with RTL marks).
     assert_eq!(DateFieldFormat::try_from_locale("ar-001"), DateFieldFormat::try_from_locale("ar"));
     assert_eq!(DateFieldFormat::try_from_locale("fr-150"), DateFieldFormat::try_from_locale("fr"));
     assert_eq!(DateFieldFormat::try_from_locale("pt-419"), DateFieldFormat::try_from_locale("pt"));

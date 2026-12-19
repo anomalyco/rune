@@ -237,6 +237,8 @@ fn un_m49_numeric_region_dates_match_cldr_parents() {
         );
     }
 
+    // `ar-001` inherits `ar-EG` (`dd/MM/y`) via `likely_region`, not full CLDR `ar-001`
+    // (which uses unpadded `d/M/y` with RTL marks).
     let ar_001 = LocaleFormats::new("ar-001");
     assert_eq!(ar_001.date(DEC_19_2026_1405_UTC, DateSkeleton::YMd, TimeZone::Utc), "19/12/2026");
     assert_eq!(ar_001.date(MAR_9_2026_1405_UTC, DateSkeleton::YMd, TimeZone::Utc), "09/03/2026");
