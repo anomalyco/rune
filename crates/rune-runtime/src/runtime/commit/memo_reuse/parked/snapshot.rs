@@ -102,7 +102,8 @@ fn live_core_matches(
                 .map(|i| v.keys[i].as_str())
                 .eq(vm.mounted_keys.iter().map(AsRef::as_ref))
             || v.measured_env() != Some(vm.measured_env)
-            || v.has_deferred_overscan_fill()
+            || v.has_unhydrated_prefix()
+            || vm.deferred_row_range != v.has_deferred_overscan_fill().then(|| v.mounted_row_range())
             || v.reveal_selected.is_some()
             || v.scroll_path.as_str() != vm.scroll_path.as_ref()
             || v.top.to_bits() != vm.top.to_bits()
@@ -361,11 +362,14 @@ fn build_parked_subtree(
         if old.virtual_list() {
             let v = virtuals.get(old.path.as_str())?;
             let mounted = v.mounted.clone()?;
+            let deferred_row_range =
+                v.has_deferred_overscan_fill().then(|| v.mounted_row_range());
             let mounted_keys = collect_mounted_row_keys(slice, flat.start, k, v)?;
             let measured_env = v.measured_env()?;
             parked_virtuals.push(ParkedVirtualMeta {
                 path: old.path.as_str().into(),
                 mounted,
+                deferred_row_range,
                 mounted_keys,
                 row_reads: v.row_reads.clone(),
                 group_path: v.selection.scope.group_path.as_deref().map(Into::into),

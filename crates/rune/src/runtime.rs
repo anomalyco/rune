@@ -760,6 +760,8 @@ pub mod commit {
             pub use rune_runtime::runtime::commit::memo_reuse::parked::*;
             #[allow(unused_imports)]
             use std::collections::VecDeque;
+            #[path = "commit/memo_reuse/parked_deferred_tests.rs"]
+            mod deferred_tests;
             #[path = "commit/memo_reuse/parked_row_tests.rs"]
             mod row_tests;
             #[path = "commit/memo_reuse/parked_slots_tests.rs"]
