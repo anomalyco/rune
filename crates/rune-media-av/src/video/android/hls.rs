@@ -18,44 +18,7 @@ pub(crate) const MAX_REDIRECT_HOPS: usize = 5;
 /// UTF-8 byte-order mark occasionally prepended to `.m3u8` playlists.
 const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
 
-/// Returns `true` when `source` looks like an HLS playlist URL or local `.m3u8` path.
-///
-/// Strips query (`?`) and fragment (`#`) suffixes before checking the final path segment for an
-/// ASCII case-insensitive `.m3u8` extension, while rejecting control characters and bare
-/// hostnames ending in `.m3u8` (for example `https://example.m3u8`).
-pub(crate) fn looks_like_hls_url(source: &str) -> bool {
-    if has_crlf_or_nul(source) {
-        return false;
-    }
-    let trimmed = source.trim();
-    if trimmed.is_empty() || has_control_bytes(trimmed) {
-        return false;
-    }
-    let without_frag = trimmed.split('#').next().unwrap_or(trimmed);
-    let without_query = without_frag.split('?').next().unwrap_or(without_frag);
-
-    let path = if let Some((scheme, rest)) = without_query.split_once("://") {
-        if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
-            let Some((_, path_part)) = rest.split_once('/') else {
-                return false;
-            };
-            path_part
-        } else if scheme.eq_ignore_ascii_case("file") || scheme.eq_ignore_ascii_case("content") {
-            rest
-        } else {
-            return false;
-        }
-    } else {
-        without_query
-    };
-
-    let segment = path.rsplit(['/', '\\']).next().unwrap_or("");
-    let segment = segment.split(';').next().unwrap_or(segment);
-    segment.len() > 5
-        && segment
-            .get(segment.len() - 5..)
-            .is_some_and(|ext| ext.eq_ignore_ascii_case(".m3u8"))
-}
+pub(crate) use crate::video::source::looks_like_hls_url;
 
 /// Returns `true` when an HTTP `Content-Type` header and/or initial body bytes identify an HLS
 /// Extended M3U playlist (`#EXTM3U`), rejecting HTML, JSON, and ISO-BMFF/MP4 (`ftyp`) payloads.

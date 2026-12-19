@@ -3,6 +3,8 @@
 use super::super::phases::Item;
 use super::super::{Kind, MediaStream, Meta, Shared};
 use super::Native;
+#[cfg(feature = "web-video")]
+use super::custom::{CustomCleanup, PendingAttach};
 use super::element::{WebElement, WebSource, set_playback_rate, set_sink_id};
 #[cfg(feature = "web-video")]
 use super::state::FrameSample;
@@ -13,6 +15,8 @@ use super::state::{
 use super::tracks;
 #[cfg(feature = "web-video")]
 use crate::native_surface::NativeSurface;
+#[cfg(feature = "web-video")]
+use std::rc::Rc;
 use std::sync::Arc;
 use wasm_bindgen::{JsCast, JsValue};
 
@@ -25,9 +29,48 @@ pub(super) struct DomMediaHost<'a> {
     pub(super) surface_wake: Option<rune_core::Waker>,
     /// The object URL `stream_url` made for the element `create_element` is about to make.
     pub(super) pending_url: Option<String>,
+    /// Deferred `Player::web_custom` attach hook to invoke once player locks drop.
+    #[cfg(feature = "web-video")]
+    pub(super) pending_attach: Option<PendingAttach>,
+    /// Deferred `Player::web_custom` teardown callbacks extracted before dropping an element.
+    #[cfg(feature = "web-video")]
+    pub(super) pending_cleanups: Vec<CustomCleanup>,
+}
+
+impl<'a> DomMediaHost<'a> {
+    pub(super) fn new(shared: &'a Arc<Shared>, native: &'a mut Native) -> Self {
+        Self {
+            shared,
+            native,
+            #[cfg(feature = "web-video")]
+            surface: None,
+            #[cfg(feature = "web-video")]
+            surface_wake: None,
+            pending_url: None,
+            #[cfg(feature = "web-video")]
+            pending_attach: None,
+            #[cfg(feature = "web-video")]
+            pending_cleanups: Vec::new(),
+        }
+    }
 }
 
 impl DomMediaHost<'_> {
+    /// Extracts any `Player::web_custom` teardown callback so it runs after locks drop, then
+    /// drops the active `WebElement`.
+    fn drop_current_element(&mut self) {
+        #[cfg(feature = "web-video")]
+        if let Some(cleanup) = self
+            .native
+            .element
+            .as_mut()
+            .and_then(|el| el.custom_cleanup.take())
+        {
+            self.pending_cleanups.push(cleanup);
+        }
+        self.native.element = None;
+    }
+
     fn attach_element(
         &mut self,
         #[cfg_attr(not(feature = "web-video"), allow(unused_mut))] mut el: WebElement,
@@ -50,6 +93,10 @@ impl DomMediaHost<'_> {
 impl WebMediaHost for DomMediaHost<'_> {
     fn has_element(&self) -> bool {
         self.native.element.is_some()
+    }
+
+    fn is_custom_source(&self) -> bool {
+        self.native.is_custom_source()
     }
 
     fn stream_url(&mut self, stream: &MediaStream) -> Result<String, String> {
@@ -77,8 +124,9 @@ impl WebMediaHost for DomMediaHost<'_> {
         muted: bool,
         volume: f32,
     ) -> Result<(), String> {
-        // Drop any prior element first so a replaced live source clears `srcObject = null`.
-        self.native.element = None;
+        // Drop any prior element first so a replaced live/custom source clears `srcObject` / runs
+        // its deferred teardown callback.
+        self.drop_current_element();
         #[cfg(feature = "web-video")]
         if self.native.live_stream.is_live_stream() {
             let Some(stream) = self.native.live_stream.stream() else {
@@ -97,6 +145,32 @@ impl WebMediaHost for DomMediaHost<'_> {
                     return Err(err);
                 }
             };
+            self.attach_element(el);
+            return Ok(());
+        }
+        #[cfg(feature = "web-video")]
+        if self.native.custom.is_custom() {
+            let Some(attach) = self.native.custom.take_attach() else {
+                return Err("custom web media source is no longer attached".into());
+            };
+            let el = match WebElement::new(
+                self.shared,
+                WebSource::Custom,
+                Kind::Video,
+                muted,
+                volume,
+            ) {
+                Ok(el) => el,
+                Err(err) => {
+                    self.native.custom.close();
+                    return Err(err);
+                }
+            };
+            self.pending_attach = Some(PendingAttach {
+                attach,
+                element: JsValue::from(el.media.clone()),
+                play_gen: Rc::clone(&el.play_gen),
+            });
             self.attach_element(el);
             return Ok(());
         }
@@ -124,10 +198,12 @@ impl WebMediaHost for DomMediaHost<'_> {
     }
 
     fn drop_element(&mut self) {
-        self.native.element = None;
+        self.drop_current_element();
         #[cfg(feature = "web-video")]
         {
+            self.pending_attach = None;
             self.native.live_stream.close();
+            self.native.custom.close();
             self.native.pip_active = false;
             let _ = self.native.tracks.clear_active_cues();
         }
@@ -270,6 +346,10 @@ impl WebMediaHost for DomMediaHost<'_> {
     }
 
     fn prime_play(&mut self, rate: f32) {
+        #[cfg(feature = "web-video")]
+        if self.pending_attach.is_some() {
+            return;
+        }
         let Some(el) = &mut self.native.element else {
             return;
         };

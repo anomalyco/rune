@@ -133,3 +133,49 @@ fn video_only_player_and_media_request_stay_muted_with_no_sound() {
     }));
     assert_eq!(ctl.meta.map(|m| m.sound), Some(false));
 }
+
+#[test]
+fn looks_like_hls_url_matches_m3u8_paths_and_rejects_non_hls() {
+    use super::source::looks_like_hls_url;
+
+    for hls in [
+        "https://example.com/live/index.m3u8",
+        "http://example.com/vod/master.m3u8",
+        "https://example.com/live/index.m3u8?token=abc&hd=1",
+        "https://example.com/live/index.m3u8#t=10",
+        "https://example.com/live/index.m3u8?token=abc#t=10",
+        "https://example.com/live/INDEX.M3U8?token=abc",
+        "https://example.com/live/Index.M3u8#frag",
+        "https://example.com/live/stream.m3u8;session=42?auth=1",
+        "  https://example.com/live/index.m3u8  ",
+        "file:///media/playlist.m3u8",
+        "/var/media/playlist.m3u8",
+        "playlist.M3U8",
+    ] {
+        assert!(looks_like_hls_url(hls), "expected HLS URL match for {hls:?}");
+    }
+
+    for non_hls in [
+        "",
+        "   ",
+        "https://example.com/video.mp4",
+        "https://example.com/video.webm",
+        "https://example.com/live/index.m3u8.txt",
+        "https://example.com/live/index.m3u8.mp4",
+        "https://example.com/live/index.m3u",
+        "https://example.com/live/notm3u8",
+        "https://example.com/video.mp4?next=index.m3u8",
+        "https://example.com/video.mp4#index.m3u8",
+        "https://example.com/dir.m3u8/segment.mp4",
+        "https://example.com/live/index.m3u8/",
+        "https://example.m3u8",
+        "https://example.m3u8?token=abc",
+        "https://example.com/.m3u8",
+        "ftp://example.com/live/index.m3u8",
+        "https://example.com/live/index.m3u8\r\nX-Test: 1",
+        "https://example.com/live/index.m3u8\0",
+        "https://example.com/live/index.m3u8?a=\x07",
+    ] {
+        assert!(!looks_like_hls_url(non_hls), "expected non-HLS for {non_hls:?}");
+    }
+}

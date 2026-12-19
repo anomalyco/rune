@@ -283,6 +283,11 @@ pub(in crate::video::web) fn classify_play_error(name: &str, message: &str) -> P
 /// wrapper on `wasm32` and by a fake host in cross-platform unit tests.
 pub(in crate::video::web) trait WebMediaHost {
     fn has_element(&self) -> bool;
+    /// Whether this clip is fed by a caller-supplied `Player::web_custom` attach hook rather than
+    /// a URL, file, in-memory byte stream, or live `MediaStream`.
+    fn is_custom_source(&self) -> bool {
+        false
+    }
     fn create_element(&mut self, url: &str, kind: Kind, muted: bool, volume: f32) -> Result<(), String>;
     /// The URL to hand `create_element` for an in-memory stream. Hosts that can serve bytes
     /// produce an object URL; the default refuses.
@@ -406,7 +411,7 @@ fn run_web_turn_inner(
     if c.failed() {
         let eff = step(c, Event::Release);
         carry_effects(c, host, eff);
-        if host.has_element() || c.live_stream {
+        if host.has_element() || c.live_stream || host.is_custom_source() {
             host.drop_element();
         }
         return false;
@@ -421,7 +426,7 @@ fn run_web_turn_inner(
             c.fail(err);
             return false;
         }
-        let url = if c.live_stream {
+        let url = if c.live_stream || host.is_custom_source() {
             String::new()
         } else {
             match source {
