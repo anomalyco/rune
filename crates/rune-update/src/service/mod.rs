@@ -50,6 +50,7 @@ pub struct UpdaterService {
     hooks: Arc<dyn UpdateHooks>,
     quit_requester: Option<QuitRequester>,
     pending_quit_attempt: Option<Attempt>,
+    pending_install_click_epoch_us: Option<u64>,
     jobs: rune_core::task::Queue<Job>,
     msg_tx: Sender<Message>,
     messages: Receiver<Message>,
@@ -143,6 +144,7 @@ impl UpdaterService {
             hooks,
             quit_requester,
             pending_quit_attempt: None,
+            pending_install_click_epoch_us: None,
             jobs,
             msg_tx,
             messages,
@@ -309,6 +311,9 @@ impl UpdaterService {
 
     pub fn install(&mut self) -> Ticket {
         rune_core::marks::mark("update.click");
+        if self.pending_install_click_epoch_us.is_none() {
+            self.pending_install_click_epoch_us = crate::apply::resolve_click_epoch_us();
+        }
         self.stage_backoff.reset();
         let t = self.ticket();
         self.dispatch(Event::InstallRequested(t));
@@ -626,6 +631,9 @@ impl UpdaterService {
         for effect in effects {
             self.run(effect);
         }
+        if !matches!(self.state, State::Installing { .. }) {
+            self.pending_install_click_epoch_us = None;
+        }
         self.observe();
     }
 
@@ -679,8 +687,12 @@ impl UpdaterService {
                     State::Installing { info, .. } => Some(info.version.clone()),
                     _ => self.ready_version_now().map(str::to_owned),
                 };
+                let click_epoch_us = self
+                    .pending_install_click_epoch_us
+                    .take()
+                    .or_else(crate::apply::take_click_epoch_us_from_env);
                 self.hooks.on_before_handoff(HandoffKind::Relaunch);
-                self.send(Job::Install(a, target_ver));
+                self.send(Job::Install(a, target_ver, click_epoch_us));
             }
             Effect::External(a, url) => self.send(Job::External(a, url)),
             Effect::Cancel(a) => {
@@ -744,7 +756,7 @@ impl UpdaterService {
                     Event::CheckFailed(attempt, reason)
                 }
                 Job::Stage(a) => Event::StageFailed(a, reason),
-                Job::Install(a, _) => Event::RestartFailed(a, reason),
+                Job::Install(a, _, _) => Event::RestartFailed(a, reason),
                 Job::External(a, _) => Event::ExternalFailed(a, reason),
                 Job::PersistReady(_) | Job::PersistClear => return,
             };

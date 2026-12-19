@@ -92,6 +92,11 @@ rune-win32 = { workspace = true }
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 libc = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Wayland `org.freedesktop.portal.ScreenCast` session handshake and PipeWire FD passing on a
+# dedicated synchronous worker thread (matches `rune-notify` and `rune`'s `dbus` feature).
+rune-dbus = { workspace = true }
+
 [[test]]
 name = "media_stream_macos"
 harness = false

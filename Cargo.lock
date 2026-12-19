@@ -1889,6 +1889,7 @@ dependencies = [
  "libc",
  "rune-audio",
  "rune-core",
+ "rune-dbus",
  "rune-gpu",
  "rune-image",
  "rune-media-surface",

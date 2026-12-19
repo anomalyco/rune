@@ -670,3 +670,60 @@ fn win_install_checked_path_for_accepted_artifacts_and_allowed_existing_exes() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn parse_optional_u64_env_handles_absent_zero_and_valid_values() {
+    use std::ffi::OsStr;
+
+    use crate::apply::parse_optional_u64_env;
+
+    assert_eq!(parse_optional_u64_env(None, true), None);
+    assert_eq!(parse_optional_u64_env(Some(OsStr::new("")), false), None);
+    assert_eq!(parse_optional_u64_env(Some(OsStr::new("   ")), true), None);
+    assert_eq!(parse_optional_u64_env(Some(OsStr::new("abc")), false), None);
+    assert_eq!(parse_optional_u64_env(Some(OsStr::new("-1")), false), None);
+    assert_eq!(parse_optional_u64_env(Some(OsStr::new("0")), true), None);
+    assert_eq!(parse_optional_u64_env(Some(OsStr::new("0")), false), Some(0));
+    assert_eq!(
+        parse_optional_u64_env(Some(OsStr::new(" 1700000000123456 ")), true),
+        Some(1_700_000_000_123_456)
+    );
+}
+
+#[test]
+fn resolve_click_epoch_us_consumes_env_override_once() {
+    use std::sync::atomic::AtomicBool;
+
+    use crate::apply::resolve_click_epoch_us_with;
+
+    let consumed = AtomicBool::new(false);
+    let mut env_reads = 0usize;
+    let first = resolve_click_epoch_us_with(
+        &consumed,
+        || {
+            env_reads += 1;
+            Some(1_700_000_000_111_222)
+        },
+        || 2_000_000_000_000_000,
+    );
+    let second = resolve_click_epoch_us_with(
+        &consumed,
+        || {
+            env_reads += 1;
+            Some(1_700_000_000_111_222)
+        },
+        || 2_000_000_000_000_000,
+    );
+    assert_eq!(first, Some(1_700_000_000_111_222));
+    assert_eq!(second, Some(2_000_000_000_000_000));
+    assert_eq!(env_reads, 1);
+
+    assert_eq!(
+        resolve_click_epoch_us_with(&AtomicBool::new(false), || None, || 42),
+        Some(42)
+    );
+    assert_eq!(
+        resolve_click_epoch_us_with(&AtomicBool::new(false), || None, || 0),
+        None
+    );
+}

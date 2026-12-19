@@ -70,6 +70,37 @@ pub fn hand_off_staged(
     relaunch: bool,
     relaunch_args: &[OsString],
 ) -> Result<Child, String> {
+    hand_off_staged_with_telemetry(
+        root,
+        staged_dir,
+        updates,
+        exe_name,
+        companion_dll,
+        helper_prefix,
+        version,
+        sha256,
+        relaunch,
+        relaunch_args,
+        crate::apply::handoff_click_epoch_us(relaunch),
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn hand_off_staged_with_telemetry(
+    root: &Path,
+    staged_dir: &Path,
+    updates: &Path,
+    exe_name: &str,
+    companion_dll: Option<&str>,
+    helper_prefix: &str,
+    version: &str,
+    sha256: &str,
+    relaunch: bool,
+    relaunch_args: &[OsString],
+    click_epoch_us: Option<u64>,
+    verify_quick_us: Option<u64>,
+) -> Result<Child, String> {
     rune_core::marks::mark("update.handoff.start");
     if rune_core::handoff::is_inside_install_dir(updates, root) {
         return Err(format!(
@@ -128,6 +159,7 @@ pub fn hand_off_staged(
     if let Some(dll_name) = companion_dll {
         cmd.env(COMPANION_DLL_ENV, dll_name);
     }
+    crate::apply::set_telemetry_env(&mut cmd, click_epoch_us, verify_quick_us);
     #[cfg(any(test, feature = "test-hooks"))]
     {
         if let Some(key) = std::env::var_os(TEST_UNINSTALL_KEY_ENV).filter(|v| !v.is_empty()) {
@@ -204,18 +236,21 @@ pub(super) fn prepare_ready_dir(updates: &Path) -> Result<ReadyDirGuard, String>
     ))
 }
 
-pub(super) fn spawn_app(
+pub(super) struct ReadyOutcome {
+    pub(super) launched_via: &'static str,
+    pub(super) source: String,
+}
+
+fn build_spawn_app_command(
     args: &WindowsApplyArgs,
     ready_dir: Option<&Path>,
-    log: &ApplyLog,
-) -> Result<Child, String> {
+) -> (PathBuf, Command) {
     let exe = args.root.join(&args.exe);
     let cwd = if args.cwd.is_dir() {
         &args.cwd
     } else {
         &args.root
     };
-    let began = now();
     let mut cmd = Command::new(&exe);
     cmd.args(without_relaunch_drops(args.rest.clone()))
         .current_dir(cwd)
@@ -228,6 +263,17 @@ pub(super) fn spawn_app(
     } else {
         cmd.env_remove(READY_DIR_ENV);
     }
+    crate::apply::set_telemetry_env(&mut cmd, None, None);
+    (exe, cmd)
+}
+
+pub(super) fn spawn_app(
+    args: &WindowsApplyArgs,
+    ready_dir: Option<&Path>,
+    log: &ApplyLog,
+) -> Result<(Child, u64), String> {
+    let (exe, mut cmd) = build_spawn_app_command(args, ready_dir);
+    let began = now();
     let child = cmd
         .spawn()
         .map_err(|e| format!("couldn't start {}: {e}", exe.display()))?;
@@ -237,7 +283,7 @@ pub(super) fn spawn_app(
         exe.display(),
         child.id()
     ));
-    Ok(child)
+    Ok((child, u64::try_from(elapsed_us).unwrap_or(u64::MAX)))
 }
 
 pub(crate) fn reopen_and_record_failure(
@@ -273,24 +319,38 @@ pub(super) fn wait_new_ready(
     ready_dir: &Path,
     expected_exe: &Path,
     timeout: Duration,
-) -> Result<(), String> {
+) -> Result<ReadyOutcome, String> {
     let pid = child.id();
     let pid_suffix = format!(".{pid}");
     let began = now();
+    let receipt_ok = |source| ReadyOutcome {
+        launched_via: "ready_receipt",
+        source,
+    };
+    let window_ok = || ReadyOutcome {
+        launched_via: "visible_window",
+        source: "unknown".to_owned(),
+    };
     loop {
-        if has_ready_receipt(ready_dir, &pid_suffix) || has_visible_top_level_window(pid) {
-            return Ok(());
+        if let Some(source) = read_ready_receipt_source(ready_dir, &pid_suffix) {
+            return Ok(receipt_ok(source));
+        }
+        if has_visible_top_level_window(pid) {
+            return Ok(window_ok());
         }
         match child.try_wait() {
             Ok(Some(status)) => {
                 // Re-check once after exit in case the receipt landed right before termination.
-                if has_ready_receipt(ready_dir, &pid_suffix) {
-                    return Ok(());
+                if let Some(source) = read_ready_receipt_source(ready_dir, &pid_suffix) {
+                    return Ok(receipt_ok(source));
                 }
                 // `single_instance` exit-0 forward: a racing primary instance of the exact swapped
                 // executable (`root\<exe>`) took ownership of the handoff.
                 if status.success() && has_running_exe(expected_exe) {
-                    return Ok(());
+                    return Ok(ReadyOutcome {
+                        launched_via: "single_instance",
+                        source: "unknown".to_owned(),
+                    });
                 }
                 return Err(format!(
                     "replacement exited with {status} before signaling ready"
@@ -300,8 +360,11 @@ pub(super) fn wait_new_ready(
             Err(e) => return Err(format!("checking replacement status: {e}")),
         }
         if now().saturating_duration_since(began) >= timeout {
-            if has_ready_receipt(ready_dir, &pid_suffix) || has_visible_top_level_window(pid) {
-                return Ok(());
+            if let Some(source) = read_ready_receipt_source(ready_dir, &pid_suffix) {
+                return Ok(receipt_ok(source));
+            }
+            if has_visible_top_level_window(pid) {
+                return Ok(window_ok());
             }
             return Err(format!(
                 "replacement did not signal ready within {} ms",
@@ -376,14 +439,24 @@ pub(crate) fn has_visible_top_level_window(target_pid: u32) -> bool {
     walk.found
 }
 
-fn has_ready_receipt(dir: &Path, pid_suffix: &str) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
-    entries.flatten().any(|e| {
-        let name = e.file_name().to_string_lossy().into_owned();
-        !name.starts_with('.') && name.ends_with(pid_suffix) && e.path().is_file()
-    })
+pub(crate) fn read_ready_receipt_source(dir: &Path, pid_suffix: &str) -> Option<String> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        if !name.starts_with('.') && name.ends_with(pid_suffix) && path.is_file() {
+            let source = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| {
+                    let doc = rune_json::parse(text.trim()).ok()?;
+                    let src = doc.root().get("source")?.as_str()?;
+                    (!src.is_empty()).then(|| src.to_owned())
+                })
+                .unwrap_or_else(|| "unknown".to_owned());
+            return Some(source);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -417,5 +490,25 @@ mod tests {
         assert!(!is_excluded_window_class("RuneWindow"));
 
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn spawn_app_command_scrubs_telemetry_env_vars() {
+        use std::ffi::OsStr;
+        use std::path::PathBuf;
+
+        use crate::apply::{CLICK_EPOCH_US_ENV, VERIFY_QUICK_US_ENV, WindowsApplyArgs};
+
+        let args = WindowsApplyArgs {
+            root: PathBuf::from("."),
+            exe: "app.exe".to_owned(),
+            ..WindowsApplyArgs::default()
+        };
+        let (_exe, cmd) = super::build_spawn_app_command(&args, None);
+        let envs: Vec<_> = cmd.get_envs().collect();
+        assert!(envs.contains(&(OsStr::new(CLICK_EPOCH_US_ENV), None)));
+        assert!(envs.contains(&(OsStr::new(VERIFY_QUICK_US_ENV), None)));
+        assert!(envs.contains(&(OsStr::new(super::READY_DIR_ENV), None)));
+        assert_eq!(crate::apply::handoff_click_epoch_us(false), None);
     }
 }

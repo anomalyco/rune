@@ -319,6 +319,17 @@ impl GstElementRef {
         }
     }
 
+    pub(crate) fn set_int_prop(&self, name: &CStr, value: i32) {
+        let mut gval = GValue::zeroed();
+        // SAFETY: `gval` is initialized as `G_TYPE_INT` and unset after `g_object_set_property`.
+        unsafe {
+            (self.api.g_value_init)(&mut gval, G_TYPE_INT);
+            (self.api.g_value_set_int)(&mut gval, value);
+            (self.api.g_object_set_property)(self.ptr, name.as_ptr(), &gval);
+            (self.api.g_value_unset)(&mut gval);
+        }
+    }
+
     pub(in crate::video::linux) fn set_double_prop(&self, name: &CStr, value: f64) {
         let mut gval = GValue::zeroed();
         // SAFETY: `gval` is initialized as `G_TYPE_DOUBLE` and unset after `g_object_set_property`.

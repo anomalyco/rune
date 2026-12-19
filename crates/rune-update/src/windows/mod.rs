@@ -17,6 +17,7 @@ mod stage;
 pub(crate) mod stamp;
 pub mod supervisor;
 pub mod sweep;
+mod timing;
 pub mod txf;
 pub mod warm;
 
@@ -172,6 +173,14 @@ impl WindowsPlatform {
     /// returns `Ok(Some(child))`, or `Ok(None)` when the staged bundle is already installed at
     /// `root`.
     pub fn hand_off_child(&self, relaunch: bool) -> Result<Option<Child>, String> {
+        self.hand_off_child_at(relaunch, crate::apply::handoff_click_epoch_us(relaunch))
+    }
+
+    fn hand_off_child_at(
+        &self,
+        relaunch: bool,
+        click_epoch_us: Option<u64>,
+    ) -> Result<Option<Child>, String> {
         let staged = self
             .staged
             .lock()
@@ -200,6 +209,7 @@ impl WindowsPlatform {
         }) {
             return Ok(None);
         }
+        let verify_began = rune_core::time::now();
         if let Err(e) = self.verify_quick_inner(
             &staged.dir,
             staged.had_companion_dll,
@@ -215,7 +225,8 @@ impl WindowsPlatform {
             }
             return Err(e);
         }
-        hand_off_staged(
+        let verify_quick_us = crate::apply::elapsed_us_since(verify_began);
+        handoff_spawn::hand_off_staged_with_telemetry(
             &self.root,
             &staged.dir,
             &self.updates_dir,
@@ -226,6 +237,8 @@ impl WindowsPlatform {
             &staged.sha256,
             relaunch,
             &self.relaunch_args,
+            click_epoch_us,
+            Some(verify_quick_us),
         )
         .map(Some)
     }
@@ -574,6 +587,10 @@ impl Platform for WindowsPlatform {
 
     fn install(&self) -> Result<(), String> {
         self.hand_off_child(true).map(|_| ())
+    }
+
+    fn install_with_click_epoch_us(&self, click_epoch_us: Option<u64>) -> Result<(), String> {
+        self.hand_off_child_at(true, click_epoch_us).map(|_| ())
     }
 
     /// Always `false`: the out-of-process `--apply-update --relaunch` helper relaunches the

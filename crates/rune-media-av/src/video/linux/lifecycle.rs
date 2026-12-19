@@ -121,7 +121,7 @@ impl<T> DmabufLifecycle<T> {
     }
 
     #[cfg(test)]
-    pub(super) fn quarantined_len(&self) -> usize {
+    pub(crate) fn quarantined_len(&self) -> usize {
         crate::lock::lock(&self.quarantine).samples.len()
     }
 }

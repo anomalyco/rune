@@ -21,6 +21,8 @@ pub(super) struct Timing {
     relaunch: bool,
     pub(super) started_mono: Instant,
     entered_us: u64,
+    click_epoch_us: Option<u64>,
+    verify_quick_us: Option<u64>,
     pub(super) swapped_via: Option<&'static str>,
     pub(super) launched_via: Option<&'static str>,
     marks: Vec<(&'static str, u64, u64)>,
@@ -36,6 +38,8 @@ impl Timing {
             relaunch: a.relaunch,
             started_mono: now(),
             entered_us: now_realtime_us(),
+            click_epoch_us: crate::apply::click_epoch_us_from_env(),
+            verify_quick_us: crate::apply::verify_quick_us_from_env(),
             swapped_via: None,
             launched_via: None,
             marks: Vec::with_capacity(14),
@@ -82,7 +86,14 @@ impl Timing {
 
     pub(super) fn flush_json(&self, ok: bool, error: Option<&str>) {
         std::fs::create_dir_all(&self.updates).ok();
-        let Ok(bytes) = crate::json::encode_timing_json_pretty(
+        let extra = crate::json::TimingExtra {
+            click_epoch_us: self.click_epoch_us,
+            verify_quick_us: self.verify_quick_us,
+            full_hashes: Some(0),
+            apply_done_epoch_us: Some(now_realtime_us()),
+            ..crate::json::TimingExtra::default()
+        };
+        let Ok(bytes) = crate::json::encode_timing_json_pretty_with(
             self.pid,
             self.wait_pid,
             &self.version,
@@ -93,6 +104,7 @@ impl Timing {
             self.launched_via,
             self.entered_us,
             &self.marks,
+            &extra,
         ) else {
             return;
         };

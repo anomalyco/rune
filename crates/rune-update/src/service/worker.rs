@@ -94,7 +94,7 @@ pub(super) enum Job {
         feed: Option<Arc<dyn Feed>>,
     },
     Stage(Attempt),
-    Install(Attempt, Option<String>),
+    Install(Attempt, Option<String>, Option<u64>),
     External(Attempt, String),
     PersistReady(String),
     PersistClear,
@@ -397,13 +397,13 @@ impl Worker {
                     ControlFlow::Break(())
                 }
             }
-            Job::Install(a, target_version) => {
+            Job::Install(a, target_version, click_epoch_us) => {
                 let Some(platform) = slot.as_ref() else {
                     return ControlFlow::Break(());
                 };
                 let staged_dig = platform.staged_digest();
                 let pending = platform.pending_version_digest();
-                let event = match platform.install() {
+                let event = match platform.install_with_click_epoch_us(click_epoch_us) {
                     Ok(()) => Event::RestartSucceeded(a),
                     Err(e) => {
                         let classified = platform.peek_last_apply_failure();

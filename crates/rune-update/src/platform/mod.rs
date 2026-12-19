@@ -52,6 +52,13 @@ pub trait Platform: Send + Sync + 'static {
     fn stage(&self, report: Report<'_>) -> Result<(), String>;
     fn install(&self) -> Result<(), String>;
 
+    /// Like [`Self::install`], forwarding the optional Unix-epoch microsecond timestamp when the
+    /// install was triggered for `apply-timing.json` telemetry (scrubbed before spawning the
+    /// replacement process).
+    fn install_with_click_epoch_us(&self, _click_epoch_us: Option<u64>) -> Result<(), String> {
+        self.install()
+    }
+
     fn relaunches(&self) -> bool {
         false
     }

@@ -59,6 +59,17 @@ impl ReadySource {
     #[doc(hidden)] pub const fn clears_on_exit(self) -> bool {
         !matches!(self, Self::Forwarded)
     }
+
+    #[inline]
+    #[doc(hidden)] pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Presented => "presented",
+            Self::WindowlessTurn => "windowless_turn",
+            Self::SkippedOrMinimized => "skipped_or_minimized",
+            Self::Forwarded => "forwarded",
+            Self::Headless => "headless",
+        }
+    }
 }
 
 static RUN: OnceLock<Instant> = OnceLock::new();
@@ -127,7 +138,7 @@ enum Written {
         ready_ms,
         env!("CARGO_PKG_VERSION"),
     );
-    *written = match receipt.write_in(Some(dir)) {
+    *written = match receipt.write_in_with_source(Some(dir), Some(source.as_str())) {
         Some(Ok(path)) => {
             if source.clears_on_exit() {
                 on_exit();

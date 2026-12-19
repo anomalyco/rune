@@ -253,8 +253,8 @@ fn audit_punct_rule(
         if p_here == 0 {
             continue;
         }
-        let left = (j > 0).then_some(seq[j - 1]);
-        let right = (j + 1 < total_pos).then_some(seq[j + 1]);
+        let left = (j > 0).then(|| seq[j - 1]);
+        let right = (j + 1 < total_pos).then(|| seq[j + 1]);
         match (
             left.filter(|&m| !has_byte(m, b' ')),
             right.filter(|&m| !has_byte(m, b' ')),
