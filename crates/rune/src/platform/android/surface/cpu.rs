@@ -7,7 +7,7 @@
 
 use std::ffi::c_void;
 use std::fmt;
-use std::mem::{offset_of, size_of};
+use std::mem::{MaybeUninit, offset_of, size_of};
 
 /// Android NDK `WINDOW_FORMAT_RGBA_8888` / `AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM`.
 pub(crate) const WINDOW_FORMAT_RGBA_8888: i32 = 1;
@@ -211,24 +211,25 @@ pub(crate) fn validate_buffer_layout(
 }
 
 #[inline]
-fn fill_uncovered(slice: &mut [u8], opaque: bool) {
+fn fill_uncovered(slice: &mut [MaybeUninit<u8>], opaque: bool) {
     if opaque {
         for px in slice.chunks_exact_mut(4) {
-            px[0] = 0;
-            px[1] = 0;
-            px[2] = 0;
-            px[3] = 0xff;
+            px[0].write(0);
+            px[1].write(0);
+            px[2].write(0);
+            px[3].write(0xff);
         }
     } else {
-        slice.fill(0);
+        slice.fill(MaybeUninit::new(0));
     }
 }
 
 /// Copies and swizzles a tightly packed premultiplied BGRA8 image into a validated strided RGBA8
-/// destination buffer without touching row-stride padding beyond `dst_width_bytes`.
+/// destination buffer without reading from `dst` or touching row-stride padding beyond
+/// `dst_width_bytes`.
 pub(crate) fn copy_bgra_to_rgba_checked(
     src: &[u8],
-    dst: &mut [u8],
+    dst: &mut [MaybeUninit<u8>],
     layout: CheckedBufferLayout,
     opaque: bool,
 ) {
@@ -241,17 +242,17 @@ pub(crate) fn copy_bgra_to_rgba_checked(
         let dst_row = &mut dst[dst_start..dst_start + layout.copy_row_bytes];
         if opaque {
             for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
-                d[0] = s[2];
-                d[1] = s[1];
-                d[2] = s[0];
-                d[3] = 0xff;
+                d[0].write(s[2]);
+                d[1].write(s[1]);
+                d[2].write(s[0]);
+                d[3].write(0xff);
             }
         } else {
             for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
-                d[0] = s[2];
-                d[1] = s[1];
-                d[2] = s[0];
-                d[3] = s[3];
+                d[0].write(s[2]);
+                d[1].write(s[1]);
+                d[2].write(s[0]);
+                d[3].write(s[3]);
             }
         }
         if layout.copy_row_bytes < layout.dst_width_bytes {
@@ -271,13 +272,13 @@ pub(crate) fn copy_bgra_to_rgba_checked(
 }
 
 /// Safe host-testable wrapper validating `src` and `dst` lengths and copying tightly packed BGRA8
-/// pixels into a strided RGBA8 buffer.
+/// pixels into a possibly uninitialized strided RGBA8 buffer.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn copy_bgra_to_rgba_strided(
     src: &[u8],
     src_w: u32,
     src_h: u32,
-    dst: &mut [u8],
+    dst: &mut [MaybeUninit<u8>],
     dst_w: i32,
     dst_h: i32,
     dst_stride_px: i32,

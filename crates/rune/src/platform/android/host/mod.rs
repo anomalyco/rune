@@ -678,13 +678,8 @@ pub(super) fn cached_cpu_first_env() -> Option<&'static str> {
 #[allow(dead_code)]
 pub(crate) fn run<S: 'static>(mut app: App<S>) -> Result<(), String> {
     let inspect_endpoint = app.inspect_socket.take();
-    let render_mode = super::stack::render_error::resolve_android_render_mode(
-        app.cpu_first,
-        cached_cpu_first_env(),
-        cfg!(feature = "cpu-boot"),
-        app.gpu.is_some(),
-        matches!(crate::gpu::pick::env_policy(), crate::gpu::fallback::Policy::Pinned),
-        app.gpu_loss_policy == crate::GpuLossPolicy::Terminal,
+    let render_mode = render_error::resolve_render_mode(
+        crate::platform::target_hooks::AndroidRenderPolicy::from_app(&app),
     );
     if super::prewarm::should_auto_prewarm(
         app.cpu_first,
@@ -709,6 +704,7 @@ pub(crate) fn run<S: 'static>(mut app: App<S>) -> Result<(), String> {
 pub(crate) fn run_windows(
     factory: Box<dyn FnOnce(&[Display]) -> Vec<AnyWindowSpec>>,
     inspect_endpoint: Option<String>,
+    render_policy: Option<crate::platform::target_hooks::AndroidRenderPolicy>,
 ) -> Result<(), String> {
     let display = Display {
         id: None,
@@ -725,8 +721,12 @@ pub(crate) fn run_windows(
     if super::prewarm::should_auto_prewarm_specs(&specs, cached_cpu_first_env()) {
         crate::platform::embed::prewarm();
     }
+    let render_mode = match render_policy {
+        Some(policy) => render_error::resolve_render_mode(policy),
+        None => render_error::resolve_render_mode_for_specs(&specs),
+    };
     inspect::set_explicit_endpoint(inspect_endpoint);
-    install_initial_specs(specs, render_error::default_render_mode());
+    install_initial_specs(specs, render_mode);
     Ok(())
 }
 

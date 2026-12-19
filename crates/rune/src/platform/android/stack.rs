@@ -590,7 +590,7 @@ impl PageStack {
     pub(super) fn finish_draw_top(
         &mut self,
         top_slot: usize,
-        result: Result<EmbedFrame, String>,
+        mut frame: EmbedFrame,
         haptics: Vec<Haptic>,
         pick_step: PickStep,
         presence_step: PresenceStep,
@@ -601,13 +601,6 @@ impl PageStack {
         if let PresenceStep::Start(ref req) = presence_step {
             self.pending_presence_owner = Some((req.id, top_slot));
         }
-        let mut frame = match result {
-            Ok(frame) => frame,
-            Err(message) => {
-                let window_key = self.slots.get(top_slot).and_then(Option::as_deref).map(|p| p.key().to_owned());
-                return DrawTopOutcome::Error { window_key, message };
-            }
-        };
         if self.pump() {
             frame.animating = true;
         }
@@ -637,11 +630,21 @@ impl PageStack {
         let env = self.env.clone();
         let wake = self.waker.clone();
         let refresh_hz = self.refresh_hz;
-        let (result, haptics, pick_step, presence_step) = match self.slots.get_mut(top_slot).and_then(Option::as_mut) {
-            Some(page) => (page.draw(surface, env, &wake, target, refresh_hz), page.take_haptics(), page.take_file_pick(), page.take_user_presence()),
-            None => return DrawTopOutcome::None,
+        let Some(page) = self.slots.get_mut(top_slot).and_then(Option::as_mut) else {
+            return DrawTopOutcome::None;
         };
-        self.finish_draw_top(top_slot, result, haptics, pick_step, presence_step)
+        let frame = match page.draw(surface, env, &wake, target, refresh_hz) {
+            Ok(frame) => frame,
+            Err(message) => {
+                return DrawTopOutcome::Error {
+                    window_key: Some(page.key().to_owned()),
+                    message,
+                };
+            }
+        };
+        let (haptics, pick_step, presence_step) =
+            (page.take_haptics(), page.take_file_pick(), page.take_user_presence());
+        self.finish_draw_top(top_slot, frame, haptics, pick_step, presence_step)
     }
 
     #[cfg(target_os = "android")]

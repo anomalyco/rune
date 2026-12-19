@@ -1,8 +1,13 @@
 use crate::CpuFirst;
 
+use crate::platform::target_hooks::AndroidRenderPolicy;
+use crate::windows::{AnyWindowSpec, WindowSpec};
+use crate::{App, AppSpec, GpuLossPolicy, el};
+
 use super::{
     AndroidRenderMode, AttachBackend, GpuFailureAction, MAX_RENDER_ERROR_BYTES,
     RenderFallbackState, format_terminal_error, resolve_android_render_mode,
+    resolve_android_render_mode_for_specs, resolve_android_render_policy,
 };
 
 #[test]
@@ -253,4 +258,164 @@ fn kotlin_and_jni_wire_on_render_error_outside_host_borrow_with_plain_text() {
         invoke_pos > host_borrow_end,
         "onRenderErrorReported() MUST run strictly AFTER releasing the HOST RefCell borrow",
     );
+}
+
+#[test]
+fn resolve_policy_and_specs_preserve_builder_mode_explicit_gpu_and_terminal_loss() {
+    use AndroidRenderMode::{GpuOnly, OpenOnCpu, VulkanThenCpu};
+
+    let make_spec = || AppSpec::new("Test", (360.0, 640.0), || (), |_, _| el());
+    let win = |key: &str, mode: CpuFirst| -> AnyWindowSpec {
+        WindowSpec::new(key, make_spec()).cpu_first(mode).into()
+    };
+
+    let from_only = AndroidRenderPolicy::from_app(&App::new(make_spec()).cpu_first(CpuFirst::Only));
+    let from_off = AndroidRenderPolicy::from_app(&App::new(make_spec()).cpu_first(CpuFirst::Off));
+    let from_term = AndroidRenderPolicy::from_app(
+        &App::new(make_spec()).gpu_loss_policy(GpuLossPolicy::Terminal),
+    );
+    let from_default = AndroidRenderPolicy::from_app(&App::new(make_spec()));
+    let explicit_gpu = AndroidRenderPolicy {
+        cpu_first: CpuFirst::Only,
+        has_explicit_gpu: true,
+        gpu_loss_policy: GpuLossPolicy::Recover,
+    };
+
+    assert_eq!(from_default, AndroidRenderPolicy::default());
+    assert_eq!(resolve_android_render_policy(from_default, None, true, false), VulkanThenCpu);
+    assert_eq!(resolve_android_render_policy(from_only, None, true, false), OpenOnCpu);
+    assert_eq!(resolve_android_render_policy(from_off, None, true, false), GpuOnly);
+    assert_eq!(resolve_android_render_policy(from_term, None, true, false), GpuOnly);
+    assert_eq!(resolve_android_render_policy(explicit_gpu, None, true, false), GpuOnly);
+    assert_eq!(resolve_android_render_policy(from_default, None, true, true), GpuOnly);
+    assert_eq!(resolve_android_render_policy(from_only, None, false, false), GpuOnly);
+    assert_eq!(resolve_android_render_policy(from_only, Some("off"), true, false), GpuOnly);
+
+    // `WindowSpec::from_app` (used by `android_try_run`) and `run_windows` preserve policy.
+    let from_app_only: AnyWindowSpec =
+        WindowSpec::from_app("main", App::new(make_spec()).cpu_first(CpuFirst::Only)).into();
+    let from_app_term: AnyWindowSpec = WindowSpec::from_app(
+        "main",
+        App::new(make_spec()).gpu_loss_policy(GpuLossPolicy::Terminal),
+    )
+    .into();
+    let win_term: AnyWindowSpec = WindowSpec::new("term", make_spec())
+        .gpu_loss_policy(GpuLossPolicy::Terminal)
+        .into();
+
+    assert_eq!(resolve_android_render_mode_for_specs(&[], None, true, false), VulkanThenCpu);
+    assert_eq!(
+        resolve_android_render_mode_for_specs(&[from_app_only], None, true, false),
+        OpenOnCpu,
+    );
+    assert_eq!(
+        resolve_android_render_mode_for_specs(&[from_app_term], None, true, false),
+        GpuOnly,
+    );
+    assert_eq!(
+        resolve_android_render_mode_for_specs(
+            &[win("a", CpuFirst::Only), win("b", CpuFirst::Only)],
+            None,
+            true,
+            false,
+        ),
+        OpenOnCpu,
+    );
+    assert_eq!(
+        resolve_android_render_mode_for_specs(
+            &[win("a", CpuFirst::Only), win("b", CpuFirst::Auto)],
+            None,
+            true,
+            false,
+        ),
+        VulkanThenCpu,
+    );
+    assert_eq!(
+        resolve_android_render_mode_for_specs(
+            &[win("a", CpuFirst::Only), win("b", CpuFirst::Off)],
+            None,
+            true,
+            false,
+        ),
+        GpuOnly,
+    );
+    assert_eq!(
+        resolve_android_render_mode_for_specs(
+            &[win("a", CpuFirst::Auto), win_term],
+            None,
+            true,
+            false,
+        ),
+        GpuOnly,
+    );
+    assert_eq!(
+        resolve_android_render_mode_for_specs(&[win("a", CpuFirst::Off)], Some("only"), true, false),
+        OpenOnCpu,
+    );
+}
+
+#[test]
+fn host_run_windows_fallback_capture_exclusion_and_draw_order_are_guarded() {
+    let host_mod_src = include_str!("../host/mod.rs");
+    let host_emit_src = include_str!("../host/emit.rs");
+    let host_err_src = include_str!("../host/render_error.rs");
+    let stack_src = include_str!("../stack.rs");
+    let stack_err_src = include_str!("render_error.rs");
+    let cpu_native_src = include_str!("../surface/cpu/native.rs");
+
+    // 1. `host::run_windows` accepts `render_policy` and resolves it instead of `default_render_mode()`.
+    let rw_start = host_mod_src.find("pub(crate) fn run_windows(").expect("run_windows");
+    let rw_end = host_mod_src[rw_start..]
+        .find("static NOTIFY_OPENED")
+        .expect("run_windows end");
+    let rw_slice = &host_mod_src[rw_start..rw_start + rw_end];
+    assert!(rw_slice.contains("render_policy: Option<crate::platform::target_hooks::AndroidRenderPolicy>"));
+    assert!(rw_slice.contains("render_error::resolve_render_mode(policy)"));
+    assert!(rw_slice.contains("render_error::resolve_render_mode_for_specs(&specs)"));
+    assert!(!rw_slice.contains("default_render_mode()"));
+
+    // 2. `handle_gpu_draw_error` rechecks capture exclusion after `stack.pump()` before CPU draw,
+    //    and `host/emit.rs` syncs + defers when fallback awaits `setExcludeFromCapture`.
+    let err_fn_start = host_err_src
+        .find("pub(super) fn handle_gpu_draw_error(")
+        .expect("handle_gpu_draw_error");
+    let err_fn_end = host_err_src[err_fn_start..]
+        .find("pub(super) fn draw_top_cpu(")
+        .expect("handle_gpu_draw_error end");
+    let err_fn_slice = &host_err_src[err_fn_start..err_fn_start + err_fn_end];
+    let pump_pos = err_fn_slice.find("self.stack.pump()").expect("fallback pump");
+    let guard_pos = err_fn_slice
+        .find("self.stack.exclude_from_capture() && !self.exclude_from_capture")
+        .expect("fallback capture exclusion guard");
+    let cpu_draw_pos = err_fn_slice.find("self.draw_top_cpu(").expect("fallback cpu draw");
+    assert!(pump_pos < guard_pos && guard_pos < cpu_draw_pos);
+
+    let err_arm_start = host_emit_src
+        .find("DrawTopOutcome::Error { window_key, message } =>")
+        .expect("DrawTopOutcome::Error arm");
+    let err_arm_end = host_emit_src[err_arm_start..]
+        .find("else if host.has_cpu_surface()")
+        .expect("DrawTopOutcome::Error arm end");
+    let err_arm_slice = &host_emit_src[err_arm_start..err_arm_start + err_arm_end];
+    assert!(err_arm_slice.contains("host.stack.exclude_from_capture()"));
+    assert!(err_arm_slice.contains("!host.exclude_from_capture"));
+    assert!(err_arm_slice.contains("host.take_exclude_from_capture_sync(env)"));
+    assert!(err_arm_slice.contains("Event::Wake"));
+
+    // 3. `ANativeWindow_lock` slice uses `MaybeUninit<u8>` rather than `u8`.
+    assert!(cpu_native_src.contains("buf.bits.cast::<MaybeUninit<u8>>()"));
+    assert!(!cpu_native_src.contains("buf.bits.cast::<u8>()"));
+
+    // 4. `draw_top` / `draw_top_cpu` return `Error` before draining picker/presence requests.
+    for (label, src, fn_head) in [
+        ("stack::draw_top", stack_src, "pub(crate) fn draw_top("),
+        ("stack::draw_top_cpu", stack_err_src, "pub(crate) fn draw_top_cpu("),
+    ] {
+        let start = src.find(fn_head).expect(label);
+        let slice = &src[start..start + src[start..].find("self.finish_draw_top(").expect(label)];
+        let err_pos = slice.find("DrawTopOutcome::Error").expect(label);
+        let pick_pos = slice.find("page.take_file_pick()").expect(label);
+        let pres_pos = slice.find("page.take_user_presence()").expect(label);
+        assert!(err_pos < pick_pos && err_pos < pres_pos, "{label} must drain requests after Ok draw");
+    }
 }

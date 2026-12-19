@@ -464,7 +464,23 @@ pub(super) fn dispatch_with_target(
                             }
                             DrawTopOutcome::None => None,
                             DrawTopOutcome::Error { window_key, message } => {
-                                host.handle_gpu_draw_error(window_key.as_deref(), message, frame_target)
+                                let drawn = host.handle_gpu_draw_error(window_key.as_deref(), message, frame_target);
+                                if drawn.is_none()
+                                    && host.has_cpu_surface()
+                                    && host.stack.exclude_from_capture()
+                                    && !host.exclude_from_capture
+                                {
+                                    if let Some(sync) = host.take_exclude_from_capture_sync(env) {
+                                        pending_exclude_from_capture = Some(sync);
+                                        for next in machine::step(&mut host.state, Event::Wake) {
+                                            apply_schedule(env, host, next);
+                                        }
+                                    } else {
+                                        host.state.pending_wake = true;
+                                    }
+                                    continue;
+                                }
+                                drawn
                             }
                         }
                     } else if host.has_cpu_surface() {

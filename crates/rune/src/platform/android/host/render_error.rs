@@ -12,24 +12,42 @@ use crate::platform::android::machine::Surface;
 #[cfg(feature = "cpu-boot")]
 use crate::platform::android::stack::DrawTopOutcome;
 use crate::platform::android::stack::render_error::{
-    AndroidRenderMode, AttachBackend, GpuFailureAction, resolve_android_render_mode,
+    AndroidRenderMode, AttachBackend, GpuFailureAction, resolve_android_render_mode_for_specs,
+    resolve_android_render_policy,
 };
 use crate::platform::android::surface::AndroidSurface;
+use crate::platform::target_hooks::AndroidRenderPolicy;
 
 use super::Host;
 
-pub(super) fn default_render_mode() -> AndroidRenderMode {
-    resolve_android_render_mode(
-        crate::CpuFirst::Auto,
+pub(super) fn resolve_render_mode(policy: AndroidRenderPolicy) -> AndroidRenderMode {
+    resolve_android_render_policy(
+        policy,
         super::cached_cpu_first_env(),
         cfg!(feature = "cpu-boot"),
-        false,
         matches!(
             crate::gpu::pick::env_policy(),
             crate::gpu::fallback::Policy::Pinned
         ),
-        false,
     )
+}
+
+pub(super) fn resolve_render_mode_for_specs(
+    specs: &[crate::windows::AnyWindowSpec],
+) -> AndroidRenderMode {
+    resolve_android_render_mode_for_specs(
+        specs,
+        super::cached_cpu_first_env(),
+        cfg!(feature = "cpu-boot"),
+        matches!(
+            crate::gpu::pick::env_policy(),
+            crate::gpu::fallback::Policy::Pinned
+        ),
+    )
+}
+
+pub(super) fn default_render_mode() -> AndroidRenderMode {
+    resolve_render_mode(AndroidRenderPolicy::default())
 }
 
 /// Looks up the optional `RuneView.onRenderErrorReported(Ljava/lang/String;)V` method ID during
@@ -295,7 +313,9 @@ impl Host {
     }
 
     /// Handles a GPU renderer or draw failure by falling back to `CpuPainter` on the current frame
-    /// when permitted, or latching the terminal render error otherwise.
+    /// when permitted, or latching the terminal render error otherwise. Returns `None` without
+    /// drawing when the fallback fails/latches or when a post-`pump()` capture-exclusion change
+    /// still awaits `RuneView.setExcludeFromCapture`.
     pub(super) fn handle_gpu_draw_error(
         &mut self,
         window_key: Option<&str>,
@@ -307,6 +327,11 @@ impl Host {
             self.try_fallback_to_cpu(message, viewport, scale, window_key)?;
         self.stack.set_viewport(size, applied_scale);
         _ = self.stack.pump();
+        // Fail closed: `pump()` above may have surfaced a secure page or enabled
+        // `exclude_from_capture`; defer CPU drawing until Kotlin confirms the flag.
+        if self.stack.exclude_from_capture() && !self.exclude_from_capture {
+            return None;
+        }
         self.draw_top_cpu(frame_target)
     }
 

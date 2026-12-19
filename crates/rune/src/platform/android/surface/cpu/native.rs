@@ -2,6 +2,7 @@
 
 #![allow(unsafe_code)]
 
+use std::mem::MaybeUninit;
 use std::ptr;
 
 use rune_core::android_ffi::ANativeWindow;
@@ -105,9 +106,14 @@ unsafe fn present_bgra_to_window(
         // `buf.bits` is non-null, `buf.format` is 4-byte-per-pixel RGBA_8888 or RGBX_8888,
         // `buf.width > 0`, `buf.height > 0`, `buf.stride >= buf.width`, and
         // `layout.dst_total_bytes == buf.height * buf.stride * 4 <= isize::MAX` with no
-        // integer overflow. `u8` has alignment 1 and `src` is a disjoint Rust-owned buffer.
+        // integer overflow. `MaybeUninit<u8>` has alignment 1 and does not require the locked
+        // native buffer or its row-stride padding to be initialized; `copy_bgra_to_rgba_checked`
+        // writes only row pixels and never reads `dst`, and `src` is a disjoint Rust-owned buffer.
         let dst = unsafe {
-            std::slice::from_raw_parts_mut(buf.bits.cast::<u8>(), layout.dst_total_bytes)
+            std::slice::from_raw_parts_mut(
+                buf.bits.cast::<MaybeUninit<u8>>(),
+                layout.dst_total_bytes,
+            )
         };
         copy_bgra_to_rgba_checked(
             src,

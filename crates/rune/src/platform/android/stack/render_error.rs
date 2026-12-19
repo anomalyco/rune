@@ -57,6 +57,60 @@ pub(crate) fn resolve_android_render_mode(
     }
 }
 
+/// Resolves the effective [`AndroidRenderMode`] from a forwarded `AndroidRenderPolicy`.
+pub(crate) fn resolve_android_render_policy(
+    policy: crate::platform::target_hooks::AndroidRenderPolicy,
+    env_cpu_first: Option<&str>,
+    cpu_boot_enabled: bool,
+    adapter_pinned: bool,
+) -> AndroidRenderMode {
+    resolve_android_render_mode(
+        policy.cpu_first,
+        env_cpu_first,
+        cpu_boot_enabled,
+        policy.has_explicit_gpu,
+        adapter_pinned,
+        policy.gpu_loss_policy == crate::GpuLossPolicy::Terminal,
+    )
+}
+
+/// Resolves one shared [`AndroidRenderMode`] across the initial `specs` supplied to Android
+/// `run_windows`. `GpuOnly` dominates `VulkanThenCpu`, which dominates `OpenOnCpu`, matching
+/// `should_auto_prewarm_specs`.
+pub(crate) fn resolve_android_render_mode_for_specs(
+    specs: &[crate::windows::AnyWindowSpec],
+    env_cpu_first: Option<&str>,
+    cpu_boot_enabled: bool,
+    adapter_pinned: bool,
+) -> AndroidRenderMode {
+    if specs.is_empty() {
+        return resolve_android_render_policy(
+            crate::platform::target_hooks::AndroidRenderPolicy::default(),
+            env_cpu_first,
+            cpu_boot_enabled,
+            adapter_pinned,
+        );
+    }
+    let mut all_open_on_cpu = true;
+    for spec in specs {
+        match resolve_android_render_policy(
+            spec.android_render_policy(),
+            env_cpu_first,
+            cpu_boot_enabled,
+            adapter_pinned,
+        ) {
+            AndroidRenderMode::GpuOnly => return AndroidRenderMode::GpuOnly,
+            AndroidRenderMode::VulkanThenCpu => all_open_on_cpu = false,
+            AndroidRenderMode::OpenOnCpu => {}
+        }
+    }
+    if all_open_on_cpu {
+        AndroidRenderMode::OpenOnCpu
+    } else {
+        AndroidRenderMode::VulkanThenCpu
+    }
+}
+
 /// Backend selected when attaching an incoming `ANativeWindow`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AttachBackend {
@@ -325,17 +379,24 @@ impl super::PageStack {
         let env = self.env.clone();
         let wake = self.waker.clone();
         let refresh_hz = self.refresh_hz;
-        let (result, haptics, pick_step, presence_step) =
-            match self.slots.get_mut(top_slot).and_then(Option::as_mut) {
-                Some(page) => (
-                    page.draw_cpu(surface, env, &wake, target, refresh_hz),
-                    page.take_haptics(),
-                    page.take_file_pick(),
-                    page.take_user_presence(),
-                ),
-                None => return super::DrawTopOutcome::None,
-            };
-        self.finish_draw_top(top_slot, result, haptics, pick_step, presence_step)
+        let Some(page) = self.slots.get_mut(top_slot).and_then(Option::as_mut) else {
+            return super::DrawTopOutcome::None;
+        };
+        let frame = match page.draw_cpu(surface, env, &wake, target, refresh_hz) {
+            Ok(frame) => frame,
+            Err(message) => {
+                return super::DrawTopOutcome::Error {
+                    window_key: Some(page.key().to_owned()),
+                    message,
+                };
+            }
+        };
+        let (haptics, pick_step, presence_step) = (
+            page.take_haptics(),
+            page.take_file_pick(),
+            page.take_user_presence(),
+        );
+        self.finish_draw_top(top_slot, frame, haptics, pick_step, presence_step)
     }
 }
 
