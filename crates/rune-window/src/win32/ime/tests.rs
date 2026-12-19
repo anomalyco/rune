@@ -8,7 +8,10 @@ use std::sync::Arc;
 
 use rune_win32::Win32::Foundation::HWND;
 use rune_win32::Win32::System::Threading::GetCurrentThreadId;
-use rune_win32::Win32::UI::Input::Ime::IMN_OPENCANDIDATE;
+use rune_win32::Win32::UI::Input::Ime::{
+    ATTR_INPUT, ATTR_TARGET_CONVERTED, CS_NOMOVECARET, GCS_COMPATTR, GCS_COMPSTR, GCS_CURSORPOS,
+    IMN_OPENCANDIDATE,
+};
 use rune_win32::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SendMessageW,
     TranslateMessage, WM_CHAR, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION,
@@ -27,7 +30,10 @@ use super::super::hooks::with_live_window;
 use super::super::ignore;
 use super::super::state::ImeState;
 use super::super::window::Win32Window;
-use super::{CANDIDATE_STATES, ImeContext};
+use super::{
+    CANDIDATE_STATES, ImeContext, is_korean_hkl, normalize_composition_cursor,
+    resolve_composition_cursor, should_query_composition_cursor,
+};
 
 struct ImeTestLoop {
     active: Win32ActiveLoop,
@@ -240,4 +246,80 @@ fn candidate_states_fxhashmap_isolates_windows_and_cleans_up_on_remove() {
     CANDIDATE_STATES.with(|states| {
         assert!(!states.borrow().contains_key(&(h2 as isize)));
     });
+}
+
+#[test]
+fn korean_ime_and_no_move_caret_place_fallback_cursor_at_preedit_end() {
+    for hkl in [0x0412_0412usize, 0xE020_0412, 0xE001_0412, 0x0409_0412] {
+        assert!(is_korean_hkl(hkl), "expected Korean HKL for {hkl:#x}");
+    }
+    for hkl in [0x0usize, 0x0409_0409, 0x0411_0411, 0xE001_0411, 0x0804_0804, 0x0404_0404, 0x0412_0409] {
+        assert!(!is_korean_hkl(hkl), "expected non-Korean HKL for {hkl:#x}");
+    }
+
+    let syllable = "네";
+    let no_move_only = (GCS_COMPSTR | GCS_COMPATTR | CS_NOMOVECARET) as isize;
+    let no_move_with_pos = (GCS_COMPSTR | GCS_COMPATTR | GCS_CURSORPOS | CS_NOMOVECARET) as isize;
+    let with_pos = (GCS_COMPSTR | GCS_COMPATTR | GCS_CURSORPOS) as isize;
+    let str_and_attr = (GCS_COMPSTR | GCS_COMPATTR) as isize;
+
+    assert!(!should_query_composition_cursor(syllable, no_move_only));
+    assert!(should_query_composition_cursor(syllable, no_move_with_pos));
+    assert!(should_query_composition_cursor(syllable, with_pos));
+    assert!(should_query_composition_cursor(syllable, str_and_attr));
+    assert!(should_query_composition_cursor("", no_move_only));
+
+    // Korean IME updates with CS_NOMOVECARET, omitted GCS_CURSORPOS, or cursor 0 trail "네".
+    assert_eq!(normalize_composition_cursor(syllable, no_move_only, true, None), Some(3));
+    assert_eq!(normalize_composition_cursor(syllable, no_move_with_pos, true, Some(0)), Some(3));
+    assert_eq!(normalize_composition_cursor(syllable, with_pos, true, Some(0)), Some(3));
+    assert_eq!(normalize_composition_cursor(syllable, str_and_attr, true, Some(0)), Some(3));
+    assert_eq!(normalize_composition_cursor(syllable, str_and_attr, true, None), Some(3));
+    assert_eq!(normalize_composition_cursor(syllable, with_pos, true, Some(3)), Some(3));
+
+    // Multi-scalar Korean preedit (combining Jamo) trails at 0; explicit mid-preedit offset stays.
+    assert_eq!(normalize_composition_cursor("\u{1100}\u{1161}", with_pos, true, Some(0)), Some(6));
+    assert_eq!(normalize_composition_cursor("가나", with_pos, true, Some(3)), Some(3));
+
+    // CS_NOMOVECARET alone also moves a 0/absent fallback cursor to preedit end.
+    assert_eq!(normalize_composition_cursor(syllable, no_move_with_pos, false, Some(0)), Some(3));
+    assert_eq!(normalize_composition_cursor(syllable, no_move_only, false, None), Some(3));
+    assert_eq!(normalize_composition_cursor("가나", no_move_with_pos, false, Some(3)), Some(3));
+
+    // Empty preedit preserves its cursor unchanged.
+    assert_eq!(normalize_composition_cursor("", no_move_with_pos, true, Some(0)), Some(0));
+    assert_eq!(normalize_composition_cursor("", no_move_only, true, None), None);
+
+    // Non-targeted ATTR_INPUT uses the fallback; targeted Hanja clause still returns (0, len).
+    let input_attrs = [ATTR_INPUT as u8];
+    assert_eq!(
+        resolve_composition_cursor(syllable, &input_attrs, || {
+            normalize_composition_cursor(syllable, with_pos, true, Some(0))
+        }),
+        (Some(3), Some(3))
+    );
+    let target_attrs = [ATTR_TARGET_CONVERTED as u8];
+    assert_eq!(
+        resolve_composition_cursor("한", &target_attrs, || panic!("target clause should bypass cursor")),
+        (Some(0), Some(3))
+    );
+}
+
+#[test]
+fn non_korean_ime_preserves_explicit_zero_cursor_on_left_arrow() {
+    let cursor_only = GCS_CURSORPOS as isize;
+    let with_pos = (GCS_COMPSTR | GCS_CURSORPOS) as isize;
+    let attr_only = GCS_COMPATTR as isize;
+
+    // Japanese and Chinese IMEs moving the caret to index 0 stay at 0.
+    assert_eq!(normalize_composition_cursor("にほん", cursor_only, false, Some(0)), Some(0));
+    assert_eq!(normalize_composition_cursor("にほん", with_pos, false, Some(0)), Some(0));
+    assert_eq!(normalize_composition_cursor("にほん", attr_only, false, Some(0)), Some(0));
+    assert_eq!(normalize_composition_cursor("あ", cursor_only, false, Some(0)), Some(0));
+    assert_eq!(normalize_composition_cursor("ni'hao", with_pos, false, Some(0)), Some(0));
+
+    // Mid-preedit, trailing, and unavailable (None) cursors remain unchanged.
+    assert_eq!(normalize_composition_cursor("にほん", cursor_only, false, Some(3)), Some(3));
+    assert_eq!(normalize_composition_cursor("にほん", with_pos, false, Some(9)), Some(9));
+    assert_eq!(normalize_composition_cursor("にほん", with_pos, false, None), None);
 }
