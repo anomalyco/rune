@@ -69,6 +69,9 @@ pub(super) struct WindowsTiming {
     pub(super) swapped_via: Option<&'static str>,
     pub(super) launched_via: Option<&'static str>,
     helper_age_us: u64,
+    pub(super) pre_wait_us: Option<u64>,
+    pub(super) warm_us: Option<u64>,
+    pub(super) lock_us: Option<u64>,
     pub(super) exit_wait_us: Option<u64>,
     pub(super) identify_staged_us: Option<u64>,
     pub(super) identify_prior_us: Option<u64>,
@@ -104,6 +107,9 @@ impl WindowsTiming {
             swapped_via: None,
             launched_via: None,
             helper_age_us,
+            pre_wait_us: None,
+            warm_us: None,
+            lock_us: None,
             exit_wait_us: None,
             identify_staged_us: None,
             identify_prior_us: None,
@@ -113,6 +119,10 @@ impl WindowsTiming {
             ready_source: "unknown".to_owned(),
             marks,
         }
+    }
+
+    pub(super) fn elapsed_us(&self) -> u64 {
+        elapsed_us_since(self.started_mono)
     }
 
     pub(super) fn mark(&mut self, name: &'static str) {
@@ -149,6 +159,9 @@ impl WindowsTiming {
             ready_wait_us: self.ready_wait_us,
             ready_source: Some(self.ready_source.as_str()),
             apply_done_epoch_us: Some(now_epoch_us()),
+            pre_wait_us: self.pre_wait_us,
+            warm_us: self.warm_us,
+            lock_us: self.lock_us,
         };
         let Ok(bytes) = encode_timing_json_pretty_with(
             self.pid,
@@ -166,5 +179,47 @@ impl WindowsTiming {
             return;
         };
         rune_core::fs::write_atomic_nosync(&self.updates.join("apply-timing.json"), &bytes).ok();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WindowsTiming;
+    use crate::apply::WindowsApplyArgs;
+
+    #[test]
+    fn windows_timing_serializes_optional_breakdown_fields_with_existing_keys() {
+        let sb = std::env::temp_dir().join(format!("rune-update-timing-{}", std::process::id()));
+        std::fs::remove_dir_all(&sb).ok();
+        std::fs::create_dir_all(&sb).unwrap();
+        let args = WindowsApplyArgs {
+            wait: 42,
+            version: "2.1.0".to_owned(),
+            updates: sb.clone(),
+            relaunch: true,
+            ..WindowsApplyArgs::default()
+        };
+        let mut timing = WindowsTiming::new(&args, 500, None, None);
+        timing.pre_wait_us = Some(90);
+        timing.warm_us = Some(30);
+        timing.lock_us = Some(40);
+        timing.exit_wait_us = Some(7);
+        timing.ready_wait_us = Some(120);
+        timing.flush_json(true, None, 0);
+
+        let raw = std::fs::read_to_string(sb.join("apply-timing.json")).unwrap();
+        let parsed = rune_json::parse_owned(&raw).unwrap();
+        assert_eq!(parsed["wait_pid"].as_u64(), Some(42));
+        assert_eq!(parsed["version"].as_str(), Some("2.1.0"));
+        assert_eq!(parsed["ok"].as_bool(), Some(true));
+        assert_eq!(parsed["helper_age_us"].as_u64(), Some(500));
+        assert_eq!(parsed["exit_wait_us"].as_u64(), Some(7));
+        assert_eq!(parsed["ready_wait_us"].as_u64(), Some(120));
+        assert_eq!(parsed["pre_wait_us"].as_u64(), Some(90));
+        assert_eq!(parsed["warm_us"].as_u64(), Some(30));
+        assert_eq!(parsed["lock_us"].as_u64(), Some(40));
+        assert_eq!(parsed["marks_delta_us"]["helper.entered"].as_u64(), Some(0));
+
+        std::fs::remove_dir_all(&sb).ok();
     }
 }

@@ -197,7 +197,7 @@ pub(crate) fn run_apply_args_inner(
     let helper_age_us = process_age_us();
     let mut timing = WindowsTiming::new(args, helper_age_us, click_epoch_us, verify_quick_us);
     let counting = CountingDigest::new(digest_provider);
-    let log = ApplyLog::new(&args.updates);
+    let log = ApplyLog::new_buffered(&args.updates);
     log.line(&format!(
         "installing {} from {} into {} (process age {} us)",
         args.version,
@@ -207,11 +207,14 @@ pub(crate) fn run_apply_args_inner(
     ));
 
     let mut warm_guard = if args.relaunch {
-        bundle::warm_standby_image_pages(
+        let warm_began = rune_core::time::now();
+        let guard = bundle::warm_standby_image_pages(
             &args.staged,
             &args.exe,
             effective_cfg.companion_dll.as_deref(),
-        )
+        );
+        timing.warm_us = Some(crate::apply::elapsed_us_since(warm_began));
+        guard
     } else {
         None
     };
@@ -235,6 +238,13 @@ pub(crate) fn run_apply_args_inner(
         match step(&mut state, event) {
             HandoffEffect::WaitOldExit { .. } => {
                 let wait_ms = resolve_exit_wait_ms(&effective_cfg);
+                // Pre-acquire before waiting (parent never holds it); retry in `PublishSwap` if busy.
+                if args.wait != 0 && install_lock.is_none() {
+                    let lock_began = rune_core::time::now();
+                    install_lock = crate::tx::InstallLock::acquire(&args.root, false).ok();
+                    timing.lock_us = Some(crate::apply::elapsed_us_since(lock_began));
+                }
+                timing.pre_wait_us = Some(timing.elapsed_us());
                 let exit_began = rune_core::time::now();
                 let exited = args.wait == 0 || wait_for_exit(args.wait, wait_ms);
                 timing.exit_wait_us = if args.wait == 0 {
@@ -259,21 +269,24 @@ pub(crate) fn run_apply_args_inner(
                 if let Some(guard) = warm_guard.take() {
                     guard.finish();
                 }
-                // Hold the exclusive install lock across prior-id capture, publish, verification,
-                // readiness wait, rollback, and verified relaunch until supervisor exit (child
-                // readiness handshakes never acquire `.install.lock`, so this is deadlock-free).
-                match crate::tx::InstallLock::acquire(&args.root, false) {
-                    Ok(lock) => install_lock = Some(lock),
-                    Err(e) => {
-                        let reason = format!("install lock busy or unavailable: {e}");
-                        log.line(&reason);
-                        failure_kind = ApplyFailureKind::MechanismBlocked;
-                        allow_reopen = false;
-                        event = HandoffEvent::PublishFailed {
-                            reason,
-                            status: PublishFailure::Unchanged,
-                        };
-                        continue;
+                // Hold `.install.lock` until exit (child readiness never acquires it).
+                if install_lock.is_none() {
+                    let lock_began = rune_core::time::now();
+                    let res = crate::tx::InstallLock::acquire(&args.root, false);
+                    timing.lock_us = Some(crate::apply::elapsed_us_since(lock_began));
+                    match res {
+                        Ok(lock) => install_lock = Some(lock),
+                        Err(e) => {
+                            let reason = format!("install lock busy or unavailable: {e}");
+                            log.line(&reason);
+                            failure_kind = ApplyFailureKind::MechanismBlocked;
+                            allow_reopen = false;
+                            event = HandoffEvent::PublishFailed {
+                                reason,
+                                status: PublishFailure::Unchanged,
+                            };
+                            continue;
+                        }
                     }
                 }
                 let dll = effective_cfg.companion_dll.as_deref();
@@ -359,6 +372,7 @@ pub(crate) fn run_apply_args_inner(
                         timing.record_dll_hashes(before, counting.sha256_calls(), has_dll);
                         timing.place_us = Some(crate::apply::elapsed_us_since(place_began));
                         if !matched {
+                            log.flush_and_disable_buffering();
                             let before = counting.sha256_calls();
                             let rec = recovery::recover_post_publish_mismatch_with(
                                 args,
@@ -466,6 +480,7 @@ pub(crate) fn run_apply_args_inner(
                         event = HandoffEvent::NewFailedBeforeReady(reason);
                     }
                 }
+                log.flush_and_disable_buffering();
             }
             HandoffEffect::RollbackSwap {
                 failed_child,
@@ -482,6 +497,7 @@ pub(crate) fn run_apply_args_inner(
                     HandoffState::RollingBack { swap, .. } if swap.mode == Mode::InPlace
                 );
                 log.line(&format!("rolling back {} after: {reason}", args.version));
+                log.flush_and_disable_buffering();
                 match recovery::rollback_published(
                     &args.root,
                     &old_dir,
@@ -528,6 +544,7 @@ pub(crate) fn run_apply_args_inner(
                 if let Some(guard) = warm_guard.take() {
                     guard.finish();
                 }
+                log.flush_and_disable_buffering();
                 if retire_stage {
                     recovery::retire_staged_if_safe(&args.root, &args.staged, &args.exe, &log);
                 }
@@ -543,6 +560,7 @@ pub(crate) fn run_apply_args_inner(
                 break 1;
             }
             HandoffEffect::FinalizeQuitOnly { swap } => {
+                log.flush_and_disable_buffering();
                 recovery::finalize_cleanup(args, &effective_cfg, &swap.old_dir, digest_provider, &log);
                 timing.mark("helper.finalized");
                 timing.flush_json(true, None, counting.sha256_calls());
@@ -637,14 +655,14 @@ pub(crate) fn publish_with_retry_for_inner(
             }
             last = Some((PublishError::new("move", root, err), PublishFailure::Unchanged));
             if attempt + 1 < RENAME_TRIES {
+                if attempt == 0 {
+                    log.flush_and_disable_buffering();
+                }
                 if fast_sleep {
                     std::thread::yield_now();
                 } else {
-                    std::thread::sleep(Duration::from_millis(if attempt < QUICK_TRIES {
-                        10
-                    } else {
-                        250
-                    }));
+                    let ms = if attempt < QUICK_TRIES { 10 } else { 250 };
+                    std::thread::sleep(Duration::from_millis(ms));
                 }
             }
             continue;
@@ -695,11 +713,11 @@ pub(crate) fn publish_with_retry_for_inner(
             }
         }
         if attempt + 1 < RENAME_TRIES {
-            std::thread::sleep(Duration::from_millis(if attempt < QUICK_TRIES {
-                10
-            } else {
-                250
-            }));
+            if attempt == 0 {
+                log.flush_and_disable_buffering();
+            }
+            let ms = if attempt < QUICK_TRIES { 10 } else { 250 };
+            std::thread::sleep(Duration::from_millis(ms));
         }
     }
     Err(last.unwrap_or_else(|| {

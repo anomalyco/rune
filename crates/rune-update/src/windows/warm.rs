@@ -150,7 +150,8 @@ impl Drop for StandbyWarmGuard {
 /// Returns `None` when prewarming is disabled via `RUNE_IMAGE_PAGES` / `RUNE_UPDATE_IMAGE_PAGES`,
 /// when there is nothing to warm, or when every target binary is already mapped as a hardlinked
 /// module in this helper process (so zero `<staged>` handles are opened and no pre-swap join is
-/// required).
+/// required). Mapped modules already marked via `rune_core::handoff::mark_image_base_warmed` are
+/// skipped to avoid issuing a duplicate `PrefetchVirtualMemory` call.
 pub fn warm_standby_image_pages(
     staged_dir: &Path,
     exe_name: &str,
@@ -188,7 +189,9 @@ pub fn warm_standby_image_pages(
                 .map(|(base, _)| *base)
         });
         if let Some(base) = matched {
-            if !mapped_bases.iter().any(|b| b.0 == base.0) {
+            if !rune_core::handoff::is_image_base_warmed(base.0.addr())
+                && !mapped_bases.iter().any(|b| b.0 == base.0)
+            {
                 mapped_bases.push(base);
             }
         } else {

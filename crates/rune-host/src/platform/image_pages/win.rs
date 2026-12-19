@@ -146,9 +146,13 @@ impl Config {
     {
         return;
     }
+    if !rune_core::handoff::mark_image_base_warmed(base_ptr().addr()) {
+        return;
+    }
     std::thread::Builder::new()
         .name("image-pages".into())
         .spawn(|| {
+            lower_priority();
             if let Some(img) = image() {
                 prefetch_with(&img, &img.sections, 1);
             }

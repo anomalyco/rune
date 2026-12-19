@@ -776,6 +776,9 @@ fn apply_timing_json_records_zero_dll_hashes_on_ntfs_and_counts_fallback() {
         "unexpected tx_mode: {raw_v2}"
     );
     assert!(t2["helper_age_us"].is_u64());
+    assert!(t2["pre_wait_us"].is_u64());
+    assert!(t2.get("warm_us").is_none());
+    assert!(t2["lock_us"].is_u64());
     assert_eq!(t2["exit_wait_us"].as_u64(), Some(0));
     assert!(t2["identify_staged_us"].is_u64());
     assert!(t2["identify_prior_us"].is_u64());

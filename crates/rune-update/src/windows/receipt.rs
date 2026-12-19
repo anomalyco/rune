@@ -4,9 +4,11 @@
 
 #![forbid(unsafe_code)]
 
+use std::fmt::Write as _;
 use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use rune_core::time::{Instant, now};
 
@@ -722,33 +724,68 @@ pub fn take_apply_failure_with(
 pub struct ApplyLog {
     path: PathBuf,
     began: Instant,
+    /// `(buffered, pending_bytes)`; locked only while formatting or draining the in-memory buffer.
+    state: Mutex<(bool, String)>,
 }
 
 impl ApplyLog {
     pub fn new(updates: &Path) -> Self {
+        Self::with_buffering(updates, false)
+    }
+
+    /// Buffers lines in memory until [`Self::flush_and_disable_buffering`] or [`Drop`].
+    pub(crate) fn new_buffered(updates: &Path) -> Self {
+        Self::with_buffering(updates, true)
+    }
+
+    fn with_buffering(updates: &Path, buffered: bool) -> Self {
         Self {
             path: updates.join("apply.log"),
             began: now(),
+            state: Mutex::new((buffered, String::new())),
         }
     }
 
     pub fn line(&self, message: &str) {
+        let elapsed_us = now().saturating_duration_since(self.began).as_micros();
+        let pid = std::process::id();
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.0 {
+            writeln!(state.1, "[pid {pid}] {message} [+{elapsed_us} us]").ok();
+            return;
+        }
+        drop(state);
+        self.append_bytes(format!("[pid {pid}] {message} [+{elapsed_us} us]\n").as_bytes());
+    }
+
+    /// Flushes buffered lines in one open/write and switches later calls to immediate append.
+    pub(crate) fn flush_and_disable_buffering(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.0 = false;
+        let pending = std::mem::take(&mut state.1);
+        drop(state);
+        if !pending.is_empty() {
+            self.append_bytes(pending.as_bytes());
+        }
+    }
+
+    fn append_bytes(&self, bytes: &[u8]) {
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent).ok();
         }
-        if let Ok(mut f) = OpenOptions::new()
+        let opened = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(&self.path)
-        {
-            let elapsed_us = now().saturating_duration_since(self.began).as_micros();
-            writeln!(
-                f,
-                "[pid {}] {message} [+{elapsed_us} us]",
-                std::process::id()
-            )
-            .ok();
+            .open(&self.path);
+        if let Ok(mut f) = opened {
+            f.write_all(bytes).ok();
         }
+    }
+}
+
+impl Drop for ApplyLog {
+    fn drop(&mut self) {
+        self.flush_and_disable_buffering();
     }
 }
 
@@ -842,6 +879,50 @@ mod tests {
         assert!(staged(store.as_ref()).is_none());
         #[cfg(feature = "win-install")]
         assert!(crate::win_install::read_stage_receipt(&root).is_none());
+
+        std::fs::remove_dir_all(&sb).ok();
+    }
+
+    #[test]
+    fn apply_log_buffered_defers_io_until_flush_and_flushes_on_drop() {
+        let sb =
+            std::env::temp_dir().join(format!("rune-update-apply-log-buf-{}", std::process::id()));
+        std::fs::remove_dir_all(&sb).ok();
+        let updates = sb.join("updates");
+        let log_path = updates.join("apply.log");
+        let pid_prefix = format!("[pid {}] ", std::process::id());
+
+        let log = super::ApplyLog::new_buffered(&updates);
+        log.line("first");
+        log.line("second");
+        assert!(!updates.exists(), "buffered log must not create directory");
+        assert!(!log_path.exists(), "buffered log must not create file");
+
+        log.flush_and_disable_buffering();
+        let after_flush = std::fs::read_to_string(&log_path).unwrap();
+        let lines: Vec<&str> = after_flush.lines().collect();
+        assert_eq!(lines.len(), 2, "{after_flush}");
+        assert!(lines[0].starts_with(&format!("{pid_prefix}first [+")));
+        assert!(lines[0].ends_with(" us]"));
+        assert!(lines[1].starts_with(&format!("{pid_prefix}second [+")));
+        assert!(lines[1].ends_with(" us]"));
+
+        log.line("third");
+        let after_third = std::fs::read_to_string(&log_path).unwrap();
+        assert_eq!(after_third.lines().count(), 3, "{after_third}");
+        assert!(after_third.contains("third [+"));
+        drop(log);
+
+        let updates_drop = sb.join("updates-drop");
+        let drop_path = updates_drop.join("apply.log");
+        {
+            let drop_log = super::ApplyLog::new_buffered(&updates_drop);
+            drop_log.line("on-drop");
+            assert!(!drop_path.exists());
+        }
+        let dropped = std::fs::read_to_string(&drop_path).unwrap();
+        assert!(dropped.starts_with(&format!("{pid_prefix}on-drop [+")));
+        assert!(dropped.ends_with(" us]\n"));
 
         std::fs::remove_dir_all(&sb).ok();
     }
