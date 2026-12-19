@@ -200,12 +200,10 @@ impl DeviceMonitor {
             wake,
         });
         // SAFETY: Registers a live COM notification client on `enumerator`; unregistered in `Drop`.
-        let notifier =
-            if unsafe { enumerator.RegisterEndpointNotificationCallback(&notifier_obj) }.is_ok() {
-                Some(notifier_obj)
-            } else {
-                None
-            };
+        unsafe { enumerator.RegisterEndpointNotificationCallback(&notifier_obj) }.map_err(
+            |err| format!("failed to register WASAPI endpoint notifications: {}", hr_message(err)),
+        )?;
+        let notifier = Some(notifier_obj);
         Ok(Self { enumerator, notifier, default_changed, endpoint_available, disconnected, closed })
     }
 
