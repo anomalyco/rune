@@ -556,7 +556,7 @@ fn shrink_deque_hysteresis_keeps_headroom_and_push_frame_reuses_expired_slots() 
 }
 
 #[test]
-fn reclaim_for_budget_memoizes_noop_ring_scans_until_nonempty_eviction() {
+fn reclaim_for_budget_skips_ring_scans_via_refcounts_even_with_nonempty_eviction() {
     let q = quantize([12.0, 24.0, 80.0, 20.0], 1.0);
     let mark_bytes = std::mem::size_of::<Mark>();
 
@@ -598,17 +598,17 @@ fn reclaim_for_budget_memoizes_noop_ring_scans_until_nonempty_eviction() {
     );
     assert_eq!(t.ring_live_scans(), 0);
 
-    // First over-budget growth scans the ring once, finds 0 actual dead slots (all 400 remain in
-    // `ring`), memoizes the no-op scan, and drops only empty front frames to shrink `frames`.
+    // First over-budget growth: all 400 disappeared slots remain referenced in `ring`
+    // (`ring_refs > 0`, `free_slots == 0`), so `reclaim_for_budget` exits in O(1) with 0 scans.
     now += 0.01;
     assert!(t.record_unchanged(1, now, (400.0, 300.0)));
     assert_eq!(t.names.len(), 401);
-    assert_eq!(t.ring_live_scans(), 1);
+    assert_eq!(t.free_slots_len(), 0);
+    assert_eq!(t.ring_live_scans(), 0);
     assert!(t.heap_bytes() <= t.max_bytes);
     let evicted_after_first = t.evicted_frames;
 
-    // Grow again until the next doubling; neither `names.len()` nor `evicted_nonempty_frames`
-    // changed, so `reclaim_for_budget` must skip the redundant ring scan.
+    // Grow again until the next doubling: still zero ring scans.
     while t.frames.len() < t.frames.capacity() {
         now += 0.01;
         assert!(t.record_unchanged(1, now, (400.0, 300.0)));
@@ -619,20 +619,72 @@ fn reclaim_for_budget_memoizes_noop_ring_scans_until_nonempty_eviction() {
     assert!(t.record_unchanged(1, now, (400.0, 300.0)));
     assert!(t.evicted_frames > evicted_after_first);
     assert_eq!(t.names.len(), 401);
-    assert_eq!(
-        t.ring_live_scans(),
-        1,
-        "unchanged (names.len(), evicted_nonempty_frames) must skip redundant ring scans"
-    );
+    assert_eq!(t.ring_live_scans(), 0, "refcounted reclamation never scans the ring");
     assert!(t.heap_bytes() <= t.max_bytes);
 
-    // Once a non-empty frame is evicted (dropping the 400 appear/disappear frames), the memo key
-    // advances and compaction reclaims all 400 dead slots.
+    // Once the 400 appear/disappear frames evict, `ring_refs` drops to 0 and compaction reclaims
+    // all 400 dead slots without scanning `ring`.
     t.max_bytes = 1024;
     now += 0.01;
     assert!(t.record_unchanged(1, now, (400.0, 300.0)));
     assert_eq!(t.names.len(), 1);
-    assert!(t.ring_live_scans() >= 2);
+    assert_eq!(t.free_slots_len(), 0);
+    assert_eq!(t.ring_live_scans(), 0);
+
+    // Even when a non-empty frame is evicted repeatedly under a table-dominated budget while
+    // 400 disappeared elements stay alive in `ring`, `ring_refs` performs zero ring scans.
+    let mut steady = Tape::new(100.0, 1 << 20);
+    for step in 0..80u32 {
+        steady.begin(f64::from(step) * 0.01, (400.0, 300.0));
+        steady.sample_tagged(
+            999,
+            quantize([step as f32, 0.0, 40.0, 20.0], 1.0),
+            false,
+            Some("mover"),
+            || unreachable!(),
+        );
+        steady.end_for(1);
+    }
+    steady.begin(0.80, (400.0, 300.0));
+    steady.sample_tagged(
+        999,
+        quantize([80.0, 0.0, 40.0, 20.0], 1.0),
+        false,
+        Some("mover"),
+        || unreachable!(),
+    );
+    for i in 1..=400u64 {
+        steady.sample_tagged(i, q, false, Some("in_ring"), || unreachable!());
+    }
+    steady.end_for(1);
+    steady.begin(0.81, (400.0, 300.0));
+    steady.sample_tagged(
+        999,
+        quantize([81.0, 0.0, 40.0, 20.0], 1.0),
+        false,
+        Some("mover"),
+        || unreachable!(),
+    );
+    steady.end_for(1);
+    let evicted0 = steady.evicted_frames;
+    steady.max_bytes = steady.heap_bytes().saturating_sub(1);
+    assert!(
+        steady.ring.heap_bytes() <= steady.max_bytes / 2,
+        "steady non-empty eviction check must remain table-dominated"
+    );
+    for step in 82..120u32 {
+        steady.begin(f64::from(step) * 0.01, (400.0, 300.0));
+        steady.sample_tagged(
+            999,
+            quantize([step as f32, 0.0, 40.0, 20.0], 1.0),
+            false,
+            Some("mover"),
+            || unreachable!(),
+        );
+        steady.end_for(1);
+    }
+    assert!(steady.evicted_frames > evicted0);
+    assert_eq!(steady.ring_live_scans(), 0);
 }
 
 #[test]

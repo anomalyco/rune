@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use super::clip::Shot;
 use super::tape::ring::{CHUNK_SIZE, DeltaRing, zigzag_decode, zigzag_encode};
-use super::tape::{FIELDS, MASK_BITS, Mark, Q, REWIND_GAUGE, Tape, quantize};
+use super::tape::{FIELDS, MASK_BITS, Mark, Q, REWIND_GAUGE, StableKey, Tape, quantize};
 use super::{Clip, Rewind};
 
 #[test]
@@ -726,4 +726,149 @@ fn trim_unused_compacts_dead_ids_past_thresholds_and_skips_disjoint_live_false_p
         "disjoint live base+present sets have zero dead slots and must not compact"
     );
     assert_eq!(t_disjoint.ring.len(), ring_len_before);
+}
+
+#[test]
+fn ring_refs_and_free_list_stay_exact_across_eviction_reuse_and_trailing_compaction() {
+    let assert_refs_exact = |t: &Tape, label: &str| {
+        let mut expected = vec![0u32; t.names.len()];
+        let mut cursor = t.ring.cursor();
+        for mark in &t.frames {
+            cursor.decode_frame(mark.byte_len as usize, |id, _, _| {
+                expected[id as usize] += 1;
+            });
+        }
+        for (i, &want) in expected.iter().enumerate() {
+            assert_eq!(t.ring_ref(i as u32), want, "{label}: ring_refs[{i}] mismatch");
+        }
+    };
+
+    // 1. Steady-state ephemeral churn (20 steady + 60 ephemeral per frame, window 0.055 s):
+    //    evicted ephemeral slots enter `free_slots`, immediately release dynamic names, and are
+    //    reused by subsequent frames with 0 ring scans and 0 ring remaps.
+    let mut t = Tape::new(0.055, 8 << 20);
+    let mut history: Vec<BTreeMap<u64, Q>> = Vec::new();
+    let mut names_at_warmup = 0usize;
+    let mut next_eph = 10_000u64;
+    for frame in 0..40u32 {
+        let now = f64::from(frame) * 0.01;
+        let mut expected = BTreeMap::new();
+        t.begin(now, (640.0, 480.0));
+        for n in 1..=20u64 {
+            if n <= 4 && frame % 7 == 3 {
+                continue;
+            }
+            let q = quantize(
+                [(frame as f32) * 3.0 + (n as f32), (n as f32) * 12.0, 60.0, 20.0],
+                1.0,
+            );
+            t.sample_tagged(n, q, false, Some("steady"), || unreachable!());
+            expected.insert(n, q);
+        }
+        for k in 0..60u64 {
+            let nid = next_eph + k;
+            let q = quantize([(k as f32) * 10.0, (frame as f32) * 2.0, 40.0, 16.0], 0.8);
+            t.sample_tagged(nid, q, false, None, || format!("eph-{nid}"));
+            expected.insert(nid, q);
+        }
+        next_eph += 60;
+        t.end_for(1);
+        history.push(expected);
+        assert_refs_exact(&t, &format!("churn frame {frame}"));
+        if frame == 12 {
+            names_at_warmup = t.names.len();
+        }
+    }
+    assert!(names_at_warmup > 0 && names_at_warmup < 600);
+    assert_eq!(
+        t.names.len(),
+        names_at_warmup,
+        "steady-state churn must reuse free_slots without growing names"
+    );
+    assert_eq!(t.ring_live_scans(), 0);
+    assert_eq!(t.ring_remaps(), 0);
+
+    // Exercise `record_slot_deltas` and `record_unchanged` while keeping `ring_refs` exact.
+    let mut last_expected = history.last().unwrap().clone();
+    let moved_q = quantize([777.0, 333.0, 60.0, 20.0], 0.5);
+    assert!(t.record_slot_deltas(1, 0.40, (640.0, 480.0), &[(10, moved_q, false)]));
+    last_expected.insert(10, moved_q);
+    history.push(last_expected.clone());
+    assert_refs_exact(&t, "after record_slot_deltas");
+    assert!(t.record_unchanged(1, 0.41, (640.0, 480.0)));
+    history.push(last_expected);
+    assert_refs_exact(&t, "after record_unchanged");
+
+    // Stale `sample_cached_slot` pointing to an occupied or tombstone slot must never alias it.
+    let stale_key = StableKey::from_raw_node(10_000);
+    assert_eq!(t.lookup_slot(stale_key), None);
+    t.begin(0.42, (640.0, 480.0));
+    let mut expected_42 = BTreeMap::new();
+    let q_stale = quantize([5.0, 6.0, 7.0, 8.0], 1.0);
+    let resolved = t.sample_cached_slot(0, stale_key, q_stale, false, None, || "revived");
+    expected_42.insert(10_000, q_stale);
+    for n in 1..=20u64 {
+        let q = quantize([42.0 + (n as f32), (n as f32) * 12.0, 60.0, 20.0], 1.0);
+        t.sample_tagged(n, q, false, Some("steady"), || unreachable!());
+        expected_42.insert(n, q);
+    }
+    t.end_for(1);
+    history.push(expected_42);
+    assert_ne!(resolved, 0, "stale slot 0 belongs to steady node 1 and must not be aliased");
+    assert_eq!(t.element_keys[resolved as usize], stale_key);
+    assert_refs_exact(&t, "after stale sample_cached_slot");
+
+    // Clip export matches every kept frame bit-identically across free-list reuse.
+    let clip = Clip::from_tape(&t);
+    let first_kept = history.len() - clip.len();
+    for k in 0..clip.len() {
+        let got: BTreeMap<u64, Shot> = clip
+            .frame(k)
+            .into_iter()
+            .map(|(cid, shot)| (clip.node_id(cid).unwrap(), shot))
+            .collect();
+        let want: BTreeMap<u64, Shot> = history[first_kept + k]
+            .iter()
+            .map(|(&nid, q)| (nid, Shot::of(q)))
+            .collect();
+        assert_eq!(got, want, "clip frame {k} mismatch after free-list reuse");
+    }
+
+    // 2. Compaction skips `remap_ids` when all dead slots are strictly trailing.
+    let mut tail = Tape::new(0.055, 8 << 20);
+    let q0 = quantize([10.0, 10.0, 20.0, 20.0], 1.0);
+    tail.begin(0.0, (400.0, 300.0));
+    for n in 1..=10u64 {
+        tail.sample_tagged(n, q0, false, Some("steady"), || unreachable!());
+    }
+    for e in 100..700u64 {
+        tail.sample_tagged(e, q0, false, None, || format!("tail-{e}"));
+    }
+    tail.end_for(1);
+    tail.begin(0.01, (400.0, 300.0));
+    for n in 1..=10u64 {
+        tail.sample_tagged(n, q0, false, Some("steady"), || unreachable!());
+    }
+    tail.end_for(1);
+    for step in 2..=12u32 {
+        tail.begin(f64::from(step) * 0.01, (400.0, 300.0));
+        for n in 1..=10u64 {
+            tail.sample_tagged(
+                n,
+                quantize([step as f32, n as f32, 20.0, 20.0], 1.0),
+                false,
+                Some("steady"),
+                || unreachable!(),
+            );
+        }
+        tail.end_for(1);
+    }
+    assert_eq!(tail.free_slots_len(), 600);
+    assert_eq!(tail.name_heap_bytes(), 0, "reclaimed trailing slots drop dynamic names immediately");
+    assert_eq!(tail.element_keys[10], StableKey::free_slot(10));
+    tail.trim_unused();
+    assert_eq!(tail.names.len(), 10);
+    assert_eq!(tail.free_slots_len(), 0);
+    assert_eq!(tail.ring_remaps(), 0, "strictly trailing compaction must skip remap_ids");
+    assert_refs_exact(&tail, "after trailing compaction");
 }

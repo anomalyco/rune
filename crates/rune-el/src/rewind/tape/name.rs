@@ -12,6 +12,9 @@ use rune_core::wipe::wipe;
 const KEY_TAG_MASK: u64 = 0b11u64 << 62;
 const NODE_ID_KEY_TAG: u64 = 0b10u64 << 62;
 const SYNTHETIC_KEY_TAG: u64 = 0b11u64 << 62;
+/// Disjoint bit within `SYNTHETIC_KEY_TAG` for reclaimed free-list tombstones (below bit 61
+/// reserved for capture-ingestion fallback IDs).
+const FREE_SLOT_KEY_BIT: u64 = 1u64 << 60;
 
 /// SplitMix64 finalizer for full 64-bit avalanche across similar prefixes/suffixes.
 #[inline]
@@ -85,6 +88,13 @@ impl StableKey {
             primary: SYNTHETIC_KEY_TAG | (id & !KEY_TAG_MASK),
             secondary: id,
         }
+    }
+
+    /// Unique tombstone written into reclaimed free-list slots so cached-slot lookups never match
+    /// a recycled or unoccupied slot and capture ingestion assigns distinct IDs.
+    #[inline]
+    #[doc(hidden)] pub const fn free_slot(id: u32) -> Self {
+        Self::synthetic(FREE_SLOT_KEY_BIT | (id as u64))
     }
 
     /// Immutable 64-bit identifier exposed via `Clip::node_id` (`node_id` for empty-path/test

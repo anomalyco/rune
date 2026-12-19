@@ -71,6 +71,8 @@ struct PaintedScrollBase {
     painted_base: Option<PaintedScrollBase>,
     base_clip_ids: Vec<u16>,
     base_cold_ids: Vec<u32>,
+    #[doc(hidden)] pub has_rewind_target: bool,
+    rewind_exact: bool,
     invalidated_keep: bool,
 }
 
@@ -89,6 +91,18 @@ impl ScrollSlot {
             b.overlay.clear(); b.help.clear(); b.drop.clear(); b.group_rects.clear();
         }
         self.base_clip_ids.clear(); self.base_cold_ids.clear();
+    }
+
+    #[cfg_attr(not(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers"))), allow(dead_code))]
+    #[doc(hidden)] pub fn push_rewind_nodes(&self, nodes: &[Node], out: &mut Vec<usize>) {
+        if !self.has_rewind_target {
+            return;
+        }
+        for (j, n) in nodes.iter().enumerate().take(self.end).skip(self.node + 1) {
+            if n.key.is_some() || n.trace_name.is_some() {
+                out.push(j);
+            }
+        }
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
@@ -122,6 +136,14 @@ impl ScrollSlot {
     total_step_y: f32,
     target_snap: [f32; 2],
     next_raw: [f32; 2],
+}
+
+impl ScrollStep {
+    #[cfg_attr(not(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers"))), allow(dead_code))]
+    #[inline] pub(super) fn slot_idx(&self) -> usize { self.slot_idx }
+
+    #[cfg_attr(not(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers"))), allow(dead_code))]
+    #[inline] pub(super) fn moved_drawn(&self) -> bool { self.ddx != 0.0 || self.ddy != 0.0 }
 }
 
 #[inline]
@@ -344,6 +366,7 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
             let mut ok = true;
             let mut vis_bounds = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
             let (mut has_vis_bounds, mut has_span, mut has_pointer_interactive) = (false, false, false);
+            let (mut has_rewind_target, mut rewind_exact) = (false, pow2 && s <= 2.0);
             let (mut span_min_hi, mut span_max_lo) = ([f32::INFINITY; 2], [f32::NEG_INFINITY; 2]);
             let (mut off_max_lo, mut off_min_hi) = ([f32::NEG_INFINITY; 2], [f32::INFINITY; 2]);
             let mut agg_flags = 0u16;
@@ -383,6 +406,28 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
                         && !m.vis.tracks_hover_paint() && !m.vis_flags.hover_group()
                         && self.paint.inh_paint_clip_of(&self.paint.inh_scratch[j]).iter().all(|e| e.abs() < 1e6);
                     let d = self.paint.drawn[j];
+                    if m.key.is_some() || m.trace_name.is_some() {
+                        has_rewind_target = true;
+                        if rewind_exact {
+                            let h = self.paint.inh_scratch[j];
+                            rewind_exact = self.scene.presented(m.id).is_some_and(|p| {
+                                let [rx0, ry0, rx1, ry1] = p.rect.edges();
+                                let (x, y, w, hp) = (rx0 + h.dx, ry0 + h.dy, rx1 - rx0, ry1 - ry0);
+                                x.to_bits() == d[0].to_bits()
+                                    && y.to_bits() == d[1].to_bits()
+                                    && w.to_bits() == d[2].to_bits()
+                                    && hp.to_bits() == d[3].to_bits()
+                                    && grid(x, s) == x
+                                    && grid(y, s) == y
+                                    && grid(w, s) == w
+                                    && grid(hp, s) == hp
+                                    && x.abs() < 32768.0
+                                    && y.abs() < 32768.0
+                                    && w < 32768.0
+                                    && hp < 32768.0
+                            });
+                        }
+                    }
                     if transparent {
                         span_min_hi = [span_min_hi[0].min((d[0] + d[2]) * s), span_min_hi[1].min((d[1] + d[3]) * s)];
                         span_max_lo = [span_max_lo[0].max(d[0] * s), span_max_lo[1].max(d[1] * s)];
@@ -466,7 +511,9 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
                     effective_coord(vinh.rigid[1], vcold.snap_phase, s, vcold.rigid_gliding[1]),
                 ],
                 rigid_gliding: vcold.rigid_gliding,
-                check_inst, painted_base, base_clip_ids, base_cold_ids, invalidated_keep: false,
+                check_inst, painted_base, base_clip_ids, base_cold_ids,
+                has_rewind_target, rewind_exact: !has_rewind_target || rewind_exact,
+                invalidated_keep: false,
             });
         }
         let cyc = &mut self.paint.keep.or_insert().cycles;
@@ -479,7 +526,7 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
 
     fn plan_scroll_slots(&mut self, step_dt: f32) -> Result<Vec<ScrollStep>, &'static str> {
         if (self.motion.anim_sources() & AnimSource::SCROLL) == 0 { return Ok(Vec::new()); }
-        if self.paint.keep.or_init().cycles.scrolls.is_empty() || self.motion.has_rewind()
+        if self.paint.keep.or_init().cycles.scrolls.is_empty()
             || !self.scroll.requests.is_empty()
             || self.scroll.drag_edge.active() || self.pointer.touch_scroll().is_some()
             || self.pointer.captured() || self.edit.selectable.phase.dragging() || self.autoscroll_cursor().is_some()
@@ -585,6 +632,16 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
             let (total_ddx, total_ddy) = (-(next_drawn_x - sl.painted_drawn[0]), -(next_drawn_y - sl.painted_drawn[1]));
             let (ddx, ddy) = (-(next_drawn_x - sl.applied_drawn[0]), -(next_drawn_y - sl.applied_drawn[1]));
             if !total_ddx.is_finite() || !total_ddy.is_finite() || !ddx.is_finite() || !ddy.is_finite() { return Err("motion: a scroll"); }
+            if sl.has_rewind_target
+                && (!sl.rewind_exact
+                    || grid(ddx, s) != ddx
+                    || grid(ddy, s) != ddy
+                    || total_ddx.abs() >= 32768.0
+                    || total_ddy.abs() >= 32768.0)
+                && self.motion.rewind_recording()
+            {
+                return Err("motion: a scroll");
+            }
             let (new_rx, new_ry) = (sl.painted_rigid[0] + total_ddx, sl.painted_rigid[1] + total_ddy);
             let max_mag = if is_pow2_scale(s) { 65536.0 } else { 8192.0 };
             if new_rx.abs() >= max_mag || new_ry.abs() >= max_mag { return Err("motion: a scroll"); }

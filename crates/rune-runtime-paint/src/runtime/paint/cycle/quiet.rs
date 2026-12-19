@@ -716,7 +716,7 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
         self.rearm_loop_wake(icon_wake);
         #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
         if rewind_active {
-            self.record_loop_rewind(&opacity_plan);
+            self.record_loop_rewind(&opacity_plan, &offset_plan, &[]);
         }
         rune_core::sort::sort_u32(&mut patched);
         patched.dedup();

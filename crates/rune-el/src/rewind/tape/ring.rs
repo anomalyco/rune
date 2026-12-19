@@ -562,22 +562,32 @@ impl DeltaRing {
         }
     }
 
-    /// Drains one evicted frame's `byte_len` bytes into `base`, updating `live_base_count` in O(1)
-    /// per state transition, releasing any emptied `16 KiB` chunks immediately, and returning the
-    /// exact count of `Some -> None` disappearance transitions in `base`.
+    /// Drains one evicted frame's `byte_len` bytes into `base`, updating `live_base_count` and
+    /// `ring_refs` in O(1) per entry, invoking `on_unreferenced(id)` whenever a disappearance entry
+    /// (`mask == 0`) drops `ring_refs[id]` to `0`, and releasing emptied `16 KiB` chunks
+    /// immediately.
     #[doc(hidden)] pub fn drain_frame_into_base(
         &mut self,
         byte_len: usize,
         base: &mut [Option<Q>],
         live_base_count: &mut usize,
-    ) -> usize {
-        let mut disappeared = 0usize;
+        ring_refs: &mut [u32],
+        mut on_unreferenced: impl FnMut(u32),
+    ) {
         self.drain_decode_prefix(byte_len, |id, mask, deltas| {
             let i = id as usize;
+            let r = &mut ring_refs[i];
+            debug_assert!(*r > 0, "ring_refs underflow for slot {id}");
+            if *r != u32::MAX {
+                *r -= 1;
+            }
+            let unreferenced = *r == 0;
             if mask == 0 {
                 if base[i].take().is_some() {
                     *live_base_count -= 1;
-                    disappeared += 1;
+                }
+                if unreferenced {
+                    on_unreferenced(id);
                 }
                 return;
             }
@@ -593,7 +603,17 @@ impl DeltaRing {
                 *live_base_count += 1;
             }
         });
-        disappeared
+    }
+
+    /// Rebuilds per-slot entry counts across all committed frames in `frames` (cold rollback path).
+    pub(super) fn count_live_refs(&self, frames: &VecDeque<Mark>, ring_refs: &mut [u32]) {
+        let mut cursor = self.cursor();
+        for mark in frames {
+            cursor.decode_frame(mark.byte_len as usize, |id, _, _| {
+                let r = &mut ring_refs[id as usize];
+                *r = r.saturating_add(1);
+            });
+        }
     }
 
     /// Marks every element ID referenced by any kept frame in `frames`.

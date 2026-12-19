@@ -77,6 +77,8 @@ enum OffsetKind {
     applied_snap: [f32; 2],
     check_inst: Option<(usize, f32, [f32; 4])>,
     kind: OffsetKind,
+    #[doc(hidden)] pub has_rewind_target: bool,
+    rewind_exact: bool,
     pub(super) invalidated_keep: bool,
 }
 
@@ -125,6 +127,14 @@ impl OffsetTrackSlot {
 
     #[inline] #[doc(hidden)] pub fn has_overlay_hits(&self) -> bool {
         matches!(&self.kind, OffsetKind::Rigid { ranges, .. } if !ranges[2].is_empty())
+    }
+
+    #[cfg_attr(not(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers"))), allow(dead_code))]
+    #[doc(hidden)] pub fn push_rewind_nodes(&self, nodes: &[Node], out: &mut Vec<usize>) {
+        if !self.has_rewind_target { return; }
+        for (j, n) in nodes.iter().enumerate().take(self.end).skip(self.node) {
+            if n.key.is_some() || n.trace_name.is_some() { out.push(j); }
+        }
     }
 }
 
@@ -611,20 +621,30 @@ impl PaintCycleOffsetCoreExt for RuntimeCore {
                 else { classify_rigid(self, &ctx, &inst, &mut snap_boxes) }) else { continue };
             let check_inst = self.instances[inst.clone()].iter().enumerate()
                 .find(|(_, q)| q.params[1] != KIND_LAYER_END).map(|(off, q)| (inst.start + off, q.params[1], q.rect));
+            let has_rewind_target = self.tree.nodes[v..end].iter().any(|m| m.key.is_some() || m.trace_name.is_some());
+            // `Cached` can toggle `paint.seen` on `desc_ranges`, which slot-delta recording cannot emit.
+            let rewind_exact = !has_rewind_target || match &kind {
+                OffsetKind::Rigid { .. } => true,
+                OffsetKind::Cached { desc_ranges, .. } => desc_ranges.iter().all(|r| {
+                    self.tree.nodes[r.clone()].iter().all(|m| m.key.is_none() && m.trace_name.is_none())
+                }),
+            };
             recorded.push(OffsetTrackSlot {
                 node: v, node_id: vn.id, end, source, inst, outer_hit_clip: pinh_clip, outer_paint_clip: pinh_paint_clip, vis_vp,
                 parent_dxy: [pinh.dx, pinh.dy], parent_snap_rest, snap_boxes, in_scroll: pcold.in_scroll,
-                s, painted_off, applied_off: painted_off, painted_snap, applied_snap: painted_snap, check_inst, kind, invalidated_keep: false,
+                s, painted_off, applied_off: painted_off, painted_snap, applied_snap: painted_snap, check_inst, kind,
+                has_rewind_target, rewind_exact, invalidated_keep: false,
             });
         }
         self.paint.keep.or_insert().cycles.offsets = recorded;
     }
 
     fn plan_offset_step(&self, idx: usize, next_off: [f32; 2]) -> Option<OffsetStep> {
-        if self.motion.has_rewind() || self.paint.has_busy_retained_layers()
+        if self.paint.has_busy_retained_layers()
             || self.paint.keep.or_init().cycles.retained_conflict
         { return None; }
         let sl = self.paint.keep.or_init().cycles.offsets.get(idx)?;
+        if !sl.rewind_exact && self.motion.rewind_recording() { return None; }
         if sl.in_scroll && (self.motion.anim_sources() & AnimSource::SCROLL) != 0 { return None; }
         let s = sl.s;
         if s.to_bits() != self.env.scale.to_bits() || !next_off[0].is_finite() || !next_off[1].is_finite() { return None; }
