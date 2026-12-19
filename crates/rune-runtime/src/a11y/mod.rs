@@ -65,6 +65,9 @@ pub mod announcement {
 
 #[doc(hidden)]
 pub use announcement::Announcement;
+#[cfg(any(feature = "a11y-tree", test))]
+#[doc(hidden)]
+pub mod batch;
 #[doc(hidden)]
 pub mod covered;
 

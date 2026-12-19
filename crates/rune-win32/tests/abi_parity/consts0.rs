@@ -336,6 +336,7 @@ fn consts0() {
     check_val!(Win32::UI::Accessibility::OrientationType_Vertical);
     check_val!(Win32::UI::Accessibility::Polite);
     check_val!(Win32::UI::Accessibility::ProviderOptions_ServerSideProvider);
+    check_val!(Win32::UI::Accessibility::ProviderOptions_UseComThreading);
     check_val!(Win32::UI::Accessibility::RowOrColumnMajor_RowMajor);
     check_val!(Win32::UI::Accessibility::ScrollAmount_LargeDecrement);
     check_val!(Win32::UI::Accessibility::ScrollAmount_LargeIncrement);

@@ -104,7 +104,7 @@ fn bounds_only_update_skips_platform_node_for_unchanged_text_ranges_and_notifies
 
     // Activate via WM_GETOBJECT -> Placeholder, then deliver initial tree with 3 text labels.
     let res = {
-        let mut s = shared.state.borrow_mut();
+        let mut s = shared.state.lock().unwrap();
         let s = &mut *s;
         s.adapter
             .handle_wm_getobject(0, OBJID_CLIENT as isize, &mut s.activation)
@@ -135,7 +135,7 @@ fn bounds_only_update_skips_platform_node_for_unchanged_text_ranges_and_notifies
     };
     let mut ignore: fn(rune_a11y::windows::QueuedEvents) = drop;
     update_with(&shared, hwnd, full, &sample, &mut ignore);
-    let count_init = shared.state.borrow().adapter.cached_platform_node_count();
+    let count_init = shared.state.lock().unwrap().adapter.cached_platform_node_count();
 
     // 1. Bounds/transform-only move on `supports_text_ranges()` labels + runs must skip PlatformNode creation.
     let moved = TreeUpdate {
@@ -162,7 +162,7 @@ fn bounds_only_update_skips_platform_node_for_unchanged_text_ranges_and_notifies
     };
     update_with(&shared, hwnd, moved, &sample, &mut ignore);
     assert_eq!(
-        shared.state.borrow().adapter.cached_platform_node_count(),
+        shared.state.lock().unwrap().adapter.cached_platform_node_count(),
         count_init,
         "moved unchanged supports_text_ranges() nodes must skip COM PlatformNode creation",
     );
@@ -188,7 +188,7 @@ fn bounds_only_update_skips_platform_node_for_unchanged_text_ranges_and_notifies
         kind: rune_a11y::UpdateKind::Incremental,
     };
     update_with(&shared, hwnd, sel_delta, &sample, &mut ignore);
-    let count_after_sel = shared.state.borrow().adapter.cached_platform_node_count();
+    let count_after_sel = shared.state.lock().unwrap().adapter.cached_platform_node_count();
     assert!(
         count_after_sel > count_init,
         "text_selection change must still materialize PlatformNode",
@@ -206,7 +206,7 @@ fn bounds_only_update_skips_platform_node_for_unchanged_text_ranges_and_notifies
         kind: rune_a11y::UpdateKind::Incremental,
     };
     update_with(&shared, hwnd, text_delta, &sample, &mut ignore);
-    let count_after_text = shared.state.borrow().adapter.cached_platform_node_count();
+    let count_after_text = shared.state.lock().unwrap().adapter.cached_platform_node_count();
     assert!(
         count_after_text > count_after_sel,
         "TextRun value change must still materialize parent PlatformNode",
@@ -225,7 +225,7 @@ fn bounds_only_update_skips_platform_node_for_unchanged_text_ranges_and_notifies
     };
     update_with(&shared, hwnd, kids_delta, &sample, &mut ignore);
     assert!(
-        shared.state.borrow().adapter.cached_platform_node_count() > count_after_text,
+        shared.state.lock().unwrap().adapter.cached_platform_node_count() > count_after_text,
         "children change on supports_text_ranges() node must still materialize PlatformNode",
     );
 
@@ -282,7 +282,7 @@ fn windows_dormancy_enters_after_15s_silence_and_wakes_on_query_getobject_or_set
     drop(handle_wm_getobject_with(&shared, 0, OBJID_CLIENT as isize, || false, crate::time::now()));
     let t0 = crate::time::now();
     {
-        let mut s = shared.state.borrow_mut();
+        let mut s = shared.state.lock().unwrap();
         s.adapter.mark_tree_traversed_for_test();
         let _ = step_idle_probe(&mut s.idle_probe, IdleProbeEvent::GetObject { now: t0, traversed: true });
     }
@@ -292,8 +292,8 @@ fn windows_dormancy_enters_after_15s_silence_and_wakes_on_query_getobject_or_set
     assert!(!try_deactivate_idle_or_dormant_with(
         &shared, hwnd, t_10s, |a| a.try_deactivate_idle_at(t_10s, IDLE_DEACTIVATE_GRACE, true), || false, &sample, drop,
     ));
-    assert!(!shared.state.borrow().adapter.is_dormant());
-    let due = shared.state.borrow().idle_probe.deadline().expect("re-armed dormancy deadline");
+    assert!(!shared.state.lock().unwrap().adapter.is_dormant());
+    let due = shared.state.lock().unwrap().idle_probe.deadline().expect("re-armed dormancy deadline");
     assert!(due > t_10s && due <= t0 + DORMANT_QUERY_SILENCE + Duration::from_millis(50));
 
     // At +15 s with SPI_GETSCREENREADER=true: NEVER enters Dormant (live push preserved).
@@ -301,19 +301,19 @@ fn windows_dormancy_enters_after_15s_silence_and_wakes_on_query_getobject_or_set
     assert!(!try_deactivate_idle_or_dormant_with(
         &shared, hwnd, t_15s, |a| a.try_deactivate_idle_at(t_15s, IDLE_DEACTIVATE_GRACE, true), || true, &sample, drop,
     ));
-    assert!(!shared.state.borrow().adapter.is_dormant());
-    assert_eq!(shared.state.borrow().idle_probe.deadline(), None);
+    assert!(!shared.state.lock().unwrap().adapter.is_dormant());
+    assert_eq!(shared.state.lock().unwrap().idle_probe.deadline(), None);
 
     // Re-arm and verify IN_UIA_RAISE guard does not renew query recency.
     {
-        let mut s = shared.state.borrow_mut();
+        let mut s = shared.state.lock().unwrap();
         let _ = step_idle_probe(&mut s.idle_probe, IdleProbeEvent::RenewDormancy { now: t_15s, remaining: Duration::ZERO });
     }
-    let elapsed_before = shared.state.borrow().adapter.last_uia_query_elapsed_at(t_15s);
+    let elapsed_before = shared.state.lock().unwrap().adapter.last_uia_query_elapsed_at(t_15s);
     rune_a11y::windows::Adapter::with_uia_raise_guard(|| {
-        assert!(!shared.state.borrow().adapter.note_uia_query_for_test());
+        assert!(!shared.state.lock().unwrap().adapter.note_uia_query_for_test());
     });
-    assert_eq!(shared.state.borrow().adapter.last_uia_query_elapsed_at(t_15s), elapsed_before);
+    assert_eq!(shared.state.lock().unwrap().adapter.last_uia_query_elapsed_at(t_15s), elapsed_before);
 
     // At +15 s with SPI_GETSCREENREADER=false, clients_listening=true, AND held COM ref: enters Dormant.
     let wakes_before = wakes.load(Ordering::SeqCst);
@@ -322,7 +322,7 @@ fn windows_dormancy_enters_after_15s_silence_and_wakes_on_query_getobject_or_set
     ));
     assert!(wakes.load(Ordering::SeqCst) > wakes_before);
     {
-        let s = shared.state.borrow();
+        let s = shared.state.lock().unwrap();
         assert!(s.adapter.is_active() && s.adapter.is_dormant());
         assert_eq!(s.idle_probe, IdleProbe::Dormant);
         assert_eq!(s.idle_probe.deadline(), None);
@@ -333,17 +333,17 @@ fn windows_dormancy_enters_after_15s_silence_and_wakes_on_query_getobject_or_set
 
     // Re-entrant query and WM_GETOBJECT inside IN_UIA_RAISE must stay Dormant.
     rune_a11y::windows::Adapter::with_uia_raise_guard(|| {
-        assert!(!shared.state.borrow().adapter.note_uia_query_for_test());
+        assert!(!shared.state.lock().unwrap().adapter.note_uia_query_for_test());
         drop(handle_wm_getobject_with(&shared, 0, OBJID_CLIENT as isize, || false, t_15s));
     });
-    assert!(shared.state.borrow().adapter.is_dormant());
-    assert_eq!(shared.state.borrow().idle_probe, IdleProbe::Dormant);
+    assert!(shared.state.lock().unwrap().adapter.is_dormant());
+    assert_eq!(shared.state.lock().unwrap().idle_probe, IdleProbe::Dormant);
     assert!(link.service(&mut rt, "App").is_none());
 
     // External COM query wakes atomically once and requests a fresh full tree.
-    assert!(shared.state.borrow().adapter.note_uia_query_for_test());
-    assert!(!shared.state.borrow().adapter.is_dormant());
-    assert!(!shared.state.borrow().adapter.note_uia_query_for_test());
+    assert!(shared.state.lock().unwrap().adapter.note_uia_query_for_test());
+    assert!(!shared.state.lock().unwrap().adapter.is_dormant());
+    assert!(!shared.state.lock().unwrap().adapter.note_uia_query_for_test());
     let refreshed = link.service(&mut rt, "App").expect("fresh full tree after dormant wake");
     assert!(refreshed.tree.is_some());
     assert!(rt.core().host.a11y_slot().is_some());
@@ -352,7 +352,7 @@ fn windows_dormancy_enters_after_15s_silence_and_wakes_on_query_getobject_or_set
     assert!(!try_deactivate_idle_or_dormant_with(
         &shared, hwnd, t_woke, |a| a.try_deactivate_idle_at(t_woke, IDLE_DEACTIVATE_GRACE, true), || false, &sample, drop,
     ));
-    assert_eq!(shared.state.borrow().idle_probe.deadline(), Some(t_woke + DORMANT_QUERY_SILENCE));
+    assert_eq!(shared.state.lock().unwrap().idle_probe.deadline(), Some(t_woke + DORMANT_QUERY_SILENCE));
 
     // Re-enter Dormant; WM_THEMECHANGED and WM_SETTINGCHANGE(false) keep Dormant, while
     // WM_SETTINGCHANGE(true) (SPI_GETSCREENREADER flipped on) wakes cleanly.
@@ -360,14 +360,14 @@ fn windows_dormancy_enters_after_15s_silence_and_wakes_on_query_getobject_or_set
     assert!(try_deactivate_idle_or_dormant_with(
         &shared, hwnd, t_sleep2, |a| a.try_deactivate_idle_at(t_sleep2, IDLE_DEACTIVATE_GRACE, true), || false, &sample, drop,
     ));
-    assert!(shared.state.borrow().adapter.is_dormant());
+    assert!(shared.state.lock().unwrap().adapter.is_dormant());
     assert!(link.service(&mut rt, "App").is_none());
     assert!(!handle_settings_change_with(&shared, WM_THEMECHANGED, t_sleep2, || true));
     assert!(!handle_settings_change_with(&shared, WM_SETTINGCHANGE, t_sleep2, || false));
-    assert!(shared.state.borrow().adapter.is_dormant());
+    assert!(shared.state.lock().unwrap().adapter.is_dormant());
     assert!(handle_settings_change_with(&shared, WM_SETTINGCHANGE, t_sleep2, || true));
-    assert!(!shared.state.borrow().adapter.is_dormant());
-    assert_eq!(shared.state.borrow().idle_probe.deadline(), None);
+    assert!(!shared.state.lock().unwrap().adapter.is_dormant());
+    assert_eq!(shared.state.lock().unwrap().idle_probe.deadline(), None);
     let sr_tree = link.service(&mut rt, "App").expect("fresh full tree after screen reader enabled");
     assert!(sr_tree.tree.is_some());
 
@@ -376,16 +376,16 @@ fn windows_dormancy_enters_after_15s_silence_and_wakes_on_query_getobject_or_set
     let t_sr = crate::time::now();
     let t_sleep3 = t_sr + DORMANT_QUERY_SILENCE + Duration::from_millis(50);
     {
-        let mut s = shared.state.borrow_mut();
+        let mut s = shared.state.lock().unwrap();
         let _ = step_idle_probe(&mut s.idle_probe, IdleProbeEvent::RenewDormancy { now: t_sleep3, remaining: Duration::ZERO });
     }
     assert!(try_deactivate_idle_or_dormant_with(
         &shared, hwnd, t_sleep3, |a| a.try_deactivate_idle_at(t_sleep3, IDLE_DEACTIVATE_GRACE, true), || false, &sample, drop,
     ));
-    assert!(shared.state.borrow().adapter.is_dormant());
+    assert!(shared.state.lock().unwrap().adapter.is_dormant());
     drop(handle_wm_getobject_with(&shared, 0, OBJID_CLIENT as isize, || false, t_sleep3));
-    assert!(!shared.state.borrow().adapter.is_dormant());
-    assert_eq!(shared.state.borrow().idle_probe.deadline(), Some(t_sleep3 + IDLE_DEACTIVATE_GRACE));
+    assert!(!shared.state.lock().unwrap().adapter.is_dormant());
+    assert_eq!(shared.state.lock().unwrap().idle_probe.deadline(), Some(t_sleep3 + IDLE_DEACTIVATE_GRACE));
     assert!(link.service(&mut rt, "App").is_some());
 
     // Source-level wiring check: Context::upgrade stamps query, QueuedEvents::raise_with guards
@@ -417,14 +417,14 @@ fn dormant_wake_action_revalidates_and_dispatches_after_fresh_snapshot() {
             apply_reset: &mut dyn FnMut(&mut rune_a11y::A11yTree),
             apply_diff: &mut dyn FnMut(&mut rune_a11y::A11yTree, &mut dyn rune_a11y::BridgeChangeHandler),
         ) {
-            drop(self.0.state.borrow_mut().adapter.commit_shared_full(shared_tree, apply_reset, apply_diff));
+            drop(self.0.state.lock().unwrap().adapter.commit_shared_full(shared_tree, apply_reset, apply_diff));
         }
         fn commit_delta(
             &mut self,
             shared_tree: &mut rune_a11y::SharedA11yTree,
             apply: &mut dyn FnMut(&mut rune_a11y::A11yTree, &mut dyn rune_a11y::BridgeChangeHandler),
         ) {
-            drop(self.0.state.borrow_mut().adapter.commit_shared_delta(shared_tree, apply));
+            drop(self.0.state.lock().unwrap().adapter.commit_shared_delta(shared_tree, apply));
         }
     }
 
@@ -459,23 +459,23 @@ fn dormant_wake_action_revalidates_and_dispatches_after_fresh_snapshot() {
     let btn_id = full.nodes.iter().find(|(_, n)| n.role() == Role::Button).expect("button node").0;
     let mut ignore: fn(rune_a11y::windows::QueuedEvents) = drop;
     update_with(&shared, hwnd, full, &sample, &mut ignore);
-    shared.state.borrow().adapter.mark_tree_traversed_for_test();
+    shared.state.lock().unwrap().adapter.mark_tree_traversed_for_test();
 
     // Re-entrant WM_GETOBJECT while Active inside IN_UIA_RAISE must not re-arm IdleProbe.
     let t_active = crate::time::now();
     {
-        let mut s = shared.state.borrow_mut();
+        let mut s = shared.state.lock().unwrap();
         let _ = step_idle_probe(&mut s.idle_probe, IdleProbeEvent::GetObject { now: t_active, traversed: true });
     }
     rune_a11y::windows::Adapter::with_uia_raise_guard(|| {
         drop(handle_wm_getobject_with(&shared, 0, OBJID_CLIENT as isize, || false, t_active + Duration::from_secs(9)));
     });
-    assert_eq!(shared.state.borrow().idle_probe.deadline(), Some(t_active + IDLE_DEACTIVATE_GRACE));
+    assert_eq!(shared.state.lock().unwrap().idle_probe.deadline(), Some(t_active + IDLE_DEACTIVATE_GRACE));
 
     let enter_dormant = |shared: &SharedState, link: &mut AccessibilityLink, rt: &mut crate::Runtime<State>| {
         let t_sleep = crate::time::now() + DORMANT_QUERY_SILENCE + Duration::from_millis(50);
         {
-            let mut s = shared.state.borrow_mut();
+            let mut s = shared.state.lock().unwrap();
             let _ = step_idle_probe(&mut s.idle_probe, IdleProbeEvent::RenewDormancy { now: t_sleep, remaining: Duration::ZERO });
         }
         assert!(try_deactivate_idle_or_dormant_with(
@@ -491,15 +491,15 @@ fn dormant_wake_action_revalidates_and_dispatches_after_fresh_snapshot() {
     // 1. Action invoked directly while Dormant wakes and executes after fresh full snapshot.
     let t_sleep = enter_dormant(&shared, &mut link, &mut rt);
     {
-        let _busy = shared.state.borrow_mut();
+        let _busy = shared.state.lock().unwrap();
         let wakes_before = wakes.load(Ordering::SeqCst);
         assert!(!handle_settings_change_with(&shared, WM_SETTINGCHANGE, t_sleep, || true));
-        assert!(shared.screen_reader_recheck.get());
+        assert!(shared.screen_reader_recheck.load(Ordering::Acquire));
         assert!(wakes.load(Ordering::SeqCst) > wakes_before, "WM_SETTINGCHANGE borrow failure must wake host");
-        shared.screen_reader_recheck.set(false);
+        shared.screen_reader_recheck.store(false, Ordering::Release);
     }
-    assert!(shared.state.borrow().adapter.submit_action_for_test(click.clone()));
-    assert!(!shared.state.borrow().adapter.is_dormant());
+    assert!(shared.state.lock().unwrap().adapter.submit_action_for_test(click.clone()));
+    assert!(!shared.state.lock().unwrap().adapter.is_dormant());
     let refreshed = link.service(&mut rt, "App").expect("fresh full tree after wake");
     assert!(refreshed.tree.is_some());
     assert_eq!(clicks.load(Ordering::SeqCst), 0);
@@ -510,8 +510,8 @@ fn dormant_wake_action_revalidates_and_dispatches_after_fresh_snapshot() {
 
     // 2. Query wakes first, then action arrives before commit_shared_full publishes.
     enter_dormant(&shared, &mut link, &mut rt);
-    assert!(shared.state.borrow().adapter.note_uia_query_for_test());
-    assert!(shared.state.borrow().adapter.submit_action_for_test(click.clone()));
+    assert!(shared.state.lock().unwrap().adapter.note_uia_query_for_test());
+    assert!(shared.state.lock().unwrap().adapter.submit_action_for_test(click.clone()));
     assert!(!link.receive_core(rt.core_mut(), "App"));
     let mut target = SilentCommit(&shared);
     assert!(link.sync_in_place(rt.core_mut(), &mut target));
@@ -523,7 +523,7 @@ fn dormant_wake_action_revalidates_and_dispatches_after_fresh_snapshot() {
     enter_dormant(&shared, &mut link, &mut rt);
     rt.update(|s, _| s.show_btn = false);
     rt.frame(0.0);
-    assert!(shared.state.borrow().adapter.submit_action_for_test(click));
+    assert!(shared.state.lock().unwrap().adapter.submit_action_for_test(click));
     let refreshed = link.service(&mut rt, "App").expect("fresh tree without button");
     update_with(&shared, hwnd, refreshed, &sample, &mut ignore);
     assert!(!link.receive_core(rt.core_mut(), "App"));

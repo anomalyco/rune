@@ -8,12 +8,11 @@
 use rune_a11y::{Node as AkNode, NodeId as AkId, Rect as AkRect, Role, TextDirection, TextPosition, TextSelection};
 use std::borrow::Cow;
 
-use super::node;
 use super::tree::{LINK_BASE, Walk, block_id, element_id, icon_id, line_id, lines_box_id, round};
 use crate::el::{Extract, TextSpec};
 use crate::a11y_ext::SemanticViewA11yExt;
 use crate::runtime::semantic::SemanticView;
-use crate::runtime::{caret_index, text_origin};
+use crate::runtime::text_origin;
 use crate::text::TextFlow;
 
 #[doc(hidden)] pub mod lang;
@@ -21,6 +20,10 @@ use crate::text::TextFlow;
 #[doc(hidden)] pub mod long_field;
 #[doc(hidden)] pub mod positioned;
 #[doc(hidden)] pub mod runs;
+mod selection;
+#[doc(hidden)] pub use selection::{
+    caret_active_descendant, caret_selection, field_display_selection_impl, field_selection_impl,
+};
 #[doc(hidden)] pub mod spelling;
 #[doc(hidden)] pub mod uncopied;
 
@@ -38,24 +41,7 @@ use lang::for_each_run;
     split_lines_for_spelling_with,
 };
 
-/// Local laid-out lines returned by [`node_lines_local`]: either an owned `Vec<Line>` or a
-/// zero-copy `Arc<[Line]>` hit from `A11yTree::line_cache`.
-#[doc(hidden)] pub enum LocalLines {
-    Owned(Vec<Line>),
-    Cached(std::sync::Arc<[Line]>),
-}
-
-impl std::ops::Deref for LocalLines {
-    type Target = [Line];
-
-    #[inline]
-    fn deref(&self) -> &[Line] {
-        match self {
-            Self::Owned(v) => v,
-            Self::Cached(a) => a,
-        }
-    }
-}
+#[doc(hidden)] pub use rune_runtime::a11y::batch::{DeferredTextPayload, LocalLines, NO_DEFERRED_TEXT};
 
 /// Whether `spec` carries any replaced inline image with an accessible label (`InlineImage::label`).
 #[doc(hidden)] pub fn has_replaced_labels(spec: &TextSpec) -> bool {
@@ -123,14 +109,31 @@ const FIELD_SELECTION: bool = cfg!(any(target_os = "windows", target_os = "macos
 /// Node `i`'s text as AccessKit sees it: the lines of a field or selectable text, and the
 /// links and named inline icons of any text, pushed after it as its children.
 #[doc(hidden)] pub fn text_nodes(view: SemanticView<'_>, i: usize, w: &Walk, out: &mut Vec<(AkId, AkNode)>) {
+    let _ = text_nodes_with_deferred(view, i, w, out, None, 0);
+}
+
+/// Like [`text_nodes`], optionally pushing plain `Role::TextRun` lines into `deferred_out` so
+/// the `rune-a11y` worker expands them into `AkNode`s off the UI thread. Returns
+/// `(deferred_idx, run_count)` (or `(NO_DEFERRED_TEXT, 0)` when expanded eagerly).
+#[doc(hidden)] pub(crate) fn text_nodes_with_deferred(
+    view: SemanticView<'_>,
+    i: usize,
+    w: &Walk,
+    out: &mut Vec<(AkId, AkNode)>,
+    deferred_out: Option<&mut Vec<Option<DeferredTextPayload>>>,
+    slot_print: u64,
+) -> (u32, usize) {
+    let none = (NO_DEFERRED_TEXT, 0);
     let nodes = view.nodes();
     let n = &nodes[i];
-    if n.is_secure() || n.role() == "list-marker" { return; }
+    if n.is_secure() || n.role() == "list-marker" { return none; }
     if let Some(g) = n.vis.grid.as_deref() {
-        return crate::runtime::hooks::a11y_grid_rows(view, i, g, w, out);
+        crate::runtime::hooks::a11y_grid_rows(view, i, g, w, out);
+        return none;
     }
-    let Some(spec) = n.text_spec() else { return };
+    let Some(spec) = n.text_spec() else { return none };
     let me = out.len() - 1;
+    let mut deferred_ref = none;
     let runs = emits_text_runs(view, i);
     let long_field = uses_long_field(view, i);
     let found = (!long_field && runs).then(|| node_lines_local(view, i)).flatten();
@@ -141,7 +144,6 @@ const FIELD_SELECTION: bool = cfg!(any(target_os = "windows", target_os = "macos
     let local_box = [0.0, 0.0, db[2] - db[0], db[3] - db[1]];
     if let Some((content, lines)) = found {
         let sel = crate::runtime::hooks::a11y_field_selection(view, i, &content, &lines);
-        out.reserve(lines.len());
         let dr = view.drawn()[i];
         let base = [round(f64::from(dr[0]) + w.shift[0]), round(f64::from(dr[1]) + w.shift[1])];
         if !has_heading {
@@ -155,11 +157,36 @@ const FIELD_SELECTION: bool = cfg!(any(target_os = "windows", target_os = "macos
                 Vec::new()
             };
             if wrappable.is_empty() {
-                for_each_run(lines, &content, n.id, base, w, |_, _, _, id, run, _| {
-                    out[me].1.push_child(id);
-                    out.push((id, run));
-                });
+                if let Some(deferred) = deferred_out
+                    && !lines.is_empty()
+                {
+                    let run_count = lines.len();
+                    let content_arc: std::sync::Arc<str> =
+                        if lines.iter().all(|l| l.text.is_some()) {
+                            std::sync::Arc::from("")
+                        } else {
+                            std::sync::Arc::from(content.as_ref())
+                        };
+                    let idx = deferred.len() as u32;
+                    deferred.push(Some(DeferredTextPayload {
+                        node_id: n.id,
+                        print: slot_print,
+                        content: content_arc,
+                        lines,
+                        base,
+                        walk: *w,
+                        sel,
+                    }));
+                    deferred_ref = (idx, run_count);
+                } else {
+                    out.reserve(lines.len());
+                    for_each_run(lines, &content, n.id, base, w, |_, _, _, id, run, _| {
+                        out[me].1.push_child(id);
+                        out.push((id, run));
+                    });
+                }
             } else {
+                out.reserve(lines.len());
                 let merged_uncopied = if spec.cold.uncopied.is_empty() {
                     Vec::new()
                 } else {
@@ -286,7 +313,11 @@ const FIELD_SELECTION: bool = cfg!(any(target_os = "windows", target_os = "macos
             flush_heading(&mut open, &mut heading_idx, &mut out[me].1, &mut extras);
             out.extend(extras);
         }
-        if let Some(sel) = sel { out[me].1.set_text_selection(sel); }
+        if deferred_ref.0 == NO_DEFERRED_TEXT
+            && let Some(sel) = sel
+        {
+            out[me].1.set_text_selection(sel);
+        }
     } else if long_field && let Some(input) = n.input.as_deref() {
         // A long field (past `RUN_MAX_BYTES`, waiting paragraphs, or clipped lines): its
         // selection in its value's bytes on the field itself, and one stable child container
@@ -303,7 +334,7 @@ const FIELD_SELECTION: bool = cfg!(any(target_os = "windows", target_os = "macos
             out[me].1.set_text_selection(TextSelection { anchor: at(a), focus: at(f) });
         }
     }
-    if spec.redacted { return; }
+    if spec.redacted { return deferred_ref; }
     if let Some((built, emitted)) = deferred_links {
         for (k, entry) in built.into_iter().enumerate() {
             if !emitted[k]
@@ -337,6 +368,7 @@ const FIELD_SELECTION: bool = cfg!(any(target_os = "windows", target_os = "macos
         out[me].1.push_child(id);
         out.push((id, icon));
     }
+    deferred_ref
 }
 
 /// A terminal grid's rows as its text lines, top to bottom: each row's text (its pinned
@@ -688,71 +720,6 @@ fn node_lines_with<'a>(view: SemanticView<'a>, i: usize, local: bool) -> Option<
         return None;
     }
     Some((content, lines))
-}
-
-#[doc(hidden)] pub fn field_display_selection_impl(
-    input: &crate::el::InputSpec,
-    check_secure: bool,
-) -> Option<(usize, usize)> {
-    if check_secure && input.edit.is_secure() {
-        return None;
-    }
-    Some((input.edit.display_index(input.edit.anchor), input.edit.display_index(input.edit.focus)))
-}
-
-/// A field's caret or selection, in its lines.
-#[doc(hidden)] pub fn field_selection_impl(view: SemanticView<'_>, i: usize, content: &str, lines: &[Line]) -> Option<TextSelection> {
-    let n = &view.nodes()[i];
-    if n.is_secure() { return None; }
-    let input = n.input.as_deref()?;
-    let edit = &input.edit;
-    let (anchor, focus) = if edit.preedit().is_some() {
-        let caret = caret_index(edit, content);
-        (caret, caret)
-    } else {
-        (edit.display_index(edit.anchor), edit.display_index(edit.focus))
-    };
-    let at = |byte: usize| runs::position(lines, byte).map(|(k, c)| TextPosition { node: line_id(n.id, k), character_index: c });
-    Some(TextSelection { anchor: at(anchor)?, focus: at(focus)? })
-}
-
-/// Active caret or selection for focused caret-browsing host `host`, referencing the
-/// mounted `Role::TextRun` children of its anchor and focus text nodes.
-#[doc(hidden)] pub fn caret_selection(view: SemanticView<'_>, host: usize) -> Option<TextSelection> {
-    let (h, ai, a_byte, fi, f_byte) = view.caret_browse_endpoints()?;
-    if h != host
-        || !node::in_tree(view, ai)
-        || !node::in_tree(view, fi)
-        || !emits_text_runs(view, ai)
-        || !emits_text_runs(view, fi)
-    {
-        return None;
-    }
-    let nodes = view.nodes();
-    let pos_in = |ni: usize, byte: usize| -> Option<TextPosition> {
-        let (_, lines) = node_lines_local(view, ni)?;
-        let (k, c) = runs::position(&lines, byte)?;
-        Some(TextPosition { node: line_id(nodes[ni].id, k), character_index: c })
-    };
-    Some(TextSelection { anchor: pos_in(ai, a_byte)?, focus: pos_in(fi, f_byte)? })
-}
-
-/// Implicit active-descendant row node for a focused `El::caret_row_stops(true)` host when
-/// no explicit `El::active_descendant` is set: prefers the mounted row container when it
-/// appears in the accessibility tree, falling back to the focus text node so AccessKit never
-/// receives a dangling id.
-#[doc(hidden)] pub fn caret_active_descendant(view: SemanticView<'_>, host: usize) -> Option<usize> {
-    let n = &view.nodes()[host];
-    if !view.is_caret_row_stops_host(n) || n.is_secure() {
-        return None;
-    }
-    let (h, _, _, fi, _) = view.caret_browse_endpoints()?;
-    if h != host {
-        return None;
-    }
-    view.caret_row_owner(host, fi)
-        .filter(|&r| node::in_tree(view, r))
-        .or_else(|| node::in_tree(view, fi).then_some(fi))
 }
 
 /// The value and state a text field adds to its node.

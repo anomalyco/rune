@@ -9,6 +9,11 @@
 #[doc(hidden)] pub mod unix;
 #[cfg(all(feature = "accessibility", target_os = "windows"))]
 #[doc(hidden)] pub mod windows;
+#[cfg(any(
+    all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux")),
+    all(not(target_arch = "wasm32"), feature = "test-hooks"),
+))]
+#[doc(hidden)] pub mod worker;
 
 #[cfg_attr(
     any(target_arch = "wasm32", target_os = "ios", target_os = "android"),

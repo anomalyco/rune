@@ -31,10 +31,17 @@
 #[allow(unsafe_code)]
 mod native {
     use std::cell::RefCell;
+    use std::collections::VecDeque;
     use std::ptr::NonNull;
     use std::rc::Rc;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use rune_a11y::macos::{MacEventDiff, MacEventSpec};
+    use rune_core::SmallBuf;
+    use rune_runtime::a11y::batch::A11yCommitBatch;
+
+    use super::super::worker::{QueuedBatch, UrgentA11yOp, WorkerTarget};
 
     use rune_objc::app_kit::{NSView, NSWorkspace};
     use rune_objc::foundation::{NSArray, NSNotification, NSNotificationCenter, NSObject, NSPoint};
@@ -115,8 +122,159 @@ mod native {
         #[doc(hidden)] pub direct_view_active: Arc<AtomicBool>,
         workspace_options_dirty: Arc<AtomicBool>,
         #[doc(hidden)] pub lease: state::DirectViewLease,
+        pending_events: Arc<Mutex<VecDeque<MacEventSpec>>>,
+        pending_full_tree: Arc<Mutex<Option<rune_a11y::SharedA11yTree>>>,
         _display_options: DisplayOptions,
         registration: state::WindowRegistration,
+    }
+
+    struct MacCommit<'a> {
+        promoted: &'a mut bool,
+        host_focused: bool,
+        needs_promote: bool,
+        diff: MacEventDiff,
+    }
+
+    impl crate::a11y::tree::TreeCommitTarget for MacCommit<'_> {
+        fn commit_full(
+            &mut self,
+            shared: &mut rune_a11y::SharedA11yTree,
+            apply_reset: &mut dyn FnMut(&mut rune_a11y::A11yTree),
+            apply_diff: &mut dyn FnMut(
+                &mut rune_a11y::A11yTree,
+                &mut dyn rune_a11y::BridgeChangeHandler,
+            ),
+        ) {
+            if !*self.promoted {
+                let mut tree = shared.write();
+                apply_reset(&mut tree);
+                tree.set_host_focused(self.host_focused);
+                *self.promoted = true;
+                self.needs_promote = true;
+            } else {
+                let mut tree = shared.write();
+                apply_diff(&mut tree, &mut self.diff);
+            }
+        }
+
+        fn commit_delta(
+            &mut self,
+            shared: &mut rune_a11y::SharedA11yTree,
+            apply: &mut dyn FnMut(
+                &mut rune_a11y::A11yTree,
+                &mut dyn rune_a11y::BridgeChangeHandler,
+            ),
+        ) {
+            if !*self.promoted {
+                apply(&mut shared.write(), &mut rune_a11y::NoopChangeHandler);
+            } else {
+                apply(&mut shared.write(), &mut self.diff);
+            }
+        }
+    }
+
+    /// Off-thread worker target executing macOS `SharedA11yTree` commits and `MacEventDiff`,
+    /// queuing `SmallBuf<MacEventSpec, 4>` for main-thread `NSAccessibilityPostNotification*`.
+    pub(crate) struct MacWorkerTarget {
+        tree: rune_a11y::SharedA11yTree,
+        promoted: bool,
+        host_focused: bool,
+        pending_events: Arc<Mutex<VecDeque<MacEventSpec>>>,
+        pending_full_tree: Arc<Mutex<Option<rune_a11y::SharedA11yTree>>>,
+        wake: crate::Waker,
+    }
+
+    impl MacWorkerTarget {
+        fn publish(
+            &self,
+            needs_promote: bool,
+            specs: SmallBuf<MacEventSpec, 4>,
+            needs_reconcile: bool,
+            shutting_down: &AtomicBool,
+        ) {
+            if needs_promote {
+                *self.pending_full_tree.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(self.tree.clone());
+            }
+            let had_specs = !specs.is_empty();
+            if had_specs {
+                self.pending_events
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .extend(specs);
+            }
+            // All locks are dropped before firing `WakeEvent::A11y`.
+            if (needs_promote || had_specs || needs_reconcile)
+                && !shutting_down.load(Ordering::Acquire)
+            {
+                (self.wake)();
+            }
+        }
+    }
+
+    impl WorkerTarget for MacWorkerTarget {
+        type ThreadGuard = ();
+
+        fn enter_thread(&self) {}
+
+        fn apply_urgent(&mut self, op: UrgentA11yOp, shutting_down: &AtomicBool) {
+            match op {
+                UrgentA11yOp::HostFocus { focused, .. } => {
+                    self.host_focused = focused;
+                    if !self.promoted {
+                        return;
+                    }
+                    let mut diff = MacEventDiff::new();
+                    {
+                        self.tree.write().update_host_focus(focused, &mut diff);
+                    }
+                    if !shutting_down.load(Ordering::Acquire) {
+                        self.publish(false, diff.into_specs(), false, shutting_down);
+                    }
+                }
+                UrgentA11yOp::FocusOnly { focus } => {
+                    self.apply_batch(
+                        QueuedBatch {
+                            batch: A11yCommitBatch::FocusOnly { focus },
+                            host_focus: None,
+                            motion: false,
+                        },
+                        shutting_down,
+                    );
+                }
+                UrgentA11yOp::AnnounceOnly { focus, pass, print, announcer } => {
+                    self.apply_batch(
+                        QueuedBatch {
+                            batch: A11yCommitBatch::AnnounceOnly { focus, pass, print, announcer },
+                            host_focus: None,
+                            motion: false,
+                        },
+                        shutting_down,
+                    );
+                }
+            }
+        }
+
+        fn apply_batch(&mut self, mut queued: QueuedBatch, shutting_down: &AtomicBool) {
+            queued.batch.expand_deferred();
+            let mut commit = MacCommit {
+                promoted: &mut self.promoted,
+                host_focused: self.host_focused,
+                needs_promote: false,
+                diff: MacEventDiff::new(),
+            };
+            let outcome = queued.batch.commit_to_target(&mut self.tree, &mut commit, None);
+            let needs_promote = commit.needs_promote;
+            let needs_reconcile = !outcome.committed_deferred_ids.is_empty();
+            if !shutting_down.load(Ordering::Acquire) {
+                self.publish(
+                    needs_promote,
+                    commit.diff.into_specs(),
+                    needs_reconcile,
+                    shutting_down,
+                );
+            }
+        }
     }
 
     impl Adapter {
@@ -159,6 +317,8 @@ mod native {
                 direct_view_active,
                 workspace_options_dirty,
                 lease: state::DirectViewLease::Inactive,
+                pending_events: Arc::new(Mutex::new(VecDeque::new())),
+                pending_full_tree: Arc::new(Mutex::new(None)),
                 _display_options,
                 registration,
             })
@@ -219,6 +379,74 @@ mod native {
     }
 
     impl Adapter {
+        pub(crate) fn make_worker_target(
+            &self,
+            initial_shared: rune_a11y::SharedA11yTree,
+            wake: crate::Waker,
+        ) -> MacWorkerTarget {
+            let (active_tree, host_focused) = self
+                .state
+                .try_borrow()
+                .ok()
+                .map(|s| (s.adapter.active_shared_tree(), s.adapter.is_view_focused()))
+                .unwrap_or((None, false));
+            let (tree, promoted) = match active_tree {
+                Some(tree) => (tree, true),
+                None => (initial_shared, false),
+            };
+            MacWorkerTarget {
+                tree,
+                promoted,
+                host_focused,
+                pending_events: Arc::clone(&self.pending_events),
+                pending_full_tree: Arc::clone(&self.pending_full_tree),
+                wake,
+            }
+        }
+
+        pub(crate) fn set_view_focused(&mut self, focused: bool) {
+            if let Ok(mut s) = self.state.try_borrow_mut() {
+                s.adapter.set_view_focused(focused);
+            }
+        }
+
+        pub(crate) fn clear_pending_events(&self) {
+            *self.pending_full_tree.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            self.pending_events.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+
+        pub(crate) fn drain_pending_events(&mut self) {
+            let full_tree = self
+                .pending_full_tree
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(shared) = full_tree {
+                let events = self
+                    .state
+                    .try_borrow_mut()
+                    .ok()
+                    .and_then(|mut s| s.adapter.promote_shared_tree(shared));
+                if let Some(events) = events {
+                    rune_a11y::macos::Adapter::raise_events(events);
+                }
+            }
+            let specs: Vec<MacEventSpec> = {
+                let mut q = self.pending_events.lock().unwrap_or_else(|e| e.into_inner());
+                q.drain(..).collect()
+            };
+            if !specs.is_empty() {
+                let events = self
+                    .state
+                    .try_borrow()
+                    .ok()
+                    .and_then(|s| s.adapter.wrap_event_specs(specs));
+                if let Some(events) = events {
+                    rune_a11y::macos::Adapter::raise_events(events);
+                }
+            }
+        }
+
         #[doc(hidden)] pub fn focus(&mut self, focused: bool) {
             let events = self.state.borrow_mut().adapter.update_view_focus_state(focused);
             if let Some(events) = events {
@@ -345,3 +573,5 @@ mod native {
 
 #[cfg(all(feature = "accessibility", target_os = "macos"))]
 #[doc(hidden)] pub use native::Adapter;
+#[cfg(all(feature = "accessibility", target_os = "macos"))]
+pub(crate) use native::MacWorkerTarget;

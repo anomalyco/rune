@@ -2,23 +2,162 @@
 //! bus once the desktop turns it on, with each surface as one of its windows. It needs no window
 //! handle, so layer-shell overlays have a tree too.
 
-use rune_a11y::Rect;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
+use rune_a11y::Rect;
+use rune_a11y::linux::PendingMessages;
+use rune_runtime::a11y::batch::A11yCommitBatch;
+
+use super::worker::{QueuedBatch, UrgentA11yOp, WorkerTarget};
 use crate::a11y::{Actions, Activation, Deactivation};
 
-#[doc(hidden)] pub struct Adapter(rune_a11y::linux::Adapter);
+#[doc(hidden)] pub struct Adapter {
+    inner: Arc<Mutex<rune_a11y::linux::Adapter>>,
+}
+
+struct LinuxCommit<'a> {
+    adapter: &'a mut rune_a11y::linux::Adapter,
+    pending: Option<PendingMessages>,
+}
+
+impl crate::a11y::tree::TreeCommitTarget for LinuxCommit<'_> {
+    fn commit_full(
+        &mut self,
+        shared: &mut rune_a11y::SharedA11yTree,
+        apply_reset: &mut dyn FnMut(&mut rune_a11y::A11yTree),
+        apply_diff: &mut dyn FnMut(&mut rune_a11y::A11yTree, &mut dyn rune_a11y::BridgeChangeHandler),
+    ) {
+        self.pending = self
+            .adapter
+            .commit_shared_full_deferred(shared, apply_reset, apply_diff);
+    }
+
+    fn commit_delta(
+        &mut self,
+        shared: &mut rune_a11y::SharedA11yTree,
+        apply: &mut dyn FnMut(&mut rune_a11y::A11yTree, &mut dyn rune_a11y::BridgeChangeHandler),
+    ) {
+        self.pending = self.adapter.commit_shared_delta_deferred(shared, apply);
+    }
+}
+
+fn rect_from_xywh(r: [f64; 4]) -> Rect {
+    Rect {
+        x0: r[0],
+        y0: r[1],
+        x1: r[0] + r[2],
+        y1: r[1] + r[3],
+    }
+}
+
+/// Off-thread worker target executing Linux AT-SPI2 commits and pushing `Message`s into
+/// `WakeSender<Message>` after dropping `SharedA11yTree::write()` and `AdapterState` locks.
+pub(crate) struct UnixWorkerTarget {
+    inner: Arc<Mutex<rune_a11y::linux::Adapter>>,
+    tree: rune_a11y::SharedA11yTree,
+    wake: crate::Waker,
+}
+
+impl WorkerTarget for UnixWorkerTarget {
+    type ThreadGuard = ();
+
+    fn enter_thread(&self) {}
+
+    fn apply_urgent(&mut self, op: UrgentA11yOp, shutting_down: &AtomicBool) {
+        if shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        match op {
+            UrgentA11yOp::HostFocus { focused, .. } => {
+                let pending = self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .update_window_focus_state_deferred(focused);
+                if let Some(pending) = pending {
+                    pending.flush_until(shutting_down);
+                }
+            }
+            UrgentA11yOp::Bounds { outer, inner } => {
+                self.inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .set_root_window_bounds(rect_from_xywh(outer), rect_from_xywh(inner));
+            }
+            UrgentA11yOp::FocusOnly { focus } => {
+                self.apply_batch(
+                    QueuedBatch {
+                        batch: A11yCommitBatch::FocusOnly { focus },
+                        host_focus: None,
+                        motion: false,
+                    },
+                    shutting_down,
+                );
+            }
+            UrgentA11yOp::AnnounceOnly { focus, pass, print, announcer } => {
+                self.apply_batch(
+                    QueuedBatch {
+                        batch: A11yCommitBatch::AnnounceOnly { focus, pass, print, announcer },
+                        host_focus: None,
+                        motion: false,
+                    },
+                    shutting_down,
+                );
+            }
+        }
+    }
+
+    fn apply_batch(&mut self, mut queued: QueuedBatch, shutting_down: &AtomicBool) {
+        if shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        queued.batch.expand_deferred();
+        if shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        let (pending, needs_reconcile) = {
+            let mut adapter = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut commit = LinuxCommit {
+                adapter: &mut adapter,
+                pending: None,
+            };
+            let outcome = queued.batch.commit_to_target(&mut self.tree, &mut commit, None);
+            (commit.pending, !outcome.committed_deferred_ids.is_empty())
+        };
+        // Outer `self.inner` mutex is dropped strictly before `WakeSender::try_send`.
+        if shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(pending) = pending {
+            pending.flush_until(shutting_down);
+        }
+        if needs_reconcile && !shutting_down.load(Ordering::Acquire) {
+            (self.wake)();
+        }
+    }
+}
 
 impl Adapter {
     #[doc(hidden)] pub fn new(activation: Activation, actions: Actions, deactivation: Deactivation) -> Self {
         #[cfg(feature = "dbus")]
         status::watch(&activation.0);
-        Adapter(rune_a11y::linux::Adapter::new(
-            activation,
-            actions,
-            deactivation,
-        ))
+        Adapter {
+            inner: Arc::new(Mutex::new(rune_a11y::linux::Adapter::new(
+                activation,
+                actions,
+                deactivation,
+            ))),
+        }
     }
 
+    pub(crate) fn make_worker_target(&self, wake: crate::Waker) -> UnixWorkerTarget {
+        UnixWorkerTarget {
+            inner: Arc::clone(&self.inner),
+            tree: rune_a11y::SharedA11yTree::empty(),
+            wake,
+        }
+    }
 }
 
 impl crate::a11y::tree::TreeCommitTarget for Adapter {
@@ -28,7 +167,14 @@ impl crate::a11y::tree::TreeCommitTarget for Adapter {
         apply_reset: &mut dyn FnMut(&mut rune_a11y::A11yTree),
         apply_diff: &mut dyn FnMut(&mut rune_a11y::A11yTree, &mut dyn rune_a11y::BridgeChangeHandler),
     ) {
-        self.0.commit_shared_full(shared, apply_reset, apply_diff);
+        let pending = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .commit_shared_full_deferred(shared, apply_reset, apply_diff);
+        if let Some(pending) = pending {
+            pending.flush();
+        }
     }
 
     fn commit_delta(
@@ -36,24 +182,34 @@ impl crate::a11y::tree::TreeCommitTarget for Adapter {
         shared: &mut rune_a11y::SharedA11yTree,
         apply: &mut dyn FnMut(&mut rune_a11y::A11yTree, &mut dyn rune_a11y::BridgeChangeHandler),
     ) {
-        self.0.commit_shared_delta(shared, apply);
+        let pending = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .commit_shared_delta_deferred(shared, apply);
+        if let Some(pending) = pending {
+            pending.flush();
+        }
     }
 }
 
 impl Adapter {
-
     #[doc(hidden)] pub fn focus(&mut self, focused: bool) {
-        self.0.update_window_focus_state(focused);
+        let pending = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .update_window_focus_state_deferred(focused);
+        if let Some(pending) = pending {
+            pending.flush();
+        }
     }
 
     #[doc(hidden)] pub fn bounds(&mut self, outer: [f64; 4], inner: [f64; 4]) {
-        let rect = |r: [f64; 4]| Rect {
-            x0: r[0],
-            y0: r[1],
-            x1: r[0] + r[2],
-            y1: r[1] + r[3],
-        };
-        self.0.set_root_window_bounds(rect(outer), rect(inner));
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_root_window_bounds(rect_from_xywh(outer), rect_from_xywh(inner));
     }
 }
 

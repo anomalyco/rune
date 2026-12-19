@@ -91,8 +91,12 @@ pub(crate) fn raise_notification_with(
     display_string: &BStr,
     activity_id: &BStr,
     raise_notification: Option<UiaRaiseNotificationEventFn>,
+    mut should_stop: impl FnMut() -> bool,
     raise_fallback: impl FnOnce(&ComPtr<IRawElementProviderSimple>, UIA_EVENT_ID) -> ComResult<()>,
 ) -> ComResult<()> {
+    if should_stop() {
+        return Ok(());
+    }
     if let Some(raise_fn) = raise_notification {
         // SAFETY: `element` is a live COM `IRawElementProviderSimple`; `display_string` and
         // `activity_id` are owned `BStr`s kept alive across the synchronous FFI call and freed
@@ -111,6 +115,9 @@ pub(crate) fn raise_notification_with(
         }
         if hr != HResult::E_NOTIMPL {
             return hr.ok();
+        }
+        if should_stop() {
+            return Ok(());
         }
     }
     raise_fallback(element, UIA_LiveRegionChangedEventId)

@@ -167,7 +167,9 @@ fn invoke_destroy_hook() {
 
 impl Drop for Context {
     fn drop(&mut self) {
-        let platform_nodes = self.platform_nodes.borrow();
+        // Move cached nodes out (no active `RefCell` borrow) before posting notifications, which
+        // may re-enter AppKit while sibling `Retained<PlatformNode>` handles remain alive.
+        let platform_nodes = std::mem::take(self.platform_nodes.get_mut());
         for platform_node in platform_nodes.values() {
             // SAFETY: `Context` is main-thread-owned and `platform_node` is a live
             // `NSAccessibilityElement` subclass; the notification static is immutable.

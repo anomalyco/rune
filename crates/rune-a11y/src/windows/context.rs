@@ -232,6 +232,8 @@ pub(crate) struct Context {
     reactivate_handler: Option<ReactivateHandler>,
     pending_scroll_offsets: Mutex<FxHashMap<NodeId, (Option<f64>, Option<f64>)>>,
     pub(crate) is_placeholder: AtomicBool,
+    /// Atomic mirror of `tree.root_id()` so `WM_GETOBJECT` never locks `tree` on the UI thread.
+    pub(crate) root_id: AtomicU64,
     disconnected: AtomicBool,
     tree_traversed: AtomicBool,
     last_uia_query_ms: AtomicU64,
@@ -293,6 +295,7 @@ impl Context {
         reactivate_handler: Option<ReactivateHandler>,
         is_placeholder: bool,
     ) -> Arc<Self> {
+        let root_id = tree.root_id().0;
         Arc::new(Self {
             hwnd,
             tree: SharedA11yTree::new(tree),
@@ -302,6 +305,7 @@ impl Context {
             reactivate_handler,
             pending_scroll_offsets: Mutex::new(FxHashMap::default()),
             is_placeholder: AtomicBool::new(is_placeholder),
+            root_id: AtomicU64::new(root_id),
             disconnected: AtomicBool::new(false),
             tree_traversed: AtomicBool::new(false),
             last_uia_query_ms: AtomicU64::new(0),
@@ -357,6 +361,11 @@ impl Context {
     #[inline]
     pub(crate) fn is_disconnected(&self) -> bool {
         self.disconnected.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn root_id(&self) -> NodeId {
+        NodeId(self.root_id.load(Ordering::Acquire))
     }
 
     #[inline]
@@ -579,9 +588,24 @@ impl Context {
     /// Mutates `tree` under its write lock and, when `full` commits a post-wake snapshot, drains
     /// and dispatches buffered dormant actions whose target still exists with the same role.
     pub(crate) fn with_write_tree_full<R>(&self, full: bool, f: impl FnOnce(&mut A11yTree) -> R) -> R {
+        self.with_write_tree_full_if(full, || true, f).expect("unconditional write must run")
+    }
+
+    /// Like [`Self::with_write_tree_full`], aborting before mutating if `allow()` returns `false`
+    /// once the write lock is acquired.
+    pub(crate) fn with_write_tree_full_if<R>(
+        &self,
+        full: bool,
+        allow: impl FnOnce() -> bool,
+        f: impl FnOnce(&mut A11yTree) -> R,
+    ) -> Option<R> {
         let (result, ready) = {
             let mut tree = self.write_tree();
+            if !allow() { return None; }
             let result = f(&mut tree);
+            if full {
+                self.root_id.store(tree.root_id().0, Ordering::Release);
+            }
             let ready = if full { self.take_revalidated_dormant_actions(&tree) } else { Vec::new() };
             (result, ready)
         };
@@ -590,7 +614,7 @@ impl Context {
                 self.dispatch_action(entry.action);
             }
         }
-        result
+        Some(result)
     }
 
     /// Submits `action` immediately, or buffers it (bounded, keyed by target node and role) while
