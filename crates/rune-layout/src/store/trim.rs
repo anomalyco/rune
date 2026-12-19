@@ -51,8 +51,22 @@ impl LayoutStore {
             && interior_dead.saturating_mul(4) > effective_len
     }
 
+    /// Active-commit compaction predicate (`> 3× live` capacity) so back-to-back tab switches
+    /// (`live_old + live_new` coexisting during flatten plus `reserve_quarter_octave` slack)
+    /// reuse freed slots via `self.free` instead of compacting and regrowing every commit.
     #[inline]
     pub fn needs_compact(&self) -> bool {
+        if self.phase != CommitPhase::BetweenCommits {
+            return false;
+        }
+        let live = self.live_count();
+        self.meta.capacity() > live.saturating_mul(3).max(64)
+    }
+
+    /// Stricter idle-rest compaction predicate (`> 2× live` capacity or `> 25%` interior dead
+    /// slots with at least 256 dead slots) so quiescent memory stays tight.
+    #[inline]
+    pub fn needs_compact_at_rest(&self) -> bool {
         if self.phase != CommitPhase::BetweenCommits {
             return false;
         }
@@ -350,8 +364,12 @@ impl LayoutStore {
             self.trim_auxiliary_buffers(idle_rest, false);
             return;
         }
-        let slot_limit = live.saturating_mul(2).max(64);
-        let compacted = if self.meta.capacity() > slot_limit || self.has_interior_holes(live) {
+        let should_compact = if idle_rest {
+            self.needs_compact_at_rest()
+        } else {
+            self.needs_compact()
+        };
+        let compacted = if should_compact {
             let cap = if idle_rest { live } else { live.saturating_add(live / 4).max(32) };
             self.compact_slots_inner(idle_rest, cap, root, remap);
             true

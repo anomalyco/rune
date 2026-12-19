@@ -494,8 +494,8 @@ fn runtime_commit_compacts_interior_layout_holes_and_rest_survives_measure_conte
     let cap_peak = rt.commit.layout.storage_stats().slot_capacity;
 
     // Drop 450 interior rows ahead of 1100 live tail rows: 450/1551 > 25% interior dead holes
-    // (>= 256) while capacity <= 2 * 1101. End-of-commit compaction compacts slots and remaps
-    // every live Node::taffy while node_idx is in sync with tree.nodes.
+    // (>= 256) while capacity <= 3 * 1101. Active commits retain freed slots in `free` so
+    // back-to-back tab switches do not thrash compaction/regrowth; `rt.rest()` compacts them.
     rt.update(|s, tx| {
         s.show_middle = false;
         tx.instant();
@@ -506,8 +506,8 @@ fn runtime_commit_compacts_interior_layout_holes_and_rest_survives_measure_conte
     if rt.commit.layout.supports_subtree_layout() {
         let cap_after = rt.commit.layout.storage_stats().slot_capacity;
         assert!(
-            cap_after <= 1101 + 1101 / 4 && cap_after < cap_peak,
-            "commit must compact >25% interior layout holes: peak={cap_peak} after={cap_after}"
+            cap_after >= cap_peak && cap_after <= 1101 * 3,
+            "active commit must retain capacity <= 3x live for reuse: peak={cap_peak} after={cap_after}"
         );
     }
 
@@ -530,6 +530,13 @@ fn runtime_commit_compacts_interior_layout_holes_and_rest_survives_measure_conte
         rt.state.show_middle = false;
     }
     rt.rest();
+    if rt.commit.layout.supports_subtree_layout() {
+        let cap_rest = rt.commit.layout.storage_stats().slot_capacity;
+        assert!(
+            cap_rest <= 1101 && cap_rest < cap_peak,
+            "rest() must compact >25% interior layout holes to live count: peak={cap_peak} rest={cap_rest}"
+        );
+    }
     for n in &rt.tree.nodes[..rt.commit.memo.present_len] {
         assert!(
             rt.commit.layout.mounted_style(n.id.0, n.taffy).is_some(),
