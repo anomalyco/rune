@@ -44,7 +44,8 @@ pub struct ScrollFadeCapture {
     pub valid: bool,
     /// `true` when a stuck direct child-0 `.sticky_top` header drives `fade_below_header`.
     pub has_below_sticky_header: bool,
-    /// Device-pixel inset below `outer_clip_px[1]` where scrolling rows and the top fade begin.
+    /// Device-pixel inset below the scrollport's unclipped top edge (`(base_bounds.y * s).round()`)
+    /// where scrolling rows and the top fade begin.
     pub top_inset_px: f32,
     /// Logical vertical scroll offset origin subtracted when computing top hidden extent.
     pub top_hidden_origin_y: f64,
@@ -115,8 +116,9 @@ pub struct RetainedScrollFadeSpec {
     pub top_hidden_origin_y: f64,
     /// Logical maximum vertical scroll offset (`ScrollState::max`) used for `bottom` hidden extent.
     pub scroll_max_y: f64,
-    /// Whole device-pixel inset below `outer_clip_px[1]` where scrolling rows and the top fade
-    /// begin (`0.0` when no stuck root `below_sticky` child-0 header is active).
+    /// Whole device-pixel inset below the visible outer clip top (`scissor_px[1]`) where scrolling
+    /// rows and the top fade begin (`0.0` when no stuck root `below_sticky` child-0 header extends
+    /// below `scissor_px[1]`).
     pub top_inset_px: f32,
     /// DPI scale factor (`device px / logical pt`) at capture time.
     pub dpi_scale: f32,
