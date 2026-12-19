@@ -984,7 +984,10 @@ mod tests {
         };
         let make_tree = |expanded: bool| {
             let mut root = Node::new(Role::Window);
-            root.set_children(vec![NodeId(1), NodeId(2), NodeId(3), NodeId(4), NodeId(5), NodeId(6)]);
+            root.set_children(vec![
+                NodeId(1), NodeId(2), NodeId(3), NodeId(4), NodeId(5), NodeId(6), NodeId(10),
+                NodeId(17),
+            ]);
             let btn = Node::new(Role::Button);
             let mut plain = Node::new(Role::Label);
             plain.set_value("Plain");
@@ -994,25 +997,59 @@ mod tests {
             let mut filled_in = Node::new(Role::TextInput);
             filled_in.set_value("Hi");
             filled_in.set_children(vec![NodeId(8)]);
-            let mut doc = Node::new(Role::Document);
-            doc.set_children(vec![NodeId(7)]);
-            let doc_btn = Node::new(Role::Button);
+            let mut doc_empty = Node::new(Role::Document);
+            doc_empty.set_children(vec![NodeId(7)]);
+            let mut doc_sup = Node::new(Role::Document);
+            doc_sup.set_children(vec![NodeId(11), NodeId(12), NodeId(13), NodeId(14)]);
+            let mut doc_sel = Node::new(Role::Label);
+            doc_sel.set_value("DocSel");
+            let mut doc_plain = Node::new(Role::Label);
+            doc_plain.set_value("DocPlain");
+            let mut doc_in = Node::new(Role::TextInput);
+            doc_in.set_value("Edit");
+            doc_in.set_children(vec![NodeId(16)]);
+            let mut doc_outer = Node::new(Role::Document);
+            doc_outer.set_children(vec![NodeId(18), NodeId(19)]);
+            let mut outer_in = Node::new(Role::TextInput);
+            outer_in.set_value("In");
+            outer_in.set_children(vec![NodeId(20)]);
+            let mut doc_inner = Node::new(Role::Document);
+            doc_inner.set_children(vec![NodeId(21)]);
+            let mut inner_sel = Node::new(Role::Label);
+            inner_sel.set_value("Inner");
             let mut nodes = vec![
                 (NodeId(1), btn),
                 (NodeId(2), plain),
                 (NodeId(4), empty_in),
                 (NodeId(5), filled_in),
                 (NodeId(8), make_run("Hi")),
-                (NodeId(6), doc),
-                (NodeId(7), doc_btn),
+                (NodeId(6), doc_empty),
+                (NodeId(7), Node::new(Role::Button)),
+                (NodeId(10), doc_sup),
+                (NodeId(12), doc_plain),
+                (NodeId(13), doc_in),
+                (NodeId(14), Node::new(Role::Button)),
+                (NodeId(16), make_run("Edit")),
+                (NodeId(17), doc_outer),
+                (NodeId(18), outer_in),
+                (NodeId(19), doc_inner),
+                (NodeId(20), make_run("In")),
             ];
             if expanded {
                 sel.set_children(vec![NodeId(9)]);
+                doc_sel.set_children(vec![NodeId(15)]);
+                inner_sel.set_children(vec![NodeId(22)]);
                 nodes.push((NodeId(9), make_run("Selectable")));
+                nodes.push((NodeId(15), make_run("DocSel")));
+                nodes.push((NodeId(22), make_run("Inner")));
             } else {
                 sel.set_text_runs_suppressed();
+                doc_sel.set_text_runs_suppressed();
+                inner_sel.set_text_runs_suppressed();
             }
             nodes.push((NodeId(3), sel));
+            nodes.push((NodeId(11), doc_sel));
+            nodes.push((NodeId(21), inner_sel));
             nodes.insert(0, (NodeId(0), root));
             A11yTree::new(
                 TreeUpdate {
@@ -1054,6 +1091,13 @@ mod tests {
         assert!(!get_pat(4, UIA_TextPatternId));
         assert!(get_pat(5, UIA_TextPatternId));
         assert!(!get_pat(3, UIA_InvokePatternId));
+        // Editable input and plain label inside a suppressed Document must not wake via TextChild.
+        assert!(get_pat(13, UIA_TextChildPatternId));
+        assert!(get_pat(12, UIA_TextChildPatternId));
+        // Button-only Document and outer Document whose suppressed text lies past boundaries.
+        assert!(get_pat(6, UIA_TextPatternId));
+        assert!(get_pat(7, UIA_TextChildPatternId));
+        assert!(get_pat(17, UIA_TextPatternId));
         assert!(!ctx.is_text_pattern_requested());
         assert_eq!((react_wakes.load(Ordering::SeqCst), text_wakes.load(Ordering::SeqCst)), (0, 0));
 
@@ -1084,35 +1128,71 @@ mod tests {
         assert!(!ctx.is_dormant() && !ctx.is_text_pattern_requested());
         assert_eq!((react_wakes.load(Ordering::SeqCst), text_wakes.load(Ordering::SeqCst)), (1, 1));
 
-        // Empty Document returns TextPattern (degenerate range) and latches lazy expansion.
+        // While awaiting_snapshot, button-only Document, nested-only Document, and excluded
+        // TextChild targets inside a suppressed Document still stay unlatched.
+        assert!(ctx.is_awaiting_snapshot());
         assert!(get_pat(6, UIA_TextPatternId));
+        assert!(get_pat(7, UIA_TextChildPatternId));
+        assert!(get_pat(12, UIA_TextChildPatternId));
+        assert!(get_pat(13, UIA_TextChildPatternId));
+        assert!(get_pat(17, UIA_TextPatternId));
+        assert!(!ctx.is_text_pattern_requested());
+        assert_eq!(text_wakes.load(Ordering::SeqCst), 1);
+
+        // Document containing a suppressed static label latches lazy expansion (non-awaiting).
+        ctx.with_write_tree_full(true, |t| *t = make_tree(false));
+        assert!(!ctx.is_awaiting_snapshot());
+        assert!(ctx.read_tree().has_suppressed_text_runs());
+        assert!(get_pat(10, UIA_TextPatternId));
         assert!(ctx.is_text_pattern_requested());
         assert_eq!(text_wakes.load(Ordering::SeqCst), 2);
 
-        // TextChildPattern on a child inside empty Document while Dormant wakes and latches both.
+        // TextChildPattern on a child inside a suppressed Document while Dormant latches both.
         let observed = ctx.last_uia_query_ms.load(Ordering::Acquire);
         assert!(ctx.try_enter_dormant(observed));
-        assert!(get_pat(7, UIA_TextChildPatternId));
+        assert!(get_pat(14, UIA_TextChildPatternId));
         assert!(!ctx.is_dormant() && ctx.is_text_pattern_requested());
         assert_eq!((react_wakes.load(Ordering::SeqCst), text_wakes.load(Ordering::SeqCst)), (2, 3));
 
-        // Stale pre-dormancy expanded label queried before fresh snapshot still latches.
+        // TextChildPattern on a suppressed selectable label inside a Document latches expansion.
+        let observed = ctx.last_uia_query_ms.load(Ordering::Acquire);
+        assert!(ctx.try_enter_dormant(observed));
+        assert!(ctx.wake_from_dormant());
+        ctx.with_write_tree_full(true, |t| *t = make_tree(false));
+        assert!(get_pat(11, UIA_TextChildPatternId));
+        assert!(ctx.is_text_pattern_requested());
+        assert_eq!((react_wakes.load(Ordering::SeqCst), text_wakes.load(Ordering::SeqCst)), (2, 4));
+
+        // Stale pre-dormancy expanded label/Document latch before a fresh snapshot; empty and
+        // nested-boundary-only Documents stay unlatched even while awaiting_snapshot.
         ctx.with_write_tree_full(true, |t| *t = make_tree(true));
         assert!(!ctx.is_awaiting_snapshot());
+        assert!(!ctx.read_tree().has_suppressed_text_runs());
+        let observed = ctx.last_uia_query_ms.load(Ordering::Acquire);
+        assert!(ctx.try_enter_dormant(observed));
+        assert!(get_pat(6, UIA_TextPatternId));
+        assert!(get_pat(17, UIA_TextPatternId));
+        assert!(!ctx.is_dormant() && !ctx.is_text_pattern_requested());
+        assert_eq!((react_wakes.load(Ordering::SeqCst), text_wakes.load(Ordering::SeqCst)), (3, 4));
+        assert!(get_pat(10, UIA_TextPatternId));
+        assert!(ctx.is_text_pattern_requested());
+        assert_eq!(text_wakes.load(Ordering::SeqCst), 5);
         let observed = ctx.last_uia_query_ms.load(Ordering::Acquire);
         assert!(ctx.try_enter_dormant(observed));
         assert!(get_pat(3, UIA_TextPattern2Id));
         assert!(ctx.is_text_pattern_requested());
-        assert_eq!((react_wakes.load(Ordering::SeqCst), text_wakes.load(Ordering::SeqCst)), (3, 4));
+        assert_eq!((react_wakes.load(Ordering::SeqCst), text_wakes.load(Ordering::SeqCst)), (4, 6));
 
-        // Already-expanded label after fresh snapshot does not re-latch once cleared.
+        // Already-expanded label/Document after fresh snapshot do not re-latch once cleared.
         let observed = ctx.last_uia_query_ms.load(Ordering::Acquire);
         assert!(ctx.try_enter_dormant(observed));
         assert!(ctx.wake_from_dormant());
         ctx.with_write_tree_full(true, |t| *t = make_tree(true));
         assert!(get_pat(3, UIA_TextPatternId));
+        assert!(get_pat(10, UIA_TextPatternId));
+        assert!(get_pat(11, UIA_TextChildPatternId));
         assert!(!ctx.is_text_pattern_requested());
-        assert_eq!(text_wakes.load(Ordering::SeqCst), 4);
+        assert_eq!(text_wakes.load(Ordering::SeqCst), 6);
         ctx.mark_disconnected();
         assert!(!ctx.note_text_pattern_requested());
     }

@@ -182,13 +182,45 @@ impl SharedA11yTree {
 #[derive(Debug)]
 pub struct A11yTree {
     nodes: FxHashMap<NodeId, NodeEntry>,
-    node_heap_bytes: usize,
+    stats: NodeStats,
     root_id: NodeId,
     focus_id: NodeId,
     is_host_focused: bool,
     tree_info: TreeInfo,
     tree_id: TreeId,
     tx: tx::TxScratch,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct NodeStats {
+    heap_bytes: usize,
+    suppressed_text_runs: usize,
+    text_runs: usize,
+}
+
+impl NodeStats {
+    #[inline]
+    pub(super) fn of(node: &Node) -> Self {
+        Self {
+            heap_bytes: node.heap_bytes(),
+            suppressed_text_runs: usize::from(node.is_text_runs_suppressed()),
+            text_runs: usize::from(node.role() == Role::TextRun),
+        }
+    }
+
+    #[inline]
+    pub(super) fn add(&mut self, delta: Self) {
+        self.heap_bytes += delta.heap_bytes;
+        self.suppressed_text_runs += delta.suppressed_text_runs;
+        self.text_runs += delta.text_runs;
+    }
+
+    #[inline]
+    pub(super) fn sub(&mut self, delta: Self) {
+        self.heap_bytes -= delta.heap_bytes;
+        self.suppressed_text_runs -= delta.suppressed_text_runs;
+        self.text_runs -= delta.text_runs;
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -298,6 +330,24 @@ impl<'a> TreeView<'a> {
     pub(super) fn focus(self) -> Option<NodeRef<'a>> {
         self.resolved_focus_id().and_then(|id| self.node_by_id(id))
     }
+
+    #[cfg(all(target_os = "windows", feature = "windows"))]
+    #[inline]
+    pub(crate) fn has_suppressed_text_runs(self) -> bool {
+        match self {
+            Self::Live(t) => t.stats.suppressed_text_runs != 0,
+            Self::Delta { .. } => true,
+        }
+    }
+
+    #[cfg(all(target_os = "windows", feature = "windows"))]
+    #[inline]
+    pub(crate) fn has_text_runs(self) -> bool {
+        match self {
+            Self::Live(t) => t.stats.text_runs != 0,
+            Self::Delta { .. } => true,
+        }
+    }
 }
 
 impl A11yTree {
@@ -305,7 +355,7 @@ impl A11yTree {
     pub fn empty() -> Self {
         Self {
             nodes: FxHashMap::default(),
-            node_heap_bytes: 0,
+            stats: NodeStats::default(),
             root_id: NodeId(0),
             focus_id: NodeId(0),
             is_host_focused: false,
@@ -399,7 +449,7 @@ impl A11yTree {
     #[inline]
     pub fn heap_bytes(&self) -> usize {
         self.nodes.capacity() * core::mem::size_of::<(NodeId, NodeEntry)>()
-            + self.node_heap_bytes
+            + self.stats.heap_bytes
             + self.tx.heap_bytes()
     }
 
@@ -412,7 +462,19 @@ impl A11yTree {
     /// Incrementally maintained sum of `NodeEntry::heap_bytes()` across live nodes.
     #[inline]
     pub fn tracked_node_heap_bytes(&self) -> usize {
-        self.node_heap_bytes
+        self.stats.heap_bytes
+    }
+
+    /// Whether any live node currently sets `NodeFlags::TEXT_RUNS_SUPPRESSED` (`O(1)`).
+    #[inline]
+    pub fn has_suppressed_text_runs(&self) -> bool {
+        self.stats.suppressed_text_runs != 0
+    }
+
+    /// Whether any live node currently has `Role::TextRun` (`O(1)`).
+    #[inline]
+    pub fn has_text_runs(&self) -> bool {
+        self.stats.text_runs != 0
     }
 
     /// Counts live nodes whose raw `NodeId` satisfies `pred`.
@@ -485,7 +547,7 @@ impl A11yTree {
     ) {
         self.tx.clear();
         self.nodes.clear();
-        self.node_heap_bytes = 0;
+        self.stats = NodeStats::default();
         self.root_id = tree_info.root;
         self.focus_id = focus;
         self.tree_info = tree_info;
@@ -496,12 +558,11 @@ impl A11yTree {
             self.nodes.reserve(lower);
         }
         for (id, node, print) in iter {
-            let bytes = node.heap_bytes();
+            let delta = NodeStats::of(&node);
             if let Some(prev) = self.nodes.insert(id, NodeEntry::new(node, print, pass)) {
-                self.node_heap_bytes = self.node_heap_bytes - prev.heap_bytes() + bytes;
-            } else {
-                self.node_heap_bytes += bytes;
+                self.stats.sub(NodeStats::of(&prev.node));
             }
+            self.stats.add(delta);
         }
         tx::link_parents(&mut self.nodes, self.root_id, &mut self.tx);
     }
@@ -520,7 +581,7 @@ impl A11yTree {
         self.tx.clear();
         let old_tree = Self {
             nodes: core::mem::take(&mut self.nodes),
-            node_heap_bytes: core::mem::take(&mut self.node_heap_bytes),
+            stats: core::mem::take(&mut self.stats),
             root_id: self.root_id,
             focus_id: self.focus_id,
             is_host_focused: self.is_host_focused,
@@ -536,12 +597,11 @@ impl A11yTree {
         let (lower, _) = iter.size_hint();
         self.nodes.reserve(lower);
         for (id, node, print) in iter {
-            let bytes = node.heap_bytes();
+            let delta = NodeStats::of(&node);
             if let Some(prev) = self.nodes.insert(id, NodeEntry::new(node, print, pass)) {
-                self.node_heap_bytes = self.node_heap_bytes - prev.heap_bytes() + bytes;
-            } else {
-                self.node_heap_bytes += bytes;
+                self.stats.sub(NodeStats::of(&prev.node));
             }
+            self.stats.add(delta);
         }
         tx::link_parents(&mut self.nodes, self.root_id, &mut self.tx);
 

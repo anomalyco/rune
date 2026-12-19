@@ -472,6 +472,13 @@ impl NodeWrapper<'_> {
         }
         let awaiting = context.is_awaiting_snapshot();
         if pattern_id == UIA_TextChildPatternId {
+            if self.node.is_text_input()
+                || long_text(self.node).is_some()
+                || (self.node.role() == Role::Label
+                    && !static_text_node_needs_runs(self.node, awaiting))
+            {
+                return false;
+            }
             let mut cur = self.node.parent();
             while let Some(ancestor) = cur {
                 if super::document::is_text_boundary(&ancestor) {
@@ -591,9 +598,25 @@ fn static_text_container_needs_runs(node: &NodeRef<'_>, awaiting_snapshot: bool)
     {
         return false;
     }
-    node.is_text_runs_suppressed()
-        || node.text_runs().next().is_none()
-        || (awaiting_snapshot && node.supports_text_ranges())
+    if node.is_text_runs_suppressed() { return true; }
+    if !node.tree.has_suppressed_text_runs()
+        && (!awaiting_snapshot || !node.tree.has_text_runs())
+    {
+        return false;
+    }
+    node.filtered_children(|child| {
+        if super::document::is_text_boundary(child) {
+            FilterResult::ExcludeSubtree
+        } else if child.is_text_runs_suppressed()
+            || (awaiting_snapshot && child.role() == Role::TextRun)
+        {
+            FilterResult::Include
+        } else {
+            FilterResult::ExcludeNode
+        }
+    })
+    .next()
+    .is_some()
 }
 
 fn static_text_node_needs_runs(node: &NodeRef<'_>, awaiting_snapshot: bool) -> bool {
