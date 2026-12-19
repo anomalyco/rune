@@ -694,7 +694,11 @@ fn classify_bounds_only_slot(
         return None;
     }
     let n = &view.nodes()[i];
-    if n.scroll.is_some() || n.help_cut || text::uses_long_field(view, i) {
+    if n.scroll.is_some()
+        || n.help_cut
+        || cache::hash::node_has_relation(n)
+        || text::uses_long_field(view, i)
+    {
         return None;
     }
     let has_proxy_actions = n.a11y.more.as_deref().is_some_and(|m| m.proxy.actions.is_some());

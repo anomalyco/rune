@@ -14,9 +14,12 @@ impl TreeTx<'_> {
     /// Returns `None` when `id` is absent from the tree. Otherwise returns `Some(moved)` where
     /// `moved` is `true` when `bounds` or `transform` changed, preserving the earliest
     /// pre-transaction [`NodeEntry`] in `old_overrides` and recording
-    /// [`ChangeFlags::BOUNDS_OR_TRANSFORM`] for `BridgeChangeHandler::node_updated`. When
-    /// `transform` is `None`, any newly empty out-of-line `NodeMore` box is pruned and `stats` is
-    /// updated around the mutation so tracked and exact heap bytes remain identical.
+    /// [`ChangeFlags::BOUNDS_OR_TRANSFORM`] (plus [`ChangeFlags::ROLE_OR_FLAGS`] when `HAS_BOUNDS`
+    /// toggles between `Some` and `None`, matching `diff_node`) for
+    /// `BridgeChangeHandler::node_updated`. When `transform` is `None`, any newly empty
+    /// out-of-line `NodeMore` box is pruned and `stats` is updated around the mutation so tracked
+    /// and exact heap bytes remain identical.
+    #[doc(hidden)]
     pub fn patch_geometry(
         &mut self,
         id: NodeId,
@@ -28,7 +31,8 @@ impl TreeTx<'_> {
         let entry = self.nodes.get_mut(&id)?;
         let prev_print = core::mem::replace(&mut entry.print, print);
         let prev_pass = core::mem::replace(&mut entry.pass, pass);
-        let moved = entry.node.bounds() != bounds || entry.node.transform() != transform.as_ref();
+        let old_bounds = entry.node.bounds();
+        let moved = old_bounds != bounds || entry.node.transform() != transform.as_ref();
         if !moved {
             return Some(false);
         }
@@ -51,7 +55,10 @@ impl TreeTx<'_> {
             }
         }
         self.stats.add(NodeStats::of(&entry.node));
-        let flags = ChangeFlags::BOUNDS_OR_TRANSFORM;
+        let mut flags = ChangeFlags::BOUNDS_OR_TRANSFORM;
+        if old_bounds.is_some() != bounds.is_some() {
+            flags = flags.union(ChangeFlags::ROLE_OR_FLAGS);
+        }
         if let Some(&idx) = self.tx.updated_idx.get(&id) {
             self.tx.updated[idx].1 = self.tx.updated[idx].1.union(flags);
         } else if self.tx.old_overrides.get(&id).is_some_and(Option::is_some) {

@@ -59,8 +59,17 @@ impl BuildScratch {
             || self.child_cursor.capacity() > s_thresh
             || self.child_ids.capacity() > k_thresh
             || self.elem_kids.capacity() > s_thresh
-            || self.text_out.capacity() > 64
             || is_hash_oversized(self.live_slots.capacity(), live_slots, 64)
+    }
+
+    /// Trims the transient `text_out` staging buffer independently so a single multi-line text
+    /// node never triggers `A11yTree::shrink_buffers` and flushes `line_cache`.
+    #[inline]
+    pub(super) fn trim_text_out(&mut self) {
+        self.text_out.clear();
+        if self.text_out.capacity() > 64 {
+            self.text_out.shrink_to(32);
+        }
     }
 
     pub(super) fn shrink_oversized(&mut self, live_slots: usize, live_kids: usize) {
@@ -71,7 +80,7 @@ impl BuildScratch {
         clear_cap(&mut self.child_cursor, s_cap);
         clear_cap(&mut self.child_ids, k_cap);
         clear_cap(&mut self.elem_kids, s_cap);
-        clear_cap(&mut self.text_out, 32);
+        self.trim_text_out();
         let ls_cap = target_cap(live_slots, 64);
         self.live_slots.clear();
         if self.live_slots.capacity() > crate::runtime::hash_usable_cap(ls_cap) {
@@ -105,5 +114,12 @@ impl BuildScratch {
             self.text_out.capacity(),
             self.live_slots.capacity(),
         ]
+    }
+
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[inline]
+    #[doc(hidden)]
+    pub fn reserve_text_out(&mut self, additional: usize) {
+        self.text_out.reserve(additional);
     }
 }

@@ -316,6 +316,7 @@ impl A11yTree {
     /// oversized transient scratch to `target_cap` when `idle` (zero-release runs only in `rest`).
     #[doc(hidden)] pub fn shrink_if_oversized(&mut self, idle: bool) {
         if self.is_oversized() { self.shrink_buffers(false); } else if idle { self.cache.release_oversized_scratch(); }
+        self.build_scratch.trim_text_out();
     }
 
     #[doc(hidden)] pub fn rest(&mut self) { self.shrink_buffers(true); self.sync_gauge(); }

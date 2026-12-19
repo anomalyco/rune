@@ -38,13 +38,16 @@ fn seed_tree() -> A11yTree {
     let mut described = Node::new(Role::GenericContainer);
     described.set_bounds(Rect::new(0.0, 0.0, 100.0, 40.0));
     described.set_description("keeps NodeMore");
-    let mut tree = A11yTree::new(crate::model::TreeUpdate {
-        nodes: vec![(NodeId(1), root), (NodeId(10), plain), (NodeId(11), described)],
-        tree: Some(TreeInfo::new(NodeId(1))),
-        tree_id: TreeId::ROOT,
-        focus: NodeId(1),
-        kind: UpdateKind::Full,
-    });
+    let mut tree = A11yTree::new(
+        crate::model::TreeUpdate {
+            nodes: vec![(NodeId(1), root), (NodeId(10), plain), (NodeId(11), described)],
+            tree: Some(TreeInfo::new(NodeId(1))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(1),
+            kind: UpdateKind::Full,
+        },
+        true,
+    );
     assert_eq!(tree.tracked_node_heap_bytes(), tree.exact_node_heap_bytes());
     assert!(tree.entry(NodeId(10)).unwrap().node.more_ref().is_none());
     assert!(tree.entry(NodeId(11)).unwrap().node.more_ref().is_some());
@@ -101,7 +104,31 @@ fn patch_geometry_prunes_empty_node_more_and_tracks_stats_and_handler() {
     assert!(tree.entry(NodeId(11)).unwrap().node.more_ref().is_some());
     assert_eq!(tree.entry(NodeId(11)).unwrap().node.description(), Some("keeps NodeMore"));
     assert_eq!(tree.entry(NodeId(11)).unwrap().node.transform(), None);
-    assert!(log2.updated.contains(&(NodeId(10), Some(r1), Some(tf1), None, None, ChangeFlags::BOUNDS_OR_TRANSFORM)));
+    let bounds_and_flags = ChangeFlags::BOUNDS_OR_TRANSFORM.union(ChangeFlags::ROLE_OR_FLAGS);
+    assert!(log2.updated.contains(&(NodeId(10), Some(r1), Some(tf1), None, None, bounds_and_flags)));
+    assert!(log2.updated.contains(&(
+        NodeId(11),
+        Some(r1),
+        Some(tf1),
+        Some(r0),
+        None,
+        ChangeFlags::BOUNDS_OR_TRANSFORM,
+    )));
+
+    // None -> Some bounds also flips HAS_BOUNDS and includes ROLE_OR_FLAGS without allocating NodeMore.
+    let mut log3 = PatchLog::default();
+    tree.transact(
+        UpdateKind::Incremental,
+        DetachMode::Explicit,
+        NodeId(1),
+        |tx| {
+            assert_eq!(tx.patch_geometry(NodeId(10), Some(r0), None, 31, 4), Some(true));
+        },
+        &mut log3,
+    );
+    assert_eq!(tree.tracked_node_heap_bytes(), tree.exact_node_heap_bytes());
+    assert!(tree.entry(NodeId(10)).unwrap().node.more_ref().is_none());
+    assert_eq!(log3.updated, vec![(NodeId(10), None, None, Some(r0), None, bounds_and_flags)]);
 }
 
 #[test]

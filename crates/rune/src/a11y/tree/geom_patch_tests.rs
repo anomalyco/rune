@@ -393,3 +393,107 @@ fn build_scratch_reused_accounted_and_freed_on_rest() {
         assert_eq!(tree.build_scratch.heap_bytes(), 0);
     }
 }
+
+#[test]
+fn geom_patch_skips_relational_slot_when_presentation_target_collapses() {
+    let prev_check = CHECK_SENT.replace(true);
+    struct ResetCheck(bool);
+    impl Drop for ResetCheck {
+        fn drop(&mut self) {
+            CHECK_SENT.set(self.0);
+        }
+    }
+    let _guard = ResetCheck(prev_check);
+
+    struct S {
+        pres_w: LiveValue<f32>,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        row()
+            .key("root")
+            .size(400.0, 200.0)
+            .child(
+                el().key("pres-target")
+                    .role("presentation")
+                    .focusable(true)
+                    .w(80.0)
+                    .h(20.0)
+                    .live_width(&s.pres_w),
+            )
+            .child(
+                el().key("ctrl")
+                    .role("button")
+                    .label("Toggle")
+                    .controls("pres-target")
+                    .size(80.0, 20.0),
+            )
+            .child(el().key("plain").role("button").label("Plain").size(80.0, 20.0))
+    }
+
+    let pres_w = LiveValue::new(80.0_f32);
+    let mut rt = Runtime::new(S { pres_w: pres_w.clone() }, view, (400.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let (mut link, mut mirror) = activate_mirror(&mut rt);
+
+    let target_id = mirror.by_key("pres-target").expect("focusable presentation target emitted").0;
+    assert_eq!(mirror.by_key("ctrl").expect("ctrl").1.controls(), &[target_id]);
+
+    // Collapse the focusable presentation target via live_width (no commit, `relations_dirty == false`)
+    // while translating its `.controls()` sibling: the target leaves the tree and `ctrl` must be
+    // rebuilt (not geometry-patched) so its stale `controls` relation is cleared.
+    let commits_before = rt.core().semantic_view().commits();
+    pres_w.set(0.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().semantic_view().commits(), commits_before);
+    let _ = step_and_assert(&mut rt, &mut link, &mut mirror, "collapse presentation target");
+    assert!(mirror.by_key("pres-target").is_none());
+    assert!(mirror.by_key("ctrl").expect("ctrl").1.controls().is_empty());
+    assert!(last_geom_patched() >= 1, "non-relational sibling still uses BatchGeomPatch");
+
+    // Re-expanding restores both the presentation target and `ctrl.controls()`.
+    pres_w.set(80.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().semantic_view().commits(), commits_before);
+    let _ = step_and_assert(&mut rt, &mut link, &mut mirror, "expand presentation target");
+    assert!(mirror.by_key("pres-target").is_some());
+    assert_eq!(mirror.by_key("ctrl").expect("ctrl").1.controls(), &[target_id]);
+}
+
+#[test]
+fn text_out_trim_does_not_flush_line_cache() {
+    let mut rt = Runtime::new(
+        (),
+        |_: &(), _: &mut Cx<()>| {
+            col().key("root").size(300.0, 120.0).child(
+                text("Selectable item")
+                    .key("sel")
+                    .selectable(true)
+                    .size(200.0, 20.0),
+            )
+        },
+        (300.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let (_link, _mirror) = activate_mirror(&mut rt);
+
+    let mut host = rt.core_mut().semantic_host();
+    let tree = host.a11y_mut().expect("active tree");
+    let lc_before = tree.line_cache.borrow().len();
+    assert!(lc_before >= 1, "expected populated line_cache, got {lc_before}");
+
+    tree.build_scratch.reserve_text_out(128);
+    assert!(tree.build_scratch.capacities()[5] >= 128);
+    assert!(!tree.is_oversized(), "oversized text_out must not trigger global shrink_buffers");
+
+    tree.shrink_if_oversized(true);
+    tree.sync_gauge();
+    assert!(tree.build_scratch.capacities()[5] <= 32, "text_out trimmed independently");
+    assert_eq!(tree.line_cache.borrow().len(), lc_before, "line_cache preserved");
+    if procwatch::gauges_enabled() {
+        assert_eq!(tree.gauge_bytes(), tree.heap_bytes());
+    }
+
+    tree.rest();
+    assert_eq!(tree.build_scratch.capacities()[5], 0);
+}
