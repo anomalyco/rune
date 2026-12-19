@@ -67,6 +67,7 @@ fn region_inner(key: &mut dyn MemoKeySlot, version: u64, build: &mut dyn FnMut()
             // memo_inner keys the cached root; compare the fresh tree with that same key.
             let fresh = {
                 let _verify = Verification::enter();
+                let _probe = super::verify::enter_probe(check);
                 build().key(check)
             };
             let (mut a, mut b) = (Vec::new(), Vec::new());

@@ -27,6 +27,8 @@ mod tests;
 #[cfg(test)]
 mod verify_tests;
 #[cfg(test)]
+mod verify_regression_tests;
+#[cfg(test)]
 mod built_tests;
 #[cfg(test)]
 mod vrow_budget_tests;
