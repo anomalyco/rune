@@ -91,11 +91,16 @@ fn open_warp() -> (Dx12Instance, Dx12Device, Dx12Queue) {
     (instance, device, queue)
 }
 
-fn windfoil_bind_entries() -> [BindGroupLayoutEntry; 7] {
+fn windfoil_bind_entries() -> [BindGroupLayoutEntry; 8] {
     let uniform = BindingType::Buffer {
         ty: BufferBindingType::Uniform,
         has_dynamic_offset: false,
         min_binding_size: None,
+    };
+    let spatial = BindingType::Buffer {
+        ty: BufferBindingType::Uniform,
+        has_dynamic_offset: false,
+        min_binding_size: std::num::NonZeroU64::new(12_288),
     };
     let atlas = BindingType::Texture {
         sample_type: TextureSampleType::Float { filterable: false },
@@ -121,6 +126,7 @@ fn windfoil_bind_entries() -> [BindGroupLayoutEntry; 7] {
         BindGroupLayoutEntry { binding: 4, visibility: ShaderStages::FRAGMENT, ty: sampler, count: None },
         BindGroupLayoutEntry { binding: 5, visibility: ShaderStages::FRAGMENT, ty: outlines, count: None },
         BindGroupLayoutEntry { binding: 6, visibility: ShaderStages::FRAGMENT, ty: images, count: None },
+        BindGroupLayoutEntry { binding: 7, visibility: ShaderStages::VERTEX_FRAGMENT, ty: spatial, count: None },
     ]
 }
 

@@ -280,6 +280,7 @@ macro_rules! impl_pod_zeroable {
         unsafe impl bytemuck::Pod for $name {}
     };
 }
+pub(crate) use impl_pod_zeroable;
 
 /// Uniform block bound at `@group(0) @binding(0)` by `shader.wgsl` and `backdrop_composite.wgsl`.
 #[repr(C)]

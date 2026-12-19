@@ -4,7 +4,7 @@
 //! then the image page count and each page's width, height and RGBA bytes.
 
 use super::{Image, Scene};
-use rune_paint::{ATLAS_SIZE, Instance};
+use rune_paint::{ATLAS_SIZE, Instance, SpatialNode};
 
 #[cfg(test)]
 #[path = "record_tests.rs"]
@@ -202,6 +202,7 @@ impl Recording {
             cpu_effects: false,
             degraded: false,
             dither: false,
+            spatial_nodes: &[SpatialNode::IDENTITY],
         }
     }
 

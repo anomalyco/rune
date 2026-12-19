@@ -280,6 +280,7 @@ pub(crate) fn composite_bind_groups(
     device: &rune_gpu::Device,
     layout: &rune_gpu::BindGroupLayout,
     globals: &rune_gpu::Buffer,
+    spatial: &rune_gpu::Buffer,
     outlines: Option<&rune_gpu::Texture>,
     atlas: &rune_gpu::Texture,
     texture: &rune_gpu::Texture,
@@ -287,10 +288,10 @@ pub(crate) fn composite_bind_groups(
     mip_sampler: Option<&rune_gpu::Sampler>,
     parent_proj: Option<(&rune_gpu::Buffer, u64)>,
 ) -> (rune_gpu::BindGroup, Option<rune_gpu::BindGroup>) {
-    let mip0 = slab::bind_group(device, layout, globals, outlines, atlas, texture, image_sampler, parent_proj);
+    let mip0 = slab::bind_group(device, layout, globals, spatial, outlines, atlas, texture, image_sampler, parent_proj);
     if texture.mip_level_count() > 1 {
         let sampler = mip_sampler.unwrap_or(image_sampler);
-        let all = slab::bind_group_all_mips(device, layout, globals, outlines, atlas, texture, sampler, parent_proj);
+        let all = slab::bind_group_all_mips(device, layout, globals, spatial, outlines, atlas, texture, sampler, parent_proj);
         (all, Some(mip0))
     } else {
         (mip0, None)

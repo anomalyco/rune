@@ -88,6 +88,7 @@ pub struct FillPass {
 pub struct FillBindings<'a> {
     pub layout: &'a rune_gpu::BindGroupLayout,
     pub globals: &'a rune_gpu::Buffer,
+    pub spatial: &'a rune_gpu::Buffer,
     pub outlines: &'a rune_gpu::Texture,
     pub stand_in: &'a rune_gpu::Texture,
     pub image_sampler: &'a rune_gpu::Sampler,
@@ -189,6 +190,7 @@ impl FillPass {
             device,
             b.layout,
             b.globals,
+            b.spatial,
             Some(b.outlines),
             b.stand_in,
             b.stand_in,
@@ -631,6 +633,7 @@ impl Renderer {
                 FillBindings {
                     layout: &self.bind_layout,
                     globals: &self.globals,
+                    spatial: &self.spatial_buf,
                     outlines,
                     stand_in: &self.stand_in,
                     image_sampler: &self.image_sampler,

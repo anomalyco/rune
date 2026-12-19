@@ -233,8 +233,8 @@ pub fn dual_wgsl() -> Option<String> {
 }
 
 /// Classic's bindings and the outline store's.
-pub const fn windfoil_bind_entries() -> [rune_gpu::BindGroupLayoutEntry; 7] {
-    let [a, b, c, d, e, plain] = metallib::uber_bind_entries();
+pub const fn windfoil_bind_entries() -> [rune_gpu::BindGroupLayoutEntry; 8] {
+    let [a, b, c, d, e, plain, spatial] = metallib::uber_bind_entries();
     let outlines = rune_gpu::BindingType::Texture {
         sample_type: rune_gpu::TextureSampleType::Uint,
         view_dimension: rune_gpu::TextureViewDimension::D2,
@@ -248,6 +248,7 @@ pub const fn windfoil_bind_entries() -> [rune_gpu::BindGroupLayoutEntry; 7] {
         e,
         rune_gpu::BindGroupLayoutEntry { binding: 5, visibility: rune_gpu::ShaderStages::FRAGMENT, ty: outlines, count: None },
         plain,
+        spatial,
     ]
 }
 

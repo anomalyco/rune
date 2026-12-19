@@ -538,6 +538,7 @@ fn upload_images_minimal(
                 device,
                 &renderer.bind_layout,
                 &renderer.globals,
+                &renderer.spatial_buf,
                 renderer.uber.outlines(),
                 &renderer.atlas,
                 &texture,

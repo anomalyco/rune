@@ -4,11 +4,11 @@
 use super::BuiltinDxbcEntry;
 
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const FLAT_ARCHIVE_BLAKE3: &str = "bc239c131c1d68c82cf9002a118b4f38e95b0a858eb1ffaa879a5baec13e34a4";
+pub(crate) const FLAT_ARCHIVE_BLAKE3: &str = "820eb1a37952c7edb6dc263f0173d63a874214bd820c5bc7c1abb2c5416b9a20";
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const UBER_ARCHIVE_BLAKE3: &str = "0bdf476469d3031a5c00747be993918aecde9a01790bd787a1aee7680be7ede1";
+pub(crate) const UBER_ARCHIVE_BLAKE3: &str = "6656186b2fa16b15c95841a3e1367d3b6c9246601340c2f2fcfd86103898e9aa";
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) const EFFECTS_ARCHIVE_BLAKE3: &str = "afdbb5c88d944a6c09d419113245b970dd38dbe0831cbed660d64321dd3668dc";
+pub(crate) const EFFECTS_ARCHIVE_BLAKE3: &str = "4b199be1b6e6f34f712b21e619348a6bb3610504b330bfca946e1dd0ec1f135d";
 
 #[rustfmt::skip]
 pub(crate) const FLAT_ENTRIES: &[BuiltinDxbcEntry] = &[

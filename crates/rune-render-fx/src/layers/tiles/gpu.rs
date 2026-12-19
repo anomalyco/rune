@@ -711,6 +711,7 @@ impl LayersTilesGpuFxExt for crate::Renderer {
                         device,
                         &self.bind_layout,
                         &self.globals,
+                        &self.spatial_buf,
                         self.uber.outlines(),
                         &self.atlas,
                         tex,

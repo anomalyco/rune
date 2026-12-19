@@ -109,6 +109,7 @@ fn rebind_windfoil_fill_impl(renderer: &mut Renderer, device: &rune_gpu::Device)
             fill::FillBindings {
                 layout: &renderer.bind_layout,
                 globals: &renderer.globals,
+                spatial: &renderer.spatial_buf,
                 outlines,
                 stand_in: &renderer.stand_in,
                 image_sampler: &renderer.image_sampler,
@@ -420,16 +421,16 @@ impl Renderer {
     pub fn rebind_all(&mut self, device: &rune_gpu::Device) {
         self.uploads.block_images.bind_gen = self.uploads.block_images.bind_gen.wrapping_add(1);
         let outlines = self.uber.outlines();
-        self.bind_group = Self::bind_group(device, &self.bind_layout, &self.globals, outlines, &self.atlas, &self.stand_in, &self.image_sampler, None);
+        self.bind_group = Self::bind_group(device, &self.bind_layout, &self.globals, &self.spatial_buf, outlines, &self.atlas, &self.stand_in, &self.image_sampler, None);
         for page in 0..self.atlas_pages.len() {
             let texture = &self.atlas_pages[page].0;
-            let bind = Self::bind_group(device, &self.bind_layout, &self.globals, outlines, texture, texture, &self.image_sampler, None);
+            let bind = Self::bind_group(device, &self.bind_layout, &self.globals, &self.spatial_buf, outlines, texture, texture, &self.image_sampler, None);
             self.atlas_pages[page].1 = bind;
         }
         for page in 0..self.images.len() {
             let Some((texture, _)) = &self.images[page] else { continue };
             let mip = self.uploads.block_images.mip_levels.get(page).copied().unwrap_or(0);
-            let bind = Self::image_bind_group_mip(device, &self.bind_layout, &self.globals, outlines, &self.atlas, texture, &self.image_sampler, None, mip);
+            let bind = Self::image_bind_group_mip(device, &self.bind_layout, &self.globals, &self.spatial_buf, outlines, &self.atlas, texture, &self.image_sampler, None, mip);
             if let Some(slot) = &mut self.images[page] { slot.1 = bind; }
         }
         self.disarm_pose();
