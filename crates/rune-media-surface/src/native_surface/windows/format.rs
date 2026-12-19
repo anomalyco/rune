@@ -15,6 +15,8 @@ pub(crate) const DXGI_FMT_B8G8R8A8_UNORM: i32 = 87;
 pub(crate) const DXGI_FMT_NV12: i32 = 103;
 /// `DXGI_FORMAT_P010` (`104`): 10-bit left-aligned 4:2:0 biplanar (`R16Unorm` Y + `Rg16Unorm` CbCr).
 pub(crate) const DXGI_FMT_P010: i32 = 104;
+/// Sentinel for CPU-only opaque formats (`Rgbx` / `Bgrx`) without a direct shared-texture mapping.
+const DXGI_FMT_UNSUPPORTED: i32 = -1;
 
 /// Maximum width or height (in pixels) accepted for a Windows shared texture frame.
 pub(crate) const MAX_SHARED_DIM: u32 = 16384;
@@ -35,6 +37,7 @@ const _: () = {
 pub(crate) const fn expected_dxgi_format(format: Format) -> i32 {
     match format {
         Format::Bgra => DXGI_FMT_B8G8R8A8_UNORM,
+        Format::Rgbx | Format::Bgrx => DXGI_FMT_UNSUPPORTED,
         Format::Rgba16Float => DXGI_FMT_R16G16B16A16_FLOAT,
         Format::Nv12Video | Format::Nv12Full => DXGI_FMT_NV12,
         Format::P010Video | Format::P010Full => DXGI_FMT_P010,
@@ -45,6 +48,8 @@ pub(crate) const fn expected_dxgi_format(format: Format) -> i32 {
 pub(crate) const fn dxgi_format_label(format: Format) -> &'static str {
     match format {
         Format::Bgra => "BGRA8",
+        Format::Rgbx => "RGBX8",
+        Format::Bgrx => "BGRX8",
         Format::Rgba16Float => "RGBA16F",
         Format::Nv12Video | Format::Nv12Full => "NV12",
         Format::P010Video | Format::P010Full => "P010",
@@ -90,7 +95,7 @@ pub(crate) const fn with_full_range(format: Format, full_range: bool) -> Format 
 /// specified explicit color metadata (matches macOS CoreVideo and Linux dmabuf defaults).
 pub(crate) fn default_color(format: Format) -> ColorInfo {
     match format {
-        Format::Bgra => ColorInfo::default(),
+        Format::Bgra | Format::Rgbx | Format::Bgrx => ColorInfo::default(),
         Format::Rgba16Float => ColorInfo { transfer: Transfer::Linear, ..ColorInfo::default() },
         Format::Nv12Video | Format::Nv12Full | Format::P010Video | Format::P010Full => {
             ColorInfo { transfer: Transfer::Bt709, ..ColorInfo::default() }
@@ -102,7 +107,12 @@ pub(crate) fn default_color(format: Format) -> ColorInfo {
 /// single format in both slots; biplanar formats return `[luma, chroma]`.
 pub(crate) const fn copy_plane_formats(format: Format) -> ([rune_gpu::TextureFormat; 2], bool) {
     match format {
-        Format::Bgra => ([rune_gpu::TextureFormat::Bgra8Unorm, rune_gpu::TextureFormat::Bgra8Unorm], false),
+        Format::Bgra | Format::Bgrx => {
+            ([rune_gpu::TextureFormat::Bgra8Unorm, rune_gpu::TextureFormat::Bgra8Unorm], false)
+        }
+        Format::Rgbx => {
+            ([rune_gpu::TextureFormat::Rgba8Unorm, rune_gpu::TextureFormat::Rgba8Unorm], false)
+        }
         Format::Rgba16Float => {
             ([rune_gpu::TextureFormat::Rgba16Float, rune_gpu::TextureFormat::Rgba16Float], false)
         }
@@ -151,6 +161,11 @@ pub(crate) fn validate_shared_resource_desc(
 ) -> Result<(), String> {
     let [ew, eh] = expected_size;
     let fmt_name = dxgi_format_label(expected_format);
+    if matches!(expected_format, Format::Rgbx | Format::Bgrx) {
+        return Err(format!(
+            "shared texture {label} format {fmt_name} is only supported for CPU ByteFrame uploads"
+        ));
+    }
     if !is_texture_2d
         || width != u64::from(ew)
         || height != eh

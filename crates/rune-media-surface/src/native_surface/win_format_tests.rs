@@ -200,6 +200,24 @@ fn shared_resource_and_source_descriptor_validation() {
     assert!(validate_source_desc(1920, 1088, 1, 20, 4, 0, false).is_err());
     assert!(validate_source_desc(1920, 1088, 1, 20, 1, 20, false).is_err());
 
+    for cpu_only in [Format::Rgbx, Format::Bgrx] {
+        let err = validate_shared_resource_desc(
+            true,
+            16,
+            16,
+            1,
+            1,
+            1,
+            DXGI_FMT_B8G8R8A8_UNORM,
+            [16, 16],
+            cpu_only,
+            0,
+            "NT handle",
+        )
+        .unwrap_err();
+        assert!(err.contains("CPU ByteFrame"), "{cpu_only:?}: {err}");
+    }
+
     assert_eq!(d3d11_mip0_subresource(5, 1), Ok(5));
     assert_eq!(d3d11_mip0_subresource(5, 3), Ok(15));
     assert!(d3d11_mip0_subresource(u32::MAX, 2).is_err());

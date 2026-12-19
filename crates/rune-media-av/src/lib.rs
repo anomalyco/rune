@@ -118,6 +118,7 @@ pub use frame::NeighborWindow;
 pub use frame::Rotation;
 pub use frame::SampleAspect;
 pub use frame::ScrubDirection;
+pub use frame::StridedByteFrameView;
 pub use frame::TimelineClip;
 pub use frame::VideoFrame;
 pub use frame::VideoFrameBuilder;
