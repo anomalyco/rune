@@ -129,15 +129,12 @@ fn forward_wheel_to_scrolls_sibling_viewport_with_notch_glide_and_chaining() {
     let builds_before = rt.state.builds.get();
     rt.wheel_event(WheelEvent::new(0.0, -60.0).at(30.0, 100.0).notch(true));
     assert!(rt.frame(DT), "first frame after forwarded whole notch starts glide");
-    assert_eq!(
-        offset_y(&rt, "root/page/body/area/transcript"),
-        0.0,
-        "default Chromium curve begins from rest on frame 0"
-    );
+    let first = offset_y(&rt, "root/page/body/area/transcript");
+    assert!(first > 0.0 && first < 60.0, "default Chromium curve moves on frame 0: {first}");
     let animating = rt.frame(DT);
     assert!(animating, "forwarded whole notch must ease when wheel_glide is enabled");
     let mid = offset_y(&rt, "root/page/body/area/transcript");
-    assert!(mid > 0.0 && mid < 60.0, "expected mid-glide offset in (0, 60), got {mid}");
+    assert!(mid > first && mid < 60.0, "expected mid-glide offset in ({first}, 60), got {mid}");
     assert_eq!(rt.state.builds.get(), builds_before, "returning false skips view rebuild");
     assert_eq!(rt.state.outer_calls, 0, "forwarding must not bubble to outer on_wheel");
     settle_frames(&mut rt, 120);

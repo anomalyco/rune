@@ -3650,6 +3650,8 @@ pub mod scroll {
         use rune_motion::{CubicBezier, Spring};
         #[allow(unused_imports)]
         pub use rune_runtime::runtime::scroll::wheel::*;
+        #[path = "scroll/wheel_first_frame_tests.rs"]
+        mod first_frame_tests;
         #[path = "scroll/wheel_tests.rs"]
         mod tests;
     }

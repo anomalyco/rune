@@ -133,10 +133,11 @@ fn web_chromium_and_safari_discrete_pixel_notches_classify_and_smooth_glide() {
     assert!(input.notch && !input.precise && input.ticks.is_none() && input.ticks_x.is_none());
     assert_eq!(web_wheel(rt.core_mut(), input, false, false), (true, Some(true)));
     assert!(rt.frame(DT), "first frame after Chrome mouse-wheel notch must start WheelEase");
-    assert_eq!(scroll_offset(&rt, "board").0, 0.0, "ease starts from rest on its first frame");
+    let first = scroll_offset(&rt, "board").0;
+    assert!(first > 0.0 && first < 100.0, "ease must advance on its first frame, got {first}");
     assert!(rt.frame(DT), "second frame must still be easing");
     let mid = scroll_offset(&rt, "board").0;
-    assert!(mid > 0.0 && mid < 100.0, "expected intermediate eased offset in (0, 100), got {mid}");
+    assert!(mid > first && mid < 100.0, "expected intermediate eased offset in ({first}, 100), got {mid}");
 
     // Stacking a second notch mid-ease smoothly retargets to 180.0 (125% browser zoom 80 px notch).
     let second = web_px_input(0.0, 80.0, Some(0.0), Some(-96.0), 1.25, plain, false);
@@ -159,12 +160,13 @@ fn web_chromium_and_safari_discrete_pixel_notches_classify_and_smooth_glide() {
     assert!(first_140.notch && !first_140.precise && first_140.ticks == Some(-1.0) && first_140.ticks_x == Some(0.0));
     assert_eq!(web_wheel(rt_140.core_mut(), first_140, false, false), (true, Some(true)));
     assert!(rt_140.frame(DT), "first frame at 140% zoom must start WheelEase");
-    assert_eq!(scroll_offset(&rt_140, "board").0, 0.0, "ease starts from rest on its first frame");
+    let first_140 = scroll_offset(&rt_140, "board").0;
+    assert!(first_140 > 0.0 && first_140 < f64::from(step1), "ease must advance on its first frame, got {first_140}");
     assert!(rt_140.frame(DT), "second frame at 140% zoom must still be easing");
     let mid_140 = scroll_offset(&rt_140, "board").0;
     assert!(
-        mid_140 > 0.0 && mid_140 < f64::from(step1),
-        "expected intermediate eased offset in (0, {step1}), got {mid_140}",
+        mid_140 > first_140 && mid_140 < f64::from(step1),
+        "expected intermediate eased offset in ({first_140}, {step1}), got {mid_140}",
     );
 
     let step2 = 200.0_f32 / 1.4_f32;
@@ -597,17 +599,29 @@ fn web_zoom_matrix_and_compound_hidpi_notches_recover_unambiguous_ticks() {
     tie_rt.pointer_move(100.0, 100.0);
     assert_eq!(web_wheel(tie_rt.core_mut(), dom_tie_win, false, false), (true, Some(true)));
     assert!(tie_rt.frame(DT), "isolated 200% zoom / DOM-tie event starts WheelEase");
+    let before_high_res = scroll_offset(&tie_rt, "board").0;
+    assert!(before_high_res > 0.0 && before_high_res < 50.0, "got {before_high_res}");
     let high_res = web_px_input(0.0, 25.0, Some(0.0), Some(-30.0), 2.0, plain, false);
     assert!(high_res.precise && !high_res.notch && high_res.ticks.is_none());
     assert_eq!(web_wheel(tie_rt.core_mut(), high_res, false, false), (true, Some(true)));
-    assert!(!tie_rt.frame(DT), "non-matching high-res delta cancels ease and latches Precise");
+    // Cancelling after a fractional first-frame ease step may still request a brief RigidGlide
+    // sub-pixel settle frame, so assert the WheelEase itself is cleared and offset does not drift.
+    let _ = tie_rt.frame(DT);
+    assert!(!tie_rt.core().scroll.has_active_wheel_ease(), "non-matching high-res delta cancels ease");
     let after_high_res = scroll_offset(&tie_rt, "board").0;
-    assert_eq!(web_wheel(tie_rt.core_mut(), dom_tie_win, false, false), (true, Some(true)));
     assert!(
-        (scroll_offset(&tie_rt, "board").0 - (after_high_res + 50.0)).abs() < 1e-2,
+        (after_high_res - (before_high_res + 25.0)).abs() < 1e-2,
+        "non-matching high-res delta must scroll 1:1: before={before_high_res}, after={after_high_res}",
+    );
+    assert_eq!(web_wheel(tie_rt.core_mut(), dom_tie_win, false, false), (true, Some(true)));
+    let after_dom = scroll_offset(&tie_rt, "board").0;
+    assert!(
+        (after_dom - (after_high_res + 50.0)).abs() < 1e-2,
         "latched Precise run must scroll subsequent (50, -60) 1:1 immediately",
     );
-    assert!(!tie_rt.frame(DT), "latched Precise run must schedule zero WheelEase frames");
+    let _ = tie_rt.frame(DT);
+    assert!(!tie_rt.core().scroll.has_active_wheel_ease(), "latched Precise run must not start WheelEase");
+    assert_eq!(scroll_offset(&tie_rt, "board").0, after_dom);
 
     // Horizontal Shift+wheel at 140% zoom (`wdx = -85`) classifies as a horizontal notch
     // (`ticks = Some(0.0)`) and eases horizontally.

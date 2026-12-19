@@ -464,7 +464,6 @@ fn clamp_bounds_lands_or_rebases_overtaken_wheel_eases_without_stretching_durati
     // 4. Repeated collapse frames never stretch a Bézier ease's remaining duration and preserve
     //    upward velocity while zeroing opposing velocity.
     let mut bez = WheelEase::new(500.0, 300.0, 1.0, WheelCurve::Chromium);
-    bez.advance(DT_60, false); // consume fresh
     bez.advance(DT_60 * 3.0, false); // ~50 ms into 200 ms ease
     let v_up = bez.velocity();
     assert!(v_up < 0.0, "upward ease must have negative velocity, got {v_up}");
@@ -572,7 +571,6 @@ fn clamp_bounds_rebased_bezier_is_strictly_monotonic_without_overshoot() {
     // +96 to 516 at 120 Hz: clamping the rebased control point y1 into [0, y2] guarantees zero
     // late-curve overshoot/reversal near u = 1.
     let mut ease = WheelEase::new(500.0, 380.0, 1.0, WheelCurve::Chromium);
-    ease.advance(DT_120, false); // consume fresh frame
     for _ in 0..12 {
         ease.advance(DT_120, false); // 100 ms elapsed
     }
