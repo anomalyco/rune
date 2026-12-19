@@ -6,11 +6,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{
     FILTERED_WGSL, FilteredAffinePipelines, apply_mip_generation_outcome,
-    backend_supports_runtime_wgsl, cache_ready_for_mips, downgrade_filtered_layers,
-    filtered_source, mip_sampler_anisotropy, mip_sampler_descriptor, rotate_to_affine,
-    uses_mip0_fallback,
+    apply_nested_mip_outcome, backend_supports_runtime_wgsl, cache_ready_for_mips,
+    cache_ready_with_children, downgrade_filtered_layers, filtered_source, mip_sampler_anisotropy,
+    mip_sampler_descriptor, rotate_to_affine, uses_mip0_fallback,
 };
 use crate::layers::cutout::InlineCutout;
+use crate::layers::encode::mip_guard::MipDegradedSet;
 use crate::layers::plan::{Describe, Disposition, Held, Kept, Layer, Move, Planned, Planner, Pools};
 use crate::{Blend, BlendMode, LayerFilter, NO_CLIP, layer_mip_level_count, mip_chain_bytes};
 
@@ -281,16 +282,16 @@ fn mip_generation_failure_marks_mip0_fallback_and_blocks_caching() {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn test_device() -> Option<rune_gpu::Device> {
+fn test_device_and_queue() -> Option<(rune_gpu::Device, rune_gpu::Queue)> {
     let (opts, desc) = (
         rune_gpu::RequestAdapterOptions::default(),
         rune_gpu::DeviceDescriptor::default(),
     );
     let inst = rune_gpu::Instance::new(rune_gpu::InstanceDescriptor::new_without_display_handle());
     if let Ok(a) = rune_core::task::block_on(inst.request_adapter(&opts))
-        && let Ok((d, _)) = rune_core::task::block_on(a.request_device(&desc))
+        && let Ok(pair) = rune_core::task::block_on(a.request_device(&desc))
     {
-        return Some(d);
+        return Some(pair);
     }
     #[cfg(feature = "test-gpu-noop")]
     {
@@ -298,14 +299,17 @@ fn test_device() -> Option<rune_gpu::Device> {
         (id.backends, id.backend_options.noop.enable) = (rune_gpu::Backends::NOOP, true);
         let a =
             rune_core::task::block_on(rune_gpu::Instance::new(id).request_adapter(&opts)).ok()?;
-        rune_core::task::block_on(a.request_device(&desc))
-            .ok()
-            .map(|(d, _)| d)
+        rune_core::task::block_on(a.request_device(&desc)).ok()
     }
     #[cfg(not(feature = "test-gpu-noop"))]
     {
         None
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn test_device() -> Option<rune_gpu::Device> {
+    test_device_and_queue().map(|(d, _)| d)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -376,4 +380,186 @@ fn generate_layer_mipmaps_failure_clears_mips_valid_and_invalidates_confirmed_sy
 
     drop(encoder);
     drop(prev_encoder);
+}
+
+#[test]
+fn nested_mip_failure_propagates_to_parent_and_blocks_caching() {
+    let rect = [0.0, 0.0, 64.0, 64.0];
+    let make = |parent| {
+        let mut l = test_layer(64.0, 64.0, LayerFilter::Linear, false, None);
+        l.parent = parent;
+        l
+    };
+    let plan = [
+        make(None),    // 0: root Render
+        make(Some(0)), // 1: Inline pass-through
+        make(Some(1)), // 2: ScrollFadeBlur pass-through (strips + direct interior)
+        make(Some(2)), // 3: mipped child Render
+        make(Some(0)), // 4: isolated Render boundary
+        make(Some(4)), // 5: grandchild Render under isolated boundary
+        make(Some(0)), // 6: Skip boundary
+        make(Some(6)), // 7: child under Skip
+    ];
+    let disps = [
+        Disposition::Render { rect, cache: None },
+        Disposition::Inline,
+        Disposition::ScrollFadeBlur { rect },
+        Disposition::Render { rect, cache: None },
+        Disposition::Render { rect, cache: None },
+        Disposition::Render { rect, cache: None },
+        Disposition::Skip,
+        Disposition::Render { rect, cache: None },
+    ];
+
+    // Child mip failure propagates through Inline and ScrollFadeBlur (marking both ScrollFadeBlur
+    // and the enclosing root Render).
+    let mut degraded = MipDegradedSet::new(plan.len());
+    degraded.mark_enclosing(&plan, &disps, 3);
+    assert!(degraded.is_degraded(2));
+    assert!(degraded.is_degraded(0));
+    assert!(!degraded.is_degraded(4));
+
+    // Propagation stops at a materialized Render boundary so a valid skipped/cached child does not
+    // taint its grandparent until the boundary itself renders or is un-ready.
+    let mut isolated = MipDegradedSet::new(plan.len());
+    isolated.mark_enclosing(&plan, &disps, 5);
+    assert!(isolated.is_degraded(4));
+    assert!(!isolated.is_degraded(0));
+    isolated.mark_enclosing(&plan, &disps, 4);
+    assert!(isolated.is_degraded(0));
+
+    // Propagation stops at Disposition::Skip without tainting enclosing targets.
+    let mut skipped = MipDegradedSet::new(plan.len());
+    skipped.mark_enclosing(&plan, &disps, 7);
+    assert!(!skipped.is_degraded(0));
+
+    // A degraded child blocks caching and recording for both single-mip parents and multi-mip
+    // parents whose own mip generation succeeded, then recovers on a clean encode.
+    let child_degraded = AtomicBool::new(false);
+    let parent_mips_valid = AtomicBool::new(true);
+    let sync = crate::layers::encode::TargetEncodeSync::default();
+    assert!(!apply_nested_mip_outcome(&child_degraded, &sync, true, true));
+    assert!(child_degraded.load(Ordering::Acquire));
+    assert!(!sync.is_confirmed());
+    assert!(!cache_ready_with_children(1, &AtomicBool::new(false), &child_degraded));
+    assert!(!cache_ready_with_children(4, &parent_mips_valid, &child_degraded));
+
+    assert!(apply_nested_mip_outcome(&child_degraded, &sync, true, false));
+    assert!(!child_degraded.load(Ordering::Acquire));
+    assert!(cache_ready_with_children(1, &AtomicBool::new(false), &child_degraded));
+    assert!(cache_ready_with_children(4, &parent_mips_valid, &child_degraded));
+
+    assert!(!apply_nested_mip_outcome(&child_degraded, &sync, false, false));
+    assert!(!child_degraded.load(Ordering::Acquire));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn nested_child_mip_failure_invalidates_parent_and_allows_retry() {
+    use std::sync::Arc;
+
+    use bytemuck::Zeroable;
+
+    use super::target_cache_ready;
+    use crate::{
+        HostDeviceHooks, Instance, KIND_RECT, LayerSpec, OFFSCREEN_FORMAT, Offscreen, Renderer,
+        RendererFxAccessExt as _,
+    };
+
+    struct LiveHostHooks;
+    impl HostDeviceHooks for LiveHostHooks {
+        fn is_lost(&self) -> bool { false }
+        fn error_gen(&self) -> u64 { 0 }
+        fn is_lost_or_terminal_failed(&self) -> bool { false }
+        fn with_live_device_for_trim(&self, _f: &mut dyn FnMut(&rune_gpu::Device)) {}
+    }
+
+    crate::install_fx_bootstrap();
+    let Some((device, queue)) = test_device_and_queue() else {
+        return;
+    };
+    let size = (128u32, 128u32);
+    let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
+    renderer.set_host_hooks(Some(Arc::new(LiveHostHooks)));
+    let target = Offscreen::new(&device, size.0, size.1);
+    let mut atlas = rune_text::Atlas::new();
+    let build = |parent_alpha: f32| {
+        vec![
+            Instance::begin_layer(
+                [8.0, 8.0, 96.0, 96.0],
+                NO_CLIP,
+                LayerSpec { opacity: parent_alpha, ..Default::default() },
+            ),
+            Instance {
+                rect: [8.0, 8.0, 96.0, 96.0],
+                fill: [0.2, 0.3, 0.4, 1.0],
+                params: [0.0, KIND_RECT, 0.0, 0.0],
+                clip: NO_CLIP,
+                ..Zeroable::zeroed()
+            },
+            Instance::begin_layer(
+                [16.0, 16.0, 64.0, 64.0],
+                NO_CLIP,
+                LayerSpec { opacity: 0.8, ..Default::default() },
+            )
+            .with_layer_mips(true),
+            Instance {
+                rect: [16.0, 16.0, 64.0, 64.0],
+                fill: [0.9, 0.2, 0.1, 1.0],
+                params: [0.0, KIND_RECT, 0.0, 0.0],
+                clip: NO_CLIP,
+                ..Zeroable::zeroed()
+            },
+            Instance::end_layer(),
+            Instance::end_layer(),
+        ]
+    };
+
+    // Frame 1: drop `mipmap_gen` right before encode so the child layer's mipgen fails.
+    let scene_a = build(0.5);
+    renderer.prepare(&device, &queue, &mut atlas, &scene_a, size);
+    if renderer.layers_fx().targets.get(1).and_then(Option::as_ref).map_or(0, |t| t.texture.mip_level_count()) <= 1 {
+        return;
+    }
+    let saved_gen = renderer.layers_fx_mut().mipmap_gen.take();
+    let mut enc = device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc, &target.view, [0.0; 4]);
+    renderer.submit(&queue, enc);
+
+    {
+        let fx = renderer.layers_fx();
+        let parent = fx.targets[0].as_ref().expect("parent target");
+        let child = fx.targets[1].as_ref().expect("child target");
+        assert!(!target_cache_ready(child));
+        assert!(!child.encode_sync.is_confirmed());
+        assert!(parent.child_mip_degraded.load(Ordering::Acquire));
+        assert!(!target_cache_ready(parent));
+        assert!(!parent.encode_sync.is_confirmed());
+    }
+    renderer.layers_fx_mut().targets[0].as_mut().unwrap().cache = Some((77, 1));
+    assert!(renderer.layers_fx().targets[0].as_ref().unwrap().held().cache.is_none());
+    renderer.layers_fx_mut().targets[0].as_mut().unwrap().cache = None;
+
+    // Frame 2 (kept-layer fast path and full reuse path): parent must not skip rendering and
+    // suppress the child's retry via `ancestor_skip_render`.
+    renderer.layers_fx_mut().mipmap_gen = saved_gen;
+    renderer.prepare(&device, &queue, &mut atlas, &scene_a, size);
+    assert!(!renderer.layers_fx().targets[0].as_ref().unwrap().skip_render);
+    assert!(!renderer.layers_fx().targets[1].as_ref().unwrap().skip_render);
+
+    let scene_b = build(0.6);
+    renderer.prepare(&device, &queue, &mut atlas, &scene_b, size);
+    assert!(!renderer.layers_fx().targets[0].as_ref().unwrap().skip_render);
+    assert!(!renderer.layers_fx().targets[1].as_ref().unwrap().skip_render);
+
+    // Reusing an un-valid-mip child (`skip_render = true`, `mips_valid = false`) must also keep
+    // the parent unconfirmed and ineligible for caching.
+    renderer.layers_fx_mut().targets[1].as_mut().unwrap().skip_render = true;
+    let mut enc2 = device.create_command_encoder(&Default::default());
+    renderer.encode_layers(&mut enc2);
+    renderer.submit(&queue, enc2);
+    let parent = renderer.layers_fx().targets[0].as_ref().expect("parent target");
+    assert!(parent.child_mip_degraded.load(Ordering::Acquire));
+    assert!(!target_cache_ready(parent));
+    assert!(!parent.encode_sync.is_confirmed());
 }

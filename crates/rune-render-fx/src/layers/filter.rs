@@ -302,17 +302,30 @@ pub(crate) fn uses_mip0_fallback(has_mip0_bg: bool, mips_valid: &AtomicBool) -> 
     has_mip0_bg && !mips_valid.load(Ordering::Acquire)
 }
 
+/// Selects `composite_mip0` when `mip_level_count > 1` and `mips_valid` is `false`; otherwise
+/// returns `composite` (full mip chain + mip sampler when valid, or the sole mip-0 bind group).
+#[inline]
+pub(crate) fn select_composite_bg<'a>(
+    composite: &'a rune_gpu::BindGroup,
+    composite_mip0: Option<&'a rune_gpu::BindGroup>,
+    mip_level_count: u32,
+    mips_valid: &AtomicBool,
+) -> &'a rune_gpu::BindGroup {
+    if mip_level_count > 1
+        && uses_mip0_fallback(composite_mip0.is_some(), mips_valid)
+        && let Some(mip0) = composite_mip0
+    {
+        mip0
+    } else {
+        composite
+    }
+}
+
 /// Returns `t`'s composite bind group, falling back to its mip-0-only bind group whenever `t`
 /// owns a multi-mip texture whose mip chain has not been validly generated.
 #[inline]
 pub(crate) fn composite_bg(t: &Target) -> &rune_gpu::BindGroup {
-    if uses_mip0_fallback(t.composite_mip0.is_some(), &t.mips_valid)
-        && let Some(mip0) = t.composite_mip0.as_ref()
-    {
-        mip0
-    } else {
-        &t.composite
-    }
+    select_composite_bg(&t.composite, t.composite_mip0.as_ref(), t.texture.mip_level_count(), &t.mips_valid)
 }
 
 #[inline]
@@ -325,12 +338,16 @@ pub(crate) fn cache_ready_for_mips(mip_level_count: u32, mips_valid: &AtomicBool
     mip_level_count <= 1 || mips_valid.load(Ordering::Acquire)
 }
 
+#[inline]
+pub(crate) fn cache_ready_with_children(mip_level_count: u32, mips_valid: &AtomicBool, child_mip_degraded: &AtomicBool) -> bool {
+    cache_ready_for_mips(mip_level_count, mips_valid) && !child_mip_degraded.load(Ordering::Acquire)
+}
+
 /// Returns `true` when `t` is safe to retain, advertise in `resident_caches`, or reuse without
-/// re-rendering: always `true` for single-mip targets, and requires `mips_valid` for multi-mip
-/// targets so failed mip generation never caches stale mip levels.
+/// re-rendering: requires `mips_valid` for multi-mip targets and no degraded mip descendants.
 #[inline]
 pub(crate) fn target_cache_ready(t: &Target) -> bool {
-    cache_ready_for_mips(t.texture.mip_level_count(), &t.mips_valid)
+    cache_ready_with_children(t.texture.mip_level_count(), &t.mips_valid, &t.child_mip_degraded)
 }
 
 /// Moves cache-ready targets into `fx.retained` before replanning; multi-mip targets whose mip
@@ -448,6 +465,24 @@ pub(crate) fn record_layer_mipmaps(
     }
     let ok = generate_layer_mipmaps(fx, encoder, &target.texture);
     apply_mip_generation_outcome(&target.mips_valid, &target.encode_sync, true, ok)
+}
+
+/// Combines a target's own mip outcome with whether any rendered or reused descendant was
+/// mip-degraded, invalidating `encode_sync` on either fault.
+#[inline]
+pub(crate) fn apply_nested_mip_outcome(
+    child_mip_degraded: &AtomicBool,
+    encode_sync: &super::encode::TargetEncodeSync,
+    own_ok: bool,
+    child_degraded: bool,
+) -> bool {
+    child_mip_degraded.store(child_degraded, Ordering::Release);
+    if own_ok && !child_degraded {
+        true
+    } else {
+        encode_sync.invalidate();
+        false
+    }
 }
 
 /// Lazily compiled per-`(format, blend)` composite pipelines for filtered and mipped layers.

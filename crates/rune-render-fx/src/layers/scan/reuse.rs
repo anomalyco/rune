@@ -22,6 +22,7 @@ impl Target {
     pub fn invalidate_render_reuse(&mut self) {
         self.clear_uncached_render_reuse();
         *self.mips_valid.get_mut() = false;
+        *self.child_mip_degraded.get_mut() = false;
         self.encode_sync.invalidate();
     }
 }
@@ -105,6 +106,7 @@ impl LayersScanReuseFxExt for crate::Renderer {
                     t.encoded_lost_gen = ctx.lost_gen;
                     t.encoded_error_gen = ctx.error_gen;
                     *t.mips_valid.get_mut() = false;
+                    *t.child_mip_degraded.get_mut() = false;
                     t.encode_sync.invalidate();
                 }
             }
@@ -165,6 +167,7 @@ impl LayersScanReuseFxExt for crate::Renderer {
                             t.encoded_lost_gen = ctx.lost_gen;
                             t.encoded_error_gen = ctx.error_gen;
                             *t.mips_valid.get_mut() = false;
+                            *t.child_mip_degraded.get_mut() = false;
                             t.encode_sync.invalidate();
                         } else {
                             t.invalidate_render_reuse();

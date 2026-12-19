@@ -532,8 +532,6 @@ impl Layers {
         (t.glyphs.get(page).and_then(Option::as_ref), &t.base)
     }
 
-
-
     #[inline]
     pub(crate) fn clear_blend_and_affine(&mut self) {
         self.blend_pipelines.clear();
@@ -771,6 +769,7 @@ pub struct Target {
     pub encode_sync: std::sync::Arc<encode::TargetEncodeSync>,
     pub skip_render: bool,
     pub mips_valid: std::sync::atomic::AtomicBool,
+    pub child_mip_degraded: std::sync::atomic::AtomicBool,
     pub composite_mip0: Option<rune_gpu::BindGroup>,
     /// Test-only: the outline texture's height the base bind group was made against.
     #[cfg(any(test, feature = "test-hooks"))]
@@ -963,7 +962,7 @@ impl LayersPrivFxExt for crate::Renderer {
             blur: None, shader: None,
             cache: None, last_used: 0, content_size: [0.0; 2], binding: self.layers.bindings,
             rendered_sig: None, rendered_image_mask: 0, encoded_lost_gen: 0, encoded_error_gen: 0,
-            encode_sync: std::sync::Arc::new(encode::TargetEncodeSync::default()), skip_render: false, mips_valid: std::sync::atomic::AtomicBool::new(false), composite_mip0,
+            encode_sync: std::sync::Arc::new(encode::TargetEncodeSync::default()), skip_render: false, mips_valid: std::sync::atomic::AtomicBool::new(false), child_mip_degraded: std::sync::atomic::AtomicBool::new(false), composite_mip0,
             #[cfg(any(test, feature = "test-hooks"))]
             outline_rows: self.uber.outlines().map_or(0, rune_gpu::Texture::height) }
     }

@@ -403,6 +403,7 @@ pub(super) struct ChildCompositeSpec<'a> {
     pub globals: &'a rune_gpu::Buffer,
     pub proj_buffer: Option<&'a rune_gpu::Buffer>,
     pub sampler: &'a rune_gpu::Sampler,
+    pub mip_sampler: Option<&'a rune_gpu::Sampler>,
     pub layout: &'a rune_gpu::BindGroupLayout,
 }
 
@@ -417,6 +418,7 @@ impl<'a> ChildCompositeSpec<'a> {
         src_slab_slot: u32,
         src_proj: Option<(&'a rune_gpu::Buffer, u64)>,
         sampler: &'a rune_gpu::Sampler,
+        mip_sampler: Option<&'a rune_gpu::Sampler>,
         layout: &'a rune_gpu::BindGroupLayout,
     ) -> Self {
         let used_custom_globals = fade_stops.is_some() && tc.composite_globals.is_some();
@@ -436,6 +438,7 @@ impl<'a> ChildCompositeSpec<'a> {
             globals,
             proj_buffer: src_proj.map(|(b, _)| b),
             sampler,
+            mip_sampler: mip_sampler.filter(|_| tc.texture.mip_level_count() > 1),
             layout,
         }
     }
@@ -458,6 +461,7 @@ pub struct ChildCompositeKey {
     pub globals: rune_gpu::Buffer,
     pub proj_buffer: Option<rune_gpu::Buffer>,
     pub sampler: rune_gpu::Sampler,
+    pub mip_sampler: Option<rune_gpu::Sampler>,
     pub layout: rune_gpu::BindGroupLayout,
 }
 
@@ -475,6 +479,7 @@ impl ChildCompositeKey {
             globals: spec.globals.clone(),
             proj_buffer: spec.proj_buffer.cloned(),
             sampler: spec.sampler.clone(),
+            mip_sampler: spec.mip_sampler.cloned(),
             layout: spec.layout.clone(),
         }
     }
@@ -491,17 +496,33 @@ impl ChildCompositeKey {
             && self.globals == *spec.globals
             && self.proj_buffer.as_ref() == spec.proj_buffer
             && self.sampler == *spec.sampler
+            && self.mip_sampler.as_ref() == spec.mip_sampler
             && self.layout == *spec.layout
     }
 }
 
-/// Cached projection-rebound composite `BindGroup` for one direct isolated child layer
+/// Cached projection-rebound composite `BindGroup`(s) for one direct isolated child layer
 /// overlapping a blurred strip's capture rect.
 pub struct ChildComposite {
     pub child_idx: usize,
     pub key: ChildCompositeKey,
     pub bind_group: rune_gpu::BindGroup,
+    pub bind_group_mip0: Option<rune_gpu::BindGroup>,
     pub(super) used: bool,
+}
+
+impl ChildComposite {
+    /// Returns the full-mip bind group when `target` has `mip_level_count > 1` and `mips_valid`,
+    /// otherwise the mip-0 bind group (matching `layers::filter::composite_bg`).
+    #[inline]
+    pub(crate) fn bind_group_for(&self, target: &super::Target) -> &rune_gpu::BindGroup {
+        super::filter::select_composite_bg(
+            &self.bind_group,
+            self.bind_group_mip0.as_ref(),
+            target.texture.mip_level_count(),
+            &target.mips_valid,
+        )
+    }
 }
 
 #[inline]

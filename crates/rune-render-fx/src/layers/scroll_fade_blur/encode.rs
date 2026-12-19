@@ -306,12 +306,13 @@ impl LayersScrollFadeBlurEncodePrivFxExt for crate::Renderer {
                                 st.src.slab_slot.index(),
                                 fx.slabs.projection_binding(st.src.slab_slot.index()),
                                 &self.image_sampler,
+                                fx.mip_sampler.as_ref(),
                                 &self.bind_layout,
                             );
                             st.child_composites
                                 .iter()
                                 .find(|e| e.child_idx == child_idx && e.key.matches(&spec))
-                                .map(|entry| (t, &entry.bind_group))
+                                .map(|entry| (t, entry.bind_group_for(t)))
                         });
                         if let Some((t, bg)) = child_bg {
                             let blend_mode = if !l.blend_mode.is_normal() {
