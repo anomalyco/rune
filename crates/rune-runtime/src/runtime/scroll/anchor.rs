@@ -69,7 +69,7 @@ struct AnchorWindow {
 impl AnchorWindow {
     #[inline]
     fn drawn_idx(self, j: usize) -> usize {
-        if self.old_s == self.s { j } else { self.old_s + (j - self.s) }
+        super::sticky::shifted_idx(self.old_s, self.s, j)
     }
 }
 
@@ -286,7 +286,7 @@ impl RuntimeCore {
             let child_present = self.tree.is_present(child);
             let has_children = depth_left > 0
                 && !inner_scroller
-                && self.tree.children(child).any(|c| c < win.limit && !(child_present && self.tree.is_exiting(c)));
+                && self.tree.children(child).any(|c| !(win.old_s != win.s && c < win.s) && c < win.limit && !(child_present && self.tree.is_exiting(c)));
             let starts_above = self.paint.drawn[old_child][1] < win.top - 0.5;
 
             if is_virtual {

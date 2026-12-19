@@ -610,10 +610,12 @@ impl RuntimeCore {
             }
             pg.entries.push(PickEntry { rect, node_idx, flags });
         };
-        if order.is_empty() {
+        if !order.is_empty() {
+            for &k in order { push_entry(k as usize); }
+        } else if self.tree.fresh_input_indices().is_some() {
             for i in self.tree.walk_present().chain(self.tree.exiting_slots()) { push_entry(i); }
         } else {
-            for &k in order { push_entry(k as usize); }
+            for i in 0..count { push_entry(i); }
         }
         let (vw, vh) = self.viewport;
         if pg.entries.len() >= GRID_THRESHOLD {

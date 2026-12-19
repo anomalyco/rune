@@ -146,7 +146,7 @@ impl RuntimeCore {
     }
 
     #[doc(hidden)] pub fn build_keep_candidate_shifted(&self, i: usize, s: usize, old_s: usize) -> KeepCandidate {
-        let old_i = old_s + (i - s);
+        let old_i = super::shifted_idx(old_s, s, i);
         KeepCandidate {
             path: self.tree.node(i).path.clone(),
             was: keep_y(&self.paint.drawn, &self.paint.drawn_scale, old_i, old_s),
@@ -159,13 +159,13 @@ impl RuntimeCore {
     }
 
     #[doc(hidden)] pub fn build_keep_shifted(&self, i: usize, s: usize, old_s: usize, fallbacks: Vec<KeepCandidate>) -> Keep {
-        let old_i = old_s + (i - s);
+        let old_i = super::shifted_idx(old_s, s, i);
         let hold = (self.tree.has_sticky && self.scroll.stuck.len() == self.paint.drawn.len())
             .then(|| self.scroll.stuck_header_shifted(&self.tree.nodes, i, s, old_s))
             .flatten()
             .map(|h| Hold {
                 path: self.tree.node(h).path.clone(),
-                inset: keep_y(&self.paint.drawn, &self.paint.drawn_scale, old_s + (h - s), old_s),
+                inset: keep_y(&self.paint.drawn, &self.paint.drawn_scale, super::shifted_idx(old_s, s, h), old_s),
                 just_finished_give: false,
                 just_finished_shut_frames: 0,
             });

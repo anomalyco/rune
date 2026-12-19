@@ -151,13 +151,22 @@ impl RuntimeCore {
         if !nearest {
             return None;
         }
-        let mut ordered: Vec<(usize, usize, [f32; 4])> = self
-            .tree
-            .walk_preorder(scope)
-            .filter(|&j| self.tree.is_present(j) && self.is_text_hit_eligible(j))
-            .enumerate()
-            .filter_map(|(ord, j)| Some((j, ord, self.shown_box(j)?)))
-            .collect();
+        let mut ordered: Vec<(usize, usize, [f32; 4])> = Vec::new();
+        let mut push_ord = |j: usize| {
+            if let Some(r) = self.shown_box(j) {
+                let ord = ordered.len();
+                ordered.push((j, ord, r));
+            }
+        };
+        if self.tree.fresh_input_indices().is_some() {
+            for j in self.tree.walk_preorder(scope) {
+                if self.tree.is_present(j) && self.is_text_hit_eligible(j) { push_ord(j); }
+            }
+        } else {
+            for j in 0..self.tree.nodes.len() {
+                if self.tree.contains_descendant(scope, j) && self.is_text_hit_eligible(j) { push_ord(j); }
+            }
+        }
         if ordered.is_empty() {
             return None;
         }

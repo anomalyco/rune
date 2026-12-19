@@ -167,6 +167,12 @@ use virtual_stack::{virtual_sticky_section, virtual_sticky_stack_inset};
 }
 
 
+/// Maps slot `idx` in a subtree rooted at `s` to its prior slot when shifted to `old_s`.
+#[inline]
+pub(super) fn shifted_idx(old_s: usize, s: usize, idx: usize) -> usize {
+    if old_s == s { idx } else { old_s + (idx - s) }
+}
+
 impl requests::ScrollTables {
     /// Read prior scene targets before this commit applies new frames. A section borrows
     /// only the height it actually lost, never height lost by its siblings or ancestors.
@@ -208,9 +214,8 @@ impl requests::ScrollTables {
         std::iter::successors(Some(i), |&p| nodes[p].parent())
             .take_while(|&p| p != s)
             .find(|&h| {
-                h.checked_sub(s)
-                    .and_then(|d| old_s.checked_add(d))
-                    .and_then(|oh| self.stuck.get(oh))
+                let oh = if old_s == s { Some(h) } else { h.checked_sub(s).and_then(|d| old_s.checked_add(d)) };
+                oh.and_then(|oh| self.stuck.get(oh))
                     .is_some_and(|st| st[1] > 0.0)
                     && self.sticky_y_of(nodes, h).is_some_and(|(edge, ..)| edge == StickyEdge::Top)
             })
