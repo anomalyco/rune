@@ -36,7 +36,7 @@ pub(crate) struct DeferredTextUndo {
     #[cfg(not(target_arch = "wasm32"))]
     prev_text_epoch: u64,
     #[cfg(not(target_arch = "wasm32"))]
-    prev_node_epoch: u64,
+    prev_node_epoch: u32,
     #[cfg(not(target_arch = "wasm32"))]
     prev_leaf_hash: u64,
 }
