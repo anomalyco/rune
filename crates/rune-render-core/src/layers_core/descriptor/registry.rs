@@ -1,5 +1,6 @@
-//! Per-encoder descriptor guard registry with inline-first storage and overflow `Vec` recycling.
+//! Per-encoder descriptor guard registry with inline-first storage and overflow `VecDeque` recycling.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -79,17 +80,17 @@ impl ParkedGuard {
 
 /// Inline-first container for an encoder's parked descriptor guards: stores up to 2 guards
 /// inline (covering the steady-state `Outstanding` + optional `BatchGuard` path with zero heap
-/// allocations) and spills larger batches into a recycled overflow `Vec`.
+/// allocations) and spills larger batches into a recycled overflow `VecDeque`.
 #[derive(Default)]
 pub struct ParkedGuards {
     inline: [Option<ParkedGuard>; 2],
-    overflow: Vec<ParkedGuard>,
+    overflow: VecDeque<ParkedGuard>,
 }
 
 impl ParkedGuards {
     #[inline]
     fn single(guard: ParkedGuard) -> Self {
-        Self { inline: [Some(guard), None], overflow: Vec::new() }
+        Self { inline: [Some(guard), None], overflow: VecDeque::new() }
     }
 
     #[inline]
@@ -98,7 +99,7 @@ impl ParkedGuards {
     }
 
     #[inline]
-    fn push(&mut self, guard: ParkedGuard, spare: &mut Vec<Vec<ParkedGuard>>) {
+    fn push(&mut self, guard: ParkedGuard, spare: &mut Vec<VecDeque<ParkedGuard>>) {
         if self.inline[0].is_none() {
             self.inline[0] = Some(guard);
             return;
@@ -112,7 +113,7 @@ impl ParkedGuards {
         {
             self.overflow = buf;
         }
-        self.overflow.push(guard);
+        self.overflow.push_back(guard);
     }
 
     #[inline]
@@ -124,11 +125,11 @@ impl ParkedGuards {
         if self.inline[0].is_none() {
             self.inline[0] = self.inline[1].take();
         }
-        if self.inline[0].is_none() && !self.overflow.is_empty() {
-            self.inline[0] = Some(self.overflow.remove(0));
+        if self.inline[0].is_none() {
+            self.inline[0] = self.overflow.pop_front();
         }
-        if self.inline[1].is_none() && !self.overflow.is_empty() {
-            self.inline[1] = Some(self.overflow.remove(0));
+        if self.inline[1].is_none() {
+            self.inline[1] = self.overflow.pop_front();
         }
     }
 
@@ -161,7 +162,7 @@ impl ParkedGuards {
     }
 
     #[inline]
-    pub fn into_overflow(self) -> Vec<ParkedGuard> {
+    pub fn into_overflow(self) -> VecDeque<ParkedGuard> {
         self.overflow
     }
 
@@ -174,7 +175,7 @@ impl ParkedGuards {
 
 pub struct ParkedGuardsIter {
     inline: std::array::IntoIter<Option<ParkedGuard>, 2>,
-    overflow: std::vec::IntoIter<ParkedGuard>,
+    overflow: std::collections::vec_deque::IntoIter<ParkedGuard>,
 }
 
 impl Iterator for ParkedGuardsIter {
@@ -206,7 +207,7 @@ impl IntoIterator for ParkedGuards {
 /// drop settles them immediately on unwind or abandonment).
 pub struct TrackedDescriptorRegistry<K> {
     entries: Vec<(K, EntryKind, ParkedGuards)>,
-    spare_overflow: Vec<Vec<ParkedGuard>>,
+    spare_overflow: Vec<VecDeque<ParkedGuard>>,
 }
 
 impl<K> Default for TrackedDescriptorRegistry<K> {
@@ -221,7 +222,7 @@ impl<K: Eq> TrackedDescriptorRegistry<K> {
     const MAX_RECYCLED_CAP: usize = 64;
 
     #[inline]
-    pub fn recycle_overflow(&mut self, mut buf: Vec<ParkedGuard>) {
+    pub fn recycle_overflow(&mut self, mut buf: VecDeque<ParkedGuard>) {
         buf.clear();
         if buf.capacity() > 0
             && buf.capacity() <= Self::MAX_RECYCLED_CAP
@@ -396,3 +397,7 @@ pub fn drop_tracked_encoder(
         reg.recycle_overflow(guards.into_overflow());
     }
 }
+
+#[cfg(test)]
+#[path = "registry_tests.rs"]
+mod tests;

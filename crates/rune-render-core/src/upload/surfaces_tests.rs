@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use rune_core::Blend;
 use rune_image::place::{ImportResidency, SurfaceDraw, SurfaceFit, SurfaceRevision};
 
-use super::changed_surfaces_in_plain_scopes;
+use super::{INLINE_SURFACE_SCOPES, changed_surfaces_in_plain_scopes, compute_surface_scopes};
 use crate::surface_hooks::{
     HostedSurface, SurfaceBackendHooks, SurfaceBuildingBackend, SurfaceDrawList,
     SurfaceImporterBackend, SurfaceRendererBackend, register_surface_backend_hooks,
@@ -289,6 +289,79 @@ fn changed_surfaces_in_plain_scopes_accepts_root_and_plain_layers_and_rejects_bl
 
     let turn_scene = [turned_open, child, close];
     assert!(!changed_surfaces_in_plain_scopes(&turn_scene, &[1]));
+}
+
+#[test]
+fn compute_surface_scopes_handles_inline_spilled_unsorted_and_invalid_inputs() {
+    let plain_open = Instance::begin_layer(
+        [0.0, 0.0, 64.0, 64.0],
+        [0.0, 0.0, 64.0, 64.0],
+        LayerSpec {
+            opacity: 0.8,
+            ..LayerSpec::default()
+        },
+    );
+    let blur_open = Instance::begin_layer(
+        [0.0, 0.0, 64.0, 64.0],
+        [0.0, 0.0, 64.0, 64.0],
+        LayerSpec {
+            opacity: 0.8,
+            blur: 6.0,
+            ..LayerSpec::default()
+        },
+    );
+    let close = Instance::end_layer();
+    let rect = plain_rect([4.0, 4.0, 16.0, 16.0], [1.0; 4]);
+
+    let empty = compute_surface_scopes(&[rect], &[]).expect("empty befores");
+    assert!(empty.is_empty() && !empty.spilled());
+    assert_eq!(compute_surface_scopes(&[rect], &[2]), None);
+    assert_eq!(compute_surface_scopes(&[plain_open, rect], &[1]), None);
+    assert_eq!(compute_surface_scopes(&[close, rect], &[0]), None);
+
+    // Nested plain -> blur -> plain -> rect -> close -> close -> close (len = 7).
+    let scene = [plain_open, blur_open, plain_open, rect, close, close, close];
+    let befores = [7, 3, 1, 2, 0, 3, 6, 4];
+    let scopes = compute_surface_scopes(&scene, &befores).expect("inline scopes");
+    assert!(!scopes.spilled());
+    assert_eq!(scopes[0], (0, true));
+    assert_eq!(scopes[4], (0, true));
+    assert_ne!(scopes[2].0, 0);
+    assert!(scopes[2].1);
+    assert_ne!(scopes[3].0, 0);
+    assert!(!scopes[3].1);
+    assert_ne!(scopes[1].0, 0);
+    assert!(!scopes[1].1);
+    assert_eq!(scopes[1], scopes[5]);
+    assert_eq!(scopes[1], scopes[7]);
+    assert_eq!(scopes[2], scopes[6]);
+    assert_ne!(scopes[2].0, scopes[3].0);
+    assert_ne!(scopes[3].0, scopes[1].0);
+
+    // Spill both surface order/output and enclosing layer stack past inline capacity.
+    let depth = INLINE_SURFACE_SCOPES + 4;
+    let mut deep = Vec::with_capacity(depth * 2 + 1);
+    for i in 0..depth {
+        deep.push(if i == INLINE_SURFACE_SCOPES { blur_open } else { plain_open });
+    }
+    deep.push(rect);
+    for _ in 0..depth {
+        deep.push(close);
+    }
+    let end = deep.len() as u32;
+    let deep_befores: Vec<u32> = (0..=depth as u32).rev().chain([end]).collect();
+    let deep_scopes = compute_surface_scopes(&deep, &deep_befores).expect("spilled scopes");
+    assert!(deep_scopes.spilled());
+    assert_eq!(deep_scopes.len(), deep_befores.len());
+    for (&anchor, &(sig, plain)) in deep_befores.iter().zip(deep_scopes.iter()) {
+        let d = if anchor == end { 0 } else { anchor as usize };
+        if d == 0 {
+            assert_eq!((sig, plain), (0, true));
+        } else {
+            assert_ne!(sig, 0);
+            assert_eq!(plain, d <= INLINE_SURFACE_SCOPES);
+        }
+    }
 }
 
 // Single test exercises the process-wide `OnceLock` registry so parallel unit tests never race on
