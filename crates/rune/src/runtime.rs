@@ -2909,6 +2909,8 @@ pub mod paint {
             pub use rune_runtime_paint::runtime::paint::keep::scan::*;
             #[path = "paint/keep_scan_tests.rs"]
             mod tests;
+            #[path = "paint/keep_scan_clean_spans_tests.rs"]
+            mod clean_spans_tests;
             #[doc(hidden)]
             #[path = "."]
             pub mod upload_prefix {

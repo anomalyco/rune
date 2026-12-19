@@ -84,7 +84,100 @@ use crate::runtime::paint::retained::keep::prev_paint_slices;
     assert!(k.recs[hi..].iter().all(|r| r.inst(&k.rec_extras).iter().all(|&v| v as usize <= start)), "paint keep: a record past {hi} follows layer {owner}'s marker");
 }
 
+/// Returns `true` when every non-empty `ReusedSpan` has a non-overflowing
+/// `[new_start, new_start + len)` interval in monotone non-overlapping order.
+/// Zero-length spans are skipped.
+#[inline]
+pub(super) fn reused_spans_ordered_disjoint(
+    reused: &[crate::runtime::memo_reuse::ReusedSpan],
+) -> bool {
+    let mut prev_end = 0usize;
+    for rs in reused {
+        if rs.len == 0 {
+            continue;
+        }
+        let Some(rs_end) = rs.new_start.checked_add(rs.len) else {
+            return false;
+        };
+        if rs.new_start < prev_end {
+            return false;
+        }
+        prev_end = rs_end;
+    }
+    true
+}
+
+/// Returns `true` when non-empty `[cs_start, cs_end)` is completely covered by a strictly
+/// contiguous run of eligible in-place (`same_path`, `moved`, `new_start == old_start`)
+/// `ReusedSpan`s starting at or after `*ri`, and the immediately following entry (when non-empty)
+/// starts at or after the covered end without overflow.
+///
+/// Empty or inverted intervals (`cs_start >= cs_end`) return `false` without advancing `*ri`.
+/// Callers scanning multiple intervals or needing rejection of non-adjacent unsorted, overlapping,
+/// or overflowing spans (including behind intervening zero-length spans) should validate `reused`
+/// once with `reused_spans_ordered_disjoint` before the loop so total work stays
+/// `O(skip_spans.len() + reused.len())`. Advances `*ri` past spans ending at or before `cs_start`
+/// and leaves `*ri` on the last span inspected so later intervals starting inside the same span or
+/// after a rejected span continue in linear time. Zero-length spans are skipped; holes, overlaps,
+/// `!same_path`, `!moved`, shifted spans (`new_start != old_start`), and overflowing endpoints
+/// return `false`.
+#[inline]
+pub(super) fn covered_by_in_place_reused(
+    reused: &[crate::runtime::memo_reuse::ReusedSpan],
+    ri: &mut usize,
+    cs_start: usize,
+    cs_end: usize,
+) -> bool {
+    if cs_start >= cs_end {
+        return false;
+    }
+    while *ri < reused.len()
+        && reused[*ri]
+            .new_start
+            .checked_add(reused[*ri].len)
+            .is_some_and(|end| end <= cs_start)
+    {
+        *ri += 1;
+    }
+    let mut covered = cs_start;
+    while covered < cs_end {
+        let Some(rs) = reused.get(*ri) else {
+            return false;
+        };
+        if rs.len == 0 {
+            *ri += 1;
+            continue;
+        }
+        let Some(rs_end) = rs.new_start.checked_add(rs.len) else {
+            return false;
+        };
+        if !rs.same_path
+            || !rs.moved
+            || rs.new_start != rs.old_start
+            || rs.new_start > covered
+            || (covered > cs_start && rs.new_start != covered)
+        {
+            return false;
+        }
+        covered = rs_end;
+        if covered < cs_end {
+            *ri += 1;
+        }
+    }
+    reused.get(*ri + 1).is_none_or(|next| {
+        next.len == 0
+            || (next.new_start >= covered && next.new_start.checked_add(next.len).is_some())
+    })
+}
+
 impl PaintKeep {
+    /// Tests: returns the same-topology clean intervals accepted by `note_same_id_topo`.
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[inline]
+    #[doc(hidden)] pub fn same_topo_clean_spans(&self) -> &[(u32, u32)] {
+        &self.same_topo.clean_spans
+    }
+
     #[inline]
     #[doc(hidden)] pub fn is_recording(&self) -> bool {
         self.recording
