@@ -67,7 +67,7 @@ pub(super) struct PortalSession {
     portal_owner: String,
     session_path: ObjectPath,
     closed_sub: SubscriptionId,
-    owner_sub: Option<SubscriptionId>,
+    owner_sub: SubscriptionId,
     node_id: u32,
     remotely_closed: bool,
 }
@@ -110,9 +110,7 @@ impl PortalSession {
 impl Drop for PortalSession {
     fn drop(&mut self) {
         self.conn.unsubscribe(self.closed_sub);
-        if let Some(sub) = self.owner_sub.take() {
-            self.conn.unsubscribe(sub);
-        }
+        self.conn.unsubscribe(self.owner_sub);
         if !self.remotely_closed {
             close_handle(
                 &self.conn,
@@ -157,7 +155,7 @@ struct SessionWatch<'a> {
 struct PortalCtx<'a> {
     conn: &'a Connection,
     owner: &'a str,
-    owner_sub: Option<SubscriptionId>,
+    owner_sub: SubscriptionId,
     cancel: &'a CancelToken,
 }
 
@@ -347,17 +345,13 @@ fn resolve_portal_owner(
     Ok(owner)
 }
 
-fn subscribe_optional_owner(conn: &Connection) -> Result<Option<SubGuard<'_>>, PortalErr> {
+fn subscribe_owner(conn: &Connection) -> Result<SubGuard<'_>, ScreenCaptureError> {
     match conn.subscribe(owner_watch_rule(), RPC_TIMEOUT) {
-        Ok(sub) => Ok(Some(SubGuard::new(conn, sub))),
-        Err(err) if err.is_disconnect() => Err(PortalErr::Disconnected(disconnected_error())),
-        Err(err)
-            if err.error_name() == Some(fdo::ERR_ACCESS_DENIED)
-                || err.error_name().is_some_and(is_unavailable_error_name) =>
-        {
-            Ok(None)
-        }
-        Err(err) => Err(PortalErr::Capture(map_dbus_err(err))),
+        Ok(sub) => Ok(SubGuard::new(conn, sub)),
+        Err(err) if err.is_disconnect() => Err(disconnected_error()),
+        Err(err) => Err(ScreenCaptureError::Backend(format!(
+            "failed to subscribe to screen cast portal owner changes: {err}"
+        ))),
     }
 }
 
@@ -380,10 +374,7 @@ fn next_matching_signal(
     None
 }
 
-fn drain_owner_lost(conn: &Connection, owner_sub: Option<SubscriptionId>, owner: &str) -> bool {
-    let Some(owner_sub) = owner_sub else {
-        return false;
-    };
+fn drain_owner_lost(conn: &Connection, owner_sub: SubscriptionId, owner: &str) -> bool {
     while let Some(msg) = conn.try_next_signal(owner_sub) {
         if let Ok((name, old_owner, new_owner)) = msg.decode_body::<(String, String, String)>()
             && portal_owner_lost(
@@ -668,13 +659,12 @@ pub(super) fn open(
 
     // Subscribe to `NameOwnerChanged` before resolving the portal's unique owner so an exit or
     // ownership transfer immediately after `GetNameOwner` is never missed.
-    let mut owner_guard = subscribe_optional_owner(&conn).map_err(PortalErr::into_capture)?;
-    let owner_sub = owner_guard.as_ref().map(SubGuard::id);
+    let mut owner_guard = subscribe_owner(&conn)?;
     let portal_owner = resolve_portal_owner(&conn, cancel)?;
     let ctx = PortalCtx {
         conn: &conn,
         owner: &portal_owner,
-        owner_sub,
+        owner_sub: owner_guard.id(),
         cancel,
     };
     if ctx.drain_owner_lost() {
@@ -777,7 +767,7 @@ pub(super) fn open(
         })?;
 
     let closed_sub = closed_guard.take();
-    let owner_sub = owner_guard.as_mut().map(SubGuard::take);
+    let owner_sub = owner_guard.take();
     drop(owner_guard);
     drop(closed_guard);
     session_guard.disarm();
