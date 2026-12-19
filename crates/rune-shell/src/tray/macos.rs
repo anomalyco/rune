@@ -9,7 +9,8 @@
 //! `TrayEvent::FilesDropped` per accepted local file drop without activating the app.
 //! `Tray::new` must run on the main thread; `set_menu`, `set_tooltip`, `set_accessibility_label`,
 //! `set_icon`, `set_icon_name`, `set_title`, `set_highlighted`, `rect` and `Drop` may be
-//! called from any thread (AppKit calls dispatch to the main queue when off the main thread).
+//! called from any thread (`set_menu` schedules onto the main run loop in `kCFRunLoopCommonModes`
+//! so open menus reconcile in place while tracking; other setters dispatch to the main queue).
 
 #![allow(unsafe_code)]
 
@@ -45,7 +46,7 @@ use rune_objc::{
 #[doc(hidden)] pub mod status_item;
 #[cfg(any(test, feature = "test-hooks"))]
 #[allow(unused_imports)] use menu::make_image;
-use menu::{MenuTarget, build_menu, clear_menu_targets, populate_menu};
+use menu::{MenuTarget, build_menu, clear_menu_targets, populate_menu, reconcile_menu};
 #[doc(hidden)] pub use native_handle::Native;
 #[cfg(any(test, feature = "test-hooks"))]
 #[allow(unused_imports)] use registry::{remove_all_on_main, remove_item};
@@ -55,6 +56,7 @@ use registry::{ITEMS, LiveItem, apply_menu, live_entry, reapply_highlight, refre
 
 #[cfg(any(test, feature = "test-hooks"))]
 #[allow(unused_imports)] use super::TrayError;
+use super::menu_diff::{MenuNode, snapshot_menu};
 use super::{Handler, MacClickAction, TrayEvent, TrayIcon, TrayItem, TraySpec, classify_mac_click};
 
 #[doc(hidden)] pub const DEFAULT_BAR_THICKNESS: f64 = 22.0;
@@ -67,6 +69,7 @@ use super::{Handler, MacClickAction, TrayEvent, TrayIcon, TrayItem, TraySpec, cl
     #[doc(hidden)] pub icon: TrayIcon,
     #[doc(hidden)] pub thickness: f64,
     #[doc(hidden)] pub menu: Vec<TrayItem>,
+    #[doc(hidden)] pub menu_open: bool,
     #[doc(hidden)] pub menu_on_primary_click: bool,
     #[doc(hidden)] pub accept_file_drops: bool,
     #[doc(hidden)] pub rect: Option<[i32; 4]>,
@@ -83,6 +86,7 @@ impl Model {
             icon: spec.icon,
             thickness,
             menu: spec.menu,
+            menu_open: false,
             menu_on_primary_click: spec.menu_on_primary_click,
             accept_file_drops: spec.accept_file_drops,
             rect: None,
@@ -93,13 +97,30 @@ impl Model {
 
 #[doc(hidden)] pub static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Retained `NSMenu`, its action target (when populated), and the snapshot it was last built or
+/// reconciled from.
+#[doc(hidden)] pub struct LiveMenu {
+    #[doc(hidden)] pub menu: Retained<NSMenu>,
+    #[doc(hidden)] pub target: Option<Retained<MenuTarget>>,
+    #[doc(hidden)] pub nodes: Vec<MenuNode>,
+}
+
+impl LiveMenu {
+    #[doc(hidden)] pub fn empty(menu: Retained<NSMenu>) -> Self {
+        Self { menu, target: None, nodes: Vec::new() }
+    }
+}
+
 #[doc(hidden)] pub struct ButtonIvars {
     #[doc(hidden)] pub id: u64,
     #[doc(hidden)] pub model: Arc<Mutex<Model>>,
     #[doc(hidden)] pub on_event: Handler,
     #[doc(hidden)] pub showing_menu: Cell<bool>,
-    #[doc(hidden)] pub last_menu: RefCell<Option<(Retained<NSMenu>, Retained<MenuTarget>)>>,
-    #[doc(hidden)] pub attached_menu: RefCell<Option<(Retained<NSMenu>, Option<Retained<MenuTarget>>)>>,
+    #[doc(hidden)] pub popup_open: Cell<bool>,
+    #[doc(hidden)] pub attached_open: Cell<bool>,
+    #[doc(hidden)] pub refilling_attached: Cell<bool>,
+    #[doc(hidden)] pub last_menu: RefCell<Option<LiveMenu>>,
+    #[doc(hidden)] pub attached_menu: RefCell<Option<LiveMenu>>,
 }
 
 #[repr(C)]
@@ -129,6 +150,10 @@ impl ButtonTarget {
             }
             // SAFETY: function pointer signatures match their Objective-C selector encodings.
             unsafe {
+                let will_open = mem::transmute::<
+                    unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject),
+                    Imp,
+                >(button_menu_will_open);
                 let needs_update = mem::transmute::<
                     unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject),
                     Imp,
@@ -144,6 +169,7 @@ impl ButtonTarget {
                 let dealloc = mem::transmute::<unsafe extern "C-unwind" fn(*mut AnyObject, Sel), Imp>(
                     button_dealloc,
                 );
+                assert!(builder.add_method(sel!(menuWillOpen:), will_open, c"v@:@"));
                 assert!(builder.add_method(sel!(menuNeedsUpdate:), needs_update, c"v@:@"));
                 assert!(builder.add_method(sel!(menuDidClose:), did_close, c"v@:@"));
                 assert!(builder.add_method(sel!(runeTrayClick:), click, c"v@:@"));
@@ -209,17 +235,34 @@ impl ButtonTarget {
     target.refill_attached_menu(menu);
 }
 
+// SAFETY: Registered as `menuWillOpen:` (`v@:@`) on `RuneTrayButtonTarget`; AppKit passes a live
+// receiver and `NSMenu *` on the main thread.
+#[doc(hidden)] pub unsafe extern "C-unwind" fn button_menu_will_open(
+    this: *mut AnyObject,
+    _cmd: Sel,
+    menu: *mut AnyObject,
+) {
+    if this.is_null() || menu.is_null() || !NSThread::is_main_thread() {
+        return;
+    }
+    // SAFETY: AppKit invokes `menuWillOpen:` on a live `RuneTrayButtonTarget` and `NSMenu` on main.
+    let (target, menu) = unsafe { (&*this.cast::<ButtonTarget>(), &*menu.cast::<NSMenu>()) };
+    target.handle_menu_will_open(menu);
+}
+
+// SAFETY: Registered as `menuDidClose:` (`v@:@`) on `RuneTrayButtonTarget`; AppKit passes a live
+// receiver and `NSMenu *` (only compared by pointer identity) on the main thread.
 #[doc(hidden)] pub unsafe extern "C-unwind" fn button_menu_did_close(
     this: *mut AnyObject,
     _cmd: Sel,
-    _menu: *mut AnyObject,
+    menu: *mut AnyObject,
 ) {
     if this.is_null() {
         return;
     }
     // SAFETY: AppKit invokes `menuDidClose:` on a live `RuneTrayButtonTarget` on main.
     let target = unsafe { &*this.cast::<ButtonTarget>() };
-    target.handle_menu_did_close();
+    target.handle_menu_did_close(menu.cast::<NSMenu>().cast_const());
 }
 
 #[doc(hidden)] pub unsafe extern "C-unwind" fn button_click(
@@ -258,6 +301,88 @@ impl Drop for ShowingMenuGuard<'_> {
     }
 }
 
+struct PopupOpenGuard<'a> {
+    ivars: &'a ButtonIvars,
+    model: &'a Arc<Mutex<Model>>,
+}
+
+impl Drop for PopupOpenGuard<'_> {
+    fn drop(&mut self) {
+        self.ivars.popup_open.set(false);
+        sync_model_menu_open(self.model, self.ivars);
+    }
+}
+
+#[doc(hidden)] pub fn sync_model_menu_open(model: &Arc<Mutex<Model>>, ivars: &ButtonIvars) {
+    let open = ivars.popup_open.get() || ivars.attached_open.get();
+    model.lock().unwrap_or_else(|e| e.into_inner()).menu_open = open;
+}
+
+/// Reconciles the `NSMenu` stored in `slot` against `items` without holding the `RefCell` borrow
+/// across any AppKit call or dropping any `MenuTarget` while borrowed.
+#[doc(hidden)] pub fn reconcile_slot(
+    slot: &RefCell<Option<LiveMenu>>,
+    items: &[TrayItem],
+    on_event: &Handler,
+) {
+    let taken = {
+        let mut guard = slot.borrow_mut();
+        guard
+            .as_mut()
+            .map(|live| (live.menu.clone(), live.target.clone(), mem::take(&mut live.nodes)))
+    };
+    let Some((menu, target, old_nodes)) = taken else {
+        return;
+    };
+    let (new_target, new_nodes) = match target {
+        Some(existing) => {
+            let nodes = reconcile_menu(&menu, &old_nodes, items, &existing);
+            (Some(existing), nodes)
+        }
+        None if items.is_empty() => {
+            if menu.number_of_items() > 0 {
+                clear_menu_targets(&menu);
+                menu.remove_all_items();
+            }
+            (None, Vec::new())
+        }
+        None => {
+            clear_menu_targets(&menu);
+            menu.remove_all_items();
+            let created = populate_menu(&menu, items, on_event.clone());
+            (Some(created), snapshot_menu(items))
+        }
+    };
+    let mut discard_target = None;
+    let mut still_present = false;
+    {
+        let mut guard = slot.borrow_mut();
+        if let Some(live) = guard.as_mut()
+            && ptr::eq(live.menu.as_ptr(), menu.as_ptr())
+        {
+            still_present = true;
+            if let Some(next_target) = new_target {
+                let same = live
+                    .target
+                    .as_ref()
+                    .is_some_and(|cur| ptr::eq(cur.as_ptr(), next_target.as_ptr()));
+                discard_target = if same {
+                    Some(next_target)
+                } else {
+                    live.target.replace(next_target)
+                };
+            }
+            live.nodes = new_nodes;
+        } else {
+            discard_target = new_target;
+        }
+    }
+    if !still_present {
+        clear_menu_targets(&menu);
+    }
+    drop(discard_target);
+}
+
 impl ButtonTarget {
     #[doc(hidden)] pub fn handle_click(&self, action: MacClickAction) {
         // The button's target doesn't retain this; `ITEMS` does, and a callback that drops the
@@ -278,20 +403,38 @@ impl ButtonTarget {
                 ivars.showing_menu.set(true);
                 let _guard = ShowingMenuGuard(&ivars.showing_menu);
                 dispatch_event(&on_event, TrayEvent::MenuOpened);
-                let items = model.lock().unwrap_or_else(|e| e.into_inner()).menu.clone();
+                let items = {
+                    let mut m = model.lock().unwrap_or_else(|e| e.into_inner());
+                    if !m.menu.is_empty() {
+                        m.menu_open = true;
+                    }
+                    m.menu.clone()
+                };
+                let popup_guard = PopupOpenGuard { ivars, model: &model };
                 if !items.is_empty()
                     && let Some((host, _)) = live_entry(id)
                 {
                     let (menu, menu_target) = build_menu(&items, on_event.clone());
-                    let previous =
-                        ivars.last_menu.borrow_mut().replace((menu.clone(), menu_target));
-                    if let Some((old_menu, _)) = previous {
-                        clear_menu_targets(&old_menu);
+                    let nodes = snapshot_menu(&items);
+                    let previous = ivars.last_menu.borrow_mut().replace(LiveMenu {
+                        menu: menu.clone(),
+                        target: Some(menu_target),
+                        nodes,
+                    });
+                    if let Some(old) = previous {
+                        clear_menu_targets(&old.menu);
+                    }
+                    ivars.popup_open.set(true);
+                    let latest = model.lock().unwrap_or_else(|e| e.into_inner()).menu.clone();
+                    if latest != items {
+                        reconcile_slot(&ivars.last_menu, &latest, &on_event);
                     }
                     host.pop_up_menu(&menu);
+                    drop(popup_guard);
                     // `pop_up_menu` clears `NSStatusItem.menu` after tracking; restore any
                     // attached menu that `set_menu` installed during `MenuOpened` or a pick.
-                    let attached = ivars.attached_menu.borrow().as_ref().map(|(m, _)| m.clone());
+                    let attached =
+                        ivars.attached_menu.borrow().as_ref().map(|live| live.menu.clone());
                     if let Some(attached) = attached
                         && let Some((host, _)) = live_entry(id)
                     {
@@ -308,6 +451,29 @@ impl ButtonTarget {
         }
     }
 
+    #[doc(hidden)] pub fn handle_menu_will_open(&self, menu: &NSMenu) {
+        let _keep = self.retain();
+        let ivars = self.ivars();
+        let is_attached = ivars
+            .attached_menu
+            .borrow()
+            .as_ref()
+            .is_some_and(|live| ptr::eq(live.menu.as_ptr(), menu.as_ptr()));
+        if !is_attached {
+            return;
+        }
+        ivars.attached_open.set(true);
+        let items = {
+            let mut m = ivars.model.lock().unwrap_or_else(|e| e.into_inner());
+            m.menu_open = true;
+            m.menu.clone()
+        };
+        if !ivars.refilling_attached.get() {
+            let on_event = ivars.on_event.clone();
+            reconcile_slot(&ivars.attached_menu, &items, &on_event);
+        }
+    }
+
     #[doc(hidden)] pub fn refill_attached_menu(&self, menu: &NSMenu) {
         let _keep = self.retain();
         let ivars = self.ivars();
@@ -319,7 +485,7 @@ impl ButtonTarget {
                 .attached_menu
                 .borrow()
                 .as_ref()
-                .is_some_and(|(attached, _)| ptr::eq(attached.as_ptr(), menu.as_ptr()))
+                .is_some_and(|live| ptr::eq(live.menu.as_ptr(), menu.as_ptr()))
         };
         if !is_attached() {
             return;
@@ -327,31 +493,75 @@ impl ButtonTarget {
         let _ = refresh_rect(ivars.id);
         ivars.showing_menu.set(true);
         let _guard = ShowingMenuGuard(&ivars.showing_menu);
+        ivars.refilling_attached.set(true);
+        let _refilling = ShowingMenuGuard(&ivars.refilling_attached);
         let on_event = ivars.on_event.clone();
         dispatch_event(&on_event, TrayEvent::MenuOpened);
-        clear_menu_targets(menu);
-        menu.remove_all_items();
         if !is_attached() {
+            clear_menu_targets(menu);
+            menu.remove_all_items();
             return;
         }
         let items = ivars.model.lock().unwrap_or_else(|e| e.into_inner()).menu.clone();
+        if ivars.attached_open.get() {
+            reconcile_slot(&ivars.attached_menu, &items, &on_event);
+            return;
+        }
+        clear_menu_targets(menu);
+        menu.remove_all_items();
+        let mut stale_target = None;
+        {
+            let mut slot = ivars.attached_menu.borrow_mut();
+            if let Some(live) = slot.as_mut()
+                && ptr::eq(live.menu.as_ptr(), menu.as_ptr())
+            {
+                stale_target = live.target.take();
+                live.nodes.clear();
+            }
+        }
+        drop(stale_target);
         if items.is_empty() {
             return;
         }
-        let mut menu_target = Some(populate_menu(menu, &items, on_event));
+        let menu_target = populate_menu(menu, &items, on_event);
+        let new_nodes = snapshot_menu(&items);
+        let mut discard_target = None;
+        let mut still_attached = false;
         {
             let mut slot = ivars.attached_menu.borrow_mut();
-            if let Some((_, target_slot)) = slot.as_mut() {
-                std::mem::swap(target_slot, &mut menu_target);
+            if let Some(live) = slot.as_mut()
+                && ptr::eq(live.menu.as_ptr(), menu.as_ptr())
+            {
+                still_attached = true;
+                discard_target = live.target.replace(menu_target);
+                live.nodes = new_nodes;
+            } else {
+                discard_target = Some(menu_target);
             }
         }
-        drop(menu_target);
+        if !still_attached {
+            clear_menu_targets(menu);
+        }
+        drop(discard_target);
     }
 
-    #[doc(hidden)] pub fn handle_menu_did_close(&self) {
+    #[doc(hidden)] pub fn handle_menu_did_close(&self, menu: *const NSMenu) {
         let _keep = self.retain();
         let ivars = self.ivars();
-        let highlighted = ivars.model.lock().unwrap_or_else(|e| e.into_inner()).highlighted;
+        let matches_attached = !menu.is_null()
+            && ivars
+                .attached_menu
+                .borrow()
+                .as_ref()
+                .is_some_and(|live| ptr::eq(live.menu.as_ptr().cast_const(), menu));
+        let highlighted = {
+            let mut m = ivars.model.lock().unwrap_or_else(|e| e.into_inner());
+            if matches_attached {
+                ivars.attached_open.set(false);
+                m.menu_open = ivars.popup_open.get();
+            }
+            m.highlighted
+        };
         let id = ivars.id;
         if highlighted && let Some((host, _)) = live_entry(id) {
             host.on_main(Box::new(move || reapply_highlight(id)));
@@ -394,6 +604,9 @@ impl ButtonTarget {
         model,
         on_event,
         showing_menu: Cell::new(false),
+        popup_open: Cell::new(false),
+        attached_open: Cell::new(false),
+        refilling_attached: Cell::new(false),
         last_menu: RefCell::new(None),
         attached_menu: RefCell::new(None),
     })

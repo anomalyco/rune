@@ -64,6 +64,9 @@ use crate::Shortcut;
 #[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
 #[path = "tray/file_drop.rs"]
 #[doc(hidden)] pub mod file_drop;
+#[cfg(any(target_os = "macos", test, feature = "test-hooks"))]
+#[path = "tray/menu_diff.rs"]
+#[doc(hidden)] pub mod menu_diff;
 
 #[doc(hidden)] pub mod handle;
 #[doc(hidden)] pub mod item;

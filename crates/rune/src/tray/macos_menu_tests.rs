@@ -1,10 +1,19 @@
+use std::cell::RefCell;
+use std::ptr;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use rune_objc::app_kit::{NSEventModifierFlags, NSMenu, NSMenuItem};
+use rune_objc::app_kit::{NSEventModifierFlags, NSImage, NSMenu, NSMenuItem};
 use rune_objc::{AnyObject, BOOL, Retained, Sel, from_objc_bool, msg_send};
 
-use super::super::super::{MAX_SUBMENU_DEPTH, TrayEvent, TrayItem};
-use super::{build_menu, clear_menu_targets};
+use super::super::super::menu_diff::snapshot_menu;
+use super::super::super::{MAX_SUBMENU_DEPTH, MacClickAction, TrayEvent, TrayIcon, TrayItem, TraySpec};
+use super::super::{
+    DEFAULT_BAR_THICKNESS, Model, NEXT_ID, Native, StatusItemHost, alloc_button_target,
+    install_native,
+};
+use super::{build_menu, clear_menu_targets, make_image, reconcile_menu};
 use crate::{KeyPlatform, Shortcut};
 
 fn mac_shortcut(accel: &str) -> Shortcut {
@@ -191,7 +200,274 @@ fn macos_submenu_depth_is_bounded_at_max_submenu_depth_on_main(_mtm: crate::test
     clear_menu_targets(&menu);
 }
 
+fn item_has_no_target(item: &NSMenuItem) -> bool {
+    // SAFETY: main-thread `NSMenuItem`; `-target` and `-action` return nullable pointer/SEL.
+    let (target, action): (*mut AnyObject, Option<Sel>) =
+        unsafe { (msg_send![item, target], msg_send![item, action]) };
+    target.is_null() && action.is_none()
+}
+
+#[test]
+fn reconcile_menu_updates_in_place_replaces_kinds_and_empties_cleanly() {
+    crate::testing::on_main();
+}
+
+fn reconcile_menu_updates_in_place_replaces_kinds_and_empties_cleanly_on_main(
+    _mtm: crate::testing::MainThreadMarker,
+) {
+    let events: Arc<Mutex<Vec<TrayEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = events.clone();
+    let initial = vec![
+        TrayItem::action("prog", "Progress 0%").key_equivalent(mac_shortcut("mod+p")),
+        TrayItem::check("mute", "Mute", false),
+        TrayItem::Separator,
+        TrayItem::submenu("More", vec![TrayItem::action("a", "Alpha")]),
+        TrayItem::action("quit", "Quit"),
+    ];
+    let (menu, target) = build_menu(&initial, Arc::new(move |ev| sink.lock().unwrap().push(ev)));
+    let nodes = snapshot_menu(&initial);
+    let prog_ptr = menu.item_at_index(0).unwrap().as_ptr();
+    let mute_ptr = menu.item_at_index(1).unwrap().as_ptr();
+    let sep_ptr = menu.item_at_index(2).unwrap().as_ptr();
+    let sub_ptr = menu.item_at_index(3).unwrap().as_ptr();
+    let alpha_ptr = menu.item_at_index(3).unwrap().submenu().unwrap().item_at_index(0).unwrap().as_ptr();
+    let quit_ptr = menu.item_at_index(4).unwrap().as_ptr();
+
+    // Identical reconcile is a no-op and preserves every item pointer.
+    let nodes = reconcile_menu(&menu, &nodes, &initial, &target);
+    assert_eq!(menu.number_of_items(), 5);
+    assert!(ptr::eq(menu.item_at_index(0).unwrap().as_ptr(), prog_ptr));
+
+    // Same-kind updates modify items and nested submenus in place.
+    let updated = vec![
+        TrayItem::action("prog", "Progress 50%"),
+        TrayItem::check("mute", "Mute", true).enabled(false),
+        TrayItem::Separator,
+        TrayItem::submenu(
+            "Extra",
+            vec![TrayItem::action("a", "Beta"), TrayItem::action("g", "Gamma")],
+        ),
+        TrayItem::action("quit", "Quit").key_equivalent(mac_shortcut("mod+q")),
+    ];
+    let nodes = reconcile_menu(&menu, &nodes, &updated, &target);
+    let prog = menu.item_at_index(0).unwrap();
+    let mute = menu.item_at_index(1).unwrap();
+    let sub_item = menu.item_at_index(3).unwrap();
+    let sub = sub_item.submenu().unwrap();
+    let beta = sub.item_at_index(0).unwrap();
+    let quit = menu.item_at_index(4).unwrap();
+    assert!(ptr::eq(prog.as_ptr(), prog_ptr));
+    assert!(ptr::eq(mute.as_ptr(), mute_ptr));
+    assert!(ptr::eq(menu.item_at_index(2).unwrap().as_ptr(), sep_ptr));
+    assert!(ptr::eq(sub_item.as_ptr(), sub_ptr));
+    assert!(ptr::eq(beta.as_ptr(), alpha_ptr));
+    assert!(ptr::eq(quit.as_ptr(), quit_ptr));
+    assert_eq!(prog.title().to_string(), "Progress 50%");
+    assert_eq!(prog.key_equivalent().to_string(), "");
+    assert_eq!(mute.state(), 1);
+    assert!(!item_is_enabled(&mute));
+    assert_eq!(sub_item.title().to_string(), "Extra");
+    assert_eq!(sub.title().to_string(), "Extra");
+    assert_eq!(sub.number_of_items(), 2);
+    assert_eq!(beta.title().to_string(), "Beta");
+    assert_eq!(quit.key_equivalent().to_string(), "q");
+    assert_eq!(item_modifier_mask(&quit), NSEventModifierFlags::Command);
+
+    // Kind swap replaces items, clears old targets, shifts tags, and shrinks trailing entries.
+    let swapped = vec![
+        TrayItem::check("prog", "Done", true),
+        TrayItem::check("mute", "Mute", true).enabled(false),
+        TrayItem::action("new", "New"),
+        TrayItem::submenu("Extra", vec![TrayItem::action("a", "Beta")]),
+    ];
+    let nodes = reconcile_menu(&menu, &nodes, &swapped, &target);
+    assert_eq!(menu.number_of_items(), 4);
+    assert!(item_has_no_target(&prog));
+    assert!(item_has_no_target(&quit));
+    let done = menu.item_at_index(0).unwrap();
+    let new_item = menu.item_at_index(2).unwrap();
+    assert!(!ptr::eq(done.as_ptr(), prog_ptr));
+    assert_eq!(done.state(), 1);
+    assert!(!new_item.is_separator_item());
+    // SAFETY: `target` implements `runeTrayMenuPick:` on the main thread.
+    unsafe {
+        let (): () = msg_send![&target, runeTrayMenuPick: new_item.as_ptr()];
+        let (): () = msg_send![&target, runeTrayMenuPick: mute.as_ptr()];
+        let (): () = msg_send![&target, runeTrayMenuPick: beta.as_ptr()];
+    }
+    assert_eq!(*events.lock().unwrap(), vec![TrayEvent::Menu("new".into()), TrayEvent::Menu("a".into())]);
+
+    // ID-only change keeps the same NSMenuItem instance and updates dispatched id.
+    let renamed_id = vec![
+        TrayItem::check("prog2", "Done", true),
+        TrayItem::check("mute", "Mute", true).enabled(false),
+        TrayItem::action("new", "New"),
+        TrayItem::submenu("Extra", vec![TrayItem::action("a", "Beta")]),
+    ];
+    let nodes = reconcile_menu(&menu, &nodes, &renamed_id, &target);
+    assert!(ptr::eq(menu.item_at_index(0).unwrap().as_ptr(), done.as_ptr()));
+    // SAFETY: `target` implements `runeTrayMenuPick:` on the main thread.
+    unsafe {
+        let (): () = msg_send![&target, runeTrayMenuPick: done.as_ptr()];
+    }
+    assert_eq!(events.lock().unwrap().last(), Some(&TrayEvent::Menu("prog2".into())));
+
+    // Emptying removes all items cleanly and clears detached targets.
+    let _ = reconcile_menu(&menu, &nodes, &[], &target);
+    assert_eq!(menu.number_of_items(), 0);
+    assert!(item_has_no_target(&new_item));
+    assert!(item_has_no_target(&beta));
+}
+
+struct LiveTestHost {
+    attached: RefCell<Option<Retained<NSMenu>>>,
+    on_pop_up: RefCell<Option<Box<dyn Fn(&NSMenu)>>>,
+}
+
+impl StatusItemHost for LiveTestHost {
+    fn set_image(&self, _image: &NSImage) {}
+    fn set_title(&self, _title: &str) {}
+    fn set_tooltip(&self, _tooltip: Option<&str>) {}
+    fn set_accessibility(&self, _identifier: Option<&str>, _label: Option<&str>) {}
+    fn set_highlighted(&self, _highlighted: bool) {}
+    fn screen_rect(&self) -> Option<[i32; 4]> {
+        None
+    }
+    fn set_menu(&self, menu: Option<&NSMenu>) {
+        // SAFETY: `menu`, when `Some`, is a live main-thread `NSMenu`.
+        let retained = menu.and_then(|m| unsafe { Retained::retain_raw(ptr::from_ref(m).cast_mut()) });
+        *self.attached.borrow_mut() = retained;
+    }
+    fn pop_up_menu(&self, menu: &NSMenu) {
+        if let Some(cb) = self.on_pop_up.borrow().as_ref() {
+            cb(menu);
+        }
+    }
+    fn remove(&self) {}
+}
+
+fn test_tray(
+    spec: TraySpec,
+    on_event: impl Fn(TrayEvent) + Send + Sync + 'static,
+) -> (Native, Rc<LiveTestHost>, Retained<super::super::ButtonTarget>) {
+    let image = make_image(&spec.icon, DEFAULT_BAR_THICKNESS, "Live").unwrap();
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let model = Arc::new(Mutex::new(Model::from_spec(spec, DEFAULT_BAR_THICKNESS, "Live".into())));
+    let target = alloc_button_target(id, model.clone(), Arc::new(on_event));
+    let host = Rc::new(LiveTestHost {
+        attached: RefCell::new(None),
+        on_pop_up: RefCell::new(None),
+    });
+    let native = install_native(id, model, target.clone(), host.clone(), &image);
+    (native, host, target)
+}
+
+#[test]
+fn set_menu_updates_open_attached_and_popup_menus_live() {
+    crate::testing::on_main();
+}
+
+fn set_menu_updates_open_attached_and_popup_menus_live_on_main(
+    _mtm: crate::testing::MainThreadMarker,
+) {
+    let icon = || TrayIcon::rgba(16, 16, vec![255; 16 * 16 * 4]);
+
+    // Attached menu (menu_on_primary_click): updates in place while open without re-emitting MenuOpened.
+    let events: Arc<Mutex<Vec<TrayEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = events.clone();
+    let spec = TraySpec::new("dev.rune.live-att", "Live", icon())
+        .menu_on_primary_click(true)
+        .menu(vec![TrayItem::action("p", "Progress 0%")]);
+    let (native, host, target) = test_tray(spec, move |ev| sink.lock().unwrap().push(ev));
+    let menu = host.attached.borrow().clone().expect("attached menu");
+    // SAFETY: invoking NSMenuDelegate selectors on main-thread test target.
+    unsafe {
+        let (): () = msg_send![&target, menuNeedsUpdate: menu.as_ptr()];
+        let (): () = msg_send![&target, menuWillOpen: menu.as_ptr()];
+    }
+    let item0_ptr = menu.item_at_index(0).unwrap().as_ptr();
+    native.set_menu(vec![TrayItem::action("p", "Progress 50%")]);
+    assert!(ptr::eq(menu.item_at_index(0).unwrap().as_ptr(), item0_ptr));
+    assert_eq!(menu.item_at_index(0).unwrap().title().to_string(), "Progress 50%");
+    assert_eq!(*events.lock().unwrap(), vec![TrayEvent::MenuOpened]);
+    // Closed updates defer until reopen, and menuWillOpen: catches up in place.
+    // SAFETY: invoking NSMenuDelegate selectors on main-thread test target.
+    unsafe {
+        let (): () = msg_send![&target, menuDidClose: menu.as_ptr()];
+    }
+    native.set_menu(vec![TrayItem::action("p", "Progress 75%")]);
+    assert_eq!(menu.item_at_index(0).unwrap().title().to_string(), "Progress 50%");
+    // SAFETY: invoking NSMenuDelegate selectors on main-thread test target.
+    unsafe {
+        let (): () = msg_send![&target, menuWillOpen: menu.as_ptr()];
+    }
+    assert!(ptr::eq(menu.item_at_index(0).unwrap().as_ptr(), item0_ptr));
+    assert_eq!(menu.item_at_index(0).unwrap().title().to_string(), "Progress 75%");
+    // Clearing while open empties the displayed menu and detaches.
+    native.set_menu(Vec::new());
+    assert_eq!(menu.number_of_items(), 0);
+    assert!(host.attached.borrow().is_none());
+    drop(native);
+
+    // Pop-up menu (menu_on_primary_click = false): updates in place while tracking, including
+    // from inside a menu item's own pick callback and when emptied/repopulated.
+    let slot: Arc<Mutex<Option<Native>>> = Arc::new(Mutex::new(None));
+    let cb_slot = slot.clone();
+    let pop_spec = TraySpec::new("dev.rune.live-pop", "Live", icon())
+        .menu(vec![TrayItem::action("pick", "Progress 0%")]);
+    let (pop_native, pop_host, pop_target) = test_tray(pop_spec, move |ev| {
+        if ev == TrayEvent::Menu("pick".into())
+            && let Some(n) = cb_slot.lock().unwrap().as_ref()
+        {
+            n.set_menu(vec![TrayItem::action("after", "After Pick")]);
+        }
+    });
+    *slot.lock().unwrap() = Some(pop_native);
+    let pop_slot = slot.clone();
+    let ran = Arc::new(AtomicBool::new(false));
+    let ran_cb = ran.clone();
+    *pop_host.on_pop_up.borrow_mut() = Some(Box::new(move |menu: &NSMenu| {
+        ran_cb.store(true, Ordering::SeqCst);
+        let item0_ptr = menu.item_at_index(0).unwrap().as_ptr();
+        pop_slot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .set_menu(vec![TrayItem::action("pick", "Progress 40%")]);
+        let item0 = menu.item_at_index(0).unwrap();
+        assert!(ptr::eq(item0.as_ptr(), item0_ptr));
+        assert_eq!(item0.title().to_string(), "Progress 40%");
+        // SAFETY: `item0` is a live main-thread `NSMenuItem` whose target is `MenuTarget`.
+        let item_target = unsafe {
+            let raw: *mut AnyObject = msg_send![&item0, target];
+            Retained::retain_raw(raw).expect("item target")
+        };
+        // SAFETY: `item_target` implements `runeTrayMenuPick:` on the main thread.
+        unsafe {
+            let (): () = msg_send![&item_target, runeTrayMenuPick: item0.as_ptr()];
+        }
+        assert_eq!(menu.item_at_index(0).unwrap().title().to_string(), "After Pick");
+        pop_slot.lock().unwrap().as_ref().unwrap().set_menu(Vec::new());
+        assert_eq!(menu.number_of_items(), 0);
+        pop_slot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .set_menu(vec![TrayItem::action("back", "Back")]);
+        assert_eq!(menu.number_of_items(), 1);
+        assert_eq!(menu.item_at_index(0).unwrap().title().to_string(), "Back");
+    }));
+    pop_target.handle_click(MacClickAction::ShowMenu);
+    assert!(ran.load(Ordering::SeqCst));
+    let native = slot.lock().unwrap().take();
+    drop(native);
+}
+
 crate::testing::register_main_thread_tests! {
     macos_submenus_key_equivalents_dispatch_and_recursive_clear => macos_submenus_key_equivalents_dispatch_and_recursive_clear_on_main,
     macos_submenu_depth_is_bounded_at_max_submenu_depth => macos_submenu_depth_is_bounded_at_max_submenu_depth_on_main,
+    reconcile_menu_updates_in_place_replaces_kinds_and_empties_cleanly => reconcile_menu_updates_in_place_replaces_kinds_and_empties_cleanly_on_main,
+    set_menu_updates_open_attached_and_popup_menus_live => set_menu_updates_open_attached_and_popup_menus_live_on_main,
 }
