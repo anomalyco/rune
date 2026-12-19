@@ -830,7 +830,7 @@ fn frag_depth_rejects_wrong_stage_input_and_type() {
         ("vertex_struct", "struct O { @builtin(frag_depth) d: f32, }; @vertex fn vs() -> O { var o: O; o.d = 0.5; return o; }", "fragment outputs"),
         ("compute_in", "@compute @workgroup_size(1) fn cs(@builtin(frag_depth) d: f32) { _ = d; }", "fragment outputs"),
         ("compute_ret", "@compute @workgroup_size(1) fn cs() -> @builtin(frag_depth) f32 { return 0.5; }", "fragment outputs"),
-        ("helper_ret", "fn h() -> @builtin(frag_depth) f32 { return 0.5; } @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(h()); }", "fragment outputs"),
+        ("helper_ret", "fn h() -> @builtin(frag_depth) f32 { return 0.5; } @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(h()); }", "only valid on entry-point"),
         ("frag_in", "@fragment fn fs(@builtin(frag_depth) d: f32) -> @location(0) vec4<f32> { return vec4<f32>(d); }", "fragment outputs"),
         ("frag_in_struct", "struct I { @builtin(frag_depth) d: f32, }; @fragment fn fs(i: I) -> @location(0) vec4<f32> { return vec4<f32>(i.d); }", "fragment outputs"),
         ("ret_i32", "@fragment fn fs() -> @builtin(frag_depth) i32 { return 1; }", "requires type f32"),
