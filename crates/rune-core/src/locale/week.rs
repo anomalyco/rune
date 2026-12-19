@@ -1,6 +1,6 @@
 //! Civil weekday enum ([`Weekday`]) and CLDR `weekData` first-day-of-week resolution.
 
-use super::tag::{likely_region, parse_tag, upper2};
+use super::tag::{is_m49_region, likely_region, parse_tag, upper2};
 
 /// Day of the week for civil calendar grids and locale week rules.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -96,7 +96,7 @@ impl Weekday {
             return Some(day);
         }
         let region = tag.region.or_else(|| likely_region(tag.lang, tag.script))?;
-        if region == "001" {
+        if is_m49_region(region) {
             return Some(Weekday::Monday);
         }
         let code = upper2(region)?;

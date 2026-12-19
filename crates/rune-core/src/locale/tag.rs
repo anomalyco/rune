@@ -61,7 +61,7 @@ pub(crate) fn parse_tag<'a>(raw: &'a str) -> Option<ParsedTag<'a>> {
             out.script = Some(part);
         } else if out.region.is_none()
             && ((part.len() == 2 && part.bytes().all(|b| b.is_ascii_alphabetic()))
-                || (part.len() == 3 && part.bytes().all(|b| b.is_ascii_digit())))
+                || is_m49_region(part))
         {
             out.region = Some(part);
         }
@@ -79,6 +79,12 @@ fn take_ext_val<'a, I: Iterator<Item = &'a str>>(
     } else {
         None
     }
+}
+
+/// Returns whether `s` is a 3-digit UN M.49 numeric region subtag (such as `"001"`, `"150"`, or
+/// `"419"`).
+pub(crate) fn is_m49_region(s: &str) -> bool {
+    s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Returns `s` as 2 uppercase ASCII bytes when `s` is a 2-letter ASCII code.

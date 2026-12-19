@@ -9,6 +9,8 @@ use crate::{
 const MAR_3_2026_1405_UTC: i64 = 1_772_546_709_000;
 /// 2026-03-03T23:30:00Z (rolls over to 2026-03-04 at UTC+02:00)
 const MAR_3_2026_2330_UTC: i64 = 1_772_580_600_000;
+/// 2026-12-19T12:00:00Z (Saturday)
+const DEC_19_2026_1200_UTC: i64 = 1_797_681_600_000;
 
 #[test]
 fn date_time_skeletons_across_locales_and_timezones() {
@@ -177,4 +179,76 @@ fn i18n_date_and_relative_methods_reactively_track_locale_switches() {
     assert!(I18N.set_locale(0));
     assert!(reads3.changed());
     assert!(reads4.changed());
+}
+
+#[test]
+fn un_m49_macro_region_tags_resolve_cldr_date_and_week_formats() {
+    use rune_core::{DecimalSymbols, Weekday};
+
+    let es_419 = LocaleFormats::new("es-419");
+    assert_eq!(
+        es_419.date(DEC_19_2026_1200_UTC, DateSkeleton::YMd, TimeZone::Utc),
+        "19/12/2026"
+    );
+    assert_eq!(
+        es_419.date(MAR_3_2026_1405_UTC, DateSkeleton::YMd, TimeZone::Utc),
+        "3/3/2026"
+    );
+    assert_eq!(
+        es_419.date(MAR_3_2026_1405_UTC, DateSkeleton::YMMMMd, TimeZone::Utc),
+        "3 de marzo de 2026"
+    );
+    assert_eq!(es_419.decimal(1_234_567.89, 2), "1,234,567.89");
+    assert_eq!(es_419.decimal_symbols(), DecimalSymbols::new('.', Some(',')));
+    assert_eq!(es_419.first_day_of_week(), Weekday::Monday);
+
+    let es_co = LocaleFormats::new("es-CO");
+    assert_eq!(
+        es_co.date(DEC_19_2026_1200_UTC, DateSkeleton::YMd, TimeZone::Utc),
+        "19/12/2026"
+    );
+    let pt_pt = LocaleFormats::new("pt-PT");
+    assert_eq!(
+        pt_pt.date(DEC_19_2026_1200_UTC, DateSkeleton::YMd, TimeZone::Utc),
+        "19/12/2026"
+    );
+
+    let en_001 = LocaleFormats::new("en-001");
+    assert_eq!(
+        en_001.date(DEC_19_2026_1200_UTC, DateSkeleton::YMd, TimeZone::Utc),
+        "19/12/2026"
+    );
+    assert_eq!(
+        en_001.date(MAR_3_2026_1405_UTC, DateSkeleton::YMd, TimeZone::Utc),
+        "03/03/2026"
+    );
+    assert_eq!(
+        en_001.date(MAR_3_2026_1405_UTC, DateSkeleton::YMMMMd, TimeZone::Utc),
+        "3 March 2026"
+    );
+    assert_eq!(en_001.first_day_of_week(), Weekday::Monday);
+
+    let en_150 = LocaleFormats::new("en-150");
+    assert_eq!(
+        en_150.date(DEC_19_2026_1200_UTC, DateSkeleton::YMd, TimeZone::Utc),
+        "19/12/2026"
+    );
+    assert_eq!(
+        en_150.date(MAR_3_2026_1405_UTC, DateSkeleton::YMMMMd, TimeZone::Utc),
+        "3 March 2026"
+    );
+    assert_eq!(en_150.first_day_of_week(), Weekday::Monday);
+
+    let en_419 = LocaleFormats::new("en-419");
+    assert_eq!(
+        en_419.date(DEC_19_2026_1200_UTC, DateSkeleton::YMd, TimeZone::Utc),
+        "12/19/2026"
+    );
+
+    // Root `und` keeps ISO numeric dates.
+    let und = LocaleFormats::new("und");
+    assert_eq!(
+        und.date(DEC_19_2026_1200_UTC, DateSkeleton::YMd, TimeZone::Utc),
+        "2026-12-19"
+    );
 }

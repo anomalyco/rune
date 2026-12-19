@@ -34,8 +34,8 @@ impl DecimalSymbols {
         let lang = lower2(tag.lang);
         let region = tag
             .region
-            .or_else(|| likely_region(tag.lang, tag.script))
-            .and_then(upper2);
+            .and_then(upper2)
+            .or_else(|| likely_region(tag.lang, tag.script).and_then(upper2));
 
         if let Some(l) = lang {
             // Swiss conventions: German/Italian/Romansh use `.` + `'`; French uses `,` + NNBSP.
@@ -54,8 +54,12 @@ impl DecimalSymbols {
                 | b"be" | b"bg" | b"et" | b"lv" | b"lt" | b"hu" | b"kk" | b"uz" | b"sq" | b"af" => {
                     return Self::new(',', Some('\u{00A0}'));
                 }
-                // Spanish in North/Central America & Peru uses dot decimal + comma grouping.
+                // Spanish in Latin America (`419`) and North/Central America & Peru uses dot
+                // decimal + comma grouping.
                 b"es" => {
+                    if tag.region == Some("419") {
+                        return Self::new('.', Some(','));
+                    }
                     return match region.as_ref() {
                         Some(
                             b"MX" | b"US" | b"PR" | b"PE" | b"GT" | b"HN" | b"NI" | b"PA" | b"SV"

@@ -33,6 +33,13 @@ fn weekday_first_day_from_locale_honors_fw_extension_and_cldr_territories() {
 
     assert_eq!(Weekday::first_day_from_locale("dv-MV"), Weekday::Friday);
 
+    // UN M.49 numeric macro-regions inherit CLDR `001` default (Monday).
+    assert_eq!(Weekday::try_first_day_from_locale("es-419"), Some(Weekday::Monday));
+    assert_eq!(Weekday::first_day_from_locale("es-419"), Weekday::Monday);
+    assert_eq!(Weekday::try_first_day_from_locale("en-001"), Some(Weekday::Monday));
+    assert_eq!(Weekday::try_first_day_from_locale("en-150"), Some(Weekday::Monday));
+    assert_eq!(Weekday::try_first_day_from_locale("pt-419"), Some(Weekday::Monday));
+
     // Empty / POSIX / unknown tags return None from try_* and Sunday from default helper.
     for raw in ["", "C", "POSIX", "C.UTF-8", "und", "not_valid!!!"] {
         assert_eq!(Weekday::try_first_day_from_locale(raw), None, "{raw}");
@@ -69,6 +76,21 @@ fn date_field_format_from_locale_matches_cldr_short_numeric_dates() {
         ("zh-CN", "2026/3/9", DateOrder::Ymd),
         ("sv-SE", "2026-03-09", DateOrder::Ymd),
         ("fr-CA", "2026-03-09", DateOrder::Ymd),
+        ("es", "9/3/2026", DateOrder::Dmy),
+        ("es-ES", "9/3/2026", DateOrder::Dmy),
+        ("es-419", "9/3/2026", DateOrder::Dmy),
+        ("es_419", "9/3/2026", DateOrder::Dmy),
+        ("es-Latn-419", "9/3/2026", DateOrder::Dmy),
+        ("es-CO", "09/03/2026", DateOrder::Dmy),
+        ("pt-PT", "09/03/2026", DateOrder::Dmy),
+        ("pt-419", "09/03/2026", DateOrder::Dmy),
+        ("en-001", "09/03/2026", DateOrder::Dmy),
+        ("en-150", "09/03/2026", DateOrder::Dmy),
+        ("en-419", "3/9/2026", DateOrder::Mdy),
+        ("fr-001", "09/03/2026", DateOrder::Dmy),
+        ("ru-150", "09.03.2026", DateOrder::Dmy),
+        ("ar-001", "09/03/2026", DateOrder::Dmy),
+        ("und-419", "2026-03-09", DateOrder::Ymd),
         ("", "2026-03-09", DateOrder::Ymd),
         ("C", "2026-03-09", DateOrder::Ymd),
         ("iso", "2026-03-09", DateOrder::Ymd),
@@ -150,7 +172,10 @@ fn decimal_symbols_from_locale_covers_major_conventions() {
     assert_eq!(DecimalSymbols::from_locale("sv-SE"), DecimalSymbols::new(',', Some('\u{00A0}')));
     assert_eq!(DecimalSymbols::from_locale("de-CH"), DecimalSymbols::new('.', Some('\'')));
     assert_eq!(DecimalSymbols::from_locale("es-MX"), DecimalSymbols::new('.', Some(',')));
+    assert_eq!(DecimalSymbols::from_locale("es-419"), DecimalSymbols::new('.', Some(',')));
     assert_eq!(DecimalSymbols::from_locale("es-ES"), DecimalSymbols::new(',', Some('.')));
+    assert_eq!(DecimalSymbols::from_locale("es-150"), DecimalSymbols::new(',', Some('.')));
+    assert_eq!(DecimalSymbols::from_locale("en-001"), DecimalSymbols::new('.', Some(',')));
     assert_eq!(DecimalSymbols::from_locale(""), DecimalSymbols::default());
     assert_eq!(DecimalSymbols::from_locale("POSIX"), DecimalSymbols::default());
 }

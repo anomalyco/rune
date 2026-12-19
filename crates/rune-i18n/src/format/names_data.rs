@@ -100,7 +100,10 @@ pub(super) fn lookup(tag: &str) -> (&'static LocaleNames, DateLayout) {
         "en" => {
             let gb = matches!(
                 region,
-                Some("gb" | "au" | "nz" | "ie" | "in" | "sg" | "za" | "hk" | "ke" | "ng")
+                Some(
+                    "gb" | "au" | "nz" | "ie" | "in" | "sg" | "za" | "hk" | "ke" | "ng" | "001"
+                        | "150"
+                )
             );
             return (&EN, if gb { DateLayout::EnGb } else { DateLayout::EnUs });
         }
