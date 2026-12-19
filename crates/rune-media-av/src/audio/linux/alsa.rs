@@ -2,7 +2,7 @@
 
 #![allow(unsafe_code)]
 
-use super::{dlopen_library, dlsym_fn, dlsym_opt, sanitize_c_string};
+use super::{DlHandle, dlsym_fn, dlsym_opt, sanitize_c_string};
 use crate::audio::{AudioBackend, SampleFormat, SinkDevice, SinkError, ValidatedSpec};
 use std::ffi::{CStr, c_char, c_int, c_long, c_uint, c_ulong, c_void};
 use std::sync::OnceLock;
@@ -80,11 +80,12 @@ pub(in crate::audio) fn alsa_fns() -> Result<AlsaFns, String> {
 }
 
 fn load_api() -> Result<AlsaFns, String> {
-    let handle = dlopen_library(c"libasound.so.2")?;
+    let lib = DlHandle::open(c"libasound.so.2")?;
+    let handle = lib.as_ptr();
     // SAFETY: `handle` was loaded from `libasound.so.2` and each symbol matches its documented
     // ALSA C ABI signature in `alsa/control.h`, `alsa/pcm.h`, and `alsa/error.h`.
-    unsafe {
-        Ok(AlsaFns {
+    let api = unsafe {
+        AlsaFns {
             open: dlsym_fn(handle, c"snd_pcm_open")?,
             close: dlsym_fn(handle, c"snd_pcm_close")?,
             set_params: dlsym_fn(handle, c"snd_pcm_set_params")?,
@@ -99,8 +100,10 @@ fn load_api() -> Result<AlsaFns, String> {
             free_hint: dlsym_opt(handle, c"snd_device_name_free_hint"),
             get_hint: dlsym_opt(handle, c"snd_device_name_get_hint"),
             strerror: dlsym_opt(handle, c"snd_strerror"),
-        })
-    }
+        }
+    };
+    lib.leak();
+    Ok(api)
 }
 
 pub(super) fn alsa_format(format: SampleFormat) -> c_int {

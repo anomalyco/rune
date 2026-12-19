@@ -47,6 +47,7 @@ pub use audio::AudioTrim;
 pub use audio::BeatMarker;
 pub use audio::CallbackPcmSource;
 pub use audio::FakeAudioDevices;
+pub use audio::FakeAudioDevicesGuard;
 pub use audio::MixerConfig;
 pub use audio::MixerError;
 pub use audio::MixerEvent;

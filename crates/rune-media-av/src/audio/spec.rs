@@ -391,6 +391,12 @@ impl SinkWaker {
     pub(crate) fn take_pending(&self) -> bool {
         self.pending.swap(false, Ordering::AcqRel)
     }
+
+    /// Returns whether an asynchronous backend wake is pending without clearing it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn is_pending(&self) -> bool {
+        self.pending.load(Ordering::Acquire)
+    }
 }
 
 /// Internal platform audio sink seam implemented by `silent`, OS backends (Linux PulseAudio/ALSA,
@@ -402,6 +408,12 @@ pub(crate) trait SinkDevice: Send {
     /// Installs a [`SinkWaker`] so asynchronous OS callbacks (such as iOS `AVAudioSession`
     /// interruptions or route changes) wake a parked worker with zero idle polling.
     fn set_waker(&mut self, _waker: SinkWaker) {}
+
+    /// Checks whether an asynchronous backend disconnect or route change occurred after waking
+    /// from an idle or parked state (paused, ended, or waiting for audio).
+    fn poll_status(&mut self) -> Result<(), SinkError> {
+        Ok(())
+    }
 
     /// Returns `true` while the sink is suspended by an OS audio-session interruption (for
     /// example an incoming iOS call or another app reclaiming `AVAudioSession`).

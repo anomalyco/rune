@@ -19,20 +19,20 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 struct FakeGuard {
+    _fake: super::FakeAudioDevicesGuard,
     prev_headless: Option<bool>,
 }
 
 impl FakeGuard {
     fn install(fake: &super::FakeAudioDevices) -> Self {
         let prev_headless = swap_headless_audio_for_thread(Some(true));
-        fake.install();
-        Self { prev_headless }
+        let _fake = fake.install();
+        Self { _fake, prev_headless }
     }
 }
 
 impl Drop for FakeGuard {
     fn drop(&mut self) {
-        super::FakeAudioDevices::uninstall();
         let _prev = swap_headless_audio_for_thread(self.prev_headless);
     }
 }
@@ -184,6 +184,101 @@ fn fake_audio_devices_open_selects_default_or_explicit_and_rejects_missing() {
         AudioOutput::open(AudioOutputSpec::new(SampleFormat::I16, 48_000, 2)),
         Err(AudioOutputError::DeviceNotFound(_))
     ));
+}
+
+#[test]
+fn fake_audio_devices_guard_restores_previous_on_drop_and_panic() {
+    let outer = super::FakeAudioDevices::new()
+        .output(AudioOutputDevice::new("outer", "Outer", true, 2, 48_000));
+    let inner = super::FakeAudioDevices::new()
+        .output(AudioOutputDevice::new("inner", "Inner", true, 2, 44_100));
+
+    assert!(super::fake_devices::installed_fake().is_none());
+    {
+        let _outer_guard = outer.install();
+        assert_eq!(list_audio_output_devices()[0].id(), "outer");
+        {
+            let _inner_guard = inner.install();
+            assert_eq!(list_audio_output_devices()[0].id(), "inner");
+        }
+        assert_eq!(list_audio_output_devices()[0].id(), "outer");
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _panic_guard = inner.install();
+            assert_eq!(list_audio_output_devices()[0].id(), "inner");
+            panic!("simulated failure");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(list_audio_output_devices()[0].id(), "outer");
+    }
+    assert!(super::fake_devices::installed_fake().is_none());
+}
+
+#[test]
+fn pinned_stream_disconnects_before_play_and_while_paused() {
+    let fake = super::FakeAudioDevices::new().outputs([
+        AudioOutputDevice::new("spk", "Speakers", true, 2, 48_000),
+        AudioOutputDevice::new("hp", "Headphones", false, 2, 48_000),
+    ]);
+    let _guard = FakeGuard::install(&fake);
+
+    // 1) Removed before `play()` starts (initial `Paused` state).
+    let before_play = AudioOutput::open(
+        AudioOutputSpec::new(SampleFormat::F32, 48_000, 2).device_id("hp"),
+    )
+    .unwrap();
+    assert_eq!(before_play.state(), AudioOutputState::Paused);
+    assert!(fake.remove_output("hp"));
+    wait_until("pinned stream before play transitions to DeviceLost", || {
+        matches!(before_play.state(), AudioOutputState::DeviceLost(_))
+    });
+    assert!(
+        before_play
+            .take_events()
+            .iter()
+            .any(|ev| matches!(ev, AudioEvent::DeviceLost(msg) if msg.contains("hp")))
+    );
+
+    // 2) Removed while parked in `Paused` after playback began.
+    fake.add_output(AudioOutputDevice::new("hp", "Headphones", false, 2, 48_000));
+    let while_paused = AudioOutput::open(
+        AudioOutputSpec::new(SampleFormat::F32, 48_000, 2).device_id("hp"),
+    )
+    .unwrap();
+    let _written = while_paused.push_f32(&[0.0_f32; 4_096]).unwrap();
+    while_paused.play();
+    while_paused.pause();
+    assert_eq!(while_paused.state(), AudioOutputState::Paused);
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(fake.remove_output("hp"));
+    wait_until("paused pinned stream transitions to DeviceLost", || {
+        matches!(while_paused.state(), AudioOutputState::DeviceLost(_))
+    });
+    assert!(
+        while_paused
+            .take_events()
+            .iter()
+            .any(|ev| matches!(ev, AudioEvent::DeviceLost(msg) if msg.contains("hp")))
+    );
+
+    // 3) Removed while `Playing` idle with an empty buffer (parked waiting for audio).
+    fake.add_output(AudioOutputDevice::new("hp", "Headphones", false, 2, 48_000));
+    let idle_playing = AudioOutput::open(
+        AudioOutputSpec::new(SampleFormat::F32, 48_000, 2).device_id("hp"),
+    )
+    .unwrap();
+    idle_playing.play();
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(fake.remove_output("hp"));
+    wait_until("idle playing pinned stream transitions to DeviceLost", || {
+        matches!(idle_playing.state(), AudioOutputState::DeviceLost(_))
+    });
+    assert!(
+        idle_playing
+            .take_events()
+            .iter()
+            .any(|ev| matches!(ev, AudioEvent::DeviceLost(msg) if msg.contains("hp")))
+    );
 }
 
 #[test]

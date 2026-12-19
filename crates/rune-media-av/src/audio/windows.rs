@@ -15,10 +15,10 @@ use super::wasapi::{
 use super::input::windows::{device_friendly_name, device_id_string, device_mix_format};
 use super::{
     AudioBackend, AudioOutputDevice, AudioOutputError, MAX_CHANNELS, MAX_SAMPLE_RATE, MIN_CHANNELS,
-    MIN_SAMPLE_RATE, OpenedSink, ReopenSpec, SampleFormat, SinkDevice, SinkError,
+    MIN_SAMPLE_RATE, OpenedSink, ReopenSpec, SampleFormat, SinkDevice, SinkError, SinkWaker,
 };
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering, fence};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use crate::win_com::wasapi::{
     IAudioClient, IAudioRenderClient, IMMDeviceEnumerator, IMMEndpoint, IMMNotificationClient,
@@ -27,8 +27,8 @@ use crate::win_com::wasapi::{
 use crate::win_com::{DxWrapper, Guid, HResult, hr_message, wide_nul};
 use rune_win32::Win32::Foundation::HANDLE;
 use rune_win32::Win32::Media::Audio::{
-    AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE, EDataFlow, ERole, WAVEFORMATEX, eConsole,
-    eRender,
+    AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow, ERole, WAVEFORMATEX,
+    eConsole, eRender,
 };
 use rune_win32::Win32::System::Com::{CLSCTX_ALL, CoTaskMemFree};
 use rune_win32::Win32::System::Threading::{SetEvent, WaitForSingleObject};
@@ -64,28 +64,107 @@ impl ComGuard {
     }
 }
 
-/// Lock-free `IMMNotificationClient` setting `default_changed` when the console default render
-/// endpoint switches. Allocates nothing after construction.
-struct DefaultDeviceNotifier {
-    default_changed: Arc<AtomicBool>,
+#[inline]
+fn fold_ascii_u16(unit: u16) -> u16 {
+    if (b'A' as u16..=b'Z' as u16).contains(&unit) {
+        unit + 32
+    } else {
+        unit
+    }
+}
+
+fn matches_wide_id(got: Option<&[u16]>, want: &[u16]) -> bool {
+    let Some(got) = got else {
+        return false;
+    };
+    got.len() == want.len()
+        && got
+            .iter()
+            .zip(want)
+            .all(|(&a, &b)| fold_ascii_u16(a) == fold_ascii_u16(b))
+}
+
+struct WasapiNotifyState {
+    pinned_wide: Option<Arc<[u16]>>,
+    default_changed: AtomicBool,
+    pinned_lost: AtomicBool,
+    verify_pinned: AtomicBool,
+    waker: OnceLock<SinkWaker>,
+}
+
+impl WasapiNotifyState {
+    fn pinned_units(&self) -> Option<&[u16]> {
+        self.pinned_wide
+            .as_deref()
+            .map(|wide| wide.strip_suffix(&[0]).unwrap_or(wide))
+    }
+
+    fn has_pending(&self) -> bool {
+        self.pinned_lost.load(Ordering::Acquire)
+            || self.verify_pinned.load(Ordering::Acquire)
+            || self.default_changed.load(Ordering::Acquire)
+    }
+}
+
+/// Lock-free `IMMNotificationClient` watching default-endpoint switches (for unpinned streams) and
+/// pinned-endpoint removal/deactivation (for pinned streams). Allocates nothing after construction
+/// and wakes both the WASAPI buffer event and the parked worker `SinkWaker`.
+struct EndpointNotifier {
+    state: Arc<WasapiNotifyState>,
     wake_event: HANDLE,
 }
 
 // SAFETY: `wake_event` is a kernel event handle unregistered before `OwnedEvent` closes it.
-unsafe impl Send for DefaultDeviceNotifier {}
-// SAFETY: `AtomicBool` and `SetEvent` on a live kernel handle are thread-safe.
-unsafe impl Sync for DefaultDeviceNotifier {}
+unsafe impl Send for EndpointNotifier {}
+// SAFETY: `WasapiNotifyState` is synchronized atomically and `SetEvent` on a live handle is safe.
+unsafe impl Sync for EndpointNotifier {}
 
-impl NotificationHandler for DefaultDeviceNotifier {
-    fn on_default_device_changed(&self, flow: EDataFlow, role: ERole) {
-        if flow == eRender && role == eConsole {
-            self.default_changed.store(true, Ordering::Release);
-            // SAFETY: `self.wake_event` remains live until `UnregisterEndpointNotificationCallback`
-            // finishes in `WasapiSink::drop`.
-            unsafe {
-                SetEvent(self.wake_event);
-            }
+impl EndpointNotifier {
+    fn wake(&self) {
+        // SAFETY: `self.wake_event` remains live until `UnregisterEndpointNotificationCallback`
+        // finishes in `WasapiSink::drop`.
+        unsafe {
+            SetEvent(self.wake_event);
         }
+        fence(Ordering::SeqCst);
+        if let Some(waker) = self.state.waker.get() {
+            waker.wake();
+        }
+    }
+}
+
+impl NotificationHandler for EndpointNotifier {
+    fn on_device_state_changed(&self, device_id: Option<&[u16]>, state: DEVICE_STATE) {
+        if state != DEVICE_STATE_ACTIVE
+            && let Some(pinned) = self.state.pinned_units()
+            && matches_wide_id(device_id, pinned)
+            && !self.state.pinned_lost.swap(true, Ordering::AcqRel)
+        {
+            self.wake();
+        }
+    }
+
+    fn on_device_removed(&self, device_id: Option<&[u16]>) {
+        if let Some(pinned) = self.state.pinned_units()
+            && matches_wide_id(device_id, pinned)
+            && !self.state.pinned_lost.swap(true, Ordering::AcqRel)
+        {
+            self.wake();
+        }
+    }
+
+    fn on_default_device_changed(&self, flow: EDataFlow, role: ERole) {
+        if flow != eRender || role != eConsole {
+            return;
+        }
+        if self.state.pinned_wide.is_some() {
+            // Re-check the pinned endpoint on the worker thread without rebinding; avoids COM
+            // calls inside `IMMNotificationClient` callbacks while catching raced removals.
+            self.state.verify_pinned.store(true, Ordering::Release);
+        } else {
+            self.state.default_changed.store(true, Ordering::Release);
+        }
+        self.wake();
     }
 }
 
@@ -131,7 +210,9 @@ struct WasapiSink {
     frame_bytes: usize,
     started: bool,
     last_full: bool,
-    default_changed: Arc<AtomicBool>,
+    pinned_id: Option<String>,
+    pinned_wide: Option<Arc<[u16]>>,
+    notify: Arc<WasapiNotifyState>,
     /// Declared last so COM clients stop referencing/signaling this handle before it closes.
     event: OwnedEvent,
 }
@@ -153,8 +234,35 @@ impl Drop for WasapiSink {
 }
 
 impl WasapiSink {
-    fn check_default_changed(&self) -> Result<(), SinkError> {
-        if self.default_changed.load(Ordering::Acquire) {
+    fn pinned_lost_error(&self) -> SinkError {
+        match &self.pinned_id {
+            Some(id) => SinkError::Lost(format!("audio output device '{id}' disconnected")),
+            None => SinkError::Lost("audio output device disconnected".to_owned()),
+        }
+    }
+
+    fn check_status(&self) -> Result<(), SinkError> {
+        if let Some(pinned_wide) = &self.pinned_wide {
+            if self.notify.pinned_lost.load(Ordering::Acquire) {
+                return Err(self.pinned_lost_error());
+            }
+            if self.notify.verify_pinned.swap(false, Ordering::AcqRel) {
+                // SAFETY: `self.enumerator` is a live COM interface on this MTA worker thread and
+                // `pinned_wide` is NUL-terminated UTF-16.
+                let active = unsafe {
+                    self.enumerator
+                        .GetDevice(pinned_wide.as_ptr())
+                        .and_then(|dev| dev.GetState())
+                        .is_ok_and(|state| state == DEVICE_STATE_ACTIVE)
+                };
+                if !active {
+                    self.notify.pinned_lost.store(true, Ordering::Release);
+                    return Err(self.pinned_lost_error());
+                }
+            }
+            return Ok(());
+        }
+        if self.notify.default_changed.load(Ordering::Acquire) {
             return Err(SinkError::Rebind("default audio output device changed".to_owned()));
         }
         Ok(())
@@ -166,7 +274,7 @@ impl WasapiSink {
     }
 
     fn wait_for_space(&self) -> Result<usize, SinkError> {
-        self.check_default_changed()?;
+        self.check_status()?;
         let padding = self.current_padding()?;
         let free = self.buffer_frames.saturating_sub(padding) as usize;
         if free > 0 {
@@ -174,7 +282,7 @@ impl WasapiSink {
         }
         // SAFETY: Waits briefly on this stream's own event handle so stop/pause/flush stay prompt.
         let _waited = unsafe { WaitForSingleObject(self.event.0, WAIT_TIMEOUT_MS) };
-        self.check_default_changed()?;
+        self.check_status()?;
         let padding = self.current_padding()?;
         Ok(self.buffer_frames.saturating_sub(padding) as usize)
     }
@@ -183,6 +291,18 @@ impl WasapiSink {
 impl SinkDevice for WasapiSink {
     fn backend(&self) -> AudioBackend {
         AudioBackend::Wasapi
+    }
+
+    fn set_waker(&mut self, waker: SinkWaker) {
+        let installed = self.notify.waker.get_or_init(|| waker);
+        fence(Ordering::SeqCst);
+        if self.notify.has_pending() {
+            installed.wake();
+        }
+    }
+
+    fn poll_status(&mut self) -> Result<(), SinkError> {
+        self.check_status()
     }
 
     fn available_frames(&mut self) -> Result<Option<usize>, SinkError> {
@@ -197,7 +317,7 @@ impl SinkDevice for WasapiSink {
         }
         let want_frames = pcm.len() / self.frame_bytes;
         if want_frames == 0 {
-            self.check_default_changed()?;
+            self.check_status()?;
             return Ok(0);
         }
         let free = self.wait_for_space()?;
@@ -230,12 +350,12 @@ impl SinkDevice for WasapiSink {
     }
 
     fn latency_frames(&mut self) -> Result<u64, SinkError> {
-        self.check_default_changed()?;
+        self.check_status()?;
         Ok(u64::from(self.current_padding()?))
     }
 
     fn flush(&mut self) -> Result<(), SinkError> {
-        self.check_default_changed()?;
+        self.check_status()?;
         // SAFETY: Stops playback (if started) and discards all buffered frames in `self.client`.
         unsafe {
             if self.started {
@@ -246,6 +366,10 @@ impl SinkDevice for WasapiSink {
         }
         self.last_full = false;
         Ok(())
+    }
+
+    fn resume(&mut self) -> Result<(), SinkError> {
+        self.check_status()
     }
 
     fn pace(&self) -> Duration {
@@ -303,8 +427,7 @@ pub(super) fn open(spec: &ReopenSpec) -> Result<OpenedSink, AudioOutputError> {
     unsafe {
         let enumerator = IMMDeviceEnumerator::create()
             .map_err(|e| AudioOutputError::OpenFailed(hr_message(e)))?;
-        let is_pinned = spec.device_id.is_some();
-        let device = match spec.device_id.as_deref() {
+        let (device, pinned_id, pinned_wide) = match spec.device_id.as_deref() {
             Some(id) => {
                 let wide = wide_nul(id);
                 let dev = enumerator
@@ -324,11 +447,15 @@ pub(super) fn open(spec: &ReopenSpec) -> Result<OpenedSink, AudioOutputError> {
                         "device '{id}' is not active"
                     )));
                 }
-                dev
+                (dev, Some(id.to_owned()), Some(Arc::<[u16]>::from(wide)))
             }
-            None => enumerator
-                .GetDefaultAudioEndpoint(eRender, eConsole)
-                .map_err(|_| AudioOutputError::OpenFailed("no default audio output device".to_owned()))?,
+            None => (
+                enumerator
+                    .GetDefaultAudioEndpoint(eRender, eConsole)
+                    .map_err(|_| AudioOutputError::OpenFailed("no default audio output device".to_owned()))?,
+                None,
+                None,
+            ),
         };
         let client: IAudioClient = device
             .Activate(CLSCTX_ALL, None)
@@ -420,36 +547,49 @@ pub(super) fn open(spec: &ReopenSpec) -> Result<OpenedSink, AudioOutputError> {
             .GetBufferSize()
             .map_err(|e| AudioOutputError::OpenFailed(hr_message(e)))?;
 
-        let default_changed = Arc::new(AtomicBool::new(false));
-        // Only watch default-endpoint switches when following the system default output; a stream
-        // pinned to an explicit device ID stays on that endpoint and reports `DeviceLost` if it
-        // disappears.
-        let notifier = if is_pinned {
-            None
-        } else {
-            let notifier_obj = notification_client(DefaultDeviceNotifier {
-                default_changed: default_changed.clone(),
-                wake_event: event.0,
-            });
-            enumerator
-                .RegisterEndpointNotificationCallback(&notifier_obj)
-                .ok()
-                .map(|()| notifier_obj)
+        let notify = Arc::new(WasapiNotifyState {
+            pinned_wide: pinned_wide.clone(),
+            default_changed: AtomicBool::new(false),
+            pinned_lost: AtomicBool::new(false),
+            verify_pinned: AtomicBool::new(false),
+            waker: OnceLock::new(),
+        });
+        // Keep endpoint notifications registered for both default and pinned streams: unpinned
+        // streams rebind on default change, while pinned streams report `DeviceLost` if their
+        // endpoint is removed or deactivated (even while paused/idle) without rebinding.
+        let notifier_obj = notification_client(EndpointNotifier {
+            state: notify.clone(),
+            wake_event: event.0,
+        });
+        let notifier = enumerator
+            .RegisterEndpointNotificationCallback(&notifier_obj)
+            .ok()
+            .map(|()| notifier_obj);
+
+        let sink = WasapiSink {
+            enumerator,
+            notifier,
+            client,
+            render,
+            buffer_frames,
+            frame_bytes,
+            started: false,
+            last_full: false,
+            pinned_id,
+            pinned_wide,
+            notify,
+            event,
         };
+        if let Some(ref id) = sink.pinned_id
+            && !matches!(device.GetState(), Ok(state) if state == DEVICE_STATE_ACTIVE)
+        {
+            return Err(AudioOutputError::DeviceNotFound(format!(
+                "device '{id}' is not active"
+            )));
+        }
 
         Ok(OpenedSink {
-            device: Box::new(WasapiSink {
-                enumerator,
-                notifier,
-                client,
-                render,
-                buffer_frames,
-                frame_bytes,
-                started: false,
-                last_full: false,
-                default_changed,
-                event,
-            }),
+            device: Box::new(sink),
             sample_rate: rate,
             channels,
         })

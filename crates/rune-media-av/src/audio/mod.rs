@@ -54,7 +54,7 @@ pub use mixer::{
     AudioMixerOutput, MixerConfig, MixerError, MixerEvent, MixerEventKind, MultiTrackMixer,
     OutputLimiter, SoloMode, TrackConfig, TrackHandle, TrackId, TrackRole,
 };
-pub use fake_devices::FakeAudioDevices;
+pub use fake_devices::{FakeAudioDevices, FakeAudioDevicesGuard};
 pub use output_devices::{
     AudioOutputDevice, list_audio_output_devices, list_audio_output_devices_async,
 };

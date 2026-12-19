@@ -13,7 +13,8 @@ use super::{
 use crate::lock::lock;
 use std::cell::RefCell;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::marker::PhantomData;
+use std::sync::atomic::{AtomicBool, Ordering, fence};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
@@ -52,6 +53,10 @@ impl FakeAudioState {
 }
 
 fn wake_sinks(handles: Vec<Arc<FakeSinkHandle>>) {
+    if handles.is_empty() {
+        return;
+    }
+    fence(Ordering::SeqCst);
     for handle in handles {
         if let Some(waker) = handle.waker.get() {
             waker.wake();
@@ -79,9 +84,8 @@ thread_local! {
 ///
 /// let fake = FakeAudioDevices::new()
 ///     .output(AudioOutputDevice::new("spk", "Speakers", true, 2, 48_000));
-/// fake.install();
+/// let _guard = fake.install();
 /// assert_eq!(list_audio_output_devices().len(), 1);
-/// FakeAudioDevices::uninstall();
 /// ```
 #[derive(Clone, Default)]
 pub struct FakeAudioDevices {
@@ -216,23 +220,25 @@ impl FakeAudioDevices {
         lock(&self.state).inputs = normalized;
     }
 
-    /// Installs this catalog on the current thread (cloning its shared handle).
-    pub fn install(&self) {
-        INSTALLED_FAKE
-            .try_with(|cell| {
-                *cell.borrow_mut() = Some(self.clone());
-            })
-            .ok();
+    /// Installs this catalog on the current thread (cloning its shared handle) and returns a
+    /// [`FakeAudioDevicesGuard`] that restores the previously installed catalog on drop (including
+    /// on early return or panic unwinding).
+    pub fn install(&self) -> FakeAudioDevicesGuard {
+        let next = self.clone();
+        let previous = INSTALLED_FAKE
+            .try_with(|cell| cell.borrow_mut().replace(next))
+            .ok()
+            .flatten();
+        FakeAudioDevicesGuard {
+            previous,
+            _not_send: PhantomData,
+        }
     }
 
     /// Removes any [`FakeAudioDevices`] installed on the current thread, restoring real platform
     /// device queries and headless fallback behavior.
     pub fn uninstall() {
-        INSTALLED_FAKE
-            .try_with(|cell| {
-                *cell.borrow_mut() = None;
-            })
-            .ok();
+        let _removed = INSTALLED_FAKE.try_with(|cell| cell.borrow_mut().take()).ok();
     }
 
     pub(super) fn open_output(
@@ -279,6 +285,34 @@ impl FakeAudioDevices {
     }
 }
 
+/// Scoped guard returned by [`FakeAudioDevices::install`].
+///
+/// Restores whichever [`FakeAudioDevices`] catalog was previously installed on the current thread
+/// (or none, restoring real platform device queries and headless fallback) when dropped, including
+/// on early return or panic unwinding.
+#[must_use = "dropping FakeAudioDevicesGuard immediately restores the previous thread-local catalog"]
+pub struct FakeAudioDevicesGuard {
+    previous: Option<FakeAudioDevices>,
+    _not_send: PhantomData<*const ()>,
+}
+
+impl fmt::Debug for FakeAudioDevicesGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FakeAudioDevicesGuard")
+            .field("has_previous", &self.previous.is_some())
+            .finish()
+    }
+}
+
+impl Drop for FakeAudioDevicesGuard {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        let _replaced = INSTALLED_FAKE
+            .try_with(|cell| std::mem::replace(&mut *cell.borrow_mut(), previous))
+            .ok();
+    }
+}
+
 pub(super) fn installed_fake() -> Option<FakeAudioDevices> {
     INSTALLED_FAKE
         .try_with(|cell| cell.borrow().clone())
@@ -321,10 +355,15 @@ impl SinkDevice for FakeOutputSink {
     fn set_waker(&mut self, waker: SinkWaker) {
         if let Some(handle) = &self.handle {
             let installed = handle.waker.get_or_init(|| waker);
+            fence(Ordering::SeqCst);
             if handle.disconnected.load(Ordering::Acquire) {
                 installed.wake();
             }
         }
+    }
+
+    fn poll_status(&mut self) -> Result<(), SinkError> {
+        self.check_connected()
     }
 
     fn available_frames(&mut self) -> Result<Option<usize>, SinkError> {
@@ -350,6 +389,10 @@ impl SinkDevice for FakeOutputSink {
     fn flush(&mut self) -> Result<(), SinkError> {
         self.check_connected()?;
         self.inner.flush()
+    }
+
+    fn resume(&mut self) -> Result<(), SinkError> {
+        self.check_connected()
     }
 
     fn pace(&self) -> Duration {

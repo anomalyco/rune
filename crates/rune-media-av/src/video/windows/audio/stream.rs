@@ -129,7 +129,7 @@ struct DefaultDeviceNotifier {
 }
 
 impl NotificationHandler for DefaultDeviceNotifier {
-    fn on_device_state_changed(&self, state: DEVICE_STATE) {
+    fn on_device_state_changed(&self, _device_id: Option<&[u16]>, state: DEVICE_STATE) {
         if state == DEVICE_STATE_ACTIVE {
             if self.disconnected.load(Ordering::Acquire) {
                 self.endpoint_available.store(true, Ordering::Release);
@@ -147,7 +147,7 @@ impl NotificationHandler for DefaultDeviceNotifier {
         }
     }
 
-    fn on_device_removed(&self) {
+    fn on_device_removed(&self, _device_id: Option<&[u16]>) {
         if !self.disconnected.load(Ordering::Acquire) {
             signal_event(&self.wake);
         }

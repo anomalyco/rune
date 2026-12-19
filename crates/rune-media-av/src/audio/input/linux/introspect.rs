@@ -5,7 +5,7 @@
 #![allow(unsafe_code)]
 
 use super::super::linux_sources::{PulseQuery, PulseSourceRecord};
-use crate::audio::linux::{PaSampleSpec, dlopen_library, dlsym_fn};
+use crate::audio::linux::{DlHandle, PaSampleSpec, dlsym_fn};
 use crate::audio::output_devices::{PulseSinkQuery, PulseSinkRecord};
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::OnceLock;
@@ -155,12 +155,13 @@ fn pulse_introspect_fns() -> Result<PulseIntrospectFns, String> {
 }
 
 fn load_pulse_introspect_api() -> Result<PulseIntrospectFns, String> {
-    let handle = dlopen_library(c"libpulse.so.0")?;
+    let lib = DlHandle::open(c"libpulse.so.0")?;
+    let handle = lib.as_ptr();
     // SAFETY: `handle` was loaded from `libpulse.so.0` and each symbol matches its documented
     // PulseAudio C ABI signature in `pulse/mainloop.h`, `pulse/context.h`, `pulse/introspect.h`,
     // and `pulse/operation.h`.
-    unsafe {
-        Ok(PulseIntrospectFns {
+    let api = unsafe {
+        PulseIntrospectFns {
             mainloop_new: dlsym_fn(handle, c"pa_mainloop_new")?,
             mainloop_free: dlsym_fn(handle, c"pa_mainloop_free")?,
             mainloop_get_api: dlsym_fn(handle, c"pa_mainloop_get_api")?,
@@ -178,8 +179,10 @@ fn load_pulse_introspect_api() -> Result<PulseIntrospectFns, String> {
             operation_get_state: dlsym_fn(handle, c"pa_operation_get_state")?,
             operation_cancel: dlsym_fn(handle, c"pa_operation_cancel")?,
             operation_unref: dlsym_fn(handle, c"pa_operation_unref")?,
-        })
-    }
+        }
+    };
+    lib.leak();
+    Ok(api)
 }
 
 struct PaMainloopGuard {
