@@ -987,3 +987,10 @@ fn unchanged_cooldown_paces_autovsync_to_refresh_hz_without_idle_wake() {
     pace.on_display_changed();
     assert_eq!(pace.unchanged_cooldown_until, None);
 }
+
+#[test]
+fn unchanged_cooldown_only_engages_for_vsync_swap_interval_modes() {
+    use rune_gpu::PresentMode as M;
+    for m in [M::AutoVsync, M::Fifo, M::FifoRelaxed] { assert!(super::win32_unchanged_cooldown_present_mode(m)); }
+    for m in [M::Mailbox, M::Immediate, M::AutoNoVsync] { assert!(!super::win32_unchanged_cooldown_present_mode(m)); }
+}

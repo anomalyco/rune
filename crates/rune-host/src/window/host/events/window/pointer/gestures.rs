@@ -142,6 +142,11 @@ impl Host {
             crate::marks::first_input("touchpad");
             self.sighted();
             if let Some(l) = self.win.as_mut() {
+                let mut pace = l.native.settle_pace.get();
+                if pace.unchanged_cooldown_until.is_some() {
+                    pace.clear_unchanged_cooldown();
+                    l.native.settle_pace.set(pace);
+                }
                 l.timer_frame.no_longer_quiet();
                 if steps.iter().all(|s| matches!(s, crate::platform::win32::direct_manipulation::GestureStep::Wheel { .. })) {
                     l.loop_frame.touched_wheel();

@@ -452,10 +452,14 @@ fn sample_desktop_settle_grid(
 
 #[cfg(any(target_os = "windows", all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))))]
 const fn present_mode_vsync_enabled(mode: rune_gpu::PresentMode) -> bool {
-    !matches!(
-        mode,
-        rune_gpu::PresentMode::AutoNoVsync | rune_gpu::PresentMode::Immediate
-    )
+    !matches!(mode, rune_gpu::PresentMode::AutoNoVsync | rune_gpu::PresentMode::Immediate)
+}
+
+/// Whether `mode` uses a vsync swap interval on Windows (excludes `Mailbox`, `Immediate`, `AutoNoVsync`).
+#[cfg(any(test, feature = "test-hooks", target_os = "windows"))]
+#[inline]
+#[doc(hidden)] pub const fn win32_unchanged_cooldown_present_mode(mode: rune_gpu::PresentMode) -> bool {
+    matches!(mode, rune_gpu::PresentMode::AutoVsync | rune_gpu::PresentMode::Fifo | rune_gpu::PresentMode::FifoRelaxed)
 }
 
 impl WindowFrame<'_> {
@@ -678,7 +682,7 @@ impl WindowFrame<'_> {
     #[doc(hidden)] pub fn arm_win32_unchanged_cooldown(&self, now: Instant) {
         let Some(l) = self.host.win.as_ref() else { return };
         if self.state.hidden || l.native.compositor_pace.is_enabled()
-            || !present_mode_vsync_enabled(l.config.present_mode)
+            || !win32_unchanged_cooldown_present_mode(l.config.present_mode)
             || !self.host.life.uncovered() || l.minimized() || l.frame_cap_would_defer(now)
         { return; }
         let mut pace = l.native.settle_pace.get();
@@ -695,7 +699,7 @@ impl WindowFrame<'_> {
         if pace.unchanged_cooldown_until.is_none() { return false; }
         let (h, rt) = (&self.host, self.host.app.rt());
         let bypass = bypass_visibility || urgent_req || self.resizing || self.from_display_tick
-            || l.native.compositor_pace.is_enabled() || !present_mode_vsync_enabled(l.config.present_mode)
+            || l.native.compositor_pace.is_enabled() || !win32_unchanged_cooldown_present_mode(l.config.present_mode)
             || l.has_urgent_admission() || l.has_pending_surface_resize() || l.native.cloak.held()
             || !l.first_frame.ready() || l.native.slot.probing()
             || l.native.under_dcomp_pending_commit.is_some()
@@ -707,6 +711,7 @@ impl WindowFrame<'_> {
             || rt.stale() || rt.has_input_waiting() || rt.has_pending_input() || rt.keys_queued()
             || rt.drag_ends_pending() || rt.has_pending_frame_captures()
             || rt.has_pending_subtree_captures() || rt.has_pending_after_presented()
+            || rt.has_uncomposited_retained_frame() || rt.wants_pending_pose_arm()
             || h.poll_deadline().is_some_and(|d| d <= now);
         let deferred = if bypass { pace.clear_unchanged_cooldown(); false } else { pace.defer_unchanged_cooldown(now) };
         l.native.settle_pace.set(pace);

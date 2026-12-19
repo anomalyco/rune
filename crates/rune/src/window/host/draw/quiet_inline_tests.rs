@@ -389,4 +389,13 @@ fn settle_unchanged_core_preserves_valid_on_resting_hold_and_promotes_shown_on_s
     );
     assert_eq!(action, UnchangedPacing::KeepActive { request_immediate_redraw: true });
     assert!(!Presented::is_valid(&presented));
+
+    // `Presented::mark_valid` leaves `None` and invalidated (`shown == false`) entries untouched.
+    let mut empty: Option<Presented> = None;
+    Presented::mark_valid(&mut empty);
+    assert!(empty.is_none() && !Presented::is_valid(&empty));
+    Presented::invalidate(&mut presented);
+    assert!(!Presented::has_shown(&presented));
+    Presented::mark_valid(&mut presented);
+    assert!(!Presented::is_valid(&presented) && !Presented::has_shown(&presented));
 }
