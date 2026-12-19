@@ -228,6 +228,7 @@ fn system_pingfang_hvgl_rasterizes_and_bypasses_outline_store() {
         let count = rune_font::face_count(&bytes).unwrap_or(0);
         let vec_blob = FontBlob::from_vec(bytes);
         let mut cached_blob: Option<FontBlob> = None;
+        let mut data_empty_file: Option<bool> = None;
         let mut tested_in_file = 0usize;
         for index in 0..count {
             let Ok(font_ref) = FontRef::from_index(vec_blob.as_ref(), index) else {
@@ -263,6 +264,36 @@ fn system_pingfang_hvgl_rasterizes_and_bypasses_outline_store() {
                 );
                 loaded
             });
+            let data_empty = *data_empty_file.get_or_insert_with(|| {
+                rune_objc::autoreleasepool(|| {
+                    crate::raster::apple_cf::font_data(&vec_blob)
+                        .and_then(|d| rune_objc::core_text::create_font_descriptors_from_data(&d))
+                        .is_none_or(|a| a.is_empty())
+                })
+            });
+            let cached_ref = FontRef::from_index(cached.as_ref(), index)
+                .unwrap_or_else(|e| panic!("cached-path: parse face {index}: {e:?}"));
+            if data_empty {
+                assert_eq!(
+                    platform::resolve_descriptor_tier(cached, index, &cached_ref, &[]),
+                    Some(platform::ResolutionTier::BlobPathUrl),
+                    "{} face {index}: expected BlobPathUrl when CFData returns no descriptors",
+                    path.display()
+                );
+                assert_eq!(
+                    platform::resolve_descriptor_tier(&vec_blob, index, &font_ref, &[]),
+                    Some(platform::ResolutionTier::DiscoveredUrl),
+                    "{} face {index}: expected DiscoveredUrl when CFData returns no descriptors",
+                    path.display()
+                );
+            } else {
+                assert_eq!(
+                    platform::resolve_descriptor_tier(&vec_blob, index, &font_ref, &[]),
+                    Some(platform::ResolutionTier::Data),
+                    "{} face {index}: expected Data when CFData returns descriptors",
+                    path.display()
+                );
+            }
             let space_gid = cmap.map(' ').map(|g| g.to_u16()).filter(|&g| g != 0);
             for (tier, blob) in [("cached-path", &*cached), ("in-memory", &vec_blob)] {
                 let tier_ref = FontRef::from_index(blob.as_ref(), index)

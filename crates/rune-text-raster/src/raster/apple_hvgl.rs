@@ -323,6 +323,7 @@ mod platform {
         descriptors: &CFArray,
         index: u32,
         exp: &FaceExpect,
+        allow_index_fallback: bool,
     ) -> Option<(CfRef<CTFontDescriptor>, bool)> {
         let len = descriptors.len();
         if len == 0 {
@@ -334,23 +335,24 @@ mod platform {
             unsafe { descriptor_at(descriptors, i, desc_ty) }
         };
         let idx = index as usize;
-        let Some(want) = exp.want_ps.as_deref() else {
-            return at(idx)
-                .filter(|desc| descriptor_matches_face(desc, exp))
-                .map(|desc| (desc, false));
-        };
-        if let Some(desc) = at(idx)
-            && descriptor_ps_name(&desc).as_deref() == Some(want)
-            && descriptor_matches_face(&desc, exp)
+        if let Some(want) = exp.want_ps.as_deref() {
+            if let Some(desc) = at(idx)
+                && descriptor_ps_name(&desc).as_deref() == Some(want)
+                && descriptor_matches_face(&desc, exp)
+            {
+                return Some((desc, false));
+            }
+            if let Some(desc) = (0..len).filter(|&i| i != idx).find_map(|i| {
+                let desc = at(i)?;
+                (descriptor_ps_name(&desc).as_deref() == Some(want)
+                    && descriptor_matches_face(&desc, exp))
+                .then_some(desc)
+            }) {
+                return Some((desc, false));
+            }
+        } else if allow_index_fallback
+            && let Some(desc) = at(idx).filter(|desc| descriptor_matches_face(desc, exp))
         {
-            return Some((desc, false));
-        }
-        if let Some(desc) = (0..len).filter(|&i| i != idx).find_map(|i| {
-            let desc = at(i)?;
-            (descriptor_ps_name(&desc).as_deref() == Some(want)
-                && descriptor_matches_face(&desc, exp))
-            .then_some(desc)
-        }) {
             return Some((desc, false));
         }
         if exp.instance_ps.is_empty() {
@@ -368,10 +370,11 @@ mod platform {
         url: &CFURL,
         index: u32,
         exp: &FaceExpect,
+        allow_index_fallback: bool,
     ) -> Option<(CfRef<CTFontDescriptor>, bool)> {
         let descriptors = create_font_descriptors_from_url(url)?;
         // SAFETY: `create_font_descriptors_from_url` returns `CTFontDescriptor` elements.
-        unsafe { select_from_array(&descriptors, index, exp) }
+        unsafe { select_from_array(&descriptors, index, exp, allow_index_fallback) }
     }
 
     fn push_url(
@@ -490,19 +493,27 @@ mod platform {
         urls
     }
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[cfg_attr(not(all(test, target_os = "macos")), allow(dead_code))]
+    pub(super) enum ResolutionTier {
+        Data,
+        BlobPathUrl,
+        DiscoveredUrl,
+    }
+
     fn resolve_base_descriptor(
         blob: &FontBlob,
         index: u32,
         font_ref: &FontRef<'_>,
         exp: &FaceExpect,
-    ) -> Option<(CfRef<CTFontDescriptor>, bool)> {
+    ) -> Option<(CfRef<CTFontDescriptor>, bool, ResolutionTier)> {
         if let Some(data) = apple_cf::font_data(blob)
             && let Some(descriptors) = create_font_descriptors_from_data(&data)
         {
             // SAFETY: `create_font_descriptors_from_data` returns `CTFontDescriptor` elements.
-            let found = unsafe { select_from_array(&descriptors, index, exp) };
-            if found.is_some() {
-                return found;
+            let found = unsafe { select_from_array(&descriptors, index, exp, true) };
+            if let Some((desc, inst)) = found {
+                return Some((desc, inst, ResolutionTier::Data));
             }
         }
         // System-reserved collections such as `PingFangUI.ttc` return 0 descriptors from in-memory
@@ -514,13 +525,17 @@ mod platform {
                 .flatten()
         });
         if let Some(url) = tried_url.as_ref()
-            && let Some(found) = select_from_url(url, index, exp)
+            && let Some((desc, inst)) = select_from_url(url, index, exp, true)
         {
-            return Some(found);
+            return Some((desc, inst, ResolutionTier::BlobPathUrl));
+        }
+        if exp.want_ps.is_none() && exp.instance_ps.is_empty() {
+            return None;
         }
         discover_candidate_urls(font_ref, exp.want_ps.as_deref(), tried_url.as_ref())
             .into_iter()
-            .find_map(|url| select_from_url(&url, index, exp))
+            .find_map(|url| select_from_url(&url, index, exp, false))
+            .map(|(desc, inst)| (desc, inst, ResolutionTier::DiscoveredUrl))
     }
 
     fn user_axis_values(
@@ -570,22 +585,22 @@ mod platform {
             .collect()
     }
 
-    fn open_descriptor(
+    fn open_descriptor_inner(
         blob: &FontBlob,
         index: u32,
         font_ref: &FontRef<'_>,
         coords: &[i16],
-    ) -> Option<CfRef<CTFontDescriptor>> {
+    ) -> Option<(CfRef<CTFontDescriptor>, ResolutionTier)> {
         rune_objc::autoreleasepool(|| {
             let exp = FaceExpect::from_font(font_ref)?;
-            let (base, matched_fvar_instance_fallback) =
+            let (base, matched_fvar_instance_fallback, tier) =
                 resolve_base_descriptor(blob, index, font_ref, &exp)?;
             if !matched_fvar_instance_fallback && !coords.iter().any(|&c| c != 0) {
-                return Some(base);
+                return Some((base, tier));
             }
             let axes = user_axis_values(font_ref, coords, matched_fvar_instance_fallback);
             if axes.is_empty() {
-                return Some(base);
+                return Some((base, tier));
             }
             let keys: Vec<_> = axes
                 .iter()
@@ -611,8 +626,34 @@ mod platform {
             // SAFETY: `base` is valid and `attrs` maps `kCTFontVariationAttribute` to a valid
             // variation dictionary.
             let varied = unsafe { base.copy_with_attributes(&attrs) };
-            varied.or(Some(base))
+            let desc = if matched_fvar_instance_fallback {
+                // Fail closed if resetting a named `fvar` instance's axes fails.
+                varied?
+            } else {
+                varied.unwrap_or(base)
+            };
+            Some((desc, tier))
         })
+    }
+
+    fn open_descriptor(
+        blob: &FontBlob,
+        index: u32,
+        font_ref: &FontRef<'_>,
+        coords: &[i16],
+    ) -> Option<CfRef<CTFontDescriptor>> {
+        open_descriptor_inner(blob, index, font_ref, coords).map(|(desc, _)| desc)
+    }
+
+    #[cfg(test)]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(super) fn resolve_descriptor_tier(
+        blob: &FontBlob,
+        index: u32,
+        font_ref: &FontRef<'_>,
+        coords: &[i16],
+    ) -> Option<ResolutionTier> {
+        open_descriptor_inner(blob, index, font_ref, coords).map(|(_, tier)| tier)
     }
 
     /// Rasterizes `job.glyph` into a top-down grayscale alpha mask (`0..=255`) with baseline-up
