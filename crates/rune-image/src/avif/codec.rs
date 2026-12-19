@@ -138,6 +138,7 @@ pub(super) fn decode_avif(
 
     #[cfg(target_vendor = "apple")]
     {
+        let premultiplied_alpha = avif.premultiplied_alpha;
         let _ = (frame_size_limit, avif);
         let transform = if has_icc {
             None
@@ -149,7 +150,8 @@ pub(super) fn decode_avif(
         };
         let retag_raw_rgb =
             has_icc || transform.is_some() || cicp.is_preserved_srgb_transfer_wide_gamut();
-        let mut decoded = apple::decode_avif(bytes, limits, retag_raw_rgb, transform)?;
+        let mut decoded =
+            apple::decode_avif(bytes, limits, premultiplied_alpha, retag_raw_rgb, transform)?;
         decoded.cicp = cicp;
         Ok(decoded)
     }
