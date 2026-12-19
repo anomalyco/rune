@@ -9239,6 +9239,21 @@ test('announceA11y pre-mounts polite/assertive live regions, coalesces same-fram
         rafQueue.shift()();
         assert.equal(polite.textContent, 'Copied');
 
+        // Trailing U+200B markers are stripped before blank-checking and joining.
+        bridge.announceA11y(h, '\u200B', false);
+        assert.equal(rafQueue.length, 0);
+        assert.equal(polite.textContent, 'Copied');
+        bridge.announceA11y(h, 'Saved.\u200B', false);
+        bridge.announceA11y(h, 'Copied', false);
+        assert.equal(rafQueue.length, 1);
+        rafQueue.shift()();
+        assert.equal(polite.textContent, 'Saved. Copied');
+        // Alternating U+200B repeat on a later frame still clears and re-announces cleanly.
+        bridge.announceA11y(h, 'Saved. Copied\u200B', false);
+        assert.equal(polite.textContent, '');
+        rafQueue.shift()();
+        assert.equal(polite.textContent, 'Saved. Copied');
+
         bridge.destroy(h);
         assert.equal(h.live, null);
         assert.equal(polite.parentElement, null);

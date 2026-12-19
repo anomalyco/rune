@@ -6034,7 +6034,9 @@ function createLiveRegion(kind, a11y) {
 // before the frame lets identical consecutive announcements re-announce.
 export function announceA11y(h, text, assertive) {
     if (h.disposed) return;
-    const trimmed = typeof text === 'string' ? text.trim() : '';
+    // Strip trailing U+200B (appended by Rust's Announcement::words on alternating repeats)
+    // before blank-checking and joining so "Saved.\u200B" + "Copied" yields "Saved. Copied".
+    const trimmed = typeof text === 'string' ? text.replace(/[\s\u200B]+$/, '').trim() : '';
     if (!trimmed) return;
     h.live ??= {};
     const kind = assertive ? 'assertive' : 'polite';

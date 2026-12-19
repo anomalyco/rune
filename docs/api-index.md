@@ -1236,7 +1236,7 @@ marked with `` `[cfg(...)]` ``. Search with e.g. `rg on_input_change docs/api-in
 
 ## Cx (119)
 
-- `Cx::a11y_active(&self) -> bool` — Whether the native accessibility adapter has activated this surface's accessibility tree. [crates/rune-el/src/runtime/cx.rs:409]
+- `Cx::a11y_active(&self) -> bool` — Whether accessibility is active (native adapter attached, or always `true` on `wasm32`, matching `Tx::assistive_technology`). [crates/rune-el/src/runtime/cx.rs:409]
 - `Cx::absorb<T>(&mut self, other: Cx<T>)` — Takes back a `Self::retype`d context a nested view ran with: its overrides, and the caret and layout reads it added. [crates/rune-el/src/runtime/cx.rs:403]
 - `Cx::accent(&self) -> Color` — The user's accent colour for this window's appearance: System Settings › Appearance on macOS, Settings › Personalization › Colors on Windows (`AccentDark1` light… [crates/rune-el/src/runtime/cx/window.rs:712]
 - `Cx::active_app_drag(&self) -> Option<ActiveAppDragInfo>` — Read-only snapshot of the currently active in-app payload drag session (including `ActiveAppDragInfo::pointer` in this window's logical points). [crates/rune-el/src/runtime/cx.rs:791]
