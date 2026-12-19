@@ -60,8 +60,10 @@ pub const EXT_SWAPCHAIN_COLORSPACE_NAME: &CStr = c"VK_EXT_swapchain_colorspace";
 pub const EXT_DEBUG_UTILS_NAME: &CStr = c"VK_EXT_debug_utils";
 pub const LUNARG_DIRECT_DRIVER_LOADING_NAME: &CStr = c"VK_LUNARG_direct_driver_loading";
 
-// Device extension names (20)
+// Device extension names (23)
 pub const KHR_SWAPCHAIN_NAME: &CStr = c"VK_KHR_swapchain";
+pub const KHR_16BIT_STORAGE_NAME: &CStr = c"VK_KHR_16bit_storage";
+pub const KHR_SHADER_FLOAT16_INT8_NAME: &CStr = c"VK_KHR_shader_float16_int8";
 pub const KHR_SWAPCHAIN_MUTABLE_FORMAT_NAME: &CStr = c"VK_KHR_swapchain_mutable_format";
 pub const KHR_IMAGE_FORMAT_LIST_NAME: &CStr = c"VK_KHR_image_format_list";
 pub const KHR_INCREMENTAL_PRESENT_NAME: &CStr = c"VK_KHR_incremental_present";

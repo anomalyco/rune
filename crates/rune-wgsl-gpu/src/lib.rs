@@ -51,7 +51,7 @@ mod native {
         parse_and_validate_with_caps,
     };
     #[cfg(not(any(target_vendor = "apple", target_os = "windows")))]
-    use rune_wgsl::{SpvOptions, compile_to_spv};
+    use rune_wgsl::{SpvOptions, WgslCapabilities, parse_and_validate_with_caps, spv};
 
     static INSTALLED: Once = Once::new();
 
@@ -160,14 +160,23 @@ mod native {
 
     #[cfg(not(any(target_vendor = "apple", target_os = "windows")))]
     fn emit_spv(req: &SpvEmitRequest<'_>) -> Result<SpvEmitResponse, String> {
+        let module = parse_and_validate_with_caps(req.source, WgslCapabilities::all())
+            .map_err(|e| e.to_string())?;
+        if !req.shader_f16 && module.enables_f16() {
+            return Err(
+                "shader uses `enable f16;`, which requires `Features::SHADER_F16` on the device"
+                    .to_owned(),
+            );
+        }
         let mut opts = SpvOptions {
             entry_point: req.entry_point.map(str::to_owned),
+            shader_f16: req.shader_f16,
             ..Default::default()
         };
         for &(k, v) in req.constants {
             opts.overrides.insert(k.to_owned(), v);
         }
-        compile_to_spv(req.source, &opts)
+        spv::emit_spv(&module, &opts)
             .map(|words| SpvEmitResponse { words })
             .map_err(|e| e.to_string())
     }

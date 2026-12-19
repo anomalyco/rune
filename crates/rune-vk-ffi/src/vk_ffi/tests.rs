@@ -59,6 +59,10 @@ fn fixed_array_driver_output_struct_sizes_and_alignments() {
         assert_eq!(align_of::<PhysicalDeviceProperties>(), 8);
         assert_eq!(size_of::<PhysicalDeviceDescriptorIndexingFeatures>(), 96);
         assert_eq!(align_of::<PhysicalDeviceDescriptorIndexingFeatures>(), 8);
+        assert_eq!(size_of::<PhysicalDevice16BitStorageFeatures>(), 32);
+        assert_eq!(align_of::<PhysicalDevice16BitStorageFeatures>(), 8);
+        assert_eq!(size_of::<PhysicalDeviceShaderFloat16Int8Features>(), 24);
+        assert_eq!(align_of::<PhysicalDeviceShaderFloat16Int8Features>(), 8);
         assert_eq!(size_of::<PhysicalDeviceDrmPropertiesEXT>(), 56);
         assert_eq!(size_of::<PhysicalDevicePCIBusInfoPropertiesEXT>(), 32);
         assert_eq!(size_of::<AndroidHardwareBufferPropertiesANDROID>(), 32);
@@ -150,6 +154,8 @@ fn default_s_types_and_push_next_chain_order() {
     assert_eq!(props2.s_type, StructureType::PHYSICAL_DEVICE_PROPERTIES_2);
     assert_eq!(pci.s_type, StructureType::PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT);
     assert_eq!(drm.s_type, StructureType::PHYSICAL_DEVICE_DRM_PROPERTIES_EXT);
+    assert_eq!(PhysicalDevice16BitStorageFeatures::default().s_type, StructureType::PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES);
+    assert_eq!(PhysicalDeviceShaderFloat16Int8Features::default().s_type, StructureType::PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES);
     assert!(props2.p_next.is_null());
 
     // SAFETY: all three structs start with `(StructureType, *mut c_void)` and live on stack.

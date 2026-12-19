@@ -24,11 +24,8 @@ mod ops_tests;
 pub(super) use ext_builtins::{
     MEM_SEM_NONE, MEM_SEM_WORKGROUP, OP_ATOMIC_STORE, OP_CONTROL_BARRIER, SCOPE_WORKGROUP,
 };
-pub(super) use ops::is_float;
-use ops::{
-    common_numeric_scalar, normalize_spv_val_ty, resolve_logical_type, scalar_of, spv_scalar,
-    with_scalar,
-};
+pub(super) use ops::{is_float, is_module_const_or_override_half, resolve_logical_type, scalar_of};
+use ops::with_scalar;
 
 const OP_ARRAY_LENGTH: u16 = 68;
 pub(super) const OP_DPDX: u16 = 207;
@@ -120,7 +117,8 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         // Scalar constructors & casts: f32/f16/u32/i32/bool (0-arg zero or 1-arg cast)
         if matches!(callee, "f32" | "f16" | "u32" | "i32" | "bool") && args.len() <= 1 {
             let emit_ty = match callee {
-                "f32" | "f16" => Type::Scalar(Scalar::F32),
+                "f32" => Type::Scalar(Scalar::F32),
+                "f16" => Type::Scalar(self.b.float_scalar(true)),
                 "u32" => Type::Scalar(Scalar::U32),
                 "i32" => Type::Scalar(Scalar::I32),
                 _ => Type::Scalar(Scalar::Bool),
@@ -143,7 +141,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         }
 
         // Matrix constructors (including aliases): matCxR / matCxRf / matCxRh
-        if let Some(mat_val) = self.try_emit_mat_ctor(callee, args)? {
+        if let Some(mat_val) = self.try_emit_mat_ctor(callee, template_args, args)? {
             return Ok(mat_val);
         }
 
@@ -211,7 +209,11 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 Some(TemplateArg::Type(t))
                     if matches!(resolve_logical_type(self.b.module, t), Ok(Type::Scalar(Scalar::F16)))
             );
-        let scalar_opt = scalar_opt.map(spv_scalar);
+        let scalar_opt = if explicit_half && self.b.native_f16() {
+            Some(Scalar::F16)
+        } else {
+            scalar_opt.map(|s| self.b.spv_scalar(s))
+        };
         if args.is_empty() {
             let s = scalar_opt.unwrap_or(Scalar::F32);
             let ty = Type::Vec(n, if explicit_half { Scalar::F16 } else { s });
@@ -231,11 +233,11 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         };
         let s = scalar_opt.unwrap_or_else(|| {
             if evals.iter().any(|v| is_float(&v.ty)) {
-                Scalar::F32
+                self.b.float_scalar(logical_half)
             } else if evals.iter().any(|v| scalar_of(&v.ty) == Scalar::U32) {
                 Scalar::U32
             } else {
-                evals.first().map_or(Scalar::F32, |v| spv_scalar(scalar_of(&v.ty)))
+                evals.first().map_or(Scalar::F32, |v| self.b.spv_scalar(scalar_of(&v.ty)))
             }
         });
         let target = Type::Vec(n, s);
@@ -254,7 +256,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             match v.ty {
                 Type::Scalar(_) => comps.push(self.convert_value(v, &Type::Scalar(s))?.id),
                 Type::Vec(m, vs) => {
-                    let cv = if spv_scalar(vs) == s {
+                    let cv = if self.b.spv_scalar(vs) == s {
                         v
                     } else {
                         self.convert_value(v, &Type::Vec(m, s))?
@@ -299,7 +301,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 args.len()
             )));
         }
-        let emit_hint = elem_hint.as_ref().map(normalize_spv_val_ty);
+        let emit_hint = elem_hint.as_ref().map(|t| self.b.normalize_val_ty(t));
         let mut elems = Vec::with_capacity(args.len());
         for a in args {
             elems.push(self.emit_expr(a, emit_hint.as_ref())?);
@@ -327,7 +329,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
     fn emit_dot(&mut self, a_expr: &Expr, b_expr: &Expr) -> Result<Val, WgslError> {
         let a = self.emit_expr(a_expr, None)?;
         let b_hint = match a.ty {
-            Type::Vec(n, s) => Some(Type::Vec(n, spv_scalar(s))),
+            Type::Vec(n, s) => Some(Type::Vec(n, self.b.spv_scalar(s))),
             _ => None,
         };
         let b = self.emit_expr(b_expr, b_hint.as_ref())?;
@@ -343,14 +345,15 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         if is_float(&a.ty) || is_float(&b.ty) {
             let is_half = self.is_logical_half_expr(a_expr, &a.ty)
                 || self.is_logical_half_expr(b_expr, &b.ty);
-            let vty = Type::Vec(n, Scalar::F32);
+            let fs = self.b.float_scalar(is_half);
+            let vty = Type::Vec(n, fs);
             let (a, b) = (self.coerce(a, &vty)?, self.coerce(b, &vty)?);
-            let f32_ty = self.b.intern_type(SpvType::F32)?;
+            let f_tid = self.b.intern_type(self.b.spv_type_for(&Type::Scalar(fs), false)?)?;
             let id = self.b.alloc_id();
-            push_inst(&mut self.body, OP_DOT, &[f32_ty, id, a.id, b.id]);
+            push_inst(&mut self.body, OP_DOT, &[f_tid, id, a.id, b.id]);
             return Ok(Val { id, ty: Type::Scalar(if is_half { Scalar::F16 } else { Scalar::F32 }) });
         }
-        let s = match (spv_scalar(scalar_of(&a.ty)), spv_scalar(scalar_of(&b.ty))) {
+        let s = match (self.b.spv_scalar(scalar_of(&a.ty)), self.b.spv_scalar(scalar_of(&b.ty))) {
             (Scalar::U32, Scalar::U32 | Scalar::I32) | (Scalar::I32, Scalar::U32) => Scalar::U32,
             (Scalar::I32, Scalar::I32) => Scalar::I32,
             (sa, sb) => {
@@ -452,12 +455,12 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             "select" if args.len() == 3 => {
                 let f = self.emit_expr(&args[0], None)?;
                 let hint = matches!(f.ty, Type::Scalar(_) | Type::Vec(..))
-                    .then(|| Type::Scalar(spv_scalar(scalar_of(&f.ty))));
+                    .then(|| Type::Scalar(self.b.spv_scalar(scalar_of(&f.ty))));
                 let t = self.emit_expr(&args[1], hint.as_ref())?;
                 let (f, t, res_ty) = if matches!(f.ty, Type::Scalar(_) | Type::Vec(..)) {
                     let is_half = self.is_logical_half_expr(&args[0], &f.ty)
                         || self.is_logical_half_expr(&args[1], &t.ty);
-                    let target = wide_ty(&[&f.ty, &t.ty], common_numeric_scalar(&[&f.ty, &t.ty]));
+                    let target = wide_ty(&[&f.ty, &t.ty], self.b.common_numeric_scalar(&[&f.ty, &t.ty], is_half));
                     let (f, t) = (self.coerce(f, &target)?, self.coerce(t, &target)?);
                     (f, t, maybe_half_ty(target, is_half))
                 } else {
@@ -492,7 +495,6 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             "arrayLength" if args.len() == 1 => self.emit_array_length(&args[0])?,
             "dot" if args.len() == 2 => self.emit_dot(&args[0], &args[1])?,
             "cross" if args.len() == 2 => {
-                let v3f = Type::Vec(3, Scalar::F32);
                 let a = self.emit_expr(&args[0], None)?;
                 let b = self.emit_expr(&args[1], None)?;
                 if !matches!(a.ty, Type::Vec(3, s) if s != Scalar::Bool)
@@ -504,19 +506,23 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     )));
                 }
                 let is_half = self.any_logical_half(&[(&args[0], &a.ty), (&args[1], &b.ty)]);
-                let (a, b) = (self.coerce(a, &v3f)?, self.coerce(b, &v3f)?);
-                let tid = self.b.intern_type(SpvType::Vec(3, Scalar::F32))?;
-                Val { id: self.emit_ext(tid, GLSL_CROSS, &[a.id, b.id]), ty: maybe_half_ty(v3f, is_half) }
+                let fs = self.b.float_scalar(is_half);
+                let v3 = Type::Vec(3, fs);
+                let (a, b) = (self.coerce(a, &v3)?, self.coerce(b, &v3)?);
+                let tid = self.b.intern_type(SpvType::Vec(3, fs))?;
+                Val { id: self.emit_ext(tid, GLSL_CROSS, &[a.id, b.id]), ty: maybe_half_ty(v3, is_half) }
             }
             "transpose" if args.len() == 1 => self.emit_transpose(&args[0])?,
             "determinant" if args.len() == 1 => self.emit_determinant(&args[0])?,
             "length" if args.len() == 1 => {
                 let a = self.emit_expr(&args[0], Some(&f32_ty))?;
                 let is_half = self.is_logical_half_expr(&args[0], &a.ty);
-                let target_ty = wide_ty(&[&a.ty], Scalar::F32);
+                let fs = self.b.float_scalar(is_half);
+                let target_ty = wide_ty(&[&a.ty], fs);
                 let a = self.splat_or_coerce(a, &target_ty)?;
-                let f32_tid = self.b.intern_type(SpvType::F32)?;
-                Val { id: self.emit_ext(f32_tid, GLSL_LENGTH, &[a.id]), ty: maybe_half_ty(f32_ty, is_half) }
+                let f_ty = Type::Scalar(fs);
+                let f_tid = self.b.intern_type(self.b.spv_type_for(&f_ty, false)?)?;
+                Val { id: self.emit_ext(f_tid, GLSL_LENGTH, &[a.id]), ty: maybe_half_ty(f_ty, is_half) }
             }
             "round" | "floor" | "ceil" | "fract" | "sin" | "cos" | "atan" | "sinh" | "exp"
             | "log" | "sqrt" | "inverseSqrt" | "normalize"
@@ -536,7 +542,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         a.ty
                     )));
                 }
-                let target_ty = wide_ty(&[&a.ty], Scalar::F32);
+                let target_ty = wide_ty(&[&a.ty], self.b.float_scalar(is_half));
                 let a = self.splat_or_coerce(a, &target_ty)?;
                 let inst = match callee {
                     "round" => GLSL_ROUND_EVEN,
@@ -593,13 +599,14 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             "abs" | "sign" if args.len() == 1 => {
                 let a = self.emit_expr(&args[0], None)?;
                 let is_half = self.is_logical_half_expr(&args[0], &a.ty);
-                let s = spv_scalar(scalar_of(&a.ty));
-                let res_ty = maybe_half_ty(normalize_spv_val_ty(&a.ty), is_half);
+                let s = self.b.common_numeric_scalar(&[&a.ty], is_half);
+                let res_ty = maybe_half_ty(self.b.normalize_val_ty(&a.ty), is_half);
+                let a = self.coerce(a, &res_ty)?;
                 let inst = if callee == "abs" {
-                    if s == Scalar::F32 { GLSL_F_ABS } else { GLSL_S_ABS }
+                    if matches!(s, Scalar::F32 | Scalar::F16) { GLSL_F_ABS } else { GLSL_S_ABS }
                 } else {
                     match s {
-                        Scalar::F32 => GLSL_F_SIGN,
+                        Scalar::F32 | Scalar::F16 => GLSL_F_SIGN,
                         Scalar::I32 => GLSL_S_SIGN,
                         other => {
                             return Err(WgslError::msg(format!(

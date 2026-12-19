@@ -10,7 +10,7 @@ mod body;
 mod enable;
 #[cfg(test)]
 mod enable_tests;
-mod eval;
+pub(crate) mod eval;
 mod io;
 mod matrix;
 mod ops;

@@ -73,14 +73,14 @@ pub(super) struct FnCtx<'a, 'b> {
 
 pub(crate) fn emit_helper_fn(b: &mut SpvBuilder<'_>, f: &FnDecl) -> Result<(), WgslError> {
     let ret_ty = match &f.return_ty {
-        Some(t) => resolve_ast_type(b.module, t)?,
+        Some(t) => b.resolve_type(t)?,
         None => Type::Void,
     };
     let mut param_tys = Vec::with_capacity(f.params.len());
     let mut spv_param_tys = Vec::with_capacity(f.params.len());
     let mut param_flags = Vec::with_capacity(f.params.len());
     for p in &f.params {
-        let pt = resolve_ast_type(b.module, &p.ty)?;
+        let pt = b.resolve_type(&p.ty)?;
         let (arrayed, ms) = (is_ast_depth_array_2d(b.module, &p.ty), is_ast_ms_2d(b.module, &p.ty));
         let spt = if is_handle_type(&pt) {
             SpvType::Ptr(SC_UNIFORM_CONSTANT, Box::new(b.handle_spv_type(&pt, arrayed, ms)?))
@@ -165,7 +165,7 @@ pub(crate) fn emit_entry_point(
 
     // Entry point inputs -> Input storage-class variables
     for (idx, p) in f.params.iter().enumerate() {
-        let pt = resolve_ast_type(b.module, &p.ty)?;
+        let pt = b.resolve_type(&p.ty)?;
         if let Type::Struct(sn) = &pt {
             let sl = b
                 .module
@@ -231,7 +231,7 @@ pub(crate) fn emit_entry_point(
 
     // Entry point outputs -> Output storage-class variables
     let ret_ty = match &f.return_ty {
-        Some(t) => resolve_ast_type(b.module, t)?,
+        Some(t) => b.resolve_type(t)?,
         None => Type::Void,
     };
     let mut writes_frag_depth = false;
@@ -392,7 +392,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 res
             }
             Stmt::Let { name, ty, init, .. } | Stmt::Const { name, ty, init, .. } => {
-                let hint = ty.as_ref().map(|t| resolve_ast_type(self.b.module, t)).transpose()?;
+                let hint = ty.as_ref().map(|t| self.b.resolve_type(t)).transpose()?;
                 let is_const = matches!(stmt, Stmt::Const { .. });
                 let cval = (is_const && matches!(hint, None | Some(Type::Scalar(Scalar::I32) | Type::Vec(2, Scalar::I32)))).then(|| self.eval_local_const(init)).transpose()?.flatten();
                 let ival = if is_const
@@ -414,13 +414,14 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                     return Err(WgslError::msg(format!("SPIR-V: pointer binding '{name}' requires a pointer initializer")));
                 } else {
                     let v = self.emit_expr(init, hint.as_ref())?;
+                    let v = self.coerce_native_f16(v, hint.as_ref())?;
                     if is_const { LocalSlot::Const { val: v, cval, ival } } else { LocalSlot::Value(v) }
                 };
                 self.locals.insert(name.clone(), slot);
                 Ok(())
             }
             Stmt::Var { name, ty, init, .. } => {
-                let declared = ty.as_ref().map(|t| resolve_ast_type(self.b.module, t)).transpose()?;
+                let declared = ty.as_ref().map(|t| self.b.resolve_type(t)).transpose()?;
                 let init_val = match init {
                     Some(e) => Some(self.emit_expr(e, declared.as_ref())?),
                     None => None,
@@ -573,14 +574,12 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 (Some('u'), _) | (None, Some(Type::Scalar(Scalar::U32))) => {
                     Ok(Val { id: self.b.intern_const_u32(*v as u32)?, ty: Type::Scalar(Scalar::U32) })
                 }
-                (None, Some(Type::Scalar(Scalar::F32))) => {
-                    Ok(Val { id: self.b.intern_const_f32(*v as f32)?, ty: Type::Scalar(Scalar::F32) })
-                }
+                (None, Some(Type::Scalar(Scalar::F32))) => Ok(Val { id: self.b.intern_const_f32(*v as f32)?, ty: Type::Scalar(Scalar::F32) }),
+                (None, Some(Type::Scalar(Scalar::F16))) if self.b.native_f16() => Ok(Val { id: self.b.intern_const_f16(*v as f64)?, ty: Type::Scalar(Scalar::F16) }),
                 _ => Ok(Val { id: self.b.intern_const_i32(*v as i32)?, ty: Type::Scalar(Scalar::I32) }),
             },
-            Expr::Lit(Literal::Float(v, _)) => {
-                Ok(Val { id: self.b.intern_const_f32(*v as f32)?, ty: Type::Scalar(Scalar::F32) })
-            }
+            Expr::Lit(Literal::Float(v, suffix)) if self.b.is_f16_float_lit(*suffix, hint) => Ok(Val { id: self.b.intern_const_f16(*v)?, ty: Type::Scalar(Scalar::F16) }),
+            Expr::Lit(Literal::Float(v, _)) => Ok(Val { id: self.b.intern_const_f32(*v as f32)?, ty: Type::Scalar(Scalar::F32) }),
             Expr::Ident(name) => {
                 if self.const_visiting.is_empty()
                     && let Some(slot) = self.locals.get(name).cloned()
@@ -606,8 +605,8 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         push_inst(&mut self.body, OP_LOAD, &[spv_ty, id, g.var_id]);
                         return Ok(Val { id, ty: g.ty });
                     }
-                    if g.storage_class == SC_UNIFORM && g.wrapped_block && let Type::Mat(c, 2, _) = g.ty {
-                        return self.load_split_uniform_mat(g.var_id, 0, c);
+                    if g.storage_class == SC_UNIFORM && g.wrapped_block && let Type::Mat(c, r, s) = g.ty && matrix::is_split_uniform_mat(r, s) {
+                        return self.load_split_uniform_mat(g.var_id, 0, c, r, s);
                     }
                     let (ptr_id, ty) = if g.wrapped_block {
                         let zero = self.b.intern_const_u32(0)?;
@@ -627,6 +626,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                             Type::Scalar(Scalar::Bool) => Ok(Val { id: self.b.intern_const_bool(v != 0.0)?, ty: ty.clone() }),
                             Type::Scalar(Scalar::U32) => Ok(Val { id: self.b.intern_const_u32(v as u32)?, ty: ty.clone() }),
                             Type::Scalar(Scalar::I32) => Ok(Val { id: self.b.intern_const_i32(v as i32)?, ty: ty.clone() }),
+                            Type::Scalar(Scalar::F16) if self.b.native_f16() => Ok(Val { id: self.b.intern_const_f16(v)?, ty: ty.clone() }),
                             _ => Ok(Val { id: self.b.intern_const_f32(v as f32)?, ty: Type::Scalar(Scalar::F32) }),
                         };
                     }
@@ -652,8 +652,12 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         }
                         crate::check::ConstValue::U32(v) => Ok(Val { id: self.b.intern_const_u32(v)?, ty: Type::Scalar(Scalar::U32) }),
                         crate::check::ConstValue::I32(v) => Ok(Val { id: self.b.intern_const_i32(v)?, ty: Type::Scalar(Scalar::I32) }),
+                        // `check::eval` already rounded `f16` constants directly from `f64` and widened losslessly to `f32`.
+                        crate::check::ConstValue::F32(v) if self.b.native_f16() && self.b.is_const_or_override_f16(name) => Ok(Val { id: self.b.intern_const_f16(f64::from(v))?, ty: Type::Scalar(Scalar::F16) }),
                         crate::check::ConstValue::F32(v) => Ok(Val { id: self.b.intern_const_f32(v)?, ty: Type::Scalar(Scalar::F32) }),
+                        crate::check::ConstValue::AbstractInt(v) if self.b.is_f16_const_target(name, hint) => Ok(Val { id: self.b.intern_const_f16(v as f64)?, ty: Type::Scalar(Scalar::F16) }),
                         crate::check::ConstValue::AbstractInt(v) => Ok(Val { id: self.b.intern_const_i32(v as i32)?, ty: Type::Scalar(Scalar::I32) }),
+                        crate::check::ConstValue::AbstractFloat(v) if self.b.is_f16_const_target(name, hint) => Ok(Val { id: self.b.intern_const_f16(v)?, ty: Type::Scalar(Scalar::F16) }),
                         crate::check::ConstValue::AbstractFloat(v) => Ok(Val { id: self.b.intern_const_f32(v as f32)?, ty: Type::Scalar(Scalar::F32) }),
                     };
                 }
@@ -672,9 +676,12 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                 Err(WgslError::msg("SPIR-V: unexpected address-of expression"))
             }
             Expr::Unary { op, expr } => {
+                if *op == UnOp::Neg && let Expr::Lit(Literal::Float(v, suffix)) = expr.as_ref() && self.b.is_f16_float_lit(*suffix, hint) {
+                    return Ok(Val { id: self.b.intern_const_f16(-*v)?, ty: Type::Scalar(Scalar::F16) });
+                }
                 let v = self.emit_expr(expr, hint)?;
-                if *op == UnOp::Neg && let Type::Mat(c, r, _) = v.ty {
-                    return self.emit_matrix_negate(v.id, c, r);
+                if *op == UnOp::Neg && let Type::Mat(c, r, s) = v.ty {
+                    return self.emit_matrix_negate(v.id, c, r, s);
                 }
                 let ty_id = self.b.intern_type(self.b.spv_type_for(&v.ty, false)?)?;
                 let id = self.b.alloc_id();

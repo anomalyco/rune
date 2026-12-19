@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::calls::parse_vec_ctor;
+use super::f16::{round_cv_f16, round_cv_f16_bits, round_to_f16};
 use super::layout::MAX_COMPOSITE_CONSTITUENTS;
 use super::matrix::{OP_CONSTANT_NULL, resolve_array_len};
 use super::{OP_CONSTANT_COMPOSITE, SpvBuilder, ptr_wg, push_inst};
@@ -256,53 +257,7 @@ fn check_not_override(module: &ValidatedModule, name: &str) -> Result<(), WgslEr
     Ok(())
 }
 
-/// Rounds `v` directly to IEEE-754 binary16 (round-to-nearest, ties-to-even) and widens to `f32`.
-fn round_to_f16(v: f64) -> f32 {
-    let b = v.to_bits();
-    let sign = ((b >> 32) as u32) & 0x8000_0000;
-    let exp = ((b >> 52) & 0x7ff) as i32;
-    let mant = b & 0x000f_ffff_ffff_ffff;
-    if exp == 0x7ff {
-        return f32::from_bits(sign | if mant == 0 { 0x7f80_0000 } else { 0x7fc0_0000 });
-    }
-    let rne = |sig: u64, sh: u32| -> u32 {
-        let q = (sig >> sh) as u32;
-        let r = sig & ((1u64 << sh) - 1);
-        let half = 1u64 << (sh - 1);
-        q + u32::from(r > half || (r == half && (q & 1) != 0))
-    };
-    let e = exp - 1008; // rebias binary64 (1023) to binary16 (15)
-    let (h_exp, h_mant) = if e >= 31 {
-        (31, 0)
-    } else if e > 0 {
-        let m = rne(mant, 42);
-        (e as u32 + (m >> 10), m & 0x3ff)
-    } else if e >= -10 {
-        let m = rne(mant | (1u64 << 52), (43 - e) as u32);
-        (m >> 10, m & 0x3ff)
-    } else {
-        (0, 0)
-    };
-    f32::from_bits(if h_exp >= 31 {
-        sign | 0x7f80_0000
-    } else if h_exp == 0 && h_mant == 0 {
-        sign
-    } else if h_exp == 0 {
-        let sh = h_mant.leading_zeros() - 21;
-        sign | ((113 - sh) << 23) | (((h_mant << sh) & 0x3ff) << 13)
-    } else {
-        sign | ((h_exp + 112) << 23) | (h_mant << 13)
-    })
-}
 
-fn round_cv_f16(cv: ConstValue) -> Option<f32> {
-    Some(round_to_f16(match cv {
-        ConstValue::F32(v) => f64::from(v),
-        ConstValue::AbstractFloat(v) => v,
-        ConstValue::AbstractInt(v) => v as f64,
-        _ => return None,
-    }))
-}
 
 #[derive(Default)]
 pub(super) struct PrivConstCtx<'a> {
@@ -522,6 +477,10 @@ impl<'a> SpvBuilder<'a> {
             Scalar::U32 => self.intern_const_u32(cv.as_u32().ok_or_else(|| WgslError::msg(PRIV_INIT_ERR))?),
             Scalar::I32 => self.intern_const_i32(cv.as_i32().ok_or_else(|| WgslError::msg(PRIV_INIT_ERR))?),
             Scalar::F32 => self.intern_const_f32(cv.as_f32().ok_or_else(|| WgslError::msg(PRIV_INIT_ERR))?),
+            Scalar::F16 if self.native_f16() => {
+                let bits = round_cv_f16_bits(cv).ok_or_else(|| WgslError::msg(PRIV_INIT_ERR))?;
+                self.intern_const_f16_bits(bits)
+            }
             Scalar::F16 => self.intern_const_f32(round_cv_f16(cv).ok_or_else(|| WgslError::msg(PRIV_INIT_ERR))?),
         }
     }
@@ -531,6 +490,7 @@ impl<'a> SpvBuilder<'a> {
             Scalar::Bool => self.intern_const_bool(false),
             Scalar::U32 => self.intern_const_u32(0),
             Scalar::I32 => self.intern_const_i32(0),
+            Scalar::F16 if self.native_f16() => self.intern_const_f16_bits(0),
             Scalar::F32 | Scalar::F16 => self.intern_const_f32(0.0),
         }
     }

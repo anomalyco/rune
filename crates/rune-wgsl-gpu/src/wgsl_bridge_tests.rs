@@ -43,6 +43,7 @@ fn install_wires_active_target_backend_and_rejects_inactive_hooks() {
         source: MINIMAL_COMPUTE_WGSL,
         constants: &[],
         entry_point: None,
+        shader_f16: false,
     };
 
     #[cfg(target_vendor = "apple")]
@@ -84,6 +85,23 @@ fn install_wires_active_target_backend_and_rejects_inactive_hooks() {
     {
         let spv = (table.emit_spv)(&spv_req).expect("Vulkan bridge must emit SPIR-V");
         assert_eq!(spv.words.first().copied(), Some(0x0723_0203));
+        let f16_wgsl = "enable f16; @group(0) @binding(0) var<storage, read_write> b: array<f16>; @compute @workgroup_size(1) fn main() { b[0] = 1.0h; }";
+        let f16_denied = (table.emit_spv)(&SpvEmitRequest {
+            source: f16_wgsl,
+            constants: &[],
+            entry_point: None,
+            shader_f16: false,
+        })
+        .expect_err("enable f16 must be rejected when shader_f16 is false");
+        assert!(f16_denied.contains("SHADER_F16"), "unexpected error: {f16_denied}");
+        let f16_ok = (table.emit_spv)(&SpvEmitRequest {
+            source: f16_wgsl,
+            constants: &[],
+            entry_point: None,
+            shader_f16: true,
+        })
+        .expect("enable f16 must compile when shader_f16 is true");
+        assert_eq!(f16_ok.words.first().copied(), Some(0x0723_0203));
         assert!(
             (table.parse_msl)("wgsl_bridge_test", MINIMAL_COMPUTE_WGSL).is_err(),
             "MSL parse hook must be stubbed on non-Apple native targets"

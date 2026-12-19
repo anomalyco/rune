@@ -244,6 +244,7 @@ pub(super) fn resolve_module_declarations(
     let mut const_order = Vec::with_capacity(ast.consts.len());
     let mut alias_order = Vec::with_capacity(ast.aliases.len());
     let mut struct_order = Vec::with_capacity(ast.structs.len());
+    let mut f16_names = HashSet::new();
 
     for node in post_order {
         match node {
@@ -270,7 +271,10 @@ pub(super) fn resolve_module_declarations(
                     aliases: &ctx.aliases,
                     span: c.span,
                 };
-                if let Some(val) = env.check(&c.init, hint, 0)? {
+                if let Some((val, is_f16)) = env.check_with_f16(&c.init, hint, Some(&f16_names), 0)? {
+                    if is_f16 || matches!(hint, Some(TypeExpr::Named(n)) if n == "f16") {
+                        f16_names.insert(c.name.clone());
+                    }
                     ctx.consts.insert(c.name.clone(), val);
                 } else {
                     ctx.composite_consts.insert(c.name.clone());
