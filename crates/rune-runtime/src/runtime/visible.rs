@@ -288,6 +288,7 @@ impl RuntimeCore {
             }
             let an = self.tree.node(a);
             if let Some(&ad) = self.paint.drawn.get(a) {
+                let ad = self.spatial_offset_xywh(a, ad);
                 let clips_both = an.scroll.is_some()
                     || an.collapsing()
                     || an.vis.cold.get().is_some_and(|vc| vc.clip_radius.is_some() || vc.clip_corners.is_some());
@@ -364,7 +365,7 @@ impl RuntimeCore {
         meta: VisibleMeta,
     ) -> VisibleInput {
         let n = self.tree.node(i);
-        let drawn = self.paint.drawn.get(i).map(|r| r.map(f32::to_bits));
+        let drawn = self.paint.drawn.get(i).map(|&r| self.spatial_offset_xywh(i, r).map(f32::to_bits));
         let presented = self.scene.presented(n.id).is_some();
         // `meta.static_layer_opaque` caches only commit-invariant `vis.layer_opacity`; animated
         // ancestor `OPACITY` / `PRESENCE_OPACITY` / `live_opacity` still flows through
@@ -376,7 +377,7 @@ impl RuntimeCore {
                 .inh_scratch
                 .get(i)
                 .is_some_and(|h| !h.anchor_hidden() && h.opacity > 0.0);
-        let clip = self.screen_clip_of_parent(n.parent()).map(f32::to_bits);
+        let clip = crate::runtime::elements::spatial_clip_px_from(&self.paint, i, self.screen_clip_of_parent(n.parent())).map(f32::to_bits);
         let (root_drawn, inter_clip) = if meta.resolved_root_idx != u32::MAX {
             let root_idx = meta.resolved_root_idx as usize;
             let inter = if meta.has_intermediate_clips || !self.paint.row_mask.is_empty() {
@@ -386,7 +387,7 @@ impl RuntimeCore {
                 None
             };
             (
-                self.paint.drawn.get(root_idx).map(|r| r.map(f32::to_bits)),
+                self.paint.drawn.get(root_idx).map(|&r| self.spatial_offset_xywh(root_idx, r).map(f32::to_bits)),
                 inter,
             )
         } else {

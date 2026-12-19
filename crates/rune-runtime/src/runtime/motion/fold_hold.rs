@@ -393,7 +393,7 @@ impl RuntimeCore {
             && let Some(i) = self.tree.nodes.iter().position(|n| n.id == below.id)
             && let Some(v) = self.tree.nodes.iter().position(|n| n.id == nodes[s].id)
         {
-            let was = sticky::keep_y(&self.paint.drawn, &self.paint.drawn_scale, i, v);
+            let was = sticky::keeps::keep_y_at(&self.paint, self.env.scale, i, v);
             self.scroll.requests.step(requests::Event::Arrive(requests::Request::FoldAnchor(sticky::Keep {
                 path: below.path.clone(),
                 viewport: viewport.clone(),
@@ -411,7 +411,9 @@ impl RuntimeCore {
             let view = self.tree.nodes.iter().position(|n| n.id == nodes[s].id)?;
             let scale = self.paint.drawn_scale_at(view);
             if scale <= 1e-4 { return None; }
-            Some((self.paint.drawn[row][1] - self.paint.drawn[view][1]) / scale)
+            let dr = self.spatial_offset_xywh(row, self.paint.drawn[row]);
+            let dv = self.spatial_offset_xywh(view, self.paint.drawn[view]);
+            Some((dr[1] - dv[1]) / scale)
         }).flatten();
         let shown = raw_row_y.unwrap_or(0.0).max(0.0);
         let leading_hdr = fold_leading_top_header(nodes, geom, j, end);

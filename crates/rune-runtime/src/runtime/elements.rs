@@ -154,7 +154,7 @@ impl RuntimeCore {
     pub fn matched_handovers(&self) -> Vec<MatchedHandover> {
         self.motion.handovers().iter().map(|h| {
             let to_rect = self.tree.node_index.get(&h.to_id)
-                .and_then(|&i| self.paint.drawn.get(i).copied())
+                .and_then(|&i| self.paint.drawn.get(i).map(|&d| self.spatial_offset_xywh(i, d)))
                 .unwrap_or(h.start_rect);
             MatchedHandover {
                 from: h.from_path.clone(),
@@ -199,7 +199,13 @@ impl RuntimeCore {
                         let exiting = self.subtree_exiting(i);
                         let flight = self.motion.flights().iter().find(|f| f.lands(&n.path, n.key.as_deref()));
                         let mut moving = flight.is_some() || animating(n.id) || self.motion.grows.get(&n.id).is_some_and(|g| g.moving());
-                        let drawn = self.offset_xywh_for_presented(i, self.paint.drawn.get(i).copied().unwrap_or_else(|| [p.rect.x, p.rect.y + self.root_y_offset(), p.rect.w, p.rect.h]));
+                        let drawn = self.paint.drawn.get(i).copied().map_or_else(
+                            || {
+                                let fb = [p.rect.x, p.rect.y + self.root_y_offset(), p.rect.w, p.rect.h];
+                                if self.paint.has_active_retained_layers() { self.offset_xywh_for_presented(i, fb) } else { fb }
+                            },
+                            |d| self.offset_xywh_for_presented(i, d),
+                        );
                         // A flight carries the destination's laid-out text, which can be narrower than
                         // its box. Report the box carried along with it, so the element lands on its own
                         // frame instead of jumping out to it when the flight ends.
@@ -723,4 +729,56 @@ rune_core::tls::thread_local! { static ELEMENTS_BUILDS: std::cell::Cell<usize> =
     ELEMENTS_BUILDS.with(|c| c.set(0));
     let out = f();
     (out, ELEMENTS_BUILDS.with(|c| c.get()))
+}
+
+/// Applies node `i`'s active flattened spatial-node translation to `[x, y, w, h]` in logical
+/// points using a split `PaintState` borrow (matching [`RuntimeCore::spatial_offset_xywh`]).
+#[inline(always)]
+pub(crate) fn spatial_offset_xywh_from(
+    paint: &crate::runtime::paint::state::PaintState,
+    scale: f32,
+    i: usize,
+    r: [f32; 4],
+) -> [f32; 4] {
+    let nodes = paint.spatial.nodes();
+    if nodes.is_empty() { return r; }
+    let sid = paint.spatial.cur_sid_of(i);
+    if sid == 0 { return r; }
+    let s = if scale > 0.0 && scale.is_finite() { scale } else { 1.0 };
+    match nodes.get(usize::from(sid)) {
+        Some(sn) => [r[0] + sn.offset[0] / s, r[1] + sn.offset[1] / s, r[2], r[3]],
+        None => r,
+    }
+}
+
+/// Converts node `i`'s parent clip `clip_px` (`[x0, y0, x1, y1]`, device pixels) into window
+/// device pixels by shifting non-open edges by the parent spatial scope and intersecting the
+/// flattened spatial clip chain (preserving exact `NO_CLIP` sentinels).
+#[inline]
+pub(crate) fn spatial_clip_px_from(
+    paint: &crate::runtime::paint::state::PaintState,
+    i: usize,
+    clip_px: [f32; 4],
+) -> [f32; 4] {
+    let nodes = paint.spatial.nodes();
+    if nodes.is_empty() { return clip_px; }
+    let sid = paint.spatial.cur_sid_of(i);
+    if sid == 0 { return clip_px; }
+    let shift_sid = paint.spatial.sticky_owner_parent(sid, i).unwrap_or(sid);
+    let mut clip = if let Some(sn) = (shift_sid != 0).then(|| nodes.get(usize::from(shift_sid))).flatten() {
+        const OPEN: f32 = 9e5;
+        let sh = |v: f32, d: f32| if v.abs() >= OPEN { v } else { v + d };
+        [sh(clip_px[0], sn.offset[0]), sh(clip_px[1], sn.offset[1]), sh(clip_px[2], sn.offset[0]), sh(clip_px[3], sn.offset[1])]
+    } else {
+        clip_px
+    };
+    let mut cur = usize::from(sid);
+    for _ in 0..5 {
+        let Some(sn) = nodes.get(cur) else { break };
+        clip = intersect(clip, sn.clip);
+        let next = ((sn.meta >> 8) & 0xFF) as usize;
+        if next == 0 || next == cur { break; }
+        cur = next;
+    }
+    clip
 }

@@ -230,13 +230,15 @@ impl RuntimeCore {
             row_end,
         );
         let row_target0 = self.node_target(row_start);
-        let [rx, ry] = if row_start < self.paint.drawn.len()
+        let drawn_len = self.paint.drawn.len();
+        let (rx, ry, row_sid) = if row_start < drawn_len
             && (self.paint.drawn[row_start][2] > 0.0 || self.paint.drawn[row_start][3] > 0.0)
         {
-            [
+            (
                 self.paint.drawn[row_start][0],
                 self.paint.drawn[row_start][1],
-            ]
+                self.paint.spatial.cur_sid_of(row_start),
+            )
         } else {
             let [dx, dy] = scrolled_delta_f64(
                 &self.tree.nodes[..present_len],
@@ -244,14 +246,16 @@ impl RuntimeCore {
                 &self.commit.virtuals,
                 row_start,
             );
-            [
+            (
                 (f64::from(row_target0[0]) + dx) as f32,
                 (f64::from(row_target0[1]) + dy) as f32,
-            ]
+                0,
+            )
         };
         let row_local = self.node_local(row_start);
-        if row_start < self.paint.drawn.len() {
+        if row_start < drawn_len {
             self.paint.drawn[row_start] = [rx, ry, row_local.w, row_local.h];
+            self.paint.spatial.record_node_sid(row_start, drawn_len, row_sid);
         }
         if self.scene.contains(row_id) {
             self.scene.land_frame(row_id, row_local);
@@ -287,10 +291,11 @@ impl RuntimeCore {
             let n = &mut self.tree.nodes[j];
             n.epoch = crate::runtime::paint::state::next_epoch();
             let nid = n.id;
-            if j < self.paint.drawn.len() {
+            if j < drawn_len {
                 let dx = target[0] - row_target0[0];
                 let dy = target[1] - row_target0[1];
                 self.paint.drawn[j] = [rx + dx, ry + dy, local.w, local.h];
+                self.paint.spatial.record_node_sid(j, drawn_len, row_sid);
             }
             if self.scene.contains(nid) {
                 self.scene.land_frame(nid, local);

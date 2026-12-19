@@ -523,6 +523,7 @@ impl RuntimeCore {
         };
         let d = self.paint.drawn[b];
         let raw = if d != [0.0; 4] {
+            let d = self.spatial_offset_xywh(b, d);
             [d[0], d[1], d[0] + d[2], d[1] + d[3]]
         } else {
             let geo = self.anchor_geo(inset_win);
@@ -547,7 +548,10 @@ impl RuntimeCore {
         let k = sanitize_zoom(inherited_zoom_inner(&self.tree.nodes, self.key_index_for(&self.tree.nodes), i, &tracked, 0));
         let inset_win = self.anchor_window_bounds(false);
         let d = self.paint.drawn[j];
-        let target = if d != [0.0; 4] { [d[0], d[1], d[0] + d[2], d[1] + d[3]] } else {
+        let target = if d != [0.0; 4] {
+            let d = self.spatial_offset_xywh(j, d);
+            [d[0], d[1], d[0] + d[2], d[1] + d[3]]
+        } else {
             let geo = self.anchor_geo(inset_win);
             let t = geo.anchored_target(j, 0);
             let mut r = if k == 1.0 { t } else { geo.zoomed_rect(j, t, 0) };

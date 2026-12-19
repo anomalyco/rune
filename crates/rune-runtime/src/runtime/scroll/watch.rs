@@ -119,8 +119,8 @@ impl RuntimeCore {
         };
         let track = painted(&path)?;
         let slot = painted(&crate::child_path(&path, "thumb-slot"))?;
-        let a = self.paint.drawn.get(track)?;
-        let b = self.paint.drawn.get(slot)?;
+        let a = self.spatial_offset_xywh(track, *self.paint.drawn.get(track)?);
+        let b = self.spatial_offset_xywh(slot, *self.paint.drawn.get(slot)?);
         let scale = self.paint.drawn_scale_at(track);
         (scale > 1e-4 && b[3] > 0.0).then(|| [(b[1] - a[1]) / scale, b[3] / scale])
     }

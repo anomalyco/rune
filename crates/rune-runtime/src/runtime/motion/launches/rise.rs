@@ -173,9 +173,11 @@ impl Launches {
         let index = std::iter::successors(parent, |&p| nodes[p].parent()).find(|&i| nodes[i].id == viewport)?;
         let h = paint.inh_scratch.get(index)?;
         let (clip, painted) = paint.inh_clips_of(h);
+        let clip = crate::runtime::elements::spatial_clip_px_from(paint, index, clip);
+        let painted = crate::runtime::elements::spatial_clip_px_from(paint, index, painted);
         // A retained scrollport opens its inherited clip for capture. Its
         // own drawn rectangle still gives the visible edge in screen points.
-        let [_, y, _, h] = *paint.drawn.get(index)?;
+        let [_, y, _, h] = crate::runtime::elements::spatial_offset_xywh_from(paint, scale, index, *paint.drawn.get(index)?);
         Some(clip[3].min(painted[3]).min((y + h) * scale))
     }
 

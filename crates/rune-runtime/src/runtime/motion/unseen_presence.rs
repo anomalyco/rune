@@ -214,10 +214,11 @@ impl RuntimeCore {
                 });
             if pinned_scroll { return f32::INFINITY; }
         }
-        let d = self.paint.drawn[i];
+        let d = self.spatial_offset_xywh(i, self.paint.drawn[i]);
         let k = d[3] / shown;
         if k.is_nan() || k <= 0.01 { return f32::INFINITY; }
-        let bottom = (self.screen_clip_of_parent(self.tree.node(i).parent())[3] / self.env.scale).min(self.viewport.1);
+        let clip_px = crate::runtime::elements::spatial_clip_px_from(&self.paint, i, self.screen_clip_of_parent(self.tree.node(i).parent()));
+        let bottom = (clip_px[3] / self.env.scale).min(self.viewport.1);
         let room = bottom - d[1] - d[3];
         let room = if room < 0.0 && room * self.env.scale >= -1.0 { 0.0 } else { room };
         g.h + room / k
@@ -318,23 +319,29 @@ impl RuntimeCore {
             let path_ids = &self.tree.path_ids;
             let node_index = &self.tree.node_index;
             let nodes = &self.tree.nodes;
-            let drawn = &self.paint.drawn;
-            let inh = &self.paint.inh_scratch;
-            let inh_mods = &self.paint.inh_mods;
-            let inh_clips = &self.paint.inh_clips;
-            let inh_cold = &self.paint.inh_cold;
-            let turns = &self.paint.turn_scratch;
+            let paint = &self.paint;
+            let drawn = &paint.drawn;
+            let inh = &paint.inh_scratch;
+            let inh_mods = &paint.inh_mods;
+            let inh_clips = &paint.inh_clips;
+            let inh_cold = &paint.inh_cold;
+            let turns = &paint.turn_scratch;
             v.entering.retain(|key| {
                 let Some(&id) = path_ids.get(node_path(path, Some(key), 0).as_str()) else { return false };
                 let Some(&i) = node_index.get(&id) else { return false };
-                let Some(&[x, y, rw, rh]) = drawn.get(i) else { return false };
+                let Some(&raw) = drawn.get(i) else { return false };
+                let [x, y, rw, rh] = crate::runtime::elements::spatial_offset_xywh_from(paint, s, i, raw);
                 // A row mounting from zero height on a 0-dt poll/timer commit paints at `rh == 0`
                 // before `step_growth` advances `g.h`; wait only while `g.h` is still at zero so a
                 // zero-scale or singular-transform ancestor never traps the row in `entering`.
                 if rh <= 1e-4 && grows.get(&id).is_some_and(|g| g.h <= 1e-4 && g.target > 1e-4) {
                     return true;
                 }
-                let clip = screen_clip_of(nodes[i].parent(), inh, inh_mods, inh_clips, inh_cold, turns);
+                let clip = crate::runtime::elements::spatial_clip_px_from(
+                    paint,
+                    i,
+                    screen_clip_of(nodes[i].parent(), inh, inh_mods, inh_clips, inh_cold, turns),
+                );
                 let shows = (x + rw).min(clip[2] / s).min(w) > x.max(clip[0] / s).max(0.0)
                     && (y + rh).min(clip[3] / s).min(h) > y.max(clip[1] / s).max(0.0);
                 if !shows { land.push(id); }
@@ -623,7 +630,15 @@ impl RuntimeCore {
                 (f64::from(t[3]) + virtual_extra - shift_min[1]) as f32,
             ];
             let drew = olds[i].filter(|&o| { let t = old_geom.target(&self.tree.nodes, o); t[2] > t[0] || t[3] > t[1] });
-            let swept = match drew.map(|o| self.offset_rect_for_presented(o, self.paint.drawn.get(o).map_or_else(|| { let t = old_geom.target(&self.tree.nodes, o); let dy = if self.host.page.is_some() { self.root_y_offset() } else { self.tree.root_slot().map_or(0.0, |r| self.fit_anchor_offset_for(old_geom.h(self.tree.node(r)), self.host.resize_anchor)) }; [t[0], t[1] + dy, t[2], t[3] + dy] }, |d| [d[0], d[1], d[0] + d[2], d[1] + d[3]]))) {
+            let swept = match drew.map(|o| self.paint.drawn.get(o).map_or_else(
+                || {
+                    let t = old_geom.target(&self.tree.nodes, o);
+                    let dy = if self.host.page.is_some() { self.root_y_offset() } else { self.tree.root_slot().map_or(0.0, |r| self.fit_anchor_offset_for(old_geom.h(self.tree.node(r)), self.host.resize_anchor)) };
+                    let fb = [t[0], t[1] + dy, t[2], t[3] + dy];
+                    if self.paint.has_active_retained_layers() { self.offset_rect_for_presented(o, fb) } else { fb }
+                },
+                |d| self.offset_rect_for_presented(o, [d[0], d[1], d[0] + d[2], d[1] + d[3]]),
+            )) {
                 Some(b) => [b[0].min(r[0]), b[1].min(r[1]), b[2].max(r[2]), b[3].max(r[3])],
                 None => r,
             };

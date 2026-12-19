@@ -60,8 +60,9 @@ impl RuntimeCore {
                 .is_some_and(|k| list.index_of(k).is_some_and(|p| range.contains(&p)) && list.drawn.iter().any(|s| s == k));
             let Some(ink) = saved
                 .find(&self.tree.nodes, face.ink)
-                .and_then(|oi| self.paint.drawn.get(oi))
-                .filter(|d| seen && d[3] > 0.0 && (d[3] - geom.h(&nodes[i])).abs() < 0.1)
+                .and_then(|oi| self.paint.drawn.get(oi).map(|&d| (oi, d)))
+                .filter(|&(_, d)| seen && d[3] > 0.0 && (d[3] - geom.h(&nodes[i])).abs() < 0.1)
+                .map(|(oi, d)| self.spatial_offset_xywh(oi, d))
             else {
                 previous = None;
                 continue;

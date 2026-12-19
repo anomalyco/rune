@@ -233,7 +233,9 @@ impl RuntimeCore {
     }
 
     fn anchor_candidate_ok(&self, j: usize, old_j: usize, top: f32, bottom: f32) -> bool {
-        let [_, y, w, h] = self.paint.drawn[old_j];
+        let raw = self.paint.drawn[old_j];
+        if !(raw[2] > 0.0 && raw[3] > 0.0) { return false; }
+        let [_, y, w, h] = self.spatial_offset_xywh(old_j, raw);
         w > 0.0
             && h > 0.0
             && y + h > top + 0.5
@@ -258,8 +260,9 @@ impl RuntimeCore {
         if self.commit.virtuals.contains_key(self.tree.node(s).path.as_str()) {
             return;
         }
-        let top = self.paint.drawn[old_s][1];
-        let win = AnchorWindow { s, old_s, limit, top, bottom: top + self.paint.drawn[old_s][3] };
+        let view = self.spatial_offset_xywh(old_s, self.paint.drawn[old_s]);
+        let top = view[1];
+        let win = AnchorWindow { s, old_s, limit, top, bottom: top + view[3] };
         self.collect_anchor_candidates(s, win, VirtualDepth::Outside, MAX_ANCHOR_DEPTH, out);
     }
 
@@ -287,7 +290,7 @@ impl RuntimeCore {
             let has_children = depth_left > 0
                 && !inner_scroller
                 && self.tree.children(child).any(|c| !(win.old_s != win.s && c < win.s) && c < win.limit && !(child_present && self.tree.is_exiting(c)));
-            let starts_above = self.paint.drawn[old_child][1] < win.top - 0.5;
+            let starts_above = self.spatial_offset_xywh(old_child, self.paint.drawn[old_child])[1] < win.top - 0.5;
 
             if is_virtual {
                 if starts_above && has_children {

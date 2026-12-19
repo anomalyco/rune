@@ -13,9 +13,10 @@ fn painted_source(tree: &types::TreeState, paint: &paint_state::PaintState, i: u
         let id = tree.node(j).id;
         if tree.built_ids.get(j) == Some(&id) { Some(j) } else { tree.built_ids.iter().position(|&old| old == id) }
     };
-    let rect = *paint.drawn.get(built(i)?)?;
+    let (oi, raw) = { let oi = built(i)?; (oi, *paint.drawn.get(oi)?) };
+    let rect = if raw == [0.0; 4] { raw } else { crate::runtime::elements::spatial_offset_xywh_from(paint, scale, oi, raw) };
     let parent = tree.node(i).parent().and_then(built);
-    let clip = screen_clip_of(parent, &paint.inh_scratch, &paint.inh_mods, &paint.inh_clips, &paint.inh_cold, &paint.turn_scratch);
+    let clip = crate::runtime::elements::spatial_clip_px_from(paint, oi, screen_clip_of(parent, &paint.inh_scratch, &paint.inh_mods, &paint.inh_clips, &paint.inh_cold, &paint.turn_scratch));
     Some((rect, clip.map(|v| v / scale)))
 }
 
@@ -265,7 +266,7 @@ impl tracks::MotionState {
             }
             for h in scene.take_handovers() {
                 let start = [h.start.x, h.start.y, h.start.w, h.start.h];
-                let from_rect = built.get(&h.from).and_then(|&k| paint.drawn.get(k).copied()).unwrap_or(start);
+                let from_rect = built.get(&h.from).and_then(|&k| paint.drawn.get(k).map(|&d| crate::runtime::elements::spatial_offset_xywh_from(paint, scale, k, d))).unwrap_or(start);
                 self.record_handover(tracks::RecordedHandover {
                     from_path: tree.node(from_i).path.to_string(),
                     to_path: nodes[i].path.to_string(),
@@ -622,10 +623,9 @@ impl RuntimeCore {
             self.motion.flight_clips().drawn_px(n.id, s).unwrap_or_else(|| {
                 let c = self.screen_clip_of_parent(n.parent());
                 if self.paint.has_active_retained_layers() {
-                    self.presented_clip_for(i, c.map(|v| v / s), false)
-                        .map(|v| v * s)
+                    self.presented_clip_for(i, c.map(|v| v / s), false).map(|v| v * s)
                 } else {
-                    c
+                    crate::runtime::elements::spatial_clip_px_from(&self.paint, i, c)
                 }
             })
         }
