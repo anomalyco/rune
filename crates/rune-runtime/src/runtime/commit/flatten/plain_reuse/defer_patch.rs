@@ -53,8 +53,9 @@ thread_local! {
 ///
 /// Fails closed (`false`) outside a scoped [`Self::for_measurement`] pass (for instance during
 /// isolated retained/remount flattens, drag-preview snapshots, `a11y_active`, `selection_active`,
-/// content-sizing passes, `wasm32`, or whenever a committed [`memo_reuse::FlattenedMemo`] overlaps a
-/// deferred list). Swaps the runtime's reusable `defer_patch_undo` buffer into thread-local storage
+/// content-sizing passes, `wasm32`, whenever a committed [`memo_reuse::FlattenedMemo`] overlaps (or
+/// overlapped before `restore_memo` eviction) a deferred list, or while flattening inside a
+/// `memo_record` subtree). Swaps the runtime's reusable `defer_patch_undo` buffer into thread-local storage
 /// for the duration of `flatten_with_buf` so steady-state ticks avoid reallocating the journal and
 /// interleaved `Runtime`s on the same thread remain isolated.
 pub(crate) struct DeferTextPatchGuard {
@@ -69,19 +70,57 @@ pub(crate) struct DeferTextPatchGuard {
 }
 
 impl DeferTextPatchGuard {
+    /// Returns whether any committed memo span overlaps an active deferred eager-scroll cull list.
+    ///
+    /// Evaluate before `Measurement::restore_memo` so a cache miss that evicts a superseded
+    /// `Built::id` from `memo_reuse.flattened` still gates deferred text patching off for that
+    /// commit and any measurement retry.
     #[inline]
-    pub(crate) fn for_measurement(
-        m: &mut crate::runtime::commit::measurement::Measurement<'_>,
-    ) -> Self {
+    pub(crate) fn has_memo_cull_overlap(
+        m: &crate::runtime::commit::measurement::Measurement<'_>,
+    ) -> bool {
         #[cfg(target_arch = "wasm32")]
         {
             let _ = m;
+            false
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            m.committing
+                && m.prev_eager_culls.iter().any(|c| c.has_deferred)
+                && memo_overlaps_deferred_cull(m)
+        }
+    }
+
+    /// Temporarily clears `ALLOW_DEFER_TEXT_PATCH` while entering a `memo_record` subtree so
+    /// brand-new or missed memos fail closed. Returns the prior flag for [`Self::resume`].
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn suspend() -> bool {
+        ALLOW_DEFER_TEXT_PATCH.with(|c| c.replace(false))
+    }
+
+    /// Restores the flag returned by [`Self::suspend`] when leaving the outermost `memo_record`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn resume(prev: bool) {
+        ALLOW_DEFER_TEXT_PATCH.with(|c| c.set(prev));
+    }
+
+    #[inline]
+    pub(crate) fn for_measurement(
+        m: &mut crate::runtime::commit::measurement::Measurement<'_>,
+        had_memo_cull_overlap: bool,
+    ) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (m, had_memo_cull_overlap);
             Self {}
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
             commit_deferred_text_patches(&mut m.memo_reuse.defer_patch_undo);
-            let allow = can_defer_text_patch(m);
+            let allow = can_defer_text_patch(m, had_memo_cull_overlap);
             let prev = ALLOW_DEFER_TEXT_PATCH.with(|c| c.replace(allow));
             let prev_undo = if allow {
                 let scratch = std::mem::take(&mut m.memo_reuse.defer_patch_undo);
@@ -255,29 +294,20 @@ fn flat_overlaps_cull(flat: &memo_reuse::FlattenedMemo, list_idx: usize, list_en
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn can_defer_text_patch(m: &crate::runtime::commit::measurement::Measurement<'_>) -> bool {
-    if !m.committing
-        || m.a11y_active
-        || m.selection_active
-        || m.content_sizing.fits_any()
-        || m.eager_scroll_cull_disabled
-        || !m.prev_eager_culls.iter().any(|c| c.has_deferred)
-    {
-        return false;
-    }
+fn memo_overlaps_deferred_cull(m: &crate::runtime::commit::measurement::Measurement<'_>) -> bool {
     let memo = &*m.memo_reuse;
     if memo.flattened.is_empty()
         && memo.flattened_lists.is_empty()
         && memo.flattened_siblings.is_empty()
     {
-        return true;
+        return false;
     }
     let old_nodes: &[Node] = m.nodes;
     let present_len = m.memo.present_len.min(old_nodes.len());
     for c in m.prev_eager_culls.iter().filter(|c| c.has_deferred) {
         let (ls, le) = (c.list_idx(), c.list_end());
         if !c.has_fresh_rows(old_nodes, present_len, ls) {
-            return false;
+            return true;
         }
         if memo
             .flattened
@@ -292,10 +322,28 @@ fn can_defer_text_patch(m: &crate::runtime::commit::measurement::Measurement<'_>
                 .values()
                 .any(|f| flat_overlaps_cull(f, ls, le))
         {
-            return false;
+            return true;
         }
     }
-    true
+    false
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn can_defer_text_patch(
+    m: &crate::runtime::commit::measurement::Measurement<'_>,
+    had_memo_cull_overlap: bool,
+) -> bool {
+    if had_memo_cull_overlap
+        || !m.committing
+        || m.a11y_active
+        || m.selection_active
+        || m.content_sizing.fits_any()
+        || m.eager_scroll_cull_disabled
+        || !m.prev_eager_culls.iter().any(|c| c.has_deferred)
+    {
+        return false;
+    }
+    !memo_overlaps_deferred_cull(m)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
