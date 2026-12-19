@@ -291,10 +291,7 @@ impl WindowFrame<'_> {
                 info.animating |= more;
                 true
             }
-            ReacquireReason::Reblend => {
-                let _ = info;
-                self.reblend_surface()
-            }
+            ReacquireReason::Reblend => self.reblend_surface_after_step(info),
             #[cfg(not(target_arch = "wasm32"))]
             ReacquireReason::ContentResize => true,
             #[cfg(target_os = "macos")]
@@ -494,6 +491,8 @@ impl WindowFrame<'_> {
     }
 
     #[doc(hidden)] pub fn sync_after_step_inner(&mut self, info: &mut StepInfo) {
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "wayland-hdr10"))]
+        self.clear_wayland_hdr10_unavailable_if_idle();
         #[cfg(target_os = "macos")]
         self.state.shown.take();
         let now = self.state.now.unwrap_or_else(crate::time::now);

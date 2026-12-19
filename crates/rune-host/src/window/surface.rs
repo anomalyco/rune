@@ -45,6 +45,11 @@ use crate::runtime::RuntimeCore;
 #[doc(hidden)] pub mod slot_wake;
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)] pub mod usage;
+#[cfg(any(
+    all(test, not(target_arch = "wasm32")),
+    all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "wayland-hdr10"),
+))]
+#[doc(hidden)] pub mod wayland_hdr10;
 #[doc(hidden)] pub mod wide_color;
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 #[doc(hidden)] pub mod win;

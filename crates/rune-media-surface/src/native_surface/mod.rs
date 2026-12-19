@@ -644,6 +644,17 @@ impl NativeSurface {
         self.state().latest.clone()
     }
 
+    /// Returns the latest pushed frame's transfer function and upright display size without
+    /// cloning the frame handle.
+    #[inline]
+    #[doc(hidden)]
+    pub fn latest_transfer_and_display_size(&self) -> Option<(Transfer, [u32; 2])> {
+        self.state()
+            .latest
+            .as_ref()
+            .map(|f| (f.color.transfer, f.meta.display.display_size()))
+    }
+
     pub(crate) fn latest_snapshot(&self) -> Option<(Arc<Frame>, bool, u64)> {
         let s = self.state();
         s.latest.clone().map(|f| (f, s.mirrored, s.revision))

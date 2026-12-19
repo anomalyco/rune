@@ -82,6 +82,30 @@ pub(crate) fn sanitize_headroom(headroom: f32) -> f32 {
     if headroom.is_finite() && headroom >= 1.0 { headroom } else { 1.0 }
 }
 
+/// Effective EDR headroom applied when tone-mapping PQ/HLG frames into `target_format`.
+///
+/// Returns sanitized `headroom` (`>= 1.0`) only when rendering linear light (`!srgb_blend`) into
+/// a floating-point target (`Rgba16Float` or `Rgba32Float`); integer and `srgb_blend` targets
+/// clamp to `1.0`.
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-surface"))]
+#[inline]
+pub(crate) fn effective_headroom(
+    target_format: rune_gpu::TextureFormat,
+    srgb_blend: bool,
+    headroom: f32,
+) -> f32 {
+    if !srgb_blend
+        && matches!(
+            target_format,
+            rune_gpu::TextureFormat::Rgba16Float | rune_gpu::TextureFormat::Rgba32Float
+        )
+    {
+        sanitize_headroom(headroom)
+    } else {
+        1.0
+    }
+}
+
 /// Clamps non-finite or non-positive peak luminance values to [`DEFAULT_HDR_PEAK_NITS`] and bounds
 /// valid values to `[SDR_REFERENCE_WHITE_NITS, PQ_PEAK_NITS]`.
 #[inline]

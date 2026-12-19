@@ -148,6 +148,9 @@ pub struct Uploads {
     /// Whether the active frame's native-surface draws record sampled `(surface_id, frame_id)`s.
     #[cfg(feature = "media")]
     pub(crate) collect_sampled_surfaces: bool,
+    /// Active sanitized display EDR headroom multiplier (`>= 1.0`, default `1.0`) forwarded to
+    /// the native-surface renderer.
+    pub(crate) edr_headroom: f32,
     /// Per-page mip-level bindings and deduplicated multi-mip GPU textures for block-compressed images.
     #[doc(hidden)]
     pub block_images: compressed::BlockImageState,
@@ -222,6 +225,7 @@ impl Default for Uploads {
             surface_format_compiles: 0,
             #[cfg(feature = "media")]
             collect_sampled_surfaces: false,
+            edr_headroom: 1.0,
             block_images: compressed::BlockImageState::default(),
             pinned_budget_atlases: head_control::PinnedBudgetAtlases::default(),
             retain_cpu_for_handover: false,

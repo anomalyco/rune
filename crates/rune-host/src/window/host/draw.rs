@@ -319,7 +319,61 @@ impl WindowFrame<'_> {
         Ok(())
     }
 
+    fn window_needs_reblend(&self) -> bool {
+        let rt = self.host.app.rt();
+        let srgb = self
+            .host
+            .gpu
+            .as_ref()
+            .is_some_and(|(_, renderer)| renderer.srgb_blend() != rt.srgb_blend());
+        let depth = self.host.wide_color_depth != rt.wide_color_depth()
+            && self
+                .host
+                .win
+                .as_ref()
+                .is_some_and(|l| crate::window::is_wide_color_config(&l.config));
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "wayland-hdr10"))]
+        let hdr10 = self.host.wayland
+            && !self.host.wide_color
+            && self.host.win.as_ref().is_some_and(|l| {
+                l.surface_ok
+                    && l.surface.is_some()
+                    && l.config.width > 0
+                    && l.config.height > 0
+                    && l.native.wayland_hdr10.needs_reconfigure(
+                        crate::window::surface::wayland_hdr10::any_visible_hdr10_surface(
+                            &rt.surfaces,
+                            (l.config.width, l.config.height),
+                        ),
+                        crate::window::is_wide_color_config(&l.config),
+                    )
+            });
+        #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "wayland-hdr10")))]
+        let hdr10 = false;
+        srgb || depth || hdr10
+    }
+
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "wayland-hdr10"))]
+    fn clear_wayland_hdr10_unavailable_if_idle(&mut self) {
+        let Some(l) = self.host.win.as_mut() else { return };
+        if l.native.wayland_hdr10.is_unavailable() && l.config.width > 0 && l.config.height > 0 {
+            let want = crate::window::surface::wayland_hdr10::any_visible_hdr10_surface(
+                &self.host.app.rt().surfaces,
+                (l.config.width, l.config.height),
+            );
+            l.native.wayland_hdr10.clear_unavailable_if_idle(want);
+        }
+    }
+
     fn reblend_surface(&mut self) -> bool {
+        self.reblend_surface_inner(None)
+    }
+
+    fn reblend_surface_after_step(&mut self, info: &mut crate::frame::host_step::StepInfo) -> bool {
+        self.reblend_surface_inner(Some(info))
+    }
+
+    fn reblend_surface_inner(&mut self, after_step: Option<&mut crate::frame::host_step::StepInfo>) -> bool {
         let (Some(l), Some((gpu, renderer))) = (self.host.win.as_mut(), self.host.gpu.as_mut())
         else {
             return false;
@@ -327,21 +381,65 @@ impl WindowFrame<'_> {
         let Some(surface) = l.surface.as_ref() else {
             return false;
         };
-        let ok = reblend_core(
-            surface,
-            gpu,
-            &mut l.config,
-            renderer,
-            &mut l.alpha,
-            self.host.app.rt_mut(),
-            &mut self.host.wide_color_depth,
-            Some(&mut self.host.meter),
-        );
-        if ok {
+        let rt = self.host.app.rt_mut();
+        let prev_rt_srgb = rt.srgb_blend();
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "wayland-hdr10"))]
+        let hdr_outcome = if self.host.wayland
+            && !self.host.wide_color
+            && l.surface_ok
+            && l.config.width > 0
+            && l.config.height > 0
+        {
+            let want = crate::window::surface::wayland_hdr10::any_visible_hdr10_surface(
+                &rt.surfaces,
+                (l.config.width, l.config.height),
+            );
+            l.native.wayland_hdr10.sync(
+                surface,
+                gpu,
+                &mut l.config,
+                renderer,
+                &mut l.alpha,
+                rt,
+                want,
+                Some(&mut self.host.meter),
+            )
+        } else {
+            crate::window::surface::wayland_hdr10::Hdr10Sync::PassThrough
+        };
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "wayland-hdr10"))]
+        let (ok, bumped) = match hdr_outcome {
+            crate::window::surface::wayland_hdr10::Hdr10Sync::Handled { reconfigured } => (true, reconfigured),
+            crate::window::surface::wayland_hdr10::Hdr10Sync::Failed => (false, false),
+            crate::window::surface::wayland_hdr10::Hdr10Sync::PassThrough => {
+                let needs_core = renderer.srgb_blend() != rt.srgb_blend()
+                    || (self.host.wide_color_depth != rt.wide_color_depth()
+                        && crate::window::is_wide_color_config(&l.config));
+                if needs_core {
+                    let ok = reblend_core(
+                        surface, gpu, &mut l.config, renderer, &mut l.alpha, rt,
+                        &mut self.host.wide_color_depth, Some(&mut self.host.meter),
+                    );
+                    (ok, ok)
+                } else {
+                    (true, false)
+                }
+            }
+        };
+        #[cfg(not(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"), feature = "wayland-hdr10")))]
+        let (ok, bumped) = {
+            let ok = reblend_core(
+                surface, gpu, &mut l.config, renderer, &mut l.alpha, rt,
+                &mut self.host.wide_color_depth, Some(&mut self.host.meter),
+            );
+            (ok, ok)
+        };
+        let cur_rt_srgb = rt.srgb_blend();
+        if bumped {
             l.bump_swap_generation();
         }
         if ok && crate::window::is_wide_color_config(&l.config) {
-            self.host.wide_color_blend = if self.host.app.rt().srgb_blend() {
+            self.host.wide_color_blend = if cur_rt_srgb {
                 crate::WideColorBlend::Srgb
             } else {
                 crate::WideColorBlend::Linear
@@ -353,6 +451,13 @@ impl WindowFrame<'_> {
         #[cfg(target_os = "macos")]
         if ok {
             l.note_surface_configured();
+        }
+        if ok && let Some(info) = after_step && cur_rt_srgb != prev_rt_srgb {
+            self.state.ran_loop_step = false;
+            self.state.looped = None;
+            let more = self.host.app.frame(0.0);
+            info.runtime_animating |= more;
+            info.animating |= more;
         }
         ok
     }

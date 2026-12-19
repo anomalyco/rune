@@ -421,7 +421,7 @@ impl Host {
 
             if configure_ok {
                 let effective_srgb = effective_srgb_blend_for_config(&w.config, srgb_blend);
-                let target_format = crate::window::blend_target(w.config.format, effective_srgb);
+                let target_format = w.composition_target_format(effective_srgb);
                 w.alpha = alpha_pass(gpu, transparent, &w.config, target_format);
                 w.damage.reset();
                 w.presented = None;
