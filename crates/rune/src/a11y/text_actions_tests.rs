@@ -970,8 +970,10 @@ fn rejects_delegated_text_actions_in_secure_owned_portal() {
     );
     rt.frame(0.0);
     let ppath = key_path(&rt, "ed");
+    assert!(rt.core().tree.nodes.iter().any(|n| n.key.as_deref() == Some("sp") && n.in_secure() && !n.is_secure()));
     let (idx, node) = rt.core().tree.nodes.iter().enumerate().find(|(_, n)| n.key.as_deref() == Some("ed")).unwrap();
-    assert!(node.in_secure() && !node.is_secure());
+    // `prepare_text` sets `text.redacted` on inherited-secure inputs for cache isolation, so `is_secure()` is true while `a11y.secure` stays false.
+    assert!(node.in_secure() && !node.a11y.secure && node.input.as_deref().is_some_and(|i| !i.edit.is_secure()) && node.text().is_some_and(|t| t.redacted));
     let (nid, pid) = (node.id, element_id(node.id));
     assert!(rt.core().mirror_aria(idx).read_only());
     let snap = rt.accessibility_tree();
