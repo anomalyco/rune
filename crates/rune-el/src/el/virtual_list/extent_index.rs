@@ -485,6 +485,14 @@ impl RowExtentIndex {
         self.splice_coalesced_with_gen(0..0, &[Run::default_run(count)], self.generation);
     }
 
+    /// Prepends `count` default-height rows tagged as stale (`generation - 1`) while lazy
+    /// reconciliation is pending so the newly prepended rows are reconciled before use.
+    #[doc(hidden)] pub fn prepend_stale(&mut self, count: usize) {
+        if count == 0 { return; }
+        let stale_gen = self.generation.saturating_sub(1);
+        self.splice_coalesced_with_gen(0..0, &[Run::default_run(count)], stale_gen);
+    }
+
     fn splice_coalesced_with_gen(&mut self, range: Range<usize>, new_runs: &[Run], target_gen: u32) {
         let len = self.len();
         assert!(

@@ -110,11 +110,13 @@ impl VirtualList {
         heights_changed
     }
 
-    /// Applies per-row estimates for `start..rows` on a non-grid append-only growth where
-    /// `0..start` are guaranteed unchanged by a matching explicit `virtual_row_estimates_version`.
-    fn sync_row_estimates_suffix(
+    /// Applies per-row estimates for a bounded `range` (`start..rows` on append or
+    /// `0..(by + 2).min(rows)` on pure prepend, covering the shifted leading seam) when all other
+    /// existing rows are guaranteed unchanged by a matching explicit
+    /// `virtual_row_estimates_version`.
+    fn sync_row_estimates_range(
         &mut self,
-        start: usize,
+        range: std::ops::Range<usize>,
         whole_rows: bool,
         mut estimate_at: impl FnMut(usize) -> Option<f32>,
     ) -> bool {
@@ -124,21 +126,27 @@ impl VirtualList {
         }
         let mut heights_changed = false;
         let mut dirty = DirtyExtents::new(rows);
-        for r in start..rows {
+        for r in range {
             if self.measured[r].is_some() {
+                self.set_estimate_slot(r, None, rows);
                 continue;
             }
-            let Some(est) = normalize_row_estimate(estimate_at(r), whole_rows) else {
-                continue;
-            };
+            let new_est = normalize_row_estimate(estimate_at(r), whole_rows);
             let old_est = self.row_estimate(r);
-            self.set_estimate_slot(r, Some(est), rows);
-            if self.known_height(r).is_none() {
-                if old_est.unwrap_or(self.estimate).to_bits() != est.to_bits() {
-                    heights_changed = true;
+            if new_est != old_est {
+                self.set_estimate_slot(r, new_est, rows);
+                if self.known_height(r).is_none() {
+                    let old_eff = old_est.unwrap_or(self.estimate);
+                    let new_eff = new_est.unwrap_or(self.estimate);
+                    if old_eff.to_bits() != new_eff.to_bits() {
+                        heights_changed = true;
+                    }
+                    dirty.push(r);
                 }
-                dirty.push(r);
             }
+        }
+        if self.heights_cache.estimates_count == 0 && !self.estimates.is_empty() {
+            self.estimates = Vec::new();
         }
         dirty.flush(self);
         heights_changed
@@ -155,6 +163,28 @@ impl VirtualList {
         appended_from: Option<usize>,
         allow_unchanged_skip: bool,
     ) -> bool {
+        self.sync_row_estimates_checked_inner(
+            estimates,
+            state,
+            key,
+            same_keys,
+            appended_from,
+            0,
+            allow_unchanged_skip,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sync_row_estimates_checked_inner(
+        &mut self,
+        estimates: Option<&crate::el::virtual_rows::RowHeights>,
+        state: crate::states::StatesRef<'_>,
+        key: KnownHeightsKey,
+        same_keys: bool,
+        appended_from: Option<usize>,
+        prepended: usize,
+        allow_unchanged_skip: bool,
+    ) -> bool {
         let Some(estimates) = estimates else {
             return self.clear_row_estimates();
         };
@@ -165,13 +195,23 @@ impl VirtualList {
         if self.heights_cache.estimates.try_skip(heights_id, key, len, grid_cols, same_keys, allow_unchanged_skip) {
             return false;
         }
-        if let Some(start) = appended_from
-            && let Some(stamp) = self.heights_cache.estimates.take_for_suffix(start, key, grid_cols)
+        let incremental = if let Some(start) = appended_from {
+            Some((start, start..len))
+        } else if prepended > 0 && prepended < len {
+            let end = prepended
+                .saturating_add(super::reconcile::PREPEND_SEAM_ROWS)
+                .min(len);
+            Some((len - prepended, 0..end))
+        } else {
+            None
+        };
+        if let Some((prev_len, range)) = incremental
+            && let Some(stamp) = self.heights_cache.estimates.take_for_suffix(prev_len, key, grid_cols)
         {
             stamp.replay_reads();
-            let (changed, suffix_reads) =
-                crate::tracked_reads(|| self.sync_row_estimates_suffix(start, key.whole_rows, |i| estimates.get(state, i)));
-            self.heights_cache.estimates.finish_suffix(stamp, heights_id, len, key.committed_cross_bits, suffix_reads);
+            let (changed, delta_reads) =
+                crate::tracked_reads(|| self.sync_row_estimates_range(range, key.whole_rows, |i| estimates.get(state, i)));
+            self.heights_cache.estimates.finish_suffix(stamp, heights_id, len, key.committed_cross_bits, delta_reads);
             return changed;
         }
         let (changed, reads) =

@@ -280,6 +280,8 @@ mod t_el_virtual_list {
     #[cfg(test)]
     mod packing_tests;
     #[cfg(test)]
+    mod prepend_splice_tests;
+    #[cfg(test)]
     mod rebase_tests;
     #[cfg(test)]
     mod rekey_tests;

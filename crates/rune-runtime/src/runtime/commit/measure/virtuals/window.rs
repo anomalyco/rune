@@ -441,52 +441,77 @@ impl Measurement<'_> {
                 v.try_append_rows(path, rows, state, self.commits, anchor_offset)
             });
         let appended_from = appended.as_ref().map(|_| prev_len);
+        let mut prefetched_last: Option<crate::el::virtual_list::RowKey> = None;
+        let mut prepended = 0usize;
         let spliced = if !same
             && frame0_prefix_cap.is_none()
             && prefix_extended.is_none()
             && appended.is_none()
             && !v.has_unhydrated_prefix()
-            && (!el.cold.virtual_rows_append_only || prefix_invariant)
             && v.grid_cols == 0
             && !v.keys.is_empty()
             && let Some(rows) = source
         {
-            let prefix = probed_prefix.unwrap_or_else(|| rows.common_prefix_len(state, &v.keys));
-            let suffix = rows.common_suffix_len(state, &v.keys, prefix);
-            let old_hi = v.keys.len() - suffix;
-            let new_hi = rows.count - suffix;
-            let old_mid = old_hi - prefix;
-            let new_mid = new_hi - prefix;
-            let max_len = v.keys.len().max(rows.count);
-            if (prefix > 0 || suffix > 0) && old_mid.saturating_add(new_mid) <= (max_len / 4).max(64) {
-                let slides = !tx.commit.snaps() && !tx.commit.lands() && !tx.relayout && !self.reduced_motion;
-                let skip_anchor_on_reorder = anchor_offset.is_some()
-                    && rows.count == v.keys.len()
-                    && (slides || list.is_some_and(|list| self.nodes.iter().any(|n| n.vis.offset != [0.0; 2] && n.parent() == Some(list))));
-                if let Some(undo) = self.splice_undo.as_mut() {
-                    undo.promote_full(path, v);
+            // When `virtual_rows_append_only` bumps `version` without an invariant prefix version,
+            // probe the tail key first so non-suffix-preserving edits (full replacements or tail
+            // appends with mid-list mutations) fail closed to full collection without re-reading
+            // the tail key, while prepends still take the bounded splice path.
+            let allow_splice = if !el.cold.virtual_rows_append_only || prefix_invariant {
+                true
+            } else if rows.count > v.keys.len() {
+                match rows.key_mismatch(state, rows.count - 1, v.keys[v.keys.len() - 1].as_str()) {
+                    Some(last) => {
+                        prefetched_last = Some(crate::el::virtual_list::RowKey::from(last));
+                        false
+                    }
+                    None => true,
                 }
-                let mut mid_keys = v.take_splice_mid_keys();
-                rows.collect_keys_range_into(state, prefix..new_hi, &mut mid_keys);
-                let memo = &mut *self.memo;
-                let committing = self.committing;
-                let res = v.try_splice_rekey_with_buf(
-                    prefix..old_hi,
-                    &mut mid_keys,
-                    self.commits,
-                    anchor_offset,
-                    skip_anchor_on_reorder,
-                    |dropped_key| {
-                        if committing {
-                            crate::memo::note_dropped_virtual_row_active(
-                                memo,
-                                crate::memo::virtual_row_tag(path, dropped_key),
-                            );
-                        }
-                    },
-                );
-                v.return_splice_mid_keys(mid_keys);
-                res
+            } else {
+                false
+            };
+            if allow_splice {
+                let prefix = probed_prefix.unwrap_or_else(|| rows.common_prefix_len(state, &v.keys));
+                let suffix = rows.common_suffix_len(state, &v.keys, prefix);
+                let old_hi = v.keys.len() - suffix;
+                let new_hi = rows.count - suffix;
+                let old_mid = old_hi - prefix;
+                let new_mid = new_hi - prefix;
+                let max_len = v.keys.len().max(rows.count);
+                if (prefix > 0 || suffix > 0) && old_mid.saturating_add(new_mid) <= (max_len / 4).max(64) {
+                    let slides = !tx.commit.snaps() && !tx.commit.lands() && !tx.relayout && !self.reduced_motion;
+                    let skip_anchor_on_reorder = anchor_offset.is_some()
+                        && rows.count == v.keys.len()
+                        && (slides || list.is_some_and(|list| self.nodes.iter().any(|n| n.vis.offset != [0.0; 2] && n.parent() == Some(list))));
+                    if let Some(undo) = self.splice_undo.as_mut() {
+                        undo.promote_full(path, v);
+                    }
+                    let mut mid_keys = v.take_splice_mid_keys();
+                    rows.collect_keys_range_into(state, prefix..new_hi, &mut mid_keys);
+                    let memo = &mut *self.memo;
+                    let committing = self.committing;
+                    let res = v.try_splice_rekey_with_buf(
+                        prefix..old_hi,
+                        &mut mid_keys,
+                        self.commits,
+                        anchor_offset,
+                        skip_anchor_on_reorder,
+                        |dropped_key| {
+                            if committing {
+                                crate::memo::note_dropped_virtual_row_active(
+                                    memo,
+                                    crate::memo::virtual_row_tag(path, dropped_key),
+                                );
+                            }
+                        },
+                    );
+                    v.return_splice_mid_keys(mid_keys);
+                    if res.is_some() && prefix == 0 && old_hi == 0 && new_mid > 0 {
+                        prepended = new_mid;
+                    }
+                    res
+                } else {
+                    None
+                }
             } else {
                 None
             }
@@ -506,7 +531,15 @@ impl Measurement<'_> {
             let keys: Vec<crate::el::virtual_list::RowKey> = match source {
                 Some(rows) => match frame0_prefix_cap {
                     Some(cap) => rows.collect_keys_range(state, 0..cap),
-                    None => rows.collect_keys(state),
+                    None => match prefetched_last {
+                        Some(last) => {
+                            let mut out = Vec::with_capacity(rows.count);
+                            rows.collect_keys_range_into(state, 0..rows.count - 1, &mut out);
+                            out.push(last);
+                            out
+                        }
+                        None => rows.collect_keys(state),
+                    },
                 },
                 None => el.children.iter().enumerate().map(|(i, c)| match c.key.as_deref() {
                     Some(k) => crate::el::virtual_list::RowKey::from(k),
@@ -623,6 +656,7 @@ impl Measurement<'_> {
                 anchor_key: anchor.as_ref().map(|(k, _)| k.as_str()),
                 same_keys: same,
                 appended_from,
+                prepended,
                 allow_unchanged_skip: allow_skip,
                 force_eager: v.grid_cols > 0 || is_rtl || scroll_ctx.resize_proportion || force_all,
                 allow_offscreen_step: !self.hold_windows && self.pass.trusts_estimates(),

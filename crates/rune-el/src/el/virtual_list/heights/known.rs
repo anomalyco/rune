@@ -119,11 +119,12 @@ impl VirtualList {
         changed
     }
 
-    /// Applies known heights for `start..rows` on a non-grid append-only growth where `0..start`
-    /// are guaranteed unchanged by a matching explicit `virtual_row_heights_version`.
-    fn sync_known_heights_suffix(
+    /// Applies known heights for a bounded `range` (`start..rows` on append or
+    /// `0..(by + 2).min(rows)` on pure prepend, covering the shifted leading seam) when all other
+    /// existing rows are guaranteed unchanged by a matching explicit `virtual_row_heights_version`.
+    fn sync_known_heights_range(
         &mut self,
-        start: usize,
+        range: std::ops::Range<usize>,
         whole_rows: bool,
         mut height_at: impl FnMut(usize) -> Option<f32>,
     ) -> bool {
@@ -133,14 +134,29 @@ impl VirtualList {
         }
         let mut changed = false;
         let mut dirty = DirtyExtents::new(rows);
-        for r in start..rows {
-            let Some(h) = normalize_known_height(height_at(r), whole_rows) else {
+        for r in range {
+            let new_h = normalize_known_height(height_at(r), whole_rows);
+            if new_h == self.known_height(r) {
                 continue;
-            };
+            }
             changed = true;
-            self.set_known_slot(r, Some(h), rows);
-            self.set_measured_slot(r, None);
-            dirty.push(r);
+            self.set_known_slot(r, new_h, rows);
+            match new_h {
+                Some(_) => {
+                    self.set_measured_slot(r, None);
+                    dirty.push(r);
+                }
+                None if self.measured[r].is_none() => {
+                    if self.row_estimate(r).is_none() {
+                        self.heights_cache.estimates.clear_stamp();
+                    }
+                    dirty.push(r);
+                }
+                None => {}
+            }
+        }
+        if self.heights_cache.known_count == 0 && !self.known.is_empty() {
+            self.known.clear();
         }
         dirty.flush(self);
         changed
@@ -156,6 +172,28 @@ impl VirtualList {
         appended_from: Option<usize>,
         allow_unchanged_skip: bool,
     ) -> bool {
+        self.sync_known_heights_checked_inner(
+            heights,
+            state,
+            key,
+            same_keys,
+            appended_from,
+            0,
+            allow_unchanged_skip,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sync_known_heights_checked_inner(
+        &mut self,
+        heights: Option<&crate::el::virtual_rows::RowHeights>,
+        state: crate::states::StatesRef<'_>,
+        key: KnownHeightsKey,
+        same_keys: bool,
+        appended_from: Option<usize>,
+        prepended: usize,
+        allow_unchanged_skip: bool,
+    ) -> bool {
         let Some(heights) = heights else {
             return self.clear_known_heights();
         };
@@ -166,13 +204,23 @@ impl VirtualList {
         if self.heights_cache.known.try_skip(heights_id, key, len, grid_cols, same_keys, allow_unchanged_skip) {
             return false;
         }
-        if let Some(start) = appended_from
-            && let Some(stamp) = self.heights_cache.known.take_for_suffix(start, key, grid_cols)
+        let incremental = if let Some(start) = appended_from {
+            Some((start, start..len))
+        } else if prepended > 0 && prepended < len {
+            let end = prepended
+                .saturating_add(super::super::reconcile::PREPEND_SEAM_ROWS)
+                .min(len);
+            Some((len - prepended, 0..end))
+        } else {
+            None
+        };
+        if let Some((prev_len, range)) = incremental
+            && let Some(stamp) = self.heights_cache.known.take_for_suffix(prev_len, key, grid_cols)
         {
             stamp.replay_reads();
-            let (changed, suffix_reads) =
-                crate::tracked_reads(|| self.sync_known_heights_suffix(start, key.whole_rows, |i| heights.get(state, i)));
-            self.heights_cache.known.finish_suffix(stamp, heights_id, len, key.committed_cross_bits, suffix_reads);
+            let (changed, delta_reads) =
+                crate::tracked_reads(|| self.sync_known_heights_range(range, key.whole_rows, |i| heights.get(state, i)));
+            self.heights_cache.known.finish_suffix(stamp, heights_id, len, key.committed_cross_bits, delta_reads);
             return changed;
         }
         let (changed, reads) =
