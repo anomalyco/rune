@@ -757,7 +757,7 @@ fn crisp_banded_shadows_match_unbanded_cpu_boot_pixels_byte_for_byte() {
 
     let paint = |insts: &[Instance]| {
         let mut bgra = vec![0u8; 240 * 200 * 4];
-        let scene = CpuScene::new(insts, &rt.text.atlas, &rt.images, (240, 200), rt.clear_color());
+        let scene = CpuScene::new(insts, &rt.text.atlas, &rt.images, (240, 200), rt.clear_color()).spatial_nodes(rt.spatial_nodes());
         assert_eq!(scene.needs_gpu(), None);
         cpu_boot::paint(&scene, &mut CpuTarget::new(&mut bgra, 240, 200), 1).expect("cpu_boot paints");
         bgra
@@ -886,7 +886,7 @@ fn self_clipped_opaque_rounded_sheet_bands_outer_shadows_and_tighter_ancestor_fa
     }
     let paint_cpu = |insts: &[Instance]| {
         let mut bgra = vec![0u8; 240 * 200 * 4];
-        let scene = CpuScene::new(insts, &rt_crisp.text.atlas, &rt_crisp.images, (240, 200), rt_crisp.clear_color());
+        let scene = CpuScene::new(insts, &rt_crisp.text.atlas, &rt_crisp.images, (240, 200), rt_crisp.clear_color()).spatial_nodes(rt_crisp.spatial_nodes());
         assert_eq!(scene.needs_gpu(), None);
         cpu_boot::paint(&scene, &mut CpuTarget::new(&mut bgra, 240, 200), 1).expect("cpu_boot paints");
         bgra

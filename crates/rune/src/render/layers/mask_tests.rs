@@ -125,7 +125,7 @@ fn uniform_alpha_folds_to_opacity_layer_without_mask_draw() {
         );
         rt.frame(0.0);
         assert!(rt.layer_masks().is_empty(), "uniform stops fold without LayerMaskDraw");
-        let scene = CpuScene::new(&rt.instances, &rt.text.atlas, &rt.images, (64, 64), [0.0; 4]);
+        let scene = CpuScene::new(&rt.instances, &rt.text.atlas, &rt.images, (64, 64), [0.0; 4]).spatial_nodes(rt.spatial_nodes());
         assert_eq!(scene.needs_gpu(), None, "uniform alpha mask renders natively on CpuPainter");
     }
 }
@@ -299,7 +299,7 @@ fn cpu_boot_reports_degradable_needs_gpu_and_paints_unmasked_fallback() {
     rt.frame(0.0);
     let mut painter = CpuPainter::new(1);
     let mut bgra = vec![0u8; 64 * 64 * 4];
-    let scene = CpuScene::new(&rt.instances, &rt.text.atlas, &rt.images, (64, 64), [0.0, 0.0, 0.0, 1.0]);
+    let scene = CpuScene::new(&rt.instances, &rt.text.atlas, &rt.images, (64, 64), [0.0, 0.0, 0.0, 1.0]).spatial_nodes(rt.spatial_nodes());
     assert!(NeedsGpu::LayerMask.is_degradable());
     assert_eq!(NeedsGpu::LayerMask.name(), "LayerMask");
     assert_eq!(scene.needs_gpu(), Some(NeedsGpu::LayerMask));

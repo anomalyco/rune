@@ -326,7 +326,7 @@ fn count_blink_caret_quads(rt: &crate::Runtime<BlinkOverlayState>) -> usize {
     let want = [BLINK_CARET_COLOR.r, BLINK_CARET_COLOR.g, BLINK_CARET_COLOR.b, BLINK_CARET_COLOR.a];
     rt.instances
         .iter()
-        .filter(|q| q.params[1] == 0.0 && q.fill.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.02))
+        .filter(|q| q.kind() == Some(crate::render::Kind::Rect) && q.fill.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.02))
         .count()
 }
 

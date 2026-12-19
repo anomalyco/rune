@@ -42,11 +42,15 @@ fn find_path<S: 'static>(rt: &Runtime<S>, suffix: &str) -> ElementInfo {
 
 fn glyphs_at<S: 'static>(rt: &Runtime<S>, suffix: &str) -> Vec<(f32, f32)> {
     let e = find_path(rt, suffix);
+    let sn = rt.spatial_nodes();
     let mut out: Vec<(f32, f32)> = rt
         .instances
         .iter()
         .filter(|i| i.kind() == Some(crate::render::Kind::Glyph))
-        .map(|i| ((i.rect[0] + i.rect[2] / 2.0) / 2.0, (i.rect[1] + i.rect[3] / 2.0) / 2.0))
+        .map(|i| {
+            let off = sn.get(usize::from(i.spatial_id())).map_or([0.0, 0.0], |n| n.offset);
+            ((i.rect[0] + off[0] + i.rect[2] / 2.0) / 2.0, (i.rect[1] + off[1] + i.rect[3] / 2.0) / 2.0)
+        })
         .filter(|&(x, y)| {
             x >= e.rect[0] && x <= e.rect[0] + e.rect[2] && y >= e.rect[1] && y <= e.rect[1] + e.rect[3]
         })

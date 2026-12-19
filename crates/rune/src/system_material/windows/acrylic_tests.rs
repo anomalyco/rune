@@ -191,7 +191,7 @@ fn windows_acrylic_fill_rules_match_wayland_and_keep_opaque_idle() {
     let fill_at = |y: f32| {
         rt.instances
             .iter()
-            .find(|inst| inst.params[1] == 0.0 && (inst.rect[1] - y).abs() < 1.0)
+            .find(|inst| inst.kind() == Some(crate::render::Kind::Rect) && (inst.rect[1] - y).abs() < 1.0)
             .map(|inst| inst.fill)
     };
     let opaque_fill = fill_at(10.0).expect("opaque toolbar keeps its fill");
@@ -204,7 +204,7 @@ fn windows_acrylic_fill_rules_match_wayland_and_keep_opaque_idle() {
     let shadow_has_hole = |shadow_y: f32| {
         rt.instances
             .iter()
-            .find(|inst| inst.params[1] == 1.0 && (inst.rect[1] - shadow_y).abs() < 1.0)
+            .find(|inst| inst.kind() == Some(crate::render::Kind::Shadow) && (inst.rect[1] - shadow_y).abs() < 1.0)
             .is_some_and(|inst| inst.uv[2] > 0.0 && inst.uv[3] > 0.0)
     };
     assert!(!shadow_has_hole(14.0), "opaque toolbar must not punch a shadow hole");
@@ -219,7 +219,7 @@ fn windows_acrylic_fill_rules_match_wayland_and_keep_opaque_idle() {
     assert_eq!(rt.paint.windows_material_draws().len(), 2);
     let unfilled_fallback = rt.instances
         .iter()
-        .find(|inst| inst.params[1] == 0.0 && (inst.rect[1] - 140.0).abs() < 1.0)
+        .find(|inst| inst.kind() == Some(crate::render::Kind::Rect) && (inst.rect[1] - 140.0).abs() < 1.0)
         .expect("unfilled pill draws fallback_fill when Acrylic is inactive");
     assert!(unfilled_fallback.fill[3] > 0.8);
 }

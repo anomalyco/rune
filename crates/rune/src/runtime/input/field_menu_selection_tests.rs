@@ -76,7 +76,7 @@ fn elem<S: 'static>(rt: &Runtime<S>, key: &str) -> crate::ElementInfo {
 fn render_cpu<S: 'static>(rt: &Runtime<S>, w: u32, h: u32) -> Vec<u8> {
     let mut px = vec![0u8; (w * h * 4) as usize];
     let scene = CpuScene::new(&rt.core().instances, &rt.core().text.atlas, &rt.core().images, (w, h), [0.0, 0.0, 0.0, 1.0])
-        .srgb_blend(rt.core().paint.srgb_blend);
+        .srgb_blend(rt.core().paint.srgb_blend).spatial_nodes(rt.core().spatial_nodes());
     CpuPainter::new(1).paint(&scene, &mut Target::new(&mut px, w, h)).expect("cpu_boot paints");
     px
 }

@@ -268,7 +268,7 @@ fn scroll_fade_blur_cpu_fallback_hit_testing_and_captures() {
         (200, 200),
         [0.0, 0.0, 0.0, 1.0],
     )
-    .fade_stops(rt_blur.fade_stops());
+    .fade_stops(rt_blur.fade_stops()).spatial_nodes(rt_blur.spatial_nodes());
     assert_eq!(scene.needs_gpu(), Some(NeedsGpu::ScrollFadeBlur));
     let mut painter = CpuPainter::new(1);
     let mut buf = vec![0u8; 200 * 200 * 4];
