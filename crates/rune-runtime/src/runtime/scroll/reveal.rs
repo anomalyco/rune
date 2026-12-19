@@ -682,6 +682,48 @@ impl RuntimeCore {
 }
 
 impl RuntimeCore {
+    /// Whether `key` (within optional ancestor `scope`) has a direct Pass-1 row match (plain key
+    /// or `scope/row`, never a Pass-2/3 descendant fallback) in the loaded prefix with no earlier
+    /// in-scope unhydrated virtual list in tree order that could shadow it.
+    #[doc(hidden)] pub fn has_direct_virtual_row_unshadowed(
+        &self,
+        scope: Option<&str>,
+        key: &str,
+        allow_horizontal: bool,
+    ) -> bool {
+        if key.is_empty() || self.commit.virtuals.is_empty() {
+            return false;
+        }
+        let mut best_match: Option<usize> = None;
+        let mut earliest_unhydrated: Option<usize> = None;
+        for (path, list) in &self.commit.virtuals {
+            if !in_scope(path, scope) || !in_scope(&list.scroll_path, scope) {
+                continue;
+            }
+            let Some(idx) = self.tree.find_path(path.as_str(), |_| true) else {
+                continue;
+            };
+            if list.has_unhydrated_prefix() {
+                earliest_unhydrated = Some(earliest_unhydrated.map_or(idx, |e| e.min(idx)));
+            }
+            if list.horizontal && !allow_horizontal {
+                continue;
+            }
+            let direct = list.index_of(key).is_some()
+                || key.rmatch_indices('/').any(|(at, _)| {
+                    let (prefix, row_key) = (&key[..at], &key[at + 1..]);
+                    list_matches_scope(path, prefix) && row_index(list, row_key).is_some()
+                });
+            if direct {
+                best_match = Some(best_match.map_or(idx, |b| b.min(idx)));
+            }
+        }
+        let Some(matched) = best_match else {
+            return false;
+        };
+        earliest_unhydrated.is_none_or(|e| matched <= e)
+    }
+
     /// Resolves a scroll selector `key` (within optional ancestor `scope`) to an unmounted
     /// virtual list and row index in tree order.
     #[doc(hidden)] pub fn resolve_virtual_row(&self, scope: Option<&str>, key: &str) -> Option<(&VirtualList, usize)> {

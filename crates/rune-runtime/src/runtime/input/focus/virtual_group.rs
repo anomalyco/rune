@@ -148,7 +148,7 @@ impl RuntimeCore {
                         .virtuals
                         .get(&list_path)
                         .filter(|v| v.has_unhydrated_prefix() && row < v.keys.len())
-                        .map(|v| v.prefix_hydration_target(v.item_offset(row)))
+                        .map(|v| v.prefix_hydration_target(v.pad_start_f64() + v.item_offset(row) + 0.5))
                 {
                     self.hydrate_virtual_prefix_to(app, &list_path, need);
                 }

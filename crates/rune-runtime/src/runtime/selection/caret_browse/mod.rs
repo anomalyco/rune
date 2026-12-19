@@ -505,8 +505,10 @@ impl RuntimeCore {
                 CaretMove::DocEnd => usize::MAX,
                 CaretMove::PageDown => {
                     let off = match focus_virt.as_ref() {
-                        Some(ve) if ve.list_path == lp && ve.row_index < v.keys.len() => v.item_offset(ve.row_index),
-                        _ => 0.0,
+                        Some(ve) if ve.list_path == lp && ve.row_index < v.keys.len() => {
+                            v.pad_start_f64() + v.item_offset(ve.row_index) + v.item_extent_f64(ve.row_index)
+                        }
+                        _ => v.pad_start_f64(),
                     };
                     v.prefix_hydration_target(off)
                 }

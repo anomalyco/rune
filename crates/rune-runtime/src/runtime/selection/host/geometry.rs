@@ -158,6 +158,14 @@ impl RuntimeCore {
 
     /// Resolves `ep` against the current committed tree without building any unmounted row.
     #[doc(hidden)] pub fn resolve_host_endpoint(&self, ep: &VirtualSelectionEndpoint) -> ResolvedEndpoint {
+        self.resolve_host_endpoint_with_state(ep, None)
+    }
+
+    pub(super) fn resolve_host_endpoint_with_state(
+        &self,
+        ep: &VirtualSelectionEndpoint,
+        state: Option<crate::states::StatesRef<'_>>,
+    ) -> ResolvedEndpoint {
         let Some(list_node) = self.selection_live(ep.list_path()) else {
             return ResolvedEndpoint::Missing;
         };
@@ -167,7 +175,11 @@ impl RuntimeCore {
         if v.selection.scope.inert || v.selection.scope.selection_off {
             return ResolvedEndpoint::Missing;
         }
-        let Some(row_index) = v.index_of(ep.row_key()) else {
+        let row_index = match state {
+            Some(s) => v.index_of_with_source(ep.row_key(), s),
+            None => v.index_of(ep.row_key()),
+        };
+        let Some(row_index) = row_index else {
             return ResolvedEndpoint::Missing;
         };
         if !v.is_mounted(row_index) {
@@ -261,8 +273,26 @@ impl RuntimeCore {
         a: &VirtualSelectionEndpoint,
         b: &VirtualSelectionEndpoint,
     ) -> VirtualSelectionQuery<Ordering> {
-        let ra = self.resolve_host_endpoint(a);
-        let rb = self.resolve_host_endpoint(b);
+        self.compare_virtual_endpoints_with_state(a, b, None)
+    }
+
+    #[doc(hidden)] pub fn compare_virtual_endpoints_with_app(
+        &self,
+        app: &dyn crate::runtime::ViewDriver,
+        a: &VirtualSelectionEndpoint,
+        b: &VirtualSelectionEndpoint,
+    ) -> VirtualSelectionQuery<Ordering> {
+        self.compare_virtual_endpoints_with_state(a, b, Some(app.states_ref()))
+    }
+
+    pub(super) fn compare_virtual_endpoints_with_state(
+        &self,
+        a: &VirtualSelectionEndpoint,
+        b: &VirtualSelectionEndpoint,
+        state: Option<crate::states::StatesRef<'_>>,
+    ) -> VirtualSelectionQuery<Ordering> {
+        let ra = self.resolve_host_endpoint_with_state(a, state);
+        let rb = self.resolve_host_endpoint_with_state(b, state);
         let (la, ia) = match ra {
             ResolvedEndpoint::Mounted { list_node, row_index, .. }
             | ResolvedEndpoint::Unmounted { list_node, row_index } => (list_node, row_index),
@@ -307,10 +337,11 @@ impl RuntimeCore {
     /// returning `Unmounted` vs `Missing` when the row is unmounted or its key/node is gone.
     #[doc(hidden)] pub fn virtual_selection_endpoint_geometry(
         &self,
+        app: &dyn crate::runtime::ViewDriver,
         endpoint: &VirtualSelectionEndpoint,
         affinity: VirtualSelectionAffinity,
     ) -> VirtualSelectionQuery<VirtualEndpointGeometry> {
-        let (node, clamped_byte) = match self.resolve_host_endpoint(endpoint) {
+        let (node, clamped_byte) = match self.resolve_host_endpoint_with_state(endpoint, Some(app.states_ref())) {
             ResolvedEndpoint::Mounted { node, clamped_byte, .. } => (node, clamped_byte),
             ResolvedEndpoint::Unmounted { .. } => return VirtualSelectionQuery::Unmounted,
             ResolvedEndpoint::Missing => return VirtualSelectionQuery::Missing,
@@ -398,11 +429,13 @@ impl RuntimeCore {
     /// `Unmounted` / `Missing`). Never builds unmounted rows.
     #[doc(hidden)] pub fn virtual_selection_range_geometry(
         &self,
+        app: &dyn crate::runtime::ViewDriver,
         anchor: &VirtualSelectionEndpoint,
         focus: &VirtualSelectionEndpoint,
     ) -> VirtualRangeGeometry {
-        let ra = self.resolve_host_endpoint(anchor);
-        let rb = self.resolve_host_endpoint(focus);
+        let state = Some(app.states_ref());
+        let ra = self.resolve_host_endpoint_with_state(anchor, state);
+        let rb = self.resolve_host_endpoint_with_state(focus, state);
         let (sa, sb) = (ra.state(), rb.state());
         if sa == VirtualEndpointState::Missing || sb == VirtualEndpointState::Missing {
             return VirtualRangeGeometry {
@@ -420,7 +453,7 @@ impl RuntimeCore {
                 backward: false,
             };
         }
-        let backward = match self.compare_virtual_endpoints(anchor, focus) {
+        let backward = match self.compare_virtual_endpoints_with_state(anchor, focus, state) {
             VirtualSelectionQuery::Ready(Ordering::Greater) => true,
             VirtualSelectionQuery::Ready(Ordering::Less | Ordering::Equal) => false,
             VirtualSelectionQuery::Unmounted => {
@@ -446,7 +479,7 @@ impl RuntimeCore {
         } else {
             ((anchor, ra), (focus, rb))
         };
-        let ranges = self.host_mounted_ranges_between(start_ep, end_ep);
+        let ranges = self.host_mounted_ranges_between(start_ep, end_ep, state);
         if ranges.is_empty() {
             return VirtualRangeGeometry {
                 rects: Vec::new(),

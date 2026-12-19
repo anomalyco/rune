@@ -312,7 +312,7 @@ impl RuntimeCore {
     ) -> Vec<(String, usize, usize, usize)> {
         let mut all = Vec::new();
         for (lp, v) in &self.commit.virtuals {
-            if v.keys.is_empty() {
+            if v.logical_item_count() == 0 {
                 continue;
             }
             let Some(ln) = self.selection_live(lp) else { continue };

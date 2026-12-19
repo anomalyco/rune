@@ -675,6 +675,7 @@ impl RuntimeCore {
         if c == 'a' { return self.select_all_key(app); }
         let Some(h) = holder else { return false };
         let path = self.end_path(h).to_owned();
+        self.hydrate_selection_crossed_prefixes(app);
         let Some((text, html)) = self.copy_content(app) else { return false };
         log_event!(self, "copy {path}");
         // Its formatting too, as a browser copies a page's selection.
@@ -721,6 +722,7 @@ impl RuntimeCore {
         x: f32,
         y: f32,
     ) -> menu::SelectionMenuOutcome {
+        self.hydrate_selection_crossed_prefixes(app);
         let (text, html) = self.copy_content(app).map_or((None, None), |(t, h)| (Some(t), h));
         let Some(built) = link_menu::build_context_menu(link_menu::ContextMenuTarget {
             has_link: false,
@@ -784,6 +786,7 @@ impl RuntimeCore {
         }
         self.select_step(phase::Event::Release);
         self.edit.bump_touch_selection_rev();
+        if !cancelled { self.hydrate_selection_crossed_prefixes(app); }
         if !cancelled && self.copy_content(app).is_some() {
             self.queue_selection_copy_menu(app, None, x, y);
         }

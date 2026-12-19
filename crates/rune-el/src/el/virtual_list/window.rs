@@ -334,13 +334,30 @@ impl VirtualList {
             if self.keep_mounted_up_to != 0 && self.keeps_all_mounted() {
                 logical_rows - rows
             } else {
-                let covered = self.pad_start_f64() + self.prefix(rows);
-                let hi = self.overscan_bounds(clamped).1;
-                if hi > covered {
-                    let stride = (f64::from(self.estimate) + f64::from(self.gap.max(0.0))).max(1.0);
-                    let want = ((hi - covered) / stride).ceil();
+                let tail_lo = self.pad_start_f64() + self.prefix(rows);
+                let tail_hi = tail_lo + self.tail_extent().max(0.0);
+                let (lo, hi) = self.overscan_bounds(clamped);
+                let span_lo = lo.max(tail_lo);
+                let span_hi = hi.min(tail_hi);
+                if span_hi > span_lo {
+                    let gap = f64::from(self.gap.max(0.0));
+                    let est = f64::from(self.estimate.max(0.0));
+                    let stride = (est + gap).max(1.0);
+                    let first_start = tail_lo + gap;
                     let rem = logical_rows - rows;
-                    if !want.is_finite() || want >= rem as f64 { rem } else { (want as usize).max(1) }
+                    let first = if span_lo < first_start + est {
+                        0
+                    } else {
+                        let f = ((span_lo - first_start - est) / stride).floor() + 1.0;
+                        if !f.is_finite() || f >= rem as f64 { rem } else { f as usize }
+                    };
+                    let last = if span_hi <= first_start {
+                        0
+                    } else {
+                        let l = ((span_hi - first_start) / stride).ceil();
+                        if !l.is_finite() || l >= rem as f64 { rem } else { l as usize }
+                    };
+                    last.saturating_sub(first)
                 } else {
                     0
                 }

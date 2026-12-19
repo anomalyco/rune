@@ -377,7 +377,11 @@ impl RuntimeCore {
             let mut total_rows = 0usize;
             for (list_path, ln, r0, r1) in crossed {
                 let Some(v) = self.commit.virtuals.get(&list_path) else { continue };
-                if r0 > r1 || r1 >= v.keys.len() { continue; }
+                if r0 > r1 { continue; }
+                if r1 >= v.keys.len() {
+                    segments.clear();
+                    break;
+                }
                 let seg_rows = r1 - r0 + 1;
                 total_rows = total_rows.saturating_add(seg_rows);
                 segments.push(ListSpanSegment {
@@ -481,6 +485,15 @@ impl RuntimeCore {
         let (max_unbuilt, max_bytes) = (job.max_unbuilt_rows, job.max_bytes);
         if matches!(job.mode, JobMode::Immediate) {
             job.mode = JobMode::Done;
+            if self.selection_spans_unmounted() {
+                return match self.collect_virtual_selection(app, None) {
+                    Some(sel) => {
+                        let truncated = sel.truncated();
+                        SelectionCopyStep::Complete(self.apply_copy_hooks(h, f, sel, truncated, truncated))
+                    }
+                    None => SelectionCopyStep::Invalidated(SelectionCopyInvalidated::SelectionCleared),
+                };
+            }
             return match self.finish_immediate_copy(h, f, first_end, first_byte, last_end, last_byte, max_bytes) {
                 Some(res) => SelectionCopyStep::Complete(res),
                 None => SelectionCopyStep::Invalidated(SelectionCopyInvalidated::SelectionCleared),

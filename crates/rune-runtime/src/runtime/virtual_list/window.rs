@@ -554,7 +554,12 @@ impl RuntimeCore {
         let needs_hydrate = requests.iter().any(|r| {
             r.anchor != crate::runtime::scroll::offset::ScrollKeyAnchor::None
                 && r.y.unwrap_or(0.0).is_finite()
-                && self.anchor_offset(&r.key, r.y.unwrap_or(0.0), r.anchor).is_none()
+                && !self.has_mounted_anchor_target(&r.key, r.anchor)
+                && !self.has_direct_virtual_row_unshadowed(
+                    None,
+                    &r.key,
+                    r.anchor == crate::runtime::scroll::offset::ScrollKeyAnchor::Anchor,
+                )
         });
         if needs_hydrate {
             self.hydrate_all_virtual_prefixes(app);
@@ -562,7 +567,8 @@ impl RuntimeCore {
     }
 
     /// Hydrates prefix-bootstrapped virtual lists only when a `scroll_into_view` /
-    /// `scroll_center` reveal target is not yet mounted or present in the loaded prefix.
+    /// `scroll_center` reveal target is not yet mounted or an unshadowed direct row match in
+    /// the loaded prefix (so descendant fallbacks like `a/b` -> `a` do not mask off-prefix keys).
     #[doc(hidden)] pub fn hydrate_virtual_prefixes_for_reveal(
         &mut self,
         app: &mut dyn AppDriver,
@@ -573,7 +579,7 @@ impl RuntimeCore {
         }
         let (scope, key, highlight) = (r.scope.as_deref(), r.key.as_str(), r.highlight.as_deref());
         if self.resolve_reveal_target(scope, key, highlight).is_some()
-            || self.resolve_virtual_row(scope, key).is_some()
+            || self.has_direct_virtual_row_unshadowed(scope, key, false)
         {
             return;
         }

@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
+use std::cmp::Ordering;
 use std::rc::Rc;
 
 use crate::el::virtual_list::VirtualListUndo;
@@ -350,8 +351,14 @@ fn incremental_scroll_mid_jump_bottom_jump_and_pose_cert() {
     assert!(v_inc.keys.len() < 80);
 
     // Mid-list jump (row 500 of 10,000) hydrates only through row 500 + overscan.
+    let distant_unfilled =
+        rt.core().commit.virtuals["vp/rows"].unfilled(5_000.0 * f64::from(ROW_H), false);
+    assert!(
+        distant_unfilled > 0 && distant_unfilled < 100,
+        "distant-jump unfilled() must only count rows inside [lo, hi], got {distant_unfilled}"
+    );
     rt.update_if(|_, tx| {
-        tx.scroll_to_instant("vp", 0.0, 500.0 * f64::from(ROW_H));
+        tx.scroll_to_instant_f64("vp", 0.0, 500.0 * f64::from(ROW_H));
         false
     });
     rt.frame(1.0 / 120.0);
@@ -362,7 +369,7 @@ fn incremental_scroll_mid_jump_bottom_jump_and_pose_cert() {
 
     // Bottom jump hydrates the full table.
     rt.update_if(|_, tx| {
-        tx.scroll_to_instant("vp", 0.0, COUNT as f64 * f64::from(ROW_H));
+        tx.scroll_to_instant_f64("vp", 0.0, COUNT as f64 * f64::from(ROW_H));
         false
     });
     rt.frame(1.0 / 120.0);
@@ -692,4 +699,258 @@ fn off_prefix_focus_group_caret_selection_a11y_and_undo() {
     assert_eq!(v.extent().to_bits(), prev_extent.to_bits());
     assert!(v.index_of(&format!("r-{prev_len}")).is_none());
     assert!(v.index_of(&format!("o-{prev_len}")).is_none());
+}
+
+#[test]
+fn cross_list_selection_host_selection_key_precedence_and_padded_paging() {
+    use crate::{
+        SelectionCopyBudget, SelectionCopyStep, VirtualEndpointState, VirtualSelectionAffinity,
+        VirtualSelectionEndpoint, VirtualSelectionQuery,
+    };
+    const COUNT: usize = 400;
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+
+    // 1. Cross-list selection (header -> unhydrated list -> footer) never panics before or after frame().
+    let mut rt_sel = Runtime::new(
+        (),
+        move |_: &(), _: &mut Cx<()>| {
+            col()
+                .key("grp")
+                .size(300.0, 160.0)
+                .selection_group(true)
+                .child(text("HDR").key("hdr").font(style).h(20.0).selectable(true))
+                .child(
+                    col()
+                        .key("vp")
+                        .size(300.0, 100.0)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .child(
+                            col()
+                                .key("list")
+                                .w_full()
+                                .growth(GrowthSpec::default())
+                                .virtual_rows(
+                                    COUNT,
+                                    20.0,
+                                    |_: &(), i| Cow::Owned(format!("r-{i}")),
+                                    move |_: &(), i| {
+                                        text(format!("row-{i}"))
+                                            .key(format!("t-{i}"))
+                                            .font(style)
+                                            .h(20.0)
+                                            .selectable(true)
+                                    },
+                                ),
+                        ),
+                )
+                .child(text("FTR").key("ftr").font(style).h(20.0).selectable(true))
+        },
+        (300.0, 160.0),
+        Env::new(true, 1.0),
+    );
+    rt_sel.frame(0.0);
+    assert!(rt_sel.core().commit.virtuals["grp/vp/list"].has_unhydrated_prefix());
+    let hdr = rt_sel.core().live("grp/hdr").expect("hdr");
+    let ftr = rt_sel.core().live("grp/ftr").expect("ftr");
+    rt_sel.core_mut().select_span(hdr, ftr);
+    let txt_pre = rt_sel.selected_text().expect("pre-frame selected_text");
+    assert!(txt_pre.starts_with("HDR") && txt_pre.contains("row-350") && txt_pre.ends_with("FTR"));
+    let budget = SelectionCopyBudget {
+        max_rows: 1000,
+        max_bytes: 1_000_000,
+    };
+    let run_copy = |rt: &Runtime<()>| {
+        let mut job = rt.begin_selection_copy().expect("copy job");
+        loop {
+            match rt.step_selection_copy(&mut job, budget) {
+                SelectionCopyStep::Pending(_) => {}
+                SelectionCopyStep::Complete(r) => return r.text,
+                SelectionCopyStep::Invalidated(w) => panic!("unexpected invalidation: {w:?}"),
+            }
+        }
+    };
+    assert_eq!(run_copy(&rt_sel), txt_pre);
+    rt_sel.frame(0.0);
+    assert!(!rt_sel.core().commit.virtuals["grp/vp/list"].has_unhydrated_prefix());
+    assert_eq!(run_copy(&rt_sel), txt_pre);
+
+    // 2. Host-driven selection queries and set_virtual_selection resolve off-prefix rows.
+    let built = Rc::new(Cell::new(0usize));
+    let built_v = Rc::clone(&built);
+    let mut rt_host = Runtime::new(
+        (),
+        move |_: &(), _: &mut Cx<()>| {
+            let built_v = Rc::clone(&built_v);
+            col()
+                .key("vp")
+                .size(300.0, 120.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(
+                    col()
+                        .key("list")
+                        .w_full()
+                        .growth(GrowthSpec::default())
+                        .selection_group(true)
+                        .virtual_rows(
+                            500,
+                            24.0,
+                            |_: &(), i| Cow::Owned(format!("msg-{i:03}")),
+                            move |_: &(), i| {
+                                built_v.set(built_v.get() + 1);
+                                text(format!("Line {i:03}"))
+                                    .font(style)
+                                    .w_full()
+                                    .h(24.0)
+                                    .selectable(true)
+                            },
+                        ),
+                )
+        },
+        (300.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt_host.frame(0.0);
+    assert!(rt_host.core().commit.virtuals["vp/list"].has_unhydrated_prefix());
+    let ep_1 = VirtualSelectionEndpoint::new("vp/list", "msg-001", "", 0);
+    let ep_400 = VirtualSelectionEndpoint::new("vp/list", "msg-400", "", 0);
+    let ep_401 = VirtualSelectionEndpoint::new("vp/list", "msg-401", "", 8);
+    let ep_bad = VirtualSelectionEndpoint::new("vp/list", "msg-999", "", 0);
+    assert_eq!(
+        rt_host.virtual_selection_endpoint_geometry(&ep_400, VirtualSelectionAffinity::Downstream),
+        VirtualSelectionQuery::Unmounted
+    );
+    assert_eq!(
+        rt_host.virtual_selection_endpoint_geometry(&ep_bad, VirtualSelectionAffinity::Downstream),
+        VirtualSelectionQuery::Missing
+    );
+    assert_eq!(
+        rt_host.compare_virtual_endpoints(&ep_400, &ep_401),
+        VirtualSelectionQuery::Ready(Ordering::Less)
+    );
+    let rg = rt_host.virtual_selection_range_geometry(&ep_1, &ep_400);
+    assert_eq!(
+        (rg.start_state, rg.end_state),
+        (
+            VirtualEndpointState::Mounted,
+            VirtualEndpointState::Unmounted
+        )
+    );
+    assert!(!rg.rects.is_empty());
+    let host_txt = rt_host
+        .virtual_selection_text(&ep_400, &ep_401)
+        .expect("off-prefix text");
+    assert!(host_txt.contains("Line 400") && host_txt.contains("Line 401"));
+    built.set(0);
+    assert!(rt_host.set_virtual_selection(ep_1, ep_400));
+    assert_eq!(
+        built.get(),
+        0,
+        "set_virtual_selection must not build unmounted rows"
+    );
+    assert!(!rt_host.core().commit.virtuals["vp/list"].has_unhydrated_prefix());
+
+    // 3. Keyed scrolling prefers exact off-prefix "a/b" over loaded descendant fallback "a".
+    for use_reveal in [false, true] {
+        let mut rt_k = Runtime::new(
+            (),
+            |_: &(), _: &mut Cx<()>| {
+                col()
+                    .key("vp")
+                    .size(300.0, 200.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(
+                        col()
+                            .key("rows")
+                            .w_full()
+                            .growth(GrowthSpec::default())
+                            .virtual_rows(
+                                500,
+                                40.0,
+                                |_: &(), i| match i {
+                                    0 => Cow::Borrowed("a"),
+                                    400 => Cow::Borrowed("a/b"),
+                                    _ => Cow::Owned(format!("k-{i}")),
+                                },
+                                |_: &(), _| el().w_full().h(40.0).fill(Color::WHITE),
+                            ),
+                    )
+            },
+            (300.0, 200.0),
+            Env::new(true, 1.0),
+        );
+        rt_k.frame(0.0);
+        rt_k.update_if(|_, tx| {
+            if use_reveal {
+                tx.scroll_into_view("a/b");
+            } else {
+                tx.scroll_key_to("a/b", 0.0);
+            }
+            false
+        });
+        rt_k.frame(1.0 / 120.0);
+        let vk = &rt_k.core().commit.virtuals["vp/rows"];
+        assert!(!vk.has_unhydrated_prefix());
+        assert!(
+            vk.range.contains(&400),
+            "use_reveal={use_reveal} range={:?}",
+            vk.range
+        );
+    }
+
+    // 4. Zero-overscan PageDown on a padded list accounts for pad_start_f64().
+    let mut rt_pad = Runtime::new(
+        (),
+        |_: &(), _: &mut Cx<()>| {
+            col()
+                .key("vp")
+                .size(240.0, 120.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(
+                    col()
+                        .key("list")
+                        .w_full()
+                        .pt(60.0)
+                        .role("listbox")
+                        .focus_group()
+                        .growth(GrowthSpec::default())
+                        .virtual_overscan(0.0, 0.0)
+                        .virtual_rows(
+                            500,
+                            24.0,
+                            |_: &(), i| Cow::Owned(format!("p-{i}")),
+                            |_: &(), _| el().w_full().h(24.0).role("option").focusable(true),
+                        ),
+                )
+        },
+        (240.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt_pad.frame(0.0);
+    rt_pad.update_if(|_, tx| {
+        tx.focus("p-0", true);
+        false
+    });
+    rt_pad.frame(1.0 / 120.0);
+    let keys_before = rt_pad.core().commit.virtuals["vp/list"].keys.len();
+    for _ in 0..2 {
+        rt_pad.key(KeyEvent {
+            key: Key::PageDown,
+            mods: Mods::default(),
+        });
+        rt_pad.frame(1.0 / 120.0);
+    }
+    let vp = &rt_pad.core().commit.virtuals["vp/list"];
+    assert!(
+        vp.keys.len() > keys_before,
+        "padded PageDown must hydrate past {keys_before}"
+    );
+    assert_eq!(rt_pad.presented_focus_key(), Some("p-8"));
 }

@@ -295,4 +295,47 @@ impl VirtualList {
     pub fn ensure_all_keys_hydrated(&mut self, state: StatesRef<'_>) -> Vec<(usize, String)> {
         self.ensure_prefix_hydrated_to(usize::MAX, state)
     }
+
+    /// Resolves the row key at logical index `index`, reading from the retained [`RowSource`]
+    /// without mutating `self` when `index >= self.keys.len()` while prefix-bootstrapped.
+    #[doc(hidden)]
+    pub fn key_at_with_source(&self, index: usize, state: StatesRef<'_>) -> Option<RowKey> {
+        if let Some(k) = self.keys.get(index) {
+            return Some(k.clone());
+        }
+        if !self.has_unhydrated_prefix() || index >= self.logical_item_count() {
+            return None;
+        }
+        let rows = self.selection.pins.source()?.rebuild()?;
+        if index >= rows.count {
+            return None;
+        }
+        rows.collect_keys_range(state, index..index + 1).pop()
+    }
+
+    /// Resolves `key` to its logical item index, scanning the retained [`RowSource`] tail without
+    /// mutating `self` when `key` misses the loaded prefix while prefix-bootstrapped. Falls back
+    /// to full deduping when `key` contains `#dup` so renamed duplicates match eager hydration.
+    #[doc(hidden)]
+    pub fn index_of_with_source(&self, key: &str, state: StatesRef<'_>) -> Option<usize> {
+        if let Some(i) = self.index_of(key) {
+            return Some(i);
+        }
+        if !self.has_unhydrated_prefix() {
+            return None;
+        }
+        let rows = self.selection.pins.source()?.rebuild()?;
+        let total = self.logical_item_count().min(rows.count);
+        if key.contains("#dup") {
+            let mut all = rows.collect_keys_range(state, 0..total);
+            let (places, _) = Places::from_keys_deduping(&mut all);
+            return places.get(&all, key);
+        }
+        for i in self.keys.len()..total {
+            if rows.key_mismatch(state, i, key).is_none() {
+                return Some(i);
+            }
+        }
+        None
+    }
 }

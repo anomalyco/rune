@@ -279,7 +279,7 @@ impl RuntimeCore {
                 && !inner_v.selection.scope.inert
             {
                 let inner_end = self.tree.subtree_end(j);
-                if !inner_v.keys.is_empty()
+                if inner_v.logical_item_count() > 0
                     && let Some((ir0, ir1)) = self.list_row_span_in_range(j, inner_v, first_ord, last_ord)
                 {
                     let anc = self.list_ancestor_steps(j);
@@ -299,8 +299,7 @@ impl RuntimeCore {
                             }
                         } else {
                             *prev_mounted = None;
-                            let row_key = &inner_v.keys[ir];
-                            if inner_v.selection.pins.has_text_row(row_key) {
+                            if let Some(row_key) = inner_v.keys.get(ir).filter(|rk| inner_v.selection.pins.has_text_row(rk)) {
                                 if push_offscreen_texts(
                                     inner_v.selection.pins.texts().iter().filter(|t| &t.row_key == row_key),
                                     &st.group_path,

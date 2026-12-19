@@ -429,7 +429,7 @@ impl RuntimeCore {
                     }
                 }
             }
-            if v.keys.is_empty()
+            if v.logical_item_count() == 0
                 || v.selection.scope.selection_off
                 || v.selection.scope.group_path.as_deref() != Some(g_path)
             {
@@ -442,7 +442,11 @@ impl RuntimeCore {
                 continue;
             };
             let start_r = if self.ord_in_list(&first_ord, ln) { r0.saturating_add(1) } else { r0 };
-            let end_r = if self.ord_in_list(&last_ord, ln) { r1 } else { r1.saturating_add(1) }.min(v.keys.len());
+            let raw_end_r = if self.ord_in_list(&last_ord, ln) { r1 } else { r1.saturating_add(1) };
+            if raw_end_r > v.keys.len() && start_r < raw_end_r {
+                return true;
+            }
+            let end_r = raw_end_r.min(v.keys.len());
             if start_r >= end_r {
                 continue;
             }
@@ -478,7 +482,7 @@ impl RuntimeCore {
         let (first_ord, last_ord) = if o0 <= o1 { (o0, o1) } else { (o1, o0) };
         self.commit.virtuals.iter().any(|(list_path, v)| {
             if !v.selection.skip_eager_selection
-                || v.keys.is_empty()
+                || v.logical_item_count() == 0
                 || (v.range.start == 0 && v.range.end >= v.logical_item_count() && !v.is_col_windowed())
             {
                 return false;

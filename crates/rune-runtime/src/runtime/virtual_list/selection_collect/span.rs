@@ -13,6 +13,41 @@ enum FoundEnd {
 }
 
 impl RuntimeCore {
+    /// Hydrates any unhydrated virtual list (including nested lists) whose logical row range
+    /// intersects the active selection span, then reseals the between-hash.
+    #[doc(hidden)] pub fn hydrate_selection_crossed_prefixes(&mut self, app: &dyn ViewDriver) {
+        if !self.has_unhydrated_virtual_prefix() {
+            return;
+        }
+        let Some(h) = self.selection_holder_end() else { return };
+        let Some(f) = self.focus_holder_end(h) else { return };
+        if h == f {
+            return;
+        }
+        let (oh, of) = (self.tree_order(h), self.tree_order(f));
+        let (first_ord, last_ord) = if oh <= of { (oh, of) } else { (of, oh) };
+        let targets: Vec<(String, usize)> = self
+            .commit
+            .virtuals
+            .iter()
+            .filter_map(|(lp, v)| {
+                if !v.has_unhydrated_prefix() {
+                    return None;
+                }
+                let ln = self.selection_live(lp)?;
+                let (_, r1) = self.list_row_span_in_range(ln, v, &first_ord, &last_ord)?;
+                (r1 >= v.keys.len()).then(|| (lp.clone(), r1.saturating_add(1)))
+            })
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        for (lp, target) in targets {
+            self.hydrate_virtual_prefix_to(app, &lp, target);
+        }
+        self.seal_between();
+    }
+
     /// Finds the first and last selectable texts inside mounted node `root` (including unbuilt rows
     /// of every sibling and nested virtual list under `root`), pinning offscreen end rows as needed.
     #[doc(hidden)] pub fn virtual_span_under(&mut self, app: &dyn ViewDriver, root: usize) -> Option<(EndRef, EndRef)> {
