@@ -617,14 +617,13 @@ impl PaintRetainedWheelPoseCoreExt for RuntimeCore {
                     let _ =
                         bridge.invalidate_pose(reason, Some(rb.prev_presenter_offset), Vec2::ZERO);
                 }
-                if matches!(
-                    reason,
-                    PoseRejectReason::OutsidePaintedCoverage
-                        | PoseRejectReason::AtlasOrBindingChanged
-                        | PoseRejectReason::SubmitFailed
-                ) {
+                // `try_begin_pose_frame` (`invalidate_bridge == false`) already requested a
+                // same-gesture re-arm on `OutsidePaintedCoverage`; do not request or clear it here.
+                if (invalidate_bridge && reason == PoseRejectReason::OutsidePaintedCoverage)
+                    || matches!(reason, PoseRejectReason::AtlasOrBindingChanged | PoseRejectReason::SubmitFailed)
+                {
                     bridge.request_same_gesture_rearm();
-                } else {
+                } else if reason != PoseRejectReason::OutsidePaintedCoverage {
                     bridge.clear_lazy_pose_arm();
                 }
             }

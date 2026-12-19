@@ -94,6 +94,7 @@ pub(super) enum PoseArmYield {
         consecutive_zero_pose_arms: u8,
         transient_wake_exempt_used: bool,
         large_step_exemptions: u8,
+        suppression_recorded: bool,
     },
 }
 
@@ -229,17 +230,20 @@ impl PresentBridge {
         } = self.pose_arm_yield
         {
             let next = prior_zero_yield_arms.saturating_add(1);
+            let mut suppression_recorded = false;
+            if next >= Self::MAX_ZERO_YIELD_REARMS {
+                if self.wants_lazy_pose_arm() {
+                    self.pose_telemetry.record_zero_yield_suppression();
+                    suppression_recorded = true;
+                }
+                self.clear_lazy_pose_arm();
+            }
             self.pose_arm_yield = PoseArmYield::ZeroYieldStreak {
                 consecutive_zero_pose_arms: next,
                 transient_wake_exempt_used,
                 large_step_exemptions,
+                suppression_recorded,
             };
-            if next >= Self::MAX_ZERO_YIELD_REARMS {
-                if self.wants_lazy_pose_arm() {
-                    self.pose_telemetry.record_zero_yield_suppression();
-                }
-                self.clear_lazy_pose_arm();
-            }
         }
     }
 
@@ -255,6 +259,7 @@ impl PresentBridge {
                 consecutive_zero_pose_arms: prior_zero_yield_arms,
                 transient_wake_exempt_used: true,
                 large_step_exemptions,
+                suppression_recorded: false,
             };
         } else {
             self.note_zero_yield_arm_disarmed();
@@ -274,6 +279,7 @@ impl PresentBridge {
                     consecutive_zero_pose_arms: prior_zero_yield_arms,
                     transient_wake_exempt_used,
                     large_step_exemptions: large_step_exemptions.saturating_add(1),
+                    suppression_recorded: false,
                 };
             } else {
                 self.note_zero_yield_arm_disarmed();
@@ -322,7 +328,15 @@ impl PresentBridge {
         }
         if self.consecutive_zero_pose_arms() >= Self::MAX_ZERO_YIELD_REARMS {
             self.clear_lazy_pose_arm();
-            self.pose_telemetry.record_zero_yield_suppression();
+            if let PoseArmYield::ZeroYieldStreak {
+                suppression_recorded,
+                ..
+            } = &mut self.pose_arm_yield
+                && !*suppression_recorded
+            {
+                *suppression_recorded = true;
+                self.pose_telemetry.record_zero_yield_suppression();
+            }
             return;
         }
         self.lazy_pose_arm = LazyPoseArmRequest::Pending {
@@ -465,6 +479,7 @@ impl PresentBridge {
                 consecutive_zero_pose_arms,
                 transient_wake_exempt_used,
                 large_step_exemptions,
+                ..
             } => (consecutive_zero_pose_arms, transient_wake_exempt_used, large_step_exemptions),
         };
         let effect = step_pose_fast_path(
@@ -484,6 +499,7 @@ impl PresentBridge {
                 consecutive_zero_pose_arms: prior.saturating_add(1),
                 transient_wake_exempt_used: exempt_used,
                 large_step_exemptions,
+                suppression_recorded: false,
             };
         }
         effect

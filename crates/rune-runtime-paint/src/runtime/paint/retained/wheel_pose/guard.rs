@@ -32,10 +32,8 @@ const IMMEDIATE_ARM_BLOCK_ANIM_SOURCES: u16 = AnimSource::TRACKS | AnimSource::L
 /// resyncs (`scroll_hold_wake`), active videos, uncapped display-rate loops/icons, reduced motion,
 /// and mixed deadlines (delayed starts, tooltip fades, dwell ends) are never deferred.
 #[inline]
-pub(in crate::runtime::paint::retained) fn can_defer_ambient_loop_wake(
-    rt: &RuntimeCore,
-    now_clock: f64,
-) -> bool {
+#[doc(hidden)]
+pub fn can_defer_ambient_loop_wake(rt: &RuntimeCore, now_clock: f64) -> bool {
     if rt.reduced_motion
         || rt.motion.loops_active()
         || rt.paint.animated_icons()
@@ -55,10 +53,9 @@ pub(in crate::runtime::paint::retained) fn can_defer_ambient_loop_wake(
     if bridge.armed_pose_layer().is_none() {
         return false;
     }
-    let active_pose_scroll = (bridge.can_take_pose_only_frame()
-        && !rt.bridge_ready_is_deferred_touch_pan(bridge))
-        || rt.any_wheel_ease_active()
-        || rt.touch_coast_animating();
+    let active_pose_scroll = rt.has_active_pose_scroll_gesture()
+        || rt.touch_pan_active()
+        || (bridge.has_pending_pose_wheel() && !rt.bridge_ready_is_deferred_touch_pan(bridge));
     if !active_pose_scroll {
         return false;
     }
