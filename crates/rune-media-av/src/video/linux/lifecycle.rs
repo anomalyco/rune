@@ -79,7 +79,7 @@ impl<T> DmabufLifecycle<T> {
     }
 
     /// Processes a completed, failed, or timed-out `Dmabuf::on_read` callback for `sample`.
-    pub(super) fn handle_read_result(&self, sample: T, result: &Result<(), String>) {
+    pub(crate) fn handle_read_result(&self, sample: T, result: &Result<(), String>) {
         match classify_read_result(result) {
             ReadCompletionKind::Completed => drop(sample),
             ReadCompletionKind::ImportFailed => {
@@ -121,7 +121,7 @@ impl<T> DmabufLifecycle<T> {
     }
 
     #[cfg(test)]
-    pub(super) fn quarantined_len(&self) -> usize {
+    pub(crate) fn quarantined_len(&self) -> usize {
         crate::lock::lock(&self.quarantine).samples.len()
     }
 }

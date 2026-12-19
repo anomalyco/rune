@@ -7,7 +7,8 @@
 
 use super::portal::{self, CancelToken};
 use super::{
-    SCREEN_SYSTEM_APPSINK_CAPS, build_screen_appsink_caps, min_frame_interval_nanos, validate_start,
+    SCREEN_SYSTEM_APPSINK_CAPS, TeardownState, build_screen_appsink_caps, finalize_teardown,
+    min_frame_interval_nanos, validate_start,
 };
 use crate::native_surface::{NativeSurface, linux as ns_linux};
 use crate::screen::{
@@ -21,7 +22,7 @@ use crate::video::linux::lifecycle::DmabufLifecycle;
 use crate::video::linux::pool::PlaneBufferPool;
 use crate::video::linux::state::DecodedFrame;
 use rune_core::time::Instant;
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::Arc;
 
@@ -255,6 +256,7 @@ struct ScreenPipeline {
     bus: Option<GstBusRef>,
     pipeline: Option<GstElementRef>,
     pw_fd: Option<OwnedFd>,
+    teardown_state: TeardownState,
     import_formats: Vec<(u32, u64)>,
     dmabuf_disabled: bool,
     dmabuf_lifecycle: Arc<DmabufLifecycle<GstSampleRef>>,
@@ -267,6 +269,83 @@ impl Drop for ScreenPipeline {
     }
 }
 
+/// Builds and links an unstarted (`GST_STATE_NULL`) `pipewiresrc` -> optional `videorate` ->
+/// `appsink` graph.
+///
+/// Returns `Ok(None)` only when an optional `videorate` element was instantiated and failed to
+/// attach or link; dropping the `GST_STATE_NULL` elements on return releases every GObject
+/// reference cleanly so the caller can rebuild a direct `pipewiresrc -> appsink` pipeline.
+fn build_pipeline_graph(
+    api: GstApi,
+    pw_fd: i32,
+    path_cstr: &CStr,
+    caps: &GstCapsRef,
+    fps: u32,
+    try_videorate: bool,
+) -> Result<Option<(GstElementRef, GstElementRef)>, ScreenCaptureError> {
+    let pipeline = GstElementRef::make_pipeline(api, c"rune-screen-capture")
+        .map_err(ScreenCaptureError::Backend)?;
+    let src = GstElementRef::make(api, c"pipewiresrc").map_err(|_| {
+        ScreenCaptureError::Unsupported(
+            "GStreamer element 'pipewiresrc' is not installed (install gstreamer1.0-pipewire)"
+                .into(),
+        )
+    })?;
+    let sink = GstElementRef::make(api, c"appsink").map_err(|_| {
+        ScreenCaptureError::Unsupported(
+            "GStreamer element 'appsink' is not installed (install gstreamer1.0-plugins-base)"
+                .into(),
+        )
+    })?;
+
+    src.set_int_prop(c"fd", pw_fd);
+    src.set_string_prop(c"path", path_cstr);
+    if src.has_property(c"do-timestamp") {
+        src.set_bool_prop(c"do-timestamp", true);
+    }
+    if src.has_property(c"keepalive-time") {
+        src.set_int_prop(c"keepalive-time", KEEPALIVE_TIME_MS);
+    }
+
+    let videorate = try_videorate
+        .then(|| GstElementRef::make(api, c"videorate").ok())
+        .flatten()
+        .filter(|vr| vr.has_property(c"drop-only") && vr.has_property(c"max-rate"));
+    if let Some(vr) = &videorate {
+        vr.set_bool_prop(c"drop-only", true);
+        vr.set_int_prop(c"max-rate", fps.min(i32::MAX as u32) as i32);
+        if vr.has_property(c"skip-to-first") {
+            vr.set_bool_prop(c"skip-to-first", true);
+        }
+    }
+
+    sink.appsink_configure(caps, false, true, 1);
+
+    if !pipeline.bin_add(&src) || !pipeline.bin_add(&sink) {
+        return Err(ScreenCaptureError::Backend(
+            "failed to add GStreamer elements to screen capture pipeline".into(),
+        ));
+    }
+    match &videorate {
+        Some(vr) => {
+            if pipeline.bin_add(vr) && src.link(vr) && vr.link(&sink) {
+                Ok(Some((pipeline, sink)))
+            } else {
+                Ok(None)
+            }
+        }
+        None => {
+            if src.link(&sink) {
+                Ok(Some((pipeline, sink)))
+            } else {
+                Err(ScreenCaptureError::Backend(
+                    "failed to link GStreamer screen capture pipeline".into(),
+                ))
+            }
+        }
+    }
+}
+
 impl ScreenPipeline {
     fn start(
         api: GstApi,
@@ -274,43 +353,8 @@ impl ScreenPipeline {
         node_id: u32,
         fps: u32,
     ) -> Result<Self, ScreenCaptureError> {
-        let pipeline = GstElementRef::make_pipeline(api, c"rune-screen-capture")
-            .map_err(ScreenCaptureError::Backend)?;
-        let src = GstElementRef::make(api, c"pipewiresrc").map_err(|_| {
-            ScreenCaptureError::Unsupported(
-                "GStreamer element 'pipewiresrc' is not installed (install gstreamer1.0-pipewire)"
-                    .into(),
-            )
-        })?;
-        let sink = GstElementRef::make(api, c"appsink").map_err(|_| {
-            ScreenCaptureError::Unsupported(
-                "GStreamer element 'appsink' is not installed (install gstreamer1.0-plugins-base)"
-                    .into(),
-            )
-        })?;
-
-        src.set_int_prop(c"fd", pw_fd.as_raw_fd());
         let path_cstr = CString::new(node_id.to_string())
             .map_err(|_| ScreenCaptureError::Backend("invalid PipeWire node id".into()))?;
-        src.set_string_prop(c"path", &path_cstr);
-        if src.has_property(c"do-timestamp") {
-            src.set_bool_prop(c"do-timestamp", true);
-        }
-        if src.has_property(c"keepalive-time") {
-            src.set_int_prop(c"keepalive-time", KEEPALIVE_TIME_MS);
-        }
-
-        let videorate = GstElementRef::make(api, c"videorate")
-            .ok()
-            .filter(|vr| vr.has_property(c"drop-only") && vr.has_property(c"max-rate"));
-        if let Some(vr) = &videorate {
-            vr.set_bool_prop(c"drop-only", true);
-            vr.set_int_prop(c"max-rate", fps.min(i32::MAX as u32) as i32);
-            if vr.has_property(c"skip-to-first") {
-                vr.set_bool_prop(c"skip-to-first", true);
-            }
-        }
-
         let allow_dmabuf = api.supports_dmabuf() && ns_linux::import_target().is_some();
         let import_formats = if allow_dmabuf {
             ns_linux::import_formats()
@@ -322,22 +366,19 @@ impl ScreenPipeline {
         let c_caps = CString::new(caps_str)
             .map_err(|_| ScreenCaptureError::Backend("invalid appsink caps literal".into()))?;
         let caps = GstCapsRef::from_str(api, &c_caps).map_err(ScreenCaptureError::Backend)?;
-        sink.appsink_configure(&caps, false, true, 1);
 
-        if !pipeline.bin_add(&src) || !pipeline.bin_add(&sink) {
-            return Err(ScreenCaptureError::Backend(
-                "failed to add GStreamer elements to screen capture pipeline".into(),
-            ));
-        }
-        let linked = match &videorate {
-            Some(vr) if pipeline.bin_add(vr) => src.link(vr) && vr.link(&sink),
-            _ => src.link(&sink),
-        };
-        if !linked {
-            return Err(ScreenCaptureError::Backend(
-                "failed to link GStreamer screen capture pipeline".into(),
-            ));
-        }
+        let (pipeline, sink) =
+            match build_pipeline_graph(api, pw_fd.as_raw_fd(), &path_cstr, &caps, fps, true)? {
+                Some(pair) => pair,
+                None => {
+                    build_pipeline_graph(api, pw_fd.as_raw_fd(), &path_cstr, &caps, fps, false)?
+                        .ok_or_else(|| {
+                            ScreenCaptureError::Backend(
+                                "failed to link GStreamer screen capture pipeline".into(),
+                            )
+                        })?
+                }
+            };
 
         let bus = pipeline.bus().ok_or_else(|| {
             ScreenCaptureError::Backend("GStreamer pipeline did not provide a message bus".into())
@@ -349,6 +390,7 @@ impl ScreenPipeline {
             bus: Some(bus),
             pipeline: Some(pipeline),
             pw_fd: Some(pw_fd),
+            teardown_state: TeardownState::Active,
             import_formats,
             dmabuf_disabled,
             dmabuf_lifecycle: Arc::new(DmabufLifecycle::new()),
@@ -407,6 +449,9 @@ impl ScreenPipeline {
     }
 
     fn teardown(&mut self) {
+        if self.teardown_state != TeardownState::Active {
+            return;
+        }
         if let Some(bus) = &self.bus {
             bus.set_flushing(true);
         }
@@ -416,23 +461,16 @@ impl ScreenPipeline {
             drop(appsink);
         }
         self.plane_pool.close();
-        let stopped = if let Some(pipeline) = self.pipeline.take() {
+        let confirmed_null = self.pipeline.take().is_some_and(|pipeline| {
             pipeline.send_flush_start();
-            let ok = pipeline.set_null();
-            drop(pipeline);
-            ok
-        } else {
-            true
-        };
-        if stopped {
-            self.dmabuf_lifecycle.mark_pipeline_stopped();
-            drop(self.pw_fd.take());
-        } else {
-            Arc::clone(&self.dmabuf_lifecycle).retain_unstopped();
-            if let Some(fd) = self.pw_fd.take() {
-                std::mem::forget(fd);
-            }
-        }
+            pipeline.set_null()
+        });
+        finalize_teardown(
+            &mut self.teardown_state,
+            confirmed_null,
+            &self.dmabuf_lifecycle,
+            &mut self.pw_fd,
+        );
         drop(self.bus.take());
     }
 }

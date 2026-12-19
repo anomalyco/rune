@@ -1,23 +1,25 @@
 //! Synchronous `org.freedesktop.portal.ScreenCast` client over `rune-dbus`.
 //!
-//! Runs strictly on the dedicated screen-capture worker thread. Every `Request` method subscribes
-//! to its predicted `org.freedesktop.portal.Request::Response` signal (and `NameOwnerChanged` for
-//! the portal name) before issuing the RPC so fast responses are never missed, and listens to a
-//! pollable [`CancelToken`] wakeup FD so `ScreenCapture::stop` and `Drop` abort immediately
-//! without blocking the caller thread.
+//! Runs strictly on the dedicated screen-capture worker thread. After connecting, it watches
+//! `NameOwnerChanged`, resolves the portal's exact unique bus owner (activating via
+//! `StartServiceByName` when absent), subscribes to the full `Request::Response` namespace for
+//! that owner before each RPC (filtering buffered and incoming signals by exact sender and
+//! returned request path), monitors `Session::Closed` throughout the handshake, and polls a
+//! [`CancelToken`] wakeup FD so `ScreenCapture::stop` and `Drop` abort immediately.
 
 #![forbid(unsafe_code)]
 
 use super::{
-    DBUS_NAME, DBUS_PATH, PORTAL_DEST, PORTAL_PATH, REQUEST_INTERFACE, SCREENCAST_INTERFACE,
-    SESSION_INTERFACE, StreamTupleShape, classify_dbus_error, extract_first_stream_node_id,
-    is_unavailable_error_name, is_valid_session_handle, map_response_code, next_handle_token,
-    portal_owner_lost, request_path, select_cursor_mode, select_source_types,
+    DBUS_NAME, DBUS_PATH, PORTAL_DEST, PORTAL_PATH, REQUEST_INTERFACE, REQUEST_PATH_NAMESPACE,
+    SCREENCAST_INTERFACE, SESSION_INTERFACE, StreamTupleShape, classify_dbus_error,
+    extract_first_stream_node_id, is_request_path_in_namespace, is_unavailable_error_name,
+    is_unique_bus_name, is_valid_session_handle, map_response_code, matches_portal_signal,
+    next_handle_token, portal_owner_lost, request_path, select_cursor_mode, select_source_types,
 };
 use crate::screen::ScreenCaptureError;
 use rune_dbus::{
-    Connection, EncodeBody, Error, MatchRule, ObjectPath, PollSource, SubscriptionId, Value,
-    VarDict, Wakeup, fdo, poll_until,
+    Connection, EncodeBody, Error, MatchRule, Message, ObjectPath, PollSource, SubscriptionId,
+    Value, VarDict, Wakeup, fdo, poll_until,
 };
 use std::collections::HashMap;
 use std::os::fd::{BorrowedFd, OwnedFd};
@@ -62,10 +64,10 @@ impl CancelToken {
 /// the portal connection is still open and the session was not already closed remotely.
 pub(super) struct PortalSession {
     conn: Connection,
+    portal_owner: String,
     session_path: ObjectPath,
-    closed_sub: Option<SubscriptionId>,
+    closed_sub: SubscriptionId,
     owner_sub: Option<SubscriptionId>,
-    active_owner: Option<String>,
     node_id: u32,
     remotely_closed: bool,
 }
@@ -86,15 +88,18 @@ impl PortalSession {
                 map_dbus_err(err)
             });
         }
-        if let Some(sub) = self.closed_sub
-            && self.conn.try_next_signal(sub).is_some()
+        if next_matching_signal(
+            &self.conn,
+            self.closed_sub,
+            &self.portal_owner,
+            &self.session_path,
+        )
+        .is_some()
         {
             self.remotely_closed = true;
-            return Some(ScreenCaptureError::Cancelled(
-                "screen capture was stopped by the system".into(),
-            ));
+            return Some(session_closed_error());
         }
-        if drain_owner_lost(&self.conn, self.owner_sub, self.active_owner.as_deref()) {
+        if drain_owner_lost(&self.conn, self.owner_sub, &self.portal_owner) {
             self.remotely_closed = true;
             return Some(disconnected_error());
         }
@@ -104,20 +109,24 @@ impl PortalSession {
 
 impl Drop for PortalSession {
     fn drop(&mut self) {
-        if let Some(sub) = self.closed_sub.take() {
-            self.conn.unsubscribe(sub);
-        }
+        self.conn.unsubscribe(self.closed_sub);
         if let Some(sub) = self.owner_sub.take() {
             self.conn.unsubscribe(sub);
         }
-        if !self.remotely_closed && !self.conn.is_closed() {
-            close_session(&self.conn, &self.session_path);
+        if !self.remotely_closed {
+            close_handle(
+                &self.conn,
+                &self.portal_owner,
+                self.session_path.as_str(),
+                SESSION_INTERFACE,
+            );
         }
     }
 }
 
 enum PortalErr {
     Capture(ScreenCaptureError),
+    SessionClosed,
     Disconnected(ScreenCaptureError),
 }
 
@@ -125,12 +134,31 @@ impl PortalErr {
     fn into_capture(self) -> ScreenCaptureError {
         match self {
             Self::Capture(err) | Self::Disconnected(err) => err,
+            Self::SessionClosed => session_closed_error(),
         }
     }
 
     fn is_disconnected(&self) -> bool {
         matches!(self, Self::Disconnected(_))
     }
+
+    fn skip_session_close(&self) -> bool {
+        matches!(self, Self::SessionClosed | Self::Disconnected(_))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SessionWatch<'a> {
+    sub: SubscriptionId,
+    path: &'a str,
+}
+
+#[derive(Clone, Copy)]
+struct PortalCtx<'a> {
+    conn: &'a Connection,
+    owner: &'a str,
+    owner_sub: Option<SubscriptionId>,
+    cancel: &'a CancelToken,
 }
 
 struct SubGuard<'a> {
@@ -150,14 +178,10 @@ impl<'a> SubGuard<'a> {
         self.sub.expect("SubGuard holds an active subscription")
     }
 
-    fn replace(&mut self, next: SubscriptionId) {
-        if let Some(prev) = self.sub.replace(next) {
-            self.conn.unsubscribe(prev);
-        }
-    }
-
-    fn take(&mut self) -> Option<SubscriptionId> {
-        self.sub.take()
+    fn take(&mut self) -> SubscriptionId {
+        self.sub
+            .take()
+            .expect("SubGuard holds an active subscription")
     }
 }
 
@@ -171,23 +195,28 @@ impl Drop for SubGuard<'_> {
 
 struct SessionCloseGuard<'a> {
     conn: &'a Connection,
+    owner: &'a str,
     path: Option<ObjectPath>,
-    disconnected: bool,
+    skip_close: bool,
 }
 
 impl SessionCloseGuard<'_> {
     fn disarm(&mut self) {
         self.path = None;
     }
+
+    fn fail(&mut self, err: PortalErr) -> ScreenCaptureError {
+        self.skip_close = err.skip_session_close();
+        err.into_capture()
+    }
 }
 
 impl Drop for SessionCloseGuard<'_> {
     fn drop(&mut self) {
         if let Some(path) = self.path.take()
-            && !self.disconnected
-            && !self.conn.is_closed()
+            && !self.skip_close
         {
-            close_session(self.conn, &path);
+            close_handle(self.conn, self.owner, path.as_str(), SESSION_INTERFACE);
         }
     }
 }
@@ -195,7 +224,9 @@ impl Drop for SessionCloseGuard<'_> {
 fn cancelled_error() -> ScreenCaptureError {
     ScreenCaptureError::Cancelled("screen capture was cancelled".into())
 }
-
+fn session_closed_error() -> ScreenCaptureError {
+    ScreenCaptureError::Cancelled("screen capture was stopped by the system".into())
+}
 fn disconnected_error() -> ScreenCaptureError {
     ScreenCaptureError::Backend("screen cast portal disconnected".into())
 }
@@ -218,25 +249,32 @@ fn map_dbus_err(err: Error) -> ScreenCaptureError {
     }
 }
 
-fn map_portal_err(err: Error) -> PortalErr {
-    if err.is_disconnect() {
+fn is_owner_missing_error(err: &Error) -> bool {
+    matches!(
+        err.error_name(),
+        Some(fdo::ERR_SERVICE_UNKNOWN | fdo::ERR_NAME_HAS_NO_OWNER)
+    )
+}
+
+fn map_pinned_err(err: Error) -> PortalErr {
+    if err.is_disconnect() || is_owner_missing_error(&err) {
         PortalErr::Disconnected(disconnected_error())
     } else {
         PortalErr::Capture(map_dbus_err(err))
     }
 }
 
-fn response_rule(req_path: &str) -> MatchRule {
+pub(in crate::screen) fn response_rule(portal_owner: &str) -> MatchRule {
     MatchRule::signal()
-        .sender(PORTAL_DEST)
-        .path(req_path)
+        .sender(portal_owner)
+        .path_namespace(REQUEST_PATH_NAMESPACE)
         .interface(REQUEST_INTERFACE)
         .member("Response")
 }
 
-fn session_closed_rule(session_path: &str) -> MatchRule {
+pub(in crate::screen) fn session_closed_rule(portal_owner: &str, session_path: &str) -> MatchRule {
     MatchRule::signal()
-        .sender(PORTAL_DEST)
+        .sender(portal_owner)
         .path(session_path)
         .interface(SESSION_INTERFACE)
         .member("Closed")
@@ -251,34 +289,62 @@ fn owner_watch_rule() -> MatchRule {
         .arg(0, PORTAL_DEST)
 }
 
-fn close_request(conn: &Connection, req_path: &str) {
-    if conn.is_closed() {
-        return;
+fn close_handle(conn: &Connection, owner: &str, path: &str, interface: &str) {
+    if !conn.is_closed() {
+        conn.call::<_, ()>(
+            Some(owner),
+            path,
+            Some(interface),
+            "Close",
+            &(),
+            CLOSE_TIMEOUT,
+        )
+        .ok();
     }
-    conn.call::<_, ()>(
-        Some(PORTAL_DEST),
-        req_path,
-        Some(REQUEST_INTERFACE),
-        "Close",
-        &(),
-        CLOSE_TIMEOUT,
-    )
-    .ok();
 }
 
-fn close_session(conn: &Connection, session_path: &ObjectPath) {
-    if conn.is_closed() {
-        return;
-    }
-    conn.call::<_, ()>(
-        Some(PORTAL_DEST),
-        session_path.as_str(),
-        Some(SESSION_INTERFACE),
-        "Close",
-        &(),
-        CLOSE_TIMEOUT,
+fn call_dbus<A: EncodeBody, R: rune_dbus::DecodeBody>(
+    conn: &Connection,
+    member: &str,
+    args: &A,
+    cancel: &CancelToken,
+) -> Result<R, Error> {
+    conn.call_with_options(
+        Some(DBUS_NAME),
+        DBUS_PATH,
+        Some(DBUS_NAME),
+        member,
+        args,
+        RPC_TIMEOUT,
+        Some(cancel.as_fd()),
+        false,
     )
-    .ok();
+}
+
+/// Resolves the portal's current unique D-Bus bus name (for example `:1.42`), activating
+/// `org.freedesktop.portal.Desktop` via `StartServiceByName` if it is not yet running.
+fn resolve_portal_owner(
+    conn: &Connection,
+    cancel: &CancelToken,
+) -> Result<String, ScreenCaptureError> {
+    if cancel.is_cancelled() {
+        return Err(cancelled_error());
+    }
+    let owner: String = match call_dbus(conn, "GetNameOwner", &(PORTAL_DEST,), cancel) {
+        Ok(owner) => owner,
+        Err(err) if err.error_name() == Some(fdo::ERR_NAME_HAS_NO_OWNER) => {
+            let _status: u32 = call_dbus(conn, "StartServiceByName", &(PORTAL_DEST, 0_u32), cancel)
+                .map_err(map_dbus_err)?;
+            call_dbus(conn, "GetNameOwner", &(PORTAL_DEST,), cancel).map_err(map_dbus_err)?
+        }
+        Err(err) => return Err(map_dbus_err(err)),
+    };
+    if !is_unique_bus_name(&owner) {
+        return Err(ScreenCaptureError::Backend(
+            "screen cast portal returned invalid unique bus name".into(),
+        ));
+    }
+    Ok(owner)
 }
 
 fn subscribe_optional_owner(conn: &Connection) -> Result<Option<SubGuard<'_>>, PortalErr> {
@@ -295,18 +361,33 @@ fn subscribe_optional_owner(conn: &Connection) -> Result<Option<SubGuard<'_>>, P
     }
 }
 
-fn drain_owner_lost(
+fn next_matching_signal(
     conn: &Connection,
-    owner_sub: Option<SubscriptionId>,
-    active_owner: Option<&str>,
-) -> bool {
+    sub: SubscriptionId,
+    owner: &str,
+    expected_path: &str,
+) -> Option<Message> {
+    while let Some(msg) = conn.try_next_signal(sub) {
+        if matches_portal_signal(
+            msg.header.sender.as_deref(),
+            msg.header.path.as_deref(),
+            owner,
+            expected_path,
+        ) {
+            return Some(msg);
+        }
+    }
+    None
+}
+
+fn drain_owner_lost(conn: &Connection, owner_sub: Option<SubscriptionId>, owner: &str) -> bool {
     let Some(owner_sub) = owner_sub else {
         return false;
     };
     while let Some(msg) = conn.try_next_signal(owner_sub) {
         if let Ok((name, old_owner, new_owner)) = msg.decode_body::<(String, String, String)>()
             && portal_owner_lost(
-                active_owner,
+                Some(owner),
                 msg.header.sender.as_deref(),
                 &name,
                 &old_owner,
@@ -319,189 +400,201 @@ fn drain_owner_lost(
     false
 }
 
-fn wait_response(
-    conn: &Connection,
-    response_sub: SubscriptionId,
-    owner_sub: Option<SubscriptionId>,
-    active_owner: Option<&str>,
-    timeout: Option<Duration>,
-    cancel: &CancelToken,
-) -> Result<(u32, VarDict), PortalErr> {
-    let deadline = timeout.and_then(|t| rune_core::time::now().checked_add(t));
-    loop {
-        if cancel.is_cancelled() {
-            return Err(PortalErr::Capture(cancelled_error()));
-        }
-        if let Some(message) = conn.try_next_signal(response_sub) {
-            return message
+impl PortalCtx<'_> {
+    fn call_raw<B: EncodeBody>(
+        &self,
+        interface: &str,
+        member: &str,
+        body: &B,
+    ) -> Result<Message, Error> {
+        self.conn.call_message_with_options(
+            Some(self.owner),
+            PORTAL_PATH,
+            Some(interface),
+            member,
+            body,
+            RPC_TIMEOUT,
+            Some(self.cancel.as_fd()),
+            false,
+        )
+    }
+
+    fn drain_session_closed(&self, watch: Option<SessionWatch<'_>>) -> bool {
+        watch.is_some_and(|w| next_matching_signal(self.conn, w.sub, self.owner, w.path).is_some())
+    }
+
+    fn drain_owner_lost(&self) -> bool {
+        drain_owner_lost(self.conn, self.owner_sub, self.owner)
+    }
+
+    fn poll_wait(
+        &self,
+        response_sub: SubscriptionId,
+        watch: Option<SessionWatch<'_>>,
+        req_path: &str,
+    ) -> Result<Option<(u32, VarDict)>, PortalErr> {
+        if let Some(msg) = next_matching_signal(self.conn, response_sub, self.owner, req_path) {
+            return msg
                 .decode_body::<(u32, VarDict)>()
-                .map_err(map_portal_err);
+                .map(Some)
+                .map_err(map_pinned_err);
         }
-        if drain_owner_lost(conn, owner_sub, active_owner) {
+        if self.drain_session_closed(watch) {
+            return Err(PortalErr::SessionClosed);
+        }
+        if self.drain_owner_lost() {
             return Err(PortalErr::Disconnected(disconnected_error()));
         }
-        conn.pump_incoming().map_err(map_portal_err)?;
-        if let Some(message) = conn.try_next_signal(response_sub) {
-            return message
-                .decode_body::<(u32, VarDict)>()
-                .map_err(map_portal_err);
-        }
-        if drain_owner_lost(conn, owner_sub, active_owner) {
-            return Err(PortalErr::Disconnected(disconnected_error()));
-        }
-        if cancel.is_cancelled() {
-            return Err(PortalErr::Capture(cancelled_error()));
-        }
-        let mut sources = [
-            PollSource::read(conn.as_fd()),
-            PollSource::read(cancel.as_fd()),
-        ];
-        let ready = poll_until(&mut sources, deadline).map_err(map_portal_err)?;
-        if !ready {
-            return Err(PortalErr::Capture(ScreenCaptureError::Backend(
-                "screen cast portal request timed out".into(),
-            )));
-        }
-        if sources[1].is_readable() || cancel.is_cancelled() {
-            return Err(PortalErr::Capture(cancelled_error()));
+        Ok(None)
+    }
+
+    fn wait_response(
+        &self,
+        response_sub: SubscriptionId,
+        watch: Option<SessionWatch<'_>>,
+        req_path: &str,
+        timeout: Option<Duration>,
+    ) -> Result<(u32, VarDict), PortalErr> {
+        let deadline = timeout.and_then(|t| rune_core::time::now().checked_add(t));
+        loop {
+            if self.cancel.is_cancelled() {
+                return Err(PortalErr::Capture(cancelled_error()));
+            }
+            if let Some(res) = self.poll_wait(response_sub, watch, req_path)? {
+                return Ok(res);
+            }
+            self.conn.pump_incoming().map_err(map_pinned_err)?;
+            if let Some(res) = self.poll_wait(response_sub, watch, req_path)? {
+                return Ok(res);
+            }
+            if self.cancel.is_cancelled() {
+                return Err(PortalErr::Capture(cancelled_error()));
+            }
+            let mut sources = [
+                PollSource::read(self.conn.as_fd()),
+                PollSource::read(self.cancel.as_fd()),
+            ];
+            if !poll_until(&mut sources, deadline).map_err(map_pinned_err)? {
+                return Err(PortalErr::Capture(ScreenCaptureError::Backend(
+                    "screen cast portal request timed out".into(),
+                )));
+            }
+            if sources[1].is_readable() || self.cancel.is_cancelled() {
+                return Err(PortalErr::Capture(cancelled_error()));
+            }
         }
     }
-}
 
-fn portal_request<B: EncodeBody>(
-    conn: &Connection,
-    token: &str,
-    method: &str,
-    body: &B,
-    response_timeout: Option<Duration>,
-    cancel: &CancelToken,
-) -> Result<(VarDict, Option<String>), PortalErr> {
-    if cancel.is_cancelled() {
-        return Err(PortalErr::Capture(cancelled_error()));
-    }
-    let unique = conn.unique_name().ok_or_else(|| {
-        PortalErr::Capture(ScreenCaptureError::Unsupported(
-            "session D-Bus connection has no unique bus name".into(),
-        ))
-    })?;
-    let mut req_path = request_path(unique, token).ok_or_else(|| {
-        PortalErr::Capture(ScreenCaptureError::Unsupported(
-            "session D-Bus unique name cannot form a portal request path".into(),
-        ))
-    })?;
-
-    // Subscribe to `Request::Response` and `NameOwnerChanged` before invoking `method` so fast
-    // responses or portal crashes emitted before the method reply returns are never lost.
-    let initial_sub = conn
-        .subscribe(response_rule(&req_path), RPC_TIMEOUT)
-        .map_err(map_portal_err)?;
-    let mut sub_guard = SubGuard::new(conn, initial_sub);
-    let owner_guard = subscribe_optional_owner(conn)?;
-
-    if cancel.is_cancelled() {
-        return Err(PortalErr::Capture(cancelled_error()));
-    }
-    let reply = match conn.call_message_with_options(
-        Some(PORTAL_DEST),
-        PORTAL_PATH,
-        Some(SCREENCAST_INTERFACE),
-        method,
-        body,
-        RPC_TIMEOUT,
-        Some(cancel.as_fd()),
-        false,
-    ) {
-        Ok(reply) => reply,
-        Err(err @ (Error::Cancelled | Error::TimedOut)) => {
-            drop(owner_guard);
-            drop(sub_guard);
-            close_request(conn, &req_path);
-            return Err(map_portal_err(err));
-        }
-        Err(err) => return Err(map_portal_err(err)),
-    };
-    let handle: ObjectPath = reply.decode_body().map_err(map_portal_err)?;
-    let active_owner = reply.header.sender.clone();
-
-    if handle.as_str() != req_path {
-        req_path = handle.into_inner();
-        if cancel.is_cancelled() {
-            drop(owner_guard);
-            drop(sub_guard);
-            close_request(conn, &req_path);
+    fn request<B: EncodeBody>(
+        &self,
+        watch: Option<SessionWatch<'_>>,
+        token: &str,
+        method: &str,
+        body: &B,
+        response_timeout: Option<Duration>,
+    ) -> Result<VarDict, PortalErr> {
+        if self.cancel.is_cancelled() {
             return Err(PortalErr::Capture(cancelled_error()));
         }
-        let fallback_sub = match conn.subscribe(response_rule(&req_path), RPC_TIMEOUT) {
-            Ok(sub) => sub,
-            Err(err) => {
-                drop(owner_guard);
+        let unique = self.conn.unique_name().ok_or_else(|| {
+            PortalErr::Capture(ScreenCaptureError::Unsupported(
+                "session D-Bus connection has no unique bus name".into(),
+            ))
+        })?;
+        let predicted_path = request_path(unique, token).ok_or_else(|| {
+            PortalErr::Capture(ScreenCaptureError::Unsupported(
+                "session D-Bus unique name cannot form a portal request path".into(),
+            ))
+        })?;
+
+        // Subscribe to the full `Request::Response` namespace for `self.owner` before invoking
+        // `method` so fast responses — including on non-predicted paths returned by portals that
+        // ignore `handle_token` — are buffered with no post-call subscription race.
+        let response_sub = self
+            .conn
+            .subscribe(response_rule(self.owner), RPC_TIMEOUT)
+            .map_err(map_pinned_err)?;
+        let sub_guard = SubGuard::new(self.conn, response_sub);
+
+        if self.cancel.is_cancelled() {
+            return Err(PortalErr::Capture(cancelled_error()));
+        }
+        let reply = match self.call_raw(SCREENCAST_INTERFACE, method, body) {
+            Ok(reply) => reply,
+            Err(err @ (Error::Cancelled | Error::TimedOut)) => {
                 drop(sub_guard);
-                let mapped = map_portal_err(err);
-                if !mapped.is_disconnected() {
-                    close_request(conn, &req_path);
+                close_handle(self.conn, self.owner, &predicted_path, REQUEST_INTERFACE);
+                return Err(map_pinned_err(err));
+            }
+            Err(err) => {
+                if self.drain_session_closed(watch) {
+                    return Err(PortalErr::SessionClosed);
                 }
-                return Err(mapped);
+                if self.drain_owner_lost() {
+                    return Err(PortalErr::Disconnected(disconnected_error()));
+                }
+                return Err(map_pinned_err(err));
             }
         };
-        sub_guard.replace(fallback_sub);
-    }
-
-    let result = wait_response(
-        conn,
-        sub_guard.id(),
-        owner_guard.as_ref().map(SubGuard::id),
-        active_owner.as_deref(),
-        response_timeout,
-        cancel,
-    );
-    drop(sub_guard);
-    drop(owner_guard);
-    match result {
-        Ok((code, results)) => {
-            map_response_code(code).map_err(PortalErr::Capture)?;
-            Ok((results, active_owner))
+        if reply.header.sender.as_deref() != Some(self.owner) {
+            return Err(PortalErr::Disconnected(disconnected_error()));
         }
-        Err(err) => {
-            if !err.is_disconnected() {
-                close_request(conn, &req_path);
+        let req_path = reply
+            .decode_body::<ObjectPath>()
+            .map_err(map_pinned_err)?
+            .into_inner();
+        if !is_request_path_in_namespace(&req_path) {
+            drop(sub_guard);
+            close_handle(self.conn, self.owner, &req_path, REQUEST_INTERFACE);
+            return Err(PortalErr::Capture(ScreenCaptureError::Backend(
+                "screen cast portal returned request path outside request namespace".into(),
+            )));
+        }
+
+        let result = self.wait_response(sub_guard.id(), watch, &req_path, response_timeout);
+        drop(sub_guard);
+        match result {
+            Ok((code, results)) => {
+                map_response_code(code).map_err(PortalErr::Capture)?;
+                Ok(results)
             }
-            Err(err)
+            Err(err) => {
+                if !err.is_disconnected() {
+                    close_handle(self.conn, self.owner, &req_path, REQUEST_INTERFACE);
+                }
+                Err(err)
+            }
         }
     }
-}
 
-fn read_optional_u32_prop(
-    conn: &Connection,
-    prop: &str,
-    cancel: &CancelToken,
-) -> Result<Option<u32>, ScreenCaptureError> {
-    if cancel.is_cancelled() {
-        return Err(cancelled_error());
-    }
-    match conn.call_with_options::<_, Value>(
-        Some(PORTAL_DEST),
-        PORTAL_PATH,
-        Some(PROPERTIES_INTERFACE),
-        "Get",
-        &(SCREENCAST_INTERFACE, prop),
-        RPC_TIMEOUT,
-        Some(cancel.as_fd()),
-        false,
-    ) {
-        Ok(val) => Ok(val.as_u32()),
-        Err(Error::Cancelled) => Err(cancelled_error()),
-        Err(ref err)
-            if matches!(
-                err.error_name(),
-                Some(fdo::ERR_UNKNOWN_PROPERTY | fdo::ERR_NOT_SUPPORTED | fdo::ERR_INVALID_ARGS)
-            ) =>
+    fn read_u32_prop(&self, prop: &str) -> Result<Option<u32>, ScreenCaptureError> {
+        if self.cancel.is_cancelled() {
+            return Err(cancelled_error());
+        }
+        match self
+            .call_raw(PROPERTIES_INTERFACE, "Get", &(SCREENCAST_INTERFACE, prop))
+            .and_then(|msg| msg.decode_body::<Value>())
         {
-            Ok(None)
+            Ok(val) => Ok(val.as_u32()),
+            Err(Error::Cancelled) => Err(cancelled_error()),
+            Err(ref err) if err.is_disconnect() || is_owner_missing_error(err) => {
+                Err(disconnected_error())
+            }
+            Err(ref err)
+                if matches!(
+                    err.error_name(),
+                    Some(
+                        fdo::ERR_UNKNOWN_PROPERTY | fdo::ERR_NOT_SUPPORTED | fdo::ERR_INVALID_ARGS
+                    )
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(err) if err.error_name().is_some_and(is_unavailable_error_name) => {
+                Err(map_dbus_err(err))
+            }
+            Err(_) => Ok(None),
         }
-        Err(err) if err.error_name().is_some_and(is_unavailable_error_name) => {
-            Err(map_dbus_err(err))
-        }
-        Err(_) => Ok(None),
     }
 }
 
@@ -573,105 +666,118 @@ pub(super) fn open(
         ));
     }
 
-    let available_types = read_optional_u32_prop(&conn, "AvailableSourceTypes", cancel)?;
-    let source_types = select_source_types(available_types)?;
-    let available_cursors = read_optional_u32_prop(&conn, "AvailableCursorModes", cancel)?;
-    let cursor_mode = select_cursor_mode(show_cursor, available_cursors);
-
-    let create_token = next_handle_token("create");
-    let session_token = next_handle_token("session");
-    let mut create_opts: HashMap<&str, Value> = HashMap::new();
-    create_opts.insert("handle_token", Value::from(create_token.as_str()));
-    create_opts.insert("session_handle_token", Value::from(session_token.as_str()));
-    let (create_results, create_owner) = portal_request(
-        &conn,
-        &create_token,
-        "CreateSession",
-        &(create_opts,),
-        Some(RPC_TIMEOUT),
+    // Subscribe to `NameOwnerChanged` before resolving the portal's unique owner so an exit or
+    // ownership transfer immediately after `GetNameOwner` is never missed.
+    let mut owner_guard = subscribe_optional_owner(&conn).map_err(PortalErr::into_capture)?;
+    let owner_sub = owner_guard.as_ref().map(SubGuard::id);
+    let portal_owner = resolve_portal_owner(&conn, cancel)?;
+    let ctx = PortalCtx {
+        conn: &conn,
+        owner: &portal_owner,
+        owner_sub,
         cancel,
-    )
-    .map_err(PortalErr::into_capture)?;
+    };
+    if ctx.drain_owner_lost() {
+        return Err(disconnected_error());
+    }
+
+    let source_types = select_source_types(ctx.read_u32_prop("AvailableSourceTypes")?)?;
+    let cursor_mode = select_cursor_mode(show_cursor, ctx.read_u32_prop("AvailableCursorModes")?);
+
+    let (create_tok, session_tok) = (next_handle_token("create"), next_handle_token("session"));
+    let create_opts = HashMap::from([
+        ("handle_token", Value::from(create_tok.as_str())),
+        ("session_handle_token", Value::from(session_tok.as_str())),
+    ]);
+    let create_results = ctx
+        .request(
+            None,
+            &create_tok,
+            "CreateSession",
+            &(create_opts,),
+            Some(RPC_TIMEOUT),
+        )
+        .map_err(PortalErr::into_capture)?;
     let session_path = parse_session_handle(&create_results)?;
 
     let mut session_guard = SessionCloseGuard {
         conn: &conn,
+        owner: &portal_owner,
         path: Some(session_path.clone()),
-        disconnected: false,
+        skip_close: false,
     };
-    let mut closed_guard = conn
-        .subscribe(session_closed_rule(session_path.as_str()), RPC_TIMEOUT)
-        .ok()
-        .map(|sub| SubGuard::new(&conn, sub));
-    let mut owner_guard = match subscribe_optional_owner(&conn) {
-        Ok(guard) => guard,
-        Err(err) => {
-            session_guard.disconnected = err.is_disconnected();
-            return Err(err.into_capture());
-        }
-    };
+    let mut closed_guard = SubGuard::new(
+        &conn,
+        conn.subscribe(
+            session_closed_rule(&portal_owner, &session_path),
+            RPC_TIMEOUT,
+        )
+        .map_err(|err| session_guard.fail(map_pinned_err(err)))?,
+    );
+    let watch = Some(SessionWatch {
+        sub: closed_guard.id(),
+        path: &session_path,
+    });
 
     let select_token = next_handle_token("select");
-    let mut select_opts: HashMap<&str, Value> = HashMap::new();
-    select_opts.insert("handle_token", Value::from(select_token.as_str()));
-    select_opts.insert("types", Value::from(source_types));
-    select_opts.insert("multiple", Value::from(false));
+    let mut select_opts = HashMap::from([
+        ("handle_token", Value::from(select_token.as_str())),
+        ("types", Value::from(source_types)),
+        ("multiple", Value::from(false)),
+    ]);
     if let Some(mode) = cursor_mode {
         select_opts.insert("cursor_mode", Value::from(mode));
     }
-    if let Err(err) = portal_request(
-        &conn,
+    ctx.request(
+        watch,
         &select_token,
         "SelectSources",
         &(&session_path, select_opts),
         Some(RPC_TIMEOUT),
-        cancel,
-    ) {
-        session_guard.disconnected = err.is_disconnected();
-        return Err(err.into_capture());
-    }
+    )
+    .map_err(|err| session_guard.fail(err))?;
 
-    let start_token = next_handle_token("start");
-    let mut start_opts: HashMap<&str, Value> = HashMap::new();
-    start_opts.insert("handle_token", Value::from(start_token.as_str()));
-    let (start_results, start_owner) = match portal_request(
-        &conn,
-        &start_token,
-        "Start",
-        &(&session_path, "", start_opts),
-        None,
-        cancel,
-    ) {
-        Ok(pair) => pair,
-        Err(err) => {
-            session_guard.disconnected = err.is_disconnected();
-            return Err(err.into_capture());
-        }
-    };
+    let start_tok = next_handle_token("start");
+    let start_opts = HashMap::from([("handle_token", Value::from(start_tok.as_str()))]);
+    let start_results = ctx
+        .request(
+            watch,
+            &start_tok,
+            "Start",
+            &(&session_path, "", start_opts),
+            None,
+        )
+        .map_err(|err| session_guard.fail(err))?;
     let node_id = parse_streams_node_id(&start_results)?;
 
     if cancel.is_cancelled() {
         return Err(cancelled_error());
     }
+    if ctx.drain_session_closed(watch) {
+        return Err(session_guard.fail(PortalErr::SessionClosed));
+    }
+    if ctx.drain_owner_lost() {
+        return Err(session_guard.fail(PortalErr::Disconnected(disconnected_error())));
+    }
     let remote_opts: HashMap<&str, Value> = HashMap::new();
-    let fd: OwnedFd = conn
-        .call_with_options(
-            Some(PORTAL_DEST),
-            PORTAL_PATH,
-            Some(SCREENCAST_INTERFACE),
+    let fd: OwnedFd = ctx
+        .call_raw(
+            SCREENCAST_INTERFACE,
             "OpenPipeWireRemote",
             &(&session_path, remote_opts),
-            RPC_TIMEOUT,
-            Some(cancel.as_fd()),
-            false,
         )
+        .and_then(|msg| msg.decode_body())
         .map_err(|err| {
-            session_guard.disconnected = err.is_disconnect();
-            map_dbus_err(err)
+            let mapped = if ctx.drain_session_closed(watch) {
+                PortalErr::SessionClosed
+            } else {
+                map_pinned_err(err)
+            };
+            session_guard.fail(mapped)
         })?;
 
-    let closed_sub = closed_guard.as_mut().and_then(SubGuard::take);
-    let owner_sub = owner_guard.as_mut().and_then(SubGuard::take);
+    let closed_sub = closed_guard.take();
+    let owner_sub = owner_guard.as_mut().map(SubGuard::take);
     drop(owner_guard);
     drop(closed_guard);
     session_guard.disarm();
@@ -680,10 +786,10 @@ pub(super) fn open(
     Ok((
         PortalSession {
             conn,
+            portal_owner,
             session_path,
             closed_sub,
             owner_sub,
-            active_owner: start_owner.or(create_owner),
             node_id,
             remotely_closed: false,
         },

@@ -5,18 +5,23 @@
 
 use super::linux::{
     CURSOR_MODE_EMBEDDED, CURSOR_MODE_HIDDEN, CURSOR_MODE_METADATA, DBUS_NAME, PORTAL_DEST,
-    SCREEN_SYSTEM_APPSINK_CAPS, SOURCE_TYPE_MONITOR, SOURCE_TYPE_VIRTUAL, SOURCE_TYPE_WINDOW,
-    StreamTupleShape, build_screen_appsink_caps, classify_dbus_error, extract_first_stream_node_id,
-    is_unavailable_error_name, is_valid_session_handle, map_response_code,
-    min_frame_interval_nanos, next_handle_token, portal_owner_lost, request_path,
-    select_cursor_mode, select_source_types, validate_start,
+    REQUEST_PATH_NAMESPACE, SCREEN_SYSTEM_APPSINK_CAPS, SOURCE_TYPE_MONITOR, SOURCE_TYPE_VIRTUAL,
+    SOURCE_TYPE_WINDOW, StreamTupleShape, TeardownState, build_screen_appsink_caps,
+    classify_dbus_error, extract_first_stream_node_id, finalize_teardown,
+    is_request_path_in_namespace, is_unavailable_error_name, is_unique_bus_name,
+    is_valid_session_handle, map_response_code, matches_portal_signal, min_frame_interval_nanos,
+    next_handle_token, portal_owner_lost, request_path, select_cursor_mode, select_source_types,
+    validate_start,
 };
 use super::{ScreenCaptureConfig, ScreenCaptureError, ScreenTarget};
 use crate::video::linux::caps::{
     DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_NV12,
     DRM_FORMAT_XRGB8888,
 };
+use crate::video::linux::lifecycle::DmabufLifecycle;
 use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[test]
 fn linux_validate_start_rejects_source_and_explicit_window_exclusions() {
@@ -327,14 +332,166 @@ fn linux_min_frame_interval_nanos_bounds() {
     assert_eq!(min_frame_interval_nanos(240), 4_166_666);
 }
 
+#[test]
+fn linux_teardown_quarantined_and_stopped_are_idempotent() {
+    struct DropCounter(Arc<AtomicUsize>);
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    // Failed `set_null()` transitions `Active -> Quarantined`; a subsequent teardown (such as
+    // `Drop` running after an explicit `teardown()`) must be a no-op even if `confirmed_null`
+    // is passed as `true`, leaving quarantined DMA-BUFs and the PipeWire FD untouched.
+    let sample_drops = Arc::new(AtomicUsize::new(0));
+    let fd_drops = Arc::new(AtomicUsize::new(0));
+    let lc = Arc::new(DmabufLifecycle::new());
+    lc.handle_read_result(
+        DropCounter(Arc::clone(&sample_drops)),
+        &Err("wait for the dmabuf copy: timed out".into()),
+    );
+    let mut fd = Some(DropCounter(Arc::clone(&fd_drops)));
+    let mut state = TeardownState::Active;
+
+    assert!(finalize_teardown(&mut state, false, &lc, &mut fd));
+    assert_eq!(state, TeardownState::Quarantined);
+    assert!(fd.is_none());
+    assert_eq!(sample_drops.load(Ordering::SeqCst), 0);
+    assert_eq!(fd_drops.load(Ordering::SeqCst), 0);
+    assert_eq!(lc.quarantined_len(), 1);
+
+    let untouched_drops = Arc::new(AtomicUsize::new(0));
+    let mut untouched_fd = Some(DropCounter(Arc::clone(&untouched_drops)));
+    assert!(!finalize_teardown(&mut state, true, &lc, &mut untouched_fd));
+    assert_eq!(state, TeardownState::Quarantined);
+    assert!(untouched_fd.is_some());
+    assert_eq!(untouched_drops.load(Ordering::SeqCst), 0);
+    assert_eq!(sample_drops.load(Ordering::SeqCst), 0);
+    assert_eq!(fd_drops.load(Ordering::SeqCst), 0);
+    assert_eq!(lc.quarantined_len(), 1);
+
+    // Late incomplete GPU reads arriving after quarantine remain retained as well.
+    lc.handle_read_result(
+        DropCounter(Arc::clone(&sample_drops)),
+        &Err("wait for the dmabuf copy: device lost".into()),
+    );
+    assert_eq!(lc.quarantined_len(), 2);
+    drop(lc);
+    assert_eq!(sample_drops.load(Ordering::SeqCst), 0);
+    assert_eq!(fd_drops.load(Ordering::SeqCst), 0);
+    drop(untouched_fd);
+    assert_eq!(untouched_drops.load(Ordering::SeqCst), 1);
+
+    // Confirmed `set_null()` transitions `Active -> Stopped`, drains quarantined samples, and
+    // drops the FD once; a second teardown call does nothing and does not retain the `Arc`.
+    let stopped_sample_drops = Arc::new(AtomicUsize::new(0));
+    let stopped_fd_drops = Arc::new(AtomicUsize::new(0));
+    let stopped_lc = Arc::new(DmabufLifecycle::new());
+    stopped_lc.handle_read_result(
+        DropCounter(Arc::clone(&stopped_sample_drops)),
+        &Err("wait for the dmabuf copy: timed out".into()),
+    );
+    let mut stopped_fd = Some(DropCounter(Arc::clone(&stopped_fd_drops)));
+    let mut stopped_state = TeardownState::Active;
+
+    assert!(finalize_teardown(
+        &mut stopped_state,
+        true,
+        &stopped_lc,
+        &mut stopped_fd,
+    ));
+    assert_eq!(stopped_state, TeardownState::Stopped);
+    assert!(stopped_fd.is_none());
+    assert_eq!(stopped_sample_drops.load(Ordering::SeqCst), 1);
+    assert_eq!(stopped_fd_drops.load(Ordering::SeqCst), 1);
+    assert_eq!(stopped_lc.quarantined_len(), 0);
+
+    assert!(!finalize_teardown(
+        &mut stopped_state,
+        false,
+        &stopped_lc,
+        &mut stopped_fd,
+    ));
+    assert_eq!(stopped_state, TeardownState::Stopped);
+    assert_eq!(Arc::strong_count(&stopped_lc), 1);
+}
+
+#[test]
+fn linux_exact_sender_and_request_namespace_filtering() {
+    assert!(is_unique_bus_name(":1.42"));
+    assert!(is_unique_bus_name(":1.2.3"));
+    assert!(is_unique_bus_name(":a_b.c-d"));
+    assert!(!is_unique_bus_name(""));
+    assert!(!is_unique_bus_name(":"));
+    assert!(!is_unique_bus_name(":1"));
+    assert!(!is_unique_bus_name(":.1"));
+    assert!(!is_unique_bus_name(":1."));
+    assert!(!is_unique_bus_name(":1..2"));
+    assert!(!is_unique_bus_name("1.42"));
+    assert!(!is_unique_bus_name(PORTAL_DEST));
+    assert!(!is_unique_bus_name(":1.42/bad"));
+
+    let req = "/org/freedesktop/portal/desktop/request/1_42/rune_screen_start_1";
+    let legacy_req = "/org/freedesktop/portal/desktop/request/legacy_7";
+    let other_req = "/org/freedesktop/portal/desktop/request/1_42/rune_screen_start_2";
+    assert!(is_request_path_in_namespace(req));
+    assert!(is_request_path_in_namespace(legacy_req));
+    assert!(!is_request_path_in_namespace(REQUEST_PATH_NAMESPACE));
+    assert!(!is_request_path_in_namespace(
+        "/org/freedesktop/portal/desktop/request/"
+    ));
+    assert!(!is_request_path_in_namespace(
+        "/org/freedesktop/portal/desktop/request2/x"
+    ));
+    assert!(!is_request_path_in_namespace(
+        "/org/freedesktop/portal/desktop/session/1_42/s"
+    ));
+    assert!(!is_request_path_in_namespace(""));
+
+    assert!(matches_portal_signal(
+        Some(":1.42"),
+        Some(req),
+        ":1.42",
+        req
+    ));
+    assert!(!matches_portal_signal(
+        Some(":1.99"),
+        Some(req),
+        ":1.42",
+        req
+    ));
+    assert!(!matches_portal_signal(
+        Some(PORTAL_DEST),
+        Some(req),
+        ":1.42",
+        req
+    ));
+    assert!(!matches_portal_signal(None, Some(req), ":1.42", req));
+    assert!(!matches_portal_signal(
+        Some(":1.42"),
+        Some(other_req),
+        ":1.42",
+        req
+    ));
+    assert!(!matches_portal_signal(Some(":1.42"), None, ":1.42", req));
+    assert!(!matches_portal_signal(
+        Some(PORTAL_DEST),
+        Some(req),
+        PORTAL_DEST,
+        req
+    ));
+    assert!(!matches_portal_signal(Some(""), Some(req), "", req));
+}
+
 #[cfg(target_os = "linux")]
 mod linux_only {
     use super::super::linux::{
-        IS_SUPPORTED, PICKER_KIND, list, parse_session_handle, parse_streams_node_id, permission,
-        request_permission, thumbnail,
+        IS_SUPPORTED, PICKER_KIND, PORTAL_DEST, list, parse_session_handle, parse_streams_node_id,
+        permission, request_permission, response_rule, session_closed_rule, thumbnail,
     };
     use super::super::{MediaPermission, ScreenCaptureError, ScreenListOptions, ScreenPickerKind};
-    use rune_dbus::{ObjectPath, Signature, Value, VarDict};
+    use rune_dbus::{Message, ObjectPath, Signature, Value, VarDict};
     use std::sync::{Arc, Mutex};
 
     #[test]
@@ -433,5 +590,66 @@ mod linux_only {
             }),
         );
         assert_eq!(*thumb.lock().unwrap(), Some(false));
+    }
+
+    #[test]
+    fn portal_match_rules_bind_exact_owner_and_request_namespace() {
+        let req_rule = response_rule(":1.42");
+        assert_eq!(
+            req_rule.to_rule_string(),
+            "type='signal',sender=':1.42',interface='org.freedesktop.portal.Request',member='Response',path_namespace='/org/freedesktop/portal/desktop/request'"
+        );
+
+        let mut sig = Message::signal(
+            1,
+            None,
+            "/org/freedesktop/portal/desktop/request/1_42/rune_screen_create_1",
+            "org.freedesktop.portal.Request",
+            "Response",
+            &(0_u32, VarDict::new()),
+        )
+        .unwrap();
+        sig.header.sender = Some(":1.42".into());
+        assert!(req_rule.matches(&sig));
+
+        // Spoofed unique sender, well-known sender, and missing sender are rejected.
+        sig.header.sender = Some(":1.99".into());
+        assert!(!req_rule.matches(&sig));
+        sig.header.sender = Some(PORTAL_DEST.into());
+        assert!(!req_rule.matches(&sig));
+        sig.header.sender = None;
+        assert!(!req_rule.matches(&sig));
+
+        // Non-predicted paths inside the request namespace are captured; paths outside are not.
+        sig.header.sender = Some(":1.42".into());
+        sig.header.path = Some(ObjectPath::from_static(
+            "/org/freedesktop/portal/desktop/request/legacy_9",
+        ));
+        assert!(req_rule.matches(&sig));
+        sig.header.path = Some(ObjectPath::from_static(
+            "/org/freedesktop/portal/desktop/session/1_42/s",
+        ));
+        assert!(!req_rule.matches(&sig));
+
+        let session_path = "/org/freedesktop/portal/desktop/session/1_42/rune_screen_session_1";
+        let closed_rule = session_closed_rule(":1.42", session_path);
+        let mut closed = Message::signal(
+            2,
+            None,
+            session_path,
+            "org.freedesktop.portal.Session",
+            "Closed",
+            &(VarDict::new(),),
+        )
+        .unwrap();
+        closed.header.sender = Some(":1.42".into());
+        assert!(closed_rule.matches(&closed));
+        closed.header.sender = Some(":1.99".into());
+        assert!(!closed_rule.matches(&closed));
+        closed.header.sender = Some(":1.42".into());
+        closed.header.path = Some(ObjectPath::from_static(
+            "/org/freedesktop/portal/desktop/session/1_42/other",
+        ));
+        assert!(!closed_rule.matches(&closed));
     }
 }

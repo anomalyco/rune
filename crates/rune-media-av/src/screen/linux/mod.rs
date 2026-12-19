@@ -31,6 +31,8 @@ use crate::video::linux::caps::{
     DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR,
     DRM_FORMAT_NV12, DRM_FORMAT_P010, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888,
 };
+use crate::video::linux::lifecycle::DmabufLifecycle;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Well-known D-Bus name hosting the XDG desktop portal.
@@ -44,6 +46,9 @@ pub(super) const SCREENCAST_INTERFACE: &str = "org.freedesktop.portal.ScreenCast
 /// D-Bus interface for XDG portal `Request` handles.
 #[cfg(target_os = "linux")]
 pub(super) const REQUEST_INTERFACE: &str = "org.freedesktop.portal.Request";
+/// Object-path namespace containing all XDG portal `Request` handles.
+pub(in crate::screen) const REQUEST_PATH_NAMESPACE: &str =
+    "/org/freedesktop/portal/desktop/request";
 /// D-Bus interface for XDG portal `Session` handles.
 #[cfg(target_os = "linux")]
 pub(super) const SESSION_INTERFACE: &str = "org.freedesktop.portal.Session";
@@ -139,9 +144,7 @@ pub(in crate::screen) fn request_path(unique_name: &str, token: &str) -> Option<
     {
         return None;
     }
-    Some(format!(
-        "/org/freedesktop/portal/desktop/request/{sender}/{token}"
-    ))
+    Some(format!("{REQUEST_PATH_NAMESPACE}/{sender}/{token}"))
 }
 
 /// Selects the `SelectSources` `types` bitmask given the portal's `AvailableSourceTypes` property
@@ -233,6 +236,92 @@ pub(in crate::screen) fn extract_first_stream_node_id(
             "screen cast stream entry had unexpected shape".into(),
         )),
     }
+}
+
+/// Whether `name` is a syntactically valid D-Bus unique connection name (for example `:1.42`).
+pub(in crate::screen) fn is_unique_bus_name(name: &str) -> bool {
+    if name.len() > 255 {
+        return false;
+    }
+    let Some(rest) = name.strip_prefix(':') else {
+        return false;
+    };
+    let mut parts = rest.split('.');
+    let (Some(first), Some(second)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    std::iter::once(first)
+        .chain(std::iter::once(second))
+        .chain(parts)
+        .all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        })
+}
+
+/// Whether `path` sits strictly beneath [`REQUEST_PATH_NAMESPACE`].
+pub(in crate::screen) fn is_request_path_in_namespace(path: &str) -> bool {
+    path.strip_prefix(REQUEST_PATH_NAMESPACE)
+        .is_some_and(|rest| rest.len() > 1 && rest.starts_with('/'))
+}
+
+/// Whether an incoming `Request::Response` or `Session::Closed` signal originated from the exact
+/// resolved unique portal bus name `portal_owner` and targets `expected_path`.
+///
+/// Rejects missing senders, well-known names (which cannot match wire signal headers directly),
+/// spoofed peers, and signals addressed to a different object path.
+pub(in crate::screen) fn matches_portal_signal(
+    sender: Option<&str>,
+    path: Option<&str>,
+    portal_owner: &str,
+    expected_path: &str,
+) -> bool {
+    is_unique_bus_name(portal_owner) && sender == Some(portal_owner) && path == Some(expected_path)
+}
+
+/// Explicit teardown lifecycle state for the Linux GStreamer screen-capture pipeline.
+///
+/// Keeps explicit teardown and `Drop` strictly idempotent so a second teardown call can never
+/// drain quarantined DMA-BUF samples or drop a quarantined PipeWire FD after a failed
+/// `GST_STATE_NULL` transition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::screen) enum TeardownState {
+    /// Pipeline has not been torn down yet.
+    Active,
+    /// `set_null()` confirmed `GST_STATE_NULL`; quarantined samples and PipeWire FD were released.
+    Stopped,
+    /// `set_null()` failed to confirm `GST_STATE_NULL`; quarantined samples and PipeWire FD were
+    /// permanently retained/forgotten so they cannot be recycled while a pipeline may still run.
+    Quarantined,
+}
+
+/// Advances `state` out of [`TeardownState::Active`] at most once, releasing quarantined DMA-BUF
+/// samples and `pw_fd` only when `confirmed_null` is `true` and quarantining them otherwise.
+///
+/// Returns `false` without touching `dmabuf_lifecycle` or `pw_fd` when teardown already ran.
+pub(in crate::screen) fn finalize_teardown<S, F>(
+    state: &mut TeardownState,
+    confirmed_null: bool,
+    dmabuf_lifecycle: &Arc<DmabufLifecycle<S>>,
+    pw_fd: &mut Option<F>,
+) -> bool {
+    if *state != TeardownState::Active {
+        return false;
+    }
+    if confirmed_null {
+        *state = TeardownState::Stopped;
+        dmabuf_lifecycle.mark_pipeline_stopped();
+        drop(pw_fd.take());
+    } else {
+        *state = TeardownState::Quarantined;
+        Arc::clone(dmabuf_lifecycle).retain_unstopped();
+        if let Some(fd) = pw_fd.take() {
+            std::mem::forget(fd);
+        }
+    }
+    true
 }
 
 /// Whether `raw` is a syntactically valid D-Bus object path for a portal session handle.
@@ -422,4 +511,6 @@ pub(in crate::screen) use live::{
 #[cfg(target_os = "linux")]
 pub(in crate::screen) use pipeline::{LinuxSession, start};
 #[cfg(all(target_os = "linux", test))]
-pub(in crate::screen) use portal::{parse_session_handle, parse_streams_node_id};
+pub(in crate::screen) use portal::{
+    parse_session_handle, parse_streams_node_id, response_rule, session_closed_rule,
+};
