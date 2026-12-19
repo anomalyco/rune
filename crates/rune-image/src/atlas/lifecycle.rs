@@ -21,6 +21,7 @@ impl ImageAtlas {
         }
         let frame = self.frame;
         self.frame = self.frame.saturating_add(1);
+        self.invalidate_budget_plan();
         if !self.deferred_prev_frame.is_empty() {
             for (page, x, y, w) in self.deferred_prev_frame.drain(..) {
                 if let Some(p) = self.pages.get_mut(page) { p.free_rect(x, y, w); }
@@ -755,6 +756,7 @@ impl ImageAtlas {
         if self.deferred_prev_frame.capacity() > prev_cap { self.deferred_prev_frame.shrink_to(prev_cap); }
         let this_cap = (self.deferred_this_frame.len().saturating_mul(2)).max(32);
         if self.deferred_this_frame.capacity() > this_cap { self.deferred_this_frame.shrink_to(this_cap); }
+        self.budget_scratch = None;
     }
 }
 

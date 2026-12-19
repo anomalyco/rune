@@ -449,7 +449,7 @@ impl ImageAtlas {
     #[doc(hidden)]
     #[inline]
     pub fn peek_budgeted_pending_write_rects(
-        &self,
+        &mut self,
         _index: usize,
         _budget_remaining: usize,
         _deferred_uploaded_any: bool,

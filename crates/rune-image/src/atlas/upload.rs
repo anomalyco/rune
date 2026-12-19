@@ -110,11 +110,16 @@ impl ImageAtlas {
             .saturating_mul(std::mem::size_of::<(u64, AnimTrack)>() + 1);
         let deferred = (self.deferred_this_frame.capacity() + self.deferred_prev_frame.capacity())
             .saturating_mul(std::mem::size_of::<(usize, u32, u32, u32)>());
+        let budget_scratch = self
+            .budget_scratch
+            .as_deref()
+            .map_or(0, super::dirty::BudgetPlanScratch::heap_bytes);
         pages_vec
             .saturating_add(pages_inner)
             .saturating_add(self.slots.heap_bytes())
             .saturating_add(starts)
             .saturating_add(deferred)
+            .saturating_add(budget_scratch)
     }
 
     /// Syncs `rune.image.caches` with [`Self::heap_bytes`].
@@ -310,6 +315,7 @@ impl ImageAtlas {
 
     /// Clears pending upload state on an inactive or oversized page.
     pub fn clear_page_uploads(&mut self, index: usize) {
+        self.invalidate_budget_plan();
         if let Some(page) = self.pages.get_mut(index) {
             page.dirty = None;
             page.full_upload = false;
@@ -335,6 +341,7 @@ impl ImageAtlas {
         force_full: bool,
         mut upload: impl FnMut(u32, u32, u32, u32, &[u8]),
     ) {
+        self.invalidate_budget_plan();
         let budget_active = self.gpu_budget_active();
         if budget_active {
             self.ensure_budget_indices();

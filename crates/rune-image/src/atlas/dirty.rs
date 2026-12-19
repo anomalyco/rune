@@ -2,8 +2,73 @@
 
 use std::sync::atomic::Ordering;
 
+use rune_core::FxHashSet;
+
 use super::{ImageAtlas, ImagePage};
 use crate::pixels::FrameData;
+
+/// Stamp validating a cached budgeted-upload plan computed by
+/// [`ImageAtlas::peek_budgeted_pending_write_rects`] for immediate reuse in
+/// [`ImageAtlas::drain_page_uploads_budgeted`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BudgetPlanKey {
+    index: usize,
+    budget_remaining: usize,
+    deferred_uploaded_any: bool,
+    pending_len: usize,
+    mid_frame: bool,
+    active_slots_len: usize,
+    active_deferred_len: usize,
+    frame: u64,
+    dirty_epoch: u64,
+    full_sync_epoch: u64,
+    layout_gen: u64,
+    copies: u64,
+}
+
+/// Reusable scratch sets and 1-slot plan cache for over-budget incremental shelf upload planning.
+///
+/// Allocated lazily behind `Option<Box<BudgetPlanScratch>>` on [`ImageAtlas`] only when a
+/// GPU-backed shelf page exceeds its per-frame upload byte budget, and released on `clear` and
+/// `shrink_sparse_tables`.
+#[derive(Default)]
+pub(super) struct BudgetPlanScratch {
+    visible_rects: FxHashSet<[u32; 4]>,
+    deferred_slots: FxHashSet<(u32, u32, u32)>,
+    plan: Vec<(bool, bool)>,
+    cached_key: Option<BudgetPlanKey>,
+}
+
+impl BudgetPlanScratch {
+    pub(super) fn heap_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(
+                self.visible_rects
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<[u32; 4]>() + 1),
+            )
+            .saturating_add(
+                self.deferred_slots
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(u32, u32, u32)>() + 1),
+            )
+            .saturating_add(
+                self.plan
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(bool, bool)>()),
+            )
+    }
+
+    #[inline]
+    pub(super) fn invalidate(&mut self) {
+        self.cached_key = None;
+    }
+
+    #[cfg(test)]
+    pub(super) fn deferred_slots_len(&self) -> usize {
+        self.deferred_slots.len()
+    }
+}
 
 /// Modified atlas-texel rectangle `[x, y, w, h]` on an [`ImagePage`] alongside its owning slot
 /// `[x, y, w, h]`, used to localize partial damage to the affected `KIND_IMAGE` instances.
@@ -305,83 +370,203 @@ impl ImageAtlas {
         })
     }
 
-    /// Plans which pending writes on GPU-backed shelf page `index` should upload this frame under
-    /// `(budget_remaining, deferred_uploaded_any)`, returning a per-write `(upload, is_urgent)`
-    /// decision list.
-    ///
-    /// - Visible (`touched` or `shown`) slots and mid-frame resized rects held in
-    ///   `deferred_this_frame` are ALWAYS marked urgent and uploaded immediately.
-    /// - Non-visible writes consume `budget_remaining`, with a dedicated forward-progress slot
-    ///   (`!deferred_uploaded_any`) independent of visible uploads so recurring visible traffic can
-    ///   never starve deferred work.
-    fn plan_budgeted_pending(
+    #[inline]
+    pub(super) fn invalidate_budget_plan(&mut self) {
+        if let Some(scratch) = self.budget_scratch.as_deref_mut() {
+            scratch.invalidate();
+        }
+    }
+
+    #[inline]
+    fn budget_plan_key(
         &self,
         index: usize,
-        mut budget_remaining: usize,
-        mut deferred_uploaded_any: bool,
-    ) -> Vec<(bool, bool)> {
+        budget_remaining: usize,
+        deferred_uploaded_any: bool,
+    ) -> BudgetPlanKey {
         let page = &self.pages[index];
         let mid_frame = page.touched
             || !self.touched_slots.is_empty()
             || !self.deferred_this_frame.is_empty();
-        let active_slots = if mid_frame { &self.touched_slots } else { &self.shown_slots };
-        let active_deferred = if mid_frame { &self.deferred_this_frame } else { &self.deferred_prev_frame };
-        let mut visible_rects: Vec<[u32; 4]> = Vec::new();
+        let active_slots_len = if mid_frame {
+            self.touched_slots.len()
+        } else {
+            self.shown_slots.len()
+        };
+        let active_deferred_len = if mid_frame {
+            self.deferred_this_frame.len()
+        } else {
+            self.deferred_prev_frame.len()
+        };
+        BudgetPlanKey {
+            index,
+            budget_remaining,
+            deferred_uploaded_any,
+            pending_len: page.pending.len(),
+            mid_frame,
+            active_slots_len,
+            active_deferred_len,
+            frame: self.frame,
+            dirty_epoch: self.dirty_epoch,
+            full_sync_epoch: self.full_sync_epoch,
+            layout_gen: self.layout_gen,
+            copies: self.copies,
+        }
+    }
+
+    /// Populates `scratch.plan` with per-write `(upload, is_urgent)` decisions for GPU-backed
+    /// shelf page `index` under `(budget_remaining, deferred_uploaded_any)` in O(V + D + P) time.
+    ///
+    /// - Visible (`touched` or `shown`) slots and mid-frame resized rects held in
+    ///   `deferred_this_frame` / `deferred_prev_frame` are ALWAYS marked urgent and uploaded
+    ///   immediately.
+    /// - Non-visible writes consume `budget_remaining`, with a dedicated forward-progress slot
+    ///   (`!deferred_uploaded_any`) independent of visible uploads so recurring visible traffic can
+    ///   never starve deferred work.
+    #[allow(clippy::too_many_arguments)]
+    fn compute_budgeted_plan_into(
+        pages: &[ImagePage],
+        slots: &crate::slots::Slots,
+        touched_slots: &[crate::slots::SlotKey],
+        shown_slots: &[crate::slots::SlotKey],
+        deferred_this_frame: &[(usize, u32, u32, u32)],
+        deferred_prev_frame: &[(usize, u32, u32, u32)],
+        index: usize,
+        mut budget_remaining: usize,
+        mut deferred_uploaded_any: bool,
+        scratch: &mut BudgetPlanScratch,
+    ) {
+        let page = &pages[index];
+        let mid_frame = page.touched
+            || !touched_slots.is_empty()
+            || !deferred_this_frame.is_empty();
+        let active_slots = if mid_frame { touched_slots } else { shown_slots };
+        let active_deferred = if mid_frame { deferred_this_frame } else { deferred_prev_frame };
+
+        scratch.visible_rects.clear();
         for &key in active_slots {
-            if let Some(slot) = self.slots.get(&key)
+            if let Some(slot) = slots.get(&key)
                 && slot.page == index
                 && if mid_frame { slot.exposure.is_touched() } else { slot.exposure.is_shown() }
             {
-                let rect = [slot.x, slot.y, slot.w, slot.h];
-                if !visible_rects.contains(&rect) {
-                    visible_rects.push(rect);
-                }
+                scratch.visible_rects.insert([slot.x, slot.y, slot.w, slot.h]);
             }
         }
-        let mut plan = vec![(false, false); page.pending.len()];
+
+        scratch.deferred_slots.clear();
+        for &(dp, dx, dy, dw) in active_deferred {
+            if dp == index {
+                scratch.deferred_slots.insert((dx, dy, dw));
+            }
+        }
+        let has_urgent_deferred = !scratch.deferred_slots.is_empty();
+
+        scratch.plan.clear();
+        scratch.plan.resize(page.pending.len(), (false, false));
+
         // Pass 1: all urgent writes (visible or mid-frame resized rects retained for this frame's
         // first draw) upload immediately and debit the frame budget without consuming the
         // dedicated deferred forward-progress slot.
         for (i, p) in page.pending.iter().enumerate() {
             let slot_rect = [p.slot_x, p.slot_y, p.slot_w, p.slot_h];
-            let urgent = visible_rects.contains(&slot_rect)
-                || active_deferred
-                    .iter()
-                    .any(|&(dp, dx, dy, dw)| dp == index && p.same_slot(dx, dy, dw));
+            let urgent = scratch.visible_rects.contains(&slot_rect)
+                || (has_urgent_deferred
+                    && scratch.deferred_slots.contains(&(p.slot_x, p.slot_y, p.slot_w)));
             if urgent {
-                plan[i] = (true, true);
+                scratch.plan[i] = (true, true);
                 budget_remaining = budget_remaining.saturating_sub(p.byte_len());
             }
         }
+
         // Pass 2: budget non-urgent writes while preserving per-slot order and guaranteeing
         // forward progress on at least one deferred write per frame.
-        let mut deferred_slots: Vec<(u32, u32, u32)> = Vec::new();
+        if has_urgent_deferred {
+            scratch.deferred_slots.clear();
+        }
         for (i, p) in page.pending.iter().enumerate() {
-            if plan[i].1 {
+            if scratch.plan[i].1 {
                 continue;
             }
-            let slot_already_deferred = deferred_slots
-                .iter()
-                .any(|&(dx, dy, dw)| p.same_slot(dx, dy, dw));
+            let slot_key = (p.slot_x, p.slot_y, p.slot_w);
+            let slot_already_deferred = scratch.deferred_slots.contains(&slot_key);
             let write_bytes = p.byte_len();
             if !slot_already_deferred && (write_bytes <= budget_remaining || !deferred_uploaded_any)
             {
-                plan[i] = (true, false);
+                scratch.plan[i] = (true, false);
                 budget_remaining = budget_remaining.saturating_sub(write_bytes);
                 deferred_uploaded_any = true;
-            } else {
-                deferred_slots.push((p.slot_x, p.slot_y, p.slot_w));
+            } else if !slot_already_deferred {
+                scratch.deferred_slots.insert(slot_key);
             }
         }
-        plan
+    }
+
+    /// Ensures `self.budget_scratch.plan` holds the current decision vector for
+    /// `(index, budget_remaining, deferred_uploaded_any)`, reusing a valid plan cached by
+    /// [`Self::peek_budgeted_pending_write_rects`].
+    fn ensure_budgeted_plan(
+        &mut self,
+        index: usize,
+        budget_remaining: usize,
+        deferred_uploaded_any: bool,
+    ) {
+        let key = self.budget_plan_key(index, budget_remaining, deferred_uploaded_any);
+        if self
+            .budget_scratch
+            .as_deref()
+            .is_some_and(|s| s.cached_key == Some(key))
+        {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.budget_plan_evals += 1;
+        }
+        let prev_bytes = self
+            .budget_scratch
+            .as_deref()
+            .map_or(0, BudgetPlanScratch::heap_bytes);
+        let scratch = self.budget_scratch.get_or_insert_with(Default::default);
+        Self::compute_budgeted_plan_into(
+            &self.pages,
+            &self.slots,
+            &self.touched_slots,
+            &self.shown_slots,
+            &self.deferred_this_frame,
+            &self.deferred_prev_frame,
+            index,
+            budget_remaining,
+            deferred_uploaded_any,
+            scratch,
+        );
+        scratch.cached_key = Some(key);
+        if scratch.heap_bytes() != prev_bytes {
+            self.sync_gauge();
+        }
+    }
+
+    #[cfg(test)]
+    fn plan_budgeted_pending(
+        &mut self,
+        index: usize,
+        budget_remaining: usize,
+        deferred_uploaded_any: bool,
+    ) -> Vec<(bool, bool)> {
+        self.ensure_budgeted_plan(index, budget_remaining, deferred_uploaded_any);
+        self.budget_scratch
+            .as_deref()
+            .map_or_else(Vec::new, |s| s.plan.clone())
     }
 
     /// Peeks the atlas-texel rectangles of pending writes on GPU-backed page `index` that will
     /// actually upload this frame under `(budget_remaining, deferred_uploaded_any)`, returning
     /// `false` when a full-page upload is required.
+    ///
+    /// When the page exceeds `budget_remaining`, caches the computed upload plan so a following
+    /// [`Self::drain_page_uploads_budgeted`] with matching inputs reuses it without re-planning.
     #[doc(hidden)]
     pub fn peek_budgeted_pending_write_rects(
-        &self,
+        &mut self,
         index: usize,
         budget_remaining: usize,
         deferred_uploaded_any: bool,
@@ -411,10 +596,12 @@ impl ImageAtlas {
             }
             return true;
         }
-        let plan = self.plan_budgeted_pending(index, budget_remaining, deferred_uploaded_any);
-        for (w, &(will_upload, _)) in p.pending.iter().zip(&plan) {
-            if will_upload {
-                out.push([w.x, w.y, w.w, w.h]);
+        self.ensure_budgeted_plan(index, budget_remaining, deferred_uploaded_any);
+        if let Some(scratch) = self.budget_scratch.as_deref() {
+            for (w, &(will_upload, _)) in self.pages[index].pending.iter().zip(&scratch.plan) {
+                if will_upload {
+                    out.push([w.x, w.y, w.w, w.h]);
+                }
             }
         }
         true
@@ -440,6 +627,7 @@ impl ImageAtlas {
         mut upload: impl FnMut(u32, u32, u32, u32, &[u8]),
     ) -> bool {
         if force_full || !self.page_can_budget_incremental(index) {
+            self.invalidate_budget_plan();
             self.drain_page_uploads(index, force_full, |x, y, w, h, bytes| {
                 *budget_remaining = budget_remaining.saturating_sub(bytes.len());
                 upload(x, y, w, h, bytes);
@@ -456,6 +644,7 @@ impl ImageAtlas {
             (page.width, page.height, total)
         };
         if total_bytes <= *budget_remaining {
+            self.invalidate_budget_plan();
             self.drain_page_uploads(index, false, |x, y, w, h, bytes| {
                 *budget_remaining = budget_remaining.saturating_sub(bytes.len());
                 upload(x, y, w, h, bytes);
@@ -463,7 +652,15 @@ impl ImageAtlas {
             return false;
         }
 
-        let plan = self.plan_budgeted_pending(index, *budget_remaining, *deferred_uploaded_any);
+        self.ensure_budgeted_plan(index, *budget_remaining, *deferred_uploaded_any);
+        let mut plan = {
+            let scratch = self
+                .budget_scratch
+                .as_deref_mut()
+                .expect("budget scratch populated by ensure_budgeted_plan");
+            scratch.cached_key = None;
+            std::mem::take(&mut scratch.plan)
+        };
         let pending = std::mem::take(&mut self.pages[index].pending);
         let mut decoded_releases: Vec<(
             std::sync::Arc<crate::GpuOnlyImage>,
@@ -472,7 +669,7 @@ impl ImageAtlas {
         let mut pixel_releases: Vec<std::sync::Arc<crate::pixels::GpuOnlyRgbaBytes>> = Vec::new();
         let mut deferred: Vec<crate::shelf::PendingWrite> = Vec::new();
 
-        for (p, (will_upload, is_urgent)) in pending.into_iter().zip(plan) {
+        for (p, &(will_upload, is_urgent)) in pending.into_iter().zip(&plan) {
             if !will_upload {
                 deferred.push(p);
                 continue;
@@ -505,6 +702,10 @@ impl ImageAtlas {
                     _ => {}
                 }
             }
+        }
+        plan.clear();
+        if let Some(scratch) = self.budget_scratch.as_deref_mut() {
+            scratch.plan = plan;
         }
 
         let any_deferred = !deferred.is_empty();

@@ -175,6 +175,8 @@ pub struct ImageAtlas {
     pub(super) budget_pages_dirty: bool,
     /// True after non-budgeted mutations skip budget-only indices; triggers one rebuild on reactivation.
     pub(super) budget_indices_dirty: bool,
+    /// Lazy scratch sets and 1-slot plan cache for over-budget incremental shelf upload planning.
+    budget_scratch: Option<Box<dirty::BudgetPlanScratch>>,
     /// Rust-heap gauge lease feeding `rune.image.caches` for CPU slot/page tables.
     gauge: procwatch::Lease,
     /// Frames copied in so far, used by the idle meter and tooltip overlay redraws to detect new
@@ -187,6 +189,9 @@ pub struct ImageAtlas {
     /// Number of times `place_at_inner` acquired `pixels.inner.frame`.
     #[cfg(test)]
     pub(crate) frame_locks: u64,
+    /// Number of times `compute_budgeted_plan_into` ran (tests verify peek->drain cache reuse).
+    #[cfg(test)]
+    budget_plan_evals: u64,
     #[cfg(all(any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
     pub(super) test_gpu_epoch: u64,
 }

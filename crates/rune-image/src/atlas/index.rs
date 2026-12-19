@@ -14,6 +14,7 @@ impl ImageAtlas {
                 self.dirty_pages.push(index);
             }
             self.dirty_epoch = self.dirty_epoch.wrapping_add(1).max(1);
+            self.invalidate_budget_plan();
         }
     }
 
@@ -73,6 +74,7 @@ impl ImageAtlas {
             } else {
                 self.budget_indices_dirty = true;
             }
+            self.invalidate_budget_plan();
         }
     }
 

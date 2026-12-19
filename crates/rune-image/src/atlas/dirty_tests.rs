@@ -898,3 +898,86 @@ fn try_refresh_shown_in_place_bails_when_shared_tail_page_is_no_longer_live() {
     assert_eq!(atlas.try_refresh_shown_in_place(), None);
     assert_eq!(atlas.slots.get(&(px.id, 0)).unwrap().generation, px_gen);
 }
+
+#[test]
+fn budgeted_peek_caches_plan_dedups_deferred_patches_invalidates_and_releases_on_trim() {
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Gpu);
+    let anchor = make_px(1024, 512, [1, 1, 1, 255]);
+    let filler = make_px(1024, 128, [2, 2, 2, 255]);
+    let slot_a = make_px(64, 64, [10, 20, 30, 255]);
+    let slot_b = make_px(64, 64, [40, 50, 60, 255]);
+    assert_eq!(atlas.place(&anchor, [1024.0, 512.0]).unwrap().page, 0);
+    assert_eq!(atlas.place(&filler, [1024.0, 128.0]).unwrap().page, 0);
+    let pa = atlas.place(&slot_a, [64.0; 2]).unwrap();
+    let pb = atlas.place(&slot_b, [64.0; 2]).unwrap();
+    assert_eq!((pa.page, pb.page), (0, 0));
+    atlas.drain_page_uploads(0, true, |_, _, _, _, _| {});
+    atlas.end_frame();
+
+    // Queue 9 partial patches on `slot_a` (one 32x32 = 4096 B followed by eight 4x4 = 64 B patches)
+    // and one 16x16 = 1024 B patch on `slot_b`.
+    let fb_a = [200, 10, 10, 255].repeat(64 * 64);
+    let fb_b = [10, 200, 10, 255].repeat(64 * 64);
+    let a_rects = [
+        [0, 0, 32, 32],
+        [32, 0, 4, 4], [36, 0, 4, 4], [40, 0, 4, 4], [44, 0, 4, 4],
+        [48, 0, 4, 4], [52, 0, 4, 4], [56, 0, 4, 4], [60, 0, 4, 4],
+    ];
+    slot_a.update_rects(64, 64, &fb_a, &a_rects);
+    slot_b.update_rects(64, 64, &fb_b, &[[0, 0, 16, 16]]);
+    atlas.place(&anchor, [1024.0, 512.0]).unwrap();
+    atlas.place(&filler, [1024.0, 128.0]).unwrap();
+    atlas.place(&slot_a, [64.0; 2]).unwrap();
+    atlas.place(&slot_b, [64.0; 2]).unwrap();
+    atlas.end_frame();
+
+    // Frame 2: scroll away from slot_a and slot_b so their pending patches are non-urgent.
+    atlas.place(&anchor, [1024.0, 512.0]).unwrap();
+    atlas.place(&filler, [1024.0, 128.0]).unwrap();
+    atlas.end_frame();
+    assert!(atlas.budget_scratch.is_none(), "scratch stays unallocated before over-budget plan");
+    assert_eq!(atlas.pages[0].pending.len(), 10);
+
+    // Budget 1024 B with forward-progress slot already spent: slot_a's first patch (4096 B) defers,
+    // all 8 smaller follow-up patches on slot_a also defer with deduplicated slot tracking (len == 1),
+    // while slot_b's 1024 B patch fits and uploads.
+    let mut peeked = Vec::new();
+    assert!(atlas.peek_budgeted_pending_write_rects(0, 1024, true, &mut peeked));
+    let expected_b = [pb.rect[0], pb.rect[1], 16, 16];
+    assert_eq!(peeked, vec![expected_b]);
+    assert_eq!(atlas.budget_plan_evals, 1);
+    assert_eq!(
+        atlas.budget_scratch.as_deref().unwrap().deferred_slots_len(),
+        1,
+        "repeated deferred patches for the same slot must not pile up duplicates",
+    );
+
+    // Immediate drain with matching inputs reuses the cached plan without re-evaluating.
+    let (mut budget, mut deferred_any) = (1024usize, true);
+    let mut drained = Vec::new();
+    assert!(atlas.drain_page_uploads_budgeted(0, false, &mut budget, &mut deferred_any, |x, y, w, h, _| {
+        drained.push([x, y, w, h]);
+    }));
+    assert_eq!(drained, peeked);
+    assert_eq!(atlas.budget_plan_evals, 1, "drain must reuse cached peek plan without re-evaluating");
+    assert_eq!(atlas.pages[0].pending.len(), 9, "all 9 slot_a patches stay deferred in order");
+
+    // Peek returns empty when slot_a is unshown and budget is 0 + deferred slot spent, then an
+    // intervening `place(&slot_a)` invalidates the cached plan so drain immediately uploads slot_a.
+    assert!(atlas.peek_budgeted_pending_write_rects(0, 0, true, &mut peeked));
+    assert!(peeked.is_empty());
+    assert_eq!(atlas.budget_plan_evals, 2);
+    atlas.place(&slot_a, [64.0; 2]).unwrap();
+    let (mut b2, mut d2) = (0usize, true);
+    let mut drained_a = Vec::new();
+    assert!(!atlas.drain_page_uploads_budgeted(0, false, &mut b2, &mut d2, |x, y, w, h, _| {
+        drained_a.push([x, y, w, h]);
+    }));
+    assert_eq!(atlas.budget_plan_evals, 3, "intervening visibility change must invalidate cached plan");
+    assert_eq!(drained_a.len(), 9, "newly visible slot_a must upload all 9 queued patches immediately");
+
+    atlas.end_frame();
+    atlas.trim_unused();
+    assert!(atlas.budget_scratch.is_none(), "trim_unused must release budgeted-plan scratch");
+}

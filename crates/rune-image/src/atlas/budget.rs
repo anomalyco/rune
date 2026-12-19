@@ -54,12 +54,15 @@ impl Default for ImageAtlas {
             unmanaged_pages: FxHashSet::default(),
             budget_pages_dirty: false,
             budget_indices_dirty: false,
+            budget_scratch: None,
             gauge: procwatch::Lease::empty(&crate::IMAGE_CACHES_GAUGE),
             copies: 0,
             #[cfg(test)]
             last_lock_hold: std::time::Duration::ZERO,
             #[cfg(test)]
             frame_locks: 0,
+            #[cfg(test)]
+            budget_plan_evals: 0,
             #[cfg(all(any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
             test_gpu_epoch: crate::gpu_upload::test_scope::current_thread_epoch(),
         }

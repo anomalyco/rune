@@ -17,6 +17,7 @@ impl ImageAtlas {
     pub(in crate::atlas) fn end_frame_budgeted(&mut self) {
         let frame = self.frame;
         self.frame = self.frame.saturating_add(1);
+        self.invalidate_budget_plan();
         let mut maybe_empty: Vec<usize> = Vec::new();
         if !self.deferred_prev_frame.is_empty() {
             for (page, x, y, w) in self.deferred_prev_frame.drain(..) {
