@@ -1,5 +1,7 @@
 use super::*;
 
+#[cfg(any(feature = "uber-shaders", test))]
+mod chunks;
 pub mod classify;
 pub mod compact_glyph;
 #[cfg(not(any(feature = "uber-shaders", test)))]
@@ -298,6 +300,11 @@ impl Renderer {
         unscaled_viewport: bool,
     ) {
         if range.is_empty() {
+            return;
+        }
+        #[cfg(any(feature = "uber-shaders", test))]
+        if target.is_none() && self.uploads.is_chunk_mode_active() {
+            self.draw_chunks_inner(pass, format, range, unscaled_viewport);
             return;
         }
         let spatial_active = self.uploads.has_active_spatial_nodes();

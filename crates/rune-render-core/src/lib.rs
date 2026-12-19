@@ -419,7 +419,7 @@ pub use shader_check::{ShaderError, ShaderErrorKind};
 #[cfg(any(target_os = "android", target_os = "linux", target_os = "windows"))]
 pub use uber_wgsl::{vulkan_shader_fingerprint, vulkan_uber_shader_fingerprint};
 #[doc(hidden)]
-pub use upload::UploadPrefixProof;
+pub use upload::{DrawChunkRef, UploadPrefixProof};
 #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
 pub use upload::worker::{
     clear_half_write_hook, evict_all_resident, install_half_write_hook,

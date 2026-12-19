@@ -403,6 +403,7 @@ impl Renderer {
     #[doc(hidden)]
     pub fn reset_drawn_frame_buffers_for_give_back(&mut self) -> bool {
         self.count = 0;
+        if self.uploads.chunks.take().is_some() { self.uploads.sync_gauge(); }
         self.reset_compact_glyphs_to_inactive();
         crate::outlines::clear_last_fill_instances(self);
         self.image_batches.clear();

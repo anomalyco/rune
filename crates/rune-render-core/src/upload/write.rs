@@ -673,6 +673,11 @@ impl Renderer {
     /// compact `Baseline::Hashes` wake baseline with `gpu_len == len`.
     #[doc(hidden)]
     pub fn matches_prepared_ui_baseline(&self, paint: u64, len: usize) -> bool {
+        if let Some(arena) = self.uploads.chunks.as_deref()
+            && arena.is_active()
+        {
+            return arena.matches_ui_baseline(paint, len);
+        }
         match &self.uploads.baseline {
             Baseline::Shadow {
                 instances,

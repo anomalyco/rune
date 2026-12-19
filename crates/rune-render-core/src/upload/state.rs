@@ -173,6 +173,8 @@ pub struct Uploads {
     pub retain_cpu_for_handover: bool,
     /// Lazily boxed CPU shadow and dirty-slot tracker for `Renderer::spatial_buf` (binding 7).
     pub(crate) spatial: Option<Box<SpatialUploadState>>,
+    /// Lazily boxed persistent per-chunk GPU upload arena (`None` = 0 B heap/VRAM when unused).
+    pub(crate) chunks: Option<Box<chunks::ChunkArena>>,
     /// Cumulative bytes staged into `Renderer::spatial_buf` across `set_spatial_nodes` calls.
     #[cfg(any(test, feature = "test-hooks"))]
     pub spatial_write_bytes: u64,
@@ -250,6 +252,7 @@ impl Default for Uploads {
             pinned_budget_atlases: head_control::PinnedBudgetAtlases::default(),
             retain_cpu_for_handover: false,
             spatial: None,
+            chunks: None,
             #[cfg(any(test, feature = "test-hooks"))]
             spatial_write_bytes: 0,
             #[cfg(any(test, feature = "test-hooks"))]
@@ -297,9 +300,71 @@ impl Uploads {
         self.first_layer = None;
         self.occlusion.invalidate();
         self.invalidate_run_bounds();
+        self.invalidate_chunk_arena();
         if had {
             self.sync_gauge();
         }
+    }
+
+    #[inline]
+    #[doc(hidden)]
+    pub fn is_chunk_mode_active(&self) -> bool {
+        self.chunks.as_deref().is_some_and(chunks::ChunkArena::is_active)
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[inline]
+    #[doc(hidden)]
+    pub fn has_chunk_arena(&self) -> bool {
+        self.chunks.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn deactivate_chunks(&mut self) {
+        if let Some(arena) = self.chunks.as_deref_mut() {
+            arena.deactivate();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn invalidate_chunk_arena(&mut self) {
+        if let Some(arena) = self.chunks.as_deref_mut() {
+            arena.invalidate();
+        }
+    }
+
+    pub(crate) fn clear_flat_baseline_for_chunks(&mut self) {
+        let had = self.baseline.heap_bytes() > 0;
+        self.baseline = Baseline::Empty;
+        self.block_flags.clear();
+        self.bulk_dirty.reset();
+        self.buffer_gen = self.buffer_gen.wrapping_add(1).max(1);
+        self.shadow_stamp = None;
+        self.reset_shadow_hysteresis();
+        self.occlusion.invalidate();
+        self.invalidate_run_bounds();
+        if had {
+            self.sync_gauge();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn record_spatial_bytes(&mut self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            self.spatial_write_bytes += bytes;
+        }
+        if let Some(arena) = self.chunks.as_deref_mut() {
+            arena.spatial_bytes_uploaded = arena.spatial_bytes_uploaded.saturating_add(bytes);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn chunk_buffer_residency(&self) -> Option<(u64, u64)> {
+        self.chunks.as_deref().and_then(chunks::ChunkArena::buffer_residency)
     }
 
     #[inline]
@@ -389,7 +454,8 @@ impl Uploads {
                 + self.run_bounds.capacity() * std::mem::size_of::<draw::runs::RunBound>()
                 + self.block_flags.capacity()
                 + self.next_patched.capacity() * std::mem::size_of::<u32>()
-                + usize::from(self.spatial.is_some()) * std::mem::size_of::<SpatialUploadState>();
+                + usize::from(self.spatial.is_some()) * std::mem::size_of::<SpatialUploadState>()
+                + self.chunks.as_deref().map_or(0, |c| std::mem::size_of::<chunks::ChunkArena>() + c.heap_bytes());
             self.gauge.set(self.baseline.heap_bytes() + scratch + self.occlusion.heap_bytes());
         }
     }
@@ -448,6 +514,9 @@ impl Uploads {
         }
         if self.next.is_none() {
             self.next_patched = Vec::new();
+        }
+        if self.chunks.as_deref().is_some_and(|c| !c.is_active()) {
+            self.chunks = None;
         }
         self.sync_gauge();
     }
@@ -510,6 +579,13 @@ impl Uploads {
         } else {
             self.baseline.shrink_digests();
         }
+        if let Some(arena) = self.chunks.as_deref_mut() {
+            if arena.is_active() {
+                arena.evict_unused_for_idle();
+            } else {
+                self.chunks = None;
+            }
+        }
         self.clear_transient_scratch();
     }
     /// Active soft-trim shadow maintenance (`Renderer::trim_unused`): demotes `Shadow` -> `Hashes`
@@ -531,6 +607,7 @@ impl Uploads {
         demoted
     }
     pub fn give_back_instances(&mut self) {
+        self.chunks = None;
         self.forget_instances();
         self.sync_gauge();
     }
