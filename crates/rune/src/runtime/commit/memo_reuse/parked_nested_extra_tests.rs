@@ -45,7 +45,7 @@ fn nested_virtual_list_reveal_selected_fails_closed() {
                                 if i == 1 {
                                     let sel_c = sel.clone();
                                     region_with("msg", sel_c.clone(), move || {
-                                        col()
+                                        col().w_full().child(col()
                                             .key("vblocks")
                                             .w_full()
                                             .growth(GrowthSpec::default())
@@ -58,7 +58,7 @@ fn nested_virtual_list_reveal_selected_fails_closed() {
                                                 |_: &St, j| Cow::Owned(format!("b{j}")),
                                                 |_: &St, j| row().w_full().h(20.0).child(text(format!("B{j}")).font(TextStyle::new(12.0, 400.0)).key("t")),
                                             )
-                                            .virtual_rows_version(1)
+                                            .virtual_rows_version(1))
                                     })
                                 } else {
                                     row().w_full().h(20.0).child(text("M0").key("t"))
@@ -115,7 +115,7 @@ fn nested_virtual_list_discarded_probe_mutating_deferred_fails_closed() {
                             |_: &St, i| {
                                 if i == 1 {
                                     region_with("msg", 1u32, || {
-                                        col()
+                                        col().w_full().child(col()
                                             .key("vblocks")
                                             .w_full()
                                             .growth(GrowthSpec::default())
@@ -130,7 +130,7 @@ fn nested_virtual_list_discarded_probe_mutating_deferred_fails_closed() {
                                                     row().w_full().h(20.0).child(text(format!("B{j}-{n}")).font(TextStyle::new(12.0, 400.0)).key("t"))
                                                 },
                                             )
-                                            .virtual_rows_version(1)
+                                            .virtual_rows_version(1))
                                     })
                                 } else {
                                     row().w_full().h(20.0).child(text("M0").key("t"))
@@ -152,29 +152,36 @@ fn nested_virtual_list_discarded_probe_mutating_deferred_fails_closed() {
     settle(&mut rt_m);
     settle(&mut rt_f);
 
+    let vp = rt_m.commit.virtuals.keys().find(|k| k.ends_with("/vblocks")).unwrap().clone();
+    let v_ref = &rt_m.commit.virtuals[&vp];
+    let deferred = v_ref.selection.pins.source().and_then(|s| s.rebuild()).and_then(|r| r.deps.clone()).unwrap();
+    let cloned_reads = v_ref.row_reads.clone();
+    assert!(deferred.len() >= 1, "row 59's Tracked read must be recorded in Deferred before parking");
+
     // Park tab 0 while row 59 (which reads `bottom_note`) is mounted.
     for rt in [&mut rt_m, &mut rt_f] {
         rt.update(|s, tx| { tx.instant(); s.tab = 1; });
         settle(rt);
     }
-    // Mutate `tab = 0` without committing and run a non-committing `content_height()` probe, then
-    // simulate a discarded measurement clearing `Deferred` rows via `retain(|_| false)`.
-    rt_m.state.tab = 0;
-    let _ = rt_m.content_height();
-    rt_m.state.tab = 1;
-
-    // Now edit `bottom_note` while parked and return: even if `Deferred` dropped row 59's read,
-    // `deps_gen` changed so warm splice must fail closed and rebuild with `bottom_note = 77`.
+    let gen_parked = deferred.generation();
+    // Simulate a discarded non-committing probe (`content_height()`) replacing `Deferred` with a
+    // disjoint window that omits row 59, then mutate `bottom_note`.
+    deferred.retain(|_| false);
+    assert_eq!(deferred.len(), 0);
+    assert_ne!(deferred.generation(), gen_parked, "clearing Deferred must bump generation");
     for rt in [&mut rt_m, &mut rt_f] {
         rt.update(|s, tx| { tx.instant(); *s.bottom_note = 77; });
         settle(rt);
     }
+    // Ordinary `row_reads.hold()` now passes (proving the test would fail without `deps_gen`).
+    assert!(cloned_reads.hold(), "ordinary row_reads.hold() must still pass once row 59 was evicted from Deferred");
+
     let s0 = rt_m.commit.memo_reuse.parked.splice_count();
     for rt in [&mut rt_m, &mut rt_f] {
         rt.update(|s, tx| { tx.instant(); s.tab = 0; });
         settle(rt);
     }
-    assert_eq!(rt_m.commit.memo_reuse.parked.splice_count(), s0);
+    assert_eq!(rt_m.commit.memo_reuse.parked.splice_count(), s0, "deps_gen mismatch must reject stale splice");
     assert_same_tree(&rt_m, &rt_f, "discarded-probe-deferred-gen");
 }
 
@@ -204,7 +211,7 @@ fn nested_virtual_list_clear_memo_drops_retained_row_source() {
                                     let tok = tok.clone();
                                     region_with("msg", 1u32, move || {
                                         let tok = tok.clone();
-                                        col()
+                                        col().w_full().child(col()
                                             .key("vblocks")
                                             .w_full()
                                             .growth(GrowthSpec::default())
@@ -218,7 +225,7 @@ fn nested_virtual_list_clear_memo_drops_retained_row_source() {
                                                     row().w_full().h(20.0).child(text(format!("B{j}")).key("t"))
                                                 },
                                             )
-                                            .virtual_rows_version(1)
+                                            .virtual_rows_version(1))
                                     })
                                 } else {
                                     row().w_full().h(20.0).child(text("M0").key("t"))

@@ -58,6 +58,8 @@ impl ParkedAt {
     entries: VecDeque<ParkedVirtual>,
     #[doc(hidden)] pub total_keys: usize,
     probe_paths: Vec<Box<str>>,
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[doc(hidden)] pub last_rollback_snapshot: Option<(Vec<(String, u64, usize, String)>, usize)>,
 }
 
 impl RecentVirtuals {
@@ -294,6 +296,11 @@ impl RecentVirtuals {
             .iter()
             .map(|e| (e.path.to_string(), e.list.layout_gen, e.list.keys.len(), format!("{:?}", e.parked_at)))
             .collect()
+    }
+
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[doc(hidden)] pub fn record_rollback_snapshot(&mut self) {
+        self.last_rollback_snapshot = Some((self.debug_entries(), self.total_keys));
     }
 
     #[cfg(all(any(test, feature = "test-helpers"), not(target_arch = "wasm32")))]

@@ -663,8 +663,14 @@ fn restore_parked_nested_entry(
 }
 
 fn rollback_parked_nested(m: &mut super::Measurement<'_>, nested: Vec<ParkedNestedProbe>) {
+    #[cfg(any(test, feature = "test-helpers"))]
+    let had_any = !nested.is_empty();
     for np in nested.into_iter().rev() {
         restore_parked_nested_entry(m, np.lru_idx, np.entry, np.snap, np.layout_gen);
+    }
+    #[cfg(any(test, feature = "test-helpers"))]
+    if had_any {
+        m.recent_virtuals.record_rollback_snapshot();
     }
 }
 

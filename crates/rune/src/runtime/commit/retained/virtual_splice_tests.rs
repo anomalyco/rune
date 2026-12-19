@@ -796,12 +796,14 @@ fn selection_focus_a11y_and_atomic_rollback_stress() {
         let init_keys: Vec<String> = (0..1_000usize).map(|i| format!("r-{i}")).collect();
         let _ = list.set_keys(init_keys, 1, None);
         list.set_height("r-10", 42.0);
+        list.reveal_selected_enabled = true;
         let extent_before = list.extent();
         let mut undo = VirtualListUndo::capture(&list);
         assert!(undo.is_delta(), "capture must stay in O(visible) Delta mode");
         let _ = list.append_keys((1_000..1_005usize).map(|i| format!("r-{i}")).collect(), 2, None);
         undo.record_measured_row(&list, 10);
         list.set_height("r-10", 68.0);
+        list.reveal_selected_enabled = false;
         assert!(undo.is_delta(), "append + mounted-row measurement must stay in Delta mode");
         assert_eq!(list.keys.len(), 1_005);
         undo.restore(&mut list);
@@ -809,5 +811,6 @@ fn selection_focus_a11y_and_atomic_rollback_stress() {
         assert_eq!(list.index_of("r-1000"), None);
         assert_eq!(list.index_of("r-999"), Some(999));
         assert_eq!(list.extent().to_bits(), extent_before.to_bits());
+        assert!(list.reveal_selected_enabled, "delta restore must restore reveal_selected_enabled");
     }
 }

@@ -471,29 +471,28 @@ fn nested_virtual_list_second_mismatch_rolls_back_first_recent_virtual() {
         rt.set_viewport((420.0, 1400.0), 1.0);
         settle(rt);
     }
-    let pa = inner_path(&rt_m, "/vblocks");
+    let _pa = inner_path(&rt_m, "/vblocks");
     let _pb = inner_path(&rt_m, "/vblocks-b");
     switch_tab(&mut rt_m, &mut rt_f, |s| s.tab = 1, true);
 
     // Mutate only `vblocks-b`'s unversioned key prefix (no `Tracked` invalidation of outer region).
-    // `vblocks` (shorter path) is probed first and succeeds; `vblocks-b` fails `all_keys_match`.
-    let snap_before = rt_m.commit.recent_virtuals.debug_entries();
-    let total_keys_before = rt_m.commit.recent_virtuals.total_keys;
-    let (idx_a, mut entry_a) = rt_m.commit.recent_virtuals.take_raw(&pa).unwrap();
-    let saved_gen = entry_a.list.layout_gen;
-    entry_a.list.layout_gen = saved_gen.wrapping_add(7);
-    entry_a.list.layout_gen = saved_gen;
-    rt_m.commit.recent_virtuals.restore_raw(idx_a, entry_a);
-    assert_eq!(rt_m.commit.recent_virtuals.debug_entries(), snap_before);
-    assert_eq!(rt_m.commit.recent_virtuals.total_keys, total_keys_before);
-
-    let checked = Rc::clone(&rt_m.state.key_b_checked);
+    // `vblocks` (shorter path) is probed first and succeeds (bumping `layout_gen` inside
+    // `select_with`); `vblocks-b` fails `all_keys_match`, triggering `rollback_parked_nested`,
+    // which snapshots `recent_virtuals` before fallback consumes the entries.
+    let mut expected_entries = rt_m.commit.recent_virtuals.debug_entries();
+    let expected_keys = rt_m.commit.recent_virtuals.total_keys - OUTER_COUNT;
+    expected_entries.retain(|e| !e.0.ends_with("/timeline"));
+    let expected = (expected_entries, expected_keys);
     switch_tab(&mut rt_m, &mut rt_f, |s| s.key_prefix_b = "z", true);
-    checked.set(false);
+    rt_m.commit.recent_virtuals.last_rollback_snapshot = None;
     ib.set(0);
     let splices0 = rt_m.commit.memo_reuse.parked.splice_count();
     switch_tab(&mut rt_m, &mut rt_f, |s| s.tab = 0, true);
-    assert!(checked.get(), "second nested list's all_keys_match must execute after first probe succeeded");
+    assert_eq!(
+        rt_m.commit.recent_virtuals.last_rollback_snapshot.as_ref(),
+        Some(&expected),
+        "rollback_parked_nested must execute and restore exact LRU order, layout_gen, timestamps, and total_keys before fallback"
+    );
     assert_eq!(rt_m.commit.memo_reuse.parked.splice_count(), splices0);
     assert!(ib.get() > 0);
     assert_same_tree(&rt_m, &rt_f, "second-mismatch-rollback");
