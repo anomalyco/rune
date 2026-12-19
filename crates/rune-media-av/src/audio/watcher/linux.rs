@@ -1,11 +1,14 @@
 //! Linux runtime-`dlopen` PulseAudio (`libpulse.so.0`, including PipeWire via `pipewire-pulse`)
 //! `pa_context_subscribe` backend for [`AudioDeviceWatcher`].
 //!
-//! Uses `pa_threaded_mainloop` with strict unlock-before-stop teardown and [`DlHandle`] cleanup if
-//! any required `dlsym` lookup fails.
+//! Uses `pa_threaded_mainloop` with [`DlHandle`] cleanup if any required `dlsym` lookup fails.
+//! Routes caller waker delivery and ordered unlock-before-stop teardown through a detached
+//! coalescing [`WakeDispatcher`] so application wakers never execute under
+//! `pa_threaded_mainloop_lock` and `Drop` never blocks on a synchronous `join()`.
 
 #![allow(unsafe_code)]
 
+use super::notify::WakeDispatcher;
 use super::{
     AudioDeviceEvent, PA_SUBSCRIPTION_MASK_SERVER, PA_SUBSCRIPTION_MASK_SINK,
     PA_SUBSCRIPTION_MASK_SOURCE, PulseWatchAction, WatcherShared,
@@ -45,7 +48,6 @@ struct PulseWatchFns {
     threaded_mainloop_lock: unsafe extern "C" fn(*mut c_void),
     threaded_mainloop_unlock: unsafe extern "C" fn(*mut c_void),
     threaded_mainloop_get_api: unsafe extern "C" fn(*mut c_void) -> *const c_void,
-    threaded_mainloop_in_thread: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
     context_new: unsafe extern "C" fn(*const c_void, *const c_char) -> *mut c_void,
     context_set_state_callback:
         unsafe extern "C" fn(*mut c_void, Option<PaContextNotifyCb>, *mut c_void),
@@ -88,7 +90,6 @@ fn load_pulse_watch_api() -> Result<PulseWatchFns, String> {
             threaded_mainloop_lock: dlsym_fn(h, c"pa_threaded_mainloop_lock")?,
             threaded_mainloop_unlock: dlsym_fn(h, c"pa_threaded_mainloop_unlock")?,
             threaded_mainloop_get_api: dlsym_fn(h, c"pa_threaded_mainloop_get_api")?,
-            threaded_mainloop_in_thread: dlsym_opt(h, c"pa_threaded_mainloop_in_thread"),
             context_new: dlsym_fn(h, c"pa_context_new")?,
             context_set_state_callback: dlsym_fn(h, c"pa_context_set_state_callback")?,
             context_set_subscribe_callback: dlsym_fn(h, c"pa_context_set_subscribe_callback")?,
@@ -171,7 +172,9 @@ struct PulseWatchInner {
     default_output: Option<String>,
 }
 
-/// Shared callback state. Lock order: `pa_threaded_mainloop_lock` -> `mu` -> `WatcherShared`.
+/// Shared callback state. Lock order: `pa_threaded_mainloop_lock` -> `mu` (dropped before
+/// queuing into `WatcherShared` or `WakeDispatcher`; caller wakers never run on the PulseAudio
+/// mainloop thread).
 struct PulseWatchState {
     api: PulseWatchFns,
     closed: AtomicBool,
@@ -180,6 +183,7 @@ struct PulseWatchState {
     mu: Mutex<PulseWatchInner>,
     cv: Condvar,
     shared: Arc<WatcherShared>,
+    notifier: Arc<WakeDispatcher>,
 }
 
 /// # Safety
@@ -289,6 +293,39 @@ unsafe fn teardown_pulse(
     }
 }
 
+struct PulseTeardown {
+    api: PulseWatchFns,
+    mainloop: *mut c_void,
+    context: *mut c_void,
+    connected: bool,
+    started: bool,
+    state: Arc<PulseWatchState>,
+    state_ptr: *const PulseWatchState,
+}
+
+// SAFETY: Transfers exclusive ownership of the PulseAudio mainloop, context, and
+// `Arc<PulseWatchState>` raw pointer from `PulseWatcher::drop` to the dedicated notifier thread
+// (never the PulseAudio mainloop thread) for ordered teardown.
+unsafe impl Send for PulseTeardown {}
+
+impl PulseTeardown {
+    fn run(self) {
+        // SAFETY: Runs exclusively on the dedicated notifier thread (never the PulseAudio mainloop
+        // thread) and holds exclusive ownership of `mainloop`, `context`, and `state_ptr`.
+        unsafe {
+            teardown_pulse(
+                self.api,
+                self.mainloop,
+                self.context,
+                self.connected,
+                self.started,
+                &self.state,
+                self.state_ptr,
+            );
+        }
+    }
+}
+
 unsafe extern "C" fn context_state_cb(c: *mut c_void, userdata: *mut c_void) {
     if c.is_null() {
         return;
@@ -393,8 +430,11 @@ unsafe extern "C" fn server_info_cb(
                     out
                 }
             };
-            if !events.is_empty() && !state.closed.load(Ordering::Acquire) {
-                state.shared.push_many(events);
+            if !events.is_empty()
+                && !state.closed.load(Ordering::Acquire)
+                && let Some(gen_id) = state.shared.push_many_quiet(events)
+            {
+                state.notifier.notify(gen_id);
             }
         });
     }
@@ -418,8 +458,8 @@ unsafe extern "C" fn subscribe_cb(
             let Some(action) = classify_pulse_subscription_event(event_type) else {
                 return;
             };
-            // Queue the async server-info refresh before invoking the caller's waker so `c` is
-            // still guaranteed live and connected even if the waker drops the watcher re-entrantly.
+            // Queue the async server-info refresh before signaling `WakeDispatcher`; the caller's
+            // waker always runs asynchronously off the PulseAudio mainloop thread.
             // SAFETY: `subscribe_cb` runs on PulseAudio's mainloop thread under its lock.
             let _queued = request_server_info_locked(c, state, userdata);
             let event = match action {
@@ -427,8 +467,10 @@ unsafe extern "C" fn subscribe_cb(
                 PulseWatchAction::OutputDevicesChanged => AudioDeviceEvent::OutputDevicesChanged,
                 PulseWatchAction::ServerChanged => return,
             };
-            if !state.closed.load(Ordering::Acquire) {
-                state.shared.push(event);
+            if !state.closed.load(Ordering::Acquire)
+                && let Some(gen_id) = state.shared.push_quiet(event)
+            {
+                state.notifier.notify(gen_id);
             }
         });
     }
@@ -486,6 +528,11 @@ impl PulseWatcher {
         shared: Arc<WatcherShared>,
         timeout: Duration,
     ) -> Result<Self, AudioOutputError> {
+        let notifier = Arc::new(WakeDispatcher::spawn(Arc::clone(&shared)).map_err(|err| {
+            AudioOutputError::OpenFailed(format!(
+                "failed to spawn PulseAudio device watcher notifier thread: {err}"
+            ))
+        })?);
         let state = Arc::new(PulseWatchState {
             api,
             closed: AtomicBool::new(false),
@@ -494,11 +541,13 @@ impl PulseWatcher {
             mu: Mutex::new(PulseWatchInner::default()),
             cv: Condvar::new(),
             shared,
+            notifier,
         });
         let state_ptr = Arc::into_raw(Arc::clone(&state));
         // SAFETY: Allocates a fresh `pa_threaded_mainloop` owned exclusively by `watcher`.
         let mainloop = unsafe { (api.threaded_mainloop_new)() };
         if mainloop.is_null() {
+            state.notifier.close();
             // SAFETY: Allocation failed so `state_ptr` was never handed to PulseAudio.
             unsafe { drop(Arc::from_raw(state_ptr)) };
             return Err(AudioOutputError::OpenFailed(
@@ -620,58 +669,29 @@ impl Drop for PulseWatcher {
         self.context = ptr::null_mut();
         self.state_ptr = ptr::null();
         if mainloop.is_null() {
+            self.state.notifier.close();
             if !state_ptr.is_null() {
                 // SAFETY: Mainloop was never created so no C callback holds `state_ptr`.
                 unsafe { drop(Arc::from_raw(state_ptr)) };
             }
             return;
         }
-        let in_thread = started
-            && self.api.threaded_mainloop_in_thread.is_some_and(|f| {
-                // SAFETY: `mainloop` is live until freed in `teardown_pulse`.
-                unsafe { f(mainloop) != 0 }
-            });
-        let api = self.api;
-        let state = Arc::clone(&self.state);
-        if in_thread {
-            // Avoid calling `pa_threaded_mainloop_stop` (which joins the loop thread) from inside
-            // that thread when a caller drops the watcher synchronously inside its own waker.
-            let raw_ml = mainloop as usize;
-            let raw_ctx = context as usize;
-            let raw_state = state_ptr as usize;
-            let reap_state = Arc::clone(&state);
-            if std::thread::Builder::new()
-                .name("rune-pa-watch-reap".into())
-                .spawn(move || {
-                    // SAFETY: Transfers exclusive ownership of the PulseAudio handles off the
-                    // mainloop thread for ordered unlock-before-stop teardown.
-                    unsafe {
-                        teardown_pulse(
-                            api,
-                            raw_ml as *mut c_void,
-                            raw_ctx as *mut c_void,
-                            connected,
-                            started,
-                            &reap_state,
-                            raw_state as *const PulseWatchState,
-                        );
-                    }
-                })
-                .is_err()
-            {
-                // SAFETY: Already on the mainloop thread (lock held); cancel ops and clear
-                // callbacks without freeing `mainloop` or `state_ptr` so no deadlock or UAF occurs.
-                unsafe {
-                    clear_pending_and_callbacks(api, context, connected, &state);
-                }
-            }
-            return;
-        }
-        // SAFETY: Caller is not on `mainloop`'s thread; runs lock -> cancel/clear -> unref ->
-        // unlock -> stop -> free -> reclaim `Arc<PulseWatchState>`.
-        unsafe {
-            teardown_pulse(api, mainloop, context, connected, started, &state, state_ptr);
-        }
+        let teardown = PulseTeardown {
+            api: self.api,
+            mainloop,
+            context,
+            connected,
+            started,
+            state: Arc::clone(&self.state),
+            state_ptr,
+        };
+        // Never call `pa_threaded_mainloop_stop` or join the notifier thread synchronously in
+        // `Drop`: the caller may hold an app mutex also taken by the waker, or drop the watcher
+        // re-entrantly from the notifier thread. Transfer teardown to the already-running notifier
+        // thread so it runs strictly off the PulseAudio mainloop thread once any in-flight waker
+        // call returns.
+        let rejected = self.state.notifier.close_with(Box::new(move || teardown.run()));
+        debug_assert!(rejected.is_none(), "PulseWatcher notifier closed before Drop");
     }
 }
 
@@ -680,7 +700,6 @@ mod linux_tests {
     use super::*;
     use crate::audio::input::linux::PaChannelMap;
     use crate::audio::linux::PaSampleSpec;
-    use std::sync::atomic::AtomicUsize;
 
     const ML_PTR: *mut c_void = ptr::without_provenance_mut(0x10);
     const API_PTR: *const c_void = ptr::without_provenance(0x20);
@@ -706,10 +725,12 @@ mod linux_tests {
         default_sink: Option<&'static CStr>,
         cancelled: Vec<usize>,
         unreffed: Vec<usize>,
+        freed: bool,
     }
 
     static FAKE_LOCK: Mutex<()> = Mutex::new(());
     static FAKE_STATE: Mutex<Option<FakePa>> = Mutex::new(None);
+    static FAKE_CV: Condvar = Condvar::new();
 
     fn with_fake<R>(f: impl FnOnce(&mut FakePa) -> R) -> R {
         let mut g = lock(&FAKE_STATE);
@@ -721,7 +742,11 @@ mod linux_tests {
         ML_PTR
     }
     unsafe extern "C" fn fake_ml_free(_: *mut c_void) {
-        with_fake(|s| s.log.push("ml_free"));
+        with_fake(|s| {
+            s.log.push("ml_free");
+            s.freed = true;
+        });
+        FAKE_CV.notify_all();
     }
     unsafe extern "C" fn fake_ml_start(_: *mut c_void) -> c_int {
         with_fake(|s| s.log.push("ml_start"));
@@ -766,9 +791,6 @@ mod linux_tests {
     }
     unsafe extern "C" fn fake_ml_get_api(_: *mut c_void) -> *const c_void {
         API_PTR
-    }
-    unsafe extern "C" fn fake_in_thread(_: *mut c_void) -> c_int {
-        0
     }
     unsafe extern "C" fn fake_ctx_new(_: *const c_void, _: *const c_char) -> *mut c_void {
         CTX_PTR
@@ -885,7 +907,6 @@ mod linux_tests {
             threaded_mainloop_lock: fake_ml_lock,
             threaded_mainloop_unlock: fake_ml_unlock,
             threaded_mainloop_get_api: fake_ml_get_api,
-            threaded_mainloop_in_thread: Some(fake_in_thread),
             context_new: fake_ctx_new,
             context_set_state_callback: fake_ctx_set_state,
             context_set_subscribe_callback: fake_ctx_set_sub,
@@ -900,11 +921,15 @@ mod linux_tests {
             operation_unref: fake_op_unref,
             strerror: None,
         };
-        let wakes = Arc::new(AtomicUsize::new(0));
+        let wake_state =
+            Arc::new((Mutex::new((0usize, None::<std::thread::ThreadId>)), Condvar::new()));
         let shared = Arc::new(WatcherShared::default());
-        let w = Arc::clone(&wakes);
+        let ws = Arc::clone(&wake_state);
         shared.waker.set(Arc::new(move || {
-            w.fetch_add(1, Ordering::AcqRel);
+            let mut g = lock(&ws.0);
+            g.0 += 1;
+            g.1 = Some(std::thread::current().id());
+            ws.1.notify_all();
         }));
 
         let watcher = PulseWatcher::open_with_api(api, Arc::clone(&shared), Duration::from_secs(1))
@@ -916,7 +941,17 @@ mod linux_tests {
         // SAFETY: Invokes registered callback while `watcher` is alive.
         unsafe { sub_cb(CTX_PTR, 0x0000, 1, sub_ud as *mut c_void) };
         assert_eq!(shared.take_events(), vec![AudioDeviceEvent::OutputDevicesChanged]);
-        assert!(wakes.load(Ordering::Acquire) >= 1);
+        let (wakes_guard, _) = wake_state
+            .1
+            .wait_timeout_while(lock(&wake_state.0), Duration::from_secs(2), |g| g.0 == 0)
+            .unwrap_or_else(PoisonError::into_inner);
+        assert!(wakes_guard.0 >= 1);
+        assert_ne!(
+            wakes_guard.1,
+            Some(std::thread::current().id()),
+            "waker must run off the PulseAudio callback thread"
+        );
+        drop(wakes_guard);
 
         // Deliver updated server info with a new default sink.
         let (info_cb, info_ud) = with_fake(|s| s.info_cb.unwrap());
@@ -933,7 +968,14 @@ mod linux_tests {
         unsafe { sub_cb(CTX_PTR, 0x0017, 0, sub_ud as *mut c_void) };
         drop(watcher);
 
-        let final_state = lock(&FAKE_STATE).take().unwrap();
+        let (mut state_guard, _) = FAKE_CV
+            .wait_timeout_while(lock(&FAKE_STATE), Duration::from_secs(2), |g| {
+                g.as_ref().is_some_and(|s| !s.freed)
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        let final_state = state_guard.take().unwrap();
+        assert!(final_state.freed, "notifier thread must finish PulseAudio teardown");
+        drop(state_guard);
         let unlock_pos = final_state.log.iter().rposition(|&e| e == "ml_unlock").unwrap();
         let stop_pos = final_state.log.iter().position(|&e| e == "ml_stop").unwrap();
         let free_pos = final_state.log.iter().position(|&e| e == "ml_free").unwrap();

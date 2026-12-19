@@ -2,15 +2,17 @@
 //!
 //! Zero OS listeners are registered while no [`AudioDeviceWatcher`] handle is alive. Platform
 //! backends:
-//! - **macOS:** CoreAudio HAL `AudioObjectAddPropertyListener` on the system object for device
-//!   list, default input, and default output changes.
-//! - **Windows (`windows-media`):** `IMMNotificationClient` on a dedicated MTA worker thread,
-//!   signaled via `Arc<OwnedEvent>` with a `closed` `AtomicBool` guard and safe leak fallback if
-//!   unregistration fails.
+//! - **macOS:** CoreAudio HAL `AudioObjectAddPropertyListener` on the system object keyed by an
+//!   opaque monotonic `usize` token in a process-global registry (never dereferencing raw
+//!   userdata), for device list, default input, and default output changes.
+//! - **Windows (`windows-media`):** `IMMNotificationClient` on a dedicated detached MTA worker
+//!   thread, signaled via `Arc<OwnedEvent>` with a `closed` `AtomicBool` guard, non-blocking
+//!   `Drop` teardown, and safe leak fallback if unregistration fails.
 //! - **Linux:** Runtime-`dlopen` PulseAudio (`libpulse.so.0`, also served by `pipewire-pulse`)
-//!   `pa_context_subscribe` on `pa_threaded_mainloop` with unlock-before-stop teardown.
+//!   `pa_context_subscribe` on `pa_threaded_mainloop`, routing wakers and unlock-before-stop
+//!   teardown through a detached coalescing notifier thread.
 //! - **Web (`wasm32-unknown-unknown`, non-atomics, `web-audio`):** `navigator.mediaDevices`
-//!   `devicechange` event listener removed on `Drop`.
+//!   `devicechange` event listener stored in a thread-local registry with zero `unsafe`.
 //! - **Headless / tests:** When a [`FakeAudioDevices`](super::FakeAudioDevices) catalog is
 //!   installed on the current thread (or [`is_headless_audio`] is `true`), opens without touching
 //!   host audio hardware.
@@ -19,6 +21,8 @@
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(any(target_os = "linux", all(test, not(target_arch = "wasm32"))))]
+mod notify;
 #[cfg(all(
     target_arch = "wasm32",
     target_os = "unknown",
@@ -38,6 +42,7 @@ use crate::lock::lock;
 use crate::video::WakerSlot;
 use std::collections::VecDeque;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Discrete audio device topology or default-routing change emitted by [`AudioDeviceWatcher`].
@@ -66,45 +71,82 @@ struct EventQueue {
 /// active backend (or held weakly by [`FakeAudioDevices`](super::FakeAudioDevices)).
 #[derive(Default)]
 pub(in crate::audio) struct WatcherShared {
+    closed: AtomicBool,
     queue: Mutex<EventQueue>,
     waker: WakerSlot,
 }
 
 impl WatcherShared {
     pub(in crate::audio) fn push(&self, event: AudioDeviceEvent) {
-        let gen_id = {
-            let mut q = lock(&self.queue);
+        if let Some(gen_id) = self.push_quiet(event) {
+            self.waker.tell(gen_id);
+        }
+    }
+
+    pub(in crate::audio) fn push_many(&self, events: impl IntoIterator<Item = AudioDeviceEvent>) {
+        if let Some(gen_id) = self.push_many_quiet(events) {
+            self.waker.tell(gen_id);
+        }
+    }
+
+    pub(super) fn push_quiet(&self, event: AudioDeviceEvent) -> Option<u64> {
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut q = lock(&self.queue);
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        if q.events.len() >= MAX_EVENTS {
+            q.events.pop_front();
+        }
+        q.events.push_back(event);
+        q.generation = q.generation.wrapping_add(1).max(1);
+        Some(q.generation)
+    }
+
+    pub(super) fn push_many_quiet(
+        &self,
+        events: impl IntoIterator<Item = AudioDeviceEvent>,
+    ) -> Option<u64> {
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut q = lock(&self.queue);
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut pushed = false;
+        for event in events {
             if q.events.len() >= MAX_EVENTS {
                 q.events.pop_front();
             }
             q.events.push_back(event);
-            q.generation = q.generation.wrapping_add(1).max(1);
-            q.generation
-        };
-        self.waker.tell(gen_id);
+            pushed = true;
+        }
+        if !pushed {
+            return None;
+        }
+        q.generation = q.generation.wrapping_add(1).max(1);
+        Some(q.generation)
     }
 
-    pub(in crate::audio) fn push_many(&self, events: impl IntoIterator<Item = AudioDeviceEvent>) {
-        let gen_id = {
-            let mut q = lock(&self.queue);
-            let mut pushed = false;
-            for event in events {
-                if q.events.len() >= MAX_EVENTS {
-                    q.events.pop_front();
-                }
-                q.events.push_back(event);
-                pushed = true;
-            }
-            if !pushed {
-                return;
-            }
-            q.generation = q.generation.wrapping_add(1).max(1);
-            q.generation
-        };
-        self.waker.tell(gen_id);
+    #[cfg(any(target_os = "linux", all(test, not(target_arch = "wasm32"))))]
+    pub(super) fn wake(&self, gen_id: u64) {
+        if !self.closed.load(Ordering::Acquire) {
+            self.waker.tell(gen_id);
+        }
+    }
+
+    pub(super) fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.waker.clear();
     }
 
     fn set_waker(&self, waker: rune_core::Waker) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
         self.waker.set(waker);
         let gen_id = {
             let q = lock(&self.queue);
@@ -197,6 +239,12 @@ pub struct AudioDeviceWatcher {
     shared: Arc<WatcherShared>,
 }
 
+impl Drop for AudioDeviceWatcher {
+    fn drop(&mut self) {
+        self.shared.close();
+    }
+}
+
 impl fmt::Debug for AudioDeviceWatcher {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AudioDeviceWatcher")
@@ -249,7 +297,13 @@ impl AudioDeviceWatcher {
             });
         }
 
-        let backend = open_platform_backend(Arc::clone(&shared))?;
+        let backend = match open_platform_backend(Arc::clone(&shared)) {
+            Ok(backend) => backend,
+            Err(err) => {
+                shared.close();
+                return Err(err);
+            }
+        };
         Ok(Self {
             backend: Mutex::new(backend),
             shared,

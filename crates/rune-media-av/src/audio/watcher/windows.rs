@@ -22,7 +22,6 @@ use rune_win32::Win32::Media::Audio::{
 use rune_win32::Win32::System::Threading::{INFINITE, SetEvent, WaitForSingleObject};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
-use std::thread::JoinHandle;
 use std::time::Duration;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -228,7 +227,7 @@ fn run_worker(
 pub(super) struct WasapiWatcher {
     notify: Arc<WasapiNotifyState>,
     wake_event: Arc<OwnedEvent>,
-    worker: Option<JoinHandle<()>>,
+    shared: Arc<WatcherShared>,
 }
 
 impl WasapiWatcher {
@@ -243,11 +242,12 @@ impl WasapiWatcher {
             default_output_dirty: AtomicBool::new(false),
         });
         let (tx, rx) = mpsc::sync_channel::<Result<(), AudioOutputError>>(1);
+        let worker_shared = Arc::clone(&shared);
         let worker_notify = Arc::clone(&notify);
         let worker_event = Arc::clone(&wake_event);
-        let worker = std::thread::Builder::new()
+        let _worker = std::thread::Builder::new()
             .name("rune-audio-watch".into())
-            .spawn(move || run_worker(shared, worker_notify, worker_event, tx))
+            .spawn(move || run_worker(worker_shared, worker_notify, worker_event, tx))
             .map_err(|err| {
                 AudioOutputError::OpenFailed(format!(
                     "failed to spawn WASAPI audio device watcher thread: {err}"
@@ -258,19 +258,20 @@ impl WasapiWatcher {
             Ok(Ok(())) => Ok(Self {
                 notify,
                 wake_event,
-                worker: Some(worker),
+                shared,
             }),
             Ok(Err(err)) => {
                 notify.closed.store(true, Ordering::Release);
+                shared.close();
                 // SAFETY: `wake_event` is an `Arc<OwnedEvent>` kept alive for this call.
                 unsafe {
                     let _signaled = SetEvent(wake_event.0);
                 }
-                worker.join().ok();
                 Err(err)
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 notify.closed.store(true, Ordering::Release);
+                shared.close();
                 // SAFETY: `wake_event` is an `Arc<OwnedEvent>` kept alive for this call.
                 unsafe {
                     let _signaled = SetEvent(wake_event.0);
@@ -281,6 +282,7 @@ impl WasapiWatcher {
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 notify.closed.store(true, Ordering::Release);
+                shared.close();
                 Err(AudioOutputError::OpenFailed(
                     "WASAPI audio device watcher exited during startup".to_owned(),
                 ))
@@ -292,15 +294,15 @@ impl WasapiWatcher {
 impl Drop for WasapiWatcher {
     fn drop(&mut self) {
         self.notify.closed.store(true, Ordering::Release);
-        // SAFETY: `self.wake_event` is kept alive by `Arc<OwnedEvent>` across signaling and by any
-        // leaked `WatcherNotifier` if unregistration fails on the worker thread.
+        self.shared.close();
+        // SAFETY: `self.wake_event` is kept alive by `Arc<OwnedEvent>` across signaling, by the
+        // detached worker thread, and by any leaked `WatcherNotifier` if unregistration fails.
+        // Never synchronously `join()` here: the worker may be running the app waker and waiting on
+        // a caller mutex held across `Drop`, or invoking `Drop` re-entrantly. The worker wakes on
+        // `wake_event`, unregisters `IMMNotificationClient` (whose COM refcount keeps its `Arc`s
+        // alive until the final `Release`), releases COM objects, calls `CoUninitialize`, and exits.
         unsafe {
             let _signaled = SetEvent(self.wake_event.0);
-        }
-        if let Some(worker) = self.worker.take()
-            && worker.thread().id() != std::thread::current().id()
-        {
-            worker.join().ok();
         }
     }
 }

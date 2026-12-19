@@ -976,7 +976,7 @@ fn worker_handle_missing_file_fails_asynchronously_via_waker() {
         Kind::Video,
         true,
         true,
-        1.0,
+        1.0, None,
     )
     .expect("WorkerHandle::spawn must not touch FS or dlopen on caller thread");
     let (lock, cv) = &*woken;

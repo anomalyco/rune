@@ -319,3 +319,94 @@ fn device_snapshot_ignores_reordering_and_emits_exact_deltas() {
     );
     assert!(snap.update_defaults(Some(Some("mic-b".into())), Some(Some("spk-2".into()))).is_empty());
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wake_dispatcher_close_does_not_deadlock_while_waker_waits_on_caller_lock() {
+    use super::WatcherShared;
+    use super::notify::WakeDispatcher;
+    use std::sync::{Condvar, PoisonError};
+    use std::time::Duration;
+
+    let app_lock = Arc::new(Mutex::new(()));
+    let entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let wake_count = Arc::new(AtomicUsize::new(0));
+    let waker_tid = Arc::new(Mutex::new(None::<std::thread::ThreadId>));
+
+    let shared = Arc::new(WatcherShared::default());
+    let app_cb = Arc::clone(&app_lock);
+    let entered_cb = Arc::clone(&entered);
+    let count_cb = Arc::clone(&wake_count);
+    let tid_cb = Arc::clone(&waker_tid);
+    shared.set_waker(Arc::new(move || {
+        *tid_cb.lock().unwrap() = Some(std::thread::current().id());
+        {
+            let mut flag = entered_cb.0.lock().unwrap();
+            *flag = true;
+            entered_cb.1.notify_all();
+        }
+        let _guard = app_cb.lock().unwrap();
+        count_cb.fetch_add(1, Ordering::AcqRel);
+    }));
+
+    let dispatcher = WakeDispatcher::spawn(Arc::clone(&shared)).expect("dispatcher spawns");
+    let held = app_lock.lock().unwrap();
+    dispatcher.notify(1);
+
+    let (flag, _) = entered
+        .1
+        .wait_timeout_while(entered.0.lock().unwrap(), Duration::from_secs(2), |f| !*f)
+        .unwrap_or_else(PoisonError::into_inner);
+    assert!(*flag, "notifier thread should enter waker");
+    drop(flag);
+
+    let closed_done = Arc::new((Mutex::new(false), Condvar::new()));
+    let done_cb = Arc::clone(&closed_done);
+    let rejected = dispatcher.close_with(Box::new(move || {
+        *done_cb.0.lock().unwrap() = true;
+        done_cb.1.notify_all();
+    }));
+    assert!(rejected.is_none());
+    dispatcher.notify(2);
+    drop(held);
+
+    let (done, _) = closed_done
+        .1
+        .wait_timeout_while(closed_done.0.lock().unwrap(), Duration::from_secs(2), |d| !*d)
+        .unwrap_or_else(PoisonError::into_inner);
+    assert!(*done, "teardown hook should run after in-flight waker returns");
+    assert_eq!(wake_count.load(Ordering::Acquire), 1);
+    assert_ne!(*waker_tid.lock().unwrap(), Some(std::thread::current().id()));
+    drop(dispatcher);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn wake_dispatcher_reentrant_close_from_waker_does_not_deadlock() {
+    use super::WatcherShared;
+    use super::notify::WakeDispatcher;
+    use std::sync::{Condvar, PoisonError};
+    use std::time::Duration;
+
+    let shared = Arc::new(WatcherShared::default());
+    let dispatcher = Arc::new(WakeDispatcher::spawn(Arc::clone(&shared)).expect("spawns"));
+    let closed_done = Arc::new((Mutex::new(false), Condvar::new()));
+    let disp_cb = Arc::clone(&dispatcher);
+    let done_cb = Arc::clone(&closed_done);
+    shared.set_waker(Arc::new(move || {
+        let done_inner = Arc::clone(&done_cb);
+        let rejected = disp_cb.close_with(Box::new(move || {
+            *done_inner.0.lock().unwrap() = true;
+            done_inner.1.notify_all();
+        }));
+        assert!(rejected.is_none());
+    }));
+
+    dispatcher.notify(1);
+    let (done, _) = closed_done
+        .1
+        .wait_timeout_while(closed_done.0.lock().unwrap(), Duration::from_secs(2), |d| !*d)
+        .unwrap_or_else(PoisonError::into_inner);
+    assert!(*done, "re-entrant close_with teardown hook should complete");
+    drop(dispatcher);
+}

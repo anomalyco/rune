@@ -1,23 +1,30 @@
 //! Web (`navigator.mediaDevices` `devicechange`) backend for [`AudioDeviceWatcher`].
-
-#![allow(unsafe_code)]
+//!
+//! Stores the browser-owned `EventTarget` and `Closure` in a thread-local registry keyed by a
+//! monotonic `u64` ID so `WebWatcher` is `Send + Sync` with zero `unsafe`.
 
 use super::{AudioDeviceEvent, WatcherShared};
 use crate::audio::AudioOutputError;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 
-pub(super) struct WebWatcher {
-    target: Option<web_sys::EventTarget>,
-    on_change: Option<Closure<dyn FnMut(web_sys::Event)>>,
-    closed: Arc<AtomicBool>,
+struct WebWatcherEntry {
+    target: web_sys::EventTarget,
+    on_change: Closure<dyn FnMut(web_sys::Event)>,
+    shared: Arc<WatcherShared>,
 }
 
-// SAFETY: Browser `wasm32-unknown-unknown` without `atomics` runs single-threaded on the main
-// thread; `WebWatcher` is always created, invoked, and dropped on that thread.
-unsafe impl Send for WebWatcher {}
+thread_local! {
+    static NEXT_ID: Cell<u64> = const { Cell::new(1) };
+    static REGISTRY: RefCell<HashMap<u64, WebWatcherEntry>> = RefCell::new(HashMap::new());
+}
+
+pub(super) struct WebWatcher {
+    id: u64,
+}
 
 impl WebWatcher {
     pub(super) fn open(shared: Arc<WatcherShared>) -> Result<Self, AudioOutputError> {
@@ -40,14 +47,10 @@ impl WebWatcher {
             AudioOutputError::OpenFailed("navigator.mediaDevices is not an EventTarget".to_owned())
         })?;
 
-        let closed = Arc::new(AtomicBool::new(false));
-        let cb_closed = Arc::clone(&closed);
+        let cb_shared = Arc::clone(&shared);
         let on_change = Closure::<dyn FnMut(web_sys::Event)>::new(move |_event: web_sys::Event| {
-            if cb_closed.load(Ordering::Acquire) {
-                return;
-            }
             // The browser `devicechange` event does not distinguish input from output changes.
-            shared.push_many([
+            cb_shared.push_many([
                 AudioDeviceEvent::InputDevicesChanged,
                 AudioDeviceEvent::OutputDevicesChanged,
             ]);
@@ -60,25 +63,42 @@ impl WebWatcher {
                 )
             })?;
 
-        Ok(Self {
-            target: Some(target),
-            on_change: Some(on_change),
-            closed,
-        })
+        let id = NEXT_ID.with(|next| {
+            let current = next.get();
+            next.set(current.wrapping_add(1).max(1));
+            current
+        });
+        REGISTRY.with(|reg| {
+            reg.borrow_mut().insert(
+                id,
+                WebWatcherEntry {
+                    target,
+                    on_change,
+                    shared,
+                },
+            );
+        });
+        Ok(Self { id })
     }
 }
 
 impl Drop for WebWatcher {
     fn drop(&mut self) {
-        self.closed.store(true, Ordering::Release);
-        if let (Some(target), Some(cb)) = (self.target.take(), self.on_change.take()) {
-            target
-                .remove_event_listener_with_callback("devicechange", cb.as_ref().unchecked_ref())
+        let entry = REGISTRY.try_with(|reg| reg.borrow_mut().remove(&self.id)).ok().flatten();
+        if let Some(entry) = entry {
+            entry.shared.close();
+            entry
+                .target
+                .remove_event_listener_with_callback(
+                    "devicechange",
+                    entry.on_change.as_ref().unchecked_ref(),
+                )
                 .ok();
             // Defer dropping `Closure` until the next microtask so dropping the watcher
             // re-entrantly inside its own `devicechange` waker never drops the active JS closure.
+            let on_change = entry.on_change;
             rune_core::web_promise::spawn_local(async move {
-                drop(cb);
+                drop(on_change);
             });
         }
     }
