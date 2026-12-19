@@ -2,7 +2,7 @@
 #[cfg(any(test, feature = "test-hooks", target_os = "macos"))]
 pub const UBER_WGSL_BLAKE3: &str = "96c3d69b6fe6bfc026e7309d82e05b804a08399a08ac00efe4f533703d637857";
 #[cfg(any(test, feature = "test-hooks", target_os = "macos"))]
-pub const UBER_ABI_FNV64: u64 = 0xe610ff357ae2a8b1;
+pub const UBER_ABI_FNV64: u64 = 0xe2f04dc513125945;
 #[cfg(all(any(test, feature = "test-hooks"), target_os = "macos", feature = "metal-backend"))]
 pub const UBER_NATIVE_MSL_BLAKE3: &str = "f8a9030bc87bdc1adf0f3d8c9ae40c8a59372867e746176cbb5af539798e3a4e";
 #[cfg(all(any(test, feature = "test-hooks"), target_os = "macos", feature = "metal-backend"))]

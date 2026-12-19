@@ -27,11 +27,19 @@ struct SideStacks {
     memo_records: Vec<MemoRecord>,
     retained_siblings: Vec<RetainedSiblingsState>,
     plain_kids: Vec<SlotId>,
+    #[cfg(not(target_arch = "wasm32"))]
+    saved_defer_patch: bool,
 }
 
 impl SideStacks {
     const fn new() -> Self {
-        Self { memo_records: Vec::new(), retained_siblings: Vec::new(), plain_kids: Vec::new() }
+        Self {
+            memo_records: Vec::new(),
+            retained_siblings: Vec::new(),
+            plain_kids: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            saved_defer_patch: false,
+        }
     }
 
     #[inline]
@@ -39,6 +47,10 @@ impl SideStacks {
         self.memo_records.clear();
         self.retained_siblings.clear();
         self.plain_kids.clear();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.saved_defer_patch = false;
+        }
     }
 
     fn trim(&mut self) {
@@ -185,6 +197,10 @@ fn attach_memo_record(
     side: &mut SideStacks,
 ) -> NodeExit {
     if let Some(rec) = memo_record {
+        #[cfg(not(target_arch = "wasm32"))]
+        if side.memo_records.is_empty() {
+            side.saved_defer_patch = super::plain_reuse::DeferTextPatchGuard::suspend();
+        }
         side.memo_records.push(rec);
         exit.has_memo_record = true;
     }
@@ -274,9 +290,15 @@ impl FlattenFrame<'_> {
                     side.retained_siblings.pop();
                 }
                 let memo_record = exit.has_memo_record.then(|| {
-                    side.memo_records
+                    let rec = side
+                        .memo_records
                         .pop()
-                        .expect("memo_records stays in LIFO lockstep with NodeExit")
+                        .expect("memo_records stays in LIFO lockstep with NodeExit");
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if side.memo_records.is_empty() {
+                        super::plain_reuse::DeferTextPatchGuard::resume(side.saved_defer_patch);
+                    }
+                    rec
                 });
                 finish_node(exit, memo_record, t)
             }

@@ -2,7 +2,7 @@
 //! the uber shader reads.
 
 use super::cache;
-use crate::{Globals, Renderer, dxbc, metallib};
+use crate::{Globals, Renderer, SPATIAL_TABLE_BYTES, dxbc, metallib};
 
 impl Renderer {
     pub fn pipeline_with(
@@ -228,13 +228,14 @@ impl Renderer {
         device: &rune_gpu::Device,
         layout: &rune_gpu::BindGroupLayout,
         globals: &rune_gpu::Buffer,
+        spatial: &rune_gpu::Buffer,
         outlines: Option<&rune_gpu::Texture>,
         atlas: &rune_gpu::Texture,
         images: &rune_gpu::Texture,
         image_sampler: &rune_gpu::Sampler,
         target: Option<&rune_gpu::Buffer>,
     ) -> rune_gpu::BindGroup {
-        Self::bind_group_inner(device, layout, globals, outlines, atlas, images, image_sampler, target, false, 0)
+        Self::bind_group_inner(device, layout, globals, spatial, outlines, atlas, images, image_sampler, target, false, 0)
     }
 
     /// Like [`Self::bind_group`], but binds `@binding(6)` (`images_plain`) through the image
@@ -246,13 +247,14 @@ impl Renderer {
         device: &rune_gpu::Device,
         layout: &rune_gpu::BindGroupLayout,
         globals: &rune_gpu::Buffer,
+        spatial: &rune_gpu::Buffer,
         outlines: Option<&rune_gpu::Texture>,
         atlas: &rune_gpu::Texture,
         images: &rune_gpu::Texture,
         image_sampler: &rune_gpu::Sampler,
         target: Option<&rune_gpu::Buffer>,
     ) -> rune_gpu::BindGroup {
-        Self::bind_group_inner(device, layout, globals, outlines, atlas, images, image_sampler, target, true, 0)
+        Self::bind_group_inner(device, layout, globals, spatial, outlines, atlas, images, image_sampler, target, true, 0)
     }
 
     /// Like [`Self::image_bind_group`], selecting a single `mip` level of `images` (used by
@@ -263,6 +265,7 @@ impl Renderer {
         device: &rune_gpu::Device,
         layout: &rune_gpu::BindGroupLayout,
         globals: &rune_gpu::Buffer,
+        spatial: &rune_gpu::Buffer,
         outlines: Option<&rune_gpu::Texture>,
         atlas: &rune_gpu::Texture,
         images: &rune_gpu::Texture,
@@ -270,7 +273,7 @@ impl Renderer {
         target: Option<&rune_gpu::Buffer>,
         mip: u32,
     ) -> rune_gpu::BindGroup {
-        Self::bind_group_inner(device, layout, globals, outlines, atlas, images, image_sampler, target, true, mip)
+        Self::bind_group_inner(device, layout, globals, spatial, outlines, atlas, images, image_sampler, target, true, mip)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -278,6 +281,7 @@ impl Renderer {
         device: &rune_gpu::Device,
         layout: &rune_gpu::BindGroupLayout,
         globals: &rune_gpu::Buffer,
+        spatial: &rune_gpu::Buffer,
         outlines: Option<&rune_gpu::Texture>,
         atlas: &rune_gpu::Texture,
         images: &rune_gpu::Texture,
@@ -293,6 +297,7 @@ impl Renderer {
         // `globals` is sized to `globals_target_offset + 16` in `try_create_warm`, so its
         // trailing 16-byte stand-in slot sits at `globals.size() - 16` without calling `device.limits()`.
         debug_assert!(globals.size() >= std::mem::size_of::<Globals>() as u64 + 16);
+        debug_assert!(spatial.size() >= SPATIAL_TABLE_BYTES as u64);
         let fallback_offset = globals.size() - 16;
         let entries = [
             rune_gpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() },
@@ -305,13 +310,18 @@ impl Renderer {
             }) },
             rune_gpu::BindGroupEntry { binding: 4, resource: rune_gpu::BindingResource::Sampler(image_sampler) },
             rune_gpu::BindGroupEntry { binding: 6, resource: rune_gpu::BindingResource::TextureView(&image_plain) },
+            rune_gpu::BindGroupEntry { binding: 7, resource: rune_gpu::BindingResource::Buffer(rune_gpu::BufferBinding {
+                buffer: spatial,
+                offset: 0,
+                size: std::num::NonZeroU64::new(SPATIAL_TABLE_BYTES as u64),
+            }) },
             // The Windfoil shader's outline store (render/variant.rs); Classic has no binding 5.
             rune_gpu::BindGroupEntry {
                 binding: 5,
                 resource: rune_gpu::BindingResource::TextureView(outline_view.as_ref().unwrap_or(&atlas_view)),
             },
         ];
-        let count = if outline_view.is_some() { 7 } else { 6 };
+        let count = if outline_view.is_some() { 8 } else { 7 };
         device.create_bind_group(&rune_gpu::BindGroupDescriptor { label: None, layout, entries: &entries[..count] })
     }
 }

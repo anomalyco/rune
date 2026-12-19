@@ -408,6 +408,7 @@ impl Renderer {
             .min(inst_alloc);
         ib.add_pinned(inst_alloc, inst_used, 1);
         ib.add_pinned(self.globals.size(), self.globals.size(), 1);
+        ib.add_pinned(self.spatial_buf.size(), self.spatial_buf.size(), 1);
         if let Some(cq) = self.clear_quad.get() {
             ib.add_pinned(cq.size(), cq.size(), 1);
         }

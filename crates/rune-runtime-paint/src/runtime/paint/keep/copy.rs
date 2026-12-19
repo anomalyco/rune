@@ -258,7 +258,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
     #[allow(clippy::too_many_arguments)]
     fn keep_or_paint(&mut self, i: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, glyph_count: &mut usize, tree_order: bool) -> Option<usize> {
         // Only a node that can be copied (or finish this frame keepable) needs what it inherits.
-        let (on, scan_flags_i, subtree_unfit_i, track_reasons, prev_atlas_stamp) = {
+        let (on, swapped_from_bank, scan_flags_i, subtree_unfit_i, track_reasons, prev_atlas_stamp) = {
             let k = self.paint.keep.or_init();
             if !k.recording || k.in_lifted || !k.recs[i].keep() {
                 let track = k.track_reasons && k.recording;
@@ -269,6 +269,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
             }
             (
                 k.on,
+                k.swapped_from_bank,
                 k.scan_flags.get(i).copied().unwrap_or(0),
                 k.subtree_unfit.get(i).copied().unwrap_or(false),
                 k.track_reasons,
@@ -286,7 +287,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
             on
         };
         let clean = (scan_flags_i & SCAN_CLEAN) != 0;
-        let layout_cand = (scan_flags_i & SCAN_LAYOUT_CAND) != 0;
+        let layout_cand = !swapped_from_bank && (scan_flags_i & SCAN_LAYOUT_CAND) != 0;
         // Ancestors with a `!SCAN_FITS` descendant always lose `keep` in `keep_close` and cannot
         // be offscreen-skipped or leaf-shape-spliced, so skip hashing/interning on their miss path.
         // Cleanable dirty nodes still record `inh`/`inh_base`/`origin_id` for the next frame and
@@ -380,6 +381,11 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
                 return None;
             }
             None
+        } else if self.paint.keep.or_init().swapped_from_bank {
+            if self.paint.keep.or_init().track_reasons {
+                self.paint.keep.or_insert().bump_pass_miss_reason(PaintKeepMissReason::ParentDirty);
+            }
+            return None;
         } else {
             match shift::plan(self, i, o, pinh, pinh_clips, pcold, inh, inh_base) {
                 Some(p) => Some(p),

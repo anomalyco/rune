@@ -67,6 +67,7 @@ impl Renderer {
                             &device,
                             &self.bind_layout,
                             &self.globals,
+                            &self.spatial_buf,
                             self.uber.outlines(),
                             &texture,
                             &texture,

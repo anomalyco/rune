@@ -65,6 +65,7 @@ fn live_core_matches(
             || old.is_secure()
             || old.in_secure()
             || old.id != pnode.id
+            || old.epoch != pnode.epoch
             || old.path != pnode.path
             || (old.has_text() && old.text_epoch() != outgoing_epoch)
             || !taffy.can_reuse(old.id.0, old.taffy)
@@ -102,7 +103,8 @@ fn live_core_matches(
                 .map(|i| v.keys[i].as_str())
                 .eq(vm.mounted_keys.iter().map(AsRef::as_ref))
             || v.measured_env() != Some(vm.measured_env)
-            || v.has_deferred_overscan_fill()
+            || v.has_unhydrated_prefix()
+            || vm.deferred_row_range != v.has_deferred_overscan_fill().then(|| v.mounted_row_range())
             || v.reveal_selected.is_some()
             || v.scroll_path.as_str() != vm.scroll_path.as_ref()
             || v.top.to_bits() != vm.top.to_bits()
@@ -361,11 +363,14 @@ fn build_parked_subtree(
         if old.virtual_list() {
             let v = virtuals.get(old.path.as_str())?;
             let mounted = v.mounted.clone()?;
+            let deferred_row_range =
+                v.has_deferred_overscan_fill().then(|| v.mounted_row_range());
             let mounted_keys = collect_mounted_row_keys(slice, flat.start, k, v)?;
             let measured_env = v.measured_env()?;
             parked_virtuals.push(ParkedVirtualMeta {
                 path: old.path.as_str().into(),
                 mounted,
+                deferred_row_range,
                 mounted_keys,
                 row_reads: v.row_reads.clone(),
                 group_path: v.selection.scope.group_path.as_deref().map(Into::into),
@@ -382,7 +387,8 @@ fn build_parked_subtree(
         // Preserve `n.id = old.id` so warm remounts keep `NodeId` invariant (`TextQuads` hits and
         // zero `path_ids` churn across tab switches).
         n.taffy = PARKED_TAFFY_SENTINEL;
-        n.epoch = 0;
+        // Preserve `n.epoch = old.epoch` so `PaintBank` can match a remounted node on its
+        // first warm switch back without collapsing entries onto sentinel epoch `0`.
         n.target = [0.0; 4];
         n.geom_flags = types::NodeGeomFlags::ZERO;
         n.set_parent(rel_parent);
@@ -409,8 +415,20 @@ fn build_parked_subtree(
         // `stage_unmounted_for_park` promotes staged entries into the protected SLRU segment once
         // the subtree is accepted so single-hit tab layouts survive past `PROB_MAX_AGE_COMMITS`.
         if n.has_text() {
+            // `0` is a valid initial `TextSystem::shaped_epoch`, so invalidate `n.epoch` directly
+            // when dropping a waiting paragraph (or columns/custom layout) rather than zeroing
+            // `text_epoch`, guaranteeing `splice_parked_nodes` allocates a fresh epoch.
+            let invalidate_epoch = matches!(
+                n.text_layout(),
+                Some(crate::text::TextLayout::Paragraphs(p)) if p.waiting()
+            ) || matches!(
+                n.text_layout(),
+                Some(crate::text::TextLayout::Columns(_) | crate::text::TextLayout::Custom(_))
+            );
             n.set_text_layout(None);
-            n.set_text_epoch(0);
+            if invalidate_epoch {
+                n.epoch = 0;
+            }
         }
         if n.motion_idx >= 2 && n.motion_idx != types::NodeTables::OVERFLOW {
             motions.push((k as u32, tables.node_motion(&n)));

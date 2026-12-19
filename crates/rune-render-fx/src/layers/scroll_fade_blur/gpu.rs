@@ -524,7 +524,7 @@ impl LayersScrollFadeBlurGpuFxExt for crate::Renderer {
                             entry.used = true;
                         } else {
                             let (bind_group, bind_group_mip0) = filter::composite_bind_groups(
-                                device, &self.bind_layout, spec.globals, self.uber.outlines(),
+                                device, &self.bind_layout, spec.globals, &self.spatial_buf, self.uber.outlines(),
                                 &self.atlas, &tc.texture, &self.image_sampler, fx.mip_sampler.as_ref(), src_proj,
                             );
                             #[cfg(any(test, feature = "test-hooks"))]
@@ -584,7 +584,7 @@ impl LayersScrollFadeBlurGpuFxExt for crate::Renderer {
                     .map(|t| (t.identity, t.slab_slot.index()))
             });
             let outlines = self.uber.outlines();
-            let (layout, main_globals, atlas, sampler) = (&self.bind_layout, &*self.globals, &self.atlas, &self.image_sampler);
+            let (layout, main_globals, spatial, atlas, sampler) = (&self.bind_layout, &*self.globals, &*self.spatial_buf, &self.atlas, &self.image_sampler);
             let layers = self.layers.fx.layers_mut().unwrap();
             let (plan, slabs, targets, mip_sampler) = (&layers.plan, &layers.slabs, &layers.targets, layers.mip_sampler.as_ref());
             let parent_proj = parent_info.and_then(|(_, slot)| slabs.projection_binding(slot));
@@ -593,7 +593,7 @@ impl LayersScrollFadeBlurGpuFxExt for crate::Renderer {
                     || st.composite_binding != bindings
                     || (parent_info.is_some() && st.composite_slab_gen != slab_gen)
                 {
-                    st.composite = slab::bind_group(device, layout, main_globals, outlines, atlas, &st.tmp, sampler, parent_proj);
+                    st.composite = slab::bind_group(device, layout, main_globals, spatial, outlines, atlas, &st.tmp, sampler, parent_proj);
                     st.composite_parent = parent_info;
                     st.composite_binding = bindings;
                     st.composite_slab_gen = slab_gen;
@@ -607,7 +607,7 @@ impl LayersScrollFadeBlurGpuFxExt for crate::Renderer {
                         tc, fade_stops, main_globals, bindings, slab_gen, src_slot, src_proj, sampler, mip_sampler, layout,
                     );
                     if !entry.key.matches(&spec) {
-                        (entry.bind_group, entry.bind_group_mip0) = filter::composite_bind_groups(device, layout, spec.globals, outlines, atlas, &tc.texture, sampler, mip_sampler, src_proj);
+                        (entry.bind_group, entry.bind_group_mip0) = filter::composite_bind_groups(device, layout, spec.globals, spatial, outlines, atlas, &tc.texture, sampler, mip_sampler, src_proj);
                         entry.key = ChildCompositeKey::from_spec(&spec);
                         #[cfg(any(test, feature = "test-hooks"))]
                         { child_bind_creates += 1; }
@@ -689,6 +689,7 @@ impl LayersScrollFadeBlurGpuPrivFxExt for crate::Renderer {
             device,
             &self.bind_layout,
             &self.globals,
+            &self.spatial_buf,
             self.uber.outlines(),
             &self.atlas,
             &tmp,

@@ -120,7 +120,7 @@ pub mod cutout {
 
     #[inline]
     pub const fn cutout_abi_hash() -> u64 {
-        0x363c_c173_6613_0c63
+        0xb3da_f2c6_9bbd_0c19
     }
 }
 
@@ -135,7 +135,7 @@ pub mod mask {
 
     #[inline]
     pub const fn layer_mask_abi_hash() -> u64 {
-        0x8e17_1e95_6a57_61b3
+        0xf2ae_6b3e_ffb1_d6c9
     }
 }
 
@@ -152,7 +152,7 @@ pub mod motion_blur {
 
     #[inline]
     pub const fn motion_blur_abi_hash() -> u64 {
-        0x74ca_6b5f_023f_bde2
+        0xbd13_78c2_890d_e098
     }
 }
 
@@ -179,7 +179,7 @@ pub mod scroll_fade_blur {
 
     #[inline]
     pub const fn scroll_fade_blur_composite_abi_hash() -> u64 {
-        0xc083_7f96_aacd_6992
+        0xd54a_b43f_7397_c568
     }
 }
 
@@ -203,7 +203,7 @@ pub mod drop_shadow {
 
     #[inline]
     pub const fn drop_shadow_composite_abi_hash() -> u64 {
-        0x21dd_da2b_6bae_fe43
+        0x4643_f2e0_0cca_a621
     }
 }
 

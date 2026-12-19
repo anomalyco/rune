@@ -130,6 +130,7 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
             && k.on
             && k.recording
             && !k.off_once
+            && !k.swapped_from_bank
             && k.instances.len() == t.prev_keep_len
             && debug_clean
             && self.cert_frame_preconditions()

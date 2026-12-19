@@ -760,6 +760,8 @@ pub mod commit {
             pub use rune_runtime::runtime::commit::memo_reuse::parked::*;
             #[allow(unused_imports)]
             use std::collections::VecDeque;
+            #[path = "commit/memo_reuse/parked_deferred_tests.rs"]
+            mod deferred_tests;
             #[path = "commit/memo_reuse/parked_row_tests.rs"]
             mod row_tests;
             #[path = "commit/memo_reuse/parked_slots_tests.rs"]
@@ -2806,6 +2808,8 @@ pub mod paint {
         use std::sync::atomic::{AtomicU32, Ordering};
         #[path = "paint/keep_atlas_tests.rs"]
         mod atlas_tests;
+        #[path = "paint/keep_bank_tests.rs"]
+        mod bank_tests;
         #[path = "paint/keep/layout_shift_tests.rs"]
         mod layout_shift_tests;
         #[path = "paint/keep/layout_shift_virtual_tests.rs"]

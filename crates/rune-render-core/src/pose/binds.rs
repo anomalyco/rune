@@ -12,7 +12,7 @@ use crate::{BatchBind, Renderer};
 
 impl Renderer {
     pub(super) fn ensure_pose_state(&mut self, device: &rune_gpu::Device) -> &mut PoseGpuState {
-        let (layout, globals, atlas) = (&self.bind_layout, &self.globals, &self.atlas);
+        let (layout, globals, spatial, atlas) = (&self.bind_layout, &self.globals, &self.spatial_buf, &self.atlas);
         let (outlines, stand_in, sampler) =
             (self.uber.outlines(), &self.stand_in, &self.image_sampler);
         self.pose
@@ -25,7 +25,7 @@ impl Renderer {
                 }));
                 let target = Some(&*projection_buf);
                 let base_bind = Self::bind_group(
-                    device, layout, globals, outlines, atlas, stand_in, sampler, target,
+                    device, layout, globals, spatial, outlines, atlas, stand_in, sampler, target,
                 );
                 Box::new(PoseGpuState {
                     projection_buf,
@@ -62,17 +62,17 @@ impl Renderer {
         let mut glyph_binds = std::mem::take(&mut pose.glyph_binds);
         image_binds.clear();
         glyph_binds.clear();
-        let (layout, globals, sampler) = (&self.bind_layout, &self.globals, &self.image_sampler);
+        let (layout, globals, spatial, sampler) = (&self.bind_layout, &self.globals, &self.spatial_buf, &self.image_sampler);
         let outlines = self.uber.outlines();
         let bind = |atlas: &rune_gpu::Texture, image: &rune_gpu::Texture, is_image_atlas: bool, mip: u32| {
             let target = Some(&proj_buf);
             if is_image_atlas {
                 Self::image_bind_group_mip(
-                    device, layout, globals, outlines, atlas, image, sampler, target, mip,
+                    device, layout, globals, spatial, outlines, atlas, image, sampler, target, mip,
                 )
             } else {
                 Self::bind_group(
-                    device, layout, globals, outlines, atlas, image, sampler, target,
+                    device, layout, globals, spatial, outlines, atlas, image, sampler, target,
                 )
             }
         };

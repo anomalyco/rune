@@ -215,6 +215,10 @@ impl Default for PaintRec {
     /// Per-node `Scene` presented-rect & state stamps recorded only when growth-row virtual lists exist.
     cur_scene_stamps: Vec<buffers::SceneStamp>,
     prev_scene_stamps: Vec<buffers::SceneStamp>,
+    pub(super) cur_bank_stamps: Vec<bank::BankStamp>,
+    pub(super) prev_bank_stamps: Vec<bank::BankStamp>,
+    pub(super) bank: bank::PaintBank,
+    pub(super) swapped_from_bank: bool,
     /// `nodes_gen` of `recs` / `prev` / `end` for O(1) same-topology `keep_begin` reuse.
     cur_nodes_gen: Option<u64>,
     prev_nodes_gen: Option<u64>,
@@ -382,6 +386,11 @@ impl PaintKeepCoreExt for RuntimeCore {
         let k = self.paint.keep.or_insert();
         k.cur_paint_index = usize::MAX;
         if !is_snap { k.direct_fill_slots.clear(); }
+        if !retry_pass && !second && !is_snap && !flying && !has_lifted && !k.retained.has_prev() && !k.off_once
+            && let Some(share_key) = key
+        {
+            bank::maybe_swap_for_frame(k, &self.tree.nodes, share_key, atlas_stamp);
+        }
         let prev_stamp = k.atlas_stamp;
         let evicted_pages = k.page_track.begin(&self.text.atlas);
         (k.recording, k.has_lifted, k.in_lifted, k.atlas_stamp) = (!flying && !is_snap, has_lifted, false, atlas_stamp);
@@ -401,6 +410,9 @@ impl PaintKeepCoreExt for RuntimeCore {
         });
         let prev_key = k.key;
         let was_off_once = std::mem::take(&mut k.off_once);
+        if was_off_once || key.is_none() || (prev_key.is_some() && prev_key != key) {
+            k.bank.clear();
+        }
         k.on = key.is_some() && key == prev_key && !second && retry_stamp_ok && !was_off_once && prev_hits_ok;
         (k.key, k.vp) = (key, vp);
         let n = self.tree.nodes.len();
@@ -594,7 +606,14 @@ impl PaintKeepCoreExt for RuntimeCore {
         for id in &k.moved {
             if let Some(&i) = self.tree.node_index.get(id) && i < n { k.scan_flags[i] |= SCAN_MOVED; }
         }
-        self.reconcile_virtual_origin_steps(n, same_topo);
+        if k.swapped_from_bank {
+            let geom = self.tree.geom(&self.commit.layout);
+            let (scene, nodes, text) = (&self.scene, &self.tree.nodes, &self.text);
+            let k = self.paint.keep.or_insert();
+            bank::mark_mismatched_stamps(k, scene, nodes, geom, text);
+        } else {
+            self.reconcile_virtual_origin_steps(n, same_topo);
+        }
         let k = self.paint.keep.or_insert();
         let reuse_end = same_topo && k.end_nodes_gen.is_some() && k.end_nodes_gen == k.prev_nodes_gen && k.end.len() == n;
         if !reuse_end {
@@ -718,6 +737,9 @@ impl PaintKeepCoreExt for RuntimeCore {
         k.cur_layer_order_gen = Some(layer_order_gen);
         k.same_topo.text_fill_gen_at_paint = text_fill_gen;
         layout_shift::propagate_scan_flags(same_topo && reuse_end, &self.tree.nodes, &k.prev, &k.old, &k.end, &mut k.scan_flags);
+        if k.swapped_from_bank {
+            layout_shift::clear_layout_cand(&mut k.scan_flags);
+        }
         #[cfg(any(test, feature = "test-helpers"))]
         {
             k.last_same_topo_fast = same_topo_known;
@@ -807,6 +829,14 @@ impl PaintKeepCoreExt for RuntimeCore {
     fn keep_open(&mut self, i: usize, glyphs: usize);
 }
 
+#[cfg(any(test, feature = "test-helpers"))]
+impl PaintKeep {
+    #[doc(hidden)] pub fn bank_len(&self) -> usize { self.bank.len() }
+    #[doc(hidden)] pub fn bank_frame_bytes(&self) -> usize { self.bank.frame_bytes() }
+    #[doc(hidden)] pub fn last_swapped_from_bank(&self) -> bool { self.swapped_from_bank }
+}
+
+mod bank;
 #[doc(hidden)] pub mod buffers;
 #[doc(hidden)] pub use buffers::PrevHitGeom;
 #[doc(hidden)] pub mod close;

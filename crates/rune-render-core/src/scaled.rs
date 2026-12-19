@@ -436,6 +436,7 @@ impl Renderer {
                     device,
                     &self.bind_layout,
                     &blit_globals,
+                    &self.spatial_buf,
                     self.uber.outlines(),
                     &self.atlas,
                     &pad_tex,

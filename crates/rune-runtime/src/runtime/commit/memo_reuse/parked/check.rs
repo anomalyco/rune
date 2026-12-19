@@ -86,7 +86,7 @@ fn virtual_node_is_parkable(
     v.indexed
         && v.mounted.is_some()
         && v.measured_env().is_some()
-        && !v.has_deferred_overscan_fill()
+        && !v.has_unhydrated_prefix()
         && v.reveal_selected.is_none()
         && !v.selection.scope.in_secure
         && !virtual_has_offscreen_focus_or_pin(v)

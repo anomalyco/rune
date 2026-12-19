@@ -354,17 +354,27 @@ fn nested_descendant_scroll_chrome_blocks_outer_pose_only_fail_closed() {
         )
     }
 
-    let mut rt = Runtime::new(
-        TestNativeBar::new(),
-        nested_view,
-        (240.0, 160.0),
-        Env::new(true, 1.0),
-    );
+    let mut rt = Runtime::new(TestNativeBar::new(), nested_view, (240.0, 160.0), Env::new(true, 1.0));
+    rt.set_system_reduced_motion(false);
     let _ = rt.frame(0.0);
+    assert!(
+        rt.present_arm_pose_headless([240, 160]).is_ok(),
+        "idle descendant scroll_chrome on stationary inner scroll must admit outer PoseOnly"
+    );
+    let bar_id = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("scroll-bar")).unwrap().id;
+    rt.core_mut().scene.animate(
+        bar_id,
+        rune_motion::prop::OPACITY,
+        0.5,
+        Anim::new(rune_motion::Curve::linear(0.2)),
+    );
+    assert!(rt.core().scene.store().is_node_animating(bar_id));
+    rt.core_mut().paint.keep.or_insert().off_once = true;
+    rt.core_mut().build();
     assert_eq!(
         rt.present_arm_pose_headless([240, 160]),
         Err(PoseRejectReason::UnsupportedSubtree),
-        "descendant scroll_chrome must block outer PoseOnly fail-closed"
+        "animating descendant scroll_chrome must block outer PoseOnly fail-closed"
     );
 }
 

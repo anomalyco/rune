@@ -23,7 +23,7 @@
 //! Nothing here runs or allocates until it's called: no statics to initialise, no tables.
 
 use rune_image::pixels::ImageAtlas;
-use rune_paint::{BackdropFilterDraw, EffectBackdropDraw, Instance, Kind};
+use rune_paint::{BackdropFilterDraw, EffectBackdropDraw, Instance, Kind, SpatialNode};
 use rune_text::{Atlas, FontSmoothing};
 
 mod needs_gpu;
@@ -175,6 +175,10 @@ pub struct Scene<'a> {
     degraded: bool,
     /// Apply element-local TPDF dithering to gradients and soft shadows on 8-bit targets.
     dither: bool,
+    /// Per-frame flattened spatial node table (slot `0` = [`SpatialNode::IDENTITY`]); unused until
+    /// PR 2 enables tagged `spatial_id` evaluation.
+    #[allow(dead_code)]
+    spatial_nodes: &'a [SpatialNode],
 }
 
 /// A scene's switches (`Scene::flags`).
@@ -250,7 +254,7 @@ impl<'a> Scene<'a> {
                 }
             }
         }).collect();
-        Scene { instances, glyph_pages, outlines: Some(&atlas.outlines), images, size, clear, lcd: atlas.lcd, srgb_blend: true, native_surfaces: false, compositor: false, smoothing: None, atlas_resets: atlas.resets(), fade_stops: [0.0; 2], backdrop_filters: &[], backdrop_filter_offset: 0, effect_backdrops: &[], root_instances: instances, root_index_offset: 0, origin: [0.0; 2], in_layer: false, effects_unchanged: false, cpu_effects: false, degraded: false, dither: false }
+        Scene { instances, glyph_pages, outlines: Some(&atlas.outlines), images, size, clear, lcd: atlas.lcd, srgb_blend: true, native_surfaces: false, compositor: false, smoothing: None, atlas_resets: atlas.resets(), fade_stops: [0.0; 2], backdrop_filters: &[], backdrop_filter_offset: 0, effect_backdrops: &[], root_instances: instances, root_index_offset: 0, origin: [0.0; 2], in_layer: false, effects_unchanged: false, cpu_effects: false, degraded: false, dither: false, spatial_nodes: &[SpatialNode::IDENTITY] }
     }
 
     /// Target dimensions in device pixels (test helper).
@@ -329,6 +333,7 @@ impl<'a> Scene<'a> {
             effect_backdrops: self.effect_backdrops, root_instances: self.root_instances,
             root_index_offset: self.root_index_offset, origin: self.origin, in_layer: self.in_layer,
             effects_unchanged: self.effects_unchanged, cpu_effects: on, degraded: self.degraded, dither: self.dither,
+            spatial_nodes: self.spatial_nodes,
         }
     }
 
@@ -430,6 +435,7 @@ impl<'a> Scene<'a> {
             root_index_offset: self.root_index_offset.saturating_add(index_offset),
             origin, in_layer: true, effects_unchanged: self.effects_unchanged,
             cpu_effects: self.cpu_effects, degraded: self.degraded, dither: self.dither,
+            spatial_nodes: self.spatial_nodes,
         }
     }
 

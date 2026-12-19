@@ -2421,17 +2421,18 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         // El::href forward to the canvas so scrolling never stalls under the pointer.
         listen(a11y, 'wheel', event => {
             if (h.forwarding) return;
+            let r;
             if (Number.isFinite(event.clientX) && Number.isFinite(event.clientY)
                 && (event.clientX !== h.hoverClientX || event.clientY !== h.hoverClientY)) {
                 h.hoverClientX = event.clientX;
                 h.hoverClientY = event.clientY;
-                const r = canvas.getBoundingClientRect();
+                r = canvas.getBoundingClientRect();
                 const hx = event.clientX - r.left;
                 const hy = event.clientY - r.top;
                 if (sendFast) sendFast(FAST_HOVER, 0, hx, hy);
                 else send({ kind: 'hover', x: hx, y: hy });
             }
-            forwardWheelToCanvas(h, event);
+            forwardWheelToCanvas(h, event, r);
         }, { passive: false });
         // Block native HTML link-drag ghosts so a primary drag starting on an armed link promotes
         // into a Rune text-selection drag instead of cancelling pointer moves.
@@ -2785,7 +2786,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             const hy = event.clientY - box.top;
             if (sendFast) sendFast(FAST_HOVER, 0, hx, hy);
             else send({ kind: 'hover', x: hx, y: hy });
-            forwardWheelToCanvas(h, event);
+            forwardWheelToCanvas(h, event, box);
             if (event.defaultPrevented) event.stopPropagation?.();
         }, { capture: true, passive: false });
         listen(window, 'pointerout', event => {
@@ -4352,7 +4353,20 @@ function recordWheelMeta(h, sourceEvent, dispatchEvent = sourceEvent) {
     return entry;
 }
 
-function forwardWheelToCanvas(h, event) {
+// Unconditionally pin own `offsetX`/`offsetY` CSS coordinates relative to the canvas padding box
+// before dispatching. On Chromium HiDPI (`devicePixelRatio > 1`), Blink's prototype getter returns
+// `clientX`/`clientY` prior to `dispatchEvent()` (so a `forwarded.offsetX !== ox` check skips
+// canvases at `(0, 0)`) and then divides by `devicePixelRatio` during dispatch on synthetic
+// `PointerEvent` and `WheelEvent` instances.
+function pinCanvasOffset(canvas, forwarded, clientX, clientY, rect) {
+    const r = rect ?? canvas.getBoundingClientRect();
+    const ox = clientX - r.left - (canvas.clientLeft || 0);
+    const oy = clientY - r.top - (canvas.clientTop || 0);
+    Object.defineProperty(forwarded, 'offsetX', { value: ox, configurable: true });
+    Object.defineProperty(forwarded, 'offsetY', { value: oy, configurable: true });
+}
+
+function forwardWheelToCanvas(h, event, rect) {
     const init = {
         deltaX: event.deltaX ?? 0,
         deltaY: event.deltaY ?? 0,
@@ -4372,6 +4386,7 @@ function forwardWheelToCanvas(h, event) {
     const forwarded = typeof WheelEvent === 'function'
         ? new WheelEvent('wheel', init)
         : Object.assign({ type: 'wheel', defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } }, init);
+    pinCanvasOffset(h.canvas, forwarded, init.clientX, init.clientY, rect);
     // Stash the original event so the canvas capture listener records its legacy
     // `wheelDeltaX` / `wheelDeltaY` (which `new WheelEvent(...)` omits) and runs the same
     // capture -> bubble reachability lifecycle as direct canvas wheels.
@@ -4407,7 +4422,6 @@ function snapshotPointer(event) {
 }
 
 function forwardPointerToCanvas(h, type, src) {
-    const r = h.canvas.getBoundingClientRect();
     const init = {
         pointerId: src.pointerId ?? 1,
         pointerType: src.pointerType ?? 'mouse',
@@ -4432,12 +4446,7 @@ function forwardPointerToCanvas(h, type, src) {
     if (typeof src.timeStamp === 'number' && Number.isFinite(src.timeStamp) && forwarded.timeStamp !== src.timeStamp) {
         Object.defineProperty(forwarded, 'timeStamp', { value: src.timeStamp });
     }
-    const ox = init.clientX - r.left;
-    const oy = init.clientY - r.top;
-    if (forwarded.offsetX !== ox || forwarded.offsetY !== oy) {
-        Object.defineProperty(forwarded, 'offsetX', { value: ox });
-        Object.defineProperty(forwarded, 'offsetY', { value: oy });
-    }
+    pinCanvasOffset(h.canvas, forwarded, init.clientX, init.clientY);
     // Synthetic PointerEvents return [] from getCoalescedEvents() in Chromium, which causes
     // winit's pointer_move_event() to drop forwarded moves unless we expose the event itself.
     if (type === 'pointermove') {

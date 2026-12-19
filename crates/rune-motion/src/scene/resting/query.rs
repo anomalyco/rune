@@ -304,6 +304,83 @@ impl Scene {
         Some((presented, [ox64, oy64]))
     }
 
+    /// Strict `O(1)` top-down pose query for `PaintBank` stamps across both resting and stationary
+    /// active nodes. Returns `(presented, exact_origin_f64, exact_size_f32)` only when `id`'s
+    /// immediate scene parent matches `parent_id`, the node (and any active parent boundary) passes
+    /// `is_pose_settled` with bit-identical `origin == rest`, finite geometry, and zero cascaded
+    /// parent intent bits. Never walks ancestor chains and never rounds `f64` origins through `f32`.
+    #[inline]
+    #[doc(hidden)]
+    pub fn presented_stationary_top_down(
+        &self,
+        id: NodeId,
+        parent_id: Option<NodeId>,
+        parent_origin_f64: [f64; 2],
+    ) -> Option<(Presented, [f64; 2], [f32; 2])> {
+        match self.slot_ref(id)? {
+            SlotRef::Resting(r) => {
+                let rn = &self.resting.nodes[r];
+                if !self.resting.is_presented(rn) {
+                    return None;
+                }
+                let fx = f64::from(rn.frame.x);
+                let fy = f64::from(rn.frame.y);
+                let (ox64, oy64) = match decode_slot(rn.parent) {
+                    None if parent_id.is_none() => (0.0 + fx, 0.0 + fy),
+                    Some(SlotRef::Resting(pr)) if parent_id == Some(self.resting.nodes[pr].id) => {
+                        (parent_origin_f64[0] + fx, parent_origin_f64[1] + fy)
+                    }
+                    Some(SlotRef::Active(ap)) if parent_id == Some(self.nodes[ap].id) => {
+                        let ap_id = self.nodes[ap].id;
+                        let ar = &self.rests[ap];
+                        if !self.is_active_pose_settled(ap, ap_id)
+                            || self.nodes[ap].last.cascaded_intent_bits() != 0
+                            || ar.origin_x.to_bits() != ar.rest_x.to_bits()
+                            || ar.origin_y.to_bits() != ar.rest_y.to_bits()
+                            || !ar.origin_x.is_finite()
+                            || !ar.origin_y.is_finite()
+                        {
+                            return None;
+                        }
+                        (ar.origin_x + fx, ar.origin_y + fy)
+                    }
+                    _ => return None,
+                };
+                if !ox64.is_finite() || !oy64.is_finite() {
+                    return None;
+                }
+                let disp = rn.display_frame();
+                if !disp.w.is_finite() || !disp.h.is_finite() {
+                    return None;
+                }
+                let presented = self.build_presented_resting(rn, parent_id, ox64, oy64, 0);
+                Some((presented, [ox64, oy64], [disp.w, disp.h]))
+            }
+            SlotRef::Active(a) => {
+                if !self.is_active_pose_settled(a, id) {
+                    return None;
+                }
+                let an = &self.nodes[a];
+                let ar = &self.rests[a];
+                if an.last.cascaded_intent_bits() != 0
+                    || ar.origin_x.to_bits() != ar.rest_x.to_bits()
+                    || ar.origin_y.to_bits() != ar.rest_y.to_bits()
+                    || !ar.origin_x.is_finite()
+                    || !ar.origin_y.is_finite()
+                    || !an.world.w.is_finite()
+                    || !an.world.h.is_finite()
+                {
+                    return None;
+                }
+                let presented = self.presented_slot(a)?;
+                if presented.parent != parent_id {
+                    return None;
+                }
+                Some((presented, [ar.origin_x, ar.origin_y], [an.world.w, an.world.h]))
+            }
+        }
+    }
+
     #[inline]
     pub(in crate::scene) fn resting_exact_rect(&self, r: usize) -> Option<Rect> {
         let (ox, oy) = self.resting_world_origin_f64(r)?;

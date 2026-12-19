@@ -96,7 +96,9 @@ fn assert_full_parity<S: 'static>(rt_iso: &Runtime<S>, rt_full: &Runtime<S>, lab
 fn settle_pair<S: 'static>(rt_iso: &mut Runtime<S>, rt_full: &mut Runtime<S>, max_frames: usize) {
     for _ in 0..max_frames {
         let (a, b) = (rt_iso.frame(DT), rt_full.frame(DT));
-        if !a && !b { break; }
+        if !a && !b && rt_iso.wake_deadline().is_none() && rt_full.wake_deadline().is_none() {
+            break;
+        }
     }
 }
 
@@ -511,7 +513,7 @@ fn row_memo_cached_scope_attribution_and_paint_keep_across_modes() {
     };
     let (mut rt_iso, mb_iso, cb_iso, rv_iso) = make();
     let (mut rt_full, _, _, _) = make();
-    settle_pair(&mut rt_iso, &mut rt_full, 12);
+    settle_pair(&mut rt_iso, &mut rt_full, 30);
     assert_full_parity(&rt_iso, &rt_full, "memo initial");
 
     let (rv0, mb0, cb0) = (rv_iso.load(Ordering::Relaxed), mb_iso.load(Ordering::Relaxed), cb_iso.load(Ordering::Relaxed));

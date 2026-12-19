@@ -100,8 +100,13 @@ impl NodeFlags {
     }
 
     #[inline(always)]
+    #[doc(hidden)] pub const fn epoch_bits(self) -> u32 {
+        self.0 & !Self::EPOCH_IGNORE
+    }
+
+    #[inline(always)]
     #[doc(hidden)] pub const fn same_for_epoch(self, other: Self) -> bool {
-        (self.0 & !Self::EPOCH_IGNORE) == (other.0 & !Self::EPOCH_IGNORE)
+        self.epoch_bits() == other.epoch_bits()
     }
 
     #[inline(always)]

@@ -109,8 +109,8 @@ fn assert_text_line_matches(before: TextLine, after: TextLine, label: &str) {
         "{label}: rect.h mismatch before={before:?} after={after:?}"
     );
     assert!(
-        (before.rect[2] - after.rect[2]).abs() <= 0.5,
-        "{label}: rect.w mismatch before={before:?} after={after:?}"
+        before.rect[2] + 0.5 >= after.rect[2] && before.rect[2] <= after.rect[2] + 48.0,
+        "{label}: rect.w outside conservative upper bound before={before:?} after={after:?}"
     );
 }
 

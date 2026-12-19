@@ -95,6 +95,10 @@ impl ParkedKey {
 #[doc(hidden)] pub struct ParkedVirtualMeta {
     #[doc(hidden)] pub path: Box<str>,
     #[doc(hidden)] pub mounted: crate::el::virtual_list::Mounted,
+    /// Row range captured when parked while `has_deferred_overscan_fill()` was `true`, so warm
+    /// unpark can reuse a viewport-covering partial overscan window and re-arm
+    /// `OverscanFill::Deferred`; `None` when settled at park time.
+    #[doc(hidden)] pub deferred_row_range: Option<std::ops::Range<usize>>,
     #[doc(hidden)] pub mounted_keys: Box<[Box<str>]>,
     #[doc(hidden)] pub row_reads: crate::memo::Reads,
     #[doc(hidden)] pub group_path: Option<Box<str>>,

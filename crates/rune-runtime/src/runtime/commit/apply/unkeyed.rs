@@ -349,6 +349,7 @@ impl<'a> SkipRanges<'a> {
     nodes: &[Node],
     reused: &[memo_reuse::ReusedSpan],
     node_index: &NodeIndex,
+    old_layout: &LayoutEngine,
     taffy: &LayoutEngine,
     key_warnings: &mut Option<Vec<String>>,
     old_unkeyed: &mut Vec<u32>,
@@ -357,8 +358,8 @@ impl<'a> SkipRanges<'a> {
 ) {
     let mut touched = Vec::new();
     check_unkeyed_shifts_into(
-        old_nodes, nodes, reused, node_index, taffy, key_warnings, old_unkeyed, new_unkeyed,
-        &mut touched, snap,
+        old_nodes, nodes, reused, node_index, old_layout, taffy, key_warnings, old_unkeyed,
+        new_unkeyed, &mut touched, snap,
     );
 }
 
@@ -370,13 +371,15 @@ impl<'a> SkipRanges<'a> {
     nodes: &[Node],
     reused: &[memo_reuse::ReusedSpan],
     node_index: &NodeIndex,
+    old_layout: &LayoutEngine,
     taffy: &LayoutEngine,
     old_unkeyed: &mut Vec<u32>,
     new_unkeyed: &mut Vec<u32>,
     snap: &mut Vec<bool>,
 ) {
     check_unkeyed_shifts_release_with_abs(
-        old_nodes, nodes, reused, node_index, taffy, old_unkeyed, new_unkeyed, snap, true,
+        old_nodes, nodes, reused, node_index, old_layout, taffy, old_unkeyed, new_unkeyed, snap,
+        true,
     );
 }
 
@@ -387,6 +390,7 @@ impl<'a> SkipRanges<'a> {
     nodes: &[Node],
     reused: &[memo_reuse::ReusedSpan],
     node_index: &NodeIndex,
+    old_layout: &LayoutEngine,
     taffy: &LayoutEngine,
     old_unkeyed: &mut Vec<u32>,
     new_unkeyed: &mut Vec<u32>,
@@ -395,7 +399,7 @@ impl<'a> SkipRanges<'a> {
 ) {
     let mut touched = Vec::new();
     let mut no_warnings = None;
-    let old_geom = types::NodeGeom { prev: true, ..types::NodeGeom::from_layout(taffy) };
+    let old_geom = types::NodeGeom::from_layout(old_layout);
     let new_geom = types::NodeGeom::from_layout(taffy);
     check_unkeyed_shifts_inner(
         old_nodes, nodes, old_geom, new_geom, reused, node_index, taffy, &mut no_warnings, old_unkeyed, new_unkeyed,
@@ -463,6 +467,7 @@ thread_local! {
     nodes: &[Node],
     reused: &[memo_reuse::ReusedSpan],
     node_index: &NodeIndex,
+    old_layout: &LayoutEngine,
     taffy: &LayoutEngine,
     key_warnings: &mut Option<Vec<String>>,
     old_unkeyed: &mut Vec<u32>,
@@ -471,8 +476,8 @@ thread_local! {
     snap: &mut Vec<bool>,
 ) {
     check_unkeyed_shifts_with_abs(
-        old_nodes, nodes, reused, node_index, taffy, key_warnings, old_unkeyed, new_unkeyed,
-        touched, snap, true,
+        old_nodes, nodes, reused, node_index, old_layout, taffy, key_warnings, old_unkeyed,
+        new_unkeyed, touched, snap, true,
     );
 }
 
@@ -493,6 +498,7 @@ fn find_parent_slot(abs_counts: &[(usize, u32, u32)], p: usize) -> Option<usize>
     nodes: &[Node],
     reused: &[memo_reuse::ReusedSpan],
     node_index: &NodeIndex,
+    old_layout: &LayoutEngine,
     taffy: &LayoutEngine,
     old_unkeyed: &mut Vec<u32>,
     new_unkeyed: &mut Vec<u32>,
@@ -502,7 +508,7 @@ fn find_parent_slot(abs_counts: &[(usize, u32, u32)], p: usize) -> Option<usize>
     old_preorder: bool,
 ) {
     let mut touched = Vec::new();
-    let old_geom = types::NodeGeom { prev: true, ..types::NodeGeom::from_layout(taffy) };
+    let old_geom = types::NodeGeom::from_layout(old_layout);
     let new_geom = types::NodeGeom::from_layout(taffy);
     check_unkeyed_shifts_release_inner(
         old_nodes,
@@ -780,6 +786,7 @@ fn check_unkeyed_shifts_release_inner(
     nodes: &[Node],
     reused: &[memo_reuse::ReusedSpan],
     node_index: &NodeIndex,
+    old_layout: &LayoutEngine,
     taffy: &LayoutEngine,
     key_warnings: &mut Option<Vec<String>>,
     old_unkeyed: &mut Vec<u32>,
@@ -789,7 +796,7 @@ fn check_unkeyed_shifts_release_inner(
     has_unkeyed_abs: bool,
 ) {
     let check_warn = cfg!(debug_assertions) || key_warnings.is_some();
-    let old_geom = types::NodeGeom { prev: true, ..types::NodeGeom::from_layout(taffy) };
+    let old_geom = types::NodeGeom::from_layout(old_layout);
     let new_geom = types::NodeGeom::from_layout(taffy);
     check_unkeyed_shifts_inner(
         old_nodes, nodes, old_geom, new_geom, reused, node_index, taffy, key_warnings, old_unkeyed, new_unkeyed,

@@ -168,6 +168,7 @@ fn virtual_grid_coalesces_sibling_reused_spans_and_matches_fresh_parity() {
                     .w_full()
                     .gap(4.0)
                     .virtual_grid_cols(6)
+                    .virtual_overscan(2.0, 1.75)
                     .virtual_grid(
                         120,
                         (96.0, 32.0),
@@ -274,12 +275,18 @@ fn virtual_grid_coalesces_sibling_reused_spans_and_matches_fresh_parity() {
     assert_full_parity(&rt, &fresh_sz, "grid-size-pad-mutation");
 
     rt.set_viewport((420.0, 360.0), 2.0);
-    rt.frame(4.0 / 60.0);
+    if rt.frame(4.0 / 60.0) || rt.wake_deadline().is_some() {
+        for _ in 0..24 {
+            if !rt.frame(1.0 / 60.0) && rt.wake_deadline().is_none() {
+                break;
+            }
+        }
+    }
     assert_eq!(rt.core().paint.keep.or_init().check_mismatches, 0);
     let mut fresh_rsz = Runtime::new(rt.state.clone(), view, (420.0, 360.0), env);
-    if fresh_rsz.frame(0.0) {
-        for _ in 0..12 {
-            if !fresh_rsz.frame(1.0 / 60.0) {
+    if fresh_rsz.frame(0.0) || fresh_rsz.wake_deadline().is_some() {
+        for _ in 0..24 {
+            if !fresh_rsz.frame(1.0 / 60.0) && fresh_rsz.wake_deadline().is_none() {
                 break;
             }
         }

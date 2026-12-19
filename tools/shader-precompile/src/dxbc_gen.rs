@@ -58,6 +58,7 @@ fn complete_layout_groups(
             g0.insert(3, SlotKind::Uniform); // projection
             g0.insert(4, SlotKind::Sampler); // image_sampler
             g0.insert(6, SlotKind::Srv);     // images_plain
+            g0.insert(7, SlotKind::Uniform); // spatial
         }
         DxbcLayoutKind::WindfoilGroup0 => {
             let g0 = groups.entry(0).or_default();
@@ -68,6 +69,7 @@ fn complete_layout_groups(
             g0.insert(4, SlotKind::Sampler); // image_sampler
             g0.insert(5, SlotKind::Srv);     // outlines
             g0.insert(6, SlotKind::Srv);     // images_plain
+            g0.insert(7, SlotKind::Uniform); // spatial
         }
         DxbcLayoutKind::BackdropBlur => {
             let g0 = groups.entry(0).or_default();

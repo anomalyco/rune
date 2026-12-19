@@ -18,6 +18,16 @@ use crate::text::MAX_OVERFLOW_PAGES;
 }
 
 impl PageTrack {
+    #[inline]
+    pub(super) fn prev_gens(&self) -> [u64; MAX_OVERFLOW_PAGES] {
+        self.prev_gens
+    }
+
+    #[inline]
+    pub(super) fn swap_prev_gens(&mut self, other: &mut [u64; MAX_OVERFLOW_PAGES]) {
+        std::mem::swap(&mut self.prev_gens, other);
+    }
+
     /// Captures the outgoing frame's page generations into `prev_gens` ahead of
     /// `TextSystem::begin_frame_with_pins`. When no eviction occurred after the last `keep_open`,
     /// also stamps any newly created overflow pages whose `cur_gens` slot was still `0`.
@@ -167,6 +177,7 @@ impl PaintKeepPagesCoreExt for RuntimeCore {
         k.origin_remap.fill(0);
         k.sticky_remap.fill(0);
         k.cur_nodes_gen = None;
+        k.cur_bank_stamps.clear();
         if !preserve_keep {
             k.cur_max_id = 0;
         }

@@ -691,7 +691,7 @@ fn active_or_unlatched_exterior_live_width_fails_closed_with_exact_parity() {
         rt_ref.set_remount_layout_boundary(false);
         rt_cand.frame(0.0);
         rt_ref.frame(0.0);
-        while rt_cand.frame(DT) | rt_ref.frame(DT) {}
+        while rt_cand.frame(DT) | rt_ref.frame(DT) | rt_cand.wake_deadline().is_some() | rt_ref.wake_deadline().is_some() {}
 
         let remounts0 = rt_cand.stats.remounts;
         rt_cand.stats.bounded_remounts = 0;
@@ -766,7 +766,7 @@ fn active_or_unlatched_exterior_live_width_fails_closed_with_exact_parity() {
         rt_ref.set_remount_layout_boundary(false);
         rt_cand.frame(0.0);
         rt_ref.frame(0.0);
-        while rt_cand.frame(DT) | rt_ref.frame(DT) {}
+        while rt_cand.frame(DT) | rt_ref.frame(DT) | rt_cand.wake_deadline().is_some() | rt_ref.wake_deadline().is_some() {}
 
         rt_cand.state.sidebar_w.set(196.0);
         rt_ref.state.sidebar_w.set(196.0);
@@ -814,7 +814,7 @@ fn active_or_unlatched_exterior_live_width_fails_closed_with_exact_parity() {
             );
         }
 
-        while rt_cand.frame(DT) | rt_ref.frame(DT) {}
+        while rt_cand.frame(DT) | rt_ref.frame(DT) | rt_cand.wake_deadline().is_some() | rt_ref.wake_deadline().is_some() {}
         assert!(
             !rt_cand.core().frame.live_size_springs,
             "smoothed live_width spring must settle"

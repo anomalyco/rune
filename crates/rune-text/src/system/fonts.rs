@@ -397,7 +397,11 @@ impl TextSystem {
     /// and private font metadata (excluding shared font collections and CPU glyph atlas pages).
     #[doc(hidden)]
     pub fn private_cache_bytes(&mut self) -> u64 {
-        let color_faces_bytes = self.raster.color_faces.heap_bytes();
+        let platform_faces_bytes = self
+            .raster
+            .color_faces
+            .heap_bytes()
+            .saturating_add(self.raster.hvgl_faces.heap_bytes());
         let mut bytes = self
             .layouts
             .heap_bytes()
@@ -417,7 +421,7 @@ impl TextSystem {
             .saturating_add(self.raster.dynamic_icons.bytes())
             .saturating_add(self.raster.apple.heap_bytes())
             .saturating_add(self.font_state.active_ids.heap_bytes())
-            .saturating_add(self.font_state.private_font_metadata_bytes(color_faces_bytes));
+            .saturating_add(self.font_state.private_font_metadata_bytes(platform_faces_bytes));
         if self.font_state.shared_fonts.is_none() {
             bytes = bytes.saturating_add(fonts::collection_heap_bytes(&self.font_state.fonts));
         }
@@ -427,8 +431,12 @@ impl TextSystem {
     /// Updates the `rune.text.fonts` heap gauge for this `TextSystem`'s font metadata without
     /// counting OS-mapped font bytes or double-counting shared collections/aliases/file tables.
     pub(crate) fn sync_fonts_gauge(&mut self) {
-        let color_faces_bytes = self.raster.color_faces.heap_bytes();
-        self.font_state.flush_fonts_gauge(color_faces_bytes);
+        let platform_faces_bytes = self
+            .raster
+            .color_faces
+            .heap_bytes()
+            .saturating_add(self.raster.hvgl_faces.heap_bytes());
+        self.font_state.flush_fonts_gauge(platform_faces_bytes);
     }
 
     #[cfg(test)]

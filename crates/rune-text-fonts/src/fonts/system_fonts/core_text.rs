@@ -352,9 +352,9 @@ fn is_unsupported_pingfang_with(
     is_pingfang(family, path) && !has_supported_outlines()
 }
 
-/// Whether `font` is a PingFang face without readable SFNT outlines (`glyf`, `CFF `, or `CFF2`),
-/// such as the `hvgl`-only PingFang shipped on iOS 18+ and macOS 15+. PingFang faces carrying
-/// `glyf` outlines (iOS 16/17 and older macOS) return `false` so Chinese renders directly.
+/// Whether `font` is a PingFang face without supported SFNT outlines (`glyf`, `CFF `, `CFF2`,
+/// or `hvgl`). Standard outlines render directly and `hvgl`-only faces (iOS 18+ / macOS 15+)
+/// rasterize through CoreText in `rune-text-raster`.
 fn is_unsupported_pingfang(font: &CTFont, family: &str, path: Option<&Path>) -> bool {
     is_unsupported_pingfang_with(family, path, || font.has_supported_outlines())
 }
@@ -594,9 +594,8 @@ fn fallback_family_files_for_base(
                 if skip(&family, &path, &seen) {
                     continue;
                 }
-                // PingFang on iOS 18+ and macOS 15+ uses `hvgl` outlines without
-                // `glyf`/`CFF `/`CFF2`, which no outline reader here can draw; older releases ship
-                // `glyf` PingFang and load directly. When PingFang lacks readable outlines,
+                // PingFang faces exposing `glyf`, `CFF `, `CFF2`, or `hvgl` load directly
+                // (`hvgl`-only faces rasterize through CoreText). When a PingFang face has none,
                 // Chinese takes the first of `cjk_candidates` the system has as a font of its own:
                 // Hiragino Sans GB, or Heiti TC for Traditional. Where it has none (or has Heiti
                 // only as another name for unsupported PingFang, as on iOS 18+), the character
