@@ -53,6 +53,14 @@ pub const fn ambient_draw_keeps_rest(
         && ((anim_sources & AMBIENT_REST_SOURCES) != 0 || has_paced_ambient)
 }
 
+/// Resolves `(exec_path, paint_passes)` for a stepped window frame (drawn or unchanged).
+#[inline]
+#[doc(hidden)] pub fn resolve_stepped_exec_telemetry(pose_only: bool, is_pose_arm: bool, ran_loop_step: bool, rt: &RuntimeCore) -> (crate::frame::stage::FrameExecPath, u8) {
+    use crate::frame::stage::FrameExecPath as P;
+    let exec = if pose_only { P::PoseOnly } else if is_pose_arm { P::PoseArm } else if ran_loop_step { P::LoopOnly } else { rt.last_frame_exec_path() };
+    (exec, if pose_only || ran_loop_step { 0 } else { rt.last_frame_paint_passes() })
+}
+
 /// Evaluates `(idle, keep_active)` for post-present (`settle_window_frame`) and unchanged
 /// quiet-frame (`handle_unchanged`) settlement so both paths share identical live, dirty,
 /// pending-input, async-fallback, host-window, paint-clock, timer, wheel-gesture, and
@@ -235,20 +243,12 @@ impl WindowFrame<'_> {
             self.host.app.rt().cache_counts()
         };
         self.host.frame_reports.set_cache_counts(cache);
-        let exec_path = if self.state.pose_plan.is_some() {
-            crate::frame::stage::FrameExecPath::PoseOnly
-        } else if is_pose_arm {
-            crate::frame::stage::FrameExecPath::PoseArm
-        } else if self.state.ran_loop_step {
-            crate::frame::stage::FrameExecPath::LoopOnly
-        } else {
-            self.host.app.rt().last_frame_exec_path()
-        };
-        let paint_passes = if self.state.ran_loop_step || self.state.pose_plan.is_some() {
-            0
-        } else {
-            self.host.app.rt().last_frame_paint_passes()
-        };
+        let (exec_path, paint_passes) = resolve_stepped_exec_telemetry(
+            self.state.pose_plan.is_some(),
+            is_pose_arm,
+            self.state.ran_loop_step,
+            self.host.app.rt(),
+        );
         let pacing_code = self.current_pacing_code();
         self.host.frame_reports.set_exec_path(exec_path);
         self.host.frame_reports.set_pacing_code(pacing_code);

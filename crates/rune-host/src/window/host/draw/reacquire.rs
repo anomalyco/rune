@@ -173,10 +173,12 @@ impl WindowFrame<'_> {
         if self.needs_copy_src_upgrade() || self.needs_metal_alpha_upgrade() {
             return PostStepCheck::Reacquire(ReacquireReason::SurfaceUsage);
         }
-        // Windows DX12 only: dropping an unpresented `VulkanSurfaceTexture` forces swapchain
-        // recreation, while DX12 retains its permit via `SlotState::Claimed` and `on_drop_unpresented`.
+        // Windows DX12 only: `acquire()` already drained `PresentWorker`, and dropping an
+        // unpresented `Dx12SurfaceTexture` calls `on_drop_unpresented` without rotating the
+        // swapchain or calling `Present1` (preserving the displayed front buffer under
+        // `FLIP_DISCARD` and backbuffer state under `FLIP_SEQUENTIAL`, and keeping `SlotState::Claimed`).
         #[cfg(target_os = "windows")]
-        if self.can_drop_unchanged_post_step(info) {
+        if self.can_drop_unchanged_post_step() {
             if let Some(l) = self.host.win.as_mut() { l.unclaim_pacing(); }
             return PostStepCheck::Unchanged;
         }
@@ -184,9 +186,9 @@ impl WindowFrame<'_> {
     }
 
     #[cfg(target_os = "windows")]
-    fn can_drop_unchanged_post_step(&self, info: &StepInfo) -> bool {
+    fn can_drop_unchanged_post_step(&self) -> bool {
         let (Some(l), Some((gpu, renderer))) = (self.host.win.as_ref(), self.host.gpu.as_ref()) else { return false };
-        if !Presented::is_valid(&l.presented) { return false; }
+        if !Presented::has_shown(&l.presented) { return false; }
         let (h, s, rt) = (&self.host, &self.state, self.host.app.rt());
         let dx12_ready = gpu.backend() == rune_gpu::Backend::Dx12 && !gpu.is_lost() && !renderer.async_pipelines_pending();
         let frame_blocked = s.hidden || s.quiet_step.is_some() || s.urgent_admitted;
@@ -195,11 +197,12 @@ impl WindowFrame<'_> {
         let busy = h.in_unsolicited_os_paint() || h.is_tracing() || h.virtual_clock_enabled()
             || h.window_motion_moving() || h.window_motion_pending() || h.opacity_moving()
             || rt.stale() || !self.quiet_surface_matches_window(l);
-        let pending_dcomp = l.native.under_dcomp_pending_commit.is_some();
+        let now = s.now.unwrap_or_else(crate::time::now);
+        let pending_dcomp = l.native.under_dcomp_pending_commit.is_some() || l.native.under_alpha.opaque_due(now);
         let rebinding = matches!(l.native.mode, crate::window::win32::handover::SurfaceMode::Rebinding { .. });
         post_step_unchanged_allowed(
             dx12_ready, frame_blocked, s.ran_loop_step, has_pose, pending_cb, busy, pending_dcomp, rebinding,
-        ) && self.quiet_is_unchanged(info)
+        ) && self.check_shown_unchanged(l, renderer, false)
     }
 
     #[doc(hidden)] pub fn prepare_reacquire_inner(

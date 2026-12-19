@@ -929,3 +929,61 @@ fn quiet_timer_frame_preserves_unphased_scroll_hold_until_expiry_and_respects_ga
     assert_eq!(dl.state(), LinkState::Stopped);
     assert_eq!(dl.unphased_scroll_hold_deadline(expired), None);
 }
+
+#[test]
+fn unchanged_cooldown_paces_autovsync_to_refresh_hz_without_idle_wake() {
+    use crate::window::surface::poll_pace::validated_refresh_interval;
+
+    let t0 = crate::time::now();
+    let interval_165 = validated_refresh_interval(super::hz_to_millihertz(165.0));
+    assert_eq!(interval_165, Duration::from_nanos(1_000_000_000_000 / 165_000));
+    let grid_165 = VSyncGrid { timebase: t0, interval: interval_165 };
+
+    // Keep-active unchanged uses the validated monitor refresh interval (~6.06 ms), not 60 Hz.
+    let mut pace = UnpacedPresent::default();
+    pace.on_keep_active_unchanged(t0, grid_165);
+    assert_eq!(pace.deadline(), Some(t0 + interval_165));
+
+    // Silent cooldown after StopQuiet/CoastToIdle arms no idle event-loop wakeup.
+    pace.on_idle();
+    pace.arm_unchanged_cooldown(t0, grid_165);
+    assert_eq!(pace.deadline(), None);
+    assert_eq!(pace.unchanged_cooldown_until, Some(t0 + interval_165));
+
+    // Repeated early non-input wakes promote into one fixed deadline without extending it.
+    assert!(pace.defer_unchanged_cooldown(t0 + Duration::from_micros(1_370)));
+    assert_eq!(pace.deadline(), Some(t0 + interval_165));
+    assert!(pace.defer_unchanged_cooldown(t0 + Duration::from_micros(2_740)));
+    assert_eq!(pace.deadline(), Some(t0 + interval_165));
+    assert!(!pace.take_due(t0 + Duration::from_millis(3)));
+
+    // Once the refresh period elapses, take_due releases the redraw and clears cooldown state.
+    assert!(pace.take_due(t0 + interval_165));
+    assert_eq!(pace.deadline(), None);
+    assert_eq!(pace.unchanged_cooldown_until, None);
+
+    // Fresh input clears cooldown immediately; slow frames past the deadline do not defer.
+    pace.arm_unchanged_cooldown(t0, grid_165);
+    pace.clear_unchanged_cooldown();
+    assert!(!pace.defer_unchanged_cooldown(t0 + Duration::from_millis(1)));
+    pace.arm_unchanged_cooldown(t0, grid_165);
+    assert!(!pace.defer_unchanged_cooldown(t0 + Duration::from_millis(7)));
+    assert_eq!(pace.unchanged_cooldown_until, None);
+
+    // Frame begin, present, compositor feedback, and display change all clear the cooldown.
+    pace.arm_unchanged_cooldown(t0, grid_165);
+    pace.on_frame_begin(true);
+    assert_eq!(pace.unchanged_cooldown_until, None);
+    pace.arm_unchanged_cooldown(t0, grid_165);
+    let _ = pace.on_present_non_idle(PresentTiming {
+        frame_start: t0, post_acquire: t0, submitted: t0 + Duration::from_micros(500),
+        grid: grid_165, external_wake: true, vsync_enabled: true, compositor_wait_armed: false,
+    });
+    assert_eq!(pace.unchanged_cooldown_until, None);
+    pace.arm_unchanged_cooldown(t0, grid_165);
+    assert!(!pace.on_compositor_feedback());
+    assert_eq!(pace.unchanged_cooldown_until, None);
+    pace.arm_unchanged_cooldown(t0, grid_165);
+    pace.on_display_changed();
+    assert_eq!(pace.unchanged_cooldown_until, None);
+}

@@ -313,6 +313,14 @@ impl Host {
     /// Calls [`Self::note_input`] with `crate::time::now()` only when desktop display pacing or an
     /// active frame-report consumer needs the timestamp (avoiding extra clock reads when off).
     #[doc(hidden)] pub fn note_input_now(&mut self) {
+        #[cfg(target_os = "windows")]
+        if let Some(w) = &self.win {
+            let mut pace = w.native.settle_pace.get();
+            if pace.unchanged_cooldown_until.is_some() {
+                pace.clear_unchanged_cooldown();
+                w.native.settle_pace.set(pace);
+            }
+        }
         #[cfg(target_os = "macos")]
         let needs_pacing = self.win.as_ref().is_some_and(|w| w.native.pacing.is_some());
         #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]

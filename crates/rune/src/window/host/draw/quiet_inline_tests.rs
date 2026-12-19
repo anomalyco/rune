@@ -1,5 +1,8 @@
 use super::quiet_app::quiet_gate_runtime_eligible;
-use super::{desktop_quiet_redraw_eligible, quiet_step_passive_shape_mode, quiet_tick_eligible};
+use super::{
+    UnchangedPacing, desktop_quiet_redraw_eligible, quiet_step_passive_shape_mode,
+    quiet_tick_eligible, settle_unchanged_core, stamp_unchanged_report,
+};
 
 #[test]
 fn quiet_tick_declines_active_scroll_coasting_without_scroll_slots_and_re_admits_at_rest() {
@@ -266,4 +269,124 @@ fn quiet_step_passive_shape_mode_uses_live_only_when_draw_is_guaranteed() {
         PassiveShapeMode::Live,
         "compositor markers guarantee draw and must step in Live mode"
     );
+}
+
+#[test]
+fn stamp_unchanged_report_records_exec_path_pacing_code_and_paint_passes() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use crate::frame::encoded::FrameReports;
+    use crate::frame::stage::{FrameExecPath, FramePacingCode};
+    use crate::{Color, Env, FrameEncoded, FrameOutcome, Runtime, col, el};
+
+    let mut rt = Runtime::new(
+        (),
+        |_: &(), _| col().size(120.0, 80.0).child(el().key("box").size(40.0, 40.0).fill(Color::WHITE)),
+        (120.0, 80.0),
+        Env::new(true, 1.0),
+    );
+    let log: Rc<RefCell<Vec<FrameEncoded>>> = Rc::default();
+    let sink = Rc::clone(&log);
+    let mut reports = FrameReports::new(
+        Some(Box::new(move |f: &FrameEncoded| sink.borrow_mut().push(f.clone()))),
+        Some("main"),
+    );
+
+    rt.frame(0.0);
+    assert_eq!(rt.core().last_frame_exec_path(), FrameExecPath::Commit);
+    assert_eq!(rt.core().last_frame_paint_passes(), 1);
+    stamp_unchanged_report(&mut reports, false, false, rt.core(), FramePacingCode::UnpacedAuth);
+    reports.unchanged(None);
+
+    rt.frame(1.0 / 60.0);
+    let idle_path = rt.core().last_frame_exec_path();
+    assert_ne!(idle_path, FrameExecPath::Unknown);
+    assert_eq!(rt.core().last_frame_paint_passes(), 0);
+    stamp_unchanged_report(&mut reports, false, false, rt.core(), FramePacingCode::UnpacedDeferred);
+    reports.unchanged(None);
+
+    stamp_unchanged_report(&mut reports, false, true, rt.core(), FramePacingCode::UnpacedAuth);
+    reports.unchanged(None);
+    stamp_unchanged_report(&mut reports, true, false, rt.core(), FramePacingCode::UnpacedAuth);
+    reports.unchanged(None);
+
+    let log = log.borrow();
+    let got: Vec<_> = log
+        .iter()
+        .map(|f| (f.outcome(), f.exec_path(), f.pacing_code(), f.paint_passes()))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (FrameOutcome::Unchanged, FrameExecPath::Commit, FramePacingCode::UnpacedAuth, 1),
+            (FrameOutcome::Unchanged, idle_path, FramePacingCode::UnpacedDeferred, 0),
+            (FrameOutcome::Unchanged, FrameExecPath::LoopOnly, FramePacingCode::UnpacedAuth, 0),
+            (FrameOutcome::Unchanged, FrameExecPath::PoseOnly, FramePacingCode::UnpacedAuth, 0),
+        ]
+    );
+}
+
+#[test]
+fn settle_unchanged_core_preserves_valid_on_resting_hold_and_promotes_shown_on_stop_quiet() {
+    use crate::window::surface::{Presented, PresentedSurface};
+    use crate::{Color, Env, Runtime, col, el};
+
+    let mut rt = Runtime::new(
+        (),
+        |_: &(), _| col().size(100.0, 100.0).child(el().key("b").size(20.0, 20.0).fill(Color::WHITE)),
+        (100.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_live_visible(true);
+    rt.frame(0.0);
+    let cfg = rune_gpu::SurfaceConfiguration {
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+        format: rune_gpu::TextureFormat::Bgra8UnormSrgb,
+        width: 100,
+        height: 100,
+        present_mode: rune_gpu::PresentMode::AutoVsync,
+        desired_maximum_frame_latency: 2,
+        alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
+        view_formats: vec![],
+        color_space: Default::default(),
+    };
+    let surf = PresentedSurface { swap: 1, has_alpha: false, corners: 0.0 };
+
+    // Resting gesture hold (`idle && rests && !composed`) preserves `Presented::valid`.
+    let mut presented = None;
+    assert!(Presented::settle_with_policy(&mut presented, rt.core(), &cfg, surf, false, None, true, false, true));
+    assert!(Presented::is_valid(&presented));
+    let mut idle = true;
+    let (action, settled) = settle_unchanged_core(
+        &mut presented, &mut idle, rt.core(), false, false, None, true, false, false, false, 1, true, false, true,
+    );
+    assert_eq!(action, UnchangedPacing::KeepActive { request_immediate_redraw: false });
+    assert!(!settled && idle && Presented::is_valid(&presented));
+
+    // Active (non-idle) keep-active clears `valid` while retaining `shown`.
+    let (action, _) = settle_unchanged_core(
+        &mut presented, &mut idle, rt.core(), true, false, None, false, false, false, false, 1, true, false, true,
+    );
+    assert_eq!(action, UnchangedPacing::KeepActive { request_immediate_redraw: false });
+    assert!(!idle && !Presented::is_valid(&presented) && Presented::has_shown(&presented));
+
+    // Post-step `StopQuiet` (`quiet_tick = false`) on a resting shown frame promotes `valid` back.
+    let (action, _) = settle_unchanged_core(
+        &mut presented, &mut idle, rt.core(), false, false, None, false, false, false, false, 1, true, false, false,
+    );
+    assert_eq!(action, UnchangedPacing::StopQuiet);
+    assert!(idle && Presented::is_valid(&presented));
+
+    // Non-resting (`async_pending`) or `stale` keep-active still clears `valid`.
+    let _ = settle_unchanged_core(
+        &mut presented, &mut idle, rt.core(), false, false, None, true, false, false, true, 1, true, false, true,
+    );
+    assert!(!Presented::is_valid(&presented));
+    Presented::mark_valid(&mut presented);
+    rt.invalidate();
+    let (action, _) = settle_unchanged_core(
+        &mut presented, &mut idle, rt.core(), false, false, None, false, false, false, false, 1, true, false, false,
+    );
+    assert_eq!(action, UnchangedPacing::KeepActive { request_immediate_redraw: true });
+    assert!(!Presented::is_valid(&presented));
 }

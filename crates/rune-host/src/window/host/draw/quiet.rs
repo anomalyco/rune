@@ -257,7 +257,11 @@ impl QuietTick { #[inline] #[doc(hidden)] pub const fn is_active(self) -> bool {
     );
     if !hidden && keep_active {
         *idle_out = idle;
-        Presented::clear_valid(presented);
+        // Preserve `Presented::valid` when still resting (e.g. a gesture pacing hold) since no
+        // present ran and the front buffer matches, keeping parity with `Presented::settle_with_policy`.
+        if !(idle && rests && !composed) {
+            Presented::clear_valid(presented);
+        }
         let request_immediate_redraw =
             rt.stale() || rt.has_pending_input() || rt.keys_queued() || rt.drag_ends_pending();
         return (
@@ -281,7 +285,9 @@ impl QuietTick { #[inline] #[doc(hidden)] pub const fn is_active(self) -> bool {
             (UnchangedPacing::StopQuiet, false)
         }
     } else {
-        if !rests || composed {
+        if !hidden && rests && !composed {
+            Presented::mark_valid(presented);
+        } else if !rests || composed {
             Presented::invalidate(presented);
         }
         if !hidden {
@@ -547,6 +553,15 @@ impl WindowFrame<'_> {
         else {
             return false;
         };
+        self.check_shown_unchanged(l, renderer, self.state.quiet_tick == QuietTick::SoleVirtualFill)
+    }
+
+    pub(super) fn check_shown_unchanged(
+        &self,
+        l: &Win,
+        renderer: &crate::render::Renderer,
+        allow_sole_virtual_fill: bool,
+    ) -> bool {
         let surface = quiet_app::presented_surface(l, self.state.corners);
         if !l.surface_ok || surface.swap == 0 || self.resizing
             || (self.state.live_resize && !self.quiet_surface_matches_window(l))
@@ -580,7 +595,7 @@ impl WindowFrame<'_> {
             && !(self.host.wide_color_depth != rt.wide_color_depth()
                 && crate::window::is_wide_color_config(&l.config))
             && l.presented.as_ref().is_some_and(|p| {
-                p.unchanged_tick_surface_with(rt, &l.config, surface, self.state.quiet_tick == QuietTick::SoleVirtualFill)
+                p.unchanged_tick_surface_with(rt, &l.config, surface, allow_sole_virtual_fill)
             })
     }
 
@@ -613,6 +628,7 @@ impl WindowFrame<'_> {
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         self.host.sync_wayland_drop();
         let now = self.state.now.unwrap_or_else(crate::time::now);
+        let pacing_code = self.host.frame_reports.wanted().then(|| self.current_pacing_code());
         let (window_moving, composed, trace_frames) = (self.host.window_motion_moving(), self.host.app.compositor_draws_own(), self.host.has_trace_frames());
         let async_pending = self.host.gpu.as_ref().is_some_and(|(_, r)| r.async_pipelines_pending());
         gpu_telemetry::drain_display_link_gate_skips(self.host);
@@ -660,6 +676,12 @@ impl WindowFrame<'_> {
                 false
             }
         };
+        #[cfg(target_os = "windows")]
+        if !self.state.hidden
+            && !matches!(action, UnchangedPacing::KeepActive { request_immediate_redraw: true })
+        {
+            self.arm_win32_unchanged_cooldown(now);
+        }
         if settled_idle {
             #[cfg(target_os = "macos")]
             self.settle_drawable_count_idle();
@@ -674,6 +696,15 @@ impl WindowFrame<'_> {
             recycle_loop_patched_scratch(buf);
         }
         self.state.frame_scope.end();
+        if let Some(pacing_code) = pacing_code {
+            stamp_unchanged_report(
+                &mut self.host.frame_reports,
+                self.state.pose_plan.is_some(),
+                self.state.ran_loop_step,
+                self.host.app.rt(),
+                pacing_code,
+            );
+        }
         self.host.frame_reports.unchanged(self.state.target);
         self.host.a11y_turn.note_unchanged();
         #[cfg(target_os = "windows")]
@@ -722,6 +753,23 @@ impl WindowFrame<'_> {
         }
         crate::marks::mark_once(&FIRST_BUILD, "frame.first.build");
     }
+}
+
+/// Stamps canonical execution path, pacing code, and paint-pass count before
+/// `FrameReports::unchanged`, matching `settle_window_frame`.
+#[inline]
+#[doc(hidden)] pub fn stamp_unchanged_report(
+    reports: &mut crate::frame::encoded::FrameReports,
+    pose_only: bool,
+    ran_loop_step: bool,
+    rt: &RuntimeCore,
+    pacing_code: crate::frame::stage::FramePacingCode,
+) {
+    let (exec_path, paint_passes) =
+        super::settle::resolve_stepped_exec_telemetry(pose_only, false, ran_loop_step, rt);
+    reports.set_exec_path(exec_path);
+    reports.set_pacing_code(pacing_code);
+    reports.set_paint_passes(paint_passes);
 }
 
 /// Selects `PassiveShapeMode::Live` strictly when `WindowFrame::check_unchanged` is already

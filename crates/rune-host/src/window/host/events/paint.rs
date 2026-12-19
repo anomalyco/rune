@@ -202,7 +202,15 @@ impl Host {
         self.sync_windows_input_pane_focus();
         #[cfg(target_os = "windows")]
         if dm_keep_polling && let Some(l) = &self.win && !l.waits_for_slot() && !l.paced() {
-            l.request_redraw();
+            let mut pace = l.native.settle_pace.get();
+            let had = pace.unchanged_cooldown_until.is_some();
+            let deferred = had && pace.defer_unchanged_cooldown(crate::time::now());
+            if had {
+                l.native.settle_pace.set(pace);
+            }
+            if !deferred {
+                l.request_redraw();
+            }
         }
         // What asked for a frame while it painted waits for the turn's end.
         #[cfg(not(target_os = "macos"))]
