@@ -646,6 +646,122 @@ pub(super) struct ResolvedGpos {
     pub(super) has_any_kern: bool,
 }
 
+/// Appends sorted active `GSUB` and `GPOS` lookup indices that can affect a single-glyph probe
+/// (separated by `u16::MAX`), returning `Some(())` on valid tables. Excludes `EmptyExtension`,
+/// `GSUB` `Ligature` lookups whose ligatures all have at least one extra component (`>= 2`
+/// glyphs total), and multi-glyph `GPOS` (`Pair`, `Cursive`, `MarkTo*`) lookups.
+pub(super) fn collect_single_glyph_lookups(
+    gsub: Option<&Gsub<'_>>,
+    gsub_active: &[u16],
+    gpos: Option<&Gpos<'_>>,
+    gpos_active: &[u16],
+    out: &mut Vec<u16>,
+) -> Option<()> {
+    out.clear();
+    if let Some(gs) = gsub && !gsub_active.is_empty() {
+        let lookups = gs.lookup_list().ok()?;
+        for &idx in gsub_active {
+            let lookup = lookups.get(usize::from(idx)).ok()?;
+            match lookup.subtables().ok()? {
+                SubstitutionSubtables::EmptyExtension => {}
+                SubstitutionSubtables::Ligature(subs) => {
+                    let mut has_unary = false;
+                    'subs: for sub in subs.iter() {
+                        for lset in sub.ok()?.ligature_sets().iter() {
+                            for lig in lset.ok()?.ligatures().iter() {
+                                if lig.ok()?.component_glyph_ids().is_empty() {
+                                    has_unary = true;
+                                    break 'subs;
+                                }
+                            }
+                        }
+                    }
+                    if has_unary {
+                        out.push(idx);
+                    }
+                }
+                _ => out.push(idx),
+            }
+        }
+    }
+    // Valid OpenType lookup indices are strictly `< u16::MAX` (`lookupCount: u16`), so `u16::MAX`
+    // is a disjoint separator between GSUB and GPOS index lists.
+    out.push(u16::MAX);
+    if let Some(gp) = gpos && !gpos_active.is_empty() {
+        let lookups = gp.lookup_list().ok()?;
+        for &idx in gpos_active {
+            let lookup = lookups.get(usize::from(idx)).ok()?;
+            match lookup.subtables().ok()? {
+                PositionSubtables::Single(_)
+                | PositionSubtables::Contextual(_)
+                | PositionSubtables::ChainContextual(_) => out.push(idx),
+                _ => {}
+            }
+        }
+    }
+    Some(())
+}
+
+/// Returns the mask of audited bytes whose single-glyph `slot_gid` is touched by any active
+/// `SinglePos`, `Contextual`, or `ChainContextual` `GPOS` subtable (so a cached probe must
+/// re-shape those slots when variation coordinates change).
+pub(super) fn probe_gpos_reprobe_mask(
+    gpos: &Gpos<'_>,
+    active: &[u16],
+    slot_gid: &[GlyphId; TOTAL_SLOTS],
+) -> Option<u128> {
+    if active.is_empty() {
+        return Some(0);
+    }
+    let lookups = gpos.lookup_list().ok()?;
+    let sets: [[GlyphId; 1]; TOTAL_SLOTS] = std::array::from_fn(|s| [slot_gid[s]]);
+    let gidx = GlyphIndex::from_sets(&sets, slot_to_byte);
+    let mut mask = 0_u128;
+    for &idx in active {
+        let lookup = lookups.get(usize::from(idx)).ok()?;
+        match lookup.subtables().ok()? {
+            PositionSubtables::Single(subs) => {
+                for sub in subs.iter() {
+                    let sub = sub.ok()?;
+                    for (s, &g) in slot_gid.iter().enumerate() {
+                        if sub.get(g).ok()?.is_some() {
+                            mask |= 1_u128 << slot_to_byte(s);
+                        }
+                    }
+                }
+            }
+            PositionSubtables::Contextual(subs) => {
+                for sub in subs.iter() {
+                    let cov = match sub.ok()? {
+                        SequenceContext::Format1(f) => f.coverage(),
+                        SequenceContext::Format2(f) => f.coverage(),
+                        SequenceContext::Format3(f) => match f.coverages().iter().next() {
+                            Some(c) => c.ok()?,
+                            None => continue,
+                        },
+                    };
+                    mask |= gidx.covered_mask(&cov, ALL_AUDITED_MASK);
+                }
+            }
+            PositionSubtables::ChainContextual(subs) => {
+                for sub in subs.iter() {
+                    let cov = match sub.ok()? {
+                        ChainedSequenceContext::Format1(f) => f.coverage(),
+                        ChainedSequenceContext::Format2(f) => f.coverage(),
+                        ChainedSequenceContext::Format3(f) => match f.input_coverages().iter().next() {
+                            Some(c) => c.ok()?,
+                            None => continue,
+                        },
+                    };
+                    mask |= gidx.covered_mask(&cov, ALL_AUDITED_MASK);
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(mask)
+}
+
 pub(super) fn resolve_gpos_active(
     gpos: &Gpos<'_>,
     active_tags: &[Tag],

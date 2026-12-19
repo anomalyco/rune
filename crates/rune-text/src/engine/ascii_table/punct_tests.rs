@@ -757,6 +757,8 @@ fn cached_face_audit_matches_uncached_across_weights_and_features() {
             assert_eq!(c.fallback_next_mask, u.fallback_next_mask);
             assert_eq!(c.segment_guard(), u.segment_guard());
             assert_eq!(c.segment_pad, u.segment_pad);
+            assert_eq!(c.glyph_id, u.glyph_id, "glyph_id mismatch wght={wght}");
+            assert_eq!(c.base_x_advance, u.base_x_advance, "base_x_advance mismatch wght={wght}");
             assert_eq!(c.heap_bytes(), u.heap_bytes());
             for s1 in 0..super::ASCII_COUNT {
                 assert_eq!(c.kern_row(s1), u.kern_row(s1), "kern_row mismatch wght={wght} s1={s1}");
@@ -765,6 +767,7 @@ fn cached_face_audit_matches_uncached_across_weights_and_features() {
     }
     assert!(cache.gsub_hits >= 15, "expected GSUB cache hits across weights, got {}", cache.gsub_hits);
     assert!(cache.gpos_hits >= 15, "expected GPOS cache hits across weights/features, got {}", cache.gpos_hits);
+    assert!(cache.probe_hits >= 15, "expected probe cache hits across weights/features, got {}", cache.probe_hits);
     assert!(cache.heap_bytes() > 0);
     assert!(cache.take_dirty());
     cache.clear();

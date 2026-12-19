@@ -166,6 +166,15 @@ impl<'a> Gpos<'a> {
                 pos += 1;
                 continue;
             }
+            if glyphs.len() < 2
+                && matches!(
+                    header.lookup_type,
+                    GPOS_PAIR | GPOS_CURSIVE | GPOS_MARK_TO_BASE | GPOS_MARK_TO_LIG | GPOS_MARK_TO_MARK
+                )
+            {
+                *budget = budget.saturating_sub(header.subtable_count as usize);
+                return;
+            }
             // Per-syllable matching applies only to GSUB (matches HarfBuzz); allow cross-syllable GPOS.
             let filter = ContextFilter {
                 mask: lookup_mask,
@@ -229,6 +238,8 @@ impl<'a> Gpos<'a> {
             };
             let next = match kind {
                 GPOS_SINGLE => apply_single(sub, pos, ivs, coords, glyphs),
+                GPOS_PAIR | GPOS_CURSIVE | GPOS_MARK_TO_BASE | GPOS_MARK_TO_LIG | GPOS_MARK_TO_MARK
+                    if glyphs.len() < 2 => None,
                 GPOS_PAIR => apply_pair(sub, pos, limit, filter.feat_mask, gdef, header, ivs, coords, glyphs),
                 GPOS_CURSIVE => apply_cursive(
                     sub,
