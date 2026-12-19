@@ -58,6 +58,9 @@ mod prewarm_tests;
 #[cfg(test)]
 #[path = "render/residency_tests.rs"]
 mod residency_tests;
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "cpu-boot", feature = "uber-shaders", feature = "layer-effects", feature = "icons"))]
+#[path = "render/spatial_node_tests.rs"]
+mod spatial_node_tests;
 #[cfg(test)]
 #[path = "render/test_suites.rs"]
 pub(crate) mod test_suites;

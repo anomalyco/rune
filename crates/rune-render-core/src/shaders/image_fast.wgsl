@@ -19,7 +19,20 @@ struct Globals {
 @group(0) @binding(3) var<uniform> projection: vec4<f32>;
 @group(0) @binding(4) var image_sampler: sampler;
 // Plain `Rgba8Unorm` alias of the image atlas (sRGB-encoded bytes; active when `g.pad.x > 0.5`).
+struct SpatialNode {
+    offset: vec2<f32>,
+    opacity: f32,
+    sp_meta: u32,
+    clip: vec4<f32>,
+    fade: vec4<u32>,
+};
+
+struct SpatialTable {
+    nodes: array<SpatialNode, 256>,
+};
+
 @group(0) @binding(6) var images_plain: texture_2d<f32>;
+@group(0) @binding(7) var<uniform> spatial: SpatialTable;
 
 struct In {
     @builtin(vertex_index) vi: u32,
@@ -48,6 +61,7 @@ struct Out {
     // `.x` = `fill.a` (opacity), `.y` = `1.0` when `fade.w != 0u` (rounded clip active),
     // `.z` = `1.0` when `IMAGE_FLAG_OPAQUE` (bit 128) is set on `params.z`.
     @location(6) @interpolate(flat) img_meta: vec3<f32>,
+    @location(7) @interpolate(flat) spatial_id: u32,
 };
 
 fn unpack_clip_radii_pos(w: u32) -> vec4<f32> {
@@ -83,7 +97,36 @@ fn vs(i: In) -> Out {
             }
         }
     }
-    let screen = select(lo, hi, corner > vec2<f32>(0.5));
+    let pb = bitcast<u32>(i.params.y);
+    let has_sp = (pb & 0xFFF00000u) == 0x4B200000u && (pb & 0x000FFFF0u) != 0u;
+    let raw_sid = (pb >> 4u) & 0xFFFFu;
+    let sid = select(0u, raw_sid, has_sp && raw_sid < 256u);
+    var sp_off = vec2<f32>(0.0);
+    if (sid != 0u) {
+        let sn = spatial.nodes[sid];
+        sp_off = sn.offset;
+        if (!(sn.opacity > 0.0)) {
+            hi = lo;
+        } else if (quad_finite) {
+            let sn_clip_finite = all((bitcast<vec4<u32>>(sn.clip) & vec4<u32>(0x7F800000u)) < vec4<u32>(0x71000000u));
+            let sp_off_finite = all((bitcast<vec2<u32>>(sp_off) & vec2<u32>(0x7F800000u)) < vec2<u32>(0x71000000u));
+            if (sn_clip_finite && sp_off_finite) {
+                if (sn.clip.z <= sn.clip.x || sn.clip.w <= sn.clip.y) {
+                    hi = lo;
+                } else {
+                    lo = max(lo, sn.clip.xy - sp_off - vec2<f32>(1.0));
+                    hi = min(hi, sn.clip.zw - sp_off + vec2<f32>(1.0));
+                    if (hi.x <= lo.x || hi.y <= lo.y) {
+                        hi = lo;
+                    }
+                }
+            }
+        }
+    }
+    var screen = select(lo, hi, corner > vec2<f32>(0.5));
+    if (sid != 0u) {
+        screen = screen + sp_off;
+    }
     let size_px = select(g.viewport, projection.zw, projection.z > 0.0);
     let local = screen - projection.xy;
 
@@ -112,6 +155,7 @@ fn vs(i: In) -> Out {
     o.clip = i.clip;
     o.clip_radii = clip_r;
     o.img_meta = vec3<f32>(i.fill.a, has_clip_r, is_opaque);
+    o.spatial_id = sid;
     return o;
 }
 
@@ -154,7 +198,25 @@ fn image_texel_srgb(t: vec2<i32>) -> vec4<f32> {
 
 @fragment
 fn fs(i: Out) -> @location(0) vec4<f32> {
-    let screen = i.pos.xy + projection.xy;
+    let screen_win = i.pos.xy + projection.xy;
+    var screen = screen_win;
+    var spatial_a = 1.0;
+    if (i.spatial_id != 0u) {
+        let sn = spatial.nodes[min(i.spatial_id, 255u)];
+        spatial_a = sn.opacity;
+        if (!(spatial_a > 0.0) || !(sn.clip.z > sn.clip.x && sn.clip.w > sn.clip.y)) {
+            return vec4<f32>(0.0);
+        }
+        let sh = vec4<f32>(screen_win - sn.clip.xy, sn.clip.zw - screen_win);
+        spatial_a *= clamp(sh.x + 0.5, 0.0, 1.0)
+            * clamp(sh.y + 0.5, 0.0, 1.0)
+            * clamp(sh.z + 0.5, 0.0, 1.0)
+            * clamp(sh.w + 0.5, 0.0, 1.0);
+        if (!(spatial_a > 0.0)) {
+            return vec4<f32>(0.0);
+        }
+        screen = screen_win - sn.offset;
+    }
     let d = sd_rounded_clamped(screen - (i.rect_half.xy + i.rect_half.zw), i.rect_half.zw, i.radii);
     let cov = clamp(0.5 - d, 0.0, 1.0);
     if (cov <= 0.0 || !(i.clip.z > i.clip.x && i.clip.w > i.clip.y)) {
@@ -198,5 +260,5 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
         let sample_uv = clamp(i.uv_xform.xy + uv_pos, i.uv_bounds.xy, i.uv_bounds.zw) / tex_dim;
         col = textureSampleLevel(images, image_sampler, sample_uv, 0.0);
     }
-    return (col * (i.img_meta.x * cov)) * alpha;
+    return ((col * (i.img_meta.x * cov)) * alpha) * spatial_a;
 }

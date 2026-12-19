@@ -115,12 +115,12 @@ mod flat_core_stub {
     );
 
     pub(crate) const RECT_FAST: &str = lean_native_select!(
-        lean => "b3:591be0db217dfe18a0ef550ffd96ac60d251fa4202b8ab960d8d5046d11a3875",
+        lean => "b3:918dde35e272d0ee9c784099c6c1c2c7d15ec29fe5fdfe1342cad049bdc504ff",
         full => include_str!("shaders/rect_fast.wgsl"),
     );
 
     pub(crate) const GLYPH_COMPACT_UNFADED: &str = lean_native_select!(
-        lean => "b3:974b1b252772c7c72398eb3559b45e686163064b178cfa2768a913a261224f00",
+        lean => "b3:a489e435363cf745a1a58b57501fb7971367023261e4af170df150154ae7f676",
         full => include_str!("shaders/glyph_compact_unfaded.wgsl"),
     );
 

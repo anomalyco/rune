@@ -20,8 +20,21 @@ struct Globals {
 // absolute and change only the final projection, including GPU-spring translations.
 @group(0) @binding(3) var<uniform> projection: vec4<f32>;
 @group(0) @binding(4) var image_sampler: sampler;
+struct SpatialNode {
+    offset: vec2<f32>,
+    opacity: f32,
+    sp_meta: u32,
+    clip: vec4<f32>,
+    fade: vec4<u32>,
+};
+
+struct SpatialTable {
+    nodes: array<SpatialNode, 256>,
+};
+
 // Plain `Rgba8Unorm` alias of the image atlas (sRGB-encoded bytes; active when `g.pad.x > 0.5`).
 @group(0) @binding(6) var images_plain: texture_2d<f32>;
+@group(0) @binding(7) var<uniform> spatial: SpatialTable;
 
 struct In {
     @builtin(vertex_index) vi: u32,
@@ -46,6 +59,7 @@ struct Out {
     @location(6) @interpolate(flat) uv: vec4<f32>,
     @location(7) @interpolate(flat) clip: vec4<f32>,
     @location(8) @interpolate(flat) fade: vec4<u32>,
+    @location(9) @interpolate(flat) spatial_id: u32,
 };
 
 // Layer composites use `vs` even with GPU springs: the layer's contents already sampled the
@@ -57,7 +71,11 @@ fn vs(i: In) -> Out {
 
 fn base_vs(i: In) -> Out {
     let corner = vec2<f32>(f32(i.vi & 1u), f32(i.vi >> 1u));
-    let kind = i.params.y;
+    let pb = bitcast<u32>(i.params.y);
+    let has_sp = (pb & 0xFFF00000u) == 0x4B200000u && (pb & 0x000FFFF0u) != 0u;
+    let raw_sid = (pb >> 4u) & 0xFFFFu;
+    let sid = select(0u, raw_sid, has_sp && raw_sid < 256u);
+    let kind = select(i.params.y, f32(pb & 0xFu), has_sp);
     var grow = 1.0 + i.params.z * 2.0;
     if (kind > 0.5 && kind < 1.5) {
         grow = i.params.z * 3.0 + 1.0;
@@ -96,6 +114,28 @@ fn base_vs(i: In) -> Out {
             }
         }
     }
+    var sp_off = vec2<f32>(0.0);
+    if (sid != 0u) {
+        let sn = spatial.nodes[sid];
+        sp_off = sn.offset;
+        if (!(sn.opacity > 0.0)) {
+            hi = lo;
+        } else if (!rotated_quad && quad_finite) {
+            let sn_clip_finite = all((bitcast<vec4<u32>>(sn.clip) & vec4<u32>(0x7F800000u)) < vec4<u32>(0x71000000u));
+            let sp_off_finite = all((bitcast<vec2<u32>>(sp_off) & vec2<u32>(0x7F800000u)) < vec2<u32>(0x71000000u));
+            if (sn_clip_finite && sp_off_finite) {
+                if (sn.clip.z <= sn.clip.x || sn.clip.w <= sn.clip.y) {
+                    hi = lo;
+                } else {
+                    lo = max(lo, sn.clip.xy - sp_off - vec2<f32>(1.0));
+                    hi = min(hi, sn.clip.zw - sp_off + vec2<f32>(1.0));
+                    if (hi.x <= lo.x || hi.y <= lo.y) {
+                        hi = lo;
+                    }
+                }
+            }
+        }
+    }
     let p = select(lo, hi, corner > vec2<f32>(0.5));
     var screen = p;
     // Icon loops rotate the quad, not its atlas allocation. Local p still samples the glyph.
@@ -113,6 +153,9 @@ fn base_vs(i: In) -> Out {
         let s = sin(i.border.y);
         screen = i.border.zw + vec2<f32>(c * q.x - s * q.y, s * q.x + c * q.y);
     }
+    if (sid != 0u) {
+        screen = screen + sp_off;
+    }
     var o: Out;
     let size_px = select(g.viewport, projection.zw, projection.z > 0.0);
     let local = screen - projection.xy;
@@ -122,10 +165,11 @@ fn base_vs(i: In) -> Out {
     o.radii = i.radii;
     o.fill = i.fill;
     o.border = i.border;
-    o.params = i.params;
+    o.params = vec4<f32>(i.params.x, kind, i.params.z, i.params.w);
     o.uv = i.uv;
     o.clip = i.clip;
     o.fade = i.fade;
+    o.spatial_id = sid;
     return o;
 }
 
@@ -480,6 +524,39 @@ fn layer_texel(t: vec2<i32>, size: vec2<f32>, clamp_unit: bool) -> vec4<f32> {
 // The kind of shape a fragment draws: the instance's, or, in a pipeline built for one kind (render/variant.rs
 // `pinned_wgsl`), that kind, fixed when the shader compiles, so the compiler drops every other kind's code
 // and a fragment no longer pays for shapes it isn't. -1 is the shader every kind can draw with.
+fn eval_spatial(sid: u32, screen_win: vec2<f32>) -> vec3<f32> {
+    var cur = min(sid, 255u);
+    let sn0 = spatial.nodes[cur];
+    let sp_off = sn0.offset;
+    var spatial_a = sn0.opacity;
+    if (!(spatial_a > 0.0)) {
+        return vec3<f32>(sp_off, 0.0);
+    }
+    for (var depth = 0u; depth < 4u; depth = depth + 1u) {
+        let sn = spatial.nodes[cur];
+        if ((sn.sp_meta & 3u) != 0u || (sn.fade.x | sn.fade.y | sn.fade.z | sn.fade.w) != 0u) {
+            spatial_a *= clip_alpha_stops(screen_win, sn.clip, sn.fade, g.flags.zw);
+        } else if (sn.clip.z > sn.clip.x && sn.clip.w > sn.clip.y) {
+            let hard = vec4<f32>(screen_win - sn.clip.xy, sn.clip.zw - screen_win);
+            spatial_a *= clamp(hard.x + 0.5, 0.0, 1.0)
+                * clamp(hard.y + 0.5, 0.0, 1.0)
+                * clamp(hard.z + 0.5, 0.0, 1.0)
+                * clamp(hard.w + 0.5, 0.0, 1.0);
+        } else {
+            return vec3<f32>(sp_off, 0.0);
+        }
+        if (!(spatial_a > 0.0)) {
+            return vec3<f32>(sp_off, 0.0);
+        }
+        let parent = (sn.sp_meta >> 8u) & 0xFFu;
+        if (parent == 0u) {
+            break;
+        }
+        cur = parent;
+    }
+    return vec3<f32>(sp_off, spatial_a);
+}
+
 const PINNED_KIND: f32 = -1.0;
 
 fn fragment_kind(i: Out) -> f32 {
@@ -492,7 +569,17 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
     if (fragment_kind(i) == 8.0) {
         // Filters consume unmasked source pixels. Decode the same packed clip as primitives
         // only here, on the completed layer, including the radius in word 3.
-        let screen = i.pos.xy + projection.xy;
+        let screen_win = i.pos.xy + projection.xy;
+        var screen = screen_win;
+        var spatial_a = 1.0;
+        if (i.spatial_id != 0u) {
+            let sp = eval_spatial(i.spatial_id, screen_win);
+            spatial_a = sp.z;
+            if (!(spatial_a > 0.0)) {
+                return vec4<f32>(0.0);
+            }
+            screen = screen_win - sp.xy;
+        }
         var p = screen - i.rect.xy;
         // Float intermediates accumulate One/One without saturation. Saturate each texel before
         // bilinear filtering and before applying this scope's opacity so resampling and nesting
@@ -526,14 +613,24 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
         } else {
             color = layer_load(vec2<i32>(floor(p)), additive);
         }
-        return color * i.fill.a * clip_alpha_stops(screen, i.clip, i.fade, g.flags.zw) * hole_alpha(screen, i.radii);
+        return color * i.fill.a * clip_alpha_stops(screen, i.clip, i.fade, g.flags.zw) * hole_alpha(screen, i.radii) * spatial_a;
     }
     let kind = fragment_kind(i);
     if (kind > 11.5) { discard; }
     // Fragment position is the rasterizer's exact pixel centre; interpolated `i.p` drifts by
     // subpixel ULPs on D3D12, turning exact 1.0 edge coverage into 1.0 - eps (which drops to
     // 1 - 1/2048 in Rgba16Float layer targets). Only rotated glyphs need interpolated `i.p`.
-    let screen = i.pos.xy + projection.xy;
+    let screen_win = i.pos.xy + projection.xy;
+    var screen = screen_win;
+    var spatial_a = 1.0;
+    if (i.spatial_id != 0u) {
+        let sp = eval_spatial(i.spatial_id, screen_win);
+        spatial_a = sp.z;
+        if (!(spatial_a > 0.0)) {
+            return vec4<f32>(0.0);
+        }
+        screen = screen_win - sp.xy;
+    }
     let half = i.rect.zw * 0.5;
     let center = i.rect.xy + half;
     var col = vec4<f32>(0.0);
@@ -771,7 +868,7 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
             col = i.fill * pow(cov, i.params.w);
         }
     }
-    let source = col * clip_alpha_stops(screen, i.clip, i.fade, g.flags.zw);
+    let source = col * clip_alpha_stops(screen, i.clip, i.fade, g.flags.zw) * spatial_a;
     // On a direct byte surface cpu_boot::blend converts the source *after* mask gamma,
     // colour, shape coverage and clipping. The mask texel itself isn't the blend source.
     let flat_fill = kind == 0.0 && i.params.x == 0.0 && i.fill.a > 0.0 && i.fill.a < 1.0;

@@ -78,6 +78,7 @@ struct CacheFlags {
     smoothing: Option<FontSmoothing>,
     fade_stops: [u32; 2],
     dither: bool,
+    spatial_hash: u64,
 }
 
 impl CacheFlags {
@@ -88,6 +89,7 @@ impl CacheFlags {
             smoothing: scene.smoothing,
             fade_stops: [scene.fade_stops[0].to_bits(), scene.fade_stops[1].to_bits()],
             dither: scene.dither,
+            spatial_hash: crate::hash_spatial_nodes(scene.spatial_nodes),
         }
     }
 }
@@ -502,7 +504,19 @@ fn eligible_key(scene: &Scene<'_>, l: &Layer) -> Option<CacheKey> {
         return None;
     }
     let key = l.cache?;
-    let r = scene.instances[l.begin as usize].rect;
+    let begin = &scene.instances[l.begin as usize];
+    if begin.spatial_id() != 0 {
+        return None;
+    }
+    if scene.has_active_spatial_nodes()
+        && scene
+            .instances
+            .get(l.begin as usize + 1..l.end as usize)
+            .is_some_and(|inner| inner.iter().any(|c| c.spatial_id() != 0))
+    {
+        return None;
+    }
+    let r = begin.rect;
     if !r.iter().all(|v| v.is_finite()) || r[2] <= 0.0 || r[3] <= 0.0 {
         return None;
     }

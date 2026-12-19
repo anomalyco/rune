@@ -90,10 +90,11 @@ impl Renderer {
             mapped_at_creation: true,
         });
         if let Ok(mut range) = spatial_raw.slice(..).get_mapped_range_mut() {
-            range.slice(..).fill(0);
-            range
-                .slice(0..std::mem::size_of::<SpatialNode>())
-                .copy_from_slice(bytemuck::bytes_of(&SpatialNode::IDENTITY));
+            let id_bytes = bytemuck::bytes_of(&SpatialNode::IDENTITY);
+            let stride = std::mem::size_of::<SpatialNode>();
+            for off in (0..SPATIAL_TABLE_BYTES).step_by(stride) {
+                range.slice(off..off + stride).copy_from_slice(id_bytes);
+            }
         }
         spatial_raw.unmap();
         let spatial_buf = rune_staging::OwnedBuffer::from(spatial_raw);

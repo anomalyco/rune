@@ -32,6 +32,19 @@ struct CompactStyleBlock {
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var atlas: texture_2d<f32>;
 @group(0) @binding(3) var<uniform> projection: vec4<f32>;
+struct SpatialNode {
+    offset: vec2<f32>,
+    opacity: f32,
+    sp_meta: u32,
+    clip: vec4<f32>,
+    fade: vec4<u32>,
+};
+
+struct SpatialTable {
+    nodes: array<SpatialNode, 256>,
+};
+
+@group(0) @binding(7) var<uniform> spatial: SpatialTable;
 @group(1) @binding(0) var<uniform> style_block: CompactStyleBlock;
 
 struct In {
@@ -49,11 +62,15 @@ struct Out {
     @location(2) @interpolate(flat) clip: vec4<f32>,
     @location(3) @interpolate(flat) gamma: f32,
     @location(4) @interpolate(flat) fade: vec4<u32>,
+    @location(5) @interpolate(flat) spatial_id: u32,
 };
 
 @vertex
 fn vs_glyph_compact(i: In) -> Out {
-    let style = style_block.styles[min(i.style_index, 63u)];
+    let style_idx = i.style_index & 0xFFu;
+    let raw_sid = (i.style_index >> 8u) & 0xFFFFu;
+    let sid = select(0u, raw_sid, raw_sid < 256u);
+    let style = style_block.styles[min(style_idx, 63u)];
     let corner = vec2<f32>(f32(i.vi & 1u), f32(i.vi >> 1u));
     var lo = i.rect.xy;
     var hi = lo + i.rect.zw;
@@ -71,7 +88,32 @@ fn vs_glyph_compact(i: In) -> Out {
             }
         }
     }
-    let screen = select(lo, hi, corner > vec2<f32>(0.5));
+    var sp_off = vec2<f32>(0.0);
+    if (sid != 0u) {
+        let sn = spatial.nodes[sid];
+        sp_off = sn.offset;
+        if (!(sn.opacity > 0.0)) {
+            hi = lo;
+        } else if (quad_finite) {
+            let sn_clip_finite = all((bitcast<vec4<u32>>(sn.clip) & vec4<u32>(0x7F800000u)) < vec4<u32>(0x71000000u));
+            let sp_off_finite = all((bitcast<vec2<u32>>(sp_off) & vec2<u32>(0x7F800000u)) < vec2<u32>(0x71000000u));
+            if (sn_clip_finite && sp_off_finite) {
+                if (sn.clip.z <= sn.clip.x || sn.clip.w <= sn.clip.y) {
+                    hi = lo;
+                } else {
+                    lo = max(lo, sn.clip.xy - sp_off - vec2<f32>(1.0));
+                    hi = min(hi, sn.clip.zw - sp_off + vec2<f32>(1.0));
+                    if (hi.x <= lo.x || hi.y <= lo.y) {
+                        hi = lo;
+                    }
+                }
+            }
+        }
+    }
+    var screen = select(lo, hi, corner > vec2<f32>(0.5));
+    if (sid != 0u) {
+        screen = screen + sp_off;
+    }
     let size_px = select(g.viewport, projection.zw, projection.z > 0.0);
     let local = screen - projection.xy;
 
@@ -82,7 +124,41 @@ fn vs_glyph_compact(i: In) -> Out {
     o.clip = style.clip;
     o.gamma = style.gamma_and_pad.x;
     o.fade = style.fade;
+    o.spatial_id = sid;
     return o;
+}
+
+fn eval_spatial(sid: u32, screen_win: vec2<f32>) -> vec3<f32> {
+    var cur = min(sid, 255u);
+    let sn0 = spatial.nodes[cur];
+    let sp_off = sn0.offset;
+    var spatial_a = sn0.opacity;
+    if (!(spatial_a > 0.0)) {
+        return vec3<f32>(sp_off, 0.0);
+    }
+    for (var depth = 0u; depth < 4u; depth = depth + 1u) {
+        let sn = spatial.nodes[cur];
+        if ((sn.sp_meta & 3u) != 0u || (sn.fade.x | sn.fade.y | sn.fade.z | sn.fade.w) != 0u) {
+            spatial_a *= clip_alpha_stops(screen_win, sn.clip, sn.fade, g.flags.zw);
+        } else if (sn.clip.z > sn.clip.x && sn.clip.w > sn.clip.y) {
+            let hard = vec4<f32>(screen_win - sn.clip.xy, sn.clip.zw - screen_win);
+            spatial_a *= clamp(hard.x + 0.5, 0.0, 1.0)
+                * clamp(hard.y + 0.5, 0.0, 1.0)
+                * clamp(hard.z + 0.5, 0.0, 1.0)
+                * clamp(hard.w + 0.5, 0.0, 1.0);
+        } else {
+            return vec3<f32>(sp_off, 0.0);
+        }
+        if (!(spatial_a > 0.0)) {
+            return vec3<f32>(sp_off, 0.0);
+        }
+        let parent = (sn.sp_meta >> 8u) & 0xFFu;
+        if (parent == 0u) {
+            break;
+        }
+        cur = parent;
+    }
+    return vec3<f32>(sp_off, spatial_a);
 }
 
 fn compact_clip_alpha(screen: vec2<f32>, clip: vec4<f32>, fade: vec4<u32>) -> f32 {
@@ -101,7 +177,17 @@ fn compact_clip_alpha(screen: vec2<f32>, clip: vec4<f32>, fade: vec4<u32>) -> f3
 
 @fragment
 fn fs_glyph_compact(i: Out) -> @location(0) vec4<f32> {
-    let screen = i.pos.xy + projection.xy;
+    let screen_win = i.pos.xy + projection.xy;
+    var screen = screen_win;
+    var spatial_a = 1.0;
+    if (i.spatial_id != 0u) {
+        let sp = eval_spatial(i.spatial_id, screen_win);
+        spatial_a = sp.z;
+        if (!(spatial_a > 0.0)) {
+            return vec4<f32>(0.0);
+        }
+        screen = screen_win - sp.xy;
+    }
     let texel = vec2<i32>(i.rect_uv.zw + floor(screen - i.rect_uv.xy));
     let cov = textureLoad(atlas, texel, 0).r;
     var cov_g = cov;
@@ -109,7 +195,7 @@ fn fs_glyph_compact(i: Out) -> @location(0) vec4<f32> {
         cov_g = pow(cov, i.gamma);
     }
     let col = i.fill * cov_g;
-    let source = col * compact_clip_alpha(screen, i.clip, i.fade);
+    let source = col * compact_clip_alpha(screen, i.clip, i.fade) * spatial_a;
     if (g.flags.y > 0.5 && projection.z == 0.0) {
         return round(clamp(source, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0) / 255.0;
     }
@@ -120,7 +206,17 @@ fn fs_glyph_compact(i: Out) -> @location(0) vec4<f32> {
 // non-LCD target (for example after `set_format` or `add_format` without an intervening `prepare`).
 @fragment
 fn fs_glyph_compact_lcd_gray(i: Out) -> @location(0) vec4<f32> {
-    let screen = i.pos.xy + projection.xy;
+    let screen_win = i.pos.xy + projection.xy;
+    var screen = screen_win;
+    var spatial_a = 1.0;
+    if (i.spatial_id != 0u) {
+        let sp = eval_spatial(i.spatial_id, screen_win);
+        spatial_a = sp.z;
+        if (!(spatial_a > 0.0)) {
+            return vec4<f32>(0.0);
+        }
+        screen = screen_win - sp.xy;
+    }
     let p = floor(screen - i.rect_uv.xy);
     let t = vec2<i32>(i.rect_uv.zw) + vec2<i32>(i32(p.x) * 3, i32(p.y));
     let c = vec3<f32>(
@@ -133,5 +229,5 @@ fn fs_glyph_compact_lcd_gray(i: Out) -> @location(0) vec4<f32> {
     if (i.gamma != 1.0) {
         cov_g = pow(cov, i.gamma);
     }
-    return (i.fill * cov_g) * compact_clip_alpha(screen, i.clip, i.fade);
+    return (i.fill * cov_g) * compact_clip_alpha(screen, i.clip, i.fade) * spatial_a;
 }

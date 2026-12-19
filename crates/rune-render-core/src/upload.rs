@@ -23,6 +23,7 @@ pub mod occlude;
 mod page_ring;
 mod pages;
 pub mod prefix;
+mod spatial;
 mod state;
 pub mod surfaces;
 #[cfg(not(target_arch = "wasm32"))]
@@ -52,6 +53,7 @@ pub use hooks::{register_block_image, register_image_upload};
 pub use image_fast::is_unit_aligned_image;
 pub use occlude::occluder_opaque_box_max_area;
 pub use prefix::{UploadCleanSpan, UploadPrefixProof, UploadPrefixRejectReasons, UploadPrefixStats};
+pub(crate) use spatial::SpatialUploadState;
 pub(crate) use state::UPLOADS_GAUGE;
 pub use state::Uploads;
 pub(crate) use write::{ZERO_PROJECTION, globals_fallback_offset};
@@ -707,6 +709,7 @@ impl Renderer {
         self.sync_damage_loop_units_after_prepare(self.uploads.patched);
         // Geometry uploads must preserve a presentation timestamp already latched this frame.
         self.write_globals_if_needed(device, &staging, viewport, mode, byte_source);
+        self.flush_spatial_if_needed(&staging);
         self.count = instances.len() as u32;
         self.ground = draw::ground::ground_of(instances.first(), viewport, self.srgb_blend);
         {

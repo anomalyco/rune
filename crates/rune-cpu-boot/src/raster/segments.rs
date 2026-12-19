@@ -258,6 +258,7 @@ impl Painter<'_, '_> {
         // Fast single-segment path when no later occluder overlaps and a non-rounded clip is
         // either completely whole or completely inside a vertical fade band across `r[1]..r[3]`.
         if active.is_empty()
+            && !clip.has_spatial()
             && clip.radii.is_none()
             && clip.rect[2] > clip.rect[0]
             && clip.rect[3] > clip.rect[1]

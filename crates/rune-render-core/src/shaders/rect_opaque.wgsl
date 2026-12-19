@@ -15,12 +15,26 @@ struct Globals {
 };
 
 @group(0) @binding(0) var<uniform> g: Globals;
+struct SpatialNode {
+    offset: vec2<f32>,
+    opacity: f32,
+    sp_meta: u32,
+    clip: vec4<f32>,
+    fade: vec4<u32>,
+};
+
+struct SpatialTable {
+    nodes: array<SpatialNode, 256>,
+};
+
 @group(0) @binding(3) var<uniform> projection: vec4<f32>;
+@group(0) @binding(7) var<uniform> spatial: SpatialTable;
 
 struct In {
     @builtin(vertex_index) vi: u32,
     @location(0) rect: vec4<f32>,
     @location(2) fill: vec4<f32>,
+    @location(4) params: vec4<f32>,
     @location(6) clip: vec4<f32>,
 };
 
@@ -33,11 +47,22 @@ struct Out {
 fn vs(i: In) -> Out {
     let corner = vec2<f32>(f32(i.vi & 1u), f32(i.vi >> 1u));
     let size_px = select(g.viewport, projection.zw, projection.z > 0.0);
-    var lo = max(i.rect.xy, i.clip.xy) - projection.xy;
-    var hi = min(i.rect.xy + i.rect.zw, i.clip.zw) - projection.xy;
-    lo = max(lo, vec2<f32>(0.0));
-    hi = min(hi, ceil(size_px));
-    if (i.clip.z <= i.clip.x || i.clip.w <= i.clip.y || hi.x <= lo.x || hi.y <= lo.y || size_px.x <= 0.0 || size_px.y <= 0.0) {
+    let pb = bitcast<u32>(i.params.y);
+    let has_sp = (pb & 0xFFF00000u) == 0x4B200000u && (pb & 0x000FFFF0u) != 0u;
+    let raw_sid = (pb >> 4u) & 0xFFFFu;
+    let sid = select(0u, raw_sid, has_sp && raw_sid < 256u);
+    var lo_w = max(i.rect.xy, i.clip.xy);
+    var hi_w = min(i.rect.xy + i.rect.zw, i.clip.zw);
+    var empty = i.clip.z <= i.clip.x || i.clip.w <= i.clip.y;
+    if (sid != 0u) {
+        let sn = spatial.nodes[sid];
+        lo_w = max(lo_w + sn.offset, sn.clip.xy);
+        hi_w = min(hi_w + sn.offset, sn.clip.zw);
+        empty = empty || sn.clip.z <= sn.clip.x || sn.clip.w <= sn.clip.y || !(sn.opacity > 0.0);
+    }
+    var lo = max(lo_w - projection.xy, vec2<f32>(0.0));
+    var hi = min(hi_w - projection.xy, ceil(size_px));
+    if (empty || hi.x <= lo.x || hi.y <= lo.y || size_px.x <= 0.0 || size_px.y <= 0.0) {
         hi = lo;
     }
     let local = select(lo, hi, corner > vec2<f32>(0.5));

@@ -1,9 +1,8 @@
 use super::super::classify::{COMPACT_MAX_STYLES, GlyphStyleKey, classify_glyph_instance};
 use super::{
-    CompactGlyphInstance, CompactGlyphRun, CompactGlyphStyle, KIND_GLYPH_BITS, KIND_LAYER_BITS,
-    EFFECTIVE_MIN_RUN, KIND_LAYER_END_BITS, StyleBlockTable,
+    CompactGlyphInstance, CompactGlyphRun, CompactGlyphStyle, EFFECTIVE_MIN_RUN, StyleBlockTable,
 };
-use crate::Instance;
+use crate::{Instance, Kind};
 
 /// Maximum nested pure in-place `Kind::Layer` scopes admitted into `24 B` compact glyph packing.
 pub(super) const MAX_INLINE_LAYER_DEPTH: usize = 32;
@@ -40,7 +39,8 @@ impl InlineScopeSnap {
 /// so glyphs inside it can safely use the `24 B` compact glyph pipeline.
 #[inline]
 pub(super) fn layer_is_compact_inline(inst: &Instance) -> bool {
-    inst.params[3] == 0.0
+    inst.spatial_id() == 0
+        && inst.params[3] == 0.0
         && inst.fill[3].clamp(0.0, 1.0) == 1.0
         && inst.layer_blend() == crate::Blend::SourceOver
         && inst.layer_blend_mode().is_normal()
@@ -376,7 +376,8 @@ impl CompactGlyphPlan {
             let (mut run_unfaded, mut run_ok) = (true, true);
             for rel in 0..rlen {
                 let (inst, g) = (&instances[ws + rel], self.glyphs[cs + rel]);
-                if inst.params[1].to_bits() != KIND_GLYPH_BITS
+                if inst.kind() != Some(Kind::Glyph)
+                    || inst.spatial_id() != (g.style_index >> 8) as u16
                     || inst.rect.map(f32::to_bits) != g.rect.map(f32::to_bits)
                 {
                     run_ok = false;
@@ -395,7 +396,7 @@ impl CompactGlyphPlan {
                     run_ok = false;
                     break;
                 }
-                let s = g.style_index as usize;
+                let s = (g.style_index & 0xFF) as usize;
                 if let Some(found) = active_tbl.find(key) {
                     if found as usize != s {
                         run_ok = false;
@@ -425,7 +426,7 @@ impl CompactGlyphPlan {
             running_glyphs = cs + rlen;
             prev_run = Some(r);
             last_safe = instances.get(we).is_none_or(|next| {
-                next.params[1].to_bits() != KIND_GLYPH_BITS
+                next.kind() != Some(Kind::Glyph)
                     || classify_glyph_instance(next, Some(r.page))
                         .eligible_style(allow_lcd)
                         .is_none_or(|(_, lcd)| lcd != r.is_lcd)
@@ -457,8 +458,8 @@ impl CompactGlyphPlan {
 
         for (rel, inst) in instances[start_idx..].iter().enumerate() {
             let idx = start_idx + rel;
-            let bits = inst.params[1].to_bits();
-            if bits == KIND_LAYER_BITS {
+            let kind = inst.kind();
+            if kind == Some(Kind::Layer) {
                 if !cand_keys.is_empty() {
                     self.flush_candidate(
                         instances,
@@ -507,7 +508,7 @@ impl CompactGlyphPlan {
                 }
                 continue;
             }
-            if bits == KIND_LAYER_END_BITS {
+            if kind == Some(Kind::LayerEnd) {
                 if !cand_keys.is_empty() {
                     self.flush_candidate(
                         instances,
@@ -532,7 +533,7 @@ impl CompactGlyphPlan {
             if non_inline_depth > 0 {
                 continue;
             }
-            if bits == KIND_GLYPH_BITS
+            if kind == Some(Kind::Glyph)
                 && let Some((key, is_lcd)) =
                     classify_glyph_instance(inst, None).eligible_style(allow_lcd)
             {
@@ -638,7 +639,7 @@ impl CompactGlyphPlan {
                 self.glyphs.push(CompactGlyphInstance {
                     rect: inst.rect,
                     uv_origin: [inst.uv[0] as u16, inst.uv[1] as u16],
-                    style_index: style_idx,
+                    style_index: style_idx | (u32::from(inst.spatial_id()) << 8),
                 });
                 packed += 1;
             }
