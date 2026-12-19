@@ -25,7 +25,12 @@ pub(crate) const MAX_EVENT_DISPATCH_SKEW_NS: u64 = 60_000_000_000;
 pub struct TouchEncodeSample {
     /// Elapsed time from the platform input event timestamp to runtime dispatch.
     pub event_to_dispatch: Option<Duration>,
-    /// Elapsed time from runtime dispatch to completed frame encoding.
+    /// Elapsed time from runtime dispatch to
+    /// [`FrameEncoded::at()`](crate::timing::encoded::FrameEncoded::at) (inline submission
+    /// completion, or UI-thread `PresentWorker` handoff on steady-state Android Vulkan).
+    ///
+    /// Shares that exact boundary with [`TouchPresentTiming::encode_to_present`], with no gap or
+    /// double-counting.
     pub dispatch_to_encode: Option<Duration>,
 }
 
@@ -131,7 +136,13 @@ pub struct TouchPresentTiming {
     /// Total eligible touch samples attributed to this frame (matching
     /// [`TouchEncodedTiming::sample_count`]).
     pub sample_count: u32,
-    /// Elapsed time from completed frame encoding to actual display presentation.
+    /// Elapsed time from [`FrameEncoded::at()`](crate::timing::encoded::FrameEncoded::at) to
+    /// actual display presentation.
+    ///
+    /// Shares that exact boundary with [`TouchEncodeSample::dispatch_to_encode`]. On steady-state
+    /// Android Vulkan frames where submission is offloaded to `PresentWorker`, this spans from
+    /// UI-thread handoff and therefore includes worker-thread submit and present, GPU execution,
+    /// composition, and display scanout, with no gap or double-counting.
     pub encode_to_present: Option<Duration>,
     /// End-to-end elapsed time from the earliest attributed sample's event timestamp to actual
     /// presentation.

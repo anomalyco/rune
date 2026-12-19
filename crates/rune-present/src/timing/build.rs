@@ -125,9 +125,34 @@ pub struct FrameAcquireTiming {
 /// Asynchronously completed off-thread `PresentWorker` submit and present-call timings, tagged
 /// with the originating frame's sequence number and scoped to its active [`ObserverSession`].
 ///
-/// Because this work runs off the UI thread and may overlap the next frame's UI work or
-/// [`FrameAcquireTiming::prev_worker_wait`], consumers should render these spans on a separate
-/// track rather than summing them into UI-thread stage totals. Unmeasured phases stay `None`.
+/// On offloaded Android Vulkan frames, UI-thread [`super::stage::FrameStage::Submit`] covers only
+/// pre-submit preparation and worker enqueue (ending at [`super::encoded::FrameEncoded::at`]),
+/// while [`Self::submit`] and [`Self::present`] report the worker-thread spans
+/// (`[completed_at - duration, completed_at]`). Because this work runs off the UI thread and may
+/// overlap the next frame's UI work or [`FrameAcquireTiming::prev_worker_wait`], consumers should
+/// render these spans on a separate track rather than summing them into UI-thread stage totals.
+/// Unmeasured phases stay `None`.
+///
+/// Correlate [`FrameObservation::Encoded`], [`FrameObservation::PresentWorker`],
+/// [`FrameObservation::PresentedTime`], and [`FrameObservation::TouchPresented`] by `seq` to
+/// reconstruct the full pipeline for frame `N`:
+///
+/// ```text
+/// UI thread     : [Runtime][Upload][Encode][Submit (enqueue)]*
+///                                                            ^ Encoded (at(), seq = N)
+/// PresentWorker :                                            [submit][present]
+///                                                                   ^        ^
+///                                             PresentWorker (seq = N)        |
+///                                               submit -------------+        +-- present
+///                                               span = [completed_at - duration, completed_at]
+/// GPU / display :                                                   [GPU -> compose -> scanout]
+///                                                                                             ^
+///                                                      PresentedTime / TouchPresented (seq = N)
+/// ```
+///
+/// On steady-state Android frames, [`super::stage::FrameStage::Acquire`] (including any wait on
+/// the prior worker job) runs between `Runtime` and `Upload` and is excluded from
+/// [`super::encoded::FrameEncoded::encode_ms`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PresentWorkerTiming {
     /// Per-window frame sequence number matching [`super::encoded::FrameEncoded::seq`] of the
